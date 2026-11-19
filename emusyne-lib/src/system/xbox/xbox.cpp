@@ -908,7 +908,9 @@ u32 core::finish_frame() {
         run_cycles(frame_cycles);
         if (!stopped.valid) ++frames;
         start_eip_census();
-        if (!skip_frame_output && !frontend_shows_renderer_display.load(std::memory_order_relaxed)) {
+        if (!skip_frame_output && frontend_shows_renderer_display.load(std::memory_order_relaxed)) {
+            picture_for(scanned_geometry());
+        } else if (!skip_frame_output) {
             const jsm::stall::scope timed("display frame");
             display_frame();
             display.active_draw_buffer ^= 1;
