@@ -5891,6 +5891,13 @@ int hexfilter(ImGuiInputTextCallbackData *data)
     return 0;
 }
 
+static u32 memory_view_row_address(const memory_view_module &mm, u64 addr)
+{
+    if (addr < mm.addr_start) addr = mm.addr_start;
+    if (addr > mm.addr_end) addr = mm.addr_end;
+    return static_cast<u32>(mm.addr_start + ((addr - mm.addr_start) & ~0xFull));
+}
+
 void imgui_emusyne_app::render_memory_view() {
     if (fsys && fsys->memory.view && fsys->debugger_setup) {
         managed_window *mw = register_managed_window(0x30000, mwk_debug_memory, "Memory Viewer",
@@ -5924,7 +5931,8 @@ void imgui_emusyne_app::render_memory_view() {
                 mv->current_id = item_selected;
                 memory_view_module *mm = mv->get_module(mv->current_id);
                 if (old_selected != item_selected) {
-                    mv->display_start_addr &= (1 << (4 * mm->addr_digits)) - 1;
+                    const u64 digit_mask = (1ull << (4 * mm->addr_digits)) - 1;
+                    mv->display_start_addr = memory_view_row_address(*mm, mv->display_start_addr & digit_mask);
                 }
 
 
@@ -5940,11 +5948,11 @@ void imgui_emusyne_app::render_memory_view() {
 
                 ImGui::InputText("Addr", addr_str, 18, ImGuiInputTextFlags_CallbackCharFilter, &hexfilter, mm);
                 addr_str[mm->addr_digits] = 0;
-                u32 newly_entered_address = strtol(addr_str, nullptr, 16) & 0xFFFFFFF0;
+                u32 newly_entered_address = memory_view_row_address(*mm, strtoull(addr_str, nullptr, 16));
                 mv->display_start_addr = newly_entered_address;
-                u32 entered_address_changed = mv->display_start_addr != old_entered_address;
+                bool entered_address_changed = mv->display_start_addr != old_entered_address;
 
-                u32 old_top_displayed_line = mv->display_start_addr << 4;
+                u32 old_top_address = mv->display_start_addr;
 
                 int item_selected_text = mm->text_views.current;
                 if (mm->text_views.num > 1) {
@@ -5970,29 +5978,29 @@ void imgui_emusyne_app::render_memory_view() {
                         ImGuiTableFlags_BordersV | ImGuiTableFlags_SizingStretchProp;
 
                 if (ImGui::BeginTable("mem_view_table", 3, itflags)) {
-                    u32 top_displayed_line = 0xFFFFFFFF;
+                    u64 top_row = UINT64_MAX;
                     ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
                     ImGui::TableSetupColumn("Addr", ImGuiTableColumnFlags_None, mm->addr_digits);
                     ImGui::TableSetupColumn("Data", ImGuiTableColumnFlags_None, 32 + 16);
                     ImGui::TableSetupColumn("Text", ImGuiTableColumnFlags_None, 17);
                     ImGui::TableHeadersRow();
                     ImGuiListClipper clipper;
-                    u32 num_lines = ((mm->addr_end - mm->addr_start) + 1) >> 4;
-                    clipper.Begin(num_lines);
+                    const u64 num_rows = ((static_cast<u64>(mm->addr_end) - mm->addr_start) >> 4) + 1;
+                    clipper.Begin(static_cast<int>(num_rows));
                     char hex_buf[50];
                     char ascii_buf[18];
                     u32 old_end = 0;
                     u32 j = 0;
                     while (clipper.Step()) {
                         if (j == 1) {
-                            if ((old_end == 1) && (clipper.DisplayStart == 1)) top_displayed_line = 0;
-                            else if (clipper.DisplayStart < top_displayed_line) top_displayed_line = clipper.DisplayStart;
+                            if ((old_end == 1) && (clipper.DisplayStart == 1)) top_row = 0;
+                            else if (static_cast<u64>(clipper.DisplayStart) < top_row) top_row = static_cast<u64>(clipper.DisplayStart);
                         }
 
                         old_end = clipper.DisplayEnd;
                         for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
                             u8 data_buf[16];
-                            u32 addr = (row << 4) - mm->addr_start;
+                            const u32 addr = static_cast<u32>(mm->addr_start + (static_cast<u64>(row) << 4));
                             memory_view_get_line(mm, addr, reinterpret_cast<char *>(data_buf));
                             hex_buf[0] = 0;
                             ascii_buf[0] = 0;
@@ -6020,7 +6028,7 @@ void imgui_emusyne_app::render_memory_view() {
                             }
                             ImGui::TableNextRow();
                             ImGui::TableSetColumnIndex(0);
-                            ImGui::Text(format_string, row << 4);
+                            ImGui::Text(format_string, addr);
 
                             ImGui::TableSetColumnIndex(1);
                             ImGui::Text(" %s", hex_buf);
@@ -6030,17 +6038,14 @@ void imgui_emusyne_app::render_memory_view() {
                         }
                         j++;
                     }
-                    top_displayed_line <<= 4;
-                    static u32 old_displayed_line_gui = 0;
-                    if (old_top_displayed_line != top_displayed_line) {
-                        // Address changed here...
-                        mv->display_start_addr = top_displayed_line;
+                    if (top_row != UINT64_MAX) {
+                        const u32 top_address = static_cast<u32>(mm->addr_start + (top_row << 4));
+                        if (top_address != old_top_address) mv->display_start_addr = top_address;
                     }
-                    old_displayed_line_gui = top_displayed_line;
                     if (entered_address_changed) {
                         mv->display_start_addr = newly_entered_address;
                     }
-                    float scrl = clipper.ItemsHeight * static_cast<float>(mv->display_start_addr >> 4);
+                    float scrl = clipper.ItemsHeight * static_cast<float>((mv->display_start_addr - mm->addr_start) >> 4);
                     float cur_scroll = ImGui::GetScrollY();
                     if (cur_scroll != scrl) {
                         ImGui::SetScrollY(scrl);
