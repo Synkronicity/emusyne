@@ -149,7 +149,7 @@ void timer_tests()
     CHECK(cpu.timer.counter == 0xFF && scheduler.first_event->timecode == 4073);
     cpu.regs.IRQD.u = 7; cpu.regs.P.I = 0;
     cpu.poll_IRQs(); cpu.regs.TCU = 0; cpu.pins.D = 0xEA;
-    cpu.cycle();
+    cpu.cycle<false>();
     CHECK(cpu.regs.IR == 0x103 && cpu.regs.IRQR.TIQ); // Entry is not acknowledgement.
     scheduler.run_for_cycles<false, scheduler_execution::event_only>(1);
     CHECK(cpu.timer.counter == 0 && !cpu.timer.inreload);

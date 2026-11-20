@@ -73,9 +73,9 @@ struct core {
     void timer_schedule(u64 cur, u64 interval);
     [[nodiscard]] u32 longpc() const;
     void trace_format(u32 opcode);
-    void cycle();
+    template<bool do_debug> void cycle();
     [[nodiscard]] u8 internal_read(u32 addr, bool has_effect) const;
-    static void internal_cycle(void *ptr, u64 key, u64 clock, u32 jitter);
+    template<bool do_debug> static void internal_cycle(void *ptr, u64 key, u64 clock, u32 jitter);
     void internal_write(u32 addr, u8 val);
     void trace_write();
     void trace_read();

@@ -19,7 +19,7 @@ core::core(scheduler_t *scheduler_in, u64 clocks_per_second) : scheduler(schedul
 // IRQD IS INVERTED!
 void core::register_scheduler_callbacks()
 {
-    scheduler->register_callback(this, &internal_cycle, &internal_cycle, nullptr);
+    scheduler->register_callback(this, &internal_cycle<false>, &internal_cycle<true>, nullptr);
     scheduler->register_callback(this, &timer_tick, &timer_tick, &timer.still_sch);
     scheduler->register_cancellation_pointer(&timer.sch_id);
 }
@@ -170,6 +170,7 @@ void core::trace_format(u32 opcode)
     }
 }
 
+template<bool do_debug>
 void core::cycle()
 {
     regs.TCU++;
@@ -183,28 +184,30 @@ void core::cycle()
             // timer > IRQ1 > IRQ2
             if (regs.IRQD.TIQ & regs.IRQR_polled.TIQ) { // TIQ is 103
                 regs.IR = 0x103;
-                DBG_EVENT(dbg.events.TIQ);
+                if constexpr (do_debug) DBG_EVENT(dbg.events.TIQ);
                 //printf("\nTIQ!");
             }
             else if (regs.IRQD.IRQ1 & regs.IRQR_polled.IRQ1) { // IRQ1 is 102
                 //printf("\nIRQ1");
                 regs.IR = 0x102;
-                DBG_EVENT(dbg.events.IRQ1);
+                if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ1);
                 //dbg_break("HAHAHA", 0);
             }
             else if (regs.IRQD.IRQ2 & regs.IRQR_polled.IRQ2) { // IRQ2 is 101
                 //printf("\nIRQ2");
                 regs.IR = 0x101;
-                DBG_EVENT(dbg.events.IRQ2);
+                if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ2);
             }
             else {
                 assert(1==2);
             }
         }
-        if ((regs.MPR[regs.PC >> 13]) > 0x1FE000) {
-            dbg_break("PHNO", 0);
+        if constexpr (do_debug) {
+            if ((regs.MPR[regs.PC >> 13]) > 0x1FE000) {
+                dbg_break("PHNO", 0);
+            }
+            trace_format(regs.IR);
         }
-        trace_format(regs.IR);
         instruction_mode = regs.P.T;
         current_instruction = decoded_opcodes[instruction_mode][regs.IR];
 #ifdef TG16_LYCODER2
@@ -223,8 +226,10 @@ void core::cycle()
     // NEXT: check HUC6270 IRQ vs. normal
     // NEXT: check HUC6270 timing
     current_instruction(*this);
-    trace.my_cycles++;
 }
+
+template void core::cycle<false>();
+template void core::cycle<true>();
 
 u8 core::internal_read(u32 addr, bool has_effect) const
 {
@@ -360,6 +365,7 @@ void core::trace_read()
     }
 }
 
+template<bool do_debug>
 void core::internal_cycle(void *ptr, u64 key, u64 clock, u32 jitter) {
      auto &th = *static_cast<core *>(ptr);
     u64 cur = clock - jitter;
@@ -379,14 +385,14 @@ void core::internal_cycle(void *ptr, u64 key, u64 clock, u32 jitter) {
             dbg_printf("CPU read %06X: %02X\n", pins.Addr, pins.D);
 #endif
         }
-        th.trace_read();
+        if constexpr (do_debug) th.trace_read();
     }
 
-    th.cycle();
+    th.cycle<do_debug>();
     assert(th.pins.Addr < 0x200000);
 
     if (th.pins.WR) {
-        th.trace_write();
+        if constexpr (do_debug) th.trace_write();
         if (th.pins.Addr >= 0x1FE800)
             th.internal_write(th.pins.Addr, th.pins.D);
         else {
@@ -405,13 +411,13 @@ void core::internal_cycle(void *ptr, u64 key, u64 clock, u32 jitter) {
     }
     u32 sch_for = th.regs.clock_div * (th.extra_cycles + 1);
     //scheduler->from_event_adjust_master_clock(regs.clock_div);
-    th.scheduler->only_add_abs(cur + sch_for, 0, &th, &internal_cycle, nullptr);
+    th.scheduler->only_add_abs(cur + sch_for, 0, &th, &internal_cycle<false>, &internal_cycle<true>, nullptr);
 }
 
 
 void core::schedule_first(u64 clock)
 {
-    scheduler->only_add_abs(clock + regs.clock_div, 0, this, &internal_cycle, nullptr);
+    scheduler->only_add_abs(clock + regs.clock_div, 0, this, &internal_cycle<false>, &internal_cycle<true>, nullptr);
     if (regs.timer_startstop) timer_schedule(clock, TIMER_INTERVAL);
 }
 }

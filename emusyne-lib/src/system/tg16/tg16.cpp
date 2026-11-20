@@ -564,7 +564,8 @@ u32 TG16::core::finish_frame()
 #ifdef TG16_LYCODER2
     dbg.do_debug = 1;
 #endif
-    scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_FRAME);
+    if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_FRAME);
+    else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_FRAME);
 #ifdef TG16_LYCODER2
     dbg_flush();
 #endif
@@ -576,7 +577,8 @@ u32 TG16::core::finish_frame()
 u32 TG16::core::finish_scanline()
 {
     fixup_audio();
-    scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_SCANLINE);
+    if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_SCANLINE);
+    else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_SCANLINE);
 
     return vce.display->active_draw_buffer;
 }
@@ -584,7 +586,8 @@ u32 TG16::core::finish_scanline()
 u32 TG16::core::step_master(u32 howmany)
 {
     fixup_audio();
-    scheduler.run_for_cycles<true, scheduler_execution::event_only>(howmany);
+    if (::dbg.do_debug) scheduler.run_for_cycles<true, scheduler_execution::event_only>(howmany);
+    else scheduler.run_for_cycles<false, scheduler_execution::event_only>(howmany);
     return 0;
 }
 
