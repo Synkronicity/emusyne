@@ -667,10 +667,19 @@ static disassembly_vars get_disassembly_vars_sh4(void *ptr, disassembly_view &dv
 static void get_disassembly_sh4(void *ptr, disassembly_view &dview, disassembly_entry &entry)
 {
     auto *th = static_cast<core *>(ptr);
-    u16 op = static_cast<u16>(th->debugger_read<2>(entry.addr));
     entry.dasm.quickempty();
-    entry.dasm.sprintf(".word 0x%04x", op);
     entry.ins_size_bytes = 2;
+    u32 pa = entry.addr;
+    if (th->cpu.regs.MMUCR.at) {
+        pa = th->cpu.translate_debug(entry.addr);
+        if (!pa) {
+            entry.dasm.sprintf("(no TLB entry)");
+            return;
+        }
+    }
+    const u16 op = static_cast<u16>(th->debugger_read<2>(pa & ~1u));
+    const auto &fpscr = th->cpu.regs.FPSCR;
+    entry.dasm.sprintf("%s", SH4::disassembled[SH4_SZPR(fpscr.SZ, fpscr.PR)][op]);
 }
 
 static i32 print_addr_sh4(void *, u32 addr, char *out, size_t out_sz) {
