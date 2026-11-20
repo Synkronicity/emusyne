@@ -651,7 +651,6 @@ void DMA_CHANNEL::dma_transfer(u32 addrA, u32 iindex, u32 hdma_mode)
                           data, transfer_size, iindex, line_counter, snes->clock.ppu.y);
 
             }
-            dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO, "DMA%d B->A addrA:%06x addrB:%04x val:%02X tsize:%d index:%d", num, addrA, 0x2100 | addrB, data, transfer_size, iindex);
         }
         dma_writeA(snes, addrA, data);
         //printf("\nDMA%d from 21%02x to %04x", num, addrB, addrA);
