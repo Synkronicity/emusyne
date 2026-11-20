@@ -1273,6 +1273,23 @@ if(X86_NATIVE_LOCAL_DEFINITIONS)
                  COMPILE_DEFINITIONS ${X86_NATIVE_LOCAL_DEFINITIONS})
 endif()
 
+# Each x86 core TU takes 1 to 2.3 GB to compile; Ninja's default parallelism runs a dozen at once,
+# which runs an 8 GB machine or Docker VM out of memory. Ninja (CMake 4.2 and newer) starts at most
+# one of them per 3 GB of the host's memory; every other TU keeps the full parallelism.
+cmake_host_system_information(RESULT EMUSYNE_HOST_MEMORY_MB QUERY TOTAL_PHYSICAL_MEMORY)
+math(EXPR EMUSYNE_X86_CORE_COMPILE_JOBS "${EMUSYNE_HOST_MEMORY_MB} / 3072")
+if(EMUSYNE_X86_CORE_COMPILE_JOBS LESS 1)
+    set(EMUSYNE_X86_CORE_COMPILE_JOBS 1)
+endif()
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS x86_core_compile=${EMUSYNE_X86_CORE_COMPILE_JOBS})
+set_property(SOURCE src/component/cpu/x86/x86_8086.cpp src/component/cpu/x86/x86_286.cpp
+             src/component/cpu/x86/x86_386.cpp src/component/cpu/x86/x86_486.cpp
+             src/component/cpu/x86/x86_p5.cpp src/component/cpu/x86/x86_p2.cpp
+             src/component/cpu/x86/x86_p3.cpp
+             src/component/cpu/x86/x86_native.cpp src/component/cpu/x86/x86_native_p5.cpp
+             src/component/cpu/x86/x86_native_p2.cpp src/component/cpu/x86/x86_native_p3.cpp
+             PROPERTY JOB_POOL_COMPILE x86_core_compile)
+
 # --- MIR JIT (vendored submodule: emusyne-lib/src/vendor/mir) -----------------------------------
 # The SH4/SH2 host dynarec backend. Built as its OWN static lib: MIR is third-party C with warnings
 # (emusyne-lib uses -Werror, which must NOT apply here) and mir-gen.c is perf-critical AND extremely
