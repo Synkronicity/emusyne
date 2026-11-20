@@ -8,7 +8,6 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
-#include <vector>
 #include "helpers/int.h"
 
 #if defined(_WIN32)
@@ -44,6 +43,7 @@ struct stream_pipe {
     std::atomic<bool> busy{};   // a chunk taken from the pipe is being written out
     std::atomic<bool> ended{};  // every writing end closed and the pipe read out
     std::thread copier;
+    char chunk[chunk_bytes]{};
 };
 
 struct log_state {
@@ -59,6 +59,9 @@ struct log_state {
     u64 file_bytes{}, dropped{};
     std::string early;
     u64 early_dropped{};
+#if defined(_WIN32)
+    std::thread flusher;
+#endif
 };
 
 // Never destroyed: a copier can still run while exit destroys statics.
@@ -97,11 +100,6 @@ bool write_all(int fd, const char *from, size_t size) {
         size -= static_cast<size_t>(wrote);
     }
     return true;
-}
-u64 pending(int fd) {
-    DWORD available = 0;
-    if (!PeekNamedPipe(reinterpret_cast<HANDLE>(_get_osfhandle(fd)), nullptr, 0, nullptr, &available, nullptr)) return 0;
-    return available;
 }
 void put_stream(int from, int stream) { _dup2(from, stream); }
 void close_fd(int fd) { _close(fd); }
@@ -194,17 +192,18 @@ void keep(log_state &s, const char *data, size_t size) {
     s.early_dropped += size - taken;
 }
 
+// The copiers allocate nothing: a thread that allocates before the WHP heap is registered unsettles its spans.
 void copy_pipe(log_state &s, stream_pipe &p) {
-    std::vector<char> chunk(chunk_bytes);
+    char *const chunk = p.chunk;
     int console = p.console;
     for (;;) {
-        const i64 got = read_some(p.read_end, chunk.data(), chunk.size());
+        const i64 got = read_some(p.read_end, chunk, chunk_bytes);
         if (got <= 0) break;
         p.busy.store(true);
         const size_t size = static_cast<size_t>(got);
         // A console that takes no more (its terminal closed) is left; the log goes on.
-        if (console >= 0 && !write_all(console, chunk.data(), size)) console = -1;
-        keep(s, chunk.data(), size);
+        if (console >= 0 && !write_all(console, chunk, size)) console = -1;
+        keep(s, chunk, size);
         p.busy.store(false);
     }
     p.ended.store(true);
@@ -249,6 +248,11 @@ void stop() {
     std::fflush(stdout);
     std::fflush(stderr);
     if (s.stopped.exchange(true)) return;
+#if defined(_WIN32)
+    if (s.flusher.joinable()) s.flusher.join();
+    std::fflush(stdout);
+    std::fflush(stderr);
+#endif
     restore_streams(s);
     wait_copied(s);
     const bool all_out = copied_out(s);
@@ -289,7 +293,12 @@ void settle(const log_state &s) {
     const auto idle = [&s] {
         for (i32 i = 0; i < s.pipe_count; ++i) {
             const stream_pipe &p = s.pipes[i];
+#if defined(_WIN32)
+            // A peek at the pipe waits behind the copier's read of it: Windows serializes a handle's I/O.
+            if (!p.ended.load() && p.busy.load()) return false;
+#else
             if (!p.ended.load() && (p.busy.load() || pending(p.read_end))) return false;
+#endif
         }
         return true;
     };
@@ -340,11 +349,23 @@ bool console_log::start() {
         put_stream(write_end, stream + 1);
 #endif
     }
+    s.early.reserve(early_limit);
     start_copiers(s);
-    // Each line out as it ends, as a console's stdout is. Windows has no line buffering: unbuffered.
 #if defined(_WIN32)
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // Windows has no line buffering, and an unbuffered stream writes a pipe one character at a time: each
+    // stream is buffered whole and written out every few milliseconds, so a line is never split.
+    static char stdout_buffer[16384], stderr_buffer[16384];
+    std::setvbuf(stdout, stdout_buffer, _IOFBF, sizeof stdout_buffer);
+    std::setvbuf(stderr, stderr_buffer, _IOFBF, sizeof stderr_buffer);
+    s.flusher = std::thread([&s] {
+        while (!s.stopped.load()) {
+            nap_ms(5);
+            std::fflush(stdout);
+            std::fflush(stderr);
+        }
+    });
 #else
+    // Each line out as it ends, as a console's stdout is.
     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
 #endif
     s.started = true;
@@ -371,6 +392,7 @@ void console_log::open(const std::string &folder) {
             fs::rename(now, old, error);
         }
         s.file = open_log_file(now);
+        if (s.file) std::setvbuf(s.file, nullptr, _IONBF, 0);
         if (!s.file) {
             message = "[log] cannot write " + now.string();
         } else {
