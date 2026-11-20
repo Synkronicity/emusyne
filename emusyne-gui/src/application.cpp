@@ -6120,9 +6120,8 @@ static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_p
         ImGui::Checkbox(node.name, &rn_checkboxes[id]);
         ImGui::SameLine();
         char foo[1024];
-        i64 r = static_cast<i64>(view.id_to_last_fires[node.category_id]);
-        if (r != 0) {
-            i64 d = static_cast<i64>(view.newest_timecode) - r;
+        i64 d;
+        if (view.last_fire_age(node.category_id, d)) {
             snprintf(foo, sizeof(foo), "(break) (last:%lld)", static_cast<long long>(d));
         }
         else {
@@ -6136,7 +6135,7 @@ static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_p
 
         node.break_on_fire = rn_checkboxes_break[id];
         view.set_enabled(node.category_id, rn_checkboxes[id]);
-        view.id_break[node.category_id] = rn_checkboxes_break[id];
+        __atomic_store_n(&view.id_break[node.category_id], static_cast<u32>(rn_checkboxes_break[id]), __ATOMIC_RELAXED);
     } else {
         // We are a further branch
         //ImGui::SetNextItemOpen(true);
@@ -6227,7 +6226,8 @@ void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scrol
             ImGui::TableHeadersRow();
 
             ImGuiListClipper clipper;
-            u32 num_items = dlv.count_visible_lines();
+            const dbglog_read_window rw = dlv.begin_read();
+            u32 num_items = dlv.count_visible_lines(rw);
 
             /*if (dlv.updated) {
                 dlv.updated = 0;
@@ -6240,10 +6240,10 @@ void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scrol
 
             clipper.Begin(num_items);
             while (clipper.Step()) {
-                u32 idx = dlv.get_nth_visible(clipper.DisplayStart);
-                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                u64 ln = dlv.get_nth_visible(rw, clipper.DisplayStart);
+                for (int row = clipper.DisplayStart; (row < clipper.DisplayEnd) && (ln < rw.end); row++) {
                     ImGui::TableNextRow();
-                    dbglog_entry *e = &dlv.items.data[idx];
+                    dbglog_entry *e = &dlv.line(ln);
                     dbglog_category_node *parent = dlv.id_to_category[e->category_id]->parent;
 
                     ImGui::TableSetColumnIndex(0);
@@ -6258,19 +6258,20 @@ void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scrol
                     ImGui::TableSetColumnIndex(3);
                     ImGui::TextColored(get_iv4(dlv.id_to_color[e->category_id]), "%s", e->text.ptr);
 
-                    if (dlv.has_extra) {
+                    if (dlv.has_extra && (ln + 1 < rw.end)) {
                         ImGui::TableSetColumnIndex(4);
                         ImGui::TextColored(get_iv4(dlv.id_to_color[e->category_id]), "%s", e->extra.ptr);
                     }
-                    idx = dlv.get_next_visible(idx);
+                    ln = dlv.get_next_visible(rw, ln);
                 }
-                if (dlv.updated) {
-                    dlv.updated--;
+                if (const u32 upd = __atomic_load_n(&dlv.updated, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&dlv.updated, upd - 1, __ATOMIC_RELAXED);
                     ImGuiContext& g = *GImGui;
                     ImGuiWindow* window = g.CurrentWindow;
                     ImGui::SetScrollY(window, window->ScrollMax.y);
                 }
             }
+            dlv.end_read();
             ImGui::EndTable();
 
         }

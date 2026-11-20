@@ -108,19 +108,16 @@ dbglog_category_node &dbglog_category_node::add_node(dbglog_view &dv, const char
     return d;
 }
 
-void dbglog_view::extra_printf( const char *format, ...) {
+void dbglog_view::extra_printf(const char *format, ...) {
     dbglog_entry *e = last_added;
-    if (!e) {
-        printf("\nWARN IT IS NULL!?");
-        return;
-    }
+    if (!e) return;
     e->extra.quickempty();
     va_list va;
     va_start(va, format);
     e->extra.vsprintf(format, va);
     va_end(va);
     if (e->file_written && e->extra.ptr[0]) dbglog_file_write_line(e->extra.ptr);
-    updated = 3;
+    __atomic_store_n(&updated, 3u, __ATOMIC_RELAXED);
 }
 
 void dbglog_view::set_enabled(u32 id, bool enabled)
@@ -131,13 +128,12 @@ void dbglog_view::set_enabled(u32 id, bool enabled)
 
 void dbglog_view::add_printf(u32 id, u64 timecode, dbglog_severity severity, const char *format, ...) {
     if (!__atomic_load_n(&ids_enabled[id], __ATOMIC_ACQUIRE)) return;
-    if (items.len >= MAX_DBGLOG_LINES) {
-        // Move first entry forward
-        items.first_entry = (items.first_entry + 1) % MAX_DBGLOG_LINES;
+    const u64 n = items.written;
+    if ((n >= MAX_DBGLOG_LINES) && ((n - MAX_DBGLOG_LINES) >= __atomic_load_n(&items.read_floor, __ATOMIC_SEQ_CST))) {
+        last_added = nullptr;
+        return;
     }
-    id_to_last_fires[id] = timecode;
-    newest_timecode = timecode;
-    dbglog_entry *e = &items.data[items.next_entry];
+    dbglog_entry *e = &items.data[n % MAX_DBGLOG_LINES];
     last_added = e;
     e->category_id = id;
     e->timecode = timecode;
@@ -146,65 +142,76 @@ void dbglog_view::add_printf(u32 id, u64 timecode, dbglog_severity severity, con
     e->extra.quickempty();
     e->file_written = false;
 
-    items.next_entry = (items.next_entry + 1) % MAX_DBGLOG_LINES;
-
-    if (items.len < MAX_DBGLOG_LINES) {
-        items.len++;
-    }
-
     va_list va;
     va_start(va, format);
     e->text.vsprintf(format, va);
     va_end(va);
     dbglog_file_write_line(e->text.ptr);
     e->file_written = true;
-    updated = 3;
-    if (id_break[id]) {
+
+    items.written = n + 1;
+    __atomic_store_n(&items.published, n + 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&id_to_last_fires[id], timecode, __ATOMIC_RELAXED);
+    __atomic_store_n(&newest_timecode, timecode, __ATOMIC_RELAXED);
+    __atomic_store_n(&updated, 3u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&id_break[id], __ATOMIC_RELAXED)) {
         char reason[500];
         snprintf(reason, sizeof(reason), "DBG BREAK FOR CAT: %s - %s!", id_to_category[id]->name, e->text.ptr);
         dbg_break(reason, timecode);
     }
 }
 
-u32 dbglog_view::count_visible_lines()
+dbglog_read_window dbglog_view::begin_read()
+{
+    constexpr u64 visible = MAX_DBGLOG_LINES - DBGLOG_READ_SLACK;
+    dbglog_read_window w{};
+    if (!items.data) return w;
+    const u64 n0 = __atomic_load_n(&items.published, __ATOMIC_ACQUIRE);
+    const u64 floor = n0 > visible ? n0 - visible : 0;
+    __atomic_store_n(&items.read_floor, floor, __ATOMIC_SEQ_CST);
+    w.end = __atomic_load_n(&items.published, __ATOMIC_SEQ_CST);
+    w.first = std::max(floor, w.end > visible ? w.end - visible : 0);
+    return w;
+}
+
+void dbglog_view::end_read()
+{
+    __atomic_store_n(&items.read_floor, DBGLOG_NOT_READING, __ATOMIC_RELEASE);
+}
+
+u32 dbglog_view::count_visible_lines(const dbglog_read_window &w) const
 {
     u32 n = 0;
-    u32 idx = items.first_entry;
-    for (u32 i = 0; i < items.len; i++) {
-        dbglog_entry *e = &items.data[idx];
-        if (ids_enabled[e->category_id]) n++;
-
-        idx = (idx + 1) % items.len;
+    for (u64 i = w.first; i < w.end; i++) {
+        if (__atomic_load_n(&ids_enabled[line(i).category_id], __ATOMIC_RELAXED)) n++;
     }
     return n;
 }
 
-u32 dbglog_view::get_nth_visible(u32 n)
+u64 dbglog_view::get_nth_visible(const dbglog_read_window &w, u32 n) const
 {
     u32 nth = 0;
-    u32 idx = items.first_entry;
-    for (u32 i = 0; i < items.len; i++) {
-        dbglog_entry *e = &items.data[idx];
-        if (ids_enabled[e->category_id]) {
-            if (nth == n) return idx;
+    for (u64 i = w.first; i < w.end; i++) {
+        if (__atomic_load_n(&ids_enabled[line(i).category_id], __ATOMIC_RELAXED)) {
+            if (nth == n) return i;
             nth++;
         }
-
-        idx = (idx + 1) % items.len;
     }
-    return 0;
+    return w.end;
 }
 
-u32 dbglog_view::get_next_visible(u32 start)
+u64 dbglog_view::get_next_visible(const dbglog_read_window &w, u64 i) const
 {
-    u32 idx = (start + 1) % items.len;
-    for (u32 i = 0; i < items.len; i++) {
-        dbglog_entry *e = &items.data[idx];
-        if (ids_enabled[e->category_id]) {
-            return idx;
-        }
-
-        idx = (idx + 1) % items.len;
+    for (i++; i < w.end; i++) {
+        if (__atomic_load_n(&ids_enabled[line(i).category_id], __ATOMIC_RELAXED)) return i;
     }
-    return start;
+    return w.end;
+}
+
+bool dbglog_view::last_fire_age(u32 id, i64 &age) const
+{
+    const u64 last = __atomic_load_n(&id_to_last_fires[id], __ATOMIC_RELAXED);
+    if (!last) return false;
+    age = static_cast<i64>(__atomic_load_n(&newest_timecode, __ATOMIC_RELAXED) - last);
+    return true;
 }

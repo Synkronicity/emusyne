@@ -18,6 +18,8 @@
 
 #define MAX_DBGLOG_IDS 200
 #define MAX_DBGLOG_LINES 100000
+#define DBGLOG_READ_SLACK 10000
+#define DBGLOG_NOT_READING (~0ull)
 
 #define TRACEC_WHITE 0
 #define TRACEC_DEFAULT TRACEC_WHITE
@@ -322,6 +324,10 @@ struct dbglog_entry {
 };
 
 struct dbglog_view;
+struct dbglog_read_window {
+    u64 first{}, end{};
+};
+
 struct dbglog_category_node {
     char name[100]{};
     char short_name[20]{};
@@ -339,9 +345,13 @@ struct dbglog_view {
     void extra_printf( const char *format, ...);
     void add_printf(u32 id, u64 timecode, dbglog_severity severity, const char *format, ...);
     void set_enabled(u32 id, bool enabled);
-    u32 count_visible_lines();
-    u32 get_nth_visible(u32 n);
-    u32 get_next_visible(u32 start);
+    dbglog_read_window begin_read();
+    void end_read();
+    u32 count_visible_lines(const dbglog_read_window &w) const;
+    u64 get_nth_visible(const dbglog_read_window &w, u32 n) const;
+    u64 get_next_visible(const dbglog_read_window &w, u64 line) const;
+    dbglog_entry &line(u64 n) const { return items.data[n % MAX_DBGLOG_LINES]; }
+    bool last_fire_age(u32 id, i64 &age) const;
     dbglog_category_node &get_category_root();
 
     char name[100]{};
@@ -357,7 +367,9 @@ struct dbglog_view {
 
     struct {
         std::unique_ptr<dbglog_entry[]> data{};
-        u32 first_entry{}, next_entry{}, len{};
+        u64 written{};
+        u64 published{};
+        u64 read_floor{DBGLOG_NOT_READING};
     } items{};
 
     dbglog_entry *last_added{};
