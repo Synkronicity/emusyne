@@ -129,34 +129,41 @@ void dbglog_view::set_enabled(u32 id, bool enabled)
 void dbglog_view::add_printf(u32 id, u64 timecode, dbglog_severity severity, const char *format, ...) {
     if (!__atomic_load_n(&ids_enabled[id], __ATOMIC_ACQUIRE)) return;
     const u64 n = items.written;
-    if ((n >= MAX_DBGLOG_LINES) && ((n - MAX_DBGLOG_LINES) >= __atomic_load_n(&items.read_floor, __ATOMIC_SEQ_CST))) {
-        last_added = nullptr;
-        return;
-    }
-    dbglog_entry *e = &items.data[n % MAX_DBGLOG_LINES];
-    last_added = e;
-    e->category_id = id;
-    e->timecode = timecode;
-    e->severity = severity;
-    e->text.quickempty();
-    e->extra.quickempty();
-    e->file_written = false;
-
+    const bool held = (n >= MAX_DBGLOG_LINES) &&
+                      ((n - MAX_DBGLOG_LINES) >= __atomic_load_n(&items.read_floor, __ATOMIC_SEQ_CST));
+    char held_text[256];
+    const char *text;
     va_list va;
     va_start(va, format);
-    e->text.vsprintf(format, va);
+    if (held) {
+        last_added = nullptr;
+        vsnprintf(held_text, sizeof(held_text), format, va);
+        text = held_text;
+    } else {
+        dbglog_entry *e = &items.data[n % MAX_DBGLOG_LINES];
+        last_added = e;
+        e->category_id = id;
+        e->timecode = timecode;
+        e->severity = severity;
+        e->text.quickempty();
+        e->extra.quickempty();
+        e->text.vsprintf(format, va);
+        e->file_written = true;
+        text = e->text.ptr;
+    }
     va_end(va);
-    dbglog_file_write_line(e->text.ptr);
-    e->file_written = true;
+    dbglog_file_write_line(text);
 
-    items.written = n + 1;
-    __atomic_store_n(&items.published, n + 1, __ATOMIC_SEQ_CST);
+    if (!held) {
+        items.written = n + 1;
+        __atomic_store_n(&items.published, n + 1, __ATOMIC_SEQ_CST);
+    }
     __atomic_store_n(&id_to_last_fires[id], timecode, __ATOMIC_RELAXED);
     __atomic_store_n(&newest_timecode, timecode, __ATOMIC_RELAXED);
     __atomic_store_n(&updated, 3u, __ATOMIC_RELAXED);
     if (__atomic_load_n(&id_break[id], __ATOMIC_RELAXED)) {
         char reason[500];
-        snprintf(reason, sizeof(reason), "DBG BREAK FOR CAT: %s - %s!", id_to_category[id]->name, e->text.ptr);
+        snprintf(reason, sizeof(reason), "DBG BREAK FOR CAT: %s - %s!", id_to_category[id]->name, text);
         dbg_break(reason, timecode);
     }
 }
