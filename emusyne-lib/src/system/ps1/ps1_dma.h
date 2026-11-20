@@ -28,11 +28,13 @@ struct DMA_channel {
     void do_linked_list();
     bool can_dreq();
     void do_block();
-    void transfer_block_word(u32 addr, bool last);
+    template<bool do_debug> void run_block();
+    template<bool do_debug> void transfer_block_word(u32 addr, bool last);
     void service_chop();
+    template<bool do_debug> void run_chop();
     void try_dreq();
     void service_dreq_block();
-    void do_single_block_request();
+    template<bool do_debug> void do_single_block_request();
     void do_dma();
     void schedule_done(u32 ticks);
     void do_done();

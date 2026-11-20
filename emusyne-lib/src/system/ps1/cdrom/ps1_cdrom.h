@@ -181,7 +181,7 @@ struct core {
     PS1::core *bus;
     void get_CD_audio(i16 &left, i16 &right);
     void mainbus_write(u32 addr, u32 val, u8 sz);
-    u32 mainbus_read(u32 addr, u8 sz);
+    template<bool do_debug> u32 mainbus_read(u32 addr, u8 sz);
     void update_IRQs();
     void insert_disc(multi_file_set &mfs);
     void remove_disc();
@@ -288,9 +288,9 @@ private:
     void next_sector();
     void getlocl_header();
     void cmd_getlocl();
-    u32 read_01(u8 sz);
-    u32 read_02(u8 sz);
-    u32 read_03(u8 sz);
+    template<bool do_debug> u32 read_01(u8 sz);
+    template<bool do_debug> u32 read_02(u8 sz);
+    template<bool do_debug> u32 read_03(u8 sz);
     void write_01(u32 val, u8 sz);
     void write_02(u32 val, u8 sz);
     void write_03(u32 val, u8 sz);

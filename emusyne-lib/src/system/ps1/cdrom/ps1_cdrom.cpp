@@ -68,6 +68,7 @@ u8 FIFO16::pop() {
     return o;
 }
 
+template<bool do_debug>
 u32 core::mainbus_read(u32 addr, u8 sz) {
     //printf("\nRD CDROM %08x", addr);
     /*static int a = 0;
@@ -79,22 +80,27 @@ u32 core::mainbus_read(u32 addr, u8 sz) {
         case 0x1F801800: {
             recalc_HSTS();
             u32 v = io.HSTS.u | (io.HSTS.u << 8) | (io.HSTS.u << 16) | (io.HSTS.u << 24);
-            dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "READ HSTS %02x: %s %s %s %s %s", io.HSTS.u,
-                io.HSTS.PRMEMPT ? " PRMEMPT" : "",
-                io.HSTS.PRMWRDY ? " PRMWRDY" : "",
-                io.HSTS.RSLRRDY ? " RSLRRDY" : "",
-                io.HSTS.DRQSTS ? " DRQSTS" : "",
-                io.HSTS.BUSYSTS ? " BUSYSTS" : "");
+            if constexpr (do_debug) {
+                dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "READ HSTS %02x: %s %s %s %s %s", io.HSTS.u,
+                    io.HSTS.PRMEMPT ? " PRMEMPT" : "",
+                    io.HSTS.PRMWRDY ? " PRMWRDY" : "",
+                    io.HSTS.RSLRRDY ? " RSLRRDY" : "",
+                    io.HSTS.DRQSTS ? " DRQSTS" : "",
+                    io.HSTS.BUSYSTS ? " BUSYSTS" : "");
+            }
             cd_dbg_printf("\nHSTS %02x", io.HSTS.u);
             return v & masksz[sz];
         }
-        case 0x1F801801: return read_01(sz);
-        case 0x1F801802: return read_02(sz);
-        case 0x1F801803: return read_03(sz);
+        case 0x1F801801: return read_01<do_debug>(sz);
+        case 0x1F801802: return read_02<do_debug>(sz);
+        case 0x1F801803: return read_03<do_debug>(sz);
         default: break;
     }
     NOGOHERE;
 }
+
+template u32 core::mainbus_read<false>(u32 addr, u8 sz);
+template u32 core::mainbus_read<true>(u32 addr, u8 sz);
 
 void core::mainbus_write(u32 addr, u32 val, u8 sz) {
     //printf("\nWR CDROM %08x: %08x", addr, val);
@@ -111,14 +117,16 @@ void core::mainbus_write(u32 addr, u32 val, u8 sz) {
 
 }
 
+template<bool do_debug>
 u32 core::read_01(u8 sz) {
     // RESULT
     u8 v = io.response.pop();
     cd_dbg_printf("\nRESULT %02x", v);
-    dbgloglog_bus(PS1D_CDROM_RESULT, DBGLS_INFO, "POP RESULT %02x", v);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_CDROM_RESULT, DBGLS_INFO, "POP RESULT %02x", v);
     return v;
 }
 
+template<bool do_debug>
 u32 core::read_02(u8 sz) {
     u32 v = io.buffered_data.pop();
     if (sz >= 2) v |= io.buffered_data.pop() << 8;
@@ -126,13 +134,16 @@ u32 core::read_02(u8 sz) {
         v |= io.buffered_data.pop() << 16;
         v |= io.buffered_data.pop() << 24;
     }
-    if (io.buffered_data.pos >= io.buffered_data.len) {
-        dbgloglog_busn(PS1D_CDROM_RDDATA_FINISH, DBGLS_TRACE, "RDDATA FIFO emptied!");
+    if constexpr (do_debug) {
+        if (io.buffered_data.pos >= io.buffered_data.len) {
+            dbgloglog_busn(PS1D_CDROM_RDDATA_FINISH, DBGLS_TRACE, "RDDATA FIFO emptied!");
+        }
     }
     cd_dbg_printf("\nRD@%d: %08x", io.buffered_data.pos - 4, v);
     return v;
 }
 
+template<bool do_debug>
 u32 core::read_03(u8 sz) {
     u32 v;
     switch (io.HSTS.RA) {
@@ -144,7 +155,7 @@ u32 core::read_03(u8 sz) {
             v |= irq.end.enable << 3;
             v |= irq.error.enable << 4;
             v |= 0b11100000;
-            dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "READ HINTMSK %02x", v);
+            if constexpr (do_debug) dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "READ HINTMSK %02x", v);
             return v;
         case 1:
         case 3: {
@@ -158,7 +169,7 @@ u32 core::read_03(u8 sz) {
             v |= irq.end.flag << 3;
             v |= irq.error.flag << 4;
             v |= 0b11100000;
-            dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "READ HINTSTS %02x", v);
+            if constexpr (do_debug) dbgloglog_bus(PS1D_CDROM_REGRW, DBGLS_INFO, "READ HINTSTS %02x", v);
             return v;
         }
     }

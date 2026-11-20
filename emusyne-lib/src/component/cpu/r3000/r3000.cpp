@@ -537,12 +537,14 @@ template<bool do_debug> void core::after_ins() {
     /*if (regs.PC == 0x800701a0) {
         dbg_break("point!", 0);
     }*/
-    if (regs.PC < 0xC4) { // for easy prediction, will almost always be false!
-        if ((regs.PC == 0xA0) || (regs.PC == 0xB0) || (regs.PC == 0xC0)) {
-            if (khook) khook(khook_ptr);
-            if ((regs.PC == 0xA0 && regs.R[9] == 0x3C) || (regs.PC == 0xB0 && regs.R[9] == 0x3D)) {
-                if (regs.R[9] == 0x3D) {
-                    add_to_console(regs.R[4]);
+    if constexpr (do_debug) {
+        if (regs.PC < 0xC4) {
+            if ((regs.PC == 0xA0) || (regs.PC == 0xB0) || (regs.PC == 0xC0)) {
+                if (khook) khook(khook_ptr);
+                if ((regs.PC == 0xA0 && regs.R[9] == 0x3C) || (regs.PC == 0xB0 && regs.R[9] == 0x3D)) {
+                    if (regs.R[9] == 0x3D) {
+                        add_to_console(regs.R[4]);
+                    }
                 }
             }
         }
@@ -596,8 +598,8 @@ template<bool do_debug> void core::cycle(i32 howmany)
 
         if constexpr (do_debug) {
             if (breakpoints && breakpoints->step_fire()) { ::dbg.do_break = 1; break; }
+            if (::dbg.do_break) break;
         }
-        if (::dbg.do_break) break;
     }
 }
 

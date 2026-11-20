@@ -243,7 +243,7 @@ WFUNC(io_dma) {
 
 RFUNC(io_cdrom) {
     auto *th = static_cast<core *>(ptr);
-    return th->cdrom.mainbus_read(addr, sz);
+    return th->cdrom.mainbus_read<do_debug>(addr, sz);
 }
 
 WFUNC(io_cdrom) {

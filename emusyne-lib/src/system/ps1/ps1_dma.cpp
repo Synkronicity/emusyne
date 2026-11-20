@@ -65,6 +65,7 @@ u32 DMA_channel::transfer_size() const
     }
 }
 
+template<bool do_debug>
 void DMA_channel::do_single_block_request()
 {
     //if (num==0) printf("\nMDEC IN BLOCK REQ!");
@@ -110,7 +111,7 @@ void DMA_channel::do_single_block_request()
                         src_word = bus->gpu.get_gpuread();
                         break;
                     case DP_cdrom: {
-                        src_word = bus->cdrom.mainbus_read(0x1F801802, 4);
+                        src_word = bus->cdrom.mainbus_read<do_debug>(0x1F801802, 4);
                         break; }
                     case DP_MDEC_out:
                         src_word = bus->mdec.read_data();
@@ -169,7 +170,8 @@ static void dma_dreq_service(void *ptr, u64, u64, u32) {
 void DMA_channel::service_dreq_block() {
     if (!enable || sync != D_request || block_count < 1) return;
     if (!can_dreq()) return;
-    do_single_block_request();
+    if (::dbg.do_debug) do_single_block_request<true>();
+    else do_single_block_request<false>();
     if (enable && sync == D_request && block_count > 0 && can_dreq()) {
         dreq_sched_id = bus->scheduler.only_add_abs(bus->scheduler.current_time() + dma_ram_ticks(block_size), num,
             this, &dma_dreq_service, &dreq_sched, scheduler_identity(*bus, PSCB_dma_dreq_0 + num));
@@ -184,6 +186,7 @@ void DMA_channel::try_dreq() {
 }
 
 
+template<bool do_debug>
 void DMA_channel::transfer_block_word(u32 addr, bool last)
 {
     u32 cur_addr = addr & 0xFFFFFC;
@@ -215,7 +218,7 @@ void DMA_channel::transfer_block_word(u32 addr, bool last)
                     src_word = bus->gpu.get_gpuread();
                     break;
                 case DP_cdrom: {
-                    src_word = bus->cdrom.mainbus_read(0x1F801802, 4);
+                    src_word = bus->cdrom.mainbus_read<do_debug>(0x1F801802, 4);
                     break; }
                 case DP_MDEC_out:
                     src_word = bus->mdec.read_data();
@@ -238,6 +241,13 @@ void DMA_channel::transfer_block_word(u32 addr, bool last)
 
 void DMA_channel::do_block()
 {
+    if (::dbg.do_debug) run_block<true>();
+    else run_block<false>();
+}
+
+template<bool do_debug>
+void DMA_channel::run_block()
+{
     if (num==0) printf("\nMDEC IN BLOCK!");
     u32 mstep = (step == D_increment) ? 4 : -4;
     u32 addr = base_addr;
@@ -252,7 +262,7 @@ void DMA_channel::do_block()
     //printf("\nDMA ch:%d direction:%d copies:%d base_addr:%05x", num, direction, copies, base_addr);
 
     while (copies > 0) {
-        transfer_block_word(addr, copies == 1);
+        transfer_block_word<do_debug>(addr, copies == 1);
         addr = (addr + mstep) & 0xFFFFFF;
         copies--;
     }
@@ -265,12 +275,19 @@ static void dma_chop_service(void *ptr, u64 key, u64 clock, u32 jitter) {
 
 void DMA_channel::service_chop()
 {
+    if (::dbg.do_debug) run_chop<true>();
+    else run_chop<false>();
+}
+
+template<bool do_debug>
+void DMA_channel::run_chop()
+{
     if (!enable || !master_enable) { chop_sched = false; return; }
     const u32 mstep = (step == D_increment) ? 4 : -4;
     const u32 window = 1u << chop_dma_size;
     u32 n = 0;
     while (manual_remaining > 0 && n < window) {
-        transfer_block_word(base_addr, manual_remaining == 1);
+        transfer_block_word<do_debug>(base_addr, manual_remaining == 1);
         base_addr = (base_addr + mstep) & 0xFFFFFF;
         manual_remaining--;
         n++;
