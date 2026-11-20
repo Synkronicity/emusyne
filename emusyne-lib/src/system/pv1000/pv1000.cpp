@@ -29,6 +29,7 @@ static inline float i16_to_float(i16 val)
     return ((static_cast<float>(static_cast<i32>(val) + 32768) / 65535.0f) * 2.0f) - 1.0f;
 }
 
+template<bool do_debug>
 void core::sample_audio() {
     if (clock.master_cycle_count >= static_cast<u64>(audio.next_sample_cycle)) {
         audio.next_sample_cycle += audio.master_cycles_per_audio_sample;
@@ -38,7 +39,7 @@ void core::sample_audio() {
             audio.output_ring->push(s, s); // mono — duplicate to both channels
         }
     }
-    if (!::dbg.do_debug) return;
+    if constexpr (!do_debug) return;
     debug_waveform *dw = &dbg.waveforms.main.get();
     if (clock.master_cycle_count >= dw->user.next_sample_cycle) {
         if (dw->user.buf_pos < dw->samples_requested) {
@@ -62,10 +63,11 @@ void core::sample_audio() {
     }
 }
 
+template<bool do_debug>
 void core::cycle() {
     if (++clock.z80_div >= Z80_DIV) {
         clock.z80_div = 0;
-        cycle_z80();
+        cycle_z80<do_debug>();
     }
     if (++clock.vdp_div >= VDP_DIV) {
         clock.vdp_div = 0;
@@ -75,7 +77,7 @@ void core::cycle() {
         clock.psg_div = 0;
         vdp.cycle_psg();
     }
-    sample_audio();
+    sample_audio<do_debug>();
     clock.master_cycle_count++;
 }
 
@@ -222,29 +224,51 @@ u32 core::finish_frame() {
         for (u32 i = 0; i < 3; i++)
             dbg_wf_setup(dbg.waveforms.chan[i].get(), cpf, vdp.sq[i].ext_enable);
     }
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
+    return vdp.display->active_draw_buffer;
+}
+
+template<bool do_debug>
+void core::run_frame() {
     u64 old_frame = vdp.master_frame_count;
     while (old_frame == vdp.master_frame_count) {
-        cycle();
-        if (::dbg.do_break) break;
+        cycle<do_debug>();
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
     }
-    return vdp.display->active_draw_buffer;
 }
 
 u32 core::finish_scanline() {
-    u32 old_vpos = vdp.vpos;
-    while (old_vpos == vdp.vpos) {
-        cycle();
-        if (::dbg.do_break) break;
-    }
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
     return vdp.display->active_draw_buffer;
 }
 
+template<bool do_debug>
+void core::run_scanline() {
+    u32 old_vpos = vdp.vpos;
+    while (old_vpos == vdp.vpos) {
+        cycle<do_debug>();
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
+    }
+}
+
 u32 core::step_master(u32 howmany) {
+    if (::dbg.do_debug) run_cycles<true>(howmany);
+    else run_cycles<false>(howmany);
+    return vdp.display->active_draw_buffer;
+}
+
+template<bool do_debug>
+void core::run_cycles(u32 howmany) {
     for (u32 i = 0; i < howmany; i++) {
-        cycle();
+        cycle<do_debug>();
         if (::dbg.do_break) break;
     }
-    return vdp.display->active_draw_buffer;
 }
 
 void core::load_BIOS(multi_file_set &mfs)

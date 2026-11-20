@@ -24,6 +24,7 @@ u32 core::cpu_in_sms1(u32 addr, u32 val, u32 has_effect) {
     return read_reg_ioport1(val);
 }
 
+template<bool do_debug>
 void core::cpu_out_sms1(u32 addr, u32 val) {
     addr &= 0xFF;
     if (addr == 2) {
@@ -46,12 +47,15 @@ void core::cpu_out_sms1(u32 addr, u32 val) {
         // even goes to VDP data
         // odd goes to VDP control
 
-        if (addr & 1) vdp.write_control(val);
-        else vdp.write_data(val);
+        if (addr & 1) vdp.write_control<do_debug>(val);
+        else vdp.write_data<do_debug>(val);
         return;
     }
     // C0-FF, no effect
 }
+
+template void core::cpu_out_sms1<false>(u32 addr, u32 val);
+template void core::cpu_out_sms1<true>(u32 addr, u32 val);
 
 u32 core::cpu_in_gg(u32 addr, u32 val, u32 has_effect)
 {

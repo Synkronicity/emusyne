@@ -338,7 +338,6 @@ void core::ins_cycles() {
 template<bool do_debug>
 void core::cycle() {
     regs.TCU++;
-    trace.my_cycles++;
     if (regs.IR == S_DECODE) {
         // Long logic to decode opcodes and decide what to do
         ins_cycles<do_debug>();
@@ -348,10 +347,6 @@ void core::cycle() {
             if (regs.TCU == 1) {
                 trace.last_cycle = regs.ins_PC;
                 trace_format();
-                if (regs.IR == 0xB0) {
-                    static int a = 4;
-                    a++;
-                }
             }
         }
         // Execute an actual opcode

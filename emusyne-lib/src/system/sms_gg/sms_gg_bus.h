@@ -42,7 +42,7 @@ struct core : jsm_system{
     mapper_sega mapper;
     VDP vdp;
     SN76489 sn76489;
-    void cpu_out_sms1(u32 addr, u32 val);
+    template<bool do_debug> void cpu_out_sms1(u32 addr, u32 val);
     u32 cpu_in_gg(u32 addr, u32 val, u32 has_effect);
 
 private:
@@ -60,7 +60,10 @@ private:
     void deserialize_vdp(serialized_state &state);
     void deserialize_mapper(serialized_state &state);
     void deserialize_sn76489(serialized_state &state);
-    void cpu_cycle();
+    template<bool do_debug> void cpu_cycle();
+    template<bool do_debug> void run_cycles(u32 howmany);
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_frame();
     void poll_pause();
     void sample_audio();
     void debug_audio();
@@ -81,7 +84,7 @@ public:
     u32 last_frame{};
 
     u32 (core::*cpu_in)(u32, u32, u32){};
-    void (core::*cpu_out)(u32, u32){};
+    void (core::*cpu_out[2])(u32, u32){};
 
     struct SMSGGIO {
         explicit SMSGGIO(core *parent) : integrated_controls(0, true), portA(parent), portB(parent) {}

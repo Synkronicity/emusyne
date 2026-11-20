@@ -42,8 +42,11 @@ struct core : jsm_system {
     void new_frame();
     void new_scanline();
     void reload_shift_register();
-    void cpu_cycle();
-    void cycle();
+    template<bool do_debug> void cpu_cycle();
+    template<bool do_debug> void cycle();
+    template<bool do_debug> void run_cycles(u32 howmany);
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_frame();
     Z80::core z80;
 
     struct {

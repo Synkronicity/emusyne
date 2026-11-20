@@ -55,12 +55,13 @@ attachment_port_binding bind_controller_port(void *device, catalog_id port_id) {
     };
 }
 
+template<bool do_debug>
 void core::cycle_z80() {
     if (io.z80.bus_request && io.z80.bus_ack) {
         return;
     }
 
-    cpu.cycle<true>();
+    cpu.cycle<do_debug>();
     if (cpu.pins.RD) {
         if (cpu.pins.MRQ) {
             cpu.pins.D = mainbus_read(cpu.pins.Addr, cpu.pins.D, true);
@@ -82,6 +83,9 @@ void core::cycle_z80() {
     // Bus request/ack at end of cycle
     io.z80.bus_ack = io.z80.bus_request;
 }
+
+template void core::cycle_z80<false>();
+template void core::cycle_z80<true>();
 
 static u32 read_trace_z80(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);

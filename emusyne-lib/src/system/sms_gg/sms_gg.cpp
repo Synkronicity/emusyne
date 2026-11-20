@@ -63,22 +63,26 @@ jsm_system *SMSGG_new(jsm::systems variant, jsm::regions region) {
     switch(variant) {
         case jsm::systems::SG1000:
             th->cpu_in = &SMSGG::core::cpu_in_sms1;
-            th->cpu_out = &SMSGG::core::cpu_out_sms1;
+            th->cpu_out[0] = &SMSGG::core::cpu_out_sms1<false>;
+            th->cpu_out[1] = &SMSGG::core::cpu_out_sms1<true>;
             snprintf(th->label, sizeof(th->label), "Sega Game 1000");
             break;
         case jsm::systems::SMS1:
             th->cpu_in = &SMSGG::core::cpu_in_sms1;
-            th->cpu_out = &SMSGG::core::cpu_out_sms1;
+            th->cpu_out[0] = &SMSGG::core::cpu_out_sms1<false>;
+            th->cpu_out[1] = &SMSGG::core::cpu_out_sms1<true>;
             snprintf(th->label, sizeof(th->label), "Sega Master System");
             break;
         case jsm::systems::SMS2:
             th->cpu_in = &SMSGG::core::cpu_in_sms1;
-            th->cpu_out = &SMSGG::core::cpu_out_sms1;
+            th->cpu_out[0] = &SMSGG::core::cpu_out_sms1<false>;
+            th->cpu_out[1] = &SMSGG::core::cpu_out_sms1<true>;
             snprintf(th->label, sizeof(th->label), "Sega Master System II");
             break;
         case jsm::systems::GG:
             th->cpu_in = &SMSGG::core::cpu_in_gg;
-            th->cpu_out = &SMSGG::core::cpu_out_sms1;
+            th->cpu_out[0] = &SMSGG::core::cpu_out_sms1<false>;
+            th->cpu_out[1] = &SMSGG::core::cpu_out_sms1<true>;
             snprintf(th->label, sizeof(th->label), "Sega Game Gear");
             break;
         default:
@@ -275,24 +279,37 @@ u32 SMSGG::core::finish_frame()
         dbg_wf_setup(dbg.waveforms.chan[3].get(), MASTER_CYCLES_PER_FRAME, sn76489.noise.ext_enable);
     }
 
-    u32 current_frame = clock.frames_since_restart;
-    u32 scanlines_done = 0;
     clock.cpu_frame_cycle = 0;
-    while(current_frame == clock.frames_since_restart) {
-        scanlines_done++;
-        finish_scanline();
-        if (::dbg.do_break) return vdp.display->active_draw_buffer;
-    }
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
     return vdp.display->active_draw_buffer;
+}
+
+template<bool do_debug>
+void SMSGG::core::run_frame()
+{
+    u32 current_frame = clock.frames_since_restart;
+    while(current_frame == clock.frames_since_restart) {
+        run_scanline<do_debug>();
+        if (::dbg.do_break) return;
+    }
 }
 
 u32 SMSGG::core::finish_scanline()
 {
-    u32 cycles_left = 684 - (clock.hpos * 2);
-    step_master(cycles_left);
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
     return 0;
 }
 
+template<bool do_debug>
+void SMSGG::core::run_scanline()
+{
+    u32 cycles_left = 684 - (clock.hpos * 2);
+    run_cycles<do_debug>(cycles_left);
+}
+
+template<bool do_debug>
 void SMSGG::core::cpu_cycle()
 {
     if (cpu.pins.RD) {
@@ -303,7 +320,7 @@ void SMSGG::core::cpu_cycle()
                 // Z80(    25)r   0006   $18     TCU:1
                 //dbg_printf(DBGC_Z80 "\nSMS(%06llu)r   %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
                 //dbg.traces.add(D_RESOURCE_TYPES.Z80, cpu.trace_cycles, trace_format_read('Z80', Z80_COLOR, cpu.trace_cycles, cpu.pins.Addr, cpu.pins.D, null, cpu.regs.TCU));
-            dbgloglog(this, SMSGG_CAT_CPU_READ, DBGLS_INFO, "%04x   (read)  %02x", cpu.pins.Addr, cpu.pins.D);
+            if constexpr (do_debug) dbgloglog(this, SMSGG_CAT_CPU_READ, DBGLS_INFO, "%04x   (read)  %02x", cpu.pins.Addr, cpu.pins.D);
 #endif
         } else if (cpu.pins.IO && (cpu.pins.M1 == 0)) { // read IO port
             //RD=1, IO=1, M1=1 means "IRQ ack" so we ignore that here
@@ -311,31 +328,33 @@ void SMSGG::core::cpu_cycle()
 #ifndef LYCODER
             //if (::dbg.do_debug)
                 //dbg_printf(DBGC_Z80 "\nSMS(%06llu)in  %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
-            dbgloglog(this, SMSGG_CAT_CPU_IN, DBGLS_INFO, "%04x   (in)    %02x", cpu.pins.Addr, cpu.pins.D);
+            if constexpr (do_debug) dbgloglog(this, SMSGG_CAT_CPU_IN, DBGLS_INFO, "%04x   (in)    %02x", cpu.pins.Addr, cpu.pins.D);
 #endif
         }
     }
     if (cpu.pins.WR) {
         if (cpu.pins.MRQ) { // write RAM
-            if (cpu.trace.last_cycle != *cpu.trace.cycles) {
-                //dbg.traces.add(D_RESOURCE_TYPES.Z80, cpu.trace_cycles, trace_format_write('Z80', Z80_COLOR, cpu.trace_cycles, cpu.pins.Addr, cpu.pins.D));
-                cpu.trace.last_cycle = *cpu.trace.cycles;
+            if constexpr (do_debug) {
+                if (cpu.trace.last_cycle != *cpu.trace.cycles) {
+                    //dbg.traces.add(D_RESOURCE_TYPES.Z80, cpu.trace_cycles, trace_format_write('Z80', Z80_COLOR, cpu.trace_cycles, cpu.pins.Addr, cpu.pins.D));
+                    cpu.trace.last_cycle = *cpu.trace.cycles;
 #ifndef LYCODER
-                //dbg_printf(DBGC_Z80 "\nSMS(%06llu)wr  %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
-                dbgloglog(this, SMSGG_CAT_CPU_WRITE, DBGLS_INFO, "%04x   (write) %02x", cpu.pins.Addr, cpu.pins.D);
+                    //dbg_printf(DBGC_Z80 "\nSMS(%06llu)wr  %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
+                    dbgloglog(this, SMSGG_CAT_CPU_WRITE, DBGLS_INFO, "%04x   (write) %02x", cpu.pins.Addr, cpu.pins.D);
 #endif
+                }
             }
             main_bus_write(cpu.pins.Addr, cpu.pins.D);
         } else if (cpu.pins.IO) {
-            (this->*cpu_out)(cpu.pins.Addr, cpu.pins.D);
+            (this->*cpu_out[do_debug])(cpu.pins.Addr, cpu.pins.D);
 #ifndef LYCODER
             //if (::dbg.do_debug)
                 //dbg_printf(DBGC_Z80 "\nSMS(%06llu)out %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
-            dbgloglog(this, SMSGG_CAT_CPU_WRITE, DBGLS_INFO, "%04x   (out)   %02x", cpu.pins.Addr, cpu.pins.D);
+            if constexpr (do_debug) dbgloglog(this, SMSGG_CAT_CPU_WRITE, DBGLS_INFO, "%04x   (out)   %02x", cpu.pins.Addr, cpu.pins.D);
 #endif
         }
     }
-    cpu.cycle<true>();
+    cpu.cycle<do_debug>();
     clock.cpu_frame_cycle += clock.cpu_divisor;
 }
 
@@ -371,8 +390,6 @@ void SMSGG::core::sample_audio()
 
 void SMSGG::core::debug_audio()
 {
-    if (!::dbg.do_debug) return;
-
     debug_waveform *dw = &dbg.waveforms.main.get();
     if (clock.master_cycles >= dw->user.next_sample_cycle) {
         if (dw->user.buf_pos < dw->samples_requested) {
@@ -397,6 +414,13 @@ void SMSGG::core::debug_audio()
 }
 
 u32 SMSGG::core::step_master(u32 howmany) {
+    if (::dbg.do_debug) run_cycles<true>(howmany);
+    else run_cycles<false>(howmany);
+    return 0;
+}
+
+template<bool do_debug>
+void SMSGG::core::run_cycles(u32 howmany) {
 #ifdef LYCODER
     do {
 #else
@@ -410,7 +434,7 @@ u32 SMSGG::core::step_master(u32 howmany) {
         clock.vdp_master_clock++;
         clock.apu_master_clock += 1;
         if (clock.cpu_master_clock > clock.cpu_divisor) {
-            cpu_cycle();
+            cpu_cycle<do_debug>();
             clock.cpu_master_clock -= clock.cpu_divisor;
         }
         if (clock.vdp_master_clock > clock.vdp_divisor) {
@@ -431,14 +455,15 @@ u32 SMSGG::core::step_master(u32 howmany) {
         clock.master_cycles++;
 
         sample_audio();
-        debug_audio();
-        if (::dbg.do_break) break;
+        if constexpr (do_debug) {
+            debug_audio();
+            if (::dbg.do_break) break;
+        }
 #ifdef LYCODER
     } while (true);
 #else
     }
 #endif
-    return 0;
 }
 
 void SMSGG::core::load_BIOS(multi_file_set& mfs) {

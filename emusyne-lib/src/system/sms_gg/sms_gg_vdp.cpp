@@ -492,9 +492,10 @@ u32 VDP::read_data()
     return r;
 }
 
+template<bool do_debug>
 void VDP::write_data(u32 val)
 {
-    DBG_EVENT(DBG_SMSGG_EVENT_WRITE_VRAM);
+    if constexpr (do_debug) DBG_EVENT(DBG_SMSGG_EVENT_WRITE_VRAM);
     latch.control = 0;
     latch.vram = val;
     if (io.code <= 2) {
@@ -559,6 +560,7 @@ u32 VDP::read_status()
     return val;
 }
 
+template<bool do_debug>
 void VDP::register_write(u32 addr, u32 val)
 {
     switch(addr) {
@@ -602,11 +604,11 @@ void VDP::register_write(u32 addr, u32 val)
             io.bg_color = val & 0x0F;
             return;
         case 8:
-            DBG_EVENT(DBG_SMSGG_EVENT_WRITE_HSCROLL);
+            if constexpr (do_debug) DBG_EVENT(DBG_SMSGG_EVENT_WRITE_HSCROLL);
             io.hscroll = val;
             return;
         case 9:
-            DBG_EVENT(DBG_SMSGG_EVENT_WRITE_VSCROLL);
+            if constexpr (do_debug) DBG_EVENT(DBG_SMSGG_EVENT_WRITE_VSCROLL);
             io.vscroll = val;
             return;
         case 10:
@@ -615,6 +617,7 @@ void VDP::register_write(u32 addr, u32 val)
     }
 }
 
+template<bool do_debug>
 void VDP::write_control(u32 val)
 {
     if (latch.control == 0) {
@@ -633,7 +636,12 @@ void VDP::write_control(u32 val)
     }
 
     if (io.code == 2) {
-        register_write((io.address >> 8) & 0x0F, io.address & 0xFF);
+        register_write<do_debug>((io.address >> 8) & 0x0F, io.address & 0xFF);
     }
 }
+
+template void VDP::write_data<false>(u32 val);
+template void VDP::write_data<true>(u32 val);
+template void VDP::write_control<false>(u32 val);
+template void VDP::write_control<true>(u32 val);
 }

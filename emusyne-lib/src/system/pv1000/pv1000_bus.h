@@ -34,7 +34,10 @@ struct core : jsm_system {
     u8 mainbus_in(u16 addr, u8 old, bool has_effect);
     void mainbus_out(u16 addr, u8 val);
 
-    void cycle();
+    template<bool do_debug> void cycle();
+    template<bool do_debug> void run_frame();
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_cycles(u32 howmany);
 
     controller_port controller_ports[2]{};
 
@@ -80,8 +83,8 @@ struct core : jsm_system {
 private:
     void setup_crt(JSM_DISPLAY &d);
     void setup_audio();
-    void sample_audio();
-    void cycle_z80();
+    template<bool do_debug> void sample_audio();
+    template<bool do_debug> void cycle_z80();
 
     void serialize_console(serialized_state &state);
     void serialize_z80(serialized_state &state);

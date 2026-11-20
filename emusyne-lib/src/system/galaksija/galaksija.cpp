@@ -76,14 +76,19 @@ void core::set_audio_ring(audio_output_ring *ring)
 
 u32 core::finish_frame()
 {
-    
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
+    return crt.display->active_draw_buffer;
+}
 
+template<bool do_debug>
+void core::run_frame()
+{
     u64 current_frame = clock.master_frame;
     while (clock.master_frame == current_frame) {
-        core::finish_scanline();
+        run_scanline<do_debug>();
         if (::dbg.do_break) break;
     }
-    return crt.display->active_draw_buffer;
 }
 
 void core::play()
@@ -159,20 +164,34 @@ void core::sample_audio(u32 num_cycles)
 
 u32 core::finish_scanline()
 {
-    
-    u32 cycles_left = MASTER_CYCLES_PER_LINE - crt.x;
-    core::step_master(cycles_left);
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
     return 0;
+}
+
+template<bool do_debug>
+void core::run_scanline()
+{
+    u32 cycles_left = MASTER_CYCLES_PER_LINE - crt.x;
+    run_cycles<do_debug>(cycles_left);
 }
 
 u32 core::step_master(u32 howmany)
 {
-    
-    for (u32 i = 0; i < howmany; i++) {
-        cycle();
-        if (::dbg.do_break) break;
-    }
+    if (::dbg.do_debug) run_cycles<true>(howmany);
+    else run_cycles<false>(howmany);
     return 0;
+}
+
+template<bool do_debug>
+void core::run_cycles(u32 howmany)
+{
+    for (u32 i = 0; i < howmany; i++) {
+        cycle<do_debug>();
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
+    }
 }
 
 void core::load_BIOS(multi_file_set& mfs)

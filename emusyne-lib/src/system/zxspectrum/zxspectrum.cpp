@@ -510,34 +510,49 @@ void core::reset() {
 
 u32 core::finish_frame()
 {
-    u32 current_frame = clock.frames_since_restart;
-    u32 scanlines = 0;
-    while (current_frame == clock.frames_since_restart) {
-        scanlines++;
-        finish_scanline();
-        if (dbg.do_break) break;
-    }
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
     return ula.display->active_draw_buffer;
+}
+
+template<bool do_debug>
+void core::run_frame()
+{
+    u32 current_frame = clock.frames_since_restart;
+    while (current_frame == clock.frames_since_restart) {
+        run_scanline<do_debug>();
+        if (::dbg.do_break) break;
+    }
 }
 
 u32 core::finish_scanline()
 {
-    i32 current_y = clock.ula_y;
-
-    while (current_y == clock.ula_y) {
-        CPU_cycle();
-        ula.cycle();
-        ula.cycle();
-        clock.master_cycles += 2;
-        if (dbg.do_break) break;
-    }
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
     return 0;
 }
 
+template<bool do_debug>
+void core::run_scanline()
+{
+    i32 current_y = clock.ula_y;
+
+    while (current_y == clock.ula_y) {
+        CPU_cycle<do_debug>();
+        ula.cycle();
+        ula.cycle();
+        clock.master_cycles += 2;
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
+    }
+}
+
+template<bool do_debug>
 void core::CPU_cycle()
 {
     //if (clock.contended && ((cpu.pins.Addr - 0x4000) < 0x4000)) return;
-    cpu.cycle<true>();
+    cpu.cycle<do_debug>();
     if (cpu.pins.RD) {
         if (cpu.pins.MRQ) {// read ROM/RAM
             cpu.pins.D = CPU_readmem(cpu.pins.Addr);
@@ -552,24 +567,16 @@ void core::CPU_cycle()
                     fast_load();
                 }
             }
-
-            printif(z80.mem, DBGC_Z80 "\nZXS(%06llu)r   %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
         } else if (cpu.pins.IO && (cpu.pins.M1 == 0)) { // read IO port
             cpu.pins.D = ula.reg_read(cpu.pins.Addr);
-            printif(z80.io, DBGC_Z80"\nZXS(%06llu)in  %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
         }
     }
     if (cpu.pins.WR) {
         if (cpu.pins.MRQ) {// write ROM/RAM
-            if (dbg.do_debug && (cpu.trace.last_cycle != *cpu.trace.cycles)) {
-                cpu.trace.last_cycle = *cpu.trace.cycles;
-                printif(z80.mem, DBGC_Z80 "\nZ80(%06llu)wr  %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
-            }
             CPU_writemem(cpu.pins.Addr, cpu.pins.D);
         }
         else if (cpu.pins.IO) {// write IO
             ula.reg_write(cpu.pins.Addr, cpu.pins.D);
-            printif(z80.io, DBGC_Z80 "\nZ80(%06llu)out %04x   $%02x         TCU:%d" DBGC_RST, *cpu.trace.cycles, cpu.pins.Addr, cpu.pins.D, cpu.regs.TCU);
         }
     }
 }
@@ -579,11 +586,12 @@ u32 core::step_master(u32 howmany)
     i32 todo = (howmany >> 1);
     if (todo == 0) todo = 1;
     for (i32 i = 0; i < todo; i++) {
-        CPU_cycle();;
+        if (::dbg.do_debug) CPU_cycle<true>();
+        else CPU_cycle<false>();
         ula.cycle();
-        ula.cycle();;
+        ula.cycle();
         clock.master_cycles += 2;
-        if (dbg.do_break) break;
+        if (::dbg.do_break) break;
     }
     return 0;
 }

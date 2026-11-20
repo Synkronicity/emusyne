@@ -35,14 +35,14 @@ struct VDP {
     void reset();
     u32 read_hcounter();
     u32 read_data();
-    void write_data(u32 val);
+    template<bool do_debug> void write_data(u32 val);
     u32 read_vcounter();
     u32 read_status();
-    void write_control(u32 val);
+    template<bool do_debug> void write_control(u32 val);
     void set_scanline_kind(u32 vpos);
 
 private:
-    void register_write(u32 addr, u32 val);
+    template<bool do_debug> void register_write(u32 addr, u32 val);
     void new_scanline();
     void new_frame();
     void update_irqs();

@@ -29,7 +29,9 @@ struct core : jsm_system {
     ~core();
     u8 ULA_readmem(u16 addr) const;
     void notify_IRQ(bool level);
-    void CPU_cycle();
+    template<bool do_debug> void CPU_cycle();
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_frame();
     u8 CPU_readmem(u16 addr);
     void CPU_writemem(u16 addr, u8 val);
 

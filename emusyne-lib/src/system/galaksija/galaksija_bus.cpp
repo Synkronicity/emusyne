@@ -176,9 +176,10 @@ void core::reload_shift_register()
     crt.shift_count = 8;
 }
 
+template<bool do_debug>
 void core::cpu_cycle()
 {
-    z80.cycle<true>();
+    z80.cycle<do_debug>();
     if (z80.pins.RD) {
         if (z80.pins.MRQ) {// read ROM/RAM
             z80.pins.D = mainbus_read(z80.pins.Addr, io.open_bus, 1);
@@ -197,11 +198,6 @@ void core::cpu_cycle()
     }
     if (z80.pins.WR) {
         if (z80.pins.MRQ) {// write ROM/RAM
-            if (::dbg.do_debug && (z80.trace.last_cycle != *z80.trace.cycles)) {
-                z80.trace.last_cycle = *z80.trace.cycles;
-                /*printif(z80.mem, DBGC_Z80 "\nZ80(%06llu)wr  %04x   $%02x         TCU:%d" DBGC_RST,
-                        *z80.trace.cycles, z80.pins.Addr, z80.pins.D, z80.regs.TCU);*/
-            }
             mainbus_write(z80.pins.Addr, z80.pins.D);
         } else if (z80.pins.IO) {// write IO
             /*printif(z80.io, DBGC_Z80 "\nZ80(%06llu)out %04x   $%02x         TCU:%d" DBGC_RST,
@@ -210,11 +206,12 @@ void core::cpu_cycle()
     }
 }
 
+template<bool do_debug>
 void core::cycle()
 {
     // Run CPU at clock divisor of 2
     if (clock.z80_divider == 0) {
-        cpu_cycle();
+        cpu_cycle<do_debug>();
     }
     // Lower WAIT if needed
     u32 cx = ROMB_present ? 380 : 382;
@@ -245,4 +242,6 @@ void core::cycle()
 
     clock.master_cycle_count++;
 }
+template void core::cycle<false>();
+template void core::cycle<true>();
 }
