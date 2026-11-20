@@ -200,6 +200,8 @@ struct core {
     JSM_DISPLAY *display{};
 
     bool dbg_attr{};
+    bool inspect_mode{};
+    void select_inspect(bool on);
     struct {
         u8 CMD{};
         struct {
@@ -261,34 +263,35 @@ private:
     void ready_all() { ready_cmd(); ready_recv_dma(); ready_vram_to_CPU(); }
 
     void unready_cmd();
-    void gp0_cmd(u32 cmd);
+    template<bool inspect> void gp0_cmd(u32 cmd);
+    void set_gp0_command_handler();
 
-    void cmd02_quick_rect();
-    void cmd80_vram_copy();
+    template<bool inspect> void cmd02_quick_rect();
+    template<bool inspect> void cmd80_vram_copy();
     void set_cmd_px(i32 y, i32 x);
     void cmdnop() {}
     void load_buffer_reset(u32 x, u32 y, u32 width, u32 height);
-    void gp0_CPU_to_VRAM_continue(u32 cmd);
-    void gp0_CPU_to_VRAM_start();
+    template<bool inspect> void gp0_CPU_to_VRAM_continue(u32 cmd);
+    template<bool inspect> void gp0_CPU_to_VRAM_start();
     void gp0_VRAM_to_CPU_start();
     void gp0_VRAM_to_CPU_continue();
     void gp0_cmd_unhandled();
-    void parse_line(u32 cmd);
-    void parse_polygon(u32 cmd);
-    void parse_rectangle(u32 cmd);
-    void do_draw_line();
-    void do_draw_polyline();
-    void do_draw_polygon();
-    void do_draw_rectangle();
+    template<bool inspect> void parse_line(u32 cmd);
+    template<bool inspect> void parse_polygon(u32 cmd);
+    template<bool inspect> void parse_rectangle(u32 cmd);
+    template<bool inspect> void do_draw_line();
+    template<bool inspect> void do_draw_polyline();
+    template<bool inspect> void do_draw_polygon();
+    template<bool inspect> void do_draw_rectangle();
 
     void bresenham_opaque(RT_POINT2D *v1, RT_POINT2D *v2, u32 color);;
     void bresenham_semi(RT_POINT2D *v1, RT_POINT2D *v2, u32 color);
     void bresenham_shaded_opaque(RT_POINT2D *v1, RT_POINT2D *v2);
 
-    void get_texture_sampler_from_texpage_and_palette(u32 texpage, u32 clut);
+    template<bool inspect> void get_texture_sampler_from_texpage_and_palette(u32 texpage, u32 clut);
 
-    void setpix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask);
-    void semipix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask, bool force);
+    template<bool inspect> void setpix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask);
+    template<bool inspect> void semipix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask, bool force);
     void update_global_texpage(u32 texpage);
     inline u32 ditherP(RT_POINT2D &p)
     {
@@ -313,14 +316,13 @@ private:
         v.y += draw_y_offset;
     }
 
-    tri_draw_func tri_draw_funcs[16];
-    rect_draw_func rect_draw_funcs[8];
-    line_draw_func line_draw_funcs[4];
-    void create_tri_draw_funcs();
-    u16 sample_tex_4bit(i32 u, i32 v);
-    u16 sample_tex_8bit(i32 u, i32 v);
-    u16 sample_tex_15bit(i32 u, i32 v);
-    void uv_coords(i32 &u, i32 &v);
+    static const tri_draw_func tri_draw_funcs[2][16];
+    static const rect_draw_func rect_draw_funcs[2][8];
+    static const line_draw_func line_draw_funcs[2][4];
+    template<bool inspect> u16 sample_tex_4bit(i32 u, i32 v);
+    template<bool inspect> u16 sample_tex_8bit(i32 u, i32 v);
+    template<bool inspect> u16 sample_tex_15bit(i32 u, i32 v);
+    template<bool inspect> void uv_coords(i32 &u, i32 &v);
 
     TEXTURE_SAMPLER gts{};
 #include "drawfuncs.h"

@@ -70,8 +70,7 @@ core::core(PS1::core *parent) : bus(parent)
     display_horiz_end = 0xC00;
     display_line_start = 0x10;
     display_line_end = 0x100;
-    handle_gp0 = &core::gp0_cmd;
-    create_tri_draw_funcs();
+    handle_gp0 = &core::gp0_cmd<false>;
 }
 
 void core::dbg_attr_ensure()
@@ -96,7 +95,7 @@ void core::dbg_decode_texture(u32 texpage, u32 clut, u16 *out, u32 W, u32 H)
     bool save_attr = dbg_attr; dbg_attr = false;
     u32 swx = tx_win_x_mask, swy = tx_win_y_mask;
     tx_win_x_mask = tx_win_y_mask = 0;
-    get_texture_sampler_from_texpage_and_palette(texpage, clut);
+    get_texture_sampler_from_texpage_and_palette<false>(texpage, clut);
     for (u32 y = 0; y < H; y++)
         for (u32 x = 0; x < W; x++)
             out[y * W + x] = (this->*gts.sample)(static_cast<i32>(x), static_cast<i32>(y));
@@ -113,6 +112,7 @@ void core::unready_cmd()
     //printf("\nUready CMD GPUSTAT:%08x", io.GPUSTAT.u);
 }
 
+template<bool inspect>
 void core::cmd02_quick_rect()
 {
     u32 ysize = (CMD[2] >> 16) & 511;
@@ -131,21 +131,25 @@ void core::cmd02_quick_rect()
     //printf("\nX:%d  Y:%d  XS:%d  YS:%d", start_x, start_y, xsize, ysize);
 
     //if (LOG_DRAW_QUADS) console.log('QUICKRECT! COLOR', hex4(BGR), 'X Y', start_x, start_y, 'SZ X SZ Y', xsize, ysize);
-    for (u32 y = start_y; y < end_y && !inspect_skip(); y++) {
-        for (u32 x = start_x; x < end_x; x++) {
-            //if ((x >= draw_area_left) && (x < draw_area_right) && (y >= draw_area_top) && (y < draw_area_bottom)) {
-                u32 ax = x & 1023;
-                u32 ay = y & 511;
-                u32 addr = (2048*ay)+(ax*2);
-                cW16(VRAM, addr & 0xFFFFF, BGR);
-                set_cmd_px(y, x);
-            //}
+    if (!inspect || !inspect_skip()) {
+        for (u32 y = start_y; y < end_y; y++) {
+            for (u32 x = start_x; x < end_x; x++) {
+                //if ((x >= draw_area_left) && (x < draw_area_right) && (y >= draw_area_top) && (y < draw_area_bottom)) {
+                    u32 ax = x & 1023;
+                    u32 ay = y & 511;
+                    u32 addr = (2048*ay)+(ax*2);
+                    cW16(VRAM, addr & 0xFFFFF, BGR);
+                    if constexpr (inspect) set_cmd_px(y, x);
+                //}
+            }
         }
     }
-    if (rec && !rec->empty()) {
-        auto &r = rec->back(); r.nverts = 4; r.first_color = CMD[0] & 0xFFFFFF;
-        r.vx[0] = static_cast<i16>(start_x); r.vy[0] = static_cast<i16>(start_y); r.vx[1] = static_cast<i16>(end_x); r.vy[1] = static_cast<i16>(start_y);
-        r.vx[2] = static_cast<i16>(end_x); r.vy[2] = static_cast<i16>(end_y); r.vx[3] = static_cast<i16>(start_x); r.vy[3] = static_cast<i16>(end_y);
+    if constexpr (inspect) {
+        if (rec && !rec->empty()) {
+            auto &r = rec->back(); r.nverts = 4; r.first_color = CMD[0] & 0xFFFFFF;
+            r.vx[0] = static_cast<i16>(start_x); r.vy[0] = static_cast<i16>(start_y); r.vx[1] = static_cast<i16>(end_x); r.vy[1] = static_cast<i16>(start_y);
+            r.vx[2] = static_cast<i16>(end_x); r.vy[2] = static_cast<i16>(end_y); r.vx[3] = static_cast<i16>(start_x); r.vy[3] = static_cast<i16>(end_y);
+        }
     }
 }
 
@@ -154,9 +158,10 @@ static inline i32 mksigned11(u32 v)
     return sign_extend<11>(v);
 }
 
+template<bool inspect>
 u16 core::sample_tex_4bit(i32 u, i32 v)
 {
-    uv_coords(u, v);
+    uv_coords<inspect>(u, v);
     u32 addr = gts.base_addr;
     addr += v*2048; // 2048 bytes per line
     addr += u >> 1; // half of x, since we are 4-bit
@@ -164,42 +169,56 @@ u16 core::sample_tex_4bit(i32 u, i32 v)
     if ((u & 1) == 0) d &= 0x0F;
     else d = (d & 0xF0) >> 4;
 
-    if (dbg_attr) { dbg.smp.has = 0x80000000; dbg.smp.y = addr >> 11; dbg.smp.x = (addr >> 1) % 2048; dbg.smp.val = d; dbg.smp.depth = 4; }
+    if constexpr (inspect) {
+        if (dbg_attr) { dbg.smp.has = 0x80000000; dbg.smp.y = addr >> 11; dbg.smp.x = (addr >> 1) % 2048; dbg.smp.val = d; dbg.smp.depth = 4; }
+    }
     addr = (gts.clut_addr + (d*2));
     u16 r = cR16(gts.VRAM, addr & 0xFFFFF);
-    if (dbg_attr) dbg.smp.clut_sample = r;
+    if constexpr (inspect) {
+        if (dbg_attr) dbg.smp.clut_sample = r;
+    }
     return r;
 }
 
+template<bool inspect>
 u16 core::sample_tex_8bit(i32 u, i32 v)
 {
-    uv_coords(u, v);
+    uv_coords<inspect>(u, v);
     u32 addr = (gts.base_addr + (v<<11) + u);
     u32 d = cR8(gts.VRAM, addr);
 
     u16 r = cR16(gts.VRAM, (gts.clut_addr + (d*2)) & 0xFFFFF);
-    if (dbg_attr) { dbg.smp.has = 0x80000000; dbg.smp.y = addr >> 11; dbg.smp.x = (addr >> 1) % 1024; dbg.smp.val = d; dbg.smp.depth = 8; dbg.smp.clut_sample = r; }
+    if constexpr (inspect) {
+        if (dbg_attr) { dbg.smp.has = 0x80000000; dbg.smp.y = addr >> 11; dbg.smp.x = (addr >> 1) % 1024; dbg.smp.val = d; dbg.smp.depth = 8; dbg.smp.clut_sample = r; }
+    }
     return r;
 }
 
+template<bool inspect>
 void core::uv_coords(i32 &u, i32 &v) {
 
     u &= 0xFF;
     v &= 0xFF;
     u = (u & ~tx_win_x_mask) | (tx_win_x_mask & tx_win_x_offset);
     v = (v & ~tx_win_y_mask) | (tx_win_y_mask & tx_win_y_offset);
-    if (dbg_attr) dbg.smp.uv = (v << 8) | u;
+    if constexpr (inspect) {
+        if (dbg_attr) dbg.smp.uv = (v << 8) | u;
+    }
 }
 
+template<bool inspect>
 u16 core::sample_tex_15bit(i32 u, i32 v)
 {
-    uv_coords(u, v);
+    uv_coords<inspect>(u, v);
     u32 addr = gts.base_addr + (v<<11) + (u<<1);
     u16 d = cR16(gts.VRAM, addr & 0xFFFFF);
-    if (dbg_attr) { dbg.smp.has = 0x80000000; dbg.smp.y = addr >> 11; dbg.smp.x = (addr >> 1) % 1024; dbg.smp.depth = 15; dbg.smp.val = d; dbg.smp.clut_sample = d; }
+    if constexpr (inspect) {
+        if (dbg_attr) { dbg.smp.has = 0x80000000; dbg.smp.y = addr >> 11; dbg.smp.x = (addr >> 1) % 1024; dbg.smp.depth = 15; dbg.smp.val = d; dbg.smp.clut_sample = d; }
+    }
     return d;
 }
 
+template<bool inspect>
 void core::get_texture_sampler_from_texpage_and_palette(u32 texpage, u32 clut)
 {
     u32 clx = (clut & 0x3F) << 4;
@@ -209,19 +228,21 @@ void core::get_texture_sampler_from_texpage_and_palette(u32 texpage, u32 clut)
 
     u32 tx_x = texpage & 15; // bits 0-3
     u32 tx_y = (texpage >> 4) & 1; // bit 4
-    if (dbg_attr) { dbg.smp.clut = (clut & 0xFFFF) | (texpage << 16); dbg.smp.clutaddr = clut_addr; }
+    if constexpr (inspect) {
+        if (dbg_attr) { dbg.smp.clut = (clut & 0xFFFF) | (texpage << 16); dbg.smp.clutaddr = clut_addr; }
+    }
     gts.mk_new(tx_x, tx_y, clut_addr, this);
     gts.semi_mode = (texpage >> 5) & 3; // bit 5-6
     u32 tdepth = (texpage >> 7) & 3; // bit 7-8
     switch(tdepth) {
         case 0:
-            gts.sample = &core::sample_tex_4bit;
+            gts.sample = &core::sample_tex_4bit<inspect>;
             break;
         case 1:
-            gts.sample = &core::sample_tex_8bit;
+            gts.sample = &core::sample_tex_8bit<inspect>;
             break;
         case 2:
-            gts.sample = &core::sample_tex_15bit;
+            gts.sample = &core::sample_tex_15bit<inspect>;
             break;
         case 3:
             default:
@@ -237,6 +258,7 @@ void core::update_global_texpage(u32 texpage_in) {
     io.GPUSTAT.texture_page_colors = (texpage_in >> 7) & 3;
 }
 
+template<bool inspect>
 void core::parse_polygon(u32 cmd) {
 #define GBIT(n) ((cmd >> n) & 1)
     parse.parse.goraud = GBIT(28);
@@ -264,11 +286,12 @@ void core::parse_polygon(u32 cmd) {
     if (parse.parse.textured) a += parse.num_verts;
 
     parse.cmd_arg_num = a;
-    parse.tri_func = tri_draw_funcs[parse.draw.semi_transparent << 3 | parse.draw.goraud << 2 | parse.draw.textured << 1 | io.GPUSTAT.dither];
+    parse.tri_func = tri_draw_funcs[inspect][parse.draw.semi_transparent << 3 | parse.draw.goraud << 2 | parse.draw.textured << 1 | io.GPUSTAT.dither];
 
-    current_ins = &core::do_draw_polygon;
+    current_ins = &core::do_draw_polygon<inspect>;
 }
 
+template<bool inspect>
 void core::parse_rectangle(u32 cmd) {
 #define GBIT(n) ((cmd >> n) & 1)
     parse.parse.goraud = 0;
@@ -299,11 +322,12 @@ void core::parse_rectangle(u32 cmd) {
     if (parse.parse.textured) a++;
     parse.cmd_arg_num = a;
     parse.parse.modulated &= parse.parse.textured;
-    parse.rect_func = rect_draw_funcs[parse.parse.semi_transparent << 2 | parse.parse.textured << 1 | parse.parse.modulated];
+    parse.rect_func = rect_draw_funcs[inspect][parse.parse.semi_transparent << 2 | parse.parse.textured << 1 | parse.parse.modulated];
 
-    current_ins = &core::do_draw_rectangle;
+    current_ins = &core::do_draw_rectangle<inspect>;
 }
 
+template<bool inspect>
 void core::parse_line(u32 cmd) {
 #define GBIT(n) ((cmd >> n) & 1)
     parse.parse.goraud = GBIT(28);
@@ -314,18 +338,21 @@ void core::parse_line(u32 cmd) {
         parse.num_verts = 1;
         parse.cmd_arg_index = 1;
         parse.cmd_arg_num = 1;
-        current_ins = &core::do_draw_line;
+        current_ins = &core::do_draw_line<inspect>;
     }
     else {
         parse.cmd_arg_num = 3 + parse.parse.goraud;
-        current_ins = &core::do_draw_line;
+        current_ins = &core::do_draw_line<inspect>;
     }
-    parse.line_func = line_draw_funcs[parse.parse.semi_transparent << 1 | parse.parse.goraud];
+    parse.line_func = line_draw_funcs[inspect][parse.parse.semi_transparent << 1 | parse.parse.goraud];
 }
 
+template<bool inspect>
 void core::do_draw_line() {
     u32 color = CMD[0] & 0xFFFFFF;
-    if (dbg_attr) dbg.smp.first_color = color;
+    if constexpr (inspect) {
+        if (dbg_attr) dbg.smp.first_color = color;
+    }
     xy_from_cmd(V0, CMD[1]);
     V0.color24_from_cmd(CMD[0]);
     u32 a = 2;
@@ -334,17 +361,22 @@ void core::do_draw_line() {
     xy_from_cmd(V1, CMD[a]);
 
     (this->*parse.line_func)(&V0, &V1, color);
-    if (rec && !rec->empty()) {
-        auto &r = rec->back(); r.nverts = 2; r.first_color = color;
-        r.vx[0] = static_cast<i16>(V0.x); r.vy[0] = static_cast<i16>(V0.y); r.vx[1] = static_cast<i16>(V1.x); r.vy[1] = static_cast<i16>(V1.y);
+    if constexpr (inspect) {
+        if (rec && !rec->empty()) {
+            auto &r = rec->back(); r.nverts = 2; r.first_color = color;
+            r.vx[0] = static_cast<i16>(V0.x); r.vy[0] = static_cast<i16>(V0.y); r.vx[1] = static_cast<i16>(V1.x); r.vy[1] = static_cast<i16>(V1.y);
+        }
     }
 }
 
+template<bool inspect>
 void core::do_draw_polygon() {
     // TODO: do it right! lol
     i32 idx = 0;
     u32 color = CMD[0] & 0xFFFFFF;
-    if (dbg_attr) dbg.smp.first_color = color;
+    if constexpr (inspect) {
+        if (dbg_attr) dbg.smp.first_color = color;
+    }
     RT_POINT2D*Vs[4] = {&V0, &V1, &V2, &V3};
     u32 texpage = 0, clut = 0;
     for (u32 i = 0; i < parse.num_verts; i++) {
@@ -364,24 +396,27 @@ void core::do_draw_polygon() {
     assert(idx==parse.cmd_arg_num);
     if (parse.parse.textured) {
         update_global_texpage(texpage);
-        get_texture_sampler_from_texpage_and_palette(texpage, clut);
+        get_texture_sampler_from_texpage_and_palette<inspect>(texpage, clut);
         if (!parse.parse.modulated) color = 0x808080;
     }
     (this->*parse.tri_func)(&V0, &V1, &V2, color);
     if (parse.num_verts == 4) {
         (this->*parse.tri_func)(&V1, &V2, &V3, color);
     }
-    if (rec && !rec->empty()) {
-        auto &r = rec->back();
-        r.nverts = parse.num_verts;
-        r.first_color = CMD[0] & 0xFFFFFF;
-        if (parse.parse.textured) { r.texpage = texpage; r.clut = clut; }
-        RT_POINT2D *Vr[4] = {&V0, &V1, &V2, &V3};
-        for (u32 i = 0; i < parse.num_verts && i < 4; i++) { r.vx[i] = static_cast<i16>(Vr[i]->x); r.vy[i] = static_cast<i16>(Vr[i]->y); }
+    if constexpr (inspect) {
+        if (rec && !rec->empty()) {
+            auto &r = rec->back();
+            r.nverts = parse.num_verts;
+            r.first_color = CMD[0] & 0xFFFFFF;
+            if (parse.parse.textured) { r.texpage = texpage; r.clut = clut; }
+            RT_POINT2D *Vr[4] = {&V0, &V1, &V2, &V3};
+            for (u32 i = 0; i < parse.num_verts && i < 4; i++) { r.vx[i] = static_cast<i16>(Vr[i]->x); r.vy[i] = static_cast<i16>(Vr[i]->y); }
+        }
     }
 }
 
 
+template<bool inspect>
 void core::cmd80_vram_copy()
 {
     u32 src_y = CMD[1] >> 16;
@@ -394,7 +429,8 @@ void core::cmd80_vram_copy()
     printf("\nGP0 cmd80 copy from %d,%d to %d,%d size:%d,%d", src_x, src_y, dest_x,dest_y, width, height);
 #endif
 
-    for (u32 row = 0; row < height && !inspect_skip(); row++) {
+    if (inspect && inspect_skip()) return;
+    for (u32 row = 0; row < height; row++) {
         for (u32 col = 0; col < width; col++) {
             u32 vram_x = (src_x + col) & 1023;
             u32 vram_y = (src_y + row) & 511;
@@ -410,23 +446,26 @@ void core::cmd80_vram_copy()
                 if (t & 0x8000) continue;
             }
             cW16(VRAM, vram_idx & 0xFFFFF, v | force_set_mask);
-            set_cmd_px(vram_y, vram_x);
+            if constexpr (inspect) set_cmd_px(vram_y, vram_x);
         }
     }
 
     //printf("\nCOPY VRAM %d,%d to %d,%d size:%d,%d");
 }
 
+template<bool inspect>
 void core::do_draw_rectangle() {
     u32 color = CMD[0] & 0xFFFFFF;
-    if (dbg_attr) dbg.smp.first_color = color;
+    if constexpr (inspect) {
+        if (dbg_attr) dbg.smp.first_color = color;
+    }
     xy_from_cmd(V0, CMD[1]);
     u32 a = 2;
     i32 clut;
     if (parse.parse.textured) {
         V0.uv_from_cmd(CMD[a]);
         clut = CMD[a] >> 16;
-        get_texture_sampler_from_texpage_and_palette(TEXPAGE, clut);
+        get_texture_sampler_from_texpage_and_palette<inspect>(TEXPAGE, clut);
 
         a++;
     }
@@ -439,11 +478,13 @@ void core::do_draw_rectangle() {
     V1.y = V0.y + parse.draw.height;
 
     (this->*parse.rect_func)(&V0, &V1, color);
-    if (rec && !rec->empty()) {
-        auto &r = rec->back(); r.nverts = 4; r.first_color = CMD[0] & 0xFFFFFF;
-        if (parse.parse.textured) { r.texpage = TEXPAGE; r.clut = static_cast<u32>(clut); }
-        r.vx[0] = static_cast<i16>(V0.x); r.vy[0] = static_cast<i16>(V0.y); r.vx[1] = static_cast<i16>(V1.x); r.vy[1] = static_cast<i16>(V0.y);
-        r.vx[2] = static_cast<i16>(V1.x); r.vy[2] = static_cast<i16>(V1.y); r.vx[3] = static_cast<i16>(V0.x); r.vy[3] = static_cast<i16>(V1.y);
+    if constexpr (inspect) {
+        if (rec && !rec->empty()) {
+            auto &r = rec->back(); r.nverts = 4; r.first_color = CMD[0] & 0xFFFFFF;
+            if (parse.parse.textured) { r.texpage = TEXPAGE; r.clut = static_cast<u32>(clut); }
+            r.vx[0] = static_cast<i16>(V0.x); r.vy[0] = static_cast<i16>(V0.y); r.vx[1] = static_cast<i16>(V1.x); r.vy[1] = static_cast<i16>(V0.y);
+            r.vx[2] = static_cast<i16>(V1.x); r.vy[2] = static_cast<i16>(V1.y); r.vx[3] = static_cast<i16>(V0.x); r.vy[3] = static_cast<i16>(V1.y);
+        }
     }
 }
 
@@ -479,14 +520,18 @@ void core::gp0_VRAM_to_CPU_continue() {
     if (gp0_transfer_remaining <= 0) {
         //printf("\nVRAM TO CPU: 0 TRANSFER REMAINING!");
         current_ins = nullptr;
-        handle_gp0 = &core::gp0_cmd;
+        set_gp0_command_handler();
         VRAM_to_CPU_in_progress = false;
         ready_cmd();
     }
 }
 
+template<bool inspect>
 void core::gp0_CPU_to_VRAM_continue(u32 cmd)
 {
+    if constexpr (inspect) {
+        if (!is_replay && bus->gpu_cap.enabled) bus->gpu_cap.inflight.push_back(cmd);
+    }
     for (u32 i = 0; i < 2; i++) {
         u32 px = cmd & 0xFFFF;
         cmd >>= 16;
@@ -500,7 +545,7 @@ void core::gp0_CPU_to_VRAM_continue(u32 cmd)
             if (v & 0x8000) continue;
         }
         cW16(VRAM, addr, px | force_set_mask);
-        set_cmd_px(ay, ax);
+        if constexpr (inspect) set_cmd_px(ay, ax);
 
         load_buffer.img_x++;
         if ((load_buffer.img_x) >= (load_buffer.width)) {
@@ -512,7 +557,7 @@ void core::gp0_CPU_to_VRAM_continue(u32 cmd)
     if (gp0_transfer_remaining <= 0) {
         //printf("\nCPU TO VRAM: 0 TRANSFER REMAINING!");
         current_ins = nullptr;
-        handle_gp0 = &core::gp0_cmd;
+        handle_gp0 = &core::gp0_cmd<inspect>;
         ready_cmd();
         //unready_recv_dma();
     }
@@ -543,6 +588,7 @@ void core::gp0_VRAM_to_CPU_start() {
 
 }
 
+template<bool inspect>
 void core::gp0_CPU_to_VRAM_start()
 {
     unready_cmd();
@@ -566,7 +612,7 @@ void core::gp0_CPU_to_VRAM_start()
 #endif
     if (gp0_transfer_remaining > 0) {
         load_buffer_reset(x, y, width, height);
-        handle_gp0 = &core::gp0_CPU_to_VRAM_continue;
+        handle_gp0 = &core::gp0_CPU_to_VRAM_continue<inspect>;
     } else {
         printf("\nBad size image load: 0?");
         current_ins = nullptr;
@@ -586,20 +632,26 @@ void core::new_frame() {
 }
 
 void core::write_gp0(u32 cmd) {
-    if (!is_replay && bus->gpu_cap.enabled) bus->gpu_cap.inflight.push_back(cmd);
     (this->*handle_gp0)(cmd);
 }
 
+void core::set_gp0_command_handler()
+{
+    handle_gp0 = inspect_mode ? &core::gp0_cmd<true> : &core::gp0_cmd<false>;
+}
+
+template<bool inspect>
 void core::gp0_cmd(u32 cmd) {
+    if constexpr (inspect) {
+        if (!is_replay && bus->gpu_cap.enabled) bus->gpu_cap.inflight.push_back(cmd);
+    }
     if (VRAM_to_CPU_in_progress) {
         printf("\nWARN CMD DURING VRAM TO CPU!?");
     }
-    static bool bad = false;
-    if (bad) { printf("\nVAL %08x", cmd); }
     if (parse.polyline_verts) {
         if ((cmd & 0xF000F000) == 0x50005000) {
             parse.polyline_verts = false;
-            do_draw_polyline();
+            do_draw_polyline<inspect>();
             parse.cmd_arg_index = 0;
             current_ins = nullptr;
             return;
@@ -621,45 +673,49 @@ void core::gp0_cmd(u32 cmd) {
             parse.cmd_arg_index = 0;
         }
     } else {
-        if (rec) {
-            cur_cmd_index = static_cast<u32>(rec->size());
-            GP0_CMD_REC r{};
-            r.word_off = replay_word_pos;
-            r.cmd = cmd >> 24;
-            u32 top3 = cmd >> 29;
-            switch (top3) {
-                case 0b001: r.kind = GK_POLY; r.goraud = (cmd >> 28) & 1; r.textured = (cmd >> 26) & 1;
-                            r.semi = (cmd >> 25) & 1; r.raw = (cmd >> 24) & 1; break;
-                case 0b010: r.kind = GK_LINE; r.goraud = (cmd >> 28) & 1; r.semi = (cmd >> 25) & 1; break;
-                case 0b011: r.kind = GK_RECT; r.textured = (cmd >> 26) & 1; r.semi = (cmd >> 25) & 1;
-                            r.raw = (cmd >> 24) & 1; break;
-                case 0b100: r.kind = GK_COPY; break;
-                case 0b101: r.kind = GK_CPU2VRAM; break;
-                case 0b110: r.kind = GK_VRAM2CPU; break;
-                default: r.kind = ((cmd >> 24) == 0x02) ? GK_FILL : GK_OTHER; break;
+        if constexpr (inspect) {
+            if (rec) {
+                cur_cmd_index = static_cast<u32>(rec->size());
+                GP0_CMD_REC r{};
+                r.word_off = replay_word_pos;
+                r.cmd = cmd >> 24;
+                u32 top3 = cmd >> 29;
+                switch (top3) {
+                    case 0b001: r.kind = GK_POLY; r.goraud = (cmd >> 28) & 1; r.textured = (cmd >> 26) & 1;
+                                r.semi = (cmd >> 25) & 1; r.raw = (cmd >> 24) & 1; break;
+                    case 0b010: r.kind = GK_LINE; r.goraud = (cmd >> 28) & 1; r.semi = (cmd >> 25) & 1; break;
+                    case 0b011: r.kind = GK_RECT; r.textured = (cmd >> 26) & 1; r.semi = (cmd >> 25) & 1;
+                                r.raw = (cmd >> 24) & 1; break;
+                    case 0b100: r.kind = GK_COPY; break;
+                    case 0b101: r.kind = GK_CPU2VRAM; break;
+                    case 0b110: r.kind = GK_VRAM2CPU; break;
+                    default: r.kind = ((cmd >> 24) == 0x02) ? GK_FILL : GK_OTHER; break;
+                }
+                rec->push_back(r);
+            } else {
+                cur_cmd_index++;
             }
-            rec->push_back(r);
-        } else {
-            cur_cmd_index++;
         }
         CMD[0] = cmd;
-        if (dbg_attr) { dbg.smp.clut = 0; dbg.smp.has = 0; dbg.CMD = cmd >> 24; }
+        if constexpr (inspect) {
+            if (dbg_attr) { dbg.smp.clut = 0; dbg.smp.has = 0; dbg.CMD = cmd >> 24; }
+        }
         parse.cmd_arg_index = 1;
         parse.cmd_arg_num = 1;
         parse.polyline_verts = false;
         u32 cmdr = cmd >> 29;
         switch (cmdr) {
             case 0b001: // polygon
-                parse_polygon(cmd);
+                parse_polygon<inspect>(cmd);
                 return;
             case 0b010: // line
-                parse_line(cmd);
+                parse_line<inspect>(cmd);
                 return;
             case 0b011: // rectangle
-                parse_rectangle(cmd);
+                parse_rectangle<inspect>(cmd);
                 return;
             case 0b100: // VRAM-to-VRAM
-                current_ins = &core::cmd80_vram_copy;
+                current_ins = &core::cmd80_vram_copy<inspect>;
                 parse.cmd_arg_num = 4;
                 return;
             case 0b110: // VRAM-to-CPU
@@ -667,7 +723,7 @@ void core::gp0_cmd(u32 cmd) {
                 parse.cmd_arg_num = 3;
                 return;
             case 0b101: // CPU-to-VRAM
-                current_ins = &core::gp0_CPU_to_VRAM_start;
+                current_ins = &core::gp0_CPU_to_VRAM_start<inspect>;
                 parse.cmd_arg_num = 3;
                 return;
             default:
@@ -678,7 +734,9 @@ void core::gp0_cmd(u32 cmd) {
         printf("\n(GPU) CMD %02x", cmdr);
 #endif
         if ((cmdr >= 0x03) && (cmdr < 0x1F)) cmdr = 0;
-        if (dbg_attr) dbg.CMD = cmdr;
+        if constexpr (inspect) {
+            if (dbg_attr) dbg.CMD = cmdr;
+        }
         switch(cmdr) {
             case 0x00: // NOP
             case 0x01: // Clear cache (not implemented)
@@ -696,7 +754,7 @@ void core::gp0_cmd(u32 cmd) {
                 break;
             case 0x02: // Quick Rectangle
                 //console.log('Quick rectangle!');
-                current_ins = &core::cmd02_quick_rect;
+                current_ins = &core::cmd02_quick_rect<inspect>;
                 parse.cmd_arg_num = 3;
                 break;
                 //case 0x21: // ??
@@ -765,7 +823,6 @@ void core::gp0_cmd(u32 cmd) {
                 break;
             default:
                 printf("\nUnknown GP0 command %08x", cmd);
-                bad = true;
                 dbg_break("BAD GP0 CMD", 0);
                 break;
         }
@@ -780,9 +837,12 @@ void core::reset()
     bus->dotclock_change();
 }
 
+template<bool inspect>
 void core::do_draw_polyline() {
     u32 first_color = CMD[0] & 0xFFFFFF;
-    if (dbg_attr) dbg.smp.first_color = first_color;
+    if constexpr (inspect) {
+        if (dbg_attr) dbg.smp.first_color = first_color;
+    }
     // Go through all the args
     u32 num_points = parse.parse.goraud ? (parse.cmd_arg_index >> 1) : (parse.cmd_arg_index - 1);
     i32 idx = 0;
@@ -855,7 +915,7 @@ void core::write_gp1(u32 cmd)
             display_line_start = 0x10;
             display_line_end = 0x100;
             io.GPUSTAT.display_area_24bit = 0;
-            handle_gp0 = &core::gp0_cmd;
+            set_gp0_command_handler();
             current_ins = nullptr;
             parse.cmd_arg_index = 0;
             //clear_FIFO();
@@ -866,7 +926,7 @@ void core::write_gp1(u32 cmd)
             // TODO: remember to flush GPU texture cache
             break;
         case 0x01:
-            handle_gp0 = &core::gp0_cmd;
+            set_gp0_command_handler();
             current_ins = nullptr;
             parse.cmd_arg_index = 0;
             gp0_transfer_remaining = 0;
@@ -1024,40 +1084,121 @@ u32 core::get_gpustat()
     return io.GPUSTAT.u;
 }
 
-void core::create_tri_draw_funcs() {
-    // semi_transparent << 3 | goraud << 2 | textured << 1 | dither
-    tri_draw_funcs[0] = &core::draw_tri<false, false, false, false>; // 0000
-    tri_draw_funcs[1] = &core::draw_tri<false, false, false, true>; // 0001
-    tri_draw_funcs[2] = &core::draw_tri<false, false, true, false>; // 0010
-    tri_draw_funcs[3] = &core::draw_tri<false, false, true, true>; // 0011
-    tri_draw_funcs[4] = &core::draw_tri<false, true, false, false>; // 0100
-    tri_draw_funcs[5] = &core::draw_tri<false, true, false, true>; // 0101
-    tri_draw_funcs[6] = &core::draw_tri<false, true, true, false>; // 0110
-    tri_draw_funcs[7] = &core::draw_tri<false, true, true, true>; // 0111
-    tri_draw_funcs[8] = &core::draw_tri<true, false, false, false>; // 1000
-    tri_draw_funcs[9] = &core::draw_tri<true, false, false, true>; // 1001
-    tri_draw_funcs[10] = &core::draw_tri<true, false, true, false>; // 1010
-    tri_draw_funcs[11] = &core::draw_tri<true, false, true, true>; // 1011
-    tri_draw_funcs[12] = &core::draw_tri<true, true, false, false>; // 1100
-    tri_draw_funcs[13] = &core::draw_tri<true, true, false, true>; // 1101
-    tri_draw_funcs[14] = &core::draw_tri<true, true, true, false>; // 1110
-    tri_draw_funcs[15] = &core::draw_tri<true, true, true, true>; // 1111
+const tri_draw_func core::tri_draw_funcs[2][16] = {
+    {
+        &core::draw_tri<false, false, false, false, false>,
+        &core::draw_tri<false, false, false, true, false>,
+        &core::draw_tri<false, false, true, false, false>,
+        &core::draw_tri<false, false, true, true, false>,
+        &core::draw_tri<false, true, false, false, false>,
+        &core::draw_tri<false, true, false, true, false>,
+        &core::draw_tri<false, true, true, false, false>,
+        &core::draw_tri<false, true, true, true, false>,
+        &core::draw_tri<true, false, false, false, false>,
+        &core::draw_tri<true, false, false, true, false>,
+        &core::draw_tri<true, false, true, false, false>,
+        &core::draw_tri<true, false, true, true, false>,
+        &core::draw_tri<true, true, false, false, false>,
+        &core::draw_tri<true, true, false, true, false>,
+        &core::draw_tri<true, true, true, false, false>,
+        &core::draw_tri<true, true, true, true, false>,
+    },
+    {
+        &core::draw_tri<false, false, false, false, true>,
+        &core::draw_tri<false, false, false, true, true>,
+        &core::draw_tri<false, false, true, false, true>,
+        &core::draw_tri<false, false, true, true, true>,
+        &core::draw_tri<false, true, false, false, true>,
+        &core::draw_tri<false, true, false, true, true>,
+        &core::draw_tri<false, true, true, false, true>,
+        &core::draw_tri<false, true, true, true, true>,
+        &core::draw_tri<true, false, false, false, true>,
+        &core::draw_tri<true, false, false, true, true>,
+        &core::draw_tri<true, false, true, false, true>,
+        &core::draw_tri<true, false, true, true, true>,
+        &core::draw_tri<true, true, false, false, true>,
+        &core::draw_tri<true, true, false, true, true>,
+        &core::draw_tri<true, true, true, false, true>,
+        &core::draw_tri<true, true, true, true, true>,
+    },
+};
 
-    // semi-transparent << 2 | textured << 1 | modulated
-    rect_draw_funcs[0] = &core::draw_rect<false, false, false>; // 000
-    rect_draw_funcs[1] = &core::draw_rect<false, false, true>; // 001
-    rect_draw_funcs[2] = &core::draw_rect<false, true, false>; // 010
-    rect_draw_funcs[3] = &core::draw_rect<false, true, true>; // 011
-    rect_draw_funcs[4] = &core::draw_rect<true, false, false>; // 100
-    rect_draw_funcs[5] = &core::draw_rect<true, false, true>; // 101
-    rect_draw_funcs[6] = &core::draw_rect<true, true, false>; // 110
-    rect_draw_funcs[7] = &core::draw_rect<true, true, true>; // 111
+const rect_draw_func core::rect_draw_funcs[2][8] = {
+    {
+        &core::draw_rect<false, false, false, false>,
+        &core::draw_rect<false, false, true, false>,
+        &core::draw_rect<false, true, false, false>,
+        &core::draw_rect<false, true, true, false>,
+        &core::draw_rect<true, false, false, false>,
+        &core::draw_rect<true, false, true, false>,
+        &core::draw_rect<true, true, false, false>,
+        &core::draw_rect<true, true, true, false>,
+    },
+    {
+        &core::draw_rect<false, false, false, true>,
+        &core::draw_rect<false, false, true, true>,
+        &core::draw_rect<false, true, false, true>,
+        &core::draw_rect<false, true, true, true>,
+        &core::draw_rect<true, false, false, true>,
+        &core::draw_rect<true, false, true, true>,
+        &core::draw_rect<true, true, false, true>,
+        &core::draw_rect<true, true, true, true>,
+    },
+};
 
-    // semi_transparent << 1 | goraud
-    line_draw_funcs[0] = &core::draw_line<false, false>;
-    line_draw_funcs[1] = &core::draw_line<false, true>;
-    line_draw_funcs[2] = &core::draw_line<true, false>;
-    line_draw_funcs[3] = &core::draw_line<true, true>;
+const line_draw_func core::line_draw_funcs[2][4] = {
+    {
+        &core::draw_line<false, false, false>,
+        &core::draw_line<false, true, false>,
+        &core::draw_line<true, false, false>,
+        &core::draw_line<true, true, false>,
+    },
+    {
+        &core::draw_line<false, false, true>,
+        &core::draw_line<false, true, true>,
+        &core::draw_line<true, false, true>,
+        &core::draw_line<true, true, true>,
+    },
+};
+
+template<typename F, size_t N>
+static void swap_variant(F &f, const F (&from)[N], const F (&to)[N])
+{
+    for (size_t i = 0; i < N; i++) {
+        if (f == from[i]) {
+            f = to[i];
+            return;
+        }
+    }
+}
+
+void core::select_inspect(bool on)
+{
+    if (on == inspect_mode) return;
+    inspect_mode = on;
+    const u32 from = on ? 0 : 1, to = on ? 1 : 0;
+    static constexpr void (core::*gp0_handlers[2][2])(u32) = {
+        {&core::gp0_cmd<false>, &core::gp0_CPU_to_VRAM_continue<false>},
+        {&core::gp0_cmd<true>, &core::gp0_CPU_to_VRAM_continue<true>},
+    };
+    static constexpr void (core::*commands[2][7])() = {
+        {&core::do_draw_polygon<false>, &core::do_draw_rectangle<false>, &core::do_draw_line<false>,
+         &core::do_draw_polyline<false>, &core::cmd80_vram_copy<false>, &core::gp0_CPU_to_VRAM_start<false>,
+         &core::cmd02_quick_rect<false>},
+        {&core::do_draw_polygon<true>, &core::do_draw_rectangle<true>, &core::do_draw_line<true>,
+         &core::do_draw_polyline<true>, &core::cmd80_vram_copy<true>, &core::gp0_CPU_to_VRAM_start<true>,
+         &core::cmd02_quick_rect<true>},
+    };
+    static constexpr texture_sample_func samplers[2][3] = {
+        {&core::sample_tex_4bit<false>, &core::sample_tex_8bit<false>, &core::sample_tex_15bit<false>},
+        {&core::sample_tex_4bit<true>, &core::sample_tex_8bit<true>, &core::sample_tex_15bit<true>},
+    };
+    swap_variant(handle_gp0, gp0_handlers[from], gp0_handlers[to]);
+    swap_variant(current_ins, commands[from], commands[to]);
+    swap_variant(gts.sample, samplers[from], samplers[to]);
+    swap_variant(parse.tri_func, tri_draw_funcs[from], tri_draw_funcs[to]);
+    swap_variant(parse.rect_func, rect_draw_funcs[from], rect_draw_funcs[to]);
+    swap_variant(parse.line_func, line_draw_funcs[from], line_draw_funcs[to]);
 }
 
 }

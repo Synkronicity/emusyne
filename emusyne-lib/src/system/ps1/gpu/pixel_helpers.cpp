@@ -13,9 +13,12 @@ namespace PS1::GPU {
 #define DOX (x)
 
 
+template<bool inspect>
 void core::setpix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask)
 {
-    if (inspect_skip()) return;
+    if constexpr (inspect) {
+        if (inspect_skip()) return;
+    }
     // VRAM is 512 1024-wide 16-bit words. so 2048 bytes per line
     i32 ry = DOY;
     i32 rx = DOX;
@@ -32,8 +35,11 @@ void core::setpix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask)
     //if ((ry == 244) && (rx == 656) && ((color | mask_bit) == 0x6956)) printf("\nSET1 %04x", color | mask_bit);
 
     cW16(VRAM, addr, color | mask_bit);
-    set_cmd_px(ry, rx);
+    if constexpr (inspect) set_cmd_px(ry, rx);
 }
+
+template void core::setpix_split<false>(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask);
+template void core::setpix_split<true>(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask);
 
 static inline u32 BLEND1(u32 b, u32 f)
 {
@@ -141,9 +147,12 @@ static u32 blend_semi15_split(u32 mode, u32 b, u32 f_r, u32 f_g, u32 f_b)
     return (o_b << 10) | (o_g << 5) | o_r;
 }
 
+template<bool inspect>
 void core::semipix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask, bool force)
 {
-    if (inspect_skip()) return;
+    if constexpr (inspect) {
+        if (inspect_skip()) return;
+    }
     // VRAM is 512 1024-wide 16-bit words. so 2048 bytes per line
     i32 ry = DOY;
     i32 rx = DOX;
@@ -172,8 +181,11 @@ void core::semipix_split(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask, bool f
     u32 mask_bit = tex_mask | force_set_mask;
     //if ((ry == 244) && (rx == 656) && ((color | mask_bit) == 0x6956)) printf("\nSET2 %04x", color | mask_bit);
     cW16(VRAM, addr, color | mask_bit);
-    set_cmd_px(ry, rx);
+    if constexpr (inspect) set_cmd_px(ry, rx);
 }
+
+template void core::semipix_split<false>(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask, bool force);
+template void core::semipix_split<true>(i32 y, i32 x, u32 r, u32 g, u32 b, u32 tex_mask, bool force);
 
 void core::set_cmd_px(i32 y, i32 x) {
     u32 bufaddr = ((y & 511) * 1024) + (x & 1023);

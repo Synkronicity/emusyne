@@ -374,7 +374,7 @@ void core::gpu_capture_finalize(bool flip_aligned)
 
 void core::gpu_capture_on_flip(u32 disp_x, u32 disp_y)
 {
-    if (!gpu_cap.enabled) return;
+    if (!gpu_cap.enabled || !gpu.inspect_mode) return;
     if (disp_x == gpu_cap.last_disp_x && disp_y == gpu_cap.last_disp_y) return;
     gpu_cap.last_disp_x = disp_x; gpu_cap.last_disp_y = disp_y;
     gpu_capture_finalize(true);
@@ -382,7 +382,7 @@ void core::gpu_capture_on_flip(u32 disp_x, u32 disp_y)
 
 void core::gpu_capture_on_new_frame()
 {
-    if (!gpu_cap.enabled) return;
+    if (!gpu_cap.enabled || !gpu.inspect_mode) return;
     gpu_cap.vblanks_since++;
     if (gpu_cap.vblanks_since >= 3 && !gpu_cap.inflight.empty())
         gpu_capture_finalize(false);
@@ -419,6 +419,7 @@ bool core::gpu_replay_capture(GPU_FRAME_CAPTURE &cap, bool build_rec)
     if (build_rec) { gpu_cap.rec.clear(); ins->rec = &gpu_cap.rec; } else ins->rec = nullptr;
     ins->disabled = gpu_cap.disabled.empty() ? nullptr : gpu_cap.disabled.data();
     ins->disabled_n = static_cast<u32>(gpu_cap.disabled.size());
+    ins->select_inspect(true);
     memset(gpu_cap.draw_tag, 0xFF, 1024 * 512 * sizeof(u32));
 
     for (u32 k = 0; k < cap.words.size(); k++) { ins->replay_word_pos = k; ins->write_gp0(cap.words[k]); }
@@ -470,6 +471,7 @@ u32 core::finish_frame()
     u64 old_clock = clock.master_cycle_count;
     //scheduler.run_for_cycles(clock.cycles_left_this_frame);
     select_debug_handlers(::dbg.do_debug);
+    gpu.select_inspect(gpu.dbg_attr || gpu_cap.enabled);
     if (::dbg.do_debug) scheduler.run_til_tag<true>(2);
     else scheduler.run_til_tag<false>(2);
     u64 diff = clock.master_cycle_count - old_clock;
@@ -649,6 +651,7 @@ u32 core::step_master(u32 howmany)
 {
     cycles_left = 0;
     select_debug_handlers(::dbg.do_debug);
+    gpu.select_inspect(gpu.dbg_attr || gpu_cap.enabled);
     scheduler.run_for_cycles(howmany);
     return 0;
 }

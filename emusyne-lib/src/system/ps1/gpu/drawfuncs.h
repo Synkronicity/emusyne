@@ -1,4 +1,4 @@
-template<bool semi_transparent, bool textured, bool modulated>
+template<bool semi_transparent, bool textured, bool modulated, bool inspect>
 void draw_rect(RT_POINT2D *v0, RT_POINT2D *v1, u32 color) {
     RT_POINT2D p;
     i64 r_mul, g_mul, b_mul;
@@ -69,10 +69,10 @@ void draw_rect(RT_POINT2D *v0, RT_POINT2D *v1, u32 color) {
             mb = CLAMP(mb, 0, 255) >> 3;
 
             if constexpr(semi_transparent) {
-                semipix_split(p.y, p.x, mr, mg, mb, tmask, !textured);
+                semipix_split<inspect>(p.y, p.x, mr, mg, mb, tmask, !textured);
             }
             else {
-                setpix_split(p.y, p.x, mr, mg, mb, tmask);
+                setpix_split<inspect>(p.y, p.x, mr, mg, mb, tmask);
             }
 
             if constexpr (textured) u = (u + u_increment) & 255;
@@ -81,7 +81,7 @@ void draw_rect(RT_POINT2D *v0, RT_POINT2D *v1, u32 color) {
     }
 }
 
-template<bool semi_transparent, bool goraud>
+template<bool semi_transparent, bool goraud, bool inspect>
 void draw_line(RT_POINT2D *v0, RT_POINT2D *v1, u32 first_color) {
     i32 x0 = v0->x;
     i32 y0 = v0->y;
@@ -151,9 +151,9 @@ void draw_line(RT_POINT2D *v0, RT_POINT2D *v1, u32 first_color) {
         mb = CLAMP(mb, 0, 255) >> 3;
 
         if constexpr (semi_transparent) {
-            semipix_split(p.y, p.x, mr, mg, mb, 0, true);
+            semipix_split<inspect>(p.y, p.x, mr, mg, mb, 0, true);
         } else {
-            setpix_split(p.y, p.x, mr, mg, mb, 0);
+            setpix_split<inspect>(p.y, p.x, mr, mg, mb, 0);
         }
 
         if (x0 == x1 && y0 == y1) {
@@ -175,7 +175,7 @@ void draw_line(RT_POINT2D *v0, RT_POINT2D *v1, u32 first_color) {
     }
 }
 
-template<bool semi_transparent,  bool goraud, bool textured, bool dither>
+template<bool semi_transparent,  bool goraud, bool textured, bool dither, bool inspect>
 void draw_tri(RT_POINT2D *v0, RT_POINT2D *v1, RT_POINT2D *v2, u32 first_color) {
     i32 minX = MIN3(v0->x, v1->x, v2->x);
     i32 minY = MIN3(v0->y, v1->y, v2->y);
@@ -265,10 +265,10 @@ void draw_tri(RT_POINT2D *v0, RT_POINT2D *v1, RT_POINT2D *v2, u32 first_color) {
                 mb = CLAMP(mb, 0, 255) >> 3;
 
                 if constexpr(semi_transparent) {
-                    semipix_split(p.y, p.x, mr, mg, mb, tmask, !textured);
+                    semipix_split<inspect>(p.y, p.x, mr, mg, mb, tmask, !textured);
                 }
                 else {
-                    setpix_split(p.y, p.x, mr, mg, mb, tmask);
+                    setpix_split<inspect>(p.y, p.x, mr, mg, mb, tmask);
                 }
             }
         }
