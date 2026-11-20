@@ -92,7 +92,10 @@ void core::issue_vblank() {
 }
 
 void core::new_line() {
-    if (cur_line >= 1 && cur_line <= DISP_HEIGHT) draw_line(cur_line - 1);
+    if (cur_line >= 1 && cur_line <= DISP_HEIGHT) {
+        if (::dbg.do_debug) draw_line<true>(cur_line - 1);
+        else draw_line<false>(cur_line - 1);
+    }
 }
 
 void core::new_frame() {
@@ -246,6 +249,7 @@ u8 core::chr_dot(u32 ch, u32 row, u32 col) const {
     return (byte >> ((3 - (col & 3)) * 2)) & 3;
 }
 
+template<bool do_debug>
 void core::draw_line(u32 y) {
     u16 *out = cur_output;
     if (!out) return;
@@ -299,10 +303,11 @@ void core::draw_line(u32 y) {
     const u8 pf = io.pf;
     const bool win_y = (y >= io.wba_v) && (static_cast<u32>(y) < static_cast<u32>(io.wba_v) + io.wsi_v);
 
-    const bool do_dbg = ::dbg.do_debug;
-    if (do_dbg && y == 0) {
-        memset(dbg_plane_seen[0], 0, sizeof(dbg_plane_seen[0]));
-        memset(dbg_plane_seen[1], 0, sizeof(dbg_plane_seen[1]));
+    if constexpr (do_debug) {
+        if (y == 0) {
+            memset(dbg_plane_seen[0], 0, sizeof(dbg_plane_seen[0]));
+            memset(dbg_plane_seen[1], 0, sizeof(dbg_plane_seen[1]));
+        }
     }
 
     for (u32 x = 0; x < DISP_WIDTH; x++) {
@@ -334,7 +339,7 @@ void core::draw_line(u32 y) {
         if (variant != K2GE && io.neg) color ^= 7;
         out[x] = static_cast<u16>(color);
 
-        if (do_dbg) {
+        if constexpr (do_debug) {
             dbg_plane_out[0][y * DISP_WIDTH + x] = p1 ? static_cast<u16>(resolve_dot(1, p1_pc, p1_cpc, p1)) : DBG_TRANSPARENT;
             dbg_plane_out[1][y * DISP_WIDTH + x] = p2 ? static_cast<u16>(resolve_dot(2, p2_pc, p2_cpc, p2)) : DBG_TRANSPARENT;
             const u32 m0 = (((y + io.s1so_v) & 0xFF) << 8) | ((x + io.s1so_h) & 0xFF);

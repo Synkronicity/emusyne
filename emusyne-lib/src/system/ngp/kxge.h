@@ -21,7 +21,7 @@ static constexpr u32 HBLANK_LAST_VISIBLE = 150;
 struct core {
     explicit core(u32 variant_in) : variant(variant_in) {}
 
-    void draw_line(u32 y);
+    template<bool do_debug> void draw_line(u32 y);
     u8 chr_dot(u32 ch, u32 row, u32 col) const;
     void reset();
     void init_io_regs();
