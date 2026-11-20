@@ -700,7 +700,7 @@ static int print_disassembly_addr(void *ptr, u32 addr, char *out, size_t sz_out)
             return snprintf(out, sz_out, "FF:%04X (IO)", addr);
         default: {// ROM/empty
             u32 lowaddr = bank << 13;
-            return snprintf(out, sz_out, "%02X:%04X (ROM $%06X)", bank, addr, lowaddr + (addr & 0xFFF)); }
+            return snprintf(out, sz_out, "%02X:%04X (ROM $%06X)", bank, addr, lowaddr + (addr & 0x1FFF)); }
     }
 }
 
