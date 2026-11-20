@@ -10,16 +10,19 @@ static void whp_thread_data_free(void *);
 #include <stdbool.h>
 #include <stdint.h>
 uint32_t whp_commit_memory(void *pointer, size_t bytes);
+uint32_t whp_commit_host_memory(void *pointer, size_t bytes);
 static uintptr_t whp_arena_start, whp_arena_end;
 static bool whp_in_arena(const void *pointer, size_t bytes) {
     const uintptr_t p = (uintptr_t)pointer;
     return p >= whp_arena_start && p < whp_arena_end && bytes <= whp_arena_end - p;
 }
+static uint32_t whp_commit_outside(void *pointer, size_t bytes);
 static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD protect) {
-    if (pointer && whp_in_arena(pointer, bytes)) {
+    if (pointer && whp_arena_start) {
         if (type == MEM_RESET) return pointer;
         if (type == MEM_COMMIT) {
-            const uint32_t error = whp_commit_memory(pointer, bytes);
+            const uint32_t error = whp_in_arena(pointer, bytes) ? whp_commit_memory(pointer, bytes)
+                                                                : whp_commit_outside(pointer, bytes);
             if (!error) return pointer;
             SetLastError(error);
             return NULL;
@@ -36,6 +39,18 @@ static BOOL whp_virtual_free(LPVOID pointer, SIZE_T bytes, DWORD type) {
 #include "../../emusyne-lib/vendor/mimalloc/src/static.c"
 #undef VirtualAlloc
 #undef VirtualFree
+
+static uint32_t whp_commit_outside(void *pointer, size_t bytes) {
+    const uintptr_t p = (uintptr_t)pointer;
+    if (p % MI_SEGMENT_SIZE && mi_is_in_heap_region(pointer)) {
+        mi_segment_t *segment = _mi_ptr_segment(pointer);
+        const uintptr_t start = (uintptr_t)segment;
+        if (_mi_ptr_cookie(segment) == segment->cookie && segment->kind == MI_SEGMENT_NORMAL &&
+            bytes <= segment->segment_size - (p - start))
+            return whp_commit_host_memory(segment, segment->segment_size);
+    }
+    return whp_commit_host_memory(pointer, bytes);
+}
 
 #define WHP_THREAD_SLOTS 1024
 mi_decl_align(4096) static mi_thread_data_t whp_thread_data[WHP_THREAD_SLOTS];
@@ -62,6 +77,10 @@ bool whp_manage_allocator_arena(void *start, size_t size) {
     memid.initially_committed = false;
     memid.initially_zero = true;
     memid.is_pinned = false;
+    for (size_t i = 0; i < mi_arena_get_count(); ++i) {
+        mi_arena_t *arena = mi_arena_from_index(i);
+        if (arena) arena->exclusive = true;
+    }
     whp_arena_start = (uintptr_t)start;
     whp_arena_end = (uintptr_t)start + size;
     return mi_manage_os_memory_ex2(start, size, false, -1, false, memid, NULL);

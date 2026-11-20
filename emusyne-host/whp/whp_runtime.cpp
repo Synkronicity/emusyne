@@ -817,6 +817,44 @@ uint32_t commit_memory(void *address, size_t bytes) {
     return whp_host_call(commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
 }
 extern "C" uint32_t whp_commit_memory(void *address, size_t bytes) { return commit_memory(address, bytes); }
+namespace {
+constexpr unsigned host_commit_service = 22;
+uint32_t commit_host(uintptr_t address, size_t bytes) noexcept {
+    if (VirtualAlloc(reinterpret_cast<void *>(address), bytes, MEM_COMMIT, PAGE_READWRITE)) return 0;
+    const DWORD error = GetLastError();
+    return error ? error : ERROR_NOT_ENOUGH_MEMORY;
+}
+int host_commit_mapped(void *, void *request) noexcept {
+    auto &q = *static_cast<commit_request *>(request);
+    q.error = commit_host(q.address, q.bytes);
+    for (uintptr_t at = q.address & ~uintptr_t{4095}; !q.error && at < q.address + q.bytes;) {
+        if (const auto *s = find_span(at, 1)) {
+            at = s->address + s->bytes;
+            continue;
+        }
+        fill_request fill{at};
+        if (host_fill(nullptr, &fill)) q.error = ERROR_NOT_ENOUGH_MEMORY;
+    }
+    return 0;
+}
+bool mapped(uintptr_t address, size_t bytes) {
+    for (uintptr_t at = address & ~uintptr_t{4095}; at < address + bytes;) {
+        const auto *s = find_span(at, 1);
+        if (!s) return false;
+        at = s->address + s->bytes;
+    }
+    return true;
+}
+}
+uint32_t commit_host_memory(void *address, size_t bytes) {
+    const auto a = reinterpret_cast<uintptr_t>(address);
+    if (!bytes) return ERROR_INVALID_PARAMETER;
+    if (!resident()) return commit_host(a, bytes);
+    if (mapped(a, bytes)) return 0;
+    commit_request request{a, bytes, ERROR_NOT_ENOUGH_MEMORY};
+    return whp_host_call(host_commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
+}
+extern "C" uint32_t whp_commit_host_memory(void *address, size_t bytes) { return commit_host_memory(address, bytes); }
 bool add_module(const void *symbol) {
     if (state.running) return false;
     HMODULE module{};
@@ -1045,7 +1083,8 @@ bool initialize() {
                             failed, static_cast<unsigned long long>(apic_physical));
     }
     if (!set_host_service(fill_service, {nullptr, sizeof(fill_request), &host_fill}) ||
-        !set_host_service(commit_service, {nullptr, sizeof(commit_request), &host_commit})) { shutdown(); return false; }
+        !set_host_service(commit_service, {nullptr, sizeof(commit_request), &host_commit}) ||
+        !set_host_service(host_commit_service, {nullptr, sizeof(commit_request), &host_commit_mapped})) { shutdown(); return false; }
     ++vm_generation;
     state.initialized = true;
     if (console_diagnostics)
