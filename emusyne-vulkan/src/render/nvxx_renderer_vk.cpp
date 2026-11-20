@@ -2392,14 +2392,23 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     std::vector<draw_state_gpu> states;
     std::vector<prepared_draw> draws;
     states.reserve(commands.size()); draws.reserve(commands.size());
-    for (const auto &command : commands) {
-        const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command);
-        if (!draw_command) continue;
-        prepared_draw prepared{draw_command};
-        if (!prepare_vertices(*draw_command, prepared)) continue;
-        prepared.state_index = static_cast<u32>(states.size());
-        states.push_back(make_state(*draw_command));
-        draws.push_back(prepared);
+    const auto prepare_all = [&]<bool debug, bool check>() {
+        for (const auto &command : commands) {
+            const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command);
+            if (!draw_command) continue;
+            prepared_draw prepared{draw_command};
+            if (!prepare_vertices<debug, check>(*draw_command, prepared)) continue;
+            prepared.state_index = static_cast<u32>(states.size());
+            states.push_back(make_state(*draw_command));
+            draws.push_back(prepared);
+        }
+    };
+    if (debug_batch) {
+        if (index_check) prepare_all.template operator()<true, true>();
+        else prepare_all.template operator()<true, false>();
+    } else {
+        if (index_check) prepare_all.template operator()<false, true>();
+        else prepare_all.template operator()<false, false>();
     }
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();

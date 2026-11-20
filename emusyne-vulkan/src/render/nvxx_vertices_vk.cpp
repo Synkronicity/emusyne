@@ -150,6 +150,7 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     return out;
 }
 
+template<bool debug, bool check>
 bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared) {
     const u32 count = draw.count, records = draw.records;
     const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
@@ -273,7 +274,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         }
     };
     const auto emit = [&](u32 at, u32 n) {
-        if (triangles && gpu_indices && !debug_batch) {
+        if (triangles && gpu_indices && !debug) {
             const u32 made = triangles_of(n);
             if (!made) return;
             u32 from = ~0u;
@@ -286,7 +287,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             }
             batch.index_records.push_back({batch.index_end, batch.gpu_triangles, draw.prim | (first ? 256u : 0u), n, at,
                                            base, from, 0});
-            if (index_check) {
+            if constexpr (check) {
                 const size_t src = batch.indices.size();
                 faces(at, n);
                 batch.expected.resize(batch.index_end + static_cast<size_t>(made) * 3);
@@ -302,7 +303,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         else assemble(at, n);
         if (const u32 written = static_cast<u32>(batch.indices.size() - src)) {
             batch.index_runs.push_back({batch.index_end, static_cast<u32>(src), written});
-            if (index_check) {
+            if constexpr (check) {
                 batch.expected.resize(batch.index_end + written);
                 std::copy(batch.indices.begin() + src, batch.indices.end(), batch.expected.begin() + batch.index_end);
             }
@@ -394,6 +395,11 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     batch.vertices += records;
     return true;
 }
+
+template bool NVxx_renderer::prepare_vertices<false, false>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
+template bool NVxx_renderer::prepare_vertices<false, true>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
+template bool NVxx_renderer::prepare_vertices<true, false>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
+template bool NVxx_renderer::prepare_vertices<true, true>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
 
 VkDescriptorSet NVxx_renderer::upload_vertices() {
     const auto upload = [&](host_buffer &buffer, const void *data, size_t bytes, VkBufferUsageFlags usage) {

@@ -462,7 +462,7 @@ private:
     };
     std::pair<u32, u32> decode_program(const NVxx::VSH::program_words &words, u32 start);
     static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &state);
-    bool prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
+    template<bool debug, bool check> bool prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     template<typename T>
     static u32 share(std::vector<T> &pool, std::unordered_map<const void *, u32> &at, const void *block, size_t count);
     VkDescriptorSet upload_vertices();
