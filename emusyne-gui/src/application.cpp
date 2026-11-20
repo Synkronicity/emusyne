@@ -14042,10 +14042,12 @@ managed_window *imgui_emusyne_app::register_managed_window(u32 id, enum managed_
     windows.num++;
     out->id = id;
     out->kind = kind;
-    // Default debug cost from the kind: the CPU instruction-stream views are inherently HEAVY (they need
-    // per-instruction tracing). Everything else defaults LIGHT; per-view callers (image views) override this
-    // from the view's own cost so a view can be light on one core and heavy on another.
-    out->debug_cost = (kind == mwk_debug_trace || kind == mwk_debug_disassembly || kind == mwk_debug_source_list)
+    // Default debug cost from the kind: the CPU instruction-stream, event and log views are inherently HEAVY
+    // (cores trace, record events and log only on their debug path). Everything else defaults LIGHT;
+    // per-view callers (image views) override this from the view's own cost so a view can be light on one
+    // core and heavy on another.
+    out->debug_cost = (kind == mwk_debug_trace || kind == mwk_debug_disassembly || kind == mwk_debug_source_list ||
+                       kind == mwk_debug_events || kind == mwk_debug_dbglog)
                           ? DVCOST_HEAVY : DVCOST_LIGHT;
     snprintf(out->ini_key, sizeof(out->ini_key), "w_%08x", id);
     snprintf(out->name, sizeof(out->name), "%s", name);
