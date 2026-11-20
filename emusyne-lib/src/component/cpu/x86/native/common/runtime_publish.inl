@@ -312,7 +312,9 @@ void core<V>::native_restore_fpu_demoted() {
 
 template<variants V>
 void core<V>::native_publish_dispatch(decoded_block &block) {
+#if defined(PC_CHURN_CENSUS)
     churn.publish_dispatch++;
+#endif
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         using J = x86_native_jit<V>;
         if (!block.valid || block.cells.empty()) return;
@@ -761,7 +763,9 @@ void core<V>::native_promote_site(void *artifact, u32 cell, promoted_site kind) 
                 else if (reads) promote_ci_checked_memory(decoded, cell);
                 else promote_ci_checked_write(decoded, cell);
 #if X86_JIT_X64_PIN
+#if defined(PC_CHURN_CENSUS)
                 churn.promote_retire++;
+#endif
                 if (!J::retire_dispatch_owner(this, decoded) && host_dispatch_invalidate)
                     host_dispatch_invalidate(bus_ptr, family->key.physical_start >> 12);
 #endif
@@ -939,7 +943,9 @@ void core<V>::native_promote_checked_memory(void *artifact) {
             mark_ci_checked_memory(decoded);
             set_ci_checked_policy(decoded, true);
 #if X86_JIT_X64_PIN
+#if defined(PC_CHURN_CENSUS)
             churn.promote_retire++;
+#endif
             if (!J::retire_dispatch_owner(this, decoded) && host_dispatch_invalidate)
                 host_dispatch_invalidate(bus_ptr, family->key.physical_start >> 12);
 #endif

@@ -470,7 +470,9 @@ struct x86_mir_layout {
     i64 cs{}, srcs{};
     i64 reo{}, vbe{};
     i64 d_acpl{};
+#if defined(PC_CHURN_CENSUS)
     i64 churn_seam_entry{}, churn_seam_release{}, churn_seam_kind{};
+#endif
     i64 cbse{};
     i64 d_reset{};
     i64 d_cyc{}, d_asize32{}, d_start_ip{};

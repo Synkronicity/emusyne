@@ -1231,6 +1231,12 @@ if(EMUSYNE_PC_CODE_WRITE_CENSUS)
     target_compile_definitions(emusyne-lib PUBLIC PC_CODE_WRITE_CENSUS=1)
 endif()
 
+if(EMUSYNE_PC_CHURN_CENSUS)
+    # PUBLIC because the counters are part of the x86 core's layout. Ordinary builds count nothing
+    # and emit no seam increments into para code.
+    target_compile_definitions(emusyne-lib PUBLIC PC_CHURN_CENSUS=1)
+endif()
+
 if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)
     # Compile-time-only diagnostic shared by the emulation-thread frontend and GUI renderer.
     # Ordinary builds contain no counters, counter writes, branches, or process-exit report.

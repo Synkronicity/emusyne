@@ -2962,7 +2962,9 @@ private:
         const u32 end = std::min<u32>(0x1000u, off + size);
         for (u32 b = off; b < end; ++b) map[b >> 6] &= ~(1ull << (b & 63u));
     }
+#if defined(PC_CHURN_CENSUS) || defined(PC_CI_RUNTIME_PROFILES)
     u64 bump_total{}, bump_offspan{};
+#endif
 #if defined(PC_CODE_WRITE_CENSUS)
     struct code_write_site { u64 writes{}, native{}; u32 physical{}, block_eip{}; };
     struct code_write_target { u64 writes{}; u32 eip{}, size{}; };
@@ -3248,6 +3250,7 @@ private:
  public:
     static void print_code_write_census(u64) {}
 #endif
+#if defined(PC_CHURN_CENSUS)
     struct churn_census {
         u64 begin_block, block_current, revalidate, hash_calls, hash_bytes, publish_dispatch,
             link_block, fault_publish, code_write_note, dispatch_validate;
@@ -3256,11 +3259,13 @@ private:
         u64 seam_kind[12];
     };
     mutable churn_census churn{};
+#endif
     // PC: the A0000-FFFFF legacy hole of VGA memory, option ROMs and BIOS shadow.
     u32 host_mmu_hole_first_page{}, host_mmu_hole_end_page{};
     [[nodiscard]] bool host_mmu_hole_page(u32 page) const {
         return page >= host_mmu_hole_first_page && page < host_mmu_hole_end_page;
     }
+#if defined(PC_CHURN_CENSUS)
     void print_churn_census(u64 frame) const {
         fprintf(stderr, "[x86-churn] frame=%llu begin=%llu current=%llu revalidate=%llu "
                 "hash=%llu hash-bytes=%llu publish=%llu link=%llu fault-publish=%llu "
@@ -3284,6 +3289,9 @@ private:
                 fprintf(stderr, " %s=%llu", kinds[n], (unsigned long long)churn.seam_kind[n]);
         fprintf(stderr, "\n");
     }
+#else
+    static void print_churn_census(u64) {}
+#endif
  private:
     decoded_block *active_cached_block{};
     decoded_block *pending_decode_block{};
@@ -5747,8 +5755,10 @@ private:
             mask |= 1ull << chunk;
         if ((code_page_spans[page] & mask) && code_bytes_overlap(access.physical, sizeof(T)))
             return false;
+#if defined(PC_CHURN_CENSUS) || defined(PC_CI_RUNTIME_PROFILES)
         bump_total++;
         bump_offspan++;
+#endif
         return true;
 #endif
     }

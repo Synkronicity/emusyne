@@ -333,7 +333,9 @@
         profile_code_write_touch(physical, size);
 #endif
         if (code_page_spans) [[likely]] {
+#if defined(PC_CHURN_CENSUS) || defined(PC_CI_RUNTIME_PROFILES)
             bump_total++;
+#endif
             const u32 off = physical & 0xFFFu;
             u32 end = off + size - 1;
             if (end > 0xFFFu) end = 0xFFFu;
@@ -344,7 +346,9 @@
 #if defined(PC_CODE_WRITE_PROFILE)
                 code_write_frame_current.offspan++;
 #endif
+#if defined(PC_CHURN_CENSUS) || defined(PC_CI_RUNTIME_PROFILES)
                 bump_offspan++;
+#endif
                 return;
             } else {
 #if defined(PC_CODE_WRITE_PROFILE)

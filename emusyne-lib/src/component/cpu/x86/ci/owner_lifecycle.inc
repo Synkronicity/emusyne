@@ -376,7 +376,9 @@ void core<V>::dump_block_hotness_profile() {
 
 template<variants V>
 void core<V>::begin_cached_block() {
+#if defined(PC_CHURN_CENSUS)
     churn.begin_block++;
+#endif
     const hash_memo_scope memo_scope(this);
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     supersede_refused_region();
@@ -550,7 +552,9 @@ void core<V>::end_cached_block() {
 
 template<variants V>
 typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatch) {
+#if defined(PC_CHURN_CENSUS)
     churn.link_block++;
+#endif
     const hash_memo_scope memo_scope(this);
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     supersede_refused_region();
@@ -793,8 +797,10 @@ typename core<V>::decoded_cell *core<V>::cached_cell() {
 template<variants V>
 [[gnu::noinline, gnu::cold]] u64
 core<V>::cached_block_hash_slow(const decoded_block &block) const {
+#if defined(PC_CHURN_CENSUS)
     churn.hash_calls++;
     churn.hash_bytes += block.byte_span;
+#endif
     u64 hash = code_hashing::seed;
     block.visit_source_spans([&](u32, u32 physical, u32 span) {
         if (!span) return;
@@ -836,8 +842,10 @@ u64 core<V>::cached_block_hash(const decoded_block &block) const {
     if (memo && hash_memo.valid && hash_memo.physical == block.physical_start &&
         hash_memo.bytes == bytes)
         return hash_memo.hash;
+#if defined(PC_CHURN_CENSUS)
     churn.hash_calls++;
     churn.hash_bytes += bytes;
+#endif
     hash = code_hashing::append(hash, ram, bytes);
     if (memo) hash_memo = {block.physical_start, bytes, hash, true};
     return hash;
@@ -983,7 +991,9 @@ bool core<V>::host_mmu_rearm_code_pages(u32 first, u32 second) requires(hot_slow
 template<variants V>
 typename core<V>::cached_block_current_result core<V>::cached_block_current(
     decoded_block &block, u32 physical, u8 mode) {
+#if defined(PC_CHURN_CENSUS)
     churn.block_current++;
+#endif
     if (!block.valid || block.physical_start != physical ||
         (!physical_block_cache_enabled && block.mapping_epoch != mapping_epoch) ||
         block.mode != mode) {
@@ -1036,7 +1046,9 @@ typename core<V>::cached_block_current_result core<V>::cached_block_current(
 #endif
 
     if (mismatched_pages) [[unlikely]] {
+#if defined(PC_CHURN_CENSUS)
         churn.revalidate++;
+#endif
         return cached_block_revalidate_changed(block, mismatched_pages);
     }
 

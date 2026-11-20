@@ -162,7 +162,9 @@ void core<V>::native_service_compilation() {
             if (st->host_dispatch && host_dispatch_invalidate)
                 for (u32 page : pages) {
                     host_dispatch_invalidate(bus_ptr, page);
+#if defined(PC_CHURN_CENSUS)
                     churn.tier_retire++;
+#endif
                 }
 #endif
             for (auto *next : adopted) {
