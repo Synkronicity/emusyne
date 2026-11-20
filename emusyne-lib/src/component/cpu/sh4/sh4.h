@@ -861,10 +861,13 @@ struct core {
     void run_cycles(i32);
 
     void run_cycles_cached(i32 howmany);
+    template<bool icount> void run_cycles_cached_as(i32 howmany);
     void step_one() { fetch_and_exec<false>(false); }
     void build_end_class_table();
 
     void set_IRL(u32 level);
+    void select_debug_handlers(bool do_debug);
+    void (core::*interrupt_handler)(){&core::interrupt<false>};
     void interrupt_pend(IRQ_SOURCES source, u32 onoff);
     void irq_recheck();
     static void sch_check_irq(void *bound_ptr, u64 key, u64 current_clock, u32 jitter);
@@ -920,7 +923,7 @@ public:
 private:
     template<bool do_debug>
     void fetch_and_exec(bool is_delay_slot);
-    void interrupt();
+    template<bool do_debug> void interrupt();
     void sort_interrupts();
     void IPR_update();
     void do_sh4_decode();
@@ -931,7 +934,7 @@ private:
     void ensure_mmu_decode();
     void set_FRQCR(u32 val);
     void compile_block(sh4_block_t *bl, u32 off, u8 slice);
-    void execute_block(sh4_block_t *bl);
+    template<bool icount> void execute_block(sh4_block_t *bl);
     SH4_PRESERVE_NONE static void ins_BLOCKEND(core *cpu, ins_t *ins);
 
 #include "interpreter/opcode_declarations.inc"

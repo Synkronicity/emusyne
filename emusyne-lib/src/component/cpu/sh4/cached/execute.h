@@ -207,13 +207,14 @@ inline void core::compile_block(sh4_block_t *bl, u32 off, u8 slice) {
     bl->verified_gen = ici_gen;
 }
 
+template<bool icount>
 inline void core::execute_block(sh4_block_t *bl) {
     ins_t *p = bl->ins.data();
     cur_block = bl;
     cur_base_pc = regs.PC;
     u32 n = bl->n;
     *tmu.master_cycles += clk_charge(bl->tcyc);
-    if (jit_icount) retired_instr += n;
+    if constexpr (icount) retired_instr += n;
     regs.PC = cur_base_pc + bl->byte_span;
     for (u32 i = 0; i < n; i++) {
         p[i].exec(this, &p[i]);
@@ -221,7 +222,13 @@ inline void core::execute_block(sh4_block_t *bl) {
     }
 }
 
-inline void core::run_cycles_cached(i32) {
+inline void core::run_cycles_cached(i32 howmany) {
+    if (jit_icount) run_cycles_cached_as<true>(howmany);
+    else run_cycles_cached_as<false>(howmany);
+}
+
+template<bool icount>
+inline void core::run_cycles_cached_as(i32) {
     in_instruction = true;
 #if DC_JIT_PROFILE
     sh4_jitprof::start();
@@ -351,10 +358,10 @@ inline void core::run_cycles_cached(i32) {
         cur_block = bl;
         cur_base_pc = regs.PC;
         *tmu.master_cycles += clk_charge(bl->tcyc);
-        if (jit_icount) retired_instr += bl->n;
+        if constexpr (icount) retired_instr += bl->n;
         i0->exec(this, i0);
 #else
-        execute_block(bl);
+        execute_block<icount>(bl);
 #endif
         mmio_probe = false;
     }

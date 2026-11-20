@@ -94,26 +94,25 @@ void core::run_block(u64 num) {
     cpu.regs.FPSCR_update(0, 0); // re-assert the SH4 rounding mode each run slice: the host FPCR is a
     // (Over/underclock now scales the SH4 timing charge directly -- see core::clk_charge / sh4_clock_pct --
     //  which works in both directions; the old <1.0-only instruction-skip that assumed IPC=1.0 is gone.)
-    // DIAG: count REAL SH4 cycles advanced. The cached loop now runs to scheduler.next_event_tc
-    // passed `n` budget), so `n` no longer equals work done -- measure the master_cycles delta around the run
-    //.
-    u64 mc0 = master_cycles;
 #if DC_SUBSYS_TIMING
     u64 _t0 = dbg_now_ns();
 #endif
     if constexpr (!do_debug) {
         if (cpu.cached_mode) {
-            dbg_run_cached += static_cast<u64>(n); cpu.run_cycles_cached(n);
-            dbg_sh4_executed += master_cycles - mc0;
+#if DC_SUBSYS_TIMING
+            dbg_run_cached += static_cast<u64>(n);
+#endif
+            cpu.run_cycles_cached(n);
 #if DC_SUBSYS_TIMING
             dbg_t_sh4 += dbg_now_ns() - _t0;
 #endif
             return;
         }
     }
+#if DC_SUBSYS_TIMING
     dbg_run_slow += static_cast<u64>(n);
+#endif
     cpu.run_cycles<do_debug>(n);
-    dbg_sh4_executed += master_cycles - mc0;
 #if DC_SUBSYS_TIMING
     dbg_t_sh4 += dbg_now_ns() - _t0;
 #endif

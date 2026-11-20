@@ -1017,7 +1017,7 @@ i32 run_game(const run_config &input_config)
     if (dc_norender) {
         ftf = fopen("dc_frametimes.txt", "w");
         if (ftf) fprintf(ftf, "# frame\twall_ms\tsh4_ins\tmips\tcompiles\tcompile_ms\n");
-        ft_ins0 = ft_prev_ins = dc_norender->dbg_sh4_executed;
+        ft_ins0 = ft_prev_ins = dc_norender->master_cycles;
         ft_prev_comp = dc_norender->cpu.dbg_jit_compiles.load(std::memory_order_relaxed);
         ft_prev_cns = dc_norender->cpu.dbg_jit_compile_ns;
         ft_wall_ms.reserve(cfg.frames);
@@ -1132,7 +1132,7 @@ i32 run_game(const run_config &input_config)
 #if EMUSYNE_HAS_CORE(dreamcast)
         if (dc_norender) {
             f64 wall_ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - ft_t0).count();
-            u64 ins = dc_norender->dbg_sh4_executed;
+            u64 ins = dc_norender->master_cycles;
             u64 comp = dc_norender->cpu.dbg_jit_compiles.load(std::memory_order_relaxed);
             u64 cns = dc_norender->cpu.dbg_jit_compile_ns;
             u64 dins = ins - ft_prev_ins, dcomp = comp - ft_prev_comp, dcns = cns - ft_prev_cns;
@@ -1355,7 +1355,7 @@ i32 run_game(const run_config &input_config)
         size_t mxi = 0; for (size_t i = 0; i < ft_wall_ms.size(); i++) if (ft_wall_ms[i] == mx) { mxi = i; break; }
         u64 tot_comp = dc_norender->cpu.dbg_jit_compiles.load(std::memory_order_relaxed);
         f64 tot_cns_ms = dc_norender->cpu.dbg_jit_compile_ns / 1e6;
-        u64 tot_ins = dc_norender->dbg_sh4_executed - ft_ins0;
+        u64 tot_ins = dc_norender->master_cycles - ft_ins0;
         f64 host_mips = sum > 0 ? tot_ins / (sum / 1000.0) / 1e6 : 0;
         f64 emu_mips = tot_ins * 59.94 / static_cast<f64>(n) / 1e6;
         if (cfg.bench_from && cfg.bench_from < ft_ins_pf.size()) {

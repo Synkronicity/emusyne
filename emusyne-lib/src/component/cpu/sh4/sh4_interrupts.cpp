@@ -79,6 +79,7 @@ void core::raise_exception(u32 expevt, u32 vector_offset)
     regs.PC = regs.VBR + vector_offset;
 }
 
+template<bool do_debug>
 void core::interrupt() {
     halted = 0;
     //sh4dbgloglog(trace.exception_id, DBGLS_TRACE, "IRQ PRIO:%d IMASK:%d", interrupt_highest_priority, regs.SR.IMASK);
@@ -96,10 +97,20 @@ void core::interrupt() {
     regs.INTEVT = src->intevt;
     if (src->source != IRQ_irl) src->raised = 0; // IRL is de-asserted externally
     IRQ_set_highest_priority();
-    if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.irq_id]) {
-        sh4dbgloglog(trace.irq_id, DBGLS_TRACE, "IRQ %s @ PC %08x", IRQ_NAMES[src->source], regs.PC);
+    if constexpr (do_debug) {
+        if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.irq_id]) {
+            sh4dbgloglog(trace.irq_id, DBGLS_TRACE, "IRQ %s @ PC %08x", IRQ_NAMES[src->source], regs.PC);
+        }
     }
     exec_interrupt();
+}
+
+template void core::interrupt<false>();
+template void core::interrupt<true>();
+
+void core::select_debug_handlers(bool do_debug)
+{
+    interrupt_handler = do_debug ? &core::interrupt<true> : &core::interrupt<false>;
 }
 
 // -1 if we're good. 0 if we're bad. +1 if we need to swap
@@ -240,14 +251,14 @@ void core::irq_recheck()
             scheduler->only_add_abs(scheduler->current_time(), 0, this, &sch_check_irq, &irq_check_sched);
         return;
     }
-    interrupt();
+    (this->*interrupt_handler)();
 }
 
 void core::sch_check_irq(void *bound_ptr, u64 key, u64 current_clock, u32 jitter)
 {
     auto *th = static_cast<core *>(bound_ptr);
     if ((th->regs.SR.BL == 0) && (th->interrupt_highest_priority > th->regs.SR.IMASK))
-        th->interrupt();
+        (th->*th->interrupt_handler)();
 }
 
 }

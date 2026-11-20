@@ -133,9 +133,8 @@ struct core : jsm_system {
     void audio_rings_ready() final;
     void setup_audio();
 
-    u64 dbg_sh4_executed{};
-    u64 dbg_run_cached{}, dbg_run_slow{};
 #if DC_SUBSYS_TIMING
+    u64 dbg_run_cached{}, dbg_run_slow{};
     u64 dbg_t_sh4{};
 #endif
 

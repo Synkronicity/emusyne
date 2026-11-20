@@ -297,7 +297,6 @@ u32 core::finish_frame()
 {
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS
     u64 dbg_sh4_before = master_cycles;
-    u64 dbg_exec_before = dbg_sh4_executed;
     u64 dbg_arm_before = AICA::g_aica_arm_ins;
 #endif
     ensure_flash_bound();
@@ -305,6 +304,7 @@ u32 core::finish_frame()
     aica.compile_dsp_if_pending();
     // MoltenVK/Metal flips FTZ.
     cpu.regs.FPSCR_set(cpu.regs.FPSCR_get());
+    cpu.select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true>(1);
     else scheduler.run_til_tag<false>(1);
 #if DC_DUMPRAM
@@ -343,7 +343,7 @@ u32 core::finish_frame()
 #endif
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS
     u64 sh4_budget = master_cycles - dbg_sh4_before;
-    u64 sh4_exec = dbg_sh4_executed - dbg_exec_before;
+    u64 sh4_exec = sh4_budget;
     u64 arm_exec = AICA::g_aica_arm_ins - dbg_arm_before;
     static u64 acc_sh4 = 0, acc_arm = 0, acc_bud = 0;
     static u32 fcnt = 0;
@@ -443,6 +443,7 @@ u32 core::finish_scanline()
 u32 core::step_master(u32 howmany)
 {
     if (!bios_ok) return 0;
+    cpu.select_debug_handlers(::dbg.do_debug);
     scheduler.run_for_cycles(howmany);
     holly.copy_fb();
     return 0;
