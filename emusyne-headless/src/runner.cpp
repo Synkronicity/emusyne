@@ -202,6 +202,8 @@ void save_debug_views(debugger_interface &dbgr, const run_config &cfg, u64 frame
         if (!iv->img_buf[0].ptr) {
             iv->img_buf[0].allocate(static_cast<size_t>(szpo2) * szpo2 * 4);
             iv->img_buf[1].allocate(static_cast<size_t>(szpo2) * szpo2 * 4);
+            memset(iv->img_buf[0].ptr, 0, static_cast<size_t>(szpo2) * szpo2 * 4);
+            memset(iv->img_buf[1].ptr, 0, static_cast<size_t>(szpo2) * szpo2 * 4);
         }
         iv->update_func.func(&dbgr, &dview, iv->update_func.ptr, szpo2);
         const u32 *src = static_cast<const u32 *>(iv->img_buf[iv->draw_which_buf].ptr);
