@@ -173,9 +173,7 @@ Plays most? games fine, but not thoroughly tested. The only real thing that work
 
 ## Build status
 
-[![Build Linux](https://github.com/raddad772/emusyne-emu-win/actions/workflows/build-linux.yml/badge.svg)](https://github.com/raddad772/emusyne-emu-win/actions/workflows/build-linux.yml)
-[![Build Windows](https://github.com/raddad772/emusyne-emu-win/actions/workflows/build-windows.yml/badge.svg)](https://github.com/raddad772/emusyne-emu-win/actions/workflows/build-windows.yml)
-[![Build macOS](https://github.com/raddad772/emusyne-emu-win/actions/workflows/build-macos.yml/badge.svg)](https://github.com/raddad772/emusyne-emu-win/actions/workflows/build-macos.yml)
+Build instructions for macOS, Windows and Linux: [Building Emusyne](https://codeberg.org/raddad772/emusyne/wiki/Building)
 
 ## A note on AI use
 https://raddad772.github.io/2026/09/28/stance_on_ai_and_emusyne.html
