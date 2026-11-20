@@ -249,6 +249,9 @@ void R3000_disassemble(u32 opcode, jsm_string &out, i64 ins_addr, R3000::ctxt *c
     u32 rd = (opcode >> 11) & 31;
     u32 imm5 = (opcode >> 6) & 31;
     u32 num = p_op & 3;
+    const u32 pc = static_cast<u32>(ins_addr);
+    const u32 branch_target = pc + 4 + (static_cast<u32>(static_cast<i32>(static_cast<i16>(imm16))) << 2);
+    const u32 jump_target = ((pc + 4) & 0xF000'0000) | ((opcode & 0x3FF'FFFF) << 2);
     
     switch(p_op) {
         case 0x00: // SPECIAL
@@ -460,29 +463,29 @@ void R3000_disassemble(u32 opcode, jsm_string &out, i64 ins_addr, R3000::ctxt *c
                     snprintf(ostr1, sizeof(ostr1), "UNKNOWN.a %08x", opcode);
                     break;
             }
-            snprintf(ostr2, sizeof(ostr2), "%s, #$%04x", reg_alias_arr[rs], imm16);
+            snprintf(ostr2, sizeof(ostr2), "%s, $%08x", reg_alias_arr[rs], branch_target);
             add_r_context(ct, rs);
             break;
         case 0x02: // J
             snprintf(ostr1, sizeof(ostr1), "j");
-            snprintf(ostr2, sizeof(ostr2), "$%08x", 0xF0000000 + ((opcode & 0x3FFFFFF) * 4));
+            snprintf(ostr2, sizeof(ostr2), "$%08x", jump_target);
             break;
         case 0x03: // JAL
-            snprintf(ostr1, sizeof(ostr1), "jalr");
-            snprintf(ostr2, sizeof(ostr2), "$%08x", 0xF0000000 + ((opcode & 0x3FFFFFF) * 4));
+            snprintf(ostr1, sizeof(ostr1), "jal");
+            snprintf(ostr2, sizeof(ostr2), "$%08x", jump_target);
             break;
         case 0x04: // BEQ
             if ((rs == 0) && (rt == 0)) {
                 snprintf(ostr1, sizeof(ostr1), "b");
-                snprintf(ostr2, sizeof(ostr2), "#$%04x", imm16*4);
+                snprintf(ostr2, sizeof(ostr2), "$%08x", branch_target);
             }
             else if (rt == 0) {
                 snprintf(ostr1, sizeof(ostr1), "beqz");
-                snprintf(ostr2, sizeof(ostr2), "%s, #$%04x", reg_alias_arr[rs], imm16*4);
+                snprintf(ostr2, sizeof(ostr2), "%s, $%08x", reg_alias_arr[rs], branch_target);
             }
             else {
                 snprintf(ostr1, sizeof(ostr1), "beq");
-                snprintf(ostr2, sizeof(ostr2), "%s, %s, #$%04x", reg_alias_arr[rs], reg_alias_arr[rt], imm16*4);
+                snprintf(ostr2, sizeof(ostr2), "%s, %s, $%08x", reg_alias_arr[rs], reg_alias_arr[rt], branch_target);
                 add_r_context(ct, rt);
             }
             add_r_context(ct, rs);
@@ -490,23 +493,23 @@ void R3000_disassemble(u32 opcode, jsm_string &out, i64 ins_addr, R3000::ctxt *c
         case 0x05: // BNE
             if (rt == 0) {
                 snprintf(ostr1, sizeof(ostr1), "bnez");
-                snprintf(ostr2, sizeof(ostr2), "%s, #$%04x", reg_alias_arr[rs], imm16*4);
+                snprintf(ostr2, sizeof(ostr2), "%s, $%08x", reg_alias_arr[rs], branch_target);
             }
             else {
                 snprintf(ostr1, sizeof(ostr1), "bne");
-                snprintf(ostr2, sizeof(ostr2), "%s, %s, #$%04x", reg_alias_arr[rs], reg_alias_arr[rt], imm16*4);
+                snprintf(ostr2, sizeof(ostr2), "%s, %s, $%08x", reg_alias_arr[rs], reg_alias_arr[rt], branch_target);
                 add_r_context(ct, rt);
             }
             add_r_context(ct, rs);
             break;
         case 0x06: // BLEZ
             snprintf(ostr1, sizeof(ostr1), "blez");
-            snprintf(ostr2, sizeof(ostr2), "%s, #$%04x", reg_alias_arr[rs], imm16*4);
+            snprintf(ostr2, sizeof(ostr2), "%s, $%08x", reg_alias_arr[rs], branch_target);
             add_r_context(ct, rs);
             break;
         case 0x07: // BGTZ
             snprintf(ostr1, sizeof(ostr1), "bgtz");
-            snprintf(ostr2, sizeof(ostr2), "%s, #$%04x", reg_alias_arr[rs], imm16*4);
+            snprintf(ostr2, sizeof(ostr2), "%s, $%08x", reg_alias_arr[rs], branch_target);
             add_r_context(ct, rs);
             break;
         case 0x08: // ADDI
