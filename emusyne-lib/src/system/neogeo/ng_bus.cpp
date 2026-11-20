@@ -646,11 +646,15 @@ void core::cycle_z80()
     }
     else if (z80.pins.WR) {
         if (z80.pins.MRQ) {
-            dbgloglog(NG_CAT_Z80_BUSRW, DBGLS_TRACE, "(%04x)  WRITE %02x", z80.pins.Addr, z80.pins.D);
+            if constexpr (do_debug) {
+                dbgloglog(NG_CAT_Z80_BUSRW, DBGLS_TRACE, "(%04x)  WRITE %02x", z80.pins.Addr, z80.pins.D);
+            }
             z80_bus_write<do_debug>(z80.pins.Addr, z80.pins.D);
         }
         else if (z80.pins.IO) {
-            dbgloglog(NG_CAT_Z80_BUSRW, DBGLS_TRACE, "(%04x)  OUT   %02x", z80.pins.Addr, z80.pins.D);
+            if constexpr (do_debug) {
+                dbgloglog(NG_CAT_Z80_BUSRW, DBGLS_TRACE, "(%04x)  OUT   %02x", z80.pins.Addr, z80.pins.D);
+            }
             z80_IO_write<do_debug>(z80.pins.Addr, z80.pins.D);
         }
     }

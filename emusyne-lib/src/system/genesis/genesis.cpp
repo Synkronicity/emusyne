@@ -330,7 +330,10 @@ void core::block_step_fast(void *ptr, u64 key, u64 clock, u32 jitter)
         th->clock.master_cycle_count += 7;
 
         const i64 now = static_cast<i64>(th->clock.master_cycle_count);
-        if (::dbg.do_break || th->scheduler.next_event_tc <= now || now >= horizon) return;
+        if constexpr (do_debug) {
+            if (::dbg.do_break) return;
+        }
+        if (th->scheduler.next_event_tc <= now || now >= horizon) return;
         if (th->vdp.command.pending || th->vdp.fifo.len != 0 || th->m68k.mode == M68x::exec_mode::speed_68000) return;
     }
 }

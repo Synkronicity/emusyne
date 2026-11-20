@@ -91,8 +91,10 @@ void core::interrupt()
     if (src->source != IRQ_irl) src->raised = 0;
     IRQ_set_highest_priority();
 
-    if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.irq_id]) {
-        dbg.dvptr->add_printf(trace.irq_id, *trace.cycles, DBGLS_TRACE, "IRQ %s @ PC %08x", IRQ_NAMES[src->source], regs.PC);
+    if constexpr (do_debug) {
+        if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.irq_id]) {
+            dbg.dvptr->add_printf(trace.irq_id, *trace.cycles, DBGLS_TRACE, "IRQ %s @ PC %08x", IRQ_NAMES[src->source], regs.PC);
+        }
     }
 
     exec_interrupt<do_debug>(src);

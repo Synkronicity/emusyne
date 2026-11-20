@@ -10,7 +10,9 @@ inline i64 core<cpukind>::step_one_uop_speed() {
     auto bump = [&](i64 n) {
         consumed += n;
         live_icount += static_cast<u64>(n);
-        if (trace.ok && trace.cycles) *trace.cycles += static_cast<u64>(n);
+        if constexpr (do_debug) {
+            if (trace.ok && trace.cycles) *trace.cycles += static_cast<u64>(n);
+        }
     };
 
     if ((op == UOP_WAIT_DYN || op == UOP_WAIT_DYN_DONE || op == UOP_WAIT_DYN_DONE_WR) && waits > 1) {
