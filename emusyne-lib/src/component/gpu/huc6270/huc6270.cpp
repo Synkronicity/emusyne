@@ -68,9 +68,10 @@ u16 chip::read_VRAM(u32 addr)
     return regs.vram_open_bus;
 }
 
+template<bool do_debug>
 void chip::write_VRAM(u32 addr, u16 val)
 {
-    DBG_EVENT(dbg.events.WRITE_VRAM);
+    if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_VRAM);
     if (addr < 0x8000) {
         VRAM[addr] = val;
     }
@@ -311,6 +312,7 @@ void chip::vsync(bool val)
     }
 }
 
+template<bool do_debug>
 void chip::cycle()
 {
     timing.h.counter--;
@@ -339,7 +341,7 @@ void chip::cycle()
                 regs.px_out_fifo.vals[i] = regs.px_out;
             }*/
 #ifndef FOR_DREAMCAST
-            dbg.evptr->report_draw_start();
+            if constexpr (do_debug) dbg.evptr->report_draw_start();
 #endif
             u32 scroll_discard = latch.BXR.u & 7;
             if (scroll_discard) {
@@ -415,7 +417,7 @@ void chip::cycle()
         regs.px_out = 0x100;
     }
     if ((timing.h.state == S_display) && (regs.x_counter == ((static_cast<i32>(latch.HDW) - 1) * 8 + 2)))
-        update_RCR(this, 0, 0, 0);
+        update_RCR<do_debug>(this, 0, 0, 0);
     regs.x_counter++;
     /*if (regs.px_out_fifo.num) {
         regs.px_out = regs.px_out_fifo.vals[regs.px_out_fifo.head];
@@ -432,7 +434,7 @@ void chip::register_scheduler_callbacks()
 {
     scheduler->register_callback(this, &vram_satb_end, &vram_satb_end, nullptr);
     scheduler->register_callback(this, &vram_vram_end, &vram_vram_end, nullptr);
-    scheduler->register_callback(this, &update_RCR, &update_RCR, nullptr);
+    scheduler->register_callback(this, &update_RCR<false>, &update_RCR<true>, nullptr);
 }
 
 void chip::reset()
@@ -458,12 +460,13 @@ void chip::reset()
     setup_new_frame();
 }
 
+template<bool do_debug>
 void chip::update_RCR(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *th = static_cast<chip *>(ptr);
     u32 signal = (th->regs.y_counter == th->io.RCR.u);
     if (signal && (signal != th->io.STATUS.RR)) {
-        DBG_EVENT_TH(th->dbg.events.HIT_RCR);
+        if constexpr (do_debug) DBG_EVENT_TH(th->dbg.events.HIT_RCR);
         if (th->io.CR.IE & 4)
             th->io.STATUS.RR = 1;
     }
@@ -502,6 +505,7 @@ void chip::trigger_vram_satb()
     regs.vram_satb_pending = 1;
 }
 
+template<bool do_debug>
 void chip::trigger_vram_vram()
 {
     // TODO: make not instant
@@ -517,7 +521,7 @@ void chip::trigger_vram_vram()
     io.LENR.u++;
     while(true) {
         u16 val = read_VRAM(io.SOUR.u);
-        write_VRAM(io.DESR.u, val);
+        write_VRAM<do_debug>(io.DESR.u, val);
         io.SOUR.u += io.DCR.SI_D ? -1 : 1;
         io.DESR.u += io.DCR.DI_D ? -1 : 1;
 
@@ -588,6 +592,7 @@ void chip::update_irqs()
     }
 }
 
+template<bool do_debug>
 void chip::write_lsb(u8 val)
 {
     //printf("\nWRITE LSB %x: %02x", io.ADDR, val);
@@ -632,15 +637,15 @@ void chip::write_lsb(u8 val)
             return;
         case 0x06:
             io.RCR.lo = val;
-            DBG_EVENT(dbg.events.WRITE_RCR);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_RCR);
             return;
         case 0x07: // BGX
             io.BXR.lo = val;
-            DBG_EVENT(dbg.events.WRITE_XSCROLL);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_XSCROLL);
             return;
         case 0x08: // BGY
             io.BYR.lo = val;
-            DBG_EVENT(dbg.events.WRITE_YSCROLL);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_YSCROLL);
             regs.yscroll_pending = 1;
             //printf("\nYSCROLL write line %lld: %d", events_view_get_current_line(dbg.events.view), regs.next_yscroll);
             return;
@@ -693,6 +698,7 @@ void chip::write_lsb(u8 val)
     printf("\nWRITE LSB NOT IMPL: %02x", io.ADDR);
 }
 
+template<bool do_debug>
 void chip::write_msb(u8 val)
 {
     //printf("\nWRITE MSB %x: %02x", io.ADDR, val);
@@ -707,7 +713,7 @@ void chip::write_msb(u8 val)
             return;
         case 0x02: // VWR
             io.VWR.hi = val;
-            write_VRAM(io.MAWR.u, io.VWR.u);
+            write_VRAM<do_debug>(io.MAWR.u, io.VWR.u);
             io.MAWR.u += regs.vram_inc;
             return;
         case 0x03:
@@ -735,15 +741,15 @@ void chip::write_msb(u8 val)
             return;
         case 0x06:
             io.RCR.hi = val & 3;
-            DBG_EVENT(dbg.events.WRITE_RCR);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_RCR);
             return;
         case 0x07: // BGX scroll BXR
-            DBG_EVENT(dbg.events.WRITE_XSCROLL);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_XSCROLL);
             io.BXR.hi = val & 3;
             return;
         case 0x08: // BGY
             io.BYR.hi = val & 1;
-            DBG_EVENT(dbg.events.WRITE_YSCROLL);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_YSCROLL);
             //printf("\nBYR H: %d", io.BYR.hi);
             regs.yscroll_pending = 1;
             return;
@@ -774,7 +780,7 @@ void chip::write_msb(u8 val)
         case 0x12:
             io.LENR.hi = val;
             // Trigger VRAM-VRAM transfer
-            trigger_vram_vram();
+            trigger_vram_vram<do_debug>();
             return;
         case 0x13:
             io.DVSSR.hi = val;
@@ -785,6 +791,7 @@ void chip::write_msb(u8 val)
     printf("\nWRITE MSB NOT IMPL: %02x", io.ADDR);
 }
 
+template<bool do_debug>
 void chip::write(u32 addr, u8 val)
 {
     addr &= 3;
@@ -799,13 +806,18 @@ void chip::write(u32 addr, u8 val)
         case 1:
             return;
         case 2:
-            write_lsb(val);
+            write_lsb<do_debug>(val);
             return;
         case 3:
-            write_msb(val);
+            write_msb<do_debug>(val);
             return;
     }
 }
+
+template void chip::write<false>(u32 addr, u8 val);
+template void chip::write<true>(u32 addr, u8 val);
+template void chip::cycle<false>();
+template void chip::cycle<true>();
 
 u8 chip::read_status(bool has_effect)
 {

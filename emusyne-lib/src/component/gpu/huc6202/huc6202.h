@@ -10,8 +10,8 @@ struct chip {
     explicit chip(HUC6270::chip *vdc0_in, HUC6270::chip *vdc1_in) : vdc0(vdc0_in), vdc1(vdc1_in) {}
     void reset();
     u8 read(u32 addr, u8 old, bool has_effect = true);
-    void write(u32 addr, u8 val);
-    void store(u32 port, u8 val);
+    template<bool do_debug> void write(u32 addr, u8 val);
+    template<bool do_debug> void store(u32 port, u8 val);
     u32 mix(u32 dot);
 
     HUC6270::chip *vdc0, *vdc1;

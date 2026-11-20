@@ -31,16 +31,16 @@ struct sprite {
 
 struct chip {
     explicit chip(scheduler_t *scheduler_in) : scheduler(scheduler_in) {}
-    void cycle();
+    template<bool do_debug> void cycle();
     void reset();
     void register_scheduler_callbacks();
     void hsync(bool val);
     void vsync(bool val);
     void update_irqs();
     static void vram_vram_end(void *ptr, u64 key, u64 clock, u32 jitter);
-    static void update_RCR(void *ptr, u64 key, u64 clock, u32 jitter);
+    template<bool do_debug> static void update_RCR(void *ptr, u64 key, u64 clock, u32 jitter);
     static void vram_satb_end(void *ptr, u64 key, u64 clock, u32 jitter);
-    void write(u32 addr, u8 val);
+    template<bool do_debug> void write(u32 addr, u8 val);
     u8 read(u32 addr, u8 old, bool has_effect = true);
 
     u8 read_status(bool has_effect = true);
@@ -201,16 +201,16 @@ private:
     void setup_new_line();
     void eval_sprites();
     void setup_new_frame();
-    void write_VRAM(u32 addr, u16 val);
+    template<bool do_debug> void write_VRAM(u32 addr, u16 val);
     void vram_satb();
     void trigger_vram_satb();
-    void trigger_vram_vram();
+    template<bool do_debug> void trigger_vram_vram();
     void hblank(bool val);
     void vblank(bool val);
     void write_addr(u8 val);
     void update_ie();
-    void write_lsb(u8 val);
-    void write_msb(u8 val);
+    template<bool do_debug> void write_lsb(u8 val);
+    template<bool do_debug> void write_msb(u8 val);
     void latch_h_regs();
     void latch_v_regs();
     void latch_bg_regs();

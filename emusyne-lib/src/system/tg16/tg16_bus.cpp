@@ -59,6 +59,7 @@ u8 core::bus_read(u32 addr, u8 old, bool has_effect)
     return 0;
 }
 
+template<bool do_debug>
 void core::bus_write(u32 addr, u8 val)
 {
     if ((addr & 0x1FFE00) == 0x1FFA00) {
@@ -73,14 +74,14 @@ void core::bus_write(u32 addr, u8 val)
         if (addr < 0x1FE400) {
             if (is_sgx) {
                 u8 ir = cpu.regs.IR;
-                if (ir == 0x03 || ir == 0x13 || ir == 0x23) { vpc.store(addr & 3, val); return; }
-                vpc.write(addr & 0x1F, val);
+                if (ir == 0x03 || ir == 0x13 || ir == 0x23) { vpc.store<do_debug>(addr & 3, val); return; }
+                vpc.write<do_debug>(addr & 0x1F, val);
                 return;
             }
-            return vdc0.write(addr, val);
+            return vdc0.write<do_debug>(addr, val);
         }
         else if (addr < 0x1FE800) {
-            return vce.write(addr, val);
+            return vce.write<do_debug>(addr, val);
         }
         else if (is_cd && addr >= 0x1FF800) {
             cdrom.write(addr, val);
@@ -123,10 +124,19 @@ u8 core::huc_read_mem(void *ptr, u32 addr, u8 old, bool has_effect)
     return th->bus_read(addr, old, has_effect);
 }
 
+template<bool do_debug>
 void core::huc_write_mem(void *ptr, u32 addr, u8 val)
 {
     auto *th = static_cast<core *>(ptr);
-    th->bus_write(addr, val);
+    th->bus_write<do_debug>(addr, val);
+}
+
+template void core::huc_write_mem<false>(void *ptr, u32 addr, u8 val);
+template void core::huc_write_mem<true>(void *ptr, u32 addr, u8 val);
+
+void core::select_debug_handlers(bool do_debug)
+{
+    cpu.write_func = do_debug ? &huc_write_mem<true> : &huc_write_mem<false>;
 }
 
 u8 core::huc_read_io(void *ptr)

@@ -76,7 +76,7 @@ TG16::core::core(jsm::systems kind) : cdrom(this) {
     scheduler.run.ptr = this;
 
     cpu.read_func = &huc_read_mem;
-    cpu.write_func = &huc_write_mem;
+    cpu.write_func = &huc_write_mem<false>;
     cpu.read_io_func = &huc_read_io;
     cpu.write_io_func = &huc_write_io;
     cpu.read_ptr = cpu.write_ptr = cpu.read_io_ptr = cpu.write_io_ptr = this;
@@ -564,6 +564,7 @@ u32 TG16::core::finish_frame()
 #ifdef TG16_LYCODER2
     dbg.do_debug = 1;
 #endif
+    select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_FRAME);
     else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_FRAME);
 #ifdef TG16_LYCODER2
@@ -577,6 +578,7 @@ u32 TG16::core::finish_frame()
 u32 TG16::core::finish_scanline()
 {
     fixup_audio();
+    select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_SCANLINE);
     else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_SCANLINE);
 
@@ -586,6 +588,7 @@ u32 TG16::core::finish_scanline()
 u32 TG16::core::step_master(u32 howmany)
 {
     fixup_audio();
+    select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_for_cycles<true, scheduler_execution::event_only>(howmany);
     else scheduler.run_for_cycles<false, scheduler_execution::event_only>(howmany);
     return 0;

@@ -29,11 +29,11 @@ chip::chip(scheduler_t *scheduler_in, HUC6270::chip *vdc0_in, HUC6270::chip *vdc
 
 void chip::register_scheduler_callbacks()
 {
-    scheduler->register_callback(this, &hsync, &hsync, nullptr);
-    scheduler->register_callback(this, &vsync, &vsync, nullptr);
-    scheduler->register_callback(this, &schedule_scanline, &schedule_scanline, nullptr);
+    scheduler->register_callback(this, &hsync<false>, &hsync<true>, nullptr);
+    scheduler->register_callback(this, &vsync<false>, &vsync<true>, nullptr);
+    scheduler->register_callback(this, &schedule_scanline<false>, &schedule_scanline<true>, nullptr);
     scheduler->register_callback(this, &frame_end, &frame_end, nullptr);
-    scheduler->register_callback(this, &pixel_clock, &pixel_clock, nullptr);
+    scheduler->register_callback(this, &pixel_clock<false>, &pixel_clock<true>, nullptr);
 }
 
 void chip::reset()
@@ -43,26 +43,25 @@ void chip::reset()
     if (sgx) vdc1->regs.divisor = regs.clock_div;
 }
 
+template<bool do_debug>
 void chip::hsync(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *th = static_cast<HUC6260::chip *>(ptr);
 
-    if (key) {
-        DBG_EVENT_TH(th->dbg.events.HSYNC_UP);
+    if constexpr (do_debug) {
+        if (key) DBG_EVENT_TH(th->dbg.events.HSYNC_UP);
     }
     th->regs.hsync = key;
     th->vdc0->hsync(key);
     if (th->sgx) th->vdc1->hsync(key);
 }
 
+template<bool do_debug>
 void chip::vsync(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *th = static_cast<HUC6260::chip *>(ptr);
-    if (key) {
-        DBG_EVENT_TH(th->dbg.events.VSYNC_UP);
-    }
-    else {
-
+    if constexpr (do_debug) {
+        if (key) DBG_EVENT_TH(th->dbg.events.VSYNC_UP);
     }
     th->regs.vsync = key;
     th->vdc0->vsync(key);
@@ -86,6 +85,7 @@ void chip::frame_end(void *ptr, u64 key, u64 clock, u32 jitter)
 
 }
 
+template<bool do_debug>
 void chip::schedule_scanline(void *ptr, u64 key, u64 cclock, u32 jitter)
 {
     auto *th = static_cast<HUC6260::chip *>(ptr);
@@ -96,10 +96,11 @@ void chip::schedule_scanline(void *ptr, u64 key, u64 cclock, u32 jitter)
     // Schedule next line
     u32 next_line = key + 1;
     if (next_line == th->regs.frame_height) next_line = 0;
-    th->scheduler->only_add_abs(clock + HSYNC_DOWN, 0, th, &hsync, nullptr);
-    th->scheduler->only_add_abs(clock + HSYNC_UP, 1, th, &hsync, nullptr);
+    th->scheduler->only_add_abs(clock + HSYNC_DOWN, 0, th, &hsync<false>, &hsync<true>, nullptr);
+    th->scheduler->only_add_abs(clock + HSYNC_UP, 1, th, &hsync<false>, &hsync<true>, nullptr);
 
-    th->scheduler->only_add_abs_w_tag(clock + CYCLE_PER_LINE, next_line, th, &schedule_scanline, nullptr, 1);
+    th->scheduler->only_add_abs_w_tag(clock + CYCLE_PER_LINE, next_line, th, &schedule_scanline<false>,
+        &schedule_scanline<true>, nullptr, 1);
     th->regs.line_start = clock;
 
     if (th->regs.clock_div != th->regs.next_clock_div) {
@@ -114,25 +115,26 @@ void chip::schedule_scanline(void *ptr, u64 key, u64 cclock, u32 jitter)
         th->scheduler->only_add_abs_w_tag(clock + (CYCLE_PER_LINE * th->regs.frame_height), 0, th, &frame_end, nullptr, 2);
     }
     else if (th->regs.y == LINE_VSYNC_START) {
-        th->scheduler->only_add_abs(clock + LINE_VSYNC_POS, 0, th, &vsync, nullptr);
+        th->scheduler->only_add_abs(clock + LINE_VSYNC_POS, 0, th, &vsync<false>, &vsync<true>, nullptr);
         th->regs.frame_height = th->regs.next_frame_height;
         th->regs.cycles_per_frame = CYCLE_PER_LINE * th->regs.frame_height;
     }
     else if (th->regs.y == LINE_VSYNC_END)
-        th->scheduler->only_add_abs(clock + LINE_VSYNC_POS, 1, th, &vsync, nullptr);
+        th->scheduler->only_add_abs(clock + LINE_VSYNC_POS, 1, th, &vsync<false>, &vsync<true>, nullptr);
 
     // Report th line to debugger interface
-    debugger_report_line(th->dbg.interface, key);
+    if constexpr (do_debug) debugger_report_line(th->dbg.interface, key);
 
     th->cur_line = th->cur_output + (th->regs.y * CYCLE_PER_LINE);
 }
 
 void chip::schedule_first()
 {
-    schedule_scanline(this, 0, 0, 0);
-    scheduler->only_add_abs(regs.clock_div, 0, this, &pixel_clock, nullptr);
+    schedule_scanline<false>(this, 0, 0, 0);
+    scheduler->only_add_abs(regs.clock_div, 0, this, &pixel_clock<false>, &pixel_clock<true>, nullptr);
 }
 
+template<bool do_debug>
 void chip::write(u32 maddr, u8 val)
 {
     u32 addr = maddr & 7;
@@ -162,12 +164,12 @@ void chip::write(u32 maddr, u8 val)
             io.CTA.hi = val & 1;
             return;
         case 4: //CDW
-            DBG_EVENT(dbg.events.WRITE_CRAM);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_CRAM);
             CRAM[io.CTA.u] = (val & 0xFF) | (CRAM[io.CTA.u] & 0x100);
             return;
         case 5:
             io.CTW.hi = val & 1;
-            DBG_EVENT(dbg.events.WRITE_CRAM);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.WRITE_CRAM);
             CRAM[io.CTA.u] = ((val & 1) << 8) | (CRAM[io.CTA.u] & 0xFF);
             io.CTA.u = (io.CTA.u + 1) & 0x1FF;
             return;
@@ -177,6 +179,9 @@ void chip::write(u32 maddr, u8 val)
 
     }
 }
+
+template void chip::write<false>(u32 maddr, u8 val);
+template void chip::write<true>(u32 maddr, u8 val);
 
 u8 chip::read(u32 maddr, u8 old, bool has_effect)
 {
@@ -211,14 +216,15 @@ void chip::schedule_next_pixel_clock(u64 cur)
     if (line_pos == stretch_cycle)
         sdiv++;
 
-    scheduler->only_add_abs(cur + sdiv, 0, this, &pixel_clock, nullptr);
+    scheduler->only_add_abs(cur + sdiv, 0, this, &pixel_clock<false>, &pixel_clock<true>, nullptr);
 }
 
+template<bool do_debug>
 void chip::pixel_clock(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *th = static_cast<chip *>(ptr);
-    th->vdc0->cycle();
-    if (th->sgx) th->vdc1->cycle();
+    th->vdc0->cycle<do_debug>();
+    if (th->sgx) th->vdc1->cycle<do_debug>();
 
     u64 cur = clock - jitter;
     u64 line_pos = cur - th->regs.line_start;

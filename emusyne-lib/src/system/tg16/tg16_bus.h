@@ -28,10 +28,11 @@ struct core : jsm_system {
     explicit core(jsm::systems kind = jsm::TURBOGRAFX16);
     u8 bus_read(u32 addr, u8 old, bool has_effect);
     static u8 huc_read_mem(void *ptr, u32 addr, u8 old, bool has_effect);
-    static void huc_write_mem(void *ptr, u32 addr, u8 val);
+    template<bool do_debug> static void huc_write_mem(void *ptr, u32 addr, u8 val);
+    void select_debug_handlers(bool do_debug);
     static void huc_write_io(void *ptr, u8 val);
     static u8 huc_read_io(void *ptr);
-    void bus_write(u32 addr, u8 val);
+    template<bool do_debug> void bus_write(u32 addr, u8 val);
     CLOCK clock{};
     scheduler_t scheduler{&clock.master_cycles};
     HUC6280::core cpu{&scheduler, clock.timing.second.cycles};

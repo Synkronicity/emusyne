@@ -271,14 +271,14 @@ void backup_ram_and_arcade_tests()
     std::memset(store.data, 0xAD, TG16::BRAM_SIZE);
     store.ready_to_use = true; store.dirty = false;
     CHECK(s.bus_read(TG16::BRAM_BASE, 0, false) == 0xFF);
-    s.bus_write(TG16::BRAM_BASE, 0x42);
+    s.bus_write<false>(TG16::BRAM_BASE, 0x42);
     CHECK(static_cast<u8 *>(store.data)[0] == 0xAD && !store.dirty);
-    s.bus_write(0x1FF807, 0x80);
+    s.bus_write<false>(0x1FF807, 0x80);
     CHECK(s.bus_read(0x1FF807, 0, false) == 0x80);
     CHECK(s.bus_read(TG16::BRAM_BASE, 0, true) == 0xAD && !store.dirty);
     CHECK(s.bus_read(TG16::BRAM_BASE + 0x800, 0, true) == 0xFF);
-    s.bus_write(0x1FF807, 0); // Writing zero does not close the latch.
-    s.bus_write(TG16::BRAM_BASE + 1, 0x42);
+    s.bus_write<false>(0x1FF807, 0); // Writing zero does not close the latch.
+    s.bus_write<false>(TG16::BRAM_BASE + 1, 0x42);
     CHECK(static_cast<u8 *>(store.data)[0] == 0xAD && static_cast<u8 *>(store.data)[1] == 0x42 && store.dirty);
     s.bus_read(0x1FF803, 0, false);
     CHECK(s.cdrom.bram_unlocked);
@@ -290,13 +290,13 @@ void backup_ram_and_arcade_tests()
     CHECK(s.bus_read(0x1FF8C1, 0, false) == 0xAA); // CD ID not swallowed by Arcade Card.
     for (u32 p = 0; p < 4; ++p) {
         const u32 reg = 0x1FFA00 + p * 16;
-        s.bus_write(reg + 2, p * 4);
-        s.bus_write(reg + 7, 1); s.bus_write(reg + 8, 1); // Full 16-bit increment.
-        s.bus_write(reg + 9, 0x11);
-        s.bus_write(reg, 0x80 + p);
+        s.bus_write<false>(reg + 2, p * 4);
+        s.bus_write<false>(reg + 7, 1); s.bus_write<false>(reg + 8, 1); // Full 16-bit increment.
+        s.bus_write<false>(reg + 9, 0x11);
+        s.bus_write<false>(reg, 0x80 + p);
         CHECK(s.arcade.ports[p].base == p * 4 + 0x101);
-        s.bus_write(reg + 9, 0);
-        s.bus_write(reg + 2, p * 4); s.bus_write(reg + 3, 0);
+        s.bus_write<false>(reg + 9, 0);
+        s.bus_write<false>(reg + 2, p * 4); s.bus_write<false>(reg + 3, 0);
         CHECK(s.bus_read(0x80000 + p * 0x2000 + 0x1FFF, 0, false) == 0x80 + p);
         CHECK(s.bus_read(reg + 1, 0, false) == 0x80 + p);
         CHECK(s.bus_read(reg + 0x40, 0, false) == 0x80 + p);
@@ -358,13 +358,13 @@ void state_tests(jsm::systems kind)
     s.cpu.internal_write(0x1FEC01, 1);
     s.scheduler.run_for_cycles<false, scheduler_execution::event_only>(3072);
     CHECK(s.cpu.timer.inreload && s.cpu.regs.IRQR.TIQ);
-    s.vce.write(0, 1); // Pixel divisor change pending until next scanline.
+    s.vce.write<false>(0, 1); // Pixel divisor change pending until next scanline.
     s.cpu.psg.write(0, 0); s.cpu.psg.write(4, 0xDF); s.cpu.psg.write(6, 20);
     CHECK(s.cpu.psg.updates);
     for (auto *vdc : {&s.vdc0, &s.vdc1}) {
         vdc->regs.line_setup_done = 1;
         if (vdc == &s.vdc0 || s.is_sgx) {
-            vdc->write(0, 0x0F); vdc->write(2, 3); // DMA completion IRQs.
+            vdc->write<false>(0, 0x0F); vdc->write<false>(2, 3); // DMA completion IRQs.
         }
         vdc->regs.vram_satb_pending = 1;
         s.scheduler.only_add_abs(s.clock.master_cycles + 20, 0, vdc, &HUC6270::chip::vram_vram_end, nullptr);

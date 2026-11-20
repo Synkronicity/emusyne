@@ -31,11 +31,12 @@ u8 chip::read(u32 addr, u8 old, bool has_effect)
     return 0;
 }
 
+template<bool do_debug>
 void chip::write(u32 addr, u8 val)
 {
     addr &= 0x1F;
-    if (addr < 0x08) { vdc0->write(addr, val); return; }
-    if (addr >= 0x10 && addr < 0x18) { vdc1->write(addr, val); return; }
+    if (addr < 0x08) { vdc0->write<do_debug>(addr, val); return; }
+    if (addr >= 0x10 && addr < 0x18) { vdc1->write<do_debug>(addr, val); return; }
     if (addr >= 0x18) return;
     switch (addr) {
         case 0x08:
@@ -55,11 +56,17 @@ void chip::write(u32 addr, u8 val)
     }
 }
 
+template<bool do_debug>
 void chip::store(u32 port, u8 val)
 {
-    if (io.select) vdc1->write(port, val);
-    else vdc0->write(port, val);
+    if (io.select) vdc1->write<do_debug>(port, val);
+    else vdc0->write<do_debug>(port, val);
 }
+
+template void chip::write<false>(u32 addr, u8 val);
+template void chip::write<true>(u32 addr, u8 val);
+template void chip::store<false>(u32 port, u8 val);
+template void chip::store<true>(u32 port, u8 val);
 
 u32 chip::mix(u32 dot)
 {
