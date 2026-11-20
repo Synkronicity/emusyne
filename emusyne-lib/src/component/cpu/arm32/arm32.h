@@ -423,6 +423,7 @@ struct core {
         jsm_string str2{100};
         bool ok{};
         u64 *cycles{};
+        u32 cycles_shift{};
         u32 ins_PC{};
         u32 exception_id{};
     } trace{};

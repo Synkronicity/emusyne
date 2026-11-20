@@ -6109,7 +6109,7 @@ void imgui_emusyne_app::render_event_view()
 static bool rn_checkboxes[MAX_DBGLOG_IDS*4];
 static bool rn_checkboxes_break[MAX_DBGLOG_IDS*4];
 
-static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_ptr, u64 cur_time) {
+static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_ptr) {
     // If we're a leaf...
     u32 id = (*id_ptr)++;
     bool any_checked = false;
@@ -6122,7 +6122,7 @@ static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_p
         char foo[1024];
         i64 r = static_cast<i64>(view.id_to_last_fires[node.category_id]);
         if (r != 0) {
-            i64 d = static_cast<i64>(cur_time) - r;
+            i64 d = static_cast<i64>(view.newest_timecode) - r;
             snprintf(foo, sizeof(foo), "(break) (last:%lld)", static_cast<long long>(d));
         }
         else {
@@ -6144,7 +6144,7 @@ static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_p
         bool my_checked = false;
         if (ImGui::TreeNodeEx(node.name)) {
             for (auto &e : node.children) {
-                my_checked |= render_node(view, e, id_ptr, cur_time);
+                my_checked |= render_node(view, e, id_ptr);
             }
             ImGui::PushID(id + 1200);
             bool old_cbox = my_checked;
@@ -6171,7 +6171,7 @@ static ImVec4 get_iv4(u32 color)
                   1.0f};
 }
 
-void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scroll, u64 cur_time, managed_window *mw) {
+void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scroll, managed_window *mw) {
     // 2 views
     char wname[100];
     dbglog_view &dlv = dview.view->dbglog;
@@ -6182,7 +6182,7 @@ void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scrol
         dbglog_category_node &root = dlv.get_category_root();
         bool any_checked = false;
         for (auto &c : root.children) {
-            any_checked |= render_node(dlv, c, &bid, cur_time);
+            any_checked |= render_node(dlv, c, &bid);
         }
     }
     ImGui::End();
@@ -6766,13 +6766,13 @@ void imgui_emusyne_app::render_console_view(bool update_dasm_scroll)
     }
 }
 
-void imgui_emusyne_app::render_dbglog_views(bool update_dasm_scroll, u64 cur_time)
+void imgui_emusyne_app::render_dbglog_views(bool update_dasm_scroll)
 {
     u32 i = 0;
     for (auto &myv : fsys->dlviews) {
         managed_window *mw = register_managed_window(0x2500 + (i++), mwk_debug_dbglog, myv.view->dbglog.name, DBGLOG_VIEW_DEFAULT_ENABLE);
         if (mw->enabled) {
-            render_dbglog_view(myv, update_dasm_scroll, cur_time, mw);
+            render_dbglog_view(myv, update_dasm_scroll, mw);
         }
     }
 }
@@ -7065,12 +7065,12 @@ static void render_opt_view(full_system *fsys, AppSettings& settings, const char
     ImGui::End();
 }
 
-void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll, u64 cur_time)
+void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll)
 {
     render_event_view();
     render_memory_view();
     render_disassembly_views(update_dasm_scroll);
-    render_dbglog_views(update_dasm_scroll, cur_time);
+    render_dbglog_views(update_dasm_scroll);
     // Once per frame, not per line -- keeps the file readable live while tailing it, without a write
     // syscall per traced instruction. Unconditional: logging can be on with the log window closed.
     dbglog_file_flush();
@@ -15998,7 +15998,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 device && device->frag_stores_atomics, &show_core_options);
         UIPROF(g_ui_media_ns, render_media_window());
         if (!benchmark_mode)
-            UIPROF(g_ui_debug_ns, render_debug_views(io, update_dasm_scroll, end_fv.master_cycle));
+            UIPROF(g_ui_debug_ns, render_debug_views(io, update_dasm_scroll));
     }
 
     if (console.active) {

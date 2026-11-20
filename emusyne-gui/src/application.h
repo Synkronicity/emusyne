@@ -172,19 +172,19 @@ struct imgui_emusyne_app {
     // The powered-off machine made again from `request` (its media, peripherals, bundle and shared
     // folder kept): reconfiguration, and the next power-on of a machine that ran in a resident VM.
     void rebuild_powered_off_machine(const machine_construction_request &request);
-    void render_debug_views(ImGuiIO& io, bool update_dasm_scroll, u64 cur_time);
+    void render_debug_views(ImGuiIO& io, bool update_dasm_scroll);
     void render_memory_view();
     void render_event_view();
     void render_image_views(ImGuiIO& io);
     void render_command_list_views();
-    void render_dbglog_views(bool update_dasm_scroll, u64 cur_time);
+    void render_dbglog_views(bool update_dasm_scroll);
     void render_console_view(bool update_dasm_scroll);
 
     void render_waveform_view(struct WVIEW &wview, u32 num);
     void render_waveform2_view(struct W2VIEW &wview, u32 num);
     void render_disassembly_views(bool update_dasm_scroll);
     void render_disassembly_view(struct DVIEW &dview, bool update_dasm_scroll, u32 num);
-    void render_dbglog_view(struct DLVIEW &dview, bool update_dasm_scoll, u64 cur_time, managed_window *mw);
+    void render_dbglog_view(struct DLVIEW &dview, bool update_dasm_scoll, managed_window *mw);
     void render_main_menu_bar();
     void render_managed_window_toggles(bool as_menu);
     void render_window_manager();

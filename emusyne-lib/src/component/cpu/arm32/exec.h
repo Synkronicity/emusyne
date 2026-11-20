@@ -513,10 +513,8 @@ TVOID arm_trace_format(u32 opcode, u32 addr, bool T, bool taken) {
         }
         print_context(&ct, &trace.str2, taken);
 
-        u64 tc;
-        if (!trace.cycles) tc = 0;
-        else tc = *trace.cycles;
-        tc += *waitstates;
+        u64 tc = trace.cycles ? *trace.cycles : 0;
+        tc = (tc + *waitstates) >> trace.cycles_shift;
 
         dbglog_view *dv = dbg.dvptr;
         dv->add_printf(dbg.dv_id, tc, DBGLS_TRACE, "(%08x) %08x  %s", opcode, addr, trace.str.ptr);
