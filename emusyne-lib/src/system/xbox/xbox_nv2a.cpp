@@ -562,32 +562,12 @@ bool core::recompute_pending_cpu() {
 bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports) {
     pull_job_wait(~3u); // TEMP
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);
-    if (settle_census.enabled) [[unlikely]] {
-        const auto &h = gpu.host;
-        settle_census_t::key_t key{physical >> 12, static_cast<u8>(write), 0, 0, 0, static_cast<u8>(h.store_pages.empty())};
-        key.in_store = physical < h.store_end && physical + bytes > h.store_begin && gpu.stores_pending(physical, physical + bytes);
-        key.in_rw = h.recorded_writes.overlaps(physical, static_cast<u64>(physical) + bytes);
-        key.in_rr = h.recorded_reads.overlaps(physical, static_cast<u64>(physical) + bytes);
-        key.rr_bytes = h.recorded_reads.touches(physical, static_cast<u64>(physical) + bytes);
-        const auto t0 = std::chrono::steady_clock::now();
-        gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write);
-        gpu.settle_memory(physical, physical + bytes);
-        gpu.settle_reports(physical, static_cast<u64>(physical) + bytes, reports);
-        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-        settle_census.pending++; settle_census.ns += ns;
-        auto it = std::find_if(settle_census.rows.begin(), settle_census.rows.end(), [&](const auto &r) { return r.key == key; });
-        if (it == settle_census.rows.end()) { settle_census.rows.push_back({key, 0, 0, 0, cpu.regs.EIP}); it = settle_census.rows.end() - 1; }
-        it->count++; it->ns += ns; it->waited += ns > 50000;
-        auto e = std::find_if(settle_census.eips.begin(), settle_census.eips.end(), [&](const auto &r) { return r.first == cpu.regs.EIP; });
-        if (e == settle_census.eips.end()) settle_census.eips.push_back({cpu.regs.EIP, 1}); else e->second++;
-        return true;
-    }
     gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write);
     gpu.settle_memory(physical, physical + bytes);
     gpu.settle_reports(physical, static_cast<u64>(physical) + bytes, reports);
     return true;
 }
-void core::report_settle_census() const {
+void core::report_eip_census() const {
     if (eip_census.enabled) {
         auto rows = eip_census.table;
         std::erase_if(rows, [](const auto &e) { return !e.second; });
@@ -622,25 +602,6 @@ void core::report_settle_census() const {
                 rate(now.sse_run_fallbacks, was.sse_run_fallbacks),
                 static_cast<unsigned long long>(now.sse_exact_promotions - was.sse_exact_promotions));
         }
-    }
-    if (!settle_census.enabled) return;
-    auto rows = settle_census.rows;
-    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.ns > b.ns; });
-    fprintf(stderr, "[xbox-settle] calls=%llu pending=%llu total=%.1f ms distinct-pages=%zu\n",
-        static_cast<unsigned long long>(settle_census.calls), static_cast<unsigned long long>(settle_census.pending), settle_census.ns / 1e6, rows.size());
-    size_t n = 0;
-    for (const auto &r : rows) {
-        if (n++ >= 24) break;
-        fprintf(stderr, "[xbox-settle]   page %05x000 %s store=%u rw=%u rr=%u rr-bytes=%u span-only=%u: %llu calls %.1f ms (waited>50us: %llu) first-eip=%08x\n",
-            r.key.page, r.key.write ? "W" : "R", r.key.in_store, r.key.in_rw, r.key.in_rr, r.key.rr_bytes, r.key.span_only,
-            static_cast<unsigned long long>(r.count), r.ns / 1e6, static_cast<unsigned long long>(r.waited), r.eip);
-    }
-    auto eips = settle_census.eips;
-    std::sort(eips.begin(), eips.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-    n = 0;
-    for (const auto &e : eips) {
-        if (n++ >= 12) break;
-        fprintf(stderr, "[xbox-settle]   eip %08x: %llu settles\n", e.first, static_cast<unsigned long long>(e.second));
     }
 }
 void core::scan_out() {

@@ -17,15 +17,6 @@ u64 core::device_deadline() const {
                           aci_deadline(), usb_deadline()}) due = std::min(due, device);
     return due;
 }
-void core::note_event_source(u64 event) {
-    const u64 none = std::numeric_limits<u64>::max();
-    const u64 due[]{smbus.pending ? static_cast<u64>(smbus.due) : none, ide_done_at ? ide_done_at : none,
-                    smc.boot == SMC::core::boot_state::challenge ? static_cast<u64>(smc.challenge_due) : none,
-                    rtc_deadline(), pit_deadline(), pm_deadline(), gpu_deadline(), apu_deadline(), aci_deadline(),
-                    usb_deadline()};
-    for (u32 n = 0; n < 10; ++n) if (due[n] == event) { event_census.by[n]++; return; }
-    event_census.by[10]++;
-}
 void core::advance_devices(u64 now) {
     if (apu_thread.enabled) serve_apu_thread();
     u64 reached = 0;
@@ -96,7 +87,6 @@ void core::begin_dynamic_slice(u64 event_board) {
     moved |= dynamic.clock.advance(counter);
     if (moved) dynamic_refresh_tsc();
     event_board = std::min(event_board, dynamic.clock.target_board);
-    if (event_census.on) [[unlikely]] note_event_source(event_board);
     dynamic.slice_counter = counter;
     dynamic.slice_board = std::max(master_cycles, board_at(counter));
     dynamic.event_board = event_board;
@@ -364,7 +354,6 @@ u64 core::serve_in_place() {
             return 0;
         }
         d.event_board = std::min(device_deadline(), d.clock.target_board);
-        if (event_census.on) [[unlikely]] note_event_source(d.event_board);
     }
     d.served_then_stopped++;
     return 0;
@@ -507,18 +496,6 @@ void core::print_dynamic_census() const {
         static_cast<unsigned long long>(d.corrections), static_cast<unsigned long long>(d.uncounted), static_cast<unsigned long long>(d.checkpoints),
         static_cast<unsigned long long>(d.slips), d.cpu_cycles / 100 / 1e6,
         d.cycles_counted() ? "" : " of its time, cycles not counted", d.idle_cycles / 100 / 1e6);
-    if (event_census.on) {
-        const auto &e = event_census.by;
-        std::fprintf(stderr, "[xbox-dynamic] events armed for: smbus=%llu ide=%llu smc=%llu rtc=%llu pit=%llu pm=%llu "
-                     "gpu=%llu apu=%llu aci=%llu usb=%llu other=%llu\n",
-                     static_cast<unsigned long long>(e[0]), static_cast<unsigned long long>(e[1]), static_cast<unsigned long long>(e[2]),
-                     static_cast<unsigned long long>(e[3]), static_cast<unsigned long long>(e[4]), static_cast<unsigned long long>(e[5]),
-                     static_cast<unsigned long long>(e[6]), static_cast<unsigned long long>(e[7]), static_cast<unsigned long long>(e[8]),
-                     static_cast<unsigned long long>(e[9]), static_cast<unsigned long long>(e[10]));
-        std::fprintf(stderr, "[xbox-dynamic] usb frames run: %llu + %llu, in %llu catch-ups\n",
-                     static_cast<unsigned long long>(event_census.usb_frames[0]), static_cast<unsigned long long>(event_census.usb_frames[1]),
-                     static_cast<unsigned long long>(event_census.usb_events));
-    }
     if (d.parks || d.park_voids)
             std::fprintf(stderr, "[xbox-dynamic] wait loops: parks=%llu (slept %.1f ms, credited %.1f Mcycles) "
                      "woken early=%llu run again=%llu last at %08x\n", static_cast<unsigned long long>(d.parks),

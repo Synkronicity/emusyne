@@ -76,7 +76,6 @@ core::core(const system_config &config) : ram(ram_size),
             std::fprintf(stderr, "[xbox-clock] dynamic real-time timing, %s: nominal 733 MHz\n",
                          dynamic.paced ? "paced" : "uncapped");
     }
-    if (const char *v = std::getenv("XBOX_EVENT_CENSUS")) event_census.on = std::strcmp(v, "0") != 0;
     forced_fences = config.xbox_honest_fences ? 1 : config.xbox_run_ahead_fences ? 2 : 0;
     honest_fences = forced_fences == 1 ||
                     (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
@@ -175,7 +174,6 @@ core::core(const system_config &config) : ram(ram_size),
     }
     cpu.bus_ptr = this;
     cpu.set_pending_ram(&pending_cpu_begin, &pending_cpu_end, &pending_cpu_pages);
-    if (const char *v = std::getenv("XBOX_SETTLE_CENSUS")) settle_census.enabled = std::strcmp(v, "0") != 0;
     if (const char *v = std::getenv("XBOX_EIP_CENSUS"); v && std::strcmp(v, "0") != 0) {
         eip_census.enabled = true;
         eip_census.from_frame = std::strtoull(v, nullptr, 10);
@@ -218,7 +216,7 @@ core::~core() {
     if (dynamic.host.release) dynamic.host.release(this);
     stop_apu_thread();
     release_machine_nvram();
-    report_settle_census();
+    report_eip_census();
     report_dsp_census();
     cpu.print_code_write_census(0);
     if (console_diagnostics) print_dynamic_census();

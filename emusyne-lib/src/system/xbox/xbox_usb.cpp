@@ -35,7 +35,6 @@ u64 core::usb_deadline() const {
     return due;
 }
 void core::advance_usb(u64 now) {
-    bool any = false;
     for (u8 n = 0; n < usb.size(); ++n) {
         auto &host = usb[n];
         bool ran = false;
@@ -45,12 +44,9 @@ void core::advance_usb(u64 now) {
             if (usb_pci[n].command & 4) host.run_frame(usb_memory());
             if (!host.operational()) host.next_frame = 0;
             ran = true;
-            if (event_census.on) [[unlikely]] event_census.usb_frames[n]++;
         }
         if (ran) update_usb_irq(n);
-        any = any || ran;
     }
-    if (any && event_census.on) [[unlikely]] event_census.usb_events++;
 }
 void core::usb_state_changed(u8 unit, bool was_operational) {
     auto &host = usb[unit];
