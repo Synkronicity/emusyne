@@ -77,7 +77,7 @@ int disassembly_view::get_rows(u32 instruction_addr, u32 bytes_before, u32 total
             snprintf(entrystr.dasm, sizeof(entrystr.dasm), "%s", e.dasm.ptr);
             if (has_context) snprintf(entrystr.context, sizeof(entrystr.context), "%s", e.context.ptr);
             cur_addr += e.ins_size_bytes;
-            if (cur_addr > mem_end) cur_addr = 0;
+            if (cur_addr > mem_end) cur_addr -= mem_end + 1;
         }
     }
     else {
