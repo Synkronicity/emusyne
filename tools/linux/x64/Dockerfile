@@ -81,4 +81,11 @@ RUN apt-get update \
     && ln -sf /usr/bin/clang-22 /usr/local/bin/clang \
     && ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
 
+# git stamps the build with its commit (cmake/EmusyneCommit.cmake). The source is mounted from the host,
+# owned by another user than the container's, so git is told to trust any directory.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory '*'
+
 WORKDIR /work
