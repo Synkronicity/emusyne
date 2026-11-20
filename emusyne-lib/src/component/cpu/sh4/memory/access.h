@@ -116,7 +116,7 @@ namespace SH4 {
     template<u8 sz, bool do_debug>
     [[gnu::noinline]] inline u64 core::mem_read_slow(u32 addr) {
         if (mmio_probe && cur_block && !cur_block->no_fastmem) fastmem_mark_block();
-        if (!test_bus)
+        if (!do_debug || !test_bus)
         if (((addr & 0x1FFF'FFFF) >= 0x1C00'0000) || (addr >= 0xE0000000)) {
             bool s = true;
             if ((addr & 0xF000'0000) == 0x1000'0000 || (addr & 0xF000'0000) == 0xF000'0000) {
@@ -191,7 +191,7 @@ namespace SH4 {
     template<u8 sz, bool do_debug>
     [[gnu::noinline]] inline void core::mem_write_slow(u32 addr, u64 val) {
         if (mmio_probe && cur_block && !cur_block->no_fastmem) fastmem_mark_block();
-        if (!test_bus)
+        if (!do_debug || !test_bus)
         if (((addr & 0x1FFF'FFFF) >= 0x1C00'0000) || (addr >= 0xE0000000)) {
             if ((addr & 0xF000'0000) == 0x1000'0000 || (addr & 0xF000'0000) == 0xF000'0000) {
                 if ((addr >= 0xFC000000) && (!regs.SR.MD)) {
@@ -276,7 +276,7 @@ namespace SH4 {
             return;
         }
         if constexpr (sz >= 4) {
-            if ((addr & 0xFC00'0000) == 0xE000'0000 && !test_bus) {
+            if ((addr & 0xFC00'0000) == 0xE000'0000 && (!do_debug || !test_bus)) {
                 if (mmio_probe && cur_block && !cur_block->no_fastmem) fastmem_mark_block();
                 u32 sqnum = (addr >> 5) & 1;
                 u32 sqo = addr & 0x1F;

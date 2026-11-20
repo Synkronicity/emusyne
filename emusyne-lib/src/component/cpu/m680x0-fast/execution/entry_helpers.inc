@@ -248,7 +248,9 @@ inline void core<cpukind>::end_instruction()
         if (ins) pending_cycle_charge += ins->base_cycles;
         dyn_cycle_extra = 0;
     }
-    if (testing) { ins_decoded = 1; uop_pc = SEQ_PARKED; return; }
+    if constexpr (do_debug) {
+        if (testing) { ins_decoded = 1; uop_pc = SEQ_PARKED; return; }
+    }
     if (state.exception.interrupt.on_next_instruction) { exception_policy<cpukind>::enter_interrupt(*this); return; }
     decode_uops<do_debug>();
 }
