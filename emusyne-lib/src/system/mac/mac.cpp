@@ -217,13 +217,8 @@ u32 core::finish_scanline()
         return 0;
     }
 
-    u32 current_y = clock.crt.vpos;
-
-    while (current_y == clock.crt.vpos) {
-        // TODO: add here...
-        step_bus();
-        if (::dbg.do_break) break;
-    }
+    if (::dbg.do_debug) run_scanline_bus<true>();
+    else run_scanline_bus<false>();
     return 0;
 }
 
@@ -236,7 +231,8 @@ u32 core::step_master(u32 howmany)
         return 0;
     }
     for (u32 i = 0; i < howmany; i++) {
-        step_bus();
+        if (::dbg.do_debug) step_bus<true>();
+        else step_bus<false>();
         if (::dbg.do_break) break;
     }
     return 0;

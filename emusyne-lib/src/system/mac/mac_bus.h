@@ -28,10 +28,11 @@ struct core : jsm_system {
     explicit core(variants variant);
     ~core();
     void set_sound_output(u32 set_to);
-    void step_CPU();
+    template<bool do_debug> void step_CPU();
     void set_cpu_irq();
     void step_eclock();
-    void step_bus();
+    template<bool do_debug> void step_bus();
+    template<bool do_debug> void run_scanline_bus();
     void set_m68k_speed_mode(bool on);
     template<bool do_debug> void run_speed_block(i64 cpu_budget);
     void option_changed(const char *key, i32 value) final;

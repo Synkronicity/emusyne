@@ -140,10 +140,11 @@ void core::set_sound_output(u32 set_to)
     sound.io.on = set_to;
 }
 
+template<bool do_debug>
 void core::step_CPU()
 {
     //if (io.m68k.stuck) dbg_printf("\nSTUCK cyc %lld", *cpu.trace.cycles);
-    cpu.cycle<true>();
+    cpu.cycle<do_debug>();
     if (cpu.pins.FC == 7) {
         // Auto-vector interrupts!
         cpu.pins.VPA = 1;
@@ -153,16 +154,10 @@ void core::step_CPU()
         if (!cpu.pins.RW) { // read
             io.cpu.last_read_data = cpu.pins.D = mainbus_read(cpu.pins.Addr, cpu.pins.UDS, cpu.pins.LDS, io.cpu.last_read_data, true);
             cpu.pins.DTACK = 1;
-            if (::dbg.do_debug && ::dbg.traces.m68000.mem && ((cpu.pins.FC & 1) || ::dbg.traces.m68000.ifetch)) {
-                dbg_printf(DBGC_READ "\nr.M68k(%lld)   %06x  v:%04x" DBGC_RST, clock.master_cycles, cpu.pins.Addr, cpu.pins.D);
-            }
         }
         else { // write
             mainbus_write(cpu.pins.Addr, cpu.pins.UDS, cpu.pins.LDS, cpu.pins.D);
             cpu.pins.DTACK = 1;
-            if (::dbg.do_debug && ::dbg.traces.m68000.mem && (cpu.pins.FC & 1)) {
-                dbg_printf(DBGC_WRITE "\nw.M68k(%lld)   %06x  v:%04x" DBGC_RST, clock.master_cycles, cpu.pins.Addr, cpu.pins.D);
-            }
         }
     }
 }
@@ -305,14 +300,33 @@ void core::step_eclock()
     iwm.clock();
 }
 
+template<bool do_debug>
 void core::step_bus()
 {
     // Step everything in the mac by 2
-    step_CPU();
+    step_CPU<do_debug>();
     display.step2();
     step_eclock(); // e-clock devices like VIA, 1 clocks, but only fires once every 10
     clock.master_cycles += 2;
 }
+
+template<bool do_debug>
+void core::run_scanline_bus()
+{
+    u32 current_y = clock.crt.vpos;
+
+    while (current_y == clock.crt.vpos) {
+        step_bus<do_debug>();
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
+    }
+}
+
+template void core::step_bus<false>();
+template void core::step_bus<true>();
+template void core::run_scanline_bus<false>();
+template void core::run_scanline_bus<true>();
 
 template<bool do_debug>
 static u16 mac_speed_read16(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u32 *out_wait)
@@ -320,11 +334,6 @@ static u16 mac_speed_read16(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u32 *out
     auto *c = static_cast<core *>(ptr);
     *out_wait = 0;
     c->io.cpu.last_read_data = c->mainbus_read(addr, uds, lds, c->io.cpu.last_read_data, true);
-    if constexpr (do_debug) {
-        if (::dbg.do_debug && ::dbg.traces.m68000.mem && ((fc & 1) || ::dbg.traces.m68000.ifetch))
-            dbg_printf(DBGC_READ "\nr.M68k(%llu)   %06x  v:%04x" DBGC_RST,
-                       static_cast<unsigned long long>(c->clock.cpu_cycles), addr, c->io.cpu.last_read_data);
-    }
     return c->io.cpu.last_read_data;
 }
 
@@ -334,11 +343,6 @@ static void mac_speed_write16(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u16 da
     auto *c = static_cast<core *>(ptr);
     *out_wait = 0;
     c->mainbus_write(addr, uds, lds, data);
-    if constexpr (do_debug) {
-        if (::dbg.do_debug && ::dbg.traces.m68000.mem && (fc & 1))
-            dbg_printf(DBGC_WRITE "\nw.M68k(%llu)   %06x  v:%04x" DBGC_RST,
-                       static_cast<unsigned long long>(c->clock.cpu_cycles), addr, data);
-    }
 }
 
 void core::set_m68k_speed_mode(bool on)
