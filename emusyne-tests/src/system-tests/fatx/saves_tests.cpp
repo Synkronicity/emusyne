@@ -509,7 +509,8 @@ void zips(const std::string &work) {
     check(xbox_save_files::export_zip(disk.v, {"45530011", {"42A12B6CE2D5"}, true, false}, one, "/disks/a.qcow2",
                                       "000000000000 1a2b3c4d", 1795000000, nullptr, exported, error),
           "export a save: " + error);
-    check(xbox_save_files::export_path(folder, exported) == folder + "/Whiplash - Player Data.zip",
+    check(std::filesystem::path(xbox_save_files::export_path(folder, exported)) ==
+              std::filesystem::path(folder) / "Whiplash - Player Data.zip",
           "an export's name: " + xbox_save_files::export_path(folder, exported));
     check(!xbox_save_files::export_zip(disk.v, {"45530011", {"42A12B6CE2D5"}, true, false}, one, "", "", 1795000000,
                                        nullptr, exported, error),
