@@ -432,7 +432,7 @@ private:
     void notify_interrupt(u32 subchannel, u32 method, u32 parameter);
     bool ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine);
     template<bool observed> void puller_method(u32 subchannel, u32 method, u32 parameter);
-    template<bool observed> u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n);
+    u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n);
     void software_method(u32 subchannel, u32 method, u32 parameter);
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);

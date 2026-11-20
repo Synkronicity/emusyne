@@ -97,9 +97,7 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
 }
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
-template<bool observed>
 u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n) {
-    if constexpr (observed) return 0;
     if (pgraph.notify_pending || g2d.pending) return 0;
     const auto &f = pfifo.cache;
     const u32 shift = (subchannel & 7) * 4;
@@ -770,7 +768,7 @@ void core::pfifo_pull_with() {
                     n = std::min<u32>(n, static_cast<u32>((static_cast<u64>(limit) + 1 - get) / 4));
                     if (put > get) n = std::min(n, (put - get) / 4);
                     const u8 *span = n <= 1 ? nullptr : clean_page ? view.page_bytes + offset : dma_bytes(at, n * 4);
-                    if ((taken = span ? puller_burst<observed>(subchannel, method, increments, span, n) : 0)) {
+                    if ((taken = !observed && span ? puller_burst(subchannel, method, increments, span, n) : 0)) {
                         if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken); // TEMP
                         get += taken * 4;
                         if (get > limit) get = 0;
