@@ -876,7 +876,6 @@ def TransferAccumulatorToMPR(ag: huc6280_switchgen) -> str:
     ag.addl('    for (u32 i = 0; i < 8; i++) {')
     ag.addl('        u32 shifted = 1 << i;')
     ag.addl('        if ((core.regs.TA & shifted) && (core.regs.MPR[i] != mpl)) {')
-    ag.addl('            debugger_interface_dirty_mem(core.dbg.interface, core.pins.debugger_mem_bus, mpl, ((i + 1) << 13) - 1);')
     ag.addl('            core.regs.MPR[i] = mpl;')
     ag.addl('        }')
     ag.addl('    }')

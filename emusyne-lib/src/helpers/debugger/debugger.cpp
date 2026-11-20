@@ -47,34 +47,6 @@ cvec_ptr<debugger_view> debugger_interface::make_view(debugger_view_kinds kind)
     return cvec_ptr(views, views.size() - 1);
 }
 
-void debugger_interface_dirty_mem(debugger_interface *dbgr, u32 mem_bus, u32 addr_start, u32 addr_end)
-{
-    if (dbgr == nullptr) return;
-    for (auto &dv : dbgr->views) {
-        switch(dv.kind) {
-            case dview_null:
-            case dview_events:
-            case dview_image:
-            case dview_trace:
-            case dview_waveforms:
-            case dview_console:
-            case dview_dbglog:
-            case dview_source_listing:
-            case dview_waveform2:
-                break;
-            case dview_memory: {
-                dv.memory.force_refresh = 1;
-                break; }
-            case dview_disassembly: {
-                disassembly_view &dview = dv.disassembly;
-                dview.dirty_mem(mem_bus, addr_start, addr_end);
-                break; }
-            default:
-                assert(1==0);
-        }
-    }
-}
-
 
 #define UPDATE_ON_BREAK_DEFAULT 1
 #define UPDATE_ON_LINE_ENABLED_DEFAULT 1

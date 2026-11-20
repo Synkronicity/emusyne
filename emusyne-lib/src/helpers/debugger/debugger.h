@@ -196,18 +196,15 @@ struct memory_view {
     u32 display_start_addr{};
     u32 current_id{};
 
-    u32 force_refresh{};
     u32 old_top_display{};
 };
 
 struct disassembly_view {
     disassembly_view();
     int get_rows(u32 instruction_addr, u32 bytes_before, u32 total_lines, std::vector<disassembly_entry_strings> &out_lines);
-    void dirty_mem(u32 mem_bus, u32 addr_start, u32 addr_end);
 
     u32 mem_start{};
     u32 mem_end{};
-    std::vector<u32> dirty_range_indices{}; // 100 indices of dirty ranges we can re-use
     struct {
         std::vector<cpu_reg_context> regs{}; // 32 cpu_reg_context
     } cpu{};
@@ -849,7 +846,6 @@ struct debugger_interface {
 void debugger_report_event(cvec_ptr<debugger_view> &viewptr, i32 event_id);
 void debugger_report_frame(debugger_interface *dbgr);
 void debugger_report_line(debugger_interface *dbgr, i32 line_num);
-void debugger_interface_dirty_mem(debugger_interface *dbgr, u32 mem_bus, u32 addr_start, u32 addr_end);
 debugger_widget &debugger_widgets_add_radiogroup(std::vector<debugger_widget> &widgets, const char *text, u32 enabled, u32 default_value, u32 same_line);
 void debugger_widgets_add_textbox(std::vector<debugger_widget> &widgets, const char *text, u32 same_line);
 debugger_widget &debugger_widgets_add_combobox(std::vector<debugger_widget> &widgets, const char *title, u32 default_value, u32 same_line);

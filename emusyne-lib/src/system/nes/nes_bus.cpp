@@ -279,37 +279,37 @@ void core::set_cart(physical_io_device &pio)
 
 void core::map_PRG32K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(CPU_map, 13, range_start, range_end, buf, bank << 15, is_readonly, dbg.interface, 0, SRAM);
+    memmap_map(CPU_map, 13, range_start, range_end, buf, bank << 15, is_readonly, SRAM);
 }
 
 void core::map_PRG16K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(CPU_map, 13, range_start, range_end, buf, bank << 14, is_readonly, dbg.interface, 0, SRAM);
+    memmap_map(CPU_map, 13, range_start, range_end, buf, bank << 14, is_readonly, SRAM);
 }
 
 void core::map_PRG8K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(CPU_map, 13, range_start, range_end, buf, bank << 13, is_readonly, dbg.interface, 0, SRAM);
+    memmap_map(CPU_map, 13, range_start, range_end, buf, bank << 13, is_readonly, SRAM);
 }
 
 void core::map_CHR1K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 10, is_readonly, nullptr, 1, SRAM);
+    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 10, is_readonly, SRAM);
 }
 
 void core::map_CHR2K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 11, is_readonly, nullptr, 1, SRAM);
+    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 11, is_readonly, SRAM);
 }
 
 void core::map_CHR4K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 12, is_readonly, nullptr, 1, SRAM);
+    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 12, is_readonly, SRAM);
 }
 
 void core::map_CHR8K(u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 13, is_readonly, nullptr, 1, SRAM);
+    memmap_map(PPU_map, 10, range_start, range_end, buf, bank << 13, is_readonly, SRAM);
 }
 
 static u32 NES_mirror_ppu_four(u32 addr) {

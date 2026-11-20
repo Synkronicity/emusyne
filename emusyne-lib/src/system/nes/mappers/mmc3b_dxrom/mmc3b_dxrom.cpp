@@ -58,7 +58,6 @@ void MMC3b_DXROM::remap(bool is_boot)
         bus->map_CHR1K(0x1000, 0x17FF, &bus->CHR_ROM, regs.bank[0] & 0xFE, READONLY);
         bus->map_CHR1K(0x1800, 0x1FFF, &bus->CHR_ROM, regs.bank[1] & 0xFE, READONLY);
     }
-    debugger_interface_dirty_mem(bus->dbg.interface, NESMEM_CPUBUS, 0x8000, 0xFFFF);
 }
 
 void MMC3b_DXROM::remap_PPU()

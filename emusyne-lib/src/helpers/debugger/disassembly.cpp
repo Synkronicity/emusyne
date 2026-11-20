@@ -31,11 +31,6 @@ disassembly_view::disassembly_view() {
 }
 
 
-void disassembly_view::dirty_mem(u32 mem_bus, u32 addr_start, u32 addr_end)
-{
-    // Current version this does nothing!
-}
-
 static void w_entry_to_strs(disassembly_entry_strings *strs, disassembly_entry *entry, int col_size)
 {
     switch(col_size) {

@@ -12,7 +12,7 @@
 
 namespace NES {
 
-void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simplebuf8* buf, u32 offset, u32 is_readonly, debugger_interface *iface, u32 bus_num, persistent_store *SRAM)
+void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simplebuf8* buf, u32 offset, u32 is_readonly, persistent_store *SRAM)
 {
     //printf("\nMemmap! Start:%04x End:%04x shift:%d", range_start, range_end, shift);
     u32 range_size = 1 << shift;
@@ -22,10 +22,6 @@ void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simpleb
     }
     for (u32 addr = range_start; addr < range_end; addr += range_size) {
         memmap *m = mmap + (addr >> shift);
-        if (iface && ((m->offset != offset) || (m->buf != buf))) {
-            // Mark as dirty!
-            debugger_interface_dirty_mem(iface, bus_num, range_start, range_end);
-        }
         //printf("\n#%d set to%04x", addr >> shift, addr);
         m->offset = offset;
         m->buf = buf;

@@ -19,22 +19,22 @@ namespace NES {
 
 void MMC5::map_CHR1K(u32 sprites_status, u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 10, is_readonly, nullptr, 1, bus->SRAM);
+    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 10, is_readonly, bus->SRAM);
 }
 
 void MMC5::map_CHR2K(u32 sprites_status, u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 11, is_readonly, nullptr, 1, bus->SRAM);
+    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 11, is_readonly, bus->SRAM);
 }
 
 void MMC5::map_CHR4K(u32 sprites_status, u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 12, is_readonly, nullptr, 1, bus->SRAM);
+    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 12, is_readonly, bus->SRAM);
 }
 
 void MMC5::map_CHR8K(u32 sprites_status, u32 range_start, u32 range_end, simplebuf8 *buf, u32 bank, u32 is_readonly)
 {
-    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 13, is_readonly, nullptr, 1, bus->SRAM);
+    memmap_map(PPU_map[sprites_status], 10, range_start, range_end, buf, bank << 13, is_readonly, bus->SRAM);
 }
 
 void MMC5::remap_CHR()

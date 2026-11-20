@@ -3165,7 +3165,6 @@ static void ins_53__t0(core &core)
                 for (u32 i = 0; i < 8; i++) {
                     u32 shifted = 1 << i;
                     if ((core.regs.TA & shifted) && (core.regs.MPR[i] != mpl)) {
-                        debugger_interface_dirty_mem(core.dbg.interface, core.pins.debugger_mem_bus, mpl, ((i + 1) << 13) - 1);
                         core.regs.MPR[i] = mpl;
                     }
                 }
@@ -13994,7 +13993,6 @@ static void ins_53__t1(core &core)
                 for (u32 i = 0; i < 8; i++) {
                     u32 shifted = 1 << i;
                     if ((core.regs.TA & shifted) && (core.regs.MPR[i] != mpl)) {
-                        debugger_interface_dirty_mem(core.dbg.interface, core.pins.debugger_mem_bus, mpl, ((i + 1) << 13) - 1);
                         core.regs.MPR[i] = mpl;
                     }
                 }
