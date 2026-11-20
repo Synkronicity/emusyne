@@ -78,7 +78,9 @@ void core::write_devctl(u8 val) {
 }
 
 void core::soft_reset() {
+#if defined(PC_IRQ_CENSUS)
     ++stat_soft_resets;
+#endif
     dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0;
     status = 0x50; // DRDY | DSC
     error = 0x01; // "device passed"
@@ -379,7 +381,9 @@ void core::write_reg(u8 idx, u8 val) {
 
 void core::finish_dma() {
     if (!dma_pending || dma_position != dma_data.size()) return;
+#if defined(PC_IRQ_CENSUS)
     ++stat_dma_commands;
+#endif
     bool ok = true;
     if (!dma_to_host) {
         const u64 offset = static_cast<u64>(xfer_lba) * 512;

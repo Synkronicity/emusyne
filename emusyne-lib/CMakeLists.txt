@@ -1238,6 +1238,12 @@ if(EMUSYNE_PC_CHURN_CENSUS)
     target_compile_definitions(emusyne-lib PUBLIC PC_CHURN_CENSUS=1)
 endif()
 
+if(EMUSYNE_PC_IRQ_CENSUS)
+    # PUBLIC because the counters are part of the PIC's, the ATA device's and the PC board's layout,
+    # which the Xbox board shares. Ordinary builds count nothing.
+    target_compile_definitions(emusyne-lib PUBLIC PC_IRQ_CENSUS=1)
+endif()
+
 if(EMUSYNE_XBOX_DIAG)
     # PUBLIC because the diagnostics' state is part of the Xbox board's and the APU DSPs' layout.
     # Ordinary builds have no state, counter, timer or test for them.

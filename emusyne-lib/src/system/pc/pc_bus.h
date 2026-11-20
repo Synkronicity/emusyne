@@ -553,8 +553,10 @@ struct core : jsm_system {
         return counter_now + clock.host.watchdog_ticks;
     }
     void print_dynamic_census() const;
+#if defined(PC_IRQ_CENSUS)
     struct { u64 pit_edges, raises, edge_board; u64 ack_latency[7]; } irq0_census{};
     void print_irq_census() const;
+#endif
     scheduler_t scheduler{&clock.master_cycles};
     VGA vga{};
     PIC8259::core pic[2]{};

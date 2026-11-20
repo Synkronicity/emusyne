@@ -21,7 +21,9 @@ struct core {
     bool dma_supported{};
     u8 transfer_mode{};
     bool dma_pending{}, dma_to_host{};
+#if defined(PC_IRQ_CENSUS)
     u64 stat_soft_resets{}, stat_dma_commands{}, stat_sector_phases{};
+#endif
     size_t dma_position{};
     std::vector<u8> dma_data;
     void finish_dma();
@@ -188,7 +190,9 @@ struct core {
         }
     }
     void next_sector_ready() {
+#if defined(PC_IRQ_CENSUS)
         ++stat_sector_phases;
+#endif
         if (!pending_next) return;
         pending_next = false;
         if (rotating_timing && writing) {

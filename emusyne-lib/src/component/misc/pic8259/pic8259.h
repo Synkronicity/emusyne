@@ -15,7 +15,9 @@ struct core {
     bool initialized{};
     u8 level_mask{}, priority_base{}; // chipset ELCR; highest-priority line
     bool rotate_auto_eoi{}, special_mask{}, poll{};
+#if defined(PC_IRQ_CENSUS)
     u64 stat_edges[8]{}, stat_merged[8]{}, stat_acks[8]{};
+#endif
 
     void reset() { *this = core{}; }
     [[nodiscard]] u8 level_inputs() const { return (icw[0] & 8) ? 0xff : level_mask; }
@@ -26,10 +28,12 @@ struct core {
     void set_level_mask(u8 mask) { level_mask = mask; sample_levels(); }
     void raise(u8 line, bool asserted) {
         const u8 bit = 1 << (line & 7);
+#if defined(PC_IRQ_CENSUS)
         if (asserted && !(level & bit) && !(level_inputs() & bit)) {
             stat_edges[line & 7]++;
             if (irr & bit) stat_merged[line & 7]++;
         }
+#endif
         if (asserted && !(level & bit)) irr |= bit;
         if (asserted) level |= bit;
         else level &= ~bit;
@@ -59,7 +63,9 @@ struct core {
         const u8 line = highest();
         if (line == 0xff) return vector_base + 7; // spurious: no ISR bit
         irr &= ~(1 << line);
+#if defined(PC_IRQ_CENSUS)
         stat_acks[line]++;
+#endif
         if (!auto_eoi) isr |= 1 << line;
         else if (rotate_auto_eoi) priority_base = (line + 1) & 7;
         // After INTA's freeze ends a level request can assert again. ISR still

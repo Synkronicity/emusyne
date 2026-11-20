@@ -509,7 +509,9 @@ core::~core() {
     cpu.visit([](auto &selected_cpu) { selected_cpu.fpu.dump_profile(); });
 #endif
     print_dynamic_census();
+#if defined(PC_IRQ_CENSUS)
     print_irq_census();
+#endif
     if (host_mmu_enabled) X86::host_mmu::teardown();
     else page_aligned_ram::release(RAM);
 }
@@ -795,6 +797,7 @@ u8 core::intr_ack_thunk(void *ptr) {
 #endif
     u8 v = th->pic[0].ack();
     th->dynamic_service.interrupt_taken(th->clock.cpu_cycles, th->clock.nominal_cpu_hz);
+#if defined(PC_IRQ_CENSUS)
     if (v == th->pic[0].vector_base && th->pic[0].initialized) {
         const u64 late_us = (th->clock.now() - th->irq0_census.edge_board) * 1'000'000 /
                             th->clock.timing_hz();
@@ -802,6 +805,7 @@ u8 core::intr_ack_thunk(void *ptr) {
         for (const u64 bound : {10u, 100u, 1000u, 4000u, 16000u, 50000u}) bucket += late_us >= bound;
         th->irq0_census.ack_latency[bucket]++;
     }
+#endif
     if ((v & 7) == 2) v = th->pic[1].ack(); // slave on IRQ2
     th->update_intr();
     return v;
@@ -1826,6 +1830,7 @@ void core::end_dynamic_slice(bool idle) {
     clock.end_cpu_slice(master_end);
 }
 
+#if defined(PC_IRQ_CENSUS)
 void core::print_irq_census() const {
     const auto &c = irq0_census;
     if (!c.pit_edges && !pic[0].stat_edges[0]) return;
@@ -1849,6 +1854,7 @@ void core::print_irq_census() const {
                      static_cast<unsigned long long>(p.stat_acks[line]));
     }
 }
+#endif
 
 void core::print_dynamic_census() const {
     if (!dynamic_service.slices) return;
@@ -1898,12 +1904,16 @@ void core::print_dynamic_census() const {
                  static_cast<unsigned long long>(s.frame_late[2]), static_cast<unsigned long long>(s.frame_late[3]),
                  static_cast<unsigned long long>(s.frame_late[4]), static_cast<unsigned long long>(s.frame_late[5]),
                  static_cast<unsigned long long>(s.frame_late[6]), static_cast<unsigned long long>(s.frame_late[7]));
-    std::fprintf(stderr, "[pc-hybrid] ata: soft-resets=%llu dma-commands=%llu sector-phases=%llu "
-                 "transfer-mode=%02x pio-cycle=%uns disk=%s\n", static_cast<unsigned long long>(ata.stat_soft_resets),
+#if defined(PC_IRQ_CENSUS)
+    std::fprintf(stderr, "[pc-hybrid] ata: soft-resets=%llu dma-commands=%llu sector-phases=%llu ",
+                 static_cast<unsigned long long>(ata.stat_soft_resets),
                  static_cast<unsigned long long>(ata.stat_dma_commands),
-                 static_cast<unsigned long long>(ata.stat_sector_phases), ata.transfer_mode,
-                 ide_pio_cycle_ns(false),
-                 ata.media_timing.profile().rpm == 7200 ? "7200rpm" : "5400rpm");
+                 static_cast<unsigned long long>(ata.stat_sector_phases));
+#else
+    std::fprintf(stderr, "[pc-hybrid] ata: ");
+#endif
+    std::fprintf(stderr, "transfer-mode=%02x pio-cycle=%uns disk=%s\n", ata.transfer_mode,
+                 ide_pio_cycle_ns(false), ata.media_timing.profile().rpm == 7200 ? "7200rpm" : "5400rpm");
     for (const auto *table : {s.event_census, s.retry_census})
     for (size_t n = 0; n < (table == s.event_census ? 16u : 32u); ++n) {
         const auto &entry = table[n];
@@ -1962,12 +1972,16 @@ void core::pit_catchup(u8 channel_mask) {
         const u64 edges = pit.ch[n].tick(ticks);
         if (n == 0 && edges) {
             irq0 = true;
+#if defined(PC_IRQ_CENSUS)
             irq0_census.pit_edges += edges;
+#endif
         }
     }
     if (irq0) {
+#if defined(PC_IRQ_CENSUS)
         irq0_census.raises++;
         if (!(pic[0].irr & 1)) irq0_census.edge_board = now;
+#endif
         pic[0].raise(0, true);
         pic[0].raise(0, false);
         update_intr();
