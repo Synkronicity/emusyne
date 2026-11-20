@@ -45,7 +45,7 @@ static void setup_dbglog(debugger_interface *dbgr, core *th)
     debugger_view *dview = &p.get();
     dbglog_view &dv = dview->dbglog;
     th->dbg.dvptr = &dv;
-    snprintf(dv.name, sizeof(dv.name), "Trace");
+    snprintf(dv.name, sizeof(dv.name), "Neo Geo Event Log");
     dv.has_extra = true;
 
     dbglog_category_node &root = dv.get_category_root();

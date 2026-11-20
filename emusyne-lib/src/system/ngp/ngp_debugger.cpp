@@ -197,7 +197,7 @@ static void setup_dbglog(core *th, debugger_interface *dbgr)
     cvec_ptr<debugger_view> p = dbgr->make_view(dview_dbglog);
     dbglog_view &dv = p.get().dbglog;
     th->dbg.dvptr = &dv;
-    snprintf(dv.name, sizeof(dv.name), "Trace");
+    snprintf(dv.name, sizeof(dv.name), "Neo Geo Pocket Event Log");
     dv.has_extra = true;
 
     dbglog_category_node &root = dv.get_category_root();

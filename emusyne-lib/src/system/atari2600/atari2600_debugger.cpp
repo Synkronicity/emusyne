@@ -134,7 +134,7 @@ static void setup_dbglog(core &th, debugger_interface &dbgr)
     debugger_view *dview = &p.get();
     dbglog_view &dv = dview->dbglog;
     th.dbg.dvptr = &dv;
-    snprintf(dv.name, sizeof(dv.name), "Trace");
+    snprintf(dv.name, sizeof(dv.name), "Atari 2600 Event Log");
     dv.has_extra = true;
 
     static constexpr u32 cpu_color = 0x8080FF;
