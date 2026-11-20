@@ -246,6 +246,12 @@ void core::run_master(u32 howmany) {
         sample_audio<do_debug>();
 		clock.ppu_master_clock += 1;
 		cycles_left--;
+        if constexpr (do_debug) {
+            if (::dbg.do_break) {
+                cycles_left = 0;
+                break;
+            }
+        }
 	}
 }
 

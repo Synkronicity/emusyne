@@ -850,7 +850,6 @@ void core::run_cycles(u32 howmany)
             line_cycle++;
             if (line_cycle == 456) advance_line<do_debug>();
         }
-        //if (::dbg.do_break) break;
     }
 }
 
