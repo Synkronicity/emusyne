@@ -60,13 +60,10 @@ static void set_CS(void *ptr, u32 level, u64 clock_cycle) {
         th->selected = 0;
         th->protocol_step = 0;
         if (th->interface.CS) {
-            printif(ps1.pad, "\npad: CS 0->1, latch buttons");
             th->latch_buttons();
         }
         else {
-            printif(ps1.pad, "\npad: CS 1->0");
             if (th->interface.ACK) {
-                printif(ps1.pad, "\npad: ACK asserted");
                 //if (still_sched && sch_id)
                 //    scheduler_delete_if_exist(&bus->scheduler, sch_id);
                 SIO0_device p = th->sio_port == 1 ? SIO0_controller1 : SIO0_controller2;

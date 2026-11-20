@@ -276,7 +276,6 @@ namespace SH4 {
     }
 
     inline void core::dma_wrote_code(u32 off, u32 len) {
-        dbg_dma_wr += len;
 #if SH4_SMC_FLUSH_ONLY
         invalidate_code_range(off, len);
 #else

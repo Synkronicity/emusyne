@@ -333,8 +333,6 @@ struct core {
     void setup_tracing(jsm_debug_read_trace &rt, u64 *trace_cycles_in);
     REGS regs{};
 
-    elf_symbol_list32 *elfs{};
-
     u32 cable_type{1};
     bool disc_supports_vga{true}; // from IP.BIN byte 0x3D
 
@@ -749,7 +747,6 @@ struct core {
     void ic_invalidate_blocks();
     [[gnu::always_inline]] inline bool verify_gen(sh4_block_t *bl, u32 off);
     void invalidate_code_range(u32 off, u32 len);
-    u64 dbg_dma_wr{};
     inline void dma_wrote_code(u32 off, u32 len);
     void note_fastmem_fault();
     [[gnu::cold]] void fastmem_mark_block();

@@ -21,7 +21,6 @@ void controllerport::latch(u32 what) const {
 
 r2A03::r2A03(core* nes) : cpu(M6502::nesdecoded_opcodes), nes(nes)
 {
-    tracing = 0;
 
     cpu.reset();
 

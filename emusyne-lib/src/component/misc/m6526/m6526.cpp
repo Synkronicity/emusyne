@@ -435,10 +435,6 @@ void chip::ifr_current(u64 rclk) {
 
 void chip::set_IRQ_pin(u8 val) {
     u8 old = pins.IRQ;
-    if (old != val && std::getenv("EMU_IRQ_TRACE"))
-        std::fprintf(stderr, "[cia%llx] pin=%u cc=%llu\n",
-            reinterpret_cast<unsigned long long>(this) & 0xff, val,
-            static_cast<unsigned long long>(cycle_count));
     pins.IRQ = val;
     if (old != val && update_irq.func) update_irq.func(update_irq.ptr, update_irq.device_num, val);
 }

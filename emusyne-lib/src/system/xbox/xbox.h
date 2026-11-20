@@ -825,10 +825,6 @@ struct core final : jsm_system {
                settle_pending_ram_now(physical, bytes, write,
                                       write ? NVxx::core::report_access::write : NVxx::core::report_access::read);
     }
-    bool settle_pending_ram_unknown(u32 physical, u32 bytes) {
-        return cpu.pending_ram(physical, bytes) &&
-               settle_pending_ram_now(physical, bytes, true, NVxx::core::report_access::unknown);
-    }
     bool settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports);
     [[nodiscard]] u8 ram_watchers(u32 physical, u32 bytes) const;
     void device_write(u32 physical, const void *data, u32 bytes);

@@ -14,14 +14,6 @@ namespace SH4 {
                 if (bp && bp->hit(regs.PC)) { ::dbg.do_break = 1; break; }
             }
             fetch_and_exec<do_debug>(false);
-            if constexpr (false) {
-                if (elfs) {
-                    auto *e = elfs->find(regs.PC, 0xFFFFFFFF);
-                    if (e) {
-                        printf("\nELF SYMBOL %s %d %s @%08x", e->fname, e->kind, e->name, regs.PC);
-                    }
-                }
-            }
             if constexpr (do_debug)
                 if (bp && bp->step_fire()) { ::dbg.do_break = 1; break; }
         }

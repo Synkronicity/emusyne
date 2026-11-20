@@ -90,7 +90,6 @@ struct jsm_debug_struct {
     u32 do_break{};
     bool suppress_break{};
     u32 did_breakpoint{};
-    u32 brk_on_NMIRQ{};
 
     u32 first_flush{};
 

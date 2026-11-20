@@ -184,14 +184,6 @@ void core::write_testbench(u8 val) {
     testbench.result_written = true;
     dbgloglog(this, C64_CAT_TESTBENCH, val == 0 ? DBGLS_INFO : DBGLS_ERROR,
               "$D7FF <- %02x (%s)", val, val == 0 ? "PASS" : "FAIL");
-    if (std::getenv("EMU_SCREEN_TRACE")) {
-        const u8 *screen = mem.RAM + 0x400;
-        for (u32 row = 0; row < 23; ++row) {
-            std::printf("\nSCREEN %04x:", 0x400 + row * 40);
-            for (u32 col = 0; col < 40; ++col) std::printf(" %02x", screen[row * 40 + col]);
-        }
-        std::printf("\n");
-    }
 }
 
 void core::update_light_pen_line() {

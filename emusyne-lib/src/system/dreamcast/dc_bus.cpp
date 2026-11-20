@@ -91,7 +91,6 @@ void core::run_block(u64 num) {
     i32 n = static_cast<i32>(num);
     n -= cpu_pause_cycles;
     cpu_pause_cycles = 0;
-    cpu.elfs = &elf_symbols;
     cpu.regs.FPSCR_update(0, 0); // re-assert the SH4 rounding mode each run slice: the host FPCR is a
     // (Over/underclock now scales the SH4 timing charge directly -- see core::clk_charge / sh4_clock_pct --
     //  which works in both directions; the old <1.0-only instruction-skip that assumed IPC=1.0 is gone.)
