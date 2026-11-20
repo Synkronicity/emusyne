@@ -58,11 +58,11 @@ for preset in ${EMUSYNE_PRESETS:-windows-clang-mingw-debug windows-clang-mingw-r
     if [[ ${status} -eq 0 ]]; then
         "${DOCKER_BIN}" run --rm --platform "${DOCKER_PLATFORM}" "${DOCKER_MOUNTS[@]}" -w /work "${IMAGE}" \
             cp -f "${CONTAINER_DEPS_DIR}/bin/SDL3.dll" "${LLVM_MINGW_RUNTIME_DIR}/libc++.dll" "${LLVM_MINGW_RUNTIME_DIR}/libunwind.dll" \
-                "cmake-build-${preset}/emusyne-gui/" || status=1
+                "${LLVM_MINGW_RUNTIME_DIR}/libwinpthread-1.dll" "cmake-build-${preset}/emusyne-gui/" || status=1
     fi
     if [[ ${status} -eq 0 ]]; then
         "${DOCKER_BIN}" run --rm --platform "${DOCKER_PLATFORM}" "${DOCKER_MOUNTS[@]}" -w /work "${IMAGE}" \
-            sh -lc "cd cmake-build-${preset}/emusyne-gui && cmake -E tar cf /work/artifacts/${artifact_name} --format=zip -- emusyne-gui.exe SDL3.dll libc++.dll libunwind.dll" || status=1
+            sh -lc "cd cmake-build-${preset}/emusyne-gui && cmake -E tar cf /work/artifacts/${artifact_name} --format=zip -- emusyne-gui.exe SDL3.dll libc++.dll libunwind.dll libwinpthread-1.dll" || status=1
     fi
     if [[ ${status} -ne 0 ]]; then
         had_failure=1

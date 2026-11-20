@@ -65,15 +65,21 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 # ---- resolve defaults ------------------------------------------------------
 if (-not $LlvmMingwRoot) { $LlvmMingwRoot = 'C:\llvm-mingw' }
 
+# The newest <prefix><version> folder under $root that holds $inner, by version, not by name.
+function Find-Newest([string]$root, [string]$prefix, [string]$inner) {
+    Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -cmatch "^$([regex]::Escape($prefix))\d+(\.\d+){1,3}$" -and
+                       (Test-Path (Join-Path $_.FullName $inner)) } |
+        Sort-Object { [version]$_.Name.Substring($prefix.Length) } -Descending | Select-Object -First 1
+}
+
 if (-not $Sdl3Dir) {
-    $cand = Get-ChildItem 'C:\dev\deps' -Directory -Filter 'SDL3-*' -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending | Select-Object -First 1
+    $cand = Find-Newest 'C:\dev\deps' 'SDL3-' 'x86_64-w64-mingw32\bin\SDL3.dll'
     if ($cand) { $Sdl3Dir = Join-Path $cand.FullName 'x86_64-w64-mingw32' }
 }
 
 if (-not $Glslc) {
-    $vk = Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
-          Sort-Object Name -Descending | Select-Object -First 1
+    $vk = Find-Newest 'C:\VulkanSDK' '' 'Bin\glslc.exe'
     if ($vk) { $Glslc = Join-Path $vk.FullName 'Bin\glslc.exe' }
 }
 
@@ -150,7 +156,8 @@ try {
         $runtimeDlls = @(
             (Join-Path $Sdl3Dir 'bin\SDL3.dll'),
             (Join-Path $Sysroot 'bin\libc++.dll'),
-            (Join-Path $Sysroot 'bin\libunwind.dll')
+            (Join-Path $Sysroot 'bin\libunwind.dll'),
+            (Join-Path $Sysroot 'bin\libwinpthread-1.dll')
         )
         foreach ($dll in $runtimeDlls) {
             if (Test-Path $dll) {
