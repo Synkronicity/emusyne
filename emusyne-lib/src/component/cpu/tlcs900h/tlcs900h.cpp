@@ -75,7 +75,8 @@ void core::register_scheduler_callbacks(scheduler_t &s) {
 template<bool do_debug>
 void core::internal_cycle(void *ptr, u64 key, u64 clock_now, u32 jitter) {
     auto &th = *static_cast<core *>(ptr);
-    if (th.service_irq && th.service_irq(th.service_irq_ptr)) {
+    const auto service = do_debug ? th.service_irq_debug : th.service_irq;
+    if (service && service(th.service_irq_ptr)) {
         th.halted = false;
         th.schedule_next();
         return;
@@ -147,15 +148,6 @@ bool core::do_dma(u8 channel) {
     length = static_cast<u16>((length - 1));
     regs.dmam[channel].w[0] = length;
     return length == 0;
-}
-
-void core::interrupt(u8 vector) {
-    if (::dbg.do_debug) do_interrupt<true>(vector);
-    else do_interrupt<false>(vector);
-}
-
-bool core::dma(u8 channel) {
-    return ::dbg.do_debug ? do_dma<true>(channel) : do_dma<false>(channel);
 }
 
 u32 core::width(u32 ) const {

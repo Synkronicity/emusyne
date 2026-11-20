@@ -31,8 +31,8 @@ struct INTC {
     u8 read_inte(u8 addr);
     void write_inte(u8 addr, u8 data);
 
-    static bool service_trampoline(void *ptr);
-    bool service();
+    template<bool do_debug> static bool service_trampoline(void *ptr);
+    template<bool do_debug> bool service();
 
     IRQ_multiplexer_b mux;
     TLCS900H::core *cpu{};

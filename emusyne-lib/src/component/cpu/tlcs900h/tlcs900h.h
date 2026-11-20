@@ -123,10 +123,9 @@ struct core {
 
     template<bool do_debug> void do_interrupt(u8 vector);
     template<bool do_debug> bool do_dma(u8 channel);
-    void interrupt(u8 vector);
-    bool dma(u8 channel);
 
     bool (*service_irq)(void *ptr){};
+    bool (*service_irq_debug)(void *ptr){};
     void *service_irq_ptr{};
 
     scheduler_t *scheduler{};

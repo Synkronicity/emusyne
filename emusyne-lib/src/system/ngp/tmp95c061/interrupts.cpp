@@ -59,7 +59,8 @@ INTC::INTC(TLCS900H::core *cpu_in) : mux(IRQ_SOURCE_COUNT)
         dma_allowed[n] = TABLE[n].dma_allowed;
         mux.setup_irq(n, TABLE[n].name, TABLE[n].kind);
     }
-    cpu->service_irq = &service_trampoline;
+    cpu->service_irq = &service_trampoline<false>;
+    cpu->service_irq_debug = &service_trampoline<true>;
     cpu->service_irq_ptr = this;
     reset();
 }
@@ -164,6 +165,7 @@ void INTC::poll()
     }
 }
 
+template<bool do_debug>
 bool INTC::service()
 {
     poll();
@@ -181,12 +183,12 @@ bool INTC::service()
 
     int ch = dma_channel_for_vector(vec);
     if (ch >= 0) {
-        if (cpu->dma(ch)) {
+        if (cpu->do_dma<do_debug>(ch)) {
             dma_vector[ch] = 0;
             raise(static_cast<irq_source>(IRQ_INTTC0 + ch));
         }
     } else {
-        cpu->interrupt(vec);
+        cpu->do_interrupt<do_debug>(vec);
         u8 niff = resolved_priority;
         if (niff != 7) niff++;
         cpu->regs.SR.IFF = niff;
@@ -194,9 +196,10 @@ bool INTC::service()
     return true;
 }
 
+template<bool do_debug>
 bool INTC::service_trampoline(void *ptr)
 {
-    return static_cast<INTC *>(ptr)->service();
+    return static_cast<INTC *>(ptr)->service<do_debug>();
 }
 
 u8 INTC::read_inte(u8 addr)
