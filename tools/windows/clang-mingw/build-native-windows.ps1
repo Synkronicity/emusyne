@@ -156,7 +156,8 @@ try {
         $runtimeDlls = @(
             (Join-Path $Sdl3Dir 'bin\SDL3.dll'),
             (Join-Path $Sysroot 'bin\libc++.dll'),
-            (Join-Path $Sysroot 'bin\libunwind.dll')
+            (Join-Path $Sysroot 'bin\libunwind.dll'),
+            (Join-Path $Sysroot 'bin\libwinpthread-1.dll')
         )
         foreach ($dll in $runtimeDlls) {
             if (Test-Path $dll) {
