@@ -20,7 +20,9 @@ namespace apple2 {
 struct core : jsm_system {
     explicit core(const system_config& cfg = {});
     M6502::core cpu{M6502::decoded_opcodes};
-    void cycle();
+    template<bool do_debug> void cycle();
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_frame();
     struct {
         u64 master_cycles{};
         u64 frames_since_restart{};
@@ -39,7 +41,7 @@ struct core : jsm_system {
     static constexpr u32 NUM_SLOTS = 8;
     std::unique_ptr<slot::interface> slots[NUM_SLOTS];
     bool described_inputs{};
-    void CPU_cycle();
+    template<bool do_debug> void CPU_cycle();
 private:
     void setup_audio(float fps);
 

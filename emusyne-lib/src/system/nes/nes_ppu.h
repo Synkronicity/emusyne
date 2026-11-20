@@ -47,7 +47,7 @@ private:
 public:
     explicit PPU(core *nes);
     void reset();
-    void write_regs(u32 addr, u32 val);
+    template<bool do_debug> void write_regs(u32 addr, u32 val);
     u32 cycle(u32 howmany);
     u32 read_regs(u32 addr, u32 val, u32 has_effect);
 

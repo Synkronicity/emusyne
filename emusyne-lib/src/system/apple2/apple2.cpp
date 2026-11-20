@@ -232,36 +232,48 @@ void core::killall()
 
 u32 core::finish_frame()
 {
-    
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
+    return iou.display->active_draw_buffer;
+}
+
+template<bool do_debug>
+void core::run_frame()
+{
     u32 current_frame = clock.frames_since_restart;
-    u32 scanlines = 0;
     while (current_frame == clock.frames_since_restart) {
-        scanlines++;
-        finish_scanline();
+        run_scanline<do_debug>();
         if (::dbg.do_break) break;
     }
-    return iou.display->active_draw_buffer;
 }
 
 u32 core::finish_scanline()
 {
-    
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
+    return 0;
+}
+
+template<bool do_debug>
+void core::run_scanline()
+{
     u32 current_y = clock.crt_y;
 
     while (current_y == clock.crt_y) {
-        cycle();
-        if (::dbg.do_break) break;
+        cycle<do_debug>();
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
     }
-    return 0;
 }
 
 u32 core::step_master(u32 howmany)
 {
-    
     i32 todo = (howmany >> 1);
     if (todo == 0) todo = 1;
     for (i32 i = 0; i < todo; i++) {
-        cycle();
+        if (::dbg.do_debug) cycle<true>();
+        else cycle<false>();
         if (::dbg.do_break) break;
     }
     return 0;

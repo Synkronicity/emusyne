@@ -37,7 +37,10 @@ struct core : jsm_system {
     M6532 riot{};
     TIA tia{};
 
-    void CPU_run_cycle();
+    template<bool do_debug> void CPU_run_cycle();
+    template<bool do_debug> void master_cycle();
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_frame();
 
     struct controller_port_state {
         core *owner{};

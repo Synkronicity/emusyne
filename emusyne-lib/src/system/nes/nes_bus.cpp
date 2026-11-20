@@ -176,6 +176,7 @@ u32 core::CPU_read(u32 addr, u32 old_val, u32 has_effect)
     return v;
 }
 
+template<bool do_debug>
 void core::CPU_write(u32 addr, u32 val)
 {
     if (addr < 0x2000) {
@@ -187,7 +188,7 @@ void core::CPU_write(u32 addr, u32 val)
     if (mapper) mapper->writecart(addr, val, do_write); // Thanks to MMC4 this has to go here
 
     if (addr < 0x4000)
-        return ppu.write_regs(addr, val);
+        return ppu.write_regs<do_debug>(addr, val);
     if (addr < 0x4020)
         return cpu.write_reg(addr, val);
 
@@ -198,6 +199,9 @@ void core::CPU_write(u32 addr, u32 val)
 
     CPU_map[addr >> 13].write(addr, val);
 }
+
+template void core::CPU_write<false>(u32 addr, u32 val);
+template void core::CPU_write<true>(u32 addr, u32 val);
 
 u32 core::PPU_read_effect(u32 addr)
 {

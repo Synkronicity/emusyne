@@ -10,6 +10,7 @@
 
 namespace C64 {
 
+template<bool do_debug>
 void core::run_cpu(u8 sampled_irq) {
     // AEC always stomps on CPU
     if (vic2.signals.AEC) return;
@@ -19,24 +20,28 @@ void core::run_cpu(u8 sampled_irq) {
     if (!cpu.pins.RW) { // Read cycle
         if (cpu.pins.RDY) return;
         cpu.pins.D = open_bus = mem.read_main_bus(cpu.pins.Addr, open_bus, true);
-        dbgloglog(this, C64_CAT_CPU_READ, DBGLS_INFO, "%04x   (read)  %02x", cpu.pins.Addr, cpu.pins.D);
+        if constexpr (do_debug) dbgloglog(this, C64_CAT_CPU_READ, DBGLS_INFO, "%04x   (read)  %02x", cpu.pins.Addr, cpu.pins.D);
     }
     else {
         mem.write_main_bus(cpu.pins.Addr, cpu.pins.D);
-        dbgloglog(this, C64_CAT_CPU_WRITE, DBGLS_INFO, "%04x   (write) %02x", cpu.pins.Addr, cpu.pins.D);
+        if constexpr (do_debug) dbgloglog(this, C64_CAT_CPU_WRITE, DBGLS_INFO, "%04x   (write) %02x", cpu.pins.Addr, cpu.pins.D);
     }
     // IRQ level sampled one clock earlier, the penultimate cycle, not a raster IRQ just
     // asserted in this clock.
     cpu.pins.IRQ = sampled_irq;
-    cpu.cycle();
+    cpu.cycle<do_debug>();
     cpu.pins.IRQ = IRQ_F != 0;
 
 }
+
+template void core::run_cpu<false>(u8 sampled_irq);
+template void core::run_cpu<true>(u8 sampled_irq);
 
 void core::run_block() {
     scheduler.run_for_cycles(2);
 }
 
+template<bool do_debug>
 void core::run_phase() {
     if (!(scheduler_clock & 1)) {
         phase_irq = IRQ_F != 0;
@@ -45,7 +50,7 @@ void core::run_phase() {
         // A read of the ICR observes an underflow in its own cycle.
         cia1.cycle();
         cia2.cycle();
-        run_cpu(phase_irq);
+        run_cpu<do_debug>(phase_irq);
         vic2.cycle_end();
         update_light_pen_line();
         sid.cycle();
@@ -54,13 +59,17 @@ void core::run_phase() {
     scheduler_clock++;
 }
 
+template<bool do_debug>
 void core::scheduled_run(void *ptr, u64 ticks, u64 clock, u32 jitter) {
     auto &th = *static_cast<core *>(ptr);
     const u64 end = th.scheduler_clock + ticks;
-    while (th.scheduler_clock < end && !::dbg.do_break) {
+    while (th.scheduler_clock < end) {
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
         if (th.scheduler.next_event_tc >= 0 &&
             th.scheduler_clock >= static_cast<u64>(th.scheduler.next_event_tc)) break;
-        th.run_phase();
+        th.run_phase<do_debug>();
     }
 }
 
@@ -137,7 +146,8 @@ core::core(jsm::regions in_region) : mem(this), vic2(this), region(in_region) {
     }
     vic2.setup_timing();
     scheduler.run.ptr = this;
-    scheduler.run.func[0] = scheduler.run.func[1] = &core::scheduled_run;
+    scheduler.run.func[0] = &core::scheduled_run<false>;
+    scheduler.run.func[1] = &core::scheduled_run<true>;
     scheduler.max_block_size = vic2.timing.line.cycles_per * 2;
     schedule_first();
     vic2.read_mem_ptr = this;

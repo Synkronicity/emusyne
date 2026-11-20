@@ -98,6 +98,7 @@ void r2A03::reset() {
     io.dma.running = 0;
 }
 
+template<bool do_debug>
 void r2A03::run_cycle() {
     if (io.dma.running) {
         io.dma.step++;
@@ -105,7 +106,7 @@ void r2A03::run_cycle() {
             return;
         }
         io.dma.step = 0;
-        nes->ppu.write_regs(0x2004, nes->CPU_read(io.dma.addr, 0, 1));
+        nes->ppu.write_regs<do_debug>(0x2004, nes->CPU_read(io.dma.addr, 0, 1));
         io.dma.bytes_left--;
         io.dma.addr = (io.dma.addr + 1) & 0xFFFF;
         if (io.dma.bytes_left == 0) {
@@ -114,14 +115,17 @@ void r2A03::run_cycle() {
         return;
     }
 
-    cpu.cycle();
+    cpu.cycle<do_debug>();
     if (cpu.pins.RW) {
-        nes->CPU_write(cpu.pins.Addr, cpu.pins.D);
+        nes->CPU_write<do_debug>(cpu.pins.Addr, cpu.pins.D);
     }
     else {
         cpu.pins.D = open_bus = nes->CPU_read(cpu.pins.Addr, open_bus, 1);
     }
 }
+
+template void r2A03::run_cycle<false>();
+template void r2A03::run_cycle<true>();
 
 u32 r2A03::read_reg(u32 addr, u32 val, u32 has_effect) const
 {

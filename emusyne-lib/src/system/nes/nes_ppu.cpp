@@ -86,11 +86,12 @@ void PPU::mem_write(u32 addr, u32 val)
     else write_cgram(addr & 0x1F, val);
 }
 
+template<bool do_debug>
 void PPU::write_regs(u32 addr, u32 val)
 {
     switch ((addr & 7) | 0x2000) {
         case 0x2000: // PPUCTRL
-            DBG_EVENT(DBG_NES_EVENT_W2000);
+            if constexpr (do_debug) DBG_EVENT(DBG_NES_EVENT_W2000);
             io.sprite_pattern_table = (val & 8) >> 3;
             io.bg_pattern_table = (val & 0x10) >> 4;
             status.sprite_height = (val & 0x20) >> 5 ? 16 : 8;
@@ -131,7 +132,7 @@ void PPU::write_regs(u32 addr, u32 val)
             }
             return;
         case 0x2006: // PPUADDR
-            DBG_EVENT(DBG_NES_EVENT_W2006);
+            if constexpr (do_debug) DBG_EVENT(DBG_NES_EVENT_W2006);
             if (io.w == 0) {
                 io.t = (io.t & 0xFF) | ((val & 0x3F) << 8);
                 io.w = 1;
@@ -145,7 +146,7 @@ void PPU::write_regs(u32 addr, u32 val)
             }
             return;
         case 0x2007: // PPUDATA
-            DBG_EVENT(DBG_NES_EVENT_W2007);
+            if constexpr (do_debug) DBG_EVENT(DBG_NES_EVENT_W2007);
             if (rendering_enabled && ((nes->clock.ppu_y < nes->clock.timing.vblank_start) || (nes->clock.ppu_y > nes->clock.timing.vblank_end))) {
                 printf("REJECT WRITE y:%d sp:%d bg:%d v:%04x data:%02x", nes->clock.ppu_y, io.sprite_enable, io.bg_enable, io.v, val);
                 return;
@@ -159,6 +160,9 @@ void PPU::write_regs(u32 addr, u32 val)
             break;
     }
 }
+
+template void PPU::write_regs<false>(u32 addr, u32 val);
+template void PPU::write_regs<true>(u32 addr, u32 val);
 
 u32 PPU::read_regs(u32 addr, u32 val, u32 has_effect)
 {
@@ -478,13 +482,6 @@ void PPU::scanline_visible()
         if (nes->clock.ppu_y == 0)
             nes->clock.ppu_frame_cycle = 0;
         return;
-    }
-
-    if ((line_cycle == 1) && (nes->clock.ppu_y == 32)) { // Capture scroll info for display
-        dbg.v = io.v;
-        dbg.t = io.t;
-        dbg.x = io.x;
-        dbg.w = io.w;
     }
 
     cycle_scanline_addr();

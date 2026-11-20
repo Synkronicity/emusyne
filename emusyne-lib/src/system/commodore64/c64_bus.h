@@ -57,13 +57,13 @@ struct core : jsm_system {
     void update_NMI(u32 device_num, u8 level);
 
     void run_block();
-    void run_phase();
-    static void scheduled_run(void *ptr, u64 ticks, u64 clock, u32 jitter);
+    template<bool do_debug> void run_phase();
+    template<bool do_debug> static void scheduled_run(void *ptr, u64 ticks, u64 clock, u32 jitter);
     static void scanline_boundary(void *ptr, u64 key, u64 clock, u32 jitter);
     static void tod_tick(void *ptr, u64 key, u64 clock, u32 jitter);
     void schedule_tod(u64 clock);
     u32 tod_fraction{};
-    void run_cpu(u8 sampled_irq);
+    template<bool do_debug> void run_cpu(u8 sampled_irq);
 
     u32 IRQ_F{};
     u32 NMI_F{};

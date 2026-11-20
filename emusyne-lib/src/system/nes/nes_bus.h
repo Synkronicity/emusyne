@@ -23,7 +23,10 @@ enum TIMINGS {
 struct core : jsm_system {
 private:
     void setup_audio();
-    void sample_audio();
+    template<bool do_debug> void sample_audio();
+    template<bool do_debug> void run_frame();
+    template<bool do_debug> void run_scanline();
+    template<bool do_debug> void run_master(u32 howmany);
 
 public:
     core();
@@ -39,7 +42,7 @@ public:
     void set_cart(physical_io_device &pio);
     void set_which_mapper(u32 wh);
     u32 CPU_read(u32 addr, u32 old_val, u32 has_effect);
-    void CPU_write(u32 addr, u32 val);
+    template<bool do_debug> void CPU_write(u32 addr, u32 val);
 
     void PPU_write(u32 addr, u32 val);
     u32 PPU_read_effect(u32 addr);

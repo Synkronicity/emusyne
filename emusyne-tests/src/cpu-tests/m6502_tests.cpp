@@ -369,7 +369,7 @@ static void test_m6502_automated(m6502_test_result *out, M6502::core* cpu, jsont
 
             addr = cpu->pins.Addr;
 
-            cpu->cycle();
+            cpu->cycle<false>();
             if (cpu->pins.RW == 0) {
                 if (test_RAM[cpu->pins.Addr] != 0xFFFFFFFF)
                     cpu->pins.D = test_RAM[cpu->pins.Addr];
@@ -404,7 +404,7 @@ static void test_m6502_automated(m6502_test_result *out, M6502::core* cpu, jsont
             return;
         }
 
-        cpu->cycle();
+        cpu->cycle<false>();
         if (cpu->regs.TCU != 0) {
             printf("\nLEN MISMATCH!? %d", cpu->regs.TCU);
             passed = 0;

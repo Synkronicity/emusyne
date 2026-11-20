@@ -77,9 +77,10 @@ attachment_port_binding bind_slot_port(void *device, catalog_id port_id) {
     };
 }
 
+template<bool do_debug>
 void core::CPU_cycle()
 {
-    cpu.cycle();
+    cpu.cycle<do_debug>();
     if (!cpu.pins.RW) {
         cpu.pins.D = mmu.cpu_bus_read(cpu.pins.Addr, cpu.pins.D, 1);
     }
@@ -100,6 +101,7 @@ void core::reset()
     clock.cpu_adder = clock.iou_adder = 0;
 }
 
+template<bool do_debug>
 void core::cycle()
 {
     clock.cpu_adder++;
@@ -113,7 +115,7 @@ void core::cycle()
             clock.cpu_divisor = 14;
 
 
-        CPU_cycle();
+        CPU_cycle<do_debug>();
         iou.cycle();
         float s = iou.io.SPKR ? 1.0f : 0.0f;
         iou.audio_ring->push(s, s);
@@ -121,6 +123,9 @@ void core::cycle()
     for (auto& s : slots) if (s) s->cycle();
     clock.master_cycles++;
 }
+
+template void core::cycle<false>();
+template void core::cycle<true>();
 
 static u32 CPU_read_trace(void *ptr, u32 addr)
 {

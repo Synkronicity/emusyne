@@ -35,7 +35,7 @@ struct r2A03 {
     void reset();
     void notify_IRQ(u32 level, u32 from);
     void notify_NMI(u32 level);
-    void run_cycle();
+    template<bool do_debug> void run_cycle();
     u32 read_reg(u32 addr, u32 val, u32 has_effect) const;
     void write_reg(u32 addr, u32 val);
 

@@ -13,17 +13,17 @@ struct NES_APU {
     void write_IO(u32 addr, u8 val);
     u8 read_IO(u32 addr, u8 old_val, u32 has_effect);
     void cycle();
-    float mix_sample(u32 is_debug);
+    template<bool is_debug> float mix_sample();
     float sample_channel(int cnum);
     void reset();
     void serialize(serialized_state &state);
     void deserialize(serialized_state &state);
 
 private:
-    i32 get_pulse_channel_output(u32 pc, u32 is_debug);
+    template<bool is_debug> i32 get_pulse_channel_output(u32 pc);
     void update_IF();
-    i32 get_noise_channel_output(u32 is_debug);
-    i32 get_triangle_channel_output(u32 is_debug);
+    template<bool is_debug> i32 get_noise_channel_output();
+    template<bool is_debug> i32 get_triangle_channel_output();
     void set_length_counter(u32 pc, u32 val);
     void write_length_counter_enable(u32 pc, u32 val);
     void quarter_frame();

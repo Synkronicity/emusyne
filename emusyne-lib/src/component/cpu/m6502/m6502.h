@@ -74,7 +74,7 @@ struct core {
 
     void power_on();
     void reset();
-    void cycle();
+    template<bool do_debug> void cycle();
     void setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer);
     void serialize(serialized_state &state);
     void deserialize(serialized_state &state);

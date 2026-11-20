@@ -96,18 +96,19 @@ void core::reset() {
     this->master_clock = 0;
 }
 
+template<bool do_debug>
 void core::CPU_run_cycle()
 {
     if (tia.cpu_RDY) return; // CPU is halted until next scanline
 
-    cpu.cycle();
+    cpu.cycle<do_debug>();
 
     cpu_bus.Addr.u = cpu.pins.Addr & 0x1FFF;
     cpu_bus.RW = cpu.pins.RW;
     cpu_bus.D = cpu.pins.D;
 
-    if (cpu_bus.RW) { // Write!
-        dbgloglog(A26_CAT_CPU_WRITE, DBGLS_TRACE, "%04x   (write) %02x", cpu_bus.Addr.u, cpu_bus.D);
+    if constexpr (do_debug) {
+        if (cpu_bus.RW) dbgloglog(A26_CAT_CPU_WRITE, DBGLS_TRACE, "%04x   (write) %02x", cpu_bus.Addr.u, cpu_bus.D);
     }
     if (cpu_bus.Addr.a12) // cart. a12=1
         cart.bus_cycle<false>(cpu_bus.Addr.u, &cpu_bus.D, cpu_bus.RW);
@@ -120,10 +121,13 @@ void core::CPU_run_cycle()
         printf("\nMISSED ADDR2 %04x %d %d", cpu_bus.Addr.u, cpu_bus.Addr.a7, cpu_bus.Addr.a9);
     }
     cpu.pins.D = cpu_bus.D;
-    if (!cpu_bus.RW) {
-        dbgloglog(A26_CAT_CPU_WRITE, DBGLS_TRACE, "%04x   (read)  %02x", cpu_bus.Addr.u, cpu_bus.D);
+    if constexpr (do_debug) {
+        if (!cpu_bus.RW) dbgloglog(A26_CAT_CPU_WRITE, DBGLS_TRACE, "%04x   (read)  %02x", cpu_bus.Addr.u, cpu_bus.D);
     }
 }
+
+template void core::CPU_run_cycle<false>();
+template void core::CPU_run_cycle<true>();
 
 attachment_port_binding bind_controller_port(void *device, catalog_id port_id) {
     static constexpr attachment_port_operations operations{

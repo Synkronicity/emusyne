@@ -228,22 +228,23 @@ void core::killall()
 
 }
 
+template<bool do_debug>
 void core::sample_audio()
 {
     clock.apu_master_clock++;
     if (audio.output_ring && (clock.apu_master_clock >= static_cast<u64>(audio.next_sample_cycle))) {
         audio.next_sample_cycle += audio.master_cycles_per_audio_sample;
-        float s = apu.mix_sample(0);
+        float s = apu.mix_sample<false>();
         audio.output_ring->push(s, s);
     }
 
-    if (!::dbg.do_debug) return;
+    if constexpr (!do_debug) return;
 
     debug_waveform *dw = &dbg.waveforms.main.get();
     if (clock.master_clock >= dw->user.next_sample_cycle) {
         if (dw->user.buf_pos < dw->samples_requested) {
             dw->user.next_sample_cycle += dw->user.cycle_stride;
-            static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = apu.mix_sample(1);
+            static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = apu.mix_sample<true>();
             dw->user.buf_pos++;
         }
     }
@@ -274,15 +275,30 @@ u32 core::finish_frame()
 
     if (fake_PRG_RAM.ptr == nullptr && SRAM)
         fake_PRG_RAM.ptr = static_cast<u8 *>(SRAM->data);
-    u64 current_frame = clock.master_frame;
-    while (clock.master_frame == current_frame) {
-        finish_scanline();
-        if (::dbg.do_break) break;
-    }
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
     return ppu.display->active_draw_buffer;
 }
 
+template<bool do_debug>
+void core::run_frame()
+{
+    u64 current_frame = clock.master_frame;
+    while (clock.master_frame == current_frame) {
+        run_scanline<do_debug>();
+        if (::dbg.do_break) break;
+    }
+}
+
 u32 core::finish_scanline()
+{
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
+    return 0;
+}
+
+template<bool do_debug>
+void core::run_scanline()
 {
     i32 cpu_step = static_cast<i32>(clock.timing.cpu_divisor);
     i64 ppu_step = clock.timing.ppu_divisor;
@@ -291,9 +307,9 @@ u32 core::finish_scanline()
     while (clock.ppu_y == start_y) {
         clock.master_clock += cpu_step;
         //apu.cycle(clock.master_clock);
-        cpu.run_cycle();
+        cpu.run_cycle<do_debug>();
         apu.cycle();
-        sample_audio();
+        sample_audio<do_debug>();
         if (mapper) mapper->cpu_cycle();
         clock.cpu_frame_cycle++;
         clock.cpu_master_clock += cpu_step;
@@ -305,13 +321,22 @@ u32 core::finish_scanline()
         }
         ppu.cycle(done);
         cycles_left -= cpu_step;
-        if (::dbg.do_break) break;
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
     }
-    return 0;
 }
 
 
 u32 core::step_master(u32 howmany)
+{
+    if (::dbg.do_debug) run_master<true>(howmany);
+    else run_master<false>(howmany);
+    return 0;
+}
+
+template<bool do_debug>
+void core::run_master(u32 howmany)
 {
     cycles_left += howmany;
     i64 cpu_step = clock.timing.cpu_divisor;
@@ -320,9 +345,9 @@ u32 core::step_master(u32 howmany)
     while (cycles_left >= cpu_step) {
         //apu.cycle(clock.master_clock);
         clock.master_clock += cpu_step;
-        cpu.run_cycle();
+        cpu.run_cycle<do_debug>();
         apu.cycle();
-        sample_audio();
+        sample_audio<do_debug>();
         if (mapper) mapper->cpu_cycle();
         clock.cpu_frame_cycle++;
         clock.cpu_master_clock += cpu_step;
@@ -336,7 +361,6 @@ u32 core::step_master(u32 howmany)
         cycles_left -= cpu_step;
         if (::dbg.do_break) break;
     }
-    return 0;
 }
 
 /*void core::load_BIOS(multi_file_set* mfs)

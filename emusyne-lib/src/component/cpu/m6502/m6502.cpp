@@ -3,7 +3,6 @@
 //
 
 #include <cstdio>
-#include <cstdlib>
 
 #include "m6502.h"
 #include "m6502_disassembler.h"
@@ -73,6 +72,7 @@ void core::setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer)
     trace.cycles = trace_cycle_pointer;
 }
 
+template<bool do_debug>
 void core::cycle()
 {
     // Perform 1 processor cycle
@@ -88,24 +88,16 @@ void core::cycle()
     regs.TCU++;
     if (regs.TCU == 1) { // T0, instruction decode
         trace.ins_PC = pins.Addr; // Capture PC before it runs away
-        trace_format();
+        if constexpr (do_debug) trace_format();
         regs.IR = pins.D;
         if (regs.do_NMI) {
             regs.do_NMI = false;
             regs.IR = OP::NMI;
-            if (getenv("EMU_IRQ_TRACE")) std::fprintf(stderr, "[cpu %llu] do_NMI pc=%04x\n", static_cast<unsigned long long>(trace.my_cycles), regs.PC);
-            DBG_EVENT(dbg.events.NMI);
-            if (::dbg.brk_on_NMIRQ) {
-                dbg_break("M6502 NMI", *trace.cycles);
-            }
+            if constexpr (do_debug) DBG_EVENT(dbg.events.NMI);
         } else if (regs.do_IRQ) {
             regs.do_IRQ = false;
             regs.IR = OP::IRQ;
-            if (getenv("EMU_IRQ_TRACE")) std::fprintf(stderr, "[cpu %llu] do_IRQ pc=%04x\n", static_cast<unsigned long long>(trace.my_cycles), regs.PC);
-            DBG_EVENT(dbg.events.IRQ);
-            if (::dbg.brk_on_NMIRQ) {
-                dbg_break("M6502 IRQ", *trace.cycles);
-            }
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ);
         }
         current_instruction = opcode_table[regs.IR];
         if (current_instruction == opcode_table[2]) { // TODO: this doesn't work with illegal opcodes or m65c02
@@ -114,8 +106,10 @@ void core::cycle()
     }
 
     current_instruction(regs, pins);
-    trace.my_cycles++;
 }
+
+template void core::cycle<false>();
+template void core::cycle<true>();
 
 void core::force_jump(u16 addr) {
     regs.PC = addr;

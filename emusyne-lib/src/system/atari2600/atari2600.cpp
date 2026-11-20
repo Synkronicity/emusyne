@@ -219,27 +219,51 @@ void core::killall()
 u32 core::finish_frame()
 {
     latch_inputs();
+    if (::dbg.do_debug) run_frame<true>();
+    else run_frame<false>();
+    return 0; // TODO tia.last_used_buffer;
+}
+
+template<bool do_debug>
+void core::run_frame()
+{
     u32 current_frame = tia.master_frame;
     while (tia.master_frame == current_frame) {
-        finish_scanline();
+        run_scanline<do_debug>();
         if (::dbg.do_break) break;
     }
-    return 0; // TODO tia.last_used_buffer;
 }
 
 u32 core::finish_scanline()
 {
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
+    return 0;
+}
+
+template<bool do_debug>
+void core::run_scanline()
+{
     latch_inputs();
 
     u32 start_y = tia.vcounter;
-    u32 cycles = 0;
     while (tia.vcounter == start_y) {
-        cycles++;
-        core::step_master(1);
-        if (::dbg.do_break) break;
+        master_cycle<do_debug>();
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
     }
+}
 
-    return 0;
+template<bool do_debug>
+void core::master_cycle()
+{
+    tia.run_cycle();
+    if ((master_clock % 3) == 0) {
+        CPU_run_cycle<do_debug>();
+        riot.cycle();
+    }
+    master_clock++;
 }
 
 u32 core::step_master(u32 howmany)
@@ -247,13 +271,8 @@ u32 core::step_master(u32 howmany)
     cycles_left += static_cast<i32>(howmany);
     if (howmany > 1) latch_inputs();
     while (cycles_left > 0) {
-        tia.run_cycle();
-        if ((master_clock % 3) == 0) {
-            CPU_run_cycle();
-            riot.cycle();
-        }
-
-        master_clock++;
+        if (::dbg.do_debug) master_cycle<true>();
+        else master_cycle<false>();
         cycles_left--;
         if (::dbg.do_break) break;
     }

@@ -165,26 +165,26 @@ bool cpu_pin_handoff() {
     cpu.force_jump(0x800);
     const u8 old_a = cpu.regs.A;
     cpu.pins.D = 0xad; // LDA $d000
-    cpu.cycle();
+    cpu.cycle<false>();
     CHECK(cpu.pins.Addr == 0x801 && !cpu.pins.RW);
     cpu.pins.D = 0;
-    cpu.cycle();
+    cpu.cycle<false>();
     CHECK(cpu.pins.Addr == 0x802);
     cpu.pins.D = 0xd0;
-    cpu.cycle();
+    cpu.cycle<false>();
     CHECK(cpu.pins.Addr == 0xd000 && !cpu.pins.RW);
     CHECK(cpu.regs.A == old_a); // Address launched; read not latched yet.
     cpu.pins.D = 0x42;
-    cpu.cycle();
+    cpu.cycle<false>();
     CHECK(cpu.regs.A == 0x42 && cpu.pins.Addr == 0x803);
     cpu.pins.D = 0x8d; // STA $d001
-    cpu.cycle();
+    cpu.cycle<false>();
     cpu.pins.D = 1;
-    cpu.cycle();
+    cpu.cycle<false>();
     cpu.pins.D = 0xd0;
-    cpu.cycle();
+    cpu.cycle<false>();
     CHECK(cpu.pins.RW && cpu.pins.Addr == 0xd001 && cpu.pins.D == 0x42);
-    cpu.cycle(); // The caller has already dispatched the write.
+    cpu.cycle<false>(); // The caller has already dispatched the write.
     CHECK(!cpu.pins.RW && cpu.pins.Addr == 0x806);
     return true;
 }
@@ -231,13 +231,13 @@ bool c64_bus_handoff_and_irq() {
     CHECK(machine.cpu.pins.RW);
     capture.accesses.clear();
     machine.vic2.signals = {1, 1};
-    machine.run_cpu(0);
+    machine.run_cpu<false>(0);
     CHECK(capture.accesses.empty());
     machine.vic2.signals.AEC = 0;
-    machine.run_cpu(0);
+    machine.run_cpu<false>(0);
     CHECK(capture.accesses.size() == 1 && capture.accesses[0].write);
     const auto tcu = machine.cpu.regs.TCU;
-    machine.run_cpu(0);
+    machine.run_cpu<false>(0);
     CHECK(capture.accesses.size() == 1 && machine.cpu.regs.TCU == tcu);
 
     machine.vic2.signals = {};
@@ -576,17 +576,17 @@ bool cia_nmi_acknowledgement() {
     const std::array<u8, 5> program{0xad, 0x00, 0x20, 0xea, 0xea};
     std::copy(program.begin(), program.end(), machine.mem.RAM + 0x800);
     machine.cpu.force_jump(0x800);
-    for (int cycle = 0; cycle < 3; ++cycle) machine.run_cpu(0);
+    for (int cycle = 0; cycle < 3; ++cycle) machine.run_cpu<false>(0);
     CHECK(machine.cpu.pins.Addr == 0x2000);
     machine.cia2.pins.FLAG = 0;
     for (int cycle = 0; cycle < 4 && !machine.cpu.pins.NMI; ++cycle)
         machine.cia2.cycle();
     CHECK(machine.cpu.pins.NMI && !machine.cpu.regs.NMI_old);
-    machine.run_cpu(0);
+    machine.run_cpu<false>(0);
     machine.cia2.cycle(); // the acknowledge releases NMI on the next clock
     CHECK(machine.cpu.regs.A == 0x90 && !machine.cpu.pins.NMI);
     CHECK(machine.cpu.regs.do_NMI);
-    machine.run_cpu(0);
+    machine.run_cpu<false>(0);
     CHECK(machine.cpu.regs.IR == 0x101);
     return true;
 }
@@ -779,7 +779,7 @@ bool scheduler_phases(jsm::regions region) {
     for (u32 i = 0; i < clocks; ++i) {
         const u8 irq = legacy.IRQ_F != 0;
         legacy.vic2.cycle();
-        legacy.run_cpu(irq);
+        legacy.run_cpu<false>(irq);
         legacy.vic2.cycle_end();
         legacy.cia1.cycle();
         legacy.cia2.cycle();
