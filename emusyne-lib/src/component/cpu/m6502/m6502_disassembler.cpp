@@ -7,9 +7,10 @@
 #include "helpers/debugger/debugger.h"
 namespace M6502 {
 
+// The address bus is 16 bits wide: operand bytes past $FFFF come from $0000 on.
 static u16 dbg_read(jsm_debug_read_trace &trace, u32 *PC)
 {
-    u16 v = trace.read_trace(trace.ptr, *PC);
+    u16 v = trace.read_trace(trace.ptr, *PC & 0xFFFF);
     (*PC)++;
     return v;
 }
@@ -61,11 +62,11 @@ static void indirect(SARG)
 
 static void indirect_x(SARG)
 {
-    outstr.sprintf("%s($%04x,x)", ins, dbg_read16(trace, PC));
+    outstr.sprintf("%s($%02x,x)", ins, dbg_read(trace, PC));
 }
 
 static void indirect_y(SARG) {
-    outstr.sprintf("%s($%04x),y", ins, dbg_read16(trace, PC));
+    outstr.sprintf("%s($%02x),y", ins, dbg_read(trace, PC));
 }
 
 static void zero_page(SARG)
