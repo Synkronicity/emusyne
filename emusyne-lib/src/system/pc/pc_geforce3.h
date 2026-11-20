@@ -127,7 +127,6 @@ private:
     };
     std::FILE *trace{};
     trace_record trace_last{};
-    // set_trace swaps in the traced handlers.
     template<bool traced> bool mmio_read_as(u32 offset, u8 width, u32 &value);
     template<bool traced> bool mmio_write_as(u32 offset, u8 width, u32 value);
     template<bool traced> void vram_write_as(u32 offset, u8 width, u32 value);

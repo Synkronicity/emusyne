@@ -103,7 +103,6 @@ inline void step(u64 frame, u64 board_ns) {
 }
 }
 #else
-// Built with EMUSYNE_XBOX_DIAG only; here every scope and step is empty.
 namespace jsm::stall {
 inline void configure() {}
 struct scope {
