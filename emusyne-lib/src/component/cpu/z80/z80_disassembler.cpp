@@ -38,7 +38,8 @@ static u32 repl0(u32 &PC, const char *HL, const char *H, const char *L, jsm_debu
         if (!strcmp(HL, "HL"))
             l = snprintf(w, sz, "(HL)");
         else {
-            l = snprintf(w, sz, "(%s+%d)", HL, read8(PC, rt));
+            const i32 d = static_cast<i8>(read8(PC, rt));
+            l = snprintf(w, sz, "(%s%c$%02x)", HL, d < 0 ? '-' : '+', static_cast<u32>(d < 0 ? -d : d));
         }
     }
     else {
@@ -72,7 +73,7 @@ void disassemble_entry(core *th, disassembly_entry& entry)
     u32 PC = entry.addr;
     u32 IR = th->trace.strct.read_trace(th->trace.strct.ptr, PC);
     disassemble(PC, IR, th->trace.strct, entry.dasm);
-    entry.ins_size_bytes = PC - entry.addr;
+    entry.ins_size_bytes = (PC - entry.addr) & 0xFFFF;
 }
 
 u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
@@ -253,7 +254,7 @@ u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
                                 u32 a = repl0(PC, HL, H, L, rt, Z80D_tabl_r[y], w, sz - l);
                                 l += a;
                                 w += a;
-                                l += out.sprintf(", %02x", read8(PC, rt));
+                                l += snprintf(w, sz - l, ", %02x", read8(PC, rt));
                                 break; }
                             case 7: {
                                 const char *att[] = {"RLCA", "RRCA", "RLA", "RRA", "DAA", "CPL", "SCF", "CCF"};
@@ -265,14 +266,18 @@ u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
                     case 1: // counter = 1
                         if ((z == 6) && (y == 6)) l += out.sprintf("HALT");
                         else {
+                            // With (IX+d) or (IY+d) as one operand, H and L stay H and L.
+                            const bool indexed = (y == 6) || (z == 6);
+                            const char *rh = indexed ? "H" : H;
+                            const char *rl = indexed ? "L" : L;
                             l += out.sprintf("LD ");
                             w += 3;
-                            u32 a = repl0(PC, HL, H, L, rt, Z80D_tabl_r[y], w, sz - l);
+                            u32 a = repl0(PC, HL, rh, rl, rt, Z80D_tabl_r[y], w, sz - l);
                             l += a;
                             w += a;
                             l += snprintf(w, sz - l, ", ");
                             w += 2;
-                            l += repl0(PC, HL, H, L, rt, Z80D_tabl_r[z], w, sz - l);
+                            l += repl0(PC, HL, rh, rl, rt, Z80D_tabl_r[z], w, sz - l);
                         }
                         break;
                     case 2: {// counter = 2
@@ -302,7 +307,7 @@ u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
                                             l += out.sprintf("EXX");
                                             break;
                                         case 2:
-                                            l += out.sprintf("JP HL");
+                                            l += out.sprintf("JP %s", HL);
                                             break;
                                         default:
                                             l += out.sprintf("LD SP, ");
@@ -334,9 +339,7 @@ u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
                                         l += repl0(PC, HL, H, L, rt, "HL", w, sz - l);
                                         break;
                                     case 5:
-                                        l += out.sprintf("EX DE, ");
-                                        w += 7;
-                                        l += repl0(PC, HL, H, L, rt, "HL", w, sz - l);
+                                        l += out.sprintf("EX DE, HL");
                                         break;
                                     case 6:
                                         l += out.sprintf("DI");
@@ -437,7 +440,7 @@ u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
                 if (current_prefix == 0xDDCB) strcpy(IXY, "IX");
                 else strcpy(IXY, "IY");
                 char d[20];
-                snprintf(d, sizeof(d), "$%02x", current_byte);
+                snprintf(d, sizeof(d), "%c$%02x", (current_byte & 0x80) ? '-' : '+', (current_byte & 0x80) ? 0x100 - current_byte : current_byte);
                 current_byte = fetch(PC, rt);
                 decoded_bytes++;
                 x = (current_byte & 0xC0) >> 6;
@@ -445,23 +448,23 @@ u32 disassemble(u32 &PC, u32 IR, jsm_debug_read_trace &rt, jsm_string &out)
                 z = (current_byte & 7);
                 switch(x) {
                     case 0: // CBd counter=0
-                        if (z != 6) l += out.sprintf("LD %s, %s(%s+%s)", Z80D_tabl_r[z], Z80D_tabl_rot[y], IXY, d);
-                        else l += out.sprintf("%s (%s+%s)", Z80D_tabl_rot[y], IXY, d);
+                        if (z != 6) l += out.sprintf("LD %s, %s(%s%s)", Z80D_tabl_r[z], Z80D_tabl_rot[y], IXY, d);
+                        else l += out.sprintf("%s (%s%s)", Z80D_tabl_rot[y], IXY, d);
                         break;
                     case 1: // CBd counter=1
-                        l += out.sprintf("TEST %d, (%s+%s)", y, IXY, d);
+                        l += out.sprintf("TEST %d, (%s%s)", y, IXY, d);
                         break;
                     case 2: // CBd counter=2
                         if (z != 6)
-                            l += out.sprintf("LD %s, RES %d, (%s+%s)", Z80D_tabl_r[z], y, IXY, d);
+                            l += out.sprintf("LD %s, RES %d, (%s%s)", Z80D_tabl_r[z], y, IXY, d);
                         else
-                            l += out.sprintf("RES %d, (%s+%s)", y, IXY, d);
+                            l += out.sprintf("RES %d, (%s%s)", y, IXY, d);
                         break;
                     case 3: // CBd counter=3
                         if (z != 6)
-                            l += out.sprintf("LD %s, SET %d, (%s+%s)", Z80D_tabl_r[z], y, IXY, d);
+                            l += out.sprintf("LD %s, SET %d, (%s%s)", Z80D_tabl_r[z], y, IXY, d);
                         else
-                            l += out.sprintf("SET %d, (%s+%s)", y, IXY, d);
+                            l += out.sprintf("SET %d, (%s%s)", y, IXY, d);
                         break;
                 }
                 break;
