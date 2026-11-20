@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace PC {
@@ -25,7 +24,6 @@ geforce3::geforce3(const profile &card, std::span<const u8> vbios)
     gpu.board_straps = straps;
     bind_port();
     reset();
-    if (const char *path = std::getenv("EMUSYNE_GF3_TRACE"); path && *path) set_trace(std::fopen(path, "w"));
 }
 
 geforce3::~geforce3() {
@@ -39,6 +37,9 @@ void geforce3::set_trace(std::FILE *file) {
     }
     trace = file;
     trace_last = {};
+    mmio_read_handler = trace ? &geforce3::mmio_read_as<true> : &geforce3::mmio_read_as<false>;
+    mmio_write_handler = trace ? &geforce3::mmio_write_as<true> : &geforce3::mmio_write_as<false>;
+    vram_write_handler = trace ? &geforce3::vram_write_as<true> : &geforce3::vram_write_as<false>;
     gpu.port.method_observed = !trace ? nullptr : +[](void *c, u32 subchannel, u32 method, u32 parameter, bool implemented) {
         auto &card = *static_cast<geforce3 *>(c);
         const u32 channel = card.gpu.pfifo.cache.push1 & 0x1f;
@@ -250,20 +251,23 @@ void geforce3::vblank() {
     if (irq_changed) irq_changed(board);
 }
 
-bool geforce3::mmio_read(u32 offset, u8 width, u32 &value) {
+template<bool traced>
+bool geforce3::mmio_read_as(u32 offset, u8 width, u32 &value) {
     advance_timer();
     const bool answered = bar0_read(offset, width, value);
     if (irq_changed) irq_changed(board);
     // TIME and the PFB 100080h poll are the driver's delay loops.
-    if (trace && offset != 0x9400 && offset != 0x9410 && offset != 0x100080)
-        trace_access('R', offset, width, answered ? value : 0, answered);
+    if constexpr (traced)
+        if (offset != 0x9400 && offset != 0x9410 && offset != 0x100080)
+            trace_access('R', offset, width, answered ? value : 0, answered);
     return answered;
 }
 
-bool geforce3::mmio_write(u32 offset, u8 width, u32 value) {
+template<bool traced>
+bool geforce3::mmio_write_as(u32 offset, u8 width, u32 value) {
     advance_timer();
     const bool answered = bar0_write(offset, width, value);
-    if (trace) trace_access('W', offset, width, value, answered);
+    if constexpr (traced) trace_access('W', offset, width, value, answered);
     if (irq_changed) irq_changed(board);
     return answered;
 }
@@ -344,9 +348,11 @@ u32 geforce3::vram_read(u32 offset, u8 width) const {
     return value;
 }
 
-void geforce3::vram_write(u32 offset, u8 width, u32 value) {
+template<bool traced>
+void geforce3::vram_write_as(u32 offset, u8 width, u32 value) {
     gpu.settle_memory(offset, offset + width);
-    if (trace && offset >= vram.size() - NVxx::regs::instance_bytes) trace_access('V', offset, width, value, true);
+    if constexpr (traced)
+        if (offset >= vram.size() - NVxx::regs::instance_bytes) trace_access('V', offset, width, value, true);
     std::memcpy(vram.data() + offset, &value, width);
 }
 
