@@ -13,9 +13,10 @@
 #include "holly_texture_math.h"
 
 #if DC_DIAG
-// The debugger "Dump TA" button calls request_ta_dump; TA_cmd then writes one frame's
-// TA parse stream to /tmp/dc_tadump.txt.
-static volatile bool g_dump_req = false;
+// The debugger "Dump TA" button calls request_ta_dump with the file to write; TA_cmd then writes
+// one frame's TA parse stream there, and start_render closes it.
+static std::atomic<bool> g_dump_req{false};
+static std::string g_dump_path;
 static FILE *g_dump_f = nullptr;
 
 #endif
@@ -556,7 +557,11 @@ void core::parse_sprite_vertex() {
 }
 
 #if DC_DIAG
-void core::request_ta_dump() { g_dump_req = true; }
+void core::request_ta_dump(std::string path) {
+    if (g_dump_req.load(std::memory_order_acquire)) return;
+    g_dump_path = std::move(path);
+    g_dump_req.store(true, std::memory_order_release);
+}
 #endif
 
 void core::TA_cmd() {
@@ -588,9 +593,12 @@ void core::TA_cmd() {
             break;
     }
 #if DC_DIAG
-    { // "Dump TA" button -> request_ta_dump() -> one frame's stream to /tmp/dc_tadump.txt
-        if (g_dump_req && (cmd.para_type == 4 || cmd.para_type == 5 || cmd.para_type == 7)) {
-            if (!g_dump_f) g_dump_f = fopen("/tmp/dc_tadump.txt", "w");
+    {
+        if (g_dump_req.load(std::memory_order_acquire) && (cmd.para_type == 4 || cmd.para_type == 5 || cmd.para_type == 7)) {
+            if (!g_dump_f) {
+                g_dump_f = fopen(g_dump_path.c_str(), "w");
+                if (g_dump_f) fprintf(stderr, "[dc-ta-dump] writing %s\n", g_dump_path.c_str());
+            }
             if (g_dump_f) {
                 u32 len = TA_cmd_len(cmd);
                 fprintf(g_dump_f, "\npt=%d cmd=%08x glob=%08x pk=%d vk=%d list=%d fb=(%.2f,%.2f,%.2f,%.2f) raw:",

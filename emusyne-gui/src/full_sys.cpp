@@ -1722,6 +1722,9 @@ u32 full_system::setup_system_from_path(
 
 void full_system::finalize_system_load(AppSettings *settings)
 {
+    if (sys && settings)
+        sys->dump_path = [this, root = (std::filesystem::path(settings->ini_folder_path()) / "inspector").string()](
+                             const char *extension) { return numbered_dump_base(root, {extension}) + extension; };
     load_current_ROMs();
     setup_audio(settings);
     if (pinned_rtc_epoch >= 0 && sys) {

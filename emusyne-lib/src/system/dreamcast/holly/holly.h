@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <span>
 #include <atomic>
+#include <string>
 #include <mutex>
 
 #include "helpers/int.h"
@@ -425,7 +426,7 @@ struct core {
     void soft_reset();
     void TA_cmd();
 #if DC_DIAG
-    void request_ta_dump();
+    void request_ta_dump(std::string path);
 #endif
     void parse_polygon();
     void parse_vertex(PCW cmd);

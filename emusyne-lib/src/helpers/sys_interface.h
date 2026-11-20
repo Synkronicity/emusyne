@@ -6,6 +6,8 @@
 #include <helpers/physical_io.h>
 #include <helpers/audio_ring.h>
 #include <helpers/serialize/serialize.h>
+#include <functional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -137,6 +139,7 @@ public:
     char label[100]{};
 
     jsm::systems kind{}; // Which system is it?
+    std::function<std::string(const char *extension)> dump_path;
     virtual u32 finish_frame() { return 0; };
     virtual u32 finish_scanline() { return 0; };
     virtual u32 step_master(u32) { return 0; };

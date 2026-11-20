@@ -223,7 +223,7 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
 
 #if DC_DIAG
     if (dview->options.size() > RD_DUMP_TA && dview->options[RD_DUMP_TA].button.value) {
-        th->holly.request_ta_dump();
+        th->holly.request_ta_dump(th->dump_path ? th->dump_path(".txt") : "dc_tadump.txt");
         dview->options[RD_DUMP_TA].button.value = 0;
     }
 #endif

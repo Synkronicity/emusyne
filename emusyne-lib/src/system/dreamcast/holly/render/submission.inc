@@ -37,7 +37,7 @@ void core::start_render() {
     finish_modvol_group();
 
 #if DC_DIAG
-    if (g_dump_req && g_dump_f) {
+    if (g_dump_req.load(std::memory_order_acquire) && g_dump_f) {
         fprintf(g_dump_f, "\n=== START_RENDER (Op:%zu OpMV:%zu Tr:%zu TrMV:%zu PT:%zu Spr:%zu) ===\n",
             ta.poly_lists[0].size(), ta.poly_lists[1].size(), ta.poly_lists[2].size(),
             ta.poly_lists[3].size(), ta.poly_lists[4].size(), ta.poly_lists[5].size());
@@ -77,7 +77,9 @@ void core::start_render() {
         dump_shadow_receivers(2, "Translucent");
         dump_modvols(1, "OpaqueMV");
         dump_modvols(3, "TranslucentMV");
-        fclose(g_dump_f); g_dump_f = nullptr; g_dump_req = 0;
+        fclose(g_dump_f);
+        g_dump_f = nullptr;
+        g_dump_req.store(false, std::memory_order_release);
     }
 
 #endif
