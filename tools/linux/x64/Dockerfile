@@ -1,6 +1,7 @@
 FROM ubuntu:24.04
 
 ARG SDL3_VERSION=3.4.4
+ARG VULKAN_SDK_VERSION=1.3.290.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -56,6 +57,16 @@ RUN curl -L \
     && rm -rf "/tmp/SDL3-${SDL3_VERSION}" /tmp/sdl3-build "/tmp/SDL3-${SDL3_VERSION}.tar.gz"
 
 ENV PKG_CONFIG_PATH="/opt/sdl3/lib/pkgconfig"
+
+# Ubuntu 24.04's Vulkan headers (1.3.275) predate VK_KHR_dynamic_rendering_local_read, which the NVxx
+# renderer uses. Khronos' headers of the Windows image's release go to /opt/vulkan-headers, and the build
+# script names them; Ubuntu's loader stays (the extension is reached through feature structs alone).
+RUN curl -L -o /tmp/vk-headers.tar.gz \
+        "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-${VULKAN_SDK_VERSION}.tar.gz" \
+    && tar -C /tmp -xzf /tmp/vk-headers.tar.gz \
+    && mkdir -p /opt/vulkan-headers \
+    && cp -r "/tmp/Vulkan-Headers-vulkan-sdk-${VULKAN_SDK_VERSION}/include" /opt/vulkan-headers/ \
+    && rm -rf /tmp/vk-headers.tar.gz "/tmp/Vulkan-Headers-vulkan-sdk-${VULKAN_SDK_VERSION}"
 
 # Upstream Clang 22 from apt.llvm.org (Ubuntu's clang is too old for the SH4/SH2 preserve_none fast
 # dispatch the project's hard guard requires) + libc++ (the project builds against libc++ on macOS and
