@@ -375,11 +375,12 @@ void core::trace_format() {
     }
 }
 
+template<bool do_debug>
 void core::fetch() {
     regs.IR = pins.D;
     regs.I = (regs.IR >> 4) & 15;
     regs.N = regs.IR & 15;
-    trace_format();
+    if constexpr (do_debug) trace_format();
     prepare_execute();
 }
 
@@ -388,11 +389,12 @@ void core::execute() {
     ins(this);
 }
 
+template<bool do_debug>
 void core::cycle() {
     if (pins.clear_wait != PINS::RUN) return;
     switch (pins.SC) {
         case PINS::S0_fetch:
-            fetch();
+            fetch<do_debug>();
             break;
         case PINS::S1_execute:
             execute();
@@ -405,6 +407,9 @@ void core::cycle() {
             break;
     }
 }
+
+template void core::cycle<false>();
+template void core::cycle<true>();
 
 void core::setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer)
 {

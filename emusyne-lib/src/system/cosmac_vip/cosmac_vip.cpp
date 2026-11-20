@@ -61,7 +61,7 @@ static void sample_audio(void *ptr, u64 key, u64 clock, u32 jitter)
 
 static void do_cycle(void *ptr, u64 key, u64 clock, u32 jitter) {
     core *th = static_cast<core *>(ptr);
-    th->do_cycle();
+    th->do_cycle<false>();
     clock -= jitter;
     //printf("\nCYCLE AT %lld", cur);
     th->scheduler.only_add_abs(clock+8, 0, th, &do_cycle, nullptr);;
@@ -308,22 +308,31 @@ u32 core::finish_frame()
 
 u32 core::finish_scanline()
 {
+    if (::dbg.do_debug) run_scanline<true>();
+    else run_scanline<false>();
+    return pixie.display->active_draw_buffer;
+}
+
+template<bool do_debug>
+void core::run_scanline()
+{
     //read_opts(jsm, th);
     i32 start_y = pixie.y;
     while (pixie.y == start_y) {
-        do_cycle();
+        do_cycle<do_debug>();
         this->clock.master_cycle_count += 8;
-        if (::dbg.do_break) break;
+        if constexpr (do_debug) {
+            if (::dbg.do_break) break;
+        }
     }
-
-    return pixie.display->active_draw_buffer;
 }
 
 u32 core::step_master(u32 howmany)
 {
     cycles_deficit += howmany;
     while (cycles_deficit > 0) {
-        do_cycle();
+        if (::dbg.do_debug) do_cycle<true>();
+        else do_cycle<false>();
         this->clock.master_cycle_count += 8;
         cycles_deficit -= 8;
         if (::dbg.do_break) break;

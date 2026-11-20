@@ -158,6 +158,7 @@ void core::service_N_in() {
     }
 }
 
+template<bool do_debug>
 void core::do_cycle() {
     // service writes
     cpu.pins.EF &= ~4;
@@ -166,18 +167,18 @@ void core::do_cycle() {
     if (cpu.pins.MWR) {
         if (cpu.pins.N) service_N_in();
         write_main_bus(cpu.pins.Addr, cpu.pins.D);
-        dbgloglog(this, VIP_CAT_CPU_WRITE, DBGLS_INFO, "%04x%c%c (write) %02x", cpu.pins.Addr, cpu.pins.N ? '0' + cpu.pins.N : ' ', cpu.pins.DMA_IN | cpu.pins.DMA_OUT ? 'D' : ' ', cpu.pins.D);
+        if constexpr (do_debug) dbgloglog(this, VIP_CAT_CPU_WRITE, DBGLS_INFO, "%04x%c%c (write) %02x", cpu.pins.Addr, cpu.pins.N ? '0' + cpu.pins.N : ' ', cpu.pins.DMA_IN | cpu.pins.DMA_OUT ? 'D' : ' ', cpu.pins.D);
     }
 
     // Cycle 1802 *8
-    cpu.cycle();
+    cpu.cycle<do_debug>();
     if (cpu.pins.N & 4) u6b = 0;
 
     // service reads
     if (cpu.pins.MRD) {
         cpu.pins.D = read_main_bus(cpu.pins.Addr, cpu.pins.D, true);
         if (cpu.pins.N) service_N_out();
-        dbgloglog(this, VIP_CAT_CPU_READ, DBGLS_INFO, "%04x%c%c  (read) %02x", cpu.pins.Addr, cpu.pins.N ? '0' + cpu.pins.N : ' ', cpu.pins.DMA_IN | cpu.pins.DMA_OUT ? 'D' : ' ', cpu.pins.D);
+        if constexpr (do_debug) dbgloglog(this, VIP_CAT_CPU_READ, DBGLS_INFO, "%04x%c%c  (read) %02x", cpu.pins.Addr, cpu.pins.N ? '0' + cpu.pins.N : ' ', cpu.pins.DMA_IN | cpu.pins.DMA_OUT ? 'D' : ' ', cpu.pins.D);
     }
 
     // do bus for cpu->1861
@@ -197,6 +198,9 @@ void core::do_cycle() {
     cpu.pins.EF = (cpu.pins.EF & ~1) | pixie.bus.EF1;
     //clock.master_cycle_count += 8;
 }
+
+template void core::do_cycle<false>();
+template void core::do_cycle<true>();
 
 void core::sideload(multi_file_set &mfs) {
     if (ends_with(mfs.files[0].name, ".ch8")) {

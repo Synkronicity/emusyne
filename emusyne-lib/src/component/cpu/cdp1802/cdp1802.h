@@ -85,7 +85,7 @@ struct core {
     PINS pins{};
     REGS regs{};
 
-    void cycle();
+    template<bool do_debug> void cycle();
     void reset();
 
     ins_func ins{};
@@ -118,7 +118,7 @@ struct core {
     void deserialize(serialized_state &state);
 
 private:
-    void fetch();
+    template<bool do_debug> void fetch();
     void execute();
     void dma_in();
     void dma_out();

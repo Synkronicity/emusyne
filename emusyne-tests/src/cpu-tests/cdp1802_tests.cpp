@@ -393,13 +393,13 @@ static int test_cdp1802_automated(cdp1802_test_result *out, CDP1802::core *cpu, 
         //cpu->num_fetches = 0;
         cpu->prepare_fetch();
         service_rw(cpu);
-        cpu->cycle();
+        cpu->cycle<false>();
         service_rw(cpu);
         last_pc = cpu->regs.R[cpu->regs.P].u;
-        cpu->cycle();
+        cpu->cycle<false>();
         service_rw(cpu);
         if (is_3cycle(opc)) {
-            cpu->cycle();
+            cpu->cycle<false>();
             service_rw(cpu);
         }
 

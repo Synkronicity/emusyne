@@ -18,7 +18,8 @@ struct core : jsm_system {
 
     scheduler_t scheduler;
 
-    void do_cycle();
+    template<bool do_debug> void do_cycle();
+    template<bool do_debug> void run_scanline();
 
     struct {
         physical_io_device keyboard{};
