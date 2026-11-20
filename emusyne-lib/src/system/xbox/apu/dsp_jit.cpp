@@ -16,10 +16,10 @@ struct environment_settings { bool enabled{}, check{}, census{}, async{}; };
 const environment_settings &environment() {
     static const environment_settings settings = [] {
         environment_settings s;
-        const auto flag = [](const char *name) {const char *v=std::getenv(name);return v && *v && std::strcmp(v,"0")!=0; };
+        const auto flag = [](const char *name) { const char *v = test_env(name); return v && *v && std::strcmp(v, "0") != 0; };
         const char *jit = test_env("EMUSYNE_DSP_JIT");
         s.enabled = !(jit && std::strcmp(jit, "0") == 0);
-        s.check = (test_env("EMUSYNE_DSP_JIT_CHECK") && flag("EMUSYNE_DSP_JIT_CHECK"));
+        s.check = flag("EMUSYNE_DSP_JIT_CHECK");
         s.census = flag("EMUSYNE_DSP_JIT_CENSUS");
         const char *async = test_env("EMUSYNE_DSP_JIT_ASYNC");
         s.async = !(async && std::strcmp(async, "0") == 0);
@@ -255,6 +255,7 @@ void enable(core &dsp, bool check, bool abort_on_mismatch) {
 }
 }
 
+template<bool check, bool census>
 bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
     auto &j = *jit;
     // A fast interrupt fetches its vector words with PC frozen.
@@ -268,14 +269,14 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
         j.last[pc] = e;
     }
     {
-        if (j.check) {
+        if constexpr (check) {
             if (!j.shadow) { j.shadow = std::make_unique<core>(model); j.shadow->encoder_rom = encoder_rom; }
             load_shadow(*j.shadow, *this);
         }
         jit_exit = 0;
-        const u64 began = j.census ? census_ticks() : 0;
+        const u64 began = census ? census_ticks() : 0;
         executed = j.drive(this, std::min<u64>(budget, static_cast<u64>(1) << 40), e->owner->code, e->index);
-        if (j.census) {
+        if constexpr (census) {
             code_tsc += census_ticks() - began;
             ++j.stats.exit_whys[std::min<u32>(jit_why, 7)];
             if (jit_why == static_cast<u8>(exit_why::chainable)) {
@@ -290,7 +291,7 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
         retire_dma();
         if (reason != static_cast<u32>(exit::stopped) && cpu.pending_exceptions && !cpu.repeat_left && !cpu.vector_left && !cpu.halted)
             take_exception();
-        if (j.check) {
+        if constexpr (check) {
             auto &shadow = *j.shadow;
             const core::execution before = shadow.cpu;
             bool replay = true;
@@ -326,6 +327,10 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
         return true;
     }
 }
+template bool core::jit_run<false, false>(u64, u64 &, u32 &);
+template bool core::jit_run<false, true>(u64, u64 &, u32 &);
+template bool core::jit_run<true, false>(u64, u64 &, u32 &);
+template bool core::jit_run<true, true>(u64, u64 &, u32 &);
 bool core::jit_compile_now(u32 pc) {
     auto &j = *jit;
     const u32 vector = cpu.vector_left;

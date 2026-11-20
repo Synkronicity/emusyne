@@ -227,6 +227,7 @@ struct core {
     bool jit_read_register(u32 code, u32 &value, fault &why);
     bool jit_write_register(u32 code, u32 value, fault &why);
     bool run(u64 limit, u64 &executed);
+    template<bool check, bool census> bool run_loop(u64 limit, u64 &executed);
     // The architecture forbids a two-word instruction under REP.
     bool decode(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
     bool decode_parallel(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
@@ -272,7 +273,7 @@ struct core {
     u8 *window{}, *window_unmapped{};
     bool window_tried{};
 
-    bool jit_run(u64 budget, u64 &executed, u32 &reason);
+    template<bool check, bool census> bool jit_run(u64 budget, u64 &executed, u32 &reason);
     void jit_frame_start();
     void jit_program_changed(u32 address);
     void jit_mark_checked(u32 pc);
