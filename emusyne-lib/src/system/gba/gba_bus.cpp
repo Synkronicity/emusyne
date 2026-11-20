@@ -203,7 +203,6 @@ mem.write_debug[0][addr] = wfunc<1, true>; mem.write_debug[1][addr] = wfunc<2, t
         mmap(i, &core::busrd_invalid, &core::buswr_invalid);
     }
 
-    memset(dbg_info.mgba.str, 0, sizeof(dbg_info.mgba.str));
     mmap(0x0, &busrd_bios, &buswr_bios);
     mmap(0x2, &busrd_WRAM_slow, &buswr_WRAM_slow);
     mmap(0x3, &core::busrd_WRAM_fast, &core::buswr_WRAM_fast);
@@ -752,10 +751,6 @@ void core::buswr_IO8(u32 addr, u8 access, u32 val) {
     val &= 0xFF;
     if (addr < 0x04000060) return PPU::core::mainbus_write_IO<do_debug>(this, addr, access, val);
     //u32 mask = 0xFF;
-    if ((addr >= 0x4FFF600) && (addr < 0x4FFF700)) {
-        dbg_info.mgba.str[addr - 0x4FFF600] = static_cast<char>(val & 0xFF);
-        return;
-    }
     switch(addr) {
         case 0x04000200: // IE lo-byte
             io.IE = (io.IE & 0xFF00) | val;
@@ -1080,23 +1075,6 @@ void core::buswr_IO(core *th, u32 addr, u8 access, u32 val) {
     th->waitstates.current_transaction++;
     if ((addr >= 0x04000060) && (addr < 0x040000B0)) return th->apu.write_IO<sz, do_debug>(addr, val);
 
-    if (addr == 0x04fff780) {
-        assert(sz == 2);
-        if (val == 0xc0de) th->dbg_info.mgba.enable = 1;
-        return;
-    }
-    if constexpr (do_debug) {
-        if (th->dbg_info.mgba.enable) {
-            if (addr == 0x04fff700) {
-                //if (val & 0x100) {
-                if (th->dbg_info.mgba.str[0] != 0) {
-                    //printf("\n%s", dbg_info.mgba.str);
-                    memset(th->dbg_info.mgba.str, 0, sizeof(dbg_info.mgba.str));
-                }
-                return;
-            }
-        }
-    }
     if constexpr(sz == 1) {
         th->buswr_IO8<do_debug>(addr, access, val & 0xFF);
     }
