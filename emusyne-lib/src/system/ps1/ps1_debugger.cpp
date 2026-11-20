@@ -1073,8 +1073,7 @@ static void readcpumembus(void *ptr, u32 addr, void *dest)
     auto *th = static_cast<core *>(ptr);
     u32 offset = 0;
     for (u32 i = 0; i < 4; i++) {
-        u32 a = th->mainbus_read((addr + offset) & 0x1FFFFFFF, 4);
-        cW32(dest, offset, a);
+        cW32(dest, offset, th->mainbus_peek32(addr + offset));
         offset += 4;
     }
 }
@@ -1180,7 +1179,7 @@ static void setup_memory_view(core *th, debugger_interface *dbgr) {
     debugger_view *dview = &th->dbg.memory.get();
     memory_view *mv = &dview->memory;
     mv->modules.reserve(5);
-    mv->add_module("CPU Bus", 0, 8, 0, 0x1EFFFFFF, th, &readcpumembus);
+    mv->add_module("CPU Bus", 0, 8, 0, 0x1FFFFFFF, th, &readcpumembus);
     mv->add_module("CDROM Image", 1, 8, 0, 0x2FFFFFFF, th, &readcdrom);
     mv->add_module("VRAM", 2, 5, 0, 0xFFFFF, th, &readvram);
     //mv->add_module("CPU View (16bit)", 1, 6, 0, 0xFFFF, th, &readcpumemnative);
