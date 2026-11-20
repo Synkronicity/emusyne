@@ -24,28 +24,21 @@ constexpr u32 TTR_WP = 1u << 2;
 } // namespace
 
 template<M68x_kinds cpukind>
-u32 core<cpukind>::mmu_read_phys32(u32 addr, bool debug)
+u32 core<cpukind>::mmu_read_phys32(u32 addr)
 {
     u32 w = 0;
-    const u32 hi = debug ? read16_debug(bus_ptr, addr & 0xFFFFFFFE, 5, 1, 1, &w)
-                         : read16(bus_ptr, addr & 0xFFFFFFFE, 5, 1, 1, &w);
-    const u32 lo = debug ? read16_debug(bus_ptr, (addr + 2) & 0xFFFFFFFE, 5, 1, 1, &w)
-                         : read16(bus_ptr, (addr + 2) & 0xFFFFFFFE, 5, 1, 1, &w);
+    const u32 hi = read16(bus_ptr, addr & 0xFFFFFFFE, 5, 1, 1, &w);
+    const u32 lo = read16(bus_ptr, (addr + 2) & 0xFFFFFFFE, 5, 1, 1, &w);
     // A bus error during a table search makes the walk fail with MMUSR.B.
     return (hi << 16) | (lo & 0xFFFF);
 }
 
 template<M68x_kinds cpukind>
-void core<cpukind>::mmu_write_phys32(u32 addr, u32 val, bool debug)
+void core<cpukind>::mmu_write_phys32(u32 addr, u32 val)
 {
     u32 w = 0;
-    if (debug) {
-        write16_debug(bus_ptr, addr & 0xFFFFFFFE, 5, 1, 1, static_cast<u16>(val >> 16), &w);
-        write16_debug(bus_ptr, (addr + 2) & 0xFFFFFFFE, 5, 1, 1, static_cast<u16>(val), &w);
-    } else {
-        write16(bus_ptr, addr & 0xFFFFFFFE, 5, 1, 1, static_cast<u16>(val >> 16), &w);
-        write16(bus_ptr, (addr + 2) & 0xFFFFFFFE, 5, 1, 1, static_cast<u16>(val), &w);
-    }
+    write16(bus_ptr, addr & 0xFFFFFFFE, 5, 1, 1, static_cast<u16>(val >> 16), &w);
+    write16(bus_ptr, (addr + 2) & 0xFFFFFFFE, 5, 1, 1, static_cast<u16>(val), &w);
 }
 
 template<M68x_kinds cpukind>
@@ -87,33 +80,33 @@ u32 core<cpukind>::mmu_ttr_match(u32 addr, bool super, bool data) const
 
 // R clear = nonresident.
 template<M68x_kinds cpukind>
-u32 core<cpukind>::mmu_table_walk(u32 addr, bool super, bool write, bool debug)
+u32 core<cpukind>::mmu_table_walk(u32 addr, bool super, bool write)
 {
     const bool page8k = (mmu_tc & 0x4000) != 0;
     u32 wp = 0;
 
     u32 desc_addr = ((super ? mmu_srp : mmu_urp) & ROOT_PTR_MASK) | ((addr >> 23) & 0x1FC);
-    u32 desc = mmu_read_phys32(desc_addr, debug);
+    u32 desc = mmu_read_phys32(desc_addr);
     if (bus_fault_pending) { bus_fault_pending = false; goto walk_buserr; }
     if (!(desc & 2)) goto nonresident;
     wp |= desc;
-    if (!(desc & DES_USED) && !debug) mmu_write_phys32(desc_addr, desc | DES_USED, debug);
+    if (!(desc & DES_USED)) mmu_write_phys32(desc_addr, desc | DES_USED);
 
     desc_addr = (desc & ROOT_PTR_MASK) | ((addr >> 16) & 0x1FC);
-    desc = mmu_read_phys32(desc_addr, debug);
+    desc = mmu_read_phys32(desc_addr);
     if (bus_fault_pending) { bus_fault_pending = false; goto walk_buserr; }
     if (!(desc & 2)) goto nonresident;
     wp |= desc;
-    if (!(desc & DES_USED) && !debug) mmu_write_phys32(desc_addr, desc | DES_USED, debug);
+    if (!(desc & DES_USED)) mmu_write_phys32(desc_addr, desc | DES_USED);
 
     // Page level: one indirect hop allowed.
     desc_addr = page8k ? ((desc & PTR_PAGE_MASK_8K) + ((addr >> 11) & 0x7C))
                        : ((desc & PTR_PAGE_MASK_4K) + ((addr >> 10) & 0xFC));
-    desc = mmu_read_phys32(desc_addr, debug);
+    desc = mmu_read_phys32(desc_addr);
     if (bus_fault_pending) { bus_fault_pending = false; goto walk_buserr; }
     if ((desc & 3) == 2) {
         desc_addr = desc & PAGE_INDIRECT_MASK;
-        desc = mmu_read_phys32(desc_addr, debug);
+        desc = mmu_read_phys32(desc_addr);
         if (bus_fault_pending) { bus_fault_pending = false; goto walk_buserr; }
         if ((desc & 3) == 2) goto nonresident; // double indirect = invalid
     }
@@ -122,14 +115,12 @@ u32 core<cpukind>::mmu_table_walk(u32 addr, bool super, bool write, bool debug)
 
     // U/M updates: a write that will be denied (WP or supervisor-violation) still sets U
     // alone; an allowed write sets U+M together; reads set U.
-    if (!debug) {
-        if (write && !(wp & DES_WP) && !((desc & DES_SUPER) && !super)) {
-            if ((desc & (DES_USED | DES_MODIFIED)) != (DES_USED | DES_MODIFIED))
-                mmu_write_phys32(desc_addr, desc | DES_USED | DES_MODIFIED, debug);
-            desc |= DES_MODIFIED;
-        } else if (!(desc & DES_USED)) {
-            mmu_write_phys32(desc_addr, desc | DES_USED, debug);
-        }
+    if (write && !(wp & DES_WP) && !((desc & DES_SUPER) && !super)) {
+        if ((desc & (DES_USED | DES_MODIFIED)) != (DES_USED | DES_MODIFIED))
+            mmu_write_phys32(desc_addr, desc | DES_USED | DES_MODIFIED);
+        desc |= DES_MODIFIED;
+    } else if (!(desc & DES_USED)) {
+        mmu_write_phys32(desc_addr, desc | DES_USED);
     }
     desc |= wp & DES_WP;
 
@@ -164,7 +155,7 @@ walk_buserr:
 
 // fc supplies the super bit (fc&4) and prog/data split (fc&3)==2 = program.
 template<M68x_kinds cpukind>
-bool core<cpukind>::mmu_translate(u32 addr, u32 fc, bool write, bool debug, u32 &out_pa)
+bool core<cpukind>::mmu_translate(u32 addr, u32 fc, bool write, u32 &out_pa)
 {
     const bool super = (fc & 4) != 0;
     const bool data = (fc & 3) != 2;
@@ -185,7 +176,7 @@ bool core<cpukind>::mmu_translate(u32 addr, u32 fc, bool write, bool debug, u32 
         // in the page descriptor in memory.
         status = e.status;
     } else {
-        status = mmu_table_walk(addr, super, write, debug);
+        status = mmu_table_walk(addr, super, write);
     }
 
     if (!(status & MMU_SR_R)) return false;
@@ -208,7 +199,7 @@ void core<cpukind>::mmu_op_ptest(u32 areg_val, bool write_test)
         mmu_sr = (ttr == 2 && write_test) ? MMU_SR_B : (MMU_SR_T | MMU_SR_R);
         return;
     }
-    mmu_sr = mmu_table_walk(areg_val, super, write_test, false);
+    mmu_sr = mmu_table_walk(areg_val, super, write_test);
 }
 
 template<M68x_kinds cpukind>
@@ -220,14 +211,14 @@ void core<cpukind>::mmu_op_pflush(u32 opcode, u32 areg_val)
     else mmu_tlb_flush_page(areg_val, (regs.DFC & 4) != 0, nonglobal_only);
 }
 
-template u32 core<M68K_M68000>::mmu_read_phys32(u32, bool);
-template u32 core<M68K_M68010>::mmu_read_phys32(u32, bool);
-template u32 core<M68K_M68020>::mmu_read_phys32(u32, bool);
-template u32 core<M68K_M68040>::mmu_read_phys32(u32, bool);
-template void core<M68K_M68000>::mmu_write_phys32(u32, u32, bool);
-template void core<M68K_M68010>::mmu_write_phys32(u32, u32, bool);
-template void core<M68K_M68020>::mmu_write_phys32(u32, u32, bool);
-template void core<M68K_M68040>::mmu_write_phys32(u32, u32, bool);
+template u32 core<M68K_M68000>::mmu_read_phys32(u32);
+template u32 core<M68K_M68010>::mmu_read_phys32(u32);
+template u32 core<M68K_M68020>::mmu_read_phys32(u32);
+template u32 core<M68K_M68040>::mmu_read_phys32(u32);
+template void core<M68K_M68000>::mmu_write_phys32(u32, u32);
+template void core<M68K_M68010>::mmu_write_phys32(u32, u32);
+template void core<M68K_M68020>::mmu_write_phys32(u32, u32);
+template void core<M68K_M68040>::mmu_write_phys32(u32, u32);
 template void core<M68K_M68000>::mmu_tlb_flush_all(bool);
 template void core<M68K_M68010>::mmu_tlb_flush_all(bool);
 template void core<M68K_M68020>::mmu_tlb_flush_all(bool);
@@ -240,14 +231,14 @@ template u32 core<M68K_M68000>::mmu_ttr_match(u32, bool, bool) const;
 template u32 core<M68K_M68010>::mmu_ttr_match(u32, bool, bool) const;
 template u32 core<M68K_M68020>::mmu_ttr_match(u32, bool, bool) const;
 template u32 core<M68K_M68040>::mmu_ttr_match(u32, bool, bool) const;
-template u32 core<M68K_M68000>::mmu_table_walk(u32, bool, bool, bool);
-template u32 core<M68K_M68010>::mmu_table_walk(u32, bool, bool, bool);
-template u32 core<M68K_M68020>::mmu_table_walk(u32, bool, bool, bool);
-template u32 core<M68K_M68040>::mmu_table_walk(u32, bool, bool, bool);
-template bool core<M68K_M68000>::mmu_translate(u32, u32, bool, bool, u32 &);
-template bool core<M68K_M68010>::mmu_translate(u32, u32, bool, bool, u32 &);
-template bool core<M68K_M68020>::mmu_translate(u32, u32, bool, bool, u32 &);
-template bool core<M68K_M68040>::mmu_translate(u32, u32, bool, bool, u32 &);
+template u32 core<M68K_M68000>::mmu_table_walk(u32, bool, bool);
+template u32 core<M68K_M68010>::mmu_table_walk(u32, bool, bool);
+template u32 core<M68K_M68020>::mmu_table_walk(u32, bool, bool);
+template u32 core<M68K_M68040>::mmu_table_walk(u32, bool, bool);
+template bool core<M68K_M68000>::mmu_translate(u32, u32, bool, u32 &);
+template bool core<M68K_M68010>::mmu_translate(u32, u32, bool, u32 &);
+template bool core<M68K_M68020>::mmu_translate(u32, u32, bool, u32 &);
+template bool core<M68K_M68040>::mmu_translate(u32, u32, bool, u32 &);
 template void core<M68K_M68000>::mmu_op_ptest(u32, bool);
 template void core<M68K_M68010>::mmu_op_ptest(u32, bool);
 template void core<M68K_M68020>::mmu_op_ptest(u32, bool);

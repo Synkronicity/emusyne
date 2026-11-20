@@ -93,21 +93,9 @@ static u16 speed_read16(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u32 *out_wai
     return static_cast<core *>(ptr)->bus_read16(addr, fc, true, uds, lds);
 }
 
-static u16 speed_read16_debug(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u32 *out_wait)
-{
-    *out_wait = 0;
-    return static_cast<core *>(ptr)->bus_read16(addr, fc, true, uds, lds);
-}
-
 static void speed_write16(void *ptr, u32 addr, u8, u8 uds, u8 lds, u16 data, u32 *out_wait)
 {
     *out_wait = io_wait_cycles(addr);
-    static_cast<core *>(ptr)->bus_write16(addr, data, uds, lds);
-}
-
-static void speed_write16_debug(void *ptr, u32 addr, u8, u8 uds, u8 lds, u16 data, u32 *out_wait)
-{
-    *out_wait = 0;
     static_cast<core *>(ptr)->bus_write16(addr, data, uds, lds);
 }
 
@@ -126,7 +114,7 @@ core::core(const system_config &config) {
 
     ram_resize_mb(static_cast<u32>(config.quadra_ram_mb));
     VRAM.resize(2 * 1024 * 1024);
-    cpu.set_speed_mode(this, &speed_read16, &speed_read16_debug, &speed_write16, &speed_write16_debug);
+    cpu.set_speed_mode(this, &speed_read16, &speed_read16, &speed_write16, &speed_write16);
 
     block_cycles = core_option_default(jsm::systems::QUADRA700, "quadra_block", 128);
     scheduler.max_block_size = block_cycles * cpu_divider;

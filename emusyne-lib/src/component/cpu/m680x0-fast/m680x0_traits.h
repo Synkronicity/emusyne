@@ -622,24 +622,16 @@ struct memory_policy<M68K_M68040> : memory_policy<M68K_M68020> {
     static u32 service_pending_access(core_t &cpu) {
         if (cpu.mmu_enabled() && cpu.pins.FC != 7) {
             u32 pa = 0;
-            if (!cpu.mmu_translate(cpu.pins.Addr, cpu.pins.FC, cpu.pins.RW != 0, do_debug, pa)) {
-                if constexpr (do_debug) {
-                    // Debug accesses never fault (and never update U/M bits either -- see
-                    // mmu_translate): fake an instant completion reading zero, so the
-                    // debugger's chain proceeds and its RD3 deasserts normally.
-                    cpu.pins.D = 0;
-                    cpu.pins.DTACK = 1;
-                } else {
-                    // Access fault: abandon this bus cycle entirely (deassert, no DTACK --
-                    // the redirected uop stream never runs the spin uop that would wait on
-                    // it) and enter the format-$7 frame sequence.
-                    const u32 size = (cpu.pins.UDS && cpu.pins.LDS) ? 2u : 1u;
-                    cpu.pins.D = 0;
-                    cpu.pins.DTACK = 0;
-                    cpu.pins.AS = 0;
-                    cpu.pins.LDS = cpu.pins.UDS = 0;
-                    cpu.enter_access_fault(cpu.pins.Addr, cpu.pins.FC, cpu.pins.RW != 0, size, true);
-                }
+            if (!cpu.mmu_translate(cpu.pins.Addr, cpu.pins.FC, cpu.pins.RW != 0, pa)) {
+                // Access fault: abandon this bus cycle entirely (deassert, no DTACK --
+                // the redirected uop stream never runs the spin uop that would wait on
+                // it) and enter the format-$7 frame sequence.
+                const u32 size = (cpu.pins.UDS && cpu.pins.LDS) ? 2u : 1u;
+                cpu.pins.D = 0;
+                cpu.pins.DTACK = 0;
+                cpu.pins.AS = 0;
+                cpu.pins.LDS = cpu.pins.UDS = 0;
+                cpu.enter_access_fault(cpu.pins.Addr, cpu.pins.FC, cpu.pins.RW != 0, size, true);
                 return 0;
             }
             cpu.pins.Addr = pa;
@@ -648,19 +640,16 @@ struct memory_policy<M68K_M68040> : memory_policy<M68K_M68020> {
         const bool was_write = cpu.pins.RW != 0;
         const u32 out_wait = memory_policy<M68K_M68020>::template service_pending_access<core_t, do_debug>(cpu);
         // System-initiated bus error (see core::bus_fault_pending): the callout hit
-        // nothing. Same format-$7 fault as an MMU miss, SSW.ATC clear. Debug accesses
-        // swallow it (side-effect-free).
+        // nothing. Same format-$7 fault as an MMU miss, SSW.ATC clear.
         if (cpu.bus_fault_pending && cpu.pins.FC != 7) {
             cpu.bus_fault_pending = false;
-            if constexpr (!do_debug) {
-                const u32 size = (cpu.pins.UDS && cpu.pins.LDS) ? 2u : 1u;
-                cpu.pins.D = 0;
-                cpu.pins.DTACK = 0;
-                cpu.pins.AS = 0;
-                cpu.pins.LDS = cpu.pins.UDS = 0;
-                cpu.enter_access_fault(logical, cpu.pins.FC, was_write, size, false);
-                return 0;
-            }
+            const u32 size = (cpu.pins.UDS && cpu.pins.LDS) ? 2u : 1u;
+            cpu.pins.D = 0;
+            cpu.pins.DTACK = 0;
+            cpu.pins.AS = 0;
+            cpu.pins.LDS = cpu.pins.UDS = 0;
+            cpu.enter_access_fault(logical, cpu.pins.FC, was_write, size, false);
+            return 0;
         }
         return out_wait;
     }
