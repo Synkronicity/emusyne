@@ -52,10 +52,14 @@ u32 core::read_IO(u32 addr, u32 val) {
     return out;
 }
 
+template<bool do_debug>
 void core::write_IO(u32 addr, u32 val) {
     cpu.write_IO(addr, val);
-    ppu.write_IO(addr, val);
+    ppu.write_IO<do_debug>(addr, val);
 }
+
+template void core::write_IO<false>(u32 addr, u32 val);
+template void core::write_IO<true>(u32 addr, u32 val);
 
 static void setup_lcd(JSM_DISPLAY *d)
 {
@@ -182,21 +186,22 @@ u32 core::finish_scanline() {
 	return ppu.last_used_buffer ^ 1;
 }
 
+template<bool do_debug>
 void core::sample_audio()
 {
     if (audio.output_ring && (clock.master_clock >= static_cast<u64>(audio.next_sample_cycle))) {
         audio.next_sample_cycle += audio.master_cycles_per_audio_sample;
-        float s = apu.mix_sample(false);
+        float s = apu.mix_sample<false>();
         audio.output_ring->push(s, s);
     }
 
-    if (!::dbg.do_debug) return;
+    if constexpr (!do_debug) return;
 
     debug_waveform *dw = &dbg.waveforms.main.get();
     if (clock.master_clock >= dw->user.next_sample_cycle) {
         if (dw->user.buf_pos < dw->samples_requested) {
             dw->user.next_sample_cycle += dw->user.cycle_stride;
-            static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = apu.mix_sample(true);
+            static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = apu.mix_sample<true>();
             dw->user.buf_pos++;
         }
     }
@@ -216,6 +221,13 @@ void core::sample_audio()
 }
 
 u32 core::step_master(u32 howmany) {
+    if (::dbg.do_debug) run_master<true>(howmany);
+    else run_master<false>(howmany);
+	return ppu.last_used_buffer ^ 1;
+}
+
+template<bool do_debug>
+void core::run_master(u32 howmany) {
 	cycles_left += static_cast<i32>(howmany);
 	u32 cpu_step = clock.timing.cpu_divisor;
 	while (cycles_left > 0) {
@@ -223,20 +235,18 @@ u32 core::step_master(u32 howmany) {
 		if (clock.cycles_left_this_frame <= 0)
 			clock.cycles_left_this_frame += clock.cycles_per_frame;
         if ((clock.turbo && ((clock.master_clock & 1) == 0)) || ((clock.master_clock & 3) == 0)) {
-            cpu.cycle();
+            cpu.cycle<do_debug>();
             clock.cpu_frame_cycle++;
             clock.cpu_master_clock += cpu_step;
         }
         if ((clock.master_clock & 3) == 0)
             apu.cycle();
 		clock.master_clock++;
-		ppu.run_cycles(1);
-        sample_audio();
+		ppu.run_cycles<do_debug>(1);
+        sample_audio<do_debug>();
 		clock.ppu_master_clock += 1;
 		cycles_left--;
 	}
-	return ppu.last_used_buffer ^ 1;
-
 }
 
 u32 core::DMA_read(u32 addr)

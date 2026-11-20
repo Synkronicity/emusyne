@@ -24,12 +24,13 @@ TIMER::TIMER(void (*raise_IRQ_func)(CPU *), CPU *cpu_in) :
 }
 
 // Increment 1 state
+template<bool do_debug>
 void TIMER::inc() {
     TIMA_reload_cycle = false;
     if (cycles_til_TIMA_IRQ > 0) {
         cycles_til_TIMA_IRQ--;
         if (cycles_til_TIMA_IRQ == 0) {
-            DBG_EVENT(DBG_GB_EVENT_TIMER_IRQ);
+            if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_TIMER_IRQ);
             raise_IRQ(raise_IRQ_ptr);
             TIMA = TMA;
             TIMA_reload_cycle = true;
@@ -142,27 +143,13 @@ u32 GB_CPU_read_trace(void *tr, u32 addr)
     return th->CPU_read(addr, 0, 0);
 }
 
-void CPU::enable_tracing() {
-    if (tracing) return;
-    jsm_debug_read_trace a;
-    a.ptr = static_cast<void *>(this);
-    a.read_trace = &GB_CPU_read_trace;
-    cpu.enable_tracing(&a);
-    tracing = true;
-}
-
-void CPU::disable_tracing() {
-    if (!tracing) return;
-    cpu.disable_tracing();
-    tracing = false;
-}
-
 // Color GameBoy DMA
+template<bool do_debug>
 void CPU::dma_eval() {
     if (dma.cycles_til) {
         dma.cycles_til--;
         if (dma.cycles_til == 0) {
-            DBG_EVENT(DBG_GB_EVENT_OAM_DMA_START);
+            if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_OAM_DMA_START);
             dma.running = 1;
             dma.index = 0;
             dma.high = dma.new_high;
@@ -182,6 +169,7 @@ void CPU::dma_eval() {
     dma.index++;
 }
 
+template<bool do_debug>
 u32 CPU::hdma_run() {
     // If we're enabled and in the right lines
     if (((clock->ppu_mode == PPU::HBLANK) && (clock->ly < 144)) || (!bus->ppu.enabled)) {
@@ -194,7 +182,7 @@ u32 CPU::hdma_run() {
                 hdma.active = true;
                 u32 r = bus->CPU_read(hdma.source_index, 0xFF, 1);
                 //console.log('RUN HDMA!', hex4(hdma.dest_index), hex4(hdma.source_index), hex2(r), clock->trace_cycles);
-                bus->CPU_write(hdma.dest_index, r);
+                bus->CPU_write<do_debug>(hdma.dest_index, r);
                 hdma.dest_index = ((hdma.dest_index + 1) & 0x1FFF) | 0x8000;
                 hdma.source_index = (hdma.source_index + 1) & 0xFFFF;
                 // A 16-byte block has finished
@@ -221,12 +209,13 @@ u32 CPU::hdma_run() {
     return false;
 }
 
+template<bool do_debug>
 void CPU::ghdma_run()
 {
     hdma.til_next_byte--;
     if (hdma.til_next_byte < 1) {
         // Copy byte
-        bus->CPU_write(hdma.dest_index, bus->CPU_read(hdma.source_index, 0xFF, 1));
+        bus->CPU_write<do_debug>(hdma.dest_index, bus->CPU_read(hdma.source_index, 0xFF, 1));
         hdma.dest_index = ((hdma.dest_index + 1) & 0x1FFF) | 0x8000;
         hdma.source_index = (hdma.source_index + 1) & 0xFFFF;
         // A 16-byte block has finished
@@ -242,14 +231,15 @@ void CPU::ghdma_run()
     }
 }
 
+template<bool do_debug>
 u32 CPU::hdma_eval()
 {
     if ((clock->cgb_enable) && (hdma.enabled)) {
         if (hdma.mode == 0) {
-            ghdma_run();
+            ghdma_run<do_debug>();
             return true;
         } else {
-            return hdma_run();
+            return hdma_run<do_debug>();
         }
     }
     return false;
@@ -268,12 +258,13 @@ void CPU::switch_speed() const
     }
 }
 
+template<bool do_debug>
 void CPU::cycle()
 {
     clock->trace_cycles++;
 
-    if (hdma_eval()) {
-        timer.inc();
+    if (hdma_eval<do_debug>()) {
+        timer.inc<do_debug>();
         return;
     }
 
@@ -295,30 +286,24 @@ void CPU::cycle()
     if (cpu.pins.MRQ) {
         if (cpu.pins.RD) {
             cpu.pins.D = bus->CPU_read(cpu.pins.Addr, 0xCC, 1);
-            if (tracing) {
-                // TODO: debug
-                //dbg.traces.add(TRACERS.SM83, cpu.trace_cycles, trace_format_read('SM83', SM83_COLOR, cpu.trace_cycles, cpu.pins.Addr, cpu.pins.D));
-            }
         }
         if (cpu.pins.WR) {
             if ((!dma.running) || (cpu.pins.Addr >= 0xFF00))
-                bus->CPU_write(cpu.pins.Addr, cpu.pins.D);
-
-            if (tracing) {
-                // TODO: debug
-                //dbg.traces.add(TRACERS.SM83, cpu.trace_cycles, trace_format_write('SM83', SM83_COLOR, cpu.trace_cycles, cpu.pins.Addr, cpu.pins.D));
-            }
+                bus->CPU_write<do_debug>(cpu.pins.Addr, cpu.pins.D);
         }
     }
-    cpu.cycle();
-    dma_eval();
+    cpu.cycle<do_debug>();
+    dma_eval<do_debug>();
     if (cpu.regs.STP)
         timer.SYSCLK_change(0);
     else {
-        timer.inc();
+        timer.inc<do_debug>();
     }
     clock->SYSCLK = timer.SYSCLK;
 }
+
+template void CPU::cycle<false>();
+template void CPU::cycle<true>();
 
 void CPU::quick_boot()
 {

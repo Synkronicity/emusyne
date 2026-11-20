@@ -506,10 +506,11 @@ void core::cycle()
     }
 }
 
-float core::mix_sample(const bool is_debug) const {
+template<bool is_debug>
+float core::mix_sample() const {
     float output = 0;
-    if (!is_debug && (!ext_enable || !io.master_on)) {
-        return 0;
+    if constexpr (!is_debug) {
+        if (!ext_enable || !io.master_on) return 0;
     }
 
     for (u32 i = 0; i < 4; i++) {
@@ -541,6 +542,9 @@ float core::mix_sample(const bool is_debug) const {
     }
     return output;
 }
+
+template float core::mix_sample<false>() const;
+template float core::mix_sample<true>() const;
 
 float CHAN::sample() const {
     float output = 0;

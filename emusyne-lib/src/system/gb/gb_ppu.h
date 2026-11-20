@@ -68,11 +68,11 @@ struct core;
 
 struct pixel_slice_fetcher {
     explicit pixel_slice_fetcher(GB::CLOCK *clock_in, GB::core *bus_in, core *parent, variants variant_in);
-    px *get_px_if_available();
+    template<bool do_debug> px *get_px_if_available();
     void run_fetch_cycle();
     void advance_line();
     void trigger_window();
-    px *cycle();
+    template<bool do_debug> px *cycle();
     GB::variants variant{};
     core* ppu{};
     CLOCK* clock{};
@@ -110,17 +110,17 @@ struct core {
     GB::core* bus{};
     void bus_write_OAM(u32 addr, u32 val);
     u32 bus_read_OAM(u32 addr);
-    void write_IO(u32 addr, u32 val);
+    template<bool do_debug> void write_IO(u32 addr, u32 val);
     u32 read_IO(u32 addr, u32 val);
     void OAM_search();
-    void pixel_transfer();
+    template<bool do_debug> void pixel_transfer();
     void write_OAM(u32 addr, u32 val);
     u32 read_OAM(u32 addr);
     void reset();
-    void cycle();
-    void advance_line();
+    template<bool do_debug> void cycle();
+    template<bool do_debug> void advance_line();
     void quick_boot();
-    void run_cycles(u32 howmany);
+    template<bool do_debug> void run_cycles(u32 howmany);
 
     pixel_slice_fetcher slice_fetcher;
 

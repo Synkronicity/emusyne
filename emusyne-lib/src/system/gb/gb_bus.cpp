@@ -49,11 +49,12 @@ u32 core::PPU_read(u32 addr)
     return generic_mapper.VRAM[(addr - 0x8000) & 0x3FFF];
 }
 
+template<bool do_debug>
 void core::CPU_write(u32 addr, u32 val) {
     if ((addr >= 0xE000) && (addr < 0xFE00)) addr -= 0x2000; // Mirror WRAM
 
     if ((addr >= 0x8000) && (addr < 0xA000)) { // VRAM
-        DBG_EVENT(DBG_GB_EVENT_VRAM_WRITE);
+        if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_VRAM_WRITE);
         generic_mapper.VRAM[(addr & 0x1FFF) + generic_mapper.VRAM_bank_offset] = static_cast<u8>(val);
         return;
     }
@@ -71,7 +72,7 @@ void core::CPU_write(u32 addr, u32 val) {
         return;
     }
     if ((addr >= 0xFF00) && (addr < 0xFF80)) {// registers
-        write_IO(addr, val);
+        write_IO<do_debug>(addr, val);
         return;
     }
     if ((addr >= 0xFF80) && (addr < 0xFFFF)) { // HRAM always accessible
@@ -79,11 +80,14 @@ void core::CPU_write(u32 addr, u32 val) {
         return;
     }
     if (addr == 0xFFFF) { // 0xFFFF register
-        write_IO(addr, val);
+        write_IO<do_debug>(addr, val);
         return;
     }
     mapper->CPU_write(mapper, addr, val);
 }
+
+template void core::CPU_write<false>(u32 addr, u32 val);
+template void core::CPU_write<true>(u32 addr, u32 val);
 
 u32 core::CPU_read(u32 addr, u32 val, bool has_effect) {
     if ((addr >= 0xE000) && (addr < 0xFE00)) addr -= 0x2000; // Mirror WRAM

@@ -274,6 +274,7 @@ static void setup_debugger_view_sprites(GB::core* self, debugger_interface *dbgr
 {
     self->dbg.image_views.sprites = dbgr->make_view(dview_image);
     debugger_view *dview = &self->dbg.image_views.sprites.get();
+    dview->cost = DVCOST_HEAVY;
     image_view *iv = &dview->image;
     iv->width = 160;
     iv->height = 144;
@@ -290,6 +291,7 @@ static void setup_debugger_view_nametables(GB::core* self, debugger_interface *d
 {
     self->dbg.image_views.nametables = dbgr->make_view(dview_image);
     debugger_view *dview = &self->dbg.image_views.nametables.get();
+    dview->cost = DVCOST_HEAVY;
     image_view *iv = &dview->image;
     // each 32x32 is 256x256. Since we have 2, we're going to do 256x512
 

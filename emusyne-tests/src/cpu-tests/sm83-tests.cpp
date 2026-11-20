@@ -440,7 +440,7 @@ static void test_sm83_automated(sm83_test_result *out, SM83::core* cpu, jsontest
             out_cycle->w = cpu->pins.WR;
             out_cycle->m = cpu->pins.MRQ;
 
-            cpu->cycle();
+            cpu->cycle<false>();
 
             if (cyclei == (test->num_cycles-1)) {
                 if (cpu->regs.IR != SM83::INS_DECODE) {

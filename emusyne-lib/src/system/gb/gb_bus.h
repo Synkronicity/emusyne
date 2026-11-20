@@ -34,11 +34,11 @@ struct CART;
 struct core : jsm_system {
 	explicit core(variants variant_in);
 	u32 CPU_read(u32 addr, u32 val, bool has_effect);
-	void CPU_write(u32 addr, u32 val);
+	template<bool do_debug> void CPU_write(u32 addr, u32 val);
 	u32 PPU_read(u32 addr);
 	void generic_mapper_reset();
 
-	void write_IO(u32 addr, u32 val);
+	template<bool do_debug> void write_IO(u32 addr, u32 val);
 	u32 read_IO(u32 addr, u32 val);
 	void set_BIOS(u8 *BIOSbuf, u32 sz);
 
@@ -130,7 +130,8 @@ private:
 	void deserialize_apu(serialized_state &state);
 	void deserialize_ppu(serialized_state &state);
 	void setup_audio();
-	void sample_audio();
+	template<bool do_debug> void sample_audio();
+	template<bool do_debug> void run_master(u32 howmany);
 
 
 public:

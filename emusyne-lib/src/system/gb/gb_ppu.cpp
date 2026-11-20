@@ -180,6 +180,7 @@ void pixel_slice_fetcher::trigger_window() {
     fetch_cycle = 0;
 }
 
+template<bool do_debug>
 px *pixel_slice_fetcher::cycle() {
     for (u32 i = 0; i < ppu->sprites.num; i++) {
         if ((!ppu->OBJ[i].in_q) && (ppu->OBJ[i].x == clock->lx)) {
@@ -188,11 +189,12 @@ px *pixel_slice_fetcher::cycle() {
             ppu->OBJ[i].in_q = 1;
         }
     }
-    auto *r = get_px_if_available();
+    auto *r = get_px_if_available<do_debug>();
     run_fetch_cycle();
     return r;
 }
 
+template<bool do_debug>
 px *pixel_slice_fetcher::get_px_if_available() {
     out_px.had_pixel = false;
     out_px.bg_or_sp = -1;
@@ -217,8 +219,10 @@ px *pixel_slice_fetcher::get_px_if_available() {
             sp_palette = obj->palette;
         }
         if (ppu->io.obj_enable && (sp_color != -1)) has_sp = true;
-        if ((has_sp || (sp_color != -1)) && clock->lx >= 8) {
-            bus->dbg_data.row->sprite_pixels[clock->lx-8] = 1;
+        if constexpr (do_debug) {
+            if ((has_sp || (sp_color != -1)) && clock->lx >= 8) {
+                bus->dbg_data.row->sprite_pixels[clock->lx-8] = 1;
+            }
         }
 
         // DMG resolve
@@ -480,6 +484,7 @@ u32 core::read_OAM(u32 addr) {
     return OAM[addr - 0xFE00];
 }
 
+template<bool do_debug>
 void core::write_IO(u32 addr, u32 val) {
     switch (addr) {
     case 0xFF01: // Serial write
@@ -490,7 +495,7 @@ void core::write_IO(u32 addr, u32 val) {
     case 0xFF40: // LCDC LCD Control
         if (val & 0x80) enable();
         else disable();
-        DBG_EVENT(DBG_GB_EVENT_LCDC_WRITE);
+        if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_LCDC_WRITE);
 
         io.window_tile_map_base = (val & 0x40) >> 6;
         io.window_enable = (val & 0x20) >> 5;
@@ -514,15 +519,15 @@ void core::write_IO(u32 addr, u32 val) {
 
         io.STAT_IE = mode0_enable | (mode1_enable << 1) | (mode2_enable << 2) | (lylyc_enable << 3);
         eval_STAT();
-        DBG_EVENT(DBG_GB_EVENT_STAT_WRITE);
+        if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_STAT_WRITE);
         //printf("\nWRITE STAT_IE frame:%d line:%d val:%02x", clock->master_frame, clock->ly, val);
         return; }
     case 0xFF42: // SCY
-        DBG_EVENT(DBG_GB_EVENT_SCY_WRITE);
+        if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_SCY_WRITE);
         io.SCY = val;
         return;
     case 0xFF43: // SCX
-        DBG_EVENT(DBG_GB_EVENT_SCX_WRITE);
+        if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_SCX_WRITE);
         io.SCX = val;
         return;
     case 0xFF45: // LYC
@@ -538,7 +543,7 @@ void core::write_IO(u32 addr, u32 val) {
         return;
     case 0xFF47: // BGP pallete
         //if (!clock->CPU_can_VRAM) return;
-        DBG_EVENT(DBG_GB_EVENT_BGP_WRITE);
+        if constexpr (do_debug) DBG_EVENT(DBG_GB_EVENT_BGP_WRITE);
         bg_palette[0] = static_cast<u8>(val & 3);
         bg_palette[1] = static_cast<u8>((val >> 2) & 3);
         bg_palette[2] = static_cast<u8>((val >> 4) & 3);
@@ -756,6 +761,7 @@ void core::set_mode(modes which) {
     }
 }
 
+template<bool do_debug>
 void core::cycle() {
     // During HBlank and VBlank do nothing...
     display->scan_x++;
@@ -783,13 +789,14 @@ void core::cycle() {
             if (line_cycle == 79) set_mode(PPU::pixel_transfer);
             break;
         case modes::pixel_transfer: // Pixel transfer. Complicated.
-            pixel_transfer();
+            pixel_transfer<do_debug>();
             if (clock->lx > 167)
                 set_mode(PPU::HBLANK);
             break;
     }
 }
 
+template<bool do_debug>
 void core::advance_line() {
     if (window_triggered_on_line) clock->wly++;
     display->scan_x = 0;
@@ -804,16 +811,20 @@ void core::advance_line() {
 
     if (clock->ly < 144) {
         bus->dbg_data.row = (&bus->dbg_data.rows[clock->ly]);
-        DBGGBROW *rw = bus->dbg_data.row;
-        rw->io.SCX = io.SCX;
-        rw->io.SCY = io.SCY;
-        rw->io.bg_tile_map_base = io.bg_tile_map_base;
-        rw->io.window_tile_map_base = io.window_tile_map_base;
-        rw->io.window_enable = io.window_enable;
-        rw->io.wx = io.wx;
-        rw->io.wy = io.wy;
-        rw->io.bg_window_tile_data_base = io.bg_window_tile_data_base;
-        memset(&rw->sprite_pixels, 0xFF, 160*2);
+    }
+    if constexpr (do_debug) {
+        if (clock->ly < 144) {
+            DBGGBROW *rw = bus->dbg_data.row;
+            rw->io.SCX = io.SCX;
+            rw->io.SCY = io.SCY;
+            rw->io.bg_tile_map_base = io.bg_tile_map_base;
+            rw->io.window_tile_map_base = io.window_tile_map_base;
+            rw->io.window_enable = io.window_enable;
+            rw->io.wx = io.wx;
+            rw->io.wy = io.wy;
+            rw->io.bg_window_tile_data_base = io.bg_window_tile_data_base;
+            memset(&rw->sprite_pixels, 0xFF, 160*2);
+        }
     }
     if (enabled) {
         eval_lyc();
@@ -824,6 +835,7 @@ void core::advance_line() {
     }
 }
 
+template<bool do_debug>
 void core::run_cycles(u32 howmany)
 {
     // We don't do anything, and in fact are off, if LCD is off
@@ -834,9 +846,9 @@ void core::run_cycles(u32 howmany)
                 bus->IRQ_vblank_up();
         }
         if (enabled) {
-            cycle();
+            cycle<do_debug>();
             line_cycle++;
-            if (line_cycle == 456) advance_line();
+            if (line_cycle == 456) advance_line<do_debug>();
         }
         //if (::dbg.do_break) break;
     }
@@ -849,9 +861,9 @@ void core::quick_boot()
         enabled = true;
         //let val = 0xFC;
         //clock->ly = 90;
-        bus->write_IO(0xFF47, 0xFC);
-        bus->write_IO(0xFF40, 0x91);
-        bus->write_IO(0xFF41, 0x85);
+        bus->write_IO<false>(0xFF47, 0xFC);
+        bus->write_IO<false>(0xFF40, 0x91);
+        bus->write_IO<false>(0xFF41, 0x85);
         io.lyc = 0;
         io.SCX = io.SCY = 0;
 
@@ -861,9 +873,9 @@ void core::quick_boot()
         for (u32 i = 0; i < 0x3F; i++) {
             bg_CRAM[i] = 0xFF;
         }
-        bus->write_IO(0xFF47, 0xFC);
-        bus->write_IO(0xFF40, 0x91);
-        bus->write_IO(0xFF41, 0x85);
+        bus->write_IO<false>(0xFF47, 0xFC);
+        bus->write_IO<false>(0xFF40, 0x91);
+        bus->write_IO<false>(0xFF41, 0x85);
         io.lyc = 0;
         io.SCX = io.SCY = 0;
 
@@ -906,13 +918,14 @@ void core::OAM_search()
     }
 }
 
+template<bool do_debug>
 void core::pixel_transfer()
 {
     if ((io.window_enable) && ((clock->lx) == io.wx) && is_window_line && !window_triggered_on_line) {
         slice_fetcher.trigger_window();
         window_triggered_on_line = true;
     }
-    auto* p = slice_fetcher.cycle();
+    auto* p = slice_fetcher.cycle<do_debug>();
 
     if (p->had_pixel) {
         if (clock->lx > 7) {
@@ -936,10 +949,15 @@ void core::pixel_transfer()
                 }
             }
             cur_output[(clock->ly * 160) + (clock->lx - 8)] = cv;
-            cur_output_debug_metadata[(clock->ly * 160) + (clock->lx - 8)] = display->scan_x;
+            if constexpr (do_debug) cur_output_debug_metadata[(clock->ly * 160) + (clock->lx - 8)] = display->scan_x;
         }
         clock->lx++;
     }
 }
+
+template void core::write_IO<false>(u32 addr, u32 val);
+template void core::write_IO<true>(u32 addr, u32 val);
+template void core::run_cycles<false>(u32 howmany);
+template void core::run_cycles<true>(u32 howmany);
 
 }

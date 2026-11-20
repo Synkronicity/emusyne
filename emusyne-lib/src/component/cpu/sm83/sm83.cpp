@@ -22,7 +22,6 @@ core::core() {
     last_decoded_opcode = INS_RESET;
 	current_instruction = decoded_opcodes[INS_RESET];
 
-    trace_cycles = 0;
     trace_on = false;
 
     read_trace.read_trace = nullptr;
@@ -73,10 +72,10 @@ void core::ins_cycles() {
 }
 
 #define DBG_EVENT(x) debugger_report_event(dbg.events.view, x)
+template<bool do_debug>
 void core::cycle() {
 	//printf("\nCYCLE %04x"regs.PC);
     regs.TCU++;
-	trace_cycles++;
 	// Enable interrupts on next cycle
 	if (regs.IME_DELAY > 0) {
 		regs.IME_DELAY--;
@@ -93,33 +92,33 @@ if ((regs.IR == INS_HALT) ||
 		u32 mask = regs.IE & regs.IF & 0x1F;
 		regs.IV = -1;
 		if (mask & 1) { // VBLANK interrupt
-            DBG_EVENT(dbg.events.IRQ_vblank);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ_vblank);
 			imask = 0xFE;
 			regs.IV = 0x40;
 		}
 		else if (mask & 2) { // STAT interrupt
-            DBG_EVENT(dbg.events.IRQ_stat);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ_stat);
 			imask = 0xFD;
 			regs.IV = 0x48;
 		}
 		else if (mask & 4) { // Timer interrupt
-            DBG_EVENT(dbg.events.IRQ_timer);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ_timer);
 			imask = 0xFB;
 			regs.IV = 0x50;
 		}
 		else if (mask & 8) { // Serial interrupt
-            DBG_EVENT(dbg.events.IRQ_serial);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ_serial);
 			imask = 0xF7;
 			regs.IV = 0x58;
 		}
 		else if (mask & 0x10) { // Joypad interrupt
-            DBG_EVENT(dbg.events.IRQ_joypad);
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ_joypad);
             imask = 0xEF;
 			regs.IV = 0x60;
 		}
 		if (regs.IV > 0) {
 			if (is_halt && (regs.IME == 0)) {
-                DBG_EVENT(dbg.events.HALT_end);
+                if constexpr (do_debug) DBG_EVENT(dbg.events.HALT_end);
                 regs.HLT = 0;
 				regs.TCU++;
 			}
@@ -146,6 +145,9 @@ if ((regs.IR == INS_HALT) ||
         (*current_instruction)(regs, pins);
 	}
 }
+
+template void core::cycle<false>();
+template void core::cycle<true>();
 
 void core::enable_tracing(jsm_debug_read_trace *dbg_read_trace)
 {

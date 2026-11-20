@@ -76,13 +76,12 @@ struct core {
 	REGS regs{};
 	PINS pins{};
 
-	void cycle();
+	template<bool do_debug> void cycle();
 	void reset();
 	void ins_cycles();
 	void enable_tracing(jsm_debug_read_trace *dbg_read_trace);
 	void disable_tracing();
     bool trace_on{};
-    u64 trace_cycles{};
 	void serialize(serialized_state &state);
 	void deserialize(serialized_state &state);
 

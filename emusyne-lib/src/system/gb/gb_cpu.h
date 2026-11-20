@@ -17,7 +17,7 @@ struct CPU;
 struct TIMER {
     explicit TIMER(void (*raise_IRQ_func)(CPU *), CPU *cpu_in);
     void SYSCLK_change(u32 new_value);
-    void inc();
+    template<bool do_debug> void inc();
     void detect_edge(u32 before, u32 after);
 
 
@@ -45,16 +45,13 @@ struct CPU {
     u32 read_IO(u32 addr, u32 val);
     void write_IO(u32 addr, u32 val);
 
-    void enable_tracing();
-    void disable_tracing();
-
-    void cycle();
+    template<bool do_debug> void cycle();
     void reset();
     void quick_boot();
-    void dma_eval();
-    u32 hdma_run();
-    void ghdma_run();
-    u32 hdma_eval();
+    template<bool do_debug> void dma_eval();
+    template<bool do_debug> u32 hdma_run();
+    template<bool do_debug> void ghdma_run();
+    template<bool do_debug> u32 hdma_eval();
     void switch_speed() const;
     void update_inputs();
     u32 get_input();
@@ -66,7 +63,6 @@ struct CPU {
 
     u8 FFregs[256]{};
     TIMER timer;
-    bool tracing{};
 
     struct {
         struct {
