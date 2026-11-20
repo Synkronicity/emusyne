@@ -12,8 +12,6 @@ namespace HUC6280 {
 core::core(scheduler_t *scheduler_in, u64 clocks_per_second) : scheduler(scheduler_in) {
     timer.sch_interval = TIMER_INTERVAL;
     //printf("\nTIMER INTERVAL: %lld", timer.sch_interval);
-
-    DBG_TRACE_VIEW_INIT;
 }
 
 // IRQD IS INVERTED!

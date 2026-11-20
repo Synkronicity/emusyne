@@ -5879,7 +5879,6 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
 #define SOURCE_LIST_VIEW_DEFAULT_ENABLE 0
 #define IMAGE_VIEW_DEFAULT_ENABLE 0
 #define DBGLOG_VIEW_DEFAULT_ENABLE 0
-#define TRACE_VIEW_DEFAULT_ENABLE 0
 #define CONSOLE_VIEW_DEFAULT_ENABLE 0
 #define WAVEFORM_VIEW_DEFAULT_ENABLE 0
 
@@ -6767,78 +6766,6 @@ void imgui_emusyne_app::render_console_view(bool update_dasm_scroll)
     }
 }
 
-void imgui_emusyne_app::render_trace_view(bool update_dasm_scroll)
-{
-    u32 wi = 0;
-    static const float TEXT_BASE_WIDTH = ImGui::CalcTextSize("A").x;
-    static const float TEXT_BASE_HEIGHT = ImGui::GetTextLineHeightWithSpacing();
-    for (auto &myv: fsys->trace_views) {
-        managed_window *mw = register_managed_window(0x800 + (wi++), mwk_debug_trace, myv.view->trace.name, TRACE_VIEW_DEFAULT_ENABLE);
-        trace_view *tv = &myv.view->trace;
-        if (mw->enabled) {
-            if (begin_managed_window(mw, myv.view->trace.name)) {
-                static ImGuiTableFlags flags =
-                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
-                        ImGuiTableFlags_BordersV | ImGuiTableFlags_SizingStretchProp;
-                u32 total_sz = 0;
-                float widths[MAX_TRACE_COLS];
-                char mf[500];
-                u32 numcols = tv->columns.size();
-                trace_view_col *col_ptrs[MAX_TRACE_COLS] = {};
-                for (u32 i = 0; i < numcols; i++) {
-                    trace_view_col &c = tv->columns.at(i);
-                    u32 sz = 0;
-                    if (c.default_size <= 0)
-                        sz = 10;
-                    else
-                        sz = c.default_size + 1;
-                    total_sz += sz;
-
-                    widths[i] = static_cast<float>(sz) * TEXT_BASE_WIDTH;
-                    col_ptrs[i] = &c;
-                }
-                ImVec2 outer_size = ImVec2(TEXT_BASE_WIDTH * static_cast<float>(total_sz + 5), TEXT_BASE_HEIGHT * 20);
-                if (ImGui::BeginTable("tabley_table", static_cast<int>(numcols), flags, outer_size)) {
-                    ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
-                    for (u32 c = 0; c < numcols; c++) {
-                        auto &[name, default_size] = tv->columns.at(c);
-                        ImGui::TableSetupColumn(name, ImGuiTableColumnFlags_None, widths[c]);
-                    }
-                    ImGui::TableHeadersRow();
-                    ImGuiListClipper clipper;
-
-                    if (update_dasm_scroll && tv->autoscroll) {
-                        if (tv->display_end_top) ImGui::SetScrollY(0);
-                        else {
-                            float scrl = clipper.ItemsHeight * (tv->num_trace_lines);
-                            float cur_scroll = ImGui::GetScrollY();
-                            if ((cur_scroll > scrl) || (scrl < (cur_scroll + (clipper.ItemsHeight * 8))))
-                                ImGui::SetScrollY(scrl);
-                        }
-                    }
-                    clipper.Begin(tv->num_trace_lines);
-                    while (clipper.Step()) {
-                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
-                            ImGui::TableNextRow();
-                            auto *ln = tv->get_line(row);
-                            for (int col_num = 0; col_num < numcols; col_num++) {
-                                //trace_view_col *my_col = col_ptrs[col_num];
-                                ImGui::TableSetColumnIndex(col_num);
-
-                                jsm_string *mstr = &ln->cols[col_num];
-                                ImGui::TableSetColumnIndex(col_num);
-                                ImGui::Text("%s", mstr->ptr);
-                            }
-                        }
-                    }
-                    ImGui::EndTable();
-                }
-            }
-            ImGui::End();
-        }
-    }
-}
-
 void imgui_emusyne_app::render_dbglog_views(bool update_dasm_scroll, u64 cur_time)
 {
     u32 i = 0;
@@ -7149,7 +7076,6 @@ void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll,
     dbglog_file_flush();
     render_image_views(io);
     render_command_list_views();
-    render_trace_view(update_dasm_scroll);
     render_console_view(update_dasm_scroll);
     render_source_list_view(update_dasm_scroll);
     u32 i = 0;
@@ -14056,7 +13982,7 @@ managed_window *imgui_emusyne_app::register_managed_window(u32 id, enum managed_
     // (cores trace, record events and log only on their debug path). Everything else defaults LIGHT;
     // per-view callers (image views) override this from the view's own cost so a view can be light on one
     // core and heavy on another.
-    out->debug_cost = (kind == mwk_debug_trace || kind == mwk_debug_disassembly || kind == mwk_debug_source_list ||
+    out->debug_cost = (kind == mwk_debug_disassembly || kind == mwk_debug_source_list ||
                        kind == mwk_debug_events || kind == mwk_debug_dbglog)
                           ? DVCOST_HEAVY : DVCOST_LIGHT;
     snprintf(out->ini_key, sizeof(out->ini_key), "w_%08x", id);

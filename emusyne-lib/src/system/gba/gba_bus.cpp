@@ -264,7 +264,7 @@ mem.write_debug[0][addr] = wfunc<1, true>; mem.write_debug[1][addr] = wfunc<2, t
     jsm_debug_read_trace dt;
     dt.read_trace_arm = &read_trace_cpu;
     dt.ptr = this;
-    cpu.setup_tracing(&dt, &clock.master_cycle_count, 1);
+    cpu.setup_tracing(&dt, &clock.master_cycle_count);
 
     jsm.described_inputs = false;
     jsm.cycles_left = 0;
@@ -1091,32 +1091,6 @@ void core::buswr_IO(core *th, u32 addr, u8 access, u32 val) {
         th->buswr_IO8<do_debug>(addr+3, access, (val >> 24) & 0xFF);
     }
 }
-
-void core::trace_read(u32 addr, u8 sz, u32 val) const
-{
-    trace_view *tv = cpu.dbg.tvptr;
-    if (!tv) return;
-    tv->startline(2);
-    tv->printf(0, "BUSrd");
-    tv->printf(1, "%lld", clock.master_cycle_count + waitstates.current_transaction);
-    tv->printf(2, "%08x", addr);
-    tv->printf(3, "%08x", val);
-    tv->endline();
-}
-
-void core::trace_write(u32 addr, u8 sz, u32 val) const
-{
-    trace_view *tv = cpu.dbg.tvptr;
-    if (!tv) return;
-    tv->startline(2);
-    tv->printf(0, "BUSwr");
-    tv->printf(1, "%lld", clock.master_cycle_count + waitstates.current_transaction);
-    tv->printf(2, "%08x", addr);
-    tv->printf(3, "%08x", val);
-    tv->endline();
-}
-
-
 
 void core::check_dma_at_hblank()
 {

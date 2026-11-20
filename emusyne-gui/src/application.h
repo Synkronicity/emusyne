@@ -41,7 +41,6 @@ enum managed_window_kind {
     mwk_other,
     mwk_debug_console,
     mwk_debug_log,
-    mwk_debug_trace,
     mwk_debug_sound,
     mwk_debug_image,
     mwk_debug_disassembly,
@@ -179,7 +178,6 @@ struct imgui_emusyne_app {
     void render_image_views(ImGuiIO& io);
     void render_command_list_views();
     void render_dbglog_views(bool update_dasm_scroll, u64 cur_time);
-    void render_trace_view(bool update_dasm_scroll);
     void render_console_view(bool update_dasm_scroll);
 
     void render_waveform_view(struct WVIEW &wview, u32 num);

@@ -86,19 +86,6 @@ u32 core::read(GBA::core *gba, u32 addr, u8 access) {
         sequential = 0;
         th->prefetch.was_disabled = false;
     }
-    if constexpr (do_debug) {
-        if (dbg.do_debug) {
-            trace_view *tv = gba->cpu.dbg.tvptr;
-            if (tv) {
-                tv->startline(3);
-                tv->printf(0, "ifetch");
-                tv->printf(1, "%lld", gba->clock.master_cycle_count + gba->waitstates.current_transaction);
-                tv->printf(2, "%08x", addr);
-                tv->printf(4, "READ GAMEPAK. seq:%d code:%d page:%d", sequential, !!(access & ARM32P_code), page);
-                tv->endline();
-            }
-        }
-    }
     u32 outcycles = 0;
     if (!th->prefetch.enable) {
         outcycles = th->prefetch_penalty();

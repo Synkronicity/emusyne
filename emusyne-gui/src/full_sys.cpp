@@ -1281,7 +1281,6 @@ void full_system::clear_runtime_state()
     waveform_views.clear();
     waveform2_views.clear();
     dasm_views.clear();
-    trace_views.clear();
     console_views.clear();
     images.clear();
     dlviews.clear();
@@ -1449,14 +1448,6 @@ void full_system::add_console_view(u32 idx)
 }
 
 
-void full_system::add_trace_view(u32 idx)
-{
-    auto *dview = &dbgr.views.at(idx);
-    TVIEW myv;
-    myv.view = dview;
-    trace_views.push_back(myv);
-}
-
 void full_system::add_dbglog_view(u32 idx)
 {
     auto *dview = &dbgr.views.at(idx);
@@ -1518,9 +1509,6 @@ void full_system::setup_debugger_interface()
                 break;
             case dview_events:
                 events.view = &view.events;
-                break;
-            case dview_trace:
-                add_trace_view(i);
                 break;
             case dview_dbglog:
                 add_dbglog_view(i);

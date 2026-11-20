@@ -140,12 +140,6 @@ public:
     debugger_view *view;
 };
 
-class TVIEW {
-public:
-    bool enabled{};
-    debugger_view *view;
-};
-
 class IVIEW {
 public:
     bool enabled{};
@@ -260,7 +254,6 @@ public:
     std::vector<WVIEW> waveform_views;
     std::vector<W2VIEW> waveform2_views;
     std::vector<DVIEW> dasm_views;
-    std::vector<TVIEW> trace_views;
     std::vector<CVIEW> console_views;
 
     bool screenshot{};
@@ -653,7 +646,6 @@ private:
     bool resolve_slot_path_for_load(char *pth, size_t sz, i32 slot, bool *incompatible) const;
     void setup_display();
     void setup_debugger_interface();
-    void add_trace_view(u32);
     void add_dbglog_view(u32);
     void add_console_view(u32);
     void add_disassembly_view(u32);

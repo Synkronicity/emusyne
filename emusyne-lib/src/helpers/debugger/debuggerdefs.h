@@ -48,7 +48,6 @@ struct dbg_event_id {
 #define DBG_EVENT_VIEW_START struct { cvec_ptr<debugger_view> view{}; dbg_event_id
 #define DBG_EVENT_VIEW_END ;} events{};
 
-#define DBG_TRACE_VIEW struct trace_view *tvptr{};
 #define DBG_LOG_VIEW_SIMPLE struct dbglog_view *dvptr{}; u32 dv_id{};
 
 
@@ -66,5 +65,4 @@ struct dbg_event_id {
 #define DBG_EVENT_VIEW_ONLY struct { struct { cvec_ptr<debugger_view> view{}; } events{}; } dbg{}
 #define DBG_EVENT_VIEW_ONLY_IDS_START struct { struct { cvec_ptr<debugger_view> view{}; dbg_event_id
 #define DBG_EVENT_VIEW_ONLY_IDS_END ; } events{}; } dbg{};
-#define DBG_TRACE_VIEW_INIT this->dbg.tvptr = nullptr
 

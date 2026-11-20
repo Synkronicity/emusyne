@@ -136,7 +136,6 @@ public:
         DBG_EVENT_VIEW_START
             IRQ, NMI
         DBG_EVENT_VIEW_END
-        DBG_TRACE_VIEW
     DBG_END
 
 };

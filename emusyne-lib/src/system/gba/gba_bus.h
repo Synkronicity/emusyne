@@ -84,9 +84,6 @@ struct core : jsm_system {
         else {
             v = busrd_invalid<sz, do_debug, peek>(th, addr, access);
         }
-        if constexpr (do_debug) {
-            if (::dbg.do_debug) th->trace_read(addr, sz, v);
-        }
         return v;
     }
 
@@ -132,8 +129,6 @@ private:
     void pre_run();
     void post_run();
     void skip_BIOS();
-    void trace_read(u32 addr, u8 sz, u32 val) const;
-    void trace_write(u32 addr, u8 sz, u32 val) const;
 
     template<u8 sz, bool do_debug, bool peek> static u32 busrd_invalid(core *th, u32 addr, u8 access);
     template<u8 sz, bool do_debug, bool peek> static u32 busrd_bios(core *th, u32 addr, u8 access);

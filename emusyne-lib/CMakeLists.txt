@@ -584,7 +584,6 @@ set(SOURCE_LIST
         "src/helpers/debugger/disassembly.cpp"
         "src/helpers/debugger/events.cpp"
         "src/helpers/debugger/memory.cpp"
-        "src/helpers/debugger/trace.cpp"
         "src/helpers/cvec.cpp"
         "src/helpers/cvec.h"
         "src/system/ps1/ps1.cpp"

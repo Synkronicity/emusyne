@@ -300,7 +300,7 @@ struct core {
     void direct_boot();
     void serialize(serialized_state &state);
     void deserialize(serialized_state &state);
-    void setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer, i32 source_id);
+    void setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer);
     template<bool do_debug> void run_THUMB();
     template<bool do_debug> void run_ARM();
     template<bool do_debug, bool do_IRQ_check=false, bool IRQ_check_param=false, bool check_halt_bool=false> void cached_run(i32 num_cycles);
@@ -424,7 +424,6 @@ struct core {
         bool ok{};
         u64 *cycles{};
         u32 ins_PC{};
-        i32 source_id{};
         u32 exception_id{};
     } trace{};
     void fill_regmap();
@@ -658,7 +657,6 @@ struct core {
 
     DBG_START
         DBG_EVENT_VIEW
-        DBG_TRACE_VIEW
         DBG_LOG_VIEW_SIMPLE
     DBG_END
 

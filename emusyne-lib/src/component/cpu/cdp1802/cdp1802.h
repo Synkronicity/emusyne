@@ -95,7 +95,6 @@ struct core {
     bool perform_interrupts();
 
     DBG_START
-        DBG_TRACE_VIEW
     DBG_END
     struct {
         u32 ok{};

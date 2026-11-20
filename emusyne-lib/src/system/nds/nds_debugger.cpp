@@ -1252,25 +1252,6 @@ static void render_image_view_re_attr(debugger_interface *dbgr, debugger_view *d
     }
 }
 
-static void setup_cpu_trace(debugger_interface *dbgr, core *th)
-{
-
-    cvec_ptr p = dbgr->make_view(dview_trace);
-    debugger_view *dview = &p.get();
-    trace_view *tv = &dview->trace;
-    snprintf(tv->name, sizeof(tv->name), "Trace");
-    tv->add_col("Arch", 5);
-    tv->add_col("Cycle#", 10);
-    tv->add_col("Addr", 8);
-    tv->add_col("Opcode", 8);
-    tv->add_col("Disassembly", 45);
-    tv->add_col("Context", 32);
-    tv->autoscroll = 1;
-    tv->display_end_top = 0;
-
-    th->arm7.dbg.tvptr = tv;
-    th->arm9.dbg.tvptr = tv;
-}
 
 static void setup_dbglog(debugger_interface *dbgr, core *th)
 {
@@ -1638,7 +1619,6 @@ void core::setup_debugger_interface(debugger_interface &intf) {
     dbgr->smallest_step = 1;
     dbgr->views.reserve(30);
 
-    //setup_cpu_trace(dbgr, th);
 
     setup_dbglog(dbgr, this);
     setup_image_view_debug_cam(this, dbgr);

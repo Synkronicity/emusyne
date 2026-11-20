@@ -330,8 +330,6 @@ struct core {
     } trace{};
 
     DBG_START
-        DBG_TRACE_VIEW
-
         DBG_LOG_VIEW_SIMPLE
         u32 irq_id{};
     DBG_END

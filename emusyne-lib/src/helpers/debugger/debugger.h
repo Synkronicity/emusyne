@@ -31,7 +31,6 @@ enum debugger_view_kinds {
     dview_image,
     dview_waveforms,
     dview_waveform2,
-    dview_trace,
     dview_console,
     dview_dbglog,
     dview_source_listing,
@@ -586,47 +585,6 @@ namespace debug::waveform2 {
 
 }
 
-#define MAX_TRACE_COLS 20
-
-struct trace_line {
-    std::array<jsm_string, MAX_TRACE_COLS> cols = make_jsm_string_array<MAX_TRACE_COLS>(80);
-
-    i32 source_id=-1;
-    u32 empty=1;
-
-    void clear(u32 num_cols);
-};
-
-struct trace_view_col {
-    char name[50]{};
-    i32 default_size=-1;
-};
-
-struct trace_view {
-    trace_view();
-    void add_col(const char *name, i32 default_size);
-    void clear();
-    void printf(u32 col, const char *format, ...);
-    void startline(i32 source);
-    void endline();
-    trace_line *get_line(int row);
-
-    std::vector<trace_line> lines{};
-    std::vector<trace_view_col> columns{};
-    trace_line *lptr{};
-    u32 current_output_line{};
-    i32 max_trace_lines=100;
-    i32 num_trace_lines{};
-    u32 waiting_for_startline{};
-    u32 waiting_for_endline=1;
-    u32 first_line=1;
-
-    // User-set options...
-    char name[150]{};
-    u32 autoscroll{};
-    u32 display_end_top{};
-};
-
 struct waveform_view {
     char name[50]{};
     std::vector<debug_waveform> waveforms{};
@@ -821,7 +779,6 @@ struct debugger_view {
         image_view image;
         waveform_view waveform;
         debug::waveform2::view waveform2;
-        trace_view trace;
         console_view console;
         dbglog_view dbglog;
         memory_view memory;

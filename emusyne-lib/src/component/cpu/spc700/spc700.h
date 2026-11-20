@@ -127,7 +127,6 @@ public:
 
     DBG_START
         DBG_EVENT_VIEW
-        DBG_TRACE_VIEW
     DBG_END
 
 };

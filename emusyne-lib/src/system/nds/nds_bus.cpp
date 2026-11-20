@@ -2058,12 +2058,12 @@ core::core() :
     jsm_debug_read_trace dt7;
     dt7.read_trace_arm = &read_trace_cpu7;
     dt7.ptr = this;
-    arm7.setup_tracing(&dt7, &clock.master_cycle_count7, 1);
+    arm7.setup_tracing(&dt7, &clock.master_cycle_count7);
 
     jsm_debug_read_trace dt9;
     dt9.read_trace_arm = &read_trace_cpu9;
     dt9.ptr = this;
-    arm9.setup_tracing(&dt9, &clock.master_cycle_count9, 2);
+    arm9.setup_tracing(&dt9, &clock.master_cycle_count9);
 
     jsm.described_inputs = false;
     jsm.cycles_left = 0;

@@ -11,7 +11,6 @@ core::core(scheduler_t *scheduler_in, u64 master_clock_freq, u32 divider)
     clock_div(static_cast<double>(divider)), clocks_per_second(master_clock_freq)
     {
     clock = &local_clock;
-    DBG_TRACE_VIEW_INIT;
 }
 
 void core::setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_ptr, i32 source_id)

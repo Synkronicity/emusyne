@@ -10,14 +10,13 @@
 
 #define PC R[15]
 
-TVOID setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer, i32 source_id)
+TVOID setup_tracing(jsm_debug_read_trace *strct, u64 *trace_cycle_pointer)
 {
     trace.strct.read_trace_m68k = strct->read_trace_m68k;
     trace.strct.ptr = strct->ptr;
     trace.strct.read_trace = strct->read_trace;
     trace.ok = true;
     trace.cycles = trace_cycle_pointer;
-    trace.source_id = source_id;
 }
 
 TVOID print_context(ARMctxt *ct, jsm_string *out, bool taken) const {
@@ -495,8 +494,7 @@ TVOID arm_trace_format(u32 opcode, u32 addr, bool T, bool taken) {
     if (dbg.dvptr) {
         do_dbglog = dbg.dvptr->ids_enabled[dbg.dv_id];
     }
-    u32 do_tracething = (dbg.tvptr && ::dbg.do_debug && ::dbg.traces.arm946es.instruction);
-    if (do_dbglog || do_tracething) {
+    if (do_dbglog) {
         ARMctxt ct;
         ct.regs = 0;
         if constexpr (cpukind <= AT_ARM7TDMI) {
@@ -520,28 +518,9 @@ TVOID arm_trace_format(u32 opcode, u32 addr, bool T, bool taken) {
         else tc = *trace.cycles;
         tc += *waitstates;
 
-        if (do_dbglog) {
-            dbglog_view *dv = dbg.dvptr;
-            dv->add_printf(dbg.dv_id, tc, DBGLS_TRACE, "(%08x) %08x  %s", opcode, addr, trace.str.ptr);
-            dv->extra_printf("%s", trace.str2.ptr);
-        }
-
-        if (do_tracething) {
-            trace_view *tv = dbg.tvptr;
-            tv->startline(trace.source_id);
-            if (T) {
-                tv->printf(0, "THUMB9");
-                tv->printf(3, "%04x", opcode);
-            } else {
-                tv->printf(0, "ARM9");
-                tv->printf(3, "%08x", opcode);
-            }
-            tv->printf(1, "%lld", tc);
-            tv->printf(2, "%08x", addr);
-            tv->printf(4, "%s", trace.str.ptr);
-            tv->printf(5, "%s", trace.str2.ptr);
-            tv->endline();
-        }
+        dbglog_view *dv = dbg.dvptr;
+        dv->add_printf(dbg.dv_id, tc, DBGLS_TRACE, "(%08x) %08x  %s", opcode, addr, trace.str.ptr);
+        dv->extra_printf("%s", trace.str2.ptr);
     }
 }
 

@@ -975,23 +975,6 @@ static disassembly_vars get_disassembly_vars_ARM7TDMI(void *gbaptr, disassembly_
     return dvar;
 }
 
-static void setup_cpu_trace(debugger_interface *dbgr, core *th)
-{
-    cvec_ptr p = dbgr->make_view(dview_trace);
-    debugger_view *dview = &p.get();
-    trace_view *tv = &dview->trace;
-    snprintf(tv->name, sizeof(tv->name), "ARM7TDMI Trace");
-    tv->add_col("Arch", 5);
-    tv->add_col("Cycle#", 10);
-    tv->add_col("Addr", 8);
-    tv->add_col("Opcode", 8);
-    tv->add_col("Disassembly", 45);
-    tv->add_col("Context", 32);
-    tv->autoscroll = 1;
-    tv->display_end_top = 0;
-
-    th->cpu.dbg.tvptr = tv;
-}
 
 static void setup_ARM7TDMI_disassembly(debugger_interface *dbgr, core* th)
 {
@@ -1414,7 +1397,6 @@ void core::setup_debugger_interface(debugger_interface &dbgr)
     //setup_ARM7TDMI_disassembly(dbgr, th);
     setup_waveforms_view(this, &dbgr);
     setup_events_view(*this, &dbgr);
-    //setup_cpu_trace(dbgr, th);
     setup_image_view_palettes(this, &dbgr);
     setup_image_view_bg(this, &dbgr, 0);
     setup_image_view_bg(this, &dbgr, 1);
