@@ -417,6 +417,7 @@ struct GE {
 
     BUFFERS buffers[2]{};
     DEBUG_CAM debug_cam{};
+    void set_debug_cam(bool on);
     RENDER_INSPECT inspect{};
     scheduler_t *scheduler;
     bool enable{};
@@ -589,15 +590,18 @@ public:
 
     void terminate_poly_strip();
 
-    void transform_vertex_on_ingestion(VTX_list_node *node, i32 *clipmatrix);
+    template<bool cam> void transform_vertex_on_ingestion(VTX_list_node *node, i32 *clipmatrix);
     void clip_verts_on_plane(u32 comp, u32 attribs, VTX_list *vertices);
     void clip_verts(POLY *out);
-    void calculate_clip_matrix();
+    template<bool cam> void calculate_clip_matrix();
+    void update_clip_matrix();
     u32 commit_vertex(VTX_list_node *v, i32 xx, i32 yy, i32 zz, i32 ww, i32 *uv, u32 cr, u32 cg, u32 cb, BUFFERS *b);
     void finalize_verts_and_get_first_addr(POLY *poly, BUFFERS *b);
     void evaluate_edges(POLY *poly, u32 expected_winding_order, BUFFERS *b);
     void ingest_poly(u32 in_winding_order, BUFFERS *b, VTX_list *vtx_list);
-    void ingest_vertex();
+    template<bool cam> void ingest_vertex_as();
+    void (GE::*vertex_handler)(){&GE::ingest_vertex_as<false>};
+    void ingest_vertex() { (this->*vertex_handler)(); }
 };
 
 }

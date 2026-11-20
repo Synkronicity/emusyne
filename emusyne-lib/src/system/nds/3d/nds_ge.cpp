@@ -327,13 +327,14 @@ void GE::cmd_MTX_MODE()
     printfcd("\nMTX_MODE(%d);", io.MTX_MODE);
 }
 
+template<bool cam>
 void GE::calculate_clip_matrix()
 {
     clip_mtx_dirty = false;
     // Clip matrix = projection * position
     memcpy(M_CLIP, M_PROJECTION, M_SZ);
     matrix_multiply_4x4(M_CLIP, M_VIEW);
-    if (debug_cam.enabled) {
+    if constexpr (cam) {
         memcpy(M_CLIP_DEBUG, M_PROJECTION, M_SZ);
         matrix_multiply_4x4(M_CLIP_DEBUG, debug_cam.mtx);
         matrix_multiply_4x4(M_CLIP_DEBUG, M_VIEW);
@@ -726,9 +727,17 @@ static inline u32 C5to18(u32 c) {
     return c ? ((c << 12) + 0xFFF) : 0;
 }
 
+void GE::update_clip_matrix()
+{
+    if (!clip_mtx_dirty) return;
+    if (debug_cam.enabled) calculate_clip_matrix<true>();
+    else calculate_clip_matrix<false>();
+}
+
+template<bool cam>
 void GE::transform_vertex_on_ingestion(VTX_list_node *node, i32 *clipmatrix)
 {
-    if (clip_mtx_dirty) calculate_clip_matrix();
+    if (clip_mtx_dirty) calculate_clip_matrix<cam>();
     node->data.color[0] = C5to18(params.vtx.color[0]);
     node->data.color[1] = C5to18(params.vtx.color[1]);
     node->data.color[2] = C5to18(params.vtx.color[2]);
@@ -1160,7 +1169,8 @@ void GE::ingest_poly(u32 in_winding_order, BUFFERS *b, VTX_list *vtx_list) {
     printfcd("\nOUTPUT POLY HAS %d SIDES", out->vertex_list.len);
 }
 
-void GE::ingest_vertex() {
+template<bool cam>
+void GE::ingest_vertex_as() {
     if (re->io.DISP3DCNT.poly_vtx_ram_overflow) {
         //printf("\nVTX OVERFLOW...");
         return;
@@ -1168,10 +1178,10 @@ void GE::ingest_vertex() {
 
     // Add to vertex cache
     VTX_list_node *o = vertex_list_add_to_end(&VTX_LIST, 0);
-    transform_vertex_on_ingestion(o, M_CLIP);
-    if (debug_cam.enabled) {
+    transform_vertex_on_ingestion<cam>(o, M_CLIP);
+    if constexpr (cam) {
         VTX_list_node *o2 = vertex_list_add_to_end(&DEBUG_VTX_LIST, 0);
-        transform_vertex_on_ingestion(o2, M_CLIP_DEBUG);
+        transform_vertex_on_ingestion<cam>(o2, M_CLIP_DEBUG);
     }
 
     switch(params.vtx_strip.mode) {
@@ -1180,10 +1190,10 @@ void GE::ingest_vertex() {
                 printfcd("\nDO POLY SEPARATE TRI");
                 winding_order = 0;
                 ingest_poly(CCW, &buffers[ge_has_buffer], &VTX_LIST);
-                if (debug_cam.enabled) ingest_poly(CCW, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
+                if constexpr (cam) ingest_poly(CCW, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
                 // clear the cache
                 VTX_LIST.init();
-                if (debug_cam.enabled) DEBUG_VTX_LIST.init();
+                if constexpr (cam) DEBUG_VTX_LIST.init();
             }
             break;
         case SEPERATE_QUADS:
@@ -1191,34 +1201,43 @@ void GE::ingest_vertex() {
                 printfcd("\nDO POLY SEPARATE QUAD");
                 winding_order = 0;
                 ingest_poly(CCW, &buffers[ge_has_buffer], &VTX_LIST);
-                if (debug_cam.enabled) ingest_poly(CCW, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
+                if constexpr (cam) ingest_poly(CCW, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
                 VTX_LIST.init();
-                if (debug_cam.enabled) DEBUG_VTX_LIST.init();
+                if constexpr (cam) DEBUG_VTX_LIST.init();
             }
             break;
         case TRIANGLE_STRIP:
             if (VTX_LIST.len >= 3) {
                 ingest_poly(winding_order, &buffers[ge_has_buffer], &VTX_LIST);
-                if (debug_cam.enabled) ingest_poly(winding_order, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
+                if constexpr (cam) ingest_poly(winding_order, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
                 winding_order ^= 1;
                 vertex_list_delete_first(&VTX_LIST);
-                if (debug_cam.enabled) vertex_list_delete_first(&DEBUG_VTX_LIST);
+                if constexpr (cam) vertex_list_delete_first(&DEBUG_VTX_LIST);
             }
             break;
         case QUAD_STRIP:
             if (VTX_LIST.len >= 4) {
                 winding_order = 0;
                 ingest_poly(winding_order, &buffers[ge_has_buffer], &VTX_LIST);
-                if (debug_cam.enabled) ingest_poly(winding_order, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
+                if constexpr (cam) ingest_poly(winding_order, &debug_cam.buffers[ge_has_buffer], &DEBUG_VTX_LIST);
                 vertex_list_delete_first(&VTX_LIST);
                 vertex_list_delete_first(&VTX_LIST);
-                if (debug_cam.enabled) {
+                if constexpr (cam) {
                     vertex_list_delete_first(&DEBUG_VTX_LIST);
                     vertex_list_delete_first(&DEBUG_VTX_LIST);
                 }
             }
             break;
     }
+}
+
+template void GE::ingest_vertex_as<false>();
+template void GE::ingest_vertex_as<true>();
+
+void GE::set_debug_cam(bool on)
+{
+    debug_cam.enabled = on;
+    vertex_handler = on ? &GE::ingest_vertex_as<true> : &GE::ingest_vertex_as<false>;
 }
 
 void GE::cmd_VTX_16()
@@ -1293,7 +1312,7 @@ void GE::cmd_POS_TEST()
     params.vtx.y = DATA[0] >> 16;
     params.vtx.z = DATA[1] & 0xFFFF;
 
-    if (clip_mtx_dirty) calculate_clip_matrix();
+    update_clip_matrix();
     i64 vertex[4] = {(i64)params.vtx.x, params.vtx.y, params.vtx.z, 1<<12};
 
     results.pos_test[0] = ((vertex[0]*M_CLIP[0] + vertex[1]*M_CLIP[4] + vertex[2]*M_CLIP[8] + vertex[3]*M_CLIP[12]) >> 12);
@@ -1434,7 +1453,7 @@ void GE::cmd_BOX_TEST()
     box[7].data.xyzw[1] = y1;
     box[7].data.xyzw[2] = z1;
 
-    if (clip_mtx_dirty) calculate_clip_matrix();
+    update_clip_matrix();
     for (int i = 0; i < 8; i++) {
         i32 x = box[i].data.xyzw[0];
         i32 y = box[i].data.xyzw[1];
@@ -1517,7 +1536,7 @@ void GE::cmd_POLYGON_ATTR()
 void GE::terminate_poly_strip()
 {
     VTX_LIST.init();
-    if (debug_cam.enabled) DEBUG_VTX_LIST.init();
+    DEBUG_VTX_LIST.init();
     winding_order = 0;
 }
 
@@ -2024,7 +2043,7 @@ u32 GE::read_results(u32 addr, u8 sz)
             printf("\nCLIPMATRIX READ!");
             a = 0;
         }
-        if (clip_mtx_dirty) calculate_clip_matrix();
+        update_clip_matrix();
         return M_CLIP[(addr & 0x3F) >> 2];
     }
     printf("\nUNHANDLED READ FROM RESULTS AT %08x", addr);
