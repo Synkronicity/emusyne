@@ -137,17 +137,16 @@ void events_view::render(u32 *buf, u32 out_width, u32 out_height)
     for (auto &ev : events) {
         if (!ev.display_enabled) continue;
         const u32 pixel = 0xFF000000 | ((ev.color & 0xFF) << 16) | (ev.color & 0xFF00) | ((ev.color >> 16) & 0xFF);
-        for (auto &upd : ev.updates[ev.updates_index ^ 1]) {
-            if (upd.scan_y >= display[0].height) {
-                upd.scan_y = display[0].height - 1;
-            }
+        for (const auto &upd : ev.updates[ev.updates_index ^ 1]) {
+            u32 scan_y = upd.scan_y;
+            if (scan_y >= display[0].height) scan_y = display[0].height - 1;
             switch(timing) {
                 case ev_timing_scanxy:
-                    draw_box_3x3(buf, upd.scan_x, upd.scan_y, out_width, out_height, pixel);
+                    draw_box_3x3(buf, upd.scan_x, scan_y, out_width, out_height, pixel);
                     break;
                 case ev_timing_master_clock: {
                     i64 mc_per_line = master_clocks.per_line;
-                    i64 mc_cur = master_clocks.lines[master_clocks.front_buffer][upd.scan_y];
+                    i64 mc_cur = master_clocks.lines[master_clocks.front_buffer][scan_y];
                     i64 clk = static_cast<i64>(upd.mclks) - mc_cur;
                     u32 sx;
                     float perc = static_cast<float>(clk) / static_cast<float>(mc_per_line);
@@ -161,7 +160,7 @@ void events_view::render(u32 *buf, u32 out_width, u32 out_height)
                     else {
                         sx = static_cast<u32>(perc * static_cast<float>(display[0].width));
                     }
-                    draw_box_3x3(buf, sx, upd.scan_y, out_width, out_height, pixel);
+                    draw_box_3x3(buf, sx, scan_y, out_width, out_height, pixel);
                     break; }
                 default:
                     NOGOHERE;
