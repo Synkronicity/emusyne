@@ -593,6 +593,7 @@ void PPU::set_scanline(i32 to) {
     }
 }
 
+template<bool do_debug>
 void PPU::new_scanline() {
     display->scan_x = 0;
     display->scan_y++;
@@ -613,7 +614,7 @@ void PPU::new_scanline() {
         rw.io.x_scroll += ((io.t >> 10) & 1) * 256;
         rw.io.y_scroll += ((io.t >> 11) & 1) * 240;
     }
-    debugger_report_line(nes->dbg.interface, nes->clock.ppu_y);
+    if constexpr (do_debug) debugger_report_line(nes->dbg.interface, nes->clock.ppu_y);
 
 
     /*if (nes->clock.ppu_y == nes->clock.timing.vblank_start) {
@@ -628,6 +629,7 @@ void PPU::new_scanline() {
     line_cycle = 0;
 }
 
+template<bool do_debug>
 u32 PPU::cycle(u32 howmany) {
         for (u32 i = 0; i < howmany; i++) {
             // $2006 V-update delay: hardware applies the new V address 3 PPU cycles
@@ -657,10 +659,13 @@ u32 PPU::cycle(u32 howmany) {
                                   (nes->clock.ppu_y == nes->clock.timing.ppu_pre_render) &&
                                   rendering_enabled &&
                                   (line_cycle == 340);
-            if (line_cycle == 341 || odd_frame_skip) new_scanline();
+            if (line_cycle == 341 || odd_frame_skip) new_scanline<do_debug>();
             nes->clock.ppu_master_clock += nes->clock.timing.ppu_divisor;
         }
         return howmany;
 }
+
+template u32 PPU::cycle<false>(u32 howmany);
+template u32 PPU::cycle<true>(u32 howmany);
 
 } // namespace NES

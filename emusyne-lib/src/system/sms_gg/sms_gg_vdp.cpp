@@ -402,6 +402,7 @@ void VDP::set_scanline_kind(u32 vpos)
         scanline_cycle = &VDP::scanline_invisible;
 }
 
+template<bool do_debug>
 void VDP::new_scanline()
 {
     display->scan_x = 0;
@@ -412,7 +413,7 @@ void VDP::new_scanline()
         new_frame();
     }
 
-    debugger_report_line(bus->dbg.interface, (i32)bus->clock.vpos);
+    if constexpr (do_debug) debugger_report_line(bus->dbg.interface, (i32)bus->clock.vpos);
     if (bus->clock.vpos <= bus->clock.timing.rendered_lines) {
         auto *rw = &bus->dbg_data.rows[bus->clock.vpos];
         rw->io.hscroll = latch.hscroll;
@@ -450,14 +451,18 @@ void VDP::new_scanline()
         bus->clock.ccounter = (bus->clock.ccounter + 1) & 0xFFF;
 }
 
+template<bool do_debug>
 void VDP::cycle()
 {
     (this->*scanline_cycle)();
     bus->clock.vdp_frame_cycle += bus->clock.vdp_divisor;
     bus->clock.hpos++;
     display->scan_x++;
-    if (bus->clock.hpos == 342) new_scanline();
+    if (bus->clock.hpos == 342) new_scanline<do_debug>();
 }
+
+template void VDP::cycle<false>();
+template void VDP::cycle<true>();
 
 void VDP::reset()
 {

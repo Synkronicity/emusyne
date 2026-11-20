@@ -31,7 +31,7 @@ struct VDP {
     u8 VRAM[16384]{};
     u16 CRAM[32]{};
     VDP_modes mode{};
-    void cycle();
+    template<bool do_debug> void cycle();
     void reset();
     u32 read_hcounter();
     u32 read_data();
@@ -43,7 +43,7 @@ struct VDP {
 
 private:
     template<bool do_debug> void register_write(u32 addr, u32 val);
-    void new_scanline();
+    template<bool do_debug> void new_scanline();
     void new_frame();
     void update_irqs();
     void sprite_setup();

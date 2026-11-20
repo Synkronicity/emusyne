@@ -438,7 +438,7 @@ void SMSGG::core::run_cycles(u32 howmany) {
             clock.cpu_master_clock -= clock.cpu_divisor;
         }
         if (clock.vdp_master_clock > clock.vdp_divisor) {
-            vdp.cycle();
+            vdp.cycle<do_debug>();
             clock.vdp_master_clock -= clock.vdp_divisor;
         }
         if (clock.apu_master_clock > clock.apu_divisor) {

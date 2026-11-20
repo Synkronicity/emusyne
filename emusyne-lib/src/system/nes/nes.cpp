@@ -319,7 +319,7 @@ void core::run_scanline()
             ppu_left -= ppu_step;
             done++;
         }
-        ppu.cycle(done);
+        ppu.cycle<do_debug>(done);
         cycles_left -= cpu_step;
         if constexpr (do_debug) {
             if (::dbg.do_break) break;
@@ -357,7 +357,7 @@ void core::run_master(u32 howmany)
             ppu_left -= ppu_step;
             done++;
         }
-        ppu.cycle(done);
+        ppu.cycle<do_debug>(done);
         cycles_left -= cpu_step;
         if (::dbg.do_break) break;
     }

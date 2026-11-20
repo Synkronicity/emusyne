@@ -42,13 +42,13 @@ private:
     void perform_bg_fetches();
     void new_frame();
     void set_scanline(i32 to);
-    void new_scanline();
+    template<bool do_debug> void new_scanline();
 
 public:
     explicit PPU(core *nes);
     void reset();
     template<bool do_debug> void write_regs(u32 addr, u32 val);
-    u32 cycle(u32 howmany);
+    template<bool do_debug> u32 cycle(u32 howmany);
     u32 read_regs(u32 addr, u32 val, u32 has_effect);
 
     core* nes;
