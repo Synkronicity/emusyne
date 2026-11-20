@@ -1,5 +1,6 @@
 #pragma once
 #include "component/audio/ac97/ich.h"
+#include "xbox_boot_diag.h"
 #include <array>
 
 namespace XBOX::ACI {
@@ -9,8 +10,11 @@ struct core {
     enum stream_id : u8 { pcm_in, pcm_out, mic_in, spdif_out };
     std::array<AC97::ICH::stream, 4> streams;
     struct output_state {
-        u64 ticks{}, fraction{}, words{}, nonzero_words{};
+        u64 ticks{}, fraction{};
+#if XBOX_BOOT_DIAG
+        u64 words{}, nonzero_words{};
         u32 peak{};
+#endif
         i16 left{}; bool have_left{};
     };
     std::array<output_state, 4> outputs;

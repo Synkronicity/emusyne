@@ -333,10 +333,14 @@ void dump(const XBOX::core &b) {
     }
     for (u8 n : {static_cast<u8>(XBOX::ACI::core::pcm_out), static_cast<u8>(XBOX::ACI::core::spdif_out)}) {
         const auto &stream = b.aci.streams[n];
-        std::printf("ACI %s: control=%02x status=%04x CIV=%u LVI=%u remaining=%u DMA-words=%llu output-words=%llu nonzero=%llu peak=%u\n",
+        std::printf("ACI %s: control=%02x status=%04x CIV=%u LVI=%u remaining=%u DMA-words=%llu",
             n == XBOX::ACI::core::pcm_out ? "PCM" : "SPDIF", stream.control, stream.status, stream.current, stream.last, stream.remaining,
-            static_cast<unsigned long long>(stream.transferred_words), static_cast<unsigned long long>(b.aci.outputs[n].words),
+            static_cast<unsigned long long>(stream.transferred_words));
+#if XBOX_BOOT_DIAG
+        std::printf(" output-words=%llu nonzero=%llu peak=%u", static_cast<unsigned long long>(b.aci.outputs[n].words),
             static_cast<unsigned long long>(b.aci.outputs[n].nonzero_words), b.aci.outputs[n].peak);
+#endif
+        std::puts("");
         const u32 descriptor = b.ram_backing_address(stream.descriptor_base + static_cast<u32>(stream.current) * 8);
         if (descriptor <= XBOX::core::ram_size - 8) {
             u32 address{}, flags{};

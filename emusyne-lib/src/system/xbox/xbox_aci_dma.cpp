@@ -24,10 +24,12 @@ void output_words(void *opaque, const i16 *samples, u32 count) {
     auto &t = *static_cast<transfer *>(opaque); auto &b = t.board;
     auto &out = b.aci.outputs[t.stream];
     for (u32 n = 0; n < count; ++n) {
+#if XBOX_BOOT_DIAG
         ++out.words;
         if (samples[n]) ++out.nonzero_words;
         const i32 signed_sample = samples[n];
         out.peak = std::max(out.peak, static_cast<u32>(signed_sample < 0 ? -signed_sample : signed_sample));
+#endif
         if (!out.have_left) { out.left = samples[n]; out.have_left = true; }
         else {
             if (t.stream == ACI::core::pcm_out && b.audio_ring && !b.aci_apu_fed && !b.dsps_off)
