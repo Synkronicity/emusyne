@@ -1,5 +1,5 @@
-#include "dsp.h"
-#include "dsp_jit.h"
+#include "dsp56300.h"
+#include "jit.h"
 #include "helpers/report_unmodelled.h"
 #include <atomic>
 #include <algorithm>

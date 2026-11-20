@@ -70,7 +70,7 @@ set(EMUSYNE_CORE_SOURCES_snes system/snes/ component/controller/snes/ component/
     component/cpu/wdc65816/)
 set(EMUSYNE_CORE_SOURCES_tg16 system/tg16/ component/audio/huc6280_psg/ component/controller/tg16
     component/cpu/huc6280/ component/gpu/huc6202/ component/gpu/huc6260/ component/gpu/huc6270/)
-set(EMUSYNE_CORE_SOURCES_xbox system/xbox/ component/audio/ac97/ component/cpu/x86/
+set(EMUSYNE_CORE_SOURCES_xbox system/xbox/ component/audio/ac97/ component/cpu/dsp56300/ component/cpu/x86/
     component/gpu/nvxx/ component/misc/ata/ component/scsi/ component/usb/)
 set(EMUSYNE_CORE_SOURCES_zxspectrum system/zxspectrum/ component/cpu/z80/)
 

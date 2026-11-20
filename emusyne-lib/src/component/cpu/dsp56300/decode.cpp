@@ -1,4 +1,4 @@
-#include "dsp.h"
+#include "dsp56300.h"
 
 // A word the architecture does not define takes the illegal-instruction exception.
 namespace XBOX::APU::DSP {

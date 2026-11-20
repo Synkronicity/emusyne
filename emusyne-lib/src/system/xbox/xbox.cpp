@@ -1,5 +1,5 @@
 #include "xbox.h"
-#include "apu/dsp_jit.h"
+#include "component/cpu/dsp56300/jit.h"
 #include "component/timing/dynamic_switch.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/machine_nvram.h"

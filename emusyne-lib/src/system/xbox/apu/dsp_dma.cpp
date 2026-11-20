@@ -1,4 +1,4 @@
-#include "dsp.h"
+#include "component/cpu/dsp56300/dsp56300.h"
 #include "helpers/report_unmodelled.h"
 #include <algorithm>
 #include <bitset>

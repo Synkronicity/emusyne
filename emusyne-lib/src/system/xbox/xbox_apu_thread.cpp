@@ -1,6 +1,6 @@
 #include "xbox.h"
 #include "helpers/ram_write_log.h"
-#include "apu/dsp_jit.h"
+#include "component/cpu/dsp56300/jit.h"
 #include "component/cpu/x86/host_mmu/ram_watch.h"
 #include "helpers/work_pool.h"
 #include <algorithm>

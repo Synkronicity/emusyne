@@ -1,4 +1,4 @@
-#include "dsp.h"
+#include "dsp56300.h"
 #include <cstdio>
 
 namespace XBOX::APU::DSP {

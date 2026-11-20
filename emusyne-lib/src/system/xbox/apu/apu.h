@@ -1,6 +1,6 @@
 #pragma once
 #include "helpers/int.h"
-#include "dsp.h"
+#include "component/cpu/dsp56300/dsp56300.h"
 #include "front_end.h"
 #include <array>
 

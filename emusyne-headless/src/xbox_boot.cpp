@@ -2,7 +2,7 @@
 #include "system/xbox/xbox_catalog.h"
 #include "net/router.h"
 #include "system/xbox/apu/voice_pcm.h"
-#include "system/xbox/apu/dsp_jit.h"
+#include "component/cpu/dsp56300/jit.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #include "component/cpu/x86/host_mmu/ram_watch.h"
 #include "system/pc/pc_bus.h"

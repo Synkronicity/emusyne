@@ -1,4 +1,4 @@
-#include "dsp_jit.h"
+#include "jit.h"
 #include "helpers/mir_code_allocator.h"
 #include "mir.h"
 #include "mir-gen.h"

@@ -1,5 +1,5 @@
 #include "xbox.h"
-#include "apu/dsp_jit.h"
+#include "component/cpu/dsp56300/jit.h"
 #include "helpers/render_census.h"
 #include <algorithm>
 #include <chrono>

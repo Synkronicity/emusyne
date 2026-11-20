@@ -10,7 +10,7 @@
 #include "component/cpu/x86/native/common/recovery_exception.h"
 #include "system/pc/pc_bus.h"
 #include "system/xbox/xbox.h"
-#include "system/xbox/apu/dsp_jit.h"
+#include "component/cpu/dsp56300/jit.h"
 #include "whp_runtime.h"
 #include "whp_code_memory.h"
 #include "x86_resident.h"
