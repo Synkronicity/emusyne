@@ -162,7 +162,7 @@ void core::draw_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2) {
                     u_mul = uz * iz;
                     v_mul = vz * iz;
                     f32 tex[4];
-                    sample_texture_f(u_mul * tex_w, v_mul * tex_h, tex);
+                    sample_texture_f<do_debug>(u_mul * tex_w, v_mul * tex_h, tex);
                     f32 t_a = tex[0], tr = tex[1], tg = tex[2], tb = tex[3];
                     if (tex_fmt == 4) { // Bump map (sec. 3.4.7.3.1): texel = normal angles S/R; offset colour = light K1K2K3Q.
                         constexpr f32 HALF_PI = 1.57079632679f, TWO_PI = 6.28318530718f;
@@ -204,9 +204,9 @@ void core::draw_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2) {
                 }
                 if (alpha_test && ma < alpha_ref) continue;
                 if (blend_on)
-                    blend_pixel(px, py, mr, mg, mb, ma);
+                    blend_pixel<do_debug>(px, py, mr, mg, mb, ma);
                 else
-                    fb_write_pixel(px, py, ma, mr, mg, mb);
+                    fb_write_pixel<do_debug>(px, py, ma, mr, mg, mb);
                 if constexpr (do_debug) if (render_dbg.cur_pixel) render_dbg.cur_pixel[py * 640 + px] = render_dbg.cur_idx;
                 if (depth_write) dz = z_mul;
             }
@@ -404,12 +404,15 @@ static inline u32 fb_bpp(u32 pm) { static const u8 t[8] = {2, 2, 2, 2, 3, 4, 4, 
 // Write one framebuffer pixel in the live FB_W_CTRL.fb_packmode. 16-bit modes are R-high/B-low (like
 // copy_fb/setpix_rgb565, matches HW + texture decode); 24/32-bit are B-low-byte/G/R/(K|A)-high. VRAM is
 // addressed through fb_map (32-bit interleave for scanout, linear for an RTT target). fb_dither only applies to 565 (mode 1).
+template<bool do_debug>
 void core::fb_write_pixel(i32 x, i32 y, f32 a, f32 r, f32 g, f32 b) {
     if (x < 0 || x >= 640 || y < 0 || y >= 480) return;
-    if (sw_inspect_out) {
-        auto q = [](f32 v) { i32 i = static_cast<i32>(v * 255.0f + 0.5f); return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i); };
-        sw_inspect_out[y * 640 + x] = 0xFF000000u | (q(b) << 16) | (q(g) << 8) | q(r);
-        return;
+    if constexpr (do_debug) {
+        if (sw_inspect_out) {
+            auto q = [](f32 v) { i32 i = static_cast<i32>(v * 255.0f + 0.5f); return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i); };
+            sw_inspect_out[y * 640 + x] = 0xFF000000u | (q(b) << 16) | (q(g) << 8) | q(r);
+            return;
+        }
     }
     const u32 pm = FB_W_CTRL.fb_packmode & 7;
     const u32 base = FB_W_SOF1.u + static_cast<u32>(y) * (FB_W_LINESTRIDE.u * 8) + static_cast<u32>(x) * fb_bpp(pm);
@@ -439,11 +442,14 @@ void core::fb_write_pixel(i32 x, i32 y, f32 a, f32 r, f32 g, f32 b) {
     }
 }
 
+template<bool do_debug>
 void core::fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b) {
-    if (sw_inspect_out) {
-        u32 p = (x >= 0 && x < 640 && y >= 0 && y < 480) ? sw_inspect_out[y * 640 + x] : 0;
-        a = 1.0f; r = (p & 0xFF) / 255.f; g = ((p >> 8) & 0xFF) / 255.f; b = ((p >> 16) & 0xFF) / 255.f;
-        return;
+    if constexpr (do_debug) {
+        if (sw_inspect_out) {
+            u32 p = (x >= 0 && x < 640 && y >= 0 && y < 480) ? sw_inspect_out[y * 640 + x] : 0;
+            a = 1.0f; r = (p & 0xFF) / 255.f; g = ((p >> 8) & 0xFF) / 255.f; b = ((p >> 16) & 0xFF) / 255.f;
+            return;
+        }
     }
     const u32 pm = FB_W_CTRL.fb_packmode & 7;
     const u32 base = FB_W_SOF1.u + static_cast<u32>(y) * (FB_W_LINESTRIDE.u * 8) + static_cast<u32>(x) * fb_bpp(pm);
@@ -470,18 +476,19 @@ void core::fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b) {
 }
 
 // DST:= SRC*BlendFunc + DST*BlendFunc, all 0..1
+template<bool do_debug>
 void core::blend_pixel(i32 x, i32 y, f32 sr, f32 sg, f32 sb, f32 sa) {
     if ((x < x_min) || (x > x_max) || (y < y_min) || (y > y_max)) return;
     if (modvol_t_active && (modvol_t_buf[y * 640 + x] & 1)) {
         sr *= modvol_t_scale; sg *= modvol_t_scale; sb *= modvol_t_scale;
     }
     f32 da, dr, dg, db;
-    fb_read_pixel(x, y, da, dr, dg, db);
+    fb_read_pixel<do_debug>(x, y, da, dr, dg, db);
 
     f32 r = sr * blend_coef(blend_src, sa, da, dr) + dr * blend_coef(blend_dst, sa, da, sr);
     f32 g = sg * blend_coef(blend_src, sa, da, dg) + dg * blend_coef(blend_dst, sa, da, sg);
     f32 b = sb * blend_coef(blend_src, sa, da, db) + db * blend_coef(blend_dst, sa, da, sb);
-    fb_write_pixel(x, y, sa, r, g, b);
+    fb_write_pixel<do_debug>(x, y, sa, r, g, b);
 }
 
 void core::rasterize_modvol(VERTEX *v0, VERTEX *v1, VERTEX *v2, bool or_mode) {
@@ -541,6 +548,7 @@ void core::compute_modvol_area(std::span<POLY> mvlist, std::vector<MODVOL_GROUP>
     }
 }
 
+template<bool do_debug>
 void core::apply_modvols_sw(std::span<POLY> mvlist, std::vector<MODVOL_GROUP> &groups) {
     if (mvlist.empty()) return;
     compute_modvol_area(mvlist, groups);
@@ -549,8 +557,8 @@ void core::apply_modvols_sw(std::span<POLY> mvlist, std::vector<MODVOL_GROUP> &g
         for (i32 x = static_cast<i32>(x_min); x <= static_cast<i32>(x_max); x++) {
             if (!(modvol_buf[y * 640 + x] & 1)) continue;
             f32 a, r, g, b;
-            fb_read_pixel(x, y, a, r, g, b);
-            fb_write_pixel(x, y, a, r * scale, g * scale, b * scale);
+            fb_read_pixel<do_debug>(x, y, a, r, g, b);
+            fb_write_pixel<do_debug>(x, y, a, r * scale, g * scale, b * scale);
         }
     }
 }
@@ -581,6 +589,7 @@ static inline i32 tex_wrap(i32 t, u32 dim, bool clamp, bool flip) {
     return static_cast<i32>(static_cast<u32>(t) & m); // repeat
 }
 
+template<bool do_debug>
 void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
     tx = tex_wrap(tx, tex_w, tex_clamp_u, tex_flip_u);
     ty = tex_wrap(ty, tex_h, tex_clamp_v, tex_flip_v);
@@ -588,13 +597,13 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
         u32 off = twiddle(tx, ty, tex_w, tex_h);
         u32 pidx;
         if (tex_fmt == 6) { // Pal8: 1 byte/texel, pal_select[5:4] = 256-entry bank
-            pidx = (((tex_pal & 0x30) << 4) | static_cast<u32>(tex_R8(tex_base + off))) & 0x3FF;
+            pidx = (((tex_pal & 0x30) << 4) | static_cast<u32>(tex_R8<do_debug>(tex_base + off))) & 0x3FF;
         } else { // Pal4: 1 nibble/texel, pal_select = 16-entry bank
-            u32 byte = static_cast<u32>(tex_R8(tex_base + (off >> 1)));
+            u32 byte = static_cast<u32>(tex_R8<do_debug>(tex_base + (off >> 1)));
             pidx = ((tex_pal << 4) | ((byte >> ((off & 1) * 4)) & 0xF)) & 0x3FF;
         }
-        u32 c = pal_entry(pidx);
-        switch (pal_ctrl_reg() & 3) { // CLUT entry format
+        u32 c = pal_entry<do_debug>(pidx);
+        switch (pal_ctrl_reg<do_debug>() & 3) { // CLUT entry format
             case 0:  out_argb[0] = (c & 0x8000) ? 1.f : 0.f; out_argb[1] = ((c >> 10) & 0x1F) / 31.f; out_argb[2] = ((c >> 5) & 0x1F) / 31.f; out_argb[3] = (c & 0x1F) / 31.f; break; // 1555
             case 1:  out_argb[0] = 1.f; out_argb[1] = ((c >> 11) & 0x1F) / 31.f; out_argb[2] = ((c >> 5) & 0x3F) / 63.f; out_argb[3] = (c & 0x1F) / 31.f; break; // 565
             case 2:  out_argb[0] = ((c >> 12) & 0xF) / 15.f; out_argb[1] = ((c >> 8) & 0xF) / 15.f; out_argb[2] = ((c >> 4) & 0xF) / 15.f; out_argb[3] = (c & 0xF) / 15.f; break; // 4444
@@ -605,15 +614,15 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
     if (tex_fmt == 3) { // YUV422: texel pair shares U,V; even=[Y0|U], odd=[Y1|V]. CAN be VQ.
         u32 he, ho;
         if (tex_vq) { // VQ-YUV422: even/odd of the pair share one 2x2 codebook block
-            u32 idx = static_cast<u32>(tex_R8(tex_vq_idx_base + twiddle(static_cast<u32>(tx) >> 1, static_cast<u32>(ty) >> 1, tex_w >> 1, tex_h >> 1)));
+            u32 idx = static_cast<u32>(tex_R8<do_debug>(tex_vq_idx_base + twiddle(static_cast<u32>(tx) >> 1, static_cast<u32>(ty) >> 1, tex_w >> 1, tex_h >> 1)));
             u32 sub = static_cast<u32>(ty) & 1;
-            he = tex_R16(tex_base + idx * 8 + sub * 2);
-            ho = tex_R16(tex_base + idx * 8 + (sub | 2u) * 2);
+            he = tex_R16<do_debug>(tex_base + idx * 8 + sub * 2);
+            ho = tex_R16<do_debug>(tex_base + idx * 8 + (sub | 2u) * 2);
         } else {
             i32 xe = tx & ~1, xo = tx | 1;
             u32 oe = tex_twiddled ? twiddle(xe, ty, tex_w, tex_h) : static_cast<u32>(ty) * tex_row_stride + xe;
             u32 oo = tex_twiddled ? twiddle(xo, ty, tex_w, tex_h) : static_cast<u32>(ty) * tex_row_stride + xo;
-            he = tex_R16(tex_base + oe * 2); ho = tex_R16(tex_base + oo * 2);
+            he = tex_R16<do_debug>(tex_base + oe * 2); ho = tex_R16<do_debug>(tex_base + oo * 2);
         }
         f32 Y = (tx & 1) ? (ho >> 8) : (he >> 8), r, g, b;
         yuv_to_rgb(Y, he & 0xFF, ho & 0xFF, r, g, b);
@@ -624,12 +633,12 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
     if (tex_vq) {
         // 2KB codebook (256 entries, each a twiddled 2x2 block of 16-bit texels) then a twiddled
         // (w/2 x h/2) map of 1-byte codebook indices. sub-texel = 2x2 twiddle of the low bits.
-        u32 idx = static_cast<u32>(tex_R8(tex_vq_idx_base + twiddle(static_cast<u32>(tx) >> 1, static_cast<u32>(ty) >> 1, tex_w >> 1, tex_h >> 1)));
+        u32 idx = static_cast<u32>(tex_R8<do_debug>(tex_vq_idx_base + twiddle(static_cast<u32>(tx) >> 1, static_cast<u32>(ty) >> 1, tex_w >> 1, tex_h >> 1)));
         u32 sub = (static_cast<u32>(ty) & 1) | ((static_cast<u32>(tx) & 1) << 1);
-        d = tex_R16(tex_base + idx * 8 + sub * 2);
+        d = tex_R16<do_debug>(tex_base + idx * 8 + sub * 2);
     } else {
         u32 off = tex_twiddled ? twiddle(tx, ty, tex_w, tex_h) : static_cast<u32>(ty) * tex_row_stride + tx;
-        d = tex_R16(tex_base + off * 2);
+        d = tex_R16<do_debug>(tex_base + off * 2);
     }
     switch (tex_fmt) {
         case 0: // ARGB1555
@@ -653,16 +662,17 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
     }
 }
 
+template<bool do_debug>
 void core::sample_texture_f(f32 fx, f32 fy, f32 *out_argb) {
-    if (!tex_filter) { sample_texture(static_cast<i32>(fx), static_cast<i32>(fy), out_argb); return; }
+    if (!tex_filter) { sample_texture<do_debug>(static_cast<i32>(fx), static_cast<i32>(fy), out_argb); return; }
     fx -= 0.5f; fy -= 0.5f;
     i32 x0 = static_cast<i32>(floorf(fx)), y0 = static_cast<i32>(floorf(fy));
     f32 dx = fx - static_cast<f32>(x0), dy = fy - static_cast<f32>(y0);
     f32 c00[4], c10[4], c01[4], c11[4];
-    sample_texture(x0, y0, c00);
-    sample_texture(x0 + 1, y0, c10);
-    sample_texture(x0, y0 + 1, c01);
-    sample_texture(x0 + 1, y0 + 1, c11);
+    sample_texture<do_debug>(x0, y0, c00);
+    sample_texture<do_debug>(x0 + 1, y0, c10);
+    sample_texture<do_debug>(x0, y0 + 1, c01);
+    sample_texture<do_debug>(x0 + 1, y0 + 1, c11);
     for (i32 i = 0; i < 4; i++)
         out_argb[i] = (c00[i] * (1 - dx) + c10[i] * dx) * (1 - dy)
                     + (c01[i] * (1 - dx) + c11[i] * dx) * dy;
@@ -798,5 +808,5 @@ void core::setup_setpix() {
 
 void core::setpix_packmode(i32 x, i32 y, f32 r, f32 g, f32 b) {
     if ((x < x_min) || (x > x_max) || (y < y_min) || (y > y_max)) return;
-    fb_write_pixel(x, y, 1.0f, r, g, b);
+    fb_write_pixel<false>(x, y, 1.0f, r, g, b);
 }

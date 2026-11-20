@@ -366,16 +366,10 @@ u64 core::read_io(u32 addr, u8 sz, bool *success) {
     if (level4) highest_level = 4;
     if (level6) highest_level = 6;
 
-    if ((highest_level != 0) && (dbg.do_debug)) {
-    }
     u32 lv = IRQ_outputs[highest_level];
 #ifdef DCDBG_HOLLY_IRQ
     printf("\nSET HOLLY IRQ OUT LEVEL TO %d", lv);
 #endif
-    static u32 old_level = 0xF;
-    if (old_level != lv) {
-        old_level = lv;
-    }
     bus->cpu.set_IRL(lv);
 }
 
@@ -774,6 +768,7 @@ void core::set_poly_tex(POLY &p) {
 
 template void core::draw_tri<false>(VERTEX *, VERTEX *, VERTEX *);
 template void core::draw_tri<true>(VERTEX *, VERTEX *, VERTEX *);
+template void core::sample_texture<false>(i32 tx, i32 ty, f32 *out_argb);
 template void core::start_render<false>();
 template void core::start_render<true>();
 

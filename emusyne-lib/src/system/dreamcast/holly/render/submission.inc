@@ -134,7 +134,7 @@ void core::start_render() {
             const f32 br = r / 255.0f, bgc = g / 255.0f, bb = b / 255.0f;
             for (i32 y = static_cast<i32>(y_min); y <= static_cast<i32>(y_max) && y < 480; y++)
                 for (i32 x = static_cast<i32>(x_min); x <= static_cast<i32>(x_max) && x < 640; x++)
-                    fb_write_pixel(x, y, 1.0f, br, bgc, bb);
+                    fb_write_pixel<do_debug>(x, y, 1.0f, br, bgc, bb);
         }
     }
 
@@ -174,7 +174,7 @@ void core::start_render() {
     }
     alpha_test = false;
 
-    apply_modvols_sw(ta.poly_lists[1], ta.modvol_groups[1]);
+    apply_modvols_sw<do_debug>(ta.poly_lists[1], ta.modvol_groups[1]);
     prep_modvol_translu(ta.poly_lists[3], ta.modvol_groups[3]);
 
     // DC auto-sort, sec. 3.4.2.1: farthest first; Z is 1/W so farthest == smallest Z.

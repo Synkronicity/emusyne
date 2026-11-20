@@ -49,7 +49,7 @@ void core::render_inspect(u32 *out) {
     render_dbg.cur_pixel = b.pixel.data();
 
     for (i32 y = 0; y < 480; y++) for (i32 x = 0; x < 640; x++)
-        fb_write_pixel(x, y, 1.0f, snap.bg_r, snap.bg_g, snap.bg_b);
+        fb_write_pixel<true>(x, y, 1.0f, snap.bg_r, snap.bg_g, snap.bg_b);
     memset(depth_buf, 0, 640 * 480 * sizeof(f32));
 
     auto draw_one = [&](POLY &p, u8 li, u32 j) {
@@ -65,7 +65,7 @@ void core::render_inspect(u32 *out) {
     alpha_test = true; alpha_ref = PT_ALPHA_REF / 255.0f;
     for (u32 j = 0; j < snap.lists[4].size(); j++) { auto &p = snap.lists[4][j]; depth_cmp = p.isp_tsp_word.depth_compare_mode; depth_write = !p.isp_tsp_word.z_write_disable; draw_one(p, 4, j); }
     alpha_test = false;
-    apply_modvols_sw(snap.lists[1], snap.modvol_groups[1]);
+    apply_modvols_sw<true>(snap.lists[1], snap.modvol_groups[1]);
     prep_modvol_translu(snap.lists[3], snap.modvol_groups[3]);
     std::vector<u32> order; order.reserve(snap.lists[2].size());
     for (u32 j = 0; j < snap.lists[2].size(); j++) order.push_back(j);

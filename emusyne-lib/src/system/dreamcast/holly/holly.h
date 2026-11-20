@@ -557,7 +557,7 @@ struct core {
     void ingest_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2);
     void rasterize_modvol(VERTEX *v0, VERTEX *v1, VERTEX *v2, bool or_mode);
     void compute_modvol_area(std::span<POLY> mvlist, std::vector<MODVOL_GROUP> &groups);
-    void apply_modvols_sw(std::span<POLY> mvlist, std::vector<MODVOL_GROUP> &groups);
+    template<bool do_debug> void apply_modvols_sw(std::span<POLY> mvlist, std::vector<MODVOL_GROUP> &groups);
     void prep_modvol_translu(std::span<POLY> mvlist, std::vector<MODVOL_GROUP> &groups);
     void ingest_quad(VERTEX *v0, VERTEX *v1, VERTEX *v2, VERTEX *v3);
     void end_parse();
@@ -565,11 +565,11 @@ struct core {
     setpix_func setpix;
     void setpix_rgb565(i32 x, i32 y, f32 r, f32 g, f32 b);
     void setpix_packmode(i32 x, i32 y, f32 r, f32 g, f32 b);
-    void fb_write_pixel(i32 x, i32 y, f32 a, f32 r, f32 g, f32 b);
-    void fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b);
-    void blend_pixel(i32 x, i32 y, f32 sr, f32 sg, f32 sb, f32 sa);
-    void sample_texture(i32 tx, i32 ty, f32 *out_argb);
-    void sample_texture_f(f32 fx, f32 fy, f32 *out_argb);
+    template<bool do_debug> void fb_write_pixel(i32 x, i32 y, f32 a, f32 r, f32 g, f32 b);
+    template<bool do_debug> void fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b);
+    template<bool do_debug> void blend_pixel(i32 x, i32 y, f32 sr, f32 sg, f32 sb, f32 sa);
+    template<bool do_debug> void sample_texture(i32 tx, i32 ty, f32 *out_argb);
+    template<bool do_debug> void sample_texture_f(f32 fx, f32 fy, f32 *out_argb);
     void decode_texture_to_rgba(const TCW &tcw, const TSP_WORD &tsp, u32 *out, u32 mip_level = 0);
     u64 texture_source_hash(const TCW &tcw, const TSP_WORD &tsp);
     void texture_vram_range(const TCW &tcw, const TSP_WORD &tsp, u32 &vbase, u32 &vsize) const;
@@ -809,18 +809,34 @@ public:
     u32 rtt_tex_lo{}, rtt_tex_hi{};
     const u8 *inspect_tex_ptr{};
     u32 inspect_tex_lo{}, inspect_tex_hi{};
+    template<bool do_debug>
     inline u8 tex_R8(u32 a) const {
         a &= 0x7fffffu;
-        const u32 historical = (a - inspect_tex_lo) & 0x7fffffu;
-        if (inspect_tex_ptr && historical < inspect_tex_hi - inspect_tex_lo)
-            return inspect_tex_ptr[historical];
+        if constexpr (do_debug) {
+            const u32 historical = (a - inspect_tex_lo) & 0x7fffffu;
+            if (inspect_tex_ptr && historical < inspect_tex_hi - inspect_tex_lo)
+                return inspect_tex_ptr[historical];
+        }
         return (rtt_tex_snap && a >= rtt_tex_lo && a < rtt_tex_hi) ? rtt_tex_snap[a - rtt_tex_lo] : RAM[a];
     }
+    template<bool do_debug>
     inline u16 tex_R16(u32 a) const {
-        return static_cast<u16>(tex_R8(a) | (static_cast<u16>(tex_R8(a + 1)) << 8));
+        return static_cast<u16>(tex_R8<do_debug>(a) | (static_cast<u16>(tex_R8<do_debug>(a + 1)) << 8));
     }
-    inline u32 pal_entry(u32 idx) const { return inspect_hist_clut ? (*inspect_hist_clut)[idx] : PALETTE_RAM[idx]; }
-    inline u32 pal_ctrl_reg() const { return inspect_hist_clut ? inspect_hist_pal_ctrl : PAL_RAM_CTRL; }
+    template<bool do_debug>
+    inline u32 pal_entry(u32 idx) const {
+        if constexpr (do_debug) {
+            if (inspect_hist_clut) return (*inspect_hist_clut)[idx];
+        }
+        return PALETTE_RAM[idx];
+    }
+    template<bool do_debug>
+    inline u32 pal_ctrl_reg() const {
+        if constexpr (do_debug) {
+            if (inspect_hist_clut) return inspect_hist_pal_ctrl;
+        }
+        return PAL_RAM_CTRL;
+    }
     bool render_happened{};
     bool fb_dirty{};
     u32 fb_watch_lo{}, fb_watch_hi{};

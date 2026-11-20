@@ -148,7 +148,7 @@ static void render_image_view_texture(debugger_interface *dbgr, debugger_view *d
     auto q = [](f32 f) { i32 v = static_cast<i32>(f * 255.0f + 0.5f); return static_cast<u32>(v < 0 ? 0 : v > 255 ? 255 : v); };
     for (u32 y = 0; y < h; y++)
         for (u32 x = 0; x < w; x++) {
-            f32 c[4]; H.sample_texture(static_cast<i32>(x), static_cast<i32>(y), c);
+            f32 c[4]; H.sample_texture<false>(static_cast<i32>(x), static_cast<i32>(y), c);
             u32 A = q(c[0]), R = q(c[1]), G = q(c[2]), B = q(c[3]);
             outbuf[y * out_width + x] = show_a ? (0xFF000000u | (A << 16) | (A << 8) | A)
                                               : (0xFF000000u | (B << 16) | (G << 8) | R);
