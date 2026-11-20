@@ -1,0 +1,89 @@
+name: Bug report
+about: A game, or Emusyne itself, does something wrong.
+title: "[System] Game: what goes wrong"
+labels: ["kind/bug", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One problem per report, please. The log is the most useful thing you can send: it names the build, your hardware and what the emulator saw.
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Xbox
+        - PC
+        - Dreamcast
+        - PlayStation
+        - Genesis / Mega Drive / 32X
+        - Other (say which in the title)
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Your computer
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Steam Deck
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and region
+      placeholder: "Tomb Raider: Legend (USA)"
+    validations:
+      required: true
+  - type: input
+    id: image
+    attributes:
+      label: Game image and its SHA-1
+      description: |
+        The file name and its SHA-1. Windows: `certutil -hashfile "game.iso" SHA1`. macOS: `shasum "game.iso"`. Linux: `sha1sum "game.iso"`.
+      placeholder: "Tomb Raider - Legend.iso 1ff16005..."
+  - type: textarea
+    id: xbox
+    attributes:
+      label: "Xbox only: BIOS, EEPROM and hard disk"
+      description: Which BIOS file you use, where your eeprom.bin came from (Emusyne's own, xemu, a console), and whether the hard disk was made by Emusyne or is an xemu disk.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: From starting the game. A save from just before it happens helps a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed from the defaults
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The whole log, from the line that starts with `[build]`. Paste it, or drag the .txt file here.
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Perf log, screenshots, saves
+      description: |
+        `perf_log.txt` is in the folder File > Open Performance Log Folder opens: `%APPDATA%\emusyne-emu` on Windows, `~/Library/Application Support/emusyne-emu` on macOS, `~/.config/emusyne-emu` on Linux. Drag files here. Zip anything Codeberg won't take.
+  - type: checkboxes
+    id: latest
+    attributes:
+      label: Checks
+      options:
+        - label: It still happens on the latest release.
+          required: true

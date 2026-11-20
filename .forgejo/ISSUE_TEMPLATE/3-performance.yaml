@@ -1,0 +1,67 @@
+name: Speed problem
+about: A game runs slow, stutters or loses audio.
+title: "[System] Game: where it slows down"
+labels: ["kind/performance", "status/needs-triage"]
+body:
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Xbox
+        - PC
+        - Dreamcast
+        - PlayStation
+        - Genesis / Mega Drive / 32X
+        - Other (say which in the title)
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Your computer
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Steam Deck
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and region
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where it slows down
+      description: The level or menu, what is on screen, and whether it is all the time or in bursts. A save from just before it helps.
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: The status line
+      description: In the Full GUI, the line under the game shows Host fps, Guest fps, Sim speed and GPU load. Copy it while it is slow.
+  - type: textarea
+    id: perf
+    attributes:
+      label: perf_log.txt
+      description: |
+        From the folder File > Open Performance Log Folder opens: `%APPDATA%\emusyne-emu` on Windows, `~/Library/Application Support/emusyne-emu` on macOS, `~/.config/emusyne-emu` on Linux. Drag it here.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The whole log, from the line that starts with `[build]`.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed from the defaults
+      description: Render scale and timing especially.

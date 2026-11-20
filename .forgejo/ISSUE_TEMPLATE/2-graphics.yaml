@@ -1,0 +1,87 @@
+name: Graphics problem
+about: Something draws wrong, flickers, is missing or is the wrong size.
+title: "[System] Game: what draws wrong"
+labels: ["kind/graphics", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A frame capture lets us replay the exact frame and find the draw that goes wrong. It is the best thing you can attach to a graphics report.
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Xbox
+        - PC
+        - Dreamcast
+        - PlayStation
+        - Genesis / Mega Drive / 32X
+        - Other (say which in the title)
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Your computer
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Steam Deck
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and region
+      placeholder: "Tomb Raider: Legend (USA)"
+    validations:
+      required: true
+  - type: input
+    id: image
+    attributes:
+      label: Game image and its SHA-1
+      description: |
+        Windows: `certutil -hashfile "game.iso" SHA1`. macOS: `shasum "game.iso"`. Linux: `sha1sum "game.iso"`.
+  - type: textarea
+    id: what
+    attributes:
+      label: What looks wrong, and where in the game
+      description: A screenshot of the problem, and one of how it should look if you have it.
+    validations:
+      required: true
+  - type: dropdown
+    id: scale
+    attributes:
+      label: Does it change at render scale 1x?
+      options:
+        - It goes away at 1x
+        - It stays at 1x
+        - Didn't try
+    validations:
+      required: true
+  - type: textarea
+    id: capture
+    attributes:
+      label: Frame capture
+      description: |
+        Full GUI: Debug > Render Inspector, pause on a bad frame, then Save frame. It writes a .nvxf and a .txt into `inspector/<system>/<game>/` next to your settings (see the folder in the log section). Zip both and drag the zip here. If it is too big for Codeberg, link it instead.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The whole log, from the line that starts with `[build]`. Paste it, or drag the .txt file here.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed from the defaults
+  - type: checkboxes
+    id: latest
+    attributes:
+      label: Checks
+      options:
+        - label: It still happens on the latest release.
+          required: true
