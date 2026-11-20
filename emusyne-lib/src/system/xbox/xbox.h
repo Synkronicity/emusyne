@@ -40,14 +40,7 @@
 #include <array>
 #include <span>
 #include <vector>
-
-#ifndef XBOX_BOOT_DIAG
-#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-#define XBOX_BOOT_DIAG 1
-#else
-#define XBOX_BOOT_DIAG 0
-#endif
-#endif
+#include "xbox_boot_diag.h"
 
 namespace XBOX {
 enum class access_kind : u8 { memory_read, memory_write, io_read, io_write, device_transfer, smc_boot, cpu_config, pm_event, dsp_execution, voice_execution };

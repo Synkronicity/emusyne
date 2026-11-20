@@ -230,19 +230,25 @@ bool core::process_voice_frame() {
         __atomic_fetch_or(&apu.interrupt_status, apu.front_end.pending_events, __ATOMIC_ACQ_REL); apu.front_end.pending_events = 0;
         ++voices.rendered_frames;
     }
+#if XBOX_BOOT_DIAG
     bool nonzero_frame = false;
+#endif
     for (u32 n = 0; n < mix.size(); ++n) {
         const i64 sample = std::clamp(mix[n], static_cast<i64>(-0x800000), static_cast<i64>(0x7fffff));
         apu.voice_output[n] = static_cast<u32>(sample) & 0xffffff;
+#if XBOX_BOOT_DIAG
         if (sample) {
             nonzero_frame = true; ++apu.voice_stats.nonzero_words;
             const u32 magnitude = static_cast<u32>(sample < 0 ? -sample : sample);
             apu.voice_stats.peak = std::max(apu.voice_stats.peak, magnitude);
         }
+#endif
     }
     apu.voice_output_ready = true;
+#if XBOX_BOOT_DIAG
     ++apu.voice_stats.frames;
     if (nonzero_frame) ++apu.voice_stats.nonzero_frames;
+#endif
     return true;
 }
 // DirectSound's bins, the XDK's DSMIXBIN order: 0-5 the speakers, front left, right, centre, LFE,

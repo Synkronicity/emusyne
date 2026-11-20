@@ -115,6 +115,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_frame_stats.cpp"
         "src/system/xbox/xbox_diagnostics.cpp"
         "src/system/xbox/xbox.h"
+        "src/system/xbox/xbox_boot_diag.h"
         "src/system/xbox/xbox_bus.cpp"
         "src/system/xbox/xbox_nic.cpp"
         "src/system/xbox/xbox_pci.cpp"
