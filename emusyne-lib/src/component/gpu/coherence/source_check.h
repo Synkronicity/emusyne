@@ -9,10 +9,14 @@ namespace coherence {
 u64 hash_memory(const u8 *memory, u64 memory_size, u64 offset, u64 bytes, u64 hash);
 
 namespace source_check {
+#if EMUSYNE_TEST_ENV
 inline const bool verify = [] {
     const char *v = test_env("NVXX_VERIFY_WRITE_LOG");
     return v && std::atoi(v) != 0;
 }();
+#else
+inline constexpr bool verify = false;
+#endif
 struct counts { u64 unhashed{}, hashed{}, missed{}; };
 inline counts count;
 inline bool logged_unchanged(const u8 *memory, u64 memory_size, u64 base, u64 length, u64 stamp, u64 hash,

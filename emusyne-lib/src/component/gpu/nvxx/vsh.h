@@ -18,7 +18,6 @@ struct core {
     std::array<f32, 4> a0{}; // address register (ARL)
     std::array<std::array<f32, 4>, 192> c{}; // c0-c191 constants
     u32 last_instruction{};
-    bool trace{};
     u32 run(const program_words &program, u32 start);
 };
 }
