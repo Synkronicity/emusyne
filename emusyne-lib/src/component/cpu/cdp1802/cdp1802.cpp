@@ -27,7 +27,6 @@ void core::dma_in() {
     pins.Addr = regs.R[0].u;
     regs.R[0].u++;
     pins.SC = PINS::S2_dma;
-    trace_format();
 }
 
 void core::dma_out() {
@@ -36,7 +35,6 @@ void core::dma_out() {
     pins.Addr = regs.R[0].u;
     regs.R[0].u++;
     pins.SC = PINS::S2_dma;
-    trace_format();
 }
 
 void core::dma_end() {
@@ -54,7 +52,6 @@ void core::interrupt() {
     regs.P = 1;
     regs.X = 2;
     pins.SC = PINS::S3_interrupt;
-    trace_format();
 }
 
 bool core::perform_interrupts() {
@@ -405,6 +402,9 @@ void core::cycle() {
         case PINS::S3_interrupt:
             interrupt_end();
             break;
+    }
+    if constexpr (do_debug) {
+        if (pins.SC == PINS::S2_dma || pins.SC == PINS::S3_interrupt) trace_format();
     }
 }
 
