@@ -1152,7 +1152,7 @@ static void render_image_view_tilemap(debugger_interface *dbgr, debugger_view *d
     //           3 2 1 0
     //    addr+3  +2 +1 +0
     u32 x_col = 0, y_row = 0;
-    for (u32 tile_num = 0; tile_num < 0x7FF; tile_num++) {
+    for (u32 tile_num = 0; tile_num < 0x800; tile_num++) {
         u32 *draw_ptr = (outbuf + (out_width * y_row * 8) + (x_col * 8));
 
         for (u32 tile_y = 0; tile_y < 8; tile_y++) {
