@@ -543,12 +543,14 @@ void core::reset()
     }
 }
 
+template<bool do_debug>
 static void CPU_cycle(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *snes = static_cast<SNES::core *>(ptr);
-    snes->apu.cpu.cycle(1);
+    snes->apu.cpu.cycle<do_debug ? SPC700::mode::debug : SPC700::mode::plain>(1);
     snes->clock.apu.cycle.next += snes->clock.apu.cycle.stride;
-    snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.cycle.next), 0, snes, &CPU_cycle, nullptr);
+    snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.cycle.next), 0, snes, &CPU_cycle<false>,
+        &CPU_cycle<true>, nullptr);
 }
 
 
@@ -667,7 +669,8 @@ void core::schedule_first()
     snes->clock.apu.cycle.next = now + snes->clock.apu.cycle.stride;
     snes->clock.apu.sample.next = now + snes->clock.apu.sample.stride;
 
-    snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.cycle.next), 0, snes, &CPU_cycle, nullptr);
+    snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.cycle.next), 0, snes, &CPU_cycle<false>,
+        &CPU_cycle<true>, nullptr);
     snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.sample.next), 0, snes, &DSP_cycle, nullptr);
     for (auto & ch : dsp.channel) {
         ch.io.PITCHL = 0;
@@ -681,7 +684,8 @@ void core::schedule_first()
 
 void core::reschedule_from_state()
 {
-    snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.cycle.next), 0, snes, &CPU_cycle, nullptr);
+    snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.cycle.next), 0, snes, &CPU_cycle<false>,
+        &CPU_cycle<true>, nullptr);
     snes->scheduler.only_add_abs(static_cast<i64>(snes->clock.apu.sample.next), 0, snes, &DSP_cycle, nullptr);
     if (dsp.noise.sch_still)
         dsp.noise.sch_id = snes->scheduler.only_add_abs(static_cast<i64>(dsp.noise.next_update), 0, snes, &do_noise, &dsp.noise.sch_still);
@@ -689,7 +693,7 @@ void core::reschedule_from_state()
 
 void core::register_scheduler_callbacks()
 {
-    snes->scheduler.register_callback(snes, &CPU_cycle, &CPU_cycle, nullptr);
+    snes->scheduler.register_callback(snes, &CPU_cycle<false>, &CPU_cycle<true>, nullptr);
     snes->scheduler.register_callback(snes, &DSP_cycle, &DSP_cycle, nullptr);
     snes->scheduler.register_callback(snes, &clear_kon, &clear_kon, nullptr);
     snes->scheduler.register_callback(snes, &do_noise, &do_noise, &dsp.noise.sch_still);

@@ -9,8 +9,8 @@
 struct serialized_state;
 
 namespace SPC700 {
-   
-constexpr bool TEST{false};
+
+enum class mode : u32 { plain, debug, test };
 
 union regs_P {
     struct {
@@ -56,7 +56,7 @@ struct core {
     explicit core(u64 *clock_ptr) : clock(clock_ptr) { }
     REGS regs{};
     void reset();
-    void cycle(i64 how_many);
+    template<mode M> void cycle(i64 how_many);
     void setup_tracing(jsm_debug_read_trace *strct);
     void serialize(serialized_state &state);
     void deserialize(serialized_state &state);
@@ -71,10 +71,10 @@ private:
     void log_read(u32 addr, u32 val);
 
 public:
-    u8 read8D(u32 addr);
-    void write8D(u32 addr, u32 val);
-    void write8(u32 addr, u32 val);
-    u8 read8(u32 addr);
+    template<mode M> u8 read8D(u32 addr);
+    template<mode M> void write8D(u32 addr, u32 val);
+    template<mode M> void write8(u32 addr, u32 val);
+    template<mode M> u8 read8(u32 addr);
     void *read_ptr{}, *write_ptr{};
     u8 (*read_dsp)(void *, u16 addr){};
     void (*write_dsp)(void *, u16 addr, u8 val){};
@@ -85,9 +85,6 @@ public:
     i32 cycles{};
     u32 WAI{}, STP{};
 
-    void (*current_instruction)(core &){};
-
-    bool test_mode{};
     u32 test_bus_accessed{};
     i32 test_addr{}, test_data{};
     u32 test_rw{};
@@ -136,4 +133,5 @@ public:
 };
 
 typedef void (*ins_func)(core &);
+extern const ins_func decoded_opcodes[3][0x100];
 }

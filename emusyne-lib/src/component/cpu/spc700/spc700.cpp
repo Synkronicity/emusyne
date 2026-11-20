@@ -4,7 +4,6 @@
 #include "helpers/serialize/serialize.h"
 
 namespace SPC700 {
-extern ins_func decoded_opcodes[0x100];
 
 void core::reset()
 {
@@ -23,18 +22,12 @@ void core::reset()
     regs.P.v = 2;
     regs.TCU = 0;
     STP = WAI = 0;
-    current_instruction = nullptr;
 
     for (auto &v : io.CPUI) v = 0;
     for (auto &v : io.CPUO) v = 0;
     int_clock = 0;
 }
 
-
-static ins_func get_decoded_opcode(u32 opcode)
-{
-    return decoded_opcodes[opcode];
-}
 
 void core::serialize(serialized_state &state)
 {
@@ -50,7 +43,6 @@ void core::deserialize(serialized_state &state)
     L(regs); L(int_clock); L(cycles); L(WAI); L(STP);
     L(dsp_regs); L(io); L(timers); L(RAM);
 #undef L
-    current_instruction = get_decoded_opcode(regs.IR);
 }
 
 void core::advance_timers(i32 num_cycles)
@@ -132,6 +124,7 @@ void core::trace_format()
     }
 }
 
+template<mode M>
 void core::cycle(i64 how_many) {
     cycles += how_many;
     while(cycles > 0) {
@@ -143,16 +136,17 @@ void core::cycle(i64 how_many) {
         }
 
         regs.TCU++;
-        test_bus_accessed = 0;
+        if constexpr (M == mode::test) test_bus_accessed = 0;
         if (regs.TCU == 1) {
-            trace.ins_PC = regs.PC;
-            trace_format();
-            regs.IR = read8(regs.PC);
+            if constexpr (M == mode::debug) {
+                trace.ins_PC = regs.PC;
+                trace_format();
+            }
+            regs.IR = read8<M>(regs.PC);
             regs.PC = (regs.PC + 1) & 0xFFFF;
-            current_instruction = get_decoded_opcode(regs.IR);
         }
         else {
-            current_instruction(*this);
+            decoded_opcodes[static_cast<u32>(M)][regs.IR](*this);
         }
 
         (*clock)++;
@@ -160,6 +154,10 @@ void core::cycle(i64 how_many) {
         advance_timers(1);
     }
 }
+
+template void core::cycle<mode::plain>(i64 how_many);
+template void core::cycle<mode::debug>(i64 how_many);
+template void core::cycle<mode::test>(i64 how_many);
 
 u8 core::readIO(u32 addr)
 {
@@ -311,55 +309,63 @@ void core::log_read(u32 addr, u32 val)
     }
 }
 
+template<mode M>
 u8 core::read8(u32 addr)
 {
     u8 r;
-    if (test_mode) {
+    if constexpr (M == mode::test) {
         r = RAM[addr & 0xFFFF];
         test_addr = addr & 0xFFFF; test_data = r; test_rw = 0; test_bus_accessed = 1;
-        return r;
-    }
-    if constexpr (TEST) {
-        r = RAM[addr & 0xFFFF];
     }
     else {
         if ((addr >= 0x00F1) && (addr <= 0x00FF)) r = readIO(addr);
         else if ((addr >= 0xFFC0) && io.ROM_readable) r = SPC700_boot_rom[addr - 0xFFC0];
         else r = RAM[addr & 0xFFFF];
 
-        log_read(addr, r);
+        if constexpr (M == mode::debug) log_read(addr, r);
     }
-
     return r;
 }
 
+template<mode M>
 u8 core::read8D(u32 addr)
 {
-    return read8((addr & 0xFF) + regs.P.DO);
+    return read8<M>((addr & 0xFF) + regs.P.DO);
 }
 
+template<mode M>
 void core::write8(u32 addr, u32 val)
 {
-    if (test_mode) {
+    if constexpr (M == mode::test) {
         RAM[addr & 0xFFFF] = val;
         test_addr = addr & 0xFFFF; test_data = val & 0xFF; test_rw = 1; test_bus_accessed = 1;
-        return;
-    }
-    if constexpr (TEST) {
-        RAM[addr & 0xFFFF] = val;
     }
     else {
         if ((addr >= 0x00F1) && (addr <= 0x00FF))
             writeIO(addr, val);
         RAM[addr & 0xFFFF] = val;
-        log_write(addr, val);
+        if constexpr (M == mode::debug) log_write(addr, val);
     }
 }
 
+template<mode M>
 void core::write8D(u32 addr, u32 val)
 {
-    write8((addr & 0xFF) + regs.P.DO, val);
+    write8<M>((addr & 0xFF) + regs.P.DO, val);
 }
+
+template u8 core::read8<mode::plain>(u32 addr);
+template u8 core::read8<mode::debug>(u32 addr);
+template u8 core::read8<mode::test>(u32 addr);
+template u8 core::read8D<mode::plain>(u32 addr);
+template u8 core::read8D<mode::debug>(u32 addr);
+template u8 core::read8D<mode::test>(u32 addr);
+template void core::write8<mode::plain>(u32 addr, u32 val);
+template void core::write8<mode::debug>(u32 addr, u32 val);
+template void core::write8<mode::test>(u32 addr, u32 val);
+template void core::write8D<mode::plain>(u32 addr, u32 val);
+template void core::write8D<mode::debug>(u32 addr, u32 val);
+template void core::write8D<mode::test>(u32 addr, u32 val);
 
 static u32 read_trace(void *ptr, u32 addr)
 {

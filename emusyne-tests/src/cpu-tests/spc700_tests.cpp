@@ -307,8 +307,6 @@ static int test_spc700_automated(spc700_test_result *out, SPC700::core *cpu, u32
     out->failed_test_struct = nullptr;
     u32 last_pc = 0;
 
-    cpu->test_mode = true;
-
     for (u32 i = 0; i < 1000; i++) {
         u32 passed = 1;
         out->failed_test_struct = &tests[i];
@@ -328,7 +326,7 @@ static int test_spc700_automated(spc700_test_result *out, SPC700::core *cpu, u32
 
         for (u32 c = 0; c < test->num_cycles; c++) {
             cpu->test_bus_accessed = 0;
-            cpu->cycle(1);
+            cpu->cycle<SPC700::mode::test>(1);
 
             test_cycle got{};
             if (cpu->test_bus_accessed) {

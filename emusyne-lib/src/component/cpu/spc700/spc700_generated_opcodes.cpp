@@ -5,75 +5,79 @@
 
 namespace SPC700 {
 
+template<mode M>
 static void opcode_00(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_01(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffde);
+            cpu.regs.PC = cpu.read8<M>(0xffde);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffdf);
+            cpu.regs.TR = cpu.read8<M>(0xffdf);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_02(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x1;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_03(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x1)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -85,14 +89,15 @@ static void opcode_03(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_04(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -101,17 +106,18 @@ static void opcode_04(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_05(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -120,14 +126,15 @@ static void opcode_05(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_06(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -136,24 +143,25 @@ static void opcode_06(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_07(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = cpu.regs.TA2 | (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -162,11 +170,12 @@ static void opcode_07(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_08(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -175,43 +184,45 @@ static void opcode_08(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_09(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             cpu.regs.P.N = ((cpu.regs.TA2) & 0x80) >> 7;
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_0a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.TA & 0x1FFF);
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.TA & 0x1FFF);
             u32 bit = (cpu.regs.TA >> cpu.regs.TR) & 1;
             cpu.regs.P.C |= bit;
             break; }
@@ -221,57 +232,60 @@ static void opcode_0a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_0b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.C = ((cpu.regs.TR) & 0x80) >> 7;
             cpu.regs.TR = (cpu.regs.TR << 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_0c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.P.C = ((cpu.regs.TR) & 0x80) >> 7;
             cpu.regs.TR = (cpu.regs.TR << 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_0d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.P.v & 0xFF));
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.P.v & 0xFF));
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 4: {
@@ -280,47 +294,49 @@ static void opcode_0d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_0e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.P.Z = +(((cpu.regs.A - cpu.regs.TR) & 0xFF) == 0);
             cpu.regs.P.N = ((cpu.regs.A - cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TA2 = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.TR |= cpu.regs.A;
             break; }
         case 6: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_0f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.P.v & 0xFF));
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.P.v & 0xFF));
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             cpu.regs.P.I = 0;
             cpu.regs.P.B = 1;
@@ -328,20 +344,21 @@ static void opcode_0f(core &cpu)
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8((0xFFDE) & 0xFFFF);
+            cpu.regs.PC = cpu.read8<M>((0xFFDE) & 0xFFFF);
             break; }
         case 8: {
-            cpu.regs.PC += cpu.read8(((0xFFDE) + 1) & 0xFFFF) << 8;
+            cpu.regs.PC += cpu.read8<M>(((0xFFDE) + 1) & 0xFFFF) << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_10(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(!cpu.regs.P.N)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -353,65 +370,68 @@ static void opcode_10(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_11(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffdc);
+            cpu.regs.PC = cpu.read8<M>(0xffdc);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffdd);
+            cpu.regs.TR = cpu.read8<M>(0xffdd);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_12(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xfe;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_13(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x1) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -423,17 +443,18 @@ static void opcode_13(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_14(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -442,20 +463,21 @@ static void opcode_14(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_15(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -464,20 +486,21 @@ static void opcode_15(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_16(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -486,23 +509,24 @@ static void opcode_16(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_17(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = ((cpu.regs.TA2 | (cpu.regs.TR << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -511,69 +535,72 @@ static void opcode_17(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_18(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 |= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             cpu.regs.P.N = ((cpu.regs.TA2) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_19(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.Y);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.Y);
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.TR |= cpu.regs.TA;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.X), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_1a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR = (cpu.regs.TR - 1) & 0x1FF;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR & 0xFF);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR & 0xFF);
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA2 = (cpu.regs.TA2 - ((cpu.regs.TR >> 8) & 1)) & 0xFF;
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA + 1), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA + 1), cpu.regs.TA2);
             u32 w = ((cpu.regs.TA2 << 8) | (cpu.regs.TR & 0xFF)) & 0xFFFF;
             cpu.regs.P.Z = +(w == 0);
             cpu.regs.P.N = (w & 0x8000) >> 15;
@@ -582,34 +609,36 @@ static void opcode_1a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_1b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.C = ((cpu.regs.TR) & 0x80) >> 7;
             cpu.regs.TR = (cpu.regs.TR << 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_1c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.C = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.A = (cpu.regs.A << 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
@@ -619,11 +648,12 @@ static void opcode_1c(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_1d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.X = (cpu.regs.X - 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
@@ -632,17 +662,18 @@ static void opcode_1d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_1e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.X - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -652,34 +683,36 @@ static void opcode_1e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_1f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8((cpu.regs.TA) & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>((cpu.regs.TA) & 0xFFFF);
             break; }
         case 6: {
-            cpu.regs.TR += cpu.read8(((cpu.regs.TA) + 1) & 0xFFFF) << 8;
+            cpu.regs.TR += cpu.read8<M>(((cpu.regs.TA) + 1) & 0xFFFF) << 8;
             cpu.regs.PC = cpu.regs.TR;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_20(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.P = 0;
             cpu.regs.P.DO = 0;
             cpu.regs.TCU = 0;
@@ -687,65 +720,68 @@ static void opcode_20(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_21(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffda);
+            cpu.regs.PC = cpu.read8<M>(0xffda);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffdb);
+            cpu.regs.TR = cpu.read8<M>(0xffdb);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_22(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x2;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_23(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x2)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -757,14 +793,15 @@ static void opcode_23(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_24(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -773,17 +810,18 @@ static void opcode_24(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_25(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -792,14 +830,15 @@ static void opcode_25(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_26(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -808,24 +847,25 @@ static void opcode_26(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_27(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = cpu.regs.TA2 | (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -834,11 +874,12 @@ static void opcode_27(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_28(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -847,43 +888,45 @@ static void opcode_28(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_29(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             cpu.regs.P.N = ((cpu.regs.TA2) & 0x80) >> 7;
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_2a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.TA & 0x1FFF);
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.TA & 0x1FFF);
             u32 bit = (cpu.regs.TA >> cpu.regs.TR) & 1;
             cpu.regs.P.C |= ((~bit) & 1);
             break; }
@@ -893,14 +936,15 @@ static void opcode_2a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_2b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = (cpu.regs.TR & 0x80) >> 7;
             cpu.regs.TR = ((cpu.regs.TR << 1) | carry) & 0xFF;
@@ -908,23 +952,24 @@ static void opcode_2b(core &cpu)
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_2c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = (cpu.regs.TR & 0x80) >> 7;
             cpu.regs.TR = ((cpu.regs.TR << 1) | carry) & 0xFF;
@@ -932,20 +977,21 @@ static void opcode_2c(core &cpu)
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_2d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.A);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.A);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 4: {
@@ -954,19 +1000,20 @@ static void opcode_2d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_2e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.A != cpu.regs.TA)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -978,11 +1025,12 @@ static void opcode_2e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_2f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
         case 3: {
@@ -993,11 +1041,12 @@ static void opcode_2f(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_30(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.P.N)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -1009,65 +1058,68 @@ static void opcode_30(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_31(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffd8);
+            cpu.regs.PC = cpu.read8<M>(0xffd8);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffd9);
+            cpu.regs.TR = cpu.read8<M>(0xffd9);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_32(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xfd;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_33(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x2) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -1079,17 +1131,18 @@ static void opcode_33(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_34(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1098,20 +1151,21 @@ static void opcode_34(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_35(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1120,20 +1174,21 @@ static void opcode_35(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_36(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1142,23 +1197,24 @@ static void opcode_36(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_37(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = ((cpu.regs.TA2 | (cpu.regs.TR << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1167,69 +1223,72 @@ static void opcode_37(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_38(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 &= (cpu.regs.TR);
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             cpu.regs.P.N = ((cpu.regs.TA2) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_39(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.Y);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.Y);
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.TR &= (cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.X), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_3a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR = (cpu.regs.TR + 1) & 0x1FF;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR & 0xFF);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR & 0xFF);
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA2 = (cpu.regs.TA2 + ((cpu.regs.TR >> 8) & 1)) & 0xFF;
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA + 1), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA + 1), cpu.regs.TA2);
             u32 w = ((cpu.regs.TA2 << 8) | (cpu.regs.TR & 0xFF)) & 0xFFFF;
             cpu.regs.P.Z = +(w == 0);
             cpu.regs.P.N = (w & 0x8000) >> 15;
@@ -1238,17 +1297,18 @@ static void opcode_3a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_3b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = (cpu.regs.TR & 0x80) >> 7;
             cpu.regs.TR = ((cpu.regs.TR << 1) | carry) & 0xFF;
@@ -1256,17 +1316,18 @@ static void opcode_3b(core &cpu)
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_3c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = (cpu.regs.A & 0x80) >> 7;
             cpu.regs.A = ((cpu.regs.A << 1) | carry) & 0xFF;
@@ -1277,11 +1338,12 @@ static void opcode_3c(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_3d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.X = (cpu.regs.X + 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
@@ -1290,14 +1352,15 @@ static void opcode_3d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_3e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             i32 z = cpu.regs.X - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -1307,23 +1370,24 @@ static void opcode_3e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_3f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 7: {
@@ -1335,11 +1399,12 @@ static void opcode_3f(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_40(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.P = 1;
             cpu.regs.P.DO = 0x100;
             cpu.regs.TCU = 0;
@@ -1347,65 +1412,68 @@ static void opcode_40(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_41(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffd6);
+            cpu.regs.PC = cpu.read8<M>(0xffd6);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffd7);
+            cpu.regs.TR = cpu.read8<M>(0xffd7);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_42(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x4;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_43(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x4)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -1417,14 +1485,15 @@ static void opcode_43(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_44(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1433,17 +1502,18 @@ static void opcode_44(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_45(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1452,14 +1522,15 @@ static void opcode_45(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_46(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1468,24 +1539,25 @@ static void opcode_46(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_47(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = cpu.regs.TA2 | (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1494,11 +1566,12 @@ static void opcode_47(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_48(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1507,43 +1580,45 @@ static void opcode_48(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_49(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             cpu.regs.P.N = ((cpu.regs.TA2) & 0x80) >> 7;
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_4a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.TA & 0x1FFF);
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.TA & 0x1FFF);
             u32 bit = (cpu.regs.TA >> cpu.regs.TR) & 1;
             cpu.regs.P.C &= bit;
             cpu.regs.TCU = 0;
@@ -1551,57 +1626,60 @@ static void opcode_4a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_4b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.C = (cpu.regs.TR) & 0x01;
             cpu.regs.TR >>= 1;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_4c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.P.C = (cpu.regs.TR) & 0x01;
             cpu.regs.TR >>= 1;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_4d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.X);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.X);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 4: {
@@ -1610,45 +1688,47 @@ static void opcode_4d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_4e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.P.Z = +(((cpu.regs.A - cpu.regs.TR) & 0xFF) == 0);
             cpu.regs.P.N = ((cpu.regs.A - cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TA2 = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.TR &= (~cpu.regs.A) & 0xFF;
             break; }
         case 6: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_4f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
@@ -1658,11 +1738,12 @@ static void opcode_4f(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_50(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(!cpu.regs.P.V)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -1674,65 +1755,68 @@ static void opcode_50(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_51(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffd4);
+            cpu.regs.PC = cpu.read8<M>(0xffd4);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffd5);
+            cpu.regs.TR = cpu.read8<M>(0xffd5);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_52(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xfb;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_53(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x4) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -1744,17 +1828,18 @@ static void opcode_53(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_54(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1763,20 +1848,21 @@ static void opcode_54(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_55(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1785,20 +1871,21 @@ static void opcode_55(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_56(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1807,23 +1894,24 @@ static void opcode_56(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_57(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = ((cpu.regs.TA2 | (cpu.regs.TR << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.A ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -1832,61 +1920,64 @@ static void opcode_57(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_58(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 ^= cpu.regs.TR;
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             cpu.regs.P.N = ((cpu.regs.TA2) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_59(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.Y);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.Y);
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.TR ^= cpu.regs.TA;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.X), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_5a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TR |= (cpu.regs.TA2 << 8);
             i32 z = ((cpu.regs.Y << 8) + cpu.regs.A) - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
@@ -1897,34 +1988,36 @@ static void opcode_5a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_5b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.C = (cpu.regs.TR) & 0x01;
             cpu.regs.TR >>= 1;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_5c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.C = (cpu.regs.A) & 0x01;
             cpu.regs.A >>= 1;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
@@ -1934,11 +2027,12 @@ static void opcode_5c(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_5d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.X = cpu.regs.A;
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
@@ -1947,17 +2041,18 @@ static void opcode_5d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_5e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.Y - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -1967,90 +2062,95 @@ static void opcode_5e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_5f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.PC = cpu.regs.TA;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_60(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.C = 0;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_61(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffd2);
+            cpu.regs.PC = cpu.read8<M>(0xffd2);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffd3);
+            cpu.regs.TR = cpu.read8<M>(0xffd3);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_62(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x8;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_63(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x8)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -2062,14 +2162,15 @@ static void opcode_63(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_64(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2079,17 +2180,18 @@ static void opcode_64(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_65(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2099,14 +2201,15 @@ static void opcode_65(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_66(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2116,24 +2219,25 @@ static void opcode_66(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_67(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = cpu.regs.TA2 | (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2143,11 +2247,12 @@ static void opcode_67(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_68(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2157,20 +2262,21 @@ static void opcode_68(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_69(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             i32 z = cpu.regs.TA2 - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2182,18 +2288,19 @@ static void opcode_69(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_6a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.TA & 0x1FFF);
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.TA & 0x1FFF);
             u32 bit = (cpu.regs.TA >> cpu.regs.TR) & 1;
             cpu.regs.P.C &= ((~bit) & 1);
             cpu.regs.TCU = 0;
@@ -2201,14 +2308,15 @@ static void opcode_6a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_6b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = cpu.regs.TR & 1;
             cpu.regs.TR = (carry << 7) | (cpu.regs.TR >> 1);
@@ -2216,23 +2324,24 @@ static void opcode_6b(core &cpu)
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_6c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = cpu.regs.TR & 1;
             cpu.regs.TR = (carry << 7) | (cpu.regs.TR >> 1);
@@ -2240,20 +2349,21 @@ static void opcode_6c(core &cpu)
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_6d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.Y);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.Y);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 4: {
@@ -2262,21 +2372,22 @@ static void opcode_6d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_6e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TA2 = (cpu.regs.TA2 - 1) & 0xFF;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA2 != 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -2288,32 +2399,34 @@ static void opcode_6e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_6f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.PC = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.PC = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.TR = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_70(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.P.V)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -2325,65 +2438,68 @@ static void opcode_70(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_71(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffd0);
+            cpu.regs.PC = cpu.read8<M>(0xffd0);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffd1);
+            cpu.regs.TR = cpu.read8<M>(0xffd1);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_72(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xf7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_73(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x8) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -2395,17 +2511,18 @@ static void opcode_73(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_74(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2415,20 +2532,21 @@ static void opcode_74(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_75(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2438,20 +2556,21 @@ static void opcode_75(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_76(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2461,23 +2580,24 @@ static void opcode_76(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_77(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = ((cpu.regs.TA2 | (cpu.regs.TR << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 z = cpu.regs.A - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2487,17 +2607,18 @@ static void opcode_77(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_78(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             i32 z = cpu.regs.TA2 - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2509,17 +2630,18 @@ static void opcode_78(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_79(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.Y);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.Y);
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             i32 z = cpu.regs.TR - cpu.regs.TA;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2531,19 +2653,20 @@ static void opcode_79(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_7a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TR |= (cpu.regs.TA2 << 8);
             u32 z; cpu.regs.P.C = 0;
             u32 y = cpu.regs.TR & 0xFF;
@@ -2563,17 +2686,18 @@ static void opcode_7a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_7b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = cpu.regs.TR & 1;
             cpu.regs.TR = (carry << 7) | (cpu.regs.TR >> 1);
@@ -2581,17 +2705,18 @@ static void opcode_7b(core &cpu)
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_7c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             u32 carry = cpu.regs.P.C;
             cpu.regs.P.C = cpu.regs.A & 1;
             cpu.regs.A = (carry << 7) | (cpu.regs.A >> 1);
@@ -2602,11 +2727,12 @@ static void opcode_7c(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_7d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.A = cpu.regs.X;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -2615,14 +2741,15 @@ static void opcode_7d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_7e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             i32 z = cpu.regs.Y - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -2632,102 +2759,107 @@ static void opcode_7e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_7f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.TR = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.P.setbyte(cpu.regs.TR);
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 5: {
-            cpu.regs.PC = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.PC = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.TR = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_80(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.C = 1;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_81(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffce);
+            cpu.regs.PC = cpu.read8<M>(0xffce);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffcf);
+            cpu.regs.TR = cpu.read8<M>(0xffcf);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_82(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x10;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_83(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x10)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -2739,14 +2871,15 @@ static void opcode_83(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_84(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -2759,17 +2892,18 @@ static void opcode_84(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_85(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -2782,14 +2916,15 @@ static void opcode_85(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_86(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -2802,24 +2937,25 @@ static void opcode_86(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_87(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = cpu.regs.TA2 | (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -2832,11 +2968,12 @@ static void opcode_87(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_88(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -2849,20 +2986,21 @@ static void opcode_88(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_89(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             u32 z = (cpu.regs.TA2) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.TA2) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -2872,24 +3010,25 @@ static void opcode_89(core &cpu)
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_8a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.TA & 0x1FFF);
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.TA & 0x1FFF);
             u32 bit = (cpu.regs.TA >> cpu.regs.TR) & 1;
             cpu.regs.P.C ^= bit;
             break; }
@@ -2899,52 +3038,55 @@ static void opcode_8a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_8b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR = (cpu.regs.TR - 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_8c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.TR = (cpu.regs.TR - 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_8d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.Y = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.Y = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -2952,47 +3094,50 @@ static void opcode_8d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_8e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.TR = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.P.setbyte(cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_8f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_90(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(!cpu.regs.P.C)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -3004,65 +3149,68 @@ static void opcode_90(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_91(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffcc);
+            cpu.regs.PC = cpu.read8<M>(0xffcc);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffcd);
+            cpu.regs.TR = cpu.read8<M>(0xffcd);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_92(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xef;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_93(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x10) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -3074,17 +3222,18 @@ static void opcode_93(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_94(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -3097,20 +3246,21 @@ static void opcode_94(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_95(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -3123,20 +3273,21 @@ static void opcode_95(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_96(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -3149,23 +3300,24 @@ static void opcode_96(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_97(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = ((cpu.regs.TA2 | (cpu.regs.TR << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             u32 z = (cpu.regs.A) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.A) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -3178,17 +3330,18 @@ static void opcode_97(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_98(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             u32 z = (cpu.regs.TA2) + (cpu.regs.TR) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.TA2) ^ (cpu.regs.TR) ^ z) & 0x10) >> 4;
@@ -3198,23 +3351,24 @@ static void opcode_98(core &cpu)
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_99(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.Y);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.Y);
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             u32 z = (cpu.regs.TR) + (cpu.regs.TA) + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
             cpu.regs.P.H = (((cpu.regs.TR) ^ (cpu.regs.TA) ^ z) & 0x10) >> 4;
@@ -3224,25 +3378,26 @@ static void opcode_99(core &cpu)
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.X), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_9a(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TR |= (cpu.regs.TA2 << 8);
             cpu.regs.P.C = 1;
             i32 x, y, z;
@@ -3265,33 +3420,35 @@ static void opcode_9a(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_9b(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR = (cpu.regs.TR - 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_9c(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.A = (cpu.regs.A - 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -3300,11 +3457,12 @@ static void opcode_9c(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_9d(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.X = cpu.regs.SP;
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
@@ -3313,11 +3471,12 @@ static void opcode_9d(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_9e(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
@@ -3355,11 +3514,12 @@ static void opcode_9e(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_9f(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
@@ -3374,11 +3534,12 @@ static void opcode_9f(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a0(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.P.I = 1;
@@ -3387,65 +3548,68 @@ static void opcode_a0(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a1(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffca);
+            cpu.regs.PC = cpu.read8<M>(0xffca);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffcb);
+            cpu.regs.TR = cpu.read8<M>(0xffcb);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_a2(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x20;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_a3(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x20)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -3457,14 +3621,15 @@ static void opcode_a3(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a4(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3478,17 +3643,18 @@ static void opcode_a4(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a5(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3502,14 +3668,15 @@ static void opcode_a5(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a6(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3523,24 +3690,25 @@ static void opcode_a6(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a7(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = cpu.regs.TA2 | (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3554,11 +3722,12 @@ static void opcode_a7(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a8(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3572,20 +3741,21 @@ static void opcode_a8(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_a9(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.TA2) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3596,24 +3766,25 @@ static void opcode_a9(core &cpu)
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             break; }
         case 6: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_aa(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.TA & 0x1FFF);
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.TA & 0x1FFF);
             u32 bit = (cpu.regs.TA >> cpu.regs.TR) & 1;
             cpu.regs.P.C = bit;
             cpu.regs.TCU = 0;
@@ -3621,52 +3792,55 @@ static void opcode_aa(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ab(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR = (cpu.regs.TR + 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_ac(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA & 0xFFFF);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA & 0xFFFF);
             cpu.regs.TR = (cpu.regs.TR + 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
+            cpu.write8<M>(cpu.regs.TA & 0xFFFF, cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_ad(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             i32 z = cpu.regs.Y - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -3676,43 +3850,46 @@ static void opcode_ad(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ae(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.A = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.A = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_af(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.X), cpu.regs.A);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.A);
             cpu.regs.X = (cpu.regs.X + 1) & 0xFF;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_b0(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.P.C)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -3724,65 +3901,68 @@ static void opcode_b0(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_b1(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffc8);
+            cpu.regs.PC = cpu.read8<M>(0xffc8);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffc9);
+            cpu.regs.TR = cpu.read8<M>(0xffc9);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_b2(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xdf;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_b3(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x20) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -3794,17 +3974,18 @@ static void opcode_b3(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_b4(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3818,20 +3999,21 @@ static void opcode_b4(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_b5(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3845,20 +4027,21 @@ static void opcode_b5(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_b6(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3872,23 +4055,24 @@ static void opcode_b6(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_b7(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA = ((cpu.regs.TA2 | (cpu.regs.TR << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.A) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3902,17 +4086,18 @@ static void opcode_b7(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_b8(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             i32 yy = (~(cpu.regs.TR)) & 0xFF;
             i32 z = (cpu.regs.TA2) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3923,23 +4108,24 @@ static void opcode_b8(core &cpu)
             cpu.regs.P.Z = +((cpu.regs.TA2) == 0);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TA2);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_b9(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.Y);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.Y);
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             i32 yy = (~(cpu.regs.TA)) & 0xFF;
             i32 z = (cpu.regs.TR) + yy + cpu.regs.P.C;
             cpu.regs.P.C = +(z > 0xFF);
@@ -3950,25 +4136,26 @@ static void opcode_b9(core &cpu)
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.X), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_ba(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.A = cpu.read8D(cpu.regs.TA);
+            cpu.regs.A = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.Y = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.Y = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.P.N = (cpu.regs.Y & 0x80) >> 7;
             cpu.regs.P.Z = +(!cpu.regs.A && !cpu.regs.Y);
             cpu.regs.TCU = 0;
@@ -3976,33 +4163,35 @@ static void opcode_ba(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_bb(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR = (cpu.regs.TR + 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.TR) == 0);
             cpu.regs.P.N = ((cpu.regs.TR) & 0x80) >> 7;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_bc(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.A = (cpu.regs.A + 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -4011,22 +4200,24 @@ static void opcode_bc(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_bd(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.SP = cpu.regs.X;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_be(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             if (!cpu.regs.P.C || cpu.regs.A > 0x99) {
@@ -4044,14 +4235,15 @@ static void opcode_be(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_bf(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.A = cpu.read8D(cpu.regs.X);
+            cpu.regs.A = cpu.read8D<M>(cpu.regs.X);
             break; }
         case 4: {
             cpu.regs.X = (cpu.regs.X + 1) & 0xFF;
@@ -4062,11 +4254,12 @@ static void opcode_bf(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_c0(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.P.I = 0;
@@ -4075,65 +4268,68 @@ static void opcode_c0(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_c1(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffc6);
+            cpu.regs.PC = cpu.read8<M>(0xffc6);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffc7);
+            cpu.regs.TR = cpu.read8<M>(0xffc7);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_c2(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x40;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_c3(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x40)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -4145,88 +4341,93 @@ static void opcode_c3(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_c4(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.A);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_c5(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA, cpu.regs.A);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_c6(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.X);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.X);
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.X), cpu.regs.A);
+            cpu.write8D<M>((cpu.regs.X), cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_c7(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA2 |= (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA2);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA2);
             break; }
         case 7: {
-            cpu.write8(cpu.regs.TA2, cpu.regs.A);
+            cpu.write8<M>(cpu.regs.TA2, cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_c8(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             i32 z = cpu.regs.X - cpu.regs.TR;
             cpu.regs.P.C = +(z >= 0);
             cpu.regs.P.Z = +((z & 0xFF) == 0);
@@ -4236,89 +4437,94 @@ static void opcode_c8(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_c9(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA, cpu.regs.X);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.X);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_ca(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             cpu.regs.TA &= 0x1FFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 5: {
             cpu.regs.TA2 = (cpu.regs.TA2 & ((~(1 << cpu.regs.TR)) & 0xFF)) | (cpu.regs.P.C << cpu.regs.TR);
             break; }
         case 6: {
-            cpu.write8(cpu.regs.TA, cpu.regs.TA2);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_cb(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.Y);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.Y);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_cc(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA, cpu.regs.Y);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.Y);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_cd(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.X = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.X = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4326,27 +4532,29 @@ static void opcode_cd(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ce(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.X = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.X = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_cf(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
@@ -4371,11 +4579,12 @@ static void opcode_cf(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_d0(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(!cpu.regs.P.Z)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -4387,65 +4596,68 @@ static void opcode_d0(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_d1(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffc4);
+            cpu.regs.PC = cpu.read8<M>(0xffc4);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffc5);
+            cpu.regs.TR = cpu.read8<M>(0xffc5);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d2(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0xbf;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d3(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x40) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -4457,172 +4669,181 @@ static void opcode_d3(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_d4(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.A);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d5(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 6: {
-            cpu.write8(cpu.regs.TA, cpu.regs.A);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d6(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 6: {
-            cpu.write8(cpu.regs.TA, cpu.regs.A);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d7(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TR + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TR + 1);
             cpu.regs.TA = ((cpu.regs.TA | (cpu.regs.TA2 << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.TA);
             break; }
         case 7: {
-            cpu.write8(cpu.regs.TA, cpu.regs.A);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.A);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d8(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.X);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.X);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_d9(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.X);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.X);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_da(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.A);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.A);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA + 1), cpu.regs.Y);
+            cpu.write8D<M>((cpu.regs.TA + 1), cpu.regs.Y);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_db(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.Y);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.Y);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_dc(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.Y = (cpu.regs.Y - 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
@@ -4631,11 +4852,12 @@ static void opcode_dc(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_dd(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.A = cpu.regs.Y;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
@@ -4644,22 +4866,23 @@ static void opcode_dd(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_de(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
             break; }
         case 6: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.A != cpu.regs.TA)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -4671,11 +4894,12 @@ static void opcode_de(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_df(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             if (cpu.regs.P.C || (cpu.regs.A > 0x99)) {
@@ -4692,11 +4916,12 @@ static void opcode_df(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e0(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.P.V = 0;
             cpu.regs.P.H = 0;
             cpu.regs.TCU = 0;
@@ -4704,65 +4929,68 @@ static void opcode_e0(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e1(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffc2);
+            cpu.regs.PC = cpu.read8<M>(0xffc2);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffc3);
+            cpu.regs.TR = cpu.read8<M>(0xffc3);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_e2(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR |= 0x80;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_e3(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.TA & 0x80)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -4774,14 +5002,15 @@ static void opcode_e3(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e4(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.A = cpu.read8D(cpu.regs.TA);
+            cpu.regs.A = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4789,17 +5018,18 @@ static void opcode_e4(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e5(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.A = cpu.read8(cpu.regs.TA);
+            cpu.regs.A = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4807,14 +5037,15 @@ static void opcode_e5(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e6(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
-            cpu.regs.A = cpu.read8D(cpu.regs.X);
+            cpu.regs.A = cpu.read8D<M>(cpu.regs.X);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4822,24 +5053,25 @@ static void opcode_e6(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e7(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA + 1);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA + 1);
             cpu.regs.TA2 |= (cpu.regs.TR << 8);
             break; }
         case 6: {
-            cpu.regs.A = cpu.read8(cpu.regs.TA2);
+            cpu.regs.A = cpu.read8<M>(cpu.regs.TA2);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4847,11 +5079,12 @@ static void opcode_e7(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e8(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.A = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.A = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4859,17 +5092,18 @@ static void opcode_e8(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_e9(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.X = cpu.read8(cpu.regs.TA);
+            cpu.regs.X = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4877,36 +5111,38 @@ static void opcode_e9(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ea(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             cpu.regs.TR = (cpu.regs.TA >> 13) & 7;
             cpu.regs.TA &= 0x1FFF;
             break; }
         case 4: {
-            cpu.regs.TA2 = cpu.read8(cpu.regs.TA);
+            cpu.regs.TA2 = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.TA2 ^= (1 << cpu.regs.TR);
             break; }
         case 5: {
-            cpu.write8(cpu.regs.TA, cpu.regs.TA2);
+            cpu.write8<M>(cpu.regs.TA, cpu.regs.TA2);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_eb(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.Y = cpu.read8D(cpu.regs.TA);
+            cpu.regs.Y = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4914,17 +5150,18 @@ static void opcode_eb(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ec(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
-            cpu.regs.Y = cpu.read8(cpu.regs.TA);
+            cpu.regs.Y = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -4932,11 +5169,12 @@ static void opcode_ec(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ed(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.P.C = cpu.regs.P.C ? 0 : 1;
@@ -4945,38 +5183,40 @@ static void opcode_ed(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ee(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             cpu.regs.SP = (cpu.regs.SP + 1) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.Y = cpu.read8(0x100 + cpu.regs.SP);
+            cpu.regs.Y = cpu.read8<M>(0x100 + cpu.regs.SP);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_ef(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.WAI = 1;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 5: {
             break; }
         case 6: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 7: {
             cpu.regs.TCU = 0;
@@ -4984,11 +5224,12 @@ static void opcode_ef(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f0(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!(cpu.regs.P.Z)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -5000,65 +5241,68 @@ static void opcode_f0(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f1(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC);
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.write8(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, (cpu.regs.PC >> 8) & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 5: {
-            cpu.write8(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
+            cpu.write8<M>(0x100 + cpu.regs.SP, cpu.regs.PC & 0xFF);
             cpu.regs.SP = (cpu.regs.SP - 1) & 0xFF;
             break; }
         case 6: {
             break; }
         case 7: {
-            cpu.regs.PC = cpu.read8(0xffc0);
+            cpu.regs.PC = cpu.read8<M>(0xffc0);
             break; }
         case 8: {
-            cpu.regs.TR = cpu.read8(0xffc1);
+            cpu.regs.TR = cpu.read8<M>(0xffc1);
             cpu.regs.PC |= cpu.regs.TR << 8;
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_f2(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.TR &= 0x7f;
             break; }
         case 4: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_f3(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TA);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TA);
             break; }
         case 4: {
             break; }
         case 5: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             if (!((cpu.regs.TA & 0x80) == 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
             break; }
@@ -5070,17 +5314,18 @@ static void opcode_f3(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f4(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.A = cpu.read8D(cpu.regs.TA);
+            cpu.regs.A = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5088,20 +5333,21 @@ static void opcode_f4(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f5(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.A = cpu.read8(cpu.regs.TA);
+            cpu.regs.A = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5109,20 +5355,21 @@ static void opcode_f5(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f6(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TA += cpu.read8(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA += cpu.read8<M>(cpu.regs.PC++) << 8; cpu.regs.PC &= 0xFFFF;
             break; }
         case 4: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFFFF;
             break; }
         case 5: {
-            cpu.regs.A = cpu.read8(cpu.regs.TA);
+            cpu.regs.A = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5130,23 +5377,24 @@ static void opcode_f6(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f7(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TA = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 5: {
-            cpu.regs.TA2 = cpu.read8D(cpu.regs.TR + 1);
+            cpu.regs.TA2 = cpu.read8D<M>(cpu.regs.TR + 1);
             cpu.regs.TA = ((cpu.regs.TA | (cpu.regs.TA2 << 8)) + cpu.regs.Y) & 0xFFFF;
             break; }
         case 6: {
-            cpu.regs.A = cpu.read8(cpu.regs.TA);
+            cpu.regs.A = cpu.read8<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.A) == 0);
             cpu.regs.P.N = ((cpu.regs.A) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5154,14 +5402,15 @@ static void opcode_f7(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f8(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.X = cpu.read8D(cpu.regs.TA);
+            cpu.regs.X = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5169,17 +5418,18 @@ static void opcode_f8(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_f9(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.Y) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.X = cpu.read8D(cpu.regs.TA);
+            cpu.regs.X = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.X) == 0);
             cpu.regs.P.N = ((cpu.regs.X) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5187,36 +5437,38 @@ static void opcode_f9(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_fa(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
-            cpu.regs.TR = cpu.read8D(cpu.regs.TR);
+            cpu.regs.TR = cpu.read8D<M>(cpu.regs.TR);
             break; }
         case 4: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 5: {
-            cpu.write8D((cpu.regs.TA), cpu.regs.TR);
+            cpu.write8D<M>((cpu.regs.TA), cpu.regs.TR);
             cpu.regs.TCU = 0;
             break; }
     }
 }
 
+template<mode M>
 static void opcode_fb(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.regs.TA = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TA = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             break; }
         case 3: {
             cpu.regs.TA = (cpu.regs.TA + cpu.regs.X) & 0xFF;
             break; }
         case 4: {
-            cpu.regs.Y = cpu.read8D(cpu.regs.TA);
+            cpu.regs.Y = cpu.read8D<M>(cpu.regs.TA);
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
             cpu.regs.TCU = 0;
@@ -5224,11 +5476,12 @@ static void opcode_fb(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_fc(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.Y = (cpu.regs.Y + 1) & 0xFF;
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
@@ -5237,11 +5490,12 @@ static void opcode_fc(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_fd(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.regs.Y = cpu.regs.A;
             cpu.regs.P.Z = +((cpu.regs.Y) == 0);
             cpu.regs.P.N = ((cpu.regs.Y) & 0x80) >> 7;
@@ -5250,16 +5504,17 @@ static void opcode_fd(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_fe(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.regs.TR = cpu.read8(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
+            cpu.regs.TR = cpu.read8<M>(cpu.regs.PC++); cpu.regs.PC &= 0xFFFF;
             cpu.regs.Y = (cpu.regs.Y - 1) & 0xFF;
             if (!(cpu.regs.Y != 0)) { cpu.regs.TCU = 0; return; }
             cpu.regs.PC = (cpu.regs.PC + static_cast<u32>(static_cast<i8>(cpu.regs.TR))) & 0xFFFF;
@@ -5272,22 +5527,23 @@ static void opcode_fe(core &cpu)
     }
 }
 
+template<mode M>
 static void opcode_ff(core &cpu)
 {
     switch (cpu.regs.TCU) {
         case 2: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             cpu.STP = 1;
             break; }
         case 3: {
             break; }
         case 4: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 5: {
             break; }
         case 6: {
-            cpu.read8(cpu.regs.PC);
+            cpu.read8<M>(cpu.regs.PC);
             break; }
         case 7: {
             cpu.regs.TCU = 0;
@@ -5295,71 +5551,205 @@ static void opcode_ff(core &cpu)
     }
 }
 
-ins_func decoded_opcodes[0x100] = {
-    &opcode_00, &opcode_01, &opcode_02, &opcode_03,
-    &opcode_04, &opcode_05, &opcode_06, &opcode_07,
-    &opcode_08, &opcode_09, &opcode_0a, &opcode_0b,
-    &opcode_0c, &opcode_0d, &opcode_0e, &opcode_0f,
-    &opcode_10, &opcode_11, &opcode_12, &opcode_13,
-    &opcode_14, &opcode_15, &opcode_16, &opcode_17,
-    &opcode_18, &opcode_19, &opcode_1a, &opcode_1b,
-    &opcode_1c, &opcode_1d, &opcode_1e, &opcode_1f,
-    &opcode_20, &opcode_21, &opcode_22, &opcode_23,
-    &opcode_24, &opcode_25, &opcode_26, &opcode_27,
-    &opcode_28, &opcode_29, &opcode_2a, &opcode_2b,
-    &opcode_2c, &opcode_2d, &opcode_2e, &opcode_2f,
-    &opcode_30, &opcode_31, &opcode_32, &opcode_33,
-    &opcode_34, &opcode_35, &opcode_36, &opcode_37,
-    &opcode_38, &opcode_39, &opcode_3a, &opcode_3b,
-    &opcode_3c, &opcode_3d, &opcode_3e, &opcode_3f,
-    &opcode_40, &opcode_41, &opcode_42, &opcode_43,
-    &opcode_44, &opcode_45, &opcode_46, &opcode_47,
-    &opcode_48, &opcode_49, &opcode_4a, &opcode_4b,
-    &opcode_4c, &opcode_4d, &opcode_4e, &opcode_4f,
-    &opcode_50, &opcode_51, &opcode_52, &opcode_53,
-    &opcode_54, &opcode_55, &opcode_56, &opcode_57,
-    &opcode_58, &opcode_59, &opcode_5a, &opcode_5b,
-    &opcode_5c, &opcode_5d, &opcode_5e, &opcode_5f,
-    &opcode_60, &opcode_61, &opcode_62, &opcode_63,
-    &opcode_64, &opcode_65, &opcode_66, &opcode_67,
-    &opcode_68, &opcode_69, &opcode_6a, &opcode_6b,
-    &opcode_6c, &opcode_6d, &opcode_6e, &opcode_6f,
-    &opcode_70, &opcode_71, &opcode_72, &opcode_73,
-    &opcode_74, &opcode_75, &opcode_76, &opcode_77,
-    &opcode_78, &opcode_79, &opcode_7a, &opcode_7b,
-    &opcode_7c, &opcode_7d, &opcode_7e, &opcode_7f,
-    &opcode_80, &opcode_81, &opcode_82, &opcode_83,
-    &opcode_84, &opcode_85, &opcode_86, &opcode_87,
-    &opcode_88, &opcode_89, &opcode_8a, &opcode_8b,
-    &opcode_8c, &opcode_8d, &opcode_8e, &opcode_8f,
-    &opcode_90, &opcode_91, &opcode_92, &opcode_93,
-    &opcode_94, &opcode_95, &opcode_96, &opcode_97,
-    &opcode_98, &opcode_99, &opcode_9a, &opcode_9b,
-    &opcode_9c, &opcode_9d, &opcode_9e, &opcode_9f,
-    &opcode_a0, &opcode_a1, &opcode_a2, &opcode_a3,
-    &opcode_a4, &opcode_a5, &opcode_a6, &opcode_a7,
-    &opcode_a8, &opcode_a9, &opcode_aa, &opcode_ab,
-    &opcode_ac, &opcode_ad, &opcode_ae, &opcode_af,
-    &opcode_b0, &opcode_b1, &opcode_b2, &opcode_b3,
-    &opcode_b4, &opcode_b5, &opcode_b6, &opcode_b7,
-    &opcode_b8, &opcode_b9, &opcode_ba, &opcode_bb,
-    &opcode_bc, &opcode_bd, &opcode_be, &opcode_bf,
-    &opcode_c0, &opcode_c1, &opcode_c2, &opcode_c3,
-    &opcode_c4, &opcode_c5, &opcode_c6, &opcode_c7,
-    &opcode_c8, &opcode_c9, &opcode_ca, &opcode_cb,
-    &opcode_cc, &opcode_cd, &opcode_ce, &opcode_cf,
-    &opcode_d0, &opcode_d1, &opcode_d2, &opcode_d3,
-    &opcode_d4, &opcode_d5, &opcode_d6, &opcode_d7,
-    &opcode_d8, &opcode_d9, &opcode_da, &opcode_db,
-    &opcode_dc, &opcode_dd, &opcode_de, &opcode_df,
-    &opcode_e0, &opcode_e1, &opcode_e2, &opcode_e3,
-    &opcode_e4, &opcode_e5, &opcode_e6, &opcode_e7,
-    &opcode_e8, &opcode_e9, &opcode_ea, &opcode_eb,
-    &opcode_ec, &opcode_ed, &opcode_ee, &opcode_ef,
-    &opcode_f0, &opcode_f1, &opcode_f2, &opcode_f3,
-    &opcode_f4, &opcode_f5, &opcode_f6, &opcode_f7,
-    &opcode_f8, &opcode_f9, &opcode_fa, &opcode_fb,
-    &opcode_fc, &opcode_fd, &opcode_fe, &opcode_ff,
+const ins_func decoded_opcodes[3][0x100] = {
+    {
+        &opcode_00<mode::plain>, &opcode_01<mode::plain>, &opcode_02<mode::plain>, &opcode_03<mode::plain>,
+        &opcode_04<mode::plain>, &opcode_05<mode::plain>, &opcode_06<mode::plain>, &opcode_07<mode::plain>,
+        &opcode_08<mode::plain>, &opcode_09<mode::plain>, &opcode_0a<mode::plain>, &opcode_0b<mode::plain>,
+        &opcode_0c<mode::plain>, &opcode_0d<mode::plain>, &opcode_0e<mode::plain>, &opcode_0f<mode::plain>,
+        &opcode_10<mode::plain>, &opcode_11<mode::plain>, &opcode_12<mode::plain>, &opcode_13<mode::plain>,
+        &opcode_14<mode::plain>, &opcode_15<mode::plain>, &opcode_16<mode::plain>, &opcode_17<mode::plain>,
+        &opcode_18<mode::plain>, &opcode_19<mode::plain>, &opcode_1a<mode::plain>, &opcode_1b<mode::plain>,
+        &opcode_1c<mode::plain>, &opcode_1d<mode::plain>, &opcode_1e<mode::plain>, &opcode_1f<mode::plain>,
+        &opcode_20<mode::plain>, &opcode_21<mode::plain>, &opcode_22<mode::plain>, &opcode_23<mode::plain>,
+        &opcode_24<mode::plain>, &opcode_25<mode::plain>, &opcode_26<mode::plain>, &opcode_27<mode::plain>,
+        &opcode_28<mode::plain>, &opcode_29<mode::plain>, &opcode_2a<mode::plain>, &opcode_2b<mode::plain>,
+        &opcode_2c<mode::plain>, &opcode_2d<mode::plain>, &opcode_2e<mode::plain>, &opcode_2f<mode::plain>,
+        &opcode_30<mode::plain>, &opcode_31<mode::plain>, &opcode_32<mode::plain>, &opcode_33<mode::plain>,
+        &opcode_34<mode::plain>, &opcode_35<mode::plain>, &opcode_36<mode::plain>, &opcode_37<mode::plain>,
+        &opcode_38<mode::plain>, &opcode_39<mode::plain>, &opcode_3a<mode::plain>, &opcode_3b<mode::plain>,
+        &opcode_3c<mode::plain>, &opcode_3d<mode::plain>, &opcode_3e<mode::plain>, &opcode_3f<mode::plain>,
+        &opcode_40<mode::plain>, &opcode_41<mode::plain>, &opcode_42<mode::plain>, &opcode_43<mode::plain>,
+        &opcode_44<mode::plain>, &opcode_45<mode::plain>, &opcode_46<mode::plain>, &opcode_47<mode::plain>,
+        &opcode_48<mode::plain>, &opcode_49<mode::plain>, &opcode_4a<mode::plain>, &opcode_4b<mode::plain>,
+        &opcode_4c<mode::plain>, &opcode_4d<mode::plain>, &opcode_4e<mode::plain>, &opcode_4f<mode::plain>,
+        &opcode_50<mode::plain>, &opcode_51<mode::plain>, &opcode_52<mode::plain>, &opcode_53<mode::plain>,
+        &opcode_54<mode::plain>, &opcode_55<mode::plain>, &opcode_56<mode::plain>, &opcode_57<mode::plain>,
+        &opcode_58<mode::plain>, &opcode_59<mode::plain>, &opcode_5a<mode::plain>, &opcode_5b<mode::plain>,
+        &opcode_5c<mode::plain>, &opcode_5d<mode::plain>, &opcode_5e<mode::plain>, &opcode_5f<mode::plain>,
+        &opcode_60<mode::plain>, &opcode_61<mode::plain>, &opcode_62<mode::plain>, &opcode_63<mode::plain>,
+        &opcode_64<mode::plain>, &opcode_65<mode::plain>, &opcode_66<mode::plain>, &opcode_67<mode::plain>,
+        &opcode_68<mode::plain>, &opcode_69<mode::plain>, &opcode_6a<mode::plain>, &opcode_6b<mode::plain>,
+        &opcode_6c<mode::plain>, &opcode_6d<mode::plain>, &opcode_6e<mode::plain>, &opcode_6f<mode::plain>,
+        &opcode_70<mode::plain>, &opcode_71<mode::plain>, &opcode_72<mode::plain>, &opcode_73<mode::plain>,
+        &opcode_74<mode::plain>, &opcode_75<mode::plain>, &opcode_76<mode::plain>, &opcode_77<mode::plain>,
+        &opcode_78<mode::plain>, &opcode_79<mode::plain>, &opcode_7a<mode::plain>, &opcode_7b<mode::plain>,
+        &opcode_7c<mode::plain>, &opcode_7d<mode::plain>, &opcode_7e<mode::plain>, &opcode_7f<mode::plain>,
+        &opcode_80<mode::plain>, &opcode_81<mode::plain>, &opcode_82<mode::plain>, &opcode_83<mode::plain>,
+        &opcode_84<mode::plain>, &opcode_85<mode::plain>, &opcode_86<mode::plain>, &opcode_87<mode::plain>,
+        &opcode_88<mode::plain>, &opcode_89<mode::plain>, &opcode_8a<mode::plain>, &opcode_8b<mode::plain>,
+        &opcode_8c<mode::plain>, &opcode_8d<mode::plain>, &opcode_8e<mode::plain>, &opcode_8f<mode::plain>,
+        &opcode_90<mode::plain>, &opcode_91<mode::plain>, &opcode_92<mode::plain>, &opcode_93<mode::plain>,
+        &opcode_94<mode::plain>, &opcode_95<mode::plain>, &opcode_96<mode::plain>, &opcode_97<mode::plain>,
+        &opcode_98<mode::plain>, &opcode_99<mode::plain>, &opcode_9a<mode::plain>, &opcode_9b<mode::plain>,
+        &opcode_9c<mode::plain>, &opcode_9d<mode::plain>, &opcode_9e<mode::plain>, &opcode_9f<mode::plain>,
+        &opcode_a0<mode::plain>, &opcode_a1<mode::plain>, &opcode_a2<mode::plain>, &opcode_a3<mode::plain>,
+        &opcode_a4<mode::plain>, &opcode_a5<mode::plain>, &opcode_a6<mode::plain>, &opcode_a7<mode::plain>,
+        &opcode_a8<mode::plain>, &opcode_a9<mode::plain>, &opcode_aa<mode::plain>, &opcode_ab<mode::plain>,
+        &opcode_ac<mode::plain>, &opcode_ad<mode::plain>, &opcode_ae<mode::plain>, &opcode_af<mode::plain>,
+        &opcode_b0<mode::plain>, &opcode_b1<mode::plain>, &opcode_b2<mode::plain>, &opcode_b3<mode::plain>,
+        &opcode_b4<mode::plain>, &opcode_b5<mode::plain>, &opcode_b6<mode::plain>, &opcode_b7<mode::plain>,
+        &opcode_b8<mode::plain>, &opcode_b9<mode::plain>, &opcode_ba<mode::plain>, &opcode_bb<mode::plain>,
+        &opcode_bc<mode::plain>, &opcode_bd<mode::plain>, &opcode_be<mode::plain>, &opcode_bf<mode::plain>,
+        &opcode_c0<mode::plain>, &opcode_c1<mode::plain>, &opcode_c2<mode::plain>, &opcode_c3<mode::plain>,
+        &opcode_c4<mode::plain>, &opcode_c5<mode::plain>, &opcode_c6<mode::plain>, &opcode_c7<mode::plain>,
+        &opcode_c8<mode::plain>, &opcode_c9<mode::plain>, &opcode_ca<mode::plain>, &opcode_cb<mode::plain>,
+        &opcode_cc<mode::plain>, &opcode_cd<mode::plain>, &opcode_ce<mode::plain>, &opcode_cf<mode::plain>,
+        &opcode_d0<mode::plain>, &opcode_d1<mode::plain>, &opcode_d2<mode::plain>, &opcode_d3<mode::plain>,
+        &opcode_d4<mode::plain>, &opcode_d5<mode::plain>, &opcode_d6<mode::plain>, &opcode_d7<mode::plain>,
+        &opcode_d8<mode::plain>, &opcode_d9<mode::plain>, &opcode_da<mode::plain>, &opcode_db<mode::plain>,
+        &opcode_dc<mode::plain>, &opcode_dd<mode::plain>, &opcode_de<mode::plain>, &opcode_df<mode::plain>,
+        &opcode_e0<mode::plain>, &opcode_e1<mode::plain>, &opcode_e2<mode::plain>, &opcode_e3<mode::plain>,
+        &opcode_e4<mode::plain>, &opcode_e5<mode::plain>, &opcode_e6<mode::plain>, &opcode_e7<mode::plain>,
+        &opcode_e8<mode::plain>, &opcode_e9<mode::plain>, &opcode_ea<mode::plain>, &opcode_eb<mode::plain>,
+        &opcode_ec<mode::plain>, &opcode_ed<mode::plain>, &opcode_ee<mode::plain>, &opcode_ef<mode::plain>,
+        &opcode_f0<mode::plain>, &opcode_f1<mode::plain>, &opcode_f2<mode::plain>, &opcode_f3<mode::plain>,
+        &opcode_f4<mode::plain>, &opcode_f5<mode::plain>, &opcode_f6<mode::plain>, &opcode_f7<mode::plain>,
+        &opcode_f8<mode::plain>, &opcode_f9<mode::plain>, &opcode_fa<mode::plain>, &opcode_fb<mode::plain>,
+        &opcode_fc<mode::plain>, &opcode_fd<mode::plain>, &opcode_fe<mode::plain>, &opcode_ff<mode::plain>,
+    },
+    {
+        &opcode_00<mode::debug>, &opcode_01<mode::debug>, &opcode_02<mode::debug>, &opcode_03<mode::debug>,
+        &opcode_04<mode::debug>, &opcode_05<mode::debug>, &opcode_06<mode::debug>, &opcode_07<mode::debug>,
+        &opcode_08<mode::debug>, &opcode_09<mode::debug>, &opcode_0a<mode::debug>, &opcode_0b<mode::debug>,
+        &opcode_0c<mode::debug>, &opcode_0d<mode::debug>, &opcode_0e<mode::debug>, &opcode_0f<mode::debug>,
+        &opcode_10<mode::debug>, &opcode_11<mode::debug>, &opcode_12<mode::debug>, &opcode_13<mode::debug>,
+        &opcode_14<mode::debug>, &opcode_15<mode::debug>, &opcode_16<mode::debug>, &opcode_17<mode::debug>,
+        &opcode_18<mode::debug>, &opcode_19<mode::debug>, &opcode_1a<mode::debug>, &opcode_1b<mode::debug>,
+        &opcode_1c<mode::debug>, &opcode_1d<mode::debug>, &opcode_1e<mode::debug>, &opcode_1f<mode::debug>,
+        &opcode_20<mode::debug>, &opcode_21<mode::debug>, &opcode_22<mode::debug>, &opcode_23<mode::debug>,
+        &opcode_24<mode::debug>, &opcode_25<mode::debug>, &opcode_26<mode::debug>, &opcode_27<mode::debug>,
+        &opcode_28<mode::debug>, &opcode_29<mode::debug>, &opcode_2a<mode::debug>, &opcode_2b<mode::debug>,
+        &opcode_2c<mode::debug>, &opcode_2d<mode::debug>, &opcode_2e<mode::debug>, &opcode_2f<mode::debug>,
+        &opcode_30<mode::debug>, &opcode_31<mode::debug>, &opcode_32<mode::debug>, &opcode_33<mode::debug>,
+        &opcode_34<mode::debug>, &opcode_35<mode::debug>, &opcode_36<mode::debug>, &opcode_37<mode::debug>,
+        &opcode_38<mode::debug>, &opcode_39<mode::debug>, &opcode_3a<mode::debug>, &opcode_3b<mode::debug>,
+        &opcode_3c<mode::debug>, &opcode_3d<mode::debug>, &opcode_3e<mode::debug>, &opcode_3f<mode::debug>,
+        &opcode_40<mode::debug>, &opcode_41<mode::debug>, &opcode_42<mode::debug>, &opcode_43<mode::debug>,
+        &opcode_44<mode::debug>, &opcode_45<mode::debug>, &opcode_46<mode::debug>, &opcode_47<mode::debug>,
+        &opcode_48<mode::debug>, &opcode_49<mode::debug>, &opcode_4a<mode::debug>, &opcode_4b<mode::debug>,
+        &opcode_4c<mode::debug>, &opcode_4d<mode::debug>, &opcode_4e<mode::debug>, &opcode_4f<mode::debug>,
+        &opcode_50<mode::debug>, &opcode_51<mode::debug>, &opcode_52<mode::debug>, &opcode_53<mode::debug>,
+        &opcode_54<mode::debug>, &opcode_55<mode::debug>, &opcode_56<mode::debug>, &opcode_57<mode::debug>,
+        &opcode_58<mode::debug>, &opcode_59<mode::debug>, &opcode_5a<mode::debug>, &opcode_5b<mode::debug>,
+        &opcode_5c<mode::debug>, &opcode_5d<mode::debug>, &opcode_5e<mode::debug>, &opcode_5f<mode::debug>,
+        &opcode_60<mode::debug>, &opcode_61<mode::debug>, &opcode_62<mode::debug>, &opcode_63<mode::debug>,
+        &opcode_64<mode::debug>, &opcode_65<mode::debug>, &opcode_66<mode::debug>, &opcode_67<mode::debug>,
+        &opcode_68<mode::debug>, &opcode_69<mode::debug>, &opcode_6a<mode::debug>, &opcode_6b<mode::debug>,
+        &opcode_6c<mode::debug>, &opcode_6d<mode::debug>, &opcode_6e<mode::debug>, &opcode_6f<mode::debug>,
+        &opcode_70<mode::debug>, &opcode_71<mode::debug>, &opcode_72<mode::debug>, &opcode_73<mode::debug>,
+        &opcode_74<mode::debug>, &opcode_75<mode::debug>, &opcode_76<mode::debug>, &opcode_77<mode::debug>,
+        &opcode_78<mode::debug>, &opcode_79<mode::debug>, &opcode_7a<mode::debug>, &opcode_7b<mode::debug>,
+        &opcode_7c<mode::debug>, &opcode_7d<mode::debug>, &opcode_7e<mode::debug>, &opcode_7f<mode::debug>,
+        &opcode_80<mode::debug>, &opcode_81<mode::debug>, &opcode_82<mode::debug>, &opcode_83<mode::debug>,
+        &opcode_84<mode::debug>, &opcode_85<mode::debug>, &opcode_86<mode::debug>, &opcode_87<mode::debug>,
+        &opcode_88<mode::debug>, &opcode_89<mode::debug>, &opcode_8a<mode::debug>, &opcode_8b<mode::debug>,
+        &opcode_8c<mode::debug>, &opcode_8d<mode::debug>, &opcode_8e<mode::debug>, &opcode_8f<mode::debug>,
+        &opcode_90<mode::debug>, &opcode_91<mode::debug>, &opcode_92<mode::debug>, &opcode_93<mode::debug>,
+        &opcode_94<mode::debug>, &opcode_95<mode::debug>, &opcode_96<mode::debug>, &opcode_97<mode::debug>,
+        &opcode_98<mode::debug>, &opcode_99<mode::debug>, &opcode_9a<mode::debug>, &opcode_9b<mode::debug>,
+        &opcode_9c<mode::debug>, &opcode_9d<mode::debug>, &opcode_9e<mode::debug>, &opcode_9f<mode::debug>,
+        &opcode_a0<mode::debug>, &opcode_a1<mode::debug>, &opcode_a2<mode::debug>, &opcode_a3<mode::debug>,
+        &opcode_a4<mode::debug>, &opcode_a5<mode::debug>, &opcode_a6<mode::debug>, &opcode_a7<mode::debug>,
+        &opcode_a8<mode::debug>, &opcode_a9<mode::debug>, &opcode_aa<mode::debug>, &opcode_ab<mode::debug>,
+        &opcode_ac<mode::debug>, &opcode_ad<mode::debug>, &opcode_ae<mode::debug>, &opcode_af<mode::debug>,
+        &opcode_b0<mode::debug>, &opcode_b1<mode::debug>, &opcode_b2<mode::debug>, &opcode_b3<mode::debug>,
+        &opcode_b4<mode::debug>, &opcode_b5<mode::debug>, &opcode_b6<mode::debug>, &opcode_b7<mode::debug>,
+        &opcode_b8<mode::debug>, &opcode_b9<mode::debug>, &opcode_ba<mode::debug>, &opcode_bb<mode::debug>,
+        &opcode_bc<mode::debug>, &opcode_bd<mode::debug>, &opcode_be<mode::debug>, &opcode_bf<mode::debug>,
+        &opcode_c0<mode::debug>, &opcode_c1<mode::debug>, &opcode_c2<mode::debug>, &opcode_c3<mode::debug>,
+        &opcode_c4<mode::debug>, &opcode_c5<mode::debug>, &opcode_c6<mode::debug>, &opcode_c7<mode::debug>,
+        &opcode_c8<mode::debug>, &opcode_c9<mode::debug>, &opcode_ca<mode::debug>, &opcode_cb<mode::debug>,
+        &opcode_cc<mode::debug>, &opcode_cd<mode::debug>, &opcode_ce<mode::debug>, &opcode_cf<mode::debug>,
+        &opcode_d0<mode::debug>, &opcode_d1<mode::debug>, &opcode_d2<mode::debug>, &opcode_d3<mode::debug>,
+        &opcode_d4<mode::debug>, &opcode_d5<mode::debug>, &opcode_d6<mode::debug>, &opcode_d7<mode::debug>,
+        &opcode_d8<mode::debug>, &opcode_d9<mode::debug>, &opcode_da<mode::debug>, &opcode_db<mode::debug>,
+        &opcode_dc<mode::debug>, &opcode_dd<mode::debug>, &opcode_de<mode::debug>, &opcode_df<mode::debug>,
+        &opcode_e0<mode::debug>, &opcode_e1<mode::debug>, &opcode_e2<mode::debug>, &opcode_e3<mode::debug>,
+        &opcode_e4<mode::debug>, &opcode_e5<mode::debug>, &opcode_e6<mode::debug>, &opcode_e7<mode::debug>,
+        &opcode_e8<mode::debug>, &opcode_e9<mode::debug>, &opcode_ea<mode::debug>, &opcode_eb<mode::debug>,
+        &opcode_ec<mode::debug>, &opcode_ed<mode::debug>, &opcode_ee<mode::debug>, &opcode_ef<mode::debug>,
+        &opcode_f0<mode::debug>, &opcode_f1<mode::debug>, &opcode_f2<mode::debug>, &opcode_f3<mode::debug>,
+        &opcode_f4<mode::debug>, &opcode_f5<mode::debug>, &opcode_f6<mode::debug>, &opcode_f7<mode::debug>,
+        &opcode_f8<mode::debug>, &opcode_f9<mode::debug>, &opcode_fa<mode::debug>, &opcode_fb<mode::debug>,
+        &opcode_fc<mode::debug>, &opcode_fd<mode::debug>, &opcode_fe<mode::debug>, &opcode_ff<mode::debug>,
+    },
+    {
+        &opcode_00<mode::test>, &opcode_01<mode::test>, &opcode_02<mode::test>, &opcode_03<mode::test>,
+        &opcode_04<mode::test>, &opcode_05<mode::test>, &opcode_06<mode::test>, &opcode_07<mode::test>,
+        &opcode_08<mode::test>, &opcode_09<mode::test>, &opcode_0a<mode::test>, &opcode_0b<mode::test>,
+        &opcode_0c<mode::test>, &opcode_0d<mode::test>, &opcode_0e<mode::test>, &opcode_0f<mode::test>,
+        &opcode_10<mode::test>, &opcode_11<mode::test>, &opcode_12<mode::test>, &opcode_13<mode::test>,
+        &opcode_14<mode::test>, &opcode_15<mode::test>, &opcode_16<mode::test>, &opcode_17<mode::test>,
+        &opcode_18<mode::test>, &opcode_19<mode::test>, &opcode_1a<mode::test>, &opcode_1b<mode::test>,
+        &opcode_1c<mode::test>, &opcode_1d<mode::test>, &opcode_1e<mode::test>, &opcode_1f<mode::test>,
+        &opcode_20<mode::test>, &opcode_21<mode::test>, &opcode_22<mode::test>, &opcode_23<mode::test>,
+        &opcode_24<mode::test>, &opcode_25<mode::test>, &opcode_26<mode::test>, &opcode_27<mode::test>,
+        &opcode_28<mode::test>, &opcode_29<mode::test>, &opcode_2a<mode::test>, &opcode_2b<mode::test>,
+        &opcode_2c<mode::test>, &opcode_2d<mode::test>, &opcode_2e<mode::test>, &opcode_2f<mode::test>,
+        &opcode_30<mode::test>, &opcode_31<mode::test>, &opcode_32<mode::test>, &opcode_33<mode::test>,
+        &opcode_34<mode::test>, &opcode_35<mode::test>, &opcode_36<mode::test>, &opcode_37<mode::test>,
+        &opcode_38<mode::test>, &opcode_39<mode::test>, &opcode_3a<mode::test>, &opcode_3b<mode::test>,
+        &opcode_3c<mode::test>, &opcode_3d<mode::test>, &opcode_3e<mode::test>, &opcode_3f<mode::test>,
+        &opcode_40<mode::test>, &opcode_41<mode::test>, &opcode_42<mode::test>, &opcode_43<mode::test>,
+        &opcode_44<mode::test>, &opcode_45<mode::test>, &opcode_46<mode::test>, &opcode_47<mode::test>,
+        &opcode_48<mode::test>, &opcode_49<mode::test>, &opcode_4a<mode::test>, &opcode_4b<mode::test>,
+        &opcode_4c<mode::test>, &opcode_4d<mode::test>, &opcode_4e<mode::test>, &opcode_4f<mode::test>,
+        &opcode_50<mode::test>, &opcode_51<mode::test>, &opcode_52<mode::test>, &opcode_53<mode::test>,
+        &opcode_54<mode::test>, &opcode_55<mode::test>, &opcode_56<mode::test>, &opcode_57<mode::test>,
+        &opcode_58<mode::test>, &opcode_59<mode::test>, &opcode_5a<mode::test>, &opcode_5b<mode::test>,
+        &opcode_5c<mode::test>, &opcode_5d<mode::test>, &opcode_5e<mode::test>, &opcode_5f<mode::test>,
+        &opcode_60<mode::test>, &opcode_61<mode::test>, &opcode_62<mode::test>, &opcode_63<mode::test>,
+        &opcode_64<mode::test>, &opcode_65<mode::test>, &opcode_66<mode::test>, &opcode_67<mode::test>,
+        &opcode_68<mode::test>, &opcode_69<mode::test>, &opcode_6a<mode::test>, &opcode_6b<mode::test>,
+        &opcode_6c<mode::test>, &opcode_6d<mode::test>, &opcode_6e<mode::test>, &opcode_6f<mode::test>,
+        &opcode_70<mode::test>, &opcode_71<mode::test>, &opcode_72<mode::test>, &opcode_73<mode::test>,
+        &opcode_74<mode::test>, &opcode_75<mode::test>, &opcode_76<mode::test>, &opcode_77<mode::test>,
+        &opcode_78<mode::test>, &opcode_79<mode::test>, &opcode_7a<mode::test>, &opcode_7b<mode::test>,
+        &opcode_7c<mode::test>, &opcode_7d<mode::test>, &opcode_7e<mode::test>, &opcode_7f<mode::test>,
+        &opcode_80<mode::test>, &opcode_81<mode::test>, &opcode_82<mode::test>, &opcode_83<mode::test>,
+        &opcode_84<mode::test>, &opcode_85<mode::test>, &opcode_86<mode::test>, &opcode_87<mode::test>,
+        &opcode_88<mode::test>, &opcode_89<mode::test>, &opcode_8a<mode::test>, &opcode_8b<mode::test>,
+        &opcode_8c<mode::test>, &opcode_8d<mode::test>, &opcode_8e<mode::test>, &opcode_8f<mode::test>,
+        &opcode_90<mode::test>, &opcode_91<mode::test>, &opcode_92<mode::test>, &opcode_93<mode::test>,
+        &opcode_94<mode::test>, &opcode_95<mode::test>, &opcode_96<mode::test>, &opcode_97<mode::test>,
+        &opcode_98<mode::test>, &opcode_99<mode::test>, &opcode_9a<mode::test>, &opcode_9b<mode::test>,
+        &opcode_9c<mode::test>, &opcode_9d<mode::test>, &opcode_9e<mode::test>, &opcode_9f<mode::test>,
+        &opcode_a0<mode::test>, &opcode_a1<mode::test>, &opcode_a2<mode::test>, &opcode_a3<mode::test>,
+        &opcode_a4<mode::test>, &opcode_a5<mode::test>, &opcode_a6<mode::test>, &opcode_a7<mode::test>,
+        &opcode_a8<mode::test>, &opcode_a9<mode::test>, &opcode_aa<mode::test>, &opcode_ab<mode::test>,
+        &opcode_ac<mode::test>, &opcode_ad<mode::test>, &opcode_ae<mode::test>, &opcode_af<mode::test>,
+        &opcode_b0<mode::test>, &opcode_b1<mode::test>, &opcode_b2<mode::test>, &opcode_b3<mode::test>,
+        &opcode_b4<mode::test>, &opcode_b5<mode::test>, &opcode_b6<mode::test>, &opcode_b7<mode::test>,
+        &opcode_b8<mode::test>, &opcode_b9<mode::test>, &opcode_ba<mode::test>, &opcode_bb<mode::test>,
+        &opcode_bc<mode::test>, &opcode_bd<mode::test>, &opcode_be<mode::test>, &opcode_bf<mode::test>,
+        &opcode_c0<mode::test>, &opcode_c1<mode::test>, &opcode_c2<mode::test>, &opcode_c3<mode::test>,
+        &opcode_c4<mode::test>, &opcode_c5<mode::test>, &opcode_c6<mode::test>, &opcode_c7<mode::test>,
+        &opcode_c8<mode::test>, &opcode_c9<mode::test>, &opcode_ca<mode::test>, &opcode_cb<mode::test>,
+        &opcode_cc<mode::test>, &opcode_cd<mode::test>, &opcode_ce<mode::test>, &opcode_cf<mode::test>,
+        &opcode_d0<mode::test>, &opcode_d1<mode::test>, &opcode_d2<mode::test>, &opcode_d3<mode::test>,
+        &opcode_d4<mode::test>, &opcode_d5<mode::test>, &opcode_d6<mode::test>, &opcode_d7<mode::test>,
+        &opcode_d8<mode::test>, &opcode_d9<mode::test>, &opcode_da<mode::test>, &opcode_db<mode::test>,
+        &opcode_dc<mode::test>, &opcode_dd<mode::test>, &opcode_de<mode::test>, &opcode_df<mode::test>,
+        &opcode_e0<mode::test>, &opcode_e1<mode::test>, &opcode_e2<mode::test>, &opcode_e3<mode::test>,
+        &opcode_e4<mode::test>, &opcode_e5<mode::test>, &opcode_e6<mode::test>, &opcode_e7<mode::test>,
+        &opcode_e8<mode::test>, &opcode_e9<mode::test>, &opcode_ea<mode::test>, &opcode_eb<mode::test>,
+        &opcode_ec<mode::test>, &opcode_ed<mode::test>, &opcode_ee<mode::test>, &opcode_ef<mode::test>,
+        &opcode_f0<mode::test>, &opcode_f1<mode::test>, &opcode_f2<mode::test>, &opcode_f3<mode::test>,
+        &opcode_f4<mode::test>, &opcode_f5<mode::test>, &opcode_f6<mode::test>, &opcode_f7<mode::test>,
+        &opcode_f8<mode::test>, &opcode_f9<mode::test>, &opcode_fa<mode::test>, &opcode_fb<mode::test>,
+        &opcode_fc<mode::test>, &opcode_fd<mode::test>, &opcode_fe<mode::test>, &opcode_ff<mode::test>,
+    },
 };
 
 }
