@@ -469,6 +469,7 @@ u32 core::finish_frame()
 
     u64 old_clock = clock.master_cycle_count;
     //scheduler.run_for_cycles(clock.cycles_left_this_frame);
+    select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true>(2);
     else scheduler.run_til_tag<false>(2);
     u64 diff = clock.master_cycle_count - old_clock;
@@ -647,6 +648,7 @@ u32 core::finish_scanline()
 u32 core::step_master(u32 howmany)
 {
     cycles_left = 0;
+    select_debug_handlers(::dbg.do_debug);
     scheduler.run_for_cycles(howmany);
     return 0;
 }

@@ -324,6 +324,7 @@ void core::add_to_console(u32 ch)
     //printf("%c", ch);
 }
 
+template<bool do_debug>
 void core::exception(u32 code, u32 cop0)
 {
     CAUSE c;
@@ -358,7 +359,7 @@ void core::exception(u32 code, u32 cop0)
         c.CE = (regs.COP0[RCR_Cause] >> 28) & 3;
     }
 
-    dbglog_exception(code, vector, raddr);
+    if constexpr (do_debug) dbglog_exception(code, vector, raddr);
     delay.branch[0] = {};
     delay.branch[1] = {};
     regs.PC = vector;
@@ -383,7 +384,7 @@ void core::decode(u32 IR)
 template<bool do_debug> bool core::fetch_and_decode()
 {
     if (regs.PC & 3) {
-        exception(4, 0);
+        exception<do_debug>(4, 0);
         return false;
     }
     regs.IR = fetch<do_debug>(regs.PC);
@@ -526,7 +527,7 @@ template<bool do_debug> void core::check_IRQ()
             wait_for(gte.clock_end);
             gte.command(ni, current_clock());
         }
-        exception(0, 0);
+        exception<do_debug>(0, 0);
         after_ins<do_debug>();
     }
 }
@@ -608,6 +609,7 @@ void core::update_I_STAT()
     pins.IRQ = (io.I_STAT->IF & io.I_MASK) != 0;
 }
 
+template<bool do_debug>
 void core::write_reg(u32 addr, u8 sz, u32 val)
 {
     u32 l3 = addr & 3;
@@ -616,7 +618,7 @@ void core::write_reg(u32 addr, u8 sz, u32 val)
     switch(addr) {
         case 0x1F801070: // I_STAT write
             //printf("\nwrite I_STAT %04x current:%04llx", val, io.I_STAT->IF);
-            dbgloglog(trace.I_STAT_write, DBGLS_INFO, "IRQs acked: %04x", val & io.I_STAT->IF);
+            if constexpr (do_debug) dbgloglog(trace.I_STAT_write, DBGLS_INFO, "IRQs acked: %04x", val & io.I_STAT->IF);
             io.I_STAT->mask(val);
             update_I_STAT();
             return;
@@ -782,4 +784,8 @@ template void core::instruction<false>();
 template void core::instruction<true>();
 template void core::check_IRQ<false>();
 template void core::check_IRQ<true>();
+template void core::exception<false>(u32 code, u32 cop0);
+template void core::exception<true>(u32 code, u32 cop0);
+template void core::write_reg<false>(u32 addr, u8 sz, u32 val);
+template void core::write_reg<true>(u32 addr, u8 sz, u32 val);
 }

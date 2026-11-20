@@ -95,7 +95,10 @@ struct core : jsm_system {
     void setup_dotclock();
     void kernel_call_hook();
     void dotclock_change();
-    void set_irq(IRQ from, u32 level);
+    void set_irq(IRQ from, u32 level) { (this->*set_irq_handler)(from, level); }
+    template<bool do_debug> void set_irq_as(IRQ from, u32 level);
+    void (core::*set_irq_handler)(IRQ from, u32 level){&core::set_irq_as<false>};
+    void select_debug_handlers(bool do_debug);
     void schedule_frame(u64 start_clock, u32 is_first);
     void amidog_print_console();
     void BIOS_patch_reset();

@@ -40,7 +40,7 @@ void detach_controller(void *port_object, const attachment_endpoint_binding &end
 
     const bool ack_asserted = controller->interface.ACK != 0;
     const SIO0_device sio_device = port->index == 0 ? SIO0_controller1 : SIO0_controller2;
-    if (ack_asserted) port->owner->sio0.update_ACKs(sio_device, 0);
+    if (ack_asserted) port->owner->sio0.release_ACK(sio_device);
     if (port->index == 0) port->owner->sio0.io.controller1 = nullptr;
     else
         port->owner->sio0.io.controller2 = nullptr;
@@ -75,7 +75,7 @@ void detach_memory_card(void *port_object, const attachment_endpoint_binding &en
 
     const bool ack_asserted = memory_card->interface.ACK != 0;
     const SIO0_device sio_device = port->index == 0 ? SIO0_mem1 : SIO0_mem2;
-    if (ack_asserted) port->owner->sio0.update_ACKs(sio_device, 0);
+    if (ack_asserted) port->owner->sio0.release_ACK(sio_device);
     if (port->index == 0) port->owner->sio0.io.mem1 = nullptr;
     else
         port->owner->sio0.io.mem2 = nullptr;
@@ -101,9 +101,10 @@ void SIO0::update_rx_signal()
     io.SIO_STAT.rx_fifo_not_empty = io.RX_FIFO.num > 0;
 }
 
+template<bool do_debug>
 void SIO0::update_IRQs()
 {
-    dbgloglog_bus(PS1D_SIO0_IRQ, DBGLS_TRACE, "port: update IRQs. RX.e:%d RX.s:%d DSR.e:%d DSR.s:%d", io.SIO_CTRL.rx_irq_enable, irq.rx_signal, io.SIO_CTRL.dsr_irq_enable, io.SIO_STAT.dsr_input);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_IRQ, DBGLS_TRACE, "port: update IRQs. RX.e:%d RX.s:%d DSR.e:%d DSR.s:%d", io.SIO_CTRL.rx_irq_enable, irq.rx_signal, io.SIO_CTRL.dsr_irq_enable, io.SIO_STAT.dsr_input);
     u32 old_signal = io.SIO_STAT.irq_request;
     u32 signal = io.SIO_CTRL.rx_irq_enable && irq.rx_signal;
     signal |= io.SIO_CTRL.tx_irq_enable && irq.tx_signal;
@@ -112,12 +113,13 @@ void SIO0::update_IRQs()
     io.SIO_STAT.irq_request |= signal; // It is only SET by these, not un-set
     //dbgloglog_bus(PS1D_SIO0_IRQ, DBGLS_TRACE, "port: old IRQ signal:%d new signal:%d . CPU IMASK %08x", old_signal, io.SIO_STAT.irq_request, bus->cpu.io.I_MASK);
     if (!old_signal && io.SIO_STAT.irq_request) {
-        dbgloglog_busn(PS1D_SIO0_IRQ, DBGLS_TRACE, "SIO0 IRQ 0->1");
+        if constexpr (do_debug) dbgloglog_busn(PS1D_SIO0_IRQ, DBGLS_TRACE, "SIO0 IRQ 0->1");
     }
     bus->set_irq(IRQ_SIO0, signal);
 }
 
 
+template<bool do_debug>
 void SIO0::update_ACKs(SIO0_device port, u32 level)
 {
     u32 cont1_ack =0, cont2_ack = 0, mem1_ack = 0, mem2_ack = 0;
@@ -153,11 +155,20 @@ void SIO0::update_ACKs(SIO0_device port, u32 level)
             break;
     }
     u32 new_ack = cont1_ack | cont2_ack | mem1_ack | mem2_ack;
-    dbgloglog_bus(PS1D_SIO0_ACK, DBGLS_TRACE, "ACK %d", new_ack);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_ACK, DBGLS_TRACE, "ACK %d", new_ack);
 
     io.SIO_STAT.dsr_input = new_ack;
     //printf("\nC:%lld DSR_INPUT:%d", bus->clock.master_cycle_count, new_ack);
-    update_IRQs();
+    update_IRQs<do_debug>();
+}
+
+template void SIO0::update_ACKs<false>(SIO0_device port, u32 level);
+template void SIO0::update_ACKs<true>(SIO0_device port, u32 level);
+
+void SIO0::release_ACK(SIO0_device port)
+{
+    if (::dbg.do_debug) update_ACKs<true>(port, 0);
+    else update_ACKs<false>(port, 0);
 }
 
 
@@ -188,10 +199,11 @@ void SIO0::send_DTR(u32 port, u32 level)
     if (p.controller) p.controller->set_CS(p.controller->device_ptr, level, bus->clock_current());
 }
 
+template<bool do_debug>
 void SIO0::write_ctrl(u8 sz, u32 val)
 {
     //printf("\nTHING:%d  TRACES:%d", ::dbg.traces.ps1.sio0.rw, ::dbg.do_debug);
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: SIO0 WRITE CTRL %04x", val);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: SIO0 WRITE CTRL %04x", val);
     //bus->dbg.dvptr->add_printf(PS1D_R3000_, bus->clock.master_cycle_count, DBGLS_TRACE, "SIO0 WRITE CTRL %04x", val);
     u32 old_rx_enable = io.SIO_CTRL.rx_enable;
     u32 old_dtr = io.SIO_CTRL.dtr_output;
@@ -227,12 +239,12 @@ void SIO0::write_ctrl(u8 sz, u32 val)
         // Clear FIFO
         io.RX_FIFO.head = io.RX_FIFO.tail = io.RX_FIFO.num = 0;
         memset(io.RX_FIFO.buf, 0, 8);
-        dbgloglog_busn(PS1D_SIO0_RW, DBGLS_TRACE, "CLEAR FIFO!");
+        if constexpr (do_debug) dbgloglog_busn(PS1D_SIO0_RW, DBGLS_TRACE, "CLEAR FIFO!");
     }
 
     if (io.SIO_CTRL.ack) {
         io.SIO_CTRL.ack = 0;
-        dbgloglog_busn(PS1D_SIO0_ACK, DBGLS_TRACE, "program: SIO0 ACK!");
+        if constexpr (do_debug) dbgloglog_busn(PS1D_SIO0_ACK, DBGLS_TRACE, "program: SIO0 ACK!");
         // 3, 4, 5, 9
         io.SIO_STAT.rx_parity_error = 0;
         io.SIO_STAT._unused1 &= 0b100;
@@ -241,13 +253,14 @@ void SIO0::write_ctrl(u8 sz, u32 val)
     }
 
     update_rx_signal();
-    update_IRQs();
+    update_IRQs<do_debug>();
 }
 
+template<bool do_debug>
 void SIO0::write_mode(u8 sz, u32 val)
 {
     io.SIO_MODE.u = val & 0x13F;
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "MODE: %02x", io.SIO_MODE.u);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "MODE: %02x", io.SIO_MODE.u);
 }
 
 void SIO0::write_stat(u8 sz, u32 val)
@@ -255,6 +268,7 @@ void SIO0::write_stat(u8 sz, u32 val)
     // read-only! :-D
 }
 
+template<bool do_debug>
 u8 SIO0::do_exchange_byte(u8 tx_byte)
 {
     memport port{};
@@ -264,11 +278,11 @@ u8 SIO0::do_exchange_byte(u8 tx_byte)
     u8 rx_byte = 0xFF;
     if (port.controller) {
         rx_byte &= port.controller->exchange_byte(port.controller->device_ptr, tx_byte, bus->clock_current());
-        dbgloglog_bus(PS1D_SIO0_XCHG, DBGLS_TRACE, "EXCH BYTE (pad). TX:%02x, RX:%02x", tx_byte, rx_byte);
+        if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_XCHG, DBGLS_TRACE, "EXCH BYTE (pad). TX:%02x, RX:%02x", tx_byte, rx_byte);
     }
     if (port.memcard) {
         rx_byte &= port.memcard->exchange_byte(port.memcard->device_ptr, tx_byte, bus->clock_current());
-        dbgloglog_bus(PS1D_SIO0_XCHG, DBGLS_TRACE, "EXCH BYTE (memcard). TX:%02x, RX:%02x", tx_byte, rx_byte);
+        if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_XCHG, DBGLS_TRACE, "EXCH BYTE (memcard). TX:%02x, RX:%02x", tx_byte, rx_byte);
     }
     //printf("\nc:%lld XCH BYTE", bus->clock.master_cycle_count);
     return rx_byte;
@@ -307,24 +321,25 @@ void SIO0_RX_FIFO::push(u8 byte)
     //pprint_fifo();
 }
 
+template<bool do_debug>
 void scheduled_exchange_byte(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *th = static_cast<SIO0 *>(ptr);
 
     // Check which port
     //printf("\ncyc:%lld do byte exchange. RX ENABLE: %d", clock, io.SIO_CTRL.rx_enable);
-    u8 inbyte = th->do_exchange_byte(key);
+    u8 inbyte = th->do_exchange_byte<do_debug>(key);
 
     if (th->io.SIO_CTRL.rx_enable || th->io.SIO_CTRL.dtr_output) {
 
         // Push to FIFO
         //printf("\nc:%lld PUSH TO FIFO!", th->bus->clock.master_cycle_count);
-        dbgloglog_thbus(PS1D_SIO0_RW, DBGLS_TRACE, "Push %02x to FIFO!", inbyte);
+        if constexpr (do_debug) dbgloglog_thbus(PS1D_SIO0_RW, DBGLS_TRACE, "Push %02x to FIFO!", inbyte);
          th->io.RX_FIFO.push(inbyte);
 
         // Trigger IRQ if necessary
         th->update_rx_signal();
-        th->update_IRQs();
+        th->update_IRQs<do_debug>();
     }
 
     // Set SIO_STAT bit
@@ -333,6 +348,7 @@ void scheduled_exchange_byte(void *ptr, u64 key, u64 clock, u32 jitter)
     //printf("\nRX FIFO NOT EMPTY:%d", th->io.SIO_STAT.rx_fifo_not_empty);;
 }
 
+template<bool do_debug>
 void SIO0::write_tx_data(u8 sz, u32 val)
 {
     if (!io.SIO_CTRL.tx_enable) return;
@@ -341,18 +357,20 @@ void SIO0::write_tx_data(u8 sz, u32 val)
     io.SIO_STAT.tx_fifo_not_full = 1;
     io.SIO_STAT.tx_idle = 0;
     io.SIO_CTRL.rx_enable = 1;
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "program: write tx %02x. Schedule exch. byte @ %lld", val & 0xFF, bus->clock_current() + 1023);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "program: write tx %02x. Schedule exch. byte @ %lld", val & 0xFF, bus->clock_current() + 1023);
 
     if (still_sched) {
         printf("\nWARNING MULTIPLE EXCH BYTE SCHEDULED!?");
     }
     //printf("\nc:%lld TX write! Schedule byte exchange for C: %lld", bus->clock_current(), bus->clock_current()+(io.baud * 8));
-    sch_id = bus->scheduler.add_or_run_abs(bus->clock_current() + (io.baud * 8), val & 0xFF, this,
-        &scheduled_exchange_byte, &still_sched, scheduler_identity(*bus, PSCB_sio_exchange_byte));
+    sch_id = bus->scheduler.add_or_run_abs<do_debug>(bus->clock_current() + (io.baud * 8), val & 0xFF, this,
+        &scheduled_exchange_byte<false>, &scheduled_exchange_byte<true>, &still_sched,
+        scheduler_identity(*bus, PSCB_sio_exchange_byte));
 }
 
 static constexpr u32 masksz[5] = {0, 0xFF, 0xFFFF, 0, 0xFFFFFFFF};
 
+template<bool do_debug>
 void SIO0::write(void *ptr, u32 addr, u8 sz, u32 val)
 {
     auto *th = static_cast<SIO0 *>(ptr);
@@ -366,10 +384,10 @@ void SIO0::write(void *ptr, u32 addr, u8 sz, u32 val)
     //printf("\nWR SIO0 ADDR:%04x SZ:%d VAL:%02x", addr, sz, val);
     //val &= masksz[sz];
     switch(addr) {
-        case R_SIO_CTRL: th->write_ctrl(sz, val); return;
-        case R_SIO_MODE: th->write_mode(sz, val); return;
+        case R_SIO_CTRL: th->write_ctrl<do_debug>(sz, val); return;
+        case R_SIO_MODE: th->write_mode<do_debug>(sz, val); return;
         case R_SIO_STAT: th->write_stat(sz, val); return;
-        case R_TX_DATA: th->write_tx_data(sz, val); return;
+        case R_TX_DATA: th->write_tx_data<do_debug>(sz, val); return;
         case R_SIO_MISC: th->io.misc = val; return;
         case R_SIO_BAUD:
             th->io.baud = val & 0xFFFF;
@@ -379,9 +397,13 @@ void SIO0::write(void *ptr, u32 addr, u8 sz, u32 val)
     printf("\nUnhandled SIO write to %08x (%d): %08x", addr, sz, val);
 }
 
+template void SIO0::write<false>(void *ptr, u32 addr, u8 sz, u32 val);
+template void SIO0::write<true>(void *ptr, u32 addr, u8 sz, u32 val);
+
+template<bool do_debug>
 u32 SIO0::read_ctrl(u8 sz) const
 {
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: read SIO_CTRL %04x", io.SIO_CTRL.u);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: read SIO_CTRL %04x", io.SIO_CTRL.u);
     return io.SIO_CTRL.u;
 }
 
@@ -390,17 +412,19 @@ u32 SIO0::read_mode(u8 sz) const
     return io.SIO_MODE.u;
 }
 
+template<bool do_debug>
 u32 SIO0::read_stat(u8 sz) const
 {
     u32 b7 = ((io.SIO_STAT.u >> 7) & 1);
     //if (b7)
         //printf("\nc:%lld READ JOY_STAT bit7:%d val:%04x", bus->clock.master_cycle_count, b7, io.SIO_STAT.u);
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: read SIO_STAT %04x", io.SIO_STAT.u);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: read SIO_STAT %04x", io.SIO_STAT.u);
 
     return io.SIO_STAT.u;
 }
 
 
+template<bool do_debug>
 u32 SIO0::read_rx_data(u8 sz)
 {
     // POP a value from FIFO
@@ -412,7 +436,7 @@ u32 SIO0::read_rx_data(u8 sz)
 
         io.RX_FIFO.num--;
     }
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: read RX. pop %02x from FIFO now at len:%d!", out_val, io.RX_FIFO.num);
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "port: read RX. pop %02x from FIFO now at len:%d!", out_val, io.RX_FIFO.num);
 
     // Now preview the next 3...
     for (u32 i = 1; i < sz; i++) {
@@ -424,25 +448,26 @@ u32 SIO0::read_rx_data(u8 sz)
     io.SIO_STAT.rx_fifo_not_empty = io.RX_FIFO.num != 0;
 
     update_rx_signal();
-    update_IRQs();
-    dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "program: read RX data %02x", out_val);
+    update_IRQs<do_debug>();
+    if constexpr (do_debug) dbgloglog_bus(PS1D_SIO0_RW, DBGLS_TRACE, "program: read RX data %02x", out_val);
     //pprint_fifo(&io.RX_FIFO);
     return out_val;
 }
 
+template<bool do_debug>
 u32 SIO0::read(void *ptr, u32 addr, u8 sz)
 {
     auto *th = static_cast<SIO0 *>(ptr);
     //printf("\nRD SIO0 ADDR:%04x SZ:%d", addr, sz);
     switch(addr) {
         case R_SIO_CTRL:
-            return th->read_ctrl(sz) & masksz[sz];
+            return th->read_ctrl<do_debug>(sz) & masksz[sz];
         case R_SIO_MODE:
             return th->read_mode(sz) & masksz[sz];
         case R_SIO_STAT:
-            return th->read_stat(sz) & masksz[sz];
+            return th->read_stat<do_debug>(sz) & masksz[sz];
         case R_RX_DATA:
-            return th->read_rx_data(sz) & masksz[sz];
+            return th->read_rx_data<do_debug>(sz) & masksz[sz];
         case R_SIO_MISC:
             return th->io.misc;
         case R_SIO_BAUD:
@@ -451,6 +476,9 @@ u32 SIO0::read(void *ptr, u32 addr, u8 sz)
     printf("\nUnhandled SIO0 read from %08x (%d)", addr, sz);
     return 0;
 }
+
+template u32 SIO0::read<false>(void *ptr, u32 addr, u8 sz);
+template u32 SIO0::read<true>(void *ptr, u32 addr, u8 sz);
 
 #undef R_RX_DATA
 #undef R_TX_DATA
@@ -522,6 +550,6 @@ attachment_port_binding bind_memory_card_port(void *device, catalog_id port_id) 
 }
 void ps1_reg_sio(PS1::core *bus, scheduler_t &s) {
     s.register_callback(scheduler_identity(*bus, PS1::PSCB_sio_exchange_byte), &bus->sio0,
-        &PS1::SIO::scheduled_exchange_byte, &PS1::SIO::scheduled_exchange_byte, &bus->sio0.still_sched);
+        &PS1::SIO::scheduled_exchange_byte<false>, &PS1::SIO::scheduled_exchange_byte<true>, &bus->sio0.still_sched);
     s.register_cancellation_pointer(&bus->sio0.sch_id, &bus->scheduler_device_id, PS1::PSCP_sio);
 }

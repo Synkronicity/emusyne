@@ -169,12 +169,12 @@ template<bool do_debug> void core::fJALR(u32 opcode, OPCODE *op)
 
 template<bool do_debug> void core::fSYSCALL(u32 opcode, OPCODE *op)
 {
-    exception(8, 0);
+    exception<do_debug>(8, 0);
 }
 
 template<bool do_debug> void core::fBREAK(u32 opcode, OPCODE *op)
 {
-    exception(9, 0);
+    exception<do_debug>(9, 0);
 }
 
 void core::wait_for(u64 timecode)
@@ -275,7 +275,7 @@ template<bool do_debug> void core::fADD(u32 opcode, OPCODE *op)
     u32 rd = (opcode >> 11) & 0x1F;
     int r;
     if (sadd_overflow(regs.R[rs], regs.R[rt], &r)) {
-        exception(0xC, 0);
+        exception<do_debug>(0xC, 0);
         return;
     }
     fs_reg_write(rd, r);
@@ -300,7 +300,7 @@ template<bool do_debug> void core::fSUB(u32 opcode, OPCODE *op)
     u32 rd = (opcode >> 11) & 0x1F;
     int r;
     if (ssub_overflow(regs.R[rs], regs.R[rt], &r)) {
-        exception(0xC, 0);
+        exception<do_debug>(0xC, 0);
         return;
     }
 
@@ -455,7 +455,7 @@ template<bool do_debug> void core::fADDI(u32 opcode, OPCODE *op)
     imm = sign_extend<16>(imm);
     int r;
     if (sadd_overflow(regs.R[rs], imm, &r)) {
-        exception(0xC, 0);
+        exception<do_debug>(0xC, 0);
         return;
     }
 
@@ -602,7 +602,7 @@ template<bool do_debug> void core::fCOP(u32 opcode, OPCODE *op)
     else {
         if (copnum != 2) {
             printf("\nBAD COP INS? %08x", opcode);
-            exception(8, 0);
+            exception<do_debug>(8, 0);
             return;
         }
         if (opcode & 0x2000000) {
@@ -658,7 +658,7 @@ template<bool do_debug> void core::fLH(u32 opcode, OPCODE *op)
     u32 addr = regs.R[rs] + imm16;
 
     if (addr & 1) {
-        exception(4, 0);
+        exception<do_debug>(4, 0);
         return;
     }
 
@@ -708,7 +708,7 @@ template<bool do_debug> void core::fLW(u32 opcode, OPCODE *op)
     u32 addr = regs.R[rs] + imm16;
 
     if (addr & 3) {
-        exception(4, 0);
+        exception<do_debug>(4, 0);
         return;
     }
 
@@ -734,7 +734,7 @@ template<bool do_debug> void core::fLHU(u32 opcode, OPCODE *op)
     u32 imm16 = static_cast<u32>(static_cast<i16>(opcode & 0xFFFF));
     u32 addr = regs.R[rs] + imm16;
     if (addr & 1) {
-        exception(4, 0);
+        exception<do_debug>(4, 0);
         return;
     }
 
@@ -793,7 +793,7 @@ template<bool do_debug> void core::fSH(u32 opcode, OPCODE *op)
     u32 imm16 = static_cast<u32>(static_cast<i16>(opcode & 0xFFFF));
     u32 addr = regs.R[rs] + imm16;
     if (addr & 1) {
-        exception(5, 0);
+        exception<do_debug>(5, 0);
         return;
     }
 
@@ -835,7 +835,7 @@ template<bool do_debug> void core::fSW(u32 opcode, OPCODE *op)
     u32 addr = regs.R[rs] + imm16;
 
     if (addr & 3) {
-        exception(5, 0);
+        exception<do_debug>(5, 0);
         return;
     }
 
@@ -900,7 +900,7 @@ template<bool do_debug> void core::fSWC(u32 opcode, OPCODE *op)
             rd = gte.read_reg(rt);
             break;
         default:
-            exception(0x0B, 0);
+            exception<do_debug>(0x0B, 0);
             return;
     }
 

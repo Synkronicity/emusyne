@@ -204,11 +204,11 @@ WFUNC(io_timers) {
 }
 
 RFUNC(io_sio0) {
-    return SIO::SIO0::read(ptr, addr, sz);
+    return SIO::SIO0::read<do_debug>(ptr, addr, sz);
 }
 
 WFUNC(io_sio0) {
-    SIO::SIO0::write(ptr, addr, sz, val);
+    SIO::SIO0::write<do_debug>(ptr, addr, sz, val);
 }
 
 RFUNC(io_sio1) {
@@ -228,7 +228,7 @@ RFUNC(io_cpuregs) {
 
 WFUNC(io_cpuregs) {
     auto *th = static_cast<core *>(ptr);
-    th->cpu.write_reg(addr, sz, val);
+    th->cpu.write_reg<do_debug>(addr, sz, val);
 }
 
 RFUNC(io_dma) {

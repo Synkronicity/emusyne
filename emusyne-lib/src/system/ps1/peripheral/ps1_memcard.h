@@ -16,7 +16,7 @@ struct memcard {
     void attach(PS1::core *parent);
     void detach();
     void reset_protocol();
-    void schedule_ack(u64 clock_cycle, u64 time, u32 level);
+    template<bool do_debug> void schedule_ack(u64 clock_cycle, u64 time, u32 level);
     u8 exchange_byte(u8 byte, u64 clock_cycle);;
     physical_io_device *pio{};
 

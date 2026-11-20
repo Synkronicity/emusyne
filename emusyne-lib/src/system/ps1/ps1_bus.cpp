@@ -161,15 +161,26 @@ core::core(bool is_ntsc)
 
 static constexpr u32 alignmask[5] = { 0, 0xFFFFFFFF, 0xFFFFFFFE, 0, 0xFFFFFFFC };
 
-void core::set_irq(IRQ from, u32 level)
+template<bool do_debug>
+void core::set_irq_as(IRQ from, u32 level)
 {
-    u32 old_if = IRQ_multiplexer.IF;
-
-    IRQ_multiplexer.set_level(from, level);
-    if (old_if != IRQ_multiplexer.IF) {
-        dbgloglog(PS1D_BUS_IRQS, DBGLS_INFO, "IRQ %d (%s) set to %d", from, IRQnames[from], level);
+    if constexpr (do_debug) {
+        u32 old_if = IRQ_multiplexer.IF;
+        IRQ_multiplexer.set_level(from, level);
+        if (old_if != IRQ_multiplexer.IF) {
+            dbgloglog(PS1D_BUS_IRQS, DBGLS_INFO, "IRQ %d (%s) set to %d", from, IRQnames[from], level);
+        }
     }
+    else IRQ_multiplexer.set_level(from, level);
     cpu.update_I_STAT();
+}
+
+template void core::set_irq_as<false>(IRQ from, u32 level);
+template void core::set_irq_as<true>(IRQ from, u32 level);
+
+void core::select_debug_handlers(bool do_debug)
+{
+    set_irq_handler = do_debug ? &core::set_irq_as<true> : &core::set_irq_as<false>;
 }
 
 u64 core::clock_current() const

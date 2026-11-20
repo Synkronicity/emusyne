@@ -71,23 +71,24 @@ union SIOMODE {
 struct SIO0 {
     void get_select_port(u32 num, memport *port) const;
     explicit SIO0(PS1::core *parent);
-    void update_ACKs(SIO0_device port, u32 level);
+    template<bool do_debug> void update_ACKs(SIO0_device port, u32 level);
+    void release_ACK(SIO0_device port);
     PS1::core *bus;
     void update_rx_signal();
-    void update_IRQs();
+    template<bool do_debug> void update_IRQs();
     void send_DTR(u32 port, u32 level);
-    void write_ctrl(u8 sz, u32 val);
-    void write_mode(u8 sz, u32 val);
+    template<bool do_debug> void write_ctrl(u8 sz, u32 val);
+    template<bool do_debug> void write_mode(u8 sz, u32 val);
     void write_stat(u8 sz, u32 val);
-    void write_tx_data(u8 sz, u32 val);
-    static void write(void *ptr, u32 addr, u8 sz, u32 val);
-    u32 read_ctrl(u8 sz) const;
+    template<bool do_debug> void write_tx_data(u8 sz, u32 val);
+    template<bool do_debug> static void write(void *ptr, u32 addr, u8 sz, u32 val);
+    template<bool do_debug> u32 read_ctrl(u8 sz) const;
     u32 read_mode(u8 sz) const;
-    u32 read_stat(u8 sz) const;
-    u32 read_rx_data(u8 sz);
-    static u32 read(void *ptr, u32 addr, u8 sz);
+    template<bool do_debug> u32 read_stat(u8 sz) const;
+    template<bool do_debug> u32 read_rx_data(u8 sz);
+    template<bool do_debug> static u32 read(void *ptr, u32 addr, u8 sz);
 
-    u8 do_exchange_byte(u8 tx_byte);
+    template<bool do_debug> u8 do_exchange_byte(u8 tx_byte);
 
     struct {
         u32 misc{}, baud{};

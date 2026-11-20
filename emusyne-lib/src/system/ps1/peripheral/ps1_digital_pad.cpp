@@ -67,14 +67,16 @@ static void set_CS(void *ptr, u32 level, u64 clock_cycle) {
                 //if (still_sched && sch_id)
                 //    scheduler_delete_if_exist(&bus->scheduler, sch_id);
                 SIO0_device p = th->sio_port == 1 ? SIO0_controller1 : SIO0_controller2;
-                th->bus->sio0.update_ACKs(p, 0);
+                th->bus->sio0.release_ACK(p);
             }
         }
     }
 }
 
+template<bool do_debug>
 static void scheduler_call(void *ptr, u64 key, u64 current_clock, u32 jitter);
 
+template<bool do_debug>
 void digital_gamepad::schedule_ack(u64 clock_cycle, u64 time, u32 level)
 {
     /*if (level == 1) {
@@ -83,23 +85,25 @@ void digital_gamepad::schedule_ack(u64 clock_cycle, u64 time, u32 level)
         level = 0;
     }*/
 
-    sch_id = bus->scheduler.add_or_run_abs(clock_cycle + time, level, this, &scheduler_call, &still_sched,
+    sch_id = bus->scheduler.add_or_run_abs<do_debug>(clock_cycle + time, level, this, &scheduler_call<false>,
+        &scheduler_call<true>, &still_sched,
         {
             .device_id = &scheduler_device_id,
             .callback_id = scheduler_ack_callback,
         });
 }
 
+template<bool do_debug>
 static void scheduler_call(void *ptr, u64 key, u64 current_clock, u32 jitter)
 {
     digital_gamepad *th = static_cast<digital_gamepad *>(ptr);
     auto p = th->sio_port == 1 ? SIO0_controller1 : SIO0_controller2;
     //printf("\ncyc:%lld Callback execute ack: %lld", current_clock, key);
     th->interface.ACK = key;
-    th->bus->sio0.update_ACKs(p, key);
+    th->bus->sio0.update_ACKs<do_debug>(p, key);
 
     if (key) { // Also schedule to de-assert
-        th->schedule_ack(current_clock-jitter, 96, 0);
+        th->schedule_ack<do_debug>(current_clock-jitter, 96, 0);
     }
     else th->sch_id = 0;
 }
@@ -118,7 +122,7 @@ u8 digital_gamepad::exchange_byte(u8 byte, u64 clock_cycle) {
             protocol_step++;
 
             //printf("\nSELECT PAD, DO ACK.");
-            schedule_ack(clock_cycle, 96, 1);
+            schedule_ack<false>(clock_cycle, 96, 1);
             return 0xFF;
         }
     }
@@ -151,7 +155,7 @@ u8 digital_gamepad::exchange_byte(u8 byte, u64 clock_cycle) {
             }
             if (protocol_step < 2 + ndata) do_ack = 1; // ACK every data byte except the last
         }
-        if (do_ack) schedule_ack(clock_cycle, 100, 1);
+        if (do_ack) schedule_ack<false>(clock_cycle, 100, 1);
     }
 
     protocol_step++;
@@ -176,7 +180,7 @@ bool digital_gamepad::attach(PS1::core *parent) {
         .device_id = &scheduler_device_id,
         .callback_id = scheduler_ack_callback,
     };
-    bus->scheduler.register_callback(identity, this, &scheduler_call, &scheduler_call, &still_sched);
+    bus->scheduler.register_callback(identity, this, &scheduler_call<false>, &scheduler_call<true>, &still_sched);
     bus->scheduler.register_cancellation_pointer(&sch_id, &scheduler_device_id, 1);
     return true;
 }

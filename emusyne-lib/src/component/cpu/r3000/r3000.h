@@ -80,7 +80,7 @@ struct core {
     void add_to_console(u32 ch);
     void serialize(serialized_state &state);
     void deserialize(serialized_state &state);
-    void exception(u32 code, u32 cop0);
+    template<bool do_debug> void exception(u32 code, u32 cop0);
     template<bool do_debug> void after_ins();
     void decode(u32 IR);
     template<bool do_debug> bool fetch_and_decode();
@@ -93,7 +93,7 @@ struct core {
     template<bool do_debug> void instruction();
     void reset();
     void update_I_STAT();
-    void write_reg(u32 addr, u8 sz, u32 val);
+    template<bool do_debug> void write_reg(u32 addr, u8 sz, u32 val);
     u32 read_reg(u32 addr, u8 sz);
     [[nodiscard]] u32 peek_next_instruction() const;
     void idle(u32 howlong);

@@ -17,7 +17,7 @@ struct digital_gamepad {
     void reset_protocol();
     void latch_buttons();
     void set_dualshock(bool on);
-    void schedule_ack(u64 clock_cycle, u64 time, u32 level);
+    template<bool do_debug> void schedule_ack(u64 clock_cycle, u64 time, u32 level);
     u8 exchange_byte(u8 byte, u64 clock_cycle); ;
     physical_io_device *pio{};
     std::vector<HID_digital_button *> button_inputs{};
