@@ -280,6 +280,7 @@ struct core {
     bool jit_compile_now(u32 pc);
     u64 budget_debt{};
     u64 ran_instructions{}, run_calls{}, run_tsc{}, code_tsc{};
+#if defined(XBOX_DIAG)
     mutable std::array<u64, 8> host_accesses{};
     void count_host_access(u32 offset, bool write) const {
         const bool gp = model == kind::general;
@@ -291,6 +292,9 @@ struct core {
         else return;
         ++host_accesses[area + (write ? 4 : 0)];
     }
+#else
+    void count_host_access(u32, bool) const {}
+#endif
     struct host_word { u64 reads{}, writes{}, changes{}; u32 first{}, last{}; bool seen{}; };
     mutable std::map<u32, host_word> host_words;
     mutable std::vector<std::array<u32, 3>> host_order;

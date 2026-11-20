@@ -1237,6 +1237,12 @@ if(EMUSYNE_PC_CHURN_CENSUS)
     target_compile_definitions(emusyne-lib PUBLIC PC_CHURN_CENSUS=1)
 endif()
 
+if(EMUSYNE_XBOX_DIAG)
+    # PUBLIC because the diagnostics' state is part of the Xbox board's and the APU DSPs' layout.
+    # Ordinary builds have no state, counter, timer or test for them.
+    target_compile_definitions(emusyne-lib PUBLIC XBOX_DIAG=1)
+endif()
+
 if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)
     # Compile-time-only diagnostic shared by the emulation-thread frontend and GUI renderer.
     # Ordinary builds contain no counters, counter writes, branches, or process-exit report.

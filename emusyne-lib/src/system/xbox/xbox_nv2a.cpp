@@ -567,6 +567,15 @@ bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::cor
     gpu.settle_reports(physical, static_cast<u64>(physical) + bytes, reports);
     return true;
 }
+#if defined(XBOX_DIAG)
+void core::start_eip_census() {
+    if (eip_census.enabled && !eip_census.started && frames >= eip_census.from_frame) [[unlikely]] {
+        eip_census.started = true;
+        eip_census.start = cpu.native_debug();
+        eip_census.start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()) .count();
+    }
+}
 void core::report_eip_census() const {
     if (eip_census.enabled) {
         auto rows = eip_census.table;
@@ -576,7 +585,7 @@ void core::report_eip_census() const {
         for (const auto &e : rows) total += e.second;
         fprintf(stderr, "[xbox-eip] %llu samples, %zu blocks (0: board C, 1: other generated code)\n", static_cast<unsigned long long>(total), rows.size());
         size_t top = 40;
-        if (const char *v = std::getenv("XBOX_EIP_CENSUS_TOP")) top = std::strtoull(v, nullptr, 10);
+        if (const char *v = test_env("XBOX_EIP_CENSUS_TOP")) top = std::strtoull(v, nullptr, 10);
         if (!top) top = rows.size();
         for (size_t n = 0; n < rows.size() && n < top; ++n)
             fprintf(stderr, "[xbox-eip]   %08x %6.2f%% %llu\n", rows[n].first, 100.0 * rows[n].second / total, static_cast<unsigned long long>(rows[n].second));
@@ -604,6 +613,7 @@ void core::report_eip_census() const {
         }
     }
 }
+#endif
 void core::scan_out() {
     const auto s = scanned_geometry();
     auto &display = pios.display.display;

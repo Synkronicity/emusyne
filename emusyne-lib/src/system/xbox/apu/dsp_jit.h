@@ -97,14 +97,17 @@ struct statistics {
     u64 chained{};
     std::array<u64, 8> exit_whys{};
     u64 chain_stub{}, chain_held{};
-
+#if defined(XBOX_DIAG)
     std::array<u64, 15> helpers{};
     std::unordered_map<u32, u64> data_words;
     std::array<u64, 64> register_writes{};
     std::unordered_map<u64, u64> sr_writes;
     std::unordered_map<u64, u64> m_writes;
+#endif
 };
+#if defined(XBOX_DIAG)
 extern const char *const helper_names[15];
+#endif
 struct compile_space { MIR_context *ctx{}; u32 *names{}; };
 struct compile_input { std::array<u32, 0x1000> program{}; bool window{}; };
 struct spin_lock {

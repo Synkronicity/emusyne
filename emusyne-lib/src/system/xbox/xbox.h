@@ -457,8 +457,10 @@ struct core final : jsm_system {
                                 bool guest_code = false) {
         dynamic.timer_stop = false;
         dynamic.woken = true;
+#if defined(XBOX_DIAG)
         if (eip_census.enabled && frames >= eip_census.from_frame) [[unlikely]]
             eip_census.note(guest_code ? cpu.native_block_eip(host_pc) : generated_code ? 1u : 0u);
+#endif
         if (!dynamic.slice_active || dynamic.pacing_wait) return 0;
         dynamic.interrupts++;
         if (guest_code && dynamic.in_place)
@@ -841,10 +843,10 @@ struct core final : jsm_system {
     void settle_ram(u32 physical, u32 bytes) { settle_pending_ram(physical, bytes, true); }
     void code_written(u32 physical, u32 bytes) { cpu.device_code_was_written(physical, bytes); }
     [[nodiscard]] u8 *ram_at(u32 physical) { return ram_data() + physical; }
-    void report_eip_census() const;
     void report_dsp_census() const;
     bool dsp_frame_start{};
     static bool choose_dsp_frame_start();
+#if defined(XBOX_DIAG)
     struct eip_census_t {
         bool enabled{};
         u64 from_frame{};
@@ -861,6 +863,12 @@ struct core final : jsm_system {
             }
         }
     } eip_census;
+    void start_eip_census();
+    void report_eip_census() const;
+#else
+    void start_eip_census() {}
+    void report_eip_census() const {}
+#endif
 
     void write_io(u16 port, u32 value, u8 width);
     void set_gpio_input(u8 pin, bool high);
@@ -914,6 +922,7 @@ private:
     bool gpu_instance_write(u32 offset, u8 width, u32 value);
     u32 gpu_framebuffer_read(u32 offset, u8 width) const;
     void gpu_framebuffer_write(u32 offset, u8 width, u32 value);
+#if defined(XBOX_DIAG)
     u64 gpu_access_ticks{};
     struct gpu_access_timer {
         core &board;
@@ -921,6 +930,11 @@ private:
         explicit gpu_access_timer(core &b) : board(b), began(b.dynamic.host.counter ? b.dynamic.host.counter() : 0) {}
         ~gpu_access_timer() { if (began) board.gpu_access_ticks += board.dynamic.host.counter() - began; }
     };
+#else
+    struct gpu_access_timer {
+        explicit gpu_access_timer(core &) {}
+    };
+#endif
     bool gpu_mmio_read(u32 offset, u8 width, u32 &value);
     bool gpu_mmio_write(u32 offset, u8 width, u32 value);
     void bind_gpu_port();

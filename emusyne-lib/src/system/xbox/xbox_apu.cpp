@@ -173,6 +173,7 @@ void core::report_dsp_census() const {
                 std::fprintf(stderr, " %s %.0f", APU::DSP::JIT::exit_why_names[k], static_cast<f64>(s.exit_whys[k]) / seconds);
             std::fprintf(stderr, " (chainable: empty slot %.0f, held %.0f)\n", static_cast<f64>(s.chain_stub) / seconds, static_cast<f64>(s.chain_held) / seconds);
         }
+#if defined(XBOX_DIAG)
         {
             const auto &h = dsp->host_accesses;
             std::fprintf(stderr, "[dsp-census] %s CPU accesses through the APU's window (reads/writes): X %llu/%llu, MIXBUF %llu/%llu, "
@@ -214,6 +215,7 @@ void core::report_dsp_census() const {
                              static_cast<unsigned long long>(mw[n].first >> 32), static_cast<unsigned long long>(((mw[n].first >> 24) & 0xff) - 32),
                              static_cast<unsigned long long>(mw[n].first & 0xffffff), static_cast<f64>(mw[n].second) / seconds);
         }
+#endif
         std::string changes; u32 shown = 0;
         for (u32 s = 0; s < dsp->program_changes.size() && shown < 80; ++s) {
             const auto &c = dsp->program_changes[s];

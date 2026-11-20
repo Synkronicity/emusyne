@@ -1126,7 +1126,7 @@ bool core::decode_cached(u32 pc, u32 op, bool repeated, instruction &ins, fault 
 
 void note_call_at_loop_end() {
     static std::atomic<bool> noted;
-    if (!noted.exchange(true))
+    if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true))
         report_unmodelled("Xbox APU", "DSP call as a DO loop's last instruction (restricted): the pass ends at its return, assumed");
 }
 bool core::run(u64 limit, u64 &executed) {
