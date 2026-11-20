@@ -39,7 +39,7 @@ struct ch {
 
     SNES::APU::core *apu{};
 
-    u32 num{}, ext_enable{};
+    u32 num{}, ext_enable{1};
 
     struct {
         i32 l{}, r{};
@@ -124,7 +124,7 @@ struct DSP {
     APU::core *apu;
     //core *snes;
 
-    bool ext_enable{};
+    bool ext_enable{true};
     ch channel[8];
 
     u8 regs[128]{};
