@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cassert>
+#include <iterator>
 
 #include "helpers/cvec.h"
 #include "helpers/physical_io.h"
@@ -115,6 +116,7 @@ void events_view::report_line(i32 line_num)
 {
     switch(timing) {
         case ev_timing_master_clock: {
+            if (static_cast<u32>(line_num) >= std::size(master_clocks.lines[0])) break;
             /*i32 last_line = line_num - 1;
             if (last_line > 0) {
                 u64 line_len = *master_clocks.ptr - master_clocks.lines[master_clocks.back_buffer][last_line];
