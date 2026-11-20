@@ -24,6 +24,7 @@ static void windows_reconstruction_marker(void *opaque, uint64_t id, size_t offs
         p.fault_offset = offset;
     }
 }
+
 static LONG CALLBACK windows_reconstruction_exception(EXCEPTION_POINTERS *exception) {
     auto *p = windows_reconstruction_active;
     const auto &r = *exception->ExceptionRecord;
@@ -60,6 +61,7 @@ static LONG CALLBACK windows_reconstruction_exception(EXCEPTION_POINTERS *except
     if (!VirtualProtect(p->page, 4096, PAGE_READWRITE, &previous)) return EXCEPTION_CONTINUE_SEARCH;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
+
 static void run_windows_reconstruction_fault_contract() {
     void *page = VirtualAlloc(nullptr, 4096, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
     if (!page) { ++failures; return; }

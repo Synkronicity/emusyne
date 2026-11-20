@@ -35,6 +35,7 @@ u64 rounded(u64 n,u32 shift,bool negative,u32 rc){
         rc==1?(negative && discarded):rc==2?(!negative && discarded):false;
     return q+increment;
 }
+
 image expected_image(const image &original,u32 precision,bool software,bool sse){
     image v=original;
     put(v,0,(get(v,0,2)&0x1f3f)|0x40,2);
@@ -56,6 +57,7 @@ image expected_image(const image &original,u32 precision,bool software,bool sse)
     for(u32 i=464;i<512;++i)v[i]=0xa5;
     return v;
 }
+
 struct deadline_observer {
     PC::core *pc; u32 loop; bool ok=true; u32 count=0;
 };
@@ -71,12 +73,14 @@ void observe_deadline(void *ptr,u64,u64 cycle,u32) {
     }
     ++o.count;
 }
+
 u8 target_mode=2;
 int payload(void *p){
     auto &pc=*static_cast<PC::core*>(p);
     pc.cpu.visit([](auto &cpu){cpu.set_x87_mode(target_mode);});
     pc.scheduler.run_for_cycles(2'000'000);return 0;
 }
+
 int run(bool ci,std::string_view scenario,u32 rc){
     const bool software=scenario=="soft",sse=scenario!="nosse",rare=scenario=="rare";
     const bool slow_save=scenario.starts_with("slow-save");
@@ -208,6 +212,7 @@ int run(bool ci,std::string_view scenario,u32 rc){
     if(!el1::shutdown())ok=false;el1::remove_pc_memory();delete machine;return ok?0:1;
 }
 }
+
 int main(int argc,char **argv){
     if(argc!=4)return 2;const bool ci=std::string_view(argv[1])=="ci";
 #if !defined(PC_LOCKSTEP_DIAG) || !PC_LOCKSTEP_DIAG

@@ -76,6 +76,7 @@ static void precise_wait_until(uint64_t deadline) {
                       THREAD_STANDARD_POLICY_COUNT);
     mach_port_deallocate(mach_task_self(), self);
 }
+
 // TLB invalidation must run in the guest. It borrows x9 below the Darwin red zone.
 extern "C" uint64_t el1_checkpoint_vpn;
 uint64_t el1_checkpoint_vpn = 0;
@@ -103,14 +104,17 @@ uint64_t timer_registers::get(unsigned n) const {
         hv_vcpu_get_reg(*static_cast<hv_vcpu_t *>(vcpu), static_cast<hv_reg_t>(HV_REG_X0 + n), &value);
     return value;
 }
+
 void timer_registers::set(unsigned n, uint64_t value) const {
     if (n < 31)
         hv_vcpu_set_reg(*static_cast<hv_vcpu_t *>(vcpu), static_cast<hv_reg_t>(HV_REG_X0 + n), value);
 }
+
 void set_timer_handler(timer_handler handler, void *opaque) {
     service_timer_handler = handler;
     service_timer_opaque = opaque;
 }
+
 static struct {
     uint64_t page{};
     checkpoint_handler handler{};
@@ -126,35 +130,42 @@ bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
     el1_checkpoint_vpn = checkpoint.page >> 12;
     return true;
 }
+
 uint64_t guest_counter() {
     uint64_t value;
     asm volatile("isb\n mrs %0, cntvct_el0" : "=r"(value)::"memory");
     return value;
 }
+
 uint64_t guest_counter_frequency() {
     uint64_t value;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(value));
     return value;
 }
+
 // The VM's virtual counter is mach_absolute_time() minus the vCPU's offset. A thread outside the VM
 // reads the host's own cntvct_el0, which goes on counting through the Mac's sleeps (mach_continuous_time).
 static std::atomic<uint64_t> vcpu_vtimer_offset{};
 uint64_t host_thread_counter() {
     return mach_absolute_time() - vcpu_vtimer_offset.load(std::memory_order_relaxed);
 }
+
 // EL1 only: the virtual timer's registers are not writable from the host process.
 void schedule_service_timer(uint64_t compare) {
     asm volatile("msr cntv_cval_el0, %0\n msr cntv_ctl_el0, %1\n isb"
                  ::"r"(compare), "r"(uint64_t{1}) : "memory");
 }
+
 void unschedule_service_timer() {
     asm volatile("msr cntv_ctl_el0, %0\n isb" ::"r"(uint64_t{0}) : "memory");
 }
+
 bool set_tso_memory_model(bool enabled) {
     if (vm_ever_created) return false;
     requested_tso = enabled ? 1 : 0;
     return true;
 }
+
 static bool vm_ready{}, vm_live{}, vcpu_live{};
 static hv_vcpu_t vcpu{};
 static hv_vcpu_exit_t *exit_info{};
@@ -162,6 +173,7 @@ static pthread_t owner{};
 void poll_profile() {
     if (vcpu_live && pthread_equal(owner, pthread_self())) pc_profile::session.poll(vcpu);
 }
+
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
 static uint64_t demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
@@ -177,17 +189,20 @@ bool set_host_service(host_service service, host_service_handler handler) {
     host_services[index] = handler;
     return true;
 }
+
 int call_host_service(host_service service, void *request) {
     register uint64_t operation asm("x0") = static_cast<uint64_t>(service);
     register void *payload asm("x1") = request;
     asm volatile("hvc #6" : "+r"(operation), "+r"(payload)::"cc", "memory");
     return static_cast<int>(operation);
 }
+
 static stage1_tables resident_tables;
 static bool tables_ready{};
 unsigned stage1_va_bits() {
     return 48;
 }
+
 static std::unordered_map<uint32_t, void *> linear_stage2_pages;
 
 bool set_linear_memory_backend(const linear_memory_backend *backend) {
@@ -261,9 +276,11 @@ void set_in_place_service(in_place_service service, void *opaque) {
     in_place_handler = service;
     in_place_opaque = opaque;
 }
+
 extern "C" void el1_in_place_service(const fault_context *context) {
     if (in_place_handler) in_place_handler(in_place_opaque, *context);
 }
+
 bool timer_registers::enter_in_place() const {
     if (!in_place_handler) return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
@@ -276,6 +293,7 @@ bool timer_registers::enter_in_place() const {
     hv_vcpu_set_reg(cpu, HV_REG_PC, reinterpret_cast<uint64_t>(&el1_in_place_entry));
     return true;
 }
+
 bool timer_registers::protect_checkpoint() const {
     if (!checkpoint.page || !tables_ready) return false;
     const hv_vcpu_t cpu = *static_cast<hv_vcpu_t *>(vcpu);
@@ -323,6 +341,7 @@ void flush_linear_memory() {
 void invalidate_linear_memory(uint32_t linear) {
     if (tables_ready && !resident_tables.unmap(linear & ~4095u, 4096, true)) __builtin_trap();
 }
+
 static inline void commpage_refresh() {
     static const bool freeze = [] {
         const char *v = getenv("EL1_COMMPAGE_FREEZE");

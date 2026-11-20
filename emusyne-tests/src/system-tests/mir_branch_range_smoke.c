@@ -113,10 +113,12 @@ static void observe_layout(void *data, uint64_t id, size_t offset, MIR_reg_t reg
   struct layout *l=data;
   if (id<4) { l->offsets[id]=offset; ++l->counts[id]; }
 }
+
 static void mark(MIR_context_t ctx, MIR_item_t fn, unsigned id) {
   MIR_op_t ops[]={MIR_new_int_op(ctx,MIR_USE_CODE_MARKER),MIR_new_int_op(ctx,id)};
   MIR_append_insn(ctx,fn,MIR_new_insn_arr(ctx,MIR_USE,2,ops));
 }
+
 static uint32_t word(MIR_item_t fn, size_t offset) {
   uint32_t result=0;
   if (offset+4<=fn->u.func->machine_code_len)

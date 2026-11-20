@@ -77,6 +77,7 @@ namespace {
 u32 expand5(u32 v) { return (v << 3) | (v >> 2); }
 u32 expand6(u32 v) { return (v << 2) | (v >> 4); }
 }
+
 u32 NVxx_renderer::rgba_from_surface(u32 format, u32 value) {
     switch (format & 0xf) {
         case 1: case 2:

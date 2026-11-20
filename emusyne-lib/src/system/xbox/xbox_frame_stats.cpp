@@ -15,6 +15,7 @@ u64 core::frame_stats_ns() const {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()) .count());
 }
+
 core::work_counts core::take_work_counts() const {
     work_counts w;
     for (const auto *dsp : {&apu.gp, &apu.ep}) {
@@ -52,6 +53,7 @@ core::work_counts core::take_work_counts() const {
     w.serve_ns = dynamic.serve_total;
     return w;
 }
+
 void core::note_frame_stats() {
     auto &s = frame_stats;
     const u64 now = frame_stats_ns();
@@ -121,6 +123,7 @@ void core::note_frame_stats() {
     dynamic.behind_frame_base = dynamic.behind_code + dynamic.behind_gaps;
     dynamic.behind_at_idle = 0;
 }
+
 bool core::open_frame_stats(const char *path) {
     auto &s = frame_stats;
     if (const char *v = test_env("XBOX_DEFER_FLIP_PULL")) deferred_pull_ns = std::strtoull(v, nullptr, 10) * 1000; // TEMP
@@ -141,6 +144,7 @@ bool core::open_frame_stats(const char *path) {
     s.written = s.recorded.load(std::memory_order_relaxed);
     return true;
 }
+
 void core::write_frame_stats() {
     auto &s = frame_stats;
     if (!s.csv) return;
@@ -184,6 +188,7 @@ void core::write_frame_stats() {
     }
     std::fflush(s.csv);
 }
+
 void core::print_frame_stats() const {
     if (deferred_pull_ns) // TEMP XBOX_DEFER_FLIP_PULL
         std::fprintf(stderr, "[deferred-pull] at idle %llu, at due time %llu, at once %llu\n", static_cast<unsigned long long>(deferred_at_idle),

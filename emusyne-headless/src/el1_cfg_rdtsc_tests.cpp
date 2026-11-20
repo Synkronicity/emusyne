@@ -34,6 +34,7 @@ template<variants V> bool rdtsc_graph_installed(core<V> &cpu,u32 entry,
     return x86_region_test_access<V>::installed(cpu,entry,sites,loop);
 }
 }
+
 namespace {
 u32 test_scale=1, test_divisor=1;
 constexpr u32 pd=0x1000,pt=0x2000,code=0x10000,fpdata=0x40000;
@@ -77,6 +78,7 @@ program make_program(u32 shape) {
     if(loops_pair(shape)){p.emit({0x49});auto back=p.branch(5);p.bind(back,0);}
     p.marker(1);p.emit({0xeb,0xfe});return p;
 }
+
 struct snapshot {
     std::array<u32,8> gpr{},narrow{};
     std::array<u64,8> wide{},mmx{},ext_low{};
@@ -104,6 +106,7 @@ u64 first_base_cycles(u32 shape,u32 edge,u32 iteration) {
         prefix+iteration*(prefix+66+(has_fp(shape)?2:0)+1+1+2);
     return before;
 }
+
 bool test_dynamic_rate{};
 u32 test_rate_denominator{1};
 u64 test_timestamp_epoch{}, test_timestamp_base{};
@@ -112,9 +115,11 @@ u64 expected_timestamp(u64 ticks) {
     return test_timestamp_base + static_cast<u64>(
         static_cast<unsigned __int128>(ticks - test_timestamp_epoch) * 500 / test_rate_denominator);
 }
+
 u64 first_timestamp(u32 shape,u32 edge,epoch e,u32 iteration) {
     return expected_timestamp(e.cpu+first_base_cycles(shape,edge,iteration)*test_scale)+e.offset;
 }
+
 // End at the first checkpoint after the program completes, before a separate
 // spin-loop owner can contribute a native-entry count or obscure clock errors.
 u64 completed_program_cycles(u32 shape,u32 edge) {
@@ -123,6 +128,7 @@ u64 completed_program_cycles(u32 shape,u32 edge) {
     const u64 iteration=prefix+66+(has_fp(shape)?2:0)+1;
     return loops_pair(shape)?2*(iteration+1+2)+1+1:iteration+1+1;
 }
+
 int payload(void *ptr) {
     auto &c=*static_cast<context*>(ptr);auto &pc=*c.pc;size_t record=0;
     // Reattaching decoded owners may update resident stage-1 tables. Mode
@@ -319,6 +325,7 @@ int payload(void *ptr) {
     }
     return c.failures?1:0;
 }
+
 int run() {
     X87::core::default_native_precision=X87::core::NATIVE_FP32;
     X87::core::default_note_publication=X87::core::NOTE_PACKED;
@@ -366,6 +373,7 @@ int run() {
     const bool shutdown=el1::shutdown();el1::remove_pc_memory();delete machine;return status||!shutdown?1:0;
 }
 }
+
 int main(int argc,char **argv) {
     if(argc==3 && !std::strcmp(argv[1],"--xbox-clock")) {
         char *end=nullptr;const long percent=std::strtol(argv[2],&end,10);

@@ -191,6 +191,7 @@ void prepare_ata_cpu(XBOX::core &b) {
     for(unsigned n=1;n<=4;++n)image[n]=0x22;
     std::string error;b.ata.hdd.load_raw(std::move(image),error);b.ata.drives[0].image_size=512;b.ata.drives[0].soft_reset();
 }
+
 struct ata_cpu_context {XBOX::core *board;bool native;u32 checks{},failures{};};
 int ata_cpu_payload(void *pointer) {
     auto &t=*static_cast<ata_cpu_context *>(pointer);auto &b=*t.board;auto &cpu=b.cpu;

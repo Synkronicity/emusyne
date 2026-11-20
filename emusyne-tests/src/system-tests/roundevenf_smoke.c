@@ -12,6 +12,7 @@ static uint32_t bits(float v) {
     memcpy(&b, &v, sizeof(b));
     return b;
 }
+
 static float value(uint32_t b) {
     float v;
     memcpy(&v, &b, sizeof(v));

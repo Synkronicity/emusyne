@@ -17,10 +17,12 @@ std::string register_name(u32 code) {
         case 63: return "lc"; default: return "?" + std::to_string(code);
     }
 }
+
 const char *condition_name(u32 cccc) {
     static const char *const names[] = {"cc", "ge", "ne", "pl", "nn", "ec", "lc", "gt", "cs", "lt", "eq", "mi", "nr", "es", "ls", "le"};
     return names[cccc & 15];
 }
+
 const char *space_name(u32 space) { return space == 0 ? "x:" : space == 1 ? "y:" : space == 2                                                      ? "p:" : ""; }
 std::string operand_text(const operand &o) {
     const std::string r = "r" + std::to_string(o.rn & 7), n = "n" + std::to_string(o.rn & 7);
@@ -37,13 +39,16 @@ std::string operand_text(const operand &o) {
         default: return "?mode" + std::to_string(o.mode);
     }
 }
+
 std::string spaced(u32 space, const operand &o) {
     return o.mode == operand::reg || o.mode == operand::immediate ? operand_text(o) : space_name(space) + operand_text(o);
 }
+
 const char *jjj_name(u32 jjj, u32 d) {
     static const char *const names[] = {"?", "?", "x", "y", "x0", "y0", "x1", "y1"};
     return jjj < 2 ? (d ? "a" : "b") : names[jjj];
 }
+
 const char *data_name(u32 index) { static const char *const n[] = {"x0", "x1", "y0", "y1"}; return n[index & 3]; }
 constexpr u8 pairs[16][2]{{0, 0}, {2, 2}, {1, 0}, {3, 2}, {0, 3}, {2, 0}, {1, 2}, {3, 1},
                           {1, 1}, {3, 3}, {0, 1}, {2, 3}, {3, 0}, {0, 2}, {2, 1}, {1, 3}};
@@ -68,6 +73,7 @@ std::string alu_text(const alu_operation &alu) {
         default: return name + " " + jjj_name(alu.source, alu.d) + "," + d;
     }
 }
+
 std::string move_text(const transfer &t) {
     static const char *const longs[] = {"a10", "b10", "x", "y", "a", "b", "ab", "ba"};
     switch (t.kind) {
@@ -88,6 +94,7 @@ std::string move_text(const transfer &t) {
     return "?";
 }
 }
+
 std::string disassemble(const instruction &ins, u32 pc) {
     const std::string cc = ins.condition < 16 ? condition_name(ins.condition) : "";
     const auto target = [&](bool relative) -> std::string { return hex(((relative ? pc + ins.target : ins.target)) & 0xffffff); };

@@ -46,14 +46,17 @@ static u64 integer(const std::string &s, u64 maximum = UINT32_MAX) {
         throw std::invalid_argument("invalid integer: " + s);
     return n;
 }
+
 static memory_type type(const std::string &s) {
     if (s == "wb") return memory_type::write_back;
     if (s == "uc") return memory_type::uncacheable;
     throw std::invalid_argument("unsupported memory type: " + s);
 }
+
 static void fields(const std::vector<std::string> &v, std::size_t count) {
     if (v.size() != count) throw std::invalid_argument("wrong field count for " + v.front());
 }
+
 static void print_counts(const counters &c) {
     bool first = true; std::cout << "{";
     c.visit([&](const char *name, u64 value) {

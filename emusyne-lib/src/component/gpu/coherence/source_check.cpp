@@ -13,6 +13,7 @@ __attribute__((target("avx2"), always_inline)) inline __m256i hash_step(__m256i 
     const __m256i product = _mm256_mul_epu32(keyed, _mm256_srli_epi64(keyed, 32));
     return _mm256_add_epi64(_mm256_add_epi64(acc, product), _mm256_shuffle_epi32(data, 0x4e));
 }
+
 __attribute__((target("avx2"))) u64 hash_memory_avx2(const u8 *p, u64 bytes, u64 hash) {
     const __m256i key0 = _mm256_set_epi64x(0x1cad21f72c81017cll, 0xbe4ba423396cfeb8ll, 0xdb979083e96dd4dell, 0x1f67b3b7a4a44072ll);
     const __m256i key1 = _mm256_set_epi64x(0x78e5c0cc4ee679cbll, 0x2172ffcc7dd05a82ll, 0x8e2443f7744608b8ll, 0x4c263a81e69035e0ll);
@@ -45,6 +46,7 @@ __attribute__((target("avx2"))) u64 hash_memory_avx2(const u8 *p, u64 bytes, u64
     for (; i < bytes; ++i) h = (h ^ p[i]) * prime;
     return h;
 }
+
 const bool have_avx2 = (__builtin_cpu_init(), __builtin_cpu_supports("avx2"));
 }
 #endif

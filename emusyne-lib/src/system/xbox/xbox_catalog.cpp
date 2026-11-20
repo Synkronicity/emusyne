@@ -329,6 +329,7 @@ MODES(CT_CORE_MODE("xbox.lle", "Xbox", jsm::systems::XBOX, "xbox.console",
     CT_MODE_LAUNCH_RESOURCES(launch_resources)));
 FAMILY("xbox", "Microsoft Xbox", "Microsoft");
 }
+
 REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_memory_unit);
 bool xbox_system_config_from_request(const machine_construction_request &request,
     system_config &config, configuration_error &error) {

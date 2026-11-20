@@ -121,6 +121,7 @@ bool backing(void *opaque, int fd, uint64_t offset, void *address, size_t bytes)
     s.files.push_back({fd, offset, static_cast<uint8_t *>(address), bytes});
     return true;
 }
+
 bool window(void *, void *address, size_t bytes) {
     if (add_resident_memory_window(address, bytes)) return true;
     std::fprintf(stderr, "[el1-pc] cannot register window %p + %zu\n", address, bytes);
@@ -134,6 +135,7 @@ int unmap(void *opaque, void *pointer, size_t bytes) {
     release_aliases(s, address, bytes);
     return 0;
 }
+
 int protect(void *, void *address, size_t bytes, int prot) {
     return protect_resident_memory(reinterpret_cast<uint64_t>(address), bytes,
                                     prot & PROT_READ, prot & PROT_WRITE) ? 0 : -1;
@@ -316,6 +318,7 @@ DYNAMIC::host_timer el1_host_timer(uint64_t hz) {
     host.hold_spin_ticks = hz * 50 / 1'000'000;
     return host;
 }
+
 template<class Cpu>
 bool take_checkpoint(Cpu &cpu, const u8 *page, uint64_t address, fault_context &context, u64 &hits) {
     const auto offset = static_cast<u32>(address - reinterpret_cast<uint64_t>(page));
@@ -334,6 +337,7 @@ uint64_t dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_
     auto *core = static_cast<PC::core *>(opaque);
     return core->dynamic_timer_interrupt(pc, counter, code_memory::contains(pc, 4), registers);
 }
+
 bool dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
     auto *core = static_cast<PC::core *>(opaque);
     const u8 *const page = core->cpu.checkpoint_page();
@@ -367,15 +371,18 @@ uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const t
         return 0;
     return xbox->dynamic_timer_interrupt(pc, counter, generated, registers);
 }
+
 void xbox_in_place(void *opaque, const fault_context &context) {
     struct { bool protect_checkpoint() const { return false; } } registers;
     if (const uint64_t next = static_cast<XBOX::core *>(opaque)->dynamic_in_place(context.pc, registers))
         schedule_service_timer(next);
 }
+
 bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     return take_checkpoint(xbox->cpu, xbox->checkpoint_page(), address, context, xbox->dynamic.checkpoints);
 }
+
 // A store to the word clears this core's exclusive monitor, which ends the WFE; the bound
 // covers a wake lost between the load and the WFE's event register.
 void apu_thread_wait(const volatile u64 *word, u64 seen, u32 us) {
@@ -389,6 +396,7 @@ void apu_thread_wait(const volatile u64 *word, u64 seen, u32 us) {
     }
     __asm__ __volatile__("clrex" ::: "memory");
 }
+
 // Kept on the performance cores.
 void apu_thread_setup() {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -402,6 +410,7 @@ static int xbox_host_call(int (*fn)(void *), void *context) {
     host_call_request request{fn, context};
     return call_host_service(host_service::host_call, &request);
 }
+
 bool install_xbox_dynamic(XBOX::core *xbox) {
     if (!xbox) return false;
     const uint64_t hz = guest_counter_frequency();

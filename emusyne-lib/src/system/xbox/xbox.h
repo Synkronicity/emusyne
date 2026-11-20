@@ -963,4 +963,5 @@ private:
 #endif
 };
 }
+
 jsm_system *xbox_new(const system_config &config);

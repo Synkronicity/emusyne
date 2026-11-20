@@ -7,6 +7,7 @@ namespace storage {
 namespace {
 constexpr u64 max_clusters = 1u << 20;
 }
+
 bool resident_disk::load_raw(std::vector<u8> bytes, std::string &error) {
     error.clear();
     if (bytes.empty() || bytes.size() % 512) { error = "raw image must contain whole 512-byte sectors"; return false; }
@@ -16,10 +17,12 @@ bool resident_disk::load_raw(std::vector<u8> bytes, std::string &error) {
     next.changed_.resize(count); next.source_ = std::move(bytes);
     *this = std::move(next); return true;
 }
+
 const u8 *resident_disk::cluster_data(size_t index) const {
     if (changed_[index]) return changed_[index].get();
     return source_.data() + static_cast<u64>(index) * cluster_size_;
 }
+
 bool resident_disk::read(u64 offset, std::span<u8> out) const {
     if (offset > size_ || out.size() > size_ - offset) return false;
     while (!out.empty()) {
@@ -31,6 +34,7 @@ bool resident_disk::read(u64 offset, std::span<u8> out) const {
     }
     return true;
 }
+
 bool resident_disk::write(u64 offset, std::span<const u8> in) {
     if (offset > size_ || in.size() > size_ - offset) return false;
     while (!in.empty()) {

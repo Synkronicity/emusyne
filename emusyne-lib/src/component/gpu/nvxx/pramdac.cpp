@@ -10,10 +10,12 @@ u64 pll_frequency(const chip &model, u32 coefficient) {
     if (!m || !n) return 0;
     return model.crystal_numerator * n / (model.crystal_denominator * m * (1u << p));
 }
+
 // Standard VGA write masks for the indexed register files.
 constexpr std::array<u8, 8> vga_seq_mask{0x03, 0x3d, 0x0f, 0x3f, 0x0e, 0x00, 0x00, 0xff};
 constexpr std::array<u8, 16> vga_gfx_mask{0x0f, 0x0f, 0x0f, 0x1f, 0x03, 0x7b, 0x0f, 0x0f, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 }
+
 bool core::pramdac_read(u32 offset, u8 width, u32 &value) const {
     if ((width != 1 && width != 2 && width != 4) || (offset & 3) + width > 4) return false;
     switch (offset & ~3u) {
@@ -51,6 +53,7 @@ bool core::pramdac_read(u32 offset, u8 width, u32 &value) const {
     if (width < 4) value &= (1u << (width * 8)) - 1;
     return true;
 }
+
 bool core::pramdac_write(u32 offset, u8 width, u32 value) {
     if ((width != 1 && width != 2 && width != 4) || (offset & 3) + width > 4) return false;
     const u32 base = offset & ~3u, shift = (offset & 3) * 8;
@@ -97,10 +100,12 @@ u64 core::core_clock_hz() const {
         !(nvpll.select & regs::core_programmable)) return 0;
     return pll_frequency(model, nvpll.coefficient);
 }
+
 u64 core::memory_clock_hz() const {
     if (!mpll.written || !nvpll.select_written || !(nvpll.select & regs::memory_programmable)) return 0;
     return pll_frequency(model, mpll.coefficient);
 }
+
 bool core::prmvio_read(u32 offset, u8 width, u32 &value) {
     if (width != 1) return false;
     switch (offset & 0x3ff) {
@@ -127,6 +132,7 @@ bool core::prmvio_read(u32 offset, u8 width, u32 &value) {
         default: return false;
     }
 }
+
 bool core::prmvio_write(u32 offset, u8 width, u32 value) {
     if (width != 1) return false;
     switch (offset & 0x3ff) {
@@ -167,6 +173,7 @@ bool core::prmvio_write(u32 offset, u8 width, u32 value) {
         default: return false;
     }
 }
+
 bool core::display_ramp(std::array<u8, 768> &ramp) const {
     if (!vga.palette_written) return false;
     const bool dac8 = (general_control >> 20) & 1;

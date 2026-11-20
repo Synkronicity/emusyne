@@ -19,6 +19,7 @@ inline uint64_t ticks() {
     return 0;
 #endif
 }
+
 struct scope {
     operation *target;
     uint64_t start;

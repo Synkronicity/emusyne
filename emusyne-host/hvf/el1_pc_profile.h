@@ -377,6 +377,7 @@ bool start_profile(const std::string &path, uint32_t hz, uint32_t max_seconds) {
     pc_profile::start_requested.store(true, std::memory_order_release);
     return true;
 }
+
 void stop_profile() {
     std::lock_guard lock(pc_profile::control_mutex);
     auto &status = pc_profile::control_status;
@@ -384,6 +385,7 @@ void stop_profile() {
     status.state = profile_state::stopping;
     pc_profile::stop_requested.store(true, std::memory_order_release);
 }
+
 profile_status get_profile_status() {
     std::lock_guard lock(pc_profile::control_mutex);
     return pc_profile::control_status;

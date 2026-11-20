@@ -58,12 +58,14 @@ std::string source(Config c, unsigned index) {
     s << "mov i64:" << c.width*8 << "(packet), 0\nret sum\nendfunc\nendmodule\n";
     return s.str();
 }
+
 MIR_item_t load(MIR_context_t ctx, const std::string &text) {
     MIR_scan_string(ctx, text.c_str());
     auto module = DLIST_TAIL(MIR_module_t, *MIR_get_module_list(ctx));
     MIR_load_module(ctx, module);
     return DLIST_TAIL(MIR_item_t, module->items);
 }
+
 int payload(void *opaque) {
     auto &run = *static_cast<Run *>(opaque);
     unsigned long level{};
@@ -106,8 +108,10 @@ int payload(void *opaque) {
     }
     return run.failures ? 1 : 0;
 }
+
 bool unexpected_fault(void *, uint64_t, uint64_t, el1::fault_context &) { return false; }
 }
+
 int main() {
     if (!el1::prepare_pc_memory()) return 2;
     const el1::resident_memory_backend backend{nullptr, unexpected_fault};

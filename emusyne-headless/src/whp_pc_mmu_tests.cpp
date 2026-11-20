@@ -63,6 +63,7 @@ int run(bool pse,bool native) {
     return result || failures?1:0;
 }
 }
+
 int main(int argc,char **argv) {
     if(argc!=3 || (std::string_view(argv[1])!="pse" && std::string_view(argv[1])!="mtrr") ||
        (std::string_view(argv[2])!="ci" && std::string_view(argv[2])!="native"))return 2;

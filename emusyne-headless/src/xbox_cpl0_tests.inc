@@ -156,6 +156,7 @@ int cpl0_payload(void *ptr) {
     check(!b.stopped.valid,"no board stop");
     return 0;
 }
+
 void prepare_cpl0(XBOX::core &b) {
     prepare_bar1(b);
     const u8 outs[]{0xbd,32,0,0,0,0xb9,4,0,0,0,0xf3,0x6e,0x4d,0x75,0xf6,

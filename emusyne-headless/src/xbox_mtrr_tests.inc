@@ -42,6 +42,7 @@ void prepare_mtrr(XBOX::core &b) {
     std::memcpy(b.ram_data()+0x300000,&old,4);
     std::memcpy(b.ram_data()+0x301000,&new_value,4);
 }
+
 u32 mtrr_test_flushes{}; // Harness-only observer of the cold full-flush callback.
 struct mtrr_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int mtrr_payload(void *ptr) {

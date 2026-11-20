@@ -17,10 +17,12 @@ XBOX::core *dynamic_xbox{};
 uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     return static_cast<XBOX::core *>(opaque)->dynamic_timer_interrupt(pc, counter, false, registers);
 }
+
 uint64_t xbox_renderer_wake(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     if (!static_cast<XBOX::core *>(opaque)->dynamic_renderer_woke(false)) return 0;
     return xbox_dynamic_timer(opaque, pc, counter, registers);
 }
+
 bool xbox_dynamic_checkpoint(void *opaque, u64 address, u64 *gprs, u64 &pc) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const auto offset = static_cast<u32>(address - reinterpret_cast<u64>(xbox->checkpoint_page()));
@@ -33,6 +35,7 @@ bool xbox_dynamic_checkpoint(void *opaque, u64 address, u64 *gprs, u64 &pc) {
     unprotect_checkpoint();
     return true;
 }
+
 // The APU thread's wait. The CPU publishes with a plain store, which clears this core's exclusive
 // monitor and so ends the WFE; the event stream and the bound cover a wake lost between the load and
 // the WFE.
@@ -47,6 +50,7 @@ void apu_thread_wait(const volatile u64 *word, u64 seen, u32 us) {
     }
     __asm__ __volatile__("clrex" ::: "memory");
 }
+
 int xbox_host_call(int (*fn)(void *), void *context) { return fn(context); }
 void release_xbox(void *board) {
     if (board != dynamic_xbox) return;

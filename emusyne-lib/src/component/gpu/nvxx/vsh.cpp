@@ -18,6 +18,7 @@ f32 fix_inf_mult(f32 a, f32 b) {
     f32 r; std::memcpy(&r, &bits, 4);
     return r;
 }
+
 f32 fix_inf(f32 in) {
     if (!std::isinf(in)) return in;
     u32 bits; std::memcpy(&bits, &in, 4);
@@ -25,10 +26,12 @@ f32 fix_inf(f32 in) {
     f32 r; std::memcpy(&r, &bits, 4);
     return r;
 }
+
 vec swz(const vec &s, u32 m) { return {s[(m >> 6) & 3], s[(m >> 4) & 3], s[(m >> 2) & 3], s[m & 3]}; }
 f32 dot3(const vec &a, const vec &b) { return fix_inf_mult(a[0], b[0]) + fix_inf_mult(a[1], b[1]) + fix_inf_mult(a[2], b[2]); }
 f32 dot4(const vec &a, const vec &b) { return fix_inf_mult(a[0], b[0]) + fix_inf_mult(a[1], b[1]) + fix_inf_mult(a[2], b[2]) + fix_inf_mult(a[3], b[3]); }
 }
+
 u32 core::run(const program_words &program, u32 start) {
     for (u32 at = start * 4; at + 3 < program.size();) {
         const u32 d1 = program[at + 1], d2 = program[at + 2], d3 = program[at + 3];

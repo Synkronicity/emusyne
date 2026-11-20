@@ -21,6 +21,7 @@ bool fault(void *opaque, whp::fault_context &c) {
     ++s.faults;
     return whp::map_memory(alias, s.backing, 4096, true);
 }
+
 int host_service(void *opaque, void *request) noexcept {
     auto &s = *static_cast<shared *>(opaque);
     if (request != &s || whp::resident()) return -1;
@@ -35,6 +36,7 @@ int host_service(void *opaque, void *request) noexcept {
     if (!changed) return -2;
     return s.input == 18 ? -77 : 77; // A failed service may already have changed mappings.
 }
+
 int payload(void *opaque) {
     auto &s = *static_cast<shared *>(opaque);
     if (!whp::resident()) return 1;
@@ -86,6 +88,7 @@ int payload(void *opaque) {
        whp::get_memory_stats().service_flushes!=5 || s.faults!=5)return 22;
     return 0;
 }
+
 int sampling_payload(void *) {
     // Cancellation/resumption must preserve arithmetic flags, GPRs and YMM
     // even when the sample lands inside a long uninterrupted resident loop.
@@ -98,10 +101,12 @@ int sampling_payload(void *) {
     for (unsigned char byte : vector) if (byte != 0xff) return 9;
     return count == 0 && sum == 1500000000 && carry == 1 ? 0 : 10;
 }
+
 int reentry(void *) {
     return *reinterpret_cast<volatile uint64_t *>(alias) == 0xabcdef0123456789ull ? 0 : 8;
 }
 }
+
 int main() {
     auto *s = static_cast<shared *>(VirtualAlloc(nullptr, 16384, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!s) return 1;

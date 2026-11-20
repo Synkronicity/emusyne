@@ -217,6 +217,7 @@ void core::update_poly_vertex_type() {
 static inline f32 COL01(f32 f) {
     return CLAMP(f, 0.0f, 1.0f);
 }
+
 void core::parse_vertex(PCW cmd) {
     auto &v = ta.vtx_list.emplace_back();
     ta.end_of_strip = cmd.end_of_strip;

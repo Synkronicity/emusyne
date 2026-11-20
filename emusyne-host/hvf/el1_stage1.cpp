@@ -8,6 +8,7 @@ namespace el1 {
 namespace {
 constexpr uint64_t address_mask = ((1ull << 40) - 1) & ~4095ull;
 }
+
 bool stage1_tables::valid_range(uint64_t address, size_t bytes) const {
     return bytes && !((address | bytes) & 4095) &&
            address < va_limit_ && bytes <= va_limit_ - address;

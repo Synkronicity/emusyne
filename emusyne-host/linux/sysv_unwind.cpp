@@ -58,6 +58,7 @@ int collect(dl_phdr_info *info, size_t, void *) {
     if (hdr && lo < hi) modules[module_count++] = {lo, hi, hdr};
     return 0;
 }
+
 const loaded_module *find_module(uintptr_t pc) {
     for (int pass = 0; pass < 2; ++pass) {
         for (unsigned n = 0; n < module_count; ++n)
@@ -74,12 +75,14 @@ uint64_t uleb(const uint8_t *&p) {
     do { b = *p++; v |= uint64_t(b & 0x7f) << s; s += 7; } while (b & 0x80);
     return v;
 }
+
 int64_t sleb(const uint8_t *&p) {
     int64_t v = 0; unsigned s = 0; uint8_t b;
     do { b = *p++; v |= int64_t(b & 0x7f) << s; s += 7; } while (b & 0x80);
     if (s < 64 && (b & 0x40)) v |= -(int64_t(1) << s);
     return v;
 }
+
 template<typename T> T load(const uint8_t *p) { T v; std::memcpy(&v, p, sizeof v); return v; }
 bool encoded(const uint8_t *&p, uint8_t enc, uintptr_t datarel, uint64_t &out) {
     if (enc == 0xff) { out = 0; return true; }
@@ -168,6 +171,7 @@ bool parse(const uint8_t *fde, uintptr_t hdr, uint64_t pc, entry &e) {
     e.start = begin;
     return true;
 }
+
 bool find_entry(uint64_t pc, entry &e) {
     const loaded_module *m = find_module(pc);
     if (!m) return false;

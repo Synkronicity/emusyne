@@ -17,6 +17,7 @@ void prepare_idiv(XBOX::core &b) {
         std::memcpy(b.ram_data()+0x18000+(word*2+memory)*256,code.data(),code.size());
     }
 }
+
 struct idiv_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int idiv_payload(void *ptr) {
     auto &t=*static_cast<idiv_context *>(ptr);auto &b=*t.board;auto &cpu=b.cpu;

@@ -19,6 +19,7 @@ dma_object core::dma_decode(const u8 *memory, u32 instance) const {
     object.limit = instance_dword(memory, instance + 4);
     return object;
 }
+
 bool core::dma_translate(const dma_object &object, u32 offset, u32 size, dma_address &out) {
     if (!size || offset > object.limit || size - 1 > object.limit - offset) return false;
     const u64 position = static_cast<u64>(object.adjust) + offset;
@@ -37,6 +38,7 @@ bool core::dma_translate(const dma_object &object, u32 offset, u32 size, dma_add
     out = {object.target, frame | static_cast<u32>(position & 0xfff)};
     return true;
 }
+
 bool core::draw_objects::translate(u32 handle, u32 offset, u32 size, dma_address &out) {
     u32 i = 0;
     while (i < count && objects.at[i].handle != handle) ++i;
@@ -54,9 +56,11 @@ bool core::draw_objects::translate(u32 handle, u32 offset, u32 size, dma_address
     out = {o.object.target, static_cast<u32>(address)};
     return true;
 }
+
 namespace {
 bool local_target(const dma_address &at) { return at.target == dma_target::local || at.target == dma_target::local_tiled; }
 }
+
 void core::system_access(const dma_address &at, u32 size, bool write) {
     u32 offset;
     if (!port.system_alias || !port.system_alias(port.context, at, size, offset)) return;
@@ -64,6 +68,7 @@ void core::system_access(const dma_address &at, u32 size, bool write) {
     settle_memory(offset, offset + size);
     settle_reports(offset, static_cast<u64>(offset) + size);
 }
+
 const u8 *core::dma_bytes(const dma_address &at, u32 size) {
     if (!local_target(at)) {
         system_access(at, size, false);
@@ -76,6 +81,7 @@ const u8 *core::dma_bytes(const dma_address &at, u32 size) {
     settle_reports(local, static_cast<u64>(local) + size);
     return port.memory(port.context) + local;
 }
+
 bool core::dma_store(const dma_address &at, const void *data, u32 size) {
     if (!local_target(at)) {
         system_access(at, size, true);

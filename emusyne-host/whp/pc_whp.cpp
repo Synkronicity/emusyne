@@ -58,6 +58,7 @@ int host_reserve(void *, void *request) noexcept {
     if (r.result && r.at && r.result != r.at) { VirtualFree(r.result, 0, MEM_RELEASE); r.result = nullptr; }
     return r.result ? 0 : -1;
 }
+
 void *reserve_window_at(size_t bytes, void *at) {
     reserve_request request{bytes, nullptr, at};
     if (resident()) {
@@ -65,6 +66,7 @@ void *reserve_window_at(size_t bytes, void *at) {
     } else if (host_reserve(nullptr, &request)) return MAP_FAILED;
     return request.result;
 }
+
 void *reserve_window(size_t bytes) { return reserve_window_at(bytes, nullptr); }
 
 struct backing_commit_request { void *address; size_t bytes; };
@@ -73,6 +75,7 @@ int host_commit_backing(void *, void *request) noexcept {
     const auto &r = *static_cast<backing_commit_request *>(request);
     return X86::host_mmu::win32::commit(r.address, r.bytes);
 }
+
 int commit_backing(void *, void *address, size_t bytes) {
     backing_commit_request request{address, bytes};
     return resident() ? call_host_service(backing_commit_service, &request)
@@ -94,6 +97,7 @@ bool backing(void *opaque, int fd, uint64_t offset, void *address, size_t bytes)
     }
     return true;
 }
+
 bool window(void *, void *address, size_t bytes) {
     if (unmap_memory(reinterpret_cast<uint64_t>(address), bytes)) return true;
     std::fprintf(stderr, "[whp-pc] cannot register window %p + %zu\n", address, bytes);
@@ -107,6 +111,7 @@ int unmap(void *opaque, void *pointer, size_t bytes) {
     release_aliases(s, address, bytes);
     return 0;
 }
+
 int protect(void *, void *address, size_t bytes, int prot) {
     return protect_memory(reinterpret_cast<uint64_t>(address), bytes,
                                     prot & PROT_READ, prot & PROT_WRITE) ? 0 : -1;
@@ -287,6 +292,7 @@ struct cpu_continuation {
     }
     whp_resume_fault_context(&saved);
 }
+
 bool cpu_fault(void *opaque, fault_context &context) {
     auto &s = *static_cast<cpu_continuation *>(opaque);
     s.pending = context;
@@ -389,6 +395,7 @@ uint64_t dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_
     auto *core = static_cast<PC::core *>(opaque);
     return core->dynamic_timer_interrupt(pc, counter, code_memory::contains(pc, 4), registers);
 }
+
 bool dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
     auto *core = static_cast<PC::core *>(opaque);
     const auto page = reinterpret_cast<uint64_t>(core->cpu.checkpoint_page());
@@ -425,6 +432,7 @@ uint64_t rep_stops{};
         std::memcpy(&xmm_low[n], saved.fxsave.data() + 160 + 16 * n, sizeof(uint64_t));
     xbox->cpu.native_rep_stop(saved.gpr.data(), saved.pc, xmm_low, &saved.flags, saved.fxsave.data());
 }
+
 uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const bool generated = code_memory::contains(pc, 4);
@@ -446,12 +454,14 @@ uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const t
     }
     return next;
 }
+
 uint64_t xbox_renderer_wake(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const bool guest = code_memory::contains(pc, 4) && registers.context && xbox->cpu.native_guest_code(pc);
     if (!xbox->dynamic_renderer_woke(guest)) return 0;
     return xbox_dynamic_timer(opaque, pc, counter, registers);
 }
+
 bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const auto offset = static_cast<u32>(address - reinterpret_cast<uint64_t>(xbox->checkpoint_page()));
@@ -467,6 +477,7 @@ bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &cont
     return true;
 }
 }
+
 bool install_xbox_dynamic(XBOX::core *xbox) {
     if (!xbox) return false;
     u8 *const page = xbox->checkpoint_page();

@@ -16,6 +16,7 @@ static bool whp_in_arena(const void *pointer, size_t bytes) {
     const uintptr_t p = (uintptr_t)pointer;
     return p >= whp_arena_start && p < whp_arena_end && bytes <= whp_arena_end - p;
 }
+
 static uint32_t whp_commit_outside(void *pointer, size_t bytes);
 static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD protect) {
     if (pointer && whp_arena_start) {
@@ -30,6 +31,7 @@ static LPVOID whp_virtual_alloc(LPVOID pointer, SIZE_T bytes, DWORD type, DWORD 
     }
     return VirtualAlloc(pointer, bytes, type, protect);
 }
+
 static BOOL whp_virtual_free(LPVOID pointer, SIZE_T bytes, DWORD type) {
     if (type == MEM_DECOMMIT && whp_in_arena(pointer, bytes)) return TRUE;
     return VirtualFree(pointer, bytes, type);
@@ -66,6 +68,7 @@ static void *whp_thread_data_zalloc(void) {
     _mi_error_message(ENOMEM, "WHP thread metadata pool exhausted (%u live heaps)\n", WHP_THREAD_SLOTS);
     return NULL;
 }
+
 static void whp_thread_data_free(void *p) {
     const size_t n = (mi_thread_data_t *)p - whp_thread_data;
     mi_assert_internal(n < WHP_THREAD_SLOTS);

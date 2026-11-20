@@ -95,6 +95,7 @@ void yuv_to_rgba(i32 y, i32 u, i32 v, u8 *out) {
     out[2] = clamp_byte(c + 516 * d);
     out[3] = 255;
 }
+
 // S3TC: a block's two R5G6B5 endpoints and the four colours its 2-bit indices choose between. Four
 // interpolated colours when DXT1 with colour0 > colour1, and every DXT2-5 block, else the midpoint
 // and transparent black. S3TC leaves the rounding to the implementation.
@@ -120,6 +121,7 @@ void s3tc_palette(const u8 *block, bool dxt1, u8 (&colours)[4][4]) {
     colours[2][3] = 255;
     colours[3][3] = four_colour ? 255 : 0;
 }
+
 // The compressed formats: rows of 4x4 blocks, each an 8-byte colour block (DXT1), after an 8-byte
 // alpha block of 4-bit alphas (DXT2/3) or of two endpoint alphas and 3-bit indices (DXT4/5). Levels
 // smaller than a block take its top-left texels.

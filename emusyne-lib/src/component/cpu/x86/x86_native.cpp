@@ -21,6 +21,7 @@ bool native_recovery::divide_error(core<V> &cpu, u64 pc, const u64 *gprs,
         return x86_native_jit<V>::reflect_divide_error(cpu, pc, gprs, simd_low, flags, fxsave);
     return false;
 }
+
 template<variants V>
 bool native_recovery::alignment_error(core<V> &cpu, u64 pc, const u64 *gprs,
                                       const u64 *simd_low, const u64 *flags,
@@ -29,6 +30,7 @@ bool native_recovery::alignment_error(core<V> &cpu, u64 pc, const u64 *gprs,
         return x86_native_jit<V>::reflect_alignment_error(cpu, pc, gprs, simd_low, flags, fxsave);
     return false;
 }
+
 template<variants V>
 bool native_recovery::device_unavailable(core<V> &cpu, u64 pc, const u64 *gprs,
                                          const u64 *simd_low, const u64 *flags,
@@ -37,6 +39,7 @@ bool native_recovery::device_unavailable(core<V> &cpu, u64 pc, const u64 *gprs,
         return x86_native_jit<V>::reflect_device_unavailable(cpu, pc, gprs, simd_low, flags, fxsave);
     return false;
 }
+
 template<variants V>
 bool native_recovery::fp_error(core<V> &cpu, u8 vector, u64 pc, const u64 *gprs,
                                const u64 *simd_low, const u64 *flags,

@@ -65,6 +65,7 @@ bool set_nonblocking(socket_t s) {
     const int flags = fcntl(s, F_GETFL, 0);
     return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
 }
+
 int poll_sockets(pollfd *fds, size_t count, int timeout) { return ::poll(fds, static_cast<nfds_t>(count), timeout); }
 void fine_timer(bool) {}
 constexpr int shut_write = SHUT_WR;
@@ -117,10 +118,12 @@ u32 sum16(u32 sum, const u8 *p, size_t size) {
     if (size) sum += static_cast<u32>(p[0]) << 8;
     return sum;
 }
+
 u16 fold(u32 sum) {
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return static_cast<u16>(~sum);
 }
+
 // TCP's and UDP's checksum, over the IPv4 pseudo-header and the whole segment.
 u16 transport_checksum(u8 protocol, u32 source, u32 destination, const u8 *segment, size_t size) {
     u8 pseudo[12];
@@ -982,6 +985,7 @@ bool router::start() {
     state->host_thread = std::thread([this] { state->run(); });
     return true;
 }
+
 router::statistics router::stats() const {
     std::lock_guard<std::mutex> hold(state->lock);
     return state->counters;

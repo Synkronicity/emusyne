@@ -47,6 +47,7 @@ static long double read_x87_st0(const unsigned char (&image)[512]) {
     restore_fx(ambient);
     return result;
 }
+
 struct alignas(4096) bridge_case {
     X86::x64::state state;
     std::array<u64,2> anchors;
@@ -65,6 +66,7 @@ static bool fault(void *opaque,whp::fault_context &context) {
     ++c.faults;
     return whp::map_memory(fault_alias,c.page,4096,false);
 }
+
 static int execute(void *opaque) {
     auto &c=*static_cast<bridge_case*>(opaque);
     if(!whp::unmap_memory(fault_alias,4096))return 1;

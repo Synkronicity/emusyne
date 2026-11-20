@@ -304,6 +304,7 @@ constexpr bool title_ids_unique() {
             if (titles[a].id == titles[b].id) return false;
     return true;
 }
+
 static_assert(title_ids_unique(), "a title ID has two rows in titles[]");
 
 // An XDVDFS directory entry: its file's first sector and size, and its attributes, 10h a directory.
@@ -360,6 +361,7 @@ title_info read_disc_title(const u8 *partition, u64 size) {
         return true;
     }, size);
 }
+
 title_info read_disc_title(const partition_reader &read, u64 size) {
     title_info title;
     if (size < descriptor_offset + sector_bytes) return title;
@@ -435,6 +437,7 @@ void core::set_disc_title(const title_info &title) {
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "");
     if (!frames && !cpu_ticks) apply_console_options();
 }
+
 // A title that paces its own flips: its vblank handler reads its variable before each vblank. Left alone unless it
 // holds an interval (1-4): another release.
 void core::keep_title_flip_interval() {
@@ -446,9 +449,11 @@ void core::keep_title_flip_interval() {
     std::memcpy(&interval, ram_at(physical), 4);
     if (interval >= 1 && interval <= 4 && interval < gpu.present_interval) std::memcpy(ram_at(physical), &gpu.present_interval, 4);
 }
+
 bool core::linear_physical(u32 linear, u32 &physical) {
     return cpu.peek_translate(linear, physical) && physical < ram_size;
 }
+
 // The disc title's image is loaded where images run, 10000h: the kernel's own animation is over.
 bool core::title_loaded() {
     if (!disc_title) return false;
@@ -463,6 +468,7 @@ bool core::title_loaded() {
     return word(image, magic) && magic == 0x48454258u /* XBEH */ && word(image + 0x104, base) && base == image &&
            word(image + 0x118, certificate) && word(certificate + 8, id) && id == disc_title;
 }
+
 bool core::title_runs(u32 title_id, bool watched) {
     const auto word = [&](u32 linear, u32 &value) {
         u32 physical;
@@ -483,6 +489,7 @@ bool core::title_runs(u32 title_id, bool watched) {
     title_eip_watch = title_entered ? 0 : size;
     return title_entered;
 }
+
 void core::enter_title(bool watched) {
     title_entered = true;
     title_eip_watch = 0;
@@ -490,6 +497,7 @@ void core::enter_title(bool watched) {
     title_entry_unwatched = !watched;
     for (title_fix_state &fix : title_fixes) fix.refused = false;
 }
+
 void core::apply_title_fixes() {
     const u32 title = title_fixes_request.load(std::memory_order_acquire);
     if (title != title_fixes_for) {

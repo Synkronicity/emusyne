@@ -9,6 +9,7 @@ void check(bool good,const char *label) {
     ++checks;if(!good){++failures;std::fprintf(stderr,"FAIL %s\n",label);}
 }
 }
+
 int main() {
     std::string error;storage::resident_disk disk;
     std::vector<u8> raw(65536+512,0x63);check(disk.load_raw(raw,error),"partial final raw cluster");

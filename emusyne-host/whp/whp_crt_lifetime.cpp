@@ -14,18 +14,21 @@ register_fn native_register() {
         GetModuleHandleW(L"ucrtbase.dll"), "_crt_atexit"));
     return fn;
 }
+
 struct request { _PVFV callback; int result; };
 int invoke(void *, void *opaque) noexcept {
     auto &r = *static_cast<request *>(opaque);
     r.result = native_register()(r.callback);
     return 0;
 }
+
 int __cdecl register_callback(_PVFV callback) {
     if (!whp::resident()) return native_register()(callback);
     request r{callback, -1};
     return whp::call_host_service(lifetime_service, &r) ? -1 : r.result;
 }
 }
+
 namespace whp {
 bool install_lifetime_service() {
     if (!native_register() || !set_host_service(lifetime_service,

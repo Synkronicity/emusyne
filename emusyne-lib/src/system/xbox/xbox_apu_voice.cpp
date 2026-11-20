@@ -16,6 +16,7 @@ bool voice_store(void *opaque, u64 address, u32 value) {
     b.apu_store(physical, &value, 4);
     return true;
 }
+
 bool voice_store_back(core &b, u64 address, u32 read, u32 value) {
     if (!core::on_apu_thread()) return voice_store(&b, address, value);
     if (address > 0xfffffffcu || (address & 3)) return false;
@@ -24,6 +25,7 @@ bool voice_store_back(core &b, u64 address, u32 read, u32 value) {
     b.apu_store_back(physical, read, value);
     return true;
 }
+
 bool sample_read(void *opaque, u64 address, u8 *bytes, u32 count) {
     auto &b = *static_cast<core *>(opaque);
     if (!b.apu.voice_tables[1] || (b.apu.voice_tables[1] & 3) || address + count > 0x100000000ull) return false;
@@ -42,6 +44,7 @@ bool sample_read(void *opaque, u64 address, u8 *bytes, u32 count) {
     }
     return true;
 }
+
 const u8 *physical_page(void *opaque, u64 page) {
     auto &b = *static_cast<core *>(opaque);
     if (page > 0xfffff000u) return nullptr;
@@ -50,6 +53,7 @@ const u8 *physical_page(void *opaque, u64 page) {
     b.apu_settle(physical, 4096, false);
     return b.ram_data() + physical;
 }
+
 // A stream voice's SSL table and segments are physical memory, read without the SGE table.
 bool physical_read(void *opaque, u64 address, u8 *bytes, u32 count) {
     auto &b = *static_cast<core *>(opaque);
@@ -64,10 +68,12 @@ bool physical_read(void *opaque, u64 address, u8 *bytes, u32 count) {
     return true;
 }
 }
+
 namespace {
 struct { u64 frames{}, voices{}, ticks{}; } voice_census;
 struct { u64 walks{}, traps{}, resumed{}; } idle_census;
 }
+
 void report_voice_census() {
     if (!voice_census.frames) return;
     std::fprintf(stderr, "[voice-census] %llu frames, %.1f voices a frame, %.0f ticks a frame, %.0f ticks a voice\n",
@@ -79,6 +85,7 @@ void report_voice_census() {
                             "the driver's answer\n", static_cast<unsigned long long>(idle_census.traps),
                      static_cast<unsigned long long>(idle_census.walks), static_cast<unsigned long long>(idle_census.resumed));
 }
+
 bool core::walk_idle_voices(bool fresh) {
     auto &fe = apu.front_end;
     auto &lists = fe.voices.lists;
@@ -123,6 +130,7 @@ bool core::walk_idle_voices(bool fresh) {
         handle = lists[index].top;
     }
 }
+
 bool core::process_voice_frame() {
     struct timed {
         u64 t0 = APU::DSP::census_ticks();
@@ -251,6 +259,7 @@ bool core::process_voice_frame() {
 #endif
     return true;
 }
+
 // DirectSound's bins, the XDK's DSMIXBIN order: 0-5 the speakers, front left, right, centre, LFE,
 // back left, right; 6-9 the 3D voices' crosstalk-cancellation inputs for the front and back pairs,
 // then the effect sends, I3DL2 reverb, FX sends, which only the GP's effects read.
@@ -279,6 +288,7 @@ void core::mix_without_dsps(bool rendered) {
         push_audio(std::clamp(left, -1.0f, 1.0f), std::clamp(right, -1.0f, 1.0f));
     }
 }
+
 void core::publish_voice_frame() {
     if (!apu.voice_output_ready) return;
     apu.mix() = apu.voice_output;

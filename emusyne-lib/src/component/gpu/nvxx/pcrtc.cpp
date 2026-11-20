@@ -27,6 +27,7 @@ bool core::pcrtc_read(u32 offset, u8 width, u32 &value) {
     value = (word >> shift) & (bits == 32 ? 0xffffffffu : (1u << bits) - 1);
     return true;
 }
+
 bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
     if ((width != 1 && width != 2 && width != 4) || (offset & 3) + width > 4) return false;
     const u32 bits = width * 8, shift = (offset & 3) * 8;
@@ -60,6 +61,7 @@ bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
         default: return false;
     }
 }
+
 void core::vblank(bool flush) {
     if (flush) flush_render_commands();
     ++vblanks;

@@ -35,6 +35,7 @@ u64 reference(u64 state, const u8 *p, size_t n) {
     }
     return state;
 }
+
 u64 invoke(const native_span_hash_code &leaf, context &cpu,
            const void *first,u64 n0,const void *second,u64 n1) {
     register const void *p0 asm("x9")=first;
@@ -52,6 +53,7 @@ u64 invoke(const native_span_hash_code &leaf, context &cpu,
     cpu.check(owner==&cpu && pc==cpu.eip && flags==0xa0000000 && aux==0x12ab);
     return result;
 }
+
 int payload(void *arg) {
     auto &c=*static_cast<context *>(arg);
     const auto seed=code_hashing::seed;
@@ -109,8 +111,10 @@ int payload(void *arg) {
     }
     return c.failures?1:0;
 }
+
 bool unexpected_fault(void *,uint64_t,uint64_t,el1::fault_context &) { return false; }
 }
+
 int main() {
     if(!el1::prepare_pc_memory())return 2;
     const el1::resident_memory_backend backend{nullptr,unexpected_fault};

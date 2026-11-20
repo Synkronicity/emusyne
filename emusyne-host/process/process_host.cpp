@@ -25,11 +25,13 @@ uint64_t guest_counter() {
     asm volatile("isb; mrs %0, cntvct_el0" : "=r"(value) : : "memory");
     return value;
 }
+
 uint64_t guest_counter_frequency() {
     uint64_t hz;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
     return hz;
 }
+
 uint64_t service_watchdog_ticks() {
     static const uint64_t ticks = std::max<uint64_t>(1, guest_counter_frequency() / 50'000);
     return ticks;
@@ -55,9 +57,11 @@ std::atomic<bool> checkpoint_write_protected{};
 long futex_wait(std::atomic<uint32_t> &word, uint32_t seen, const timespec *relative) {
     return syscall(SYS_futex, reinterpret_cast<uint32_t *>(&word), FUTEX_WAIT_PRIVATE, seen, relative, nullptr, 0);
 }
+
 void futex_wake(std::atomic<uint32_t> &word) {
     syscall(SYS_futex, reinterpret_cast<uint32_t *>(&word), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
 }
+
 timespec after_ticks(uint64_t ticks) {
     const uint64_t hz = guest_counter_frequency();
     return {static_cast<time_t>(ticks / hz), static_cast<long>((ticks % hz) * 1'000'000'000ull / hz)};
@@ -68,6 +72,7 @@ void interrupt_cpu() {
     if (!tid || signal_out.exchange(true)) return;
     if (syscall(SYS_tgkill, getpid(), tid, service_signal) != 0) signal_out.store(false);
 }
+
 void schedule_target(uint64_t compare) {
     if (!compare) compare = 1;
     target.store(compare);
@@ -209,6 +214,7 @@ void keep_to_fastest_cores() {
         sched_setaffinity(0, sizeof fastest, &fastest) == 0) allowed = fastest;
     report_cores(allowed);
 }
+
 void first_keep_to_fastest_cores() {
     CPU_ZERO(&cores_reported);
     const int cores = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE);
@@ -289,10 +295,12 @@ void schedule_service_timer(uint64_t compare) {
     note_cpu_thread();
     schedule_target(compare);
 }
+
 void unschedule_service_timer() {
     target.store(0);
     clock_seq.fetch_add(1);
 }
+
 void request_wake() {
     wake_wanted.store(true);
     interrupt_cpu();
@@ -309,6 +317,7 @@ void halt_until_event(uint64_t counter, const volatile bool *woken) {
         futex_wait(halt_seq, seen, &wait);
     }
 }
+
 void wait_until(uint64_t counter) { halt_until_event(counter, nullptr); }
 bool nap(uint64_t ticks) {
     halt_until_event(guest_counter() + ticks, nullptr);
@@ -322,10 +331,12 @@ bool timer_registers::protect_checkpoint() const {
     checkpoint_write_protected.store(true);
     return true;
 }
+
 void set_checkpoint_page(void *page) {
     unprotect_checkpoint();
     checkpoint = page;
 }
+
 void unprotect_checkpoint() {
     if (!checkpoint_write_protected.load(std::memory_order_relaxed)) return;
     sigset_t block, previous;

@@ -50,6 +50,7 @@ void core::bind_notifier(u32 subchannel, u32 handle) {
     if (object[4] && object[4] + 8 <= regs::instance_bytes) instance_write_dword(object[4] + 4, object[1]);
     pgraph.load_object(subchannel);
 }
+
 bool core::pgraph_apply(u32 subchannel, u32 method, u32 parameter) {
     u8 &owner = method_owner[(method >> 2) & 0x7ff];
     method_outcome outcome = method_outcome::not_mine;
@@ -76,6 +77,7 @@ bool core::pgraph_apply(u32 subchannel, u32 method, u32 parameter) {
     pgraph.evidence.last_method = method; pgraph.evidence.last_subchannel = subchannel;
     return false;
 }
+
 core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parameter) {
     if (method == 0) {
         // SET_OBJECT: bind the subchannel to the context instance in RAMIN.
@@ -167,6 +169,7 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
     }
     return method_outcome::not_mine;
 }
+
 // A report as a notifier is written: the PTIMER time, then the count, then a zero status, which
 // Direct3D polls for; it sets FFFFFFFFh there first.
 void core::write_report(u32 dma, u32 offset, u32 serial, const u32 *time) {

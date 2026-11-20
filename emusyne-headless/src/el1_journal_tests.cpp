@@ -23,6 +23,7 @@ static void check(bool ok, const char *what) {
     ++checks;
     if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", what); }
 }
+
 extern "C" int el1_test_fcntl(int, int command, ...) {
     check(command == F_FULLFSYNC, "request stable-storage sync");
     ++sync_calls;
@@ -38,6 +39,7 @@ extern "C" int el1_test_fcntl(int, int command, ...) {
     std::fclose(f);
     return 0;
 }
+
 extern "C" hv_return_t hv_vm_map(void *, hv_ipa_t, size_t, hv_memory_flags_t) {
     ++map_calls;
     if (!journal_enabled) return HV_SUCCESS;
@@ -47,9 +49,11 @@ extern "C" hv_return_t hv_vm_map(void *, hv_ipa_t, size_t, hv_memory_flags_t) {
           "mapping result cannot precede Hypervisor call");
     return HV_SUCCESS;
 }
+
 namespace el1::code_memory {
 bool contains(uintptr_t, size_t) { return false; }
 }
+
 namespace el1::identity_memory {
 std::vector<span> intersections(uint64_t, size_t) { return {}; }
 }

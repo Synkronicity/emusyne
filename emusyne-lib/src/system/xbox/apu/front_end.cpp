@@ -7,6 +7,7 @@ bool core::write_control(u32 value) {
     if (value & ~0x1fefu) return false;
     __atomic_store_n(&control, value, __ATOMIC_RELEASE); return true;
 }
+
 bool core::notify(u32 handle, u32 notifier, u32 status, void *context, bool (*write_word)(void *, u64, u32)) {
     // The host block is only meaningful once the driver has published FENADDR.
     if (!notify_address || !write_word) return true;
@@ -17,6 +18,7 @@ bool core::notify(u32 handle, u32 notifier, u32 status, void *context, bool (*wr
     pending_events |= frame_end_interrupt | voice_end_interrupt;
     return true;
 }
+
 bool core::enqueue(u32 method, u32 parameter) {
     if (__atomic_load_n(&count, __ATOMIC_RELAXED) == (roomy ? ring : capacity) || (method & 3)) return false;
     bool supported = VOICE::core::accepts(method, parameter) || (method >= 0x200 && method < 0x280) || (method >= 0x1000 && method < 0x1020) ||
@@ -41,6 +43,7 @@ bool core::enqueue(u32 method, u32 parameter) {
     commands[tail] = {method, parameter}; tail = (tail + 1) % ring;
     __atomic_add_fetch(&count, 1, __ATOMIC_RELEASE); return true;
 }
+
 bool core::drain(bool bus_master, u32 sge_table, void *context, bool (*write_word)(void *, u64, u32),
                  u32 voice_table, bool (*read_word)(void *, u64, u32 &), u32 ssl_table, u32 hrtf_table) {
     const u32 running = __atomic_load_n(&control, __ATOMIC_SEQ_CST);

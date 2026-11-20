@@ -18,15 +18,18 @@ constexpr swizzle_masks swizzle_for(u32 width, u32 height) {
     }
     return masks;
 }
+
 constexpr u32 deposit(u32 value, u32 mask) {
     u32 out = 0;
     for (u32 bit = 1; mask; bit <<= 1, mask &= mask - 1)
         if (value & bit) out |= mask & (0u - mask);
     return out;
 }
+
 constexpr u32 swizzled_index(const swizzle_masks &masks, u32 x, u32 y) {
     return deposit(x, masks.x) | deposit(y, masks.y);
 }
+
 inline void unswizzle(const u8 *source, u32 width, u32 height, u32 bpp, std::vector<u8> &out) {
     out.resize(static_cast<size_t>(width) * height * bpp);
     const swizzle_masks masks = swizzle_for(width, height);
@@ -40,6 +43,7 @@ inline void unswizzle(const u8 *source, u32 width, u32 height, u32 bpp, std::vec
         oy = (oy - masks.y) & masks.y;
     }
 }
+
 // A swizzled volume interleaves its z bits too, after x's and y's at each bit.
 inline void unswizzle_volume(const u8 *source, u32 width, u32 height, u32 depth, u32 bpp, std::vector<u8> &out) {
     u32 mx = 0, my = 0, mz = 0;
@@ -55,12 +59,14 @@ inline void unswizzle_volume(const u8 *source, u32 width, u32 height, u32 depth,
             for (u32 x = 0, ox = 0; x < width; ++x, ox = (ox - mx) & mx, to += bpp)
                 std::memcpy(to, source + static_cast<size_t>(oz | oy | ox) * bpp, bpp);
 }
+
 inline void unswizzle_rect(const u8 *source, const swizzle_masks &masks, u32 width, u32 height, u32 bpp, u8 *rows,
                            size_t row_bytes) {
     for (u32 y = 0, oy = 0; y < height; ++y, oy = (oy - masks.y) & masks.y)
         for (u32 x = 0, ox = 0; x < width; ++x, ox = (ox - masks.x) & masks.x)
             std::memcpy(rows + y * row_bytes + static_cast<size_t>(x) * bpp, source + static_cast<size_t>(oy | ox) * bpp, bpp);
 }
+
 inline void swizzle_rect(const u8 *rows, size_t row_bytes, u32 width, u32 height, u32 bpp, const swizzle_masks &masks,
                          u8 *out) {
     for (u32 y = 0, oy = 0; y < height; ++y, oy = (oy - masks.y) & masks.y)

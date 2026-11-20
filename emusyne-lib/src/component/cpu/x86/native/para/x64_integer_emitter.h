@@ -191,6 +191,7 @@ template<class E> inline void ts_border_enter(E &e, int64_t home) {
     e.byte(0x41); e.byte(0x80); e.byte(0xbf); e.imm32(static_cast<uint32_t>(home)); e.byte(0); // cmp byte [r15+home],0
     e.byte(0x74); e.byte(2); e.byte(0x0f); e.byte(0x06); // je +2; clts
 }
+
 template<class E> inline void ts_border_leave(E &e, int64_t home) {
     e.byte(0x41); e.byte(0x80); e.byte(0xbf); e.imm32(static_cast<uint32_t>(home)); e.byte(0); // cmp byte [r15+home],0
     e.byte(0x74); e.byte(12); e.byte(0x50); // je +12; push rax
@@ -198,12 +199,14 @@ template<class E> inline void ts_border_leave(E &e, int64_t home) {
     e.byte(0x48); e.byte(0x83); e.byte(0xc8); e.byte(0x08); // or rax,8
     e.byte(0x0f); e.byte(0x22); e.byte(0xc0); e.byte(0x58); // mov cr0,rax; pop rax
 }
+
 template<class E> inline void ts_border_enter_neutral(E &e, int64_t home) {
     e.byte(0x49); e.byte(0x89); e.byte(0xc9); // mov r9,rcx
     e.byte(0x41); e.byte(0x0f); e.byte(0xb6); e.byte(0x8f); e.imm32(static_cast<uint32_t>(home)); // movzx ecx,byte [r15+home]
     e.byte(0xe3); e.byte(2); e.byte(0x0f); e.byte(0x06); // jrcxz +2; clts
     e.byte(0x4c); e.byte(0x89); e.byte(0xc9); // mov rcx,r9
 }
+
 template<class E> inline void ts_border_leave_neutral(E &e, int64_t home) {
     e.byte(0x49); e.byte(0x89); e.byte(0xc9); // mov r9,rcx
     e.byte(0x41); e.byte(0x0f); e.byte(0xb6); e.byte(0x8f); e.imm32(static_cast<uint32_t>(home)); // movzx ecx,byte [r15+home]
@@ -213,6 +216,7 @@ template<class E> inline void ts_border_leave_neutral(E &e, int64_t home) {
     e.byte(0x0f); e.byte(0x22); e.byte(0xc0); e.byte(0x9d); e.byte(0x58); // mov cr0,rax; popfq; pop rax
     e.byte(0x4c); e.byte(0x89); e.byte(0xc9); // mov rcx,r9
 }
+
 struct pinned_integer_artifact : integer_body {
     void bytes(std::initializer_list<u32> v) { for (auto b : v) byte(b); }
     void imm64(uint64_t v) { imm32(v); imm32(v >> 32); }

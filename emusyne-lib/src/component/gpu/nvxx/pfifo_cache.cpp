@@ -49,6 +49,7 @@ bool fifo_cache::read(u32 offset, u32 &value) const {
             value = 0; return true;
     }
 }
+
 bool fifo_cache::write(u32 offset, u32 value) {
     switch (offset) {
         case 0x410: if (value & ~0x1ff8u) return false; runout_put = value; return true;

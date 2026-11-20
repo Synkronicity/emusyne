@@ -20,6 +20,7 @@ struct request {
 template<class T> T resolve(const char *name) {
     return reinterpret_cast<T>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name));
 }
+
 struct api {
     decltype(&AcquireSRWLockExclusive) acquire = resolve<decltype(acquire)>("AcquireSRWLockExclusive");
     decltype(&ReleaseSRWLockExclusive) release = resolve<decltype(release)>("ReleaseSRWLockExclusive");
@@ -46,6 +47,7 @@ int invoke(void *, void *opaque) noexcept {
     }
     return 0;
 }
+
 void dispatch(request &r) {
     if (whp::resident()) {
         if (whp::call_host_service(sync_service, &r)) std::abort();
@@ -53,14 +55,17 @@ void dispatch(request &r) {
         if (r.op == operation::sleep && !r.result) __writegsdword(0x68, r.error);
     } else if (invoke(nullptr, &r)) std::abort();
 }
+
 void WINAPI acquire(PSRWLOCK lock) { request r{operation::acquire, lock}; dispatch(r); }
 void WINAPI release(PSRWLOCK lock) { request r{operation::release, lock}; dispatch(r); }
 BOOLEAN WINAPI try_acquire(PSRWLOCK lock) {
     request r{operation::try_acquire, lock}; dispatch(r); return r.result != FALSE;
 }
+
 BOOL WINAPI sleep_cv(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD milliseconds, ULONG flags) {
     request r{operation::sleep, lock, cv, milliseconds, flags}; dispatch(r); return r.result;
 }
+
 void WINAPI wake(PCONDITION_VARIABLE cv) { request r{operation::wake, nullptr, cv}; dispatch(r); }
 void WINAPI wake_all(PCONDITION_VARIABLE cv) { request r{operation::wake_all, nullptr, cv}; dispatch(r); }
 void WINAPI initialize_lock(PSRWLOCK lock) { lock->Ptr = nullptr; }
@@ -68,6 +73,7 @@ void WINAPI initialize_lock(PSRWLOCK lock) { lock->Ptr = nullptr; }
 DWORD WINAPI get_last_error() { return __readgsdword(0x68); }
 void WINAPI set_last_error(DWORD error) { __writegsdword(0x68, error); }
 }
+
 namespace whp {
 bool install_sync_service() {
     const auto &a = native();

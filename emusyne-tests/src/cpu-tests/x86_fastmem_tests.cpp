@@ -230,11 +230,13 @@ static void s_flat(X86::REGS &r, u8 *mem) {
     r.EBX = 0x2000;
     memcpy(mem + 0x2000, "\x11\x22\x33\x44\x55\x66\x77\x88", 8);
 }
+
 // Straddle the lower edge of the 640K hole: the last dword that starts below A0000 but runs past it.
 static void s_hole_edge(X86::REGS &r, u8 *mem) {
     r.EBX = 0x9FFFE;
     memcpy(mem + 0x9FFFE, "\xDE\xAD\xBE\xEF", 4);
 }
+
 // Wholly inside the hole -- the window must decline and let the bus answer with HOLE_MARK.
 static void s_hole_inside(X86::REGS &r, u8 *) { r.EBX = 0xB8000; }
 // Straddle the top of the window.
@@ -242,11 +244,13 @@ static void s_limit_edge(X86::REGS &r, u8 *mem) {
     r.EBX = WINDOW - 2;
     memcpy(mem + WINDOW - 2, "\x01\x02", 2);
 }
+
 // Last dword fully inside the window.
 static void s_limit_inside(X86::REGS &r, u8 *mem) {
     r.EBX = WINDOW - 4;
     memcpy(mem + WINDOW - 4, "\xAA\xBB\xCC\xDD", 4);
 }
+
 // 16-bit address wrap: DS:BX at FFFF, so the operand's bytes wrap to offset 0 rather than
 // continuing linearly. The window must never fold a wrapped operand into one contiguous load.
 static void s_wrap16(X86::REGS &r, u8 *mem) {
@@ -254,18 +258,21 @@ static void s_wrap16(X86::REGS &r, u8 *mem) {
     mem[0xFFFF] = 0x77;
     mem[0x0000] = 0x99;
 }
+
 static void s_string(X86::REGS &r, u8 *mem) {
     r.ESI = 0x3000;
     r.EDI = 0x4000;
     r.ECX = 64;
     for (u32 i = 0; i < 256; i++) mem[0x3000 + i] = static_cast<u8>(i * 7 + 1);
 }
+
 static void s_string_cross(X86::REGS &r, u8 *mem) {
     r.ESI = 0x2FF0;
     r.EDI = 0x4FF0;
     r.ECX = 32;
     for (u32 i = 0; i < 128; i++) mem[0x2FF0 + i] = static_cast<u8>(i * 11 + 3);
 }
+
 static void s_string_overlap(X86::REGS &r, u8 *mem) {
     r.ESI = 0x3000;
     r.EDI = 0x3001;
@@ -273,6 +280,7 @@ static void s_string_overlap(X86::REGS &r, u8 *mem) {
     mem[0x3000] = 0x6D;
     memset(mem + 0x3001, 0, 64);
 }
+
 static void s_stos(X86::REGS &r, u8 *mem) {
     r.EAX = 0xA1B2C3D4;
     r.EDI = 0x4FF0;
@@ -290,11 +298,13 @@ static void s_paged_flat(X86::REGS &r, u8 *mem) {
     r.EBX = 0x2000;
     memcpy(mem + 0x2000, "\x0F\x1E\x2D\x3C", 4);
 }
+
 static void s_paged_string(X86::REGS &r, u8 *mem) {
     build_page_tables(mem, 0x10000, 0x11000, 2048);
     r.CR3 = 0x10000;
     s_string_cross(r, mem);
 }
+
 // Dword straddling a page boundary: two translations, so the window must decline the wide path.
 static void s_paged_cross(X86::REGS &r, u8 *mem) {
     build_page_tables(mem, 0x10000, 0x11000, 2048);
@@ -302,6 +312,7 @@ static void s_paged_cross(X86::REGS &r, u8 *mem) {
     r.EBX = 0x2FFE;
     memcpy(mem + 0x2FFE, "\xA1\xB2\xC3\xD4", 4);
 }
+
 // Dword store straddling into a read-only page. The whole store must be discarded -- neither half
 // may commit -- which is exactly the atomicity guarantee wr_probe exists to provide and which the
 // wide store path must not quietly bypass.
@@ -311,6 +322,7 @@ static void s_paged_cross_ro(X86::REGS &r, u8 *mem) {
     r.EBX = 0x2FFE;
     memcpy(mem + 0x2FFE, "\x5A\x5B\x5C\x5D", 4);
 }
+
 static void s_paged_mmio(X86::REGS &r, u8 *mem) {
     build_page_tables(mem, 0x10000, 0x11000, 2048);
     r.CR3 = 0x10000;

@@ -12,6 +12,7 @@ bool crtc_registers::read_index(u8 selected, u8 &value) const {
         default: value = extended[selected]; return true;
     }
 }
+
 bool crtc_registers::write_index(u8 selected, u8 value) {
     if (selected == 0x1f) {
         if (value != 0x57 && value != 0x99) return false;
@@ -26,6 +27,7 @@ bool crtc_registers::write_index(u8 selected, u8 value) {
         default: extended[selected] = value; return true;
     }
 }
+
 bool crtc_registers::read(u32 offset, u8 width, u32 &value) const {
     const bool selector = offset == 0x3d4 || offset == 0x3b4;
     const bool data = offset == 0x3d5 || offset == 0x3b5;
@@ -36,6 +38,7 @@ bool crtc_registers::read(u32 offset, u8 width, u32 &value) const {
     }
     return false;
 }
+
 bool crtc_registers::write(u32 offset, u8 width, u32 value) {
     const bool selector = offset == 0x3d4 || offset == 0x3b4;
     const bool data = offset == 0x3d5 || offset == 0x3b5;

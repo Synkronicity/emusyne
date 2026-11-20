@@ -17,9 +17,11 @@ extern "C" __attribute__((noinline)) u64 pinned_test_helper(u64 a,u64 b,u64 c,u6
                  ::: "xmm0","xmm1","xmm2","xmm3","xmm4","xmm5");
     return (a^b)+(c^d)+e;
 }
+
 extern "C" __attribute__((noinline)) double pinned_test_fp_helper(double a,double b) {
     return a+b+10.0;
 }
+
 struct test_case {
     void *first{}, *finish{}, *second{}; std::array<u64,24> result{};
     std::array<u64,3> scalar{}, addresses{}; u64 scalar_result{};

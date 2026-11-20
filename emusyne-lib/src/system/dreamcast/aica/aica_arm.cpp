@@ -15,6 +15,7 @@ static u32 arm_read_data(void *ptr, u32 addr, u8 access) {
     auto *th = static_cast<core *>(ptr);
     return th->arm_read<sz, do_debug>(addr, access, true);
 }
+
 template<u8 sz, bool do_debug>
 static void arm_write_data(void *ptr, u32 addr, u8 access, u32 val) {
     auto *th = static_cast<core *>(ptr);
@@ -36,15 +37,18 @@ template<u8 sz, bool do_debug>
 static u32 arm_read_ins_peek(void *ptr, u32 addr, u8 access) {
     return static_cast<core *>(ptr)->arm_read<sz, do_debug>(addr, access, false);
 }
+
 template<u8 sz>
 static u32 arm_ins_timing(void *ptr, u32 addr, u8 access) {
     static_cast<core *>(ptr)->cpu_mem_delay(sz);
     return 0;
 }
+
 static void arm_noop_cb(void *, u64, u64, u32) {}
 void core::arm_force_event() {
     arm_sched.add_next(0, this, &arm_noop_cb, nullptr);
 }
+
 static void aica_arm_run_cb(void *ptr, u64, u64, u32) {
     auto *th = static_cast<core *>(ptr);
     auto &cpu = th->cpu;
@@ -102,6 +106,7 @@ static u32 aica_arm_slow_read(void *ptr, u32 addr, u32 sz) {
     auto *th = static_cast<core *>(static_cast<ARM32::arm_hot_ctx *>(ptr)->owner);
     return sz == 1 ? th->arm_read<1, false>(addr, 0, true) : th->arm_read<4, false>(addr, 0, true);
 }
+
 // R15 = pc+8
 static void aica_arm_interp_one(void *ptr, u32 opcode) {
     auto *th = static_cast<core *>(static_cast<ARM32::arm_hot_ctx *>(ptr)->owner);
@@ -119,6 +124,7 @@ static void aica_arm_mul_charge(void *ptr, u32 multiplier, u32 accumulate) {
     u32 n = std::countl_zero(multiplier) >> 1; // ARM7DI MUL booth cycles, bounded [0,16]
     th->timing.next_block_cycle += (n + (accumulate ? 1 : 0)) * ARM_CYC;
 }
+
 static void aica_arm_slow_write(void *ptr, u32 addr, u32 val, u32 sz) {
     auto *th = static_cast<core *>(static_cast<ARM32::arm_hot_ctx *>(ptr)->owner);
     if (sz == 1) th->arm_write<1, false>(addr, 0, val);
@@ -131,6 +137,7 @@ static void aica_arm_slow_write(void *ptr, u32 addr, u32 val, u32 sz) {
 static void *aica_get_cached_block(void *ptr, u32 addr) {
     return static_cast<core *>(ptr)->arm_block_cache.template peek_block<0>(addr & 0x1F'FFFF, 0);
 }
+
 static void aica_register_cached_block(void *ptr, void *block_ptr) {
     auto *th = static_cast<core *>(ptr);
     th->arm_block_cache.template commit<0>(block_ptr);
@@ -227,6 +234,7 @@ template<bool do_debug>
 void core::run_arm_block() {
     run_arm_block<do_debug>(timing.next_block_cycle + timing.arm_budget_scaled);
 }
+
 template<bool do_debug>
 void core::run_arm_block(u64 block_end) {
     if (regs.ARMRST) return; // ARM held in reset

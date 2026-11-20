@@ -10,6 +10,7 @@ i32 host_index(u32 offset) {
     }
 }
 }
+
 bool core::read_host_setup(u32 offset, u32 &value) const {
     if (offset == 0xff5c && model == kind::encoder) {
         if (!encoder_host_5c_written) return false;
@@ -22,6 +23,7 @@ bool core::read_host_setup(u32 offset, u32 &value) const {
     if (index < 0 || !(host_setup_written & (1u << index))) return false;
     value = host_setup[index]; return true;
 }
+
 bool core::write_host_setup(u32 offset, u32 value) {
     if (offset == 0xff5c && model == kind::encoder) {
         if (reset_control == 3) return false;
@@ -31,6 +33,7 @@ bool core::write_host_setup(u32 offset, u32 value) {
     if (index < 0 || reset_control == 3) return false;
     host_setup[index] = value; host_setup_written |= 1u << index; return true;
 }
+
 bool core::load_encoder_rom(std::span<const u8> blob) {
     if (model != kind::encoder || blob.size() != 29056) return false;
     auto image = std::make_shared<std::array<u32, 7264>>();
@@ -41,6 +44,7 @@ bool core::load_encoder_rom(std::span<const u8> blob) {
     if (jit) jit_program_changed(~0u);
     return true;
 }
+
 void core::restore_encoder_rom() {
     if (model != kind::encoder || !encoder_rom) return;
     for (u32 n = 0; n < encoder_rom->size(); ++n) {
@@ -48,6 +52,7 @@ void core::restore_encoder_rom() {
         if (address < program.size()) program[address] = (*encoder_rom)[n];
     }
 }
+
 void core::reset() {
     const auto image = encoder_rom;
     const auto compiled = jit;
@@ -63,6 +68,7 @@ void core::reset() {
     window = kept_window; window_unmapped = kept_unmapped; window_tried = tried;
     jit = compiled; if (jit) jit_program_changed(~0u);
 }
+
 bool core::write_reset(u32 value) {
     if (value > 3) return false;
     if (value != 3) { cpu = execution{}; dma = {}; budget_debt = 0; }
@@ -75,6 +81,7 @@ bool core::write_reset(u32 value) {
     }
     reset_control = value; return true;
 }
+
 bool core::read_fifo(u32 offset, u32 &value) const {
     if ((offset & 3) || offset >= 0x60) return false;
     const auto &f = fifos[offset / 16];
@@ -83,6 +90,7 @@ bool core::read_fifo(u32 offset, u32 &value) const {
         case 8: value = f.current; return true; default: return false;
     }
 }
+
 bool core::write_fifo(u32 offset, u32 value) {
     if ((offset & 3) || offset >= 0x60) return false;
     auto &f = fifos[offset / 16];
@@ -92,6 +100,7 @@ bool core::write_fifo(u32 offset, u32 value) {
         case 8: f.current = value & 0xfffffc; return true; default: return false;
     }
 }
+
 bool core::bootstrap(void *context, bool (*read)(void *, u32, u8 *, u32)) {
     std::array<u32, 0x800> image{};
     if (!read || !read(context, 0, reinterpret_cast<u8 *>(image.data()), sizeof image)) {

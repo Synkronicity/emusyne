@@ -128,6 +128,7 @@ void prepare_pit(XBOX::core &b) {
     const u8 halt[]{0xfb,0xf4,0xeb,0xfd};
     std::memcpy(b.ram_data()+0x1b000,halt,sizeof halt);
 }
+
 struct pit_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int pit_payload(void *ptr) {
     auto &t=*static_cast<pit_context *>(ptr);auto &b=*t.board;auto &cpu=b.cpu;

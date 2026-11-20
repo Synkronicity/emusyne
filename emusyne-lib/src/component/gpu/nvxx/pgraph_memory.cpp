@@ -11,6 +11,7 @@ bool graphics_memory::read(u32 offset, u32 &value) const {
         default: return false;
     }
 }
+
 bool graphics_memory::write(u32 offset, u32 value) {
     if (offset < 0x80) return tiles.write(offset, value);
     if (offset < 0xa0) return tiles.write(offset + 0x40, value);

@@ -18,6 +18,7 @@ u64 frame_deadline(const APU::core &apu) {
     const u64 numerator = (32 - (apu.sample_counter & 31)) * core::timing_hz - apu.sample_remainder;
     return apu.sample_ticks + (numerator + 47'999) / 48'000;
 }
+
 // A DSP runs its setup after each boot: the loader, the effects image and state its DMA brings in,
 // which the driver waits for and reads back; Conker's DirectSound reads the GP's state four frames
 // after the boot. The EP waits for its frames polling a status bit, not at the frame-wait register.
@@ -28,6 +29,7 @@ u64 dsp_setup_ticks() {
     }();
     return ticks;
 }
+
 struct scratch_reader { core &board; APU::DSP::core &dsp; };
 // DirectSound's mailbox, six words at scratch byte 800h that the GP reads every frame: the driver
 // writes a command into word 4: load so many words, word 3, from the scratch offset in word 2; and
@@ -44,6 +46,7 @@ u32 gp_mailbox_word(core &board) {
     const u32 address = board.ram_backing_address((page & 0xfffff000) | 0x810);
     return address <= core::ram_size - 4 ? address : ~0u;
 }
+
 u64 gp_mailbox_answers = 0;
 void answer_gp_mailbox(core &board) {
     const u32 address = gp_mailbox_word(board);
@@ -55,6 +58,7 @@ void answer_gp_mailbox(core &board) {
     const u32 zero = 0;
     board.apu_store(address, &zero, 4);
 }
+
 bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
     auto &s = *static_cast<scratch_reader *>(opaque); auto &b = s.board;
     if (!s.dsp.scratch_table) return false;
@@ -77,6 +81,7 @@ bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
     return true;
 }
 }
+
 void core::switch_dsps(u64 now) {
     const std::array<APU::DSP::core *, 2> dsps{&apu.gp, &apu.ep};
     const auto running = [](const APU::DSP::core &dsp) { return dsp.reset_control == 3 && dsp.cpu.booted; };
@@ -105,6 +110,7 @@ void core::switch_dsps(u64 now) {
     }
     dsps_off.store(false, std::memory_order_relaxed);
 }
+
 void report_voice_census();
 void core::report_dsp_census() const {
     const f64 seconds = static_cast<f64>(master_cycles) / static_cast<f64>(timing_hz);
@@ -227,6 +233,7 @@ void core::report_dsp_census() const {
                          dsp == &apu.gp ? "GP" : "EP", changes.c_str());
     }
 }
+
 bool core::bootstrap_apu() {
     if (!(apu_pci.command & 4)) return true;
     const u64 now = on_apu_thread() ? apu_thread.service_at : this->now();
@@ -241,6 +248,7 @@ bool core::bootstrap_apu() {
     schedule_deadline(due);
     cpu.refresh_scheduler_deadline(); return true;
 }
+
 u64 core::apu_event() const {
     u64 due = std::numeric_limits<i64>::max();
     for (const auto *dsp : {&apu.gp, &apu.ep})
@@ -248,17 +256,20 @@ u64 core::apu_event() const {
             due = std::min(due, dsp->cpu.observed_ticks + quantum);
     return std::min(due, frame_deadline(apu));
 }
+
 u64 core::apu_frame_deadline() const { return frame_deadline(apu); }
 u64 core::apu_deadline() const {
     u64 due = apu_thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : apu_event();
     if (apu.fe_deadline) due = std::min(due, apu.fe_deadline);
     return due;
 }
+
 void core::advance_apu(u64 now) {
     if (stopped.valid) return;
     if (!service_front_end(now)) return;
     advance_apu_work(now);
 }
+
 bool core::choose_dsp_frame_start() {
     static const bool on = [] {
         bool start = WorkPool::physical_cores() <= 2;
@@ -271,6 +282,7 @@ bool core::choose_dsp_frame_start() {
     }();
     return on;
 }
+
 void core::advance_apu_work(u64 now) {
     if (apu_stopped()) return;
     do {

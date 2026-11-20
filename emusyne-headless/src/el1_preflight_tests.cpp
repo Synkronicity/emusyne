@@ -22,6 +22,7 @@ static bool allocator_test_owns(const void *pointer) {
     // base, without linking an allocator or creating a VM in this test.
     return address > allocator_test_page && address < allocator_test_page + 16384;
 }
+
 extern "C" hv_return_t hv_vm_map(void *, hv_ipa_t, size_t, hv_memory_flags_t) {
     ++hv_calls; // test double; never enters Apple's framework/kernel
     return HV_SUCCESS;

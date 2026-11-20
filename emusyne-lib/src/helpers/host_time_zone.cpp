@@ -44,12 +44,14 @@ host_time_zone::rule rule_from(const SYSTEMTIME &date) {
     r.hour = static_cast<uint8_t>(date.wHour);
     return r;
 }
+
 void narrow(const WCHAR *wide, char *out, size_t size) {
     size_t n = 0;
     for (; wide[n] && n + 1 < size; ++n) out[n] = wide[n] < 128 ? static_cast<char>(wide[n]) : '?';
     out[n] = 0;
 }
 }
+
 bool query_host_time_zone(i32 year, host_time_zone &zone) {
     zone = {};
     DYNAMIC_TIME_ZONE_INFORMATION dynamic{};
@@ -79,6 +81,7 @@ i32 month_days(i32 year, i32 month) {
     static const i32 days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     return month == 2 && leap(year) ? 29 : days[month - 1];
 }
+
 // The rules count the changeover hour on the clock that was running up to it.
 host_time_zone::rule rule_at(std::time_t when, long offset_before) {
     const std::time_t wall = when + offset_before;
@@ -92,6 +95,7 @@ host_time_zone::rule rule_at(std::time_t when, long offset_before) {
     r.hour = static_cast<uint8_t>(civil.tm_hour);
     return r;
 }
+
 // The zone's recurring rule as POSIX writes it, TZ or the footer of a version 2+ zone file:
 // std offset [dst [offset] [,start[/time],end[/time]]], offsets west of UTC, a date Mm.w.d.
 // An Xbox rule cannot hold Julian-day dates, changeovers off the hour or outside the day.
@@ -107,6 +111,7 @@ bool parse_name(const char *&p, char (&out)[5]) {
     if (quoted) { if (*p != '>') return false; ++p; }
     return length > 0;
 }
+
 bool parse_time(const char *&p, long &seconds) {
     long sign = 1;
     if (*p == '+' || *p == '-') sign = *p++ == '-' ? -1 : 1;
@@ -122,6 +127,7 @@ bool parse_time(const char *&p, long &seconds) {
     seconds = sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]);
     return true;
 }
+
 bool parse_rule(const char *&p, host_time_zone::rule &rule) {
     if (*p++ != 'M') return false;
     long month = 0, week = 0, weekday = 0, at = 7200;
@@ -137,6 +143,7 @@ bool parse_rule(const char *&p, host_time_zone::rule &rule) {
             static_cast<uint8_t>(at / 3600)};
     return true;
 }
+
 bool from_posix_rule(const char *p, host_time_zone &zone) {
     zone = {};
     long standard = 0, daylight = 0;
@@ -151,6 +158,7 @@ bool from_posix_rule(const char *p, host_time_zone &zone) {
     zone.daylight_bias = static_cast<int32_t>((daylight - standard) / 60);
     return true;
 }
+
 // TZif version 2 and later: a zone file ends with a newline, the rule, a newline.
 bool zone_file_rule(const char *path, char *rule, size_t size) {
     std::FILE *file = std::fopen(path, "rb");
@@ -167,6 +175,7 @@ bool zone_file_rule(const char *path, char *rule, size_t size) {
     rule[length - 1 - start] = 0;
     return true;
 }
+
 bool posix_rule_of_host(host_time_zone &zone) {
     char rule[128];
     const char *tz = std::getenv("TZ");
@@ -180,6 +189,7 @@ bool posix_rule_of_host(host_time_zone &zone) {
     return zone_file_rule(path.c_str(), rule, sizeof rule) && from_posix_rule(rule, zone);
 }
 }
+
 bool query_host_time_zone(i32 year, host_time_zone &zone) {
     if (posix_rule_of_host(zone)) return true;
     zone = {};

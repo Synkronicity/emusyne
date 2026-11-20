@@ -33,6 +33,7 @@ template<variants V> std::vector<u32> cpl0_region_pcs(core<V> &cpu, u32 entry) {
     return x86_region_test_access<V>::region_pcs(cpu, entry);
 }
 }
+
 namespace {
 constexpr u32 pd = 0x1000, pt = 0x2000, gdt = 0x4000, idt = 0x5000, code = 0x10000, input = 0x40000;
 constexpr u32 output = 0x50000, done = 0x52000, stack = 0x61000, cs_limit = 0x1ffff;
@@ -70,6 +71,7 @@ memory_diamond make_memory_diamond() {
     p.emit({0xeb, 0xfe});
     return d;
 }
+
 // A diamond joining at a D3D-style wait: poll [esi] until it is nonzero, then store the arm's ECX.
 struct wait_diamond { program p; u32 head{}, end{}; };
 wait_diamond make_wait_diamond() {
@@ -86,6 +88,7 @@ wait_diamond make_wait_diamond() {
     p.emit({0xeb, 0xfe});
     return w;
 }
+
 program make_limit_exit() {
     program p;
     p.emit({0x85, 0xd2}); const u32 taken = p.branch(4);              // test edx,edx; jz beyond
@@ -93,6 +96,7 @@ program make_limit_exit() {
     p.marker(1); p.emit({0xeb, 0xfe});
     return p;
 }
+
 struct context { PC::core *pc; bool native; u32 cases{}, failures{}, regions{}, idles{}; };
 void run_slice(PC::core &pc) {
     // A fresh deadline: no device event carries a previous case's time into this one.
@@ -101,6 +105,7 @@ void run_slice(PC::core &pc) {
     pc.scheduler.only_add_abs(pc.clock.master_cycles + 200000, 0, nullptr, [](void *, u64, u64, u32) {}, nullptr);
     pc.scheduler.run_for_cycles<false, scheduler_execution::bus_cpu_split>(200000);
 }
+
 int payload(void *ptr) {
     auto &c = *static_cast<context *>(ptr);
     auto &pc = *c.pc;
@@ -218,6 +223,7 @@ int payload(void *ptr) {
     }
     return c.failures ? 1 : 0;
 }
+
 int run(bool native) {
     system_config cfg{};
     cfg.pc_execution.native = native;
@@ -258,6 +264,7 @@ int run(bool native) {
     return status || !shutdown ? 1 : 0;
 }
 }
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string tier = argv[1];

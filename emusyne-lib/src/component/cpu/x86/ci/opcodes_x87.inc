@@ -30,6 +30,7 @@ u64 core<V>::fpu_rd64_impl(u32 seg, u32 off) {
     const u32 hi = cached_read<u32, GuardedFlatHost, false, GuardedFlatHost>(seg, off + 4);
     return static_cast<u64>(lo) | (static_cast<u64>(hi) << 32);
 }
+
 template<variants V>
 void core<V>::fpu_wr64(u32 seg, u32 off, u64 val) {
     fpu_wr64_impl<false>(seg, off, val);
@@ -50,6 +51,7 @@ void core<V>::fpu_wr64_impl(u32 seg, u32 off, u64 val) {
     cached_write<u32, GuardedFlatHost, false, GuardedFlatHost>(
         seg, off + 4, static_cast<u32>(val >> 32));
 }
+
 template<variants V>
 floatx80 core<V>::fpu_rd80(u32 seg, u32 off) {
     mem_probe(seg, off, 10, false);
@@ -58,6 +60,7 @@ floatx80 core<V>::fpu_rd80(u32 seg, u32 off) {
     r.high = rd16(seg, off + 8);
     return r;
 }
+
 template<variants V>
 void core<V>::fpu_wr80(u32 seg, u32 off, X87::core::value value) {
     mem_probe(seg, off, 10, true);

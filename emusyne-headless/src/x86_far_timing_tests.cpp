@@ -48,6 +48,7 @@ void expect(const char *name, u32 actual, u32 wanted) {
         ++failures;
     }
 }
+
 template<X86::variants V> void check_model(bool p6) {
     X86::core<V> cpu;
     using access = X86::x86_region_test_access<V>;

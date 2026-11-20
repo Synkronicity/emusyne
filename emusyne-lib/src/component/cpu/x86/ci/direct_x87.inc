@@ -6,24 +6,29 @@ void core<V>::x87_access<Direct, Guard>::prepare() {
         prepared = true;
     }
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<u32 Extra>
 void core<V>::x87_access<Direct, Guard>::fault(u32 vector) {
     prepare<Extra>(); cpu->fault(vector);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::x87_access<Direct, Guard>::error() {
     prepare<0>(); cpu->fpu_error();
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::x87_access<Direct, Guard>::charge() {
     if constexpr (!Direct) cpu->d.cyc += 10;
     else if (prepared) cpu->d.cyc += 10;
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u32 core<V>::x87_access<Direct, Guard>::eip() const {
     if constexpr (Direct) return cpu->decoded_cell_eip(*cell);
     else return cpu->d.start_IP;
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u32 core<V>::x87_access<Direct, Guard>::offset() const {
     if constexpr (!Direct) return cpu->d.ea_off;
@@ -35,11 +40,13 @@ u32 core<V>::x87_access<Direct, Guard>::offset() const {
         return cell->asize32 ? off : off & 0xFFFFu;
     }
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 bool core<V>::x87_access<Direct, Guard>::osize32() const {
     if constexpr (Direct) return cell->osize32;
     else return cpu->d.osize32;
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<typename T>
 T core<V>::x87_access<Direct, Guard>::read(u32 seg, u32 off) {
     if constexpr (Direct)
@@ -53,6 +60,7 @@ T core<V>::x87_access<Direct, Guard>::read(u32 seg, u32 off) {
         return cpu->template cached_read<T, Guard == 1, Guard == 2, Guard != 0>(seg, off);
     }
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<typename T>
 void core<V>::x87_access<Direct, Guard>::write(u32 seg, u32 off, T value) {
     if constexpr (Direct)
@@ -68,6 +76,7 @@ void core<V>::x87_access<Direct, Guard>::write(u32 seg, u32 off, T value) {
         cpu->template cached_write<T, Guard == 1, Guard == 2, Guard != 0>(seg, off, value);
     }
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u64 core<V>::x87_access<Direct, Guard>::read64(u32 seg, u32 off) {
     if constexpr (Direct) return read<u64>(seg, off);
@@ -79,6 +88,7 @@ u64 core<V>::x87_access<Direct, Guard>::read64(u32 seg, u32 off) {
     const u32 hi = read<u32>(seg, off + 4);
     return static_cast<u64>(lo) | (static_cast<u64>(hi) << 32);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::x87_access<Direct, Guard>::write64(u32 seg, u32 off, u64 value) {
     if constexpr (Direct) {
@@ -92,6 +102,7 @@ void core<V>::x87_access<Direct, Guard>::write64(u32 seg, u32 off, u64 value) {
     write<u32>(seg, off, static_cast<u32>(value));
     write<u32>(seg, off + 4, static_cast<u32>(value >> 32));
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 floatx80 core<V>::x87_access<Direct, Guard>::read80(u32 seg, u32 off) {
     if constexpr (Direct)
@@ -107,6 +118,7 @@ floatx80 core<V>::x87_access<Direct, Guard>::read80(u32 seg, u32 off) {
     value.high = read<u16>(seg, off + 8);
     return value;
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::x87_access<Direct, Guard>::write80(u32 seg, u32 off, X87::core::value value) {
     if constexpr (Direct)

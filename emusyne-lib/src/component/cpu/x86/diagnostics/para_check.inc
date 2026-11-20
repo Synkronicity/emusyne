@@ -3,6 +3,7 @@ bool core<V>::para_check_ram(u32 a, u32 n) const {
     const u32 limit = para_check->fast_ram_limit;
     return a < limit && n <= limit - a && !(a < fast_ram_hole_end && a + n > fast_ram_hole_begin);
 }
+
 template<variants V>
 void core<V>::para_check_problem(const char *format, ...) {
     char text[256];
@@ -13,11 +14,13 @@ void core<V>::para_check_problem(const char *format, ...) {
     auto &pc = *para_check;
     if (pc.problems.size() < 4096) { pc.problems += "  "; pc.problems += text; pc.problems += '\n'; }
 }
+
 template<variants V>
 [[noreturn]] void core<V>::para_check_leave(const char *why) {
     para_check->left = why;
     X86_FAULT_LONGJMP(para_check_fault_jmp);
 }
+
 template<variants V>
 u32 core<V>::para_check_read(u32 a, u8 size) {
     auto &pc = *para_check;
@@ -48,6 +51,7 @@ u32 core<V>::para_check_read(u32 a, u8 size) {
             v = (v & ~(0xFFu << (8 * k))) | (u32{it->second} << (8 * k));
     return v;
 }
+
 template<variants V>
 void core<V>::para_check_write(u32 a, u8 size, u32 v) {
     auto &pc = *para_check;
@@ -70,6 +74,7 @@ void core<V>::para_check_write(u32 a, u8 size, u32 v) {
     }
     if (page_bits) pc.page_bits[a] = true;
 }
+
 template<variants V>
 u32 core<V>::para_check_in(u16 port, u8 size) {
     auto &pc = *para_check;
@@ -90,6 +95,7 @@ u32 core<V>::para_check_in(u16 port, u8 size) {
     pc.reads.push_back({port, v, size, true});
     return v;
 }
+
 template<variants V>
 void core<V>::para_check_out(u16 port, u8 size, u32 v) {
     auto &pc = *para_check;
@@ -98,6 +104,7 @@ void core<V>::para_check_out(u16 port, u8 size, u32 v) {
     else if (size == 2) pc.out16(pc.bus, port, static_cast<u16>(v));
     else pc.out32(pc.bus, port, v);
 }
+
 template<variants V>
 void core<V>::para_check_bus(bool checking) {
     auto &pc = *para_check;
@@ -115,6 +122,7 @@ void core<V>::para_check_bus(bool checking) {
         out8 = pc.out8; out16 = pc.out16; out32 = pc.out32;
     }
 }
+
 template<variants V>
 void core<V>::para_check_interpret(u32 instructions) {
     auto &pc = *para_check;
@@ -147,6 +155,7 @@ void core<V>::para_check_interpret(u32 instructions) {
     cached_chain_host_mmu = pc.host_mmu;
     invalidate_stack_cache();
 }
+
 template<variants V>
 void core<V>::para_check_begin(u32 instructions, u32 byte_span, const void *host_code, size_t host_code_len,
                                bool undefined_flags, bool imul) {
@@ -222,6 +231,7 @@ void core<V>::para_check_begin(u32 instructions, u32 byte_span, const void *host
     cached_chain_deadline = pc.deadline_trick;
     if (++pc.checked % 500 == 0) para_check_summary();
 }
+
 template<variants V>
 void core<V>::para_check_skip(bool x87, bool rep, u32 eip, bool imul) {
     if (!para_check) {
@@ -236,6 +246,7 @@ void core<V>::para_check_skip(bool x87, bool rep, u32 eip, bool imul) {
         fprintf(stderr, "[para-check] IMUL block %08x not compared: %s\n", eip, x87 ? "x87" : "REP");
     }
 }
+
 template<variants V>
 void core<V>::para_check_summary() {
     auto &pc = *para_check;
@@ -248,6 +259,7 @@ void core<V>::para_check_summary() {
             static_cast<unsigned long long>(pc.skip_system), static_cast<unsigned long long>(pc.skip_code),
             static_cast<unsigned long long>(pc.short_run), static_cast<unsigned long long>(pc.ran_past));
 }
+
 template<variants V>
 void core<V>::para_check_finish() {
     if (!para_check || !para_check->active) return;

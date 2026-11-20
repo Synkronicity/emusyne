@@ -9,6 +9,7 @@ namespace status {
 inline constexpr u16 halted = 1, last_current = 2, last_complete = 4, buffer_complete = 8, fifo_error = 16;
 inline constexpr u16 events = last_complete | buffer_complete | fifo_error;
 }
+
 struct stream {
     u32 descriptor_base{};
     u16 remaining{}, status{status::halted};

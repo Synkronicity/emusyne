@@ -207,17 +207,20 @@ RFUNC(VRAM32_fb) {
     auto *th = static_cast<core *>(ptr);
     return read_VRAM32<sz, do_debug>(th->holly.RAM, addr, s);
 }
+
 WFUNC(VRAM32_fb) {
     auto *th = static_cast<core *>(ptr);
     th->holly.note_fb_write32(addr & 0x7FFFFF);
     th->holly.mark_framebuffer_written(addr & 0x7fffffu, sz);
     write_VRAM32<sz, do_debug>(th->holly.RAM, addr, val, s);
 }
+
 // 64-bit VRAM area (0x04/0x06)
 RFUNC(VRAM_trk) {
     auto *th = static_cast<core *>(ptr);
     return read_VRAM<sz, do_debug>(th->holly.RAM, addr, s);
 }
+
 WFUNC(VRAM_trk) {
     auto *th = static_cast<core *>(ptr);
     th->holly.note_fb_write64(addr & 0x7FFFFF, sz);
@@ -270,6 +273,7 @@ template<u8 sz> static void touch_vram32(core *th, u32 addr) {
     const u32 at = addr & 0x7F'FFFCu;
     if (th->holly.area32_page_pending(at)) th->holly.touch_area32(at, at + (sz == 8 ? 8 : 4));
 }
+
 // A 64-bit-order access: an 8-byte one is a word in each bank.
 template<u8 sz> static void touch_vram64(core *th, u32 addr) {
     const u32 at = addr & 0x7F'FFFFu;
@@ -277,32 +281,39 @@ template<u8 sz> static void touch_vram64(core *th, u32 addr) {
     if constexpr (sz == 8) pending = pending || th->holly.area32_page_pending(HOLLY::pvr_unmap32((at & ~3u) + 4));
     if (pending) th->holly.touch_linear(at, at + sz);
 }
+
 // The direct texture path, area 4 above the FIFOs, in the width SB_LMMODE picks.
 template<u8 sz> static void touch_texture_path(core *th, u32 addr) {
     if ((addr & 0x01FF'FFE0) < 0x0100'0000) return;
     if (((addr & 0x0200'0000) ? th->io.SB_LMMODE1 : th->io.SB_LMMODE0) == 1) touch_vram32<sz>(th, addr);
     else touch_vram64<sz>(th, addr);
 }
+
 RFUNC(VRAM32_fb_pending) {
     touch_vram32<sz>(static_cast<core *>(ptr), addr);
     return read_VRAM32_fb<sz, do_debug>(ptr, addr, s);
 }
+
 WFUNC(VRAM32_fb_pending) {
     touch_vram32<sz>(static_cast<core *>(ptr), addr);
     write_VRAM32_fb<sz, do_debug>(ptr, addr, val, s);
 }
+
 RFUNC(VRAM_trk_pending) {
     touch_vram64<sz>(static_cast<core *>(ptr), addr);
     return read_VRAM_trk<sz, do_debug>(ptr, addr, s);
 }
+
 WFUNC(VRAM_trk_pending) {
     touch_vram64<sz>(static_cast<core *>(ptr), addr);
     write_VRAM_trk<sz, do_debug>(ptr, addr, val, s);
 }
+
 RFUNC(PVR_area4_pending) {
     touch_texture_path<sz>(static_cast<core *>(ptr), addr);
     return read_PVR_area4<sz, do_debug>(ptr, addr, s);
 }
+
 WFUNC(PVR_area4_pending) {
     touch_texture_path<sz>(static_cast<core *>(ptr), addr);
     write_PVR_area4<sz, do_debug>(ptr, addr, val, s);
@@ -317,6 +328,7 @@ template<u8 sz> u64 core::debugger_read(u32 addr) {
     if (area >= 0x10 && area <= 0x13) return read_PVR_area4<sz, true>(this, addr, &success);
     return mainbus_read<sz, true>(addr);
 }
+
 template u64 core::debugger_read<2>(u32 addr);
 template u64 core::debugger_read<4>(u32 addr);
 

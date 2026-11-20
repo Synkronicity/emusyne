@@ -25,6 +25,7 @@ inline u64 census_ticks() {
     return 0;
 #endif
 }
+
 enum class kind { general, encoder };
 // The data-ALU operations of a parallel instruction's low byte, manual 12.5.2: the 0JJJdkkk
 // operations. The multiply family is 1QQQdkkk.

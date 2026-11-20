@@ -16,6 +16,7 @@ void rc4(const u8 *key, size_t key_size, u8 *data, size_t size) {
         data[n] ^= s[(s[i] + s[j]) & 255];
     }
 }
+
 // The EEPROM's section checksum: a 64-bit sum of its words folded with its carry, inverted.
 u32 eeprom_checksum(const u8 *data, size_t size) {
     u32 high = 0, low = 0;
@@ -26,6 +27,7 @@ u32 eeprom_checksum(const u8 *data, size_t size) {
     }
     return ~(high + low);
 }
+
 void put32(u8 *at, u32 v) { for (u32 n = 0; n < 4; ++n) at[n] = static_cast<u8>(v >> (8 * n)); }
 u32 le32(const u8 *at) { return u32{at[0]} | (u32{at[1]} << 8) | (u32{at[2]} << 16) | (u32{at[3]} << 24); }
 // The key that seals the protected section: revision 1.0's (kernels 3944 to 4627) is this one; 1.1 to 1.5's
@@ -48,6 +50,7 @@ const std::array<sha1::hmac_key, 3> &eeprom_keys() {
         sha1::hmac_key(eeprom_key_1_6.inner, eeprom_key_1_6.outer)};
     return keys;
 }
+
 // The protected section, 14h-2Fh in the clear (14h confounder, 1Ch HDD key, 2Ch region). 00h holds
 // the HMAC of the plain section, which is sealed with RC4 under HMAC(key, that HMAC).
 using protected_section = std::array<u8, 0x30 - 0x14>;
@@ -58,6 +61,7 @@ void seal_protected(std::array<u8, 256> &e, const protected_section &plain, cons
     const auto rc4_key = key.sign(mac);
     rc4(rc4_key.data(), rc4_key.size(), &e[0x14], plain.size());
 }
+
 const sha1::hmac_key *open_protected(const std::array<u8, 256> &e, protected_section &plain) {
     for (const sha1::hmac_key &key : eeprom_keys()) {
         std::copy(e.begin() + 0x14, e.begin() + 0x30, plain.begin());
@@ -69,6 +73,7 @@ const sha1::hmac_key *open_protected(const std::array<u8, 256> &e, protected_sec
     return nullptr;
 }
 }
+
 std::array<u8, 256> default_eeprom() {
     std::array<u8, 256> e{};
     // The region North America.
@@ -86,18 +91,21 @@ std::array<u8, 256> default_eeprom() {
     put32(&e[0x60], eeprom_checksum(&e[0x64], 0xc0 - 0x64));
     return e;
 }
+
 bool eeprom_region(const std::array<u8, 256> &e, u32 &region) {
     protected_section plain;
     if (!open_protected(e, plain)) return false;
     region = le32(&plain[0x2c - 0x14]);
     return true;
 }
+
 bool eeprom_hdd_key(const std::array<u8, 256> &e, std::array<u8, 16> &key) {
     protected_section plain;
     if (!open_protected(e, plain)) return false;
     std::copy_n(plain.begin() + (0x1c - 0x14), key.size(), key.begin());
     return true;
 }
+
 bool set_eeprom_hdd_key(std::array<u8, 256> &e, const std::array<u8, 16> &key) {
     protected_section plain;
     const sha1::hmac_key *sealed_with = open_protected(e, plain);
@@ -106,6 +114,7 @@ bool set_eeprom_hdd_key(std::array<u8, 256> &e, const std::array<u8, 16> &key) {
     seal_protected(e, plain, *sealed_with);
     return true;
 }
+
 bool apply_console_settings(std::array<u8, 256> &e, const console_settings &settings, const host_time_zone *zone) {
     const auto before = e;
     const auto get32 = [&](u32 at) { return le32(&e[at]); };
@@ -150,11 +159,13 @@ bool apply_console_settings(std::array<u8, 256> &e, const console_settings &sett
     put32(&e[0x60], eeprom_checksum(&e[0x64], 0xc0 - 0x64));
     return true;
 }
+
 bool core::smbus_irq_pending() const {
     // Host completion and every terminal error share HCYC_EN. Busy is not
     // an interrupt source. The MCPX routes this level separately from SCI.
     return (smbus.control & 0x10) && (smbus.status & 0x37);
 }
+
 void core::update_smbus_interrupt() {
     set_device_irq(irq_source::smbus, smbus_irq_pending());
 }
@@ -167,6 +178,7 @@ i32 core::smbus_region(u16 port, u8 width) const {
     }
     return -1;
 }
+
 bool core::smbus_read(u16 port, u8 width, u32 &value) const {
     const i32 region = smbus_region(port, width);
     if (region < 1) return false;
@@ -189,6 +201,7 @@ bool core::smbus_read(u16 port, u8 width, u32 &value) const {
         default: return false;
     }
 }
+
 bool core::smbus_write(u16 port, u8 width, u32 value) {
     const i32 region = smbus_region(port, width);
     if (region < 1) return false;
@@ -232,6 +245,7 @@ bool core::smbus_write(u16 port, u8 width, u32 value) {
         default: return false;
     }
 }
+
 void core::hold_ide_for_cpu() {
     if (!ide_done_at || !ide_done_cpu) return;
     const u64 had = cpu_time_now();
@@ -243,6 +257,7 @@ void core::hold_ide_for_cpu() {
         schedule_deadline(ide_done_at);
     }
 }
+
 void core::hold_smc_for_cpu() {
     if (smc.boot != SMC::core::boot_state::challenge || !smc_challenge_cpu) return;
     const u64 had = cpu_time_now();
@@ -254,6 +269,7 @@ void core::hold_smc_for_cpu() {
         schedule_deadline(smc.challenge_due);
     }
 }
+
 void core::advance_smc(u64 now) {
     const bool waiting = smc.boot == SMC::core::boot_state::waiting_ram;
     if (dynamic.enabled && smc.boot == SMC::core::boot_state::challenge && now >= smc.challenge_due) {
@@ -265,6 +281,7 @@ void core::advance_smc(u64 now) {
     if (waiting && smc.boot == SMC::core::boot_state::challenge)
         smc_challenge_cpu = dynamic.enabled ? cpu_time_now() + SMC::core::challenge_ticks * 40 : 0;
 }
+
 void core::complete_smbus(u64 now) {
     if (!smbus.pending || now < smbus.due) return;
     const auto &r = smbus.request;

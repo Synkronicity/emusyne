@@ -37,6 +37,7 @@ struct mappings {
     }
 };
 }
+
 int main() {
     using el1::dc_flat_mmu;
     constexpr uint64_t pool = 1ull << 36;

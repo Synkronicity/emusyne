@@ -42,14 +42,17 @@ void probe_event(void *ptr, u64 key, u64 clock, u32 jitter) {
         }, &p.live);
     }
 }
+
 void probe_normal(void *ptr, u64 key, u64 clock, u32 jitter) {
     ++static_cast<policy_probe *>(ptr)->normal;
     probe_event(ptr, key, clock, jitter);
 }
+
 void probe_debug(void *ptr, u64 key, u64 clock, u32 jitter) {
     ++static_cast<policy_probe *>(ptr)->debug;
     probe_event(ptr, key, clock, jitter);
 }
+
 void probe_run(void *ptr, u64 budget, u64 current, u32) {
     auto &p = *static_cast<policy_probe *>(ptr);
     require(!p.scheduler.in_event && current == p.clock, "CPU entry context and current time");
@@ -125,6 +128,7 @@ void check_policy() {
     dbg.do_break = 0;
     p.scheduler.clear();
 }
+
 void check_policies() {
     check_policy<false, scheduler_execution::bounded>();
     check_policy<true, scheduler_execution::bounded>();

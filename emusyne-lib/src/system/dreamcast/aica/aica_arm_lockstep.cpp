@@ -11,6 +11,7 @@ static void arm_ls_fail(core *th, const char *why, u32 addr, u32 want, u32 got) 
             why, addr, want, got, th->arm_ls.shadow->regs.R[15]);
     th->arm_ls.fails++;
 }
+
 template<u8 sz>
 static u32 arm_ls_fetch(void *ptr, u32 addr, u8 access) {
     auto *th = static_cast<core *>(ptr);
@@ -19,6 +20,7 @@ static u32 arm_ls_fetch(void *ptr, u32 addr, u8 access) {
     if constexpr (sz == 2) return *reinterpret_cast<u16 *>(static_cast<u8 *>(th->RAM) + (addr & 0x1F'FFFE));
     else return *reinterpret_cast<u32 *>(static_cast<u8 *>(th->RAM) + (addr & 0x1F'FFFC));
 }
+
 template<u8 sz>
 static u32 arm_ls_read(void *ptr, u32 addr, u8 access) {
     auto *th = static_cast<core *>(ptr);
@@ -29,6 +31,7 @@ static u32 arm_ls_read(void *ptr, u32 addr, u8 access) {
     if (r.addr != a || r.sz != sz) arm_ls_fail(th, "READ addr/sz mismatch", a, r.addr, (u32)r.sz);
     return r.val;
 }
+
 template<u8 sz>
 static void arm_ls_write(void *ptr, u32 addr, u8 access, u32 val) {
     auto *th = static_cast<core *>(ptr);
@@ -38,6 +41,7 @@ static void arm_ls_write(void *ptr, u32 addr, u8 access, u32 val) {
     auto r = th->arm_ls.writes.front(); th->arm_ls.writes.pop_front();
     if (r.addr != a || r.sz != sz || r.val != val) arm_ls_fail(th, "WRITE mismatch", a, r.val, val);
 }
+
 static void arm_ls_idle(void *ptr, u32 num) {
     auto *th = static_cast<core *>(ptr);
     th->arm_ls.clock += num * ARM_CYC;

@@ -9,8 +9,10 @@ constexpr u64 half_period = u64{1} << 31; // kernel extends the 32-bit counter's
 bool within(u8 offset, u8 width, u8 base) {
     return (width == 1 || width == 2 || width == 4) && offset >= base && static_cast<u32>(offset) + width <= static_cast<u32>(base) + 4;
 }
+
 u32 lane_mask(u8 width) { return width == 4 ? UINT32_MAX : (1u << (width * 8)) - 1; }
 }
+
 void core::update_pm_interrupt() {
     const u16 fixed = pm_fixed.status & pm_fixed.enable;
     const u16 selected = (pm_gpe.status & pm_gpe.enable) | (fixed & 0x0700);
@@ -20,12 +22,15 @@ void core::update_pm_interrupt() {
     if (selected && !(pm1_control & 1))
         fail(access_kind::pm_event, (lpc_bar & 0xffffff00) + 0x20, selected, 2);
 }
+
 void core::latch_pm_event(u16 events) {
     pm_gpe.status |= events; update_pm_interrupt();
 }
+
 void core::raise_smc_interrupt(u8 reasons) {
     smc.interrupt_reasons |= reasons; latch_pm_event(0x0002);
 }
+
 void core::move_tray(bool open) {
     if (smc.tray_open == open) return;
     smc.tray_open = open; ata.optical.tray_open = open;
@@ -36,9 +41,11 @@ void core::move_tray(bool open) {
     smc.tray_moved(open);
     raise_smc_interrupt(open ? SMC::core::reason_tray_opening : SMC::core::reason_tray_closed);
 }
+
 void core::latch_pm_fixed_event(u16 events) {
     pm_fixed.status |= events & 0x8f31; update_pm_interrupt();
 }
+
 void core::advance_pm_timer(u64 now) {
     const u64 ticks = static_cast<u64>(static_cast<unsigned __int128>(now) * pm_timer_hz / timing_hz);
     if (ticks < pm_timer_observed) return;
@@ -46,17 +53,20 @@ void core::advance_pm_timer(u64 now) {
     pm_timer_observed = ticks;
     if (crossed) latch_pm_fixed_event(1);
 }
+
 u64 core::pm_deadline() const {
     if (!(pm_fixed.enable & 1) || (pm_fixed.status & 1)) return never;
     const u64 boundary = (pm_timer_observed / half_period + 1) * half_period;
     const auto due = (static_cast<unsigned __int128>(boundary) * timing_hz + pm_timer_hz - 1) / pm_timer_hz;
     return static_cast<u64>(std::min(due, static_cast<unsigned __int128>(never)));
 }
+
 void core::pm_schedule() {
     const u64 due = pm_deadline();
     schedule_deadline(due);
     cpu.refresh_scheduler_deadline();
 }
+
 bool core::acpi_read(u8 offset, u8 width, u32 &value) {
     if (within(offset, width, 0) || within(offset, width, 0x20)) {
         advance_pm_timer(now());
@@ -86,6 +96,7 @@ bool core::acpi_read(u8 offset, u8 width, u32 &value) {
     }
     return false;
 }
+
 bool core::acpi_write(u8 offset, u8 width, u32 value) {
     if (within(offset, width, 0) || within(offset, width, 0x20)) {
         const u32 shift = (offset & 3) * 8;

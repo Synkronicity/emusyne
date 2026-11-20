@@ -33,9 +33,11 @@ inline constexpr unsigned long long host_mmu_para_guard = 40ull << 30;
 inline constexpr unsigned long long host_mmu_para_view_offset(unsigned long long span, u32 v) {
     return host_mmu_para_view_first * span + host_mmu_para_guard + v * ((1ull << 32) + host_mmu_para_guard);
 }
+
 inline constexpr unsigned long long host_mmu_pool_bytes(unsigned long long span) {
     return host_mmu_para_view_offset(span, host_mmu_para_views);
 }
+
 inline bool host_fs_base{};
 // The host's shared user and hypervisor pages: 0x7FFE0000, 0x7FFE8000.
 // The Xbox: one address space, ring 0.

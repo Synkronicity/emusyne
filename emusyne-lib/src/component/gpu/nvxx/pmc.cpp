@@ -32,6 +32,7 @@ void core::set_engines(u32 value) {
     if (disabled & regs::engine_fb) pfb = {};
     engines = next;
 }
+
 bool core::engine_registers_enabled(u32 offset) const {
     if (offset >= regs::NV_USER && offset < regs::NV_USER + regs::user_bytes)
         return engine_enabled(regs::engine_fifo);
@@ -53,11 +54,13 @@ u32 core::interrupt_status() const {
     return pmc.software | (pgraph.irq() ? regs::pmc_pgraph : 0) | (pvideo.irq() ? regs::pmc_pvideo : 0) | (pfifo.irq() ? regs::pmc_pfifo : 0) | ((pcrtc.pending & pcrtc.enable) ? regs::pmc_pcrtc : 0) |
            ((ptimer.pending & ptimer.enable) ? regs::pmc_ptimer : 0);
 }
+
 bool core::irq() const {
     const u32 pending = interrupt_status();
     return ((pmc.enable & regs::pmc_enable_hardware) && (pending & ~regs::pmc_software)) ||
            ((pmc.enable & regs::pmc_enable_software) && (pending & regs::pmc_software));
 }
+
 bool core::pmc_read(u32 offset, u8 width, u32 &value) const {
     if (offset + width <= regs::PMC_BOOT_0 + 4) {
         // Chip identity, independent of the PCI revision byte.
@@ -73,6 +76,7 @@ bool core::pmc_read(u32 offset, u8 width, u32 &value) const {
         default: return false;
     }
 }
+
 bool core::pmc_write(u32 offset, u8 width, u32 value) {
     if (offset + width <= regs::PMC_BOOT_0 + 4) return true;
     if (width != 4) return false;

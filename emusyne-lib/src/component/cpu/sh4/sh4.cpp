@@ -249,6 +249,7 @@ void sh4_refine_ras(u32 kind, u32 value) {
         }
     g.ras_miss++;
 }
+
 void sh4_refine_report() {
     const auto &g = g_refine;
     const auto pct = [](u64 a, u64 b) { return b ? 100.0 * static_cast<f64>(a) / static_cast<f64>(b) : 0.0; };

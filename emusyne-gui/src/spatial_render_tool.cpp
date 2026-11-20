@@ -17,6 +17,7 @@ spatial_renderer::output parse_output(const std::string &text) {
     if (text == "external") return spatial_renderer::output::external_speakers;
     return spatial_renderer::output::headphones;
 }
+
 f64 db(f64 v) { return v > 0 ? 20.0 * std::log10(v) : -999.0; }
 
 const char *output_label(spatial_renderer::output kind) {
@@ -251,6 +252,7 @@ bool read_wav51(const char *path, std::vector<f32> (&out)[6], u32 &rate) {
     }
     return true;
 }
+
 bool write_wav_stereo(const char *path, const std::vector<f32> &left, const std::vector<f32> &right, u32 rate) {
     FILE *f = std::fopen(path, "wb");
     if (!f) return false;

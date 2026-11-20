@@ -45,6 +45,7 @@ int invoke(void *, void *opaque) noexcept {
     }
     return -1;
 }
+
 struct image_tables {
     uintptr_t base{}, end{};
     const RUNTIME_FUNCTION *functions{};
@@ -192,6 +193,7 @@ uint64_t lookup(uint64_t pc, const uint64_t *gprs) noexcept {
     return r.result;
 }
 }
+
 namespace whp {
 bool install_unwind_service() {
     if (!set_host_service(unwind_service, {nullptr, sizeof(request), &invoke})) return false;

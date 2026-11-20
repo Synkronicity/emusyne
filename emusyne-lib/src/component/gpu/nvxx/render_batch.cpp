@@ -85,6 +85,7 @@ bool same_but_vertices(const graphics::draw_capture_t &a, const graphics::draw_c
            same(a.blend_color, a.raster) && a.stride == b.stride &&
            a.slot == b.slot && same(a.constant, a.constant) && a.raw_format == b.raw_format;
 }
+
 bool samples_own_target(const graphics::draw_capture_t &draw) {
     const auto &surface = draw.surface_state;
     const u32 height = surface_height(surface);
@@ -101,6 +102,7 @@ bool samples_own_target(const graphics::draw_capture_t &draw) {
     }
     return false;
 }
+
 constexpr u32 merged_vertices = 1u << 16;
 }
 

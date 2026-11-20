@@ -13,19 +13,23 @@ counter_fn native_counter() {
     static const auto fn = reinterpret_cast<counter_fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueryPerformanceCounter"));
     return fn;
 }
+
 counter_fn native_frequency() {
     static const auto fn = reinterpret_cast<counter_fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueryPerformanceFrequency"));
     return fn;
 }
+
 info_fn native_info() {
     static const auto fn = reinterpret_cast<info_fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetSystemInfo"));
     return fn;
 }
+
 using filetime_fn = void(WINAPI *)(LPFILETIME);
 filetime_fn native_system_time() {
     static const auto fn = reinterpret_cast<filetime_fn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetSystemTimePreciseAsFileTime"));
     return fn;
 }
+
 LARGE_INTEGER frequency{};
 SYSTEM_INFO system_info{};
 struct request { LARGE_INTEGER value{}; BOOL result{}; bool system_time{}; };
@@ -40,6 +44,7 @@ int invoke(void *, void *opaque) noexcept {
     } else r.result = native_counter()(&r.value);
     return 0;
 }
+
 BOOL WINAPI counter(LARGE_INTEGER *value) {
     if (!whp::resident()) return native_counter()(value);
     request r;
@@ -47,6 +52,7 @@ BOOL WINAPI counter(LARGE_INTEGER *value) {
     *value = r.value;
     return r.result;
 }
+
 void WINAPI system_time(LPFILETIME time) {
     if (!whp::resident()) { native_system_time()(time); return; }
     request r;
@@ -55,16 +61,19 @@ void WINAPI system_time(LPFILETIME time) {
     time->dwLowDateTime = r.value.LowPart;
     time->dwHighDateTime = r.value.HighPart;
 }
+
 BOOL WINAPI get_frequency(LARGE_INTEGER *value) {
     if (!whp::resident()) return native_frequency()(value);
     *value = frequency;
     return TRUE;
 }
+
 void WINAPI get_info(SYSTEM_INFO *value) {
     if (!whp::resident()) { native_info()(value); return; }
     *value = system_info;
 }
 }
+
 namespace whp {
 bool install_time_service() {
     if (!native_counter() || !native_frequency() || !native_info() ||
@@ -75,6 +84,7 @@ bool install_time_service() {
         redirect_import("GetSystemTimeAsFileTime", reinterpret_cast<void *>(&system_time));
 }
 }
+
 extern "C" {
 decltype(&QueryPerformanceCounter) __imp_QueryPerformanceCounter = &counter;
 decltype(&QueryPerformanceFrequency) __imp_QueryPerformanceFrequency = &get_frequency;

@@ -20,6 +20,7 @@ setup_field halted_setup(u32 offset) {
     }
 }
 }
+
 bool core::read(u32 offset, u8 width, u32 &value) {
     // The Xbox driver tests FECTL's low control byte directly after the BIOS hands control over.
     // This is an ordinary little-endian register lane.
@@ -88,6 +89,7 @@ bool core::read(u32 offset, u8 width, u32 &value) {
         default: return false;
     }
 }
+
 bool core::write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
     if (offset >= 0x20000 && offset < 0x22000) return front_end.enqueue(offset - 0x20000, value);

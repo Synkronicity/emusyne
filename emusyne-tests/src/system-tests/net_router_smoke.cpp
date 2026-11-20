@@ -51,6 +51,7 @@ u16 fold(u32 sum) {
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return u16(~sum);
 }
+
 u32 sum16(u32 sum, const u8 *p, size_t n) {
     for (; n > 1; p += 2, n -= 2) sum += get16(p);
     if (n) sum += u32(p[0]) << 8;
@@ -81,6 +82,7 @@ std::vector<u8> ip_frame(u8 protocol, u32 source, u32 destination, const std::ve
     std::memcpy(ip + 20, payload.data(), payload.size());
     return f;
 }
+
 u16 transport_sum(u8 protocol, u32 source, u32 destination, const std::vector<u8> &s) {
     u8 pseudo[12];
     put32(pseudo, source);
@@ -90,6 +92,7 @@ u16 transport_sum(u8 protocol, u32 source, u32 destination, const std::vector<u8
     put16(pseudo + 10, u32(s.size()));
     return fold(sum16(sum16(0, pseudo, 12), s.data(), s.size()));
 }
+
 std::vector<u8> udp(u32 source, u16 source_port, u32 destination, u16 destination_port, const std::vector<u8> &data) {
     std::vector<u8> d(8 + data.size());
     put16(d.data(), source_port);
@@ -99,6 +102,7 @@ std::vector<u8> udp(u32 source, u16 source_port, u32 destination, u16 destinatio
     put16(d.data() + 6, transport_sum(17, source, destination, d));
     return d;
 }
+
 std::vector<u8> tcp(u16 source_port, u32 destination, u16 destination_port, u32 seq, u32 ack, u8 flags,
                     const std::string &data = {}) {
     std::vector<u8> s(20 + data.size());
@@ -153,6 +157,7 @@ bool next_frame(machine_end &r, std::vector<u8> &f) {
     }
     return false;
 }
+
 bool next_packet(machine_end &r, packet &p) {
     std::vector<u8> whole;
     std::vector<u8> f;
@@ -187,6 +192,7 @@ socket_t udp_echo_server(u16 &port) {
     port = ntohs(a.sin_port);
     return s;
 }
+
 socket_t tcp_listener(u16 &port) {
     socket_t s = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
@@ -222,6 +228,7 @@ std::vector<u8> dhcp_message(u8 type, u32 requested) {
     d[o] = 255;
     return d;
 }
+
 // A DHCP reply's message type, its offered address and its DNS server option.
 bool dhcp_reply(const packet &p, u8 &type, u32 &address, u32 &dns) {
     if (p.protocol != 17 || p.payload.size() < 8 + 240 || get16(p.payload.data() + 2) != 68) return false;
@@ -409,6 +416,7 @@ void tcp_life() {
     check(s.tcp_connections == 1, "one TCP connection counted");
     close_socket(listener);
 }
+
 // A bulk transfer from the host through a small guest window, the guest losing one segment: the
 // router goes back to it after its retransmission timeout, and every byte arrives once, in order.
 void tcp_bulk() {
@@ -468,6 +476,7 @@ void tcp_bulk() {
     check(lost && fin && received == sent, "a 300 KB transfer through a 16 KB window survives a lost segment");
     close_socket(listener);
 }
+
 // The cable out: what the guest sends goes nowhere. In again: a new network, which answers.
 void cable_out_and_in() {
     machine_end r;

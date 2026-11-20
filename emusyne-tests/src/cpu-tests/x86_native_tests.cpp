@@ -23,12 +23,14 @@
 static int setenv(const char *name, const char *value, int overwrite) {
     return !overwrite && std::getenv(name) ? 0 : whp::set_environment(name, value) ? 0 : -1;
 }
+
 static int unsetenv(const char *name) { return whp::set_environment(name, nullptr) ? 0 : -1; }
 #else
 // Test configuration uses the same CRT environment read by the CPU core.
 static int setenv(const char *name, const char *value, int overwrite) {
     return !overwrite && std::getenv(name) ? 0 : _putenv_s(name, value);
 }
+
 static int unsetenv(const char *name) { return _putenv_s(name, ""); }
 #endif
 #endif
@@ -119,6 +121,7 @@ static u64 code_identity_byte_reference(u64 state, u8 byte) {
     return (state ^ byte) * UINT64_C(1099511628211);
 #endif
 }
+
 template<variants V> struct x86_region_test_access {
     // Supervisor descriptor read: warms the table page's software-TLB entry the way
     // an earlier segment load would, without changing architectural state.
@@ -2396,6 +2399,7 @@ static u32 checks = 0;
 static constexpr u32 expected_retirement(u32 value) {
     return x86_test::expected_retirement(value);
 }
+
 static u32 skipped = 0;
 
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
@@ -3592,6 +3596,7 @@ static LONG CALLBACK windows_anchor_exception(EXCEPTION_POINTERS *exception) {
     windows_anchor_seen = 1;
     longjmp(windows_anchor_jump, 1);
 }
+
 // The exact interrupted CONTEXT is the oracle; longjmp restores the Windows
 // caller even though MIR globals intentionally own its nonvolatile registers.
 static void run_raw_fault_anchor_contract() {
@@ -6157,10 +6162,12 @@ static bool deliver_resident_exception(void *opaque, const el1::cpu_fault_contex
         return native_recovery::device_unavailable(cpu, c.pc, c.gpr.data(), simd, &c.flags, c.fxsave.data());
     return false;
 }
+
 static bool on_resident_exception(void *, uint64_t, el1::cpu_fault_context &c) {
     return resident_exceptions.cpu && c.gpr[15] == reinterpret_cast<u64>(resident_exceptions.cpu) &&
         resident_exceptions.deliver(resident_exceptions.cpu, c);
 }
+
 static void arm_resident_exceptions() {
     native_recovery::divide_error_ready = true;
     native_recovery::alignment_error_ready = true;
@@ -28356,6 +28363,7 @@ static u64 code_hash64_reference(const u8 *bytes, size_t size) {
 static u32 code_hash_crc32c_lane(const u8 *bytes, u32 size) {
     return ~static_cast<u32>(code_hashing::append(code_hashing::seed, bytes, size) >> 32);
 }
+
 static void run_code_hash_collision_contract() {
     static constexpr u8 canonical[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     checks++;
@@ -28656,6 +28664,7 @@ template<variants V> static void direct_simd_variant_tests() {
     checks += static_cast<unsigned>(cases + 1);
     if (!ok) { std::puts("FAIL direct SIMD family"); ++failures; }
 }
+
 static void direct_simd_tests() {
     direct_simd_variant_tests<v80686_p2>();
     direct_simd_variant_tests<v80686_p3>();

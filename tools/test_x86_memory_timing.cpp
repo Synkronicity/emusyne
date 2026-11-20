@@ -16,6 +16,7 @@ static void rejects(const std::function<void()> &f) {
     try { f(); } catch (const std::invalid_argument &) { caught = true; }
     CHECK(caught);
 }
+
 static demand ram(u32 page = 0) {
     demand d;
     d.linear = 0x100000 + page * 4096; d.physical = 0x400000 + page * 4096;

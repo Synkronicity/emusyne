@@ -333,12 +333,14 @@ void lay_out_records(graphics::draw_capture_t &draw, raw_layout &layout);
 inline const graphics::surface_t &command_surface(const graphics::render_command &command) {
     return std::visit([](const auto &c) -> const graphics::surface_t & { return c.surface_state; }, command);
 }
+
 inline bool writes_colour(const graphics::render_command &command) {
     if (const auto *draw = std::get_if<graphics::draw_capture_t>(&command)) return draw->rs.color_mask != 0;
     if (const auto *clear = std::get_if<graphics::clear_capture_t>(&command))
         return (clear->surface_state.clear_flags & 0xf0) != 0;
     return std::holds_alternative<graphics::blit_capture_t>(command);
 }
+
 inline bool scan_alike(const graphics::draw_capture_t &a, const graphics::draw_capture_t &b) {
     static_assert(sizeof(graphics::surface_t) % 4 == 0 && sizeof(graphics::tex_stage_t) % 4 == 0);
     return a.rs.color_mask == b.rs.color_mask && a.rs.depth_test_enable == b.rs.depth_test_enable &&
@@ -347,6 +349,7 @@ inline bool scan_alike(const graphics::draw_capture_t &a, const graphics::draw_c
            !std::memcmp(&a.surface_state, &b.surface_state, sizeof a.surface_state) &&
            !std::memcmp(a.stages, b.stages, sizeof a.stages);
 }
+
 inline bool alike_last(const graphics::render_command &command) {
     const auto *draw = std::get_if<graphics::draw_capture_t>(&command);
     return draw && draw->alike_last;

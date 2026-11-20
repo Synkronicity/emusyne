@@ -53,10 +53,12 @@ static inline u64 get_reg(ucontext_t *uc, u32 n) {
     if (n == 30) return s.__lr;
     return 0; // 31 = xzr
 }
+
 static inline void set_reg(ucontext_t *uc, u32 n, u64 v) {
     auto &s = uc->uc_mcontext->__ss;
     if (n <= 28) s.__x[n] = v; else if (n == 29) s.__fp = v; else if (n == 30) s.__lr = v;
 }
+
 static inline u64 get_pc(ucontext_t *uc) { return uc->uc_mcontext->__ss.__pc; }
 static inline void set_pc(ucontext_t *uc, u64 v) { uc->uc_mcontext->__ss.__pc = v; }
 // A scalar FP/SIMD load: the register's other bits clear.
@@ -108,6 +110,7 @@ static bool decode_access(ucontext_t *uc, bool &is_write, u8 &sz, u64 &sval, u32
     ilen = 4;
     return true;
 }
+
 // MOV.B/MOV.W are LDRSB/LDRSH, so a negative byte or word from a register reads negative.
 static void complete_load(ucontext_t *uc, u32 lreg, u8 lkind, u64 val) {
     const u32 bits = 8u << ((lkind >> 4) & 3);
@@ -200,6 +203,7 @@ static bool decode_access(ucontext_t *uc, bool &is_write, u8 &sz, u64 &sval, u32
     ilen = static_cast<u32>(ip - p0);
     return true;
 }
+
 static void complete_load(ucontext_t *uc, u32 lreg, u8 lkind, u64 val) {
     switch (lkind) {
         case 1: set_reg(uc, lreg, val & 0xFFFF'FFFFull); break;
@@ -258,6 +262,7 @@ static bool cp_alias_live(i32 slot, u32 idx, u32 page) {
     const auto it = g_cp_live[slot].find(idx);
     return it != g_cp_live[slot].end() && it->second == page;
 }
+
 static void cp_compact(u32 page) {
     auto &al = g_cp_alias[page];
     std::sort(al.begin(), al.end());
@@ -266,6 +271,7 @@ static void cp_compact(u32 page) {
     for (u32 a : al) if (cp_alias_live(static_cast<i32>(a >> 20), a & 0xF'FFFFu, page)) al[w++] = a;
     al.resize(w);
 }
+
 static void cp_note_map(i32 slot, u32 idx0, u32 page0, u32 n, u8 *dst) {
     auto &live = g_cp_live[slot];
     for (u32 g = 0; g < n && page0 + g < CP_NP; g++) {
@@ -277,6 +283,7 @@ static void cp_note_map(i32 slot, u32 idx0, u32 page0, u32 n, u8 *dst) {
         if (g_cp_state[p] == 1) mprotect(dst + (static_cast<u64>(g) << 12), 4096, PROT_READ);
     }
 }
+
 static void cp_forget(i32 slot, u64 begin, u64 end) {
     if (!g_codeprot_en) return;
     auto &live = g_cp_live[slot];
@@ -290,6 +297,7 @@ static void cp_forget(i32 slot, u64 begin, u64 end) {
     }
     for (u64 at = begin; at < end; at += 4096) live.erase(static_cast<u32>(at >> 12));
 }
+
 static void cp_forget_all() {
     if (!g_codeprot_en) return;
     for (i32 s = 0; s < MMU_ASID_SLOTS; s++) g_cp_live[s].clear();
@@ -305,6 +313,7 @@ static void bake_mprotect_page(u32 hp, i32 prot) {
     u32 base = hp * g_hpsz;
     for (u32 r : REGION_BASES) for (u32 m : RAM_MIRRORS) mprotect(g_base + r + m + base, g_hpsz, prot);
 }
+
 u8 bake_page_state(u32 off) { return (g_base && g_bake_state && g_bake_enabled) ? g_bake_state[(off & 0x00FF'FFFF) / g_hpsz] : 2; }
 void bake_set_enabled(bool e) { if (e == g_bake_enabled) return; g_bake_enabled = e; if (!e) bake_reset(); }
 void bake_protect(u32 off) {
@@ -314,6 +323,7 @@ void bake_protect(u32 off) {
     g_bake_state[hp] = 1;
     bake_mprotect_page(hp, PROT_READ);
 }
+
 bool bake_take_flush() { if (!g_bake_flush) return false; g_bake_flush = false; return true; }
 void bake_reset() {
     if (!g_bake_state) return;
@@ -375,6 +385,7 @@ static void chain(struct sigaction *old, i32 sig, siginfo_t *si, void *ctx) {
     else if (old->sa_handler && old->sa_handler != SIG_DFL) { old->sa_handler(sig); return; }
     signal(sig, SIG_DFL); raise(sig);
 }
+
 static void on_signal(i32 sig, siginfo_t *si, void *ctx) {
     if (handle(sig, si, ctx)) return;
     chain(sig == SIGBUS ? &g_old_bus : &g_old_segv, sig, si, ctx);
@@ -600,6 +611,7 @@ u8 *relayout_el1(u8 **win_out, u8 **ram_out) {
             static_cast<void *>(g_cur_win));
     return g_cur_win;
 }
+
 static bool g_px_lazy = false;
 static u32 g_px_gen = 0;
 static u32 g_px_slot_gen[MMU_ASID_SLOTS];
@@ -617,6 +629,7 @@ static void px_forget(i32 slot, u64 begin, u64 end) {
     }
     for (u64 at = begin; at < end; at += 4096) vs.erase(static_cast<u32>(at >> 12));
 }
+
 static void px_evict_slot(i32 slot) {
     if (!g_px_views[slot].empty())
         mmap(win_of_slot(slot), g_winsz, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
@@ -625,6 +638,7 @@ static void px_evict_slot(i32 slot) {
     if (g_codeprot_en) g_cp_live[slot].clear();
 #endif
 }
+
 void *mmu_set_asid(u32 asid) {
     if (g_el1_mmu) { g_cur_win = static_cast<u8 *>(g_el1_asid(g_el1_mmu_opaque, asid)); return g_cur_win; }
     if (!g_pool) return g_cur_win;
@@ -686,6 +700,7 @@ void mmu_map_page(u32 va, u32 pa, u8 pr, u32 pgbytes) {
         g_maptrk_dst[g_maptrk_n] = dst0; g_maptrk_len[g_maptrk_n] = rlen; g_maptrk_n++;
     } else g_maptrk_ovf = true;
 }
+
 void mmu_unmap_page(u32 va, u32 pgbytes) {
     if (g_el1_mmu) { g_el1_unmap(g_el1_mmu_opaque, va, pgbytes); return; }
     if (!g_pool || !pgbytes) return;
@@ -706,6 +721,7 @@ void mmu_unmap_page(u32 va, u32 pgbytes) {
         }
     }
 }
+
 void teardown_mmu() {
     if (!g_pool) return;
     if (g_el1_mmu) { teardown(g_base); return; }
@@ -740,6 +756,7 @@ void set_codeprot(bool e) {
     }
     g_codeprot_en = on;
 }
+
 u8 codeprot_protect(u32 off, u32 span) {
     if (!g_codeprot_en || !g_ram_shm) return 0;
     const u32 o = off & 0x00FF'FFFFu;
@@ -756,6 +773,7 @@ u8 codeprot_protect(u32 off, u32 span) {
     }
     return 1;
 }
+
 bool codeprot_write(u32 off) {
     if (!g_cp_state) return false;
     const u32 p = (off & 0x00FF'FFFFu) >> 12;
@@ -767,6 +785,7 @@ bool codeprot_write(u32 off) {
     g_cp_flush = true;
     return true;
 }
+
 bool codeprot_take_flush() { if (!g_cp_flush) return false; g_cp_flush = false; return true; }
 #else
 void set_codeprot(bool) {}
@@ -931,6 +950,7 @@ static void mmuprof_dump() {
     fprintf(stderr, "[mmu-prof] of wall: MapView %.2f%% (%llu calls) UnmapView %.2f%% (%llu calls) VEH-total %.2f%% TI-reval %.2f%%\n",
             p(g_mmup_map), g_mmup_map_n, p(g_mmup_unmap), g_mmup_unmap_n, p(g_mmup_veh), p(g_mmup_reval));
 }
+
 static struct mmup_init_t { mmup_init_t() { g_mmup_t0 = __rdtsc(); atexit(mmuprof_dump); } } g_mmup_init;
 #endif
 
@@ -1026,6 +1046,7 @@ static bool cp_alias_live(i32 slot, u32 idx, u32 page) {
         if (b == lo) return false;
     }
 }
+
 static void cp_compact(u32 page) {
     auto &al = g_cp_alias[page];
     std::sort(al.begin(), al.end());
@@ -1034,6 +1055,7 @@ static void cp_compact(u32 page) {
     for (u32 a : al) if (cp_alias_live(static_cast<i32>(a >> 20), a & 0xF'FFFFu, page)) al[w++] = a;
     al.resize(w);
 }
+
 static void cp_note_map(i32 slot, u32 base_idx, u32 page0, u32 n, u8 *dst) {
     for (u32 g = 0; g < n && page0 + g < CP_NP; g++) {
         const u32 p = page0 + g;
@@ -1043,6 +1065,7 @@ static void cp_note_map(i32 slot, u32 base_idx, u32 page0, u32 n, u8 *dst) {
         if (g_cp_state[p] == 1) { DWORD old; VirtualProtect(dst + (static_cast<u64>(g) << 12), 4096, PAGE_READONLY, &old); }
     }
 }
+
 void set_codeprot(bool e) { g_codeprot_en = e && g_cp_state; }
 u8 codeprot_protect(u32 off, u32 span) {
     if (!g_codeprot_en || !g_ram_shm) return 0;
@@ -1061,6 +1084,7 @@ u8 codeprot_protect(u32 off, u32 span) {
     }
     return 1;
 }
+
 bool codeprot_write(u32 off) {
     if (!g_cp_state) return false;
     const u32 p = (off & 0x00FF'FFFFu) >> 12;
@@ -1072,6 +1096,7 @@ bool codeprot_write(u32 off) {
     g_cp_flush = true;
     return true;
 }
+
 bool codeprot_take_flush() { if (!g_cp_flush) return false; g_cp_flush = false; return true; }
 
 // VirtualAlloc2 / MapViewOfFile3 live in kernelbase.dll, Win10+.
@@ -1117,6 +1142,7 @@ static inline DWORD64 *reg_slot(CONTEXT *c, u32 n) {
         case 12: return &c->R12; case 13: return &c->R13; case 14: return &c->R14; default: return &c->R15;
     }
 }
+
 static inline u64 get_reg(CONTEXT *c, u32 n) { return *reg_slot(c, n); }
 static inline void set_reg(CONTEXT *c, u32 n, u64 v) { *reg_slot(c, n) = v; }
 
@@ -1193,6 +1219,7 @@ static bool decode_access(CONTEXT *uc, bool &is_write, u8 &sz, u64 &sval, u32 &i
     ilen = static_cast<u32>(ip - p0);
     return true;
 }
+
 static void complete_load(CONTEXT *uc, u32 lreg, u8 lkind, u64 val) {
     switch (lkind) {
         case 1: set_reg(uc, lreg, val & 0xFFFF'FFFFull); break;
@@ -1214,6 +1241,7 @@ static void bake_vprotect_page(u32 hp, DWORD prot) {
     u32 base = hp * g_hpsz; DWORD old;
     for (u32 r : REGION_BASES) for (u32 m : RAM_MIRRORS) VirtualProtect(g_base + r + m + base, g_hpsz, prot, &old);
 }
+
 u8 bake_page_state(u32 off) { return (g_base && g_bake_state && g_bake_enabled) ? g_bake_state[(off & 0x00FF'FFFF) / g_hpsz] : 2; }
 void bake_protect(u32 off) {
     if (!g_base || !g_bake_state) return;
@@ -1222,6 +1250,7 @@ void bake_protect(u32 off) {
     g_bake_state[hp] = 1;
     bake_vprotect_page(hp, PAGE_READONLY);
 }
+
 bool bake_take_flush() { if (!g_bake_flush) return false; g_bake_flush = false; return true; }
 void bake_reset() {
     if (!g_bake_state) return;
@@ -1229,6 +1258,7 @@ void bake_reset() {
     memset(g_bake_state, 0, g_bake_np);
     g_bake_flush = false;
 }
+
 void bake_set_enabled(bool e) { if (e == g_bake_enabled) return; g_bake_enabled = e; if (!e) bake_reset(); }
 static bool bake_on_write_fault(u8 *addr) {
     if (!g_bake_state) return false;
@@ -1687,6 +1717,7 @@ void *sh4_low_chunk_alloc(size_t bytes) {
     if (logged < 4) { logged++; fprintf(stderr, "[blkpool] low-VA chunk %p (%zu KB)%s\n", p, bytes >> 10, p ? "" : " FAILED -> heap fallback"); }
     return p;
 }
+
 void sh4_low_chunk_free(void *p) { if (p) VirtualFree(p, 0, MEM_RELEASE); }
 #elif defined(__linux__) && defined(__x86_64__)
 // Linux x86-64: MAP_32BIT places a mapping in the first 2GB.
@@ -1701,6 +1732,7 @@ void *sh4_low_chunk_alloc(size_t bytes) {
     if (logged < 4) { logged++; fprintf(stderr, "[blkpool] low-VA chunk %p (%zu KB)%s\n", p, bytes >> 10, p ? "" : " FAILED -> heap fallback"); }
     return p;
 }
+
 void sh4_low_chunk_free(void *p) {
     if (!p) return;
     u8 *m = static_cast<u8 *>(p) - 4096;

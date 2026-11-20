@@ -34,6 +34,7 @@ static inline u32 pvr_map32(u32 addr) {
     rv |= bank * 4;
     return rv & VRAM_MASK;
 }
+
 static inline u32 pvr_unmap32(u32 linear) {
     return ((linear >> 1) & 0x3F'FFFC) | (((linear >> 2) & 1) << 22) | (linear & 3);
 }

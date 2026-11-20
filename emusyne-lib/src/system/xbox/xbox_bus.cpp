@@ -25,6 +25,7 @@ void core::fail(access_kind kind, u32 address, u32 value, u8 width) {
     }
 #endif
 }
+
 // BAR1 aliases RAM.
 u32 core::ram_backing_address(u32 address) const {
     if (address < ram_size) return address;
@@ -38,18 +39,21 @@ u32 core::ram_backing_address(u32 address) const {
     }
     return address;
 }
+
 bool core::apu_memory_offset(u32 address, u32 width, u32 &offset) const {
     const u32 base = apu_pci.memory_bar;
     if (!(apu_pci.command & 2) || !base || !width || address < base) return false;
     offset = address - base;
     return offset < 0x80000 && width <= 0x80000 - offset;
 }
+
 bool core::net_memory_offset(u32 address, u32 width, u32 &offset) const {
     const u32 base = net_pci.memory_bar;
     if (!(net_pci.command & 2) || !base || !width || address < base) return false;
     offset = address - base;
     return offset < NVNET::mac::size && width <= NVNET::mac::size - offset;
 }
+
 bool core::usb_memory_offset(u32 address, u32 width, u8 &unit, u32 &offset) const {
     if (!width) return false;
     const u64 end = static_cast<u64>(address) + width;
@@ -61,9 +65,11 @@ bool core::usb_memory_offset(u32 address, u32 width, u8 &unit, u32 &offset) cons
     }
     return false;
 }
+
 void core::update_usb_irq(u8 unit) {
     set_device_irq(unit ? irq_source::usb1 : irq_source::usb0, usb[unit].irq());
 }
+
 // The bus time of a CPU access to a device: hardware's CPU waits out each read's round trip, so a
 // loop polling a register runs at the bus's rate, not the host's. The legacy PIT, port 61h and RTC
 // take eight ISA clocks (960 ns) a byte, read or written; an IDE taskfile or status read one
@@ -82,6 +88,7 @@ static u32 io_access_ns(u16 port, u8 width, bool write) {
     if ((port > 0x1f0 && port <= 0x1f7) || port == 0x3f6) return 250;
     return 300;
 }
+
 static constexpr u32 register_read_ns = 300;
 u32 core::read_memory(u32 address, u8 width) {
     const jsm::stall::scope timed("memory read (device)", address);
@@ -171,6 +178,7 @@ u32 core::read_memory(u32 address, u8 width) {
     }
     return value;
 }
+
 void core::write_memory(u32 address, u32 value, u8 width) {
     const jsm::stall::scope timed("memory write (device)", address);
     access_trace(address, value, width, true);
@@ -251,6 +259,7 @@ void core::write_memory(u32 address, u32 value, u8 width) {
         else { fail(access_kind::memory_write, address, value, width); return; }
     }
 }
+
 u8 core::ram_watchers(u32 physical, u32 bytes) const {
     namespace fm = X86::host_mmu;
     u8 watchers = cpu.pending_ram(physical, bytes) ? fm::watch_gpu : 0;
@@ -260,9 +269,11 @@ u8 core::ram_watchers(u32 physical, u32 bytes) const {
     }
     return watchers;
 }
+
 void core::device_write(u32 physical, const void *data, u32 bytes) {
     X86::host_mmu::device_write(*this, physical, data, bytes);
 }
+
 void core::device_read(u32 physical, void *data, u32 bytes) {
     auto *out = static_cast<u8 *>(data);
     while (bytes) {
@@ -272,11 +283,13 @@ void core::device_read(u32 physical, void *data, u32 bytes) {
         physical += run; out += run; bytes -= run;
     }
 }
+
 bool core::uart_decodes(u16 port) const {
     const auto &r = sio_regs[4];
     const u16 base = static_cast<u16>(r[0x60]) << 8 | r[0x61];
     return serial_enabled && (r[0x30] & 1) && base && port >= base && static_cast<u32>(port) < static_cast<u32>(base) + 8;
 }
+
 bool core::gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offset) const {
     if (!(agp.command & gpu_pci.command & 2) || !width) return false;
     const u64 end = static_cast<u64>(address) + width - 1;
@@ -292,9 +305,11 @@ bool core::gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offs
     offset = address - base;
     return true;
 }
+
 bool core::ide_decodes(u16 port) const {
     return (ide_pci.command & 1) && (ide_pci.channels & 2) && ((port >= 0x1f0 && port <= 0x1f7) || port == 0x3f6);
 }
+
 u32 core::read_io(u16 port, u8 width) {
     const jsm::stall::scope timed("io read", port);
     access_wait(io_access_ns(port, width, false));
@@ -360,6 +375,7 @@ u32 core::read_io(u16 port, u8 width) {
 #endif
     return value;
 }
+
 void core::write_io(u16 port, u32 value, u8 width) {
     const jsm::stall::scope timed("io write (port, value)", static_cast<u64>(port) << 32 | value);
     access_wait(io_access_ns(port, width, true));

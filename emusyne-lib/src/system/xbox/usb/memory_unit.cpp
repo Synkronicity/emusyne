@@ -32,6 +32,7 @@ u16 be16(const u8 *p) { return static_cast<u16>(p[0] << 8 | p[1]); }
 void put_le32(u8 *p, u32 v) { p[0] = static_cast<u8>(v); p[1] = static_cast<u8>(v >> 8); p[2] = static_cast<u8>(v >> 16); p[3] = static_cast<u8>(v >> 24); }
 void put_be32(u8 *p, u32 v) { p[0] = static_cast<u8>(v >> 24); p[1] = static_cast<u8>(v >> 16); p[2] = static_cast<u8>(v >> 8); p[3] = static_cast<u8>(v); }
 }
+
 memory_unit::memory_unit(u32 instance) {
     storage.init(HID_REMOVABLE_STORAGE, false, false, true, true);
     std::snprintf(storage.removable_storage.name, sizeof storage.removable_storage.name, "Memory Unit");
@@ -56,13 +57,16 @@ memory_unit::memory_unit(u32 instance) {
     card.init_data = formatted.data();
     card.init_data_size = formatted.size();
 }
+
 bool memory_unit::mounted() const {
     const persistent_store &card = storage.removable_storage.store;
     return storage.connected && card.ready_to_use && card.data && card.actual_size >= sector_size;
 }
+
 u64 memory_unit::sectors() const {
     return mounted() ? storage.removable_storage.store.actual_size / sector_size : 0;
 }
+
 void memory_unit::bus_reset() {
     device::bus_reset();
     stage = phase::command;
@@ -70,11 +74,13 @@ void memory_unit::bus_reset() {
     moved = 0;
     sense = {};
 }
+
 std::span<const u8> memory_unit::descriptor(u8 type, u8) const {
     if (type == 1) return device_descriptor;
     if (type == 2) return configuration_descriptor;
     return {};
 }
+
 // Bulk-only transport's class requests: a reset of the transport (it waits for a command again) and
 // the highest logical unit, 0.
 bool memory_unit::request(const ::USB::setup_packet &s, std::span<const u8>, std::vector<u8> &reply) {
@@ -89,10 +95,12 @@ bool memory_unit::request(const ::USB::setup_packet &s, std::span<const u8>, std
     }
     return false;
 }
+
 void memory_unit::fail(u8 key, u8 code, u8 qualifier) {
     status = 1;
     sense = {key, code, qualifier};
 }
+
 void memory_unit::execute(bool to_host) {
     status = 0;
     residue = 0;
@@ -211,6 +219,7 @@ void memory_unit::execute(bool to_host) {
     residue = expected - write_bytes;
     stage = expected ? phase::data_out : phase::status;
 }
+
 void memory_unit::store_written() {
     persistent_store &card = storage.removable_storage.store;
     if (write_bytes && mounted() && (write_at + write_bytes / sector_size) <= sectors()) {
@@ -220,6 +229,7 @@ void memory_unit::store_written() {
     buffer.clear();
     write_bytes = 0;
 }
+
 handshake memory_unit::data_out(u8 endpoint, std::span<const u8> data) {
     if (endpoint != 2) return handshake::stall;
     if (stage == phase::command) {
@@ -242,6 +252,7 @@ handshake memory_unit::data_out(u8 endpoint, std::span<const u8> data) {
     }
     return handshake::ack;
 }
+
 handshake memory_unit::data_in(u8 endpoint, std::span<u8> data, u32 &count) {
     if (endpoint != 1) return handshake::stall;
     if (stage == phase::data_in) {

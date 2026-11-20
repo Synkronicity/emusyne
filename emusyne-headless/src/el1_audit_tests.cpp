@@ -12,16 +12,20 @@ static void check(bool ok, const char *what) {
     ++checks;
     if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", what); }
 }
+
 extern "C" hv_return_t hv_vm_map(void *, hv_ipa_t, size_t, hv_memory_flags_t) {
     ++map_calls;
     return HV_SUCCESS;
 }
+
 namespace el1::code_memory {
 bool contains(uintptr_t, size_t) { return false; }
 }
+
 namespace el1::identity_memory {
 std::vector<span> intersections(uint64_t, size_t) { return {}; }
 }
+
 int main() {
     using namespace el1::mapping_audit;
     // Even an inherited environment variable cannot enable compiled-out I/O.

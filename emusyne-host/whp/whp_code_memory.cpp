@@ -29,12 +29,14 @@ void mark(size_t page, bool value) {
     if (value) used[page / 64] |= uint64_t{1} << (page % 64);
     else used[page / 64] &= ~(uint64_t{1} << (page % 64));
 }
+
 struct publish_request { void *pointer; size_t bytes; };
 int publish(void *, void *opaque) noexcept {
     auto &r = *static_cast<publish_request *>(opaque);
     return contains(reinterpret_cast<uintptr_t>(r.pointer), r.bytes) &&
         FlushInstructionCache(GetCurrentProcess(), r.pointer, r.bytes) ? 0 : -1;
 }
+
 void *claim(size_t bytes) {
     guard held;
     if (!base || !bytes || bytes > capacity || bytes % granule) {
@@ -58,6 +60,7 @@ void *claim(size_t bytes) {
     std::fprintf(stderr, "[whp-code] exhausted allocation bytes=%zu live=%zu capacity=%zu\n", bytes, live, capacity);
     return nullptr;
 }
+
 int unmap(void *pointer, size_t bytes, void *) {
     guard held;
     const auto address = reinterpret_cast<uintptr_t>(pointer);
@@ -69,6 +72,7 @@ int unmap(void *pointer, size_t bytes, void *) {
     if (first < search_page) search_page = first;
     return 0;
 }
+
 void *map(size_t bytes, void *) {
     void *pointer = claim(bytes);
     if (!pointer) return nullptr;
@@ -80,6 +84,7 @@ void *map(size_t bytes, void *) {
     }
     return pointer;
 }
+
 int protect(void *pointer, size_t bytes, MIR_mem_protect_t protection, void *) {
     if (!contains(reinterpret_cast<uintptr_t>(pointer), bytes) ||
         (protection != PROT_WRITE_EXEC && protection != PROT_READ_EXEC)) return -1;
@@ -89,13 +94,16 @@ int protect(void *pointer, size_t bytes, MIR_mem_protect_t protection, void *) {
     publish_request request{pointer, bytes};
     return publish(nullptr, &request);
 }
+
 int write_data(void *pointer, const void *data, size_t bytes, void *) {
     if (!data || !contains(reinterpret_cast<uintptr_t>(pointer), bytes)) return -1;
     std::memcpy(pointer, data, bytes);
     return 0;
 }
+
 MIR_code_alloc callbacks{map, unmap, protect, nullptr, write_data};
 }
+
 bool initialize(size_t bytes) {
     guard held;
     if (base) {
@@ -131,9 +139,11 @@ bool initialize(size_t bytes) {
                      capacity);
     return true;
 }
+
 MIR_code_alloc *allocator() { return &callbacks; }
 bool contains(uintptr_t address, size_t bytes) {
     return base && bytes && address >= base && bytes <= capacity && address - base <= capacity - bytes;
 }
+
 size_t allocated_bytes() { guard held; return live; }
 }

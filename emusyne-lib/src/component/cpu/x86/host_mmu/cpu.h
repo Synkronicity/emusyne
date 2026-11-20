@@ -36,6 +36,7 @@ template<class C> bool release_store_target(C &cpu, u32 linear, u32 physical) {
     return visit_client_cpu(cpu, [&](auto &c) { return c.host_mmu_translate(linear, true, again); }) &&
            again == physical;
 }
+
 template<class C> bool prepare_alias(C &cpu, const memory_layout &layout, u32 linear, u32 physical, bool write) {
     const bool direct_lfb = layout.is_lfb(physical);
     if (!direct_lfb && physical >= layout.ram_bytes) return false;

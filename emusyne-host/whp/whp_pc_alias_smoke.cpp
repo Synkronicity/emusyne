@@ -14,19 +14,23 @@ volatile unsigned faults;
 void *at(size_t slot, size_t subpage = 0) {
     return reinterpret_cast<void *>(base + slot * whp::alias_bytes + subpage * page);
 }
+
 volatile uint64_t &value(size_t slot, size_t subpage = 0) {
     return *static_cast<volatile uint64_t *>(at(slot, subpage));
 }
+
 bool repair(void *, whp::fault_context &context) {
     if (context.address < base || context.address >= base + (whp::alias_capacity + 1) * whp::alias_bytes ||
         (context.error & 2)) return false;
     faults = faults + 1;
     return whp::map_memory(context.address & ~uint64_t(page - 1), revoked, page, false);
 }
+
 bool anonymous(size_t slot) {
     return whp::map(&fixture, at(slot), whp::alias_bytes, PROT_READ | PROT_WRITE,
                     MAP_FIXED | MAP_ANON, -1, 0) == at(slot);
 }
+
 int payload(void *) {
     // Fill every slot in non-address order, warming all eight translations.
     // The odd stride visits each slot in the power-of-two capacity once.

@@ -17,6 +17,7 @@ size_t arena_bytes{};
 bool visit(void *p, size_t bytes) { return add_object(p, bytes); }
 void output(const char *message, void *) { if (message) std::fputs(message, stderr); }
 }
+
 bool initialize(size_t capacity) {
     if (arena) return true;
     constexpr size_t padding = 32ull << 20;
@@ -44,6 +45,7 @@ bool initialize(size_t capacity) {
     if (console_diagnostics) std::fprintf(stderr, "[whp-heap] stable arena %p + %zu bytes (reserved)\n", arena, arena_bytes);
     return true;
 }
+
 bool register_allocations() {
     if (!arena || !add_memory(arena, arena_bytes, true)) return false;
     uintptr_t current = 0;

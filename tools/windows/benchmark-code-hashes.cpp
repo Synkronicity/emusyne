@@ -45,6 +45,7 @@ NOINLINE uint64_t streaming(unsigned method, const uint8_t *p, size_t n, size_t 
  if (method == 5) { uint64_t h = 0; for (size_t i = 0; i < n; i += chunk) h = crc64_arch_optimized(p + i, std::min(chunk, n - i), h); return h; }
  return crc_byte_update(0, p, n);
 }
+
 int tests() {
  unsigned checks = 0; std::vector<uint8_t> bytes(8192), copy(8192); uint32_t random = 83;
  for (auto &b : bytes) b = uint8_t(next(random));
@@ -74,6 +75,7 @@ int tests() {
  fprintf(stderr, "PASS checks=%u; alignments, guarded pages, mutations, published empty/check vectors, streaming partitions\n", checks);
  return 0;
 }
+
 struct Probe { size_t offset, length; };
 void report(const char *kind, size_t working, const char *length, const char *name, std::vector<double> values) { std::sort(values.begin(), values.end()); printf("%s,%zu,%s,%s,%.3f,%.3f,%.3f\n", kind, working, length, name, values[values.size() / 2], values[1], values[values.size() - 2]); fflush(stdout); }
 void bench(const std::vector<size_t> &observed) {
@@ -114,6 +116,7 @@ NOINLINE uint64_t stream_plan(unsigned method, const uint8_t *p, const std::vect
  if (method == 5) { uint64_t h = 0; for (size_t n : plan) { h = crc64_arch_optimized(p, n, h); p += n; } return h; }
  return crc_byte_update(0, p, bytes);
 }
+
 void bench_plans(const char *filename) {
  std::ifstream file(filename); std::string line; std::vector<std::vector<size_t>> plans; std::vector<size_t> lengths;
  while (std::getline(file, line)) { std::istringstream in(line); size_t n, total = 0; std::vector<size_t> p; while (in >> n) { p.push_back(n); total += n; } if (total && total <= 4096) { plans.push_back(p); lengths.push_back(total); } }
@@ -129,6 +132,7 @@ void bench_plans(const char *filename) {
  }
  for (unsigned a : methods) report("decode-instructions", 4096, "observed", names[a], times[a]);
 }
+
 int main(int argc, char **argv) {
  if (!__builtin_cpu_supports("pclmul") || !__builtin_cpu_supports("sse4.1") || !__builtin_cpu_supports("ssse3")) { fprintf(stderr, "CRC CLMUL prerequisites missing\n"); return 3; }
  tests(); if (argc >= 2) { std::ifstream f(argv[1]); std::vector<size_t> lengths; size_t n; while (f >> n) if (n && n <= 4096) lengths.push_back(n); if (lengths.empty()) return 4; bench(lengths); if (argc >= 3) bench_plans(argv[2]); } return 0;

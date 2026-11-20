@@ -22,16 +22,19 @@ constexpr u32 ebp_value = 0x13579bdf, initial_ebx = 0x20;
 void put32(PC::core &pc, u32 address, u32 value) {
     std::memcpy(pc.ram_at(address), &value, sizeof value);
 }
+
 u32 get32(PC::core &pc, u32 address) {
     u32 value{};
     std::memcpy(&value, pc.ram_at(address), sizeof value);
     return value;
 }
+
 void advance(PC::core &pc) {
     pc.scheduler.only_add_abs_w_tag(pc.clock.master_cycles + 20'000, 0, nullptr,
         [](void *, u64, u64, u32) {}, nullptr, 9);
     pc.scheduler.run_til_tag<false, scheduler_execution::bus_cpu_split>(9);
 }
+
 struct state {
     PC::core *pc{};
     bool native{}, direct{};

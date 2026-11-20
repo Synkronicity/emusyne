@@ -9,14 +9,17 @@ i32 core::stream_at(u32 offset) const {
         default: return -1;
     }
 }
+
 u32 core::interrupt_summary() const {
     return (streams[pcm_in].irq() ? 0x20 : 0) | (streams[pcm_out].irq() ? 0x40 : 0) |
         (streams[mic_in].irq() ? 0x80 : 0) | (streams[spdif_out].irq() ? 0x10 : 0);
 }
+
 bool core::irq(bool spdif_enabled) const {
     const u32 pending = interrupt_summary();
     return (pending & 0xe0) || (spdif_enabled && (pending & 0x10));
 }
+
 bool core::read(u32 offset, u8 width, u32 &value) {
     if (offset == 0x17c && width == 4 && setup_17c_written) { value = setup_17c; return true; }
     if (offset < 0x80) return link.read_codec(offset, width, value, codec);
@@ -24,6 +27,7 @@ bool core::read(u32 offset, u8 width, u32 &value) {
     const i32 n = stream_at(offset);
     return n >= 0 && streams[n].read(offset & 15, width, value);
 }
+
 bool core::write(u32 offset, u8 width, u32 value) {
     if (offset == 0x17c) {
         if (width != 4 || (streams[spdif_out].control & 1)) return false;
@@ -41,6 +45,7 @@ bool core::write(u32 offset, u8 width, u32 value) {
     return true;
 }
 }
+
 namespace XBOX {
 bool core::aci_memory_offset(u32 address, u32 width, u32 &offset) const {
     const u32 base = aci_pci.bars[2];
@@ -48,6 +53,7 @@ bool core::aci_memory_offset(u32 address, u32 width, u32 &offset) const {
     offset = address - base;
     return offset < 0x1000 && width <= 0x1000 - offset;
 }
+
 bool core::aci_io_offset(u16 port, u32 width, u32 &offset) const {
     if (!(aci_pci.command & 1) || !width) return false;
     for (u8 n = 0; n < 2; ++n) {
@@ -58,6 +64,7 @@ bool core::aci_io_offset(u16 port, u32 width, u32 &offset) const {
     }
     return false;
 }
+
 void core::update_aci_irq() {
     set_device_irq(irq_source::aci, aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable));
 }

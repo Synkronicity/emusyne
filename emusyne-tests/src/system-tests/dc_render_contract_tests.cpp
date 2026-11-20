@@ -14,6 +14,7 @@ namespace {
 void check(bool ok, const char *what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::abort(); }
 }
+
 VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
@@ -21,6 +22,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT
     }
     return VK_FALSE;
 }
+
 void fill16(core &h, u32 base, u32 bytes, u16 value) {
     for (u32 i = 0; i < bytes; i += 2) {
         h.RAM[(base + i) & 0x7fffff] = value & 255;
@@ -28,6 +30,7 @@ void fill16(core &h, u32 base, u32 bytes, u16 value) {
     }
     h.mark_vram_written(base, bytes);
 }
+
 // A render handed to a renderer as the machine hands it over: the registers as they are, and the VRAM
 // pages whose versions changed since that renderer last had them.
 void hand_over(core &h, dc_gpu_renderer &renderer, std::vector<u64> &handed, core::render_snapshot_t &pass) {
@@ -46,6 +49,7 @@ void hand_over(core &h, dc_gpu_renderer &renderer, std::vector<u64> &handed, cor
     renderer.apply_pages(pages.data(), pages.size(), bytes.data(), versions.data());
 }
 }
+
 int main() {
     auto h = std::make_unique<core>(nullptr);
     TCW tcw{}; TSP_WORD tsp{};

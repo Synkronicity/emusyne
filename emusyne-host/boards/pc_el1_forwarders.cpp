@@ -21,11 +21,13 @@ static int xbox_host_call(int (*fn)(void *), void *context) {
     host_call_request request{fn, context};
     return call_host_service(host_service::host_call, &request);
 }
+
 bool install_xbox_dynamic(XBOX::core *xbox) {
     if (!whp::install_xbox_dynamic(xbox)) return false;
     xbox->host_call = &xbox_host_call;
     return true;
 }
+
 bool register_xbox_media(XBOX::core &xbox) { return whp::register_xbox_media(xbox); }
 #endif
 bool prepare_cpu_memory() { return whp::heap_memory::initialize() && whp::prepare_cpu_memory(); }
@@ -50,11 +52,13 @@ static int xbox_host_call(int (*fn)(void *), void *context) {
     host_call_request request{fn, context};
     return call_host_service(host_service::host_call, &request);
 }
+
 bool install_xbox_dynamic(XBOX::core *xbox) {
     if (!kvm::install_xbox_dynamic(xbox)) return false;
     xbox->host_call = &xbox_host_call;
     return true;
 }
+
 bool register_xbox_media(XBOX::core &xbox) { return kvm::register_xbox_media(xbox); }
 #endif
 bool prepare_cpu_memory() { return false; }

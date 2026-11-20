@@ -14,16 +14,19 @@ static void note (struct allocation_stats *s, size_t size) {
   s->bytes += size;
   if (s->largest < size) s->largest = size;
 }
+
 static void *count_malloc (size_t size, void *arg) { note (arg, size); return malloc (size); }
 static void *count_calloc (size_t n, size_t size, void *arg) {
   note (arg, n * size);
   return calloc (n, size);
 }
+
 static void *count_realloc (void *p, size_t old, size_t size, void *arg) {
   (void) old;
   note (arg, size);
   return realloc (p, size);
 }
+
 static void count_free (void *p, void *arg) { (void) arg; free (p); }
 static void link_only (MIR_context_t ctx, MIR_item_t func) { (void) ctx; (void) func; }
 static unsigned failures, checks, serial;

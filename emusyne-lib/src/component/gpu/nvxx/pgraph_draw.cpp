@@ -21,22 +21,27 @@ f32 vtx_comp(const u8 *p, u32 type, u32 c) {
         default: return 0.0f;
     }
 }
+
 // CMP's one word carries three.
 u32 vertex_components(u32 type, u32 size) {
     return std::min(type == 6 ? 3u : size, 4u);
 }
+
 u32 vertex_element_bytes(u32 type, u32 size) {
     return type == 2 ? 4 * size : (type == 1 || type == 5) ? 2 * size : 4;
 }
+
 // An immediate vertex takes every attribute's current value as its position completes it.
 void imm_finish(graphics &pg) {
     std::array<std::array<f32, 4>, 16> v{};
     for (u32 a = 0; a < 16; ++a) v[a] = pg.imm_given[a] ? pg.imm_value[a] : std::array<f32, 4>{0, 0, 0, 1};
     if (pg.imm_vertices.size() < (1u << 16)) pg.imm_vertices.push_back(v);
 }
+
 void imm_set(graphics &pg, u32 attribute) {
     pg.imm_given[attribute] = pg.imm_populated[attribute] = true;
 }
+
 // The NV10-style immediate attribute methods, nv20_3d VERTEX_POS/NOR/COL/COL2/TX0-3/FOG: each form
 // loads one attribute's current value, as SET_VERTEX_DATA does, the rest of the value at its
 // defaults (0, 0, 0, 1). Drivers set the values draws take for what their vertex arrays leave out:
@@ -82,6 +87,7 @@ bool legacy_attribute_method(graphics &pg, u32 method, u32 parameter) {
     }
     return false;
 }
+
 // Each attribute its source supplies: each value starting at (0, 0, 0, 1) for the components the
 // source leaves out. The rest take one value for every vertex: the attribute's current value, if
 // one was ever given, else (0, 0, 0, 1); it outlasts BEGIN: the OpenGL driver sets the current
@@ -99,6 +105,7 @@ void lay_out_vertices(const graphics &pg, graphics::draw_capture_t &s, u32 recor
     s.records = records;
     s.vertices.assign(static_cast<size_t>(records) * s.stride, {0, 0, 0, 1});
 }
+
 // Context DMA indices by (method-180h)/4.
 constexpr u32 dma_texture_a = 1, dma_texture_b = 2, dma_color = 5, dma_zeta = 6, dma_vertex_a = 7, dma_vertex_b = 8;
 }
@@ -235,6 +242,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     pgraph.primitive_mode = 0;
     return method_outcome::applied;
 }
+
 graphics::draw_capture_t core::begin_draw_capture() {
     graphics::draw_capture_t s;
     s.program = pgraph.program_blocks.share(pgraph.transform_program);
@@ -251,6 +259,7 @@ graphics::draw_capture_t core::begin_draw_capture() {
     s.raster = pgraph.raster;
     return s;
 }
+
 namespace {
 void distinct_records(const u32 *elements, u32 count, u32 low, u32 high, std::vector<u32> &distinct,
                       std::vector<u32> &table, std::vector<u32> &records_of) {
@@ -273,6 +282,7 @@ void distinct_records(const u32 *elements, u32 count, u32 low, u32 high, std::ve
     }
 }
 }
+
 namespace {
 template<class Where>
 inline void decode_attribute(u32 type, u32 size, u32 records, std::array<f32, 4> *out, u32 stride, Where &&where) {
@@ -288,6 +298,7 @@ inline void decode_attribute(u32 type, u32 size, u32 records, std::array<f32, 4>
     else each([&](const u8 *p, std::array<f32, 4> &value) {for (u32 c=0;c<components;++c)value[c]=vtx_comp(p,type,c); });
 }
 }
+
 bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_source &source) {
     u32 low = first, high = first + (count - 1);
     if (elements) {
@@ -324,6 +335,7 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
     }
     return true;
 }
+
 void core::draw_from_arrays(u32 count, u32 first, const u32 *elements) {
     vertex_source source;
     const bool found = find_vertex_source(count, first, elements, source);
@@ -333,6 +345,7 @@ void core::draw_from_arrays(u32 count, u32 first, const u32 *elements) {
     gather_array_attributes(s, count, first, elements, found ? &source : nullptr);
     submit_draw(std::move(s));
 }
+
 void core::gather_array_attributes(graphics::draw_capture_t &s, u32 count, u32 first, const u32 *elements,
                                    const vertex_source *source) {
     std::array<bool, 16> supplied{};
@@ -355,6 +368,7 @@ void core::gather_array_attributes(graphics::draw_capture_t &s, u32 count, u32 f
     s.raw_pending = true;
     lay_out_vertices(pgraph, s, 0, supplied);
 }
+
 template<class Each> void walk_portions(graphics::draw_capture_t &s, Each &&each) {
     thread_local std::vector<u32> distinct, table, records_of;
     const bool indexed = !s.raw_indices.empty();
@@ -385,6 +399,7 @@ template<class Each> void walk_portions(graphics::draw_capture_t &s, Each &&each
         portion(part.bytes_at, part.layout ? s.raw_layouts[part.layout - 1] : s.raw_at,
                 indexed ? s.raw_indices.data() + part.index_at : nullptr, part.low, part.high, part.first, part.count);
 }
+
 void decode_vertices(graphics::draw_capture_t &s, std::vector<std::array<f32, 4>> *into) {
     if (!s.raw_pending) return;
     s.raw_pending = false;
@@ -404,6 +419,7 @@ void decode_vertices(graphics::draw_capture_t &s, std::vector<std::array<f32, 4>
         }
     });
 }
+
 void lay_out_records(graphics::draw_capture_t &s, raw_layout &layout) {
     if (!s.raw_pending) return;
     s.raw_portion = static_cast<u32>(layout.portions.size());
@@ -417,6 +433,7 @@ void lay_out_records(graphics::draw_capture_t &s, raw_layout &layout) {
     });
     s.raw_portions = static_cast<u32>(layout.portions.size()) - s.raw_portion;
 }
+
 void core::gather_array_attributes_now(graphics::draw_capture_t &s, u32 count, u32 first, const u32 *elements) {
     std::array<bool, 16> supplied{};
     for (u32 a = 0; a < 16; ++a) supplied[a] = ((pgraph.vertex_arrays[a].format >> 4) & 0xf) != 0;
@@ -465,6 +482,7 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &s, u32 count, u
         });
     }
 }
+
 void core::submit_draw(graphics::draw_capture_t &&s) {
     s.surface_state = pgraph.surface;
     resolve_draw_addresses(s);
@@ -497,6 +515,7 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
     host.render_commands.emplace_back(std::move(s));
     host.same_state_at = host.render_commands.size();
 }
+
 const u8 *core::vertex_bytes(draw_objects &objects, u32 offset, u32 size) {
     // Offset bit 31 selects VERTEX_B.
     const u32 dma = pgraph.context_dma[offset >> 31 ? dma_vertex_b : dma_vertex_a];
@@ -504,16 +523,19 @@ const u8 *core::vertex_bytes(draw_objects &objects, u32 offset, u32 size) {
     if (!dma || !objects.translate(dma, offset & 0x7fffffffu, size, at)) return nullptr;
     return dma_bytes(at, size);
 }
+
 u32 core::local_address(u32 dma, u32 offset) {
     dma_address at;
     if (!dma || !dma_translate(dma_decode(dma), offset, 1, at)) return offset;
     return at.address;
 }
+
 // Surfaces and textures are offsets into their context DMA objects.
 void core::resolve_surface_addresses(graphics::surface_t &surface) {
     surface.color_offset = local_address(pgraph.context_dma[dma_color], surface.color_offset);
     surface.zeta_offset = local_address(pgraph.context_dma[dma_zeta], surface.zeta_offset);
 }
+
 bool core::draw_object_words(std::array<u32, 12> &words) {
     const u8 *const memory = port.memory(port.context);
     const u32 objects[4] = {pgraph.context_dma[dma_color], pgraph.context_dma[dma_zeta],
@@ -528,6 +550,7 @@ bool core::draw_object_words(std::array<u32, 12> &words) {
     }
     return true;
 }
+
 // A draw's addresses translate through at most four context DMA objects: colour, zeta and the two
 // texture objects. A disabled stage reads nothing and a palette serves only an indexed texture,
 // format 0Bh.

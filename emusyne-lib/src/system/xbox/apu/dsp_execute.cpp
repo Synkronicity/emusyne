@@ -36,11 +36,13 @@ constexpr i64 sext(u64 value, u32 width) {
     const u64 sign = 1ull << (width - 1);
     return static_cast<i64>((masked ^ sign) - sign);
 }
+
 u32 bitrev24(u32 v) {
     u32 r = 0;
     for (u32 n = 0; n < 24; ++n) if (v & (1u << n)) r |= 1u << (23 - n);
     return r;
 }
+
 constexpr u32 jj_index[4]{0, 2, 1, 3}; // JJ/qq: X0, Y0, X1, Y1
 constexpr u32 qq_n_index[4]{3, 0, 2, 1}; // MPY S,#n QQ: Y1, X0, Y0, X1
 // QQQQ (table 12-16): the S1,S2 pairs of the su/uu and DMAC multiplies; QQQ is its first half.
@@ -1129,11 +1131,13 @@ void note_call_at_loop_end() {
     if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true))
         report_unmodelled("Xbox APU", "DSP call as a DO loop's last instruction (restricted): the pass ends at its return, assumed");
 }
+
 bool core::run(u64 limit, u64 &executed) {
     if (jit && jit->check) return jit->census ? run_loop<true, true>(limit, executed) : run_loop<true, false>(limit, executed);
     if (jit && jit->census) return run_loop<false, true>(limit, executed);
     return run_loop<false, false>(limit, executed);
 }
+
 template<bool check, bool census>
 bool core::run_loop(u64 limit, u64 &executed) {
     executed = 0;
@@ -1194,6 +1198,7 @@ bool core::run_loop(u64 limit, u64 &executed) {
     }
     return true;
 }
+
 bool core::execute_one() {
     auto &c = cpu;
     if (c.stopped != fault::none) return false;
@@ -1261,6 +1266,7 @@ bool core::execute_one() {
     retire_dma();
     return true;
 }
+
 // The highest-priority pending exception runs its two vector words; the rest stay pending.
 void core::take_exception() {
     auto &c = cpu;
@@ -1273,6 +1279,7 @@ void core::take_exception() {
     c.vector_pc = ((c.vba & 0xffff00) + 2 + 2 * index) & 0xffffff;
     c.vector_left = 2;
 }
+
 // An illegal instruction (2.3.2.2): an undefined operation code, ILLEGAL (13-76), or a cache
 // instruction with the cache disabled (8.3-8.5).
 void core::report_illegal() const {
@@ -1291,30 +1298,35 @@ void core::report_illegal() const {
     std::fprintf(stderr, "[xbox-apu] the %s ran an illegal instruction at P:%04x, word %06x: %s\n",
                  model == kind::general ? "GP" : "EP", pc, word, text.c_str());
 }
+
 bool core::end_loop(fault &why) {
     engine e{*this, cpu};
     if (e.end_loop()) return true;
     why = e.why != fault::none ? e.why : fault::stack;
     return false;
 }
+
 bool core::jit_read_register(u32 code, u32 &value, fault &why) {
     engine e{*this, cpu};
     if (e.read_register(code, value)) return true;
     why = e.why != fault::none ? e.why : fault::mode;
     return false;
 }
+
 bool core::jit_write_register(u32 code, u32 value, fault &why) {
     engine e{*this, cpu};
     if (e.write_register(code, value)) return true;
     why = e.why != fault::none ? e.why : fault::mode;
     return false;
 }
+
 bool core::push_entry(u32 ssh, u32 ssl, fault &why) {
     engine e{*this, cpu};
     if (e.push_entry(ssh, ssl)) return true;
     why = e.why != fault::none ? e.why : fault::stack;
     return false;
 }
+
 bool core::return_from_interrupt(u32 &next, fault &why) {
     engine e{*this, cpu};
     u32 ssh, ssl;
@@ -1322,6 +1334,7 @@ bool core::return_from_interrupt(u32 &next, fault &why) {
     next = ssh & 0xffffff; cpu.sr = ssl & sr_writable;
     return true;
 }
+
 bool core::pull_entry(u32 &ssh, u32 &ssl, fault &why) {
     engine e{*this, cpu};
     if (e.pull_entry(ssh, ssl)) return true;

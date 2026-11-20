@@ -24,6 +24,7 @@ inline u64 now() {
     return u64(std::chrono::steady_clock::now().time_since_epoch().count());
 #endif
 }
+
 struct settings_t {
     bool on{};
     u64 threshold{};
@@ -57,6 +58,7 @@ inline void configure() {
     std::fprintf(stderr, "[stall] pauses over %.1f ms are said (XBOX_STALL_MS), %.1f counter ticks a microsecond\n",
                  ms, settings.ticks_ms / 1000.0);
 }
+
 inline void note(const char *what, u64 detail, u32 depth, u64 ticks) {
     auto &s = state;
     for (u32 n = 0; n < s.entries; ++n) {
@@ -67,6 +69,7 @@ inline void note(const char *what, u64 detail, u32 depth, u64 ticks) {
     auto *least = std::min_element(s.work.begin(), s.work.end(), [](const watch::entry &a, const watch::entry &b) { return a.ticks < b.ticks; });
     if (least->ticks < ticks) *least = {what, detail, depth, ticks, 1};
 }
+
 struct scope {
     u64 t0; const char *what; u64 detail;
     scope(const char *w, u64 d = 0) : t0(settings.on ? now() : 0), what(w), detail(d) { if (settings.on) ++state.depth; }

@@ -148,12 +148,15 @@ u64 texture_source_hash(const texture_source &source, const TCW &tcw, const TSP_
 void core::decode_texture_to_rgba(const TCW &tcw, const TSP_WORD &tsp, u32 *out, u32 mip_level) {
     HOLLY::decode_texture_to_rgba(live_texture_source(), tcw, tsp, out, mip_level);
 }
+
 void core::texture_vram_range(const TCW &tcw, const TSP_WORD &tsp, u32 &base, u32 &size) const {
     HOLLY::texture_vram_range(TEXT_CONTROL.u, tcw, tsp, base, size);
 }
+
 core::texture_dependency core::texture_version(const TCW &tcw, const TSP_WORD &tsp) const {
     return HOLLY::texture_version(live_texture_source(), tcw, tsp);
 }
+
 u64 core::texture_source_hash(const TCW &tcw, const TSP_WORD &tsp) {
     return HOLLY::texture_source_hash(live_texture_source(), tcw, tsp);
 }

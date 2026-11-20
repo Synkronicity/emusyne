@@ -103,6 +103,7 @@ u8 core<V>::native_ls_read8(void *p, u32 a) {
     ls.reads.push_back({a, v, c->native_lockstep_retired_hint, 1});
     return v;
 }
+
 template<variants V>
 u16 core<V>::native_ls_read16(void *p, u32 a) {
     auto *c = static_cast<core *>(p); auto &ls = *c->native_lockstep;
@@ -146,6 +147,7 @@ u16 core<V>::native_ls_read16(void *p, u32 a) {
     } else ls.reads.push_back({a, v, retired, 2});
     return v;
 }
+
 template<variants V>
 u32 core<V>::native_ls_read32(void *p, u32 a) {
     auto *c = static_cast<core *>(p); auto &ls = *c->native_lockstep;
@@ -211,6 +213,7 @@ void core<V>::native_ls_write8(void *p, u32 a, u8 v) {
     ls.writes.push_back({a, v, c->native_lockstep_retired_hint, 1});
     ls.write8(ls.raw_bus_ptr, a, v);
 }
+
 template<variants V>
 void core<V>::native_ls_write16(void *p, u32 a, u16 v) {
     auto *c = static_cast<core *>(p); auto &ls = *c->native_lockstep;
@@ -247,6 +250,7 @@ void core<V>::native_ls_write16(void *p, u32 a, u16 v) {
     if (ls.write16) ls.write16(ls.raw_bus_ptr, a, v);
     else { ls.write8(ls.raw_bus_ptr, a, u8(v)); ls.write8(ls.raw_bus_ptr, a + 1, u8(v >> 8)); }
 }
+
 template<variants V>
 void core<V>::native_ls_write32(void *p, u32 a, u32 v) {
     auto *c = static_cast<core *>(p); auto &ls = *c->native_lockstep;

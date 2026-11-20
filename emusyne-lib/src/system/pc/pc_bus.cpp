@@ -535,6 +535,7 @@ u8 core::bus_rd8(void *ptr, u32 addr) {
 #endif
     return th->template mem_read8<do_debug>(addr);
 }
+
 template<bool do_debug>
 u16 core::bus_rd16(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);
@@ -543,6 +544,7 @@ u16 core::bus_rd16(void *ptr, u32 addr) {
 #endif
     return th->template mem_read16<do_debug>(addr);
 }
+
 template<bool do_debug>
 u32 core::bus_rd32(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);
@@ -551,6 +553,7 @@ u32 core::bus_rd32(void *ptr, u32 addr) {
 #endif
     return th->template mem_read32<do_debug>(addr);
 }
+
 template<bool do_debug>
 void core::bus_wr8(void *ptr, u32 addr, u8 val) {
     auto *th = static_cast<core *>(ptr);
@@ -559,6 +562,7 @@ void core::bus_wr8(void *ptr, u32 addr, u8 val) {
 #endif
     th->template mem_write8<do_debug>(addr, val);
 }
+
 template<bool do_debug>
 void core::bus_wr16(void *ptr, u32 addr, u16 val) {
     auto *th = static_cast<core *>(ptr);
@@ -567,6 +571,7 @@ void core::bus_wr16(void *ptr, u32 addr, u16 val) {
 #endif
     th->template mem_write16<do_debug>(addr, val);
 }
+
 template<bool do_debug>
 void core::bus_wr32(void *ptr, u32 addr, u32 val) {
     auto *th = static_cast<core *>(ptr);
@@ -575,6 +580,7 @@ void core::bus_wr32(void *ptr, u32 addr, u32 val) {
 #endif
     th->template mem_write32<do_debug>(addr, val);
 }
+
 u8 core::ram_watchers(u32 physical, u32 bytes) {
     u8 watchers = 0;
     for (u32 page = physical >> 12; page <= (physical + bytes - 1) >> 12; ++page) {
@@ -584,9 +590,11 @@ u8 core::ram_watchers(u32 physical, u32 bytes) {
     }
     return watchers;
 }
+
 void core::device_write(u32 physical, const void *data, u32 bytes) {
     X86::host_mmu::device_write(*this, physical, data, bytes);
 }
+
 u32 core::ide_pio_cycle_ns(bool secondary) const {
     // PIIX/PIIX4 IDETIM (40h primary, 42h secondary), drive 0: TIME0 selects the fast timing
     // bank for PIO unless DTE0 limits it to DMA. Fast timing is the IORDY sample point
@@ -661,6 +669,7 @@ u8 core::bus_in8(void *ptr, u16 port) {
 
     return v;
 }
+
 template<bool do_debug>
 void core::bus_out8(void *ptr, u16 port, u8 val) {
     auto *th = static_cast<core *>(ptr);
@@ -668,6 +677,7 @@ void core::bus_out8(void *ptr, u16 port, u8 val) {
     th->template io_write8<do_debug>(port, val);
     th->sync_fast_ram_a20();
 }
+
 template<bool do_debug>
 u16 core::bus_in16(void *ptr, u16 port) {
     auto *th = static_cast<core *>(ptr);
@@ -676,6 +686,7 @@ u16 core::bus_in16(void *ptr, u16 port) {
 
     return v;
 }
+
 template<bool do_debug>
 u32 core::bus_in32(void *ptr, u16 port) {
     auto *th = static_cast<core *>(ptr);
@@ -684,6 +695,7 @@ u32 core::bus_in32(void *ptr, u16 port) {
 
     return v;
 }
+
 template<bool do_debug>
 void core::bus_out16(void *ptr, u16 port, u16 val) {
     auto *th = static_cast<core *>(ptr);
@@ -691,6 +703,7 @@ void core::bus_out16(void *ptr, u16 port, u16 val) {
     th->template io_write16<do_debug>(port, val);
     th->sync_fast_ram_a20();
 }
+
 template<bool do_debug>
 void core::bus_out32(void *ptr, u16 port, u32 val) {
     auto *th = static_cast<core *>(ptr);

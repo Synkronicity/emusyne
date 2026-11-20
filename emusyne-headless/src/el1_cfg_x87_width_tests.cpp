@@ -22,6 +22,7 @@ template<variants V> struct x86_region_test_access {
 };
 template<variants V> bool width_graph_installed(core<V> &cpu,u32 entry) { return x86_region_test_access<V>::installed(cpu,entry); }
 }
+
 namespace {
 constexpr u32 pd=0x1000,pt=0x2000,code=0x10000,source=0x40000,done=0x44000;
 struct operation { u8 op,modrm; };
@@ -62,6 +63,7 @@ std::vector<u8> program(operation op,u32 shape) {
     b.insert(b.end(),{0xc7,0x07,1,0,0,0,0xeb,0xfe});
     return b;
 }
+
 // Constant-evaluated (round-to-nearest). Computing these at run time would inherit the
 // guest rounding mode the previous fixture left in the host FPCR.
 constexpr std::array<u64,8> initial_wide=[]{
@@ -152,6 +154,7 @@ int payload(void *ptr) {
     }
     return c.failures?1:0;
 }
+
 int run(u32 rc){
     X87::core::default_native_precision=X87::core::NATIVE_FP32;
     X87::core::default_note_publication=X87::core::NOTE_PACKED;
@@ -190,6 +193,7 @@ int run(u32 rc){
     const bool shutdown=el1::shutdown();el1::remove_pc_memory();delete machine;return status||!shutdown?1:0;
 }
 }
+
 int main(int argc,char **argv){
     if(argc!=2)return 2;const u32 rc=std::atoi(argv[1]);if(rc>3)return 2;
     if(!el1::prepare_pc_memory())return 3;int result=1;

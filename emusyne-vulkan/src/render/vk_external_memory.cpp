@@ -32,6 +32,7 @@ VkResult allocate(VkDevice device, const void *from, VkImage image, VkDeviceSize
 namespace {
 HANDLE as_handle(i32 handle) { return reinterpret_cast<HANDLE>(static_cast<intptr_t>(handle)); }
 }
+
 const char *extension() { return VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME; }
 VkExternalMemoryHandleTypeFlagBits handle_type() { return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT; }
 bool get(VkDevice device, VkDeviceMemory memory, i32 &handle) {
@@ -50,9 +51,11 @@ bool get(VkDevice device, VkDeviceMemory memory, i32 &handle) {
     handle = static_cast<i32>(value);
     return true;
 }
+
 void close(i32 handle) {
     if (handle >= 0) CloseHandle(as_handle(handle));
 }
+
 VkResult import(VkDevice device, i32 handle, VkImage image, VkDeviceSize size, uint32_t type, VkDeviceMemory &memory) {
     // An NT handle's import leaves the handle the exporter's.
     VkImportMemoryWin32HandleInfoKHR from{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
@@ -73,9 +76,11 @@ bool get(VkDevice device, VkDeviceMemory memory, i32 &handle) {
     handle = fd;
     return true;
 }
+
 void close(i32 handle) {
     if (handle >= 0) ::close(handle);
 }
+
 VkResult import(VkDevice device, i32 handle, VkImage image, VkDeviceSize size, uint32_t type, VkDeviceMemory &memory) {
     // A file descriptor's import takes the descriptor.
     const i32 fd = dup(handle);

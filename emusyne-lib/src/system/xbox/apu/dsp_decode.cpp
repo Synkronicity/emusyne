@@ -8,11 +8,13 @@ constexpr u32 bits(u32 word, u32 high, u32 low) { return (word >> low) & ((1u <<
 constexpr u32 sign_extend(u32 value, u32 width) {
     return (value & (1u << (width - 1))) ? (value | (0xffffffu << width)) & 0xffffff : value;
 }
+
 // A six-bit register code (DDDDDD, table 12-14): X0-Y1, A0-B, R, N, M, EP, VBA, SC, SZ, SR, OMR,
 // SP, SSH, SSL, LA, LC.
 bool register6(u32 code) {
     return (code >= 4 && code < 40) || code == 42 || code == 48 || code == 49 || code >= 56;
 }
+
 // The five-bit register codes of the parallel moves, LUA and LRA: X0-Y1, A0-B, R0-R7, N0-N7.
 bool register5(u32 code) { return code >= 4 && code < 32; }
 // MOVE(C)'s five-bit program-controller codes (the six-bit code less 32): M0-M7, EP, VBA, SC, SZ,
@@ -59,6 +61,7 @@ bool decode_alu(u32 low, alu_operation &alu) {
                                            alu_op::sub, alu_op::cmp, alu_op::and_, alu_op::cmpm};
     return set(word_source[kkk]);
 }
+
 u32 accumulators_of(u32 reg) { return reg >= 8 && reg < 16 ? 1u << (reg & 1) : 0; }
 u32 accumulators_of_long(u32 lll) { switch (lll) { case 0: case 4: return 1; case 1: case 5: return 2; case 6: case 7: return 3; default: return 0; } }
 u32 parts_of(u32 reg) {

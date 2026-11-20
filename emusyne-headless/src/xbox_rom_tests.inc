@@ -40,6 +40,7 @@ int rom_payload(void *ptr) {
     }
     return 0;
 }
+
 int rom_test(bool native) {
     auto b=std::make_unique<XBOX::core>(system_config{});
     b->cpu.set_native_enabled(false);b->cpu.set_native_async(false);

@@ -21,6 +21,7 @@ struct state {
 };
 inline state watch;
 }
+
 inline const configuration &config() { return detail::watch.options; }
 inline void configure(const configuration &options) { detail::watch = {options}; }
 

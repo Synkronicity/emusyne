@@ -39,6 +39,7 @@ bool transfer_memory(void *opaque, bool fifo, u32 offset, u8 *bytes, u32 length,
     return true;
 }
 }
+
 namespace {
 void surround_node(void *opaque, u32 control, u32 base, u32 size, u32 count, u32 offset, const u32 *words, u32 n) {
     auto &tap = static_cast<core *>(opaque)->surround;
@@ -49,6 +50,7 @@ void surround_node(void *opaque, u32 control, u32 base, u32 size, u32 count, u32
     for (u32 k = 0; k < 32; ++k) tap.words[tap.nodes][k] = static_cast<f32>(static_cast<i32>(words[k] << 8) >> 8) / 8388608.0f;
     tap.base[tap.nodes++] = base;
 }
+
 // The EP's encoder filters each channel before it codes it, as DirectSound's parameter block at X:BC0
 // asks (DOLBY overlay 2 packs it for the filter stage): word 10 bit 0, the LFE through Y:800's four
 // sections (an 8th-order elliptic lowpass at 120 Hz, A/52 8.2.1.3); word 9 bit 0, the other five
@@ -79,6 +81,7 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
         else for (u32 c = 0; c < 5; ++c) run(c, 0x814 + 15 * (n - 7), 3);
     }
 }
+
 // six rings, bases b to b+2800h, make a 5.1 frame set.
 void surround_chain_end(void *opaque) {
     auto &board = *static_cast<core *>(opaque);
@@ -101,11 +104,13 @@ void surround_chain_end(void *opaque) {
     board.audio_ring->push_frames(frames.data(), 32);
 }
 }
+
 void core::attach_surround_tap() {
     surround = {};
     if (audio_ring && audio_ring->channels == 6) apu.gp.observer = {this, surround_node, surround_chain_end};
     else apu.gp.observer = {};
 }
+
 bool core::service_apu_dma(APU::DSP::core &dsp, u64 now) {
     if (!(apu_pci.command & 4)) return true;
     transfer context{*this, dsp, now};

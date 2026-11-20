@@ -18,6 +18,7 @@ constexpr u8 reset_duration = 10;
 constexpr u32 no_error = 0, stall = 4, device_not_responding = 5, data_underrun = 9;
 constexpr u32 frame_budget = 64;
 }
+
 void core::reset() {
     const auto kept = ports;
     const u8 count = port_count;
@@ -35,6 +36,7 @@ void core::reset() {
         interrupt_status |= root_hub_status_change;
     }
 }
+
 bool core::read(u32 offset, u8 width, u32 &value, u64 now) const {
     if (width != 4 || (offset & 3)) return false;
     if (offset >= 0x54 && offset < 0x64) {
@@ -77,6 +79,7 @@ bool core::read(u32 offset, u8 width, u32 &value, u64 now) const {
             return false;
     }
 }
+
 bool core::write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
     if (offset >= 0x54 && offset < 0x64) {
@@ -123,6 +126,7 @@ bool core::write(u32 offset, u8 width, u32 value) {
             return false;
     }
 }
+
 // Writes to a port: ones clear change bits and request enable, suspend, resume or reset. Asked to
 // enable, suspend or reset a port with nothing connected, the root hub reports the missing
 // connection instead.
@@ -140,6 +144,7 @@ void core::port_write(port &p, u32 value) {
     }
     if ((p.status & change_bits) & ~before) interrupt_status |= root_hub_status_change;
 }
+
 void core::attach(u8 index, device *device) {
     auto &p = ports[index];
     const bool was_enabled = p.status & port_enable;
@@ -150,6 +155,7 @@ void core::attach(u8 index, device *device) {
     p.status |= connect_change;
     interrupt_status |= root_hub_status_change;
 }
+
 device *core::find(u8 address) const {
     for (u8 n = 0; n < port_count; ++n) {
         const auto &p = ports[n];
@@ -158,12 +164,14 @@ device *core::find(u8 address) const {
     }
     return nullptr;
 }
+
 // A bus-master access host memory refuses: the controller reports an unrecoverable error and
 // stops (USBSUSPEND) until software resets it.
 void core::fault() {
     interrupt_status |= unrecoverable_error;
     control = (control & ~0xc0u) | 0xc0u;
 }
+
 void core::write_done_queue(const memory &m) {
     // Bit 0 tells the host that other interrupt causes are pending as well.
     const u32 others = interrupt_status & interrupt_enable & ~writeback_done_head & 0x7fffffffu;
@@ -172,6 +180,7 @@ void core::write_done_queue(const memory &m) {
     done_head = 0; done_delay = 7;
     interrupt_status |= writeback_done_head;
 }
+
 void core::run_frame(const memory &m) {
     if (!operational()) return;
     // The done queue's interrupt delay counts frame boundaries; at 0 the queue goes to the HCCA
@@ -204,6 +213,7 @@ void core::run_frame(const memory &m) {
     }
     service_lists(m);
 }
+
 void core::service_lists(const memory &m) {
     if (!operational()) return;
     if ((control & control_list_enable) && (command & control_list_filled)) {
@@ -216,6 +226,7 @@ void core::service_lists(const memory &m) {
         if (process_list(m, bulk_head, list::bulk, frame_left)) command |= bulk_list_filled;
     }
 }
+
 // A periodic ED gets its one poll of the frame.
 bool core::process_list(const memory &m, u32 address, list kind, u32 &budget) {
     bool found = false;
@@ -238,6 +249,7 @@ bool core::process_list(const memory &m, u32 address, list kind, u32 &budget) {
     }
     return found;
 }
+
 core::outcome core::service_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
     const u32 td_address = ed[2] & ~15u;
     u32 td[4];

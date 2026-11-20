@@ -31,6 +31,7 @@ void early_thread() {
     early_stage.store(1);
     while (early_stage.load() != 2) std::this_thread::yield();
 }
+
 int payload(void *) {
     // A huge block freed by a thread other than its owner is reset.
     if (!data.early_huge || data.early_huge[0] != 0x3c || data.early_huge[early_huge_bytes - 1] != 0x3c) return 6;
@@ -67,6 +68,7 @@ int payload(void *) {
     return 0;
 }
 }
+
 int main(int argc, char **argv) {
     const size_t mb = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 4096;
     std::thread early(early_thread);

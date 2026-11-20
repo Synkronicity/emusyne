@@ -106,9 +106,11 @@ DWORD WINAPI sampler_main(LPVOID) {
     for (i32 t = 0; t < nth; t++) CloseHandle(th[t]);
     return 0;
 }
+
 void start_sampler() {
     g_sampler = CreateThread(nullptr, 0, sampler_main, nullptr, 0, nullptr);
 }
+
 void stop_sampler() { g_stop.store(true); if (g_sampler) { WaitForSingleObject(g_sampler, 2000); CloseHandle(g_sampler); g_sampler = nullptr; } }
 #else
 void on_sigprof(i32, siginfo_t *, void *) {
@@ -122,6 +124,7 @@ void on_sigprof(i32, siginfo_t *, void *) {
     g_flen[idx] = static_cast<uint8_t>(nf < MAXF ? nf : MAXF);
     g_samp_n.store(idx + 1, std::memory_order_release);
 }
+
 void start_sampler() {
     struct sigaction sa; std::memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_sigprof; sa.sa_flags = SA_SIGINFO | SA_RESTART; sigemptyset(&sa.sa_mask);
@@ -130,6 +133,7 @@ void start_sampler() {
     t.it_interval.tv_usec = 1000; t.it_value.tv_usec = 1000;
     setitimer(ITIMER_PROF, &t, nullptr);
 }
+
 void stop_sampler() { struct itimerval z; std::memset(&z, 0, sizeof z); setitimer(ITIMER_PROF, &z, nullptr); }
 #endif
 

@@ -19,6 +19,7 @@ bool fifo::read(u32 offset, u8 width, u32 &value) const {
     value = width == 4 ? word : width == 2 ? (word >> ((offset & 2) * 8)) & 0xffff : (word >> ((offset & 3) * 8)) & 0xff;
     return true;
 }
+
 bool fifo::write(u32 offset, u8 width, u32 value) {
     if (width != 4) return false;
     switch (offset) {

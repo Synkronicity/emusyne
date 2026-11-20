@@ -87,6 +87,7 @@ uint64_t backing_physical(uintptr_t address, size_t bytes) {
     return state.next_physical + (state.large_backing && bytes > large_mask
         ? ((address - state.next_physical) & large_mask) : 0);
 }
+
 struct resident_profile {
     bool configured{}, stacks{};
     FILE *file{}, *frames{}, *services{};
@@ -147,6 +148,7 @@ uint64_t profile_now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()) .count());
 }
+
 struct frame_measurement {
     bool active{}, completed{};
     int result{};
@@ -188,23 +190,28 @@ bool ok(HRESULT rc, const char *operation) {
     std::fprintf(stderr, "[whp] %s failed: HRESULT=%08lx\n", operation, static_cast<unsigned long>(rc));
     return false;
 }
+
 bool set_scalar(WHV_REGISTER_NAME name, uint64_t value) {
     WHV_REGISTER_VALUE v{}; v.Reg64 = value;
     return ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v), "set register");
 }
+
 bool set_segment(WHV_REGISTER_NAME name, uint64_t base, uint32_t limit, uint16_t selector, uint16_t attributes) {
     WHV_REGISTER_VALUE v{};
     v.Segment.Base = base; v.Segment.Limit = limit;
     v.Segment.Selector = selector; v.Segment.Attributes = attributes;
     return ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v), "set segment");
 }
+
 bool set_table(WHV_REGISTER_NAME name, uint64_t base, uint16_t limit) {
     WHV_REGISTER_VALUE v{}; v.Table.Base = base; v.Table.Limit = limit;
     return ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v), "set table");
 }
+
 bool range(uintptr_t address, size_t bytes) {
     return bytes && !((address | bytes) & 4095) && address < (1ull << 47) && bytes <= (1ull << 47) - address;
 }
+
 const span *find_span(uintptr_t address, size_t bytes) {
     if (!bytes) return nullptr;
     for (size_t i = 0; i != state.span_count; ++i) {
@@ -278,6 +285,7 @@ void monitor_wait(const volatile uint64_t *word, uint64_t seen, uint64_t ticks) 
     // ECX bit 1 enables the EBX timeout, counted at the TSC rate; EAX 0 asks for C1.
     _mm_mwaitx(2, 0, static_cast<unsigned>(std::min<uint64_t>(ticks, 0xffffffffu)));
 }
+
 void wait_for_change(const volatile uint64_t *word, uint64_t seen, uint64_t ticks) {
     if (dynamic.mwaitx) { monitor_wait(word, seen, ticks); return; }
     const uint64_t end = __rdtsc() + ticks;
@@ -289,6 +297,7 @@ void wait_for_change(const volatile uint64_t *word, uint64_t seen, uint64_t tick
         else _mm_pause();
     }
 }
+
 // Waitable timers wake 0.5-1.5 ms late.
 void host_wait_until(uint64_t counter) {
     static volatile uint64_t never_written{};
@@ -311,6 +320,7 @@ void host_wait_until(uint64_t counter) {
         wait_for_change(&never_written, 0, std::min(remaining, margin));
     }
 }
+
 DWORD WINAPI dynamic_timer_thread(void *) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     const uint64_t idle = std::max<uint64_t>(1, dynamic.hz / 1000);
@@ -327,6 +337,7 @@ DWORD WINAPI dynamic_timer_thread(void *) {
     }
     return 0;
 }
+
 int dynamic_wait_invoke(void *, void *request) noexcept {
     auto &r = *static_cast<wait_request *>(request);
     if (r.calibrate) { r.host = __rdtsc(); return 0; }
@@ -335,6 +346,7 @@ int dynamic_wait_invoke(void *, void *request) noexcept {
     host_wait_until(static_cast<wait_request *>(request)->counter);
     return 0;
 }
+
 bool calibrate_counter() {
     unsigned a, b, c, d;
     if (!__get_cpuid(0x80000007, &a, &b, &c, &d) || !(d & (1u << 8))) {
@@ -369,9 +381,11 @@ bool calibrate_counter() {
     return dynamic.hz != 0;
 }
 }
+
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us) {
     wait_for_change(word, seen, std::max<uint64_t>(1, dynamic.hz * us / 1'000'000));
 }
+
 extern "C" {
 uint64_t whp_checkpoint_va = 0;
 uint64_t whp_checkpoint_return = 0;
@@ -411,11 +425,13 @@ bool claim_low_va() {
     }
     return false;
 }
+
 bool resident() {
     uint16_t cs;
     asm volatile("mov %%cs, %0" : "=r"(cs));
     return (cs & 3) == 0;
 }
+
 namespace {
 // The stopped VP's TSC register need not match what its RDTSC returns.
 void calibrate_guest_counter() {
@@ -440,6 +456,7 @@ void calibrate_guest_counter() {
     dynamic.guest_calibrated = true;
 }
 }
+
 uint64_t timer_registers::get(unsigned n) const {
     if (context) return n < 16 ? context->gpr[n] : 0;
     WHV_REGISTER_NAME name = static_cast<WHV_REGISTER_NAME>(WHvX64RegisterRax + n);
@@ -448,6 +465,7 @@ uint64_t timer_registers::get(unsigned n) const {
                        "read stopped VP register")) return 0;
     return value.Reg64;
 }
+
 void timer_registers::set(unsigned n, uint64_t value) const {
     if (context) {
         if (n < 16) context->gpr[n] = value;
@@ -459,6 +477,7 @@ void timer_registers::set(unsigned n, uint64_t value) const {
     if (n < 16) ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v),
                    "write stopped VP register");
 }
+
 bool timer_registers::protect_checkpoint() const {
     if (!checkpoint.page || !checkpoint.handler) return false;
     if (checkpoint.armed) return true;
@@ -484,6 +503,7 @@ bool timer_registers::protect_checkpoint() const {
     ++checkpoint.arms;
     return true;
 }
+
 bool set_timer_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.vp) return false;
     dynamic.handler = handler;
@@ -500,6 +520,7 @@ bool set_timer_handler(timer_handler handler, void *opaque) {
     }
     return true;
 }
+
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
     if (reinterpret_cast<uintptr_t>(page) & 4095) return false;
     checkpoint.page = reinterpret_cast<uintptr_t>(page);
@@ -509,23 +530,27 @@ bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
     whp_checkpoint_va = checkpoint.page;
     return true;
 }
+
 void unprotect_checkpoint() {
     if (!checkpoint.armed) return;
     const tables_guard busy;
     checkpoint.armed = false;
     if (!state.tables.protect(checkpoint.page, 4096, true, true, resident())) std::abort();
 }
+
 uint64_t guest_counter() {
     if (!resident()) return host_to_guest(__rdtsc());
     if (!dynamic.guest_calibrated) calibrate_guest_counter();
     return __rdtsc();
 }
+
 uint64_t guest_counter_frequency() { return dynamic.hz; }
 const volatile uint64_t *service_timer_target() { return &dynamic.target; }
 void schedule_service_timer(uint64_t compare) {
     if (!dynamic.guest_calibrated) calibrate_guest_counter();
     dynamic.target = compare;
 }
+
 void unschedule_service_timer() { dynamic.target = 0; }
 void wait_until(uint64_t counter) {
     if (!resident()) { host_wait_until(counter); return; }
@@ -533,6 +558,7 @@ void wait_until(uint64_t counter) {
     wait_request request{counter, 0, 0};
     whp_host_call(dynamic_service, &request);
 }
+
 namespace {
 void apic_configure() {
     apic.regs[0xF0 / 4] = 0x100 | apic_spurious_vector; // SVR: software-enabled
@@ -540,6 +566,7 @@ void apic_configure() {
     apic.regs[0x320 / 4] = apic_timer_vector; // LVT timer: one-shot, unmasked
     apic.configured = true;
 }
+
 bool resident_timer_interrupt(fault_context &context) {
     apic.regs[0xB0 / 4] = 0; // EOI
     ++apic.stats.interrupts;
@@ -552,6 +579,7 @@ bool resident_timer_interrupt(fault_context &context) {
     if (next) resident_schedule_service_timer(next);
     return true;
 }
+
 bool resident_wake_interrupt(fault_context &context) {
     apic.regs[0xB0 / 4] = 0; // EOI
     ++apic.stats.wakes;
@@ -565,6 +593,7 @@ bool resident_wake_interrupt(fault_context &context) {
     return true;
 }
 }
+
 bool set_resident_wake_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.vp) return false;
     if (handler && !apic.regs) return false;
@@ -572,6 +601,7 @@ bool set_resident_wake_handler(timer_handler handler, void *opaque) {
     apic.wake_opaque = opaque;
     return true;
 }
+
 std::atomic<bool> wakes_open{};
 std::atomic<unsigned> wakes_under_way{};
 void request_resident_wake() {
@@ -588,6 +618,7 @@ void request_resident_wake() {
     __atomic_add_fetch(&apic.stats.wakes_requested, 1, __ATOMIC_RELAXED);
     WHvRequestInterrupt(state.partition, &wake, sizeof wake);
 }
+
 bool set_resident_timer_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.vp) return false;
     if (handler && !apic.regs) {
@@ -609,6 +640,7 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
                      apic.apic_hz / 1e6, apic_timer_vector);
     return true;
 }
+
 void resident_schedule_service_timer(uint64_t compare) {
     if (!resident() || !apic.regs) return;
     if (!dynamic.guest_calibrated) calibrate_guest_counter();
@@ -623,11 +655,13 @@ void resident_schedule_service_timer(uint64_t compare) {
     apic.regs[0x380 / 4] = static_cast<uint32_t>(ticks); // initial count: (re)starts the one-shot
     ++apic.stats.arms;
 }
+
 void resident_unschedule_service_timer() {
     if (!resident() || !apic.regs || !apic.armed) return;
     apic.regs[0x380 / 4] = 0;
     apic.armed = 0;
 }
+
 // STI's one-instruction shadow makes the HLT the place an already pending interrupt is taken.
 void resident_wait_until(uint64_t counter) {
     if (!resident()) { host_wait_until(counter); return; }
@@ -641,6 +675,7 @@ void resident_wait_until(uint64_t counter) {
     }
     asm volatile("sti" ::: "memory");
 }
+
 // Read with interrupts off: one arriving after the read is taken at the HLT, in STI's shadow.
 void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     if (!resident()) { host_wait_until(counter); return; }
@@ -653,6 +688,7 @@ void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     }
     asm volatile("sti" ::: "memory");
 }
+
 // On Intel a guest spinning on PAUSE becomes pause-loop exits.
 bool resident_nap(uint64_t ticks) {
     if (!resident() || !apic.regs || !apic.configured) return false;
@@ -680,16 +716,19 @@ bool resident_nap(uint64_t ticks) {
     asm volatile("sti" ::: "memory");
     return true;
 }
+
 resident_timer_stats get_resident_timer_stats() {
     auto stats = apic.stats;
     stats.checkpoint_arms = checkpoint.arms;
     stats.checkpoint_hits = checkpoint.hits;
     return stats;
 }
+
 bool available() {
     BOOL present{};
     return SUCCEEDED(WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &present, sizeof(present), nullptr)) && present;
 }
+
 bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
     if (!state.partition || state.running || !range(address, bytes) || state.span_count == state.spans.size()) return false;
@@ -713,6 +752,7 @@ bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
     state.next_physical = physical + bytes;
     return true;
 }
+
 namespace {
 constexpr unsigned fill_service = 19;
 struct fill_request { uint64_t address; };
@@ -741,10 +781,12 @@ int host_fill(void *, void *request) noexcept {
     return 0;
 }
 }
+
 bool fill_memory(uint64_t address) {
     fill_request request{address};
     return resident() && whp_host_call(fill_service, &request) == 0;
 }
+
 namespace {
 constexpr size_t commit_chunk = 2ull << 20;
 constexpr unsigned commit_service = 20;
@@ -767,6 +809,7 @@ lazy_region *lazy_region_of(uintptr_t address, size_t bytes) {
     }
     return nullptr;
 }
+
 uint32_t commit_chunks(lazy_region &r, uintptr_t address, size_t bytes) noexcept {
     const size_t last = (address + bytes - 1 - r.base) / commit_chunk;
     for (size_t c = (address - r.base) / commit_chunk; c <= last;) {
@@ -786,6 +829,7 @@ uint32_t commit_chunks(lazy_region &r, uintptr_t address, size_t bytes) noexcept
     }
     return 0;
 }
+
 int host_commit(void *, void *request) noexcept {
     auto &q = *static_cast<commit_request *>(request);
     auto *r = lazy_region_of(q.address, q.bytes);
@@ -793,6 +837,7 @@ int host_commit(void *, void *request) noexcept {
     return 0;
 }
 }
+
 bool add_lazy_region(void *address, size_t bytes, bool executable) {
     const size_t n = lazy_count.load(std::memory_order_relaxed);
     if (!bytes || n == lazy_regions.size() || bytes > lazy_regions[0].committed.size() * 64 * commit_chunk)
@@ -804,6 +849,7 @@ bool add_lazy_region(void *address, size_t bytes, bool executable) {
     lazy_count.store(n + 1, std::memory_order_release);
     return true;
 }
+
 uint32_t commit_memory(void *address, size_t bytes) {
     const auto a = reinterpret_cast<uintptr_t>(address);
     auto *r = bytes ? lazy_region_of(a, bytes) : nullptr;
@@ -816,6 +862,7 @@ uint32_t commit_memory(void *address, size_t bytes) {
     commit_request request{a, bytes, ERROR_NOT_ENOUGH_MEMORY};
     return whp_host_call(commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
 }
+
 extern "C" uint32_t whp_commit_memory(void *address, size_t bytes) { return commit_memory(address, bytes); }
 namespace {
 constexpr unsigned host_commit_service = 22;
@@ -824,6 +871,7 @@ uint32_t commit_host(uintptr_t address, size_t bytes) noexcept {
     const DWORD error = GetLastError();
     return error ? error : ERROR_NOT_ENOUGH_MEMORY;
 }
+
 int host_commit_mapped(void *, void *request) noexcept {
     auto &q = *static_cast<commit_request *>(request);
     q.error = commit_host(q.address, q.bytes);
@@ -837,6 +885,7 @@ int host_commit_mapped(void *, void *request) noexcept {
     }
     return 0;
 }
+
 bool mapped(uintptr_t address, size_t bytes) {
     for (uintptr_t at = address & ~uintptr_t{4095}; at < address + bytes;) {
         const auto *s = find_span(at, 1);
@@ -846,6 +895,7 @@ bool mapped(uintptr_t address, size_t bytes) {
     return true;
 }
 }
+
 uint32_t commit_host_memory(void *address, size_t bytes) {
     const auto a = reinterpret_cast<uintptr_t>(address);
     if (!bytes) return ERROR_INVALID_PARAMETER;
@@ -854,6 +904,7 @@ uint32_t commit_host_memory(void *address, size_t bytes) {
     commit_request request{a, bytes, ERROR_NOT_ENOUGH_MEMORY};
     return whp_host_call(host_commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
 }
+
 extern "C" uint32_t whp_commit_host_memory(void *address, size_t bytes) { return commit_host_memory(address, bytes); }
 bool add_module(const void *symbol) {
     if (state.running) return false;
@@ -884,6 +935,7 @@ bool add_module(const void *symbol) {
     }
     return true;
 }
+
 bool add_object(void *pointer, size_t bytes, bool writable) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
     if (!bytes || address >= (1ull << 47) || bytes > (1ull << 47) - address) return false;
@@ -896,6 +948,7 @@ bool add_object(void *pointer, size_t bytes, bool writable) {
     }
     return true;
 }
+
 bool attach_current_thread() {
     if (!state.initialized || state.running) return false;
     const DWORD tid = GetCurrentThreadId();
@@ -929,6 +982,7 @@ bool attach_current_thread() {
     state.thread_attached = true;
     return true;
 }
+
 bool initialize() {
     if (state.initialized) return true;
     if (vm_generation) forget_vm();
@@ -1091,20 +1145,24 @@ bool initialize() {
         std::fprintf(stderr, "[whp] initialized unelevated x64 resident runtime; %zu stable spans\n", state.span_count);
     return true;
 }
+
 bool set_fault_handler(void *opaque, fault_handler handler) {
     if (state.running) return false;
     state.fault_opaque = opaque; state.fault = handler;
     return true;
 }
+
 bool set_host_service(unsigned id, host_service_handler handler) {
     if (state.running || id >= state.services.size() || !handler.invoke || !handler.request_bytes ||
         handler.request_bytes > (1u << 20) || state.services[id].invoke) return false;
     state.services[id] = handler;
     return true;
 }
+
 int call_host_service(unsigned id, void *request) {
     return resident() ? whp_host_call(id, request) : -1;
 }
+
 bool map_memory(uint64_t va, const void *backing, size_t bytes, bool writable) {
     const tables_guard busy;
     const auto address = reinterpret_cast<uintptr_t>(backing);
@@ -1114,14 +1172,17 @@ bool map_memory(uint64_t va, const void *backing, size_t bytes, bool writable) {
     state.mappings += bytes / 4096;
     return true;
 }
+
 bool protect_memory(uint64_t va, size_t bytes, bool readable, bool writable) {
     const tables_guard busy;
     return state.initialized && state.tables.protect(va, bytes, readable, writable, resident());
 }
+
 bool unmap_memory(uint64_t va, size_t bytes) {
     const tables_guard busy;
     return state.initialized && state.tables.unmap(va, bytes, resident());
 }
+
 namespace {
 // The host's shared pages: 0x7FFE0000, the user shared data, and 0x7FFE8000, the hypervisor's,
 // which ntdll reads at fixed addresses.
@@ -1145,11 +1206,13 @@ void forget_vm() {
     shared.pages = {};
     shared.page_count = shared.mapped = shared.module_count = 0;
 }
+
 bool host_code(uint64_t pc) {
     for (unsigned i = 0; i != shared.module_count; ++i)
         if (pc - shared.modules[i].first < shared.modules[i].second) return true;
     return false;
 }
+
 uint64_t shared_read_caller(uint64_t sp) {
     uint64_t base{}, limit{};
     asm volatile("mov %%gs:8, %0\n\tmov %%gs:16, %1" : "=r"(base), "=r"(limit));
@@ -1162,6 +1225,7 @@ uint64_t shared_read_caller(uint64_t sp) {
     }
     return 0;
 }
+
 void shared_read_record(uint64_t pc, uint64_t caller) {
     const size_t mask = shared.sites.size() - 1;
     size_t at = ((pc ^ (caller << 1)) * 0x9e3779b97f4a7c15ull) >> 56;
@@ -1172,6 +1236,7 @@ void shared_read_record(uint64_t pc, uint64_t caller) {
     }
     ++shared.lost;
 }
+
 bool shared_page_event(fault_context &context) {
     if (context.error == fault_context::debug_trap) {
         uint64_t dr6;
@@ -1206,6 +1271,7 @@ bool shared_page_event(fault_context &context) {
     }
     return false;
 }
+
 std::string shared_read_where(uint64_t address) {
     char text[512];
     if (!address) return "-";
@@ -1243,6 +1309,7 @@ std::string shared_read_where(uint64_t address) {
     else std::snprintf(text, sizeof text, "%s+%x", name, rva);
     return text;
 }
+
 void shared_reads_report() {
     if (!shared.reads) return;
     const uint64_t tsc_hz = guest_counter_frequency();
@@ -1257,6 +1324,7 @@ void shared_reads_report() {
         std::fprintf(stderr, "[whp]   %10llu  %s, caller %s\n", (unsigned long long)sites[i].count,
                      shared_read_where(sites[i].pc).c_str(), shared_read_where(sites[i].caller).c_str());
 }
+
 bool find_shared_pages() {
     shared.found = true;
     for (const uint64_t va : {uint64_t{0x7ffe0000}, uint64_t{0x7ffe8000}}) {
@@ -1285,6 +1353,7 @@ bool find_shared_pages() {
     return shared.page_count != 0;
 }
 }
+
 bool set_shared_pages_out(bool out) {
     if (!state.initialized || state.running) return false;
     if (out == shared.out) return true;
@@ -1294,6 +1363,7 @@ bool set_shared_pages_out(bool out) {
     shared.out = out;
     return true;
 }
+
 extern "C" bool whp_resident_page_fault(fault_context *context) {
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
@@ -1320,6 +1390,7 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
     state.in_fault = false;
     return state.last_fault_handled;
 }
+
 uint64_t entry_count() { return entries_ever; }
 void note_progress() { progress_marks = progress_marks + 1; }
 int enter(int (*fn)(void *), void *arg) {
@@ -1547,6 +1618,7 @@ int enter(int (*fn)(void *), void *arg) {
         return -1;
     }
 }
+
 memory_stats get_memory_stats() { return {state.faults, state.mappings, state.tables.used_bytes(), state.service_flushes}; }
 uint64_t generation() { return vm_generation; }
 bool initialized() { return state.initialized; }
@@ -1559,6 +1631,7 @@ bool add_runtime_modules() {
     }
     return add_memory(reinterpret_cast<void *>(0x7ffe0000), 4096, false);
 }
+
 bool shutdown() {
     if (state.running) return false;
     wakes_open = false;

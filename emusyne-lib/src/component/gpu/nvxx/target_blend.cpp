@@ -16,6 +16,7 @@ interval operator*(interval a, interval b) {
     const f32 p[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
     return {*std::min_element(p, p + 4), *std::max_element(p, p + 4)};
 }
+
 interval hull(interval a, interval b) { return {std::min(a.lo, b.lo), std::max(a.hi, b.hi)}; }
 bool within(interval a, f32 lo, f32 hi) { return a.lo >= lo && a.hi <= hi; }
 
@@ -35,12 +36,14 @@ form operator*(const form &x, const form &y) {
     if (x.bad || y.bad || (x.depends() && y.depends())) return failed();
     return x.depends() ? scaled(x, y.k) : scaled(y, x.k);
 }
+
 form affine(const form &x, f32 scale, f32 offset) { return scaled(x, {scale, scale}) + constant(offset, offset); }
 form clamped(const form &x, f32 lo, f32 hi) {
     if (x.bad) return x;
     if (!x.depends()) return constant(std::clamp(x.k.lo, lo, hi), std::clamp(x.k.hi, lo, hi));
     return within(x.range(), lo, hi) ? x : failed();
 }
+
 form either(const form &x, const form &y) { return {hull(x.k, y.k), hull(x.a, y.a), hull(x.m, y.m), x.bad || y.bad}; }
 
 constexpr f32 infinity = std::numeric_limits<f32>::infinity();

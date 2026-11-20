@@ -21,6 +21,7 @@ int payload(void *) {
     }
     return 0;
 }
+
 bool add_export(const wchar_t *module_name, const char *name) {
     HMODULE module = GetModuleHandleW(module_name);
     if (!module) return false;
@@ -28,12 +29,14 @@ bool add_export(const wchar_t *module_name, const char *name) {
     return function && whp::add_module(reinterpret_cast<void *>(function));
 }
 }
+
 LONG WINAPI crash(EXCEPTION_POINTERS *p) {
     std::fprintf(stderr, "heap shutdown exception: code=%lx pc=%llx address=%llx\n",
         p->ExceptionRecord->ExceptionCode, p->ContextRecord->Rip,
         p->ExceptionRecord->NumberParameters > 1 ? p->ExceptionRecord->ExceptionInformation[1] : 0);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+
 int main() {
     SetUnhandledExceptionFilter(crash);
     constexpr size_t bytes = (256ull + 32) << 20;

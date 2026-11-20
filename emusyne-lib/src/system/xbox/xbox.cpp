@@ -30,14 +30,17 @@ void boot_capture::append(boot_event event) {
     if (size == capacity) { events[dropped++ % capacity] = event; return; }
     events[size++] = event;
 }
+
 void boot_capture::transmit(u8 byte) {
     if (serial_size == serial.size()) ++serial_dropped;
     else serial[serial_size++] = byte;
 }
+
 void core::record(event_kind kind, u32 address, u32 value, u8 width) {
     capture.append({.cycle = cpu.diagnostic_instruction_ticks(), .eip = kind == event_kind::reset ? cpu.regs.EIP : cpu.diagnostic_instruction_eip(),
         .address = address, .value = value, .cs = cpu.regs.CS, .width = width, .kind = kind});
 }
+
 void core::checkpoint(u32 id) {
     capture.append({.cycle = cpu.cpu_clock(), .eip = cpu.regs.EIP,
         .address = id, .cs = cpu.regs.CS, .kind = event_kind::checkpoint});
@@ -249,6 +252,7 @@ core::~core() {
     cpu.host_dispatch_reset = nullptr;
 #endif
 }
+
 static X86::host_mmu::memory_layout alias_layout(core &b) {
     X86::host_mmu::memory_layout layout{static_cast<u32>(b.ram_size)};
     layout.settle_context = &b;
@@ -364,6 +368,7 @@ bool core::load_firmware(std::span<const u8> bios, std::span<const u8> boot) {
     reset();
     return true;
 }
+
 void core::load_BIOS(multi_file_set &files) {
     apu.ep.encoder_rom.reset();
     apu.ep.y_rom_image.reset();
@@ -391,6 +396,7 @@ void core::load_BIOS(multi_file_set &files) {
     apu.ep.load_computed_y_rom();
     load_firmware(bios, boot);
 }
+
 void core::bind_machine_nvram() {
     u8 *record = nvram_record;
     if (!record) return;
@@ -409,6 +415,7 @@ void core::bind_machine_nvram() {
     }
     rtc.ram = slot + nvram_cmos; rtc.ram_size = sizeof rtc.ram_internal;
 }
+
 void core::release_machine_nvram() {
     publish_eeprom();
     if (rtc.ram != rtc.ram_internal) {
@@ -417,12 +424,14 @@ void core::release_machine_nvram() {
     }
     nvram_record = nullptr;
 }
+
 void core::publish_eeprom() {
     if (!eeprom.dirty) return;
     if (nvram_record && machine_nvram::stored(nvram_record) >= nvram_cmos)
         std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, eeprom.bytes.data(), eeprom.bytes.size());
     eeprom.dirty = false;
 }
+
 namespace {
 i64 days_from_civil(i64 year, u32 month, u32 day) {
     year -= month <= 2;
@@ -430,6 +439,7 @@ i64 days_from_civil(i64 year, u32 month, u32 day) {
     const i64 m = month, yoe = year - era * 400, doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + day - 1;
     return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
 }
+
 rtc_datetime civil_from_seconds(i64 seconds) {
     const i64 days = (seconds >= 0 ? seconds : seconds - 86399) / 86400, of_day = seconds - days * 86400;
     const i64 z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
@@ -442,10 +452,12 @@ rtc_datetime civil_from_seconds(i64 seconds) {
     out.weekday = static_cast<u8>(((days % 7) + 11) % 7); // 1970-01-01 was a Thursday (4)
     return out;
 }
+
 i64 seconds_from_civil(const rtc_datetime &t) {
     return days_from_civil(t.year, t.month, t.day) * 86400 + t.hour * 3600 + t.minute * 60 + t.second;
 }
 }
+
 i64 core::rtc_utc() const {
     // The kernel keeps 2000-2099 in the two-digit year.
     rtc_datetime t{};
@@ -454,6 +466,7 @@ i64 core::rtc_utc() const {
     if (t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 || t.hour > 23 || t.minute > 59 || t.second > 59) return -1;
     return seconds_from_civil(t);
 }
+
 void core::set_rtc_utc(i64 seconds) {
     const rtc_datetime t = civil_from_seconds(seconds);
     if (t.year < 2000 || t.year > 2099) return;
@@ -463,6 +476,7 @@ void core::set_rtc_utc(i64 seconds) {
     // The century in 7Fh, where the kernel reads it with the year and writes it when it sets the clock.
     rtc.ram[0x7f] = rtc.encode(t.year / 100);
 }
+
 void core::sync_rtc_pio() {
     JSM_RTC &pio = pios.rtc.rtc;
     if (pio.reseed) {
@@ -473,10 +487,12 @@ void core::sync_rtc_pio() {
     const i64 utc = rtc_utc();
     if (utc >= 0) pio.game = civil_from_seconds(utc + pio.utc_offset);
 }
+
 bool core::get_current_rtc_epoch(i64 &epoch_out) {
     epoch_out = rtc_utc();
     return epoch_out >= 0;
 }
+
 bool core::set_current_rtc_epoch(i64 epoch) {
     if (epoch < 0) return false;
     set_rtc_utc(epoch);
@@ -485,6 +501,7 @@ bool core::set_current_rtc_epoch(i64 epoch) {
     sync_rtc_pio();
     return rtc_utc() == epoch;
 }
+
 void core::reset() {
     dsps_off = dsp_off_request.load(std::memory_order_relaxed);
     dsp_held = {};
@@ -580,6 +597,7 @@ void core::reset() {
     record(event_kind::reset, 0xfffffff0);
 #endif
 }
+
 void core::run_cycles(u64 count) {
     if (!firmware_ready || stopped.valid) return;
 #if defined(PC_CI_NATIVE_HOST_DISPATCH)
@@ -717,6 +735,7 @@ void core::option_changed(const char *key, i32 value) {
         apply_console_options();
     }
 }
+
 void core::apply_console_options() {
     // The kernel's clock-valid pattern, 55h AAh over CMOS 10h-6Fh and 80h-FFh as the kernel writes it
     // when the dashboard sets the clock; without it the dashboard asks for the time. The century
@@ -738,6 +757,7 @@ void core::apply_console_options() {
     eeprom.dirty = true;
     publish_eeprom();
 }
+
 void core::apply_timing_request() {
     const i32 request = timing_request.exchange(-1, std::memory_order_acq_rel);
     if (request < 0) return;
@@ -755,6 +775,7 @@ void core::apply_timing_request() {
     if (!dynamic.enabled) enter_dynamic_timing(paced);
     else if (paced != dynamic.paced) set_dynamic_pacing(paced);
 }
+
 void core::set_dynamic_pacing(bool paced) {
     DYNAMIC::restart_pacer(dynamic, paced);
     cpu.set_dynamic_timing(true, paced);
@@ -770,6 +791,7 @@ void core::set_dynamic_pacing(bool paced) {
     std::fprintf(stderr, "[xbox-clock] timing now HLE/%s (frame %llu)\n", paced ? "paced" : "uncapped",
                  static_cast<unsigned long long>(frames));
 }
+
 bool core::enter_dynamic_timing(bool paced) {
     if (!dynamic_host_ready) {
         std::fprintf(stderr, "[xbox-clock] HLE timing needs a resident host (EL1, WHP) with its service "
@@ -796,6 +818,7 @@ bool core::enter_dynamic_timing(bool paced) {
                      static_cast<unsigned long long>(frames));
     return true;
 }
+
 void core::leave_dynamic_timing() {
     if (apu_thread.worker.joinable()) {
         finish_apu_thread_work();
@@ -818,10 +841,12 @@ void core::leave_dynamic_timing() {
     std::fprintf(stderr, "[xbox-clock] HLE timing gives way to LLE (frame %llu)\n",
                  static_cast<unsigned long long>(frames));
 }
+
 void core::apply_fence_policy() {
     honest_fences = forced_fences == 1 || (forced_fences == 0 && dynamic.enabled && !dynamic.paced);
     if (gpu.host.renderer.drawn) gpu.host.renderer.finished = honest_fences ? gpu.host.renderer.drawn : nullptr;
 }
+
 void core::update_display_aspect() {
     auto &display = pios.display.display;
     // The HD modes (720p, 1080i: 1280 columns and more) are 16:9 whatever the setting; at 480 lines
@@ -834,6 +859,7 @@ void core::update_display_aspect() {
     std::fprintf(stderr, "[xbox] picture now %s (frame %llu)\n", widescreen ? "16:9" : "4:3",
                  static_cast<unsigned long long>(frames));
 }
+
 void core::apply_x87_precision_request() {
     const i32 request = x87_precision_request.exchange(-1, std::memory_order_acq_rel);
     if (request < 0 || cpu.fpu.native_precision == request) return;
@@ -842,6 +868,7 @@ void core::apply_x87_precision_request() {
                  request == X87::core::NATIVE_MIXED ? "at the control word's precision" : "forced FP32",
                  static_cast<unsigned long long>(frames));
 }
+
 void core::apply_cpu_cycles_request() {
     const i32 request = cpu_cycles_request.exchange(-1, std::memory_order_acq_rel);
     if (request < 0 || dynamic.count_cycles == (request != 0)) return;
@@ -852,12 +879,14 @@ void core::apply_cpu_cycles_request() {
                      dynamic.count_cycles ? "counted" : "not counted, its time instead",
                      static_cast<unsigned long long>(frames));
 }
+
 void core::apply_sse_exact_request() {
     const i32 request = sse_exact_request.exchange(-1, std::memory_order_acq_rel);
     if (request < 0 || !cpu.set_sse_exact_flags(request != 0)) return;
     std::fprintf(stderr, "[xbox] SSE status flags now %s (frame %llu)\n", request ? "exact" : "fast",
                  static_cast<unsigned long long>(frames));
 }
+
 void core::apply_power_request() {
     u8 request = smc.power_request;
     if (!request && !reset_control_request) [[likely]] return;
@@ -874,6 +903,7 @@ void core::apply_power_request() {
     reset();
     if (request == SMC::core::power_reset) smc.scratch = scratch;
 }
+
 u32 core::finish_frame() {
     jsm::stall::entered_frame();
     // TEMP: a frame's end, and whoever gets the frame after it (a screenshot, the frontend), read and write the GPU's state.
@@ -950,6 +980,7 @@ void core::latch_input() {
     }
     if (input_latched) input_latched(latched);
 }
+
 void core::get_framevars(framevars &out) {
     out = {};
     out.master_frame = frames;
@@ -965,6 +996,7 @@ void core::get_framevars(framevars &out) {
     out.cpu_cycle = cpu.timestamp_cycles(cpu.cpu_clock());
     out.cpu_idle_cycle = (cpu.idle_ticks + cpu.wait_idle_ticks) / cpu.timestamp_tick_divisor;
 }
+
 void core::describe_io() {
     if (io_described) return;
     io_described = true;
@@ -1004,4 +1036,5 @@ void core::describe_io() {
     }
 }
 }
+
 jsm_system *xbox_new(const system_config &config) { return new XBOX::core(config); }

@@ -20,6 +20,7 @@ void *tracked_map(size_t bytes, void *) {
     auto *a = whp::code_memory::allocator();
     return a->mem_map(bytes, a->user_data);
 }
+
 int execute_mir(void *code) { return reinterpret_cast<int (*)()>(code)(); }
 bool check_mir_contexts() {
     // Idle CPU variants/workers must not each reserve 256 MB from a shared pool.
@@ -47,12 +48,14 @@ bool check_mir_contexts() {
                 contexts.size(), largest_request, pass ? "PASS" : "FAIL");
     return pass;
 }
+
 unsigned prefix_protect_calls;
 int tracked_prefix_protect(void *address, size_t bytes, MIR_mem_protect_t protection, void *) {
     ++prefix_protect_calls;
     auto *a=whp::code_memory::allocator();
     return a->mem_protect(address,bytes,protection,a->user_data);
 }
+
 bool check_mir_prefix_data() {
     auto allocator=*whp::code_memory::allocator();
     allocator.mem_protect=tracked_prefix_protect;
@@ -77,6 +80,7 @@ bool check_mir_prefix_data() {
     MIR_finish(ctx);
     return pass && whp::code_memory::allocated_bytes()==0;
 }
+
 struct owner { uint64_t identity; unsigned char *entry; unsigned seed; };
 using body_fn = unsigned (*)();
 [[clang::preserve_none]] __attribute__((noinline))
@@ -84,6 +88,7 @@ int fallback(void *opaque, void *entry) {
     const auto &o = *static_cast<owner *>(opaque);
     return o.entry == entry && o.identity == 0x123456789abcdef0ull ? 77 : -1;
 }
+
 using ci_fn = decltype(&fallback);
 struct prefix { owner *source; ci_fn ci; };
 static_assert(sizeof(prefix) == 16);
@@ -96,6 +101,7 @@ int execute(void *opaque) {
     if (p.ci(&o, o.entry) != 77) return -2;
     return static_cast<int>(reinterpret_cast<body_fn>(o.entry)());
 }
+
 void publish(unsigned char *code, unsigned seed, owner *o) {
     const prefix p{o, &fallback};
     std::memcpy(code, &p, sizeof(p));
@@ -111,6 +117,7 @@ void publish(unsigned char *code, unsigned seed, owner *o) {
     MemoryBarrier();
 }
 }
+
 int resident_allocate_execute(void *opaque) {
     auto *o = static_cast<owner *>(opaque);
     auto *a = whp::code_memory::allocator();
@@ -134,6 +141,7 @@ int resident_allocate_execute(void *opaque) {
     if (a->mem_unmap(code, 4096, a->user_data)) return -5;
     return result;
 }
+
 int main() {
     auto *o = static_cast<owner *>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!o) return 1;

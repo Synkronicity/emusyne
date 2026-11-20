@@ -40,6 +40,7 @@ std::vector<u8> read_file(const char *path, size_t maximum = 1024 * 1024) {
     if (!file.read(reinterpret_cast<char *>(bytes.data()), bytes.size())) return {};
     return bytes;
 }
+
 struct context {
     XBOX::core *board{};
     u64 budget{100000};
@@ -68,6 +69,7 @@ void dump_vk_frame(NVxx_renderer &renderer, const std::string &dir, u64 frame) {
     std::fclose(f);
     std::printf("Vulkan frame %llu -> %s (nonzero=%u)\n", static_cast<unsigned long long>(frame), path, nonzero);
 }
+
 void describe_vk_commands(const XBOX::core &b) {
     struct totals { u32 clears{}, draws{}; u64 vertices{}; u32 flags{}, color{}; };
     std::map<u32, totals> surfaces;
@@ -97,6 +99,7 @@ void describe_vk_commands(const XBOX::core &b) {
         std::printf("VK surface %08x clears=%u draws=%u vertices=%llu last-clear=%02x/%08x\n",
                     address, t.clears, t.draws, static_cast<unsigned long long>(t.vertices), t.flags, t.color);
 }
+
 void dump_vk_surface(NVxx_renderer &renderer, const std::string &dir, u32 address) {
     std::vector<u32> pixels; u32 width{}, height{};
     if (!renderer.read_surface_rgba(address, pixels, width, height)) return;
@@ -142,6 +145,7 @@ i32 payload(void *ptr) {
         c.board->run_cycles(c.budget);
     return 0;
 }
+
 void dump(const XBOX::core &b) {
     const auto &r = b.cpu.regs;
     std::printf("Xbox CS:EIP=%04x:%08x CR0=%08x CR3=%08x CR4=%08x ticks=%llu halted=%u shutdown=%u\n",
@@ -626,6 +630,7 @@ if (b.encoder.registers != decltype(b.encoder.registers){}) {
     }
 #endif
 }
+
 std::array<u8, 512> test_rom() {
     std::array<u8, 512> rom{};
     std::vector<u8> p{0xfa}; // CLI
@@ -650,6 +655,7 @@ std::array<u8, 512> test_rom() {
     rom[0x1f0] = 0xe9; rom[0x1f1] = 0x0d; rom[0x1f2] = 0xff; // reset -> FFFF:FF00
     return rom;
 }
+
 bool pci_test(XBOX::core &b) {
     auto select = [&](u32 address) { b.write_io(0xcf8, address, 4); };
     select(0x80000800);
@@ -1364,6 +1370,7 @@ i32 northbridge_test() {
     std::printf("Xbox PCI topology/window checks=%u PASS\n", checks);
     return 0;
 }
+
 i32 nic_test() {
     using mac = XBOX::NVNET::mac;
     auto board = std::make_unique<XBOX::core>(system_config{}); auto &b = *board;
@@ -1436,6 +1443,7 @@ i32 nic_test() {
     std::printf("Xbox NIC checks=%u PASS\n", checks);
     return 0;
 }
+
 i32 smbus_test() {
     auto board = std::make_unique<XBOX::core>(system_config{}); auto &b = *board;
     u32 checks = 0;
@@ -1829,6 +1837,7 @@ i32 smbus_test() {
     if (!check(b.master_cycles == 1)) return 1;
     std::printf("Xbox SMBus checks=%u PASS\n", checks); return 0;
 }
+
 i32 pm_test() {
     auto board = std::make_unique<XBOX::core>(system_config{});
     auto &b = *board;
@@ -1955,6 +1964,7 @@ i32 pm_test() {
     std::printf("Xbox PM/GPIO checks=%u PASS\n", checks);
     return 0;
 }
+
 struct imul_context { XBOX::core *board; bool native; u32 checks{}, failures{}; };
 i32 imul_payload(void *p) {
     auto &t = *static_cast<imul_context *>(p); auto &b = *t.board; auto &cpu = b.cpu;
@@ -2047,6 +2057,7 @@ i32 dsp_rom_probe(std::span<const u8> image) {
         static_cast<u32>(dsp.cpu.stopped), dsp.cpu.fault_word, dsp.cpu.frame_wait, injected_frame, dsp.dma.pending);
     return dsp.cpu.stopped == XBOX::APU::DSP::core::fault::none ? 0 : 1;
 }
+
 constexpr u64 tsc_test_loop_cycles = 3186;
 // The Xbox's TSC counts its CPU's cycles.
 struct tsc_context { XBOX::core *board; };
@@ -2059,6 +2070,7 @@ i32 tsc_payload(void *p) {
     }
     return 0;
 }
+
 i32 tsc_test(bool native) {
     system_config config{};
     config.pc_execution.native = native;
@@ -2155,6 +2167,7 @@ i32 device_write_payload(void *p) {
     t.second[0] = get(0x50000); t.second[1] = get(0x50004);
     return b.stopped.valid ? 1 : 0;
 }
+
 i32 device_write_test(bool native) {
     system_config config{};
     config.pc_execution.native = native;
@@ -2513,6 +2526,7 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
     const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
     return good && shutdown ? 0 : 1;
 }
+
 struct io_stop_context { XBOX::core *board; bool native; u32 checks{}; };
 i32 io_stop_payload(void *p) {
     auto &t = *static_cast<io_stop_context *>(p); auto &b = *t.board; auto &cpu = b.cpu;
@@ -2568,6 +2582,7 @@ i32 io_stop_test(bool native) {
     const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
     return status || !shutdown ? 1 : 0;
 }
+
 i32 self_test(bool chain, bool native) {
 #if !XBOX_BOOT_DIAG
     std::fprintf(stderr, "Xbox synthetic execution requires a diagnostic build.\n");
@@ -2647,6 +2662,7 @@ i32 self_test(bool chain, bool native) {
     return failures ? 1 : 0;
 }
 }
+
 int main(int argc, char **argv) {
     std::vector<u8> console_eeprom, disc_image, dolby_image;
     std::string hdd_path;

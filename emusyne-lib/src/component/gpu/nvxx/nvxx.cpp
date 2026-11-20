@@ -241,6 +241,7 @@ bool core::user_read(u32 offset, u8 width, u32 &value) {
         default: return false;
     }
 }
+
 bool core::user_write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
     const u32 channel = offset >> 16;
@@ -273,6 +274,7 @@ bool core::user_write(u32 offset, u8 width, u32 value) {
 u32 core::ramfc_entry(u32 channel) const {
     return pfifo.context_base() + channel * ((pfifo.ramfc & 0x10000) ? 64u : 32u);
 }
+
 void core::ramfc_save(u32 channel) {
     const auto &f = pfifo.cache;
     const u32 e = ramfc_entry(channel);
@@ -291,6 +293,7 @@ void core::ramfc_save(u32 channel) {
     instance_write_dword(e + 0x2c, f.semaphore);
     instance_write_dword(e + 0x30, f.subroutine);
 }
+
 void core::ramfc_load(u32 channel) {
     auto &f = pfifo.cache;
     const u32 e = ramfc_entry(channel);
@@ -313,6 +316,7 @@ void core::ramfc_load(u32 channel) {
     f.semaphore = instance_dword(e + 0x2c);
     f.subroutine = instance_dword(e + 0x30);
 }
+
 // CACHE1 caches the pushbuffer's DMA object, and the pusher refills the cache from DMA_INSTANCE
 // whenever it is invalid, whether or not the channel runs: the NV20 driver loads a channel (the
 // null channel 31 too), clears VALID and polls DMA_CTL for up to five seconds for it to return.
@@ -324,6 +328,7 @@ void core::load_dma_cache() {
               static_cast<u32>(object.target) << 16;
     f.dma_limit = object.limit;
 }
+
 // PFIFO reassigns CACHE1 only while CACHES allows it, to a channel in DMA mode, once software has
 // placed RAMFC, and only while CACHE1 is free to change channels. The outgoing channel's context
 // goes back to its entry. The switch also opens DMA_PUSH access for the incoming channel. Drivers
@@ -344,6 +349,7 @@ bool core::switch_channel(u32 channel) {
     f.dma_push |= 1;
     return true;
 }
+
 // Before NV40 CACHE1 has no backing store, so PFIFO gives it to another channel only once it is
 // empty. The NV20 RM's own channel waits at the NOP completing its NOTIFY: had the next PUT taken
 // CACHE1 there, the NOP would never run and the RM would reset the GPU as hung.
@@ -351,6 +357,7 @@ bool core::cache1_busy() const {
     const auto &f = pfifo.cache;
     return pfifo.held || (f.pull0 & 0x100) || (f.dma_state & 0xe0000000u);
 }
+
 bool core::switch_to_requested_channel() {
     pfifo.requested &= ~(1u << (pfifo.cache.push1 & 0x1f));
     while (pfifo.requested) {
@@ -360,6 +367,7 @@ bool core::switch_to_requested_channel() {
     }
     return false;
 }
+
 bool core::resume_unfinished_channel() {
     const u32 current = pfifo.cache.push1 & 0x1f;
     for (u32 channel = 0; channel < 32; ++channel)
@@ -384,6 +392,7 @@ bool core::pbus_read(u32 offset, u8 width, u32 &value) const {
     value = pbus.controls[n];
     return true;
 }
+
 bool core::pbus_write(u32 offset, u8 width, u32 value) {
     const i32 n = pbus_index(offset);
     if (width != 4 || n < 0) return false;
@@ -397,6 +406,7 @@ bool core::pstraps_read(u32 offset, u8 width, u32 &value) const {
     value = straps.overridden ? straps.value : board_straps;
     return true;
 }
+
 bool core::pstraps_write(u32 offset, u8 width, u32 value) {
     if (width != 4 || offset != regs::PSTRAPS_CONFIG) return false;
     straps.overridden = value & regs::strap_override;

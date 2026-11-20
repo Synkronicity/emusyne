@@ -35,6 +35,7 @@ bool valid_register(uint32_t code) {
     return (code & ~0x1f0000u) == 0xaa0003ffu && ((code >> 16) & 31) < 31;
 #endif
 }
+
 u32 register_index(uint32_t code) {
 #if defined(__x86_64__)
     return ((code >> 19) & 7) | ((code & 4) << 1);
@@ -42,6 +43,7 @@ u32 register_index(uint32_t code) {
     return (code >> 16) & 31;
 #endif
 }
+
 struct recovery_site {
     site base;
     uint32_t cycles_register{};
@@ -56,6 +58,7 @@ const uintptr_t *intent_table{};
 size_t intent_size{};
 #endif
 }
+
 void initialize() {
     static const auto storage = [] {
         std::vector<recovery_site> result;
@@ -200,6 +203,7 @@ void initialize() {
     }();
 #endif
 }
+
 bool lookup(uintptr_t pc, const uint64_t *gprs, identity &out) noexcept {
     if (!gprs) return false;
     size_t lo = 0, hi = table_size;

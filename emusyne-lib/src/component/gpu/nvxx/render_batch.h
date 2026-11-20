@@ -162,10 +162,12 @@ inline u32 samples_across(u32 format) {
     const u32 mode = (format >> 12) & 0xf;
     return mode == 1 || mode == 2 ? 2 : 1;
 }
+
 inline u32 samples_down(u32 format) { return ((format >> 12) & 0xf) == 2 ? 2 : 1; }
 inline u32 surface_width(const graphics::surface_t &state) {
     return (state.clip_w ? state.clip_x + state.clip_w : 640) * samples_across(state.format);
 }
+
 inline u32 surface_height(const graphics::surface_t &state) {
     return (state.clip_h ? state.clip_y + state.clip_h : 480) * samples_down(state.format);
 }

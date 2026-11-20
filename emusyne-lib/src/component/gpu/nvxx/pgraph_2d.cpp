@@ -88,6 +88,7 @@ enum class colour { native, r5g6b5, x1r5g5b5, a1r5g5b5, x8r8g8b8, a8r8g8b8 };
 colour solid_colour(u32 format) {
     return format == 1 ? colour::r5g6b5 : format == 2 ? colour::x1r5g5b5 : colour::x8r8g8b8;
 }
+
 // nv4_ifc_color_format.
 colour ifc_colour(u32 format) {
     switch (format) {
@@ -98,10 +99,12 @@ colour ifc_colour(u32 format) {
         default: return colour::x8r8g8b8;
     }
 }
+
 // nv4_ctx_color_format (PATTERN).
 colour context_colour(u32 format) {
     return format == 1 ? colour::r5g6b5 : format == 2 ? colour::a1r5g5b5 : colour::a8r8g8b8;
 }
+
 u32 colour_bytes(colour c) { return c == colour::x8r8g8b8 || c == colour::a8r8g8b8 ? 4 : 2; }
 
 u32 expand5(u32 v) { return v << 3 | v >> 2; }
@@ -127,6 +130,7 @@ u32 surface_bytes(u32 format) {
     if (format >= 2 && format <= 5) return 2;
     return format >= 6 && format <= 11 ? 4 : 0;
 }
+
 u32 from_argb(u32 format, u32 argb) {
     const u32 r = argb >> 16 & 0xff, g = argb >> 8 & 0xff, b = argb & 0xff;
     switch (format) {
@@ -155,11 +159,13 @@ const object_2d *find_object(core &gpu, u32 instance) {
     const auto it = gpu.g2d.objects.find(instance);
     return it == gpu.g2d.objects.end() ? nullptr : &it->second;
 }
+
 bool swizzled(const object_2d &surface) { return surface.cls == SWZSURF || surface.cls == SWZSURF_NV4; }
 const object_2d *surface_of(core &gpu, const object_2d &source) {
     const object_2d *surface = find_object(gpu, source.method[slots_of(source.cls).surface >> 2]);
     return surface && (surface->cls == SURF2D || surface->cls == SURF2D_NV4 || swizzled(*surface)) ? surface : nullptr;
 }
+
 u32 surface_format(const object_2d &surface) {
     return swizzled(surface) ? surface.method[SWZ_FORMAT >> 2] & 0xff : surface.method[SURF_FORMAT >> 2];
 }
@@ -471,9 +477,11 @@ u32 arrived(const object_2d &o, const upload &u) {
     if (o.taken >= static_cast<u64>(u.in_w) * u.in_h || o.taken / u.in_w >= u.out_h) return 0;
     return std::min(o.taken % u.in_w, std::min(u.in_w, u.out_w));
 }
+
 bool pixels_waiting(const object_2d &o) {
     return arrived(o, geometry(o, static_cast<stream>(o.upload_kind))) > o.row_done;
 }
+
 void draw_waiting(core &gpu, object_2d &o) {
     const stream kind = static_cast<stream>(o.upload_kind);
     const upload u = geometry(o, kind);

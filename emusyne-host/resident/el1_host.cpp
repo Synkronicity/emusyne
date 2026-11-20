@@ -25,6 +25,7 @@ void unschedule_service_timer() {}
 bool set_host_service(host_service id, host_service_handler h) {
     return whp::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
 }
+
 int call_host_service(host_service id, void *request) { return whp::call_host_service(static_cast<unsigned>(id), request); }
 unsigned stage1_va_bits() { return 47; }
 bool set_tso_memory_model(bool enabled) { return enabled; }
@@ -40,6 +41,7 @@ bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
 resident_memory_stats get_resident_memory_stats() {
     const auto s = whp::get_memory_stats(); return {s.faults, s.mappings, s.table_bytes};
 }
+
 void flush_linear_memory() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return whp::available(); }
@@ -54,6 +56,7 @@ int enter(int (*fn)(void *), void *arg) {
     }
     return whp::enter(fn, arg);
 }
+
 void note_progress() { whp::note_progress(); }
 } // namespace el1
 
@@ -83,6 +86,7 @@ void unschedule_service_timer() {}
 bool set_host_service(host_service id, host_service_handler h) {
     return kvm::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
 }
+
 int call_host_service(host_service id, void *request) { return kvm::call_host_service(static_cast<unsigned>(id), request); }
 unsigned stage1_va_bits() { return 47; }
 bool set_tso_memory_model(bool enabled) { return enabled; } // x86 is TSO
@@ -98,6 +102,7 @@ bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
 resident_memory_stats get_resident_memory_stats() {
     const auto s = kvm::get_memory_stats(); return {s.faults, s.mappings, s.table_bytes};
 }
+
 void flush_linear_memory() {}
 void invalidate_linear_memory(uint32_t) {}
 bool available() { return kvm::available(); }

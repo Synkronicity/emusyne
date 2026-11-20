@@ -12,6 +12,7 @@ static int compare(const void *a, const void *b) {
   return mir_alloc_order_compare(x->tied, x->freq, x->length, x->reg, px,
                                 y->tied, y->freq, y->length, y->reg, py);
 }
+
 static int sign(int x) { return (x > 0) - (x < 0); }
 int main(void) {
   struct key keys[] = {

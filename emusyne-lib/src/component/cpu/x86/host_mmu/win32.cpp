@@ -16,6 +16,7 @@ DWORD protection(i32 prot) {
     return 0;
 }
 }
+
 long page_size() { SYSTEM_INFO info; GetSystemInfo(&info); return static_cast<long>(info.dwPageSize); }
 i32 create_backing(uint64_t bytes) {
     if (!bytes) return -1;
@@ -30,10 +31,12 @@ i32 create_backing(uint64_t bytes) {
     errno = EMFILE;
     return -1;
 }
+
 void close_backing(i32 id) {
     if (id < 0 || static_cast<size_t>(id) >= sections.size() || !sections[id]) return;
     CloseHandle(sections[id]); sections[id] = nullptr;
 }
+
 void *map(void *address, size_t bytes, i32 prot, i32 flags, i32 id, uint64_t offset) {
     if (!bytes || address || (flags & MAP_FIXED)) { errno = ENOTSUP; return MAP_FAILED; }
     void *result{};
@@ -58,20 +61,24 @@ void *map(void *address, size_t bytes, i32 prot, i32 flags, i32 id, uint64_t off
     if (!result) { errno = ENOMEM; return MAP_FAILED; }
     return result;
 }
+
 i32 commit(void *address, size_t bytes) {
     if (VirtualAlloc(address, bytes, MEM_COMMIT, PAGE_READWRITE)) return 0;
     const DWORD error = GetLastError();
     return error ? static_cast<i32>(error) : ERROR_NOT_ENOUGH_MEMORY;
 }
+
 void report_commit_failure(void *address, size_t bytes, i32 error) {
     std::fprintf(stderr, "[pc-hostmmu] cannot commit %zu bytes at %p (Windows error %d%s)\n", bytes,
                  address, error, error == ERROR_COMMITMENT_LIMIT ? ": the system's commit limit" : "");
 }
+
 i32 protect(void *address, size_t bytes, i32 prot) {
     const auto p = protection(prot); DWORD previous{};
     if (!p || !VirtualProtect(address, bytes, p, &previous)) { errno = EINVAL; return -1; }
     return 0;
 }
+
 i32 unmap(void *address, size_t) {
     MEMORY_BASIC_INFORMATION info{};
     if (!VirtualQuery(address, &info, sizeof(info)) || info.AllocationBase != address) {

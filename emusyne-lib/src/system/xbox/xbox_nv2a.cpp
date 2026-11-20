@@ -25,6 +25,7 @@ bool core::gpu_config_read(u8 offset, u32 &value) {
         default: return gpu_pci.read(offset, value);
     }
 }
+
 bool core::gpu_config_write(u8 offset, u32 value, u32 mask) {
     switch (offset) {
         case 0x44: case 0x48: return true;
@@ -38,14 +39,17 @@ bool core::gpu_config_write(u8 offset, u32 value, u32 mask) {
         }
     }
 }
+
 namespace {
 bool config_window(u32 offset) {
     return offset >= NVxx::regs::PBUS_PCI_BASE && offset < NVxx::regs::PBUS_PCI_END;
 }
+
 bool config_lane(u32 offset, u8 width) {
     return (width == 1 || width == 2 || width == 4) && (offset & 3) + width <= 4;
 }
 }
+
 void core::bind_gpu_port() {
     auto &p = gpu.port;
     p.context = this;
@@ -146,6 +150,7 @@ void core::bind_gpu_port() {
     };
 #endif
 }
+
 // The kernel never points the GPU at paging structures.
 void core::gpu_coherent_write(u32 offset, const void *data, u32 size) {
     if (NVxx::core::on_pull_job) { // TEMP: a settle on the job: the RAM's watchers are the CPU thread's
@@ -160,6 +165,7 @@ void core::gpu_coherent_write(u32 offset, const void *data, u32 size) {
     }
     X86::host_mmu::device_write(*this, offset, data, size, X86::host_mmu::ram_writer::gpu);
 }
+
 // TEMP XBOX_PULL_JOB: a flip's pull off the CPU's thread (docs: the census found the CPU touches little
 // while one would run: PFB's write-back fence, PUT, GET, the vblank handler's registers).
 void core::start_pull_job() {
@@ -172,6 +178,7 @@ void core::start_pull_job() {
     pull_job.worker = std::thread([this] { pull_job_main(); });
     std::fprintf(stderr, "[pull-job] a flip's pull runs off the CPU's thread\n");
 }
+
 void core::stop_pull_job() {
     { // TEMP
         static const char *const names[13]{"job running", "job done, not taken", "CPU pulling", "no work", "stopped job to resume", "held: flip", "held: renderer", "PGRAPH interrupt pending", "PGRAPH FIFO off", "software method", "driver stall", "DMA error", "work, nothing pulling"};
@@ -211,6 +218,7 @@ void core::stop_pull_job() {
                  static_cast<unsigned long long>(gpu.pull_job_stops[10]), static_cast<unsigned long long>(gpu.pull_job_stops[11]), static_cast<unsigned long long>(gpu.pull_job_stops[12]),
                  static_cast<unsigned long long>(gpu.pull_job_stops[13]), static_cast<unsigned long long>(gpu.pull_job_stops[14]), static_cast<unsigned long long>(gpu.pull_job_stops[15]));
 }
+
 void core::pull_job_main() {
     NVxx::core::on_pull_job = true;
 #if defined(__linux__)
@@ -276,6 +284,7 @@ void core::pull_job_main() {
         if (dynamic.host.wake) dynamic.host.wake();
     }
 }
+
 void core::pull_job_post() {
     auto &j = pull_job;
     j.put_count = 0;
@@ -288,16 +297,19 @@ void core::pull_job_post() {
         j.wake.notify_one();
     }
 }
+
 void core::pull_job_set_stop() {
     if (!pull_job.on || pull_job.state.load(std::memory_order_acquire) != 0 || gpu.pull_job_mode < 2) return;
     gpu.pull_wants_job = false;
     gpu.pull_stop_for_job = true;
 }
+
 void core::pull_job_clear_stop() {
     if (!gpu.pull_stop_for_job) return;
     gpu.pull_stop_for_job = false;
     if (gpu.pull_wants_job) { gpu.pull_wants_job = false; gpu.pull_deferred = true; }
 }
+
 void core::pull_for_cpu_then_job(bool job_moved) {
     if (!pull_job.on) { gpu.pfifo_pull(); return; }
     const u32 before = gpu.pfifo.cache.dma_get;
@@ -315,12 +327,14 @@ void core::pull_for_cpu_then_job(bool job_moved) {
         pull_job_post();
     }
 }
+
 void core::pull_job_serve() {
     auto &j = pull_job;
     if (!j.request.load(std::memory_order_acquire)) return;
     X86::host_mmu::device_write(*this, j.request_slot.offset, j.request_bytes.data(), j.request_slot.size, X86::host_mmu::ram_writer::gpu);
     j.request.store(false, std::memory_order_release);
 }
+
 void core::pull_job_finish(bool go_on) {
     auto &j = pull_job;
     if (j.state.load(std::memory_order_acquire) != 3) return;
@@ -351,6 +365,7 @@ void core::pull_job_finish(bool go_on) {
     cpu.refresh_scheduler_deadline();
     if (began) j.finish_ticks += dynamic.host.counter() - began;
 }
+
 void core::pull_job_wait(u32 offset) {
     auto &j = pull_job;
     if (!j.on || j.state.load(std::memory_order_acquire) == 0) return;
@@ -371,6 +386,7 @@ void core::pull_job_wait(u32 offset) {
     }
     pull_job_finish(false);
 }
+
 bool core::pull_job_needs_quiet(u32 offset, bool write) const {
     namespace r = NVxx::regs;
     if (offset == r::PFB_WBC) return false;
@@ -382,6 +398,7 @@ bool core::pull_job_needs_quiet(u32 offset, bool write) const {
     if (write && (offset & r::block_mask) == r::PMC && offset != r::PMC + 0x100 && offset != r::PMC + 0x140) return true; // an engine's enable
     return false;
 }
+
 bool core::pull_job_free_get(u32 &value) {
     if (gpu.pfifo.cache.push1 & 0x1f) return false;
     if (!gpu.pull_job_fence_out_of_reach(pull_job.fence_at_post, gpu.pfifo.cache.dma_put, pull_job.put_step)) {
@@ -392,6 +409,7 @@ bool core::pull_job_free_get(u32 &value) {
     pull_job.free_accesses++;
     return true;
 }
+
 bool core::pull_job_free_put(u32 value) {
     auto &j = pull_job;
     if ((gpu.pfifo.cache.push1 & 0x1f) || (value & ~0x1ffffffcu) || j.put_count >= j.puts.size()) return false;
@@ -408,6 +426,7 @@ bool core::pull_job_free_put(u32 value) {
     j.free_accesses++;
     return true;
 }
+
 void core::note_pull_stall(u64 now) { // TEMP: where the pull stood since the last look, in board time
     auto &c = pull_stall;
     const u64 dt = now > c.last ? now - c.last : 0;
@@ -428,6 +447,7 @@ void core::note_pull_stall(u64 now) { // TEMP: where the pull stood since the la
     else why = 12;
     c.ticks[why] += dt;
 }
+
 void core::advance_gpu(u64 now) {
     note_pull_stall(now); // TEMP
     if (pull_job_busy()) { // TEMP
@@ -483,6 +503,7 @@ void core::advance_gpu(u64 now) {
     }
     set_device_irq(irq_source::gpu, gpu.irq());
 }
+
 u64 core::gpu_deadline() const {
     const u64 ptimer = gpu.ptimer.deadline(gpu.timer_clock_hz(), timing_hz);
     u64 due = std::min(ptimer, gpu_vblank_at ? gpu_vblank_at : timing_hz / 60);
@@ -497,6 +518,7 @@ u64 core::gpu_deadline() const {
     if (gpu_renderer_poll_at && !pull_job_busy() && gpu.renderer_wake_due()) return std::min(due, master_cycles);
     return gpu_renderer_poll_at ? std::min(due, gpu_renderer_poll_at) : due;
 }
+
 bool core::recompute_pending_cpu() {
     const auto &h = gpu.host;
     u64 begin = ~static_cast<u64>(0), end = 0;
@@ -559,6 +581,7 @@ bool core::recompute_pending_cpu() {
     pending_joined_end = static_cast<u32>(std::min<u64>(static_cast<u64>(last + 1) << 18, 0xffffffffu));
     return true;
 }
+
 bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports) {
     pull_job_wait(~3u); // TEMP
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);
@@ -576,6 +599,7 @@ void core::start_eip_census() {
             std::chrono::steady_clock::now().time_since_epoch()) .count();
     }
 }
+
 void core::report_eip_census() const {
     if (eip_census.enabled) {
         auto rows = eip_census.table;
@@ -623,12 +647,14 @@ void core::scan_out() {
     gpu.settle_memory(s.start, static_cast<u32>(std::min<u64>(static_cast<u64>(s.start) + static_cast<u64>(s.pitch) * s.height, 0xffffffffu)));
     compose_scanout(s);
 }
+
 NVxx::scanout_geometry core::scanned_geometry() const {
     auto s = gpu.scanout();
     s.width = std::min(s.width, max_picture_width);
     s.height = std::min(s.height, max_picture_height);
     return s;
 }
+
 u32 *core::picture_for(const NVxx::scanout_geometry &s) {
     auto &display = pios.display.display;
     // A CRTC not yet programmed: its power-on registers give 8x1; the Xbox's modes are 640x480
@@ -642,6 +668,7 @@ u32 *core::picture_for(const NVxx::scanout_geometry &s) {
     }
     return static_cast<u32 *>(display.output[display.active_draw_buffer]);
 }
+
 void core::display_frame() {
     const auto s = scanned_geometry();
     auto &display = pios.display.display;
@@ -651,6 +678,7 @@ void core::display_frame() {
         return;
     compose_scanout(s);
 }
+
 void core::compose_scanout(const NVxx::scanout_geometry &s) {
     auto &display = pios.display.display;
     u32 *out = static_cast<u32 *>(display.output[display.active_draw_buffer]);
@@ -678,6 +706,7 @@ void core::compose_scanout(const NVxx::scanout_geometry &s) {
         }
     }
 }
+
 void core::scan_ram(const NVxx::scanout_geometry &s, u32 *out, u32 stride, u32 width, u32 height) {
     for (u32 y = 0; y < height; ++y) {
         const u32 row = ram_backing_address(s.start + y * s.pitch);
@@ -693,6 +722,7 @@ void core::scan_ram(const NVxx::scanout_geometry &s, u32 *out, u32 stride, u32 w
         }
     }
 }
+
 bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
     gpu_access_timer timer{*this};
     advance_gpu(now());
@@ -717,6 +747,7 @@ bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
     if (width < 4) value &= (1u << (width * 8)) - 1;
     return true;
 }
+
 bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
     gpu_access_timer timer{*this};
     const u64 now = this->now();

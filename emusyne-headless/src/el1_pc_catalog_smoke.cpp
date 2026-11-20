@@ -38,6 +38,7 @@ int payload(void *arg) {
     });
     return 0;
 }
+
 int run(const char *path, bool changed, bool warm, bool enabled, bool code_write) {
     system_config config{};
     config.pc_cpu = i32(PC::cpu_kind::pentium3);
@@ -128,6 +129,7 @@ int run(const char *path, bool changed, bool warm, bool enabled, bool code_write
     return result;
 }
 }
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     const std::string mode = argv[2];

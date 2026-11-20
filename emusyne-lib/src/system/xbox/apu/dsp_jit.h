@@ -189,5 +189,6 @@ u64 xbox_dsp_jit_write_program(core *dsp, u64 address, u64 value, u64 word);
 u64 xbox_dsp_jit_reset_peripherals(core *dsp, u64 instructions);
 void xbox_dsp_jit_driver_frame();
 }
+
 enum : u64 { helper_ok = 0, helper_exit_after = 1, helper_stopped = 2, helper_failed = ~0ull };
 }

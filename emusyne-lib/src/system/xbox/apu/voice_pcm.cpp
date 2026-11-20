@@ -21,6 +21,7 @@ f32x4 min4(f32x4 a, f32x4 b) {
     const mask32x4 take_a = a < b;
     return (f32x4)((take_a & (mask32x4)a) | (~take_a & (mask32x4)b));
 }
+
 // The x86-64 baseline, SSE2, has no ROUNDPS/ROUNDSS. From 2^23 up a float is whole already.
 f32x4 floor4(f32x4 v) {
 #if defined(__x86_64__) && !defined(__SSE4_1__)
@@ -33,6 +34,7 @@ f32x4 floor4(f32x4 v) {
     return __builtin_elementwise_floor(v);
 #endif
 }
+
 f32 floor1(f32 v) {
 #if defined(__x86_64__) && !defined(__SSE4_1__)
     if (!(std::fabs(v) < 8388608.0f)) return v;
@@ -42,11 +44,13 @@ f32 floor1(f32 v) {
     return std::floor(v);
 #endif
 }
+
 // The 128-byte voice record (32 dwords).
 u32 get(const std::array<u32, 32> &r, u32 byte, u32 shift, u32 mask) { return (r[byte / 4] >> shift) & mask; }
 void set(std::array<u32, 32> &r, u32 byte, u32 shift, u32 mask, u32 value) {
     r[byte / 4] = (r[byte / 4] & ~(mask << shift)) | ((value & mask) << shift);
 }
+
 // Envelope generator. A and F share a register layout but live in different record words: A
 // (amplitude) in ENV0/ENVA/TAR_LFO_ENV and PAR_OFFSET, F (pitch and filter) in ENV1/ENVF/MISC and
 // PAR_NEXT. The COUNT register counts at 1500 Hz, one 32-sample frame, through
@@ -120,6 +124,7 @@ f64 step_envelope(std::array<u32, 32> &r, bool a) {
             return 0.0;
     }
 }
+
 // The two LFOs: A (the multi LFO: amplitude, pitch and cutoff) and F (pitch), as Xbox DirectSound's
 // SetLFO packs them: TAR_LFO_ENV (6Ch) holds A's delta in 21:12 and F's in 31:22, TAR_LFO_MOD (70h)
 // the signed amounts, A's amplitude, pitch and cutoff in bytes 0-2 and F's pitch in byte 3, and 50h
@@ -146,6 +151,7 @@ lfo_bend step_lfos(const std::array<u32, 32> &r, voice_state &state) {
             (static_cast<f32>(static_cast<i8>(amounts >> 8)) * value[0] + static_cast<f32>(static_cast<i8>(amounts >> 24)) * value[1]) * 32.0f,
             static_cast<f32>(static_cast<i8>(amounts >> 16)) * 256.0f * value[0]};
 }
+
 // Pitch: 4096ths of an octave from 48 kHz, bent by the F envelope's pitch scale, 32 units a step at
 // full, and the LFOs.
 struct voice_controls { f64 ea{}, ef{}; lfo_bend lfo{}; f64 pitch{}; };
@@ -157,6 +163,7 @@ voice_controls step_controls(std::array<u32, 32> &record, voice_state &state) {
     c.pitch = static_cast<f64>(static_cast<i16>(record[0x7c / 4] >> 16)) + static_cast<f64>(static_cast<i8>(record[2] >> 24)) * 32.0 * c.ef + static_cast<f64>(c.lfo.pitch);
     return c;
 }
+
 // A filter coefficient's exponential, 2^(x/4096) in 65536ths, as the hardware takes it: to a 1024th
 // of an octave, then to the nearest 65536th. A console's coefficient for D97Eh was 3043h. The
 // cursor's step does not come from it: pitches -1 to -4 each moved a console's cursor differently.
@@ -169,6 +176,7 @@ u64 exponential(f64 x) {
     const i64 k = static_cast<i64>(std::floor(x / 4.0));
     return static_cast<u64>(std::llround(std::ldexp(octave[static_cast<u64>(k) & 1023], static_cast<i32>(k >> 10))));
 }
+
 // The cursor's step, 16.16: 2^(pitch/4096) source samples. The pitch moves from the last frame's to
 // this frame's across the frame in its log form, as the gains do: pitch 0 to -1000h advanced the
 // cursor 23 samples on that frame, the sum of 2^(-n/32).
@@ -179,6 +187,7 @@ void cursor_steps(voice_state &state, f64 pitch, std::array<u64, 32> &steps) {
     else for (u32 n = 0; n < 32; ++n) steps[n] = cursor_step(from + (pitch - from) * static_cast<f64>(n) / 32.0);
     state.pitch = static_cast<f32>(pitch); state.pitched = true;
 }
+
 // A 24-bit sample fills its 32-bit container's top three bytes, as a 32-bit one does: the GP writes
 // the samples DirectSound plays through 24-bit voices with DMA format 2, the 24-bit word in the top
 // three bytes.
@@ -190,6 +199,7 @@ i32 pcm_value(const u8 *data, u32 bytes, u32 format) {
         default: return static_cast<i32>(value) >> 8;
     }
 }
+
 // IMA ADPCM step sizes and step-index changes, from the IMA standard.
 constexpr std::array<i32, 89> ima_steps{
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130,
@@ -264,6 +274,7 @@ const std::array<taps8, 257> &lagrange_rows() {
     }();
     return rows;
 }
+
 struct lagrange_row { f32x4 low[2], step[2]; };
 const std::array<lagrange_row, 256> &lagrange_steps() {
     static const std::array<lagrange_row, 256> steps = [] {
@@ -277,6 +288,7 @@ const std::array<lagrange_row, 256> &lagrange_steps() {
     }();
     return steps;
 }
+
 f32 lagrange(const std::array<lagrange_row, 256> &steps, const f32 *t, f32 fraction) {
     const f32 x = fraction * 256.0f;
     const u32 r = static_cast<u32>(x);
@@ -288,6 +300,7 @@ f32 lagrange(const std::array<lagrange_row, 256> &steps, const f32 *t, f32 fract
     for (u32 k = 0; k < 4; ++k) sum += w1[k] * t[4 + k];
     return sum;
 }
+
 void interpolate(voice_frame &out, const std::array<std::array<taps8, 32>, 2> &taps,
                  const std::array<f32, 32> &fraction, u32 played) {
     const auto &steps = lagrange_steps();
@@ -297,6 +310,7 @@ void interpolate(voice_frame &out, const std::array<std::array<taps8, 32>, 2> &t
         out.samples[ch][n] = fraction[n] == 0.0f ? t[3] : lagrange(steps, t.data(), fraction[n]);
     }
 }
+
 constexpr u32 window_samples = 288;
 using source_window = std::array<std::array<f32, window_samples>, 2>;
 void interpolate_window(voice_frame &out, const source_window &window, const std::array<u32, 32> &base,
@@ -308,6 +322,7 @@ void interpolate_window(voice_frame &out, const source_window &window, const std
         out.samples[ch][n] = fraction[n] == 0.0f ? t[3] : lagrange(steps, t, fraction[n]);
     }
 }
+
 // A 3D voice plays its channel 0 alone: a console's stereo 3D voice through an HRTF entry gave both
 // ears and routes 4-7 the left channel only, filtered as a mono 3D voice's: mode 1 DLS2 from FCA,
 // mode 2 the ParaEQ from FCA, mode 3 the I3DL2 filter.
@@ -316,6 +331,7 @@ void mono_3d(voice_frame &out) {
     if (static_cast<u16>(out.record[0x1c / 4]) == 0xffff) report_unmodelled("Xbox APU", "stereo 3D voice without an HRTF entry (channel 0 alone assumed)");
     out.channels = 1;
 }
+
 constexpr u32 bulk_samples = 512;
 // The source stage: envelopes, the cursor's 32 steps, the source samples those steps touch (each
 // step's eight taps), and the interpolation between them.
@@ -516,6 +532,7 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
     out.played = played; out.audible = played != 0;
     return true;
 }
+
 bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reader read) {
     out.record = job.record; out.state = *job.state; out.ended = false; out.audible = false; out.filtered = false; out.peq = false;
     out.three_d = job.three_d; out.spatial = false; out.i3dl2 = false;
@@ -638,6 +655,7 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
     out.played = played; out.audible = played != 0;
     return true;
 }
+
 // A 3D voice with an HRTF entry has the 3D filters; one without (FFFFh) filters as a 2D voice, with
 // no I3DL2: mode 3 ran DLS2 from FCA then the ParaEQ from FCB on routes 4-7 alike, mode 2 the
 // ParaEQ from FCB, mode 1 DLS2 alone.
@@ -713,6 +731,7 @@ void finish_source(voice_frame &out, const voice_controls &controls) {
     }
     state.dls2_set = dls2;
 }
+
 // A route's gain from its attenuation in 64ths of a decibel, in 16384ths: straight lines between
 // the whole decibels, rounded down, through a table of twelve-bit entries round(4095 10^(-k/20))
 // (4095, 3650, 3253, ...; 410 at 20 dB, 103 at 32, 41 at 40, 16 at 48), below 48 dB a straight line
@@ -729,6 +748,7 @@ u32 attenuation_gain(i32 attenuation) {
     const u32 k = static_cast<u32>(attenuation) >> 6, f = static_cast<u32>(attenuation) & 63;
     return (256 * nodes[k] - 4 * (nodes[k] - nodes[k + 1]) * f) >> 6;
 }
+
 // Each step takes the high-pass from the input first, then the band, then the low-pass, so a
 // sample is heard in its own step: a console's response to an impulse starts at the impulse. Each
 // of the three rounds to a sixteenth of the 24-bit sample, halves up, as does the ParaEQ's output.
@@ -776,6 +796,7 @@ void run_filters(std::span<filter_lane> lanes) {
         }
     }
 }
+
 f32 round16(f32 v) { return floor1(v * 0.0625f + 0.5f) * 16.0f; }
 }
 
@@ -1027,6 +1048,7 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
     }
     return true;
 }
+
 bool render_pcm(std::array<u32, 32> &record, std::array<i64, 1024> &mix,
                 const std::array<u8, 32> &headroom, voice_state &state, bool &ended, void *context,
                 sample_reader read) {

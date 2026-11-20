@@ -5,6 +5,7 @@ bool graphics_rdi::select(u32 value) {
     if (value & ~0x01ff1ffcu) return false;
     index = value; index_written = true; return true;
 }
+
 i32 graphics_rdi::memory_offset() const {
     if (!index_written || (index >> 16) != 0xea) return -1;
     const u32 address = index & 0x1ffc;
@@ -17,6 +18,7 @@ i32 graphics_rdi::memory_offset() const {
         default: return -1;
     }
 }
+
 bool graphics_rdi::read(u32 &value) {
     if (!index_written) return false;
     const u32 select = index >> 16;
@@ -32,6 +34,7 @@ bool graphics_rdi::read(u32 &value) {
     if (select == 0xdf || select == 0xe0) { advance(); value = 0; return true; }
     return false;
 }
+
 bool graphics_rdi::write(u32 value) {
     if (!index_written) return false;
     const u32 select = index >> 16;

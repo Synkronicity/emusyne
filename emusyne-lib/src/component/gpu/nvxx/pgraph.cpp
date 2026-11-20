@@ -39,6 +39,7 @@ bool graphics::read(u32 offset, u8 width, u32 &value) {
             return control.read(offset, value);
     }
 }
+
 bool graphics::write(u32 offset, u8 width, u32 value) {
     if (width != 4) return false;
     if (offset >= 0x900 && offset <= 0x9a8) return memory.write(offset - 0x900, value);

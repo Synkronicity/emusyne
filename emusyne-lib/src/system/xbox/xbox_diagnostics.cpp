@@ -24,6 +24,7 @@ void core::say_guest_exceptions(bool kernel_restarted) {
                 g.count, g.count - kept, g.lazy_x87);
     g.count = g.said = g.lazy_x87 = 0;
 }
+
 // The kernel sits at physical 10000h (virtual 80010000h); its export table names each variable by
 // ordinal. Kernel memory is mapped at 80000000h plus its physical address.
 void core::watch_kernel_launches() {
@@ -142,6 +143,7 @@ void core::watch_kernel_launches() {
     w.last_tick = tick;
     w.last_launch = launch;
 }
+
 void core::watch_stuck_guest() {
     auto &w = stuck_watch;
     framevars f;
@@ -159,6 +161,7 @@ void core::watch_stuck_guest() {
         report_stuck_guest();
     }
 }
+
 void core::report_stuck_guest() {
     const auto u32_at = [&](u32 physical) -> u32 {
         u32 v = 0;

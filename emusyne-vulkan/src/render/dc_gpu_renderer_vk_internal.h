@@ -45,5 +45,6 @@ inline void img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspe
 const VkPipelineStageFlags ALL_GFX = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
 
 }
+
 using namespace dc_vk;
 #endif

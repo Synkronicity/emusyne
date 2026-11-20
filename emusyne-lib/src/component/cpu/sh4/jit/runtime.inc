@@ -655,6 +655,7 @@ void *core::jit_link() {
     if (r && cur_block && cur_base_pc == va0) vamap_fill(va0, sl0, cur_block);
     return r;
 }
+
 void *core::jit_link_inner() {
 #else
 void *core::jit_link() {

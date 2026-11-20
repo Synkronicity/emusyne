@@ -599,6 +599,7 @@ std::shared_ptr<const std::array<u32, 0x800>> computed_y_rom() {
     static const auto rom = std::make_shared<const std::array<u32, 0x800>>(make_y_rom());
     return rom;
 }
+
 void core::load_computed_y_rom() {
     if (model != kind::encoder) return;
     y_rom_image = computed_y_rom(); y_rom = *y_rom_image;

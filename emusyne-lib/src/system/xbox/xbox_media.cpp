@@ -13,6 +13,7 @@ u8 *landing(core &board, u8 *out, u64 bytes) {
     if (out < ram || out >= ram + core::ram_size || bytes > static_cast<u64>(ram + core::ram_size - out)) return out;
     return board.host_ram_data() + (out - ram);
 }
+
 bool read_disc_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
     auto &board = *static_cast<core *>(opaque);
     struct request { const disc_reader *reader; u64 offset; u8 *out; u64 bytes; bool ok; };
@@ -27,6 +28,7 @@ bool read_disc_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
     jsm::g_ram_write_log.note(out, bytes);
     return r.ok;
 }
+
 struct disk_request { const disc_reader *reader; u64 offset; u8 *out; const u8 *in; u64 bytes; bool ok; };
 bool disk_call(core &board, disk_request &r) {
     u8 *const out = r.out;
@@ -44,18 +46,21 @@ bool disk_call(core &board, disk_request &r) {
     if (out) jsm::g_ram_write_log.note(out, r.bytes);
     return r.ok;
 }
+
 bool read_hdd_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
     auto &board = *static_cast<core *>(opaque);
     const jsm::stall::scope timed("hard disk read (lba, blocks)", (offset / 512) << 20 | ((bytes / 512) & 0xfffff));
     disk_request r{&board.ata.hdd_rd, offset, out, nullptr, bytes, false};
     return disk_call(board, r);
 }
+
 bool write_hdd_image(void *opaque, u64 offset, const u8 *in, u64 bytes) {
     auto &board = *static_cast<core *>(opaque);
     const jsm::stall::scope timed("hard disk write (lba, blocks)", (offset / 512) << 20 | ((bytes / 512) & 0xfffff));
     disk_request r{&board.ata.hdd_rd, offset, nullptr, in, bytes, false};
     return disk_call(board, r);
 }
+
 bool flush_hdd_image(void *opaque) {
     auto &board = *static_cast<core *>(opaque);
     const jsm::stall::scope timed("hard disk flush", 0);
@@ -63,6 +68,7 @@ bool flush_hdd_image(void *opaque) {
     return disk_call(board, r);
 }
 }
+
 void core::setup_media() {
     auto &pio = pios.optical_drive;
     pio.init(HID_DISC_DRIVE, true, true, true, false);

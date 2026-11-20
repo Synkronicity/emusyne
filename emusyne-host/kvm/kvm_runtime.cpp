@@ -80,6 +80,7 @@ uint64_t physical_limit() {
     }();
     return limit;
 }
+
 uint8_t *kept_pool{}, *kept_arena{}, *kept_stack{};
 struct runtime {
     int kvm = -1, vm = -1, vcpu = -1;
@@ -162,10 +163,12 @@ bool fail(const char *what) {
     std::fprintf(stderr, "[kvm] %s failed: %s\n", what, std::strerror(errno));
     return false;
 }
+
 inline void wrmsr(uint32_t msr, uint64_t value) {
     asm volatile("wrmsr" ::"c"(msr), "a"(static_cast<uint32_t>(value)),
                  "d"(static_cast<uint32_t>(value >> 32)) : "memory");
 }
+
 inline void invlpg(uint64_t va) { asm volatile("invlpg (%0)" ::"r"(va) : "memory"); }
 inline void reload_cr3() {
     uint64_t cr3;
@@ -180,6 +183,7 @@ uint64_t table_alloc() {
     state.pool_used += page;
     return physical;
 }
+
 // INVLPG of any address in a large page drops its entry.
 bool split_large(uint64_t &entry) {
     const uint64_t physical = table_alloc();
@@ -191,6 +195,7 @@ bool split_large(uint64_t &entry) {
     entry = physical | pte_present | pte_writable;
     return true;
 }
+
 uint64_t *leaf_for(uint64_t va, bool create) {
     uint64_t *table = state.root;
     for (int level = 3; level > 0; --level) {
@@ -206,6 +211,7 @@ uint64_t *leaf_for(uint64_t va, bool create) {
     }
     return &table[(va >> 12) & 511];
 }
+
 void invalidate(uint64_t va, size_t pages) {
     if (!resident()) { state.tables_dirty = true; return; }
     if (pages > 64) { reload_cr3(); return; }
@@ -246,6 +252,7 @@ uint64_t *directory_entry(uint64_t va, bool create, uint64_t &range_end) {
     range_end = (va | (large_page - 1)) + 1;
     return &table[(va >> 21) & 511];
 }
+
 // INVLPG anywhere in a large page drops its entry.
 uint64_t *leaf_table(uint64_t &entry, bool create, bool &failed) {
     if (entry & pte_large) {
@@ -272,12 +279,14 @@ const region *region_for(uintptr_t hva) {
     }
     return nullptr;
 }
+
 bool add_slot(uintptr_t hva, size_t bytes, uint64_t gpa) {
     kvm_userspace_memory_region slot{state.next_slot, 0, gpa, bytes, hva};
     if (ioctl(state.vm, KVM_SET_USER_MEMORY_REGION, &slot) < 0) return fail("KVM_SET_USER_MEMORY_REGION");
     ++state.next_slot;
     return true;
 }
+
 bool insert_region(uintptr_t hva, size_t bytes, uint64_t gpa, bool writable) {
     if (state.region_count == state.regions.size()) { std::fprintf(stderr, "[kvm] region table full\n"); return false; }
     size_t at = 0;
@@ -287,6 +296,7 @@ bool insert_region(uintptr_t hva, size_t bytes, uint64_t gpa, bool writable) {
     ++state.region_count;
     return true;
 }
+
 bool give_range(uintptr_t hva, size_t bytes, bool writable, bool executable) {
     uint64_t gpa = (state.next_physical + (2ull << 20) - 1) & ~((2ull << 20) - 1);
     gpa += hva & ((2ull << 20) - 1);
@@ -323,6 +333,7 @@ bool give_range(uintptr_t hva, size_t bytes, bool writable, bool executable) {
     invalidate(hva, bytes / page);
     return true;
 }
+
 bool give_uncovered(uintptr_t lo, uintptr_t hi, bool writable, bool executable) {
     for (uintptr_t at = lo; at < hi;) {
         if (const region *r = region_for(at)) { at = std::min<uintptr_t>(hi, r->hva + r->bytes); continue; }
@@ -334,6 +345,7 @@ bool give_uncovered(uintptr_t lo, uintptr_t hi, bool writable, bool executable) 
     }
     return true;
 }
+
 bool scan_maps(uintptr_t only, bool &found) {
     found = false;
     const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
@@ -384,6 +396,7 @@ int host_fill(void *, void *request) noexcept {
     ++state.exits.fills;
     return 0;
 }
+
 int host_commit(void *, void *) noexcept { return 0; }
 
 // KVM logs the VM's writes to the slot. With the manual-protect capability, initially set, no
@@ -408,6 +421,7 @@ void mark_host_write(uint64_t p, uint64_t n) {
         wlog.host_written[at >> 6] |= uint64_t{1} << (at & 63);
     ++wlog.host_marks;
 }
+
 bool in_write_log(uint64_t p) { return wlog.on && p >= wlog.base && p - wlog.base < wlog.pages * page; }
 void mark_host_iov(const iovec *iov, uint64_t count, uint64_t bytes) {
     for (uint64_t n = 0; n < count && bytes; ++n) {
@@ -416,6 +430,7 @@ void mark_host_iov(const iovec *iov, uint64_t count, uint64_t bytes) {
         bytes -= take;
     }
 }
+
 void note_forwarded_writes(long nr, const kvm_regs &r, long result) {
     if (!wlog.on) return;
     switch (nr) {
@@ -459,6 +474,7 @@ long raw_syscall(long n, long a, long b, long c, long d, long e, long f) {
                  : "rcx", "r11", "memory");
     return r;
 }
+
 struct clone_block { uint64_t gpr[16]; uint64_t rip; uint64_t rflags; volatile int taken; };
 struct clone3_args { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls; }; // linux/sched.h's head
 clone_block pending_clone;
@@ -584,6 +600,7 @@ void record_sample() {
     for (unsigned n = 1; n < frames.count; ++n) std::fprintf(profiler.file, ",%llx", (unsigned long long)frames.pcs[n]);
     std::fputc('\n', profiler.file);
 }
+
 void *profiler_thread(void *) {
     if (const char *delay = std::getenv("KVM_PROFILE_DELAY_S")) {
         const timespec wait{static_cast<time_t>(std::strtoul(delay, nullptr, 10)), 0};
@@ -604,6 +621,7 @@ void apic_configure() {
     wrmsr(msr_x2apic_lvt_timer, apic_timer_vector | (2u << 17)); // TSC-deadline, unmasked
     apic.configured = true;
 }
+
 inline void end_of_interrupt() {
     if (pv_eoi_enabled) {
         bool skipped;
@@ -612,6 +630,7 @@ inline void end_of_interrupt() {
     }
     wrmsr(msr_x2apic_eoi, 0);
 }
+
 bool resident_timer_interrupt(fault_context &context) {
     end_of_interrupt();
     ++apic.stats.interrupts;
@@ -624,6 +643,7 @@ bool resident_timer_interrupt(fault_context &context) {
     if (next) resident_schedule_service_timer(next);
     return true;
 }
+
 bool resident_wake_interrupt(fault_context &context) {
     end_of_interrupt();
     ++apic.stats.wakes;
@@ -636,6 +656,7 @@ bool resident_wake_interrupt(fault_context &context) {
     }
     return true;
 }
+
 struct payload { int (*fn)(void *); void *arg; };
 int resident_payload(void *opaque) {
     const auto &p = *static_cast<payload *>(opaque);
@@ -650,11 +671,13 @@ void gate(unsigned vector, void (*handler)(), uint8_t ist) {
                       (((h >> 16) & 0xffff) << 48);
     idt[2 * vector + 1] = h >> 32;
 }
+
 void segment(kvm_segment &s, uint16_t selector, bool code, uint64_t base) {
     s = {};
     s.base = base; s.limit = 0xffffffff; s.selector = selector; s.present = 1; s.s = 1; s.g = 1;
     if (code) { s.type = 0xb; s.l = 1; } else { s.type = 0x3; s.db = 1; }
 }
+
 void report_context(const fault_context &c) {
     Dl_info info{};
     const bool named = dladdr(reinterpret_cast<void *>(c.pc), &info) && info.dli_sname;
@@ -667,6 +690,7 @@ void report_context(const fault_context &c) {
         std::fprintf(stderr, "%s%s=%llx", n % 8 ? " " : "[kvm]   ", names[n], (unsigned long long)c.gpr[n]),
         n % 8 == 7 ? (void)std::fputc('\n', stderr) : (void)0;
 }
+
 void dump_vcpu(const char *why) {
     kvm_regs r{}; kvm_sregs s{};
     ioctl(state.vcpu, KVM_GET_REGS, &r);
@@ -701,11 +725,13 @@ bool available() {
     close(fd);
     return ok;
 }
+
 bool resident() {
     uint16_t cs;
     asm volatile("mov %%cs, %0" : "=r"(cs));
     return (cs & 3) == 0;
 }
+
 bool fsgsbase() { return false; } // FS is glibc TLS here
 bool claim_low_va() {
     constexpr uintptr_t lo = 0x10000, hi = uintptr_t{64} << 30;
@@ -715,6 +741,7 @@ bool claim_low_va() {
     if (got != reinterpret_cast<void *>(lo)) { munmap(got, hi - lo); return false; }
     return true;
 }
+
 bool set_shared_pages_out(bool) { return true; }
 
 bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
@@ -735,6 +762,7 @@ bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
     }
     return give_uncovered(lo, hi, writable, executable);
 }
+
 bool add_module(const void *) { return true; }
 bool add_object(void *pointer, size_t bytes, bool writable) { return add_memory(pointer, bytes, writable); }
 bool attach_current_thread() {
@@ -743,6 +771,7 @@ bool attach_current_thread() {
     state.owner = tid;
     return true;
 }
+
 bool add_lazy_region(void *address, size_t bytes, bool executable) { return add_memory(address, bytes, true, executable); }
 uint32_t commit_memory(void *, size_t) { return 0; }
 
@@ -776,6 +805,7 @@ bool map_memory(uint64_t va, const void *backing, size_t bytes, bool writable) {
     ++state.mappings;
     return true;
 }
+
 bool protect_memory(uint64_t va, size_t bytes, bool readable, bool writable) {
     tables_guard busy;
     if ((va | bytes) & (page - 1)) return false;
@@ -812,6 +842,7 @@ bool protect_memory(uint64_t va, size_t bytes, bool readable, bool writable) {
     }
     return true;
 }
+
 bool unmap_memory(uint64_t va, size_t bytes) {
     tables_guard busy;
     if ((va | bytes) & (page - 1)) return false;
@@ -837,6 +868,7 @@ bool unmap_memory(uint64_t va, size_t bytes) {
     }
     return true;
 }
+
 bool fill_memory(uint64_t address) {
     fill_request request{address};
     return call_host_service(fill_service, &request) == 0;
@@ -847,11 +879,13 @@ bool set_fault_handler(void *opaque, fault_handler handler) {
     state.fault_opaque = opaque;
     return true;
 }
+
 bool set_host_service(unsigned id, host_service_handler handler) {
     if (id >= state.services.size()) return false;
     state.services[id] = handler;
     return true;
 }
+
 int call_host_service(unsigned id, void *request) {
     if (id >= state.services.size() || !state.services[id].invoke) return -1;
     if (resident()) { ++state.exits.host_services; return kvm_host_call(id, request); }
@@ -1194,6 +1228,7 @@ bool shutdown() {
     checkpoint.arms = arms; checkpoint.hits = hits;
     return true;
 }
+
 uint64_t generation() { return vm_generation; }
 bool initialized() { return state.initialized; }
 memory_stats get_memory_stats() { return {state.faults, state.mappings, state.pool_used, state.service_flushes}; }
@@ -1235,6 +1270,7 @@ bool log_writes(const void *pointer, size_t bytes) {
     wlog.on = true;
     return true;
 }
+
 bool fetch_writes(uint64_t *bits, size_t pages, bool *all) {
     if (!wlog.on || pages != wlog.pages) return false;
     kvm_dirty_log log{};
@@ -1254,6 +1290,7 @@ bool fetch_writes(uint64_t *bits, size_t pages, bool *all) {
     wlog.host_all = false;
     return true;
 }
+
 bool rearm_writes(const uint64_t *bits, size_t pages) {
     if (!wlog.on || pages != wlog.pages) return false;
     const size_t words = (pages + 63) / 64;
@@ -1275,6 +1312,7 @@ bool rearm_writes(const uint64_t *bits, size_t pages) {
     if (ioctl(state.vm, KVM_CLEAR_DIRTY_LOG, &clear) < 0) return fail("KVM_CLEAR_DIRTY_LOG");
     return true;
 }
+
 void mark_all_written() { if (wlog.on) { wlog.host_all = true; ++wlog.host_all_marks; } }
 write_log_stats get_write_log_stats() { return {wlog.on, wlog.host_marks, wlog.host_all_marks}; }
 
@@ -1285,15 +1323,18 @@ static __u64 *stopped_register(unsigned n) {
                            &r.r8, &r.r9, &r.r10, &r.r11, &r.r12, &r.r13, &r.r14, &r.r15};
     return n < 16 ? slots[n] : nullptr;
 }
+
 uint64_t timer_registers::get(unsigned n) const {
     if (context) return n < 16 ? context->gpr[n] : 0;
     const __u64 *slot = stopped_register(n);
     return slot ? *slot : 0;
 }
+
 void timer_registers::set(unsigned n, uint64_t value) const {
     if (context) { if (n < 16) context->gpr[n] = value; return; }
     if (__u64 *slot = stopped_register(n)) { *slot = value; state.run->kvm_dirty_regs |= KVM_SYNC_X86_REGS; }
 }
+
 bool timer_registers::protect_checkpoint() const {
     if (!checkpoint.page || !checkpoint.handler) return false;
     if (checkpoint.armed) return true;
@@ -1318,6 +1359,7 @@ bool timer_registers::protect_checkpoint() const {
     ++checkpoint.arms;
     return true;
 }
+
 static void kick_handler(int) {}
 static bool install_kick() {
     static bool installed = false;
@@ -1332,6 +1374,7 @@ static bool install_kick() {
     installed = true;
     return true;
 }
+
 namespace { void kick_vcpu() {
     if (state.run) state.run->immediate_exit = 1;
     pthread_kill(dynamic.vcpu_thread, SIGRTMIN + kick_signal_offset);
@@ -1351,6 +1394,7 @@ static void host_wait_until(uint64_t counter) {
         host_wait_for_change(&never_written, 0, static_cast<uint32_t>(std::max<uint64_t>(1, remaining * 1000000 / state.tsc_hz)));
     }
 }
+
 static void *dynamic_timer_thread(void *) {
     const uint64_t idle_us = 1000;
     while (!dynamic.stop) {
@@ -1370,6 +1414,7 @@ static void *dynamic_timer_thread(void *) {
     }
     return nullptr;
 }
+
 struct wait_request { uint64_t counter; };
 static int dynamic_wait_invoke(void *, void *request) noexcept {
     ++dynamic.waits;
@@ -1377,6 +1422,7 @@ static int dynamic_wait_invoke(void *, void *request) noexcept {
     host_wait_until(static_cast<wait_request *>(request)->counter);
     return 0;
 }
+
 bool set_timer_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.initialized) return false;
     dynamic.handler = handler;
@@ -1393,6 +1439,7 @@ bool set_timer_handler(timer_handler handler, void *opaque) {
     }
     return true;
 }
+
 bool set_checkpoint_page(void *pointer, checkpoint_handler handler, void *opaque) {
     const auto address = reinterpret_cast<uint64_t>(pointer);
     if (address & (page - 1)) return false;
@@ -1403,6 +1450,7 @@ bool set_checkpoint_page(void *pointer, checkpoint_handler handler, void *opaque
     kvm_checkpoint_va = address;
     return true;
 }
+
 void unprotect_checkpoint() {
     if (!checkpoint.armed) return;
     tables_guard busy;
@@ -1410,6 +1458,7 @@ void unprotect_checkpoint() {
     checkpoint.armed = false;
     if (resident()) invlpg(checkpoint.page); else state.tables_dirty = true;
 }
+
 uint64_t guest_counter() { return __rdtsc(); }
 uint64_t guest_counter_frequency() { return state.tsc_hz; }
 // MONITORX/MWAITX: user-level on AMD, with a TSC timeout.
@@ -1429,6 +1478,7 @@ void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t
         asm volatile("mwaitx" ::"a"(0), "c"(2), "b"(static_cast<uint32_t>(left > 0xffffffffu ? 0xffffffffu : left)) : "memory");
     }
 }
+
 void schedule_service_timer(uint64_t compare) { dynamic.target = compare; }
 void unschedule_service_timer() { dynamic.target = 0; }
 void wait_until(uint64_t counter) {
@@ -1436,6 +1486,7 @@ void wait_until(uint64_t counter) {
     wait_request request{counter};
     call_host_service(dynamic_service, &request);
 }
+
 const volatile uint64_t *service_timer_target() { return &dynamic.target; }
 
 bool set_resident_timer_handler(timer_handler handler, void *opaque) {
@@ -1448,6 +1499,7 @@ bool set_resident_timer_handler(timer_handler handler, void *opaque) {
                               apic_timer_vector);
     return true;
 }
+
 void resident_schedule_service_timer(uint64_t compare) {
     if (!resident()) return;
     if (!apic.configured) apic_configure();
@@ -1459,11 +1511,13 @@ void resident_schedule_service_timer(uint64_t compare) {
     wrmsr(msr_tsc_deadline, compare ? compare : 1); // a past deadline fires at once
     ++apic.stats.arms;
 }
+
 void resident_unschedule_service_timer() {
     if (!resident() || !apic.armed) return;
     wrmsr(msr_tsc_deadline, 0);
     apic.armed = 0;
 }
+
 void resident_wait_until(uint64_t counter) {
     if (!resident()) { wait_until(counter); return; }
     ++apic.stats.waits;
@@ -1476,6 +1530,7 @@ void resident_wait_until(uint64_t counter) {
     }
     asm volatile("sti" ::: "memory");
 }
+
 void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     if (!resident()) { wait_until(counter); return; }
     ++apic.stats.waits;
@@ -1487,6 +1542,7 @@ void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
     }
     asm volatile("sti" ::: "memory");
 }
+
 bool resident_nap(uint64_t ticks) {
     if (!resident() || !apic.configured) return false;
     uint64_t flags;
@@ -1513,12 +1569,14 @@ bool resident_nap(uint64_t ticks) {
     asm volatile("sti" ::: "memory");
     return true;
 }
+
 bool set_resident_wake_handler(timer_handler handler, void *opaque) {
     if (state.running || !state.initialized) return false;
     apic.wake_handler = handler;
     apic.wake_opaque = opaque;
     return true;
 }
+
 void request_resident_wake() {
     wakes_under_way.fetch_add(1);
     struct done { ~done() { wakes_under_way.fetch_sub(1); } } leaving;
@@ -1529,6 +1587,7 @@ void request_resident_wake() {
     __atomic_add_fetch(&apic.stats.wakes_requested, 1, __ATOMIC_RELAXED);
     ioctl(state.vm, KVM_SIGNAL_MSI, &msi);
 }
+
 resident_timer_stats get_resident_timer_stats() {
     auto stats = apic.stats;
     stats.checkpoint_arms = checkpoint.arms;

@@ -105,6 +105,7 @@ inline void host_dispatch_validation_state::detach() {
     chain = nullptr;
     next = nullptr;
 }
+
 inline void host_dispatch_validation_state::attach(host_dispatch_validation_chain *owner) {
     if (chain == owner) return;
     detach();

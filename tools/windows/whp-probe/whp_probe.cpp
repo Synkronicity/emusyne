@@ -16,9 +16,11 @@
 static void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s (Win32=%lu)\n", what, GetLastError()); std::exit(1); }
 }
+
 static void hr(HRESULT result, const char* what) {
     if (FAILED(result)) { std::fprintf(stderr, "FAIL: %s HRESULT=0x%08lx\n", what, (unsigned long)result); std::exit(1); }
 }
+
 static uint64_t ticks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static double frequency;
 
@@ -98,6 +100,7 @@ static void gate(unsigned char* ram, unsigned vector, uint64_t address) {
     Gate g{uint16_t(address), 8, 1, 0x8e, uint16_t(address >> 16), uint32_t(address >> 32), 0};
     std::memcpy(ram + 0x6000 + vector * 16, &g, sizeof(g));
 }
+
 template<class F>
 static double measure(const char* name, unsigned count, F body) {
     std::vector<double> samples;

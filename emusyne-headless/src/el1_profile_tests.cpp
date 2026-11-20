@@ -17,6 +17,7 @@ unsigned failures{};
 void require(bool ok, const char *message) {
     if (!ok) { ++failures; std::fprintf(stderr, "profile test failed: %s\n", message); }
 }
+
 struct probe { uint64_t ctl{}, cval{}, checksum{}; };
 int payload(void *opaque) {
     auto &p = *static_cast<probe *>(opaque);
@@ -31,6 +32,7 @@ int payload(void *opaque) {
     } while (now - start < frequency / 30); // ~33ms, enough for several samples
     return 42;
 }
+
 std::string read(const std::filesystem::path &path) {
     std::ifstream f(path);
     return {std::istreambuf_iterator<char>(f), {}};

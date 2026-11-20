@@ -93,6 +93,7 @@ static i32 unmap_memory(void *address, size_t bytes) {
     return ::munmap(address, bytes);
 #endif
 }
+
 static void close_backing(i32 fd) {
 #if defined(_WIN32)
     win32::close_backing(fd);
@@ -100,6 +101,7 @@ static void close_backing(i32 fd) {
     ::close(fd);
 #endif
 }
+
 static u8 *g_ram{};
 static u8 *g_host_ram{};
 static u8 *g_lfb{};
@@ -150,10 +152,12 @@ static void *reserve_window_pool() {
                                PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return allocation == MAP_FAILED ? allocation : static_cast<u8 *>(allocation) + g_window_leading_guard;
 }
+
 static void release_window_pool(void *pool) {
     unmap_memory(static_cast<u8 *>(pool) - g_window_leading_guard,
                  g_window_pool_bytes + g_window_leading_guard);
 }
+
 static i32 g_ram_fd{-1};
 #if !defined(_WIN32)
 static struct sigaction g_old_segv{}, g_old_bus{};
@@ -180,6 +184,7 @@ static std::array<string_store_run, 64> g_string_runs{};
 static string_store_run &string_run_slot(u32 page) {
     return g_string_runs[(page ^ (page >> 6)) & 63];
 }
+
 static u32 g_context_token_clock{};
 #if defined(PC_CI_NATIVE_HOST_DISPATCH)
 static constexpr u64 HOST_DISPATCH_APERTURE_BYTES = 1ull << 35;
@@ -212,6 +217,7 @@ static void *g_dispatch_fallback[HOST_DISPATCH_BANKS]{};
 static inline void *load_dispatch_fallback(u8 bank) {
     return __atomic_load_n(&g_dispatch_fallback[bank], __ATOMIC_ACQUIRE);
 }
+
 static inline void store_dispatch_fallback(u8 bank, void *value) {
     __atomic_store_n(&g_dispatch_fallback[bank], value, __ATOMIC_RELEASE);
 }
@@ -332,12 +338,15 @@ static constexpr u32 DISPATCH_UNBOUND = 0xFFFF'FFFFu;
 static u32 dispatch_ram_pages() {
     return static_cast<u32>(g_dispatch_bytes / HOST_DISPATCH_GUEST_PAGE_BYTES);
 }
+
 static u32 dispatch_page_index(u8 bank, u32 physical_page) {
     return static_cast<u32>(bank) * dispatch_ram_pages() + physical_page;
 }
+
 static u32 dispatch_linear_key(u8 bank, u32 linear_page) {
     return (static_cast<u32>(bank) << 20) | linear_page;
 }
+
 static u8 dispatch_key_bank(u32 key) { return static_cast<u8>(key >> 20); }
 static u32 dispatch_key_linear(u32 key) { return key & ((1u << 20) - 1); }
 #endif
@@ -384,6 +393,7 @@ static void note_region_structure(window_context::region_structures &region, u32
     if (region.count < 2) region.page[region.count] = structure_page;
     ++region.count;
 }
+
 static bool region_names(const window_context::region_structures &region, u32 structure_page) {
     if (region.count > 2) return true;
     for (u8 n = 0; n < region.count; ++n)
@@ -418,9 +428,11 @@ static std::vector<u8> g_write_alias_possible;
 static bool write_alias_possible(u32 page) {
     return page >= g_write_alias_possible.size() || g_write_alias_possible[page];
 }
+
 static void write_aliases_revoked(u32 page) {
     if (page < g_write_alias_possible.size()) g_write_alias_possible[page] = 0;
 }
+
 static std::vector<u8> g_write_log_protected;
 static std::vector<u64> g_write_log_written;
 static u64 g_write_log_protections{}, g_write_log_stores{};
@@ -435,6 +447,7 @@ static u64 this_thread_id() {
     std::memcpy(&id, &self, std::min(sizeof id, sizeof self));
     return id;
 }
+
 static std::unique_ptr<std::atomic<u64>[]> g_write_log_foreign;
 static std::atomic<bool> g_write_log_foreign_any{};
 static bool foreign_protected_store(u32 page) {
@@ -464,6 +477,7 @@ static void write_log_store(u32 page, bool open_primary) {
         (void)protect_memory(g_ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                              PROT_READ | PROT_WRITE);
 }
+
 static u64 g_context_clock{}, g_context_switches{}, g_context_hits{}, g_context_misses{};
 static u64 g_context_directory_invalidations{}, g_context_table_invalidations{};
 static u64 g_context_mutation_invalidations{}, g_context_mutation_pages{};
@@ -566,13 +580,16 @@ template<class F> static void zero_ranges(u64 offset, u64 length, F &&fn) {
         at = stop;
     }
 }
+
 static u32 current_para_view() {
     const u32 write = g_machine->projection(g_machine->cpu, true);
     return write == 3 ? 1 : write == 4 ? 2 : 0;
 }
+
 static void zero_flush() {
     zero_ranges(0, zero_view_bytes, [](u64 at, u64 bytes) { revoke(reinterpret_cast<void *>(at), bytes); });
 }
+
 void zero_reproject() {
     if (!zero_active()) return;
     const u32 current = current_para_view();
@@ -1627,6 +1644,7 @@ void *host_dispatch_publish(u8, u32, u32, void *, void *, void *, u32, u32 *, u8
                             X86::host_dispatch_validation_chain *) {
     return nullptr;
 }
+
 void host_dispatch_invalidate(u32) {}
 void host_dispatch_code_write(u32, u32, u32, u8) {}
 bool host_dispatch_invalidate_bank(u8) { return false; }

@@ -5,19 +5,23 @@ void core<V>::simd_access<Direct, Guard>::prepare() {
         prepared = true;
     }
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::simd_access<Direct, Guard>::fault(u32 vector) {
     prepare(); cpu->fault(vector);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::simd_access<Direct, Guard>::x87_wait() {
     if (host_fp_errors && cpu->fpu.pending()) [[unlikely]] { prepare(); cpu->fpu_error(); }
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::simd_access<Direct, Guard>::charge(u32 amount) {
     if constexpr (!Direct) cpu->d.cyc += amount;
     else if (prepared) cpu->d.cyc += amount;
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<typename core<V>::rm_form Form>
 void core<V>::simd_access<Direct, Guard>::prepare_modrm() {
     if constexpr (!Direct) cpu->template prepare_modrm<Form>();
@@ -41,6 +45,7 @@ u32 core<V>::simd_access<Direct, Guard>::segment() const {
     if constexpr (Direct) return cell->seg_override < 0 ? u32(cell->ea.default_seg) : u32(cell->seg_override);
     else return cpu->d.ea_seg;
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u32 core<V>::simd_access<Direct, Guard>::offset() const {
     if constexpr (!Direct) return cpu->d.ea_off;
@@ -52,39 +57,47 @@ u32 core<V>::simd_access<Direct, Guard>::offset() const {
         return cell->asize32 ? off : off & 0xFFFFu;
     }
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u32 core<V>::simd_access<Direct, Guard>::succ(u32 off, u32 n) const {
     return off + n; // address size applies to the initial EA, not operand pieces
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u8 core<V>::simd_access<Direct, Guard>::immediate8() {
     if constexpr (Direct) return u8(cell->immediate0);
     else return cpu->immediate8();
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<typename T>
 void core<V>::simd_access<Direct, Guard>::set_gpr(u32 reg, T value) {
     ci_scalar_reg<T>(cpu->regs, reg, value);
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<typename T>
 T core<V>::simd_access<Direct, Guard>::read(u32 seg, u32 off) {
     if constexpr (Direct) return cpu->template direct_cell_read<T, Guard, false, false>(*cell, seg, off, prepared);
     else return cpu->template cached_read<T, Guard != 0, false, Guard != 0>(seg, off);
 }
+
 template<variants V> template<bool Direct, u8 Guard> template<typename T>
 void core<V>::simd_access<Direct, Guard>::write(u32 seg, u32 off, T value) {
     if constexpr (Direct) cpu->template direct_cell_write<T, Guard, false>(*cell, seg, off, value, prepared);
     else cpu->template cached_write<T, Guard != 0, false, Guard != 0>(seg, off, value);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 u64 core<V>::simd_access<Direct, Guard>::read64(u32 seg, u32 off) {
     if constexpr (!Direct) return cpu->template fpu_rd64_impl<Guard>(seg, off);
     else return read<u64>(seg, off);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::simd_access<Direct, Guard>::write64(u32 seg, u32 off, u64 value) {
     if constexpr (!Direct) cpu->template fpu_wr64_impl<Guard>(seg, off, value);
     else write<u64>(seg, off, value);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 template<typename T, typename core<V>::rm_form Form>
 T core<V>::simd_access<Direct, Guard>::read_rm() {
@@ -92,6 +105,7 @@ T core<V>::simd_access<Direct, Guard>::read_rm() {
     else if constexpr (Form == rm_form::memory) return read<T>(segment(), offset());
     else return ci_scalar_reg<T>(cpu->regs, modrm() & 7);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 template<typename T, typename core<V>::rm_form Form>
 void core<V>::simd_access<Direct, Guard>::write_rm(T value) {
@@ -99,6 +113,7 @@ void core<V>::simd_access<Direct, Guard>::write_rm(T value) {
     else if constexpr (Form == rm_form::memory) write<T>(segment(), offset(), value);
     else set_gpr<T>(modrm() & 7, value);
 }
+
 template<variants V> template<bool Direct, u8 Guard>
 void core<V>::simd_access<Direct, Guard>::probe(u32 seg, u32 off, u32 size, bool write,
                                               bool ordered) {

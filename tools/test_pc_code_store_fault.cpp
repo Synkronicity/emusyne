@@ -146,11 +146,13 @@ bool has(const fake_cpu &cpu, const std::string &name) {
     for (const auto &call : cpu.calls) if (call == name) return true;
     return false;
 }
+
 std::size_t index(const fake_cpu &cpu, const std::string &name) {
     for (std::size_t n = 0; n < cpu.calls.size(); ++n)
         if (cpu.calls[n] == name) return n;
     return cpu.calls.size();
 }
+
 void describe(fake_cpu &cpu, u32 linear, u8 size, bool store, bool changed = false) {
     cpu.described = {};
     cpu.described.address = cpu.write_window_base + linear;
@@ -164,6 +166,7 @@ void describe(fake_cpu &cpu, u32 linear, u8 size, bool store, bool changed = fal
     }
     if (changed) ++cpu.described.bytes[size - 1];
 }
+
 bool run(fake_cpu &cpu, u32 fault_linear, u64 &resume, bool write = true) {
     current = &cpu;
     constexpr u64 host_pc = 0x80001234ull;
@@ -180,28 +183,33 @@ bool page_table_write_fault(u32 physical) {
     current->calls.emplace_back("watch:" + std::to_string(physical >> 12));
     return false;
 }
+
 bool context_cache_active() { return false; }
 bool track_page_table(u32) { return true; }
 bool write_alias_requires_fault(u32 physical) {
     current->calls.emplace_back("is-watched:" + std::to_string(physical >> 12));
     return current->watched_page[physical >> 12];
 }
+
 bool map_write_probe_page(u32 linear, u32 physical) {
     current->calls.emplace_back("map-probe:" + std::to_string(linear) + ":" +
                                 std::to_string(physical));
     return true;
 }
+
 bool map_page(u32 linear, u32 physical, bool write) {
     current->calls.emplace_back("map:" + std::to_string(linear) + ":" +
                                 std::to_string(physical) + (write ? ":w" : ":r"));
     return true;
 }
+
 bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     current->calls.emplace_back("map-pages:" + std::to_string(linear) + ":" +
                                 std::to_string(physical) + ":" + std::to_string(count) +
                                 (write ? ":w" : ":r"));
     return true;
 }
+
 void note_bail(bail_kind kind) {
     current->calls.emplace_back("note-bail:" + std::to_string(static_cast<u32>(kind)));
 }

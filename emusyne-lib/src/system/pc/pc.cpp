@@ -246,6 +246,7 @@ void core::describe_io()
     pios.hard_disk.disc_drive.insert_disc = &pcJ_IO_insert_hard_disk;
     pios.hard_disk.disc_drive.remove_disc = &pcJ_IO_remove_hard_disk;
 }
+
 bool core::populate_hardware_session(emulation_session &session, u64 root_device_id, session_error &error) {
     hardware_catalog &catalog = get_hardware_catalog();
     const device_type_description *keyboard_type = catalog.find_device_type({"pc.keyboard.at"});
@@ -672,6 +673,7 @@ bool core::host_mmu_prepare_alias(u32 linear, u32 physical, bool write) {
          DISPI::LFB_BASE, DISPI::LFB_SIZE, !vga.dispi.lfb_empty(), true},
         linear, physical, write);
 }
+
 bool core::host_mmu_fault(u32 linear, bool write, const u64 *host_gprs, u64 host_pc,
                           const u64 *host_vregs, u64 *resume_pc, bool aperture_overrun, const u64 *host_flags,
                           const void *host_fxsave) {

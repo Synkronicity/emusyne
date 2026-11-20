@@ -71,10 +71,12 @@ inline void push_handler(handler fn, void *opaque) {
     if (route_count == routes.size()) fail("fault handler stack");
     routes[route_count++] = {fn, opaque};
 }
+
 inline void pop_handler(handler fn) {
     if (!route_count || routes[route_count - 1].fn != fn) fail("fault handler order");
     routes[--route_count] = {};
 }
+
 inline bool dispatch(void *, uint64_t address, el1::cpu_fault_context &context) {
 #if defined(_WIN32)
     // An aperture's demand faults are page faults: an exception word of the runtime's own (#DE,
@@ -205,6 +207,7 @@ inline uint8_t *block(size_t bytes) {
     }
     fail("block pool exhausted");
 }
+
 inline void release_block(const void *host) {
     for (auto &slot : blocks)
         if (slot.busy && slot.host == host) { slot.busy = false; return; }
@@ -260,6 +263,7 @@ inline uint8_t *reserve(size_t bytes) {
     }
     fail("view pool exhausted");
 }
+
 inline void populate(void *address, size_t bytes) {
     const auto where = reinterpret_cast<uint64_t>(address);
     for (auto &slot : views) {
@@ -296,6 +300,7 @@ inline void release(const void *window) {
 inline int mprotect(void *address, size_t bytes, int prot) {
     return protect(address, bytes, prot) ? 0 : -1;
 }
+
 inline int munmap(void *window, size_t) {
     release(window);
     return 0;

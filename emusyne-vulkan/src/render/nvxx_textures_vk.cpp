@@ -247,6 +247,7 @@ size_t decoded_bytes(const NVxx::texture_layout &layout) {
         layer_texels += static_cast<size_t>(std::max(layout.width >> level, 1u)) * std::max(layout.height >> level, 1u);
     return layer_texels * layout.faces * 4;
 }
+
 bool decode_faces(const NVxx::texture_layout &layout, u32 palette_entries, const std::vector<u8> &source, u8 *pixels) {
     const u32 width = layout.width, height = layout.height, layers = layout.faces, levels = layout.levels;
     const bool indexed = layout.color == 0x0b;

@@ -37,6 +37,7 @@ void run_cycles(PC::core &pc,u64 cycles) {
         [](void *,u64,u64,u32) {},nullptr,9);
     pc.scheduler.run_til_tag<false,scheduler_execution::bus_cpu_split>(9);
 }
+
 int payload(void *arg) {
     auto &s=*static_cast<state *>(arg); auto &pc=*s.pc;
     // Establish the real guest translation metadata before installing the
@@ -83,6 +84,7 @@ int payload(void *arg) {
     return 0;
 }
 }
+
 int run_case(int argc,char **argv) {
     if (argc!=3 && argc!=4 && argc!=5) return 2;
     // A trailing "kernel" runs the same fixture at CPL0 with CR0.WP set.

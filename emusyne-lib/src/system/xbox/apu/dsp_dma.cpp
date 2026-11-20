@@ -7,6 +7,7 @@ namespace XBOX::APU::DSP {
 namespace {
 constexpr u32 frozen = 8, running = 16, stopped = 32, eol = 0x4000;
 }
+
 bool core::read_dma(u32 address, u32 &value) const {
     switch (address) {
         case 0xffffd4: value = dma.next; return true;
@@ -16,6 +17,7 @@ bool core::read_dma(u32 address, u32 &value) const {
         default: return false;
     }
 }
+
 bool core::write_dma(u32 address, u32 value) {
     const auto started = [&] {
         if (dma.pending && (dma.control & running) && !(dma.control & frozen)) ++dma.starts;
@@ -43,6 +45,7 @@ bool core::write_dma(u32 address, u32 value) {
         default: return false;
     }
 }
+
 bool core::dma_word(u32 address, u32 &value, bool write) {
     u32 host;
     if (address < 0x1800) host = address * 4;
@@ -55,6 +58,7 @@ bool core::dma_word(u32 address, u32 &value, bool write) {
     else return false;
     return write ? write_memory(host, value) : read_memory(host, value);
 }
+
 // A chain takes time, as a bus transfer does: RUN reads set while it runs and clears when it
 // finishes, with EOL. The GP's and the Dolby EP's start routines wait for RUN to read set after
 // START, and the EP waits for RUN to clear before building its next chain.
@@ -64,6 +68,7 @@ void core::retire_dma(bool force) {
     dma.control = (dma.control & ~running) | stopped;
     cpu.peripheral_status |= 0x80;
 }
+
 bool core::run_dma(void *context, dma_transfer transfer) {
     if (!dma.pending || !(dma.control & running) || (dma.control & frozen)) return true;
     struct deferred_invalidation {

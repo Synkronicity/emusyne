@@ -30,15 +30,18 @@ template<class Fn> bool each_word(size_t first, size_t count, Fn &&fn) {
     }
     return true;
 }
+
 void mark(size_t first, size_t count, bool value) {
     each_word(first, count, [value](size_t w, uint64_t mask) {
         used[w] = value ? used[w] | mask : used[w] & ~mask;
         return true;
     });
 }
+
 bool all_used(size_t first, size_t count) {
     return each_word(first, count, [](size_t w, uint64_t mask) { return (used[w] & mask) == mask; });
 }
+
 void *map(size_t bytes, void *) {
     std::lock_guard lock(mutex);
     if (!base || !bytes || bytes > capacity || bytes % granule) return MAP_FAILED;
@@ -64,6 +67,7 @@ void *map(size_t bytes, void *) {
                  live, bytes, capacity);
     return MAP_FAILED;
 }
+
 int unmap(void *pointer, size_t bytes, void *) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
     std::lock_guard lock(mutex);
@@ -75,14 +79,17 @@ int unmap(void *pointer, size_t bytes, void *) {
     live -= bytes;
     return 0;
 }
+
 int protect(void *pointer, size_t bytes, MIR_mem_protect_t protection, void *) {
     if (!contains(reinterpret_cast<uintptr_t>(pointer), bytes)) return -1;
     if (protection != PROT_WRITE_EXEC && protection != PROT_READ_EXEC) return -1;
     if (protection == PROT_READ_EXEC) sys_icache_invalidate(pointer, bytes);
     return 0;
 }
+
 MIR_code_alloc callbacks{map, unmap, protect, nullptr};
 }
+
 bool initialize() {
     std::lock_guard lock(mutex);
     if (base) return true;
@@ -94,15 +101,18 @@ bool initialize() {
     std::fprintf(stderr, "[el1-code] stable ordinary-RW pool %p + %zu bytes; no MAP_JIT/host EXEC\n", p, capacity);
     return true;
 }
+
 MIR_code_alloc *allocator() { return &callbacks; }
 bool contains(uintptr_t address, size_t bytes) {
     return base && bytes && address >= base && bytes <= capacity && address - base <= capacity - bytes;
 }
+
 uintptr_t boundary_after(uintptr_t address, uintptr_t limit) {
     if (base && address < base && base < limit) return base;
     if (base && address < base + capacity && base + capacity < limit) return base + capacity;
     return limit;
 }
+
 size_t allocated_bytes() { std::lock_guard lock(mutex); return live; }
 }
 #endif

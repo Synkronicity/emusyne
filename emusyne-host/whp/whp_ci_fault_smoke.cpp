@@ -37,6 +37,7 @@ bool fault(void *opaque, whp::fault_context &context) {
     ++s.faults;
     return whp::map_memory(alias + 4096, s.backing + 4096, 4096, true);
 }
+
 template<typename T, unsigned Kind> int exercise(void *opaque) {
     auto &s = *static_cast<shared *>(opaque);
     const auto offset = sizeof(T) == 1 ? 4096 : 4095;
@@ -63,6 +64,7 @@ template<typename T, unsigned Kind> int exercise(void *opaque) {
     return 0;
 }
 }
+
 int main() {
     X86::ci_fault::initialize();
     auto *s = static_cast<shared *>(VirtualAlloc(nullptr, 16384, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));

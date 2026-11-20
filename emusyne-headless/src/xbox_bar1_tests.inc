@@ -23,6 +23,7 @@ void prepare_bar1(XBOX::core &b) {
     const u8 invalidate_only[]{0x0f,0x01,0x3f,0xeb,0xfe};
     std::memcpy(b.ram_data()+0x1d000,invalidate_only,sizeof invalidate_only);
 }
+
 struct bar1_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int bar1_payload(void *ptr) {
     auto &t=*static_cast<bar1_context *>(ptr);auto &b=*t.board;auto &cpu=b.cpu;

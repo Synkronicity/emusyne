@@ -15,6 +15,7 @@ volatile unsigned consumed{};
     captured={c.Rax,c.Rcx,c.Rdx,c.Rbx,c.Rsp,c.Rbp,c.Rsi,c.Rdi,c.R8,c.R9,c.R10,c.R11,c.R12,c.R13,c.R14,c.R15,c.Rip};
     return whp::capture_profile_stack(captured);
 }
+
 [[gnu::noinline]] whp::profile_stack middle() {auto r=capture();consumed=consumed+1;return r;}
 [[gnu::noinline]] whp::profile_stack outer() {auto r=middle();consumed=consumed+1;return r;}
 bool inside(uint64_t pc,const void *fn) {
@@ -22,6 +23,7 @@ bool inside(uint64_t pc,const void *fn) {
     return entry && pc>=base+entry->BeginAddress && pc<base+entry->EndAddress;
 }
 }
+
 int main() {
     unsigned checks=0,failed=0;
     const auto check=[&](bool ok,const char *name){++checks;if(!ok){++failed;std::printf("FAIL %s\n",name);}};

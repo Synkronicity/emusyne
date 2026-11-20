@@ -1019,6 +1019,7 @@ bool NVxx_host_renderer::inside(NVxx::core &gpu, const target_key &key, u32 begi
     const u64 length = NVxx::surface_span(state, record->second.width, record->second.height);
     return length && base >= begin && base + length <= end;
 }
+
 bool NVxx_host_renderer::discards(NVxx::core &gpu, u32 begin, u32 end) const {
     if (!lazy_stores || targets.pending.empty()) return false;
     const auto &keys = targets.pending.back().keys;
@@ -1372,6 +1373,7 @@ void NVxx_host_renderer::publish_pending(NVxx::core &gpu) {
     if (service) published_pending = true;
     else if (gpu.port.pending_published) gpu.port.pending_published(gpu.port.context);
 }
+
 void NVxx_host_renderer::after_service(NVxx::core &gpu) {
     if (!published_pending) return;
     published_pending = false;
@@ -1448,6 +1450,7 @@ NVxx_host_renderer::~NVxx_host_renderer() {
     vk->destroy();
     delete vk;
 }
+
 void NVxx_host_renderer::inspect_follow() {
     const bool wanted = inspecting.load(std::memory_order_relaxed);
     if (wanted == inspect_on) return;

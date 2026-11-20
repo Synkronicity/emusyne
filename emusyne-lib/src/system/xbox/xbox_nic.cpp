@@ -5,6 +5,7 @@ namespace XBOX {
 namespace {
 constexpr u32 insignia_dns = 0x2e6540af; // 46.101.64.175
 }
+
 NVNET::mac::memory core::nic_memory() { return {this, bus_master_read, bus_master_write}; }
 // Without bus mastering the controller cannot reach its ring.
 void core::nic_transmit() {
@@ -13,6 +14,7 @@ void core::nic_transmit() {
         (void)nic_link.to_host.push(frame.data(), frame.size());
     });
 }
+
 // A frame arriving while the receiver is off or cannot master the bus is lost.
 void core::advance_nic() {
     auto &in = nic_link.to_guest;
@@ -28,6 +30,7 @@ void core::advance_nic() {
     }
     if (moved) set_device_irq(irq_source::nic, net.irq());
 }
+
 // The PHY reports the change and the NIC interrupts as its driver asked.
 void core::apply_network_request() {
     const i32 request = network_request.exchange(-1, std::memory_order_acq_rel);

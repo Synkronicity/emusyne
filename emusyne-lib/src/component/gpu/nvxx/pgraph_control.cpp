@@ -14,6 +14,7 @@ i32 graphics_control::index(u32 offset) {
         case 0xb88: return 9; default: return -1;
     }
 }
+
 bool graphics_control::read(u32 offset, u32 &value) const {
     if (offset == 0x080) {
         if (!reset_released) return false;
@@ -23,6 +24,7 @@ bool graphics_control::read(u32 offset, u32 &value) const {
     if (n < 0 || !(written & (1u << n))) return false;
     value = this->*fields[n]; return true;
 }
+
 bool graphics_control::write(u32 offset, u32 value) {
     if (offset == 0x080) {
         // Zero releases the reset controls after PMC reset. Nonzero requests

@@ -19,21 +19,25 @@ bool any_window(u64 address) {
     for (u32 k = 0; k < range_count; ++k) if (address - ranges[k] < core::window_bytes) return true;
     return false;
 }
+
 bool fastmem_off() {
     const char *v = test_env("EMUSYNE_DSP_FASTMEM");
     return v && !std::strcmp(v, "0");
 }
+
 bool fastmem_fault_test(kind model) {
     const char *v = test_env("EMUSYNE_DSP_FASTMEM");
     if (!v) return false;
     return !std::strcmp(v, "fault") || !std::strcmp(v, model == kind::general ? "fault-gp" : "fault-ep");
 }
+
 bool inside(const core &dsp, u64 address) {
     for (const u8 *w : {dsp.window, dsp.window_unmapped})
         if (w && address - reinterpret_cast<u64>(w) < core::window_bytes) return true;
     return false;
 }
 }
+
 void install_window_backend(const window_backend &b) { backend = b; }
 
 static u8 *reserve_near(const core &dsp) {
@@ -45,6 +49,7 @@ static u8 *reserve_near(const core &dsp) {
         }
     return static_cast<u8 *>(backend.reserve(core::window_bytes, nullptr));
 }
+
 bool window_ready(core &dsp) {
     if (dsp.window) return backend.resident && backend.resident();
     if (dsp.window_tried || !backend.resident || !backend.resident() || fastmem_off()) return false;
@@ -80,9 +85,11 @@ void add_window_code(region &r) {
     if (r.points.empty()) return;
     code.push_back(&r);
 }
+
 void remove_window_code(region &r) {
     code.erase(std::remove(code.begin(), code.end(), &r), code.end());
 }
+
 region::~region() { if (!points.empty()) remove_window_code(*this); }
 
 bool handle_window_fault(u64 address, const u64 *gpr, u64 &pc) {

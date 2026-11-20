@@ -24,6 +24,7 @@ void prepare_pse(XBOX::core &b) {
                       0x0f,0x22,0xe0,0x8b,0x16,0xeb,0xfe};
     std::memcpy(b.ram_data()+0x1e000,toggle,sizeof toggle);
 }
+
 struct pse_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int pse_payload(void *ptr) {
     auto &t=*static_cast<pse_context *>(ptr);auto &b=*t.board;auto &cpu=b.cpu;

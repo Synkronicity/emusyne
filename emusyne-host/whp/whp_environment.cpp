@@ -20,6 +20,7 @@ bool same_name(const char *a, const char *b) {
     return !*a && !*b;
 }
 }
+
 namespace whp {
 bool set_environment(const char *name, const char *value) {
     if (!name || std::strlen(name) >= sizeof change::name ||
@@ -34,6 +35,7 @@ bool set_environment(const char *name, const char *value) {
     if (index == change_count) ++change_count;
     return true;
 }
+
 bool capture_environment() {
     HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
     host_getenv = reinterpret_cast<decltype(host_getenv)>(GetProcAddress(crt, "getenv"));
@@ -56,6 +58,7 @@ bool capture_environment() {
     return true;
 }
 }
+
 extern "C" char *getenv(const char *name) {
     for (size_t i = 0; name && i < change_count; ++i)
         if (same_name(changes[i].name, name)) return changes[i].removed ? nullptr : changes[i].value;

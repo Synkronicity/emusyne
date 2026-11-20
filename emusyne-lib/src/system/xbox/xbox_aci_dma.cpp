@@ -20,6 +20,7 @@ bool memory_read(void *opaque, u64 address, u8 *out, u32 size) {
     }
     return true;
 }
+
 void output_words(void *opaque, const i16 *samples, u32 count) {
     auto &t = *static_cast<transfer *>(opaque); auto &b = t.board;
     auto &out = b.aci.outputs[t.stream];
@@ -39,6 +40,7 @@ void output_words(void *opaque, const i16 *samples, u32 count) {
     }
 }
 }
+
 bool core::aci_pcm_ring_contains(u32 physical, u32 bytes) const {
     const auto &s = aci.streams[ACI::core::pcm_out];
     if (!(s.control & 1) || !(aci_pci.command & 4) || !aci.link.ready()) return false;
@@ -54,6 +56,7 @@ bool core::aci_pcm_ring_contains(u32 physical, u32 bytes) const {
     }
     return false;
 }
+
 void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
     if (!aci_pcm_ring_contains(physical, count)) return;
     aci_apu_fed = true;
@@ -65,6 +68,7 @@ void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
         aci_tap_pair.have_left = false;
     }
 }
+
 bool core::service_aci() {
     if (!(aci.streams[ACI::core::pcm_out].control & 1)) { aci_apu_fed = false; aci_tap_pair = {}; }
     if ((aci_pci.command & 4) && aci.link.ready()) {
@@ -79,9 +83,11 @@ bool core::service_aci() {
     schedule_deadline(due);
     cpu.refresh_scheduler_deadline(); return true;
 }
+
 u64 core::aci_deadline() const {
     return apu_thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : aci_event();
 }
+
 u64 core::aci_event() const {
     u64 due = std::numeric_limits<i64>::max();
     if (!(aci_pci.command & 4) || !aci.link.ready()) return due;
@@ -94,6 +100,7 @@ u64 core::aci_event() const {
     }
     return due;
 }
+
 void core::advance_aci(u64 now) {
     if (apu_stopped()) return;
     for (u8 n : {static_cast<u8>(ACI::core::pcm_out), static_cast<u8>(ACI::core::spdif_out)}) {

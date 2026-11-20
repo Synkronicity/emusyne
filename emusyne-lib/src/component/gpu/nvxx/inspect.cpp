@@ -15,27 +15,32 @@ void appendf(std::string &out, const char *format, ...) {
     va_end(args);
     if (length > 0) out.append(line, static_cast<size_t>(std::min<i32>(length, static_cast<i32>(sizeof line) - 1)));
 }
+
 f32 as_float(u32 bits) {
     f32 value;
     std::memcpy(&value, &bits, 4);
     return value;
 }
+
 // BEGIN_END's primitives (GL's, one up).
 const char *primitive(u32 prim) {
     static const char *const names[] = {"end", "points", "lines", "line-loop", "line-strip", "triangles",
                                         "tri-strip", "tri-fan", "quads", "quad-strip", "polygon"};
     return prim < 11 ? names[prim] : "?";
 }
+
 // The depth, stencil and alpha tests' functions (GL's 200h-207h).
 const char *compare(u32 func) {
     static const char *const names[] = {"never", "less", "equal", "lequal", "greater", "notequal", "gequal", "always"};
     return names[func & 7];
 }
+
 const char *stencil_op(u32 op) {
     static const char *const names[] = {"keep", "keep", "zero", "replace", "incr-sat", "decr-sat", "invert", "incr",
                                         "decr"};
     return names[std::min(op, 8u)];
 }
+
 const char *blend_factor(u32 factor) {
     switch (factor) {
         case 0x0000: return "0";
@@ -56,6 +61,7 @@ const char *blend_factor(u32 factor) {
         default: return "?";
     }
 }
+
 const char *blend_equation(u32 equation) {
     switch (equation) {
         case 0x8006: return "add";
@@ -68,6 +74,7 @@ const char *blend_equation(u32 equation) {
         default: return "?";
     }
 }
+
 const char *polygon_mode(u32 mode) { return mode == 0x1b00 ? "point" : mode == 0x1b01 ? "line" : "fill"; }
 const char *cull_face(u32 face) { return face == 0x0404 ? "front" : face == 0x0405 ? "back" : face == 0x0408                                                           ? "both" : "?"; }
 // SET_SURFACE_FORMAT's color (bits 3:0) and zeta (bits 7:4) formats.
@@ -76,10 +83,12 @@ const char *color_format(u32 format) {
                                         "X1A7R8G8B8-Z", "X1A7R8G8B8-O", "A8R8G8B8", "B8", "G8B8", "?", "?", "?", "?", "?"};
     return names[format & 0xf];
 }
+
 const char *zeta_format(u32 format) {
     const u32 zeta = (format >> 4) & 0xf;
     return zeta == 1 ? "Z16" : zeta == 2 ? "Z24S8" : "none";
 }
+
 // The texture shader's stage programs (SET_SHADER_STAGE_PROGRAM, five bits a stage).
 const char *stage_mode(u32 mode) {
     static const char *const names[] = {"none", "2d", "3d", "cube", "pass-through", "clip-plane", "bumpenv",
@@ -88,6 +97,7 @@ const char *stage_mode(u32 mode) {
                                         "dependent-gb", "dot-product", "dot-reflect-specular-const"};
     return mode < 19 ? names[mode] : "?";
 }
+
 // SET_VERTEX_DATA_ARRAY_FORMAT's types (bits 3:0).
 const char *vertex_type(u32 type) {
     switch (type) {
@@ -100,12 +110,14 @@ const char *vertex_type(u32 type) {
         default: return "?";
     }
 }
+
 // The register combiners' registers, as an input names them (bits 3:0) and an output writes them.
 const char *combiner_register(u32 reg) {
     static const char *const names[] = {"zero", "c0", "c1", "fog", "v0", "v1", "r6?", "r7?",
                                         "t0", "t1", "t2", "t3", "r0", "r1", "v1+r0", "e*f"};
     return names[reg & 0xf];
 }
+
 // One combiner input (eight bits): register, channel (bit 4: alpha, or blue in an alpha portion) and
 // mapping (bits 7:5).
 std::string combiner_input(u32 input, bool alpha_portion) {
@@ -123,6 +135,7 @@ std::string combiner_input(u32 input, bool alpha_portion) {
         default: return "-signed(" + name + ")";
     }
 }
+
 // One general combiner portion: its four inputs (ICW) and its outputs (OCW).
 void combiner_portion(std::string &out, u32 stage, bool alpha, u32 icw, u32 ocw) {
     const std::string a = combiner_input(icw >> 24, alpha), b = combiner_input((icw >> 16) & 0xff, alpha);
@@ -148,6 +161,7 @@ void combiner_portion(std::string &out, u32 stage, bool alpha, u32 icw, u32 ocw)
     if (!alpha && (flags & 0x40)) appendf(out, "  [cd blue->alpha]");
     appendf(out, "\n");
 }
+
 std::string surface_line(const graphics::surface_t &s) {
     std::string out;
     appendf(out, "color %08x %s pitch %u %s", s.color_offset, color_format(s.format), s.pitch,
@@ -158,6 +172,7 @@ std::string surface_line(const graphics::surface_t &s) {
     if (const u32 mode = (s.format >> 12) & 0xf) appendf(out, " | %s", mode == 1 ? "2 samples" : mode == 2 ? "4 samples" : "?");
     return out;
 }
+
 void fragment(std::string &out, const graphics::draw_capture_t &d) {
     appendf(out, "texture shader:");
     bool any_stage = false;
@@ -204,12 +219,14 @@ void fragment(std::string &out, const graphics::draw_capture_t &d) {
     if (d.final_factor0 || d.final_factor1)
         appendf(out, "  final c0 = %08x  c1 = %08x\n", d.final_factor0, d.final_factor1);
 }
+
 // The output registers' names (oPos 0, oD0 3, oD1 4, oFog 5, oPts 6, oB0 7, oB1 8, oT0-oT3 9-12).
 std::string output_register(u32 index) {
     static const char *const names[] = {"oPos", "o1", "o2", "oD0", "oD1", "oFog", "oPts", "oB0",
                                         "oB1", "oT0", "oT1", "oT2", "oT3", "o13", "o14", "o15"};
     return names[index & 0xf];
 }
+
 // A write mask: X is bit 3, W bit 0.
 std::string write_mask(u32 mask) {
     if (mask == 0xf) return "";
@@ -220,6 +237,7 @@ std::string write_mask(u32 mask) {
     if (mask & 1) out += 'w';
     return out;
 }
+
 std::string swizzle(u32 bits) {
     static const char components[] = "xyzw";
     if (bits == 0x1b) return "";

@@ -18,10 +18,12 @@ struct case_t {
 std::vector<u8> x87_prologue(bool masked) {
     return {0xd9,0x2d,u8(masked?2:0),0,0x30,0, 0xd9,0xe8, 0xd9,0xee, 0xde,0xf9, 0x45};
 }
+
 // SSE: MOVSS XMM1,[0.0]; MOVSS XMM0,[1.0]; INC EBP (MXCSR is the harness's).
 std::vector<u8> sse_prologue() {
     return {0xf3,0x0f,0x10,0x0d,0x08,0,0x30,0, 0xf3,0x0f,0x10,0x05,0x0c,0,0x30,0, 0x45};
 }
+
 const std::vector<case_t> &cases() {
     static const std::vector<case_t> list{
         {"x87 waiting FLD1", true, false, 0x600, 0x1f80, {0xd9,0xe8}, 16},
@@ -46,6 +48,7 @@ const std::vector<case_t> &cases() {
     };
     return list;
 }
+
 u32 entry(size_t n) { return code_base+u32(n)*256; }
 std::vector<u8> code(const case_t &c) {
     std::vector<u8> bytes=c.x87?x87_prologue(c.masked):sse_prologue();
@@ -53,8 +56,10 @@ std::vector<u8> code(const case_t &c) {
     bytes.insert(bytes.end(),{0x45,0xeb,0xfe}); // INC EBP must not retire after the exception
     return bytes;
 }
+
 u32 trigger_offset(const case_t &c) { return c.x87?13:17; }
 }
+
 // The x87/SSE state instructions (FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, FLDENV/FNSTENV, FRSTOR/FNSAVE,
 // FNINIT, FNCLEX): each case's memory images are the CI's (the hardware's, with FIP/FDP the
 // guest's and the reserved fields as the CI stores them). Para runs them on the resident bank.
@@ -74,20 +79,24 @@ void put(std::vector<u8> &v,u32 at,u64 value,unsigned bytes) {for(unsigned n=0;n
 std::vector<u8> at(std::initializer_list<u8> op,u32 address) { // op [disp32]
     std::vector<u8> v(op);for(unsigned n=0;n<4;++n)v.push_back(u8(address>>(8*n)));return v;
 }
+
 std::vector<u8> cat(std::initializer_list<std::vector<u8>> parts) {
     std::vector<u8> v;for(const auto &p:parts)v.insert(v.end(),p.begin(),p.end());
     v.insert(v.end(),{0x45,0xeb,0xfe}); // INC EBP; JMP $
     return v;
 }
+
 std::vector<u8> words(std::initializer_list<u32> list) {
     std::vector<u8> v;for(const u32 w:list)for(unsigned n=0;n<4;++n)v.push_back(u8(w>>(8*n)));return v;
 }
+
 // FNINIT, then FLD1/FLDZ four times: a full stack, ST(even) +0.0, ST(odd) 1.0, TOP 0.
 const std::vector<u8> full_stack{0xdb,0xe3, 0xd9,0xe8,0xd9,0xee,0xd9,0xe8,0xd9,0xee,
                                  0xd9,0xe8,0xd9,0xee,0xd9,0xe8,0xd9,0xee};
 void put_full_stack(std::vector<u8> &v,u32 first,unsigned stride) {
     for(unsigned i=1;i<8;i+=2) {put(v,first+stride*i,0x8000000000000000ull,8);put(v,first+stride*i+8,0x3fff,2);}
 }
+
 // FXRSTOR's source: TOP 3, ST0 1.0, ST1 +0.0, ST2 +inf, ST3 2.0, ST4-7 empty (any payload),
 // pointers, MXCSR with a masked IE flag; the reserved fields hold junk the CI ignores.
 std::vector<u8> fx_image() {
@@ -102,6 +111,7 @@ std::vector<u8> fx_image() {
     for(unsigned i=0;i<8;++i)for(unsigned n=0;n<4;++n)put(v,160+16*i+4*n,0x01010101u*(4*i+n+1),4);
     return v;
 }
+
 const std::vector<u8> env_image=words({0x12340b7f,0x56783010,0x9abcffff,0x11223344,0x05ab0008,0x55667788,0xdead0010});
 const std::vector<case_t> &cases() {
     static const std::vector<case_t> list{
@@ -146,6 +156,7 @@ const std::vector<case_t> &cases() {
     };
     return list;
 }
+
 u32 entry(size_t n) { return fpe::entry(fpe::cases().size()+n); }
 void write_sources(XBOX::core &b) {
     const auto image=fx_image();
@@ -153,6 +164,7 @@ void write_sources(XBOX::core &b) {
     std::memcpy(b.ram_data()+env_source,env_image.data(),env_image.size());
 }
 }
+
 void prepare_fpe(XBOX::core &b) {
     const u64 descriptors[]{0x00cffa000000ffffull,0x00cff2000000ffffull};
     std::memcpy(b.ram_data()+0x4018,descriptors,sizeof descriptors);
@@ -181,6 +193,7 @@ void prepare_fpe(XBOX::core &b) {
         std::memcpy(b.ram_data()+fps::entry(n),bytes.data(),bytes.size());
     }
 }
+
 struct fpe_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int fpe_payload(void *ptr) {
     auto &t=*static_cast<fpe_context *>(ptr);auto &b=*t.board;auto &cpu=b.cpu;

@@ -21,6 +21,7 @@ constexpr u8 input_capabilities[20]{0, 20, 0xff, 0, 0xff, 0xff, 0xff, 0xff, 0xff
                                      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 constexpr u8 output_capabilities[6]{0, 6, 0xff, 0xff, 0xff, 0xff};
 }
+
 // Report: 0, its length, the digital buttons (up, down, left, right, start, back, left and right
 // stick clicks from bit 0), a reserved byte, the analog buttons A, B, X, Y, black and white and
 // the left and right triggers as 0-255, then the sticks' X and Y as signed 16-bit values, X
@@ -42,26 +43,31 @@ std::array<u8, gamepad::report_size> gamepad::controls() const {
     put(16, static_cast<i32>(axis(2, 32768)) - 32768); put(18, 32768 - static_cast<i32>(axis(3, 32768)));
     return r;
 }
+
 void gamepad::bus_reset() {
     device::bus_reset();
     reported = false;
     play_rumble({});
 }
+
 bool gamepad::configure(u8 value) {
     reported = false;
     return value <= 1;
 }
+
 std::span<const u8> gamepad::descriptor(u8 type, u8) const {
     if (type == 1) return device_descriptor;
     if (type == 2) return configuration_descriptor;
     return {};
 }
+
 // Output report: 0, its length (a Controller S ignores one that is not 6), then the left and
 // right motors' strengths.
 void gamepad::set_rumble(std::span<const u8> data) {
     if (data.size() < 6 || data[1] != 6) return;
     play_rumble({static_cast<u16>(data[2] | data[3] << 8), static_cast<u16>(data[4] | data[5] << 8)});
 }
+
 // The motors run at their strengths until the next report.
 void gamepad::play_rumble(std::array<u16, 2> strengths) {
     if (strengths == rumble) return;
@@ -72,6 +78,7 @@ void gamepad::play_rumble(std::array<u16, 2> strengths) {
     host->rumble.duration_ms = 0;
     host->rumble.seq++;
 }
+
 bool gamepad::request(const setup_packet &s, std::span<const u8> data, std::vector<u8> &reply) {
     const auto give = [&](std::span<const u8> bytes) {reply.assign(bytes.begin(),bytes.end());return true; };
     // XID vendor requests to the interface: the XID descriptor and the report capabilities.
@@ -86,6 +93,7 @@ bool gamepad::request(const setup_packet &s, std::span<const u8> data, std::vect
     if (s.request_type == 0x21 && s.request == 0x09 && s.value == 0x0200) { set_rumble(data); return true; }
     return false;
 }
+
 // The input endpoint reports when the controls change, and after configuration; between changes
 // it has nothing new and NAKs the poll.
 handshake gamepad::data_in(u8 endpoint, std::span<u8> data, u32 &count) {
@@ -97,6 +105,7 @@ handshake gamepad::data_in(u8 endpoint, std::span<u8> data, u32 &count) {
     std::copy_n(now.begin(), count, data.begin());
     return handshake::ack;
 }
+
 handshake gamepad::data_out(u8 endpoint, std::span<const u8> data) {
     if (endpoint != 2) return handshake::stall;
     set_rumble(data);

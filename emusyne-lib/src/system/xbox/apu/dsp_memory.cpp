@@ -15,6 +15,7 @@ bool in_mix_alias(kind model, u32 address) { return model == kind::general && ad
 // RAM at Y:0-FF and the ROM at Y:800-FFF; what answers at Y:100-7FF and Y:1000-1FFF is not known.
 constexpr u32 ep_y_decode = 0x1fff, ep_y_ram = 0x100, ep_y_rom = 0x800;
 }
+
 // The GP's memories are X:0-FFF, MIXBUF at X:1400-17FF and Y:0-7FF. Its Y bus decodes 12 address
 // bits and its X bus, below the peripherals, 14: Y repeats every 1000h words and X every 4000h.
 // At its other data addresses a read is zero and a write changes nothing.
@@ -25,10 +26,12 @@ void core::note_past_gp_memory(bool y_space, u32 address) {
         report_unmodelled("Xbox APU", y_space ? "GP Y data at Y:800-FFF (and its repeats), read as zero and written nowhere" :
                                              "GP X data outside its RAM and MIXBUF, read as zero and written nowhere", address);
 }
+
 bool core::host_logging() {
     static const bool on = [] {const char *v=std::getenv("EMUSYNE_APU_HOST_LOG");return v && *v && std::strcmp(v,"0")!=0; }();
     return on;
 }
+
 bool core::read_memory(u32 offset, u32 &value) const {
     if (offset & 3) return false;
     if (in_mix_alias(model, offset / 4)) value = mix[offset / 4 - mix_alias];
@@ -39,6 +42,7 @@ bool core::read_memory(u32 offset, u32 &value) const {
     else return false;
     return true;
 }
+
 bool core::write_memory(u32 offset, u32 value) {
     if (offset & 3) return false;
     value &= 0xffffff;
@@ -56,6 +60,7 @@ bool core::write_memory(u32 offset, u32 value) {
     } else return false;
     return true;
 }
+
 thread_local const std::array<u32, 0x1000> *core::program_view{};
 bool core::read_program(u32 address, u32 &value) const {
     if (address < program.size()) value = program_view ? (*program_view)[address] : program[address];
@@ -63,6 +68,7 @@ bool core::read_program(u32 address, u32 &value) const {
     else return false;
     return true;
 }
+
 // The encoder's ROM above the program RAM is not writable.
 bool core::write_program(u32 address, u32 value) {
     if (address >= program.size()) return false;
@@ -71,6 +77,7 @@ bool core::write_program(u32 address, u32 value) {
     if (word != value) { word = value; ++program_revision; note_program_change(1, 0); if (jit_code[address]) jit_program_changed(address); }
     return true;
 }
+
 bool core::read_data(bool ys, u32 address, u32 &value) const {
     if (ys) {
         if (model == kind::encoder) {
@@ -100,6 +107,7 @@ bool core::read_data(bool ys, u32 address, u32 &value) const {
     if (address >= 0xffffd4 && address <= 0xffffd7) return read_dma(address, value);
     return false;
 }
+
 bool core::write_data(bool ys, u32 address, u32 value) {
     value &= 0xffffff;
     if (ys) {

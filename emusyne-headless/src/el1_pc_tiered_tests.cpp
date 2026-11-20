@@ -172,6 +172,7 @@ int run(unsigned threshold, const std::string &scenario) {
     return result;
 }
 }
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     if (std::string(argv[1]) != "8" && std::string(argv[1]) != "64") return 2;

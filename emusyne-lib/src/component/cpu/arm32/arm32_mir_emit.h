@@ -30,6 +30,7 @@ MIR_reg_t arm32_mir<cpukind>::gr_ref(emit_state &S, u32 i) {
     }
     return S.gr[i];
 }
+
 template<armtype cpukind>
 MIR_op_t arm32_mir<cpukind>::guest_reg(emit_state &S, u32 i) { return R(gr_ref(S, i)); }
 template<armtype cpukind>
@@ -39,6 +40,7 @@ void arm32_mir<cpukind>::set_guest(emit_state &S, u32 i, MIR_op_t src) {
     e2(S, MIR_MOV, R(r), src);
     e3(S, MIR_AND, R(r), R(r), I(0xFFFF'FFFF));
 }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::writeback_guest(emit_state &S) {
     for (u32 i = 0; i < 16; i++) if (S.gr_dirty[i])
@@ -55,6 +57,7 @@ MIR_op_t arm32_mir<cpukind>::charge_const(emit_state &S, i64 v) {
     S.charge_consts.emplace(v, r);
     return R(r);
 }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::emit_charge(emit_state &S, i64 amt) {
     e3(S, MIR_ADD, R(S.clkr), R(S.clkr), charge_const(S, amt));
@@ -77,6 +80,7 @@ void arm32_mir<cpukind>::need_flags(emit_state &S) {
     BH(MIR_new_insn(ctx, MIR_MOV, R(S.rc), MB(MIR_T_U32, L.nzcv_rel + 8, S.hotr)));
     BH(MIR_new_insn(ctx, MIR_MOV, R(S.rv), MB(MIR_T_U32, L.nzcv_rel + 12, S.hotr)));
 }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::compose_cpsr(emit_state &S, MIR_reg_t dst) {
     need_flags(S);
@@ -87,6 +91,7 @@ void arm32_mir<cpukind>::compose_cpsr(emit_state &S, MIR_reg_t dst) {
     e3(S, MIR_LSH, R(S.t0), R(S.rc), I(29)); e3(S, MIR_OR, R(dst), R(dst), R(S.t0));
     e3(S, MIR_LSH, R(S.t0), R(S.rv), I(28)); e3(S, MIR_OR, R(dst), R(dst), R(S.t0));
 }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::writeback_flags(emit_state &S) {
     if (!S.flags_live) return;
@@ -95,6 +100,7 @@ void arm32_mir<cpukind>::writeback_flags(emit_state &S) {
     e2(S, MIR_MOV, MB(MIR_T_U32, L.nzcv_rel + 8, S.hotr), R(S.rc));
     e2(S, MIR_MOV, MB(MIR_T_U32, L.nzcv_rel + 12, S.hotr), R(S.rv));
 }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::block_exit(emit_state &S) {
     flush_charge(S);
@@ -213,6 +219,7 @@ void arm32_mir<cpukind>::emit_slow_read(emit_state &S, MIR_reg_t addr, u32 sz, M
     AP(S, MIR_new_insn_arr(ctx, MIR_CALL, 6, args));
     clk_reload(S);
 }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::emit_slow_write(emit_state &S, MIR_reg_t addr, MIR_reg_t val, u32 sz) {
     clk_sync_call(S);

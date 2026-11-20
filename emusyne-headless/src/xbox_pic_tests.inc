@@ -140,6 +140,7 @@ void prepare_pic(XBOX::core &b) {
     std::memcpy(b.ram_data()+0x1a600,smbus_unmask,sizeof smbus_unmask);
     std::memcpy(b.ram_data()+0x6200,smbus_handler,sizeof smbus_handler);
 }
+
 struct pic_context { XBOX::core *board; bool native; u32 checks{},failures{}; };
 int pic_payload(void *ptr) {
     auto &t=*static_cast<pic_context *>(ptr);auto &b=*t.board;auto &cpu=b.cpu;

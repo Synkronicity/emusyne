@@ -26,6 +26,7 @@ void relax() {
     __asm__ __volatile__("yield");
 #endif
 }
+
 void serve_request(core &b) {
     auto *r = b.apu_thread.request.load(std::memory_order_acquire);
     if (!r) return;
@@ -33,6 +34,7 @@ void serve_request(core &b) {
     else b.settle_pending_ram(r->physical, r->bytes, r->write);
     b.apu_thread.request.store(nullptr, std::memory_order_release);
 }
+
 void request_and_wait(core &b, core::apu_thread_t::request_t &r) {
     auto &t = b.apu_thread;
     t.requests++;
@@ -49,6 +51,7 @@ void request_and_wait(core &b, core::apu_thread_t::request_t &r) {
     }
 }
 }
+
 bool core::on_apu_thread() { return apu_thread_current; }
 
 void core::set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)(),
@@ -57,6 +60,7 @@ void core::set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, 
     apu_thread.setup = setup;
     apu_thread.nap = nap;
 }
+
 namespace {
 struct apu_waiter {
     core &b;
@@ -77,6 +81,7 @@ struct apu_waiter {
     }
 };
 }
+
 bool core::apu_gets_thread(bool say) {
     const i32 cores = WorkPool::performance_cores();
     if (const char *v = test_env("XBOX_APU_THREAD"); v && *v) return std::strcmp(v, "0") != 0;
@@ -85,6 +90,7 @@ bool core::apu_gets_thread(bool say) {
                                "(XBOX_APU_THREAD=1: its own thread)\n", cores);
     return false;
 }
+
 void core::start_apu_thread() {
     if (apu_thread.enabled || !dynamic.enabled || !apu_thread.wait) return;
     if (!apu_gets_thread(true)) return;
@@ -113,6 +119,7 @@ void core::start_apu_thread() {
         std::fprintf(stderr, "[xbox-apu] the APU's work and the ACI's streams run on their own thread (XBOX_APU_THREAD=0: not)\n");
     start_pull_job(); // TEMP
 }
+
 void core::stop_apu_thread() {
     stop_pull_job(); // TEMP
     if (!apu_thread.worker.joinable()) return;
@@ -146,10 +153,12 @@ void core::stop_apu_thread() {
         dynamic.host.counter_hz ? 1e3 * static_cast<f64>(apu_thread.sync_ticks) / static_cast<f64>(dynamic.host.counter_hz) : 0.0,
         static_cast<unsigned long long>(apu_thread.naps));
 }
+
 void core::reset_dsp_code() {
     APU::DSP::JIT::reset(apu.gp);
     APU::DSP::JIT::reset(apu.ep);
 }
+
 void core::finish_apu_thread_work() {
     auto &t = apu_thread;
     if (!t.enabled) return;
@@ -163,6 +172,7 @@ void core::finish_apu_thread_work() {
     }
     serve_apu_thread();
 }
+
 void core::rebase_apu_thread() {
     auto &t = apu_thread;
     if (!t.enabled) return;
@@ -175,6 +185,7 @@ void core::rebase_apu_thread() {
     t.epoch.fetch_add(1, std::memory_order_release);
     t.signal.store(t.signal.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
+
 void core::apu_thread_main() {
     apu_thread_current = true;
     if (apu_thread.setup) apu_thread.setup();
@@ -252,6 +263,7 @@ void core::apu_thread_main() {
         }
     }
 }
+
 // A driver halts the front end to edit the voice lists, which holds the voices.
 // On hardware that is microseconds of the CPU's time.
 bool core::apu_hold_frame(u64 step) {
@@ -272,12 +284,14 @@ bool core::apu_hold_frame(u64 step) {
     if ((now - h.began) * 1000 >= h.limit_ms * dynamic.host.counter_hz) { end_hold(); h.spent = true; return false; }
     return true;
 }
+
 void core::apu_publish_horizon(u64 now) {
     auto &t = apu_thread;
     if (now <= t.horizon.load(std::memory_order_relaxed)) return;
     t.horizon.store(now, std::memory_order_release);
     t.signal.store(t.signal.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
+
 void core::apu_poll_sync() {
     auto &t = apu_thread;
     if (!t.enabled || !t.poll_detected || t.async.load(std::memory_order_relaxed)) return;
@@ -297,6 +311,7 @@ void core::apu_poll_sync() {
     }
     if (began) t.sync_ticks += dynamic.host.counter() - began;
 }
+
 void core::apu_poll_note(u32 key, u32 value) {
     auto &t = apu_thread;
     if (!t.enabled) return;
@@ -320,11 +335,13 @@ void core::lock_apu() {
     t.cpu_wants_lock.store(false, std::memory_order_relaxed);
     if (began) t.lock_ticks += dynamic.host.counter() - began;
 }
+
 void core::unlock_apu() {
     if (!apu_thread.enabled) return;
     publish_apu_lines(false);
     apu_thread.lock.clear(std::memory_order_release);
 }
+
 void core::lock_apu_state() {
     auto &t = apu_thread;
     if (!t.enabled) return;
@@ -341,6 +358,7 @@ void core::lock_apu_state() {
     do wait(); while (t.state_lock.test_and_set(std::memory_order_acquire));
     if (began) t.lock_ticks += dynamic.host.counter() - began;
 }
+
 void core::unlock_apu_state() {
     auto &t = apu_thread;
     if (!t.enabled) return;
@@ -351,6 +369,7 @@ void core::unlock_apu_state() {
     }
     t.state_lock.clear(std::memory_order_release);
 }
+
 // A DSP's data words are single aligned words a running DSP changes under the CPU, as on hardware.
 bool core::apu_access_free(u32 offset, bool write) const {
     if (!apu_thread.enabled || apu_thread.lock_mode < 2 || APU::DSP::core::host_logging()) return false; // TEMP XBOX_APU_LOCK=0/1
@@ -361,6 +380,7 @@ bool core::apu_access_free(u32 offset, bool write) const {
     if (mode == 3 || (mode == 4 && write) || (mode == 5 && !write)) return false;
     return dsp_window && (offset & 0xffff) < (write ? 0xa000u : 0xe000u);
 }
+
 // What the DSPs run on: their memories' other stores and resets (the window's top), their FIFOs'
 // and DMA's tables and the sample clock.
 bool core::apu_write_stops_dsps(u32 offset) const {
@@ -370,6 +390,7 @@ bool core::apu_write_stops_dsps(u32 offset) const {
            (offset >= 0x2040 && offset <= 0x204c) || (offset >= 0x20d4 && offset <= 0x20e0) ||
            offset == APU::reg::se_control || offset == APU::reg::sample_count;
 }
+
 void core::publish_apu_lines(bool from_thread) {
     const bool apu_line = apu.irq(), aci_line = aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable);
     auto &t = apu_thread;
@@ -384,6 +405,7 @@ void core::publish_apu_lines(bool from_thread) {
     t.aci_line.store(aci_line, std::memory_order_relaxed);
     if (from_thread) t.irq_dirty.store(true, std::memory_order_release);
 }
+
 void core::serve_apu_thread() {
     serve_request(*this);
     auto &t = apu_thread;
@@ -419,14 +441,17 @@ bool core::apu_store_reads_back(u32 offset) {
        offset == 0x1508 || offset == 0x150c || (offset >= 0x2008 && offset <= 0x2028 && offset != r::sample_count)) return true; // halted setup
     return false;
 }
+
 bool core::apu_read_needs_no_sync(u32 offset) const {
     return (offset >= 0x20000 && offset < 0x22000) || offset == APU::reg::interrupt_status || offset == APU::reg::interrupt_enable ||
            (offset & ~3u) == APU::reg::fe_control || offset == APU::reg::boot_control_1510;
 }
+
 bool core::apu_stores_with_effects_pending() const {
     const auto &t = apu_thread;
     return static_cast<i32>(t.store_effect_head - t.store_tail.load(std::memory_order_acquire)) > 0;
 }
+
 bool core::apu_read_queued(u32 offset, u8 width, u32 &value) {
     auto &t = apu_thread;
     // What the front end's commands leave behind them.
@@ -445,6 +470,7 @@ bool core::apu_read_queued(u32 offset, u8 width, u32 &value) {
         }
     return false;
 }
+
 void core::apu_sync_stores() {
     auto &t = apu_thread;
     const u32 head = t.store_head;
@@ -458,6 +484,7 @@ void core::apu_sync_stores() {
     }
     if (began) t.store_sync_ticks += dynamic.host.counter() - began;
 }
+
 // The front end's commands: what they leave is what a driver reads next,
 // a selected voice, a list's top.
 void core::apu_sync_front_end() {
@@ -477,10 +504,12 @@ void core::apu_sync_front_end() {
     }
     if (began) t.fe_sync_ticks += dynamic.host.counter() - began;
 }
+
 void core::apu_kick() {
     auto &t = apu_thread;
     t.signal.store(t.signal.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
+
 // The ACI's stores are its acks and buffer indices: the pin follows at once, or an ISR that
 // acks and returns takes its interrupt again.
 void core::aci_store_async(u32 offset, u8 width, u32 value) {
@@ -488,6 +517,7 @@ void core::aci_store_async(u32 offset, u8 width, u32 value) {
     apu_sync_stores();
     update_aci_irq();
 }
+
 void core::apu_push_store(u8 kind, u32 offset, u8 width, u32 value) {
     auto &t = apu_thread;
     t.queued_stores++;
@@ -502,6 +532,7 @@ void core::apu_push_store(u8 kind, u32 offset, u8 width, u32 value) {
     t.store_published.store(t.store_head, std::memory_order_release);
     apu_kick();
 }
+
 bool core::apu_store_async(u32 offset, u8 width, u32 value) {
     auto &t = apu_thread;
     if (offset == APU::reg::interrupt_status || offset == APU::reg::interrupt_enable) {
@@ -550,6 +581,7 @@ bool core::apu_store_async(u32 offset, u8 width, u32 value) {
     apu_push_store(0, offset, width, value);
     return true;
 }
+
 void core::apu_thread_service(u64 at) {
     auto &t = apu_thread;
     t.service_at = at;
@@ -574,6 +606,7 @@ void core::apu_thread_service(u64 at) {
         t.walking.store(false, std::memory_order_release);
     }
 }
+
 void core::apu_set_async(bool on) {
     auto &t = apu_thread;
     if (!t.enabled || on == t.async.load(std::memory_order_relaxed)) return;
@@ -593,6 +626,7 @@ void core::apu_set_async(bool on) {
     unlock_apu_state();
     unlock_apu();
 }
+
 void core::apu_settle(u32 physical, u32 bytes, bool write) {
     if (!on_apu_thread()) { settle_pending_ram(physical, bytes, write); return; }
     if (!cpu.pending_ram(physical, bytes)) return;
@@ -600,12 +634,14 @@ void core::apu_settle(u32 physical, u32 bytes, bool write) {
     apu_thread_t::request_t r{physical, bytes, nullptr, write};
     request_and_wait(*this, r);
 }
+
 void core::apu_store_now(u32 physical, const void *data, u32 bytes) { device_write(physical, data, bytes); }
 i32 core::apu_store_kind(u32 physical, u32 bytes) const {
     const u8 watchers = ram_watchers(physical, bytes);
     namespace fm = X86::host_mmu;
     return watchers & fm::watch_gpu ? 1 : watchers & fm::watch_table ? 2 : watchers & fm::watch_code                                  ? 3 : 0;
 }
+
 bool core::apu_post_code_store(u32 physical, u32 bytes) {
     auto &t = apu_thread;
     const u32 head = t.code_store_head.load(std::memory_order_relaxed);
@@ -614,6 +650,7 @@ bool core::apu_post_code_store(u32 physical, u32 bytes) {
     t.code_store_head.store(head + 1, std::memory_order_release);
     return true;
 }
+
 void core::apu_store(u32 physical, const void *data, u32 bytes) {
     if (!on_apu_thread()) { apu_store_now(physical, data, bytes); return; }
     const i32 kind = apu_store_kind(physical, bytes);
@@ -627,6 +664,7 @@ void core::apu_store(u32 physical, const void *data, u32 bytes) {
     apu_thread_t::request_t r{physical, bytes, data, true};
     request_and_wait(*this, r);
 }
+
 void core::apu_store_back(u32 physical, u32 seen, u32 value) {
     if (seen == value) return;
     const i32 kind = apu_store_kind(physical, 4);
@@ -647,10 +685,12 @@ void core::apu_store_back(u32 physical, u32 seen, u32 value) {
     }
     apu_store(physical, &value, 4);
 }
+
 void core::apu_irq_changed() {
     if (on_apu_thread()) return;
     set_device_irq(irq_source::apu, apu.irq());
 }
+
 void core::apu_fail(access_kind kind, u32 address, u32 value, u8 width) {
     if (!on_apu_thread()) { fail(kind, address, value, width); return; }
     if (apu_thread.failed.load(std::memory_order_relaxed)) return;

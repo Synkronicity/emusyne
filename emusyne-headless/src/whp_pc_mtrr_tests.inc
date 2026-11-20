@@ -40,6 +40,7 @@ void prepare_mtrr(PC::core &b) {
     std::memcpy(b.ram_at(0)+0x300000,&old,4);
     std::memcpy(b.ram_at(0)+0x301000,&new_value,4);
 }
+
 u32 mtrr_test_flushes{}; // Harness-only observer of the cold full-flush callback.
 struct mtrr_context { PC::core *board; bool native; u32 checks{},failures{}; };
 int mtrr_payload(void *ptr) {

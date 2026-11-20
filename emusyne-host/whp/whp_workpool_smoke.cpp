@@ -86,6 +86,7 @@ int payload(void *) {
     return 0;
 }
 }
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         if (std::strlen(argv[1]) >= sizeof(diagnostic_path)) return 4;

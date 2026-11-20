@@ -2042,6 +2042,7 @@ void NVxx_renderer::count_busy(u64 start, u64 end) {
     if (end > from) gpu_busy_ns.add(static_cast<u64>(static_cast<f64>(end - from) * ctx->props.limits.timestampPeriod));
     busy_end = std::max(busy_end, end);
 }
+
 void NVxx_renderer::settle_reports(const std::vector<report_step> &steps, const u64 *samples) {
     for (const report_step &step : steps) switch (step.what) {
         case report_step::kind::samples:
@@ -2335,11 +2336,13 @@ bool renders_alike(const NVxx::graphics::draw_capture_t &a, const NVxx::graphics
     return a.prim == b.prim && a.count_zpass == b.count_zpass && same(a.stages, a.eye_vector) &&
            same(a.blend_color, a.raster);
 }
+
 bool culls_one_face(const NVxx::graphics::draw_capture_t &draw) {
     for (const auto &part : draw.parts)
         if (part.cull_face != draw.rs.cull_face) return false;
     return true;
 }
+
 bool reads_depth_texture(const NVxx::graphics::draw_capture_t &draw) {
     for (const auto &stage : draw.stages)
         if (NVxx::depth_texture_bits((stage.format >> 8) & 0xff)) return true;

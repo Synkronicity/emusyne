@@ -10,11 +10,13 @@ bool core::ide_dma_decodes(u16 port, u8 width) const {
     return (ide_pci.command & 1) && base && base <= 0xfff0 && (width == 1 || width == 2 || width == 4) &&
         port >= base && static_cast<u32>(port) + width <= base + 16;
 }
+
 void core::update_ide_irq() {
     const bool level = ata.irq() && (!ide_done_at || now() >= ide_done_at);
     if (level && !ata.sampled_irq) ata.bm[0].status |= 4;
     ata.sampled_irq = level; set_device_irq(irq_source::ide, level);
 }
+
 bool core::ide_dma_read(u16 port, u8 width, u32 &value) {
     value = 0;
     for (u8 n = 0; n < width; ++n) {
@@ -25,6 +27,7 @@ bool core::ide_dma_read(u16 port, u8 width, u32 &value) {
     }
     return true;
 }
+
 bool core::ide_dma_write(u16 port, u8 width, u32 value) {
     for (u8 n = 0; n < width; ++n) {
         const u8 offset = (port + n) & 15, reg = offset & 7, byte = value >> (n * 8);
@@ -49,6 +52,7 @@ bool core::ide_dma_write(u16 port, u8 width, u32 value) {
     }
     ide_transfer(); return true;
 }
+
 void core::ide_transfer() {
     auto &bm = ata.bm[0]; auto &drive = ata.drives[ata.selected];
     if (!(bm.status & 1) || !(bm.command & 1) || !drive.dma_pending) return;
@@ -109,6 +113,7 @@ void core::ide_transfer() {
     }
     update_ide_irq();
 }
+
 u64 core::ide_service_ticks(const ATA::core &drive, size_t first, size_t bytes) {
     // No drive moves the data faster than the bus at its transfer mode.
     if (drive_timing_mode != drive_timing::realistic)

@@ -38,6 +38,7 @@ template<class Check> void ac97_dma_tests(Check check) {
     check(!s.consume(2,&mem,read,sink) && s.remaining==4 && !s.transferred_words && mem.output.empty(),"failed payload read cannot fabricate samples or completion");
     s.write(11,1,0x1e);check(s.control==0x1c && s.remaining==0 && !s.loaded && !s.ahead.valid && s.status==1,"stream reset discards DMA and prefetch state");
 }
+
 template<class Check> void aci_dma_board_tests(XBOX::core &b,Check check) {
     b.reset();
     const auto pci=[&](u32 offset,u32 value){b.write_io(0xcf8,0x80003000|offset,4);b.write_io(0xcfc,value,4);};

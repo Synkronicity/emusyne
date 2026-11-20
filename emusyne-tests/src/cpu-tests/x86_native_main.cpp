@@ -43,6 +43,7 @@ static uint64_t native_test_unwind_return(uint64_t pc, const uint64_t *gprs) noe
     }
     return 0;
 }
+
 static LONG WINAPI report_native_test_crash(EXCEPTION_POINTERS *exception) {
     const auto &r = *exception->ExceptionRecord;
     const auto &c = *exception->ContextRecord;
@@ -97,9 +98,11 @@ static bool native_test_private_exec(uint64_t pc, void *) noexcept {
     }
     return false;
 }
+
 static uint64_t native_test_unwind_return(uint64_t pc, const uint64_t *gprs) noexcept {
     return sysv_unwind::return_pc(pc, gprs, &native_test_private_exec, nullptr);
 }
+
 static void report_native_test_crash(int sig, siginfo_t *info, void *opaque) {
     const auto &g = static_cast<ucontext_t *>(opaque)->uc_mcontext.gregs;
     Dl_info where{};

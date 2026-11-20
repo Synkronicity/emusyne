@@ -14,10 +14,12 @@ f32 as_float(u32 bits) {
     std::memcpy(&value, &bits, 4);
     return value;
 }
+
 vec4 constant_row(const std::array<u32, 192 * 4> &constants, u32 row) {
     return {as_float(constants[row * 4]), as_float(constants[row * 4 + 1]),
             as_float(constants[row * 4 + 2]), as_float(constants[row * 4 + 3])};
 }
+
 f32 dot3(const vec3 &a, const vec3 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 f32 dot4(const vec4 &a, const vec4 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
 vec3 xyz(const vec4 &v) { return {v[0], v[1], v[2]}; }
@@ -25,6 +27,7 @@ vec3 normalized(const vec3 &v) {
     const f32 length = std::sqrt(dot3(v, v));
     return length > 0.0f ? vec3{v[0] / length, v[1] / length, v[2] / length} : v;
 }
+
 vec3 add(const vec3 &a, const vec3 &b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
 vec3 scaled(const vec3 &a, f32 s) { return {a[0] * s, a[1] * s, a[2] * s}; }
 vec3 modulated(const vec3 &a, const vec3 &b) { return {a[0] * b[0], a[1] * b[1], a[2] * b[2]}; }
@@ -50,6 +53,7 @@ enum : u32 { fog_exp = 0x800, fog_exp2 = 0x801, fog_exp_abs = 0x802, fog_exp2_ab
 f32 shininess_exponent(const fixed_function_state &state) {
     return std::max(curve_exponent(&state.shininess[0]), 2.0f * curve_exponent(&state.shininess[3]));
 }
+
 f32 spot_exponent(const fixed_function_state::light &light) { return curve_exponent(&light.spot[0]); }
 
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter) {

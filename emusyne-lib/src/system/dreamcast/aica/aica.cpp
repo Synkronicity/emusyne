@@ -31,6 +31,7 @@ u32 rtc_fifo(u32 live) {
     if (g_rtc_replay == 2 && !g_rtc_fifo.empty()) { u32 v = g_rtc_fifo.front(); g_rtc_fifo.pop_front(); return v; }
     return live;
 }
+
 void rtc_fifo_record() { g_rtc_replay = 1; g_rtc_fifo.clear(); }
 void rtc_fifo_replay() { g_rtc_replay = 2; }
 #endif

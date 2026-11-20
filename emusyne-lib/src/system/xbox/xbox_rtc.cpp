@@ -9,8 +9,10 @@ u32 period(u8 control) {
     const u8 rate = control & 15;
     return !rate ? 0 : rate == 1 ? 128 : rate == 2              ? 256 : 1u << (rate - 1);
 }
+
 bool running(const MC146818::core &rtc) { return (rtc.ram[10] & 0x70) == 0x20; }
 }
+
 u64 core::rtc_deadline() const {
     constexpr u64 never = std::numeric_limits<i64>::max();
     if (!running(rtc)) return never;
@@ -23,11 +25,13 @@ u64 core::rtc_deadline() const {
     const auto cycles = (static_cast<unsigned __int128>(oscillator_due) * timing_hz + 32767) / 32768;
     return static_cast<u64>(std::min(static_cast<unsigned __int128>(never), cycles + rtc_clock.epoch));
 }
+
 void core::rtc_schedule() {
     const u64 due = rtc_deadline();
     schedule_deadline(due);
     cpu.refresh_scheduler_deadline();
 }
+
 void core::advance_rtc(u64 now) {
     if (!running(rtc)) { rtc.uip = false; return; }
     if (now < rtc_clock.epoch) return;
@@ -43,6 +47,7 @@ void core::advance_rtc(u64 now) {
     rtc.uip = !(rtc.ram[11] & 0x80) && ticks + 8 >= rtc_clock.update_due;
     set_irq(8, rtc.irq_active());
 }
+
 bool core::rtc_read(u16 port, u8 width, u32 &value) {
     if (width != 1 || (port != 0x71 && port != 0x73)) return false;
     advance_rtc(now());
@@ -50,6 +55,7 @@ bool core::rtc_read(u16 port, u8 width, u32 &value) {
     set_irq(8, rtc.irq_active()); rtc_schedule();
     return true;
 }
+
 bool core::rtc_write(u16 port, u8 width, u8 value) {
     if (width != 1) return false;
     // DSE's historical US rules and square-wave board routing are not modeled.

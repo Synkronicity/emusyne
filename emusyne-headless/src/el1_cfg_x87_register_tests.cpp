@@ -25,6 +25,7 @@ template<variants V> struct x86_region_test_access {
 };
 template<variants V> bool cfg_register_test_installed(core<V> &cpu,u32 entry,bool native) { return x86_region_test_access<V>::installed(cpu,entry,native); }
 }
+
 namespace {
 constexpr u32 pd=0x1000,pt=0x2000,code=0x10000,source=0x20000,done=0x24000;
 struct state {
@@ -44,11 +45,13 @@ u32 narrow(u64 wide,u32 rc){
     const volatile double d=std::bit_cast<double>(wide);const volatile float f=static_cast<float>(d);
     std::fesetround(saved);return std::bit_cast<u32>(static_cast<float>(f));
 }
+
 void copy_slot(state &s,u32 dst,u32 src){
     if(s.mask&(1u<<src)){s.wide[dst]=s.wide[src];s.mask|=1u<<dst;}
     else {s.narrow[dst]=s.narrow[src];s.mask&=~(1u<<dst);}
     s.raw&=~(1u<<dst);s.tag[dst]=s.tag[src];
 }
+
 int payload(void *ptr){
     auto &c=*static_cast<context*>(ptr);auto &pc=*c.pc;
     for(u32 index=0;index<(c.op=="chs"||c.op=="abs"?1u:7u);++index)
@@ -152,6 +155,7 @@ int payload(void *ptr){
     }
     return c.failures?1:0;
 }
+
 int run(bool ci,std::string_view op,u32 rc,bool packed,u32 stack_width,bool skip_load){
     const bool fault=op.ends_with("-fault"),rare=op.ends_with("-rare");
     if(fault)op.remove_suffix(6);else if(rare)op.remove_suffix(5);
@@ -204,6 +208,7 @@ int run(bool ci,std::string_view op,u32 rc,bool packed,u32 stack_width,bool skip
     const bool shutdown=el1::shutdown();el1::remove_pc_memory();delete machine;return status||!shutdown?1:0;
 }
 }
+
 int main(int argc,char **argv){
     if(argc!=4&&argc!=5)return 2;const std::string_view policy=argc==5?argv[4]:"none";const bool packed=policy.starts_with("packed");
     const u32 stack_width=policy=="packed-stack16"?16:policy=="packed-stack32"?32:0;const bool ci=std::string_view(argv[1])=="ci";

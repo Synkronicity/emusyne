@@ -11,12 +11,14 @@ void core::interrupt_boundary() {
     cpu.refresh_scheduler_deadline();
     dynamic_stop_now();
 }
+
 void core::update_intr() {
     pic[0].raise(2, pic[1].pending() != 0);
     const bool was = cpu.pin_INTR;
     cpu.pin_INTR = pic[0].pending() != 0;
     if (!was && cpu.pin_INTR) cpu.request_pending_interrupt_boundary();
 }
+
 void core::set_irq(u8 irq, bool asserted) {
     if (irq >= 16 || irq == 2) return;
     auto &mux = irq_pins[irq].mux;
@@ -26,6 +28,7 @@ void core::set_irq(u8 irq, bool asserted) {
     pic[irq >> 3].raise(irq & 7, mux.IF != 0);
     update_intr();
 }
+
 u8 core::device_irq_line(irq_source source) const {
     u8 line;
     switch (source) {
@@ -41,6 +44,7 @@ u8 core::device_irq_line(irq_source source) const {
     }
     return line && line < 16 && line != 2 ? line : 0xff;
 }
+
 void core::set_device_irq(irq_source source, bool asserted) {
     const u8 index = static_cast<u8>(source);
     if (index >= static_cast<u8>(irq_source::count)) return;
@@ -55,6 +59,7 @@ void core::set_device_irq(irq_source source, bool asserted) {
     pic[line >> 3].raise(line & 7, mux.IF != 0);
     update_intr();
 }
+
 void core::route_device_irqs() {
     for (u8 line = 0; line < 16; ++line) {
         if (line == 2) continue;
@@ -65,6 +70,7 @@ void core::route_device_irqs() {
     }
     update_intr();
 }
+
 bool core::irq_route_write(u8 offset, u32 value, u32 mask) {
     u32 &word = offset == 0x64 ? irq_routes.system : offset == 0x68 ? irq_routes.external : irq_routes.internal;
     const u32 next = (word & ~mask) | (value & mask);
@@ -76,6 +82,7 @@ bool core::irq_route_write(u8 offset, u32 value, u32 mask) {
     }
     word = next; route_device_irqs(); return true;
 }
+
 u8 core::acknowledge_irq() {
     const u8 line = pic[0].highest();
     count_irq(line);
@@ -90,6 +97,7 @@ u8 core::acknowledge_irq() {
     update_intr();
     return vector;
 }
+
 bool core::pic_read(u16 port, u8 width, u32 &value) {
     if (width != 1) return false;
     if (port == 0x4d0 || port == 0x4d1) value = pic[port & 1].level_mask;
@@ -102,6 +110,7 @@ bool core::pic_read(u16 port, u8 width, u32 &value) {
     }
     return true;
 }
+
 bool core::pic_write(u16 port, u8 width, u8 value) {
     if (width != 1) return false;
     if (port == 0x4d0 || port == 0x4d1) {
@@ -138,6 +147,7 @@ bool core::pm_decodes(u16 port, u8 width) const {
     const u32 base = lpc_bar & 0xffffff00;
     return (lpc_command & 1) && width && port >= base && static_cast<u32>(port) + width <= base + 256ull;
 }
+
 bool core::pm_read(u8 offset, u8 width, u32 &value) {
     if (offset < 0x24 || (offset >= 0x28 && offset < 0x2a)) return acpi_read(offset, width, value);
     if ((offset == 0x26 && (width == 1 || width == 2)) || (offset == 0x27 && width == 1)) {
@@ -163,6 +173,7 @@ bool core::pm_read(u8 offset, u8 width, u32 &value) {
     }
     return false;
 }
+
 bool core::pm_write(u8 offset, u8 width, u32 value) {
     if (offset < 0x24 || (offset >= 0x28 && offset < 0x2a)) return acpi_write(offset, width, value);
     if ((offset == 0x26 && (width == 1 || width == 2)) || (offset == 0x27 && width == 1)) {
@@ -195,12 +206,15 @@ bool core::pm_write(u8 offset, u8 width, u32 value) {
     tco_control = next;
     return true;
 }
+
 i32 core::gpio_output(u8 pin) const {
     return pin < gpio.size() && (gpio[pin].control & 0x0c) == 4 ? gpio[pin].control & 1 : -1;
 }
+
 u8 core::gpio_control(u8 pin) const {
     return pin < gpio.size() ? gpio[pin].control : 0xff;
 }
+
 bool core::gpio_level(u8 pin, bool &high) const {
     if (pin >= gpio.size()) return false;
     // Alternate functions can drive the pad themselves.
@@ -211,6 +225,7 @@ bool core::gpio_level(u8 pin, bool &high) const {
     high = gpio[pin].input;
     return true;
 }
+
 void core::update_gpio(u8 pin) {
     bool high;
     if (!gpio_level(pin, high)) return;
@@ -219,12 +234,14 @@ void core::update_gpio(u8 pin) {
     if (active && !p.active) p.latched = true;
     p.active = active;
 }
+
 void core::set_gpio_input(u8 pin, bool high) {
     if (pin >= gpio.size()) return;
     gpio[pin].input_known = true;
     gpio[pin].input = high;
     update_gpio(pin);
 }
+
 bool core::gpio_input_active(u8 pin, bool &active) const {
     bool high;
     if (!gpio_level(pin, high)) return false;

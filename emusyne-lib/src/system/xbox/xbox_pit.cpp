@@ -9,11 +9,13 @@ u64 core::pit_deadline() const {
     if (clocks == PIT8254::CHANNEL::never) return std::numeric_limits<i64>::max();
     return static_cast<u64>((static_cast<unsigned __int128>(pit_observed[0] + clocks) * timing_hz + pit_hz - 1) / pit_hz);
 }
+
 void core::pit_schedule() {
     const u64 due = pit_deadline();
     schedule_deadline(due);
     cpu.refresh_scheduler_deadline();
 }
+
 void core::advance_pit(u64 now) {
     const u64 clocks = static_cast<u64>(static_cast<unsigned __int128>(now) * pit_hz / timing_hz);
     for (u8 n = 0; n < 3; ++n) {
@@ -26,12 +28,14 @@ void core::advance_pit(u64 now) {
         }
     }
 }
+
 bool core::pit_read(u16 port, u8 width, u32 &value) {
     if (width != 1 || port == 0x43) return false; // control port is not a readable register
     advance_pit(now());
     if (!pit.ch[port & 3].configured) return false; // power-on count is undefined
     value = pit.read(port & 3); pit_schedule(); return true;
 }
+
 bool core::pit_write(u16 port, u8 width, u8 value) {
     if (width != 1) return false;
     const u8 selected = port & 3;

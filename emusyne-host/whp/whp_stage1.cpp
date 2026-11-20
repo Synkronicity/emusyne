@@ -32,9 +32,11 @@ public:
     }
 };
 }
+
 bool stage1_tables::valid_range(uint64_t va, size_t bytes) {
     return bytes && !((va | bytes) & 4095) && va < (1ull << 47) && bytes <= (1ull << 47) - va;
 }
+
 bool stage1_tables::initialize(void *pool, size_t bytes, uint64_t physical_base) {
     if (!pool || !bytes || ((reinterpret_cast<uintptr_t>(pool) | bytes | physical_base) & 4095) ||
         physical_base >= (1ull << 48) || bytes > (1ull << 48) - physical_base) return false;
@@ -46,17 +48,20 @@ bool stage1_tables::initialize(void *pool, size_t bytes, uint64_t physical_base)
     host_invalidation_pending_ = false;
     return allocate() != nullptr;
 }
+
 uint64_t *stage1_tables::allocate() {
     if (used_ == capacity_) return nullptr;
     auto *p = pool_ + 512 * used_++;
     for (size_t i = 0; i != 512; ++i) static_cast<volatile uint64_t *>(p)[i] = 0;
     return p;
 }
+
 uint64_t *stage1_tables::table(uint64_t descriptor) const {
     const uint64_t pa = descriptor & address_mask;
     if (pa < physical_ || pa - physical_ >= used_bytes()) return nullptr;
     return pool_ + (pa - physical_) / 8;
 }
+
 uint64_t *stage1_tables::directory_entry(uint64_t va, bool create, uint64_t &range_end) {
     auto *p = pool_;
     for (unsigned shift : {39u, 30u}) {
@@ -75,6 +80,7 @@ uint64_t *stage1_tables::directory_entry(uint64_t va, bool create, uint64_t &ran
     range_end = (va | (large_bytes - 1)) + 1;
     return &p[(va >> 21) & 511];
 }
+
 uint64_t *stage1_tables::leaf_table(uint64_t &entry, bool create, bool &allocation_failed) {
     if (entry & large_page) {
         auto *child = allocate();
@@ -96,6 +102,7 @@ uint64_t *stage1_tables::leaf_table(uint64_t &entry, bool create, bool &allocati
     }
     return table(entry);
 }
+
 bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, bool executable,
                        bool resident, bool large_backing) {
     if (!valid_range(va, bytes) || (pa & 4095) || pa >= (1ull << 48) || bytes > (1ull << 48) - pa) return false;
@@ -134,6 +141,7 @@ bool stage1_tables::map(uint64_t va, uint64_t pa, size_t bytes, bool writable, b
     }
     return true;
 }
+
 bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writable, bool resident) {
     if (!valid_range(va, bytes) || (writable && !readable)) return false;
     tlb_updates updates(bytes, resident, host_invalidation_pending_);
@@ -165,6 +173,7 @@ bool stage1_tables::protect(uint64_t va, size_t bytes, bool readable, bool writa
     }
     return true;
 }
+
 bool stage1_tables::unmap(uint64_t va, size_t bytes, bool resident) {
     if (!valid_range(va, bytes)) return false;
     tlb_updates updates(bytes, resident, host_invalidation_pending_);
@@ -190,6 +199,7 @@ bool stage1_tables::unmap(uint64_t va, size_t bytes, bool resident) {
     }
     return true;
 }
+
 bool stage1_tables::translate(uint64_t va, uint64_t &pa, uint64_t &flags) const {
     if (va >= (1ull << 47)) return false;
     const uint64_t *p = pool_;
@@ -211,6 +221,7 @@ bool stage1_tables::translate(uint64_t va, uint64_t &pa, uint64_t &flags) const 
     flags = entry & ~address_mask;
     return true;
 }
+
 uint64_t *stage1_tables::leaf_entry(uint64_t va) const {
     if (va >= (1ull << 47)) return nullptr;
     uint64_t *p = pool_;

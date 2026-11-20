@@ -38,18 +38,22 @@ bool follow_calls() {
     static const bool on = [] {const char *v=test_env("EMUSYNE_DSP_JIT_CALLS");return !v || std::strcmp(v,"0")!=0; }();
     return on;
 }
+
 bool chaining() {
     static const bool on = [] {const char *v=test_env("EMUSYNE_DSP_JIT_CHAIN");return !v || std::strcmp(v,"0")!=0; }();
     return on;
 }
+
 bool profiling() {
     static const bool on = [] {const char *v=std::getenv("EMUSYNE_DSP_PROFILE");return v && *v && std::strcmp(v,"0")!=0; }();
     return on;
 }
+
 bool tracing() {
     static const bool on = [] {const char *v=test_env("EMUSYNE_DSP_JIT_TRACE");return !v || std::strcmp(v,"0")!=0; }();
     return on;
 }
+
 bool diamonds(u32 region_pc) {
     static const i32 mode = [] {
         const char *v = test_env("EMUSYNE_DSP_JIT_DIAMOND");
@@ -59,6 +63,7 @@ bool diamonds(u32 region_pc) {
     }();
     return mode == -1 || (mode >= 0 && static_cast<u32>(mode) == region_pc);
 }
+
 constexpr u64 block_marker = static_cast<u64>(1) << 32;
 constexpr u32 dynamic_context = ~0u;
 
@@ -97,10 +102,12 @@ bool is_peripheral(u32 a) { return a >= 0xffff80; }
 bool peripheral_readable(kind model, u32 a) {
     return (a >= 0xffffb0 && a <= 0xffffb3) || a == 0xffffc5 || (model == kind::encoder && a == 0xffffca) || (a >= 0xffffd4 && a <= 0xffffd7);
 }
+
 bool peripheral_writable(kind model, u32 a) {
     return (a >= 0xffffb0 && a <= 0xffffb2) || a == 0xffffc4 || a == 0xffffc5 || (model == kind::encoder && a == 0xffffca) ||
            (a >= 0xffffd4 && a <= 0xffffd7);
 }
+
 bool control_register(u32 code) { return code >= 32; }
 // Mn values: linear, reverse carry, modulo and multiple wrap-around. The others are reserved.
 bool agu_mode(u32 m) {
@@ -109,11 +116,13 @@ bool agu_mode(u32 m) {
     const u32 wrap = m & 0x3fff;
     return (m & 0xc000) == 0x8000 && wrap && !(wrap & (wrap + 1));
 }
+
 u32 bit_reversed24(u32 v) {
     u32 r = 0;
     for (u32 n = 0; n < 24; ++n) if (v & (1u << n)) r |= 1u << (23 - n);
     return r;
 }
+
 bool changes_mode(const instruction &ins) {
     switch (ins.kind) {
         case op::movec: return (ins.flags & 1) || (ins.a + 32) == r_ssh || (ins.at.mode == operand::reg && control_register(ins.at.value));
@@ -126,6 +135,7 @@ bool changes_mode(const instruction &ins) {
         default: return false;
     }
 }
+
 // MOVE(C): W=1 writes the control register from the operand; W=0 reads the control register
 // into the operand's.
 i32 m_written(const instruction &ins) {
@@ -134,6 +144,7 @@ i32 m_written(const instruction &ins) {
     if (ins.at.mode != operand::reg || ins.at.value < r_m0 || ins.at.value >= r_m0 + 8 || ins.a + 32 == r_ssh) return -1;
     return static_cast<i32>(ins.at.value - r_m0);
 }
+
 bool m_write(const instruction &ins) { return m_written(ins) >= 0; }
 // SR's reserved bits 12 and 18 stay clear.
 bool static_mode(const instruction &ins, u32 sr, u32 &next) {
@@ -152,6 +163,7 @@ bool static_mode(const instruction &ins, u32 sr, u32 &next) {
     next = changed;
     return true;
 }
+
 bool is_call(const instruction &ins) {
     switch (ins.kind) {
         case op::jump: case op::branch: case op::bit_branch: return ins.flags & (ins.kind == op::bit_branch ? 2 : 1);
@@ -384,6 +396,7 @@ bool resident_registers() {
     static const bool on = [] {const char *v=test_env("EMUSYNE_DSP_JIT_RESIDENT");return v && std::strcmp(v,"0")!=0; }();
     return on;
 }
+
 struct emitter {
     core &dsp;
     state &jit;
@@ -3695,6 +3708,7 @@ void start_background(core &dsp, state &jit) {
         jit.async = false;
     }
 }
+
 void submit(core &dsp, state &jit, const request &q) {
     prepare_context(dsp, jit);
     auto input = std::make_unique<compile_input>();
@@ -3704,6 +3718,7 @@ void submit(core &dsp, state &jit, const request &q) {
     jit.worker->jobs.push_back({q, std::move(input), dsp.program_revision, !jsm::mir_code::host_thread});
     jit.worker->queued.fetch_add(1, std::memory_order_release);
 }
+
 std::vector<finished> take_finished(state &jit) {
     std::vector<finished> out;
     if (!jit.worker) return out;
@@ -3717,6 +3732,7 @@ state::~state() {
     worker.reset();
     if (ctx) { MIR_gen_finish(ctx); MIR_finish(ctx); }
 }
+
 bool flush_if_full(core &dsp, state &jit) {
     constexpr u32 max_modules = 1024, max_tables = 128;
     if (jit.worker || (jit.names < max_modules && jit.tables.size() < max_tables)) return false;
@@ -3738,6 +3754,7 @@ bool flush_if_full(core &dsp, state &jit) {
     dsp.jit_code.reset();
     return true;
 }
+
 void prepare_context(core &dsp, state &jit) {
     if (jit.ctx) return;
     jit.ctx = MIR_init2(nullptr, jsm::mir_code::allocator_for_this_thread());

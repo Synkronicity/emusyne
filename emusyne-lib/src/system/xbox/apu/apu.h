@@ -19,6 +19,7 @@ inline constexpr u32 gp_reset = 0x3fffc, ep_reset = 0x5fffc;
 inline constexpr u32 fe_method_mode = 0xe0, fe_halted = 0x80, fe_trapped = 0xe0;
 inline constexpr u32 se_counter_mode = 0x18;
 }
+
 struct core {
     FE::core front_end;
     u32 sample_counter{};

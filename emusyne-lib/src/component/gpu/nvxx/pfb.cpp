@@ -22,12 +22,14 @@ constexpr i32 pfb_index(u32 offset) {
         default: return -1;
     }
 }
+
 static_assert([] {
     for (u32 n = 0; n < core::pfb_boot_offsets.size(); ++n)
         if (pfb_index(core::pfb_boot_offsets[n]) != static_cast<i32>(n)) return false;
     return true;
 }());
 }
+
 bool core::pfb_read(u32 offset, u8 width, u32 &value) const {
     if (width != 4) return false;
     if ((offset >= 0x100240 && offset < 0x1002c0) || (offset >= 0x100300 && offset < 0x100320) || offset == 0x100324)
@@ -40,6 +42,7 @@ bool core::pfb_read(u32 offset, u8 width, u32 &value) const {
     value = pfb.controls[n];
     return true;
 }
+
 bool core::pfb_write(u32 offset, u8 width, u32 value) {
     if (width != 4) return false;
     if ((offset >= 0x100240 && offset < 0x1002c0) || (offset >= 0x100300 && offset < 0x100320) || offset == 0x100324)

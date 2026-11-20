@@ -120,6 +120,7 @@ struct ins_t;
 [[gnu::always_inline]] static inline void sh4_ram_wr(void *ram, u32 off, const void *src, u32 len) {
     memcpy(static_cast<u8 *>(ram) + off, src, len);
 }
+
 [[gnu::always_inline]] static inline void sh4_ram_rd(void *dst, const void *ram, u32 off, u32 len) {
     memcpy(dst, static_cast<const u8 *>(ram) + off, len);
 }

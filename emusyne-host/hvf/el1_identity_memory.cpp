@@ -47,6 +47,7 @@ template<class Visit> bool regions(Visit visit) {
         cursor = address + bytes;
     }
 }
+
 bool add_containing(void *pointer) {
     const auto wanted = reinterpret_cast<uint64_t>(pointer);
     bool found = false;
@@ -239,6 +240,7 @@ void *reserve(size_t bytes, uint64_t preferred) {
     }
     return memory;
 }
+
 std::vector<span> intersections(uint64_t address, size_t bytes) {
     std::vector<span> result;
     if (!bytes || address + bytes < address) return result;
@@ -250,6 +252,7 @@ std::vector<span> intersections(uint64_t address, size_t bytes) {
     }
     return result;
 }
+
 bool contains(uint64_t address, size_t bytes) {
     if (!bytes) return false;
     std::lock_guard lock(owned_lock);
@@ -257,10 +260,12 @@ bool contains(uint64_t address, size_t bytes) {
         if (address >= s.address && bytes <= s.bytes && address - s.address <= s.bytes - bytes) return true;
     return false;
 }
+
 std::vector<span> snapshot() {
     std::lock_guard lock(owned_lock);
     return owned;
 }
+
 void restore(std::vector<span> inventory) {
     std::lock_guard lock(owned_lock);
     owned = std::move(inventory);

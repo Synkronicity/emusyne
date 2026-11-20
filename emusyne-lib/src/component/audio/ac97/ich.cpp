@@ -5,13 +5,16 @@ namespace {
 bool access(u8 offset, u8 width) {
     return (width == 1 || width == 2 || width == 4) && !(offset & (width - 1));
 }
+
 u32 byte_mask(u8 width) { return width == 4 ? 0xffffffffu : (1u << (8 * width)) - 1; }
 }
+
 bool stream::irq() const {
     return ((status & status::last_complete) && (control & 4)) ||
            ((status & status::buffer_complete) && (control & 16)) ||
            ((status & status::fifo_error) && (control & 8));
 }
+
 bool stream::read(u8 offset, u8 width, u32 &value) const {
     if (!access(offset, width) || offset + width > 12) return false;
     u32 word;
@@ -23,6 +26,7 @@ bool stream::read(u8 offset, u8 width, u32 &value) const {
     }
     value = (word >> ((offset & 3) * 8)) & byte_mask(width); return true;
 }
+
 bool stream::write(u8 offset, u8 width, u32 value) {
     if (!access(offset, width) || offset + width > 12) return false;
     const bool touches_control = offset <= 11 && offset + width > 11;
@@ -55,6 +59,7 @@ bool stream::write(u8 offset, u8 width, u32 value) {
     }
     return true;
 }
+
 bool link::read(u8 offset, u8 width, u32 summaries, u32 &value) {
     if (!access(offset, width)) return false;
     u32 word;
@@ -65,6 +70,7 @@ bool link::read(u8 offset, u8 width, u32 summaries, u32 &value) {
     else return false;
     value = (word >> ((offset & 3) * 8)) & byte_mask(width); return true;
 }
+
 bool link::write(u8 offset, u8 width, u32 value, codec &device) {
     if (!access(offset, width)) return false;
     const u32 mask = byte_mask(width) << ((offset & 3) * 8), bits = (value << ((offset & 3) * 8)) & mask;
@@ -84,12 +90,14 @@ bool link::write(u8 offset, u8 width, u32 value, codec &device) {
     }
     return false;
 }
+
 bool link::read_codec(u8 offset, u8 width, u32 &value, const codec &device) {
     if (width != 2 || (offset & 1) || offset >= 0x80) return false;
     u16 response = 0xffff;
     if (!ready() || !device.read(offset, response)) { sticky_status |= read_timeout; response = 0xffff; }
     semaphore = false; value = response; return true;
 }
+
 bool link::write_codec(u8 offset, u8 width, u32 value, codec &device) {
     if (width != 2 || (offset & 1) || offset >= 0x80) return false;
     if (ready() && !device.write(offset, static_cast<u16>(value))) return false;

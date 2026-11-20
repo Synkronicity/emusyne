@@ -27,6 +27,7 @@ const environment_settings &environment() {
     }();
     return settings;
 }
+
 mode current_mode(const core &dsp) {
     const auto &c = dsp.cpu;
     mode m;
@@ -36,6 +37,7 @@ mode current_mode(const core &dsp) {
     m.m = c.m;
     return m;
 }
+
 bool matches(const core &dsp, const entry &e) {
     const auto &c = dsp.cpu;
     if (e.rep_resume != (c.repeat_left != 0) || (e.rep_resume && e.rep_word != c.repeat_opcode)) return false;
@@ -54,15 +56,18 @@ bool matches(const core &dsp, const entry &e) {
     }
     return true;
 }
+
 void rebuild_code_words(core &dsp, state &jit) {
     dsp.jit_code.reset();
     for (const auto &r : jit.regions) if (r->valid) for (u32 w : r->words) if (w < 0x1000) dsp.jit_code.set(w);
 }
+
 bool table_entry(const entry &e) { return e.stack.empty() && !e.rep_resume && !e.vector && e.pc < 0x2000; }
 bool same_request(const request &a, const request &b) {
     return a.pc == b.pc && a.key == b.key && a.loop_top == b.loop_top && a.rep_resume == b.rep_resume && a.rep_word == b.rep_word &&
            a.vector == b.vector;
 }
+
 void add_entries(state &jit, region &r) {
     for (const auto &e : r.entries) {
         jit.at[e->pc & 0x1fff].push_back(e.get());
@@ -71,6 +76,7 @@ void add_entries(state &jit, region &r) {
         if (slot.code == jit.return_stub) slot = {r.code, static_cast<i64>(e->index)};
     }
 }
+
 void remove_entries(state &jit, region &r) {
     for (const auto &e : r.entries) {
         if (jit.last[e->pc & 0x1fff] == e.get()) jit.last[e->pc & 0x1fff] = nullptr;
@@ -90,11 +96,13 @@ void load_shadow(core &shadow, const core &dsp) {
     shadow.dma = dsp.dma; shadow.program_revision = dsp.program_revision;
     shadow.reset_control = dsp.reset_control;
 }
+
 template<class T> bool differ(const char *name, const T &a, const T &b, std::string &report) {
     if (a == b) return false;
     char t[160]; std::snprintf(t, sizeof t, "  %s: jit %llx interpreter %llx\n", name, (unsigned long long)a, (unsigned long long)b);
     report += t; return true;
 }
+
 template<size_t N> bool differ_array(const char *name, const std::array<u32, N> &a, const std::array<u32, N> &b, std::string &report) {
     bool any = false; u32 shown = 0;
     for (size_t i = 0; i < N; ++i) if (a[i] != b[i]) {
@@ -103,6 +111,7 @@ template<size_t N> bool differ_array(const char *name, const std::array<u32, N> 
     }
     return any;
 }
+
 std::string compare(const core &jit_core, const core &shadow) {
     std::string report;
     const auto &a = jit_core.cpu, &b = shadow.cpu;
@@ -143,6 +152,7 @@ std::string compare(const core &jit_core, const core &shadow) {
     differ("dma.done_at", da.done_at, db.done_at, report);
     return report;
 }
+
 void listing(const core &dsp, u32 from, u32 count) {
     for (u32 pc = from, n = 0; n < count; ++n) {
         u32 word = 0;
@@ -184,6 +194,7 @@ dispatch_table &state::table_for(const mode &key) {
     tables.push_back(std::move(t));
     return *tables.back();
 }
+
 void report_regions(const core &dsp, const char *name, u32 top) {
     if (!dsp.jit) return;
     std::vector<const region *> order;
@@ -199,6 +210,7 @@ void report_regions(const core &dsp, const char *name, u32 top) {
                      r.entries.size(), r.valid ? "" : " (set aside)");
     }
 }
+
 void report_profile(const core &dsp, const char *name, u32 top) {
     if (!dsp.jit) return;
     struct row { const region *r; u32 block; u64 instructions; u32 bytes; };
@@ -239,6 +251,7 @@ void report_profile(const core &dsp, const char *name, u32 top) {
         std::fprintf(stderr, "\n");
     }
 }
+
 void reset(core &dsp) {
     if (!dsp.jit) return;
     auto fresh = std::make_shared<state>();
@@ -247,6 +260,7 @@ void reset(core &dsp) {
     dsp.jit = std::move(fresh);
     start_background(dsp, *dsp.jit);
 }
+
 void enable(core &dsp, bool check, bool abort_on_mismatch) {
     auto jit = std::make_shared<state>();
     jit->enabled = true; jit->check = check;
@@ -327,6 +341,7 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
         return true;
     }
 }
+
 template bool core::jit_run<false, false>(u64, u64 &, u32 &);
 template bool core::jit_run<false, true>(u64, u64 &, u32 &);
 template bool core::jit_run<true, false>(u64, u64 &, u32 &);
@@ -351,6 +366,7 @@ bool core::jit_compile_now(u32 pc) {
     jit_frame_start();
     return false;
 }
+
 void core::jit_frame_start() {
     auto &j = *jit;
     flush_if_full(*this, j);
@@ -414,6 +430,7 @@ void core::jit_frame_start() {
     j.queue.clear();
     if (changed) rebuild_code_words(*this, j);
 }
+
 void core::jit_program_words_changed() {
     auto &j = *jit;
     j.checked_revision = ~0ull;
@@ -426,6 +443,7 @@ void core::jit_program_words_changed() {
     if (any) rebuild_code_words(*this, j);
     j.program_changed = true;
 }
+
 void core::jit_mark_checked(u32 pc) {
     auto &j = *jit;
     j.checked_sites[pc & 0x1fff].store(true, std::memory_order_relaxed);
@@ -437,6 +455,7 @@ void core::jit_mark_checked(u32 pc) {
     }
     if (any) rebuild_code_words(*this, j);
 }
+
 void core::jit_program_changed(u32 address) {
     auto &j = *jit;
     j.checked_revision = ~0ull;
@@ -465,6 +484,7 @@ void count_helper(core *dsp, u32 helper) { ++dsp->jit->stats.helpers[helper]; }
 void count_helper(core *, u32) {}
 #endif
 }
+
 extern "C" {
 u64 xbox_dsp_jit_read_peripheral(core *dsp, u64 address, u64 instructions) {
     count_helper(dsp, 0);
@@ -473,6 +493,7 @@ u64 xbox_dsp_jit_read_peripheral(core *dsp, u64 address, u64 instructions) {
     if (!dsp->read_data(false, static_cast<u32>(address), value)) return helper_failed;
     return value;
 }
+
 u64 xbox_dsp_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instructions, u64 word) {
     count_helper(dsp, 1);
     dsp->cpu.instructions = instructions; dsp->retire_dma();
@@ -483,6 +504,7 @@ u64 xbox_dsp_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instruc
     }
     return dsp->dma.starts != starts || dsp->cpu.frame_wait ? helper_exit_after : helper_ok;
 }
+
 u64 xbox_dsp_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word) {
     count_helper(dsp, 2);
     core::fault why = core::fault::none;
@@ -492,6 +514,7 @@ u64 xbox_dsp_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word) {
     }
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
+
 u64 xbox_dsp_jit_read_register(core *dsp, u64 code, u64 word) {
     count_helper(dsp, 3);
     core::fault why = core::fault::none;
@@ -502,6 +525,7 @@ u64 xbox_dsp_jit_read_register(core *dsp, u64 code, u64 word) {
     }
     return (static_cast<u64>(dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok) << 32) | (value & 0xffffff);
 }
+
 u64 xbox_dsp_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
     count_helper(dsp, 4);
 #if defined(XBOX_DIAG)
@@ -520,6 +544,7 @@ u64 xbox_dsp_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
     }
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
+
 u64 xbox_dsp_jit_loop_step(core *dsp, u64 ft, u64 word) {
     count_helper(dsp, 5);
     auto &c = dsp->cpu;
@@ -537,10 +562,12 @@ u64 xbox_dsp_jit_loop_step(core *dsp, u64 ft, u64 word) {
     }
     return next & 0xffffff;
 }
+
 u64 xbox_dsp_jit_return_step(core *dsp, u64 next, u64 word) {
     note_call_at_loop_end();
     return xbox_dsp_jit_loop_step(dsp, next, word);
 }
+
 u64 xbox_dsp_jit_pull(core *dsp, u64 word) {
     count_helper(dsp, 6);
     core::fault why = core::fault::none;
@@ -551,6 +578,7 @@ u64 xbox_dsp_jit_pull(core *dsp, u64 word) {
     }
     return (static_cast<u64>(dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok) << 32) | (ssh & 0xffffff);
 }
+
 u64 xbox_dsp_jit_rti(core *dsp, u64 word) {
     count_helper(dsp, 7);
     core::fault why = core::fault::none;
@@ -561,6 +589,7 @@ u64 xbox_dsp_jit_rti(core *dsp, u64 word) {
     }
     return (static_cast<u64>(dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok) << 32) | next;
 }
+
 u64 xbox_dsp_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 word) {
     count_helper(dsp, 8);
 #if defined(XBOX_DIAG)
@@ -574,6 +603,7 @@ u64 xbox_dsp_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 
     }
     return value & 0xffffff;
 }
+
 u64 xbox_dsp_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instructions, u64 word) {
     count_helper(dsp, 9);
 #if defined(XBOX_DIAG)
@@ -587,6 +617,7 @@ u64 xbox_dsp_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instru
     }
     return dsp->dma.starts != starts || dsp->cpu.frame_wait ? helper_exit_after : helper_ok;
 }
+
 u64 xbox_dsp_jit_read_program(core *dsp, u64 address, u64 word) {
     count_helper(dsp, 10);
     u32 value = 0;
@@ -596,6 +627,7 @@ u64 xbox_dsp_jit_read_program(core *dsp, u64 address, u64 word) {
     }
     return value & 0xffffff;
 }
+
 u64 xbox_dsp_jit_write_program(core *dsp, u64 address, u64 value, u64 word) {
     count_helper(dsp, 11);
     auto &j = *dsp->jit;
@@ -606,6 +638,7 @@ u64 xbox_dsp_jit_write_program(core *dsp, u64 address, u64 value, u64 word) {
     }
     return j.program_changed ? helper_exit_after : helper_ok;
 }
+
 __attribute__((noinline)) void xbox_dsp_jit_driver_frame() { asm volatile("" ::: "memory"); }
 u64 xbox_dsp_jit_reset_peripherals(core *dsp, u64 instructions) {
     count_helper(dsp, 12);
@@ -613,6 +646,7 @@ u64 xbox_dsp_jit_reset_peripherals(core *dsp, u64 instructions) {
     dsp->dma = core::dma_state{};
     return 0;
 }
+
 // The hardware loop's end: its count run out, ENDDO, BRK.
 u64 xbox_dsp_jit_end_loop(core *dsp, u64 word) {
     count_helper(dsp, 13);
@@ -623,6 +657,7 @@ u64 xbox_dsp_jit_end_loop(core *dsp, u64 word) {
     }
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
+
 u64 xbox_dsp_jit_spin(core *dsp, u64 instructions, i64 left, u64 period) {
     count_helper(dsp, 14);
     const auto &d = dsp->dma;

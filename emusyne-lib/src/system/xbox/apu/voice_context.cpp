@@ -24,6 +24,7 @@ field destination(u32 method) {
     }
 }
 }
+
 bool core::accepts(u32 method, u32 value) {
     if (method & 3) return false;
     if (method == 0x120) return !(value & ~0x3ffffu) && ((value & 0xffff) < count || (value & 0xffff) == 0xffff);
@@ -35,6 +36,7 @@ bool core::accepts(u32 method, u32 value) {
     if (method == 0x2fc) return value <= 1;
     return destination(method).mask != 0;
 }
+
 bool core::command(u32 method, u32 value, u32 table, void *context,
                    bool (*read)(void *, u64, u32 &), bool (*write)(void *, u64, u32)) {
     if (!accepts(method, value)) return false;

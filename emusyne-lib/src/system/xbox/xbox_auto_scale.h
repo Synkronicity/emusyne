@@ -14,28 +14,34 @@ inline u32 scale_step_below(u32 sixths) {
     for (u32 step : scale_steps) if (step < sixths) below = step;
     return below;
 }
+
 inline u32 scale_step_above(u32 sixths) {
     for (u32 step : scale_steps) if (step > sixths) return step;
     return scale_steps[scale_steps_count - 1];
 }
+
 inline u32 scale_step_covering(u32 sixths) {
     for (u32 step : scale_steps) if (step >= sixths) return step;
     return scale_steps[scale_steps_count - 1];
 }
+
 inline u32 scale_step_fitting(f32 shown) {
     for (u32 step : scale_steps)
         if (static_cast<f32>(step) / 6.0f >= shown - 0.1f) return step;
     return scale_steps[scale_steps_count - 1];
 }
+
 inline u32 scale_sixth_fitting(f32 shown) {
     const u32 sixths = static_cast<u32>(std::max(6.0f, std::ceil(shown * 6.0f - 0.05f)));
     return std::min(sixths, scale_step_fitting(shown));
 }
+
 inline u32 render_scale_option_sixths(i32 value) {
     if (value >= 1 && value <= 8) return static_cast<u32>(value) * 6;
     if (value == 109 || value == 110) return static_cast<u32>(value - 100);
     return 0;
 }
+
 inline constexpr i32 render_scale_auto_quality = 99;
 inline bool render_scale_option_known(i32 value) {
     return value == 0 || value == render_scale_auto_quality || render_scale_option_sixths(value);

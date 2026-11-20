@@ -15,6 +15,7 @@ constexpr uint64_t preferred = 0xD0ull << 32;
 uintptr_t base{};
 size_t bytes{};
 }
+
 bool initialize() {
     if (base) return true;
     mi_collect(true);
@@ -46,6 +47,7 @@ bool initialize() {
                  memory, bytes);
     return true;
 }
+
 bool register_current_allocations() {
     // Worker heaps and their TLD are allocated directly from the OS, outside
     // the allocator's segment/arena membership query.
@@ -64,9 +66,11 @@ bool register_current_allocations() {
     // The allocator's OS tag 100 collides with macOS's IOACCELERATOR tag.
     return identity_memory::capture_allocator(&mi_is_in_heap_region);
 }
+
 bool contains(uintptr_t address, size_t length) {
     return base && length && address >= base && length <= bytes && address - base <= bytes - length;
 }
+
 size_t capacity_bytes() { return capacity; }
 }
 #else

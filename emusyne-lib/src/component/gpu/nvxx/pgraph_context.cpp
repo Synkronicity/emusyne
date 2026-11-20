@@ -9,6 +9,7 @@ bool graphics_context::read(u32 offset, u32 &value) const {
         default: return false;
     }
 }
+
 bool graphics_context::write(u32 offset, u32 value) {
     switch (offset) {
         case 0x144: control = value; return true;

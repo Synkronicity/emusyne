@@ -28,6 +28,7 @@ template<uint32_t Polynomial> constexpr auto make_tables() {
     }
     return t;
 }
+
 inline constexpr auto ieee = make_tables<0xedb88320u>();
 inline constexpr auto castagnoli = make_tables<0x82f63b78u>();
 inline uint32_t wide(uint32_t state, uint64_t word, const auto &table) {
@@ -37,6 +38,7 @@ inline uint32_t wide(uint32_t state, uint64_t word, const auto &table) {
            table[3][(word >> 32) & 255] ^ table[2][(word >> 40) & 255] ^
            table[1][(word >> 48) & 255] ^ table[0][word >> 56];
 }
+
 template<bool Accelerated = true>
 inline uint64_t append(uint64_t state, const void *data, size_t size) {
     const auto *p = static_cast<const uint8_t *>(data);
@@ -68,6 +70,7 @@ inline uint64_t append(uint64_t state, const void *data, size_t size) {
     return static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << 32);
 #endif
 }
+
 inline uint64_t append_byte(uint64_t state, uint8_t value) {
     return append(state, &value, 1);
 }

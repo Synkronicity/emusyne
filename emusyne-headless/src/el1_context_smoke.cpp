@@ -365,9 +365,11 @@ int code_probe_payload(void *opaque) {
     }
     return s.failures ? 1 : 0;
 }
+
 bool code_probe_unexpected_fault(void *, uint64_t, uint64_t, el1::fault_context &) {
     return false;
 }
+
 int run_code_probe() {
     if (!el1::code_memory::initialize()) return 1;
     const el1::resident_memory_backend backend{nullptr, &code_probe_unexpected_fault};
@@ -415,6 +417,7 @@ int async_code_payload(void *opaque) {
     }
     return s.failures ? 1 : 0;
 }
+
 int run_async_code_probe() {
     if (!el1::code_memory::initialize()) return 1;
     const el1::resident_memory_backend backend{nullptr, &code_probe_unexpected_fault};
@@ -467,6 +470,7 @@ int service_reply(void *opaque, void *payload) noexcept {
     asm volatile("msr fpcr, %0\n msr fpsr, %1" :: "r"(fpcr), "r"(fpsr));
     return 37;
 }
+
 int service_probe_payload(void *opaque) {
     auto &s = *static_cast<service_probe *>(opaque);
     auto check = [&](bool ok) {
@@ -502,6 +506,7 @@ int service_probe_payload(void *opaque) {
     check(s.calls == calls); // invalid operations/pointers never call host code
     return s.failures ? 1 : 0;
 }
+
 int run_service_probe() {
     // A real startup allocation precedes the explicit arena. Its segment's
     // metadata page must be retained even though mimalloc looks up (p - 1).
@@ -583,6 +588,7 @@ int run_service_probe() {
     mi_free(startup);
     return rc || s.checks != 400 || s.failures || s.calls != 128 ? 1 : 0;
 }
+
 int heap_probe_payload(void *opaque) {
     auto &s = *static_cast<heap_probe *>(opaque);
     for (size_t n = 0; n < s.count; ++n) {
@@ -606,6 +612,7 @@ int heap_probe_payload(void *opaque) {
     if (overflow) mi_free(overflow);
     return s.failures ? 1 : 0;
 }
+
 int run_heap_probe(bool host_only) {
     if (!el1::heap_memory::initialize()) return 1;
     const el1::resident_memory_backend backend{nullptr, &code_probe_unexpected_fault};

@@ -45,6 +45,7 @@ static void dc_sq_flush_ram(void *ptr, u32 naddr, const u8 *sq) {
     SH4::sh4_ram_wr(th->RAM, naddr & 0xFF'FFFF, sq, 32);
     if (th->cpu.cached_mode) th->cpu.dma_wrote_code(naddr & 0xFF'FFFF, 32);
 }
+
 static void dc_sq_flush_pvr(void *ptr, u32 naddr, const u8 *sq) {
     auto *th = static_cast<core *>(ptr);
     if ((naddr & 0x01FF'FFE0) < 0x0080'0000) {
@@ -54,6 +55,7 @@ static void dc_sq_flush_pvr(void *ptr, u32 naddr, const u8 *sq) {
     for (u32 i = 0; i < 8; i++)
         th->mainbus_write<4, false>(naddr + (i << 2), *reinterpret_cast<const u32 *>(sq + (i << 2)));
 }
+
 static bool dc_sq_flush_phys(void *ptr, u32 naddr, const u8 *sq) {
     auto *th = static_cast<core *>(ptr);
     u32 addr = naddr & 0x1FFF'FFFF;
@@ -68,6 +70,7 @@ static bool dc_sq_flush_phys(void *ptr, u32 naddr, const u8 *sq) {
     }
     return false;
 }
+
 static void dc_sq_select(void *ptr, u8 sq, u32 qacr) {
     auto *th = static_cast<core *>(ptr);
     u32 area = qacr >> 2; // naddr[28:26]: 3 = RAM, 4 = PVR; else generic
@@ -118,6 +121,7 @@ void core::run_block(u64 num) {
     dbg_t_sh4 += dbg_now_ns() - _t0;
 #endif
 }
+
 template void core::run_block<false>(u64 num);
 template void core::run_block<true>(u64 num);
 

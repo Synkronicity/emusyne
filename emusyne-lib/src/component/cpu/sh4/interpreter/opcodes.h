@@ -16,6 +16,7 @@ static inline f32 sh4_sqrtf(f32 x) {
     return sqrtf(x);
 #endif
 }
+
 static inline f64 sh4_sqrt(f64 x) {
 #if defined(__aarch64__)
     asm("fsqrt %d0, %d0" : "+w"(x)); return x;

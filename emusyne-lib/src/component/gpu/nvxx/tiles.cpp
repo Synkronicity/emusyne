@@ -16,6 +16,7 @@ bool tile_bank::read(u32 offset, u32 &value) const {
     if (offset == 0xe4) { value = compression_offset; return true; }
     return false;
 }
+
 bool tile_bank::write(u32 offset, u32 value) {
     if (offset & 3) return false;
     if (offset < 0x80) {
@@ -37,6 +38,7 @@ bool tile_bank::write(u32 offset, u32 value) {
     }
     return false;
 }
+
 bool tile_bank::compressed(u32 address) const {
     for (u32 i = 0; i < regions.size(); ++i) {
         const auto &r = regions[i];

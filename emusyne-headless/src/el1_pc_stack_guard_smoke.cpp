@@ -20,22 +20,26 @@ constexpr u32 overflow_phys = 0x1a000;
 void put32(PC::core &pc, u32 at, u32 value) {
     std::memcpy(pc.ram_at(at), &value, sizeof value);
 }
+
 u32 get32(PC::core &pc, u32 at) {
     u32 value{};
     std::memcpy(&value, pc.ram_at(at), sizeof value);
     return value;
 }
+
 u16 get16(PC::core &pc, u32 at) {
     u16 value{};
     std::memcpy(&value, pc.ram_at(at), sizeof value);
     return value;
 }
+
 constexpr u32 handler_for(u32 vector) { return handler + (vector - 12) * 16; }
 void advance(PC::core &pc) {
     pc.scheduler.only_add_abs_w_tag(pc.clock.master_cycles + 20'000, 0, nullptr,
         [](void *, u64, u64, u32) {}, nullptr, 9);
     pc.scheduler.run_til_tag<false, scheduler_execution::bus_cpu_split>(9);
 }
+
 struct state {
     PC::core *pc;
     u64 faults_before{}, faults_after{};
@@ -51,6 +55,7 @@ int payload(void *arg) {
     });
     return 0;
 }
+
 int run(std::string_view scenario) {
     const bool base16 = scenario == "base16";
     const bool o16_b16 = scenario == "o16-b16";
@@ -228,6 +233,7 @@ int run(std::string_view scenario) {
     return ok ? 0 : 1;
 }
 }
+
 int main(int argc, char **argv) {
     if (argc != 2 || !el1::prepare_pc_memory()) return 2;
     int result = 1;

@@ -171,6 +171,7 @@ int payload(void *arg) {
         load_direct(alias_base, alias_linear) != fallback) return 29;
     return 0;
 }
+
 int run(bool dynamic) {
     system_config config{};
     if (dynamic) config.pc_realtime_clock = {100, 500};
@@ -208,6 +209,7 @@ int run(bool dynamic) {
     return result;
 }
 }
+
 int main(int argc, char **argv) {
     const bool dynamic = argc == 2 && std::string(argv[1]) == "--dynamic";
     if (argc != 1 && !dynamic) return 2;

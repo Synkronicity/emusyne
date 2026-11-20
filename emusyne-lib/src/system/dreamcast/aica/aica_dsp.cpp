@@ -23,6 +23,7 @@ static i32 dsp_fp_to_int(u16 v) {
     u |= sign << 23;
     return sign_extend<24>(u) >> exp;
 }
+
 static u16 dsp_int_to_fp(i32 v) {
     i32 sign = (v >> 23) & 1, exp = 0;
     i32 t = (v ^ (v << 1)) & 0xFFFFFF;

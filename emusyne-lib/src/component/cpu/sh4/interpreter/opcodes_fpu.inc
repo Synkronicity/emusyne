@@ -275,6 +275,7 @@ SH4ins(FTRC_single) {
     PCinc;
     DISPATCH_NEXT;
 }
+
 SH4ins(FIPR) {
     #pragma clang fp contract(off)
     if (cpu->regs.FPSCR.PR == 0)

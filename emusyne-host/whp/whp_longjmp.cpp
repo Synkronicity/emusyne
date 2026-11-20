@@ -17,5 +17,6 @@ extern "C" [[noreturn]] void whp_longjmp(void *buffer, int value) {
     host(buffer, value);
     __builtin_unreachable();
 }
+
 // MinGW translation units import this pointer; the Windows CRT and other DLLs retain their own.
 extern "C" { void (*__imp_longjmp)(void *, int) = &whp_longjmp; }

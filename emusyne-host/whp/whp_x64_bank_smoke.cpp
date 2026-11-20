@@ -47,6 +47,7 @@ bool fault(void *opaque, whp::fault_context &c) {
     ++s.faults;
     return whp::map_memory(alias, s.backing, 4096, false);
 }
+
 int execute(void *opaque) {
     auto &s = *static_cast<shared *>(opaque);
     if (!whp::unmap_memory(alias, 4096)) return 1;
@@ -56,6 +57,7 @@ int execute(void *opaque) {
     return 0;
 }
 }
+
 int main() {
     auto *s = static_cast<shared *>(VirtualAlloc(nullptr, sizeof(shared), MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE));
     if (!s) return 1;

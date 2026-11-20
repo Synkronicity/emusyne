@@ -27,6 +27,7 @@ void run_phase(PC::core &pc) {
         [](void *, u64, u64, u32) {}, nullptr, 9);
     pc.scheduler.run_til_tag<false, scheduler_execution::bus_cpu_split>(9);
 }
+
 int payload(void *arg) {
     auto &s=*static_cast<state *>(arg); auto &pc=*s.pc;
     // Establish the real guest translation metadata before installing the
@@ -57,6 +58,7 @@ int payload(void *arg) {
     return 0;
 }
 }
+
 int run_case(int argc,char **argv) {
     if (argc!=3 && argc!=4 && argc!=5) return 2;
     const std::string_view mode=argc==5?std::string_view(argv[4]):std::string_view{};

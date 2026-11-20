@@ -4,11 +4,13 @@ bool prepare_pc_memory();
 bool install_pc_memory();
 void remove_pc_memory();
 }
+
 namespace PC { struct core; }
 namespace el1 {
 bool install_pc_dynamic(PC::core *pc);
 bool register_pc_media(PC::core &pc);
 }
+
 namespace XBOX { struct core; }
 namespace el1 {
 bool install_xbox_dynamic(XBOX::core *xbox);

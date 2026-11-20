@@ -2129,13 +2129,16 @@ static bool para_test_resident(void *,uint64_t address,el1::cpu_fault_context &c
     memcpy(f.gpr,c.gpr.data(),sizeof f.gpr);
     return para_test_fault_current(f);
 }
+
 static void *para_test_fault_install(para_test_fault_handler handler) {
     para_test_fault_current=handler;el1_test_memory::push_handler(&para_test_resident,nullptr);
     return &para_test_fault_current;
 }
+
 static void para_test_fault_remove(void *) {
     el1_test_memory::pop_handler(&para_test_resident);para_test_fault_current=nullptr;
 }
+
 static u8 *para_test_window_alloc(size_t bytes) {return el1_test_memory::anonymous(bytes,PROT_READ|PROT_WRITE);}
 static void para_test_window_free(u8 *window,size_t) {el1_test_memory::release(window);}
 static bool para_test_window_protect(void *at,size_t bytes,bool readwrite) {
@@ -2152,13 +2155,16 @@ static LONG CALLBACK para_test_vectored(EXCEPTION_POINTERS *exception) {
     else if(e.ExceptionCode!=EXCEPTION_ACCESS_VIOLATION)return EXCEPTION_CONTINUE_SEARCH;
     return para_test_fault_current(f)?EXCEPTION_CONTINUE_EXECUTION:EXCEPTION_CONTINUE_SEARCH;
 }
+
 static void *para_test_fault_install(para_test_fault_handler handler) {
     para_test_fault_current=handler;return AddVectoredExceptionHandler(1,para_test_vectored);
 }
+
 static void para_test_fault_remove(void *token) {RemoveVectoredExceptionHandler(token);para_test_fault_current=nullptr;}
 static u8 *para_test_window_alloc(size_t bytes) {
     return static_cast<u8*>(VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
 }
+
 static void para_test_window_free(u8 *window,size_t) {VirtualFree(window,0,MEM_RELEASE);}
 static bool para_test_window_protect(void *at,size_t bytes,bool readwrite) {
     DWORD previous{};return VirtualProtect(at,bytes,readwrite?PAGE_READWRITE:PAGE_NOACCESS,&previous);
@@ -2185,6 +2191,7 @@ static void para_test_signal(int sig,siginfo_t *info,void *opaque) {
     if(previous.sa_handler && previous.sa_handler!=SIG_DFL) {previous.sa_handler(sig);return;}
     signal(sig,SIG_DFL);raise(sig);
 }
+
 static void *para_test_fault_install(para_test_fault_handler handler) {
     para_test_fault_current=handler;
     // SA_NODEFER: a handled #DE leaves through the CI's nonlocal escape, not a return, and must not
@@ -2194,14 +2201,17 @@ static void *para_test_fault_install(para_test_fault_handler handler) {
     for(int n=0;n<3;++n)sigaction(para_test_signals[n],&action,&para_test_previous[n]);
     return &para_test_previous;
 }
+
 static void para_test_fault_remove(void *) {
     for(int n=0;n<3;++n)sigaction(para_test_signals[n],&para_test_previous[n],nullptr);
     para_test_fault_current=nullptr;
 }
+
 static u8 *para_test_window_alloc(size_t bytes) {
     void *window=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     return window==reinterpret_cast<void*>(-1)?nullptr:static_cast<u8*>(window); // mmap's MAP_FAILED
 }
+
 static void para_test_window_free(u8 *window,size_t bytes) {munmap(window,bytes);}
 static bool para_test_window_protect(void *at,size_t bytes,bool readwrite) {
     return mprotect(at,bytes,readwrite?PROT_READ|PROT_WRITE:PROT_NONE)==0;

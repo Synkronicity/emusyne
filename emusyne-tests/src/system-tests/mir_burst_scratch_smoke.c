@@ -634,21 +634,25 @@ static uint64_t sum_stack(uint64_t *cpu, uint64_t a, uint64_t b, uint64_t c, uin
   helper(cpu);
   return a+b+c+d+e+f+g+h+i+j+k+l;
 }
+
 static double sum_fp_stack(uint64_t *cpu, double a, double b, double c, double d,
                            double e, double f, double g, double h, double i, double j) {
   helper(cpu);
   return a+b+c+d+e+f+g+h+i+j;
 }
+
 typedef struct { uint64_t a, b; } int_pair;
 typedef struct { double a, b; } fp_pair;
 static int_pair return_int_pair(uint64_t *cpu, uint64_t a, uint64_t b) {
   helper(cpu);
   return (int_pair){a+7, b+11};
 }
+
 static fp_pair return_fp_pair(uint64_t *cpu, double a, double b) {
   helper(cpu);
   return (fp_pair){a+7, b+11};
 }
+
 static uint64_t sum_variadic(uint64_t *cpu, uint64_t count, ...) {
   va_list ap;
   va_start(ap, count);
@@ -658,6 +662,7 @@ static uint64_t sum_variadic(uint64_t *cpu, uint64_t count, ...) {
   helper(cpu);
   return sum;
 }
+
 typedef struct { uint64_t words[20]; } large_argument;
 static uint64_t sum_aggregate(uint64_t *cpu, large_argument value) {
   helper(cpu);

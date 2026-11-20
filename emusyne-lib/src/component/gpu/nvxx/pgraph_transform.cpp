@@ -9,6 +9,7 @@ void store_constant(graphics &pg, u32 at, u32 parameter) {
     pg.constant_blocks.written = true;
 }
 }
+
 core::method_outcome core::transform_method(u32 method, u32 parameter) {
     // Transform program and constant uploads: each advances its load pointer after a complete
     // 4-dword row.

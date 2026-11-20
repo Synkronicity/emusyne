@@ -39,12 +39,14 @@ bool layer_available(const char *name) {
     for (auto &l : ls) if (!strcmp(l.layerName, name)) return true;
     return false;
 }
+
 bool instance_ext_available(const char *name) {
     u32 n = 0; vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> es(n); vkEnumerateInstanceExtensionProperties(nullptr, &n, es.data());
     for (auto &e : es) if (!strcmp(e.extensionName, name)) return true;
     return false;
 }
+
 bool device_ext_available(VkPhysicalDevice p, const char *name) {
     u32 n = 0; vkEnumerateDeviceExtensionProperties(p, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> es(n); vkEnumerateDeviceExtensionProperties(p, nullptr, &n, es.data());

@@ -85,9 +85,11 @@ limited_cs_test_status limited_cs_status_for(core<V> &cpu, u32 linear,
                                              bool current_mode = true) {
     return x86_limited_cs_test_access<V>::inspect(cpu, linear, current_mode);
 }
+
 template<variants V> bool limited_cs_checked_roundtrip(core<V> &cpu, u32 linear) {
     return x86_limited_cs_test_access<V>::checked_roundtrip(cpu, linear);
 }
+
 template<variants V> void limited_cs_invalidate_data_page(core<V> &cpu, u32 linear) {
     x86_limited_cs_test_access<V>::invalidate_data_page(cpu, linear);
 }
@@ -113,6 +115,7 @@ void advance(PC::core &pc) {
     pc.scheduler.only_add_abs(end, 0, nullptr, [](void *, u64, u64, u32) {}, nullptr);
     pc.scheduler.run_for_cycles<false, scheduler_execution::bus_cpu_split>(100'000);
 }
+
 int payload(void *ptr) {
     auto &s = *static_cast<state *>(ptr); auto &pc = *s.pc;
     if (s.limited_rebind || s.branch_rebind || s.segment_rebind) {
@@ -204,6 +207,7 @@ int payload(void *ptr) {
     }
     return 0;
 }
+
 constexpr u32 segment_pd = 0x1000, segment_pt = 0x2000;
 constexpr u32 segment_gdt = 0x4000, segment_idt = 0x5000, segment_tss = 0x7000;
 constexpr u32 segment_code = 0x10100, segment_handler = 0x11000;
@@ -212,20 +216,24 @@ constexpr u32 segment_data0 = 0x30000, segment_data1 = 0x40000;
 void put32(PC::core &pc, u32 at, u32 value) {
     std::memcpy(pc.ram_at(at), &value, sizeof value);
 }
+
 u32 get32(PC::core &pc, u32 at) {
     u32 value{};
     std::memcpy(&value, pc.ram_at(at), sizeof value);
     return value;
 }
+
 void put_segment_descriptor(PC::core &pc, u32 at, u32 base, u32 limit, u8 access) {
     const u8 bytes[]{u8(limit), u8(limit >> 8), u8(base), u8(base >> 8),
                      u8(base >> 16), access, u8((limit >> 16) & 15u | 0x40u),
                      u8(base >> 24)};
     std::memcpy(pc.ram_at(at), bytes, sizeof bytes);
 }
+
 constexpr u32 segment_handler_for(u32 vector) {
     return segment_handler + (vector - 11) * 16;
 }
+
 struct segment_protected_state {
     PC::core *pc;
     bool live_gdt{}, pop_np{}, store_pf{}, load_pf{};
@@ -295,6 +303,7 @@ int segment_protected_payload(void *ptr) {
     });
     return 0;
 }
+
 int run_segment_protected(std::string_view scenario) {
     const bool live_gdt = scenario == "segment-live-gdt";
     const bool pop_np = scenario == "segment-pop-np";
@@ -441,6 +450,7 @@ int run_segment_protected(std::string_view scenario) {
     el1::remove_pc_memory();
     return ok ? 0 : 1;
 }
+
 int run(std::string_view scenario, bool native) {
     if (scenario == "segment-live-gdt" || scenario == "segment-pop-np" ||
         scenario == "segment-store-pf" || scenario == "segment-load-pf")
@@ -877,6 +887,7 @@ int run(std::string_view scenario, bool native) {
     return ok ? 0 : 1;
 }
 }
+
 int main(int argc, char **argv) {
     if ((argc != 2 && argc != 3) || !el1::prepare_pc_memory()) return 2;
     int result = 1;

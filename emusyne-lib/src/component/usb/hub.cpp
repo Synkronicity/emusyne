@@ -11,6 +11,7 @@ constexpr u16 feature_change_connection = 16, feature_change_enable = 17, featur
 // A port reset lasts 10 ms.
 constexpr u8 reset_duration = 10;
 }
+
 hub::hub(u16 vendor, u16 product, u8 count, u8 fixed, bool compound) : port_count(count) {
     device_descriptor = {18, 1, 0x10, 0x01, // USB 1.1
         9, 0, 0, 8, // hub class, endpoint 0 of 8 bytes
@@ -23,6 +24,7 @@ hub::hub(u16 vendor, u16 product, u8 count, u8 fixed, bool compound) : port_coun
         50, 100, // power good 100 ms after power on; 100 mA for the hub itself
         fixed, 0xff};
 }
+
 void hub::attach(u8 number, device *plugged) {
     auto &p = ports[number - 1];
     p.attached = plugged;
@@ -32,6 +34,7 @@ void hub::attach(u8 number, device *plugged) {
     p.change |= change_connection;
     if (plugged) plugged->bus_reset();
 }
+
 void hub::bus_reset() {
     device::bus_reset();
     // A reset hub's ports lose power; the devices behind them start over when power returns.
@@ -41,6 +44,7 @@ void hub::bus_reset() {
         if (p.attached) p.attached->bus_reset();
     }
 }
+
 void hub::start_of_frame() {
     for (u8 n = 0; n < port_count; ++n) {
         auto &p = ports[n];
@@ -52,6 +56,7 @@ void hub::start_of_frame() {
         if (p.attached && (p.status & port_enable) && !(p.status & port_suspend)) p.attached->start_of_frame();
     }
 }
+
 device *hub::route(u8 target) {
     if (address == target) return this;
     for (u8 n = 0; n < port_count; ++n)
@@ -59,11 +64,13 @@ device *hub::route(u8 target) {
             if (device *found = p.attached->route(target)) return found;
     return nullptr;
 }
+
 std::span<const u8> hub::descriptor(u8 type, u8) const {
     if (type == 1) return device_descriptor;
     if (type == 2) return configuration_descriptor;
     return {};
 }
+
 bool hub::set_port_feature(port &p, u16 feature) {
     switch (feature) {
         case feature_power:
@@ -84,6 +91,7 @@ bool hub::set_port_feature(port &p, u16 feature) {
         default: return false;
     }
 }
+
 bool hub::clear_port_feature(port &p, u16 feature) {
     switch (feature) {
         case feature_power:
@@ -102,6 +110,7 @@ bool hub::clear_port_feature(port &p, u16 feature) {
         default: return false;
     }
 }
+
 bool hub::request(const setup_packet &s, std::span<const u8>, std::vector<u8> &reply) {
     if (s.kind() != 1) return false;
     const bool to_port = s.recipient() == 3;
@@ -126,6 +135,7 @@ bool hub::request(const setup_packet &s, std::span<const u8>, std::vector<u8> &r
         default: return false;
     }
 }
+
 // The status change endpoint names each port with a change pending (bit n for port n); with
 // none, it has nothing to say and NAKs the poll.
 handshake hub::data_in(u8 endpoint, std::span<u8> data, u32 &count) {

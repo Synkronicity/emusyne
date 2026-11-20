@@ -13,6 +13,7 @@ i32 video_overlay::field(u32 offset) {
     if (offset < 0x900 || offset > 0x95c) return -1;
     return static_cast<i32>((offset - 0x900) / 8);
 }
+
 bool video_overlay::read(u32 offset, u8 width, u32 &value) const {
     if (width != 4 || (offset & 3)) return false;
     const i32 n = field(offset);
@@ -32,11 +33,13 @@ bool video_overlay::read(u32 offset, u8 width, u32 &value) const {
         default: return false;
     }
 }
+
 bool video_overlay::displayable(const bank &b) {
     constexpr u32 known_format = 0x1fff | 0x30000 | 0x100000 | 0x1000000; // pitch, colour, display, matrix
     return b.configured == 0xfff && !(b.format & ~known_format) && ((b.format >> 16) & 3) < 2 &&
            b.luminance == 0x1000 && b.chrominance == 0x1000;
 }
+
 namespace {
 u32 clamp_byte(i32 v) { return static_cast<u32>(v < 0 ? 0 : v > 255 ? 255 : v); }
 // ITU-R BT.601 or BT.709 (FORMAT bit 24), studio swing, to full-range RGB: the standard 8.8
@@ -49,6 +52,7 @@ u32 rgb_of(i32 y, i32 u, i32 v, bool bt709) {
     return 0xff000000u | clamp_byte((r + 128) >> 8) << 16 | clamp_byte((g + 128) >> 8) << 8 | clamp_byte((b + 128) >> 8);
 }
 }
+
 // Each displayed pixel samples the image nearest its source point: POINT_IN in 1/16 texel (S bits
 // 14:0, T bits 31:17 in eighths, as the register keeps them) plus the output offset times DS_DX or
 // DT_DY (12.20). A 4:2:2 pair shares its chroma. With DISPLAY (FORMAT bit 20) the overlay shows only
@@ -74,12 +78,15 @@ bool video_overlay::place(u64 memory_size, u32 width, u32 height, placement &p) 
     p.t0 = static_cast<u64>(b.point_in >> 17) << 17;
     return true;
 }
+
 u32 video_overlay::placement::column(u32 x) const {
     return std::min<u32>(static_cast<u32>((s0 + static_cast<u64>(x) * b->ds_dx) >> 20), in_w - 1);
 }
+
 u32 video_overlay::placement::row(u32 y) const {
     return std::min<u32>(static_cast<u32>((t0 + static_cast<u64>(y) * b->dt_dy) >> 20), in_h - 1);
 }
+
 void video_overlay::composite(const frame &f) const {
     placement p;
     if (!f.memory || !f.out || !place(f.memory_size, f.width, f.height, p)) return;
@@ -113,6 +120,7 @@ void video_overlay::composite(const frame &f) const {
     };
     if (yuyv) with_keyed(std::true_type{}); else with_keyed(std::false_type{});
 }
+
 bool video_overlay::source_span(u64 memory_size, u64 &begin, u64 &end) const {
     placement p;
     if (!place(memory_size, 0x1000, 0x1000, p) || p.source >= p.end) return false;
@@ -120,6 +128,7 @@ bool video_overlay::source_span(u64 memory_size, u64 &begin, u64 &end) const {
     end = std::min(p.end, p.source + static_cast<u64>(p.in_h - 1) * p.pitch + static_cast<u64>((p.in_w - 1) & ~1u) * 2 + 4);
     return true;
 }
+
 video_overlay::sealed video_overlay::seal(const u8 *memory, u64 memory_size, u32 width, u32 height) const {
     sealed s;
     placement p;
@@ -140,6 +149,7 @@ video_overlay::sealed video_overlay::seal(const u8 *memory, u64 memory_size, u32
     }
     return s;
 }
+
 void video_overlay::vblank() {
     // STOP drops the banks submitted with it, whose bits clear unshown; Prince of Persia: The Two
     // Thrones submits one more after stopping its intro movie and waits for that bit.
@@ -156,6 +166,7 @@ void video_overlay::vblank() {
     pending |= bit;
     ++frames_shown;
 }
+
 bool video_overlay::write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
     const i32 n = field(offset);

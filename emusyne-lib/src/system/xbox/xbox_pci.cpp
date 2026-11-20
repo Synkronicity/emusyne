@@ -84,6 +84,7 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
         default: return false;
     }
 }
+
 bool core::pci_write(u8 offset, u32 value, u32 mask) {
     const u32 function = pci_address & 0x00ffff00;
     const auto merge = [&](u32 previous) { return (previous & ~mask) | (value & mask); };

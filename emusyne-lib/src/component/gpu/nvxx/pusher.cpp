@@ -18,6 +18,7 @@ void core::instance_write_dword(u32 offset, u32 value) {
     u8 *const memory = port.memory(port.context);
     for (u32 i = 0; i < 4; ++i) memory[instance_address(offset + i)] = static_cast<u8>(value >> (i * 8));
 }
+
 // RAMHT entries are (handle, instance>>4 | engine<<16 | chid<<24 | valid).
 // The handle folds in chunks of the chip's width, the channel mixes into the
 // top four bits, and collisions continue for up to the programmed search count.
@@ -41,6 +42,7 @@ bool core::ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine) {
     }
     return false;
 }
+
 void core::save_graphics_context() {
     if (graphics_channel >= channel_contexts.size()) return;
     auto &saved = channel_contexts[graphics_channel];
@@ -50,6 +52,7 @@ void core::save_graphics_context() {
     NVXX_KELVIN_CONTEXT(NVXX_KELVIN_SAVE)
 #undef NVXX_KELVIN_SAVE
 }
+
 void core::switch_graphics_channel(u32 channel) {
     save_graphics_context();
     const auto &saved = channel_contexts[channel];
@@ -62,6 +65,7 @@ void core::switch_graphics_channel(u32 channel) {
     ++draw_state_serial;
     graphics_channel = channel;
 }
+
 // Methods below 100h belong to the FIFO object. SET_OBJECT resolves its handle through RAMHT
 // before PGRAPH binds the instance. REF_CNT updates the channel reference read back through USER.
 // RAMHT also names each object's engine, which the puller records per subchannel in
@@ -95,6 +99,7 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
     }
     pgraph_method_as<observed>(subchannel, method, parameter);
 }
+
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
 u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n) {
@@ -145,6 +150,7 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
     }
     return taken;
 }
+
 thread_local bool core::on_pull_job{};
 void core::pull_job_fence_tripwire() const {
     if (!on_pull_job) return;
@@ -152,12 +158,14 @@ void core::pull_job_fence_tripwire() const {
     std::fflush(stderr);
     std::abort();
 }
+
 void core::pull_job_tripwire(const char *what) const {
     if (on_pull_job || !pull_job_running.load(std::memory_order_acquire)) return;
     std::fprintf(stderr, "[pull-job] TRIPWIRE: %s on another thread while the job runs\n", what);
     std::fflush(stderr);
     std::abort();
 }
+
 // TEMP: a report the job records as it does a draw: under honest fences (uncapped) it joins the completions, and
 // the look that writes it is the CPU's. Halo and Fable put a visibility test around nearly every draw. Without
 // honest fences a report's path may wait: it goes through the CPU's thread.
@@ -165,6 +173,7 @@ bool core::pull_job_report_fits(u32 method, u32 word) const {
     if (!host.renderer.finished) return false;
     return method == 0x17c8 ? word == 1 : (word >> 24) == 1;
 }
+
 // TEMP: the 2D stops by class and method (why 4), for which 2D work a game hands back.
 namespace {
 struct stop2d_census_t {
@@ -180,6 +189,7 @@ struct stop2d_census_t {
     }
 } stop2d_census;
 }
+
 // TEMP: what a job off the CPU's thread may do. Stops are counted by reason.
 bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     const auto &f = pfifo.cache;
@@ -205,6 +215,7 @@ bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     if (counted) ++pull_job_stops[why];
     return false;
 }
+
 bool core::present_holds(u32 subchannel, u32 method, u32 word) {
     // 1: Direct3D's Present. 2: Direct3D's InsertCallback: NOP 6 read, 7 write.
     const u8 kind = method == 0x12c ? 1 : method == 0x100 && (word == 6 || word == 7) ? 2 : 0;
@@ -228,6 +239,7 @@ bool core::present_holds(u32 subchannel, u32 method, u32 word) {
     present_passed = true;
     return false;
 }
+
 bool core::flip_stall_holds(u32 subchannel) {
     if (!pgraph.flip_modulo || !pgraph.flip_stalled()) return false;
     const u32 chid = pfifo.cache.push1 & 0x1f;
@@ -235,6 +247,7 @@ bool core::flip_stall_holds(u32 subchannel) {
     const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     return cls && !is_2d_class(cls);
 }
+
 // A NOTIFY that interrupts: PGRAPH stops for the driver's handler. A double-buffering driver
 // draws its next frame only once its flip has happened.
 bool core::renderer_holds(u32 subchannel, u32 method) {
@@ -262,6 +275,7 @@ bool core::renderer_holds(u32 subchannel, u32 method) {
     if (port.renderer_wait) { const u64 t0 = on_pull_job ? job_wait_now() : 0; port.renderer_wait(port.context); if (t0) { job_waits[2].ns += job_wait_now() - t0; job_waits[2].n++; } } // TEMP timing
     return true;
 }
+
 bool core::defer_completion(const deferred_completion &completion) {
     if (completion.what == deferred_completion::kind::report && !host.renderer.finished && host.renderer.drawn &&
        port.fenced_reports) {
@@ -309,6 +323,7 @@ bool core::defer_completion(const deferred_completion &completion) {
     if (port.renderer_wait) { const u64 t0 = on_pull_job ? job_wait_now() : 0; port.renderer_wait(port.context); if (t0) { job_waits[2].ns += job_wait_now() - t0; job_waits[2].n++; } } // TEMP timing
     return true;
 }
+
 // Direct3D judges its pushbuffer's free space by GET, and its fences by the semaphores the back
 // end releases. On hardware the two move together, the back end a FIFO's depth behind the
 // pusher. Direct3D's wait for a fence, finding the fence far enough ahead of GET, patches its two
@@ -323,6 +338,7 @@ void core::new_push_ring(u32 get) {
     __atomic_store_n(&push_ring.outside, false, __ATOMIC_RELEASE);
     push_ring.call_left = false;
 }
+
 // Direct3D takes GET for the pusher's place only inside its ring. Out in a recorded pushbuffer it
 // goes by the fence last released.
 u32 core::told_get() const {
@@ -336,21 +352,25 @@ u32 core::told_get() const {
             return left ? __atomic_load_n(&r.outside_at, __ATOMIC_ACQUIRE) : get;
     }
 }
+
 void core::push_ring_left(u32 at) {
     __atomic_store_n(&push_ring.outside_at, at, __ATOMIC_RELEASE);
     __atomic_store_n(&push_ring.outside, true, __ATOMIC_RELEASE);
 }
+
 void core::push_ring_back(u32 at) {
     push_ring.call_left = false;
     __atomic_store_n(&pfifo.cache.dma_get, at, __ATOMIC_RELEASE);
     __atomic_store_n(&push_ring.outside, false, __ATOMIC_RELEASE);
 }
+
 u32 core::push_ring_position() const {
     const auto &f = pfifo.cache;
     const auto &r = push_ring;
     if (f.subroutine & 1) return f.subroutine & ~3u;
     return r.wrapped && (f.dma_get < r.start || f.dma_get > r.end) ? r.left_at : f.dma_get;
 }
+
 void core::note_push_jump(u32 from, u32 to) {
     // A buffer called from the ring may end in a JUMP back, no RETURN, the game clearing SUBROUTINE
     // itself before its next CALL.
@@ -379,9 +399,11 @@ void core::note_push_jump(u32 from, u32 to) {
     if (r.outside) bring_back();
     else if (to < r.start || to > std::max(r.end, from)) push_ring_left(from);
 }
+
 void core::guard_ring_lap(u32 put, bool written) {
     guard_ring_lap(put, written, pfifo.cache.dma_put);
 }
+
 void core::guard_ring_lap(u32 put, bool written, u32 last) {
     if (!port.lapped_fences_release) return;
     auto &r = push_ring;
@@ -425,6 +447,7 @@ void core::guard_ring_lap(u32 put, bool written, u32 last) {
         }
     writing_completions = outer;
 }
+
 bool core::backing_offset(const dma_address &at, u32 size, u32 &offset) {
     if (at.target == dma_target::local || at.target == dma_target::local_tiled) {
         offset = port.backing_address ? port.backing_address(port.context, at.address) : at.address;
@@ -432,6 +455,7 @@ bool core::backing_offset(const dma_address &at, u32 size, u32 &offset) {
     }
     return port.system_alias && port.system_alias(port.context, at, size, offset);
 }
+
 bool core::fence_report(deferred_completion &report) {
     dma_address at;
     u32 offset;
@@ -444,6 +468,7 @@ bool core::fence_report(deferred_completion &report) {
     report.frame = vblanks;
     return true;
 }
+
 void core::publish_report_pages() {
     if (!report_page_emptied) return;
     report_page_emptied = false;
@@ -459,6 +484,7 @@ void core::publish_report_pages() {
     ++host.pending_generation;
     publish_pending();
 }
+
 void core::settle_reports(u64 begin, u64 end, report_access access) {
     pull_job_tripwire("settle_reports");
     if (writing_completions || !host.report_pages.overlaps(begin, end)) return;
@@ -490,6 +516,7 @@ void core::settle_reports(u64 begin, u64 end, report_access access) {
     }
     complete_through(count);
 }
+
 void core::complete_through(size_t count) {
     if (!count) return;
     fence_work work(*this);
@@ -503,6 +530,7 @@ void core::complete_through(size_t count) {
     }
     advance_renderer();
 }
+
 void core::complete_reports_at_vblank() {
     size_t count = 0;
     for (size_t n = 0; n < completions.size(); ++n)
@@ -512,6 +540,7 @@ void core::complete_reports_at_vblank() {
         }
     complete_through(count);
 }
+
 void core::complete(const deferred_completion &completion) {
     switch (completion.what) {
         case deferred_completion::kind::semaphore: {
@@ -527,6 +556,7 @@ void core::complete(const deferred_completion &completion) {
         case deferred_completion::kind::pattern_colour: pgraph.regs[graphics::patt_color0 / 4] = completion.value; break;
     }
 }
+
 void core::advance_renderer() {
     pull_job_tripwire("advance_renderer");
     if (completions.empty() && !holding_for_renderer) return;
@@ -548,6 +578,7 @@ void core::advance_renderer() {
     if (finished && (renderer_waiting() || holding_for_renderer) && drawn >= host.renderer.handed)
         flush_render_commands();
 }
+
 bool core::push_completion(const deferred_completion &completion) {
     bool marked = false;
     if (completion.fenced) {
@@ -566,6 +597,7 @@ bool core::push_completion(const deferred_completion &completion) {
     kept.ring_at = push_ring_position();
     return marked;
 }
+
 void core::pop_completion() {
     const deferred_completion &completion = completions.front();
     if (completion.fenced) {
@@ -579,6 +611,7 @@ void core::pop_completion() {
     completions.pop_front();
     ++completions_retired;
 }
+
 void core::clear_completions() {
     completions.clear();
     completions_retired = completions_due = 0;
@@ -588,11 +621,13 @@ void core::clear_completions() {
     std::fill(report_page_refs.begin(), report_page_refs.end(), 0);
     report_page_emptied = false;
 }
+
 bool core::renderer_waiting() const {
     if (unfenced_completions) return true;
     return holding_for_renderer && host.renderer.finished &&
            host.renderer.finished->load(std::memory_order_acquire) < host.renderer.handed;
 }
+
 i32 core::request_renderer_wake(void (*wake)()) {
     if (!host.renderer.notify_drawn || !wake) return -1;
     const u64 job = !completions.empty() && completions.front().job ? completions.front().job : host.renderer.handed;
@@ -601,6 +636,7 @@ i32 core::request_renderer_wake(void (*wake)()) {
     renderer_wake_job = 0;
     return 0;
 }
+
 void core::software_method(u32 subchannel, u32 method, u32 parameter) {
     auto &f = pfifo.cache;
     const u32 slot = (f.get & 0x3fc) >> 2;
@@ -610,6 +646,7 @@ void core::software_method(u32 subchannel, u32 method, u32 parameter) {
     f.pull0 |= 0x100; // stopped on a software method
     pfifo.pending |= 1; // CACHE_ERROR
 }
+
 void core::stall_pusher(u32 error_bits, u32 get, u32 word) {
     // The pusher stops with the error in DMA_STATE and interrupts, DMA_PUSHER: the driver's handler
     // decides how the channel goes on.
@@ -625,6 +662,7 @@ void core::stall_pusher(u32 error_bits, u32 get, u32 word) {
     pfifo.cache.dma_state |= error_bits;
     pfifo.pending |= 0x1000; // DMA_PUSHER
 }
+
 bool core::pull_continues(u32 instance) const {
     const auto &f = pfifo.cache;
     return (f.caches & 1) && (f.push0 & 1) && (f.dma_push & 1) && !(f.dma_push & 0x1000) && !(f.dma_state & 0xe0000000u) &&
@@ -632,6 +670,7 @@ bool core::pull_continues(u32 instance) const {
            (f.dma_ctl & f.dma_ctl_valid) && ((f.dma_instance & 0xffffu) << 4) == instance && push_view.valid &&
            push_view.instance == instance && push_view.ctl == f.dma_ctl;
 }
+
 // TEMP XBOX_LONG_JOB_MS: words the pull job moved this run, by class and method, for a long job's report.
 job_method_row job_methods[256];
 bool job_methods_on;
@@ -647,10 +686,12 @@ static void note_job_words(u32 cls, u32 method, u32 n) {
         return;
     }
 }
+
 void core::pfifo_pull() {
     if (port.method_observed) pfifo_pull_with<true>();
     else pfifo_pull_with<false>();
 }
+
 template<bool observed>
 void core::pfifo_pull_with() {
     if (pulling || (pull_deferred && !on_pull_job)) return; // TEMP pull_deferred

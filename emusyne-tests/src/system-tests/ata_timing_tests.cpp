@@ -13,9 +13,11 @@ void require(bool valid, const char *drive, const char *message) {
         ++failures;
     }
 }
+
 bool near(double value, double expected, double tolerance) {
     return value >= expected * (1 - tolerance) && value <= expected * (1 + tolerance);
 }
+
 struct random_stream {
     std::uint64_t state;
     std::uint64_t next() {

@@ -20,6 +20,7 @@ inline head_quat operator*(const head_quat &a, const head_quat &b)
     return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
             a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
 }
+
 inline head_quat head_conjugate(const head_quat &q) { return {q.w, -q.x, -q.y, -q.z}; }
 inline bool head_normalize(const head_quat &q, head_quat &out)
 {
@@ -28,6 +29,7 @@ inline bool head_normalize(const head_quat &q, head_quat &out)
     out = {q.w / n, q.x / n, q.y / n, q.z / n};
     return true;
 }
+
 inline void head_rotate(const head_quat &q, const f64 v[3], f64 out[3])
 {
     const head_quat r = q * head_quat{0.0, v[0], v[1], v[2]} * head_conjugate(q);
@@ -35,6 +37,7 @@ inline void head_rotate(const head_quat &q, const f64 v[3], f64 out[3])
     out[1] = r.y;
     out[2] = r.z;
 }
+
 inline head_quat head_about_up(f64 radians) { return {std::cos(radians * 0.5), 0.0, 0.0, std::sin(radians * 0.5)}; }
 inline f64 head_heading(const head_quat &q)
 {
@@ -45,6 +48,7 @@ inline f64 head_heading(const head_quat &q)
     if (f[0] * f[0] + f[1] * f[1] > 0.01) return std::atan2(-f[0], f[1]);
     return std::atan2(r[1], r[0]);
 }
+
 inline f64 head_wrap(f64 radians) { return std::remainder(radians, 2.0 * M_PI); }
 
 struct head_angles {

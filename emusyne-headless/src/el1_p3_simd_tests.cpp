@@ -49,6 +49,7 @@ u64 packed_result(u8 op,u64 a,u64 b) {
     }
     return result;
 }
+
 int payload(void *arg) {
     auto &pc=*static_cast<PC::core *>(arg);
     // Cached execution runs to the next real device event, and a CFG region keeps a
@@ -62,6 +63,7 @@ int payload(void *arg) {
     }
     return 0;
 }
+
 int run(bool ci,bool special,std::string_view fault_case) {
     const bool fault_test=!fault_case.empty();
     system_config config{};
@@ -503,6 +505,7 @@ int run(bool ci,bool special,std::string_view fault_case) {
     return ok?0:1;
 }
 }
+
 int main(int argc,char **argv) {
     if(argc!=2)return 2;
     const std::string_view mode=argv[1];

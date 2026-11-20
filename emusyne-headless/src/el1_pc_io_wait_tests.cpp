@@ -25,9 +25,11 @@ u32 get32(PC::core &pc, u32 address) {
     std::memcpy(&value, pc.ram_at(address), 4);
     return value;
 }
+
 u64 get64(PC::core &pc, u32 address) {
     return u64{get32(pc, address + 4)} << 32 | get32(pc, address);
 }
+
 u64 distance(u64 a, u64 b) { return a > b ? a - b : b - a; }
 
 // Test-only alias: EEh reads the same device byte as 61h, without entering
@@ -45,6 +47,7 @@ u8 alias_in8(void *ptr, u16 port) {
         port61_read_times[port61_read_count++] = pc.clock.now();
     return value;
 }
+
 struct event_observation { u64 actual{}; u32 reads{}; };
 void observed_event(void *ptr, u64, u64 actual, u32) {
     auto &event = *static_cast<event_observation *>(ptr);
@@ -543,6 +546,7 @@ int payload(void *ptr) {
     test.exercise();
     return test.failures ? 1 : 0;
 }
+
 int run(bool native, bool governed) {
     system_config cfg{};
     cfg.pc_cpu = static_cast<i32>(PC::cpu_kind::pentium2);

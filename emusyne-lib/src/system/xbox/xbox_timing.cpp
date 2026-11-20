@@ -17,6 +17,7 @@ u64 core::device_deadline() const {
                           aci_deadline(), usb_deadline()}) due = std::min(due, device);
     return due;
 }
+
 void core::advance_devices(u64 now) {
     if (apu_thread.enabled) serve_apu_thread();
     u64 reached = 0;
@@ -29,6 +30,7 @@ void core::advance_devices(u64 now) {
     }
     if (apu_thread.enabled) apu_publish_horizon(now);
 }
+
 void core::advance_devices_to(u64 now) {
     if (stopped.valid) return;
     if (apu_thread.enabled) {
@@ -80,6 +82,7 @@ void core::advance_devices_to(u64 now) {
     advance_smc(now);
     failed();
 }
+
 void core::begin_dynamic_slice(u64 event_board) {
     dynamic_resume();
     const u64 counter = dynamic.host.counter();
@@ -134,12 +137,14 @@ void core::schedule_dynamic_slice() { dynamic.arm(dynamic.host, dynamic.clock); 
 namespace {
 u64 park_late_mean, park_late_dev, park_lead_n, park_lead_late, park_lead_given, park_lead_missed;
 }
+
 void park_lead_print(f64 counter_hz) {
     if (!park_lead_n) return;
     const f64 us = 1e6 / counter_hz, n = static_cast<f64>(park_lead_n);
     std::fprintf(stderr, "[park-lead] %llu timed wakes: late %.1f us on average, lead given %.1f us on average, past the event %llu (%.2f%%)\n", static_cast<unsigned long long>(park_lead_n),
                  static_cast<f64>(park_lead_late) * us / n, static_cast<f64>(park_lead_given) * us / n, static_cast<unsigned long long>(park_lead_missed), 100.0 * static_cast<f64>(park_lead_missed) / n);
 }
+
 bool core::park_wait_loop() {
     // An interrupt window, sti ... cli, takes a pending INTR whatever IF says.
     const bool window = cpu.wait_parked == 2;

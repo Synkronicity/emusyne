@@ -8,6 +8,7 @@ bool stream::fetch(u8 index, descriptor &entry, void *context, reader read) {
     const auto word = [&](u32 at) { return static_cast<u32>(bytes[at]) | (static_cast<u32>(bytes[at + 1]) << 8) | (static_cast<u32>(bytes[at + 2]) << 16) | (static_cast<u32>(bytes[at + 3]) << 24); };
     entry = {word(0) & ~1u, word(4), index, true}; return true;
 }
+
 void stream::complete(bool cycle_last) {
     if (buffer_flags & 0x80000000) status |= status::buffer_complete;
     loaded = false;
@@ -20,6 +21,7 @@ void stream::complete(bool cycle_last) {
         else status &= ~status::last_current;
     }
 }
+
 bool stream::prepare(void *context, reader read) {
     if (!(control & 1) || finished) return true;
     // Each zero-length descriptor advances CIV.
@@ -41,6 +43,7 @@ bool stream::prepare(void *context, reader read) {
     }
     return false;
 }
+
 bool stream::consume(u32 words, void *context, reader read, output send, bool cycle_last) {
     if (!(control & 1)) return true;
     std::array<u8, 256> bytes{};

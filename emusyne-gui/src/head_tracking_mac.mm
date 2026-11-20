@@ -146,6 +146,7 @@ void ask_authorization() API_AVAILABLE(macos(14.0))
         g_auth_asking.store(false, std::memory_order_release);
     });
 }
+
 bool refused(i32 auth)
 {
     return auth == static_cast<i32>(CMAuthorizationStatusDenied) || auth == static_cast<i32>(CMAuthorizationStatusRestricted);
@@ -163,6 +164,7 @@ API_AVAILABLE(macos(14.0))
     // CoreMotion zeroes the heading at each connection.
     if (self.generation == g_generation.load(std::memory_order_acquire)) anchor_next(head_anchor::take::heading);
 }
+
 - (void)headphoneMotionManagerDidDisconnect:(CMHeadphoneMotionManager *)manager
 {
     if (self.generation != g_generation.load(std::memory_order_acquire)) return;
@@ -170,6 +172,7 @@ API_AVAILABLE(macos(14.0))
     g_last_sample_ns.store(0, std::memory_order_release);
     set_state(state::waiting);
 }
+
 @end
 
 namespace {

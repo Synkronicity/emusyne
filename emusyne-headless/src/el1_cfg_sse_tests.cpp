@@ -34,10 +34,12 @@ template<variants V> struct x86_region_test_access {
 template<variants V> bool cfg_sse_installed(core<V> &cpu,u32 entry,u32 site,bool native) {
     return x86_region_test_access<V>::installed(cpu,entry,site,native);
 }
+
 template<variants V> bool cfg_sse_admitted(core<V> &cpu,u32 entry) {
     return x86_region_test_access<V>::admitted(cpu,entry);
 }
 }
+
 namespace {
 using vec=std::array<u32,4>;
 constexpr u32 pd=0x1000,pt=0x2000,code=0x10000,input=0x40000,fpdata=0x41000;
@@ -110,6 +112,7 @@ std::vector<spec> specifications(const std::string &scenario){
         for(bool mem:{false,true})result.push_back({op,scalar,mem,0,true});
     return result;
 }
+
 void operation(program &p,const spec &s){
     if(s.scalar)p.emit({0xf3});
     u8 modrm=s.memory?0x06:0xc1;
@@ -124,6 +127,7 @@ void operation(program &p,const spec &s){
     if(s.op==0xc2 || s.op==0xc6)p.emit({s.immediate});
     if(s.control)p.emit({0xf3,0x0f,0x58,0xc1});
 }
+
 struct fp_state {std::array<u32,8> narrow;std::array<u64,8> wide,mmx;std::array<u8,8>tag;u8 top,mask,raw;u16 sw,cw;};
 struct context {PC::core *pc;bool ci;std::string bank,scenario;u32 rc;std::vector<spec> specs;std::vector<u32> offsets,fault_offsets;u32 cases{},failures{},graphs{},rejected{};};
 
@@ -177,16 +181,19 @@ void expected_sse(const spec &s,vec &a,vec &b,vec &memory,u32 &eax,u32 &flags,u3
         a=result;if(s.scalar)for(u32 n=1;n<4;++n)a[n]=original[n];
     }
 }
+
 u64 physical_significand(const fp_state &f,u32 p) {
     if(f.raw&(1u<<p))return f.mmx[p];
     // Fixture inputs are finite normal values; derive their exact x87 low significand.
     if(f.mask&(1u<<p))return (0x10000000000000ull|(f.wide[p]&0xfffffffffffffull))<<11;
     return (u64(0x800000|(f.narrow[p]&0x7fffff)))<<40;
 }
+
 void enter_mmx_expected(fp_state &f) {
     for(u32 p=0;p<8;++p)f.mmx[p]=physical_significand(f,p);
     f.raw=0xff;f.mask=0;f.top=0;f.tag.fill(X87::TAG_valid);
 }
+
 u32 integer_float_bits(u32 bits,u32 rc,u32 &csr) {
     const bool negative=bits>>31;
     const u32 magnitude=negative?0u-bits:bits;
@@ -205,6 +212,7 @@ u32 integer_float_bits(u32 bits,u32 rc,u32 &csr) {
     }
     return (u32(negative)<<31)|((127+exponent)<<23)|(mantissa&0x7fffff);
 }
+
 void expected_conversion(const spec &s,vec &a,fp_state &f,u32 &csr,u32 rc,bool rare) {
     if(s.op==0x2a){
         const u64 value=s.memory?0xfeffffff01000001ull:physical_significand(f,2);
@@ -217,6 +225,7 @@ void expected_conversion(const spec &s,vec &a,fp_state &f,u32 &csr,u32 rc,bool r
         csr|=32|(rare?1:0);enter_mmx_expected(f);f.mmx[2]=(u64(high)<<32)|low;
     }
 }
+
 int payload(void *ptr){
     auto &c=*static_cast<context*>(ptr);auto &pc=*c.pc;
     const bool conversion=c.scenario.starts_with("convert");
@@ -388,6 +397,7 @@ int payload(void *ptr){
     }
     return c.failures?1:0;
 }
+
 int run(bool ci,const std::string &bank,const std::string &scenario,u32 rc,bool dynamic){
     X87::core::default_native_precision=X87::core::NATIVE_FP32;
     X87::core::default_note_publication=X87::core::NOTE_NONE;
@@ -462,6 +472,7 @@ int run(bool ci,const std::string &bank,const std::string &scenario,u32 rc,bool 
     const bool shutdown=el1::shutdown();el1::remove_pc_memory();delete machine;return status||!shutdown?1:0;
 }
 }
+
 int main(int argc,char **argv){
     const bool dynamic=argc==6&&std::string_view(argv[5])=="--dynamic";
     if(argc!=5&&!dynamic)return 2;const std::string tier=argv[1],bank=argv[2],scenario=argv[3];const u32 rc=std::atoi(argv[4]);

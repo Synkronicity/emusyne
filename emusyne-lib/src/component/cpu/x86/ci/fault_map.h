@@ -271,6 +271,7 @@ template<typename T, bool DynamicCycles = false, uint32_t FixedCycles = 0, typen
 #endif
     return value;
 }
+
 template<typename T, typename CPU>
 [[gnu::always_inline]] T load_rmw(CPU *cpu, const void *cell, const void *address, bool write = true) {
 #if defined(PC_CI_ONE_WINDOW) && defined(__x86_64__)

@@ -25,6 +25,7 @@ void deadline_event(void *, u64, u64, u32) {}
 void put32(PC::core &pc, u32 address, u32 value) {
     std::memcpy(pc.ram_at(address), &value, sizeof value);
 }
+
 u32 get32(PC::core &pc, u32 address) {
     u32 value{};
     std::memcpy(&value, pc.ram_at(address), sizeof value);

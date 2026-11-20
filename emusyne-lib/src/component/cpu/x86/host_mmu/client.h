@@ -43,6 +43,7 @@ template<class C, class F> decltype(auto) visit_client_cpu(C &cpu, F fn) {
     if constexpr (requires { cpu.visit(fn); }) return cpu.visit(fn);
     else return fn(cpu);
 }
+
 template<class C> client bind_cpu(C &cpu) {
     client out{};
     out.cpu = &cpu;

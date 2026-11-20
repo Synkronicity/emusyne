@@ -20,6 +20,7 @@ inline void native_report_enable(u32 threshold, bool requested_zero, bool async,
         fprintf(stderr, "[x86-native] %s %s\n", native_report_last.empty() ? "enabled" : "reconfigured", line);
     native_report_last = line;
 }
+
 inline void native_report_disable() {
     std::lock_guard lock(native_report_mutex);
     if (native_report_last.empty() || native_report_last == "disabled") return;

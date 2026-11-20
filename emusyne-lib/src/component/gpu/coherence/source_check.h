@@ -36,12 +36,14 @@ inline bool logged_unchanged(const u8 *memory, u64 memory_size, u64 base, u64 le
     ++count.unhashed;
     return true;
 }
+
 inline u64 log_watch(const u8 *memory, u64 memory_size, u64 base, u64 length) {
     auto &log = jsm::g_ram_write_log;
     if (!log.in_session() || !length || base >= memory_size || length > memory_size - base) return 0;
     log.watch(memory + base, length);
     return log.stamp();
 }
+
 inline bool unchanged(const u8 *memory, u64 memory_size, u64 base, u64 length, u64 &stamp, u64 hash,
                       const char *what) {
     if (logged_unchanged(memory, memory_size, base, length, stamp, hash, what)) return true;

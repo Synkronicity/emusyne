@@ -6,6 +6,7 @@ namespace { constexpr u64 period = 1ull << 27, counter_mask = (1ull << 56) - 1; 
 void timer::compare_again() {
     remaining = ((alarm >> 5) - (counter & (period - 1))) & (period - 1);
 }
+
 void timer::advance(u64 now, u64 source_hz, u64 host_hz) {
     if (now < observed) return;
     const u64 elapsed = now - observed; observed = now;
@@ -21,6 +22,7 @@ void timer::advance(u64 now, u64 source_hz, u64 host_hz) {
         } else remaining -= ticks;
     }
 }
+
 u64 timer::deadline(u64 source_hz, u64 host_hz) const {
     constexpr u64 never = std::numeric_limits<i64>::max();
     if (!alarm_written || pending || !running() || !source_hz) return never;
@@ -30,6 +32,7 @@ u64 timer::deadline(u64 source_hz, u64 host_hz) const {
     const unsigned __int128 due = observed + (need + rate - 1) / rate;
     return due < never ? static_cast<u64>(due) : never;
 }
+
 bool timer::read(u32 offset, u32 &value) const {
     switch (offset) {
         case 0x100: value = pending; return true;
@@ -42,6 +45,7 @@ bool timer::read(u32 offset, u32 &value) const {
         default: return false;
     }
 }
+
 bool timer::write(u32 offset, u32 value) {
     switch (offset) {
         case 0x100: pending &= ~(value & 1); return true;

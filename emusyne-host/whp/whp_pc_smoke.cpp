@@ -16,11 +16,13 @@ int payload(void *) {
     machine->scheduler.run_for_cycles(10000);
     return 0;
 }
+
 bool add_export(const wchar_t *module_name, const char *name) {
     HMODULE module = GetModuleHandleW(module_name);
     return module && whp::add_module(reinterpret_cast<void *>(GetProcAddress(module, name)));
 }
 }
+
 int main() {
     _putenv_s("PC_HOST_MMU", "1");
     if (!whp::heap_memory::initialize() || !whp::prepare_pc_memory()) return 2;

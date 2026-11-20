@@ -80,21 +80,25 @@ bool handle_resident_alignment_error(u64 pc, const u64 *gprs, const u64 *simd_lo
     if (!g_machine || !g_machine->alignment_error) return false;
     return g_machine->alignment_error(g_machine->cpu, pc, gprs, simd_low, flags, fxsave);
 }
+
 bool handle_resident_divide_error(u64 pc, const u64 *gprs, const u64 *simd_low,
                                   const u64 *flags, const void *fxsave) {
     if (!g_machine || !g_machine->divide_error) return false;
     return g_machine->divide_error(g_machine->cpu, pc, gprs, simd_low, flags, fxsave);
 }
+
 bool handle_resident_device_unavailable(u64 pc, const u64 *gprs, const u64 *simd_low,
                                         const u64 *flags, const void *fxsave) {
     if (!g_machine || !g_machine->device_unavailable) return false;
     return g_machine->device_unavailable(g_machine->cpu, pc, gprs, simd_low, flags, fxsave);
 }
+
 bool handle_resident_fp_error(u8 vector, u64 pc, const u64 *gprs, const u64 *simd_low,
                               const u64 *flags, const void *fxsave) {
     if (!g_machine || !g_machine->fp_error) return false;
     return g_machine->fp_error(g_machine->cpu, vector, pc, gprs, simd_low, flags, fxsave);
 }
+
 bool handle_resident_debug_trap(u64 pc, u64 *gprs, u64 *resume_pc) {
     if (!g_machine || !g_machine->debug_trap) return false;
     return g_machine->debug_trap(g_machine->cpu, pc, gprs, resume_pc);
@@ -301,6 +305,7 @@ static void say_memory_at(const char *name, unsigned long long at) {
                  (unsigned long long)words[0], (unsigned long long)words[1], (unsigned long long)words[2], (unsigned long long)words[3],
                  (unsigned long long)words[4], (unsigned long long)words[5], (unsigned long long)words[6], (unsigned long long)words[7], zero);
 }
+
 static void say_fault_context(void *context) {
     const auto &g = static_cast<ucontext_t *>(context)->uc_mcontext.gregs;
     char name[32] = {};

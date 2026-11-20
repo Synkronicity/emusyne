@@ -23,6 +23,7 @@ int payload(void *pointer) {
     return 0;
 }
 }
+
 int main(int argc, char **argv) {
     args.operation = argc > 1 ? std::atoi(argv[1]) : 0;
     args.input = argc > 2 ? std::atof(argv[2]) : 0.75;

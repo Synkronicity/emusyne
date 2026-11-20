@@ -21,6 +21,7 @@ OSStatus supply(void *context, AudioUnitRenderActionFlags *, const AudioTimeStam
     }
     return noErr;
 }
+
 AudioStreamBasicDescription float_format(f64 rate, UInt32 channels) {
     AudioStreamBasicDescription f{};
     f.mSampleRate = rate;
@@ -32,12 +33,14 @@ AudioStreamBasicDescription float_format(f64 rate, UInt32 channels) {
     f.mBytesPerFrame = f.mBytesPerPacket = sizeof(f32); // per buffer: non-interleaved
     return f;
 }
+
 bool set(AudioUnit unit, AudioUnitPropertyID id, AudioUnitScope scope, UInt32 element, const void *value, UInt32 size,
          const char *what) {
     const OSStatus status = AudioUnitSetProperty(unit, id, scope, element, value, size);
     if (status != noErr) std::fprintf(stderr, "[spatial] %s failed (%d)\n", what, static_cast<i32>(status));
     return status == noErr;
 }
+
 // The listener's own HRTF on headphones where the system has one for them; it falls back to the
 // generic one.
 bool configure_output(AudioUnit au, spatial_renderer::output kind, bool tracking) {
@@ -60,6 +63,7 @@ bool configure_output(AudioUnit au, spatial_renderer::output kind, bool tracking
     }
     return true;
 }
+
 const char *output_name(spatial_renderer::output kind) {
     return kind == spatial_renderer::output::headphones       ? "headphones"
            : kind == spatial_renderer::output::built_in_speakers ? "built-in speakers"
@@ -77,6 +81,7 @@ u64 pack_head_angle(f32 degrees) {
     const f32 d = degrees > 180.0f ? 180.0f : degrees < -180.0f ? -180.0f : degrees;
     return static_cast<u64>(static_cast<u16>(static_cast<i16>(std::lrint(d * 100.0f))));
 }
+
 f32 unpack_head_angle(u64 word, u32 shift) { return static_cast<i16>(static_cast<u16>(word >> shift)) / 100.0f; }
 std::mutex g_watch_lock;
 AudioDeviceID g_watched = kAudioObjectUnknown;
@@ -99,6 +104,7 @@ void rewatch() {
     const u32 before = g_default_output.exchange(static_cast<u32>(kind));
     if (before && before != static_cast<u32>(kind)) std::printf("\n[spatial] the output is now %s", output_name(kind));
 }
+
 OSStatus default_output_changed(AudioObjectID, UInt32, const AudioObjectPropertyAddress *, void *) {
     std::lock_guard lock(g_watch_lock);
     rewatch();

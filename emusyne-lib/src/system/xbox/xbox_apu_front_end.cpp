@@ -6,6 +6,7 @@ namespace XBOX {
 namespace {
 constexpr u64 front_end_ticks = core::timing_hz / 1000000;
 }
+
 bool core::service_apu() {
     if (!bootstrap_apu()) return false;
     // FEMEMDATA commits its value to the guest physical address in FEMEMADDR.
@@ -29,11 +30,13 @@ bool core::service_apu() {
     }
     return true;
 }
+
 bool core::service_front_end(u64 now) {
     if (!apu.fe_deadline || now < apu.fe_deadline) return true;
     apu.fe_deadline = 0;
     return front_end_pass();
 }
+
 bool core::front_end_pass() {
     const bool ok = apu.front_end.drain(apu_pci.command & 4, apu.voice_tables[1], this,
         [](void *context, u64 address, u32 value) {

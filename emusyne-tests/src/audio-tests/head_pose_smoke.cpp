@@ -12,18 +12,21 @@ void check(bool good, const char *label)
     ++checks;
     if (!good) { ++failures; std::printf("HEAD POSE FAIL: %s\n", label); }
 }
+
 constexpr double to_rad = M_PI / 180.0;
 head_quat about(double ax, double ay, double az, double degrees)
 {
     const double h = degrees * to_rad * 0.5, s = std::sin(h);
     return {std::cos(h), ax * s, ay * s, az * s};
 }
+
 // CoreMotion's attitude for Euler angles (yaw + left, pitch + up, roll + right ear down):
 // R = Rz(yaw) Rx(pitch) Ry(roll).
 head_quat cm_attitude(double yaw, double pitch, double roll)
 {
     return about(0, 0, 1, yaw) * about(1, 0, 0, pitch) * about(0, 1, 0, roll);
 }
+
 head_quat negated(const head_quat &q) { return {-q.w, -q.x, -q.y, -q.z}; }
 // Angles equal as directions: yaw and roll wrap at 180.
 bool same_angle(double a, double b, double within = 1e-3)
@@ -33,10 +36,12 @@ bool same_angle(double a, double b, double within = 1e-3)
     if (d < -180.0) d += 360.0;
     return std::fabs(d) < within;
 }
+
 bool is(const head_angles &a, double yaw, double pitch, double roll, double within = 1e-3)
 {
     return same_angle(a.yaw, yaw, within) && std::fabs(a.pitch - pitch) < within && same_angle(a.roll, roll, within);
 }
+
 using take = head_anchor::take;
 }
 

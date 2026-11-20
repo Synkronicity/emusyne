@@ -61,6 +61,7 @@ int host_reserve(void *, void *request) noexcept {
     r.result = got;
     return 0;
 }
+
 void *reserve_window_at(size_t bytes, void *at) {
     reserve_request request{bytes, nullptr, at};
     if (resident()) {
@@ -68,6 +69,7 @@ void *reserve_window_at(size_t bytes, void *at) {
     } else if (host_reserve(nullptr, &request)) return MAP_FAILED;
     return request.result;
 }
+
 void *reserve_window(size_t bytes) { return reserve_window_at(bytes, nullptr); }
 // Linux commits a page on its first touch, the VM's included.
 int commit_backing(void *, void *, size_t) { return 0; }
@@ -87,11 +89,13 @@ bool backing(void *opaque, int fd, uint64_t offset, void *address, size_t bytes)
     }
     return true;
 }
+
 bool window(void *, void *address, size_t bytes) {
     if (unmap_memory(reinterpret_cast<uint64_t>(address), bytes)) return true;
     std::fprintf(stderr, "[kvm-pc] cannot register window %p + %zu\n", address, bytes);
     return false;
 }
+
 int unmap(void *opaque, void *pointer, size_t bytes) {
     auto &s = *static_cast<adapter *>(opaque);
     const auto address = reinterpret_cast<uint64_t>(pointer);
@@ -99,9 +103,11 @@ int unmap(void *opaque, void *pointer, size_t bytes) {
     release_aliases(s, address, bytes);
     return 0;
 }
+
 int protect(void *, void *address, size_t bytes, int prot) {
     return protect_memory(reinterpret_cast<uint64_t>(address), bytes, prot & PROT_READ, prot & PROT_WRITE) ? 0 : -1;
 }
+
 void *map(void *opaque, void *pointer, size_t bytes, int prot, int flags, int fd, uint64_t offset) {
     auto &s = *static_cast<adapter *>(opaque);
     const auto address = reinterpret_cast<uint64_t>(pointer);
@@ -143,6 +149,7 @@ void *map(void *opaque, void *pointer, size_t bytes, int prot, int flags, int fd
     s.aliases_used++;
     return pointer;
 }
+
 static uint64_t nm_from_c, nm_from_para, nm_own; // TEMP
 // TEMP PARA_REAL_TS_DEBUG: what's running under real TS, from a host thread every 5 s.
 struct nm_site { uint64_t pc, n; unsigned char bytes[12]; };
@@ -155,6 +162,7 @@ static void note_nm_site(uint64_t pc) {
         if (e.pc == pc) { e.n++; return; }
     }
 }
+
 static void real_ts_debug_thread() {
     for (;;) {
         sleep(5);
@@ -222,6 +230,7 @@ static void real_ts_debug_thread() {
     }
     kvm_resume_fault_context(&saved);
 }
+
 bool fault(void *opaque, fault_context &context) {
     auto &s = *static_cast<adapter *>(opaque);
     s.pending = context;
@@ -319,6 +328,7 @@ uint64_t rep_stops{};
         std::memcpy(&xmm_low[n], saved.fxsave.data() + 160 + 16 * n, sizeof(uint64_t));
     xbox->cpu.native_rep_stop(saved.gpr.data(), saved.pc, xmm_low, &saved.flags, saved.fxsave.data());
 }
+
 uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const bool generated = code_memory::contains(pc, 4);
@@ -338,12 +348,14 @@ uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const t
     }
     return next;
 }
+
 uint64_t xbox_renderer_wake(void *opaque, uint64_t pc, uint64_t counter, const timer_registers &registers) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const bool guest = code_memory::contains(pc, 4) && registers.context && xbox->cpu.native_guest_code(pc);
     if (!xbox->dynamic_renderer_woke(guest)) return 0;
     return xbox_dynamic_timer(opaque, pc, counter, registers);
 }
+
 bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
     auto *xbox = static_cast<XBOX::core *>(opaque);
     const auto offset = static_cast<u32>(address - reinterpret_cast<uint64_t>(xbox->checkpoint_page()));
@@ -358,6 +370,7 @@ bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &cont
     return true;
 }
 }
+
 bool install_xbox_dynamic(XBOX::core *xbox) {
     if (!xbox) return false;
     u8 *const page = xbox->checkpoint_page();
@@ -398,6 +411,7 @@ uint64_t dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const timer_
     auto *core = static_cast<PC::core *>(opaque);
     return core->dynamic_timer_interrupt(pc, counter, code_memory::contains(pc, 4), registers);
 }
+
 bool dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) {
     auto *core = static_cast<PC::core *>(opaque);
     const auto page = reinterpret_cast<uint64_t>(core->cpu.checkpoint_page());
@@ -415,6 +429,7 @@ bool dynamic_checkpoint(void *opaque, uint64_t address, fault_context &context) 
     return true;
 }
 }
+
 bool install_pc_dynamic(PC::core *pc) {
     if (!pc) return false;
     u8 *const page = pc->cpu.checkpoint_page();

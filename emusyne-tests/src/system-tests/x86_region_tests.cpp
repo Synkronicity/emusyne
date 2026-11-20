@@ -16,6 +16,7 @@ static instruction ins(uint32_t pc, flow kind = flow::next, uint32_t target = 0,
                        uint8_t length = 2, uint16_t cycles = 1) {
     return {pc, target, cycles, length, kind};
 }
+
 static graph plan(const program &p, uint32_t entry, limits budget = {},
                   uint32_t low = 0, uint32_t high = UINT32_MAX,
                   std::set<uint32_t> *reads = nullptr, uint16_t cycle_ticks = 1) {
@@ -25,12 +26,14 @@ static graph plan(const program &p, uint32_t entry, limits budget = {},
         return it == p.end() ? std::nullopt : std::optional{it->second};
     }, [&](uint32_t pc) { return pc >= low && pc <= high; }, cycle_ticks);
 }
+
 static const basic_block &at(const graph &g, uint32_t pc) {
     const auto it = std::find_if(g.blocks.begin(), g.blocks.end(),
                                  [=](const basic_block &b) { return b.pc == pc; });
     if (it == g.blocks.end()) { std::fprintf(stderr, "missing block %x\n", pc); std::abort(); }
     return *it;
 }
+
 static void verify(const graph &g, limits budget) {
     CHECK(g.nodes.size() <= budget.instructions);
     CHECK(g.blocks.size() <= budget.blocks);
@@ -111,6 +114,7 @@ static void verify(const graph &g, limits budget) {
     };
     for (uint32_t b = 0; b < g.blocks.size(); ++b) longest_path(b);
 }
+
 static uint32_t random32(uint32_t &s) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
 static void compare_paths(const graph &g, const program &p, uint32_t seed) {
     if (g.blocks.empty()) return;
@@ -143,6 +147,7 @@ static void compare_paths(const graph &g, const program &p, uint32_t seed) {
         block_id = e.block;
     }
 }
+
 int main() {
     {
         using namespace X86::cfg_diagnostic;

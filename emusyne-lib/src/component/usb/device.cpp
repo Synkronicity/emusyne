@@ -5,6 +5,7 @@ namespace USB {
 setup_packet setup_packet::parse(std::span<const u8, 8> b) {
     return {b[0], b[1], static_cast<u16>(b[2] | b[3] << 8), static_cast<u16>(b[4] | b[5] << 8), static_cast<u16>(b[6] | b[7] << 8)};
 }
+
 void device::bus_reset() {
     address = configuration = 0;
     control = stage::idle;
@@ -12,6 +13,7 @@ void device::bus_reset() {
     sent = 0; address_pending = false;
     configure(0);
 }
+
 bool device::configure(u8 value) { return value <= 1; }
 bool device::standard_request(const setup_packet &s, std::vector<u8> &out) {
     switch (s.request) {
@@ -43,6 +45,7 @@ bool device::standard_request(const setup_packet &s, std::vector<u8> &out) {
         default: return false;
     }
 }
+
 bool device::run(const setup_packet &s, std::span<const u8> data) {
     reply.clear();
     if (s.kind() == 0 && !standard_request(s, reply)) return false;
@@ -50,6 +53,7 @@ bool device::run(const setup_packet &s, std::span<const u8> data) {
     if (reply.size() > s.length) reply.resize(s.length);
     return true;
 }
+
 handshake device::transaction(token pid, u8 endpoint, std::span<u8> data, u32 &count) {
     count = 0;
     if (endpoint) {
