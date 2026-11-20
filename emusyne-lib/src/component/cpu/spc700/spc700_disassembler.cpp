@@ -7,18 +7,17 @@ namespace SPC700 {
 
 static void do_the_thing(jsm_string &out, jsm_debug_read_trace &rt, u32 PC, const char *str)
 {
-    u32 n = rt.read_trace(rt.ptr, PC + 1) + (rt.read_trace(rt.ptr, PC + 2) << 8);
-    out.sprintf("%s %04x:%01x", str, n & 0x1FFF, n >> 13);
+    u32 n = rt.read_trace(rt.ptr, (PC + 1) & 0xFFFF) | (rt.read_trace(rt.ptr, (PC + 2) & 0xFFFF) << 8);
+    out.sprintf("%s%04x:%01x", str, n & 0x1FFF, n >> 13);
 }
 
-u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
+u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out)
 {
-    u32 mdo = p_p << 8;
-    u32 opcode = rt.read_trace(rt.ptr, PC);
-#define direct_page(n) rt.read_trace(rt.ptr, (PC+1+(n)+mdo) & 0xFFFF)
-#define relative(r, n) ((PC + (r) + (i8)rt.read_trace(rt.ptr, PC + 1 + (n))) & 0xFFFF)
-#define r16() (((rt.read_trace(rt.ptr, (PC + 2) & 0xFFFF)) | (rt.read_trace(rt.ptr, (PC + 1) & 0xFFFF))) << 8)
-#define r8(n) rt.read_trace(rt.ptr, (PC + 1 + (n)))
+    u32 opcode = rt.read_trace(rt.ptr, PC & 0xFFFF);
+#define r8(n) rt.read_trace(rt.ptr, (PC + 1 + (n)) & 0xFFFF)
+#define direct_page(n) r8(n)
+#define relative(r, n) ((PC + (r) + static_cast<i8>(r8(n))) & 0xFFFF)
+#define r16() (r8(0) | (r8(1) << 8))
     out.quickempty();
 #define asm_out(...) out.sprintf(__VA_ARGS__)
 #define thing(str) do_the_thing(out, rt, PC, str)
@@ -27,9 +26,9 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x00: asm_out("nop"); return 1;
         case 0x01: asm_out("jst $FFDE"); return 1;
         case 0x02: asm_out("set $%02x:0", direct_page(0)); return 2;
-        case 0x03: asm_out("bbs $%02x:0=$%02x", direct_page(0), relative(3, 1)); return 3;
+        case 0x03: asm_out("bbs $%02x:0=$%04x", direct_page(0), relative(3, 1)); return 3;
         case 0x04: asm_out("ora $%02x", direct_page(0)); return 2;
-        case 0x05: asm_out("ora $", r16()); return 3;
+        case 0x05: asm_out("ora $%04x", r16()); return 3;
         case 0x06: asm_out("ora (x)"); return 1;
         case 0x07: asm_out("ora ($%02x,x)", direct_page(0)); return 2;
         case 0x08: asm_out("ora #$%02x", r8(0)); return 2;
@@ -39,15 +38,15 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x0c: asm_out("asl $%04x", r16()); return 3;
         case 0x0d: asm_out("php"); return 1;
         case 0x0e: asm_out("tsb $%04x", r16()); return 3;
-        case 0x0f: asm_out("brk"); return 2;
+        case 0x0f: asm_out("brk"); return 1;
         case 0x10: asm_out("bpl $%04x", relative(2, 0)); return 2;
         case 0x11: asm_out("jst $ffdc"); return 1;
         case 0x12: asm_out("clr $%02x:0", direct_page(0)); return 2;
-        case 0x13: asm_out("bbc $%02x:0=$%02x", direct_page(0), relative(3, 1)); return 3;
+        case 0x13: asm_out("bbc $%02x:0=$%04x", direct_page(0), relative(3, 1)); return 3;
         case 0x14: asm_out("ora $%02x,x", direct_page(0)); return 2;
         case 0x15: asm_out("ora $%04x,x", r16()); return 3;
         case 0x16: asm_out("ora $%04x,y", r16()); return 3;
-        case 0x17: asm_out("ora ($", direct_page(0), "),y"); return 2;
+        case 0x17: asm_out("ora ($%02x),y", direct_page(0)); return 2;
         case 0x18: asm_out("orr $%02x=#$%02x", direct_page(1), r8(0)); return 3;
         case 0x19: asm_out("orr (x)=(y)"); return 1;
         case 0x1a: asm_out("dew $%02x", direct_page(0)); return 2;
@@ -98,13 +97,13 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x47: asm_out("eor ($%02x,x)", direct_page(0)); return 2;
         case 0x48: asm_out("eor #$%02x", r8(0)); return 2;
         case 0x49: asm_out("eor $%02x=$%02x", direct_page(1), direct_page(0)); return 3;
-        case 0x4a: thing("and $%04x"); return 3;
+        case 0x4a: thing("and $"); return 3;
         case 0x4b: asm_out("lsr $%02x", direct_page(0)); return 2;
         case 0x4c: asm_out("lsr $%04x", r16()); return 3;
         case 0x4d: asm_out("phx"); return 1;
         case 0x4e: asm_out("trb $%04x", r16()); return 3;
-        case 0x4f: asm_out("jsp $ff", r8(0)); return 1;
-        case 0x50: asm_out("bvc $%02x", relative(+2, 0)); return 3;
+        case 0x4f: asm_out("jsp $ff%02x", r8(0)); return 2;
+        case 0x50: asm_out("bvc $%04x", relative(+2, 0)); return 2;
         case 0x51: asm_out("jst $ffd4"); return 1;
         case 0x52: asm_out("clr $%02x:2", direct_page(0)); return 2;
         case 0x53: asm_out("bbc $%02x:2=$%04x", direct_page(0), relative(+3, 1)); return 3;
@@ -112,9 +111,9 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x55: asm_out("eor $%04x,x", r16()); return 3;
         case 0x56: asm_out("eor $%04x,y", r16()); return 3;
         case 0x57: asm_out("eor ($%02x),y", direct_page(0)); return 2;
-        case 0x58: asm_out("eor $T02x=#$%02x", direct_page(1), r8(0)); return 3;
+        case 0x58: asm_out("eor $%02x=#$%02x", direct_page(1), r8(0)); return 3;
         case 0x59: asm_out("eor (x)=(y)"); return 1;
-        case 0x5a: asm_out("cpw $%04x", r16()); return 3;
+        case 0x5a: asm_out("cpw $%02x", direct_page(0)); return 2;
         case 0x5b: asm_out("lsr $%02x,x", direct_page(0)); return 2;
         case 0x5c: asm_out("lsr"); return 1;
         case 0x5d: asm_out("tax"); return 1;
@@ -136,7 +135,7 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x6d: asm_out("phy"); return 1;
         case 0x6e: asm_out("bne $%02x, $%04x", direct_page(0), relative(+3, 1)); return 3;
         case 0x6f: asm_out("rts"); return 1;
-        case 0x70: asm_out("bvs $%02x", relative(+2, 0)); return 2;
+        case 0x70: asm_out("bvs $%04x", relative(+2, 0)); return 2;
         case 0x71: asm_out("jst $ffd0"); return 1;
         case 0x72: asm_out("clr $%02x:3", direct_page(0)); return 2;
         case 0x73: asm_out("bbc $%02x:3=$%04x", direct_page(0), relative(+3, 1)); return 3;
@@ -146,7 +145,7 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x77: asm_out("cmp ($%02x),y", direct_page(0)); return 2;
         case 0x78: asm_out("cmp $%02x=#$%02x", direct_page(1), r8(0)); return 3;
         case 0x79: asm_out("cmp (x)=(y)"); return 1;
-        case 0x7a: asm_out("adw $%04x", r16()); return 3;
+        case 0x7a: asm_out("adw $%02x", direct_page(0)); return 2;
         case 0x7b: asm_out("ror $%02x,x", direct_page(0)); return 2;
         case 0x7c: asm_out("ror"); return 1;
         case 0x7d: asm_out("txa"); return 1;
@@ -155,7 +154,7 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x80: asm_out("sec"); return 1;
         case 0x81: asm_out("jst $ffce"); return 1;
         case 0x82: asm_out("set $%02x:4", direct_page(0)); return 2;
-        case 0x83: asm_out("bbs $%02x:4=%04x", direct_page(0), relative(+3, 1)); return 3;
+        case 0x83: asm_out("bbs $%02x:4=$%04x", direct_page(0), relative(+3, 1)); return 3;
         case 0x84: asm_out("adc $%02x", direct_page(0)); return 2;
         case 0x85: asm_out("adc $%04x", r16()); return 3;
         case 0x86: asm_out("adc (x)"); return 1;
@@ -175,10 +174,10 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0x94: asm_out("adc $%02x,x", direct_page(0)); return 2;
         case 0x95: asm_out("adc $%04x,x", r16()); return 3;
         case 0x96: asm_out("adc $%04x,y", r16()); return 3;
-        case 0x97: asm_out("adc ($%04x),y", direct_page(0)); return 2;
+        case 0x97: asm_out("adc ($%02x),y", direct_page(0)); return 2;
         case 0x98: asm_out("adc $%02x=#$%02x", direct_page(1), r8(0)); return 3;
         case 0x99: asm_out("adc (x)=(y)"); return 1;
-        case 0x9a: asm_out("sbw $%04x", r16()); return 3;
+        case 0x9a: asm_out("sbw $%02x", direct_page(0)); return 2;
         case 0x9b: asm_out("dec $%02x,x", direct_page(0)); return 2;
         case 0x9c: asm_out("dec"); return 1;
         case 0x9d: asm_out("tsx"); return 1;
@@ -187,7 +186,7 @@ u32 disassemble(u32 PC, jsm_debug_read_trace &rt, jsm_string &out, u32 p_p)
         case 0xa0: asm_out("sei"); return 1;
         case 0xa1: asm_out("jst $ffca"); return 1;
         case 0xa2: asm_out("set $%02x:5", direct_page(0)); return 2;
-        case 0xa3: asm_out("bbs $%02x:5=$%02x", direct_page(0), relative(+3, 1)); return 3;
+        case 0xa3: asm_out("bbs $%02x:5=$%04x", direct_page(0), relative(+3, 1)); return 3;
         case 0xa4: asm_out("sbc $%02x", direct_page(0)); return 2;
         case 0xa5: asm_out("sbc $%04x", r16()); return 3;
         case 0xa6: asm_out("sbc (x)"); return 1;

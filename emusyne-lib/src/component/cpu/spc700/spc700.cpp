@@ -98,12 +98,11 @@ void core::trace_format()
     if (trace.dbglog.view && trace.dbglog.view->ids_enabled[trace.dbglog.id]) {
         trace.str.quickempty();
         trace.str2.quickempty();
-        // PC, read, out, p_p
-        disassemble(regs.PC, trace.strct, trace.str, regs.P.P);
-        trace.str2.sprintf("A:%02x  X:%02x  Y:%02x  SP:%04x  P:%c%c%c%c%c%c%c%c",
+        disassemble(regs.PC, trace.strct, trace.str);
+        trace.str2.sprintf("A:%02x  X:%02x  Y:%02x  SP:%02x  P:%c%c%c%c%c%c%c%c",
                            regs.A,
                            regs.X, regs.Y,
-                           regs.PC,
+                           regs.SP,
                            regs.P.C ? 'C' : 'c',
                            regs.P.Z ? 'Z' : 'z',
                            regs.P.I ? 'I' : 'i',
