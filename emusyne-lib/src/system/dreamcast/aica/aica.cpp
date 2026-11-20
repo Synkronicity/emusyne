@@ -121,15 +121,16 @@ static inline u64 dbg_now_ns() {
 #if DC_EVCOUNT
 u64 g_ev_audio = 0, g_ev_cpu = 0, g_ev_rtc = 0;
 #endif
+template<bool do_debug>
 static void sch_cpu_tick(void *ptr, u64 key, u64 clock, u32 jitter) {
     auto *th = static_cast<core *>(ptr);
 #if DC_EVCOUNT
     g_ev_cpu++;
 #endif
 #if DC_SUBSYS_TIMING
-    u64 t0 = dbg_now_ns(); th->cpu_tick(); th->dbg_t_arm += dbg_now_ns() - t0;
+    u64 t0 = dbg_now_ns(); th->cpu_tick<do_debug>(); th->dbg_t_arm += dbg_now_ns() - t0;
 #else
-    th->cpu_tick();
+    th->cpu_tick<do_debug>();
 #endif
 }
 
@@ -141,15 +142,16 @@ static void sch_rtc_tick(void *ptr, u64 key, u64 clock, u32 jitter) {
     th->rtc_tick();
 }
 
+template<bool do_debug>
 static void sch_audio_tick(void *ptr, u64 key, u64 clock, u32 jitter) {
     auto *th = static_cast<core *>(ptr);
 #if DC_EVCOUNT
     g_ev_audio++;
 #endif
 #if DC_SUBSYS_TIMING
-    u64 t0 = dbg_now_ns(); th->audio_tick(); th->dbg_t_snd += dbg_now_ns() - t0;
+    u64 t0 = dbg_now_ns(); th->audio_tick<do_debug>(); th->dbg_t_snd += dbg_now_ns() - t0;
 #else
-    th->audio_tick();
+    th->audio_tick<do_debug>();
 #endif
 }
 
@@ -171,7 +173,8 @@ void core::unpause_cpu() {
 }
 
 void core::schedule_next_cpu_tick() {
-    timing.cpu_sched_id = scheduler->only_add_abs(timing.next_block_cycle / ARM_TSCALE, 0, this, &sch_cpu_tick, &timing.cpu_still_sched);
+    timing.cpu_sched_id = scheduler->only_add_abs(timing.next_block_cycle / ARM_TSCALE, 0, this, &sch_cpu_tick<false>, &sch_cpu_tick<true>,
+                                                &timing.cpu_still_sched);
 }
 
 void core::schedule_next_rtc_tick() {
@@ -180,7 +183,7 @@ void core::schedule_next_rtc_tick() {
 }
 
 void core::schedule_next_audio_tick() {
-    scheduler->only_add_abs(timing.next_audio_cycle, 0, this, &sch_audio_tick, nullptr);
+    scheduler->only_add_abs(timing.next_audio_cycle, 0, this, &sch_audio_tick<false>, &sch_audio_tick<true>, nullptr);
     timing.next_audio_cycle += timing.audio_divisor * (audio_batch ? audio_batch : 1);
 }
 
@@ -1167,22 +1170,24 @@ void audio_channel::write_reg8(u32 addr, u16 val, bool *success) {
     }
 }
 
+template<bool do_debug>
 void core::audio_tick() {
     u64 schedule_target = *master_clock * ARM_TSCALE;
     for (u32 s = 0, n = audio_batch ? audio_batch : 1; s < n; s++) {
         schedule_target += timing.arm_budget_scaled;
-        gen_one_sample(schedule_target);
+        gen_one_sample<do_debug>(schedule_target);
     }
     schedule_next_audio_tick();
 }
 
+template<bool do_debug>
 void core::gen_one_sample(u64 schedule_target) {
 #if DC_AICA_TIME
     auto now_ns = [] { return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()) .count(); };
     i64 t0 = now_ns(), t1 = 0, t2 = 0, t3 = 0;
 #endif
-    if (arm_fold) run_arm_block(schedule_target);
+    if (arm_fold) run_arm_block<do_debug>(schedule_target);
 #if DC_AICA_TIME
     t1 = now_ns();
 #endif

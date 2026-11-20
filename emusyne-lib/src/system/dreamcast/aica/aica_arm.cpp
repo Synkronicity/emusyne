@@ -223,13 +223,15 @@ void core::init_arm() {
     }
 }
 
+template<bool do_debug>
 void core::run_arm_block() {
-    run_arm_block(timing.next_block_cycle + timing.arm_budget_scaled);
+    run_arm_block<do_debug>(timing.next_block_cycle + timing.arm_budget_scaled);
 }
+template<bool do_debug>
 void core::run_arm_block(u64 block_end) {
     if (regs.ARMRST) return; // ARM held in reset
-    if (::dbg.do_debug) block_end = timing.next_block_cycle;
-    if (arm_jit_on && !::dbg.do_debug) {
+    if constexpr (do_debug) block_end = timing.next_block_cycle;
+    if (!do_debug && arm_jit_on) {
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
         u64 before = cpu.executed_instructions;
 #endif
@@ -239,7 +241,7 @@ void core::run_arm_block(u64 block_end) {
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
         g_aica_arm_ins += cpu.executed_instructions - before;
 #endif
-    } else if (arm_cached && !::dbg.do_debug) {
+    } else if (!do_debug && arm_cached) {
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
         u64 before = cpu.executed_instructions;
 #endif
@@ -252,8 +254,8 @@ void core::run_arm_block(u64 block_end) {
 #endif
     } else {
         do {
-            if (::dbg.do_debug) { cpu.IRQcheck<true, false, false>(); cpu.run_ARM<true>(); }
-            else { cpu.IRQcheck<false, false, false>(); cpu.run_ARM<false>(); }
+            cpu.IRQcheck<do_debug, false, false>();
+            cpu.run_ARM<do_debug>();
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
             g_aica_arm_ins++;
 #endif
@@ -261,14 +263,20 @@ void core::run_arm_block(u64 block_end) {
     }
 }
 
+template<bool do_debug>
 void core::cpu_tick() {
     if (regs.ARMRST) {
         timing.next_block_cycle += ARM_CYC;
         schedule_next_cpu_tick();
         return;
     }
-    run_arm_block();
+    run_arm_block<do_debug>();
     schedule_next_cpu_tick();
 }
+
+template void core::cpu_tick<false>();
+template void core::cpu_tick<true>();
+template void core::run_arm_block<false>(u64 block_end);
+template void core::run_arm_block<true>(u64 block_end);
 
 } // namespace AICA

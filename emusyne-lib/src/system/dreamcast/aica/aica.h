@@ -446,12 +446,12 @@ struct core {
     void *RAM{};
 
     void init_arm();
-    void cpu_tick();
-    void run_arm_block();
-    void run_arm_block(u64 block_end);
+    template<bool do_debug> void cpu_tick();
+    template<bool do_debug> void run_arm_block();
+    template<bool do_debug> void run_arm_block(u64 block_end);
     void rtc_tick();
-    void audio_tick();
-    void gen_one_sample(u64 schedule_target);
+    template<bool do_debug> void audio_tick();
+    template<bool do_debug> void gen_one_sample(u64 schedule_target);
     void dsp_decode();
     void run_dsp();
     void compile_dsp();
