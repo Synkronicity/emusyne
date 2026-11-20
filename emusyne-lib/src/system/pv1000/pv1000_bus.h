@@ -1,7 +1,6 @@
 #pragma once
 
 #include "helpers/sys_interface.h"
-#include "helpers/audio_dump.h"
 #include "component/cpu/z80/z80.h"
 #include "helpers/simplebuf.h"
 #include "component/gpu/nec_d65010g031/nec_d65010g031.h"
@@ -69,7 +68,6 @@ struct core : jsm_system {
         u64 cycles{};
         double master_cycles_per_audio_sample{};
         double next_sample_cycle{};
-        jsm_audio_dump dump{};
     } audio{};
 
     DBG_START

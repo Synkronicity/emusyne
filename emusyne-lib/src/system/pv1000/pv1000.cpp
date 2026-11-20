@@ -33,7 +33,6 @@ void core::sample_audio() {
     if (clock.master_cycle_count >= static_cast<u64>(audio.next_sample_cycle)) {
         audio.next_sample_cycle += audio.master_cycles_per_audio_sample;
         i16 raw_sample = vdp.sample_psg(false);
-        audio.dump.write_mono(raw_sample);
         if (audio.output_ring) {
             float s = i16_to_float(raw_sample);
             audio.output_ring->push(s, s); // mono — duplicate to both channels
