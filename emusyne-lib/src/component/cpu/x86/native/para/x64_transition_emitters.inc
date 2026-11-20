@@ -50,7 +50,8 @@ void *x86_native_jit<V>::make_x64_flags_entry(MIR_context_t mc, state *st, void 
             if (indirect && slot >= labels && slot < labels + st->x64_driver_labels.size()) kind = static_cast<u32>(slot - labels);
             else if (indirect && target == &st->x64_raw_canonical_resume) kind = native_flags ? 10 : 9;
             a.mem(0xff, 0, 15, st->layout.churn_seam_kind + static_cast<i64>(kind) * 8, true);
-            if (kind == 0 && std::getenv("PC_CODE_WRITE_CENSUS")) {
+#if defined(PC_CODE_WRITE_CENSUS)
+            if (kind == 0 && test_env("PC_CODE_WRITE_CENSUS")) {
                 if (!census_resolver_hist) census_resolver_hist = new u64[1u << 20]();
                 if (!census_resolver_tag) census_resolver_tag = new u32[1u << 20]();
                 a.bytes({0x45, 0x89, 0xd8}); // mov r8d,r11d
@@ -60,6 +61,7 @@ void *x86_native_jit<V>::make_x64_flags_entry(MIR_context_t mc, state *st, void 
                 a.mov64(10, reinterpret_cast<u64>(census_resolver_tag));
                 a.bytes({0x47, 0x89, 0x1c, 0x82}); // mov [r10+r8*4],r11d
             }
+#endif
         }
         if (st->real_ts) x64::ts_border_enter(a, st->layout.guest_ts);
         emit_x64_x87_ownership(a, st, true);

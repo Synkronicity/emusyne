@@ -132,6 +132,8 @@ option(EMUSYNE_PC_NATIVE_X87_D9_SIMPLE_CONST_INLINE
        "Inline exact D9 FLD1/FLDZ pushes in mode-2 native x87 blocks" OFF)
 option(EMUSYNE_PC_CODE_WRITE_PROFILE
        "Build per-frame decoded-code-page write and protection-fault instrumentation" OFF)
+option(EMUSYNE_PC_CODE_WRITE_CENSUS
+       "Build the x86 code-write, block-entry and dispatch-publication census; the PC_CODE_WRITE_CENSUS environment variable turns it on" OFF)
 option(EMUSYNE_PC_NATIVE_CCALL_PROFILE
        "Build the x86 native-tier dynamic C-trampoline census" OFF)
 option(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE

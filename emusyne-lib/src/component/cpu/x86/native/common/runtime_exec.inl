@@ -227,21 +227,8 @@ typename core<V>::decoded_block *core<V>::native_chain_impl(
 #if defined(EMUSYNE_X64_PARA)
         if (native_source_exit_pending) [[unlikely]] host_mmu_clear_source_exit();
 #endif
-        if (code_write_census && native_burst_ci && native_burst_ci_cell != UINT32_MAX) [[unlikely]] {
-            const auto *owner = static_cast<const decoded_block *>(native_burst_ci);
-            const u32 cell = native_burst_ci_cell;
-            auto &site = coverage_ci_exit[(static_cast<u64>(owner->start_linear) << 16) | (cell & 0xFFFFu)];
-            site.entries++;
-            site.cs = regs.CS;
-            site.mode = owner->mode;
-            if (cell < owner->cells.size()) {
-                const auto &dc = owner->cells[cell];
-                site.opcode = dc.opcode == 0x0F ? static_cast<u16>(0x100u + dc.opcode2) : dc.opcode;
-                if ((dc.opcode >= 0xa4 && dc.opcode <= 0xa7) || (dc.opcode >= 0xaa && dc.opcode <= 0xaf))
-                    string_ci_exit_class[regs.F.DF ? 0 :
-                        !dc.asize32 && dc.rep && (regs.ECX >> 16) ? 1 : 2]++;
-            }
-        }
+        if (code_write_census && native_burst_ci && native_burst_ci_cell != UINT32_MAX) [[unlikely]]
+            note_ci_exit_census();
         if (native_para_exit_request) [[unlikely]] {
             const u8 request = native_para_exit_request;
             native_para_exit_request = 0;
@@ -632,7 +619,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
                     block_current_profile->calls[2]++;
 #endif
 
-                code_revalidate_path = 5;
+                note_revalidate_path(5);
                 if (cached_block_current(*validation_owner, physical, mode) !=
                     cached_block_stale)
                     target = validation_owner;

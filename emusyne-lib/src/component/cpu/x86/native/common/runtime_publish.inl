@@ -340,24 +340,24 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
              !(native_host_dispatch_segmented_hot && block.native_live && block.native)) ||
             (segd[SEG_CS].base != 0 && !real_mode_block && !segmented_block)) {
             if (code_write_census) [[unlikely]]
-                publish_refusals[!publish_cpl ? 0 : (block.mode & 4u) ? 1 : 2]++;
+                note_publish_refusal(!publish_cpl ? 0 : (block.mode & 4u) ? 1 : 2);
             return;
         }
         if (block.mode != cached_block_mode() ||
             (!physical_block_cache_enabled && block.mapping_epoch != mapping_epoch)) {
-            if (code_write_census) [[unlikely]] publish_refusals[3]++;
+            if (code_write_census) [[unlikely]] note_publish_refusal(3);
             return;
         }
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (__atomic_load_n(&block.host_dispatch_rearm, __ATOMIC_ACQUIRE)) {
-            if (code_write_census) [[unlikely]] publish_refusals[4]++;
+            if (code_write_census) [[unlikely]] note_publish_refusal(4);
             return;
         }
 #endif
         if (!code_page_version) return;
         for (u32 n = 0; n < block.page_count; n++)
             if (code_page_version[block.source_page(n)] != block.source_version(n)) {
-                if (code_write_census) [[unlikely]] publish_refusals[5]++;
+                if (code_write_census) [[unlikely]] note_publish_refusal(5);
                 return;
             }
 
@@ -368,12 +368,12 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
         u32 current_physical = 0;
         if (!block.byte_span || (!block.region_data() && source_pages != block.page_count) ||
             !block.dispatch_source_count()) {
-            if (code_write_census) [[unlikely]] publish_refusals[6]++;
+            if (code_write_census) [[unlikely]] note_publish_refusal(6);
             return;
         }
         if (!probe_translate_fetch(block.start_linear, current_physical) ||
             current_physical != block.physical_start) {
-            if (code_write_census) [[unlikely]] publish_refusals[7]++;
+            if (code_write_census) [[unlikely]] note_publish_refusal(7);
             return;
         }
         host_dispatch_source_span inline_source{};
@@ -402,7 +402,7 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (block_cpl == 0 && !native_host_dispatch_user_key_valid && !block.native_live) return;
         if (!native_host_dispatch_prepare_user_bank()) {
-            if (code_write_census && segmented_block) [[unlikely]] publish_refusals[8]++;
+            if (code_write_census && segmented_block) [[unlikely]] note_publish_refusal(8);
             return;
         }
         qualify_ci_hot_policy(block);

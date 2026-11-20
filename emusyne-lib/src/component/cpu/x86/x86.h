@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#if defined(PC_CODE_WRITE_CENSUS)
+#include "helpers/test_env.h"
+#endif
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
 #include "helpers/console_diagnostics.h"
 #include "helpers/diagnostic_fd.h"
@@ -2960,10 +2963,11 @@ private:
         for (u32 b = off; b < end; ++b) map[b >> 6] &= ~(1ull << (b & 63u));
     }
     u64 bump_total{}, bump_offspan{};
+#if defined(PC_CODE_WRITE_CENSUS)
     struct code_write_site { u64 writes{}, native{}; u32 physical{}, block_eip{}; };
     struct code_write_target { u64 writes{}; u32 eip{}, size{}; };
     struct code_revalidate_page { u64 equal{}, differ{}; };
-    bool code_write_census{getenv("PC_CODE_WRITE_CENSUS") != nullptr};
+    bool code_write_census{test_env("PC_CODE_WRITE_CENSUS") != nullptr};
     std::unordered_map<u64, code_write_site> code_write_sites{};
     std::unordered_map<u32, code_write_target> code_write_targets{};
     std::unordered_map<u32, code_revalidate_page> code_revalidate_pages{};
@@ -3016,6 +3020,46 @@ private:
         e.mode = cached_block_mode();
         e.cs_base = segd[SEG_CS].base;
     }
+    void note_block_entry_census(const decoded_block &block) {
+        const u32 c = coverage_class(block.mode);
+        if (block.native_live) {
+            coverage_native_c_entries[c]++;
+            auto &hot = coverage_native_hot[block.start_linear];
+            hot.entries++;
+            hot.instructions += block.instruction_count;
+            hot.mode = block.mode;
+            hot.cs = regs.CS;
+        }
+        else {
+            coverage_ci_blocks[c]++;
+            coverage_ci_instructions[c] += block.instruction_count;
+            auto &hot = coverage_ci_hot[block.start_linear];
+            hot.entries++;
+            hot.instructions += block.instruction_count;
+            hot.mode = block.mode;
+            hot.cs = regs.CS;
+        }
+    }
+    void note_ci_exit_census() {
+        const auto *owner = static_cast<const decoded_block *>(native_burst_ci);
+        const u32 cell = native_burst_ci_cell;
+        auto &site = coverage_ci_exit[(static_cast<u64>(owner->start_linear) << 16) | (cell & 0xFFFFu)];
+        site.entries++;
+        site.cs = regs.CS;
+        site.mode = owner->mode;
+        if (cell < owner->cells.size()) {
+            const auto &dc = owner->cells[cell];
+            site.opcode = dc.opcode == 0x0F ? static_cast<u16>(0x100u + dc.opcode2) : dc.opcode;
+            if ((dc.opcode >= 0xa4 && dc.opcode <= 0xa7) || (dc.opcode >= 0xaa && dc.opcode <= 0xaf))
+                string_ci_exit_class[regs.F.DF ? 0 :
+                    !dc.asize32 && dc.rep && (regs.ECX >> 16) ? 1 : 2]++;
+        }
+    }
+    void note_helper_census(const decoded_cell &cell) {
+        coverage_helper[cell.opcode == 0x0F ? 0x100u + cell.opcode2 : cell.opcode]++;
+    }
+    void note_publish_refusal(u32 reason) { publish_refusals[reason]++; }
+    void note_revalidate_path(u8 path) { code_revalidate_path = path; }
  public:
     void print_code_write_census(u64 frame) {
         if (!code_write_census) return;
@@ -3191,6 +3235,19 @@ private:
         code_write_targets.clear();
         code_revalidate_pages.clear();
     }
+#else
+    static constexpr bool code_write_census = false;
+    static void note_code_write_census(u32, u32) {}
+    static void note_code_revalidate_census(u32, bool, const decoded_block &) {}
+    static void note_entry_census() {}
+    static void note_block_entry_census(const decoded_block &) {}
+    static void note_ci_exit_census() {}
+    static void note_helper_census(const decoded_cell &) {}
+    static void note_publish_refusal(u32) {}
+    static void note_revalidate_path(u8) {}
+ public:
+    static void print_code_write_census(u64) {}
+#endif
     struct churn_census {
         u64 begin_block, block_current, revalidate, hash_calls, hash_bytes, publish_dispatch,
             link_block, fault_publish, code_write_note, dispatch_validate;
@@ -4406,7 +4463,7 @@ public:
             (!(regs.CR0 & 0x80000000u) && !real) ||
             !native_host_dispatch_context_aperture ||
             !host_mmu_physical_page) {
-            if (code_write_census && segmented) [[unlikely]] publish_refusals[9]++;
+            if (code_write_census && segmented) [[unlikely]] note_publish_refusal(9);
             return false;
         }
 
@@ -4443,7 +4500,7 @@ public:
         } else if (segmented) {
             bank = NATIVE_HOST_DISPATCH_SEGMENTED_BANK;
             if (native_host_dispatch_seen_key[bank] != ~0ull) {
-                if (code_write_census) [[unlikely]] publish_refusals[10]++;
+                if (code_write_census) [[unlikely]] note_publish_refusal(10);
                 return false;
             }
         } else {
@@ -4461,7 +4518,7 @@ public:
         native_host_dispatch_seen_key[bank] = segmented ? NATIVE_HOST_DISPATCH_SEGMENTED_KEY : stable;
         native_host_dispatch_seen_mode[bank] = segmented ? 0xFF : mode;
         native_host_dispatch_seen_count[bank] = 1;
-        if (code_write_census && segmented) [[unlikely]] publish_refusals[11]++;
+        if (code_write_census && segmented) [[unlikely]] note_publish_refusal(11);
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (native_stats_log)
             fprintf(stderr, "[x86-host-dispatch-hot] bank=%u mode=%02x key=%016llx\n",

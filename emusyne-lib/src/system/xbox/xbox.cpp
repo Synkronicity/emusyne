@@ -220,7 +220,7 @@ core::~core() {
     release_machine_nvram();
     report_settle_census();
     report_dsp_census();
-    if (std::getenv("PC_CODE_WRITE_CENSUS")) cpu.print_code_write_census(0);
+    cpu.print_code_write_census(0);
     if (console_diagnostics) print_dynamic_census();
     print_frame_stats();
     if (console_diagnostics) { extern void park_lead_print(f64); park_lead_print(static_cast<f64>(dynamic.host.counter_hz)); } // TEMP

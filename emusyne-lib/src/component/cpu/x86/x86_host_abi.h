@@ -7,8 +7,10 @@
 
 namespace X86 {
 
+#if defined(PC_CODE_WRITE_CENSUS)
 inline u64 *census_resolver_hist{};
 inline u32 *census_resolver_tag{};
+#endif
 
 
 const char *core_build_compiler();

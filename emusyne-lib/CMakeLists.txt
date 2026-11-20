@@ -1225,6 +1225,12 @@ if(EMUSYNE_PC_CODE_WRITE_PROFILE)
     target_compile_definitions(emusyne-lib PUBLIC PC_CODE_WRITE_PROFILE=1)
 endif()
 
+if(EMUSYNE_PC_CODE_WRITE_CENSUS)
+    # PUBLIC because the census state is part of the x86 core's layout, which the PC and Xbox
+    # boards print at teardown. Ordinary builds have no census state, counter or flag test.
+    target_compile_definitions(emusyne-lib PUBLIC PC_CODE_WRITE_CENSUS=1)
+endif()
+
 if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)
     # Compile-time-only diagnostic shared by the emulation-thread frontend and GUI renderer.
     # Ordinary builds contain no counters, counter writes, branches, or process-exit report.

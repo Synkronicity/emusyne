@@ -101,26 +101,7 @@ template<variants V>
 template<variants V>
 bool core<V>::note_cached_block_entry(decoded_block &block) {
     bool fetch_was_missing = false;
-    if (code_write_census) [[unlikely]] {
-        const u32 c = coverage_class(block.mode);
-        if (block.native_live) {
-            coverage_native_c_entries[c]++;
-            auto &hot = coverage_native_hot[block.start_linear];
-            hot.entries++;
-            hot.instructions += block.instruction_count;
-            hot.mode = block.mode;
-            hot.cs = regs.CS;
-        }
-        else {
-            coverage_ci_blocks[c]++;
-            coverage_ci_instructions[c] += block.instruction_count;
-            auto &hot = coverage_ci_hot[block.start_linear];
-            hot.entries++;
-            hot.instructions += block.instruction_count;
-            hot.mode = block.mode;
-            hot.cs = regs.CS;
-        }
-    }
+    if (code_write_census) [[unlikely]] note_block_entry_census(block);
 #if defined(PC_CI_RUNTIME_PROFILES)
     note_cached_entry_profile(block);
 #endif
@@ -442,7 +423,7 @@ void core<V>::begin_cached_block() {
         if (block_current_profile) [[unlikely]] block_current_profile->calls[0]++;
 #endif
 
-        code_revalidate_path = 4;
+        note_revalidate_path(4);
         const auto current = cached_block_current(*block, physical, mode);
         if (current == cached_block_stale) return false;
         if (current == cached_block_hash_converged) native_publish_dispatch(*block);
@@ -588,7 +569,7 @@ typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatc
                 block_current_profile->calls[publish_dispatch ? 2 : 1]++;
 #endif
 
-            code_revalidate_path = 1;
+            note_revalidate_path(1);
             const auto current = cached_block_current(*block, expected_physical, mode);
             if (current == cached_block_stale) return false;
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
@@ -624,7 +605,7 @@ typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatc
             block_current_profile->calls[publish_dispatch ? 2 : 1]++;
 #endif
 
-        code_revalidate_path = 3;
+        note_revalidate_path(3);
         return cached_block_current(*block, physical, mode) != cached_block_stale;
     };
     const auto linked_current = [&](decoded_block *block) {
@@ -634,7 +615,7 @@ typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatc
             block_current_profile->calls[publish_dispatch ? 2 : 1]++;
 #endif
 
-        code_revalidate_path = 2;
+        note_revalidate_path(2);
         const auto result = cached_block_current(*block, physical, mode);
         if (result == cached_block_stale) return false;
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
@@ -862,6 +843,7 @@ u64 core<V>::cached_block_hash(const decoded_block &block) const {
     return hash;
 }
 
+#if defined(PC_CODE_WRITE_CENSUS)
 template<variants V>
 void core<V>::note_code_revalidate_census(u32 page, bool equal, const decoded_block &block) {
     auto &p = code_revalidate_pages[page];
@@ -874,6 +856,7 @@ void core<V>::note_code_revalidate_census(u32 page, bool equal, const decoded_bl
     b.cells = static_cast<u32>(block.cells.size());
     b.path |= static_cast<u8>(1u << (code_revalidate_path & 7));
 }
+#endif
 
 template<variants V>
 [[gnu::noinline, gnu::cold]] typename core<V>::cached_block_current_result
