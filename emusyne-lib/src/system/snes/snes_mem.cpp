@@ -130,7 +130,8 @@ void MEM::sys_map_lo()
 {
     for (u32 bank = 0; bank < 0xFF; bank += 0x80) {
         map_loram(bank+0x00, bank+0x3F, 0x0000, 0x1FFF, 0);
-        map_generic(bank+0x00, bank+0x3F, 0x2000, 0x3FFF, 0x2000, memmap_block::PPU, &MEM::read_PPU, &MEM::write_PPU);
+        map_generic(bank+0x00, bank+0x3F, 0x2000, 0x3FFF, 0x2000, memmap_block::PPU, &MEM::read_PPU,
+                    debug_handlers ? &MEM::write_PPU<true> : &MEM::write_PPU<false>);
         map_generic(bank+0x00, bank+0x3F, 0x4000, 0x5FFF, 0x4000, memmap_block::CPU, &MEM::read_R5A22, &MEM::write_R5A22);
     }
 }
@@ -139,7 +140,8 @@ void MEM::sys_map_hi()
 {
     for (u32 bank = 0; bank < 0xFF; bank += 0x80) {
         map_loram(bank + 0x00, bank + 0x3F, 0x0000, 0x1FFF, 0);
-        map_generic(bank + 0x00, bank + 0x3F, 0x2000, 0x3FFF, 0x2000, memmap_block::PPU, &MEM::read_PPU, &MEM::write_PPU);
+        map_generic(bank + 0x00, bank + 0x3F, 0x2000, 0x3FFF, 0x2000, memmap_block::PPU, &MEM::read_PPU,
+                    debug_handlers ? &MEM::write_PPU<true> : &MEM::write_PPU<false>);
         map_generic(bank + 0x00, bank + 0x3F, 0x4000, 0x5FFF, 0x4000, memmap_block::CPU, &MEM::read_R5A22, &MEM::write_R5A22);
     }
 }
@@ -292,8 +294,19 @@ u32 MEM::read_PPU(u32 addr, u32 old, bool has_effect, memmap_block *bl) {
     return snes->ppu.read(addr, old, has_effect, bl);
 }
 
+template<bool do_debug>
 void MEM::write_PPU(u32 addr, u32 val, memmap_block *bl) {
-    snes->ppu.write(addr, val, bl);
+    snes->ppu.write<do_debug>(addr, val, bl);
+}
+
+void MEM::select_debug_handlers(bool on)
+{
+    if (on == debug_handlers) return;
+    const memmap_write from = on ? &MEM::write_PPU<false> : &MEM::write_PPU<true>;
+    const memmap_write to = on ? &MEM::write_PPU<true> : &MEM::write_PPU<false>;
+    for (auto &w : write)
+        if (w == from) w = to;
+    debug_handlers = on;
 }
 
 

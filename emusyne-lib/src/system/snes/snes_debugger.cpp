@@ -404,6 +404,7 @@ static void setup_image_view_ppu_layers(core &th, debugger_interface &dbgr)
 {
     th.dbg.image_views.ppu_layers = dbgr.make_view(dview_image);
     debugger_view *dview = &th.dbg.image_views.ppu_layers.get();
+    dview->cost = DVCOST_HEAVY;
     image_view *iv = &dview->image;
 
     iv->width = 256;

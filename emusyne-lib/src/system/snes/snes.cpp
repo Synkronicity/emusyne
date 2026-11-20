@@ -332,6 +332,7 @@ u32 core::finish_frame()
             scheduler.only_add_abs(static_cast<i64>(audio.next_sample_cycle_min), 0, this, &sample_audio_debug_min, nullptr);
     }
 
+    mem.select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_FRAME);
     else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_FRAME);
 #ifdef SNES_DUMP_SCHED
@@ -364,6 +365,7 @@ u32 core::finish_frame()
 u32 core::finish_scanline()
 {
     //read_opts(jsm, th);
+    mem.select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_SCANLINE);
     else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_SCANLINE);
 
@@ -375,6 +377,7 @@ u32 core::step_master(u32 howmany)
     //read_opts(jsm, th);
     //printf("\nRUN FOR %d CYCLES:", howmany);
     //u64 cur = clock.master_cycle_count;
+    mem.select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_for_cycles<true, scheduler_execution::event_only>(howmany);
     else scheduler.run_for_cycles<false, scheduler_execution::event_only>(howmany);
     //u64 dif = clock.master_cycle_count - cur;

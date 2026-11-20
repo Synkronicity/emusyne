@@ -94,12 +94,12 @@ private:
     void update_video_mode();
     u32 get_tile(BG *bg, i32 hoffset, i32 voffset);
     void draw_bg_line(u32 source, u32 y);
-    void write_VRAM(u32 addr, u32 val);
+    template<bool do_debug> void write_VRAM(u32 addr, u32 val);
     void do_color_math(PX *main, PX *sub);
     void draw_sprite_line(i32 ppu_y);
 
 public:
-    void write(u32 addr, u32 val, memmap_block *bl);
+    template<bool do_debug> void write(u32 addr, u32 val, memmap_block *bl);
     u32 read(u32 addr, u32 old, bool has_effect, memmap_block *bl);
     void latch_counters();
     void draw_line();

@@ -270,14 +270,18 @@ void core::update_video_mode()
         }
 }
 
+template<bool do_debug>
 void core::write_VRAM(u32 addr, u32 val)
 {
     addr &= 0x7FFF;
-    DBG_EVENT(DBG_SNES_EVENT_WRITE_VRAM);
-    dbgloglog(snes, SNES_CAT_PPU_VRAM_WRITE, DBGLS_INFO, "VRAM write %04x: %04x", addr, val);
+    if constexpr (do_debug) {
+        DBG_EVENT(DBG_SNES_EVENT_WRITE_VRAM);
+        dbgloglog(snes, SNES_CAT_PPU_VRAM_WRITE, DBGLS_INFO, "VRAM write %04x: %04x", addr, val);
+    }
     VRAM[addr] = val;
 }
 
+template<bool do_debug>
 void core::write(u32 addr, u32 val, memmap_block *bl) {
     addr &= 0xFFFF;
     u32 addre;
@@ -420,13 +424,13 @@ void core::write(u32 addr, u32 val, memmap_block *bl) {
                 return;
             }*/
             addre = get_addr_by_map();
-            write_VRAM(addre, (VRAM[addre] & 0xFF00) | (val & 0xFF));
+            write_VRAM<do_debug>(addre, (VRAM[addre] & 0xFF00) | (val & 0xFF));
             if (io.vram.increment_mode == 0) io.vram.addr = (io.vram.addr + io.vram.increment_step) & 0x7FFF;
             return;
         case 0x2119: // VRAM data hi
             //if (!snes->clock.ppu.vblank_active && !io.force_blank) return;
             addre = get_addr_by_map();
-            write_VRAM(addre, (val << 8) | (VRAM[addre] & 0xFF));
+            write_VRAM<do_debug>(addre, (val << 8) | (VRAM[addre] & 0xFF));
             if (io.vram.increment_mode == 1) io.vram.addr = (io.vram.addr + io.vram.increment_step) & 0x7FFF;
             return;
         case 0x211A: // M7SEL
@@ -581,7 +585,7 @@ void core::write(u32 addr, u32 val, memmap_block *bl) {
             if (val & 0x20) color_math.fixed_color = (color_math.fixed_color & 0x7FE0) | (val & 31);
             if (val & 0x40) color_math.fixed_color = (color_math.fixed_color & 0x7C1F) | ((val & 31) << 5);
             if (val & 0x80) color_math.fixed_color = (color_math.fixed_color & 0x3FF) | ((val & 31) << 10);
-            DBG_EVENT(DBG_SNES_EVENT_WRITE_COLDATA);
+            if constexpr (do_debug) DBG_EVENT(DBG_SNES_EVENT_WRITE_COLDATA);
             return;
         case 0x2133: // SETINI
             io.interlace = val & 1;
@@ -618,6 +622,9 @@ u32 core::mode7_mul()
 {
     return static_cast<u32>((mode7.a) * static_cast<i32>(static_cast<i8>(mode7.b >> 8)));
 }
+
+template void core::write<false>(u32 addr, u32 val, memmap_block *bl);
+template void core::write<true>(u32 addr, u32 val, memmap_block *bl);
 
 void core::latch_counters() {
     snes->ppu.io.vcounter = snes->clock.ppu.y;
@@ -1147,16 +1154,19 @@ void core::draw_line()
     if ((ppu_y == 0) || (ppu_y > 224)) return;
 
     u32 screen_y = ppu_y - 1;
-    if (screen_y == 0) memset(&snes->dbg_info.line, 0, sizeof(snes->dbg_info.line));
+    const bool debug_lines = ::dbg.do_debug;
+    if (debug_lines && screen_y == 0) memset(&snes->dbg_info.line, 0, sizeof(snes->dbg_info.line));
     draw_sprite_line(ppu_y);
     draw_bg_line(0, ppu_y);
     draw_bg_line(1, ppu_y);
     draw_bg_line(2, ppu_y);
     draw_bg_line(3, ppu_y);
-    for (u32 i = 0; i < 4; i++) {
-        memcpy(snes->dbg_info.line[screen_y].bg[i].px, pbg[i].line, sizeof(pbg[i].line));
+    if (debug_lines) {
+        for (u32 i = 0; i < 4; i++) {
+            memcpy(snes->dbg_info.line[screen_y].bg[i].px, pbg[i].line, sizeof(pbg[i].line));
+        }
+        memcpy(snes->dbg_info.line[screen_y].sprite_px, obj.line, sizeof(obj.line));
     }
-    memcpy(snes->dbg_info.line[screen_y].sprite_px, obj.line, sizeof(obj.line));
     assert(screen_y >= 0 && screen_y < 224);
     u16 *line_output = cur_output + (screen_y * 512);
 #define MAINPRIO 0

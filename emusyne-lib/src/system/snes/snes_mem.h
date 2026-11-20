@@ -45,6 +45,7 @@ struct MEM {
     u32 read_bus_A(u32 addr, u32 old, bool has_effect);
     void write_bus_A(u32 addr, u32 val);
     void cart_inserted();
+    void select_debug_handlers(bool on);
 
 private:
     void write_bad(u32 addr, u32 val, memmap_block *bl);
@@ -72,7 +73,8 @@ private:
     u32 read_R5A22(u32 addr, u32 old, bool has_effect, memmap_block *bl);
     void write_R5A22(u32 addr, u32 val, memmap_block *bl);
     u32 read_PPU(u32 addr, u32 old, bool has_effect, memmap_block *bl);
-    void write_PPU(u32 addr, u32 val, memmap_block *bl);
+    template<bool do_debug> void write_PPU(u32 addr, u32 val, memmap_block *bl);
+    bool debug_handlers{};
 
     void clear_map();
 };
