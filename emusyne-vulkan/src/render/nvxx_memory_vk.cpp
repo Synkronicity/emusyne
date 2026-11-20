@@ -150,7 +150,7 @@ void NVxx_renderer::draw_to_memory(NVxx::render_batch &batch, std::shared_ptr<st
                                            [&](const composed_target &composed) { return composed.target == i; });
             made != composing.targets.end()) {
             if (load_composed_target(i, target, *surface, *made, composed_loads) && target.memory_newest)
-                surface->drawn = ++draw_serial;
+                mark_brought(batch, *surface);
             continue;
         }
         const u32 bytes = surface_pixel_bytes(surface->format);
@@ -164,7 +164,7 @@ void NVxx_renderer::draw_to_memory(NVxx::render_batch &batch, std::shared_ptr<st
                                   pixels.data() + static_cast<size_t>(y) * surface->width);
         }
         load_surface_rgba(*surface, pixels.data());
-        if (target.memory_newest) surface->drawn = ++draw_serial;
+        if (target.memory_newest) mark_brought(batch, *surface);
     }
     if (composed_loads) {
         submit_transfer(composed_loads);

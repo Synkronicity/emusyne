@@ -263,6 +263,38 @@ NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics:
     return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
 }
 
+// Memory holds the pixels drawn there last in the rows that drawing laid them out in: a texture at
+// that drawing's pitch reads them as drawn, one at another pitch reads the same bytes as other rows.
+void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &surface) {
+    const u32 offset = surface.color_offset;
+    gpu_surface *last = nullptr;
+    for (auto &[key, other] : surfaces)
+        if (other.color_offset == offset && other.drawn && (!last || other.drawn > last->drawn)) last = &other;
+    surface.drawn = ++draw_serial;
+    if (!last || last == &surface || last->pitch == surface.pitch) return;
+    for (const auto &[key, depth] : depth_targets)
+        if (depth.image && depth.zeta_offset == offset && depth.written > last->drawn) return;
+    for (size_t i = 0; i < batch.commands.size(); ++i) {
+        const auto &command = batch.commands[i];
+        if (std::holds_alternative<NVxx::graphics::report_capture_t>(command) || NVxx::alike_last(command)) continue;
+        const u8 sampled = batch.sampled_targets.empty() ? 0xff : batch.sampled_targets[i];
+        if (const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&command))
+            for (u32 stage = 0; stage < 4; ++stage) {
+                const auto &read = draw->stages[stage];
+                if (!((sampled >> stage) & 1) || !(read.control0 & (1u << 30)) || read.offset != offset) continue;
+                const NVxx::texture_layout layout = NVxx::layout_of(read);
+                if (!layout.linear) continue;
+                if (layout.pitch == surface.pitch) return;
+                if (layout.pitch == last->pitch && NVxx::texture_reads_target(layout.color, last->format)) {
+                    last->drawn = ++draw_serial;
+                    return;
+                }
+            }
+        const auto &state = NVxx::command_surface(command);
+        if ((state.color_offset == offset && NVxx::writes_colour(command)) || state.zeta_offset == offset) return;
+    }
+}
+
 NVxx_renderer::depth_target *NVxx_renderer::find_depth_target(u32 address, u32 width, u32 height) {
     depth_target *exact = nullptr;
     depth_target *best = nullptr;

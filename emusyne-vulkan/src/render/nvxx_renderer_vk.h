@@ -617,6 +617,7 @@ private:
     static u32 surface_pixel_bytes(u32 format);
     gpu_surface *find_color_surface(u32 address, u32 width = 0, u32 height = 0);
     gpu_surface *sampled_surface(const NVxx::graphics::tex_stage_t &stage);
+    void mark_brought(const NVxx::render_batch &batch, gpu_surface &surface);
     u64 draw_serial{};
     depth_target *find_depth_target(u32 address, u32 width = 0, u32 height = 0);
     void destroy_surface(gpu_surface &surface);
