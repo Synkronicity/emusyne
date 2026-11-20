@@ -6,8 +6,8 @@
 #include <cstring>
 #include "sm83_disassembler.h"
 
-#define R(a) return snprintf(w, sz, a)
-#define Rn(a, n) return snprintf(w, sz, a, n)
+#define R(a) snprintf(w, sz, a); break
+#define Rn(a, n) snprintf(w, sz, a, n); break
 
 namespace SM83 {
 
@@ -18,7 +18,24 @@ static u32 s8add(u32 PC, u32 val)
     return out & 0xFFFF;
 }
 
-static u32 disassembleCB(char *w, u32 opcode, size_t sz);
+static void disassembleCB(char *w, u32 opcode, size_t sz);
+
+static u32 instruction_length(u32 opcode)
+{
+    switch(opcode) {
+        case 0x01: case 0x08: case 0x11: case 0x21: case 0x31:
+        case 0xc2: case 0xc3: case 0xc4: case 0xca: case 0xcc: case 0xcd:
+        case 0xd2: case 0xd4: case 0xda: case 0xdc: case 0xea: case 0xfa:
+            return 3;
+        case 0x06: case 0x0e: case 0x16: case 0x18: case 0x1e: case 0x20: case 0x26: case 0x28:
+        case 0x2e: case 0x30: case 0x36: case 0x38: case 0x3e:
+        case 0xc6: case 0xcb: case 0xce: case 0xd6: case 0xde: case 0xe0: case 0xe6: case 0xe8:
+        case 0xee: case 0xf0: case 0xf6: case 0xf8: case 0xfe:
+            return 2;
+        default:
+            return 1;
+    }
+}
 
 u32 disassemble(u32 PC, u32 (*peek)(u32), char *w, size_t sz) {
     u32 opcode = peek(PC);
@@ -230,7 +247,7 @@ u32 disassemble(u32 PC, u32 (*peek)(u32), char *w, size_t sz) {
         case 0xc8: R("ret  z");
         case 0xc9: R("ret");
         case 0xca: Rn("jp   z,$%04x", word);
-        case 0xcb: return disassembleCB(w, lo, sz);
+        case 0xcb: disassembleCB(w, lo, sz); break;
         case 0xcc: Rn("call z,$%04x", word);
         case 0xcd: Rn("call $%04x", word);
         case 0xce: Rn("adc  a,$%02x", lo);
@@ -275,9 +292,10 @@ u32 disassemble(u32 PC, u32 (*peek)(u32), char *w, size_t sz) {
         case 0x100: R("IRQ");
         default: R("ILLEGAL");
     }
+    return instruction_length(opcode);
 }
 
-static u32 disassembleCB(char *w, u32 opcode, size_t sz) {
+static void disassembleCB(char *w, u32 opcode, size_t sz) {
     switch(opcode) {
         case 0x00: R("rlc  b");
         case 0x01: R("rlc  c");
