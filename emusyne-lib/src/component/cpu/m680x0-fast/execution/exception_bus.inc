@@ -164,6 +164,7 @@
     case UOP_STOPPED:
         sample_interrupts();
         if (state.exception.interrupt.on_next_instruction) {
+            if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ);
             halted = 0;
             regs.PC += 4;
             exc_policy::enter_interrupt(*this);

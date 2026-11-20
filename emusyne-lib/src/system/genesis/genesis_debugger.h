@@ -19,8 +19,9 @@
 #define DBG_GEN_EVENT_DMA_FILL 5
 #define DBG_GEN_EVENT_DMA_COPY 6
 #define DBG_GEN_EVENT_DMA_LOAD 7
+#define DBG_GEN_EVENT_M68K_IRQ 8
 
-#define DBG_GEN_EVENT_MAX 8
+#define DBG_GEN_EVENT_MAX 9
 
 
 void genesisJ_setup_debugger_interface(jsm_system *, debugger_interface *dbgr);

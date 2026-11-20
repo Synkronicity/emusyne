@@ -330,10 +330,6 @@ struct core {
     } trace{};
 
     DBG_START
-        DBG_EVENT_VIEW_START
-        INT{}, DMA{}
-        DBG_EVENT_VIEW_END
-
         DBG_TRACE_VIEW
 
         DBG_LOG_VIEW_SIMPLE
