@@ -5943,15 +5943,10 @@ void imgui_emusyne_app::render_memory_view() {
                 static char addr_str[18];
                 snprintf(addr_str, 18, format_string, mv->display_start_addr);
                 mm->input_buf = addr_str;
-                u32 old_entered_address = mv->display_start_addr;
 
                 ImGui::InputText("Addr", addr_str, 18, ImGuiInputTextFlags_CallbackCharFilter, &hexfilter, mm);
                 addr_str[mm->addr_digits] = 0;
-                u32 newly_entered_address = memory_view_row_address(*mm, strtoull(addr_str, nullptr, 16));
-                mv->display_start_addr = newly_entered_address;
-                bool entered_address_changed = mv->display_start_addr != old_entered_address;
-
-                u32 old_top_address = mv->display_start_addr;
+                mv->display_start_addr = memory_view_row_address(*mm, strtoull(addr_str, nullptr, 16));
 
                 int item_selected_text = mm->text_views.current;
                 if (mm->text_views.num > 1) {
@@ -5971,87 +5966,79 @@ void imgui_emusyne_app::render_memory_view() {
                 }
 
 
-                // OK start clipper
                 static ImGuiTableFlags itflags =
-                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
                         ImGuiTableFlags_BordersV | ImGuiTableFlags_SizingStretchProp;
+                const u64 num_rows = ((static_cast<u64>(mm->addr_end) - mm->addr_start) >> 4) + 1;
+                const float row_h = ImGui::GetTextLineHeightWithSpacing();
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                const float bar_w = ImGui::GetStyle().ScrollbarSize;
+                const u64 page_rows = std::max<u64>(1, static_cast<u64>(std::max(0.0f, avail.y - (2.0f * row_h)) / row_h));
+                const u64 max_top = num_rows > page_rows ? num_rows - page_rows : 0;
+                u64 top_row = std::min<u64>((mv->display_start_addr - mm->addr_start) >> 4, max_top);
+                const float wheel = ImGui::GetIO().MouseWheel;
+                if ((wheel != 0.0f) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+                    const i64 delta = static_cast<i64>(-wheel * 3.0f);
+                    if ((delta < 0) && (static_cast<u64>(-delta) > top_row)) top_row = 0;
+                    else top_row = std::min<u64>(top_row + delta, max_top);
+                }
 
-                if (ImGui::BeginTable("mem_view_table", 3, itflags)) {
-                    u64 top_row = UINT64_MAX;
-                    ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
+                if (ImGui::BeginTable("mem_view_table", 3, itflags, ImVec2(avail.x - bar_w - ImGui::GetStyle().ItemSpacing.x, 0.0f))) {
                     ImGui::TableSetupColumn("Addr", ImGuiTableColumnFlags_None, mm->addr_digits);
                     ImGui::TableSetupColumn("Data", ImGuiTableColumnFlags_None, 32 + 16);
                     ImGui::TableSetupColumn("Text", ImGuiTableColumnFlags_None, 17);
                     ImGui::TableHeadersRow();
-                    ImGuiListClipper clipper;
-                    const u64 num_rows = ((static_cast<u64>(mm->addr_end) - mm->addr_start) >> 4) + 1;
-                    clipper.Begin(static_cast<int>(num_rows));
                     char hex_buf[50];
                     char ascii_buf[18];
-                    u32 old_end = 0;
-                    u32 j = 0;
-                    while (clipper.Step()) {
-                        if (j == 1) {
-                            if ((old_end == 1) && (clipper.DisplayStart == 1)) top_row = 0;
-                            else if (static_cast<u64>(clipper.DisplayStart) < top_row) top_row = static_cast<u64>(clipper.DisplayStart);
-                        }
+                    for (u64 r = 0; (r < page_rows) && ((top_row + r) < num_rows); r++) {
+                        u8 data_buf[16];
+                        const u32 addr = static_cast<u32>(mm->addr_start + ((top_row + r) << 4));
+                        memory_view_get_line(mm, addr, reinterpret_cast<char *>(data_buf));
+                        hex_buf[0] = 0;
+                        ascii_buf[0] = 0;
+                        char *hp = hex_buf;
+                        char *ap = ascii_buf;
+                        for (u32 i = 0; i < 16; i++) {
+                            u32 db = data_buf[i];
+                            assert(db < 256);
+                            snprintf(hp, 50 - (i * 3), "%02X ", db);
+                            hp += 3;
 
-                        old_end = clipper.DisplayEnd;
-                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
-                            u8 data_buf[16];
-                            const u32 addr = static_cast<u32>(mm->addr_start + (static_cast<u64>(row) << 4));
-                            memory_view_get_line(mm, addr, reinterpret_cast<char *>(data_buf));
-                            hex_buf[0] = 0;
-                            ascii_buf[0] = 0;
-                            char *hp = hex_buf;
-                            char *ap = ascii_buf;
-                            for (u32 i = 0; i < 16; i++) {
-                                u32 db = data_buf[i];
-                                assert(db < 256);
-                                snprintf(hp, 50 - (i * 3), "%02X ", db);
-                                hp += 3;
+                            if (mm->render_ascii) {
+                                db = mm->render_ascii(mm->render_ascii_ptr, item_selected_text, db);
+                            }
+                            else {
+                                if ((db >= 32) && (db <= 126)) {
 
-                                if (mm->render_ascii) {
-                                    db = mm->render_ascii(mm->render_ascii_ptr, item_selected_text, db);
                                 }
                                 else {
-                                    if ((db >= 32) && (db <= 126)) {
-
-                                    }
-                                    else {
-                                        db = '.';
-                                    }
+                                    db = '.';
                                 }
-                                snprintf(ap, 18 - i, "%c", db);
-                                ap++;
                             }
-                            ImGui::TableNextRow();
-                            ImGui::TableSetColumnIndex(0);
-                            ImGui::Text(format_string, addr);
-
-                            ImGui::TableSetColumnIndex(1);
-                            ImGui::Text(" %s", hex_buf);
-
-                            ImGui::TableSetColumnIndex(2);
-                            ImGui::Text(" %s", ascii_buf);
+                            snprintf(ap, 18 - i, "%c", db);
+                            ap++;
                         }
-                        j++;
-                    }
-                    if (top_row != UINT64_MAX) {
-                        const u32 top_address = static_cast<u32>(mm->addr_start + (top_row << 4));
-                        if (top_address != old_top_address) mv->display_start_addr = top_address;
-                    }
-                    if (entered_address_changed) {
-                        mv->display_start_addr = newly_entered_address;
-                    }
-                    float scrl = clipper.ItemsHeight * static_cast<float>((mv->display_start_addr - mm->addr_start) >> 4);
-                    float cur_scroll = ImGui::GetScrollY();
-                    if (cur_scroll != scrl) {
-                        ImGui::SetScrollY(scrl);
-                    }
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::Text(format_string, addr);
 
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text(" %s", hex_buf);
+
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text(" %s", ascii_buf);
+                    }
                     ImGui::EndTable();
                 }
+                if (max_top > 0) {
+                    ImGui::SameLine();
+                    const u64 zero = 0;
+                    u64 inverted = max_top - top_row;
+                    if (ImGui::VSliderScalar("##mem_scroll", ImVec2(bar_w, static_cast<float>(page_rows + 1) * row_h),
+                                             ImGuiDataType_U64, &inverted, &zero, &max_top, ""))
+                        top_row = max_top - std::min(inverted, max_top);
+                }
+                mv->display_start_addr = static_cast<u32>(mm->addr_start + (top_row << 4));
             }
             ImGui::End(); // end window
         }
