@@ -6073,7 +6073,7 @@ void imgui_emusyne_app::render_event_view()
                 if (ImGui::TreeNodeEx(cat.name, flags)) {
                     for (u32 evi = 0; evi < fsys->events.view->events.size(); evi++) {
                         auto &event = fsys->events.view->events.at(evi);
-                        if (event.category_id == cat.id) {
+                        if (event.registered && (event.category_id == cat.id)) {
                             color_edits[idx][0] = (float) (event.color & 0xFF) / 255.0;
                             color_edits[idx][1] = (float) ((event.color >> 8) & 0xFF) / 255.0;
                             color_edits[idx][2] = (float) ((event.color >> 16) & 0xFF) / 255.0;

@@ -271,6 +271,7 @@ struct debugger_event {
     u32 color{};
     u32 category_id{};
     u32 display_enabled{};
+    bool registered{};
 
     struct {
         char context[50]{};

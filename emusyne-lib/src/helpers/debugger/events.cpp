@@ -21,13 +21,15 @@ void events_view::add_category(const char *name, u32 color, u32 id)
 
 void events_view::add_event(u32 category_id, const char *name, u32 color, debugger_event_kind display_kind, u32 default_enable, u32 order, const char* context, u32 id)
 {
-    debugger_event &event = events.emplace_back();
+    if (id >= events.size()) events.resize(id + 1);
+    debugger_event &event = events.at(id);
 
     snprintf(event.name, sizeof(event.name), "%s", name);
-    event.category = cvec_ptr(categories, category_id);;
+    event.category = cvec_ptr(categories, category_id);
     event.color = color;
     event.category_id = category_id;
     event.display_enabled = default_enable;
+    event.registered = true;
 }
 
 void events_view::report_frame()
