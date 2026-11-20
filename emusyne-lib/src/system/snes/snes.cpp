@@ -13,7 +13,6 @@
 
 #define TAG_SCANLINE 1
 #define TAG_FRAME 2
-#define SNES_DUMP_SCHED 1
 
 
 #define JSM jsm_system* jsm
@@ -335,20 +334,6 @@ u32 core::finish_frame()
     mem.select_debug_handlers(::dbg.do_debug);
     if (::dbg.do_debug) scheduler.run_til_tag<true, scheduler_execution::event_only>(TAG_FRAME);
     else scheduler.run_til_tag<false, scheduler_execution::event_only>(TAG_FRAME);
-#ifdef SNES_DUMP_SCHED
-    {
-        static i32 dumped = 0;
-        if (dumped++ == 60) {
-            printf("\n[SCHED DUMP @frame %lld now=%lld y=%d scanline_start=%lld]\n",
-                   static_cast<long long>(clock.master_frame), static_cast<long long>(clock.master_cycle_count),
-                   clock.ppu.y, static_cast<long long>(clock.ppu.scanline_start));
-            for (scheduler_event *e = scheduler.first_event; e; e = e->next)
-                printf("  t=%lld (rel %+lld) tag=%u id=%llu fn=%p\n",
-                       static_cast<long long>(e->timecode), static_cast<long long>(e->timecode - static_cast<i64>(clock.master_cycle_count)),
-                       e->tag, static_cast<unsigned long long>(e->id), reinterpret_cast<void *>(e->bound_func.func[0]));
-        }
-    }
-#endif
 #ifdef DO_STATS
     u64 spc_num_cycles = (apu.cpu.int_clock - spc_start) * 60;
     u64 wdc_num_cycles = (r5a22.cpu.int_clock - wdc_start) * 60;
