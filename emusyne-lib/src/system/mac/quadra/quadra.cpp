@@ -96,7 +96,7 @@ static u16 speed_read16(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u32 *out_wai
 static u16 speed_read16_debug(void *ptr, u32 addr, u8 fc, u8 uds, u8 lds, u32 *out_wait)
 {
     *out_wait = 0;
-    return static_cast<core *>(ptr)->bus_read16(addr, fc, false, uds, lds);
+    return static_cast<core *>(ptr)->bus_read16(addr, fc, true, uds, lds);
 }
 
 static void speed_write16(void *ptr, u32 addr, u8, u8 uds, u8 lds, u16 data, u32 *out_wait)
@@ -105,9 +105,10 @@ static void speed_write16(void *ptr, u32 addr, u8, u8 uds, u8 lds, u16 data, u32
     static_cast<core *>(ptr)->bus_write16(addr, data, uds, lds);
 }
 
-static void speed_write16_debug(void *ptr, u32 addr, u8, u8, u8, u16 data, u32 *out_wait)
+static void speed_write16_debug(void *ptr, u32 addr, u8, u8 uds, u8 lds, u16 data, u32 *out_wait)
 {
     *out_wait = 0;
+    static_cast<core *>(ptr)->bus_write16(addr, data, uds, lds);
 }
 
 core::core(const system_config &config) {
