@@ -49,6 +49,8 @@ CMAKE_COMPILER_ARGS=(
     "-DCMAKE_CXX_COMPILER=clang++-22"
     "-DCMAKE_CXX_FLAGS=-stdlib=libc++"
     "-DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -rdynamic"
+    # The image's Khronos headers, newer than Ubuntu's (see the Dockerfile).
+    "-DVulkan_INCLUDE_DIR=/opt/vulkan-headers/include"
 )
 
 mkdir -p "${ROOT_DIR}/artifacts"
