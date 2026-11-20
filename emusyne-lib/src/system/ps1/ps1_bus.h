@@ -91,6 +91,7 @@ struct core : jsm_system {
     void option_changed(const char *key, i32 value) override;
     template<bool do_debug = false> u32 mainbus_read(u32 addr, u8 sz);
     template<bool do_debug = false> void mainbus_write(u32 addr, u8 sz, u32 val);
+    u32 mainbus_peek32(u32 addr) const;
     u64 calculate_timer1_hblank(u32 diff);
     void setup_dotclock();
     void kernel_call_hook();

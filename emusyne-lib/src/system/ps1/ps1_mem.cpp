@@ -35,6 +35,15 @@ void core::mainbus_write(u32 addr, u8 sz, u32 val)
     t.write(t.ptr, addr, val);
 }
 
+u32 core::mainbus_peek32(u32 addr) const
+{
+    addr &= 0x1FFF'FFFC;
+    if (addr < 0x0080'0000) return static_cast<u32>(cR32(mem.MRAM, addr & 0x1F'FFFF));
+    if ((addr >= 0x1F80'0000) && (addr < 0x1F80'0400)) return static_cast<u32>(cR32(mem.scratchpad, addr & 0x3FF));
+    if ((addr >= 0x1FC0'0000) && (addr < 0x1FC8'0000)) return static_cast<u32>(cR32(mem.BIOS, addr & 0x7'FFFF));
+    return 0;
+}
+
 template u32 core::mainbus_read<false>(u32, u8);
 template u32 core::mainbus_read<true>(u32, u8);
 template void core::mainbus_write<false>(u32, u8, u32);

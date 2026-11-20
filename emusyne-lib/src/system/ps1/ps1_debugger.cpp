@@ -5,6 +5,7 @@
 #include "helpers/color.h"
 #include "ps1_debugger.h"
 #include "ps1_bus.h"
+#include "component/cpu/r3000/r3000_disassembler.h"
 
 namespace PS1 {
 
@@ -1147,9 +1148,8 @@ static disassembly_vars get_disassembly_vars_r3000(void *ptr, disassembly_view &
 static void get_disassembly_r3000(void *ptr, disassembly_view &dv, disassembly_entry &entry)
 {
     auto *th = static_cast<core *>(ptr);
-    u32 op = th->mainbus_read(entry.addr, 4);
-    entry.dasm.quickempty();
-    entry.dasm.sprintf(".word 0x%08x", op);
+    R3000::ctxt ct{};
+    R3000_disassemble(th->mainbus_peek32(entry.addr), entry.dasm, entry.addr, &ct);
     entry.ins_size_bytes = 4;
 }
 
