@@ -4415,16 +4415,26 @@ static std::string screenshot_folder_piece(std::string_view in)
     return out;
 }
 
-static void construct_ss_path(char *out, size_t out_sz, multi_file_set &ROMs, const char *label,
-                              std::string_view system, std::string_view game)
+// root/<system>/<game>, a piece left out where nothing of it is left for a folder's name.
+static std::filesystem::path game_folder_under(std::filesystem::path dir, std::string_view system, std::string_view game)
 {
-    const char *home_dir = get_user_dir();
-    const std::filesystem::path base = std::filesystem::path(home_dir) / "dev" / "emusyne-emu" / "screenshots";
-    std::filesystem::path dir = base;
     for (const std::string_view piece : {system, game}) {
         const std::string name = screenshot_folder_piece(piece);
         if (!name.empty()) dir /= std::filesystem::path(std::u8string(name.begin(), name.end()));
     }
+    return dir;
+}
+
+static std::filesystem::path screenshots_root()
+{
+    return std::filesystem::path(get_user_dir()) / "dev" / "emusyne-emu" / "screenshots";
+}
+
+static void construct_ss_path(char *out, size_t out_sz, multi_file_set &ROMs, const char *label,
+                              std::string_view system, std::string_view game)
+{
+    const std::filesystem::path base = screenshots_root();
+    std::filesystem::path dir = game_folder_under(base, system, game);
 
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
@@ -4978,14 +4988,19 @@ std::string full_system::screenshot_game()
     return machine_bundle_name;
 }
 
+std::filesystem::path full_system::game_folder(const std::filesystem::path &root)
+{
+    return game_folder_under(root, sys ? AppSettings::sys_to_label(sys->kind) : "", screenshot_game());
+}
+
+std::filesystem::path full_system::screenshot_folder()
+{
+    return game_folder(screenshots_root());
+}
+
 std::string full_system::numbered_dump_base(const std::string &root, std::initializer_list<const char *> extensions)
 {
-    std::filesystem::path dir = root;
-    const std::string game = screenshot_game();
-    for (const std::string_view piece : {std::string_view(sys ? AppSettings::sys_to_label(sys->kind) : ""), std::string_view(game)}) {
-        const std::string name = screenshot_folder_piece(piece);
-        if (!name.empty()) dir /= std::filesystem::path(std::u8string(name.begin(), name.end()));
-    }
+    std::filesystem::path dir = game_folder(root);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) {

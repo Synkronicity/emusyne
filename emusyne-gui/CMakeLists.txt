@@ -56,6 +56,8 @@ target_sources(
         src/perf_log.h
         src/console_log.cpp
         src/console_log.h
+        src/bug_report.cpp
+        src/bug_report.h
         src/benchmark_bundle.cpp
         src/benchmark.h
         src/keybinding.cpp

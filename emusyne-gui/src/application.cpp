@@ -1516,6 +1516,23 @@ void imgui_emusyne_app::open_perf_log_folder() const {
     if (!folder.empty()) SDL_OpenURL(("file://" + folder).c_str());
 }
 
+std::string imgui_emusyne_app::gpu_description() const {
+    if (!device || !device->phys) return {};
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    if (device->props.apiVersion >= VK_API_VERSION_1_2) properties.pNext = &driver;
+    vkGetPhysicalDeviceProperties2(device->phys, &properties);
+    const VkPhysicalDeviceProperties &p = properties.properties;
+    static const char *const types[] = {"other", "integrated", "discrete", "virtual", "software"};
+    char text[600];
+    std::snprintf(text, sizeof text, "%s (%s), driver %s %s, Vulkan %u.%u.%u", p.deviceName,
+                  p.deviceType <= VK_PHYSICAL_DEVICE_TYPE_CPU ? types[p.deviceType] : "?",
+                  driver.driverName[0] ? driver.driverName : "(not named)", driver.driverInfo,
+                  VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
+                  VK_API_VERSION_PATCH(p.apiVersion));
+    return text;
+}
+
 void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
 {
     perf_log_game &game = g_perf_game;
@@ -1539,21 +1556,7 @@ void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
         program.push_back(perf_log_row("built", running_executable_timestamp()));
         for (const std::string &line : host_info_lines()) program.push_back(perf_log_row("host", line));
         if (const unsigned base = host_clock_base_mhz()) program.push_back(perf_log_row("CPU clock", "base " + std::to_string(base) + " MHz"));
-        if (device && device->phys) {
-            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-            if (device->props.apiVersion >= VK_API_VERSION_1_2) properties.pNext = &driver;
-            vkGetPhysicalDeviceProperties2(device->phys, &properties);
-            const VkPhysicalDeviceProperties &p = properties.properties;
-            static const char *const types[] = {"other", "integrated", "discrete", "virtual", "software"};
-            char text[600];
-            std::snprintf(text, sizeof text, "%s (%s), driver %s %s, Vulkan %u.%u.%u", p.deviceName,
-                          p.deviceType <= VK_PHYSICAL_DEVICE_TYPE_CPU ? types[p.deviceType] : "?",
-                          driver.driverName[0] ? driver.driverName : "(not named)", driver.driverInfo,
-                          VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
-                          VK_API_VERSION_PATCH(p.apiVersion));
-            program.push_back(perf_log_row("GPU", text));
-        }
+        if (const std::string gpu = gpu_description(); !gpu.empty()) program.push_back(perf_log_row("GPU", gpu));
         if (device && device->window)
             if (const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(device->window))) {
                 char text[96];

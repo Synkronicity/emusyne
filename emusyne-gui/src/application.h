@@ -219,6 +219,8 @@ struct imgui_emusyne_app {
     void tick_perf_log(const ImGuiIO &io);
     [[nodiscard]] std::string perf_log_file() const;
     void open_perf_log_folder() const;
+    // The Vulkan device as the performance log and a bug report name it; empty before there is one.
+    [[nodiscard]] std::string gpu_description() const;
     struct pc_glide_renderer *pc_renderer{};
     // Second renderer instance backing the Render Inspector's debug view (triangle filter /
     // history scrubbing) so the live play-window render stays untouched — the PC analogue of
