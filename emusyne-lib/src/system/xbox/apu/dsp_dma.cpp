@@ -1,0 +1,177 @@
+#include "dsp.h"
+#include "helpers/report_unmodelled.h"
+#include <algorithm>
+#include <bitset>
+
+namespace XBOX::APU::DSP {
+namespace {
+constexpr u32 frozen = 8, running = 16, stopped = 32, eol = 0x4000;
+}
+bool core::read_dma(u32 address, u32 &value) const {
+    switch (address) {
+        case 0xffffd4: value = dma.next; return true;
+        case 0xffffd5: value = dma.start; return true;
+        case 0xffffd6: value = dma.control; return true;
+        case 0xffffd7: value = dma.configuration; return true;
+        default: return false;
+    }
+}
+bool core::write_dma(u32 address, u32 value) {
+    const auto started = [&] {
+        if (dma.pending && (dma.control & running) && !(dma.control & frozen)) ++dma.starts;
+        return true;
+    };
+    switch (address) {
+        case 0xffffd4:
+            if (value & ~0x7fffu) return false;
+            dma.next = value; dma.pending = true; return started();
+        case 0xffffd5:
+            if (value & ~0x7fffu) return false;
+            dma.start = value; return true;
+        case 0xffffd7:
+            if (value) return false;
+            dma.configuration = value; return true;
+        case 0xffffd6:
+            switch (value) {
+                case 0: return true;
+                case 1: dma.control = (dma.control & ~stopped) | running; dma.pending = true; return started();
+                case 2: dma.control = (dma.control & ~running) | stopped; dma.in_flight = false; return true;
+                case 3: dma.control |= frozen; return true;
+                case 4: dma.control &= ~frozen; return started();
+                default: return false;
+            }
+        default: return false;
+    }
+}
+bool core::dma_word(u32 address, u32 &value, bool write) {
+    u32 host;
+    if (address < 0x1800) host = address * 4;
+    else if (address < 0x2800) host = 0x6000 + (address - 0x1800) * 4;
+    else if (address < 0x3800) host = 0xa000 + (address - 0x2800) * 4;
+    // Bit 14 set: no memory. An outward node reads zeros from it: the Dolby EP's loader sets it for
+    // the IEC 61937 stuffing, the zero fill around each AC-3 burst on the S/PDIF FIFO, a node with a
+    // count and no source.
+    else if (address >= 0x4000 && address < 0x8000) { if (write) return false; value = 0; return true; }
+    else return false;
+    return write ? write_memory(host, value) : read_memory(host, value);
+}
+// A chain takes time, as a bus transfer does: RUN reads set while it runs and clears when it
+// finishes, with EOL. The GP's and the Dolby EP's start routines wait for RUN to read set after
+// START, and the EP waits for RUN to clear before building its next chain.
+void core::retire_dma(bool force) {
+    if (!dma.in_flight || (dma.control & frozen) || (!force && cpu.instructions < dma.done_at)) return;
+    dma.in_flight = false;
+    dma.control = (dma.control & ~running) | stopped;
+    cpu.peripheral_status |= 0x80;
+}
+bool core::run_dma(void *context, dma_transfer transfer) {
+    if (!dma.pending || !(dma.control & running) || (dma.control & frozen)) return true;
+    struct deferred_invalidation {
+        core &dsp;
+        explicit deferred_invalidation(core &d) : dsp(d) { dsp.jit_deferring = true; }
+        ~deferred_invalidation() { dsp.jit_deferring = false; if (dsp.jit_changed.any()) dsp.jit_program_words_changed(); }
+    } deferred{*this};
+    const u64 words_before = dma.words;
+    std::bitset<0x4000> visited;
+    while (!(dma.next & eol)) {
+        const u32 node = dma.next;
+        if (node >= 0x4000 || visited.test(node)) return false;
+        visited.set(node);
+        std::array<u32, 7> d{};
+        for (u32 i = 0; i < d.size(); ++i) if (!dma_word(node + i, d[i], false)) return false;
+        const u32 control = d[1], format = (control >> 10) & 7, buffer = (control >> 5) & 15, step = control >> 14;
+        const bool outward = control & 2, interleaved = control & 1, fifo_buffer = buffer < 4;
+        // Bit 13 and the reserved unk2 pair (bits 2-3)
+        if ((control & 0x200c) || (d[0] & ~0x7fffu) || (format != 1 && format != 2 && format != 6) ||
+            (!fifo_buffer && buffer != 14 && buffer != 15) || (!outward && fifo_buffer && buffer >= 2)) return false;
+        const u32 channels = interleaved ? (d[2] & 15) + 1 : 1;
+        const u32 count = interleaved ? (d[2] >> 4) * channels : d[2];
+        const u32 bytes_per_word = format == 1 ? 2 : 4;
+        if (format == 1 && (count & 1)) return false;
+        fifo *f = fifo_buffer ? &fifos[buffer + (outward ? 0 : 4)] : nullptr;
+        bool parameter_block = false;
+        // A circular buffer moves whole items: its base, offset and size drop the bits below the item
+        // size. DirectSound's I3DL2 reverb sets up its delay lines (4-byte items) with sizes 2 mod 4 and
+        // odd bases.
+        const bool circular = buffer == 14;
+        const u32 whole = circular ? ~(bytes_per_word - 1) : ~0u;
+        const u64 size = static_cast<u64>((d[6] + 1) & whole), base = d[5] & whole;
+        u64 offset = d[4] & whole;
+        if (f) {
+            if (f->end <= f->base || f->current >= f->end) return false;
+            offset = std::max(f->current, f->base);
+        }
+        // Circular offsets within the ring wrap; an out-of-range initial offset wraps to zero.
+        if (circular && offset >= size) offset = 0;
+        const auto bus = [&](u8 *bytes, u32 length) {
+            if (!transfer) return false;
+            while (length) {
+                const u64 address = f ? offset : base + offset;
+                const u64 until = f ? static_cast<u64>(f->end) - offset : circular ? size - offset : length;
+                const u32 part = static_cast<u32>(std::min(static_cast<u64>(length), until));
+                if (!part || address + part > 0x100000000ull ||
+                    !transfer(context, fifo_buffer, static_cast<u32>(address), bytes, part, outward)) return false;
+                bytes += part; length -= part; offset += part;
+                if (f && offset == f->end) offset = f->base;
+                else if (circular && offset == size) offset = 0;
+            }
+            return true;
+        };
+        for (u32 done = 0; done < count;) {
+            const u32 n = std::min(64u, count - done);
+            std::array<u8, 256> bytes{};
+            std::array<u32, 64> addresses{}, words{};
+            for (u32 i = 0; i < n; ++i) {
+                const u32 sample = done + i;
+                const u64 address = static_cast<u64>(d[3]) + (interleaved ? static_cast<u64>(sample / channels) + static_cast<u64>(sample % channels) * step : static_cast<u64>(sample) * step);
+                u32 word{};
+                if (address >= 0x8000 || !dma_word(static_cast<u32>(address), word, false)) return false;
+                addresses[i] = static_cast<u32>(address);
+                if (outward) {
+                    words[i] = word;
+                    if (format == 1) word >>= 8;
+                    else if (format == 2) word <<= 8;
+                    for (u32 j = 0; j < bytes_per_word; ++j) bytes[i * bytes_per_word + j] = word >> (j * 8);
+                }
+            }
+            if (!bus(bytes.data(), n * bytes_per_word)) return false;
+            if (outward && observer.node) observer.node(observer.opaque, control, d[5], d[6], count, done, words.data(), n);
+            if (!outward) for (u32 i = 0; i < n; ++i) {
+                u32 word = 0;
+                for (u32 j = 0; j < bytes_per_word; ++j) word |= static_cast<u32>(bytes[i * bytes_per_word + j]) << (j * 8);
+                if (format == 1) word <<= 8;
+                else if (format == 2) word >>= 8;
+                if (!dma_word(addresses[i], word, true)) return false;
+                parameter_block |= addresses[i] == 0xbc2;
+            }
+            const u32 direction = outward ? 1 : 0;
+            dma_stats.words[direction][buffer] += n;
+            for (u32 i = 0; i < n; ++i) {
+                bool nonzero = false;
+                for (u32 j = 0; j < bytes_per_word; ++j) nonzero |= bytes[i * bytes_per_word + j] != 0;
+                if (nonzero) ++dma_stats.nonzero[direction][buffer];
+            }
+            done += n; dma.words += n;
+            if (f) f->current = static_cast<u32>(offset);
+        }
+        if (!f && (control & 16)) {
+            u32 writeback = static_cast<u32>(offset); if (!dma_word(node + 4, writeback, true)) return false;
+        }
+        if (parameter_block && skip_ac3_encoder && model == kind::encoder) {
+            u32 length = 0, encode = 0;
+            if (dma_word(0xbc0, length, false) && length == 0x18 && dma_word(0xbc2, encode, false) && encode) {
+                u32 off = 0;
+                if (!dma_word(0xbc2, off, true)) return false;
+                ++ac3_encoder_skips;
+                report_unmodelled("Xbox APU", "Dolby Digital (AC-3) encoder not run: it feeds only the optical "
+                                             "output, which the host does not play");
+            }
+        }
+        dma.next = d[0]; ++dma.nodes;
+    }
+    if (observer.chain_end) observer.chain_end(observer.opaque);
+    dma.pending = false; dma.in_flight = true;
+    dma.done_at = cpu.instructions + std::max<u64>(1, dma.words - words_before);
+    return true;
+}
+}

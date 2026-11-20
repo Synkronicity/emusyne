@@ -19,9 +19,9 @@ case "$BUILD_TYPE" in
     ;;
 esac
 
-ELF="$BUILD_DIR/jocasta-cast/jocasta-cast.elf"
+ELF="$BUILD_DIR/emusyne-cast/emusyne-cast.elf"
 OUT_DIR="$ROOT/dist"
-CDI="$OUT_DIR/jocasta-cast-${BUILD_TYPE}.cdi"
+CDI="$OUT_DIR/emusyne-cast-${BUILD_TYPE}.cdi"
 
 mkdir -p "$OUT_DIR"
 
@@ -34,7 +34,7 @@ fi
 ~/dev/external/mkdcdisc/builddir/mkdcdisc \
   -e "$ELF" \
   -o "$CDI" \
-  -n "JOCASTA CAST" \
+  -n "EMUSYNE CAST" \
   -d ~/Documents/dcbuild/fsys
 
 echo "$CDI"

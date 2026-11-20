@@ -1,0 +1,3315 @@
+#include "console_ui.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <climits>
+#include <ctime>
+#include <filesystem>
+#include <iterator>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+#include <SDL3/SDL.h>
+#include "imgui.h"
+#include "imgui_internal.h"
+#include "tinyfiledialogs.h"
+
+#include "application.h"
+#include "emusyne_build_config.h"
+#include "render/vk_context.h"
+#include "gamepad_input.h"
+#include "helpers/hardware_catalog.h"
+#include "helpers/sys_interface.h"
+
+namespace {
+
+// Laid out for the Steam Deck's 1280x800 and scaled to the window from there.
+constexpr float DESIGN_HEIGHT = 800.0f;
+
+constexpr ImU32 rgba(int r, int g, int b, int a = 255) { return IM_COL32(r, g, b, a); }
+const ImU32 COL_BACKGROUND = rgba(14, 16, 20);
+const ImU32 COL_PANEL = rgba(25, 28, 36);
+const ImU32 COL_PANEL_FOCUS = rgba(38, 43, 56);
+const ImU32 COL_TEXT = rgba(232, 234, 240);
+const ImU32 COL_DIM = rgba(138, 144, 160);
+
+// A family's color: the tiles, the focus marks and the headings of its screens.
+ImVec4 family_color(std::string_view id) {
+    struct entry { std::string_view id; ImVec4 color; };
+    static constexpr entry colors[] = {
+        {"xbox", {0.42f, 0.74f, 0.27f, 1}},        {"dreamcast", {0.95f, 0.52f, 0.18f, 1}},
+        {"genesis", {0.26f, 0.46f, 0.94f, 1}},     {"sega_8bit", {0.22f, 0.60f, 0.88f, 1}},
+        {"snes", {0.58f, 0.48f, 0.88f, 1}},        {"nes", {0.86f, 0.26f, 0.26f, 1}},
+        {"game_boy", {0.55f, 0.74f, 0.34f, 1}},    {"game_boy_advance", {0.45f, 0.40f, 0.86f, 1}},
+        {"nintendo_ds", {0.66f, 0.68f, 0.76f, 1}}, {"playstation", {0.36f, 0.50f, 0.86f, 1}},
+        {"tg16", {0.90f, 0.40f, 0.30f, 1}},        {"neogeo", {0.85f, 0.70f, 0.25f, 1}},
+        {"pc", {0.55f, 0.60f, 0.66f, 1}},          {"mac", {0.72f, 0.72f, 0.74f, 1}},
+        {"apple2", {0.42f, 0.68f, 0.40f, 1}},      {"ngp", {0.80f, 0.60f, 0.30f, 1}},
+        {"atari_2600", {0.82f, 0.36f, 0.20f, 1}},  {"c64", {0.46f, 0.42f, 0.78f, 1}},
+        {"zx_spectrum", {0.86f, 0.28f, 0.46f, 1}}, {"pv1000", {0.32f, 0.66f, 0.70f, 1}},
+        {"cosmac_vip", {0.74f, 0.34f, 0.34f, 1}},  {"galaksija", {0.40f, 0.66f, 0.52f, 1}},
+    };
+    for (const entry &e : colors)
+        if (e.id == id) return e.color;
+    return {0.30f, 0.58f, 0.98f, 1};
+}
+// A maker's color: one of its systems' (Nintendo's the NES's), else its first system's.
+ImVec4 maker_color(std::string_view maker, const core_family_description &first) {
+    struct entry { std::string_view maker, family; };
+    static constexpr entry systems[] = {
+        {"Apple", "mac"}, {"IBM", "pc"},       {"Microsoft", "xbox"}, {"NEC", "tg16"},
+        {"Nintendo", "nes"}, {"Sega", "genesis"}, {"SNK", "neogeo"},   {"Sony", "playstation"},
+    };
+    for (const entry &e : systems)
+        if (e.maker == maker) return family_color(e.family);
+    return family_color(first.id.value);
+}
+const ImU32 COL_STAR = rgba(245, 198, 64);
+ImU32 scaled(ImVec4 c, float k, float alpha = 1.0f) {
+    return ImGui::ColorConvertFloat4ToU32({c.x * k, c.y * k, c.z * k, alpha});
+}
+
+// A favorite's mark: a five-pointed star around `c`, `r` from its middle to a point; filled, or its outline.
+void draw_star(ImDrawList *dl, ImVec2 c, float r, ImU32 color, bool filled, float thickness) {
+    ImVec2 points[10];
+    for (int i = 0; i < 10; ++i) {
+        const float angle = -IM_PI * 0.5f + static_cast<float>(i) * IM_PI / 5.0f;
+        const float reach = i % 2 ? r * 0.42f : r;
+        points[i] = {c.x + std::cos(angle) * reach, c.y + std::sin(angle) * reach};
+    }
+    if (filled) dl->AddConcavePolyFilled(points, 10, color);
+    else dl->AddPolyline(points, 10, color, ImDrawFlags_Closed, thickness);
+}
+// The letter strip's mark for the games played lately: a clock face.
+void draw_clock(ImDrawList *dl, ImVec2 c, float r, ImU32 color, float thickness) {
+    dl->AddCircle(c, r, color, 0, thickness);
+    dl->AddLine(c, {c.x, c.y - r * 0.62f}, color, thickness);
+    dl->AddLine(c, {c.x + r * 0.48f, c.y}, color, thickness);
+}
+
+bool ci_equal(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+    });
+}
+
+ImVec2 text_size(float size, const char *text, float wrap = 0.0f) {
+    return ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, wrap, text);
+}
+void text(ImDrawList *dl, float size, ImVec2 at, ImU32 color, const char *t, float wrap = 0.0f) {
+    dl->AddText(ImGui::GetFont(), size, at, color, t, nullptr, wrap);
+}
+// Text cut to `width` with an ellipsis.
+void text_fit(ImDrawList *dl, float size, ImVec2 at, ImU32 color, const std::string &t, float width) {
+    if (text_size(size, t.c_str()).x <= width) { text(dl, size, at, color, t.c_str()); return; }
+    std::string cut = t;
+    while (!cut.empty() && text_size(size, (cut + "…").c_str()).x > width) cut.pop_back();
+    text(dl, size, at, color, (cut + "…").c_str());
+}
+
+// A controller button's mark in a hint: a face button's letter in a circle, else its name in a pill.
+float button_mark_width(float s, const char *button) {
+    const bool face = button[0] && !button[1];
+    return face ? 24 * s : text_size(15 * s, button).x + 14 * s;
+}
+float draw_button_mark(ImDrawList *dl, ImVec2 at, float s, const char *button) {
+    const float h = 24 * s, font = 15 * s;
+    const bool face = button[0] && !button[1];
+    ImU32 fill = rgba(70, 76, 92);
+    if (face) {
+        switch (button[0]) {
+        case 'A': fill = rgba(70, 160, 80); break;
+        case 'B': fill = rgba(200, 70, 70); break;
+        case 'X': fill = rgba(60, 120, 210); break;
+        case 'Y': fill = rgba(210, 170, 50); break;
+        }
+    }
+    const ImVec2 size = text_size(font, button);
+    const float w = button_mark_width(s, button);
+    dl->AddRectFilled(at, {at.x + w, at.y + h}, fill, h * 0.5f);
+    text(dl, font, {at.x + (w - size.x) * 0.5f, at.y + (h - size.y) * 0.5f}, COL_TEXT, button);
+    return w;
+}
+
+// A panel's hints, left to right from `at`, each one a button for the mouse; the one clicked, or -1.
+int clickable_hints(ImDrawList *dl, ImVec2 at, float s, std::initializer_list<std::pair<const char *, const char *>> hints,
+                    bool live) {
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = live && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    int chosen = -1, i = 0;
+    float x = at.x;
+    for (const auto &[button, what] : hints) {
+        const float w = button_mark_width(s, button) + 8 * s + text_size(18 * s, what).x;
+        const ImVec2 a{x - 10 * s, at.y - 7 * s}, b{x + w + 10 * s, at.y + 31 * s};
+        const bool over = live && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y;
+        if (over) dl->AddRectFilled(a, b, COL_PANEL_FOCUS, 8 * s);
+        x += draw_button_mark(dl, {x, at.y}, s, button) + 8 * s;
+        text(dl, 18 * s, {x, at.y + 2 * s}, over ? COL_TEXT : COL_DIM, what);
+        x += text_size(18 * s, what).x + 28 * s;
+        if (over && click) chosen = i;
+        ++i;
+    }
+    return chosen;
+}
+
+// What a scan lists from a folder: a cue sheet's tracks are its own, not games.
+bool is_sheet(std::string_view ext) {
+    return ci_equal(ext, ".cue") || ci_equal(ext, ".gdi") || ci_equal(ext, ".ccd") || ci_equal(ext, ".m3u");
+}
+bool is_track(std::string_view ext) {
+    return ci_equal(ext, ".bin") || ci_equal(ext, ".img") || ci_equal(ext, ".raw") || ci_equal(ext, ".sub");
+}
+bool is_machine(std::string_view ext) { return ci_equal(ext, ".emachine"); }
+// An Xbox's machine: its hard disk, a QCOW2 image.
+bool is_xbox_disk(std::string_view ext) { return ci_equal(ext, ".qcow2"); }
+
+// Names in the order a person reads them: case aside, and a run of digits by its value ("Game 2" before
+// "Game 10"). Negative, zero or positive, as strcmp.
+int natural_compare(std::string_view a, std::string_view b) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (digit(a[i]) && digit(b[j])) {
+            size_t ie = i, je = j;
+            while (ie < a.size() && digit(a[ie])) ++ie;
+            while (je < b.size() && digit(b[je])) ++je;
+            std::string_view na = a.substr(i, ie - i), nb = b.substr(j, je - j);
+            while (na.size() > 1 && na.front() == '0') na.remove_prefix(1);
+            while (nb.size() > 1 && nb.front() == '0') nb.remove_prefix(1);
+            if (na.size() != nb.size()) return na.size() < nb.size() ? -1 : 1;
+            if (const int c = na.compare(nb)) return c;
+            i = ie;
+            j = je;
+            continue;
+        }
+        const int x = std::tolower(static_cast<unsigned char>(a[i])), y = std::tolower(static_cast<unsigned char>(b[j]));
+        if (x != y) return x < y ? -1 : 1;
+        ++i;
+        ++j;
+    }
+    if (i < a.size() || j < b.size()) return i < a.size() ? 1 : -1;
+    return a.compare(b);
+}
+
+// The games list's letter strip: where a name files, 0 under & (a symbol, or a letter beyond A-Z), 1 under #
+// (a digit), 2 on under A to Z. Out of alphabetical order the strip has a place for the favorites and one for
+// the games played lately ahead of the letters, and a saved machine never played files nowhere.
+constexpr int strip_letters = 28;
+constexpr int strip_favorites = strip_letters, strip_played = strip_letters + 1, strip_nowhere = -1;
+int strip_letter(std::string_view label) {
+    const int c = label.empty() ? 0 : static_cast<unsigned char>(label.front());
+    if (c >= '0' && c <= '9') return 1;
+    if (c >= 'a' && c <= 'z') return 2 + (c - 'a');
+    if (c >= 'A' && c <= 'Z') return 2 + (c - 'A');
+    return 0;
+}
+std::string strip_label(int letter) {
+    return letter == 0 ? "&" : letter == 1 ? "#" : std::string(1, static_cast<char>('A' + letter - 2));
+}
+
+// The search's every word somewhere in the name, case aside.
+bool matches_search(std::string_view label, std::string_view search) {
+    const auto same = [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+    };
+    for (size_t at = 0; at < search.size();) {
+        const size_t end = std::min(search.find(' ', at), search.size());
+        const std::string_view word = search.substr(at, end - at);
+        if (!word.empty() && std::search(label.begin(), label.end(), word.begin(), word.end(), same) == label.end())
+            return false;
+        at = end + 1;
+    }
+    return true;
+}
+
+// A game's stick and trigger dead zones step by this much (percent).
+constexpr int dead_zone_step = 5;
+// The options a family's quick menu starts with: the Xbox's DSPs, which a slow computer turns off first, and
+// how its disc loads.
+const char *first_quick_options(std::string_view family) {
+    return family == "xbox" ? "xbox_dsp_emulation,chd_mode" : "";
+}
+
+// The Hotkeys page's actions ([hotkeys] keys), in the full GUI's Hotkeys page's order, and what each does.
+struct hotkey_action { const char *key, *label, *help; };
+constexpr hotkey_action hotkey_actions[] = {
+    {"fast_forward", "Fast-forward", "Runs the game at the fast-forward speed (Other settings) while it is held."},
+    {"fullscreen", "Fullscreen", "Fullscreen, or in a window."},
+    {"console_menu", "Menu", "Opens this menu over a game. Under the full GUI it leaves fullscreen."},
+    {"pause", "Play / pause", "Pauses the game, or plays it again."},
+    {"save_state", "Save state", "Saves the game to the state slot the menu shows."},
+    {"load_state", "Load state", "Loads the game from the state slot the menu shows."},
+    {"prev_slot", "Previous slot", "The state slot before."},
+    {"next_slot", "Next slot", "The next state slot."},
+    {"screenshot", "Screenshot", "Saves the game's picture."},
+    {"release_mouse_capture", "Release mouse capture", "Gives a mouse the game captured back to this computer."},
+    {"begin_keyboard_capture", "Begin keyboard capture", "Gives the keyboard to a system that has one."},
+    {"toggle_mouse_capture", "Mouse capture", "Gives the mouse to the game, or takes it back."},
+    {"toggle_input_capture", "Keyboard and mouse capture", "Gives the keyboard and the mouse to the game, or takes both back."},
+    {"recenter_head_tracking", "Recenter head tracking", "Spatial audio's head tracking: the way you face is ahead."},
+    {"perf_overlay", "Performance overlay",
+     "Steps the performance overlay through its views, hidden to everything; nothing while the menu's Performance "
+     "overlay is Totally disabled."},
+};
+const hotkey_action *find_hotkey_action(std::string_view key) {
+    for (const hotkey_action &h : hotkey_actions)
+        if (key == h.key) return &h;
+    return nullptr;
+}
+// A hotkey as a row shows it.
+std::string hotkey_name(const Binding &b) { return b.is_none() ? "None" : b.display_name(); }
+
+// The rect the screens fill: the window, or below the menu bar under the full GUI.
+struct view_rect { ImVec2 Pos, Size; };
+view_rect screen_rect(bool full_gui) {
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    return full_gui ? view_rect{vp->WorkPos, vp->WorkSize} : view_rect{vp->Pos, vp->Size};
+}
+
+void request_quit() {
+    SDL_Event quit{};
+    quit.type = SDL_EVENT_QUIT;
+    SDL_PushEvent(&quit);
+}
+
+} // namespace
+
+bool console_ui::opens_full_gui(imgui_emusyne_app &app) { return app.settings.get_console_value("interface") == "desktop"; }
+// Fullscreen on or off: this interface's Window setting (Other settings'), or under the full GUI the
+// desktop's own. The menu's Fullscreen and the Fullscreen hotkey both come here.
+void console_ui::toggle_fullscreen(imgui_emusyne_app &app) {
+    const bool full = !app.fullscreen_mode;
+    if (active) {
+        windowed = !full;
+        app.settings.set_console_value("windowed", windowed ? "1" : "0");
+    } else {
+        app.settings.set_fullscreen(full);
+    }
+    app.fullscreen_mode = full;
+}
+bool console_ui::opens_windowed(imgui_emusyne_app &app) { return app.settings.get_console_value("windowed") == "1"; }
+void console_ui::set_full_gui(imgui_emusyne_app &app, bool on) {
+    app.settings.set_console_value("interface", on ? "desktop" : "console");
+    active = !on;
+    if (on) {
+        app.fullscreen_mode = app.settings.get_fullscreen();
+    } else {
+        windowed = windowed || opens_windowed(app);
+        app.fullscreen_mode = !windowed;
+    }
+}
+
+bool console_ui::set_scope(std::string_view name) {
+    hardware_catalog &catalog = get_hardware_catalog();
+    const core_family_description *f = catalog.find_core_family({name});
+    if (!f) {
+        f = catalog.find_core_family_for_mode({name});
+        if (f) scope_mode = std::string(name);
+    }
+    if (!f) {
+        std::fprintf(stderr, "--system: no system or model is named %.*s. Systems:", static_cast<int>(name.size()),
+                     name.data());
+        for (const core_family_description *each : catalog.core_families())
+            std::fprintf(stderr, " %.*s", static_cast<int>(each->id.value.size()), each->id.value.data());
+        std::fprintf(stderr, "\n");
+        return false;
+    }
+    scope = family = f;
+    current = screen::games;
+    return true;
+}
+
+std::string console_ui::window_title(imgui_emusyne_app &app, std::string fallback) const {
+    if (!scope) return fallback;
+    const std::string system(scope->label);
+    if (app.fsys && !app.fsys->display_name().empty()) return app.fsys->display_name() + " — " + system;
+    return system;
+}
+
+console_ui::nav_input console_ui::read_nav(bool keyboard, bool letters_type) {
+    nav_input n;
+    bool dir[4]{};
+    bool key_used = false;
+    if (keyboard) {
+        const auto pressed = [&](ImGuiKey key) { const bool p = ImGui::IsKeyPressed(key, false); key_used |= p; return p; };
+        dir[0] = ImGui::IsKeyDown(ImGuiKey_UpArrow);
+        dir[1] = ImGui::IsKeyDown(ImGuiKey_DownArrow);
+        dir[2] = ImGui::IsKeyDown(ImGuiKey_LeftArrow);
+        dir[3] = ImGui::IsKeyDown(ImGuiKey_RightArrow);
+        key_used |= dir[0] || dir[1] || dir[2] || dir[3];
+        // Typing into the search: its characters (Space, Backspace and the letters) are its own.
+        const bool typing = search_typing;
+        letters_type |= typing;
+        n.accept = pressed(ImGuiKey_Enter) || pressed(ImGuiKey_KeypadEnter) || (!typing && pressed(ImGuiKey_Space));
+        n.back = pressed(ImGuiKey_Escape) || (!typing && pressed(ImGuiKey_Backspace));
+        const bool shift = ImGui::IsKeyDown(ImGuiMod_Shift);
+        const bool tab = pressed(ImGuiKey_Tab);
+        n.tab_prev = pressed(ImGuiKey_PageUp) || (tab && shift) || (!letters_type && pressed(ImGuiKey_Q));
+        n.tab_next = pressed(ImGuiKey_PageDown) || (tab && !shift) || (!letters_type && pressed(ImGuiKey_E));
+        n.alt = pressed(ImGuiKey_F5) || (!letters_type && pressed(ImGuiKey_R));
+        n.alt2 = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O) || (!letters_type && pressed(ImGuiKey_F));
+        n.search = !typing && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F) || pressed(ImGuiKey_Slash));
+        n.favorite = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_D);
+        n.sort = ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_J);
+        key_used |= n.alt2 || n.search || n.favorite || n.sort;
+    }
+    bool pad_used = false;
+    for (int p = 0; p < gp::count(); ++p) {
+        const bool up = gp::button_idx(p, SDL_GAMEPAD_BUTTON_DPAD_UP) || gp::axis_idx(p, SDL_GAMEPAD_AXIS_LEFTY) < -0.5f;
+        const bool down = gp::button_idx(p, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || gp::axis_idx(p, SDL_GAMEPAD_AXIS_LEFTY) > 0.5f;
+        const bool left = gp::button_idx(p, SDL_GAMEPAD_BUTTON_DPAD_LEFT) || gp::axis_idx(p, SDL_GAMEPAD_AXIS_LEFTX) < -0.5f;
+        const bool right = gp::button_idx(p, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || gp::axis_idx(p, SDL_GAMEPAD_AXIS_LEFTX) > 0.5f;
+        dir[0] |= up;
+        dir[1] |= down;
+        dir[2] |= left;
+        dir[3] |= right;
+        const auto pressed = [&](int button) { const bool b = gp::button_pressed_idx(p, button); pad_used |= b; return b; };
+        pad_used |= up || down || left || right;
+        n.accept |= pressed(SDL_GAMEPAD_BUTTON_SOUTH);
+        n.back |= pressed(SDL_GAMEPAD_BUTTON_EAST);
+        n.alt |= pressed(SDL_GAMEPAD_BUTTON_WEST);
+        n.alt2 |= pressed(SDL_GAMEPAD_BUTTON_NORTH);
+        n.tab_prev |= pressed(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+        n.tab_next |= pressed(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+        n.search |= pressed(SDL_GAMEPAD_BUTTON_BACK);
+        n.favorite |= pressed(SDL_GAMEPAD_BUTTON_START);
+        n.sort |= pressed(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+        // A trigger pulled past halfway (each pull once).
+        const bool lt = gp::axis_idx(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.5f, rt = gp::axis_idx(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f;
+        if (p < 8) {
+            n.letter_prev |= lt && !(trigger_was[p] & 1);
+            n.letter_next |= rt && !(trigger_was[p] & 2);
+            trigger_was[p] = (lt ? 1 : 0) | (rt ? 2 : 0);
+        }
+        pad_used |= n.letter_prev || n.letter_next;
+    }
+    if (scripted_any) {
+        dir[0] |= scripted.up;
+        dir[1] |= scripted.down;
+        dir[2] |= scripted.left;
+        dir[3] |= scripted.right;
+        n.accept |= scripted.accept;
+        n.back |= scripted.back;
+        n.alt |= scripted.alt;
+        n.alt2 |= scripted.alt2;
+        n.tab_prev |= scripted.tab_prev;
+        n.tab_next |= scripted.tab_next;
+        n.search |= scripted.search;
+        n.favorite |= scripted.favorite;
+        n.sort |= scripted.sort;
+        n.letter_prev |= scripted.letter_prev;
+        n.letter_next |= scripted.letter_next;
+        pad_used = true;
+        scripted = {};
+        scripted_any = false;
+    }
+    // A held direction moves once, then repeats after a pause.
+    const double now = ImGui::GetTime();
+    bool *out[4] = {&n.up, &n.down, &n.left, &n.right};
+    for (int d = 0; d < 4; ++d) {
+        if (dir[d] && !held[d]) { *out[d] = true; repeat_at[d] = now + 0.35; }
+        else if (dir[d] && now >= repeat_at[d]) { *out[d] = true; repeat_at[d] = now + 0.07; }
+        held[d] = dir[d];
+    }
+    // The keys or a controller moving the focus: the view follows it again.
+    if (n.up || n.down || n.left || n.right || n.letter_prev || n.letter_next || n.tab_prev || n.tab_next) wheel_view = false;
+    // The mouse: moving it focuses what it is over, its back button goes back, a right click steps a setting
+    // back, and a hint it clicked last frame is that hint's button.
+    const ImGuiIO &io = ImGui::GetIO();
+    const bool mouse_valid = ImGui::IsMousePosValid();
+    mouse_moved = mouse_valid && mouse_known && (io.MousePos.x != mouse_was_x || io.MousePos.y != mouse_was_y);
+    mouse_known = mouse_valid;
+    mouse_was_x = io.MousePos.x;
+    mouse_was_y = io.MousePos.y;
+    n.back |= ImGui::IsMouseClicked(3);
+    n.step_back = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    if (mouse_moved || ImGui::IsMouseClicked(ImGuiMouseButton_Left) || io.MouseWheel != 0.0f) key_used = true;
+    n.accept |= clicked.accept;
+    n.back |= clicked.back;
+    n.alt |= clicked.alt;
+    n.alt2 |= clicked.alt2;
+    n.tab_prev |= clicked.tab_prev;
+    n.tab_next |= clicked.tab_next;
+    n.search |= clicked.search;
+    n.favorite |= clicked.favorite;
+    n.sort |= clicked.sort;
+    clicked = {};
+    if (pad_used) keys_last = false;
+    else if (key_used) keys_last = true;
+    // The Hotkeys page waits for an input: it is the hotkey's. The wait ends on its own, whatever page shows.
+    if (!binding_key.empty() && ImGui::GetTime() >= binding_until) binding_key.clear();
+    if (!binding_key.empty()) n = {};
+    return n;
+}
+
+bool console_ui::script_pad(std::string_view button) {
+    nav_input &n = scripted;
+    if (button == "a") n.accept = true;
+    else if (button == "b") n.back = true;
+    else if (button == "x") n.alt = true;
+    else if (button == "y") n.alt2 = true;
+    else if (button == "l1") n.tab_prev = true;
+    else if (button == "r1") n.tab_next = true;
+    else if (button == "lt") n.letter_prev = true;
+    else if (button == "rt") n.letter_next = true;
+    else if (button == "view") n.search = true;
+    else if (button == "menu") n.favorite = true;
+    else if (button == "r3") n.sort = true;
+    else if (button == "up") n.up = true;
+    else if (button == "down") n.down = true;
+    else if (button == "left") n.left = true;
+    else if (button == "right") n.right = true;
+    else return false;
+    scripted_any = true;
+    return true;
+}
+
+void console_ui::read_wheel() {
+    const ImGuiIO &io = ImGui::GetIO();
+    wheel = mouse_here ? io.MouseWheel : 0.0f;
+    wheel_h = mouse_here ? io.MouseWheelH : 0.0f;
+}
+
+void console_ui::scroll_view(int id, float notches, float &scroll, float follow, float most, float step, float ease) {
+    if (wheel_list != id) {
+        wheel_list = id;
+        wheel_view = bar_drag = false;
+    }
+    most = std::max(0.0f, most);
+    if (notches != 0.0f) {
+        if (!wheel_view) wheel_target = scroll;
+        wheel_view = true;
+        wheel_target -= notches * step;
+    }
+    wheel_target = std::clamp(wheel_target, 0.0f, most);
+    const float target = wheel_view ? wheel_target : follow;
+    scroll += (target - scroll) * std::min(1.0f, ImGui::GetIO().DeltaTime * ease);
+}
+
+void console_ui::scroll_bar(ImDrawList *dl, float s, int id, float x, float y0, float y1, float content, float &scroll,
+                            unsigned int accent) {
+    const float view = y1 - y0, most = content - view;
+    if (wheel_list != id) {
+        wheel_list = id;
+        wheel_view = bar_drag = false;
+    }
+    if (most <= 1.0f) { bar_drag = false; return; }
+    const float w = 6 * s, thumb = std::max(36 * s, view * view / content), room = view - thumb;
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool over = mouse_here && mouse.x >= x - 12 * s && mouse.x < x + w + 12 * s && mouse.y >= y0 && mouse.y < y1;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        bar_drag = false;
+    } else if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        const float top = y0 + room * std::clamp(scroll / most, 0.0f, 1.0f);
+        bar_drag = true;
+        bar_grab = mouse.y >= top && mouse.y < top + thumb ? mouse.y - top : thumb * 0.5f;
+    }
+    if (bar_drag) {
+        wheel_view = true;
+        wheel_target = scroll = std::clamp((mouse.y - bar_grab - y0) / room * most, 0.0f, most);
+    }
+    const float top = y0 + room * std::clamp(scroll / most, 0.0f, 1.0f);
+    dl->AddRectFilled({x, y0}, {x + w, y1}, rgba(255, 255, 255, 14), w * 0.5f);
+    dl->AddRectFilled({x, top}, {x + w, top + thumb}, over || bar_drag ? accent : rgba(255, 255, 255, 70), w * 0.5f);
+}
+
+const char *console_ui::hint_key(const char *button, bool games_keys) const {
+    if (!keys_last && gp::count() > 0) return button; // no controller: the keys from the start
+    const std::string_view b(button);
+    if (b == "A") return "Enter";
+    if (b == "B") return "Esc";
+    if (b == "X") return games_keys ? "F5" : "R";
+#if defined(__APPLE__)
+    if (b == "Y") return games_keys ? "Cmd+O" : "F";
+    if (b == "Menu") return "Cmd+D";
+    if (b == "R3") return "Cmd+J";
+#else
+    if (b == "Y") return games_keys ? "Ctrl+O" : "F";
+    if (b == "Menu") return "Ctrl+D";
+    if (b == "R3") return "Ctrl+J";
+#endif
+    if (b == "L1") return "PgUp";
+    if (b == "R1") return "PgDn";
+    if (b == "View") return "/";
+    return button;
+}
+
+void console_ui::press_hint(const char *button) {
+    const std::string_view b(button);
+    if (b == "A") clicked.accept = true;
+    else if (b == "B") clicked.back = true;
+    else if (b == "X") clicked.alt = true;
+    else if (b == "Y") clicked.alt2 = true;
+    else if (b == "L1") clicked.tab_prev = true;
+    else if (b == "R1") clicked.tab_next = true;
+    else if (b == "View") clicked.search = true;
+    else if (b == "Menu") clicked.favorite = true;
+    else if (b == "R3") clicked.sort = true;
+}
+
+// The search takes the keys: SDL's text (a Steam Deck shows its keyboard), and `typed` the letter or digit
+// that started it, which came before the text did.
+void console_ui::start_search(bool typed) {
+    SDL_Window *window = SDL_GetKeyboardFocus();
+    const bool text_was_on = window && SDL_TextInputActive(window);
+    search_typing = true;
+    in_strip = false;
+    search_skip_text = !typed && text_was_on;
+    if (window && !text_was_on) SDL_StartTextInput(window);
+    if (!typed || text_was_on) return; // its character is in this frame's text
+    const bool shift = ImGui::IsKeyDown(ImGuiMod_Shift);
+    for (int k = ImGuiKey_A; k <= ImGuiKey_Z; ++k)
+        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(k), false))
+            search += static_cast<char>((shift ? 'A' : 'a') + (k - ImGuiKey_A));
+    for (int k = ImGuiKey_0; k <= ImGuiKey_9; ++k)
+        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(k), false)) search += static_cast<char>('0' + (k - ImGuiKey_0));
+}
+
+void console_ui::stop_search() {
+    search_typing = false;
+    if (SDL_Window *window = SDL_GetKeyboardFocus(); window && SDL_TextInputActive(window) && !ImGui::GetIO().WantTextInput)
+        SDL_StopTextInput(window);
+}
+
+std::vector<const core_mode_description *> console_ui::offered_modes(imgui_emusyne_app &app,
+                                                                     const core_family_description &f) const {
+    std::vector<const core_mode_description *> modes;
+    for (const core_mode_description &mode : f.modes) {
+        const std::string id(mode.id.value);
+        if (gui_mode_offered(mode, app.settings.get_development_mode_enabled(id.c_str()))) modes.push_back(&mode);
+    }
+    return modes;
+}
+
+std::vector<const core_family_description *> console_ui::offered_families(imgui_emusyne_app &app) const {
+    if (scope) return {scope};
+    std::vector<const core_family_description *> families;
+    for (const core_family_description *f : get_hardware_catalog().core_families())
+        if (!offered_modes(app, *f).empty()) families.push_back(f);
+    return families;
+}
+
+const core_mode_description *console_ui::model(imgui_emusyne_app &app, const core_family_description &f) const {
+    const auto modes = offered_modes(app, f);
+    if (modes.empty()) return nullptr;
+    std::string chosen = app.settings.get_console_value(("model." + std::string(f.id.value)).c_str());
+    if (scope == &f && !scope_mode.empty()) chosen = scope_mode;
+    for (const core_mode_description *mode : modes)
+        if (mode->id.value == chosen) return mode;
+    return modes.front();
+}
+
+// The folder a family's games list scans: the one chosen here, else the one the full GUI last loaded its
+// games from.
+static std::string games_folder(imgui_emusyne_app &app, const core_family_description &f) {
+    std::string folder = app.settings.get_console_value(("folder." + std::string(f.id.value)).c_str());
+    std::error_code ec;
+    for (const core_mode_description &mode : f.modes) {
+        if (!folder.empty()) break;
+        std::string last = app.settings.get_last_dir(mode.system);
+        if (!last.empty() && std::filesystem::is_directory(last, ec)) folder = std::move(last);
+    }
+    return folder;
+}
+
+std::vector<console_ui::game_entry> &console_ui::games(imgui_emusyne_app &app, const core_family_description &f,
+                                                       bool rescan) {
+    const std::string id(f.id.value);
+    auto found = std::find(scanned_family_ids.begin(), scanned_family_ids.end(), id);
+    if (found != scanned_family_ids.end() && !rescan) return scanned_games[found - scanned_family_ids.begin()];
+    if (found == scanned_family_ids.end()) {
+        scanned_family_ids.push_back(id);
+        scanned_games.emplace_back();
+        found = std::prev(scanned_family_ids.end());
+    }
+    std::vector<game_entry> &out = scanned_games[found - scanned_family_ids.begin()];
+    out.clear();
+    ++scan_count;
+
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const auto modes = offered_modes(app, f);
+    const core_mode_description *chosen = model(app, f);
+    const auto in_family = [&](jsm::systems system) {
+        return std::any_of(modes.begin(), modes.end(), [&](const core_mode_description *m) { return m->system == system; });
+    };
+    const auto accepts = [&](const core_mode_description &mode, std::string_view ext) {
+        return !mode.launch_resources.empty() && catalog.mode_accepts_file_extension(mode, ext);
+    };
+    std::set<std::string> machines;
+    const auto add_machine = [&](const std::string &path) {
+        machine_bundle_manifest manifest;
+        if (machines.count(path) || !read_machine_bundle(path.c_str(), manifest) || !in_family(manifest.system)) return;
+        machines.insert(path);
+        out.push_back({manifest.name, path, "Saved machine", manifest.system, true, AppSettings::usage_path(path.c_str())});
+    };
+    // An Xbox hard disk: the console with what is installed on it, which boots to its dashboard.
+    const auto add_xbox_disk = [&](const std::string &path) {
+        std::error_code ec;
+        if (path.empty() || !in_family(jsm::systems::XBOX) || machines.count(path) ||
+            !std::filesystem::is_regular_file(path, ec))
+            return;
+        machines.insert(path);
+        out.push_back({std::filesystem::path(path).stem().string(), path, "Xbox hard disk", jsm::systems::XBOX, true,
+                       AppSettings::usage_path(path.c_str())});
+    };
+    // The family's saved machines first: a console's own (its dashboard, the games installed on it).
+    for (const auto &entry : app.settings.get_recent_machines()) add_machine(entry.path);
+    add_xbox_disk(app.settings.get_xbox_hard_disk());
+    add_xbox_disk(imgui_emusyne_app::own_xbox_machine_path(app.settings));
+    const size_t first_media = out.size();
+
+    const std::string folder = games_folder(app, f);
+    if (!folder.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<fs::path> files;
+        std::set<fs::path> sheet_dirs;
+        for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (it.depth() >= 3) it.disable_recursion_pending();
+            if (!it->is_regular_file(ec)) continue;
+            const std::string ext = it->path().extension().string();
+            if (is_sheet(ext)) sheet_dirs.insert(it->path().parent_path());
+            files.push_back(it->path());
+        }
+        for (const fs::path &path : files) {
+            const std::string ext = path.extension().string();
+            if (ext.empty() || ci_equal(ext, ".zip")) continue;
+            if (is_machine(ext)) { add_machine(path.string()); continue; }
+            if (is_xbox_disk(ext)) { add_xbox_disk(path.string()); continue; }
+            if (is_track(ext) && sheet_dirs.count(path.parent_path())) continue;
+            // The chosen model when it takes the file, else the first of the family's that does: a
+            // .32x file is the 32X's whatever the model.
+            const core_mode_description *runs = chosen && accepts(*chosen, ext) ? chosen : nullptr;
+            for (size_t m = 0; !runs && m < modes.size(); ++m)
+                if (accepts(*modes[m], ext)) runs = modes[m];
+            if (!runs) continue;
+            std::string where = fs::relative(path.parent_path(), folder, ec).string();
+            if (ec || where == ".") where.clear();
+            out.push_back({path.stem().string(), path.string(),
+                           std::string(runs->label) + (where.empty() ? "" : "  ·  " + where), runs->system, false,
+                           AppSettings::usage_path(path.string().c_str())});
+        }
+        // By the letter strip's letters, then in natural order.
+        std::stable_sort(out.begin() + static_cast<std::ptrdiff_t>(first_media), out.end(),
+                         [](const game_entry &a, const game_entry &b) {
+                             const int la = strip_letter(a.label), lb = strip_letter(b.label);
+                             return la != lb ? la < lb : natural_compare(a.label, b.label) < 0;
+                         });
+    }
+    return out;
+}
+
+void console_ui::choose_folder(imgui_emusyne_app &app, const core_family_description &f) {
+    const std::string key = "folder." + std::string(f.id.value);
+    const std::string title = "Choose the folder your " + std::string(f.label) + " games are in";
+    const std::string start = games_folder(app, f);
+    const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.empty() ? nullptr : start.c_str());
+    if (!picked || !picked[0]) return;
+    app.settings.set_console_value(key.c_str(), picked);
+    games(app, f, true);
+    games_focus = 0;
+}
+
+void console_ui::open_file(imgui_emusyne_app &app, const core_family_description &f) {
+    namespace fs = std::filesystem;
+    const std::string key = "file." + std::string(f.id.value);
+    std::string start = app.settings.get_console_value(key.c_str());
+    if (start.empty()) start = games_folder(app, f);
+    const std::string title = std::string(f.label) + " game";
+    // The dialog shows only the files the family's models run, and saved machines.
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const auto modes = offered_modes(app, f);
+    std::vector<std::string> patterns{"*.emachine"};
+    for (const core_mode_description *mode : modes)
+        for (const resource_reference_description &reference : mode->launch_resources)
+            if (const resource_description *resource = catalog.find_resource(reference.device_type_id, reference.resource_id))
+                for (std::string_view accepted : resource->accepted_file_extensions) {
+                    std::string pattern = "*" + std::string(accepted);
+                    if (std::find(patterns.begin(), patterns.end(), pattern) == patterns.end()) patterns.push_back(pattern);
+                }
+    std::vector<const char *> pattern_list;
+    for (const std::string &pattern : patterns) pattern_list.push_back(pattern.c_str());
+    const std::string kinds = std::string(f.label) + " games";
+    const char *picked = tinyfd_openFileDialog(title.c_str(), start.empty() ? nullptr : start.c_str(),
+                                               static_cast<int>(pattern_list.size()), pattern_list.data(), kinds.c_str(), 0);
+    if (!picked || !picked[0]) return;
+    const fs::path path(picked);
+    app.settings.set_console_value(key.c_str(), picked); // the dialog opens there next time
+    const std::string ext = path.extension().string();
+    if (is_machine(ext)) {
+        machine_bundle_manifest manifest;
+        const bool ours = read_machine_bundle(picked, manifest) &&
+            std::any_of(modes.begin(), modes.end(), [&](const core_mode_description *m) { return m->system == manifest.system; });
+        if (ours) launch(app, {manifest.name, picked, "", manifest.system, true});
+        else show_toast("Not a saved " + std::string(f.label));
+        return;
+    }
+    // The chosen model when it takes the file, else the first of the family's that does (as the games list).
+    const auto accepts = [&](const core_mode_description &mode) {
+        return !mode.launch_resources.empty() && catalog.mode_accepts_file_extension(mode, ext);
+    };
+    const core_mode_description *chosen = model(app, f);
+    const core_mode_description *runs = chosen && accepts(*chosen) ? chosen : nullptr;
+    for (size_t m = 0; !runs && m < modes.size(); ++m)
+        if (accepts(*modes[m])) runs = modes[m];
+    if (!runs) { show_toast("The " + std::string(f.label) + " cannot run " + path.filename().string()); return; }
+    launch(app, {path.stem().string(), picked, "", runs->system, false});
+}
+
+// ── Orders and favorites ────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+const char *sort_hint(console_ui::sort_mode mode) {
+    switch (mode) {
+    case console_ui::sort_mode::alphabetical: return "Sort: A to Z";
+    case console_ui::sort_mode::favorites: return "Sort: Favorites";
+    case console_ui::sort_mode::last_used: break;
+    }
+    return "Sort: Last used";
+}
+
+// A place in a used list (0 the most recent), or INT_MAX for one never used.
+int used_rank(const std::vector<std::string> &used, std::string_view id) {
+    const auto found = std::find(used.begin(), used.end(), id);
+    return found == used.end() ? INT_MAX : static_cast<int>(found - used.begin());
+}
+bool listed(const std::vector<std::string> &list, std::string_view id) {
+    return std::find(list.begin(), list.end(), id) != list.end();
+}
+
+// Whether `a` comes before `b` in `mode`'s order: each the favorite or not, its used rank and its name.
+bool sorts_before(console_ui::sort_mode mode, bool favorite_a, int rank_a, std::string_view name_a, bool favorite_b,
+                  int rank_b, std::string_view name_b) {
+    if (mode == console_ui::sort_mode::favorites && favorite_a != favorite_b) return favorite_a;
+    if (mode != console_ui::sort_mode::alphabetical && rank_a != rank_b) return rank_a < rank_b;
+    return natural_compare(name_a, name_b) < 0;
+}
+
+} // namespace
+
+console_ui::sort_mode console_ui::sort_of(imgui_emusyne_app &app, bool systems) {
+    int &cached = systems ? systems_sort : games_sort;
+    if (cached < 0) {
+        const std::string saved = app.settings.get_console_value(systems ? "sort.systems" : "sort.games");
+        cached = static_cast<int>(saved == "alphabetical" ? sort_mode::alphabetical
+                                  : saved == "favorites"  ? sort_mode::favorites
+                                                          : sort_mode::last_used);
+    }
+    return static_cast<sort_mode>(cached);
+}
+
+void console_ui::step_sort(imgui_emusyne_app &app, bool systems) {
+    const sort_mode next = sort_of(app, systems) == sort_mode::last_used      ? sort_mode::alphabetical
+                           : sort_of(app, systems) == sort_mode::alphabetical ? sort_mode::favorites
+                                                                               : sort_mode::last_used;
+    (systems ? systems_sort : games_sort) = static_cast<int>(next);
+    const char *saved = next == sort_mode::alphabetical ? "alphabetical" : next == sort_mode::favorites ? "favorites"
+                                                                                                         : "last_used";
+    app.settings.set_console_value(systems ? "sort.systems" : "sort.games", saved);
+    const char *what = systems ? "Systems" : "Games";
+    const char *order = next == sort_mode::alphabetical ? "A to Z"
+                        : next == sort_mode::favorites  ? "favorites first, then the last used"
+                                                        : "the last used first, then A to Z";
+    show_toast(std::string(what) + ": " + order);
+}
+
+std::vector<console_ui::home_item> console_ui::home_items(imgui_emusyne_app &app,
+                                                          const std::vector<const core_family_description *> &families) {
+    const sort_mode mode = sort_of(app, true);
+    const std::vector<std::string> &used = app.settings.get_used_systems();
+    const std::vector<std::string> &favorites = app.settings.get_favorite_systems();
+    const auto rank = [&](const core_family_description *f) { return used_rank(used, f->id.value); };
+    const auto favorite = [&](const core_family_description *f) { return listed(favorites, f->id.value); };
+    std::vector<const core_family_description *> systems = families;
+    std::stable_sort(systems.begin(), systems.end(), [&](const core_family_description *a, const core_family_description *b) {
+        return sorts_before(mode, favorite(a), rank(a), a->label, favorite(b), rank(b), b->label);
+    });
+    std::vector<home_item> items;
+    // More than five systems: a tile for each maker, its systems in the same order; a maker as used as its
+    // most recently used system, a favorite when one of its systems is.
+    const bool by_maker = systems.size() > 5;
+    for (const core_family_description *f : systems) {
+        const std::string id(by_maker ? core_family_maker(*f) : f->id.value);
+        auto item = std::find_if(items.begin(), items.end(), [&](const home_item &each) { return each.id == id; });
+        if (item == items.end()) {
+            items.push_back({id, by_maker ? id : std::string(f->label), {}, by_maker, false});
+            item = std::prev(items.end());
+        }
+        item->systems.push_back(f);
+        item->favorite |= favorite(f);
+    }
+    if (by_maker) {
+        const auto item_rank = [&](const home_item &item) {
+            int best = INT_MAX;
+            for (const core_family_description *f : item.systems) best = std::min(best, rank(f));
+            return best;
+        };
+        std::stable_sort(items.begin(), items.end(), [&](const home_item &a, const home_item &b) {
+            return sorts_before(mode, a.favorite, item_rank(a), a.label, b.favorite, item_rank(b), b.label);
+        });
+    }
+    return items;
+}
+
+void console_ui::toggle_favorite_system(imgui_emusyne_app &app, const core_family_description &f) {
+    const std::string id(f.id.value);
+    const bool favorite = !listed(app.settings.get_favorite_systems(), id);
+    app.settings.set_favorite_system(id, favorite);
+    show_toast(std::string(f.label) + (favorite ? ": a favorite" : ": not a favorite"));
+}
+
+const console_ui::games_order &console_ui::order_games(imgui_emusyne_app &app, const core_family_description &f,
+                                                       const std::vector<game_entry> &list, bool &changed) {
+    games_order &o = shown_order;
+    const sort_mode mode = sort_of(app, false);
+    changed = false;
+    if (o.valid && o.family_id == f.id.value && o.mode == mode && o.usage_stamp == app.settings.usage_stamp() &&
+        o.scan == scan_count && o.order.size() == list.size())
+        return o;
+    changed = o.valid && o.family_id == f.id.value;
+    o.valid = true;
+    o.family_id = std::string(f.id.value);
+    o.mode = mode;
+    o.usage_stamp = app.settings.usage_stamp();
+    o.scan = scan_count;
+    std::unordered_map<std::string_view, int> rank;
+    const std::vector<std::string> &used = app.settings.get_used_games();
+    for (int i = static_cast<int>(used.size()) - 1; i >= 0; --i) rank[used[static_cast<size_t>(i)]] = i;
+    const std::unordered_set<std::string_view> favorites(app.settings.get_favorite_games().begin(),
+                                                         app.settings.get_favorite_games().end());
+    const size_t n = list.size();
+    std::vector<int> ranks(n, INT_MAX);
+    o.favorite.assign(n, 0);
+    o.strip_key.assign(n, strip_nowhere);
+    o.order.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto found = rank.find(list[i].key);
+        if (found != rank.end()) ranks[i] = found->second;
+        o.favorite[i] = favorites.count(list[i].key) ? 1 : 0;
+        o.order[i] = static_cast<int>(i);
+    }
+    // The list as scanned is in alphabetical order (the saved machines first): the order the games never
+    // played keep.
+    if (mode != sort_mode::alphabetical)
+        std::stable_sort(o.order.begin(), o.order.end(), [&](int a, int b) {
+            if (mode == sort_mode::favorites && o.favorite[a] != o.favorite[b]) return o.favorite[a] > o.favorite[b];
+            return ranks[a] < ranks[b];
+        });
+    for (size_t i = 0; i < n; ++i) {
+        if (mode == sort_mode::favorites && o.favorite[i]) o.strip_key[i] = strip_favorites;
+        else if (mode != sort_mode::alphabetical && ranks[i] != INT_MAX) o.strip_key[i] = strip_played;
+        else if (!list[i].machine) o.strip_key[i] = strip_letter(list[i].label);
+    }
+    return o;
+}
+
+// ── BIOS ────────────────────────────────────────────────────────────────────────────────────────
+
+const std::vector<BIOSCheckResult> &console_ui::bios_files(imgui_emusyne_app &app, jsm::systems system) const {
+    bios_sources sources = bios_get_sources(system, app.settings);
+    if (bios_results_system != static_cast<int>(system) || sources != bios_results_sources) {
+        bios_results = bios_check(system, sources);
+        bios_results_system = static_cast<int>(system);
+        bios_results_sources = std::move(sources);
+    }
+    return bios_results;
+}
+
+std::string console_ui::bios_row_value(imgui_emusyne_app &app, const settings_row &row, const core_mode_description *mode,
+                                       unsigned int &color) const {
+    if (!mode) return "";
+    if (row.kind == settings_row::bios_folder) {
+        // The folder's own name (the help has the whole path).
+        const std::string dir = bios_get_dir(mode->system, app.settings);
+        const std::string name = std::filesystem::path(dir).filename().string();
+        return name.empty() ? dir : name;
+    }
+    if (row.kind == settings_row::bios_find)
+        return bios_scan.active() ? "Searching " + std::to_string(static_cast<int>(bios_scan.progress() * 100.0f)) + "%" : "";
+    const std::vector<BIOSCheckResult> &files = bios_files(app, mode->system);
+    if (row.index < 0 || row.index >= static_cast<int>(files.size())) return "";
+    const BIOSCheckResult &r = files[static_cast<size_t>(row.index)];
+    switch (r.status) {
+    case bios_status::ok: color = rgba(110, 200, 110); return "Found";
+    case bios_status::unknown_hash: color = rgba(220, 190, 80); return "Unknown version";
+    case bios_status::bad_hash: color = rgba(230, 110, 80); return "Wrong file";
+    case bios_status::missing:
+        if (r.file->optional) return "Not there (optional)";
+        color = rgba(230, 110, 80);
+        return "Missing";
+    case bios_status::unchecked: break;
+    }
+    return "";
+}
+
+void console_ui::choose_bios_folder(imgui_emusyne_app &app, jsm::systems system) {
+    const std::string start = bios_get_dir(system, app.settings);
+    const std::string title = std::string(AppSettings::sys_to_label(system)) + " BIOS folder";
+    const char *picked = tinyfd_selectFolderDialog(title.c_str(), start.c_str());
+    if (!picked || !picked[0]) return;
+    bios_set_dir(system, picked, app.settings);
+    bios_results_system = -1;
+    bios_recheck = true;
+}
+
+void console_ui::find_bios() {
+    if (bios_scan.active()) return;
+    const char *root = tinyfd_selectFolderDialog("Find BIOS files in a folder and the folders in it", "");
+    if (root && root[0]) bios_scan.start(root);
+}
+
+void console_ui::poll_bios_scan(imgui_emusyne_app &app) {
+    if (!bios_scan.results_ready()) return;
+    const std::vector<BiosScanMatch> matches = bios_scan.take_results();
+    const int systems = bios_scan_apply(matches, app.settings);
+    bios_results_system = -1;
+    bios_recheck = true;
+    show_toast(matches.empty() ? std::string("No BIOS files found there")
+                               : "Found " + std::to_string(matches.size()) + " BIOS file" + (matches.size() == 1 ? "" : "s") +
+                                 " for " + std::to_string(systems) + (systems == 1 ? " system" : " systems"));
+}
+
+void console_ui::render_bios_warning(imgui_emusyne_app &app) {
+    poll_bios_scan(app);
+    if (!app.show_bios_warning) { bios_panel_shown = false; return; }
+    const jsm::systems system = app.bios_warning_system;
+    const std::string dir = bios_get_dir(system, app.settings);
+    // A folder chosen or a search applied: with the files there now, the launch it stopped goes on.
+    if (bios_recheck) {
+        bios_recheck = false;
+        if (bios_ok_to_launch(system, bios_get_sources(system, app.settings))) {
+            app.show_bios_warning = false;
+            bios_panel_shown = false;
+            app.resume_after_bios_download();
+            return;
+        }
+    }
+    const nav_input nav = read_nav();
+    const bool first = !bios_panel_shown; // the press that launched is not an answer
+    if (first) bios_results_system = -1;  // the launch's check just looked: list what it found
+    bios_panel_shown = true;
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(760 * s, vp->Size.x - 32 * s), h = std::min(480 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const std::string name = AppSettings::sys_to_label(system);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, ("The " + name + " needs its BIOS").c_str());
+    float y = a.y + 78 * s;
+    const std::string where = "Looked in " + dir;
+    text(dl, 18 * s, {x, y}, COL_DIM, where.c_str(), wrap);
+    y += text_size(18 * s, where.c_str(), wrap).y + 18 * s;
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    const std::vector<BIOSCheckResult> &files = bios_files(app, system);
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (y > b.y - 110 * s) break;
+        const settings_row row{settings_row::bios_file, std::string(files[i].file->filename), "", static_cast<int>(i)};
+        unsigned int color = COL_DIM;
+        const std::string state = bios_row_value(app, row, mode, color);
+        text_fit(dl, 20 * s, {x, y}, COL_TEXT, row.label, wrap * 0.6f);
+        text(dl, 20 * s, {x + wrap * 0.62f, y}, color, state.c_str());
+        y += 30 * s;
+    }
+    if (bios_scan.active()) {
+        const std::string searching = "Searching… " + std::to_string(static_cast<int>(bios_scan.progress() * 100.0f)) + "%";
+        text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, searching.c_str());
+    } else if (ImGui::GetTime() < toast_until) {
+        text(dl, 18 * s, {x, b.y - 92 * s}, COL_TEXT, toast.c_str());
+    }
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
+        {{"A", "Choose the BIOS folder"}, {"Y", "Find BIOS files"}, {"B", "Close"}}, !first);
+    if (first) return;
+    if (nav.accept || clicked == 0) choose_bios_folder(app, system);
+    else if (nav.alt2 || clicked == 1) find_bios();
+    else if (nav.back || clicked == 2) {
+        app.show_bios_warning = false;
+        app.bios_resume = {};
+        bios_panel_shown = false;
+    }
+}
+
+void console_ui::render_load_error(imgui_emusyne_app &app) {
+    if (!app.show_load_error) { load_error_shown = false; return; }
+    const nav_input nav = read_nav();
+    const bool first = !load_error_shown; // the press that launched is not an answer
+    load_error_shown = true;
+    const core_mode_description *off_here = app.load_error_enable_mode.empty() ? nullptr :
+        get_hardware_catalog().find_core_mode(catalog_id{app.load_error_enable_mode});
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(760 * s, vp->Size.x - 32 * s), h = std::min(320 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, app.load_error_title.c_str(), wrap);
+    const std::string message = off_here
+        ? std::string(off_here->label) + " is off by default on this device. Turn it on to play it; "
+          "the full GUI's Settings > Experimental Cores turns it off again."
+        : app.load_error_message;
+    text(dl, 20 * s, {x, a.y + 82 * s}, COL_DIM, message.c_str(), wrap);
+    const int clicked = off_here
+        ? clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Turn it on"}, {"B", "Close"}}, !first)
+        : clickable_hints(dl, {x, b.y - 50 * s}, s, {{"B", "Close"}}, !first);
+    if (first) return;
+    if (off_here && (nav.accept || clicked == 0)) {
+        app.settings.set_development_mode_enabled(app.load_error_enable_mode.c_str(), true);
+        show_toast(std::string(off_here->label) + " is on: start the game again");
+        app.show_load_error = false;
+    } else if (nav.back || clicked == (off_here ? 1 : 0)) {
+        app.show_load_error = false;
+    }
+    if (!app.show_load_error) load_error_shown = false;
+}
+
+void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
+    if (!app.xbox_disk_choice.open) { disk_panel_shown = false; return; }
+    using answer_t = imgui_emusyne_app::xbox_disk_answer;
+    const bool change = app.xbox_disk_choice.change;
+    std::vector<answer_t> answers{answer_t::new_or_keep, answer_t::use_xemu};
+    if (!change) answers.push_back(answer_t::cancel);
+    const int count = static_cast<int>(answers.size());
+    const nav_input nav = read_nav();
+    const bool first = !disk_panel_shown;
+    if (first) disk_focus = 0;
+    disk_panel_shown = true;
+    if (!first && nav.up) disk_focus = (disk_focus + count - 1) % count;
+    if (!first && nav.down) disk_focus = (disk_focus + 1) % count;
+    disk_focus = std::clamp(disk_focus, 0, count - 1);
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(820 * s, vp->Size.x - 32 * s), h = std::min(620 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, "Xbox hard disk");
+    float y = a.y + 78 * s;
+    const char *body = imgui_emusyne_app::xbox_disk_choice_text(change);
+    text(dl, 19 * s, {x, y}, COL_DIM, body, wrap);
+    y += text_size(19 * s, body, wrap).y + 18 * s;
+    const std::string &error = app.xbox_disk_choice.error;
+    if (!error.empty()) {
+        text(dl, 19 * s, {x, y}, rgba(255, 140, 90), error.c_str(), wrap);
+        y += text_size(19 * s, error.c_str(), wrap).y + 14 * s;
+    }
+    const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = !first && nav.accept;
+    const float row_h = 50 * s;
+    for (int i = 0; i < count; ++i, y += row_h) {
+        const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
+        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+            chosen = true;
+            disk_focus = i;
+        }
+        const bool focused = i == disk_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
+             imgui_emusyne_app::xbox_disk_answer_label(answers[i], change));
+    }
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s,
+        {{"A", "Choose"}, {"B", change ? "Keep this disk" : "Cancel"}}, !first);
+    if (first) return;
+    answer_t answer{};
+    if (chosen || clicked == 0) answer = answers[disk_focus];
+    else if (nav.back || clicked == 1) answer = change ? answer_t::new_or_keep : answer_t::cancel;
+    else return;
+    app.answer_xbox_disk_choice(answer);
+    if (app.xbox_disk_choice.open) return;
+    if (answer == answer_t::cancel) quit_game(app);
+    else if (change && answer == answer_t::new_or_keep && !menu_open) resume_pending = true;
+}
+
+// ── Game saves (the Xbox's) ─────────────────────────────────────────────────────────────────────
+
+namespace {
+
+struct SAVE_ROW {
+    enum kind_t { heading, note, save, import, file } kind{heading};
+    std::string label, value;
+    size_t title{}, save_index{};
+    std::string path;
+};
+
+std::string save_size_text(u64 bytes) {
+    char out[32];
+    if (bytes >= (u64(1) << 20)) std::snprintf(out, sizeof out, "%.1f MB", static_cast<double>(bytes) / (1 << 20));
+    else std::snprintf(out, sizeof out, "%llu KB", static_cast<unsigned long long>((bytes + 1023) / 1024));
+    return out;
+}
+
+// The .zip files in folder and the folders in it (three deep), by name.
+void zips_in(const std::string &folder, std::vector<std::string> &out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (folder.empty() || !fs::is_directory(folder, ec)) return;
+    std::vector<std::string> found;
+    for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (it.depth() >= 3) it.disable_recursion_pending();
+        // macOS keeps "._" files beside each file on exFAT and FAT drives: they are not zips.
+        if (it->is_regular_file(ec) && ci_equal(it->path().extension().string(), ".zip") &&
+            it->path().filename().string().rfind("._", 0) != 0)
+            found.push_back(it->path().string());
+    }
+    std::sort(found.begin(), found.end(), [](const std::string &a, const std::string &b) {
+        return natural_compare(fs::path(a).filename().string(), fs::path(b).filename().string()) < 0;
+    });
+    for (std::string &path : found)
+        if (std::find(out.begin(), out.end(), path) == out.end()) out.push_back(std::move(path));
+}
+
+} // namespace
+
+void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0,
+                                   float y0, float x1, float y1) {
+    xbox_saves_page &page = app.xbox_saves;
+    const std::string exports = page.export_folder(app);
+    const std::string games_dir = family ? games_folder(app, *family) : std::string();
+    std::vector<SAVE_ROW> rows;
+    if (saves_importing) {
+        if (saves_files.empty()) {
+            rows.push_back({SAVE_ROW::note, "There are no .zip files of saves here:"});
+            if (!games_dir.empty()) rows.push_back({SAVE_ROW::note, games_dir});
+            rows.push_back({SAVE_ROW::note, exports});
+            rows.push_back({SAVE_ROW::note, "Put one there, or choose the Xbox games folder in the games list."});
+        }
+        for (const std::string &path : saves_files) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            std::string where = fs::relative(fs::path(path).parent_path(), exports, ec).string();
+            if (ec || where.rfind("..", 0) == 0) where = fs::path(path).parent_path().filename().string();
+            else where = where == "." ? "Exported saves" : "Exported saves  ·  " + where;
+            rows.push_back({SAVE_ROW::file, fs::path(path).stem().string(), where, 0, 0, path});
+        }
+    } else {
+        if (!page.blocked.empty()) rows.push_back({SAVE_ROW::note, page.blocked});
+        if (page.listed && page.titles.empty()) rows.push_back({SAVE_ROW::note, "There are no saves on this disk."});
+        for (size_t t = 0; t < page.titles.size(); ++t) {
+            const xbox_saves::title_info &title = page.titles[t];
+            if (title.saves.empty()) continue;
+            rows.push_back({SAVE_ROW::heading, title.name.empty() ? title.id : title.name, {}, t});
+            for (size_t n = 0; n < title.saves.size(); ++n) {
+                const xbox_saves::save_info &save = title.saves[n];
+                rows.push_back({SAVE_ROW::save, save.name.empty() ? save.id : save.name,
+                                fatx::time_text(save.newest).substr(0, 16) + "   " + save_size_text(save.bytes), t, n});
+            }
+        }
+        rows.push_back({SAVE_ROW::heading, "Import", {}, page.titles.size()});
+        rows.push_back({SAVE_ROW::import, "Import saves from a .zip…"});
+    }
+    const auto focusable = [&](int i) {
+        return i >= 0 && i < static_cast<int>(rows.size()) && rows[i].kind != SAVE_ROW::heading &&
+               rows[i].kind != SAVE_ROW::note;
+    };
+    if (!focusable(saves_focus)) {
+        saves_focus = 0;
+        while (saves_focus < static_cast<int>(rows.size()) && !focusable(saves_focus)) ++saves_focus;
+    }
+    const auto move = [&](int d) {
+        for (int i = saves_focus + d; i >= 0 && i < static_cast<int>(rows.size()); i += d)
+            if (focusable(i)) { saves_focus = i; return; }
+    };
+    if (nav.up) move(-1);
+    if (nav.down) move(1);
+
+    const float message_h = page.message.empty() ? 0.0f : 30 * s + text_size(19 * s, page.message.c_str(), x1 - x0 - 48 * s).y;
+    const float list_y1 = y1 - message_h;
+    const float row_h = 56 * s, heading_h = 48 * s, note_h = 34 * s;
+    std::vector<float> tops(rows.size());
+    float y = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        tops[i] = y;
+        y += rows[i].kind == SAVE_ROW::heading ? heading_h : rows[i].kind == SAVE_ROW::note ? note_h : row_h;
+    }
+    const float view = list_y1 - y0;
+    float follow = saves_scroll;
+    if (focusable(saves_focus)) {
+        const float top = tops[saves_focus], bottom = top + row_h;
+        if (top - heading_h < follow) follow = std::max(0.0f, top - heading_h);
+        if (bottom > follow + view) follow = bottom - view;
+    }
+    const ImVec4 accent = family_color("xbox");
+    const int list_id = saves_importing ? 31 : 30;
+    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, saves_scroll, scaled(accent, 1.0f));
+    scroll_view(list_id, wheel, saves_scroll, follow, y - view, row_h);
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = nav.accept && focusable(saves_focus);
+    dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const SAVE_ROW &row = rows[i];
+        const float top = y0 + tops[i] - saves_scroll;
+        if (top > list_y1 || top + row_h < y0) continue;
+        if (row.kind == SAVE_ROW::heading) {
+            // The game's icon before its name.
+            float label_x = x0 + 24 * s;
+            if (!saves_importing && row.title < page.titles.size())
+                if (my_texture *icon = page.title_icon(app, page.titles[row.title])) {
+                    dl->AddImage(icon->for_image(false), {label_x, top + 8 * s}, {label_x + 36 * s, top + 44 * s});
+                    label_x += 46 * s;
+                }
+            text(dl, 16 * s, {label_x, top + 22 * s}, scaled(accent, 1.0f), row.label.c_str());
+            continue;
+        }
+        if (row.kind == SAVE_ROW::note) {
+            text_fit(dl, 19 * s, {x0 + 24 * s, top + 8 * s}, COL_DIM, row.label, x1 - x0 - 48 * s);
+            continue;
+        }
+        const bool focused = static_cast<int>(i) == saves_focus;
+        const ImVec2 a{x0 + 12 * s, top + 2 * s}, b{x1 - 12 * s, top + row_h - 4 * s};
+        const bool over = mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y &&
+                          mouse.y >= y0 && mouse.y < list_y1;
+        if (over && (mouse_moved || wheel_view)) saves_focus = static_cast<int>(i);
+        if (over && click) {
+            saves_focus = static_cast<int>(i);
+            chosen = true;
+        }
+        dl->AddRectFilled(a, b, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
+        if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
+        const float text_y = top + (row_h - 2 * s - 22 * s) * 0.5f;
+        const float value_room = (b.x - a.x) * 0.42f;
+        // A save's icon at the row's start.
+        float label_x = a.x + 22 * s;
+        if (row.kind == SAVE_ROW::save && row.title < page.titles.size() &&
+            row.save_index < page.titles[row.title].saves.size())
+            if (my_texture *icon =
+                    page.save_icon(app, page.titles[row.title], page.titles[row.title].saves[row.save_index])) {
+                const float side = b.y - a.y - 8 * s;
+                dl->AddImage(icon->for_image(false), {label_x, a.y + 4 * s}, {label_x + side, a.y + 4 * s + side});
+                label_x += side + 14 * s;
+            }
+        text_fit(dl, 22 * s, {label_x, text_y}, focused ? COL_TEXT : COL_DIM, row.label,
+                 b.x - label_x - value_room - 18 * s);
+        if (!row.value.empty()) {
+            const float w = std::min(text_size(20 * s, row.value.c_str()).x, value_room);
+            text_fit(dl, 20 * s, {b.x - 20 * s - w, text_y + 1 * s}, COL_DIM, row.value, value_room);
+        } else if (row.kind == SAVE_ROW::import) {
+            text(dl, 22 * s, {b.x - 36 * s, text_y}, COL_DIM, "›");
+        }
+    }
+    dl->PopClipRect();
+    if (!page.message.empty())
+        text(dl, 19 * s, {x0 + 24 * s, list_y1 + 14 * s}, page.failed ? rgba(255, 140, 90) : rgba(140, 220, 140),
+             page.message.c_str(), x1 - x0 - 48 * s);
+
+    const SAVE_ROW *focus = focusable(saves_focus) ? &rows[static_cast<size_t>(saves_focus)] : nullptr;
+    if (saves_importing) draw_footer(dl, s, {{"B", "Back"}, {"A", "Import"}});
+    else if (focus && focus->kind == SAVE_ROW::save)
+        draw_footer(dl, s, {{"B", "Back"}, {"Y", "Export all of the game's"}, {"A", "Export"}});
+    else draw_footer(dl, s, {{"B", "Back"}, {"A", "Choose"}});
+    if (!focus) return;
+    // An export goes to the exports folder, named for the game and the save.
+    const auto export_now = [&](const std::string &save_id) {
+        const xbox_saves::title_info &title = page.titles[focus->title];
+        const std::string path = page.export_path(app, title.id, save_id);
+        if (page.export_saves(app, title.id, save_id, false, path))
+            show_toast("Exported to " + std::filesystem::path(path).filename().string());
+    };
+    if (focus->kind == SAVE_ROW::save && nav.alt2) {
+        export_now({});
+        return;
+    }
+    if (!chosen) return;
+    switch (focus->kind) {
+    case SAVE_ROW::save:
+        export_now(page.titles[focus->title].saves[focus->save_index].id);
+        break;
+    case SAVE_ROW::import:
+        saves_files.clear();
+        zips_in(games_dir, saves_files);
+        zips_in(exports, saves_files);
+        saves_importing = true;
+        saves_focus = 0;
+        saves_scroll = 0;
+        break;
+    case SAVE_ROW::file:
+        page.import(app, focus->path);
+        if (!page.confirm_wanted) {
+            saves_importing = false;
+            saves_focus = 0;
+        }
+        break;
+    case SAVE_ROW::heading: case SAVE_ROW::note: break;
+    }
+}
+
+void console_ui::render_xbox_saves_answer(imgui_emusyne_app &app, const nav_input &nav) {
+    xbox_saves_page &page = app.xbox_saves;
+    static constexpr const char *labels[]{"Replace them", "Keep both", "Cancel"};
+    static constexpr xbox_saves::existing_saves modes[]{xbox_saves::ES_replace, xbox_saves::ES_keep_both,
+                                                        xbox_saves::ES_refuse};
+    const bool first = !saves_answer_shown;
+    saves_answer_shown = true;
+    if (first) saves_answer_focus = 1;
+    if (!first && nav.up) saves_answer_focus = (saves_answer_focus + 2) % 3;
+    if (!first && nav.down) saves_answer_focus = (saves_answer_focus + 1) % 3;
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(820 * s, vp->Size.x - 32 * s), h = std::min(560 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, "Saves already on the disk");
+    float y = a.y + 78 * s;
+    std::string body = "The hard disk has these saves already:";
+    for (size_t n = 0; n < page.pending_names.size() && n < 4; ++n) body += "\n  " + page.pending_names[n];
+    if (page.pending_names.size() > 4) body += "\n  and " + std::to_string(page.pending_names.size() - 4) + " more";
+    body += "\nKeep both puts the imported ones in as new saves.";
+    text(dl, 19 * s, {x, y}, COL_DIM, body.c_str(), wrap);
+    y += text_size(19 * s, body.c_str(), wrap).y + 18 * s;
+    const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = !first && nav.accept;
+    const float row_h = 50 * s;
+    for (int i = 0; i < 3; ++i, y += row_h) {
+        const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
+        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+            chosen = true;
+            saves_answer_focus = i;
+        }
+        const bool focused = i == saves_answer_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM, labels[i]);
+    }
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", "Cancel"}}, !first);
+    if (first) return;
+    int answer = -1;
+    if (chosen || clicked == 0) answer = saves_answer_focus;
+    else if (nav.back || clicked == 1) answer = 2;
+    if (answer < 0) return;
+    page.answer(app, modes[answer]);
+    saves_answer_shown = false;
+    saves_importing = false;
+    saves_focus = 0;
+}
+
+std::string console_ui::recent_toast() const { return ImGui::GetTime() < toast_until ? toast : std::string(); }
+
+void console_ui::show_toast(std::string t) {
+    toast = std::move(t);
+    toast_until = ImGui::GetTime() + 3.0;
+}
+
+void console_ui::launch(imgui_emusyne_app &app, const game_entry &game) {
+    // A computer is the full GUI's: in this interface alone, a panel says so instead.
+    const hardware_catalog &catalog = get_hardware_catalog();
+    if (const core_mode_description *mode = active ? catalog.find_core_mode(game.system) : nullptr)
+        if (const core_family_description *f = catalog.find_core_family_for_mode(mode->id); f && f->computer) {
+            computer_asked = f;
+            return;
+        }
+    // An Xbox hard disk keeps no bundle: it starts as a disk does.
+    if (game.machine && is_machine(std::filesystem::path(game.path).extension().string()))
+        app.load_machine_bundle(game.path.c_str());
+    else app.load_path_for_system(game.system, game.path.c_str(), false);
+    hint_until = ImGui::GetTime() + 5.0;
+}
+
+void console_ui::quit_game(imgui_emusyne_app &app) {
+    menu_open = false;
+    resume_pending = false;
+    app.do_power_off(false);
+    app.close_machine();
+    if (quit_with_game) { request_quit(); return; }
+    current = family ? screen::games : screen::home;
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────────────────────────
+
+std::vector<std::string> console_ui::quick_options(imgui_emusyne_app &app) const {
+    std::vector<std::string> keys;
+    if (!family) return keys;
+    const std::string id(family->id.value);
+    std::string list = app.settings.get_console_value(("quick." + id).c_str());
+    if (list.empty()) list = first_quick_options(id); // never changed
+    for (size_t at = 0; at < list.size();) {
+        const size_t comma = std::min(list.find(',', at), list.size());
+        if (comma > at && list.compare(at, comma - at, "none") != 0) keys.push_back(list.substr(at, comma - at));
+        at = comma + 1;
+    }
+    return keys;
+}
+
+void console_ui::toggle_quick_option(imgui_emusyne_app &app, const std::string &key) {
+    if (!family) return;
+    std::vector<std::string> keys = quick_options(app);
+    if (const auto at = std::find(keys.begin(), keys.end(), key); at != keys.end()) keys.erase(at);
+    else keys.push_back(key);
+    std::string list;
+    for (const std::string &each : keys) list += (list.empty() ? "" : ",") + each;
+    // An emptied list stays empty ("none"), not the family's first one.
+    app.settings.set_console_value(("quick." + std::string(family->id.value)).c_str(), list.empty() ? "none" : list.c_str());
+}
+
+std::vector<jsm_core_option> *console_ui::settings_options(imgui_emusyne_app &app, std::vector<jsm_core_option> &buffer,
+                                                           const char *&core_key) {
+    if (settings_live && app.fsys && app.fsys->sys) {
+        core_key = AppSettings::sys_to_core_key(app.which);
+        return &app.fsys->sys->options;
+    }
+    const core_mode_description *mode = family ? model(app, *family) : nullptr;
+    core_key = mode ? AppSettings::sys_to_core_key(mode->system) : nullptr;
+    if (!mode || !core_key) return nullptr;
+    populate_core_options(mode->system, buffer);
+    for (jsm_core_option &opt : buffer) {
+        if (opt.kind == jsm_core_option::OPTION_STRING)
+            std::snprintf(opt.str_value, sizeof(opt.str_value), "%s",
+                          app.settings.get_core_option_str(core_key, opt.key, opt.str_value).c_str());
+        else opt.value = app.settings.get_core_option(core_key, opt.key,
+                                                      implied_option_default(app.settings, core_key, mode->system,
+                                                                             opt.key, opt.value));
+    }
+    return &buffer;
+}
+
+// Debug options are the emulator's, not the system's: they go under Other settings.
+static bool developer_option(const jsm_core_option &opt) {
+    return opt.description && opt.description->category == "Debug";
+}
+static bool listed_option(const jsm_core_option &opt, bool live) {
+    if (opt.kind == jsm_core_option::OPTION_STRING) return false;
+    if (opt.runtime_only && !live) return false; // a running machine's actions
+    return true;
+}
+
+static bool option_available(imgui_emusyne_app &app, const jsm_core_option &opt);
+
+// The sticks a running game's own settings cover (AppSettings' input_game sections, the first controller's):
+// 2 an Xbox's two, 1 a Dreamcast's one, 0 none (no game, or a system without them).
+static int game_sticks(imgui_emusyne_app &app, const char *core_key) {
+    if (!app.fsys || !app.fsys->sys || !core_key || app.fsys->game_settings_id().empty()) return 0;
+    const jsm::systems kind = app.fsys->sys->kind;
+    return kind == jsm::systems::XBOX ? 2 : kind == jsm::systems::DREAMCAST ? 1 : 0;
+}
+
+std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_app &app, settings_page page,
+                                                                const std::vector<jsm_core_option> *options,
+                                                                const char *core_key) const {
+    std::vector<settings_row> rows;
+    const auto add_options = [&](bool developer) {
+        if (!options) return;
+        std::string_view category{"\x01"};
+        for (const jsm_core_option &opt : *options) {
+            // What this computer cannot do is not offered (AirPods head tracking off a Mac).
+            if (!listed_option(opt, settings_live) || developer_option(opt) != developer || !option_available(app, opt)) continue;
+            const std::string_view next = opt.description ? opt.description->category : std::string_view{};
+            if (next != category) {
+                category = next;
+                rows.push_back({settings_row::heading, developer ? "Developer" : next.empty() ? "Options" : std::string(next)});
+            }
+            rows.push_back({settings_row::option, opt.label, opt.key});
+        }
+    };
+    if (page == settings_page::system) {
+        if (!settings_live && family && offered_modes(app, *family).size() > 1) {
+            rows.push_back({settings_row::heading, "System"});
+            rows.push_back({settings_row::model, "Model"});
+        }
+        // The model's BIOS: its folder, each file as found there, and a search for them (not over a game).
+        if (const core_mode_description *m = !settings_live && family ? model(app, *family) : nullptr; m && m->firmware) {
+            rows.push_back({settings_row::heading, "BIOS"});
+            rows.push_back({settings_row::bios_folder, "BIOS folder"});
+            const std::vector<BIOSCheckResult> &files = bios_files(app, m->system);
+            for (size_t i = 0; i < files.size(); ++i)
+                rows.push_back({settings_row::bios_file, std::string(files[i].file->filename), "", static_cast<int>(i)});
+            rows.push_back({settings_row::bios_find, "Find BIOS files…"});
+        }
+        add_options(false);
+        if (family && std::string_view(family->id.value) == "xbox") {
+            rows.push_back({settings_row::heading, "Saves"});
+            rows.push_back({settings_row::xbox_saves, "Game saves"});
+        }
+        rows.push_back({settings_row::heading, ""});
+        rows.push_back({settings_row::controllers, "Controllers"});
+        rows.push_back({settings_row::other_settings, "Other settings"});
+    } else if (page == settings_page::other) {
+        rows.push_back({settings_row::heading, "Emulator"});
+        rows.push_back({settings_row::fast_forward, "Fast-forward speed"});
+        rows.push_back({settings_row::on_boot, "When a game starts"});
+        rows.push_back({settings_row::perf_log, "Performance log"});
+        add_options(true);
+        rows.push_back({settings_row::heading, "Interface"});
+        rows.push_back({settings_row::window_mode, "Window"});
+        rows.push_back({settings_row::full_gui, "Full GUI"});
+        rows.push_back({settings_row::hotkeys, "Hotkeys"});
+        rows.push_back({settings_row::quit, "Quit"});
+    } else if (page == settings_page::hotkeys) {
+        rows.push_back({settings_row::heading, "Hotkeys"});
+        for (const hotkey_action &h : hotkey_actions) rows.push_back({settings_row::hotkey, h.label, h.key});
+    } else {
+        rows.push_back({settings_row::heading, "Controllers"});
+        if (!gp::count()) rows.push_back({settings_row::note, "No controller connected"});
+        for (int pad = 0; pad < gp::count(); ++pad) {
+            const char *name = gp::name_idx(pad);
+            rows.push_back({settings_row::pad_player, name && name[0] ? std::string(name) : "Controller " + std::to_string(pad + 1),
+                            "", pad});
+        }
+        rows.push_back({settings_row::keyboard_player, "Keyboard"});
+        rows.push_back({settings_row::heading, "Every game"});
+        rows.push_back({settings_row::stick_dpad, "Left stick as D-pad"});
+        // A Steam Deck's own controller: its rumble as Steam plays it, or as two simulated motors (gp::set_deck_rumble).
+        if (gp::deck_rumble_available()) rows.push_back({settings_row::deck_rumble, "Rumble"});
+        if (const int sticks = settings_live ? game_sticks(app, core_key) : 0) {
+            const bool two = sticks == 2;
+            rows.push_back({settings_row::heading, "This game"});
+            rows.push_back({settings_row::invert_y, two ? "Left stick invert Y" : "Stick invert Y", "", 0});
+            if (two) rows.push_back({settings_row::invert_y, "Right stick invert Y", "", 1});
+            rows.push_back({settings_row::stick_dead_zone, two ? "Left stick anti-dead zone" : "Stick anti-dead zone", "", 0});
+            if (two) rows.push_back({settings_row::stick_dead_zone, "Right stick anti-dead zone", "", 1});
+            rows.push_back({settings_row::trigger_dead_zone, "Left trigger anti-dead zone", "", 0});
+            rows.push_back({settings_row::trigger_dead_zone, "Right trigger anti-dead zone", "", 1});
+        }
+    }
+    return rows;
+}
+
+static jsm_core_option *find_option(std::vector<jsm_core_option> *options, const std::string &key) {
+    if (!options) return nullptr;
+    for (jsm_core_option &opt : *options)
+        if (key == opt.key) return &opt;
+    return nullptr;
+}
+
+static bool option_available(imgui_emusyne_app &app, const jsm_core_option &opt) {
+    return !opt.description || frontend_capability_available(opt.description->required_capability_id, app.settings,
+                                                             app.device && app.device->frag_stores_atomics);
+}
+
+// The running game's dead zone a row shows (the first controller's), in percent.
+static int game_dead_zone(imgui_emusyne_app &app, const console_ui::settings_row &row, const char *core_key,
+                          const std::string &game_id) {
+    const bool right = row.index != 0;
+    return row.kind == console_ui::settings_row::stick_dead_zone
+        ? app.settings.get_game_input_dead_zone(core_key, game_id.c_str(), 1, right)
+        : app.settings.get_game_input_trigger_dead_zone(core_key, game_id.c_str(), 1, right);
+}
+static void set_game_dead_zone(imgui_emusyne_app &app, const console_ui::settings_row &row, const char *core_key,
+                               const std::string &game_id, int percent) {
+    // A value set off the grid elsewhere (the desktop's slider) lands back on it.
+    percent = std::clamp(percent / dead_zone_step * dead_zone_step, 0, 95);
+    const bool right = row.index != 0;
+    if (row.kind == console_ui::settings_row::stick_dead_zone)
+        app.settings.set_game_input_dead_zone(core_key, game_id.c_str(), 1, right, percent);
+    else app.settings.set_game_input_trigger_dead_zone(core_key, game_id.c_str(), 1, right, percent);
+}
+static bool game_inverted(imgui_emusyne_app &app, const console_ui::settings_row &row, const char *core_key,
+                          const std::string &game_id) {
+    return row.index ? app.settings.get_game_input_invert_right_y(core_key, game_id.c_str(), 1)
+                     : app.settings.get_game_input_invert_y(core_key, game_id.c_str(), 1);
+}
+
+void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row, int step,
+                                std::vector<jsm_core_option> *options, const char *core_key) {
+    switch (row.kind) {
+    case settings_row::model: {
+        if (!family) return;
+        const auto modes = offered_modes(app, *family);
+        const core_mode_description *now = model(app, *family);
+        const auto at = std::find(modes.begin(), modes.end(), now) - modes.begin();
+        const auto n = static_cast<std::ptrdiff_t>(modes.size());
+        const core_mode_description *next = modes[static_cast<size_t>(((at + step) % n + n) % n)];
+        app.settings.set_console_value(("model." + std::string(family->id.value)).c_str(),
+                                       std::string(next->id.value).c_str());
+        scope_mode.clear(); // the launch's model gives way to the one chosen
+        games(app, *family, true);
+        break;
+    }
+    case settings_row::option: {
+        jsm_core_option *opt = find_option(options, row.key);
+        if (!opt || !core_key || !option_available(app, *opt)) return;
+        const bool live = settings_live && app.fsys && app.fsys->sys;
+        if (opt->kind == jsm_core_option::OPTION_BUTTON) {
+            if (!live || step == 0) return;
+            opt->value++; // latch; never persisted (runtime_only)
+            if (opt->consumer == COC_core) app.fsys->sys->option_changed(opt->key, opt->value);
+            return;
+        }
+        if (opt->kind == jsm_core_option::OPTION_BOOL) opt->value = opt->value ? 0 : 1;
+        else if (opt->num_choices > 0) {
+            const int n = opt->num_choices;
+            opt->value = opt->choices[((opt->choice_index() + (step ? step : 1)) % n + n) % n].value;
+        }
+        if (!opt->runtime_only) app.settings.set_core_option(core_key, opt->key, opt->value);
+        if (live && opt->consumer == COC_core && !opt->construct_only) app.fsys->sys->option_changed(opt->key, opt->value);
+        else if (live && opt->construct_only) show_toast("Takes effect the next time the game starts");
+        break;
+    }
+    case settings_row::fast_forward: {
+        const int speed = std::clamp(app.settings.get_ff_speed_global() + (step ? step : 1) * 100, 200, 1600);
+        app.settings.set_ff_speed_global(speed);
+        break;
+    }
+    case settings_row::on_boot: {
+        // Without the full GUI a game always starts (Play or the latest save): Pause is the full GUI's.
+        const int now = static_cast<int>(app.on_boot_action()), count = active ? 2 : 3;
+        app.settings.set_on_boot_action(static_cast<AppSettings::OnBootAction>(((now + (step ? step : 1)) % count + count) % count));
+        break;
+    }
+    case settings_row::stick_dpad: app.settings.set_stick_as_dpad(!app.settings.get_stick_as_dpad()); break;
+    case settings_row::controllers:
+        if (step) return;
+        if (settings_live) { controllers_back = menu_page; menu_page = 3; }
+        else current = screen::controllers;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::pad_player:
+        if (core_key)
+            app.settings.set_pad_player(core_key, row.index,
+                                        (app.settings.get_pad_player(core_key, row.index) + (step ? step : 1) + 5) % 5);
+        break;
+    case settings_row::keyboard_player:
+        if (core_key) app.settings.set_kbd_player(core_key, (app.settings.get_kbd_player(core_key) + (step ? step : 1) + 5) % 5);
+        break;
+    case settings_row::deck_rumble:
+        app.settings.set_setting_int("deck_rumble", app.settings.get_setting_int("deck_rumble", 1) == 1 ? 0 : 1);
+        break;
+    case settings_row::invert_y: {
+        const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
+        if (!core_key || game_id.empty()) return;
+        const bool now = game_inverted(app, row, core_key, game_id);
+        if (row.index) app.settings.set_game_input_invert_right_y(core_key, game_id.c_str(), 1, !now);
+        else app.settings.set_game_input_invert_y(core_key, game_id.c_str(), 1, !now);
+        break;
+    }
+    case settings_row::stick_dead_zone: case settings_row::trigger_dead_zone: {
+        const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
+        if (!core_key || game_id.empty()) return;
+        set_game_dead_zone(app, row, core_key, game_id, game_dead_zone(app, row, core_key, game_id) + (step ? step : 1) * dead_zone_step);
+        break;
+    }
+    case settings_row::bios_folder: case settings_row::bios_find: {
+        if (step) return;
+        const core_mode_description *m = family ? model(app, *family) : nullptr;
+        if (!m) return;
+        if (row.kind == settings_row::bios_folder) choose_bios_folder(app, m->system);
+        else find_bios();
+        break;
+    }
+    case settings_row::bios_file: break;
+    case settings_row::window_mode:
+        windowed = !windowed;
+        app.settings.set_console_value("windowed", windowed ? "1" : "0");
+        if (active) app.fullscreen_mode = !windowed; // the full GUI's window is the desktop's choice
+        break;
+    case settings_row::other_settings:
+        if (step) return;
+        if (settings_live) menu_page = 2;
+        else current = screen::other_settings;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::full_gui:
+        if (active) full_gui_on(app);
+        else set_full_gui(app, false);
+        break;
+    case settings_row::perf_log:
+        app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        break;
+    case settings_row::hotkeys:
+        if (step) return;
+        if (settings_live) menu_page = 4;
+        else current = screen::hotkeys;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::hotkey:
+        // A waits for the input that becomes the hotkey (render_settings), from the next frame: this frame's press
+        // is A's. The hotkeys stand down from now (Binding::capturing).
+        if (step) return;
+        binding_key = row.key;
+        binding_label = row.label;
+        binding_until = ImGui::GetTime() + 5.0;
+        (void)Binding::capture_any();
+        break;
+    case settings_row::xbox_saves:
+        if (step) return;
+        // A running Xbox keeps its disk's files in memory: its saves wait until the game is quit.
+        if (settings_live || app.fsys) {
+            show_toast("Quit the game first, then open Game saves");
+            return;
+        }
+        current = screen::xbox_saves;
+        saves_focus = 0;
+        saves_scroll = 0;
+        saves_importing = false;
+        app.xbox_saves.message.clear();
+        app.xbox_saves.refresh(app);
+        break;
+    case settings_row::quit:
+        if (!step) request_quit();
+        break;
+    case settings_row::heading: case settings_row::note: break;
+    }
+}
+
+static std::string setting_value(imgui_emusyne_app &app, const console_ui::settings_row &row,
+                                 const core_mode_description *model, std::vector<jsm_core_option> *options,
+                                 const char *core_key) {
+    switch (row.kind) {
+    case console_ui::settings_row::model: return model ? std::string(model->label) : "";
+    case console_ui::settings_row::option: {
+        const jsm_core_option *opt = find_option(options, row.key);
+        if (!opt) return "";
+        if (opt->kind == jsm_core_option::OPTION_BUTTON) return "";
+        if (opt->kind == jsm_core_option::OPTION_BOOL) return opt->value ? "On" : "Off";
+        return opt->num_choices ? opt->choices[opt->choice_index()].label : "";
+    }
+    case console_ui::settings_row::fast_forward: {
+        char speed[16];
+        std::snprintf(speed, sizeof(speed), "%gx", app.settings.get_ff_speed_global() / 100.0);
+        return speed;
+    }
+    case console_ui::settings_row::on_boot: {
+        static const char *const actions[] = {"Play", "Load the latest save", "Pause"};
+        return actions[std::clamp(static_cast<int>(app.on_boot_action()), 0, 2)];
+    }
+    case console_ui::settings_row::stick_dpad: return app.settings.get_stick_as_dpad() ? "On" : "Off";
+    case console_ui::settings_row::pad_player: case console_ui::settings_row::keyboard_player: {
+        if (!core_key) return "";
+        const int player = row.kind == console_ui::settings_row::pad_player ? app.settings.get_pad_player(core_key, row.index)
+                                                                           : app.settings.get_kbd_player(core_key);
+        return player ? "Player " + std::to_string(player) : "Off";
+    }
+    case console_ui::settings_row::deck_rumble:
+        return app.settings.get_setting_int("deck_rumble", 1) == 1 ? "Simulated motors" : "Standard";
+    case console_ui::settings_row::invert_y: case console_ui::settings_row::stick_dead_zone:
+    case console_ui::settings_row::trigger_dead_zone: {
+        const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
+        if (!core_key || game_id.empty()) return "";
+        if (row.kind == console_ui::settings_row::invert_y) return game_inverted(app, row, core_key, game_id) ? "On" : "Off";
+        const int percent = game_dead_zone(app, row, core_key, game_id);
+        return percent ? std::to_string(percent) + "%" : "Off";
+    }
+    case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
+    case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
+    case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
+    case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
+    case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
+    default: return "";
+    }
+}
+
+static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_option> *options) {
+    using row_t = console_ui::settings_row;
+    if (row.kind == row_t::option) {
+        const jsm_core_option *opt = find_option(options, row.key);
+        return opt && opt->kind != jsm_core_option::OPTION_BUTTON;
+    }
+    switch (row.kind) {
+    case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
+    case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
+    case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
+        return true;
+    default: return false;
+    }
+}
+
+void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, settings_page page,
+                                 float x0, float y0, float x1, float y1) {
+    std::vector<jsm_core_option> buffer;
+    const char *core_key = nullptr;
+    std::vector<jsm_core_option> *options = settings_options(app, buffer, core_key);
+    const std::vector<settings_row> rows = settings_rows(app, page, options, core_key);
+    const core_mode_description *mode = family ? model(app, *family) : nullptr;
+    const std::vector<std::string> quick = quick_options(app);
+    const auto on_quick_menu = [&](const settings_row &row) {
+        return row.kind == settings_row::option && std::find(quick.begin(), quick.end(), row.key) != quick.end();
+    };
+
+    const auto focusable = [&](int i) {
+        return i >= 0 && i < static_cast<int>(rows.size()) && rows[i].kind != settings_row::heading &&
+               rows[i].kind != settings_row::note;
+    };
+    if (!focusable(settings_focus)) {
+        settings_focus = 0;
+        while (settings_focus < static_cast<int>(rows.size()) && !focusable(settings_focus)) ++settings_focus;
+    }
+    const auto move = [&](int d) {
+        for (int i = settings_focus + d; i >= 0 && i < static_cast<int>(rows.size()); i += d)
+            if (focusable(i)) { settings_focus = i; return; }
+    };
+    if (nav.up) move(-1);
+    if (nav.down) move(1);
+
+    // The Hotkeys page's wait: the next key, mouse button (not the left) or controller button is the hotkey; a
+    // left click or five seconds keep the one it has. A stick or trigger is never a hotkey (a hotkey is pressed,
+    // which they are not).
+    const bool binding = !binding_key.empty();
+    if (binding) {
+        const Binding got = Binding::capture_any();
+        if (!got.is_none() && got.source != BindingSource::GamepadAxis) {
+            app.settings.set_hotkey(binding_key.c_str(), got);
+            show_toast(binding_label + ": " + hotkey_name(got));
+            binding_key.clear();
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::GetTime() >= binding_until) {
+            binding_key.clear();
+        }
+    }
+
+    const float help_h = 78 * s;
+    const float row_h = 52 * s, heading_h = 40 * s;
+    const float list_y1 = y1 - help_h;
+    // Rows' tops, and the scroll that keeps the focused one in view.
+    std::vector<float> tops(rows.size());
+    float y = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        tops[i] = y;
+        y += rows[i].kind == settings_row::heading ? heading_h : row_h;
+    }
+    const float view = list_y1 - y0;
+    float follow = list_scroll;
+    if (focusable(settings_focus)) {
+        const float top = tops[settings_focus], bottom = top + row_h;
+        if (top - heading_h < follow) follow = std::max(0.0f, top - heading_h);
+        if (bottom > follow + view) follow = bottom - view;
+    }
+    const ImVec4 accent = family_color(family ? family->id.value : std::string_view{});
+    const int list_id = 1 + static_cast<int>(page) + (settings_live ? 10 : 0);
+    scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, list_scroll, scaled(accent, 1.0f));
+    scroll_view(list_id, wheel, list_scroll, follow, y - view, row_h);
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const settings_row &row = rows[i];
+        const float top = y0 + tops[i] - list_scroll;
+        if (top > list_y1 || top + row_h < y0) continue;
+        if (row.kind == settings_row::heading) {
+            if (!row.label.empty()) text(dl, 16 * s, {x0 + 24 * s, top + 16 * s}, scaled(accent, 1.0f), row.label.c_str());
+            continue;
+        }
+        if (row.kind == settings_row::note) {
+            text(dl, 20 * s, {x0 + 24 * s, top + 14 * s}, COL_DIM, row.label.c_str());
+            continue;
+        }
+        const bool focused = static_cast<int>(i) == settings_focus;
+        const ImVec2 a{x0 + 12 * s, top + 2 * s}, b{x1 - 12 * s, top + row_h - 4 * s};
+        // The mouse over a row focuses it; a click is A, a right click the value before. Not while a hotkey waits.
+        const bool over = mouse_here && !binding && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y &&
+                          mouse.y >= y0 && mouse.y < list_y1;
+        if (over && (mouse_moved || wheel_view)) settings_focus = static_cast<int>(i);
+        if (over && click) {
+            settings_focus = static_cast<int>(i);
+            change_setting(app, row, cycles(row, options) ? 1 : 0, options, core_key);
+        } else if (over && nav.step_back && cycles(row, options)) {
+            settings_focus = static_cast<int>(i);
+            change_setting(app, row, -1, options, core_key);
+        }
+        dl->AddRectFilled(a, b, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
+        if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
+        const jsm_core_option *opt = row.kind == settings_row::option ? find_option(options, row.key) : nullptr;
+        const bool available = !opt || option_available(app, *opt);
+        const ImU32 label_color = available ? COL_TEXT : COL_DIM;
+        const float text_y = top + (row_h - 2 * s - 22 * s) * 0.5f;
+        const float value_room = (b.x - a.x) * 0.45f;
+        const float label_room = b.x - a.x - value_room - 40 * s;
+        text_fit(dl, 22 * s, {a.x + 22 * s, text_y}, label_color, row.label, label_room);
+        // On the quick menu: a mark after the label.
+        if (on_quick_menu(row)) {
+            const float lw = std::min(text_size(22 * s, row.label.c_str()).x, label_room);
+            dl->AddCircleFilled({a.x + 22 * s + lw + 14 * s, text_y + 11 * s}, 4.5f * s, scaled(accent, 1.0f));
+        }
+        std::string value = setting_value(app, row, mode, options, core_key);
+        unsigned int value_color = focused ? COL_TEXT : COL_DIM;
+        if (row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file || row.kind == settings_row::bios_find)
+            value = bios_row_value(app, row, mode, value_color);
+        if (binding && row.kind == settings_row::hotkey && row.key == binding_key) {
+            const int left = std::max(1, static_cast<int>(std::ceil(binding_until - ImGui::GetTime())));
+            value = "Press a key or button…  " + std::to_string(left);
+            value_color = scaled(accent, 1.0f);
+        }
+        if (!value.empty()) {
+            const std::string shown = focused && cycles(row, options) ? "‹  " + value + "  ›" : value;
+            const float w = std::min(text_size(22 * s, shown.c_str()).x, value_room);
+            text_fit(dl, 22 * s, {b.x - 20 * s - w, text_y}, value_color, shown, value_room);
+        } else if (row.kind == settings_row::other_settings || row.kind == settings_row::controllers ||
+                   row.kind == settings_row::hotkeys || row.kind == settings_row::xbox_saves) {
+            text(dl, 22 * s, {b.x - 36 * s, text_y}, COL_DIM, "›");
+        }
+    }
+    dl->PopClipRect();
+
+    // The focused option's help, under the list.
+    if (focusable(settings_focus)) {
+        const settings_row &row = rows[settings_focus];
+        std::string help;
+        if (const jsm_core_option *opt = row.kind == settings_row::option ? find_option(options, row.key) : nullptr) {
+            if (!option_available(app, *opt)) help = "Not available on this computer.";
+            else if (opt->description) help = std::string(opt->description->help);
+        } else if (row.kind == settings_row::model) {
+            help = "The model a game runs on when its file does not decide: a 32X game always runs on a 32X.";
+        } else if (row.kind == settings_row::perf_log) {
+            help = "How each game runs, with this computer's CPU, GPU and system, written to " + app.perf_log_file() +
+                   ". Send that file with a report.";
+        } else if (row.kind == settings_row::full_gui) {
+            help = "The desktop version's menu bar and windows over this interface, which stays: its menu still opens "
+                   "over a game, and turns them off again.";
+        } else if ((row.kind == settings_row::bios_folder || row.kind == settings_row::bios_file) && mode) {
+            help = "Looked in " + bios_get_dir(mode->system, app.settings) + ".";
+            if (row.kind == settings_row::bios_folder) help += " A chooses another folder.";
+            const std::vector<BIOSCheckResult> &files = bios_files(app, mode->system);
+            if (row.kind == settings_row::bios_file && row.index >= 0 && row.index < static_cast<int>(files.size())) {
+                const BIOSCheckResult &r = files[static_cast<size_t>(row.index)];
+                if (r.own_location) help = "Found at " + r.found + ".";
+                switch (r.status) {
+                case bios_status::ok: help += " The right file."; break;
+                case bios_status::missing: help += r.file->optional ? " Optional." : " The system cannot start without it."; break;
+                case bios_status::bad_hash: help += " Not the file this system needs (another one, or damaged)."; break;
+                case bios_status::unknown_hash: help += " A version this emulator does not know: it may work."; break;
+                case bios_status::unchecked: break;
+                }
+            }
+        } else if (row.kind == settings_row::xbox_saves) {
+            help = app.fsys ? "A running Xbox keeps its hard disk's files in memory: quit the game, then open Game "
+                              "saves here."
+                            : "The saves on the Xbox's hard disk, by game: export one to a .zip, or import a .zip of "
+                              "saves from another Xbox, from xemu or from a save site.";
+        } else if (row.kind == settings_row::bios_find) {
+            help = "Searches a folder and the folders in it for BIOS files (by their contents), and notes where "
+                   "each one is.";
+        } else if (row.kind == settings_row::window_mode) {
+            help = "This interface fullscreen, or in a window.";
+        } else if (row.kind == settings_row::controllers) {
+            help = "Which player each controller drives, the sticks and rumble.";
+        } else if (row.kind == settings_row::pad_player || row.kind == settings_row::keyboard_player) {
+            help = "The player it drives in this system's games.";
+        } else if (row.kind == settings_row::invert_y) {
+            help = "This game's, for the first controller.";
+        } else if (row.kind == settings_row::stick_dead_zone || row.kind == settings_row::trigger_dead_zone) {
+            help = "The game's own dead zone, which the stick or trigger skips (anti-dead zone): this game's, for "
+                   "the first controller.";
+        } else if (row.kind == settings_row::hotkeys) {
+            help = "The keys and buttons that act on a game whatever it is: the menu, fullscreen, save states and more.";
+        } else if (binding) {
+            help = "Press the key, mouse button or controller button for " + binding_label + ". A left click, or "
+                   "waiting, keeps " + hotkey_name(app.settings.get_hotkey(binding_key.c_str())) + ".";
+        } else if (const hotkey_action *h = row.kind == settings_row::hotkey ? find_hotkey_action(row.key) : nullptr) {
+            const Binding d = AppSettings::default_hotkey(h->key);
+            help = std::string(h->help) + (d.is_none() ? " None at first." : " At first " + d.display_name() + ".");
+        }
+        if (!help.empty()) text(dl, 17 * s, {x0 + 24 * s, list_y1 + 14 * s}, COL_DIM, help.c_str(), x1 - x0 - 48 * s);
+    }
+
+    if (focusable(settings_focus)) {
+        const settings_row &row = rows[settings_focus];
+        if (nav.left && cycles(row, options)) change_setting(app, row, -1, options, core_key);
+        if (nav.right && cycles(row, options)) change_setting(app, row, 1, options, core_key);
+        if (nav.accept) change_setting(app, row, cycles(row, options) ? 1 : 0, options, core_key);
+        // Y: the option on the quick menu (the menu over a running game), or off it.
+        if (nav.alt2 && row.kind == settings_row::option) {
+            toggle_quick_option(app, row.key);
+            show_toast(row.label + (on_quick_menu(row) ? ": off the quick menu" : ": on the quick menu"));
+        }
+        // A hotkey: X none, Y its default.
+        if (row.kind == settings_row::hotkey && (nav.alt || nav.alt2)) {
+            if (nav.alt) app.settings.set_hotkey(row.key.c_str(), Binding{});
+            else app.settings.clear_hotkey(row.key.c_str());
+            show_toast(row.label + ": " + hotkey_name(app.settings.get_hotkey(row.key.c_str())));
+        }
+    }
+}
+
+// ── Screens ─────────────────────────────────────────────────────────────────────────────────────
+
+void console_ui::draw_header(ImDrawList *dl, float s, const char *title, const char *subtitle, int tab) {
+    const view_rect screen = screen_rect(!active);
+    const view_rect *vp = &screen;
+    const float x0 = vp->Pos.x, y0 = vp->Pos.y, w = vp->Size.x;
+    const ImVec4 accent = family_color(family && current != screen::home ? family->id.value : std::string_view{});
+    text(dl, 32 * s, {x0 + 40 * s, y0 + 26 * s}, COL_TEXT, title);
+    if (subtitle && subtitle[0]) {
+        const float tw = text_size(32 * s, title).x;
+        text(dl, 18 * s, {x0 + 56 * s + tw, y0 + 38 * s}, COL_DIM, subtitle);
+    }
+    if (tab >= 0) {
+        static const char *const tabs[] = {"Games", "Settings"};
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        const auto over = [&](float xa, float xb) { return mouse_here && mouse.x >= xa && mouse.x < xb && mouse.y >= y0 + 20 * s && mouse.y < y0 + 72 * s; };
+        const char *next = hint_key("R1"), *prev = hint_key("L1");
+        float x = x0 + w - 40 * s;
+        x -= button_mark_width(s, next);
+        draw_button_mark(dl, {x, y0 + 32 * s}, s, next);
+        if (click && over(x, x + button_mark_width(s, next))) press_hint("R1");
+        for (int t = 1; t >= 0; --t) {
+            const float tw = text_size(22 * s, tabs[t]).x;
+            x -= tw + 26 * s;
+            const bool hovered = t != tab && over(x - 8 * s, x + tw + 8 * s);
+            text(dl, 22 * s, {x, y0 + 32 * s}, t == tab || hovered ? COL_TEXT : COL_DIM, tabs[t]);
+            if (t == tab) dl->AddRectFilled({x, y0 + 62 * s}, {x + tw, y0 + 66 * s}, scaled(accent, 1.0f), 2 * s);
+            if (hovered && click) press_hint(t > tab ? "R1" : "L1"); // the other tab
+        }
+        x -= button_mark_width(s, prev) + 22 * s;
+        draw_button_mark(dl, {x, y0 + 32 * s}, s, prev);
+        if (click && over(x, x + button_mark_width(s, prev))) press_hint("L1");
+    }
+    dl->AddRectFilled({x0, y0 + 88 * s}, {x0 + w, y0 + 89 * s}, rgba(255, 255, 255, 18));
+}
+
+void console_ui::draw_footer(ImDrawList *dl, float s, const std::vector<std::pair<const char *, const char *>> &hints) {
+    const view_rect screen = screen_rect(!active);
+    const view_rect *vp = &screen;
+    const float y = vp->Pos.y + vp->Size.y - 46 * s;
+    dl->AddRectFilled({vp->Pos.x, y - 12 * s}, {vp->Pos.x + vp->Size.x, y - 11 * s}, rgba(255, 255, 255, 18));
+    // Each hint is a button for the mouse too, and names its key when the keyboard was used last.
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    float x = vp->Pos.x + vp->Size.x - 40 * s;
+    for (auto it = std::rbegin(hints); it != std::rend(hints); ++it) {
+        const char *key = hint_key(it->first, current == screen::games);
+        const float tw = text_size(18 * s, it->second).x;
+        const float right = x;
+        x -= tw + 8 * s + button_mark_width(s, key);
+        const ImVec2 a{x - 10 * s, y - 7 * s}, b{right + 10 * s, y + 31 * s};
+        const bool over = mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y;
+        if (over) dl->AddRectFilled(a, b, COL_PANEL_FOCUS, 8 * s);
+        if (over && click) press_hint(it->first);
+        draw_button_mark(dl, {x, y}, s, key);
+        text(dl, 18 * s, {right - tw, y + 2 * s}, over ? COL_TEXT : COL_DIM, it->second);
+        x -= 28 * s;
+    }
+    if (ImGui::GetTime() < toast_until)
+        text(dl, 18 * s, {vp->Pos.x + 40 * s, y + 2 * s}, COL_TEXT, toast.c_str());
+}
+
+void console_ui::render_home(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav) {
+    const auto families = offered_families(app);
+    const view_rect screen = screen_rect(!active);
+    const view_rect *vp = &screen;
+    // The product's name, or for the multi-system default product, the window's own "Emusyne Emulators".
+    draw_header(dl, s, std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu") ? EMUSYNE_PRODUCT_NAME : "Emusyne Emulators",
+                "Choose a system", -1);
+    if (families.empty()) {
+        if (active) draw_footer(dl, s, {{"B", "Quit"}, {"A", "Open"}});
+        else draw_footer(dl, s, {{"A", "Open"}});
+        text(dl, 24 * s, {vp->Pos.x + 40 * s, vp->Pos.y + 140 * s}, COL_DIM, "This build offers no systems.");
+        return;
+    }
+    const sort_mode mode = sort_of(app, true);
+    const std::vector<home_item> items = home_items(app, families);
+    const int n = static_cast<int>(items.size());
+    const bool by_maker = items.front().by_maker;
+    if (!by_maker) maker_open = false;
+    // The focus stays on its tile, and on its system under a maker's, when the order changes.
+    for (int i = 0; i < n; ++i)
+        if (items[i].id == home_focus_id) home_focus = i;
+    home_focus = std::clamp(home_focus, 0, n - 1);
+    for (int r = 0; r < static_cast<int>(items[home_focus].systems.size()); ++r)
+        if (items[home_focus].systems[r]->id.value == maker_focus_id) maker_focus = r;
+    const auto clamp_system = [&] {
+        maker_focus = std::clamp(maker_focus, 0, static_cast<int>(items[home_focus].systems.size()) - 1);
+    };
+    clamp_system();
+    const auto focus_tile = [&](int i) {
+        if (i == home_focus) return;
+        home_focus = i;
+        maker_focus = 0;
+        maker_focus_id.clear();
+    };
+    // The tiles run left to right: up and down step through them too, or with a maker's systems
+    // listed under it, through those (left and right go on to the next maker's).
+    if (nav.left || nav.right || (!maker_open && (nav.up || nav.down))) home_mouse_focus = false;
+    if (nav.left || (!maker_open && nav.up)) focus_tile(std::max(0, home_focus - 1));
+    if (nav.right || (!maker_open && nav.down)) focus_tile(std::min(n - 1, home_focus + 1));
+    if (maker_open && nav.up) maker_focus = std::max(0, maker_focus - 1);
+    if (maker_open && nav.down) maker_focus = std::min(static_cast<int>(items[home_focus].systems.size()) - 1, maker_focus + 1);
+
+    const float tile_w = 236 * s, tile_h = 300 * s, gap = 28 * s;
+    const float top = vp->Pos.y + 150 * s;
+    // A tile the buttons focus comes to the middle; one the mouse focuses stays under it, the row moving only
+    // as far as shows all of it.
+    const float left = home_focus * (tile_w + gap);
+    float target = left - (vp->Size.x - tile_w) * 0.5f + 40 * s;
+    if (home_mouse_focus) target = std::min(std::max(home_scroll, left + tile_w + 80 * s - vp->Size.x), left);
+    target = std::max(0.0f, target);
+    // The wheel, up or left, moves the row back a tile a notch.
+    const float row_w = 80 * s + static_cast<float>(n) * (tile_w + gap) - gap;
+    scroll_view(100, maker_open ? 0.0f : wheel + wheel_h, home_scroll, target, row_w - vp->Size.x, tile_w + gap, 12.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const auto inside = [&](ImVec2 a, ImVec2 b) { return mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y; };
+    const auto is_favorite = [&](const core_family_description &f) {
+        const auto &favorites = app.settings.get_favorite_systems();
+        return std::find(favorites.begin(), favorites.end(), f.id.value) != favorites.end();
+    };
+    bool open = nav.accept, tile_clicked = false, favorite = nav.favorite;
+    for (int i = 0; i < n; ++i) {
+        const home_item &item = items[i];
+        const bool focused = i == home_focus;
+        const float grow = focused ? 10 * s : 0;
+        const float x = vp->Pos.x + 40 * s + i * (tile_w + gap) - home_scroll;
+        if (x > vp->Pos.x + vp->Size.x || x + tile_w < vp->Pos.x) continue;
+        const ImVec2 a{x - grow, top - grow}, b{x + tile_w + grow, top + tile_h + grow};
+        const bool over = inside(a, b);
+        if (over && (mouse_moved || click || (wheel_view && !maker_open))) {
+            focus_tile(i);
+            home_mouse_focus = true;
+        }
+        // A system's star, top right: the mouse marks it a favorite there (a maker's when it has one system).
+        const bool one_system = item.systems.size() == 1;
+        const ImVec2 star{b.x - 30 * s, a.y + 30 * s};
+        const bool over_star = one_system && inside({star.x - 22 * s, star.y - 22 * s}, {star.x + 22 * s, star.y + 22 * s});
+        if (over && click) (over_star ? favorite : tile_clicked) = true;
+        const ImVec4 c = item.by_maker ? maker_color(item.id, *item.systems.front()) : family_color(item.id);
+        dl->AddRectFilledMultiColor(a, b, scaled(c, 0.62f), scaled(c, 0.62f), scaled(c, 0.22f), scaled(c, 0.22f));
+        if (focused) dl->AddRect({a.x - 3 * s, a.y - 3 * s}, {b.x + 3 * s, b.y + 3 * s}, COL_TEXT, 14 * s, 0, 3 * s);
+        if (item.favorite) draw_star(dl, star, 15 * s, COL_STAR, true, 2 * s);
+        else if (one_system && (focused || over)) draw_star(dl, star, 15 * s, rgba(255, 255, 255, over_star ? 220 : 110), false, 2 * s);
+        const float wrap = tile_w - 32 * s;
+        const ImVec2 size = text_size(26 * s, item.label.c_str(), wrap);
+        const float label_y = b.y - 24 * s - size.y;
+        text(dl, 26 * s, {a.x + 20 * s, label_y}, COL_TEXT, item.label.c_str(), wrap);
+        // A maker's tile names its one system, or how many it has.
+        if (item.by_maker) {
+            const std::string what = one_system ? std::string(item.systems.front()->label)
+                                                : std::to_string(item.systems.size()) + " systems";
+            text_fit(dl, 18 * s, {a.x + 20 * s, label_y - 26 * s}, rgba(232, 234, 240, 190), what, wrap);
+        }
+    }
+    const home_item &item = items[home_focus];
+    clamp_system();
+    // A maker with more than one system lists them under its tile (A, or a click on it); a tile of one system
+    // opens its games.
+    const bool lists = by_maker && item.systems.size() > 1;
+    if (tile_clicked && lists) {
+        maker_open = !maker_open;
+        maker_focus = 0;
+        maker_focus_id.clear();
+    } else if (tile_clicked) {
+        open = true;
+    } else if (open && lists && !maker_open) {
+        maker_open = true;
+        maker_focus = 0;
+        maker_focus_id.clear();
+        open = false;
+    }
+    const core_family_description *chosen = maker_open || item.systems.size() == 1 ? item.systems[maker_focus] : nullptr;
+
+    const float under = top + tile_h + 48 * s;
+    if (maker_open) {
+        // The maker's systems, dropped down from its tile.
+        const int count = static_cast<int>(item.systems.size());
+        const float w = std::min(440 * s, vp->Size.x - 48 * s);
+        const float tile_x = vp->Pos.x + 40 * s + home_focus * (tile_w + gap) - home_scroll - 10 * s;
+        const float x = std::clamp(tile_x, vp->Pos.x + 24 * s, vp->Pos.x + vp->Size.x - 24 * s - w);
+        const float y = top + tile_h + 24 * s, y_end = vp->Pos.y + vp->Size.y - 66 * s;
+        const float row_h = std::min(56 * s, (y_end - y - 16 * s) / static_cast<float>(count));
+        const ImVec4 accent = maker_color(item.id, *item.systems.front());
+        const ImVec2 pa{x, y}, pb{x + w, y + 16 * s + row_h * static_cast<float>(count)};
+        dl->AddRectFilled(pa, pb, COL_PANEL, 12 * s);
+        dl->AddRect(pa, pb, scaled(accent, 0.9f), 12 * s, 0, 2 * s);
+        for (int r = 0; r < count; ++r) {
+            const core_family_description &f = *item.systems[r];
+            const ImVec2 ra{x + 8 * s, y + 8 * s + r * row_h}, rb{x + w - 8 * s, y + 8 * s + (r + 1) * row_h - 4 * s};
+            const bool over = inside(ra, rb);
+            const ImVec2 star{rb.x - 26 * s, (ra.y + rb.y) * 0.5f};
+            const bool over_star = over && mouse.x >= star.x - 22 * s;
+            if (over && (mouse_moved || click)) maker_focus = r;
+            if (over && click) (over_star ? favorite : open) = true;
+            const bool focused = r == maker_focus;
+            if (focused) {
+                dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+                dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, scaled(family_color(f.id.value), 1.0f), 8 * s,
+                                  ImDrawFlags_RoundCornersLeft);
+            }
+            const float font = std::min(22 * s, row_h * 0.5f);
+            float label_w = rb.x - ra.x - 84 * s;
+            if (focused) {
+                // The focused system's games.
+                const size_t games_count = games(app, f).size();
+                const std::string many = games_count ? std::to_string(games_count) + (games_count == 1 ? " game" : " games")
+                                                     : std::string("No games yet");
+                const float mw = text_size(17 * s, many.c_str()).x;
+                text(dl, 17 * s, {star.x - 30 * s - mw, (ra.y + rb.y - 17 * s) * 0.5f}, COL_DIM, many.c_str());
+                label_w -= mw + 16 * s;
+            }
+            text_fit(dl, font, {ra.x + 22 * s, (ra.y + rb.y - font) * 0.5f}, focused || over ? COL_TEXT : COL_DIM,
+                     std::string(f.label), label_w);
+            if (is_favorite(f)) draw_star(dl, star, 12 * s, COL_STAR, true, 2 * s);
+            else if (focused || over) draw_star(dl, star, 12 * s, rgba(255, 255, 255, over_star ? 220 : 110), false, 2 * s);
+        }
+        chosen = item.systems[maker_focus];
+    } else if (chosen) {
+        // The focused system's models and its games, under the row.
+        std::string models;
+        for (const core_mode_description *mode_offered : offered_modes(app, *chosen))
+            models += (models.empty() ? "" : "   ·   ") + std::string(mode_offered->label);
+        text(dl, 20 * s, {vp->Pos.x + 40 * s, under}, COL_DIM, models.c_str(), vp->Size.x - 80 * s);
+        const size_t count = games(app, *chosen).size();
+        char line[64];
+        std::snprintf(line, sizeof(line), "%zu %s", count, count == 1 ? "game" : "games");
+        text(dl, 20 * s, {vp->Pos.x + 40 * s, under + 34 * s}, COL_TEXT, count ? line : "No games yet");
+    } else {
+        // A maker's systems, under the row.
+        std::string systems;
+        for (const core_family_description *f : item.systems)
+            systems += (systems.empty() ? "" : "   ·   ") + std::string(f->label);
+        text(dl, 20 * s, {vp->Pos.x + 40 * s, under}, COL_DIM, systems.c_str(), vp->Size.x - 80 * s);
+        text(dl, 20 * s, {vp->Pos.x + 40 * s, under + 34 * s}, COL_TEXT,
+             (std::to_string(item.systems.size()) + " systems").c_str());
+    }
+
+    std::vector<std::pair<const char *, const char *>> hints{{"R3", sort_hint(mode)}};
+    if (chosen) hints.push_back({"Menu", is_favorite(*chosen) ? "Unfavorite" : "Favorite"});
+    if (maker_open) hints.push_back({"B", "Close"});
+    else if (active) hints.push_back({"B", "Quit"});
+    hints.push_back({"A", "Open"});
+    draw_footer(dl, s, hints);
+
+    home_focus_id = items[home_focus].id;
+    if (maker_open) maker_focus_id = std::string(item.systems[maker_focus]->id.value);
+    if (nav.sort) step_sort(app, true);
+    if (favorite && chosen) toggle_favorite_system(app, *chosen);
+    if (open && chosen) {
+        family = chosen;
+        current = screen::games;
+        games_focus = 0;
+        focus_game = -1;
+        list_scroll = 0;
+    }
+}
+
+void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav_in) {
+    const core_family_description &f = *family;
+    const view_rect screen = screen_rect(!active);
+    const view_rect *vp = &screen;
+    const std::string title(f.label);
+    nav_input nav = nav_in;
+    draw_header(dl, s, title.c_str(), nullptr, 0);
+
+    // The search: typed (its text, Backspace), started by View, '/' or Ctrl+F, a click on its box, or a letter or
+    // digit typed on the list; B or Esc clears it, Enter plays the game it found.
+    bool search_changed = false;
+    if (search_typing) {
+        ImGuiIO &io = ImGui::GetIO();
+        if (search_skip_text) search_skip_text = false;
+        else
+            for (ImWchar c : io.InputQueueCharacters)
+                if (c >= 32 && c != 127) {
+                    char utf8[5]{};
+                    ImTextCharToUtf8(utf8, c);
+                    search += utf8;
+                    search_changed = true;
+                }
+        io.InputQueueCharacters.resize(0);
+        if (ImGui::IsKeyPressed(ImGuiKey_Backspace, true) && !search.empty()) {
+            size_t cut = search.size() - 1;
+            while (cut > 0 && (static_cast<unsigned char>(search[cut]) & 0xC0) == 0x80) --cut; // a whole character
+            search.erase(cut);
+            search_changed = true;
+        }
+    } else if (nav.search) {
+        start_search(false);
+    } else if (keys_ours && !ImGui::IsKeyDown(ImGuiMod_Ctrl) && !ImGui::IsKeyDown(ImGuiMod_Super)) {
+        bool letter = false;
+        for (int k = ImGuiKey_A; k <= ImGuiKey_Z && !letter; ++k) letter = ImGui::IsKeyPressed(static_cast<ImGuiKey>(k), false);
+        for (int k = ImGuiKey_0; k <= ImGuiKey_9 && !letter; ++k) letter = ImGui::IsKeyPressed(static_cast<ImGuiKey>(k), false);
+        if (letter) {
+            start_search(true);
+            search_changed = true;
+        }
+    }
+    if (nav.back && (search_typing || !search.empty())) {
+        search.clear();
+        stop_search();
+        search_changed = true;
+        nav.back = false;
+    }
+
+    std::vector<game_entry> &list = games(app, f, nav.alt);
+    if (nav.alt) {
+        focus_game = -1;
+        show_toast(list.empty() ? "No games found" : "Games folder scanned");
+    }
+    if (nav.alt2) { choose_folder(app, f); return; }
+    bool order_changed = false;
+    const games_order &order = order_games(app, f, list, order_changed);
+    // The games the search finds, then a file from anywhere; with none listed, first the folder they would come from.
+    const std::string folder = games_folder(app, f);
+    constexpr int open_file_row = -1, folder_row = -2;
+    std::vector<int> rows; // a game's index in the list, or one of those
+    if (list.empty()) rows.push_back(folder_row);
+    for (const int i : order.order)
+        if (search.empty() || matches_search(list[i].label, search)) rows.push_back(i);
+    const bool none_found = !search.empty() && rows.empty();
+    rows.push_back(open_file_row);
+    const int n = static_cast<int>(rows.size());
+    if (search_changed) {
+        // The focused game stays focused while the search still finds it (cleared, it is where the search
+        // found it), at the list's top.
+        games_focus = 0;
+        for (int r = 0; r < n; ++r)
+            if (rows[r] >= 0 && rows[r] == focus_game) games_focus = r;
+        list_top_row = games_focus;
+    } else if (order_changed && focus_game >= 0) {
+        // In a new order (another sort, a favorite, a game played) the focused game stays focused.
+        for (int r = 0; r < n; ++r)
+            if (rows[r] == focus_game) games_focus = r;
+        list_top_row = -1;
+    }
+
+    // The letter strip: the letters the listed games begin with (a saved machine files under none), and each
+    // one's first row; out of alphabetical order, the favorites' place and the played games' ahead of them.
+    std::vector<int> letters, letter_row;
+    for (int r = 0; r < n; ++r) {
+        if (rows[r] < 0 || order.strip_key[rows[r]] == strip_nowhere) continue;
+        const int letter = order.strip_key[rows[r]];
+        if (letters.empty() || letters.back() != letter) {
+            letters.push_back(letter);
+            letter_row.push_back(r);
+        }
+    }
+    const bool strip = letters.size() > 1;
+    const auto letter_at = [&](int row) {
+        // The strip's place for a row: its game's letter, the first letter above the games.
+        int at = 0;
+        for (int l = 0; l < static_cast<int>(letters.size()); ++l)
+            if (letter_row[l] <= row) at = l;
+        return at;
+    };
+    if (!strip) in_strip = false;
+    games_focus = std::clamp(games_focus, 0, n - 1);
+    if (strip && (nav.letter_prev || nav.letter_next)) {
+        // The next letter's first game; back, the start of this letter's, or from there the letter before's.
+        const int here = letter_at(games_focus);
+        int at = here + 1;
+        if (nav.letter_prev) at = games_focus > letter_row[here] ? here : here - 1;
+        at = std::clamp(at, 0, static_cast<int>(letters.size()) - 1);
+        games_focus = list_top_row = letter_row[at];
+        strip_focus = at;
+    }
+    if (in_strip) {
+        strip_focus = std::clamp(strip_focus, 0, static_cast<int>(letters.size()) - 1);
+        if (nav.up) strip_focus = std::max(0, strip_focus - 1);
+        if (nav.down) strip_focus = std::min(static_cast<int>(letters.size()) - 1, strip_focus + 1);
+        if (nav.up || nav.down) list_top_row = letter_row[strip_focus];
+        games_focus = letter_row[strip_focus];
+        if (nav.right || nav.accept || nav.back) in_strip = false;
+        nav.accept = nav.back = false;
+    } else {
+        if (nav.up || nav.down) list_top_row = -1;
+        if (nav.up) games_focus = std::max(0, games_focus - 1);
+        if (nav.down) games_focus = std::min(n - 1, games_focus + 1);
+        if (nav.left && strip && !search_typing) {
+            in_strip = true;
+            strip_focus = letter_at(games_focus);
+        }
+    }
+    games_focus = std::clamp(games_focus, 0, n - 1);
+
+    // The list's own keys (not the search's or the strip's): its order, and the focused game a favorite or not.
+    const bool list_keys = !search_typing && !in_strip;
+    const int focused_game = rows[games_focus];
+    if (search_typing) draw_footer(dl, s, {{"B", "Clear search"}, {"A", "Play"}});
+    else if (in_strip) draw_footer(dl, s, {{"B", "Back"}, {"A", "To the games"}});
+    else {
+        std::vector<std::pair<const char *, const char *>> hints{{"R3", sort_hint(sort_of(app, false))}};
+        if (focused_game >= 0) hints.push_back({"Menu", order.favorite[focused_game] ? "Unfavorite" : "Favorite"});
+        hints.insert(hints.end(), {{"Y", "Games folder"}, {"X", "Rescan"}, {"View", "Search"}});
+        if (!scope) hints.push_back({"B", "Systems"});
+        else if (active) hints.push_back({"B", "Quit"});
+        hints.push_back({"A", "Play"});
+        draw_footer(dl, s, hints);
+    }
+
+    const ImVec4 accent = family_color(f.id.value);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const auto inside = [&](ImVec2 a, ImVec2 b) { return mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y; };
+
+    // The search's box, in the header between the title and the tabs.
+    {
+        const float bx0 = vp->Pos.x + 72 * s + text_size(32 * s, title.c_str()).x;
+        const float bx1 = std::min(bx0 + 440 * s, vp->Pos.x + vp->Size.x - 380 * s);
+        if (bx1 - bx0 >= 120 * s) {
+            const ImVec2 a{bx0, vp->Pos.y + 24 * s}, b{bx1, vp->Pos.y + 64 * s};
+            const bool over = inside(a, b);
+            dl->AddRectFilled(a, b, search_typing || over ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
+            if (search_typing) dl->AddRect(a, b, scaled(accent, 1.0f), 8 * s, 0, 2 * s);
+            const float ty = a.y + (b.y - a.y - 20 * s) * 0.5f;
+            if (search.empty() && !search_typing) {
+                const char *key = hint_key("View");
+                const float kw = button_mark_width(s, key);
+                draw_button_mark(dl, {a.x + 10 * s, a.y + 8 * s}, s, key);
+                text(dl, 20 * s, {a.x + 20 * s + kw, ty}, COL_DIM, "Search");
+            } else {
+                std::string shown = search;
+                if (search_typing && std::fmod(ImGui::GetTime(), 1.0) < 0.6) shown += "|";
+                // The end of a long search, where the typing is.
+                while (shown.size() > 1 && text_size(20 * s, shown.c_str()).x > b.x - a.x - 28 * s) {
+                    size_t cut = 1;
+                    while (cut < shown.size() && (static_cast<unsigned char>(shown[cut]) & 0xC0) == 0x80) ++cut;
+                    shown.erase(0, cut);
+                }
+                text(dl, 20 * s, {a.x + 14 * s, ty}, COL_TEXT, shown.c_str());
+            }
+            if (over && click && !search_typing) start_search(false);
+        }
+    }
+
+    const float row_h = 72 * s, y0 = vp->Pos.y + 104 * s, y1 = vp->Pos.y + vp->Size.y - 64 * s;
+    const float strip_w = strip ? 40 * s : 0.0f;
+    const float x0 = vp->Pos.x + 28 * s + strip_w, x1 = vp->Pos.x + vp->Size.x - 28 * s;
+
+    // The strip: each letter a step, the focused game's lit; the mouse jumps to one.
+    if (strip) {
+        const float cell = std::min(34 * s, (y1 - y0) / static_cast<float>(letters.size()));
+        const int lit = in_strip ? strip_focus : letter_at(games_focus);
+        for (int l = 0; l < static_cast<int>(letters.size()); ++l) {
+            const ImVec2 a{vp->Pos.x + 22 * s, y0 + l * cell}, b{vp->Pos.x + 22 * s + strip_w - 4 * s, y0 + (l + 1) * cell};
+            const bool over = inside(a, b);
+            if (in_strip && l == strip_focus) dl->AddRectFilled(a, b, COL_PANEL_FOCUS, 6 * s);
+            else if (over) dl->AddRectFilled(a, b, COL_PANEL, 6 * s);
+            const float size = std::min(18 * s, cell * 0.8f);
+            const ImU32 color = l == lit ? scaled(accent, 1.0f) : over ? COL_TEXT : COL_DIM;
+            const ImVec2 middle{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+            if (letters[l] == strip_favorites) {
+                draw_star(dl, middle, size * 0.55f, color, true, 1.5f * s);
+            } else if (letters[l] == strip_played) {
+                draw_clock(dl, middle, size * 0.42f, color, 1.5f * s);
+            } else {
+                const std::string label = strip_label(letters[l]);
+                const ImVec2 ts = text_size(size, label.c_str());
+                text(dl, size, {a.x + (b.x - a.x - ts.x) * 0.5f, a.y + (b.y - a.y - ts.y) * 0.5f}, color, label.c_str());
+            }
+            if (over && click) {
+                games_focus = list_top_row = letter_row[l];
+                strip_focus = l;
+                in_strip = false;
+                wheel_view = false;
+            }
+        }
+    }
+
+    // The list follows the focus as far as shows it; a letter's first game (and the search's) comes to the top.
+    const float view = y1 - y0;
+    if (search_changed) wheel_view = false;
+    if (wheel != 0.0f) list_top_row = -1;
+    float target = list_scroll;
+    if (list_top_row >= 0) {
+        target = std::clamp(list_top_row * row_h, 0.0f, std::max(0.0f, n * row_h - view));
+        if (search_changed || std::fabs(target - list_scroll) < 0.5f) {
+            list_scroll = target;
+            list_top_row = -1;
+        }
+    } else {
+        if (games_focus * row_h < target) target = games_focus * row_h;
+        if ((games_focus + 1) * row_h > target + view) target = (games_focus + 1) * row_h - view;
+    }
+    scroll_bar(dl, s, 0, x1 + 11 * s, y0, y1, n * row_h, list_scroll, scaled(accent, 1.0f));
+    scroll_view(0, wheel, list_scroll, target, n * row_h - view, row_h);
+
+    bool play = nav.accept;
+    bool favorite = list_keys && nav.favorite && focused_game >= 0;
+    if (search_typing && nav.accept) stop_search(); // Enter: the game found, the search kept
+    dl->PushClipRect({x0, y0}, {x1, y1}, true);
+    for (int i = 0; i < n; ++i) {
+        const float top = y0 + i * row_h - list_scroll;
+        if (top > y1 || top + row_h < y0) continue;
+        const ImVec2 a{x0, top + 3 * s}, b{x1, top + row_h - 3 * s};
+        // The mouse over a row focuses it; a click plays it, or on its star makes it a favorite or not.
+        const bool over = inside(a, b) && mouse.y >= y0 && mouse.y < y1;
+        const ImVec2 star{b.x - 34 * s, (a.y + b.y) * 0.5f};
+        const bool over_star = over && rows[i] >= 0 && mouse.x >= star.x - 26 * s;
+        if (over && (mouse_moved || wheel_view) && !in_strip && list_top_row < 0) games_focus = i;
+        if (over && click) {
+            games_focus = i;
+            in_strip = false;
+            (over_star ? favorite : play) = true;
+        }
+        const bool focused = i == games_focus && !in_strip;
+        dl->AddRectFilled(a, b, focused ? COL_PANEL_FOCUS : COL_PANEL, 8 * s);
+        if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
+        std::string label, detail;
+        bool machine = false;
+        if (rows[i] >= 0) {
+            const game_entry &g = list[rows[i]];
+            label = g.label;
+            detail = g.detail;
+            machine = g.machine;
+        } else if (rows[i] == folder_row) {
+            label = folder.empty() ? "Choose your games folder…" : "Choose another games folder…";
+            detail = folder.empty() ? "The folder your " + title + " games are in: they are listed here"
+                                    : "Nothing in " + folder + " runs on this system";
+        } else {
+            label = "Open a file…";
+            detail = none_found ? "No game's name has \"" + search + "\": a disc image or a saved machine from anywhere"
+                                : "A disc image or a saved machine, wherever it is on this computer";
+        }
+        const float text_w = b.x - a.x - (rows[i] >= 0 ? 96 * s : 48 * s); // a game's row: its star on the right
+        text_fit(dl, 24 * s, {a.x + 24 * s, a.y + 9 * s}, rows[i] >= 0 ? COL_TEXT : scaled(accent, 1.0f), label, text_w);
+        text_fit(dl, 16 * s, {a.x + 24 * s, a.y + 40 * s}, machine ? scaled(accent, 1.0f) : COL_DIM, detail, text_w);
+        if (rows[i] >= 0 && order.favorite[rows[i]]) draw_star(dl, star, 13 * s, COL_STAR, true, 2 * s);
+        else if (rows[i] >= 0 && (focused || over))
+            draw_star(dl, star, 13 * s, rgba(255, 255, 255, over_star ? 220 : 110), false, 2 * s);
+    }
+    dl->PopClipRect();
+    focus_game = rows[games_focus];
+    if (list_keys && nav.sort) step_sort(app, false);
+    if (favorite && rows[games_focus] >= 0) {
+        const game_entry &g = list[rows[games_focus]];
+        const bool now = !order.favorite[rows[games_focus]];
+        app.settings.set_favorite_game(g.path.c_str(), now);
+        show_toast(g.label + (now ? ": a favorite" : ": not a favorite"));
+        play = false;
+    }
+    if (play && !in_strip) {
+        const int row = rows[games_focus];
+        if (search_typing) stop_search();
+        if (row >= 0) launch(app, list[row]);
+        else if (row == folder_row) choose_folder(app, f);
+        else open_file(app, f);
+    }
+}
+
+void console_ui::render(imgui_emusyne_app &app) {
+    poll_bios_scan(app);
+    // Under the full GUI its windows are over these screens: the keys are the screens' while they have the focus
+    // (or no window has it), and the mouse while it is over them.
+    keys_ours = active || home_focused || !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow);
+    // On the games list the letters type a search.
+    nav_input nav = read_nav(keys_ours, current == screen::games);
+    if (app.show_bios_warning || app.show_load_error) nav = {}; // the panel over this answers the buttons
+    const bool asking_quit = quit_asked;  // asked on an earlier frame: the press that asked is not its answer
+    const bool asking_computer = computer_asked, asking_full_gui = full_gui_asked;
+    const nav_input quit_nav = nav;
+    if (asking_quit || asking_computer || asking_full_gui) nav = {};
+    const view_rect screen = screen_rect(!active);
+    const view_rect *vp = &screen;
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize(vp->Size);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, COL_BACKGROUND);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_NoScrollWithMouse;
+    ImGui::Begin("##console", nullptr, flags);
+    if (!active) ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow()); // under the full GUI's windows
+    home_focused = !active && ImGui::IsWindowFocused();
+    mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
+                 !app.xbox_disk_choice.open && !quit_asked && !computer_asked && !full_gui_asked &&
+                 !(current == screen::xbox_saves && app.xbox_saves.confirm_wanted);
+    read_wheel();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    settings_live = false;
+    // A build of one system (EMUSYNE_CORES=xbox) is that system's emulator: its games, no home screen.
+    if (!scope && !scope_checked) {
+        scope_checked = true;
+        if (const auto families = offered_families(app); families.size() == 1) {
+            scope = family = families.front();
+            current = screen::games;
+        }
+    }
+    if (!family && current != screen::home) current = screen::home;
+    if (current != screen::games) list_top_row = -1;
+
+    switch (current) {
+    case screen::home:
+        if (nav.back && maker_open) maker_open = false; // B closes a maker's systems first
+        else if (nav.back && active) quit_asked = true; // the first screen: B leaves the app, once asked
+        render_home(app, dl, s, nav);
+        break;
+    case screen::games: {
+        if (nav.tab_next || nav.tab_prev) {
+            current = screen::settings;
+            settings_focus = 0;
+            list_scroll = 0;
+            bios_results_system = -1; // files may have gone into the BIOS folder since
+            break;
+        }
+        // B clears a search, or leaves the letter strip, before it leaves the list.
+        const bool list_takes_back = search_typing || !search.empty() || in_strip;
+        if (nav.back && !scope && !list_takes_back) { current = screen::home; break; }
+        if (nav.back && active && !list_takes_back) quit_asked = true; // a one-system app's first screen
+        render_games(app, dl, s, nav);
+        break;
+    }
+    case screen::settings:
+        if (nav.tab_next || nav.tab_prev) { current = screen::games; list_scroll = 0; break; }
+        if (nav.back) { current = scope ? screen::games : screen::home; list_scroll = 0; break; }
+        draw_header(dl, s, std::string(family->label).c_str(), nullptr, 1);
+        draw_footer(dl, s, {{"B", "Back"}, {"Y", "Quick menu"}, {"A", "Change"}});
+        render_settings(app, dl, s, nav, settings_page::system, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    case screen::other_settings:
+        if (nav.back) { current = screen::settings; settings_focus = 0; list_scroll = 0; break; }
+        draw_header(dl, s, "Other settings", std::string(family->label).c_str(), -1);
+        draw_footer(dl, s, {{"B", "Back"}, {"Y", "Quick menu"}, {"A", "Change"}});
+        render_settings(app, dl, s, nav, settings_page::other, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    case screen::controllers:
+        if (nav.back) { current = screen::settings; settings_focus = 0; list_scroll = 0; break; }
+        draw_header(dl, s, "Controllers", std::string(family->label).c_str(), -1);
+        draw_footer(dl, s, {{"B", "Back"}, {"A", "Change"}});
+        render_settings(app, dl, s, nav, settings_page::controllers, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    case screen::xbox_saves: {
+        if (app.xbox_saves.confirm_wanted) {
+            render_xbox_saves_answer(app, nav);
+            nav = {};
+        } else {
+            saves_answer_shown = false;
+        }
+        if (nav.back) {
+            if (saves_importing) saves_importing = false;
+            else current = screen::settings;
+            saves_focus = 0;
+            saves_scroll = 0;
+            break;
+        }
+        const std::string disk_name = app.xbox_saves.disk.empty()
+            ? std::string() : std::filesystem::path(app.xbox_saves.disk).filename().string();
+        draw_header(dl, s, saves_importing ? "Import saves" : "Game saves", disk_name.c_str(), -1);
+        render_xbox_saves(app, dl, s, nav, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s, vp->Pos.x + vp->Size.x - 16 * s,
+                          vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    }
+    case screen::hotkeys:
+        if (nav.back) { current = screen::other_settings; settings_focus = 0; list_scroll = 0; break; }
+        draw_header(dl, s, "Hotkeys", std::string(family->label).c_str(), -1);
+        if (binding_key.empty()) draw_footer(dl, s, {{"B", "Back"}, {"X", "None"}, {"Y", "Default"}, {"A", "Change"}});
+        else draw_footer(dl, s, {});
+        render_settings(app, dl, s, nav, settings_page::hotkeys, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    }
+    if (current != screen::games && search_typing) stop_search();
+    if (asking_quit) render_quit_question(quit_nav);
+    else if (asking_computer) render_computer_question(app, quit_nav);
+    else if (asking_full_gui) render_full_gui_notice(app, quit_nav);
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
+void console_ui::render_quit_question(const nav_input &nav) {
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(520 * s, vp->Size.x - 32 * s), h = 170 * s;
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    text(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT, "Quit " EMUSYNE_PRODUCT_NAME "?");
+    const int clicked = clickable_hints(dl, {a.x + 32 * s, b.y - 50 * s}, s, {{"A", "Quit"}, {"B", "Stay"}}, true);
+    if (nav.accept || clicked == 0) {
+        quit_asked = false;
+        request_quit();
+    } else if (nav.back || clicked == 1) {
+        quit_asked = false;
+    }
+}
+
+// A question over the whole window: its title, its words, and two answers, A's and B's (each a key when the
+// keyboard was used last); 0 or 1 for the one chosen (a button, or a click), -1 for none yet.
+int console_ui::question_panel(const nav_input &nav, const std::string &title, const std::string &message,
+                               const char *yes, const char *no) {
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(760 * s, vp->Size.x - 32 * s), wrap = w - 64 * s;
+    const float h = std::min(196 * s + text_size(20 * s, message.c_str(), wrap).y, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, title.c_str(), wrap);
+    text(dl, 20 * s, {x, a.y + 82 * s}, COL_DIM, message.c_str(), wrap);
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{hint_key("A"), yes}, {hint_key("B"), no}}, true);
+    if (nav.accept || clicked == 0) return 0;
+    if (nav.back || clicked == 1) return 1;
+    return -1;
+}
+
+void console_ui::render_computer_question(imgui_emusyne_app &app, const nav_input &nav) {
+    const std::string name(computer_asked->label);
+    const int answer = question_panel(nav, "The " + name + " is a computer",
+        "A computer is used with a keyboard and a mouse, which the full GUI is made for. Turn on the full GUI to use "
+        "the " + name + "; Full GUI in Other settings turns it off again.", "Turn on the full GUI", "Close");
+    if (answer >= 0) computer_asked = nullptr;
+    if (answer == 0) full_gui_on(app, "The full GUI is on: start the game again");
+}
+
+void console_ui::full_gui_on(imgui_emusyne_app &app, std::string toast_after) {
+    if (app.settings.get_console_value("full_gui_noticed") != "1") {
+        full_gui_asked = true;
+        full_gui_toast = std::move(toast_after);
+        return;
+    }
+    set_full_gui(app, true);
+    if (!toast_after.empty()) show_toast(std::move(toast_after));
+}
+
+void console_ui::render_full_gui_notice(imgui_emusyne_app &app, const nav_input &nav) {
+    const int answer = question_panel(nav, "The full GUI is for advanced users",
+        "The full GUI is meant for advanced users and for working on the emulation cores: the desktop version's menu "
+        "bar, windows and debugging tools, over this interface. Games play best without it. Its View menu, or Full "
+        "GUI in Other settings, turns it off again.", "OK, turn it on", "Back");
+    if (answer < 0) return;
+    full_gui_asked = false;
+    app.settings.set_console_value("full_gui_noticed", "1"); // asked once
+    if (answer == 0) full_gui_on(app, std::move(full_gui_toast));
+    full_gui_toast.clear();
+}
+
+// ── Over a running game ─────────────────────────────────────────────────────────────────────────
+
+// The keys that open the menu over a game: the menu hotkey (Esc) and F1.
+static std::string menu_keys(imgui_emusyne_app &app) {
+    const Binding key = app.settings.get_hotkey("console_menu");
+    if (key.is_none() || (key.source == BindingSource::Keyboard && key.key == ImGuiKey_F1)) return "F1";
+    return key.display_name() + " or F1";
+}
+
+static bool any_button_held() {
+    if (ImGui::IsKeyDown(ImGuiKey_Enter) || ImGui::IsKeyDown(ImGuiKey_Escape) || ImGui::IsKeyDown(ImGuiKey_Space))
+        return true;
+    for (int p = 0; p < gp::count(); ++p)
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            if (gp::button_idx(p, b)) return true;
+    return false;
+}
+
+void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav) {
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const char *core_key = AppSettings::sys_to_core_key(app.which);
+    const int slot = core_key ? app.settings.get_state_slot(core_key) : 0;
+    const ImVec4 accent = family_color(family ? family->id.value : std::string_view{});
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 150));
+    settings_live = true; // the running machine's options
+
+    const float panel_w = (menu_page ? 780 : 500) * s;
+    const ImVec2 a = vp->Pos, b{vp->Pos.x + std::min(panel_w, vp->Size.x), vp->Pos.y + vp->Size.y};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 245));
+    const std::string game = app.fsys ? app.fsys->display_name() : std::string();
+    const std::string system = family ? std::string(family->label) : std::string();
+    text_fit(dl, 28 * s, {a.x + 32 * s, a.y + 28 * s}, COL_TEXT,
+             menu_page == 4 ? "Hotkeys" : menu_page == 3 ? "Controllers" : menu_page == 2 ? "Other settings" : game,
+             b.x - a.x - 64 * s);
+    text(dl, 17 * s, {a.x + 32 * s, a.y + 66 * s}, scaled(accent, 1.0f), system.c_str());
+
+    const float hint_y = b.y - 46 * s;
+    float hx = a.x + 32 * s;
+    // A hint: its key when the keyboard was used last, and a button for the mouse.
+    const auto hint = [&](const char *button, const char *what) {
+        const char *key = hint_key(button);
+        const ImVec2 ha{hx - 10 * s, hint_y - 7 * s}, hb{hx + button_mark_width(s, key) + 18 * s + text_size(18 * s, what).x, hint_y + 31 * s};
+        const ImVec2 m = ImGui::GetIO().MousePos;
+        const bool over = mouse_here && m.x >= ha.x && m.x < hb.x && m.y >= ha.y && m.y < hb.y;
+        if (over) dl->AddRectFilled(ha, hb, COL_PANEL_FOCUS, 8 * s);
+        if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) press_hint(button);
+        hx += draw_button_mark(dl, {hx, hint_y}, s, key) + 8 * s;
+        text(dl, 18 * s, {hx, hint_y + 2 * s}, over ? COL_TEXT : COL_DIM, what);
+        hx += text_size(18 * s, what).x + 24 * s;
+    };
+
+    if (menu_page) {
+        if (nav.back) {
+            menu_page = menu_page == 4 ? 2 : menu_page == 3 ? controllers_back : menu_page == 2 ? 1 : 0;
+            settings_focus = 0;
+            list_scroll = 0;
+            return;
+        }
+        const settings_page page = menu_page == 4 ? settings_page::hotkeys
+                                 : menu_page == 3 ? settings_page::controllers
+                                 : menu_page == 2 ? settings_page::other : settings_page::system;
+        render_settings(app, dl, s, nav, page, a.x, a.y + 100 * s, b.x, hint_y - 16 * s);
+        if (!binding_key.empty()) return; // the wait's help says what answers it
+        hint("A", "Change");
+        if (page == settings_page::hotkeys) {
+            hint("Y", "Default");
+            hint("X", "None");
+        } else if (page != settings_page::controllers) {
+            hint("Y", "Quick menu");
+        }
+        hint("B", "Back");
+        return;
+    }
+
+    // header: a section's title (empty: a divider), which the focus passes over.
+    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, controllers, settings, quit };
+    const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
+    // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
+    // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
+    // 110 1.67x, the Deck's screen for 16:9 and 4:3).
+    const std::string every_game;
+    const auto step_scale = [&](bool game, int step) {
+        static constexpr int steps[] = {-1, 0, 99, 1, 109, 110, 2, 3, 4};
+        const int first = game ? 0 : 1, count = int(std::size(steps)) - first;
+        const std::string &id = game ? game_id : every_game;
+        const int chosen = xbox_render_scale_setting(app.settings, id);
+        int at = 0;
+        for (int n = 0; n < count; ++n)
+            if (steps[first + n] == chosen) at = n;
+        set_xbox_render_scale_setting(app.settings, id, steps[first + (at + count + step) % count]);
+    };
+    char save[48], load[48];
+    std::snprintf(save, sizeof(save), "Save state  ‹ slot %d ›", slot);
+    std::snprintf(load, sizeof(load), "Load state  ‹ slot %d ›", slot);
+    struct menu_item { menu_action action; std::string label; std::string key{}; };
+    std::vector<menu_item> items{{resume, "Resume"}};
+    if (app.fsys->sys && app.fsys->sys->has.save_state) { // an Xbox has none: its disk would have to go with them
+        items.push_back({save_state, save});
+        items.push_back({load_state, load});
+    }
+    // The quick menu's options: fullscreen and the full GUI, always here, then the running machine's own (Y on
+    // one in the settings puts it here), changed here as in the settings.
+    items.push_back({header, "Quick options"});
+    items.push_back({fullscreen, "Fullscreen"});
+    items.push_back({full_gui, "Full GUI"});
+    items.push_back({stats, "Performance overlay"});
+    std::vector<jsm_core_option> *live_options = app.fsys->sys ? &app.fsys->sys->options : nullptr;
+    for (const std::string &key : quick_options(app)) {
+        const jsm_core_option *opt = find_option(live_options, key);
+        if (!opt || !listed_option(*opt, true) || !option_available(app, *opt)) continue;
+        items.push_back({quick_option, opt->label, key});
+    }
+    // The running machine's picture options (the Dreamcast's perceptual color, which the desktop has beside the
+    // picture), without the system's name, and a Steam Deck's rumble.
+    // The system's name: the label's first words while each is a word of it ("Dreamcast" of "Sega Dreamcast").
+    const std::string system_name = family ? " " + std::string(family->label) + " " : std::string();
+    const auto system_word = [&](std::string_view word) {
+        for (size_t at = system_name.find(' '); at + 1 < system_name.size(); at = system_name.find(' ', at + 1)) {
+            const size_t end = system_name.find(' ', at + 1);
+            const std::string_view w = std::string_view(system_name).substr(at + 1, end - at - 1);
+            if (w.size() == word.size() &&
+                std::equal(w.begin(), w.end(), word.begin(), [](char a, char b) { return std::tolower(a) == std::tolower(b); }))
+                return true;
+        }
+        return false;
+    };
+    for (const full_system::present_widget &pw : app.fsys->present_widgets) {
+        std::string label = pw.widget.kind == JSMD_radiogroup ? pw.widget.radiogroup.title : pw.widget.checkbox.text;
+        for (size_t space = label.find(' '); space != std::string::npos && system_word(std::string_view(label).substr(0, space));
+             space = label.find(' '))
+            label.erase(0, space + 1);
+        if (!label.empty()) label[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(label[0])));
+        items.push_back({present_option, label, pw.ini_key});
+    }
+    if (gp::deck_rumble_available()) items.push_back({rumble, "Rumble"});
+    const auto quick_row = [](const menu_item &item) { return settings_row{settings_row::option, item.label, item.key}; };
+    const auto find_present = [&](const std::string &key) -> full_system::present_widget * {
+        for (full_system::present_widget &pw : app.fsys->present_widgets)
+            if (key == pw.ini_key) return &pw;
+        return nullptr;
+    };
+    // A picture option's next (or previous) value, kept as the desktop keeps it.
+    const auto step_present = [&](const std::string &key, int step) {
+        full_system::present_widget *pw = find_present(key);
+        if (!pw) return;
+        u32 value = 0;
+        if (pw->widget.kind == JSMD_radiogroup) {
+            debugger_widget_radiogroup &group = pw->widget.radiogroup;
+            const int n = static_cast<int>(group.buttons.size());
+            if (!n) return;
+            int at = 0;
+            for (int i = 0; i < n; ++i)
+                if (group.buttons[i].checkbox.value == group.value) at = i;
+            value = group.value = group.buttons[(at + n + step) % n].checkbox.value;
+        } else {
+            value = pw->widget.checkbox.value = pw->widget.checkbox.value ? 0 : 1;
+        }
+        if (core_key) app.settings.set_core_option(core_key, pw->ini_key, static_cast<i32>(value));
+    };
+    const auto present_value = [&](const std::string &key) -> std::string {
+        const full_system::present_widget *pw = find_present(key);
+        if (!pw) return {};
+        if (pw->widget.kind != JSMD_radiogroup) return pw->widget.checkbox.value ? "On" : "Off";
+        for (const debugger_widget &button : pw->widget.radiogroup.buttons)
+            if (button.checkbox.value == pw->widget.radiogroup.value) return button.checkbox.text;
+        return {};
+    };
+    // This game's own settings, then every game's.
+    const bool xbox = app.which == jsm::systems::XBOX, game_scale_row = xbox && !game_id.empty();
+    if (game_scale_row) {
+        items.push_back({header, "This game"});
+        items.push_back({game_scale, "Resolution"});
+        items.push_back({frame_limit, "Frame limit"});
+    }
+    if (xbox) {
+        items.push_back({header, "All games"});
+        items.push_back({render_scale, "Resolution"});
+        items.push_back({scaling, "Scaling"});
+        if (app.can_change_xbox_disk()) items.push_back({hard_disk, "Change hard disk…"});
+    }
+    items.push_back({header, ""});
+    items.push_back({controllers, "Controllers"});
+    items.push_back({settings, "Settings"});
+    items.push_back({quit, "Quit game"});
+    const int count = static_cast<int>(items.size());
+    menu_focus = std::clamp(menu_focus, 0, count - 1);
+    while (items[menu_focus].action == header) menu_focus = (menu_focus + 1) % count;
+    if (nav.up) do menu_focus = (menu_focus + count - 1) % count; while (items[menu_focus].action == header);
+    if (nav.down) do menu_focus = (menu_focus + 1) % count; while (items[menu_focus].action == header);
+    // An item's value a step on or back: left and right, A on the items with values, and a right click.
+    const auto step_item = [&](const menu_item &item, int step) {
+        const menu_action action = item.action;
+        if ((action == save_state || action == load_state) && core_key)
+            app.settings.set_state_slot(core_key, (slot + (step > 0 ? 1 : 9)) % 10);
+        else if (action == stats) app.settings.set_setting_int("perf_overlay", (perf_overlay(app) + 5 + step) % 5);
+        else if (action == game_scale || action == render_scale) step_scale(action == game_scale, step);
+        else if (action == scaling) set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 3 + step) % 3);
+        else if (action == frame_limit) set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 4 + step) % 4);
+        else if (action == quick_option) change_setting(app, quick_row(item), step, live_options, core_key);
+        else if (action == present_option) step_present(item.key, step);
+        else if (action == rumble) app.settings.set_setting_int("deck_rumble", app.settings.get_setting_int("deck_rumble", 1) == 1 ? 0 : 1);
+        else if (action == fullscreen) toggle_fullscreen(app);
+    };
+    if (nav.left || nav.right) {
+        if (items[menu_focus].action == full_gui) active ? full_gui_on(app) : set_full_gui(app, false);
+        else step_item(items[menu_focus], nav.right ? 1 : -1);
+    }
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = nav.accept;
+    const float rows_top = a.y + 110 * s;
+    const float row_h = std::min(62 * s, (hint_y - 8 * s - rows_top) / static_cast<float>(count));
+    for (int i = 0; i < count; ++i) {
+        const float top = rows_top + static_cast<float>(i) * row_h;
+        const ImVec2 ra{a.x + 16 * s, top}, rb{b.x - 16 * s, top + row_h - 6 * s};
+        if (items[i].action == header) {
+            // A section's title over a rule, or the rule alone.
+            const float rule_y = top + row_h - 10 * s;
+            dl->AddLine({ra.x + 22 * s, rule_y}, {rb.x - 18 * s, rule_y}, COL_DIM, 1.5f * s);
+            if (!items[i].label.empty())
+                text(dl, 18 * s, {ra.x + 22 * s, rule_y - 24 * s}, scaled(accent, 1.0f), items[i].label.c_str());
+            continue;
+        }
+        // The mouse over an item focuses it; a click chooses it, a right click steps its value back.
+        const bool over = mouse_here && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y;
+        if (over && mouse_moved) menu_focus = i;
+        if (over && click) {
+            chosen = true;
+            menu_focus = i;
+        } else if (over && nav.step_back && items[i].action != full_gui) {
+            menu_focus = i;
+            step_item(items[i], -1);
+        }
+        const bool focused = i == menu_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        std::string value;
+        const menu_action action = items[i].action;
+        if (action == stats) {
+            static constexpr const char *modes[]{"Totally disabled", "Hidden", "FPS", "FPS and CPU", "Everything"};
+            const int mode = perf_overlay(app);
+            value = modes[mode];
+            // Hidden: the hotkey that shows it.
+            if (const Binding key = app.settings.get_hotkey("perf_overlay"); mode == 1 && !key.is_none())
+                value += " (" + key.display_name() + ")";
+        }
+        else if (action == scaling) {
+            static constexpr const char *names[]{"Sharp bilinear", "Bilinear", "Nearest neighbour"};
+            value = names[std::clamp(xbox_scaling_setting(app.settings), 0, 2)];
+        }
+        else if (action == frame_limit) {
+            static constexpr const char *names[]{"Display", "60 fps", "30 fps", "Off"};
+            const int choice = std::clamp(xbox_frame_limit_setting(app.settings, game_id), 0, 3);
+            value = names[choice];
+            // The display's limit while it holds the game: the rate that comes to.
+            const double machine_fps = app.fsys && app.fsys->output.display && app.fsys->output.display->fps > 0.0 ? app.fsys->output.display->fps : 60.0;
+            if (const int vblanks = choice ? 0 : xbox_display_frame_limit(machine_fps))
+                value = "Display (" + std::to_string(int(machine_fps / vblanks + 0.5)) + " fps)";
+        }
+        else if (action == game_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, game_id));
+        else if (action == render_scale) value = xbox_render_scale_name(app.settings, game_id, xbox_render_scale_setting(app.settings, every_game));
+        else if (action == quick_option) value = setting_value(app, quick_row(items[i]), nullptr, live_options, core_key);
+        else if (action == present_option) value = present_value(items[i].key);
+        else if (action == rumble) value = app.settings.get_setting_int("deck_rumble", 1) == 1 ? "Simulated motors" : "Standard";
+        else if (action == full_gui) value = active ? "Off" : "On";
+        else if (action == fullscreen) value = app.fullscreen_mode ? "On" : "Off";
+        // The label at the left and the value at the right, smaller when the two do not fit the row, and cut
+        // short beyond that: never over each other.
+        if (!value.empty() && focused) value = "‹ " + value + " ›";
+        const float left = ra.x + 22 * s, right = rb.x - 18 * s, room = right - left, gap = 18 * s;
+        float size = 24 * s;
+        const float need = text_size(size, items[i].label.c_str()).x + (value.empty() ? 0.0f : gap + text_size(size, value.c_str()).x);
+        if (need > room) size = std::max(18 * s, size * room / need);
+        const float label_y = top + (row_h - 6 * s - size) * 0.5f;
+        const float value_w = value.empty() ? 0.0f : std::min(text_size(size, value.c_str()).x, room * 0.6f);
+        const ImU32 color = focused ? COL_TEXT : COL_DIM;
+        text_fit(dl, size, {left, label_y}, color, items[i].label, room - (value.empty() ? 0.0f : value_w + gap));
+        if (!value.empty()) text_fit(dl, size, {right - value_w, label_y}, color, value, value_w);
+    }
+    hint("A", "Select");
+    hint("B", "Resume");
+
+    const menu_item &item = items[std::clamp(menu_focus, 0, count - 1)];
+    const menu_action action = item.action;
+    if (nav.back || (chosen && action == resume)) {
+        menu_open = false;
+        // Once the buttons are up, so the game does not see them. Alone, this interface's Resume is its Play.
+        resume_pending = resume_on_close || active;
+        return;
+    }
+    if (!chosen) return;
+    switch (action) {
+    case save_state: {
+        EmuThread::Guard guard(app.emu_thread);
+        app.fsys->save_state_to_slot(slot);
+        app.invalidate_save_manager_cache();
+        show_toast("Saved");
+        break;
+    }
+    case load_state: {
+        EmuThread::Guard guard(app.emu_thread);
+        app.fsys->load_state_from_slot(slot);
+        show_toast("Loaded");
+        break;
+    }
+    case stats: step_item(item, 1); break;
+    case game_scale: case render_scale: step_scale(action == game_scale, 1); break;
+    case frame_limit: set_xbox_frame_limit_setting(app.settings, game_id, (xbox_frame_limit_setting(app.settings, game_id) + 1) % 4); break;
+    case scaling: set_xbox_scaling_setting(app.settings, (xbox_scaling_setting(app.settings) + 1) % 3); break;
+    case quick_option: case present_option: case rumble: case fullscreen: step_item(item, 1); break;
+    case full_gui: active ? full_gui_on(app) : set_full_gui(app, false); break;
+    case hard_disk: app.open_xbox_disk_change(); break;
+    case controllers:
+        controllers_back = 0;
+        menu_page = 3;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings:
+        menu_page = 1;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case quit: quit_game(app); break;
+    default: break;
+    }
+}
+
+int console_ui::perf_overlay(imgui_emusyne_app &app) const {
+    return std::clamp(app.settings.get_setting_int("perf_overlay", std::getenv("EMUSYNE_PERF_STATS") ? 4 : 0), 0, 4);
+}
+
+void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
+    if (const int mode = perf_overlay(app)) app.settings.set_setting_int("perf_overlay", mode == 4 ? 1 : mode + 1);
+}
+
+void console_ui::update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
+    if (!marks_tried) {
+        marks_tried = true;
+        if (const char *path = std::getenv("EMUSYNE_MARKS"); path && *path) {
+            marks = std::fopen(path, "w");
+            if (marks) std::fprintf(marks, "mark,edge,frame,unix_ns\n");
+            else std::fprintf(stderr, "[marks] cannot open %s\n", path);
+        }
+    }
+    if (!marks) return;
+    const bool held = gp::mark_button_held();
+    const bool pressed = (held && !mark_held) || ImGui::IsKeyPressed(ImGuiKey_F9, false);
+    mark_held = held;
+    if (pressed && app.fsys->sys) {
+        mark_open = !mark_open;
+        if (mark_open) ++mark_number;
+        framevars fv{};
+        app.fsys->sys->get_framevars(fv);
+        timespec at{};
+        clock_gettime(CLOCK_REALTIME, &at); // the clock the profile's samples are stamped with
+        std::fprintf(marks, "%u,%s,%llu,%llu\n", mark_number, mark_open ? "start" : "end",
+                     static_cast<unsigned long long>(fv.master_frame),
+                     static_cast<unsigned long long>(at.tv_sec) * 1000000000ull + at.tv_nsec);
+        std::fflush(marks);
+        mark_note_until = now + 2.0;
+    }
+    if (!mark_open && now >= mark_note_until) return;
+    char line[48];
+    std::snprintf(line, sizeof(line), mark_open ? "Marking %u (R5 ends it)" : "Mark %u saved", mark_number);
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const ImVec2 size = text_size(18 * s, line);
+    const ImVec2 at{vp->Pos.x + 40 * s, vp->Pos.y + 32 * s};
+    dl->AddRectFilled({at.x - 16 * s, at.y - 10 * s}, {at.x + size.x + 16 * s, at.y + size.y + 10 * s},
+                      rgba(14, 16, 20, 200), 10 * s);
+    text(dl, 18 * s, at, COL_TEXT, line);
+}
+
+float console_ui::menu_strip_height() const {
+    return !menu_open && ImGui::GetTime() < strip_until ? 48 * std::max(0.5f, ImGui::GetMainViewport()->Size.y / DESIGN_HEIGHT) : 0.0f;
+}
+
+bool console_ui::menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const ImVec2 m = ImGui::GetIO().MousePos;
+    const bool panel = app.show_bios_warning || app.show_load_error || app.xbox_disk_choice.open;
+    const bool mouse_ok = ImGui::IsMousePosValid() && !app.guest_has_mouse() && !panel;
+    const float h = 48 * s;
+    const bool across = m.x >= vp->Pos.x && m.x < vp->Pos.x + vp->Size.x && m.y >= vp->Pos.y;
+    const bool at_edge = mouse_ok && across && m.y < vp->Pos.y + std::max(2.0f, 6 * s);
+    const bool over = mouse_ok && across && m.y < vp->Pos.y + h;
+    if (!mouse_ok) strip_until = 0.0;
+    else if (mouse_moved && (at_edge || (over && now < strip_until))) strip_until = now + 3.0;
+    if (now >= strip_until) return false;
+    // A window under the strip: the game's picture (a light gun's, a touch screen's) does not take its click.
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize({vp->Size.x, h});
+    ImGui::Begin("##console_menu_strip", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
+    ImGui::End();
+    const ImVec2 a = vp->Pos, b{vp->Pos.x + vp->Size.x, vp->Pos.y + h};
+    dl->AddRectFilled(a, b, over ? rgba(38, 43, 56, 240) : rgba(14, 16, 20, 225));
+    dl->AddRectFilled({a.x, b.y - 1 * s}, b, rgba(255, 255, 255, 30));
+    const char *line = "Click to open menu";
+    const ImVec2 size = text_size(20 * s, line);
+    const float icon = 18 * s, x = a.x + (vp->Size.x - size.x - icon - 12 * s) * 0.5f, y = a.y + (h - size.y) * 0.5f;
+    // A menu's mark (three bars), then the words.
+    for (int bar = 0; bar < 3; ++bar) {
+        const float by = a.y + h * 0.5f + (static_cast<float>(bar) - 1.0f) * 6 * s;
+        dl->AddRectFilled({x, by - 1 * s}, {x + icon, by + 1 * s}, over ? COL_TEXT : COL_DIM, 1 * s);
+    }
+    text(dl, 20 * s, {x + icon + 12 * s, y}, over ? COL_TEXT : COL_DIM, line);
+    return over && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+}
+
+void console_ui::render_paused_notice(imgui_emusyne_app &app) {
+    full_system *fsys = app.fsys;
+    if (!fsys || fsys->run_state != FSS_pause || menu_open || resume_pending || app.benchmark_mode) return;
+    if (app.show_bios_warning || app.show_load_error || app.xbox_disk_choice.open || fsys->is_loading()) return;
+    if (!fsys->machine || !fsys->machine->devices || fsys->machine->devices->power_state() == SPS_off) return;
+    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return; // a dialog says why
+    std::string how;
+    if (const Binding pause = app.settings.get_hotkey("pause"); !pause.is_none()) how = pause.display_name() + ": play";
+    if (!how.empty()) how += "      ";
+    if (active) how += (gp::any() ? std::string("Hold View + Menu") : menu_keys(app)) + ": the menu, to resume or quit the game";
+    else if (const Binding full = app.settings.get_hotkey("fullscreen"); !full.is_none())
+        how += full.display_name() + ": leave full screen";
+    else how += "The menu bar, at the top: play or leave";
+
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    const char *title = "PAUSED";
+    const ImVec2 title_size = text_size(40 * s, title), how_size = text_size(19 * s, how.c_str());
+    const float w = std::max(title_size.x, how_size.x) + 64 * s, h = title_size.y + how_size.y + 52 * s;
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f};
+    dl->AddRectFilled(a, {a.x + w, a.y + h}, rgba(14, 16, 20, 225), 14 * s);
+    text(dl, 40 * s, {a.x + (w - title_size.x) * 0.5f, a.y + 20 * s}, COL_TEXT, title);
+    text(dl, 19 * s, {a.x + (w - how_size.x) * 0.5f, a.y + 32 * s + title_size.y}, COL_DIM, how.c_str());
+}
+
+void console_ui::render_in_game(imgui_emusyne_app &app) {
+    if (!app.fsys) return;
+    gp::set_menu_chord(true);
+    // A machine that starts (from this interface's lists, the desktop's recent list or a command line)
+    // shows how to open the menu for its first seconds.
+    if (app.fsys != hinted_machine) { hinted_machine = app.fsys; hint_until = ImGui::GetTime() + 5.0; }
+    // The menu's: a full GUI's windows under it are shut out while it is open. Not while the full GUI's notice is up.
+    mouse_here = !app.show_bios_warning && !app.xbox_disk_choice.open && !full_gui_asked;
+    // The running machine's console, not the one browsed last (a game started from the desktop's recent
+    // list or a command line): the menu's quick options, settings and controllers are that console's only.
+    if (const core_mode_description *mode = get_hardware_catalog().find_core_mode(app.which))
+        if (const core_family_description *running = get_hardware_catalog().find_core_family_for_mode(mode->id))
+            family = running;
+    nav_input nav = app.xbox_disk_choice.open ? nav_input{} : read_nav();
+    if (app.show_bios_warning) nav = {};
+    // The full GUI's notice, asked on an earlier frame from the menu, answers the buttons over it.
+    const bool asking_full_gui = full_gui_asked;
+    const nav_input notice_nav = nav;
+    if (asking_full_gui) nav = {};
+    read_wheel();
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    const double now = ImGui::GetTime();
+
+    if (resume_pending && !any_button_held()) {
+        resume_pending = false;
+        app.do_play();
+    }
+    update_marks(app, dl, s, now);
+    // L5 steps the performance overlay, as its hotkey does (application.cpp).
+    const bool stats_held = gp::stats_button_held();
+    if (stats_held && !stats_button_was) step_perf_overlay(app);
+    stats_button_was = stats_held;
+    // F1 unless the keys are the guest's (captured) or a text field's: its F1 is its own.
+    const bool host_keys = !ImGui::GetIO().WantTextInput && !app.guest_has_keyboard();
+    const bool asked = menu_asked;
+    menu_asked = false;
+    if (!menu_open) {
+        // View + Menu or L4 + R4 held together, the Guide button, F1, the menu hotkey (Esc) or a click on the strip
+        // at the top opens the menu.
+        const bool strip_clicked = active && menu_strip(app, dl, s, now);
+        bool chord = false, guide = asked || strip_clicked || (host_keys && ImGui::IsKeyPressed(ImGuiKey_F1, false));
+        for (int p = 0; p < gp::count(); ++p) {
+            chord |= gp::button_idx(p, SDL_GAMEPAD_BUTTON_BACK) && gp::button_idx(p, SDL_GAMEPAD_BUTTON_START);
+            guide |= gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_GUIDE);
+        }
+        chord |= gp::rear_buttons_held();
+        if (!chord) hold_since = -1.0;
+        else if (hold_since < 0) hold_since = now;
+        if (guide || (chord && now - hold_since >= 0.4)) {
+            hold_since = -1.0;
+            menu_open = true;
+            menu_page = 0;
+            menu_focus = 0;
+            resume_on_close = app.fsys->run_state == FSS_play || resume_pending;
+            resume_pending = false;
+            if (app.fsys->run_state == FSS_play) app.do_pause();
+            nav = {}; // the press that opened it is not the menu's (Esc is its back)
+        }
+        if (!menu_open && now < hint_until) {
+            const std::string keys = gp::any() ? "Hold View + Menu or L4 + R4 for the menu"
+                                               : "Press " + menu_keys(app) + " for the menu";
+            const char *line = keys.c_str();
+            const ImVec2 size = text_size(18 * s, line);
+            const ImVec2 at{vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + vp->Size.y - size.y - 32 * s};
+            dl->AddRectFilled({at.x - 16 * s, at.y - 10 * s}, {at.x + size.x + 16 * s, at.y + size.y + 10 * s},
+                              rgba(14, 16, 20, 200), 10 * s);
+            text(dl, 18 * s, at, COL_TEXT, line);
+        }
+        if (!menu_open) return;
+    }
+    if (!active) {
+        // The full GUI's windows under the menu: neither the mouse nor the keys reach them while it is open.
+        ImGui::SetNextWindowPos(vp->Pos);
+        ImGui::SetNextWindowSize(vp->Size);
+        ImGui::SetNextWindowFocus();
+        ImGui::Begin("##console_menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
+        ImGui::End();
+    }
+    render_menu(app, dl, s, nav);
+    if (asking_full_gui) render_full_gui_notice(app, notice_nav);
+    if (now < toast_until) {
+        const ImVec2 size = text_size(20 * s, toast.c_str());
+        text(dl, 20 * s, {vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + 32 * s}, COL_TEXT, toast.c_str());
+    }
+}

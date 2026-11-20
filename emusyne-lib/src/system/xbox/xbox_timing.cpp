@@ -1,0 +1,548 @@
+#include "xbox.h"
+#include "helpers/stall_watch.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <utility>
+#include "helpers/test_env.h"
+
+namespace XBOX {
+u64 core::device_deadline() const {
+    u64 due = std::numeric_limits<i64>::max();
+    if (smbus.pending) due = std::min(due, static_cast<u64>(smbus.due));
+    if (ide_done_at) due = std::min(due, ide_done_at);
+    if (smc.boot == SMC::core::boot_state::challenge) due = std::min(due, static_cast<u64>(smc.challenge_due));
+    for (const u64 device : {rtc_deadline(), pit_deadline(), pm_deadline(), gpu_deadline(), apu_deadline(),
+                          aci_deadline(), usb_deadline()}) due = std::min(due, device);
+    return due;
+}
+void core::note_event_source(u64 event) {
+    const u64 none = std::numeric_limits<u64>::max();
+    const u64 due[]{smbus.pending ? static_cast<u64>(smbus.due) : none, ide_done_at ? ide_done_at : none,
+                    smc.boot == SMC::core::boot_state::challenge ? static_cast<u64>(smc.challenge_due) : none,
+                    rtc_deadline(), pit_deadline(), pm_deadline(), gpu_deadline(), apu_deadline(), aci_deadline(),
+                    usb_deadline()};
+    for (u32 n = 0; n < 10; ++n) if (due[n] == event) { event_census.by[n]++; return; }
+    event_census.by[10]++;
+}
+void core::advance_devices(u64 now) {
+    if (apu_thread.enabled) serve_apu_thread();
+    u64 reached = 0;
+    while (!stopped.valid) {
+        u64 step = std::min(now, device_deadline());
+        if (step <= reached) step = now;
+        advance_devices_to(step);
+        reached = step;
+        if (step >= now) break;
+    }
+    if (apu_thread.enabled) apu_publish_horizon(now);
+}
+void core::advance_devices_to(u64 now) {
+    if (stopped.valid) return;
+    if (apu_thread.enabled) {
+        if (apu.fe_deadline && now >= apu.fe_deadline) {
+            apu_state_lock held(*this);
+            service_front_end(now);
+        }
+    } else {
+        { const jsm::stall::scope timed("APU catch-up (voices, DSPs)"); advance_apu(now); }
+        if (stopped.valid) return;
+        { const jsm::stall::scope timed("ACI (audio codec)"); advance_aci(now); }
+    }
+    if (stopped.valid) return;
+    if (ide_done_at && now >= ide_done_at) {
+        const u64 had = dynamic.enabled ? cpu_time_now() : 0;
+        if (dynamic.enabled && had < ide_done_cpu) {
+            ide_done_at = now + std::max<u64>(ide_done_cpu - had, timing_hz / 1'000'000);
+        } else {
+            ide_done_at = ide_done_cpu = 0;
+            update_ide_irq();
+        }
+    }
+    {
+        const jsm::stall::scope timed("timers (RTC, PIT, PM)");
+        advance_rtc(now);
+        advance_pit(now);
+        advance_pm_timer(now);
+    }
+    { const jsm::stall::scope timed("GPU catch-up"); advance_gpu(now); }
+    { const jsm::stall::scope timed("USB"); advance_usb(now); }
+    advance_nic();
+    const auto failed = [&] {
+        if (smc.boot != SMC::core::boot_state::failed && smc.boot != SMC::core::boot_state::timed_out) return false;
+        fail(access_kind::smc_boot, 0x21, static_cast<u32>(smc.boot), 1);
+        return true;
+    };
+    // A write's page lands when its cycle ends, read again or not.
+    if (eeprom.program.count) {
+        eeprom.advance(now);
+        publish_eeprom();
+    }
+    if (smbus.pending && smbus.due <= now) {
+        const u64 due = smbus.due;
+        advance_smc(due);
+        if (failed()) return;
+        complete_smbus(now);
+        advance_smc(due);
+    }
+    advance_smc(now);
+    failed();
+}
+void core::begin_dynamic_slice(u64 event_board) {
+    dynamic_resume();
+    const u64 counter = dynamic.host.counter();
+    bool moved = dynamic.clock.slice_begins(counter);
+    moved |= dynamic.clock.advance(counter);
+    if (moved) dynamic_refresh_tsc();
+    event_board = std::min(event_board, dynamic.clock.target_board);
+    if (event_census.on) [[unlikely]] note_event_source(event_board);
+    dynamic.slice_counter = counter;
+    dynamic.slice_board = std::max(master_cycles, board_at(counter));
+    dynamic.event_board = event_board;
+    dynamic.slice_cpu_start = dynamic.cpu_cycles;
+    dynamic.slice_idle_start = cpu.idle_ticks;
+    dynamic.slice_served = dynamic.served;
+    dynamic.slice_serve_board = 0;
+    dynamic.slice_gap_board = master_cycles;
+    dynamic.slices++;
+    dynamic.pace_check_board = 0;
+    dynamic.slice_active = true;
+    if (event_board <= std::max(master_cycles, board_at(counter))) {
+        next_deadline = static_cast<i64>(dynamic.cpu_cycles);
+        if (cpu.has_native_code_write_ci_resume()) {
+            dynamic_stop_now();
+            dynamic.host.arm(counter + dynamic.host.watchdog_ticks);
+        }
+        return;
+    }
+    next_deadline = dynamic_unbounded_deadline;
+    dynamic.host.arm(counter_at(event_board));
+}
+
+bool core::pace_dynamic_slice() {
+    auto &d = dynamic;
+    u64 rewound = 0;
+    const bool held = d.pace(d.host, d.clock, master_cycles, d.cpu_cycles, cpu_tick_hz,
+                             pic[0].isr || pic[1].isr || !cpu.regs.F.IF, cpu.pin_INTR && cpu.regs.F.IF,
+                             cpu.take_wait_loop_cycles(), d.pace_wait_ticks, rewound);
+    const u64 parked = std::exchange(d.park_waited, 0);
+    if (rewound) {
+        d.cpu_cycles -= rewound;
+        cpu.dynamic_shift_cycles(0 - rewound);
+        d.slice_cpu_start -= rewound;
+        const u64 idle = std::min({rewound, parked, d.idle_cycles, cpu.wait_idle_ticks});
+        d.idle_cycles -= idle;
+        cpu.wait_idle_ticks -= idle;
+    }
+    return held;
+}
+
+void core::schedule_dynamic_slice() { dynamic.arm(dynamic.host, dynamic.clock); }
+
+// TEMP XBOX_PARK_LEAD_AUTO (park_wait_loop): how late the timer has been waking this core, and its census.
+namespace {
+u64 park_late_mean, park_late_dev, park_lead_n, park_lead_late, park_lead_given, park_lead_missed;
+}
+void park_lead_print(f64 counter_hz) {
+    if (!park_lead_n) return;
+    const f64 us = 1e6 / counter_hz, n = static_cast<f64>(park_lead_n);
+    std::fprintf(stderr, "[park-lead] %llu timed wakes: late %.1f us on average, lead given %.1f us on average, past the event %llu (%.2f%%)\n", static_cast<unsigned long long>(park_lead_n),
+                 static_cast<f64>(park_lead_late) * us / n, static_cast<f64>(park_lead_given) * us / n, static_cast<unsigned long long>(park_lead_missed), 100.0 * static_cast<f64>(park_lead_missed) / n);
+}
+bool core::park_wait_loop() {
+    // An interrupt window, sti ... cli, takes a pending INTR whatever IF says.
+    const bool window = cpu.wait_parked == 2;
+    cpu.wait_parked = 0;
+    dynamic.woken = false;
+    const u64 counter = dynamic.host.counter();
+    const u64 board = std::max(master_cycles, board_at(counter));
+    if (dynamic.served != dynamic.slice_served || board >= dynamic.event_board || stopped.valid ||
+        cpu.dynamic_break_pending || cpu.pin_NMI || (cpu.pin_INTR && (cpu.regs.F.IF || window)) ||
+        cpu.virtual_block_is_active() || pull_job.state.load(std::memory_order_acquire) == 3 ||
+        (gpu_renderer_poll_at && !pull_job_busy() && gpu.renderer_wake_due())) {
+        dynamic.park_voids++;
+        return false;
+    }
+    dynamic.park_board = board;
+    dynamic.last_park_eip = cpu.regs.EIP;
+    if (gpu.pull_deferred && !pull_job.on) take_deferred_pull_idle(); // TEMP: credited with the wait, the CPU idle through it
+    if (apu_thread.enabled) apu_publish_horizon(dynamic.event_board);
+    const u64 until = counter_at(dynamic.event_board);
+    dynamic.pacing_wait = true;
+    const volatile bool &woken = dynamic.woken;
+    static const bool park_spin = test_env("XBOX_PARK_SPIN") != nullptr; // TEMP: a warm core, the upper bound of what a wake costs
+    if (park_spin || until - std::min(until, counter) < dynamic.host.spin_limit()) {
+        while (!woken && dynamic.host.counter() < until) DYNAMIC::relax();
+    } else if (dynamic.host.halt_until_event) {
+        // TEMP: how little C0 time keeps a frame on time. SPIN_US: spin this long into each park, then halt.
+        // SPIN_END_US: halt, wake this long before the event, and spin into it, the core awake when work lands.
+        const auto env_us = [](const char *name) { const char *v = test_env(name); return v ? std::strtoull(v, nullptr, 10) : u64{0}; };
+        static const u64 park_spin_us = env_us("XBOX_PARK_SPIN_US"), park_end_us = env_us("XBOX_PARK_SPIN_END_US");
+        if (park_spin_us) {
+            const u64 stop = std::min(until, counter + park_spin_us * dynamic.host.counter_hz / 1000000);
+            while (!woken && dynamic.host.counter() < stop) DYNAMIC::relax();
+        }
+        // TEMP XBOX_PARK_LEAD_AUTO: the lead measured as it goes, how late the timer has been waking this core (the owner's ask).
+        static const bool park_auto = std::getenv("XBOX_PARK_LEAD_AUTO") != nullptr;
+        if (park_end_us || park_auto) {
+            const u64 hz = dynamic.host.counter_hz;
+            const u64 lead = park_auto ? std::clamp<u64>(park_late_mean + 2 * park_late_dev, hz * 5 / 1000000, hz * 200 / 1000000)
+                                       : park_end_us * hz / 1000000;
+            const u64 early = until > lead ? until - lead : 0;
+            if (counter < early) {
+                dynamic.host.halt_until_event(early, &dynamic.woken);
+                const u64 now = dynamic.host.counter();
+                if (now >= early) {
+                    dynamic.woken = false;
+                    const u64 late = now - early;
+                    const i64 miss = static_cast<i64>(late) - static_cast<i64>(park_late_mean);
+                    park_late_mean = static_cast<u64>(static_cast<i64>(park_late_mean) + miss / 16);
+                    park_late_dev = static_cast<u64>(static_cast<i64>(park_late_dev) + (std::abs(miss) - static_cast<i64>(park_late_dev)) / 16);
+                    park_lead_n++; park_lead_late += late; park_lead_given += lead; park_lead_missed += now > until;
+                }
+            }
+            while (!woken && dynamic.host.counter() < until) DYNAMIC::relax();
+        } else
+        dynamic.host.halt_until_event(until, &dynamic.woken);
+    } else {
+        dynamic.host.wait_until(until);
+    }
+    dynamic.pacing_wait = false;
+    const u64 woke = dynamic.host.counter();
+    dynamic.park_woke_early = woke < until;
+    dynamic.park_wakes += dynamic.park_woke_early;
+    const u64 slept = woke - counter;
+    dynamic.park_wait_ticks += slept;
+    dynamic.idle_wait_ticks += slept;
+    dynamic.parks++;
+    return true;
+}
+
+void core::end_dynamic_slice(bool idle, u64 idle_from) {
+    if (!dynamic.host.lazy_unschedule) dynamic.host.disarm();
+    dynamic.pace_check_board = 0;
+    if (dynamic.host.unprotect_checkpoint) dynamic.host.unprotect_checkpoint();
+    const u64 counter = dynamic.host.counter();
+    dynamic.slice_active = false;
+    cpu.dynamic_clear_break();
+    dynamic.tsc_carry = cpu.dynamic_timestamp_at(counter);
+    dynamic.clock.slice_ends(counter);
+    u64 board = std::max(master_cycles, board_at(counter));
+    if (idle) {
+        if (!idle_from || !dynamic.park_woke_early) board = std::max(board, dynamic.event_board);
+        dynamic.park_woke_early = false;
+        dynamic.idles++;
+    } else if (board >= dynamic.event_board) {
+        const u64 late = board - dynamic.event_board;
+        dynamic.event_slices++;
+        dynamic.lateness_sum += late;
+        dynamic.lateness_max = std::max(dynamic.lateness_max, late);
+    }
+    const u64 idle_jump = cpu.idle_ticks - dynamic.slice_idle_start;
+    const i64 forced = cpu.take_dynamic_forced_budget();
+    if (idle_jump || forced < 0 || dynamic.cpu_cycles >= static_cast<u64>(dynamic_unbounded_deadline)) {
+        u64 counted = dynamic.slice_cpu_start;
+        if (idle_jump) counted = std::max(counted, dynamic.cpu_cycles - idle_jump);
+        else if (forced < 0) counted = std::max(counted, dynamic.cpu_cycles + static_cast<u64>(forced));
+        else dynamic.uncounted++;
+        const u64 shift = counted - dynamic.cpu_cycles;
+        dynamic.cpu_cycles = counted;
+        cpu.dynamic_shift_cycles(shift);
+        cpu.idle_ticks = dynamic.slice_idle_start;
+        dynamic.corrections++;
+    }
+    {
+        u64 had = board > dynamic.slice_board ? board - dynamic.slice_board : 0;
+        had -= std::min(had, dynamic.slice_serve_board);
+        if (dynamic.idle_at_gap && dynamic.slice_board > dynamic.slice_gap_board)
+            had += dynamic.slice_board - dynamic.slice_gap_board;
+        dynamic.cpu_time += had;
+    }
+    if (!dynamic.cycles_counted()) {
+        const u64 ran_until = idle ? std::max(dynamic.slice_board, idle_from) : board;
+        u64 ran = ran_until > dynamic.slice_board ? ran_until - dynamic.slice_board : 0;
+        ran -= std::min(ran, dynamic.slice_serve_board);
+        const u64 to = dynamic.slice_cpu_start + cpu_clock.cpu_duration(ran);
+        cpu.dynamic_shift_cycles(to - dynamic.cpu_cycles);
+        dynamic.cpu_cycles = to;
+    }
+    const u64 executed = dynamic.cpu_cycles - dynamic.slice_cpu_start;
+    {
+        const u64 gap = dynamic.slice_board > dynamic.slice_gap_board
+            ? cpu_clock.cpu_duration(dynamic.slice_board - dynamic.slice_gap_board) : 0;
+        if (!dynamic.idle_at_gap && dynamic.cycles_counted())
+            dynamic.behind_gaps += static_cast<i64>(gap - std::min(gap, dynamic.charged_cycles - dynamic.gap_charge_start));
+    }
+    if (idle) {
+        const u64 own_start = std::max(dynamic.slice_board, idle_from);
+        u64 credit = board > own_start ? cpu_clock.cpu_duration(board - own_start) : 0;
+        if (dynamic.idle_at_gap && dynamic.slice_board > dynamic.slice_gap_board) {
+            const u64 gap = cpu_clock.cpu_duration(dynamic.slice_board - dynamic.slice_gap_board);
+            credit += gap - std::min(gap, dynamic.charged_cycles - dynamic.gap_charge_start);
+        }
+        dynamic.cpu_cycles += credit;
+        cpu.dynamic_shift_cycles(credit);
+        dynamic.idle_cycles += credit;
+        if (idle_from) {
+            cpu.wait_idle_ticks += credit;
+            cpu.wait_idles++;
+            if (dynamic.paced) {
+                cpu.wait_loop_cycles += credit;
+                dynamic.park_waited += credit;
+            }
+        } else {
+            cpu.idle_ticks += credit;
+        }
+    }
+    else if (dynamic.idle_at_gap && dynamic.slice_board > dynamic.slice_gap_board) {
+        const u64 gap = cpu_clock.cpu_duration(dynamic.slice_board - dynamic.slice_gap_board);
+        const u64 credit = gap - std::min(gap, dynamic.charged_cycles - dynamic.gap_charge_start);
+        dynamic.cpu_cycles += credit;
+        cpu.dynamic_shift_cycles(credit);
+        dynamic.idle_cycles += credit;
+        if (dynamic.gap_after_park) {
+            cpu.wait_idle_ticks += credit;
+            if (dynamic.paced) {
+                cpu.wait_loop_cycles += credit;
+                dynamic.park_waited += credit;
+            }
+        } else {
+            cpu.idle_ticks += credit;
+        }
+    }
+    dynamic.idle_at_gap = idle;
+    dynamic.gap_after_park = idle && idle_from;
+    const u64 slice_charge = dynamic.charge_pending;
+    if (dynamic.charge_pending) {
+        if (dynamic.cycles_counted()) {
+            dynamic.cpu_cycles += dynamic.charge_pending;
+            cpu.dynamic_shift_cycles(dynamic.charge_pending);
+        }
+        dynamic.charged_cycles += dynamic.charge_pending;
+        dynamic.charge_pending = 0;
+    }
+    if (dynamic.cycles_counted()) {
+        const u64 ran_until = idle ? std::max(dynamic.slice_board, idle_from) : board;
+        const u64 due = ran_until > dynamic.slice_board ? cpu_clock.cpu_duration(ran_until - dynamic.slice_board) : 0;
+        dynamic.behind_code += static_cast<i64>(due) - static_cast<i64>(executed + slice_charge);
+        if (idle)
+            dynamic.behind_at_idle = std::max(dynamic.behind_at_idle,
+                                              dynamic.behind_code + dynamic.behind_gaps - dynamic.behind_frame_base);
+    }
+    dynamic.gap_charge_start = dynamic.charged_cycles;
+    master_cycles = board;
+}
+
+u64 core::serve_in_place() {
+    auto &d = dynamic;
+    for (u32 round = 0; round < 16; ++round) {
+        const u64 board = std::max(master_cycles, board_at(d.host.counter()));
+        const bool pace_check = d.pace_check_board && board >= d.pace_check_board;
+        if (cpu.dynamic_break_pending || stopped.valid || d.event_board >= d.clock.target_board || pace_check) {
+            if (round) d.served_then_stopped++;
+            return 0;
+        }
+        if (board < d.event_board) return d.timer_target(d.clock);
+        const u64 late = board - d.event_board;
+        d.event_slices++;
+        d.lateness_sum += late;
+        d.lateness_max = std::max(d.lateness_max, late);
+        d.served++;
+        const u64 deadline = cpu.interrupted_deadline();
+        const i64 board_deadline = next_deadline;
+        ++cpu.device_servicing;
+        advance_devices(board);
+        --cpu.device_servicing;
+        const u64 served = std::max(master_cycles, board_at(d.host.counter())) - board;
+        d.slice_serve_board += served;
+        d.serve_total += served;
+        next_deadline = board_deadline;
+        cpu.restore_interrupted_deadline(deadline);
+        if (cpu.pin_NMI || (cpu.pin_INTR && cpu.interrupts_enabled())) {
+            d.served_then_stopped++;
+            return 0;
+        }
+        d.event_board = std::min(device_deadline(), d.clock.target_board);
+        if (event_census.on) [[unlikely]] note_event_source(d.event_board);
+    }
+    d.served_then_stopped++;
+    return 0;
+}
+
+void core::access_wait(u32 ns) {
+    if (!dynamic.enabled || !dynamic.slice_active || !ns) return;
+    cpu.charge_bus_wait((u64{ns} * cpu_tick_hz + 999'999'999) / 1'000'000'000);
+    DYNAMIC::wait_board(dynamic.clock, dynamic.host, ns);
+}
+
+void core::dynamic_host_work(u64 began) {
+    if (!dynamic.slice_active) return;
+    auto &c = dynamic.clock;
+    const u64 shown = cpu.dynamic_timestamp_at(began);
+    if (!c.host_work(began, dynamic.host.counter())) return;
+    dynamic.tsc_carry = shown;
+    dynamic_refresh_tsc();
+    dynamic.event_board = std::min(dynamic.event_board, c.target_board);
+    schedule_dynamic_slice();
+}
+
+void core::dynamic_charge(u64 began) {
+    if (!began || !dynamic.enabled || !dynamic.live) return;
+    auto &c = dynamic.clock;
+    const u64 now = dynamic.host.counter();
+    if (now <= began) return;
+    const u64 done = began + (now - began) / std::max(1u, gpu_speed.load(std::memory_order_relaxed));
+    if (!dynamic.slice_active && !c.charge(began, done)) return;
+    const u64 from = c.mapped(began), to = c.mapped(done);
+    if (dynamic.slice_active && done < now) {
+        const u64 shown = cpu.dynamic_timestamp_at(began);
+        if (c.slip(done, now)) {
+            dynamic.tsc_carry = shown;
+            dynamic_refresh_tsc();
+            dynamic.event_board = std::min(dynamic.event_board, c.target_board);
+            schedule_dynamic_slice();
+        }
+    }
+    if (to <= from) return;
+    const u64 ticks = cpu_clock.cpu_duration(to - from);
+    if (dynamic.slice_active) {
+        dynamic.charge_pending += ticks;
+        return;
+    }
+    dynamic.cpu_cycles += ticks;
+    cpu.dynamic_shift_cycles(ticks);
+    dynamic.charged_cycles += ticks;
+}
+
+void core::dynamic_refresh_tsc() {
+    // The TSC: 733 MHz
+    constexpr u64 tsc_hz = cpu_tick_hz / 100;
+    cpu.dynamic_counter = dynamic.host.counter;
+    cpu.dynamic_host_work = [](void *opaque, u64 began) { static_cast<core *>(opaque)->dynamic_host_work(began); };
+    cpu.dynamic_host_work_opaque = this;
+    cpu.dynamic_host_work_min = dynamic.clock.compile_allowance;
+    static const u32 floor_shift = [] { const char *v = test_env("XBOX_TSC_FLOOR"); return v ? static_cast<u32>(std::atoi(v)) : 0u; }(); // TEMP A/B
+    dynamic.clock.tsc_floor_shift = floor_shift;
+    dynamic.clock.tsc_parameters(dynamic.host.counter(), tsc_hz, dynamic.tsc_carry, cpu.dynamic_tsc_counter_start,
+                                 cpu.dynamic_tsc_base, cpu.dynamic_tsc_per_tick);
+}
+
+static constexpr i64 host_vsync_offset_us = 1000;
+
+void core::dynamic_resume() {
+    if (!dynamic.enabled || dynamic.live) return;
+    if (!dynamic.host.ready()) {
+        std::fprintf(stderr, "[xbox-clock] dynamic timing requires the host service timer\n");
+        std::abort();
+    }
+    const u64 counter = dynamic.host.counter();
+    if (frontend_host_counter) {
+        const i64 offset = static_cast<i64>(counter - frontend_host_counter);
+        if (!host_counter_paired || offset < host_counter_offset) host_counter_offset = offset;
+        host_counter_paired = true;
+        frontend_host_counter = 0;
+    }
+    auto &clock = dynamic.clock;
+    clock.display_refresh = host_counter_paired ? host_vsync : nullptr;
+    clock.display_period = host_counter_paired ? host_vsync_period : nullptr;
+    clock.display_offset = host_counter_offset + host_vsync_offset_us * static_cast<i64>(dynamic.host.counter_hz) / 1'000'000;
+    if (!clock.anchored) {
+        clock.configure(dynamic.host.counter_hz, timing_hz, timing_hz / 60, 60, 1);
+        dynamic.pacer.nominal_hz = cpu_tick_hz;
+        clock.anchor(counter, master_cycles);
+        dynamic_refresh_tsc();
+    } else if (dynamic.paused(dynamic.host, counter)) {
+        clock.anchor(counter, std::max(master_cycles, board_at(dynamic.suspend_counter)));
+        dynamic_refresh_tsc();
+        dynamic.slips++;
+        dynamic.pacer.frames = 0;
+    }
+    dynamic.live = true;
+}
+
+void core::dynamic_suspend() {
+    if (!dynamic.live) return;
+    dynamic.suspend_counter = dynamic.host.counter();
+    dynamic.live = false;
+}
+
+void core::schedule_deadline(u64 due) {
+    if (!dynamic.enabled) {
+        if (next_deadline < 0 || due < static_cast<u64>(next_deadline)) {
+            next_deadline = static_cast<i64>(due);
+            cpu_slice.shorten(cpu_clock, due);
+            cpu.refresh_scheduler_deadline();
+        }
+        return;
+    }
+    if (!dynamic.slice_active) return;
+    if (due <= board_at(dynamic.host.counter())) {
+        dynamic_stop_now();
+    } else if (due < dynamic.event_board) {
+        dynamic.event_board = due;
+        schedule_dynamic_slice();
+        dynamic.rearms++;
+    }
+}
+
+void core::dynamic_stop_now() {
+    if (!dynamic.slice_active) return;
+    cpu.dynamic_request_break();
+    dynamic.due_now++;
+}
+
+void core::print_dynamic_census() const {
+    if (!dynamic.enabled || !dynamic.slices) return;
+    const auto &d = dynamic;
+    std::fprintf(stderr,
+        "[xbox-dynamic] slices=%llu timer=%llu forced=%llu retries=%llu idles=%llu due-now=%llu rearms=%llu "
+        "events=%llu (in place %llu, then stopped %llu) lateness mean=%.1fus max=%.1fus cycle-corrections=%llu "
+        "uncounted=%llu checkpoints=%llu slips=%llu cpu=%.1f Mcycles%s (idle %.1f)\n",
+        static_cast<unsigned long long>(d.slices), static_cast<unsigned long long>(d.interrupts), static_cast<unsigned long long>(d.forced),
+        static_cast<unsigned long long>(d.retries), static_cast<unsigned long long>(d.idles), static_cast<unsigned long long>(d.due_now),
+        static_cast<unsigned long long>(d.rearms), static_cast<unsigned long long>(d.event_slices), static_cast<unsigned long long>(d.served),
+        static_cast<unsigned long long>(d.served_then_stopped),
+        d.event_slices ? d.lateness_sum * 1e6 / timing_hz / d.event_slices : 0.0, d.lateness_max * 1e6 / timing_hz,
+        static_cast<unsigned long long>(d.corrections), static_cast<unsigned long long>(d.uncounted), static_cast<unsigned long long>(d.checkpoints),
+        static_cast<unsigned long long>(d.slips), d.cpu_cycles / 100 / 1e6,
+        d.cycles_counted() ? "" : " of its time, cycles not counted", d.idle_cycles / 100 / 1e6);
+    if (event_census.on) {
+        const auto &e = event_census.by;
+        std::fprintf(stderr, "[xbox-dynamic] events armed for: smbus=%llu ide=%llu smc=%llu rtc=%llu pit=%llu pm=%llu "
+                     "gpu=%llu apu=%llu aci=%llu usb=%llu other=%llu\n",
+                     static_cast<unsigned long long>(e[0]), static_cast<unsigned long long>(e[1]), static_cast<unsigned long long>(e[2]),
+                     static_cast<unsigned long long>(e[3]), static_cast<unsigned long long>(e[4]), static_cast<unsigned long long>(e[5]),
+                     static_cast<unsigned long long>(e[6]), static_cast<unsigned long long>(e[7]), static_cast<unsigned long long>(e[8]),
+                     static_cast<unsigned long long>(e[9]), static_cast<unsigned long long>(e[10]));
+        std::fprintf(stderr, "[xbox-dynamic] usb frames run: %llu + %llu, in %llu catch-ups\n",
+                     static_cast<unsigned long long>(event_census.usb_frames[0]), static_cast<unsigned long long>(event_census.usb_frames[1]),
+                     static_cast<unsigned long long>(event_census.usb_events));
+    }
+    if (d.parks || d.park_voids)
+            std::fprintf(stderr, "[xbox-dynamic] wait loops: parks=%llu (slept %.1f ms, credited %.1f Mcycles) "
+                     "woken early=%llu run again=%llu last at %08x\n", static_cast<unsigned long long>(d.parks),
+                     d.park_wait_ticks * 1e3 / d.host.counter_hz, cpu.wait_idle_ticks / 100 / 1e6,
+                     static_cast<unsigned long long>(d.park_wakes), static_cast<unsigned long long>(d.park_voids), d.last_park_eip);
+    const auto &c = d.clock;
+    std::fprintf(stderr, "[xbox-dynamic] grid: boundaries=%llu stall slips=%llu (%.1f ms) compile slips=%llu (%.1f ms) "
+                 "short frames=%llu (%.1f ms dropped) GPU fence work charged=%llu (%.1f ms between slices, %.1f ms in all)\n",
+                 static_cast<unsigned long long>(c.boundaries), static_cast<unsigned long long>(c.slips),
+                 c.slipped_board * 1e3 / timing_hz, static_cast<unsigned long long>(c.compile_slips),
+                 c.compile_slipped_board * 1e3 / timing_hz, static_cast<unsigned long long>(c.short_frames),
+                 c.dropped_board * 1e3 / timing_hz, static_cast<unsigned long long>(c.charges), c.charged_counter * 1e3 / d.host.counter_hz,
+                 d.charged_cycles * 1e3 / cpu_tick_hz);
+    if (c.wait_slips || gpu_speed.load(std::memory_order_relaxed) > 1)
+        std::fprintf(stderr, "[xbox-dynamic] GPU at %ux the host's: fence waits slipped in slices=%llu (%.1f ms)\n",
+                     gpu_speed.load(std::memory_order_relaxed), static_cast<unsigned long long>(c.wait_slips),
+                     c.wait_slipped_board * 1e3 / timing_hz);
+    if (d.paced)
+        std::fprintf(stderr, "[xbox-dynamic] paced: holds=%llu (%.1f ms, %llu to the event, %llu spun) frames=%llu "
+                     "unused budget=%.1f ms interrupt-service runs=%llu waits forgiven=%llu (%.1f ms)\n",
+                     static_cast<unsigned long long>(d.pacer.holds), d.pacer.hold_ticks * 1e3 / d.host.counter_hz,
+                     static_cast<unsigned long long>(d.pacer.event_holds), static_cast<unsigned long long>(d.hold_spins),
+                     static_cast<unsigned long long>(d.pacer.frames),
+                     d.pacer.unused_cycles * 1e3 / cpu_tick_hz, static_cast<unsigned long long>(d.service_runs),
+                     static_cast<unsigned long long>(d.pacer.forgiven), d.pacer.forgiven_cycles * 1e3 / cpu_tick_hz);
+}
+}

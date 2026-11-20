@@ -21,11 +21,11 @@ jobs:
       run: git submodule update --init --recursive
 
     - name: Build Windows cross artifacts
-      run: tools/windows/clang-mingw/build-jocasta-gui.sh
+      run: tools/windows/clang-mingw/build-emusyne-gui.sh
 
     - name: Upload Windows artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: jocasta-gui-windows-clang-mingw
-        path: artifacts/jocasta-gui-windows-clang-mingw-*.zip
+        name: emusyne-gui-windows-clang-mingw
+        path: artifacts/emusyne-gui-windows-clang-mingw-*.zip
         if-no-files-found: error

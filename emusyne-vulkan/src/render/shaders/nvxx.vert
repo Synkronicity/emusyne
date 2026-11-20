@@ -1,0 +1,133 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+#ifdef NVXX_STEREO
+#extension GL_EXT_multiview : require
+#endif
+
+// IEEE arithmetic, not Metal's fast math: a pass drawn over another at LEQUAL, depth not written,
+// must land on the depth the first left. With fast math the pipelines placed some of the same
+// triangles' depth apart.
+
+spirv_execution_mode(capabilities = [4466], 4461, 32); // SignedZeroInfNanPreserve, 32-bit floats
+
+layout(location=0) out vec4 v_diffuse;
+layout(location=1) out vec4 v_specular;
+layout(location=2) out vec4 v_fog;
+layout(location=3) out vec4 v_tex0;
+layout(location=4) out vec4 v_tex1;
+layout(location=5) out vec4 v_tex2;
+layout(location=6) out vec4 v_tex3;
+layout(location=7) out float v_w;
+// The colours a flat face takes, from its provoking vertex.
+layout(location=8) flat out vec4 v_diffuse_flat;
+layout(location=9) flat out vec4 v_specular_flat;
+layout(location=10) noperspective out float v_line;
+
+layout(push_constant) uniform Push {
+    vec2 surface_size;
+    uint state_index;
+    uint depth_format;
+    uint vertex_base;
+    uint element_base; // TEMP experiment: the draw's first element record, or ~0
+    float depth_bias, clip_min, clip_max, depth_factor;
+    uint flags;
+    float point_size, line_width;
+#ifdef NVXX_STEREO
+    uint target_key;
+    float eye_shift, convergence;
+#endif
+} pc;
+
+layout(set=1,binding=6) readonly buffer Transformed { vec4 transformed[]; };
+layout(set=1,binding=7) readonly buffer ElementRecords { uint element_records[]; };
+layout(set=1,binding=8) readonly buffer LineSegments { uvec2 segments[]; };
+
+void main() {
+    const bool widened = (pc.flags & 64u) != 0u;
+    const uint corner = uint(gl_VertexIndex) % 6u;
+    const uvec2 segment = widened ? segments[uint(gl_VertexIndex) / 6u] : uvec2(0u);
+    const bool far_end = corner == 2u || corner == 4u || corner == 5u;
+    const uint record = widened ? (far_end ? segment.y : segment.x)
+                      : pc.element_base == 0xffffffffu ? uint(gl_VertexIndex)
+                      : element_records[pc.element_base + uint(gl_VertexIndex)];
+    const uint at = (pc.vertex_base + record) * 9u;
+    // Kelvin positions are in surface pixels (x, y) and depth units (z), divided; w restores the
+    // clip-space position so the interpolation stays perspective-correct.
+    const vec4 p = transformed[at];
+    // A w past the reciprocal's range keeps its sign at the range's end, where the hardware's
+    // clamped reciprocal stops; an RHW of 0 makes it infinite.
+    float w = abs(p.w) > 1e-20 ? sign(p.w) * min(abs(p.w), 1.884467e19) : 1e-20;
+    // The rasteriser takes positions on a 1/16-pixel grid, dropping the rest; pixel centres sit at
+    // the half. Xbox Direct3D's viewport offset is its integer pixel + 0.53125 (half a step over
+    // the centre) so the drop rounds: an edge at 0.53125 lands on pixel 0's centre and covers it.
+    vec2 xy = floor(p.xy * 16.0) / 16.0;
+    // A four-sample view, SQUARE_OFFSET_4, takes each pixel's samples at its corner and half a
+    // pixel on, where Xbox Direct3D puts them: its viewport offset there is the integer
+    // pixel + 0.03125, not + 0.53125, so a sample lands where a one-sample view of the same memory
+    // has that sample's pixel centre.
+    if ((pc.flags & 16384u) != 0u) xy += 0.25;
+    // An edge through the surface's first pixel centres, Direct3D's 0 there, covers that row or
+    // column whole at the card's size, the centre being on it.
+    if (widened) {
+        // A line is as wide as SET_LINE_WIDTH across its minor axis, as Kelvin's aliased lines are:
+        // its ends cut square, not capped.
+        const vec2 other = transformed[(pc.vertex_base + (far_end ? segment.x : segment.y)) * 9u].xy;
+        const bool x_major = abs(other.x - p.x) >= abs(other.y - p.y);
+        if ((pc.flags & 32u) != 0u) {
+            if (x_major && xy.x == 0.5) xy.x = 0.0;
+            if (!x_major && xy.y == 0.5) xy.y = 0.0;
+        }
+        const float toward = corner == 0u || corner == 3u || corner == 5u ? -1.0 : 1.0;
+        if ((pc.flags & 256u) != 0u) {
+            // A smoothed line, SET_LINE_SMOOTH_ENABLE, covers a rectangle as wide as SET_LINE_WIDTH
+            // about it, and each pixel by how much of it lies inside.
+            const vec2 along = (far_end ? xy - other : other - xy);
+            const vec2 across = dot(along, along) > 1e-12 ? normalize(vec2(-along.y, along.x)) : vec2(0.0, 1.0);
+            const float reach = 0.5 * pc.line_width + 1.0;
+            xy += across * (toward * reach);
+            v_line = toward * reach;
+        } else {
+            const float side = toward * 0.5 * pc.line_width;
+            xy += x_major ? vec2(0.0, side) : vec2(side, 0.0);
+            v_line = 0.0;
+        }
+    } else if ((pc.flags & 32u) != 0u) {
+        xy = mix(xy, vec2(0.0), equal(xy, vec2(0.5)));
+    }
+    if (!widened) v_line = 0.0;
+    vec2 ndc = vec2(2.0 * xy.x / pc.surface_size.x - 1.0,
+                    2.0 * xy.y / pc.surface_size.y - 1.0);
+    // The rasteriser clips what lies in front of z = 0 or beyond the depth buffer's range, or, with
+    // the clip range clamped, clamps it. A w-buffer's too: its depth is w, but z is still the near
+    // and far planes.
+    float depth_scale = pc.depth_format == 1u ? 65535.0 : 16777215.0;
+    float z = p.z / depth_scale + pc.depth_bias;
+    // The clip range culls give or take a unit, and over the buffer's whole range the rasteriser's
+    // clip stands for it: a depth within a unit past either end of the buffer lies on that end,
+    // counted in the buffer's units.
+    const float units = p.z + pc.depth_bias * depth_scale;
+    if (units > depth_scale && units <= depth_scale + 1.0) z = 1.0;
+    else if (units < 0.0 && units >= -1.0) z = 0.0;
+    // NVIDIA's rasterizers take a clip w near 1e-20 as a larger one, drawing the primitive shrunk about the
+    // center. Scaling the whole position by 2^40 keeps the same projection and interpolation, with w at
+    // least 1.1e-8.
+    const float host_w_scale = 1099511627776.0;
+    gl_Position = vec4(ndc, z, 1.0) * (w * host_w_scale);
+#ifdef NVXX_STEREO
+    if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)
+        gl_Position.x += pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) * host_w_scale;
+#endif
+    v_w = w;
+    // Points take SET_POINT_SIZE, a POINT polygon mode's too, or with SET_POINT_PARAMS_ENABLE the
+    // transform's size for the vertex.
+    gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;
+    v_diffuse = transformed[at + 1u];
+    v_specular = transformed[at + 2u];
+    v_diffuse_flat = v_diffuse;
+    v_specular_flat = v_specular;
+    v_fog = transformed[at + 3u];
+    v_tex0 = transformed[at + 4u];
+    v_tex1 = transformed[at + 5u];
+    v_tex2 = transformed[at + 6u];
+    v_tex3 = transformed[at + 7u];
+}

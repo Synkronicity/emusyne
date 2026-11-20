@@ -10,6 +10,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         file \
+        glslc \
         libasound2-dev \
         libdbus-1-dev \
         libegl1-mesa-dev \
@@ -55,5 +56,18 @@ RUN curl -L \
     && rm -rf "/tmp/SDL3-${SDL3_VERSION}" /tmp/sdl3-build "/tmp/SDL3-${SDL3_VERSION}.tar.gz"
 
 ENV PKG_CONFIG_PATH="/opt/sdl3/lib/pkgconfig"
+
+# Upstream Clang 22 from apt.llvm.org (Ubuntu's clang is too old for the SH4/SH2 preserve_none fast
+# dispatch the project's hard guard requires) + libc++ (the project builds against libc++ on macOS and
+# the Windows llvm-mingw build; libstdc++ trips an incomplete-type std::vector instantiation libc++ accepts).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gnupg lsb-release software-properties-common \
+    && curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh \
+    && chmod +x /tmp/llvm.sh \
+    && /tmp/llvm.sh 22 \
+    && apt-get install -y --no-install-recommends libc++-22-dev libc++abi-22-dev \
+    && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh \
+    && ln -sf /usr/bin/clang-22 /usr/local/bin/clang \
+    && ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
 
 WORKDIR /work

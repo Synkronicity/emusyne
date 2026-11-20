@@ -1,0 +1,39 @@
+# Lean x86-64 Linux image for building + testing emusyne-headless with upstream Clang >= 21
+# (the SH4/SH2 cached dispatch requires it; the GUI is skipped via -DEMUSYNE_BUILD_GUI=OFF, so no
+# SDL3/X11/Vulkan). Primary use: validate the SH4 MIR JIT codegen on x86-64 (System V ABI) via
+# sh4-mir-selftest, isolated from the Windows (Win64 ABI) boundary.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        file \
+        git \
+        gnupg \
+        lsb-release \
+        ninja-build \
+        python3-venv \
+        software-properties-common \
+    && rm -rf /var/lib/apt/lists/*
+
+# Upstream Clang 21 from apt.llvm.org (Ubuntu's clang is too old for preserve_none) + libc++ (the project
+# builds against libc++ on macOS and in the Windows llvm-mingw build, so use it here too -- libstdc++ trips
+# an incomplete-type std::vector instantiation that libc++ accepts).
+RUN curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh \
+    && chmod +x /tmp/llvm.sh \
+    && /tmp/llvm.sh 21 \
+    && apt-get install -y --no-install-recommends libc++-21-dev libc++abi-21-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /tmp/llvm.sh \
+    && ln -sf /usr/bin/clang-21 /usr/local/bin/clang \
+    && ln -sf /usr/bin/clang++-21 /usr/local/bin/clang++
+
+# CMake >= 3.31 (matches the project's floor; Ubuntu's apt cmake is older) + ninja.
+RUN python3 -m venv /opt/cmake \
+    && /opt/cmake/bin/pip install --no-cache-dir "cmake>=3.31" ninja
+ENV PATH="/opt/cmake/bin:${PATH}"
+
+WORKDIR /work

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark of emusyne-gui/res/icon/emusyne.svg (its 100 units at 0.8, centered), inside the 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:scaleX="0.8" android:scaleY="0.8" android:translateX="14" android:translateY="14">
+        <path android:pathData="M28,50 L57,50" android:strokeColor="#E2B54A" android:strokeWidth="6.5" />
+        <path
+            android:pathData="M56.5,50 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0 M59.9,50 a2.1,2.1 0 1,0 4.2,0 a2.1,2.1 0 1,0 -4.2,0"
+            android:fillColor="#E2B54A"
+            android:fillType="evenOdd" />
+        <path
+            android:pathData="M50,31 L50,39 L72,39 L72,22 L28,22 L28,78 L72,78 L72,61 L50,61 L50,69"
+            android:strokeColor="#E8EAF0"
+            android:strokeWidth="6.5" />
+    </group>
+</vector>

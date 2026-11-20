@@ -10,7 +10,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: macos-15
 
     steps:
     
@@ -21,9 +21,11 @@ jobs:
       run: git submodule update --init --recursive
 
     - name: Install dependencies
-      run: brew install cmake ninja sdl3
+      # vulkan-headers + vulkan-loader = the Vulkan SDK pieces find_package(Vulkan) needs; molten-vk is the
+      # ICD that runs Vulkan on Metal; shaderc provides glslc (the offline shader compiler the build requires).
+      run: brew install llvm cmake ninja sdl3 vulkan-headers vulkan-loader molten-vk shaderc
 
-    - name: Build macOS x64 artifacts
+    - name: Build macOS arm64 artifacts
       shell: bash
       run: |
         set -euo pipefail
@@ -34,36 +36,40 @@ jobs:
         for preset in macos-debug macos-release; do
           config=${preset#macos-}
           build_dir="cmake-build-${preset}"
-          app_dir="${build_dir}/jocasta-gui"
+          app_dir="${build_dir}/emusyne-gui"
           package_dir="${app_dir}/package"
-          artifact="${GITHUB_WORKSPACE}/artifacts/jocasta-gui-macos-x64-${config}.tar.gz"
+          artifact="${GITHUB_WORKSPACE}/artifacts/emusyne-gui-macos-arm64-${config}.tar.gz"
 
           cmake --preset "${preset}" \
-            -DJOCASTA_LOCAL_LIBS_DIR="${sdl_prefix}" \
-            -DJOCASTA_SDL3_LIBRARY="${sdl_prefix}/lib/libSDL3.dylib"
-          cmake --build "${build_dir}" --target jocasta-gui
+            -DEMUSYNE_LOCAL_LIBS_DIR="${sdl_prefix}" \
+            -DEMUSYNE_SDL3_LIBRARY="${sdl_prefix}/lib/libSDL3.dylib"
+          cmake --build "${build_dir}" --target emusyne-gui el1-preflight-tests el1-audit-tests
+          ctest --test-dir "${build_dir}" --output-on-failure -L offline
 
           rm -rf "${package_dir}"
           mkdir -p "${package_dir}"
-          cp -f "${app_dir}/jocasta-gui" "${package_dir}/"
+          cp -f "${app_dir}/emusyne-gui" "${package_dir}/"
           cp -f -L "${sdl_prefix}/lib/libSDL3.0.dylib" "${package_dir}/"
 
           while IFS= read -r dep; do
             case "${dep}" in
               *libSDL3*.dylib)
-                install_name_tool -change "${dep}" "@executable_path/libSDL3.0.dylib" "${package_dir}/jocasta-gui"
+                install_name_tool -change "${dep}" "@executable_path/libSDL3.0.dylib" "${package_dir}/emusyne-gui"
                 ;;
             esac
-          done < <(otool -L "${package_dir}/jocasta-gui" | awk 'NR > 1 {print $1}')
+          done < <(otool -L "${package_dir}/emusyne-gui" | awk 'NR > 1 {print $1}')
 
-          file "${package_dir}/jocasta-gui"
-          otool -L "${package_dir}/jocasta-gui"
-          (cd "${package_dir}" && cmake -E tar czf "${artifact}" --format=gnutar -- jocasta-gui libSDL3.0.dylib)
+          # Dependency rewriting invalidates the build signature. Preserve HVF access.
+          codesign --force --sign - --entitlements emusyne-host/hvf/el1.entitlements "${package_dir}/emusyne-gui"
+
+          file "${package_dir}/emusyne-gui"
+          otool -L "${package_dir}/emusyne-gui"
+          (cd "${package_dir}" && cmake -E tar czf "${artifact}" --format=gnutar -- emusyne-gui libSDL3.0.dylib)
         done
 
-    - name: Upload macOS x64 artifacts
+    - name: Upload macOS arm64 artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: jocasta-gui-macos-x64
-        path: artifacts/jocasta-gui-macos-x64-*.tar.gz
+        name: emusyne-gui-macos-arm64
+        path: artifacts/emusyne-gui-macos-arm64-*.tar.gz
         if-no-files-found: error

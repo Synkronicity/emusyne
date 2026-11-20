@@ -1,0 +1,56 @@
+#pragma once
+#include "helpers/int.h"
+#include <array>
+#include <functional>
+#include <span>
+#include <string>
+
+namespace XBOX {
+// A game disc's title: default.xbe in the root of its XDVDFS game partition, descriptor at
+// sector 32, "MICROSOFT*XBOX*MEDIA"; the title ID and name its certificate carries.
+struct title_info {
+    u32 id{};
+    std::string name;
+    // The title draws anamorphic 16:9 when the dashboard's video setting is Widescreen (as the
+    // dashboard and the kernel's boot animation do); otherwise it draws 4:3 whatever the setting.
+    bool widescreen{};
+    // The regions its certificate allows the title to run in: 1 North America, 2 Japan, 4 Europe and
+    // the rest of the world, as an EEPROM's region bits.
+    u32 regions{};
+    // The certificate's signature key (+C0h) and its alternate title IDs (+5Ch, 0 for none) with their
+    // signature keys (+D0h).
+    std::array<u8, 16> signature_key{};
+    std::array<u32, 16> alternate_ids{};
+    std::array<std::array<u8, 16>, 16> alternate_signature_keys{};
+};
+title_info read_disc_title(const u8 *partition, u64 size);
+using partition_reader = std::function<bool(u64 offset, void *out, u64 bytes)>;
+title_info read_disc_title(const partition_reader &read, u64 size);
+
+// Written in RAM, never on the disc: the kernel checks the image as it loads it.
+struct code_site {
+    u32 address;
+    std::span<const u8> was, now;
+};
+struct title_fix {
+    const char *what;
+    std::span<const code_site> sites;
+};
+
+struct title_quirks {
+    // It draws anamorphic 16:9 when the dashboard's video setting is Widescreen.
+    bool widescreen{};
+    const char *widescreen_file{};
+    // Half-Life 2's collision code needs its doubles.
+    bool x87_follows_control_word{};
+    std::span<const title_fix> fixes;
+    // Samurai Shodown V needs the DVD's spin-up: its 33.5 MB image, loaded while the boot animation
+    // still holds its memory, leaves the animation's last effect none.
+    i8 drive_timing{-1};
+    // The variable its own vblank handler paces its flips by, in vblanks a frame (1 or 2), where it flips by itself:
+    // its own 30 a second. Held in the push buffer, the frame reads to the title as a GPU over its time and its
+    // dynamic resolution falls to its floor.
+    u32 flip_interval{};
+};
+title_quirks quirks_of(u32 title_id);
+}

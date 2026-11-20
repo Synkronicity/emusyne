@@ -1,0 +1,705 @@
+#pragma once
+#include <functional>
+#include <optional>
+
+#include <array>
+#include <atomic>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+#include <thread>
+#include <mutex>
+#include <chrono>
+#include <condition_variable>
+#include "helpers/input_record.h"
+#include <unordered_map>
+
+#include "full_sys.h"
+#include "helpers/int.h"
+#include "component/cpu/x86/diagnostics/runtime_profile_config.h"
+#include "component/cpu/x86/diagnostics/state_trace.h"
+#include "component/cpu/x86/diagnostics/native_selection.h"
+#include "system/pc/pc_diagnostics.h"
+#include "system/xbox/xbox_auto_scale.h"
+#include "app_settings.h"
+#include "benchmark.h"
+#include "bios_service.h"
+#include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
+#include "console_ui.h"
+#include "xbox_saves_page.h"
+
+bool system_accepts_filename(jsm::systems sys, const char *filename);
+// Whether this frontend has what an option needs (its required_capability_id).
+bool frontend_capability_available(catalog_id capability, AppSettings &settings, bool fragment_stores_atomics);
+
+enum managed_window_kind {
+    mwk_main,
+    mwk_playback,
+    mwk_opts,
+    mwk_other,
+    mwk_debug_console,
+    mwk_debug_log,
+    mwk_debug_trace,
+    mwk_debug_sound,
+    mwk_debug_image,
+    mwk_debug_disassembly,
+    mwk_debug_events,
+    mwk_debug_memory,
+    mwk_debug_dbglog,
+    mwk_debug_source_list
+};
+
+struct managed_window {
+    u32 enabled{};
+    u32 id{};
+    enum managed_window_kind kind{};
+    u8 debug_cost{}; // debug_view_cost of the underlying view: only DVCOST_HEAVY forces global do_debug
+    char ini_key[32]{};
+    char name[200]{};
+};
+
+#define MAX_MANAGED_WINDOWS 100
+struct managed_windows {
+    struct managed_window items[MAX_MANAGED_WINDOWS]{};
+    u32 num=0;
+};
+
+struct RenderResources;
+namespace PC { struct glide_lfb_request; }
+class AppSettings;
+// The Xbox's render scale setting for every game (game_id empty) or one game's own (its settings id; -1: none, it
+// follows every game's), with xbox_catalog.cpp's values (0 Auto (Performance), 99 Auto (Quality), 1-8 a whole
+// multiple, 109 3/2, 110 5/3); choosing one (-1 for a game: back to Default); a value as the menus name it, with
+// the scale now where it is the running game's (game_id).
+int xbox_render_scale_setting(AppSettings &settings, const std::string &game_id);
+void set_xbox_render_scale_setting(AppSettings &settings, const std::string &game_id, int value);
+std::string xbox_render_scale_name(AppSettings &settings, const std::string &game_id, int value);
+// The Xbox's scaling to the window: 0 Sharp bilinear, 1 Bilinear, 2 Nearest neighbour (xbox_catalog.cpp).
+int xbox_scaling_setting(AppSettings &settings);
+void set_xbox_scaling_setting(AppSettings &settings, int value);
+// A game's frame limit, kept per game: 0 the display's (xbox_display_frame_limit), 1 60 a second, 2 30, 3 none.
+int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id);
+void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value);
+// The vblanks a frame the display's own limit holds a machine of that frame rate to: 0 unless the display takes
+// a frame every two to four vblanks (Gamescope's frame limit at 30 over a 60 Hz machine; only Gamescope says).
+int xbox_display_frame_limit(double machine_fps);
+// The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
+int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
+struct imgui_emusyne_app {
+    bool window_steal_input{false};
+    void render_source_list_view(bool update_dasm_scroll);
+    managed_windows windows{};
+    // Master debug toggle: one switch that closes every open debug window + turns tracing off, and on the
+    // next press reopens exactly the same views with the same settings (do_debug). Stash = the window ids
+    // that were open + whether heavy tracing was on, captured at suspend time.
+    bool debug_suspended{};
+    u32 debug_stash_ids[MAX_MANAGED_WINDOWS]{};
+    u32 debug_stash_count{};
+    bool debug_stash_trace{};
+    void toggle_all_debug();
+    managed_window *register_managed_window(u32 id, enum managed_window_kind kind, const char *name, u32 default_enabled);
+    void set_managed_window_enabled(managed_window *mw, bool enabled);
+    bool begin_managed_window(managed_window *mw, const char *name, ImGuiWindowFlags flags = 0);
+    void do_setup_onstart();
+    void parse_command_line(int argc, char **argv);
+    int do_setup_before_mainloop();
+    void mainloop(ImGuiIO& io);
+    // What every frame ends with, a full-screen or console one too: the guest's switch-off and the dialogs.
+    void end_frame_ui();
+    // The on-boot action a load takes: without the full GUI, a game always plays (no Play button to press).
+    [[nodiscard]] AppSettings::OnBootAction on_boot_action() const;
+    void render_first_run_screen(); // first-launch Installed/Portable profile picker (full-window mode)
+    void render_perf_advice_modal(); // "running below full speed" advisor (CPU/GPU-bound recommendations)
+    void render_spatial_sound_hint(); // Windows: an Xbox game on headphones without spatial sound, once ever
+    void render_cpu_profile_controls();
+    std::string cpu_profile_error;
+    void at_end();
+    void load_path_for_system(jsm::systems system, const char *path, bool is_folder);
+    // `media`: launch media to run in the machine instead of what it last had in that slot (an Xbox
+    // game disc opened in the last Xbox machine).
+    void load_machine_bundle(const char *path, const char *media = nullptr);
+    // The most recently used saved machine of `system` (File → Recent's machines), or empty.
+    [[nodiscard]] std::string recent_machine_for(jsm::systems system);
+    // Whether `path` is media an Xbox runs (a game disc), not the machine itself (its hard disk).
+    [[nodiscard]] bool xbox_game_media(const char *path) const;
+    // Post-load housekeeping (apply core options, layout, Recent, on-boot action). Split out of
+    // load_path_for_system so it can run either inline (instant load) or once an incremental CHD
+    // decode finishes. Deferred via pending_post_load while a disc is still decoding.
+    void finish_load_post_steps(jsm::systems system, const char *path, bool is_folder);
+    struct PendingPostLoad { jsm::systems system{}; std::string path; bool is_folder = false; bool active = false; } pending_post_load;
+    bool draw_load_progress_bar(float frac, const char *label, const char *verb = "Loading");
+    // The Xbox renderer's generic pipelines, built before the machine runs: true (drawing the
+    // progress) while they are, so the main loop holds the machine.
+    bool preparing_xbox_shaders();
+    // Record a just-loaded medium in the shared frontend state (Recent list, last-used dir,
+    // initial-media path). Called by every load path so they all populate Recent identically.
+    void remember_media(jsm::systems system, const char *path, bool is_folder);
+    // Live-swap a medium into a specific IO slot of the RUNNING system (no reset), then remember
+    // it. Used by the "Swap media" menu and the Media window's Insert buttons.
+    void load_media_into_slot(physical_io_device &pio, const char *path);
+    void boot_bios_for_system(jsm::systems system);
+    // `configuration`: the machine actually starting (a machine bundle's own); otherwise the
+    // machine configured in Settings.
+    bool check_required_bios_or_warn(jsm::systems system,
+                                     const resolved_machine_configuration *configuration = nullptr);
+    void render_bios_warning();
+    // Surfaces a failed machine load.
+    void render_load_error();
+    void render_machine_stopped();
+    void resume_after_bios_download();
+    void invalidate_save_manager_cache();
+    void do_play();
+    void start_machine_import(std::string source, std::string destination, std::string slot_id, u64 disk_size);
+    bool tick_machine_import();
+    enum class xbox_disk_answer { new_or_keep, use_xemu, cancel };
+    void render_xbox_disk_choice();
+    void answer_xbox_disk_choice(xbox_disk_answer answer);
+    static const char *xbox_disk_choice_text(bool change);
+    static const char *xbox_disk_answer_label(xbox_disk_answer answer, bool change);
+    // The Xbox's own hard disk: Xbox.qcow2 in the saves folder's Xbox folder.
+    static std::string own_xbox_machine_path(const AppSettings &settings);
+    void open_xbox_disk_change();
+    [[nodiscard]] bool can_change_xbox_disk() const;
+    void do_pause();
+    // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
+    [[nodiscard]] bool guest_has_keyboard() const;
+    // The guest has the mouse (captured): the window's own mouse use stands down.
+    [[nodiscard]] bool guest_has_mouse() const;
+    void do_power_off(bool keep_machine = true); // false: the caller closes or replaces the machine next
+    // Closes the machine: its core is destroyed a frame later (reap_fsys), once the GPU is done with it.
+    void close_machine();
+    bool reconfigure_powered_off_machine(std::string_view field_id, std::string_view value);
+    // The powered-off machine made again from `request` (its media, peripherals, bundle and shared
+    // folder kept): reconfiguration, and the next power-on of a machine that ran in a resident VM.
+    void rebuild_powered_off_machine(const machine_construction_request &request);
+    void render_debug_views(ImGuiIO& io, bool update_dasm_scroll, u64 cur_time);
+    void render_memory_view();
+    void render_event_view();
+    void render_image_views(ImGuiIO& io);
+    void render_command_list_views();
+    void render_dbglog_views(bool update_dasm_scroll, u64 cur_time);
+    void render_trace_view(bool update_dasm_scroll);
+    void render_console_view(bool update_dasm_scroll);
+
+    void render_waveform_view(struct WVIEW &wview, u32 num);
+    void render_waveform2_view(struct W2VIEW &wview, u32 num);
+    void render_disassembly_views(bool update_dasm_scroll);
+    void render_disassembly_view(struct DVIEW &dview, bool update_dasm_scroll, u32 num);
+    void render_dbglog_view(struct DLVIEW &dview, bool update_dasm_scoll, u64 cur_time, managed_window *mw);
+    void render_main_menu_bar();
+    void render_managed_window_toggles(bool as_menu);
+    void render_window_manager();
+    void render_w2_tex(debug::waveform2::view_node &node);
+    void render_w2_node(debug::waveform2::view_node &node, u32 &idpush);
+    void render_w2_node_line(debug::waveform2::view_node &node, u32 &idpush);
+
+    struct vk_context *device{}; // the Vulkan context (named 'device' to share UI call sites)
+    void *nearest_sampler{}; // passed to render_emu_window (no-op push under Vulkan)
+    void platform_setup(struct vk_context *in_vk);
+    // The Dreamcast's host renderer (dc_host_renderer_vk.h): Holly hands it each render as the machine runs,
+    // and the window shows its display (show_host_display).
+    struct dc_host_renderer *dc_host{};
+    void *dc_host_core{};  // the machine it draws for
+    bool dc_show_sw{false};
+    // With the machine's thread stopped, or on the thread that runs it: the renderer takes the machine's
+    // renders (attach), or the machine's own scanout shows again, with everything drawn in VRAM (detach).
+    void attach_dc_host();
+    void detach_dc_host();
+    // The renderer's settings from the Dreamcast's options and the window, each frame.
+    void follow_dc_settings();
+    void render_dc_gpu_view();
+    struct NVxx_renderer *xbox_renderer{};
+    void *xbox_hw_ds{};
+    void *xbox_hw_view{};
+    void render_xbox_gpu_view();
+    // The performance line under the display (the Xbox's, for now): host and guest frame rates, speed,
+    // and each emulated frame's CPU and GPU time against its real-time budget.
+    void update_perf_line();
+    void tick_perf_log(const ImGuiIO &io);
+    [[nodiscard]] std::string perf_log_file() const;
+    void open_perf_log_folder() const;
+    struct pc_glide_renderer *pc_renderer{};
+    // Second renderer instance backing the Render Inspector's debug view (triangle filter /
+    // history scrubbing) so the live play-window render stays untouched — the PC analogue of
+    // the DC/PS1 software debug paths.
+    struct pc_glide_renderer *pc_debug_renderer{};
+    void *pc_glide_debug_ds{};
+    void *pc_glide_debug_view{};
+    void *pc_glide_debug_depth_ds{};
+    void *pc_glide_debug_depth_view{};
+    void *pc_glide_ds{};
+    void *pc_glide_view{};
+    void *pc_glide_depth_ds{};
+    void *pc_glide_depth_view{};
+    void *pc_glide_texture_ds{};
+    void *pc_glide_texture_view{};
+    void *pc_glide_core{};
+    // The GeForce3's Kelvin renderer: recorded commands drawn into the card's VRAM whenever the
+    // card needs them there (under EL1 through the nvxx_flush host service, installed beside Glide's).
+    struct NVxx_host_renderer *gf3_renderer{};
+    void attach_gf3_renderer(void *pc_core);
+    // The Xbox's NV2A under the emulation thread: drawn by the shared host renderer into guest RAM,
+    // shown by the scanout (with the video overlay), as in headless.
+    struct NVxx_host_renderer *xbox_host_renderer{};
+    void *xbox_host_renderer_core{};  // the machine it draws for
+    void retire_xbox_host_renderer(); // deletes it with its display imports and inspector frames
+    // The Xbox's Render Inspector (xbox_render_inspector.cpp): the frames the host renderer keeps while
+    // it is open, drawn again with chosen commands on a renderer of its own, its buffers and textures,
+    // and the selected draw's programs.
+    struct xbox_inspector_state *xbox_inspector{};
+    void render_xbox_inspector();
+    void destroy_xbox_inspector();
+    void forget_xbox_inspector_frames();  // its machine's renderer going
+    // Under dynamic timing the host renderer composes the display itself, and this window shows its
+    // newest frame from an image of its own, copied on the GPU: each of the renderer's display slots
+    // imported into this device (by the slot image's generation) only to copy from, in the command
+    // buffer of the frame that first shows it, and the slots the last frames copied from released
+    // once those frames are done on the GPU (three frames on: two in flight, then this one). The
+    // window does not sample the slots themselves: Metal keeps another device's texture resident
+    // for work that names it, as a copy does, but not for a draw that reaches it through an argument
+    // buffer once its renderer leaves it alone (a pause); the GPU faulted, this device was lost and
+    // the window froze while the machine ran on.
+    struct host_display_import {
+        u64 generation{};
+        void *image{};  // VkImage
+        void *memory{}; // VkDeviceMemory, imported (a file descriptor's)
+    };
+    std::array<host_display_import, 6> host_display_imports{};
+    struct host_display_image {
+        void *image{}, *allocation{}, *view{}, *descriptor{};  // VkImage, VmaAllocation, VkImageView, ImGui's VkDescriptorSet
+        u32 width{}, height{}, levels{1};
+        u32 prescale{1};  // the frame's pixels each this many across and down (Sharp bilinear: show_host_display)
+        bool nearest{}, written{};
+        u64 sequence{};  // the display frame it holds (0: none yet)
+    } host_display_copy;
+    void *host_display_source{};  // VkImage: the slot to copy from this frame, when a new frame came
+    u64 host_display_source_sequence{};
+    std::array<int, 3> host_display_held{-1, -1, -1};
+    u64 host_display_frames{};
+    void *host_display_ds{};  // the image to show this frame
+    std::optional<jsm::systems> host_display_owner;  // the system whose renderer's slots are held and imported
+    void show_host_display();
+    // The running system's host renderer (the Xbox's, the Dreamcast's): whether it shares its display with
+    // this window; its newest frame, held; a held slot back; and its frames copied into the machine's
+    // display buffers instead (a display this window cannot import).
+    bool host_display_sharing() const;
+    bool acquire_host_display(struct host_shown_display &shown);
+    void release_host_display_slot(u32 slot);
+    void stop_sharing_host_display();
+    bool follows_xbox_frames() const; // the window draws when the Xbox's display has a new frame
+    bool host_display_new_frame() const { return host_display_source != nullptr; }
+    bool paces_xbox_display() const;  // the window's frames present late in a refresh (vulkan_main)
+    // Waits for the Xbox's newest frame to be one composed since `since`, until `until` at the
+    // latest (the window's frame shows it).
+    void wait_xbox_display(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until);
+    void follow_xbox_timing();
+    void follow_xbox_render_scale();
+    u32 xbox_scale_pending{}, xbox_scale_held{};  // the scale the window asks for, and for how many frames
+    XBOX::auto_scale xbox_auto_scale;  // Render scale Auto's state
+    void follow_pc_timing();
+    u32 pc_timing_generation{~0u}; // the PC's timing_generation the mouse feed follows
+    u32 xbox_timing_generation{~0u}; // the machine's timing_generation the display follows
+    bool make_host_display_image(u32 width, u32 height, u32 levels, bool nearest);
+    // Records the copy show_host_display asked for into the frame's command buffer (a
+    // VkCommandBuffer), ahead of its drawing.
+    void record_host_display_copy(void *command);
+    void release_host_display();
+    void destroy_host_display_imports();
+    u64 pc_glide_sequence{};
+    bool pc_glide_presenting{};
+    void render_pc_glide_view(bool render_debug = true);
+    void update_pc_glide_output_views();
+    void render_pc_vga_view();
+    bool execute_pc_lfb_access(PC::glide_lfb_request &request);
+    bool dispatch_pc_lfb_access(PC::glide_lfb_request &request);
+    void service_pc_lfb_access();
+
+    full_system* create_fsys();
+    void wait_gpu_idle(); // block until the GPU is idle before destroying a core's textures (Vulkan)
+    void reap_fsys(); // delete cores deferred from a prior frame's switch, once the GPU is idle
+    std::vector<full_system*> fsys_to_delete; // deferred so an in-flight frame's draw data never references freed textures
+
+    int done_break = 0;
+    bool last_frame_was_whole = false;
+    bool playing = true;
+    bool done = false;
+    bool needs_first_run = false; // no profile found at startup -> show the Installed/Portable picker
+    bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
+    int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
+    bool startup_has_load = false;
+    bool startup_boot_bios = false;
+
+    // Performance advisor: rolling per-frame emulation (CPU) + DC-render (GPU) times, and a once-per-session
+    // modal when running sustainedly below the GUEST refresh (60 NTSC / 50 PAL), recommending CPU/GPU fixes.
+    double perf_emu_ms = 0.0, perf_gpu_ms = 0.0;
+    double perf_slow_secs = 0.0;
+    double perf_advice_fps = 0.0; // the rate measured when the advisor armed (its modal pauses the machine)
+    bool perf_advice_show = false;
+    bool spatial_hint_checked = false; // asked once a session, when an Xbox game first plays
+    bool spatial_hint_show = false;
+    bool perf_advice_dont_show = false; // modal checkbox: persist a per-system suppression on close
+    int perf_bottleneck = 0; // 0 = CPU (emulation), 1 = GPU (render)
+    std::set<jsm::systems> perf_advice_shown_run; // systems already advised this run (once per system per run)
+    bool startup_load_folder = false;
+    enum jsm::systems startup_load_system{};
+    enum jsm::systems startup_bios_system{};
+    char startup_load_path[1024]{};
+    char startup_machine_path[1024]{};
+
+    // Deterministic input recording (see helpers/input_record.h). --rtc pins the emulated RTC at
+    // boot; --record logs each frame's input (run-length encoded, RTC-stamped) to a .einp file so a
+    // real hand-played session replays deterministically in headless (--replay) from cold boot.
+    i64 startup_rtc_epoch = -1;
+    char startup_record_path[1024]{};
+    std::vector<std::pair<std::string, std::string>> startup_resource_bindings;
+    void *rec_file = nullptr;          // FILE* (kept void* to avoid <cstdio> in the header)
+    std::string rec_cur_spec;          // input spec of the currently-open run
+    unsigned long long rec_run_frames = 0;
+    i64 rec_cur_rtc = -1;
+    input_record_header record_topology;
+    std::vector<input_record_line> record_chassis_states;
+    void record_frame_input(unsigned nframes); // append nframes of the current input (RLE), after advance
+    std::string record_controller_field();
+    // The controller field as the machine sampled it for the frame being recorded (XBOX::core::input_latched);
+    // empty for a core that reads its controllers live.
+    std::optional<std::string> latched_controller_field;
+    void record_flush_input_run();
+    bool record_begin(const char *media_path);
+    void start_gui_input_recording();
+    bool apply_port_device_type(device_instance_id parent_id, std::string_view port_id,
+        std::string_view device_type_id);
+    bool apply_peripheral_profile(const peripheral_profile &profile);
+    bool insert_media_with_recording(physical_io_device &pio, const char *path, bool is_folder);
+    void eject_media_with_recording(physical_io_device &pio);
+    void record_finish();              // flush the final run + close the file (on exit)
+
+    // --replay: drive fsys->io from a .einp recording instead of live host input (deterministic
+    // measurement / regression). Reuses the record format; walks the RLE body one frame at a time.
+    char startup_replay_path[1024]{};
+    std::string replay_source_path;
+    std::vector<input_record_line> replay_body;
+    size_t replay_idx = 0;
+    unsigned long long replay_held = 0;
+    std::atomic<bool> replaying{false};
+    bool prepare_replay_frame();
+    void reset_on_emu_thread();
+    void advance_replay_frame();
+
+    // Standardized .zip benchmark (--benchmark / File->Benchmark). Runs the recording flat-out (no realtime
+    // pacing), render on/off per the zip metadata, collects per-frame host times, auto-terminates, and writes
+    // benchmark-result-*.txt. See benchmark.h.
+    char startup_benchmark_zip[1024]{};
+    std::optional<bool> pc_native_override, pc_async_override, pc_cfg_override, pc_kernel_hot_override;
+    std::optional<bool> pc_mir_upgrades_override;
+    std::optional<u32> pc_baseline_threshold_override;
+    std::optional<bool> pc_tiered_override;
+    std::optional<i32> pc_rotating_disk_override; // 1 5400rpm, 2 7200rpm
+    std::optional<u8> pc_x87_mode_override; // wins over a benchmark bundle's pinned x87_mode
+    std::optional<u32> pc_threshold_override, pc_instruction_override, pc_duration_override;
+    std::optional<X86::native_catalog_config> pc_catalog_override;
+    machine_runtime_config pc_runtime_override{};
+    std::string pc_machine_cpu_override;
+    std::string pc_board_override;
+    std::string pc_bios_override;
+    void apply_pc_execution_overrides(bool benchmark = false);
+#if defined(PC_BOARD_DIAGNOSTICS)
+    std::optional<PC::diagnostic_config> pc_diagnostic_override;
+#endif
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+    std::optional<X86::state_trace_config> pc_state_trace_override;
+    std::optional<X86::boundary_diagnostic_config> pc_boundary_override;
+    std::optional<X86::native_diagnostic_config> pc_native_diagnostic_override;
+#endif
+#if defined(PC_CI_RUNTIME_PROFILES)
+    std::optional<X86::runtime_profile_config> pc_profile_override;
+#endif
+#if defined(PC_MEMORY_TIMING)
+    std::string pc_memory_timing_path, pc_memory_timing_intervals;
+#endif
+    bool benchmark_mode = false;      // a flat-out zip/replay benchmark is running
+    bool bench_exit_on_end = false;   // quit the app when the run finishes (CLI --benchmark; false for the menu)
+    bool bench_saved_debug_trace = false;
+    bool bench_saved_debug_break = false;
+    benchmark_spec bench_spec;
+    // Opt-in macOS benchmark power policy. Boot/loading/compilation run at full power; the
+    // manifest's transition segment warms Low Power Mode before the measured steady segment.
+    bool bench_power_policy_active = false;
+    bool bench_power_lpm_active = false;
+    unsigned long long bench_power_transition_frame = 0;
+    unsigned long long bench_power_frames_seen = 0;
+    bool benchmark_power_policy_begin(benchmark_spec &spec);
+    void benchmark_power_policy_note_frame();
+    void benchmark_power_policy_restore();
+    std::vector<double> bench_frame_ms;   // per-frame host wall times (ms)
+    std::vector<double> bench_decode_ms;  // per-frame texture decode+upload time (present-skip)
+    // Per-frame parallel arrays (same length/order as bench_frame_ms) for post-hoc SEGMENTING: a segment is a
+    // slice [start,end) of these. emu/render are the present-skip decomposition (0 elsewhere); mcyc is the
+    // cumulative guest CPU-cycle count at each frame. board is the corresponding emulated-time domain,
+    // which differs only in the explicit dynamic-PC replay laboratory.
+    std::vector<double> bench_emu_ms, bench_render_ms;
+    std::vector<double> bench_gpu_ms, bench_submits;
+    std::vector<unsigned long long> bench_mcyc;
+    std::vector<unsigned long long> bench_board;
+    // The Xbox's frame records (XBOX::core::frame_stats), one each produced emu frame like bench_mcyc
+    // (worker-owned the same way): its timing (0 fixed clock, 1 paced, 2 uncapped; 255 none: a frame
+    // a stop cut short or a timing switch began), the CPU's cycles and its idle among them, board
+    // time and the frame's host run time, its guest flips, and how far the CPU fell behind board
+    // time in it (ms): in code, in the devices' turns after it, and the most on going idle.
+    struct bench_xbox_frame {
+        u64 cycles{}, idle{}, board_ns{}, run_ns{}, flips{};
+        double behind_code_ms{}, behind_gaps_ms{}, behind_at_idle_ms{};
+        u8 mode{255};
+        bool counted{true}; // XBOX::core::frame_record::counted
+    };
+    std::vector<bench_xbox_frame> bench_xbox_frames;
+    u64 bench_xbox_recorded = 0;
+    std::vector<unsigned long long> bench_glide_seq, bench_glide_triangles;
+    // Optional exact visual timeline for semantic bisection. The GUI thread hashes the PC VGA
+    // backing buffer and the rendered Glide target while it owns the corresponding emulated-frame
+    // token. Ordinary benchmarks leave this disabled and pay no readback/hash cost.
+    std::vector<u64> bench_vga_hash, bench_glide_hash;
+    std::vector<u64> bench_vga_dhash, bench_glide_dhash;
+    // Hash of the Glide frame's bottom eighth: a cinematic's subtitle strip, static while one
+    // line is up, so its changes time each dialogue line (PC_BENCH_FRAME_HASH).
+    std::vector<u64> bench_glide_subhash;
+    u64 bench_glide_subhash_last = 0;
+    std::vector<u32> bench_glide_hash_pixels;
+    bool bench_frame_hash_enabled = false;
+    u64 bench_frame_hash_start = 0, bench_frame_hash_end = UINT64_MAX;
+    u64 bench_frame_capture_start = UINT64_MAX, bench_frame_capture_end = 0;
+    u64 bench_frame_capture_every = 1;
+    u64 bench_glide_hash_sequence = UINT64_MAX, bench_glide_hash_last = 0;
+    u64 bench_glide_dhash_last = 0;
+    std::string bench_frame_capture_dir;
+    std::vector<unsigned long long> bench_cpu_instructions, bench_cpu_blocks;
+    std::vector<unsigned long long> bench_cpu_mode_instructions[4];
+    std::vector<unsigned> bench_cpu_mode_flags;
+    unsigned long long bench_cpu_instruction0 = 0, bench_cpu_block0 = 0;
+    u64 bench_cpu_mode0[4]{};
+    bool bench_cpu_profile_valid = false;
+    // Optional profiler alignment timeline. PC_BENCH_FRAME_TIMELINE=<csv> records one Unix wall-clock
+    // timestamp after each emulated frame, entirely in memory during the run, then writes it at finalize.
+    // This is deliberately emu-frame-domain data (including under gui_mt), unlike bench_frame_ms below.
+    std::vector<u64> bench_frame_wall_ns;
+    std::string bench_frame_timeline_path;
+    u64 bench_wall_run_start_ns = 0;
+    // gui_mt benchmark: bench_frame_ms holds GUI-thread inter-present intervals (displayed cadence), which
+    // live in GUI-iteration domain, NOT emu-frame domain (the emu worker fills bench_emu_ms/bench_mcyc per
+    // emu frame). bench_gui_emuframe[j] = emu frames produced when interval j was recorded -- maps each
+    // interval into emu-frame space so [segments] windows still select correctly.
+    std::vector<unsigned long long> bench_gui_emuframe;
+    u64 bench_gui_prev_ns = 0;  // previous GUI-iteration timestamp (gui_mt interval recording)
+    u64 mt_pace_next_ns = 0;    // gui_mt + fps_cap: emu worker's next frame deadline (worker-owned)
+    u64 bench_mc0 = 0, bench_board0 = 0;
+    unsigned long long bench_total_frames = 0;
+    unsigned long long bench_glide_seq0 = 0, bench_glide_triangles0 = 0;
+    u64 bench_t0_ns = 0, bench_prev_ns = 0;
+    double bench_emu_sum_ms = 0.0, bench_render_sum_ms = 0.0; // present-skip mode: CPU-emu vs GPU-render split
+    void benchmark_note_frame_wall();
+    void benchmark_note_guest_render();
+    void benchmark_note_pc_frame_hash(u64 frame);
+    void benchmark_fill_guest_render(benchmark_stats &stats, size_t start, size_t end) const;
+    void benchmark_fill_cpu_ledger(benchmark_stats &stats, size_t start, size_t end) const;
+    void benchmark_fill_xbox(benchmark_stats &stats, std::vector<std::pair<size_t, size_t>> ranges) const;
+    void benchmark_switch_options();
+    void start_benchmark(const char *zip_path, bool exit_on_end); // load zip -> resolve game -> boot -> replay (menu/CLI)
+    void finalize_benchmark();        // compute stats, write benchmark-result-*.txt, clear bench state
+    benchmark_stats bench_segment_stats(const std::string &name, size_t s, size_t e) const; // stats over frames [s,e)
+
+    // Independent session benchmark: log the CURRENT live (realtime-paced) game to a benchmark-result-*.txt,
+    // no zip/replay -- so a user can benchmark their own play. Toggled from the menu; collects per-frame host
+    // times + eq-MHz over the window, writes the txt when stopped. Separate from the zip flow above.
+    bool bench_session_active = false;
+    std::vector<double> bench_session_ms;
+    unsigned long long bench_session_mc0 = 0, bench_session_frames = 0;
+    u64 bench_session_t0_ns = 0;
+    void toggle_session_benchmark();  // start (arm collection) or stop (write result)
+
+    // GUI multithread (Windows-optimal): the emu thread runs advance_time ONLY (pure CPU, no Vulkan) and
+    // publishes a sealed snapshot; the GUI/main thread does the DC render + ImGui build + present (the only
+    // thread that touches Vulkan -> no cross-thread submit). The GUI-thread render reads live VRAM; versions
+    // track cache freshness, not immutable historical inputs. Gated (default off); headless never spins the
+    // worker. See emu_thread.h.
+    EmuThread emu_thread;
+    bool gui_mt = false;              // "Multi-thread UI/emulator cores": emu on its own thread, GUI thread renders+presents.
+    bool el1_requested{}, el1_installed{}, el1_preflight{};
+    std::atomic<bool> el1_stopped{false}, el1_failed{false};
+    // A debugger step (clocks, scanlines, frames) of an EL1 machine runs where its code does: inside EL1, on
+    // the emulation thread that owns the VM (a vCPU belongs to its thread). The GUI posts it here and waits
+    // (step_machine); the thread runs it at its next idle pass (run_el1_step). 1 = posted, 2 = done.
+    struct { u32 cycles{}, scanlines{}, frames{}; } el1_step;
+    std::atomic<int> el1_step_state{0};
+    void step_machine(u32 cycles, u32 scanlines, u32 frames);
+    void run_el1_step();
+                                      // Global setting mt_ui_split (default ON); env DC_GUI_MT forces it for the benchmark.
+    unsigned long long mt_pace_ns = 0; // emu-thread realtime pacing clock (live play): deadline of the next frame
+    std::atomic<unsigned long long> mt_prod{0}, mt_cons{0};    // produced / consumed frame counters (stats)
+    // Emu frames run (a benchmark's): mt_prod less the frames an uncapped Xbox ran without handing over
+    // (the GUI still held the last), which the benchmark's emu-frame arrays count too.
+    std::atomic<unsigned long long> mt_emu_frames{0};
+    std::atomic<unsigned long long> mt_emu_ns{0};              // last worker advance_time wall (feeds perf_emu_ms)
+    std::atomic<unsigned long long> mt_run_total_ns{0};        // every worker advance_time's wall, summed (per-frame costs)
+    std::atomic<bool> mt_replay_done{false};                   // emu thread exhausted the replay (benchmark finalize signal)
+    std::atomic<int> mt_ff{0};                                 // GUI-published fast-forward (emu pacer skips its sleep while held)
+    std::atomic<bool> mt_reset_requested{false};               // GUI-published chassis reset: the worker resets between frames
+    std::atomic<bool> mt_in_advance{false};                    // callback dispatch: true only while the worker owns advance_time()
+    // GUI writes live physical HID state; the PC worker latches it only at finish_frame. Replay input is
+    // worker-owned and never touched by the GUI while MT is active.
+    std::mutex pc_frame_input_mutex;
+    // PC LFB calls are synchronous from the guest's point of view, but their render/readback must remain on
+    // the GUI thread. The worker posts its stack-owned request here and sleeps until the GUI services it.
+    std::mutex pc_lfb_mutex;
+    std::condition_variable pc_lfb_cv;
+    PC::glide_lfb_request *pc_lfb_request{};
+    bool pc_lfb_pending{};
+    bool pc_lfb_done{};
+    bool pc_lfb_result{};
+    bool pc_lfb_shutdown{};
+    void emu_thread_produce();                                 // EmuThread body: one paced advance, handed over
+    void run_pc_mt_benchmark_batch();                          // present-skip throughput consumer (GUI/Vulkan thread)
+    // PC dynamic timing: the machine's board time is the host's, so it paces its own frames and
+    // produces audio at exactly the real rate; the frontend neither paces nor re-times it.
+    [[nodiscard]] bool pc_real_time() const;
+    // Any dynamic-timing machine: board time is the host's, so nothing may pace or hold it.
+    [[nodiscard]] bool real_time() const;
+    void run_dc_mt_benchmark_batch();                          // present-skip throughput consumer: the frame tokens
+    void run_xbox_mt_benchmark_batch();                        // render-off fixed-clock throughput consumer
+    void gui_mt_start();                                       // set the machine up + spawn the emu thread (idempotent)
+    void el1_start_failed(std::string reason);                 // a resident start that failed: why, for the log and the window
+    bool el1_stop_ends_app();                                  // a stopped resident run: true where Emusyne ends here
+    // An Xbox's emu thread waits for its renderer's generic pipelines: gui_mt_start set up
+    // everything else, and preparing_xbox_shaders starts it (start_emu_thread) once they are built.
+    bool emu_start_pending{};
+    void start_emu_thread();
+    void gui_mt_stop();                                        // park+join the emu thread
+
+    full_system* fsys = nullptr;
+    enum jsm::systems which;
+    AppSettings settings;
+    // A benchmark applies its pinned options as TRANSIENT overrides on `settings`, then restores this
+    // snapshot at finalize. It must NOT be restored mid-start_benchmark: frontend render options
+    // (oit_peel/force_32bit/ssaa/...) are read from `settings` per-frame during the run,
+    // and gui_mt is read once just after construction -- an early restore reverts all of
+    // them to the user's values, silently defeating the bundle's frontend pins.
+    AppSettings bench_saved_settings;
+    bool show_settings_window = false;
+    bool show_save_manager = false;
+    bool show_window_manager = false;
+    bool fullscreen_mode = false;
+    console_ui console; // the controller interface: alone, or under the full GUI
+    bool show_media = true; // the consolidated Media window (all drives)
+    bool share_folder_read_only = true; // shared folder: safe default, the guest cannot alter the host
+    bool show_core_options = false;
+    bool show_machine_configuration = false;
+    std::string applied_window_title;
+    // The interface theme (setting ui_theme): its colours, and the window's background behind the game.
+    static constexpr int ui_theme_day = 0, ui_theme_night = 1;
+    int applied_ui_theme = -1;
+    ImVec4 window_clear{0.03f, 0.03f, 0.035f, 1.0f};
+    void apply_ui_theme();
+    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=In Development
+    std::string pending_development_mode_id;   // a mode ID, or a hardware ID when the flag below is set
+    std::string pending_development_mode_label;
+    bool pending_development_hardware = false;
+    bool audio_needs_prime = false;           // prime_and_unlock() after first advance_time
+
+    double drive_lamp_until[3]{}; // floppy / hard disk / optical activity lamp hold-off
+    bool show_load_error = false;
+    // A saved machine to open (with this media) at the next frame, not inside a window's drawing.
+    struct { std::string machine, media; } pending_machine_open;
+    std::string load_error_title{};
+    std::string load_error_message{};
+    // A system off on this host's platform (core_mode_off_here) that a startup load names: says how to
+    // turn it on in the load-error window, where the GUI would otherwise exit. False for any other system.
+    bool refuse_off_on_host(jsm::systems system);
+    // The mode id refuse_off_on_host refused, while its load error shows: the error can turn it on.
+    std::string load_error_enable_mode{};
+    // The EL1 worker stopped on a failure while running: shown once, the machine paused.
+    bool show_machine_stopped = false, machine_stopped_reported = false;
+    std::string machine_stopped_message{};
+    std::string el1_failure_reason{}; // why the resident run could not start or stopped (el1_start_failed)
+    bool show_bios_warning = false;
+    jsm::systems bios_warning_system{}; // which system the warning modal is for (download target)
+    BiosDownload bios_download; // background on-demand BIOS fetch, driven from render_bios_warning()
+    enum class bios_resume_kind { none, boot, load_path, load_machine };
+    struct {
+        bios_resume_kind kind{bios_resume_kind::none};
+        jsm::systems system{};
+        std::string path;
+        bool is_folder{};
+        std::string media; // load_machine: the media it opens with (load_machine_bundle)
+    } bios_resume;
+
+    struct machine_import_job {
+        std::thread worker;
+        std::atomic<u64> bytes_copied{};
+        std::atomic<bool> cancel{};
+        std::atomic<bool> done{};
+        std::atomic<bool> succeeded{};
+        std::string source;
+        std::string destination;
+        std::string slot_id;
+        std::string error;
+        u64 disk_size{};
+        bool active{};
+    } machine_import;
+
+    struct {
+        bool open{};
+        bool change{};
+        std::string error;
+        std::string media;
+    } xbox_disk_choice;
+    std::string xbox_disk_override;
+    std::string pending_xbox_launch;
+    // A machine is built only once the one before it is torn down (reap_fsys, at the top of the next
+    // frame): its VM, memory, disc copies, renderer and files go first, then this starts the new one.
+    std::function<void()> start_after_reap;
+    bool wait_for_teardown(std::function<void()> start); // false: nothing waits to be torn down
+    void build_machine_bundle(const char *path, const struct machine_bundle_manifest &manifest,
+                              const std::string &media_path);
+
+    struct save_mgr_slot_cache {
+        bool populated = false;
+        bool attempted = false;
+        std::string timestamp;
+        std::unique_ptr<my_texture> thumb;
+    };
+    std::array<save_mgr_slot_cache, 10> save_manager_slot_cache{};
+    full_system *save_manager_cache_owner = nullptr;
+    bool save_manager_was_showing = false;
+
+    void render_settings_window();
+    void render_settings_page_general();
+    void render_settings_page_bios();
+    void render_settings_page_hotkeys();
+    void render_settings_page_input();
+    void render_settings_page_options();
+    void render_settings_page_compatibility();
+    void render_settings_page_dev();
+    void render_save_manager();
+    // The Xbox's game saves (xbox_saves_page): System > Xbox Saves.
+    void render_xbox_saves_window();
+    void render_xbox_save_manager();
+    void render_xbox_saves_page(xbox_saves_page &page);
+    xbox_saves_page xbox_saves;
+    bool show_xbox_saves{};
+    bool xbox_saves_was_showing{};
+    int xbox_saves_power{-1}; // the machine's power state when the list was read
+    xbox_saves_page xbox_save_manager{true};
+    bool show_xbox_save_manager{};
+    bool xbox_save_manager_was_showing{};
+    i32 xbox_save_manager_power{-1};
+    bool xbox_saves_title_data{}; // exports include the title's TDATA
+    struct {
+        std::string title, save, name;
+    } xbox_saves_delete; // the save the delete question is about
+    void render_media_window();
+    void render_peripheral_tree();
+    void render_machine_configuration_window();
+
+    char *debugger_cols[3];
+    constexpr static size_t debugger_col_sizes[3] = { 10 * 1024, 100 * 1024, 500 * 1024 };
+
+};

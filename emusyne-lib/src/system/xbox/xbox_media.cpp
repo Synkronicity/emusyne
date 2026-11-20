@@ -1,0 +1,152 @@
+#include "xbox.h"
+#include "xbox_titles.h"
+#include "helpers/stall_watch.h"
+#include "helpers/machine_nvram.h"
+#include "helpers/ram_write_log.h"
+#include <cstdio>
+
+namespace XBOX {
+namespace {
+// A read into a read-only page would fail, EFAULT, rather than fault.
+u8 *landing(core &board, u8 *out, u64 bytes) {
+    const u8 *ram = board.ram_data();
+    if (out < ram || out >= ram + core::ram_size || bytes > static_cast<u64>(ram + core::ram_size - out)) return out;
+    return board.host_ram_data() + (out - ram);
+}
+bool read_disc_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    struct request { const disc_reader *reader; u64 offset; u8 *out; u64 bytes; bool ok; };
+    request r{&board.ata.disc_rd, offset, landing(board, out, bytes), bytes, false};
+    const auto read = [](void *context) {
+        auto &q = *static_cast<request *>(context);
+        q.ok = q.reader->read_bytes(q.reader->ctx, q.offset, q.out, q.bytes);
+        return 0;
+    };
+    if (board.host_call) board.host_call(read, &r);
+    else read(&r);
+    jsm::g_ram_write_log.note(out, bytes);
+    return r.ok;
+}
+struct disk_request { const disc_reader *reader; u64 offset; u8 *out; const u8 *in; u64 bytes; bool ok; };
+bool disk_call(core &board, disk_request &r) {
+    u8 *const out = r.out;
+    if (out) r.out = landing(board, out, r.bytes);
+    const auto run = [](void *context) {
+        auto &q = *static_cast<disk_request *>(context);
+        const disc_reader &d = *q.reader;
+        q.ok = q.out ? d.read_bytes(d.ctx, q.offset, q.out, q.bytes) :
+             q.in ? d.write_bytes(d.ctx, q.offset, q.in, q.bytes) :
+             !d.flush || d.flush(d.ctx);
+        return 0;
+    };
+    if (board.host_call) board.host_call(run, &r);
+    else run(&r);
+    if (out) jsm::g_ram_write_log.note(out, r.bytes);
+    return r.ok;
+}
+bool read_hdd_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    const jsm::stall::scope timed("hard disk read (lba, blocks)", (offset / 512) << 20 | ((bytes / 512) & 0xfffff));
+    disk_request r{&board.ata.hdd_rd, offset, out, nullptr, bytes, false};
+    return disk_call(board, r);
+}
+bool write_hdd_image(void *opaque, u64 offset, const u8 *in, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    const jsm::stall::scope timed("hard disk write (lba, blocks)", (offset / 512) << 20 | ((bytes / 512) & 0xfffff));
+    disk_request r{&board.ata.hdd_rd, offset, nullptr, in, bytes, false};
+    return disk_call(board, r);
+}
+bool flush_hdd_image(void *opaque) {
+    auto &board = *static_cast<core *>(opaque);
+    const jsm::stall::scope timed("hard disk flush", 0);
+    disk_request r{&board.ata.hdd_rd, 0, nullptr, nullptr, 0, false};
+    return disk_call(board, r);
+}
+}
+void core::setup_media() {
+    auto &pio = pios.optical_drive;
+    pio.init(HID_DISC_DRIVE, true, true, true, false);
+    // The SMC's tray: a disc goes in or out while it is open, and the kernel learns of each move.
+    pio.disc_drive.mechanism = DDM_tray;
+    pio.disc_drive.open_drive = [](jsm_system *system) { static_cast<core *>(system)->move_tray(true); };
+    pio.disc_drive.close_drive = [](jsm_system *system) { static_cast<core *>(system)->move_tray(false); };
+    pio.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
+        auto &board = *static_cast<core *>(system);
+        device.disc_drive.media_present = false;
+        if (files.files.size() != 1) {
+            std::fprintf(stderr, "Xbox DVD: expected one disc image\n");
+            return;
+        }
+        const auto &file = files.files[0];
+        std::string error;
+        if (files.disc_rd.read_bytes) {
+            if (files.disc_toc.size() != 1 || files.disc_toc[0].stored_sector_size != 2048) {
+                std::fprintf(stderr, "Xbox DVD: expected one 2048-byte data track\n");
+                return;
+            }
+            const disc_reader reader = files.disc_rd;
+            if (!board.ata.attach_disc(reader, files.disc_source, &read_disc_image, &board, error)) {
+                std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
+                return;
+            }
+            board.set_disc_title(read_disc_title([&](u64 at, void *out, u64 bytes) {
+                return reader.read_bytes(reader.ctx, at, static_cast<u8 *>(out), bytes);
+            }, reader.bytes));
+        } else if (file.reference_only) {
+            std::fprintf(stderr, "Xbox DVD: the frontend gave no reader for the disc image\n");
+            return;
+        } else {
+            if (!file.buf.ptr || !file.buf.size || file.buf.size % 2048) {
+                std::fprintf(stderr, "Xbox DVD: expected an ISO of whole 2048-byte sectors\n");
+                return;
+            }
+            const auto *begin = static_cast<const u8 *>(file.buf.ptr);
+            const title_info title = read_disc_title(begin, file.buf.size);
+            if (!board.ata.mount_disc(std::vector<u8>(begin, begin + file.buf.size), error)) {
+                std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
+                return;
+            }
+            board.set_disc_title(title);
+        }
+        device.disc_drive.media_present = true;
+        if (board.media_inserted) board.media_inserted(board);
+    };
+    pio.disc_drive.remove_disc = [](jsm_system *system) {
+        auto &board = *static_cast<core *>(system);
+        board.ata.unmount_disc();
+        board.pios.optical_drive.disc_drive.media_present = false;
+        board.set_disc_title({});
+    };
+    auto &disk = pios.hard_disk;
+    disk.init(HID_DISC_DRIVE, true, true, true, false);
+    disk.disc_drive.mechanism = DDM_generic_attach;
+    disk.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
+        auto &board = *static_cast<core *>(system);
+        device.disc_drive.media_present = false;
+        if (files.files.size() != 1) { std::fprintf(stderr, "Xbox hard disk: expected one machine\n"); return; }
+        const auto &file = files.files[0];
+        std::string error;
+        if (!file.reference_only || !files.disc_rd.read_bytes || !files.disc_rd.write_bytes) {
+            std::fprintf(stderr, "Xbox hard disk: the frontend gave no reader for the machine's disk\n");
+            return;
+        }
+        if (!board.ata.attach_hdd_reader(files.disc_rd, files.disc_source, &read_hdd_image, &write_hdd_image,
+                                        &flush_hdd_image, &board, error)) {
+            std::fprintf(stderr, "Xbox hard disk: %s\n", error.c_str());
+            return;
+        }
+        if (files.nvram && files.nvram_bytes >= machine_nvram::file_bytes) {
+            board.nvram_record = files.nvram;
+            board.bind_machine_nvram();
+        } else std::fprintf(stderr, "Xbox machine: its EEPROM and CMOS last until the machine closes\n");
+        device.disc_drive.media_present = true;
+        if (board.media_inserted) board.media_inserted(board);
+    };
+    disk.disc_drive.remove_disc = [](jsm_system *system) {
+        auto &board = *static_cast<core *>(system);
+        board.release_machine_nvram();
+        board.ata.unmount_hdd();
+        board.pios.hard_disk.disc_drive.media_present = false;
+    };
+}
+} // namespace XBOX

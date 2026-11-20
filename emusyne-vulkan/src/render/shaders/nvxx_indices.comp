@@ -1,0 +1,58 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform IndexPush {
+    uint first_triangle;  // a dispatch holds 65535 workgroups at most
+    uint triangles;
+    uint records;
+} index_push;
+
+struct IndexRecord {
+    uvec4 place;
+    uvec4 source;
+};
+layout(set=1,binding=11) readonly buffer IndexRecords { IndexRecord index_records[]; };
+layout(set=1,binding=12) readonly buffer Elements { uint elements[]; };
+layout(set=1,binding=13) writeonly buffer Indices { uint indices[]; };
+
+void main() {
+    const uint g = index_push.first_triangle + gl_GlobalInvocationID.x;
+    if (g >= index_push.triangles) return;
+    uint low = 0u, high = index_push.records - 1u;
+    while (low < high) {
+        const uint middle = (low + high + 1u) >> 1;
+        if (index_records[middle].place.y <= g) low = middle;
+        else high = middle - 1u;
+    }
+    const IndexRecord record = index_records[low];
+    const uint t = g - record.place.y, prim = record.place.z & 255u;
+    const bool first = (record.place.z & 256u) != 0u;
+    uint a, b, c, provoking;
+    if (prim == 5u) {  // TRIANGLES
+        const uint i = t * 3u;
+        a = i; b = i + 1u; c = i + 2u; provoking = first ? i : i + 2u;
+    } else if (prim == 6u) {  // TRIANGLE_STRIP: every other one wound the other way
+        const uint i = t;
+        if ((i & 1u) != 0u) { a = i + 1u; b = i; } else { a = i; b = i + 1u; }
+        c = i + 2u; provoking = first ? i : i + 2u;
+    } else if (prim == 7u || prim == 10u) {  // TRIANGLE_FAN, POLYGON (its first vertex provokes)
+        const uint i = t + 1u;
+        a = 0u; b = i; c = i + 1u; provoking = prim == 10u ? 0u : first ? i : i + 1u;
+    } else if (prim == 8u) {  // QUADS
+        const uint i = (t >> 1) * 4u;
+        if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 2u; provoking = first ? i : i + 2u; }
+        else { a = i; b = i + 2u; c = i + 3u; provoking = first ? i : i + 3u; }
+    } else {  // QUAD_STRIP
+        const uint i = (t >> 1) * 2u;
+        if ((t & 1u) == 0u) { a = i; b = i + 1u; c = i + 2u; provoking = first ? i : i + 2u; }
+        else { a = i + 1u; b = i + 3u; c = i + 2u; provoking = first ? i + 1u : i + 3u; }
+    }
+    uvec3 v = provoking == b ? uvec3(b, c, a) : provoking == c ? uvec3(c, a, b) : uvec3(a, b, c);
+    const uint at = record.source.x, base = record.source.y, from = record.source.z;
+    v += uvec3(at);
+    if (from != 0xffffffffu) v = uvec3(elements[from + v.x], elements[from + v.y], elements[from + v.z]);
+    const uint out_at = record.place.x + t * 3u;
+    indices[out_at] = base + v.x;
+    indices[out_at + 1u] = base + v.y;
+    indices[out_at + 2u] = base + v.z;
+}

@@ -1,0 +1,49 @@
+#pragma once
+#include "helpers/int.h"
+#include "pgraph.h"
+
+namespace NVxx {
+// Kelvin texture formats: TEX_FORMAT's COLOR, bits 15:8.
+
+u32 texel_bytes(u32 color);
+// 4x4 block of the compressed formats: DXT1 0Ch, DXT2/3 0Eh, DXT4/5 0Fh.
+u32 block_bytes(u32 color);
+bool linear_format(u32 color);
+// A shadow map: the fixed-point depth formats, swizzled Y16 2Ch, linear X8_Y24 2Eh and Y16 30h,
+// whose texels a stage compares against its R/Q in the format's own units: SHADOW_DEPTH_FUNC.
+u32 depth_texture_bits(u32 color);
+
+// The 32-bit colour formats, swizzled and linear: which byte of the little-endian texel word holds red,
+// green, blue and alpha. Their names give the channels from the most significant byte down, as
+// Direct3D's do: A8R8G8B8 (06h, 12h) has alpha in byte 3 and blue in byte 0, A8B8G8R8 (3Ah, 3Fh) red
+// in byte 0, B8G8R8A8 (3Bh, 40h) and R8G8B8A8 (3Ch, 41h) alpha in byte 0. X8R8G8B8 (07h, 1Eh) has no
+// alpha: it reads 1 whatever byte 3 holds, given as byte 4. False for any other format.
+bool texel_byte_order(u32 color, u8 (&byte_of)[4]);
+inline u32 texel_order_index(const u8 (&byte_of)[4]) {
+    return byte_of[3] == 4 ? 4 : byte_of[3] == 3 ? (byte_of[0] == 2 ? 0 : 1) : (byte_of[0] == 1 ? 2 : 3);
+}
+
+// A swizzled texture stores its mip levels one after another, each half the last down to 1x1, and
+// a cube map its faces likewise, each face 128-byte aligned; a linear texture is one level of rows
+// at its pitch, CONTROL1 bits 31:16. A compressed texture stores each level as rows of 4x4 blocks,
+// not swizzled.
+struct texture_layout {
+    u32 color{}, width{}, height{}, levels{1}, faces{1}, pitch{}, texel{}, block{};
+    // A volume, SET_TEXTURE_FORMAT's dimensionality 3, swizzled: depth slices, 2^BASE_SIZE_P, each
+    // level halving it as it does the width and height.
+    u32 depth{1};
+    bool linear{}, cube{}, volume{};
+    size_t face_bytes{};
+    size_t level_bytes(u32 level) const;
+};
+texture_layout layout_of(const graphics::tex_stage_t &stage);
+
+// An I8 texture 0Bh looks its indices up in palette, entries A8R8G8B8. The compressed formats
+// decode their 4x4 blocks as S3TC defines them.
+bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 width, u32 height, const u8 *palette,
+                   u32 palette_entries, u8 *out);
+// A compressed volume keeps its 4x4 blocks four slices deep: for each group of four slices, each
+// block position's blocks of the group's slices in turn.
+bool decode_volume_texels(u32 color, const u8 *source, u32 width, u32 height, u32 depth, const u8 *palette,
+                          u32 palette_entries, u8 *out);
+}

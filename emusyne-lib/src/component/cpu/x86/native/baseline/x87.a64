@@ -1,0 +1,4262 @@
+// FOP/FIP/FDP: real and V86 mode report linear addresses.
+// TS/EM: #NM; a pending unmasked exception: #MF/FERR#.
+
+// tag[p] & tag[p] >> 1: TAG_empty is 3.
+// @snippet x87_r_build
+    add   x10, x19, #0                    // @uimm P_FTAG 0
+    ldr   x10, [x10]
+    and   x10, x10, x10, lsr #1
+    and   x10, x10, #0x0101010101010101
+    orr   x10, x10, x10, lsr #7
+    and   x10, x10, #0x0003000300030003
+    orr   x10, x10, x10, lsr #14
+    and   x10, x10, #0x0000000f0000000f
+    orr   x10, x10, x10, lsr #28
+    and   x28, x10, #0xff
+    ldrb  w10, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    ldrb  w11, [x19, #0]                  // @uimm P_FWIDE 0
+    orr   x28, x28, x10, lsl #16
+    orr   x28, x28, x11, lsl #8
+    ldrb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    ldrh  w11, [x19, #0]                  // @uimm P_FSW 1
+    bfi   x28, x10, #24, #3
+    orr   x28, x28, x11, lsl #32
+// @end
+
+// @fragment x87_run_enter
+// @include x87_r_build
+// @end
+
+// @snippet x87_fsw_store
+    lsr   x30, x28, #32
+    strh  w30, [x19, #0]                  // @uimm P_FSW 1
+// @end
+
+// @snippet x87_guard
+    tbnz  x22, #28, Lexact                // @rd P_MASK_REG 22
+    tbnz  x28, #39, Lexact                // FSW.ES
+// @end
+
+// @snippet x87_note_ins
+// @ifnot none
+    movz  x30, #0                         // @const64 P_X87_NOTE
+    movk  x30, #0, lsl #16
+    movk  x30, #0, lsl #32
+    movk  x30, #0, lsl #48
+    add   w16, w20, w30                   // @rn P_EIP_BASE 20
+// @endif
+// @if lin
+    ldr   w11, [x19, #0]                  // @uimm P_CS_BASE 2
+    add   w16, w16, w11
+// @endif
+// @ifnot none
+    and   x30, x30, #0xffff000000000000
+    orr   x16, x16, x30
+    ldrh  w11, [x19, #0]                  // @uimm P_NOTE_CS 1
+    orr   x16, x16, x11, lsl #32
+    str   x16, [x19, #0]                  // @uimm P_FNOTE_INS 3
+// @endif
+// @end
+
+// @snippet x87_note_data
+// @if pm|lin
+    mov   w16, w9
+// @endif
+// @if pmseg
+    ldr   w11, [x19, #0]                  // @uimm P_SEG_BASE 2
+    sub   w16, w9, w11
+// @endif
+// @ifnot none
+    ldrh  w11, [x19, #0]                  // @uimm P_NOTE_SEG 1
+    orr   x16, x16, x11, lsl #32
+    str   x16, [x19, #0]                  // @uimm P_FNOTE_DATA 3
+// @endif
+// @end
+
+// @snippet x87_store_notes
+// @include x87_note_ins
+// @include x87_note_data
+// @end
+
+// x87 RC nearest/down/up/chop is ARM's RN/RM/RP/RZ, down and up swapped.
+// @snippet x87_host_install
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    ubfx  w16, w11, #10, #2               // RC
+    ubfx  w30, w11, #11, #1               // ARM bit 0: RC bit 1
+    lsr   w11, w11, #10
+    bfi   w30, w11, #1, #1                // ARM bit 1: RC bit 0
+    lsl   x30, x30, #22
+    mrs   x11, fpcr
+    cmp   x11, x30
+    b.eq  Lhost_installed
+    msr   fpcr, x30
+Lhost_installed:
+    strb  w16, [x19, #0]                  // @uimm P_FHOST_APPLIED 0
+    mov   w11, #1
+    strb  w11, [x19, #0]                  // @uimm P_FHOST_VALID 0
+    strb  wzr, [x19, #0]                  // @uimm P_FHOST_PENDING 0
+// @end
+// @snippet x87_host_control
+    ldrb  w11, [x19, #0]                  // @uimm P_FHOST_PENDING 0
+    cbnz  w11, Lhost_install
+Lhost_ready:
+// @outline
+Lhost_install:
+// @include x87_host_install
+    b     Lhost_ready
+// @endoutline
+// @end
+// @snippet x87_host_control_cold
+    ldrb  w11, [x19, #0]                  // @uimm P_FHOST_PENDING 0
+    cbz   w11, Lhost_ready
+// @include x87_host_install
+Lhost_ready:
+// @end
+
+// A popped or freed register keeps its value: FSAVE/FXSAVE store it and MMX reads it.
+// @snippet x87_retire_narrow
+    add   x30, x19, x10, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    fcvt  s0, d0
+    add   x30, x19, x10, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+// @end
+// @snippet x87_retire_width
+// @if f32
+    lsr   w30, w28, w10
+    tbz   w30, #8, Lretired
+// @include x87_host_control
+// @include x87_retire_narrow
+Lretired:
+// @endif
+// @end
+// @snippet x87_retire_cold
+// @if f32
+// @include x87_host_control_cold
+// @include x87_retire_narrow
+// @endif
+// @end
+
+// C1 = 0: no stack overflow, no rounding up.
+// @snippet x87_c1_zero
+    and   x28, x28, #0xfffffdffffffffff
+// @include x87_fsw_store
+// @end
+// @snippet x87_clear_c1
+    tbnz  x28, #41, Lc1_set
+Lc1_clear:
+// @outline
+Lc1_set:
+// @include x87_c1_zero
+    b     Lc1_clear
+// @endoutline
+// @end
+
+// @snippet x87_masks_commit
+    lsr   x30, x28, #16
+    strb  w30, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    ubfx  w30, w28, #8, #8
+    strb  w30, [x19, #0]                  // @uimm P_FWIDE 0
+// @include x87_sync_narrow_cold
+// @end
+// @snippet x87_masks_update
+    cmp   x30, x28
+    b.ne  Lmasks_update
+Lmasks_updated:
+// @outline
+Lmasks_update:
+    mov   x28, x30
+// @include x87_masks_commit labels=_mu
+    b     Lmasks_updated
+// @endoutline
+// @end
+
+// @snippet x87_slot_fill
+    bic   x28, x28, x11
+    orr   w30, w11, w11, lsl #8
+    tst   x28, x30, lsl #8
+    b.ne  Lslot_fill
+Lslot_filled:
+// @outline
+Lslot_fill:
+    bic   x28, x28, x30, lsl #8
+// @include x87_masks_commit labels=_fill
+    b     Lslot_filled
+// @endoutline
+// @end
+
+// @snippet x87_st0_plain
+    ubfx  w11, w28, #24, #3
+    lsr   w30, w28, w11
+    tst   w30, #0x10001
+    b.ne  Lexact
+// @end
+
+// @snippet x87_pop
+// @if pop
+    ubfx  w10, w28, #24, #3
+    add   x30, x19, x10
+    mov   w16, #3
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w11, #1
+    lsl   w11, w11, w10
+    orr   x28, x28, x11                   // empty
+// @endif
+// @if pop
+// @if f32|mix
+    tst   x28, x11, lsl #8
+    b.ne  Lpop_wide
+Lpop_narrow:
+// @outline
+Lpop_wide:
+    bic   x28, x28, x11, lsl #8
+// @include x87_retire_cold labels=_pop
+// @include x87_masks_commit labels=_pop
+    b     Lpop_narrow
+// @endoutline
+// @endif
+    add   w10, w10, #1
+    and   w10, w10, #7
+    strb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x10, #24, #3
+// @endif
+// @end
+
+// @snippet x87_resync
+    movz  x11, #0                         // @const64 P_NSM_NARROW
+    movk  x11, #0, lsl #16
+    movk  x11, #0, lsl #32
+    movk  x11, #0, lsl #48
+    movz  x16, #0                         // @const64 P_NSM_WIDE
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    ldr   x9, [x19, #0]                   // @uimm P_MASK_WORD 3
+    bic   x9, x9, x11
+    bic   x9, x9, x16
+    cmp   w30, #0
+    csel  x11, x16, x11, eq
+    orr   x9, x9, x11
+    str   x9, [x19, #0]                   // @uimm P_MASK_WORD 3
+    mov   x22, x9                         // @rd P_MASK_REG 22
+// @end
+// @snippet x87_class_test
+    ubfx  x9, x22, #49, #2                // the class rejected: NARROW 1, WIDE 2 @rn P_MASK_REG 22
+    cmp   w30, #0
+    cset  w11, eq
+    add   w11, w11, #1
+    cmp   w9, w11
+// @end
+// @snippet x87_sync_narrow
+// @include x87_class_test
+    b.ne  Lresync
+Lsynced:
+// @outline
+Lresync:
+// @include x87_resync
+    b     Lsynced
+// @endoutline
+// @end
+// @snippet x87_sync_narrow_cold
+// @include x87_class_test
+    b.eq  Lsynced
+// @include x87_resync
+Lsynced:
+// @end
+
+// @snippet x87_two_plain
+    ubfx  w11, w28, #24, #3
+    add   w10, w11, #0                    // @uimm P_X87_STI 0
+    and   w10, w10, #7
+    lsr   w16, w28, w11
+    lsr   w30, w28, w10
+    tst   w16, #0x10001
+    b.ne  Lexact
+    tst   w30, #0x10001
+    b.ne  Lexact
+// @end
+
+// @snippet x87_service
+    movz  w10, #0                         // @imm16 P_SERVICE_SITE
+    bl    .                               // @service
+    b     Ldone
+// @end
+
+// @fragment x87_service_thunk
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+0 @uimm P_EXC_GPR_OFFSET+16 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+1 @uimm P_EXC_GPR_OFFSET+17 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+2 @uimm P_EXC_GPR_OFFSET+18 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+3 @uimm P_EXC_GPR_OFFSET+19 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+4 @uimm P_EXC_GPR_OFFSET+20 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+5 @uimm P_EXC_GPR_OFFSET+21 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+6 @uimm P_EXC_GPR_OFFSET+22 2
+    str   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+7 @uimm P_EXC_GPR_OFFSET+23 2
+    str   w6, [x19, #0]                   // @uimm P_EXC_NZCV 2
+    strh  w12, [x19, #0]                  // @uimm P_EXC_PA 1
+    movz  x9, #0                          // @const64 P_EXC_PINS_LIVE
+    movk  x9, #0, lsl #16
+    movk  x9, #0, lsl #32
+    movk  x9, #0, lsl #48
+    add   x9, x19, x9
+    strb  wzr, [x9]
+    stp   x8, x13, [sp, #-64]!
+    stp   x14, x15, [sp, #16]
+    stp   x16, x17, [sp, #32]
+    str   x30, [sp, #48]
+    ldr   x9, [x19, #0]                   // @uimm P_DEADLINE 3
+    add   x9, x9, x26                     // @rm P_BUDGET_REG 26
+    ldr   x11, [x19, #0]                  // @uimm P_MASTER 3
+    str   x9, [x11]
+    ldr   x11, [x19, #0]                  // @uimm P_CLOCK_BIAS 3
+    add   x9, x9, x11
+    str   x9, [x19, #0]                   // @uimm P_CYCLES 3
+    ldr   x4, [sp, #64]
+    ldr   x6, [sp, #72]
+    mov   w5, w16
+    mov   w2, w10
+    mov   w3, w20                         // @rm P_EIP_BASE 20
+    mov   x0, x19
+    movz  x1, #0                          // @const64 P_SERVICE_ARTIFACT
+    movk  x1, #0, lsl #16
+    movk  x1, #0, lsl #32
+    movk  x1, #0, lsl #48
+    movz  x9, #0                          // @const64 P_X87_SERVICE
+    movk  x9, #0, lsl #16
+    movk  x9, #0, lsl #32
+    movk  x9, #0, lsl #48
+    blr   x9
+    mov   x9, x0
+    ldr   x30, [sp, #48]
+    ldp   x16, x17, [sp, #32]
+    ldp   x14, x15, [sp, #16]
+    ldp   x8, x13, [sp], #64
+    add   sp, sp, #16
+    mov   w10, #1
+    movz  x11, #0                         // @const64 P_EXC_PINS_LIVE
+    movk  x11, #0, lsl #16
+    movk  x11, #0, lsl #32
+    movk  x11, #0, lsl #48
+    add   x11, x19, x11
+    strb  w10, [x11]
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+0 @uimm P_EXC_GPR_OFFSET+16 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+1 @uimm P_EXC_GPR_OFFSET+17 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+2 @uimm P_EXC_GPR_OFFSET+18 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+3 @uimm P_EXC_GPR_OFFSET+19 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+4 @uimm P_EXC_GPR_OFFSET+20 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+5 @uimm P_EXC_GPR_OFFSET+21 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+6 @uimm P_EXC_GPR_OFFSET+22 2
+    ldr   w0, [x19, #0]                   // @rd P_EXC_GPR_OFFSET+7 @uimm P_EXC_GPR_OFFSET+23 2
+    ldr   w6, [x19, #0]                   // @uimm P_EXC_NZCV 2
+    ldrh  w12, [x19, #0]                  // @uimm P_EXC_PA 1
+    ldr   x10, [x19, #0]                  // @uimm P_MASTER 3
+    ldr   x10, [x10]
+    ldr   x11, [x19, #0]                  // @uimm P_DEADLINE 3
+    sub   x26, x10, x11                   // @rd P_BUDGET_REG 26
+    ldr   x22, [x19, #0]                  // @rd P_MASK_REG 22 @uimm P_MASK_WORD 3
+    movz  x10, #0                         // @const64 P_SELF_WRITTEN
+    movk  x10, #0, lsl #16
+    movk  x10, #0, lsl #32
+    movk  x10, #0, lsl #48
+    ldrb  w11, [x19, x10]
+    cbnz  w11, Lself
+// @include x87_r_build
+    ret
+Lself:
+    strb  wzr, [x19, x10]
+    add   w20, w20, w9                    // @rn P_EIP_BASE 20
+    lsr   x9, x9, #32
+    add   x26, x26, x9                    // @rd P_BUDGET_REG 26 @rn P_BUDGET_REG 26
+    ldr   x10, [x19, #0]                  // @uimm P_DEADLINE 3
+    add   x10, x10, x26                   // @rm P_BUDGET_REG 26
+    ldr   x11, [x19, #0]                  // @uimm P_CLOCK_BIAS 3
+    add   x10, x10, x11
+    str   x10, [x19, #0]                  // @uimm P_CYCLES 3
+    str   xzr, [x19, #0]                  // @uimm P_GATE_NBP 3
+    str   xzr, [x19, #0]                  // @uimm P_GATE_NBCI 3
+    mov   w9, #1
+    movz  x10, #0                         // @const64 P_VIRTUAL_END
+    movk  x10, #0, lsl #16
+    movk  x10, #0, lsl #32
+    movk  x10, #0, lsl #48
+    add   x10, x19, x10
+    strb  w9, [x10]
+    ldr   x15, [x19, #0]                  // @rd P_RETURN_REG 15 @uimm P_FORCED_BOUNDARY 3
+    mov   x23, #0
+    br    x15                             // @rn P_RETURN_REG 15
+// @end
+
+// @snippet x87_arms32
+Lread:
+    stp   x16, xzr, [sp, #-16]!
+    mov   w16, #4
+    b     Larm
+Lexact:
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+Larm:
+// @include x87_service
+// @end
+// @snippet x87_arms16
+Lread:
+    stp   x16, xzr, [sp, #-16]!
+    mov   w16, #2
+    b     Larm
+Lexact:
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+Larm:
+// @include x87_service
+// @end
+// @snippet x87_arms64
+Lread:
+    stp   x16, xzr, [sp, #-16]!
+    mov   w16, #8
+    b     Larm
+Lexact:
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+Larm:
+// @include x87_service
+// @end
+// @snippet x87_arms0
+Lexact:
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+// @include x87_service
+// @end
+
+// ---- FLD m32 (D9 /0) ------------------------------------------------------------------
+// A NaN and an infinity push with TAG_special; a denormal, DE, is a normal double: TAG_valid.
+// An occupied slot: stack overflow.
+// @fragment x87_fld32 variants=f32|f64|mix,pm|pmseg|lin|none
+// @include x87_guard
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    ubfx  w11, w16, #23, #8
+    cmp   w11, #0xff
+    b.eq  Lspecial
+    cbnz  w11, Lfinite
+    tst   w16, #0x7fffff
+    b.ne  Lspecial
+Lfinite:
+    ubfx  w10, w28, #24, #3
+    sub   w10, w10, #1
+    and   w10, w10, #7
+    lsr   w30, w28, w10
+    tbz   w30, #0, Lread                  // occupied: a stack overflow
+    fmov  s0, w16
+Lcommit:
+// @include x87_note_ins
+// @include x87_note_data
+    strb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x10, #24, #3
+// @if f32
+    add   x30, x19, x10, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+// @endif
+// @if f64|mix
+    fcvt  d1, s0
+    add   x30, x19, x10, lsl #3
+    str   d1, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    mov   w11, #1
+    lsl   w11, w11, w10
+// @include x87_slot_fill
+    fmov  w11, s0
+    lsl   w11, w11, #1
+    cmp   w11, #0
+    cset  w11, eq                         // TAG_zero or TAG_valid
+    add   x30, x19, x10
+    strb  w11, [x30, #0]                  // @uimm P_FTAG 0
+// @include x87_clear_c1
+Ldone:
+// @cold
+Lspecial:                                 // a NaN, infinity or denormal single
+    mov   w30, #0
+    tst   w16, #0x7f800000
+    b.ne  Lspecial_push
+    mov   w30, #2                         // DE
+Lspecial_push:
+    ubfx  w10, w28, #24, #3
+    sub   w10, w10, #1
+    and   w10, w10, #7
+    lsr   w11, w28, w10
+    tbz   w11, #0, Lread                  // stack overflow
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    bics  wzr, w30, w11
+    b.ne  Lread                           // DE unmasked
+    orr   x28, x28, x30, lsl #32
+    fmov  s1, w16
+    fcvt  d0, s1                          // a signaling NaN quieted
+// @include x87_note_ins
+// @include x87_note_data
+    strb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x10, #24, #3
+// @if f32
+    fcvt  s1, d0
+    add   x30, x19, x10, lsl #2
+    str   s1, [x30, #0]                   // @uimm P_FST_F 2
+// @endif
+// @if f64|mix
+    add   x30, x19, x10, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    fmov  x11, d0                         // TAG_special for an infinity or NaN, TAG_valid for a
+    lsl   x11, x11, #1                    // denormal (a normal double)
+    lsr   x11, x11, #53
+    cmp   x11, #0x7ff
+    cset  w11, eq
+    lsl   w11, w11, #1
+    add   x30, x19, x10
+    strb  w11, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w11, #1
+    lsl   w11, w11, w10
+// @include x87_slot_fill labels=_b
+// @include x87_c1_zero
+    b     Ldone
+// @include x87_arms32
+// @end
+
+// @snippet x87_fld64_slot
+    strb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x10, #24, #3
+    add   x30, x19, x10, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+    mov   w11, #1
+    lsl   w11, w11, w10
+    bic   x28, x28, x11
+    orr   w16, w11, w11, lsl #8
+    bic   x30, x28, x16, lsl #8
+// @if f32
+    orr   x30, x30, x11, lsl #8
+// @endif
+// @if mix
+    fcvt  s1, d0
+    fcvt  d1, s1
+    fmov  x16, d1
+    fmov  x9, d0
+    cmp   x16, x9
+    csel  w16, wzr, w11, eq
+    orr   x30, x30, x16, lsl #8
+// @endif
+// @include x87_masks_update
+// @end
+
+// ---- FLD m64 (DD /0) ------------------------------------------------------------------
+// A denormal: DE. An occupied slot: stack overflow.
+// @fragment x87_fld64 variants=f32|f64|mix,pm|pmseg|lin|none
+// @include x87_guard
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+    ubfx  x11, x16, #52, #11
+    cmp   w11, #0x7ff
+    b.eq  Lspecial
+    cbnz  w11, Lfinite
+    tst   x16, #0xfffffffffffff
+    b.ne  Lspecial
+Lfinite:
+    ubfx  w10, w28, #24, #3
+    sub   w10, w10, #1
+    and   w10, w10, #7
+    lsr   w30, w28, w10
+    tbz   w30, #0, Lread                  // occupied: a stack overflow
+    fmov  d0, x16
+Lcommit:
+// @include x87_note_ins
+// @include x87_note_data
+// @include x87_fld64_slot
+    fmov  x11, d0
+    lsl   x11, x11, #1
+    cmp   x11, #0
+    cset  w11, eq
+    add   x30, x19, x10
+    strb  w11, [x30, #0]                  // @uimm P_FTAG 0
+// @include x87_clear_c1
+Ldone:
+// @cold
+Lspecial:                                 // a NaN, infinity or denormal double
+    mov   w30, #0
+    tst   x16, #0x7ff0000000000000
+    b.ne  Lspecial_push
+    mov   w30, #2                         // DE
+Lspecial_push:
+    ubfx  w10, w28, #24, #3
+    sub   w10, w10, #1
+    and   w10, w10, #7
+    lsr   w11, w28, w10
+    tbz   w11, #0, Lread                  // stack overflow
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    bics  wzr, w30, w11
+    b.ne  Lread                           // DE unmasked
+    orr   x28, x28, x30, lsl #32
+    fmov  d0, x16
+// @include x87_note_ins
+// @include x87_note_data
+// @include x87_fld64_slot labels=_b
+    add   x30, x19, x10                   // TAG_special: an infinity, NaN or denormal
+    mov   w16, #2
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @include x87_c1_zero
+    b     Ldone
+// @include x87_arms64
+// @end
+
+// ---- FST/FSTP m32 (D9 /2, /3) ------------------------------------------------------------
+// Raised after the store: PE for an inexact result, OE and PE for a finite value overflowing to
+// infinity, UE and PE for an inexact zero or subnormal; a NaN stores quieted with no flag.
+// @fragment x87_fst32 variants=f32|f64|mix,pm|pmseg|lin|none,keep|pop
+// @include x87_guard
+// @include x87_host_control
+// @include x87_store_notes
+// @include x87_st0_plain
+// @if f32
+    tbnz  w30, #8, Lnarrow
+    add   x30, x19, x11, lsl #2
+    ldr   w16, [x30, #0]                  // @uimm P_FST_F 2
+    mov   w30, #0
+    b     Lstore
+Lnarrow:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    fcvt  s1, d0                          // under the guest RC
+    fcvt  d2, s1                          // d2, not d1: that is s1's register
+    fmov  w16, s1
+    mov   w30, #0
+    fcmp  d2, d0
+    b.eq  Lstore                          // exact
+    b.vs  Lstore                          // a NaN: quieted, no flags
+    ubfx  w11, w16, #23, #8
+    mov   w30, #0x20                      // PE, raised after the store
+    cbz   w11, Lunder                     // inexact to zero or subnormal: UE
+    cmp   w11, #0xff
+    b.eq  Lover                           // a finite value overflowed: OE
+Lraise:
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    bics  wzr, w30, w11
+    b.ne  Lexact                          // an unmasked flag: its exception
+Lstore:
+    str   w16, [x10]                      // @store 4 base=x10 value=w16
+    cbnz  w30, Lraised
+Lraised_done:
+// @include x87_pop
+// @include x87_clear_c1
+Ldone:
+// @cold
+Lunder:
+    orr   w30, w30, #0x10                 // UE
+    b     Lraise
+Lover:
+    orr   w30, w30, #0x08                 // OE
+    b     Lraise
+Lraised:                                  // masked flags into FSW, with C1 = 0
+    orr   x28, x28, x30, lsl #32
+// @include x87_c1_zero
+    b     Lraised_done
+// @include x87_arms0
+// @end
+
+// ---- FST/FSTP m64 (DD /2, /3) ------------------------------------------------------------
+// @fragment x87_fst64 variants=f32|f64|mix,pm|pmseg|lin|none,keep|pop
+// @include x87_guard
+// @include x87_store_notes
+// @include x87_st0_plain
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lvalue
+Lwide:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+Lvalue:
+    fmov  x16, d0
+    str   x16, [x10]                      // @store 8 base=x10 value=x16
+// @include x87_pop
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// IE where a NaN came from operands that were not NaNs, ZE where a division by zero gave a
+// number.
+// @snippet x87_status_f9
+    fcmp  s2, s2
+    b.vc  Lnumf
+    fcmp  s0, s1
+    b.vs  Lstatf                          // a NaN operand propagates quietly
+    orr   w9, w9, #1                      // IE: an invalid operation
+    b     Lstatf
+Lnumf:
+// @end
+// @snippet x87_status_d9
+    fcmp  d2, d2
+    b.vc  Lnumd
+    fcmp  d0, d1
+    b.vs  Lstatd
+    orr   w9, w9, #1
+    b     Lstatd
+Lnumd:
+// @end
+// @snippet x87_raise9
+    ldrh  w30, [x19, #0]                  // @uimm P_FCW 1
+    bics  wzr, w9, w30
+    b.ne  Lslow
+    orr   x28, x28, x9, lsl #32
+// @include x87_fsw_store
+// @end
+// @snippet x87_tag_f9
+    fmov  w9, s2
+    lsl   w9, w9, #1
+    cbz   w9, Ltagf_zero
+    lsr   w9, w9, #24
+    cmp   w9, #0xff
+    cset  w9, eq
+    lsl   w9, w9, #1
+    b     Ltagf_done
+Ltagf_zero:
+    mov   w9, #1
+Ltagf_done:
+// @end
+// @snippet x87_tag_d9
+    fmov  x9, d2
+    lsl   x9, x9, #1
+    cbz   x9, Ltagd_zero
+    lsr   x9, x9, #53
+    cmp   x9, #0x7ff
+    ccmp  x9, #0, #4, ne
+    cset  w9, eq
+    lsl   w9, w9, #1
+    b     Ltagd_done
+Ltagd_zero:
+    mov   w9, #1
+Ltagd_done:
+// @end
+// @snippet x87_status_f10
+    fcmp  s2, s2
+    b.vc  Lnumf
+    fcmp  s0, s1
+    b.vs  Lstatf                          // a NaN operand propagates quietly
+    orr   w10, w10, #1                      // IE: an invalid operation
+    b     Lstatf
+Lnumf:
+// @end
+// @snippet x87_status_d10
+    fcmp  d2, d2
+    b.vc  Lnumd
+    fcmp  d0, d1
+    b.vs  Lstatd
+    orr   w10, w10, #1
+    b     Lstatd
+Lnumd:
+// @end
+// @snippet x87_raise10
+    ldrh  w30, [x19, #0]                  // @uimm P_FCW 1
+    bics  wzr, w10, w30
+    b.ne  Lslow
+    orr   x28, x28, x10, lsl #32
+// @include x87_fsw_store
+// @end
+// @snippet x87_tag_f10
+    fmov  w10, s2
+    lsl   w10, w10, #1
+    cbz   w10, Ltagf_zero
+    lsr   w10, w10, #24
+    cmp   w10, #0xff
+    cset  w10, eq
+    lsl   w10, w10, #1
+    b     Ltagf_done
+Ltagf_zero:
+    mov   w10, #1
+Ltagf_done:
+// @end
+// @snippet x87_tag_d10
+    fmov  x10, d2
+    lsl   x10, x10, #1
+    cbz   x10, Ltagd_zero
+    lsr   x10, x10, #53
+    cmp   x10, #0x7ff
+    ccmp  x10, #0, #4, ne
+    cset  w10, eq
+    lsl   w10, w10, #1
+    b     Ltagd_done
+Ltagd_zero:
+    mov   w10, #1
+Ltagd_done:
+// @end
+
+// ---- FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR m32 (D8 /0,/1,/4-/7), and with m32int (DA) or m16int (DE)
+// @fragment x87_arith32 variants=f32|f64|mix,pm|pmseg|lin|none,add|mul|sub|subr|div|divr,r32|i32|i16
+// @include x87_guard
+// @include x87_host_control
+// @if mix
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tst   w11, #0x300
+    b.eq  Lexact
+// @endif
+// @include x87_st0_plain
+// @if r32|i32
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+// @endif
+// @if i16
+    ldrsh w16, [x10]                      // @load 2 base=x10 mut=Lcommit
+// @endif
+// @if f32
+    tbnz  w30, #8, Lwide0
+    add   x10, x19, x11, lsl #2
+    ldr   s0, [x10, #0]                   // @uimm P_FST_F 2
+    b     Lloaded
+Lwide0:
+    add   x10, x19, x11, lsl #3
+    ldr   d0, [x10, #0]                   // @uimm P_FST_D 3
+    fcvt  s0, d0                          // under the guest RC
+Lloaded:
+// @endif
+// @ifnot f32
+    add   x10, x19, x11, lsl #3
+    ldr   d0, [x10, #0]                   // @uimm P_FST_D 3
+// @endif
+// @if r32
+    ubfx  w10, w16, #23, #8
+    cmp   w10, #0xff
+    b.eq  Loperand
+    cbnz  w10, Lfinite
+    tst   w16, #0x7fffff
+    b.ne  Loperand
+Lfinite:
+    fmov  s1, w16
+// @endif
+// @if f32
+// @if i32|i16
+    scvtf s1, w16                         // under the guest RC
+// @endif
+// @if add
+    fadd  s2, s0, s1
+// @endif
+// @if mul
+    fmul  s2, s0, s1
+// @endif
+// @if sub
+    fsub  s2, s0, s1
+// @endif
+// @if subr
+    fsub  s2, s1, s0
+// @endif
+// @if div
+    fdiv  s2, s0, s1
+// @endif
+// @if divr
+    fdiv  s2, s1, s0
+// @endif
+    fmov  w30, s2
+    tst   w30, #0x7fffffff
+    b.eq  Lzerof
+    ubfx  w10, w30, #23, #8
+    cmp   w10, #0xff
+    b.eq  Lspecialf                       // an infinity or NaN (a subnormal float is valid)
+    mov   w10, #0
+    b     Lcommit
+Lzerof:
+    mov   w10, #1
+Lcommit:
+    add   x30, x19, x11, lsl #2
+    str   s2, [x30, #0]                   // @uimm P_FST_F 2
+    b     Ltag
+// @endif
+// @ifnot f32
+    fcvt  d1, s1                          // @if r32
+    scvtf d1, w16                         // @if i32|i16
+// @if add
+    fadd  d2, d0, d1
+// @endif
+// @if mul
+    fmul  d2, d0, d1
+// @endif
+// @if sub
+    fsub  d2, d0, d1
+// @endif
+// @if subr
+    fsub  d2, d1, d0
+// @endif
+// @if div
+    fdiv  d2, d0, d1
+// @endif
+// @if divr
+    fdiv  d2, d1, d0
+// @endif
+    fmov  x30, d2
+    tst   x30, #0x7fffffffffffffff
+    b.eq  Lzerod
+    ubfx  x10, x30, #52, #11
+    cbz   w10, Lspeciald                  // a subnormal
+    cmp   w10, #0x7ff
+    b.eq  Lspeciald                       // an infinity or NaN
+    mov   w10, #0
+    b     Lcommitd
+Lzerod:
+    mov   w10, #1
+Lcommitd:
+Lcommit:
+    add   x30, x19, x11, lsl #3
+    str   d2, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+// @if f32
+Ltag:
+// @endif
+    add   x30, x19, x11
+    strb  w10, [x30, #0]                  // @uimm P_FTAG 0
+// @if f32
+    lsr   w10, w28, w11
+    tbnz  w10, #8, Lnarrowed
+Lnarrowed_done:
+// @endif
+// @if mix
+    fcvt  s1, d2
+    fcvt  d1, s1
+    fmov  x16, d1
+    fmov  x30, d2
+    cmp   x16, x30
+    mov   w10, #1
+    lsl   w10, w10, w11
+    csel  w16, wzr, w10, eq
+    bic   x10, x28, x10, lsl #8
+    orr   x10, x10, x16, lsl #8
+// @endif
+// @include x87_note_ins
+// @include x87_note_data
+// @if mix
+    mov   x30, x10
+// @include x87_masks_update
+// @endif
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @if r32
+Loperand:                                 // a NaN, infinity or denormal operand
+    mov   w10, #0
+    tst   w16, #0x7f800000
+    b.ne  Lnot_denormal
+    mov   w10, #2                         // DE
+Lnot_denormal:
+    fmov  s1, w16
+    fcvt  d1, s1                          // a signaling NaN quieted
+// @if f32
+    fcvt  s1, d1
+    fadd  s2, s0, s1                      // @if add
+    fmul  s2, s0, s1                      // @if mul
+    fsub  s2, s0, s1                      // @if sub
+    fsub  s2, s1, s0                      // @if subr
+    fdiv  s2, s0, s1                      // @if div
+    fdiv  s2, s1, s0                      // @if divr
+    b     Lstatus_f
+// @endif
+// @ifnot f32
+    fadd  d2, d0, d1                      // @if add
+    fmul  d2, d0, d1                      // @if mul
+    fsub  d2, d0, d1                      // @if sub
+    fsub  d2, d1, d0                      // @if subr
+    fdiv  d2, d0, d1                      // @if div
+    fdiv  d2, d1, d0                      // @if divr
+    b     Lstatus_d
+// @endif
+// @endif
+// @if f32
+Lspecialf:                                // a result's infinity or NaN
+    mov   w10, #0
+Lstatus_f:
+// @include x87_status_f10
+// @if div
+    fcmp  s1, #0.0
+// @endif
+// @if divr
+// The divisor is ST(0).
+    lsr   w30, w28, w11
+    tbz   w30, #8, Lzf
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    fcmp  d0, #0.0
+    b     Lzt
+Lzf:
+    fcmp  s0, #0.0
+Lzt:
+// @endif
+// @if div|divr
+    b.ne  Lstatf
+    orr   w10, w10, #4                    // ZE
+// @endif
+Lstatf:
+// @include x87_raise10
+// @include x87_tag_f10
+    b     Lcommit
+Lnarrowed:
+    mov   w10, #1
+    lsl   w10, w10, w11
+    bic   x28, x28, x10, lsl #8
+    mov   x10, x9
+// @include x87_masks_commit labels=_b
+    mov   x9, x10
+    b     Lnarrowed_done
+// @endif
+// @ifnot f32
+Lspeciald:                                // a double result's infinity, NaN or subnormal
+    mov   w10, #0
+Lstatus_d:
+// @include x87_status_d10
+// @if div|divr
+    fcmp  d1, #0.0                        // @if div
+    fcmp  d0, #0.0                        // @if divr
+    b.ne  Lstatd
+    orr   w10, w10, #4                    // ZE
+// @endif
+Lstatd:
+// @include x87_raise10
+// @include x87_tag_d10
+    b     Lcommitd
+// @endif
+Lslow:
+    b     Lread
+// @if r32|i32
+// @include x87_arms32
+// @endif
+// @if i16
+// @include x87_arms16
+// @endif
+// @end
+
+// ---- FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR m64 (DC /0,/1,/4-/7) ------------------------------
+// @fragment x87_arith64 variants=f32|f64|mix,pm|pmseg|lin|none,add|mul|sub|subr|div|divr
+// @include x87_guard
+// @include x87_host_control
+// @if mix
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tst   w11, #0x300
+    b.eq  Lexact
+// @endif
+// @include x87_st0_plain
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+// @if f32
+    tbnz  w30, #8, Lwide0
+    add   x10, x19, x11, lsl #2
+    ldr   s0, [x10, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lloaded
+Lwide0:
+// @endif
+    add   x10, x19, x11, lsl #3
+    ldr   d0, [x10, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lloaded:
+// @endif
+    ubfx  x10, x16, #52, #11
+    cmp   w10, #0x7ff
+    b.eq  Loperand
+    cbnz  w10, Lfinite
+    tst   x16, #0xfffffffffffff
+    b.ne  Loperand
+Lfinite:
+    fmov  d1, x16
+// @if add
+    fadd  d2, d0, d1
+// @endif
+// @if mul
+    fmul  d2, d0, d1
+// @endif
+// @if sub
+    fsub  d2, d0, d1
+// @endif
+// @if subr
+    fsub  d2, d1, d0
+// @endif
+// @if div
+    fdiv  d2, d0, d1
+// @endif
+// @if divr
+    fdiv  d2, d1, d0
+// @endif
+    fmov  x30, d2
+    tst   x30, #0x7fffffffffffffff
+    b.eq  Lzero
+    ubfx  x10, x30, #52, #11
+    cbz   w10, Lspeciald                  // a subnormal
+    cmp   w10, #0x7ff
+    b.eq  Lspeciald                       // an infinity or NaN
+    mov   w10, #0
+    b     Lcommit
+Lzero:
+    mov   w10, #1
+Lcommit:
+    add   x30, x19, x11, lsl #3
+    str   d2, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x11
+    strb  w10, [x30, #0]                  // @uimm P_FTAG 0
+// @if f32
+    mov   w10, #1
+    lsl   w10, w10, w11
+    orr   x10, x28, x10, lsl #8
+// @endif
+// @if mix
+    fcvt  s1, d2
+    fcvt  d1, s1
+    fmov  x16, d1
+    fmov  x30, d2
+    cmp   x16, x30
+    mov   w10, #1
+    lsl   w10, w10, w11
+    csel  w16, wzr, w10, eq
+    bic   x10, x28, x10, lsl #8
+    orr   x10, x10, x16, lsl #8
+// @endif
+// @include x87_note_ins
+// @include x87_note_data
+// @if f32|mix
+    mov   x30, x10
+// @include x87_masks_update
+// @endif
+// @include x87_clear_c1
+Ldone:
+// @cold
+Loperand:                                 // a NaN, infinity or denormal operand
+    mov   w10, #0
+    tst   x16, #0x7ff0000000000000
+    b.ne  Lnot_denormal
+    mov   w10, #2                         // DE
+Lnot_denormal:
+    fmov  d1, x16
+    fadd  d2, d0, d1                      // @if add
+    fmul  d2, d0, d1                      // @if mul
+    fsub  d2, d0, d1                      // @if sub
+    fsub  d2, d1, d0                      // @if subr
+    fdiv  d2, d0, d1                      // @if div
+    fdiv  d2, d1, d0                      // @if divr
+    b     Lstatus_d
+Lspeciald:                                // a result's infinity, NaN or subnormal
+    mov   w10, #0
+Lstatus_d:
+// @include x87_status_d10
+// @if div|divr
+    fcmp  d1, #0.0                        // @if div
+    fcmp  d0, #0.0                        // @if divr
+    b.ne  Lstatd
+    orr   w10, w10, #4                    // ZE
+// @endif
+Lstatd:
+// @include x87_raise10
+// @include x87_tag_d10
+    b     Lcommit
+Lslow:
+    b     Lread
+// @include x87_arms64
+// @end
+
+// ---- Register arithmetic (D8 C0+i, DC C0+i, DE C0+i: /0,/1,/4-/7) -------------------------
+// D8: ST(0) = ST(0) op ST(i); DC and DE, then pop: ST(i) = ST(i) op' ST(0), sub and div
+// reversed by the encoding.
+// @fragment x87_arithr variants=f32|f64|mix,pm|lin|none,add|mul|sub|subr|div|divr,st0|sti|pop
+// @include x87_guard
+// @include x87_host_control
+// @if mix
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tst   w11, #0x300
+    b.eq  Lexact
+// @endif
+// @include x87_two_plain
+// @if f32
+    tbnz  w16, #8, Lw0
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+Ll0:
+// @outline
+Lw0:
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    fcvt  s0, d0
+    b     Ll0
+// @endoutline
+    lsr   w30, w28, w10
+    tbnz  w30, #8, Lw1
+    add   x30, x19, x10, lsl #2
+    ldr   s1, [x30, #0]                   // @uimm P_FST_F 2
+Ll1:
+// @outline
+Lw1:
+    add   x30, x19, x10, lsl #3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+    fcvt  s1, d1
+    b     Ll1
+// @endoutline
+// @if add
+// @if st0
+    fadd  s2, s0, s1
+// @endif
+// @endif
+// @if add
+// @if sti|pop
+    fadd  s2, s1, s0
+// @endif
+// @endif
+// @if mul
+// @if st0
+    fmul  s2, s0, s1
+// @endif
+// @endif
+// @if mul
+// @if sti|pop
+    fmul  s2, s1, s0
+// @endif
+// @endif
+// @if sub
+// @if st0
+    fsub  s2, s0, s1
+// @endif
+// @endif
+// @if sub
+// @if sti|pop
+    fsub  s2, s1, s0
+// @endif
+// @endif
+// @if subr
+// @if st0
+    fsub  s2, s1, s0
+// @endif
+// @endif
+// @if subr
+// @if sti|pop
+    fsub  s2, s0, s1
+// @endif
+// @endif
+// @if div
+// @if st0
+    fdiv  s2, s0, s1
+// @endif
+// @endif
+// @if div
+// @if sti|pop
+    fdiv  s2, s1, s0
+// @endif
+// @endif
+// @if divr
+// @if st0
+    fdiv  s2, s1, s0
+// @endif
+// @endif
+// @if divr
+// @if sti|pop
+    fdiv  s2, s0, s1
+// @endif
+// @endif
+    fmov  w30, s2
+    tst   w30, #0x7fffffff
+    b.eq  Lzerof
+    ubfx  w16, w30, #23, #8
+    cmp   w16, #0xff
+    b.eq  Lspecialf                       // an infinity or NaN (a subnormal float is valid)
+    mov   w16, #0
+    b     Lcommitf
+Lzerof:
+    mov   w16, #1
+Lcommitf:
+// @if st0
+    add   x30, x19, x11, lsl #2
+    str   s2, [x30, #0]                   // @uimm P_FST_F 2
+    add   x30, x19, x11
+// @endif
+// @if sti|pop
+    add   x30, x19, x10, lsl #2
+    str   s2, [x30, #0]                   // @uimm P_FST_F 2
+    add   x30, x19, x10
+// @endif
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w30, #1
+// @if st0
+    lsl   w30, w30, w11
+// @endif
+// @if sti|pop
+    lsl   w30, w30, w10
+// @endif
+    bic   x30, x28, x30, lsl #8
+// @include x87_masks_update labels=_f
+    b     Ltail
+// @endif
+// @ifnot f32
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x10, lsl #3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+// @if add
+// @if st0
+    fadd  d2, d0, d1
+// @endif
+// @endif
+// @if add
+// @if sti|pop
+    fadd  d2, d1, d0
+// @endif
+// @endif
+// @if mul
+// @if st0
+    fmul  d2, d0, d1
+// @endif
+// @endif
+// @if mul
+// @if sti|pop
+    fmul  d2, d1, d0
+// @endif
+// @endif
+// @if sub
+// @if st0
+    fsub  d2, d0, d1
+// @endif
+// @endif
+// @if sub
+// @if sti|pop
+    fsub  d2, d1, d0
+// @endif
+// @endif
+// @if subr
+// @if st0
+    fsub  d2, d1, d0
+// @endif
+// @endif
+// @if subr
+// @if sti|pop
+    fsub  d2, d0, d1
+// @endif
+// @endif
+// @if div
+// @if st0
+    fdiv  d2, d0, d1
+// @endif
+// @endif
+// @if div
+// @if sti|pop
+    fdiv  d2, d1, d0
+// @endif
+// @endif
+// @if divr
+// @if st0
+    fdiv  d2, d1, d0
+// @endif
+// @endif
+// @if divr
+// @if sti|pop
+    fdiv  d2, d0, d1
+// @endif
+// @endif
+    fmov  x30, d2
+    tst   x30, #0x7fffffffffffffff
+    b.eq  Lzerod
+    ubfx  x16, x30, #52, #11
+    cbz   w16, Lspeciald                  // a subnormal
+    cmp   w16, #0x7ff
+    b.eq  Lspeciald                       // an infinity or NaN
+    mov   w16, #0
+    b     Lcommitd
+Lzerod:
+    mov   w16, #1
+Lcommitd:
+// @if st0
+    mov   w9, w11
+// @endif
+// @if sti|pop
+    mov   w9, w10
+// @endif
+    add   x30, x19, x9, lsl #3
+    str   d2, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x9
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @if mix
+    fcvt  s1, d2
+    fcvt  d1, s1
+    fmov  x16, d1
+    fmov  x30, d2
+    cmp   x16, x30
+    mov   w16, #1
+    lsl   w16, w16, w9
+    bic   x30, x28, x16, lsl #8
+    csel  w16, wzr, w16, eq
+    orr   x30, x30, x16, lsl #8
+// @include x87_masks_update labels=_d
+// @endif
+// @endif
+Ltail:
+// @include x87_note_ins
+// @include x87_pop
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @if f32
+Lspecialf:                                // a result's infinity or NaN
+    mov   w9, #0
+// @include x87_status_f9
+// @if div|divr
+// The divisor is ST(i) for st0 div and sti/pop divr, else ST(0).
+// @if div
+// @if st0
+    lsr   w30, w28, w10
+    tbz   w30, #8, Lzf
+    add   x30, x19, x10, lsl #3
+// @endif
+// @if sti|pop
+    lsr   w30, w28, w11
+    tbz   w30, #8, Lzf
+    add   x30, x19, x11, lsl #3
+// @endif
+// @endif
+// @if divr
+// @if st0
+    lsr   w30, w28, w11
+    tbz   w30, #8, Lzf
+    add   x30, x19, x11, lsl #3
+// @endif
+// @if sti|pop
+    lsr   w30, w28, w10
+    tbz   w30, #8, Lzf
+    add   x30, x19, x10, lsl #3
+// @endif
+// @endif
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+    fcmp  d1, #0.0
+    b     Lzt
+Lzf:
+// @if div
+// @if st0
+    fcmp  s1, #0.0
+// @endif
+// @if sti|pop
+    fcmp  s0, #0.0
+// @endif
+// @endif
+// @if divr
+// @if st0
+    fcmp  s0, #0.0
+// @endif
+// @if sti|pop
+    fcmp  s1, #0.0
+// @endif
+// @endif
+Lzt:
+    b.ne  Lstatf
+    orr   w9, w9, #4                      // ZE
+// @endif
+Lstatf:
+// @include x87_raise9
+// @include x87_tag_f9
+    mov   w16, w9
+    b     Lcommitf
+// @endif
+// @ifnot f32
+Lspeciald:                                // a double result's infinity, NaN or subnormal
+    mov   w9, #0
+// @include x87_status_d9
+// @if div|divr
+// @if div
+// @if st0
+    fcmp  d1, #0.0
+// @endif
+// @if sti|pop
+    fcmp  d0, #0.0
+// @endif
+// @endif
+// @if divr
+// @if st0
+    fcmp  d0, #0.0
+// @endif
+// @if sti|pop
+    fcmp  d1, #0.0
+// @endif
+// @endif
+    b.ne  Lstatd
+    orr   w9, w9, #4                      // ZE
+// @endif
+Lstatd:
+// @include x87_raise9
+// @include x87_tag_d9
+    mov   w16, w9
+    b     Lcommitd
+// @endif
+Lslow:
+    b     Lexact
+// @include x87_arms0
+// @end
+
+// ---- FXCH ST(i) (D9 C8+i) ------------------------------------------------------------------
+// C1 = 0 and the values and tags trade places; an empty register: the stack fault.
+// @fragment x87_fxch variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+// @include x87_two_plain
+    add   x30, x19, x11
+    ldrb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    add   x9, x19, x10
+    ldrb  w30, [x9, #0]                   // @uimm P_FTAG 0
+    strb  w16, [x9, #0]                   // @uimm P_FTAG 0
+    add   x9, x19, x11
+    strb  w30, [x9, #0]                   // @uimm P_FTAG 0
+// @if f32
+    add   x9, x19, x11, lsl #2
+    ldr   s0, [x9, #0]                    // @uimm P_FST_F 2
+    add   x30, x19, x10, lsl #2
+    ldr   s1, [x30, #0]                   // @uimm P_FST_F 2
+    add   x9, x19, x11, lsl #3
+    ldr   d2, [x9, #0]                    // @uimm P_FST_D 3
+    add   x30, x19, x10, lsl #3
+    ldr   d3, [x30, #0]                   // @uimm P_FST_D 3
+    lsr   w9, w28, w10
+    tbnz  w9, #8, Lwide0
+    add   x30, x19, x11, lsl #2
+    str   s1, [x30, #0]                   // @uimm P_FST_F 2
+    b     Lset0
+Lwide0:
+    add   x30, x19, x11, lsl #3
+    str   d3, [x30, #0]                   // @uimm P_FST_D 3
+Lset0:
+    lsr   w9, w28, w11
+    tbnz  w9, #8, Lwidei
+    add   x30, x19, x10, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+    b     Lseti
+Lwidei:
+    add   x30, x19, x10, lsl #3
+    str   d2, [x30, #0]                   // @uimm P_FST_D 3
+Lseti:
+// @endif
+// @if f64|mix
+    add   x9, x19, x11, lsl #3
+    add   x30, x19, x10, lsl #3
+    ldr   d0, [x9, #0]                    // @uimm P_FST_D 3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+    str   d1, [x9, #0]                    // @uimm P_FST_D 3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    lsr   w16, w28, w11
+    lsr   w30, w28, w10
+    eor   w16, w16, w30
+    tbnz  w16, #8, Lswap_wide
+Lswapped:
+// @include x87_note_ins
+// @include x87_clear_c1
+Ldone:
+// @cold
+Lswap_wide:
+    mov   w16, #0x100
+    lsl   w30, w16, w11
+    lsl   w16, w16, w10
+    orr   w16, w16, w30
+    eor   x28, x28, x16
+    ubfx  w30, w28, #8, #8
+    strb  w30, [x19, #0]                  // @uimm P_FWIDE 0
+    b     Lswapped
+// @include x87_arms0
+// @end
+
+// ---- FLD ST(i) (D9 C0+i) -------------------------------------------------------------------
+// A push of ST(i); an occupied destination: stack overflow. C1 = 0 as the SDM specifies.
+// @fragment x87_fldst variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+    ubfx  w11, w28, #24, #3
+    add   w10, w11, #0                    // @uimm P_X87_STI 0
+    and   w10, w10, #7
+    lsr   w30, w28, w10
+    tst   w30, #0x10001
+    b.ne  Lexact
+    sub   w9, w11, #1
+    and   w9, w9, #7                      // the new top
+    lsr   w30, w28, w9
+    tbz   w30, #0, Lexact                 // occupied: a stack overflow
+    add   x30, x19, x10
+    ldrb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    add   x30, x19, x9
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @if f32
+    lsr   w16, w28, w10
+    tbnz  w16, #8, Lwide
+    add   x30, x19, x10, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    add   x30, x19, x9, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+    b     Lcopied
+Lwide:
+// @endif
+    add   x30, x19, x10, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x9, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lcopied:
+// @endif
+    strb  w9, [x19, #0]                   // @uimm P_FTOP 0
+    bfi   x28, x9, #24, #3
+    mov   w16, #1
+    lsl   w16, w16, w9
+    bic   x28, x28, x16
+    orr   w30, w16, w16, lsl #8
+    bic   x30, x28, x30, lsl #8
+    lsr   w11, w28, w10
+    and   w11, w11, #0x100
+    lsl   w11, w11, w9
+    orr   x30, x30, x11
+// @include x87_masks_update
+// @include x87_note_ins
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FST/FSTP ST(i) (DD D0+i, D8+i) --------------------------------------------------------
+// C1 = 0 as the SDM specifies.
+// @fragment x87_fstst variants=f32|f64|mix,pm|lin|none,keep|pop
+// @include x87_guard
+// @include x87_st0_plain
+    add   w10, w11, #0                    // @uimm P_X87_STI 0
+    and   w10, w10, #7
+    add   x30, x19, x11
+    ldrb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    add   x30, x19, x10
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @if f32
+    lsr   w16, w28, w11
+    tbnz  w16, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    add   x30, x19, x10, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+    b     Lcopied
+Lwide:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x10, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lcopied:
+// @endif
+    mov   w16, #1
+    lsl   w16, w16, w10
+    bic   x28, x28, x16
+    orr   w30, w16, w16, lsl #8
+    bic   x30, x28, x30, lsl #8
+    lsr   w9, w28, w11
+    and   w9, w9, #0x100
+    lsl   w9, w9, w10
+    orr   x30, x30, x9
+// @include x87_masks_update labels=_d
+// @include x87_note_ins
+// @include x87_pop
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FCOM/FCOMP m32 (D8 /2, /3), FICOM/FICOMP m32int (DA /2, /3) and m16int (DE /2, /3) ----
+// C1 = 0, C3 C2 C0 = 100 equal, 001 less, 000 greater, and FCOMP pops. A NaN on either side is
+// unordered, 111, with IE; a denormal operand raises DE. An integer converts exactly.
+// @fragment x87_fcom32 variants=f32|f64|mix,pm|pmseg|lin|none,keep|pop,r32|i32|i16
+// @include x87_guard
+// @include x87_st0_plain
+// @if r32|i32
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+// @endif
+// @if i16
+    ldrsh w16, [x10]                      // @load 2 base=x10 mut=Lcommit
+// @endif
+// @if f32
+    tbnz  w30, #8, Lwide0
+    add   x10, x19, x11, lsl #2
+    ldr   s0, [x10, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lloaded
+Lwide0:
+// @endif
+    add   x10, x19, x11, lsl #3
+    ldr   d0, [x10, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lloaded:
+// @endif
+// @if r32
+    ubfx  w10, w16, #23, #8
+    cmp   w10, #0xff
+    b.ne  Lnotnan
+    tst   w16, #0x7fffff
+    b.ne  Lnan                           // a NaN: IE
+    b     Lordinary
+Lnotnan:
+    cbnz  w10, Lordinary
+    tst   w16, #0x7fffff
+    b.ne  Lden                           // a denormal: DE
+Lordinary:
+    fmov  s1, w16
+    fcvt  d1, s1
+// @endif
+    scvtf d1, w16                         // @if i32|i16
+    fcmp  d0, d1
+    b.vs  Lnan                            // ST(0) a NaN
+    mov   w10, #0x4000                    // C3: equal
+    b.eq  Lcommit
+    mov   w10, #0x0100                    // C0: less
+    b.mi  Lcommit
+    mov   w10, #0
+Lcommit:
+    movz  x30, #0x4700, lsl #32           // C3 C2 C1 C0
+    bic   x28, x28, x30
+    orr   x28, x28, x10, lsl #32
+// @include x87_fsw_store
+// @include x87_note_ins
+// @include x87_note_data
+// @include x87_pop
+Ldone:
+// @cold
+// @if r32
+Lden:                                     // a denormal operand: DE, then the compare
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tbz   w11, #1, Lread                  // DE unmasked
+    fmov  s1, w16
+    fcvt  d1, s1
+    fcmp  d0, d1
+    b.vs  Lnan_de                         // ST(0) a NaN too
+    mov   w10, #0x4002                    // C3, DE
+    b.eq  Lcommit
+    mov   w10, #0x0102                    // C0, DE
+    b.mi  Lcommit
+    mov   w10, #0x0002                    // DE
+    b     Lcommit
+Lnan_de:
+    mov   w10, #2
+    b     Lunordered
+// @endif
+Lnan:                                     // a NaN on either side: IE, unordered
+    mov   w10, #0
+Lunordered:
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tbz   w11, #0, Lread                  // IE unmasked
+    mov   w11, #0x4501                    // C3 C2 C0, IE
+    orr   w10, w10, w11
+    b     Lcommit
+// @if r32|i32
+// @include x87_arms32
+// @endif
+// @if i16
+// @include x87_arms16
+// @endif
+// @end
+
+// ---- FCOM/FCOMP m64 (DC /2, /3) -----------------------------------------------------------
+// C1 = 0, C3 C2 C0 = 100 equal, 001 less, 000 greater, and FCOMP pops. A NaN on either side is
+// unordered, 111, with IE; a denormal operand raises DE.
+// @fragment x87_fcom64 variants=f32|f64|mix,pm|pmseg|lin|none,keep|pop
+// @include x87_guard
+// @include x87_st0_plain
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+// @if f32
+    tbnz  w30, #8, Lwide0
+    add   x10, x19, x11, lsl #2
+    ldr   s0, [x10, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lloaded
+Lwide0:
+// @endif
+    add   x10, x19, x11, lsl #3
+    ldr   d0, [x10, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lloaded:
+// @endif
+    ubfx  x10, x16, #52, #11
+    cmp   w10, #0x7ff
+    b.ne  Lnotnan
+    tst   x16, #0xfffffffffffff
+    b.ne  Lnan                           // a NaN: IE
+    b     Lordinary
+Lnotnan:
+    cbnz  w10, Lordinary
+    tst   x16, #0xfffffffffffff
+    b.ne  Lden                           // a denormal: DE
+Lordinary:
+    fmov  d1, x16
+    fcmp  d0, d1
+    b.vs  Lnan                            // ST(0) a NaN
+    mov   w10, #0x4000                    // C3: equal
+    b.eq  Lcommit
+    mov   w10, #0x0100                    // C0: less
+    b.mi  Lcommit
+    mov   w10, #0
+Lcommit:
+    movz  x30, #0x4700, lsl #32           // C3 C2 C1 C0
+    bic   x28, x28, x30
+    orr   x28, x28, x10, lsl #32
+// @include x87_fsw_store
+// @include x87_note_ins
+// @include x87_note_data
+// @include x87_pop
+Ldone:
+// @cold
+Lden:                                     // a denormal operand: DE, then the compare
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tbz   w11, #1, Lread                  // DE unmasked
+    fmov  d1, x16
+    fcmp  d0, d1
+    b.vs  Lnan_de                         // ST(0) a NaN too
+    mov   w10, #0x4002                    // C3, DE
+    b.eq  Lcommit
+    mov   w10, #0x0102                    // C0, DE
+    b.mi  Lcommit
+    mov   w10, #0x0002                    // DE
+    b     Lcommit
+Lnan_de:
+    mov   w10, #2
+    b     Lunordered
+Lnan:                                     // a NaN on either side: IE, unordered
+    mov   w10, #0
+Lunordered:
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tbz   w11, #0, Lread                  // IE unmasked
+    mov   w11, #0x4501                    // C3 C2 C0, IE
+    orr   w10, w10, w11
+    b     Lcommit
+// @include x87_arms64
+// @end
+
+// ---- FILD m32 (DB /0) -------------------------------------------------------------------
+// An occupied destination: stack overflow. C1 = 0 as the SDM specifies.
+// @fragment x87_fild32 variants=f32|f64|mix,pm|pmseg|lin|none
+// @include x87_guard
+    ubfx  w11, w28, #24, #3
+    sub   w11, w11, #1
+    and   w11, w11, #7
+    lsr   w30, w28, w11
+    tbz   w30, #0, Lexact                 // occupied: a stack overflow
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    scvtf d0, w16
+Lcommit:
+    strb  w11, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x11, #24, #3
+    add   x30, x19, x11, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+    cmp   x16, #0
+    cset  w10, eq                         // TAG_zero or TAG_valid
+    add   x30, x19, x11
+    strb  w10, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w10, #1
+    lsl   w10, w10, w11
+    bic   x28, x28, x10
+    orr   w30, w10, w10, lsl #8
+    bic   x30, x28, x30, lsl #8
+// @if f32
+    orr   x30, x30, x10, lsl #8
+// @endif
+// @if mix
+    fcvt  s1, d0
+    fcvt  d1, s1
+    fcmp  d1, d0
+    csel  w10, wzr, w10, eq
+    orr   x30, x30, x10, lsl #8
+// @endif
+    mov   x10, x30
+// @include x87_note_ins
+// @include x87_note_data
+    mov   x30, x10
+// @include x87_masks_update
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms32
+// @end
+
+// ---- FILD m64 (DF /5) -------------------------------------------------------------------
+// An occupied destination: stack overflow. C1 = 0 as the SDM specifies.
+// @fragment x87_fild64 variants=f32|f64|mix,pm|pmseg|lin|none
+// @include x87_guard
+// @include x87_host_control
+    ubfx  w11, w28, #24, #3
+    sub   w11, w11, #1
+    and   w11, w11, #7
+    lsr   w30, w28, w11
+    tbz   w30, #0, Lexact                 // occupied: a stack overflow
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+    scvtf d0, x16
+Lcommit:
+    strb  w11, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x11, #24, #3
+    add   x30, x19, x11, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+    cmp   x16, #0
+    cset  w10, eq                         // TAG_zero or TAG_valid
+    add   x30, x19, x11
+    strb  w10, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w10, #1
+    lsl   w10, w10, w11
+    bic   x28, x28, x10
+    orr   w30, w10, w10, lsl #8
+    bic   x30, x28, x30, lsl #8
+// @if f32
+    orr   x30, x30, x10, lsl #8
+// @endif
+// @if mix
+    fcvt  s1, d0
+    fcvt  d1, s1
+    fcmp  d1, d0
+    csel  w10, wzr, w10, eq
+    orr   x30, x30, x10, lsl #8
+// @endif
+    mov   x10, x30
+// @include x87_note_ins
+// @include x87_note_data
+    mov   x30, x10
+// @include x87_masks_update
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms64
+// @end
+
+// ---- FNSTSW AX (DF E0) ----------------------------------------------------------------------
+// AX = the status word with TOP. A control instruction: no FIP/FOP. A pending exception: the
+// no-wait form without the trap; TS/EM: #NM.
+// @fragment x87_fnstsw
+// @include x87_guard
+    lsr   x16, x28, #32
+    bic   w16, w16, #0x3800
+    ubfx  w11, w28, #24, #3
+    orr   w16, w16, w11, lsl #11
+    bfi   w0, w16, #0, #16                // @rd P_X87_AX 0
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FIST/FISTP m32 (DB /2, /3), FISTP m64 (DF /7), FIST/FISTP m16 (DF /2, /3) ---------
+// ST(0) rounded to an integer under CW.RC, stored when it fits. C1 = 1 when the value rounded
+// up, masked PE when it was inexact; FISTP pops. An out-of-range value: IE, the integer
+// indefinite.
+// @fragment x87_fist variants=f32|f64|mix,pm|pmseg|lin|none,keep|pop,w16|w32|w64
+// @include x87_guard
+// @include x87_store_notes
+// @include x87_st0_plain
+    add   x16, x19, x11
+    ldrb  w16, [x16, #0]                  // @uimm P_FTAG 0
+    cmp   w16, #2
+    b.eq  Lexact                          // special: NaN, infinity, denormal
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lvalue
+Lwide:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+Lvalue:
+    ldrh  w16, [x19, #0]                  // @uimm P_FCW 1
+    ubfx  w16, w16, #10, #2
+    cbz   w16, Lnear
+    cmp   w16, #2
+    b.lo  Ldown
+    b.eq  Lup
+    frintz d1, d0
+    b     Lrounded
+Lnear:
+    frintn d1, d0
+    b     Lrounded
+Ldown:
+    frintm d1, d0
+    b     Lrounded
+Lup:
+    frintp d1, d0
+Lrounded:
+// @if w16|w32
+    fcvtzs w16, d1
+    scvtf d2, w16
+// @endif
+// @if w16
+    sxth  w9, w16
+    cmp   w9, w16
+    b.ne  Lexact                          // beyond int16: IE
+// @endif
+// @if w64
+    fcvtzs x16, d1
+    scvtf d2, x16
+    mov   x30, #0x43e0000000000000        // 2^63
+    fmov  d3, x30
+    fcmp  d1, d3
+    b.ge  Lexact
+// @endif
+    fcmp  d2, d1
+    b.ne  Lexact                          // out of range: IE
+    mov   w30, #0
+    fcmp  d1, d0
+    b.eq  Lstore                          // exact
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tbz   w11, #5, Lexact                 // PE unmasked: its exception
+    mov   w30, #0x20                      // PE
+    b.mi  Lstore                          // rounded down: C1 = 0
+    orr   w30, w30, #0x200                // rounded up: C1
+Lstore:
+// @if w16
+    strh  w16, [x10]                      // @store 2 base=x10 value=w16
+// @endif
+// @if w32
+    str   w16, [x10]                      // @store 4 base=x10 value=w16
+// @endif
+// @if w64
+    str   x16, [x10]                      // @store 8 base=x10 value=x16
+// @endif
+    cbnz  w30, Lraised
+// @include x87_clear_c1
+Lraised_done:
+// @include x87_pop
+Ldone:
+// @cold
+Lraised:
+    and   x28, x28, #0xfffffdffffffffff
+    orr   x28, x28, x30, lsl #32
+// @include x87_fsw_store
+    b     Lraised_done
+// @include x87_arms0
+// @end
+
+// ---- FLDCW m16 (D9 /5) --------------------------------------------------------------------
+// A control instruction: no FIP/FOP/FDP. CW = the operand with the reserved bits dropped and
+// bit 6 set.
+// @fragment x87_fldcw variants=f32|f64|mix
+// @include x87_guard
+    ldrh  w16, [x10]                      // @load 2 base=x10 mut=Lcommit
+    mov   w30, #0x1f3f
+    and   w9, w16, w30
+    orr   w9, w9, #0x40
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    eor   w11, w11, w9
+// @if f32|f64
+    tst   w11, #0x3f
+// @endif
+// @if mix
+    mov   w30, #0x33f
+    tst   w11, w30
+// @endif
+    b.ne  Lread
+Lcommit:
+    strh  w9, [x19, #0]                   // @uimm P_FCW 1
+    ubfx  w9, w9, #10, #2
+    ldrb  w11, [x19, #0]                  // @uimm P_FHOST_VALID 0
+    ldrb  w30, [x19, #0]                  // @uimm P_FHOST_APPLIED 0
+    cmp   w30, w9
+    ccmp  w11, #0, #4, eq
+    cset  w9, eq
+    strb  w9, [x19, #0]                   // @uimm P_FHOST_PENDING 0
+Ldone:
+// @cold
+Lread:
+    stp   x16, xzr, [sp, #-16]!
+    mov   w16, #2
+    b     Larm
+Lexact:
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+Larm:
+// @include x87_service
+// @end
+
+// ---- FNSTCW m16 (D9 /7) -------------------------------------------------------------------
+// No-wait control instruction: only TS/EM, #NM; no FIP/FOP/FDP.
+// @fragment x87_fnstcw
+    tbnz  x22, #28, Lexact                // @rd P_MASK_REG 22
+    ldrh  w16, [x19, #0]                  // @uimm P_FCW 1
+    strh  w16, [x10]                      // @store 2 base=x10 value=w16
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FCHS, FABS (D9 E0, E1) ---------------------------------------------------------------
+// The sign of ST(0)'s value flips or clears, an infinity's or a NaN's too; C1 = 0.
+// @fragment x87_fsign variants=f32|f64|mix,pm|lin|none,chs|abs
+// @include x87_guard
+// @include x87_st0_plain
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   w16, [x30, #0]                  // @uimm P_FST_F 2
+    eor   w16, w16, #0x80000000           // @if chs
+    and   w16, w16, #0x7fffffff           // @if abs
+    str   w16, [x30, #0]                  // @uimm P_FST_F 2
+    b     Lsigned
+Lwide:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   x16, [x30, #0]                  // @uimm P_FST_D 3
+    eor   x16, x16, #0x8000000000000000   // @if chs
+    and   x16, x16, #0x7fffffffffffffff   // @if abs
+    str   x16, [x30, #0]                  // @uimm P_FST_D 3
+Lsigned:
+// @include x87_note_ins
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FSQRT (D9 FA) ------------------------------------------------------------------------
+// ST(0) = sqrt(ST(0)) under the guest RC. A square root of a normal or zero is normal or zero,
+// so the tag stays; C1 = 0. A negative value: IE.
+// @fragment x87_fsqrt variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+// @include x87_host_control
+// @if mix
+    ldrh  w11, [x19, #0]                  // @uimm P_FCW 1
+    tst   w11, #0x300
+    b.eq  Lexact
+// @endif
+// @include x87_st0_plain
+    add   x16, x19, x11
+    ldrb  w16, [x16, #0]                  // @uimm P_FTAG 0
+    cmp   w16, #2
+    b.eq  Lexact
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcmp  s0, #0.0
+    b.mi  Lexact                          // negative: IE
+    fsqrt s1, s0
+    str   s1, [x30, #0]                   // @uimm P_FST_F 2
+    b     Lrooted
+Lwide:
+    add   x16, x19, x11, lsl #3
+    ldr   d0, [x16, #0]                   // @uimm P_FST_D 3
+    fcvt  s0, d0
+    fmov  w16, s0
+    ubfx  w16, w16, #23, #8
+    cbz   w16, Lexact
+    cmp   w16, #0xff
+    b.eq  Lexact
+    fcmp  s0, #0.0
+    b.mi  Lexact                          // negative: IE
+    add   x10, x19, x11, lsl #2
+    mov   w30, #1
+    lsl   w30, w30, w11
+    bic   x28, x28, x30, lsl #8
+// @include x87_masks_commit
+    fsqrt s1, s0
+    str   s1, [x10, #0]                   // @uimm P_FST_F 2
+    b     Lrooted
+// @endif
+// @if f64|mix
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    fcmp  d0, #0.0
+    b.mi  Lexact                          // negative: IE
+    fsqrt d1, d0
+    str   d1, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+// @if mix
+    fcvt  s2, d1
+    fcvt  d2, s2
+    fmov  x16, d2
+    fmov  x30, d1
+    cmp   x16, x30
+    mov   w10, #1
+    lsl   w10, w10, w11
+    csel  w16, wzr, w10, eq
+    bic   x30, x28, x10, lsl #8
+    orr   x30, x30, x16, lsl #8
+// @include x87_masks_update labels=_b
+// @endif
+Lrooted:
+// @include x87_note_ins
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FFREE ST(i) (DD C0+i) ----------------------------------------------------------------
+// The tag becomes empty. No exception: freeing an empty register is not a stack fault.
+// @fragment x87_ffree variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+    ubfx  w11, w28, #24, #3
+    add   w10, w11, #0                    // @uimm P_X87_STI 0
+    and   w10, w10, #7
+    add   x30, x19, x10
+    mov   w16, #3
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w11, #1
+    lsl   w11, w11, w10
+    orr   x28, x28, x11                   // empty
+// @include x87_retire_width labels=_free
+// @if f32|mix
+    mov   w11, #1
+    lsl   w11, w11, w10
+    bic   x30, x28, x11, lsl #8
+// @include x87_masks_update
+// @endif
+// @include x87_note_ins
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- Register compares: FCOM/FCOMP ST(i) (D8 D0+i, D8+i, and their DC aliases), FCOMPP
+// (DE D9), FUCOM/FUCOMP ST(i) (DD E0+i, E8+i), FUCOMPP (DA E9) ------------------------------
+// C1 = 0, C3 C2 C0 = 100 equal, 001 less, 000 greater, 111 unordered. Unordered, FCOM raises
+// IE, FUCOM only for a signaling NaN: a masked IE sets its flag. FCOMP and FUCOMP pop once,
+// FCOMPP and FUCOMPP twice. An empty operand: the stack fault.
+// @fragment x87_fcomr variants=f32|f64|mix,pm|lin|none,quiet|signal,keep|pop|pop2
+// @include x87_guard
+// @include x87_two_plain
+// @if f32
+    tbnz  w16, #8, Lw0
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+Ll0:
+// @outline
+Lw0:
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    b     Ll0
+// @endoutline
+    lsr   w30, w28, w10
+    tbnz  w30, #8, Lw1
+    add   x30, x19, x10, lsl #2
+    ldr   s1, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d1, s1
+Ll1:
+// @outline
+Lw1:
+    add   x30, x19, x10, lsl #3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+    b     Ll1
+// @endoutline
+// @endif
+// @ifnot f32
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x10, lsl #3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    fcmp  d0, d1
+    b.vs  Lunordered
+    mov   w16, #0x4000                    // C3: equal
+    b.eq  Lcommit
+    mov   w16, #0x0100                    // C0: less
+    b.mi  Lcommit
+    mov   w16, #0
+    b     Lcommit
+Lunordered:
+// @if quiet
+    mov   x9, #0xffe0000000000000         // infinity without its sign, shifted up
+    fmov  x30, d0
+    lsl   x30, x30, #1
+    cmp   x30, x9
+    b.ls  Lquiet0                         // not a NaN
+    tbz   x30, #52, Lexact                // signaling, quiet bit clear: IE
+Lquiet0:
+    fmov  x30, d1
+    lsl   x30, x30, #1
+    cmp   x30, x9
+    b.ls  Lquiet1
+    tbz   x30, #52, Lexact
+Lquiet1:
+    mov   w16, #0x4500                    // C3 C2 C0
+// @endif
+// @if signal
+    ldrh  w9, [x19, #0]                   // @uimm P_FCW 1
+    tbz   w9, #0, Lexact                  // IE unmasked: its exception
+    mov   w16, #0x4501                    // C3 C2 C0, IE
+// @endif
+Lcommit:
+    movz  x30, #0x4700, lsl #32           // C3 C2 C1 C0
+    bic   x28, x28, x30
+    orr   x28, x28, x16, lsl #32
+// @include x87_fsw_store
+// @include x87_note_ins
+// @if pop|pop2
+    ubfx  w10, w28, #24, #3
+    add   x30, x19, x10
+    mov   w16, #3
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @include x87_retire_width labels=_pop0
+// @if pop2
+    add   w10, w10, #1
+    and   w10, w10, #7
+    add   x30, x19, x10
+    mov   w16, #3
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @include x87_retire_width labels=_pop1
+// @endif
+    ubfx  w10, w28, #24, #3
+    mov   w11, #1
+    lsl   w11, w11, w10
+// @if pop2
+    add   w10, w10, #1
+    and   w10, w10, #7
+    mov   w9, #1
+    lsl   w9, w9, w10
+    orr   w11, w11, w9
+// @endif
+    add   w10, w10, #1
+    and   w10, w10, #7
+    strb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x10, #24, #3
+    orr   x28, x28, x11                   // empty
+// @if f32|mix
+    bic   x30, x28, x11, lsl #8
+// @include x87_masks_update
+// @endif
+// @endif
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FLD1, FLDL2T, FLDL2E, FLDPI, FLDLG2, FLDLN2, FLDZ (D9 E8-EE) -------------------------
+// C1 = 0. An occupied destination: stack overflow.
+// @fragment x87_fldc variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+    ubfx  w10, w28, #24, #3
+    sub   w10, w10, #1
+    and   w10, w10, #7
+    lsr   w30, w28, w10
+    tbz   w30, #0, Lexact                 // occupied: a stack overflow
+// @if f32
+// @include x87_host_control
+// @endif
+    movz  x16, #0                         // @const64 P_X87_CONST
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    fmov  d0, x16
+    strb  w10, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x10, #24, #3
+// @if f32
+    fcvt  s0, d0
+    add   x30, x19, x10, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+// @endif
+// @ifnot f32
+    add   x30, x19, x10, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    lsl   x9, x16, #1
+    cmp   x9, #0
+    cset  w9, eq                          // TAG_zero or TAG_valid
+    add   x30, x19, x10
+    strb  w9, [x30, #0]                   // @uimm P_FTAG 0
+    mov   w11, #1
+    lsl   w11, w11, w10
+    bic   x28, x28, x11
+    orr   w30, w11, w11, lsl #8
+    bic   x30, x28, x30, lsl #8
+// @if mix
+    fcvt  s1, d0
+    fcvt  d1, s1
+    fmov  x9, d1
+    cmp   x9, x16
+    csel  w9, wzr, w11, eq
+    orr   x30, x30, x9, lsl #8
+// @endif
+// @include x87_masks_update
+// @include x87_note_ins
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FRNDINT (D9 FC) -----------------------------------------------------------------------
+// ST(0) rounded to an integer under CW.RC; nearest is ties-to-even, and a zero keeps its sign.
+// C1 = 1 when it rounded up; PE when inexact.
+// @fragment x87_frndint variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+// @if f32
+// @include x87_host_control
+// @endif
+// @include x87_st0_plain
+    add   x16, x19, x11
+    ldrb  w16, [x16, #0]                  // @uimm P_FTAG 0
+    cmp   w16, #2
+    b.eq  Lexact                          // special: NaN, infinity, denormal
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lloaded
+Lwide:
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+Lloaded:
+// @endif
+// @ifnot f32
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    ldrh  w16, [x19, #0]                  // @uimm P_FCW 1
+    ubfx  w9, w16, #10, #2
+    cbz   w9, Lnear
+    cmp   w9, #2
+    b.lo  Ldown
+    b.eq  Lup
+    frintz d1, d0
+    b     Lrounded
+Lnear:
+    frintn d1, d0
+    b     Lrounded
+Ldown:
+    frintm d1, d0
+    b     Lrounded
+Lup:
+    frintp d1, d0
+Lrounded:
+    mov   w9, #0
+    fcmp  d1, d0
+    b.eq  Lstatus                         // exact
+    tbz   w16, #5, Lexact                 // PE unmasked: its exception
+    mov   w9, #0x20                       // PE
+    b.mi  Lstatus                         // rounded down: C1 = 0
+    orr   w9, w9, #0x200                  // rounded up: C1
+Lstatus:
+    cbnz  w9, Lraised
+// @include x87_clear_c1
+Lraised_done:
+// @if f32
+    fcvt  s2, d1
+    add   x30, x19, x11, lsl #2
+    str   s2, [x30, #0]                   // @uimm P_FST_F 2
+// @endif
+// @ifnot f32
+    add   x30, x19, x11, lsl #3
+    str   d1, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    fmov  x16, d1
+    lsl   x16, x16, #1
+    cmp   x16, #0
+    cset  w16, eq                         // TAG_zero or TAG_valid
+    add   x30, x19, x11
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @if f32
+    mov   w10, #1
+    lsl   w10, w10, w11
+    bic   x30, x28, x10, lsl #8
+// @include x87_masks_update
+// @endif
+// @if mix
+    fcvt  s2, d1
+    fcvt  d2, s2
+    fmov  x16, d2
+    fmov  x30, d1
+    cmp   x16, x30
+    mov   w10, #1
+    lsl   w10, w10, w11
+    csel  w16, wzr, w10, eq
+    bic   x30, x28, x10, lsl #8
+    orr   x30, x30, x16, lsl #8
+// @include x87_masks_update labels=_b
+// @endif
+// @include x87_note_ins
+Ldone:
+// @cold
+Lraised:
+    and   x28, x28, #0xfffffdffffffffff
+    orr   x28, x28, x9, lsl #32
+// @include x87_fsw_store
+    b     Lraised_done
+// @include x87_arms0
+// @end
+
+// ---- FILD m16 (DF /0) ----------------------------------------------------------------------
+// An occupied destination: stack overflow. C1 = 0.
+// @fragment x87_fild16 variants=f32|f64|mix,pm|pmseg|lin|none
+// @include x87_guard
+    ubfx  w11, w28, #24, #3
+    sub   w11, w11, #1
+    and   w11, w11, #7
+    lsr   w30, w28, w11
+    tbz   w30, #0, Lexact                 // occupied: a stack overflow
+    ldrsh w16, [x10]                      // @load 2 base=x10 mut=Lcommit
+Lcommit:
+    strb  w11, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x11, #24, #3
+// @if f32
+    scvtf s0, w16
+    add   x30, x19, x11, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+// @endif
+// @ifnot f32
+    scvtf d0, w16
+    add   x30, x19, x11, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    cmp   w16, #0
+    cset  w10, eq                         // TAG_zero or TAG_valid
+    add   x30, x19, x11
+    strb  w10, [x30, #0]                  // @uimm P_FTAG 0
+    mov   w10, w11
+// @include x87_note_ins
+// @include x87_note_data
+    mov   w11, #1
+    lsl   w11, w11, w10
+// @include x87_slot_fill
+// @include x87_clear_c1
+Ldone:
+// @cold
+// @include x87_arms16
+// @end
+
+// ---- FCOMI/FUCOMI ST(0), ST(i) (DB F0+i, E8+i), FCOMIP/FUCOMIP (DF F0+i, E8+i) ---------------
+// Into EFLAGS: ZF PF CF = 100 equal, 001 less, 000 greater, 111 unordered; OF, SF and AF clear.
+// C1 = 0 and C3/C2/C0 stay. Unordered, FCOMI raises IE, FUCOMI only for a signaling NaN: a masked
+// IE sets its flag. The P forms pop.
+// @fragment x87_fcomi variants=f32|f64|mix,pm|lin|none,quiet|signal,keep|pop
+// @include x87_guard
+// @include x87_two_plain
+// @if f32
+    tbnz  w16, #8, Lw0
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+Ll0:
+// @outline
+Lw0:
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    b     Ll0
+// @endoutline
+    lsr   w30, w28, w10
+    tbnz  w30, #8, Lw1
+    add   x30, x19, x10, lsl #2
+    ldr   s1, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d1, s1
+Ll1:
+// @outline
+Lw1:
+    add   x30, x19, x10, lsl #3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+    b     Ll1
+// @endoutline
+// @endif
+// @ifnot f32
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x10, lsl #3
+    ldr   d1, [x30, #0]                   // @uimm P_FST_D 3
+// @endif
+    mov   w16, #0
+    fcmp  d0, d1
+    b.vs  Lunordered
+    mov   w30, #1
+    mov   w9, #0x40000000                 // ZF: equal
+    b.eq  Lflags
+    mov   w9, #0x20000000                 // CF: less
+    b.mi  Lflags
+    mov   w9, #0
+    b     Lflags
+Lunordered:
+// @if quiet
+    mov   x9, #0xffe0000000000000         // infinity without its sign, shifted up
+    fmov  x30, d0
+    lsl   x30, x30, #1
+    cmp   x30, x9
+    b.ls  Lquiet0
+    tbz   x30, #52, Lexact                // signaling: IE
+Lquiet0:
+    fmov  x30, d1
+    lsl   x30, x30, #1
+    cmp   x30, x9
+    b.ls  Lquiet1
+    tbz   x30, #52, Lexact
+Lquiet1:
+// @endif
+// @if signal
+    ldrh  w9, [x19, #0]                   // @uimm P_FCW 1
+    tbz   w9, #0, Lexact                  // IE unmasked: its exception
+    mov   w16, #1                         // IE
+// @endif
+    mov   w9, #0x60000000                 // ZF CF
+    mov   w30, #0
+Lflags:
+    and   w6, w6, #0x0fffffff
+    orr   w6, w6, w9
+    bfi   x12, x30, #0, #9                // AF clear
+    cbnz  w16, Lraised
+// @include x87_clear_c1
+Lraised_done:
+// @include x87_note_ins
+// @include x87_pop
+Ldone:
+// @cold
+Lraised:
+    and   x28, x28, #0xfffffdffffffffff
+    orr   x28, x28, x16, lsl #32
+// @include x87_fsw_store
+    b     Lraised_done
+// @include x87_arms0
+// @end
+
+// ---- FCMOVcc ST(0), ST(i) (DA C0-DF: B, E, BE, U; DB C0-DF: NB, NE, NBE, NU) ---------------------
+// When the condition holds: ST(i)'s value and tag into ST(0).
+// @fragment x87_fcmov variants=f32|f64|mix,pm|lin|none,b|e|be|u|nb|ne|nbe|nu
+// @include x87_guard
+// @if b|nb
+    ubfx  w16, w6, #29, #1                // CF
+// @endif
+// @if e|ne
+    ubfx  w16, w6, #30, #1                // ZF
+// @endif
+// @if be|nbe
+    ubfx  w16, w6, #29, #2                // CF or ZF
+// @endif
+// @if u|nu
+    and   w16, w12, #0xff                 // PF
+    eor   w16, w16, w16, lsr #4
+    eor   w16, w16, w16, lsr #2
+    eor   w16, w16, w16, lsr #1
+    mvn   w16, w16
+    and   w16, w16, #1
+// @endif
+// @if b|e|be|u
+    cbz   w16, Lnot_taken
+// @endif
+// @if nb|ne|nbe|nu
+    cbnz  w16, Lnot_taken
+// @endif
+// @include x87_two_plain
+    add   x30, x19, x10
+    ldrb  w16, [x30, #0]                  // @uimm P_FTAG 0
+    add   x30, x19, x11
+    strb  w16, [x30, #0]                  // @uimm P_FTAG 0
+// @if f32
+    lsr   w16, w28, w10
+    tbnz  w16, #8, Lwide
+    add   x30, x19, x10, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    add   x30, x19, x11, lsl #2
+    str   s0, [x30, #0]                   // @uimm P_FST_F 2
+    b     Lcopied
+Lwide:
+// @endif
+    add   x30, x19, x10, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+    add   x30, x19, x11, lsl #3
+    str   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lcopied:
+// @endif
+// @if f32|mix
+    mov   w16, #1
+    lsl   w16, w16, w11
+    bic   x30, x28, x16, lsl #8
+    lsr   w9, w28, w10
+    and   w9, w9, #0x100
+    lsl   w9, w9, w11
+    orr   x30, x30, x9
+// @include x87_masks_update
+// @endif
+Lnot_taken:
+// @include x87_note_ins
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FTST (D9 E4) ---------------------------------------------------------------------------
+// compare(ST(0), +0.0) as FCOM: C1 = 0, C3 C2 C0 = 100 equal, 001 less, 000 greater, 111 a
+// NaN: IE.
+// @fragment x87_ftst variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+// @include x87_st0_plain
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lloaded
+Lwide:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lloaded:
+// @endif
+    fcmp  d0, #0.0
+    b.vs  Lnan
+    mov   w16, #0x4000                    // C3: equal
+    b.eq  Lcommit
+    mov   w16, #0x0100                    // C0: less
+    b.mi  Lcommit
+    mov   w16, #0
+Lcommit:
+    movz  x30, #0x4700, lsl #32           // C3 C2 C1 C0
+    bic   x28, x28, x30
+    orr   x28, x28, x16, lsl #32
+// @include x87_fsw_store
+// @include x87_note_ins
+Ldone:
+// @cold
+Lnan:
+    ldrh  w9, [x19, #0]                   // @uimm P_FCW 1
+    tbz   w9, #0, Lexact                  // IE unmasked
+    mov   w16, #0x4501                    // C3 C2 C0, IE
+    b     Lcommit
+// @include x87_arms0
+// @end
+
+// ---- FXAM (D9 E5) ---------------------------------------------------------------------------
+// C1 = ST(0)'s sign; C3 C2 C0 its class: 101 empty, the stale value's sign still in C1, 001 NaN,
+// 011 infinity, 100 zero, 110 subnormal, 010 normal.
+// @fragment x87_fxam variants=f32|f64|mix,pm|lin|none
+// @include x87_guard
+    ubfx  w11, w28, #24, #3
+    lsr   w30, w28, w11
+    tbnz  w30, #16, Lexact
+// @if f32
+    tbnz  w30, #8, Lwide
+    add   x30, x19, x11, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lloaded
+Lwide:
+// @endif
+    add   x30, x19, x11, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+// @if f32
+Lloaded:
+// @endif
+    fmov  x9, d0
+    lsr   x16, x9, #63
+    lsl   w16, w16, #9                    // C1: the sign
+    lsr   w30, w28, w11
+    tbnz  w30, #0, Lempty
+    lsl   x9, x9, #1
+    cbz   x9, Lzero
+    lsr   x30, x9, #53                    // the exponent
+    cmp   x30, #0x7ff
+    b.eq  Lspecial
+    cbz   x30, Lsubnormal
+    orr   w16, w16, #0x400                // C2: normal
+    b     Lcommit
+Lzero:
+    orr   w16, w16, #0x4000               // C3
+    b     Lcommit
+Lsubnormal:
+    orr   w16, w16, #0x4000               // C3 C2
+    orr   w16, w16, #0x400
+    b     Lcommit
+Lspecial:
+    lsl   x9, x9, #11                     // the fraction
+    orr   w16, w16, #0x100                // C0: NaN
+    cbnz  x9, Lcommit
+    orr   w16, w16, #0x400                // C2 C0: infinity
+    b     Lcommit
+Lempty:
+    mov   w30, #0x4100                    // C3 C0
+    orr   w16, w16, w30
+Lcommit:
+    movz  x30, #0x4700, lsl #32           // C3 C2 C1 C0
+    bic   x28, x28, x30
+    orr   x28, x28, x16, lsl #32
+// @include x87_fsw_store
+// @include x87_note_ins
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FINCSTP, FDECSTP (D9 F7, F6), FNOP (D9 D0) ------------------------------------------------
+// TOP moves by one with C1 = 0, the tags staying.
+// @fragment x87_fstp_move variants=pm|lin|none,inc|dec|nop
+// @include x87_guard
+// @ifnot nop
+    ubfx  w11, w28, #24, #3
+    add   w11, w11, #1                    // @if inc
+    sub   w11, w11, #1                    // @if dec
+    and   w11, w11, #7
+    strb  w11, [x19, #0]                  // @uimm P_FTOP 0
+    bfi   x28, x11, #24, #3
+// @include x87_clear_c1
+// @endif
+// @include x87_note_ins
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FNCLEX (DB E2) -----------------------------------------------------------------------------
+// The exception flags, ES and B clear, the condition codes and TOP stay. A no-wait control
+// instruction: a pending exception does not trap.
+// @fragment x87_fnclex
+    tbnz  x22, #28, Lexact                // @rd P_MASK_REG 22
+    lsr   x16, x28, #32
+    and   w16, w16, #0x7f00
+    strh  w16, [x19, #0]                  // @uimm P_FSW 1
+    bfi   x28, x16, #32, #16
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- FNSTSW m16 (DD /7) ---------------------------------------------------------------------
+// The status word with TOP to memory. A no-wait control instruction.
+// @fragment x87_fnstsw_m16
+    tbnz  x22, #28, Lexact                // @rd P_MASK_REG 22
+    lsr   x16, x28, #32
+    bic   w16, w16, #0x3800
+    ubfx  w11, w28, #24, #3
+    orr   w16, w16, w11, lsl #11
+    strh  w16, [x10]                      // @store 2 base=x10 value=w16
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// @fragment x87_helper
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+    movz  w10, #0                         // @imm16 P_SERVICE_SITE
+    bl    .                               // @service
+Ldone:
+// @end
+
+// Entering MMX makes every tag valid and TOP 0.
+
+// @snippet simd_fpu_guard
+    tbnz  x22, #28, Lexact                // @rd P_MASK_REG 22
+// @end
+
+// @snippet mmx_raw_guard
+    ldrb  w11, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    cmp   w11, #0xff
+    b.ne  Lexact
+    ldrb  w11, [x19, #0]                  // @uimm P_FWIDE 0
+    cbnz  w11, Lexact
+// @end
+
+// @snippet mmx_image
+    ldrb  w11, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    cmp   w11, #0xff
+    b.ne  Lmmx_convert
+    ldrb  w11, [x19, #0]                  // @uimm P_FWIDE 0
+    cbnz  w11, Lmmx_convert
+Lmmx_ready:
+// @end
+
+// Each slot takes the 64-bit significand of its value: a normal's with the integer bit, a
+// denormal's normalized, zero for a zero, the integer bit alone for an infinity.
+// @snippet mmx_convert
+Lmmx_convert:
+    fmov  d3, x16
+    mov   w9, #0
+Lmmx_slot:
+    ldrb  w11, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    lsr   w11, w11, w9
+    tbnz  w11, #0, Lmmx_next
+    movz  w11, #0                         // @imm16 P_X87_BANK_KIND
+    tbnz  w11, #8, Lmmx_x80
+    ldrb  w16, [x19, #0]                  // @uimm P_FWIDE 0
+    bic   w11, w11, w16
+    lsr   w11, w11, w9
+    tbz   w11, #0, Lmmx_double
+    add   x30, x19, x9, lsl #2
+    ldr   s0, [x30, #0]                   // @uimm P_FST_F 2
+    fcvt  d0, s0
+    b     Lmmx_bits
+Lmmx_double:
+    add   x30, x19, x9, lsl #3
+    ldr   d0, [x30, #0]                   // @uimm P_FST_D 3
+Lmmx_bits:
+    fmov  x16, d0
+    ubfx  x11, x16, #52, #11
+    lsl   x30, x16, #11
+    cbz   w11, Lmmx_denormal
+    cmp   w11, #0x7ff
+    b.eq  Lmmx_special
+    orr   x30, x30, #0x8000000000000000
+    b     Lmmx_store
+Lmmx_denormal:
+    clz   x11, x30                        // zero stays zero: a shift by 64 is by 0
+    lsl   x30, x30, x11
+    b     Lmmx_store
+Lmmx_special:
+    tst   x16, #0xfffffffffffff
+    mov   x30, #0x8000000000000000
+    b.eq  Lmmx_store
+    mov   x30, #0xc000000000000000
+    b     Lmmx_store
+Lmmx_x80:
+    add   x30, x19, x9, lsl #4
+    ldr   x30, [x30, #0]                  // @uimm P_FST_RAW 3
+Lmmx_store:
+    add   x16, x19, x9, lsl #3
+    str   x30, [x16, #0]                  // @uimm P_FMMX 3
+Lmmx_next:
+    add   w9, w9, #1
+    cmp   w9, #8
+    b.ne  Lmmx_slot
+    mov   w11, #0xff
+    strb  w11, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    strb  wzr, [x19, #0]                  // @uimm P_FWIDE 0
+    mov   w30, #0
+// @include x87_sync_narrow
+    fmov  x16, d3
+    b     Lmmx_ready
+// @end
+
+// Every tag valid, TOP 0.
+// @snippet mmx_enter
+    add   x30, x19, #0                    // @uimm P_FTAG 0
+    str   xzr, [x30]
+    strb  wzr, [x19, #0]                  // @uimm P_FTOP 0
+// @end
+
+// @snippet sse_guard
+// @ifnot warm
+// @include simd_fpu_guard
+    ldr   w11, [x19, #0]                  // @uimm P_CR4 2
+    tbz   w11, #9, Lexact                 // CR4.OSFXSR
+// @endif
+// @end
+
+// @snippet sse_align
+    tst   w9, #15
+    b.ne  Lexact
+// @end
+
+// MXCSR.RC: x86 nearest/down/up/chop; ARM swaps down and up.
+// @snippet sse_rounding
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+// @ifnot hot
+    ubfx  w16, w11, #13, #1
+    ubfx  w30, w11, #14, #1
+    bfi   w30, w16, #1, #1
+    mrs   x16, fpcr
+    cmp   x16, x30, lsl #22
+    b.ne  Lexact
+// @endif
+// @end
+
+// @snippet simd_arms16
+Lread:
+    stp   x16, x11, [sp, #-16]!
+    mov   w16, #16
+    b     Larm
+Lexact:
+    stp   xzr, xzr, [sp, #-16]!
+    mov   w16, #0
+Larm:
+// @include x87_service
+// @end
+
+// USHL/SSHL shift right by a negative count, and a count at least the lane width gives zero
+// or the sign.
+// @snippet mmx_shift
+    neg   w16, w16                        // @if psrlw|psrld|psrlq|psraw|psrad
+    dup   v1.4h, w16                      // @if psrlw|psraw|psllw
+    dup   v1.2s, w16                      // @if psrld|psrad|pslld
+    fmov  d1, x16                         // @if psrlq|psllq
+    ushl  v0.4h, v0.4h, v1.4h             // @if psrlw|psllw
+    sshl  v0.4h, v0.4h, v1.4h             // @if psraw
+    ushl  v0.2s, v0.2s, v1.2s             // @if psrld|pslld
+    sshl  v0.2s, v0.2s, v1.2s             // @if psrad
+    ushl  d0, d0, d1                      // @if psrlq|psllq
+// @end
+
+// ---- MMX moves: MOVD (0F 6E, 7E), MOVQ (0F 6F, 7F) --------------------------------------
+// rr64: MOVQ mm, mm. load64/load32: MOVQ mm, m64 / MOVD mm, m32, zero-extended. store64 /
+// store32: MOVQ m64, mm / MOVD m32, mm. gpr_in / gpr_out: MOVD mm, r32 / MOVD r32, mm.
+// @fragment mmx_move variants=rr64|load64|load32|store64|store32|gpr_in|gpr_out
+// @include simd_fpu_guard
+// @if store64|store32
+// @include mmx_raw_guard
+// @endif
+// @if rr64|gpr_in|gpr_out
+// @include mmx_image
+// @endif
+// @if rr64
+    ldr   x16, [x19, #0]                  // @uimm P_SIMD_SRC 3
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+// @endif
+// @if load64
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+// @endif
+// @if load32
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+// @endif
+// @if load64|load32
+// @include mmx_image
+Lcommit:
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+// @endif
+// @if store64
+    ldr   x16, [x19, #0]                  // @uimm P_SIMD_SRC 3
+    str   x16, [x10]                      // @store 8 base=x10 value=x16
+// @endif
+// @if store32
+    ldr   w16, [x19, #0]                  // @uimm P_SIMD_SRC 2
+    str   w16, [x10]                      // @store 4 base=x10 value=w16
+// @endif
+// @if gpr_in
+    mov   w16, w0                         // @rm P_SIMD_GPR 0
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+// @endif
+// @if gpr_out
+    ldr   w16, [x19, #0]                  // @uimm P_SIMD_SRC 2
+    mov   w0, w16                         // @rd P_SIMD_GPR 0
+// @endif
+// @include mmx_enter
+Ldone:
+// @cold
+// @ifnot store64|store32
+// @include mmx_convert
+// @endif
+// @include x87_arms0
+// @end
+
+// ---- EMMS (0F 77) ----------------------------------------------------------------------------
+// Every tag empty and TOP 0; the payloads stay.
+// @fragment mmx_emms
+// @include simd_fpu_guard
+    mov   x16, #0x0303030303030303
+    add   x30, x19, #0                    // @uimm P_FTAG 0
+    str   x16, [x30]
+    strb  wzr, [x19, #0]                  // @uimm P_FTOP 0
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- MMX (and Katmai MMX) arithmetic: mm = mm op mm/m64 --------------------------------
+// The variable shifts take their count from the source's whole 64 bits.
+// @fragment mmx_bin variants=reg|mem,punpcklbw|punpcklwd|punpckldq|packsswb|pcmpgtb|pcmpgtw|pcmpgtd|packuswb|punpckhbw|punpckhwd|punpckhdq|packssdw|pcmpeqb|pcmpeqw|pcmpeqd|psrlw|psrld|psrlq|pmullw|psubusb|psubusw|pand|paddusb|paddusw|pandn|psraw|psrad|pmulhw|psubsb|psubsw|por|paddsb|paddsw|pxor|psllw|pslld|psllq|pmaddwd|psubb|psubw|psubd|paddb|paddw|paddd|pminub|pmaxub|pavgb|pavgw|pmulhuw|pminsw|pmaxsw|psadbw
+// @include simd_fpu_guard
+// @if mem
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+    fmov  d1, x16
+// @endif
+// @include mmx_image
+// @if reg
+    ldr   d1, [x19, #0]                   // @uimm P_SIMD_SRC 3
+// @endif
+    ldr   d0, [x19, #0]                   // @uimm P_SIMD_DST 3
+    zip1  v0.8b, v0.8b, v1.8b             // @if punpcklbw
+    zip1  v0.4h, v0.4h, v1.4h             // @if punpcklwd
+    zip1  v0.2s, v0.2s, v1.2s             // @if punpckldq
+    zip2  v0.8b, v0.8b, v1.8b             // @if punpckhbw
+    zip2  v0.4h, v0.4h, v1.4h             // @if punpckhwd
+    zip2  v0.2s, v0.2s, v1.2s             // @if punpckhdq
+    mov   v0.d[1], v1.d[0]                // @if packsswb|packssdw|packuswb
+    sqxtn v0.8b, v0.8h                    // @if packsswb
+    sqxtn v0.4h, v0.4s                    // @if packssdw
+    sqxtun v0.8b, v0.8h                   // @if packuswb
+    cmgt  v0.8b, v0.8b, v1.8b             // @if pcmpgtb
+    cmgt  v0.4h, v0.4h, v1.4h             // @if pcmpgtw
+    cmgt  v0.2s, v0.2s, v1.2s             // @if pcmpgtd
+    cmeq  v0.8b, v0.8b, v1.8b             // @if pcmpeqb
+    cmeq  v0.4h, v0.4h, v1.4h             // @if pcmpeqw
+    cmeq  v0.2s, v0.2s, v1.2s             // @if pcmpeqd
+    mul   v0.4h, v0.4h, v1.4h             // @if pmullw
+    smull v0.4s, v0.4h, v1.4h             // @if pmulhw|pmaddwd
+    umull v0.4s, v0.4h, v1.4h             // @if pmulhuw
+    shrn  v0.4h, v0.4s, #16               // @if pmulhw|pmulhuw
+    addp  v0.4s, v0.4s, v0.4s             // @if pmaddwd
+    uqsub v0.8b, v0.8b, v1.8b             // @if psubusb
+    uqsub v0.4h, v0.4h, v1.4h             // @if psubusw
+    uqadd v0.8b, v0.8b, v1.8b             // @if paddusb
+    uqadd v0.4h, v0.4h, v1.4h             // @if paddusw
+    sqsub v0.8b, v0.8b, v1.8b             // @if psubsb
+    sqsub v0.4h, v0.4h, v1.4h             // @if psubsw
+    sqadd v0.8b, v0.8b, v1.8b             // @if paddsb
+    sqadd v0.4h, v0.4h, v1.4h             // @if paddsw
+    and   v0.8b, v0.8b, v1.8b             // @if pand
+    bic   v0.8b, v1.8b, v0.8b             // @if pandn
+    orr   v0.8b, v0.8b, v1.8b             // @if por
+    eor   v0.8b, v0.8b, v1.8b             // @if pxor
+    sub   v0.8b, v0.8b, v1.8b             // @if psubb
+    sub   v0.4h, v0.4h, v1.4h             // @if psubw
+    sub   v0.2s, v0.2s, v1.2s             // @if psubd
+    add   v0.8b, v0.8b, v1.8b             // @if paddb
+    add   v0.4h, v0.4h, v1.4h             // @if paddw
+    add   v0.2s, v0.2s, v1.2s             // @if paddd
+    umin  v0.8b, v0.8b, v1.8b             // @if pminub
+    umax  v0.8b, v0.8b, v1.8b             // @if pmaxub
+    urhadd v0.8b, v0.8b, v1.8b            // @if pavgb
+    urhadd v0.4h, v0.4h, v1.4h            // @if pavgw
+    smin  v0.4h, v0.4h, v1.4h             // @if pminsw
+    smax  v0.4h, v0.4h, v1.4h             // @if pmaxsw
+    uabd  v0.8b, v0.8b, v1.8b             // @if psadbw
+    uaddlv h0, v0.8b                      // @if psadbw
+// @if psrlw|psrld|psrlq|psraw|psrad|psllw|pslld|psllq
+    fmov  x16, d1
+    mov   x11, #64
+    cmp   x16, x11
+    csel  x16, x16, x11, lo
+// @include mmx_shift
+// @endif
+Lcommit:
+    str   d0, [x19, #0]                   // @uimm P_SIMD_DST 3
+// @include mmx_enter
+Ldone:
+// @cold
+// @include mmx_convert
+// @include x87_arms0
+// @end
+
+// ---- PSHUFW mm, mm/m64, imm8 (0F 70) ---------------------------------------------------------
+// Each destination word from the source word the immediate names.
+// @fragment mmx_pshufw variants=reg|mem
+// @include simd_fpu_guard
+// @if mem
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+    fmov  d1, x16
+// @endif
+// @include mmx_image
+// @if reg
+    ldr   d1, [x19, #0]                   // @uimm P_SIMD_SRC 3
+// @endif
+    movz  x16, #0                         // @const64 P_SIMD_INDEX_LO
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    fmov  d2, x16
+    tbl   v0.8b, {v1.16b}, v2.8b
+Lcommit:
+    str   d0, [x19, #0]                   // @uimm P_SIMD_DST 3
+// @include mmx_enter
+Ldone:
+// @cold
+// @include mmx_convert
+// @include x87_arms0
+// @end
+
+// ---- MMX shifts by an immediate (0F 71 /2,/4,/6; 72 /2,/4,/6; 73 /2,/6) -----------------
+// The register operand is the destination.
+// @fragment mmx_shimm variants=psrlw|psraw|psllw|psrld|psrad|pslld|psrlq|psllq
+// @include simd_fpu_guard
+// @include mmx_image
+    ldr   d0, [x19, #0]                   // @uimm P_SIMD_DST 3
+    mov   w16, #0
+    add   w16, w16, #0                    // @uimm P_SIMD_COUNT 0
+// @include mmx_shift
+    str   d0, [x19, #0]                   // @uimm P_SIMD_DST 3
+// @include mmx_enter
+Ldone:
+// @cold
+// @include mmx_convert
+// @include x87_arms0
+// @end
+
+// rr128: MOVAPS/MOVUPS between registers. load128(a) / store128(a): MOVUPS/MOVAPS with m128,
+// a: aligned, #GP otherwise. rr64: MOVHLPS/MOVLHPS. load64 / store64: MOVLPS/MOVHPS with m64.
+// @fragment sse_move variants=rr64|load64|store64|rr128|load128|load128a|store128|store128a
+// @include sse_guard
+// @if load128a|store128a
+// @include sse_align
+// @endif
+// @if rr64
+    ldr   x16, [x19, #0]                  // @uimm P_SIMD_SRC 3
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+// @endif
+// @if load64
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+Lcommit:
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+// @endif
+// @if store64
+    ldr   x16, [x19, #0]                  // @uimm P_SIMD_SRC 3
+    str   x16, [x10]                      // @store 8 base=x10 value=x16
+// @endif
+// @if rr128
+    ldr   q0, [x19, #0]                   // @uimm P_SIMD_SRC 4
+    str   q0, [x19, #0]                   // @uimm P_SIMD_DST 4
+// @endif
+// @if load128|load128a
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+Lcommit:
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+    str   x11, [x19, #0]                  // @uimm P_SIMD_DST_HI 3
+// @endif
+// @if store128|store128a
+    ldr   x16, [x19, #0]                  // @uimm P_SIMD_SRC 3
+    ldr   x11, [x19, #0]                  // @uimm P_SIMD_SRC_HI 3
+    stp   x16, x11, [x10]                 // @store 16 base=x10 value=x16 value2=x11
+// @endif
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// A denormal input: DE; Katmai has no DAZ. DZC, OFC, UFC and IXC are ZE, OE, UE and PE;
+// IOC is IE: an invalid operation or a signaling NaN input. A NaN result is SSE's: the first
+// source's NaN quieted where an input is a NaN, else the second's, the indefinite for an invalid
+// operation. The host detects tininess before rounding. FTZ, UM masked, flushes a subnormal
+// result to its signed zero with UE and PE.
+// @snippet sse_flags_arm4
+Lspecial:
+    movi  v6.4s, #0x01, lsl #24           // the smallest normal, shifted up
+    shl   v3.4s, v0.4s, #1                // a denormal input lane: DE
+    cmhi  v5.4s, v6.4s, v3.4s
+    cmeq  v3.4s, v3.4s, #0
+    bic   v5.16b, v5.16b, v3.16b
+    shl   v4.4s, v1.4s, #1
+    cmhi  v7.4s, v6.4s, v4.4s
+    cmeq  v4.4s, v4.4s, #0
+    bic   v7.16b, v7.16b, v4.16b
+    orr   v5.16b, v5.16b, v7.16b
+    fcmeq v3.4s, v0.4s, v0.4s             // a NaN input's lane raises no DE: a QNaN operand
+    fcmeq v4.4s, v1.4s, v1.4s             // takes precedence
+    and   v3.16b, v3.16b, v4.16b
+    and   v5.16b, v5.16b, v3.16b
+    umaxv s5, v5.4s
+    fmov  w9, s5
+    and   w9, w9, #0x2
+    mrs   x10, fpsr
+    msr   fpsr, xzr
+    fadd  v2.4s, v0.4s, v1.4s             // @if add
+    fmul  v2.4s, v0.4s, v1.4s             // @if mul
+    fsub  v2.4s, v0.4s, v1.4s             // @if sub
+    fdiv  v2.4s, v0.4s, v1.4s             // @if div
+    mrs   x30, fpsr
+    msr   fpsr, x10
+    mov   x10, x30
+    and   w30, w10, #1                    // IOC: IE
+    orr   w9, w9, w30
+    ubfx  w30, w10, #1, #4                // DZC, OFC, UFC, IXC: ZE, OE, UE, PE
+    orr   w9, w9, w30, lsl #2
+    shl   v3.4s, v2.4s, #1
+    cmhi  v5.4s, v6.4s, v3.4s
+    cmeq  v4.4s, v3.4s, #0
+    bic   v5.16b, v5.16b, v4.16b
+    umaxv s4, v5.4s
+    fmov  w10, s4
+    ldr   w30, [x19, #0]                  // @uimm P_MXCSR 2
+    cbz   w10, Ltiny_done
+    tbz   w30, #11, Lslow                 // UM unmasked traps a tiny result
+    tbz   w30, #15, Ltiny_done
+    movi  v7.4s, #0x80, lsl #24           // FTZ: the subnormal lanes' signed zeros
+    and   v7.16b, v2.16b, v7.16b
+    bit   v2.16b, v7.16b, v5.16b
+    orr   w9, w9, #0x30                   // UE, PE
+Ltiny_done:
+    tbz   w9, #4, Lmin_done
+    cmeq  v7.4s, v3.4s, v6.4s
+    umaxv s7, v7.4s
+    fmov  w10, s7
+    cbnz  w10, Lslow
+Lmin_done:
+    lsr   w10, w30, #7                    // an unmasked flag
+    bic   w10, w9, w10
+    tst   w10, #0x3f
+    b.ne  Lslow
+    orr   w30, w30, w9
+    str   w30, [x19, #0]                  // @uimm P_MXCSR 2
+    fcmeq v3.4s, v0.4s, v0.4s
+    fcmeq v4.4s, v1.4s, v1.4s
+    and   v5.16b, v3.16b, v4.16b
+    fcmeq v6.4s, v2.4s, v2.4s
+    bic   v6.16b, v5.16b, v6.16b          // an invalid operation: the indefinite
+    mov   w30, #0xffc00000
+    dup   v7.4s, w30
+    bit   v2.16b, v7.16b, v6.16b
+    movi  v6.4s, #0x40, lsl #16           // the quiet bit
+    orr   v7.16b, v0.16b, v6.16b
+    orr   v6.16b, v1.16b, v6.16b
+    bif   v6.16b, v7.16b, v3.16b          // the first source's NaN where it is one
+    bif   v2.16b, v6.16b, v5.16b
+    b     Lcommit
+Lslow:
+    b     Lread                           // @if mem
+    b     Lexact                          // @if reg
+// @end
+
+// @snippet sse_flags_arm1
+Lspecial:
+    fmov  w9, s0
+    fmov  w10, s1
+    lsl   w9, w9, #1
+    lsl   w10, w10, #1
+    mov   w30, #0xff000000
+    cmp   w9, w30
+    ccmp  w10, w30, #2, ls
+    b.hi  Lno_denormal                    // a NaN input: no DE, a QNaN operand takes precedence
+    sub   w9, w9, #1                      // a denormal input: x << 1 in 1..0x00ffffff
+    sub   w10, w10, #1
+    mov   w30, #0xffffff
+    cmp   w9, w30
+    cset  w9, lo
+    cmp   w10, w30
+    cset  w10, lo
+    orr   w9, w9, w10
+    lsl   w9, w9, #1                      // DE
+    b     Lflags_op
+Lno_denormal:
+    mov   w9, #0
+Lflags_op:
+    mrs   x10, fpsr
+    msr   fpsr, xzr
+    fadd  s2, s0, s1                      // @if add
+    fmul  s2, s0, s1                      // @if mul
+    fsub  s2, s0, s1                      // @if sub
+    fdiv  s2, s0, s1                      // @if div
+    mrs   x30, fpsr
+    msr   fpsr, x10
+    mov   x10, x30
+    and   w30, w10, #1                    // IOC: IE
+    orr   w9, w9, w30
+    ubfx  w30, w10, #1, #4                // DZC, OFC, UFC, IXC: ZE, OE, UE, PE
+    orr   w9, w9, w30, lsl #2
+    fmov  w10, s2
+    tst   w10, #0x7f800000
+    b.ne  Lnot_tiny
+    tst   w10, #0x7fffff
+    b.eq  Ltiny_done                      // zero
+    ldr   w30, [x19, #0]                  // @uimm P_MXCSR 2
+    tbz   w30, #11, Lslow                 // UM unmasked traps a tiny result
+    tbz   w30, #15, Ltiny_done
+    and   w10, w10, #0x80000000           // FTZ: its signed zero
+    fmov  s2, w10
+    orr   w9, w9, #0x30                   // UE, PE
+    b     Ltiny_done
+Lnot_tiny:
+    and   w10, w10, #0x7fffffff
+    cmp   w10, #0x800, lsl #12
+    b.ne  Ltiny_done
+    tbnz  w9, #4, Lslow
+Ltiny_done:
+    ldr   w30, [x19, #0]                  // @uimm P_MXCSR 2
+    lsr   w10, w30, #7                    // an unmasked flag
+    bic   w10, w9, w10
+    tst   w10, #0x3f
+    b.ne  Lslow
+    orr   w30, w30, w9
+    str   w30, [x19, #0]                  // @uimm P_MXCSR 2
+    fcmp  s2, s2
+    b.vc  Lcommit
+    fmov  w30, s0
+    fcmp  s0, s0
+    b.vs  Lnan_quiet                      // the first source's
+    fmov  w30, s1
+    fcmp  s1, s1
+    b.vs  Lnan_quiet                      // the second's
+    mov   w30, #0xffc00000                // an invalid operation: the indefinite
+    fmov  s2, w30
+    b     Lcommit
+Lnan_quiet:
+    orr   w30, w30, #0x400000
+    fmov  s2, w30
+    b     Lcommit
+Lslow:
+    b     Lread                           // @if mem
+    b     Lexact                          // @if reg
+// @end
+
+// ---- ADDPS, MULPS, SUBPS, DIVPS (0F 58, 59, 5C, 5E) -------------------------------------
+// A zero result is exact for add and sub; for mul only with a zero input, for div only with a
+// zero dividend, otherwise it underflowed.
+// @fragment sse_arith variants=reg|mem,add|mul|sub|div
+// @include sse_guard
+// @include sse_rounding
+// @if mem
+// @include sse_align
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+    fmov  d1, x16
+    mov   v1.d[1], x11
+// @endif
+// @if reg
+    ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+// @endif
+    ldr   q0, [x19, #0]                   // @uimm P_SIMD_DST 4
+    fadd  v2.4s, v0.4s, v1.4s             // @if add
+    fmul  v2.4s, v0.4s, v1.4s             // @if mul
+    fsub  v2.4s, v0.4s, v1.4s             // @if sub
+    fdiv  v2.4s, v0.4s, v1.4s             // @if div
+    movi  v6.4s, #0x01, lsl #24
+    movi  v7.4s, #0xfe, lsl #24
+    shl   v3.4s, v0.4s, #1
+    cmeq  v4.4s, v3.4s, #0
+    sub   v3.4s, v3.4s, v6.4s
+    cmhi  v3.4s, v7.4s, v3.4s
+    orr   v3.16b, v3.16b, v4.16b
+    shl   v4.4s, v1.4s, #1
+    cmeq  v5.4s, v4.4s, #0
+    sub   v4.4s, v4.4s, v6.4s
+    cmhi  v4.4s, v7.4s, v4.4s
+    orr   v4.16b, v4.16b, v5.16b
+    and   v3.16b, v3.16b, v4.16b
+    movi  v6.4s, #0x02, lsl #24
+    mov   w30, #0xfffe                    // FLT_MAX is an overflow's result under a directed RC
+    movk  w30, #0xfcff, lsl #16
+    dup   v7.4s, w30
+    shl   v4.4s, v2.4s, #1
+    cmeq  v5.4s, v4.4s, #0
+    sub   v4.4s, v4.4s, v6.4s
+    cmhi  v4.4s, v7.4s, v4.4s
+// @if mul|div
+    shl   v6.4s, v0.4s, #1
+    cmeq  v6.4s, v6.4s, #0
+// @endif
+// @if mul
+    shl   v7.4s, v1.4s, #1
+    cmeq  v7.4s, v7.4s, #0
+    orr   v6.16b, v6.16b, v7.16b
+// @endif
+// @if mul|div
+    and   v5.16b, v5.16b, v6.16b
+// @endif
+    orr   v4.16b, v4.16b, v5.16b
+    and   v3.16b, v3.16b, v4.16b
+    uminv s3, v3.4s
+    fmov  w9, s3
+    cbz   w9, Lspecial
+    ldr   w9, [x19, #0]                   // @uimm P_MXCSR 2
+    mov   w30, #0x1020
+    bics  wzr, w30, w9
+    b.ne  Lspecial                        // PE not yet set, or unmasked
+Lcommit:
+    str   q2, [x19, #0]                   // @uimm P_SIMD_DST 4
+Ldone:
+// @cold
+// @include sse_flags_arm4
+// @if mem
+// @include simd_arms16
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- ANDPS, ANDNPS, ORPS, XORPS, UNPCKLPS, UNPCKHPS, SHUFPS (0F 54-57, 14, 15, C6) -------
+// No floating-point semantics.
+// @fragment sse_lanes variants=reg|mem,and|andn|or|xor|unpcklps|unpckhps|shufps
+// @include sse_guard
+// @if mem
+// @include sse_align
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+    fmov  d1, x16
+    mov   v1.d[1], x11
+// @endif
+// @if reg
+    ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+// @endif
+    ldr   q0, [x19, #0]                   // @uimm P_SIMD_DST 4
+    and   v0.16b, v0.16b, v1.16b          // @if and
+    bic   v0.16b, v1.16b, v0.16b          // @if andn
+    orr   v0.16b, v0.16b, v1.16b          // @if or
+    eor   v0.16b, v0.16b, v1.16b          // @if xor
+    zip1  v0.4s, v0.4s, v1.4s             // @if unpcklps
+    zip2  v0.4s, v0.4s, v1.4s             // @if unpckhps
+// @if shufps
+    movz  x16, #0                         // @const64 P_SIMD_INDEX_LO
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    movz  x11, #0                         // @const64 P_SIMD_INDEX_HI
+    movk  x11, #0, lsl #16
+    movk  x11, #0, lsl #32
+    movk  x11, #0, lsl #48
+    fmov  d2, x16
+    mov   v2.d[1], x11
+    tbl   v0.16b, {v0.16b, v1.16b}, v2.16b
+// @endif
+Lcommit:
+    str   q0, [x19, #0]                   // @uimm P_SIMD_DST 4
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- MOVMSKPS r32, xmm (0F 50) -------------------------------------------------------------
+// The four lanes' sign bits into the GPR's pinned host register (P_SIMD_GPR), the rest zero.
+// @fragment sse_movmsk
+// @include sse_guard
+    ldr   x16, [x19, #0]                  // @uimm P_SIMD_SRC 3
+    ldr   x11, [x19, #0]                  // @uimm P_SIMD_SRC_HI 3
+    lsr   x30, x16, #63                   // lane 1
+    lsr   w16, w16, #31                   // lane 0
+    bfi   w16, w30, #1, #1
+    lsr   x30, x11, #63                   // lane 3
+    lsr   w11, w11, #31                   // lane 2
+    bfi   w16, w11, #2, #1
+    bfi   w16, w30, #3, #1
+    mov   w0, w16                         // @rd P_SIMD_GPR 0
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// A lane's x << 1: zero, normal or infinity is 0 or 0x01000000..0xff000000.
+// @snippet sse_ordered_lane
+    lsl   w9, w9, #1
+    cbz   w9, Lordered_lane
+    sub   w9, w9, w11
+    cmp   w9, w30
+    b.hi  Lslow
+Lordered_lane:
+// @end
+
+// ---- MOVSS (F3 0F 10, 11) ------------------------------------------------------------------
+// rr32: lane 0 between registers, the other lanes staying. load32: xmm = {m32, 0, 0, 0}.
+// store32: m32 = lane 0.
+// @fragment sse_movss variants=rr32|load32|store32
+// @include sse_guard
+// @if rr32
+    ldr   w16, [x19, #0]                  // @uimm P_SIMD_SRC 2
+    str   w16, [x19, #0]                  // @uimm P_SIMD_DST 2
+// @endif
+// @if load32
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+Lcommit:
+    str   x16, [x19, #0]                  // @uimm P_SIMD_DST 3
+    str   xzr, [x19, #0]                  // @uimm P_SIMD_DST_HI 3
+// @endif
+// @if store32
+    ldr   w16, [x19, #0]                  // @uimm P_SIMD_SRC 2
+    str   w16, [x10]                      // @store 4 base=x10 value=w16
+// @endif
+Ldone:
+// @cold
+// @include x87_arms0
+// @end
+
+// ---- ADDSS, MULSS, SUBSS, DIVSS (F3 0F 58, 59, 5C, 5E) ---------------------------------
+// Lane 0; the other lanes stay.
+// @fragment sse_arith_ss variants=reg|mem,add|mul|sub|div
+// @include sse_guard
+// @include sse_rounding
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    fmov  s1, w16
+// @endif
+// @if reg
+    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    ldr   s0, [x19, #0]                   // @uimm P_SIMD_DST 2
+    fadd  s2, s0, s1                      // @if add
+    fmul  s2, s0, s1                      // @if mul
+    fsub  s2, s0, s1                      // @if sub
+    fdiv  s2, s0, s1                      // @if div
+    mov   w11, #0x1000000
+    mov   w30, #0xfe000000
+    fmov  w9, s0
+    lsl   w9, w9, #1
+    cbz   w9, La
+    sub   w9, w9, w11
+    cmp   w9, w30
+    b.hs  Lspecial
+La:
+    fmov  w9, s1
+    lsl   w9, w9, #1
+    cbz   w9, Lb
+    sub   w9, w9, w11
+    cmp   w9, w30
+    b.hs  Lspecial
+Lb:
+    fmov  w9, s2
+    lsl   w9, w9, #1
+    cbz   w9, Lzero
+    sub   w9, w9, w11, lsl #1
+    mov   w30, #0xfffe
+    movk  w30, #0xfcff, lsl #16
+    cmp   w9, w30
+    b.hs  Lspecial
+    b     Lmxcsr
+Lzero:
+// @if mul|div
+    fmov  w9, s0                          // a zero factor or dividend: otherwise it underflowed
+    lsl   w9, w9, #1
+    cbz   w9, Lmxcsr
+// @endif
+// @if mul
+    fmov  w9, s1
+    lsl   w9, w9, #1
+    cbz   w9, Lmxcsr
+// @endif
+// @if mul|div
+    b     Lspecial
+// @endif
+Lmxcsr:
+    ldr   w9, [x19, #0]                   // @uimm P_MXCSR 2
+    mov   w30, #0x1020
+    bics  wzr, w30, w9
+    b.ne  Lspecial                        // PE not yet set, or unmasked
+Lcommit:
+    str   s2, [x19, #0]                   // @uimm P_SIMD_DST 2
+Ldone:
+// @cold
+// @include sse_flags_arm1
+// @if mem
+// @include x87_arms32
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- MINPS, MAXPS (0F 5D, 5F), MINSS, MAXSS (F3 0F 5D, 5F) --------------------------------
+// MIN or MAX: the first source where it orders below or above the second, the second otherwise:
+// equal values, zeros of either sign. No FTZ. A NaN or denormal input: IE or DE. ss: lane 0, the
+// other lanes stay.
+// @fragment sse_minmax variants=ps|ss,reg|mem,min|max
+// @include sse_guard
+// @if ps
+// @if mem
+// @include sse_align
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+    fmov  d1, x16
+    mov   v1.d[1], x11
+// @endif
+// @if reg
+    ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+// @endif
+    ldr   q0, [x19, #0]                   // @uimm P_SIMD_DST 4
+    movi  v6.4s, #0x01, lsl #24
+    movi  v7.4s, #0xfe, lsl #24
+    shl   v3.4s, v0.4s, #1
+    cmeq  v4.4s, v3.4s, #0
+    sub   v3.4s, v3.4s, v6.4s
+    cmhs  v3.4s, v7.4s, v3.4s
+    orr   v3.16b, v3.16b, v4.16b
+    shl   v4.4s, v1.4s, #1
+    cmeq  v5.4s, v4.4s, #0
+    sub   v4.4s, v4.4s, v6.4s
+    cmhs  v4.4s, v7.4s, v4.4s
+    orr   v4.16b, v4.16b, v5.16b
+    and   v3.16b, v3.16b, v4.16b
+    uminv s3, v3.4s
+    fmov  w9, s3
+    cbz   w9, Lslow
+    fcmgt v2.4s, v1.4s, v0.4s             // @if min
+    fcmgt v2.4s, v0.4s, v1.4s             // @if max
+    bsl   v2.16b, v0.16b, v1.16b
+Lcommit:
+    str   q2, [x19, #0]                   // @uimm P_SIMD_DST 4
+// @endif
+// @if ss
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    fmov  s1, w16
+// @endif
+// @if reg
+    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    ldr   s0, [x19, #0]                   // @uimm P_SIMD_DST 2
+    mov   w11, #0x1000000
+    mov   w30, #0xfe000000
+    fmov  w9, s0
+// @include sse_ordered_lane
+    fmov  w9, s1
+    lsl   w9, w9, #1
+    cbz   w9, Lb
+    sub   w9, w9, w11
+    cmp   w9, w30
+    b.hi  Lslow
+Lb:
+    fcmp  s1, s0                          // @if min
+    fcmp  s0, s1                          // @if max
+    fcsel s2, s0, s1, gt
+Lcommit:
+    str   s2, [x19, #0]                   // @uimm P_SIMD_DST 2
+// @endif
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @endif
+// @if mem
+// @if ps
+// @include simd_arms16
+// @endif
+// @if ss
+// @include x87_arms32
+// @endif
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- CMPPS, CMPSS (0F C2, F3 0F C2) ---------------------------------------------------------
+// Each lane all ones where the predicate holds, zero otherwise: EQ, LT, LE, UNORD, NEQ, NLT, NLE,
+// ORD. A NaN input: unordered, IE for the signaling predicates and signaling NaNs; denormal: DE.
+// ss: lane 0, the other lanes stay.
+// @fragment sse_cmp variants=ps|ss,reg|mem,eq|lt|le|unord|neq|nlt|nle|ord
+// @include sse_guard
+// @if ps
+// @if mem
+// @include sse_align
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+    fmov  d1, x16
+    mov   v1.d[1], x11
+// @endif
+// @if reg
+    ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+// @endif
+    ldr   q0, [x19, #0]                   // @uimm P_SIMD_DST 4
+    movi  v6.4s, #0x01, lsl #24
+    movi  v7.4s, #0xfe, lsl #24
+    shl   v3.4s, v0.4s, #1
+    cmeq  v4.4s, v3.4s, #0
+    sub   v3.4s, v3.4s, v6.4s
+    cmhs  v3.4s, v7.4s, v3.4s
+    orr   v3.16b, v3.16b, v4.16b
+    shl   v4.4s, v1.4s, #1
+    cmeq  v5.4s, v4.4s, #0
+    sub   v4.4s, v4.4s, v6.4s
+    cmhs  v4.4s, v7.4s, v4.4s
+    orr   v4.16b, v4.16b, v5.16b
+    and   v3.16b, v3.16b, v4.16b
+    uminv s3, v3.4s
+    fmov  w9, s3
+    cbz   w9, Lslow
+    fcmeq v2.4s, v0.4s, v1.4s             // @if eq|neq
+    fcmgt v2.4s, v1.4s, v0.4s             // @if lt|nlt
+    fcmge v2.4s, v1.4s, v0.4s             // @if le|nle
+    movi  v2.16b, #0                      // @if unord|ord
+    mvn   v2.16b, v2.16b                  // @if neq|nlt|nle|ord
+Lcommit:
+    str   q2, [x19, #0]                   // @uimm P_SIMD_DST 4
+// @endif
+// @if ss
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    fmov  s1, w16
+// @endif
+// @if reg
+    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    ldr   s0, [x19, #0]                   // @uimm P_SIMD_DST 2
+    mov   w11, #0x1000000
+    mov   w30, #0xfe000000
+    fmov  w9, s0
+// @include sse_ordered_lane
+    fmov  w9, s1
+    lsl   w9, w9, #1
+    cbz   w9, Lb
+    sub   w9, w9, w11
+    cmp   w9, w30
+    b.hi  Lslow
+Lb:
+    fcmeq s2, s0, s1                      // @if eq|neq
+    fcmgt s2, s1, s0                      // @if lt|nlt
+    fcmge s2, s1, s0                      // @if le|nle
+    movi  d2, #0                          // @if unord|ord
+    mvn   v2.8b, v2.8b                    // @if neq|nlt|nle|ord
+Lcommit:
+    str   s2, [x19, #0]                   // @uimm P_SIMD_DST 2
+// @endif
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @endif
+// @if mem
+// @if ps
+// @include simd_arms16
+// @endif
+// @if ss
+// @include x87_arms32
+// @endif
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- SQRTPS, SQRTSS (0F 51, F3 0F 51) -------------------------------------------------------
+// Under MXCSR.RC. A zero or positive normal source: the root is a zero or normal; a negative
+// source: IE, denormal: DE. ss: lane 0.
+// @fragment sse_sqrt variants=ps|ss,reg|mem
+// @include sse_guard
+// @include sse_rounding
+    mov   w16, #0x1020
+    bics  wzr, w16, w11
+    b.ne  Lexact                          // PE not yet set, or unmasked
+// @if ps
+// @if mem
+// @include sse_align
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+    fmov  d1, x16
+    mov   v1.d[1], x11
+// @endif
+// @if reg
+    ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+// @endif
+    shl   v3.4s, v1.4s, #1                // a zero of either sign, or 0x00800000..0x7f7fffff
+    cmeq  v4.4s, v3.4s, #0
+    movi  v6.4s, #0x80, lsl #16
+    movi  v7.4s, #0x7f, lsl #24
+    sub   v3.4s, v1.4s, v6.4s
+    cmhi  v3.4s, v7.4s, v3.4s
+    orr   v3.16b, v3.16b, v4.16b
+    uminv s3, v3.4s
+    fmov  w9, s3
+    cbz   w9, Lslow
+    fsqrt v2.4s, v1.4s
+Lcommit:
+    str   q2, [x19, #0]                   // @uimm P_SIMD_DST 4
+// @endif
+// @if ss
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    fmov  s1, w16
+// @endif
+// @if reg
+    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    fmov  w9, s1
+    lsl   w30, w9, #1
+    cbz   w30, Lroot
+    sub   w9, w9, #0x800, lsl #12
+    mov   w30, #0x7f000000
+    cmp   w9, w30
+    b.hs  Lslow
+Lroot:
+    fsqrt s2, s1
+Lcommit:
+    str   s2, [x19, #0]                   // @uimm P_SIMD_DST 2
+// @endif
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @endif
+// @if mem
+// @if ps
+// @include simd_arms16
+// @endif
+// @if ss
+// @include x87_arms32
+// @endif
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- RCPPS, RSQRTPS (0F 53, 52), RCPSS, RSQRTSS (F3 0F 53, 52) --------------------------------
+// Independent of MXCSR.RC: a tiny result flushed to its signed zero; no flags. ss: lane 0.
+// @fragment sse_rcp variants=ps|ss,reg|mem,rcp|rsqrt
+// @include sse_guard
+    mrs   x16, fpcr
+    cbnz  x16, Lexact                     // not round-to-nearest
+// @if ps
+// @if mem
+// @include sse_align
+    ldp   x16, x11, [x10]                 // @load 16 base=x10 mut=Lcommit
+    fmov  d1, x16
+    mov   v1.d[1], x11
+// @endif
+// @if reg
+    ldr   q1, [x19, #0]                   // @uimm P_SIMD_SRC 4
+// @endif
+// @if rcp
+    shl   v3.4s, v1.4s, #1                // normal: 0x01000000..0xfeffffff
+    movi  v6.4s, #0x01, lsl #24
+    movi  v7.4s, #0xfe, lsl #24
+// @endif
+// @if rsqrt
+    mov   v3.16b, v1.16b                  // positive normal: 0x00800000..0x7f7fffff
+    movi  v6.4s, #0x80, lsl #16
+    movi  v7.4s, #0x7f, lsl #24
+// @endif
+    sub   v3.4s, v3.4s, v6.4s
+    cmhi  v3.4s, v7.4s, v3.4s
+    uminv s3, v3.4s
+    fmov  w9, s3
+    cbz   w9, Lslow
+    fmov  v4.4s, #1.0
+    fdiv  v2.4s, v4.4s, v1.4s             // @if rcp
+    fsqrt v3.4s, v1.4s                    // @if rsqrt
+    fdiv  v2.4s, v4.4s, v3.4s             // @if rsqrt
+    movi  v5.4s, #0x80, lsl #24
+    and   v6.16b, v2.16b, v5.16b
+    shl   v7.4s, v2.4s, #1
+    movi  v4.4s, #0x01, lsl #24
+    cmhi  v7.4s, v4.4s, v7.4s
+    bit   v2.16b, v6.16b, v7.16b
+Lcommit:
+    str   q2, [x19, #0]                   // @uimm P_SIMD_DST 4
+// @endif
+// @if ss
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    fmov  s1, w16
+// @endif
+// @if reg
+    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    fmov  w9, s1
+// @if rcp
+    lsl   w9, w9, #1
+    mov   w30, #0x1000000
+    sub   w9, w9, w30
+    mov   w30, #0xfe000000
+// @endif
+// @if rsqrt
+    sub   w9, w9, #0x800, lsl #12
+    mov   w30, #0x7f000000
+// @endif
+    cmp   w9, w30
+    b.hs  Lslow
+    fmov  s4, #1.0
+    fdiv  s2, s4, s1                      // @if rcp
+    fsqrt s3, s1                          // @if rsqrt
+    fdiv  s2, s4, s3                      // @if rsqrt
+    fmov  w9, s2
+    tst   w9, #0x7f800000
+    b.ne  Lcommit
+    and   w9, w9, #0x80000000
+    fmov  s2, w9
+Lcommit:
+    str   s2, [x19, #0]                   // @uimm P_SIMD_DST 2
+// @endif
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @endif
+// @if mem
+// @if ps
+// @include simd_arms16
+// @endif
+// @if ss
+// @include x87_arms32
+// @endif
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- CVTSS2SI, CVTTSS2SI r32, xmm/m32 (F3 0F 2D, 2C) -----------------------------------------
+// Lane 0 to an int32: CVTSS2SI under MXCSR.RC, CVTTSS2SI toward zero. A NaN or a value outside
+// [-2^31, 2^31): IE, the integer indefinite; an inexact one sets PE.
+// @fragment sse_cvtss2si variants=reg|mem,round|chop
+// @include sse_guard
+// @if round
+// @include sse_rounding
+// @endif
+// @if chop
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+// @endif
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    fmov  s0, w16
+// @endif
+// @if reg
+    ldr   s0, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    frintx s1, s0                         // @if round
+    frintz s1, s0                         // @if chop
+    mov   w9, #0x4f000000                 // 2^31
+    fmov  s2, w9
+    fcmp  s1, s2
+    b.vs  Lslow                           // NaN: IE
+    b.ge  Lslow                           // out of range: IE
+    mov   w9, #0xcf000000                 // -2^31
+    fmov  s2, w9
+    fcmp  s1, s2
+    b.lt  Lslow
+    fcvtzs w9, s1
+    mov   w30, #0
+    fcmp  s1, s0
+    b.eq  Lcommit                         // exact
+    tbz   w11, #12, Lslow                 // PE unmasked
+    mov   w30, #0x20                      // PE
+Lcommit:
+    mov   w0, w9                          // @rd P_SIMD_GPR 0
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+    orr   w11, w11, w30
+    str   w11, [x19, #0]                  // @uimm P_MXCSR 2
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @include x87_arms32
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- CVTSI2SS xmm, r/m32 (F3 0F 2A) ---------------------------------------------------------
+// Lane 0 from the integer under MXCSR.RC; the other lanes stay. An inexact conversion sets PE.
+// @fragment sse_cvtsi2ss variants=reg|mem
+// @include sse_guard
+// @include sse_rounding
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+// @endif
+// @if reg
+    mov   w16, w0                         // @rm P_SIMD_GPR 0
+// @endif
+    scvtf s0, w16
+    scvtf d1, w16
+    fcvt  d2, s0
+    mov   w30, #0
+    fcmp  d1, d2
+    b.eq  Lcommit                         // exact
+    tbz   w11, #12, Lslow                 // PE unmasked
+    mov   w30, #0x20                      // PE
+Lcommit:
+    str   s0, [x19, #0]                   // @uimm P_SIMD_DST 2
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+    orr   w11, w11, w30
+    str   w11, [x19, #0]                  // @uimm P_MXCSR 2
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @include x87_arms32
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- LDMXCSR, STMXCSR m32 (0F AE /2, /3) ----------------------------------------------------
+// LDMXCSR of a reserved bit raises #GP: bit 6, DAZ on later models, or bits 16-31.
+// @fragment sse_mxcsr variants=load|store
+// @include sse_guard
+// @if load
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lcommit
+    lsr   w9, w16, #16
+    cbnz  w9, Lread
+    tbnz  w16, #6, Lread
+Lcommit:
+    str   w16, [x19, #0]                  // @uimm P_MXCSR 2
+// @endif
+// @if store
+    ldr   w16, [x19, #0]                  // @uimm P_MXCSR 2
+    str   w16, [x10]                      // @store 4 base=x10 value=w16
+// @endif
+Ldone:
+// @cold
+// @if load
+// @include x87_arms32
+// @endif
+// @if store
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- SFENCE (0F AE F8) ---------------------------------------------------------------------
+// No FPU, OSFXSR or MMX state.
+// @fragment sse_sfence
+    dmb   ish
+// @end
+
+// ---- COMISS, UCOMISS xmm, xmm/m32 (0F 2F, 2E) --------------------------------------------------
+// Lane 0 of each compared into EFLAGS: ZF PF CF = 100 equal, 001 less, 000 greater, 111
+// unordered; OF, SF and AF clear. DE for a denormal input. IE: COMISS for a NaN, UCOMISS for a
+// signaling NaN, into MXCSR where masked.
+// @fragment sse_comiss variants=reg|mem,signal|quiet
+// @include sse_guard
+// @if mem
+    ldr   w16, [x10]                      // @load 4 base=x10 mut=Lstatus
+    fmov  s1, w16
+// @endif
+// @if reg
+    ldr   s1, [x19, #0]                   // @uimm P_SIMD_SRC 2
+// @endif
+    ldr   s0, [x19, #0]                   // @uimm P_SIMD_DST 2
+    mov   w9, #0
+    mov   w11, #0xffffff
+    fmov  w30, s0                         // a denormal input: x << 1 in 1..0x00ffffff
+    lsl   w30, w30, #1
+    sub   w30, w30, #1
+    cmp   w30, w11
+    b.hs  La
+    mov   w9, #2                          // DE
+La:
+    fmov  w30, s1
+    lsl   w30, w30, #1
+    sub   w30, w30, #1
+    cmp   w30, w11
+    b.hs  Lb
+    mov   w9, #2
+Lb:
+    fcmp  s0, s1
+    b.vc  Lstatus
+// @if signal
+    orr   w9, w9, #1                      // IE: a NaN
+// @endif
+// @if quiet
+    mov   w11, #0xff000000                // a signaling NaN: IE
+    fmov  w30, s0
+    lsl   w30, w30, #1
+    cmp   w30, w11
+    b.ls  Lq0
+    tbnz  w30, #23, Lq0
+    orr   w9, w9, #1
+Lq0:
+    fmov  w30, s1
+    lsl   w30, w30, #1
+    cmp   w30, w11
+    b.ls  Lstatus
+    tbnz  w30, #23, Lstatus
+    orr   w9, w9, #1
+// @endif
+Lstatus:
+    cbz   w9, Lcompare
+    ldr   w10, [x19, #0]                  // @uimm P_MXCSR 2
+    lsr   w11, w10, #7
+    bics  wzr, w9, w11
+    b.ne  Lslow                           // an unmasked flag
+    orr   w10, w10, w9
+    str   w10, [x19, #0]                  // @uimm P_MXCSR 2
+Lcompare:
+    fcmp  s0, s1
+    mov   w30, #1                         // odd: PF clear
+    b.vs  Lunordered
+    mov   w11, #0x40000000                // ZF: equal
+    b.eq  Lflags
+    mov   w11, #0x20000000                // CF: less
+    b.mi  Lflags
+    mov   w11, #0
+    b     Lflags
+Lunordered:
+    mov   w11, #0x60000000                // ZF CF
+    mov   w30, #0                         // even: PF
+Lflags:
+    and   w6, w6, #0x0fffffff
+    orr   w6, w6, w11
+    bfi   x12, x30, #0, #9                // AF clear
+Ldone:
+// @cold
+Lslow:
+// @if mem
+    b     Lread
+// @include x87_arms32
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- CVTPI2PS xmm, mm/m64 (0F 2A) ------------------------------------------------------
+// Lanes 0 and 1 from the two integers under MXCSR.RC; lanes 2 and 3 stay. Inexact: PE, or its
+// exception when PE is unmasked. An MMX register source enters MMX; a memory source does not.
+// @fragment sse_cvtpi2ps variants=reg|mem
+// @include sse_guard
+// @if reg
+    ldrb  w11, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    cmp   w11, #0xff
+    b.ne  Lexact
+    ldrb  w11, [x19, #0]                  // @uimm P_FWIDE 0
+    cbnz  w11, Lexact
+// @endif
+// @include sse_rounding
+// @if mem
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+    fmov  d1, x16
+// @endif
+// @if reg
+    ldr   d1, [x19, #0]                   // @uimm P_SIMD_SRC 3
+// @endif
+    scvtf v0.2s, v1.2s
+    fcvtl v2.2d, v0.2s
+    sxtl  v3.2d, v1.2s
+    scvtf v3.2d, v3.2d
+    fcmeq v2.2d, v2.2d, v3.2d
+    xtn   v2.2s, v2.2d
+    fmov  x30, d2
+    cmn   x30, #1                         // both lanes exact
+    mov   w30, #0
+    b.eq  Lcommit
+// @if mem
+    tbz   w11, #12, Lread                 // PE unmasked
+// @endif
+// @if reg
+    tbz   w11, #12, Lexact
+// @endif
+    mov   w30, #0x20                      // PE
+Lcommit:
+    str   d0, [x19, #0]                   // @uimm P_SIMD_DST 3
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+    orr   w11, w11, w30
+    str   w11, [x19, #0]                  // @uimm P_MXCSR 2
+// @if reg
+// @include mmx_enter
+// @endif
+Ldone:
+// @cold
+// @if mem
+// @include x87_arms64
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end
+
+// ---- CVTPS2PI, CVTTPS2PI mm, xmm/m64 (0F 2D, 2C) ---------------------------------------
+// Two floats to int32 lanes: CVTPS2PI under MXCSR.RC, CVTTPS2PI toward zero. A NaN or
+// out-of-range lane: IE, the integer indefinite; an inexact one sets PE. The MMX destination
+// enters MMX.
+// @fragment sse_cvtps2pi variants=reg|mem,round|chop
+// @include sse_guard
+    ldrb  w11, [x19, #0]                  // @uimm P_FMMX_RAW 0
+    cmp   w11, #0xff
+    b.ne  Lexact
+    ldrb  w11, [x19, #0]                  // @uimm P_FWIDE 0
+    cbnz  w11, Lexact
+// @if round
+// @include sse_rounding
+// @endif
+// @if chop
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+// @endif
+// @if mem
+    ldr   x16, [x10]                      // @load 8 base=x10 mut=Lcommit
+    fmov  d0, x16
+// @endif
+// @if reg
+    ldr   d0, [x19, #0]                   // @uimm P_SIMD_SRC 3
+// @endif
+    frintx v1.2s, v0.2s                   // @if round
+    frintz v1.2s, v0.2s                   // @if chop
+    movi  v4.2s, #0x4f, lsl #24           // 2^31
+    movi  v5.2s, #0xcf, lsl #24           // -2^31
+    fcmgt v6.2s, v4.2s, v1.2s
+    fcmge v7.2s, v1.2s, v5.2s
+    and   v6.8b, v6.8b, v7.8b
+    fmov  x30, d6
+    cmn   x30, #1
+// @if mem
+    b.ne  Lread                           // NaN or out of range: IE
+// @endif
+// @if reg
+    b.ne  Lexact
+// @endif
+    fcvtzs v2.2s, v1.2s
+    fcmeq v3.2s, v1.2s, v0.2s
+    fmov  x30, d3
+    cmn   x30, #1                         // both lanes exact
+    mov   w30, #0
+    b.eq  Lcommit
+// @if mem
+    tbz   w11, #12, Lread                 // PE unmasked
+// @endif
+// @if reg
+    tbz   w11, #12, Lexact
+// @endif
+    mov   w30, #0x20                      // PE
+Lcommit:
+    str   d2, [x19, #0]                   // @uimm P_SIMD_DST 3
+    ldr   w11, [x19, #0]                  // @uimm P_MXCSR 2
+    orr   w11, w11, w30
+    str   w11, [x19, #0]                  // @uimm P_MXCSR 2
+// @include mmx_enter
+Ldone:
+// @cold
+// @if mem
+// @include x87_arms64
+// @endif
+// @if reg
+// @include x87_arms0
+// @endif
+// @end

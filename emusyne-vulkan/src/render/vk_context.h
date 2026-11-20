@@ -1,0 +1,130 @@
+#pragma once
+
+#include "helpers/int.h"
+
+#ifdef JSM_VULKAN
+#include <array>
+#include <vulkan/vulkan.h>
+#include <vector>
+
+struct SDL_Window;
+struct VmaAllocator_T;
+using VmaAllocator = VmaAllocator_T *;
+
+struct vk_context {
+    bool init(SDL_Window *window, bool enable_validation);
+    void destroy();
+    [[nodiscard]] bool ready() const { return device != VK_NULL_HANDLE; }
+
+    VkInstance instance{};
+    VkDebugUtilsMessengerEXT debug_messenger{};
+    VkPhysicalDevice phys{};
+    VkDevice device{};
+    u32 queue_family{~0u};
+    VkQueue queue{};
+    VmaAllocator allocator{};
+    VkCommandPool cmd_pool{};
+    VkDescriptorPool descriptor_pool{};
+    VkSampler sampler_nearest{};
+    VkSampler sampler_linear{};
+    VkPhysicalDeviceProperties props{};
+    bool frag_stores_atomics{};
+    // Occlusion queries count exactly the samples that pass (VK_QUERY_CONTROL_PRECISE_BIT).
+    bool occlusion_precise{};
+    // Depth clamping instead of clipping (VkPipelineRasterizationStateCreateInfo::depthClampEnable).
+    bool depth_clamp{};
+    bool dual_source_blend{};
+    bool texture_compression_bc{};
+    bool frag_shader_interlock{};
+    // VK_KHR_fragment_shader_barycentric: a fragment's barycentric coordinates.
+    bool fragment_barycentric{};
+    bool dynamic_rendering{};
+    // VK_KHR_dynamic_rendering_local_read: a fragment reads the colour attachment's pixel it draws;
+    // framebuffer fetch on Metal.
+    bool local_read{};
+    // VK_EXT_metal_objects: images shared with another device through their Metal textures.
+    bool metal_objects{};
+    // VK_KHR_multiview, core in 1.1: a pass draws two views into an image's two layers at once.
+    bool want_multiview{};
+    bool multiview{};
+    // An OpenXR runtime's own making of the instance and device, XR_KHR_vulkan_enable2: it adds
+    // the extensions its compositor needs and names the physical device it shares.
+    struct creator {
+        void *user{};
+        VkResult (*create_instance)(void *user, const VkInstanceCreateInfo &info, VkInstance &instance){};
+        VkPhysicalDevice (*physical_device)(void *user, VkInstance instance){};
+        VkResult (*create_device)(void *user, VkPhysicalDevice phys, const VkDeviceCreateInfo &info,
+                                  VkDevice &device){};
+    };
+    const creator *made_by{};
+    // VK_KHR_external_memory_fd, Windows: VK_KHR_external_memory_win32: images shared with another
+    // device of the same GPU and driver, its device and driver UUIDs, through a handle for their
+    // memory: a file descriptor, an NT handle.
+    bool external_memory_fd{};
+    std::array<u8, 32> device_uuid{};
+    PFN_vkCmdBeginRenderingKHR CmdBeginRendering{};
+    PFN_vkCmdEndRenderingKHR CmdEndRendering{};
+    // VK_EXT_extended_dynamic_state, _2 and _3's polygon mode and depth clamp: the rasteriser and
+    // depth/stencil state set while drawing rather than baked into each pipeline.
+    bool dynamic_raster{};
+    PFN_vkCmdSetCullModeEXT CmdSetCullMode{};
+    PFN_vkCmdSetFrontFaceEXT CmdSetFrontFace{};
+    PFN_vkCmdSetDepthTestEnableEXT CmdSetDepthTestEnable{};
+    PFN_vkCmdSetDepthWriteEnableEXT CmdSetDepthWriteEnable{};
+    PFN_vkCmdSetDepthCompareOpEXT CmdSetDepthCompareOp{};
+    PFN_vkCmdSetStencilTestEnableEXT CmdSetStencilTestEnable{};
+    PFN_vkCmdSetStencilOpEXT CmdSetStencilOp{};
+    PFN_vkCmdSetDepthBiasEnableEXT CmdSetDepthBiasEnable{};
+    PFN_vkCmdSetPolygonModeEXT CmdSetPolygonMode{};
+    PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnable{};
+    // Extended dynamic state 3's colour blend enable, equation and write mask: the blend set
+    // while drawing too.
+    bool dynamic_blend{};
+    PFN_vkCmdSetColorBlendEnableEXT CmdSetColorBlendEnable{};
+    PFN_vkCmdSetColorBlendEquationEXT CmdSetColorBlendEquation{};
+    PFN_vkCmdSetColorWriteMaskEXT CmdSetColorWriteMask{};
+
+    // VK_GOOGLE_display_timing, Gamescope's layer offers it: how often the display takes a frame
+    // from the window's swapchain, and when each present reached the screen.
+    bool display_timing{};
+    PFN_vkGetRefreshCycleDurationGOOGLE GetRefreshCycleDuration{};
+    PFN_vkGetPastPresentationTimingGOOGLE GetPastPresentationTiming{};
+    u64 display_cycle_ns() const;
+
+    SDL_Window *window{};
+    VkSurfaceKHR surface{};
+    VkSwapchainKHR swapchain{};
+    VkFormat swapchain_format{VK_FORMAT_UNDEFINED};
+    VkColorSpaceKHR swapchain_colorspace{};
+    VkExtent2D swapchain_extent{};
+    VkPresentModeKHR present_mode{VK_PRESENT_MODE_FIFO_KHR};
+    // IMMEDIATE may be unavailable.
+    i32 vsync_mode{0};
+    bool dyn_immediate{false};
+    bool has_immediate{false};
+    VkPresentModeKHR desired_present_mode() const;
+    void set_present(i32 mode, bool dyn_imm);
+    bool apply_present();
+    bool present_changed{};
+    bool swapchain_readable{};
+    std::vector<VkImage> swapchain_images;
+    std::vector<VkImageView> swapchain_views;
+    u32 swapchain_min_images{};
+    bool software_render{false};
+    bool recreate_swapchain();
+
+    VkCommandBuffer begin_oneshot();
+    void end_oneshot(VkCommandBuffer cb);
+
+private:
+    bool pick_physical_device();
+    bool create_logical_device();
+    void destroy_swapchain();
+    std::vector<const char *> instance_extensions(bool validation) const;
+};
+
+#if defined(__APPLE__)
+// Points the Vulkan loader at one MoltenVK, VK_DRIVER_FILES, before the loader's first enumeration.
+void vk_select_moltenvk();
+#endif
+#endif

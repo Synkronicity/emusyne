@@ -1,0 +1,353 @@
+Table 8.3        Execution Cycles
+                                                   Instruc-           Execu-         Lock
+Functional                                         tion     Issue     tion
+Category   No.      Instruction                    Group Rate Latency Pattern Stage Start Cycles
+Data         1      EXTS.B        Rm,Rn            EX     1       1       #1      ó     ó     ó
+transfer
+             2      EXTS.W        Rm,Rn            EX     1       1       #1      ó     ó     ó
+instructions
+             3      EXTU.B        Rm,Rn            EX     1       1       #1      ó     ó     ó
+            4       EXTU.W        Rm,Rn            EX     1       1       #1      ó     ó     ó
+            5       MOV           Rm,Rn            MT     1       0       #1      ó     ó     ó
+            6       MOV           #imm,Rn          EX     1       1       #1      ó     ó     ó
+            7       MOVA          @(disp,PC),R0    EX     1       1       #1      ó     ó     ó
+            8       MOV.W         @(disp,PC),Rn    LS     1       2       #2      ó     ó     ó
+            9       MOV.L         @(disp,PC),Rn    LS     1       2       #2      ó     ó     ó
+            10      MOV.B         @Rm,Rn           LS     1       2       #2      ó     ó     ó
+            11      MOV.W         @Rm,Rn           LS     1       2       #2      ó     ó     ó
+            12      MOV.L         @Rm,Rn           LS     1       2       #2      ó     ó     ó
+            13      MOV.B         @Rm+,Rn          LS     1       1/2     #2      ó     ó     ó
+            14      MOV.W         @Rm+,Rn          LS     1       1/2     #2      ó     ó     ó
+            15      MOV.L         @Rm+,Rn          LS     1       1/2     #2      ó     ó     ó
+            16      MOV.B         @(disp,Rm),R0    LS     1       2       #2      ó     ó     ó
+            17      MOV.W         @(disp,Rm),R0    LS     1       2       #2      ó     ó     ó
+            18      MOV.L         @(disp,Rm),Rn    LS     1       2       #2      ó     ó     ó
+            19      MOV.B         @(R0,Rm),Rn      LS     1       2       #2      ó     ó     ó
+            20      MOV.W         @(R0,Rm),Rn      LS     1       2       #2      ó     ó     ó
+            21      MOV.L         @(R0,Rm),Rn      LS     1       2       #2      ó     ó     ó
+            22      MOV.B         @(disp,GBR),R0   LS     1       2       #3      ó     ó     ó
+            23      MOV.W         @(disp,GBR),R0   LS     1       2       #3      ó     ó     ó
+            24      MOV.L         @(disp,GBR),R0   LS     1       2       #3      ó     ó     ó
+            25      MOV.B         Rm,@Rn           LS     1       1       #2      ó     ó     ó
+            26      MOV.W         Rm,@Rn           LS     1       1       #2      ó     ó     ó
+            27      MOV.L         Rm,@Rn           LS     1       1       #2      ó     ó     ó
+            28      MOV.B         Rm,@-Rn          LS     1       1/1     #2      ó     ó     ó
+            29      MOV.W         Rm,@-Rn          LS     1       1/1     #2      ó     ó     ó
+            30      MOV.L         Rm,@-Rn          LS     1       1/1     #2      ó     ó     ó
+            31      MOV.B         R0,@(disp,Rn)    LS     1       1       #2      ó     ó     ó
+
+
+
+
+                                                              Rev. 6.00 Sep 13, 2006 page 183 of 424
+                                                                                   REJ09B0318-0600
+Section 8 Pipelining
+
+                                                 Instruc-           Execu-         Lock
+Functional                                       tion     Issue     tion
+Category   No.    Instruction                    Group Rate Latency Pattern Stage Start Cycles
+Data         32   MOV.W         R0,@(disp,Rn)    LS     1     1      #2      ó     ó    ó
+transfer
+             33   MOV.L         Rm,@(disp,Rn)    LS     1     1      #2      ó     ó    ó
+instructions
+             34   MOV.B         Rm,@(R0,Rn)      LS     1     1      #2      ó     ó    ó
+            35    MOV.W         Rm,@(R0,Rn)      LS     1     1      #2      ó     ó    ó
+            36    MOV.L         Rm,@(R0,Rn)      LS     1     1      #2      ó     ó    ó
+            37    MOV.B         R0,@(disp,GBR)   LS     1     1      #3      ó     ó    ó
+            38    MOV.W         R0,@(disp,GBR)   LS     1     1      #3      ó     ó    ó
+            39    MOV.L         R0,@(disp,GBR)   LS     1     1      #3      ó     ó    ó
+            40    MOVCA.L R0,@Rn                 LS     1     3ñ7    #12     MA    4    3ñ7
+            41    MOVT          Rn               EX     1     1      #1      ó     ó    ó
+            42    OCBI          @Rn              LS     1     1ñ2    #10     MA    4    1ñ2
+            43    OCBP          @Rn              LS     1     1ñ5    #11     MA    4    1ñ5
+            44    OCBWB         @Rn              LS     1     1ñ5    #11     MA    4    1ñ5
+            45    PREF          @Rn              LS     1     1      #2      ó     ó    ó
+            46    SWAP.B        Rm,Rn            EX     1     1      #1      ó     ó    ó
+            47    SWAP.W        Rm,Rn            EX     1     1      #1      ó     ó    ó
+            48    XTRCT         Rm,Rn            EX     1     1      #1      ó     ó    ó
+Fixed-point 49    ADD           Rm,Rn            EX     1     1      #1      ó     ó    ó
+arithmetic
+             50   ADD           #imm,Rn          EX     1     1      #1      ó     ó    ó
+instructions
+             51   ADDC          Rm,Rn            EX     1     1      #1      ó     ó    ó
+            52    ADDV          Rm,Rn            EX     1     1      #1      ó     ó    ó
+            53    CMP/EQ        #imm,R0          MT     1     1      #1      ó     ó    ó
+            54    CMP/EQ        Rm,Rn            MT     1     1      #1      ó     ó    ó
+            55    CMP/GE        Rm,Rn            MT     1     1      #1      ó     ó    ó
+            56    CMP/GT        Rm,Rn            MT     1     1      #1      ó     ó    ó
+            57    CMP/HI        Rm,Rn            MT     1     1      #1      ó     ó    ó
+            58    CMP/HS        Rm,Rn            MT     1     1      #1      ó     ó    ó
+            59    CMP/PL        Rn               MT     1     1      #1      ó     ó    ó
+            60    CMP/PZ        Rn               MT     1     1      #1      ó     ó    ó
+            61    CMP/STR Rm,Rn                  MT     1     1      #1      ó     ó    ó
+            62    DIV0S         Rm,Rn            EX     1     1      #1      ó     ó    ó
+
+
+
+
+Rev. 6.00 Sep 13, 2006 page 184 of 424
+REJ09B0318-0600
+                                                                             Section 8 Pipelining
+
+                                              Instruc-           Execu-         Lock
+Functional                                    tion     Issue     tion
+Category   No.    Instruction                 Group Rate Latency Pattern Stage Start Cycles
+Fixed-point 63    DIV0U                       EX     1       1         #1     ó      ó     ó
+arithmetic
+             64   DIV1          Rm,Rn         EX     1       1         #1     ó      ó     ó
+instructions
+             65   DMULS.L       Rm,Rn         CO     2       4/4       #34    F1     4     2
+            66    DMULU.L Rm,Rn               CO     2       4/4       #34    F1     4     2
+            67    DT            Rn            EX     1       1         #1     ó      ó     ó
+            68    MAC.L         @Rm+,@Rn+     CO     2       2/2/4/4   #35    F1     4     2
+            69    MAC.W         @Rm+,@Rn+     CO     2       2/2/4/4   #35    F1     4     2
+            70    MUL.L         Rm,Rn         CO     2       4/4       #34    F1     4     2
+            71    MULS.W        Rm,Rn         CO     2       4/4       #34    F1     4     2
+            72    MULU.W        Rm,Rn         CO     2       4/4       #34    F1     4     2
+            73    NEG           Rm,Rn         EX     1       1         #1     ó      ó     ó
+            74    NEGC          Rm,Rn         EX     1       1         #1     ó      ó     ó
+            75    SUB           Rm,Rn         EX     1       1         #1     ó      ó     ó
+            76    SUBC          Rm,Rn         EX     1       1         #1     ó      ó     ó
+            77    SUBV          Rm,Rn         EX     1       1         #1     ó      ó     ó
+Logical      78   AND           Rm,Rn         EX     1       1         #1     ó      ó     ó
+instructions
+             79   AND           #imm,R0       EX     1       1         #1     ó      ó     ó
+            80    AND.B         #imm,@(R0,GBR) CO    4       4         #6     ó      ó     ó
+            81    NOT           Rm,Rn         EX     1       1         #1     ó      ó     ó
+            82    OR            Rm,Rn         EX     1       1         #1     ó      ó     ó
+            83    OR            #imm,R0       EX     1       1         #1     ó      ó     ó
+            84    OR.B          #imm,@(R0,GBR) CO    4       4         #6     ó      ó     ó
+            85    TAS.B         @Rn           CO     5       5         #7     ó      ó     ó
+            86    TST           Rm,Rn         MT     1       1         #1     ó      ó     ó
+            87    TST           #imm,R0       MT     1       1         #1     ó      ó     ó
+            88    TST.B         #imm,@(R0,GBR) CO    3       3         #5     ó      ó     ó
+            89    XOR           Rm,Rn         EX     1       1         #1     ó      ó     ó
+            90    XOR           #imm,R0       EX     1       1         #1     ó      ó     ó
+            91    XOR.B         #imm,@(R0,GBR) CO    4       4         #6     ó      ó     ó
+
+
+
+
+                                                         Rev. 6.00 Sep 13, 2006 page 185 of 424
+                                                                              REJ09B0318-0600
+Section 8 Pipelining
+
+                                         Instruc-           Execu-         Lock
+Functional                               tion     Issue     tion
+Category   No.     Instruction           Group Rate Latency Pattern Stage Start Cycles
+Shift        92    ROTL          Rn      EX     1     1          #1    ó    ó   ó
+instructions
+             93    ROTR          Rn      EX     1     1          #1    ó    ó   ó
+            94     ROTCL         Rn      EX     1     1          #1    ó    ó   ó
+            95     ROTCR         Rn      EX     1     1          #1    ó    ó   ó
+            96     SHAD          Rm,Rn   EX     1     1          #1    ó    ó   ó
+            97     SHAL          Rn      EX     1     1          #1    ó    ó   ó
+            98     SHAR          Rn      EX     1     1          #1    ó    ó   ó
+            99     SHLD          Rm,Rn   EX     1     1          #1    ó    ó   ó
+            100    SHLL          Rn      EX     1     1          #1    ó    ó   ó
+            101    SHLL2         Rn      EX     1     1          #1    ó    ó   ó
+            102    SHLL8         Rn      EX     1     1          #1    ó    ó   ó
+            103    SHLL16        Rn      EX     1     1          #1    ó    ó   ó
+            104    SHLR          Rn      EX     1     1          #1    ó    ó   ó
+            105    SHLR2         Rn      EX     1     1          #1    ó    ó   ó
+            106    SHLR8         Rn      EX     1     1          #1    ó    ó   ó
+            107    SHLR16        Rn      EX     1     1          #1    ó    ó   ó
+Branch       108   BF            disp    BR     1     2 (or 1)   #1    ó    ó   ó
+instructions
+             109   BF/S          disp    BR     1     2 (or 1)   #1    ó    ó   ó
+            110    BT            disp    BR     1     2 (or 1)   #1    ó    ó   ó
+            111    BT/S          disp    BR     1     2 (or 1)   #1    ó    ó   ó
+            112    BRA           disp    BR     1     2          #1    ó    ó   ó
+            113    BRAF          Rn      CO     2     3          #4    ó    ó   ó
+            114    BSR           disp    BR     1     2          #14   SX   3   2
+            115    BSRF          Rn      CO     2     3          #24   SX   3   2
+            116    JMP           @Rn     CO     2     3          #4    ó    ó   ó
+            117    JSR           @Rn     CO     2     3          #24   SX   3   2
+            118    RTS                   CO     2     3          #4    ó    ó   ó
+
+
+
+
+Rev. 6.00 Sep 13, 2006 page 186 of 424
+REJ09B0318-0600
+                                                                           Section 8 Pipelining
+
+                                              Instruc-           Execu-         Lock
+Functional                                    tion     Issue     tion
+Category   No.     Instruction                Group Rate Latency Pattern Stage Start Cycles
+System       119   NOP                        MT     1       0       #1      ó     ó     ó
+control
+             120   CLRMAC                     CO     1       3       #28     F1    3     2
+instructions
+             121   CLRS                       CO     1       1       #1      ó     ó     ó
+            122    CLRT                       MT     1       1       #1      ó     ó     ó
+            123    SETS                       CO     1       1       #1      ó     ó     ó
+            124    SETT                       MT     1       1       #1      ó     ó     ó
+            125    TRAPA         #imm         CO     7       7       #13     ó     ó     ó
+            126    RTE                        CO     5       5       #8      ó     ó     ó
+            127    SLEEP                      CO     4       4       #9      ó     ó     ó
+            128    LDTLB                      CO     1       1       #2      ó     ó     ó
+            129    LDC           Rm,DBR       CO     1       3       #14     SX    3     2
+            130    LDC           Rm,GBR       CO     3       3       #15     SX    3     2
+            131    LDC           Rm,Rp_BANK   CO     1       3       #14     SX    3     2
+            132    LDC           Rm,SR        CO     4       4       #16     SX    3     2
+            133    LDC           Rm,SSR       CO     1       3       #14     SX    3     2
+            134    LDC           Rm,SPC       CO     1       3       #14     SX    3     2
+            135    LDC           Rm,VBR       CO     1       3       #14     SX    3     2
+            136    LDC.L         @Rm+,DBR     CO     1       1/3     #17     SX    3     2
+            137    LDC.L         @Rm+,GBR     CO     3       3/3     #18     SX    3     2
+            138    LDC.L         @Rm+,Rp_BANK CO     1       1/3     #17     SX    3     2
+            139    LDC.L         @Rm+,SR      CO     4       4/4     #19     SX    3     2
+            140    LDC.L         @Rm+,SSR     CO     1       1/3     #17     SX    3     2
+            141    LDC.L         @Rm+,SPC     CO     1       1/3     #17     SX    3     2
+            142    LDC.L         @Rm+,VBR     CO     1       1/3     #17     SX    3     2
+            143    LDS           Rm,MACH      CO     1       3       #28     F1    3     2
+            144    LDS           Rm,MACL      CO     1       3       #28     F1    3     2
+            145    LDS           Rm,PR        CO     2       3       #24     SX    3     2
+            146    LDS.L         @Rm+,MACH    CO     1       1/3     #29     F1    3     2
+            147    LDS.L         @Rm+,MACL    CO     1       1/3     #29     F1    3     2
+            148    LDS.L         @Rm+,PR      CO     2       2/3     #25     SX    3     2
+            149    STC           DBR,Rn       CO     2       2       #20     ó     ó     ó
+            150    STC           SGR,Rn       CO     3       3       #21     ó     ó     ó
+
+
+
+
+                                                         Rev. 6.00 Sep 13, 2006 page 187 of 424
+                                                                              REJ09B0318-0600
+Section 8 Pipelining
+
+                                                  Instruc-           Execu-         Lock
+Functional                                        tion     Issue     tion
+Category   No.       Instruction                  Group Rate Latency Pattern Stage Start Cycles
+System       151     STC           GBR,Rn         CO     2     2      #20     ó     ó    ó
+control
+             152     STC           Rp_BANK,Rn     CO     2     2      #20     ó     ó    ó
+instructions
+             153     STC           SR,Rn          CO     2     2      #20     ó     ó    ó
+              154    STC           SSR,Rn         CO     2     2      #20     ó     ó    ó
+              155    STC           SPC,Rn         CO     2     2      #20     ó     ó    ó
+              156    STC           VBR,Rn         CO     2     2      #20     ó     ó    ó
+              157    STC.L         DBR,@-Rn       CO     2     2/2    #22     ó     ó    ó
+              158    STC.L         SGR,@-Rn       CO     3     3/3    #23     ó     ó    ó
+              159    STC.L         GBR,@-Rn       CO     2     2/2    #22     ó     ó    ó
+              160    STC.L         Rp_BANK,@-Rn   CO     2     2/2    #22     ó     ó    ó
+              161    STC.L         SR,@-Rn        CO     2     2/2    #22     ó     ó    ó
+              162    STC.L         SSR,@-Rn       CO     2     2/2    #22     ó     ó    ó
+              163    STC.L         SPC,@-Rn       CO     2     2/2    #22     ó     ó    ó
+              164    STC.L         VBR,@-Rn       CO     2     2/2    #22     ó     ó    ó
+              165    STS           MACH,Rn        CO     1     3      #30     ó     ó    ó
+              166    STS           MACL,Rn        CO     1     3      #30     ó     ó    ó
+              167    STS           PR,Rn          CO     2     2      #26     ó     ó    ó
+              168    STS.L         MACH,@-Rn      CO     1     1/1    #31     ó     ó    ó
+              169    STS.L         MACL,@-Rn      CO     1     1/1    #31     ó     ó    ó
+              170    STS.L         PR,@-Rn        CO     2     2/2    #27     ó     ó    ó
+Single-        171   FLDI0         FRn            LS     1     0      #1      ó     ó    ó
+precision
+               172   FLDI1         FRn            LS     1     0      #1      ó     ó    ó
+floating-point
+instructions 173     FMOV          FRm,FRn        LS     1     0      #1      ó     ó    ó
+              174    FMOV.S        @Rm,FRn        LS     1     2      #2      ó     ó    ó
+              175    FMOV.S        @Rm+,FRn       LS     1     1/2    #2      ó     ó    ó
+              176    FMOV.S        @(R0,Rm),FRn   LS     1     2      #2      ó     ó    ó
+              177    FMOV.S        FRm,@Rn        LS     1     1      #2      ó     ó    ó
+              178    FMOV.S        FRm,@-Rn       LS     1     1/1    #2      ó     ó    ó
+              179    FMOV.S        FRm,@(R0,Rn)   LS     1     1      #2      ó     ó    ó
+              180    FLDS          FRm,FPUL       LS     1     0      #1      ó     ó    ó
+              181    FSTS          FPUL,FRn       LS     1     0      #1      ó     ó    ó
+
+
+
+
+Rev. 6.00 Sep 13, 2006 page 188 of 424
+REJ09B0318-0600
+                                                                                  Section 8 Pipelining
+
+                                                  Instruc-           Execu-         Lock
+Functional                                        tion     Issue     tion
+Category   No.       Instruction                  Group Rate Latency Pattern Stage Start Cycles
+Single-        182   FABS          FRn            LS     1       0          #1     ó      ó     ó
+precision
+               183   FADD          FRm,FRn        FE     1       3/4        #36    ó      ó     ó
+floating-point
+instructions 184     FCMP/EQ FRm,FRn              FE     1       2/4        #36    ó      ó     ó
+              185    FCMP/GT FRm,FRn              FE     1       2/4        #36    ó      ó     ó
+              186    FDIV          FRm,FRn        FE     1       12/13      #37    F3     2     10
+                                                                                   F1     11    1
+              187    FLOAT         FPUL,FRn       FE     1       3/4        #36    ó      ó     ó
+              188    FMAC          FR0,FRm,FRn    FE     1       3/4        #36    ó      ó     ó
+              189    FMUL          FRm,FRn        FE     1       3/4        #36    ó      ó     ó
+              190    FNEG          FRn            LS     1       0          #1     ó      ó     ó
+              191    FSQRT         FRn            FE     1       11/12      #37    F3     2     9
+                                                                                   F1     10    1
+              192    FSUB          FRm,FRn        FE     1       3/4        #36    ó      ó     ó
+              193    FTRC          FRm,FPUL       FE     1       3/4        #36    ó      ó     ó
+              194    FMOV          DRm,DRn        LS     1       0          #1     ó      ó     ó
+              195    FMOV          @Rm,DRn        LS     1       2          #2     ó      ó     ó
+              196    FMOV          @Rm+,DRn       LS     1       1/2        #2     ó      ó     ó
+              197    FMOV          @(R0,Rm),DRn   LS     1       2          #2     ó      ó     ó
+              198    FMOV          DRm,@Rn        LS     1       1          #2     ó      ó     ó
+              199    FMOV          DRm,@-Rn       LS     1       1/1        #2     ó      ó     ó
+              200    FMOV          DRm,@(R0,Rn)   LS     1       1          #2     ó      ó     ó
+Double-        201   FABS          DRn            LS     1       0          #1     ó      ó     ó
+precision
+               202   FADD          DRm,DRn        FE     1       (7, 8)/9   #39    F1     2     6
+floating-point
+instructions   203   FCMP/EQ DRm,DRn              CO     2       3/5        #40    F1     2     2
+              204    FCMP/GT DRm,DRn              CO     2       3/5        #40    F1     2     2
+              205    FCNVDS        DRm,FPUL       FE     1       4/5        #38    F1     2     2
+              206    FCNVSD        FPUL,DRn       FE     1       (3, 4)/5   #38    F1     2     2
+              207    FDIV          DRm,DRn        FE     1       (24, 25)/ #41     F3     2     23
+                                                                 26
+                                                                                   F1     22    3
+                                                                                   F1     2     2
+              208    FLOAT         FPUL,DRn       FE     1       (3, 4)/5   #38    F1     2     2
+              209    FMUL          DRm,DRn        FE     1       (7, 8)/9   #39    F1     2     6
+
+
+
+
+                                                             Rev. 6.00 Sep 13, 2006 page 189 of 424
+                                                                                  REJ09B0318-0600
+Section 8 Pipelining
+
+                                                  Instruc-           Execu-         Lock
+Functional                                        tion     Issue     tion
+Category   No.       Instruction                  Group Rate Latency Pattern Stage Start Cycles
+Double-        210   FNEG          DRn            LS     1     0           #1    ó    ó     ó
+precision
+               211   FSQRT         DRn            FE     1     (23, 24)/ #41     F3   2     22
+floating-point
+                                                               25
+instructions                                                                     F1   21    3
+                                                                                 F1   2     2
+              212    FSUB          DRm,DRn        FE     1     (7, 8)/9    #39   F1   2     6
+              213    FTRC          DRm,FPUL       FE     1     4/5         #38   F1   2     2
+FPU system 214       LDS           Rm,FPUL        LS     1     1           #1    ó    ó     ó
+control
+             215     LDS           Rm,FPSCR       CO     1     4           #32   F1   3     3
+instructions
+             216     LDS.L         @Rm+,FPUL      CO     1     1/2         #2    ó    ó     ó
+              217    LDS.L         @Rm+,FPSCR     CO     1     1/4         #33   F1   3     3
+              218    STS           FPUL,Rn        LS     1     3           #1    ó    ó     ó
+              219    STS           FPSCR,Rn       CO     1     3           #1    ó    ó     ó
+              220    STS.L         FPUL,@-Rn      CO     1     1/1         #2    ó    ó     ó
+              221    STS.L         FPSCR,@-Rn     CO     1     1/1         #2    ó    ó     ó
+Graphics     222     FMOV          DRm,XDn        LS     1     0           #1    ó    ó     ó
+acceleration
+             223     FMOV          XDm,DRn        LS     1     0           #1    ó    ó     ó
+instructions
+             224     FMOV          XDm,XDn        LS     1     0           #1    ó    ó     ó
+              225    FMOV          @Rm,XDn        LS     1     2           #2    ó    ó     ó
+              226    FMOV          @Rm+,XDn       LS     1     1/2         #2    ó    ó     ó
+              227    FMOV          @(R0,Rm),XDn   LS     1     2           #2    ó    ó     ó
+              228    FMOV          XDm,@Rn        LS     1     1           #2    ó    ó     ó
+              229    FMOV          XDm,@-Rm       LS     1     1/1         #2    ó    ó     ó
+              230    FMOV          XDm,@(R0,Rn)   LS     1     1           #2    ó    ó     ó
+              231    FIPR          FVm,FVn        FE     1     4/5         #42   F1   3     1
+              232    FRCHG                        FE     1     1/4         #36   ó    ó     ó
+              233    FSCHG                        FE     1     1/4         #36   ó    ó     ó
+              234    FTRV          XMTRX,FVn      FE     1     (5, 5, 6,   #43   F0   2     4
+                                                               7)/8
+                                                                                 F1   3     4
+Notes: 1. See table 8.1 for the instruction groups.

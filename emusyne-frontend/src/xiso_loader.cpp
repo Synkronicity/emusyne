@@ -1,0 +1,148 @@
+#include "xiso_loader.h"
+#include "raw_disc_source.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr u64 sector_bytes = 2048;
+constexpr u64 descriptor_offset = 32 * sector_bytes;
+constexpr char signature[] = "MICROSOFT*XBOX*MEDIA";
+constexpr size_t signature_bytes = sizeof(signature) - 1;
+constexpr size_t trailing_signature = 0x7ec;
+// Where the game partition starts: at the front of an XISO, after the video partition (sector
+// 198144) in a full XGD1 image.
+constexpr u64 partition_offsets[] = {0, 198144 * sector_bytes};
+
+bool has_descriptor(std::ifstream &file, u64 partition, u64 file_size) {
+    if (partition + descriptor_offset + sector_bytes > file_size) return false;
+    char sector[sector_bytes];
+    file.clear();
+    file.seekg(static_cast<std::streamoff>(partition + descriptor_offset));
+    if (!file.read(sector, sizeof sector)) return false;
+    return !std::memcmp(sector, signature, signature_bytes) &&
+           !std::memcmp(sector + trailing_signature, signature, signature_bytes);
+}
+}
+
+bool xiso_game_partition(const char *path, u64 &offset, u64 &length) {
+    std::error_code error;
+    const u64 file_size = std::filesystem::file_size(path, error);
+    if (error) return false;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    for (const u64 partition : partition_offsets) {
+        if (!has_descriptor(file, partition, file_size)) continue;
+        offset = partition;
+        length = (file_size - partition) / sector_bytes * sector_bytes;
+        return true;
+    }
+    return false;
+}
+
+bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
+    u64 offset{}, length{};
+    if (!xiso_game_partition(path, offset, length)) {
+        printf("[XISO] %s is not an Xbox game disc image\n", path);
+        return false;
+    }
+    const std::filesystem::path file = path;
+    std::string dir = file.parent_path().string();
+    if (dir.empty()) dir = ".";
+
+    ROMs->clear();
+    cd_track_desc track{};
+    track.track_no = 1;
+    track.mode = 1;
+    track.stored_sector_size = static_cast<u32>(sector_bytes);
+    track.data_frames = static_cast<u32>(length / sector_bytes);
+    ROMs->disc_toc.push_back(track);
+    ROMs->add_reference(file.filename().string().c_str(), dir.c_str(), offset, length);
+    if (ROMs->files.size() != 1 || !ROMs->files[0].reference_only ||
+        !raw_disc_attach(ROMs, path, offset, length, "Xbox DVD")) {
+        printf("[XISO] could not open %s\n", path);
+        ROMs->clear();
+        return false;
+    }
+    return true;
+}
+
+namespace {
+u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
+u16 le16(const u8 *p) { return static_cast<u16>(p[0] | p[1] << 8); }
+bool read_at(std::ifstream &file, u64 at, void *into, size_t bytes) {
+    file.clear();
+    file.seekg(static_cast<std::streamoff>(at));
+    return static_cast<bool>(file.read(static_cast<char *>(into), static_cast<std::streamsize>(bytes)));
+}
+}
+
+// The descriptor names the root directory (its sector at 14h, its bytes at 18h). A directory is a
+// binary tree of entries, each at a four-byte boundary: the left and right subtrees' offsets in
+// four-byte units (16 bits each, zero for none), the file's first sector and its bytes, its
+// attributes, its name's length and the name. default.xbe's header gives its base address (104h)
+// and its certificate's address (118h); the certificate holds the title at 0Ch.
+std::string xiso_title(const char *path) {
+    u64 partition{}, length{};
+    if (!xiso_game_partition(path, partition, length)) return {};
+    std::ifstream file(path, std::ios::binary);
+    u8 descriptor[sector_bytes];
+    if (!file || !read_at(file, partition + descriptor_offset, descriptor, sizeof descriptor)) return {};
+    const u64 root_sector = le32(descriptor + 0x14), root_bytes = le32(descriptor + 0x18);
+    if (!root_bytes || root_bytes > (1u << 20) || (root_sector + 1) * sector_bytes > length) return {};
+    std::vector<u8> root(root_bytes);
+    if (!read_at(file, partition + root_sector * sector_bytes, root.data(), root.size())) return {};
+    u64 xbe_sector = 0, xbe_bytes = 0;
+    std::vector<u32> pending{0};
+    for (u32 visited = 0; !pending.empty() && visited < 4096 && !xbe_bytes; ++visited) {
+        const u32 at = pending.back();
+        pending.pop_back();
+        if (at + 14 > root.size()) continue;
+        const u8 *entry = root.data() + at;
+        const u32 name_bytes = entry[13];
+        if (at + 14 + name_bytes > root.size()) continue;
+        static constexpr char wanted[] = "default.xbe";
+        if (name_bytes == sizeof wanted - 1 &&
+            std::equal(entry + 14, entry + 14 + name_bytes, wanted,
+                       [](u8 a, char b) { return std::tolower(a) == b; })) {
+            xbe_sector = le32(entry + 4);
+            xbe_bytes = le32(entry + 8);
+            break;
+        }
+        for (const u16 child : {le16(entry), le16(entry + 2)})
+            if (child && child != 0xffff) pending.push_back(static_cast<u32>(child) * 4);
+    }
+    u8 header[0x11c];
+    if (xbe_bytes < sizeof header || xbe_sector * sector_bytes + xbe_bytes > length) return {};
+    const u64 xbe = partition + xbe_sector * sector_bytes;
+    if (!read_at(file, xbe, header, sizeof header) || std::memcmp(header, "XBEH", 4)) return {};
+    const u32 base = le32(header + 0x104), certificate = le32(header + 0x118);
+    u8 name[80];
+    if (certificate < base || certificate - base + 0x0c + sizeof name > xbe_bytes ||
+        !read_at(file, xbe + (certificate - base) + 0x0c, name, sizeof name)) return {};
+    std::string title;
+    for (size_t n = 0; n < sizeof name; n += 2) {
+        u32 code = le16(name + n);
+        if (!code) break;
+        if (code >= 0xd800 && code < 0xdc00 && n + 2 < sizeof name) { // a surrogate pair
+            const u32 low = le16(name + n + 2);
+            if (low >= 0xdc00 && low < 0xe000) { code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00); n += 2; }
+        }
+        if (code < 0x80) title += static_cast<char>(code);
+        else if (code < 0x800) { title += static_cast<char>(0xc0 | code >> 6); title += static_cast<char>(0x80 | (code & 0x3f)); }
+        else if (code < 0x10000) {
+            title += static_cast<char>(0xe0 | code >> 12); title += static_cast<char>(0x80 | ((code >> 6) & 0x3f)); title += static_cast<char>(0x80 | (code & 0x3f));
+        } else {
+            title += static_cast<char>(0xf0 | code >> 18); title += static_cast<char>(0x80 | ((code >> 12) & 0x3f));
+            title += static_cast<char>(0x80 | ((code >> 6) & 0x3f)); title += static_cast<char>(0x80 | (code & 0x3f));
+        }
+    }
+    while (!title.empty() && title.back() == ' ') title.pop_back();
+    return title;
+}

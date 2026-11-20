@@ -1,0 +1,650 @@
+#include "render/nvxx_renderer_vk.h"
+#include "helpers/test_env.h"
+
+#ifdef JSM_VULKAN
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "component/gpu/nvxx/fixed_function.h"
+#include "component/gpu/nvxx/vsh.h"
+#include "render/vk_context.h"
+#include "vma/vk_mem_alloc.h"
+
+NVxx_renderer::vertex NVxx_renderer::transform_vertex(
+    const NVxx::graphics::draw_capture_t &draw, u32 record) {
+    vertex output{};
+    if (draw.execution_mode == 0) {
+        std::array<std::array<f32, 4>, 16> attributes{};
+        for (u32 attribute = 0; attribute < 16; ++attribute) attributes[attribute] = draw.attribute(attribute, record);
+        const NVxx::fixed_function_vertex fixed =
+            NVxx::run_fixed_function(*draw.fixed_function, *draw.constants, attributes);
+        output.position = fixed.position;
+        output.diffuse = fixed.diffuse;
+        output.specular = fixed.specular;
+        output.fog = fixed.fog;
+        output.tex = fixed.tex;
+        return output;
+    }
+    NVxx::VSH::core vsh{};
+    for (u32 i = 0; i < 192; ++i)
+        for (u32 component = 0; component < 4; ++component)
+            std::memcpy(&vsh.c[i][component], &(*draw.constants)[i * 4 + component], 4);
+    for (u32 attribute = 0; attribute < 16; ++attribute)
+        vsh.v[attribute] = draw.attribute(attribute, record);
+    for (auto &value : vsh.o) value = {0, 0, 0, 1};
+    vsh.run(*draw.program, draw.prog_start);
+    output.position = vsh.o[0]; output.diffuse = vsh.o[3];
+    output.specular = vsh.o[4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
+    for (auto *colour : {&output.diffuse, &output.specular})
+        for (f32 &c : *colour) c = std::isnan(c) ? 1.f : std::clamp(c, 0.f, 1.f);
+    for (u32 stage = 0; stage < 4; ++stage) output.tex[stage] = vsh.o[9 + stage];
+    return output;
+}
+
+void NVxx_renderer::vertex_batch::clear() {
+    inputs.clear(); states.clear(); programs.clear(); constants.clear(); fixed.clear(); chunks.clear();
+    raw.portions.clear(); raw.vertex_of.clear(); raw_copies.clear(); raw_bytes = 0;
+    decode_chunks.clear(); raw_states.clear(); raw_inputs = 0;
+    index_end = gpu_triangles = 0; index_runs.clear(); index_records.clear(); index_elements.clear(); expected.clear();
+    grouping.clear();
+    indices.clear(); segments.clear(); element_records.clear(); parts.clear();
+    vertices = 0;
+    program_at.clear(); constants_at.clear(); fixed_at.clear();
+}
+
+// The fields the XF encoding spreads over an instruction's dwords 1-3.
+std::pair<u32, u32> NVxx_renderer::decode_program(const NVxx::VSH::program_words &words, u32 start) {
+    const u32 first = static_cast<u32>(batch.programs.size());
+    for (u32 at = start; at < NVxx::VSH::program_slots; ++at) {
+        const u32 d1 = words[at * 4 + 1], d2 = words[at * 4 + 2], d3 = words[at * 4 + 3];
+        const u32 ilu = (d1 >> 25) & 7, mac = (d1 >> 21) & 0xf, constant = (d1 >> 13) & 0xff, input = (d1 >> 9) & 0xf;
+        const bool final = d3 & 1;
+        if (mac == 0 && ilu == 0) {
+            if (final) break;
+            continue;
+        }
+        const auto operand = [](u32 mux, u32 reg, u32 swizzle, u32 negate) {
+            return mux | reg << 2 | swizzle << 6 | negate << 14;
+        };
+        const u32 out_mac = (d3 >> 24) & 0xf, out_r = (d3 >> 20) & 0xf, out_ilu = (d3 >> 16) & 0xf;
+        const u32 out_o = (d3 >> 12) & 0xf, out_address = (d3 >> 3) & 0xff;
+        // With both units at work the ILU writes r1.
+        const u32 ilu_r = mac != 0 ? 1 : out_r;
+        batch.programs.push_back({mac | ilu << 4 | ((d3 >> 1) & 1) << 7 | ((d3 >> 2) & 1) << 8 | ((d3 >> 11) & 1) << 9,
+                                  operand((d2 >> 26) & 3, (d2 >> 28) & 0xf, d1 & 0xff, (d1 >> 8) & 1),
+                                  operand((d2 >> 11) & 3, (d2 >> 13) & 0xf, (d2 >> 17) & 0xff, (d2 >> 25) & 1),
+                                  operand((d3 >> 28) & 3, ((d2 & 3) << 2) | ((d3 >> 30) & 3), (d2 >> 2) & 0xff,
+                                          (d2 >> 10) & 1)});
+        batch.programs.push_back({constant | input << 8,
+                                  out_mac | out_r << 4 | out_ilu << 8 | ilu_r << 12 | out_o << 16 | (out_address & 0xf) << 20,
+                                  0, 0});
+        if (final) break;
+    }
+    return {first, (static_cast<u32>(batch.programs.size()) - first) / 2};
+}
+
+std::vector<u32> NVxx_renderer::transform_words(std::pair<u32, u32> program) const {
+    std::vector<u32> words{program.second};
+    words.reserve(1 + static_cast<size_t>(program.second) * 6);
+    for (u32 i = 0; i < program.second; ++i) {
+        const auto &op = batch.programs[program.first + i * 2], &target = batch.programs[program.first + i * 2 + 1];
+        words.insert(words.end(), {op[0], op[1], op[2], op[3], target[0], target[1]});
+    }
+    return words;
+}
+
+template<typename T>
+u32 NVxx_renderer::share(std::vector<T> &pool, std::unordered_map<const void *, u32> &at, const void *block, size_t count) {
+    if (const auto found = at.find(block); found != at.end()) return found->second;
+    const u32 first = u32(pool.size());
+    pool.resize(pool.size() + count);
+    std::memcpy(pool.data() + first, block, count * sizeof(T));
+    at.emplace(block, first);
+    return first;
+}
+
+namespace {
+std::array<f32, 4> row4(const std::array<f32, 3> &xyz, f32 w) { return {xyz[0], xyz[1], xyz[2], w}; }
+}
+
+NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_function_state &state) {
+    fixed_state_gpu out{};
+    for (u32 i = 0; i < 8; ++i) {
+        const auto &light = state.lights[i];
+        auto &rows = out.lights[i];
+        rows[0] = row4(light.ambient, 0);
+        rows[1] = row4(light.diffuse, 0);
+        rows[2] = row4(light.specular, 0);
+        rows[3] = row4(light.half_vector, light.range);
+        rows[4] = row4(light.direction, 0);
+        rows[5] = {light.spot[3], light.spot[4], light.spot[5], light.spot[6]};
+        rows[6] = row4(light.position, NVxx::spot_exponent(light));
+        rows[7] = row4(light.attenuation, 0);
+    }
+    out.control = {state.enabled_lights, state.light_model, state.color_material,
+                   (state.lighting ? 1u : 0u) | (state.normalize ? 2u : 0u) | (state.separate_specular ? 4u : 0u) |
+                       (state.skin_mode << 8)};
+    out.scene = row4(state.scene, state.alpha);
+    out.factor = row4(state.factor, NVxx::shininess_exponent(state));
+    const bool local_viewer = ((state.light_model >> 16) & 3) == 3;
+    const f32 eye_w = state.eye[3];
+    out.eye = eye_w != 0.0f ? std::array<f32, 4>{state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 0}
+                            : std::array<f32, 4>{};
+    out.eye[3] = local_viewer ? 1.0f : 0.0f;
+    for (u32 stage = 0; stage < 4; ++stage) {
+        out.texgen[stage] = state.texgen[stage];
+        for (u32 k = 0; k < 4; ++k) {
+            out.texgen_plane[stage * 4 + k] = state.texgen_plane[stage][k];
+            const auto &m = state.texture_matrix[stage];
+            out.texture_matrix[stage * 4 + k] = {m[k * 4], m[k * 4 + 1], m[k * 4 + 2], m[k * 4 + 3]};
+        }
+    }
+    out.texture_matrix_enable = state.texture_matrix_enable;
+    out.fog = {state.fog_mode, state.fog_coord, state.fog_enable, state.fog_color};
+    out.fog_coefficients = row4(state.fog_coefficients, 0);
+    out.fog_plane = state.fog_plane;
+    return out;
+}
+
+bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared) {
+    const u32 count = draw.count, records = draw.records;
+    const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
+    if (!count || !draw.program || !draw.constants || !draw.fixed_function ||
+        (inputs.raw_portion == ~0u && inputs.input_record == ~0u && inputs.vertices.size() < static_cast<size_t>(records) * draw.stride) ||
+        (!draw.elements.empty() && draw.elements.size() < count))
+        return false;
+    // The vertex a flat face takes its colours from, SET_PROVOKING_VERTEX: 1 the first of the
+    // primitive, 0 the last, in GL's order.
+    const bool first = draw.raster.provoking_vertex != 0;
+    const bool lines = draw.prim >= 2 && draw.prim <= 4;
+    const bool quads = lines && (render_sixths != scale_one || draw.raster.line_width != 8 || draw.raster.line_smooth);
+    const size_t first_segment = batch.segments.size();
+    const size_t first_index = batch.index_end;
+    static const bool element_vs = test_env("NVXX_ELEMENT_VS") != nullptr; // TEMP experiment
+    const bool per_element = element_vs && !draw.elements.empty();
+    const u32 base = per_element ? 0 : batch.vertices;
+    if (const size_t most = first_index + static_cast<size_t>(count) * 3; batch.indices.capacity() < most)
+        batch.indices.reserve(std::max(most, batch.indices.capacity() * 2));
+    const auto vertex = [&](u32 a) { batch.indices.push_back(per_element ? a : base + draw.record(a)); };
+    const auto triangle = [&](u32 a, u32 b, u32 c) {
+        vertex(a);
+        vertex(b);
+        vertex(c);
+    };
+    const auto line = [&](u32 a, u32 b) {
+        if (!quads) {
+            vertex(a);
+            vertex(b);
+        } else if (first) {
+            batch.segments.push_back({draw.record(a), draw.record(b)});
+        } else {
+            batch.segments.push_back({draw.record(b), draw.record(a)});
+        }
+    };
+    prepared.assembly = draw.prim == 1 ? topology::points : quads ? topology::line_quads : lines                                                   ? topology::lines
+                                                                                                : topology::triangles;
+    const auto assemble = [&](u32 at, u32 count) {
+        const auto point = [&](u32 a) { vertex(at + a); };
+        const auto segment = [&](u32 a, u32 b) { line(at + a, at + b); };
+        const auto face = [&](u32 a, u32 b, u32 c, u32 provoking) {
+            a += at, b += at, c += at, provoking += at;
+            if (provoking == b) triangle(b, c, a);
+            else if (provoking == c) triangle(c, a, b);
+            else triangle(a, b, c);
+        };
+        switch (draw.prim) {
+            case 1: for (u32 i = 0; i < count; ++i) point(i); break;
+            case 2: for (u32 i = 0; i + 1 < count; i += 2) segment(i, i + 1); break;
+            case 3: case 4:
+                // LINE_LOOP closes the strip.
+                for (u32 i = 0; i + 1 < count; ++i) segment(i, i + 1);
+                if (draw.prim == 3 && count > 2) segment(count - 1, 0);
+                break;
+            case 5: for (u32 i = 0; i + 2 < count; i += 3) face(i, i + 1, i + 2, first ? i : i + 2); break;
+            case 6: for (u32 i = 0; i + 2 < count; ++i)
+                        if (i & 1) face(i + 1, i, i + 2, first ? i : i + 2); else face(i, i + 1, i + 2, first ? i : i + 2);
+                    break;
+            case 7: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, first ? i : i + 1); break;
+            case 10: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, 0); break; // a polygon's first vertex
+            case 8: for (u32 i = 0; i + 3 < count; i += 4) {
+                        face(i, i + 1, i + 2, first ? i : i + 2);
+                        face(i, i + 2, i + 3, first ? i : i + 3);
+                    }
+                    break;
+            case 9: for (u32 i = 0; i + 3 < count; i += 2) {
+                        face(i, i + 1, i + 2, first ? i : i + 2);
+                        face(i + 1, i + 3, i + 2, first ? i + 1 : i + 3);
+                    }
+                    break;
+            default: break;
+        }
+    };
+    const u32 *const elements = draw.elements.empty() ? nullptr : draw.elements.data();
+    const auto faces = [&](u32 at, u32 count) {
+        const size_t start = batch.indices.size();
+        batch.indices.resize(start + static_cast<size_t>(count) * 3 + 6);
+        u32 *out = batch.indices.data() + start;
+        u32 *const begin = out;
+        const auto id = [&](u32 v) __attribute__((always_inline)) { return base + (elements ? elements[at + v] : at + v); };
+        const auto tri = [&](u32 a, u32 b, u32 c) __attribute__((always_inline)) {
+            out[0] = id(a);
+            out[1] = id(b);
+            out[2] = id(c);
+            out += 3;
+        };
+        const auto face = [&](u32 a, u32 b, u32 c, u32 provoking) __attribute__((always_inline)) {
+            if (provoking == b) tri(b, c, a);
+            else if (provoking == c) tri(c, a, b);
+            else tri(a, b, c);
+        };
+        switch (draw.prim) {
+            case 5: for (u32 i = 0; i + 2 < count; i += 3) face(i, i + 1, i + 2, first ? i : i + 2); break;
+            case 6: for (u32 i = 0; i + 2 < count; ++i)
+                        if (i & 1) face(i + 1, i, i + 2, first ? i : i + 2); else face(i, i + 1, i + 2, first ? i : i + 2);
+                    break;
+            case 7: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, first ? i : i + 1); break;
+            case 10: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, 0); break;
+            case 8: for (u32 i = 0; i + 3 < count; i += 4) {
+                        face(i, i + 1, i + 2, first ? i : i + 2);
+                        face(i, i + 2, i + 3, first ? i : i + 3);
+                    }
+                    break;
+            case 9: for (u32 i = 0; i + 3 < count; i += 2) {
+                        face(i, i + 1, i + 2, first ? i : i + 2);
+                        face(i + 1, i + 3, i + 2, first ? i + 1 : i + 3);
+                    }
+                    break;
+            default: break;
+        }
+        batch.indices.resize(start + static_cast<size_t>(out - begin));
+    };
+    const bool triangles = !per_element && draw.prim >= 5 && draw.prim <= 10;
+    const auto triangles_of = [&](u32 n) -> u32 {
+        switch (draw.prim) {
+            case 5: return n / 3;
+            case 6: case 7: case 10: return n >= 2 ? n - 2 : 0;
+            case 8: return n / 4 * 2;
+            case 9: return n >= 4 ? ((n - 4) / 2 + 1) * 2 : 0;
+            default: return 0;
+        }
+    };
+    const auto emit = [&](u32 at, u32 n) {
+        if (triangles && gpu_indices && !debug_batch) {
+            const u32 made = triangles_of(n);
+            if (!made) return;
+            u32 from = ~0u;
+            if (elements) {
+                if (inputs.elements_at == ~0u) {
+                    inputs.elements_at = static_cast<u32>(batch.index_elements.size());
+                    batch.index_elements.insert(batch.index_elements.end(), draw.elements.begin(), draw.elements.end());
+                }
+                from = inputs.elements_at;
+            }
+            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, draw.prim | (first ? 256u : 0u), n, at,
+                                           base, from, 0});
+            if (index_check) {
+                const size_t src = batch.indices.size();
+                faces(at, n);
+                batch.expected.resize(batch.index_end + static_cast<size_t>(made) * 3);
+                std::copy(batch.indices.begin() + src, batch.indices.end(), batch.expected.begin() + batch.index_end);
+                batch.indices.resize(src);
+            }
+            batch.index_end += made * 3;
+            batch.gpu_triangles += made;
+            return;
+        }
+        const size_t src = batch.indices.size();
+        if (triangles) faces(at, n);
+        else assemble(at, n);
+        if (const u32 written = static_cast<u32>(batch.indices.size() - src)) {
+            batch.index_runs.push_back({batch.index_end, static_cast<u32>(src), written});
+            if (index_check) {
+                batch.expected.resize(batch.index_end + written);
+                std::copy(batch.indices.begin() + src, batch.indices.end(), batch.expected.begin() + batch.index_end);
+            }
+            batch.index_end += written;
+        }
+    };
+    prepared.first_part = static_cast<u32>(batch.parts.size());
+    if (draw.parts.empty()) {
+        emit(0, count);
+    } else for (u32 at = 0; const auto &part : draw.parts) {
+        const size_t indices = batch.index_end, segments = batch.segments.size();
+        emit(at, part.count);
+        at += part.count;
+        batch.parts.push_back(quads ? static_cast<u32>((batch.segments.size() - segments) * 6) : static_cast<u32>(batch.index_end - indices));
+    }
+    prepared.part_count = static_cast<u32>(batch.parts.size()) - prepared.first_part;
+    if (batch.index_end == first_index && batch.segments.size() == first_segment) return false;
+
+    vertex_state_gpu state{};
+    state.slot = draw.slot;
+    state.constant_attribute = draw.constant;
+    const bool raw = inputs.raw_portion != ~0u;
+    if (raw && inputs.input_record == ~0u) {
+        inputs.input_record = batch.raw_bytes;
+        batch.raw_copies.emplace_back(&inputs.raw, batch.raw_bytes);
+        batch.raw_bytes += static_cast<u32>((inputs.raw.size() + 3) & ~static_cast<size_t>(3));
+    } else if (inputs.input_record == ~0u) {
+        inputs.input_record = static_cast<u32>(batch.inputs.size());
+        batch.inputs.insert(batch.inputs.end(), inputs.vertices.begin(), inputs.vertices.begin() + static_cast<size_t>(records) * draw.stride);
+    }
+    const u32 first_record = inputs.input_record;
+
+    static_assert(sizeof(NVxx::graphics::constant_block) == 192 * sizeof(batch.constants[0]));
+    const u32 constants = share(batch.constants, batch.constants_at, draw.constants.get(), 192);
+    std::pair<u32, u32> program{};
+    u32 fixed = 0;
+    if (draw.execution_mode != 0) {
+        const auto key = std::make_pair(static_cast<const void *>(draw.program.get()), draw.prog_start);
+        if (const auto found = batch.program_at.find(key); found != batch.program_at.end()) program = found->second;
+        else batch.program_at.emplace(key, program = decode_program(*draw.program, draw.prog_start));
+    }
+    // The fixed-function state: the whole stage without a program, and the fog unit with one.
+    if (const auto found = batch.fixed_at.find(draw.fixed_function.get()); found != batch.fixed_at.end()) {
+        fixed = found->second;
+    } else {
+        fixed = static_cast<u32>(batch.fixed.size());
+        batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function));
+        batch.fixed_at.emplace(draw.fixed_function.get(), fixed);
+    }
+    static const bool trivial = test_env("NVXX_TRANSFORM_TRIVIAL") != nullptr; // TEMP experiment
+    if (trivial) program.second = 0;
+    state.control = {draw.execution_mode != 0 ? 1u : 0u, program.first, constants, fixed};
+    state.record = {first_record, draw.stride, 0, program.second};
+    for (u32 i = 0; i < 8; ++i) state.point_params[i] = std::bit_cast<f32>(draw.raster.point_params[i]);
+    state.point = {draw.raster.point_params_enable ? 1u : 0u, 0, 0, 0};
+    prepared.first_index = quads ? static_cast<u32>(first_segment * 6) : static_cast<u32>(first_index);
+    prepared.index_count = quads ? static_cast<u32>((batch.segments.size() - first_segment) * 6) : static_cast<u32>(batch.index_end - first_index);
+    prepared.vertex_state = static_cast<u32>(batch.states.size());
+    prepared.vertex_base = batch.vertices;
+    if (per_element) {
+        prepared.element_base = static_cast<u32>(batch.element_records.size());
+        batch.element_records.insert(batch.element_records.end(), draw.elements.begin(), draw.elements.begin() + count);
+    }
+    auto &group = batch.grouping[draw.execution_mode != 0 ? program : std::pair<u32, u32>{~0u, 0}];
+    if (!raw) {
+        batch.states.push_back(state);
+        for (u32 first = 0; first < records; first += 64)
+            group.push_back({prepared.vertex_state, first, std::min(records - first, 64u), batch.vertices + first});
+    } else {
+        for (u32 p = inputs.raw_portion; p < inputs.raw_portion + inputs.raw_portions; ++p) {
+            const NVxx::raw_portion &portion = batch.raw.portions[p];
+            vertex_state_gpu &part = batch.states.emplace_back(state);
+            part.record[0] = batch.raw_inputs;
+            part.raw = {inputs.input_record + portion.bytes_at, portion.map, portion.vertex_first, 0};
+            for (u32 a = 0; a < 16; ++a) {
+                part.raw_at[a] = (*portion.at)[a];
+                part.raw_format[a] = inputs.raw_format[a];
+            }
+            const u32 part_state = static_cast<u32>(batch.states.size() - 1);
+            batch.raw_states.push_back(part_state);
+            for (u32 first = 0; first < portion.records; first += 64) {
+                const u32 n = std::min(portion.records - first, 64u);
+                group.push_back({part_state, first, n, batch.vertices + portion.first_record + first});
+                batch.decode_chunks.push_back({part_state, first, n, batch.raw_inputs + first * draw.stride});
+            }
+            batch.raw_inputs += portion.records * draw.stride;
+        }
+    }
+    batch.vertices += records;
+    return true;
+}
+
+VkDescriptorSet NVxx_renderer::upload_vertices() {
+    const auto upload = [&](host_buffer &buffer, const void *data, size_t bytes, VkBufferUsageFlags usage) {
+        if (!ensure_buffer(buffer, std::max<size_t>(bytes, 16), usage)) return false;
+        if (bytes) {
+            std::memcpy(buffer.map, data, bytes);
+            vmaFlushAllocation(allocator, static_cast<VmaAllocation>(buffer.allocation), 0, bytes);
+        }
+        return true;
+    };
+    constexpr VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    const auto upload_indices = [&] {
+        if (index_check) {
+            compare_indices();
+            index_expected = std::move(batch.expected);
+            batch.expected.clear();
+        }
+        if (!ensure_buffer(index_buffer, std::max<size_t>(static_cast<size_t>(batch.index_end) * sizeof(u32), 16),
+                           VK_BUFFER_USAGE_INDEX_BUFFER_BIT | storage))
+            return false;
+        for (const auto &run : batch.index_runs)
+            std::memcpy(static_cast<u32 *>(index_buffer.map) + run.at, batch.indices.data() + run.from, static_cast<size_t>(run.count) * 4);
+        if (batch.index_end)
+            vmaFlushAllocation(allocator, static_cast<VmaAllocation>(index_buffer.allocation), 0,
+                               static_cast<size_t>(batch.index_end) * sizeof(u32));
+        return true;
+    };
+    const auto upload_raw = [&] {
+        if (!ensure_buffer(vertex_raw, std::max<size_t>(batch.raw_bytes, 16), storage)) return false;
+        for (const auto &[bytes, at] : batch.raw_copies)
+            std::memcpy(static_cast<u8 *>(vertex_raw.map) + at, bytes->data(), bytes->size());
+        if (batch.raw_bytes)
+            vmaFlushAllocation(allocator, static_cast<VmaAllocation>(vertex_raw.allocation), 0, batch.raw_bytes);
+        return true;
+    };
+    // Dispatches on one encoder run in turn.
+    constexpr u32 specialized_workgroups = 16;
+    batch.chunks.clear();
+    batch.dispatches.clear();
+    std::vector<std::pair<VkPipeline, const std::vector<std::array<u32, 4>> *>> specialized_groups;
+    std::vector<std::array<u32, 4>> &workgroups = batch.workgroups;
+    workgroups.clear();
+    const auto pack = [&](u32 first, u32 count) {
+        for (u32 chunk = first, end = first + count; chunk < end;) {
+            u32 lanes = 0, taken = 0;
+            while (chunk + taken < end && lanes + batch.chunks[chunk + taken][2] <= 64)
+                lanes += batch.chunks[chunk + taken++][2];
+            workgroups.push_back({chunk, taken, 0, 0});
+            chunk += taken;
+        }
+    };
+    for (const auto &[program, chunks] : batch.grouping) {
+        if (program.first != ~0u && chunks.size() >= specialized_workgroups)
+            if (const VkPipeline pipeline = specialized_transform(transform_words(program))) {
+                specialized_groups.emplace_back(pipeline, &chunks);
+                continue;
+            }
+        const u32 first = static_cast<u32>(batch.chunks.size());
+        batch.chunks.insert(batch.chunks.end(), chunks.begin(), chunks.end());
+        pack(first, static_cast<u32>(chunks.size()));
+    }
+    if (!workgroups.empty()) batch.dispatches.push_back({transform_pipeline, 0, static_cast<u32>(workgroups.size())});
+    for (const auto &[pipeline, chunks] : specialized_groups) {
+        const u32 first = static_cast<u32>(batch.chunks.size()), before = static_cast<u32>(workgroups.size());
+        batch.chunks.insert(batch.chunks.end(), chunks->begin(), chunks->end());
+        pack(first, static_cast<u32>(chunks->size()));
+        batch.dispatches.push_back({pipeline, before, static_cast<u32>(workgroups.size()) - before});
+    }
+    for (auto &dispatch : batch.dispatches) dispatch.first += static_cast<u32>(batch.chunks.size());
+    batch.chunks.insert(batch.chunks.end(), workgroups.begin(), workgroups.end());
+    const u32 cpu_records = static_cast<u32>(batch.inputs.size());
+    for (const u32 index : batch.raw_states) batch.states[index].record[0] += cpu_records;
+    for (auto &chunk : batch.decode_chunks) chunk[3] += cpu_records;
+    if (!ensure_buffer(vertex_inputs, std::max<size_t>((static_cast<size_t>(cpu_records) + batch.raw_inputs) * 16, 16), storage) ||
+        !upload(vertex_inputs, batch.inputs.data(), batch.inputs.size() * sizeof(batch.inputs[0]), storage) ||
+        !upload(decode_chunk_buffer, batch.decode_chunks.data(), batch.decode_chunks.size() * sizeof(batch.decode_chunks[0]),
+                storage) ||
+        !upload(vertex_states, batch.states.data(), batch.states.size() * sizeof(vertex_state_gpu), storage) ||
+        !upload(vertex_programs, batch.programs.data(), batch.programs.size() * sizeof(batch.programs[0]), storage) ||
+        !upload(vertex_constants, batch.constants.data(), batch.constants.size() * sizeof(batch.constants[0]), storage) ||
+        !upload(fixed_states, batch.fixed.data(), batch.fixed.size() * sizeof(fixed_state_gpu), storage) ||
+        !upload(vertex_chunks, batch.chunks.data(), batch.chunks.size() * sizeof(batch.chunks[0]), storage) ||
+        !upload(element_buffer, batch.element_records.data(), batch.element_records.size() * sizeof(u32), storage) ||
+        !upload(segment_buffer, batch.segments.data(), batch.segments.size() * sizeof(batch.segments[0]), storage) ||
+        !upload_indices() ||
+        !upload(index_record_buffer, batch.index_records.data(), batch.index_records.size() * sizeof(batch.index_records[0]),
+                storage) ||
+        !upload(index_element_buffer, batch.index_elements.data(), batch.index_elements.size() * sizeof(u32), storage) ||
+        !upload(vertex_of, batch.raw.vertex_of.data(), batch.raw.vertex_of.size() * sizeof(u32), storage) ||
+        !upload_raw() ||
+        !ensure_buffer(transformed, std::max<size_t>(static_cast<size_t>(batch.vertices) * vertex_outputs * 16, 16), storage, vertex_check,
+                       !vertex_check))
+        return VK_NULL_HANDLE;
+    vkResetDescriptorPool(ctx->device, vertex_pool, 0);
+    VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocation.descriptorPool = vertex_pool;
+    allocation.descriptorSetCount = 1;
+    allocation.pSetLayouts = &vertex_layout;
+    VkDescriptorSet set{};
+    if (vkAllocateDescriptorSets(ctx->device, &allocation, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    const std::array<VkBuffer, 15> buffers{vertex_inputs.buffer, vertex_states.buffer, vertex_programs.buffer,
+                                           vertex_constants.buffer, fixed_states.buffer, vertex_chunks.buffer,
+                                           transformed.buffer, element_buffer.buffer, segment_buffer.buffer,
+                                           vertex_raw.buffer, vertex_of.buffer, index_record_buffer.buffer,
+                                           index_element_buffer.buffer, index_buffer.buffer, decode_chunk_buffer.buffer};
+    std::array<VkDescriptorBufferInfo, 15> infos{};
+    std::array<VkWriteDescriptorSet, 15> writes{};
+    for (u32 i = 0; i < buffers.size(); ++i) {
+        infos[i] = {buffers[i], 0, VK_WHOLE_SIZE};
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    return set;
+}
+
+void NVxx_renderer::transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set) {
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, transform_layout, 1, 1, &vertex_set, 0, nullptr);
+    for (const auto &dispatch : batch.dispatches) {
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, dispatch.pipeline);
+        vkCmdPushConstants(command, transform_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dispatch.first, &dispatch.first);
+        vkCmdDispatch(command, dispatch.count, 1, 1);
+    }
+    VkBufferMemoryBarrier written{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | (vertex_check ? VK_ACCESS_HOST_READ_BIT : 0);
+    written.srcQueueFamilyIndex = written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    written.buffer = transformed.buffer;
+    written.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (vertex_check ? VK_PIPELINE_STAGE_HOST_BIT : 0), 0, 0,
+                         nullptr, 1, &written, 0, nullptr);
+}
+
+void NVxx_renderer::decode_raw(VkCommandBuffer command, VkDescriptorSet vertex_set) {
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, raw_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, transform_layout, 1, 1, &vertex_set, 0, nullptr);
+    constexpr u32 most = 65535; // a dispatch's workgroups
+    const u32 chunks = static_cast<u32>(batch.decode_chunks.size());
+    for (u32 first = 0; first < chunks; first += most) {
+        vkCmdPushConstants(command, transform_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof first, &first);
+        vkCmdDispatch(command, std::min(chunks - first, most), 1, 1);
+    }
+    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &written,
+                         0, nullptr, 0, nullptr);
+}
+
+void NVxx_renderer::assemble_indices(VkCommandBuffer command, VkDescriptorSet vertex_set) {
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, index_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, index_layout, 1, 1, &vertex_set, 0, nullptr);
+    constexpr u32 most = 65535u * 64u; // a dispatch's workgroups
+    for (u32 first = 0; first < batch.gpu_triangles; first += most) {
+        const u32 push[3] = {first, batch.gpu_triangles, static_cast<u32>(batch.index_records.size())};
+        vkCmdPushConstants(command, index_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+        vkCmdDispatch(command, (std::min(batch.gpu_triangles - first, most) + 63) / 64, 1, 1);
+    }
+    VkBufferMemoryBarrier written{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_INDEX_READ_BIT | (index_check ? VK_ACCESS_HOST_READ_BIT : 0);
+    written.srcQueueFamilyIndex = written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    written.buffer = index_buffer.buffer;
+    written.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (index_check ? VK_PIPELINE_STAGE_HOST_BIT : 0), 0, 0, nullptr, 1,
+                         &written, 0, nullptr);
+}
+
+void NVxx_renderer::compare_indices() {
+    if (index_expected.empty() || !index_buffer.map) return;
+    vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(index_buffer.allocation), 0, VK_WHOLE_SIZE);
+    const u32 *gpu = static_cast<const u32 *>(index_buffer.map);
+    const size_t n = std::min(index_expected.size(), index_buffer.capacity / sizeof(u32));
+    u64 differ = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (gpu[i] != index_expected[i]) {
+            if (index_mismatches + differ < 8)
+                std::fprintf(stderr, "\n[index-check] render %llu index %zu: cpu %u gpu %u", static_cast<unsigned long long>(render_generation),
+                             i, index_expected[i], gpu[i]);
+            ++differ;
+        }
+    index_checked += n;
+    index_mismatches += differ;
+    index_expected.clear();
+}
+
+void NVxx_renderer::compare_vertices(const std::vector<prepared_draw> &draws) {
+    vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(transformed.allocation), 0, VK_WHOLE_SIZE);
+    const auto *gpu = static_cast<const std::array<f32, 4> *>(transformed.map);
+    static const char *const names[8] = {"position", "diffuse", "specular", "fog", "tex0", "tex1", "tex2", "tex3"};
+    u64 mismatches = 0, vertices = 0, programs = 0;
+    u32 reported = 0;
+    std::array<f32, 8> largest{};
+    f32 worst_relative = 0;
+    u32 worst_draw = 0, worst_vertex = 0, worst_component = 0;
+    f32 worst_cpu = 0, worst_gpu = 0;
+    for (u32 d = 0; d < draws.size(); ++d) {
+        const NVxx::graphics::draw_capture_t &command = *draws[d].command;
+        programs += command.execution_mode != 0;
+        for (u32 i = 0, out = draws[d].vertex_base * vertex_outputs; i < command.records; ++i, out += vertex_outputs) {
+            const vertex cpu = transform_vertex(command, i);
+            const std::array<f32, 4> *expected[8] = {&cpu.position, &cpu.diffuse, &cpu.specular, &cpu.fog,
+                                                       &cpu.tex[0], &cpu.tex[1], &cpu.tex[2], &cpu.tex[3]};
+            ++vertices;
+            bool differs = false;
+            for (u32 o = 0; o < 8 && !differs; ++o)
+                for (u32 c = 0; c < 4; ++c) {
+                    const f32 a = (*expected[o])[c], b = gpu[out + o][c];
+                    if (std::isfinite(a) && std::isfinite(b)) {
+                        largest[o] = std::max(largest[o], std::fabs(a - b));
+                        const f32 relative = std::fabs(a - b) / std::max(std::fabs(a), 1.0f);
+                        if (o == 0 && relative > worst_relative) {
+                            worst_relative = relative;
+                            worst_draw = d, worst_vertex = i, worst_component = c, worst_cpu = a, worst_gpu = b;
+                        }
+                    }
+                    const bool same = (std::isnan(a) && std::isnan(b)) || a == b ||
+                                      std::fabs(a - b) <= 1e-4f + 1e-5f * std::max(std::fabs(a), std::fabs(b));
+                    if (same) continue;
+                    differs = true;
+                    if (reported++ < 4)
+                        std::fprintf(stderr, "\nvertex check: render %llu draw %u (%s) vertex %u %s.%c cpu %.9g gpu %.9g",
+                                     static_cast<unsigned long long>(render_generation), d,
+                                     command.execution_mode ? "program" : "fixed function", i, names[o],
+                                     "xyzw"[c], a, b);
+                    break;
+                }
+            mismatches += differs;
+        }
+    }
+    ++checked_renders;
+    checked_vertices += vertices;
+    check_mismatches += mismatches;
+    if (mismatches || checked_renders == 1 || (checked_renders & 63) == 0)
+        std::fprintf(stderr, "\nvertex check: %llu renders, %llu vertices, %llu differ (this render: %zu draws, %llu "
+                     "with programs, %llu of %llu vertices differ; largest |cpu-gpu| position %g diffuse %g specular %g "
+                     "fog %g tex %g %g %g %g)",
+                     static_cast<unsigned long long>(checked_renders), static_cast<unsigned long long>(checked_vertices),
+                     static_cast<unsigned long long>(check_mismatches), draws.size(), static_cast<unsigned long long>(programs),
+                     static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(vertices), largest[0], largest[1],
+                     largest[2], largest[3], largest[4], largest[5], largest[6], largest[7]);
+    if (worst_relative > 0 && (mismatches || checked_renders == 1 || (checked_renders & 63) == 0))
+        std::fprintf(stderr, "\nvertex check: largest relative position difference %g: draw %u (%s) vertex %u "
+                     "position.%c cpu %.9g gpu %.9g", worst_relative, worst_draw,
+                     draws[worst_draw].command->execution_mode ? "program" : "fixed function", worst_vertex,
+                     "xyzw"[worst_component], worst_cpu, worst_gpu);
+}
+#endif

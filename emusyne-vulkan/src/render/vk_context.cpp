@@ -1,0 +1,607 @@
+// The SDK exposes portability-subset feature declarations behind this guard.
+#ifndef VK_ENABLE_BETA_EXTENSIONS
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
+#include <type_traits>
+#include "render/vk_context.h"
+#include "helpers/console_diagnostics.h"
+#include "helpers/test_env.h"
+
+#ifdef JSM_VULKAN
+#include <algorithm>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include "vk_external_memory.h"
+#include "vma/vk_mem_alloc.h"
+
+namespace {
+const char *VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation";
+const vk_context *announcing{};
+
+VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
+                                        VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *data, void *) {
+    if (sev >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+        printf("[vk] %s\n", data->pMessage);
+    return VK_FALSE;
+}
+
+bool layer_available(const char *name) {
+    u32 n = 0; vkEnumerateInstanceLayerProperties(&n, nullptr);
+    std::vector<VkLayerProperties> ls(n); vkEnumerateInstanceLayerProperties(&n, ls.data());
+    for (auto &l : ls) if (!strcmp(l.layerName, name)) return true;
+    return false;
+}
+bool instance_ext_available(const char *name) {
+    u32 n = 0; vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> es(n); vkEnumerateInstanceExtensionProperties(nullptr, &n, es.data());
+    for (auto &e : es) if (!strcmp(e.extensionName, name)) return true;
+    return false;
+}
+bool device_ext_available(VkPhysicalDevice p, const char *name) {
+    u32 n = 0; vkEnumerateDeviceExtensionProperties(p, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> es(n); vkEnumerateDeviceExtensionProperties(p, nullptr, &n, es.data());
+    for (auto &e : es) if (!strcmp(e.extensionName, name)) return true;
+    return false;
+}
+} // namespace
+
+std::vector<const char *> vk_context::instance_extensions(bool validation) const {
+    std::vector<const char *> exts;
+    if (window) {
+        u32 n = 0;
+        const char *const *sdl = SDL_Vulkan_GetInstanceExtensions(&n);
+        for (u32 i = 0; i < n; i++) exts.push_back(sdl[i]);
+    }
+    if (instance_ext_available(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+        exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    exts.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+    if (validation) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    return exts;
+}
+
+#if defined(__APPLE__)
+// The Vulkan loader searches several system and package-manager paths on macOS, and a machine with an
+// older /usr/local MoltenVK beside Homebrew's would load both into one process: two copies of the same
+// Objective-C classes, which Apple's runtime warns can cast wrongly and crash. The app's own MoltenVK
+// comes first, then the build's: ours reads colour input attachments through framebuffer fetch, which the
+// NVxx renderer's shader blending needs (NVxx_renderer::local_read_ordered) and Homebrew's MoltenVK does
+// not do yet. An app bundle carries its own (tools/package-macos-app.zsh) in Contents/Resources/vulkan/
+// icd.d. The loader looks there first too, but it also loads every other MoltenVK it finds, so the
+// bundle's is chosen here like the others.
+void vk_select_moltenvk() {
+    if (std::getenv("VK_DRIVER_FILES") || std::getenv("VK_ICD_FILENAMES")) return;
+    const auto select = [](const char *candidate) {
+        if (access(candidate, R_OK) != 0) return false;
+        setenv("VK_DRIVER_FILES", candidate, 0);
+        std::fprintf(stderr, "[vulkan] selected MoltenVK ICD: %s\n", candidate);
+        return true;
+    };
+    // SDL's base path is an app bundle's Resources directory, or the executable's own outside one.
+    if (const char *base = SDL_GetBasePath())
+        if (select((std::string(base) + "vulkan/icd.d/MoltenVK_icd.json").c_str())) return;
+    static constexpr const char *candidates[]{
+#ifdef EMUSYNE_MOLTENVK_ICD
+        EMUSYNE_MOLTENVK_ICD,
+#endif
+#if defined(__aarch64__)
+        "/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json",
+        "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
+        "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json",
+#else
+        "/usr/local/share/vulkan/icd.d/MoltenVK_icd.json",
+        "/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json",
+        "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json",
+#endif
+    };
+    for (const char *candidate : candidates)
+        if (select(candidate)) return;
+}
+#endif
+
+bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
+#if defined(__APPLE__)
+    vk_select_moltenvk();
+#endif
+    window = in_window;
+    const bool validation = enable_validation && layer_available(VALIDATION_LAYER);
+
+    VkApplicationInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    ai.pApplicationName = "emusyne"; ai.apiVersion = VK_API_VERSION_1_2;
+    auto exts = instance_extensions(validation);
+    VkInstanceCreateInfo ici = {};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &ai;
+    ici.enabledExtensionCount = static_cast<u32>(exts.size());
+    ici.ppEnabledExtensionNames = exts.data();
+    if (instance_ext_available(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    if (validation) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &VALIDATION_LAYER; }
+    const VkResult instance_made = made_by ? made_by->create_instance(made_by->user, ici, instance)
+                                           : vkCreateInstance(&ici, nullptr, &instance);
+    if (instance_made != VK_SUCCESS) { printf("vk: instance create failed\n"); return false; }
+
+    if (validation) {
+        auto fn = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+        if (fn) {
+            VkDebugUtilsMessengerCreateInfoEXT di = {};
+            di.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+            di.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+            di.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+            di.pfnUserCallback = debug_cb;
+            fn(instance, &di, nullptr, &debug_messenger);
+        }
+    }
+
+    if (window && !SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
+        printf("vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); return false;
+    }
+
+    if (!pick_physical_device()) return false;
+    if (!create_logical_device()) return false;
+
+    VmaAllocatorCreateInfo aci = {};
+    aci.instance = instance; aci.physicalDevice = phys; aci.device = device;
+    aci.vulkanApiVersion = VK_API_VERSION_1_2;
+    if (vmaCreateAllocator(&aci, &allocator) != VK_SUCCESS) { printf("vk: VMA create failed\n"); return false; }
+
+    VkCommandPoolCreateInfo pci = {};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = queue_family;
+    if (vkCreateCommandPool(device, &pci, nullptr, &cmd_pool) != VK_SUCCESS) { printf("vk: cmd pool failed\n"); return false; }
+
+    VkDescriptorPoolSize sizes[] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256},
+    };
+    VkDescriptorPoolCreateInfo dpi = {};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dpi.maxSets = 2048;
+    dpi.poolSizeCount = static_cast<u32>(sizeof(sizes) / sizeof(sizes[0]));
+    dpi.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(device, &dpi, nullptr, &descriptor_pool) != VK_SUCCESS) { printf("vk: descriptor pool failed\n"); return false; }
+
+    {
+        VkSamplerCreateInfo si = {};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.minLod = 0.0f; si.maxLod = VK_LOD_CLAMP_NONE;
+        si.minFilter = si.magFilter = VK_FILTER_NEAREST; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        vkCreateSampler(device, &si, nullptr, &sampler_nearest);
+        si.minFilter = si.magFilter = VK_FILTER_LINEAR; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        vkCreateSampler(device, &si, nullptr, &sampler_linear);
+    }
+
+    if (window && !recreate_swapchain()) { printf("vk: initial swapchain failed\n"); return false; }
+
+    if (console_diagnostics && announcing == this)
+        printf("vk: %s (frag_stores_atomics=%d dynamic_rendering=%d)\n", props.deviceName, frag_stores_atomics, dynamic_rendering);
+    return true;
+}
+
+bool vk_context::pick_physical_device() {
+    u32 n = 0; vkEnumeratePhysicalDevices(instance, &n, nullptr);
+    if (!n) { printf("vk: no physical devices\n"); return false; }
+    std::vector<VkPhysicalDevice> devs(n); vkEnumeratePhysicalDevices(instance, &n, devs.data());
+    // An OpenXR runtime's device: the one its compositor draws with.
+    if (made_by) {
+        const VkPhysicalDevice chosen = made_by->physical_device(made_by->user, instance);
+        if (!chosen) { printf("vk: the XR runtime named no device\n"); return false; }
+        devs.assign(1, chosen);
+    }
+
+    auto find_qf = [&](VkPhysicalDevice d) -> i32 {
+        u32 qn = 0; vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> qs(qn); vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, qs.data());
+        for (u32 i = 0; i < qn; i++) {
+            const bool gc = (qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT);
+            if (!gc) continue;
+            if (surface) {
+                VkBool32 present = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(d, i, surface, &present);
+                if (!present) continue;
+            }
+            return static_cast<i32>(i);
+        }
+        return -1;
+    };
+    auto type_score = [](VkPhysicalDeviceType t) -> i32 {
+        switch (t) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 5;
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 4;
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 3;
+            case VK_PHYSICAL_DEVICE_TYPE_OTHER: return 2;
+            case VK_PHYSICAL_DEVICE_TYPE_CPU: return 1;
+            default: return 0;
+        }
+    };
+    VkPhysicalDevice best = VK_NULL_HANDLE; i32 best_qf = -1, best_score = -1;
+    VkPhysicalDeviceProperties best_props{};
+    for (auto d : devs) {
+        i32 qf = find_qf(d);
+        if (qf < 0) continue;
+        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(d, &p);
+        i32 s = type_score(p.deviceType);
+        if (s > best_score) { best_score = s; best = d; best_qf = qf; best_props = p; }
+    }
+    if (best == VK_NULL_HANDLE) { printf("vk: no suitable queue family\n"); return false; }
+    phys = best; queue_family = static_cast<u32>(best_qf); props = best_props;
+    VkPhysicalDeviceFeatures f{}; vkGetPhysicalDeviceFeatures(best, &f);
+    frag_stores_atomics = f.fragmentStoresAndAtomics;
+    occlusion_precise = f.occlusionQueryPrecise;
+    depth_clamp = f.depthClamp;
+    dual_source_blend = f.dualSrcBlend;
+    texture_compression_bc = f.textureCompressionBC;
+    static const char *type_name[] = {"other", "integrated GPU", "discrete GPU", "virtual GPU", "CPU (software)"};
+    software_render = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+    static std::string named;
+    if (named == props.deviceName) return true;
+    named = props.deviceName;
+    announcing = this;
+    printf("vk: using '%s' (%s)\n", props.deviceName,
+           props.deviceType <= VK_PHYSICAL_DEVICE_TYPE_CPU ? type_name[props.deviceType] : "?");
+    if (software_render)
+        printf("vk: *** WARNING: software Vulkan -- rendering will be very slow. Install/update your GPU's Vulkan driver. ***\n");
+    fflush(stdout);
+    return true;
+}
+
+bool vk_context::create_logical_device() {
+    const f32 prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = queue_family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+
+    std::vector<const char *> exts;
+    if (surface) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    const bool portability_subset = device_ext_available(phys, "VK_KHR_portability_subset");
+    if (portability_subset) exts.push_back("VK_KHR_portability_subset");
+    if (device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME); dynamic_rendering = true; }
+    if (surface && device_ext_available(phys, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) { exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME); display_timing = true; }
+    if (device_ext_available(phys, "VK_EXT_metal_objects")) { exts.push_back("VK_EXT_metal_objects"); metal_objects = true; }
+    // Through its memory's handle, a file descriptor, on Windows an NT handle: the two devices being
+    // of one GPU.
+    if (const char *shared = vk_external_memory::extension(); shared && device_ext_available(phys, shared)) {
+        exts.push_back(shared);
+        if (device_ext_available(phys, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME)) exts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        external_memory_fd = true;
+        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties.pNext = &ids;
+        vkGetPhysicalDeviceProperties2(phys, &properties);
+        std::memcpy(device_uuid.data(), ids.deviceUUID, 16);
+        std::memcpy(device_uuid.data() + 16, ids.driverUUID, 16);
+    }
+
+    if (device_ext_available(phys, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
+        VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fsi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &fsi;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        if (fsi.fragmentShaderPixelInterlock) { exts.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME); frag_shader_interlock = true; }
+    }
+    if (console_diagnostics && announcing == this) printf("vk: fragment_shader_interlock (pixel) = %s\n", frag_shader_interlock ? "yes" : "no");
+    if (device_ext_available(phys, "VK_KHR_fragment_shader_barycentric")) {
+        VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &barycentric;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        if (barycentric.fragmentShaderBarycentric) {
+            exts.push_back("VK_KHR_fragment_shader_barycentric");
+            fragment_barycentric = true;
+        }
+    }
+
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    if (device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
+        device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) &&
+        device_ext_available(phys, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        eds.pNext = &eds2;
+        eds2.pNext = &eds3;
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &eds;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        dynamic_raster = eds.extendedDynamicState && eds2.extendedDynamicState2 &&
+                         eds3.extendedDynamicState3PolygonMode && (!depth_clamp || eds3.extendedDynamicState3DepthClampEnable);
+        const char *keep_baked = test_env("NVXX_DYNAMIC_BLEND");
+        dynamic_blend = dynamic_raster && !(keep_baked && !std::atoi(keep_baked)) &&
+                        eds3.extendedDynamicState3ColorBlendEnable && eds3.extendedDynamicState3ColorBlendEquation &&
+                        eds3.extendedDynamicState3ColorWriteMask;
+    }
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    if (dynamic_rendering && device_ext_available(phys, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &local;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        local_read = local.dynamicRenderingLocalRead;
+    }
+    if (local_read) exts.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+    if (dynamic_raster) {
+        exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+        exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+    }
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    eds_en.extendedDynamicState = VK_TRUE;
+    eds2_en.extendedDynamicState2 = VK_TRUE;
+    eds3_en.extendedDynamicState3PolygonMode = VK_TRUE;
+    eds3_en.extendedDynamicState3DepthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;
+    eds3_en.extendedDynamicState3ColorBlendEnable = eds3_en.extendedDynamicState3ColorBlendEquation =
+        eds3_en.extendedDynamicState3ColorWriteMask = dynamic_blend ? VK_TRUE : VK_FALSE;
+    eds_en.pNext = &eds2_en;
+    eds2_en.pNext = &eds3_en;
+
+    VkPhysicalDeviceFeatures feats = {};
+    feats.fragmentStoresAndAtomics = frag_stores_atomics ? VK_TRUE : VK_FALSE;
+    feats.occlusionQueryPrecise = occlusion_precise ? VK_TRUE : VK_FALSE;
+    feats.dualSrcBlend = dual_source_blend ? VK_TRUE : VK_FALSE;
+    feats.textureCompressionBC = texture_compression_bc ? VK_TRUE : VK_FALSE;
+    feats.depthClamp = depth_clamp ? VK_TRUE : VK_FALSE;
+    feats.independentBlend = VK_TRUE;
+    feats.fillModeNonSolid = VK_TRUE;
+
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR dr = {};
+    dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+    dr.dynamicRendering = dynamic_rendering ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fsi_en = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+    fsi_en.fragmentShaderPixelInterlock = VK_TRUE;
+    if (frag_shader_interlock) dr.pNext = &fsi_en;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric_en = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    barycentric_en.fragmentShaderBarycentric = VK_TRUE;
+    if (fragment_barycentric) {
+        barycentric_en.pNext = dr.pNext;
+        dr.pNext = &barycentric_en;
+    }
+
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+    if (portability_subset) {
+        VkPhysicalDevicePortabilitySubsetFeaturesKHR supported{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supported;
+        vkGetPhysicalDeviceFeatures2(phys, &query);
+        // Portability devices require explicitly enabling swizzles.
+        if (!supported.imageViewFormatSwizzle) {
+            printf("vk: renderer requires image-view format swizzle support\n");
+            return false;
+        }
+        portability.imageViewFormatSwizzle = VK_TRUE;
+        portability.pNext = dr.pNext;
+        dr.pNext = &portability;
+    }
+
+    if (dynamic_raster) {
+        eds3_en.pNext = dr.pNext;
+        dr.pNext = &eds_en;
+    }
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_en{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    local_en.dynamicRenderingLocalRead = VK_TRUE;
+    if (local_read) {
+        local_en.pNext = dr.pNext;
+        dr.pNext = &local_en;
+    }
+
+    VkPhysicalDeviceMultiviewFeatures multiview_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+    multiview_en.multiview = VK_TRUE;
+    if (want_multiview) {
+        VkPhysicalDeviceMultiviewFeatures supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &supported;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        multiview = supported.multiview;
+        if (multiview) {
+            multiview_en.pNext = dr.pNext;
+            dr.pNext = &multiview_en;
+        }
+        if (console_diagnostics && announcing == this) printf("vk: multiview = %s\n", multiview ? "yes" : "no");
+    }
+
+    VkDeviceCreateInfo dci = {};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<u32>(exts.size()); dci.ppEnabledExtensionNames = exts.data();
+    dci.pEnabledFeatures = &feats;
+    dci.pNext = &dr;
+    const VkResult device_made = made_by ? made_by->create_device(made_by->user, phys, dci, device)
+                                         : vkCreateDevice(phys, &dci, nullptr, &device);
+    if (device_made != VK_SUCCESS) { printf("vk: device create failed\n"); return false; }
+    vkGetDeviceQueue(device, queue_family, 0, &queue);
+    CmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
+    CmdEndRendering = reinterpret_cast<PFN_vkCmdEndRenderingKHR>(vkGetDeviceProcAddr(device, "vkCmdEndRenderingKHR"));
+    if (display_timing) {
+        GetRefreshCycleDuration = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(vkGetDeviceProcAddr(device, "vkGetRefreshCycleDurationGOOGLE"));
+        GetPastPresentationTiming = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(vkGetDeviceProcAddr(device, "vkGetPastPresentationTimingGOOGLE"));
+        display_timing = GetRefreshCycleDuration && GetPastPresentationTiming;
+    }
+    if (console_diagnostics && announcing == this) printf("vk: display timing = %s\n", display_timing ? "yes" : "no");
+    if (dynamic_raster) {
+        const auto load = [&](auto &fn, const char *name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(vkGetDeviceProcAddr(device, name)); return fn != nullptr; };
+        dynamic_raster = load(CmdSetCullMode, "vkCmdSetCullModeEXT") && load(CmdSetFrontFace, "vkCmdSetFrontFaceEXT") &&
+                         load(CmdSetDepthTestEnable, "vkCmdSetDepthTestEnableEXT") &&
+                         load(CmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnableEXT") &&
+                         load(CmdSetDepthCompareOp, "vkCmdSetDepthCompareOpEXT") &&
+                         load(CmdSetStencilTestEnable, "vkCmdSetStencilTestEnableEXT") &&
+                         load(CmdSetStencilOp, "vkCmdSetStencilOpEXT") &&
+                         load(CmdSetDepthBiasEnable, "vkCmdSetDepthBiasEnableEXT") &&
+                         load(CmdSetPolygonMode, "vkCmdSetPolygonModeEXT") &&
+                         (!depth_clamp || load(CmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT"));
+        dynamic_blend = dynamic_raster && dynamic_blend &&
+                        load(CmdSetColorBlendEnable, "vkCmdSetColorBlendEnableEXT") &&
+                        load(CmdSetColorBlendEquation, "vkCmdSetColorBlendEquationEXT") &&
+                        load(CmdSetColorWriteMask, "vkCmdSetColorWriteMaskEXT");
+    } else dynamic_blend = false;
+    if (console_diagnostics && announcing == this) {
+        printf("vk: dynamic rasteriser state = %s, dynamic blend = %s\n", dynamic_raster ? "yes" : "no",
+               dynamic_blend ? "yes" : "no");
+        printf("vk: dynamic rendering local read = %s\n", local_read ? "yes" : "no");
+    }
+    return true;
+}
+
+u64 vk_context::display_cycle_ns() const {
+    if (!swapchain) return 0;
+    if (!display_timing) {
+        // Without the extension: the refresh as SDL reports its mode, 0 unknown. A compositor's own
+        // frame limit does not show here.
+        const SDL_DisplayMode *mode = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr;
+        if (!mode) return 0;
+        if (mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
+            return static_cast<u64>(1e9 * static_cast<f64>(mode->refresh_rate_denominator) / static_cast<f64>(mode->refresh_rate_numerator) + 0.5);
+        return mode->refresh_rate > 0.0f ? static_cast<u64>(1e9 / static_cast<f64>(mode->refresh_rate) + 0.5) : 0;
+    }
+    VkRefreshCycleDurationGOOGLE cycle{};
+    return GetRefreshCycleDuration(device, swapchain, &cycle) == VK_SUCCESS ? cycle.refreshDuration : 0;
+}
+
+VkPresentModeKHR vk_context::desired_present_mode() const {
+    bool want_imm = (vsync_mode == 2) || (vsync_mode == 0 && dyn_immediate);
+    return (want_imm && has_immediate) ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+}
+
+void vk_context::set_present(i32 mode, bool dyn_imm) {
+    if (mode == vsync_mode && dyn_imm == dyn_immediate) return;
+    vsync_mode = mode; dyn_immediate = dyn_imm;
+    present_changed = window && desired_present_mode() != present_mode;
+}
+
+bool vk_context::apply_present() {
+    return present_changed && recreate_swapchain();
+}
+
+bool vk_context::recreate_swapchain() {
+    i32 w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (w <= 0 || h <= 0) return false;
+
+    vkDeviceWaitIdle(device);
+
+    VkSurfaceCapabilitiesKHR caps{};
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps);
+
+    u32 fn = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fn, nullptr);
+    std::vector<VkSurfaceFormatKHR> fmts(fn); vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fn, fmts.data());
+    // A surface whose window is gone, its compositor ended under the app, has no formats.
+    if (!fn) return false;
+    VkSurfaceFormatKHR fmt = fmts[0];
+    for (auto &f : fmts) if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { fmt = f; break; }
+    swapchain_format = fmt.format; swapchain_colorspace = fmt.colorSpace;
+
+    VkExtent2D ext = caps.currentExtent;
+    if (ext.width == 0xFFFFFFFFu) { ext.width = static_cast<u32>(w); ext.height = static_cast<u32>(h); }
+    swapchain_extent = ext;
+
+    {
+        u32 pmn = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmn, nullptr);
+        std::vector<VkPresentModeKHR> pms(pmn); vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmn, pms.data());
+        has_immediate = false;
+        for (auto p : pms) if (p == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = true;
+    }
+    present_mode = desired_present_mode();
+    present_changed = false;
+
+    u32 want = std::max(caps.minImageCount, 2u);
+    if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR && want < 3) want = 3;
+    if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
+    swapchain_min_images = caps.minImageCount;
+
+    VkSwapchainCreateInfoKHR sci = {};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.surface = surface;
+    sci.minImageCount = want;
+    sci.imageFormat = fmt.format; sci.imageColorSpace = fmt.colorSpace;
+    sci.imageExtent = ext; sci.imageArrayLayers = 1;
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    swapchain_readable = swapchain_readable && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    if (swapchain_readable) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sci.preTransform = caps.currentTransform;
+    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sci.presentMode = present_mode;
+    sci.clipped = VK_TRUE;
+    VkSwapchainKHR old = swapchain;
+    sci.oldSwapchain = old;
+    VkSwapchainKHR ns{};
+    if (vkCreateSwapchainKHR(device, &sci, nullptr, &ns) != VK_SUCCESS) { printf("vk: swapchain create failed\n"); return false; }
+
+    destroy_swapchain();
+    swapchain = ns;
+
+    u32 in = 0; vkGetSwapchainImagesKHR(device, swapchain, &in, nullptr);
+    swapchain_images.resize(in); vkGetSwapchainImagesKHR(device, swapchain, &in, swapchain_images.data());
+    swapchain_views.resize(in);
+    for (u32 i = 0; i < in; i++) {
+        VkImageViewCreateInfo vi = {};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = swapchain_images[i]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = swapchain_format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
+    }
+    return true;
+}
+
+void vk_context::destroy_swapchain() {
+    for (auto v : swapchain_views) if (v) vkDestroyImageView(device, v, nullptr);
+    swapchain_views.clear();
+    swapchain_images.clear();
+}
+
+VkCommandBuffer vk_context::begin_oneshot() {
+    VkCommandBufferAllocateInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    VkCommandBuffer cb{}; vkAllocateCommandBuffers(device, &ai, &cb);
+    VkCommandBufferBeginInfo bi = {};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    return cb;
+}
+
+void vk_context::end_oneshot(VkCommandBuffer cb) {
+    vkEndCommandBuffer(cb);
+    VkSubmitInfo si = {};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence{}; vkCreateFence(device, &fi, nullptr, &fence);
+    vkQueueSubmit(queue, 1, &si, fence);
+    vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(device, fence, nullptr);
+    vkFreeCommandBuffers(device, cmd_pool, 1, &cb);
+}
+
+void vk_context::destroy() {
+    if (device) vkDeviceWaitIdle(device);
+    destroy_swapchain();
+    if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+    if (sampler_nearest) { vkDestroySampler(device, sampler_nearest, nullptr); sampler_nearest = VK_NULL_HANDLE; }
+    if (sampler_linear) { vkDestroySampler(device, sampler_linear, nullptr); sampler_linear = VK_NULL_HANDLE; }
+    if (descriptor_pool) { vkDestroyDescriptorPool(device, descriptor_pool, nullptr); descriptor_pool = VK_NULL_HANDLE; }
+    if (cmd_pool) { vkDestroyCommandPool(device, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
+    if (allocator) { vmaDestroyAllocator(allocator); allocator = nullptr; }
+    if (device) { vkDestroyDevice(device, nullptr); device = VK_NULL_HANDLE; }
+    if (surface) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
+    if (debug_messenger) {
+        auto fn = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+        if (fn) fn(instance, debug_messenger, nullptr);
+        debug_messenger = VK_NULL_HANDLE;
+    }
+    if (instance) { vkDestroyInstance(instance, nullptr); instance = VK_NULL_HANDLE; }
+}
+#endif

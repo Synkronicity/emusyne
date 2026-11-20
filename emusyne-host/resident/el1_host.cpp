@@ -1,0 +1,156 @@
+#if defined(EMUSYNE_HAS_WHP)
+#include "el1_host.h"
+#include "el1_profile.h"
+#include "whp_runtime.h"
+#include "whp_heap_memory.h"
+#include <cstdlib>
+namespace el1 {
+bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
+void stop_profile() {}
+profile_status get_profile_status() { return {}; }
+void poll_profile() {}
+uint64_t timer_registers::get(unsigned) const { return 0; }
+void timer_registers::set(unsigned, uint64_t) const {}
+void set_timer_handler(timer_handler, void *) {}
+bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::enter_in_place() const { return false; }
+void set_in_place_service(in_place_service, void *) {}
+bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
+void unprotect_checkpoint() {}
+uint64_t guest_counter() { return 0; }
+uint64_t guest_counter_frequency() { return 0; }
+uint64_t host_thread_counter() { return 0; }
+void schedule_service_timer(uint64_t) {}
+void unschedule_service_timer() {}
+bool set_host_service(host_service id, host_service_handler h) {
+    return whp::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
+}
+int call_host_service(host_service id, void *request) { return whp::call_host_service(static_cast<unsigned>(id), request); }
+unsigned stage1_va_bits() { return 47; }
+bool set_tso_memory_model(bool enabled) { return enabled; }
+extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
+bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
+bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
+bool add_resident_memory_backing(void *p, size_t n) { return whp::add_memory(p, n, true); }
+bool add_resident_memory_window(void *p, size_t n) { return whp::unmap_memory(reinterpret_cast<uintptr_t>(p), n); }
+bool map_resident_memory(uint64_t va, const void *p, size_t n, bool w) { return whp::map_memory(va, p, n, w); }
+bool protect_resident_memory(uint64_t va, size_t n, bool r, bool w) { return whp::protect_memory(va, n, r, w); }
+bool unmap_resident_memory(uint64_t va, size_t n) { return whp::unmap_memory(va, n); }
+bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
+resident_memory_stats get_resident_memory_stats() {
+    const auto s = whp::get_memory_stats(); return {s.faults, s.mappings, s.table_bytes};
+}
+void flush_linear_memory() {}
+void invalidate_linear_memory(uint32_t) {}
+bool available() { return whp::available(); }
+bool shutdown() { return whp::shutdown(); }
+void mark_process_layout() {}
+bool restartable() { return !whp::initialized(); }
+int enter(int (*fn)(void *), void *arg) {
+    static uint64_t prepared{};
+    if (prepared != whp::generation()) {
+        if (!whp::heap_memory::register_allocations() || !whp::add_runtime_modules()) return -1;
+        prepared = whp::generation();
+    }
+    return whp::enter(fn, arg);
+}
+void note_progress() { whp::note_progress(); }
+} // namespace el1
+
+#elif defined(EMUSYNE_HAS_KVM)
+#include "el1_host.h"
+#include "el1_profile.h"
+#include "kvm_runtime.h"
+#include <cstdlib>
+namespace el1 {
+bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
+void stop_profile() {}
+profile_status get_profile_status() { return {}; }
+void poll_profile() {}
+uint64_t timer_registers::get(unsigned) const { return 0; }
+void timer_registers::set(unsigned, uint64_t) const {}
+void set_timer_handler(timer_handler, void *) {}
+bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::enter_in_place() const { return false; }
+void set_in_place_service(in_place_service, void *) {}
+bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
+void unprotect_checkpoint() {}
+uint64_t guest_counter() { return 0; }
+uint64_t guest_counter_frequency() { return 0; }
+uint64_t host_thread_counter() { return 0; }
+void schedule_service_timer(uint64_t) {}
+void unschedule_service_timer() {}
+bool set_host_service(host_service id, host_service_handler h) {
+    return kvm::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
+}
+int call_host_service(host_service id, void *request) { return kvm::call_host_service(static_cast<unsigned>(id), request); }
+unsigned stage1_va_bits() { return 47; }
+bool set_tso_memory_model(bool enabled) { return enabled; } // x86 is TSO
+extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
+bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
+bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
+bool add_resident_memory_backing(void *p, size_t n) { return kvm::add_memory(p, n, true); }
+bool add_resident_memory_window(void *p, size_t n) { return kvm::unmap_memory(reinterpret_cast<uintptr_t>(p), n); }
+bool map_resident_memory(uint64_t va, const void *p, size_t n, bool w) { return kvm::map_memory(va, p, n, w); }
+bool protect_resident_memory(uint64_t va, size_t n, bool r, bool w) { return kvm::protect_memory(va, n, r, w); }
+bool unmap_resident_memory(uint64_t va, size_t n) { return kvm::unmap_memory(va, n); }
+bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
+resident_memory_stats get_resident_memory_stats() {
+    const auto s = kvm::get_memory_stats(); return {s.faults, s.mappings, s.table_bytes};
+}
+void flush_linear_memory() {}
+void invalidate_linear_memory(uint32_t) {}
+bool available() { return kvm::available(); }
+bool shutdown() { return kvm::shutdown(); }
+void mark_process_layout() {}
+bool restartable() { return !kvm::initialized(); }
+int enter(int (*fn)(void *), void *arg) { return kvm::enter(fn, arg); }
+void note_progress() {}
+} // namespace el1
+
+#else
+#include "el1_host.h"
+#include "el1_profile.h"
+#include <cstdlib>
+namespace el1 {
+bool start_profile(const std::string &, uint32_t, uint32_t) { return false; }
+void stop_profile() {}
+profile_status get_profile_status() { return {}; }
+void poll_profile() {}
+uint64_t timer_registers::get(unsigned) const { return 0; }
+void timer_registers::set(unsigned, uint64_t) const {}
+void set_timer_handler(timer_handler, void *) {}
+bool timer_registers::protect_checkpoint() const { return false; }
+bool timer_registers::enter_in_place() const { return false; }
+void set_in_place_service(in_place_service, void *) {}
+bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
+void unprotect_checkpoint() {}
+uint64_t guest_counter() { return 0; }
+uint64_t guest_counter_frequency() { return 0; }
+uint64_t host_thread_counter() { return 0; }
+void schedule_service_timer(uint64_t) {}
+void unschedule_service_timer() {}
+bool set_host_service(host_service, host_service_handler) { return false; }
+int call_host_service(host_service, void *) { return -1; }
+unsigned stage1_va_bits() { return 0; }
+bool set_tso_memory_model(bool) { return false; }
+extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
+bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
+bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
+bool add_resident_memory_backing(void *, size_t) { return false; }
+bool add_resident_memory_window(void *, size_t) { return false; }
+bool map_resident_memory(uint64_t, const void *, size_t, bool) { return false; }
+bool protect_resident_memory(uint64_t, size_t, bool, bool) { return false; }
+bool unmap_resident_memory(uint64_t, size_t) { return false; }
+bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
+resident_memory_stats get_resident_memory_stats() { return {}; }
+void flush_linear_memory() {}
+void invalidate_linear_memory(uint32_t) {}
+bool available() { return false; }
+bool shutdown() { return true; }
+void mark_process_layout() {}
+bool restartable() { return false; }
+int enter(int (*)(void *), void *) { return -1; }
+void note_progress() {}
+} // namespace el1
+#endif

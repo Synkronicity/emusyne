@@ -1,0 +1,630 @@
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(EMUSYNE_PC_MEMORY_TIMING)
+    add_executable(x86-memory-observer-tests src/system-tests/x86_memory_observer_tests.cpp)
+    target_link_libraries(x86-memory-observer-tests PRIVATE emusyne-pc-el1)
+    emusyne_enable_el1(x86-memory-observer-tests)
+    target_include_directories(x86-memory-observer-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET x86-memory-observer-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+add_executable(x86-region-tests src/system-tests/x86_region_tests.cpp)
+target_include_directories(x86-region-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+target_compile_definitions(x86-region-tests PRIVATE PC_LOCKSTEP_DIAG=1)
+set_property(TARGET x86-region-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME x86-region COMMAND x86-region-tests)
+    set_tests_properties(x86-region PROPERTIES LABELS "x86;offline;diagnostic" TIMEOUT 30)
+endif()
+
+# An x86 test builds only where the CPUs it runs are (emusyne_x86_built): the Pentium-class ones come
+# with PC (Pentium+), the 8086-486 with PC (Early).
+emusyne_x86_built(_tests_x86_every)
+emusyne_x86_built(_tests_x86_pentium v80586 v80686_p2 v80686_p3)
+emusyne_x86_built(_tests_x86_fastmem v80386 v80486 v80586)
+
+if(_tests_x86_pentium)
+    add_executable(x86-region-decode-tests src/system-tests/x86_region_decode_tests.cpp)
+    target_link_libraries(x86-region-decode-tests PRIVATE emusyne-lib)
+    target_include_directories(x86-region-decode-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET x86-region-decode-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+if(MINGW)
+    add_executable(roundevenf-smoke src/system-tests/roundevenf_smoke.c)
+    target_link_libraries(roundevenf-smoke PRIVATE emusyne-mir)
+    target_compile_options(roundevenf-smoke PRIVATE -fno-builtin-roundevenf)
+endif()
+
+if(TARGET emusyne-x64-entry)
+    add_executable(x64-pinned-mir-tests src/cpu-tests/x64_pinned_mir_tests.cpp)
+    target_link_libraries(x64-pinned-mir-tests PRIVATE emusyne-mir emusyne-x64-entry)
+    target_include_directories(x64-pinned-mir-tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    add_executable(x64-mir-bridge-tests src/cpu-tests/x64_mir_bridge_tests.cpp)
+    target_link_libraries(x64-mir-bridge-tests PRIVATE emusyne-mir emusyne-x64-entry)
+    target_include_directories(x64-mir-bridge-tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+endif()
+
+set(SOURCE_LIST
+        #"src/cpu-test-generators/sh4_test_generator.c"
+        #"src/cpu-test-generators/sh4_test_generator.h"
+        #"src/cpu-test-generators/myrandom.h"
+        #"src/cpu-test-generators/myrandom.c"
+        "src/cpu-tests/arm7tdmi_tests.cpp"
+        "src/cpu-tests/arm7tdmi_tests.h"
+        "src/cpu-tests/cpu-test-helpers.cpp"
+        "src/cpu-tests/cpu-test-helpers.h"
+        #"src/cpu-tests/json_tests.c"
+        #"src/cpu-tests/json_tests.h"
+        #"src/cpu-tests/huc6280_tests.c"
+        "src/cpu-tests/m6502_tests.cpp"
+        "src/cpu-tests/m6502_tests.h"
+        "src/cpu-tests/rfb.cpp"
+        "src/cpu-tests/rfb.h"
+        # sh4-tests.cpp references SH4::core::cycles; test_sh4() is gated off. Excluded until ported.
+        #"src/cpu-tests/sh4-tests.cpp"
+        #"src/cpu-tests/sh4-tests.h"
+        "src/cpu-tests/sm83-tests.cpp"
+        "src/cpu-tests/sm83-tests.h"
+        "src/cpu-tests/spc700_tests.cpp"
+        "src/cpu-tests/spc700_tests.h"
+        #"src/cpu-tests/wdc65816_tests.c"
+        #"src/cpu-tests/wdc65816_tests.h"
+        "src/cpu-tests/x86_tests.cpp"
+        "src/cpu-tests/x86_tests.h"
+        "src/cpu-tests/x86_486_tests.cpp"
+        "src/cpu-tests/x86_486_tests.h"
+        "src/cpu-tests/x86_fastmem_tests.cpp"
+        "src/cpu-tests/x86_fastmem_tests.h"
+        "src/cpu-tests/x86_native_tests.cpp"
+        "src/cpu-tests/x86_native_tests.h"
+        "src/cpu-tests/z80-tests.cpp"
+        "src/cpu-tests/z80-tests.h"
+        #"src/helper-tests/scheduler-tests.c"
+        #"src/helper-tests/scheduler-tests.h"
+        #"src/helper-tests/dasm-range-tests.c"
+        #"src/helper-tests/dasm-range-tests.h"
+        "src/emusyne-tests.cpp"
+        "src/emusyne-tests.h"
+        #"src/z80_drag_race.c"
+        #"src/z80_drag_race.h"
+        ".editorconfig"
+        src/cpu-tests/arm7tdmi_cached_tests.cpp
+        src/cpu-tests/arm7tdmi_cached_tests.h
+        src/cpu-tests/cdp1802_tests.cpp
+        src/cpu-tests/cdp1802_tests.h
+        src/cpu-tests/r3000_tests.cpp
+        src/cpu-tests/r3000_tests.h
+        src/cpu-tests/tlcs900h_tests.cpp
+        src/cpu-tests/tlcs900h_tests.h
+        src/cpu-tests/m680x0-tests.cpp
+        src/cpu-tests/m680x0-tests.h
+)
+
+# macOS runs the native-tier suite under EL1 (el1-x86-native-tests), not in this process.
+if(APPLE)
+    list(REMOVE_ITEM SOURCE_LIST "src/cpu-tests/x86_native_tests.cpp")
+endif()
+add_executable(emusyne-tests ${SOURCE_LIST})
+
+# The native-tier suite has its own runner, apart from the monolithic test binary.
+# macOS runs this suite under EL1 as el1-x86-native-tests (emusyne-headless).
+if(NOT APPLE AND _tests_x86_every)
+    add_executable(x86-native-tests
+            "src/cpu-tests/x86_native_tests.cpp"
+            "src/cpu-tests/x86_native_main.cpp")
+    target_link_libraries(x86-native-tests PRIVATE emusyne-lib)
+    if(TARGET emusyne-sysv-unwind)
+        target_link_libraries(x86-native-tests PRIVATE emusyne-sysv-unwind)
+    endif()
+    if(WIN32 AND MINGW)
+        target_sources(x86-native-tests PRIVATE src/cpu-tests/windows_mir_jret.S)
+        target_link_options(x86-native-tests PRIVATE "-Wl,-Map,$<TARGET_FILE:x86-native-tests>.map")
+    endif()
+    target_include_directories(x86-native-tests PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    # stencil.h (stencil-constant32) includes mir.h.
+    target_include_directories(x86-native-tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET x86-native-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+if(_tests_x86_fastmem)
+    add_executable(x86-fastmem-tests
+            "src/cpu-tests/x86_fastmem_tests.cpp"
+            "src/cpu-tests/x86_fastmem_main.cpp")
+    target_link_libraries(x86-fastmem-tests PRIVATE emusyne-lib)
+    target_include_directories(x86-fastmem-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET x86-fastmem-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+add_executable(x87-unit-tests "src/cpu-tests/x87_unit_tests.cpp")
+target_link_libraries(x87-unit-tests PRIVATE emusyne-lib)
+target_include_directories(x87-unit-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET x87-unit-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(audio-ring-smoke "src/audio-tests/audio_ring_smoke.cpp")
+target_include_directories(audio-ring-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET audio-ring-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(head-pose-smoke "src/audio-tests/head_pose_smoke.cpp")
+target_include_directories(head-pose-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-gui/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET head-pose-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+# The C64 runs on its interpreter alone, so its smoke test is an ordinary process test.
+emusyne_core_selected(_tests_c64 commodore64)
+if(_tests_c64)
+    add_executable(c64-vic2-smoke "src/system-tests/c64_vic2_smoke.cpp")
+    target_link_libraries(c64-vic2-smoke PRIVATE emusyne-lib)
+    target_include_directories(c64-vic2-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET c64-vic2-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+add_executable(ymf262-smoke "src/audio-tests/ymf262_smoke.cpp")
+target_link_libraries(ymf262-smoke PRIVATE emusyne-lib)
+target_include_directories(ymf262-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET ymf262-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(pc-fastmem-runs-test "src/system-tests/pc_fastmem_runs_test.cpp")
+target_include_directories(pc-fastmem-runs-test PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET pc-fastmem-runs-test PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(dynamic-switch-smoke "src/system-tests/dynamic_switch_smoke.cpp")
+target_include_directories(dynamic-switch-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET dynamic-switch-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(dynamic-grid-smoke "src/system-tests/dynamic_grid_smoke.cpp")
+target_include_directories(dynamic-grid-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET dynamic-grid-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(dynamic-pacer-smoke "src/system-tests/dynamic_pacer_smoke.cpp")
+target_include_directories(dynamic-pacer-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET dynamic-pacer-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(net-router-smoke "src/system-tests/net_router_smoke.cpp")
+target_link_libraries(net-router-smoke PRIVATE emusyne-net)
+set_property(TARGET net-router-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(pc-dynamic-clock-smoke "src/system-tests/pc_dynamic_clock_smoke.cpp")
+target_link_libraries(pc-dynamic-clock-smoke PRIVATE emusyne-lib)
+target_include_directories(pc-dynamic-clock-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET pc-dynamic-clock-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+if(TARGET emusyne-mir)
+    if(WIN32)
+        add_executable(mir-licm-shared-dag-smoke EXCLUDE_FROM_ALL
+            "${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir/mir-tests/licm-shared-dag.c")
+        target_link_libraries(mir-licm-shared-dag-smoke PRIVATE emusyne-mir)
+    endif()
+    add_executable(x86-cold-exit-sharing-smoke "src/system-tests/x86_cold_exit_sharing_smoke.cpp")
+    target_link_libraries(x86-cold-exit-sharing-smoke PRIVATE emusyne-mir)
+    target_include_directories(x86-cold-exit-sharing-smoke PRIVATE
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET x86-cold-exit-sharing-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-threaded-global-join-smoke
+        "${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir/mir-tests/threaded-global-join.c")
+    target_link_libraries(mir-threaded-global-join-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-threaded-global-join-smoke PRIVATE
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-threaded-global-join-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-label-scaling-smoke "src/system-tests/mir_label_scaling_smoke.c")
+    target_link_libraries(mir-label-scaling-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-label-scaling-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-label-scaling-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-branch-range-smoke "src/system-tests/mir_branch_range_smoke.c")
+    target_link_libraries(mir-branch-range-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-branch-range-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-branch-range-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-pstate-loop-smoke "src/system-tests/mir_pstate_loop_smoke.c")
+    target_link_libraries(mir-pstate-loop-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-pstate-loop-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-pstate-loop-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-bitfield-insert-smoke "src/system-tests/mir_bitfield_insert_smoke.c")
+    target_link_libraries(mir-bitfield-insert-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-bitfield-insert-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-bitfield-insert-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-x87-compare-smoke "src/system-tests/mir_x87_compare_smoke.c")
+    target_link_libraries(mir-x87-compare-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-x87-compare-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-x87-compare-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-alloc-order-smoke "src/system-tests/mir_alloc_order_smoke.c")
+    target_include_directories(mir-alloc-order-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-alloc-order-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-burst-scratch-smoke "src/system-tests/mir_burst_scratch_smoke.c")
+    add_executable(mir-logical-immediate-smoke "src/system-tests/mir_logical_immediate_smoke.c")
+    target_link_libraries(mir-logical-immediate-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-logical-immediate-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-logical-immediate-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    target_link_libraries(mir-burst-scratch-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-burst-scratch-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-burst-scratch-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(mir-thunk-prefix-smoke "src/system-tests/mir_thunk_prefix_smoke.c")
+    target_link_libraries(mir-thunk-prefix-smoke PRIVATE emusyne-mir)
+    target_include_directories(mir-thunk-prefix-smoke PRIVATE
+            ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET mir-thunk-prefix-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+add_executable(pc-storage-smoke "src/system-tests/pc_storage_smoke.cpp")
+target_link_libraries(pc-storage-smoke PRIVATE emusyne-lib)
+target_include_directories(pc-storage-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET pc-storage-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(hardware-catalog-smoke "src/system-tests/hardware_catalog_smoke.cpp")
+target_link_libraries(hardware-catalog-smoke PRIVATE emusyne-lib)
+target_include_directories(hardware-catalog-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET hardware-catalog-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(hardware-session-smoke "src/system-tests/hardware_session_smoke.cpp")
+target_link_libraries(hardware-session-smoke PRIVATE emusyne-lib)
+target_include_directories(hardware-session-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET hardware-session-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(catalog-overscan-smoke "src/system-tests/catalog_overscan_smoke.cpp")
+target_link_libraries(catalog-overscan-smoke PRIVATE emusyne-lib)
+target_include_directories(catalog-overscan-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET catalog-overscan-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(input-record-smoke "src/system-tests/input_record_smoke.cpp")
+target_link_libraries(input-record-smoke PRIVATE emusyne-lib)
+
+target_include_directories(input-record-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET input-record-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+add_executable(scheduler-identity-smoke
+        "src/system-tests/scheduler_identity_smoke.cpp")
+target_link_libraries(scheduler-identity-smoke PRIVATE emusyne-lib)
+target_include_directories(scheduler-identity-smoke PRIVATE
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET scheduler-identity-smoke
+        PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+# CMake 3.24 adds CMAKE_COMPILE_WARNING_AS_ERROR; it is ignored on lower versions.
+set_property(TARGET emusyne-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
+include_directories(${CMAKE_SOURCE_DIR}/emusyne-lib/src ${CMAKE_SOURCE_DIR}/emusyne-tests/lib)
+
+# Compiler-specific options
+if (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror")
+elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang") # Linux Clang
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror -Wno-format")
+    target_link_libraries(emusyne-tests PRIVATE m) # link against maths library (-lm) for sh4_interpreter_opcodes.c sqrt/sqrtf
+elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU") # GCC
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror -Wno-format -Wno-unused-result")
+    target_link_libraries(emusyne-tests PRIVATE m) # link against maths library (-lm) for sh4_interpreter_opcodes.c sqrt/sqrtf
+elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(
+        emusyne-tests
+        PRIVATE
+
+        # TODO: Remove these and fix all warnings
+        /wd4244 # warning C4244: '=': conversion from 'u64' to 'u8', possible loss of data
+        /wd4018 # warning C4018: '<': signed/unsigned mismatch
+        /wd4101 # warning C4101: 'pc2': unreferenced local variable
+    )
+
+    # Allow use of portable fopen (fopen_s is Windows only)
+	target_compile_definitions(emusyne-tests PUBLIC _CRT_SECURE_NO_WARNINGS)
+else()
+	message(FATAL_ERROR, "Unknown compiler")
+endif()
+
+link_directories(${CMAKE_SOURCE_DIR}/emusyne-tests/lib)
+
+target_link_libraries(emusyne-tests PRIVATE emusyne-lib)# jansson)
+
+install(TARGETS emusyne-tests RUNTIME DESTINATION bin)
+
+# Define grouping for source files in IDE project generation. This is just for Visual Studio IDE convenience.
+# Without this, all .cpp files are in the "Source Files" filter, and all .h files are in the "Header files" filter.
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST}) # Requires CMake 3.8
+
+# Unit tests that run no guest code through the JIT: ordinary processes on every host.
+set(_process_unit_tests hardware-catalog-smoke hardware-session-smoke input-record-smoke catalog-overscan-smoke
+    audio-ring-smoke head-pose-smoke ymf262-smoke pc-dynamic-clock-smoke dynamic-switch-smoke dynamic-grid-smoke dynamic-pacer-smoke pc-fastmem-runs-test x86-cold-exit-sharing-smoke net-router-smoke c64-vic2-smoke
+    x86-region-decode-tests x86-fastmem-tests x87-unit-tests)
+if(BUILD_TESTING)
+    foreach(target IN LISTS _process_unit_tests)
+        if(TARGET ${target})
+            add_test(NAME ${target} COMMAND ${target})
+        endif()
+    endforeach()
+endif()
+
+# CPU execution tests exercise the old process backend. Pure graph/model tests
+# execute no guest instructions and do not need a backend override.
+get_property(_legacy_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(target IN LISTS _legacy_test_targets)
+    get_target_property(kind ${target} TYPE)
+    if(kind STREQUAL "EXECUTABLE" AND
+       NOT target STREQUAL "x86-memory-observer-tests" AND
+       NOT target STREQUAL "x86-region-tests" AND
+       NOT target STREQUAL "pc-storage-smoke" AND
+       NOT target STREQUAL "scheduler-identity-smoke" AND
+       NOT target IN_LIST _process_unit_tests)
+        target_sources(${target} PRIVATE src/legacy_test_guard.cpp)
+    endif()
+endforeach()
+
+# Instruction decoding for the debugger views; executes no guest code.
+add_executable(x86-disassembler-tests src/system-tests/x86_disassembler_tests.cpp
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/cpu/x86/x86_disassembler.cpp
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/jsm_string.cpp)
+target_include_directories(x86-disassembler-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET x86-disassembler-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME x86-disassembler COMMAND x86-disassembler-tests)
+    set_tests_properties(x86-disassembler PROPERTIES LABELS "x86;offline" TIMEOUT 30)
+endif()
+
+# Deterministic disk mechanics/transfer model, independent of the guest CPU.
+add_executable(ata-timing-tests src/system-tests/ata_timing_tests.cpp)
+target_include_directories(ata-timing-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET ata-timing-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME ata-timing COMMAND ata-timing-tests)
+    add_test(NAME pc-storage COMMAND pc-storage-smoke)
+    set_tests_properties(ata-timing pc-storage PROPERTIES LABELS "storage;offline" TIMEOUT 30)
+endif()
+
+# Chipset/configuration tests exercise no guest instructions or legacy backend.
+add_executable(piix4-smbus-tests src/system-tests/piix4_smbus_tests.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/misc/piix4/smbus.cpp)
+target_include_directories(piix4-smbus-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET piix4-smbus-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+add_executable(kbc8042-bx6-tests src/system-tests/kbc8042_bx6_tests.cpp)
+target_include_directories(kbc8042-bx6-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET kbc8042-bx6-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+add_executable(mc146818-extended-tests src/system-tests/mc146818_extended_tests.cpp)
+target_include_directories(mc146818-extended-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET mc146818-extended-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+add_executable(sst29ee010-tests src/system-tests/sst29ee010_tests.cpp)
+target_include_directories(sst29ee010-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET sst29ee010-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+# Both PC modes' machines (every x86 CPU).
+if(_tests_x86_every)
+    add_executable(pc-board-configuration-tests src/system-tests/pc_board_configuration_tests.cpp)
+    target_link_libraries(pc-board-configuration-tests PRIVATE emusyne-lib)
+    target_include_directories(pc-board-configuration-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET pc-board-configuration-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+add_executable(pc-geforce3-tests src/system-tests/pc_geforce3_tests.cpp)
+target_link_libraries(pc-geforce3-tests PRIVATE emusyne-lib)
+target_include_directories(pc-geforce3-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET pc-geforce3-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+# A card (a PC::geforce3, ~370 KB) twice in main and once in vga_side: past Windows' 1 MB default stack.
+if(MINGW)
+    target_link_options(pc-geforce3-tests PRIVATE -Wl,--stack,8388608)
+endif()
+add_executable(nvxx-core-tests src/system-tests/nvxx_core_tests.cpp)
+target_link_libraries(nvxx-core-tests PRIVATE emusyne-lib)
+target_include_directories(nvxx-core-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET nvxx-core-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+# Its checks keep a board (an NVxx::core, ~370 KB) each on the stack, inlined into main: past
+# Windows' 1 MB default stack.
+if(MINGW)
+    target_link_options(nvxx-core-tests PRIVATE -Wl,--stack,8388608)
+endif()
+add_executable(usb-tests src/system-tests/usb_tests.cpp)
+target_link_libraries(usb-tests PRIVATE emusyne-lib)
+target_include_directories(usb-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET usb-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME piix4-smbus COMMAND piix4-smbus-tests)
+    add_test(NAME kbc8042-bx6 COMMAND kbc8042-bx6-tests)
+    add_test(NAME mc146818-extended COMMAND mc146818-extended-tests)
+    add_test(NAME sst29ee010 COMMAND sst29ee010-tests)
+    add_test(NAME pc-geforce3 COMMAND pc-geforce3-tests)
+    add_test(NAME nvxx-core COMMAND nvxx-core-tests)
+    set_tests_properties(piix4-smbus kbc8042-bx6 mc146818-extended sst29ee010 pc-geforce3 nvxx-core PROPERTIES LABELS "chipset;offline" TIMEOUT 30)
+    if(TARGET pc-board-configuration-tests)
+        add_test(NAME pc-board-configuration COMMAND pc-board-configuration-tests)
+        set_tests_properties(pc-board-configuration PROPERTIES LABELS "chipset;offline" TIMEOUT 30)
+    endif()
+    add_test(NAME usb COMMAND usb-tests)
+    set_tests_properties(usb PROPERTIES LABELS "xbox;offline" TIMEOUT 30)
+endif()
+
+add_executable(resident-disk-tests src/system-tests/resident_disk_tests.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/resident_disk.cpp)
+target_include_directories(resident-disk-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET resident-disk-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME resident-disk COMMAND resident-disk-tests)
+    set_tests_properties(resident-disk PROPERTIES LABELS "storage;offline" TIMEOUT 30)
+endif()
+
+# The qcow2 library (helpers/qcow2) with the front end's side of it: host files and miniz's inflater.
+# The oracle suites run qemu-img and qemu-io from PATH and are skipped without them. The long suites
+# run only when asked for: ctest -C long -L qcow2-long.
+set(_qcow2_dir ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/qcow2)
+add_executable(qcow2-tests
+    src/system-tests/qcow2/qcow2_tests.cpp
+    src/system-tests/qcow2/fault_file.cpp
+    src/system-tests/qcow2/fault_file_tests.cpp
+    src/system-tests/qcow2/hostile_tests.cpp
+    src/system-tests/qcow2/oracle_tests.cpp
+    src/system-tests/qcow2/support.cpp
+    src/system-tests/qcow2/synth_image.cpp
+    src/system-tests/qcow2/unit_tests.cpp
+    src/system-tests/qcow2/write_tests.cpp
+    src/system-tests/qcow2/write_oracle_tests.cpp
+    src/system-tests/qcow2/bench.cpp
+    src/system-tests/qcow2/frontend_tests.cpp
+    ${_qcow2_dir}/qcow2_cache.cpp
+    ${_qcow2_dir}/qcow2_check.cpp
+    ${_qcow2_dir}/qcow2_create.cpp
+    ${_qcow2_dir}/qcow2_format.cpp
+    ${_qcow2_dir}/qcow2_image.cpp
+    ${_qcow2_dir}/qcow2_snapshot.cpp
+    ${_qcow2_dir}/qcow2_write.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/buf.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/file_exists.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/machine_container.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/simplebuf.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/raw_disc_source.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/host_memory.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz/miniz_tinfl.c)
+target_include_directories(qcow2-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src ${CMAKE_SOURCE_DIR}/emusyne-gui/vendor/miniz)
+set_property(TARGET qcow2-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME qcow2-fault-io COMMAND qcow2-tests fault-io)
+    add_test(NAME qcow2-unit COMMAND qcow2-tests unit)
+    add_test(NAME qcow2-oracle COMMAND qcow2-tests oracle ${CMAKE_CURRENT_BINARY_DIR}/qcow2-oracle)
+    add_test(NAME qcow2-hostile COMMAND qcow2-tests hostile ${CMAKE_CURRENT_BINARY_DIR}/qcow2-hostile)
+    add_test(NAME qcow2-write COMMAND qcow2-tests write)
+    add_test(NAME qcow2-write-oracle COMMAND qcow2-tests write-oracle ${CMAKE_CURRENT_BINARY_DIR}/qcow2-write-oracle)
+    add_test(NAME qcow2-frontend COMMAND qcow2-tests frontend ${CMAKE_CURRENT_BINARY_DIR}/qcow2-frontend)
+    set_tests_properties(qcow2-fault-io qcow2-unit qcow2-oracle qcow2-hostile qcow2-write qcow2-write-oracle
+        qcow2-frontend PROPERTIES
+        LABELS "storage;offline;qcow2" TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # An address-sanitizer build stops at any allocation over 64 MB.
+    set_tests_properties(qcow2-hostile PROPERTIES ENVIRONMENT "ASAN_OPTIONS=max_allocation_size_mb=64")
+    add_test(NAME qcow2-oracle-long COMMAND qcow2-tests oracle-long ${CMAKE_CURRENT_BINARY_DIR}/qcow2-oracle-long
+        CONFIGURATIONS long)
+    add_test(NAME qcow2-hostile-long COMMAND qcow2-tests hostile-long ${CMAKE_CURRENT_BINARY_DIR}/qcow2-hostile-long
+        CONFIGURATIONS long)
+    add_test(NAME qcow2-write-long COMMAND qcow2-tests write-long CONFIGURATIONS long)
+    add_test(NAME qcow2-write-oracle-long COMMAND qcow2-tests write-oracle-long
+        ${CMAKE_CURRENT_BINARY_DIR}/qcow2-write-oracle-long CONFIGURATIONS long)
+    set_tests_properties(qcow2-oracle-long qcow2-hostile-long qcow2-write-long qcow2-write-oracle-long PROPERTIES
+        LABELS "qcow2-long" TIMEOUT 3600 SKIP_RETURN_CODE 77)
+    set_tests_properties(qcow2-hostile-long PROPERTIES ENVIRONMENT "ASAN_OPTIONS=max_allocation_size_mb=64")
+endif()
+
+# The FATX library (helpers/fatx) and the Xbox save code on it (xbox_saves, its signatures, the frontend's
+# xbox_save_files), on volumes in memory and, read only, on a qcow2 disk the Xbox kernel wrote:
+# EMUSYNE_FATX_FIXTURE names one (skipped when unset or missing). The long suites run only when
+# asked for: ctest -C long -L fatx-long.
+set(EMUSYNE_FATX_FIXTURE "" CACHE FILEPATH "A qcow2 Xbox disk whose E: holds kernel-written saves (fatx-fixture)")
+set(_fatx_dir ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/fatx)
+add_executable(fatx-tests
+    src/system-tests/fatx/fatx_tests.cpp
+    src/system-tests/fatx/fixture_tests.cpp
+    src/system-tests/fatx/hostile_tests.cpp
+    src/system-tests/fatx/model_tests.cpp
+    src/system-tests/fatx/saves_tests.cpp
+    src/system-tests/fatx/signing_tests.cpp
+    src/system-tests/fatx/unit_tests.cpp
+    ${_fatx_dir}/fatx_check.cpp
+    ${_fatx_dir}/fatx_format.cpp
+    ${_fatx_dir}/fatx_io.cpp
+    ${_fatx_dir}/fatx_volume.cpp
+    ${_fatx_dir}/xbox_saves.cpp
+    ${_fatx_dir}/xbox_save_signing.cpp
+    ${_fatx_dir}/xpr_icon.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/sha1.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/gpu/nvxx/texture_format.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/xbox_save_files.cpp
+    ${_qcow2_dir}/qcow2_cache.cpp
+    ${_qcow2_dir}/qcow2_check.cpp
+    ${_qcow2_dir}/qcow2_create.cpp
+    ${_qcow2_dir}/qcow2_format.cpp
+    ${_qcow2_dir}/qcow2_image.cpp
+    ${_qcow2_dir}/qcow2_snapshot.cpp
+    ${_qcow2_dir}/qcow2_write.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src/qcow2_host.cpp)
+target_include_directories(fatx-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
+    ${CMAKE_SOURCE_DIR}/emusyne-frontend/src ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/nanosha256
+    ${EMUSYNE_GENERATED_DIR})
+target_link_libraries(fatx-tests PRIVATE miniz)
+set_property(TARGET fatx-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+if(BUILD_TESTING)
+    add_test(NAME fatx-unit COMMAND fatx-tests unit)
+    add_test(NAME fatx-model COMMAND fatx-tests model)
+    add_test(NAME fatx-hostile COMMAND fatx-tests hostile)
+    add_test(NAME fatx-fixture COMMAND fatx-tests fixture "${EMUSYNE_FATX_FIXTURE}")
+    add_test(NAME fatx-saves COMMAND fatx-tests saves ${CMAKE_CURRENT_BINARY_DIR}/fatx-saves "${EMUSYNE_FATX_FIXTURE}")
+    add_test(NAME fatx-signing COMMAND fatx-tests signing ${CMAKE_CURRENT_BINARY_DIR}/fatx-signing
+        "${EMUSYNE_FATX_FIXTURE}")
+    set_tests_properties(fatx-unit fatx-model fatx-hostile fatx-fixture fatx-saves fatx-signing PROPERTIES
+        LABELS "storage;offline;fatx" TIMEOUT 120 SKIP_RETURN_CODE 77)
+    set_tests_properties(fatx-hostile PROPERTIES ENVIRONMENT "ASAN_OPTIONS=max_allocation_size_mb=64")
+    add_test(NAME fatx-model-long COMMAND fatx-tests model-long CONFIGURATIONS long)
+    add_test(NAME fatx-hostile-long COMMAND fatx-tests hostile-long CONFIGURATIONS long)
+    set_tests_properties(fatx-model-long fatx-hostile-long PROPERTIES LABELS "fatx-long" TIMEOUT 3600)
+    set_tests_properties(fatx-hostile-long PROPERTIES ENVIRONMENT "ASAN_OPTIONS=max_allocation_size_mb=64")
+endif()
+
+if("xbox" IN_LIST EMUSYNE_SELECTED_CORES)
+    add_executable(fatx-manager-tests src/system-tests/fatx/manager_tests.cpp)
+    target_include_directories(fatx-manager-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
+    target_link_libraries(fatx-manager-tests PRIVATE emusyne-frontend)
+    set_property(TARGET fatx-manager-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME fatx-manager COMMAND fatx-manager-tests ${CMAKE_CURRENT_BINARY_DIR}/fatx-manager)
+        set_tests_properties(fatx-manager PROPERTIES LABELS "storage;offline;fatx" TIMEOUT 120)
+    endif()
+endif()
+
+# Host GPU rendering only: this test does not execute a guest CPU/backend.
+if(TARGET emusyne-vulkan)
+    add_executable(emu-thread-boundary-tests src/system-tests/emu_thread_boundary_tests.cpp)
+    target_include_directories(emu-thread-boundary-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-gui/src)
+    target_link_libraries(emu-thread-boundary-tests PRIVATE emusyne-vulkan)
+    if(BUILD_TESTING)
+        add_test(NAME emu-thread-boundary COMMAND emu-thread-boundary-tests)
+        set_tests_properties(emu-thread-boundary PROPERTIES TIMEOUT 10)
+    endif()
+    add_executable(dc-render-contract-tests src/system-tests/dc_render_contract_tests.cpp)
+    target_link_libraries(dc-render-contract-tests PRIVATE emusyne-vulkan)
+    emusyne_enable_el1(dc-render-contract-tests)
+    target_include_directories(dc-render-contract-tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
+    set_property(TARGET dc-render-contract-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME dc-render-contract COMMAND dc-render-contract-tests)
+        set_tests_properties(dc-render-contract PROPERTIES LABELS "render;vulkan" TIMEOUT 60)
+    endif()
+    add_executable(pc-glide-display-smoke src/system-tests/pc_glide_display_smoke.cpp)
+    target_link_libraries(pc-glide-display-smoke PRIVATE emusyne-vulkan)
+    set_property(TARGET pc-glide-display-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
+if(BUILD_TESTING AND TARGET pc-glide-display-smoke)
+    add_test(NAME pc-glide-display COMMAND pc-glide-display-smoke)
+    set_tests_properties(pc-glide-display PROPERTIES LABELS "render;vulkan" TIMEOUT 30)
+endif()
+
+# Standalone component contracts: no machine boot or guest BIOS is required.
+emusyne_core_selected(_tests_genesis genesis)
+if(_tests_genesis)
+    add_executable(mars-components-tests src/system-tests/mars_components_tests.cpp)
+    target_link_libraries(mars-components-tests PRIVATE emusyne-lib)
+    target_include_directories(mars-components-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    if(MSVC)
+        target_compile_options(mars-components-tests PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(mars-components-tests PRIVATE -UNDEBUG)
+    endif()
+endif()
+
+add_executable(tg16-device-tests src/system-tests/tg16_device_tests.cpp)
+target_link_libraries(tg16-device-tests PRIVATE emusyne-lib)
+target_include_directories(tg16-device-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+if(BUILD_TESTING)
+    add_test(NAME tg16-devices COMMAND tg16-device-tests)
+    set_tests_properties(tg16-devices PROPERTIES LABELS "tg16;offline" TIMEOUT 60)
+endif()
+
+add_executable(scheduler-cancellation-tests src/system-tests/scheduler_cancellation_tests.cpp)
+target_link_libraries(scheduler-cancellation-tests PRIVATE emusyne-lib)
+target_include_directories(scheduler-cancellation-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+if(BUILD_TESTING)
+    add_test(NAME scheduler-identity COMMAND scheduler-identity-smoke)
+    set_tests_properties(scheduler-identity PROPERTIES LABELS "scheduler;offline" TIMEOUT 10)
+    add_test(NAME scheduler-cancellation COMMAND scheduler-cancellation-tests)
+    set_tests_properties(scheduler-cancellation PROPERTIES LABELS "scheduler;offline" TIMEOUT 60)
+endif()

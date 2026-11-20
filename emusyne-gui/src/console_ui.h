@@ -1,0 +1,335 @@
+#pragma once
+// The controller frontend (--console): a fullscreen home screen of systems, each system's games and
+// settings, and a menu over a running game, drawn in the window the desktop interface uses. A launch
+// for one system (--system xbox) makes the session that system's emulator: the title, games and
+// settings name only its family (the 32X is the Genesis's), and what belongs to the emulator rather
+// than to the system is under Other settings.
+
+#include <cstdio>
+#include <initializer_list>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "helpers/enums.h"
+#include "helpers/int.h"
+#include "bios_service.h"
+
+struct imgui_emusyne_app;
+struct core_family_description;
+struct core_mode_description;
+struct jsm_core_option;
+struct ImDrawList;
+
+struct console_ui {
+    bool active{};        // this interface alone; false: the full GUI over it
+    bool available{true}; // under the full GUI too: false on Android, and for a benchmark, a replay or a recording
+    bool windowed{};      // --windowed: the console interface in a window (to develop it)
+    bool quit_with_game{}; // launched with a game: leaving the game ends the app
+    bool interface_given{}; // --console, --desktop or --system chose the interface for this launch
+
+    // The full GUI: the desktop version's menu bar and windows over this interface, which stays under them (its
+    // home with no game, its menu over a running game). Full GUI on the quick menu and in Other settings, and
+    // the desktop's View menu, turn it on and off, and it is kept ([console] interface=desktop while on): off
+    // unless chosen. Without it the window is fullscreen unless Other settings' Window (or --windowed) puts
+    // it in a window; with it, the desktop's own choice.
+    static bool opens_full_gui(imgui_emusyne_app &app);
+    static bool opens_windowed(imgui_emusyne_app &app);
+    void set_full_gui(imgui_emusyne_app &app, bool on);
+
+    // --system: a family's id, or a mode's (its family, that mode chosen as the model). False, with a
+    // message on stderr, for a name that is neither.
+    bool set_scope(std::string_view name);
+    [[nodiscard]] bool scoped() const { return scope != nullptr; }
+    // The window's title: the system's, a scoped session's; `fallback` otherwise.
+    [[nodiscard]] std::string window_title(imgui_emusyne_app &app, std::string fallback) const;
+    // The screens over an empty window (under the full GUI's windows while it is on): home, a system's games
+    // and settings, Other settings.
+    void render(imgui_emusyne_app &app);
+    // Over a running game, alone or under the full GUI: the menu while it is open (the machine paused), else a
+    // watch for its button.
+    void render_in_game(imgui_emusyne_app &app);
+    // A paused game, full screen or in this interface: PAUSED, and how to play or leave.
+    void render_paused_notice(imgui_emusyne_app &app);
+    // A launch's missing BIOS (application.cpp's check), over the console: the desktop's modal takes a mouse.
+    void render_bios_warning(imgui_emusyne_app &app);
+    const std::vector<BIOSCheckResult> &bios_files(imgui_emusyne_app &app, jsm::systems system) const;
+    void bios_files_changed() { bios_results_system = -1; }
+    void choose_bios_folder(imgui_emusyne_app &app, jsm::systems system);
+    void find_bios();
+    void poll_bios_scan(imgui_emusyne_app &app);
+    [[nodiscard]] bool take_bios_change() {
+        const bool changed = bios_recheck;
+        bios_recheck = false;
+        return changed;
+    }
+    [[nodiscard]] bool bios_searching() const { return bios_scan.active(); }
+    [[nodiscard]] float bios_search_progress() const { return bios_scan.progress(); }
+    [[nodiscard]] std::string recent_toast() const;
+    void render_xbox_disk_choice(imgui_emusyne_app &app);
+    // A load error (application.cpp's load_error_*), over the console: the desktop's modal takes a mouse.
+    // One that refuse_off_on_host raised can turn its system on here.
+    void render_load_error(imgui_emusyne_app &app);
+    void leave_menu() { menu_open = false; resume_pending = false; }
+    // The menu hotkey (Esc) over a running game: its menu opens at the next render_in_game.
+    void open_menu() { menu_asked = true; }
+    void toggle_fullscreen(imgui_emusyne_app &app);
+    // The menu over a running game is open.
+    [[nodiscard]] bool in_menu() const { return menu_open; }
+    // The strip across the top of a running game that a click opens the menu from (the mouse went to the top
+    // edge): its height while it shows, else 0.
+    [[nodiscard]] float menu_strip_height() const;
+    // The performance overlay across the top of a running game, as the menu's Performance overlay has it
+    // ([settings] perf_overlay): 0 totally disabled (its hotkey and L5 do nothing), 1 hidden until they show it,
+    // 2 the guest's frame rate, 3 with the CPU's speed and lateness, 4 everything.
+    [[nodiscard]] int perf_overlay(imgui_emusyne_app &app) const;
+    // What the overlay shows: 0 nothing, 1 the frame rate, 2 with the CPU's speed and lateness, 3 everything.
+    [[nodiscard]] int stats_level(imgui_emusyne_app &app) const { return std::max(0, perf_overlay(app) - 1); }
+    // The overlay's hotkey (F10) or L5: its next view, from hidden to everything and round; nothing while it is
+    // totally disabled.
+    void step_perf_overlay(imgui_emusyne_app &app);
+    // A UI script's controller button (ui_script.h: a b x y l1 r1 lt rt view menu r3 up down left right), read
+    // as a controller's at the next frame. False for a name that is none of them.
+    bool script_pad(std::string_view button);
+
+    struct game_entry {
+        std::string label;
+        std::string path;
+        std::string detail;      // the model it runs on, and where it is
+        jsm::systems system{};
+        bool machine{};          // a saved machine (.emachine) or an Xbox hard disk (.qcow2), not media
+        std::string key;         // the path as the used and favorite lists hold it (AppSettings::usage_path)
+    };
+
+    // One row of a settings list: a heading or a note (no option), an option, or an action.
+    struct settings_row {
+        enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
+                      pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
+                      bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, hotkeys, hotkey, xbox_saves,
+                      quit } kind{heading};
+        std::string label;
+        std::string key;         // the option's key; hotkey: its action ([hotkeys])
+        int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
+                                 // bios_file: the file's place in the model's BIOS check
+    };
+    // The settings lists: a system's, Other settings, Controllers, Hotkeys.
+    enum class settings_page { system, other, controllers, hotkeys };
+    // The orders the home's systems and a games list are in: the most recently used first, then those never
+    // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
+    enum class sort_mode { last_used, alphabetical, favorites };
+
+private:
+    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves };
+    struct nav_input {
+        bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
+        bool letter_prev{}, letter_next{}; // the triggers: the games list's previous or next letter
+        bool search{};                     // View: the games list's search
+        bool favorite{};                   // Menu: the focused system or game a favorite, or not
+        bool sort{};                       // R3: the next order of the systems or the games
+        bool step_back{};                  // a right click: a setting's previous value
+    };
+    // A home tile: a system, or with more than five systems offered, a maker and its systems.
+    struct home_item {
+        std::string id;          // the system's family id, or the maker
+        std::string label;
+        std::vector<const core_family_description *> systems; // in the systems' order
+        bool by_maker{};
+        bool favorite{};         // the system is a favorite, or one of the maker's is
+    };
+    // A games list's order: its games' places in the list, and where each files on the letter strip.
+    struct games_order {
+        std::string family_id;
+        sort_mode mode{};
+        u32 usage_stamp{};
+        u32 scan{};
+        bool valid{};
+        std::vector<int> order;       // the list's games in the order shown
+        std::vector<int> strip_key;   // by the game's place in the list: strip_letter, or a section's
+        std::vector<char> favorite;   // by the game's place in the list
+    };
+
+    const core_family_description *scope{};   // the launched family; null: the home offers every one
+    const core_family_description *family{};  // the one shown
+    std::string scope_mode;                   // --system named a mode
+    screen current{screen::home};
+    int home_focus{};
+    std::string home_focus_id;                // the focused tile's item (home_item::id), followed when the order changes
+    bool home_mouse_focus{};                  // the mouse focused the tile: the row stays put under it
+    bool maker_open{};                        // the focused maker's systems are listed under its tile
+    int maker_focus{};                        // the focused one of them
+    std::string maker_focus_id;               // its family id, followed when the order changes
+    int systems_sort{-1}, games_sort{-1};     // [console] sort.systems and sort.games, once read (sort_mode)
+    int games_focus{};
+    int settings_focus{};
+    float home_scroll{}, list_scroll{};
+    bool settings_live{};                     // the settings of the running game, over it
+    bool home_focused{};                      // under the full GUI: the screens had the keyboard's focus
+    bool mouse_here{true};                    // the mouse is the screens' (not a full GUI window's over them)
+    bool menu_open{};
+    bool menu_asked{};                        // open_menu
+    double strip_until{};                     // menu_strip shows until then
+    int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys
+    int controllers_back{};                   // the page Controllers goes back to
+    bool scope_checked{};                     // a build of one system is scoped to it (render)
+    int menu_focus{};
+    bool resume_on_close{};
+    bool resume_pending{};                    // play again once no button is held
+    double hold_since{-1.0};
+    // EMUSYNE_MARKS=<path>: R5 or F9 begins and ends a marked stretch of play, written there with the
+    // frame and the time, for whoever reads this run's frame log and profile.
+    FILE *marks{};
+    bool marks_tried{}, mark_held{}, mark_open{};
+    bool stats_button_was{};
+    u32 mark_number{};
+    double mark_note_until{};
+    void update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, double now);
+    // In this interface alone, over a running game: the mouse moved to the window's top edge (the guest not
+    // holding it captured) shows a strip across the top for a few seconds, longer while the mouse moves over
+    // it; true when a click on it asks for the menu. The way to the menu for a mouse alone.
+    bool menu_strip(imgui_emusyne_app &app, ImDrawList *dl, float s, double now);
+    double hint_until{};
+    const void *hinted_machine{}; // the machine the menu hint last showed for
+    std::string toast;
+    double toast_until{};
+    double repeat_at[4]{};                    // up, down, left, right: when a held direction repeats
+    bool held[4]{};
+    std::vector<std::string> scanned_family_ids;
+    std::vector<std::vector<game_entry>> scanned_games;
+    u32 scan_count{};                         // each scan of a games folder
+    games_order shown_order;
+    // A system's BIOS files as found in its folder, checked again only when the system or the folder changes
+    // (a check hashes them).
+    mutable std::vector<BIOSCheckResult> bios_results;
+    mutable int bios_results_system{-1};
+    mutable bios_sources bios_results_sources;
+    BiosScan bios_scan;                       // Find BIOS files...
+    bool bios_panel_shown{};                  // the missing-BIOS panel was up last frame
+    bool load_error_shown{};                  // the load-error panel was up last frame
+    bool bios_recheck{};                      // a folder was chosen or a search applied: may the launch go on?
+    int disk_focus{};
+    bool disk_panel_shown{};
+    bool quit_asked{};                        // B on the first screen: "Quit?" is up
+    // A computer's game chosen in this interface alone: the panel that says it needs the full GUI is up.
+    const core_family_description *computer_asked{};
+    bool full_gui_asked{};                    // the full GUI's notice is up
+    std::string full_gui_toast;               // what its OK says after
+    // The keyboard and mouse were used last, not a controller: the hints name keys.
+    bool keys_last{};
+    bool keys_ours{};                         // the keyboard is the screens' (no full GUI window has it)
+    // The Hotkeys page's wait for an input, which becomes the hotkey of the action named (none: no wait). The
+    // buttons and keys are the wait's: nothing else reads them.
+    std::string binding_key, binding_label;
+    double binding_until{};                   // the wait ends with nothing chosen
+    nav_input clicked{};                      // a hint the mouse chose, answered as its button next frame
+    nav_input scripted{};                     // a UI script's controller button, for the next frame
+    bool scripted_any{};
+    float mouse_was_x{}, mouse_was_y{};
+    bool mouse_known{};                       // the mouse was in the window last frame (where it was is known)
+    bool mouse_moved{};                       // this frame: the mouse focuses what it is over
+    // The wheel (a trackpad's scroll) and a list's scroll bar move the list's view, which stays where they put
+    // it, the mouse focusing what is under it, until the keys or a controller move the focus: the view follows
+    // the focus again.
+    float wheel{}, wheel_h{};                 // this frame's turn over the screens, in notches: up, and left
+    bool wheel_view{};                        // the wheel or the bar has the list's view
+    int wheel_list{-1};                       // the list they have (scroll_view's id)
+    float wheel_target{};                     // where they put it
+    bool bar_drag{};                          // the mouse holds the scroll bar's thumb
+    float bar_grab{};                         // where on the thumb
+    unsigned char trigger_was[8]{};           // each controller's triggers pulled last frame (bit 0 left, 1 right)
+    // The games list's search (its words, each in a game's name) and its letter strip, which the focus can
+    // be in (left of the list), at a letter's place among the strip's.
+    std::string search;
+    bool search_typing{};                     // the keys type into the search
+    bool search_skip_text{};                  // the text that started it (a '/') is not the search's
+    bool in_strip{};
+    int strip_focus{};
+    int focus_game{-1};                       // the focused row's game (its place in the games), kept by a search
+    int list_top_row{-1};                     // the row the list is scrolling to the top of, -1 none
+
+    // `keyboard` false: the controllers' buttons only (the keys are a full GUI window's). `letters_type`: the
+    // letters type a search, not Q E R F's shortcuts.
+    nav_input read_nav(bool keyboard = true, bool letters_type = false);
+    // This frame's wheel, the screens' while the mouse is theirs.
+    void read_wheel();
+    // The view of the list `id` names, `scroll` from its start: the wheel's `notches` move it `step` each while
+    // the wheel has it, else it eases to `follow` (where the focus shows); `most` is as far as it goes.
+    void scroll_view(int id, float notches, float &scroll, float follow, float most, float step, float ease = 14.0f);
+    // The list's scroll bar at `x`, from y0 down to y1, when its `content` is longer than that: the mouse drags
+    // its thumb, or clicks the track to bring the thumb there.
+    void scroll_bar(ImDrawList *dl, float s, int id, float x, float y0, float y1, float content, float &scroll,
+                    unsigned int accent);
+    // A hint's key on the keyboard when the keyboard or mouse was used last (A: Enter), else `button`;
+    // `games_keys`: the games list's keys for X and Y.
+    const char *hint_key(const char *button, bool games_keys = false) const;
+    // A hint the mouse clicked: its button, next frame.
+    void press_hint(const char *button);
+    void start_search(bool typed);
+    void stop_search();
+    std::vector<const core_family_description *> offered_families(imgui_emusyne_app &app) const;
+    std::vector<const core_mode_description *> offered_modes(imgui_emusyne_app &app,
+                                                             const core_family_description &f) const;
+    const core_mode_description *model(imgui_emusyne_app &app, const core_family_description &f) const;
+    std::vector<game_entry> &games(imgui_emusyne_app &app, const core_family_description &f, bool rescan = false);
+    sort_mode sort_of(imgui_emusyne_app &app, bool systems);
+    void step_sort(imgui_emusyne_app &app, bool systems);
+    // The tiles of the home, in the systems' order.
+    std::vector<home_item> home_items(imgui_emusyne_app &app,
+                                      const std::vector<const core_family_description *> &families);
+    void toggle_favorite_system(imgui_emusyne_app &app, const core_family_description &f);
+    // `list`'s order for the family as the games' sort mode has it; `changed` set when it differs from the
+    // last frame's.
+    const games_order &order_games(imgui_emusyne_app &app, const core_family_description &f,
+                                   const std::vector<game_entry> &list, bool &changed);
+    void choose_folder(imgui_emusyne_app &app, const core_family_description &f);
+    // A game file from anywhere (a file dialog), run on the family's model that takes it.
+    void open_file(imgui_emusyne_app &app, const core_family_description &f);
+    // A BIOS row's value, and its color where its state has one.
+    std::string bios_row_value(imgui_emusyne_app &app, const settings_row &row, const core_mode_description *mode,
+                               unsigned int &color) const;
+    void launch(imgui_emusyne_app &app, const game_entry &game);
+    void quit_game(imgui_emusyne_app &app);
+    void show_toast(std::string text);
+
+    // The options the settings show (the running machine's, or the model's as saved) and their core's key.
+    std::vector<jsm_core_option> *settings_options(imgui_emusyne_app &app, std::vector<jsm_core_option> &buffer,
+                                                   const char *&core_key);
+    std::vector<settings_row> settings_rows(imgui_emusyne_app &app, settings_page page,
+                                            const std::vector<jsm_core_option> *options, const char *core_key) const;
+    // `step` -1/1: the previous or next value; 0: the row chosen.
+    void change_setting(imgui_emusyne_app &app, const settings_row &row, int step,
+                        std::vector<jsm_core_option> *options, const char *core_key);
+    // The quick menu's options (Y on an option in the settings): the shown family's, a list kept in the
+    // console's settings that starts as the family's own (the Xbox's Audio DSPs).
+    std::vector<std::string> quick_options(imgui_emusyne_app &app) const;
+    void toggle_quick_option(imgui_emusyne_app &app, const std::string &key);
+
+    void draw_header(ImDrawList *dl, float s, const char *title, const char *subtitle, int tab);
+    void draw_footer(ImDrawList *dl, float s, const std::vector<std::pair<const char *, const char *>> &hints);
+    void render_home(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
+    void render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
+    void render_quit_question(const nav_input &nav);
+    void render_computer_question(imgui_emusyne_app &app, const nav_input &nav);
+    int question_panel(const nav_input &nav, const std::string &title, const std::string &message, const char *yes,
+                       const char *no);
+    // The full GUI from this interface ([console] full_gui_noticed): the first time, a notice of whom it is for,
+    // which turns it on (and shows `toast_after`) or goes back.
+    void full_gui_on(imgui_emusyne_app &app, std::string toast_after = {});
+    void render_full_gui_notice(imgui_emusyne_app &app, const nav_input &nav);
+    // The settings list in the rect from y0 down to y1 (the whole screen, or the in-game panel).
+    void render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, settings_page page,
+                         float x0, float y0, float x1, float y1);
+    // Game saves (the Xbox's, app.xbox_saves): the disk's saves by game, each exported with A to the exports
+    // folder; Import lists the .zip files in the Xbox games folder and the exports folder, A importing one.
+    // A save already on the disk asks Replace, Keep both or Cancel.
+    void render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0, float y0,
+                           float x1, float y1);
+    void render_xbox_saves_answer(imgui_emusyne_app &app, const nav_input &nav);
+    int saves_focus{};
+    float saves_scroll{};
+    bool saves_importing{};                   // the list is the .zip files to import from
+    std::vector<std::string> saves_files;     // those files
+    int saves_answer_focus{};
+    bool saves_answer_shown{};
+    void render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
+};

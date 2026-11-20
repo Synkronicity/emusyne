@@ -1,0 +1,136 @@
+#include "xbox.h"
+#include "component/cpu/x86/host_mmu/host_mmu.h"
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace XBOX {
+bool core::ide_dma_decodes(u16 port, u8 width) const {
+    const u32 base = ide_pci.dma_bar & ~15u;
+    return (ide_pci.command & 1) && base && base <= 0xfff0 && (width == 1 || width == 2 || width == 4) &&
+        port >= base && static_cast<u32>(port) + width <= base + 16;
+}
+void core::update_ide_irq() {
+    const bool level = ata.irq() && (!ide_done_at || now() >= ide_done_at);
+    if (level && !ata.sampled_irq) ata.bm[0].status |= 4;
+    ata.sampled_irq = level; set_device_irq(irq_source::ide, level);
+}
+bool core::ide_dma_read(u16 port, u8 width, u32 &value) {
+    value = 0;
+    for (u8 n = 0; n < width; ++n) {
+        const u8 offset = (port + n) & 15, reg = offset & 7;
+        const auto &bm = ata.bm[offset >> 3];
+        const u8 byte = reg == 0 ? bm.command : reg == 2 ? bm.status : reg >= 4                                   ? static_cast<u8>(bm.table >> (8 * (reg - 4))) : 0;
+        value |= static_cast<u32>(byte) << (n * 8);
+    }
+    return true;
+}
+bool core::ide_dma_write(u16 port, u8 width, u32 value) {
+    for (u8 n = 0; n < width; ++n) {
+        const u8 offset = (port + n) & 15, reg = offset & 7, byte = value >> (n * 8);
+        if ((reg == 1 || reg == 3) && byte) return false;
+        if (offset == 8 && (byte & 1)) return false; // secondary cable is not wired
+        const auto &bm = ata.bm[offset >> 3];
+        if (reg == 0 && (bm.status & 1) && (byte & 1) && ((byte ^ bm.command) & 8)) return false;
+    }
+    for (u8 n = 0; n < width; ++n) {
+        const u8 offset = (port + n) & 15, reg = offset & 7, byte = value >> (n * 8);
+        auto &bm = ata.bm[offset >> 3];
+        if (reg == 0) {
+            const bool start = (byte & 1) && !(bm.command & 1);
+            bm.command = byte & 9;
+            if (!(byte & 1)) bm.status &= ~1u;
+            else if (start) bm.status |= 1;
+        } else if (reg == 2) bm.status = (bm.status & ~static_cast<u8>(byte & 6) & ~0x60u) | (byte & 0x60);
+        else if (reg >= 4) {
+            const u32 shift = 8 * (reg - 4);
+            bm.table = ((bm.table & ~(255u << shift)) | (static_cast<u32>(byte) << shift)) & ~3u;
+        }
+    }
+    ide_transfer(); return true;
+}
+void core::ide_transfer() {
+    auto &bm = ata.bm[0]; auto &drive = ata.drives[ata.selected];
+    if (!(bm.status & 1) || !(bm.command & 1) || !drive.dma_pending) return;
+    if (!(ide_pci.command & 4) || !(ide_pci.channels & 2)) return;
+    const auto bus_error = [&] {bm.status=(bm.status&~1u)|2;ide_pci.dma_fault_status|=0x2000; };
+    if (static_cast<bool>(bm.command & 8) != drive.dma_to_host) { bus_error(); return; }
+    const auto ram_span = [&](u32 address, u32 count, u32 &physical) {
+        if (!count || static_cast<u64>(address) + count > 0x100000000ull) return false;
+        physical = ram_backing_address(address);
+        if (physical >= ram_size || count > ram_size - physical) return false;
+        return ram_backing_address(address + count - 1) == physical + count - 1;
+    };
+    const size_t started = drive.dma_position;
+    struct segment { u32 physical, count; };
+    std::vector<segment> parts;
+    size_t remaining = drive.dma_data.size() - drive.dma_position;
+    u32 table = bm.table; bool end = false;
+    while (remaining) {
+        u32 physical;
+        if ((table & 0xffff) > 0xfff8 || !ram_span(table, 8, physical)) { bus_error(); return; }
+        settle_pending_ram(physical, 8, false);
+        const auto *p = ram_data() + physical;
+        const auto le = [&](u32 off) { return static_cast<u32>(p[off]) | (static_cast<u32>(p[off + 1]) << 8) | (static_cast<u32>(p[off + 2]) << 16) | (static_cast<u32>(p[off + 3]) << 24); };
+        const u32 address = le(0), descriptor = le(4), length = (descriptor & 0xfffe) ? descriptor & 0xfffe : 65536;
+        const u32 count = std::min<size_t>(length, remaining);
+        if ((address & 1) || (descriptor & 0x7fff0001) || (address & 0xffff) + length > 65536 ||
+            !ram_span(address, count, physical)) { bus_error(); return; }
+        parts.push_back({physical, count}); remaining -= count;
+        end = (descriptor >> 31) && count == length;
+        if (end || !remaining) break;
+        if ((table & 0xffff) >= 0xfff8) { bus_error(); return; }
+        table += 8;
+    }
+    for (const auto &part : parts) {
+        u32 done = 0;
+        while (done < part.count) {
+            const u32 address = part.physical + done, count = std::min(part.count - done, 4096 - (address & 4095));
+            auto *data = drive.dma_data.data() + drive.dma_position;
+            if (drive.dma_to_host) device_write(address, data, count);
+            else device_read(address, data, count);
+            drive.dma_position += count; done += count;
+        }
+    }
+    if (!drive.dev1()) {
+        const size_t sectors = drive.dma_position / 512;
+        drive.sec_count = static_cast<u8>(drive.xfer_left - sectors);
+    }
+    if (end) bm.status &= ~1u;
+    // Short EOT leaves the device requesting the rest, with no IRQ.
+    // Oversized PRDs leave Active set until software stops the controller.
+    const size_t moved = drive.dma_position - started;
+    const u64 service = moved && drive_timing_mode != drive_timing::instant ? ide_service_ticks(drive, started, moved) : 0;
+    drive.finish_dma();
+    if (service) {
+        ide_done_at = now() + service;
+        ide_done_cpu = dynamic.enabled ? cpu_time_now() + service : 0;
+        schedule_deadline(ide_done_at);
+    }
+    update_ide_irq();
+}
+u64 core::ide_service_ticks(const ATA::core &drive, size_t first, size_t bytes) {
+    // No drive moves the data faster than the bus at its transfer mode.
+    if (drive_timing_mode != drive_timing::realistic)
+        return std::max(ide_done_ticks, ATA::disk_timing::sector_transfer_ns(drive.transfer_mode) * ((bytes + 511) / 512));
+    const u64 start = now();
+    if (!drive.dev1()) {
+        // The hard disk
+        const u64 sectors = (drive.resident ? drive.resident->size() : drive.image_size) / 512;
+        if (sectors != hdd_timing.sectors()) hdd_timing.reset(sectors);
+        const u32 total = static_cast<u32>(drive.dma_data.size() / 512);
+        u64 at = start;
+        for (u32 index = static_cast<u32>(first / 512), end = static_cast<u32>((first + bytes + 511) / 512); index < end && index < total; ++index)
+            at += hdd_timing.phase_delay_ns(at, static_cast<u64>(drive.xfer_lba) + index, index, total, !drive.dma_to_host, drive.transfer_mode);
+        return std::max<u64>(1, at - start);
+    }
+    // The DVD: a READ(10) or READ(12) packet names its first block.
+    const u8 *cdb = drive.cdb;
+    const auto &disc = ata.optical;
+    const u64 blocks = (disc.resident ? disc.resident->size() : disc.size_bytes) / 2048;
+    if (blocks != dvd_timing.blocks()) dvd_timing.reset(blocks);
+    u64 block = 0;
+    if (cdb[0] == 0x28 || cdb[0] == 0xa8) block = (static_cast<u32>(cdb[2]) << 24) | (static_cast<u32>(cdb[3]) << 16) | (static_cast<u32>(cdb[4]) << 8) | cdb[5];
+    return std::max<u64>(1, dvd_timing.read_ns(start, block + first / 2048, (bytes + 2047) / 2048));
+}
+}

@@ -1,0 +1,6 @@
+#ifndef EMUSYNE_EMUS_SH4_TESTS_H
+#define EMUSYNE_EMUS_SH4_TESTS_H
+
+void test_sh4();
+
+#endif //EMUSYNE_EMUS_SH4_TESTS_H

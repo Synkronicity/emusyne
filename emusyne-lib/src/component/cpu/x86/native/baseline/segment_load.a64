@@ -1,0 +1,309 @@
+// the service are outlined (`// @cold`) and branch back there. `ss` is that service
+
+// @fragment seg_load variants=pm|rm|v86|ss|shadow
+// @if pm|rm|v86
+    stp   x14, x16, [sp, #-32]!
+    stp   x17, x25, [sp, #16]
+// @endif
+// @if pm
+    ands  w10, w9, #0xfffc
+    b.eq  Lslow                       // null selector
+    tbnz  w9, #2, Lldt
+    ldr   w14, [x19, #0]              // @uimm P_GDTR_BASE 2
+    ldrh  w16, [x19, #0]              // @uimm P_GDTR_LIMIT 1
+    b     Ltable
+Lldt:
+    ldr   w14, [x19, #0]              // @uimm P_LDTR_BASE 2
+    ldr   w16, [x19, #0]              // @uimm P_LDTR_LIMIT 2
+Ltable:
+    and   w10, w9, #0xfff8
+    add   w11, w10, #7
+    cmp   w11, w16
+    b.hi  Lslow                       // beyond the table limit
+    add   w14, w14, w10
+
+    and   w10, w14, #0xfff
+    cmp   w10, #0xff8
+    b.hi  Lslow
+    lsr   w11, w14, #12
+    and   w10, w11, #0x7ff
+    movz  x16, #0                     // @const64 P_TLB_POINTER
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    ldr   x16, [x19, x16]
+    movz  x17, #0                     // @const64 P_TLB_STRIDE
+    movk  x17, #0, lsl #16
+    movk  x17, #0, lsl #32
+    movk  x17, #0, lsl #48
+    madd  x16, x10, x17, x16
+    ldr   w10, [x16, #0]              // @uimm P_TE_TAG 2
+    add   w11, w11, #1
+    cmp   w10, w11
+    b.ne  Lslow
+    ldr   x16, [x16, #0]              // @uimm P_TE_HOST 3
+    cbz   x16, Lslow
+    and   x10, x14, #0xfff
+    add   x16, x16, x10
+    ldp   w10, w11, [x16]
+
+    // S=1; data, or readable code; conforming code, or DPL >= max(CPL, RPL); P.
+    ubfx  w30, w11, #8, #8            // access byte
+    tbz   w30, #4, Lslow
+    tbz   w30, #3, Ltype_ok
+    tbz   w30, #1, Lslow              // execute-only code
+Ltype_ok:
+    and   w17, w30, #0xc
+    cmp   w17, #0xc
+    b.eq  Lpriv_ok                    // conforming code
+    ubfx  w17, w30, #5, #2
+    cmp   w17, #0                     // @uimm P_KEY_CPL 0
+    b.lo  Lslow
+    and   w16, w9, #3
+    cmp   w17, w16
+    b.lo  Lslow
+Lpriv_ok:
+    tbz   w30, #7, Lslow              // not present
+    tbz   w30, #0, Lslow              // Accessed
+
+    lsr   w14, w10, #16
+    bfi   w14, w11, #16, #8
+    and   w16, w11, #0xff000000
+    orr   w14, w14, w16
+    and   w10, w10, #0xffff
+    and   w16, w11, #0xf0000
+    orr   w10, w10, w16
+    tbz   w11, #23, Llimit
+    lsl   w10, w10, #12
+    orr   w10, w10, #0xfff
+Llimit:
+    ubfx  w17, w11, #22, #1
+    tbnz  w30, #3, Lflags             // code: not writable, not expand-down
+    and   w16, w30, #6
+    orr   w17, w17, w16
+Lflags:
+// @endif
+// @if rm
+    // Real mode: base = selector << 4, a writable expand-up segment at privilege 0; the limit and
+    // D/B stay as they were, unreal mode.
+    movz  x16, #0                     // @const64 P_SEGD
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    add   x16, x19, x16
+    lsl   w14, w9, #4
+    ldr   w10, [x16, #0]              // @uimm P_SG_LIMIT 2
+    ldrb  w17, [x16, #0]              // @uimm P_SG_DB 0
+    orr   w17, w17, #2
+// @endif
+// @if v86
+    // Virtual-8086 mode: base = selector << 4, a 64K writable expand-up 16-bit segment at
+    // privilege 3.
+    lsl   w14, w9, #4
+    mov   w10, #0xffff
+    mov   w17, #2
+// @endif
+// @if pm|rm|v86
+
+    cmp   w14, #0
+    ccmn  w10, #1, #0, eq
+    cset  w11, eq
+    bic   w11, w11, w17, lsr #2
+    and   w16, w11, w17, lsr #1
+    orr   w11, w11, w16, lsl #1
+    cmp   w14, #0
+    cset  w16, eq
+    and   w16, w16, w17
+    and   w16, w16, w17, lsr #2
+    orr   w11, w11, w16, lsl #2
+    and   w16, w16, w17, lsr #1
+    orr   w11, w11, w16, lsl #3
+    mvn   w16, w17, lsr #2
+    and   w16, w16, #1
+    orr   w11, w11, w16, lsl #4
+    and   w16, w16, w17, lsr #1
+    orr   w11, w11, w16, lsl #5
+    orr   w11, w11, w17, lsl #8
+
+    movz  x16, #0                     // @const64 P_SEGD
+    movk  x16, #0, lsl #16
+    movk  x16, #0, lsl #32
+    movk  x16, #0, lsl #48
+    add   x16, x19, x16
+    ldrb  w17, [x16, #0]              // @uimm P_SG_FLAT 0
+    ldrb  w30, [x16, #0]              // @uimm P_SG_FLATW 0
+    orr   w17, w17, w30, lsl #1
+    ldrb  w30, [x16, #0]              // @uimm P_SG_VALID 0
+    ldrb  w25, [x16, #0]              // @uimm P_SG_ED 0
+    cbnz  w25, Lold_ed
+    orr   w17, w17, w30, lsl #4
+    ldrb  w25, [x16, #0]              // @uimm P_SG_WR 0
+    and   w30, w30, w25
+    orr   w17, w17, w30, lsl #5
+    b     Lold_ready
+Lold_ed:
+    ldr   w25, [x16, #0]              // @uimm P_SG_BASE 2
+    cmp   w25, #0
+    ldrb  w25, [x16, #0]              // @uimm P_SG_DB 0
+    csel  w25, w25, wzr, eq
+    and   w30, w30, w25
+    orr   w17, w17, w30, lsl #2
+    ldrb  w25, [x16, #0]              // @uimm P_SG_WR 0
+    and   w30, w30, w25
+    orr   w17, w17, w30, lsl #3
+Lold_ready:
+    and   w30, w11, #0x3f
+    cmp   w17, w30
+    b.ne  Lslow
+
+    str   w14, [x16, #0]              // @uimm P_SG_BASE 2
+    str   w10, [x16, #0]              // @uimm P_SG_LIMIT 2
+    ubfx  w30, w11, #8, #1
+    strb  w30, [x16, #0]              // @uimm P_SG_DB 0
+    ubfx  w30, w11, #9, #1
+    strb  w30, [x16, #0]              // @uimm P_SG_WR 0
+    ubfx  w30, w11, #10, #1
+    strb  w30, [x16, #0]              // @uimm P_SG_ED 0
+    and   w30, w11, #1
+    strb  w30, [x16, #0]              // @uimm P_SG_FLAT 0
+    ubfx  w30, w11, #1, #1
+    strb  w30, [x16, #0]              // @uimm P_SG_FLATW 0
+    mov   w30, #1
+    strb  w30, [x16, #0]              // @uimm P_SG_VALID 0
+    and   w30, w9, #3                 // @if pm
+    mov   w30, #0                     // @if rm
+    mov   w30, #3                     // @if v86
+    strb  w30, [x16, #0]              // @uimm P_SG_PL 0
+    strh  w9, [x19, #0]               // @uimm P_SEGSEL 1
+    ldp   x17, x25, [sp, #16]
+    ldp   x14, x16, [sp], #32
+Ldone:
+// @cold
+Lslow:
+    ldp   x17, x25, [sp, #16]
+    ldp   x14, x16, [sp], #32
+// @endif
+
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+0 @uimm P_EXC_GPR_OFFSET+16 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+1 @uimm P_EXC_GPR_OFFSET+17 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+2 @uimm P_EXC_GPR_OFFSET+18 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+3 @uimm P_EXC_GPR_OFFSET+19 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+4 @uimm P_EXC_GPR_OFFSET+20 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+5 @uimm P_EXC_GPR_OFFSET+21 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+6 @uimm P_EXC_GPR_OFFSET+22 2
+    str   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+7 @uimm P_EXC_GPR_OFFSET+23 2
+    str   w6, [x19, #0]               // @uimm P_EXC_NZCV 2
+    strh  w12, [x19, #0]              // @uimm P_EXC_PA 1
+    movz  x10, #0                     // @const64 P_EXC_PINS_LIVE
+    movk  x10, #0, lsl #16
+    movk  x10, #0, lsl #32
+    movk  x10, #0, lsl #48
+    add   x10, x19, x10
+    strb  wzr, [x10]
+    stp   x8, x13, [sp, #-64]!
+    stp   x14, x15, [sp, #16]
+    stp   x16, x17, [sp, #32]
+    str   x30, [sp, #48]
+    movz  x2, #0                      // @const64 P_EXC_PREFIX
+    movk  x2, #0, lsl #16
+    movk  x2, #0, lsl #32
+    movk  x2, #0, lsl #48
+    ldr   x10, [x19, #0]              // @uimm P_DEADLINE 3
+    add   x10, x10, x26               // @rm P_BUDGET_REG 26
+    ldr   x11, [x19, #0]              // @uimm P_MASTER 3
+    str   x10, [x11]
+    ldr   x11, [x19, #0]              // @uimm P_CLOCK_BIAS 3
+    add   x10, x10, x11
+    add   x10, x10, x2
+    str   x10, [x19, #0]              // @uimm P_CYCLES 3
+    mov   w4, w9
+    mov   x0, x19
+    movz  x1, #0                      // @const64 P_EXC_CELL
+    movk  x1, #0, lsl #16
+    movk  x1, #0, lsl #32
+    movk  x1, #0, lsl #48
+    movz  x3, #0                      // @const64 P_EXC_GUEST_EIP
+    movk  x3, #0, lsl #16
+    movk  x3, #0, lsl #32
+    movk  x3, #0, lsl #48
+    add   w3, w20, w3                 // @rn P_EIP_BASE 20
+    movz  x9, #0                      // @const64 P_SERVICE
+    movk  x9, #0, lsl #16
+    movk  x9, #0, lsl #32
+    movk  x9, #0, lsl #48
+    blr   x9
+    ldr   x30, [sp, #48]
+    ldp   x16, x17, [sp, #32]
+    ldp   x14, x15, [sp, #16]
+    ldp   x8, x13, [sp], #64
+    mov   w9, #1
+    movz  x10, #0                     // @const64 P_EXC_PINS_LIVE
+    movk  x10, #0, lsl #16
+    movk  x10, #0, lsl #32
+    movk  x10, #0, lsl #48
+    add   x10, x19, x10
+    strb  w9, [x10]
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+0 @uimm P_EXC_GPR_OFFSET+16 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+1 @uimm P_EXC_GPR_OFFSET+17 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+2 @uimm P_EXC_GPR_OFFSET+18 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+3 @uimm P_EXC_GPR_OFFSET+19 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+4 @uimm P_EXC_GPR_OFFSET+20 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+5 @uimm P_EXC_GPR_OFFSET+21 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+6 @uimm P_EXC_GPR_OFFSET+22 2
+    ldr   w0, [x19, #0]               // @rd P_EXC_GPR_OFFSET+7 @uimm P_EXC_GPR_OFFSET+23 2
+    ldr   w6, [x19, #0]               // @uimm P_EXC_NZCV 2
+    ldrh  w12, [x19, #0]              // @uimm P_EXC_PA 1
+    ldr   x10, [x19, #0]              // @uimm P_MASTER 3
+    ldr   x10, [x10]
+    ldr   x11, [x19, #0]              // @uimm P_DEADLINE 3
+    sub   x26, x10, x11               // @rd P_BUDGET_REG 26
+// @if shadow
+    ldr   x10, [x19, #0]              // @uimm P_MASK_WORD 3
+    movz  x11, #0                     // @const64 P_OWNER_REQUIRED
+    movk  x11, #0, lsl #16
+    movk  x11, #0, lsl #32
+    movk  x11, #0, lsl #48
+    ldr   x11, [x11]
+    tst   x10, x11
+    cset  w11, ne
+    mov   x22, x10                    // @rd P_MASK_REG 22
+// @endif
+// @ifnot shadow
+    ldr   x22, [x19, #0]              // @rd P_MASK_REG 22 @uimm P_MASK_WORD 3
+// @endif
+// @if pm|rm|v86
+    b     Ldone
+// @endif
+// @end
+
+// @fragment shadow_exit
+    mov   w9, #1
+    strb  w9, [x19, #0]               // @uimm P_INHIBIT 0
+    movz  x10, #0                     // @const64 P_GATE_EIP
+    movk  x10, #0, lsl #16
+    movk  x10, #0, lsl #32
+    movk  x10, #0, lsl #48
+    add   w20, w20, w10               // @rn P_EIP_BASE 20
+    movz  x9, #0                      // @const64 P_GATE_CYCLES
+    movk  x9, #0, lsl #16
+    movk  x9, #0, lsl #32
+    movk  x9, #0, lsl #48
+    add   x26, x26, x9                // @rd P_BUDGET_REG 26 @rn P_BUDGET_REG 26
+    ldr   x10, [x19, #0]              // @uimm P_DEADLINE 3
+    add   x10, x10, x26               // @rm P_BUDGET_REG 26
+    ldr   x11, [x19, #0]              // @uimm P_CLOCK_BIAS 3
+    add   x10, x10, x11
+    str   x10, [x19, #0]              // @uimm P_CYCLES 3
+    str   xzr, [x19, #0]              // @uimm P_GATE_NBP 3
+    str   xzr, [x19, #0]              // @uimm P_GATE_NBCI 3
+    mov   w9, #1
+    movz  x10, #0                     // @const64 P_VIRTUAL_END
+    movk  x10, #0, lsl #16
+    movk  x10, #0, lsl #32
+    movk  x10, #0, lsl #48
+    add   x10, x19, x10
+    strb  w9, [x10]
+    ldr   x15, [x19, #0]              // @rd P_RETURN_REG 15 @uimm P_FORCED_BOUNDARY 3
+    mov   x23, #0
+    br    x15                         // @rn P_RETURN_REG 15
+// @end

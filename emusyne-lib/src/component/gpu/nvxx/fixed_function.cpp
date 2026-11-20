@@ -1,0 +1,297 @@
+#include "fixed_function.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace NVxx {
+namespace {
+using vec3 = std::array<f32, 3>;
+using vec4 = std::array<f32, 4>;
+
+f32 as_float(u32 bits) {
+    f32 value;
+    std::memcpy(&value, &bits, 4);
+    return value;
+}
+vec4 constant_row(const std::array<u32, 192 * 4> &constants, u32 row) {
+    return {as_float(constants[row * 4]), as_float(constants[row * 4 + 1]),
+            as_float(constants[row * 4 + 2]), as_float(constants[row * 4 + 3])};
+}
+f32 dot3(const vec3 &a, const vec3 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+f32 dot4(const vec4 &a, const vec4 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
+vec3 xyz(const vec4 &v) { return {v[0], v[1], v[2]}; }
+vec3 normalized(const vec3 &v) {
+    const f32 length = std::sqrt(dot3(v, v));
+    return length > 0.0f ? vec3{v[0] / length, v[1] / length, v[2] / length} : v;
+}
+vec3 add(const vec3 &a, const vec3 &b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+vec3 scaled(const vec3 &a, f32 s) { return {a[0] * s, a[1] * s, a[2] * s}; }
+vec3 modulated(const vec3 &a, const vec3 &b) { return {a[0] * b[0], a[1] * b[1], a[2] * b[2]}; }
+vec4 transform(const std::array<vec4, 4> &rows, const vec4 &v) {
+    return {dot4(rows[0], v), dot4(rows[1], v), dot4(rows[2], v), dot4(rows[3], v)};
+}
+
+// The shininess and spot falloff reach the hardware as curves of three coefficients k0, k1, k2
+// with k1 + k2 - k0 = 1: both the NVIDIA OpenGL driver and Xbox Direct3D encode them so. The
+// shininess sends a second curve for half the exponent. The curve the lighting unit evaluates is
+// not documented. Its slope where the cosine reaches one, k2 - 2·k0, is the exponent for small
+// powers.
+f32 curve_exponent(const f32 *k) {
+    return std::max(0.0f, k[2] - 2.0f * k[0]);
+}
+
+enum : u32 { texgen_eye_linear = 0x2400, texgen_object_linear = 0x2401, texgen_sphere_map = 0x2402,
+             texgen_normal_map = 0x8511, texgen_reflection_map = 0x8512 };
+enum : u32 { fog_exp = 0x800, fog_exp2 = 0x801, fog_exp_abs = 0x802, fog_exp2_abs = 0x803,
+             fog_linear_abs = 0x804, fog_linear = 0x2601 };
+}
+
+f32 shininess_exponent(const fixed_function_state &state) {
+    return std::max(curve_exponent(&state.shininess[0]), 2.0f * curve_exponent(&state.shininess[3]));
+}
+f32 spot_exponent(const fixed_function_state::light &light) { return curve_exponent(&light.spot[0]); }
+
+bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter) {
+    const f32 value = as_float(parameter);
+    const auto in = [&](u32 first, u32 count) { return method >= first && method < first + count * 4; };
+    const auto slot = [&](u32 first) { return (method - first) / 4; };
+    if (method >= 0x1000 && method < 0x1400) {
+        auto &light = state.lights[(method - 0x1000) / 0x80];
+        const u32 at = (method - 0x1000) % 0x80;
+        if (at < 0x0c) light.ambient[at / 4] = value;
+        else if (at < 0x18) light.diffuse[(at - 0x0c) / 4] = value;
+        else if (at < 0x24) light.specular[(at - 0x18) / 4] = value;
+        else if (at == 0x24) light.range = value;
+        else if (at < 0x34) light.half_vector[(at - 0x28) / 4] = value;
+        else if (at < 0x40) light.direction[(at - 0x34) / 4] = value;
+        else if (at < 0x5c) light.spot[(at - 0x40) / 4] = value;
+        else if (at < 0x68) light.position[(at - 0x5c) / 4] = value;
+        else if (at < 0x74) light.attenuation[(at - 0x68) / 4] = value;
+        else return false;
+        return true;
+    }
+    if (method >= 0x0c00 && method < 0x0e00) {
+        auto &light = state.lights[(method - 0x0c00) / 0x40];
+        const u32 at = (method - 0x0c00) % 0x40;
+        if (at < 0x0c) light.back_ambient[at / 4] = value;
+        else if (at < 0x18) light.back_diffuse[(at - 0x0c) / 4] = value;
+        else if (at < 0x24) light.back_specular[(at - 0x18) / 4] = value;
+        else return false;
+        return true;
+    }
+    if (in(0x03c0, 16)) { state.texgen[slot(0x03c0) / 4][slot(0x03c0) % 4] = parameter; return true; }
+    if (in(0x0420, 4)) { state.texture_matrix_enable[slot(0x0420)] = parameter; return true; }
+    if (in(0x06c0, 64)) { state.texture_matrix[slot(0x06c0) / 16][slot(0x06c0) % 16] = value; return true; }
+    if (in(0x0840, 64)) {
+        const u32 at = slot(0x0840);
+        state.texgen_plane[at / 16][(at / 4) % 4][at % 4] = value;
+        return true;
+    }
+    if (in(0x03a8, 3)) { state.factor[slot(0x03a8)] = value; return true; }
+    if (in(0x17b0, 3)) { state.back_factor[slot(0x17b0)] = value; return true; }
+    if (in(0x0a10, 3)) { state.scene[slot(0x0a10)] = value; return true; }
+    if (in(0x17a0, 3)) { state.back_scene[slot(0x17a0)] = value; return true; }
+    if (in(0x09e0, 6)) { state.shininess[slot(0x09e0)] = value; return true; }
+    if (in(0x1e28, 6)) { state.back_shininess[slot(0x1e28)] = value; return true; }
+    if (in(0x0a50, 4)) { state.eye[slot(0x0a50)] = value; return true; }
+    if (in(0x09c0, 3)) { state.fog_coefficients[slot(0x09c0)] = value; return true; }
+    if (in(0x09d0, 4)) { state.fog_plane[slot(0x09d0)] = value; return true; }
+    switch (method) {
+        case 0x0294: state.light_model = parameter; return true;
+        case 0x0298: state.color_material = parameter; return true;
+        case 0x029c: state.fog_mode = parameter; return true;
+        case 0x02a0: state.fog_coord = parameter; return true;
+        case 0x02a4: state.fog_enable = parameter; return true;
+        case 0x02a8: state.fog_color = parameter; return true;
+        case 0x0314: state.lighting = parameter != 0; return true;
+        case 0x0328:
+            if (parameter > 6) return false;
+            state.skin_mode = parameter;
+            return true;
+        case 0x03a4: state.normalize = parameter != 0; return true;
+        case 0x03b4: state.alpha = value; return true;
+        case 0x03b8: state.separate_specular = parameter != 0; return true;
+        case 0x03bc: state.enabled_lights = parameter; return true;
+        case 0x17ac: state.back_alpha = value; return true;
+        case 0x17c4: state.two_side = parameter != 0; return true;
+        default: return false;
+    }
+}
+
+// The factor curves: linear k0 + k1·d - 1; exponential k0 + 2^(16·k1·d) - 1.5 and
+// k0 + 2^(-32·(k1·d)²) - 1.5 (the drivers' k0 is 2 + start/(end - start) or 1.5).
+std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance) {
+    f32 factor = 1.0f;
+    if (state.fog_enable) {
+        const f32 k0 = state.fog_coefficients[0], k1 = state.fog_coefficients[1];
+        const bool absolute = state.fog_mode == fog_exp_abs || state.fog_mode == fog_exp2_abs ||
+                              state.fog_mode == fog_linear_abs;
+        if (absolute) distance = std::fabs(distance);
+        switch (state.fog_mode) {
+            case fog_exp: case fog_exp_abs: factor = k0 + std::exp2(16.0f * k1 * distance) - 1.5f; break;
+            case fog_exp2: case fog_exp2_abs: factor = k0 + std::exp2(-32.0f * (k1 * distance) * (k1 * distance)) - 1.5f; break;
+            default: factor = k0 + k1 * distance - 1.0f; break;
+        }
+        factor = std::isnan(factor) ? 1.0f : std::clamp(factor, 0.0f, 1.0f);
+    }
+    return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
+            static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, factor};
+}
+
+fixed_function_vertex run_fixed_function(const fixed_function_state &state,
+                                         const std::array<u32, 192 * 4> &constants,
+                                         const std::array<std::array<f32, 4>, 16> &attributes) {
+    fixed_function_vertex out{};
+    const auto rows = [&](u32 first) {
+        return std::array<vec4, 4>{constant_row(constants, first), constant_row(constants, first + 1),
+                                   constant_row(constants, first + 2), constant_row(constants, first + 3)};
+    };
+    const vec4 &position = attributes[0];
+
+    // Eye space: a modelview for positions, its inverse's rows for normals. Skinning (SKIN_MODE)
+    // blends modelview i (c8 + 8i) and its inverse (c12 + 8i) by the vertex's weights (attribute 1):
+    // modes 1-6 blend 2, 2, 3, 3, 4 and 4 matrices, and the odd ones take one weight fewer and make
+    // the last up to 1. Without it modelview 0 alone.
+    const u32 blended = state.skin_mode ? (state.skin_mode + 3) / 2 : 1;
+    const bool sums_to_one = state.skin_mode & 1;
+    const vec3 normal_in = xyz(attributes[2]);
+    vec4 eye{};
+    vec3 normal{};
+    f32 remaining = 1.0f;
+    for (u32 i = 0; i < blended; ++i) {
+        f32 weight = 1.0f;
+        if (state.skin_mode) {
+            weight = sums_to_one && i == blended - 1 ? remaining : attributes[1][i];
+            remaining -= weight;
+        }
+        const vec4 part = transform(rows(8 + 8 * i), position);
+        const std::array<vec4, 4> inverse = rows(12 + 8 * i);
+        for (u32 c = 0; c < 4; ++c) eye[c] += part[c] * weight;
+        normal = add(normal, scaled(vec3{dot3(xyz(inverse[0]), normal_in), dot3(xyz(inverse[1]), normal_in),
+                                         dot3(xyz(inverse[2]), normal_in)}, weight));
+    }
+    const vec3 eye3 = eye[3] != 0.0f ? scaled(xyz(eye), 1.0f / eye[3]) : xyz(eye);
+    if (state.normalize) normal = normalized(normal);
+
+    // The composite matrix carries the viewport scale; the offset follows the perspective divide. A
+    // skinned vertex's composite takes the blended eye-space position (the driver leaves the
+    // modelview out of it).
+    const vec4 clip = transform(rows(0), state.skin_mode ? eye : position);
+    const vec4 offset = constant_row(constants, 59);
+    const f32 w = std::fabs(clip[3]) > 1e-20f ? clip[3] : std::copysign(1e-20f, clip[3] == 0.0f ? 1.0f : clip[3]);
+    out.position = {clip[0] / w + offset[0], clip[1] / w + offset[1], clip[2] / w + offset[2], w};
+    const bool local_viewer = ((state.light_model >> 16) & 3) == 3;
+    const vec3 viewer = state.eye[3] != 0.0f ? scaled(xyz(state.eye), 1.0f / state.eye[3]) : vec3{};
+    const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : vec3{0, 0, 1};
+
+    const vec4 &vertex_diffuse = attributes[3], &vertex_specular = attributes[4];
+    if (!state.lighting) {
+        out.diffuse = vertex_diffuse;
+        out.specular = vertex_specular;
+    } else {
+        // COLOR_MATERIAL selects a vertex colour in place of each material colour; the driver
+        // then leaves that material out of the products it loaded.
+        const auto tracked = [&](u32 shift) -> const vec4 * {
+            switch ((state.color_material >> shift) & 3) {
+                case 1: return &vertex_diffuse;
+                case 2: return &vertex_specular;
+                default: return nullptr;
+            }
+        };
+        const vec4 *emission = tracked(0), *ambient = tracked(2), *diffuse = tracked(4), *specular = tracked(6);
+        const auto times = [](const vec3 &colour, const vec4 *vertex) {
+            return vertex ? modulated(colour, xyz(*vertex)) : colour;
+        };
+        vec3 primary = state.scene, secondary{};
+        if (const vec4 *vertex = ambient ? ambient : emission)
+            primary = add(primary, modulated(state.factor, xyz(*vertex)));
+        const f32 exponent = shininess_exponent(state);
+        for (u32 i = 0; i < 8; ++i) {
+            const u32 type = (state.enabled_lights >> (i * 2)) & 3;
+            if (!type) continue;
+            const auto &light = state.lights[i];
+            vec3 to_light, half;
+            f32 attenuation = 1.0f;
+            if (type == 1) {
+                to_light = normalized(light.direction);
+                half = local_viewer ? normalized(add(to_light, to_viewer)) : light.half_vector;
+            } else {
+                const vec3 delta = add(light.position, scaled(eye3, -1.0f));
+                const f32 distance = std::sqrt(dot3(delta, delta));
+                if (light.range > 0.0f && distance > light.range) continue;
+                to_light = distance > 0.0f ? scaled(delta, 1.0f / distance) : delta;
+                half = normalized(add(to_light, to_viewer));
+                const f32 divisor = light.attenuation[0] + light.attenuation[1] * distance +
+                                      light.attenuation[2] * distance * distance;
+                attenuation = divisor > 0.0f ? 1.0f / divisor : 1.0f;
+                if (type == 3) {
+                    // The cone as a ramp: 1 at the inner cone, 0 at the edge, then the falloff
+                    // curve (the same kind as the shininess).
+                    const f32 ramp = dot3({light.spot[3], light.spot[4], light.spot[5]}, to_light) + light.spot[6];
+                    if (ramp <= 0.0f) continue;
+                    attenuation *= std::pow(std::min(ramp, 1.0f), spot_exponent(light));
+                }
+            }
+            const f32 n_dot_l = std::max(0.0f, dot3(normal, to_light));
+            const f32 n_dot_h = std::max(0.0f, dot3(normal, half));
+            const f32 power = n_dot_l > 0.0f && n_dot_h > 0.0f ? std::pow(n_dot_h, exponent) : 0.0f;
+            primary = add(primary, scaled(add(times(light.ambient, ambient),
+                                              scaled(times(light.diffuse, diffuse), n_dot_l)), attenuation));
+            secondary = add(secondary, scaled(times(light.specular, specular), power * attenuation));
+        }
+        // Without separate specular the highlight joins the primary colour.
+        if (!state.separate_specular && !(state.light_model & 1)) {
+            primary = add(primary, secondary);
+            secondary = {};
+        }
+        const f32 alpha = diffuse ? (*diffuse)[3] : state.alpha;
+        const auto clamp01 = [](f32 v) { return std::clamp(v, 0.0f, 1.0f); };
+        out.diffuse = {clamp01(primary[0]), clamp01(primary[1]), clamp01(primary[2]), clamp01(alpha)};
+        out.specular = {clamp01(secondary[0]), clamp01(secondary[1]), clamp01(secondary[2]), 1.0f};
+    }
+
+    const vec3 eye_direction = normalized(eye3);
+    const vec3 reflection = add(eye_direction, scaled(normal, -2.0f * dot3(normal, eye_direction)));
+    for (u32 stage = 0; stage < 4; ++stage) {
+        vec4 coordinate = attributes[9 + stage];
+        for (u32 component = 0; component < 4; ++component) {
+            const vec4 &plane = state.texgen_plane[stage][component];
+            switch (state.texgen[stage][component]) {
+                case texgen_eye_linear: coordinate[component] = dot4(plane, eye); break;
+                case texgen_object_linear: coordinate[component] = dot4(plane, position); break;
+                case texgen_sphere_map:
+                    if (component < 2) {
+                        const f32 m = 2.0f * std::sqrt(reflection[0] * reflection[0] + reflection[1] * reflection[1] +
+                                                         (reflection[2] + 1.0f) * (reflection[2] + 1.0f));
+                        coordinate[component] = m > 0.0f ? reflection[component] / m + 0.5f : 0.5f;
+                    }
+                    break;
+                case texgen_normal_map: if (component < 3) coordinate[component] = normal[component]; break;
+                case texgen_reflection_map: if (component < 3) coordinate[component] = reflection[component]; break;
+                default: break;
+            }
+        }
+        if (state.texture_matrix_enable[stage]) {
+            const auto &m = state.texture_matrix[stage];
+            coordinate = transform({vec4{m[0], m[1], m[2], m[3]}, vec4{m[4], m[5], m[6], m[7]},
+                                    vec4{m[8], m[9], m[10], m[11]}, vec4{m[12], m[13], m[14], m[15]}}, coordinate);
+        }
+        out.tex[stage] = coordinate;
+    }
+
+    f32 distance;
+    switch (state.fog_coord) {
+        case 0: distance = vertex_specular[3]; break;
+        case 1: distance = std::sqrt(dot3(eye3, eye3)); break;
+        case 2: case 3:
+            // Planar: the distance is the fog plane's value at the eye-space position.
+            distance = dot3({state.fog_plane[0], state.fog_plane[1], state.fog_plane[2]}, eye3) + state.fog_plane[3];
+            if (state.fog_coord == 3) distance = std::fabs(distance);
+            break;
+        default: distance = attributes[5][0]; break;
+    }
+    out.fog = fog_register(state, distance);
+    return out;
+}
+}

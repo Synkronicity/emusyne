@@ -1,0 +1,17398 @@
+#include <charconv>
+// GetContentRegionAvail().x
+
+#include <cstdio>
+#include <cstdlib>
+#include <cctype>
+#include <cerrno>
+#include <ctime>
+#include <cstring>
+#include <filesystem>
+#include <system_error>
+#include <unordered_map>
+#include <string>
+#include <optional>
+#include <functional>
+#include <thread>              // async DC render thread
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <chrono>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#endif
+#include "build.h"
+#include "emusyne_build_config.h"
+#include "application.h"
+#include "el1_host.h"
+#include "el1_profile.h"
+#include "el1_execution_mode.h"
+#include "pc_el1.h"
+#if defined(EMUSYNE_HAS_PROCESS_HOST)
+#include "pc_process.h"
+#endif
+#include "dc_el1.h"
+#if defined(EMUSYNE_HAS_WHP)
+#if EMUSYNE_HAS_CORE(pc)
+#include "pc_whp.h"
+#endif
+#endif
+
+#include "imgui_internal.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
+#include <SDL3/SDL.h>
+
+#include "helpers/console_diagnostics.h"
+#include "helpers/cvec.h"
+// FRAME_MULTI replaced by per-core/global ff_speed setting in AppSettings
+
+#include "helpers/debug.h"
+#include "native_pc_sample.h"
+#include "helpers/debugger/dbglog.h" // trace-log-to-file sink
+#include "helpers/hardware_catalog.h"
+#include "helpers/input_record.h" // .einp deterministic input recording
+#include "helpers/machine_container.h"
+#include "helpers/media_creation.h"
+#include "../vendor/stb_image_write.h" // DC_GUIFLICK diag dump (impl lives in full_sys.cpp)
+#include "keymap_translate.h"
+#include "gamepad_input.h"
+#include "ui_script.h"
+#include "xr_quest.h"
+#include "head_tracking.h"
+#include "spatial_audio_mac.h"
+#include "spatial_sound_win.h"
+#include "my_texture.h"
+#include <SDL3/SDL_vulkan.h>
+#include "render/vk_context.h"
+#include "render/vk_external_memory.h"
+#include "vma/vk_mem_alloc.h"
+#ifdef __APPLE__
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+#include <vulkan/vulkan_metal.h>  // a host renderer's display, shared from its own device
+#endif
+#endif
+#include "render/host_display.h"
+#if EMUSYNE_HAS_CORE(dreamcast)
+#include "render/dc_host_renderer_vk.h"
+#include "system/dreamcast/dc_bus.h" // DREAMCAST::core for the HW renderer view
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+#include "render/pc_glide_renderer_vk.h"
+#include "system/pc/pc_bus.h"
+#endif
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+#include "render/nvxx_renderer_vk.h"
+#include "render/nvxx_host_renderer_vk.h"
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+#include "system/xbox/xbox.h" // XBOX::core for the EL1 execution path
+#include "system/xbox/xbox_new_machine.h"
+#endif
+#include "full_sys.h"
+#include "qcow2_host.h"
+#include "sparse_container.h"
+#if EMUSYNE_HAS_CORE(ps1)
+#include "system/ps1/ps1_bus.h" // PS1 GP0 command-list window reads PS1::core::gpu_cap
+#endif
+#include "virtual_input.h"
+#include "helpers/path_util.h"
+#include "helpers/serialize/serialize.h"
+#include "helpers/build_info.h"
+#include "helpers/work_pool.h"
+#include "helpers/host_info.h"
+#include "perf_log.h"
+#include "helpers/test_env.h"
+
+// The window's title with no machine open: the product's name (cmake/EmusyneProduct.cmake), or for
+// the multi-system default product, "Emusyne Emulators".
+static const char *idle_window_title() {
+    return std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu") ? EMUSYNE_PRODUCT_NAME : "Emusyne Emulators";
+}
+#include "tinyfiledialogs.h"
+#include "bios_service.h"
+#include <cmath>
+#include "system/nds/nds_bus.h" // NDS Render Inspector poly-list window
+#include "win_crash_handler.h" // emusyne_install_win_crash_handler() -- Win64 JIT-crash diagnostic dump
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreVideo/CoreVideo.h>
+#include <mach/mach_time.h>
+#endif
+
+
+#ifdef __EMSCRIPTEN__
+#include "../libs/emscripten/emscripten_mainloop_stub.h"
+#endif
+
+#ifndef NDEBUG
+static bool show_controller_catalog{};
+static bool show_keyboard_catalog{};
+static bool show_lightgun_catalog{};
+static bool show_device_graph{};
+#endif
+
+#ifdef __APPLE__
+namespace {
+bool benchmark_lpm_owned{};
+bool benchmark_lpm_atexit_installed{};
+
+bool spawn_and_wait(const char *path, char *const argv[], std::string *output = nullptr)
+{
+    posix_spawn_file_actions_t actions;
+    int pipefd[2]{-1, -1};
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    if (output) {
+        if (pipe(pipefd) != 0 ||
+            posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) != 0 ||
+            posix_spawn_file_actions_addclose(&actions, pipefd[0]) != 0 ||
+            posix_spawn_file_actions_addclose(&actions, pipefd[1]) != 0) {
+            if (pipefd[0] >= 0) close(pipefd[0]);
+            if (pipefd[1] >= 0) close(pipefd[1]);
+            posix_spawn_file_actions_destroy(&actions);
+            return false;
+        }
+    }
+    pid_t pid{};
+    const int spawned = posix_spawn(&pid, path, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (output) close(pipefd[1]);
+    if (spawned != 0) {
+        if (output) close(pipefd[0]);
+        return false;
+    }
+    if (output) {
+        output->clear();
+        char bytes[1024];
+        for (;;) {
+            const ssize_t got = read(pipefd[0], bytes, sizeof bytes);
+            if (got > 0) output->append(bytes, static_cast<size_t>(got));
+            else if (got == 0) break;
+            else if (errno != EINTR) break;
+        }
+        close(pipefd[0]);
+    }
+    int status{};
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool benchmark_set_low_power_mode(bool enabled)
+{
+    char sudo_path[] = "/usr/bin/sudo";
+    char noninteractive[] = "-n";
+    char pmset_path[] = "/usr/bin/pmset";
+    char all_sources[] = "-a";
+    char setting[] = "lowpowermode";
+    char on[] = "1";
+    char off[] = "0";
+    char *set_argv[] = {sudo_path, noninteractive, pmset_path, all_sources, setting,
+                        enabled ? on : off, nullptr};
+    if (!spawn_and_wait(sudo_path, set_argv)) return false;
+    // The mutation completed. Retain ownership before verification so an unexpected query/parse
+    // failure still makes the process-exit guard force full power rather than leaving LPM behind.
+    benchmark_lpm_owned = enabled;
+
+    char get[] = "-g";
+    char custom[] = "custom";
+    char *get_argv[] = {pmset_path, get, custom, nullptr};
+    std::string settings;
+    if (!spawn_and_wait(pmset_path, get_argv, &settings)) return false;
+    size_t found = 0, position = 0;
+    while ((position = settings.find("lowpowermode", position)) != std::string::npos) {
+        const size_t line_end = settings.find('\n', position);
+        const std::string line = settings.substr(position, line_end - position);
+        const size_t value = line.find_last_not_of(" \t\r");
+        if (value == std::string::npos || line[value] != (enabled ? '1' : '0')) return false;
+        found++;
+        position = line_end == std::string::npos ? settings.size() : line_end + 1;
+    }
+    if (!found) return false;
+    return true;
+}
+
+void benchmark_restore_power_at_exit()
+{
+    if (benchmark_lpm_owned) (void)benchmark_set_low_power_mode(false);
+}
+}
+#endif
+
+// Mouse capture and keyboard capture are deliberately independent. Mouse capture enables SDL
+// relative mode for a guest mouse and releases on Esc/focus loss. Keyboard capture only controls
+// whether physical host keys reach the emulated keyboard; virtual keys remain a separate source,
+// and host hotkeys remain available while keyboard capture is off.
+static bool g_mouse_captured = false;
+static bool g_keyboard_captured = false;
+static ImGuiKey g_capture_swallow_key = ImGuiKey_None; // key that engaged capture; swallowed until released
+static i32 g_cap_dx = 0, g_cap_dy = 0, g_cap_wheel = 0;
+static u32 g_cap_buttons = 0; // bit0 = left, bit1 = right, bit2 = middle
+static float g_cap_fx = 0.f, g_cap_fy = 0.f; // SDL3 relative motion is fractional: carry the remainder
+// A PC in dynamic timing reports the mouse in real time: captured events are queued with the host
+// time they happened (steady_clock ns) and each PS/2 report takes the ones of its interval
+// (captured_mouse_poll_until). Guarded by a spin flag: the consumer runs inside the EL1 VM.
+struct timed_mouse_event { u64 host_ns; float dx, dy; i32 wheel; u32 buttons; };
+static std::deque<timed_mouse_event> g_timed_mouse_queue;
+static std::atomic_flag g_timed_mouse_lock = ATOMIC_FLAG_INIT;
+static std::atomic<bool> g_timed_mouse{false};
+static float g_timed_rx = 0.f, g_timed_ry = 0.f; // consumer-side fraction carry
+static u64 steady_now_ns() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+struct timed_mouse_guard {
+    timed_mouse_guard() { while (g_timed_mouse_lock.test_and_set(std::memory_order_acquire)) {} }
+    ~timed_mouse_guard() { g_timed_mouse_lock.clear(std::memory_order_release); }
+};
+static void push_timed_mouse(const timed_mouse_event &event) {
+    timed_mouse_guard guard;
+    if (g_timed_mouse_queue.size() >= 8192) g_timed_mouse_queue.pop_front(); // nobody draining
+    g_timed_mouse_queue.push_back(event);
+}
+// The host display's refresh, for a machine whose vblanks follow it (the Xbox in dynamic timing): a
+// display link stamps each refresh in the host's counter (mach_absolute_time), with the period in
+// its ticks; 0 while unknown.
+static std::atomic<u64> g_host_vsync{0}, g_host_vsync_period{0};
+#ifdef __APPLE__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // CVDisplayLink: macOS 15 prefers NSView's
+static CVDisplayLinkRef g_display_link{};
+static CVReturn host_vsync_tick(CVDisplayLinkRef, const CVTimeStamp *, const CVTimeStamp *output, CVOptionFlags,
+                                CVOptionFlags *, void *) {
+    // output: when the frame now being prepared reaches the screen, a refresh.
+    if ((output->flags & kCVTimeStampVideoRefreshPeriodValid) && output->videoTimeScale) {
+        static const double ticks_per_second = [] {
+            mach_timebase_info_data_t timebase{};
+            mach_timebase_info(&timebase);
+            return 1e9 * timebase.denom / timebase.numer;
+        }();
+        g_host_vsync_period.store(static_cast<u64>(static_cast<double>(output->videoRefreshPeriod) *
+                                                   ticks_per_second / output->videoTimeScale),
+                                  std::memory_order_release);
+    }
+    if (output->flags & kCVTimeStampHostTimeValid) g_host_vsync.store(output->hostTime, std::memory_order_release);
+    return kCVReturnSuccess;
+}
+// Follows the display under the window's centre.
+static void start_host_vsync(SDL_Window *window) {
+    if (g_display_link) return;
+    if (CVDisplayLinkCreateWithActiveCGDisplays(&g_display_link) != kCVReturnSuccess) {
+        g_display_link = nullptr;
+        return;
+    }
+    if (window) {
+        int x = 0, y = 0, w = 0, h = 0;
+        SDL_GetWindowPosition(window, &x, &y);
+        SDL_GetWindowSize(window, &w, &h);
+        CGDirectDisplayID display{};
+        uint32_t count = 0;
+        if (CGGetDisplaysWithPoint(CGPointMake(x + w / 2.0, y + h / 2.0), 1, &display, &count) == kCGErrorSuccess && count)
+            CVDisplayLinkSetCurrentCGDisplay(g_display_link, display);
+    }
+    CVDisplayLinkSetOutputCallback(g_display_link, &host_vsync_tick, nullptr);
+    CVDisplayLinkStart(g_display_link);
+}
+static void stop_host_vsync() {
+    if (!g_display_link) return;
+    CVDisplayLinkStop(g_display_link);
+    CVDisplayLinkRelease(g_display_link);
+    g_display_link = nullptr;
+    g_host_vsync.store(0, std::memory_order_release);
+    g_host_vsync_period.store(0, std::memory_order_release);
+}
+#pragma clang diagnostic pop
+static u64 host_counter_now() { return mach_absolute_time(); }
+static double host_ns_per_tick() {
+    static const double ns_per_tick = [] {
+        mach_timebase_info_data_t timebase{};
+        mach_timebase_info(&timebase);
+        return double(timebase.numer) / timebase.denom;
+    }();
+    return ns_per_tick;
+}
+// The first display refresh at least lead_ns from now (host ticks, the display link's); 0 without
+// the link.
+static u64 refresh_after(u64 lead_ns) {
+    const u64 refresh = g_host_vsync.load(std::memory_order_acquire), period = g_host_vsync_period.load(std::memory_order_acquire);
+    if (!refresh || !period) return 0;
+    const u64 earliest = mach_absolute_time() + u64(double(lead_ns) / host_ns_per_tick());
+    const u64 past = (earliest >= refresh ? earliest - refresh : period - (refresh - earliest) % period) % period;
+    return earliest + (past ? period - past : 0);
+}
+static u64 refresh_period_ns() {
+    return u64(double(g_host_vsync_period.load(std::memory_order_acquire)) * host_ns_per_tick());
+}
+// lead_ns before the refresh, on the steady clock.
+static std::chrono::steady_clock::time_point before_refresh(u64 refresh, u64 lead_ns) {
+    const double from_now = (double(refresh) - double(mach_absolute_time())) * host_ns_per_tick() - double(lead_ns);
+    return std::chrono::steady_clock::now() + std::chrono::nanoseconds(i64(from_now));
+}
+static void sleep_before_refresh(u64 refresh, u64 lead_ns) {
+    const double from_now = (double(refresh) - double(mach_absolute_time())) * host_ns_per_tick() - double(lead_ns);
+    if (from_now > 0) SDL_DelayPrecise(u64(from_now));
+}
+// How long it is now past lead_ns before the refresh (0 before then).
+static u64 late_for_refresh(u64 refresh, u64 lead_ns) {
+    const double past = (double(mach_absolute_time()) - double(refresh)) * host_ns_per_tick() + double(lead_ns);
+    return past > 0 ? u64(past) : 0;
+}
+// Whether it is now a refresh after the given one (and not yet two): the window's image came then.
+static bool refresh_later(u64 refresh) {
+    const u64 period = g_host_vsync_period.load(std::memory_order_acquire), now = mach_absolute_time();
+    return refresh && period && now > refresh + period / 2 && now < refresh + period + period / 2;
+}
+#else
+static void start_host_vsync(SDL_Window *) {}
+static void stop_host_vsync() {}
+static u64 refresh_after(u64) { return 0; }
+static u64 refresh_period_ns() { return 0; }
+static std::chrono::steady_clock::time_point before_refresh(u64, u64) { return {}; }
+static void sleep_before_refresh(u64, u64) {}
+static u64 late_for_refresh(u64, u64) { return 0; }
+static bool refresh_later(u64) { return false; }
+static u64 host_counter_now() { return 0; }
+#endif
+static i32 g_record_mouse_dx = 0;
+static i32 g_record_mouse_dy = 0;
+static u32 g_record_mouse_buttons = 0;
+static i32 g_replay_mouse_dx = 0;
+static i32 g_replay_mouse_dy = 0;
+static u32 g_replay_mouse_buttons = 0;
+static float g_cap_mouse_sens = 1.0f; // host->guest mouse delta scale while captured (Play-window slider; "capture_mouse_sens_pct"/100)
+static float g_cap_sens_rx = 0.f, g_cap_sens_ry = 0.f; // fractional carry so sens<1 doesn't quantize small moves to 0
+// DIAG: diffed per second into the frame-timing breakdown so the wall second accounts for sh4 + arm + snd
+// (cores) + holly-snapshot + the machine waiting for the renderer + (ImGui/present rest).
+#if DC_SUBSYS_TIMING
+static u64 g_emu_exec_ns = 0; // real advance_time() wall (dbg_t_sh4 is 0 in release) -> lets uibuild subtract emu cleanly
+#endif
+static void apply_replay_input(full_system *fsys, const std::string &spec); // fwd: used by the emu thread (defined later)
+static bool gui_core_mode_enabled(jsm::systems system, const AppSettings &settings);
+
+static u64 unix_wall_time_ns()
+{
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+#if EMUSYNE_HAS_CORE(pc)
+static u64 pc_benchmark_execution_cycles(const PC::core *pc)
+{
+    return pc->clock.dynamic_cpu ? pc->clock.cpu_cycles : pc->clock.master_cycles;
+}
+#endif
+
+// A benchmarked machine's guest cycles: its CPU's and its board's (they differ under the PC's and the
+// Xbox's dynamic clocks; the Xbox's board counts nanoseconds). Benchmarks run the Dreamcast, the PC
+// or the Xbox, as far as this build has them.
+static void benchmark_machine_cycles(jsm_system *sys, jsm::systems which, u64 &cpu, u64 &board)
+{
+    cpu = board = 0;
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX) {
+        const auto *xbox = static_cast<const XBOX::core *>(sys);
+        // The CPU's clock as its frame records count it (its ticks are hundredths of a cycle).
+        cpu = (xbox->dynamic.enabled ? xbox->dynamic.cpu_cycles : xbox->cpu.cpu_clock()) / 100;
+        board = xbox->master_cycles;
+    }
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (which == jsm::systems::DREAMCAST) cpu = board = static_cast<DREAMCAST::core *>(sys)->master_cycles;
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+    if (jsm::pc_system(which)) {
+        const auto *pc = static_cast<const PC::core *>(sys);
+        cpu = pc_benchmark_execution_cycles(pc);
+        board = pc->clock.master_cycles;
+    }
+#endif
+    (void)sys;
+    (void)which;
+}
+
+// The Dreamcast's frame render: skipped for all but the last frame of a batch (fast-forward, catch-up),
+// and with a render-off benchmark not even geometry is captured.
+static void dc_render_skip([[maybe_unused]] jsm_system *sys, [[maybe_unused]] bool skip)
+{
+#if EMUSYNE_HAS_CORE(dreamcast)
+    static_cast<DREAMCAST::core *>(sys)->holly.render_skip = skip;
+#endif
+}
+static void dc_benchmark_render_off([[maybe_unused]] jsm_system *sys)
+{
+#if EMUSYNE_HAS_CORE(dreamcast)
+    auto &holly = static_cast<DREAMCAST::core *>(sys)->holly;
+    holly.render_skip = true;
+    holly.capture_hw_snap = false;
+#endif
+}
+
+static u64 benchmark_env_u64(const char *name, u64 fallback)
+{
+    const char *text = getenv(name);
+    if (!text || !*text) return fallback;
+    char *end = nullptr;
+    const unsigned long long value = strtoull(text, &end, 0);
+    return end && !*end ? static_cast<u64>(value) : fallback;
+}
+
+static u64 benchmark_rgba_hash(const void *pixels, size_t bytes, u32 width, u32 height)
+{
+    if (!pixels || !bytes || !width || !height) return 0;
+    // FNV-1a-64 is deliberately simple and stable across builds. Mix dimensions so equal byte
+    // prefixes at different video modes cannot alias. This is a bisection fingerprint, not a
+    // cryptographic identity.
+    u64 hash = 1469598103934665603ull;
+    const auto mix = [&hash](u8 byte) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    };
+    for (u32 shift = 0; shift < 32; shift += 8) mix(static_cast<u8>(width >> shift));
+    for (u32 shift = 0; shift < 32; shift += 8) mix(static_cast<u8>(height >> shift));
+    const u8 *data = static_cast<const u8 *>(pixels);
+    for (size_t i = 0; i < bytes; i++) mix(data[i]);
+    return hash ? hash : 1;
+}
+
+static u64 benchmark_rgba_dhash(const u32 *pixels, u32 width, u32 height)
+{
+    if (!pixels || !width || !height) return 0;
+    const auto luminance = [](u32 pixel) {
+        return (pixel & 0xFFu) + ((pixel >> 8) & 0xFFu) +
+               ((pixel >> 16) & 0xFFu);
+    };
+    u64 hash = 0;
+    for (u32 y = 0; y < 8; y++) {
+        const u32 sy = std::min(height - 1, ((2 * y + 1) * height) / 16);
+        for (u32 x = 0; x < 8; x++) {
+            const u32 sx0 = std::min(width - 1, x * width / 8);
+            const u32 sx1 = std::min(width - 1, (x + 1) * width / 8);
+            hash = (hash << 1) |
+                static_cast<u64>(luminance(pixels[static_cast<size_t>(sy) * width + sx0]) >
+                                 luminance(pixels[static_cast<size_t>(sy) * width + sx1]));
+        }
+    }
+    return hash;
+}
+
+static void apply_compatibility_settings([[maybe_unused]] const AppSettings &settings)
+{
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+    // Seed the selected compatibility policies before any PC CPU object exists.
+    X87::core::set_default_native_precision(settings.get_x87_native_precision().c_str());
+    X87::core::set_default_note_publication(settings.get_x87_note_publication().c_str());
+#endif
+}
+
+#ifndef NDEBUG
+static const char *device_relation_label(device_relation relation) {
+    switch (relation) {
+        case DR_contained: return "contains";
+        case DR_attached: return "attached";
+        case DR_inserted: return "inserted";
+    }
+    return "unknown";
+}
+
+static const char *device_ownership_label(device_ownership ownership) {
+    switch (ownership) {
+        case DO_root: return "root";
+        case DO_integrated: return "integrated";
+        case DO_installed: return "installed";
+        case DO_independent: return "peripheral";
+    }
+    return "unknown";
+}
+
+static const char *device_interface_kind_label(IO_CLASSES kind) {
+    switch (kind) {
+        case HID_DISPLAY: return "display";
+        case HID_CONTROLLER: return "controller";
+        case HID_KEYBOARD: return "keyboard";
+        case HID_MOUSE: return "mouse";
+        case HID_CHASSIS: return "chassis";
+        case HID_AUDIO_CHANNEL: return "audio";
+        case HID_CART_PORT: return "cartridge";
+        case HID_DISC_DRIVE: return "disc drive";
+        case HID_AUDIO_CASSETTE: return "cassette";
+        case HID_TOUCHSCREEN: return "touchscreen";
+        case HID_LIGHTGUN: return "lightgun";
+        case HID_HEX_KEYPAD: return "hex keypad";
+        case HID_REMOVABLE_STORAGE: return "removable storage";
+        case HID_NVRAM: return "NVRAM";
+        case HID_RTC: return "RTC";
+        case HID_NONE: return "interface";
+    }
+    return "interface";
+}
+
+static void render_device_graph(full_system *fsys) {
+    if (!show_device_graph) return;
+    if (!ImGui::Begin("Device graph", &show_device_graph)) {
+        ImGui::End();
+        return;
+    }
+    if (!fsys || !fsys->machine || !fsys->machine->devices) {
+        ImGui::TextUnformatted("No machine is constructed.");
+        ImGui::End();
+        return;
+    }
+
+    const emulation_session &session = *fsys->machine->devices;
+    std::function<void(const device_instance &, const device_relationship *)> render_device;
+    render_device = [&](const device_instance &device, const device_relationship *incoming) {
+        ImGui::PushID(static_cast<int>(device.id));
+        std::string label;
+        if (incoming) {
+            label = device_relation_label(incoming->relation);
+            if (!incoming->port_id.empty()) label += " at " + incoming->port_id;
+            label += ": ";
+        }
+        label += device.type ? std::string(device.type->label) : "Unknown device";
+        const bool open = ImGui::TreeNodeEx("##device", ImGuiTreeNodeFlags_DefaultOpen, "%s", label.c_str());
+        if (open) {
+            ImGui::Text("instance %llu | %s | %s", static_cast<unsigned long long>(device.id),
+                device_ownership_label(device.ownership), device.powered ? "powered" : "off");
+            if (device.type) ImGui::Text("type: %.*s", static_cast<int>(device.type->id.value.size()),
+                device.type->id.value.data());
+            if (!device.role_id.empty()) ImGui::Text("role: %s", device.role_id.c_str());
+            for (const device_interface_instance &interface : device.interfaces)
+                ImGui::BulletText("%s: %s%s", device_interface_kind_label(interface.kind), interface.label.c_str(),
+                    interface.resolved_object() ? "" : " (unresolved)");
+            for (const resource_binding_instance &resource : session.resource_bindings())
+                if (resource.owner_id == device.id)
+                    ImGui::BulletText("resource %s: %s", resource.slot_id.c_str(), resource.backing_path.c_str());
+            for (const device_relationship &relationship : session.relationships()) {
+                if (relationship.parent_id != device.id) continue;
+                const device_instance *child = session.find_device(relationship.child_id);
+                if (child) render_device(*child, &relationship);
+            }
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    };
+
+    for (const device_instance *root : session.roots())
+        if (root) render_device(*root, nullptr);
+    ImGui::End();
+}
+#endif
+
+static bool apply_recorded_hardware_topology(full_system *frontend, const input_record_header &header) {
+    if (!frontend || !frontend->sys) return false;
+    if (!frontend->machine || !frontend->machine->devices) return false;
+    session_error error;
+    if (input_record_apply_hardware_topology(*frontend->machine->devices, header, error)) {
+        frontend->refresh_live_hardware();
+        return true;
+    }
+    std::fprintf(stderr, "\nEINP2: invalid initial device tree: %s\n", error.message.c_str());
+    return false;
+}
+
+static std::vector<input_record_header::recorded_resource_binding> resolve_recorded_resource_bindings(
+    const input_record_header &header, const std::string &primary_media_path,
+    const std::string &recording_path, bool bind_primary_media) {
+    const std::filesystem::path recording_dir = std::filesystem::path(recording_path).parent_path();
+    std::vector<input_record_header::recorded_resource_binding> bindings;
+    for (const auto &binding : header.resource_bindings) {
+        std::filesystem::path backing(binding.backing_path);
+        const bool primary = !header.rom.empty() && backing.filename() == header.rom;
+        if (primary) {
+            if (!bind_primary_media) continue;
+            backing = primary_media_path;
+        } else if (backing.is_relative())
+            backing = recording_dir / backing;
+        bindings.push_back({
+            .slot_id = binding.slot_id,
+            .backing_path = backing.lexically_normal().string(),
+            .bound_at = binding.bound_at,
+        });
+    }
+    return bindings;
+}
+
+static void apply_recorded_resource_binding_overrides(full_system *frontend, const input_record_header &header,
+    const std::string &primary_media_path, const std::string &recording_path) {
+    if (!frontend) return;
+    std::vector<std::pair<std::string, std::string>> bindings;
+    for (const auto &binding :
+         resolve_recorded_resource_bindings(header, primary_media_path, recording_path, false))
+        bindings.emplace_back(binding.slot_id, binding.backing_path);
+    frontend->set_resource_binding_overrides(bindings);
+}
+
+bool imgui_emusyne_app::apply_port_device_type(device_instance_id parent_id, std::string_view port_id,
+    std::string_view device_type_id) {
+    if (!fsys || !fsys->machine || !fsys->machine->devices) return false;
+
+    input_record_header before;
+    if (rec_file) {
+        record_flush_input_run();
+        before = record_topology;
+    } else {
+        input_record_set_hardware_topology(before, *fsys->machine->devices);
+    }
+
+    if (!fsys->set_port_device_type(parent_id, port_id, device_type_id)) return false;
+    fsys->persist_machine_bundle();
+    if (!rec_file) return true;
+
+    input_record_header after;
+    input_record_set_hardware_topology(after, *fsys->machine->devices);
+    const std::vector<input_record_line> events = input_record_diff_hardware_topology(before, after);
+    for (const input_record_line &event : events) {
+        if (!write_input_record_line(static_cast<FILE *>(rec_file), event)) return false;
+    }
+    record_topology.devices = std::move(after.devices);
+    record_topology.relationships = std::move(after.relationships);
+    fflush(static_cast<FILE *>(rec_file));
+    return true;
+}
+
+bool imgui_emusyne_app::apply_peripheral_profile(const peripheral_profile &profile) {
+    if (!fsys || !fsys->machine || !fsys->machine->devices) return false;
+
+    input_record_header before;
+    if (rec_file) {
+        record_flush_input_run();
+        before = record_topology;
+    } else {
+        input_record_set_hardware_topology(before, *fsys->machine->devices);
+    }
+    if (!fsys->apply_peripheral_profile(profile)) return false;
+    fsys->persist_machine_bundle();
+    if (!rec_file) return true;
+
+    input_record_header after;
+    input_record_set_hardware_topology(after, *fsys->machine->devices);
+    const std::vector<input_record_line> events = input_record_diff_hardware_topology(before, after);
+    for (const input_record_line &event : events)
+        if (!write_input_record_line(static_cast<FILE *>(rec_file), event)) return false;
+    record_topology.devices = std::move(after.devices);
+    record_topology.relationships = std::move(after.relationships);
+    fflush(static_cast<FILE *>(rec_file));
+    return true;
+}
+
+bool imgui_emusyne_app::insert_media_with_recording(physical_io_device &pio, const char *path, bool is_folder) {
+    if (!fsys || !path || !path[0]) return false;
+    const resource_reference_description *reference = fsys->launch_resource_for_media(pio);
+    const bool runtime_change = fsys->machine && fsys->machine->devices &&
+        fsys->machine->devices->power_state() == SPS_on;
+    if (rec_file && reference && runtime_change) record_flush_input_run();
+    if (!fsys->insert_media(pio, path, is_folder)) return false;
+    if (!rec_file || !reference || !runtime_change) return true;
+
+    input_record_line event;
+    event.kind = IRLK_resource_bind;
+    event.resource_slot_id = reference->id.value;
+    event.resource_backing_path = path;
+    event.resource_phase = CAP_runtime;
+    if (!write_input_record_line(static_cast<FILE *>(rec_file), event)) return false;
+    if (fsys->machine && fsys->machine->devices)
+        input_record_set_resource_bindings(record_topology, *fsys->machine->devices);
+    fflush(static_cast<FILE *>(rec_file));
+    return true;
+}
+
+void imgui_emusyne_app::eject_media_with_recording(physical_io_device &pio) {
+    if (!fsys) return;
+    EmuThread::Guard guard(emu_thread); // the media leaves a machine that may be reading it
+    const resource_reference_description *reference = fsys->launch_resource_for_media(pio);
+    const bool was_bound = reference && fsys->machine && fsys->machine->devices &&
+        fsys->machine->devices->find_resource_binding(reference->id);
+    const bool runtime_change = fsys->machine && fsys->machine->devices &&
+        fsys->machine->devices->power_state() == SPS_on;
+    if (rec_file && was_bound && runtime_change) record_flush_input_run();
+    fsys->eject_media(pio);
+    if (!rec_file || !was_bound || !reference || !runtime_change ||
+        (fsys->machine && fsys->machine->devices && fsys->machine->devices->find_resource_binding(reference->id)))
+        return;
+
+    input_record_line event;
+    event.kind = IRLK_resource_unbind;
+    event.resource_slot_id = reference->id.value;
+    if (!write_input_record_line(static_cast<FILE *>(rec_file), event)) return;
+    if (fsys->machine && fsys->machine->devices)
+        input_record_set_resource_bindings(record_topology, *fsys->machine->devices);
+    fflush(static_cast<FILE *>(rec_file));
+}
+
+bool imgui_emusyne_app::prepare_replay_frame()
+{
+    bool topology_changed = false;
+    while (replay_idx < replay_body.size()
+           && replay_body[replay_idx].kind != IRLK_input) {
+        const input_record_line &event = replay_body[replay_idx];
+        bool applied = false;
+        const bool reset_event = fsys && fsys->machine && fsys->machine->devices && event.control_state &&
+            input_record_chassis_event_has_semantic(*fsys->machine->devices, event, {"chassis.reset"});
+        if (fsys && event.kind == IRLK_resource_bind) {
+            if (event.resource_phase != CAP_runtime) {
+                std::fprintf(stderr,
+                    "\nEINP2: runtime resource bind "
+                    "has non-runtime phase\n");
+                replay_idx = replay_body.size();
+                replay_held = 0;
+                return false;
+            }
+            std::filesystem::path backing(event.resource_backing_path);
+            if (backing.is_relative()) backing = std::filesystem::path(replay_source_path).parent_path() / backing;
+            applied = fsys->bind_launch_resource(event.resource_slot_id, backing.lexically_normal().string().c_str(),
+                CAP_runtime, false, false);
+        } else if (fsys && event.kind == IRLK_resource_unbind) {
+            applied = fsys->eject_launch_resource(event.resource_slot_id, CAP_runtime, false);
+        } else if (fsys && fsys->machine && fsys->machine->devices) {
+            session_error error;
+            applied = input_record_apply_hardware_event(*fsys->machine->devices, event, error);
+            if (!applied) std::fprintf(stderr, "\nEINP2: topology event failed: %s\n", error.message.c_str());
+        }
+        if (!applied) {
+            std::fprintf(stderr,
+                         "\nEINP2: invalid topology event at body entry %zu\n",
+                         replay_idx);
+            replay_idx = replay_body.size();
+            replay_held = 0;
+            return false;
+        }
+        if (reset_event && fsys->machine && fsys->machine->devices &&
+            fsys->machine->devices->power_state() == SPS_on) {
+            fsys->audio.lock_all();
+            audio_needs_prime = fsys->run_state == FSS_play;
+            // Threaded, the replay runs on the emulation thread: its reset goes in EL1 there too.
+            if (gui_mt && emu_thread.running()) reset_on_emu_thread();
+            else fsys->sys->reset();
+        }
+        if (event.kind == IRLK_device_create || event.kind == IRLK_device_configure ||
+            event.kind == IRLK_device_remove || event.kind == IRLK_device_attach || event.kind == IRLK_device_detach)
+            topology_changed = true;
+        replay_idx++;
+    }
+    if (topology_changed && fsys) fsys->refresh_live_hardware();
+    if (replay_idx >= replay_body.size()) return false;
+    const input_record_line &input = replay_body[replay_idx];
+    apply_replay_input(fsys, input.spec);
+    if (input.rtc_epoch >= 0 && fsys && fsys->sys)
+        fsys->sys->set_current_rtc_epoch(input.rtc_epoch);
+    return true;
+}
+
+void imgui_emusyne_app::advance_replay_frame()
+{
+    if (replay_idx >= replay_body.size()
+        || replay_body[replay_idx].kind != IRLK_input)
+        return;
+    if (++replay_held >= replay_body[replay_idx].nframes) {
+        replay_idx++;
+        replay_held = 0;
+    }
+}
+// DC_UIPROF: mini flame-graph of the ImGui window build.
+static u64 g_ui_emuwin_ns=0, g_ui_play_ns=0, g_ui_media_ns=0, g_ui_debug_ns=0, g_ui_menu_ns=0;
+static u64 g_imgui_nf_ns=0, g_imgui_render_ns=0; // ImGui backend NewFrame trio / ImGui::Render (draw-data gen)
+static u64 g_ml_rdcv_ns=0, g_ml_input_ns=0, g_ml_reap_ns=0; // localize "mainloop-rest": render_dc_gpu_view / update_input / reap_fsys
+#define UIPROF(acc, stmt) do { u64 _up0=SDL_GetTicksNS(); stmt; acc += SDL_GetTicksNS()-_up0; } while(0)
+// DIAG: outer-loop breakdown to localize the per-iteration "rest".
+// g_uiframe_ns = ImGui NewFrame .. Render/GetDrawData span (includes emu + dc-render + CPU window BUILDING);
+// g_present_ns = swapchain acquire .. vkQueuePresentKHR (fence wait + GPU UI compositing/RenderDrawData + present).
+// CPU ui-build = g_uiframe - emu - dc-render; if g_present dominates, decoupling UI build won't help (need a
+// UI-less intermediate present instead). Diffed per second into the perf line as loop[uiframe= present=].
+static u64 g_uiframe_ns = 0;
+static u64 g_present_ns = 0;
+static u64 g_paced_present_ns = 0;  // when the window's last frame presented, paced (0: not paced)
+
+static void release_mouse_capture() {
+    g_mouse_captured = false;
+    if (g_timed_mouse.load(std::memory_order_relaxed)) {
+        // Drop unreported motion; the guest still sees the buttons come up.
+        timed_mouse_guard guard;
+        g_timed_mouse_queue.clear();
+        g_timed_mouse_queue.push_back({steady_now_ns(), 0.f, 0.f, 0, 0});
+    }
+    g_cap_fx = g_cap_fy = 0.f;
+    g_cap_dx = g_cap_dy = g_cap_wheel = 0;
+    g_cap_sens_rx = g_cap_sens_ry = 0.f;
+    g_cap_buttons = 0;
+}
+
+// The headset's view (--xr: xr_vulkan_main): the Xbox's renderer draws both eyes, and the GUI shows them
+// fullscreen, the right eye's frame put in for the left's as that eye draws.
+static bool g_xr_mode{};
+static ImTextureID g_xr_eye_textures[2]{};
+#if defined(EMUSYNE_XR)
+static std::vector<std::string> g_launch_args;  // the activity's, for the headset's (File, Open in Headset)
+#endif
+
+// Capture only works for the focused window: keystrokes go to whichever app has focus, and macOS
+// refuses relative mouse mode to a window that is not key. A capture gesture can arrive while the
+// window is not focused (a mouse-button hotkey, or right after launch from another app), so
+// engaging capture brings the window forward first.
+static SDL_Window *g_main_window{};
+static void focus_for_capture() {
+    if (g_main_window && !(SDL_GetWindowFlags(g_main_window) & SDL_WINDOW_INPUT_FOCUS))
+        SDL_RaiseWindow(g_main_window);
+}
+
+static void start_mouse_capture(full_system *fsys) {
+    if (!fsys || !fsys->io.mouse.vec) return; // no live guest mouse to feed
+    focus_for_capture();
+    g_mouse_captured = true;
+    // Once absolute updates stop, force the guest onto the relative poll feed.
+    fsys->io.mouse.get().mouse.abs.valid = false;
+}
+
+static void release_input_capture() {
+    release_mouse_capture();
+    g_keyboard_captured = false;
+}
+
+// JSM_MOUSE poll: hand the guest the accumulated delta since its last read, then reset.
+static void captured_mouse_poll(void * /*ctx*/, i32 &dx, i32 &dy, i32 &dw, u32 &buttons)
+{
+    float fx = g_cap_dx * g_cap_mouse_sens + g_cap_sens_rx; // apply sensitivity; carry the fraction so a
+    float fy = g_cap_dy * g_cap_mouse_sens + g_cap_sens_ry; // sub-1.0 setting doesn't quantize small moves to 0
+    dx = static_cast<i32>(fx); dy = static_cast<i32>(fy); dw = g_cap_wheel;
+    g_cap_sens_rx = fx - static_cast<float>(dx); g_cap_sens_ry = fy - static_cast<float>(dy);
+    g_cap_dx = g_cap_dy = g_cap_wheel = 0;
+    buttons = g_cap_buttons;
+    g_record_mouse_dx += dx;
+    g_record_mouse_dy += dy;
+    g_record_mouse_buttons = buttons;
+#if DC_DIAG
+    if (dx || dy || buttons) { static int n=0; if (n++%30==0) printf("[KBMDIAG] poll dx=%d dy=%d btn=%u\n", dx, dy, buttons); }
+#endif
+}
+
+// JSM_MOUSE poll_until: the captured events that happened by host_ns, at most one button change.
+static void captured_mouse_poll_until(void *, u64 host_ns, i32 &dx, i32 &dy, i32 &dw, u32 &buttons)
+{
+    float fx = g_timed_rx, fy = g_timed_ry;
+    i32 wheel = 0;
+    {
+        timed_mouse_guard guard;
+        while (!g_timed_mouse_queue.empty() && g_timed_mouse_queue.front().host_ns <= host_ns) {
+            const timed_mouse_event event = g_timed_mouse_queue.front();
+            g_timed_mouse_queue.pop_front();
+            fx += event.dx * g_cap_mouse_sens;
+            fy += event.dy * g_cap_mouse_sens;
+            wheel += event.wheel;
+            if (event.buttons != buttons) {
+                buttons = event.buttons;
+                break; // the next report carries the next change
+            }
+        }
+    }
+    dx = static_cast<i32>(fx); dy = static_cast<i32>(fy); dw = wheel;
+    g_timed_rx = fx - static_cast<float>(dx); g_timed_ry = fy - static_cast<float>(dy);
+    g_record_mouse_dx += dx;
+    g_record_mouse_dy += dy;
+    g_record_mouse_buttons = buttons;
+}
+
+static void replay_mouse_poll(void *, i32 &dx, i32 &dy, i32 &dw, u32 &buttons) {
+    dx = g_replay_mouse_dx;
+    dy = g_replay_mouse_dy;
+    dw = 0;
+    buttons = g_replay_mouse_buttons;
+    g_replay_mouse_dx = 0;
+    g_replay_mouse_dy = 0;
+}
+
+// Frame-pacing target fps. When the "snap_refresh" setting is on and the emulated refresh is within 3% of the
+// monitor's actual refresh rate, pace to the MONITOR's rate instead (e.g. 59.94 -> 60.00) so VSync presents
+// land 1:1 and the periodic refresh-mismatch judder disappears (the game then runs ~0.1% off-speed). Off by
+// default; falls back to the guest rate when off, no window, or the rates differ by more than 3%.
+static double snapped_pace_fps(double guest_fps, AppSettings &settings, SDL_Window *window) {
+    if (guest_fps <= 0.0) guest_fps = 60.0;
+    if (!settings.get_setting_bool("snap_refresh", false) || !window) return guest_fps;
+    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+    if (m && m->refresh_rate > 0.0f) {
+        double hz = static_cast<double>(m->refresh_rate);
+        double d = guest_fps - hz; if (d < 0) d = -d;
+        if (d / hz < 0.03) return hz;
+    }
+    return guest_fps;
+}
+
+// Roboto Medium (Apache-2.0), embedded from the vendored Roboto-Medium.ttf so the binary is self-contained
+// (no external font file to ship). Loaded as the default ImGui UI font in vulkan_main.
+static const unsigned char roboto_medium_ttf[] = {
+#include "fonts/roboto_medium_ttf.inc"
+
+};
+
+// Nearest-neighbor on the Vulkan path is selected per-texture via my_texture::for_image(nearest); these
+// stubs keep the shared UI call sites (push/pop around the emu window) backend-agnostic no-ops.
+static void push_nearest_sampler(void*) {}
+static void pop_sampler() {}
+
+static bool dreamcast_perceptual_color_enabled(const full_system *fsys)
+{
+    if (!fsys || !fsys->sys || fsys->sys->kind != jsm::systems::DREAMCAST)
+        return false;
+    for (const auto& pw : fsys->present_widgets) {
+        if (strcmp(pw.ini_key, "perceptual_color") == 0)
+            return pw.widget.kind == JSMD_checkbox && pw.widget.checkbox.value != 0;
+    }
+    return false;
+}
+
+#ifdef JSM_VULKAN
+static void set_imgui_perceptual_exponent(const ImDrawList*, const ImDrawCmd *cmd)
+{
+    auto *render_state = static_cast<ImGui_ImplVulkan_RenderState *>(
+        ImGui::GetPlatformIO().Renderer_RenderState);
+    if (!render_state || !cmd->UserCallbackData)
+        return;
+    const float exponent = *static_cast<const float *>(cmd->UserCallbackData);
+    vkCmdPushConstants(render_state->CommandBuffer, render_state->PipelineLayout,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(float) * 4,
+                       sizeof(float), &exponent);
+}
+
+static void begin_perceptual_color(bool enabled)
+{
+    if (!enabled) return;
+    static float exponent = 0.74f;
+    ImGui::GetWindowDrawList()->AddCallback(set_imgui_perceptual_exponent, &exponent);
+}
+
+static void end_perceptual_color(bool enabled)
+{
+    if (!enabled) return;
+    static float exponent = 1.0f;
+    ImGui::GetWindowDrawList()->AddCallback(set_imgui_perceptual_exponent, &exponent);
+}
+#else
+static void begin_perceptual_color(bool) {}
+static void end_perceptual_color(bool) {}
+#endif
+
+#ifdef JSM_VULKAN
+void imgui_emusyne_app::platform_setup(vk_context *in_vk)
+{
+    device = in_vk;
+    nearest_sampler = in_vk ? static_cast<void *>(in_vk->sampler_nearest) : nullptr;
+    if (fsys) fsys->platform_setup(in_vk);
+    set_virtual_scale(settings.get_virtual_scale());
+}
+
+static i32 mode_option_value(AppSettings &settings, jsm::systems system, const char *id)
+{
+    return settings.get_core_option(AppSettings::sys_to_core_key(system), id, core_option_default(system, id));
+}
+
+// The Xbox's "Render scale" (xbox_catalog.cpp's values: 0 Auto (Performance), 99 Auto (Quality), 1-8 a whole
+// multiple, 109 3/2, 110 5/3):
+// the game's own choice where it made one (game_id, full_system::game_settings_id), else the core's.
+// Before the option, "Scale rendering" off meant the Xbox's own resolution.
+[[maybe_unused]] static i32 xbox_render_scale_choice(AppSettings &settings, const std::string &game_id = {})
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const i32 game = core_key ? settings.get_game_video_option(core_key, game_id.c_str(), "render_scale") : -1;
+    if (XBOX::render_scale_option_known(game)) return game;
+    if (core_key && settings.get_core_option(core_key, "render_scale", -1) < 0 &&
+        settings.get_core_option(core_key, "scale_rendering", 1) == 0)
+        return 1;
+    const i32 chosen = settings.get_core_option(core_key, "render_scale",
+        implied_option_default(settings, core_key, jsm::systems::XBOX, "render_scale",
+                               core_option_default(jsm::systems::XBOX, "render_scale")));
+    return XBOX::render_scale_option_known(chosen) ? chosen : 0;
+}
+
+// The Xbox's "Scaling" (xbox_catalog.cpp: 0 Sharp bilinear, 1 Bilinear, 2 Nearest neighbour). Before the option, a
+// saved Nearest Neighbor setting chose between the last two.
+[[maybe_unused]] static i32 xbox_scaling(AppSettings &settings)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (core_key && settings.get_core_option(core_key, "scaling", -1) < 0) {
+        const i32 nearest = settings.get_core_option(core_key, "nearest_neighbor", -1);
+        if (nearest >= 0) return nearest ? 2 : 1;
+    }
+    return std::clamp(mode_option_value(settings, jsm::systems::XBOX, "scaling"), 0, 2);
+}
+int xbox_scaling_setting(AppSettings &settings) { return xbox_scaling(settings); }
+void set_xbox_scaling_setting(AppSettings &settings, int value)
+{
+    if (const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX)) {
+        settings.set_core_option(core_key, "scaling", std::clamp(value, 0, 2));
+        settings.set_core_option(core_key, "nearest_neighbor", value == 2 ? 1 : 0);
+    }
+}
+
+// A game's frame limit, its own setting: the display's (0, as kept: no setting), a frame every vblank at most
+// (1: a title that draws its menus faster than the screen shows them stops at 60 a second), every two (2: one
+// that swings between 60 and 30 holds a steady 30), or none (3).
+int xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key || game_id.empty()) return 0;
+    return std::clamp(settings.get_game_video_option(core_key, game_id.c_str(), "frame_limit"), 0, 3);
+}
+void set_xbox_frame_limit_setting(AppSettings &settings, const std::string &game_id, int value)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key || game_id.empty()) return;
+    if (value <= 0) settings.clear_game_video_option(core_key, game_id.c_str(), "frame_limit");
+    else settings.set_game_video_option(core_key, game_id.c_str(), "frame_limit", std::min(value, 3));
+}
+// How often the display takes a frame from the window (vk_context::display_cycle_ns, read as the window
+// presents): Gamescope's frame limit shows here, 33 ms at 30 a second.
+static std::atomic<u64> g_display_cycle_ns{0};
+// A display that takes a frame every two of the machine's vblanks (a 30 limit over a 60 Hz machine) shows half of
+// a 60 fps game's frames, and uneven steps of a game whose rate swings between. The game makes a frame as often
+// as the display takes one instead: every that many vblanks, where the display's cycle is a whole number of them
+// (within 3%: 33.33 ms is two vblanks of 16.68), four at most. Any other cycle (a 40 Hz display, 90 Hz) has no
+// even answer and holds nothing, nor does a display at the machine's rate.
+int xbox_display_frame_limit(double machine_fps)
+{
+    const u64 cycle_ns = g_display_cycle_ns.load(std::memory_order_relaxed);
+    if (!cycle_ns) return 0;
+    const double vblanks = double(cycle_ns) * (machine_fps > 0.0 ? machine_fps : 60.0) / 1e9;
+    const int whole = int(vblanks + 0.5);
+    return whole >= 2 && whole <= 4 && std::abs(vblanks - whole) <= 0.03 * whole ? whole : 0;
+}
+int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps)
+{
+    const int choice = xbox_frame_limit_setting(settings, game_id);
+    return choice == 0 ? xbox_display_frame_limit(machine_fps) : choice == 3 ? 0 : choice;
+}
+
+// The game image's size as the window last drew it, in the display's own pixels for each of the
+// frame's (the Play window, or the fullscreen view): the Xbox's render scale follows it.
+static float g_play_pixels_per_frame_pixel = 1.0f;
+// The running Xbox game's settings id (full_system::game_settings_id, which reads the disc's path), made again
+// only when the system or its disc title changes.
+[[maybe_unused]] static const std::string &xbox_game_id(full_system *fsys)
+{
+    static std::string id;
+    static const void *for_sys = nullptr;
+    static u32 for_title = ~0u;
+    const void *sys = fsys ? fsys->sys : nullptr;
+    u32 title = 0;
+#if EMUSYNE_HAS_CORE(xbox)
+    if (sys && fsys->sys->kind == jsm::systems::XBOX) title = static_cast<const XBOX::core *>(fsys->sys)->disc_title;
+#endif
+    if (sys != for_sys || title != for_title) {
+        id = sys ? fsys->game_settings_id() : std::string();
+        for_sys = sys;
+        for_title = title;
+    }
+    return id;
+}
+
+// The Xbox render scale Auto has settled on, in sixths (follow_xbox_render_scale), for the Play window to show.
+static u32 g_xbox_render_scale_shown = 6;
+
+// The render scale's settings as the menus show them (console_ui.cpp, the Play window): every game's (game_id
+// empty), or one game's own, -1 where it has none and follows every game's ("Default").
+int xbox_render_scale_setting(AppSettings &settings, const std::string &game_id)
+{
+    if (game_id.empty()) return xbox_render_scale_choice(settings);
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    const i32 game = core_key ? settings.get_game_video_option(core_key, game_id.c_str(), "render_scale") : -1;
+    return XBOX::render_scale_option_known(game) ? game : -1;
+}
+void set_xbox_render_scale_setting(AppSettings &settings, const std::string &game_id, int value)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    if (!core_key) return;
+    if (game_id.empty()) settings.set_core_option(core_key, "render_scale", std::max(value, 0));
+    else if (value < 0) settings.clear_game_video_option(core_key, game_id.c_str(), "render_scale");
+    else settings.set_game_video_option(core_key, game_id.c_str(), "render_scale", value);
+}
+// A setting as the menus name it: "1.5x", "Performance", "Quality", with the scale it draws at now where it is the
+// running game's (game_id) ("Performance (1.5x)"); a game's Default with what it follows ("Default: Performance").
+std::string xbox_render_scale_name(AppSettings &settings, const std::string &game_id, int value)
+{
+    if (value < 0) return "Default: " + xbox_render_scale_name(settings, game_id, xbox_render_scale_choice(settings));
+    char text[40];
+    if (const u32 sixths = XBOX::render_scale_option_sixths(value)) std::snprintf(text, sizeof text, "%.3gx", sixths / 6.0);
+    else {
+        const char *name = value == XBOX::render_scale_auto_quality ? "Quality" : "Performance";
+        if (xbox_render_scale_choice(settings, game_id) == value)
+            std::snprintf(text, sizeof text, "%s (%.3gx)", name, g_xbox_render_scale_shown / 6.0);
+        else std::snprintf(text, sizeof text, "%s", name);
+    }
+    return text;
+}
+
+#if EMUSYNE_HAS_CORE(dreamcast)
+// The Dreamcast's renders go to its host renderer (a Vulkan device and a thread of its own) as the machine
+// makes them, and the window shows the renderer's display (show_host_display). The software renderer
+// ("sw_renderer"), or a benchmark that renders nothing, leaves Holly its own scanout.
+void imgui_emusyne_app::attach_dc_host()
+{
+    if (!fsys || !fsys->sys || which != jsm::systems::DREAMCAST) return;
+    auto &holly = static_cast<DREAMCAST::core *>(fsys->sys)->holly;
+    dc_show_sw = mode_option_value(settings, jsm::systems::DREAMCAST, "sw_renderer") != 0;
+    holly.capture_hw_snap = true;
+    const bool draws = device && !dc_show_sw && !(benchmark_mode && bench_spec.render_off);
+    if (dc_host && dc_host->attached() && (dc_host_core != fsys->sys || !draws)) detach_dc_host();
+    if (!draws) {
+        holly.skip_software_raster = false;
+        return;
+    }
+    if (dc_host && dc_host->attached()) return;
+    if (!dc_host) dc_host = new dc_host_renderer();
+    follow_dc_settings();
+    if (!dc_host->attach(holly)) {
+        holly.skip_software_raster = false;
+        return;
+    }
+    dc_host_core = fsys->sys;
+    // The window samples the renderer's display where the two Vulkan devices can share an image; else
+    // the renderer copies each frame into the machine's display buffer, which the window shows.
+    const bool share = device->metal_objects || device->external_memory_fd;
+    dc_host->share_display.store(share, std::memory_order_relaxed);
+    dc_host->copy_display.store(!share, std::memory_order_relaxed);
+    fsys->host_display = share;
+}
+
+void imgui_emusyne_app::detach_dc_host()
+{
+    if (!dc_host || !dc_host->attached()) return;
+    release_host_display();
+    dc_host->detach();
+    if (fsys && fsys->sys == dc_host_core) {
+        static_cast<DREAMCAST::core *>(fsys->sys)->holly.skip_software_raster = false;
+        fsys->host_display = false;
+    }
+    dc_host_core = nullptr;
+}
+
+// The renderer's settings: the Dreamcast's options, and with "allow_highres" the window's own height (4:3,
+// at most 2160 lines) once the window has held its size for six frames, so a resize drag does not remake
+// the targets every frame. A render for the scanout goes back into VRAM (full_fb) at the guest's size.
+void imgui_emusyne_app::follow_dc_settings()
+{
+    if (!dc_host) return;
+    dc_host_renderer::settings wanted;
+    wanted.ssaa = u32(std::max(1, mode_option_value(settings, jsm::systems::DREAMCAST, "ssaa")));
+    wanted.force_32bit = mode_option_value(settings, jsm::systems::DREAMCAST, "force_32bit") != 0;
+    wanted.oit = mode_option_value(settings, jsm::systems::DREAMCAST, "oit_peel") != 0;
+    wanted.full_fb = mode_option_value(settings, jsm::systems::DREAMCAST, "full_fb") != 0;
+    u32 width = 640, height = 480;
+    if (mode_option_value(settings, jsm::systems::DREAMCAST, "allow_highres") != 0 && device && device->window) {
+        int pixels_w = 0, pixels_h = 0;
+        SDL_GetWindowSizeInPixels(device->window, &pixels_w, &pixels_h);
+        const int h = std::clamp(pixels_h, 480, 2160);
+        width = u32(std::max(640, h * 4 / 3));
+        height = u32(h);
+    }
+    static u32 pending_w = 0, pending_h = 0, applied_w = 640, applied_h = 480;
+    static int held = 0;
+    if (width != pending_w || height != pending_h) {
+        pending_w = width;
+        pending_h = height;
+        held = 0;
+    } else if (held < 6 && ++held == 6) {
+        applied_w = pending_w;
+        applied_h = pending_h;
+    }
+    wanted.width = applied_w;
+    wanted.height = applied_h;
+    if (!(wanted == dc_host->configured())) dc_host->configure(wanted);
+}
+
+void imgui_emusyne_app::render_dc_gpu_view()
+{
+    if (!device || !(fsys && fsys->sys && which == jsm::systems::DREAMCAST)) return;
+    // The emulation thread's machine took its renderer as the thread started (gui_mt_start).
+    if (!emu_thread.running()) attach_dc_host();
+    if (!dc_host || !dc_host->attached()) return;
+    follow_dc_settings();
+    show_host_display();
+}
+#else
+void imgui_emusyne_app::attach_dc_host() {}
+void imgui_emusyne_app::detach_dc_host() {}
+void imgui_emusyne_app::follow_dc_settings() {}
+void imgui_emusyne_app::render_dc_gpu_view() {}
+#endif
+
+#if EMUSYNE_HAS_CORE(pc)
+void imgui_emusyne_app::update_pc_glide_output_views()
+{
+    VkImageView output = pc_renderer->output_view();
+    if (static_cast<void *>(output) != pc_glide_view) {
+        if (pc_glide_ds) ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(pc_glide_ds));
+        pc_glide_ds = ImGui_ImplVulkan_AddTexture(
+            device->sampler_nearest, output, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        pc_glide_view = static_cast<void *>(output);
+    }
+    VkImageView depth_output = pc_renderer->depth_output_view();
+    if (static_cast<void *>(depth_output) != pc_glide_depth_view) {
+        if (pc_glide_depth_ds)
+            ImGui_ImplVulkan_RemoveTexture(
+                static_cast<VkDescriptorSet>(pc_glide_depth_ds));
+        pc_glide_depth_ds = ImGui_ImplVulkan_AddTexture(
+            device->sampler_nearest, depth_output,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        pc_glide_depth_view = static_cast<void *>(depth_output);
+    }
+}
+#else
+void imgui_emusyne_app::update_pc_glide_output_views() {}
+#endif
+
+// The performance lines render_emu_window shows under the display (rates, then per-frame costs);
+// the first empty for none.
+static char g_perf_lines[2][256];
+static double g_perf_guest_fps, g_perf_cpu_speed, g_perf_late_ms, g_perf_idle = -1.0;
+// A machine without the lines (not an Xbox): the overlay shows its frame rate alone, g_perf_guest_fps.
+static bool g_perf_fps_only;
+static char g_perf_small[256];
+
+#if EMUSYNE_HAS_CORE(xbox)
+namespace {
+struct xbox_perf_counts {
+    u64 ns{}, frames{}, flips{}, run{}, busy{}, wait{}, held{}, slept{}, starts{}, overlay{}, gpu{}, timed{};
+};
+struct xbox_perf_rates {
+    double guest_fps{}, gpu_load{-1.0};
+    bool have_costs{};
+    double sim_speed{}, cpu_ms{}, held_ms{}, gpu_ms{}, wait_ms{};
+};
+xbox_perf_counts xbox_perf_read(const XBOX::core &xbox, u64 now_ns, u64 run_ns, NVxx_host_renderer *renderer)
+{
+    return {now_ns, xbox.frames, xbox.gpu.guest_flips, run_ns,
+            renderer ? renderer->render_busy_ns() : 0, renderer ? renderer->render_wait_ns() : 0,
+            xbox.dynamic.pace_wait_ticks, xbox.dynamic.idle_wait_ticks,
+            xbox.gpu.scanout_starts, xbox.gpu.pvideo.frames_shown,
+            renderer ? renderer->gpu_busy_ns() : 0, renderer ? renderer->gpu_timed_renders() : 0};
+}
+bool xbox_perf_rewound(const xbox_perf_counts &last, const xbox_perf_counts &now)
+{
+    return now.frames < last.frames || now.flips < last.flips || now.run < last.run || now.held < last.held ||
+           now.slept < last.slept || now.starts < last.starts || now.overlay < last.overlay;
+}
+xbox_perf_rates xbox_perf_between(const XBOX::core &xbox, const xbox_perf_counts &last, const xbox_perf_counts &now)
+{
+    xbox_perf_rates r;
+    const double seconds = static_cast<double>(now.ns - last.ns) / 1e9;
+    if (seconds <= 0.0) return r;
+    const u64 shown = now.flips > last.flips ? now.flips - last.flips
+                                             : std::max(now.starts - last.starts, now.overlay - last.overlay);
+    r.guest_fps = static_cast<double>(shown) / seconds;
+    r.gpu_load = now.timed > last.timed && now.gpu >= last.gpu
+                     ? static_cast<double>(now.gpu - last.gpu) / static_cast<double>(now.ns - last.ns)
+                     : -1.0;
+    if (now.frames > last.frames) {
+        const double frames = static_cast<double>(now.frames - last.frames);
+        r.sim_speed = frames * static_cast<double>(XBOX::core::frame_cycles) / static_cast<double>(XBOX::core::timing_hz) / seconds * 100.0;
+        const double run = static_cast<double>(now.run - last.run) / 1e6;
+        const double waited = static_cast<double>(now.wait - last.wait) / 1e6;
+        const double tick_ms = xbox.dynamic.host.counter_hz ? 1e3 / static_cast<double>(xbox.dynamic.host.counter_hz) : 0.0;
+        const double held = static_cast<double>(now.held - last.held) * tick_ms;
+        const double slept = static_cast<double>(now.slept - last.slept) * tick_ms;
+        r.cpu_ms = std::max(0.0, run - waited - held - slept) / frames;
+        r.held_ms = held / frames;
+        r.gpu_ms = static_cast<double>(now.busy - last.busy) / 1e6 / frames;
+        r.wait_ms = waited / frames;
+        r.have_costs = true;
+    }
+    return r;
+}
+}
+
+void imgui_emusyne_app::update_perf_line()
+{
+    g_perf_lines[0][0] = g_perf_lines[1][0] = 0;
+    g_perf_fps_only = fsys && fsys->sys && which != jsm::systems::XBOX;
+    if (g_perf_fps_only) g_perf_guest_fps = fsys->actual_fps;
+    if (!fsys || !fsys->sys || which != jsm::systems::XBOX) return;
+    const auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+    const u64 now = SDL_GetTicksNS();
+    // Guest frames: what the game queued for display (Direct3D's FLIP_INCREMENT_WRITE, one per
+    // Present); in a window without any, the scanout's start changes (software that flips without the 3D
+    // counters) or the video overlay's frames (movies played through it), whichever the window has more of.
+    // Per-frame costs: the emulation thread's time running frames less its time blocked on the
+    // renderer and, under dynamic timing, less the time it held the CPU back or slept (CPU: the work
+    // itself); the render thread's time drawing (GPU), and that block (wait), each per emulated frame.
+    // Paced, the time the pacer held the CPU, which had run ahead of its 733 MHz, shows beside the
+    // CPU's: the headroom a CPU speed of 100% leaves. Half-second windows; a machine that stops
+    // flipping reads 0 fps.
+    // While Auto has the renderer time the GPU, the GPU's own share of the window's time on the renders
+    // (GPU load: NVxx_host_renderer::gpu_busy_ns; -1 for none timed).
+    static xbox_perf_counts last;
+    static double guest_fps, cpu_ms, gpu_ms, wait_ms, held_ms, sim_speed, gpu_load = -1.0;
+    static bool have_costs;
+    // The window's slowest frame (XBOX::core::frame_record, read from the core's ring as the worker
+    // left it): under dynamic timing its CPU speed, idle credited, and its idle share; on a fixed clock
+    // the host time it took against its board time.
+    static u64 frames_seen;
+    static XBOX::core::frame_record worst;
+    static bool have_worst;
+    // Under dynamic timing, the window's frames' fall behind real time, a frame on average (ms): in code,
+    // in the devices' turns after it, and the most on going idle (frame_record's behind_*).
+    static double behind_code_ms, behind_gaps_ms, behind_idle_ms, behind_late_ms;
+    const xbox_perf_counts current = xbox_perf_read(xbox, now, mt_run_total_ns.load(std::memory_order_relaxed),
+                                                    xbox_host_renderer);
+    if (!last.ns || xbox_perf_rewound(last, current)) {
+        last = current;  // first sample, or a reset rewound the counts
+        have_costs = false;
+        guest_fps = cpu_ms = gpu_ms = wait_ms = held_ms = sim_speed = 0.0;
+    } else if (current.ns >= last.ns + 500'000'000ull) {
+        const xbox_perf_rates rates = xbox_perf_between(xbox, last, current);
+        guest_fps = rates.guest_fps;
+        gpu_load = rates.gpu_load;
+        if (rates.have_costs) {
+            sim_speed = rates.sim_speed;
+            cpu_ms = rates.cpu_ms;
+            held_ms = rates.held_ms;
+            gpu_ms = rates.gpu_ms;
+            wait_ms = rates.wait_ms;
+            have_costs = true;
+        }
+        last = current;
+        // Records below `recorded` are whole (published after them); the oldest ones the worker may be
+        // overwriting are left alone (a margin of the ring).
+        const auto &stats = xbox.frame_stats;
+        const u64 recorded = stats.recorded.load(std::memory_order_acquire);
+        constexpr u64 readable = XBOX::core::frame_stats_state::ring_size - 256;
+        have_worst = false;
+        double code = 0, gaps = 0, at_idle = 0, late = 0, counted = 0;
+        for (u64 n = std::max(frames_seen, recorded > readable ? recorded - readable : u64{0}); n < recorded; ++n) {
+            const auto r = stats.ring[n % XBOX::core::frame_stats_state::ring_size];
+            if (!have_worst || r.worse_than(worst)) worst = r;
+            have_worst = true;
+            code += static_cast<double>(r.behind_code);
+            gaps += static_cast<double>(r.behind_gaps);
+            at_idle += static_cast<double>(r.behind_at_idle);
+            // How late the frame got: at its idle, or with none, all it fell behind running.
+            late += std::max({0.0, static_cast<double>(r.behind_at_idle), static_cast<double>(r.behind_code) + static_cast<double>(r.behind_gaps)});
+            counted += 1;
+        }
+        const double tick_ms = 1e3 / static_cast<double>(XBOX::core::cpu_tick_hz);
+        behind_code_ms = counted ? code * tick_ms / counted : 0.0;
+        behind_gaps_ms = counted ? gaps * tick_ms / counted : 0.0;
+        behind_idle_ms = counted ? at_idle * tick_ms / counted : 0.0;
+        behind_late_ms = counted ? late * tick_ms / counted : 0.0;
+        frames_seen = recorded;
+    }
+    // One emulated frame's real-time budget. Speed: emulated time per real second, at a fixed clock;
+    // under dynamic timing board time is the host's (always 100%), so what varies is the CPU's rate
+    // against its 733 MHz (halts credited, as a real CPU spends them).
+    const double budget_ms = static_cast<double>(XBOX::core::frame_cycles) * 1e3 /
+                             static_cast<double>(XBOX::core::timing_hz);
+    const bool dynamic = xbox.dynamic.enabled;
+    const double speed = dynamic ? fsys->actual_guest_mhz / 7.33 : fsys->actual_fps * budget_ms / 10.0;
+    g_perf_guest_fps = guest_fps;
+    g_perf_cpu_speed = speed;
+    g_perf_late_ms = behind_late_ms;
+    g_perf_idle = dynamic && fsys->actual_guest_busy >= 0.0 ? std::max(0.0, 100.0 - fsys->actual_guest_busy) : -1.0;
+    {
+        int small = snprintf(g_perf_small, sizeof g_perf_small, "Host %.1f fps", fsys->actual_fps);
+        if (dynamic && small > 0 && small < int(sizeof g_perf_small))
+            small += snprintf(g_perf_small + small, sizeof g_perf_small - small, "  |  Sim speed %.0f%%", sim_speed);
+        if (fsys->guest_mhz_available && small > 0 && small < int(sizeof g_perf_small))
+            snprintf(g_perf_small + small, sizeof g_perf_small - small, "  |  %.0f MHz, busy %.0f%%", fsys->actual_guest_mhz, std::max(0.0, double(fsys->actual_guest_busy)));
+    }
+    char *const rates = g_perf_lines[0];
+    const int size = int(sizeof g_perf_lines[0]);
+    int used = snprintf(rates, size, "Host %.1f fps  |  Guest %.1f fps  |  %s %.0f%%",
+                        fsys->actual_fps, guest_fps, dynamic ? "CPU speed" : "Speed", speed);
+    if (dynamic && used > 0 && used < size) used += snprintf(rates + used, size - used, "  |  Sim speed %.0f%%", sim_speed);
+    if (fsys->guest_mhz_available && used > 0 && used < size) {
+        if (fsys->actual_guest_busy >= 0.0)
+            snprintf(rates + used, size - used, "  |  Guest CPU %.0f MHz, busy %.0f%%",
+                     fsys->actual_guest_mhz, fsys->actual_guest_busy);
+        else
+            snprintf(rates + used, size - used, "  |  Guest CPU %.0f MHz", fsys->actual_guest_mhz);
+    }
+    char *const costs = g_perf_lines[1];
+    const int costs_size = int(sizeof g_perf_lines[1]);
+    int costs_used;
+    if (have_costs && dynamic && xbox.dynamic.paced)
+        costs_used = snprintf(costs, costs_size,
+                 "CPU %.1f ms (held %.1f)  |  GPU %.1f ms (wait %.1f)  |  budget %.1f ms a frame", cpu_ms, held_ms,
+                 gpu_ms, wait_ms, budget_ms);
+    else if (have_costs)
+        costs_used = snprintf(costs, costs_size,
+                 "CPU %.1f ms  |  GPU %.1f ms (wait %.1f)  |  budget %.1f ms a frame", cpu_ms, gpu_ms, wait_ms,
+                 budget_ms);
+    else
+        costs_used = snprintf(costs, costs_size, "CPU -  |  GPU -  |  budget %.1f ms a frame", budget_ms);
+    if (gpu_load >= 0.0 && costs_used > 0 && costs_used < costs_size)
+        costs_used += snprintf(costs + costs_used, costs_size - costs_used, "  |  GPU load %.0f%%", 100.0 * gpu_load);
+    if (have_worst && costs_used > 0 && costs_used < costs_size) {
+        if (worst.mode && !worst.counted)
+            costs_used += snprintf(costs + costs_used, costs_size - costs_used, "  |  worst frame idle %.0f%%",
+                                   100.0 * worst.idle_share());
+        else if (worst.mode)
+            costs_used += snprintf(costs + costs_used, costs_size - costs_used,
+                     "  |  behind %.1f ms (code %.1f, gaps %.1f), at idle %.1f  |  worst frame %.0f MHz (idle %.0f%%)",
+                     behind_code_ms + behind_gaps_ms, behind_code_ms, behind_gaps_ms, behind_idle_ms, worst.mhz(),
+                     100.0 * worst.idle_share());
+        else
+            snprintf(costs + costs_used, costs_size - costs_used, "  |  worst frame %.1f ms", worst.run_ns / 1e6);
+    }
+}
+#else
+void imgui_emusyne_app::update_perf_line()
+{
+    g_perf_lines[0][0] = g_perf_lines[1][0] = 0;
+    g_perf_fps_only = fsys && fsys->sys;
+    if (g_perf_fps_only) g_perf_guest_fps = fsys->actual_fps;
+}
+#endif
+
+namespace {
+perf_log g_perf_log;
+bool g_perf_log_tried{};
+struct perf_log_game {
+    const full_system *machine{};
+    std::string title;
+    double started{}, sampled{}, power_checked{};
+    bool first_frame{}, counted{true}, fullscreen{}, full_gui{}, focused{true};
+    std::string why_not_counted;
+    std::vector<std::pair<std::string, std::string>> options;
+    std::string power;
+#if EMUSYNE_HAS_CORE(xbox)
+    xbox_perf_counts counts{};
+#endif
+};
+perf_log_game g_perf_game;
+
+double perf_log_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string perf_log_option_text(const jsm_core_option &option) {
+    if (option.kind == jsm_core_option::OPTION_STRING) return option.str_value;
+    if (option.kind == jsm_core_option::OPTION_BOOL) return option.value ? "On" : "Off";
+    for (int i = 0; i < option.num_choices; ++i)
+        if (option.choices[i].value == option.value) return option.choices[i].label;
+    return std::to_string(option.value);
+}
+
+std::vector<std::pair<std::string, std::string>> perf_log_options(const full_system &f) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!f.sys) return out;
+    for (const jsm_core_option &option : f.sys->options)
+        if (option.kind != jsm_core_option::OPTION_BUTTON)
+            out.emplace_back(option.label[0] ? option.label : option.key, perf_log_option_text(option));
+    return out;
+}
+
+std::string perf_log_power() {
+    int percent = -1;
+    switch (SDL_GetPowerInfo(nullptr, &percent)) {
+    case SDL_POWERSTATE_ON_BATTERY: return percent >= 0 ? "on battery, " + std::to_string(percent) + "%" : "on battery";
+    case SDL_POWERSTATE_CHARGING: return "plugged in, charging";
+    case SDL_POWERSTATE_CHARGED: return "plugged in, charged";
+    case SDL_POWERSTATE_NO_BATTERY: return "plugged in, no battery";
+    default: return "not known";
+    }
+}
+
+std::string perf_log_row(const char *label, const std::string &value) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%-10s: ", label);
+    return text + value;
+}
+}
+
+static std::filesystem::path perf_log_folder(const AppSettings &settings) {
+    return std::filesystem::path(settings.profile_mode() == AppSettings::ProfileMode::Portable
+                                     ? settings.portable_ini_path() : settings.installed_ini_path()).parent_path();
+}
+
+std::string imgui_emusyne_app::perf_log_file() const {
+    if (g_perf_log.is_open()) return g_perf_log.file_path();
+    return (perf_log_folder(settings) / "perf_log.txt").string();
+}
+
+void imgui_emusyne_app::open_perf_log_folder() const {
+    const std::string folder = std::filesystem::path(perf_log_file()).parent_path().string();
+    if (!folder.empty()) SDL_OpenURL(("file://" + folder).c_str());
+}
+
+void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
+{
+    perf_log_game &game = g_perf_game;
+    const bool wanted = settings.get_setting_int("perf_log", 1) != 0 && !benchmark_mode && !startup_benchmark_zip[0] &&
+                        !startup_replay_path[0] && !startup_record_path[0];
+    if (!wanted) {
+        if (game.machine) g_perf_log.end_game("the performance log was turned off");
+        game = {};
+        return;
+    }
+    if (!g_perf_log_tried) {
+        g_perf_log_tried = true;
+        const std::string folder = perf_log_folder(settings).string();
+        if (!g_perf_log.open(folder)) {
+            std::fprintf(stderr, "[perf-log] cannot write perf_log.txt in %s\n", folder.c_str());
+            return;
+        }
+        std::fprintf(stderr, "[perf-log] %s\n", g_perf_log.file_path().c_str());
+        std::vector<std::string> program;
+        program.push_back(perf_log_row("build", emusyne::build::version_line()));
+        program.push_back(perf_log_row("built", running_executable_timestamp()));
+        for (const std::string &line : host_info_lines()) program.push_back(perf_log_row("host", line));
+        if (const unsigned base = host_clock_base_mhz()) program.push_back(perf_log_row("CPU clock", "base " + std::to_string(base) + " MHz"));
+        if (device && device->phys) {
+            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            if (device->props.apiVersion >= VK_API_VERSION_1_2) properties.pNext = &driver;
+            vkGetPhysicalDeviceProperties2(device->phys, &properties);
+            const VkPhysicalDeviceProperties &p = properties.properties;
+            static const char *const types[] = {"other", "integrated", "discrete", "virtual", "software"};
+            char text[600];
+            std::snprintf(text, sizeof text, "%s (%s), driver %s %s, Vulkan %u.%u.%u", p.deviceName,
+                          p.deviceType <= VK_PHYSICAL_DEVICE_TYPE_CPU ? types[p.deviceType] : "?",
+                          driver.driverName[0] ? driver.driverName : "(not named)", driver.driverInfo,
+                          VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion),
+                          VK_API_VERSION_PATCH(p.apiVersion));
+            program.push_back(perf_log_row("GPU", text));
+        }
+        if (device && device->window)
+            if (const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(device->window))) {
+                char text[96];
+                std::snprintf(text, sizeof text, "%dx%d at %.0f Hz", mode->w, mode->h, double(mode->refresh_rate));
+                program.push_back(perf_log_row("display", text));
+            }
+        g_perf_log.set_program(std::move(program));
+    }
+    if (!g_perf_log.is_open()) return;
+
+    full_system *const f = fsys && fsys->sys && !fsys->is_loading() &&
+                           (fsys->run_state == FSS_play || game.machine == fsys) ? fsys : nullptr;
+    std::string title = f ? f->display_name() : std::string();
+#if EMUSYNE_HAS_CORE(xbox)
+    const XBOX::core *xbox = f && f->sys->kind == jsm::systems::XBOX ? static_cast<const XBOX::core *>(f->sys) : nullptr;
+    static const XBOX::core *title_of{};
+    static u32 title_serial{};
+    static std::string disc_title;
+    if (xbox != title_of) title_of = xbox, title_serial = 0, disc_title.clear();
+    if (const u32 serial = xbox ? xbox->disc_title_serial.load(std::memory_order_acquire) : 0;
+        serial != title_serial && !(serial & 1)) {
+        char name[sizeof xbox->disc_title_name];
+        std::memcpy(name, xbox->disc_title_name, sizeof name);
+        name[sizeof name - 1] = 0;
+        const u32 id = xbox->disc_title;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (xbox->disc_title_serial.load(std::memory_order_relaxed) == serial) {
+            title_serial = serial;
+            char text[160] = "";
+            if (id && name[0]) std::snprintf(text, sizeof text, "%s (title %08x)", name, id);
+            disc_title = text;
+        }
+    }
+    if (!disc_title.empty()) title = disc_title;
+#endif
+    if (f != game.machine || (f && title != game.title)) {
+        if (game.machine) g_perf_log.end_game(f ? "another game" : "closed");
+        game = {};
+        if (!f) return;
+        game.machine = f;
+        game.title = title.empty() ? "(no title)" : title;
+        game.started = game.sampled = game.power_checked = perf_log_seconds();
+        game.options = perf_log_options(*f);
+        game.fullscreen = fullscreen_mode;
+        game.full_gui = !console.active;
+        game.power = perf_log_power();
+        std::vector<std::string> details;
+        const std::string file = f->xbox_disc().empty() ? f->launch_path : f->xbox_disc();
+        if (!file.empty()) details.push_back(perf_log_row("file", std::filesystem::path(file).filename().string()));
+        std::string system = f->construction_request.mode ? std::string(f->construction_request.mode->label) : std::string("?");
+        if (!f->machine_bundle_name.empty()) system += ", machine \"" + f->machine_bundle_name + "\"";
+        details.push_back(perf_log_row("system", system));
+        std::string options;
+        bool first_line = true;
+        const auto put_options = [&] {
+            details.push_back(first_line ? perf_log_row("options", options) : "            " + options);
+            first_line = false;
+            options.clear();
+        };
+        for (const auto &[label, value] : game.options) {
+            const std::string item = label + " = " + value;
+            if (!options.empty() && options.size() + item.size() > 96) put_options();
+            options += options.empty() ? item : "; " + item;
+        }
+        if (!options.empty()) put_options();
+        details.push_back(perf_log_row("interface", std::string(console.active ? "console UI" : "Full GUI") +
+                                                        (fullscreen_mode ? ", fullscreen" : ", in a window")));
+        details.push_back(perf_log_row("power", game.power));
+        g_perf_log.begin_game(game.title, details);
+    }
+    if (!f) return;
+
+    const double now = perf_log_seconds();
+    if (!game.first_frame) {
+        bool drawn = f->actual_fps > 0.0;
+#if EMUSYNE_HAS_CORE(xbox)
+        if (xbox) drawn = xbox->gpu.guest_flips || xbox->gpu.scanout_starts > 1 || xbox->gpu.pvideo.frames_shown;
+#endif
+        if (drawn) {
+            game.first_frame = true;
+            char text[64];
+            std::snprintf(text, sizeof text, "first frame, %.1f s after the start", now - game.started);
+            g_perf_log.note(text);
+        }
+    }
+    if (now - game.sampled < 1.0) return;
+    game.sampled = now;
+
+    perf_log_second second;
+    const SDL_WindowFlags window = device && device->window ? SDL_GetWindowFlags(device->window) : 0;
+    const bool minimized = window & SDL_WINDOW_MINIMIZED;
+    second.counted = f->run_state == FSS_play && !console.in_menu() && !minimized;
+    second.emu_fps = f->actual_fps;
+    second.present_fps = io.Framerate;
+    if (f->guest_mhz_available) {
+        second.guest_mhz = f->actual_guest_mhz;
+        if (f->actual_guest_busy >= 0.0) second.idle = std::max(0.0, 100.0 - f->actual_guest_busy);
+    }
+    if (const double target = f->output.display ? f->output.display->fps : 0.0; target > 0.0)
+        second.speed = 100.0 * f->actual_fps / target;
+    if (const double mhz = host_clock_mhz(); mhz > 0.0) second.host_mhz = mhz;
+#if EMUSYNE_HAS_CORE(xbox)
+    if (xbox) {
+        const xbox_perf_counts counts = xbox_perf_read(*xbox, SDL_GetTicksNS(), mt_run_total_ns.load(std::memory_order_relaxed),
+                                                       xbox_host_renderer);
+        if (game.counts.ns && !xbox_perf_rewound(game.counts, counts)) {
+            const xbox_perf_rates rates = xbox_perf_between(*xbox, game.counts, counts);
+            second.game_fps = rates.guest_fps;
+            if (rates.gpu_load >= 0.0) second.gpu_load = 100.0 * rates.gpu_load;
+            if (rates.have_costs) {
+                second.speed = rates.sim_speed;
+                second.cpu_ms = rates.cpu_ms;
+                second.gpu_ms = rates.gpu_ms;
+                second.wait_ms = rates.wait_ms;
+            }
+        } else {
+            second.counted = false;
+        }
+        game.counts = counts;
+        if (xbox_host_renderer) second.scale = g_xbox_render_scale_shown / 6.0;
+    }
+#endif
+    const std::string why_not = f->run_state != FSS_play ? "paused" : console.in_menu() ? "menu open" : minimized ? "minimized" : "";
+    if (why_not != game.why_not_counted) {
+        g_perf_log.note(why_not.empty() ? std::string("playing") : why_not);
+        game.why_not_counted = why_not;
+    }
+    std::vector<std::pair<std::string, std::string>> options = perf_log_options(*f);
+    if (options != game.options) {
+        for (std::size_t i = 0; i < options.size() && i < game.options.size(); ++i)
+            if (options[i] != game.options[i])
+                g_perf_log.note(options[i].first + ": " + game.options[i].second + " -> " + options[i].second);
+        game.options = std::move(options);
+    }
+    if (fullscreen_mode != game.fullscreen) {
+        g_perf_log.note(fullscreen_mode ? "fullscreen" : "in a window");
+        game.fullscreen = fullscreen_mode;
+    }
+    if (console.active == game.full_gui) {
+        g_perf_log.note(console.active ? "Full GUI off" : "Full GUI on");
+        game.full_gui = !console.active;
+    }
+    const bool focused = !device || !device->window || (window & SDL_WINDOW_INPUT_FOCUS);
+    if (focused != game.focused) {
+        g_perf_log.note(focused ? "window in front" : "window in the background");
+        game.focused = focused;
+    }
+    if (now - game.power_checked >= 10.0) {
+        game.power_checked = now;
+        if (std::string power = perf_log_power(); power != game.power) {
+            if (power.rfind("on battery", 0) != 0 || game.power.rfind("on battery", 0) != 0) g_perf_log.note("power: " + power);
+            game.power = std::move(power);
+        }
+    }
+    g_perf_log.add_second(second);
+}
+// The performance overlay across the top, `top` below the window's: the guest's frame rate big, on the left;
+// from level 2 the CPU's speed and how late it runs beside it; at level 3 the rest small, cut down to fit. A
+// machine without the lines, its frame rate alone.
+static void draw_console_perf_lines(int level, float top) {
+    if (!g_perf_lines[0][0] && !g_perf_fps_only) return;
+    if (!g_perf_lines[0][0]) level = 1;
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const ImVec2 at{vp->Pos.x, vp->Pos.y + top};
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    const float scale = vp->Size.y / 800.0f;
+    const float big = std::max(28.0f, 40.0f * scale), middle = std::max(15.0f, 21.0f * scale), small = std::max(10.0f, 13.0f * scale),
+                pad = 6.0f * scale;
+    const ImU32 ink = IM_COL32(255, 255, 255, 240);
+    const auto width = [&](float size, const char *text) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x; };
+    char fps[32];
+    snprintf(fps, sizeof fps, "%.1f", g_perf_guest_fps);
+    const float height = big + 2.0f * pad, right = at.x + vp->Size.x;
+    // Three digits for the CPU's speed (099%), so the line doesn't jump at 100; then the idle share and the render scale.
+    char idle[24] = "", line[128];
+    if (g_perf_idle >= 0.0) snprintf(idle, sizeof idle, "  |  %02.0f%% idle", std::min(g_perf_idle, 99.0));
+    snprintf(line, sizeof line, level >= 3 ? "  |  %03.0f%% CPU speed  |  %.1f ms late%s  |  %.3gx  |  " : "  |  %03.0f%% CPU speed  |  %.1f ms late%s  |  %.3gx",
+             g_perf_cpu_speed, g_perf_late_ms, idle, g_xbox_render_scale_shown / 6.0);  // the scale in sixths
+    const float strip = level >= 3 ? right : at.x + width(big, fps) + (level >= 2 ? width(middle, line) : 0.0f) + 2.0f * pad;
+    dl->AddRectFilled(at, {strip, at.y + height}, IM_COL32(0, 0, 0, 170));
+    float x = at.x + pad;
+    dl->AddText(font, big, {x, at.y + pad}, ink, fps);
+    if (level < 2) return;
+    x += width(big, fps);
+    dl->AddText(font, middle, {x, at.y + pad + (big - middle) * 0.7f}, ink, line);
+    if (level < 3) return;
+    x += width(middle, line);
+    const float room = right - pad - x, widest = std::max(width(small, g_perf_small), width(small, g_perf_lines[1]));
+    const float fit = widest > room && widest > 0.0f ? small * room / widest : small;
+    dl->AddText(font, fit, {x, at.y + pad}, ink, g_perf_small);
+    dl->AddText(font, fit, {x, at.y + pad + fit * 1.25f}, ink, g_perf_lines[1]);
+}
+
+#if EMUSYNE_HAS_CORE(xbox)
+void imgui_emusyne_app::render_xbox_gpu_view()
+{
+    if (!device || !(fsys && fsys->sys && which == jsm::systems::XBOX)) return;
+    if (benchmark_mode && bench_spec.render_off) return; // the machine runs without a host renderer
+    // Under the emulation thread the host renderer draws; the window shows the display it composes
+    // where the devices share an image, else the scanout's frames in the machine's display buffers.
+    if (xbox_host_renderer) {
+        follow_xbox_timing();
+        follow_xbox_render_scale();
+        show_host_display();
+        return;
+    }
+    auto *xbox = static_cast<XBOX::core *>(fsys->sys);
+    xbox->gpu.host.capture_render_commands = true;
+    if (gui_mt && mt_prod.load(std::memory_order_acquire) <=
+                      mt_cons.load(std::memory_order_acquire))
+        return;
+    if (!xbox_renderer) {
+        xbox_renderer = new NVxx_renderer();
+        xbox_renderer->setup(device);
+    }
+    if (!xbox_renderer->ready()) return;
+    wait_gpu_idle();
+    xbox_renderer->render(xbox->gpu);
+    VkImageView view = xbox_renderer->output_view();
+    if (view && static_cast<void *>(view) != xbox_hw_view) {
+        if (xbox_hw_ds)
+            ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(xbox_hw_ds));
+        xbox_hw_ds = ImGui_ImplVulkan_AddTexture(device->sampler_nearest, view,
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        xbox_hw_view = static_cast<void *>(view);
+    }
+}
+#else
+void imgui_emusyne_app::render_xbox_gpu_view() {}
+#endif
+
+// The captured mouse's feed follows the PC's timing (PC::core::timing_generation): timed reports in
+// real time under HLE, the per-frame motion under LLE. A replay keeps its recorded motion.
+#if EMUSYNE_HAS_CORE(pc)
+void imgui_emusyne_app::follow_pc_timing()
+{
+    if (!jsm::pc_system(which) || !fsys || !fsys->sys || !el1_installed) return;
+    auto &pc = *static_cast<PC::core *>(fsys->sys);
+    const u32 generation = pc.timing_generation.load(std::memory_order_acquire);
+    if (generation == pc_timing_generation) return;
+    pc_timing_generation = generation;
+    g_timed_mouse.store(pc_real_time() && !replaying, std::memory_order_relaxed);
+}
+#else
+void imgui_emusyne_app::follow_pc_timing() {}
+#endif
+
+// Whether the window shows the renderer's display itself, where the devices can share an image, or
+// the frames the machine copies into its display buffers: decided again whenever the machine
+// switches timing (XBOX::core::timing_generation). Either clock shares: on the fixed clock the
+// machine still copies each frame (screenshots, recordings), but the window shows the renderer's
+// image, which has the render scale's size where the copies have the frame's.
+#if EMUSYNE_HAS_CORE(xbox)
+void imgui_emusyne_app::follow_xbox_timing()
+{
+    if (!xbox_host_renderer || !fsys || !fsys->sys || which != jsm::systems::XBOX) return;
+    auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+    const u32 generation = xbox.timing_generation.load(std::memory_order_acquire);
+    if (generation == xbox_timing_generation) return;
+    xbox_timing_generation = generation;
+    const bool share = device && (device->metal_objects || device->external_memory_fd);
+    xbox_host_renderer->share_display.store(share, std::memory_order_relaxed);
+    xbox.frontend_shows_renderer_display.store(share, std::memory_order_relaxed);
+    fsys->host_display = share;
+}
+
+// The scale the Xbox's targets are drawn at ("Render scale", the game's own where it chose one): a fixed
+// multiple of the frame's size, or an Auto, held lower while the GPU holds the game back (XBOX::auto_scale), at
+// most: Performance, the nearest sixth over the window's display pixels a frame pixel (XBOX::scale_sixth_fitting);
+// Quality, the smallest step of XBOX::scale_steps (1x, 3/2, 5/3, 2x, 3x, 4x) that covers them (a window a little
+// past a step draws the next and shows it reduced). Then times the supersampling's samples across (the "ssaa"
+// option), up to 16x in all (as far as the device's largest image holds the game's targets: NVxx_renderer::
+// fit_sixths). Scales go in sixths (6 1x). A new scale waits until the window has held it for six frames, so a
+// resize drag does not remake the targets every frame.
+void imgui_emusyne_app::follow_xbox_render_scale()
+{
+    if (!xbox_host_renderer) return;
+#if EMUSYNE_HAS_CORE(xbox)
+    // The game's frame limit goes with it (the machine takes it at its next frame's start).
+    u32 frame_limit = 0;
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX) {
+        frame_limit = u32(std::max(0, xbox_frame_limit_vblanks(settings, xbox_game_id(fsys),
+                                                               fsys->output.display ? fsys->output.display->fps : 0.0)));
+        static_cast<XBOX::core *>(fsys->sys)->frame_limit.store(i32(frame_limit), std::memory_order_relaxed);
+    }
+#else
+    const u32 frame_limit = 0;
+#endif
+    const i32 chosen = xbox_render_scale_choice(settings, xbox_game_id(fsys));
+    const u32 fixed = XBOX::render_scale_option_sixths(chosen);
+    // Auto (Performance) goes no higher than the window's own pixels, Auto (Quality) to the step covering them.
+    const bool quality = chosen == XBOX::render_scale_auto_quality;
+    const u32 fits = quality ? XBOX::scale_step_fitting(g_play_pixels_per_frame_pixel)
+                             : XBOX::scale_sixth_fitting(g_play_pixels_per_frame_pixel);
+    // Auto reads the GPU's own time on the renders.
+    xbox_host_renderer->time_gpu.store(!fixed, std::memory_order_relaxed);
+    static i32 auto_mode = -1;  // the Auto that follow last ran: another one starts over
+    if (fixed) {
+        xbox_auto_scale.reset();
+        auto_mode = -1;
+        g_xbox_render_scale_shown = fixed;
+    } else {
+        if (auto_mode != chosen) xbox_auto_scale.reset();
+        auto_mode = chosen;
+        XBOX::auto_scale::counts counts;
+        counts.now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        const auto &xbox = *static_cast<const XBOX::core *>(fsys->sys);
+        counts.frames = xbox.frames;
+        counts.vblanks = xbox_host_renderer->vblanks.load(std::memory_order_relaxed);
+        counts.behind = xbox_host_renderer->vblanks_behind.load(std::memory_order_relaxed);
+        counts.gpu_wait_ns = xbox_host_renderer->gpu_wait_ns();
+        counts.machine_wait_ns = xbox_host_renderer->render_wait_ns();
+        counts.gpu_busy_ns = xbox_host_renderer->gpu_busy_ns();
+        counts.gpu_timed = xbox_host_renderer->gpu_timed_renders();
+        counts.cycles = fsys->guest_cycles;
+        counts.idle = fsys->guest_idle_cycles;
+        counts.fence = fsys->guest_fence_cycles;
+        counts.board = fsys->guest_board_cycles;
+        counts.flips = xbox.gpu.guest_flips;
+        counts.starts = xbox.gpu.scanout_starts;
+        counts.overlay = xbox.gpu.pvideo.frames_shown;
+        g_xbox_render_scale_shown = xbox_auto_scale.follow(counts, fits, frame_limit);
+    }
+    const u32 samples = u32(std::clamp(mode_option_value(settings, jsm::systems::XBOX, "ssaa"), 1, 4));
+    const u32 wanted = std::min(NVxx_renderer::scale_most, g_xbox_render_scale_shown * samples);
+    if (wanted != xbox_scale_pending) {
+        xbox_scale_pending = wanted;
+        xbox_scale_held = 0;
+    } else if (xbox_scale_held < 6 && ++xbox_scale_held == 6) {
+        xbox_host_renderer->render_sixths.store(wanted, std::memory_order_relaxed);
+    }
+}
+#else
+void imgui_emusyne_app::follow_xbox_timing() {}
+void imgui_emusyne_app::follow_xbox_render_scale() {}
+#endif
+
+// The running system's host renderer, whose display the window shows: the Xbox's, or the Dreamcast's.
+bool imgui_emusyne_app::host_display_sharing() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX && xbox_host_renderer)
+        return xbox_host_renderer->share_display.load(std::memory_order_relaxed);
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (which == jsm::systems::DREAMCAST && dc_host && dc_host->attached())
+        return dc_host->share_display.load(std::memory_order_relaxed);
+#endif
+    return false;
+}
+
+bool imgui_emusyne_app::acquire_host_display([[maybe_unused]] host_shown_display &shown)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX && xbox_host_renderer && xbox_host_renderer->acquire_display(shown)) {
+        host_display_owner = jsm::systems::XBOX;
+        return true;
+    }
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (which == jsm::systems::DREAMCAST && dc_host && dc_host->attached() && dc_host->acquire_display(shown)) {
+        host_display_owner = jsm::systems::DREAMCAST;
+        return true;
+    }
+#endif
+    return false;
+}
+
+void imgui_emusyne_app::release_host_display_slot([[maybe_unused]] u32 slot)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (host_display_owner == jsm::systems::XBOX && xbox_host_renderer) xbox_host_renderer->release_display(slot);
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (host_display_owner == jsm::systems::DREAMCAST && dc_host) dc_host->release_display(slot);
+#endif
+}
+
+void imgui_emusyne_app::stop_sharing_host_display()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX && xbox_host_renderer) {
+        xbox_host_renderer->share_display.store(false, std::memory_order_relaxed);
+        if (fsys && fsys->sys)
+            static_cast<XBOX::core *>(fsys->sys)->frontend_shows_renderer_display.store(false, std::memory_order_relaxed);
+    }
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (which == jsm::systems::DREAMCAST && dc_host) {
+        dc_host->share_display.store(false, std::memory_order_relaxed);
+        dc_host->copy_display.store(true, std::memory_order_relaxed);
+    }
+#endif
+    if (fsys) fsys->host_display = false;
+}
+
+// The host renderer's newest display frame, copied from its own device through the slot image's
+// Metal texture into the window's image (record_host_display_copy), which is what the window samples.
+// A slot this window copied from three frames ago is done on the GPU: it goes back.
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+static void destroy_display_image(vk_context *device, imgui_emusyne_app::host_display_image &image)
+{
+    if (image.descriptor) ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(image.descriptor));
+    if (image.view) vkDestroyImageView(device->device, static_cast<VkImageView>(image.view), nullptr);
+    if (image.image)
+        vmaDestroyImage(device->allocator, static_cast<VkImage>(image.image), static_cast<VmaAllocation>(image.allocation));
+    image = {};
+}
+void imgui_emusyne_app::show_host_display()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    static_assert(std::tuple_size_v<decltype(host_display_imports)> == NVxx_renderer::display_slots);
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    static_assert(std::tuple_size_v<decltype(host_display_imports)> == dc_gpu_renderer::display_slots);
+#endif
+    int &held = host_display_held[host_display_frames++ % host_display_held.size()];
+    if (held >= 0) release_host_display_slot(u32(held));
+    held = -1;
+    host_display_ds = nullptr;
+    host_display_source = nullptr;
+    if (!host_display_sharing()) return;
+    // The imports are another system's renderer's slots: they go, once the GPU is done with the frames
+    // that copied from them, before this renderer's frames are imported.
+    if (host_display_owner && *host_display_owner != which) {
+        wait_gpu_idle();
+        destroy_host_display_imports();
+    }
+    host_shown_display shown;
+    if (!acquire_host_display(shown)) return;
+    // The Dreamcast's frames show nearest-neighbour; the Xbox's as its Scaling chooses.
+    const bool xbox = which == jsm::systems::XBOX;
+    const i32 scaling = xbox ? xbox_scaling(settings) : 2;
+    const bool nearest = scaling == 2;
+    if (xbox) fsys->output.nearest_neighbor = nearest;  // the copied frames' path (no sharing) samples alike
+    // Sharp bilinear: the frame taken nearest-neighbour to the whole multiple over the window's size of it, which
+    // the window's bilinear read brings down to its own (crisp pixels, edges a screen pixel wide); within the
+    // largest image a device surely makes.
+    const double over = double(g_play_pixels_per_frame_pixel) * host_shown_display::sixths_one / double(shown.sixths);
+    const u32 prescale = scaling == 0 && over > 1.01
+        ? std::clamp(u32(std::ceil(over - 0.01)), 1u, std::max(1u, 8192u / std::max({shown.width, shown.height, 1u})))
+        : 1;
+    const u32 width = shown.width * prescale, height = shown.height * prescale;
+    // A scaled frame takes its smaller levels too (record_host_display_copy), for a window that shows it reduced.
+    const u32 levels = prescale == 1 && shown.sixths != host_shown_display::sixths_one
+        ? 1 + u32(std::floor(std::log2(double(std::max(shown.width, shown.height))))) : 1;
+    auto &copy = host_display_copy;
+    if (copy.written && copy.sequence == shown.sequence && copy.width == width && copy.height == height &&
+        copy.levels == levels && copy.nearest == nearest) {
+        // The window's image holds this frame already: the slot is not needed.
+        release_host_display_slot(shown.slot);
+        host_display_ds = copy.descriptor;
+        return;
+    }
+    held = int(shown.slot);
+    auto &imported = host_display_imports[shown.slot];
+    bool made = imported.generation == shown.generation;
+    if (!made) {
+        // The slot's image was made again: no frame in flight copies from the old one (the
+        // renderer remakes only a slot no frame holds).
+        if (imported.image) vkDestroyImage(device->device, static_cast<VkImage>(imported.image), nullptr);
+        if (imported.memory) vkFreeMemory(device->device, static_cast<VkDeviceMemory>(imported.memory), nullptr);
+        imported = {};
+        // The renderer's image, created alike here on its memory. Its layout is the renderer's promise
+        // (record_host_display_copy); the handle stays the renderer's (vk_external_memory::import).
+        if (shown.memory_fd >= 0 && device->external_memory_fd && shown.device_uuid == device->device_uuid) {
+            VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+            external.handleTypes = vk_external_memory::handle_type();
+            VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            create.pNext = &external;
+            create.imageType = VK_IMAGE_TYPE_2D;
+            create.format = VK_FORMAT_B8G8R8A8_UNORM;
+            create.extent = {shown.width, shown.height, 1};
+            create.mipLevels = create.arrayLayers = 1;
+            create.samples = VK_SAMPLE_COUNT_1_BIT;
+            create.tiling = VK_IMAGE_TILING_OPTIMAL;
+            create.usage = shown.usage ? VkImageUsageFlags(shown.usage)
+                                       : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkImage image{};
+            if (vkCreateImage(device->device, &create, nullptr, &image) == VK_SUCCESS) {
+                VkDeviceMemory memory{};
+                if (vk_external_memory::import(device->device, shown.memory_fd, image, shown.memory_size,
+                                               shown.memory_type, memory) == VK_SUCCESS) {
+                    if (vkBindImageMemory(device->device, image, memory, 0) == VK_SUCCESS) {
+                        imported.image = image;
+                        imported.memory = memory;
+                        imported.generation = shown.generation;
+                        made = true;
+                    } else {
+                        vkDestroyImage(device->device, image, nullptr);
+                        vkFreeMemory(device->device, memory, nullptr);
+                    }
+                } else {
+                    vkDestroyImage(device->device, image, nullptr);
+                }
+            }
+        }
+#ifdef __APPLE__
+        if (shown.texture && device->metal_objects) {
+            // The image takes the renderer's texture and its memory: nothing is bound.
+            VkImportMetalTextureInfoEXT texture{VK_STRUCTURE_TYPE_IMPORT_METAL_TEXTURE_INFO_EXT};
+            texture.plane = VK_IMAGE_ASPECT_PLANE_0_BIT;
+            texture.mtlTexture = static_cast<MTLTexture_id>(shown.texture);
+            VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            create.pNext = &texture;
+            create.imageType = VK_IMAGE_TYPE_2D;
+            create.format = VK_FORMAT_B8G8R8A8_UNORM;
+            create.extent = {shown.width, shown.height, 1};
+            create.mipLevels = create.arrayLayers = 1;
+            create.samples = VK_SAMPLE_COUNT_1_BIT;
+            create.tiling = VK_IMAGE_TILING_OPTIMAL;
+            create.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkImage image{};
+            if (vkCreateImage(device->device, &create, nullptr, &image) == VK_SUCCESS) {
+                // The renderer leaves the image complete; this device learns the layout once
+                // (Metal keeps the texture's contents across it).
+                VkCommandBuffer command = device->begin_oneshot();
+                VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.image = image;
+                barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 1, &barrier);
+                device->end_oneshot(command);
+                imported.image = image;
+                imported.generation = shown.generation;
+                made = true;
+            }
+        }
+#endif
+    }
+    if (made && (!copy.image || copy.width != width || copy.height != height || copy.levels != levels ||
+                 copy.nearest != nearest))
+        made = make_host_display_image(width, height, levels, nearest);
+    copy.prescale = prescale;
+    if (!made) {
+        // No sharing between the devices: the machine copies each frame into its display buffers
+        // instead, and the window shows those.
+        std::fprintf(stderr, "[%s] the display cannot be shared with the window; showing copied frames\n",
+                     xbox ? "xbox" : "dc");
+        stop_sharing_host_display();
+        return;
+    }
+    host_display_source = imported.image;
+    host_display_source_sequence = shown.sequence;
+    host_display_ds = copy.descriptor;
+}
+
+// The window shows the Xbox's display, composed on another thread, as the machine runs: its frames
+// need little time of their own, and may present late in a refresh.
+#if EMUSYNE_HAS_CORE(xbox)
+bool imgui_emusyne_app::paces_xbox_display() const
+{
+    return xbox_host_renderer && xbox_host_renderer->share_display.load(std::memory_order_relaxed) && fsys &&
+           fsys->run_state == FSS_play;
+}
+
+bool imgui_emusyne_app::follows_xbox_frames() const
+{
+#ifdef __APPLE__
+    return false; // paced to the display link instead (the main loop's paced_refresh)
+#else
+    return paces_xbox_display() && !benchmark_mode;
+#endif
+}
+
+void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point since,
+                                          std::chrono::steady_clock::time_point until)
+{
+    if (xbox_host_renderer) xbox_host_renderer->wait_display_since(since, until);
+}
+#else
+bool imgui_emusyne_app::paces_xbox_display() const { return false; }
+bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
+void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
+#endif
+
+// The window's image for the display at a frame's size, sampled as the frame shows, with levels
+// mip levels. Frames in flight may still sample the one it replaces: it goes once the GPU is idle (a
+// size or filter change, rare).
+bool imgui_emusyne_app::make_host_display_image(u32 width, u32 height, u32 levels, bool nearest)
+{
+    if (host_display_copy.image) {
+        wait_gpu_idle();
+        destroy_display_image(device, host_display_copy);
+    }
+    VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    create.imageType = VK_IMAGE_TYPE_2D;
+    create.format = VK_FORMAT_B8G8R8A8_UNORM;
+    create.extent = {width, height, 1};
+    create.mipLevels = levels;
+    create.arrayLayers = 1;
+    create.samples = VK_SAMPLE_COUNT_1_BIT;
+    create.tiling = VK_IMAGE_TILING_OPTIMAL;
+    create.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo allocation{};
+    allocation.usage = VMA_MEMORY_USAGE_AUTO;
+    VkImage image{};
+    VmaAllocation made{};
+    if (vmaCreateImage(device->allocator, &create, &allocation, &image, &made, nullptr) != VK_SUCCESS) return false;
+    auto &copy = host_display_copy;
+    copy.image = image;
+    copy.allocation = made;
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = create.format;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+    VkImageView view{};
+    if (vkCreateImageView(device->device, &view_info, nullptr, &view) != VK_SUCCESS) {
+        destroy_display_image(device, copy);
+        return false;
+    }
+    copy.view = view;
+    copy.descriptor = ImGui_ImplVulkan_AddTexture(nearest ? device->sampler_nearest : device->sampler_linear, view,
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!copy.descriptor) {
+        destroy_display_image(device, copy);
+        return false;
+    }
+    copy.width = width;
+    copy.height = height;
+    copy.levels = levels;
+    copy.nearest = nearest;
+    return true;
+}
+
+// The copy show_host_display asked for, ahead of the frame's drawing: the window's image waits for
+// the frames that sampled it, then takes the slot's frame. The copy names the slot's texture itself,
+// so Metal keeps it resident for this work whatever its renderer is doing.
+void imgui_emusyne_app::record_host_display_copy(void *command_buffer)
+{
+    auto &copy = host_display_copy;
+    if (!host_display_source || !copy.image) return;
+    const auto command = static_cast<VkCommandBuffer>(command_buffer);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = static_cast<VkImage>(copy.image);
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, copy.levels, 0, 1};
+    barrier.oldLayout = copy.written ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &barrier);
+    // A frame shared by file descriptor comes from the renderer's device, as far as Vulkan is concerned
+    // from outside this one; the renderer released it (compose_display), and it goes back as it came.
+    VkImageMemoryBarrier source{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    source.oldLayout = source.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    source.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+    source.dstQueueFamilyIndex = device->queue_family;
+    source.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    source.image = static_cast<VkImage>(host_display_source);
+    source.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (device->external_memory_fd)
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &source);
+    if (copy.prescale > 1) {
+        // Sharp bilinear's whole multiple (show_host_display), each pixel repeated.
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {i32(copy.width / copy.prescale), i32(copy.height / copy.prescale), 1};
+        blit.dstOffsets[1] = {i32(copy.width), i32(copy.height), 1};
+        vkCmdBlitImage(command, static_cast<VkImage>(host_display_source), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       static_cast<VkImage>(copy.image), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    } else {
+        VkImageCopy region{};
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.extent = {copy.width, copy.height, 1};
+        vkCmdCopyImage(command, static_cast<VkImage>(host_display_source), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       static_cast<VkImage>(copy.image), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+    if (device->external_memory_fd) {
+        source.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        source.dstAccessMask = 0;
+        source.srcQueueFamilyIndex = device->queue_family;
+        source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &source);
+    }
+    // A scaled frame is larger than the window shows it: each smaller level is the last halved
+    // (filtered), so the window's sampler averages all of a pixel's samples (supersampling) where a
+    // bilinear read of the full image takes four of them.
+    for (u32 level = 1; level < copy.levels; ++level) {
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 1, 0, 1};
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &barrier);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        blit.srcOffsets[1] = {i32(std::max(copy.width >> (level - 1), 1u)), i32(std::max(copy.height >> (level - 1), 1u)), 1};
+        blit.dstOffsets[1] = {i32(std::max(copy.width >> level, 1u)), i32(std::max(copy.height >> level, 1u)), 1};
+        vkCmdBlitImage(command, static_cast<VkImage>(copy.image), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       static_cast<VkImage>(copy.image), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
+    // Every level for the window's shaders: the last written as a destination, those before it as
+    // sources.
+    VkImageMemoryBarrier finish[2]{barrier, barrier};
+    finish[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, copy.levels - 1, 0, 1};
+    finish[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    finish[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    finish[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, copy.levels - 1, 1, 0, 1};
+    finish[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    finish[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    for (VkImageMemoryBarrier &level : finish) {
+        level.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        level.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, copy.levels > 1 ? 2 : 1, copy.levels > 1 ? finish : finish + 1);
+    copy.written = true;
+    copy.sequence = host_display_source_sequence;
+    host_display_source = nullptr;
+}
+#else
+void imgui_emusyne_app::show_host_display() {}
+bool imgui_emusyne_app::paces_xbox_display() const { return false; }
+bool imgui_emusyne_app::follows_xbox_frames() const { return false; }
+void imgui_emusyne_app::wait_xbox_display(std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) {}
+bool imgui_emusyne_app::make_host_display_image(u32, u32, u32, bool) { return false; }
+void imgui_emusyne_app::record_host_display_copy(void *) {}
+#endif
+
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+void imgui_emusyne_app::release_host_display()
+{
+    for (int &held : host_display_held) {
+        if (held >= 0) release_host_display_slot(u32(held));
+        held = -1;
+    }
+    host_display_ds = nullptr;
+    host_display_source = nullptr;
+}
+#else
+void imgui_emusyne_app::release_host_display() {}
+#endif
+
+#if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(dreamcast)
+void imgui_emusyne_app::destroy_host_display_imports()
+{
+    release_host_display();
+    for (auto &imported : host_display_imports) {
+        if (imported.image) vkDestroyImage(device->device, static_cast<VkImage>(imported.image), nullptr);
+        if (imported.memory) vkFreeMemory(device->device, static_cast<VkDeviceMemory>(imported.memory), nullptr);
+        imported = {};
+    }
+    if (device) destroy_display_image(device, host_display_copy);
+    host_display_owner.reset();
+}
+#else
+void imgui_emusyne_app::destroy_host_display_imports() {}
+#endif
+
+#if EMUSYNE_HAS_CORE(pc)
+bool imgui_emusyne_app::execute_pc_lfb_access(
+    PC::glide_lfb_request &request)
+{
+    const u32 width = request.pending.width;
+    const u32 height = request.pending.height;
+    if (!device || !width || !height) return false;
+    if (!pc_renderer) {
+        pc_renderer = new pc_glide_renderer();
+        if (!pc_renderer->setup(device, width, height)) return false;
+    }
+    if (!pc_renderer->ready() ||
+        pc_renderer->output_width() != width ||
+        pc_renderer->output_height() != height)
+        return false;
+    wait_gpu_idle();
+    pc_renderer->render(request.pending);
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    if (request.upload) {
+        if (request.rgba.size() != pixel_count) return false;
+        if (!pc_renderer->write_color_rgba(
+                request.rgba.data(), request.pending.gamma))
+            return false;
+    } else {
+        request.rgba.resize(pixel_count);
+        if (!pc_renderer->read_color_rgba(request.rgba.data()))
+            return false;
+    }
+    update_pc_glide_output_views();
+    pc_glide_presenting = true;
+    return true;
+}
+#else
+bool imgui_emusyne_app::execute_pc_lfb_access(PC::glide_lfb_request &) { return false; }
+#endif
+
+bool imgui_emusyne_app::dispatch_pc_lfb_access(
+    PC::glide_lfb_request &request)
+{
+    // Synchronous emulation still reaches this callback on the GUI thread.
+    // Only a callback made from the MT worker needs the rendezvous.
+    if (!mt_in_advance.load(std::memory_order_acquire))
+        return execute_pc_lfb_access(request);
+
+    std::unique_lock lock(pc_lfb_mutex);
+    if (pc_lfb_shutdown) return false;
+    pc_lfb_request = &request;
+    pc_lfb_pending = true;
+    pc_lfb_done = false;
+    pc_lfb_cv.notify_all();
+    pc_lfb_cv.wait(lock, [this] {
+        return pc_lfb_done || pc_lfb_shutdown;
+    });
+    const bool result = pc_lfb_done && pc_lfb_result;
+    pc_lfb_request = nullptr;
+    pc_lfb_done = false;
+    return result;
+}
+
+void imgui_emusyne_app::service_pc_lfb_access()
+{
+    PC::glide_lfb_request *request = nullptr;
+    {
+        std::lock_guard lock(pc_lfb_mutex);
+        if (!pc_lfb_pending || !pc_lfb_request) return;
+        request = pc_lfb_request;
+        pc_lfb_pending = false;
+    }
+    const bool result = execute_pc_lfb_access(*request);
+    {
+        std::lock_guard lock(pc_lfb_mutex);
+        pc_lfb_result = result;
+        pc_lfb_done = true;
+    }
+    pc_lfb_cv.notify_all();
+}
+
+// Guest frame rate keyed off Glide buffer swaps: published-sequence delta over wall time,
+// so guest frames the renderer skips still count. Written by render_pc_glide_view, read by
+// render_emu_window for the play-window title.
+static double pc_glide_guest_fps = 0.0;
+static bool pc_glide_guest_fps_show = false;
+
+#if EMUSYNE_HAS_CORE(pc)
+void imgui_emusyne_app::attach_gf3_renderer(void *pc_core)
+{
+    PC::geforce3 *card = static_cast<PC::core *>(pc_core)->agp_card.get();
+    if (!card) return;
+    if (!gf3_renderer) gf3_renderer = new NVxx_host_renderer();
+    gf3_renderer->attach(card->gpu, !el1_requested ? nullptr : +[](void *request) {
+        el1::call_host_service(el1::host_service::nvxx_flush, request);
+    });
+}
+#else
+void imgui_emusyne_app::attach_gf3_renderer(void *) {}
+#endif
+
+#if EMUSYNE_HAS_CORE(pc)
+void imgui_emusyne_app::render_pc_glide_view(bool render_debug)
+{
+    if (!device || !(fsys && fsys->sys && jsm::pc_system(which))) return;
+    auto *pc = static_cast<PC::core *>(fsys->sys);
+    static PC::glide_frame debug_frame;
+    static PC::core *debug_core{};
+    static i32 selected_triangle = -1;
+    static i32 hovered_triangle = -1;
+    static PC::glide_triangle selected_polygon{};
+    static bool has_selected_polygon = false;
+    static u64 selected_sequence = 0;
+    // Persistent click-stack: built once per click from the triangles containing the click
+    // point (degenerates excluded — a zero-area triangle passes the edge-sign containment
+    // test for every point). Arrow buttons / wheel then step through it deterministically.
+    static std::vector<i32> selected_stack;
+    static i32 selected_stack_pos = 0;
+    static u64 selected_stack_sequence = ~0ull;
+    // DC-style triangle filter: muted triangles and everything past the draw limit are
+    // collapsed to zero area before rendering, so state/batching order is preserved while
+    // the pixels disappear. Applies to live frames and scrubbed re-renders alike.
+    static std::vector<i32> muted_triangles;
+    static bool triangle_filter = false;
+    static i32 draw_limit = -1;
+    static u64 filter_stamp = 0, rendered_filter_stamp = 0;
+    static PC::glide_frame filtered_scratch;
+    // True while the inspector preview shows the debug renderer's output (filter engaged
+    // and/or scrubbed back) instead of the live shared image.
+    static bool debug_view_active = false;
+    // Frame-history ring for the Render Inspector: while an inspector window is open, every
+    // rendered guest frame is recorded so a one-frame glitch can be scrubbed back to after
+    // pausing. Keep the last 180 rendered frames.
+    static std::deque<PC::glide_frame> debug_history;
+    static i32 debug_history_offset = 0;
+    static u64 debug_history_rendered = 0;
+    if (pc_glide_core != pc) {
+        if (pc_glide_core)
+            static_cast<PC::core *>(pc_glide_core)->glide.lfb_access = {};
+        pc_glide_core = pc;
+        pc_glide_sequence = 0;
+        pc_glide_presenting = false;
+        if (el1_requested) {
+            pc->glide.lfb_access = [](PC::glide_lfb_request &request) {
+                return el1::call_host_service(el1::host_service::glide_lfb, &request) == 1;
+            };
+        } else {
+            pc->glide.lfb_access = [this](PC::glide_lfb_request &request) {
+                return dispatch_pc_lfb_access(request);
+            };
+        }
+        attach_gf3_renderer(pc);
+    }
+    if (gf3_renderer)
+        gf3_renderer->full_precision = mode_option_value(settings, jsm::systems::PC386, "force_32bit") != 0;
+    if (debug_core != pc) {
+        debug_core = pc;
+        debug_frame = {};
+        selected_triangle = -1;
+        hovered_triangle = -1;
+        selected_polygon = {};
+        has_selected_polygon = false;
+        selected_sequence = 0;
+        debug_history.clear();
+        debug_history_offset = 0;
+        debug_history_rendered = 0;
+        selected_stack.clear();
+        selected_stack_pos = 0;
+        selected_stack_sequence = ~0ull;
+        muted_triangles.clear();
+        triangle_filter = false;
+        draw_limit = -1;
+        pc_glide_guest_fps = 0.0;
+        pc_glide_guest_fps_show = false;
+    }
+    managed_window *inspector = register_managed_window(
+        0x5900, mwk_debug_image, "Render Inspector", 0);
+    managed_window *texture_inspector = register_managed_window(
+        0x5901, mwk_debug_image, "Texture Inspector", 0);
+    managed_window *triangle_list = register_managed_window(
+        0x5903, mwk_debug_image, "Triangle List", 0);
+    PC::glide_frame frame;
+    const PC::glide_frame *published_frame = nullptr;
+    struct published_slot_guard {
+        PC::glide_frontend *frontend{};
+        i32 slot{-1};
+        ~published_slot_guard() {
+            if (frontend) frontend->release_published(slot);
+        }
+    } published_guard;
+    const auto render_debug_window = [&](const PC::glide_frame &shown_frame) {
+        if (!inspector->enabled) return;
+        const bool has_render = pc_glide_ds && !shown_frame.triangles.empty();
+        size_t textured = 0;
+        std::vector<const PC::glide_texture *> textures;
+        for (const PC::glide_triangle &triangle : shown_frame.triangles) {
+            if (!triangle.state.texture) continue;
+            textured++;
+            const PC::glide_texture *texture = triangle.state.texture.get();
+            if (std::find(textures.begin(), textures.end(), texture) == textures.end())
+                textures.push_back(texture);
+        }
+
+        ImGui::SetNextWindowSize(ImVec2(720, 620), ImGuiCond_FirstUseEver);
+        if (begin_managed_window(inspector, "Render Inspector##pc_glide")) {
+            ImGui::Text("Frame %llu  |  %ux%u  |  %zu triangles  |  %zu textured  |  %zu textures",
+                        static_cast<unsigned long long>(shown_frame.sequence),
+                        shown_frame.width, shown_frame.height,
+                        shown_frame.triangles.size(), textured, textures.size());
+            if (shown_frame.master_cycles)
+                ImGui::TextDisabled(
+                    "guest cycle %llu  |  guest video frame %llu",
+                    static_cast<unsigned long long>(shown_frame.master_cycles),
+                    static_cast<unsigned long long>(shown_frame.master_frame));
+            if (pc_renderer)
+                ImGui::Text(
+                    "GPU texture cache: %zu images  |  %zu samplers",
+                    pc_renderer->cached_texture_count(),
+                    pc_renderer->cached_sampler_count());
+            ImGui::TextDisabled("%s",
+                has_render
+                    ? "Guest Glide frame; Vulkan output and submitted geometry."
+                    : "Waiting for the guest to publish its first Glide frame.");
+
+            if (!debug_history.empty()) {
+                // Scrub through recorded frames while paused: left arrow steps back in time,
+                // right arrow toward live. A new live frame snaps the view back to live.
+                const int max_back = static_cast<int>(debug_history.size()) - 1;
+                if (ImGui::ArrowButton("##glide_hist_back", ImGuiDir_Left) &&
+                    debug_history_offset < max_back)
+                    debug_history_offset++;
+                ImGui::SameLine();
+                if (ImGui::ArrowButton("##glide_hist_fwd", ImGuiDir_Right) &&
+                    debug_history_offset > 0)
+                    debug_history_offset--;
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(220.0f);
+                int back = debug_history_offset;
+                if (ImGui::SliderInt("##glide_hist", &back, 0, max_back,
+                                     debug_history_offset ? "-%d frames" : "live"))
+                    debug_history_offset = std::clamp(back, 0, max_back);
+                ImGui::SameLine();
+                ImGui::TextDisabled("history: %zu frames%s", debug_history.size(),
+                                    debug_history_offset
+                                        ? "  (viewing past frame; pause to keep it)"
+                                        : "");
+            }
+            // Triangle filter: hide the muted set and everything past the draw limit
+            // (collapsed to zero area, preserving draw order/batching), live or scrubbed.
+            if (ImGui::Checkbox("Filter", &triangle_filter)) filter_stamp++;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(190.0f);
+            int limit = draw_limit;
+            const int limit_max = shown_frame.triangles.empty()
+                ? 0 : static_cast<int>(shown_frame.triangles.size()) - 1;
+            if (ImGui::SliderInt("##glide_draw_limit", &limit, -1, limit_max,
+                                 draw_limit < 0 ? "draw all" : "draw 0..%d")) {
+                draw_limit = limit;
+                filter_stamp++;
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!has_selected_polygon);
+            if (ImGui::Button("Mute sel")) {
+                if (std::find(muted_triangles.begin(), muted_triangles.end(),
+                              selected_triangle) == muted_triangles.end()) {
+                    muted_triangles.push_back(selected_triangle);
+                    filter_stamp++;
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(muted_triangles.empty());
+            if (ImGui::Button("Unmute all")) {
+                muted_triangles.clear();
+                filter_stamp++;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextDisabled("muted: %zu", muted_triangles.size());
+            ImGui::SameLine();
+            if (ImGui::Button("Dump frame")) {
+                char dump_path[160];
+                snprintf(dump_path, sizeof dump_path, "glide-frame-%llu.txt",
+                         static_cast<unsigned long long>(shown_frame.sequence));
+                if (FILE *out = fopen(dump_path, "w")) {
+                    fprintf(out,
+                            "frame %llu %ux%u tris=%zu clears=%zu clear=%u "
+                            "color=%08x depth=%u gamma=%.3f cycle=%llu vframe=%llu\n",
+                            static_cast<unsigned long long>(shown_frame.sequence),
+                            shown_frame.width, shown_frame.height,
+                            shown_frame.triangles.size(), shown_frame.clears.size(),
+                            shown_frame.clear, shown_frame.clear_color,
+                            shown_frame.clear_depth, shown_frame.gamma,
+                            static_cast<unsigned long long>(shown_frame.master_cycles),
+                            static_cast<unsigned long long>(shown_frame.master_frame));
+                    for (const PC::glide_clear &clear : shown_frame.clears)
+                        fprintf(out,
+                                "clear@%u color=%08x depth=%u mode=%u "
+                                "clip=%u,%u,%u,%u cw=%u dw=%u\n",
+                                clear.triangle_index, clear.color, clear.depth,
+                                clear.depth_mode, clear.clip_x0, clear.clip_y0,
+                                clear.clip_x1, clear.clip_y1, clear.color_write,
+                                clear.depth_write);
+                    for (size_t index = 0; index < shown_frame.triangles.size();
+                         index++) {
+                        const PC::glide_triangle &triangle =
+                            shown_frame.triangles[index];
+                        const PC::glide_render_state &tstate = triangle.state;
+                        fprintf(out,
+                                "T%zu cc=%08x col=%u,%u,%u,%u,%u al=%u,%u,%u,%u,%u "
+                                "tc=[%u,%u,%u,%u,%u,%u] blend=%u,%u,%u,%u "
+                                "depth=%u/%u/%u/%d cull=%u atest=%u/%u "
+                                "chroma=%u/%08x fog=%u/%08x clip=%u,%u,%u,%u wr=%u%u",
+                                index, tstate.constant_color,
+                                tstate.color_combine[0], tstate.color_combine[1],
+                                tstate.color_combine[2], tstate.color_combine[3],
+                                tstate.color_combine[4], tstate.alpha_combine[0],
+                                tstate.alpha_combine[1], tstate.alpha_combine[2],
+                                tstate.alpha_combine[3], tstate.alpha_combine[4],
+                                tstate.texture_combine.rgb_function,
+                                tstate.texture_combine.rgb_factor,
+                                tstate.texture_combine.alpha_function,
+                                tstate.texture_combine.alpha_factor,
+                                tstate.texture_combine.rgb_invert,
+                                tstate.texture_combine.alpha_invert,
+                                tstate.alpha_blend[0], tstate.alpha_blend[1],
+                                tstate.alpha_blend[2], tstate.alpha_blend[3],
+                                tstate.depth_mode, tstate.depth_function,
+                                tstate.depth_write, tstate.depth_bias,
+                                tstate.cull_mode, tstate.alpha_function,
+                                tstate.alpha_reference, tstate.chromakey_mode,
+                                tstate.chromakey_value, tstate.fog_mode,
+                                tstate.fog_color, tstate.clip_x0, tstate.clip_y0,
+                                tstate.clip_x1, tstate.clip_y1, tstate.color_rgb,
+                                tstate.color_alpha);
+                        fprintf(out,
+                                " smp=[cl %u/%u flt %u/%u mip %u lb %u bias %.3f]",
+                                tstate.texture_clamp_s, tstate.texture_clamp_t,
+                                tstate.texture_min_filter, tstate.texture_mag_filter,
+                                tstate.texture_mipmap_mode, tstate.texture_lod_blend,
+                                tstate.texture_lod_bias);
+                        if (tstate.texture)
+                            fprintf(out,
+                                    " tex=%u@%08x %ux%u fmt=%u hash=%016llx "
+                                    "palrev=%llu\n",
+                                    tstate.texture->id, tstate.texture->address,
+                                    tstate.texture->width, tstate.texture->height,
+                                    tstate.texture->format,
+                                    static_cast<unsigned long long>(
+                                        tstate.texture->content_hash),
+                                    static_cast<unsigned long long>(
+                                        tstate.texture->decoded_palette_revision));
+                        else
+                            fprintf(out, " tex=none\n");
+                        for (const PC::glide_vertex &vertex : triangle.vertex)
+                            fprintf(out,
+                                    "  v %9.4f %9.4f z=%9.4f rgba %8.3f %8.3f "
+                                    "%8.3f %8.3f ooz=%9.3f oow=%.8f "
+                                    "t0 %9.5f %9.5f %.8f t1 %9.5f %9.5f %.8f\n",
+                                    vertex.x, vertex.y, vertex.z, vertex.r,
+                                    vertex.g, vertex.b, vertex.a, vertex.ooz,
+                                    vertex.oow, vertex.tmu[0].sow,
+                                    vertex.tmu[0].tow, vertex.tmu[0].oow,
+                                    vertex.tmu[1].sow, vertex.tmu[1].tow,
+                                    vertex.tmu[1].oow);
+                    }
+                    fclose(out);
+                    fprintf(stderr, "[glide-dump] wrote %s (%zu triangles)\n",
+                            dump_path, shown_frame.triangles.size());
+                }
+            }
+
+            static int display = 0;
+            static bool wireframe = true;
+            ImGui::RadioButton("Backbuffer", &display, 0);
+            ImGui::SameLine();
+            ImGui::RadioButton("Depth buffer", &display, 1);
+            ImGui::SameLine();
+            ImGui::Checkbox("Wireframe", &wireframe);
+
+            const float pane_width = std::max(
+                240.0f, ImGui::GetContentRegionAvail().x);
+            const float aspect = shown_frame.height
+                ? static_cast<float>(shown_frame.width) / shown_frame.height
+                : 4.0f / 3.0f;
+            const ImVec2 preview_size(pane_width, pane_width / aspect);
+
+            const bool debug_image =
+                debug_view_active &&
+                (display == 0 ? pc_glide_debug_ds != nullptr
+                              : pc_glide_debug_depth_ds != nullptr);
+            const bool has_selected_image =
+                has_render && (debug_image || display == 0 || pc_glide_depth_ds);
+            const ImVec2 origin = ImGui::GetCursorScreenPos();
+            if (has_selected_image) {
+                void *descriptor = display == 0
+                    ? (debug_image ? pc_glide_debug_ds : pc_glide_ds)
+                    : (debug_image ? pc_glide_debug_depth_ds : pc_glide_depth_ds);
+                ImGui::Image(
+                    static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(descriptor)),
+                    preview_size);
+            } else {
+                ImGui::InvisibleButton("##pc_glide_render_wait", preview_size);
+                const ImVec2 end = ImGui::GetItemRectMax();
+                ImDrawList *draw_list = ImGui::GetWindowDrawList();
+                draw_list->AddRectFilled(origin, end, IM_COL32(12, 18, 28, 255));
+                draw_list->AddRect(origin, end, IM_COL32(100, 115, 135, 255));
+                const char *waiting = display == 1
+                    ? "Waiting for Glide depth output"
+                    : "Waiting for guest Glide output";
+                const ImVec2 text_size = ImGui::CalcTextSize(waiting);
+                draw_list->AddText(
+                    {origin.x + (preview_size.x - text_size.x) * 0.5f,
+                     origin.y + (preview_size.y - text_size.y) * 0.5f},
+                    IM_COL32(150, 165, 185, 255), waiting);
+            }
+            hovered_triangle = -1;
+            const bool image_hovered = has_render && ImGui::IsItemHovered();
+            if (image_hovered) {
+                const ImVec2 mouse = ImGui::GetIO().MousePos;
+                const float source_x = (mouse.x - origin.x) *
+                    static_cast<float>(shown_frame.width) / preview_size.x;
+                const float source_y = (mouse.y - origin.y) *
+                    static_cast<float>(shown_frame.height) / preview_size.y;
+                const auto edge_distance_squared = [](
+                    float px, float py, const PC::glide_vertex &a,
+                    const PC::glide_vertex &b) {
+                    const float dx = b.x - a.x;
+                    const float dy = b.y - a.y;
+                    const float length_squared = dx * dx + dy * dy;
+                    float position = length_squared > 0.0f
+                        ? ((px - a.x) * dx + (py - a.y) * dy) /
+                              length_squared
+                        : 0.0f;
+                    position = std::clamp(position, 0.0f, 1.0f);
+                    const float ex = px - (a.x + position * dx);
+                    const float ey = py - (a.y + position * dy);
+                    return ex * ex + ey * ey;
+                };
+                float nearest = INFINITY;
+                for (size_t index = 0; index < shown_frame.triangles.size();
+                     index++) {
+                    const auto &vertices = shown_frame.triangles[index].vertex;
+                    for (u32 edge = 0; edge < 3; edge++) {
+                        const float distance = edge_distance_squared(
+                            source_x, source_y, vertices[edge],
+                            vertices[(edge + 1) % 3]);
+                        if (distance < nearest) {
+                            nearest = distance;
+                            hovered_triangle = static_cast<i32>(index);
+                        }
+                    }
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Left) &&
+                    hovered_triangle >= 0) {
+                    // Build the persistent stack of triangles containing the click point,
+                    // topmost (last-drawn) first. Zero-area triangles are excluded: the
+                    // edge-sign containment test is vacuously true for them everywhere.
+                    const auto side = [](float x, float y,
+                                         const PC::glide_vertex &a,
+                                         const PC::glide_vertex &b) {
+                        return (x - b.x) * (a.y - b.y) -
+                               (a.x - b.x) * (y - b.y);
+                    };
+                    selected_stack.clear();
+                    for (size_t index = 0;
+                         index < shown_frame.triangles.size(); index++) {
+                        const PC::glide_vertex *v =
+                            shown_frame.triangles[index].vertex;
+                        if (std::fabs(side(v[0].x, v[0].y, v[1], v[2])) < 0.01f)
+                            continue;
+                        const float a = side(source_x, source_y, v[0], v[1]);
+                        const float b = side(source_x, source_y, v[1], v[2]);
+                        const float c = side(source_x, source_y, v[2], v[0]);
+                        const bool negative = a < 0.0f || b < 0.0f || c < 0.0f;
+                        const bool positive = a > 0.0f || b > 0.0f || c > 0.0f;
+                        if (!(negative && positive))
+                            selected_stack.push_back(static_cast<i32>(index));
+                    }
+                    std::reverse(selected_stack.begin(), selected_stack.end());
+                    selected_stack_sequence = shown_frame.sequence;
+                    auto found = std::find(selected_stack.begin(),
+                                           selected_stack.end(), hovered_triangle);
+                    if (found == selected_stack.end()) {
+                        selected_stack.insert(selected_stack.begin(),
+                                              hovered_triangle);
+                        found = selected_stack.begin();
+                    }
+                    selected_stack_pos =
+                        static_cast<i32>(found - selected_stack.begin());
+                    selected_triangle = hovered_triangle;
+                    selected_polygon = shown_frame.triangles[
+                        static_cast<size_t>(selected_triangle)];
+                    has_selected_polygon = true;
+                    selected_sequence = shown_frame.sequence;
+                }
+                if (ImGui::GetIO().MouseWheel != 0.0f &&
+                    !selected_stack.empty() &&
+                    selected_stack_sequence == shown_frame.sequence) {
+                    // Wheel steps the STORED stack (same as the arrow buttons) — the stack
+                    // never rebuilds under the cursor mid-cycle.
+                    selected_stack_pos = std::clamp(
+                        selected_stack_pos +
+                            (ImGui::GetIO().MouseWheel < 0.0f ? 1 : -1),
+                        0, static_cast<i32>(selected_stack.size()) - 1);
+                    selected_triangle =
+                        selected_stack[static_cast<size_t>(selected_stack_pos)];
+                    selected_polygon = shown_frame.triangles[
+                        static_cast<size_t>(selected_triangle)];
+                    has_selected_polygon = true;
+                    selected_sequence = shown_frame.sequence;
+                }
+            }
+            if (wireframe) {
+                ImDrawList *draw_list = ImGui::GetWindowDrawList();
+                const float x_scale = shown_frame.width
+                    ? preview_size.x / shown_frame.width : 1.0f;
+                const float y_scale = shown_frame.height
+                    ? preview_size.y / shown_frame.height : 1.0f;
+                for (const PC::glide_triangle &triangle : shown_frame.triangles) {
+                    ImVec2 points[3];
+                    u32 red = 0, green = 0, blue = 0;
+                    for (u32 index = 0; index < 3; index++) {
+                        const PC::glide_vertex &vertex = triangle.vertex[index];
+                        points[index] = {
+                            origin.x + vertex.x * x_scale,
+                            origin.y + vertex.y * y_scale,
+                        };
+                        red += static_cast<u32>(std::clamp(vertex.r, 0.0f, 255.0f));
+                        green += static_cast<u32>(std::clamp(vertex.g, 0.0f, 255.0f));
+                        blue += static_cast<u32>(std::clamp(vertex.b, 0.0f, 255.0f));
+                    }
+                    red /= 3;
+                    green /= 3;
+                    blue /= 3;
+                    // Near-black iterated color is the flicker suspect — flag it magenta
+                    // instead of silently lifting it to a visible gray.
+                    if (red + green + blue < 96) {
+                        red = 255;
+                        green = 0;
+                        blue = 255;
+                    }
+                    draw_list->AddTriangle(
+                        points[0], points[1], points[2],
+                        IM_COL32(red, green, blue, 190));
+                }
+            }
+            const auto draw_highlight = [&](const PC::glide_triangle &triangle,
+                                            ImU32 color, float thickness) {
+                ImVec2 points[3];
+                const float x_scale = shown_frame.width
+                    ? preview_size.x / shown_frame.width : 1.0f;
+                const float y_scale = shown_frame.height
+                    ? preview_size.y / shown_frame.height : 1.0f;
+                for (u32 index = 0; index < 3; index++)
+                    points[index] = {
+                        origin.x + triangle.vertex[index].x * x_scale,
+                        origin.y + triangle.vertex[index].y * y_scale,
+                    };
+                ImGui::GetWindowDrawList()->AddTriangle(
+                    points[0], points[1], points[2], color, thickness);
+            };
+            if (hovered_triangle >= 0 &&
+                hovered_triangle <
+                    static_cast<i32>(shown_frame.triangles.size()))
+                draw_highlight(
+                    shown_frame.triangles[
+                        static_cast<size_t>(hovered_triangle)],
+                    IM_COL32(255, 230, 32, 255), 2.0f);
+            if (has_selected_polygon) {
+                draw_highlight(
+                    selected_polygon, IM_COL32(32, 255, 255, 255), 2.5f);
+
+                const PC::glide_render_state &state = selected_polygon.state;
+                // Dump each newly selected triangle to stderr so captures land in the launch
+                // log verbatim — no manual transcription from the inspector window.
+                static u64 pick_dumped_sequence = ~0ull;
+                static i32 pick_dumped_triangle = -1;
+                if (pick_dumped_sequence != selected_sequence ||
+                    pick_dumped_triangle != selected_triangle) {
+                    pick_dumped_sequence = selected_sequence;
+                    pick_dumped_triangle = selected_triangle;
+                    fprintf(stderr,
+                            "[glide-pick] seq=%llu tri=%d cc=%08x col=%u,%u,%u,%u,%u "
+                            "al=%u,%u,%u,%u,%u tc=[fn %u/%u fac %u/%u inv %u/%u] "
+                            "blend=%u,%u,%u,%u atest=%u/%u chroma=%u/%08x fog=%u/%08x\n",
+                            static_cast<unsigned long long>(selected_sequence),
+                            selected_triangle, state.constant_color,
+                            state.color_combine[0], state.color_combine[1],
+                            state.color_combine[2], state.color_combine[3],
+                            state.color_combine[4], state.alpha_combine[0],
+                            state.alpha_combine[1], state.alpha_combine[2],
+                            state.alpha_combine[3], state.alpha_combine[4],
+                            state.texture_combine.rgb_function,
+                            state.texture_combine.alpha_function,
+                            state.texture_combine.rgb_factor,
+                            state.texture_combine.alpha_factor,
+                            state.texture_combine.rgb_invert,
+                            state.texture_combine.alpha_invert,
+                            state.alpha_blend[0], state.alpha_blend[1],
+                            state.alpha_blend[2], state.alpha_blend[3],
+                            state.alpha_function, state.alpha_reference,
+                            state.chromakey_mode, state.chromakey_value,
+                            state.fog_mode, state.fog_color);
+                    if (state.texture)
+                        fprintf(stderr,
+                                "[glide-pick]   tex id=%u %ux%u fmt=%u addr=%08x "
+                                "hash=%016llx palrev=%llu lod=%u..%u "
+                                "smp=[cl %u/%u flt %u/%u mip %u lb %u bias %.3f]\n",
+                                state.texture->id, state.texture->width,
+                                state.texture->height, state.texture->format,
+                                state.texture->address,
+                                static_cast<unsigned long long>(
+                                    state.texture->content_hash),
+                                static_cast<unsigned long long>(
+                                    state.texture->decoded_palette_revision),
+                                state.texture->large_lod, state.texture->small_lod,
+                                state.texture_clamp_s, state.texture_clamp_t,
+                                state.texture_min_filter, state.texture_mag_filter,
+                                state.texture_mipmap_mode, state.texture_lod_blend,
+                                state.texture_lod_bias);
+                    else
+                        fprintf(stderr, "[glide-pick]   tex none\n");
+                    for (u32 index = 0; index < 3; index++) {
+                        const PC::glide_vertex &vertex = selected_polygon.vertex[index];
+                        fprintf(stderr,
+                                "[glide-pick]   v%u xy(%9.3f,%9.3f) oow=%.6f "
+                                "rgba(%7.2f,%7.2f,%7.2f,%7.2f) stq(%9.4f,%9.4f,%9.6f)\n",
+                                index, vertex.x, vertex.y, vertex.oow,
+                                vertex.r, vertex.g, vertex.b, vertex.a,
+                                vertex.tmu[0].sow, vertex.tmu[0].tow,
+                                vertex.tmu[0].oow);
+                    }
+                }
+                ImGui::Separator();
+                ImGui::Text(
+                    "Selected triangle %d from frame %llu",
+                    selected_triangle,
+                    static_cast<unsigned long long>(selected_sequence));
+                if (!selected_stack.empty()) {
+                    const bool stack_live =
+                        selected_stack_sequence == shown_frame.sequence;
+                    const auto select_stack_entry = [&] {
+                        selected_triangle = selected_stack[
+                            static_cast<size_t>(selected_stack_pos)];
+                        selected_polygon = shown_frame.triangles[
+                            static_cast<size_t>(selected_triangle)];
+                        has_selected_polygon = true;
+                        selected_sequence = shown_frame.sequence;
+                    };
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(!stack_live || selected_stack_pos <= 0);
+                    if (ImGui::ArrowButton("##glide_stack_up", ImGuiDir_Up)) {
+                        selected_stack_pos--;
+                        select_stack_entry();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(
+                        !stack_live ||
+                        selected_stack_pos >=
+                            static_cast<i32>(selected_stack.size()) - 1);
+                    if (ImGui::ArrowButton("##glide_stack_dn", ImGuiDir_Down)) {
+                        selected_stack_pos++;
+                        select_stack_entry();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(
+                        "stack %d/%zu (top=last drawn)%s",
+                        selected_stack_pos + 1, selected_stack.size(),
+                        stack_live ? "" : "  [stale: click again on this frame]");
+                }
+                ImGui::Text(
+                    "Depth mode/function/write/bias: %u / %u / %u / %d    Cull: %u",
+                    state.depth_mode, state.depth_function, state.depth_write,
+                    state.depth_bias, state.cull_mode);
+                ImGui::Text(
+                    "Color combine: %u,%u,%u,%u,%u    Alpha: %u,%u,%u,%u,%u",
+                    state.color_combine[0], state.color_combine[1],
+                    state.color_combine[2], state.color_combine[3],
+                    state.color_combine[4], state.alpha_combine[0],
+                    state.alpha_combine[1], state.alpha_combine[2],
+                    state.alpha_combine[3], state.alpha_combine[4]);
+                ImGui::Text(
+                    "Blend: %u,%u,%u,%u    Alpha test: %u/%u    Chroma: %u/%08x",
+                    state.alpha_blend[0], state.alpha_blend[1],
+                    state.alpha_blend[2], state.alpha_blend[3],
+                    state.alpha_function, state.alpha_reference,
+                    state.chromakey_mode, state.chromakey_value);
+                if (state.texture) {
+                    ImGui::Text(
+                        "Texture %u: %ux%u format %u address %08x",
+                        state.texture->id, state.texture->width,
+                        state.texture->height, state.texture->format,
+                        state.texture->address);
+                    // Decode provenance + darkness census of THE PIXELS THIS DRAW SAMPLED: the
+                    // flickering-polygon discriminator. A black triangle whose decode census is
+                    // dark = the CPU-side palette decode baked bad data; a normal census = the
+                    // GPU sampling/binding path lost it.
+                    const auto &pixels = state.texture->rgba;
+                    size_t dark = 0;
+                    for (u32 pixel : pixels)
+                        if (((pixel & 0xFF) + ((pixel >> 8) & 0xFF) +
+                             ((pixel >> 16) & 0xFF)) < 48)
+                            dark++;
+                    ImGui::Text(
+                        "  decode: hash %016llx  pal-rev %llu  dark %.1f%% of %zu px",
+                        static_cast<unsigned long long>(state.texture->content_hash),
+                        static_cast<unsigned long long>(
+                            state.texture->decoded_palette_revision),
+                        pixels.empty() ? 0.0
+                                       : 100.0 * static_cast<double>(dark) /
+                                             static_cast<double>(pixels.size()),
+                        pixels.size());
+                } else
+                    ImGui::TextUnformatted("Texture: none");
+                for (u32 index = 0; index < 3; index++) {
+                    const PC::glide_vertex &vertex =
+                        selected_polygon.vertex[index];
+                    const float q = vertex.tmu[0].oow;
+                    ImGui::Text(
+                        "v%u xy(%7.2f,%7.2f) W=%8.3f  stq(%8.4f,%8.4f,%8.6f)"
+                        " -> st(%7.2f,%7.2f)",
+                        index, vertex.x, vertex.y,
+                        vertex.oow > 0.0f ? 1.0f / vertex.oow : INFINITY,
+                        vertex.tmu[0].sow, vertex.tmu[0].tow, q,
+                        q != 0.0f ? vertex.tmu[0].sow / q : 0.0f,
+                        q != 0.0f ? vertex.tmu[0].tow / q : 0.0f);
+                    // Iterated color is the combine input the texture fields can't explain: a
+                    // lighting-modulated draw goes black when THESE go black, with every other
+                    // field identical (the flickering-polygon discriminator).
+                    ImGui::Text("     rgba(%6.1f,%6.1f,%6.1f,%6.1f)",
+                                vertex.r, vertex.g, vertex.b, vertex.a);
+                }
+            }
+        }
+        ImGui::End();
+    };
+    const auto render_texture_window = [&](const PC::glide_frame &shown_frame) {
+        if (!texture_inspector->enabled) {
+            if (pc_glide_texture_ds)
+                ImGui_ImplVulkan_RemoveTexture(
+                    static_cast<VkDescriptorSet>(pc_glide_texture_ds));
+            pc_glide_texture_ds = nullptr;
+            pc_glide_texture_view = nullptr;
+            return;
+        }
+        ImGui::SetNextWindowSize(ImVec2(520, 620), ImGuiCond_FirstUseEver);
+        if (begin_managed_window(
+                texture_inspector, "Texture Inspector##pc_glide")) {
+            const PC::glide_texture *texture = nullptr;
+            std::shared_ptr<const PC::glide_texture> texture_handle;
+            if (has_selected_polygon)
+                texture_handle = selected_polygon.state.texture;
+            texture = texture_handle.get();
+            VkImageView view = pc_renderer && texture
+                ? pc_renderer->inspect_texture(texture_handle) : VK_NULL_HANDLE;
+            if (static_cast<void *>(view) != pc_glide_texture_view) {
+                if (pc_glide_texture_ds)
+                    ImGui_ImplVulkan_RemoveTexture(
+                        static_cast<VkDescriptorSet>(pc_glide_texture_ds));
+                pc_glide_texture_ds = view
+                    ? ImGui_ImplVulkan_AddTexture(
+                          device->sampler_nearest, view,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                    : nullptr;
+                pc_glide_texture_view = static_cast<void *>(view);
+            }
+            if (!texture) {
+                ImGui::TextDisabled(
+                    "Click a polygon in Render Inspector to inspect its texture.");
+            } else {
+                ImGui::Text(
+                    "Texture %u  |  %ux%u  |  format %u  |  address %08x",
+                    texture->id, texture->width, texture->height,
+                    texture->format, texture->address);
+                ImGui::Text(
+                    "LOD %u..%u mode %u blend %u bias %.2f  |  aspect %u",
+                    texture->large_lod, texture->small_lod,
+                    texture->mipmap_mode, texture->lod_blend,
+                    texture->lod_bias, texture->aspect_ratio);
+                ImGui::Text(
+                    "Clamp %u/%u  |  min/mag filter %u/%u",
+                    texture->clamp_s, texture->clamp_t,
+                    texture->min_filter, texture->mag_filter);
+                ImGui::Text(
+                    "Image hash %016llx  |  palette revision %llu",
+                    static_cast<unsigned long long>(texture->content_hash),
+                    static_cast<unsigned long long>(
+                        texture->decoded_palette_revision));
+                if (pc_glide_texture_ds && texture->width && texture->height) {
+                    const float available = ImGui::GetContentRegionAvail().x;
+                    const float scale = std::min(
+                        1.0f, available /
+                            static_cast<float>(texture->width));
+                    ImGui::Image(
+                        static_cast<ImTextureID>(
+                            reinterpret_cast<uintptr_t>(pc_glide_texture_ds)),
+                        {std::max(1.0f, texture->width * scale),
+                         std::max(1.0f, texture->height * scale)});
+                } else {
+                    ImGui::TextDisabled(
+                        "The selected texture has no decoded GPU image.");
+                }
+            }
+        }
+        ImGui::End();
+    };
+    // Pick the frame the inspector windows should show. With a nonzero history offset the
+    // recorded frame is synchronously re-rendered into the Glide output image (same
+    // wait_gpu_idle + render sequence as the live path), so scrubbing back visibly replays
+    // the recorded frame — including any one-frame glitch baked into its triangle data.
+    // Triangle List window: DC-style scrollable command list — one row per triangle with a
+    // mute checkbox (drives the debug-renderer filter) and click-to-select synced with the
+    // Render Inspector readout.
+    const auto render_list_window = [&](const PC::glide_frame &shown_frame) {
+        if (!triangle_list->enabled) return;
+        ImGui::SetNextWindowSize(ImVec2(820, 520), ImGuiCond_FirstUseEver);
+        if (begin_managed_window(triangle_list, "Triangle List##pc_glide")) {
+            ImGui::Text(
+                "Frame %llu  |  %zu triangles  |  muted %zu  |  filter %s",
+                static_cast<unsigned long long>(shown_frame.sequence),
+                shown_frame.triangles.size(), muted_triangles.size(),
+                triangle_filter ? "ON" : "off");
+            ImGui::SameLine();
+            ImGui::TextDisabled("(checkbox mutes; click row selects)");
+            ImGui::Separator();
+            if (ImGui::BeginChild("##glide_tri_list")) {
+                static i32 scrolled_to = -1;
+                const bool selection_here = has_selected_polygon &&
+                    selected_sequence == shown_frame.sequence &&
+                    selected_triangle >= 0 &&
+                    selected_triangle <
+                        static_cast<i32>(shown_frame.triangles.size());
+                if (selection_here && scrolled_to != selected_triangle) {
+                    ImGui::SetScrollY(
+                        ImGui::GetFrameHeightWithSpacing() * selected_triangle -
+                        ImGui::GetWindowHeight() * 0.35f);
+                    scrolled_to = selected_triangle;
+                }
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(shown_frame.triangles.size()));
+                while (clipper.Step())
+                    for (int row = clipper.DisplayStart;
+                         row < clipper.DisplayEnd; row++) {
+                        const PC::glide_triangle &triangle =
+                            shown_frame.triangles[static_cast<size_t>(row)];
+                        const PC::glide_render_state &s = triangle.state;
+                        ImGui::PushID(row);
+                        bool muted =
+                            std::find(muted_triangles.begin(),
+                                      muted_triangles.end(),
+                                      static_cast<i32>(row)) !=
+                            muted_triangles.end();
+                        if (ImGui::Checkbox("##mute", &muted)) {
+                            if (muted) {
+                                muted_triangles.push_back(static_cast<i32>(row));
+                                triangle_filter = true;
+                            } else {
+                                muted_triangles.erase(
+                                    std::remove(muted_triangles.begin(),
+                                                muted_triangles.end(),
+                                                static_cast<i32>(row)),
+                                    muted_triangles.end());
+                            }
+                            filter_stamp++;
+                        }
+                        ImGui::SameLine();
+                        const float avg_r =
+                            (triangle.vertex[0].r + triangle.vertex[1].r +
+                             triangle.vertex[2].r) / 3.0f;
+                        const float avg_g =
+                            (triangle.vertex[0].g + triangle.vertex[1].g +
+                             triangle.vertex[2].g) / 3.0f;
+                        const float avg_b =
+                            (triangle.vertex[0].b + triangle.vertex[1].b +
+                             triangle.vertex[2].b) / 3.0f;
+                        char label[192];
+                        snprintf(label, sizeof label,
+                                 "T%-5d tex %-3u f%u #%04x  col %u,%u,%u,%u,%u  "
+                                 "tc %u/%u  bl %u,%u,%u,%u  z %u/%u/%u  "
+                                 "xy(%6.1f,%6.1f)  rgb(%4.0f,%4.0f,%4.0f)",
+                                 row,
+                                 s.texture ? s.texture->id : 0,
+                                 s.texture ? s.texture->format : 0,
+                                 s.texture ? static_cast<unsigned>(
+                                     s.texture->content_hash & 0xffff) : 0,
+                                 s.color_combine[0], s.color_combine[1],
+                                 s.color_combine[2], s.color_combine[3],
+                                 s.color_combine[4],
+                                 s.texture_combine.rgb_function,
+                                 s.texture_combine.rgb_factor,
+                                 s.alpha_blend[0], s.alpha_blend[1],
+                                 s.alpha_blend[2], s.alpha_blend[3],
+                                 s.depth_mode, s.depth_function, s.depth_write,
+                                 triangle.vertex[0].x, triangle.vertex[0].y,
+                                 avg_r, avg_g, avg_b);
+                        const bool is_selected =
+                            selection_here && selected_triangle == row;
+                        if (ImGui::Selectable(label, is_selected)) {
+                            selected_triangle = row;
+                            selected_polygon = triangle;
+                            has_selected_polygon = true;
+                            selected_sequence = shown_frame.sequence;
+                            scrolled_to = row;
+                        }
+                        ImGui::PopID();
+                    }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::End();
+    };
+    // Filtered view of a frame: muted triangles and everything past the draw limit are
+    // collapsed to zero area (order and per-triangle state preserved; zero-area rasterizes
+    // no pixels). Returns the input untouched when the filter is off or empty.
+    const auto apply_debug_filter = [&](const PC::glide_frame &input)
+        -> const PC::glide_frame & {
+        if (!triangle_filter || (draw_limit < 0 && muted_triangles.empty()))
+            return input;
+        filtered_scratch = input;
+        for (size_t index = 0; index < filtered_scratch.triangles.size(); index++) {
+            const bool muted =
+                std::find(muted_triangles.begin(), muted_triangles.end(),
+                          static_cast<i32>(index)) != muted_triangles.end();
+            if (!muted &&
+                (draw_limit < 0 || static_cast<i32>(index) <= draw_limit))
+                continue;
+            PC::glide_triangle &triangle = filtered_scratch.triangles[index];
+            triangle.vertex[1] = triangle.vertex[0];
+            triangle.vertex[2] = triangle.vertex[0];
+        }
+        return filtered_scratch;
+    };
+    // Render the inspector's view into the dedicated debug renderer when the filter is
+    // engaged and/or the history is scrubbed back. The live pc_renderer target — what the
+    // play window presents — is never touched by debug views.
+    const auto ensure_debug_render = [&](const PC::glide_frame &frame) {
+        const bool filter_on = triangle_filter &&
+            (draw_limit >= 0 || !muted_triangles.empty());
+        const bool scrubbed =
+            debug_history_offset > 0 && !debug_history.empty();
+        debug_view_active = (filter_on || scrubbed) && frame.sequence != 0;
+        if (!debug_view_active) return;
+        if (!pc_debug_renderer) {
+            pc_debug_renderer = new pc_glide_renderer();
+            if (!pc_debug_renderer->setup(device,
+                                          frame.width ? frame.width : 640,
+                                          frame.height ? frame.height : 480)) {
+                delete pc_debug_renderer;
+                pc_debug_renderer = nullptr;
+                debug_view_active = false;
+                return;
+            }
+        }
+        if (!pc_debug_renderer->ready()) {
+            debug_view_active = false;
+            return;
+        }
+        if (debug_history_rendered != frame.sequence ||
+            rendered_filter_stamp != filter_stamp) {
+            wait_gpu_idle();
+            pc_debug_renderer->render(apply_debug_filter(frame));
+            debug_history_rendered = frame.sequence;
+            rendered_filter_stamp = filter_stamp;
+        }
+        VkImageView view = pc_debug_renderer->output_view();
+        if (static_cast<void *>(view) != pc_glide_debug_view) {
+            if (pc_glide_debug_ds)
+                ImGui_ImplVulkan_RemoveTexture(
+                    static_cast<VkDescriptorSet>(pc_glide_debug_ds));
+            pc_glide_debug_ds = ImGui_ImplVulkan_AddTexture(
+                device->sampler_nearest, view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            pc_glide_debug_view = static_cast<void *>(view);
+        }
+        VkImageView depth_view = pc_debug_renderer->depth_output_view();
+        if (static_cast<void *>(depth_view) != pc_glide_debug_depth_view) {
+            if (pc_glide_debug_depth_ds)
+                ImGui_ImplVulkan_RemoveTexture(
+                    static_cast<VkDescriptorSet>(pc_glide_debug_depth_ds));
+            pc_glide_debug_depth_ds = ImGui_ImplVulkan_AddTexture(
+                device->sampler_nearest, depth_view,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            pc_glide_debug_depth_view = static_cast<void *>(depth_view);
+        }
+    };
+    const auto scrubbed_debug_frame = [&]() -> const PC::glide_frame & {
+        const PC::glide_frame *chosen = &debug_frame;
+        if (debug_history_offset > 0 && !debug_history.empty()) {
+            const size_t back = std::min<size_t>(
+                static_cast<size_t>(debug_history_offset),
+                debug_history.size() - 1);
+            chosen = &debug_history[debug_history.size() - 1 - back];
+        }
+        ensure_debug_render(*chosen);
+        return *chosen;
+    };
+    if (!pc->glide.window_open) {
+        pc_glide_presenting = false;
+        pc_glide_guest_fps_show = false;
+        if (render_debug) {
+            render_debug_window(debug_frame);
+            render_texture_window(debug_frame);
+            render_list_window(debug_frame);
+        }
+        return;
+    }
+    if (gui_mt && emu_thread.running()) {
+        published_frame =
+            pc->glide.acquire_published(pc_glide_sequence,
+                                        published_guard.slot);
+        if (!published_frame) {
+            if (render_debug) {
+                const PC::glide_frame &shown = scrubbed_debug_frame();
+                render_debug_window(shown);
+                render_texture_window(shown);
+                render_list_window(shown);
+            }
+            return;
+        }
+        published_guard.frontend = &pc->glide;
+    } else if (!pc->glide.copy_published(frame, pc_glide_sequence)) {
+        if (render_debug) {
+            const PC::glide_frame &shown = scrubbed_debug_frame();
+            render_debug_window(shown);
+            render_texture_window(shown);
+            render_list_window(shown);
+        }
+        return;
+    }
+    const PC::glide_frame &submitted =
+        published_frame ? *published_frame : frame;
+    // Release the emulated-frame token before Vulkan so frame N+1 can overlap this render. The separate
+    // published-slot guard keeps `submitted` immutable even if N+1 performs multiple Glide buffer swaps.
+    // No triangle/vector copy crosses the handoff.
+    if (gui_mt && emu_thread.running() && jsm::pc_system(which)) {
+        const u64 produced = mt_prod.load(std::memory_order_acquire);
+        if (produced > mt_cons.load(std::memory_order_relaxed))
+            mt_cons.store(produced, std::memory_order_release);
+        mt_cons.notify_one();
+    }
+    if (!pc_renderer) {
+        pc_renderer = new pc_glide_renderer();
+        if (!pc_renderer->setup(
+                device, submitted.width, submitted.height))
+            return;
+    }
+    if (!pc_renderer->ready()) return;
+
+    // The previous ImGui frame may still sample this image. The implementation is
+    // deliberately synchronous.
+    wait_gpu_idle();
+    pc_renderer->collect_gpu_timing = benchmark_mode;
+    pc_renderer->render(submitted);
+    update_pc_glide_output_views();
+    {
+        pc_glide_sequence = submitted.sequence;
+        // Guest fps as an exponentially smoothed instantaneous rate, updated at every
+        // consumed guest swap — responsive like a conventional fps counter, without the
+        // half-second stair-steps of a fixed window. Sequence deltas count every guest
+        // buffer swap, including frames the renderer skipped between GUI iterations.
+        static u64 fps_window_ns = 0;
+        static u64 fps_window_seq = 0;
+        const u64 fps_now = SDL_GetTicksNS();
+        if (!fps_window_ns || submitted.sequence < fps_window_seq) {
+            fps_window_ns = fps_now;
+            fps_window_seq = submitted.sequence;
+        } else if (fps_now > fps_window_ns && submitted.sequence > fps_window_seq) {
+            const double instant =
+                static_cast<double>(submitted.sequence - fps_window_seq) * 1e9 /
+                static_cast<double>(fps_now - fps_window_ns);
+            pc_glide_guest_fps = pc_glide_guest_fps <= 0.0
+                ? instant : pc_glide_guest_fps * 0.85 + instant * 0.15;
+            fps_window_ns = fps_now;
+            fps_window_seq = submitted.sequence;
+        }
+        pc_glide_guest_fps_show = true;
+    }
+    pc_glide_presenting = true;
+    if (!published_frame)
+        debug_frame = submitted;
+    else if (render_debug && (inspector->enabled || texture_inspector->enabled))
+        // gui_mt: keep the last-RENDERED frame for iterations without a new published frame
+        // (paused, or no guest swap) — the inspector must always show what the renderer last
+        // drew, and the early-return paths above hand it debug_frame. Copied only while an
+        // inspector window is open.
+        debug_frame = *published_frame;
+    if (
+        (inspector->enabled || texture_inspector->enabled)) {
+        // Record every rendered guest frame while an inspector is open so a one-frame glitch
+        // can be scrubbed back to after pausing. A fresh live frame always snaps the view
+        // back to live; scrub while paused.
+        if (debug_history.empty() ||
+            debug_history.back().sequence != submitted.sequence) {
+            debug_history.push_back(submitted);
+            constexpr size_t history_cap = 180;
+            while (debug_history.size() > history_cap)
+                debug_history.pop_front();
+        }
+        debug_history_offset = 0;
+        debug_history_rendered = submitted.sequence;
+    }
+    if (!render_debug) return;
+
+    // Live frame with the filter engaged: the debug view shows the filtered render while
+    // the play window keeps the real one.
+    ensure_debug_render(submitted);
+    render_debug_window(submitted);
+    render_texture_window(submitted);
+    render_list_window(submitted);
+}
+#else
+void imgui_emusyne_app::render_pc_glide_view(bool) {}
+#endif
+
+void imgui_emusyne_app::render_pc_vga_view()
+{
+    if (!(fsys && fsys->sys && jsm::pc_system(which))) return;
+    managed_window *view = register_managed_window(0x5902, mwk_debug_image, "VGA View", 0);
+    if (!view->enabled) return;
+    ImGui::SetNextWindowSize({680, 540}, ImGuiCond_FirstUseEver);
+    if (begin_managed_window(view, "VGA View##pc")) {
+        const ImVec2 native = fsys->output_size();
+        const ImVec2 available = ImGui::GetContentRegionAvail();
+        float scale = native.x > 0.0f && native.y > 0.0f
+            ? std::min(available.x / native.x, available.y / native.y) : 1.0f;
+        if (scale <= 0.0f) scale = 1.0f;
+        ImGui::Image(fsys->output.backbuffer_texture.for_image(fsys->output.nearest_neighbor),
+            {native.x * scale, native.y * scale}, fsys->output_uv0(), fsys->output_uv1());
+    }
+    ImGui::End();
+}
+
+// A present-skip benchmark of the Dreamcast: each frame the emulation thread runs is taken (the machine
+// waits for that, so every frame of the recording is counted), and timed as it is taken. The host renderer
+// draws on a thread of its own meanwhile.
+void imgui_emusyne_app::run_dc_mt_benchmark_batch()
+{
+    constexpr int batch = 240;
+    int consumed = 0;
+    while (consumed < batch && !el1_stopped.load(std::memory_order_acquire)) {
+        const u64 produced = mt_prod.load(std::memory_order_acquire);
+        const u64 before = mt_cons.load(std::memory_order_acquire);
+        if (produced <= before) {
+            if (mt_replay_done.load(std::memory_order_acquire)) break;
+            std::this_thread::yield();
+            continue;
+        }
+        mt_cons.store(produced, std::memory_order_release);
+        const u64 now = SDL_GetTicksNS();
+        if (!bench_prev_ns) bench_prev_ns = bench_t0_ns;
+        const double interval = static_cast<double>(now - bench_prev_ns) / 1e6 / double(produced - before);
+        for (u64 frame = before; frame < produced; ++frame) bench_frame_ms.push_back(interval);
+        bench_prev_ns = now;
+        benchmark_clock_sample();
+        consumed += int(produced - before);
+    }
+    const auto frames = mt_cons.load(std::memory_order_acquire);
+    if (consumed && frames % 480 == 0)
+        std::fprintf(stderr, "[bench-progress] DC frames=%llu consumed=%llu\n",
+            mt_prod.load(std::memory_order_acquire), frames);
+}
+
+// One frame of the running machine, inside EL1 (the emulation thread): the Xbox, the Dreamcast,
+// and otherwise the PC, as far as this build has them (cmake/EmusyneCores.cmake).
+static int el1_run_frame(jsm::systems which, jsm_system *sys)
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX)
+        return el1::enter([](void *opaque) -> int {
+            static_cast<XBOX::core *>(opaque)->finish_frame();
+            return 0;
+        }, static_cast<XBOX::core *>(sys));
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (which == jsm::systems::DREAMCAST)
+        return el1::enter([](void *opaque) -> int {
+            static_cast<DREAMCAST::core *>(opaque)->finish_frame();
+            return 0;
+        }, static_cast<DREAMCAST::core *>(sys));
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+    return el1::enter([](void *opaque) -> int {
+        static_cast<PC::core *>(opaque)->finish_frame();
+        return 0;
+    }, static_cast<PC::core *>(sys));
+#else
+    (void)which;
+    (void)sys;
+    return 1; // no machine of this build runs it
+#endif
+}
+
+// A machine reset on the emulation thread, between frames: inside EL1 where the machine runs there (its
+// guest work runs only inside, as the headless REPL's reset does), else here.
+void imgui_emusyne_app::reset_on_emu_thread()
+{
+    if (!el1_requested) {
+        fsys->sys->reset();
+        return;
+    }
+    if (el1::enter([](void *opaque) -> int {
+            static_cast<jsm_system *>(opaque)->reset();
+            return 0;
+        }, fsys->sys) < 0)
+        std::fprintf(stderr, "[el1-gui] the machine's reset could not run in its VM\n");
+}
+
+// ---- GUI multithread (Option B): emu thread runs advance_time; GUI thread presents -----------------
+// The emu thread advances one frame and hands it over (mt_prod). The Dreamcast's and the Xbox's host
+// renderers draw on threads and Vulkan devices of their own as the machine hands them its work; the GUI
+// thread shows their displays. Save-state / core-switch / teardown park the emu thread first
+// (EmuThread::park). See emu_thread.h.
+void imgui_emusyne_app::emu_thread_produce()
+{
+    if (el1_stopped.load(std::memory_order_acquire)) { SDL_DelayNS(2'000'000ull); return; }
+    if (!fsys || !fsys->sys || fsys->run_state != FSS_play) {
+        SDL_DelayNS(2'000'000ull);
+        return;
+    }
+    const bool dc_mt = which == jsm::systems::DREAMCAST;
+    const bool pc_mt = jsm::pc_system(which);
+    const bool xbox_mt = which == jsm::systems::XBOX;
+    if (!dc_mt && !pc_mt && !xbox_mt) {
+        SDL_DelayNS(2'000'000ull);
+        return;
+    }
+    if (pc_mt) follow_pc_timing();
+    if (mt_reset_requested.exchange(false, std::memory_order_acq_rel)) reset_on_emu_thread();
+
+    // Dynamic timing (live play): the machine's frames fall due on the host's clock, so it cannot
+    // stop at each frame until the GUI takes it. While the GUI still holds the last frame, the
+    // next one runs without touching the scanout buffers and is not handed over (dropped); a
+    // machine behind the clock catches up instead of advancing one frame per GUI present.
+    bool skip_output = false;
+    const bool dc_batch = dc_mt && benchmark_mode && bench_spec.present_skip;
+    if (dc_batch && mt_prod.load(std::memory_order_acquire) !=
+                        mt_cons.load(std::memory_order_acquire)) {
+        // Every ZIP replay frame must be consumed once. Return to EmuThread so
+        // pause/stop remain responsive while the GUI or render queue is busy.
+        SDL_DelayNS(100'000ull);
+        return;
+    }
+    // The Dreamcast's frames go to its host renderer as they run: live, nothing waits for this thread's
+    // consumer (the deadline paces it); a present-skip benchmark waits above.
+    if (!dc_mt) {
+        const u64 produced = mt_prod.load(std::memory_order_acquire);
+        const u64 consumed = mt_cons.load(std::memory_order_acquire);
+        if (produced == consumed) {
+            // The PC handoff slot is free.
+        } else if ((pc_mt || xbox_mt) && real_time() &&
+                   (!benchmark_mode || (xbox_mt && !bench_spec.render_off))) {
+            // An uncapped Xbox benchmark measures real time as it is played: likewise.
+            skip_output = true;
+        } else {
+            // A single outstanding token keeps the worker at a frame boundary until the GUI has consumed
+            // VGA state and acquired the zero-copy Glide slot. Return through EmuThread's loop instead of
+            // blocking here so a GUI-side park request (save/load/reset/teardown) can take ownership.
+            SDL_DelayNS(100'000ull);
+            return;
+        }
+    }
+    if (replaying) { // replay (benchmark or --replay): the recording drives input + per-frame RTC. Live play skips
+                     // this branch: the GUI thread's update_input() fills fsys->io every frame and advance_time
+                     // reads it here -- same shared-state handoff, just sourced from the user instead of the file.
+        if (!prepare_replay_frame()) {
+            mt_replay_done.store(true, std::memory_order_release);
+            if (benchmark_mode) { SDL_DelayNS(2'000'000ull); return; } // benchmark: idle until finalize
+            replaying = false; // live --replay: recording done -> hand over to live input, keep playing
+        }
+    }
+    if (!replaying) {
+        fsys->update_rtc(mt_ff.load(std::memory_order_relaxed) != 0); // live: RTC feed on THIS thread (the core consumes it here)
+    }
+    if (benchmark_mode && bench_spec.switch_at && bench_mcyc.size() == bench_spec.switch_at)
+        benchmark_switch_options();
+    u64 adv_t0 = SDL_GetTicksNS();
+#if EMUSYNE_HAS_CORE(xbox)
+    if (xbox_mt) {
+        auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+        xbox.skip_frame_output = skip_output;
+        xbox.frontend_host_counter = host_counter_now(); // pairs the host's counter with the guest's
+    }
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+    if (pc_mt) {
+        auto &pc = *static_cast<PC::core *>(fsys->sys);
+        pc.skip_frame_output = skip_output;
+        pc.frontend_host_ns = steady_now_ns(); // pairs host time with board time at the run's start
+    }
+#endif
+    mt_in_advance.store(true, std::memory_order_release);
+    if (el1_requested) {
+        // Only core execution resides in EL1. Replay bookkeeping, pacing,
+        // display updates and storage synchronization remain on the host. A dropped frame
+        // leaves the display configuration to the next handed-over one: the GUI is reading it.
+        if (!skip_output) fsys->check_new_frame();
+        const int rc = el1_run_frame(which, fsys->sys);
+        if (rc || el1_preflight) {
+            mt_in_advance.store(false, std::memory_order_release);
+            el1_failed.store(rc != 0, std::memory_order_relaxed);
+            el1_stopped.store(true, std::memory_order_release);
+            return;
+        }
+        if (!skip_output) fsys->check_new_frame();
+    } else fsys->advance_time(0, 0, 1);
+#if XBOX_BOOT_DIAG && EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX) {
+        static u64 _dbg = 0;
+        if (!(++_dbg % 60))
+            std::printf("[xbox-mt] prod=%llu cons=%llu frames=%llu stopped=%u\n",
+                (unsigned long long)mt_prod.load(std::memory_order_relaxed),
+                (unsigned long long)mt_cons.load(std::memory_order_relaxed),
+                (unsigned long long)static_cast<XBOX::core *>(fsys->sys)->frames,
+                unsigned(static_cast<XBOX::core *>(fsys->sys)->stopped.valid));
+    }
+#endif
+    mt_in_advance.store(false, std::memory_order_release);
+    // Recording is frame-driven: input (+ RTC + sync-hash) is latched once per finish_frame, and under MT
+    // the emu WORKER -- not the GUI loop -- is the thread that runs frames. Append the recording here, one
+    // line per emulated frame (RLE-collapsed in record_frame_input), instead of the mainloop's per-iteration
+    // call, which sees rec_frames_this_iter==0 under MT and no-ops (so recording would otherwise be empty).
+    // Live play only; replay/benchmark drive input from the .einp themselves. Safe: the mainloop's no-op call
+    // never touches the rec_* run state, and record_finish runs only after gui_mt_stop joins this thread.
+    const u64 adv_done_ns = SDL_GetTicksNS();
+    mt_emu_ns.store(adv_done_ns - adv_t0, std::memory_order_relaxed); // "cpu(emu)" readout: the GUI can't time a frame it didn't run
+    mt_run_total_ns.fetch_add(adv_done_ns - adv_t0, std::memory_order_relaxed);
+    if (rec_file && !replaying) record_frame_input(1);
+    if (benchmark_mode) { // per-emu-frame arrays (worker-owned until the join in gui_mt_stop; GUI reads at finalize)
+        bench_emu_ms.push_back(static_cast<double>(adv_done_ns - adv_t0) / 1e6);
+        u64 cycles = 0, board = 0;
+        benchmark_machine_cycles(fsys->sys, which, cycles, board);
+        const PC::core *pc = nullptr;
+#if EMUSYNE_HAS_CORE(pc)
+        if (pc_mt) pc = static_cast<const PC::core *>(fsys->sys);
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+        if (xbox_mt) {
+            // The frame's record, if the machine made one (a stop cut short, or a timing switch began
+            // the record over, makes none).
+            const auto &xbox = *static_cast<const XBOX::core *>(fsys->sys);
+            const auto &stats = xbox.frame_stats;
+            const u64 recorded = stats.recorded.load(std::memory_order_acquire);
+            bench_xbox_frame frame;
+            if (recorded > bench_xbox_recorded) {
+                const auto &r = stats.ring[(recorded - 1) % stats.ring_size];
+                constexpr double tick_ms = 1e3 / double(XBOX::core::cpu_tick_hz);
+                frame = {r.cycles, r.idle, r.board_ns, r.run_ns, r.flips, r.behind_code * tick_ms,
+                         r.behind_gaps * tick_ms, r.behind_at_idle * tick_ms, r.mode, r.counted};
+            }
+            bench_xbox_recorded = recorded;
+            bench_xbox_frames.push_back(frame);
+        }
+#endif
+        bench_mcyc.push_back(cycles - bench_mc0);
+        bench_board.push_back(board - bench_board0);
+        mt_emu_frames.store(bench_mcyc.size(), std::memory_order_release);
+        benchmark_note_guest_render();
+        benchmark_note_frame_wall();
+        static const u64 progress_every = [] {
+            const char *value = getenv("PC_BENCH_PROGRESS_EVERY");
+            return value ? strtoull(value, nullptr, 10) : 0ull;
+        }();
+        if (progress_every && bench_mcyc.size() % progress_every == 0)
+            fprintf(stderr, "[benchmark] frame=%llu cycles=%llu glide-swaps=%llu\n",
+                static_cast<unsigned long long>(bench_mcyc.size()),
+                static_cast<unsigned long long>(bench_mcyc.back()),
+                static_cast<unsigned long long>(bench_glide_seq.empty() ? 0 : bench_glide_seq.back()));
+#if EMUSYNE_HAS_CORE(pc)
+        if (progress_every && pc && bench_mcyc.size() % progress_every == 0)
+            const_cast<PC::core *>(pc)->print_progress_counters(bench_mcyc.size());
+#endif
+    }
+    if (replaying) advance_replay_frame();
+    if (!skip_output) mt_prod.fetch_add(1, std::memory_order_release);
+#if DC_RENDER_DIAG
+    { // cadence between successive publishes -- catches ANY source of delay (spin-wait,
+        // render, pacing, OS thread scheduling), not just the specific spots already timed above.
+        static u64 _pub_prev_ns = 0;
+        u64 _pub_now = SDL_GetTicksNS();
+        if (_pub_prev_ns) {
+            double gap_ms = static_cast<double>(_pub_now - _pub_prev_ns) / 1e6;
+            if (gap_ms > 50.0)
+                fprintf(stderr, "[mt-stall] publish-gap prod=%llu gap=%.2fms\n",
+                        (unsigned long long)mt_prod.load(std::memory_order_relaxed), gap_ms);
+        }
+        _pub_prev_ns = _pub_now;
+    }
+#endif
+    if (!benchmark_mode) { // realtime LIVE PLAY: pace the emu thread to guest rate via a DEADLINE (sleep the
+        // remaining budget, not a whole frame -- a fixed post-work sleep would add work+period and run at
+        // ~half speed). Audio is generated here in advance_time, so this clock is what keeps the AICA ring
+        // fed at ~realtime; a run of slow frames resets the deadline (no debt) so we don't fast-forward to
+        // "catch up" and burst audio. Fast-forward (GUI-published mt_ff): skip the sleep entirely -> uncapped.
+        if (mt_ff.load(std::memory_order_relaxed) != 0) { mt_pace_ns = 0; return; }
+        // Dynamic timing: the frame itself took its real time (the machine's frame event is due
+        // when the host clock reaches it). A second pacer here would only hold the machine off
+        // its own schedule.
+        if (real_time()) { mt_pace_ns = 0; return; }
+        // Same pacing-rate rule as the sync path: guest rate, monitor-snapped when snap_refresh is on
+        // (kills the 59.94-vs-60 beat under VSync). SDL_GetCurrentDisplayMode is safe off-main-thread.
+        double fps = snapped_pace_fps(fsys->output.display ? fsys->output.display->fps : 0.0,
+                                      settings, device ? device->window : nullptr);
+        u64 period = static_cast<u64>(1e9 / fps), now = SDL_GetTicksNS();
+        if (mt_pace_ns == 0) mt_pace_ns = now;
+        mt_pace_ns += period;
+        if (now < mt_pace_ns) SDL_DelayNS(mt_pace_ns - now);
+        else mt_pace_ns = now; // behind: reset the deadline, don't accumulate debt
+    } else if (bench_spec.fps_cap > 0) {
+        // fps_cap under gui_mt BENCHMARK: deadline-pace the emu worker to 1/N s per frame (sleep out the
+        // slack), so the run is realtime and the GUI-thread interval stats measure real-play smoothness --
+        // without a cap the worker runs flat-out (throughput mode) and cadence is meaningless. Deadline
+        // accumulator, not a fixed post-frame sleep, so production time doesn't stretch the period; resync
+        // if we fall >4 budgets behind.
+        u64 budget = 1000000000ull / static_cast<u64>(bench_spec.fps_cap);
+        u64 now = SDL_GetTicksNS();
+        if (!mt_pace_next_ns) mt_pace_next_ns = now + budget;
+        else {
+            if (now < mt_pace_next_ns) SDL_DelayNS(mt_pace_next_ns - now);
+            mt_pace_next_ns += budget;
+            if (SDL_GetTicksNS() > mt_pace_next_ns + 4 * budget) mt_pace_next_ns = SDL_GetTicksNS() + budget;
+        }
+    }
+}
+
+bool imgui_emusyne_app::pc_real_time() const
+{
+#if EMUSYNE_HAS_CORE(pc)
+    return jsm::pc_system(which) && fsys && fsys->sys &&
+           static_cast<const PC::core *>(fsys->sys)->clock.dynamic;
+#else
+    return false;
+#endif
+}
+
+bool imgui_emusyne_app::real_time() const
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    if (which == jsm::systems::XBOX && fsys && fsys->sys &&
+        static_cast<const XBOX::core *>(fsys->sys)->dynamic.enabled)
+        return true;
+#endif
+    return pc_real_time();
+}
+
+#if EMUSYNE_HAS_CORE(pc)
+void imgui_emusyne_app::run_pc_mt_benchmark_batch()
+{
+    if (!benchmark_mode || !bench_spec.present_skip || !gui_mt ||
+        !emu_thread.running() || !fsys || !fsys->sys ||
+        !jsm::pc_system(which))
+        return;
+
+    constexpr int batch = 240;
+    int consumed = 0;
+    while (consumed < batch && !el1_stopped.load(std::memory_order_acquire) &&
+           !mt_replay_done.load(std::memory_order_acquire)) {
+        // The worker may be stopped inside a guest LFB lock/read/write until Vulkan performs the
+        // synchronous transfer. Polling here keeps that rendezvous live while we wait for a frame token.
+        service_pc_lfb_access();
+        const u64 produced = mt_prod.load(std::memory_order_acquire);
+        // Reset compile accounting and any enabled transition census the first time the emu worker
+        // reaches the gameplay window (emu-frame >= gameplay segment start), so the teardown dump is
+        // gameplay-only. Firmware + Windows boot is dense with REP-string/segment/far/INT traffic that
+        // otherwise swamps the per-gameplay-second rate. (gui-mt path: the worker runs the CPU, so this
+        // one-instant cross-thread zero is benign against a ~19s / multi-million-count gameplay window.)
+        {
+            static bool ctrans_gp_reset = false;
+            if (!ctrans_gp_reset) {
+                unsigned long long gp = 0;
+                for (const auto &sg : bench_spec.segments)
+                    if (sg.name.find("game") != std::string::npos) { gp = sg.start; break; }
+                if (gp && produced >= gp) {
+                    auto *pc = static_cast<PC::core *>(fsys->sys);
+                    pc->cpu.reset_ctrans();
+                    pc->reset_host_mmu_profile();
+                    ctrans_gp_reset = true;
+                }
+            }
+        }
+        if (produced <= mt_cons.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+            continue;
+        }
+
+        // Preserve present-skip's visible progress contract: one sampled frame per 240-frame batch.
+        // The outstanding PC token is still held here, so VGA can be copied without racing the worker.
+        // Keep this outside render_t0/render_t1: it is GUI progress overhead, not emulation or Glide
+        // render work. render_pc_glide_view() below acquires the zero-copy Glide slot and releases the
+        // token, allowing the worker to start the next frame while this GUI iteration is presented.
+        const u64 frame = produced - 1;
+        if (bench_frame_hash_enabled && frame >= bench_frame_hash_start &&
+            frame <= bench_frame_hash_end)
+            fsys->present();
+        else if (consumed + 1 == batch)
+            fsys->present();
+
+        const u64 render_t0 = SDL_GetTicksNS();
+        const u64 gpu0 = pc_renderer ? pc_renderer->gpu_wait_ns : 0;
+        const u64 submits0 = pc_renderer ? pc_renderer->submissions : 0;
+        render_pc_glide_view(false);
+        benchmark_note_pc_frame_hash(frame);
+        // Before Glide opens (or on a guest frame without a new swap), no host frame was copied and the
+        // renderer did not release the token. There is no Vulkan work to overlap in that case.
+        if (mt_cons.load(std::memory_order_acquire) < produced)
+            mt_cons.store(produced, std::memory_order_release);
+        mt_cons.notify_one();
+        const u64 render_t1 = SDL_GetTicksNS();
+
+        // The generic perf_gpu_t0 span surrounds the whole GUI iteration.  In a PC GUI-MT
+        // benchmark that iteration waits for and consumes an emulation batch before rendering,
+        // so presenting it as gpu(render) can report seconds of worker wait as GPU time.  Use the
+        // same tightly scoped render interval as the benchmark report instead.
+        perf_gpu_ms = perf_gpu_ms * 0.9 +
+            static_cast<double>(render_t1 - render_t0) * 1e-6 * 0.1;
+
+        if (!bench_prev_ns) bench_prev_ns = bench_t0_ns;
+        bench_frame_ms.push_back(
+            static_cast<double>(render_t1 - bench_prev_ns) / 1e6);
+        bench_prev_ns = render_t1;
+        bench_render_ms.push_back(
+            static_cast<double>(render_t1 - render_t0) / 1e6);
+        bench_gpu_ms.push_back(pc_renderer
+            ? static_cast<double>(pc_renderer->gpu_wait_ns - gpu0) / 1e6
+            : 0.0);
+        bench_submits.push_back(pc_renderer
+            ? static_cast<double>(pc_renderer->submissions - submits0)
+            : 0.0);
+        benchmark_clock_sample();
+        consumed++;
+    }
+}
+#else
+void imgui_emusyne_app::run_pc_mt_benchmark_batch() {}
+#endif
+
+#if EMUSYNE_HAS_CORE(xbox)
+// A render-off Xbox benchmark (the fixed clock's throughput): the machine draws nothing, so the GUI
+// only hands each frame's token back at once, for a batch of them, and shows its window after. A
+// frame's time is the interval between the worker's frames as handed over.
+void imgui_emusyne_app::run_xbox_mt_benchmark_batch()
+{
+    // The counters alone: at the recording's end the worker may have stopped already.
+    if (!benchmark_mode || !bench_spec.render_off || !gui_mt || !fsys || !fsys->sys || which != jsm::systems::XBOX)
+        return;
+    constexpr int batch = 240;
+    int consumed = 0;
+    while (consumed < batch) {
+        // The recording's end (or the machine's stop) comes after its last frame was produced: that
+        // one is still timed.
+        const bool ended = mt_replay_done.load(std::memory_order_acquire) ||
+                           el1_stopped.load(std::memory_order_acquire);
+        const u64 produced = mt_prod.load(std::memory_order_acquire);
+        const u64 before = mt_cons.load(std::memory_order_acquire);
+        if (produced <= before) {
+            if (ended) break;
+            std::this_thread::yield();
+            continue;
+        }
+        mt_cons.store(produced, std::memory_order_release);
+        mt_cons.notify_one();
+        const u64 now = SDL_GetTicksNS();
+        if (!bench_prev_ns) bench_prev_ns = bench_t0_ns;
+        const double interval = static_cast<double>(now - bench_prev_ns) / 1e6 / double(produced - before);
+        for (u64 frame = before; frame < produced; ++frame) bench_frame_ms.push_back(interval);
+        bench_prev_ns = now;
+        benchmark_clock_sample();
+        consumed += int(produced - before);
+    }
+}
+#else
+void imgui_emusyne_app::run_xbox_mt_benchmark_batch() {}
+#endif
+
+void imgui_emusyne_app::el1_start_failed(std::string reason)
+{
+    std::fprintf(stderr, "[el1-gui] the machine cannot start: %s\n", reason.c_str());
+    el1_failure_reason = std::move(reason);
+    el1_failed.store(true);
+    el1_stopped.store(true);
+}
+
+// A stopped resident run (el1_stopped). A preflight or a benchmark ends Emusyne, saying
+// why when it failed; a player's machine pauses with the reason in the Machine stopped
+// window, and Emusyne stays up.
+bool imgui_emusyne_app::el1_stop_ends_app()
+{
+    if (!el1_stopped.load(std::memory_order_acquire)) return false;
+    const bool failed = el1_failed.load(std::memory_order_relaxed);
+    const std::string reason = !el1_failure_reason.empty() ? el1_failure_reason
+        : std::string("its run in the resident VM failed; the details are in the log ([el1] and [whp] lines)");
+    if (el1_preflight || benchmark_mode) {
+        if (failed) std::fprintf(stderr, "[emusyne] exiting: the machine stopped: %s\n", reason.c_str());
+        done = true;
+        return true;
+    }
+    if (failed && !machine_stopped_reported) {
+        machine_stopped_reported = true;
+        if (fsys) fsys->run_state = FSS_pause;
+        machine_stopped_message = "The machine stopped: " + reason + ".";
+        std::fprintf(stderr, "[el1-gui] the machine stopped: %s\n", reason.c_str());
+        show_machine_stopped = true;
+    }
+    return false;
+}
+
+void imgui_emusyne_app::gui_mt_start()
+{
+    if (emu_thread.running() || emu_start_pending) return;
+    // A new start: the last machine's stop (and its reason) is behind it.
+    el1_stopped.store(false);
+    el1_failed.store(false);
+    machine_stopped_reported = false;
+    el1_failure_reason.clear();
+    // EL1 is the platform default only for the cores that have a resident backend.
+    // Everything else runs process execution.
+    if (el1_requested && (!jsm::el1_system(which) ||
+                          (which == jsm::systems::DREAMCAST && !el1::dc_resident_ready))) {
+        el1_requested = false;
+    }
+    if (el1_requested) {
+        // One core and one worker lifetime for this replay integration.
+        const bool pc_el1 = jsm::pc_system(which);
+        const bool xbox_el1 = which == jsm::systems::XBOX;
+        const bool dc_el1 = which == jsm::systems::DREAMCAST;
+        if (el1_installed) {
+            // The last machine's VM did not shut down cleanly (or this host cannot make a second).
+            el1_start_failed("the resident VM of the machine before could not be let go of; quit and start Emusyne "
+                             "again to run another machine");
+            return;
+        }
+        if (!fsys || !fsys->sys || (!pc_el1 && !xbox_el1 && !dc_el1)) {
+            el1_start_failed("this machine has no resident backend in this build");
+            return;
+        }
+        // Each machine's resident backend, as far as this build has the machine.
+        bool installed = false;
+#if EMUSYNE_HAS_CORE(xbox)
+        if (xbox_el1) {
+            auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+            if (!xbox.install_aperture()) {
+                el1_start_failed("the Xbox's memory aperture could not be reserved");
+                return;
+            }
+            const el1::host_service_handler gf3{nullptr, NVxx_host_renderer::request_bytes, &NVxx_host_renderer::serve};
+            // The machine's own host work from inside a frame (a timing switch starts or joins the
+            // APU's thread).
+            const el1::host_service_handler host_call{nullptr, sizeof(el1::host_call_request),
+                +[](void *, void *request) noexcept {
+                    const auto &call = *static_cast<el1::host_call_request *>(request);
+                    return call.fn(call.context);
+                }};
+            installed = el1::install_pc_memory() && el1::set_host_service(el1::host_service::nvxx_flush, gf3);
+            if (installed && !el1::set_host_service(el1::host_service::host_call, host_call))
+                std::fprintf(stderr, "[el1-gui] cannot install the host-call service\n");
+            // Dynamic timing's host pieces, whatever timing the machine starts in: xbox_timing may
+            // switch to it at any frame. A machine starting in it needs them.
+            if (installed && !el1::install_xbox_dynamic(&xbox)) {
+                if (xbox.dynamic.enabled) installed = false;
+                else std::fprintf(stderr, "[el1-gui] dynamic timing is unavailable here; the Xbox keeps the fixed clock\n");
+            }
+        }
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+        if (dc_el1) installed = el1::install_dc_memory(*static_cast<DREAMCAST::core *>(fsys->sys));
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+        if (pc_el1) {
+            auto &pc = *static_cast<PC::core *>(fsys->sys);
+            const el1::host_service_handler lfb{this, sizeof(PC::glide_lfb_request),
+                [](void *opaque, void *request) noexcept -> int {
+                    try {
+                        return static_cast<imgui_emusyne_app *>(opaque)->dispatch_pc_lfb_access(
+                            *static_cast<PC::glide_lfb_request *>(request)) ? 1 : 0;
+                    } catch (...) { return -1; }
+                }};
+            const el1::host_service_handler gf3{nullptr, NVxx_host_renderer::request_bytes, &NVxx_host_renderer::serve};
+            installed = el1::install_pc_memory() && el1::set_host_service(el1::host_service::glide_lfb, lfb) &&
+                        el1::set_host_service(el1::host_service::nvxx_flush, gf3) &&
+                        // The HLE host, whatever the timing now: pc_timing may switch to it.
+                        (el1::install_pc_dynamic(&pc) || !pc.clock.dynamic);
+        }
+#endif
+        if (!installed) {
+            el1_start_failed("the resident VM (the Windows Hypervisor Platform, or EL1 on a Mac) could not be set "
+                             "up for it; the details are in the log ([el1] and [whp] lines)");
+            return;
+        }
+#if EMUSYNE_HAS_CORE(pc)
+        // The PC's disk and CD storage (a CD is an unlinked temporary mmap) is admitted
+        // explicitly, now and whenever media is inserted later.
+        if (pc_el1) {
+            auto &pc = *static_cast<PC::core *>(fsys->sys);
+            pc.media_inserted = [](PC::core &machine) {
+                if (!el1::register_pc_media(machine))
+                    std::fprintf(stderr, "[el1-gui] cannot register the inserted PC media\n");
+            };
+            if (!el1::register_pc_media(pc)) {
+                el1_start_failed("the PC's disk and CD images could not be given to the resident VM");
+                return;
+            }
+        }
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+        // The Xbox's mapped hard disk and game disc likewise, now and on every later insert.
+        if (xbox_el1) {
+            auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+            xbox.media_inserted = [](XBOX::core &machine) {
+                if (!el1::register_xbox_media(machine))
+                    std::fprintf(stderr, "[el1-gui] cannot register the inserted Xbox media\n");
+            };
+            if (!el1::register_xbox_media(xbox)) {
+                el1_start_failed("the Xbox's disk and disc could not be given to the resident VM");
+                return;
+            }
+        }
+#endif
+        el1_installed = true;
+        // Live dynamic timing reports the captured mouse in real time; a replay keeps its
+        // recorded per-frame motion.
+        g_timed_mouse.store(pc_el1 && pc_real_time() && !replaying, std::memory_order_relaxed);
+        pc_timing_generation = ~0u;
+        follow_pc_timing();
+    }
+    if (console_diagnostics)
+        fprintf(stderr, "[gui-mt] %s emu thread up (%s)\n",
+                jsm::pc_system(which) ? "PC" : which == jsm::systems::XBOX ? "Xbox" : "DC",
+                benchmark_mode ? "benchmark" : "live");
+    mt_prod.store(0); mt_cons.store(0); mt_replay_done.store(false);
+    mt_emu_frames.store(0);
+    mt_in_advance.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(pc_lfb_mutex);
+        pc_lfb_request = nullptr;
+        pc_lfb_pending = false;
+        pc_lfb_done = false;
+        pc_lfb_result = false;
+        pc_lfb_shutdown = false;
+    }
+    mt_pace_ns = 0; mt_pace_next_ns = 0; // live + fps_cap pacing deadlines both restart with the worker
+    // The Dreamcast's renders go to its host renderer from the thread's first frame.
+    attach_dc_host();
+#if EMUSYNE_HAS_CORE(pc)
+    if (fsys && fsys->sys && jsm::pc_system(which)) {
+        static_cast<PC::core *>(fsys->sys)->frame_input_mutex =
+#if defined(EMUSYNE_HAS_WHP)
+            // Replay input is exclusively owned by this worker; the GUI skips
+            // update_input during replay. No host-stack mutex belongs in the VM.
+            (el1_requested && replaying) ? nullptr :
+#endif
+            &pc_frame_input_mutex;
+    }
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX) {
+        // The NV2A draws through the shared host renderer, as headless and the GF3 do: its frames land
+        // in guest RAM and the scanout shows them with the video overlay. On a fixed clock and paced
+        // the CPU runs ahead of the host GPU and the host MMU settles a render-target page it touches
+        // first (pending_ram); uncapped, the fences are honest. --xbox-honest-fences and
+        // --xbox-run-ahead-fences choose either in any mode (XBOX::core::honest_fences).
+        // A renderer holds its machine's targets, textures and stores: another machine gets one of its own.
+        // A render-off benchmark (the fixed clock's throughput) draws nothing: the machine runs without a
+        // host renderer, as headless --no-render's does.
+        const bool draws = !(benchmark_mode && bench_spec.render_off);
+        // Where there is no resident host (Linux, Android) the Xbox runs in this process, through its
+        // aperture as in the VM.
+        if (!el1_requested && !::el1::default_execution_el1 &&
+            !static_cast<XBOX::core *>(fsys->sys)->install_aperture()) {
+            el1_start_failed("the Xbox's memory aperture could not be reserved");
+            return;
+        }
+#if defined(EMUSYNE_HAS_PROCESS_HOST)
+        // In the process, dynamic timing's host pieces, whatever timing the machine starts in (xbox_timing
+        // may switch to it at any frame).
+        if (!el1_requested && !::el1::default_execution_el1 &&
+            !process_host::install_xbox_dynamic(static_cast<XBOX::core *>(fsys->sys))) {
+            if (static_cast<XBOX::core *>(fsys->sys)->dynamic.enabled) {
+                el1_start_failed("the Xbox's dynamic timing could not be installed");
+                return;
+            }
+            std::fprintf(stderr, "[xbox] dynamic timing is unavailable here; the Xbox keeps the fixed clock\n");
+        }
+#endif
+        if (xbox_host_renderer && (xbox_host_renderer_core != fsys->sys || !draws)) retire_xbox_host_renderer();
+        if (!xbox_host_renderer && draws) xbox_host_renderer = new NVxx_host_renderer();
+        xbox_host_renderer_core = draws ? fsys->sys : nullptr;
+        // "Precise shader math", and the headset's two eyes, as the renderer is first set up.
+        if (draws) {
+            xbox_host_renderer->precise_math = mode_option_value(settings, jsm::systems::XBOX, "precise_shader_math") != 0;
+            xbox_host_renderer->stereo = g_xr_mode;
+        }
+        auto &xbox = *static_cast<XBOX::core *>(fsys->sys);
+        // On a fixed clock the controllers are sampled as each frame begins, under the lock this GUI
+        // thread takes while it moves them, and a recording takes what was sampled: what the game saw.
+        xbox.frame_input_mutex = &pc_frame_input_mutex;
+        latched_controller_field.reset();
+        xbox.input_latched = [this](bool latched) {
+            if (!rec_file || replaying) return;
+            if (latched) latched_controller_field = record_controller_field();
+            else latched_controller_field.reset();
+        };
+        if (draws) {
+            xbox_host_renderer->attach(xbox.gpu, !el1_requested ? nullptr : +[](void *request) {
+                el1::call_host_service(el1::host_service::nvxx_flush, request);
+            }, xbox.honest_fences); // uncapped or --xbox-honest-fences, unless --xbox-run-ahead-fences
+            // The renderer composes the display, and the window samples it straight from the GPU where
+            // the two Vulkan devices can share an image (show_host_display); a timing switch decides it
+            // again (follow_xbox_timing).
+            xbox_timing_generation = ~0u;
+            follow_xbox_timing();
+        }
+        // On a fixed clock the window shows each frame as the renderer composes it: the machine
+        // never waits for one (XBOX::core::exact_frame_output).
+        xbox.exact_frame_output = false;
+        // The Xbox's vblanks follow the host display's refresh under dynamic timing, which the
+        // machine may switch to at any frame.
+        start_host_vsync(device ? device->window : nullptr);
+        xbox.host_vsync = &g_host_vsync;
+        xbox.host_vsync_period = &g_host_vsync_period;
+        // The machine runs once the renderer's generic pipelines are built (preparing_xbox_shaders
+        // shows their progress): no draw waits for one, and under dynamic timing no such wait
+        // becomes guest time (an SMC boot challenge expiring).
+        u32 total = 0;
+        if (draws && xbox_host_renderer->pipeline_progress(total) < total) {
+            emu_start_pending = true;
+            return;
+        }
+    }
+#endif
+    start_emu_thread();
+}
+
+void imgui_emusyne_app::start_emu_thread()
+{
+    emu_thread.start([this]{ emu_thread_produce(); }, [this] {
+        if (el1_requested && !el1::shutdown()) el1_failed.store(true);
+    }, [this] { service_pc_lfb_access(); }, [this] {
+        if (el1_requested) { el1::poll_profile(); run_el1_step(); }
+    });
+}
+
+void imgui_emusyne_app::step_machine(u32 cycles, u32 scanlines, u32 frames)
+{
+    if (!el1_requested || !emu_thread.running()) { fsys->advance_time(cycles, scanlines, frames); return; }
+    el1_step.cycles = cycles; el1_step.scanlines = scanlines; el1_step.frames = frames;
+    el1_step_state.store(1, std::memory_order_release);
+    while (el1_step_state.load(std::memory_order_acquire) != 2 && !el1_stopped.load(std::memory_order_acquire)) {
+        service_pc_lfb_access(); // a stepped PC frame may need this thread for its framebuffer
+        SDL_DelayNS(200'000ull);
+    }
+    el1_step_state.store(0, std::memory_order_relaxed);
+}
+
+// full_system::advance_time, its core part inside EL1: the cycles, then each scanline, then each frame,
+// with the host's frame bookkeeping between them and a debugger break ending the step.
+void imgui_emusyne_app::run_el1_step()
+{
+    if (el1_step_state.load(std::memory_order_acquire) != 1) return;
+    struct unit { jsm_system *sys; u32 kind, cycles; } u{fsys->sys, 0, el1_step.cycles};
+    const auto run = [&](u32 kind) {
+        u.kind = kind;
+        const int rc = el1::enter([](void *opaque) -> int {
+            auto &s = *static_cast<unit *>(opaque);
+            if (s.kind == 0) s.sys->step_master(s.cycles);
+            else if (s.kind == 1) s.sys->finish_scanline();
+            else s.sys->finish_frame();
+            return 0;
+        }, &u);
+        if (rc) { el1_failed.store(true, std::memory_order_relaxed); el1_stopped.store(true, std::memory_order_release); }
+        fsys->check_new_frame();
+        return !rc && !::dbg.do_break;
+    };
+    fsys->check_new_frame();
+    bool on = u.sys && !::dbg.do_break;
+    if (on && el1_step.cycles) on = run(0);
+    for (u32 i = 0; on && i < el1_step.scanlines; i++) on = run(1);
+    for (u32 i = 0; on && i < el1_step.frames; i++) on = run(2);
+    el1_step_state.store(2, std::memory_order_release);
+}
+
+void imgui_emusyne_app::gui_mt_stop()
+{
+    g_timed_mouse.store(false, std::memory_order_relaxed);
+    release_host_display();
+    stop_host_vsync();
+    // A machine stopped while its shaders were still being prepared: its thread never started,
+    // but the rest of gui_mt_start's setup is undone below.
+    const bool was_pending = emu_start_pending;
+    emu_start_pending = false;
+    // Also covers cancellation and core replacement: the Dreamcast's renderer lets go of the machine
+    // (everything it drew in VRAM) before the machine or its EL1 mappings go.
+    if (!emu_thread.running() && !was_pending) {
+        detach_dc_host();
+        return;
+    }
+    {
+        std::lock_guard lock(pc_lfb_mutex);
+        pc_lfb_shutdown = true;
+    }
+    pc_lfb_cv.notify_all();
+    mt_cons.store(mt_prod.load(std::memory_order_acquire),
+                  std::memory_order_release);
+    mt_cons.notify_all();
+    emu_thread.stop();
+    detach_dc_host();
+    if (el1_installed) {
+#if EMUSYNE_HAS_CORE(dreamcast)
+        if (which == jsm::systems::DREAMCAST) el1::remove_dc_memory();
+#endif
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+        if (which != jsm::systems::DREAMCAST) el1::remove_pc_memory();
+#endif
+        // Its VM shut down cleanly (on the emulation thread as it ended; a machine stopped before its thread
+        // started made none, and lets go of its registrations here): the next machine installs and creates
+        // its own (a Dreamcast, then an Xbox).
+        if (!emu_thread.running()) el1::shutdown();
+        if (el1::restartable()) el1_installed = false;
+    }
+#if EMUSYNE_HAS_CORE(pc)
+    if (fsys && fsys->sys && jsm::pc_system(which))
+        static_cast<PC::core *>(fsys->sys)->frame_input_mutex = nullptr;
+#endif
+    mt_in_advance.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(pc_lfb_mutex);
+        pc_lfb_request = nullptr;
+        pc_lfb_pending = false;
+        pc_lfb_done = false;
+        pc_lfb_result = false;
+    }
+}
+#endif
+
+
+void imgui_emusyne_app::wait_gpu_idle()
+{
+#ifdef JSM_VULKAN
+    if (device && device->ready()) vkDeviceWaitIdle(device->device);
+#endif
+}
+
+void imgui_emusyne_app::retire_xbox_host_renderer()
+{
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+    wait_gpu_idle();
+    destroy_host_display_imports();
+    forget_xbox_inspector_frames();
+    delete xbox_host_renderer;
+    xbox_host_renderer = nullptr;
+    xbox_host_renderer_core = nullptr;
+#endif
+}
+
+// Destroy cores deferred from a prior frame's system-switch. We can't free a core's GPU textures the
+// moment the switch happens: ImGui draw data for the in-flight frame may still reference those texture
+// descriptors, and freeing them mid-frame faults at vkQueueSubmit. So switches stash the old fsys here
+// and we reap it at the top of the next frame, once the GPU is idle.
+void imgui_emusyne_app::reap_fsys()
+{
+    if (fsys_to_delete.empty()) return;
+    wait_gpu_idle();
+    for (auto *f : fsys_to_delete) {
+        // What holds a machine by its address goes with it: the next machine's core may take the same
+        // address, and would inherit the old one's renderer (its targets, textures and job counts).
+        if (f->sys && f->sys == xbox_host_renderer_core) retire_xbox_host_renderer();
+        if (f->sys && f->sys == pc_glide_core) pc_glide_core = nullptr;
+        f->destroy_system();
+        delete f;
+    }
+    fsys_to_delete.clear();
+}
+
+bool imgui_emusyne_app::wait_for_teardown(std::function<void()> start)
+{
+    if (fsys_to_delete.empty()) return false;
+    start_after_reap = std::move(start);
+    return true;
+}
+
+struct load_system_choice {
+    std::string label{};
+    jsm::systems system{};
+};
+
+static bool load_name_char_equal(char a, char b)
+{
+    auto norm = [](char c) -> char {
+        c = (char)std::tolower((unsigned char)c);
+        if (c == '_' || c == ' ') c = '-';
+        return c;
+    };
+    return norm(a) == norm(b);
+}
+
+static bool load_name_equal(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (!load_name_char_equal(*a, *b))
+            return false;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static bool find_load_system(const char *name, jsm::systems &out)
+{
+    const hardware_catalog &catalog = get_hardware_catalog();
+    for (const core_family_description *family : catalog.core_families()) {
+        for (const core_mode_description &mode : family->modes) {
+            const std::string mode_id(mode.id.value);
+            const std::string label(mode.label);
+            const char *cli_name = AppSettings::sys_to_cli(mode.system);
+            if (load_name_equal(name, mode_id.c_str()) || load_name_equal(name, label.c_str()) ||
+                (cli_name && load_name_equal(name, cli_name))) {
+                out = mode.system;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool system_accepts_filename(jsm::systems sys, const char *filename)
+{
+    if (!filename || !filename[0]) return false;
+    const char *dot = strrchr(filename, '.');
+    if (!dot) return false;
+
+    auto ci_equal = [](const char *a, const char *b) -> bool {
+        for (; *a && *b; a++, b++)
+            if (std::tolower((unsigned char)*a) != std::tolower((unsigned char)*b)) return false;
+        return *a == *b;
+    };
+
+    if (ci_equal(dot, ".zip")) return true; // a .zip wraps a ROM/disc for any system; the loader extracts it
+
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = catalog.find_core_mode(sys);
+    return mode && !mode->launch_resources.empty() && catalog.mode_accepts_file_extension(*mode, dot);
+}
+
+struct dialog_filter_list {
+    std::vector<std::string> patterns{};
+    std::vector<const char *> pointers{};
+
+    void add(std::string pattern) {
+        for (const std::string &existing : patterns)
+            if (existing == pattern) return;
+        patterns.push_back(std::move(pattern));
+    }
+
+    void add_extensions(std::span<const std::string_view> extensions) {
+        for (std::string_view extension : extensions) add("*" + std::string(extension));
+    }
+
+    void finish(bool include_zip) {
+        if (include_zip) add("*.zip");
+        pointers.clear();
+        pointers.reserve(patterns.size());
+        for (const std::string &pattern : patterns) pointers.push_back(pattern.c_str());
+    }
+
+    int count() const { return static_cast<int>(pointers.size()); }
+
+    const char *const *data() const { return pointers.empty() ? nullptr : pointers.data(); }
+};
+
+static dialog_filter_list mode_dialog_filters(jsm::systems system) {
+    dialog_filter_list filters;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = catalog.find_core_mode(system);
+    if (mode) {
+        for (const resource_reference_description &reference : mode->launch_resources) {
+            const resource_description *resource = catalog.find_resource(reference.device_type_id,
+                reference.resource_id);
+            if (resource) filters.add_extensions(resource->accepted_file_extensions);
+        }
+    }
+    filters.finish(true);
+    return filters;
+}
+
+static std::optional<std::string> create_blank_media_dialog(const resource_description &resource,
+    const blank_media_profile_description &profile, const char *suggested_name = nullptr,
+    bool machine_container = false) {
+    std::string default_name = suggested_name && suggested_name[0]
+        ? suggested_name : "blank-" + std::string(profile.id.value) + std::string(profile.file_extension);
+    const std::string extension = machine_container ? ".emachine" : std::string(profile.file_extension);
+    std::string pattern = "*" + extension;
+    const char *patterns[]{
+        pattern.c_str(),
+    };
+    const char *selected = tinyfd_saveFileDialog("Create blank media", default_name.c_str(), 1, patterns,
+        std::string(resource.label).c_str());
+    if (!selected || !selected[0]) return std::nullopt;
+    std::string output(selected);
+    if (std::filesystem::path(output).extension().empty()) output += extension;
+    else if (machine_container && std::filesystem::path(output).extension() != extension)
+        output = std::filesystem::path(output).replace_extension(extension).string();
+    std::string error;
+    const bool created = machine_container
+        ? create_blank_machine_container(output, profile, error) : create_blank_media_file(output, profile, error);
+    if (!created) {
+        tinyfd_messageBox("Could not create blank media", error.c_str(), "ok", "error", 0);
+        return std::nullopt;
+    }
+    return output;
+}
+
+static bool parse_load_spec(const char *spec, jsm::systems &system, char *path, size_t path_sz)
+{
+    const char *delim = strchr(spec, ':');
+    if (!delim) return false;
+
+    char system_name[128];
+    size_t system_len = (size_t)(delim - spec);
+    if (system_len == 0 || system_len >= sizeof(system_name)) return false;
+    memcpy(system_name, spec, system_len);
+    system_name[system_len] = 0;
+
+    if (!find_load_system(system_name, system)) return false;
+
+    snprintf(path, path_sz, "%s", delim + 1);
+    return path[0] != 0;
+}
+
+static std::string display_filename_from_path(const std::string& path)
+{
+    size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos) return path;
+    if (slash + 1 >= path.size()) return std::string();
+    return path.substr(slash + 1);
+}
+
+static void ensure_trailing_slash(char* buf, size_t sz)
+{
+    size_t len = strlen(buf);
+    if (len > 0 && buf[len - 1] != '/' && len + 1 < sz) {
+        buf[len]     = '/';
+        buf[len + 1] = '\0';
+    }
+}
+
+static void ensure_trailing_slash(std::string& path)
+{
+    if (!path.empty() && path.back() != '/')
+        path.push_back('/');
+}
+
+static std::string existing_dialog_dir(const std::string& path, bool trailing_slash)
+{
+    std::error_code ec;
+    if (!path.empty()) {
+        std::filesystem::path p(path);
+        if (std::filesystem::is_directory(p, ec)) {
+            std::string out = p.string();
+            if (trailing_slash) ensure_trailing_slash(out);
+            return out;
+        }
+        ec.clear();
+        if (std::filesystem::is_regular_file(p, ec)) {
+            std::filesystem::path parent = p.parent_path();
+            ec.clear();
+            if (!parent.empty() && std::filesystem::is_directory(parent, ec)) {
+                std::string out = parent.string();
+                if (trailing_slash) ensure_trailing_slash(out);
+                return out;
+            }
+        }
+    }
+
+    const char *home = get_user_dir();
+    std::string out = (home && home[0]) ? home : ".";
+    if (trailing_slash) ensure_trailing_slash(out);
+    return out;
+}
+
+static void default_load_path(char *out, size_t out_sz, jsm::systems system, AppSettings& settings)
+{
+    std::string saved = settings.get_last_dir(system);
+    if (!saved.empty()) {
+        std::string safe = existing_dialog_dir(saved, true);
+        snprintf(out, out_sz, "%s", safe.c_str());
+        return;
+    }
+    construct_path_with_home(out, out_sz, "Documents");
+    std::string safe = existing_dialog_dir(out, true);
+    snprintf(out, out_sz, "%s", safe.c_str());
+}
+
+static void remember_media_directory(AppSettings &settings, jsm::systems system, const char *path)
+{
+    if (!path || !path[0]) return;
+    const char *forward = strrchr(path, '/');
+    const char *backward = strrchr(path, '\\');
+    const char *separator = forward > backward ? forward : backward;
+    if (!separator || separator <= path) return;
+    const size_t length = static_cast<size_t>(separator - path);
+    if (length >= 1024) return;
+    char directory[1024];
+    memcpy(directory, path, length);
+    directory[length] = 0;
+    settings.set_last_dir(system, directory);
+}
+
+static bool regular_file_exists(const std::string& path)
+{
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static std::string join_path(const std::string& dir, const char *name)
+{
+    if (dir.empty()) return name ? std::string(name) : std::string();
+    if (dir.back() == '/') return dir + name;
+    return dir + "/" + name;
+}
+
+static std::vector<std::string> split_record_tokens(const std::string &text) {
+    std::vector<std::string> result;
+    if (text.empty() || text == "-") return result;
+    std::istringstream stream(text);
+    std::string token;
+    while (std::getline(stream, token, ','))
+        if (!token.empty()) result.push_back(std::move(token));
+    return result;
+}
+
+// Replay writes only the virtual input source. Physical host state remains
+// independent and the PIO resolves the two sources with its ordinary OR rule.
+static void apply_replay_input(full_system *fsys, const std::string &spec) {
+    if (!fsys) return;
+
+    full_system::pio_ref *players[4] = {
+        &fsys->io.controller1, &fsys->io.controller2, &fsys->io.controller3, &fsys->io.controller4
+    };
+    JSM_CONTROLLER *controllers[4]{};
+    for (int player = 0; player < 4; player++) {
+        if (!players[player]->vec) continue;
+        JSM_CONTROLLER *controller = controllers[player] = &players[player]->get().controller;
+        for (HID_digital_button &button : controller->digital_buttons) {
+            button.virtual_state = 0;
+            button.resolve_input();
+        }
+        for (HID_analog_axis &axis : controller->analog_axes) {
+            axis.virtual_active = 0;
+            axis.resolve_input();
+        }
+    }
+
+    JSM_KEYBOARD *keyboard = fsys->io.keyboard.vec ? &fsys->io.keyboard.get().keyboard : nullptr;
+    if (keyboard) {
+        memset(keyboard->virtual_key_states, 0, sizeof(keyboard->virtual_key_states));
+        keyboard->resolve_inputs();
+    }
+
+    physical_io_device *mouse = fsys->io.mouse.vec ? &fsys->io.mouse.get() : nullptr;
+    g_replay_mouse_dx = 0;
+    g_replay_mouse_dy = 0;
+    g_replay_mouse_buttons = 0;
+    if (mouse) {
+        mouse->mouse.abs.valid = false;
+        mouse->mouse.poll = replay_mouse_poll;
+        mouse->mouse.poll_ctx = nullptr;
+    }
+
+    physical_io_device *touchscreen = fsys->io.touchscreen.vec ? &fsys->io.touchscreen.get() : nullptr;
+    if (touchscreen) touchscreen->touchscreen.touch.down = 0;
+
+    if (spec.empty() || spec == "-") return;
+    if (spec.rfind("touch ", 0) == 0) {
+        i32 x = 0;
+        i32 y = 0;
+        std::istringstream stream(spec);
+        std::string command;
+        if (touchscreen && stream >> command >> x >> y) {
+            touchscreen->touchscreen.touch.x = x;
+            touchscreen->touchscreen.touch.y = y;
+            touchscreen->touchscreen.touch.down = 1;
+        }
+        return;
+    }
+    if (spec == "untouch") return;
+    if (spec.rfind("mouseabs ", 0) == 0) {
+        if (!mouse || spec == "mouseabs off") return;
+        i32 x = 0;
+        i32 y = 0;
+        i32 down = 0;
+        std::istringstream stream(spec);
+        std::string command;
+        if (stream >> command >> x >> y >> down) {
+            mouse->mouse.abs.x = x;
+            mouse->mouse.abs.y = y;
+            mouse->mouse.abs.down = down != 0;
+            mouse->mouse.abs.valid = true;
+        }
+        return;
+    }
+
+    std::string controller_field = spec;
+    std::string keyboard_field;
+    std::string mouse_field;
+    if (spec.find('|') != std::string::npos) {
+        std::istringstream fields(spec);
+        std::getline(fields, controller_field, '|');
+        std::getline(fields, keyboard_field, '|');
+        std::getline(fields, mouse_field, '|');
+    }
+
+    for (const std::string &prefixed : split_record_tokens(controller_field)) {
+        std::string_view control;
+        const u32 player = input_record_token_player(prefixed, control);
+        JSM_CONTROLLER *controller = player < 4 ? controllers[player] : nullptr;
+        if (!controller) continue;
+        const std::string token(control);
+        const size_t equals = token.find('=');
+        if (equals != std::string::npos) {
+            const u32 value = static_cast<u32>(strtoul(token.c_str() + equals + 1, nullptr, 10));
+            const std::string name = token.substr(0, equals);
+            for (HID_analog_axis &axis : controller->analog_axes)
+                if (name == axis.name) {
+                    axis.virtual_value = value;
+                    axis.virtual_active = 1;
+                    axis.resolve_input();
+                    break;
+                }
+        } else {
+            for (HID_digital_button &button : controller->digital_buttons)
+                if (token == button.name) {
+                    button.virtual_state = 1;
+                    button.resolve_input();
+                    break;
+                }
+        }
+    }
+
+    if (keyboard)
+        for (const std::string &token : split_record_tokens(keyboard_field)) {
+            const JKEYS key = jkey_for_hid_key_token(token);
+            if (key == JK_NONE) continue;
+            for (u32 index = 0; index < keyboard->num_keys; ++index)
+                if (keyboard->key_defs[index] == key) {
+                    keyboard->virtual_key_states[index] = 1;
+                    break;
+                }
+        }
+    if (keyboard) keyboard->resolve_inputs();
+
+    if (mouse && !mouse_field.empty() && mouse_field != "-") {
+        const std::vector<std::string> values = split_record_tokens(mouse_field);
+        if (!values.empty()) g_replay_mouse_dx = atoi(values[0].c_str());
+        if (values.size() > 1) g_replay_mouse_dy = atoi(values[1].c_str());
+        if (values.size() > 2)
+            for (char button : values[2]) {
+                if (button == 'l') g_replay_mouse_buttons |= 1;
+                else if (button == 'r')
+                    g_replay_mouse_buttons |= 2;
+                else if (button == 'm')
+                    g_replay_mouse_buttons |= 4;
+            }
+    }
+}
+
+static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
+    bool fullscreen = false, bool virtual_inputs = true) {
+    bool reset_requested = false;
+    // Virtual keys are always a valid emulated-keyboard source. Physical
+    // host keys only join them while keyboard capture is enabled.
+    if (fsys->io.keyboard.vec) {
+        auto &pio = fsys->io.keyboard.get();
+        if (pio.connected && pio.enabled) {
+            JSM_KEYBOARD *kbd = &pio.keyboard;
+            // Poll PHYSICAL scancodes (like Flycast's KeyboardDevice), not ImGui keys: ImGui's SDL3 backend
+            // maps letters by keycode/symbol, which is layout-dependent -- a real DC/USB keyboard reports by
+            // physical position, so the host layout must not change which DC key a physical key sends.
+            const bool *sdl_kb = SDL_GetKeyboardState(nullptr);
+            // The key press that just ENGAGED capture is a UI gesture, not guest input:
+            // swallow that key until the host releases it, then feed it normally.
+            if (g_capture_swallow_key != ImGuiKey_None && !ImGui::IsKeyDown(g_capture_swallow_key))
+                g_capture_swallow_key = ImGuiKey_None;
+            for (u32 i = 0; i < kbd->num_keys; i++) {
+                int sc = (kbd->key_defs[i] != JK_NONE) ? jk_to_sdl_scancode(kbd->key_defs[i]) : 0;
+                u32 physical = g_keyboard_captured && sc && sdl_kb[sc];
+                if (physical && g_capture_swallow_key != ImGuiKey_None &&
+                    jk_to_imgui(kbd->key_defs[i]) == g_capture_swallow_key) physical = 0;
+                kbd->physical_key_states[i] = physical;
+                kbd->resolve_key(i);
+            }
+        }
+    }
+
+    // Host mouse -> guest mouse: hand the device our low-latency poll callback so it pulls the freshest
+    // accumulated delta at the guest's own read time (maple GET_CONDITION on DC, once per PC frame).
+    // The accumulator is only fed while input-capture is active (see the SDL event loop), so an
+    // attached-but-not-captured mouse just reads centred/idle -- harmless for a core that instead
+    // reads JSM_MOUSE.abs (absolute host-cursor position) the rest of the time.
+    if (fsys->io.mouse.vec) {
+        auto &mpio = fsys->io.mouse.get();
+        if (mpio.connected && mpio.enabled) {
+            mpio.mouse.poll = &captured_mouse_poll;
+            mpio.mouse.poll_until = g_timed_mouse.load(std::memory_order_relaxed)
+                ? &captured_mouse_poll_until : nullptr;
+            mpio.mouse.poll_ctx = nullptr;
+        }
+        g_cap_mouse_sens = settings.get_setting_int("capture_mouse_sens_pct", 100) / 100.0f;
+    }
+
+    {
+        sync_virtual_controller_visibility(settings);
+        const char* ck = fsys && fsys->sys ? AppSettings::sys_to_core_key(fsys->sys->kind) : nullptr;
+        bool show_vc = ck ? settings.effective_show_virtual_controller(ck) : settings.get_show_virtual_controller_global();
+        bool show_vk = ck ? settings.effective_show_virtual_keyboard(ck)   : settings.get_show_virtual_keyboard_global();
+#ifndef NDEBUG
+        show_vc = show_vc && !show_controller_catalog;
+        show_vc = show_vc && !show_lightgun_catalog;
+        show_vk = show_vk && !show_keyboard_catalog;
+#endif
+        if (virtual_inputs && !render_virtual_inputs(fsys, !fullscreen, show_vc, show_vk) && show_vk) {
+            if (ck && settings.has_show_virtual_keyboard_override(ck))
+                settings.set_show_virtual_keyboard(ck, false);
+            else
+                settings.set_show_virtual_keyboard_global(false);
+        }
+    }
+    if (fsys && !fullscreen) fsys->render_rtc_window();
+    hotkeys[0] = 0; // reserved
+    hotkeys[1] = 0; // reserved
+
+    // Controllers 1-4
+    full_system::pio_ref *controllers[4] = {
+        &fsys->io.controller1, &fsys->io.controller2,
+        &fsys->io.controller3, &fsys->io.controller4
+    };
+    const jsm::systems sys_kind = fsys->sys ? fsys->sys->kind : jsm::systems::NES;
+    const std::string game_input_id = fsys->game_settings_id();
+
+    // Device -> player assignment. The keyboard drives one player (kbd_player); each connected
+    // gamepad drives the player it's assigned to. pad_for_player[p] = the pad index driving player p
+    // (or -1). If two pads map to the same player, the lower pad index wins.
+    const int kbd_player = settings.get_kbd_player(core_key); // 1..4, or 0 = none
+    int pad_for_player[5] = { -1, -1, -1, -1, -1 };
+    for (int i = gp::count() - 1; i >= 0; i--) {
+        int pl = settings.get_pad_player(core_key, i);
+        if (pl >= 1 && pl <= 4) pad_for_player[pl] = i; // reverse loop -> lowest index wins
+    }
+
+    for (int pnum = 0; pnum < 4; pnum++) {
+        auto* cptr = controllers[pnum];
+        if (!cptr->vec) continue;
+        auto &pio = cptr->get();
+        if (!pio.connected || !pio.enabled) continue;
+        JSM_CONTROLLER *ctr = &pio.controller;
+        const int padix = pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
+        const bool kbd_this = kbd_player == pnum + 1;
+
+        // Force feedback: when the core posts a new rumble command (e.g. the DC Puru Puru Pack), fire it
+        // on the host pad assigned to this player. A command with no duration (the Xbox's motors) holds
+        // while the machine runs: it is renewed every frame for a moment, so a pause or a stop ends it.
+        if (padix >= 0) {
+            // On a Steam Deck's own controller, as two simulated motors unless the setting says not ("deck_rumble").
+            gp::set_deck_rumble(settings.get_setting_int("deck_rumble", 1) == 1);
+            static u64 last_rumble_seq[5] = {};
+            static bool rumble_held[5] = {};
+            const auto &rumble = ctr->rumble;
+            const bool fresh = rumble.seq != last_rumble_seq[pnum + 1];
+            last_rumble_seq[pnum + 1] = rumble.seq;
+            if (rumble.duration_ms) {
+                if (fresh) gp::rumble(padix, rumble.low, rumble.high, rumble.duration_ms);
+                rumble_held[pnum + 1] = false;
+            } else {
+                constexpr unsigned held_rumble_ms = 200;
+                const bool on = fsys->run_state == FSS_play && (rumble.low > 0 || rumble.high > 0);
+                if (on) gp::rumble(padix, rumble.low, rumble.high, held_rumble_ms);
+                else if (fresh || rumble_held[pnum + 1]) gp::rumble(padix, 0, 0, 0);
+                rumble_held[pnum + 1] = on;
+            }
+        }
+
+        // Stick-as-dpad (8-zone): on controllers with no analog axes of their own,
+        // the left stick drives the d-pad. Split the circle into 8 octants
+        // (N/NE/E/SE/S/SW/W/NW); diagonals press two directions. Global, default on.
+        bool sd_up = false, sd_dn = false, sd_lf = false, sd_rt = false;
+        if (padix >= 0 && ctr->analog_axes.empty() && settings.get_stick_as_dpad()) {
+            float lx = gp::axis_idx(padix, SDL_GAMEPAD_AXIS_LEFTX); // +right
+            float ly = gp::axis_idx(padix, SDL_GAMEPAD_AXIS_LEFTY); // +down
+            if (std::sqrt(lx * lx + ly * ly) >= 0.40f) { // outer deadzone
+                const float PI = 3.14159265358979f;
+                int oct = (int)std::lround(std::atan2(-ly, lx) / (PI / 4.0f));
+                oct = ((oct % 8) + 8) % 8; // 0=E 1=NE 2=N 3=NW 4=W 5=SW 6=S 7=SE
+                sd_rt = (oct == 0 || oct == 1 || oct == 7);
+                sd_up = (oct == 1 || oct == 2 || oct == 3);
+                sd_lf = (oct == 3 || oct == 4 || oct == 5);
+                sd_dn = (oct == 5 || oct == 6 || oct == 7);
+            }
+        }
+
+        const device_interface_instance *controller_interface = fsys->machine && fsys->machine->devices
+            ? fsys->machine->devices->find_interface(HID_CONTROLLER, &pio) : nullptr;
+        for (HID_digital_button &button : ctr->digital_buttons) button.physical_state = 0;
+        HID_digital_button *dpad_up{};
+        HID_digital_button *dpad_down{};
+        HID_digital_button *dpad_left{};
+        HID_digital_button *dpad_right{};
+        if (controller_interface && controller_interface->description) {
+            for (const hid_control_description &control : controller_interface->description->controls) {
+                if (control.kind == HCK_analog_axis) continue;
+                auto *button = static_cast<HID_digital_button *>(controller_interface->resolved_control(control.id.value));
+                const JKEYS semantic = jkey_for_hid_semantic(control.semantic_id.value);
+                if (!button || semantic == JK_NONE) continue;
+
+                if (kbd_this) {
+                    Binding keyboard = settings.get_input_kbd(core_key, pnum + 1, semantic);
+                    if (keyboard.is_none()) keyboard = settings.get_default_kbd(core_key, semantic);
+                    if (!keyboard.is_none()) button->physical_state |= keyboard.is_held() ? 1 : 0;
+                }
+                if (padix >= 0) {
+                    Binding pad = settings.get_input_pad(core_key, pnum + 1, semantic);
+                    if (!pad.is_none()) {
+                        const bool held = pad.source == BindingSource::GamepadButton
+                            ? gp::button_for_game(padix, pad.gamepad_btn) : pad.is_held(padix);
+                        button->physical_state |= held ? 1 : 0;
+                    } else {
+                        int b = jk_to_sdl_gp_button_sys(sys_kind, semantic);
+                        if (b >= 0 && gp::button_for_game(padix, b)) button->physical_state |= 1;
+                        int ta = jk_to_sdl_gp_trigger_axis(semantic);
+                        if (ta >= 0 && gp::axis_idx(padix, ta) >= 0.20f)
+                            button->physical_state |= 1;
+                    }
+                }
+                if (semantic == DBCID_co_up) {
+                    button->physical_state |= sd_up;
+                    dpad_up = button;
+                } else if (semantic == DBCID_co_down) {
+                    button->physical_state |= sd_dn;
+                    dpad_down = button;
+                } else if (semantic == DBCID_co_left) {
+                    button->physical_state |= sd_lf;
+                    dpad_left = button;
+                } else if (semantic == DBCID_co_right) {
+                    button->physical_state |= sd_rt;
+                    dpad_right = button;
+                }
+            }
+        }
+        for (HID_digital_button &button : ctr->digital_buttons) button.resolve_input();
+        if (!settings.get_setting_bool("impossible_dpad_inputs", false)) {
+            if (dpad_up && dpad_down && dpad_up->state && dpad_down->state)
+                dpad_up->state = dpad_down->state = 0;
+            if (dpad_left && dpad_right && dpad_left->state && dpad_right->state)
+                dpad_left->state = dpad_right->state = 0;
+        }
+        // Analog axes: 16-bit value (get_condition uses the high byte). Sticks rest centred (0x8000),
+        // triggers rest at 0; high end 0xFFFF, low end 0x0000. Sources, in increasing priority:
+        // 1) keyboard +/- bindings (digital -> full deflection)
+        // 2) real gamepad axis (proportional) -- explicit pad binding, else the SDL standard auto-map
+        // for P1. Merged by MAX DEFLECTION so whichever of kbd/pad is pushed further from rest wins.
+        // 3) virtual controller (drag pad / thermometer trigger / "D-pad keys -> stick") -- final override.
+        // Map an emulated axis name to an SDL standard axis for the P1 auto-map (DC: stick_x/y, trig_l/r).
+        auto gp_auto_axis = [](const char *nm) -> int {
+            if (strstr(nm, "trig")) {
+                if (strstr(nm, "_l") || strstr(nm, "left"))  return SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+                if (strstr(nm, "_r") || strstr(nm, "right")) return SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+                return -1;
+            }
+            bool is_right = strstr(nm, "rstick") || strstr(nm, "right_stick"); // PS1 DualShock right stick
+            if (strstr(nm, "_y") || strstr(nm, "vert"))  return is_right ? SDL_GAMEPAD_AXIS_RIGHTY : SDL_GAMEPAD_AXIS_LEFTY;
+            if (strstr(nm, "_x") || strstr(nm, "horiz")) return is_right ? SDL_GAMEPAD_AXIS_RIGHTX : SDL_GAMEPAD_AXIS_LEFTX;
+            return -1;
+        };
+        // Dead-zone elimination (per game): a pad stick's push past its rest band lands outside the
+        // game's own dead zone, radially with the stick's other axis, so the smallest push moves (Thief:
+        // Deadly Shadows ignores a third of the stick's travel). Full deflection stays full.
+        const float skip_dead_zone[2] = {
+            settings.get_game_input_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
+            settings.get_game_input_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
+        const auto eliminate_dead_zone = [&](float v, int axis) {
+            const int other = axis == SDL_GAMEPAD_AXIS_LEFTX ? SDL_GAMEPAD_AXIS_LEFTY
+                            : axis == SDL_GAMEPAD_AXIS_LEFTY ? SDL_GAMEPAD_AXIS_LEFTX
+                            : axis == SDL_GAMEPAD_AXIS_RIGHTX ? SDL_GAMEPAD_AXIS_RIGHTY
+                            : axis == SDL_GAMEPAD_AXIS_RIGHTY ? SDL_GAMEPAD_AXIS_RIGHTX : -1;
+            if (other < 0) return v;
+            const float skip = skip_dead_zone[axis == SDL_GAMEPAD_AXIS_RIGHTX || axis == SDL_GAMEPAD_AXIS_RIGHTY];
+            if (skip <= 0.0f) return v;
+            const float w = gp::axis_idx(padix, other), length = std::sqrt(v * v + w * w);
+            const float reach = AppSettings::dead_zone_reach(length, skip);
+            return reach > 0.0f ? v * reach / length : 0.0f;
+        };
+        const float skip_trigger_dead_zone[2] = {
+            settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, false) / 100.0f,
+            settings.get_game_input_trigger_dead_zone(core_key, game_input_id.c_str(), pnum + 1, true) / 100.0f};
+        for (auto &aa : ctr->analog_axes) {
+            if (!aa.enabled) {
+                aa.physical_value = aa.neutral;
+                aa.virtual_active = 0;
+                aa.resolve_input();
+                continue;
+            }
+            bool is_trig = strstr(aa.name, "trig") != nullptr;
+            const u32 rest = aa.neutral;
+            u32 value = rest;
+            JKEYS semantic = JK_NONE;
+            if (controller_interface && controller_interface->description)
+                for (const hid_control_description &control : controller_interface->description->controls)
+                    if (control.kind == HCK_analog_axis &&
+                        controller_interface->resolved_control(control.id.value) == &aa) {
+                        semantic = jkey_for_hid_semantic(control.semantic_id.value);
+                        break;
+                    }
+            if (kbd_this) {
+                Binding pos = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, true, false);
+                Binding neg = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, false, false);
+                bool ph = !pos.is_none() && pos.is_held();
+                bool nh = !neg.is_none() && neg.is_held();
+                if (ph != nh) value = ph ? 0xFFFFu : 0x0000u;
+                // A trigger also answers a key bound to its semantic's button, where one is. Not the
+                // button's built-in default: the Xbox's triggers carry the shoulders' semantics with no
+                // shoulder buttons to show, so their defaults (Q, W) were keys no setting showed, pressed
+                // with whatever else the player bound to them (W: the left stick's up).
+                if (is_trig && semantic != JK_NONE) {
+                    const Binding digital = settings.get_input_kbd(core_key, pnum + 1, semantic);
+                    if (!digital.is_none() && digital.is_held()) value = 0xffff;
+                }
+            }
+            // real gamepad axis (proportional), from the pad assigned to this player
+            int gpax = -1; bool gpinv = false;
+            Binding gpb = settings.get_input_axis(core_key, pnum + 1, (int)aa.id, true, /*pad=*/true);
+            if (!gpb.is_none() && gpb.source == BindingSource::GamepadAxis) { gpax = gpb.gamepad_axis; gpinv = !gpb.axis_positive; }
+            else if (padix >= 0) gpax = gp_auto_axis(aa.name);
+            if (gpax >= 0 && padix >= 0) {
+                float v = gp::axis_idx(padix, gpax);
+                if (!is_trig) v = eliminate_dead_zone(v, gpax);
+                if (gpinv) v = -v;
+                u32 gval;
+                if (is_trig) {
+                    v = v < 0 ? 0 : v > 1 ? 1 : v;
+                    const float skip = skip_trigger_dead_zone[strstr(aa.name, "right") != nullptr];
+                    if (skip > 0.0f) v = AppSettings::dead_zone_reach(v, skip);
+                    gval = static_cast<u32>(v * 0xFFFF);
+                }
+                else         { v = v < -1 ? -1 : v > 1 ? 1 : v; gval = static_cast<u32>((v * 0.5f + 0.5f) * 0xFFFF); }
+                if (abs(static_cast<int>(gval) - static_cast<int>(rest)) >
+                    abs(static_cast<int>(value) - static_cast<int>(rest)))
+                    value = gval;
+            }
+            aa.physical_value = value;
+            aa.resolve_input();
+            const bool is_y_stick = !is_trig && (strstr(aa.name, "_y") || strstr(aa.name, "vert"));
+            // A right stick's Y has its own switch (a two-stick pad's look axis); the other Y axes share one.
+            const bool right_y = is_y_stick && strstr(aa.name, "right");
+            if (is_y_stick && (right_y ? settings.get_game_input_invert_right_y(core_key, game_input_id.c_str(), pnum + 1)
+                                       : settings.get_game_input_invert_y(core_key, game_input_id.c_str(), pnum + 1)))
+                aa.value = aa.value == 0x8000u ? 0x8000u : 0xFFFFu - aa.value;
+        }
+    }
+
+    // Chassis controls come from the live catalog interface. Power remains a
+    // lifecycle operation; momentary reset is sampled and reported to the
+    // caller as a semantic chassis action.
+    // DBK_BUTTON: pulse high for one frame when the hotkey is held OR a GUI click fired.
+    // DBK_SWITCH: toggle on hotkey-press edge or GUI click; state persists across frames.
+    if (fsys->io.chassis.vec) {
+        auto &pio = fsys->io.chassis.get();
+        if (pio.connected && pio.enabled) {
+            for (auto &db : pio.chassis.digital_buttons) {
+                if (db.common_id == DBCID_ch_power) continue;
+
+                Binding hk = settings.effective_chassis_hotkey(core_key, db.common_id);
+
+                bool gui   = fsys->chassis_gui_pulse[(int)db.common_id];
+                fsys->chassis_gui_pulse[(int)db.common_id] = false;
+                const bool was_active = db.state != 0;
+
+                if (db.kind == DBK_SWITCH) {
+                    // Toggle on rising edge only
+                    if (hk.was_pressed() || gui)
+                        db.state ^= 1u;
+                } else {
+                    // Momentary: high while hotkey held, or for one frame on GUI click
+                    db.physical_state = hk.is_held() ? 1u : 0u;
+                    db.virtual_state = gui ? 1u : 0u;
+                    db.resolve_input();
+                }
+                if (db.common_id == DBCID_ch_reset && !was_active && db.state) reset_requested = true;
+            }
+        }
+    }
+    return reset_requested;
+}
+
+// ── Dual-screen layout ───────────────────────────────────────────────────────
+
+struct DualScreenPlacement {
+    ImVec2 pos1, size1;   // primary (top) screen in content-area coords
+    ImVec2 pos2, size2;   // secondary (touch) screen in content-area coords
+    ImVec2 total_size;    // bounding box of both screens
+};
+
+static DualScreenPlacement compute_dual_layout(DisplayLayout layout, ImVec2 avail, ImVec2 n1, ImVec2 n2)
+{
+    DualScreenPlacement p{};
+    auto fit = [](float aw, float ah, float nw, float nh) -> float {
+        return (aw <= 0 || ah <= 0) ? 1.f : std::min(aw / nw, ah / nh);
+    };
+
+    switch (layout) {
+        default:
+        case DisplayLayout::TopBottom:
+        case DisplayLayout::Swapped: {
+            float scale = fit(avail.x, avail.y, n1.x, n1.y + n2.y);
+            ImVec2 s1 = {n1.x * scale, n1.y * scale};
+            ImVec2 s2 = {n2.x * scale, n2.y * scale};
+            float tw = std::max(s1.x, s2.x);
+            p.total_size = {tw, s1.y + s2.y};
+            if (layout == DisplayLayout::TopBottom) {
+                p.pos1  = {(tw - s1.x) * 0.5f, 0};
+                p.size1 = s1;
+                p.pos2  = {(tw - s2.x) * 0.5f, s1.y};
+                p.size2 = s2;
+            } else {
+                p.pos2  = {(tw - s2.x) * 0.5f, 0};
+                p.size2 = s2;
+                p.pos1  = {(tw - s1.x) * 0.5f, s2.y};
+                p.size1 = s1;
+            }
+            break;
+        }
+        case DisplayLayout::SideBySide: {
+            float scale = fit(avail.x, avail.y, n1.x + n2.x, std::max(n1.y, n2.y));
+            ImVec2 s1 = {n1.x * scale, n1.y * scale};
+            ImVec2 s2 = {n2.x * scale, n2.y * scale};
+            float th = std::max(s1.y, s2.y);
+            p.total_size = {s1.x + s2.x, th};
+            p.pos1  = {0,    (th - s1.y) * 0.5f};
+            p.size1 = s1;
+            p.pos2  = {s1.x, (th - s2.y) * 0.5f};
+            p.size2 = s2;
+            break;
+        }
+        case DisplayLayout::BigTopLittleBottom:
+        case DisplayLayout::BigBottomLittleTop: {
+            // Big screen gets 75% of height, little gets 25%
+            float big_h  = avail.y * 0.75f;
+            float lil_h  = avail.y * 0.25f;
+            bool big_is_top = (layout == DisplayLayout::BigTopLittleBottom);
+            ImVec2 nb = big_is_top ? n1 : n2;
+            ImVec2 nl = big_is_top ? n2 : n1;
+            float scale_b = fit(avail.x, big_h, nb.x, nb.y);
+            float scale_l = fit(avail.x, lil_h, nl.x, nl.y);
+            ImVec2 sb = {nb.x * scale_b, nb.y * scale_b};
+            ImVec2 sl = {nl.x * scale_l, nl.y * scale_l};
+            float tw = std::max(sb.x, sl.x);
+            p.total_size = {tw, sb.y + sl.y};
+            if (big_is_top) {
+                p.pos1  = {(tw - sb.x) * 0.5f, 0};     p.size1 = sb;
+                p.pos2  = {(tw - sl.x) * 0.5f, sb.y};  p.size2 = sl;
+            } else {
+                p.pos2  = {(tw - sb.x) * 0.5f, 0};     p.size2 = sb;
+                p.pos1  = {(tw - sl.x) * 0.5f, sb.y};  p.size1 = sl;
+            }
+            break;
+        }
+    }
+    return p;
+}
+
+struct display_pointer_position {
+    i32 x{-1};
+    i32 y{-1};
+    bool inside{};
+};
+
+static display_pointer_position map_display_pointer(ImVec2 pointer, ImVec2 image_min, ImVec2 image_size,
+    ImVec2 uv0, ImVec2 uv1, u32 texture_width, u32 texture_height) {
+    if (image_size.x <= 0 || image_size.y <= 0 || !texture_width || !texture_height) return {};
+    const float local_x = pointer.x - image_min.x;
+    const float local_y = pointer.y - image_min.y;
+    if (local_x < 0 || local_y < 0 || local_x >= image_size.x || local_y >= image_size.y) return {};
+
+    const float source_x = uv0.x + local_x * (uv1.x - uv0.x) / image_size.x;
+    const float source_y = uv0.y + local_y * (uv1.y - uv0.y) / image_size.y;
+    return {
+        .x = static_cast<i32>(source_x * texture_width),
+        .y = static_cast<i32>(source_y * texture_height),
+        .inside = true,
+    };
+}
+
+static void render_dual_screens(full_system *fsys, ImGuiIO& io, void *nearest_sampler,
+                                 ImVec2 content_origin, const DualScreenPlacement& pl, bool btn_down)
+{
+    // Screen 1 (top / primary — no touch)
+    ImGui::SetCursorScreenPos({content_origin.x + pl.pos1.x, content_origin.y + pl.pos1.y});
+    bool nn = fsys->output.nearest_neighbor || fsys->output2.nearest_neighbor;
+    if (nn) push_nearest_sampler(nearest_sampler);
+    ImGui::Image(fsys->output.backbuffer_texture.for_image(fsys->output.nearest_neighbor), pl.size1,
+                 fsys->output.with_overscan.uv0, fsys->output.with_overscan.uv1);
+
+    // Screen 2 (bottom / touch screen)
+    ImGui::SetCursorScreenPos({content_origin.x + pl.pos2.x, content_origin.y + pl.pos2.y});
+    ImGui::Image(fsys->output2.backbuffer_texture.for_image(fsys->output2.nearest_neighbor), pl.size2,
+                 fsys->output2.with_overscan.uv0, fsys->output2.with_overscan.uv1);
+    if (nn) pop_sampler();
+
+    if (fsys->io.touchscreen.vec && pl.size2.x > 0 && pl.size2.y > 0) {
+        const display_pointer_position pointer = map_display_pointer(io.MousePos,
+            {content_origin.x + pl.pos2.x, content_origin.y + pl.pos2.y}, pl.size2,
+            fsys->output2.with_overscan.uv0, fsys->output2.with_overscan.uv1,
+            fsys->output2.backbuffer_texture.width, fsys->output2.backbuffer_texture.height);
+        fsys->update_touch(pointer.x, pointer.y, btn_down);
+    }
+}
+
+static void render_debugger_widget(debugger_widget &widget);  // defined later in this file
+
+// Light-gun aiming reticle: a ringed crosshair drawn at the cursor over a game that has a gun attached
+// (the OS arrow is hidden). Red outer + white inner give contrast on any scene.
+static void draw_lightgun_crosshair(ImVec2 p)
+{
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    const float R = 13.0f, gap = 4.0f, tick = 7.0f;
+    const ImU32 red = IM_COL32(255, 40, 40, 235);
+    const ImU32 white = IM_COL32(255, 255, 255, 235);
+    dl->AddCircle(p, R, red, 24, 2.0f);
+    dl->AddCircle(p, R, white, 24, 1.0f);
+    // four ticks from the ring toward centre, leaving a small gap at the middle
+    dl->AddLine({p.x, p.y - R - tick}, {p.x, p.y - gap}, red, 2.0f);
+    dl->AddLine({p.x, p.y + R + tick}, {p.x, p.y + gap}, red, 2.0f);
+    dl->AddLine({p.x - R - tick, p.y}, {p.x - gap, p.y}, red, 2.0f);
+    dl->AddLine({p.x + R + tick, p.y}, {p.x + gap, p.y}, red, 2.0f);
+    dl->AddCircleFilled(p, 1.5f, white);
+}
+
+// Hardware (OS) crosshair cursor for light-gun aiming -- a real SDL cursor, so it tracks the mouse with
+// zero latency instead of lagging a frame behind like an ImGui-drawn overlay. Built once as a 32x32 RGBA
+// ringed crosshair (matching draw_lightgun_crosshair), hotspot at centre. Returns null if creation fails.
+static SDL_Cursor* get_gun_cursor()
+{
+    static bool tried = false;
+    static SDL_Cursor* cur = nullptr;
+    if (tried) return cur;
+    tried = true;
+    const int S = 32, C = 16;
+    SDL_Surface* surf = SDL_CreateSurface(S, S, SDL_PIXELFORMAT_RGBA32);
+    if (!surf) return nullptr;
+    Uint32* px = static_cast<Uint32*>(surf->pixels);
+    const int pitch = surf->pitch / 4;
+    auto put = [&](int x, int y, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+        if (x < 0 || y < 0 || x >= S || y >= S) return;
+        px[y * pitch + x] = (Uint32)r | ((Uint32)g << 8) | ((Uint32)b << 16) | ((Uint32)a << 24); // RGBA32 (LE)
+    };
+    for (int i = 0; i < S * S; i++) px[i] = 0; // transparent
+    for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) {
+        float dx = x - C + 0.5f, dy = y - C + 0.5f, d = std::sqrt(dx * dx + dy * dy);
+        if (d >= 11.5f && d <= 13.5f) put(x, y, 255, 40, 40, 235); // red ring
+        if (d >= 12.0f && d <= 12.8f) put(x, y, 255, 255, 255, 235); // white highlight
+    }
+    for (int t = 5; t <= 12; t++) { // four ticks (gap at centre)
+        put(C, C - t, 255, 40, 40, 235); put(C, C + t, 255, 40, 40, 235);
+        put(C - t, C, 255, 40, 40, 235); put(C + t, C, 255, 40, 40, 235);
+    }
+    put(C, C, 255, 255, 255, 255); // centre dot
+    cur = SDL_CreateColorCursor(surf, C, C);
+    SDL_DestroySurface(surf);
+    return cur;
+}
+
+// SDL's cursor is global and nothing else in the app ever sets it, so a crosshair left in place outlives the
+// light gun: unplug the gun (or just move off the game) and the pointer stays a crosshair everywhere, for the
+// rest of the session. Only touch SDL on a transition, so ImGui keeps managing the cursor the rest of the time.
+static void want_gun_cursor(bool want)
+{
+    static bool active = false;
+    if (want == active) return;
+    if (want) {
+        SDL_Cursor* gc = get_gun_cursor();
+        if (!gc) return; // no hardware cursor: caller falls back to the drawn overlay
+        SDL_SetCursor(gc);
+    } else {
+        SDL_SetCursor(SDL_GetDefaultCursor());
+    }
+    active = want;
+}
+
+// A light-gun button's effective binding: the user's custom binding, or a default mouse button when unset
+// (trigger->left, Start->right, Reload->middle). def_mouse < 0 means "no default" (unbound = off).
+static Binding lg_effective_binding(AppSettings& s, const char* action, int def_mouse) {
+    Binding b = s.get_hotkey(action);
+    if (b.is_none() && def_mouse >= 0) b = Binding::make_mouse_button(def_mouse);
+    return b;
+}
+static bool lg_button_held(AppSettings& s, const char* action, int def_mouse) {
+    Binding b = lg_effective_binding(s, action, def_mouse);
+    return !b.is_none() && b.is_held();
+}
+
+static void update_display_pointer_devices(full_system *fsys, AppSettings &settings,
+    const display_pointer_position &pointer, bool hovered, bool button_down, bool handle_touch) {
+    if (handle_touch) fsys->update_touch(pointer.x, pointer.y, button_down);
+
+    bool gun_hovered = false;
+    if (fsys->io.lightgun.vec && fsys->io.lightgun.get().connected) {
+        const bool reload = lg_button_held(settings, "lg_reload", 2) || fsys->gun_virtual.reload;
+        const bool trigger = lg_button_held(settings, "lg_trigger", 0) || fsys->gun_virtual.trigger || reload;
+        const bool start = lg_button_held(settings, "lg_start", 1) || fsys->gun_virtual.start;
+        const bool b = lg_button_held(settings, "lg_b", -1) || fsys->gun_virtual.b;
+        const i32 x = hovered && pointer.inside && !reload ? pointer.x : -1;
+        const i32 y = hovered && pointer.inside && !reload ? pointer.y : -1;
+        fsys->update_lightgun(x, y, trigger, start, b);
+        JSM_LIGHTGUN &gun = fsys->io.lightgun.get().lightgun;
+        gun.aim.up = fsys->gun_virtual.up;
+        gun.aim.down = fsys->gun_virtual.down;
+        gun.aim.left = fsys->gun_virtual.left;
+        gun.aim.right = fsys->gun_virtual.right;
+        gun_hovered = hovered && pointer.inside;
+        if (gun_hovered && !get_gun_cursor()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+            draw_lightgun_crosshair(ImGui::GetIO().MousePos);
+        }
+    }
+    want_gun_cursor(gun_hovered);
+    // Always publish, even while captured -- with valid=false. Capture switches the guest to the
+    // relative/poll path, and the device only asks the poll callback for a delta when the
+    // absolute position is NOT valid.
+    fsys->update_mouse(pointer.x, pointer.y, button_down, pointer.inside && !g_mouse_captured);
+}
+
+static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io, void *nearest_sampler, AppSettings& settings, const char* core_key, bool handle_touch = true, ImTextureID hw_tex = 0)
+{
+    if (!fsys || !fsys->sys) return {{},{}};
+    ImVec2 win_pos{}, win_size{};
+
+    bool composite = fsys->uses_composite_layout();
+
+    // Native 100% sizes for primary screen and (if composite) secondary screen
+    ImVec2 n1 = fsys->output_size();
+    ImVec2 n2 = {};
+    if (fsys->has_second_display() && fsys->output2.display)
+        n2 = {fsys->output2.with_overscan.x_size, fsys->output2.with_overscan.y_size};
+
+    // In composite mode the native window size is the 100% bounding box of both screens.
+    // Do NOT use compute_dual_layout for this — that function fits to an available area;
+    // passing a huge avail gives a huge scaled result, not the 1x natural size.
+    ImVec2 native = n1;
+    if (composite && n2.x > 0 && n2.y > 0) {
+        switch (fsys->current_layout) {
+            case DisplayLayout::SideBySide:
+                native = {n1.x + n2.x, std::max(n1.y, n2.y)};
+                break;
+            default: // TopBottom, Swapped, BigTop, BigBottom all stack vertically
+                native = {std::max(n1.x, n2.x), n1.y + n2.y};
+                break;
+        }
+    }
+
+    const ImGuiStyle& style = ImGui::GetStyle();
+    float bottom_ctrl_h = ImGui::GetFrameHeightWithSpacing();  // NN + hide_overscan row
+    for (auto& pw : fsys->present_widgets) {
+        if (pw.widget.kind == JSMD_radiogroup)
+            bottom_ctrl_h += ImGui::GetTextLineHeightWithSpacing() * 3.0f;
+        else
+            bottom_ctrl_h += ImGui::GetFrameHeightWithSpacing();
+    }
+    float deco_h = ImGui::GetFrameHeight()                  // title bar
+                 + style.WindowPadding.y * 2.0f             // top + bottom padding
+                 + ImGui::GetFrameHeightWithSpacing()       // top controls row (100%, layout)
+                 + ImGui::GetTextLineHeightWithSpacing()    // status message row
+                 + (g_perf_lines[0][0] ? ImGui::GetTextLineHeightWithSpacing() * 2.0f : 0.0f) // performance lines
+                 + bottom_ctrl_h                            // bottom display controls
+#ifndef NDEBUG
+                 + ImGui::GetTextLineHeightWithSpacing()    // COORDS row (debug only)
+#endif
+                 ;
+
+    // Build title — composite mode drops the per-screen label, SeparateWindows keeps "Top".
+    // The machine's name leads (an Xbox game disc's own title, else the bundle's; the ### id stays
+    // label-only so saved window placement survives loading a different machine).
+    char window_title[384];
+    char name_prefix[128] = "";
+    if (const std::string &name = fsys->display_name(); !name.empty())
+        snprintf(name_prefix, sizeof(name_prefix), "%s — ", name.c_str());
+    // Guest fps — the game's own frame rate, distinct from the host-side FPS figure.
+    // PC: keyed off Glide buffer swaps. DC: STARTRENDER submissions via holly.render_frame_seq,
+    // exponentially smoothed and advanced only when the guest submits a new render.
+    char guest_fps_text[40] = "";
+    if (pc_glide_guest_fps_show && fsys->sys && jsm::pc_system(fsys->sys->kind)) {
+        snprintf(guest_fps_text, sizeof(guest_fps_text), "  |  Guest: %.1f", pc_glide_guest_fps);
+    }
+#if EMUSYNE_HAS_CORE(dreamcast)
+    else if (fsys->sys && fsys->sys->kind == jsm::systems::DREAMCAST) {
+        static double dc_guest_fps = 0.0;
+        static u64 fps_window_ns = 0, fps_window_seq = 0;
+        const u64 seq = static_cast<DREAMCAST::core *>(fsys->sys)->holly.render_frame_seq;
+        const u64 now = SDL_GetTicksNS();
+        if (!fps_window_ns || seq < fps_window_seq) {          // first sample or a core reset rewound seq
+            fps_window_ns = now; fps_window_seq = seq;
+        } else if (now > fps_window_ns && seq > fps_window_seq) {
+            const double instant = static_cast<double>(seq - fps_window_seq) * 1e9 /
+                                   static_cast<double>(now - fps_window_ns);
+            dc_guest_fps = dc_guest_fps <= 0.0 ? instant : dc_guest_fps * 0.85 + instant * 0.15;
+            fps_window_ns = now; fps_window_seq = seq;
+        }
+        if (dc_guest_fps > 0.0)
+            snprintf(guest_fps_text, sizeof(guest_fps_text), "  |  Guest: %.1f", dc_guest_fps);
+    }
+#endif
+    // This is guest cycles per host second, including emulation/rendering time;
+    // it is throughput, not the guest CPU's configured clock frequency.
+    char guest_mhz_text[64] = "";
+    if (fsys->guest_mhz_available && fsys->actual_guest_busy >= 0.0)
+        snprintf(guest_mhz_text, sizeof(guest_mhz_text), "  |  CPU throughput: %.1f MHz (busy %.0f%%)",
+                 fsys->actual_guest_mhz, fsys->actual_guest_busy);
+    else if (fsys->guest_mhz_available)
+        snprintf(guest_mhz_text, sizeof(guest_mhz_text), "  |  CPU throughput: %.1f MHz",
+                 fsys->actual_guest_mhz);
+    if (g_perf_lines[0][0]) {
+        // The performance lines under the display carry the figures.
+        snprintf(window_title, sizeof(window_title), "%s%s###%s", name_prefix, fsys->sys->label, fsys->sys->label);
+    } else if (!composite && fsys->has_second_display() && fsys->output.display && fsys->output.display->label[0]) {
+        snprintf(window_title, sizeof(window_title), "%s%s %s  |  FPS: %.1f%s%s###%s_%s",
+                 name_prefix, fsys->sys->label, fsys->output.display->label,
+                 fsys->actual_fps, guest_fps_text, guest_mhz_text,
+                 fsys->sys->label, fsys->output.display->label);
+    } else {
+        snprintf(window_title, sizeof(window_title), "%s%s  |  FPS: %.1f%s%s###%s",
+                 name_prefix, fsys->sys->label, fsys->actual_fps, guest_fps_text,
+                 guest_mhz_text, fsys->sys->label);
+    }
+
+    // On first appearance open at the saved per-system zoom, no larger than the main window.
+    // The window is held within the main window's work area after that too.
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    if (native.x > 0 && native.y > 0) {
+        float zoom = settings.get_play_window_zoom(fsys->sys->kind);
+        bool locked_1to1 = false;
+#ifdef _WIN32
+        locked_1to1 = jsm::pc_system(fsys->sys->kind) && core_key &&
+                      settings.get_core_option(core_key, "lock_1to1", 0);
+        if (locked_1to1) zoom = 1.0f;
+#endif
+        const float fit = std::min((work.x - style.WindowPadding.x * 2.0f) / native.x, (work.y - deco_h) / native.y);
+        if (!locked_1to1 && fit > 0.0f) zoom = std::min(zoom, fit);
+        ImGui::SetNextWindowSize(
+            ImVec2(native.x * zoom + style.WindowPadding.x * 2.0f, native.y * zoom + deco_h),
+            ImGuiCond_Appearing);
+    }
+    if (work.x > 0.0f && work.y > 0.0f) ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), work);
+
+    if (ImGui::Begin(window_title, nullptr,
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        win_pos  = ImGui::GetWindowPos();
+        win_size = ImGui::GetWindowSize();
+        bool window_appearing = ImGui::IsWindowAppearing();
+        bool reset_zoom_clicked = false;
+#ifdef _WIN32
+        // VGA mode changes alter image scale without a user resize. Do not save
+        // that temporary ratio as the zoom for the next window appearance.
+        bool save_pc_resize = false;
+        if (jsm::pc_system(fsys->sys->kind)) {
+            ImGuiStorage *state = ImGui::GetStateStorage();
+            const auto width_id=ImGui::GetID("pc_last_window_width");
+            const auto height_id=ImGui::GetID("pc_last_window_height");
+            const auto native_width_id=ImGui::GetID("pc_last_native_width");
+            const auto native_height_id=ImGui::GetID("pc_last_native_height");
+            const auto resize_id=ImGui::GetID("pc_user_resize_pending");
+            bool pending=state->GetBool(resize_id);
+            if(window_appearing || state->GetFloat(native_width_id)!=native.x ||
+               state->GetFloat(native_height_id)!=native.y) pending=false;
+            else if(ImGui::IsMouseDown(0) && (state->GetFloat(width_id)!=win_size.x ||
+                                             state->GetFloat(height_id)!=win_size.y)) pending=true;
+            save_pc_resize=pending && !ImGui::IsMouseDown(0);
+            state->SetBool(resize_id,pending && !save_pc_resize);
+            state->SetFloat(width_id,win_size.x);state->SetFloat(height_id,win_size.y);
+            state->SetFloat(native_width_id,native.x);state->SetFloat(native_height_id,native.y);
+        }
+#endif
+
+        // 1:1 lock: while enabled, a guest video-mode switch resizes the window to the new
+        // native size instead of scaling the new mode into the old window.
+        if (core_key && settings.get_core_option(core_key, "lock_1to1", 0) &&
+            native.x > 0.0f && native.y > 0.0f) {
+            static float last_native_w = 0.0f, last_native_h = 0.0f;
+            if ((native.x != last_native_w || native.y != last_native_h) && !window_appearing) {
+                ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
+                settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
+                reset_zoom_clicked = true;
+            }
+            last_native_w = native.x;
+            last_native_h = native.y;
+        }
+
+        // Layout controls — shown whenever a second display exists
+        if (fsys->has_second_display()) {
+            if (ImGui::Button(display_layout_name(fsys->current_layout))) {
+                fsys->cycle_layout();
+                fsys->save_layout_settings(settings);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to cycle layout");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("F1")) {
+                fsys->set_layout(fsys->fav_layout[0]);
+                fsys->save_layout_settings(settings);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", display_layout_name(fsys->fav_layout[0]));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("F2")) {
+                fsys->set_layout(fsys->fav_layout[1]);
+                fsys->save_layout_settings(settings);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", display_layout_name(fsys->fav_layout[1]));
+        }
+
+        // Available content area (minus reserved rows)
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        avail.y -= ImGui::GetTextLineHeightWithSpacing();        // status message row (always reserved)
+        if (g_perf_lines[0][0]) avail.y -= ImGui::GetTextLineHeightWithSpacing() * 2.0f; // performance lines
+        avail.y -= bottom_ctrl_h;                               // NN + hide_overscan + present_widgets
+#ifndef NDEBUG
+        avail.y -= ImGui::GetTextLineHeightWithSpacing();        // COORDS row (debug only)
+#endif
+
+        float scale = 1.0f;
+        i32 native_x = 0, native_y = 0;
+        bool btn_down = ImGui::IsMouseDown(0);
+
+        if (composite && n2.x > 0 && n2.y > 0) {
+            // ── Composite: both screens drawn inside this one window ─────────
+            DualScreenPlacement pl = compute_dual_layout(fsys->current_layout, avail, n1, n2);
+            ImVec2 content_origin = ImGui::GetCursorScreenPos();
+            render_dual_screens(fsys, io, nearest_sampler, content_origin, pl, btn_down);
+            // Advance cursor past the composite block so the status row renders below
+            ImGui::SetCursorScreenPos({content_origin.x, content_origin.y + pl.total_size.y});
+            if (native.x > 0 && native.y > 0)
+                scale = std::min(avail.x / native.x, avail.y / native.y);
+        } else {
+            // ── Single screen (SeparateWindows mode or no second display) ────
+            if (native.x > 0.0f && native.y > 0.0f)
+                scale = std::min(avail.x / native.x, avail.y / native.y);
+            if (scale <= 0.0f) scale = 1.0f;
+
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0,0});
+            if (fsys->output.nearest_neighbor) push_nearest_sampler(nearest_sampler);
+            // DC HW renderer: draw its offscreen target directly (no VRAM round-trip / display lag).
+            ImTextureRef game_tex = fsys->output.backbuffer_texture.for_image(fsys->output.nearest_neighbor);
+            ImVec2 g_uv0 = fsys->output_uv0(), g_uv1 = fsys->output_uv1();
+            if (hw_tex) { game_tex = hw_tex; g_uv0 = ImVec2(0, 0); g_uv1 = ImVec2(1, 1); }
+            const bool perceptual_color = dreamcast_perceptual_color_enabled(fsys);
+            begin_perceptual_color(perceptual_color);
+            ImGui::ImageButton("RENDER GAME", game_tex,
+                               ImVec2(native.x * scale, native.y * scale), g_uv0, g_uv1);
+            g_play_pixels_per_frame_pixel = scale * io.DisplayFramebufferScale.y;
+            end_perceptual_color(perceptual_color);
+            if (fsys->output.nearest_neighbor) pop_sampler();
+            ImGui::PopStyleVar();
+
+            ImVec2 img_min = ImGui::GetItemRectMin();
+            ImVec2 img_size = ImGui::GetItemRectSize();
+            const display_pointer_position pointer = map_display_pointer(io.MousePos, img_min, img_size,
+                fsys->output_uv0(), fsys->output_uv1(), fsys->output.backbuffer_texture.width,
+                fsys->output.backbuffer_texture.height);
+            native_x = pointer.x;
+            native_y = pointer.y;
+            update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, handle_touch);
+        }
+
+        if (scale <= 0.0f) scale = 1.0f;
+        if (!reset_zoom_clicked && !window_appearing && native.x > 0.0f && native.y > 0.0f && !ImGui::IsMouseDown(0)
+#ifdef _WIN32
+            && (!jsm::pc_system(fsys->sys->kind) || save_pc_resize)
+#endif
+            ) {
+            float saved_zoom = settings.get_play_window_zoom(fsys->sys->kind);
+            if (scale > saved_zoom + 0.01f || scale < saved_zoom - 0.01f)
+                settings.set_play_window_zoom(fsys->sys->kind, scale);
+        }
+
+        // Status message row — space always reserved; text fades over 3 s then clears
+        if (fsys->status_msg[0]) {
+            double elapsed = ImGui::GetTime() - fsys->status_msg_time;
+            if (elapsed < 3.0) {
+                float alpha = (elapsed > 2.0) ? (float)(1.0 - (elapsed - 2.0)) : 1.0f;
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 1.0f, 0.8f, alpha));
+                ImGui::TextUnformatted(fsys->status_msg);
+                ImGui::PopStyleColor();
+            } else {
+                fsys->status_msg[0] = '\0';
+                ImGui::NewLine();
+            }
+        } else {
+            ImGui::NewLine();
+        }
+        if (g_perf_lines[0][0]) {
+            ImGui::TextUnformatted(g_perf_lines[0]);
+            ImGui::TextUnformatted(g_perf_lines[1]);
+        }
+
+        // Bottom display controls: 100%, NN, hide overscan, core-specific present_widgets
+        {
+            if (ImGui::Button("100%##bottom")) {
+                settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
+                if (native.x > 0 && native.y > 0)
+                    ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
+                reset_zoom_clicked = true;
+            }
+            ImGui::SameLine();
+            {
+                bool lock11 = core_key && settings.get_core_option(core_key, "lock_1to1", 0) != 0;
+                if (ImGui::Checkbox("1:1", &lock11)) {
+                    if (core_key) settings.set_core_option(core_key, "lock_1to1", lock11 ? 1 : 0);
+                    if (lock11 && native.x > 0 && native.y > 0) {
+                        settings.set_play_window_zoom(fsys->sys->kind, 1.0f);
+                        ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
+                        reset_zoom_clicked = true;
+                    }
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Pin the window to the guest's native size:\n"
+                                      "video mode changes resize the window to match.");
+            }
+            ImGui::SameLine();
+            if (fsys->sys->kind == jsm::systems::XBOX && core_key) {
+                // The Xbox's scaling to this window (show_host_display).
+                static const char *const scaling_names[] = {"Sharp bilinear", "Bilinear", "Nearest neighbour"};
+                const int scaling = std::clamp(xbox_scaling(settings), 0, 2);
+                ImGui::SetNextItemWidth(ImGui::CalcTextSize("Nearest neighbour").x + ImGui::GetFrameHeight() * 1.5f);
+                if (ImGui::BeginCombo("Scaling", scaling_names[scaling])) {
+                    for (int n = 0; n < 3; ++n)
+                        if (ImGui::Selectable(scaling_names[n], n == scaling)) set_xbox_scaling_setting(settings, n);
+                    ImGui::EndCombo();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Sharp bilinear: crisp pixels, edges a screen pixel wide where the scale is not whole.\n"
+                                      "Bilinear: smooth. Nearest neighbour: blocks, uneven where the scale is not whole.");
+            } else {
+                bool nn = fsys->output.nearest_neighbor;
+                if (ImGui::Checkbox("Nearest Neighbor", &nn)) {
+                    fsys->output.nearest_neighbor = nn;
+                    if (core_key) settings.set_core_option(core_key, "nearest_neighbor", nn ? 1 : 0);
+                }
+            }
+            // The Xbox draws its 3D at a multiple of its own resolution, following this window's size
+            // (follow_xbox_render_scale).
+            if (fsys->sys->kind == jsm::systems::XBOX && core_key) {
+                ImGui::SameLine();
+                // The option's values (xbox_catalog.cpp); chosen here, the game's own (its settings id).
+                // A game's own (Default: every game's, the Settings window's Render scale), or with no game every game's.
+                static const char *const scale_names[] = {"Default", "Auto (Performance)", "Auto (Quality)", "1x", "1.5x", "1.67x",
+                                                          "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
+                static const i32 scale_values[] = {-1, 0, XBOX::render_scale_auto_quality, 1, 109, 110, 2, 3, 4, 5, 6, 7, 8};
+                const std::string &game_id = xbox_game_id(fsys);
+                const i32 chosen = xbox_render_scale_setting(settings, game_id);
+                const std::string preview = xbox_render_scale_name(settings, game_id, chosen);
+                ImGui::SetNextItemWidth(ImGui::CalcTextSize("Default: Performance (1.67x)").x + ImGui::GetFrameHeight() * 1.5f);
+                if (ImGui::BeginCombo(game_id.empty() ? "Render scale (all games)" : "Render scale (this game)", preview.c_str())) {
+                    for (size_t n = game_id.empty() ? 1 : 0; n < std::size(scale_values); ++n)
+                        if (ImGui::Selectable(scale_names[n], scale_values[n] == chosen))
+                            set_xbox_render_scale_setting(settings, game_id, scale_values[n]);
+                    ImGui::EndCombo();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The 3D's size as a multiple of the Xbox's resolution, for this game.\n"
+                                      "Default: the Render scale every game takes (Settings).\n"
+                                      "Auto (Performance): this window's own pixels, to the nearest sixth over them.\n"
+                                      "Auto (Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers them.\n"
+                                      "Either goes a step lower while the GPU cannot keep up. 1x-8x: fixed, however the GPU copes.");
+            }
+            if (!composite && fsys->can_hide_overscan()) {
+                ImGui::SameLine();
+                bool ho = fsys->output.hide_overscan;
+                if (ImGui::Checkbox("Hide Overscan", &ho)) {
+                    fsys->output.hide_overscan = ho;
+                    if (core_key) settings.set_core_option(core_key, "hide_overscan", ho ? 1 : 0);
+                }
+            }
+            for (auto& pw : fsys->present_widgets) {
+                u32 old_val = (pw.widget.kind == JSMD_radiogroup)
+                    ? pw.widget.radiogroup.value : pw.widget.checkbox.value;
+                render_debugger_widget(pw.widget);
+                u32 new_val = (pw.widget.kind == JSMD_radiogroup)
+                    ? pw.widget.radiogroup.value : pw.widget.checkbox.value;
+                if (new_val != old_val && core_key)
+                    settings.set_core_option(core_key, pw.ini_key, (i32)new_val);
+            }
+            // Clear host-side virtual gun latches after unplugging the device.
+            if (!fsys->io.lightgun.vec || !fsys->io.lightgun.get().connected)
+                fsys->gun_virtual = {};
+        }
+
+#ifndef NDEBUG
+        if (native_x < 0 || native_y < 0)
+            ImGui::Text("COORDS: invalid");
+        else
+            ImGui::Text("COORDS: %d %d", native_x, native_y);
+#endif
+    }
+    ImGui::End();
+    return {win_pos, win_size};
+}
+
+static void render_emu_window2(full_system *fsys, ImGuiIO& io, void *nearest_sampler, AppSettings& settings, ImVec2 sibling_pos, ImVec2 sibling_size)
+{
+    if (!fsys || !fsys->sys || !fsys->has_second_display()) return;
+
+    auto &out = fsys->output2;
+    if (!out.display || !out.backbuffer_backer) return;
+
+    ImVec2 native = {out.with_overscan.x_size, out.with_overscan.y_size};
+    const ImGuiStyle& style = ImGui::GetStyle();
+    float deco_h = ImGui::GetFrameHeight()
+                 + style.WindowPadding.y * 2.0f
+                 + ImGui::GetFrameHeightWithSpacing()
+                 + ImGui::GetTextLineHeightWithSpacing()
+#ifndef NDEBUG
+                 + ImGui::GetTextLineHeightWithSpacing()
+#endif
+                 ;
+
+    char window_title[256];
+    char name_prefix[128] = ""; // see the primary play window: the machine's name leads, id stays label-only
+    if (const std::string &name = fsys->display_name(); !name.empty())
+        snprintf(name_prefix, sizeof(name_prefix), "%s — ", name.c_str());
+    snprintf(window_title, sizeof(window_title), "%s%s %s###%s_%s",
+             name_prefix, fsys->sys->label, out.display->label,
+             fsys->sys->label, out.display->label);
+
+    // As the main display's window: no larger than the main window (render_emu_window).
+    const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    if (native.x > 0 && native.y > 0) {
+        float zoom = settings.get_play_window_zoom(fsys->sys->kind);
+        const float fit = std::min((work.x - style.WindowPadding.x * 2.0f) / native.x, (work.y - deco_h) / native.y);
+        if (fit > 0.0f) zoom = std::min(zoom, fit);
+        if (sibling_size.x > 0)
+            ImGui::SetNextWindowPos(
+                ImVec2(sibling_pos.x + sibling_size.x + 4, sibling_pos.y),
+                ImGuiCond_Appearing);
+        ImGui::SetNextWindowSize(
+            ImVec2(native.x * zoom + style.WindowPadding.x * 2.0f, native.y * zoom + deco_h),
+            ImGuiCond_Appearing);
+    }
+    if (work.x > 0.0f && work.y > 0.0f) ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), work);
+
+    if (ImGui::Begin(window_title, nullptr,
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        avail.y -= ImGui::GetTextLineHeightWithSpacing();
+#ifndef NDEBUG
+        avail.y -= ImGui::GetTextLineHeightWithSpacing();
+#endif
+        float scale = 1.0f;
+        if (native.x > 0.0f && native.y > 0.0f)
+            scale = std::min(avail.x / native.x, avail.y / native.y);
+        if (scale <= 0.0f) scale = 1.0f;
+
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0,0});
+        if (out.nearest_neighbor) push_nearest_sampler(nearest_sampler);
+        ImGui::ImageButton("RENDER GAME 2", out.backbuffer_texture.for_image(out.nearest_neighbor),
+                           ImVec2(native.x * scale, native.y * scale),
+                           out.with_overscan.uv0, out.with_overscan.uv1);
+        if (out.nearest_neighbor) pop_sampler();
+        ImGui::PopStyleVar();
+
+        ImVec2 img_min = ImGui::GetItemRectMin();
+        ImVec2 img_size = ImGui::GetItemRectSize();
+        const display_pointer_position pointer = map_display_pointer(io.MousePos, img_min, img_size,
+            out.with_overscan.uv0, out.with_overscan.uv1, out.backbuffer_texture.width,
+            out.backbuffer_texture.height);
+        i32 native_x = pointer.x;
+        i32 native_y = pointer.y;
+        bool btn_down = ImGui::IsMouseDown(0);
+        fsys->update_touch(native_x, native_y, btn_down);
+        fsys->update_mouse(native_x, native_y, btn_down, pointer.inside && !g_mouse_captured);
+
+        if (ImGui::Button("100%##win2")) {
+            if (native.x > 0 && native.y > 0)
+                ImGui::SetWindowSize(ImVec2(native.x + style.WindowPadding.x * 2.0f, native.y + deco_h));
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Nearest Neighbor", &out.nearest_neighbor);
+#ifndef NDEBUG
+        if (native_x < 0 || native_y < 0)
+            ImGui::Text("COORDS: invalid");
+        else
+            ImGui::Text("COORDS: %d %d", native_x, native_y);
+#endif
+    }
+    ImGui::End();
+}
+
+static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_sampler,
+    AppSettings &settings, bool menu_visible, ImTextureID hw_tex = 0)
+{
+    if (!fsys || !fsys->sys) return;
+
+    // Reserve the top menu strip only while the menu is shown; when it auto-hides, use the whole screen so
+    // the emu (incl. dual-screen NDS layouts) fills it fully.
+    float menu_h = menu_visible ? ImGui::GetFrameHeight() : 0.0f;
+    float avail_w = io.DisplaySize.x;
+    float avail_h = io.DisplaySize.y - menu_h;
+
+    ImGui::SetNextWindowPos(ImVec2(0, menu_h));
+    ImGui::SetNextWindowSize(ImVec2(avail_w, avail_h));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,    ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 1));
+    ImGui::Begin("##emu_fs", nullptr,
+                 ImGuiWindowFlags_NoDecoration  |
+                 ImGuiWindowFlags_NoMove        |
+                 ImGuiWindowFlags_NoScrollbar   |
+                 ImGuiWindowFlags_NoSavedSettings |
+                 ImGuiWindowFlags_NoBringToFrontOnFocus |
+                 ImGuiWindowFlags_NoNav);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+
+    bool btn_down = ImGui::IsMouseDown(0);
+
+    if (fsys->has_second_display() && fsys->output2.display && fsys->output2.with_overscan.x_size > 0) {
+        // ── Dual-screen composite layout ─────────────────────────────────────
+        ImVec2 n1 = fsys->output_size();
+        ImVec2 n2 = {fsys->output2.with_overscan.x_size, fsys->output2.with_overscan.y_size};
+        // SeparateWindows has no meaning in fullscreen — treat as TopBottom
+        DisplayLayout layout = fsys->current_layout;
+        if (layout == DisplayLayout::SeparateWindows)
+            layout = DisplayLayout::TopBottom;
+
+        DualScreenPlacement pl = compute_dual_layout(layout, {avail_w, avail_h}, n1, n2);
+        float off_x = floorf((avail_w - pl.total_size.x) * 0.5f);
+        float off_y = floorf((avail_h - pl.total_size.y) * 0.5f);
+        ImVec2 content_origin = {off_x, menu_h + off_y};
+
+        render_dual_screens(fsys, io, nearest_sampler, content_origin, pl, btn_down);
+
+        // Status overlay — bottom-left of the composite area
+        if (fsys->status_msg[0]) {
+            double elapsed = ImGui::GetTime() - fsys->status_msg_time;
+            if (elapsed < 3.0) {
+                float alpha = (elapsed > 2.0f) ? (float)(1.0 - (elapsed - 2.0)) : 1.0f;
+                ImGui::SetCursorScreenPos(ImVec2(off_x + 8.0f,
+                    menu_h + off_y + pl.total_size.y - ImGui::GetFrameHeight() - 4.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 1.0f, 0.8f, alpha));
+                ImGui::TextUnformatted(fsys->status_msg);
+                ImGui::PopStyleColor();
+            } else {
+                fsys->status_msg[0] = '\0';
+            }
+        }
+    } else {
+        // ── Single screen ─────────────────────────────────────────────────────
+        auto& v = fsys->should_hide_overscan()
+            ? fsys->output.without_overscan
+            : fsys->output.with_overscan;
+        float aspect = (v.y_size > 0.0f) ? (v.x_size / v.y_size) : (4.0f / 3.0f);
+        float img_w = avail_w;
+        float img_h = avail_w / aspect;
+        if (img_h > avail_h) { img_h = avail_h; img_w = avail_h * aspect; }
+        float off_x = floorf((avail_w - img_w) * 0.5f);
+        float off_y = floorf((avail_h - img_h) * 0.5f);
+        if (v.y_size > 0.0f) g_play_pixels_per_frame_pixel = img_h / v.y_size * io.DisplayFramebufferScale.y;
+
+        ImGui::SetCursorPos(ImVec2(off_x, off_y));
+        if (fsys->output.nearest_neighbor) push_nearest_sampler(nearest_sampler);
+        const bool perceptual_color = dreamcast_perceptual_color_enabled(fsys);
+        begin_perceptual_color(perceptual_color);
+        // A renderer's own image (the Xbox's display under dynamic timing) is the whole frame.
+        if (hw_tex)
+            ImGui::Image(hw_tex, ImVec2(img_w, img_h), ImVec2(0, 0), ImVec2(1, 1));
+        else
+            ImGui::Image(fsys->output.backbuffer_texture.for_image(fsys->output.nearest_neighbor),
+                         ImVec2(img_w, img_h),
+                         fsys->output_uv0(), fsys->output_uv1());
+        end_perceptual_color(perceptual_color);
+        if (fsys->output.nearest_neighbor) pop_sampler();
+        const display_pointer_position pointer = map_display_pointer(io.MousePos, ImGui::GetItemRectMin(),
+            ImGui::GetItemRectSize(), fsys->output_uv0(), fsys->output_uv1(),
+            fsys->output.backbuffer_texture.width, fsys->output.backbuffer_texture.height);
+        update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true);
+
+        // Status message overlay (bottom-left of the image)
+        if (fsys->status_msg[0]) {
+            double elapsed = ImGui::GetTime() - fsys->status_msg_time;
+            if (elapsed < 3.0) {
+                float alpha = (elapsed > 2.0f) ? (float)(1.0 - (elapsed - 2.0)) : 1.0f;
+                ImGui::SetCursorPos(ImVec2(off_x + 8.0f,
+                                           off_y + img_h - ImGui::GetFrameHeight() - 4.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 1.0f, 0.8f, alpha));
+                ImGui::TextUnformatted(fsys->status_msg);
+                ImGui::PopStyleColor();
+            } else {
+                fsys->status_msg[0] = '\0';
+            }
+        }
+    }
+
+    ImGui::End();
+}
+
+#define MEMORY_VIEW_DEFAULT_ENABLE 0
+#define EVENT_VIEWER_DEFAULT_ENABLE 0
+#define DISASM_VIEW_DEFAULT_ENABLE 0
+#define SOURCE_LIST_VIEW_DEFAULT_ENABLE 0
+#define IMAGE_VIEW_DEFAULT_ENABLE 0
+#define DBGLOG_VIEW_DEFAULT_ENABLE 0
+#define TRACE_VIEW_DEFAULT_ENABLE 0
+#define CONSOLE_VIEW_DEFAULT_ENABLE 0
+#define WAVEFORM_VIEW_DEFAULT_ENABLE 0
+
+int hexfilter(ImGuiInputTextCallbackData *data)
+{
+    u32 c = data->EventChar;
+    if (!(((c >= '0') && (c <= '9')) || ((c >= 'a') && (c <= 'f')) || ((c >= 'A') && (c <= 'F')))) return 1;
+
+    return 0;
+}
+
+void imgui_emusyne_app::render_memory_view() {
+    if (fsys && fsys->memory.view && fsys->debugger_setup) {
+        managed_window *mw = register_managed_window(0x30000, mwk_debug_memory, "Memory Viewer",
+                                                            MEMORY_VIEW_DEFAULT_ENABLE);
+        memory_view *mv = fsys->memory.view;
+        u32 num_modules = mv->num_modules();
+        if (mw->enabled && num_modules > 0) {
+            if (begin_managed_window(mw, "Memory Viewer")) {
+                // Dropdown, numeric input, table
+                static ImGuiComboFlags flags = 0;
+                char *module_names[50];
+                for (u32 i = 0; i < num_modules; i++) {
+                    memory_view_module *mm = mv->get_module(i);
+                    assert(mm);
+                    module_names[i] = mm->name;
+                }
+                int item_selected = mv->current_id;
+                if (ImGui::BeginCombo("Memory Select", module_names[mv->current_id], flags)) {
+                    for (int n = 0; n < num_modules; n++) {
+                        const bool is_selected = (item_selected == n);
+                        if (ImGui::Selectable(module_names[n], is_selected))
+                            item_selected = n;
+
+                        // Set the initial focus when opening the combo (scrolling + keyboard navigation focus)
+                        if (is_selected)
+                            ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+                u32 old_selected = mv->current_id;
+                mv->current_id = item_selected;
+                memory_view_module *mm = mv->get_module(mv->current_id);
+                if (old_selected != item_selected) {
+                    mv->display_start_addr &= (1 << (4 * mm->addr_digits)) - 1;
+                }
+
+
+                char format_string[20];
+                snprintf(format_string, 20, "%%0%dx", mm->addr_digits);
+
+                // Now get input
+                //ImGui::SameLine();
+                static char addr_str[18];
+                snprintf(addr_str, 18, format_string, mv->display_start_addr);
+                mm->input_buf = addr_str;
+                u32 old_entered_address = mv->display_start_addr;
+
+                ImGui::InputText("Addr", addr_str, 18, ImGuiInputTextFlags_CallbackCharFilter, &hexfilter, mm);
+                addr_str[mm->addr_digits] = 0;
+                u32 newly_entered_address = strtol(addr_str, nullptr, 16) & 0xFFFFFFF0;
+                mv->display_start_addr = newly_entered_address;
+                u32 entered_address_changed = mv->display_start_addr != old_entered_address;
+
+                u32 old_top_displayed_line = mv->display_start_addr << 4;
+
+                int item_selected_text = mm->text_views.current;
+                if (mm->text_views.num > 1) {
+                    if (ImGui::BeginCombo("Text Char. Set", mm->text_views.names[mm->text_views.current], flags)) {
+                        for (int n = 0; n < mm->text_views.num; n++) {
+                            const bool is_selected = (item_selected_text == n);
+                            if (ImGui::Selectable(mm->text_views.names[n], is_selected))
+                                item_selected_text = n;
+
+                            // Set the initial focus when opening the combo (scrolling + keyboard navigation focus)
+                            if (is_selected)
+                                ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    mm->text_views.current = item_selected_text;
+                }
+
+
+                // OK start clipper
+                static ImGuiTableFlags itflags =
+                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                        ImGuiTableFlags_BordersV | ImGuiTableFlags_SizingStretchProp;
+
+                if (ImGui::BeginTable("mem_view_table", 3, itflags)) {
+                    u32 top_displayed_line = 0xFFFFFFFF;
+                    ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
+                    ImGui::TableSetupColumn("Addr", ImGuiTableColumnFlags_None, mm->addr_digits);
+                    ImGui::TableSetupColumn("Data", ImGuiTableColumnFlags_None, 32 + 16);
+                    ImGui::TableSetupColumn("Text", ImGuiTableColumnFlags_None, 17);
+                    ImGui::TableHeadersRow();
+                    ImGuiListClipper clipper;
+                    u32 num_lines = ((mm->addr_end - mm->addr_start) + 1) >> 4;
+                    clipper.Begin(num_lines);
+                    char hex_buf[50];
+                    char ascii_buf[18];
+                    u32 old_end = 0;
+                    u32 j = 0;
+                    while (clipper.Step()) {
+                        if (j == 1) {
+                            if ((old_end == 1) && (clipper.DisplayStart == 1)) top_displayed_line = 0;
+                            else if (clipper.DisplayStart < top_displayed_line) top_displayed_line = clipper.DisplayStart;
+                        }
+
+                        old_end = clipper.DisplayEnd;
+                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                            u8 data_buf[16];
+                            u32 addr = (row << 4) - mm->addr_start;
+                            memory_view_get_line(mm, addr, reinterpret_cast<char *>(data_buf));
+                            hex_buf[0] = 0;
+                            ascii_buf[0] = 0;
+                            char *hp = hex_buf;
+                            char *ap = ascii_buf;
+                            for (u32 i = 0; i < 16; i++) {
+                                u32 db = data_buf[i];
+                                assert(db < 256);
+                                snprintf(hp, 50 - (i * 3), "%02X ", db);
+                                hp += 3;
+
+                                if (mm->render_ascii) {
+                                    db = mm->render_ascii(mm->render_ascii_ptr, item_selected_text, db);
+                                }
+                                else {
+                                    if ((db >= 32) && (db <= 126)) {
+
+                                    }
+                                    else {
+                                        db = '.';
+                                    }
+                                }
+                                snprintf(ap, 18 - i, "%c", db);
+                                ap++;
+                            }
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::Text(format_string, row << 4);
+
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::Text(" %s", hex_buf);
+
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text(" %s", ascii_buf);
+                        }
+                        j++;
+                    }
+                    top_displayed_line <<= 4;
+                    static u32 old_displayed_line_gui = 0;
+                    if (old_top_displayed_line != top_displayed_line) {
+                        // Address changed here...
+                        mv->display_start_addr = top_displayed_line;
+                    }
+                    old_displayed_line_gui = top_displayed_line;
+                    if (entered_address_changed) {
+                        mv->display_start_addr = newly_entered_address;
+                    }
+                    float scrl = clipper.ItemsHeight * static_cast<float>(mv->display_start_addr >> 4);
+                    float cur_scroll = ImGui::GetScrollY();
+                    if (cur_scroll != scrl) {
+                        ImGui::SetScrollY(scrl);
+                    }
+
+                    ImGui::EndTable();
+                }
+            }
+            ImGui::End(); // end window
+        }
+    }
+
+}
+
+void imgui_emusyne_app::render_event_view()
+{
+    managed_window *mw = register_managed_window(0x25, mwk_debug_events, "Event Viewer", EVENT_VIEWER_DEFAULT_ENABLE);
+    if (mw->enabled && fsys && fsys->events.view && fsys->has_played_once) {
+        if (begin_managed_window(mw, "Event Viewer")) {
+            static bool ozoom = false;
+            ImGui::Checkbox("2x Zoom", &ozoom);
+            fsys->events_view_present();
+            ImGui::Image(fsys->events.texture.for_image(), fsys->events.texture.zoom_sz_for_display(ozoom ? 2 : 1),
+                         fsys->events.texture.uv0, fsys->events.texture.uv1, {1.0, 1.0, 1.0, 1.0}, {1.0, 1.0, 1.0, 1.0});
+            static bool things_open[50];
+            static float color_edits[50 * 10][3];
+            u32 idx = 0;
+            for (auto &cat:fsys->events.view->categories) {
+                ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen;
+                if (ImGui::TreeNodeEx(cat.name, flags)) {
+                    for (u32 evi = 0; evi < fsys->events.view->events.size(); evi++) {
+                        auto &event = fsys->events.view->events.at(evi);
+                        if (event.category_id == cat.id) {
+                            color_edits[idx][0] = (float) (event.color & 0xFF) / 255.0;
+                            color_edits[idx][1] = (float) ((event.color >> 8) & 0xFF) / 255.0;
+                            color_edits[idx][2] = (float) ((event.color >> 16) & 0xFF) / 255.0;
+                            bool mval = event.display_enabled;
+                            ImGui::PushID(evi*2);
+                            ImGui::Checkbox("", &mval);
+                            event.display_enabled = mval;
+                            ImGui::PopID();
+                            ImGui::SameLine();
+                            ImGui::PushID((evi*2)+1);
+                            ImGui::ColorEdit3(event.name, color_edits[idx], ImGuiColorEditFlags_NoInputs);
+                            ImGui::PopID();
+                            idx++;
+                        }
+                    }
+                    ImGui::TreePop();
+                }
+            }
+        }
+        ImGui::End(); // end window
+    }
+}
+
+static bool rn_checkboxes[MAX_DBGLOG_IDS*4];
+static bool rn_checkboxes_break[MAX_DBGLOG_IDS*4];
+
+static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_ptr, u64 cur_time) {
+    // If we're a leaf...
+    u32 id = (*id_ptr)++;
+    bool any_checked = false;
+    if (!node.children.empty() == 0) {
+        // We are a leaf
+        rn_checkboxes[id] = node.enabled;
+        rn_checkboxes_break[id] = node.break_on_fire;
+        ImGui::Checkbox(node.name, &rn_checkboxes[id]);
+        ImGui::SameLine();
+        char foo[1024];
+        i64 r = static_cast<i64>(view.id_to_last_fires[node.category_id]);
+        if (r != 0) {
+            i64 d = static_cast<i64>(cur_time) - r;
+            snprintf(foo, sizeof(foo), "(break) (last:%lld)", static_cast<long long>(d));
+        }
+        else {
+            snprintf(foo, sizeof(foo), "(break) (last:never)");
+        }
+        ImGui::PushID(id+400);
+        ImGui::Checkbox(foo, &rn_checkboxes_break[id]);
+        ImGui::PopID();
+        node.enabled = rn_checkboxes[id];
+        any_checked |= node.enabled;
+
+        node.break_on_fire = rn_checkboxes_break[id];
+        view.ids_enabled[node.category_id] = rn_checkboxes[id];
+        view.id_break[node.category_id] = rn_checkboxes_break[id];
+    } else {
+        // We are a further branch
+        //ImGui::SetNextItemOpen(true);
+        ImGui::PushID(id);
+        bool my_checked = false;
+        if (ImGui::TreeNodeEx(node.name)) {
+            for (auto &e : node.children) {
+                my_checked |= render_node(view, e, id_ptr, cur_time);
+            }
+            ImGui::PushID(id + 1200);
+            bool old_cbox = my_checked;
+            ImGui::Checkbox("((multiselect))", &my_checked);
+            ImGui::PopID();
+            ImGui::TreePop();
+            if (old_cbox != my_checked) {
+                for (auto &e: node.children) {
+                    e.enabled = my_checked;
+                }
+            }
+            any_checked |= my_checked;
+        }
+        ImGui::PopID();
+    }
+    return any_checked;
+}
+
+static ImVec4 get_iv4(u32 color)
+{
+    return {static_cast<float>((color >> 16) & 0xFF) / 255.0f,
+                  static_cast<float>((color >> 8) & 0xFF) / 255.0f,
+                  static_cast<float>((color) & 0xFF) / 255.0f,
+                  1.0f};
+}
+
+void imgui_emusyne_app::render_dbglog_view(DLVIEW &dview, bool update_dasm_scroll, u64 cur_time, managed_window *mw) {
+    // 2 views
+    char wname[100];
+    dbglog_view &dlv = dview.view->dbglog;
+    snprintf(wname, sizeof(wname), "%s (visibility tree)", dlv.name);
+    if (begin_managed_window(mw, wname)) {
+        // Now do a tree of checkboxes!!!
+        u32 bid = 0;
+        dbglog_category_node &root = dlv.get_category_root();
+        bool any_checked = false;
+        for (auto &c : root.children) {
+            any_checked |= render_node(dlv, c, &bid, cur_time);
+        }
+    }
+    ImGui::End();
+    if (!mw->enabled) return;
+
+    snprintf(wname, sizeof(wname), "%s", dlv.name);
+    static char text[8 * 1024 * 1024];
+    static int first = 1;
+    if (first) {
+        first = 0;
+        memset(text, 0, 10);
+    }
+    if (begin_managed_window(mw, wname)) {
+        // Tee the log to a file next to the .exe. The sink is process-wide (one merged file across every
+        // dbglog view), so this checkbox shows the same state in whichever trace window you toggle it from.
+        bool log_to_file = dbglog_file_enabled();
+        if (ImGui::Checkbox("Log to file", &log_to_file)) dbglog_file_set_enabled(log_to_file);
+        ImGui::SameLine();
+        if (dbglog_file_enabled()) {
+            ImGui::Text("%s (%.1f MB)", dbglog_file_path(),
+                        static_cast<double>(dbglog_file_bytes()) / (1024.0 * 1024.0));
+        } else if (dbglog_file_hit_cap()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "stopped: hit %llu MB cap -- %s",
+                               static_cast<unsigned long long>(DBGLOG_FILE_CAP_BYTES / (1024ull * 1024ull)),
+                               dbglog_file_path());
+        } else {
+            ImGui::TextDisabled("off");
+        }
+
+        static ImGuiTableFlags flags =
+                ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                ImGuiTableFlags_BordersV | ImGuiTableFlags_SizingStretchProp;
+        if (ImGui::BeginTable("tabley_table", dlv.has_extra ? 5 : 4, flags)) {
+            ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
+            ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_None, 1);
+            ImGui::TableSetupColumn("Timecode", ImGuiTableColumnFlags_None, 1);
+            ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_None, 1);
+            ImGui::TableSetupColumn("Entry", ImGuiTableColumnFlags_None, 5);
+            if (dlv.has_extra)
+                ImGui::TableSetupColumn("Extra", ImGuiTableColumnFlags_None, 5);
+
+            ImGui::TableHeadersRow();
+
+            ImGuiListClipper clipper;
+            u32 num_items = dlv.count_visible_lines();
+
+            /*if (dlv.updated) {
+                dlv.updated = 0;
+                float scrl = clipper.ItemsHeight * num_items;
+                float cur_scroll = ImGui::GetScrollY();
+                printf("\nUPDATED! cur_scroll:%f scrl:%f IH:%f", cur_scroll, scrl, clipper.ItemsHeight * 8);
+                //if ((cur_scroll > scrl) || (scrl < (cur_scroll + (clipper.ItemsHeight * 8))))
+                    ImGui::SetScrollY(10);
+            }*/
+
+            clipper.Begin(num_items);
+            while (clipper.Step()) {
+                u32 idx = dlv.get_nth_visible(clipper.DisplayStart);
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                    ImGui::TableNextRow();
+                    dbglog_entry *e = &dlv.items.data[idx];
+                    dbglog_category_node *parent = dlv.id_to_category[e->category_id]->parent;
+
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextColored(get_iv4(parent->color), "%s", parent->name);
+
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::Text("%llu", static_cast<unsigned long long>(e->timecode));
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextColored(get_iv4(dlv.id_to_color[e->category_id]), "%s", dlv.id_to_category[e->category_id]->short_name);
+
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TextColored(get_iv4(dlv.id_to_color[e->category_id]), "%s", e->text.ptr);
+
+                    if (dlv.has_extra) {
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::TextColored(get_iv4(dlv.id_to_color[e->category_id]), "%s", e->extra.ptr);
+                    }
+                    idx = dlv.get_next_visible(idx);
+                }
+                if (dlv.updated) {
+                    dlv.updated--;
+                    ImGuiContext& g = *GImGui;
+                    ImGuiWindow* window = g.CurrentWindow;
+                    ImGui::SetScrollY(window, window->ScrollMax.y);
+                }
+            }
+            ImGui::EndTable();
+
+        }
+    }
+    ImGui::End();
+}
+
+
+void imgui_emusyne_app::render_disassembly_view(DVIEW &dview, bool update_dasm_scroll, u32 num) {
+    disassembly_view *dasm = &dview.view->disassembly;
+    std::vector<disassembly_entry_strings> &dasm_rows = dview.dasm_rows;
+    char wname[100];
+    snprintf(wname, sizeof(wname), "%s Disassembly View", dasm->processor_name.ptr);
+    managed_window *mw = register_managed_window(0x400 + num, mwk_debug_disassembly, wname, DISASM_VIEW_DEFAULT_ENABLE);
+    if (mw->enabled && fsys && fsys->enable_debugger) {
+        if (begin_managed_window(mw, wname)) {
+            static ImGuiTableFlags flags =
+                    ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                    ImGuiTableFlags_BordersV | ImGuiTableFlags_Resizable;
+
+
+            static const float TEXT_BASE_WIDTH = ImGui::CalcTextSize("A").x;
+            static const float TEXT_BASE_HEIGHT = ImGui::GetTextLineHeightWithSpacing();
+
+            disassembly_vars dv = dasm->get_disassembly_vars.func(dasm->get_disassembly_vars.ptr, *dasm);
+            u32 cur_line_num = dasm->get_rows(dv.address_of_executing_instruction,
+                                                         20,
+                                                         100, dasm_rows);
+            u32 numcols = (dasm ? dasm->has_context ? 3 : 2 : 2);
+
+            // When using ScrollX or ScrollY we need to specify a size for our table container!
+            // Otherwise by default the table will fit all available space, like a BeginChild() call.
+            ImVec2 outer_size = ImVec2(TEXT_BASE_WIDTH * 80, TEXT_BASE_HEIGHT * 20);
+            if (ImGui::BeginTable("table_dasm", numcols, flags, outer_size)) {
+                ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
+                ImGui::TableSetupColumn("addr", ImGuiTableColumnFlags_None);
+                ImGui::TableSetupColumn("disassembly", ImGuiTableColumnFlags_None);
+                if (numcols == 3) ImGui::TableSetupColumn("context at last execution", ImGuiTableColumnFlags_None);
+                ImGui::TableHeadersRow();
+                ImGuiListClipper clipper;
+                if (update_dasm_scroll) {
+                    float scrl = clipper.ItemsHeight * (cur_line_num - 2);
+                    float cur_scroll = ImGui::GetScrollY();
+                    if ((cur_scroll > scrl) || (scrl < (cur_scroll + (clipper.ItemsHeight * 8))))
+                        ImGui::SetScrollY(scrl);
+                }
+                clipper.Begin(100);
+                while (clipper.Step()) {
+                    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                        ImGui::TableNextRow();
+                        auto &strs = dasm_rows.at(row);
+                        //if (!strs) continue;
+
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::Selectable(strs.addr, row == cur_line_num,
+                                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_Disabled);
+                        //ImGui::Text("%s", strs.addr);
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%s", strs.dasm);
+                        //ImGui::Selectable(strs.dasm, row == cur_line_num, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_Disabled);
+
+                        if (numcols == 3) {
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text("%s", strs.context);
+                        }
+                    }
+                }
+                ImGui::EndTable();
+                dasm->fill_view.func(dasm->fill_view.ptr, *dasm);
+
+                ImGui::SameLine();
+                outer_size = ImVec2(TEXT_BASE_WIDTH * 30, TEXT_BASE_HEIGHT * 20);
+                if (ImGui::BeginTable("table_registers", 2, flags, outer_size)) {
+                    ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
+                    ImGui::TableSetupColumn("register", ImGuiTableColumnFlags_None);
+                    ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_None);
+                    ImGui::TableHeadersRow();
+
+                    ImGuiListClipper clipper;
+                    clipper.Begin(dasm->cpu.regs.size());
+                    while (clipper.Step()) {
+                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                            ImGui::TableNextRow();
+                            auto &ctx = dasm->cpu.regs.at(row);
+
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::Text("%s", ctx.name);
+
+                            ImGui::TableSetColumnIndex(1);
+                            char rndr[50];
+                            ctx.render(rndr, sizeof(rndr));
+                            ImGui::Text("%s", rndr);
+                        }
+                    }
+                    ImGui::EndTable();
+
+                }
+
+            }
+        }
+        ImGui::End();
+    }
+}
+
+void imgui_emusyne_app::render_source_list_view(bool update_dasm_scroll) {
+    if (fsys && fsys->source_listing.view) {
+        source_listing::view &lv = *fsys->source_listing.view;
+        char wname[100];
+        snprintf(wname, sizeof(wname), "Source Listing");
+        managed_window *mw = register_managed_window(0x6600, mwk_debug_source_list, wname, SOURCE_LIST_VIEW_DEFAULT_ENABLE);
+        if (mw->enabled && fsys->enable_debugger) {
+            if (begin_managed_window(mw, wname)) {
+                static ImGuiTableFlags flags =
+                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                        ImGuiTableFlags_BordersV | ImGuiTableFlags_Resizable;
+                source_listing::realtime_vars rv;;
+                lv.get_realtime_vars.func(lv.get_realtime_vars.ptr, lv, rv);
+                static u32 cur_line_num = 0;
+                if (cur_line_num != rv.line_of_executing_instruction) {
+                    update_dasm_scroll = true;
+                    cur_line_num = rv.line_of_executing_instruction;
+                }
+                if (!rv.instruction_in_list) update_dasm_scroll = false;
+                static float item_height = 1.0f;
+                static const float TEXT_BASE_WIDTH = ImGui::CalcTextSize("A").x;
+                static const float TEXT_BASE_HEIGHT = ImGui::GetTextLineHeightWithSpacing();
+                ImVec2 outer_size = ImVec2(TEXT_BASE_WIDTH * 110, TEXT_BASE_HEIGHT * 30);
+                if (ImGui::BeginTable("table_source_list", 2, flags, outer_size)) {
+                    ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, TEXT_BASE_WIDTH * 8);
+                    ImGui::TableSetupColumn("Listing", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableHeadersRow();
+                    ImGuiListClipper clipper;
+                    if (update_dasm_scroll) {
+                        float scrl = item_height * (cur_line_num - 2);
+                        float cur_scroll = ImGui::GetScrollY();
+                        //if ((cur_scroll > scrl) || (scrl < (cur_scroll + (item_height * 8))))
+                            ImGui::SetScrollY(scrl);
+                    }
+                    clipper.Begin(lv.lines.size());
+                    char addrstr[50];
+                    while (clipper.Step()) {
+                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                            ImGui::TableNextRow();
+                            item_height = clipper.ItemsHeight;
+                            ImGui::TableSetColumnIndex(0);
+                            auto &l = lv.lines[row];
+                            snprintf(addrstr, sizeof(addrstr), "%06x", l.addr+lv.base_addr);
+                            ImGui::PushID(row);
+                            ImGui::Selectable(addrstr, row == cur_line_num, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_Disabled);
+                            ImGui::PopID();
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::Text("%s", lv.lines[row].text.ptr);
+                            //ImGui::Text("%d / %ld", row, lv.lines.size());
+                        }
+                    }
+                }
+                ImGui::EndTable();
+            }
+            ImGui::End();
+        }
+    }
+}
+
+void imgui_emusyne_app::render_disassembly_views(bool update_dasm_scroll) {
+    u32 i = 0;
+    for (auto &dv : fsys->dasm_views) {
+        render_disassembly_view(dv, update_dasm_scroll, i++);
+    }
+}
+
+void imgui_emusyne_app::render_w2_tex(debug::waveform2::view_node &node) {
+    auto *n = static_cast<W2FORM *>(node.user_ptr);
+    fsys->waveform2_wf_present(*n);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(n->len, n->height+20),
+                              ImVec2(n->len+20, n->height+30));
+    auto *wf = &node.data;
+    if (ImGui::BeginChild(wf->name, ImVec2(-FLT_MIN, 0.0f), ImGuiChildFlags_None)) {
+        ImGui::Checkbox(wf->name, &wf->ch_output_solo);
+        ImGui::Image(n->tex.for_image(), n->tex.sz_for_display, n->tex.uv0, n->tex.uv1);
+    }
+    ImGui::EndChild();
+}
+
+void imgui_emusyne_app::render_w2_node_line(debug::waveform2::view_node &nn, u32 &idpush) {
+    u32 total_on_line = 0;
+    u32 total_per_line = 400; // 2 medium (200x80) or 1 large (400x80) or 4 tiny(100x40)
+    if (nn.children.size() > 9) total_per_line *= 2; // 2 large, 4 medium, 8 tiny
+    if (nn.children.size() > 24) total_per_line += total_per_line >> 2; // 3 large, 8 medium, 16 tiny
+    bool first = true;
+    for (auto &node : nn.children) {
+        bool make_new_line = false;
+        auto *v = static_cast<W2FORM *>(node.user_ptr);
+        total_on_line += v->len;
+        if (total_on_line < total_per_line) {}
+        else {
+            make_new_line = true;
+        }
+        if (!make_new_line) {
+            if (!first) ImGui::SameLine();
+        }
+        else {
+            total_on_line = 0;
+        }
+        first = false;
+        render_w2_tex(node);
+    }
+}
+
+void imgui_emusyne_app::render_w2_node(debug::waveform2::view_node &node, u32 &idpush) {
+    if (node.children.empty()) {
+        // Leaf!
+        render_w2_tex(node);
+    }
+    else {
+        ImGui::PushID(idpush++);
+        if (ImGui::TreeNodeEx(node.name)) {
+            if (node.children[0].children.empty())
+                render_w2_node_line(node, idpush);
+            else
+                render_w2_node(node, idpush);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+}
+
+void imgui_emusyne_app::render_waveform2_view(W2VIEW &wview, u32 num) {
+    bool any_solo_next = false;
+    managed_window *mw = register_managed_window(0x600 + num, mwk_debug_sound, wview.view->name, WAVEFORM_VIEW_DEFAULT_ENABLE);
+    u32 idpush = 0;
+    if (mw->enabled) {
+        if (begin_managed_window(mw, wview.view->name)) {
+            // Master view
+            render_w2_tex(wview.view->root);
+
+            // Nodes and trees!
+            for (auto &node: wview.view->root.children) {
+                render_w2_node(node, idpush);
+            }
+        }
+        ImGui::End();
+    }
+}
+
+void imgui_emusyne_app::render_waveform_view(WVIEW &wview, u32 num)
+{
+    managed_window *mw = register_managed_window(0x8600 + num, mwk_debug_sound, wview.view->name, WAVEFORM_VIEW_DEFAULT_ENABLE);
+    if (mw->enabled) {
+        fsys->waveform_view_present(wview);
+        u32 num_per_line = 2;
+        bool first = true;
+
+        if (begin_managed_window(mw, wview.view->name)) {
+            if (wview.waveforms[0].wf->default_clock_divider != 0) {
+                if (wview.waveforms[0].wf->clock_divider == 0)
+                    wview.waveforms[0].wf->clock_divider = wview.waveforms[0].wf->default_clock_divider;
+                static int a;
+                static bool rv = false;
+                a = wview.waveforms[0].wf->clock_divider;
+                ImGui::DragInt("Clock divider", &a, 0.5f, 10, 1500, "%d");
+                /*
+                ImGui::Checkbox("Randomly vary divider", &rv);
+                static int b = 10;
+                ImGui::DragInt("Vary by +/-", &b, 0.5f, 1, 100, "%d");
+                if (rv) {
+                    int rn = ((int)(arc4random() % (b * 2))) - b;
+                    float perc = (float)rn / 100.0f;
+                    float vary = perc * (float)wview.waveforms[0].wf->default_clock_divider;
+                    wview.waveforms[0].wf->clock_divider = wview.waveforms[0].wf->default_clock_divider + vary;
+                }
+                else {*/
+                wview.waveforms[0].wf->clock_divider = a;
+                //}
+            }
+            u32 on_line = 0;
+            u32 last_kind = 0;
+            if (wview.waveforms.size() > 9) num_per_line = 4;
+            if (wview.waveforms.size() > 17) num_per_line = 6;
+            for (auto &wf: wview.waveforms) {
+                bool make_new_line = false;
+                switch (wf.wf->kind) {
+                    case dwk_main:
+                        on_line += 2;
+                        break;
+                    case dwk_channel:
+                        on_line++;
+                        break;
+                    default:
+                        assert(1 == 2);
+                }
+
+                if (on_line < num_per_line) {
+                }
+                else {
+                    make_new_line = true;
+                }
+                if (last_kind == dwk_main) {
+                    on_line = 0;
+                } else if (!make_new_line && !first) ImGui::SameLine();
+                first = false;
+                if (on_line >= num_per_line) on_line = 0;
+                last_kind = wf.wf->kind;
+                ImGui::SetNextWindowSizeConstraints(ImVec2(wf.wf->samples_requested, wf.height),
+                                                    ImVec2(wf.wf->samples_requested + 20, wf.height + 30));
+                if (ImGui::BeginChild(wf.wf->name, ImVec2(-FLT_MIN, 0.0f), ImGuiChildFlags_None)) {
+                    ImGui::Checkbox(wf.wf->name, &wf.output_enabled);
+                    wf.wf->ch_output_enabled = wf.output_enabled;
+                    ImGui::Image(wf.tex.for_image(), wf.tex.sz_for_display, wf.tex.uv0, wf.tex.uv1);
+                }
+                ImGui::EndChild();
+            }
+        }
+        ImGui::End();
+    }
+}
+
+static void render_radiogroup(debugger_widget &widget)
+{
+    if (widget.same_line) ImGui::SameLine();
+
+    ImGuiWindowFlags window_flags = ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AutoResizeX;
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f);
+    static int draw_lines = 2;
+    static int max_height_in_lines = 4;
+
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 2), ImVec2(FLT_MAX, ImGui::GetTextLineHeightWithSpacing() * max_height_in_lines));
+    ImGui::BeginChild(widget.radiogroup.title, ImVec2(-FLT_MIN, 0.0f), window_flags);
+    int ch = static_cast<int>(widget.radiogroup.value);
+    //         ImGui::RadioButton("radio a", &e, 0); ImGui::SameLine();
+    //        ImGui::RadioButton("radio b", &e, 1); ImGui::SameLine();
+    //        ImGui::RadioButton("radio c", &e, 2);
+    for (auto &cb : widget.radiogroup.buttons) {
+        if (cb.same_line) ImGui::SameLine();
+        ImGui::RadioButton(cb.checkbox.text, &ch, static_cast<int>(cb.checkbox.value));
+    }
+    widget.radiogroup.value = static_cast<u32>(ch);
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
+static void render_textbox(debugger_widget &widget)
+{
+    if (widget.same_line) ImGui::SameLine();
+    if (widget.textbox.editable && widget.textbox.contents.ptr) {
+        size_t cap = widget.textbox.input_max_len > 0 ? (size_t)widget.textbox.input_max_len
+                                                      : (size_t)widget.textbox.contents.allocated_len;
+        ImGui::PushID(static_cast<void *>(&widget));
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::InputText("Addr (hex)", widget.textbox.contents.ptr, cap,
+                         ImGuiInputTextFlags_CallbackCharFilter, &hexfilter, nullptr);
+        ImGui::PopID();
+    } else {
+        ImGui::Text("%s", widget.textbox.contents.ptr);
+    }
+}
+
+static void render_colorkey(debugger_widget &widget)
+{
+    debugger_widget_colorkey *ck = &widget.colorkey;
+    ImGui::Text("%s", ck->title);
+    for (u32 i = 0; i < ck->num_items; i++) {
+        debugger_widget_colorkey_item *item = &ck->items[i];
+        ImGui::PushID(i);
+        ImGui::BeginDisabled();
+        u32 r = item->color & 0xFF;
+        u32 g = (item->color >> 8) & 0xFF;
+        u32 b = (item->color >> 16) & 0xFF;
+        u32 cp = item->color | 0xFF000000;
+        ImGui::PushStyleColor(ImGuiCol_Button, cp);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, cp);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, cp);
+        ImGui::Button(" ");
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor(3);
+        ImGui::PopID();
+        ImGui::GetIO();
+        ImGui::SameLine();
+        ImGui::Text("%s", item->name);
+    }
+}
+
+static void render_button(debugger_widget &widget)
+{
+    bool mval = false;
+    bool disabled = widget.enabled ? false : true;
+    if (widget.same_line) ImGui::SameLine();
+    ImGui::BeginDisabled(disabled);
+    mval = ImGui::Button(widget.button.text);
+    ImGui::EndDisabled();
+    if (mval) widget.button.value++; // latch clicks; the consumer reads then zeroes (decouples render order)
+}
+
+
+static void render_checkbox(debugger_widget &widget)
+{
+    bool mval = widget.checkbox.value ? true : false;
+    bool disabled = widget.enabled ? false : true;
+    if (widget.same_line) ImGui::SameLine();
+    ImGui::BeginDisabled(disabled);
+    ImGui::Checkbox(widget.checkbox.text, &mval);
+    ImGui::EndDisabled();
+    widget.checkbox.value = mval ? 1 : 0;
+}
+
+static void render_combobox(debugger_widget &widget)
+{
+    debugger_widget_combobox &cb = widget.combobox;
+    if (widget.same_line) ImGui::SameLine();
+    const char *cur = "";
+    for (u32 i = 0; i < cb.num_items; i++) if (cb.item_value[i] == cb.value) { cur = cb.item_text[i]; break; }
+    ImGui::PushID(static_cast<void *>(&widget));
+    ImGui::SetNextItemWidth(70.0f);
+    if (ImGui::BeginCombo(cb.title, cur)) {
+        for (u32 i = 0; i < cb.num_items; i++) {
+            bool sel = cb.item_value[i] == cb.value;
+            if (ImGui::Selectable(cb.item_text[i], sel)) cb.value = cb.item_value[i];
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::PopID();
+}
+
+static void render_debugger_widget(debugger_widget &widget)
+{
+    switch(widget.kind) {
+        case JSMD_button: {
+            render_button(widget);
+            break; }
+        case JSMD_checkbox: {
+            render_checkbox(widget);
+            break; }
+        case JSMD_radiogroup:
+            render_radiogroup(widget);
+            break;
+        case JSMD_textbox:
+            render_textbox(widget);
+            break;
+        case JSMD_colorkey:
+            render_colorkey(widget);
+            break;
+        case JSMD_combobox:
+            render_combobox(widget);
+            break;
+        default:
+            printf("\nWHAT KIND BAD %d", widget.kind);
+            break;
+    }
+}
+
+static void render_debugger_post_widgets(std::vector<debugger_widget> &options)
+{
+    for (auto& widget : options) {
+        if (widget.post)
+            render_debugger_widget(widget);
+    }
+};
+
+static void render_debugger_widgets(std::vector<debugger_widget> &options)
+{
+    for (auto &widget : options) {
+        if (!widget.post)
+        render_debugger_widget(widget);
+    }
+}
+
+void imgui_emusyne_app::render_console_view(bool update_dasm_scroll)
+{
+    u32 wi=0;
+    static char text[3 * 1024 * 1024];
+    for (auto &myv: fsys->console_views) {
+        managed_window *mw = register_managed_window(0xC00 + (wi++), mwk_debug_console, myv.view->console.name, CONSOLE_VIEW_DEFAULT_ENABLE);
+        console_view *tv = &myv.view->console;
+        if (mw->enabled) {
+            if (begin_managed_window(mw, myv.view->console.name)) {
+                tv->render_to_buffer(text, sizeof(text));
+                static ImGuiInputTextFlags flags = ImGuiInputTextFlags_ReadOnly;
+                ImGui::InputTextMultiline("##source", text, IM_ARRAYSIZE(text), ImVec2(-FLT_MIN, -FLT_MIN), flags);
+
+                if (tv->updated) {
+                    tv->updated = 0;
+                    ImGuiContext& g = *GImGui;
+                    const char* child_window_name = nullptr;
+                    ImFormatStringToTempBuffer(&child_window_name, nullptr, "%s/%s_%08X", g.CurrentWindow->Name, "##source", ImGui::GetID("##source"));
+                    ImGuiWindow* child_window = ImGui::FindWindowByName(child_window_name);
+                    ImGui::SetScrollY(child_window, child_window->ScrollMax.y);
+                }
+            }
+            ImGui::End();
+        }
+    }
+}
+
+void imgui_emusyne_app::render_trace_view(bool update_dasm_scroll)
+{
+    u32 wi = 0;
+    static const float TEXT_BASE_WIDTH = ImGui::CalcTextSize("A").x;
+    static const float TEXT_BASE_HEIGHT = ImGui::GetTextLineHeightWithSpacing();
+    for (auto &myv: fsys->trace_views) {
+        managed_window *mw = register_managed_window(0x800 + (wi++), mwk_debug_trace, myv.view->trace.name, TRACE_VIEW_DEFAULT_ENABLE);
+        trace_view *tv = &myv.view->trace;
+        if (mw->enabled) {
+            if (begin_managed_window(mw, myv.view->trace.name)) {
+                static ImGuiTableFlags flags =
+                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                        ImGuiTableFlags_BordersV | ImGuiTableFlags_SizingStretchProp;
+                u32 total_sz = 0;
+                float widths[MAX_TRACE_COLS];
+                char mf[500];
+                u32 numcols = tv->columns.size();
+                trace_view_col *col_ptrs[MAX_TRACE_COLS] = {};
+                for (u32 i = 0; i < numcols; i++) {
+                    trace_view_col &c = tv->columns.at(i);
+                    u32 sz = 0;
+                    if (c.default_size <= 0)
+                        sz = 10;
+                    else
+                        sz = c.default_size + 1;
+                    total_sz += sz;
+
+                    widths[i] = static_cast<float>(sz) * TEXT_BASE_WIDTH;
+                    col_ptrs[i] = &c;
+                }
+                ImVec2 outer_size = ImVec2(TEXT_BASE_WIDTH * static_cast<float>(total_sz + 5), TEXT_BASE_HEIGHT * 20);
+                if (ImGui::BeginTable("tabley_table", static_cast<int>(numcols), flags, outer_size)) {
+                    ImGui::TableSetupScrollFreeze(0, 1); // Make top row always visible
+                    for (u32 c = 0; c < numcols; c++) {
+                        auto &[name, default_size] = tv->columns.at(c);
+                        ImGui::TableSetupColumn(name, ImGuiTableColumnFlags_None, widths[c]);
+                    }
+                    ImGui::TableHeadersRow();
+                    ImGuiListClipper clipper;
+
+                    if (update_dasm_scroll && tv->autoscroll) {
+                        if (tv->display_end_top) ImGui::SetScrollY(0);
+                        else {
+                            float scrl = clipper.ItemsHeight * (tv->num_trace_lines);
+                            float cur_scroll = ImGui::GetScrollY();
+                            if ((cur_scroll > scrl) || (scrl < (cur_scroll + (clipper.ItemsHeight * 8))))
+                                ImGui::SetScrollY(scrl);
+                        }
+                    }
+                    clipper.Begin(tv->num_trace_lines);
+                    while (clipper.Step()) {
+                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+                            ImGui::TableNextRow();
+                            auto *ln = tv->get_line(row);
+                            for (int col_num = 0; col_num < numcols; col_num++) {
+                                //trace_view_col *my_col = col_ptrs[col_num];
+                                ImGui::TableSetColumnIndex(col_num);
+
+                                jsm_string *mstr = &ln->cols[col_num];
+                                ImGui::TableSetColumnIndex(col_num);
+                                ImGui::Text("%s", mstr->ptr);
+                            }
+                        }
+                    }
+                    ImGui::EndTable();
+                }
+            }
+            ImGui::End();
+        }
+    }
+}
+
+void imgui_emusyne_app::render_dbglog_views(bool update_dasm_scroll, u64 cur_time)
+{
+    u32 i = 0;
+    for (auto &myv : fsys->dlviews) {
+        managed_window *mw = register_managed_window(0x2500 + (i++), mwk_debug_dbglog, myv.view->dbglog.name, DBGLOG_VIEW_DEFAULT_ENABLE);
+        if (mw->enabled) {
+            render_dbglog_view(myv, update_dasm_scroll, cur_time, mw);
+        }
+    }
+}
+
+//  First-person debug-camera input
+// Drives image_view::FPS_controls (pos[3] world position, rot[2] = pitch,yaw in
+// turns). The NDS core rebuilds the camera matrix from these each frame and clamps
+// pitch / wraps yaw, so we only ever accumulate deltas here.
+static constexpr float FPS_TWO_PI = 6.28318530718f;
+
+static void fps_orient(const float rot[2], float fwd[3], float rgt[3])
+{
+    float pitch = rot[0] * FPS_TWO_PI, yaw = rot[1] * FPS_TWO_PI;
+    float cp = std::cos(pitch), sp = std::sin(pitch), cy = std::cos(yaw), sy = std::sin(yaw);
+    fwd[0] = cp * sy; fwd[1] = sp; fwd[2] = -cp * cy;
+    rgt[0] = cy; rgt[1] = 0.0f; rgt[2] = sy;
+}
+
+// Keyboard / mouse / gamepad driving of a focused freecam window.
+static void fps_camera_input(image_view *iv, ImGuiIO &io)
+{
+    auto *c = &iv->FPS_controls;
+    float fwd[3], rgt[3];
+    fps_orient(c->rot, fwd, rgt);
+
+    bool sprint = ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift);
+    float spd = sprint ? 0.20f : 0.05f;
+    float mv[3] = {0, 0, 0};
+    float dyaw = 0.0f, dpitch = 0.0f;
+
+    if (ImGui::IsKeyDown(ImGuiKey_W)) { mv[0] += fwd[0]; mv[1] += fwd[1]; mv[2] += fwd[2]; }
+    if (ImGui::IsKeyDown(ImGuiKey_S)) { mv[0] -= fwd[0]; mv[1] -= fwd[1]; mv[2] -= fwd[2]; }
+    if (ImGui::IsKeyDown(ImGuiKey_D)) { mv[0] += rgt[0]; mv[2] += rgt[2]; }
+    if (ImGui::IsKeyDown(ImGuiKey_A)) { mv[0] -= rgt[0]; mv[2] -= rgt[2]; }
+    if (ImGui::IsKeyDown(ImGuiKey_E) || ImGui::IsKeyDown(ImGuiKey_Space)) mv[1] += 1.0f;
+    if (ImGui::IsKeyDown(ImGuiKey_Q)) mv[1] -= 1.0f;
+
+    const float arrow = 0.004f;
+    if (ImGui::IsKeyDown(ImGuiKey_LeftArrow)) dyaw -= arrow;
+    if (ImGui::IsKeyDown(ImGuiKey_RightArrow)) dyaw += arrow;
+    if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) dpitch += arrow;
+    if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) dpitch -= arrow;
+
+    // Gamepad: left stick = move (+forward), right stick = look.
+    auto ana = [](ImGuiKey k) { const ImGuiKeyData *d = ImGui::GetKeyData(k); return d ? d->AnalogValue : 0.0f; };
+    float glx = ana(ImGuiKey_GamepadLStickRight) - ana(ImGuiKey_GamepadLStickLeft);
+    float gly = ana(ImGuiKey_GamepadLStickUp)    - ana(ImGuiKey_GamepadLStickDown);
+    float grx = ana(ImGuiKey_GamepadRStickRight) - ana(ImGuiKey_GamepadRStickLeft);
+    float gry = ana(ImGuiKey_GamepadRStickUp)    - ana(ImGuiKey_GamepadRStickDown);
+    mv[0] += fwd[0] * gly + rgt[0] * glx; mv[1] += fwd[1] * gly; mv[2] += fwd[2] * gly + rgt[2] * glx;
+    dyaw += grx * 0.006f; dpitch += gry * 0.006f;
+
+    // Mouse look while the right button is held (left click is reserved for picking).
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+        dyaw   += io.MouseDelta.x * 0.0015f;
+        dpitch -= io.MouseDelta.y * 0.0015f;
+    }
+
+    c->pos[0] += mv[0] * spd; c->pos[1] += mv[1] * spd; c->pos[2] += mv[2] * spd;
+    c->rot[1] += dyaw; c->rot[0] += dpitch;
+}
+
+// On-screen control pad so the freecam is fully usable with the mouse alone.
+static void render_freecam_virtual_pad(image_view *iv)
+{
+    auto *c = &iv->FPS_controls;
+    float fwd[3], rgt[3];
+    fps_orient(c->rot, fwd, rgt);
+    const float SPD = 0.05f, LS = 0.006f;
+    ImVec2 bs(30, 26);
+    auto held = [&](const char *l) { ImGui::Button(l, bs); return ImGui::IsItemActive(); };
+
+    ImGui::BeginGroup(); // move cluster
+    ImGui::Dummy(bs); ImGui::SameLine();
+    if (held("W##fc")) { c->pos[0] += fwd[0] * SPD; c->pos[1] += fwd[1] * SPD; c->pos[2] += fwd[2] * SPD; }
+    ImGui::SameLine(); if (held("Up##fcu")) c->pos[1] += SPD;
+    if (held("A##fc")) { c->pos[0] -= rgt[0] * SPD; c->pos[2] -= rgt[2] * SPD; } ImGui::SameLine();
+    if (held("S##fc")) { c->pos[0] -= fwd[0] * SPD; c->pos[1] -= fwd[1] * SPD; c->pos[2] -= fwd[2] * SPD; } ImGui::SameLine();
+    if (held("D##fc")) { c->pos[0] += rgt[0] * SPD; c->pos[2] += rgt[2] * SPD; } ImGui::SameLine();
+    if (held("Dn##fcd")) c->pos[1] -= SPD;
+    ImGui::EndGroup();
+
+    ImGui::SameLine(0, 24);
+
+    ImGui::BeginGroup(); // look cluster
+    ImGui::Dummy(bs); ImGui::SameLine(); if (held("^##fcl")) c->rot[0] += LS; ImGui::SameLine(); ImGui::Dummy(bs);
+    if (held("<##fcl")) c->rot[1] -= LS; ImGui::SameLine();
+    if (held("v##fcl")) c->rot[0] -= LS; ImGui::SameLine();
+    if (held(">##fcl")) c->rot[1] += LS;
+    ImGui::EndGroup();
+}
+
+
+// Generic command/display/polygon-list view (dview_command_list): one browsable table per core
+// that captures a render's draw commands (PS1 GP0, NDS 3D polys, DC TA lists...). The core's
+// update_func fills entries[] and mirrors disabled[]/sel_index into its own inspector each frame;
+// here we just draw the table and feed interaction back (a toggle bumps `generation` so the core
+// re-replays). All ImGui stays in emusyne-gui; the lib only owns the plain data.
+void imgui_emusyne_app::render_command_list_views()
+{
+    u32 wid = 0;
+    for (auto &clv : fsys->command_lists) {
+        debugger_view *dview = clv.view;
+        command_list_view &cl = dview->command_list;
+        managed_window *mw = register_managed_window(0x5800 + (wid++), mwk_debug_image,
+                                                      cl.label[0] ? cl.label : "Command List", false);
+        cl.is_visible = mw->enabled;
+        if (!mw->enabled) continue;
+
+        if (cl.update_func.func) // core fills entries[] + syncs disabled/sel into its inspector
+            cl.update_func.func(&fsys->dbgr, dview, cl.update_func.ptr, 0);
+
+        if (begin_managed_window(mw, cl.label[0] ? cl.label : "Command List")) {
+            const size_t n = cl.entries.size();
+            if (n == 0) {
+                ImGui::TextDisabled("No commands captured. Open the Render Inspector to capture a frame.");
+            } else {
+                if (cl.disabled.size() < n) cl.disabled.resize(n, 0);
+                ImGui::Text("%zu commands", n);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Show all")) { for (auto &d : cl.disabled) d = 0; cl.generation++; }
+
+                const bool has_cat = (cl.category_names != nullptr);
+                const int ncol = has_cat ? 4 : 3;
+                if (ImGui::BeginTable("##cmdlist", ncol,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY)) {
+                    ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, 28);
+                    ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 48);
+                    if (has_cat) ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 70);
+                    ImGui::TableSetupColumn("Detail", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableHeadersRow();
+
+                    static i32 last_sel = -2;
+                    bool sel_changed_external = (cl.sel_index != last_sel);
+                    bool list_clicked = false;
+                    for (size_t k = 0; k < n; k++) {
+                        command_list_entry &e = cl.entries[k];
+                        ImGui::PushID((int)k);
+                        ImGui::TableNextRow();
+
+                        ImGui::TableSetColumnIndex(0);
+                        bool shown = !cl.disabled[k];
+                        if (ImGui::Checkbox("##on", &shown)) { cl.disabled[k] = shown ? 0 : 1; cl.generation++; }
+
+                        ImGui::TableSetColumnIndex(1); ImGui::Text("%u", e.index);
+                        int dcol = 2;
+                        if (has_cat) {
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::TextUnformatted(e.category < cl.num_categories ? cl.category_names[e.category] : "?");
+                            dcol = 3;
+                        }
+                        ImGui::TableSetColumnIndex(dcol);
+                        bool is_sel = (cl.sel_index == static_cast<i32>(k));
+                        if (ImGui::Selectable(e.text, is_sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                            cl.sel_index = is_sel ? -1 : static_cast<i32>(k);
+                            list_clicked = true;
+                        }
+                        if (is_sel && sel_changed_external && !list_clicked)
+                            ImGui::SetScrollHereY(0.5f);
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                    last_sel = cl.sel_index;
+                }
+            }
+        }
+        ImGui::End();
+    }
+}
+
+void imgui_emusyne_app::render_image_views(ImGuiIO& io)
+{
+    u32 i=0;
+    for (auto &myv: fsys->images) {
+        image_view *iv = &myv.view->image;
+        iv->is_visible = false;
+        // image_view_present() consumes the image input sampled at the end of the previous GUI frame.
+        bool view_drawn = false;
+        managed_window *mw = register_managed_window(0x500 + (i++), mwk_debug_image, iv->label, IMAGE_VIEW_DEFAULT_ENABLE);
+        mw->debug_cost = myv.view->cost; // per-view: a render view may be LIGHT (DC) or HEAVY (e.g. NDS extra-debug render)
+        if (mw->enabled) {
+            if (begin_managed_window(mw, iv->label)) {
+                iv->is_visible = true;
+                view_drawn = true;
+                bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+                if (focused && iv->FPS_controls.enable) {
+                    window_steal_input = true; // ask the input loop not to also drive the game
+                    fps_camera_input(iv, io);
+                }
+                render_debugger_widgets(myv.view->options);
+                fsys->image_view_present(*myv.view, myv.texture);
+                ImVec2 img_min = ImGui::GetCursorScreenPos();
+                ImGui::Image(myv.texture.for_image(), myv.texture.sz_for_display, myv.texture.uv0, myv.texture.uv1);
+                {
+                    ImGui::SetCursorScreenPos(img_min);
+                    ImGui::InvisibleButton("##image_input", myv.texture.sz_for_display);
+                    iv->mouse_x = static_cast<i32>(io.MousePos.x - img_min.x);
+                    iv->mouse_y = static_cast<i32>(io.MousePos.y - img_min.y);
+                    iv->mouse_over = ImGui::IsItemHovered();
+                    iv->mouse_down = ImGui::IsItemActive();
+                    iv->mouse_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+                    iv->mouse_wheel = iv->mouse_over ? io.MouseWheel : 0.0f; // scroll cycles overlapping polys
+                }
+                if (iv->FPS_controls.enable)
+                    render_freecam_virtual_pad(iv);
+                render_debugger_post_widgets(myv.view->options);
+            }
+            ImGui::End();
+        }
+        if (!view_drawn) {
+            iv->mouse_clicked = false;
+            iv->mouse_over = false;
+            iv->mouse_down = false;
+            iv->mouse_wheel = 0.0f;
+        }
+    }
+}
+
+bool frontend_capability_available(
+    catalog_id capability, AppSettings &settings, bool fragment_stores_atomics)
+{
+    if (!capability) return true;
+    if (capability.value == "vulkan.fragment_stores_atomics") return fragment_stores_atomics;
+    if (capability.value == "frontend.spatial_audio") return five_one_output_supported();
+    if (capability.value == "frontend.head_tracking") { // the spatial mixer's own head tracking
+#if defined(__APPLE__)
+        if (__builtin_available(macOS 12.3, *)) return true;
+#endif
+        return false;
+    }
+    if (capability.value == "frontend.async_workers") {
+        i32 configured = settings.get_setting_int("async_workers", -1);
+        i32 available = configured == 0 ? 0
+            : configured > 0 ? configured : WorkPool::physical_cores() - 2;
+        return std::min(available, WorkPool::CAP) > 1;
+    }
+    return false;
+}
+
+static void render_core_option_row(jsm_core_option& opt, full_system* fsys,
+    AppSettings& settings, const char* ck, bool live, bool fragment_stores_atomics)
+{
+    if (!live && opt.runtime_only) return;
+    ImGui::PushID(opt.key);
+    bool available = !opt.description || frontend_capability_available(
+        opt.description->required_capability_id, settings, fragment_stores_atomics);
+    if (!available) ImGui::BeginDisabled();
+    if (opt.kind == jsm_core_option::OPTION_BUTTON) {
+        if (ImGui::Button(opt.label)) {
+            opt.value++; // latch; never persisted (runtime_only)
+            if (live && opt.consumer == COC_core && fsys && fsys->sys)
+                fsys->sys->option_changed(opt.key, opt.value);
+        }
+    } else if (opt.kind == jsm_core_option::OPTION_BOOL) {
+        bool val = (opt.value != 0);
+        if (ImGui::Checkbox(opt.label, &val)) {
+            opt.value = val ? 1 : 0;
+            if (!opt.runtime_only) settings.set_core_option(ck, opt.key, opt.value);
+            if (live && opt.consumer == COC_core && !opt.construct_only && fsys && fsys->sys)
+                fsys->sys->option_changed(opt.key, opt.value);
+        }
+    } else if (opt.kind == jsm_core_option::OPTION_STRING) {
+        float input_w = ImGui::GetContentRegionAvail().x * 0.5f;
+        ImGui::SetNextItemWidth(input_w > 80.0f ? input_w : 80.0f);
+
+        struct TabCBData { std::string dir; };
+        static TabCBData cb_data;
+        if (live && fsys)
+            cb_data.dir = fsys->sram_save_dir;
+        else {
+            std::string base = settings.get_saves_dir();
+            cb_data.dir = base.empty() ? std::string() : (base + "/" + ck);
+        }
+
+        auto tab_cb = [](ImGuiInputTextCallbackData *d) -> int {
+            auto *td = static_cast<TabCBData *>(d->UserData);
+            if (td->dir.empty()) return 0;
+            std::string prefix(d->Buf, static_cast<size_t>(d->BufTextLen));
+            std::error_code ec;
+            for (auto &entry : std::filesystem::directory_iterator(td->dir, ec)) {
+                if (entry.path().extension() != ".mcd") continue;
+                std::string stem = entry.path().stem().string();
+                if (stem.size() < prefix.size()) continue;
+                bool ok = true;
+                for (size_t i = 0; i < prefix.size(); i++) {
+                    if (tolower((unsigned char)stem[i]) != tolower((unsigned char)prefix[i])) {
+                        ok = false; break;
+                    }
+                }
+                if (!ok) continue;
+                d->DeleteChars(0, d->BufTextLen);
+                d->InsertChars(0, stem.c_str());
+                break;
+            }
+            return 0;
+        };
+
+        ImGui::InputText(opt.label, opt.str_value, sizeof(opt.str_value),
+                         ImGuiInputTextFlags_CallbackCompletion, tab_cb, &cb_data);
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            if (!opt.runtime_only) settings.set_core_option_str(ck, opt.key, opt.str_value);
+            if (live && !opt.construct_only && fsys)
+                fsys->apply_core_options(settings, ck);
+        }
+    } else { // OPTION_ENUM
+        int idx = opt.choice_index();
+        std::string items;
+        for (int ci = 0; ci < opt.num_choices; ci++) {
+            items += opt.choices[ci].label;
+            items += '\0';
+        }
+        items += '\0';
+        float combo_w = ImGui::GetContentRegionAvail().x * 0.5f;
+        ImGui::SetNextItemWidth(combo_w > 80.0f ? combo_w : 80.0f);
+        if (ImGui::Combo(opt.label, &idx, items.c_str())) {
+            if (idx >= 0 && idx < opt.num_choices) {
+                opt.value = opt.choices[idx].value;
+                if (!opt.runtime_only) settings.set_core_option(ck, opt.key, opt.value);
+                if (live && opt.consumer == COC_core && !opt.construct_only && fsys && fsys->sys)
+                    fsys->sys->option_changed(opt.key, opt.value);
+            }
+        }
+    }
+    if (!available) ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(available ? ImGuiHoveredFlags_None : ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (!available && opt.description)
+            ImGui::SetTooltip("Unavailable: frontend capability %.*s is not present.",
+                static_cast<i32>(opt.description->required_capability_id.value.size()),
+                opt.description->required_capability_id.value.data());
+        else if (opt.description && !opt.description->help.empty() && ImGui::BeginTooltip()) {
+            // Wrapped: an option's help is a paragraph, not a line across the screen.
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+            ImGui::TextUnformatted(opt.description->help.data(),
+                opt.description->help.data() + opt.description->help.size());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        else if (opt.construct_only)
+            ImGui::SetTooltip("Takes effect the next time this machine is started.");
+    }
+    ImGui::PopID();
+}
+
+
+static void render_opt_view(full_system *fsys, AppSettings& settings, const char* core_key,
+    bool fragment_stores_atomics, bool* p_open = nullptr)
+{
+    if (!fsys || !fsys->sys || !core_key) return;
+
+    {
+        ImVec2 vp = ImGui::GetMainViewport()->Size;
+        ImGui::SetNextWindowPos(ImVec2(vp.x - 430.0f, 30.0f), ImGuiCond_FirstUseEver);
+    }
+    ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_Appearing);
+    if (ImGui::Begin("Core Options for current core", p_open)) {
+        auto& opts = fsys->sys->options;
+        if (opts.empty() && fsys->sys->opts.empty())
+            ImGui::TextDisabled("This core has no options.");
+        std::string_view category;
+        for (auto& opt : opts) {
+            std::string_view next = opt.description ? opt.description->category : std::string_view{};
+            if (next != category) {
+                category = next;
+                ImGui::SeparatorText(category.empty() ? "Options" : category.data());
+            }
+            render_core_option_row(opt, fsys, settings, core_key, true, fragment_stores_atomics);
+        }
+        // Cores whose diagnostic controls use jsm_system::opts widgets expose
+        // those controls through their native path.
+        if (!fsys->sys->opts.empty()) {
+            ImGui::SeparatorText("Debug toggles");
+            for (auto& w : fsys->sys->opts)
+                render_debugger_widget(w);
+        }
+    }
+    ImGui::End();
+}
+
+void imgui_emusyne_app::render_debug_views(ImGuiIO& io, bool update_dasm_scroll, u64 cur_time)
+{
+    render_event_view();
+    render_memory_view();
+    render_disassembly_views(update_dasm_scroll);
+    render_dbglog_views(update_dasm_scroll, cur_time);
+    // Once per frame, not per line -- keeps the file readable live while tailing it, without a write
+    // syscall per traced instruction. Unconditional: logging can be on with the log window closed.
+    dbglog_file_flush();
+    render_image_views(io);
+    render_command_list_views();
+    render_trace_view(update_dasm_scroll);
+    render_console_view(update_dasm_scroll);
+    render_source_list_view(update_dasm_scroll);
+    u32 i = 0;
+    for (auto &wv : fsys->waveform_views) {
+        render_waveform_view(wv, i++);
+    }
+    for (auto &wv : fsys->waveform2_views) {
+        render_waveform2_view(wv, i++);
+    }
+    render_window_manager();
+}
+
+void imgui_emusyne_app::render_managed_window_toggles(bool as_menu)
+{
+    if (windows.num == 0) {
+        if (as_menu)
+            ImGui::MenuItem("No managed windows", nullptr, false, false);
+        return;
+    }
+
+    managed_window_kind old_mwk = windows.items[0].kind;
+    for (u32 i = 0; i < windows.num; i++) {
+        managed_window *mw = &windows.items[i];
+        if ((i > 0) && (mw->kind != old_mwk)) {
+            old_mwk = mw->kind;
+            ImGui::Separator();
+        }
+
+        bool mval = mw->enabled ? true : false;
+        ImGui::PushID(mw->id);
+        if (as_menu)
+            ImGui::MenuItem(mw->name, nullptr, &mval);
+        else
+            ImGui::Checkbox(mw->name, &mval);
+        ImGui::PopID();
+        set_managed_window_enabled(mw, mval);
+    }
+}
+
+struct CoreButtonDef { int dbcid; const char* name; };
+struct ChassisDef { JKEYS dbcid; const char* name; DIGITAL_BUTTON_KIND kind; };
+struct core_axis_def {
+    int id;
+    const char *name;
+};
+
+// ---------------------------------------------------------------------------
+// Settings-window core entry table (shared by Input and Options pages)
+// ---------------------------------------------------------------------------
+struct CoreEntry {
+    const char* label; const char* key;
+};
+static const std::vector<CoreEntry> settings_cores = [] {
+    std::vector<CoreEntry> result;
+    for (const core_family_description *family : get_hardware_catalog().core_families()) {
+        for (const core_mode_description &mode : family->modes) {
+            result.push_back({
+                .label = mode.label.data(),
+                .key = mode.id.value.data(),
+            });
+        }
+    }
+    std::sort(result.begin(), result.end(), [](const CoreEntry &left, const CoreEntry &right) {
+        return std::string_view(left.label) < std::string_view(right.label);
+    });
+    return result;
+}();
+static const int num_settings_cores = static_cast<int>(settings_cores.size());
+
+struct catalog_core_input_description {
+    int max_joypads{};
+    std::vector<CoreButtonDef> buttons{};
+    std::vector<ChassisDef> chassis{};
+    std::vector<core_axis_def> axes{};
+};
+
+// win32: a header above pulls <windows.h>, whose COM support defines `interface` as a macro (struct);
+// the catalog input code below uses it as an identifier. No COM in this TU -- drop the macro.
+#ifdef interface
+#undef interface
+#endif
+static catalog_core_input_description catalog_core_input_data(const CoreEntry &entry) {
+    catalog_core_input_description result;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = catalog.find_core_mode({entry.key});
+    const device_type_description *root = mode ? catalog.find_device_type(mode->root_device_type_id) : nullptr;
+    if (!root) return result;
+
+    for (const device_interface_description &interface : root->interfaces) {
+        if (interface.kind != HID_CHASSIS) continue;
+        for (const hid_control_description &control : interface.controls) {
+            JKEYS common_key = jkey_for_hid_semantic(control.semantic_id.value);
+            if (common_key == JK_NONE) continue;
+            result.chassis.push_back({
+                common_key,
+                control.label.data(),
+                control.kind == HCK_latching_switch ? DBK_SWITCH : DBK_BUTTON,
+            });
+        }
+    }
+
+    auto add_controller_interface = [&](const device_interface_description &interface) {
+        result.max_joypads++;
+        if (!result.buttons.empty() || !result.axes.empty()) return;
+        int axis_id = 0;
+        for (const hid_control_description &control : interface.controls) {
+            if (control.kind == HCK_analog_axis) {
+                result.axes.push_back({
+                    axis_id++,
+                    control.label.data(),
+                });
+                continue;
+            }
+            JKEYS common_key = jkey_for_hid_semantic(control.semantic_id.value);
+            if (common_key == JK_NONE) continue;
+            result.buttons.push_back({
+                common_key,
+                control.label.data(),
+            });
+        }
+    };
+
+    // Integrated controls, such as a Game Boy or Nintendo DS keypad, are
+    // interfaces of the root chassis rather than detachable peripherals.
+    for (const device_interface_description &interface : root->interfaces)
+        if (interface.kind == HID_CONTROLLER) add_controller_interface(interface);
+
+    for (const device_port_description &port : root->ports) {
+        bool controller_port = false;
+        for (const attachment_compatibility &compatible : catalog.find_compatible_endpoints(port)) {
+            for (const device_interface_description &interface : compatible.device->interfaces) {
+                if (interface.kind != HID_CONTROLLER) continue;
+                controller_port = true;
+                add_controller_interface(interface);
+                break;
+            }
+            if (controller_port) break;
+        }
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Settings page: General
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_general()
+{
+    ImGui::Spacing();
+    ImGui::SeparatorText("Interface");
+    {
+        int recent_limit = settings.get_recent_limit();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Recent entries");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::SliderInt("##recent_limit", &recent_limit, 1, 30))
+            settings.set_recent_limit(recent_limit);
+    }
+
+    {
+        int theme = settings.get_setting_int("ui_theme", ui_theme_night);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Theme");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::Combo("##ui_theme", &theme, "Day (slate background)\0Night (dark background, muted accents)\0"))
+            settings.set_setting_int("ui_theme", theme);
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Display");
+    {
+        int vs = settings.get_setting_int("vsync", 0);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("VSync");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        // Auto = vsync while at full speed, no-vsync when it can't keep up (dodges the 30fps cliff). Forced On =
+        // always vsync (can stutter to 30 when slow). Off = no vsync (lowest latency, may tear).
+        if (ImGui::Combo("##vsync", &vs,
+                "Auto (vsync; no-vsync only when slow)\0"
+                "Forced On (always vsync)\0"
+                "Off (no vsync; lowest latency, may tear)\0"))
+            settings.set_setting_int("vsync", vs);
+
+        bool snap = settings.get_setting_bool("snap_refresh", false);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Snap to host refresh");
+        ImGui::SameLine(180);
+        if (ImGui::Checkbox("##snap_refresh", &snap))
+            settings.set_setting_bool("snap_refresh", snap);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("When the emulated refresh is within 3%% of the monitor's refresh rate, pace to the\n"
+                              "monitor's rate instead (e.g. 59.94 -> 60). Removes the periodic judder from the\n"
+                              "refresh mismatch under VSync. The game then runs ~0.1%% off-speed.");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Performance");
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Multi-thread UI/emulator cores");
+    ImGui::SameLine(280);
+    {
+        bool mt = settings.get_setting_bool("mt_ui_split", true);
+        if (ImGui::Checkbox("##mt_ui_split", &mt))
+            settings.set_setting_bool("mt_ui_split", mt);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Run the emulator on its own thread while this thread renders and presents.\n"
+                              "The two overlap, so a frame costs max(emulation, render) instead of their sum.\n"
+                              "Applies live (Dreamcast with the hardware renderer, PC). The Xbox always runs\n"
+                              "on its own thread: its machine lives in a virtual machine that thread owns.");
+    }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Async workers");
+    ImGui::SameLine(280);
+    {
+        // -1 auto / 0 off / N explicit. The pool is sized once at startup (per-worker state, e.g. the SH4
+        // JIT's per-worker MIR contexts, can't survive a live resize) -> changes apply on restart.
+        int aw = settings.get_setting_int("async_workers", -1);
+        int idx = aw < 0 ? 0 : (aw == 0 ? 1 : aw + 1); // 0=Auto 1=Off 2..7=1..6
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::Combo("##async_workers", &idx, "Auto\0Off\0" "1\0" "2\0" "3\0" "4\0" "5\0" "6\0"))
+            settings.set_setting_int("async_workers", idx == 0 ? -1 : (idx == 1 ? 0 : idx - 1));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Background worker threads (texture decode, JIT compile) on the spare CPU cores.\n"
+                              "Auto = physical cores minus the dedicated emulator/UI threads (capped at 6),\n"
+                              "and at least 1 when the CPU has spare hyperthreads.\n"
+                              "Off = everything runs on the main threads. Takes effect on restart.");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Fast-Forward");
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Max speed (global)");
+    ImGui::SameLine(180);
+    {
+        int ff_speed = settings.get_ff_speed_global();
+        ImGui::SetNextItemWidth(100);
+        if (ImGui::InputInt("##ff_global", &ff_speed, 100, 100)) {
+            ff_speed = ((ff_speed + 50) / 100) * 100;
+            if (ff_speed < 200) ff_speed = 200;
+            settings.set_ff_speed_global(ff_speed);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%%  (%.0fx)", ff_speed / 100.0f);
+    }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Skip renders");
+    ImGui::SameLine(180);
+    {
+        bool ffsr = settings.get_setting_bool("ff_skip_render", false);
+        if (ImGui::Checkbox("##ff_skip_render", &ffsr))
+            settings.set_setting_bool("ff_skip_render", ffsr);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Draw only the last frame of each fast-forward batch instead of every frame.\n"
+                              "Faster, but the picture goes stale -- at high speeds you can fast-forward\n"
+                              "through a whole scene having drawn almost none of it. Off by default.");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Saves folder");
+
+    {
+        static char saves_buf[1024] = {};
+        static bool saves_buf_init  = false;
+        if (!saves_buf_init) {
+            snprintf(saves_buf, sizeof(saves_buf), "%s",
+                     settings.get_saves_dir().c_str());
+            saves_buf_init = true;
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Path");
+        ImGui::SameLine(180);
+        {
+            const float fp      = ImGui::GetStyle().FramePadding.x;
+            const float sp      = ImGui::GetStyle().ItemSpacing.x;
+            float browse_w = ImGui::CalcTextSize("Browse...").x + fp * 2.0f;
+            float open_w   = ImGui::CalcTextSize("Open").x      + fp * 2.0f;
+            float input_w  = ImGui::GetContentRegionAvail().x - browse_w - open_w - sp * 2.0f;
+            if (input_w < 80.0f) input_w = 80.0f;
+            ImGui::SetNextItemWidth(input_w);
+            if (ImGui::InputText("##saves_dir", saves_buf, sizeof(saves_buf),
+                                 ImGuiInputTextFlags_EnterReturnsTrue))
+                settings.set_saves_dir(saves_buf);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Base folder for save states and SRAM files.\n"
+                                  "Leave empty for ~/Documents/saves.\n"
+                                  "Per-core sub-folders are created automatically.");
+            ImGui::SameLine();
+            if (ImGui::Button("Browse...##saves")) {
+                std::string cur = settings.get_saves_dir();
+                std::string start = existing_dialog_dir(cur, false);
+                const char* picked = tinyfd_selectFolderDialog("Saves Directory",
+                                         start.c_str());
+                if (picked) {
+                    snprintf(saves_buf, sizeof(saves_buf), "%s", picked);
+                    settings.set_saves_dir(picked);
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Open##saves")) {
+                std::string path = settings.get_saves_dir();
+                if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
+            }
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Save defaults (per-core can override)");
+
+    {
+        // Saves (states, SRAM, memory cards) always live in the central per-core saves folder.
+
+        bool g_restore = settings.get_restore_persistent_stores_from_state_global();
+        if (ImGui::Checkbox("Restore persistent storage when loading a save state##g", &g_restore))
+            settings.set_restore_persistent_stores_from_state_global(g_restore);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Default: restore each device's SRAM, NVRAM, and memory-card payload\n"
+                              "from the save state. Persistent stores are always bundled.");
+
+        // Disk-flush pacing: how often SRAM/NVRAM is written out while running. A frequently
+        // dirtied store (e.g. NGP work RAM) would otherwise hit the disk every frame.
+        int interval_s = settings.get_persistent_store_sync_interval_ms() / 1000;
+        if (ImGui::SliderInt("Persistent-store flush interval (sec)##g", &interval_s, 1, 60)) {
+            if (interval_s < 1) interval_s = 1;
+            settings.set_persistent_store_sync_interval_ms(interval_s * 1000);
+            if (fsys) fsys->persistent_store_sync_interval_ms = interval_s * 1000;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Minimum seconds between periodic SRAM/NVRAM disk writes while running.\n"
+                              "Always flushed on pause (if enabled below), save-state, and exit.");
+
+        bool g_pausesync = settings.get_persistent_store_sync_on_pause();
+        if (ImGui::Checkbox("Flush persistent stores when paused##g", &g_pausesync)) {
+            settings.set_persistent_store_sync_on_pause(g_pausesync);
+            if (fsys) fsys->persistent_store_sync_on_pause = g_pausesync;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Write SRAM/NVRAM to disk on the play->pause transition.");
+
+        bool g_rtc_user = settings.get_rtc_default_user();
+        if (ImGui::Checkbox("RTC starts in user-set time (else wall clock)##g", &g_rtc_user))
+            settings.set_rtc_default_user(g_rtc_user);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("For systems with an RTC: default to a user-provided time instead of\n"
+                              "the host wall clock. Change live in the RTC window.");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Audio");
+
+    {
+        // Rate dropdown — populated from the device probe (available on first core load).
+        // Before any core is loaded, show the stored rate or "Auto-detect".
+        const auto& rates = fsys ? fsys->available_audio_rates : std::vector<u32>{};
+        u32 cur_rate = settings.get_audio_output_rate();
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Output sample rate");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(160);
+
+        char preview[32];
+        if (cur_rate == 0)
+            snprintf(preview, sizeof(preview), "Auto-detect");
+        else
+            snprintf(preview, sizeof(preview), "%u Hz", cur_rate);
+
+        if (ImGui::BeginCombo("##audio_rate", preview)) {
+            // "Auto-detect" entry — clears stored rate so next core load re-selects
+            bool sel = (cur_rate == 0);
+            if (ImGui::Selectable("Auto-detect", sel)) {
+                settings.set_audio_output_rate(0);
+            }
+            for (u32 r : rates) {
+                char lbl[32];
+                snprintf(lbl, sizeof(lbl), "%u Hz", r);
+                bool is_sel = (r == cur_rate);
+                if (ImGui::Selectable(lbl, is_sel))
+                    settings.set_audio_output_rate(r);
+                if (is_sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Output sample rate sent to the audio device.\n"
+                              "Takes effect when the next core is loaded.\n"
+                              "Prefer 48000 Hz to avoid double-resampling.");
+        if (!rates.empty() && cur_rate != 0) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(takes effect on next core load)");
+        }
+        if (rates.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(load a core to populate)");
+        }
+    }
+
+    {
+        static const char* pad_labels[] = { "None", "1/4 frame", "1/2 frame", "1 frame" };
+        int cur_pad = settings.get_audio_prime_padding();
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("Startup ramp cushion");
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(160);
+
+        if (ImGui::BeginCombo("##audio_pad", pad_labels[cur_pad])) {
+            for (int i = 0; i < 4; i++) {
+                bool sel = (i == cur_pad);
+                if (ImGui::Selectable(pad_labels[i], sel))
+                    settings.set_audio_prime_padding(i);
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Prepend a silent-to-audio ramp of this length\n"
+                              "before the first sample when resuming play.\n"
+                              "Prevents a click if the audio device woke up\n"
+                              "mid-frame. 1/4 frame is a good default.");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Virtual Input");
+
+    {
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("UI scale");
+        ImGui::SameLine(180);
+        float vs = settings.get_virtual_scale();
+        ImGui::SetNextItemWidth(160.0f);
+        if (ImGui::SliderFloat("##virtual_scale", &vs, 0.3f, 2.0f, "%.2f")) {
+            settings.set_virtual_scale(vs);
+            set_virtual_scale(vs);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Scale factor for virtual controller and keyboard overlay windows.");
+    }
+    {
+        bool vc = settings.get_show_virtual_controller_global();
+        if (ImGui::Checkbox("Show virtual controllers", &vc))
+            settings.set_show_virtual_controller_global(vc);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Show on-screen gamepad overlay by default.\nPer-core overrides available in Options.");
+    }
+    {
+        bool vk = settings.get_show_virtual_keyboard_global();
+        if (ImGui::Checkbox("Show virtual keyboards", &vk))
+            settings.set_show_virtual_keyboard_global(vk);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Show on-screen keyboard/keypad overlay by default.\nPer-core overrides available in Options.");
+    }
+    {
+        bool sd = settings.get_stick_as_dpad();
+        if (ImGui::Checkbox("Left stick acts as D-pad", &sd))
+            settings.set_stick_as_dpad(sd);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("On controllers with no analog stick of their own (most retro systems),\n"
+                              "use the gamepad's left stick as the D-pad (8-direction). Disable to\n"
+                              "require the physical D-pad.");
+    }
+    {
+        int winding = settings.get_setting_int("generic_button_winding", 0);
+        if (ImGui::Combo("Default generic keyboard-to-controller button winding", &winding,
+            "Clockwise\0Counter-clockwise\0"))
+            settings.set_setting_int("generic_button_winding", winding);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Controls how the generic A/S/Z/X keyboard diamond maps to four-button controllers.");
+    }
+    {
+        bool impossible = settings.get_setting_bool("impossible_dpad_inputs", false);
+        if (ImGui::Checkbox("Impossible D-pad inputs", &impossible))
+            settings.set_setting_bool("impossible_dpad_inputs", impossible);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Allow Up+Down or Left+Right to reach an emulated controller simultaneously.");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings page: BIOS
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_bios()
+{
+    struct SlugCache {
+        std::string slug;
+        std::vector<std::pair<const core_mode_description *, std::vector<BIOSCheckResult>>> entries;
+    };
+    static std::vector<SlugCache> cache;
+    static bool cache_dirty = true;
+
+    auto invalidate = [&]() { cache_dirty = true; };
+
+    static BiosScan bios_scan;
+    static std::string scan_summary;
+
+    // The scan result line is transient: clear it whenever this page is re-opened (i.e. it wasn't drawn the
+    // immediately-previous frame, so Settings was closed or on another tab in between).
+    static int last_bios_frame = -1;
+    int this_frame = ImGui::GetFrameCount();
+    if (this_frame != last_bios_frame + 1) scan_summary.clear();
+    last_bios_frame = this_frame;
+
+    if (ImGui::SmallButton("Re-check all")) invalidate();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(bios_scan.active());
+    if (ImGui::SmallButton("Scan folder for BIOSes...")) {
+        const char* root = tinyfd_selectFolderDialog("Scan a folder (recursively) for BIOS files", "");
+        if (root && root[0]) { scan_summary.clear(); bios_scan.start(root); }
+    }
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Each BIOS file is looked for where it was found or picked, then in its system's folder. "
+                       "Scan a folder (and the folders in it) to find the files by hash, or pick each one. "
+                       "Dimmed paths are defaults.");
+
+    // Background scan: progress while running, then apply the matches (each matched file's own location).
+    if (bios_scan.active()) {
+        ImGui::ProgressBar(bios_scan.progress());
+        ImGui::TextDisabled("Hashing: %s", bios_scan.current_file().c_str());
+    } else if (bios_scan.results_ready()) {
+        auto m = bios_scan.take_results();
+        int n = bios_scan_apply(m, settings);
+        char buf[192];
+        snprintf(buf, sizeof(buf), "Found %zu BIOS file(s) for %d system(s).", m.size(), n);
+        scan_summary = buf;
+        invalidate(); // refresh the per-system status now that the files' locations changed
+    }
+    if (!bios_scan.active() && !scan_summary.empty())
+        ImGui::TextColored(ImVec4(0.2f, 0.9f, 0.2f, 1.f), "%s", scan_summary.c_str());
+
+    if (cache_dirty) {
+        cache.clear();
+        for (const core_family_description *family : get_hardware_catalog().core_families()) {
+            for (const core_mode_description &mode : family->modes) {
+                if (!mode.firmware) continue;
+                std::string slug(mode.firmware->directory_id);
+                auto results = bios_check(mode.system, bios_get_sources(mode.system, settings));
+
+                SlugCache *sc = nullptr;
+                for (auto &s : cache) {
+                    if (s.slug == slug) {
+                        sc = &s;
+                        break;
+                    }
+                }
+                if (!sc) {
+                    cache.push_back({slug, {}});
+                    sc = &cache.back();
+                }
+                sc->entries.push_back({
+                    &mode,
+                    std::move(results),
+                });
+            }
+        }
+        cache_dirty = false;
+    }
+
+    ImGui::Spacing();
+
+    auto status_color = [](bios_status s) -> ImVec4 {
+        switch (s) {
+            case bios_status::ok:           return ImVec4(0.2f, 0.9f, 0.2f, 1.f);
+            case bios_status::unknown_hash: return ImVec4(0.9f, 0.8f, 0.1f, 1.f);
+            case bios_status::bad_hash:     return ImVec4(1.0f, 0.4f, 0.0f, 1.f);
+            case bios_status::missing:      return ImVec4(0.9f, 0.2f, 0.2f, 1.f);
+            default:                        return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+        }
+    };
+    auto status_label = [](bios_status s) -> const char* {
+        switch (s) {
+            case bios_status::ok:           return "OK";
+            case bios_status::unknown_hash: return "Present";
+            case bios_status::bad_hash:     return "Bad hash";
+            case bios_status::missing:      return "Missing";
+            default:                        return "?";
+        }
+    };
+
+    for (auto& sc : cache) {
+        const core_mode_description *first = sc.entries[0].first;
+        std::string configured = settings.get_bios_dir(sc.slug.c_str());
+        std::string effective  = configured.empty()
+            ? bios_default_dir(sc.slug.c_str())
+            : configured;
+
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", effective.c_str());
+        ImGui::PushID(sc.slug.c_str());
+
+        {
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+            const float fp = ImGui::GetStyle().FramePadding.x;
+            float browse_w = ImGui::CalcTextSize("Browse...").x + fp * 2.0f;
+            float open_w   = ImGui::CalcTextSize("Open").x      + fp * 2.0f;
+            float reset_w  = ImGui::CalcTextSize("Reset").x     + fp * 2.0f;
+            float label_w = ImGui::CalcTextSize(first->label.data()).x;
+            float avail    = ImGui::GetContentRegionAvail().x;
+            float reserved = label_w + spacing + browse_w + spacing + open_w + spacing;
+            if (!configured.empty()) reserved += reset_w + spacing;
+            float input_w = std::max(avail - reserved, 80.0f);
+
+            ImGui::Text("%s", first->label.data());
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(input_w);
+            if (configured.empty())
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            bool edited = ImGui::InputText("##bios", buf, sizeof(buf),
+                                           ImGuiInputTextFlags_EnterReturnsTrue);
+            if (configured.empty()) ImGui::PopStyleColor();
+            if (edited) { settings.set_bios_dir(sc.slug.c_str(), buf); invalidate(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Browse...")) {
+                std::string start = existing_dialog_dir(effective, false);
+                char title[128];
+                snprintf(title, sizeof(title), "BIOS Directory - %s", first->label.data());
+                const char* picked = tinyfd_selectFolderDialog(title, start.c_str());
+                if (picked) { settings.set_bios_dir(sc.slug.c_str(), picked); invalidate(); }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Open"))
+                SDL_OpenURL(("file://" + effective).c_str());
+            if (!configured.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Reset")) { settings.set_bios_dir(sc.slug.c_str(), ""); invalidate(); }
+            }
+        }
+
+        ImGui::Indent(16.f);
+        std::set<std::string_view> shown; // modes sharing a folder share files: each file once
+        for (auto& [entry, results] : sc.entries) {
+            if (sc.entries.size() > 1) ImGui::TextDisabled("%s:", entry->label.data());
+            for (auto& r : results) {
+                const std::string filename(r.file->filename);
+                ImGui::PushID(filename.c_str());
+                bios_status st = r.status;
+                ImVec4 col = (r.file->optional && st == bios_status::missing)
+                    ? ImVec4(0.5f, 0.5f, 0.5f, 1.f)
+                    : status_color(st);
+                ImGui::TextColored(col, "[%s]", status_label(st));
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", filename.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("- %.*s%s%s", static_cast<int>(r.file->label.size()), r.file->label.data(),
+                    r.file->optional ? " (optional)" : "", r.file->writable ? " [firmware]" : "");
+                // Where it is, and its own location: picked (a file, or a zip holding it) or cleared.
+                const bool first_listing = shown.insert(r.file->filename).second;
+                std::string member;
+                const std::string own = settings.get_bios_file(sc.slug.c_str(), r.file->filename, &member);
+                ImGui::Indent(16.f);
+                if (first_listing) {
+                    if (ImGui::SmallButton("Browse...")) {
+                        const std::string start = existing_dialog_dir(own.empty() ? effective : own, true);
+                        char title[160];
+                        snprintf(title, sizeof(title), "%s - %s", first->label.data(), filename.c_str());
+                        const char *picked = tinyfd_openFileDialog(title, start.c_str(), 0, nullptr, nullptr, 0);
+                        if (picked && picked[0]) {
+                            const firmware_file_location where = bios_file_location(*r.file, picked);
+                            settings.set_bios_file(sc.slug.c_str(), r.file->filename, where.path.c_str(),
+                                                   where.member.c_str());
+                            invalidate();
+                        }
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Pick this file, or a zip that holds it, wherever it is.");
+                    if (!own.empty()) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Clear")) {
+                            settings.set_bios_file(sc.slug.c_str(), r.file->filename, "");
+                            invalidate();
+                        }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Look for this file in the folder only.");
+                    }
+                    ImGui::SameLine();
+                }
+                if (r.own_location_missing)
+                    ImGui::TextColored(status_color(bios_status::bad_hash), "Not at %s%s%s%s", own.c_str(),
+                        member.empty() ? "" : " (", member.c_str(), member.empty() ? "" : ")");
+                if (r.own_location) {
+                    ImGui::TextDisabled("At %s", r.found.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.found.c_str());
+                } else if (!r.found.empty()) {
+                    // Found in the folder: the name in it.
+                    const std::string folder = effective.empty() || effective.back() == '/' ? effective : effective + "/";
+                    const bool inside = !folder.empty() && r.found.compare(0, folder.size(), folder) == 0;
+                    ImGui::TextDisabled("In the folder: %s", inside ? r.found.c_str() + folder.size() : r.found.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.found.c_str());
+                } else if (!r.own_location_missing) {
+                    ImGui::TextDisabled("Not in the folder");
+                }
+                ImGui::Unindent(16.f);
+                ImGui::PopID();
+            }
+        }
+        ImGui::Unindent(16.f);
+
+        ImGui::PopID();
+        ImGui::Spacing();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings page: Hotkeys
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_hotkeys()
+{
+    struct HkRow { const char* label; const char* key; const char* tip = nullptr; };
+    static const HkRow hk_rows[] = {
+        {"Leave Fullscreen / Menu", "console_menu",
+         "The full GUI: leaves fullscreen. The console interface: opens its menu over the game."},
+        {"Play / Pause", "pause"},
+        {"Save State", "save_state"},
+        {"Load State", "load_state"},
+        {"Previous Slot", "prev_slot"},
+        {"Next Slot", "next_slot"},
+        {"Screenshot", "screenshot"},
+        {"Release Mouse Capture", "release_mouse_capture"},
+        {"Begin Keyboard Capture", "begin_keyboard_capture"},
+        {"Toggle Mouse Capture", "toggle_mouse_capture"},
+        {"Toggle Input Capture (KB+Mouse)", "toggle_input_capture"},
+        {"Recenter Head Tracking", "recenter_head_tracking"},
+        {"Performance Overlay", "perf_overlay",
+         "Steps the performance overlay (the console menu's Performance overlay) through its views; nothing "
+         "while that is Totally disabled."},
+    };
+    // The labels' column: past the widest label on the page (Fast Forward, Fullscreen and the rows below).
+    float widest = 0.f;
+    for (const char *label : {"Fast Forward", "Fullscreen"}) widest = std::max(widest, ImGui::CalcTextSize(label).x);
+    for (const HkRow &row : hk_rows) widest = std::max(widest, ImGui::CalcTextSize(row.label).x);
+    const float key_col = std::max(160.f, widest + ImGui::GetStyle().ItemSpacing.x * 2.f);
+    static bool capturing_ff = false;
+    static bool capturing_fs = false;
+
+    ImGui::Spacing();
+
+    // Fast Forward binding
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Fast Forward");
+    ImGui::SameLine(key_col);
+    Binding ff_bind = settings.get_hotkey("fast_forward");
+    if (capturing_ff) {
+        ImGui::Button("Press a key...", ImVec2(160, 0));
+        Binding captured = Binding::capture_any();
+        if (!captured.is_none()) {
+            settings.set_hotkey("fast_forward", captured);
+            capturing_ff = false;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            capturing_ff = false;
+    } else {
+        if (ImGui::Button(ff_bind.display_name().c_str(), ImVec2(160, 0)))
+            capturing_ff = true;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##ff_reset")) {
+            settings.clear_hotkey("fast_forward");
+            capturing_ff = false;
+        }
+    }
+
+    // Fullscreen binding
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Fullscreen");
+    ImGui::SameLine(key_col);
+    Binding fs_bind = settings.get_hotkey("fullscreen");
+    if (capturing_fs) {
+        ImGui::Button("Press a key...", ImVec2(160, 0));
+        Binding captured = Binding::capture_any();
+        if (!captured.is_none()) {
+            settings.set_hotkey("fullscreen", captured);
+            capturing_fs = false;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            capturing_fs = false;
+    } else {
+        if (ImGui::Button(fs_bind.display_name().c_str(), ImVec2(160, 0)))
+            capturing_fs = true;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset##fs_reset")) {
+            settings.clear_hotkey("fullscreen");
+            capturing_fs = false;
+        }
+    }
+
+    // Save-state and other hotkeys
+    {
+        static const int num_hk_rows = (int)(sizeof(hk_rows)/sizeof(hk_rows[0]));
+        static int capturing_hk = -1;
+        for (int hi = 0; hi < num_hk_rows; hi++) {
+            ImGui::PushID(hi + 200);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("%s", hk_rows[hi].label);
+            if (hk_rows[hi].tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hk_rows[hi].tip);
+            ImGui::SameLine(key_col);
+            Binding b = settings.get_hotkey(hk_rows[hi].key);
+            if (capturing_hk == hi) {
+                ImGui::Button("Press a key...", ImVec2(160, 0));
+                Binding cap = Binding::capture_any();
+                if (!cap.is_none()) {
+                    settings.set_hotkey(hk_rows[hi].key, cap);
+                    capturing_hk = -1;
+                }
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                    capturing_hk = -1;
+            } else {
+                if (ImGui::Button(b.display_name().c_str(), ImVec2(160, 0)))
+                    capturing_hk = hi;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset")) {
+                    settings.clear_hotkey(hk_rows[hi].key);
+                    capturing_hk = -1;
+                }
+            }
+            ImGui::PopID();
+        }
+    }
+
+    // Light gun (Dreamcast). Aim is the mouse over the game picture; these are the gun's body buttons.
+    // They default to mouse buttons and only do anything when a port is set to Light Gun. D-pad + Start
+    // also come from the port's mapped controller, so a pad/keyboard can share menu duty.
+    ImGui::SeparatorText("Light Gun");
+    {
+        struct LgRow { const char* label; const char* key; int def_mouse; };
+        static const LgRow lg_rows[] = {
+            { "Trigger (A)", "lg_trigger", 0 },
+            { "Start", "lg_start", 1 },
+            { "B", "lg_b", -1 },
+            { "Reload (off-screen shot)", "lg_reload", 2 },
+        };
+        static int capturing_lg = -1;
+        float lg_col = key_col;
+        for (const LgRow &row : lg_rows) lg_col = std::max(lg_col, ImGui::CalcTextSize(row.label).x + ImGui::GetStyle().ItemSpacing.x * 2.f);
+        for (int li = 0; li < (int)(sizeof(lg_rows)/sizeof(lg_rows[0])); li++) {
+            ImGui::PushID(li + 400);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("%s", lg_rows[li].label);
+            ImGui::SameLine(lg_col);
+            if (capturing_lg == li) {
+                ImGui::Button("Press input...", ImVec2(160, 0));
+                Binding cap = Binding::capture_any();
+                if (!cap.is_none()) { settings.set_hotkey(lg_rows[li].key, cap); capturing_lg = -1; }
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturing_lg = -1;
+            } else {
+                Binding b = lg_effective_binding(settings, lg_rows[li].key, lg_rows[li].def_mouse);
+                if (ImGui::Button(b.is_none() ? "(unbound)" : b.display_name().c_str(), ImVec2(160, 0)))
+                    capturing_lg = li;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset")) { settings.clear_hotkey(lg_rows[li].key); capturing_lg = -1; }
+            }
+            ImGui::PopID();
+        }
+        ImGui::TextDisabled("Aim with the mouse over the game picture. Set a port to Light Gun in the core's Maple ports option.");
+    }
+
+    // Keyboard/mouse input capture (Dreamcast keyboard + mouse). Capture is entered by clicking the game
+    // picture or going fullscreen; these toggles choose which ways can leave it. Each is on by default.
+    ImGui::SeparatorText("Input Capture release (DC keyboard/mouse)");
+    {
+        struct CapRow { const char* label; const char* key; const char* tip; };
+        static const CapRow rows[] = {
+            { "Scroll Lock key", "kbm_rel_scrolllock", "Release with the Release Input Capture hotkey (default Scroll Lock)." },
+            { "Input Mode Toggle", "kbm_rel_inputtoggle", "Toggle capture with the Input Mode Toggle hotkey." },
+            { "Lose window focus", "kbm_rel_focusloss", "Release automatically when the window loses focus." },
+        };
+        for (auto& r : rows) {
+            bool v = settings.get_setting_bool(r.key, true);
+            if (ImGui::Checkbox(r.label, &v)) settings.set_setting_bool(r.key, v);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.tip);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings page: Input (per-core key bindings)
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_input()
+{
+    struct InputCapture {
+        char core_key[64] = {};
+        int  player = -1;
+        int  dbcid  = -1;
+        bool is_pad = false;
+        int axis_id = -1; // >=0 while capturing an analog axis (dbcid then -1)
+        bool axis_pos = false;
+    };
+    static InputCapture ic;
+    static int selected_core = 0;
+    // Default the core selection to the currently-open system (re-syncs when the loaded system changes),
+    // like Settings > Options. Still freely navigable; the sync only fires when `which` changes.
+    static int synced_which = -1;
+    if (static_cast<int>(which) != synced_which) {
+        synced_which = static_cast<int>(which);
+        if (const char* ck = AppSettings::sys_to_core_key(which))
+            for (int i = 0; i < num_settings_cores; i++)
+                if (settings_cores[i].key && strcmp(settings_cores[i].key, ck) == 0) { selected_core = i; break; }
+    }
+    if (selected_core >= num_settings_cores) selected_core = 0;
+
+    // Left: scrollable core list
+    ImGui::BeginChild("##input_core_list", ImVec2(148, 0), true);
+    for (int i = 0; i < num_settings_cores; i++) {
+        if (ImGui::Selectable(settings_cores[i].label, selected_core == i))
+            selected_core = i;
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    // Right: bindings for selected core
+    ImGui::BeginChild("##input_core_content", ImVec2(0, 0), false);
+    {
+        int i = selected_core;
+        bool live = (fsys && fsys->sys &&
+                     AppSettings::sys_to_core_key(which) != nullptr &&
+                     strcmp(AppSettings::sys_to_core_key(which), settings_cores[i].key) == 0);
+        catalog_core_input_description catalog_input = catalog_core_input_data(settings_cores[i]);
+        const CoreButtonDef *button_defs = catalog_input.buttons.data();
+        int num_button_defs = static_cast<int>(catalog_input.buttons.size());
+        const ChassisDef *chassis_defs = catalog_input.chassis.data();
+        int num_chassis_defs = static_cast<int>(catalog_input.chassis.size());
+
+        int num_players = catalog_input.max_joypads;
+        if (live) {
+            num_players = 0;
+            if (fsys->io.controller1.vec) num_players++;
+            if (fsys->io.controller2.vec) num_players++;
+            if (fsys->io.controller3.vec) num_players++;
+            if (fsys->io.controller4.vec) num_players++;
+        }
+
+        if (num_players == 0) {
+            ImGui::TextDisabled("No gamepad support for this core.");
+        } else {
+            const char* dck = settings_cores[i].key;
+
+            // Device -> player assignment: bind the keyboard to any player, and route each
+            // connected gamepad to a controller. (0 = None, 1..num_players = P1..Pn.)
+            ImGui::SeparatorText("Device Assignment");
+            {
+                static const char* pl_names[5] = { "None", "P1", "P2", "P3", "P4" };
+                const float combo_w = 130.0f;
+                // Label on the left, combo pulled to the right edge of the panel (settings-row style).
+                auto player_row = [&](const char* label, const char* id, int cur, auto&& set) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(label);
+                    ImGui::SameLine();
+                    float avail = ImGui::GetContentRegionAvail().x;
+                    if (avail > combo_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - combo_w);
+                    ImGui::SetNextItemWidth(combo_w);
+                    int shown = (cur >= 0 && cur <= 4) ? cur : 0;
+                    if (ImGui::BeginCombo(id, pl_names[shown])) {
+                        for (int q = 0; q <= num_players; q++)
+                            if (ImGui::Selectable(pl_names[q], cur == q)) set(q);
+                        ImGui::EndCombo();
+                    }
+                };
+                player_row("Keyboard", "##kbd_assign", settings.get_kbd_player(dck),
+                           [&](int q){ settings.set_kbd_player(dck, q); });
+
+                int npads = gp::count();
+                if (npads == 0) {
+                    ImGui::TextDisabled("(no gamepads connected)");
+                } else {
+                    for (int pi = 0; pi < npads; pi++) {
+                        ImGui::PushID(pi + 3000);
+                        char label[96];
+                        snprintf(label, sizeof(label), "Gamepad %d: %s", pi + 1, gp::name_idx(pi));
+                        player_row(label, "##pad_assign", settings.get_pad_player(dck, pi),
+                                   [&, pi](int q){ settings.set_pad_player(dck, pi, q); });
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::Spacing();
+            }
+
+            full_system::pio_ref *cptrs[4] = {
+                &fsys->io.controller1, &fsys->io.controller2,
+                &fsys->io.controller3, &fsys->io.controller4
+            };
+
+            if (ImGui::BeginTabBar("##players")) {
+                static const char* player_labels[] = { "P1", "P2", "P3", "P4" };
+                for (int p = 1; p <= num_players; p++) {
+                    if (ImGui::BeginTabItem(player_labels[p - 1])) {
+                        struct BtnRow { int dbcid; const char* name; };
+                        BtnRow rows[20];
+                        int nrows = 0;
+
+                        if (live && cptrs[p-1]->vec && fsys->machine && fsys->machine->devices) {
+                            physical_io_device &controller = cptrs[p-1]->get();
+                            const device_interface_instance *interface =
+                                fsys->machine->devices->find_interface(HID_CONTROLLER, &controller);
+                            if (interface && interface->description)
+                                for (const hid_control_description &control : interface->description->controls) {
+                                    if (control.kind == HCK_analog_axis || nrows >= 20) continue;
+                                    const JKEYS semantic = jkey_for_hid_semantic(control.semantic_id.value);
+                                    if (semantic != JK_NONE) rows[nrows++] = {semantic, control.label.data()};
+                                }
+                        } else {
+                            for (int bi = 0; bi < num_button_defs && nrows < 20; bi++)
+                                rows[nrows++] = {
+                                    button_defs[bi].dbcid,
+                                    button_defs[bi].name,
+                                };
+                        }
+
+                        if (ImGui::BeginTable("##btntbl", 5,
+                                ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                            ImGui::TableSetupColumn("Button",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                            ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                            ImGui::TableSetupColumn("##clrkbd", ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                            ImGui::TableSetupColumn("Gamepad",  ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                            ImGui::TableSetupColumn("##clrpad", ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                            ImGui::TableHeadersRow();
+
+                            for (int bi = 0; bi < nrows; bi++) {
+                                int dbcid = rows[bi].dbcid;
+                                const char* btn_label = rows[bi].name;
+
+                                ImGui::PushID(bi + p * 100);
+                                ImGui::TableNextRow();
+
+                                ImGui::TableSetColumnIndex(0);
+                                ImGui::AlignTextToFramePadding();
+                                ImGui::TextUnformatted(btn_label);
+
+                                auto render_slot = [&](bool is_pad, int col_binding, int col_clear) {
+                                    ImGui::PushID(is_pad ? 1 : 0); // the two slots' buttons ("x", "(none)") apart
+                                    bool capturing = (ic.player == p && ic.dbcid == dbcid &&
+                                                      strcmp(ic.core_key, settings_cores[i].key) == 0 &&
+                                                      ic.is_pad == is_pad);
+                                    ImGui::TableSetColumnIndex(col_binding);
+                                    if (capturing) {
+                                        ImGui::Button("Press a key...", ImVec2(-1, 0));
+                                        Binding captured = Binding::capture_any();
+                                        if (!captured.is_none()) {
+                                            if (is_pad) settings.set_input_pad(settings_cores[i].key, p, dbcid, captured);
+                                            else        settings.set_input_kbd(settings_cores[i].key, p, dbcid, captured);
+                                            ic.player = -1; ic.dbcid = -1;
+                                        }
+                                        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                                            ic.player = -1;
+                                    } else {
+                                        bool has_custom = false;
+                                        std::string bname;
+                                        if (is_pad) {
+                                            Binding b = settings.get_input_pad(settings_cores[i].key, p, dbcid);
+                                            if (!b.is_none()) { has_custom = true; bname = b.display_name(); }
+                                            else              { bname = (p == 1) ? "(auto)" : "(none)"; }
+                                        } else {
+                                            Binding custom = settings.get_input_kbd(settings_cores[i].key, p, dbcid);
+                                            if (!custom.is_none()) {
+                                                has_custom = true;
+                                                bname = custom.display_name();
+                                            } else {
+                                                Binding def = settings.get_default_kbd(settings_cores[i].key, dbcid);
+                                                if (!def.is_none()) bname = def.display_name();
+                                                else                bname = "(none)";
+                                            }
+                                        }
+                                        if (!has_custom) {
+                                            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                            if (ImGui::Button(bname.c_str(), ImVec2(-1, 0))) {
+                                                snprintf(ic.core_key, sizeof(ic.core_key), "%s", settings_cores[i].key);
+                                                ic.player = p; ic.dbcid = dbcid; ic.is_pad = is_pad; ic.axis_id = -1;
+                                            }
+                                            ImGui::PopStyleColor();
+                                        } else {
+                                            if (ImGui::Button(bname.c_str(), ImVec2(-1, 0))) {
+                                                snprintf(ic.core_key, sizeof(ic.core_key), "%s", settings_cores[i].key);
+                                                ic.player = p; ic.dbcid = dbcid; ic.is_pad = is_pad; ic.axis_id = -1;
+                                            }
+                                        }
+                                    }
+                                    ImGui::TableSetColumnIndex(col_clear);
+                                    bool has_custom_check = is_pad
+                                        ? !settings.get_input_pad(settings_cores[i].key, p, dbcid).is_none()
+                                        : !settings.get_input_kbd(settings_cores[i].key, p, dbcid).is_none();
+                                    if (has_custom_check) {
+                                        if (ImGui::SmallButton("x")) {
+                                            if (is_pad) settings.clear_input_pad(settings_cores[i].key, p, dbcid);
+                                            else        settings.clear_input_kbd(settings_cores[i].key, p, dbcid);
+                                            if (ic.player == p && ic.dbcid == dbcid && ic.is_pad == is_pad)
+                                                ic.player = -1;
+                                        }
+                                    }
+                                    ImGui::PopID();
+                                };
+
+                                render_slot(false, 1, 2);
+                                render_slot(true,  3, 4);
+
+                                ImGui::PopID();
+                            }
+                            ImGui::EndTable();
+                        }
+
+                        // Analog axes: keyboard -/+ (and proportional pad-axis) binding. From the LIVE controller
+                        // when a game is running, else the static per-core descriptor -- so axes stay bindable and
+                        // clearable WITHOUT a game loaded, like the digital buttons above.
+                        {
+                            struct AxRow { int id; const char* name; };
+                            AxRow axlist[16]; int naxl = 0;
+                            if (live && cptrs[p-1]->vec) {
+                                for (auto& aa : cptrs[p-1]->get().controller.analog_axes)
+                                    if (naxl < 16) axlist[naxl++] = { (int)aa.id, aa.name };
+                            } else {
+                                for (const core_axis_def &axis : catalog_input.axes)
+                                    if (naxl < 16)
+                                        axlist[naxl++] = {
+                                            axis.id,
+                                            axis.name,
+                                        };
+                            }
+                            const char* ckey = settings_cores[i].key;
+                            if (naxl > 0) {
+                                ImGui::Spacing();
+                                ImGui::TextDisabled("Analog axes: keyboard \xC2\xB1 (digital), or bind a real pad axis/trigger (proportional).");
+                                if (ImGui::BeginTable("##axtbl", 7,
+                                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                                    ImGui::TableSetupColumn("Axis", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                                    ImGui::TableSetupColumn("Key -", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                                    ImGui::TableSetupColumn("##cn", ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                                    ImGui::TableSetupColumn("Key +", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                                    ImGui::TableSetupColumn("##cp", ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                                    ImGui::TableSetupColumn("Pad", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                                    ImGui::TableSetupColumn("##cpad",ImGuiTableColumnFlags_WidthFixed, 22.0f);
+                                    ImGui::TableHeadersRow();
+                                    for (int axrow = 0; axrow < naxl; axrow++) {
+                                        int axid = axlist[axrow].id;
+                                        ImGui::PushID(5000 + axrow + p * 100);
+                                        ImGui::TableNextRow();
+                                        ImGui::TableSetColumnIndex(0);
+                                        ImGui::AlignTextToFramePadding();
+                                        ImGui::TextUnformatted(axlist[axrow].name);
+                                        auto axslot = [&](bool positive, int colb, int colc) {
+                                            ImGui::PushID(positive ? 1 : 0); // unique IDs for the two "(none)" slots
+                                            bool capturing = (ic.player == p && ic.axis_id == axid && !ic.is_pad &&
+                                                              ic.axis_pos == positive && strcmp(ic.core_key, ckey) == 0);
+                                            ImGui::TableSetColumnIndex(colb);
+                                            if (capturing) {
+                                                ImGui::Button("Press a key...", ImVec2(-1, 0));
+                                                Binding cap = Binding::capture_any();
+                                                if (!cap.is_none()) { settings.set_input_axis(ckey, p, axid, positive, false, cap); ic.player = -1; ic.axis_id = -1; }
+                                                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ic.player = -1;
+                                            } else {
+                                                Binding b = settings.get_input_axis(ckey, p, axid, positive, false);
+                                                std::string nm = b.is_none() ? "(none)" : b.display_name();
+                                                if (b.is_none()) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                                if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
+                                                    snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
+                                                    ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_pos = positive; ic.is_pad = false;
+                                                }
+                                                if (b.is_none()) ImGui::PopStyleColor();
+                                            }
+                                            ImGui::TableSetColumnIndex(colc);
+                                            if (!settings.get_input_axis(ckey, p, axid, positive, false).is_none())
+                                                if (ImGui::SmallButton(positive ? "x##axp" : "x##axn")) {
+                                                    settings.clear_input_axis(ckey, p, axid, positive, false);
+                                                    if (ic.player == p && ic.axis_id == axid && ic.axis_pos == positive) ic.player = -1;
+                                                }
+                                            ImGui::PopID();
+                                        };
+                                        // Proportional gamepad-axis slot (sticks + triggers). Stored once at positive=true,pad=true;
+                                        // axis_positive encodes "not inverted". Capture accepts ONLY a real pad axis deflection.
+                                        auto pad_axslot = [&](int colb, int colc) {
+                                            ImGui::PushID(2); // distinct from the two keyboard slots (0/1)
+                                            bool capturing = (ic.player == p && ic.axis_id == axid && ic.is_pad &&
+                                                              strcmp(ic.core_key, ckey) == 0);
+                                            ImGui::TableSetColumnIndex(colb);
+                                            if (capturing) {
+                                                ImGui::Button("Move an axis...", ImVec2(-1, 0));
+                                                Binding cap = Binding::capture_any();
+                                                if (cap.source == BindingSource::GamepadAxis) {
+                                                    settings.set_input_axis(ckey, p, axid, true, /*pad=*/true, cap);
+                                                    ic.player = -1; ic.axis_id = -1; ic.is_pad = false;
+                                                }
+                                                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { ic.player = -1; ic.is_pad = false; }
+                                            } else {
+                                                Binding b = settings.get_input_axis(ckey, p, axid, true, /*pad=*/true);
+                                                bool none = b.is_none();
+                                                std::string nm = none ? (p == 1 ? "(auto)" : "(none)") : b.display_name();
+                                                if (none) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                                if (ImGui::Button(nm.c_str(), ImVec2(-1, 0))) {
+                                                    snprintf(ic.core_key, sizeof(ic.core_key), "%s", ckey);
+                                                    ic.player = p; ic.dbcid = -1; ic.axis_id = axid; ic.axis_pos = true; ic.is_pad = true;
+                                                }
+                                                if (none) ImGui::PopStyleColor();
+                                            }
+                                            ImGui::TableSetColumnIndex(colc);
+                                            if (!settings.get_input_axis(ckey, p, axid, true, /*pad=*/true).is_none())
+                                                if (ImGui::SmallButton("x##axpad")) {
+                                                    settings.clear_input_axis(ckey, p, axid, true, /*pad=*/true);
+                                                    if (ic.player == p && ic.axis_id == axid && ic.is_pad) ic.player = -1;
+                                                }
+                                            ImGui::PopID();
+                                        };
+                                        bool is_trig = strstr(axlist[axrow].name, "trig") != nullptr;
+                                        if (!is_trig) axslot(false, 1, 2); // sticks: Key - (low). Triggers rest at 0 -> no Key -.
+                                        axslot(true, 3, 4); // Key + (high / trigger press = full 0xFF)
+                                        pad_axslot(5, 6); // real gamepad axis (proportional)
+                                        ImGui::PopID();
+                                    }
+                                    ImGui::EndTable();
+                                }
+                            }
+                        }
+
+                        ImGui::EndTabItem();
+                    }
+                }
+                ImGui::EndTabBar();
+            }
+        }
+
+        // Chassis button bindings
+        if (num_chassis_defs > 0) {
+            ImGui::Spacing();
+            ImGui::SeparatorText("Chassis Controls");
+
+            struct CaptureChassis { char core_key[64] = {}; int idx = -1; };
+            static CaptureChassis cc;
+
+            if (ImGui::BeginTable("##chstbl", 3,
+                    ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Button",   ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupColumn("Binding",  ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                ImGui::TableSetupColumn("##clrchs", ImGuiTableColumnFlags_WidthFixed,  22.0f);
+                ImGui::TableHeadersRow();
+
+                for (int ci = 0; ci < num_chassis_defs; ci++) {
+                    const ChassisDef &cd = chassis_defs[ci];
+                    ImGui::PushID(ci + 5000);
+                    ImGui::TableNextRow();
+
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(cd.name);
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(cd.kind == DBK_SWITCH ? "(switch)" : "(button)");
+
+                    ImGui::TableSetColumnIndex(1);
+                    bool capturing_this = (cc.idx == ci &&
+                                           strcmp(cc.core_key, settings_cores[i].key) == 0);
+                    Binding b = settings.effective_chassis_hotkey(settings_cores[i].key, cd.dbcid);
+                    if (capturing_this) {
+                        ImGui::Button("Press a key...", ImVec2(-1, 0));
+                        Binding cap = Binding::capture_any();
+                        if (!cap.is_none()) {
+                            settings.set_chassis_hotkey(settings_cores[i].key, cd.dbcid, cap);
+                            cc.idx = -1;
+                        }
+                        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                            cc.idx = -1;
+                    } else {
+                        if (ImGui::Button(b.display_name().c_str(), ImVec2(-1, 0))) {
+                            cc.idx = ci;
+                            snprintf(cc.core_key, sizeof(cc.core_key), "%s", settings_cores[i].key);
+                        }
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    Binding custom = settings.get_chassis_hotkey(settings_cores[i].key, cd.dbcid);
+                    if (!custom.is_none()) {
+                        if (ImGui::SmallButton("x")) {
+                            settings.clear_chassis_hotkey(settings_cores[i].key, cd.dbcid);
+                            if (cc.idx == ci && strcmp(cc.core_key, settings_cores[i].key) == 0)
+                                cc.idx = -1;
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("Reset to default");
+                    }
+
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+        }
+    }
+    ImGui::EndChild(); // ##input_core_content
+}
+
+// ---------------------------------------------------------------------------
+// Settings page: Options (per-core)
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_options()
+{
+    static int selected_core = 0;
+    // Default the core selection to the currently-open system (and re-sync whenever the loaded system
+    // changes), so Settings > Options lands on the core you're actually running. Still freely navigable
+    // afterward -- the sync only fires when `which` changes, not on every frame.
+    static int synced_which = -1;
+    if (static_cast<int>(which) != synced_which) {
+        synced_which = static_cast<int>(which);
+        if (const char* ck = AppSettings::sys_to_core_key(which))
+            for (int i = 0; i < num_settings_cores; i++)
+                if (settings_cores[i].key && strcmp(settings_cores[i].key, ck) == 0) { selected_core = i; break; }
+    }
+    if (selected_core >= num_settings_cores) selected_core = 0;
+
+    // Left: scrollable core list
+    ImGui::BeginChild("##opt_core_list", ImVec2(148, 0), true);
+    for (int i = 0; i < num_settings_cores; i++) {
+        if (ImGui::Selectable(settings_cores[i].label, selected_core == i))
+            selected_core = i;
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    // Right: options for selected core
+    ImGui::BeginChild("##opt_core_content", ImVec2(0, 0), false);
+    {
+        int i = selected_core;
+        const char* ck = settings_cores[i].key;
+        bool live = (fsys && fsys->sys &&
+                     AppSettings::sys_to_core_key(which) != nullptr &&
+                     strcmp(AppSettings::sys_to_core_key(which), ck) == 0);
+        // Live peripheral tree. Port compatibility and labels come from the
+
+        // Virtual input per-core overrides
+        {
+            ImGui::SeparatorText("Virtual Input");
+
+            // Helper: renders one override row (controller or keyboard).
+            // label/tip describe what it controls; global_val is the current global default.
+            auto virt_override_row = [&](
+                const char* label, const char* tip,
+                bool  global_val,
+                bool  has_override,
+                bool  override_val,
+                auto  fn_set,
+                auto  fn_clear)
+            {
+                ImGui::PushID(label);
+                bool use_override = has_override;
+                if (ImGui::Checkbox("##ov", &use_override)) {
+                    if (use_override) fn_set(global_val);
+                    else              fn_clear();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Enable per-core override");
+                ImGui::SameLine();
+                bool val = has_override ? override_val : global_val;
+                ImGui::BeginDisabled(!has_override);
+                if (ImGui::Checkbox(label, &val)) {
+                    if (has_override) fn_set(val);
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered()) {
+                    if (has_override)
+                        ImGui::SetTooltip("%s\n(per-core override)", tip);
+                    else
+                        ImGui::SetTooltip("%s\n(using global default: %s)", tip, global_val ? "on" : "off");
+                }
+                ImGui::PopID();
+            };
+
+            virt_override_row(
+                "Show virtual controller", "Show gamepad overlay for this core.",
+                settings.get_show_virtual_controller_global(),
+                settings.has_show_virtual_controller_override(ck),
+                settings.get_show_virtual_controller(ck),
+                [&](bool v){ settings.set_show_virtual_controller(ck, v); },
+                [&](){ settings.clear_show_virtual_controller(ck); }
+            );
+
+            virt_override_row(
+                "Show virtual keyboard", "Show keyboard/keypad overlay for this core.",
+                settings.get_show_virtual_keyboard_global(),
+                settings.has_show_virtual_keyboard_override(ck),
+                settings.get_show_virtual_keyboard(ck),
+                [&](bool v){ settings.set_show_virtual_keyboard(ck, v); },
+                [&](){ settings.clear_show_virtual_keyboard(ck); }
+            );
+            ImGui::Spacing();
+        }
+
+        // Per-core fast-forward override
+        {
+            ImGui::SeparatorText("Performance");
+            int core_ff = settings.get_ff_speed_core(ck);
+            bool has_custom = (core_ff > 0);
+            if (ImGui::Checkbox("Override fast-forward speed", &has_custom)) {
+                if (has_custom)
+                    settings.set_ff_speed_core(ck, settings.get_ff_speed_global());
+                else
+                    settings.clear_ff_speed_core(ck);
+                core_ff = settings.get_ff_speed_core(ck);
+            }
+            if (has_custom) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(100);
+                if (ImGui::InputInt("##core_ff", &core_ff, 100, 100)) {
+                    core_ff = ((core_ff + 50) / 100) * 100;
+                    if (core_ff < 200) core_ff = 200;
+                    settings.set_ff_speed_core(ck, core_ff);
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("%%  (%.0fx)", core_ff / 100.0f);
+            } else {
+                ImGui::SameLine();
+                ImGui::TextDisabled("global (%d%%)", settings.get_ff_speed_global());
+            }
+            ImGui::Spacing();
+        }
+
+        // Save-state / SRAM options
+        {
+            ImGui::SeparatorText("Saves");
+
+            auto save_override_row = [&](
+                const char* label, const char* tip,
+                bool  global_val,
+                bool  has_override,
+                bool  override_val,
+                auto  fn_set,
+                auto  fn_clear
+            ) {
+                ImGui::PushID(label);
+                bool ov = has_override;
+                if (ImGui::Checkbox("##ov", &ov)) {
+                    if (ov) fn_set(global_val);
+                    else    fn_clear();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Override the global default for this core.");
+                ImGui::SameLine();
+                if (has_override) {
+                    bool val = override_val;
+                    if (ImGui::Checkbox(label, &val)) fn_set(val);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+                } else {
+                    ImGui::BeginDisabled();
+                    bool display = global_val;
+                    ImGui::Checkbox(label, &display);
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Using global default (%s). Check the box on the left to override.",
+                                          global_val ? "ON" : "OFF");
+                }
+                ImGui::PopID();
+            };
+
+            // Saves (states, SRAM, memory cards) always live in the central per-core saves folder.
+
+            save_override_row(
+                "Restore persistent storage when loading a save state",
+                "Every device-owned store is bundled in the .jsst zip.\n"
+                "Enable to restore it; disable to keep current on-disk data.",
+                settings.get_restore_persistent_stores_from_state_global(),
+                settings.has_restore_persistent_stores_from_state_override(ck),
+                settings.get_restore_persistent_stores_from_state(ck),
+                [&](bool v) {
+                    settings.set_restore_persistent_stores_from_state(ck, v);
+                    if (live) fsys->restore_persistent_stores_from_state = v;
+                },
+                [&]() {
+                    settings.clear_restore_persistent_stores_from_state(ck);
+                    if (live)
+                        fsys->restore_persistent_stores_from_state =
+                            settings.get_restore_persistent_stores_from_state_global();
+                });
+
+            ImGui::Spacing();
+        }
+
+        // Display options: the heading only over options there are
+        {
+            const char *xbox_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+            const bool nearest_neighbor = !ck || !xbox_key || std::strcmp(ck, xbox_key) != 0;
+            const core_mode_description *display_mode = get_hardware_catalog().find_core_mode(catalog_id{ck});
+            const bool overscan = display_mode && display_mode->overscan;
+            if (nearest_neighbor || overscan || (live && !fsys->present_widgets.empty()) ||
+                (!live && strcmp(ck, "apple2.enhanced") == 0))
+                ImGui::SeparatorText("Display");
+
+            // Nearest Neighbor (the Xbox's own Scaling option instead)
+            if (nearest_neighbor) {
+                i32 nn_saved = settings.get_core_option(ck, "nearest_neighbor", -1);
+                bool nn = (nn_saved > 0);
+                if (ImGui::Checkbox("Nearest Neighbor", &nn)) {
+                    settings.set_core_option(ck, "nearest_neighbor", nn ? 1 : 0);
+                    if (live) {
+                        fsys->output.nearest_neighbor = nn;
+                        fsys->setup_present_widgets(settings, ck);
+                    }
+                }
+                if (ImGui::IsItemHovered() && nn_saved < 0)
+                    ImGui::SetTooltip("Not yet set — will use automatic default on load.");
+            }
+
+            // Hide Overscan, for a system whose picture has an overscan border
+            if (overscan) {
+                bool ho = (settings.get_core_option(ck, "hide_overscan", 0) != 0);
+                if (ImGui::Checkbox("Hide Overscan", &ho)) {
+                    settings.set_core_option(ck, "hide_overscan", ho ? 1 : 0);
+                    if (live) {
+                        fsys->output.hide_overscan = ho;
+                        fsys->setup_present_widgets(settings, ck);
+                    }
+                }
+            }
+
+            // Core-specific present_widgets
+            if (live) {
+                for (auto& pw : fsys->present_widgets) {
+                    u32 old_val = (pw.widget.kind == JSMD_radiogroup)
+                        ? pw.widget.radiogroup.value : pw.widget.checkbox.value;
+                    render_debugger_widget(pw.widget);
+                    u32 new_val = (pw.widget.kind == JSMD_radiogroup)
+                        ? pw.widget.radiogroup.value : pw.widget.checkbox.value;
+                    if (new_val != old_val)
+                        settings.set_core_option(ck, pw.ini_key, (i32)new_val);
+                }
+            } else if (strcmp(ck, "apple2.enhanced") == 0) {
+                i32 cm = settings.get_core_option(ck, "color_mode", 0);
+                int ch = cm;
+                ImGui::RadioButton("Monochrome",    &ch, 0); ImGui::SameLine();
+                ImGui::RadioButton("Green Phosphor",&ch, 1); ImGui::SameLine();
+                ImGui::RadioButton("Color NTSC",    &ch, 2);
+                if (ch != cm)
+                    settings.set_core_option(ck, "color_mode", ch);
+                bool rb = (settings.get_core_option(ck, "respect_burst", 1) != 0);
+                if (ImGui::Checkbox("Respect color burst suppression", &rb))
+                    settings.set_core_option(ck, "respect_burst", rb ? 1 : 0);
+            }
+
+            ImGui::Spacing();
+        }
+
+        // Boot and core-specific options
+        {
+            const core_mode_description *option_mode = live
+                ? get_hardware_catalog().find_core_mode(fsys->sys->kind)
+                : get_hardware_catalog().find_core_mode({ck});
+            if (!option_mode) {
+                ImGui::TextDisabled("This mode is not registered in the hardware catalog.");
+            } else {
+                jsm::systems rep = option_mode->system;
+                std::vector<jsm_core_option> opt_buf;
+                std::vector<jsm_core_option>* opts_ptr = nullptr;
+                if (live) {
+                    opts_ptr = &fsys->sys->options;
+                } else {
+                    populate_core_options(rep, opt_buf);
+                    for (auto& opt : opt_buf)
+                        opt.value = settings.get_core_option(ck, opt.key,
+                                                             implied_option_default(settings, ck, rep, opt.key, opt.value));
+                    opts_ptr = &opt_buf;
+                }
+
+                if (opts_ptr && !opts_ptr->empty()) {
+                    std::string_view category;
+                    for (auto& opt : *opts_ptr) {
+                        if (!live && opt.runtime_only) continue;
+                        std::string_view next = opt.description ? opt.description->category : std::string_view{};
+                        if (next != category) {
+                            category = next;
+                            ImGui::SeparatorText(category.empty() ? "Options" : category.data());
+                        }
+                        render_core_option_row(opt, fsys, settings, ck, live,
+                            device && device->frag_stores_atomics);
+                    }
+                }
+            }
+        }
+    }
+    ImGui::EndChild(); // ##opt_core_content
+}
+
+bool imgui_emusyne_app::check_required_bios_or_warn(jsm::systems system,
+                                                    const resolved_machine_configuration *configuration)
+{
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || !mode->firmware) return true;
+
+    machine_construction_request request;
+    if (!configuration) {
+        configuration_error configuration_error;
+        if (!settings.get_machine_construction_request(system, request, configuration_error)) {
+            std::fprintf(stderr, "Could not resolve machine profile for %.*s: %s\n",
+                static_cast<int>(mode->id.value.size()), mode->id.value.data(), configuration_error.message.c_str());
+            return false;
+        }
+        configuration = &request.configuration;
+    }
+
+    const bios_sources sources = bios_get_sources(system, settings);
+    if (bios_ok_to_launch(system, sources, configuration)) return true;
+
+    std::string missing;
+    for (const BIOSCheckResult &r : bios_check(system, sources, configuration))
+        if (!r.file->optional && r.status == bios_status::missing)
+            missing += (missing.empty() ? "" : ", ") + std::string(r.file->filename);
+    std::fprintf(stderr, "[bios] %s cannot start without its BIOS files (%s) in %s\n",
+                 AppSettings::sys_to_label(system), missing.c_str(), sources.dir.c_str());
+    bios_warning_system = system;
+    bios_download.reset(); // clear any prior run's done/error state so a fresh warning starts clean
+    console.bios_files_changed();
+    show_bios_warning = true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Settings page: Compatibility
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_compatibility()
+{
+    ImGui::Spacing();
+    ImGui::SeparatorText("IBM PC");
+
+    const std::string precision = settings.get_x87_native_precision();
+    int selected = precision == "mixed" ? 2 : (precision == "64" ? 1 : 0);
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Native x87 precision");
+    ImGui::SameLine(190);
+    ImGui::SetNextItemWidth(250);
+    if (ImGui::Combo("##x87_native_precision", &selected,
+            "FP32 + wide sources (default)\0"
+            "FP64 (higher precision)\0"
+            "Mixed (follow x87 control word)\0")) {
+        static constexpr const char *values[] = {"32", "64", "mixed"};
+        settings.set_x87_native_precision(values[selected]);
+        // Seed subsequent PC constructions and switch a live PC at a clean frame edge. The core
+        // converts its eight-value bank once, drains old async jobs, and lazily recompiles the
+        // precision-specialized native cache under the new policy.
+        apply_compatibility_settings(settings);
+#if EMUSYNE_HAS_CORE(pc)
+        if (fsys && fsys->sys && jsm::pc_system(fsys->sys->kind)) {
+            EmuThread::Guard guard(emu_thread);
+            fsys->sys->option_changed(
+                "x87_native_precision",
+                X87::core::parse_native_precision(values[selected]));
+        }
+#endif
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "FP32 preserves and propagates wide sources, including 64-bit constants.\n"
+            "FP64 forces native arithmetic and the stack to double precision.\n"
+            "Mixed follows the guest x87 precision-control field and uses the FP64 bank.\n"
+            "The machine's x87 FPU Mode can instead select software extended precision (SoftFloat).\n"
+            "Applies live to a running IBM PC at the next frame boundary.");
+
+    ImGui::TextDisabled(fsys && fsys->sys && jsm::pc_system(fsys->sys->kind)
+                            ? "Applies live; native blocks are rebuilt lazily."
+                            : "Used when the next IBM PC machine is started.");
+
+    ImGui::Spacing();
+    const std::string note_policy = settings.get_x87_note_publication();
+    int note_selected = note_policy == "none" ? 1 : 0;
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("x87 environment pointers");
+    ImGui::SameLine(190);
+    ImGui::SetNextItemWidth(250);
+    if (ImGui::Combo("##x87_note_publication", &note_selected,
+            "Packed (Slower, default)\0"
+            "None (Faster)\0")) {
+        const char *value = note_selected ? "none" : "packed";
+        settings.set_x87_note_publication(value);
+        apply_compatibility_settings(settings);
+        if (fsys && fsys->sys && jsm::pc_system(fsys->sys->kind)) {
+            EmuThread::Guard guard(emu_thread);
+            fsys->sys->option_changed("x87_note_publication", note_selected);
+        }
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(
+            "Packed preserves the guest-visible FOP/FIP/FDP fields reported by FSTENV/FSAVE.\n"
+            "None suppresses those updates in the interpreter, cached interpreter, and JIT.\n"
+            "Applies live; changing it discards and lazily rebuilds native blocks.");
+
+}
+
+// ---------------------------------------------------------------------------
+// Settings → Experimental Cores page
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_page_dev()
+{
+    ImGui::TextColored(
+            ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+            "Experimental Cores");
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "Enable only the machines you want to test. Each mode is gated independently and may "
+        "still crash, behave incorrectly, or produce incompatible save states. Machines marked "
+        "\"off on this device\" are off by default here and turn on without the in-development warning.");
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    const hardware_catalog &catalog = get_hardware_catalog();
+    for (const core_family_description *family : catalog.core_families()) {
+        bool family_shown = false;
+        for (const core_mode_description &mode : family->modes) {
+            if (!gui_mode_needs_opt_in(mode)) continue;
+            if (!family_shown) {
+                ImGui::TextDisabled("%.*s", static_cast<int>(family->label.size()),
+                                    family->label.data());
+                family_shown = true;
+            }
+            std::string mode_id(mode.id.value);
+            bool enabled =
+                    settings.get_development_mode_enabled(mode_id.c_str());
+            std::string label(mode.label);
+            const bool off_on_host = core_mode_off_here(mode);
+            const std::string shown = off_on_host ? label + " (off on this device)" : label;
+            ImGui::PushID(mode_id.c_str());
+            if (ImGui::Checkbox(shown.c_str(), &enabled)) {
+                if (enabled && off_on_host && !mode.in_development) {
+                    settings.set_development_mode_enabled(mode_id.c_str(), true);
+                } else if (enabled) {
+                    pending_development_mode_id = mode_id;
+                    pending_development_mode_label = label;
+                    ImGui::OpenPopup("##dev_warn");
+                } else {
+                    settings.set_development_mode_enabled(
+                            mode_id.c_str(), false);
+                }
+            }
+            ImGui::PopID();
+        }
+        if (family_shown) ImGui::Spacing();
+    }
+
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Experimental Hardware");
+    ImGui::Spacing();
+    ImGui::TextWrapped(
+        "In-development hardware appears in a machine's configuration once enabled here.");
+    ImGui::Spacing();
+    for (const core_family_description *family : catalog.core_families())
+        for (const core_mode_description &mode : family->modes)
+            for (const config_field_description &field : mode.configuration)
+                for (const config_choice_description &choice : field.choices) {
+                    if (!choice.in_development) continue;
+                    const std::string hardware_id = development_hardware_id(mode, field, choice);
+                    bool enabled = settings.get_development_hardware_enabled(hardware_id.c_str());
+                    const std::string label = std::string(mode.label) + ": " + std::string(choice.label);
+                    ImGui::PushID(hardware_id.c_str());
+                    if (ImGui::Checkbox(label.c_str(), &enabled)) {
+                        if (enabled) {
+                            pending_development_hardware = true;
+                            pending_development_mode_id = hardware_id;
+                            pending_development_mode_label = std::string(choice.label);
+                            ImGui::OpenPopup("##dev_warn");
+                        } else {
+                            settings.set_development_hardware_enabled(hardware_id.c_str(), false);
+                        }
+                    }
+                    ImGui::PopID();
+                }
+
+    if (!pending_development_mode_id.empty())
+        ImGui::OpenPopup("##dev_warn");
+
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("##dev_warn", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.2f, 1.0f), "Warning");
+        ImGui::Spacing();
+        ImGui::TextWrapped(
+            "%s is in development and may be\nmore curse than blessing!",
+            pending_development_mode_label.c_str());
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (ImGui::Button("Enable anyway", ImVec2(130, 0))) {
+            if (pending_development_hardware)
+                settings.set_development_hardware_enabled(pending_development_mode_id.c_str(), true);
+            else
+                settings.set_development_mode_enabled(pending_development_mode_id.c_str(), true);
+            pending_development_mode_id.clear();
+            pending_development_mode_label.clear();
+            pending_development_hardware = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(80, 0))) {
+            pending_development_mode_id.clear();
+            pending_development_mode_label.clear();
+            pending_development_hardware = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void imgui_emusyne_app::render_load_error()
+{
+    if (!show_load_error) load_error_enable_mode.clear();
+    // The console interface draws its own: a controller cannot work this modal.
+    if (console.active) { console.render_load_error(*this); return; }
+    if (show_load_error) ImGui::OpenPopup("Cannot open machine");
+    if (ImGui::BeginPopupModal("Cannot open machine", &show_load_error,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.2f, 1.0f), "%s", load_error_title.c_str());
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(520.0f);
+        ImGui::TextWrapped("%s", load_error_message.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (!load_error_enable_mode.empty()) {
+            if (ImGui::Button("Turn it on", ImVec2(110, 0))) {
+                settings.set_development_mode_enabled(load_error_enable_mode.c_str(), true);
+                show_load_error = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::Button("Close", ImVec2(100, 0))) {
+            show_load_error = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void imgui_emusyne_app::render_machine_stopped()
+{
+    if (show_machine_stopped) ImGui::OpenPopup("Machine stopped");
+    if (ImGui::BeginPopupModal("Machine stopped", &show_machine_stopped,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(520.0f);
+        ImGui::TextWrapped("%s", machine_stopped_message.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button("Close", ImVec2(100, 0))) {
+            show_machine_stopped = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void imgui_emusyne_app::render_bios_warning()
+{
+    // The console interface draws its own: a controller cannot work this modal.
+    if (console.active) { console.render_bios_warning(*this); return; }
+    console.poll_bios_scan(*this);
+    if (show_bios_warning) ImGui::OpenPopup("Missing BIOS");
+
+    bool resume = false;
+    if (ImGui::BeginPopupModal("Missing BIOS", &show_bios_warning,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        const jsm::systems system = bios_warning_system;
+        const std::string dir = bios_get_dir(system, settings);
+        if (console.take_bios_change() && bios_ok_to_launch(system, bios_get_sources(system, settings))) {
+            show_bios_warning = false;
+            ImGui::CloseCurrentPopup();
+            resume = true;
+        } else if (bios_download.active()) {
+            ImGui::TextWrapped("%s", bios_download.status_text().c_str());
+            char pct[16];
+            snprintf(pct, sizeof(pct), "%.0f%%", bios_download.progress() * 100.0f);
+            ImGui::ProgressBar(bios_download.progress(), ImVec2(360, 0), pct);
+            ImGui::Spacing();
+            if (ImGui::Button("Cancel", ImVec2(90, 0)))
+                bios_download.cancel();
+        } else if (bios_download.finished() && bios_download.succeeded()) {
+            ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.3f, 1.0f), "BIOS files installed.");
+            ImGui::Spacing();
+            if (ImGui::Button("Continue", ImVec2(100, 0))) {
+                show_bios_warning = false;
+                ImGui::CloseCurrentPopup();
+                resume_after_bios_download();
+            }
+        } else if (bios_download.finished() && !bios_download.succeeded()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.2f, 1.0f), "Download failed");
+            ImGui::TextWrapped("%s", bios_download.error_text().c_str());
+            ImGui::Spacing();
+            if (ImGui::Button("Retry", ImVec2(90, 0)))
+                bios_download.start(bios_warning_system, bios_get_dir(bios_warning_system, settings));
+            ImGui::SameLine();
+            if (ImGui::Button("Close", ImVec2(90, 0))) {
+                show_bios_warning = false;
+                ImGui::CloseCurrentPopup();
+            }
+        } else {
+            ImGui::PushTextWrapPos(560.0f);
+            ImGui::Text("%s needs its BIOS files before it can start.", AppSettings::sys_to_label(system));
+            ImGui::TextDisabled("Looked in %s", dir.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::Spacing();
+            if (ImGui::BeginTable("##bios_files", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+                for (const BIOSCheckResult &r : console.bios_files(*this, system)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(std::string(r.file->filename).c_str());
+                    ImGui::TableNextColumn();
+                    const ImVec4 found{0.43f, 0.78f, 0.43f, 1.0f}, odd{0.86f, 0.75f, 0.31f, 1.0f},
+                                 bad{0.9f, 0.43f, 0.31f, 1.0f}, quiet{0.6f, 0.6f, 0.6f, 1.0f};
+                    switch (r.status) {
+                    case bios_status::ok: ImGui::TextColored(found, "Found"); break;
+                    case bios_status::unknown_hash: ImGui::TextColored(odd, "Unknown version (may work)"); break;
+                    case bios_status::bad_hash: ImGui::TextColored(bad, "Wrong file"); break;
+                    case bios_status::missing:
+                        if (r.file->optional) ImGui::TextColored(quiet, "Not there (optional)");
+                        else ImGui::TextColored(bad, "Missing");
+                        break;
+                    case bios_status::unchecked: break;
+                    }
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", std::string(r.file->label).c_str());
+                }
+                ImGui::EndTable();
+            }
+            ImGui::Spacing();
+            if (ImGui::Button("Choose BIOS Folder...", ImVec2(180, 0))) console.choose_bios_folder(*this, system);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The folder that holds these files.");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(console.bios_searching());
+            if (ImGui::Button("Find BIOS Files...", ImVec2(180, 0))) console.find_bios();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Search a folder and the folders in it for BIOS files, by their contents\n"
+                                  "(any names), and note where each one is, for every system.");
+            if (console.bios_searching())
+                ImGui::Text("Searching... %.0f%%", console.bios_search_progress() * 100.0f);
+            else if (const std::string found = console.recent_toast(); !found.empty())
+                ImGui::TextUnformatted(found.c_str());
+            ImGui::Spacing();
+
+            if (bios_download_available(bios_warning_system)) {
+                ImGui::Separator();
+                ImGui::Spacing();
+                ImGui::TextWrapped("%s", bios_download_attribution(bios_warning_system).c_str());
+                ImGui::Spacing();
+                if (ImGui::Button("Download BIOS files", ImVec2(180, 0)))
+                    bios_download.start(bios_warning_system, bios_get_dir(bios_warning_system, settings));
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+            }
+
+            ImGui::Separator();
+            ImGui::Spacing();
+            if (ImGui::Button("BIOS Settings", ImVec2(140, 0))) {
+                settings_nav = 1;
+                show_settings_window = true;
+                show_bios_warning = false;
+                bios_resume.kind = bios_resume_kind::none;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+                show_bios_warning = false;
+                bios_resume.kind = bios_resume_kind::none;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    if (resume) resume_after_bios_download();
+}
+
+void imgui_emusyne_app::resume_after_bios_download()
+{
+    const bios_resume_kind kind = bios_resume.kind;
+    const jsm::systems system = bios_resume.system;
+    const std::string path = std::move(bios_resume.path);
+    const bool is_folder = bios_resume.is_folder;
+    const std::string media = std::move(bios_resume.media);
+    bios_resume = {};
+    switch (kind) {
+        case bios_resume_kind::boot: boot_bios_for_system(system); break;
+        case bios_resume_kind::load_path: load_path_for_system(system, path.c_str(), is_folder); break;
+        case bios_resume_kind::load_machine:
+            load_machine_bundle(path.c_str(), media.empty() ? nullptr : media.c_str());
+            break;
+        case bios_resume_kind::none: break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings window shell — nav panel + dispatch
+// ---------------------------------------------------------------------------
+void imgui_emusyne_app::render_settings_window()
+{
+    if (!show_settings_window) return;
+
+    ImGui::SetNextWindowSize(ImVec2(720, 520), ImGuiCond_Appearing);
+    if (!ImGui::Begin("Settings", &show_settings_window)) {
+        ImGui::End();
+        return;
+    }
+
+    // Header: config file path + Open Folder
+    {
+        std::string folder = settings.ini_folder_path();
+        ImGui::TextDisabled("Config: %s", settings.ini_path().c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Open Folder")) {
+            std::string url = "file://" + folder;
+            SDL_OpenURL(url.c_str());
+        }
+    }
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Left nav panel
+    ImGui::BeginChild("##nav", ImVec2(155, 0), true);
+    if (ImGui::Selectable("General",        settings_nav == 0)) settings_nav = 0;
+    if (ImGui::Selectable("BIOS",           settings_nav == 1)) settings_nav = 1;
+    if (ImGui::Selectable("Hotkeys",        settings_nav == 2)) settings_nav = 2;
+    if (ImGui::Selectable("Input",          settings_nav == 3)) settings_nav = 3;
+    if (ImGui::Selectable("Options",        settings_nav == 4)) settings_nav = 4;
+    if (ImGui::Selectable("Compatibility",  settings_nav == 5)) settings_nav = 5;
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    if (ImGui::Selectable("Experimental Cores", settings_nav == 6)) settings_nav = 6;
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    // Right content panel
+    ImGui::BeginChild("##content", ImVec2(0, 0), false);
+    switch (settings_nav) {
+        case 0: render_settings_page_general(); break;
+        case 1: render_settings_page_bios();    break;
+        case 2: render_settings_page_hotkeys(); break;
+        case 3: render_settings_page_input();   break;
+        case 4: render_settings_page_options(); break;
+        case 5: render_settings_page_compatibility(); break;
+        case 6: render_settings_page_dev();     break;
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+void imgui_emusyne_app::render_main_menu_bar()
+{
+    if (!ImGui::BeginMainMenuBar()) return;
+
+    auto sys_visible = [&](jsm::systems system) {
+        const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+        if (!mode) return false;
+        const std::string mode_id(mode->id.value);
+        return gui_mode_offered(*mode, settings.get_development_mode_enabled(mode_id.c_str()));
+    };
+
+    if (ImGui::BeginMenu("File")) {
+        auto catalog_choice = [](const core_mode_description &mode) {
+            return load_system_choice{
+                .label = std::string(mode.label),
+                .system = mode.system,
+            };
+        };
+
+        auto render_groups = [&](auto action) {
+            const hardware_catalog &catalog = get_hardware_catalog();
+            auto menu_order = [](jsm::systems system) {
+                switch (system) {
+                    case jsm::systems::DMG: return 0;
+                    case jsm::systems::GBC: return 1;
+                    case jsm::systems::GBA: return 2;
+                    default: return 100;
+                }
+            };
+            auto collect_modes = [&](std::string_view maker) {
+                std::vector<const core_mode_description *> modes;
+                for (const core_family_description *family : catalog.core_families()) {
+                    if (core_family_maker(*family) != maker) continue;
+                    for (const core_mode_description &mode : family->modes)
+                        if (sys_visible(mode.system)) modes.push_back(&mode);
+                }
+                std::sort(modes.begin(), modes.end(),
+                    [&](const core_mode_description *left, const core_mode_description *right) {
+                        const i32 left_order = menu_order(left->system);
+                        const i32 right_order = menu_order(right->system);
+                        if (left_order != right_order) return left_order < right_order;
+                        return left->label < right->label;
+                    });
+                return modes;
+            };
+            auto render_manufacturer = [&](std::string_view maker) {
+                std::vector<const core_mode_description *> modes = collect_modes(maker);
+                if (modes.empty() || !ImGui::BeginMenu(std::string(maker).c_str())) return;
+                for (const core_mode_description *mode : modes) action(catalog_choice(*mode));
+                ImGui::EndMenu();
+            };
+
+            // A build of one machine family (cmake/EmusyneCores.cmake) lists its modes directly.
+            u32 families = 0;
+            for (const core_family_description *family : catalog.core_families())
+                families += std::any_of(family->modes.begin(), family->modes.end(),
+                    [&](const core_mode_description &mode) { return sys_visible(mode.system); });
+            if (families == 1) {
+                for (const core_family_description *family : catalog.core_families())
+                    for (const core_mode_description &mode : family->modes)
+                        if (sys_visible(mode.system)) action(catalog_choice(mode));
+                return;
+            }
+            // Each maker's systems in a menu of its own, the makers in alphabetical order.
+            std::vector<std::string_view> makers;
+            for (const core_family_description *family : catalog.core_families())
+                if (std::find(makers.begin(), makers.end(), core_family_maker(*family)) == makers.end())
+                    makers.push_back(core_family_maker(*family));
+            std::sort(makers.begin(), makers.end(), [](std::string_view left, std::string_view right) {
+                return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
+                    [](char a, char b) {
+                        return std::tolower(static_cast<unsigned char>(a)) < std::tolower(static_cast<unsigned char>(b));
+                    });
+            });
+            for (std::string_view maker : makers) render_manufacturer(maker);
+        };
+        // The one machine mode a build offers, when it offers exactly one: File > New and File > Load
+        // then act on it directly instead of listing it.
+        const std::optional<load_system_choice> only_choice = [&]() -> std::optional<load_system_choice> {
+            std::optional<load_system_choice> only;
+            for (const core_family_description *family : get_hardware_catalog().core_families())
+                for (const core_mode_description &mode : family->modes) {
+                    if (!sys_visible(mode.system)) continue;
+                    if (only) return std::nullopt;
+                    only = catalog_choice(mode);
+                }
+            return only;
+        }();
+
+        // ── File → Recent ─────────────────────────────────────────────────────
+        if (ImGui::BeginMenu("Recent")) {
+            const auto& recent = settings.get_recent();
+            const auto &machines = settings.get_recent_machines();
+            if (recent.empty() && machines.empty()) {
+                ImGui::TextDisabled("(none)");
+            } else {
+                ImGui::PushID("machines");
+                for (const auto &entry : machines) {
+                    machine_bundle_manifest manifest;
+                    if (!read_machine_bundle(entry.path.c_str(), manifest) || !sys_visible(manifest.system)) continue;
+                    // Label saved machines with their system exactly as the
+                    // recent-file entries below do.
+                    char mlbl[512];
+                    snprintf(mlbl, sizeof(mlbl), "%s  (%s)", manifest.name.c_str(),
+                             AppSettings::sys_to_label(manifest.system));
+                    ImGui::PushID(entry.path.c_str());
+                    if (ImGui::MenuItem(mlbl)) load_machine_bundle(entry.path.c_str());
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s\n%s", AppSettings::sys_to_label(manifest.system), entry.path.c_str());
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+                if (!machines.empty() && !recent.empty()) ImGui::Separator();
+                ImGui::PushID("media");
+                for (const auto& entry : recent) {
+                    if (entry.path.empty()
+                        || !sys_visible(entry.system))
+                        continue;
+                    const char* fname = strrchr(entry.path.c_str(), '/');
+                    fname = fname ? fname + 1 : entry.path.c_str();
+                    if (!fname || fname[0] == '\0') continue;
+                    char lbl[512];
+                    snprintf(lbl, sizeof(lbl), "%s  (%s)", fname,
+                             AppSettings::sys_to_label(entry.system));
+                    ImGui::PushID(entry.path.c_str());
+                    if (ImGui::MenuItem(lbl))
+                        load_path_for_system(entry.system, entry.path.c_str(), false);
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+                ImGui::Separator();
+                if (ImGui::MenuItem("Clear"))
+                    settings.clear_recent();
+            }
+            ImGui::EndMenu();
+        }
+
+        ImGui::Separator();
+
+        // ── File → New ────────────────────────────────────────────────────────
+        // Powers on the system with no media.  The user can then insert media
+        // via the Media window, or press Play to boot straight to the BIOS.
+        const auto new_machine = [&](const load_system_choice &choice) {
+            if (jsm::pc_system(choice.system)) {
+                configuration_error error;
+                settings.reset_machine_configuration(choice.system, error);
+            }
+            const hardware_catalog &catalog = get_hardware_catalog();
+            const core_mode_description *mode = catalog.find_core_mode(choice.system);
+            bool creates_machine{};
+            if (mode) {
+                for (const resource_reference_description &reference : mode->launch_resources) {
+                    const resource_description *resource =
+                        catalog.find_resource(reference.device_type_id, reference.resource_id);
+                    if (resource && resource->kind == RK_block_storage &&
+                        resource->bind_phase == CAP_power_on && resource->writable &&
+                        resource->map_host_file) {
+                        creates_machine = true;
+                        break;
+                    }
+                }
+            }
+            if (creates_machine)
+                for (const resource_reference_description &reference : mode->launch_resources)
+                    settings.set_resource_binding_path(choice.system,
+                        std::string(reference.id.value).c_str(), nullptr);
+            boot_bios_for_system(choice.system);
+            if (jsm::pc_system(choice.system)) show_machine_configuration = true;
+        };
+        if (only_choice) {
+            if (ImGui::MenuItem("New")) new_machine(*only_choice);
+        } else if (ImGui::BeginMenu("New")) {
+            render_groups([&](const load_system_choice &choice) {
+                if (ImGui::MenuItem(choice.label.c_str())) new_machine(choice);
+            });
+            ImGui::EndMenu();
+        }
+
+        // ── File → Load ───────────────────────────────────────────────────────
+        // Opens a file dialog for the chosen system.  If that system is already
+        // running, only the media is swapped; otherwise a new core is created.
+        const auto load_media = [&](const load_system_choice &choice) {
+            dialog_filter_list filters = mode_dialog_filters(choice.system);
+            char sp[500];
+            default_load_path(sp, sizeof(sp), choice.system, settings);
+            const char *p = tinyfd_openFileDialog("Load", sp, filters.count(), filters.data(), nullptr, 0);
+            if (p) load_path_for_system(choice.system, p, false);
+        };
+        if (only_choice) {
+            if (ImGui::MenuItem("Load...")) load_media(*only_choice);
+        } else if (ImGui::BeginMenu("Load")) {
+            render_groups([&](const load_system_choice &choice) {
+                if (ImGui::MenuItem(choice.label.c_str())) load_media(choice);
+            });
+
+            ImGui::EndMenu();
+        }
+#if defined(__ANDROID__) && EMUSYNE_HAS_CORE(xbox)
+        // An app has no file dialog to choose with: the Xbox discs in the app's discs folder (and in
+        // shared storage's, with all-files access), each loaded as File → Load would.
+        if (gui_core_mode_enabled(jsm::systems::XBOX, settings) && ImGui::BeginMenu("Discs on this device")) {
+            std::vector<std::filesystem::path> discs;
+            std::vector<std::filesystem::path> folders;
+            if (const char *internal = SDL_GetAndroidInternalStoragePath())
+                folders.push_back(std::filesystem::path(internal) / "discs");
+            if (const char *home = std::getenv("HOME"); home && (folders.empty() || folders[0] != std::filesystem::path(home) / "discs"))
+                folders.push_back(std::filesystem::path(home) / "discs");
+            for (const auto &folder : folders) {
+                // Stepped with error codes: a file going or a folder refused mid-listing ends it, not the app.
+                std::error_code error;
+                for (std::filesystem::directory_iterator entry(folder, error), end; !error && entry != end;
+                     entry.increment(error)) {
+                    std::string extension = entry->path().extension().string();
+                    for (char &c : extension) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    std::error_code kind;
+                    if (entry->is_regular_file(kind) && (extension == ".iso" || extension == ".xiso"))
+                        discs.push_back(entry->path());
+                }
+            }
+            std::sort(discs.begin(), discs.end());
+            if (discs.empty())
+                for (const auto &folder : folders) ImGui::TextDisabled("(none in %s)", folder.string().c_str());
+            for (const auto &disc : discs) {
+                ImGui::PushID(disc.string().c_str());
+                if (ImGui::MenuItem(disc.filename().string().c_str()))
+                    load_path_for_system(jsm::systems::XBOX, disc.string().c_str(), false);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", disc.string().c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndMenu();
+        }
+#endif
+
+        ImGui::Separator();
+        Binding ss_bind = settings.get_hotkey("screenshot");
+        std::string ss_shortcut = ss_bind.is_none() ? "" : ss_bind.display_name();
+        if (ImGui::MenuItem("Screenshot", ss_shortcut.empty() ? nullptr : ss_shortcut.c_str(), false, fsys != nullptr))
+            fsys->screenshot = true;
+        bool save_states_ok = fsys != nullptr && fsys->sys && fsys->sys->has.save_state; // DC etc. don't support states
+
+        ImGui::Separator();
+        if (ImGui::MenuItem("Save State", "F5", false, save_states_ok)) {
+            const char* ck = AppSettings::sys_to_core_key(which);
+            EmuThread::Guard g(emu_thread); // MT: park the emu worker at a frame boundary (race-free state)
+            fsys->save_state_to_slot(settings.get_state_slot(ck));
+            invalidate_save_manager_cache();
+        }
+        if (ImGui::MenuItem("Load State", "F7", false, save_states_ok)) {
+            const char* ck = AppSettings::sys_to_core_key(which);
+            EmuThread::Guard g(emu_thread);
+            fsys->load_state_from_slot(settings.get_state_slot(ck));
+        }
+        if (ImGui::MenuItem("Save Manager...", nullptr, show_save_manager, save_states_ok)) {
+            show_save_manager = !show_save_manager;
+            settings.set_show_save_manager(show_save_manager);
+        }
+#if EMUSYNE_HAS_CORE(xbox)
+        if (gui_core_mode_enabled(jsm::systems::XBOX, settings) &&
+            ImGui::MenuItem("Xbox HDD Save Manager...", nullptr, show_xbox_save_manager))
+            show_xbox_save_manager = !show_xbox_save_manager;
+#endif
+        ImGui::Separator();
+        if (ImGui::MenuItem("Open Saves Folder")) {
+            std::string path = settings.get_saves_dir();
+            if (path.empty()) path = AppSettings::default_saves_dir();
+            if (!path.empty()) SDL_OpenURL(("file://" + path).c_str());
+        }
+        if (ImGui::MenuItem("Performance Log", nullptr, settings.get_setting_int("perf_log", 1) != 0))
+            settings.set_setting_int("perf_log", settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How each game ran, written to %s.\nSend that file with a report.", perf_log_file().c_str());
+        if (ImGui::MenuItem("Open Performance Log Folder")) open_perf_log_folder();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Settings..."))
+            show_settings_window = true;
+        // On Boot action — what happens automatically when a game is loaded
+        if (ImGui::BeginMenu("On Boot")) {
+            auto cur = settings.get_on_boot_action();
+            if (ImGui::MenuItem("Play Game",             nullptr, cur == AppSettings::OnBoot_Play))
+                settings.set_on_boot_action(AppSettings::OnBoot_Play);
+            if (ImGui::MenuItem("Load Most Recent Save", nullptr, cur == AppSettings::OnBoot_LoadRecent))
+                settings.set_on_boot_action(AppSettings::OnBoot_LoadRecent);
+            if (ImGui::MenuItem("Pause",                 nullptr, cur == AppSettings::OnBoot_Pause))
+                settings.set_on_boot_action(AppSettings::OnBoot_Pause);
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        // Standardized .zip benchmark: pick a bundle, replay it flat-out, write benchmark-result-*.txt.
+        // Menu runs stay in the GUI when done (exit_on_end=false); --benchmark quits.
+        if (ImGui::MenuItem("Run Benchmark (.zip)...")) {
+            const char *filt[1] = { "*.zip" };
+            const char *zip = tinyfd_openFileDialog("Select a benchmark bundle", "", 1, filt, "benchmark .zip", 0);
+            if (zip && zip[0]) start_benchmark(zip, /*exit_on_end=*/false);
+        }
+        if (ImGui::MenuItem("Create Benchmark Bundle...")) {
+            const char *input_filters[1] = {"*.einp"};
+            const char *input = tinyfd_openFileDialog(
+                    "Select an EINP2 recording", "", 1,
+                    input_filters, "Emusyne input recording", 0);
+            if (input && input[0]) {
+                const std::string input_path(input);
+                std::string default_zip =
+                        std::filesystem::path(input_path)
+                                .stem().string()
+                        + "-benchmark.zip";
+                const char *output_filters[1] = {"*.zip"};
+                const char *output = tinyfd_saveFileDialog(
+                        "Create benchmark bundle",
+                        default_zip.c_str(), 1,
+                        output_filters, "Benchmark bundle");
+                if (output && output[0]) {
+                    std::string output_path(output);
+                    if (std::filesystem::path(output_path)
+                                .extension().empty())
+                        output_path += ".zip";
+                    std::string media_path;
+                    bool create_bundle = true;
+                    if (tinyfd_messageBox(
+                                "Embed benchmark media?",
+                                "Embed the canonical game or disk image in the benchmark ZIP?\n\n"
+                                "Choose No to keep a smaller bundle that resolves media externally.",
+                                "yesno", "question", 1)) {
+                        const char *media = tinyfd_openFileDialog(
+                                "Select canonical benchmark media",
+                                "", 0, nullptr, nullptr, 0);
+                        if (!media || !media[0])
+                            create_bundle = false;
+                        else
+                            media_path = media;
+                    }
+                    if (create_bundle)
+                        benchmark_create_zip(
+                                input_path, output_path, media_path);
+                }
+            }
+        }
+        const bool can_record =
+                fsys && fsys->sys && fsys->has_construction_request
+                && !fsys->media_paths.empty() && !replaying
+                && !benchmark_mode;
+        if (ImGui::MenuItem(
+                    rec_file ? "Stop Input Recording"
+                             : "Start Input Recording...",
+                    nullptr, false, rec_file || can_record)) {
+            if (rec_file) record_finish();
+            else start_gui_input_recording();
+        }
+        // Independent session benchmark: log the game you're actually playing (start/stop -> result txt).
+        if (ImGui::MenuItem(bench_session_active ? "Stop Session Benchmark (write result)" : "Benchmark This Session",
+                            nullptr, bench_session_active, fsys != nullptr))
+            toggle_session_benchmark();
+        ImGui::Separator();
+#if defined(EMUSYNE_XR)
+        // The headset's activity, with this one's arguments; this one then ends (a machine at a time).
+        if (!g_xr_mode && ImGui::MenuItem("Open in Headset (VR)") && xr::open_headset_activity(g_launch_args))
+            done = true;
+#endif
+        if (ImGui::MenuItem("Quit"))
+            done = true;
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Media")) {
+        if (ImGui::BeginMenu("Create")) {
+            const hardware_catalog &catalog = get_hardware_catalog();
+            std::vector<const core_mode_description *> modes;
+            for (const core_family_description *family : catalog.core_families()) {
+                for (const core_mode_description &mode : family->modes) {
+                    bool has_blank_media = false;
+                    for (const resource_reference_description &reference : mode.launch_resources) {
+                        const resource_description *resource = catalog.find_resource(reference.device_type_id,
+                            reference.resource_id);
+                        if (resource && !resource->blank_media_profiles.empty()) {
+                            has_blank_media = true;
+                            break;
+                        }
+                    }
+                    if (has_blank_media) modes.push_back(&mode);
+                }
+            }
+            std::sort(modes.begin(), modes.end(),
+                [](const core_mode_description *left, const core_mode_description *right) {
+                    return left->label < right->label;
+                });
+
+            for (const core_mode_description *mode : modes) {
+                const std::string system_label(mode->label);
+                if (!ImGui::BeginMenu(system_label.c_str())) continue;
+
+                std::vector<const resource_reference_description *> kinds;
+                for (const resource_reference_description &reference : mode->launch_resources) {
+                    const resource_description *resource = catalog.find_resource(reference.device_type_id,
+                        reference.resource_id);
+                    if (!resource || resource->blank_media_profiles.empty()) continue;
+                    bool duplicate = false;
+                    for (const resource_reference_description *kind : kinds) {
+                        if (kind->device_type_id == reference.device_type_id &&
+                            kind->resource_id == reference.resource_id) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) kinds.push_back(&reference);
+                }
+
+                for (const resource_reference_description *reference : kinds) {
+                    const resource_description *resource = catalog.find_resource(reference->device_type_id,
+                        reference->resource_id);
+                    const std::string kind_label(resource->label);
+                    if (!ImGui::BeginMenu(kind_label.c_str())) continue;
+
+                    for (const blank_media_profile_description &profile : resource->blank_media_profiles) {
+                        const std::string profile_label(profile.label);
+                        if (!ImGui::MenuItem(profile_label.c_str())) continue;
+                        std::optional<std::string> output = create_blank_media_dialog(*resource, profile);
+                        if (!output) continue;
+
+                        const std::string slot_id(reference->id.value);
+                        settings.set_resource_binding_path(mode->system, slot_id.c_str(), output->c_str());
+                        remember_media_directory(settings, mode->system, output->c_str());
+                        bool attached = false;
+                        const bool machine_off = fsys && fsys->machine && fsys->machine->devices &&
+                            fsys->machine->devices->power_state() == SPS_off;
+                        const config_apply_phase phase = machine_off ? CAP_power_on : CAP_runtime;
+                        if (fsys && fsys->sys && fsys->sys->kind == mode->system &&
+                            resource_binding_allowed_at(*resource, phase)) {
+                            if (rec_file) record_flush_input_run();
+                            EmuThread::Guard guard(emu_thread);
+                            attached = fsys->bind_launch_resource(reference->id.value, output->c_str(), phase);
+                            if (attached && rec_file && phase == CAP_runtime) {
+                                input_record_line event;
+                                event.kind = IRLK_resource_bind;
+                                event.resource_slot_id = slot_id;
+                                event.resource_backing_path = *output;
+                                event.resource_phase = CAP_runtime;
+                                write_input_record_line(static_cast<FILE *>(rec_file), event);
+                                if (fsys->machine && fsys->machine->devices)
+                                    input_record_set_resource_bindings(record_topology, *fsys->machine->devices);
+                                fflush(static_cast<FILE *>(rec_file));
+                            }
+                        }
+                        const char *message =
+                            attached ? "Created and attached." : "Created and selected for the next machine start.";
+                        tinyfd_notifyPopup("Blank media created", message, "info");
+                    }
+                    ImGui::EndMenu();
+                }
+                ImGui::EndMenu();
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("System")) {
+        bool has_sys = (fsys != nullptr && fsys->sys != nullptr);
+
+        // Play / Pause toggle
+        bool is_playing = has_sys && (fsys->run_state == FSS_play);
+        if (ImGui::MenuItem(is_playing ? "Pause" : "Play", nullptr, false, has_sys)) {
+            if (is_playing) do_pause();
+            else            do_play();
+        }
+        const bool powered_on = has_sys && fsys->machine && fsys->machine->devices &&
+            fsys->machine->devices->power_state() == SPS_on;
+        if (ImGui::MenuItem("Power Off", nullptr, false, powered_on)) do_power_off();
+
+        // Reset — only shown for systems that have a physical reset button
+        {
+            const bool has_reset = has_sys && fsys->find_control(HID_CHASSIS, "chassis.reset");
+            if (ImGui::MenuItem("Reset", nullptr, false, has_reset)) {
+                fsys->chassis_gui_pulse[static_cast<int>(DBCID_ch_reset)] = true;
+            }
+        }
+
+        // The listener faces the screen now: where the spatial sound's front goes.
+        if (head_tracking::wanted()) {
+            const head_tracking::state tracking = head_tracking::status();
+            Binding rc_bind = settings.get_hotkey("recenter_head_tracking");
+            const std::string rc_shortcut = rc_bind.is_none() ? "" : rc_bind.display_name();
+            if (ImGui::MenuItem("Recenter Head Tracking", rc_shortcut.empty() ? nullptr : rc_shortcut.c_str(), false,
+                                tracking == head_tracking::state::tracking))
+                head_tracking::recenter();
+            if (tracking != head_tracking::state::tracking && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", head_tracking::describe(tracking));
+        }
+
+        ImGui::Separator();
+
+        // Window toggles live below the separator. Configuration is not a run control -- it opens
+        // a window -- so it does not belong in among Play/Pause, Power Off and Reset.
+        if (ImGui::MenuItem("Configuration", nullptr, show_machine_configuration, has_sys))
+            show_machine_configuration = !show_machine_configuration;
+#if EMUSYNE_HAS_CORE(xbox)
+        if (which == jsm::systems::XBOX && ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
+            show_xbox_saves = !show_xbox_saves;
+#endif
+
+        // Debugging (trace) toggle — mirrors the "Trace enabled" checkbox in the Play window
+        bool dbg_on = dbg.do_debug;
+        if (ImGui::MenuItem("Enable Debugging", nullptr, dbg_on, has_sys)) {
+            if (dbg_on) dbg_disable_trace();
+            else        dbg_enable_trace();
+        }
+
+        ImGui::Separator();
+
+        // Close — destroys the loaded core
+        if (ImGui::MenuItem("Close", nullptr, false, has_sys)) close_machine();
+
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("View")) {
+        Binding fs_bind = settings.get_hotkey("fullscreen");
+        std::string fs_shortcut = fs_bind.is_none() ? "" : fs_bind.display_name();
+        if (ImGui::MenuItem("Fullscreen", fs_shortcut.empty() ? nullptr : fs_shortcut.c_str(),
+                            fullscreen_mode, fsys != nullptr)) {
+            fullscreen_mode = !fullscreen_mode;
+            settings.set_fullscreen(fullscreen_mode);
+        }
+        ImGui::Separator();
+        {
+            // Only show virtual-input toggles for systems that actually have them.
+            bool sys_has_controller = false;
+            bool sys_has_keyboard   = false;
+            if (fsys) {
+                sys_has_controller = fsys->io.controller1.vec;
+                sys_has_keyboard = fsys->io.keyboard.vec;
+            }
+            if (sys_has_controller) {
+                // One entry per connected controller ("Virtual Controller 1/2/..."), each toggling that
+                // window's visibility (also closable via the window's [X]). Enabling one turns the overlay
+                // master on. Falls back to a single item if no per-port info is available.
+                bool master = settings.get_show_virtual_controller_global();
+                full_system::pio_ref *vports[4] = {
+                    &fsys->io.controller1, &fsys->io.controller2, &fsys->io.controller3, &fsys->io.controller4
+                };
+                int shown = 0;
+                for (int p = 0; p < 4; p++) {
+                    if (!vports[p]->vec) continue;
+                    physical_io_device& cpio = vports[p]->get();
+                    if (!cpio.connected || !cpio.enabled) continue;
+                    shown++;
+                    bool* op = vctrl_open_ptr(p + 1);
+                    bool vis = master && *op;
+                    char lbl[28]; snprintf(lbl, sizeof lbl, "Virtual Controller %d", p + 1);
+                    if (ImGui::MenuItem(lbl, nullptr, vis)) {
+                        if (!vis) { settings.set_show_virtual_controller_global(true); *op = true; }
+                        else      { *op = false; }
+                    }
+                }
+                if (shown == 0) {
+                    bool vc = master;
+                    if (ImGui::MenuItem("Virtual Controller", nullptr, vc))
+                        settings.set_show_virtual_controller_global(!vc);
+                }
+            }
+            if (sys_has_keyboard) {
+                bool vk = settings.get_show_virtual_keyboard_global();
+                if (ImGui::MenuItem("Virtual Keyboard", nullptr, vk))
+                    settings.set_show_virtual_keyboard_global(!vk);
+            }
+        }
+        // Media window (all drives) -- only shown when the system has media devices.
+        if (fsys && fsys->sys) {
+            bool any_media = false;
+            for (physical_io_device *pio_ptr : fsys->live_pios()) {
+                physical_io_device &pio = *pio_ptr;
+                if (pio.kind == HID_CART_PORT || pio.kind == HID_DISC_DRIVE || pio.kind == HID_AUDIO_CASSETTE ||
+                    pio.kind == HID_REMOVABLE_STORAGE) {
+                    any_media = true;
+                    break;
+                }
+            }
+            if (any_media) {
+                ImGui::Separator();
+                if (ImGui::MenuItem("Media", nullptr, show_media)) {
+                    show_media = !show_media;
+                    settings.set_show_media(show_media);
+                }
+            }
+        }
+        if (ImGui::MenuItem("Core Options for current core", nullptr, show_core_options, fsys != nullptr))
+            show_core_options = !show_core_options;
+        ImGui::Separator();
+        const bool night = settings.get_setting_int("ui_theme", ui_theme_night) == ui_theme_night;
+        if (ImGui::MenuItem("Night Theme", nullptr, night))
+            settings.set_setting_int("ui_theme", night ? ui_theme_day : ui_theme_night);
+        // The full GUI is this menu bar and the windows: off leaves the console interface alone (Full GUI on its
+        // quick menu, or in its Other settings, brings them back).
+        if (console.available && ImGui::MenuItem("Full GUI", nullptr, true)) console.set_full_gui(*this, false);
+        ImGui::Separator();
+        // Master debug toggle: checked = debug active. Unchecking closes all debug windows + turns tracing
+        // off; re-checking reopens exactly the same views with the same settings.
+        if (ImGui::MenuItem("Debug active (close/restore all)", "F9", !debug_suspended))
+            toggle_all_debug();
+        if (ImGui::MenuItem("Debug Window Manager...", nullptr, show_window_manager))
+            show_window_manager = !show_window_manager;
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Debug")) {
+        render_managed_window_toggles(true);
+        ImGui::Separator();
+        ImGui::EndMenu();
+    }
+
+#ifndef NDEBUG
+    if (ImGui::BeginMenu("Internal")) {
+        ImGui::MenuItem("Controller catalog comparison", nullptr, &show_controller_catalog);
+        ImGui::MenuItem("Keyboard catalog comparison", nullptr, &show_keyboard_catalog);
+        ImGui::MenuItem("Light-gun catalog comparison", nullptr, &show_lightgun_catalog);
+        ImGui::MenuItem("Device graph", nullptr, &show_device_graph);
+        ImGui::EndMenu();
+    }
+#endif
+
+    ImGui::EndMainMenuBar();
+}
+
+void imgui_emusyne_app::render_media_window()
+{
+    if (!show_media) return; // self-guard: ImGui::Begin always draws regardless of *p_open, so without this the
+                               // window re-renders every frame and the [X] / View-menu toggle can never hide it.
+    if (!fsys || !fsys->sys) return;
+
+    // Helper: return the directory part of a path (empty if none)
+    auto path_dir = [](const std::string& p) -> std::string {
+        auto pos = p.rfind('/');
+        return (pos != std::string::npos) ? p.substr(0, pos) : std::string();
+    };
+
+    // Helper: build the start-path for a dialog (prefer loaded path dir, then last-dir)
+    auto start_path = [&](const std::string& loaded) -> std::string {
+        if (!loaded.empty()) {
+            std::string d = path_dir(loaded);
+            if (!d.empty()) return existing_dialog_dir(d, true);
+        }
+        char sp[512];
+        default_load_path(sp, sizeof(sp), which, settings);
+        return sp;
+    };
+
+    const std::vector<physical_io_device *> live_pios = fsys->live_pios();
+
+    // Count devices per type for window title numbering
+    int n_cart = 0, n_disc = 0, n_cass = 0;
+    for (physical_io_device *pio : live_pios) {
+        if (pio->kind == HID_CART_PORT) n_cart++;
+        else if (pio->kind == HID_DISC_DRIVE) n_disc++;
+        else if (pio->kind == HID_AUDIO_CASSETTE) n_cass++;
+    }
+
+    // One consolidated window holding every drive/cart. Loading is via the menu bar
+    // (Load -> drive -> Recent / Choose File); the body shows each drive's state + controls.
+    bool open = show_media;
+    ImGui::SetNextWindowSize(ImVec2(380, 0), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Media###media_window", &open, ImGuiWindowFlags_MenuBar)) {
+        ImGui::End();
+        if (show_media != open) settings.set_show_media(open); // X button closed it
+        show_media = open;
+        return;
+    }
+
+    auto slot_label = [&](const physical_io_device& p, int idx) -> std::string {
+        char b[64];
+        if (p.kind == HID_CART_PORT) {
+            if (n_cart > 1) snprintf(b, sizeof b, "Cartridge %d", idx);
+            else
+                snprintf(b, sizeof b, "Cartridge");
+        } else if (p.kind == HID_DISC_DRIVE) {
+            const device_interface_instance *interface = nullptr;
+            if (fsys->machine && fsys->machine->devices)
+                interface = fsys->machine->devices->find_interface(p.kind, &p);
+            if (interface && !interface->label.empty())
+                snprintf(b, sizeof b, "%s", interface->label.c_str());
+            else if (n_disc > 1)
+                snprintf(b, sizeof b, "Disc Drive %d", idx);
+            else
+                snprintf(b, sizeof b, "Disc Drive");
+        } else if (p.kind == HID_REMOVABLE_STORAGE) {
+            const char *name = p.removable_storage.name[0] ? p.removable_storage.name : "Removable Storage";
+            snprintf(b, sizeof b, "%s", name);
+        } else {
+            if (n_cass > 1) snprintf(b, sizeof b, "Cassette %d", idx);
+            else
+                snprintf(b, sizeof b, "Cassette");
+        }
+        return b;
+    };
+    auto slot_filters = [&](const physical_io_device &p) {
+        dialog_filter_list filters;
+        const resource_description *resource = nullptr;
+        if (fsys->machine && fsys->machine->devices)
+            resource = fsys->machine->devices->find_interface_resource(p.kind, &p);
+        if (resource) {
+            filters.add_extensions(resource->accepted_file_extensions);
+        }
+        filters.finish(true);
+        return filters;
+    };
+
+    // Menu bar: Load -> <drive> -> { Choose File... , Recent }. Deferred -- the chosen insert runs
+    // after the menu closes (load_media_into_slot mutates the recent list / swaps media live).
+    physical_io_device *load_slot = nullptr;
+    std::string load_choice;
+    if (ImGui::BeginMenuBar()) {
+        if (ImGui::BeginMenu("Load")) {
+            int cc = 0, cd = 0, ce = 0;
+            for (physical_io_device *pio_ptr : live_pios) {
+                physical_io_device &pio = *pio_ptr;
+                int idx; const char* dlg;
+                if (pio.kind == HID_CART_PORT) { idx = ++cc; dlg = "Load Cartridge"; }
+                else if (pio.kind == HID_DISC_DRIVE) { idx = ++cd; dlg = "Insert Disc"; }
+                else if (pio.kind == HID_AUDIO_CASSETTE) { idx = ++ce; dlg = "Insert Tape"; }
+                else continue;
+                if (!fsys->media_change_allowed(pio)) {
+                    std::string label = slot_label(pio, idx) + " (new session required)";
+                    ImGui::MenuItem(label.c_str(), nullptr, false, false);
+                    continue;
+                }
+                if (pio.kind == HID_DISC_DRIVE && pio.disc_drive.media_present) {
+                    std::string label = slot_label(pio, idx) + " (remove current media first)";
+                    ImGui::MenuItem(label.c_str(), nullptr, false, false);
+                    continue;
+                }
+                if (pio.kind == HID_DISC_DRIVE && pio.disc_drive.mechanism == DDM_tray &&
+                    !pio.disc_drive.door_open) {
+                    std::string label = slot_label(pio, idx) + " (open drive first)";
+                    ImGui::MenuItem(label.c_str(), nullptr, false, false);
+                    continue;
+                }
+                if (ImGui::BeginMenu(slot_label(pio, idx).c_str())) {
+                    std::string cur;
+                    if (auto it = fsys->media_paths.find(&pio); it != fsys->media_paths.end()) cur = it->second;
+                    if (ImGui::MenuItem("Choose File...")) {
+                        dialog_filter_list filters = slot_filters(pio);
+                        std::string spath = start_path(cur);
+                        const char *p = tinyfd_openFileDialog(dlg, spath.c_str(), filters.count(), filters.data(),
+                            nullptr, 0);
+                        if (p) { load_slot = &pio; load_choice = p; }
+                    }
+                    if (ImGui::BeginMenu("Recent")) {
+                        bool any = false;
+                        for (const auto& entry : settings.get_recent()) {
+                            if (entry.system != which || entry.path.empty()) continue;
+                            any = true;
+                            const char* fn = strrchr(entry.path.c_str(), '/');
+                            fn = fn ? fn + 1 : entry.path.c_str();
+                            ImGui::PushID(entry.path.c_str());
+                            if (fn[0] && ImGui::MenuItem(fn)) { load_slot = &pio; load_choice = entry.path; }
+                            ImGui::PopID();
+                        }
+                        if (!any) ImGui::TextDisabled("(none for this system)");
+                        ImGui::EndMenu();
+                    }
+                    ImGui::EndMenu();
+                }
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenuBar();
+    }
+    if (load_slot && !load_choice.empty()) load_media_into_slot(*load_slot, load_choice.c_str());
+
+    // Body: one section per drive.
+    int cur_cart = 0, cur_disc = 0, cur_cass = 0, cur_mem = 0;
+    bool first_section = true;
+    for (physical_io_device *pio_ptr : live_pios) {
+        physical_io_device &pio = *pio_ptr;
+        int idx;
+        if (pio.kind == HID_CART_PORT) idx = ++cur_cart;
+        else if (pio.kind == HID_DISC_DRIVE) idx = ++cur_disc;
+        else if (pio.kind == HID_AUDIO_CASSETTE) idx = ++cur_cass;
+        else if (pio.kind == HID_REMOVABLE_STORAGE)
+            idx = ++cur_mem;
+        else continue;
+
+        if (!first_section) ImGui::Spacing();
+        first_section = false;
+        ImGui::SeparatorText(slot_label(pio, idx).c_str());
+        ImGui::PushID(&pio); // unique IDs so each slot's buttons don't collide
+
+        const std::string loaded = fsys->media_display_path(pio);
+        const std::string fname = display_filename_from_path(loaded);
+        const bool change_allowed = fsys->media_change_allowed(pio);
+
+        // ── Cartridge slot ─────────────────────────────────────────────────
+        if (pio.kind == HID_CART_PORT) {
+            if (loaded.empty()) {
+                ImGui::TextDisabled("(no cartridge)");
+            } else {
+                ImGui::TextUnformatted(fname.c_str(), fname.c_str() + fname.size());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", loaded.c_str());
+            }
+
+            if (change_allowed && pio.cartridge_port.unload_cart) {
+                if (ImGui::Button("Eject")) eject_media_with_recording(pio);
+            }
+        }
+
+        // ── Disc drive ──────────────────────────────────────────────────────
+        else if (pio.kind == HID_DISC_DRIVE) {
+            // Activity light — red when motor is spinning
+            {
+                bool active = pio.disc_drive.motor_on;
+                ImVec4 col = active ? ImVec4(1.f, 0.15f, 0.15f, 1.f)
+                                    : ImVec4(0.25f, 0.05f, 0.05f, 1.f);
+                ImGui::TextColored(col, active ? "[*]" : "[ ]");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(active ? "Drive motor on" : "Drive motor off");
+                ImGui::SameLine();
+            }
+
+            const bool media_present = pio.disc_drive.media_present;
+            if (!media_present) {
+                if (pio.disc_drive.mechanism == DDM_generic_attach)
+                    ImGui::TextDisabled("(not attached)");
+                else if (pio.disc_drive.mechanism == DDM_floppy)
+                    ImGui::TextDisabled("(no disk)");
+                else
+                    ImGui::TextDisabled("(no disc)");
+            } else {
+                ImGui::TextUnformatted(fname.c_str(), fname.c_str() + fname.size());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", loaded.c_str());
+            }
+
+            ImGui::Spacing();
+
+            if (!change_allowed)
+                ImGui::TextDisabled("Fixed for this running machine. Start a new session to change it.");
+
+            auto insert_button = [&](const char *label) {
+                if (ImGui::Button(label)) {
+                    dialog_filter_list filters = slot_filters(pio);
+                    const std::string path = start_path(loaded);
+                    const std::string title = std::string(label) + " " + slot_label(pio, idx);
+                    const char *choice = tinyfd_openFileDialog(title.c_str(), path.c_str(), filters.count(), filters.data(), nullptr, 0);
+                    if (choice) load_media_into_slot(pio, choice);
+                }
+            };
+
+            if (change_allowed) {
+                switch (pio.disc_drive.mechanism) {
+                    case DDM_floppy:
+                        if (media_present) {
+                            if (pio.disc_drive.remove_disc && ImGui::Button("Eject"))
+                                eject_media_with_recording(pio);
+                        } else if (pio.disc_drive.insert_disc) {
+                            insert_button("Insert...");
+                        }
+                        break;
+                    case DDM_slot_load:
+                        if (!media_present && pio.disc_drive.insert_disc) {
+                            insert_button("Insert Disc...");
+                            ImGui::SameLine();
+                        }
+                        if (pio.disc_drive.remove_disc && ImGui::Button("Eject"))
+                            eject_media_with_recording(pio);
+                        break;
+                    case DDM_tray:
+                        if (pio.disc_drive.door_open) {
+                            if (media_present) {
+                                if (pio.disc_drive.remove_disc && ImGui::Button("Remove Disc"))
+                                    eject_media_with_recording(pio);
+                            } else if (pio.disc_drive.insert_disc) {
+                                insert_button("Insert Disc...");
+                            }
+                            if (pio.disc_drive.close_drive) {
+                                ImGui::SameLine();
+                                if (ImGui::Button("Close Drive")) {
+                                    EmuThread::Guard guard(emu_thread); // the tray interrupts its machine
+                                    pio.disc_drive.close_drive(fsys->sys);
+                                    pio.disc_drive.door_open = false;
+                                }
+                            }
+                        } else if (pio.disc_drive.open_drive && ImGui::Button("Open Drive")) {
+                            EmuThread::Guard guard(emu_thread);
+                            pio.disc_drive.open_drive(fsys->sys);
+                            pio.disc_drive.door_open = true;
+                        }
+                        break;
+                    case DDM_generic_attach:
+                        if (media_present) {
+                            if (pio.disc_drive.remove_disc && ImGui::Button("Detach"))
+                                eject_media_with_recording(pio);
+                        } else if (pio.disc_drive.insert_disc) {
+                            insert_button("Attach...");
+                        }
+                        break;
+                }
+            }
+        }
+
+        // ── Cassette ────────────────────────────────────────────────────────
+        else if (pio.kind == HID_AUDIO_CASSETTE) {
+            bool is_playing = (fsys->cassette_state == full_system::CassetteState::Playing);
+
+            if (loaded.empty()) {
+                ImGui::TextDisabled("(no tape)");
+            } else {
+                ImGui::TextUnformatted(fname.c_str(), fname.c_str() + fname.size());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", loaded.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled(is_playing ? "[Playing]" : "[Stopped]");
+            }
+
+            ImGui::Spacing();
+
+            if (pio.audio_cassette.remove_tape) {
+                if (ImGui::Button("Eject")) eject_media_with_recording(pio);
+            }
+
+            ImGui::Spacing();
+
+            // Transport controls
+            bool any_transport = pio.audio_cassette.rewind ||
+                                 pio.audio_cassette.stop   ||
+                                 pio.audio_cassette.play;
+            if (any_transport) {
+                if (pio.audio_cassette.rewind) {
+                    if (ImGui::Button("|<  Rewind")) {
+                        pio.audio_cassette.rewind(fsys->sys);
+                        fsys->cassette_state = full_system::CassetteState::Stopped;
+                    }
+                    ImGui::SameLine();
+                }
+                if (pio.audio_cassette.stop) {
+                    if (ImGui::Button("[]  Stop")) {
+                        pio.audio_cassette.stop(fsys->sys);
+                        fsys->cassette_state = full_system::CassetteState::Stopped;
+                    }
+                    ImGui::SameLine();
+                }
+                if (pio.audio_cassette.play) {
+                    if (is_playing)
+                        ImGui::PushStyleColor(ImGuiCol_Button,
+                            ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                    if (ImGui::Button(">  Play")) {
+                        pio.audio_cassette.play(fsys->sys);
+                        fsys->cassette_state = full_system::CassetteState::Playing;
+                    }
+                    if (is_playing) ImGui::PopStyleColor();
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(is_playing ? "Playing" : "Click to play");
+                }
+            }
+        }
+
+        // Removable storage (PS1 memory cards, Dreamcast VMUs, etc.)
+        else if (pio.kind == HID_REMOVABLE_STORAGE) {
+            const bool mounted = fsys->removable_storage_mounted(pio);
+            const resource_description *resource = fsys->machine && fsys->machine->devices
+                ? fsys->machine->devices->find_interface_resource(pio.kind, &pio)
+                : nullptr;
+            if (mounted && !loaded.empty()) {
+                std::string label = fsys->removable_storage_scope_label(pio);
+                ImGui::TextUnformatted(label.c_str(), label.c_str() + label.size());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", loaded.c_str());
+            } else {
+                ImGui::TextDisabled("(empty)");
+            }
+
+            ImGui::Spacing();
+
+            const std::string dir = fsys->removable_storage_dir();
+            if (ImGui::Button("New")) {
+                dialog_filter_list filters;
+                std::string extension;
+                if (resource && !resource->accepted_file_extensions.empty()) {
+                    filters.add_extensions(resource->accepted_file_extensions);
+                    extension = resource->accepted_file_extensions.front();
+                } else {
+                    extension = ".";
+                    extension += pio.removable_storage.store.ext[0] ? pio.removable_storage.store.ext : "bin";
+                    filters.add("*" + extension);
+                }
+                filters.finish(false);
+                const char *slot = pio.removable_storage.slot_id[0] ? pio.removable_storage.slot_id : "storage";
+                std::filesystem::path default_path = std::filesystem::path(dir) /
+                    (std::string("New - ") + slot + " - " + pio.removable_storage.name + extension);
+                const char *path = tinyfd_saveFileDialog(resource ? resource->label.data() : "New removable storage",
+                    default_path.string().c_str(), filters.count(), filters.data(), nullptr);
+                if (path && path[0]) {
+                    std::string output(path);
+                    if (std::filesystem::path(output).extension().empty()) output += extension;
+                    if (std::filesystem::exists(output)) {
+                        tinyfd_messageBox("Storage already exists",
+                            "Choose a new filename; New never replaces existing storage.", "ok", "error", 0);
+                    } else {
+                        fsys->mount_removable_storage(pio, output.c_str());
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Load")) {
+                dialog_filter_list filters = slot_filters(pio);
+                std::string start = mounted ? start_path(loaded) : (dir + "/");
+                const char *path = tinyfd_openFileDialog(resource ? resource->label.data() : "Load removable storage",
+                    start.c_str(), filters.count(), filters.data(), nullptr, 0);
+                if (path && path[0]) fsys->mount_removable_storage(pio, path);
+            }
+            if (mounted) {
+                ImGui::SameLine();
+                if (ImGui::Button("Eject")) fsys->eject_removable_storage(pio);
+            }
+        }
+
+        ImGui::PopID();
+    }
+
+    // ── Shared folder ───────────────────────────────────────────────────────
+    // Not a drive: the guest reaches the host filesystem through a redirector, so there is no
+    // medium to insert. Only shown for cores that can serve one.
+    if (fsys->sys->has.shared_folder) {
+        ImGui::Spacing();
+        ImGui::SeparatorText("Shared Folder");
+        ImGui::PushID("shared_folder");
+
+        if (fsys->shared_folder_path.empty()) {
+            ImGui::TextDisabled("(none)");
+        } else {
+            const std::string leaf = display_filename_from_path(fsys->shared_folder_path);
+            ImGui::TextUnformatted(leaf.c_str(), leaf.c_str() + leaf.size());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fsys->shared_folder_path.c_str());
+            ImGui::SameLine();
+            ImGui::TextDisabled(fsys->shared_folder && fsys->shared_folder->read_only ? "(read-only)"
+                                                                                     : "(writable)");
+        }
+
+        if (ImGui::Button("Choose Folder...")) {
+            std::string start = fsys->shared_folder_path.empty() ? std::string()
+                                                                 : fsys->shared_folder_path;
+            const char *p = tinyfd_selectFolderDialog("Share Folder With Guest",
+                                                      start.empty() ? nullptr : start.c_str());
+            if (p) fsys->mount_shared_folder(p, share_folder_read_only);
+        }
+        if (!fsys->shared_folder_path.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Unshare")) fsys->unmount_shared_folder();
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Read-only", &share_folder_read_only) && !fsys->shared_folder_path.empty())
+            fsys->mount_shared_folder(fsys->shared_folder_path.c_str(), share_folder_read_only);
+
+        // Without the guest-side helper the share is invisible, which otherwise just looks broken.
+        ImGui::TextDisabled("Appears as S: -- boot with the share mounted");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The redirector rides in an adapter ROM, so nothing needs installing in\n"
+                              "the guest. Sharing into an already-running DOS is too late for POST:\n"
+                              "run SHFS.COM (tools/shfolder) there instead.");
+        ImGui::PopID();
+    }
+
+    ImGui::End();
+    if (show_media != open) settings.set_show_media(open); // X button closed it
+    show_media = open;
+}
+
+void imgui_emusyne_app::invalidate_save_manager_cache()
+{
+    for (auto &sc : save_manager_slot_cache) {
+        sc.populated = false;
+        sc.attempted = false;
+        sc.timestamp.clear();
+        sc.thumb.reset();
+    }
+    save_manager_cache_owner = fsys;
+}
+
+
+// Peripherals are machine topology, not preference: what is plugged into which port is part
+// of what the machine IS, the same way boot order is. It lives with the Configurator for that
+// reason, and because attachment goes through set_port_device_type on the root device and must
+// happen before power-on -- exactly like every other construction-time choice.
+void imgui_emusyne_app::render_peripheral_tree()
+{
+    if (!fsys || !fsys->sys || !fsys->machine || !fsys->machine->devices) return;
+        emulation_session &session = *fsys->machine->devices;
+        const hardware_catalog &catalog = get_hardware_catalog();
+        bool supports_peripheral_profiles = false;
+        for (const device_instance *device : session.devices())
+            for (const device_port_description &port : device->type->ports) {
+                if (port.attach_phase != CAP_runtime) continue;
+                for (const attachment_compatibility &candidate : catalog.find_compatible_endpoints(port))
+                    // Gate on the CATALOG's factory, which is what set_port_device_type
+                    // actually uses to build the device. session.has_device_factory() asks
+                    // whether a factory was registered with this session -- and nothing in the
+                    // codebase ever calls register_device_factory().
+                    if (candidate.device && candidate.device->factory) supports_peripheral_profiles = true;
+            }
+        bool drew_peripherals = supports_peripheral_profiles;
+        bool topology_changed = false;
+        std::string profile_game_id;
+        std::string selected_profile = "Default";
+        bool game_profile_selection = false;
+
+        if (supports_peripheral_profiles) {
+            ImGui::SeparatorText("Peripherals");
+            profile_game_id = fsys->peripheral_profile_game_id();
+            game_profile_selection = settings.has_game_peripheral_profile_selection(fsys->sys->kind,
+                profile_game_id);
+            selected_profile = settings.get_selected_peripheral_profile(fsys->sys->kind,
+                game_profile_selection ? std::string_view(profile_game_id) : std::string_view{});
+            peripheral_profile existing_default;
+            if (selected_profile == "Default" &&
+                !settings.get_peripheral_profile(fsys->sys->kind, "Default", existing_default)) {
+                session_error capture_error;
+                if (session.capture_peripheral_profile(fsys->machine->root_device_id, existing_default,
+                        capture_error))
+                    settings.save_peripheral_profile(fsys->sys->kind, "Default", existing_default);
+            }
+
+            if (!profile_game_id.empty()) {
+                bool remember_for_game = game_profile_selection;
+                if (ImGui::Checkbox("Remember profile for this game", &remember_for_game)) {
+                    if (remember_for_game)
+                        settings.set_selected_peripheral_profile(fsys->sys->kind, selected_profile.c_str(),
+                            profile_game_id);
+                    else
+                        settings.clear_game_peripheral_profile_selection(fsys->sys->kind, profile_game_id);
+                    game_profile_selection = remember_for_game;
+                    selected_profile = settings.get_selected_peripheral_profile(fsys->sys->kind,
+                        game_profile_selection ? std::string_view(profile_game_id) : std::string_view{});
+                }
+            }
+
+            ImGui::SetNextItemWidth(170);
+            if (ImGui::BeginCombo("Peripheral profile", selected_profile.c_str())) {
+                for (const std::string &name : settings.list_peripheral_profiles(fsys->sys->kind)) {
+                    const bool is_selected = name == selected_profile;
+                    if (ImGui::Selectable(name.c_str(), is_selected) && !is_selected) {
+                        peripheral_profile profile;
+                        if (settings.get_peripheral_profile(fsys->sys->kind, name.c_str(), profile)) {
+                            EmuThread::Guard guard(emu_thread);
+                            if (apply_peripheral_profile(profile)) {
+                                settings.set_selected_peripheral_profile(fsys->sys->kind, name.c_str(),
+                                    game_profile_selection ? std::string_view(profile_game_id)
+                                                           : std::string_view{});
+                                selected_profile = name;
+                                topology_changed = true;
+                            }
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            static char peripheral_profile_name[64]{};
+            ImGui::SetNextItemWidth(170);
+            ImGui::InputText("##peripheral_profile_name", peripheral_profile_name, sizeof(peripheral_profile_name));
+            ImGui::SameLine();
+            ImGui::BeginDisabled(peripheral_profile_name[0] == 0);
+            if (ImGui::Button("Save As")) {
+                peripheral_profile profile;
+                session_error capture_error;
+                if (session.capture_peripheral_profile(fsys->machine->root_device_id, profile, capture_error)) {
+                    settings.save_peripheral_profile(fsys->sys->kind, peripheral_profile_name, profile);
+                    settings.set_selected_peripheral_profile(fsys->sys->kind, peripheral_profile_name,
+                        game_profile_selection ? std::string_view(profile_game_id) : std::string_view{});
+                    selected_profile = peripheral_profile_name;
+                    peripheral_profile_name[0] = 0;
+                }
+            }
+            ImGui::EndDisabled();
+            if (selected_profile != "Default") {
+                ImGui::SameLine();
+                if (ImGui::Button("Delete")) {
+                    settings.delete_peripheral_profile(fsys->sys->kind, selected_profile.c_str());
+                    selected_profile = "Default";
+                }
+            }
+        }
+
+        std::function<void(device_instance_id, int)> render_ports;
+        render_ports = [&](device_instance_id parent_id, int depth) {
+            if (topology_changed) return;
+            const device_instance *parent = session.find_device(parent_id);
+            if (!parent) return;
+            for (const device_port_description &port : parent->type->ports) {
+                if (port.attach_phase != CAP_runtime) continue;
+                std::vector<const device_type_description *> compatible;
+                for (const attachment_compatibility &candidate : catalog.find_compatible_endpoints(port)) {
+                    // Catalog factory, not session.has_device_factory(): nothing ever calls
+                    // register_device_factory(), so that predicate is permanently false.
+                    // set_port_device_type() builds from the catalog factory anyway.
+                    if (!candidate.device || !candidate.device->factory) continue;
+                    if (std::find(compatible.begin(), compatible.end(), candidate.device) == compatible.end())
+                        compatible.push_back(candidate.device);
+                }
+                if (compatible.empty()) continue;
+
+                const device_relationship *attached = nullptr;
+                for (const device_relationship &relationship : session.relationships())
+                    if (relationship.relation != DR_contained && relationship.parent_id == parent_id &&
+                        relationship.port_id == port.id.value) {
+                        attached = &relationship;
+                        break;
+                    }
+                const device_instance *child = attached ? session.find_device(attached->child_id) : nullptr;
+                ImGui::PushID(static_cast<int>(parent_id));
+                ImGui::PushID(std::string(port.id.value).c_str());
+                if (depth) ImGui::Indent(depth * 14.0f);
+                const char *preview = child ? child->type->label.data() : "None";
+                ImGui::SetNextItemWidth(190);
+                if (ImGui::BeginCombo(port.label.data(), preview)) {
+                    if (!port.min_occupants && ImGui::Selectable("None", !child)) {
+                        EmuThread::Guard guard(emu_thread);
+                        topology_changed = apply_port_device_type(parent_id, port.id.value, "");
+                    }
+                    for (const device_type_description *type : compatible) {
+                        const bool selected = child && child->type == type;
+                        if (ImGui::Selectable(type->label.data(), selected) && !selected) {
+                            EmuThread::Guard guard(emu_thread);
+                            topology_changed = apply_port_device_type(parent_id, port.id.value, type->id.value);
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (depth) ImGui::Unindent(depth * 14.0f);
+                ImGui::PopID();
+                ImGui::PopID();
+                if (topology_changed) return;
+                if (child) render_ports(child->id, depth + 1);
+            }
+        };
+        if (!topology_changed) render_ports(fsys->machine->root_device_id, 0);
+        if (topology_changed) {
+            peripheral_profile profile;
+            session_error profile_error;
+            if (session.capture_peripheral_profile(fsys->machine->root_device_id, profile, profile_error))
+                settings.save_peripheral_profile(fsys->sys->kind, selected_profile.c_str(), profile);
+        }
+        if (drew_peripherals) ImGui::Spacing();
+}
+
+// In-development hardware is offered once its switch is on in Settings > Experimental Cores; a
+// machine that already uses it keeps showing it.
+static bool config_choice_offered(const AppSettings &settings, const core_mode_description &mode,
+                                  const config_field_description &field,
+                                  const config_choice_description &choice, std::string_view selected)
+{
+    if (choice.retired) return false; // a machine that names it builds its replacement
+    if (!choice.in_development || choice.id.value == selected) return true;
+    return settings.get_development_hardware_enabled(development_hardware_id(mode, field, choice).c_str());
+}
+
+void imgui_emusyne_app::render_machine_configuration_window()
+{
+    if (!show_machine_configuration || !fsys || !fsys->sys || !fsys->machine ||
+        !fsys->machine->devices || !fsys->construction_request.mode)
+        return;
+    ImGui::SetNextWindowSize(ImVec2(940, 0), ImGuiCond_Appearing);
+    if (!ImGui::Begin("Machine Configuration", &show_machine_configuration)) {
+        ImGui::End();
+        return;
+    }
+
+    const bool powered_off = fsys->machine->devices->power_state() == SPS_off;
+    // No hardcoded preset caption here. The fields below are the live configuration, and a stale
+    // summary sitting above them invites reading it as the truth.
+    if (!powered_off)
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
+            "Read-only while powered on. Power off the machine to edit its hardware.");
+
+    const core_mode_description *mode = fsys->construction_request.mode;
+    const bool two_col = ImGui::BeginTable("##machine_cfg_cols", 2,
+        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame);
+    if (two_col) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+    }
+    ImGui::SeparatorText("Installed Hardware");
+    for (const config_field_description &field : mode->configuration) {
+        const resolved_configuration_entry *entry = fsys->construction_request.configuration.find(field.id.value);
+        if (!entry) continue;
+        const std::string selected = configuration_value_text(entry->value);
+        if (field.kind == CVK_choice) {
+            // A field left with nothing else on offer is not shown.
+            size_t offered = 0;
+            for (const config_choice_description &choice : field.choices)
+                offered += config_choice_offered(settings, *mode, field, choice, selected);
+            if (offered < 2) continue;
+        }
+        ImGui::PushID(field.id.value.data());
+        if (!powered_off) ImGui::BeginDisabled();
+        bool changed{};
+        std::string replacement = selected;
+        if (field.kind == CVK_choice) {
+            const config_choice_description *current = find_config_choice(field, {selected});
+            const char *preview = current ? current->label.data() : selected.c_str();
+            ImGui::SetNextItemWidth(230);
+            if (ImGui::BeginCombo(field.label.data(), preview)) {
+                for (const config_choice_description &choice : field.choices) {
+                    if (!config_choice_offered(settings, *mode, field, choice, selected)) continue;
+                    const bool is_selected = choice.id.value == selected;
+                    if (ImGui::Selectable(choice.label.data(), is_selected)) {
+                        replacement = choice.id.value;
+                        changed = true;
+                    }
+                    if (is_selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+        } else if (field.kind == CVK_boolean) {
+            bool value = entry->value.integer != 0;
+            if (ImGui::Checkbox(field.label.data(), &value)) {
+                replacement = value ? "true" : "false";
+                changed = true;
+            }
+        } else {
+            char text[256]{};
+            snprintf(text, sizeof(text), "%s", selected.c_str());
+            ImGui::SetNextItemWidth(230);
+            if (ImGui::InputText(field.label.data(), text, sizeof(text), ImGuiInputTextFlags_EnterReturnsTrue)) {
+                replacement = text;
+                changed = true;
+            }
+        }
+        if (!powered_off) ImGui::EndDisabled();
+        ImGui::PopID();
+        if (changed) {
+            reconfigure_powered_off_machine(field.id.value, replacement);
+            ImGui::End();
+            return;
+        }
+    }
+
+    ImGui::SeparatorText("Storage and Media");
+    const hardware_catalog &catalog = get_hardware_catalog();
+    for (const resource_reference_description &reference : mode->launch_resources) {
+        const resource_description *resource = catalog.find_resource(reference.device_type_id, reference.resource_id);
+        if (!resource) continue;
+        const resource_binding_instance *binding = fsys->machine->devices->find_resource_binding(reference.id);
+        const std::string selected = binding ? binding->backing_path : std::string();
+        const bool anchor = !fsys->machine_anchor_slot_id.empty() &&
+            reference.id.value == fsys->machine_anchor_slot_id;
+
+        ImGui::PushID(reference.id.value.data());
+        ImGui::TextUnformatted(reference.label.data(), reference.label.data() + reference.label.size());
+        ImGui::SameLine();
+        if (anchor) ImGui::TextDisabled("(machine anchor)");
+        if (selected.empty()) ImGui::TextDisabled("(not attached)");
+        else {
+            ImGui::TextWrapped("%s", display_filename_from_path(selected).c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", selected.c_str());
+        }
+
+        const bool editable = powered_off && !anchor;
+        if (!editable) ImGui::BeginDisabled();
+        if (ImGui::Button("Choose...")) {
+            resource_binding_target target;
+            session_error error;
+            if (fsys->machine->devices->resolve_launch_resource(*mode, reference.id, CAP_power_on, target, error)) {
+                dialog_filter_list filters;
+                filters.add_extensions(resource->accepted_file_extensions);
+                filters.finish(!resource->writable);
+                const std::string start = selected.empty() ? settings.get_last_dir(fsys->sys->kind)
+                                                            : existing_dialog_dir(selected, true);
+                const char *path = tinyfd_openFileDialog(reference.label.data(), start.c_str(), filters.count(),
+                    filters.data(), nullptr, 0);
+                if (path) load_media_into_slot(*static_cast<physical_io_device *>(target.interface->resolved_object()),
+                    path);
+            }
+        }
+        if (!selected.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Detach"))
+                fsys->eject_launch_resource(reference.id.value, CAP_power_on);
+        }
+        if (!resource->blank_media_profiles.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Create Blank...")) ImGui::OpenPopup("blank_media_profiles");
+            if (ImGui::BeginPopup("blank_media_profiles")) {
+                for (const blank_media_profile_description &profile : resource->blank_media_profiles) {
+                    if (!ImGui::MenuItem(profile.label.data())) continue;
+                    const bool machine_anchor = resource->kind == RK_block_storage && resource->writable &&
+                        resource->map_host_file && resource->bind_phase == CAP_power_on;
+                    const std::string suggested_name =
+                        (jsm::pc_system(fsys->sys->kind) ? "IBM PC" : std::string(mode->label)) + ".emachine";
+                    std::optional<std::string> path = create_blank_media_dialog(*resource, profile,
+                        machine_anchor ? suggested_name.c_str() : nullptr, machine_anchor);
+                    if (!path) continue;
+                    resource_binding_target target;
+                    session_error error;
+                    if (fsys->machine->devices->resolve_launch_resource(*mode, reference.id, CAP_power_on, target,
+                        error))
+                        load_media_into_slot(*static_cast<physical_io_device *>(target.interface->resolved_object()),
+                            path->c_str());
+                }
+                ImGui::EndPopup();
+            }
+        }
+        if (!editable) ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+    if (two_col) {
+        ImGui::TableSetColumnIndex(1);
+        render_peripheral_tree();
+        ImGui::EndTable();
+    }
+    ImGui::End();
+}
+
+void imgui_emusyne_app::render_save_manager()
+{
+    // Gate on real save-state support: DC (has.save_state=false) must never show it, even if a stale
+    // INI left the global toggle on. Don't clobber the toggle -- a state-supporting core still honors it.
+    bool states_supported = fsys && fsys->sys && fsys->sys->has.save_state;
+    if (!show_save_manager || !states_supported) {
+        save_manager_was_showing = false;
+        return;
+    }
+
+    bool just_opened = !save_manager_was_showing;
+    save_manager_was_showing = true;
+
+    if (save_manager_cache_owner != fsys || just_opened)
+        invalidate_save_manager_cache();
+
+    ImGui::SetNextWindowSize(ImVec2(700, 400), ImGuiCond_Appearing);
+    bool expanded = ImGui::Begin("Save Manager", &show_save_manager);
+    // Begin() clears show_save_manager when the X/Esc closes the window but still returns true (not
+    // collapsed), so persist the close here rather than only in the !expanded branch.
+    if (!show_save_manager) settings.set_show_save_manager(false);
+    if (!expanded) {
+        ImGui::End();
+        return;
+    }
+
+    if (!fsys) {
+        ImGui::TextDisabled("No core loaded.");
+        ImGui::End();
+        return;
+    }
+
+    const char *ck    = AppSettings::sys_to_core_key(which);
+    int  cur_slot     = settings.get_state_slot(ck);
+
+    // Lazy-load slot thumbnails (one attempt per slot per cache lifetime)
+    for (int s = 0; s <= 9; s++) {
+        auto &sc = save_manager_slot_cache[s];
+        if (sc.attempted) continue;
+        sc.attempted = true;
+
+        slot_thumbnail info;
+        if (fsys->read_slot_thumbnail(s, info)) {
+            sc.populated  = true;
+            sc.timestamp  = std::move(info.timestamp);
+            if (info.valid && info.width > 0 && info.height > 0) {
+                sc.thumb = std::make_unique<my_texture>();
+                char lbl[32];
+                snprintf(lbl, sizeof(lbl), "savemgr_slot%d", s);
+                sc.thumb->setup(device, lbl, info.width, info.height);
+                sc.thumb->upload_data(info.rgba.data(), info.rgba.size(),
+                                      info.width, info.height);
+            }
+        }
+    }
+
+    // Layout: 5-column grid; thumbnails scale to fill each cell
+    const float lhs     = ImGui::GetTextLineHeightWithSpacing();
+    const float lh      = ImGui::GetTextLineHeight();
+    const float pad     = ImGui::GetStyle().ItemSpacing.y;
+    // Thumbnail max: narrower cells since we have 5 columns
+    static const float THUMB_MAX_W = 120.0f;
+    static const float THUMB_MAX_H = 90.0f;
+    const float cell_h = lhs + THUMB_MAX_H + lh + pad * 3.0f;
+
+    const ImGuiTableFlags tflags =
+        ImGuiTableFlags_BordersOuter |
+        ImGuiTableFlags_BordersInnerV |
+        ImGuiTableFlags_SizingStretchSame;
+
+    if (ImGui::BeginTable("##savemgr_grid", 5, tflags)) {
+        for (int s = 0; s <= 9; s++) {
+            ImGui::TableNextColumn();
+            ImGui::PushID(s);
+
+            auto &sc      = save_manager_slot_cache[s];
+            bool selected = (s == cur_slot);
+
+            // Use a push-count so Pop is always exactly balanced with Push
+            int n_color_pushed = 0;
+            if (selected) {
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.20f, 0.42f, 0.80f, 0.22f));
+                n_color_pushed++;
+            }
+
+            char child_id[16];
+            snprintf(child_id, sizeof(child_id), "##slot%d", s);
+            ImGuiChildFlags cf = selected
+                ? (ImGuiChildFlags_Borders | ImGuiChildFlags_FrameStyle)
+                : ImGuiChildFlags_Borders;
+
+            if (ImGui::BeginChild(child_id, ImVec2(0.0f, cell_h), cf,
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                // Slot header
+                if (selected)
+                    ImGui::TextColored(ImVec4(0.50f, 0.88f, 1.0f, 1.0f), "Slot %d \xe2\x80\xa2", s);
+                else
+                    ImGui::Text("Slot %d", s);
+
+                if (sc.populated) {
+                    if (sc.thumb && sc.thumb->is_good) {
+                        float tw    = (float)sc.thumb->width;
+                        float th    = (float)sc.thumb->height;
+                        float scale = (tw / th > THUMB_MAX_W / THUMB_MAX_H)
+                                        ? THUMB_MAX_W / tw
+                                        : THUMB_MAX_H / th;
+                        ImGui::Image(sc.thumb->for_image(), ImVec2(tw * scale, th * scale));
+                    } else {
+                        ImGui::Dummy(ImVec2(THUMB_MAX_W, THUMB_MAX_H));
+                        ImGui::GetWindowDrawList()->AddRect(
+                            ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                            IM_COL32(100, 100, 100, 120));
+                    }
+                    ImGui::TextDisabled("%s", sc.timestamp.c_str());
+                } else {
+                    ImVec2 ph_tl = ImGui::GetCursorScreenPos();
+                    ImGui::Dummy(ImVec2(THUMB_MAX_W, THUMB_MAX_H));
+                    ImDrawList *dl = ImGui::GetWindowDrawList();
+                    dl->AddRect(ph_tl,
+                        ImVec2(ph_tl.x + THUMB_MAX_W, ph_tl.y + THUMB_MAX_H),
+                        IM_COL32(70, 70, 70, 100));
+                    const char *empty_lbl = "empty";
+                    ImVec2 ts = ImGui::CalcTextSize(empty_lbl);
+                    dl->AddText(
+                        ImVec2(ph_tl.x + (THUMB_MAX_W - ts.x) * 0.5f,
+                               ph_tl.y + (THUMB_MAX_H - ts.y) * 0.5f),
+                        IM_COL32(80, 80, 80, 180), empty_lbl);
+                    ImGui::TextDisabled(" ");
+                }
+            }
+            ImGui::EndChild();
+
+            // Pop exactly what we pushed — no mismatch possible
+            ImGui::PopStyleColor(n_color_pushed);
+
+            // Click = select slot; double-click = load
+            if (ImGui::IsItemClicked())
+                settings.set_state_slot(ck, s);
+            if (sc.populated && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                EmuThread::Guard g(emu_thread);
+                fsys->load_state_from_slot(s);
+                settings.set_state_slot(ck, s);
+            }
+
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::Separator();
+
+    // Action bar
+    ImGui::Text("Slot: %d", cur_slot);
+    ImGui::SameLine();
+    if (ImGui::Button("Save##sm")) {
+        EmuThread::Guard g(emu_thread);
+        fsys->save_state_to_slot(cur_slot);
+        invalidate_save_manager_cache();
+    }
+    ImGui::SameLine();
+    bool can_load = save_manager_slot_cache[cur_slot].populated;
+    if (!can_load) ImGui::BeginDisabled();
+    if (ImGui::Button("Load##sm")) {
+        EmuThread::Guard g(emu_thread);
+        fsys->load_state_from_slot(cur_slot);
+    }
+    if (!can_load) ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(double-click slot to load)");
+
+    ImGui::End();
+}
+
+void imgui_emusyne_app::render_window_manager()
+{
+    if (!show_window_manager) return;
+    ImGui::SetNextWindowSize(ImVec2(0, 0), ImGuiCond_Appearing); // auto-size on open
+    if (ImGui::Begin("Debug Window Manager", &show_window_manager,
+                     ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (windows.num == 0)
+            ImGui::TextDisabled("No debug windows available");
+        else
+            render_managed_window_toggles(false);
+    }
+    ImGui::End();
+}
+
+full_system* imgui_emusyne_app::create_fsys()
+{
+    auto *f = new full_system();
+    f->runtime_config = pc_runtime_override;
+    f->platform_setup(device); // 'device' is the vk_context* here; propagates it to my_texture setup
+    return f;
+}
+
+void imgui_emusyne_app::remember_media(jsm::systems system, const char *path, bool is_folder)
+{
+    if (!path || !path[0]) return;
+    const bool machine_anchor = fsys && fsys->sys && fsys->sys->kind == system &&
+        (fsys->is_machine_anchor(path) || fsys->is_machine_anchor_candidate(path));
+    if (!is_folder && !machine_anchor) settings.push_recent(system, path);
+    settings.note_used(system, is_folder || machine_anchor ? nullptr : path);
+    remember_media_directory(settings, system, path);
+}
+
+// Start a standardized .zip benchmark (from --benchmark at startup, or File->Benchmark in the GUI).
+// Loads the zip, resolves the game against the user's ROM path (interactive File->Open fallback only),
+// pins the zip's options, boots a fresh core with the recording's RTC pinned BEFORE reset (deterministic
+// cold-boot replay), and arms the flat-out benchmark. exit_on_end=true quits the app when the run
+// finishes (CLI); false returns to the GUI (menu).
+bool imgui_emusyne_app::benchmark_power_policy_begin(benchmark_spec &spec)
+{
+    const char *requested = test_env("EMUSYNE_BENCH_POWER_POLICY");
+    if (!requested || !requested[0] || !strcmp(requested, "full")) return true;
+    if (strcmp(requested, "full-boot-lpm-steady")) {
+        fprintf(stderr, "[benchmark-power] unsupported policy '%s'\n", requested);
+        return false;
+    }
+#ifndef __APPLE__
+    fprintf(stderr, "[benchmark-power] policy '%s' is available only on macOS\n", requested);
+    return false;
+#else
+    const bench_segment *steady = nullptr;
+    const char *steady_name = test_env("EMUSYNE_BENCH_POWER_STEADY_SEGMENT");
+    for (const auto &segment : spec.segments) {
+        const bool selected = steady_name && steady_name[0]
+            ? segment.name == steady_name
+            : segment.name.find("steady") != std::string::npos;
+        if (!selected) continue;
+        if (steady) {
+            fprintf(stderr, "[benchmark-power] ambiguous steady segments '%s' and '%s'\n",
+                    steady->name.c_str(), segment.name.c_str());
+            return false;
+        }
+        steady = &segment;
+    }
+    if (!steady || !steady->start) {
+        fprintf(stderr,
+                "[benchmark-power] policy requires steady segment '%s'\n",
+                steady_name && steady_name[0] ? steady_name : "*steady*");
+        return false;
+    }
+    const bench_segment *warmup = nullptr;
+    for (const auto &segment : spec.segments)
+        if (segment.start < steady->start &&
+            (!warmup || segment.start > warmup->start))
+            warmup = &segment;
+    if (!warmup || steady->start - warmup->start < 60) {
+        fprintf(stderr,
+                "[benchmark-power] steady segment needs a preceding >=60-frame LPM warm-up\n");
+        return false;
+    }
+    if (!benchmark_set_low_power_mode(false)) {
+        fprintf(stderr,
+                "[benchmark-power] cannot verify full power; install the noninteractive pmset "
+                "rule before using this policy\n");
+        return false;
+    }
+    if (!benchmark_lpm_atexit_installed) {
+        std::atexit(benchmark_restore_power_at_exit);
+        benchmark_lpm_atexit_installed = true;
+    }
+    bench_power_policy_active = true;
+    bench_power_lpm_active = false;
+    bench_power_transition_frame = warmup->start;
+    bench_power_frames_seen = 0;
+    spec.notes += " [host power: full boot; verified LPM from frame " +
+                  std::to_string(bench_power_transition_frame) +
+                  "; steady from frame " + std::to_string(steady->start) + "]";
+    fprintf(stderr,
+            "[benchmark-power] policy=full-boot-lpm-steady full-power=verified "
+            "lpm-frame=%llu steady-frame=%llu warmup=%llu frames\n",
+            bench_power_transition_frame, steady->start,
+            steady->start - bench_power_transition_frame);
+    return true;
+#endif
+}
+
+void imgui_emusyne_app::benchmark_power_policy_note_frame()
+{
+    if (!bench_power_policy_active) return;
+    const u64 completed = ++bench_power_frames_seen;
+    if (bench_power_lpm_active || completed < bench_power_transition_frame) return;
+#ifdef __APPLE__
+    if (benchmark_set_low_power_mode(true)) {
+        bench_power_lpm_active = true;
+        fprintf(stderr, "[benchmark-power] low-power=verified at frame %llu\n",
+                static_cast<unsigned long long>(completed));
+        return;
+    }
+#endif
+    fprintf(stderr,
+            "[benchmark-power] FATAL: could not enable and verify LPM at frame %llu; "
+            "discarding run\n",
+            static_cast<unsigned long long>(completed));
+    benchmark_power_policy_restore();
+    std::exit(EXIT_FAILURE); // fail closed: never write a plausibly valid performance result
+}
+
+void imgui_emusyne_app::benchmark_power_policy_restore()
+{
+    if (!bench_power_policy_active && !bench_power_lpm_active) return;
+#ifdef __APPLE__
+    const bool restored = benchmark_set_low_power_mode(false);
+    fprintf(stderr, "[benchmark-power] full-power restore=%s after frame %llu\n",
+            restored ? "verified" : "FAILED",
+            static_cast<unsigned long long>(bench_power_frames_seen));
+#endif
+    bench_power_policy_active = false;
+    bench_power_lpm_active = false;
+    bench_power_transition_frame = 0;
+    bench_power_frames_seen = 0;
+}
+
+void imgui_emusyne_app::benchmark_note_frame_wall()
+{
+    benchmark_power_policy_note_frame();
+    if (!bench_frame_timeline_path.empty())
+        bench_frame_wall_ns.push_back(unix_wall_time_ns());
+    if (jsm::pc_system(which))
+        native_pc_sample::benchmark_frame_completed(bench_t0_ns);
+}
+
+void imgui_emusyne_app::benchmark_note_guest_render()
+{
+    u64 sequence = 0;
+    u64 triangles = 0;
+#if EMUSYNE_HAS_CORE(pc)
+    if (fsys && fsys->sys && jsm::pc_system(which)) {
+        const auto *pc = static_cast<const PC::core *>(fsys->sys);
+        sequence = pc->glide.sequence;
+        triangles = pc->glide.published_triangles;
+    }
+#endif
+    bench_glide_seq.push_back(sequence);
+    bench_glide_triangles.push_back(triangles);
+    framevars fv{};
+    if (fsys && fsys->sys) fsys->sys->get_framevars(fv);
+    if (bench_cpu_profile_valid && fv.cpu_profile_valid) {
+        bench_cpu_instructions.push_back(fv.executed_instructions - bench_cpu_instruction0);
+        bench_cpu_blocks.push_back(fv.executed_blocks - bench_cpu_block0);
+        for (u32 mode = 0; mode < 4; mode++)
+            bench_cpu_mode_instructions[mode].push_back(
+                fv.cpu_mode_instructions[mode] - bench_cpu_mode0[mode]);
+        bench_cpu_mode_flags.push_back(fv.cpu_mode_flags);
+    }
+}
+
+#if EMUSYNE_HAS_CORE(pc)
+void imgui_emusyne_app::benchmark_note_pc_frame_hash(u64 frame)
+{
+    if (!bench_frame_hash_enabled || !fsys || !fsys->sys ||
+        !jsm::pc_system(which) || frame < bench_frame_hash_start ||
+        frame > bench_frame_hash_end)
+        return;
+
+    const size_t index = static_cast<size_t>(frame);
+    if (bench_vga_hash.size() <= index) bench_vga_hash.resize(index + 1);
+    if (bench_glide_hash.size() <= index) bench_glide_hash.resize(index + 1);
+    if (bench_vga_dhash.size() <= index) bench_vga_dhash.resize(index + 1);
+    if (bench_glide_dhash.size() <= index) bench_glide_dhash.resize(index + 1);
+    if (bench_glide_subhash.size() <= index) bench_glide_subhash.resize(index + 1);
+
+    const u32 vga_width = fsys->output.backbuffer_texture.width;
+    const u32 vga_height = fsys->output.backbuffer_texture.height;
+    bench_vga_hash[index] = benchmark_rgba_hash(
+        fsys->output.backbuffer_backer,
+        static_cast<size_t>(vga_width) * vga_height * sizeof(u32),
+        vga_width, vga_height);
+    bench_vga_dhash[index] = benchmark_rgba_dhash(
+        static_cast<const u32 *>(fsys->output.backbuffer_backer),
+        vga_width, vga_height);
+
+    const u64 sequence = index < bench_glide_seq.size() ? bench_glide_seq[index] : 0;
+    const bool capture = !bench_frame_capture_dir.empty() &&
+        frame >= bench_frame_capture_start && frame <= bench_frame_capture_end &&
+        (frame - bench_frame_capture_start) % bench_frame_capture_every == 0;
+    const u32 glide_width = pc_renderer && pc_renderer->ready()
+        ? pc_renderer->output_width() : 0;
+    const u32 glide_height = pc_renderer && pc_renderer->ready()
+        ? pc_renderer->output_height() : 0;
+    if (glide_width && glide_height &&
+        (sequence != bench_glide_hash_sequence || !bench_glide_hash_last || capture)) {
+        bench_glide_hash_pixels.resize(
+            static_cast<size_t>(glide_width) * glide_height);
+        if (pc_renderer->read_rgba(bench_glide_hash_pixels.data())) {
+            for (u32 &pixel : bench_glide_hash_pixels) pixel |= 0xFF000000;
+            bench_glide_hash_last = benchmark_rgba_hash(
+                bench_glide_hash_pixels.data(),
+                bench_glide_hash_pixels.size() * sizeof(u32),
+                glide_width, glide_height);
+            bench_glide_dhash_last = benchmark_rgba_dhash(
+                bench_glide_hash_pixels.data(), glide_width, glide_height);
+            const u32 strip_top = glide_height - glide_height / 8;
+            bench_glide_subhash_last = benchmark_rgba_hash(
+                bench_glide_hash_pixels.data() + static_cast<size_t>(strip_top) * glide_width,
+                static_cast<size_t>(glide_height - strip_top) * glide_width * sizeof(u32),
+                glide_width, glide_height - strip_top);
+            bench_glide_hash_sequence = sequence;
+        }
+    }
+    bench_glide_hash[index] = bench_glide_hash_last;
+    bench_glide_dhash[index] = bench_glide_dhash_last;
+    bench_glide_subhash[index] = bench_glide_subhash_last;
+
+    if (!capture) return;
+    char path[4096];
+    std::vector<u8> vga_png;
+    fsys->capture_screenshot_png(vga_png);
+    if (!vga_png.empty()) {
+        snprintf(path, sizeof(path), "%s/frame-%06llu-vga.png",
+                 bench_frame_capture_dir.c_str(),
+                 static_cast<unsigned long long>(frame));
+        if (FILE *file = fopen(path, "wb")) {
+            fwrite(vga_png.data(), 1, vga_png.size(), file);
+            fclose(file);
+        }
+    }
+    if (!bench_glide_hash_pixels.empty() && glide_width && glide_height) {
+        snprintf(path, sizeof(path), "%s/frame-%06llu-glide.png",
+                 bench_frame_capture_dir.c_str(),
+                 static_cast<unsigned long long>(frame));
+        stbi_write_png(path, static_cast<int>(glide_width), static_cast<int>(glide_height),
+                       4, bench_glide_hash_pixels.data(),
+                       static_cast<int>(glide_width * sizeof(u32)));
+    }
+}
+#else
+void imgui_emusyne_app::benchmark_note_pc_frame_hash(u64) {}
+#endif
+
+void imgui_emusyne_app::benchmark_fill_guest_render(
+    benchmark_stats &stats, size_t start, size_t end) const
+{
+    if (!jsm::pc_system(bench_spec.system) || end <= start ||
+        end > bench_glide_seq.size() || end > bench_glide_triangles.size())
+        return;
+    const u64 seq0 = start ? bench_glide_seq[start - 1] : bench_glide_seq0;
+    const u64 tri0 = start ? bench_glide_triangles[start - 1] : bench_glide_triangles0;
+    stats.guest_presents = bench_glide_seq[end - 1] - seq0;
+    stats.guest_triangles = bench_glide_triangles[end - 1] - tri0;
+    if (stats.guest_seconds > 0.0)
+        stats.guest_render_fps = static_cast<double>(stats.guest_presents) /
+            stats.guest_seconds;
+    else if (stats.guest_cycles && bench_spec.pc_cpu_mhz > 0)
+        stats.guest_render_fps = static_cast<double>(stats.guest_presents) *
+            (static_cast<double>(bench_spec.pc_cpu_mhz) * 1e6) /
+            static_cast<double>(stats.guest_cycles);
+}
+
+// [benchmark] switch_at: the bundle's [switch_options] at the start of that frame, on the emulation
+// thread between frames, as the Options window changes a live option.
+void imgui_emusyne_app::benchmark_switch_options()
+{
+    if (!fsys || !fsys->sys) return;
+    for (const auto &[key, value] : bench_spec.switch_options) {
+        for (auto &option : fsys->sys->options)
+            if (key == option.key) option.value = value;
+        fsys->sys->option_changed(key.c_str(), value);
+        fprintf(stderr, "[benchmark] frame %llu: %s=%d\n", bench_spec.switch_at, key.c_str(), value);
+    }
+}
+
+// The Xbox's CPU and time behind over the frames in `ranges` ([start, end) each), in the timing the
+// last of them ends in (a switch_at lead-in in another timing is not what the bundle measures). Time
+// behind is the frames that fell behind's: an uncapped CPU running ahead of an Xbox's in one frame does
+// not make up another's lateness (the frames ahead's lead is counted apart).
+void imgui_emusyne_app::benchmark_fill_xbox(benchmark_stats &stats,
+                                            std::vector<std::pair<size_t, size_t>> ranges) const
+{
+    std::sort(ranges.begin(), ranges.end());
+    u8 mode = 255;
+    for (auto &[start, end] : ranges) {
+        end = std::min(end, bench_xbox_frames.size());
+        for (size_t n = end; n > start; --n)
+            if (bench_xbox_frames[n - 1].mode <= 2) { mode = bench_xbox_frames[n - 1].mode; break; }
+    }
+    if (mode > 2) return;
+    u64 cycles = 0, idle = 0, board_ns = 0, run_ns = 0;
+    bool counted = true; // every frame's cycles counted: a CPU speed to show
+    std::vector<double> behind;
+    size_t next = 0; // overlapping ranges count their frames once
+    for (const auto &[start, end] : ranges) {
+        for (size_t n = std::max(start, next); n < end; ++n) {
+            const auto &f = bench_xbox_frames[n];
+            if (f.mode != mode) continue;
+            cycles += f.cycles;
+            idle += f.idle;
+            board_ns += f.board_ns;
+            run_ns += f.run_ns;
+            stats.xbox_flips += f.flips;
+            const double total = f.behind_code_ms + f.behind_gaps_ms;
+            if (total > 0.0) {
+                stats.behind_code_ms += f.behind_code_ms;
+                stats.behind_gaps_ms += f.behind_gaps_ms;
+                stats.behind_frames++;
+            } else stats.ahead_ms -= total;
+            behind.push_back(std::max(total, 0.0));
+            stats.behind_at_idle_worst_ms = std::max(stats.behind_at_idle_worst_ms, f.behind_at_idle_ms);
+            // Uncounted (uncapped, no cycles), a frame the CPU never went idle in (frame_record::slow).
+            const bool slow = !mode ? f.run_ns > f.board_ns
+                            : !f.counted ? f.cycles && f.idle * 200 < f.cycles
+                            : f.board_ns && f.cycles * 1e3 / double(f.board_ns) < 733.0 * 0.995;
+            counted = counted && f.counted;
+            stats.xbox_slow_frames += slow;
+        }
+        next = std::max(next, end);
+    }
+    if (behind.empty()) return;
+    stats.xbox_timing = mode;
+    stats.xbox_frames = behind.size();
+    stats.xbox_board_s = board_ns / 1e9;
+    const u64 over = mode ? board_ns : run_ns;
+    stats.xbox_cpu_mhz = over && counted ? cycles * 1e3 / double(over) : 0.0;
+    stats.xbox_idle_pct = cycles ? 100.0 * double(idle) / double(cycles) : 0.0;
+    stats.behind_ms = stats.behind_code_ms + stats.behind_gaps_ms;
+    stats.behind_pct = board_ns ? 100.0 * stats.behind_ms / (board_ns / 1e6) : 0.0;
+    std::sort(behind.begin(), behind.end());
+    stats.behind_frame_worst_ms = behind.back();
+    stats.behind_frame_p99_ms = behind[std::min(behind.size() - 1, size_t(behind.size() * 0.99))];
+}
+
+void imgui_emusyne_app::benchmark_fill_cpu_ledger(
+    benchmark_stats &stats, size_t start, size_t end) const
+{
+    if (!bench_cpu_profile_valid || end <= start || end > bench_cpu_instructions.size() ||
+        end > bench_cpu_blocks.size())
+        return;
+    const auto delta = [start, end](const std::vector<unsigned long long> &values) {
+        const u64 before = start ? values[start - 1] : 0;
+        return values[end - 1] - before;
+    };
+    stats.cpu_profile_valid = true;
+    stats.guest_instructions = delta(bench_cpu_instructions);
+    stats.guest_blocks = delta(bench_cpu_blocks);
+    for (u32 mode = 0; mode < 4; mode++)
+        stats.cpu_mode_instructions[mode] = delta(bench_cpu_mode_instructions[mode]);
+    stats.guest_cpi = stats.guest_instructions
+        ? static_cast<double>(stats.guest_cycles) / stats.guest_instructions : 0.0;
+    stats.instructions_per_block = stats.guest_blocks
+        ? static_cast<double>(stats.guest_instructions) / stats.guest_blocks : 0.0;
+    std::vector<double> per_frame_block_size;
+    per_frame_block_size.reserve(end - start);
+    double block_size_sum = 0.0;
+    for (size_t frame = start; frame < end; frame++) {
+        const u64 instructions_before = frame ? bench_cpu_instructions[frame - 1] : 0;
+        const u64 blocks_before = frame ? bench_cpu_blocks[frame - 1] : 0;
+        const u64 instructions = bench_cpu_instructions[frame] - instructions_before;
+        const u64 blocks = bench_cpu_blocks[frame] - blocks_before;
+        if (!blocks) continue;
+        const double size = static_cast<double>(instructions) / blocks;
+        per_frame_block_size.push_back(size);
+        block_size_sum += size;
+    }
+    if (!per_frame_block_size.empty()) {
+        std::sort(per_frame_block_size.begin(), per_frame_block_size.end());
+        const auto percentile = [&per_frame_block_size](double fraction) {
+            const size_t index = std::min(
+                per_frame_block_size.size() - 1,
+                static_cast<size_t>(fraction * static_cast<double>(per_frame_block_size.size() - 1)));
+            return per_frame_block_size[index];
+        };
+        stats.frame_block_size_worst = per_frame_block_size.front();
+        stats.frame_block_size_p1 = percentile(0.01);
+        stats.frame_block_size_p5 = percentile(0.05);
+        stats.frame_block_size_mean = block_size_sum / per_frame_block_size.size();
+        stats.frame_block_size_p95 = percentile(0.95);
+        stats.frame_block_size_p99 = percentile(0.99);
+        stats.frame_block_size_best = per_frame_block_size.back();
+    }
+    if (end <= bench_emu_ms.size()) {
+        double emu_ms = 0.0;
+        for (size_t frame = start; frame < end; frame++) emu_ms += bench_emu_ms[frame];
+        stats.guest_mips = emu_ms > 0.0
+            ? static_cast<double>(stats.guest_instructions) / emu_ms / 1000.0 : 0.0;
+    }
+}
+
+void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
+{
+    gui_mt_stop(); gui_mt = false; // MT: join any live emu worker before its core is torn down
+    if (fsys) { fsys->run_state = FSS_pause; fsys_to_delete.push_back(fsys); fsys = nullptr; }
+    if (wait_for_teardown([this, zip = std::string(zip_path), exit_on_end] { start_benchmark(zip.c_str(), exit_on_end); }))
+        return;
+    benchmark_spec spec;
+    if (!benchmark_load_zip(zip_path, spec)) { printf("\n[benchmark] could not read %s\n", zip_path); return; }
+#if defined(PC_P5_P6_TIMING_EXPERIMENT)
+    spec.name += "-p5-p6timing";
+    spec.notes += " [P5 architecture with P6 timing table]";
+#endif
+    const u64 recorded_construction_hash = spec.construction_request.hash;
+    bool pc_cpu_environment_override = false;
+    std::string pc_cpu_type_override;
+    // A benchmark manifest may change the PC clock/RAM while preserving the known-good recording,
+    // embedded disk and every other construction field. Validate the machine container against its
+    // recorded construction below, then construct the live core from this request. Environment
+    // overrides are deliberate experiments and take precedence; PC_BENCH_CPU also substitutes the
+    // one constructed CPU device identity in the replay topology below.
+    if (jsm::pc_system(spec.system)) {
+        const char *cpu_text = test_env("PC_BENCH_CPU");
+        const bool cpu_environment = cpu_text && *cpu_text;
+        if (!cpu_environment && !spec.pc_cpu.empty()) cpu_text = spec.pc_cpu.c_str();
+        if (cpu_text && *cpu_text) {
+            if (!spec.construction_request.mode) {
+                std::fprintf(stderr, "[benchmark] cannot override PC CPU without a core mode\n");
+                benchmark_cleanup(spec);
+                return;
+            }
+            configuration_error error;
+            configuration_assignment replacement;
+            if (!make_configuration_assignment(*spec.construction_request.mode, {"cpu"},
+                                                cpu_text, replacement, error)) {
+                std::fprintf(stderr, "[benchmark] unsupported PC benchmark CPU '%s': %s\n",
+                             cpu_text, error.message.c_str());
+                benchmark_cleanup(spec);
+                return;
+            }
+            std::vector<configuration_assignment> assignments =
+                configuration_assignments_from_resolved(spec.construction_request.configuration);
+            bool replaced = false;
+            for (configuration_assignment &assignment : assignments) {
+                if (assignment.field_id != replacement.field_id) continue;
+                assignment = replacement;
+                replaced = true;
+                break;
+            }
+            if (!replaced) assignments.push_back(replacement);
+            machine_construction_request request;
+            if (!make_machine_construction_request(get_hardware_catalog(),
+                    spec.construction_request.family->id, spec.construction_request.mode->id,
+                    assignments, request, error)) {
+                std::fprintf(stderr, "[benchmark] cannot construct PC CPU '%s': %s\n",
+                             cpu_text, error.message.c_str());
+                benchmark_cleanup(spec);
+                return;
+            }
+            spec.construction_request = std::move(request);
+            spec.notes += " [PC CPU: " + std::string(cpu_text) + "]";
+            spec.name += "-" + std::string(cpu_text);
+            static const std::pair<const char *, const char *> cpu_device_types[] = {
+                {"8086", "pc.cpu.8086"}, {"80286", "pc.cpu.80286"},
+                {"80386", "pc.cpu.80386"}, {"80486", "pc.cpu.80486"},
+                {"pentium", "pc.cpu.80586"}, {"pentium_2", "pc.cpu.pentium_2"},
+                {"pentium_3", "pc.cpu.pentium_3"},
+            };
+            for (const auto &[choice, type] : cpu_device_types)
+                if (std::strcmp(cpu_text, choice) == 0) pc_cpu_type_override = type;
+            if (pc_cpu_type_override.empty()) {
+                std::fprintf(stderr,
+                    "[benchmark] PC CPU '%s' has no constructed device identity\n", cpu_text);
+                benchmark_cleanup(spec);
+                return;
+            }
+            pc_cpu_environment_override = true;
+            std::fprintf(stderr, "[benchmark] PC CPU: %s (%s)\n", cpu_text,
+                         cpu_environment ? "environment override" : "bundle manifest");
+        }
+        const char *mhz_text = test_env("PC_BENCH_CPU_MHZ");
+        const bool environment_override = mhz_text && *mhz_text;
+        const std::string manifest_mhz = std::to_string(spec.pc_cpu_mhz);
+        if (!environment_override && spec.pc_cpu_mhz) mhz_text = manifest_mhz.c_str();
+        if (mhz_text && *mhz_text) {
+            char *end = nullptr;
+            const long mhz = strtol(mhz_text, &end, 10);
+            if (!end || *end || mhz < 1 || mhz > 1000 || !spec.construction_request.mode) {
+                std::fprintf(stderr, "[benchmark] invalid PC benchmark clock '%s'\n", mhz_text);
+                benchmark_cleanup(spec);
+                return;
+            }
+            const std::string choice = std::to_string(mhz) + "_mhz";
+            configuration_error error;
+            configuration_assignment replacement;
+            if (!make_configuration_assignment(*spec.construction_request.mode, {"cpu_mhz"},
+                                                choice, replacement, error)) {
+                std::fprintf(stderr, "[benchmark] unsupported PC benchmark clock %ld MHz: %s\n",
+                             mhz, error.message.c_str());
+                benchmark_cleanup(spec);
+                return;
+            }
+            std::vector<configuration_assignment> assignments =
+                configuration_assignments_from_resolved(spec.construction_request.configuration);
+            bool replaced = false;
+            for (configuration_assignment &assignment : assignments) {
+                if (assignment.field_id != replacement.field_id) continue;
+                assignment = replacement;
+                replaced = true;
+                break;
+            }
+            if (!replaced) assignments.push_back(replacement);
+            machine_construction_request request;
+            if (!make_machine_construction_request(get_hardware_catalog(),
+                    spec.construction_request.family->id, spec.construction_request.mode->id,
+                    assignments, request, error)) {
+                std::fprintf(stderr, "[benchmark] cannot construct %ld MHz PC: %s\n",
+                             mhz, error.message.c_str());
+                benchmark_cleanup(spec);
+                return;
+            }
+            spec.construction_request = std::move(request);
+            spec.notes += " [PC clock: " + std::to_string(mhz) + " MHz]";
+            std::fprintf(stderr, "[benchmark] PC clock: %ld MHz (%s)\n", mhz,
+                         environment_override ? "environment override" : "bundle manifest");
+        }
+        const char *ram_text = test_env("PC_BENCH_RAM_MB");
+        const bool ram_environment_override = ram_text && *ram_text;
+        const std::string manifest_ram = std::to_string(spec.pc_ram_mb);
+        if (!ram_environment_override && spec.pc_ram_mb) ram_text = manifest_ram.c_str();
+        if (ram_text && *ram_text) {
+            char *end = nullptr;
+            const long ram_mb = strtol(ram_text, &end, 10);
+            if (!end || *end || ram_mb < 1 || ram_mb > 128 || !spec.construction_request.mode) {
+                std::fprintf(stderr, "[benchmark] invalid PC benchmark RAM '%s'\n", ram_text);
+                benchmark_cleanup(spec);
+                return;
+            }
+            const std::string choice = std::to_string(ram_mb) + "_mb";
+            configuration_error error;
+            configuration_assignment replacement;
+            if (!make_configuration_assignment(*spec.construction_request.mode, {"ram"},
+                                                choice, replacement, error)) {
+                std::fprintf(stderr, "[benchmark] unsupported PC benchmark RAM %ld MB: %s\n",
+                             ram_mb, error.message.c_str());
+                benchmark_cleanup(spec);
+                return;
+            }
+            std::vector<configuration_assignment> assignments =
+                configuration_assignments_from_resolved(spec.construction_request.configuration);
+            bool replaced = false;
+            for (configuration_assignment &assignment : assignments) {
+                if (assignment.field_id != replacement.field_id) continue;
+                assignment = replacement;
+                replaced = true;
+                break;
+            }
+            if (!replaced) assignments.push_back(replacement);
+            machine_construction_request request;
+            if (!make_machine_construction_request(get_hardware_catalog(),
+                    spec.construction_request.family->id, spec.construction_request.mode->id,
+                    assignments, request, error)) {
+                std::fprintf(stderr, "[benchmark] cannot construct %ld MB PC: %s\n",
+                             ram_mb, error.message.c_str());
+                benchmark_cleanup(spec);
+                return;
+            }
+            spec.construction_request = std::move(request);
+            spec.notes += " [PC RAM: " + std::to_string(ram_mb) + " MB]";
+            if (ram_environment_override)
+                spec.name += "-ram" + std::to_string(ram_mb);
+            std::fprintf(stderr, "[benchmark] PC RAM: %ld MB (%s)\n", ram_mb,
+                         ram_environment_override ? "environment override" : "bundle manifest");
+        }
+    }
+    if (!gui_core_mode_enabled(spec.system, settings)) {
+        std::fprintf(stderr,
+                     "[benchmark] core mode is disabled in Settings > Experimental Cores\n");
+        benchmark_cleanup(spec);
+        return;
+    }
+    // Embedded canonical media is self-contained and already verified by benchmark_load_zip. An explicit
+    // external override is only meaningful for lightweight bundles.
+    if (!spec.embedded_media_path.empty())
+        spec.game_path = spec.embedded_media_path;
+    // DC_BENCH_GAME: explicit game-path override (CI / automation / headless-launch where the ROM-path
+    // setting isn't populated) -- skips the library search + the interactive locate dialog entirely.
+    else spec.game_path = benchmark_find_game(spec, settings);
+    if (spec.game_path.empty() && exit_on_end) {
+        // A command-line benchmark is an unattended operation.  Never strand automation behind a
+        // native file chooser: report the unresolved dependency and let the startup path exit.
+        std::fprintf(stderr,
+                     "[benchmark] '%s' not found; set DC_BENCH_GAME or install it in the ROM path\n",
+                     spec.rom_name.c_str());
+        benchmark_cleanup(spec);
+        return;
+    }
+    if (spec.game_path.empty()) { // interactive File->Benchmark: let the user locate it or cancel
+        std::string title = "Locate game for benchmark: " + spec.rom_name;
+        const char *g = tinyfd_openFileDialog(title.c_str(), "", 0, nullptr, nullptr, 0);
+        if (!g || !g[0]) { printf("\n[benchmark] '%s' not found and no game selected; aborted.\n", spec.rom_name.c_str()); benchmark_cleanup(spec); return; }
+        spec.game_path = g;
+    }
+    // The PC's disk and the Xbox's hard disk are written as the machine runs: each run takes a private
+    // copy (a clone on APFS), so the bundle's stays as recorded.
+    if (jsm::pc_system(spec.system) || spec.system == jsm::systems::XBOX) {
+        std::filesystem::path source(spec.game_path);
+        std::filesystem::path media_dir = std::filesystem::path(spec.tmp_dir) / "run-media";
+        std::error_code copy_error;
+        std::filesystem::create_directories(media_dir, copy_error);
+        std::filesystem::path private_media = media_dir / source.filename();
+        bool copied = !copy_error;
+#ifdef __APPLE__
+        if (copied) copied = clonefile(source.c_str(), private_media.c_str(), 0) == 0;
+#else
+        if (copied) copied = std::filesystem::copy_file(source, private_media,
+            std::filesystem::copy_options::none, copy_error);
+#endif
+        if (!copied) {
+            std::fprintf(stderr, "[benchmark] cannot isolate writable disk %s\n", source.string().c_str());
+            benchmark_cleanup(spec);
+            return;
+        }
+        spec.game_path = private_media.string();
+    }
+    const char *ck = AppSettings::sys_to_core_key(spec.system);
+    bench_saved_settings = settings; // restored in finalize_benchmark (NOT mid-run -- see application.h)
+    // Force a native 1:1 render target (640x480, no SSAA) so a .zip result is comparable across users
+    // regardless of their window size / 4K session. The zip's own options apply AFTER, so a stress-test .zip
+    // can still deliberately override. The actual target size is recorded in the result either way.
+    if (ck && spec.system == jsm::systems::DREAMCAST) {
+        settings.set_core_option_transient(
+                ck, "allow_highres", 0);
+        settings.set_core_option_transient(ck, "ssaa", 1);
+    }
+    if (ck && spec.system == jsm::systems::XBOX) { // the Xbox's 1x, without supersampling
+        settings.set_core_option_transient(ck, "render_scale", 1);
+        settings.set_core_option_transient(ck, "ssaa", 1);
+    }
+    if (ck)
+        for (const auto &option : spec.options)
+            settings.set_core_option_transient(
+                    ck, option.first.c_str(), option.second);
+    // deterministic=1 only: force EVERY async/threaded core component OFF for a BIT-EXACT run -- async JIT
+    // compile + async TA parse race frame-to-frame -> nondeterministic 1-off values that diverge the guest
+    // (SC's RNG picks a different opponent every run). Default honors the zip's pinned async (real perf,
+    // workload varies run-to-run). Workers already spun up at reset() are force-stopped after setup (below).
+    if (ck && spec.deterministic) {
+        settings.set_core_option_transient(
+                ck, "sh4_jit_async", 0);
+        settings.set_core_option_transient(
+                ck, "dc_ta_async", 0);
+    }
+
+    // Isolate the benchmark's saves into the extraction dir, so a run is reproducible regardless of the
+    // user's existing memcards/NVRAM (a stale VMU otherwise perturbs boot -- save-exists prompts, etc.),
+    // AND the user's real saves are never touched. Seed the zip's nvram/ files (by basename) into the
+    // per-core saves dir on top -- the store binder reads them.
+    std::error_code sec;
+    std::string iso_saves = (std::filesystem::path(spec.tmp_dir) / "saves").string();
+    if (ck) {
+        std::filesystem::path core_dir = std::filesystem::path(iso_saves) / ck;
+        std::filesystem::create_directories(core_dir, sec);
+        for (const std::string &nv : spec.nvram_files)
+            std::filesystem::copy_file(nv, core_dir / std::filesystem::path(nv).filename(),
+                                       std::filesystem::copy_options::overwrite_existing, sec);
+    }
+    settings.set_saves_dir_transient(
+            iso_saves.c_str()); // active while the stores bind
+
+    // Fresh core, RTC pinned before the reset (mirrors the startup --load ordering).
+    gui_mt_stop(); gui_mt = false; // MT: join any live emu worker before its core is torn down / replaced
+    if (fsys) { fsys->run_state = FSS_pause; fsys_to_delete.push_back(fsys); fsys = nullptr; }
+    windows.num = 0; which = spec.system;
+    fsys = create_fsys();
+    fsys->bios_source = bios_get_sources(spec.system, settings);
+    input_record_header hdr;
+    replay_body.clear();
+    replay_idx = 0; replay_held = 0; replaying = false;
+    replay_source_path.clear();
+    if (read_input_record(spec.einp_path, hdr, replay_body)) {
+        u64 tail_hold_frames = spec.tail_hold_frames;
+        if (const char *value = test_env("PC_BENCH_TAIL_HOLD_FRAMES")) {
+            char *end = nullptr;
+            const u64 override_frames = strtoull(value, &end, 10);
+            if (!end || *end) {
+                std::fprintf(stderr, "[benchmark] invalid PC_BENCH_TAIL_HOLD_FRAMES '%s'\n",
+                             value);
+                benchmark_cleanup(spec);
+                return;
+            }
+            tail_hold_frames = override_frames;
+            std::fprintf(stderr, "[benchmark] tail hold overridden to %llu frames\n",
+                         static_cast<unsigned long long>(tail_hold_frames));
+        }
+        if (tail_hold_frames) {
+            auto last_input = std::find_if(replay_body.rbegin(), replay_body.rend(),
+                [](const input_record_line &line) { return line.kind == IRLK_input; });
+            if (last_input == replay_body.rend()) {
+                std::fprintf(stderr, "[benchmark] cannot extend an input-empty recording\n");
+                benchmark_cleanup(spec);
+                return;
+            }
+            last_input->nframes += tail_hold_frames;
+            std::fprintf(stderr, "[benchmark] holding final input for %llu extra frames\n",
+                         static_cast<unsigned long long>(tail_hold_frames));
+        }
+        // Diagnostic replay cap: preserve the exact prefix of the recording while avoiding a
+        // multi-minute tail when localizing an early per-frame divergence.  This is deliberately
+        // an environment-only benchmark tool; production replay semantics and benchmark bundles
+        // remain unchanged when it is unset.
+        if (const char *value = test_env("PC_BENCH_MAX_FRAMES")) {
+            char *end = nullptr;
+            const u64 max_frames = strtoull(value, &end, 10);
+            if (!end || *end || !max_frames) {
+                std::fprintf(stderr, "[benchmark] invalid PC_BENCH_MAX_FRAMES '%s'\n", value);
+                benchmark_cleanup(spec);
+                return;
+            }
+            u64 remaining = max_frames;
+            size_t keep = 0;
+            for (; keep < replay_body.size(); keep++) {
+                auto &line = replay_body[keep];
+                if (line.kind != IRLK_input) continue;
+                if (line.nframes > remaining) {
+                    line.nframes = remaining;
+                    keep++;
+                    remaining = 0;
+                    break;
+                }
+                remaining -= line.nframes;
+                if (!remaining) { keep++; break; }
+            }
+            if (remaining) {
+                std::fprintf(stderr,
+                    "[benchmark] PC_BENCH_MAX_FRAMES=%llu exceeds replay length\n",
+                    static_cast<unsigned long long>(max_frames));
+                benchmark_cleanup(spec);
+                return;
+            }
+            replay_body.resize(keep);
+            std::fprintf(stderr, "[benchmark] replay capped at %llu frames\n",
+                         static_cast<unsigned long long>(max_frames));
+        }
+        // Diagnostic replay laboratory: pace the normal benchmark worker exactly as production
+        // live play would be paced, so asynchronous compilation receives a realistic amount of
+        // wall time per guest frame. This does not alter a bundle or ordinary benchmark run.
+        if (const char *value = test_env("PC_BENCH_FPS_CAP")) {
+            char *end = nullptr;
+            const long fps_cap = strtol(value, &end, 10);
+            if (!end || *end || fps_cap < 1 || fps_cap > 1000) {
+                std::fprintf(stderr, "[benchmark] invalid PC_BENCH_FPS_CAP '%s'\n", value);
+                benchmark_cleanup(spec);
+                return;
+            }
+            spec.fps_cap = static_cast<int>(fps_cap);
+            std::fprintf(stderr, "[benchmark] frame pacing overridden to %ld fps\n", fps_cap);
+        }
+        replaying = true;
+        replay_source_path = spec.einp_path;
+        if (hdr.rtc_epoch >= 0) fsys->pinned_rtc_epoch = hdr.rtc_epoch; // seed RTC before the reset (deterministic cold boot)
+    }
+    fsys->bench_isolate_saves = true; // removable stores bind to iso_saves and ignore the user's selected backing
+    const auto override_recorded_cpu = [&](input_record_header &topology) {
+        if (!pc_cpu_environment_override) return true;
+        size_t cpu_devices = 0;
+        for (auto &recorded : topology.devices) {
+            if (recorded.type_id.rfind("pc.cpu.", 0) != 0) continue;
+            recorded.type_id = pc_cpu_type_override;
+            cpu_devices++;
+        }
+        if (cpu_devices == 1) return true;
+        std::fprintf(stderr,
+            "[benchmark] CPU override expected one recorded CPU device, found %zu\n",
+            cpu_devices);
+        return false;
+    };
+    // Relocate recorded resources before either the machine-container or plain-media
+    // setup path consumes them. Keep the canonical recording and its identity intact.
+    for (const auto &[slot, path] : startup_resource_bindings) {
+        auto binding = std::find_if(hdr.resource_bindings.begin(), hdr.resource_bindings.end(),
+            [&](const auto &entry) { return entry.slot_id == slot; });
+        std::error_code error;
+        const auto absolute = std::filesystem::absolute(path, error);
+        if (binding == hdr.resource_bindings.end() || error || !std::filesystem::exists(absolute, error) || error) {
+            std::fprintf(stderr, "[benchmark] cannot relocate recorded resource '%s' to '%s'\n", slot.c_str(), path.c_str());
+            benchmark_cleanup(spec);
+            return;
+        }
+        binding->backing_path = absolute.lexically_normal().string();
+    }
+    // An Xbox recording names its disc where it was recorded. Where that is not, the disc is found by
+    // its name in the Xbox's ROM directory, as a game is (benchmark_find_game).
+    for (auto &binding : hdr.resource_bindings) {
+        std::error_code error;
+        const std::filesystem::path recorded(binding.backing_path);
+        if (spec.system != jsm::systems::XBOX || binding.slot_id != "disc" || !recorded.is_absolute() ||
+            std::filesystem::exists(recorded, error))
+            continue;
+        benchmark_spec named = spec;
+        named.rom_name = recorded.filename().string();
+        const std::string found = benchmark_find_game(named, settings);
+        if (found.empty()) {
+            std::fprintf(stderr, "[benchmark] the Xbox disc '%s' is not in the Xbox ROM directory\n",
+                         named.rom_name.c_str());
+            benchmark_cleanup(spec);
+            return;
+        }
+        binding.backing_path = found;
+    }
+    machine_bundle_manifest machine_manifest;
+    const std::filesystem::path machine_extension = std::filesystem::path(spec.game_path).extension();
+    const bool machine_container = jsm::pc_system(spec.system) && machine_extension == ".emachine";
+    if (machine_container) {
+        const bool valid_manifest = read_machine_bundle(spec.game_path.c_str(), machine_manifest) &&
+            machine_manifest.system == spec.system &&
+            machine_manifest.construction.hash == recorded_construction_hash;
+        if (!valid_manifest) {
+            std::fprintf(stderr,
+                "[benchmark] machine container does not match the recorded construction: %s\n",
+                spec.game_path.c_str());
+            benchmark_cleanup(spec);
+            return;
+        }
+        if (!override_recorded_cpu(machine_manifest.topology)) {
+            benchmark_cleanup(spec);
+            return;
+        }
+        machine_manifest.topology.resource_bindings =
+            resolve_recorded_resource_bindings(hdr, spec.game_path, spec.einp_path, true);
+        machine_manifest.construction = spec.construction_request;
+        fsys->worked = fsys->setup_system_from_machine_bundle(
+            spec.game_path.c_str(), machine_manifest, settings);
+    } else {
+        apply_recorded_resource_binding_overrides(fsys, hdr, spec.game_path, spec.einp_path);
+        fsys->setup_system_from_path(
+                spec.system, spec.game_path.c_str(), false, &settings,
+                &spec.construction_request);
+    }
+    while (fsys->is_loading()) fsys->tick_disc_load(UINT64_MAX);
+    if (ck) fsys->apply_core_options(settings, ck); // memcards/NVRAM bind here, from iso_saves
+    apply_pc_execution_overrides(true);
+#if EMUSYNE_HAS_CORE(xbox)
+    // A deterministic Xbox run compiles synchronously (--pc-execution jit-sync): every run runs the same
+    // code at every frame. A --pc-execution given chooses instead.
+    if (fsys->sys && spec.system == jsm::systems::XBOX && spec.deterministic && !pc_async_override) {
+        auto &cpu = static_cast<XBOX::core *>(fsys->sys)->cpu;
+        auto options = cpu.execution_configuration();
+        options.native = true;
+        options.asynchronous = false;
+        options.tiered_compilation = false; // tiers need the asynchronous pipeline
+        cpu.configure_execution(options);
+    }
+#endif
+    // NOTE: the pinned transients (frontend render options + gui_mt) must stay live for the whole run
+    // -- they're read from `settings` per-frame and just below. The user's settings are restored from
+    // bench_saved_settings in finalize_benchmark instead.
+    // The input stream has its own copy of the same constructed tree; replace exactly that CPU
+    // identity too, retaining every independent peripheral, relationship and input event.
+    if (!override_recorded_cpu(hdr)) {
+        benchmark_cleanup(spec);
+        return;
+    }
+    if (!apply_recorded_hardware_topology(fsys, hdr)) {
+        std::fprintf(stderr, "[benchmark] invalid peripheral tree\n");
+        benchmark_cleanup(spec);
+        return;
+    }
+    // DETERMINISM (match headless): force-stop async workers that reset() may have already spun up (the
+    // option flag only prevents new work, it doesn't join a running thread), and apply the recorded maple
+    // connected flags (no core option -> set directly on the bus, port is 1-based).
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (fsys->sys && spec.system == jsm::systems::DREAMCAST) {
+        DREAMCAST::core *dcc = static_cast<DREAMCAST::core *>(fsys->sys);
+        if (spec.deterministic) { dcc->cpu.stop_async_jit(); dcc->holly.set_ta_async(false); } // bit-exact: join the workers
+    }
+#endif
+    fsys->load_layout_settings(settings);
+    if (!fsys->worked) { printf("\n[benchmark] could not load game %s\n", spec.game_path.c_str()); benchmark_cleanup(spec); return; }
+    remember_media(spec.system, spec.game_path.c_str(), false);
+    bench_saved_debug_trace = dbg.do_debug;
+    bench_saved_debug_break = dbg.do_break;
+    if (dbg.do_debug) dbg_disable_trace();
+    dbg.do_break = false;
+    if (!benchmark_power_policy_begin(spec)) {
+        dbg.do_break = bench_saved_debug_break;
+        if (bench_saved_debug_trace && !dbg.do_debug) dbg_enable_trace();
+        benchmark_cleanup(spec);
+        return;
+    }
+    // The Xbox runs either way it can be measured: render off (the fixed clock's throughput, frames
+    // handed back as fast as they come: run_xbox_mt_benchmark_batch), or as it is played, its window
+    // showing what it draws (cadence).
+    if (spec.system == jsm::systems::XBOX) spec.present_skip = spec.render_off;
+    bench_spec = spec; benchmark_mode = true; bench_exit_on_end = exit_on_end;
+    fsys->enable_debugger = false;
+    bench_frame_ms.clear(); bench_decode_ms.clear(); bench_emu_ms.clear(); bench_render_ms.clear();
+    bench_gpu_ms.clear(); bench_submits.clear(); bench_mcyc.clear(); bench_board.clear();
+    bench_xbox_frames.clear(); bench_xbox_recorded = 0;
+    bench_glide_seq.clear(); bench_glide_triangles.clear();
+    bench_vga_hash.clear(); bench_glide_hash.clear(); bench_glide_hash_pixels.clear();
+    bench_vga_dhash.clear(); bench_glide_dhash.clear();
+    bench_glide_subhash.clear(); bench_glide_subhash_last = 0;
+    bench_glide_hash_sequence = UINT64_MAX; bench_glide_hash_last = 0;
+    bench_glide_dhash_last = 0;
+    const char *frame_hash = getenv("PC_BENCH_FRAME_HASH");
+    bench_frame_hash_enabled = frame_hash && strcmp(frame_hash, "0") != 0;
+    bench_frame_hash_start = benchmark_env_u64("PC_BENCH_FRAME_HASH_START", 0);
+    bench_frame_hash_end = benchmark_env_u64("PC_BENCH_FRAME_HASH_END", UINT64_MAX);
+    const char *capture_dir = getenv("PC_BENCH_FRAME_CAPTURE_DIR");
+    bench_frame_capture_dir = capture_dir ? capture_dir : "";
+    bench_frame_capture_start = benchmark_env_u64(
+        "PC_BENCH_FRAME_CAPTURE_START", UINT64_MAX);
+    bench_frame_capture_end = benchmark_env_u64("PC_BENCH_FRAME_CAPTURE_END", 0);
+    bench_frame_capture_every = std::max<u64>(
+        1, benchmark_env_u64("PC_BENCH_FRAME_CAPTURE_EVERY", 1));
+    if (!bench_frame_capture_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(bench_frame_capture_dir, ec);
+        if (ec) {
+            fprintf(stderr, "[benchmark] could not create frame capture directory %s: %s\n",
+                    bench_frame_capture_dir.c_str(), ec.message().c_str());
+            bench_frame_capture_dir.clear();
+        } else {
+            bench_frame_hash_enabled = true;
+        }
+    }
+    if (bench_frame_hash_enabled) {
+        bench_vga_hash.reserve(replay_body.size());
+        bench_glide_hash.reserve(replay_body.size());
+        bench_vga_dhash.reserve(replay_body.size());
+        bench_glide_dhash.reserve(replay_body.size());
+    }
+    bench_cpu_instructions.clear(); bench_cpu_blocks.clear(); bench_cpu_mode_flags.clear();
+    for (auto &mode : bench_cpu_mode_instructions) mode.clear();
+    bench_cpu_instruction0 = bench_cpu_block0 = 0;
+    for (u64 &mode : bench_cpu_mode0) mode = 0;
+    bench_cpu_profile_valid = false;
+    bench_gui_emuframe.clear(); bench_gui_prev_ns = 0;
+    bench_frame_wall_ns.clear();
+    const char *timeline_path = getenv("PC_BENCH_FRAME_TIMELINE");
+    bench_frame_timeline_path = timeline_path ? timeline_path : "";
+    bench_wall_run_start_ns = bench_frame_timeline_path.empty() ? 0 : unix_wall_time_ns();
+    if (!bench_frame_timeline_path.empty()) bench_frame_wall_ns.reserve(replay_body.size());
+    bench_t0_ns = 0; bench_prev_ns = 0; bench_mc0 = 0; bench_board0 = 0;
+    bench_total_frames = 0;
+    bench_glide_seq0 = bench_glide_triangles0 = 0;
+#if EMUSYNE_HAS_CORE(pc)
+    if (fsys && fsys->sys && jsm::pc_system(which)) {
+        const auto *pc = static_cast<const PC::core *>(fsys->sys);
+        bench_glide_seq0 = pc->glide.sequence;
+        bench_glide_triangles0 = pc->glide.published_triangles;
+        framevars fv{};
+        fsys->sys->get_framevars(fv);
+        bench_cpu_profile_valid = fv.cpu_profile_valid;
+        bench_cpu_instruction0 = fv.executed_instructions;
+        bench_cpu_block0 = fv.executed_blocks;
+        for (u32 mode = 0; mode < 4; mode++) bench_cpu_mode0[mode] = fv.cpu_mode_instructions[mode];
+    }
+#endif
+    bench_emu_sum_ms = 0.0; bench_render_sum_ms = 0.0;
+    benchmark_clock_begin(); // host CPU clock sampling (throttle detection)
+    // GUI/emulator threading keeps its existing frontend selection and benchmark overrides.
+    {
+        auto env3 = [](const char *name, bool fallback) { // tri-state env: unset -> setting, "0" -> off, else -> on
+            const char *v = test_env(name); return v ? (strcmp(v, "0") != 0) : fallback;
+        };
+        const bool mt_opt = settings.get_setting_bool("mt_ui_split", true);
+        // The Xbox runs on the emulation thread whatever the setting (its machine lives in the resident
+        // host's VM, which that thread owns).
+        gui_mt =
+            (spec.system == jsm::systems::DREAMCAST &&
+             !spec.render_off &&
+             (spec.present_skip || env3("DC_GUI_MT", mt_opt))) ||
+            (jsm::pc_system(spec.system) &&
+             !spec.render_off && env3("PC_GUI_MT", mt_opt)) ||
+            spec.system == jsm::systems::XBOX;
+    }
+    if (spec.switch_at && !gui_mt)
+        printf("\n[benchmark] switch_at needs the emulation thread, which this run does not use: "
+               "the options stay as they start\n");
+    if (fsys) fsys->audio.set_muted(true); // a benchmark runs silent (its sound still plays on, unheard)
+    do_play();
+    printf("\n[benchmark] '%s' started (game=%s, render=%s, %zu pinned options)\n",
+           spec.name.c_str(), spec.game_path.c_str(), spec.render_off ? "OFF" : "ON", spec.options.size());
+}
+
+// The x86 JIT's compile ledger into a benchmark's result (X86::core<V>::native_compile_counts, any V).
+template <typename counts>
+static void benchmark_fill_native_compile(benchmark_stats &bs, const counts &n)
+{
+    bs.native_compile_ms = static_cast<double>(n.compile_ns_total) / 1e6;
+    bs.gameplay_native_compile_ms = static_cast<double>(n.gameplay_compile_ns) / 1e6;
+    bs.native_compiles = n.compiles;
+    bs.gameplay_native_compiles = n.gameplay_compiles;
+    bs.native_compile_valid = n.gameplay_compile_valid;
+    bs.native_compile_async = n.async;
+    bs.quick_compiles = n.quick_compiles;
+    bs.quick_compile_ms = static_cast<double>(n.quick_compile_ns) / 1e6;
+    bs.upgrade_compiles = n.upgrade_compiles;
+    bs.upgrade_compile_ms = static_cast<double>(n.upgrade_compile_ns) / 1e6;
+    bs.upgrades_adopted = n.upgrades_adopted;
+    bs.upgrades_discarded = n.upgrades_discarded;
+    bs.baseline_attempts = n.baseline_attempts;
+    bs.baseline_attempt_ms = static_cast<double>(n.baseline_attempt_ns) / 1e6;
+    bs.baseline_compiles = n.baseline_compiles;
+    bs.baseline_rejects = n.baseline_rejects;
+    bs.baseline_publish_failures = n.baseline_publish_failures;
+    bs.gameplay_baseline_attempts = n.gameplay_baseline_attempts;
+    bs.gameplay_baseline_attempt_ms = static_cast<double>(n.gameplay_baseline_attempt_ns) / 1e6;
+    bs.gameplay_baseline_compiles = n.gameplay_baseline_compiles;
+    bs.gameplay_baseline_rejects = n.gameplay_baseline_rejects;
+    bs.gameplay_baseline_publish_failures = n.gameplay_baseline_publish_failures;
+}
+
+void imgui_emusyne_app::finalize_benchmark()
+{
+    // Emulation and every measured segment have stopped. Restore development/raw-speed power
+    // before result formatting, PNG readback, or a menu benchmark returns to interactive use.
+    benchmark_power_policy_restore();
+    benchmark_stats bs; bs.render_off = bench_spec.render_off; bs.present_skip = bench_spec.present_skip;
+    bs.gui_mt = gui_mt; // emu worker already joined (gui_mt_stop before finalize) -> its arrays are safe to read
+    benchmark_clock_finalize(bs); // fill cpu_mhz_* / throttled from the run's clock samples
+    if (gui_mt && !bench_emu_ms.empty()) { // worker-side advance_time mean (the emu half of the split)
+        double s = 0; for (double x : bench_emu_ms) s += x; bs.emu_ms_mean = s / bench_emu_ms.size();
+        if (bench_spec.present_skip && !bench_render_ms.empty()) {
+            double r = 0;
+            for (double x : bench_render_ms) r += x;
+            bs.render_ms_mean = r / bench_render_ms.size();
+        }
+    }
+    if (!gui_mt && bench_total_frames > 0) { // present-skip mode: mean CPU-emu / GPU-render split (0 in other modes)
+        bs.emu_ms_mean = bench_emu_sum_ms / static_cast<double>(bench_total_frames);
+        bs.render_ms_mean = bench_render_sum_ms / static_cast<double>(bench_total_frames);
+    }
+    if (!bench_gpu_ms.empty()) {
+        double gpu_sum = 0.0;
+        for (double value : bench_gpu_ms) gpu_sum += value;
+        bs.gpu_busy_ms_mean =
+            gpu_sum / static_cast<double>(bench_gpu_ms.size());
+    }
+    if (!bench_submits.empty()) {
+        double submit_sum = 0.0;
+        for (double value : bench_submits) submit_sum += value;
+        bs.submits_per_frame =
+            submit_sum / static_cast<double>(bench_submits.size());
+    }
+    if (!bench_decode_ms.empty()) { // texture decode+upload per frame (sync path)
+        std::vector<double> v = bench_decode_ms; std::sort(v.begin(), v.end());
+        double sum = 0; for (double x : v) sum += x; bs.decode_ms_mean = sum / v.size();
+        bs.decode_ms_worst = v.back();
+        bs.decode_ms_p99 = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.99))];
+    }
+    double wall_s = static_cast<double>(SDL_GetTicksNS() - bench_t0_ns) / 1e9;
+    bs.frames = bench_total_frames; bs.wall_s = wall_s;
+    bs.fps = wall_s > 0 ? bs.frames / wall_s : 0.0;
+    if (fsys && fsys->sys) {
+        framevars variables{};
+        fsys->sys->get_framevars(variables);
+#if EMUSYNE_HAS_CORE(xbox)
+        if (which == jsm::systems::XBOX) {
+            auto *xbox = static_cast<XBOX::core *>(fsys->sys);
+            u64 cycles = 0, board = 0;
+            benchmark_machine_cycles(fsys->sys, which, cycles, board);
+            bs.core_compiler = X86::core_build_compiler();
+            bs.core_build_configuration = X86::core_build_configuration();
+            bs.dynamic_guest_clock = xbox->dynamic.enabled;
+            bs.guest_cycles = cycles - bench_mc0;
+            bs.guest_seconds = static_cast<double>(board - bench_board0) / 1e9; // board time: nanoseconds
+            bs.guest_mhz_average = bs.guest_seconds > 0.0
+                ? static_cast<double>(bs.guest_cycles) / bs.guest_seconds / 1e6 : 0.0;
+            bs.guest_clock_policy = xbox->dynamic.enabled ? "dynamic (board time is real time; 733 MHz nominal)"
+                                                          : "fixed 733 MHz";
+            const auto policy = xbox->cpu.native_policy_debug();
+            bs.native_policy_schema = policy.schema;
+            bs.native_policy = policy.text;
+            benchmark_fill_native_compile(bs, xbox->cpu.native_compile_debug());
+        } else
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+        if (jsm::pc_system(which)) {
+            bs.core_compiler = X86::core_build_compiler();
+            bs.core_build_configuration = X86::core_build_configuration();
+            auto *pc = static_cast<PC::core *>(fsys->sys);
+            bs.dynamic_guest_clock = pc->clock.dynamic_cpu;
+            bs.guest_cycles = pc_benchmark_execution_cycles(pc) - bench_mc0;
+            const u64 board_cycles = pc->clock.master_cycles - bench_board0;
+            bs.guest_seconds = static_cast<double>(board_cycles) /
+                static_cast<double>(pc->clock.timing_hz());
+            bs.guest_mhz_average = bs.guest_seconds > 0.0
+                ? static_cast<double>(bs.guest_cycles) / bs.guest_seconds / 1e6 : 0.0;
+            if (pc->clock.dynamic_cpu)
+                bs.guest_clock_policy = "dynamic realtime " +
+                    std::to_string(pc->clock.dynamic_min_hz / 1'000'000) + ".." +
+                    std::to_string(pc->clock.dynamic_max_hz / 1'000'000) + " MHz";
+            else
+                bs.guest_clock_policy = "fixed " +
+                    std::to_string(pc->clock.cpu_hz / 1'000'000) + " MHz";
+            const auto policy = pc->cpu.visit([](auto &cpu) {
+                return cpu.native_policy_debug();
+            });
+            bs.native_policy_schema = policy.schema;
+            bs.native_policy = policy.text;
+            pc->cpu.visit([&](auto &cpu) { benchmark_fill_native_compile(bs, cpu.native_compile_debug()); });
+        } else
+#endif
+        {
+            bs.guest_cycles = variables.master_cycle - bench_mc0;
+            bs.guest_seconds = bs.frames > 0 ? bs.frames / 60.0 : 0.0;
+        }
+        bs.eq_mhz = wall_s > 0 ? static_cast<double>(bs.guest_cycles) / wall_s / 1e6 : 0.0;
+    }
+    benchmark_fill_guest_render(bs, 0, bench_glide_seq.size());
+    benchmark_fill_cpu_ledger(bs, 0, bench_cpu_instructions.size());
+    {
+        // The Xbox's headline follows the bundle's segments: the frames they cover (all, without any).
+        std::vector<std::pair<size_t, size_t>> measured;
+        const size_t n = bench_xbox_frames.size();
+        for (const auto &sg : bench_spec.segments)
+            measured.emplace_back(std::min(static_cast<size_t>(sg.start), n),
+                                  sg.end == 0 || sg.end > n ? n : static_cast<size_t>(sg.end));
+        bs.xbox_over_segments = !measured.empty();
+        if (measured.empty()) measured.emplace_back(0, n);
+        benchmark_fill_xbox(bs, std::move(measured));
+    }
+    if (!bench_frame_ms.empty()) {
+        std::vector<double> v = bench_frame_ms; std::sort(v.begin(), v.end());
+        bs.best_ms = v.front(); bs.worst_ms = v.back();
+        double sum = 0; for (double x : v) sum += x; bs.mean_ms = sum / v.size();
+        bs.p95_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.95))];
+        bs.p99_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.99))];
+        const double bud = benchmark_budget_ms(bs.is_cadence()); // cadence: +5% vsync-jitter tolerance
+        size_t le = 0; for (double x : v) if (x <= bud) le++; bs.pct_le_1667 = 100.0 * le / v.size();
+    }
+    bool render_sized = false;
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (dc_host && which == jsm::systems::DREAMCAST && !bench_spec.render_off) {
+        const auto rendered = dc_host->configured();
+        bs.render_w = int(rendered.width); bs.render_h = int(rendered.height);
+        render_sized = true;
+    }
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+    if (!render_sized && pc_renderer && !bench_spec.render_off) {
+        bs.render_w = static_cast<int>(pc_renderer->output_width());
+        bs.render_h = static_cast<int>(pc_renderer->output_height());
+    }
+#endif
+    (void)render_sized;
+    // Per-segment breakdown (BIOS / menu / gameplay ...): slice the per-frame arrays by each [start,end).
+    std::vector<benchmark_stats> segs;
+    for (const auto &sg : bench_spec.segments) {
+        // Segment windows are defined in emu-frame indices. In gui_mt the interval array is GUI-iteration
+        // domain, so clamp against the worker's per-emu-frame array instead.
+        size_t n = gui_mt ? bench_emu_ms.size() : bench_frame_ms.size();
+        size_t s = std::min(static_cast<size_t>(sg.start), n);
+        size_t e = (sg.end == 0 || sg.end > n) ? n : static_cast<size_t>(sg.end);
+        if (e > s) segs.push_back(bench_segment_stats(sg.name, s, e));
+    }
+    std::string gpu = device ? device->props.deviceName : "unknown GPU";
+    std::string result_path = benchmark_write_result(bench_spec, bs, benchmark_cpu_name(), gpu, segs);
+    // Profiler alignment: emit only after emulation has stopped, so formatting and file I/O cannot perturb
+    // the sampled workload. Rows are completion boundaries: frame_completed=7300 is the start boundary for
+    // segment [7300,10950), and frame_completed=10950 is its end boundary.
+    if (!bench_frame_timeline_path.empty() && !bench_frame_wall_ns.empty()) {
+        FILE *timeline = bench_frame_timeline_path == "-"
+            ? stdout : fopen(bench_frame_timeline_path.c_str(), "w");
+        if (timeline) {
+            fprintf(timeline, "frame_completed,wall_unix_ns,run_elapsed_ns\n");
+            for (size_t i = 0; i < bench_frame_wall_ns.size(); i++)
+                fprintf(timeline, "%zu,%llu,%llu\n", i + 1,
+                        static_cast<unsigned long long>(bench_frame_wall_ns[i]),
+                        static_cast<unsigned long long>(bench_frame_wall_ns[i] - bench_wall_run_start_ns));
+            if (timeline != stdout) fclose(timeline);
+            printf("[benchmark] frame timeline: %s (%zu emulated frames)\n",
+                   bench_frame_timeline_path.c_str(), bench_frame_wall_ns.size());
+        } else {
+            fprintf(stderr, "[benchmark] could not write frame timeline: %s\n",
+                    bench_frame_timeline_path.c_str());
+        }
+    }
+    // PC_BENCH_FRAME_CSV=<path>: per-emu-frame render-submit counts and cumulative guest cycles,
+    // for locating the exact frame where two otherwise-identical replays' guest paths split.
+    if (const char *frame_csv = getenv("PC_BENCH_FRAME_CSV"); frame_csv && *frame_csv) {
+        if (FILE *csv_file = fopen(frame_csv, "w")) {
+            const size_t rows = std::max({bench_submits.size(), bench_mcyc.size(),
+                                          bench_glide_seq.size(), bench_glide_triangles.size(),
+                                          bench_cpu_instructions.size(), bench_vga_hash.size(),
+                                          bench_glide_hash.size(), bench_vga_dhash.size(),
+                                          bench_glide_dhash.size()});
+            fprintf(csv_file,
+                    "frame,submits,master_cycles,glide_swaps,glide_triangles,retired,blocks,"
+                    "real,protected_unpaged,protected_paged,vm86,mode_flags,emu_ms,"
+                    "instructions_this_frame,blocks_this_frame,instructions_per_block,"
+                    "vga_hash,glide_hash,vga_dhash,glide_dhash,glide_sub_hash\n");
+            for (size_t i = 0; i < rows; i++) {
+                const u64 instructions_now = i < bench_cpu_instructions.size()
+                    ? bench_cpu_instructions[i] : 0;
+                const u64 instructions_before = i && i - 1 < bench_cpu_instructions.size()
+                    ? bench_cpu_instructions[i - 1] : 0;
+                const u64 blocks_now = i < bench_cpu_blocks.size() ? bench_cpu_blocks[i] : 0;
+                const u64 blocks_before = i && i - 1 < bench_cpu_blocks.size()
+                    ? bench_cpu_blocks[i - 1] : 0;
+                const u64 frame_instructions = instructions_now - instructions_before;
+                const u64 frame_blocks = blocks_now - blocks_before;
+                const double frame_block_size = frame_blocks
+                    ? static_cast<double>(frame_instructions) / frame_blocks : 0.0;
+                fprintf(csv_file, "%zu,%.0f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%.6f,%llu,%llu,%.6f,%016llx,%016llx,%016llx,%016llx,%016llx\n", i,
+                        i < bench_submits.size() ? bench_submits[i] : 0.0,
+                        static_cast<unsigned long long>(i < bench_mcyc.size() ? bench_mcyc[i] : 0),
+                        static_cast<unsigned long long>(i < bench_glide_seq.size() ? bench_glide_seq[i] : 0),
+                        static_cast<unsigned long long>(i < bench_glide_triangles.size()
+                            ? bench_glide_triangles[i] : 0),
+                        static_cast<unsigned long long>(i < bench_cpu_instructions.size()
+                            ? bench_cpu_instructions[i] : 0),
+                        static_cast<unsigned long long>(i < bench_cpu_blocks.size()
+                            ? bench_cpu_blocks[i] : 0),
+                        static_cast<unsigned long long>(i < bench_cpu_mode_instructions[0].size()
+                            ? bench_cpu_mode_instructions[0][i] : 0),
+                        static_cast<unsigned long long>(i < bench_cpu_mode_instructions[1].size()
+                            ? bench_cpu_mode_instructions[1][i] : 0),
+                        static_cast<unsigned long long>(i < bench_cpu_mode_instructions[2].size()
+                            ? bench_cpu_mode_instructions[2][i] : 0),
+                        static_cast<unsigned long long>(i < bench_cpu_mode_instructions[3].size()
+                            ? bench_cpu_mode_instructions[3][i] : 0),
+                        i < bench_cpu_mode_flags.size() ? bench_cpu_mode_flags[i] : 0,
+                        i < bench_emu_ms.size() ? bench_emu_ms[i] : 0.0,
+                        static_cast<unsigned long long>(frame_instructions),
+                        static_cast<unsigned long long>(frame_blocks), frame_block_size,
+                        static_cast<unsigned long long>(
+                            i < bench_vga_hash.size() ? bench_vga_hash[i] : 0),
+                        static_cast<unsigned long long>(
+                            i < bench_glide_hash.size() ? bench_glide_hash[i] : 0),
+                        static_cast<unsigned long long>(
+                            i < bench_vga_dhash.size() ? bench_vga_dhash[i] : 0),
+                        static_cast<unsigned long long>(
+                            i < bench_glide_dhash.size() ? bench_glide_dhash[i] : 0),
+                        static_cast<unsigned long long>(
+                            i < bench_glide_subhash.size() ? bench_glide_subhash[i] : 0));
+            }
+            fclose(csv_file);
+        }
+    }
+    // verify-shot: dump the final rendered frame next to the result, so every benchmark proves it
+    // actually rendered the game (not a black / menu / loading screen) -- the GUI equivalent of the
+    // headless --verify-shot. Skipped only for render-off (there's nothing to capture).
+    if (fsys && !bench_spec.render_off) {
+#if EMUSYNE_HAS_CORE(dreamcast)
+        // The Dreamcast's display buffer takes VRAM's scanout at its vblanks only on the frames that show
+        // VRAM under its host renderer: the shot reads the scanout as the machine stopped.
+        if (which == jsm::systems::DREAMCAST && fsys->sys && dc_host) {
+            dc_host->settle();
+            static_cast<DREAMCAST::core *>(fsys->sys)->holly.copy_fb();
+        }
+#endif
+        std::vector<u8> shot_png;
+        fsys->capture_screenshot_png(shot_png);
+        if (!shot_png.empty()) {
+            std::string shot_path = result_path;
+            size_t ext = shot_path.rfind(".txt");
+            if (ext != std::string::npos) shot_path.replace(ext, 4, ".png"); else shot_path += ".png";
+            if (FILE *sf = fopen(shot_path.c_str(), "wb")) {
+                fwrite(shot_png.data(), 1, shot_png.size(), sf); fclose(sf);
+                printf("[benchmark] verify-shot: %s\n", shot_path.c_str());
+            } else printf("[benchmark] verify-shot: could not write %s\n", shot_path.c_str());
+        } else printf("[benchmark] verify-shot: capture returned empty (no rendered frame?)\n");
+
+        // With software raster disabled, the DC framebuffer alone does not verify the Vulkan frontend:
+        // the shot is the newest frame its host renderer showed (640x480).
+#if EMUSYNE_HAS_CORE(dreamcast)
+        if (which == jsm::systems::DREAMCAST && dc_host) {
+            const u32 width = 640, height = 480;
+            std::vector<u32> pixels(static_cast<size_t>(width) * height);
+            std::string path = result_path;
+            const size_t ext = path.rfind(".txt");
+            if (ext != std::string::npos) path.replace(ext, 4, "-dc-hw.png");
+            else path += "-dc-hw.png";
+            if (dc_host->take_display(pixels.data()) &&
+                stbi_write_png(path.c_str(), width, height, 4, pixels.data(), width * 4))
+                printf("[benchmark] DC Vulkan verify-shot: %s\n", path.c_str());
+            else printf("[benchmark] DC Vulkan verify-shot failed\n");
+        }
+#endif
+        // The Xbox's display is its host renderer's: the shot is the newest frame it composed.
+#if EMUSYNE_HAS_CORE(xbox)
+        if (which == jsm::systems::XBOX && xbox_host_renderer && fsys->sys) {
+            const auto &display = static_cast<XBOX::core *>(fsys->sys)->pios.display.display;
+            const u32 width = display.cur_output_width, height = display.cur_output_height;
+            std::vector<u32> pixels(static_cast<size_t>(width) * height);
+            std::string path = result_path;
+            const size_t ext = path.rfind(".txt");
+            if (ext != std::string::npos) path.replace(ext, 4, "-xbox.png");
+            else path += "-xbox.png";
+            bool written = false;
+            if (width && height && xbox_host_renderer->take_display(pixels.data(), width, width, height)) {
+                for (u32 &pixel : pixels) pixel = NVxx::scanout_rgba(pixel);
+                written = stbi_write_png(path.c_str(), static_cast<int>(width), static_cast<int>(height), 4,
+                                         pixels.data(), static_cast<int>(width * sizeof(u32)));
+            }
+            if (written) printf("[benchmark] Xbox verify-shot: %s\n", path.c_str());
+            else printf("[benchmark] Xbox verify-shot failed\n");
+        }
+#endif
+
+        // PC Glide renders into its own Vulkan target while the ordinary system screenshot remains
+        // the Win98 VGA surface. Preserve both: the VGA endpoint is useful for guest state, but it
+        // cannot prove what the hardware-rendered game displayed.
+#if EMUSYNE_HAS_CORE(pc)
+        if (pc_renderer && pc_renderer->ready() && pc_glide_presenting &&
+            jsm::pc_system(which) && pc_glide_core == fsys->sys) {
+            const u32 width = pc_renderer->output_width();
+            const u32 height = pc_renderer->output_height();
+            std::vector<u32> pixels(static_cast<size_t>(width) * height);
+            if (pc_renderer->read_rgba(pixels.data())) {
+                for (u32 &pixel : pixels) pixel |= 0xFF000000;
+                std::string glide_path = result_path;
+                const size_t ext = glide_path.rfind(".txt");
+                if (ext != std::string::npos)
+                    glide_path.replace(ext, 4, "-glide.png");
+                else
+                    glide_path += "-glide.png";
+                if (stbi_write_png(glide_path.c_str(), static_cast<int>(width),
+                                   static_cast<int>(height), 4, pixels.data(),
+                                   static_cast<int>(width * sizeof(u32))))
+                    printf("[benchmark] Glide verify-shot: %s\n", glide_path.c_str());
+                else
+                    printf("[benchmark] Glide verify-shot: could not write %s\n",
+                           glide_path.c_str());
+            } else {
+                printf("[benchmark] Glide verify-shot: Vulkan readback failed\n");
+            }
+        }
+#endif
+    }
+    benchmark_cleanup(bench_spec);
+    benchmark_mode = false; replaying = false;
+    if (fsys) fsys->audio.set_muted(false);
+    dbg.do_break = bench_saved_debug_break;
+    if (bench_saved_debug_trace && !dbg.do_debug)
+        dbg_enable_trace();
+    settings = std::move(bench_saved_settings); // undo the run's transient option overrides (see start_benchmark)
+}
+
+// Stats over the recorded frames [s, e) -- one segment's block. eq-MHz uses actual guest CPU cycles
+// across the window (mcyc delta), fps/means the wall times, so a segment is directly
+// comparable to a whole run. emu/render means come from the present-skip decomposition (0 in other modes).
+benchmark_stats imgui_emusyne_app::bench_segment_stats(const std::string &name, size_t s, size_t e) const
+{
+    benchmark_stats bs; bs.label = name; bs.f_start = s; bs.f_end = e;
+    bs.render_off = bench_spec.render_off; bs.present_skip = bench_spec.present_skip;
+    if (!bench_gui_emuframe.empty()) { // gui_mt: intervals are in GUI-iteration domain -- select by emu-frame tag
+        bs.gui_mt = true;
+        if (e <= s) return bs;
+        std::vector<double> v;
+        for (size_t j = 0; j < bench_frame_ms.size() && j < bench_gui_emuframe.size(); j++)
+            if (bench_gui_emuframe[j] >= s && bench_gui_emuframe[j] < e) v.push_back(bench_frame_ms[j]);
+        if (v.empty()) return bs;
+        bs.frames = e - s; // emu frames in the window (matches the segment definition; interval count may differ)
+        std::sort(v.begin(), v.end());
+        double sum = 0; for (double x : v) sum += x;
+        bs.best_ms = v.front(); bs.worst_ms = v.back(); bs.mean_ms = sum / v.size();
+        bs.p95_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.95))];
+        bs.p99_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.99))];
+        const double bud = benchmark_budget_ms(true); // gui_mt intervals are cadence by definition
+        size_t le = 0; for (double x : v) if (x <= bud) le++; bs.pct_le_1667 = 100.0 * le / v.size();
+        bs.wall_s = sum / 1000.0;
+        bs.fps = bs.wall_s > 0 ? static_cast<double>(v.size()) / bs.wall_s : 0.0; // presents/s over the window
+        if (s < bench_mcyc.size() && e - 1 < bench_mcyc.size()) { // worker arrays ARE emu-frame-indexed
+            unsigned long long c0 = s > 0 ? bench_mcyc[s - 1] : 0;
+            bs.guest_cycles = bench_mcyc[e - 1] - c0;
+            bs.eq_mhz = bs.wall_s > 0 ? static_cast<double>(bs.guest_cycles) / bs.wall_s / 1e6 : 0.0;
+        }
+#if EMUSYNE_HAS_CORE(pc)
+        bs.dynamic_guest_clock = fsys && fsys->sys && jsm::pc_system(which) &&
+            static_cast<const PC::core *>(fsys->sys)->clock.dynamic_cpu;
+        if (bs.dynamic_guest_clock && s < bench_board.size() && e - 1 < bench_board.size()) {
+            const unsigned long long b0 = s > 0 ? bench_board[s - 1] : 0;
+            const unsigned long long board_cycles = bench_board[e - 1] - b0;
+            bs.guest_seconds = static_cast<double>(board_cycles) / PC::CLOCK::BOARD_HZ;
+            bs.guest_mhz_average = bs.guest_seconds > 0.0
+                ? static_cast<double>(bs.guest_cycles) / bs.guest_seconds / 1e6 : 0.0;
+        }
+#endif
+        if (s < bench_emu_ms.size() && e <= bench_emu_ms.size()) {
+            double es = 0; for (size_t i = s; i < e; i++) es += bench_emu_ms[i];
+            bs.emu_ms_mean = es / static_cast<double>(e - s);
+        }
+        benchmark_fill_guest_render(bs, s, e);
+        benchmark_fill_cpu_ledger(bs, s, e);
+        benchmark_fill_xbox(bs, {{s, e}});
+        return bs;
+    }
+    if (e <= s || e > bench_frame_ms.size()) return bs;
+    bs.frames = e - s;
+    std::vector<double> v(bench_frame_ms.begin() + s, bench_frame_ms.begin() + e);
+    std::sort(v.begin(), v.end());
+    double sum = 0; for (double x : v) sum += x; // sum of wall times over the window
+    bs.best_ms = v.front(); bs.worst_ms = v.back(); bs.mean_ms = sum / v.size();
+    bs.p95_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.95))];
+    bs.p99_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.99))];
+    const double bud = benchmark_budget_ms(bs.is_cadence());
+    size_t le = 0; for (double x : v) if (x <= bud) le++; bs.pct_le_1667 = 100.0 * le / v.size();
+    bs.wall_s = sum / 1000.0;
+    bs.fps = bs.wall_s > 0 ? bs.frames / bs.wall_s : 0.0;
+    if (s < bench_mcyc.size() && e - 1 < bench_mcyc.size()) { // guest cycles across the window (mcyc is cumulative)
+        unsigned long long c0 = s > 0 ? bench_mcyc[s - 1] : 0;
+        bs.guest_cycles = bench_mcyc[e - 1] - c0;
+        bs.eq_mhz = bs.wall_s > 0 ? static_cast<double>(bs.guest_cycles) / bs.wall_s / 1e6 : 0.0;
+    }
+#if EMUSYNE_HAS_CORE(pc)
+    bs.dynamic_guest_clock = fsys && fsys->sys && jsm::pc_system(which) &&
+        static_cast<const PC::core *>(fsys->sys)->clock.dynamic_cpu;
+    if (bs.dynamic_guest_clock && s < bench_board.size() && e - 1 < bench_board.size()) {
+        const unsigned long long b0 = s > 0 ? bench_board[s - 1] : 0;
+        const unsigned long long board_cycles = bench_board[e - 1] - b0;
+        bs.guest_seconds = static_cast<double>(board_cycles) / PC::CLOCK::BOARD_HZ;
+        bs.guest_mhz_average = bs.guest_seconds > 0.0
+            ? static_cast<double>(bs.guest_cycles) / bs.guest_seconds / 1e6 : 0.0;
+    }
+#endif
+    if (s < bench_emu_ms.size() && e <= bench_emu_ms.size()) { // present-skip decomposition means
+        double es = 0, rs = 0;
+        for (size_t i = s; i < e; i++) { // a worker run without rendering times no render
+            es += bench_emu_ms[i];
+            if (i < bench_render_ms.size()) rs += bench_render_ms[i];
+        }
+        bs.emu_ms_mean = es / bs.frames; bs.render_ms_mean = rs / bs.frames;
+    }
+    if (s < bench_gpu_ms.size() && e <= bench_gpu_ms.size()) {
+        double gpu = 0.0;
+        for (size_t i = s; i < e; i++) gpu += bench_gpu_ms[i];
+        bs.gpu_busy_ms_mean = gpu / bs.frames;
+    }
+    if (s < bench_submits.size() && e <= bench_submits.size()) {
+        double submits = 0.0;
+        for (size_t i = s; i < e; i++) submits += bench_submits[i];
+        bs.submits_per_frame = submits / bs.frames;
+    }
+    benchmark_fill_guest_render(bs, s, e);
+    benchmark_fill_cpu_ledger(bs, s, e);
+    benchmark_fill_xbox(bs, {{s, e}});
+    return bs;
+}
+
+// Independent session benchmark toggle. First call arms live per-frame collection; second call stops it
+// and writes a benchmark-result-*.txt for whatever the user was actually playing (render always on; no zip).
+void imgui_emusyne_app::toggle_session_benchmark()
+{
+    if (!bench_session_active) {
+        bench_session_ms.clear(); bench_session_frames = 0;
+        bench_session_t0_ns = SDL_GetTicksNS();
+        bench_session_mc0 = 0;
+#if EMUSYNE_HAS_CORE(dreamcast)
+        if (DREAMCAST::core *dc = (fsys && fsys->sys && which == jsm::systems::DREAMCAST) ? static_cast<DREAMCAST::core *>(fsys->sys) : nullptr)
+            bench_session_mc0 = dc->master_cycles;
+#endif
+        bench_session_active = true;
+        printf("\n[benchmark] session logging started\n");
+        return;
+    }
+    bench_session_active = false;
+    benchmark_spec spec; // synthesize a minimal spec for the writer
+    spec.name = "session";
+    if (fsys && !fsys->media_paths.empty()) {
+        const std::string &mp = fsys->media_paths.begin()->second;
+        spec.game_path = mp; spec.name = "session-" + std::filesystem::path(mp).stem().string();
+    }
+    if (const char *ck = AppSettings::sys_to_core_key(which)) spec.core_key = ck;
+    spec.notes = "live session (user-driven, realtime-paced)";
+    benchmark_stats bs; bs.render_off = false;
+    double wall_s = static_cast<double>(SDL_GetTicksNS() - bench_session_t0_ns) / 1e9;
+    bs.frames = bench_session_frames; bs.wall_s = wall_s;
+    bs.fps = wall_s > 0 ? bs.frames / wall_s : 0.0;
+#if EMUSYNE_HAS_CORE(dreamcast)
+    if (DREAMCAST::core *dc = (fsys && fsys->sys && which == jsm::systems::DREAMCAST) ? static_cast<DREAMCAST::core *>(fsys->sys) : nullptr)
+        bs.eq_mhz = wall_s > 0 ? static_cast<double>(dc->master_cycles - bench_session_mc0) / wall_s / 1e6 : 0.0;
+#endif
+    if (!bench_session_ms.empty()) {
+        std::vector<double> v = bench_session_ms; std::sort(v.begin(), v.end());
+        bs.best_ms = v.front(); bs.worst_ms = v.back();
+        double sum = 0; for (double x : v) sum += x; bs.mean_ms = sum / v.size();
+        bs.p95_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.95))];
+        bs.p99_ms = v[std::min(v.size() - 1, static_cast<size_t>(v.size() * 0.99))];
+        const double bud = benchmark_budget_ms(true); // live session = vsync-paced present intervals
+        size_t le = 0; for (double x : v) if (x <= bud) le++; bs.pct_le_1667 = 100.0 * le / v.size();
+    }
+    std::string gpu = device ? device->props.deviceName : "unknown GPU";
+    benchmark_write_result(spec, bs, benchmark_cpu_name(), gpu);
+    printf("\n[benchmark] session logging stopped (%llu frames)\n", bench_session_frames);
+}
+
+// Live-swap a medium into one IO slot of the RUNNING system, no core reset. insert_media runs the
+// tray cycle (which the GD-ROM drive-state signals the BIOS to re-detect). A global card stays
+// mounted across the swap (untouched); a per-game card was torn down, so re-open it via
+// apply_core_options against the new medium.
+// A machine's anchor: the power-on, writable, mapped block storage it is made of (an Xbox's or a
+// PC's hard disk), which a saved machine owns.
+static bool machine_anchor_resource(const resource_description *resource)
+{
+    return resource && resource->kind == RK_block_storage && resource->bind_phase == CAP_power_on &&
+           resource->writable && resource->map_host_file;
+}
+
+std::string imgui_emusyne_app::recent_machine_for(jsm::systems system)
+{
+    for (const auto &entry : settings.get_recent_machines()) {
+        machine_bundle_manifest manifest;
+        if (read_machine_bundle(entry.path.c_str(), manifest) && manifest.system == system) return entry.path;
+    }
+    return {};
+}
+
+AppSettings::OnBootAction imgui_emusyne_app::on_boot_action() const
+{
+    const AppSettings::OnBootAction action = settings.get_on_boot_action();
+    return console.active && action == AppSettings::OnBoot_Pause ? AppSettings::OnBoot_Play : action;
+}
+
+bool imgui_emusyne_app::xbox_game_media(const char *path) const
+{
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = catalog.find_core_mode(jsm::systems::XBOX);
+    if (!mode || !path || !path[0]) return false;
+    const resource_reference_description *slot = catalog.find_launch_resource_for_file_extension(
+        *mode, std::filesystem::path(path).extension().string());
+    return slot && !machine_anchor_resource(catalog.find_resource(slot->device_type_id, slot->resource_id));
+}
+
+void imgui_emusyne_app::load_media_into_slot(physical_io_device &pio, const char *path)
+{
+    if (!fsys || !fsys->sys || !path || !path[0]) return;
+    std::string bundle_path;
+    const resource_reference_description *slot = fsys->launch_resource_for_media(pio);
+    const resource_description *anchor_resource = slot ? get_hardware_catalog().find_resource(slot->device_type_id,
+        slot->resource_id) : nullptr;
+    const bool block_storage = anchor_resource && anchor_resource->kind == RK_block_storage &&
+        anchor_resource->bind_phase == CAP_power_on && anchor_resource->writable && anchor_resource->map_host_file;
+    const bool machine_anchor = block_storage && (fsys->machine_bundle_id.empty() ||
+        (slot && slot->id.value == fsys->machine_anchor_slot_id));
+    if (machine_anchor && find_machine_bundle_for_anchor(fsys->sys->kind, path, bundle_path)) {
+        settings.push_recent_machine(bundle_path.c_str());
+        // A machine started from its media alone (an Xbox game disc with no machine yet): the saved
+        // machine opens with that media, at the next frame (a window is drawing this one).
+        if (fsys->machine_bundle_id.empty() && !fsys->launch_path.empty() && fsys->launch_path != path) {
+            pending_machine_open = {bundle_path, fsys->launch_path};
+            return;
+        }
+        tinyfd_notifyPopup("Existing machine", "This hard disk already belongs to a saved machine. Open it from Recent.",
+            "info");
+        return;
+    }
+    const std::string owned(path); // remember_media() mutates the recent list; don't alias it
+    path = owned.c_str();
+    jsm::systems system = fsys->sys->kind;
+    EmuThread::Guard mtg(emu_thread); // MT: tray cycle + store rebind must not race the emu worker
+    if (!insert_media_with_recording(pio, path, false)) {
+        tinyfd_messageBox("Could not attach media", "The selected file could not be attached to this device.",
+            "ok", "error", 0);
+        return;
+    }
+    const resource_description *resource = fsys->machine && fsys->machine->devices
+        ? fsys->machine->devices->find_interface_resource(pio.kind, &pio)
+        : nullptr;
+    if (!resource || resource->kind == RK_media) {
+        fsys->on_media_inserted(pio, path, false);
+        if (!fsys->universal_memcard) // global card kept mounted -> nothing to re-open
+            if (const char *ck = AppSettings::sys_to_core_key(system))
+                fsys->apply_core_options(settings, ck);
+    }
+    remember_media(system, path, false);
+    invalidate_save_manager_cache();
+}
+
+bool imgui_emusyne_app::refuse_off_on_host(jsm::systems system)
+{
+    const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
+    if (!mode || !core_mode_off_here(*mode)) return false;
+    const char *label = AppSettings::sys_to_label(system);
+    std::fprintf(stderr, "%s is off on this device; turn it on in Settings > Experimental Cores\n", label);
+    load_error_title = "Off on this device.";
+    load_error_message = std::string(label) +
+        " is off by default on this device. Turn it on here or in Settings > Experimental Cores.";
+    load_error_enable_mode = std::string(mode->id.value);
+    show_load_error = true;
+    return true;
+}
+
+static bool gui_core_mode_enabled(
+        jsm::systems system, const AppSettings &settings)
+{
+    const core_mode_description *mode =
+            get_hardware_catalog().find_core_mode(system);
+    if (!mode) return false;
+    const std::string mode_id(mode->id.value);
+    return gui_mode_offered(*mode, settings.get_development_mode_enabled(mode_id.c_str()));
+}
+
+void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *path, bool is_folder)
+{
+    // Own the path immediately. The caller may pass entry.path.c_str() from
+    // settings.recent_entries (Recent menu). push_recent() erases and reinserts
+    // that entry, destroying its std::string and leaving the raw pointer dangling.
+    const std::string path_owned(path);
+    path = path_owned.c_str();
+
+    if (rec_file) record_finish();
+
+    if (!gui_core_mode_enabled(system, settings)) {
+        std::fprintf(stderr,
+                     "Core mode is disabled; enable it in Settings > Experimental Cores\n");
+        show_settings_window = true;
+        settings_nav = 6;
+        return;
+    }
+    if (!check_required_bios_or_warn(system)) {
+        bios_resume = {bios_resume_kind::load_path, system, path_owned, is_folder};
+        return;
+    }
+    std::string bundle_path;
+    if (!is_folder && find_machine_bundle_for_anchor(system, path, bundle_path)) {
+        load_machine_bundle(bundle_path.c_str());
+        return;
+    }
+    // An Xbox game runs on a console, whose hard disk is the machine: a disc on its own opens in the
+    // most recently used Xbox machine (every timing, LLE or HLE, is that one machine). With none
+    // yet, Play asks which disk (do_play).
+    if (system == jsm::systems::XBOX && !is_folder && xbox_game_media(path) && xbox_disk_override.empty()) {
+        const std::string machine = recent_machine_for(system);
+        if (!machine.empty()) {
+            load_machine_bundle(machine.c_str(), path);
+            return;
+        }
+    }
+
+    // ── Same-system fast path: swap media without tearing down the core ──────
+    // If the exact same system is already running we just insert the new medium
+    // and reset, which is much faster and preserves any unsaved SRAM state.
+    //
+    // Disc-based systems (PS1, Neo Geo CD, …) are excluded from this path:
+    // reset() alone cannot cleanly unwind mid-execution CDROM, SPU, and IRQ
+    // state left over from the running game.  Cart/cassette systems are safe
+    // because their reset is CPU+RAM complete and SRAM is preserved.
+    if (fsys && fsys->sys && fsys->sys->kind == system) {
+        const std::vector<physical_io_device *> live_pios = fsys->live_pios();
+
+        bool has_disc_drive = false;
+        for (physical_io_device *pio : live_pios) {
+            if (pio->kind == HID_DISC_DRIVE) {
+                has_disc_drive = true;
+                break;
+            }
+        }
+
+        // Disc systems skip the fast path entirely — fall through to full teardown.
+        if (!has_disc_drive) {
+            const resource_reference_description *reference = fsys->launch_resource_for_path(path);
+            resource_binding_target target;
+            session_error error;
+            if (reference && fsys->machine && fsys->machine->devices &&
+                fsys->machine->devices->resolve_launch_resource(*fsys->construction_request.mode, reference->id,
+                    CAP_runtime, target, error)) {
+                auto *pio = static_cast<physical_io_device *>(target.interface->resolved_object());
+                if (pio && std::find(live_pios.begin(), live_pios.end(), pio) != live_pios.end()) {
+                    if (insert_media_with_recording(*pio, path, is_folder)) {
+                        // Update ROMs/save paths and prime pending SRAM before
+                        // reset + apply_core_options.
+                        fsys->on_media_inserted(*pio, path, is_folder);
+
+                        // Silence stale audio immediately; the new game will prime
+                        // after its first frame like any fresh play.
+                        fsys->audio.lock_all();
+                        audio_needs_prime = (fsys->run_state == FSS_play);
+
+                        if (fsys->machine->devices->power_state() == SPS_on) fsys->sys->reset();
+                        fsys->blank_output_until_next_frame();
+                        fsys->reset_fps_meter();
+
+                        // Re-apply options so the new cart's SRAM is opened from disk,
+                        // controller state is correct, and directory prefs are current.
+                        if (const char* ck = AppSettings::sys_to_core_key(system))
+                            fsys->apply_core_options(settings, ck);
+
+                        // Housekeeping (same as the full-teardown path below)
+                        remember_media(system, path, is_folder);
+                        invalidate_save_manager_cache();
+                    }
+                    return;
+                }
+            }
+        }
+        // No media found, or disc system: fall through to full teardown
+    }
+
+    // ── Full teardown + new system ────────────────────────────────────────────
+    if (fsys) {
+        gui_mt_stop(); gui_mt = false; // MT: join the emu worker before the core it references is torn down
+        fsys->run_state = FSS_pause;
+        fsys_to_delete.push_back(fsys); // deferred: its textures may be in this frame's submitted draw data (reap_fsys)
+        fsys = nullptr;
+    }
+    if (wait_for_teardown([this, system, path_owned, is_folder] {
+            load_path_for_system(system, path_owned.c_str(), is_folder);
+        }))
+        return;
+    windows.num = 0;
+    which = system;
+    fsys = create_fsys();
+
+    // Pass the configured BIOS locations to full_system (the folder falls back to the computed default)
+    fsys->bios_source = bios_get_sources(system, settings);
+    if (startup_record_path[0])
+        fsys->pinned_rtc_epoch = startup_rtc_epoch;
+
+    fsys->setup_system_from_path(system, path, is_folder, &settings);
+
+    // A CHD disc decodes incrementally so mainloop() can show a progress bar. While it's loading, defer
+    // the post-load steps; mainloop() calls finish_load_post_steps() once the decode completes. Instant
+    // (non-CHD) loads are already finalized, so run the post-load steps inline now.
+    if (fsys->is_loading()) {
+        pending_post_load = { system, std::string(path), is_folder, true };
+        return;
+    }
+    finish_load_post_steps(system, path, is_folder);
+}
+
+bool imgui_emusyne_app::draw_load_progress_bar(float frac, const char *label, const char *verb)
+{
+    bool cancel = false;
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.95f);
+    if (ImGui::Begin("##discload", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+        ImGui::Text("%s %s", verb, (label && label[0]) ? label : "disc");
+        char pct[16];
+        snprintf(pct, sizeof(pct), "%.0f%%", frac * 100.0f);
+        ImGui::ProgressBar(frac, ImVec2(360.0f, 0.0f), pct);
+        // Cancel: abort the decode and drop back to the previous state. Also honour Esc.
+        ImGui::Spacing();
+        float bw = 90.0f;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (360.0f - bw) * 0.5f);
+        if (ImGui::Button("Cancel", ImVec2(bw, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            cancel = true;
+    }
+    ImGui::End();
+    return cancel;
+}
+
+bool imgui_emusyne_app::preparing_xbox_shaders()
+{
+#if EMUSYNE_HAS_CORE(xbox)
+    // Once per driver and shader version (the pipeline cache keeps them): about ten seconds on a
+    // cold cache, milliseconds after. gui_mt_start left the machine's thread for when they are all
+    // built (emu_start_pending), so no draw waits.
+    if (!emu_start_pending || !xbox_host_renderer) return false;
+    u32 total = 0;
+    const u32 built = xbox_host_renderer->pipeline_progress(total);
+    if (built >= total) {
+        emu_start_pending = false;
+        start_emu_thread();
+        return false;
+    }
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.95f);
+    if (ImGui::Begin("##shaderprep", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+        ImGui::TextUnformatted("Preparing shaders...");
+        ImGui::TextDisabled("Only the first time after an update.");
+        char count[32];
+        snprintf(count, sizeof(count), "%u / %u", built, total);
+        ImGui::ProgressBar(total ? float(built) / float(total) : 0.0f, ImVec2(360.0f, 0.0f), count);
+    }
+    ImGui::End();
+    return true;
+#else
+    return false;
+#endif
+}
+
+void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *path, bool is_folder)
+{
+    // A hard disk another program has open (xemu) is not opened, and the machine does not start.
+    if (!fsys->worked && !fsys->media_refusal.empty()) {
+        const std::string detail = std::string(path) + "\n\n" + fsys->media_refusal + ".";
+        tinyfd_messageBox("Could not open the hard disk", detail.c_str(), "ok", "error", 0);
+        return;
+    }
+    // Apply saved runtime core options.
+    if (const char* ck = AppSettings::sys_to_core_key(system))
+        fsys->apply_core_options(settings, ck);
+    fsys->load_layout_settings(settings);
+    invalidate_save_manager_cache();
+    fsys->has_played_once = false;
+    last_frame_was_whole = false;
+
+    // Record in Recent + last-used dir + initial-media path (shared with the fast-swap path above).
+    remember_media(system, path, is_folder);
+
+    if (startup_record_path[0] && !rec_file
+        && !record_begin(path)) {
+        startup_record_path[0] = 0;
+    }
+
+    // ── On-boot action ────────────────────────────────────────────────────────
+    switch (on_boot_action()) {
+        case AppSettings::OnBoot_Play:
+            do_play();
+            break;
+        case AppSettings::OnBoot_LoadRecent: {
+            const char* ck = AppSettings::sys_to_core_key(system);
+            int slot = ck ? settings.get_state_slot(ck) : 0;
+            fsys->load_state_from_slot(slot);
+            do_play();
+            break;
+        }
+        case AppSettings::OnBoot_Pause:
+        default:
+            // Stay paused — run_state is already FSS_pause
+            break;
+    }
+}
+
+void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
+{
+    if (!gui_core_mode_enabled(system, settings)) {
+        show_settings_window = true;
+        settings_nav = 6;
+        return;
+    }
+    if (!check_required_bios_or_warn(system)) {
+        bios_resume = {bios_resume_kind::boot, system};
+        return;
+    }
+
+    if (fsys) {
+        gui_mt_stop(); gui_mt = false; // MT: join the emu worker before the core it references is torn down
+        fsys->run_state = FSS_pause;
+        fsys_to_delete.push_back(fsys); // deferred: its textures may be in this frame's submitted draw data (reap_fsys)
+        fsys = nullptr;
+    }
+    if (wait_for_teardown([this, system] { boot_bios_for_system(system); })) return;
+    windows.num = 0;
+    which = system;
+    fsys = create_fsys();
+
+    fsys->bios_source = bios_get_sources(system, settings);
+
+    fsys->setup_system_bios_only(system, &settings);
+    if (const char* ck = AppSettings::sys_to_core_key(system))
+        fsys->apply_core_options(settings, ck);
+    fsys->load_layout_settings(settings);
+    invalidate_save_manager_cache();
+    fsys->has_played_once = false;
+    last_frame_was_whole  = false;
+    settings.note_used(system, nullptr);
+}
+
+void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
+{
+    machine_bundle_manifest manifest;
+    if (path && std::filesystem::path(path).extension() == ".xmachine") {
+        load_error_title = "Xbox .xmachine files are retired.";
+        load_error_message = std::string(path) +
+            "\n\nAn Xbox plays on a .qcow2 hard disk: Emusyne makes one at its first start, or use xemu's.";
+        show_load_error = true;
+        return;
+    }
+    if (!read_machine_bundle(path, manifest)) {
+        load_error_title = "The machine file could not be read.";
+        load_error_message = std::string(path ? path : "(no path)") +
+            "\n\nIt may be truncated, from a newer build, or not a machine bundle at all.";
+        show_load_error = true;
+        return;
+    }
+    if (!gui_core_mode_enabled(manifest.system, settings)) {
+        load_error_title = "That core is disabled.";
+        load_error_message = std::string(AppSettings::sys_to_label(manifest.system)) +
+            " is turned off in Settings, so this machine cannot start.";
+        show_load_error = true;
+        return;
+    }
+
+    const hardware_catalog &catalog = get_hardware_catalog();
+    // Launch media to run in place of what its slot last held (an Xbox game disc opened in the
+    // machine): never the machine's own anchor.
+    std::string media_path = media ? media : "";
+    if (!media_path.empty()) {
+        const resource_reference_description *slot = catalog.find_launch_resource_for_file_extension(
+            *manifest.construction.mode, std::filesystem::path(media_path).extension().string());
+        if (slot && std::string_view(slot->id.value) != manifest.anchor_slot_id) {
+            auto &bindings = manifest.topology.resource_bindings;
+            const auto found = std::find_if(bindings.begin(), bindings.end(),
+                [&](const auto &binding) { return binding.slot_id == slot->id.value; });
+            if (found != bindings.end()) found->backing_path = media_path;
+            else bindings.push_back({std::string(slot->id.value), media_path, CAP_power_on});
+        } else media_path.clear();
+    }
+    for (auto binding = manifest.topology.resource_bindings.begin();
+        binding != manifest.topology.resource_bindings.end();) {
+        if (binding->slot_id == manifest.anchor_slot_id) {
+            ++binding;
+            continue;
+        }
+        const resource_reference_description *reference =
+            catalog.find_launch_resource(*manifest.construction.mode, {binding->slot_id});
+        const resource_description *resource = reference
+            ? catalog.find_resource(reference->device_type_id, reference->resource_id) : nullptr;
+        std::error_code error;
+        const bool directory = resource && resource->kind == RK_host_directory;
+        const bool present = directory
+            ? std::filesystem::is_directory(binding->backing_path, error)
+            : std::filesystem::is_regular_file(binding->backing_path, error);
+        if (present && !error) {
+            ++binding;
+            continue;
+        }
+
+        const std::string label = reference ? std::string(reference->label) : binding->slot_id;
+        const std::string message = label + " was mounted from:\n" + binding->backing_path +
+            "\n\nYes: locate it\nNo: continue with this slot empty\nCancel: cancel opening the machine";
+        const int choice = tinyfd_messageBox("Mounted media is missing", message.c_str(), "yesnocancel", "warning", 1);
+        if (!choice) {
+            std::fprintf(stderr, "[gui] the machine was not opened: its %s is missing (%s)\n", label.c_str(),
+                         binding->backing_path.c_str());
+            return;
+        }
+        if (choice == 2) {
+            binding = manifest.topology.resource_bindings.erase(binding);
+            continue;
+        }
+
+        const std::filesystem::path previous(binding->backing_path);
+        const std::string start = previous.has_parent_path() ? previous.parent_path().string() : std::string();
+        const char *replacement{};
+        if (directory)
+            replacement = tinyfd_selectFolderDialog(("Locate " + label).c_str(), start.c_str());
+        else if (resource) {
+            dialog_filter_list filters;
+            filters.add_extensions(resource->accepted_file_extensions);
+            filters.finish(false);
+            replacement = tinyfd_openFileDialog(("Locate " + label).c_str(), start.c_str(), filters.count(),
+                filters.data(), nullptr, 0);
+        }
+        if (!replacement || !replacement[0]) return;
+        binding->backing_path = replacement;
+        ++binding;
+    }
+
+    if (!manifest.shared_folder_path.empty()) {
+        std::error_code error;
+        if (!std::filesystem::is_directory(manifest.shared_folder_path, error) || error) {
+            const std::string message = "The shared folder could not be found:\n" + manifest.shared_folder_path +
+                "\n\nYes: locate it\nNo: continue without a shared folder\nCancel: cancel opening the machine";
+            const int choice =
+                tinyfd_messageBox("Shared folder is missing", message.c_str(), "yesnocancel", "warning", 1);
+            if (!choice) return;
+            if (choice == 2)
+                manifest.shared_folder_path.clear();
+            else {
+                const char *replacement = tinyfd_selectFolderDialog("Locate shared folder",
+                    std::filesystem::path(manifest.shared_folder_path).parent_path().string().c_str());
+                if (!replacement || !replacement[0]) return;
+                manifest.shared_folder_path = replacement;
+            }
+        }
+    }
+
+    // PC_CPU_MHZ=N: deliberate experiment override for machine bundles — rebuild the bundle's
+    // construction at a different guest CPU clock, keeping the disk, hardware topology, and
+    // every other construction field. The machine-load counterpart of PC_BENCH_CPU_MHZ.
+    if (jsm::pc_system(manifest.system)) {
+        if (const char *mhz_text = test_env("PC_CPU_MHZ"); mhz_text && *mhz_text) {
+            char *end = nullptr;
+            const long mhz = strtol(mhz_text, &end, 10);
+            configuration_error error;
+            configuration_assignment replacement;
+            if (!end || *end || mhz < 1 || mhz > 1000 ||
+                !manifest.construction.mode || !manifest.construction.family) {
+                std::fprintf(stderr, "[machine] invalid PC_CPU_MHZ '%s' — ignored\n",
+                             mhz_text);
+            } else if (!make_configuration_assignment(
+                           *manifest.construction.mode, {"cpu_mhz"},
+                           std::to_string(mhz) + "_mhz", replacement, error)) {
+                std::fprintf(stderr,
+                             "[machine] unsupported PC_CPU_MHZ %ld MHz: %s — ignored\n",
+                             mhz, error.message.c_str());
+            } else {
+                std::vector<configuration_assignment> assignments =
+                    configuration_assignments_from_resolved(
+                        manifest.construction.configuration);
+                bool replaced = false;
+                for (configuration_assignment &assignment : assignments) {
+                    if (assignment.field_id != replacement.field_id) continue;
+                    assignment = replacement;
+                    replaced = true;
+                    break;
+                }
+                if (!replaced) assignments.push_back(replacement);
+                machine_construction_request request;
+                if (!make_machine_construction_request(get_hardware_catalog(),
+                        manifest.construction.family->id, manifest.construction.mode->id,
+                        assignments, request, error)) {
+                    std::fprintf(stderr,
+                                 "[machine] cannot construct %ld MHz PC: %s — ignored\n",
+                                 mhz, error.message.c_str());
+                } else {
+                    manifest.construction = std::move(request);
+                    std::fprintf(stderr,
+                                 "[machine] PC clock: %ld MHz (PC_CPU_MHZ override)\n", mhz);
+                }
+            }
+        }
+    }
+
+    if (jsm::pc_system(manifest.system) &&
+        (!pc_machine_cpu_override.empty() || !pc_board_override.empty() ||
+         !pc_bios_override.empty() || pc_runtime_override.pc_target_mhz)) {
+        configuration_error error;
+        auto assignments = configuration_assignments_from_resolved(manifest.construction.configuration);
+        bool reset_pc_cmos = false;
+        const auto replace = [&](const char *field, const std::string &value) {
+            configuration_assignment replacement;
+            if (!make_configuration_assignment(*manifest.construction.mode, {field}, value,
+                                                replacement, error)) return false;
+            auto item = std::find_if(assignments.begin(), assignments.end(), [&](const auto &a) {
+                return a.field_id == replacement.field_id;
+            });
+            if ((replacement.field_id == "board" || replacement.field_id == "bios" ||
+                 replacement.field_id == "bios_rev") &&
+                (item == assignments.end() || item->value != replacement.value))
+                reset_pc_cmos = true;
+            if (item == assignments.end()) assignments.push_back(replacement);
+            else *item = replacement;
+            return true;
+        };
+        if ((!pc_machine_cpu_override.empty() && !replace("cpu", pc_machine_cpu_override)) ||
+            (!pc_board_override.empty() && !replace("board", pc_board_override)) ||
+            (!pc_bios_override.empty() &&
+             (!replace("bios", (pc_bios_override == "bochs3" || pc_bios_override == "seabios")
+                                    ? "bochs" : pc_bios_override) ||
+              !replace("bios_rev", (pc_bios_override == "bochs3" || pc_bios_override == "seabios")
+                                        ? "seabios" : "legacy"))) ||
+            (pc_runtime_override.pc_target_mhz && !replace("cpu_mhz",
+                std::to_string(pc_runtime_override.pc_target_mhz) + "_mhz")) ||
+            !make_machine_construction_request(get_hardware_catalog(),
+                manifest.construction.family->id, manifest.construction.mode->id,
+                assignments, manifest.construction, error)) {
+            std::fprintf(stderr, "[machine] invalid PC startup override: %s\n", error.message.c_str());
+            return;
+        }
+        if (!pc_machine_cpu_override.empty()) {
+            // The saved topology names its built-in CPU too. Match that identity
+            // to the selected construction, preserving every peripheral/media slot.
+            const std::string type = "pc.cpu." + (pc_machine_cpu_override == "pentium"
+                ? std::string("80586") : pc_machine_cpu_override);
+            for (auto &device : manifest.topology.devices)
+                if (device.type_id.starts_with("pc.cpu.")) device.type_id = type;
+        }
+        if (!pc_bios_override.empty()) {
+            const std::string type = "pc.bios." +
+                ((pc_bios_override == "bochs3" || pc_bios_override == "seabios")
+                    ? std::string("seabios") : pc_bios_override);
+            for (auto &device : manifest.topology.devices)
+                if (device.type_id.starts_with("pc.bios.")) device.type_id = type;
+        }
+        if (reset_pc_cmos) {
+            // CMOS layouts belong to the selected firmware. Keep the disk and
+            // other persistent devices, but let the new BIOS initialize CMOS.
+            for (auto &store : manifest.persistent_stores) {
+                if (store.interface_id != "cmos") continue;
+                if (std::any_of(manifest.topology.devices.begin(), manifest.topology.devices.end(),
+                    [&](const auto &device) {
+                        return device.id == store.device_id && device.type_id == "pc.at_chipset";
+                    }))
+                    std::fill(store.data.begin(), store.data.end(), 0);
+            }
+        }
+    }
+
+    // The machine being started decides which firmware it needs: the bundle's own, after the
+    // startup overrides (its BIOS may differ from the machine configured in Settings). Without
+    // this a missing ROM surfaced only as a black screen.
+    if (!check_required_bios_or_warn(manifest.system, &manifest.construction.configuration)) {
+        bios_resume = {bios_resume_kind::load_machine, manifest.system, path, false, media_path};
+        return;
+    }
+
+    if (rec_file) record_finish();
+    if (fsys) {
+        gui_mt_stop();
+        gui_mt = false;
+        fsys->run_state = FSS_pause;
+        fsys_to_delete.push_back(fsys);
+        fsys = nullptr;
+    }
+    if (!fsys_to_delete.empty()) {
+        wait_for_teardown([this, bundle = std::string(path),
+                           held = std::make_shared<const machine_bundle_manifest>(std::move(manifest)), media_path] {
+            build_machine_bundle(bundle.c_str(), *held, media_path);
+        });
+        return;
+    }
+    build_machine_bundle(path, manifest, media_path);
+}
+
+void imgui_emusyne_app::build_machine_bundle(const char *path, const machine_bundle_manifest &manifest,
+                                             const std::string &media_path)
+{
+    windows.num = 0;
+    which = manifest.system;
+    fsys = create_fsys();
+    fsys->bios_source = bios_get_sources(which, settings);
+    // Match the ordinary --load/--replay startup path: the RTC must be pinned before
+    // machine construction resets the core and initializes its clock devices.
+    fsys->pinned_rtc_epoch = startup_rtc_epoch;
+    if (!fsys->setup_system_from_machine_bundle(path, manifest, settings)) {
+        load_error_title = "The machine could not be rebuilt from this file.";
+        load_error_message = fsys->last_setup_error.empty()
+            ? std::string("No further detail was reported.")
+            : fsys->last_setup_error;
+        show_load_error = true;
+        fsys_to_delete.push_back(fsys);
+        fsys = nullptr;
+        return;
+    }
+    if (const char *core_key = AppSettings::sys_to_core_key(which))
+        fsys->apply_core_options(settings, core_key);
+    apply_pc_execution_overrides();
+    if (!manifest.shared_folder_path.empty())
+        fsys->mount_shared_folder(manifest.shared_folder_path.c_str(), manifest.shared_folder_read_only);
+    fsys->load_layout_settings(settings);
+    fsys->has_played_once = false;
+    last_frame_was_whole = false;
+    settings.push_recent_machine(path);
+    settings.note_used(which, path);
+    remember_media_directory(settings, which, path);
+    if (!media_path.empty()) remember_media(which, media_path.c_str(), false); // the game, in Recent
+    invalidate_save_manager_cache();
+
+    if (startup_record_path[0] && !rec_file
+        && !record_begin(path)) {
+        startup_record_path[0] = 0;
+    }
+
+    switch (on_boot_action()) {
+        case AppSettings::OnBoot_Play: do_play(); break;
+        case AppSettings::OnBoot_LoadRecent: {
+            const char *core_key = AppSettings::sys_to_core_key(which);
+            fsys->load_state_from_slot(core_key ? settings.get_state_slot(core_key) : 0);
+            do_play();
+            break;
+        }
+        case AppSettings::OnBoot_Pause: break;
+    }
+}
+
+void imgui_emusyne_app::apply_pc_execution_overrides([[maybe_unused]] bool benchmark)
+{
+    // The Xbox's Pentium III takes --pc-execution too (jit-sync pins compiled-code adoption, so a
+    // recording replays as it was played).
+#if EMUSYNE_HAS_CORE(xbox)
+    if (fsys && fsys->sys && which == jsm::systems::XBOX &&
+        (pc_native_override || pc_async_override || pc_tiered_override)) {
+        auto &cpu = static_cast<XBOX::core *>(fsys->sys)->cpu;
+        auto options = cpu.execution_configuration();
+        if (pc_native_override) options.native = *pc_native_override;
+        if (pc_async_override) options.asynchronous = *pc_async_override;
+        if (pc_tiered_override) {
+            options.tiered_compilation = *pc_tiered_override;
+            if (*pc_tiered_override) options.hot_threshold = 64;
+        }
+        cpu.configure_execution(options);
+    }
+#endif
+#if EMUSYNE_HAS_CORE(pc)
+    if (!fsys || !fsys->sys || !jsm::pc_system(which)) return;
+    if (pc_rotating_disk_override)
+        static_cast<PC::core *>(fsys->sys)->set_disk_timing(*pc_rotating_disk_override);
+    if (pc_x87_mode_override)
+        static_cast<PC::core *>(fsys->sys)->cpu.visit([&](auto &cpu) {
+            u8 mode = *pc_x87_mode_override;
+#if defined(EMUSYNE_X64_PARA)
+            if constexpr (std::decay_t<decltype(cpu)>::traits::native_tier) {
+                if (mode != X87::core::DIRECT_HARDWARE)
+                    std::fprintf(stderr, "--pc-x87-mode: a Pentium or later runs its x87 as direct hardware here\n");
+                mode = X87::core::DIRECT_HARDWARE;
+            }
+#endif
+            cpu.set_x87_mode(mode);
+        });
+#if defined(PC_BOARD_DIAGNOSTICS)
+    if (pc_diagnostic_override)
+        static_cast<PC::core *>(fsys->sys)->configure_diagnostics(
+            *pc_diagnostic_override, benchmark || benchmark_mode || replaying);
+#endif
+    const bool execution_override = pc_native_override || pc_async_override || pc_cfg_override ||
+        pc_tiered_override || pc_mir_upgrades_override || pc_baseline_threshold_override ||
+        pc_threshold_override || pc_instruction_override || pc_duration_override || pc_kernel_hot_override || pc_catalog_override
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+        || pc_state_trace_override || pc_native_diagnostic_override || pc_boundary_override
+#endif
+#if defined(PC_CI_RUNTIME_PROFILES)
+        || pc_profile_override
+#endif
+        ;
+    if (execution_override) static_cast<PC::core *>(fsys->sys)->cpu.visit([&](auto &cpu) {
+        auto options = cpu.execution_configuration();
+        if (pc_native_override) options.native = *pc_native_override;
+        if (pc_kernel_hot_override) options.kernel_hot_view = *pc_kernel_hot_override;
+        if (pc_async_override) options.asynchronous = *pc_async_override;
+        if (pc_tiered_override) {
+            options.tiered_compilation = *pc_tiered_override;
+            if (*pc_tiered_override) options.hot_threshold = 64;
+        }
+        if (pc_cfg_override) options.shared_cfg = *pc_cfg_override;
+        if (pc_mir_upgrades_override) options.mir_upgrades = *pc_mir_upgrades_override;
+        if (pc_baseline_threshold_override) options.baseline_threshold = *pc_baseline_threshold_override;
+        if (pc_catalog_override) options.catalog = *pc_catalog_override;
+        if (pc_threshold_override) options.hot_threshold = *pc_threshold_override;
+        if (pc_instruction_override) options.instruction_limit = *pc_instruction_override;
+        if (pc_duration_override) options.duration_divisor = *pc_duration_override;
+#if defined(PC_CI_RUNTIME_PROFILES)
+        if (pc_profile_override) options.profiles = *pc_profile_override;
+#endif
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+        if (pc_state_trace_override) options.state_trace = *pc_state_trace_override;
+        if (pc_boundary_override) options.boundary_diagnostics = *pc_boundary_override;
+        if (pc_native_diagnostic_override) options.native_diagnostics = *pc_native_diagnostic_override;
+        options.native_diagnostics.compile_schedule.frame_gated =
+            pc_diagnostic_override && !pc_diagnostic_override->frame_gate_path.empty();
+#endif
+        cpu.configure_execution(options);
+    });
+#if defined(PC_MEMORY_TIMING)
+    if (!pc_memory_timing_path.empty())
+        static_cast<PC::core *>(fsys->sys)->cpu.visit([&](auto &cpu) {
+            cpu.configure_memory_timing(pc_memory_timing_path.c_str(), pc_memory_timing_intervals);
+        });
+#endif
+#endif
+}
+
+void imgui_emusyne_app::parse_command_line(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        bool is_folder = false;
+        const char *spec = nullptr;
+
+        if (!strcmp(argv[i], "--pc-memory-timing") || !strcmp(argv[i], "--pc-memory-intervals")) {
+#if defined(PC_MEMORY_TIMING)
+            const bool path = !strcmp(argv[i], "--pc-memory-timing");
+            if (++i == argc) { std::fprintf(stderr, "Missing memory diagnostic argument\n"); std::exit(2); }
+            (path ? pc_memory_timing_path : pc_memory_timing_intervals) = argv[i];
+#else
+            std::fprintf(stderr, "Memory observation requires a PC_MEMORY_TIMING build\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-frame-gate") ||
+            !strcmp(argv[i], "--pc-frame-gate-ram-hash") ||
+            !strcmp(argv[i], "--pc-compile-schedule-record") ||
+            !strcmp(argv[i], "--pc-compile-schedule-replay")) {
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+            const std::string_view option(argv[i]);
+            if (option == "--pc-frame-gate-ram-hash") {
+                if (!pc_diagnostic_override) pc_diagnostic_override.emplace();
+                pc_diagnostic_override->frame_gate_ram_hash = true;
+            } else {
+                if (++i == argc || !argv[i][0]) {
+                    std::fprintf(stderr, "Frame gate/compiler schedule requires a path\n"); std::exit(2);
+                }
+                if (option == "--pc-frame-gate") {
+                    if (!pc_diagnostic_override) pc_diagnostic_override.emplace();
+                    pc_diagnostic_override->frame_gate_path = argv[i];
+                } else {
+                    if (!pc_native_diagnostic_override) pc_native_diagnostic_override.emplace();
+                    auto &schedule = pc_native_diagnostic_override->compile_schedule;
+                    if (option == "--pc-compile-schedule-record") schedule.record_path = argv[i];
+                    else schedule.replay_path = argv[i];
+                }
+            }
+#else
+            std::fprintf(stderr, "Frame gate/compiler schedule requires PC_LOCKSTEP_DIAG\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-board-diagnostic")) {
+#if defined(PC_BOARD_DIAGNOSTICS)
+            if (++i == argc) { std::fprintf(stderr, "Missing PC board diagnostic selection\n"); std::exit(2); }
+            if (!pc_diagnostic_override) pc_diagnostic_override.emplace();
+            auto &options = *pc_diagnostic_override;
+            const std::string_view value(argv[i]);
+            const auto equals = value.find('=');
+            const auto key = value.substr(0, equals);
+            const auto invalid = [&] {
+                std::fprintf(stderr, "Invalid or unavailable PC board diagnostic: %s\n", argv[i]); std::exit(2);
+            };
+#if (defined(PC_EVENT_PROFILE) && PC_EVENT_PROFILE) || (defined(PC_AUDIO_STATE_PROFILE) && PC_AUDIO_STATE_PROFILE) || (defined(PC_NONRAM_CENSUS) && PC_NONRAM_CENSUS)
+            const auto ranges = [&] {
+                if (equals == std::string_view::npos) invalid();
+                auto rest = value.substr(equals + 1);
+                PC::diagnostic_config::frame_ranges ends{};
+                for (u32 n = 0; n < ends.size(); ++n) {
+                    const auto comma = rest.find(',');
+                    const auto part = rest.substr(0, comma);
+                    const auto result = std::from_chars(part.data(), part.data() + part.size(), ends[n]);
+                    if (result.ec != std::errc{} || result.ptr != part.data() + part.size() ||
+                        ((n + 1 == ends.size()) != (comma == std::string_view::npos))) invalid();
+                    if (comma != std::string_view::npos) rest.remove_prefix(comma + 1);
+                }
+                if (!PC::diagnostic_config::valid_ranges(ends)) invalid();
+                return ends;
+            };
+#endif
+#if defined(PC_EVENT_PROFILE) && PC_EVENT_PROFILE
+            if (key == "events") { options.events = ranges(); continue; }
+#endif
+#if defined(PC_NONRAM_CENSUS) && PC_NONRAM_CENSUS
+            if (key == "nonram") { options.nonram = ranges(); continue; }
+#endif
+#if defined(PC_AUDIO_STATE_PROFILE) && PC_AUDIO_STATE_PROFILE
+            if (key == "audio") { options.audio = ranges(); continue; }
+            if (key == "audio-transactions" && equals != std::string_view::npos && equals + 1 < value.size()) {
+                options.audio_transactions = value.substr(equals + 1); continue;
+            }
+            if (value == "irq-latency") { options.irq_latency = true; continue; }
+#if PC_AUDIO_PER_SAMPLE
+            if (value == "audio-shadow") { options.audio_shadow = true; continue; }
+#endif
+#endif
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+            if (value == "guest-console") { options.guest_console = true; continue; }
+#endif
+#if defined(PC_SCHEDULER_DIAG) && PC_SCHEDULER_DIAG
+            if (value == "scheduler-deadlines") { options.scheduler_deadlines = true; continue; }
+#endif
+            invalid();
+#else
+            std::fprintf(stderr, "PC board diagnostics require the corresponding diagnostic build flags\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-boundary-cycles") || !strcmp(argv[i], "--pc-boundary-force-cycles") ||
+            !strcmp(argv[i], "--pc-boundary-force-quiet-cycles")) {
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+            // The quiet form only ends every virtual block (CI, MIR and para) inside the window,
+            // for per-block --pc-trace rows; it prints no per-boundary register dump.
+            const bool quiet = !strcmp(argv[i], "--pc-boundary-force-quiet-cycles");
+            const bool force = quiet || !strcmp(argv[i], "--pc-boundary-force-cycles");
+            if (++i == argc) { std::fprintf(stderr, "Missing boundary cycle interval\n"); std::exit(2); }
+            const std::string_view value(argv[i]);
+            const auto colon = value.find(':');
+            const auto invalid = [&] {
+                std::fprintf(stderr, "Invalid boundary cycle interval: %s\n", argv[i]); std::exit(2);
+            };
+            if (colon == std::string_view::npos) invalid();
+            X86::boundary_diagnostic_config::interval interval;
+            const auto first = std::from_chars(value.data(), value.data() + colon, interval.first);
+            const auto last = std::from_chars(value.data() + colon + 1, value.data() + value.size(), interval.last);
+            if (first.ec != std::errc{} || first.ptr != value.data() + colon ||
+                last.ec != std::errc{} || last.ptr != value.data() + value.size() || interval.first > interval.last)
+                invalid();
+            if (!pc_boundary_override) pc_boundary_override.emplace();
+            if (!quiet) {
+                pc_boundary_override->trace = interval;
+                pc_boundary_override->registers = true;
+            }
+            if (force) pc_boundary_override->force_window = interval;
+#else
+            std::fprintf(stderr, "Boundary tracing requires a PC_LOCKSTEP_DIAG build\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-native-diagnostic")) {
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+            if (++i == argc) { std::fprintf(stderr, "Missing native diagnostic selection\n"); std::exit(2); }
+            if (!pc_native_diagnostic_override) pc_native_diagnostic_override.emplace();
+            auto &options = *pc_native_diagnostic_override;
+            const std::string_view value(argv[i]);
+            const auto equals = value.find('=');
+            const auto key = value.substr(0, equals);
+            const auto invalid = [&] {
+                std::fprintf(stderr, "Invalid native diagnostic selection: %s\n", argv[i]); std::exit(2);
+            };
+            if (equals == std::string_view::npos) {
+                if (key == "checked-writes") options.checked_writes = true;
+                else if (key == "slow-rep-blocks") options.slow_rep_blocks = true;
+                else if (key == "attempt-frames") options.report_attempt_frames = true;
+                else if (key == "verify-mask") options.verify_mask = true;
+                else if (key == "verify-fault-pins") options.verify_fault_pins = true;
+                else if (key == "lockstep") options.replay.enabled = true;
+                else if (key == "once") options.replay.once = true;
+                else if (key == "x87") options.replay.x87 = true;
+                else if (key == "links") options.replay.linked = true;
+                else if (key == "architectural") options.replay.architectural_only = true;
+                else if (key == "comparisons") options.replay.comparisons_only = true;
+                else invalid();
+            } else {
+                const auto text = value.substr(equals + 1);
+                const bool decimal = key == "limit" || key == "after" || key == "compile-limit";
+                u64 number{};
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), number, decimal ? 10 : 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+                    (key != "after" && key != "deny-hash" && key != "family-mask" && number > UINT32_MAX)) invalid();
+                if (key == "eip") options.replay.eip = u32(number);
+                else if (key == "limit") options.replay.instruction_limit = u32(number);
+                else if (key == "compile-limit") options.compile_limit = u32(number);
+                else if (key == "family-mask") options.family_mask = number;
+                else if (key == "after") options.replay.after_cycle = number;
+                else if (key == "cfg-path" && number) options.cfg_path_eip = u32(number);
+                else if (key == "deny-eip") options.deny_linear = u32(number);
+                else if (key == "deny-physical") options.deny_physical = u32(number);
+                else if (key == "deny-hash") options.deny_hash = number;
+                else invalid();
+            }
+#else
+            std::fprintf(stderr, "Native diagnostics require a PC_LOCKSTEP_DIAG build\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-trace") || !strcmp(argv[i], "--pc-fault-log") ||
+            !strcmp(argv[i], "--pc-interrupt-log") || !strcmp(argv[i], "--pc-trace-blocks") ||
+            !strcmp(argv[i], "--pc-trace-cycles") || !strcmp(argv[i], "--pc-trace-every") ||
+            !strcmp(argv[i], "--pc-trace-memory") || !strcmp(argv[i], "--pc-trace-hash-memory")) {
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+            const std::string_view option(argv[i]);
+            if (!pc_state_trace_override) pc_state_trace_override.emplace();
+            auto &trace = *pc_state_trace_override;
+            if (option == "--pc-trace-hash-memory") { trace.hash_memory = true; continue; }
+            if (++i == argc) { std::fprintf(stderr, "Missing PC trace argument\n"); std::exit(2); }
+            const std::string_view value(argv[i]);
+            const auto invalid = [&] {
+                std::fprintf(stderr, "Invalid %.*s value: %s\n", int(option.size()), option.data(), argv[i]);
+                std::exit(2);
+            };
+            const auto number = [&](std::string_view text, int base = 10) -> u64 {
+                u64 n{};
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), n, base);
+                if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) invalid();
+                return n;
+            };
+            if (option == "--pc-trace") trace.block_path = value;
+            else if (option == "--pc-fault-log") trace.fault_path = value;
+            else if (option == "--pc-interrupt-log") trace.interrupt_path = value;
+            else if (option == "--pc-trace-every") trace.checkpoint_period = number(value);
+            else {
+                const auto colon = value.find(':');
+                if (colon == std::string_view::npos) invalid();
+                const bool memory = option == "--pc-trace-memory";
+                const u64 first = number(value.substr(0, colon), memory ? 16 : 10);
+                const u64 end = number(value.substr(colon + 1), memory ? 16 : 10);
+                if (memory) {
+                    if (first > UINT32_MAX || end > UINT32_MAX) invalid();
+                    trace.physical_ranges.emplace_back(u32(first), u32(end));
+                } else if (option == "--pc-trace-cycles") trace.cycles = X86::state_trace_config::interval{first, end};
+                else trace.blocks = {first, end};
+            }
+            if (!trace.valid()) invalid();
+#else
+            std::fprintf(stderr, "PC tracing requires a PC_LOCKSTEP_DIAG build\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-native-map") || !strcmp(argv[i], "--pc-native-map-no-code")) {
+#if defined(PC_CI_RUNTIME_PROFILES)
+            const bool no_code = !strcmp(argv[i], "--pc-native-map-no-code");
+            if (!pc_profile_override) pc_profile_override.emplace();
+            if (no_code) pc_profile_override->native_map_code = false;
+            else {
+                if (++i == argc || !argv[i][0]) {
+                    std::fprintf(stderr, "Native code map requires a path\n"); std::exit(2);
+                }
+                pc_profile_override->native_map_path = argv[i];
+            }
+#else
+            std::fprintf(stderr, "Native code maps require a PC_CI_RUNTIME_PROFILES build\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-profile") || !strcmp(argv[i], "--pc-slow-profile") ||
+            !strcmp(argv[i], "--pc-aperture-profile")) {
+#if defined(PC_CI_RUNTIME_PROFILES)
+            const std::string_view option(argv[i]);
+            if (++i == argc) { std::fprintf(stderr, "Missing PC profile argument\n"); std::exit(2); }
+            if (!pc_profile_override) pc_profile_override.emplace();
+            auto &profile = *pc_profile_override;
+            const std::string_view value(argv[i]);
+            if (option == "--pc-slow-profile") profile.slow_path = value;
+            else if (option == "--pc-aperture-profile") profile.aperture_path = value;
+            else if (value == "ci") profile.interpreter = X86::runtime_profile_config::scope::segmented;
+            else if (value == "blocks") profile.block_validation = X86::runtime_profile_config::scope::segmented;
+            else if (value == "transitions") profile.transitions = profile.frame_coverage = true;
+            else if (value == "hotness") profile.block_hotness = true;
+            else if (value == "mmu") profile.translations = true;
+            else if (value == "flags") profile.flags = true;
+            else if (value == "x87") profile.x87 = true;
+            else if (value == "division") profile.division = true;
+            else if (value == "native-staging") profile.native_staging = true;
+            else if (value == "native-flags") profile.native_flags = true;
+            else if (value == "native-stats") profile.native_stats = true;
+            else if (value == "native-admission") profile.native_admission = true;
+            else if (value == "compile-report") profile.native_compile_report = true;
+            else if (value == "compile-time") profile.native_compile_time = true;
+            else if (value == "compile-stages") profile.native_compile_stages = true;
+            else { std::fprintf(stderr, "Unknown PC profile: %s\n", argv[i]); std::exit(2); }
+#else
+            std::fprintf(stderr, "PC profiling requires a PC_CI_RUNTIME_PROFILES build\n"); std::exit(2);
+#endif
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-jit-catalog")) {
+            if (++i == argc || !argv[i][0]) {
+                std::fprintf(stderr, "--pc-jit-catalog requires a file path\n"); std::exit(2);
+            }
+            if (!pc_catalog_override) pc_catalog_override.emplace();
+            pc_catalog_override->path = argv[i];
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-jit-catalog-limit") || !strcmp(argv[i], "--pc-jit-catalog-workers")) {
+            const bool workers = !strcmp(argv[i], "--pc-jit-catalog-workers");
+            if (++i == argc) { std::fprintf(stderr, "%s requires a number\n", argv[i-1]); std::exit(2); }
+            u32 value{};
+            const char *end = argv[i] + std::strlen(argv[i]);
+            const auto parsed = std::from_chars(argv[i], end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (!workers && !value)) {
+                std::fprintf(stderr, "Invalid compilation catalog value: %s\n", argv[i]); std::exit(2);
+            }
+            if (!pc_catalog_override) pc_catalog_override.emplace();
+            if (workers) pc_catalog_override->workers = value;
+            else pc_catalog_override->limit = value;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-dynamic")) {
+            pc_runtime_override.pc_dynamic = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--xbox-dynamic")) {
+            pc_runtime_override.xbox_dynamic = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--xbox-dynamic-paced")) {
+            pc_runtime_override.xbox_dynamic = true;
+            pc_runtime_override.xbox_dynamic_paced = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--xbox-honest-fences")) {
+            pc_runtime_override.xbox_honest_fences = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--xbox-run-ahead-fences")) {
+            pc_runtime_override.xbox_run_ahead_fences = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-dynamic-paced")) {
+            pc_runtime_override.pc_dynamic = true;
+            pc_runtime_override.pc_dynamic_paced = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-realtime-clock")) {
+            const auto invalid = [] {
+                std::fprintf(stderr, "--pc-realtime-clock requires MIN:TARGET, 1 <= MIN <= TARGET <= 1000 MHz\n");
+                std::exit(2);
+            };
+            if (++i == argc) invalid();
+            const std::string_view value(argv[i]);
+            const auto colon = value.find(':');
+            if (colon == std::string_view::npos) invalid();
+            const auto first = std::from_chars(value.data(), value.data() + colon,
+                                               pc_runtime_override.pc_min_mhz);
+            const auto last = std::from_chars(value.data() + colon + 1,
+                value.data() + value.size(), pc_runtime_override.pc_target_mhz);
+            if (first.ec != std::errc{} || first.ptr != value.data() + colon ||
+                last.ec != std::errc{} || last.ptr != value.data() + value.size() ||
+                !pc_runtime_override.pc_min_mhz ||
+                pc_runtime_override.pc_min_mhz > pc_runtime_override.pc_target_mhz ||
+                pc_runtime_override.pc_target_mhz > 1000) invalid();
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-machine-cpu")) {
+            if (++i == argc) {
+                std::fprintf(stderr, "--pc-machine-cpu requires a CPU model\n"); std::exit(2);
+            }
+            const std::string_view value(argv[i]);
+            if (value != "8086" && value != "80286" && value != "80386" && value != "80486" &&
+                value != "pentium" && value != "pentium_2" && value != "pentium_3") {
+                std::fprintf(stderr, "Invalid --pc-machine-cpu model: %s\n", argv[i]); std::exit(2);
+            }
+            pc_machine_cpu_override = value;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-board")) {
+            if (++i == argc || (strcmp(argv[i], "compatible") && strcmp(argv[i], "bx6"))) {
+                std::fprintf(stderr, "--pc-board requires compatible or bx6\n"); std::exit(2);
+            }
+            pc_board_override = argv[i];
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-bios")) {
+            if (++i == argc || (strcmp(argv[i], "micronics") && strcmp(argv[i], "bochs") &&
+                                strcmp(argv[i], "bochs3") && strcmp(argv[i], "seabios") &&
+                                strcmp(argv[i], "bx6"))) {
+                std::fprintf(stderr, "--pc-bios requires micronics, bochs, bochs3, or bx6\n");
+                std::exit(2);
+            }
+            pc_bios_override = argv[i];
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-disk-model")) {
+            if (++i == argc || (strcmp(argv[i], "5400rpm") && strcmp(argv[i], "7200rpm"))) {
+                std::fprintf(stderr, "--pc-disk-model requires 5400rpm or 7200rpm\n"); std::exit(2);
+            }
+            pc_rotating_disk_override = !strcmp(argv[i], "5400rpm") ? 1 : 2;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-x87-mode")) {
+            static constexpr std::pair<const char *, u8> modes[]{
+                {"softfloat", 0}, {"host", 1}, {"double", 2},
+#if defined(EMUSYNE_X64_PARA)
+                {"direct_hardware", X87::core::DIRECT_HARDWARE},
+#endif
+            };
+            const auto found = ++i == argc ? std::end(modes) : std::find_if(std::begin(modes), std::end(modes),
+                [&](const auto &mode) { return !strcmp(argv[i], mode.first); });
+            if (found == std::end(modes)) {
+                std::fprintf(stderr, "--pc-x87-mode requires softfloat, host, double"
+#if defined(EMUSYNE_X64_PARA)
+                                     " or direct_hardware"
+#endif
+                                     "\n");
+                std::exit(2);
+            }
+            pc_x87_mode_override = found->second;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-execution")) {
+            if (++i == argc) { std::fprintf(stderr, "--pc-execution requires ci, jit-sync, jit-async, or jit-tiered\n"); std::exit(2); }
+            const std::string_view mode(argv[i]);
+            if (mode != "ci" && mode != "jit-sync" && mode != "jit-async" && mode != "jit-tiered") {
+                std::fprintf(stderr, "--pc-execution requires ci, jit-sync, jit-async, or jit-tiered\n"); std::exit(2);
+            }
+            pc_native_override = mode != "ci";
+            pc_async_override = mode == "jit-async" || mode == "jit-tiered";
+            pc_tiered_override = mode == "jit-tiered";
+            continue;
+        }
+        if (!strcmp(argv[i], "--pc-cfg") || !strcmp(argv[i], "--pc-kernel-hot") || !strcmp(argv[i], "--pc-jit-threshold") ||
+            !strcmp(argv[i], "--pc-mir-upgrades") || !strcmp(argv[i], "--pc-baseline-threshold") ||
+            !strcmp(argv[i], "--pc-block-instructions") || !strcmp(argv[i], "--pc-block-duration-divisor")) {
+            const std::string_view option(argv[i]);
+            if (++i == argc) { std::fprintf(stderr, "%s requires a number\n", argv[i-1]); std::exit(2); }
+            u32 value{};
+            const char *end = argv[i] + std::strlen(argv[i]);
+            const auto parsed = std::from_chars(argv[i], end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                ((option == "--pc-cfg" || option == "--pc-kernel-hot" ||
+                  option == "--pc-mir-upgrades") && value > 1) ||
+                (option == "--pc-block-instructions" && (!value || value > 4096)) ||
+                (option == "--pc-baseline-threshold" && !value) ||
+                (option == "--pc-block-duration-divisor" && value != 1100 && value != 2200)) {
+                std::fprintf(stderr, "Invalid %.*s value: %s\n", int(option.size()), option.data(), argv[i]); std::exit(2);
+            }
+            if (option == "--pc-cfg") pc_cfg_override = value != 0;
+            else if (option == "--pc-kernel-hot") pc_kernel_hot_override = value != 0;
+            else if (option == "--pc-mir-upgrades") pc_mir_upgrades_override = value != 0;
+            else if (option == "--pc-baseline-threshold") pc_baseline_threshold_override = value;
+            else if (option == "--pc-jit-threshold") pc_threshold_override = value;
+            else if (option == "--pc-block-instructions") pc_instruction_override = value;
+            else pc_duration_override = value;
+            continue;
+        }
+        if (!strcmp(argv[i], "--rtc") && (i + 1 < argc)) {
+            startup_rtc_epoch = strtoll(argv[++i], nullptr, 10); // pin emulated RTC to a unix epoch
+            continue;
+        }
+        if (!strcmp(argv[i], "--replay") && (i + 1 < argc)) {
+            snprintf(startup_replay_path, sizeof(startup_replay_path), "%s", argv[++i]); // .einp -> drive input
+            continue;
+        }
+        if (!strcmp(argv[i], "--benchmark") && (i + 1 < argc)) {
+            snprintf(startup_benchmark_zip, sizeof(startup_benchmark_zip), "%s", argv[++i]); // .zip standardized bench
+            continue;
+        }
+        if (!strcmp(argv[i], "--record") && (i + 1 < argc)) {
+            snprintf(startup_record_path, sizeof(startup_record_path), "%s", argv[++i]); // .einp input log
+            continue;
+        }
+        if (!strcmp(argv[i], "--resource") && (i + 1 < argc)) {
+            std::string binding(argv[++i]);
+            const size_t equals = binding.find('=');
+            if (equals == std::string::npos || equals == 0 || equals + 1 == binding.size()) {
+                std::fprintf(stderr, "Invalid --resource; expected stable_slot_id=path\n");
+                continue;
+            }
+            startup_resource_bindings.emplace_back(binding.substr(0, equals), binding.substr(equals + 1));
+            continue;
+        }
+        if (!strcmp(argv[i], "--machine") && (i + 1 < argc)) {
+            snprintf(startup_machine_path, sizeof(startup_machine_path), "%s", argv[++i]);
+            continue;
+        }
+        if (!strcmp(argv[i], "--console")) { console.active = console.interface_given = true; continue; }
+        if (!strcmp(argv[i], "--desktop")) { console.active = false; console.interface_given = true; continue; }
+        if (!strcmp(argv[i], "--windowed")) { console.windowed = true; continue; }
+        if (!strcmp(argv[i], "--system")) {
+            if (++i == argc) { std::fprintf(stderr, "--system requires a system, as xbox or genesis\n"); std::exit(2); }
+            if (!console.set_scope(argv[i])) std::exit(2);
+            console.active = console.interface_given = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--load") && (i + 1 < argc)) {
+            spec = argv[++i];
+        }
+        else if (!strcmp(argv[i], "--load-folder") && (i + 1 < argc)) {
+            spec = argv[++i];
+            is_folder = true;
+        }
+        else if (strchr(argv[i], ':')) {
+            spec = argv[i];
+        }
+
+        if (spec) {
+            jsm::systems system;
+            char path[sizeof(startup_load_path)];
+            if (parse_load_spec(spec, system, path, sizeof(path))) {
+                startup_has_load = true;
+                startup_load_folder = is_folder;
+                startup_load_system = system;
+                snprintf(startup_load_path, sizeof(startup_load_path), "%s", path);
+            }
+            else {
+                printf("\nCould not parse load spec '%s'. Use --load system:/path/to/file", spec);
+            }
+        }
+    }
+    if ((pc_runtime_override.pc_target_mhz || !pc_machine_cpu_override.empty() ||
+         !pc_board_override.empty() || !pc_bios_override.empty()) &&
+        (startup_benchmark_zip[0] || startup_replay_path[0] || startup_record_path[0])) {
+        std::fprintf(stderr, "PC live startup overrides cannot be combined with benchmark, replay or recording\n");
+        std::exit(2);
+    }
+#if defined(__ANDROID__)
+    console.available = false; // the Quest's own interface
+#else
+    // Without --console (the console interface alone) or --desktop (the full GUI over it), the full GUI is on
+    // if it was left on. A benchmark, a replay or a recording has the desktop's alone.
+    if (startup_benchmark_zip[0] || startup_replay_path[0] || startup_record_path[0]) console.available = false;
+    else if (!console.interface_given) console.active = !console_ui::opens_full_gui(*this);
+#endif
+    if (console.active && !console.windowed) console.windowed = console_ui::opens_windowed(*this);
+    if (console.active) {
+        // A launch with a game is that game's system: the session is its emulator, and leaving the
+        // game ends it.
+        jsm::systems launched{};
+        bool has_launch = startup_has_load;
+        if (has_launch) launched = startup_load_system;
+        else if (startup_machine_path[0]) {
+            machine_bundle_manifest manifest;
+            has_launch = read_machine_bundle(startup_machine_path, manifest);
+            launched = manifest.system;
+        }
+        if (has_launch) {
+            console.quit_with_game = true;
+            const hardware_catalog &catalog = get_hardware_catalog();
+            const core_mode_description *mode = catalog.find_core_mode(launched);
+            if (!console.scoped() && mode) console.set_scope(mode->id.value);
+        }
+        fullscreen_mode = !console.windowed;
+    }
+}
+
+void imgui_emusyne_app::do_setup_onstart()
+{
+    // Resolve the profile mode from disk before any UI (this runs in main() before SDL/ImGui exist): prefer
+    // a portable ini in the cwd, else the installed per-OS ini; load from whichever exists. If neither, defer
+    // the load and let render_first_run_modal() pick a mode + create the ini on first launch.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(settings.portable_ini_path(), ec) && !ec) {
+        settings.set_profile_mode(AppSettings::ProfileMode::Portable);
+        settings.load();
+        apply_compatibility_settings(settings);
+    } else if (fs::exists(settings.installed_ini_path(), ec) && !ec) {
+        settings.set_profile_mode(AppSettings::ProfileMode::Installed);
+        settings.load();
+        apply_compatibility_settings(settings);
+    } else {
+#if defined(__ANDROID__)
+        // An app keeps its settings in its own folder: there is no other place to choose.
+        settings.set_profile_mode(AppSettings::ProfileMode::Installed);
+        settings.load();
+        apply_compatibility_settings(settings);
+#else
+        needs_first_run = true; // nothing on disk yet -- settings stay at in-memory defaults until the pick
+#endif
+    }
+    // "Async workers": configure the shared pool BEFORE any client lazily starts it (resizing a live pool
+    // would break per-worker state like the SH4 JIT's async_ctxs). -1 auto / 0 off / N explicit.
+    g_work_pool.configure(settings.get_setting_int("async_workers", -1));
+    fullscreen_mode = settings.get_fullscreen();
+    show_save_manager = settings.get_show_save_manager();
+    show_media = settings.get_show_media();
+
+    debugger_cols[0] = (char *)malloc(debugger_col_sizes[0]);
+    debugger_cols[1] = (char *)malloc(debugger_col_sizes[1]);
+    debugger_cols[2] = (char *)malloc(debugger_col_sizes[2]);
+}
+
+
+int imgui_emusyne_app::do_setup_before_mainloop()
+{
+    //which = jsm::systems::ATARI2600;
+    //which = jsm::systems::GBC;
+    //which = jsm::systems::APPLEIIe;
+    //which = jsm::systems::DMG;
+    //which = jsm::systems::PS1;
+    //which = jsm::systems::SMS2;
+    //which = jsm::systems::GG;
+    //which = jsm::systems::ZX_SPECTRUM_48K;
+    //which = jsm::systems::ZX_SPECTRUM_128K;
+    //which = jsm::systems::SG1000;
+    //which = jsm::systems::MAC512K;
+    //which = jsm::systems::MACPLUS_1MB;
+    //which = jsm::systems::DREAMCAST;
+    //which = jsm::systems::GBA;
+    //which = jsm::systems::SNES;
+    //which = jsm::systems::COSMAC_VIP;
+    //which = jsm::systems::GENESIS_USA;
+    //which = jsm::systems::MEGADRIVE_PAL;
+    //which = jsm::systems::NDS;
+    //which = jsm::systems::TURBOGRAFX16;
+    //which = jsm::systems::NES;
+    //which = jsm::systems::COMMODORE64;
+    //which = jsm::systems::GALAKSIJA;
+    //which = jsm::systems::CASIO_PV1000;
+    //which = jsm::systems::NEOGEO_AES;
+    //dbg_enable_trace();
+
+    if (startup_benchmark_zip[0]) { // --benchmark <zip>: standardized run, quit when done
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        // Automated benchmark runs must not inherit the user's saved fullscreen preference:
+        // it takes over the desktop and changes the presentation path relative to the canonical
+        // windowed benchmark configuration.  Keep the preference itself untouched so an ordinary
+        // interactive launch still restores the user's chosen mode.
+        fullscreen_mode = false;
+        start_benchmark(startup_benchmark_zip, /*exit_on_end=*/true);
+        if (el1_requested && (!jsm::el1_system(which) ||
+                              (which == jsm::systems::DREAMCAST && !el1::dc_resident_ready)))
+            el1_requested = false;
+        if (el1_requested) {
+            const bool supported = jsm::pc_system(which) || which == jsm::systems::XBOX ||
+                (which == jsm::systems::DREAMCAST && el1::dc_resident_ready &&
+                 !bench_spec.render_off);
+            if (!benchmark_mode || !supported || !fsys || !fsys->sys || dbg.do_debug) {
+                std::fprintf(stderr, "[el1-gui] requires a PC or Xbox replay or a rendered DC replay, without debugger stepping\n");
+                return -1;
+            }
+            gui_mt = true;
+        }
+        return benchmark_mode ? 0 : -1; // armed -> run the main loop; failed/aborted -> exit
+    }
+    if (startup_machine_path[0]) {
+        if (startup_record_path[0] && startup_rtc_epoch < 0)
+            startup_rtc_epoch = static_cast<i64>(std::time(nullptr));
+        load_machine_bundle(startup_machine_path);
+        return 0; // keep the GUI alive so bundle/BIOS errors can be presented normally
+    }
+    if (startup_has_load) {
+        which = startup_load_system;
+        if (!gui_core_mode_enabled(which, settings)) {
+            if (refuse_off_on_host(which)) return 0; // the GUI stays up to say how to turn it on
+            std::fprintf(stderr,
+                         "Startup core mode is disabled in Settings > Experimental Cores\n");
+            return -1;
+        }
+        if (!check_required_bios_or_warn(which))
+            return 0;
+        // As File → Load: an Xbox game disc opens in the most recently used Xbox machine, unless a
+        // hard disk (--resource hard_disk=...) or a replay says otherwise; with none, Play asks
+        // which disk (do_play).
+        if (which == jsm::systems::XBOX && !startup_replay_path[0] && !startup_load_folder &&
+            std::none_of(startup_resource_bindings.begin(), startup_resource_bindings.end(),
+                         [](const auto &binding) { return binding.first == "hard_disk"; }) &&
+            xbox_game_media(startup_load_path)) {
+            const std::string machine = recent_machine_for(which);
+            if (!machine.empty()) {
+                load_machine_bundle(machine.c_str(), startup_load_path);
+                return 0;
+            }
+        }
+        fsys = create_fsys();
+        fsys->bios_source = bios_get_sources(which, settings);
+        machine_construction_request replay_construction;
+        bool has_replay_construction = false;
+        input_record_header replay_header;
+        if (startup_replay_path[0]) { // --replay: load the recording, pin RTC to its seed
+            if (read_input_record(startup_replay_path, replay_header, replay_body)) {
+                configuration_error error;
+                if (!input_record_machine_construction_request(
+                            replay_header, replay_construction, error)
+                    || !replay_construction.mode
+                    || replay_construction.mode->system != which) {
+                    std::fprintf(stderr,
+                                 "\n--replay: machine construction mismatch: %s\n",
+                                 error.message.c_str());
+                    return -1;
+                }
+                has_replay_construction = true;
+                replaying = true;
+                replay_source_path = startup_replay_path;
+                if (replay_header.rtc_epoch >= 0)
+                    startup_rtc_epoch = replay_header.rtc_epoch;
+                printf("\n--replay: %s -> %zu input runs, rtc %lld\n", startup_replay_path,
+                       replay_body.size(), (long long)startup_rtc_epoch);
+            } else {
+                printf("\n--replay: cannot read %s\n", startup_replay_path);
+                return -1;
+            }
+        }
+        if (startup_record_path[0] && startup_rtc_epoch < 0)
+            startup_rtc_epoch = static_cast<i64>(std::time(nullptr));
+        if (has_replay_construction)
+            apply_recorded_resource_binding_overrides(fsys, replay_header, startup_load_path, startup_replay_path);
+        else if (!startup_resource_bindings.empty())
+            fsys->set_resource_binding_overrides(startup_resource_bindings);
+        fsys->pinned_rtc_epoch = startup_rtc_epoch; // --record: pin RTC BEFORE setup's reset (deterministic boot)
+        if (has_replay_construction) {
+            fsys->setup_system_from_path(
+                    which, startup_load_path, startup_load_folder, &settings,
+                    &replay_construction);
+        } else {
+            fsys->setup_system_from_path(
+                    which, startup_load_path, startup_load_folder, &settings, nullptr);
+        }
+        while (fsys->is_loading()) fsys->tick_disc_load(UINT64_MAX); // no main loop yet -> finish now
+        if (const char* ck = AppSettings::sys_to_core_key(which))
+            fsys->apply_core_options(settings, ck);
+        apply_pc_execution_overrides();
+        if (has_replay_construction && !apply_recorded_hardware_topology(fsys, replay_header)) {
+            std::fprintf(stderr, "\n--replay: invalid peripheral tree\n");
+            return -1;
+        }
+        fsys->load_layout_settings(settings);
+        if (!fsys->worked) {
+            printf("\nCould not load ROM! %d", fsys->worked);
+            delete fsys;
+            fsys = nullptr;
+            return -1;
+        }
+        // A CLI-loaded game (--load / --benchmark) must also populate Recent + the per-system ROM path
+        // (get_last_dir), same as loading through the UI -- otherwise it never contributes to either, and a
+        // later --benchmark can't resolve the game by name.
+        remember_media(which, startup_load_path, startup_load_folder);
+
+        if (startup_record_path[0] && !record_begin(startup_load_path))
+            return -1;
+
+        do_play();
+        fsys->has_played_once = false;
+        fsys->setup_tracing();
+    }
+    return 0;
+}
+
+void imgui_emusyne_app::start_gui_input_recording()
+{
+    if (!fsys || !fsys->sys || !fsys->has_construction_request
+        || fsys->media_paths.empty())
+        return;
+
+    const std::string media_path = fsys->media_paths.begin()->second;
+    const jsm::systems system = fsys->sys->kind;
+    const bool is_folder =
+            std::filesystem::is_directory(media_path);
+    std::string default_name =
+            std::filesystem::path(media_path).stem().string()
+            + ".einp";
+    const char *filters[1] = {"*.einp"};
+    const char *output = tinyfd_saveFileDialog(
+            "Record deterministic input", default_name.c_str(),
+            1, filters, "Emusyne input recording");
+    if (!output || !output[0]) return;
+
+    std::string output_path(output);
+    if (std::filesystem::path(output_path).extension().empty())
+        output_path += ".einp";
+
+    gui_mt_stop();
+    gui_mt = false;
+    fsys->run_state = FSS_pause;
+    fsys_to_delete.push_back(fsys);
+    fsys = nullptr;
+    windows.num = 0;
+
+    snprintf(startup_record_path, sizeof(startup_record_path),
+             "%s", output_path.c_str());
+    startup_rtc_epoch = static_cast<i64>(std::time(nullptr));
+    load_path_for_system(system, media_path.c_str(), is_folder);
+}
+
+bool imgui_emusyne_app::record_begin(const char *media_path)
+{
+    if (!startup_record_path[0] || !fsys || !fsys->sys
+        || !fsys->has_construction_request)
+        return false;
+
+    FILE *rf = fopen(startup_record_path, "wb");
+    if (!rf) {
+        std::fprintf(stderr, "\nrecord: cannot open %s\n",
+                     startup_record_path);
+        return false;
+    }
+
+    std::vector<std::pair<std::string, int>> replaced_options;
+    const auto set_runtime_option =
+            [&](const char *key, int value) {
+        for (auto &option : fsys->sys->options) {
+            if (std::strcmp(option.key, key) == 0) {
+                replaced_options.emplace_back(key, option.value);
+                option.value = value;
+            }
+        }
+        fsys->sys->option_changed(key, value);
+    };
+    const auto restore_runtime_options = [&]() {
+        for (const auto& replaced : replaced_options) {
+            for (auto& option : fsys->sys->options)
+                if (std::strcmp(
+                            option.key, replaced.first.c_str()) == 0)
+                    option.value = replaced.second;
+            fsys->sys->option_changed(
+                    replaced.first.c_str(), replaced.second);
+        }
+    };
+    // Deterministic replay requires the asynchronous Dreamcast execution
+    // paths to remain off for the whole recording. Change the live option
+    // values before serializing the header so benchmark bundles describe
+    // the execution mode that actually produced the recording.
+    if (fsys->sys->kind == jsm::systems::DREAMCAST) {
+        set_runtime_option("sh4_jit_async", 0);
+        set_runtime_option("dc_ta_async", 0);
+    }
+
+    input_record_header header;
+    input_record_set_machine_construction(
+            header, fsys->construction_request);
+    header.rom = std::filesystem::path(media_path).filename().string();
+    header.bios_dir = fsys->bios_source.dir;
+    header.rtc_epoch = startup_rtc_epoch;
+    for (const auto &option : fsys->sys->options)
+        if (option.record && (option.value != core_option_default(which, option.key) ||
+                              (option.description && option.description->has_legacy_value)))
+            header.options.emplace_back(option.key, option.value);
+    if (fsys->machine && fsys->machine->devices) input_record_set_hardware_topology(header, *fsys->machine->devices);
+    if (fsys->machine && fsys->machine->devices) input_record_set_resource_bindings(header, *fsys->machine->devices);
+
+    if (!write_input_record_header(rf, header)) {
+        std::fprintf(stderr,
+                     "\nrecord: machine has no canonical EINP2 construction\n");
+        fclose(rf);
+        restore_runtime_options();
+        return false;
+    }
+    fflush(rf);
+    rec_file = rf;
+    record_topology = header;
+    rec_cur_rtc = -1;
+    rec_run_frames = 0;
+    rec_cur_spec.clear();
+    record_chassis_states.clear();
+    g_record_mouse_dx = 0;
+    g_record_mouse_dy = 0;
+    g_record_mouse_buttons = 0;
+
+    // Recordings cold-boot with isolated writable cards. Never read or
+    // overwrite the user's normal cards while capturing a fixture.
+    std::filesystem::path scratch_dir =
+            std::filesystem::temp_directory_path()
+            / "emusyne_rec_vmu";
+    std::error_code scratch_error;
+    std::filesystem::create_directories(scratch_dir, scratch_error);
+    // Cards mounted later in the recording (power-on's reconcile remounts its
+    // slots) are blank ones too.
+    fsys->record_scratch_dir = scratch_dir.string();
+    int blanked = 0;
+    for (physical_io_device *pio_ptr : fsys->live_pios()) {
+        physical_io_device &pio = *pio_ptr;
+        if (pio.kind != HID_REMOVABLE_STORAGE) continue;
+        const std::string scratch_path = fsys->scratch_card_path(pio);
+        if (fsys->mount_removable_storage(pio, scratch_path.c_str(), false)) blanked++;
+    }
+
+    std::printf(
+            "\nrecording input to %s (rtc epoch %lld); "
+            "async execution disabled, %d scratch card(s) mounted\n",
+            startup_record_path,
+            static_cast<long long>(startup_rtc_epoch),
+            blanked);
+    return true;
+}
+
+// Append the effective input state at this frame boundary. Controller,
+// keyboard, mouse, and touch remain ordinary PIO state; EINP merely records
+// that resolved state and replay feeds the virtual source.
+// Player 1's controls as a recording line's controller field: the held buttons, and each analog
+// axis away from rest at its value. Every value the game could read is kept: a rest-position jitter
+// the machine saw, dropped here, made the replay walk somewhere else.
+std::string imgui_emusyne_app::record_controller_field()
+{
+    std::string field;
+    const auto append = [&](std::string_view token) {
+        if (!field.empty()) field += ',';
+        field.append(token);
+    };
+    if (!fsys) return "-";
+    // Players 2-4 prefix their tokens (p2:start).
+    full_system::pio_ref *controllers[4] = {
+        &fsys->io.controller1, &fsys->io.controller2, &fsys->io.controller3, &fsys->io.controller4
+    };
+    for (int player = 0; player < 4; player++) {
+        if (!controllers[player]->vec) continue;
+        JSM_CONTROLLER &ctr = controllers[player]->get().controller;
+        char prefix[4]{};
+        if (player) snprintf(prefix, sizeof(prefix), "p%d:", player + 1);
+        for (auto &b : ctr.digital_buttons)
+            if (b.state) append(std::string(prefix) + b.name);
+        for (auto &a : ctr.analog_axes) {
+            if (a.value == a.neutral) continue;
+            char t[64];
+            snprintf(t, sizeof(t), "%s%s=%u", prefix, a.name, a.value);
+            append(t);
+        }
+    }
+    return field.empty() ? std::string("-") : field;
+}
+
+void imgui_emusyne_app::record_frame_input(unsigned nframes)
+{
+    if (!rec_file || nframes == 0) return;
+
+    std::vector<input_record_line> chassis_states;
+    if (fsys && fsys->machine && fsys->machine->devices)
+        chassis_states = input_record_chassis_state_events(*fsys->machine->devices);
+    bool wrote_chassis_state = false;
+    for (const input_record_line &state : chassis_states) {
+        const auto previous = std::find_if(record_chassis_states.begin(), record_chassis_states.end(),
+            [&](const input_record_line &candidate) {
+                return candidate.device_id == state.device_id && candidate.interface_id == state.interface_id &&
+                    candidate.control_id == state.control_id;
+            });
+        if (previous != record_chassis_states.end() && previous->control_state == state.control_state) continue;
+        if (!wrote_chassis_state) {
+            record_flush_input_run();
+            wrote_chassis_state = true;
+        }
+        write_input_record_line(static_cast<FILE *>(rec_file), state);
+    }
+    if (wrote_chassis_state) fflush(static_cast<FILE *>(rec_file));
+    record_chassis_states = std::move(chassis_states);
+
+    auto append_token = [](std::string &field, std::string_view token) {
+        if (token.empty()) return;
+        if (!field.empty()) field += ',';
+        field.append(token);
+    };
+
+    // A core that samples its controllers as each frame begins (the Xbox) leaves what it sampled.
+    std::string controller_field = latched_controller_field ? *latched_controller_field : record_controller_field();
+
+    std::string keyboard_field;
+    if (fsys && fsys->io.keyboard.vec) {
+        JSM_KEYBOARD &keyboard = fsys->io.keyboard.get().keyboard;
+        for (u32 index = 0; index < keyboard.num_keys; ++index) {
+            if (!keyboard.key_states[index]) continue;
+            append_token(keyboard_field, hid_key_token_for_jkey(keyboard.key_defs[index]));
+        }
+    }
+
+    std::string mouse_field;
+    if (g_record_mouse_dx || g_record_mouse_dy || g_record_mouse_buttons) {
+        std::string buttons;
+        if (g_record_mouse_buttons & 1) buttons += 'l';
+        if (g_record_mouse_buttons & 2) buttons += 'r';
+        if (g_record_mouse_buttons & 4) buttons += 'm';
+        mouse_field = std::to_string(g_record_mouse_dx) + "," + std::to_string(g_record_mouse_dy) + "," + buttons;
+    }
+    g_record_mouse_dx = 0;
+    g_record_mouse_dy = 0;
+    g_record_mouse_buttons = 0;
+
+    std::string spec;
+    if (fsys && fsys->io.touchscreen.vec && fsys->io.touchscreen.get().touchscreen.touch.down) {
+        const auto &touch = fsys->io.touchscreen.get().touchscreen.touch;
+        spec = "touch " + std::to_string(touch.x) + " " + std::to_string(touch.y);
+    } else if (fsys && fsys->io.mouse.vec && fsys->io.mouse.get().mouse.abs.valid) {
+        const auto &absolute = fsys->io.mouse.get().mouse.abs;
+        spec = "mouseabs " + std::to_string(absolute.x) + " " + std::to_string(absolute.y) + " " +
+            (absolute.down ? "1" : "0");
+    } else if (!keyboard_field.empty() || !mouse_field.empty()) {
+        spec = controller_field + "|" + (keyboard_field.empty() ? "-" : keyboard_field) + "|" +
+            (mouse_field.empty() ? "-" : mouse_field);
+    } else {
+        spec = controller_field;
+    }
+
+    i64 rtc = -1;
+    if (fsys && fsys->sys) fsys->sys->get_current_rtc_epoch(rtc);
+
+    if (rec_run_frames > 0 && spec == rec_cur_spec && rtc == rec_cur_rtc) {
+        rec_run_frames += nframes; // extend the open run
+        return;
+    }
+    record_flush_input_run();
+    rec_cur_spec = spec; rec_cur_rtc = rtc; rec_run_frames = nframes;
+}
+
+void imgui_emusyne_app::record_flush_input_run()
+{
+    if (!rec_file || rec_run_frames == 0) return;
+    input_record_line line;
+    line.spec = rec_cur_spec;
+    line.nframes = rec_run_frames;
+    line.rtc_epoch = rec_cur_rtc;
+    write_input_record_line(static_cast<FILE *>(rec_file), line);
+    fflush(static_cast<FILE *>(rec_file));
+    rec_run_frames = 0;
+    rec_cur_spec.clear();
+    rec_cur_rtc = -1;
+}
+
+void imgui_emusyne_app::record_finish()
+{
+    latched_controller_field.reset();
+    if (fsys) fsys->record_scratch_dir.clear();
+    if (!rec_file) return;
+    record_flush_input_run();
+    fclose((FILE *)rec_file);
+    rec_file = nullptr;
+    record_topology = {};
+    record_chassis_states.clear();
+    g_record_mouse_dx = 0;
+    g_record_mouse_dy = 0;
+    g_record_mouse_buttons = 0;
+    printf("\nrecording saved to %s\n", startup_record_path);
+    startup_record_path[0] = 0;
+
+    if (fsys && fsys->sys
+        && fsys->sys->kind == jsm::systems::DREAMCAST) {
+        const char *core_key =
+                AppSettings::sys_to_core_key(fsys->sys->kind);
+        for (const char *key
+                : {"sh4_jit_async", "dc_ta_async"}) {
+            const int value = settings.get_core_option(
+                    core_key, key,
+                    core_option_default(fsys->sys->kind, key));
+            for (auto &option : fsys->sys->options)
+                if (std::strcmp(option.key, key) == 0)
+                    option.value = value;
+            fsys->sys->option_changed(key, value);
+        }
+    }
+}
+
+managed_window *imgui_emusyne_app::register_managed_window(u32 id, enum managed_window_kind kind, const char *name, u32 default_enabled)
+{
+    if (windows.num > 0) {
+        for (u32 i = 0; i < windows.num; i++) {
+            managed_window *mw = &windows.items[i];
+            if (mw->id == id) {
+                return mw;
+            }
+        }
+    }
+    managed_window *out = &windows.items[windows.num];
+    windows.num++;
+    out->id = id;
+    out->kind = kind;
+    // Default debug cost from the kind: the CPU instruction-stream views are inherently HEAVY (they need
+    // per-instruction tracing). Everything else defaults LIGHT; per-view callers (image views) override this
+    // from the view's own cost so a view can be light on one core and heavy on another.
+    out->debug_cost = (kind == mwk_debug_trace || kind == mwk_debug_disassembly || kind == mwk_debug_source_list)
+                          ? DVCOST_HEAVY : DVCOST_LIGHT;
+    snprintf(out->ini_key, sizeof(out->ini_key), "w_%08x", id);
+    snprintf(out->name, sizeof(out->name), "%s", name);
+    const char *core_key = AppSettings::sys_to_core_key(which);
+    out->enabled = settings.get_debug_window_open(core_key, out->ini_key, default_enabled != 0) ? 1 : 0;
+    return out;
+}
+
+// Master debug toggle. First press: remember which debug windows are open + the heavy-trace state, then
+// close them all and turn tracing off (so the core drops back to its fast path). Next press: reopen exactly
+// those windows and restore the trace state. A one-key "kill all debug / bring it all back" switch.
+void imgui_emusyne_app::toggle_all_debug()
+{
+    if (debug_suspended) {
+        for (u32 s = 0; s < debug_stash_count; s++)
+            for (u32 i = 0; i < windows.num; i++)
+                if (windows.items[i].id == debug_stash_ids[s]) { set_managed_window_enabled(&windows.items[i], true); break; }
+        if (debug_stash_trace && !dbg.do_debug) dbg_enable_trace();
+        debug_suspended = false;
+        debug_stash_count = 0;
+    } else {
+        debug_stash_count = 0;
+        for (u32 i = 0; i < windows.num; i++)
+            if (windows.items[i].enabled && windows.items[i].kind >= mwk_debug_console && debug_stash_count < MAX_MANAGED_WINDOWS)
+                debug_stash_ids[debug_stash_count++] = windows.items[i].id;
+        debug_stash_trace = dbg.do_debug;
+        for (u32 i = 0; i < windows.num; i++)
+            if (windows.items[i].kind >= mwk_debug_console)
+                set_managed_window_enabled(&windows.items[i], false);
+        if (dbg.do_debug) dbg_disable_trace();
+        debug_suspended = true;
+    }
+}
+
+void imgui_emusyne_app::set_managed_window_enabled(managed_window *mw, bool enabled)
+{
+    if (!mw) return;
+    u32 new_enabled = enabled ? 1 : 0;
+    if (mw->enabled == new_enabled) return;
+    mw->enabled = new_enabled;
+
+    const char *core_key = AppSettings::sys_to_core_key(which);
+    settings.set_debug_window_open(core_key, mw->ini_key, enabled);
+}
+
+bool imgui_emusyne_app::begin_managed_window(managed_window *mw, const char *name, ImGuiWindowFlags flags)
+{
+    bool open = mw && mw->enabled;
+    bool visible = ImGui::Begin(name, &open, flags);
+    if (mw && (mw->enabled != (open ? 1u : 0u)))
+        set_managed_window_enabled(mw, open);
+    return visible;
+}
+
+void imgui_emusyne_app::start_machine_import(
+    std::string source, std::string destination, std::string slot_id, u64 disk_size)
+{
+    if (machine_import.worker.joinable()) machine_import.worker.join();
+    machine_import.source = std::move(source);
+    machine_import.destination = std::move(destination);
+    machine_import.slot_id = std::move(slot_id);
+    machine_import.disk_size = disk_size;
+    machine_import.error.clear();
+    machine_import.bytes_copied.store(0);
+    machine_import.cancel.store(false);
+    machine_import.done.store(false);
+    machine_import.succeeded.store(false);
+    machine_import.active = true;
+    machine_import.worker = std::thread([this] {
+        const bool succeeded = import_machine_container(machine_import.source, machine_import.destination,
+            &machine_import.bytes_copied, &machine_import.cancel, machine_import.error);
+        machine_import.succeeded.store(succeeded);
+        machine_import.done.store(true, std::memory_order_release);
+    });
+}
+
+bool imgui_emusyne_app::tick_machine_import()
+{
+    if (!machine_import.active) return false;
+    const float progress = machine_import.disk_size
+        ? static_cast<float>(machine_import.bytes_copied.load()) / static_cast<float>(machine_import.disk_size) : 0;
+    const std::string label = std::filesystem::path(machine_import.destination).filename().string();
+    bool cancel_pressed = draw_load_progress_bar(progress, label.c_str(), "Creating");
+    for (int p = 0; p < gp::count(); ++p) cancel_pressed |= gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST);
+    if (cancel_pressed) machine_import.cancel.store(true);
+    if (!machine_import.done.load(std::memory_order_acquire)) return true;
+
+    if (machine_import.worker.joinable()) machine_import.worker.join();
+    machine_import.active = false;
+    const bool cancelled = machine_import.cancel.load();
+    const bool succeeded = machine_import.succeeded.load();
+    if (cancelled) {
+        std::error_code error;
+        std::filesystem::remove(machine_import.destination, error);
+        fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
+        return true;
+    }
+    if (!succeeded) {
+        fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
+        tinyfd_messageBox("Could not import hard disk", machine_import.error.c_str(), "ok", "error", 0);
+        return true;
+    }
+    if (!fsys->bind_launch_resource(machine_import.slot_id, machine_import.destination.c_str(), CAP_power_on,
+        false, false)) {
+        fsys->bind_launch_resource(machine_import.slot_id, machine_import.source.c_str(), CAP_power_on, false, false);
+        tinyfd_messageBox("Could not attach machine", "The imported disk could not be attached.", "ok", "error", 0);
+        return true;
+    }
+    remember_media_directory(settings, fsys->sys->kind, machine_import.destination.c_str());
+    do_play();
+    return true;
+}
+
+std::string imgui_emusyne_app::own_xbox_machine_path(const AppSettings &settings)
+{
+    std::string saves = settings.get_saves_dir();
+    if (saves.empty()) saves = AppSettings::default_saves_dir();
+    return (std::filesystem::path(saves) / AppSettings::sys_to_core_key(jsm::systems::XBOX) / "Xbox.qcow2").string();
+}
+
+#if EMUSYNE_HAS_CORE(xbox)
+
+// A new hard disk at path (XBOX::new_disk's contents in a sparse .qcow2), noted as one Emusyne made.
+static bool make_xbox_disk(AppSettings &settings, const std::string &path, std::string &error)
+{
+    std::vector<disk_piece> pieces;
+    if (!XBOX::new_disk(XBOX::stamps_at(std::time(nullptr)), pieces, error) ||
+        !qcow2_host::create_disk(path, XBOX::new_disk_bytes, pieces, error)) {
+        std::fprintf(stderr, "[xbox] the new hard disk was not made: %s\n", error.c_str());
+        error = "The hard disk could not be made: " + error + ".";
+        return false;
+    }
+    std::fprintf(stderr, "[xbox] a new hard disk: %s\n", path.c_str());
+    settings.note_xbox_disk_made(path);
+    return true;
+}
+
+static std::string disk_size_text(u64 bytes)
+{
+    constexpr u64 gib = u64(1) << 30;
+    char text[32];
+    if (bytes < gib) std::snprintf(text, sizeof text, "%lluMB", static_cast<unsigned long long>(bytes >> 20));
+    else if (bytes % gib == 0) std::snprintf(text, sizeof text, "%lluGB", static_cast<unsigned long long>(bytes / gib));
+    else std::snprintf(text, sizeof text, "%.1fGB", static_cast<double>(bytes) / static_cast<double>(gib));
+    return text;
+}
+
+static std::string pick_xbox_machine_path(const char *title, const std::string &suggested, u64 bytes,
+                                          std::string &error)
+{
+    std::error_code fs_error;
+    std::filesystem::create_directories(std::filesystem::path(suggested).parent_path(), fs_error);
+    std::filesystem::path path(suggested);
+    if (!host_is_steam_deck()) {
+        const char *patterns[]{"*.qcow2"};
+        const char *picked = tinyfd_saveFileDialog(title, suggested.c_str(), 1, patterns, "Xbox hard disk (.qcow2)");
+        if (!picked || !picked[0]) return {};
+        path = picked;
+        if (path.extension() != ".qcow2") path.replace_extension(".qcow2");
+    }
+    if (std::filesystem::exists(path, fs_error)) {
+        error = "There is already a file called " + path.filename().string() + " there. Pick a new name.";
+        return {};
+    }
+    const std::filesystem::space_info space = std::filesystem::space(path.parent_path(), fs_error);
+    if (!fs_error && space.available < bytes) {
+        error = "That drive has " + disk_size_text(space.available) + " free, and the hard disk needs " +
+                disk_size_text(bytes) + ".";
+        return {};
+    }
+    return path.string();
+}
+#endif
+
+static bool machine_disk_slot(full_system *fsys, std::string &slot_id, std::string &path)
+{
+    slot_id.clear();
+    path.clear();
+    if (!fsys || !fsys->machine || !fsys->machine->devices || !fsys->construction_request.mode) return false;
+    const hardware_catalog &catalog = get_hardware_catalog();
+    for (const resource_reference_description &reference : fsys->construction_request.mode->launch_resources) {
+        const resource_description *resource = catalog.find_resource(reference.device_type_id, reference.resource_id);
+        if (!resource || resource->kind != RK_block_storage || resource->bind_phase != CAP_power_on ||
+            !resource->writable || !resource->map_host_file)
+            continue;
+        slot_id = std::string(reference.id.value);
+        if (const resource_binding_instance *binding = fsys->machine->devices->find_resource_binding(reference.id))
+            path = binding->backing_path;
+        return true;
+    }
+    return false;
+}
+
+static std::string machine_game_disc(const imgui_emusyne_app &app)
+{
+    const full_system *fsys = app.fsys;
+    if (!fsys || !fsys->machine || !fsys->machine->devices || !fsys->construction_request.mode) return {};
+    for (const resource_reference_description &reference : fsys->construction_request.mode->launch_resources) {
+        const resource_binding_instance *binding = fsys->machine->devices->find_resource_binding(reference.id);
+        if (binding && !binding->backing_path.empty() && app.xbox_game_media(binding->backing_path.c_str()))
+            return binding->backing_path;
+    }
+    return {};
+}
+
+const char *imgui_emusyne_app::xbox_disk_choice_text(bool change)
+{
+    return change
+        ? "This game plays on the hard disk Emusyne made. To play your xemu saves, use xemu's hard disk "
+          "(.qcow2) instead. The game starts again on that disk; this one is kept."
+        : "This Xbox has no hard disk yet. Emusyne can make one with a small dashboard that starts your "
+          "games: that is all you need to play. It takes up little space on your drive.\n\nTo keep playing "
+          "your xemu saves, use xemu's hard disk (.qcow2) instead.";
+}
+
+const char *imgui_emusyne_app::xbox_disk_answer_label(xbox_disk_answer answer, bool change)
+{
+    switch (answer) {
+    case xbox_disk_answer::new_or_keep:
+        return change ? "Keep this hard disk" : "Make a new hard disk";
+    case xbox_disk_answer::use_xemu: return "Use an xemu hard disk (.qcow2)…";
+    case xbox_disk_answer::cancel: return "Cancel";
+    }
+    return "";
+}
+
+bool imgui_emusyne_app::can_change_xbox_disk() const
+{
+    std::string slot, path;
+    return which == jsm::systems::XBOX && machine_disk_slot(fsys, slot, path) && !path.empty() &&
+           settings.xbox_disk_made_here(path) && !machine_game_disc(*this).empty();
+}
+
+void imgui_emusyne_app::open_xbox_disk_change()
+{
+    xbox_disk_choice = {};
+    xbox_disk_choice.change = true;
+    xbox_disk_choice.media = machine_game_disc(*this);
+    xbox_disk_choice.open = !xbox_disk_choice.media.empty();
+}
+
+void imgui_emusyne_app::answer_xbox_disk_choice(xbox_disk_answer answer)
+{
+    auto &choice = xbox_disk_choice;
+    choice.error.clear();
+#if EMUSYNE_HAS_CORE(xbox)
+    if (answer == xbox_disk_answer::cancel || (answer == xbox_disk_answer::new_or_keep && choice.change) || !fsys) {
+        choice.open = false;
+        return;
+    }
+    if (answer == xbox_disk_answer::new_or_keep) {
+        const std::string own = own_xbox_machine_path(settings);
+        std::error_code exists_error;
+        const bool reuse = host_is_steam_deck() && std::filesystem::exists(own, exists_error);
+        // A new disk holds only its partitions' tables and the dashboard: a few MB.
+        const std::string path = reuse ? own
+            : pick_xbox_machine_path("Save the new Xbox hard disk", own, u64(64) << 20, choice.error);
+        if (path.empty()) return;
+        if (!reuse && !make_xbox_disk(settings, path, choice.error)) return;
+        choice.open = false;
+        xbox_disk_override = path;
+        do_play();
+        return;
+    }
+    // xemu's disk, played in place: what Emusyne writes, xemu finds, and the reverse. The dialog opens
+    // where the Xbox's game discs are (never its BIOS or hard-disk folder): the disc being started,
+    // else the most recent Xbox disc, else the console interface's Xbox games folder.
+    std::string disc = choice.media.empty() ? machine_game_disc(*this) : choice.media;
+    for (const RecentEntry &entry : settings.get_recent()) {
+        if (!disc.empty()) break;
+        if (entry.system == jsm::systems::XBOX && xbox_game_media(entry.path.c_str())) disc = entry.path;
+    }
+    if (disc.empty()) disc = settings.get_console_value("folder.xbox");
+    const std::string start = existing_dialog_dir(disc, true);
+    const char *patterns[]{"*.qcow2"};
+    const char *picked =
+        tinyfd_openFileDialog("Use an xemu hard disk", start.c_str(), 1, patterns, "xemu hard disk (.qcow2)", 0);
+    if (!picked || !picked[0]) return;
+    const std::string source = picked;
+    if (!machine_container::is_qcow2(source)) {
+        choice.error = "That file is not a .qcow2 hard disk.";
+        return;
+    }
+    if (!tinyfd_messageBox("Use an xemu hard disk",
+            "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, "
+            "choose Cancel, make a copy of it, and use the copy.\n\n"
+            "Close xemu first: a disk cannot be open in both.\n\n"
+            "The save states xemu keeps in the disk stay as they are.\n\n"
+            "Saves that cannot be copied to another console are signed with the key in the console EEPROM. "
+            "For them, put the eeprom.bin from xemu in your Xbox BIOS folder before you start.",
+            "okcancel", "warning", 0))
+        return;
+    std::fprintf(stderr, "[xbox] playing on xemu's hard disk in place: %s\n", source.c_str());
+    choice.open = false;
+    xbox_disk_override = source;
+    if (choice.change) {
+        console.leave_menu();
+        do_power_off(false);
+        pending_xbox_launch = choice.media;
+    } else {
+        do_play();
+    }
+#else
+    (void)answer;
+    choice.open = false;
+#endif
+}
+
+void imgui_emusyne_app::render_xbox_disk_choice()
+{
+    if (console.active) {
+        console.render_xbox_disk_choice(*this);
+        return;
+    }
+    if (!xbox_disk_choice.open) return;
+    ImGui::OpenPopup("Xbox hard disk");
+    if (!ImGui::BeginPopupModal("Xbox hard disk", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const bool change = xbox_disk_choice.change;
+    const float width = ImGui::GetFontSize() * 30.0f;
+    ImGui::PushTextWrapPos(width);
+    ImGui::TextUnformatted(xbox_disk_choice_text(change));
+    if (!xbox_disk_choice.error.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.3f, 1.0f), "%s", xbox_disk_choice.error.c_str());
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
+    for (const xbox_disk_answer answer : {xbox_disk_answer::new_or_keep, xbox_disk_answer::use_xemu,
+                                          xbox_disk_answer::cancel}) {
+        if (change && answer == xbox_disk_answer::cancel) continue;
+        if (ImGui::Button(xbox_disk_answer_label(answer, change), ImVec2(width, 0))) {
+            answer_xbox_disk_choice(answer);
+            break;
+        }
+    }
+    if (!xbox_disk_choice.open) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void imgui_emusyne_app::do_play()
+{
+    if (!fsys || !fsys->machine || !fsys->machine->devices) return;
+    // Refuse to start a machine whose media could not be found. Booting anyway produces a
+    // symptom far from the cause -- an empty drive and "Invalid system disk" -- and hides the
+    // fact that the machine was never assembled as configured.
+    if (fsys->machine->devices->power_state() == SPS_off && !fsys->missing_resources.empty()) {
+        std::string detail = "This machine is configured with media that could not be found:\n\n";
+        for (const std::string &entry : fsys->missing_resources) detail += "  " + entry + "\n";
+        detail += "\nAttach the missing media, or point the slot at a file that exists.";
+        std::fprintf(stderr, "[machine] refusing to power on: %zu missing resource(s)\n",
+                     fsys->missing_resources.size());
+        tinyfd_messageBox("Missing media", detail.c_str(), "ok", "error", 0);
+        return;
+    }
+    if (fsys->machine->devices->power_state() == SPS_off) {
+        if (fsys->machine_bundle_id.empty() && fsys->construction_request.mode) {
+            const hardware_catalog &catalog = get_hardware_catalog();
+            for (const resource_reference_description &reference : fsys->construction_request.mode->launch_resources) {
+                const resource_description *resource =
+                    catalog.find_resource(reference.device_type_id, reference.resource_id);
+                if (!resource || resource->kind != RK_block_storage || resource->bind_phase != CAP_power_on ||
+                    !resource->writable || !resource->map_host_file)
+                    continue;
+                const resource_binding_instance *binding =
+                    fsys->machine->devices->find_resource_binding(reference.id);
+#if EMUSYNE_HAS_CORE(xbox)
+                if ((!binding || binding->backing_path.empty()) && which == jsm::systems::XBOX) {
+                    // The disk chosen just now, else the one the Xbox last played on, else its own.
+                    std::string path = std::move(xbox_disk_override);
+                    xbox_disk_override.clear();
+                    std::error_code exists_error;
+                    if (path.empty()) {
+                        path = settings.get_xbox_hard_disk();
+                        if (!path.empty() && !std::filesystem::exists(path, exists_error)) {
+                            std::fprintf(stderr, "[xbox] the hard disk it last played on is gone: %s\n", path.c_str());
+                            path.clear();
+                        }
+                    }
+                    if (path.empty()) path = own_xbox_machine_path(settings);
+                    if (!std::filesystem::exists(path, exists_error)) {
+#if defined(__ANDROID__)
+                        std::string error;
+                        if (!make_xbox_disk(settings, path, error)) {
+                            tinyfd_messageBox("Could not create the Xbox hard disk", error.c_str(), "ok", "error", 0);
+                            return;
+                        }
+#else
+                        xbox_disk_choice = {};
+                        xbox_disk_choice.open = true;
+                        return;
+#endif
+                    }
+                    if (!fsys->bind_launch_resource(reference.id.value, path.c_str(), CAP_power_on, false, false)) {
+                        const std::string detail =
+                            fsys->media_refusal.empty() ? path : path + "\n\n" + fsys->media_refusal + ".";
+                        tinyfd_messageBox("Could not attach the Xbox hard disk", detail.c_str(), "ok", "error", 0);
+                        return;
+                    }
+                    if (!fsys->bench_isolate_saves) settings.set_xbox_hard_disk(path);
+                    break;
+                }
+#endif
+                if (!binding || binding->backing_path.empty()) continue;
+                u64 disk_offset{};
+                u64 disk_size{};
+                // A container's disk and a QCOW2 (xemu's) are written in place; a raw disk is imported
+                // into a new machine, whose disk keeps what the machine writes. An Xbox's .qcow2 keeps
+                // no machine bundle: its games play on it from now on.
+                if (machine_container::is_qcow2(binding->backing_path)) {
+                    if (which == jsm::systems::XBOX && !fsys->bench_isolate_saves)
+                        settings.set_xbox_hard_disk(binding->backing_path);
+                    break;
+                }
+                if (machine_container_disk_region(binding->backing_path, disk_offset, disk_size)) break;
+                const std::string source = binding->backing_path;
+                const std::string container = machine_container::extension;
+                const std::string pattern = "*" + container;
+                std::filesystem::path default_path(source);
+                default_path.replace_extension(container);
+                const char *patterns[]{pattern.c_str()};
+                const char *chosen = tinyfd_saveFileDialog("Name this machine", default_path.string().c_str(), 1,
+                    patterns, "Emusyne machine");
+                if (!chosen || !chosen[0]) return;
+                std::filesystem::path destination(chosen);
+                if (destination.extension() != container) destination.replace_extension(container);
+
+                if (!fsys->eject_launch_resource(reference.id.value, CAP_power_on, false)) return;
+                std::error_code size_error;
+                const u64 source_size = machine_container::import_bytes(source);
+                if (size_error || !source_size) {
+                    fsys->bind_launch_resource(reference.id.value, source.c_str(), CAP_power_on, false, false);
+                    tinyfd_messageBox("Could not import hard disk", "The source disk size could not be read.",
+                        "ok", "error", 0);
+                    return;
+                }
+                start_machine_import(source, destination.string(), std::string(reference.id.value), source_size);
+                return;
+            }
+        }
+        const bool had_bundle = !fsys->machine_bundle_id.empty();
+        if (!had_bundle && fsys->establish_machine_bundle(settings)) {
+            fsys->close_persistent_storage();
+            if (const char *core_key = AppSettings::sys_to_core_key(which))
+                fsys->apply_core_options(settings, core_key);
+        }
+        if (!fsys->machine_bundle_id.empty()) {
+            fsys->persist_machine_bundle();
+            settings.push_recent_machine(fsys->machine_bundle_path.c_str());
+            if (!had_bundle) settings.note_used(which, fsys->machine_bundle_path.c_str());
+        }
+        if (!fsys->media_notes.empty()) {
+            std::string detail;
+            for (const std::string &note : fsys->media_notes) detail += note + "\n";
+            detail += "\nThe machine runs, and what it writes to this disk lasts until the machine closes.";
+            tinyfd_messageBox("Hard disk not written", detail.c_str(), "ok", "warning", 0);
+            fsys->media_notes.clear();
+        }
+        session_error error;
+        if (!fsys->machine->devices->power_on(error)) {
+            std::fprintf(stderr, "\nCould not power on emulation session: %s\n", error.message.c_str());
+            return;
+        }
+    }
+    fsys->run_state = FSS_play;
+    dbg_unbreak();
+    // Lock all streams and mark that we need to prime after the first frame.
+    // The audio callback outputs silence until prime_and_unlock() is called.
+    fsys->audio.lock_all();
+    audio_needs_prime = true;
+}
+
+void imgui_emusyne_app::do_power_off(bool keep_machine)
+{
+    if (!fsys || !fsys->machine || !fsys->machine->devices ||
+        fsys->machine->devices->power_state() == SPS_off)
+        return;
+    const bool ran_resident = el1_installed;
+    gui_mt_stop();
+    gui_mt = false;
+    fsys->run_state = FSS_pause;
+    fsys->audio.lock_all();
+    fsys->sync_persistent_storage(true);
+    fsys->machine->devices->power_off();
+    // A powered-off machine drives nothing, so without this the last frame it happened to draw
+    // stayed on the panel indefinitely, looking like a running-but-frozen guest.
+    fsys->blank_display();
+    // Also hand the mouse back: capture on a dead machine just traps the host cursor,
+    // and a guest-initiated (APM) power-off would otherwise leave it stuck captured.
+    release_input_capture();
+    fsys->persist_machine_bundle();
+    audio_needs_prime = false;
+#if defined(_WIN32)
+    // A machine that ran in the resident VM powers on again as a new one in a new VM (the last VM
+    // went as its emulation thread ended): the memory it mapped there went with that VM, and a new
+    // machine has none. One about to be closed or replaced is not built again.
+    if (keep_machine && ran_resident && !el1_installed) {
+        const machine_construction_request request = fsys->construction_request;
+        rebuild_powered_off_machine(request);
+    }
+#endif
+}
+
+bool imgui_emusyne_app::reconfigure_powered_off_machine(std::string_view field_id, std::string_view value)
+{
+    if (!fsys || !fsys->machine || !fsys->machine->devices || !fsys->construction_request.mode ||
+        fsys->machine->devices->power_state() != SPS_off)
+        return false;
+
+    configuration_error error;
+    configuration_assignment replacement;
+    if (!make_configuration_assignment(*fsys->construction_request.mode, {field_id}, value, replacement, error))
+        return false;
+    std::vector<configuration_assignment> assignments =
+        configuration_assignments_from_resolved(fsys->construction_request.configuration);
+    bool replaced{};
+    for (configuration_assignment &assignment : assignments) {
+        if (assignment.field_id != replacement.field_id) continue;
+        assignment = replacement;
+        replaced = true;
+        break;
+    }
+    if (!replaced) assignments.push_back(replacement);
+
+    machine_construction_request request;
+    if (!make_machine_construction_request(get_hardware_catalog(), fsys->construction_request.family->id,
+        fsys->construction_request.mode->id, assignments, request, error))
+        return false;
+    rebuild_powered_off_machine(request);
+    return true;
+}
+
+void imgui_emusyne_app::rebuild_powered_off_machine(const machine_construction_request &request)
+{
+    peripheral_profile peripherals;
+    session_error profile_error;
+    const bool have_peripherals =
+        fsys->machine->devices->capture_peripheral_profile(fsys->machine->root_device_id, peripherals, profile_error);
+    std::vector<std::pair<std::string, std::string>> bindings;
+    for (const resource_binding_instance &binding : fsys->machine->devices->resource_bindings())
+        bindings.emplace_back(binding.slot_id, binding.backing_path);
+
+    const std::string bundle_id = fsys->machine_bundle_id;
+    const std::string bundle_name = fsys->machine_bundle_name;
+    const std::string bundle_path = fsys->machine_bundle_path;
+    const std::string anchor_slot = fsys->machine_anchor_slot_id;
+    const std::string anchor_path = fsys->machine_anchor_path;
+    const std::string shared_path = fsys->shared_folder_path;
+    const bool shared_read_only = !fsys->shared_folder || fsys->shared_folder->read_only;
+
+    gui_mt_stop();
+    gui_mt = false;
+    fsys->persist_machine_bundle();
+    fsys->audio.lock_all();
+    fsys_to_delete.push_back(fsys);
+    fsys = create_fsys();
+    windows.num = 0;
+    fsys->bios_source = bios_get_sources(which, settings);
+    fsys->set_resource_binding_overrides(bindings);
+    fsys->setup_system_bios_only(which, &settings, &request);
+    fsys->machine_bundle_id = bundle_id;
+    fsys->machine_bundle_name = bundle_name;
+    fsys->machine_bundle_path = bundle_path;
+    fsys->machine_anchor_slot_id = anchor_slot;
+    fsys->machine_anchor_path = anchor_path;
+    if (have_peripherals) fsys->apply_peripheral_profile(peripherals);
+    if (const char *core_key = AppSettings::sys_to_core_key(which))
+        fsys->apply_core_options(settings, core_key);
+    if (!shared_path.empty()) fsys->mount_shared_folder(shared_path.c_str(), shared_read_only);
+    fsys->load_layout_settings(settings);
+    fsys->persist_machine_bundle();
+    invalidate_save_manager_cache();
+}
+
+void imgui_emusyne_app::close_machine()
+{
+    if (!fsys) return;
+    gui_mt_stop(); gui_mt = false; // MT: join the emu worker BEFORE the core it references is torn down
+    release_input_capture();
+    fsys->audio.lock_all(); // silence now; the device is torn down at reap (deferred a frame)
+    fsys_to_delete.push_back(fsys); // deferred destroy (reap_fsys, next frame after GPU idle)
+    fsys = nullptr;
+}
+
+bool imgui_emusyne_app::guest_has_keyboard() const {
+    return g_keyboard_captured && fsys && fsys->io.keyboard.vec;
+}
+
+bool imgui_emusyne_app::guest_has_mouse() const { return g_mouse_captured; }
+
+void imgui_emusyne_app::do_pause()
+{
+    if (!fsys) return;
+    bool was_playing = (fsys->run_state == FSS_play);
+    fsys->run_state = FSS_pause;
+    audio_needs_prime = false;
+    // Fade out over ~5 callback periods (~83 ms at 60 fps) to avoid clicks.
+    fsys->audio.begin_fadeout(5);
+    // Optional: flush SRAM/NVRAM to disk on the play->pause transition (settings-gated).
+    if (was_playing && fsys->persistent_store_sync_on_pause) fsys->sync_persistent_storage(true);
+    fsys->persist_machine_bundle();
+}
+
+void imgui_emusyne_app::render_first_run_screen()
+{
+    // First launch with no profile on disk. This is a full-window MODE: the OS window is shrunk to a compact
+    // dialog size + titled "Welcome to Emusyne" (see vulkan_main), and mainloop() draws only this until the
+    // user picks. The ImGui window fills that compact OS window, so the content needs no extra centering.
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::Begin("##first_run", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+    auto choose = [&](AppSettings::ProfileMode m) {
+        settings.set_profile_mode(m);
+        settings.load(); // ensure_defaults() + save() writes the ini in the chosen location
+        apply_compatibility_settings(settings);
+        needs_first_run = false;
+        // The Full GUI chosen with it, kept in the new profile (--console or --desktop still decides this launch).
+        if (console.available) {
+            if (console.interface_given) settings.set_console_value("interface", first_run_full_gui ? "desktop" : "console");
+            else console.set_full_gui(*this, first_run_full_gui);
+        }
+        // leave first-run mode: restore the normal window title + size
+        if (device && device->window) {
+            SDL_SetWindowTitle(device->window, idle_window_title());
+            if (default_win_w > 0 && default_win_h > 0) SDL_SetWindowSize(device->window, default_win_w, default_win_h);
+            SDL_SetWindowPosition(device->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+    };
+    auto section = [&](const char *title, const char *desc, const std::string &path,
+                       const char *button, AppSettings::ProfileMode m) {
+        ImGui::SeparatorText(title);
+        ImGui::TextWrapped("%s", desc);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", path.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::Button(button, ImVec2(ImGui::GetContentRegionAvail().x, 0))) choose(m);
+    };
+
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f); // larger heading
+    ImGui::TextUnformatted("No existing profile found");
+    ImGui::PopFont();
+    if (console.available) {
+        ImGui::Spacing();
+        ImGui::Checkbox("Full GUI", &first_run_full_gui);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("The desktop version's menu bar and windows over the console interface. "
+                            "Off: the console interface alone. Its quick menu switches this later.");
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+    }
+    ImGui::TextWrapped("Choose where to keep your settings and data:");
+    ImGui::Spacing(); ImGui::Spacing();
+    section("Installed", "Per-user system directory.", settings.installed_ini_path(),
+            "Use Installed", AppSettings::ProfileMode::Installed);
+    ImGui::Dummy(ImVec2(0.0f, 12.0f)); // gap between sections
+    section("Portable", "Next to the program (current working directory).", settings.portable_ini_path(),
+            "Use Portable", AppSettings::ProfileMode::Portable);
+    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+    if (ImGui::Button("Cancel", ImVec2(120, 0))) done = true; // quit
+    // A controller alone (a Steam Deck in its game mode): A keeps the settings installed, X next to the
+    // program, Y switches Full GUI, B quits.
+    if (gp::any()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled(console.available ? "Controller: A Installed, X Portable, Y Full GUI, B Quit"
+                                              : "Controller: A Installed, X Portable, B Quit");
+    }
+    for (int p = 0; needs_first_run && !done && p < gp::count(); ++p) {
+        if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
+        if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(AppSettings::ProfileMode::Installed);
+        else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) choose(AppSettings::ProfileMode::Portable);
+        else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
+    }
+
+    // Auto-fit the OS window height to the content (converges in a frame; no dead space for any path length).
+    float content_h = ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y;
+    ImGui::End();
+    if (needs_first_run && device && device->window) {
+        int cw, ch; SDL_GetWindowSize(device->window, &cw, &ch);
+        int target = (int)(content_h + 0.5f);
+        if (target > 0 && (target > ch + 2 || target < ch - 2)) SDL_SetWindowSize(device->window, cw, target);
+    }
+}
+
+void imgui_emusyne_app::render_perf_advice_modal()
+{
+    if (perf_advice_show && !ImGui::IsPopupOpen("Running below full speed"))
+        ImGui::OpenPopup("Running below full speed");
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Running below full speed", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+
+    bool dc = (which == jsm::systems::DREAMCAST);
+    double target = (fsys && fsys->output.display && fsys->output.display->fps > 0.0) ? fsys->output.display->fps : 60.0;
+    ImGui::Text("Running below full speed: %.0f of %.0f fps.", perf_advice_fps, target);
+    ImGui::Spacing();
+
+    // Universal first: an open debug view forces per-instruction debug tracing, which slows every core.
+    if (dbg.do_debug) {
+        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.1f, 1.f), "Debug mode is on (a debug view is open):");
+        ImGui::BulletText("It significantly slows emulation - close debug windows to speed up.");
+        ImGui::Spacing();
+    }
+
+    if (perf_bottleneck == 1) { // GPU (rendering)
+        ImGui::TextUnformatted("The GPU (rendering) is the bottleneck. To get back to full speed:");
+        if (dc) {
+            ImGui::BulletText("Reduce Supersampling (Settings > Display)");
+            ImGui::BulletText("Disable Depth-peel OIT");
+            ImGui::BulletText("Turn off \"Allow higher-than-native resolution\"");
+        } else {
+            ImGui::BulletText("Reduce supersampling / output scale");
+        }
+    } else { // CPU (emulation)
+        ImGui::TextUnformatted("The CPU (emulation) is the bottleneck. To get back to full speed:");
+        ImGui::BulletText("Use a faster interpreter mode, if your build offers one");
+        if (dc) // the under-clock knob (sh4_clock_ratio) is a Dreamcast-only core option
+            ImGui::BulletText("Under-clock the CPU (Core Options), if supported");
+    }
+
+    ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+    ImGui::Checkbox("Don't show this again for this system", &perf_advice_dont_show);
+    ImGui::Spacing();
+    if (ImGui::Button("Close", ImVec2(120, 0))) {
+        if (perf_advice_dont_show) {
+            const char *ck = AppSettings::sys_to_core_key(which);
+            if (ck) settings.set_core_option(ck, "perf_advice_off", 1); // persisted per-system suppression
+        }
+        perf_advice_show = false; // (already once-per-system-per-run via perf_advice_shown_run)
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+// Windows: an Xbox game playing on headphones that take stereo. Its 5.1 plays around the listener once
+// Windows' spatial sound is on for them (Windows Sonic for Headphones and the like present 7.1), which
+// "Spatial audio (5.1)" Automatic takes up at the next start. Asked once a session, shown until closed
+// once; not where the user turned 5.1 off.
+void imgui_emusyne_app::render_spatial_sound_hint()
+{
+    if (!spatial_hint_checked && fsys && which == jsm::systems::XBOX && fsys->run_state == FSS_play) {
+        spatial_hint_checked = true;
+        const char *ck = AppSettings::sys_to_core_key(which);
+        if (ck && settings.get_core_option(ck, "spatial_sound_hint_off", 0) == 0 &&
+            settings.get_core_option(ck, "spatial_audio", core_option_default(which, "spatial_audio")) != 0) {
+            const windows_sound_output out = probe_windows_sound_output();
+            spatial_hint_show = out.headphones && !out.spatial;
+        }
+    }
+    if (!spatial_hint_show) return;
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    bool open = true;
+    if (ImGui::Begin("Surround sound on headphones", &open,
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::TextUnformatted("You're listening on headphones. Xbox games can play their 5.1 surround on them as\n"
+                               "virtual speakers around you: turn on Spatial sound for your headphones in Windows'\n"
+                               "Sound settings (Windows Sonic for Headphones is free), then start Emusyne again.");
+        ImGui::Spacing();
+        if (ImGui::Button("Open Sound settings")) open_windows_sound_settings();
+        ImGui::SameLine();
+        if (ImGui::Button("Close")) open = false;
+    }
+    ImGui::End();
+    if (!open) {
+        spatial_hint_show = false;
+        if (const char *ck = AppSettings::sys_to_core_key(which)) settings.set_core_option(ck, "spatial_sound_hint_off", 1);
+    }
+}
+
+// The interface's colours: Day is Dear ImGui's dark style over a slate background; Night keeps the
+// window behind the game near black and takes the blue out of the accents, for dark games.
+void imgui_emusyne_app::apply_ui_theme() {
+    const int theme = settings.get_setting_int("ui_theme", ui_theme_night);
+    if (theme == applied_ui_theme) return;
+    applied_ui_theme = theme;
+    ImGuiStyle &style = ImGui::GetStyle();
+    ImGui::StyleColorsDark(&style);
+    if (theme != ui_theme_night) {
+        window_clear = ImVec4(0.45f, 0.55f, 0.60f, 1.0f);
+        return;
+    }
+    window_clear = ImVec4(0.03f, 0.03f, 0.035f, 1.0f);
+    for (int n = 0; n < ImGuiCol_COUNT; ++n) {
+        ImVec4 &c = style.Colors[n];
+        // A quarter of each colour's saturation stays: the accents become slate greys.
+        const float grey = 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+        c.x = grey + (c.x - grey) * 0.25f;
+        c.y = grey + (c.y - grey) * 0.25f;
+        c.z = grey + (c.z - grey) * 0.25f;
+    }
+    const auto set = [&](ImGuiCol col, float level, float alpha) { style.Colors[col] = ImVec4(level, level, level * 1.08f, alpha); };
+    set(ImGuiCol_Text, 0.84f, 1.0f);
+    set(ImGuiCol_WindowBg, 0.055f, 0.97f);
+    set(ImGuiCol_PopupBg, 0.07f, 0.97f);
+    set(ImGuiCol_MenuBarBg, 0.06f, 1.0f);
+    set(ImGuiCol_TitleBg, 0.045f, 1.0f);
+    set(ImGuiCol_TitleBgActive, 0.09f, 1.0f);
+    set(ImGuiCol_TitleBgCollapsed, 0.045f, 0.75f);
+}
+
+void imgui_emusyne_app::mainloop(ImGuiIO& io) {
+    apply_ui_theme();
+    if (el1_stop_ends_app()) return;
+    if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
+    { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
+    tick_perf_log(io);
+    std::string window_title = fsys && !fsys->display_name().empty()
+        ? fsys->display_name() + " — " EMUSYNE_PRODUCT_NAME : idle_window_title();
+    if (console.active) window_title = console.window_title(*this, std::move(window_title));
+    if (window_title != applied_window_title && device && device->window) {
+        SDL_SetWindowTitle(device->window, window_title.c_str());
+        applied_window_title = std::move(window_title);
+    }
+
+    if (tick_machine_import()) return;
+    if (preparing_xbox_shaders()) return; // the machine starts once its renderer's pipelines are built
+    if (!pending_machine_open.machine.empty()) {
+        const auto open = std::move(pending_machine_open);
+        pending_machine_open = {};
+        load_machine_bundle(open.machine.c_str(), open.media.empty() ? nullptr : open.media.c_str());
+    }
+    if (!pending_xbox_launch.empty()) {
+        const std::string media = std::move(pending_xbox_launch);
+        pending_xbox_launch.clear();
+        load_path_for_system(jsm::systems::XBOX, media.c_str(), false);
+    }
+    if (start_after_reap && fsys_to_delete.empty()) {
+        const auto start = std::move(start_after_reap);
+        start_after_reap = nullptr;
+        start();
+    }
+
+    // Incremental CHD disc load: spend ~1/60 s of this frame decoding hunks, draw the progress bar, and
+    // skip the normal emulation/UI until the disc is ready. On completion, run the deferred post-load steps.
+    if (fsys && fsys->is_loading()) {
+        fsys->tick_disc_load(100'000'000ull); // ~6 frames: amortize the vsync stall between slices (decode
+                                                 // for ~100ms, present the bar at ~10Hz) so decode runs near full duty
+        bool cancel = draw_load_progress_bar(fsys->load_progress(), fsys->chd_load_label.c_str());
+        if (cancel && fsys->is_loading()) { // user aborted mid-decode: free it, don't run the post-load steps
+            fsys->abort_disc_load();
+            pending_post_load.active = false;
+        } else if (!fsys->is_loading() && pending_post_load.active) {
+            PendingPostLoad p = pending_post_load;
+            pending_post_load.active = false;
+            finish_load_post_steps(p.system, p.path.c_str(), p.is_folder);
+        }
+        return;
+    }
+    // LIVE PLAY: resolve the "Multi-thread UI/emulator cores" setting each frame (benchmark_mode owns the
+    // flag itself via start_benchmark). DC requires its HW snapshot path; PC uses the Glide frontend's
+    // mutex-protected published frame. Vulkan remains on this GUI thread for both systems.
+    if (!benchmark_mode) {
+        const bool dc_want = fsys && fsys->sys &&
+            which == jsm::systems::DREAMCAST &&
+            mode_option_value(settings, jsm::systems::DREAMCAST,
+                              "sw_renderer") == 0;
+        const bool pc_want = fsys && fsys->sys &&
+            jsm::pc_system(which);
+        const bool xbox_want = fsys && fsys->sys &&
+            which == jsm::systems::XBOX;
+        // The Xbox runs on the emulation thread whatever the setting: its machine lives in the
+        // resident host's VM (EL1, WHP), which that thread sets up and owns (gui_mt_start).
+        bool want = fsys && !fsys->is_loading() &&
+            (xbox_want || (settings.get_setting_bool("mt_ui_split", true) && (dc_want || pc_want)));
+        if (gui_mt && !want) { gui_mt_stop(); gui_mt = false; }
+        else if (!gui_mt && want) gui_mt = true;
+    }
+    const bool pc_gui_mt = gui_mt && fsys && fsys->sys &&
+        jsm::pc_system(which);
+    const bool xbox_gui_mt = gui_mt && fsys && fsys->sys && which == jsm::systems::XBOX;
+    const bool dc_mt_batch = gui_mt && benchmark_mode && bench_spec.present_skip &&
+        which == jsm::systems::DREAMCAST;
+    u64 perf_gpu_t0 = SDL_GetTicksNS();
+    if (gui_mt) { // GUI thread: spawn the emu worker on the first play frame, then render its latest published slot
+        if (!emu_thread.running() && fsys && fsys->run_state == FSS_play) {
+            // Install the PC LFB callback while the GUI still exclusively owns the core. Any later LFB
+            // access from advance_time is bridged back to this thread instead of touching Vulkan directly.
+            // Pass the debug flag through under gui_mt too: render_debug_window() self-gates on the
+            // inspector's managed-window toggle.
+            if (pc_gui_mt) render_pc_glide_view(true);
+            if (benchmark_mode && bench_t0_ns == 0) {
+                bench_t0_ns = SDL_GetTicksNS();
+                if (fsys->sys) benchmark_machine_cycles(fsys->sys, which, bench_mc0, bench_board0);
+            }
+            gui_mt_start();
+        }
+        if (pc_gui_mt) {
+            service_pc_lfb_access();
+            if (benchmark_mode && bench_spec.present_skip) {
+                run_pc_mt_benchmark_batch();
+            } else if (emu_thread.running()) {
+                // Re-assert the worker pause mirror BEFORE waiting: the canonical mirror runs
+                // later in this iteration, so a play resumed just now would otherwise spin here
+                // forever against a worker still parked by the previous pause once the token
+                // pipeline has drained (pause -> drain -> play deadlock).
+                const bool menu_open_now = ImGui::IsPopupOpen(
+                    "", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+                const bool worker_paused =
+                    fsys->run_state != FSS_play || (menu_open_now && !benchmark_mode);
+                emu_thread.set_paused(worker_paused);
+                // A completed PC token is also the ownership barrier for VGA/core reads in this GUI
+                // iteration. Wait for it while continuing to service synchronous guest LFB requests.
+                // A stopped worker (an EL1 failure) produces no more frames: never wait on it.
+                while (!worker_paused &&
+                       mt_prod.load(std::memory_order_acquire) <=
+                           mt_cons.load(std::memory_order_acquire) &&
+                       !mt_replay_done.load(std::memory_order_acquire) &&
+                       !el1_stopped.load(std::memory_order_acquire) &&
+                       fsys && fsys->run_state == FSS_play) {
+                    service_pc_lfb_access();
+                    std::this_thread::yield();
+                }
+                if (el1_stopped.load(std::memory_order_acquire) &&
+                    el1_failed.load(std::memory_order_relaxed) && !machine_stopped_reported) {
+                    machine_stopped_reported = true;
+                    fsys->run_state = FSS_pause;
+                    machine_stopped_message = "The emulated machine stopped after " +
+                        std::to_string(mt_prod.load(std::memory_order_acquire)) +
+                        " frames: its EL1 run failed. The reason is in the log ([el1] lines on "
+                        "stderr). The last frame stays on screen.";
+                    std::fprintf(stderr, "[el1-gui] the machine stopped: EL1 run failed after %llu frames\n",
+                                 static_cast<unsigned long long>(mt_prod.load(std::memory_order_acquire)));
+                    show_machine_stopped = true;
+                }
+            }
+        }
+        if (dc_mt_batch && emu_thread.running()) run_dc_mt_benchmark_batch();
+        if (xbox_gui_mt && benchmark_mode && bench_spec.render_off && emu_thread.running())
+            run_xbox_mt_benchmark_batch();
+        // Benchmark cadence recording: each GUI iteration ends in a real present, so the iteration interval
+        // IS the displayed-frame interval -- the smoothness signal gui_mt exists to improve. A frame paced
+        // to the Xbox's display starts when the machine's frame is composed, not at a refresh: its present
+        // is timed instead. Tag each interval with the emu-frame count so [segments] (defined in emu frames)
+        // still select correctly.
+        const u64 cadence_ns = g_paced_present_ns ? g_paced_present_ns : SDL_GetTicksNS();
+        if (benchmark_mode && !bench_spec.present_skip && emu_thread.running() &&
+            !mt_replay_done.load(std::memory_order_acquire) && cadence_ns != bench_gui_prev_ns) {
+            if (bench_gui_prev_ns) {
+                bench_frame_ms.push_back(static_cast<double>(cadence_ns - bench_gui_prev_ns) / 1e6);
+                bench_gui_emuframe.push_back(mt_emu_frames.load(std::memory_order_acquire));
+            }
+            bench_gui_prev_ns = cadence_ns;
+        }
+        // Audio priming is normally done by the mainloop's frame-advance block, gated on ran_any_frame --
+        // but under MT the EMU WORKER runs the frames, so that flag never sets and the streams stay locked
+        // (silent) forever. gui_mt is disabled when sw_renderer is on.
+        // Prime here once the worker has actually produced a frame.
+        if (audio_needs_prime && fsys && mt_prod.load(std::memory_order_acquire) > 0) {
+            static const float pad_fracs[] = { 0.0f, 0.25f, 0.5f, 1.0f };
+            int pi = settings.get_audio_prime_padding();
+            if (pi < 0) pi = 0;
+            if (pi > 3) pi = 3;
+            fsys->audio.prime_and_unlock(pad_fracs[pi]);
+            audio_needs_prime = false;
+        }
+        // The rest of the mainloop's post-frame tail is likewise dead under MT, for the same reason: the
+        // worker, not this loop, ran the frame. has_played_once gates the events view; last_frame_was_whole
+        // gates partial present; perf_emu_ms is the "cpu(emu)" perf readout.
+        if (fsys && mt_prod.load(std::memory_order_acquire) > 0) {
+            fsys->has_played_once = true;
+            last_frame_was_whole = true;
+            u64 ns = mt_emu_ns.load(std::memory_order_relaxed);
+            if (ns) perf_emu_ms = perf_emu_ms * 0.9 + static_cast<double>(ns) * 1e-6 * 0.1;
+        }
+    }
+    // The Dreamcast's display: its host renderer's newest frame.
+    if (!dc_mt_batch) {
+#if DC_SUBSYS_TIMING || DC_RENDER_DIAG
+        u64 _rv0 = SDL_GetTicksNS();
+#endif
+        render_dc_gpu_view();
+#if DC_SUBSYS_TIMING || DC_RENDER_DIAG
+        u64 _rv_ns = SDL_GetTicksNS() - _rv0; g_ml_rdcv_ns += _rv_ns;
+#endif
+#if DC_RENDER_DIAG
+        if (gui_mt && static_cast<double>(_rv_ns) / 1e6 > 3.0)
+            fprintf(stderr, "[mt-stall] gui-render-slow prod=%llu render=%.2fms\n",
+                    (unsigned long long)mt_prod.load(std::memory_order_relaxed), static_cast<double>(_rv_ns) / 1e6);
+#endif
+    }
+    if (!pc_gui_mt) render_pc_glide_view();
+    render_xbox_gpu_view();
+    render_xbox_inspector();
+    if (!(benchmark_mode && pc_gui_mt))
+        perf_gpu_ms = perf_gpu_ms * 0.9 +
+            static_cast<double>(SDL_GetTicksNS() - perf_gpu_t0) * 1e-6 * 0.1; // EMA (DC render ~ GPU)
+#if EMUSYNE_HAS_CORE(xbox)
+    // Head tracking follows its option live, with or without a machine (the spatial streams it
+    // serves start with one): the spatial mixer's own (macOS), or Emusyne's.
+    {
+        const i32 tracking = mode_option_value(settings, jsm::systems::XBOX, "head_tracking");
+        spatial_renderer::set_mixer_head_tracking(tracking == 1);
+        head_tracking::set_enabled(tracking == 2);
+    }
+#endif
+    if (fsys) {
+        framevars start_fv = fsys->get_framevars();
+
+        fsys->enable_debugger = !benchmark_mode;
+
+        // F9: master debug toggle (same action as the View-menu item) -- close all debug & turn it off, or
+        // restore the same views/settings. Ignored while typing into a text field.
+        if (ImGui::IsKeyPressed(ImGuiKey_F9, false) && !io.WantTextInput)
+            toggle_all_debug();
+
+        // Debug levels (see debug_view_cost). Only a HEAVY view -- one that needs extra work during
+        // emulation for as long as it's enabled (CPU instruction trace / disassembly, or on a core like NDS
+        // a render view that emits extra debug info every frame) -- puts the core on its slow per-instruction
+        // path (do_debug, cached interpreter off). LIGHT views just read existing state, and HEAVY_PER_VIEW
+        // views (waveform-v2, the DC poly-picker) gate their extra collection on their own is_visible in the
+        // core; neither forces do_debug. The cost is per VIEW (the same window kind is light on DC, heavy on
+        // NDS), copied onto the managed window at registration.
+        {
+            bool heavy_open = false;
+            for (u32 i = 0; i < windows.num; i++)
+                if (windows.items[i].enabled && windows.items[i].debug_cost == DVCOST_HEAVY) { heavy_open = true; break; }
+            if (!benchmark_mode && heavy_open && !dbg.do_debug)
+                dbg_enable_trace(); // manual "Debugging enabled (slower)" checkbox still disables it
+        }
+
+        if (dbg.do_break) {
+            if (fsys->run_state == FSS_play)
+                fsys->run_state = FSS_pause;
+        }
+
+        static u32 hotkeys[2];
+        const char* core_key = AppSettings::sys_to_core_key(which);
+
+        // Capture is a property of the live HID tree, not of a hard-coded
+        // system list.
+        const bool has_live_keyboard = fsys->io.keyboard.vec;
+        const bool has_live_mouse = fsys->io.mouse.vec;
+        const bool mouse_capturable = has_live_mouse;
+        if (!has_live_keyboard) g_keyboard_captured = false;
+
+        { u64 _in0=SDL_GetTicksNS();
+            bool chassis_reset = false;
+            if (!(gui_mt && replaying)) {
+                std::unique_lock<std::mutex> input_lock;
+                if (pc_gui_mt || xbox_gui_mt)
+                    input_lock = std::unique_lock<std::mutex>(
+                        pc_frame_input_mutex);
+                chassis_reset = update_input(
+                    fsys, settings, core_key ? core_key : "", hotkeys, io,
+                    fullscreen_mode, !console.active);
+            }
+            if (chassis_reset && fsys->machine && fsys->machine->devices &&
+                fsys->machine->devices->power_state() == SPS_on) {
+                fsys->audio.lock_all();
+                audio_needs_prime = fsys->run_state == FSS_play;
+                // A machine on the emulation thread resets there, between its frames (inside EL1 where it
+                // runs there): reset here, it changed the machine under the frame running.
+                if (gui_mt && emu_thread.running()) mt_reset_requested.store(true, std::memory_order_release);
+                else fsys->sys->reset();
+            }
+          g_ml_input_ns += SDL_GetTicksNS()-_in0; }
+        if (replaying && !gui_mt && !prepare_replay_frame() && !benchmark_mode)
+            replaying = false;
+
+        // When a core routes keyboard input directly to the emulated machine,
+        // suppress hotkeys that would otherwise fire on those same keys.
+        // This covers keyboard-only cores (Apple IIe, C64, etc.) and
+        // keyboard+controller cores alike.
+        // A binder waiting for a key takes it from the hotkeys too.
+        const bool suppress_kbd_hotkeys = benchmark_mode || // benchmarks: ignore stray host input (replay drives)
+            io.WantTextInput || (g_keyboard_captured && fsys->io.keyboard.vec) || Binding::capturing();
+
+        // Capture release: Alt+Esc while captured (plain Esc belongs to the guest — Deus Ex
+        // and most games use it for their own menus); window-focus loss + mouse side button
+        // are handled in the SDL event loop. Also force-release if we somehow hold capture
+        // on a system that can't capture (e.g. after switching games).
+        bool esc_released_mouse = false; // an Esc that released the mouse does nothing else
+        if (mouse_capturable) {
+            if (g_mouse_captured &&
+                ((ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+                     (io.KeyMods & ImGuiMod_Alt)) ||
+                    settings.get_hotkey("release_mouse_capture").was_pressed())) {
+                esc_released_mouse = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+                release_mouse_capture();
+            }
+        } else if (g_mouse_captured) {
+            release_mouse_capture();
+        }
+
+        // The Begin Keyboard Capture hotkey (default Enter) turns capture on when it's off. The
+        // engaging press is a UI gesture only -- it is swallowed until released, so the guest never
+        // sees it. Gated on WantTextInput so typing into a GUI text field doesn't flip capture.
+        if (has_live_keyboard && !g_keyboard_captured && !io.WantTextInput && !Binding::capturing()) {
+            const Binding begin_kb = settings.get_hotkey("begin_keyboard_capture");
+            if (begin_kb.was_pressed()) {
+                focus_for_capture();
+                g_keyboard_captured = true;
+                if (begin_kb.source == BindingSource::Keyboard) g_capture_swallow_key = begin_kb.key;
+            }
+        }
+        // Toggle Mouse Capture flips mouse capture alone (unbound by default).
+        if (!Binding::capturing() && settings.get_hotkey("toggle_mouse_capture").was_pressed()) {
+            if (g_mouse_captured) release_mouse_capture();
+            else if (mouse_capturable) start_mouse_capture(fsys);
+        }
+        // Toggle Input Capture (default the Back side button) grabs or releases keyboard and
+        // mouse together: if either is captured, everything releases; otherwise both engage.
+        {
+            const Binding both = settings.get_hotkey("toggle_input_capture");
+            if (!Binding::capturing() && both.was_pressed()) {
+                if (g_mouse_captured || g_keyboard_captured) {
+                    release_input_capture();
+                } else {
+                    if (mouse_capturable) start_mouse_capture(fsys);
+                    if (has_live_keyboard) {
+                        focus_for_capture();
+                        g_keyboard_captured = true;
+                        if (both.source == BindingSource::Keyboard) g_capture_swallow_key = both.key;
+                    }
+                }
+            }
+        }
+
+        // Save-state slot hotkeys
+        if (!suppress_kbd_hotkeys) {
+            int slot = settings.get_state_slot(core_key);
+            if (settings.get_hotkey("recenter_head_tracking").was_pressed())
+                head_tracking::recenter();
+            if (settings.get_hotkey("screenshot").was_pressed())
+                fsys->screenshot = true;
+            if (settings.get_hotkey("save_state").was_pressed()) {
+                EmuThread::Guard g(emu_thread);
+                fsys->save_state_to_slot(slot);
+                invalidate_save_manager_cache();
+            }
+            if (settings.get_hotkey("load_state").was_pressed()) {
+                EmuThread::Guard g(emu_thread);
+                fsys->load_state_from_slot(slot);
+            }
+            if (settings.get_hotkey("prev_slot").was_pressed())
+                settings.set_state_slot(core_key, (slot + 9) % 10);
+            if (settings.get_hotkey("next_slot").was_pressed())
+                settings.set_state_slot(core_key, (slot + 1) % 10);
+            if (settings.get_hotkey("perf_overlay").was_pressed()) console.step_perf_overlay(*this);
+        }
+
+        static u32  key_was_down = 0;
+        static u64  wc_last_ns   = 0;   // wall-clock fallback state
+        static double wc_accum   = 0.0;
+        static u64 wc_slot_ns = 0; // slot-based pacing: wall-clock deadline for the next emulated frame
+
+        // Reset wall-clock accumulator whenever a new core is loaded
+        // (detected by the fsys pointer change, handled at the top of
+        //  this block — just zero the statics defensively here too)
+        u32 ff_speed    = (u32)settings.effective_ff_speed(core_key);
+        bool ff_held    = !suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held();
+        u32 frame_multi = ff_held ? (ff_speed / 100u) : 1u;
+
+        // Feed the RTC PIO this frame's wall-clock and apply boot/fast-forward (re)seeding before
+        // the core runs (the GUI renders + edits the PIO, then finish_frame lets the core consume).
+        // gui_mt: the EMU thread does this (emu_thread_produce) right before its advance_time, so the
+        // write and the consume stay on one thread.
+        if (!gui_mt) fsys->update_rtc(ff_held);
+
+        // Pause emulation while any menu is open (avoids missed inputs / desyncs)
+        bool menu_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        if (benchmark_mode && fsys) { fsys->run_state = FSS_play; menu_open = false; } // bench: force play, ignore focus/menu
+        // Live MT: mirror the pause conditions onto the emu thread (it only checks run_state itself), and
+        // publish the fast-forward speed so the emu thread's pacer can skip its sleep while FF is held.
+        if (gui_mt && emu_thread.running())
+            emu_thread.set_paused(fsys->run_state != FSS_play || (menu_open && !benchmark_mode));
+        if (gui_mt) {
+            int ff_now = (!suppress_kbd_hotkeys && settings.get_hotkey("fast_forward").is_held()) ? 1 : 0;
+            if (!ff_now && mt_ff.load(std::memory_order_relaxed) && fsys) fsys->end_fastforward();
+            mt_ff.store(ff_now, std::memory_order_relaxed);
+        }
+        unsigned rec_frames_this_iter = 0; // emulated frames advanced this iteration (for --record)
+        if (fsys->run_state == FSS_play && !menu_open && !gui_mt) { // gui_mt: the emu thread advances; main only renders/UI/presents
+            u64 perf_emu_t0 = SDL_GetTicksNS(); // time the emulation run (CPU) for the perf advisor
+            bool ran_any_frame = false;
+            const bool dc_bench = benchmark_mode && fsys->sys && which == jsm::systems::DREAMCAST;
+            const bool pc_bench = benchmark_mode && fsys->sys && jsm::pc_system(which);
+            if ((dc_bench || pc_bench) && bench_spec.render_off) {
+                // render-OFF: skip raster + geometry snapshot (GUI HW render becomes a no-op) and BATCH many
+                // frames per UI iteration so the per-loop ImGui/present overhead is amortized -> the number is
+                // the pure-emulation ceiling. Time each advance_time (emulation cost/frame); this batch owns the
+                // replay cursor, so the outer replay-advance below is a no-op.
+                if (dc_bench) dc_benchmark_render_off(fsys->sys);
+                const auto master_cycles = [&]() {
+                    u64 cpu, board;
+                    benchmark_machine_cycles(fsys->sys, which, cpu, board);
+                    return cpu;
+                };
+                const auto board_cycles = [&]() {
+                    u64 cpu, board;
+                    benchmark_machine_cycles(fsys->sys, which, cpu, board);
+                    return board;
+                };
+                if (bench_t0_ns == 0) {
+                    bench_t0_ns = SDL_GetTicksNS();
+                    bench_mc0 = master_cycles();
+                    bench_board0 = board_cycles();
+                }
+                const int BATCH = 240; // ~4s of guest time per UI tick
+                int done = 0;
+                while (done < BATCH && replaying
+                       && prepare_replay_frame()) {
+                    u64 a = SDL_GetTicksNS();
+                    fsys->advance_time(0, 0, 1);
+                    const u64 b = SDL_GetTicksNS();
+                    double _fm = static_cast<double>(b - a) / 1e6;
+                    bench_frame_ms.push_back(_fm); bench_emu_ms.push_back(_fm); bench_render_ms.push_back(0.0);
+                    bench_gpu_ms.push_back(0.0); bench_submits.push_back(0.0);
+                    bench_mcyc.push_back(master_cycles() - bench_mc0);
+                    bench_board.push_back(board_cycles() - bench_board0);
+                    benchmark_note_guest_render();
+                    benchmark_note_frame_wall();
+                    bench_total_frames++;
+                    benchmark_clock_sample();
+                    advance_replay_frame();
+                    done++;
+                }
+                rec_frames_this_iter = 0; ran_any_frame = done > 0;
+            }
+#if EMUSYNE_HAS_CORE(pc)
+            else if (pc_bench && bench_spec.present_skip) {
+                PC::core *const pc = static_cast<PC::core *>(fsys->sys);
+                if (bench_t0_ns == 0) {
+                    bench_t0_ns = SDL_GetTicksNS();
+                    bench_mc0 = pc_benchmark_execution_cycles(pc);
+                    bench_board0 = pc->clock.master_cycles;
+                }
+                const int BATCH = 240;
+                int done = 0;
+                while (done < BATCH && replaying &&
+                       prepare_replay_frame()) {
+                    const u64 a = SDL_GetTicksNS();
+                    fsys->advance_time(0, 0, 1);
+                    const u64 b = SDL_GetTicksNS();
+                    benchmark_note_frame_wall();
+                    const u64 gpu0 =
+                        pc_renderer ? pc_renderer->gpu_wait_ns : 0;
+                    const u64 submits0 =
+                        pc_renderer ? pc_renderer->submissions : 0;
+                    render_pc_glide_view(false);
+                    const u64 c = SDL_GetTicksNS();
+                    const double emu_ms =
+                        static_cast<double>(b - a) / 1e6;
+                    const double render_ms =
+                        static_cast<double>(c - b) / 1e6;
+                    bench_emu_sum_ms += emu_ms;
+                    bench_render_sum_ms += render_ms;
+                    bench_frame_ms.push_back(emu_ms + render_ms);
+                    bench_emu_ms.push_back(emu_ms);
+                    bench_render_ms.push_back(render_ms);
+                    bench_gpu_ms.push_back(pc_renderer
+                        ? static_cast<double>(
+                            pc_renderer->gpu_wait_ns - gpu0) / 1e6
+                        : 0.0);
+                    bench_submits.push_back(pc_renderer
+                        ? static_cast<double>(
+                            pc_renderer->submissions - submits0)
+                        : 0.0);
+                    bench_mcyc.push_back(
+                        pc_benchmark_execution_cycles(pc) - bench_mc0);
+                    bench_board.push_back(
+                        pc->clock.master_cycles - bench_board0);
+                    benchmark_note_guest_render();
+                    bench_total_frames++;
+                    // Reset compile accounting and any enabled transition census the first time the
+                    // replay reaches the gameplay window, so the teardown dump is gameplay-only. The
+                    // firmware + Windows-boot prologue is dense with segment-load/far/INT traffic that
+                    // would otherwise swamp the per-gameplay-second rate we actually want.
+                    {
+                        static bool ctrans_gp_reset = false;
+                        if (!ctrans_gp_reset) {
+                            unsigned long long gp = 0;
+                            for (const auto &sg : bench_spec.segments)
+                                if (sg.name.find("game") != std::string::npos) { gp = sg.start; break; }
+                            if (gp && bench_frame_ms.size() >= gp) {
+                                pc->cpu.reset_ctrans();
+                                pc->reset_host_mmu_profile();
+                                ctrans_gp_reset = true;
+                            }
+                        }
+                    }
+                    benchmark_clock_sample();
+                    advance_replay_frame();
+                    done++;
+                }
+                rec_frames_this_iter = 0;
+                ran_any_frame = done > 0;
+            }
+#endif
+            else if (dc_bench || pc_bench) {
+                // render-ON: one frame per iteration -> the per-frame host time IS the real experience
+                // (emulation + GPU render + present). eq comes from total wall / guest cycles.
+                fsys->advance_time(0, 0, 1);
+                rec_frames_this_iter = 1; ran_any_frame = true; bench_total_frames++;
+                benchmark_note_frame_wall();
+                u64 now = SDL_GetTicksNS();
+                u64 cycles, board;
+                benchmark_machine_cycles(fsys->sys, which, cycles, board);
+                if (bench_t0_ns == 0) {
+                    bench_t0_ns = now; bench_prev_ns = now;
+                    bench_mc0 = cycles; bench_board0 = board;
+                }
+                else { double _fm = static_cast<double>(now - bench_prev_ns) / 1e6; bench_prev_ns = now;
+                    bench_frame_ms.push_back(_fm); bench_emu_ms.push_back(_fm); bench_render_ms.push_back(0.0);
+                    bench_gpu_ms.push_back(0.0); bench_submits.push_back(0.0);
+                    bench_mcyc.push_back(cycles - bench_mc0);
+                    bench_board.push_back(board - bench_board0);
+                    benchmark_note_guest_render(); }
+            } else if (ff_held) {
+                // ── Fast-forward ──────────────────────────────────────────
+                // Run frame_multi frames immediately; discard stale audio
+                // buffers if we just left normal-speed playback.
+                if (key_was_down == 0)
+                    fsys->begin_fastforward();
+                // DC: render only the final frame of the batch -- one render & present per host vblank.
+                // Intermediate frames set render_skip, so start_render and the copy_fb scanout do NO
+                // work at all (only the render-done IRQs + list-consume run); the game advances the same.
+                const bool dc = fsys->sys && which == jsm::systems::DREAMCAST;
+                // "Skip renders while fast-forwarding" (ff_skip_render, default OFF): skipping is faster
+                // but the screen goes stale -- with a big frame_multi you can fast-forward through a
+                // whole scene having rendered almost none of it. Default to doing every render; the
+                // option is there for anyone who wants the speed back.
+                bool ff_skip = settings.get_setting_bool("ff_skip_render", false);
+                if (dc && frame_multi > 1) {
+                    for (u32 i = 0; i < frame_multi; i++) {
+                        // Always render the LAST frame of the batch, so leaving fast-forward lands on a
+                        // current image rather than whatever was on screen when it started.
+                        dc_render_skip(fsys->sys, ff_skip && (i + 1 != frame_multi));
+                        fsys->advance_time(0, 0, 1);
+                    }
+                    dc_render_skip(fsys->sys, false);
+                } else {
+                    fsys->advance_time(0, 0, frame_multi);
+                }
+                rec_frames_this_iter = frame_multi;
+                ran_any_frame = true;
+            } else {
+                // Accumulator pacing (all cores)
+                // Integrate REAL elapsed time and run the whole frames we're due. Cap the catch-up so a
+                // JIT/render spike can't snowball, and resync if we fall hopelessly behind (no debt spiral, no
+                // permanent half-rate). Catch-up frames render-skip; the shown one renders.
+                double core_fps = snapped_pace_fps(fsys->output.display ? fsys->output.display->fps : 0.0,
+                                                   settings, device ? device->window : nullptr);
+                double interval_ns = 1e9 / core_fps;
+                u64 now_ns = SDL_GetTicksNS();
+                const bool dc2 = fsys->sys && which == jsm::systems::DREAMCAST;
+                int frameskip = core_key ? (int)settings.get_core_option(core_key, "frameskip", 0) : 0;
+                if (wc_last_ns == 0) wc_last_ns = now_ns;
+                wc_accum += static_cast<double>(now_ns - wc_last_ns);
+                wc_last_ns = now_ns;
+                int avail = (int)(wc_accum / interval_ns);
+                int maxrun = 2 + (frameskip > 0 ? frameskip : 0);
+                int to_run = avail < 0 ? 0 : (avail > maxrun ? maxrun : avail);
+                for (int i = 0; i < to_run; i++) {
+                    if (dc2) dc_render_skip(fsys->sys, i + 1 < to_run); // render only the last of a catch-up batch
+                    u64 fr_t0 = bench_session_active ? SDL_GetTicksNS() : 0;
+                    fsys->advance_time(0, 0, 1);
+                    if (bench_session_active) { // per-frame emulation cost: the "is it keeping up" signal
+                        bench_session_ms.push_back(static_cast<double>(SDL_GetTicksNS() - fr_t0) * 1e-6);
+                        bench_session_frames++;
+                    }
+                    if (dc2) dc_render_skip(fsys->sys, false);
+                    wc_accum -= interval_ns;
+                    ran_any_frame = true;
+                    rec_frames_this_iter++;
+                }
+                if (wc_accum > interval_ns * 4.0) wc_accum = 0.0; // hopelessly behind -> resync
+                // Throttle deadline for the IMMEDIATE path (vsync-off): when the next frame comes due.
+                double rem = interval_ns - wc_accum;
+                wc_slot_ns = (rem > 0.0) ? now_ns + static_cast<u64>(rem) : now_ns;
+            }
+
+            // After the first emulated frame, prepend the startup ramp and
+            // unlock all audio streams so the callback can start consuming.
+            if (ran_any_frame && audio_needs_prime) {
+                static const float pad_fracs[] = { 0.0f, 0.25f, 0.5f, 1.0f };
+                int pi = settings.get_audio_prime_padding();
+                if (pi < 0) pi = 0;
+                if (pi > 3) pi = 3;
+                fsys->audio.prime_and_unlock(pad_fracs[pi]);
+                audio_needs_prime = false;
+            }
+
+            // Returning to normal speed after fast-forward
+            if (key_was_down && !ff_held)
+                fsys->end_fastforward();
+
+            last_frame_was_whole = true;
+            fsys->has_played_once = true;
+            { u64 _es = SDL_GetTicksNS() - perf_emu_t0;
+#if DC_SUBSYS_TIMING
+                g_emu_exec_ns += _es;
+#endif
+              perf_emu_ms = perf_emu_ms * 0.9 + static_cast<double>(_es) * 1e-6 * 0.1; } // EMA
+        } else {
+            // Paused — keep wall-clock baseline fresh so we don't
+            // accumulate a huge debt while paused
+            wc_last_ns = SDL_GetTicksNS();
+            wc_accum   = 0.0;
+            wc_slot_ns = 0; // re-pin the pacing slot on the next frame
+        }
+        if (rec_file) record_frame_input(rec_frames_this_iter); // append this iteration's input to the .einp
+        if (replaying) { // advance the replay cursor by the emulated frames this iteration
+            unsigned n = rec_frames_this_iter;
+            while (n-- && replay_idx < replay_body.size())
+                advance_replay_frame();
+        }
+        if (el1_stop_ends_app()) return;
+        bool bench_done = gui_mt ? mt_replay_done.load(std::memory_order_acquire)
+                                 : (replaying && replay_idx >= replay_body.size());
+        if (benchmark_mode && bench_done) { // recording ended
+            if (gui_mt) {
+                run_xbox_mt_benchmark_batch(); // a run without rendering: the frames since it last looked
+                bench_total_frames = mt_emu_frames.load(std::memory_order_acquire);
+                gui_mt_stop(); // join emu thread before stats and final image capture
+                // The final software display endpoint after the emulation worker joins (the Xbox's
+                // display is its host renderer's, which a run without rendering does not have).
+                if (bench_spec.present_skip && which != jsm::systems::XBOX)
+                    fsys->present();
+            }
+            finalize_benchmark();
+            if (bench_exit_on_end) done = true; // CLI --benchmark quits; File->Benchmark returns to the GUI
+        }
+        key_was_down = ff_held ? 1 : 0;
+
+        // Play / Pause toggle
+        if (!suppress_kbd_hotkeys && settings.get_hotkey("pause").was_pressed()) {
+            if (fsys->run_state == FSS_play) do_pause();
+            else                             do_play();
+        }
+
+        // Toggle fullscreen
+        if (!benchmark_mode && !Binding::capturing() && settings.get_hotkey("fullscreen").was_pressed())
+            console.toggle_fullscreen(*this);
+
+        // The menu hotkey (Esc): the console interface's menu over the game; the full GUI's fullscreen left. Not
+        // while the console's menu, one of its panels or a dialog takes Esc itself (its back or cancel).
+        if (!suppress_kbd_hotkeys && !esc_released_mouse && !console.in_menu() && !show_bios_warning &&
+            !show_load_error && !xbox_disk_choice.open &&
+            !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
+            settings.get_hotkey("console_menu").was_pressed()) {
+            if (console.active) console.open_menu();
+            else if (fullscreen_mode) {
+                fullscreen_mode = false;
+                settings.set_fullscreen(false);
+            }
+        }
+
+        // Layout hotkeys (only meaningful when a second display is present)
+        if (!suppress_kbd_hotkeys && fsys->has_second_display()) {
+            if (settings.get_hotkey("layout_cycle").was_pressed()) {
+                fsys->cycle_layout();
+                fsys->save_layout_settings(settings);
+            }
+            if (settings.get_hotkey("layout_fav1").was_pressed()) {
+                fsys->set_layout(fsys->fav_layout[0]);
+                fsys->save_layout_settings(settings);
+            }
+            if (settings.get_hotkey("layout_fav2").was_pressed()) {
+                fsys->set_layout(fsys->fav_layout[1]);
+                fsys->save_layout_settings(settings);
+            }
+        }
+
+        fsys->update_fps_meter(ImGui::GetTime());
+        // The PC Glide image lives in a Vulkan target, not in the emulated VGA
+        // backbuffer. Route every screenshot request through the image that the
+        // play window actually samples.
+#if EMUSYNE_HAS_CORE(pc)
+        if (fsys->screenshot && pc_renderer && pc_renderer->ready() &&
+            pc_glide_ds && pc_glide_presenting && fsys->sys &&
+            jsm::pc_system(which) && pc_glide_core == fsys->sys) {
+            fsys->screenshot = false;
+            std::vector<u32> pixels(
+                static_cast<size_t>(pc_renderer->output_width()) *
+                pc_renderer->output_height());
+            if (pc_renderer->read_rgba(pixels.data())) {
+                for (u32 &pixel : pixels) pixel |= 0xFF000000;
+                fsys->take_screenshot(pixels.data(), pc_renderer->output_width(),
+                                      pc_renderer->output_height(), true);
+            }
+        }
+#endif
+        // The Xbox's display from the renderer: the screenshot is its newest frame.
+#if EMUSYNE_HAS_CORE(xbox)
+        if (fsys->screenshot && host_display_ds && xbox_host_renderer && fsys->sys &&
+            which == jsm::systems::XBOX) {
+            const auto &display = static_cast<XBOX::core *>(fsys->sys)->pios.display.display;
+            const u32 width = display.cur_output_width, height = display.cur_output_height;
+            std::vector<u32> pixels(size_t(width) * height);
+            if (xbox_host_renderer->take_display(pixels.data(), width, width, height)) {
+                // X8R8G8B8 words to the RGBA the screenshot writes.
+                for (u32 &pixel : pixels) pixel = NVxx::scanout_rgba(pixel);
+                fsys->screenshot = false;
+                fsys->take_screenshot(pixels.data(), width, height, true);
+            }
+        }
+#endif
+        // Likewise the Dreamcast's.
+#if EMUSYNE_HAS_CORE(dreamcast)
+        if (fsys->screenshot && host_display_ds && dc_host && dc_host->attached() && fsys->sys &&
+            which == jsm::systems::DREAMCAST) {
+            std::vector<u32> pixels(size_t(640) * 480);
+            if (dc_host->take_display(pixels.data(), nullptr, false)) {
+                fsys->screenshot = false;
+                fsys->take_screenshot(pixels.data(), 640, 480, true);
+            }
+        }
+#endif
+        const bool pc_mt_present_skip =
+            pc_gui_mt && benchmark_mode && bench_spec.present_skip;
+        if (!pc_gui_mt) {
+            fsys->present();
+            if (gui_mt && (which == jsm::systems::XBOX || (which == jsm::systems::DREAMCAST && !dc_mt_batch))) {
+                // The Xbox and the Dreamcast run on the EL1 worker; release its produced-frame token here
+                // (the PC path releases it in render_pc_glide_view, a DC present-skip benchmark in its batch).
+                const u64 produced = mt_prod.load(std::memory_order_acquire);
+                if (mt_cons.load(std::memory_order_acquire) < produced)
+                    mt_cons.store(produced, std::memory_order_release);
+                mt_cons.notify_one();
+            }
+        } else if (!pc_mt_present_skip) {
+            // The worker is held at the produced-frame token here: snapshot/upload VGA first, then copy
+            // Glide and release the token inside render_pc_glide_view so Vulkan overlaps frame N+1.
+            const u64 produced = mt_prod.load(std::memory_order_acquire);
+            if (produced > mt_cons.load(std::memory_order_acquire)) {
+                fsys->present();
+                render_pc_glide_view();
+                if (mt_cons.load(std::memory_order_acquire) < produced)
+                    mt_cons.store(produced, std::memory_order_release);
+                mt_cons.notify_one();
+            } else {
+                // No new frame token (paused, menu open, or no guest swap): still submit the
+                // inspector windows from the last-rendered frame. Without this the Render/Texture
+                // Inspector vanishes the moment emulation stops — which is exactly when a user
+                // wants to inspect the frame.
+                render_pc_glide_view(true);
+            }
+        }
+
+        // VSync mode + the Auto dynamic FIFO<->IMMEDIATE switch (MoltenVK lacks MAILBOX/FIFO_RELAXED here). 0=Auto:
+        // FIFO while we hold pace, IMMEDIATE while we're below it (no 30fps cliff) -- with hysteresis so a flip
+        // (which recreates the swapchain) only happens at the edges of a sustained heavy stretch, not per-frame.
+        // 1=Forced On (FIFO), 2=Off (IMMEDIATE). The setting change itself recreates only if the effective mode moves.
+        if (device) {
+            int vs = settings.get_setting_int("vsync", 0);
+            bool dyn_imm = device->dyn_immediate;
+            if (vs == 0) {
+                // Trigger on frame WORK time (emu + render ms), which is independent of the present mode -- using
+                // actual_fps would oscillate, since switching to IMMEDIATE lifts the fps back over the threshold.
+                // Each flip recreates the swapchain (a visible whole-window blink), so flip RARELY: only when the
+                // deadline is genuinely missed for a sustained stretch, only return on sustained comfort, and never
+                // within a cooldown of the last flip. (FIFO holds 60fps fine up to ~100% of the interval.)
+                static double below_secs = 0.0, above_secs = 0.0, last_flip_t = -1e9;
+                double tnow = ImGui::GetTime();
+                double interval_ms = 1000.0 / snapped_pace_fps(fsys->output.display ? fsys->output.display->fps : 0.0,
+                                                               settings, device ? device->window : nullptr);
+                double work_ms = perf_emu_ms + perf_gpu_ms;
+                double dt = io.DeltaTime > 0.0f ? io.DeltaTime : 1.0 / 60.0;
+                bool measuring = (fsys->run_state == FSS_play) && !ff_held && !menu_open && work_ms > 0.0;
+                if (measuring && work_ms > interval_ms * 1.02) { below_secs += dt; above_secs = 0.0; } // actually missing the deadline
+                else if (measuring && work_ms < interval_ms * 0.80) { above_secs += dt; below_secs = 0.0; } // comfortable margin
+                bool can_flip = (tnow - last_flip_t) > 3.0; // cooldown: at most one swapchain recreate / blink per 3s
+                if (can_flip && !dyn_imm && below_secs > 1.5) { dyn_imm = true; above_secs = 0.0; last_flip_t = tnow; } // sustained heavy -> IMMEDIATE (no cliff)
+                else if (can_flip &&  dyn_imm && above_secs > 4.0) { dyn_imm = false; below_secs = 0.0; last_flip_t = tnow; } // sustained light  -> FIFO (no tearing)
+            }
+            device->set_present(vs, vs == 0 ? dyn_imm : false); // the swapchain is made again after this frame iff the effective mode changed
+        }
+
+        // Keep audio in lockstep with the (possibly refresh-snapped) frame pacing: tell the resampler to ingest
+        // at the same ratio, so we don't over/under-produce vs the audio device (which would drift -> glitch).
+        // 1.0 when not snapping (snapped == guest), so this is a no-op in the normal case.
+        {
+            double gfps = (fsys->output.display && fsys->output.display->fps > 0.0) ? fsys->output.display->fps : 60.0;
+            double pfps = snapped_pace_fps(gfps, settings, device ? device->window : nullptr);
+            const bool real_time = this->real_time();
+            fsys->audio.set_speed(real_time ? 1.0f : static_cast<float>(pfps / gfps));
+            // Real-time audio is produced at the true rate, so buffering only grows when a host
+            // stall's catch-up lands at once; hold it near the minimum instead of lagging on.
+            fsys->audio.set_latency_cap_ms(real_time ? 100 : 0);
+        }
+
+        // Throttle: pace to the wall-clock slot, but ONLY when the swapchain present won't block for us.
+        // Under FIFO the present (outer loop, AFTER this) blocks on vsync -- throttling here too would
+        // DOUBLE-wait (sleep to slot, THEN block to vsync) and cap well below the refresh. So under FIFO let
+        // the vsync present pace; throttle only under IMMEDIATE (VSync Off / Auto-behind). Play only.
+        // OS sleep (SDL_DelayNS) is imprecise -- a single full-duration sleep overshoots and compounds into a
+        // sustained below-target rate, so sleep ~80% then busy-wait the remainder (hybrid sub-ms pacing).
+        bool present_blocks = device && device->present_mode == VK_PRESENT_MODE_FIFO_KHR;
+        if (fsys->run_state == FSS_play && !ff_held && !menu_open && !present_blocks && wc_slot_ns) {
+            u64 nown = SDL_GetTicksNS();
+            if (wc_slot_ns > nown) {
+                u64 dur = wc_slot_ns - nown;
+                if (dur > 100'000'000ull) dur = 100'000'000ull; // safety cap (100ms)
+                u64 sleep_dur = (dur * 4) / 5; // sleep ~80% (yields the CPU); the rest is spun precisely
+                if (sleep_dur > 1'000'000ull) SDL_DelayNS(sleep_dur); // skip sub-ms sleeps -- less precise than not sleeping
+                while (SDL_GetTicksNS() < wc_slot_ns) {} // busy-wait the last stretch
+            }
+        }
+
+        // Performance advisor: if we run sustainedly (~3s) below the GUEST refresh (output.display->fps =
+        // 60 NTSC / 50 PAL, NOT a fixed 60), classify the bottleneck (whichever per-frame span is larger:
+        // emulation=CPU vs DC render=GPU) and arm a one-time recommendation modal. Skipped while fast-
+        // forwarding or paused/menu-open (intentionally off real-time).
+        {
+            double target = (fsys->output.display && fsys->output.display->fps > 0.0) ? fsys->output.display->fps : 60.0;
+            // Only measure real-time play: not fast-forwarding, no popup menu, and no big UI window open
+            // (the Settings window is a normal window, not a popup, so the emulator keeps running behind
+            // it and dips -- which reads as "slow while paused in a menu"). Exclude those explicitly.
+            bool ui_open = menu_open || show_settings_window || show_core_options || show_machine_configuration ||
+                show_save_manager;
+            bool measuring = (fsys->run_state == FSS_play) && !ff_held && !ui_open && fsys->actual_fps > 0.0;
+            double dt = io.DeltaTime > 0.0f ? io.DeltaTime : 1.0 / 60.0;
+            // Settle window after resuming real-time play (menu close / un-pause / end of fast-forward):
+            // the first ~1.5s are resync transients (pacing-accumulator refill, JIT warm-up) that dip
+            // below refresh without being a real perf problem -- don't let them arm the advisor.
+            static bool prev_measuring = false;
+            static double settle_left = 0.0;
+            if (measuring && !prev_measuring) settle_left = 1.5;
+            prev_measuring = measuring;
+            // A switch of window mode (fullscreen, or between the console interface and the full GUI)
+            // recreates the swapchain and resizes what is drawn: its first seconds are transients too.
+            static bool prev_fullscreen = fullscreen_mode, prev_console = console.active;
+            if (fullscreen_mode != prev_fullscreen || console.active != prev_console) {
+                prev_fullscreen = fullscreen_mode;
+                prev_console = console.active;
+                settle_left = std::max(settle_left, 3.0);
+                perf_slow_secs = 0.0;
+            }
+            if (!measuring)            { perf_slow_secs = 0.0; settle_left = 0.0; } // paused/menu/FF: clean reset, no carry-over
+            else if (settle_left > 0.0) { settle_left -= dt; perf_slow_secs = 0.0; } // settling: ignore transients
+            else if (fsys->actual_fps < target * 0.92) perf_slow_secs += dt;
+            else perf_slow_secs = (perf_slow_secs > 2.0 * dt) ? perf_slow_secs - 2.0 * dt : 0.0; // decay
+            // Not the Xbox: none of the advice applies to it, and the modal (it pauses the machine) armed
+            // during the first seconds of its boot, holding a black screen.
+            if (measuring && !benchmark_mode && perf_slow_secs > 3.0 && !perf_advice_show && !perf_advice_shown_run.count(which) &&
+                which != jsm::systems::XBOX &&
+                (!core_key || settings.get_core_option(core_key, "perf_advice_off", 0) == 0)) {
+                perf_bottleneck = (perf_gpu_ms > perf_emu_ms) ? 1 : 0;
+                perf_advice_fps = fsys->actual_fps;
+                perf_advice_show = true;
+                perf_advice_dont_show = false;
+                perf_advice_shown_run.insert(which); // once per system per run (won't re-pop this session)
+            }
+        }
+
+        // Explicit pacing diagnostics only. Normal play performs no periodic log I/O.
+        // Set EMUSYNE_FRAME_TIMING_LOG to a file path, or "-" for stdout.
+        static const char *frame_timing_path = getenv("EMUSYNE_FRAME_TIMING_LOG");
+        if (frame_timing_path && *frame_timing_path) {
+            static double last_log = -1.0;
+            double now = ImGui::GetTime();
+            if (last_log < 0.0 || now - last_log >= 1.0) {
+                last_log = now;
+                double target = (fsys->output.display && fsys->output.display->fps > 0.0) ? fsys->output.display->fps : 60.0;
+                const char *pm = "FIFO(vsync)";
+                if (device && device->present_mode == VK_PRESENT_MODE_MAILBOX_KHR)        pm = "MAILBOX";
+                else if (device && device->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) pm = "IMMEDIATE";
+                // DC: VERIFY the cached interpreter is actually executing (vs the slow per-instruction path,
+                // which runs when CPU Mode is non-cached OR a heavy debugger forces it). Report the split.
+                char sh4[448] = "";
+#if DC_SUBSYS_TIMING
+                if (which == jsm::systems::DREAMCAST && fsys->sys) {
+                    auto *dc = static_cast<DREAMCAST::core *>(fsys->sys);
+                    static u64 lc = 0, ls = 0;
+                    u64 c = dc->dbg_run_cached, s = dc->dbg_run_slow;
+                    u64 dcc = c - lc, dss = s - ls; lc = c; ls = s;
+                    double cp = (dcc + dss) ? 100.0 * static_cast<double>(dcc) / static_cast<double>(dcc + dss) : 0.0;
+                    // Per-subsystem host-ms spent over the last wall second (where cpu(emu) actually goes):
+                    // sh4 = SH4 exec incl. inline TA/geometry; arm = AICA ARM7; snd = AICA sound+DSP mix;
+                    // gpuwait = the CPU<->GPU serialization stall. "other" (Holly snapshot/scheduler) is the
+                    // remainder. Sum ~= how saturated the host is.
+                    static u64 lt_sh4 = 0, lt_arm = 0, lt_snd = 0, lt_gw = 0, lt_ho = 0, lt_rn = 0, lt_gpx = 0, lt_uf = 0, lt_pr = 0, lcomp = 0, lrec = 0, lt_ee = 0;
+                    static double prev_t = -1.0;
+                    double dt = (prev_t < 0.0) ? 1.0 : (now - prev_t); if (dt <= 0.0) dt = 1.0; prev_t = now;
+                    // gpuwait: the machine waiting for its host renderer; render: the renderer's thread drawing.
+                    u64 tsh4 = dc->dbg_t_sh4, tarm = dc->aica.dbg_t_arm, tsnd = dc->aica.dbg_t_snd;
+                    u64 tgw = dc_host ? dc_host->machine_wait_ns() : 0;
+                    u64 tho = dc->holly.dbg_t_render, trn = dc_host ? dc_host->render_busy_ns() : 0;
+                    u64 tgpx = 0;
+                    u64 tuf = g_uiframe_ns, tpr = g_present_ns; // outer-loop UI-frame span + present-path span
+                    static u64 lself = 0;
+                    u64 tcomp = dc->cpu.dbg_compiles, trec = dc->cpu.dbg_recompiles, tself = dc->cpu.dbg_selfcheck;
+                    double k = 1e-6 / dt; // ns delta -> ms per second
+                    double m_sh4 = (tsh4 - lt_sh4) * k, m_arm = (tarm - lt_arm) * k,
+                           m_snd = (tsnd - lt_snd) * k, m_gw = (tgw - lt_gw) * k,
+                           m_ho = (tho - lt_ho) * k, m_rn = (trn - lt_rn) * k, m_gpx = (tgpx - lt_gpx) * k;
+                    double m_enc = m_rn - m_gpx; if (m_enc < 0.0) m_enc = 0.0; // render = CPU encode + GPU exec (fence wait)
+                    double m_uf = (tuf - lt_uf) * k, m_pr = (tpr - lt_pr) * k; // UI-frame span / present-path span per sec
+                    double m_ee = (g_emu_exec_ns - lt_ee) * k; lt_ee = g_emu_exec_ns; // real advance_time() wall/sec
+                    // ImGui window build = the UI-frame span minus emu execution (advance_time, which already
+                    // includes the holly snapshot) and the DC render. sh4/arm/snd host counters are 0 in release
+                    // (compiled out), so subtracting the measured emu-exec wall is what makes this honest.
+                    double m_uibuild = m_uf - m_ee - m_rn; if (m_uibuild < 0.0) m_uibuild = 0.0; // CPU ImGui window build
+                    double r_comp = (tcomp - lcomp) / dt, r_rec = (trec - lrec) / dt, r_self = (tself - lself) / dt; // blocks/sec
+                    lt_sh4 = tsh4; lt_arm = tarm; lt_snd = tsnd; lt_gw = tgw; lt_ho = tho; lt_rn = trn; lt_gpx = tgpx; lt_uf = tuf; lt_pr = tpr; lcomp = tcomp; lrec = trec; lself = tself;
+                    snprintf(sh4, sizeof(sh4),
+                             "  sh4=%s cached=%.1f%% slowcyc=%llu debug=%d  [host-ms/s sh4=%.0f arm=%.0f snd=%.0f holly=%.0f render=%.0f(enc=%.0f gpu=%.0f) gpuwait=%.0f]  [loop uibuild=%.0f present=%.0f]  [blocks/s comp=%.0f recomp=%.0f selfck=%.0f]",
+                             dc->cpu.jit_enable ? "DYNAREC" : (dc->cpu.cached_mode ? "CACHED" : "INTERP"), cp, (unsigned long long)dss, dbg.do_debug ? 1 : 0,
+                             m_sh4, m_arm, m_snd, m_ho, m_rn, m_enc, m_gpx, m_gw, m_uibuild, m_pr, r_comp, r_rec, r_self);
+                    // DC_UIPROF: per-section ImGui-build flame graph (ms/s).
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+                    static u64 lt_ew=0, lt_pl=0, lt_md=0, lt_dv=0, lt_mn=0, lt_nf=0, lt_ir=0, lt_rv=0, lt_in=0, lt_rp=0;
+                    {
+                        double ew=(g_ui_emuwin_ns-lt_ew)*k, pl=(g_ui_play_ns-lt_pl)*k, md=(g_ui_media_ns-lt_md)*k,
+                               dv=(g_ui_debug_ns-lt_dv)*k, mn=(g_ui_menu_ns-lt_mn)*k,
+                               nf=(g_imgui_nf_ns-lt_nf)*k, ir=(g_imgui_render_ns-lt_ir)*k;
+                        double windows = ew+pl+md+dv+mn;
+                        // localize mainloop-rest: render_dc_gpu_view SETUP (whole call minus the timed render block), input, reap
+                        double rvsetup=(g_ml_rdcv_ns-lt_rv)*k - m_rn, in=(g_ml_input_ns-lt_in)*k, rp=(g_ml_reap_ns-lt_rp)*k;
+                        if (rvsetup < 0) rvsetup = 0;
+                        double rest = m_uibuild - nf - ir - windows;
+                        printf("\n[uiprof ms/s] NewFrame=%.0f drawgen=%.0f windows=%.0f | rest=%.0f { rdcv-setup=%.0f input=%.0f reap=%.0f other=%.0f } of uibuild=%.0f\n",
+                               nf, ir, windows, rest, rvsetup, in, rp, rest - rvsetup - in - rp, m_uibuild);
+                    }
+                    lt_ew=g_ui_emuwin_ns; lt_pl=g_ui_play_ns; lt_md=g_ui_media_ns; lt_dv=g_ui_debug_ns; lt_mn=g_ui_menu_ns;
+                    lt_nf=g_imgui_nf_ns; lt_ir=g_imgui_render_ns; lt_rv=g_ml_rdcv_ns; lt_in=g_ml_input_ns; lt_rp=g_ml_reap_ns;
+#endif
+                    static bool warned = false; // one-shot popup if the slow path is actually dominating
+                    if (!warned && (dcc + dss) > 1'000'000 && dss > dcc) { warned = true; ImGui::OpenPopup("##slow_interp_warn"); }
+                }
+#endif
+                // emu_fps = emulated frame rate (the wall-clock accumulator runs up to 4 emulated frames per
+                // host iteration to hold the game timebase at the target, so it stays ~target even when the
+                // host is slow -- and overshoots when catching up). disp_fps = io.Framerate = the ACTUAL
+                // on-screen present rate. When cpu(emu) (per-host-iteration batch time) exceeds the frame
+                // budget, emu_fps stays at target but disp_fps drops -- that's the real "is it smooth" number.
+                char line[768];
+                snprintf(line, sizeof(line),
+                         "[perf] t=%.0fs emu_fps=%.1f/%.0f disp_fps=%.1f  cpu(emu)=%.2fms  gpu(render)=%.2fms  present=%s%s%s\n",
+                         now, fsys->actual_fps, target, io.Framerate, perf_emu_ms, perf_gpu_ms, pm,
+                         (device && device->software_render) ? "  [SOFTWARE-VULKAN]" : "", sh4);
+                static FILE *pf = strcmp(frame_timing_path, "-") == 0 ? stdout : fopen(frame_timing_path, "w");
+                if (pf) { fputs(line, pf); fflush(pf); }
+            }
+        }
+        render_perf_advice_modal(); // drawn here so it also overlays the fullscreen path below
+        render_spatial_sound_hint();
+
+        // Apply OS-level (borderless desktop) fullscreen when the mode changed (hotkey / menu / saved setting).
+        // A question before the game starts (its hard disk, its BIOS) is asked in the window it was launched
+        // from: full screen once it is answered.
+        static bool fs_applied = false;
+        const bool asking = xbox_disk_choice.open || show_bios_warning;
+        if (fullscreen_mode != fs_applied && !(fullscreen_mode && asking)) {
+            if (device && device->window) SDL_SetWindowFullscreen(device->window, fullscreen_mode);
+            if (!fullscreen_mode) SDL_ShowCursor(); // never leave the cursor hidden after exiting fullscreen
+            fs_applied = fullscreen_mode;
+        }
+
+        if (fullscreen_mode || console.active) {
+            // Auto-hide the menu bar + cursor for an immersive view; reveal them when the mouse is near the
+            // top edge or has moved recently (move-to-wake), then hide again after a couple of idle seconds.
+            // Computed before the emu draw so it can use the freed menu strip when hidden.
+            static double last_move = 0.0; static ImVec2 last_pos{ -1.0f, -1.0f };
+            double now = ImGui::GetTime();
+            if (io.MousePos.x != last_pos.x || io.MousePos.y != last_pos.y) { last_move = now; last_pos = io.MousePos; }
+            bool show_ui = (io.MousePos.y >= 0.0f && io.MousePos.y < ImGui::GetFrameHeight() * 1.5f)
+                           || (now - last_move < 2.5);
+
+            ImTextureID fs_tex = fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST)
+                                 ? (ImTextureID)host_display_ds : 0;
+            // In the headset the eyes' frames (the right's put in as that eye draws: xr_vulkan_main).
+            if (g_xr_mode && g_xr_eye_textures[0] && fsys->sys && which == jsm::systems::XBOX)
+                fs_tex = g_xr_eye_textures[0];
+            // The performance overlay (the console menu's), `top` below the window's top.
+            const auto perf_overlay = [&](float top) {
+                const int stats = console.stats_level(*this);
+                // Not over the console's menu: it pauses the game, and its title shares the top left.
+                if (!stats || console.in_menu()) return;
+                // With the guest's frames: a change of text alone must not present a window between them.
+                static double stats_at = 0.0;
+                if (host_display_new_frame() || now - stats_at >= 0.5) {
+                    update_perf_line();
+                    stats_at = now;
+                }
+                draw_console_perf_lines(stats, top);
+            };
+            if (console.active) {
+                render_emu_fullscreen(fsys, io, nearest_sampler, settings, false, fs_tex);
+                console.render_in_game(*this);
+                console.render_paused_notice(*this);
+                perf_overlay(console.menu_strip_height()); // below the strip that opens the menu while it shows
+                // A controller's interface: the cursor only while a menu or panel is open and the mouse has just moved,
+                // or the strip that opens the menu shows.
+                const bool panel = console.in_menu() || show_bios_warning || show_load_error || xbox_disk_choice.open;
+                if ((panel && now - last_move < 2.5) || console.menu_strip_height() > 0.0f) SDL_ShowCursor();
+                else SDL_HideCursor();
+                end_frame_ui();
+                return;
+            }
+            render_emu_fullscreen(fsys, io, nearest_sampler, settings, show_ui, fs_tex);
+            perf_overlay(show_ui ? ImGui::GetFrameHeight() : 0.0f); // under the menu bar while it shows
+            render_settings_window();
+            if (show_ui) { SDL_ShowCursor(); render_main_menu_bar(); }
+            else         { SDL_HideCursor(); }
+            if (console.available) console.render_in_game(*this); // the console's menu, over the full GUI
+            console.render_paused_notice(*this);
+            end_frame_ui();
+            return;
+        }
+
+        ImTextureID hw_main = 0;
+#if EMUSYNE_HAS_CORE(pc)
+        if (pc_renderer && pc_renderer->ready() && pc_glide_ds && pc_glide_presenting &&
+            fsys->sys && jsm::pc_system(which) && pc_glide_core == fsys->sys)
+            hw_main = (ImTextureID)pc_glide_ds;
+#endif
+#if EMUSYNE_HAS_CORE(xbox)
+        if (xbox_renderer && xbox_renderer->ready() && xbox_hw_ds &&
+            fsys->sys && which == jsm::systems::XBOX)
+            hw_main = (ImTextureID)xbox_hw_ds;
+#endif
+        // A host renderer's display (the Xbox's, the Dreamcast's).
+        if (host_display_ds && fsys->sys && (which == jsm::systems::XBOX || which == jsm::systems::DREAMCAST))
+            hw_main = (ImTextureID)host_display_ds;
+        render_pc_vga_view();
+        u64 _uw0 = SDL_GetTicksNS();
+        update_perf_line();
+        auto [w1_pos, w1_size] = render_emu_window(fsys, io, nearest_sampler, settings, core_key, !fsys->has_second_display(), hw_main);
+        g_ui_emuwin_ns += SDL_GetTicksNS() - _uw0;
+        if (!fsys->uses_composite_layout())
+            render_emu_window2(fsys, io, nearest_sampler, settings, w1_pos, w1_size);
+
+        {
+            ImVec2 vp = ImGui::GetMainViewport()->Size;
+            ImGui::SetNextWindowPos(ImVec2(vp.x - 270.0f, 30.0f), ImGuiCond_FirstUseEver);
+        }
+        u64 _pl0 = SDL_GetTicksNS();
+        if (ImGui::Begin("Play", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            static int steps[4] = { 100, 1, 1, 1 };
+            bool play_pause = false;
+            bool step_clocks = false, step_scanlines = false, step_frames = false, step_render = false;
+            bool trace_enabled = dbg.do_debug;
+            ImGuiWindowFlags window_flags = ImGuiWindowFlags_None;
+
+            // Mouse and physical-keyboard capture are independent. This
+            // keeps host hotkeys usable while keyboard capture is off, and
+            // virtual keys remain available in either state.
+            if (has_live_mouse || has_live_keyboard) {
+                ImGui::Separator();
+                if (has_live_mouse) {
+                    if (ImGui::Button(g_mouse_captured ? "Release Mouse" : "Capture Mouse")) {
+                        if (g_mouse_captured) release_mouse_capture();
+                        else start_mouse_capture(fsys);
+                    }
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Grab the cursor and send relative mouse motion to the guest.\n"
+                                          "Press Alt+Esc or lose focus to release (plain Esc goes to the guest).");
+                }
+                if (has_live_keyboard) {
+                    if (has_live_mouse) ImGui::SameLine();
+                    ImGui::Checkbox("Capture Keyboard", &g_keyboard_captured);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Send physical host keys to the emulated keyboard.\n"
+                                          "Turn this off to use emulator hotkeys. Virtual keys still work.");
+                }
+                if (has_live_mouse) {
+                    float sens = settings.get_setting_int("capture_mouse_sens_pct", 100) / 100.0f;
+                    ImGui::SetNextItemWidth(160);
+                    if (ImGui::SliderFloat("Mouse sensitivity", &sens, 0.1f, 3.0f, "%.2fx"))
+                        settings.set_setting_int("capture_mouse_sens_pct", static_cast<int>(sens * 100.0f + 0.5f));
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Scales relative host mouse movement sent to the guest.");
+                }
+                ImGui::Separator();
+            }
+
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f);
+            if (ImGui::BeginChild("Playback Controls", ImVec2(200, 150), ImGuiChildFlags_None, window_flags)) {
+                play_pause = ImGui::Button("Play/pause");
+                ImGui::SameLine();
+                if (ImGui::Button("Screenshot"))
+                    fsys->screenshot = true;
+
+                ImGui::PushID(1);
+                step_clocks = ImGui::Button("Step");
+                ImGui::PopID();
+                ImGui::SameLine();
+                ImGui::InputInt("cycles", &steps[0]);
+
+                ImGui::PushID(2);
+                step_scanlines = ImGui::Button("Step");
+                ImGui::PopID();
+                ImGui::SameLine();
+                ImGui::InputInt("lines", &steps[1]);
+
+                ImGui::PushID(3);
+                step_frames = ImGui::Button("Step");
+                ImGui::PopID();
+                ImGui::SameLine();
+                ImGui::InputInt("frames", &steps[2]);
+
+                ImGui::PushID(4);
+                step_render = ImGui::Button("Step Render");
+                ImGui::PopID();
+
+                ImGui::PushID(5);
+                ImGui::Checkbox("Debugging enabled (slower)", &trace_enabled);
+                ImGui::PopID();
+                if (dbg.do_debug != trace_enabled) {
+                    if (trace_enabled) dbg_enable_trace();
+                    else dbg_disable_trace();
+                }
+                // DC renderer toggles (SW/565/SSAA/OIT) live in Settings -> Options -> Display.
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+
+            render_cpu_profile_controls();
+
+            if (play_pause) {
+                if (fsys->run_state == FSS_pause) do_play();
+                else                              do_pause();
+            }
+            bool stepped = false;
+            if (step_scanlines) { dbg_unbreak(); step_machine(0, steps[1], 0); last_frame_was_whole = false; stepped = true; }
+            if (step_clocks)    { dbg_unbreak(); step_machine(steps[0], 0, 0); last_frame_was_whole = false; stepped = true; }
+            if (step_frames)    { dbg_unbreak(); step_machine(0, 0, steps[2]); last_frame_was_whole = true; stepped = true; }
+            if (step_render) { ::dbg.break_on_render = true; dbg_unbreak(); step_machine(0, 0, 600); last_frame_was_whole = true; stepped = true; }
+            if (stepped) fsys->present();
+
+            // ── Chassis controls (pause buttons, switches, etc.) ─────────────
+            if (fsys->io.chassis.vec) {
+                auto& pio = fsys->io.chassis.get();
+                bool any_shown = false;
+                for (auto& db : pio.chassis.digital_buttons) {
+                    if (db.common_id == DBCID_ch_power || db.common_id == DBCID_ch_reset)
+                        continue;
+                    any_shown = true;
+                }
+                if (any_shown) {
+                    ImGui::Separator();
+                    bool first = true;
+                    for (auto& db : pio.chassis.digital_buttons) {
+                        if (db.common_id == DBCID_ch_power || db.common_id == DBCID_ch_reset)
+                            continue;
+                        if (!first) ImGui::SameLine();
+                        first = false;
+                        ImGui::PushID((int)db.common_id);
+                        if (db.kind == DBK_SWITCH) {
+                            // Toggle button — highlighted when active
+                            if (db.state)
+                                ImGui::PushStyleColor(ImGuiCol_Button,
+                                    ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                            if (ImGui::Button(db.name))
+                                fsys->chassis_gui_pulse[(int)db.common_id] = true;
+                            if (db.state) ImGui::PopStyleColor();
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("%s: %s (click or hotkey to toggle)",
+                                    db.name, db.state ? "ON" : "OFF");
+                        } else {
+                            // Momentary button — pulse for one frame
+                            if (ImGui::Button(db.name))
+                                fsys->chassis_gui_pulse[(int)db.common_id] = true;
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("%s: click or hold hotkey", db.name);
+                        }
+                        ImGui::PopID();
+                    }
+                }
+            }
+
+            framevars fv = fsys->get_framevars();
+
+            // Front-panel lamps. Activity is latched by the core and cleared when read, so a
+            // single sector access still lights for a frame instead of falling between polls;
+            // the lamps hold briefly afterwards so short bursts stay visible.
+            const bool powered = fsys->machine && fsys->machine->devices &&
+                                 fsys->machine->devices->power_state() != SPS_off;
+            const double now = ImGui::GetTime();
+            for (int lamp = 0; lamp < 3; lamp++)
+                if (fv.drive_activity & (1u << lamp)) drive_lamp_until[lamp] = now + 0.12;
+            const auto led = [&](const char *label, bool lit, ImVec4 on) {
+                ImGui::SameLine();
+                ImGui::TextColored(lit ? on : ImVec4(0.25f, 0.25f, 0.25f, 1.0f), "%s", "\xe2\x97\x8f");
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::TextDisabled("%s", label);
+            };
+            led("Power", powered, ImVec4(0.25f, 0.95f, 0.35f, 1.0f));
+            led("HDD", powered && now < drive_lamp_until[1], ImVec4(1.0f, 0.55f, 0.15f, 1.0f));
+            led("FDD", powered && now < drive_lamp_until[0], ImVec4(1.0f, 0.55f, 0.15f, 1.0f));
+
+            ImGui::SameLine();
+            ImGui::Text("Frame: %llu", static_cast<unsigned long long>(fv.master_frame));
+            ImGui::Text("X,Y:%d,%d", fv.x, fv.scanline);
+
+            ImGui::Separator();
+            if (ImGui::SmallButton("Save Manager")) {
+                show_save_manager = !show_save_manager;
+                settings.set_show_save_manager(show_save_manager);
+            }
+        }
+        ImGui::End();
+        g_ui_play_ns += SDL_GetTicksNS() - _pl0;
+
+        framevars end_fv = fsys->get_framevars();
+        bool update_dasm_scroll = (start_fv.master_cycle != end_fv.master_cycle);
+
+        if (show_core_options)
+            render_opt_view(fsys, settings, AppSettings::sys_to_core_key(which),
+                device && device->frag_stores_atomics, &show_core_options);
+        UIPROF(g_ui_media_ns, render_media_window());
+        if (!benchmark_mode)
+            UIPROF(g_ui_debug_ns, render_debug_views(io, update_dasm_scroll, end_fv.master_cycle));
+    }
+
+    if (console.active) {
+        if (!fsys) { SDL_ShowCursor(); console.render(*this); }
+    } else {
+        // The full GUI: the console's home under its windows, or the console's menu over them and a game.
+        if (console.available && !fsys) console.render(*this);
+        render_save_manager();
+        render_xbox_saves_window();
+        render_xbox_save_manager();
+        render_machine_configuration_window();
+        render_settings_window();
+        UIPROF(g_ui_menu_ns, render_main_menu_bar());
+        if (console.available && fsys) console.render_in_game(*this);
+    }
+#ifndef NDEBUG
+    if (show_controller_catalog && !fullscreen_mode) render_controller_catalog_comparison(settings);
+    if (show_keyboard_catalog && !fullscreen_mode) render_keyboard_catalog_comparison();
+    if (show_lightgun_catalog && !fullscreen_mode) render_lightgun_catalog_comparison();
+    if (show_device_graph && !fullscreen_mode) render_device_graph(fsys);
+#endif
+    end_frame_ui();
+}
+
+void imgui_emusyne_app::end_frame_ui()
+{
+    // The guest asked to switch off (APM). Do exactly what the user's own Power Off does, rather
+    // than leaving the machine running behind "it is now safe to turn off".
+    if (fsys && fsys->sys && fsys->machine && fsys->machine->devices &&
+        fsys->machine->devices->power_state() != SPS_off && fsys->get_framevars().power_off_requested)
+        do_power_off();
+    render_bios_warning();
+    render_xbox_disk_choice();
+    render_load_error();
+    render_machine_stopped();
+
+    // Software-Vulkan warning
+    // If no hardware GPU was found and a CPU (software) Vulkan implementation got selected, rendering will
+    // crawl. Pop a one-time modal so the user knows to install/update their GPU driver (the device picker
+    // already prefers discrete > integrated > virtual and only falls back to software as a last resort).
+    {
+        static bool sw_checked = false;
+        if (!sw_checked) {
+            sw_checked = true;
+            if (device && device->software_render) ImGui::OpenPopup("##sw_vulkan_warn");
+        }
+        if (ImGui::BeginPopupModal("##sw_vulkan_warn", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Software Vulkan detected -- rendering will be very slow");
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::TextWrapped(
+                "No hardware Vulkan GPU was found, so a CPU (software) Vulkan implementation is in use. "
+                "Frame rates will be a fraction of normal.\n\n"
+                "Install or update your graphics card's Vulkan driver (NVIDIA / AMD / Intel) and restart Emusyne.");
+            ImGui::Spacing();
+            if (ImGui::Button("OK", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
+
+    // Slow (non-cached) SH4 interpreter warning
+    // Triggered from the frame-timing log when the slow per-instruction path is dominating, even though the
+    // CPU Mode option should be Cached.
+    if (ImGui::BeginPopupModal("##slow_interp_warn", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("SH4 is running the slow (non-cached) interpreter");
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextWrapped(
+            "Most Dreamcast CPU cycles are going through the slow per-instruction interpreter rather than the "
+            "cached-block interpreter, which roughly halves performance.\n\n"
+            "Check Settings > Core Options > CPU Mode = \"Dynarec\", and close any heavy debug "
+            "windows (CPU trace / disassembly) -- those force the slow path. See emusyne_frametimes.txt "
+            "(next to the executable) for the live cached%% split.");
+        ImGui::Spacing();
+        if (ImGui::Button("OK", ImVec2(120, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // ── Save-state BIOS mismatch warning ─────────────────────────────────────
+    if (fsys && fsys->load_bios_warned) {
+        ImGui::OpenPopup("##bios_state_warn");
+        fsys->load_bios_warned = false;
+    }
+    if (ImGui::BeginPopupModal("##bios_state_warn", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Save State BIOS Warning");
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (fsys)
+            ImGui::TextWrapped("%s", fsys->load_bios_warning_str);
+        ImGui::Spacing();
+        if (ImGui::Button("OK", ImVec2(120, 0)))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+void imgui_emusyne_app::at_end()
+{
+    g_perf_log.close("the program closed");
+    benchmark_power_policy_restore();
+    if (machine_import.active) machine_import.cancel.store(true);
+    if (machine_import.worker.joinable()) machine_import.worker.join();
+    gui_mt_stop(); gui_mt = false; // MT: join the emu worker before any teardown below touches the core
+    record_finish(); // flush + close any open .einp recording before the system is torn down
+    reap_fsys();
+    if (fsys) {
+        wait_gpu_idle();
+        // Do NOT destroy_system() early here. ~full_system() persists the machine bundle and flushes/closes
+        // persistent storage (cart SRAM, VMUs) -- all of which read the LIVE emulation system and its IO
+        // devices -- and only THEN calls destroy_system(). An early destroy_system() freed those IO devices
+        // (machine.reset() + io=fsio{}), so the destructor's sync/close walked freed persistent_stores: the
+        // intermittent process-teardown UAF (worst on Soul Calibur). Let delete run the correct order itself.
+        delete fsys;
+        fsys = nullptr;
+    }
+#ifdef JSM_VULKAN
+    if (xbox_hw_ds) {
+        ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(xbox_hw_ds));
+        xbox_hw_ds = nullptr;
+        xbox_hw_view = nullptr;
+    }
+    wait_gpu_idle();
+    destroy_host_display_imports();
+#if EMUSYNE_HAS_CORE(xbox)
+    destroy_xbox_inspector();
+    if (xbox_renderer) {
+        wait_gpu_idle();
+        xbox_renderer->teardown();
+        delete xbox_renderer;
+        xbox_renderer = nullptr;
+    }
+#endif
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+    // The NV2A's and the GeForce3's host renderers stop their threads here, after their machines.
+    // Never deleted, the threads ran on into the process's exit, where the driver's own statics go
+    // under a pipeline still compiling (Adreno's compiler takes 20 s over one of BMT's transforms).
+    delete xbox_host_renderer;
+    xbox_host_renderer = nullptr;
+    xbox_host_renderer_core = nullptr;
+    delete gf3_renderer;
+    gf3_renderer = nullptr;
+#endif
+#if EMUSYNE_HAS_CORE(dreamcast)
+    // The Dreamcast's host renderer stops its thread and lets its device go, after its machine.
+    delete dc_host;
+    dc_host = nullptr;
+    dc_host_core = nullptr;
+#endif
+    if (pc_glide_ds) {
+        ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(pc_glide_ds));
+        pc_glide_ds = nullptr;
+    }
+    if (pc_glide_depth_ds) {
+        ImGui_ImplVulkan_RemoveTexture(
+            static_cast<VkDescriptorSet>(pc_glide_depth_ds));
+        pc_glide_depth_ds = nullptr;
+    }
+    if (pc_glide_texture_ds) {
+        ImGui_ImplVulkan_RemoveTexture(
+            static_cast<VkDescriptorSet>(pc_glide_texture_ds));
+        pc_glide_texture_ds = nullptr;
+    }
+#if EMUSYNE_HAS_CORE(pc)
+    if (pc_renderer) {
+        wait_gpu_idle();
+        pc_renderer->teardown();
+        delete pc_renderer;
+        pc_renderer = nullptr;
+    }
+#endif
+    if (pc_glide_debug_ds) {
+        ImGui_ImplVulkan_RemoveTexture(
+            static_cast<VkDescriptorSet>(pc_glide_debug_ds));
+        pc_glide_debug_ds = nullptr;
+        pc_glide_debug_view = nullptr;
+    }
+    if (pc_glide_debug_depth_ds) {
+        ImGui_ImplVulkan_RemoveTexture(
+            static_cast<VkDescriptorSet>(pc_glide_debug_depth_ds));
+        pc_glide_debug_depth_ds = nullptr;
+        pc_glide_debug_depth_view = nullptr;
+    }
+#if EMUSYNE_HAS_CORE(pc)
+    if (pc_debug_renderer) {
+        wait_gpu_idle();
+        pc_debug_renderer->teardown();
+        delete pc_debug_renderer;
+        pc_debug_renderer = nullptr;
+    }
+#endif
+#endif
+}
+
+
+#ifdef JSM_VULKAN
+static void vk_swap_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to,
+                            VkPipelineStageFlags s0, VkPipelineStageFlags s1, VkAccessFlags a0, VkAccessFlags a1) {
+    VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    b.oldLayout = from; b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img; b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    b.srcAccessMask = a0; b.dstAccessMask = a1;
+    vkCmdPipelineBarrier(cb, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+// A UI script's shot: the window's image as drawn, copied to memory the host reads. The image is left in
+// TRANSFER_SRC_OPTIMAL.
+struct window_shot {
+    VkBuffer buffer{};
+    VmaAllocation memory{};
+    void *pixels{};
+    u32 width{}, height{};
+    bool bgr{};
+};
+static bool record_window_shot(vk_context &vk, VkCommandBuffer cb, VkImage image, window_shot &shot) {
+    const VkFormat format = vk.swapchain_format;
+    const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    if (!vk.swapchain_readable || (!bgr && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB)) {
+        std::fprintf(stderr, "[ui-script] the window's images cannot be copied (format %d)\n", int(format));
+        return false;
+    }
+    shot.width = vk.swapchain_extent.width;
+    shot.height = vk.swapchain_extent.height;
+    shot.bgr = bgr;
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = VkDeviceSize(shot.width) * shot.height * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(vk.allocator, &bci, &aci, &shot.buffer, &shot.memory, &info) != VK_SUCCESS) return false;
+    shot.pixels = info.pMappedData;
+    vk_swap_barrier(cb, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.imageExtent = { shot.width, shot.height, 1 };
+    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.buffer, 1, &copy);
+    VkMemoryBarrier host = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    return true;
+}
+// Once the frame's work is done: the shot to a PNG at `path`, and its buffer freed.
+static void write_window_shot(vk_context &vk, window_shot &shot, const std::string &path) {
+    vmaInvalidateAllocation(vk.allocator, shot.memory, 0, VK_WHOLE_SIZE);
+    std::vector<u8> rgba(size_t(shot.width) * shot.height * 4);
+    const u8 *from = static_cast<const u8 *>(shot.pixels);
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        rgba[i + 0] = from[i + (shot.bgr ? 2 : 0)];
+        rgba[i + 1] = from[i + 1];
+        rgba[i + 2] = from[i + (shot.bgr ? 0 : 2)];
+        rgba[i + 3] = 255;
+    }
+    if (stbi_write_png(path.c_str(), int(shot.width), int(shot.height), 4, rgba.data(), int(shot.width * 4)))
+        std::fprintf(stderr, "[ui-script] shot %s (%ux%u)\n", path.c_str(), shot.width, shot.height);
+    else
+        std::fprintf(stderr, "[ui-script] shot %s could not be written\n", path.c_str());
+    vmaDestroyBuffer(vk.allocator, shot.buffer, shot.memory);
+    shot = {};
+}
+
+// A library that ends the process itself while the machine runs (Xlib's exit when its display's connection is
+// lost: the compositor ended under the app) would run the exit handlers and the allocator's teardown under the
+// machine's threads, which faulted and left a core of the whole machine. On Linux the process leaves at once
+// instead (status 1). Not on Android, where no display connection ends the process.
+static std::atomic<bool> g_leaving_in_order{false};
+#if defined(__linux__) && !defined(__ANDROID__)
+static void leave_at_once_unless_in_order() {
+    if (g_leaving_in_order.load(std::memory_order_acquire)) return;
+    std::fprintf(stderr, "[gui] the process was ended from within while the machine ran (its display lost?): leaving at once\n");
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(1);
+}
+#endif
+
+#if EMUSYNE_WINDOW_ICON
+#include "stb_image.h"
+namespace gui_icon { extern const u8 window_png[]; extern const u64 window_png_bytes; }
+// The app's icon on its window, and in the Dock for a macOS executable outside an app bundle that has it.
+static void set_window_icon(SDL_Window *window) {
+#if defined(__APPLE__)
+    std::error_code error;
+    if (const char *base = SDL_GetBasePath(); base && std::filesystem::exists(std::string(base) + "emusyne.icns", error))
+        return;
+#endif
+    int w = 0, h = 0, channels = 0;
+    stbi_uc *pixels = stbi_load_from_memory(gui_icon::window_png, static_cast<int>(gui_icon::window_png_bytes), &w, &h,
+                                            &channels, 4);
+    if (!pixels) return;
+    if (SDL_Surface *icon = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, pixels, w * 4)) {
+        SDL_SetWindowIcon(window, icon);
+        SDL_DestroySurface(icon);
+    }
+    stbi_image_free(pixels);
+}
+#endif
+
+static int vulkan_main(imgui_emusyne_app &app) {
+    // Captured (relative-mode) mouse deltas must not pass through the host OS pointer
+    // acceleration curve: the guest applies its own, and stacking the two makes captured
+    // aim feel nothing like the host pointer. 0 = raw hardware deltas where the platform
+    // can provide them.
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
+#if defined(SDL_PLATFORM_MACOS)
+    // macOS's GameController framework claims pads it never lists (an 8BitDo Ultimate 2C over Bluetooth), and
+    // SDL's IOKit driver leaves every claimed pad to the MFi driver, so such a pad never appears. Without the MFi
+    // driver, HIDAPI and IOKit open them all. SDL_JOYSTICK_MFI=1 in the environment brings it back.
+    SDL_SetHint(SDL_HINT_JOYSTICK_MFI, "0");
+#endif
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
+    // Trace log lands next to the .exe, not in whatever the CWD happens to be. (SDL owns this string.)
+    dbglog_file_set_dir(SDL_GetBasePath());
+    float main_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    SDL_WindowFlags wf = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN;
+    app.default_win_w = (int)(1280 * main_scale);
+    app.default_win_h = (int)(800 * main_scale);
+    // First launch with no profile: open compact + titled as the welcome/profile-picker (restored on pick,
+    // see render_first_run_screen). Otherwise the normal emulator window.
+    const char *win_title = app.needs_first_run ? "Welcome to " EMUSYNE_PRODUCT_NAME : idle_window_title();
+    int win_w = app.needs_first_run ? (int)(640 * main_scale) : app.default_win_w;
+    int win_h = app.needs_first_run ? (int)(420 * main_scale) : app.default_win_h; // refined by the auto-fit in render_first_run_screen
+    // Clamp to the display's usable area: on a low-res or heavily-scaled display (e.g. 1280x720 @ 150%),
+    // 1280x800 * content-scale exceeds the screen and the title bar / menus land off-screen.
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) {
+        if (win_w > usable.w) win_w = usable.w;
+        if (win_h > usable.h) win_h = usable.h;
+        if (app.default_win_w > usable.w) app.default_win_w = usable.w;
+        if (app.default_win_h > usable.h) app.default_win_h = usable.h;
+    }
+    SDL_Window *window = SDL_CreateWindow(win_title, win_w, win_h, wf);
+    g_main_window = window;
+    if (!window) { printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError()); return 1; }
+#if EMUSYNE_WINDOW_ICON
+    set_window_icon(window);
+#endif
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    SDL_ShowWindow(window);
+
+    static vk_context vk;
+    static ui_script ui;
+    if (const char *script = test_env("EMUSYNE_UI_SCRIPT"); script && *script && ui.load(script)) vk.swapchain_readable = true;
+    if (!vk.init(window, getenv("VK_VALIDATION") != nullptr)) { printf("Error: vk_context init failed\n"); return 1; }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO &io = ImGui::GetIO();
+    // Load once, then defer layout persistence while emulation/replay is active.
+    // ImGui's default five-second autosave otherwise introduces disk I/O mid-game.
+    const char *const layout_path = io.IniFilename;
+    if (layout_path) ImGui::LoadIniSettingsFromDisk(layout_path);
+    io.IniFilename = nullptr;
+    // NOTE: gamepad nav stays OFF -- emusyne reads the pad directly (gamepad_input / keybinding), so the
+    // pad drives the emulated controller, not the ImGui UI. (Keyboard nav stays on for menus.)
+    gp::init(); // open already-connected gamepads (SDL also posts ADDED for them on the first pump)
+    app.apply_ui_theme();
+    ImGuiStyle &style = ImGui::GetStyle();
+    style.ScaleAllSizes(main_scale);
+    style.FontScaleDpi = main_scale;
+
+    // Default UI font: embedded Roboto Medium (FontDataOwnedByAtlas=false -- the data is static const, ImGui
+    // must not free it). Replaces the built-in bitmap font; DPI handled by FontScaleDpi above.
+    {
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = false;
+        io.Fonts->AddFontFromMemoryTTF(const_cast<void *>(static_cast<const void *>(roboto_medium_ttf)), (int)sizeof(roboto_medium_ttf), 16.0f, &cfg);
+    }
+
+    ImGui_ImplSDL3_InitForVulkan(window);
+    ImGui_ImplVulkan_InitInfo ii = {};
+    ii.ApiVersion = VK_API_VERSION_1_2;
+    ii.Instance = vk.instance; ii.PhysicalDevice = vk.phys; ii.Device = vk.device;
+    ii.QueueFamily = vk.queue_family; ii.Queue = vk.queue;
+    ii.DescriptorPool = vk.descriptor_pool;
+    ii.MinImageCount = vk.swapchain_min_images < 2 ? 2 : vk.swapchain_min_images;
+    ii.ImageCount = static_cast<u32>(vk.swapchain_images.size());
+    ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    ii.UseDynamicRendering = true;
+    VkPipelineRenderingCreateInfoKHR prci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+    prci.colorAttachmentCount = 1; prci.pColorAttachmentFormats = &vk.swapchain_format;
+    ii.PipelineInfoMain.PipelineRenderingCreateInfo = prci;
+    app.platform_setup(&vk);
+    ImGui_ImplVulkan_Init(&ii);
+
+    int a = app.do_setup_before_mainloop();
+    if (a) return a;
+
+    // Frame sync: FIF frames in flight; render-done semaphores are per swapchain image (avoid reuse hazard).
+    const int FIF = 2;
+    VkCommandBuffer cmds[FIF]{}, clears[FIF]{}; VkSemaphore img_avail[FIF]{}; VkFence in_flight[FIF]{};
+    {
+        VkCommandBufferAllocateInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cbi.commandPool = vk.cmd_pool; cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbi.commandBufferCount = FIF;
+        vkAllocateCommandBuffers(vk.device, &cbi, cmds);
+        vkAllocateCommandBuffers(vk.device, &cbi, clears);
+        for (int i = 0; i < FIF; i++) {
+            VkSemaphoreCreateInfo se = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            vkCreateSemaphore(vk.device, &se, nullptr, &img_avail[i]);
+            VkFenceCreateInfo fe = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; fe.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            vkCreateFence(vk.device, &fe, nullptr, &in_flight[i]);
+        }
+    }
+    std::vector<VkSemaphore> render_done;
+    auto make_render_done = [&]() {
+        for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
+        render_done.resize(vk.swapchain_images.size());
+        for (auto &s : render_done) { VkSemaphoreCreateInfo se = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; vkCreateSemaphore(vk.device, &se, nullptr, &s); }
+    };
+    make_render_done();
+
+    int frame = 0;
+    bool quit = false;
+    // The window's image for a frame comes at its start, before its input and what it shows are
+    // read, cleared in a submission of its own: Metal's drawable comes with the image's first use,
+    // and the wait for the display to free one falls there. Taken just before drawing, a frame
+    // would wait most of a refresh with its picture already chosen. A frame that presents nothing
+    // keeps its image for the next.
+    bool have_image = false;
+    u32 img = 0;
+    VkResult acq = VK_SUCCESS;
+    u64 frame_work_ns = 1'000'000;  // a frame's work to its submit, the longest of late (decaying)
+    u64 gpu_margin_ns = 1'000'000;  // a frame's time beyond its work: the GPU's, a late start's (fed back)
+    u64 paced_refresh = 0;          // the refresh the last frame presented for, 0 when not paced
+    // A paced frame presents this long before its refresh. On the M4's display a present ~2.2 ms
+    // before a refresh made it (on screen a refresh later), one 1.2 ms before missed it, and one
+    // earlier in the refresh (~8 ms before) showed a refresh later too.
+    constexpr u64 present_lead_ns = 2'500'000;
+    auto take_image = [&] {
+        const u64 began = SDL_GetTicksNS();
+        vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
+        acq = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, img_avail[frame], VK_NULL_HANDLE, &img);
+        have_image = acq >= VK_SUCCESS;
+        if (have_image) {
+            VkCommandBuffer cb = clears[frame];
+            vkResetCommandBuffer(cb, 0);
+            VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cb, &bi);
+            const VkImage image = vk.swapchain_images[img];
+            vk_swap_barrier(cb, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+            const VkClearColorValue color = { { app.window_clear.x, app.window_clear.y, app.window_clear.z, 1.0f } };
+            const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+            vk_swap_barrier(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            vkEndCommandBuffer(cb);
+            const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            si.waitSemaphoreCount = 1; si.pWaitSemaphores = &img_avail[frame]; si.pWaitDstStageMask = &wait_stage;
+            si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+            vkQueueSubmit(vk.queue, 1, &si, VK_NULL_HANDLE);
+        }
+        g_present_ns += SDL_GetTicksNS() - began;
+    };
+    auto frames_seen_at = std::chrono::steady_clock::now();
+    // EMUSYNE_PRESENT_LOG=file: a line a present of the window (P: its number, the steady clock, the Xbox display
+    // frame it shows, the display's cycle), and where the display tells (display timing) a line as each reached
+    // the screen (T: the present's number, when, the earliest it could have, its margin).
+    static const char *present_log_path = getenv("EMUSYNE_PRESENT_LOG");
+    FILE *present_log = present_log_path && *present_log_path ? fopen(present_log_path, "w") : nullptr;
+    u32 present_id = 0;
+    ImU32 presented_ui = 0; // the hash of the UI's vertices and indices as last drawn
+    u32 frames_held = 0;    // the window's frames in a row with nothing to present
+#if defined(__linux__) && !defined(__ANDROID__)
+    std::atexit(leave_at_once_unless_in_order); // registered last of the start's: the first to run at an exit
+#endif
+    while (!quit && !app.done) {
+        if (!have_image) {
+            take_image();
+            // The display frees the window's image as it takes the last frame: a refresh late, that
+            // frame missed its refresh though presented in time. The margin grows a millisecond a
+            // miss, and a late present's lateness (below), and comes back 10 us a frame.
+            if (have_image && paced_refresh) {
+                if (refresh_later(paced_refresh)) gpu_margin_ns = std::min<u64>(gpu_margin_ns + 1'000'000, 12'000'000);
+                else gpu_margin_ns = std::max<u64>(gpu_margin_ns - 10'000, 1'000'000);
+            }
+        }
+        // Xbox display: draw the newest machine frame composed by the frame's latest start, and
+        // present just before the refresh. A machine frame composed later waits one refresh.
+        paced_refresh = have_image && app.paces_xbox_display()
+                            ? refresh_after(frame_work_ns + 500'000 + present_lead_ns) : 0;
+        if (paced_refresh) {
+            const u64 start_lead_ns = frame_work_ns + gpu_margin_ns + present_lead_ns;
+            app.wait_xbox_display(before_refresh(paced_refresh, start_lead_ns + refresh_period_ns()),
+                                  before_refresh(paced_refresh, start_lead_ns));
+        }
+        // Without a display link to pace to, the window's frame waits for the machine's: a new frame
+        // draws and presents at once, and a refresh with none presents nothing (below), so a game at 30
+        // fps shows the display 30 frames a second, each as soon as it can, instead of 60 of which half
+        // repeat and the other half wait up to a refresh behind the newest. The wait ends after a
+        // refresh's time regardless: the window still takes input and shows its own UI.
+        if (!paced_refresh && have_image && app.follows_xbox_frames()) {
+            const auto now = std::chrono::steady_clock::now();
+            app.wait_xbox_display(frames_seen_at, now + std::chrono::milliseconds(16));
+        }
+        frames_seen_at = std::chrono::steady_clock::now();
+        const u64 frame_began = SDL_GetTicksNS();
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (app.el1_requested && app.benchmark_mode) {
+                // Automated EL1 run: don't let live UI controls reset or
+                // replace a core while its VM still owns mapped backing.
+                if (event.type == SDL_EVENT_QUIT ||
+                    (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))) quit = true;
+                continue;
+            }
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            gp::handle_event(event); // open/close gamepads on hotplug
+            if (event.type == SDL_EVENT_QUIT) quit = true;
+            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) quit = true;
+
+            // While input is captured for the DC, feed the host mouse into the accumulator the guest drains.
+            if (g_mouse_captured) {
+                // Timed feed: when the event happened, in host steady-clock time (SDL stamps
+                // events in its own tick domain).
+                const bool timed = g_timed_mouse.load(std::memory_order_relaxed);
+                const auto event_host_ns = [&] {
+                    const u64 now = steady_now_ns(), ticks = SDL_GetTicksNS();
+                    const u64 age = ticks > event.common.timestamp ? ticks - event.common.timestamp : 0;
+                    return now > age ? now - age : now;
+                };
+                switch (event.type) {
+                    case SDL_EVENT_MOUSE_MOTION:
+                        if (timed) {
+                            push_timed_mouse({event_host_ns(), event.motion.xrel, event.motion.yrel, 0,
+                                              g_cap_buttons});
+                            break;
+                        }
+                        g_cap_fx += event.motion.xrel;
+                        g_cap_fy += event.motion.yrel;
+                        g_cap_dx += static_cast<i32>(g_cap_fx);
+                        g_cap_dy += static_cast<i32>(g_cap_fy);
+                        g_cap_fx -= static_cast<float>(static_cast<i32>(g_cap_fx));
+                        g_cap_fy -= static_cast<float>(static_cast<i32>(g_cap_fy));
+                        break;
+                    case SDL_EVENT_MOUSE_WHEEL:
+                        if (timed) {
+                            push_timed_mouse({event_host_ns(), 0.f, 0.f,
+                                              static_cast<i32>(event.wheel.y), g_cap_buttons});
+                            break;
+                        }
+                        g_cap_wheel += static_cast<i32>(event.wheel.y);
+                        break;
+                    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                    case SDL_EVENT_MOUSE_BUTTON_UP: {
+                        const bool down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                        u32 bit = 0;
+                        if (event.button.button == SDL_BUTTON_LEFT) bit = 1;
+                        else if (event.button.button == SDL_BUTTON_RIGHT) bit = 2;
+                        else if (event.button.button == SDL_BUTTON_MIDDLE) bit = 4;
+                        if (bit) { if (down) g_cap_buttons |= bit; else g_cap_buttons &= ~bit; }
+                        if (bit && timed) push_timed_mouse({event_host_ns(), 0.f, 0.f, 0, g_cap_buttons});
+                        // Side buttons are handled by the Toggle Mouse Capture hotkey (main loop),
+                        // which reads them through ImGui -- no special-casing here.
+                        break;
+                    }
+                    case SDL_EVENT_WINDOW_FOCUS_LOST:
+                        if (app.settings.get_setting_bool("kbm_rel_focusloss", true)) release_mouse_capture();
+                        break;
+                    default: break;
+                }
+            }
+        }
+        // Apply SDL relative-mouse mode to match the capture state: grabs the mouse and hides the cursor
+        // while captured (relative mode hides it automatically; HideCursor is explicit belt-and-suspenders),
+        // and restores a visible cursor on release.
+        {
+            static bool rel_on = false;
+            if (g_mouse_captured != rel_on) {
+                bool ok = SDL_SetWindowRelativeMouseMode(window, g_mouse_captured);
+                if (g_mouse_captured) SDL_HideCursor();
+                else SDL_ShowCursor();
+                // Refused while the window is not focused: try again next frame.
+                if (ok) rel_on = g_mouse_captured;
+#if DC_DIAG
+                    printf("[KBMDIAG] capture=%d SetWindowRelativeMouseMode->%d (%s) relmode_now=%d\n",
+                        g_mouse_captured, ok, ok ? "ok" : SDL_GetError(), SDL_GetWindowRelativeMouseMode(window));
+#endif
+            }
+#if DC_DIAG
+            if (g_mouse_captured) {
+                static int n = 0;
+                if (n++ % 60 == 0) printf("[KBMDIAG] accum dx=%d dy=%d btn=%u\n", g_cap_dx, g_cap_dy, g_cap_buttons);
+            }
+#endif
+        }
+        // While captured, make ImGui ignore the mouse entirely (NewFrame parks MousePos off-screen + clears
+        // buttons): host clicks/drags went to the guest's accumulator above, but ImGui was still seeing the
+        // same events and dragging windows / nav. This is the mouse analogue of gating the pad while captured.
+        if (g_mouse_captured) io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        else io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+        gp::new_frame(); // snapshot pad 0 button/axis edges for this frame's input read
+
+        if (ui.active()) ui.step(io, app.console, quit);
+        u64 _uf0 = SDL_GetTicksNS(); // DIAG: time the whole UI frame (emu + dc-render + ImGui window build)
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        u64 _nf1 = SDL_GetTicksNS(); g_imgui_nf_ns += _nf1 - _uf0;
+        // mainloop can finish the benchmark; balance the scope using its
+        // entry state, not the possibly changed benchmark_mode afterward.
+        const bool disable_benchmark_ui = app.el1_requested && app.benchmark_mode;
+        if (disable_benchmark_ui) ImGui::BeginDisabled();
+        app.mainloop(io);
+        if (disable_benchmark_ui) ImGui::EndDisabled();
+        if (layout_path && io.WantSaveIniSettings && !app.playing &&
+            !app.benchmark_mode && !app.replaying) {
+            ImGui::SaveIniSettingsToDisk(layout_path);
+            io.WantSaveIniSettings = false;
+        }
+        u64 _ml1 = SDL_GetTicksNS();
+        ImGui::Render();
+        ImDrawData *draw_data = ImGui::GetDrawData();
+        u64 _uf1 = SDL_GetTicksNS();
+        g_imgui_render_ns += _uf1 - _ml1;
+        g_uiframe_ns += _uf1 - _uf0;
+        if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f) { SDL_Delay(10); continue; }
+        // No new machine frame and the UI draws what it drew: nothing to present, and the window keeps
+        // its image for the next frame. Presents all the same now and then, so a window manager or
+        // an overlay drawing at presents never sees the window stop for good.
+        if (have_image && !paced_refresh && app.follows_xbox_frames()) {
+            ImU32 drawn = 0;
+            for (const ImDrawList *list : draw_data->CmdLists) {
+                drawn = ImHashData(list->VtxBuffer.Data, size_t(list->VtxBuffer.Size) * sizeof(ImDrawVert), drawn);
+                drawn = ImHashData(list->IdxBuffer.Data, size_t(list->IdxBuffer.Size) * sizeof(ImDrawIdx), drawn);
+            }
+            const bool same = !app.host_display_new_frame() && drawn == presented_ui;
+            presented_ui = drawn;
+            if (same && ++frames_held < 30 && ui.shot().empty()) continue;
+        }
+        frames_held = 0;
+
+        u64 _pr0 = SDL_GetTicksNS(); // DIAG: time the swapchain present path (fence wait + UI GPU composite + present)
+        if (!have_image && acq == VK_ERROR_OUT_OF_DATE_KHR) { if (vk.recreate_swapchain()) make_render_done(); else SDL_Delay(10); continue; }
+        if (!have_image) {
+            // The window's device takes no more work (lost when a command buffer of it faulted, say):
+            // nothing shows from here on. Said once, and the loop idles instead of spinning.
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "[gui] the window cannot draw any more (vkAcquireNextImageKHR: VkResult %d%s)\n",
+                             int(acq), acq == VK_ERROR_DEVICE_LOST ? ", its GPU device was lost" : "");
+            }
+            SDL_Delay(16);
+            continue;
+        }
+        have_image = false;
+
+        vkResetFences(vk.device, 1, &in_flight[frame]);
+        VkCommandBuffer cb = cmds[frame];
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        app.record_host_display_copy(cb); // the Xbox display's newest frame into the window's image
+
+        // The image comes cleared, and ready to draw into (take_image).
+        VkRenderingAttachmentInfoKHR att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+        att.imageView = vk.swapchain_views[img]; att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+        ri.renderArea = { { 0, 0 }, vk.swapchain_extent };
+        ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
+        vk.CmdBeginRendering(cb, &ri);
+        ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
+        vk.CmdEndRendering(cb);
+
+        window_shot shot;
+        const bool shooting = !ui.shot().empty() && record_window_shot(vk, cb, vk.swapchain_images[img], shot);
+        if (!ui.shot().empty() && !shooting) ui.taken();
+        if (shooting)
+            vk_swap_barrier(cb, vk.swapchain_images[img], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0);
+        else
+            vk_swap_barrier(cb, vk.swapchain_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0);
+        vkEndCommandBuffer(cb);
+
+        // A paced frame's present waits on its fence instead: done by then as a rule, the present
+        // has no GPU work of its own to wait behind.
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+        if (!paced_refresh) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &render_done[img]; }
+        vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
+        if (shooting) {
+            vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
+            write_window_shot(vk, shot, ui.shot());
+            ui.taken();
+        }
+        frame_work_ns = std::clamp<u64>(std::max<u64>(frame_work_ns - frame_work_ns / 32, SDL_GetTicksNS() - frame_began),
+                                        500'000, 8'000'000);
+
+        VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+        pi.swapchainCount = 1; pi.pSwapchains = &vk.swapchain; pi.pImageIndices = &img;
+        if (paced_refresh) {
+            // Late for its present: the frame started late (woken late from its wait, with the
+            // host's cores busy compiling) or its GPU work came late. The next frames start that
+            // much earlier. The sleep's own overshoot is not counted: added every frame, it held
+            // the margin a few milliseconds up, a frame's start before the machine's frame came.
+            u64 late_ns = late_for_refresh(paced_refresh, present_lead_ns);
+            const u64 slept = SDL_GetTicksNS();
+            sleep_before_refresh(paced_refresh, present_lead_ns);
+            const u64 woke = SDL_GetTicksNS();
+            _pr0 += woke - slept;
+            if (vkGetFenceStatus(vk.device, in_flight[frame]) != VK_SUCCESS) {
+                vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
+                late_ns += SDL_GetTicksNS() - woke;
+            }
+            gpu_margin_ns = std::min<u64>(gpu_margin_ns + late_ns, 12'000'000);
+        } else {
+            pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done[img];
+        }
+        VkPresentTimeGOOGLE present_time{};
+        VkPresentTimesInfoGOOGLE present_times = { VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+        if (present_log && vk.display_timing) {
+            present_time.presentID = ++present_id;
+            present_times.swapchainCount = 1; present_times.pTimes = &present_time;
+            pi.pNext = &present_times;
+        }
+        VkResult pres = vkQueuePresentKHR(vk.queue, &pi);
+        const u64 presented = SDL_GetTicksNS();
+        g_display_cycle_ns.store(vk.display_cycle_ns(), std::memory_order_relaxed);
+        if (present_log) {
+            const auto steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::fprintf(present_log, "P,%u,%lld,%llu,%llu\n", present_id, (long long)steady_ns,
+                         (unsigned long long)app.host_display_copy.sequence,
+                         (unsigned long long)g_display_cycle_ns.load(std::memory_order_relaxed));
+            u32 count = 0;
+            if (vk.display_timing && vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, nullptr) == VK_SUCCESS && count) {
+                std::vector<VkPastPresentationTimingGOOGLE> past(count);
+                vk.GetPastPresentationTiming(vk.device, vk.swapchain, &count, past.data());
+                for (u32 i = 0; i < count; ++i)
+                    std::fprintf(present_log, "T,%u,%llu,%llu,%llu\n", past[i].presentID, (unsigned long long)past[i].actualPresentTime,
+                                 (unsigned long long)past[i].earliestPresentTime, (unsigned long long)past[i].presentMargin);
+            }
+        }
+        g_paced_present_ns = paced_refresh ? presented : 0;
+        g_present_ns += presented - _pr0;
+        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) { if (vk.recreate_swapchain()) make_render_done(); }
+        else if (vk.apply_present()) make_render_done(); // a vsync change from this frame
+
+        frame = (frame + 1) % FIF;
+    }
+    g_leaving_in_order.store(true, std::memory_order_release);
+
+    // Join the shared JIT-compile / texture-decode / decode worker pool BEFORE any teardown. Its worker
+    // threads were otherwise stopped only at ~WorkPool (static-destructor time), so they outlived the core
+    // and renderer they reference and raced the CRT exit path -- the intermittent process-teardown segfault
+    // (worst on Soul Calibur). Clients that submit during teardown fall back to synchronous work (empty pool).
+    g_work_pool.stop();
+    vkDeviceWaitIdle(vk.device);
+    app.at_end(); // destroy fsys (its my_texture) + the DC renderer while the device is still alive
+    for (auto s : render_done) vkDestroySemaphore(vk.device, s, nullptr);
+    for (int i = 0; i < FIF; i++) { vkDestroySemaphore(vk.device, img_avail[i], nullptr); vkDestroyFence(vk.device, in_flight[i], nullptr); }
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    // Include changes made just before exit, before ImGui's dirty timer expired.
+    if (layout_path) ImGui::SaveIniSettingsToDisk(layout_path);
+    ImGui::DestroyContext();
+    gp::shutdown(); // close open gamepads before SDL_Quit
+    vk.destroy();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return app.el1_failed.load() ? 1 : 0;
+}
+#endif
+
+
+#if defined(EMUSYNE_XR)
+// The GUI in a headset (--xr): drawn into each eye's screen (xr_quest.h), a game fullscreen as the Xbox
+// renderer's two eyes, and beneath it a strip, always shown, with the stereo's depth and convergence and the
+// screen's size. The right controller points at the GUI and clicks with its trigger; the controllers are the
+// Xbox's pad (xr::update_pad).
+static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
+{
+    // The runtime's events come while the activity is paused too: SDL's loop goes on for them.
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+    // The controllers' pad is a virtual one, and the activity's own window (never shown) may lack focus.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { printf("Error: SDL_Init(): %s\n", SDL_GetError()); return -1; }
+    dbglog_file_set_dir(SDL_GetBasePath());
+    // The screen: a 4:3 frame 1280 across, with the menu's strip above it and the stereo's below.
+    constexpr u32 screen_w = 1280, screen_h = 1130;
+    constexpr float strip_h = 70.0f;
+    // The activity's window gives SDL its events; the headset shows the session's images instead.
+    SDL_Window *window = SDL_CreateWindow(EMUSYNE_PRODUCT_NAME, int(screen_w), int(screen_h), 0);
+    g_main_window = window;
+    if (!window) { printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError()); return 1; }
+    g_xr_mode = true;
+    static vk_context vk;
+    VkFormat format{};
+    u32 eye_images = 0;
+    if (!xr::start(vk, refresh_hz) || !vk.init(nullptr, getenv("VK_VALIDATION") != nullptr) ||
+        !xr::begin(vk, screen_w, screen_h, format, eye_images)) {
+        std::fprintf(stderr, "[xr] the headset's view could not start (the log's [xr] lines say why)\n");
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, EMUSYNE_PRODUCT_NAME " VR",
+                                 "The headset's view could not start: OpenXR failed (see emusyne-vr.log).", window);
+        xr::stop();
+        return 1;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;  // the flat GUI's layout is its window's
+    gp::init();  // the controllers' pad (xr::begin) is pad 0
+    app.apply_ui_theme();
+    // Text about a degree high on the screen at its default size and distance.
+    constexpr float ui_scale = 1.5f;
+    ImGuiStyle &style = ImGui::GetStyle();
+    style.ScaleAllSizes(ui_scale);
+    style.FontScaleDpi = ui_scale;
+    {
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = false;
+        io.Fonts->AddFontFromMemoryTTF(const_cast<void *>(static_cast<const void *>(roboto_medium_ttf)), (int)sizeof(roboto_medium_ttf), 16.0f, &cfg);
+    }
+    ImGui_ImplSDL3_InitForVulkan(window);
+    ImGui_ImplVulkan_InitInfo ii = {};
+    ii.ApiVersion = VK_API_VERSION_1_2;
+    ii.Instance = vk.instance; ii.PhysicalDevice = vk.phys; ii.Device = vk.device;
+    ii.QueueFamily = vk.queue_family; ii.Queue = vk.queue;
+    ii.DescriptorPool = vk.descriptor_pool;
+    // A frame draws the GUI twice, an eye each, and two are in flight: six sets of its buffers.
+    ii.MinImageCount = 2;
+    ii.ImageCount = 6;
+    ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    ii.UseDynamicRendering = true;
+    VkPipelineRenderingCreateInfoKHR prci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+    prci.colorAttachmentCount = 1; prci.pColorAttachmentFormats = &format;
+    ii.PipelineInfoMain.PipelineRenderingCreateInfo = prci;
+    app.platform_setup(&vk);
+    ImGui_ImplVulkan_Init(&ii);
+    app.default_win_w = int(screen_w);
+    app.default_win_h = int(screen_h);
+    if (const int failed = app.do_setup_before_mainloop()) return failed;
+
+    // The stereo as last left (the strip's sliders). Convergence is in a game's own units, which differ by
+    // orders of magnitude between games (Thief's interface ~650, Forza's car ~13000): each disc title keeps
+    // its own (xr_convergence_<title>), the one without a title xr_convergence.
+    float depth = float(app.settings.get_setting_int("xr_depth", 350)) / 10000.0f;
+    float convergence = float(app.settings.get_setting_int("xr_convergence", 100)) / 100.0f;
+    float screen_m = float(app.settings.get_setting_int("xr_screen", 220)) / 100.0f;
+    u32 stereo_title = 0;
+    const auto convergence_key = [](u32 title) {
+        static char key[32];
+        if (!title) return "xr_convergence";
+        std::snprintf(key, sizeof key, "xr_convergence_%08x", title);
+        return static_cast<const char *>(key);
+    };
+
+    const int FIF = 2;
+    VkCommandBuffer cmds[FIF]{}; VkFence in_flight[FIF]{};
+    {
+        VkCommandBufferAllocateInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cbi.commandPool = vk.cmd_pool; cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbi.commandBufferCount = FIF;
+        vkAllocateCommandBuffers(vk.device, &cbi, cmds);
+        for (int i = 0; i < FIF; i++) {
+            VkFenceCreateInfo fe = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; fe.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            vkCreateFence(vk.device, &fe, nullptr, &in_flight[i]);
+        }
+    }
+
+    // The eyes' frames as the Xbox's renderer composes them, in two textures of the frame's size.
+    std::unique_ptr<my_texture> eye_textures[2];
+    std::vector<u32> eye_pixels[2];
+    u64 eye_sequence = 0;
+    const auto take_eyes = [&] {
+        g_xr_eye_textures[0] = g_xr_eye_textures[1] = 0;
+#if EMUSYNE_HAS_CORE(xbox)
+        if (!app.xbox_host_renderer || !app.fsys || !app.fsys->sys || app.which != jsm::systems::XBOX) return;
+        const auto &display = static_cast<XBOX::core *>(app.fsys->sys)->pios.display.display;
+        const u32 width = display.cur_output_width, height = display.cur_output_height;
+        if (!width || !height) return;
+        if (!eye_textures[0] || eye_textures[0]->width != width || eye_textures[0]->height != height) {
+            vkDeviceWaitIdle(vk.device);  // frames in flight may sample the old ones
+            for (u32 eye = 0; eye < 2; ++eye) {
+                eye_textures[eye] = std::make_unique<my_texture>();
+                eye_textures[eye]->setup(&vk, eye ? "headset right eye" : "headset left eye", width, height);
+                eye_pixels[eye].assign(size_t(width) * height, 0xff000000u);
+            }
+            eye_sequence = 0;
+        }
+        if (app.xbox_host_renderer->take_stereo_display(eye_pixels[0].data(), eye_pixels[1].data(), width, width,
+                                                        height, eye_sequence)) {
+            for (u32 eye = 0; eye < 2; ++eye) {
+                for (u32 &pixel : eye_pixels[eye]) pixel = NVxx::scanout_rgba(pixel);
+                eye_textures[eye]->upload_region(eye_pixels[eye].data(), width, width, height);
+            }
+        }
+        if (!eye_sequence) return;
+        const bool nearest = app.fsys->output.nearest_neighbor;
+        for (u32 eye = 0; eye < 2; ++eye)
+            g_xr_eye_textures[eye] = (ImTextureID)(nearest ? eye_textures[eye]->ds : eye_textures[eye]->ds_linear);
+#endif
+    };
+
+    // A click on the GUI: begun over it, it stays the GUI's until the trigger lets go (a slider dragged off).
+    bool trigger_was = false, ui_click = false;
+    int frame = 0;
+    bool quit = false;
+    while (!quit && !app.done) {
+        if (!xr::poll()) break;
+        xr::pointer_state pointer;
+        bool draw = false;
+        const bool framed = xr::frame_begin(pointer, draw);
+        if (!framed) SDL_Delay(10);  // no session running (the headset off or put away): the machine runs on
+        // Over the GUI: the menu's strip at the top (shown when pointed at), or a window of the GUI's other
+        // than the game's fullscreen one, as the last frame drew them.
+        bool over_ui = false;
+        if (pointer.valid) {
+            const ImVec2 at(pointer.x, pointer.y);
+            over_ui = at.y < ImGui::GetFrameHeight() * 1.5f;
+            for (ImGuiWindow *w : GImGui->Windows)
+                if (w->Active && !w->Hidden && std::strcmp(w->Name, "##emu_fs") && w->Rect().Contains(at)) over_ui = true;
+        }
+        if (!pointer.trigger) ui_click = false;
+        else if (!trigger_was && over_ui) ui_click = true;
+        trigger_was = pointer.trigger;
+        const bool to_ui = over_ui || ui_click;
+        xr::update_pad(to_ui);
+
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            gp::handle_event(event);
+            if (event.type == SDL_EVENT_QUIT) quit = true;
+        }
+        gp::new_frame();
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        // The screen's size, whatever the activity's window's; the pointer is the mouse while on the GUI.
+        io.DisplaySize = ImVec2(float(screen_w), float(screen_h));
+        io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+        if (pointer.valid && to_ui) io.AddMousePosEvent(pointer.x, pointer.y);
+        else io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        io.AddMouseButtonEvent(0, to_ui && pointer.trigger);
+        ImGui::NewFrame();
+        take_eyes();
+        // A game shows fullscreen, its stereo there; without one the GUI shows as on a flat screen.
+        app.fullscreen_mode = app.fsys && app.fsys->sys;
+        app.mainloop(io);
+#if EMUSYNE_HAS_CORE(xbox)
+        // The disc's title as its serial allows (XBOX::core::disc_title_serial); kept while it changes.
+        u32 title = 0;
+        if (app.fsys && app.fsys->sys && app.which == jsm::systems::XBOX) {
+            const auto *xbox = static_cast<const XBOX::core *>(app.fsys->sys);
+            title = stereo_title;
+            if (const u32 serial = xbox->disc_title_serial.load(std::memory_order_acquire); !(serial & 1)) {
+                const u32 id = xbox->disc_title;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (xbox->disc_title_serial.load(std::memory_order_relaxed) == serial) title = id;
+            }
+        }
+        if (title != stereo_title) {
+            stereo_title = title;
+            convergence = float(app.settings.get_setting_int(convergence_key(title),
+                                app.settings.get_setting_int("xr_convergence", 100))) / 100.0f;
+        }
+#endif
+
+        // The stereo's strip, always shown beneath the game: depth (the eyes' separation at infinity, a share
+        // of the screen), convergence (the distance, in the game's own units, that sits on the screen; nearer
+        // comes out of it) and the screen's width.
+        ImGui::SetNextWindowPos(ImVec2(0.0f, float(screen_h) - strip_h));
+        ImGui::SetNextWindowSize(ImVec2(float(screen_w), strip_h));
+        ImGui::SetNextWindowBgAlpha(0.9f);
+        constexpr ImGuiWindowFlags strip_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+        if (ImGui::Begin("##xr_stereo", nullptr, strip_flags)) {
+            bool changed = false;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Depth");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(250.0f);
+            ImGui::SliderFloat("##xr_depth", &depth, 0.0f, 0.08f, "%.3f");
+            changed |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Convergence");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(250.0f);
+            ImGui::SliderFloat("##xr_convergence", &convergence, 0.05f, 100000.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+            changed |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Screen");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SliderFloat("##xr_screen", &screen_m, 1.0f, 5.0f, "%.1f m");
+            changed |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::SameLine();
+            if (ImGui::Button("Reset")) {
+                depth = 0.035f;
+                convergence = 1.0f;
+                screen_m = 2.2f;
+                changed = true;
+            }
+            if (changed) {
+                app.settings.set_setting_int("xr_depth", int(std::lround(depth * 10000.0f)));
+                app.settings.set_setting_int(convergence_key(stereo_title), int(std::lround(convergence * 100.0f)));
+                app.settings.set_setting_int("xr_screen", int(std::lround(screen_m * 100.0f)));
+            }
+        }
+        ImGui::End();
+#if EMUSYNE_HAS_CORE(xbox)
+        if (app.xbox_host_renderer) {
+            app.xbox_host_renderer->stereo_separation.store(depth, std::memory_order_relaxed);
+            app.xbox_host_renderer->stereo_convergence.store(convergence, std::memory_order_relaxed);
+        }
+#endif
+        xr::set_screen(2.0f, screen_m);
+        if (pointer.valid && to_ui) {
+            ImDrawList *top = ImGui::GetForegroundDrawList();
+            top->AddCircleFilled(ImVec2(pointer.x, pointer.y), 7.0f, IM_COL32(255, 255, 255, 235));
+            top->AddCircle(ImVec2(pointer.x, pointer.y), 7.0f, IM_COL32(0, 0, 0, 255), 0, 2.0f);
+        }
+        ImGui::Render();
+        ImDrawData *draw_data = ImGui::GetDrawData();
+        if (!framed) continue;
+
+        xr::eye_target eyes[2];
+        bool drawn = false;
+        if (draw && draw_data->DisplaySize.x > 0.0f && xr::acquire(eyes)) {
+            vkWaitForFences(vk.device, 1, &in_flight[frame], VK_TRUE, UINT64_MAX);
+            vkResetFences(vk.device, 1, &in_flight[frame]);
+            VkCommandBuffer cb = cmds[frame];
+            vkResetCommandBuffer(cb, 0);
+            VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cb, &bi);
+            for (u32 eye = 0; eye < 2; ++eye) {
+                // The right eye's frame where the left's was drawn.
+                if (eye == 1 && g_xr_eye_textures[0] && g_xr_eye_textures[1])
+                    for (ImDrawList *list : draw_data->CmdLists)
+                        for (ImDrawCmd &command : list->CmdBuffer)
+                            if (!command.TexRef._TexData && command.TexRef._TexID == g_xr_eye_textures[0])
+                                command.TexRef._TexID = g_xr_eye_textures[1];
+                VkRenderingAttachmentInfoKHR att = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+                att.imageView = eyes[eye].view; att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                att.clearValue.color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+                VkRenderingInfoKHR ri = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+                ri.renderArea = { { 0, 0 }, { screen_w, screen_h } };
+                ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &att;
+                vk.CmdBeginRendering(cb, &ri);
+                ImGui_ImplVulkan_RenderDrawData(draw_data, cb);
+                vk.CmdEndRendering(cb);
+            }
+            vkEndCommandBuffer(cb);
+            VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+            vkQueueSubmit(vk.queue, 1, &si, in_flight[frame]);
+            frame = (frame + 1) % FIF;
+            drawn = true;
+        }
+        xr::frame_end(drawn);
+    }
+    std::fprintf(stderr, "[xr] the headset's view ends (%s)\n", app.done ? "the GUI quit" : "the session ended");
+
+    g_work_pool.stop();
+    vkDeviceWaitIdle(vk.device);
+    app.at_end();
+    for (auto &texture : eye_textures) texture.reset();
+    g_xr_eye_textures[0] = g_xr_eye_textures[1] = 0;
+    for (int i = 0; i < FIF; i++) vkDestroyFence(vk.device, in_flight[i], nullptr);
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    gp::shutdown();
+    xr::stop();
+    vk.destroy();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return app.el1_failed.load() ? 1 : 0;
+}
+#endif
+
+
+// Main code
+
+#if defined(__ANDROID__)
+// SDL's activity runs the app from libmain.so's SDL_main: SDL_main.h names this main so.
+#include <SDL3/SDL_main.h>
+#include <jni.h>
+#include <malloc.h>
+#include <unistd.h>
+
+// Shared storage's root, where the app has all-files access (MANAGE_EXTERNAL_STORAGE); otherwise empty.
+static std::string android_shared_storage()
+{
+    auto *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    if (!env) return {};
+    std::string root;
+    jclass environment = env->FindClass("android/os/Environment");
+    jmethodID manager = environment ? env->GetStaticMethodID(environment, "isExternalStorageManager", "()Z") : nullptr;
+    jmethodID directory = environment ? env->GetStaticMethodID(environment, "getExternalStorageDirectory", "()Ljava/io/File;") : nullptr;
+    if (manager && directory && env->CallStaticBooleanMethod(environment, manager)) {
+        jobject file = env->CallStaticObjectMethod(environment, directory);
+        jclass file_class = file ? env->GetObjectClass(file) : nullptr;
+        jmethodID absolute = file_class ? env->GetMethodID(file_class, "getAbsolutePath", "()Ljava/lang/String;") : nullptr;
+        auto path = absolute ? static_cast<jstring>(env->CallObjectMethod(file, absolute)) : nullptr;
+        if (const char *chars = path ? env->GetStringUTFChars(path, nullptr) : nullptr) {
+            root = chars;
+            env->ReleaseStringUTFChars(path, chars);
+        }
+        if (path) env->DeleteLocalRef(path);
+        if (file_class) env->DeleteLocalRef(file_class);
+        if (file) env->DeleteLocalRef(file);
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); root.clear(); }
+    if (environment) env->DeleteLocalRef(environment);
+    return root;
+}
+#endif
+
+int main(int argc, char** argv)
+{
+    install_sparse_containers();
+#if defined(__ANDROID__)
+    // The headset's activity (EmusyneXrActivity) starts with --xr, its display's rate --xr-hz: a log of its
+    // own, as the flat activity's may be running beside it.
+    bool xr = false;
+    float xr_hz = 120.0f;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--xr")) xr = true;
+        else if (!std::strcmp(argv[i], "--xr-hz") && i + 1 < argc) xr_hz = float(std::atof(argv[++i]));
+#if defined(EMUSYNE_XR)
+        else g_launch_args.emplace_back(argv[i]);
+#endif
+    }
+    // Freed pages wait a second before bionic gives them back to the kernel, so JIT compiles and
+    // render buffers reuse them instead of faulting them in again (the headless's main says more).
+    mallopt(M_DECAY_TIME, 1);
+    // An app has no home, working directory or terminal. Its log and settings live in its external
+    // files folder (adb and a USB cable reach it). With all-files access its home is shared storage,
+    // as a desktop's is (firmware in Documents/<system>, saves in Documents/saves); without, its own
+    // private folder.
+    if (const char *files = SDL_GetAndroidExternalStoragePath()) {
+        const std::string log_path = std::string(files) + (xr ? "/emusyne-vr.log" : "/emusyne.log");
+        if (std::freopen(log_path.c_str(), "w", stderr)) {
+            std::setvbuf(stderr, nullptr, _IONBF, 0);
+            // stdout writes through the same open file: one position, neither overwrites the other.
+            std::fflush(stdout);
+            dup2(fileno(stderr), fileno(stdout));
+            std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        }
+        setenv("XDG_CONFIG_HOME", files, 1);
+        if (chdir(files) != 0) std::fprintf(stderr, "[android] cannot enter %s\n", files);
+    }
+    const std::string shared = android_shared_storage();
+    const char *home = !shared.empty() ? shared.c_str() : SDL_GetAndroidInternalStoragePath();
+    if (home) setenv("HOME", home, 1);
+    std::fprintf(stderr, "[android] home %s (%s)\n", home ? home : "(none)",
+                 !shared.empty() ? "shared storage: all-files access" : "the app's own folder: no all-files access");
+#endif
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--version")) continue;
+        std::printf("%s\n%s", emusyne::build::version_line().c_str(), emusyne::build::core_versions().c_str());
+        return 0;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") && strcmp(argv[i], "-h")) continue;
+        std::puts(
+            "usage: emusyne-gui [options] [system:path]\n"
+            "  --version                  print the product, engine and core versions\n"
+            "  --machine PATH             load an emachine file\n"
+            "  --load SYSTEM:PATH         load media for a system\n"
+            "  --load-folder SYSTEM:PATH  load a media folder\n"
+            "  --replay PATH              replay an .einp input recording\n"
+            "  --record PATH              record input to an .einp file\n"
+            "  --benchmark PATH           run a benchmark bundle\n"
+            "  --pc-board-diagnostic S   repeatable: events/audio/nonram=F0,F1,F2,F3;\n"
+            "                            audio-transactions=PATH, audio-shadow, irq-latency,\n"
+            "                            guest-console, scheduler-deadlines (diagnostic builds)\n"
+            "  --pc-frame-gate PATH     external SIGUSR1 frame controller (diagnostic builds)\n"
+            "  --pc-frame-gate-ram-hash  include RAM hash in the gated frame trace\n"
+            "  --pc-compile-schedule-record PATH  record ungated async compiler progress\n"
+            "  --pc-compile-schedule-replay PATH  replay compiler progress with a frame gate\n"
+            "  --pc-kernel-hot N        explicit qualified kernel HOT view (0/1; default 0)\n"
+            "  --pc-native-diagnostic S  repeatable: lockstep; once/x87/links/architectural/comparisons;\n"
+            "                            checked-writes, slow-rep-blocks, verify-mask, verify-fault-pins,\n"
+            "                            attempt-frames, family-mask=HEX, compile-limit=N,\n"
+            "                            eip=HEX, limit=N,\n"
+            "                            after=N, cfg-path=HEX,\n"
+            "                            deny-eip=HEX, deny-physical=HEX, deny-hash=HEX\n"
+            "  --pc-trace PATH            diagnostic CPU state/checkpoint stream\n"
+            "  --pc-boundary-cycles A:B   trace existing CI/native boundaries in a cycle window\n"
+            "  --pc-boundary-force-cycles A:B  additionally return at native block boundaries\n"
+            "  --pc-trace-blocks A:B      full trace for block indices [A,B)\n"
+            "  --pc-trace-cycles A:B      full trace for master cycles [A,B)\n"
+            "  --pc-trace-every N         checkpoint interval outside the trace window\n"
+            "  --pc-trace-memory A:N      observe physical RAM (hex address:length, repeatable)\n"
+            "  --pc-trace-hash-memory     emit RAM hashes instead of bytes\n"
+            "  --pc-fault-log PATH        diagnostic guest exception stream\n"
+            "  --pc-interrupt-log PATH    diagnostic IRQ/NMI stream\n"
+            "  --pc-native-map PATH      export native ranges, markers and code (profile builds)\n"
+            "  --pc-native-map-no-code   omit guest/machine bytes from that map\n"
+            "  --pc-profile NAME          diagnostic ci, blocks, transitions, hotness, mmu, flags, x87, division;\n"
+            "                            native-staging, native-flags, native-stats, native-admission;\n"
+            "                            compile-report, compile-time, compile-stages\n"
+            "  --pc-slow-profile PATH     diagnostic SLOW-dispatch census\n"
+            "  --pc-aperture-profile PATH diagnostic mapping-domain timeline\n"
+            "  --pc-realtime-clock MIN:TARGET  live dynamic MHz range (default fixed)\n"
+            "  --pc-dynamic               dynamic timing, uncapped: host-clocked devices, EL1 timer\n"
+            "  --pc-dynamic-paced         dynamic timing, paced near the configured CPU MHz\n"
+            "  --xbox-dynamic             the Xbox's dynamic timing, uncapped: host-clocked devices, EL1 timer\n"
+            "  --xbox-dynamic-paced       the Xbox's dynamic timing, paced near the console's 733 MHz\n"
+            "  --xbox-honest-fences       honest GPU fences in every mode (uncapped's default)\n"
+            "  --xbox-run-ahead-fences    the MMU-fenced run-ahead in every mode (LLE's and paced's default)\n"
+            "  --pc-machine-cpu MODEL      CPU override when opening a PC emachine\n"
+            "  --pc-board BOARD            compatible or bx6 motherboard override\n"
+            "  --pc-bios BIOS              micronics, bochs, bochs3, or bx6 (seabios alias)\n"
+            "  --pc-execution MODE        ci, jit-sync, jit-async, or jit-tiered (MIR-0 then optimized)\n"
+            "  --pc-x87-mode MODE         softfloat, host, double, or direct_hardware (x64 para hosts, where a Pentium or later always uses it)\n"
+            "  --pc-jit-threshold N       eligible entries before compiling (0 = first)\n"
+            "  --pc-jit-catalog PATH      opt-in decoded snapshot compile-ahead cache (async JIT)\n"
+            "  --pc-jit-catalog-limit N   maximum snapshots (default 65536)\n"
+            "  --pc-jit-catalog-workers N background compiler workers (default 1)\n"
+            "  --pc-cfg 0|1               shared graph discovery (default 1)\n"
+            "  --pc-mir-upgrades 0|1      jit-tiered: upgrade copied bodies to MIR (default 1)\n"
+            "  --pc-baseline-threshold N  jit-tiered: entry that installs the copied body (default 2)\n"
+            "  --pc-disk-model MODEL      5400rpm or 7200rpm (default) media timing\n"
+            "  --pc-block-instructions N  shared CI/JIT instruction ceiling (1..4096)\n"
+            "  --pc-block-duration-divisor 1100|2200  shared guest-clock budget\n"
+            "  --el1                      EL1 resident execution (default)\n"
+            "  --whp                      Windows WHP resident PC execution\n"
+            "  --legacy                   legacy process execution (explicit override)\n"
+            "  --resource SLOT=PATH       bind a benchmark resource\n"
+            "  --rtc UNIX_EPOCH           pin the emulated RTC\n"
+            "  --create-benchmark ...     create a benchmark bundle\n"
+            "  --embed-benchmark-media ... embed media in a benchmark bundle\n"
+            "  -h, --help                 show this help and exit");
+        return 0;
+    }
+#if !defined(__ANDROID__)
+    {
+        bool tooling = false;
+        for (int i = 1; i < argc; ++i)
+            tooling |= !std::strcmp(argv[i], "--benchmark") || !std::strcmp(argv[i], "--replay") ||
+                       !std::strcmp(argv[i], "--record");
+        const char *v = std::getenv("EMUSYNE_DIAGNOSTICS");
+        console_diagnostics = v && *v ? std::strcmp(v, "0") != 0 : tooling;
+    }
+#endif
+    // Which build, on what machine: the first lines of a tester's log.
+    std::fprintf(stderr, "[build] %s\n", emusyne::build::version_line().c_str());
+    log_host_info();
+    bool explicit_el1 = false, request_legacy = false;
+    for (int i = 1; i < argc; ++i) {
+        explicit_el1 |= !std::strcmp(argv[i], "--el1") || !std::strcmp(argv[i], "--whp");
+        request_legacy |= !std::strcmp(argv[i], "--legacy");
+    }
+    // Bundle authoring does not execute an emulated machine.
+    const bool authoring = argc > 1 && (!std::strcmp(argv[1], "--create-benchmark") ||
+                                      !std::strcmp(argv[1], "--embed-benchmark-media"));
+    if (explicit_el1 && request_legacy) {
+        std::fprintf(stderr, "--el1/--whp and --legacy are mutually exclusive\n");
+        return 1;
+    }
+    const bool request_el1 = !authoring && (explicit_el1 ||
+        (el1::default_execution_el1 && !request_legacy));
+    if (!authoring && !el1::allow_execution_mode(!request_el1)) {
+        // Started from Explorer, its console closes with the process: say it in a window too.
+        tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);
+        return 1;
+    }
+    if (request_el1) {
+        if (!el1::available()) {
+            std::fprintf(stderr, "EL1 execution is unavailable in this build; "
+                                 "use --legacy for the process backend.\n");
+            return 1;
+        }
+        // Before SDL/Vulkan/audio initialization: distinguish startup allocator
+        // storage from future host-only driver/device mappings.
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+        if (!el1::prepare_pc_memory()) return 1;
+#endif
+#if defined(__APPLE__) && defined(__aarch64__) && EMUSYNE_HAS_CORE(dreamcast)
+        // The resident Dreamcast backend exists only on Apple Silicon; WHP hosts PC only.
+        if (!el1::prepare_dc_memory()) return 1;
+#endif
+        // What a machine's clean stop returns to, so the next machine gets a VM of its own.
+        el1::mark_process_layout();
+    }
+    emusyne_install_win_crash_handler(); // Win64 JIT-crash diagnostic: dump faulting insn+regs+stack to emusyne_crash.txt (no-op off Windows)
+#ifdef __APPLE__
+    vk_select_moltenvk();
+#endif
+    if (argc >= 4 && !strcmp(argv[1], "--create-benchmark")) {
+        const std::string media_path = argc >= 5 ? argv[4] : "";
+        return benchmark_create_zip(
+                argv[2], argv[3], media_path) ? 0 : 1;
+    }
+    if (argc >= 5 && !strcmp(
+                argv[1], "--embed-benchmark-media"))
+        return benchmark_embed_media(
+                argv[2], argv[3], argv[4]) ? 0 : 1;
+    imgui_emusyne_app app;
+    app.el1_requested = request_el1;
+    app.el1_preflight = test_env("EL1_PREFLIGHT_ONLY") && !std::strcmp(test_env("EL1_PREFLIGHT_ONLY"), "1");
+    app.do_setup_onstart();
+    app.parse_command_line(argc, argv);
+#if defined(EMUSYNE_XR)
+    if (xr) return xr_vulkan_main(app, xr_hz);
+#elif defined(__ANDROID__)
+    if (xr) std::fprintf(stderr, "[xr] this build has no headset view (EMUSYNE_OPENXR_ANDROID_DIR); the flat GUI runs\n");
+    (void)xr_hz;
+#endif
+    return vulkan_main(app);
+}

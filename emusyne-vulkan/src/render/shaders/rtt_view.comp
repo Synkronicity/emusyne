@@ -1,0 +1,32 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Copy { uint pixels[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Table { uint decoded[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Texels { uint texels[]; };
+
+layout(push_constant) uniform View {
+    uint first;
+    uint row_stride;
+    uint width, height;
+    uint format;      // TCW pixel format: 0 ARGB1555, 1 RGB565, 2 ARGB4444
+    uint packmode;    // FB_W_CTRL packmode: 0 KRGB0555, 1 RGB565, 2 ARGB4444, 3 ARGB1555
+    uint kval;        // FB_W_CTRL fb_kval
+} v;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= v.width * v.height) return;
+    const uint px = pixels[v.first + (i / v.width) * v.row_stride + i % v.width];
+    const uint r = px & 0xFFu, g = (px >> 8) & 0xFFu, b = (px >> 16) & 0xFFu, a = px >> 24;
+    uint c;
+    if (v.packmode == 0u)
+        c = ((v.kval & 0x80u) != 0u ? 0x8000u : 0u) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    else if (v.packmode == 1u)
+        c = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+    else if (v.packmode == 2u)
+        c = ((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+    else
+        c = (a >= 128u ? 0x8000u : 0u) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    texels[i] = decoded[v.format * 65536u + c];
+}

@@ -1,0 +1,1369 @@
+{
+  "baseline": "d0510f780abb688e834ae3a96934766277ebc64c",
+  "originals": [
+    "sh4_interpreter_opcodes.cpp",
+    "fsca.cpp",
+    "sh4_timing.h",
+    "sh4_interpreter_opcodes_impl.cpp",
+    "sh4_timing_tab.h",
+    "sh4_interpreter_opcodes_impl.h",
+    "tmu_old.h",
+    "sh4_mir.h",
+    "sh4_interpreter.h",
+    "sh4_dmac.h",
+    "fsca-table.h",
+    "sh4_jit_async.h",
+    "tmu.h",
+    "tmu_old.cpp",
+    "sh4_interpreter.cpp",
+    "sh4_interrupts.cpp",
+    "sh4_interrupts.h",
+    "sh4_cached.h",
+    "tmu.cpp",
+    "sh4_interpreter_opcodes.h",
+    "sh4_debugger.h",
+    "sh4_jit_profile.h",
+    "fsca.h",
+    "sh4_dmac.cpp"
+  ],
+  "files": [
+    "fsca.cpp",
+    "sh4_timing.h",
+    "sh4_timing_tab.h",
+    "tmu_old.h",
+    "sh4_dmac.h",
+    "fsca-table.h",
+    "tmu.h",
+    "tmu_old.cpp",
+    "sh4_interrupts.cpp",
+    "sh4_interrupts.h",
+    "tmu.cpp",
+    "sh4_debugger.h",
+    "fsca.h",
+    "sh4_dmac.cpp",
+    "registers.h",
+    "cached/block.h",
+    "cached/lifecycle.h",
+    "memory/access.h",
+    "interpreter/execute.h",
+    "interpreter/opcode_declarations.inc",
+    "memory/mmu.h",
+    "interpreter/opcodes_fpu.inc",
+    "jit/abi.h",
+    "jit/opcodes.h",
+    "jit/runtime.inc",
+    "diagnostics/trace.inc",
+    "memory/registers.inc",
+    "sh4.h",
+    "sh4.cpp",
+    "interpreter/decode.h",
+    "interpreter/decode.cpp",
+    "interpreter/opcodes.h",
+    "interpreter/opcodes.cpp",
+    "cached/execute.h",
+    "jit/compiler.h",
+    "jit/async.h",
+    "diagnostics/profiler.h",
+    "diagnostics/profiler.cpp"
+  ],
+  "operations": [
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "registers.h",
+      "placeholder": "",
+      "offset": 2078
+    },
+    {
+      "kind": "wrap",
+      "target": "registers.h",
+      "prefix": "#pragma once\n\n// Architectural registers, SR/FPSCR bit definitions and register-bank storage.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "replace",
+      "owner": "registers.h",
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"helpers/int.h\"\n"
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4_interpreter.h",
+      "old": "namespace SH4 {\n",
+      "new": "\n#include \"registers.h\"\n\nnamespace SH4 {\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "cached/block.h",
+      "placeholder": "} // namespace SH4\n#include \"cached/block.h\"\nnamespace SH4 {\n",
+      "offset": 16689
+    },
+    {
+      "kind": "wrap",
+      "target": "cached/block.h",
+      "prefix": "#pragma once\n\n// Stable block/arena/storage contract shared by the CI and JIT; included by sh4.h.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@block_hash",
+      "placeholder": "    inline u32 block_hash(u32 off, u32 byte_span) const;",
+      "offset": 45067
+    },
+    {
+      "kind": "replace",
+      "owner": "@block_hash",
+      "old": "    inline u32 block_hash(u32 off, u32 byte_span) const ",
+      "new": "    inline u32 core::block_hash(u32 off, u32 byte_span) const "
+    },
+    {
+      "kind": "wrap",
+      "target": "@block_hash",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@block_smc_dirty",
+      "placeholder": "    inline bool block_smc_dirty(sh4_block_t *bl, u32 off);",
+      "offset": 45124
+    },
+    {
+      "kind": "replace",
+      "owner": "@block_smc_dirty",
+      "old": "    inline bool block_smc_dirty(sh4_block_t *bl, u32 off) ",
+      "new": "    inline bool core::block_smc_dirty(sh4_block_t *bl, u32 off) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@block_smc_dirty",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@timed_drain",
+      "placeholder": "    inline void timed_drain();",
+      "offset": 45243
+    },
+    {
+      "kind": "replace",
+      "owner": "@timed_drain",
+      "old": "    inline void timed_drain() ",
+      "new": "    inline void core::timed_drain() "
+    },
+    {
+      "kind": "wrap",
+      "target": "@timed_drain",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@unlink_in_edges",
+      "placeholder": "    [[gnu::always_inline]] static inline void unlink_in_edges(sh4_block_t *b);",
+      "offset": 45962
+    },
+    {
+      "kind": "replace",
+      "owner": "@unlink_in_edges",
+      "old": "    [[gnu::always_inline]] static inline void unlink_in_edges(sh4_block_t *b) ",
+      "new": "    [[gnu::always_inline]] inline void core::unlink_in_edges(sh4_block_t *b) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@unlink_in_edges",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@bake_note_flush",
+      "placeholder": "    [[gnu::cold]] void bake_note_flush();",
+      "offset": 46830
+    },
+    {
+      "kind": "replace",
+      "owner": "@bake_note_flush",
+      "old": "    [[gnu::cold]] void bake_note_flush() ",
+      "new": "    [[gnu::cold]] inline void core::bake_note_flush() "
+    },
+    {
+      "kind": "wrap",
+      "target": "@bake_note_flush",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@bake_requeue",
+      "placeholder": "    [[gnu::cold]] void bake_requeue(sh4_block_t *cb);",
+      "offset": 47259
+    },
+    {
+      "kind": "replace",
+      "owner": "@bake_requeue",
+      "old": "    [[gnu::cold]] void bake_requeue(sh4_block_t *cb) ",
+      "new": "    [[gnu::cold]] inline void core::bake_requeue(sh4_block_t *cb) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@bake_requeue",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@unlink_all_edges",
+      "placeholder": "    [[gnu::cold]] void unlink_all_edges();",
+      "offset": 47815
+    },
+    {
+      "kind": "replace",
+      "owner": "@unlink_all_edges",
+      "old": "    [[gnu::cold]] void unlink_all_edges() ",
+      "new": "    [[gnu::cold]] inline void core::unlink_all_edges() "
+    },
+    {
+      "kind": "wrap",
+      "target": "@unlink_all_edges",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@fill_edge",
+      "placeholder": "    [[gnu::always_inline]] inline void fill_edge(sh4_block_t *cb, sh4_block_t *s, u32 va);",
+      "offset": 48847
+    },
+    {
+      "kind": "replace",
+      "owner": "@fill_edge",
+      "old": "    [[gnu::always_inline]] inline void fill_edge(sh4_block_t *cb, sh4_block_t *s, u32 va) ",
+      "new": "    [[gnu::always_inline]] inline void core::fill_edge(sh4_block_t *cb, sh4_block_t *s, u32 va) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@fill_edge",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@bake_prof_record",
+      "placeholder": "    [[gnu::always_inline]] static inline void bake_prof_record(sh4_block_t *bl, u32 xva);",
+      "offset": 49138
+    },
+    {
+      "kind": "replace",
+      "owner": "@bake_prof_record",
+      "old": "    [[gnu::always_inline]] static inline void bake_prof_record(sh4_block_t *bl, u32 xva) ",
+      "new": "    [[gnu::always_inline]] inline void core::bake_prof_record(sh4_block_t *bl, u32 xva) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@bake_prof_record",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@detect_static_edges",
+      "placeholder": "    inline u8 detect_static_edges(u32 pc, u32 start_off, u32 byte_span, u32 va_out[2]);",
+      "offset": 49727
+    },
+    {
+      "kind": "replace",
+      "owner": "@detect_static_edges",
+      "old": "    inline u8 detect_static_edges(u32 pc, u32 start_off, u32 byte_span, u32 va_out[2]) ",
+      "new": "    inline u8 core::detect_static_edges(u32 pc, u32 start_off, u32 byte_span, u32 va_out[2]) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@detect_static_edges",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@resolve_bake_target",
+      "placeholder": "    sh4_block_t *resolve_bake_target(u32 va, u8 slice, u32 src_pc, u32 src_off, u32 ofm);",
+      "offset": 50332
+    },
+    {
+      "kind": "replace",
+      "owner": "@resolve_bake_target",
+      "old": "    sh4_block_t *resolve_bake_target(u32 va, u8 slice, u32 src_pc, u32 src_off, u32 ofm) ",
+      "new": "    inline sh4_block_t *core::resolve_bake_target(u32 va, u8 slice, u32 src_pc, u32 src_off, u32 ofm) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@resolve_bake_target",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@fd_guard_omit",
+      "placeholder": "    u8 fd_guard_omit(sh4_block_t *bl, u32 pc);",
+      "offset": 51255
+    },
+    {
+      "kind": "replace",
+      "owner": "@fd_guard_omit",
+      "old": "    u8 fd_guard_omit(sh4_block_t *bl, u32 pc) ",
+      "new": "    inline u8 core::fd_guard_omit(sh4_block_t *bl, u32 pc) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@fd_guard_omit",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@bake_plan",
+      "placeholder": "    void bake_plan(sh4_block_t *bl, u32 pc, u8 slice, sh4_bake_req &q);",
+      "offset": 51302
+    },
+    {
+      "kind": "replace",
+      "owner": "@bake_plan",
+      "old": "    void bake_plan(sh4_block_t *bl, u32 pc, u8 slice, sh4_bake_req &q) ",
+      "new": "    inline void core::bake_plan(sh4_block_t *bl, u32 pc, u8 slice, sh4_bake_req &q) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@bake_plan",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@ic_invalidate_blocks",
+      "placeholder": "    void ic_invalidate_blocks();",
+      "offset": 51551
+    },
+    {
+      "kind": "replace",
+      "owner": "@ic_invalidate_blocks",
+      "old": "    void ic_invalidate_blocks() ",
+      "new": "    inline void core::ic_invalidate_blocks() "
+    },
+    {
+      "kind": "wrap",
+      "target": "@ic_invalidate_blocks",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@verify_gen",
+      "placeholder": "    [[gnu::always_inline]] inline bool verify_gen(sh4_block_t *bl, u32 off);",
+      "offset": 51584
+    },
+    {
+      "kind": "replace",
+      "owner": "@verify_gen",
+      "old": "    [[gnu::always_inline]] inline bool verify_gen(sh4_block_t *bl, u32 off) ",
+      "new": "    [[gnu::always_inline]] inline bool core::verify_gen(sh4_block_t *bl, u32 off) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@verify_gen",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@invalidate_code_range",
+      "placeholder": "    void invalidate_code_range(u32 off, u32 len);",
+      "offset": 51661
+    },
+    {
+      "kind": "replace",
+      "owner": "@invalidate_code_range",
+      "old": "    void invalidate_code_range(u32 off, u32 len) ",
+      "new": "    inline void core::invalidate_code_range(u32 off, u32 len) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@invalidate_code_range",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@dma_wrote_code",
+      "placeholder": "    inline void dma_wrote_code(u32 off, u32 len);",
+      "offset": 51823
+    },
+    {
+      "kind": "replace",
+      "owner": "@dma_wrote_code",
+      "old": "    inline void dma_wrote_code(u32 off, u32 len) ",
+      "new": "    inline void core::dma_wrote_code(u32 off, u32 len) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@dma_wrote_code",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@note_fastmem_fault",
+      "placeholder": "    void note_fastmem_fault();",
+      "offset": 51873
+    },
+    {
+      "kind": "replace",
+      "owner": "@note_fastmem_fault",
+      "old": "    void note_fastmem_fault() ",
+      "new": "    inline void core::note_fastmem_fault() "
+    },
+    {
+      "kind": "wrap",
+      "target": "@note_fastmem_fault",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@fastmem_mark_block",
+      "placeholder": "    [[gnu::cold]] void fastmem_mark_block();",
+      "offset": 51904
+    },
+    {
+      "kind": "replace",
+      "owner": "@fastmem_mark_block",
+      "old": "    [[gnu::cold]] void fastmem_mark_block() ",
+      "new": "    [[gnu::cold]] inline void core::fastmem_mark_block() "
+    },
+    {
+      "kind": "wrap",
+      "target": "@fastmem_mark_block",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@link_slow",
+      "placeholder": "    [[gnu::noinline]] sh4_block_t *link_slow(u32 off, u8 slice);",
+      "offset": 52622
+    },
+    {
+      "kind": "replace",
+      "owner": "@link_slow",
+      "old": "    [[gnu::noinline]] sh4_block_t *link_slow(u32 off, u8 slice) ",
+      "new": "    [[gnu::noinline]] inline sh4_block_t *core::link_slow(u32 off, u8 slice) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@link_slow",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@link_fast",
+      "placeholder": "    [[gnu::always_inline]] inline sh4_block_t *link_fast(u32 off, u8 slice);",
+      "offset": 52687
+    },
+    {
+      "kind": "replace",
+      "owner": "@link_fast",
+      "old": "    [[gnu::always_inline]] inline sh4_block_t *link_fast(u32 off, u8 slice) ",
+      "new": "    [[gnu::always_inline]] inline sh4_block_t *core::link_fast(u32 off, u8 slice) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@link_fast",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "join",
+      "parts": [
+        "@block_hash",
+        "@block_smc_dirty",
+        "@timed_drain",
+        "@unlink_in_edges",
+        "@bake_note_flush",
+        "@bake_requeue",
+        "@unlink_all_edges",
+        "@fill_edge",
+        "@bake_prof_record",
+        "@detect_static_edges",
+        "@resolve_bake_target",
+        "@fd_guard_omit",
+        "@bake_plan",
+        "@ic_invalidate_blocks",
+        "@verify_gen",
+        "@invalidate_code_range",
+        "@dma_wrote_code",
+        "@note_fastmem_fault",
+        "@fastmem_mark_block",
+        "@link_slow",
+        "@link_fast"
+      ],
+      "target": "cached/lifecycle.h",
+      "lengths": [
+        513,
+        261,
+        326,
+        213,
+        151,
+        947,
+        792,
+        1707,
+        474,
+        1133,
+        1039,
+        838,
+        2120,
+        2089,
+        656,
+        1605,
+        216,
+        1203,
+        263,
+        1089,
+        770
+      ]
+    },
+    {
+      "kind": "wrap",
+      "target": "cached/lifecycle.h",
+      "prefix": "#pragma once\n\n// Block validity, invalidation and CI/native edge lifecycle. Inline definitions after core is complete.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@win_read",
+      "placeholder": "    template<u8 sz> [[gnu::always_inline]] inline u64 win_read(u32 va);",
+      "offset": 53864
+    },
+    {
+      "kind": "replace",
+      "owner": "@win_read",
+      "old": "    template<u8 sz> [[gnu::always_inline]] inline u64 win_read(u32 va) ",
+      "new": "    template<u8 sz> [[gnu::always_inline]] inline u64 core::win_read(u32 va) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@win_read",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@win_write",
+      "placeholder": "    template<u8 sz> [[gnu::always_inline]] inline void win_write(u32 va, u64 val);",
+      "offset": 53936
+    },
+    {
+      "kind": "replace",
+      "owner": "@win_write",
+      "old": "    template<u8 sz> [[gnu::always_inline]] inline void win_write(u32 va, u64 val) ",
+      "new": "    template<u8 sz> [[gnu::always_inline]] inline void core::win_write(u32 va, u64 val) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@win_write",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@jit_mmu_fault",
+      "placeholder": "    i32 jit_mmu_fault(u32 va, u8 sz, bool is_write, u64 &val);",
+      "offset": 54603
+    },
+    {
+      "kind": "replace",
+      "owner": "@jit_mmu_fault",
+      "old": "    i32 jit_mmu_fault(u32 va, u8 sz, bool is_write, u64 &val) ",
+      "new": "    inline i32 core::jit_mmu_fault(u32 va, u8 sz, bool is_write, u64 &val) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@jit_mmu_fault",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@win_premap_entry",
+      "placeholder": "    void win_premap_entry(const utlb_entry &e);",
+      "offset": 54666
+    },
+    {
+      "kind": "replace",
+      "owner": "@win_premap_entry",
+      "old": "    void win_premap_entry(const utlb_entry &e) ",
+      "new": "    inline void core::win_premap_entry(const utlb_entry &e) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@win_premap_entry",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@mem_read_slow",
+      "placeholder": "    template<u8 sz, bool do_debug>\n    [[gnu::noinline]] u64 mem_read_slow(u32 addr);",
+      "offset": 59281
+    },
+    {
+      "kind": "replace",
+      "owner": "@mem_read_slow",
+      "old": "    template<u8 sz, bool do_debug>\n    [[gnu::noinline]] u64 mem_read_slow(u32 addr) ",
+      "new": "    template<u8 sz, bool do_debug>\n    [[gnu::noinline]] inline u64 core::mem_read_slow(u32 addr) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@mem_read_slow",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@mem_read",
+      "placeholder": "    template<u8 sz, bool do_debug>\n    [[gnu::always_inline]] inline u64 mem_read(u32 addr);",
+      "offset": 59368
+    },
+    {
+      "kind": "replace",
+      "owner": "@mem_read",
+      "old": "    template<u8 sz, bool do_debug>\n    [[gnu::always_inline]] inline u64 mem_read(u32 addr) ",
+      "new": "    template<u8 sz, bool do_debug>\n    [[gnu::always_inline]] inline u64 core::mem_read(u32 addr) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@mem_read",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@mem_write_slow",
+      "placeholder": "    template<u8 sz, bool do_debug>\n    [[gnu::noinline]] void mem_write_slow(u32 addr, u64 val);",
+      "offset": 59462
+    },
+    {
+      "kind": "replace",
+      "owner": "@mem_write_slow",
+      "old": "    template<u8 sz, bool do_debug>\n    [[gnu::noinline]] void mem_write_slow(u32 addr, u64 val) ",
+      "new": "    template<u8 sz, bool do_debug>\n    [[gnu::noinline]] inline void core::mem_write_slow(u32 addr, u64 val) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@mem_write_slow",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@mem_write",
+      "placeholder": "    template<u8 sz, bool do_debug, bool cached>\n    [[gnu::always_inline]] inline void mem_write(u32 addr, u64 val);",
+      "offset": 59560
+    },
+    {
+      "kind": "replace",
+      "owner": "@mem_write",
+      "old": "    template<u8 sz, bool do_debug, bool cached>\n    [[gnu::always_inline]] inline void mem_write(u32 addr, u64 val) ",
+      "new": "    template<u8 sz, bool do_debug, bool cached>\n    [[gnu::always_inline]] inline void core::mem_write(u32 addr, u64 val) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@mem_write",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "join",
+      "parts": [
+        "@win_read",
+        "@win_write",
+        "@jit_mmu_fault",
+        "@win_premap_entry",
+        "@mem_read_slow",
+        "@mem_read",
+        "@mem_write_slow",
+        "@mem_write"
+      ],
+      "target": "memory/access.h",
+      "lengths": [
+        1096,
+        1127,
+        4310,
+        1195,
+        2450,
+        906,
+        2886,
+        1837
+      ]
+    },
+    {
+      "kind": "wrap",
+      "target": "memory/access.h",
+      "prefix": "#pragma once\n\n// CPU memory access and host-window fault handling. Inline definitions after core is complete.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@run_cycles",
+      "placeholder": "    template<bool do_debug>\n    void run_cycles(i32);",
+      "offset": 57111
+    },
+    {
+      "kind": "replace",
+      "owner": "@run_cycles",
+      "old": "    template<bool do_debug>\n    void run_cycles(i32) ",
+      "new": "    template<bool do_debug>\n    inline void core::run_cycles(i32) "
+    },
+    {
+      "kind": "wrap",
+      "target": "@run_cycles",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "@fetch_and_exec",
+      "placeholder": "    template<bool do_debug>\n    void fetch_and_exec(bool is_delay_slot);",
+      "offset": 59451
+    },
+    {
+      "kind": "replace",
+      "owner": "@fetch_and_exec",
+      "old": "    template<bool do_debug>\n    void fetch_and_exec(bool is_delay_slot)\n    ",
+      "new": "    template<bool do_debug>\n    inline void core::fetch_and_exec(bool is_delay_slot)\n    "
+    },
+    {
+      "kind": "wrap",
+      "target": "@fetch_and_exec",
+      "prefix": "",
+      "suffix": "\n\n"
+    },
+    {
+      "kind": "join",
+      "parts": [
+        "@run_cycles",
+        "@fetch_and_exec"
+      ],
+      "target": "interpreter/execute.h",
+      "lengths": [
+        904,
+        4516
+      ]
+    },
+    {
+      "kind": "wrap",
+      "target": "interpreter/execute.h",
+      "prefix": "#pragma once\n\n// Uncached fetch/execute loop and delay-slot instruction fetch. Shared opcode semantics live in opcodes.h.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.h",
+      "target": "interpreter/opcode_declarations.inc",
+      "placeholder": "#include \"interpreter/opcode_declarations.inc\"\n",
+      "offset": 60018
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_cached.h",
+      "target": "memory/mmu.h",
+      "placeholder": "",
+      "offset": 878
+    },
+    {
+      "kind": "wrap",
+      "target": "memory/mmu.h",
+      "prefix": "#pragma once\n\n// Architectural translation, permissions and store-queue faults; used by all execution modes.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter_opcodes_impl.h",
+      "target": "interpreter/opcodes_fpu.inc",
+      "placeholder": "#include \"opcodes_fpu.inc\"\n",
+      "offset": 35678
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_mir.h",
+      "target": "jit/abi.h",
+      "placeholder": "} // namespace SH4\n#include \"abi.h\"\nnamespace SH4 {\n",
+      "offset": 350
+    },
+    {
+      "kind": "wrap",
+      "target": "jit/abi.h",
+      "prefix": "#pragma once\n\n// Native entry ABI, host register assignments and CPU/block layout contracts.\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_mir.h",
+      "target": "jit/opcodes.h",
+      "placeholder": "} // namespace SH4\n#include \"opcodes.h\"\nnamespace SH4 {\n",
+      "offset": 402
+    },
+    {
+      "kind": "wrap",
+      "target": "jit/opcodes.h",
+      "prefix": "#pragma once\n\n// Opcode-to-MIR emitters, emission context and opcode selection table (compile-time work).\nnamespace SH4 {\n\n",
+      "suffix": "\n} // namespace SH4\n"
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.cpp",
+      "target": "jit/runtime.inc",
+      "placeholder": "#include \"jit/runtime.inc\"\n",
+      "offset": 4124
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.cpp",
+      "target": "@trace",
+      "placeholder": "#include \"diagnostics/trace.inc\"\n",
+      "offset": 6908
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.cpp",
+      "target": "@console",
+      "placeholder": "",
+      "offset": 27588
+    },
+    {
+      "kind": "join",
+      "parts": [
+        "@trace",
+        "@console"
+      ],
+      "target": "diagnostics/trace.inc",
+      "lengths": [
+        3930,
+        2568
+      ]
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.cpp",
+      "target": "diagnostics/profiler.inc",
+      "placeholder": "#include \"diagnostics/profiler.inc\"\n",
+      "offset": 38601
+    },
+    {
+      "kind": "extract",
+      "owner": "sh4_interpreter.cpp",
+      "target": "memory/registers.inc",
+      "placeholder": "#include \"memory/registers.inc\"\n",
+      "offset": 12484
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4_interpreter.h",
+      "old": "};\n#ifndef SH4_NOIMPL\n",
+      "new": "};\n} // namespace SH4\n\n#include \"cached/lifecycle.h\"\n#include \"memory/access.h\"\n#include \"memory/mmu.h\"\n#include \"interpreter/execute.h\"\n\nnamespace SH4 {\n#ifndef SH4_NOIMPL\n"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_interpreter.h",
+      "new": "sh4.h"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_interpreter.cpp",
+      "new": "sh4.cpp"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_interpreter_opcodes.h",
+      "new": "interpreter/decode.h"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_interpreter_opcodes.cpp",
+      "new": "interpreter/decode.cpp"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_interpreter_opcodes_impl.h",
+      "new": "interpreter/opcodes.h"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_interpreter_opcodes_impl.cpp",
+      "new": "interpreter/opcodes.cpp"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_cached.h",
+      "new": "cached/execute.h"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_jit_async.h",
+      "new": "jit/async.h"
+    },
+    {
+      "kind": "rename",
+      "old": "sh4_jit_profile.h",
+      "new": "diagnostics/profiler.h"
+    },
+    {
+      "kind": "replace",
+      "owner": "jit/compiler.h",
+      "old": "namespace SH4 {\n\n} // namespace SH4\n#include \"abi.h\"\nnamespace SH4 {\n} // namespace SH4\n#include \"opcodes.h\"\nnamespace SH4 {\n",
+      "new": "#include \"abi.h\"\n#include \"opcodes.h\"\n\nnamespace SH4 {\n"
+    },
+    {
+      "kind": "replace",
+      "owner": "interpreter/decode.cpp",
+      "old": "#include \"fsca.h\"",
+      "new": "#include \"../fsca.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "interpreter/decode.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"../sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "interpreter/decode.cpp",
+      "old": "#include \"sh4_interpreter_opcodes.h\"",
+      "new": "#include \"decode.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "interpreter/opcodes.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"../sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "interpreter/opcodes.cpp",
+      "old": "#include \"sh4_interpreter_opcodes_impl.h\"",
+      "new": "#include \"opcodes.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "jit/compiler.h",
+      "old": "#include \"sh4_jit_profile.h\"",
+      "new": "#include \"../diagnostics/profiler.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "jit/compiler.h",
+      "old": "#include \"sh4_timing.h\"",
+      "new": "#include \"../sh4_timing.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.h",
+      "old": "#include \"sh4_jit_profile.h\"",
+      "new": "#include \"diagnostics/profiler.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.h",
+      "old": "#include \"sh4_interpreter_opcodes.h\"",
+      "new": "#include \"interpreter/decode.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.h",
+      "old": "#include \"sh4_jit_async.h\"",
+      "new": "#include \"jit/async.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.h",
+      "old": "#include \"sh4_interpreter_opcodes_impl.h\"",
+      "new": "#include \"interpreter/opcodes.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.h",
+      "old": "#include \"sh4_cached.h\"",
+      "new": "#include \"cached/execute.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "tmu_old.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.cpp",
+      "old": "#include \"sh4_mir.h\"",
+      "new": "#include \"jit/compiler.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4.cpp",
+      "old": "#include \"sh4_interpreter_opcodes.h\"",
+      "new": "#include \"interpreter/decode.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4_interrupts.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4_interrupts.h",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "tmu.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"sh4.h\""
+    },
+    {
+      "kind": "replace",
+      "owner": "sh4_dmac.cpp",
+      "old": "#include \"sh4_interpreter.h\"",
+      "new": "#include \"sh4.h\""
+    },
+    {
+      "kind": "text_edit",
+      "owner": "cached/lifecycle.h",
+      "offset": 4259,
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "memory/access.h",
+      "offset": 5401,
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "jit/runtime.inc",
+      "offset": 9055,
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "jit/runtime.inc",
+      "offset": 13284,
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.inc",
+      "offset": 11457,
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.inc",
+      "offset": 101,
+      "old": "sh4_jit_profile.h",
+      "new": "diagnostics/profiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.inc",
+      "offset": 919,
+      "old": "sh4_jit_profile.h",
+      "new": "diagnostics/profiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 32849,
+      "old": "sh4_cached.h",
+      "new": "cached/execute.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "interpreter/decode.h",
+      "offset": 1166,
+      "old": "sh4_interpreter_opcodes.h",
+      "new": "interpreter/decode.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.h",
+      "offset": 907,
+      "old": "sh4_interpreter.cpp",
+      "new": "sh4.cpp"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.h",
+      "offset": 1115,
+      "old": "sh4_cached.h",
+      "new": "cached/execute.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.h",
+      "offset": 1068,
+      "old": "sh4_mir.h",
+      "new": "jit/compiler.h"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 5671,
+      "old": "#ifndef SH4_SMC_FLUSH_ONLY\n#define SH4_SMC_FLUSH_ONLY 1\n#endif\n",
+      "new": ""
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 10107,
+      "old": "#ifndef SH4_HARDLINK_AUDIT\n#define SH4_HARDLINK_AUDIT 0\n#endif\n",
+      "new": ""
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 12206,
+      "old": "#ifndef SH4_FPX_AUDIT\n#define SH4_FPX_AUDIT 0\n#endif\n",
+      "new": ""
+    },
+    {
+      "kind": "text_edit",
+      "owner": "cached/block.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include <cstddef>\n#include <new>\n#include <vector>\n#include \"../interpreter/decode.h\"\n\n#ifndef SH4_SMC_FLUSH_ONLY\n#define SH4_SMC_FLUSH_ONLY 1\n#endif\n#ifndef SH4_HARDLINK_AUDIT\n#define SH4_HARDLINK_AUDIT 0\n#endif\n#ifndef SH4_FPX_AUDIT\n#define SH4_FPX_AUDIT 0\n#endif\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 16506,
+      "old": "} // namespace SH4\n#include \"cached/block.h\"\nnamespace SH4 {\n",
+      "new": ""
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 1892,
+      "old": "#include \"registers.h\"\n",
+      "new": "#include \"registers.h\"\n#include \"cached/block.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "cached/lifecycle.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"../sh4.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "memory/access.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"../sh4.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "memory/mmu.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"../sh4.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "interpreter/execute.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"../sh4.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 60000,
+      "old": "namespace SH4 {\n#ifndef SH4_NOIMPL\n#include \"interpreter/opcodes.h\"\n#include \"cached/execute.h\"\n#endif\n\n}",
+      "new": "#ifndef SH4_NOIMPL\n#include \"interpreter/opcodes.h\"\n#include \"cached/execute.h\"\n#endif\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "interpreter/opcodes.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"../sh4.h\"\n\nnamespace SH4 {\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "interpreter/opcodes.h",
+      "offset": 36223,
+      "old": "#undef DISP\n#undef RM\n#undef RN\n#undef R\n#undef PCinc\n#undef rPC\n#undef SH4args\n",
+      "new": "#undef DISP\n#undef RM\n#undef RN\n#undef R\n#undef PCinc\n#undef rPC\n#undef SH4args\n\n} // namespace SH4\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "cached/execute.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"../sh4.h\"\n#include \"../interpreter/opcodes.h\"\n\nnamespace SH4 {\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "cached/execute.h",
+      "offset": 22026,
+      "old": ", ins_t *) {\n    cpu->regs.PC = cpu->cur_base_pc + cpu->cur_block->byte_span;\n}\n",
+      "new": ", ins_t *) {\n    cpu->regs.PC = cpu->cur_base_pc + cpu->cur_block->byte_span;\n}\n\n} // namespace SH4\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "interpreter/opcodes.cpp",
+      "offset": 74,
+      "old": "namespace SH4 {\n#include \"opcodes.h\"\n}",
+      "new": "#include \"opcodes.h\""
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.h",
+      "offset": 59804,
+      "old": "#include \"interpreter/opcode_declarations.inc\"\n#undef ins\n",
+      "new": "#include \"interpreter/opcode_declarations.inc\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "interpreter/opcode_declarations.inc",
+      "offset": 4312,
+      "old": ");\n    ins(FSCHG);\n    ins(FSRRA);\n    ins(FSCA);\n",
+      "new": ");\n    ins(FSCHG);\n    ins(FSRRA);\n    ins(FSCA);\n#undef ins\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "jit/abi.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include \"helpers/int.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "jit/opcodes.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include <functional>\n#include \"mir.h\"\n#include \"abi.h\"\n#include \"../sh4.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "jit/compiler.h",
+      "offset": 0,
+      "old": "#pragma once\n",
+      "new": "#pragma once\n#include <cassert>\n#include <cstdlib>\n#include <cstring>\n#include \"../sh4.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "jit/async.h",
+      "offset": 79,
+      "old": "#include <functional>\n",
+      "new": "#include <functional>\n#include <cstddef>\n#include <utility>\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.h",
+      "offset": 944,
+      "old": "#include <cstdint>\n",
+      "new": "#include <cstdint>\n#include \"helpers/dc_diag.h\"\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.h",
+      "offset": 869,
+      "old": "// implementation lives at the end of sh4.cpp and is Windows-only for now.",
+      "new": "// implementation lives in profiler.cpp (Windows and POSIX sampling backends)."
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.h",
+      "offset": 997,
+      "old": "// In namespace SH4 so it resolves consistently whether this header is included at global scope\n// (via jit/compiler.h) or from within `namespace SH4` (via cached/execute.h).",
+      "new": "// Include at global scope; this header owns its namespace and diagnostic configuration."
+    },
+    {
+      "kind": "text_edit",
+      "owner": "sh4.cpp",
+      "offset": 13181,
+      "old": "#include \"diagnostics/profiler.inc\"\n",
+      "new": ""
+    },
+    {
+      "kind": "rename",
+      "old": "diagnostics/profiler.inc",
+      "new": "diagnostics/profiler.cpp"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.cpp",
+      "offset": 0,
+      "old": "// ===================== SH4 MIR JIT sampling profiler (DC_JIT_PROFILE) =====================\n// See diagnostics/profiler.h. Compiled to nothing unless DC_JIT_PROFILE is set.\n//   register_block(): compile-time registry of each block's native code addr + guest PC (cross-platform).\n//   start()/dump():   on Windows a sampler thread reads the emu thread's RIP to rank blocks by where\n//                     cycles actually go. EVERY host also dumps the raw native bytes of an explicit\n//                     TARGET_PCS list, so the SAME blocks can be disassembled on x86 AND arm64 and\n//                     diffed like-for-like (a host's own sampler ranking is not identical across ISAs).\n",
+      "new": "#include \"profiler.h\"\n\n// ===================== SH4 MIR JIT sampling profiler (DC_JIT_PROFILE) =====================\n// See diagnostics/profiler.h. Compiled to nothing unless DC_JIT_PROFILE is set.\n//   register_block(): compile-time registry of each block's native code addr + guest PC (cross-platform).\n//   start()/dump():   on Windows a sampler thread reads the emu thread's RIP to rank blocks by where\n//                     cycles actually go. EVERY host also dumps the raw native bytes of an explicit\n//                     TARGET_PCS list, so the SAME blocks can be disassembled on x86 AND arm64 and\n//                     diffed like-for-like (a host's own sampler ranking is not identical across ISAs).\n"
+    },
+    {
+      "kind": "text_edit",
+      "owner": "diagnostics/profiler.cpp",
+      "offset": 914,
+      "old": "#include \"component/cpu/sh4/diagnostics/profiler.h\"\n",
+      "new": ""
+    }
+  ]
+}

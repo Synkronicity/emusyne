@@ -1,0 +1,417 @@
+#include "xbox.h"
+#include "apu/dsp_jit.h"
+#include "helpers/work_pool.h"
+#include "helpers/stall_watch.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include "helpers/test_env.h"
+
+namespace XBOX {
+namespace {
+constexpr u64 dsp_rate = 160'000'000, clocks_per_instruction = 2;
+constexpr u64 quantum = core::timing_hz / 1500;
+u64 frame_deadline(const APU::core &apu) {
+    if (apu.se_control != 0x0f) return std::numeric_limits<i64>::max();
+    const u64 numerator = (32 - (apu.sample_counter & 31)) * core::timing_hz - apu.sample_remainder;
+    return apu.sample_ticks + (numerator + 47'999) / 48'000;
+}
+// A DSP runs its setup after each boot: the loader, the effects image and state its DMA brings in,
+// which the driver waits for and reads back; Conker's DirectSound reads the GP's state four frames
+// after the boot. The EP waits for its frames polling a status bit, not at the frame-wait register.
+u64 dsp_setup_ticks() {
+    static const u64 ticks = [] {
+        const char *v = test_env("XBOX_DSP_OFF_SETUP_MS");
+        return static_cast<u64>(v && *v ? std::strtoul(v, nullptr, 10) : 100ul) * (core::timing_hz / 1000);
+    }();
+    return ticks;
+}
+struct scratch_reader { core &board; APU::DSP::core &dsp; };
+// DirectSound's mailbox, six words at scratch byte 800h that the GP reads every frame: the driver
+// writes a command into word 4: load so many words, word 3, from the scratch offset in word 2; and
+// waits for the GP to write the block back with word 4 cleared.
+u32 gp_mailbox_word(core &board) {
+    auto &gp = board.apu.gp;
+    if (!gp.scratch_table) return ~0u;
+    const u64 entry = static_cast<u64>(gp.scratch_table); // the scratch's page 0 (byte 800h is in it)
+    if (entry > 0xffffffffu || (entry & 3)) return ~0u;
+    const u32 table = board.ram_backing_address(static_cast<u32>(entry));
+    if (table > core::ram_size - 4) return ~0u;
+    board.apu_settle(table, 4, false);
+    u32 page; std::memcpy(&page, board.ram_data() + table, 4);
+    const u32 address = board.ram_backing_address((page & 0xfffff000) | 0x810);
+    return address <= core::ram_size - 4 ? address : ~0u;
+}
+u64 gp_mailbox_answers = 0;
+void answer_gp_mailbox(core &board) {
+    const u32 address = gp_mailbox_word(board);
+    if (address == ~0u) return;
+    board.apu_settle(address, 4, false);
+    u32 command; std::memcpy(&command, board.ram_data() + address, 4);
+    if (!command) return;
+    ++gp_mailbox_answers;
+    const u32 zero = 0;
+    board.apu_store(address, &zero, 4);
+}
+bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
+    auto &s = *static_cast<scratch_reader *>(opaque); auto &b = s.board;
+    if (!s.dsp.scratch_table) return false;
+    while (size) {
+        const u32 index = offset >> 12;
+        if (index > s.dsp.scratch_max_sge) return false;
+        const u64 entry = static_cast<u64>(s.dsp.scratch_table) + static_cast<u64>(index) * 8;
+        if (entry > 0xffffffffu || (entry & 3)) return false;
+        const u32 table = b.ram_backing_address(static_cast<u32>(entry));
+        if (table > core::ram_size - 4) return false;
+        b.apu_settle(table, 4, false);
+        u32 page; std::memcpy(&page, b.ram_data() + table, 4);
+        const u32 address = b.ram_backing_address((page & 0xfffff000) | (offset & 4095));
+        const u32 length = std::min(size, 4096 - (offset & 4095));
+        if (address > core::ram_size - length) return false;
+        b.apu_settle(address, length, false);
+        std::memcpy(out, b.ram_data() + address, length);
+        offset += length; out += length; size -= length;
+    }
+    return true;
+}
+}
+void core::switch_dsps(u64 now) {
+    const std::array<APU::DSP::core *, 2> dsps{&apu.gp, &apu.ep};
+    const auto running = [](const APU::DSP::core &dsp) { return dsp.reset_control == 3 && dsp.cpu.booted; };
+    for (u32 n = 0; n < 2; ++n)
+        if (dsp_held[n] && (dsps[n]->reset_control != 3 || dsps[n]->cpu.booted || dsps[n]->cpu.bootstrap_pending ||
+                           dsps[n]->cpu.booted_at != dsp_held_boot[n])) dsp_held[n] = false;
+    if (dsp_off_request.load(std::memory_order_relaxed)) {
+        dsps_off.store(true, std::memory_order_relaxed);
+        for (const auto *dsp : dsps) if (running(*dsp) && now < dsp->cpu.booted_at + dsp_setup_ticks()) return;
+        const bool first = !dsp_held[0] && !dsp_held[1];
+        bool held = false;
+        for (u32 n = 0; n < 2; ++n) if (running(*dsps[n])) {
+            dsps[n]->cpu.booted = false;
+            dsp_held[n] = true; dsp_held_boot[n] = dsps[n]->cpu.booted_at; held = true;
+        }
+        if (held && first) dsp_held_phase = apu.ep_frames & 7;
+        return;
+    }
+    if (dsp_held[0] || dsp_held[1]) {
+        if ((apu.ep_frames & 7) != dsp_held_phase) return;
+        for (u32 n = 0; n < 2; ++n) {
+            auto &dsp = *dsps[n];
+            if (dsp_held[n]) { dsp.cpu.booted = true; dsp.cpu.anchor_pending = true; dsp.budget_debt = 0; }
+            dsp_held[n] = false;
+        }
+    }
+    dsps_off.store(false, std::memory_order_relaxed);
+}
+void report_voice_census();
+void core::report_dsp_census() const {
+    const f64 seconds = static_cast<f64>(master_cycles) / static_cast<f64>(timing_hz);
+    if (seconds <= 0 || !(console_diagnostics || APU::DSP::core::host_logging())) return;
+    report_voice_census();
+    if (gp_mailbox_answers)
+        std::fprintf(stderr, "[dsp-census] GP held: %llu DirectSound mailbox commands answered for it\n",
+                     static_cast<unsigned long long>(gp_mailbox_answers));
+    for (const auto *dsp : {&apu.gp, &apu.ep}) {
+        if (APU::DSP::core::host_logging()) {
+            const char *name = dsp == &apu.gp ? "GP" : "EP";
+            const auto where = [&](u32 offset) {
+                char t[32];
+                if (offset >= 0xff00) std::snprintf(t, sizeof t, "host %04x", offset);
+                else if (offset >= 0xf000) std::snprintf(t, sizeof t, "FIFO reg %03x", offset & 0xfff);
+                else if (dsp == &apu.gp && ((offset >= 0x3000 && offset < 0x4000) || (offset >= 0x5000 && offset < 0x6000)))
+                    std::snprintf(t, sizeof t, "MIXBUF %03x", ((offset < 0x4000 ? offset - 0x3000 : offset - 0x5000) / 4));
+                else if (offset < 0x4000) std::snprintf(t, sizeof t, "X:%04x", offset / 4);
+                else if (offset >= 0x6000 && offset < 0x8000) std::snprintf(t, sizeof t, "Y:%04x", (offset - 0x6000) / 4);
+                else std::snprintf(t, sizeof t, "P:%04x", (offset - 0xa000) / 4);
+                return std::string(t);
+            };
+            for (const auto &[offset, w] : dsp->host_words)
+                std::fprintf(stderr, "[apu-host] %s %s: %llu reads, %llu writes, %llu changes, first %06x last %06x\n", name,
+                             where(offset).c_str(), static_cast<unsigned long long>(w.reads), static_cast<unsigned long long>(w.writes),
+                             static_cast<unsigned long long>(w.changes), w.first, w.last);
+            u32 shown = 0;
+            for (const auto &e : dsp->host_order) {
+                if (++shown > 1200) break;
+                if (e[0] == 0x7fff0000u) std::fprintf(stderr, "[apu-host] %s #%u (frame waits: %u)\n", name, e[2], e[1]);
+                else if (e[0] == 0x7fff0001u) std::fprintf(stderr, "[apu-host] %s #%u (booted from scratch)\n", name, e[2]);
+                else std::fprintf(stderr, "[apu-host] %s #%u %s %s %06x\n", name, e[2], e[0] >> 31 ? "write" : "read ",
+                                  where(e[0] & 0x7fffffff).c_str(), e[1]);
+            }
+        }
+        if (!dsp->ran_instructions) continue;
+        u64 hash = 1469598103934665603ull;
+        for (u32 word : dsp->program) { hash ^= word; hash *= 1099511628211ull; }
+        const APU::DSP::JIT::statistics none{}, &s = dsp->jit ? dsp->jit->stats : none;
+        std::fprintf(stderr, "[dsp-census] %s: %llu instructions in %.1f guest s (%.2f M a second, %.2f ticks each, %.2f in compiled code), %llu runs, "
+                            "%llu compiled (%.1f instructions each, %.0f a second), %llu misses, %llu regions (%llu invalidated, "
+                            "%.1f ms compiling), program %016llx revision %llu\n",
+                     dsp == &apu.gp ? "GP" : "EP", static_cast<unsigned long long>(dsp->ran_instructions), seconds,
+                     static_cast<f64>(dsp->ran_instructions) / seconds / 1e6, static_cast<f64>(dsp->run_tsc) / static_cast<f64>(dsp->ran_instructions),
+                     static_cast<f64>(dsp->code_tsc) / static_cast<f64>(dsp->ran_instructions),
+                     static_cast<unsigned long long>(dsp->run_calls),
+                     static_cast<unsigned long long>(s.entries_run), s.entries_run ? static_cast<f64>(dsp->ran_instructions) / static_cast<f64>(s.entries_run) : 0.0,
+                     static_cast<f64>(s.entries_run) / seconds, static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.regions),
+                     static_cast<unsigned long long>(s.invalidations), static_cast<f64>(s.compile_ns) / 1e6, static_cast<unsigned long long>(hash),
+                     static_cast<unsigned long long>(dsp->program_revision));
+        APU::DSP::JIT::report_regions(*dsp, dsp == &apu.gp ? "GP" : "EP", 12);
+        APU::DSP::JIT::report_profile(*dsp, dsp == &apu.gp ? "GP" : "EP", 30);
+        if (dsp->window)
+            std::fprintf(stderr, "[dsp-census] %s window: %llu unchecked accesses faulted, %llu regions compiled without them\n",
+                         dsp == &apu.gp ? "GP" : "EP", static_cast<unsigned long long>(s.window_faults), static_cast<unsigned long long>(s.window_fallbacks));
+        if (s.stale)
+            std::fprintf(stderr, "[dsp-census] %s background compiles the program changed under before they went in: %llu (set aside)\n",
+                         dsp == &apu.gp ? "GP" : "EP", static_cast<unsigned long long>(s.stale));
+        if (s.chained)
+            std::fprintf(stderr, "[dsp-census] %s regions handed over through the dispatch tables: %llu (%.0f a second, %.1f a run)\n",
+                         dsp == &apu.gp ? "GP" : "EP", static_cast<unsigned long long>(s.chained), static_cast<f64>(s.chained) / seconds,
+                         s.entries_run ? static_cast<f64>(s.chained) / static_cast<f64>(s.entries_run) : 0.0);
+        if (s.exit_whys[1] + s.exit_whys[2] + s.exit_whys[3] + s.exit_whys[4]) {
+            std::fprintf(stderr, "[dsp-census] %s runs back in C by the last exit (a second):", dsp == &apu.gp ? "GP" : "EP");
+            for (u32 k = 0; k < s.exit_whys.size(); ++k)
+                std::fprintf(stderr, " %s %.0f", APU::DSP::JIT::exit_why_names[k], static_cast<f64>(s.exit_whys[k]) / seconds);
+            std::fprintf(stderr, " (chainable: empty slot %.0f, held %.0f)\n", static_cast<f64>(s.chain_stub) / seconds, static_cast<f64>(s.chain_held) / seconds);
+        }
+        {
+            const auto &h = dsp->host_accesses;
+            std::fprintf(stderr, "[dsp-census] %s CPU accesses through the APU's window (reads/writes): X %llu/%llu, MIXBUF %llu/%llu, "
+                                "Y %llu/%llu, P %llu/%llu (%.0f a second)\n", dsp == &apu.gp ? "GP" : "EP",
+                         static_cast<unsigned long long>(h[0]), static_cast<unsigned long long>(h[4]), static_cast<unsigned long long>(h[1]), static_cast<unsigned long long>(h[5]),
+                         static_cast<unsigned long long>(h[2]), static_cast<unsigned long long>(h[6]), static_cast<unsigned long long>(h[3]), static_cast<unsigned long long>(h[7]),
+                         static_cast<f64>(h[0] + h[1] + h[2] + h[3] + h[4] + h[5] + h[6] + h[7]) / seconds);
+        }
+        {
+            std::string calls;
+            for (u32 k = 0; k < s.helpers.size(); ++k) if (s.helpers[k]) {
+                char t[64]; std::snprintf(t, sizeof t, " %s %.0f/s", APU::DSP::JIT::helper_names[k], static_cast<f64>(s.helpers[k]) / seconds); calls += t;
+            }
+            std::vector<std::pair<u32, u64>> words(s.data_words.begin(), s.data_words.end());
+            std::sort(words.begin(), words.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            for (size_t n = 0; n < words.size() && n < 8; ++n) {
+                char t[64]; std::snprintf(t, sizeof t, " %c:%06x %.0f/s", words[n].first >> 24 ? 'Y' : 'X', words[n].first & 0xffffff,
+                                         static_cast<f64>(words[n].second) / seconds);
+                calls += n ? t : std::string(", data words") + t;
+            }
+            if (!calls.empty()) std::fprintf(stderr, "[dsp-census] %s helper calls:%s\n", dsp == &apu.gp ? "GP" : "EP", calls.c_str());
+            std::string codes;
+            for (u32 k = 0; k < s.register_writes.size(); ++k) if (s.register_writes[k]) {
+                char t[40]; std::snprintf(t, sizeof t, " %u:%.0f/s", k, static_cast<f64>(s.register_writes[k]) / seconds); codes += t;
+            }
+            if (!codes.empty())
+                std::fprintf(stderr, "[dsp-census] %s control register writes by code:%s\n", dsp == &apu.gp ? "GP" : "EP", codes.c_str());
+            std::vector<std::pair<u64, u64>> srw(s.sr_writes.begin(), s.sr_writes.end());
+            std::sort(srw.begin(), srw.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            for (size_t n = 0; n < srw.size() && n < 10; ++n)
+                std::fprintf(stderr, "[dsp-census] %s SR write: word %06llx, SR bits 8-23 %04llx -> %04llx, %.0f/s\n",
+                             dsp == &apu.gp ? "GP" : "EP", static_cast<unsigned long long>(srw[n].first >> 40),
+                             static_cast<unsigned long long>((srw[n].first >> 20) & 0xffff), static_cast<unsigned long long>(srw[n].first & 0xffff),
+                             static_cast<f64>(srw[n].second) / seconds);
+            std::vector<std::pair<u64, u64>> mw(s.m_writes.begin(), s.m_writes.end());
+            std::sort(mw.begin(), mw.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            for (size_t n = 0; n < mw.size() && n < 12; ++n)
+                std::fprintf(stderr, "[dsp-census] %s M write: word %06llx, M%llu = %06llx, %.0f/s\n", dsp == &apu.gp ? "GP" : "EP",
+                             static_cast<unsigned long long>(mw[n].first >> 32), static_cast<unsigned long long>(((mw[n].first >> 24) & 0xff) - 32),
+                             static_cast<unsigned long long>(mw[n].first & 0xffffff), static_cast<f64>(mw[n].second) / seconds);
+        }
+        std::string changes; u32 shown = 0;
+        for (u32 s = 0; s < dsp->program_changes.size() && shown < 80; ++s) {
+            const auto &c = dsp->program_changes[s];
+            if (!c[0] && !c[1]) continue;
+            char t[40]; std::snprintf(t, sizeof t, " %u:%u/%u", s, c[0], c[1]); changes += t; ++shown;
+        }
+        if (!changes.empty())
+            std::fprintf(stderr, "[dsp-census] %s program changes by guest second (s:words/regions set aside):%s\n",
+                         dsp == &apu.gp ? "GP" : "EP", changes.c_str());
+    }
+}
+bool core::bootstrap_apu() {
+    if (!(apu_pci.command & 4)) return true;
+    const u64 now = on_apu_thread() ? apu_thread.service_at : this->now();
+    for (auto *dsp : {&apu.gp, &apu.ep}) {
+        if (!dsp->cpu.bootstrap_pending) continue;
+        scratch_reader reader{*this, *dsp};
+        if (!dsp->bootstrap(&reader, read_scratch)) return false;
+        dsp->cpu.observed_ticks = dsp->cpu.booted_at = now;
+    }
+    if (on_apu_thread()) return true;
+    const u64 due = apu_deadline();
+    schedule_deadline(due);
+    cpu.refresh_scheduler_deadline(); return true;
+}
+u64 core::apu_event() const {
+    u64 due = std::numeric_limits<i64>::max();
+    for (const auto *dsp : {&apu.gp, &apu.ep})
+        if (dsp->reset_control == 3 && dsp->cpu.booted && !dsp->cpu.frame_wait && dsp->cpu.stopped == APU::DSP::core::fault::none)
+            due = std::min(due, dsp->cpu.observed_ticks + quantum);
+    return std::min(due, frame_deadline(apu));
+}
+u64 core::apu_frame_deadline() const { return frame_deadline(apu); }
+u64 core::apu_deadline() const {
+    u64 due = apu_thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : apu_event();
+    if (apu.fe_deadline) due = std::min(due, apu.fe_deadline);
+    return due;
+}
+void core::advance_apu(u64 now) {
+    if (stopped.valid) return;
+    if (!service_front_end(now)) return;
+    advance_apu_work(now);
+}
+bool core::choose_dsp_frame_start() {
+    static const bool on = [] {
+        bool start = WorkPool::physical_cores() <= 2;
+        if (const char *v = test_env("XBOX_DSP_FRAME_START"); v && *v) start = std::strcmp(v, "0") != 0;
+        if (console_diagnostics)
+            std::fprintf(stderr, "[xbox-apu] the DSPs run %s (XBOX_DSP_FRAME_START=%d: %s)\n",
+                         start ? "each frame's work as the frame starts" : "in step with board time", start ? 0 : 1,
+                         start ? "in step" : "at frame starts");
+        return start;
+    }();
+    return on;
+}
+void core::advance_apu_work(u64 now) {
+    if (apu_stopped()) return;
+    do {
+        const u64 end = std::min(now, frame_deadline(apu));
+        struct slice { APU::DSP::core *dsp; u64 begin, remainder, total, done{}; bool live{}, at_start{}; };
+        std::array<slice, 2> slices{};
+        constexpr u64 denominator = timing_hz * clocks_per_instruction;
+        const auto deadline = [&](const slice &part, u64 n) {
+            if (!n || part.at_start) return part.begin;
+            const unsigned __int128 scaled = static_cast<unsigned __int128>(n) * denominator - part.remainder;
+            return part.begin + static_cast<u64>((scaled + dsp_rate - 1) / dsp_rate);
+        };
+        for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
+            auto &state = dsp->cpu; auto &part = slices[index++]; part.dsp = dsp;
+            if (dsp->reset_control != 3 || !state.booted || end <= state.observed_ticks) continue;
+            if (state.stopped != APU::DSP::core::fault::none) return;
+            if (state.anchor_pending) { state.anchor_pending = false; state.observed_ticks = end; }
+            part.begin = state.observed_ticks; part.remainder = state.clock_remainder;
+            const unsigned __int128 scaled = static_cast<unsigned __int128>(end - part.begin) * dsp_rate + part.remainder;
+            part.total = state.frame_wait ? 0 : static_cast<u64>(scaled / denominator);
+            state.clock_remainder = static_cast<u64>(scaled % denominator); state.observed_ticks = end;
+            const u64 owed = std::min(part.total, dsp->budget_debt);
+            part.total -= owed; dsp->budget_debt -= owed;
+            part.live = true;
+        }
+        // The DMA chains are all the two cores see of each other: everything else a core does
+        // stays in its own memories.
+        const auto stop = [&](const APU::DSP::core &dsp) {
+            const bool gp = &dsp == &apu.gp;
+            const auto &c = dsp.cpu;
+            // The program's PC is not the faulting instruction's inside a fast interrupt's vector
+            // words or a REP.
+            static constexpr const char *why[]{"none", "undefined opcode", "program address", "data address",
+                                               "stack", "forbidden use", "bootstrap", "DMA"};
+            std::fprintf(stderr, "[xbox-apu] the %s stopped: %s, word %06x, PC %04x", gp ? "GP" : "EP",
+                         why[std::min<u32>(static_cast<u32>(c.stopped), 7)], c.fault_word, c.pc);
+            if (c.vector_left) std::fprintf(stderr, ", in the vector at P:%04x", c.vector_pc);
+            else if (c.repeat_left) std::fprintf(stderr, ", repeating the word at P:%04x", c.repeat_pc);
+            std::fprintf(stderr, " (SR %06x SP %x)\n", c.sr, c.sp);
+            for (u32 k = 0; k < 8; ++k) {
+                std::fprintf(stderr, "%sR%u %06x N%u %06x M%u %06x", k % 4 ? "  " : "[xbox-apu]   ", k, c.r[k], k, c.n[k], k, c.m[k]);
+                if (k % 4 == 3) std::fputc('\n', stderr);
+            }
+            apu_fail(access_kind::dsp_execution, apu_pci.memory_bar + (gp ? 0x3a000 : 0x5a000) + c.pc * 4, c.fault_word, 4);
+        };
+        const auto run = [&](std::array<slice, 2> &parts) {
+            std::array<bool, 2> chain{};
+            for (u32 index = 0; index < parts.size(); ++index) chain[index] = parts[index].live && parts[index].dsp->dma.pending;
+            for (;;) {
+                for (u32 index = 0; index < parts.size(); ++index) {
+                    auto &part = parts[index];
+                    if (!part.live || chain[index] || part.done >= part.total) continue;
+                    u64 ran = 0;
+                    const u64 starts = part.dsp->dma.starts;
+                    const u64 began = APU::DSP::census_ticks();
+                    bool ok;
+                    {
+                        const jsm::stall::scope timed("DSP run (1 GP, 2 EP)", part.dsp == &apu.gp ? 1 : 2);
+                        ok = part.dsp->run(part.total - part.done, ran);
+                    }
+                    part.dsp->run_tsc += APU::DSP::census_ticks() - began;
+                    part.done += ran;
+                    if (!ok) { stop(*part.dsp); return false; }
+                    if (part.dsp->cpu.frame_wait) part.total = part.done;
+                    chain[index] = part.dsp->dma.starts != starts;
+                }
+                i32 first = -1;
+                for (u32 index = 0; index < parts.size(); ++index)
+                    if (chain[index] && (first < 0 || deadline(parts[index], parts[index].done) <
+                                                   deadline(parts[first], parts[first].done))) first = static_cast<i32>(index);
+                if (first < 0) break;
+                auto &part = parts[first];
+                chain[first] = false;
+                bool moved;
+                { const jsm::stall::scope timed("APU DMA (a DSP's chain)"); moved = service_apu_dma(*part.dsp, deadline(part, part.done)); }
+                if (!moved) { stop(*part.dsp); return false; }
+            }
+            return true;
+        };
+        if (!run(slices)) return;
+        for (auto &part : slices) if (part.live && part.done > part.total) part.dsp->budget_debt += part.done - part.total;
+        if (end > apu.sample_ticks) {
+            if (apu.se_control == 0x0f) {
+                const unsigned __int128 scaled = static_cast<unsigned __int128>(end - apu.sample_ticks) * 48'000 + apu.sample_remainder;
+                const u64 samples = static_cast<u64>(scaled / timing_hz);
+                apu.sample_remainder = static_cast<u64>(scaled % timing_hz);
+                const bool frame = samples + (apu.sample_counter & 31) >= 32;
+                if (frame) switch_dsps(end);
+                // The EP's frame is an AC-3 block, 256 samples: its output FIFO takes a block at a
+                // time, 512 words, the rate the AC link drains. It starts every eighth APU frame
+                // counted from the EP's release, the first in the release frame, so at its second
+                // start the GP has just filled one half of each 512-sample ring: the EP reads that
+                // half while the GP fills the other. The GP starts every frame.
+                const bool ep_frame = frame && !(apu.ep_frames & 7);
+                if (frame) ++apu.ep_frames;
+                apu.sample_counter += static_cast<u32>(samples);
+                // The voices render while the front end runs free or waits on a trap for the
+                // driver; a front end the driver halted, to edit the lists, holds them.
+                if (frame && surround.age < ~0u) ++surround.age;
+                bool rendering;
+                {
+                    apu_state_lock state(*this);
+                    struct walk_mark {
+                        std::atomic<bool> &on;
+                        explicit walk_mark(std::atomic<bool> &w) : on(w) { on.store(true, std::memory_order_seq_cst); }
+                        ~walk_mark() { on.store(false, std::memory_order_release); }
+                    } walking(apu_thread.walking);
+                    const u32 method_mode = __atomic_load_n(&apu.front_end.control, __ATOMIC_SEQ_CST) & APU::reg::fe_method_mode;
+                    rendering = frame && (method_mode == 0 || method_mode == APU::reg::fe_trapped);
+                    if (rendering) {
+                        // The GP gets the frame the voices rendered the frame before, a frame behind.
+                        publish_voice_frame();
+                        bool rendered;
+                        { const jsm::stall::scope timed("voice frame"); rendered = process_voice_frame(); }
+                        if (!rendered) return;
+                        // A trapped idle voice latches the front-end event.
+                        apu_irq_changed();
+                    }
+                }
+                if (frame && dsps_off) {
+                    mix_without_dsps(rendering);
+                    if (apu.gp.reset_control == 3 && !apu.gp.cpu.booted) answer_gp_mailbox(*this);
+                }
+                std::array<slice, 2> starting{};
+                if (frame) for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
+                    auto &part = starting[index++]; part.dsp = dsp;
+                    if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
+                    dsp->cpu.peripheral_status |= 2; dsp->cpu.frame_wait = false;
+                    dsp->census_second = static_cast<u32>(end / timing_hz);
+                    if (dsp->jit) {
+                        const jsm::stall::scope timed("DSP frame start (regions in, compiles)");
+                        dsp->jit_frame_start();
+                    }
+                    if (dsp_frame_start && dsp->cpu.booted && dsp->cpu.stopped == APU::DSP::core::fault::none) {
+                        part.begin = end; part.at_start = true; part.live = true;
+                        part.total = dsp_rate / clocks_per_instruction * (dsp == &apu.gp ? 32 : 256) / 48'000;
+                    }
+                }
+                if (!run(starting)) return;
+            }
+            apu.sample_ticks = end;
+        }
+        if (end == now) break;
+    } while (!apu_stopped());
+}
+}

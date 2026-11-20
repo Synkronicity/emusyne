@@ -1,27 +1,28 @@
-[submodule "jocasta-gui/vendor/myimgui"]
-	path = jocasta-gui/vendor/myimgui
+[submodule "emusyne-gui/vendor/myimgui"]
+	path = emusyne-gui/vendor/myimgui
 	url = https://github.com/raddad772/imgui.git
-[submodule "jocasta-gui/vendor/glfw3webgpu"]
-	path = jocasta-gui/vendor/glfw3webgpu
-	url = https://github.com/eliemichel/glfw3webgpu.git
-[submodule "jocasta-gui/vendor/miniaudio"]
-	path = jocasta-gui/vendor/miniaudio
+[submodule "emusyne-gui/vendor/miniaudio"]
+	path = emusyne-gui/vendor/miniaudio
 	url = https://github.com/raddad772/miniaudio.git
-[submodule "jocasta-gui/vendor/WebGPU-distribution"]
-	path = jocasta-gui/vendor/WebGPU-distribution
-	url = https://github.com/eliemichel/WebGPU-distribution.git
-[submodule "jocasta-gui/vendor/clownresampler"]
-	path = jocasta-gui/vendor/clownresampler
+[submodule "emusyne-gui/vendor/clownresampler"]
+	path = emusyne-gui/vendor/clownresampler
 	url = https://github.com/Clownacy/clownresampler.git
-[submodule "jocasta-gui/vendor/miniz"]
-	path = jocasta-gui/vendor/miniz
-	url = git@github.com:richgel999/miniz.git
-[submodule "jocasta-gui/vendor/mINI"]
-	path = jocasta-gui/vendor/mINI
-	url = git@github.com:metayeti/mINI.git
-[submodule "jocasta-gui/vendor/nanosha256"]
-	path = jocasta-gui/vendor/nanosha256
-	url = git@github.com:oopsio/nanosha256.git
-[submodule "jocasta-gui/vendor/libchdr"]
-	path = jocasta-gui/vendor/libchdr
+[submodule "emusyne-gui/vendor/miniz"]
+	path = emusyne-gui/vendor/miniz
+	url = https://github.com/richgel999/miniz.git
+[submodule "emusyne-gui/vendor/mINI"]
+	path = emusyne-gui/vendor/mINI
+	url = https://github.com/metayeti/mINI.git
+[submodule "emusyne-gui/vendor/nanosha256"]
+	path = emusyne-gui/vendor/nanosha256
+	url = https://github.com/oopsio/nanosha256.git
+[submodule "emusyne-gui/vendor/libchdr"]
+	path = emusyne-gui/vendor/libchdr
 	url = https://github.com/rtissera/libchdr.git
+[submodule "emusyne-lib/src/vendor/mir"]
+	path = emusyne-lib/src/vendor/mir
+	url = https://github.com/raddad772/mir.git
+	branch = emusyne
+[submodule "emusyne-lib/vendor/nanosha256"]
+	path = emusyne-lib/vendor/nanosha256
+	url = https://github.com/oopsio/nanosha256.git

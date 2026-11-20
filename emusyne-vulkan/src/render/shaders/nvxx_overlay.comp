@@ -1,0 +1,151 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0) buffer Words { uint words[]; };
+layout(set=0,binding=1) writeonly buffer Decoded { uint decoded[]; };
+
+layout(push_constant) uniform OverlayPush {
+    uint mode;
+    uint memory;
+    uint memory_bytes;
+    int base;
+    uint pixels;
+    uint width, height;
+    uint pitch;
+    uint format;        // SET_SURFACE_FORMAT bits 3:0
+    uint flags;
+    uint mask_x, mask_y;
+    uint groups;
+    uint rows;
+    uint order;
+} p;
+
+uint deposit(uint value, uint mask) {
+    uint result = 0u;
+    for (uint bit = 1u; mask != 0u; bit <<= 1u, mask &= mask - 1u)
+        if ((value & bit) != 0u) result |= mask & (0u - mask);
+    return result;
+}
+
+uint offset_of(uint x, uint y, uint bytes) {
+    return (p.flags & 2u) != 0u ? (deposit(x, p.mask_x) | deposit(y, p.mask_y)) * bytes : y * p.pitch + x * bytes;
+}
+
+uint surface_bytes(uint format) { return format >= 1u && format <= 3u ? 2u : 4u; }
+
+uint memory_byte(uint at) { return (words[p.memory + (at >> 2)] >> ((at & 3u) * 8u)) & 255u; }
+uint memory_value(uint at, uint bytes) {
+    if (bytes == 4u && (at & 3u) == 0u) return words[p.memory + (at >> 2)];
+    uint value = 0u;
+    for (uint i = 0u; i < bytes; ++i) value |= memory_byte(at + i) << (i * 8u);
+    return value;
+}
+
+// the 4x4 ordered-dither cells in sixteenths
+const uint bayer[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+uint level(uint v, uint maximum, uint cell) {
+    return cell == 16u ? (v * maximum + 127u) / 255u
+                       : min(maximum, (v * maximum * 32u + (2u * cell + 1u) * 255u) / (255u * 32u));
+}
+uint store16(uint rgba, uint x, uint y) {
+    const uint cell = (p.flags & 1u) != 0u ? bayer[(y & 3u) * 4u + (x & 3u)] : 16u;
+    const uint r = level(rgba & 255u, 31u, cell), b = level((rgba >> 16) & 255u, 31u, cell);
+    const uint format = p.format & 15u;
+    if (format == 3u) return (r << 11) | (level((rgba >> 8) & 255u, 63u, cell) << 5) | b;
+    return (format == 2u ? 0x8000u : 0u) | (r << 10) | (level((rgba >> 8) & 255u, 31u, cell) << 5) | b;
+}
+uint store32(uint rgba) {
+    const uint format = p.format & 15u;
+    const uint top = format == 4u ? 0u
+                   : format == 5u ? 0xff000000u
+                   : format == 6u ? (rgba >> 25) << 24
+                   : format == 7u ? 0x80000000u | (rgba >> 25) << 24
+                   : rgba & 0xff000000u;
+    return top | (rgba & 0xff00u) | (rgba & 255u) << 16 | (rgba >> 16 & 255u);
+}
+
+// a swizzled image's x bit 0 is its address bit 0
+void store_source() {
+    const uint group = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (group >= p.groups || y >= p.height) return;
+    const uint bytes = surface_bytes(p.format & 15u);
+    const uint x = bytes == 4u ? group : group * 2u;
+    const int at = p.base + int(offset_of(x, y, bytes));
+    const uint row = p.pixels + y * p.width;
+    uint value, mask;
+    if (bytes == 4u) {
+        value = store32(words[row + x]);
+        mask = 0xffffffffu;
+    } else {
+        value = store16(words[row + x], x, y);
+        mask = 0xffffu;
+        if (x + 1u < p.width) {
+            value |= store16(words[row + x + 1u], x + 1u, y) << 16;
+            mask = 0xffffffffu;
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+        if (at + i < 0 || at + i >= int(p.memory_bytes)) mask &= ~(255u << (uint(i) * 8u));
+    if (mask == 0u) return;
+    const uint word = p.memory + uint(at) / 4u;
+    words[word] = (words[word] & ~mask) | (value & mask);
+}
+
+uint expand5(uint v) { return (v << 3) | (v >> 2); }
+uint expand6(uint v) { return (v << 2) | (v >> 4); }
+uint rgba_from_surface(uint format, uint value) {
+    if (format == 1u || format == 2u)
+        return expand5((value >> 10) & 31u) | expand5((value >> 5) & 31u) << 8 | expand5(value & 31u) << 16 | 0xff000000u;
+    if (format == 3u)
+        return expand5((value >> 11) & 31u) | expand6((value >> 5) & 63u) << 8 | expand5(value & 31u) << 16 | 0xff000000u;
+    const uint alpha = format == 8u ? value >> 24 : 255u;
+    return ((value >> 16) & 255u) | (value & 0xff00u) | (value & 255u) << 16 | alpha << 24;
+}
+
+void decode_target() {
+    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.width || y >= p.height) return;
+    const uint format = p.format & 15u, bytes = surface_bytes(format);
+    uint rgba = 0xff000000u;
+    if (y < p.rows) rgba = rgba_from_surface(format, memory_value(uint(p.base) + offset_of(x, y, bytes), bytes));
+    decoded[p.pixels + y * p.width + x] = rgba;
+}
+
+// the 16-bit A1R5G5B5, X1R5G5B5, A4R4G4B4 and R5G6B5.
+uint five(uint v) { return (v << 3) | (v >> 2); }
+void decode_texture() {
+    const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.width || y >= p.height) return;
+    const uint color = p.format;
+    uint rgba = 0u;
+    switch (color) {
+        case 0x06u: case 0x07u: case 0x3au: case 0x3bu: case 0x3cu:
+        case 0x12u: case 0x1eu: case 0x3fu: case 0x40u: case 0x41u: {
+            const uint texel = memory_value(uint(p.base) + offset_of(x, y, 4u), 4u);
+            for (uint channel = 0u; channel < 4u; ++channel) {
+                const uint from = (p.order >> (channel * 8u)) & 255u;
+                rgba |= (from < 4u ? (texel >> (from * 8u)) & 255u : 255u) << (channel * 8u);
+            }
+            break;
+        }
+        default: {
+            const uint v = memory_value(uint(p.base) + offset_of(x, y, 2u), 2u);
+            if (color == 0x02u || color == 0x10u || color == 0x03u || color == 0x1cu) {
+                const bool opaque = color == 0x03u || color == 0x1cu || (v & 0x8000u) != 0u;
+                rgba = five(v >> 10 & 31u) | five(v >> 5 & 31u) << 8 | five(v & 31u) << 16 | (opaque ? 255u : 0u) << 24;
+            } else if (color == 0x04u || color == 0x1du) {
+                rgba = ((v >> 8 & 15u) * 17u) | ((v >> 4 & 15u) * 17u) << 8 | ((v & 15u) * 17u) << 16 | ((v >> 12) * 17u) << 24;
+            } else {
+                rgba = five(v >> 11 & 31u) | ((v >> 5 & 63u) << 2 | (v >> 5 & 63u) >> 4) << 8 | five(v & 31u) << 16 | 255u << 24;
+            }
+            break;
+        }
+    }
+    decoded[p.pixels + y * p.width + x] = rgba;
+}
+
+void main() {
+    if (p.mode == 0u) store_source();
+    else if (p.mode == 1u) decode_target();
+    else decode_texture();
+}

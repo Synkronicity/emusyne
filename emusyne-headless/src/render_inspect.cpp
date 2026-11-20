@@ -1,0 +1,333 @@
+#include "headless.h"
+#include "stb_image_write.h"
+#ifdef JSM_VULKAN
+#if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
+#include "component/gpu/nvxx/inspect.h"
+#endif
+#endif
+
+namespace headless {
+#if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox)
+std::string inspect_save(const char *dir, u32 count, long long last) {
+    static vk_context *device = nullptr;
+    static NVxx_inspector inspector;
+    if (!device) {
+        device = new vk_context();
+        if (!device->init(nullptr, false)) return "no Vulkan device for the inspector";
+    }
+    if (!inspector.ready() && !inspector.setup(device)) return "the inspector's renderer could not start";
+    std::vector<std::shared_ptr<const NVxx_inspect_frame>> frames;
+    for (i32 tries = 0; tries < 1000; ++tries) {
+        frames = g_gf3_live.inspect_frames();
+        if (!frames.empty() && frames.back()->last_job() <= g_gf3_live.finished_job()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const u64 finished = g_gf3_live.finished_job();
+    std::erase_if(frames, [&](const auto &frame) { return frame->last_job() > finished; });
+    if (frames.empty()) return "no frames kept (inspect on first)";
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    std::string written;
+    for (size_t i = frames.size() > count ? frames.size() - count : 0; i < frames.size(); ++i) {
+        const auto &frame = *frames[i];
+        const NVxx_inspector::plan plan = NVxx_inspector::plan_for(frames, i);
+        const NVxx_inspect_frame *warm = plan.warm;
+        const std::string base = std::string(dir) + "/frame-" + std::to_string(frame.number);
+        if (FILE *file = std::fopen((base + ".txt").c_str(), "w")) {
+            const std::string text = NVxx_inspector::dump(frame);
+            std::fwrite(text.data(), 1, text.size(), file);
+            std::fclose(file);
+        }
+        const std::vector<NVxx_inspect_seed> seeds = plan.seeds ? *plan.seeds : std::vector<NVxx_inspect_seed>{};
+        std::vector<const NVxx_inspect_frame *> captured;
+        if (warm) captured.push_back(warm);
+        captured.push_back(&frame);
+        std::string capture_error;
+        if (!NVxx_inspector::save(captured, (base + ".nvxf").c_str(), capture_error, seeds))
+            fprintf(stderr, "inspect save: %s\n", capture_error.c_str());
+        NVxx_inspector::options chosen;
+        chosen.last = last;
+        inspector.replay(frame, warm, chosen, seeds);
+        std::vector<u32> rgba;
+        std::vector<f32> depth;
+        std::vector<u8> stencil;
+        for (const auto &target : inspector.targets()) {
+            char name[96];
+            std::snprintf(name, sizeof name, "-%08x-%08x", target.color_offset, target.zeta_offset);
+            if (inspector.renderer.read_target_rgba(target, rgba)) {
+                for (u32 &pixel : rgba) pixel |= 0xff000000u;
+                stbi_write_png((base + name + "-color.png").c_str(), static_cast<i32>(target.width), static_cast<i32>(target.height), 4, rgba.data(),
+                               static_cast<i32>(target.width * 4));
+            }
+            u32 w = 0, h = 0;
+            if (inspector.renderer.read_depth_stencil(target.zeta_offset, target.zeta_pitch, depth, stencil, w, h)) {
+                f32 low = 0, high = 1;
+                NVxx_inspector::depth_image(depth, rgba, low, high, true);
+                stbi_write_png((base + name + "-depth.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+                NVxx_inspector::stencil_image(stencil, rgba);
+                stbi_write_png((base + name + "-stencil.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+            }
+        }
+        written += (written.empty() ? "" : ", ") + std::to_string(frame.number);
+    }
+    return "frames " + written;
+}
+
+i32 inspect_vertices(i32 argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s inspect-vertices <capture.nvxf> <command> [frame]\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    const auto frames = NVxx_inspector::load(argv[2], error);
+    if (frames.empty()) { fprintf(stderr, "inspect-vertices: %s\n", error.c_str()); return 1; }
+    const NVxx_inspect_frame *frame = frames.back().get();
+    if (argc > 4)
+        for (const auto &each : frames)
+            if (each->number == std::strtoull(argv[4], nullptr, 10)) frame = each.get();
+    const u64 wanted = std::strtoull(argv[3], nullptr, 10);
+    u64 number = 0;
+    for (const auto &batch : frame->batches)
+        for (u32 c = batch.first; c < batch.end; ++c, ++number) {
+            if (number != wanted) continue;
+            auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&batch.work->commands[c]);
+            if (!draw) { fprintf(stderr, "inspect-vertices: #%llu is not a draw\n", static_cast<unsigned long long>(wanted)); return 1; }
+            NVxx::decode_vertices(*draw);
+            for (u32 record = 0; record < draw->records; ++record) {
+                const auto v = NVxx_renderer::transform_vertex(*draw, record);
+                printf("%u pos %.9g %.9g %.9g %.9g", record, v.position[0], v.position[1], v.position[2], v.position[3]);
+                for (u32 stage = 0; stage < 4; ++stage)
+                    printf(" t%u %g %g %g %g", stage, v.tex[stage][0], v.tex[stage][1], v.tex[stage][2], v.tex[stage][3]);
+                printf(" d %g %g %g %g\n", v.diffuse[0], v.diffuse[1], v.diffuse[2], v.diffuse[3]);
+            }
+            // A triangle list's faces, as the records each takes.
+            if (draw->prim == 5)
+                for (u32 v = 0; v + 2 < draw->count; v += 3)
+                    printf("face %u %u %u\n", draw->record(v), draw->record(v + 1), draw->record(v + 2));
+            f32 clip_min, clip_max;
+            std::memcpy(&clip_min, &draw->clip_min, 4);
+            std::memcpy(&clip_max, &draw->clip_max, 4);
+            printf("cull %u %04x front %04x, depth clip %.9g..%.9g%s\n", draw->rs.cull_enable, draw->rs.cull_face,
+                   draw->rs.front_face, clip_min, clip_max, draw->rs.depth_clamp ? " clamp" : "");
+            return 0;
+        }
+    fprintf(stderr, "inspect-vertices: no command #%llu\n", static_cast<unsigned long long>(wanted));
+    return 1;
+}
+
+// modelview 0 (c8-c11, rows)
+i32 inspect_geometry(i32 argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s inspect-geometry <capture.nvxf> [frame]\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    const auto frames = NVxx_inspector::load(argv[2], error);
+    if (frames.empty()) { fprintf(stderr, "inspect-geometry: %s\n", error.c_str()); return 1; }
+    const NVxx_inspect_frame *frame = frames.back().get();
+    if (argc > 3)
+        for (const auto &each : frames)
+            if (each->number == std::strtoull(argv[3], nullptr, 10)) frame = each.get();
+    u64 number = 0;
+    for (const auto &batch : frame->batches)
+        for (u32 c = batch.first; c < batch.end; ++c, ++number) {
+            auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&batch.work->commands[c]);
+            if (!draw || draw->execution_mode || !draw->constants) continue;
+            NVxx::decode_vertices(*draw);
+            if (draw->vertices.empty()) continue;
+            const auto row = [&](u32 r, u32 k) {
+                f32 value;
+                std::memcpy(&value, &(*draw->constants)[r * 4 + k], 4);
+                return value;
+            };
+            const u32 parts = draw->parts.empty() ? 1 : static_cast<u32>(draw->parts.size());
+            for (u32 part = 0, first = 0; part < parts; first += draw->parts.empty() ? 0 : draw->parts[part].count, ++part) {
+                const u32 records = draw->parts.empty() ? draw->records : draw->parts[part].count;
+                u64 hash = 1469598103934665603ull;
+                f32 low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
+                for (u32 record = first; record < first + records; ++record) {
+                    const auto &v = draw->attribute(0, record);
+                    for (f32 component : v) {
+                        u32 bits;
+                        std::memcpy(&bits, &component, 4);
+                        hash = (hash ^ bits) * 1099511628211ull;
+                    }
+                    for (u32 axis = 0; axis < 3; ++axis) {
+                        const f32 eye = row(8 + axis, 0) * v[0] + row(8 + axis, 1) * v[1] + row(8 + axis, 2) * v[2] +
+                                          row(8 + axis, 3) * v[3];
+                        low[axis] = std::min(low[axis], eye);
+                        high[axis] = std::max(high[axis], eye);
+                    }
+                }
+                if (draw->parts.empty()) printf("%llu", static_cast<unsigned long long>(number));
+                else printf("%llu.%u", static_cast<unsigned long long>(number), part);
+                printf(" %08x %08x %u %016llx mv", draw->surface_state.color_offset,
+                       (draw->stages[0].control0 & (1u << 30)) ? draw->stages[0].offset : 0u, records,
+                       static_cast<unsigned long long>(hash));
+                for (u32 r = 0; r < 4; ++r)
+                    for (u32 k = 0; k < 4; ++k) printf(" %.9g", row(8 + r, k));
+                f32 fog_low = 1e30f, fog_high = -1e30f;
+                for (u32 record = first; record < first + records; ++record) {
+                    const f32 factor = NVxx_renderer::transform_vertex(*draw, record).fog[3];
+                    fog_low = std::min(fog_low, factor);
+                    fog_high = std::max(fog_high, factor);
+                }
+                const auto &ff = *draw->fixed_function;
+                printf(" eye %.6g %.6g %.6g %.6g %.6g %.6g fog %u %04x %u %.6g %.6g %.6g plane %.6g %.6g %.6g %.6g factor %.4g %.4g\n",
+                       low[0], low[1], low[2], high[0], high[1], high[2], ff.fog_enable, ff.fog_mode, ff.fog_coord,
+                       ff.fog_coefficients[0], ff.fog_coefficients[1], ff.fog_coefficients[2], ff.fog_plane[0], ff.fog_plane[1],
+                       ff.fog_plane[2], ff.fog_plane[3], fog_low, fog_high);
+            }
+        }
+    return 0;
+}
+
+// depth at the point, interpolated across the screen as the rasteriser does.
+i32 inspect_pick(i32 argc, char **argv) {
+    if (argc < 6) {
+        fprintf(stderr, "usage: %s inspect-pick <capture.nvxf> <command> <x> <y>\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    const auto frames = NVxx_inspector::load(argv[2], error);
+    if (frames.empty()) { fprintf(stderr, "inspect-pick: %s\n", error.c_str()); return 1; }
+    const long long wanted = std::atoll(argv[3]);
+    const f64 px = std::atof(argv[4]), py = std::atof(argv[5]);
+    long long number = 0;
+    for (const auto &batch : frames.back()->batches)
+        for (u32 c = batch.first; c < batch.end; ++c, ++number) {
+            if (number != wanted) continue;
+            auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&batch.work->commands[c]);
+            if (!draw) { fprintf(stderr, "inspect-pick: #%lld is not a draw\n", wanted); return 1; }
+            NVxx::decode_vertices(*draw);
+            std::vector<std::array<f32, 4>> at(draw->records);
+            for (u32 r = 0; r < draw->records; ++r) at[r] = NVxx_renderer::transform_vertex(*draw, r).position;
+            std::vector<u32> faces, part_of;
+            const auto assemble = [&](u32 from, u32 n) {
+                const auto face = [&](u32 a, u32 b, u32 c) { faces.insert(faces.end(), {from + a, from + b, from + c}); };
+                switch (draw->prim) {
+                    case 5: for (u32 i = 0; i + 2 < n; i += 3) face(i, i + 1, i + 2); break;
+                    case 6: for (u32 i = 0; i + 2 < n; ++i) face(i, i + 1, i + 2); break;
+                    case 7: case 10: for (u32 i = 1; i + 1 < n; ++i) face(0, i, i + 1); break;
+                    case 8: for (u32 i = 0; i + 3 < n; i += 4) face(i, i + 1, i + 2), face(i, i + 2, i + 3); break;
+                    default: break;
+                }
+            };
+            if (draw->parts.empty()) assemble(0, draw->count);
+            else for (u32 part = 0, from = 0; part < draw->parts.size(); from += draw->parts[part++].count) {
+                assemble(from, draw->parts[part].count);
+                part_of.resize(faces.size() / 3, part);
+            }
+            const f64 depth_scale = ((draw->surface_state.format >> 4) & 0xf) == 1 ? 65535.0 : 16777215.0;
+            printf("#%lld %s, %u faces, cull %u %04x front %04x; point (%.3f, %.3f)\n", wanted,
+                   NVxx::inspect::summary(batch.work->commands[c]).c_str(), static_cast<u32>(faces.size() / 3), draw->rs.cull_enable,
+                   draw->rs.cull_face, draw->rs.front_face, px, py);
+            for (size_t f = 0; f + 2 < faces.size(); f += 3) {
+                const auto &a = at[draw->record(faces[f])], &b = at[draw->record(faces[f + 1])], &d = at[draw->record(faces[f + 2])];
+                const f64 area = (static_cast<f64>(b[0]) - a[0]) * (static_cast<f64>(d[1]) - a[1]) - (static_cast<f64>(d[0]) - a[0]) * (static_cast<f64>(b[1]) - a[1]);
+                if (area == 0) continue;
+                const f64 wb = ((px - a[0]) * (static_cast<f64>(d[1]) - a[1]) - (static_cast<f64>(d[0]) - a[0]) * (py - a[1])) / area;
+                const f64 wd = ((static_cast<f64>(b[0]) - a[0]) * (py - a[1]) - (px - a[0]) * (static_cast<f64>(b[1]) - a[1])) / area;
+                const f64 wa = 1.0 - wb - wd;
+                const bool behind = a[3] <= 0 || b[3] <= 0 || d[3] <= 0;
+                if (!behind && (wa < 0 || wb < 0 || wd < 0)) continue;
+                const f64 z = (wa * a[2] + wb * b[2] + wd * d[2]) / depth_scale;
+                if (!part_of.empty()) printf("  part %u cull %04x", part_of[f / 3], draw->parts[part_of[f / 3]].cull_face);
+                printf("  face %zu %s area %+.1f weights %.3f %.3f %.3f depth %.7f%s\n", f / 3,
+                       area < 0 ? "ccw" : "cw", area, wa, wb, wd, z, behind ? "  (a vertex behind the eye: screen weights do not hold)" : "");
+                for (const auto *v : {&a, &b, &d})
+                    printf("    (%.3f, %.3f) depth %.7f w %g\n", (*v)[0], (*v)[1], (*v)[2] / depth_scale, (*v)[3]);
+            }
+            return 0;
+        }
+    fprintf(stderr, "inspect-pick: no command #%lld\n", wanted);
+    return 1;
+}
+
+i32 inspect_replay(i32 argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s inspect-replay <capture.nvxf> <dir> [steps|all] [hidden mask] [wireframe 0|1|2] "
+                        "[coloring 0|1|2] [fog 1|0]\n", argv[0]);
+        return 2;
+    }
+    std::string error;
+    std::vector<NVxx_inspect_seed> seeds;
+    const auto frames = NVxx_inspector::load(argv[2], error, &seeds);
+    if (frames.empty()) {
+        fprintf(stderr, "inspect-replay: %s\n", error.empty() ? "no frames" : error.c_str());
+        return 1;
+    }
+    if (!seeds.empty()) printf("inspect-replay: %zu target%s from earlier frames\n", seeds.size(), seeds.size() == 1 ? "" : "s");
+    size_t chosen_frame = frames.size() - 1;
+    if (const char *wanted = std::getenv("INSPECT_FRAME"))
+        for (size_t i = 0; i < frames.size(); ++i)
+            if (frames[i]->number == std::strtoull(wanted, nullptr, 10)) chosen_frame = i;
+    if (chosen_frame != frames.size() - 1) seeds.clear();
+    const auto &frame = *frames[chosen_frame];
+    const NVxx_inspect_frame *warm = chosen_frame > 0 && frames[chosen_frame - 1]->number + 1 == frame.number
+        ? frames[chosen_frame - 1].get() : nullptr;
+    std::vector<long long> steps;
+    if (argc > 4) {
+        std::istringstream list(argv[4]);
+        for (std::string item; std::getline(list, item, ',');)
+            if (!item.empty()) steps.push_back(item == "all" ? -1 : std::strtoll(item.c_str(), nullptr, 10));
+    }
+    if (steps.empty()) steps.push_back(-1);
+    vk_context device;
+    if (!device.init(nullptr, false)) { fprintf(stderr, "inspect-replay: no Vulkan device\n"); return 1; }
+    NVxx_inspector inspector;
+    if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
+    std::error_code made;
+    std::filesystem::create_directories(argv[3], made);
+    const std::string base = std::string(argv[3]) + "/frame-" + std::to_string(frame.number);
+    for (const auto &each : frames)
+        if (FILE *file = std::fopen((std::string(argv[3]) + "/frame-" + std::to_string(each->number) + ".txt").c_str(), "w")) {
+            const std::string text = NVxx_inspector::dump(*each);
+            std::fwrite(text.data(), 1, text.size(), file);
+            std::fclose(file);
+        }
+    for (long long step : steps) {
+        NVxx_inspector::options chosen;
+        chosen.last = step;
+        chosen.hidden = argc > 5 ? static_cast<u32>(std::strtoul(argv[5], nullptr, 0)) : 0;
+        chosen.wireframe = argc > 6 ? static_cast<u32>(std::atoi(argv[6])) : 0;
+        chosen.coloring = argc > 7 ? static_cast<u32>(std::atoi(argv[7])) : 0;
+        chosen.fog = argc > 8 ? std::atoi(argv[8]) != 0 : true;
+        inspector.replay(frame, warm, chosen, seeds);
+        std::vector<u32> rgba;
+        std::vector<f32> depth;
+        std::vector<u8> stencil;
+        const std::string at = base + (step < 0 ? std::string("-all") : "-step" + std::to_string(step));
+        for (const auto &target : inspector.targets()) {
+            char name[96];
+            std::snprintf(name, sizeof name, "-%08x-%08x", target.color_offset, target.zeta_offset);
+            if (inspector.renderer.read_target_rgba(target, rgba)) {
+                for (u32 &pixel : rgba) pixel |= 0xff000000u;
+                stbi_write_png((at + name + "-color.png").c_str(), static_cast<i32>(target.width), static_cast<i32>(target.height), 4, rgba.data(),
+                               static_cast<i32>(target.width * 4));
+            }
+            u32 w = 0, h = 0;
+            if (inspector.renderer.read_depth_stencil(target.zeta_offset, target.zeta_pitch, depth, stencil, w, h)) {
+                f32 low = 0, high = 1;
+                NVxx_inspector::depth_image(depth, rgba, low, high, true);
+                stbi_write_png((at + name + "-depth.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+                NVxx_inspector::stencil_image(stencil, rgba);
+                stbi_write_png((at + name + "-stencil.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+                if (FILE *file = std::fopen((at + name + "-depth.f32").c_str(), "wb")) {
+                    std::fwrite(depth.data(), sizeof(f32), depth.size(), file);
+                    std::fclose(file);
+                }
+                if (FILE *file = std::fopen((at + name + "-stencil.u8").c_str(), "wb")) {
+                    std::fwrite(stencil.data(), 1, stencil.size(), file);
+                    std::fclose(file);
+                }
+            }
+        }
+        printf("inspect-replay: frame %llu through %s -> %s-*\n", static_cast<unsigned long long>(frame.number),
+               step < 0 ? "all commands" : std::to_string(step).c_str(), at.c_str());
+    }
+    inspector.teardown();
+    return 0;
+}
+#endif
+} // namespace headless

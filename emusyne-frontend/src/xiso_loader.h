@@ -1,0 +1,12 @@
+#pragma once
+#include "helpers/buf.h"
+#include <string>
+
+// Xbox game discs. The drive reads an authenticated disc's game partition: an XDVDFS volume whose
+// descriptor, sector 32, carries "MICROSOFT*XBOX*MEDIA" at both ends. An XISO holds that partition
+// alone; a full XGD1 image (a Redump dump) holds the video partition first.
+
+bool xiso_game_partition(const char *path, u64 &offset, u64 &length);
+bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path);
+// default.xbe's certificate gives the title, forty UTF-16 characters at most.
+std::string xiso_title(const char *path);

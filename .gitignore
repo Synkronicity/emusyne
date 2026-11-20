@@ -13,13 +13,13 @@ imgui.ini
 dist/
 .claude/
 #screenshots/
-jocasta.ini
-jocasta-lib/js
-jocasta-lib/ts
-jocasta-emu/js
-jocasta-emu/ts
-jocasta-gui/js
-jocasta-gui/ts
+emusyne.ini
+emusyne-lib/js
+emusyne-lib/ts
+emusyne-emu/js
+emusyne-emu/ts
+emusyne-gui/js
+emusyne-gui/ts
 ares_test_creator/*
 cmake-build-*/
 cmake-build-debug/
@@ -28,8 +28,8 @@ cmake-build-release/
 *.DS_Store*
 *.gb
 *.bin
-jocasta-tests/js
-jocasta-lib/src/js-ext
+emusyne-tests/js
+emusyne-lib/src/js-ext
 
 .idea
 cmake-build-debug/*
@@ -38,6 +38,9 @@ cmake-build-debug
 cmake-build-release
 /cmake-build-release
 build
+build-rel/
+build-release/
+build-syphon/
 
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
@@ -52,6 +55,7 @@ mono_crash.*
 [Rr]eleases/
 x64/
 x86/
+!emusyne-lib/src/component/cpu/x86/
 [Ww][Ii][Nn]32/
 [Aa][Rr][Mm]/
 [Aa][Rr][Mm]64/
@@ -425,4 +429,15 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
-/jocasta-lib/src/jl-ext
+/emusyne-lib/src/jl-ext
+emusyne_frametimes.txt
+
+# emusyne build dirs + run artifacts
+build-*/
+*frametimes.txt
+*jit_stats.txt
+dc_frametimes.txt
+jocasta_jit_stats.txt
+# stray Musashi m68kmake outputs (real tables live under the vendor tree)
+/m68kops.c
+/m68kops.h

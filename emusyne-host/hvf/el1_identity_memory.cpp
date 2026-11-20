@@ -1,0 +1,283 @@
+#include "el1_identity_memory.h"
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <libproc.h>
+#include <malloc/malloc.h>
+#include <pthread.h>
+#include <crt_externs.h>
+#include <cstring>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
+
+// Exported by dyld since macOS 10.13, declared in Apple's dyld_priv.h.
+// The shared cache also owns stub/GOT tables outside per-image Mach-O segments.
+extern "C" const void *_dyld_get_shared_cache_range(size_t *) __attribute__((weak_import));
+
+namespace el1::identity_memory {
+namespace {
+std::mutex owned_lock;
+std::vector<span> owned;
+bool started{};
+template<class Visit> bool regions(Visit visit) {
+    mach_vm_address_t cursor = 0;
+    while (true) {
+        mach_vm_address_t address = cursor;
+        mach_vm_size_t bytes{};
+        vm_region_submap_short_info_data_64_t info{};
+        uint32_t depth = 0;
+        kern_return_t rc;
+        do {
+            address = cursor;
+            mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+            rc = mach_vm_region_recurse(mach_task_self(), &address, &bytes, &depth,
+                reinterpret_cast<vm_region_recurse_info_t>(&info), &count);
+            if (rc == KERN_SUCCESS && info.is_submap) ++depth;
+            else break;
+        } while (true);
+        if (rc == KERN_INVALID_ADDRESS) return true;
+        if (rc != KERN_SUCCESS || !bytes || address + bytes <= cursor) return false;
+        if (!visit(address, bytes, info)) return false;
+        cursor = address + bytes;
+    }
+}
+bool add_containing(void *pointer) {
+    const auto wanted = reinterpret_cast<uint64_t>(pointer);
+    bool found = false;
+    const bool ok = regions([&](uint64_t address, size_t bytes, const auto &info) {
+        if (wanted >= address && wanted - address < bytes && (info.protection & VM_PROT_READ)) {
+            found = add(reinterpret_cast<void *>(address), bytes);
+        }
+        return true;
+    });
+    return ok && found;
+}
+
+// dyld allocates Mach-O TLS lazily using its own allocator. It remains alive until thread exit.
+bool capture_tls() {
+    for (uint32_t i = 0, count = _dyld_image_count(); i < count; ++i) {
+        const auto *header = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(i));
+        if (!header || header->magic != MH_MAGIC_64) return false;
+        if (!(header->flags & MH_HAS_TLV_DESCRIPTORS)) continue;
+        const auto slide = _dyld_get_image_vmaddr_slide(i);
+        const auto *command = reinterpret_cast<const load_command *>(header + 1);
+        const auto *limit = reinterpret_cast<const char *>(command) + header->sizeofcmds;
+        uint64_t begin = UINT64_MAX, end = 0;
+        tlv_descriptor *descriptor = nullptr;
+        for (uint32_t c = 0; c < header->ncmds; ++c) {
+            if (command->cmdsize < sizeof(load_command) ||
+                reinterpret_cast<const char *>(command) + command->cmdsize > limit) return false;
+            if (command->cmd == LC_SEGMENT_64) {
+                if (command->cmdsize < sizeof(segment_command_64)) return false;
+                const auto *segment = reinterpret_cast<const segment_command_64 *>(command);
+                if (segment->nsects > (command->cmdsize - sizeof(*segment)) / sizeof(section_64)) return false;
+                const auto *sections = reinterpret_cast<const section_64 *>(segment + 1);
+                for (uint32_t s = 0; s < segment->nsects; ++s) {
+                    const auto &section = sections[s];
+                    const auto type = section.flags & SECTION_TYPE;
+                    if (type == S_THREAD_LOCAL_VARIABLES && section.size >= sizeof(tlv_descriptor))
+                        descriptor = reinterpret_cast<tlv_descriptor *>(section.addr + slide);
+                    if ((type == S_THREAD_LOCAL_REGULAR || type == S_THREAD_LOCAL_ZEROFILL) && section.size) {
+                        if (section.addr + section.size < section.addr) return false;
+                        begin = std::min(begin, section.addr);
+                        end = std::max(end, section.addr + section.size);
+                    }
+                }
+            }
+            command = reinterpret_cast<const load_command *>(reinterpret_cast<const char *>(command) + command->cmdsize);
+        }
+        if (!descriptor) continue;
+        if (!descriptor->thunk || end <= begin) return false;
+        const auto address = reinterpret_cast<uintptr_t>(descriptor->thunk(descriptor));
+        // Both old descriptors and dyld's Spring-2025 TLV_Thunkv2 store the pthread key in the
+        // low 32 bits of this word. The offset moved.
+        // https://github.com/apple-oss-distributions/dyld/blob/main/libdyld/ThreadLocalVariables.h
+        void *storage = pthread_getspecific(static_cast<uint32_t>(descriptor->key));
+        const auto base = reinterpret_cast<uintptr_t>(storage);
+        if (!base || address < base || address - base >= end - begin ||
+            !add(storage, end - begin)) return false;
+    }
+    return true;
+}
+}
+
+bool add(void *pointer, size_t bytes) {
+    const auto address = reinterpret_cast<uintptr_t>(pointer);
+    const auto granule = static_cast<uintptr_t>(getpagesize());
+    if (!address || !bytes || address + bytes < address || address + bytes > (1ull << 40)) return false;
+    const auto begin = address & ~(granule - 1);
+    const auto end = (address + bytes + granule - 1) & ~(granule - 1);
+    if (end > (1ull << 40)) return false;
+    std::lock_guard lock(owned_lock);
+    owned.push_back({begin, end - begin});
+    std::sort(owned.begin(), owned.end(), [](auto a, auto b) { return a.address < b.address; });
+    size_t out = 0;
+    for (auto s : owned) {
+        if (out && s.address <= owned[out - 1].address + owned[out - 1].bytes) {
+            auto &previous = owned[out - 1];
+            previous.bytes = std::max(previous.address + previous.bytes, s.address + s.bytes) - previous.address;
+        } else owned[out++] = s;
+    }
+    owned.resize(out);
+    return true;
+}
+
+bool capture_thread() {
+    char stack;
+    return add_containing(&stack) && add_containing(pthread_self()) && capture_tls();
+}
+
+bool capture_environment() {
+    // libc may keep setenv's array/strings in its own allocator.
+    char **environment = *_NSGetEnviron();
+    if (!environment) return true;
+    size_t count = 0;
+    while (environment[count]) {
+        if (!add(environment[count], std::strlen(environment[count]) + 1)) return false;
+        ++count;
+    }
+    return add(environment, (count + 1) * sizeof(*environment));
+}
+
+bool capture_images_and_files() {
+    size_t cache_bytes = 0;
+    const auto cache_begin = reinterpret_cast<uintptr_t>(
+        _dyld_get_shared_cache_range ? _dyld_get_shared_cache_range(&cache_bytes) : nullptr);
+    if (cache_begin && (cache_begin >= (1ull << 40) || cache_bytes > (1ull << 40) - cache_begin)) return false;
+    for (uint32_t i = 0, count = _dyld_image_count(); i < count; ++i) {
+        const auto *header = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(i));
+        if (!header || header->magic != MH_MAGIC_64) return false;
+        const auto slide = _dyld_get_image_vmaddr_slide(i);
+        const auto *command = reinterpret_cast<const load_command *>(header + 1);
+        const auto *limit = reinterpret_cast<const char *>(command) + header->sizeofcmds;
+        for (uint32_t c = 0; c < header->ncmds; ++c) {
+            if (command->cmdsize < sizeof(load_command) ||
+                reinterpret_cast<const char *>(command) + command->cmdsize > limit) return false;
+            if (command->cmd == LC_SEGMENT_64 && command->cmdsize >= sizeof(segment_command_64)) {
+                const auto *segment = reinterpret_cast<const segment_command_64 *>(command);
+                if (segment->vmsize && (segment->initprot & VM_PROT_READ) &&
+                    !add(reinterpret_cast<void *>(segment->vmaddr + slide), segment->vmsize)) return false;
+            }
+            command = reinterpret_cast<const load_command *>(reinterpret_cast<const char *>(command) + command->cmdsize);
+        }
+    }
+    // File inputs have normal filesystem backing, unlike IOKit/IOSurface/device allocations.
+    return regions([&](uint64_t address, size_t bytes, const auto &info) {
+        if (!info.external_pager || !(info.protection & VM_PROT_READ) ||
+            info.flags & (VM_REGION_FLAG_JIT_ENABLED | VM_REGION_FLAG_TPRO_ENABLED)) return true;
+        // dyld attests ownership of this mapped cache range even when Mach cannot name its
+        // backing file.
+        if (cache_begin && address >= cache_begin && bytes <= cache_bytes &&
+            address - cache_begin <= cache_bytes - bytes)
+            return add(reinterpret_cast<void *>(address), bytes);
+        char path[PROC_PIDPATHINFO_MAXSIZE]{};
+        struct stat st{};
+        if (proc_regionfilename(getpid(), address, path, sizeof path) <= 0 ||
+            stat(path, &st) || !S_ISREG(st.st_mode)) return true;
+        return add(reinterpret_cast<void *>(address), bytes);
+    });
+}
+
+bool capture_startup() {
+    if (started) return true;
+    const bool ok = capture_thread() && capture_images_and_files();
+    if (ok) started = true;
+    return ok;
+}
+
+bool capture_allocator(bool (*owns)(const void *)) {
+    if (!owns) return false;
+    // Modern libc's malloc_type_* entrypoints consult libmalloc's zone list before dispatching
+    // to our registered default zone. The list itself is an OS-allocated, read-only metadata page.
+    vm_address_t *zones = nullptr;
+    unsigned zone_count = 0;
+    if (malloc_get_all_zones(mach_task_self(), nullptr, &zones, &zone_count) != KERN_SUCCESS ||
+        !zones || !zone_count || !add(zones, zone_count * sizeof(*zones))) return false;
+    if (!add(reinterpret_cast<void *>(zones[0]), sizeof(malloc_zone_t))) return false;
+    const size_t granule = static_cast<size_t>(getpagesize());
+    return regions([&](uint64_t address, size_t bytes, const auto &info) {
+        // macOS 27 sets an SPI flag bit (0x8) on every ordinary anonymous mapping.
+        if (info.external_pager || info.protection != (VM_PROT_READ | VM_PROT_WRITE) ||
+            info.flags & (VM_REGION_FLAG_JIT_ENABLED | VM_REGION_FLAG_TPRO_ENABLED)) return true;
+        if (contains(address, bytes)) return true;
+        uint64_t begin = 0;
+        for (uint64_t page = address; page < address + bytes; page += granule) {
+            // mimalloc classifies an exact segment boundary as belonging to the preceding segment:
+            // large aligned allocations can end there.
+            const bool eligible = owns(reinterpret_cast<const void *>(page + 1)) &&
+                                  owns(reinterpret_cast<const void *>(page + granule - 1));
+            if (eligible && !begin) begin = page;
+            if (!eligible && begin) {
+                if (!add(reinterpret_cast<void *>(begin), page - begin)) return false;
+                begin = 0;
+            }
+        }
+        return !begin || add(reinterpret_cast<void *>(begin), address + bytes - begin);
+    });
+}
+
+void *reserve(size_t bytes, uint64_t preferred) {
+    // The kernel places anywhere-mappings upward from the end of its 64..448 GiB reservation.
+    // Mach FIXED without OVERWRITE refuses an occupied range, unlike POSIX MAP_FIXED; the
+    // protections and inheritance are mmap's for MAP_ANON | MAP_PRIVATE.
+    mach_vm_address_t fixed = preferred;
+    if (mach_vm_map(mach_task_self(), &fixed, bytes, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, false,
+                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, VM_INHERIT_COPY) == KERN_SUCCESS)
+        return reinterpret_cast<void *>(fixed);
+    void *memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (memory == MAP_FAILED) return nullptr;
+    const auto address = reinterpret_cast<uintptr_t>(memory);
+    if (address >= (1ull << 40) || bytes > (1ull << 40) - address) {
+        munmap(memory, bytes);
+        return nullptr;
+    }
+    return memory;
+}
+std::vector<span> intersections(uint64_t address, size_t bytes) {
+    std::vector<span> result;
+    if (!bytes || address + bytes < address) return result;
+    std::lock_guard lock(owned_lock);
+    for (auto s : owned) {
+        const auto start = std::max(address, s.address);
+        const auto end = std::min(address + bytes, s.address + s.bytes);
+        if (start < end) result.push_back({start, end - start});
+    }
+    return result;
+}
+bool contains(uint64_t address, size_t bytes) {
+    if (!bytes) return false;
+    std::lock_guard lock(owned_lock);
+    for (auto s : owned)
+        if (address >= s.address && bytes <= s.bytes && address - s.address <= s.bytes - bytes) return true;
+    return false;
+}
+std::vector<span> snapshot() {
+    std::lock_guard lock(owned_lock);
+    return owned;
+}
+void restore(std::vector<span> inventory) {
+    std::lock_guard lock(owned_lock);
+    owned = std::move(inventory);
+}
+}
+#else
+namespace el1::identity_memory {
+bool capture_startup() { return false; }
+bool capture_allocator(bool (*)(const void *)) { return false; }
+bool capture_images_and_files() { return false; }
+bool capture_thread() { return false; }
+bool capture_environment() { return false; }
+bool add(void *, size_t) { return false; }
+void *reserve(size_t, uint64_t) { return nullptr; }
+std::vector<span> snapshot() { return {}; }
+void restore(std::vector<span>) {}
+std::vector<span> intersections(uint64_t, size_t) { return {}; }
+bool contains(uint64_t, size_t) { return false; }
+}
+#endif

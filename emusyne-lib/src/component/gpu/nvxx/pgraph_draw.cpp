@@ -1,0 +1,551 @@
+#include "nvxx.h"
+#include <algorithm>
+#include <cstring>
+
+namespace NVxx {
+namespace {
+f32 vtx_comp(const u8 *p, u32 type, u32 c) {
+    switch (type) {
+        case 2: { f32 f; std::memcpy(&f, p + c * 4, 4); return f; }
+        case 0: { static const u32 m[4] = {2, 1, 0, 3}; return p[m[c & 3]] / 255.0f; } // UB_D3D (BGRA)
+        case 4: return p[c & 3] / 255.0f; // UB_OGL (RGBA)
+        case 1: { i16 s; std::memcpy(&s, p + c * 2, 2); return s / 32767.0f; } // S1
+        case 5: { i16 s; std::memcpy(&s, p + c * 2, 2); return static_cast<f32>(s); } // S32K
+        case 6: { // CMP
+            // One word of three signed normalised fields from the bottom, 11:11:10 bits (Xbox
+            // Direct3D's NORMPACKED3, a packed normal): x and y over 1023, z over 511.
+            u32 w; std::memcpy(&w, p, 4);
+            const i32 field = c == 0 ? static_cast<i32>(w << 21) >> 21 : c == 1 ? static_cast<i32>(w << 10) >> 21 : static_cast<i32>(w) >> 22;
+            return std::max(static_cast<f32>(field) / (c == 2 ? 511.0f : 1023.0f), -1.0f);
+        }
+        default: return 0.0f;
+    }
+}
+// CMP's one word carries three.
+u32 vertex_components(u32 type, u32 size) {
+    return std::min(type == 6 ? 3u : size, 4u);
+}
+u32 vertex_element_bytes(u32 type, u32 size) {
+    return type == 2 ? 4 * size : (type == 1 || type == 5) ? 2 * size : 4;
+}
+// An immediate vertex takes every attribute's current value as its position completes it.
+void imm_finish(graphics &pg) {
+    std::array<std::array<f32, 4>, 16> v{};
+    for (u32 a = 0; a < 16; ++a) v[a] = pg.imm_given[a] ? pg.imm_value[a] : std::array<f32, 4>{0, 0, 0, 1};
+    if (pg.imm_vertices.size() < (1u << 16)) pg.imm_vertices.push_back(v);
+}
+void imm_set(graphics &pg, u32 attribute) {
+    pg.imm_given[attribute] = pg.imm_populated[attribute] = true;
+}
+// The NV10-style immediate attribute methods, nv20_3d VERTEX_POS/NOR/COL/COL2/TX0-3/FOG: each form
+// loads one attribute's current value, as SET_VERTEX_DATA does, the rest of the value at its
+// defaults (0, 0, 0, 1). Drivers set the values draws take for what their vertex arrays leave out:
+// the Direct3D driver's white diffuse, zero normal and texture coordinates. Words are floats, pairs
+// of signed shorts, normals normalised, or four bytes over [0, 1]; a position's last word completes
+// an immediate vertex.
+enum class legacy_kind : u8 { floats, shorts, bytes };
+struct legacy_attribute { u32 first, words, attribute; legacy_kind kind; };
+constexpr legacy_attribute legacy_attributes[] = {
+    {0x1500, 3, 0, legacy_kind::floats}, {0x1518, 4, 0, legacy_kind::floats}, {0x1528, 2, 0, legacy_kind::shorts},
+    {0x1530, 3, 2, legacy_kind::floats}, {0x1540, 2, 2, legacy_kind::shorts},
+    {0x1550, 4, 3, legacy_kind::floats}, {0x1560, 3, 3, legacy_kind::floats}, {0x156c, 1, 3, legacy_kind::bytes},
+    {0x1580, 3, 4, legacy_kind::floats}, {0x158c, 1, 4, legacy_kind::bytes},
+    {0x1590, 2, 9, legacy_kind::floats}, {0x1598, 1, 9, legacy_kind::shorts}, {0x15a0, 4, 9, legacy_kind::floats}, {0x15b0, 2, 9, legacy_kind::shorts},
+    {0x15b8, 2, 10, legacy_kind::floats}, {0x15c0, 1, 10, legacy_kind::shorts}, {0x15c8, 4, 10, legacy_kind::floats}, {0x15d8, 2, 10, legacy_kind::shorts},
+    {0x15e0, 2, 11, legacy_kind::floats}, {0x15e8, 1, 11, legacy_kind::shorts}, {0x15f0, 4, 11, legacy_kind::floats}, {0x1600, 2, 11, legacy_kind::shorts},
+    {0x1608, 2, 12, legacy_kind::floats}, {0x1610, 1, 12, legacy_kind::shorts}, {0x1620, 4, 12, legacy_kind::floats}, {0x1630, 2, 12, legacy_kind::shorts},
+    {0x1698, 1, 5, legacy_kind::floats},
+};
+bool legacy_attribute_method(graphics &pg, u32 method, u32 parameter) {
+    for (const auto &form : legacy_attributes) {
+        if (method < form.first || method >= form.first + form.words * 4) continue;
+        const u32 word = (method - form.first) / 4;
+        auto &value = pg.imm_value[form.attribute];
+        if (word == 0) value = {0, 0, 0, 1};
+        switch (form.kind) {
+            case legacy_kind::floats: std::memcpy(&value[word], &parameter, 4); break;
+            case legacy_kind::shorts:
+                for (u32 half = 0; half < 2 && word * 2 + half < 4; ++half) {
+                    const i16 s = static_cast<i16>(parameter >> (half * 16));
+                    value[word * 2 + half] = form.attribute == 2 ? s / 32767.0f : static_cast<f32>(s);
+                }
+                break;
+            case legacy_kind::bytes:
+                for (u32 c = 0; c < 4; ++c) value[c] = ((parameter >> (c * 8)) & 0xff) / 255.0f;
+                break;
+        }
+        // The 3I position's second word carries z alone.
+        if (form.attribute == 0 && form.kind == legacy_kind::shorts && word == 1) value[3] = 1;
+        imm_set(pg, form.attribute);
+        if (form.attribute == 0 && word + 1 == form.words) imm_finish(pg);
+        return true;
+    }
+    return false;
+}
+// Each attribute its source supplies: each value starting at (0, 0, 0, 1) for the components the
+// source leaves out. The rest take one value for every vertex: the attribute's current value, if
+// one was ever given, else (0, 0, 0, 1); it outlasts BEGIN: the OpenGL driver sets the current
+// colour once for the draws after it.
+void lay_out_vertices(const graphics &pg, graphics::draw_capture_t &s, u32 records, const std::array<bool, 16> &supplied) {
+    s.stride = 0;
+    for (u32 a = 0; a < 16; ++a) {
+        s.constant[a] = {0, 0, 0, 1};
+        if (supplied[a]) { s.slot[a] = static_cast<i32>(s.stride++); continue; }
+        s.slot[a] = -1;
+        if (!pg.imm_given[a]) continue;
+        s.vfmt[a] = (4u << 4) | 2u;
+        s.constant[a] = pg.imm_value[a];
+    }
+    s.records = records;
+    s.vertices.assign(static_cast<size_t>(records) * s.stride, {0, 0, 0, 1});
+}
+// Context DMA indices by (method-180h)/4.
+constexpr u32 dma_texture_a = 1, dma_texture_b = 2, dma_color = 5, dma_zeta = 6, dma_vertex_a = 7, dma_vertex_b = 8;
+}
+
+core::method_outcome core::draw_method(u32 method, u32 parameter) {
+    const auto ranges_to_elements = [&] {
+        for (u32 i = 0; i < pgraph.arrays_count && pgraph.inline_elements.size() < (1u << 20); ++i)
+            pgraph.inline_elements.push_back(pgraph.arrays_start + i);
+        pgraph.arrays_count = 0;
+    };
+    if (method == 0x1818) {
+        // INLINE_ARRAY: vertex data in the pushbuffer, in the arrays' formats.
+        if (pgraph.inline_array.size() < (1u << 20)) pgraph.inline_array.push_back(parameter);
+        return method_outcome::applied;
+    }
+    if (method == 0x1800) {
+        // ARRAY_ELEMENT16: two 16-bit indices per dword.
+        ranges_to_elements();
+        if (pgraph.inline_elements.size() < (1u << 20)) { pgraph.inline_elements.push_back(parameter & 0xffff); pgraph.inline_elements.push_back((parameter >> 16) & 0xffff); }
+        return method_outcome::applied;
+    }
+    if (method == 0x1808) {
+        // ARRAY_ELEMENT32.
+        ranges_to_elements();
+        if (pgraph.inline_elements.size() < (1u << 20)) pgraph.inline_elements.push_back(parameter);
+        return method_outcome::applied;
+    }
+    if (method == 0x1810) {
+        const u32 start = parameter & 0xffffff, count = (parameter >> 24) + 1;
+        if (pgraph.arrays_count && start != pgraph.arrays_start + pgraph.arrays_count) ranges_to_elements();
+        if (!pgraph.inline_elements.empty()) {
+            // DRAW_ARRAYS inside an element list appends the sequential range.
+            for (u32 i = 0; i < count && pgraph.inline_elements.size() < (1u << 20); ++i) pgraph.inline_elements.push_back(start + i);
+            return method_outcome::applied;
+        }
+        if (!pgraph.arrays_count) pgraph.arrays_start = start;
+        pgraph.arrays_count += count;
+        return method_outcome::applied;
+    }
+    // Immediate vertex submission. Slot 0 completing a vertex finishes it.
+    if (method >= 0x1880 && method < 0x1900) {
+        const u32 slot = (method - 0x1880) / 4, part = slot % 2, attr = slot / 2;
+        if (attr < 16) { std::memcpy(&pgraph.imm_value[attr][part], &parameter, 4); pgraph.imm_value[attr][2] = 0.0f; pgraph.imm_value[attr][3] = 1.0f; imm_set(pgraph, attr); if (attr == 0 && part == 1) imm_finish(pgraph); }
+        return method_outcome::applied;
+    }
+    if (method >= 0x1900 && method < 0x1940) {
+        // SET_VERTEX_DATA2S: two signed shorts, as they are (not normalised), the rest (0, 1).
+        const u32 attr = (method - 0x1900) / 4;
+        if (attr < 16) { pgraph.imm_value[attr] = {static_cast<f32>(static_cast<i16>(parameter & 0xffff)), static_cast<f32>(static_cast<i16>(parameter >> 16)), 0.0f, 1.0f}; imm_set(pgraph, attr); if (attr == 0) imm_finish(pgraph); }
+        return method_outcome::applied;
+    }
+    if (method >= 0x1940 && method < 0x1980) {
+        const u32 attr = (method - 0x1940) / 4;
+        if (attr < 16) { for (u32 c = 0; c < 4; ++c) pgraph.imm_value[attr][c] = ((parameter >> (c * 8)) & 0xff) / 255.0f; imm_set(pgraph, attr); if (attr == 0) imm_finish(pgraph); }
+        return method_outcome::applied;
+    }
+    if (method >= 0x1980 && method < 0x1a00) {
+        const u32 slot = (method - 0x1980) / 4, part = slot % 2, attr = slot / 2;
+        if (attr < 16) { pgraph.imm_value[attr][part * 2] = static_cast<f32>(static_cast<i16>(parameter & 0xffff)); pgraph.imm_value[attr][part * 2 + 1] = static_cast<f32>(static_cast<i16>(parameter >> 16)); imm_set(pgraph, attr); if (attr == 0 && part == 1) imm_finish(pgraph); }
+        return method_outcome::applied;
+    }
+    if (method >= 0x1a00 && method < 0x1b00) {
+        const u32 slot = (method - 0x1a00) / 4, part = slot % 4, attr = slot / 4;
+        if (attr < 16) { std::memcpy(&pgraph.imm_value[attr][part], &parameter, 4); imm_set(pgraph, attr); if (attr == 0 && part == 3) imm_finish(pgraph); }
+        return method_outcome::applied;
+    }
+    if (method >= 0x1500 && method < 0x16a0 && legacy_attribute_method(pgraph, method, parameter)) return method_outcome::applied;
+    if (method >= 0x1720 && method < 0x1760) { pgraph.vertex_arrays[(method - 0x1720) / 4].offset = parameter; return method_outcome::applied; }
+    if (method >= 0x1760 && method < 0x17a0) { pgraph.vertex_arrays[(method - 0x1760) / 4].format = parameter; return method_outcome::applied; }
+    if (method != 0x17fc) return method_outcome::not_mine;
+    // SET_BEGIN_END.
+    if (parameter != 0) {
+        // BEGIN: latch the primitive op.
+        pgraph.primitive_mode = parameter & 0xf;
+        pgraph.inline_array.clear();
+        pgraph.inline_elements.clear();
+        pgraph.arrays_count = 0;
+        pgraph.imm_vertices.clear();
+        pgraph.imm_populated.fill(false);
+        return method_outcome::applied;
+    }
+    // END.
+    if (pgraph.arrays_count) {
+        if (host.capture_render_commands) draw_from_arrays(pgraph.arrays_count, pgraph.arrays_start, nullptr);
+        pgraph.arrays_count = 0;
+    }
+    const bool have_elements = !pgraph.inline_elements.empty();
+    const bool have_imm = !pgraph.imm_vertices.empty();
+    const bool have_inline = !pgraph.inline_array.empty();
+    if (host.capture_render_commands && have_elements) {
+        draw_from_arrays(static_cast<u32>(pgraph.inline_elements.size()), 0, pgraph.inline_elements.data());
+    } else if (host.capture_render_commands && (have_imm || have_inline)) {
+        graphics::draw_capture_t s = begin_draw_capture();
+        u32 nv = 0;
+        if (have_imm) {
+            nv = static_cast<u32>(pgraph.imm_vertices.size());
+            lay_out_vertices(pgraph, s, nv, pgraph.imm_populated);
+            for (u32 a = 0; a < 16; ++a) s.vfmt[a] = pgraph.imm_given[a] ? ((4u << 4) | 2u) : 0u;
+            for (u32 i = 0; i < nv; ++i) for (u32 a = 0; a < 16; ++a)
+                if (s.slot[a] >= 0) s.vertices[static_cast<size_t>(i) * s.stride + static_cast<u32>(s.slot[a])] = pgraph.imm_vertices[i][a];
+        } else {
+            u32 offset = 0, ao[16] = {0}, asz[16] = {0}, acnt[16] = {0};
+            for (u32 a = 0; a < 16; ++a) {
+                const auto &va = pgraph.vertex_arrays[a];
+                const u32 type = va.format & 0xf, count = (va.format >> 4) & 0xf;
+                if (!count) continue;
+                const u32 size = (type == 0 || type == 4) ? 1 : ((type == 1 || type == 5) ? 2 : 4);
+                offset = (offset + size - 1) & ~(size - 1); ao[a] = offset; asz[a] = size; acnt[a] = count;
+                offset += size * count; offset = (offset + size - 1) & ~(size - 1);
+            }
+            const u32 vstride = offset;
+            const u8 *bytes = reinterpret_cast<const u8 *>(pgraph.inline_array.data());
+            nv = vstride ? static_cast<u32>(pgraph.inline_array.size() * 4 / vstride) : 0;
+            std::array<bool, 16> supplied{};
+            for (u32 a = 0; a < 16; ++a) supplied[a] = acnt[a] != 0;
+            lay_out_vertices(pgraph, s, nv, supplied);
+            for (u32 a = 0; a < 16; ++a) {
+                if (!acnt[a]) continue;
+                const u32 type = pgraph.vertex_arrays[a].format & 0xf, slot = static_cast<u32>(s.slot[a]);
+                for (u32 v = 0; v < nv; ++v) {
+                    const u8 *p = bytes + static_cast<size_t>(v) * vstride + ao[a];
+                    auto &value = s.vertices[static_cast<size_t>(v) * s.stride + slot];
+                    // Inline data takes the arrays' formats: D3D colours are BGRA bytes.
+                    for (u32 c = 0; c < vertex_components(type, acnt[a]); ++c) value[c] = vtx_comp(p, type, c);
+                }
+            }
+        }
+        s.count = nv;
+        submit_draw(std::move(s));
+    }
+    pgraph.inline_array.clear();
+    pgraph.inline_elements.clear();
+    pgraph.imm_vertices.clear();
+    pgraph.primitive_mode = 0;
+    return method_outcome::applied;
+}
+graphics::draw_capture_t core::begin_draw_capture() {
+    graphics::draw_capture_t s;
+    s.program = pgraph.program_blocks.share(pgraph.transform_program);
+    s.constants = pgraph.constant_blocks.share(pgraph.transform_constants);
+    s.prim = pgraph.primitive_mode; s.prog_start = pgraph.transform_program_start;
+    s.execution_mode = pgraph.transform_execution_mode & 3;
+    for (u32 t = 0; t < 4; ++t) s.stages[t] = pgraph.texture_stages[t];
+    s.rs = pgraph.render_state;
+    for (u32 a = 0; a < 16; ++a) s.vfmt[a] = pgraph.vertex_arrays[a].format;
+    s.count_zpass = pgraph.zpass_pixel_count_enable != 0;
+    s.blend_color = pgraph.blend_color;
+    s.offset_factor = pgraph.polygon_offset_factor; s.offset_bias = pgraph.polygon_offset_bias;
+    s.clip_min = pgraph.clip_min; s.clip_max = pgraph.clip_max;
+    s.raster = pgraph.raster;
+    return s;
+}
+namespace {
+void distinct_records(const u32 *elements, u32 count, u32 low, u32 high, std::vector<u32> &distinct,
+                      std::vector<u32> &table, std::vector<u32> &records_of) {
+    distinct.clear();
+    records_of.resize(count);
+    if (static_cast<u64>(high - low) < std::min<u64>(static_cast<u64>(count) * 4 + 4096, 1u << 22)) {
+        if (table.size() <= high - low) table.resize(static_cast<size_t>(high - low) + 1, ~0u);
+        for (u32 i = 0; i < count; ++i) {
+            u32 &record = table[elements[i] - low];
+            if (record == ~0u) { record = static_cast<u32>(distinct.size()); distinct.push_back(elements[i]); }
+            records_of[i] = record;
+        }
+        for (const u32 index : distinct) table[index - low] = ~0u;
+    } else {
+        distinct.assign(elements, elements + count);
+        std::sort(distinct.begin(), distinct.end());
+        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        for (u32 i = 0; i < count; ++i)
+            records_of[i] = static_cast<u32>(std::lower_bound(distinct.begin(), distinct.end(), elements[i]) - distinct.begin());
+    }
+}
+}
+namespace {
+template<class Where>
+inline void decode_attribute(u32 type, u32 size, u32 records, std::array<f32, 4> *out, u32 stride, Where &&where) {
+    const u32 components = vertex_components(type, size);
+    const auto each = [&](auto decode) {
+        for (u32 r = 0; r < records; ++r, out += stride)
+            if (const u8 *p = where(r)) decode(p, *out);
+    };
+    if (type == 2) each([&](const u8 *p, std::array<f32, 4> &value) { std::memcpy(value.data(), p, static_cast<size_t>(components) * 4); });
+    else if (type == 0) each([&](const u8 *p, std::array<f32, 4> &value) {
+        for (u32 c = 0; c < components; ++c) value[c] = p[(c < 3 ? 2 - c : 3)] / 255.0f;
+    });
+    else each([&](const u8 *p, std::array<f32, 4> &value) {for (u32 c=0;c<components;++c)value[c]=vtx_comp(p,type,c); });
+}
+}
+bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_source &source) {
+    u32 low = first, high = first + (count - 1);
+    if (elements) {
+        low = high = elements[0];
+        for (u32 i = 1; i < count; ++i) { low = std::min(low, elements[i]); high = std::max(high, elements[i]); }
+        if (static_cast<u64>(high - low) > static_cast<u64>(count) * 2 + 256) return false;
+    }
+    struct span_t { const u8 *begin; u64 size; u32 attribute; };
+    std::array<span_t, 16> spans{};
+    draw_objects objects(*this);
+    u32 nspans = 0;
+    for (u32 a = 0; a < 16; ++a) {
+        const auto &va = pgraph.vertex_arrays[a];
+        const u32 type = va.format & 0xf, size = (va.format >> 4) & 0xf, stride = (va.format >> 8) & 0xffffff;
+        if (!size) continue;
+        const u32 element = vertex_element_bytes(type, size);
+        // Offset bit 31 picks the DMA object.
+        const u64 start = static_cast<u64>(va.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
+        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, va.offset + low * stride, static_cast<u32>(span)) : nullptr;
+        if (!base) return false;
+        spans[nspans++] = {base, span, a};
+    }
+    std::sort(spans.begin(), spans.begin() + nspans, [](const span_t &x, const span_t &y) { return x.begin < y.begin; });
+    source.low = low; source.high = high;
+    source.raw_at = {};
+    source.nruns = 0; source.bytes = 0;
+    for (u32 n = 0; n < nspans;) {
+        const u8 *begin = spans[n].begin, *end = begin + spans[n].size;
+        u32 last = n + 1;
+        while (last < nspans && spans[last].begin <= end) { end = std::max(end, spans[last].begin + spans[last].size); ++last; }
+        for (; n < last; ++n) source.raw_at[spans[n].attribute] = static_cast<u32>(source.bytes + static_cast<size_t>(spans[n].begin - begin));
+        source.runs[source.nruns++] = {begin, static_cast<size_t>(end - begin)};
+        source.bytes += static_cast<size_t>(end - begin);
+    }
+    return true;
+}
+void core::draw_from_arrays(u32 count, u32 first, const u32 *elements) {
+    vertex_source source;
+    const bool found = find_vertex_source(count, first, elements, source);
+    if (found && join_same_state(source, count, first, elements)) return;
+    graphics::draw_capture_t s = begin_draw_capture();
+    s.count = count;
+    gather_array_attributes(s, count, first, elements, found ? &source : nullptr);
+    submit_draw(std::move(s));
+}
+void core::gather_array_attributes(graphics::draw_capture_t &s, u32 count, u32 first, const u32 *elements,
+                                   const vertex_source *source) {
+    std::array<bool, 16> supplied{};
+    for (u32 a = 0; a < 16; ++a) supplied[a] = ((pgraph.vertex_arrays[a].format >> 4) & 0xf) != 0;
+    if (!count || !source) {
+        if (count) gather_array_attributes_now(s, count, first, elements);
+        else lay_out_vertices(pgraph, s, 0, supplied);
+        return;
+    }
+    const auto reuse = [](auto &storage, auto &spares) {
+        if (!storage.capacity() && !spares.empty()) { storage.swap(spares.back()); spares.pop_back(); }
+        storage.clear();
+    };
+    reuse(s.raw, host.raw_spares);
+    source->append(s.raw);
+    s.raw_at = source->raw_at;
+    for (u32 a = 0; a < 16; ++a) s.raw_format[a] = pgraph.vertex_arrays[a].format;
+    s.raw_low = source->low; s.raw_high = source->high; s.raw_first = first;
+    if (elements) { reuse(s.raw_indices, host.raw_index_spares); s.raw_indices.assign(elements, elements + count); }
+    s.raw_pending = true;
+    lay_out_vertices(pgraph, s, 0, supplied);
+}
+template<class Each> void walk_portions(graphics::draw_capture_t &s, Each &&each) {
+    thread_local std::vector<u32> distinct, table, records_of;
+    const bool indexed = !s.raw_indices.empty();
+    s.records = 0;
+    s.vertices.clear();
+    s.elements.clear();
+    const auto portion = [&](u32 bytes_at, const std::array<u32, 16> &at, const u32 *elements, u32 low, u32 high, u32 first, u32 count) {
+        const u32 base = s.records;
+        // Direct3D's indexed draws name a range of vertices and use nearly all of it.
+        const bool span = elements && high - low < count;
+        const u32 *named = nullptr;
+        u32 records = count, from = first;
+        if (span) {
+            records = high - low + 1; from = low;
+            for (u32 i = 0; i < count; ++i) s.elements.push_back(base + elements[i] - low);
+        } else if (elements) {
+            distinct_records(elements, count, low, high, distinct, table, records_of);
+            for (u32 i = 0; i < count; ++i) s.elements.push_back(base + records_of[i]);
+            records = static_cast<u32>(distinct.size()); named = distinct.data();
+        }
+        s.records = base + records;
+        each(bytes_at, at, low, base, records, from, named);
+    };
+    if (s.raw_parts.empty())
+        portion(0, s.raw_at, indexed ? s.raw_indices.data() : nullptr, s.raw_low, s.raw_high, s.raw_first,
+                indexed ? static_cast<u32>(s.raw_indices.size()) : s.raw_high - s.raw_low + 1);
+    for (const auto &part : s.raw_parts)
+        portion(part.bytes_at, part.layout ? s.raw_layouts[part.layout - 1] : s.raw_at,
+                indexed ? s.raw_indices.data() + part.index_at : nullptr, part.low, part.high, part.first, part.count);
+}
+void decode_vertices(graphics::draw_capture_t &s, std::vector<std::array<f32, 4>> *into) {
+    if (!s.raw_pending) return;
+    s.raw_pending = false;
+    std::vector<std::array<f32, 4>> &out = into ? *into : s.vertices;
+    const size_t origin = into ? into->size() : 0;
+    if (into) s.input_record = static_cast<u32>(origin);
+    walk_portions(s, [&](u32 bytes_at, const std::array<u32, 16> &at, u32 low, u32 base, u32 records, u32 from, const u32 *named) {
+        out.resize(origin + static_cast<size_t>(base + records) * s.stride, {0, 0, 0, 1});
+        const u8 *raw = s.raw.data() + bytes_at;
+        for (u32 a = 0; a < 16; ++a) {
+            if (s.slot[a] < 0) continue;
+            const u32 format = s.raw_format[a], type = format & 0xf, size = (format >> 4) & 0xf, stride = (format >> 8) & 0xffffff;
+            const u8 *bytes = raw + at[a];
+            const u32 slot = static_cast<u32>(s.slot[a]);
+            decode_attribute(type, size, records, out.data() + origin + static_cast<size_t>(base) * s.stride + slot, s.stride,
+                             [&](u32 r) { return bytes + static_cast<size_t>((named ? named[r] : from + r) - low) * stride; });
+        }
+    });
+}
+void lay_out_records(graphics::draw_capture_t &s, raw_layout &layout) {
+    if (!s.raw_pending) return;
+    s.raw_portion = static_cast<u32>(layout.portions.size());
+    walk_portions(s, [&](u32 bytes_at, const std::array<u32, 16> &at, u32 low, u32 base, u32 records, u32 from, const u32 *named) {
+        raw_portion portion{base, records, bytes_at, from - low, ~0u, &at};
+        if (named) {
+            portion.map = static_cast<u32>(layout.vertex_of.size());
+            for (u32 r = 0; r < records; ++r) layout.vertex_of.push_back(named[r] - low);
+        }
+        layout.portions.push_back(portion);
+    });
+    s.raw_portions = static_cast<u32>(layout.portions.size()) - s.raw_portion;
+}
+void core::gather_array_attributes_now(graphics::draw_capture_t &s, u32 count, u32 first, const u32 *elements) {
+    std::array<bool, 16> supplied{};
+    for (u32 a = 0; a < 16; ++a) supplied[a] = ((pgraph.vertex_arrays[a].format >> 4) & 0xf) != 0;
+    if (!count) {
+        lay_out_vertices(pgraph, s, 0, supplied);
+        return;
+    }
+    u32 low = first, high = first + (count - 1);
+    auto &distinct = distinct_elements;
+    distinct.clear();
+    if (elements) {
+        low = high = elements[0];
+        for (u32 i = 1; i < count; ++i) { low = std::min(low, elements[i]); high = std::max(high, elements[i]); }
+        s.elements.resize(count);
+        if (static_cast<u64>(high - low) < std::min<u64>(static_cast<u64>(count) * 4 + 4096, 1u << 22)) {
+            auto &table = element_records;
+            if (table.size() <= high - low) table.resize(static_cast<size_t>(high - low) + 1, ~0u);
+            for (u32 i = 0; i < count; ++i) {
+                u32 &record = table[elements[i] - low];
+                if (record == ~0u) { record = static_cast<u32>(distinct.size()); distinct.push_back(elements[i]); }
+                s.elements[i] = record;
+            }
+            for (const u32 index : distinct) table[index - low] = ~0u;
+        } else {
+            distinct.assign(elements, elements + count);
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+            for (u32 i = 0; i < count; ++i)
+                s.elements[i] = static_cast<u32>(std::lower_bound(distinct.begin(), distinct.end(), elements[i]) - distinct.begin());
+        }
+    }
+    const u32 records = elements ? static_cast<u32>(distinct.size()) : count;
+    lay_out_vertices(pgraph, s, records, supplied);
+    draw_objects objects(*this);
+    for (u32 a = 0; a < 16; ++a) {
+        if (!supplied[a]) continue;
+        const auto &va = pgraph.vertex_arrays[a];
+        const u32 type = va.format & 0xf, size = (va.format >> 4) & 0xf, stride = (va.format >> 8) & 0xffffff;
+        const u32 element = vertex_element_bytes(type, size), slot = static_cast<u32>(s.slot[a]);
+        // Offset bit 31 picks the DMA object.
+        const u64 start = static_cast<u64>(va.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
+        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, va.offset + low * stride, static_cast<u32>(span)) : nullptr;
+        decode_attribute(type, size, records, s.vertices.data() + slot, s.stride, [&](u32 r) -> const u8 * {
+            const u32 index = elements ? distinct[r] : first + r;
+            return base ? base + static_cast<size_t>(index - low) * stride : vertex_bytes(objects, va.offset + index * stride, element);
+        });
+    }
+}
+void core::submit_draw(graphics::draw_capture_t &&s) {
+    s.surface_state = pgraph.surface;
+    resolve_draw_addresses(s);
+    s.fixed_function = pgraph.fixed_blocks.share(pgraph.fixed_function);
+    s.color_icw = pgraph.comb_color_icw; s.color_ocw = pgraph.comb_color_ocw;
+    s.alpha_icw = pgraph.comb_alpha_icw; s.alpha_ocw = pgraph.comb_alpha_ocw;
+    s.factor0 = pgraph.comb_factor0; s.factor1 = pgraph.comb_factor1;
+    s.combiner_control = pgraph.comb_control;
+    s.final0 = pgraph.comb_spec_fog0; s.final1 = pgraph.comb_spec_fog1;
+    s.final_factor0 = pgraph.comb_spec_fog_factor0;
+    s.final_factor1 = pgraph.comb_spec_fog_factor1;
+    s.stage_program = pgraph.shader_stage_program; s.stage_input = pgraph.other_stage_input;
+    s.shadow_func = pgraph.shadow_depth_func;
+    s.dot_rgbmapping = pgraph.dot_rgbmapping; s.clip_plane_mode = pgraph.shader_clip_plane_mode;
+    s.eye_vector = pgraph.eye_vector;
+    ++host.draws;
+    host.same_state_serial = draw_object_words(host.same_state_objects) ? draw_state_serial : 0;
+    if (merge_draw(s)) {
+        ++host.compared_joins;
+        host.same_state_samples_own = 1;
+        host.same_state_at = host.render_commands.size();
+        return;
+    }
+    note_recorded(s.surface_state, s.rs.color_mask != 0, s.stages, 4);
+    if (!host.render_commands.empty())
+        if (const auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back()))
+            s.alike_last = scan_alike(s, *last);
+    if (!s.raw_pending) host.same_state_serial = 0;
+    host.same_state_samples_own = 0;
+    host.render_commands.emplace_back(std::move(s));
+    host.same_state_at = host.render_commands.size();
+}
+const u8 *core::vertex_bytes(draw_objects &objects, u32 offset, u32 size) {
+    // Offset bit 31 selects VERTEX_B.
+    const u32 dma = pgraph.context_dma[offset >> 31 ? dma_vertex_b : dma_vertex_a];
+    dma_address at;
+    if (!dma || !objects.translate(dma, offset & 0x7fffffffu, size, at)) return nullptr;
+    return dma_bytes(at, size);
+}
+u32 core::local_address(u32 dma, u32 offset) {
+    dma_address at;
+    if (!dma || !dma_translate(dma_decode(dma), offset, 1, at)) return offset;
+    return at.address;
+}
+// Surfaces and textures are offsets into their context DMA objects.
+void core::resolve_surface_addresses(graphics::surface_t &surface) {
+    surface.color_offset = local_address(pgraph.context_dma[dma_color], surface.color_offset);
+    surface.zeta_offset = local_address(pgraph.context_dma[dma_zeta], surface.zeta_offset);
+}
+bool core::draw_object_words(std::array<u32, 12> &words) {
+    const u8 *const memory = port.memory(port.context);
+    const u32 objects[4] = {pgraph.context_dma[dma_color], pgraph.context_dma[dma_zeta],
+                          pgraph.context_dma[dma_texture_a], pgraph.context_dma[dma_texture_b]};
+    for (u32 n = 0; n < 4; ++n) {
+        const u32 handle = objects[n];
+        if (!handle) { words[n * 3] = words[n * 3 + 1] = words[n * 3 + 2] = 0; continue; }
+        if (static_cast<u64>(handle) + 12 > regs::instance_bytes) return false;
+        const u32 flags = instance_dword(memory, handle);
+        if (((flags >> 12) & 1) && !((flags >> 13) & 1)) return false; // a page list, not linear
+        words[n * 3] = flags; words[n * 3 + 1] = instance_dword(memory, handle + 4); words[n * 3 + 2] = instance_dword(memory, handle + 8);
+    }
+    return true;
+}
+// A draw's addresses translate through at most four context DMA objects: colour, zeta and the two
+// texture objects. A disabled stage reads nothing and a palette serves only an indexed texture,
+// format 0Bh.
+void core::resolve_draw_addresses(graphics::draw_capture_t &s) {
+    draw_objects objects(*this);
+    const auto local = [&](u32 dma, u32 offset) {
+        dma_address at;
+        return dma && objects.translate(dma, offset, 1, at) ? at.address : offset;
+    };
+    s.surface_state.color_offset = local(pgraph.context_dma[dma_color], s.surface_state.color_offset);
+    s.surface_state.zeta_offset = local(pgraph.context_dma[dma_zeta], s.surface_state.zeta_offset);
+    for (auto &stage : s.stages) {
+        if (!(stage.control0 & (1u << 30))) continue;
+        stage.offset = local(pgraph.context_dma[(stage.format & 3) == 2 ? dma_texture_b : dma_texture_a], stage.offset);
+        if (((stage.format >> 8) & 0xff) != 0x0b) continue;
+        // The palette names its own context DMA in bit 0 (B when set) and keeps its LENGTH bits.
+        const u32 palette = local(pgraph.context_dma[stage.palette & 1 ? dma_texture_b : dma_texture_a], stage.palette & ~0x3fu);
+        stage.palette = (palette & ~0x3fu) | (stage.palette & 0x3fu);
+    }
+}
+}

@@ -1,0 +1,926 @@
+#pragma once
+
+#ifdef JSM_VULKAN
+#include "helpers/render_census.h"
+#include "helpers/render_scale.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <set>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <vulkan/vulkan.h>
+
+#include "helpers/int.h"
+#include "component/gpu/nvxx/nvxx.h"
+#include "component/gpu/nvxx/render_batch.h"
+#include "component/gpu/nvxx/target_blend.h"
+#include "component/gpu/nvxx/texture_format.h"
+
+struct vk_context;
+struct VmaAllocator_T;
+using VmaAllocator = VmaAllocator_T *;
+
+struct NVxx_renderer {
+    NVxx_renderer();
+    ~NVxx_renderer();
+    NVxx_renderer &operator=(NVxx_renderer &&) noexcept;
+    bool setup(vk_context *context);
+    void teardown();
+    [[nodiscard]] bool ready() const { return initialized; }
+    u32 prebuild_progress(u32 &total) const;
+
+    void render(NVxx::render_batch &batch);
+    void render(NVxx::core &gpu) {
+        NVxx::render_batch taken = source.take(gpu, true);
+        render(taken);
+    }
+    bool read_rgba(u32 *destination);
+    [[nodiscard]] VkImageView output_view() const { return display_view; }
+    [[nodiscard]] u32 output_width() const { return display_width; }
+    [[nodiscard]] u32 output_height() const { return display_height; }
+    bool read_surface_rgba(u32 address, std::vector<u32> &destination,
+                           u32 &width, u32 &height);
+    void forget_images();
+    void take_textures(NVxx::render_batch &batch);
+    struct target_info {
+        u32 color_offset{}, zeta_offset{}, pitch{}, zeta_pitch{}, format{}, type{}, width{}, height{};
+        bool operator==(const target_info &) const = default;
+    };
+    [[nodiscard]] std::vector<target_info> held_targets() const;
+    bool read_target_rgba(const target_info &target, std::vector<u32> &destination);
+    bool read_latest_target(u32 color_offset, target_info &target, std::vector<u32> &destination);
+    bool seed_target(const target_info &target, const std::vector<u32> &pixels);
+    bool read_depth_stencil(u32 zeta_offset, u32 zeta_pitch, std::vector<f32> &depth, std::vector<u8> &stencil,
+                            u32 &width, u32 &height);
+
+    void read_targets(NVxx::render_batch &batch, std::shared_ptr<std::vector<NVxx::stored_target>> stores);
+    void draw_to_memory(NVxx::render_batch &batch, std::shared_ptr<std::vector<NVxx::stored_target>> stores,
+                        bool full_precision);
+
+    void complete(bool wait);
+    void complete_within(u64 timeout_ns);
+    [[nodiscard]] u64 submissions_made() const { return submitted_count; }
+    [[nodiscard]] u64 submissions_completed() const { return completed_count; }
+    [[nodiscard]] bool busy() const { return !submissions.empty() || !ready_work.empty(); }
+    struct counter {
+        std::atomic<u64> value{};
+        std::atomic<u64> *census{};
+        counter() = default;
+        explicit counter(std::atomic<u64> &shown) : census(&shown) {}
+        counter(const counter &other) : value(other.value.load(std::memory_order_relaxed)), census(other.census) {}
+        counter &operator=(const counter &other) {
+            value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            census = other.census;
+            return *this;
+        }
+        void add(u64 n) {
+            value.fetch_add(n, std::memory_order_relaxed);
+            if (census) census->fetch_add(n, std::memory_order_relaxed);
+        }
+        [[nodiscard]] u64 load() const { return value.load(std::memory_order_relaxed); }
+    };
+    counter gpu_wait_ns{jsm::render_census.gpu_wait_ns}, pipeline_ns{jsm::render_census.pipeline_ns},
+        pipeline_count{jsm::render_census.pipelines};
+    void set_gpu_timing(bool on) { busy_timing = on; }
+    counter gpu_busy_ns, gpu_timed_renders;
+    counter generic_pipeline_ns{jsm::render_census.generic_pipeline_ns},
+        generic_pipeline_count{jsm::render_census.generic_pipelines};
+    VkPipelineCache pipeline_cache{};
+    std::string pipeline_cache_path;
+    void open_pipeline_cache();
+    void save_pipeline_cache();
+    void close_pipeline_cache();
+    struct timed_ns {
+        counter &total; std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
+        ~timed_ns() {
+            total.add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - started) .count()));
+        }
+    };
+
+    // Each image is B8G8R8A8, so its pixels read back as the machine's display buffer holds them:
+    // X8R8G8B8 words.
+    static constexpr u32 display_slots = 6;
+    bool compose_display(const NVxx::display_frame &frame, u32 slot, bool share, std::function<void()> ready);
+    struct display_image {
+        u32 width{}, height{};
+        u32 frame_width{}, frame_height{};
+        u32 sixths{scale_one};
+        u64 generation{};
+        void *texture{};
+        i32 memory_fd{-1};
+        u64 memory_size{};
+        u32 memory_type{};
+        std::array<u8, 32> device_uuid{};
+        const u32 *pixels{};
+        const u32 *right_pixels{};
+    };
+    [[nodiscard]] display_image display_info(u32 slot) const;
+
+    struct vertex {
+        std::array<f32, 4> position{}, diffuse{}, specular{}, fog{};
+        std::array<std::array<f32, 4>, 4> tex{};
+    };
+    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record);
+
+    void publish_reports_to(NVxx::report_ring *ring) { reports = ring; }
+
+    static constexpr u32 scale_one = scales::one, scale_most = scales::most;
+    void set_render_scale(u32 sixths) { requested_sixths = std::clamp<u32>(sixths, scale_one, scale_most); }
+    static constexpr u32 scaled(u32 samples, u32 sixths) { return scales::scaled(samples, sixths); }
+    // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
+    // in each pipeline it compiles.
+    void set_precise_math(bool on) { precise_math = on; }
+    void set_stereo(bool on) { stereo = on; }
+    [[nodiscard]] bool stereo_on() const { return stereo; }
+    void set_stereo_view(f32 separation, f32 convergence) {
+        eye_separation = separation;
+        eye_convergence = convergence;
+    }
+
+    enum class colour_write : u8 { none, written, read };
+
+private:
+    struct host_buffer {
+        VkBuffer buffer{};
+        void *allocation{}, *map{};
+        size_t capacity{};
+    };
+    VkCommandBuffer begin_command();
+    void submit_and_wait(VkCommandBuffer command);
+    VkShaderModule load_shader(const u32 *code, size_t bytes);
+    VkImageView make_view(VkImage image, VkFormat format, VkImageAspectFlags aspect,
+                          VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D,
+                          u32 layers = 1, u32 levels = 1, u32 first_layer = 0);
+    void image_barrier(VkCommandBuffer command, VkImage image,
+                       VkImageAspectFlags aspect, VkImageLayout &layout,
+                       VkImageLayout destination);
+    bool ensure_buffer(host_buffer &buffer, size_t bytes, VkBufferUsageFlags usage, bool readback = false,
+                       bool device = false);
+    void destroy_buffer(host_buffer &buffer);
+    static u64 hash_memory(const u8 *memory, u64 memory_size, u64 offset, u64 bytes, u64 hash) {
+        return NVxx::hash_memory(memory, memory_size, offset, bytes, hash);
+    }
+    NVxx::render_source source;
+    vk_context *ctx{};
+    VmaAllocator allocator{};
+    VkCommandPool command_pool{};
+    bool initialized{};
+
+    static constexpr u32 stage_eye_layer = 32u;
+    struct alignas(16) draw_state_gpu {
+        std::array<u32, 8> color_icw{}, color_ocw{}, alpha_icw{}, alpha_ocw{};
+        std::array<u32, 8> factor0{}, factor1{};
+        std::array<u32, 16> params{};
+        std::array<std::array<u32, 4>, 4> tex_info{};
+        std::array<u32, 32> shader{};
+        std::array<u32, 20> window{};
+        std::array<u32, 8> color_key{};
+        // A border colour no sampler gives: MoltenVK has transparent black, opaque black and white.
+        std::array<u32, 8> border{};
+    };
+    static_assert(sizeof(draw_state_gpu) == 592);
+    // The rasteriser cannot draw lines wider than one of the image's pixels.
+    enum class topology : u8 { triangles, points, lines, line_quads };
+    struct prepared_draw {
+        const NVxx::graphics::draw_capture_t *command{};
+        u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{}, element_base{0xffffffffu};
+        u32 first_part{}, part_count{};
+        topology assembly{};
+    };
+    using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
+    void draw(NVxx::render_batch &work, finish_step finish);
+    draw_state_gpu make_state(const NVxx::graphics::draw_capture_t &draw);
+    void ensure_state_buffer(size_t bytes);
+    struct fragment_words {
+        std::array<u32, 43> words{};
+        bool operator==(const fragment_words &) const = default;
+    };
+    static fragment_words fragment_words_of(const draw_state_gpu &state);
+    VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
+                            const fragment_words *fragment = nullptr,
+                            NVxx::target_blend blend = NVxx::target_blend::none, bool *reads = nullptr,
+                            bool blender = false);
+    void set_raster_state(VkCommandBuffer command, const NVxx::graphics::render_state_t &state, topology assembly,
+                          NVxx::target_blend blend);
+    // MoltenVK records, encodes and frees every command.
+    struct raster_values {
+        u32 compare_mask{}, write_mask{}, reference{};
+        u32 blend_enable{}, channels{};
+        std::array<u32, 6> equation{};
+        u32 cull{}, front{}, polygon{}, bias_enable{}, clamp{}, depth_test{}, depth_write{}, depth_op{}, stencil_test{};
+        std::array<u32, 4> stencil_ops{};
+    };
+    struct pass_state {
+        bool known{};
+        raster_values raster;
+        VkViewport viewport{};
+        VkRect2D scissor{};
+        VkPipeline pipeline{};
+        f32 bias_slope{};
+        std::array<f32, 4> blend_constants{};
+    } in_pass;
+    u64 generic_key(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
+                    bool blender = false) const;
+    u32 fragment_variant(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend) const;
+    void prebuild_generic();
+    struct generic_prebuild;
+    std::unique_ptr<generic_prebuild> prebuild;
+    void adopt_prebuild();
+    VkPipeline build_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
+                              const fragment_words *fragment, NVxx::target_blend target, bool blender = false);
+    struct specialized_key {
+        u64 state{};
+        fragment_words fragment{};
+        bool operator==(const specialized_key &) const = default;
+    };
+    struct specialized_key_hash {
+        size_t operator()(const specialized_key &key) const {
+            u64 h = key.state;
+            for (u32 word : key.fragment.words) h = (h ^ word) * 0x100000001b3ull;
+            return static_cast<size_t>(h ^ (h >> 29));
+        }
+    };
+    struct pipeline_compiler {
+        struct job {
+            specialized_key key{};
+            NVxx::graphics::render_state_t state{};
+            topology assembly{};
+            std::vector<u32> program{};
+            NVxx::target_blend blend{};
+            bool blender{};
+        };
+        // Stacks large enough for the shader translator's recursion.
+        enum kind { draws, transforms };
+        pthread_t threads[2]{};
+        bool started[2]{};
+        std::mutex lock{};
+        std::condition_variable wake[2]{};
+        bool stopping{};
+        std::deque<job> jobs[2]{};
+        std::unordered_set<specialized_key, specialized_key_hash> asked{};
+        std::set<std::vector<u32>> asked_transforms{};
+        std::vector<std::pair<specialized_key, VkPipeline>> built{};
+        std::vector<std::pair<std::vector<u32>, VkPipeline>> built_transforms{};
+        bool unsaved[2]{};
+        std::mutex saving{};
+    };
+    std::unique_ptr<pipeline_compiler> compiler{std::make_unique<pipeline_compiler>()};
+    std::unordered_map<specialized_key, VkPipeline, specialized_key_hash> specialized{};
+    bool specializing{true};
+    // A specialized pipeline takes the color keys' modes as constants too, except on Adreno, whose
+    // compiler, folding them, fails some pipelines and builds others wrong.
+    bool fold_key_modes{true};
+    void enqueue_compile(pipeline_compiler::job &&job);
+    void compile_specialized(pipeline_compiler::kind kind);
+    void stop_compiler();
+    VkDescriptorSet make_descriptor(
+        const std::array<VkImageView, 4> &views, const std::array<VkImageView, 4> &volumes,
+        const std::array<VkImageView, 4> &signed_views, const std::array<VkSampler, 4> &samplers);
+    bool add_descriptor_pool();
+    VkShaderModule vertex_shader{}, fragment_shader{}, depth_fragment_shader{};
+    VkShaderModule smooth_fragment_shader{}, smooth_depth_fragment_shader{};
+    VkShaderModule blend_fragment_shader{}, blend_depth_fragment_shader{};
+    VkShaderModule reads_fragment_shader{}, reads_depth_fragment_shader{}, reads_smooth_fragment_shader{},
+                   reads_smooth_depth_fragment_shader{};
+    [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
+    bool precise_math{};
+    bool stereo{};
+    bool flat_2d{true};
+    f32 eye_separation{0.04f}, eye_convergence{1.f};
+    [[nodiscard]] u32 eye_layers() const { return stereo ? 2u : 1u; }
+    struct shown_colour {
+        u32 offset{~0u}, frame{};
+    };
+    static constexpr u32 shown_frames = 4;
+    std::array<shown_colour, 8> shown_colours{};
+    u32 shown_clock{};
+    [[nodiscard]] bool shown_lately(u32 color_offset) const;
+    void note_shown(u32 color_offset);
+    VkShaderModule load_draw_shader(const u32 *code, size_t bytes);
+    std::vector<u32> shader_words(const u32 *code, size_t bytes, bool precise) const;
+    VkShaderModule create_shader(const u32 *code, size_t bytes);
+    bool local_read_ordered();
+    [[nodiscard]] bool blends_in_shader(NVxx::target_blend target, bool blender = false) const;
+    [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
+                                          bool blender = false) const;
+    struct fixed_set {
+        static constexpr u32 count = 4 * 2 * 2 * 2;
+        enum : u8 { waiting, building, built };
+        std::array<std::atomic<u8>, count> progress{};
+        std::array<VkPipeline, count> pipelines{};
+        std::mutex lock{};
+        std::condition_variable done{};
+        std::atomic<bool> stopping{};
+        std::vector<u32> order{};
+        std::vector<pthread_t> threads{};
+        std::chrono::steady_clock::time_point started{};
+        std::atomic<u32> finished{};
+    };
+    std::unique_ptr<fixed_set> fixed{};
+    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing) const;
+    VkPipeline fixed_pipeline(u32 index);
+    void build_fixed(u32 index);
+    void start_fixed();
+    void stop_fixed();
+    void warm_transforms();
+    VkDescriptorSetLayout pixel_layout{};
+    std::vector<VkDescriptorPool> pixel_pools{};
+    NVxx::target_blend target_blend_for(const NVxx::graphics::draw_capture_t &draw, u32 stage,
+                                        const fragment_words &fragment, u32 &kind);
+    static constexpr u32 target_kind_limit = 1024;
+    host_buffer far_reads{};
+    std::unordered_map<u64, u32> target_kinds{};
+    std::vector<bool> far_kinds{};
+    void note_far_reads();
+    // A clear of some colour channels only, CLEAR_SURFACE's R/G/B/A bits short of all four, which an
+    // attachment clear cannot mask.
+    VkShaderModule clear_vertex{}, clear_fragment{};
+    VkPipelineLayout clear_layout{};
+    std::array<VkPipeline, 16> clear_pipelines{};
+    VkPipeline get_clear_pipeline(u32 channels);
+    // A zeta buffer and the colour memory at its offset are the same words, Z24S8 as A8R8G8B8.
+    // Mercenaries copies its multisampled depth into a 1x zeta buffer that way, drawn as colour.
+    VkShaderModule zeta_colour_fragment{}, colour_zeta_fragment{};
+    VkDescriptorSetLayout zeta_set_layout{};
+    VkPipelineLayout zeta_layout{};
+    VkPipeline zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}, colour_zeta_stencil_pipeline{};
+    VkSampler zeta_sampler{};
+    bool make_zeta_pipelines();
+    VkDescriptorSet make_zeta_descriptor(VkImageView first, VkImageView second);
+    struct draw_push {
+        f32 size[2];
+        u32 state, depth_format, vertex_base, element_base;
+        f32 depth_bias, clip_min, clip_max, depth_factor;
+        u32 flags;
+        f32 point_size;
+        f32 line_width;
+        u32 target_key;
+        f32 eye_shift, convergence;
+    };
+    void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
+                   const NVxx::graphics::render_state_t &state, VkCommandBuffer command);
+    VkDescriptorSetLayout descriptor_layout{};
+    std::vector<VkDescriptorPool> descriptor_pools{};
+    size_t descriptor_pool_in_use{};
+    struct texture_binding {
+        std::array<VkImageView, 4> views{}, volumes{}, signed_views{};
+        std::array<VkSampler, 4> samplers{};
+        bool operator==(const texture_binding &) const = default;
+    };
+    struct texture_binding_hash {
+        size_t operator()(const texture_binding &b) const {
+            size_t h = 0;
+            for (VkImageView view : b.views) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
+            for (VkImageView view : b.volumes) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
+            for (VkImageView view : b.signed_views) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkImageView>{}(view);
+            for (VkSampler sampler : b.samplers) h = h * 0x9e3779b97f4a7c15ull ^ std::hash<VkSampler>{}(sampler);
+            return h;
+        }
+    };
+    std::unordered_map<texture_binding, VkDescriptorSet, texture_binding_hash> descriptor_sets{};
+    VkPipelineLayout pipeline_layout{};
+    std::unordered_map<u64, VkPipeline> pipelines{};
+    VkBuffer state_buffer{};
+    void *state_allocation{};
+    void *state_map{};
+    size_t state_capacity{};
+    // Each draw's state starts at a multiple of the device's uniform buffer offset alignment: a draw
+    // binds its own as a dynamic offset.
+    size_t state_stride{sizeof(draw_state_gpu)};
+    u64 render_generation{};
+
+    struct alignas(16) vertex_state_gpu {
+        std::array<u32, 4> control{}, record{};
+        std::array<i32, 16> slot{};
+        std::array<std::array<f32, 4>, 16> constant_attribute{};
+        // SET_POINT_PARAMS, eight floats: the fixed function's point size from the eye distance.
+        std::array<f32, 8> point_params{};
+        std::array<u32, 4> point{};
+        std::array<u32, 4> raw{};
+        std::array<u32, 16> raw_at{}, raw_format{};
+    };
+    static_assert(sizeof(vertex_state_gpu) == 544);
+    static constexpr u32 vertex_outputs = 9;
+    struct alignas(16) fixed_state_gpu {
+        std::array<std::array<std::array<f32, 4>, 8>, 8> lights{};
+        std::array<u32, 4> control{};
+        std::array<f32, 4> scene{}, factor{}, eye{};
+        std::array<std::array<u32, 4>, 4> texgen{};
+        std::array<std::array<f32, 4>, 16> texgen_plane{};
+        std::array<u32, 4> texture_matrix_enable{};
+        std::array<std::array<f32, 4>, 16> texture_matrix{};
+        std::array<u32, 4> fog{};
+        std::array<f32, 4> fog_coefficients{};
+        std::array<f32, 4> fog_plane{};
+    };
+    static_assert(sizeof(fixed_state_gpu) == 1728);
+    struct vertex_batch {
+        std::vector<std::array<f32, 4>> inputs;
+        std::vector<vertex_state_gpu> states;
+        std::vector<std::array<u32, 4>> programs;
+        std::vector<std::array<f32, 4>> constants;
+        std::vector<fixed_state_gpu> fixed;
+        std::vector<std::array<u32, 4>> chunks, workgroups;
+        // Dispatches on one encoder run in turn.
+        struct transform_dispatch {
+            VkPipeline pipeline{};
+            u32 first{}, count{};
+        };
+        std::vector<transform_dispatch> dispatches;
+        std::map<std::pair<u32, u32>, std::vector<std::array<u32, 4>>> grouping;
+        std::vector<u32> indices;
+        std::vector<std::array<u32, 2>> segments;
+        std::vector<u32> element_records; // TEMP experiment
+        std::vector<u32> parts;
+        NVxx::raw_layout raw;
+        std::vector<std::pair<const std::vector<u8> *, u32>> raw_copies;
+        u32 raw_bytes{};
+        std::vector<std::array<u32, 4>> decode_chunks;
+        std::vector<u32> raw_states;
+        u32 raw_inputs{};
+        u32 index_end{}, gpu_triangles{};
+        struct index_run { u32 at, from, count; };
+        std::vector<index_run> index_runs;
+        std::vector<std::array<u32, 8>> index_records;
+        std::vector<u32> index_elements, expected;
+        u32 vertices{};
+        std::unordered_map<const void *, u32> constants_at, fixed_at;
+        std::map<std::pair<const void *, u32>, std::pair<u32, u32>> program_at;
+        void clear();
+    };
+    std::pair<u32, u32> decode_program(const NVxx::VSH::program_words &words, u32 start);
+    static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &state);
+    bool prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
+    template<typename T>
+    static u32 share(std::vector<T> &pool, std::unordered_map<const void *, u32> &at, const void *block, size_t count);
+    VkDescriptorSet upload_vertices();
+    std::vector<u32> transform_words(std::pair<u32, u32> program) const;
+    VkPipeline specialized_transform(const std::vector<u32> &words);
+    VkPipeline build_transform(const std::vector<u32> *words);
+    std::map<std::vector<u32>, VkPipeline> specialized_transforms{};
+    void transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set);
+    void compare_vertices(const std::vector<prepared_draw> &draws);
+    vertex_batch batch;
+    host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
+        transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
+        index_element_buffer, decode_chunk_buffer;
+    VkDescriptorSetLayout vertex_layout{};
+    VkDescriptorPool vertex_pool{};
+    VkShaderModule transform_shader{};
+    static constexpr u32 transform_slots[4] = {16, 32, 64, 96};
+    VkShaderModule transform_specialized_shaders[4]{};
+    static i32 transform_slots_class(u32 length) {
+        for (i32 n = 0; n < 4; ++n)
+            if (length <= transform_slots[n]) return n;
+        return -1;
+    }
+    // Qualcomm's Adreno: first builds of the 64- and 96-slot modules took the Quest 3 21 s and 47 s
+    // and raised the process's peak memory by 0.6 and 1 GB.
+    u32 transform_slots_max{96};
+    VkPipelineLayout transform_layout{};
+    VkPipeline transform_pipeline{};
+    bool vertex_check{};
+    u64 checked_renders{}, checked_vertices{}, check_mismatches{};
+
+    // A zeta buffer: the depth and stencil every colour target bound with it draws against. The card
+    // keeps one in memory at its offset whichever colour surface goes with it: a double-buffering
+    // driver binds both back buffers to one and clears it while either is bound.
+    struct depth_target {
+        VkImage image{};
+        VkImageView view{}, sample_view{}, stencil_view{};
+        VkImageView eyes_view{};
+        void *allocation{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u32 zeta_offset{}, zeta_pitch{}, width{}, height{}, sixths{scale_one};
+        bool z24{}; // Z24S8
+        u64 written{};
+        VkImage colour{};
+        VkImageView colour_view{};
+        std::array<VkImageView, 5> colour_sample_views{};
+        void *colour_allocation{};
+        VkImageLayout colour_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u64 colour_written{};
+    };
+    struct gpu_surface {
+        u32 color_offset{}, zeta_offset{}, width{}, height{}, pitch{}, type{}, format{}, sixths{scale_one};
+        VkImage color{};
+        VkImageView color_view{}, color_sample_view{};
+        VkImageView color_eyes_view{}, color_right_view{};
+        std::array<VkImageView, 5> color_order_views{};
+        void *color_allocation{};
+        VkImageLayout color_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        VkDescriptorSet pixel_set{};
+        VkDescriptorPool pixel_pool{};
+        depth_target *depth{};
+        u64 drawn{};
+        bool pixel_read{};
+        VkImage resolve{};
+        void *resolve_allocation{};
+        VkImageLayout resolve_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        // An R8G8B8A8_SNORM view, which the target's image, not MUTABLE_FORMAT, cannot have.
+        VkImage copy{};
+        void *copy_allocation{};
+        VkImageLayout copy_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u64 copy_drawn{};
+        std::array<VkImageView, 5> copy_views{}, copy_signed_views{};
+        // Sub-rectangles of it pitch-linear textures read inside its memory, at its pitch:
+        // Prince of Persia's glow chain draws each smaller image below the last in one target and
+        // reads it back so.
+        struct region {
+            u32 x{}, y{}, width{}, height{};
+            VkImage image{};
+            void *allocation{};
+            VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+            u64 copied{};
+            std::array<VkImageView, 5> views{};
+        };
+        std::vector<region> regions{};
+    };
+    VkDescriptorSet pixel_set_of(gpu_surface &target);
+    struct surface_key {
+        u32 color{}, zeta{}, width{}, height{}, pitch{}, zeta_pitch{}, format{}, type{};
+        bool operator==(const surface_key &) const = default;
+    };
+    struct surface_key_hash {
+        size_t operator()(const surface_key &key) const {
+            u64 hash = 1469598103934665603ull;
+            for (u32 value : {key.color, key.zeta, key.width, key.height, key.pitch,
+                              key.zeta_pitch, key.format, key.type}) {
+                hash ^= value;
+                hash *= 1099511628211ull;
+            }
+            return static_cast<size_t>(hash ^ (hash >> 32));
+        }
+    };
+    gpu_surface *get_surface(const NVxx::graphics::surface_t &state);
+    gpu_surface *latest_alias(gpu_surface *surface);
+    void take_alias_colour(VkCommandBuffer command, gpu_surface *target);
+    void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
+    depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage);
+    bool zeta_as_colour(VkCommandBuffer command, depth_target &depth);
+    VkImageView zeta_colour_view(depth_target &depth, u32 color);
+    VkImageView surface_sample_view(gpu_surface &surface, u32 color);
+    VkImageView sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color, bool signed_channels);
+    gpu_surface *region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y);
+    bool region_stale(const gpu_surface &surface, u32 x, u32 y, u32 width, u32 height) const;
+    VkImageView region_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 x, u32 y, u32 width, u32 height,
+                                 u32 color);
+    void destroy_sample_copy(gpu_surface &surface);
+    VkImageView make_swizzled_view(VkImage image, VkFormat format, VkComponentMapping components, u32 layers = 1);
+    gpu_surface *colour_over_zeta(depth_target &depth);
+    void colour_as_zeta(VkCommandBuffer command, depth_target &depth, gpu_surface &colour);
+    // Z format (SET_SURFACE_FORMAT bits 7:4). Multisampling (bits 15:12) is how a target views the
+    // memory, not other memory: a view of 320x240 pixels at four samples and one of 640x480 at one
+    // are the same buffer. Doom 3 draws its shadow volumes, stencil only, through such a view of
+    // the zeta buffer its lights test.
+    struct depth_key {
+        u32 zeta{}, pitch{}, format{};
+        bool operator==(const depth_key &) const = default;
+    };
+    struct depth_key_hash {
+        size_t operator()(const depth_key &key) const {
+            u64 hash = 1469598103934665603ull;
+            for (u32 value : {key.zeta, key.pitch, key.format}) {
+                hash ^= value;
+                hash *= 1099511628211ull;
+            }
+            return static_cast<size_t>(hash ^ (hash >> 32));
+        }
+    };
+    depth_target *get_depth(const NVxx::graphics::surface_t &state, u32 width, u32 height);
+    bool make_depth_image(depth_target &depth);
+    void destroy_depth(depth_target &depth);
+    bool fits_device(VkExtent3D extent) const;
+    bool make_color_image(gpu_surface &surface, u32 width, u32 height, u32 sixths);
+    u32 render_sixths{scale_one}, requested_sixths{scale_one};
+    void render_scale_now();
+    // maxImageDimension2D: 16384 on Apple's GPUs, 32768 on desktop NVIDIA and AMD ones.
+    u32 fit_sixths{scale_most};
+    void fit_commands(const std::vector<NVxx::graphics::render_command> &commands);
+    bool make_resolve_image(gpu_surface &surface);
+    bool resolve_surface(VkCommandBuffer command, gpu_surface &surface);
+    bool load_surface_rgba(gpu_surface &surface, const u32 *pixels);
+    bool read_surface_pixels(gpu_surface &surface, u32 *destination);
+    static u32 rgba_from_surface(u32 format, u32 value);
+    static u32 surface_pixel_bytes(u32 format);
+    gpu_surface *find_color_surface(u32 address, u32 width = 0, u32 height = 0);
+    gpu_surface *sampled_surface(const NVxx::graphics::tex_stage_t &stage);
+    u64 draw_serial{};
+    depth_target *find_depth_target(u32 address, u32 width = 0, u32 height = 0);
+    void destroy_surface(gpu_surface &surface);
+    void measure_surfaces(const std::vector<NVxx::graphics::render_command> &commands);
+    bool read_image_rgba(VkImage image, VkImageLayout &layout,
+                         u32 width, u32 height, u32 *destination);
+    bool write_image_rgba(VkImage image, VkImageLayout &layout,
+                          u32 width, u32 height, const u32 *source, u32 layers = 1);
+    // A desktop driver clips each clear to a band of the same surface.
+    std::unordered_map<surface_key, gpu_surface, surface_key_hash> surfaces{};
+    std::unordered_map<depth_key, depth_target, depth_key_hash> depth_targets{};
+    std::unordered_map<surface_key, std::pair<u32, u32>, surface_key_hash> surface_extents{};
+
+    struct gpu_texture {
+        VkImage image{};
+        VkImageView view{};
+        void *allocation{};
+        u32 width{}, height{}, layers{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        bool volume{};
+        bool own_image{};
+        VkImageView signed_view{};
+        std::vector<u8> source;
+        VkDeviceSize staged_offset{};
+        size_t staged_bytes{};
+        bool staged_on_gpu{};
+        bool undecodable{};
+        bool blocks{};
+    };
+    gpu_texture *get_texture(const NVxx::graphics::tex_stage_t &stage, draw_state_gpu &state, u32 slot,
+                             bool sampled);
+    gpu_texture *decode_volume(gpu_texture &texture, const NVxx::texture_layout &layout,
+                               const NVxx::graphics::tex_stage_t &stage);
+    void apply_textures(NVxx::render_batch &batch);
+    void stage_textures(const NVxx::render_batch &batch);
+    gpu_texture make_texture(u32 width, u32 height, u32 layers,
+                             const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0);
+    gpu_texture make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
+                                   VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
+    gpu_texture make_block_texture(const NVxx::texture_layout &layout, const u8 *bytes);
+    void upload_texture(gpu_texture &texture, const u8 *bytes, size_t size, const std::vector<VkBufferImageCopy> &copies);
+    static std::vector<VkBufferImageCopy> texture_copies(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
+                                                         VkDeviceSize offset);
+    // The sampler a texture stage's WRAP, FILTER and CONTROL0 LOD clamps describe.
+    VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage);
+    // A border colour the device's samplers cannot give: all but transparent black, opaque black
+    // and white.
+    static bool custom_border(u32 color) { return color != 0 && color != 0xff000000u && color != 0xffffffffu; }
+    void destroy_texture(gpu_texture &texture);
+    std::unordered_map<NVxx::texture_key, gpu_texture, NVxx::texture_key_hash> textures{};
+    std::unordered_map<u64, VkSampler> samplers{};
+    gpu_texture white_texture{}, white_volume{};
+    bool recording_render{};
+    VkCommandBuffer upload_command{};
+    std::vector<std::pair<VkBuffer, void *>> upload_staging;
+    struct upload_ring {
+        VkBuffer buffer{};
+        void *allocation{};
+        u8 *map{};
+        size_t size{};
+        size_t head{}, tail{}, used{}, pending{};
+        bool take(size_t bytes, VkDeviceSize &offset);
+    };
+    static constexpr size_t staging_ring_bytes = static_cast<size_t>(32) << 20, decode_ring_bytes = static_cast<size_t>(64) << 20;
+    upload_ring staging_ring, decode_ring;
+    upload_ring &ring_of(i32 which) { return which ? decode_ring : staging_ring; }
+    std::vector<NVxx::texture_key> ring_staged;
+    bool make_ring(upload_ring &ring, size_t bytes, bool host);
+    void destroy_ring(upload_ring &ring);
+    u8 *ring_take(size_t bytes, VkDeviceSize &offset);
+    void upload_from_ring(gpu_texture &texture, const upload_ring &ring, VkDeviceSize offset, size_t size,
+                          std::vector<VkBufferImageCopy> copies);
+    struct texture_push {
+        u32 source, palette, palette_entries, pixels, width, height, pitch, color, swizzled, mask_x, mask_y, order;
+    };
+    VkShaderModule decode_shader{};
+    VkDescriptorSetLayout decode_set_layout{};
+    VkPipelineLayout decode_layout{};
+    VkPipeline decode_pipeline{};
+    VkDescriptorPool decode_pool{};
+    VkDescriptorSet decode_set{};
+    bool texture_gpu{true};
+    i32 raw_fetch{1};
+    bool raw_batch{};
+public:
+    size_t queued_behind{};
+private:
+    bool gpu_indices{true}, index_check{};
+    bool debug_batch{};
+    VkShaderModule index_shader{};
+    VkPipelineLayout index_layout{};
+    VkPipeline index_pipeline{};
+    std::vector<u32> index_expected;
+    u64 index_checked{}, index_mismatches{};
+    void assemble_indices(VkCommandBuffer command, VkDescriptorSet vertex_set);
+    VkShaderModule raw_shader{};
+    VkPipeline raw_pipeline{};
+    void decode_raw(VkCommandBuffer command, VkDescriptorSet vertex_set);
+    void compare_indices();
+    void make_texture_decode();
+    bool decode_on_gpu(VkCommandBuffer command, const NVxx::texture_layout &layout, u32 palette_entries,
+                       VkDeviceSize source, VkDeviceSize pixels);
+    void check_texture_decode();
+    // The z-pass pixel count: the samples that pass the depth and stencil tests in each draw.
+    // CLEAR_REPORT_VALUE zeroes the count and GET_REPORT publishes it.
+    struct report_step {
+        enum class kind : u8 { samples, clear, publish } what{};
+        u32 value{};
+        u32 sixths_squared{scale_one * scale_one};
+        u32 views{1};
+    };
+    void settle_reports(const std::vector<report_step> &steps, const u64 *samples);
+    NVxx::report_ring *reports{};
+    VkQueryPool occlusion_pool{};
+    u32 occlusion_capacity{};
+    std::vector<report_step> report_steps;
+    u64 zpass_count{};
+    struct submission {
+        u64 number{};
+        VkFence fence{};
+        VkCommandBuffer commands{}, uploads{};
+        std::vector<std::pair<VkBuffer, void *>> staging;
+        size_t ring_end[2]{}, ring_bytes[2]{};
+        std::vector<VkDescriptorSet> overlay_sets;
+        bool timed{};
+        std::vector<report_step> reports;
+        std::function<void()> ready;
+        VkQueryPool occlusion{};
+        u32 busy_slot{~0u};
+        bool busy_uploads{};
+    };
+    std::deque<submission> submissions;
+    std::deque<std::pair<u64, std::function<void()>>> ready_work;
+    std::vector<VkFence> spare_fences;
+    u64 submitted_count{}, completed_count{};
+    std::function<void()> render_ready;
+    void submit(VkCommandBuffer commands, VkCommandBuffer uploads, std::function<void()> ready);
+    void submit_transfer(VkCommandBuffer command, VkBuffer staging = VK_NULL_HANDLE, void *allocation = nullptr);
+    void retire(submission &done);
+    void finish_render();
+    struct frame_set {
+        host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
+            transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
+        index_element_buffer, decode_chunk_buffer;
+        VkDescriptorPool vertex_pool{};
+        std::vector<VkDescriptorPool> descriptor_pools;
+        size_t descriptor_pool_in_use{};
+        std::unordered_map<texture_binding, VkDescriptorSet, texture_binding_hash> descriptor_sets;
+        VkBuffer state_buffer{};
+        void *state_allocation{}, *state_map{};
+        size_t state_capacity{};
+        VkQueryPool occlusion_pool{};
+        u32 occlusion_capacity{};
+    };
+    size_t frames_in_flight{1};
+    std::vector<frame_set> frame_sets;
+    std::vector<u64> frame_last;
+    size_t frame_index{};
+    u32 vertex_binding_count{};
+    void exchange_frame(frame_set &saved);
+    void preallocate_frame();
+    void begin_frame();
+    void destroy_frame_resources();
+    void wait_through(u64 through);
+    std::deque<std::pair<u64, std::function<void()>>> deferred_destroys;
+    u64 retired_through{};
+    void defer_destroy(std::function<void()> destroy);
+    void collect_retired();
+    // A lost device draws nothing more: MoltenVK loses one whose command buffer faulted, or that
+    // had work in flight while another process's faulted.
+    bool failed{};
+    void check(VkResult result, const char *what);
+    VkQueryPool timing_pool{};
+    bool timing_pending{};
+    f64 timing_ms{};
+    f64 tmp_transform_ms{}; u64 tmp_passes{}, tmp_draws{}, tmp_vertices{};
+    u64 timing_renders{};
+    static constexpr u32 busy_slots = 32;
+    bool busy_timing{}, busy_unavailable{}, busy_uploads{};
+    VkQueryPool busy_pool{};
+    VkCommandBuffer busy_command{};
+    u32 busy_slot{~0u}, busy_next{};
+    u64 busy_valid{}, busy_end{};
+    bool arm_busy_timing();
+    void stamp_uploads(VkCommandBuffer uploads);
+    void count_busy(u64 start, u64 end);
+
+    void select_display(NVxx::render_batch &batch, VkCommandBuffer command);
+    static bool composes_display(const gpu_surface &target);
+    gpu_surface *display_candidate{};
+    gpu_surface *display_surface{};
+    gpu_surface scanout{};
+    std::vector<u8> display_memory;
+    NVxx::scanout_geometry display_geometry{};
+    u64 display_version{}, scanout_version{};
+    gpu_surface *scan_out_memory();
+    VkImageView display_view{};
+    u32 display_width{640}, display_height{480};
+
+    struct display_slot {
+        VkImage image{};
+        VkImageView view{};
+        void *allocation{};
+        VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u32 width{}, height{}, sixths{scale_one};
+        u32 frame_width{}, frame_height{};
+        VkImage small{};
+        void *small_allocation{};
+        VkImageLayout small_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u64 generation{};
+        void *texture{};
+        i32 memory_fd{-1};
+        VkDeviceMemory shared_memory{};
+        u64 shared_size{};
+        u32 shared_type{};
+        host_buffer pixels, memory, overlay;
+        VkDescriptorSet set{};
+        host_buffer right_pixels;
+        VkDescriptorSet right_set{};
+        bool right_shown{};
+        std::array<VkDescriptorSet, NVxx::display_frame::max_layers> layer_sets{}, right_layer_sets{};
+    };
+    std::array<display_slot, display_slots> displays{};
+    u64 display_generation{};
+    VkShaderModule display_vertex{}, display_fragment{};
+    VkDescriptorSetLayout display_layout{};
+    VkDescriptorPool display_pool{};
+    VkPipelineLayout display_pipeline_layout{};
+    VkPipeline display_pipeline{};
+    VkSampler display_sampler{};
+    VkImage display_blank{};
+    VkImageView display_blank_view{};
+    void *display_blank_allocation{};
+    bool make_display_pipeline();
+    bool make_display_image(display_slot &slot, u32 width, u32 height, u32 sixths, bool share);
+    bool make_shared_display_image(display_slot &slot, const VkImageCreateInfo &create);
+    void release_display_image(display_slot &slot);
+    void destroy_display(display_slot &slot);
+
+    struct readback {
+        NVxx::graphics::surface_t state{};
+        u32 width{}, height{}, bytes{};
+        bool dithered{};
+        VkBuffer buffer{};
+        void *allocation{}, *mapped{};
+        VkDeviceSize capacity{};
+    };
+    struct readback_set {
+        std::vector<readback> targets;
+        std::shared_ptr<std::vector<NVxx::stored_target>> stores;
+        bool full_precision{};
+    };
+    std::vector<readback> spare_readbacks;
+    std::shared_ptr<readback_set> recording_readbacks;
+    bool take_readback(readback &buffer, VkDeviceSize bytes);
+    void convert_readbacks(readback_set &set);
+    void record_readbacks(NVxx::render_batch &batch, VkCommandBuffer command);
+    void apply_overlays(NVxx::render_batch &batch);
+    static void rgba_row_from_surface(u32 format, u32 bytes, const u8 *row, u32 width, u32 *out);
+    VkShaderModule overlay_shader{};
+    VkDescriptorSetLayout overlay_set_layout{};
+    VkPipelineLayout overlay_layout{};
+    VkPipeline overlay_pipeline{};
+    VkDescriptorPool overlay_pool{};
+    bool overlay_gpu{true}, overlay_check{};
+    u64 overlay_checked{}, overlay_mismatches{};
+    struct overlay_push {
+        u32 mode, memory, memory_bytes;
+        i32 base;
+        u32 pixels, width, height, pitch, format, flags, mask_x, mask_y, groups, rows, order;
+    };
+    struct composed_target {
+        size_t target{};
+        u32 memory_word{}, memory_bytes{};
+        VkDescriptorSet set{};
+        std::vector<u8> checked;
+    };
+    struct composed_load {
+        size_t target{};
+        VkBuffer buffer{};
+        void *allocation{}, *mapped{};
+    };
+    struct composed_texture {
+        size_t texture{};
+        u32 memory_word{}, output_word{};
+    };
+    struct overlay_compose {
+        VkBuffer buffer{};
+        void *allocation{}, *mapped{};
+        VkDescriptorSet set{};
+        std::vector<composed_target> targets;
+        std::vector<composed_load> loads;
+        std::vector<composed_texture> texture_words;
+        std::vector<std::pair<NVxx::texture_key, gpu_texture>> textures;
+    } composing;
+    gpu_surface *find_surface(const NVxx::graphics::surface_t &state);
+    bool compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu, std::vector<u8> &texture_on_gpu);
+    bool load_composed_target(size_t index, const NVxx::render_batch::target &target, gpu_surface &surface,
+                              composed_target &composed, VkCommandBuffer &loads);
+    void check_composed(NVxx::render_batch &batch, std::vector<std::vector<u8>> &cpu_targets,
+                        const std::vector<std::vector<u8>> &cpu_textures);
+    void check_composed_loads(NVxx::render_batch &batch);
+    void release_compose();
+    void drop_composed_textures();
+    void dispatch_overlay(VkCommandBuffer command, const overlay_push &push, u32 width, u32 height);
+};
+#endif

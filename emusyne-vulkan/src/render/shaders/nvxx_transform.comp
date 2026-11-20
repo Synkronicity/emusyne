@@ -1,0 +1,307 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_spirv_intrinsics : require
+
+// IEEE arithmetic, not Metal's fast math: MoltenVK compiles a shader that preserves signed zeros,
+// infinities and NaNs without it. The infinities the Kelvin's arithmetic makes survive.
+spirv_execution_mode(capabilities = [4466], 4461, 32); // SignedZeroInfNanPreserve, 32-bit floats
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform TransformPush { uint first_chunk; } transform_push;
+
+#include "nvxx_vertex.glsl"
+
+layout(set=1,binding=5) readonly buffer Chunks { uvec4 chunks[]; };
+layout(set=1,binding=6) writeonly buffer Transformed { vec4 transformed[]; };
+
+const uint lanes = 64u;
+shared vec4 temps[16u * lanes];
+
+// Write masks name components in reverse bit order: W 1, Z 2, Y 4, X 8.
+bvec4 nvxx_mask(uint m) { return bvec4((m & 8u) != 0u, (m & 4u) != 0u, (m & 2u) != 0u, (m & 1u) != 0u); }
+
+vec4 nvxx_input(uint state, uint base, uint a) {
+    const int slot = vertex_states[state].slot[a >> 2][a & 3u];
+    return slot >= 0 ? vertex_inputs[base + uint(slot)] : vertex_states[state].constant_attribute[a];
+}
+
+// Indexing a vector by a variable can put it in the thread's slow private memory.
+float nvxx_component(vec4 s, uint i) { return i == 0u ? s.x : i == 1u ? s.y : i == 2u ? s.z : s.w; }
+
+// The program's outputs, reset to (0,0,0,1).
+vec4 o_pos, o_d0, o_d1, o_fog, o_pts, o_t0, o_t1, o_t2, o_t3;
+float a0;
+void nvxx_reset() {
+    o_pos = vec4(0.0, 0.0, 0.0, 1.0);
+    o_d0 = o_pos; o_d1 = o_pos; o_fog = o_pos; o_pts = o_pos; o_t0 = o_pos; o_t1 = o_pos; o_t2 = o_pos; o_t3 = o_pos;
+    a0 = 0.0;
+}
+
+// An operand: mux 1 a temporary, r12 reads oPos; 2 the input, 3 a constant, relative to a0 when
+// the instruction says so; a negative index wraps as an unsigned value and clamps to c191.
+vec4 nvxx_operand(uint source, uvec4 op, uvec4 target, uint state, uint base, uint constants, vec4 temporary) {
+    const uint mux = source & 3u, swizzle = (source >> 6) & 0xffu;
+    vec4 s = vec4(0.0);
+    if (mux == 1u) s = temporary;
+    else if (mux == 2u) s = nvxx_input(state, base, (target.x >> 8) & 0xfu);
+    else if (mux == 3u) {
+        const uint index = (op.x & 0x80u) != 0u ? uint(int(target.x & 0xffu) + int(a0)) : target.x & 0xffu;
+        s = constant_rows[constants + min(index, 191u)];
+    }
+    if (swizzle != 0x1bu)
+        s = vec4(nvxx_component(s, (swizzle >> 6) & 3u), nvxx_component(s, (swizzle >> 4) & 3u),
+                 nvxx_component(s, (swizzle >> 2) & 3u), nvxx_component(s, swizzle & 3u));
+    return (source & 0x4000u) != 0u ? -s : s;
+}
+
+void nvxx_execute(uvec4 op, uvec4 target, vec4 a, vec4 b, vec4 c, out vec4 mac_result, out vec4 ilu_result) {
+    const uint mac = op.x & 0xfu, ilu = (op.x >> 4) & 7u;
+    mac_result = vec4(0.0);
+    ilu_result = vec4(0.0);
+    switch (mac) {
+        case 1u: mac_result = a; break;                                                     // MOV
+        case 2u: mac_result = vec4(nvxx_mul(a.x, b.x), nvxx_mul(a.y, b.y), nvxx_mul(a.z, b.z), nvxx_mul(a.w, b.w)); break;
+        case 3u: mac_result = a + c; break;                                                 // ADD
+        case 4u: mac_result = vec4(nvxx_mul(a.x, b.x), nvxx_mul(a.y, b.y), nvxx_mul(a.z, b.z), nvxx_mul(a.w, b.w)) + c; break;
+        case 5u: mac_result = vec4(nvxx_fix_inf(nvxx_dot3(a, b))); break;                   // DP3
+        case 6u: mac_result = vec4(nvxx_fix_inf(nvxx_dot3(a, b) + b.w)); break;             // DPH
+        case 7u: mac_result = vec4(nvxx_fix_inf(nvxx_dot4(a, b))); break;                   // DP4
+        case 8u: mac_result = vec4(1.0, a.y == 0.0 || b.y == 0.0 ? 0.0 : a.y * b.y, a.z, b.w); break; // DST
+        case 9u: mac_result = min(a, b); break;                                             // MIN
+        case 10u: mac_result = max(a, b); break;                                            // MAX
+        case 11u: mac_result = vec4(lessThan(a, b)); break;                                 // SLT
+        case 12u: mac_result = vec4(greaterThanEqual(a, b)); break;                         // SGE
+        case 13u: a0 = floor(a.x + 0.001); mac_result = vec4(a0); break;                    // ARL
+        default: break;
+    }
+    const float x = c.x;
+    switch (ilu) {
+        case 1u: ilu_result = c; break;                                                     // MOV
+        case 2u: {                                                                          // RCP
+            float rcp = x == 1.0 ? 1.0 : x == 0.0 ? uintBitsToFloat((floatBitsToUint(x) & 0x80000000u) | 0x7f800000u) : 1.0 / x;
+            ilu_result = vec4(rcp);
+        } break;
+        case 3u: {                                                                          // RCC
+            float rcc = 1.0;
+            if (x != 1.0) {
+                rcc = 1.0 / x;
+                rcc = rcc > 0.0 ? clamp(rcc, 5.42101e-20, 1.884467e19) : clamp(rcc, -1.884467e19, -5.42101e-20);
+            }
+            ilu_result = vec4(rcc);
+        } break;
+        case 4u: {                                                                          // RSQ
+            const float m = abs(x);
+            ilu_result = vec4(m == 1.0 ? 1.0 : m == 0.0 ? uintBitsToFloat(0x7f800000u) : inversesqrt(m));
+        } break;
+        case 5u: {                                                                          // EXP
+            const float t = floor(x);
+            ilu_result = vec4(exp2(t), x - t, exp2(x), 1.0);
+        } break;
+        case 6u: {                                                                          // LOG
+            const float t = abs(x);
+            const uint bits = floatBitsToUint(t);
+            if (t == 0.0) ilu_result = vec4(uintBitsToFloat(0xff800000u), 1.0, uintBitsToFloat(0xff800000u), 1.0);
+            else if (nvxx_is_inf(t)) ilu_result = vec4(t, 1.0, t, 1.0);
+            else ilu_result = vec4(float(int((bits >> 23) & 0xffu) - 127),
+                                   uintBitsToFloat((bits & 0x7fffffu) | 0x3f800000u), log2(t), 1.0);
+        } break;
+        case 7u: {                                                                          // LIT
+            const float limit = 127.9961;
+            ilu_result = vec4(1.0, 0.0, 0.0, 1.0);
+            if (c.x > 0.0) {
+                ilu_result.y = c.x;
+                if (c.y > 0.0) ilu_result.z = pow(c.y, clamp(c.w, -limit, limit));
+            }
+        } break;
+        default: break;
+    }
+    const uint out_o = (target.y >> 16) & 0xfu;
+    if ((op.x & 0x200u) != 0u && out_o != 0u) {
+        const vec4 result = (op.x & 0x100u) != 0u ? ilu_result : mac_result;
+        const bvec4 m = nvxx_mask(out_o);
+        switch ((target.y >> 20) & 0xfu) {
+            case 0u: o_pos = mix(o_pos, result, m); break;
+            case 3u: o_d0 = mix(o_d0, result, m); break;
+            case 4u: o_d1 = mix(o_d1, result, m); break;
+            case 5u: o_fog = mix(o_fog, result, m); break;
+            case 6u: o_pts = mix(o_pts, result, m); break;
+            case 9u: o_t0 = mix(o_t0, result, m); break;
+            case 10u: o_t1 = mix(o_t1, result, m); break;
+            case 11u: o_t2 = mix(o_t2, result, m); break;
+            case 12u: o_t3 = mix(o_t3, result, m); break;
+            default: break;
+        }
+    }
+}
+
+void nvxx_store(uint state, uint out_at) {
+    transformed[out_at] = o_pos;
+    // The colours leave the program saturated, as from the fixed pipeline: a program that writes more
+    // than 1 (or less than 0) to oD0/oD1 gets exactly 1 (0) at the combiners, and a NaN 1.
+    transformed[out_at + 1u] = clamp(mix(o_d0, vec4(1.0), isnan(o_d0)), 0.0, 1.0);
+    transformed[out_at + 2u] = clamp(mix(o_d1, vec4(1.0), isnan(o_d1)), 0.0, 1.0);
+    // The fog unit takes oFog.x as the distance.
+    transformed[out_at + 3u] = nvxx_fog_register(vertex_states[state].control.w, o_fog.x);
+    transformed[out_at + 4u] = o_t0;
+    transformed[out_at + 5u] = o_t1;
+    transformed[out_at + 6u] = o_t2;
+    transformed[out_at + 7u] = o_t3;
+    // oPts.x, which a point draw with SET_POINT_PARAMS_ENABLE takes as its size.
+    transformed[out_at + 8u] = vec4(o_pts.x, 0.0, 0.0, 0.0);
+}
+
+vec4 nvxx_temporary(uint source, uint lane) {
+    const uint reg = (source >> 2) & 0xfu;
+    return (source & 3u) != 1u ? vec4(0.0) : reg == 12u ? o_pos : temps[reg * lanes + lane];
+}
+void nvxx_program(uint state, uint base, uint lane, uint out_at) {
+    const uint first = vertex_states[state].control.y, count = vertex_states[state].record.w;
+    const uint constants = vertex_states[state].control.z;
+    for (uint i = 0u; i < 16u; ++i) temps[i * lanes + lane] = vec4(0.0);
+    nvxx_reset();
+    for (uint at = first; at < first + count * 2u; at += 2u) {
+        const uvec4 op = program_ops[at], target = program_ops[at + 1u];
+        const vec4 a = nvxx_operand(op.y, op, target, state, base, constants, nvxx_temporary(op.y, lane));
+        const vec4 b = nvxx_operand(op.z, op, target, state, base, constants, nvxx_temporary(op.z, lane));
+        const vec4 c = nvxx_operand(op.w, op, target, state, base, constants, nvxx_temporary(op.w, lane));
+        vec4 mac_result, ilu_result;
+        nvxx_execute(op, target, a, b, c, mac_result, ilu_result);
+        const uint out_mac = target.y & 0xfu, out_ilu = (target.y >> 8) & 0xfu;
+        if ((op.x & 0xfu) != 0u && out_mac != 0u) {
+            const uint i = ((target.y >> 4) & 0xfu) * lanes + lane;
+            temps[i] = mix(temps[i], mac_result, nvxx_mask(out_mac));
+        }
+        if (((op.x >> 4) & 7u) != 0u && out_ilu != 0u) {
+            const uint i = ((target.y >> 12) & 0xfu) * lanes + lane;
+            temps[i] = mix(temps[i], ilu_result, nvxx_mask(out_ilu));
+        }
+    }
+    nvxx_store(state, out_at);
+}
+
+#ifdef NVXX_TRANSFORM_SPECIALIZED
+// On macOS 27 Metal's compiler aborts on the 136-slot module, 225,000 lines of MSL.
+#ifndef NVXX_SPEC_SLOTS
+#define NVXX_SPEC_SLOTS 136
+#endif
+layout(constant_id=0) const uint SPEC_LENGTH=0u;
+#define SPEC_SLOT(k) \
+    layout(constant_id=1+(k)*6) const uint SPEC_##k##_OX=0u; layout(constant_id=2+(k)*6) const uint SPEC_##k##_OY=0u; \
+    layout(constant_id=3+(k)*6) const uint SPEC_##k##_OZ=0u; layout(constant_id=4+(k)*6) const uint SPEC_##k##_OW=0u; \
+    layout(constant_id=5+(k)*6) const uint SPEC_##k##_TX=0u; layout(constant_id=6+(k)*6) const uint SPEC_##k##_TY=0u;
+// The XF holds 136 instructions.
+SPEC_SLOT(0) SPEC_SLOT(1) SPEC_SLOT(2) SPEC_SLOT(3) SPEC_SLOT(4) SPEC_SLOT(5) SPEC_SLOT(6) SPEC_SLOT(7)
+SPEC_SLOT(8) SPEC_SLOT(9) SPEC_SLOT(10) SPEC_SLOT(11) SPEC_SLOT(12) SPEC_SLOT(13) SPEC_SLOT(14) SPEC_SLOT(15)
+#if NVXX_SPEC_SLOTS > 16
+SPEC_SLOT(16) SPEC_SLOT(17) SPEC_SLOT(18) SPEC_SLOT(19) SPEC_SLOT(20) SPEC_SLOT(21) SPEC_SLOT(22) SPEC_SLOT(23)
+SPEC_SLOT(24) SPEC_SLOT(25) SPEC_SLOT(26) SPEC_SLOT(27) SPEC_SLOT(28) SPEC_SLOT(29) SPEC_SLOT(30) SPEC_SLOT(31)
+#endif
+#if NVXX_SPEC_SLOTS > 32
+SPEC_SLOT(32) SPEC_SLOT(33) SPEC_SLOT(34) SPEC_SLOT(35) SPEC_SLOT(36) SPEC_SLOT(37) SPEC_SLOT(38) SPEC_SLOT(39)
+SPEC_SLOT(40) SPEC_SLOT(41) SPEC_SLOT(42) SPEC_SLOT(43) SPEC_SLOT(44) SPEC_SLOT(45) SPEC_SLOT(46) SPEC_SLOT(47)
+SPEC_SLOT(48) SPEC_SLOT(49) SPEC_SLOT(50) SPEC_SLOT(51) SPEC_SLOT(52) SPEC_SLOT(53) SPEC_SLOT(54) SPEC_SLOT(55)
+SPEC_SLOT(56) SPEC_SLOT(57) SPEC_SLOT(58) SPEC_SLOT(59) SPEC_SLOT(60) SPEC_SLOT(61) SPEC_SLOT(62) SPEC_SLOT(63)
+#endif
+#if NVXX_SPEC_SLOTS > 64
+SPEC_SLOT(64) SPEC_SLOT(65) SPEC_SLOT(66) SPEC_SLOT(67) SPEC_SLOT(68) SPEC_SLOT(69) SPEC_SLOT(70) SPEC_SLOT(71)
+SPEC_SLOT(72) SPEC_SLOT(73) SPEC_SLOT(74) SPEC_SLOT(75) SPEC_SLOT(76) SPEC_SLOT(77) SPEC_SLOT(78) SPEC_SLOT(79)
+SPEC_SLOT(80) SPEC_SLOT(81) SPEC_SLOT(82) SPEC_SLOT(83) SPEC_SLOT(84) SPEC_SLOT(85) SPEC_SLOT(86) SPEC_SLOT(87)
+SPEC_SLOT(88) SPEC_SLOT(89) SPEC_SLOT(90) SPEC_SLOT(91) SPEC_SLOT(92) SPEC_SLOT(93) SPEC_SLOT(94) SPEC_SLOT(95)
+#endif
+#if NVXX_SPEC_SLOTS > 96
+SPEC_SLOT(96) SPEC_SLOT(97) SPEC_SLOT(98) SPEC_SLOT(99) SPEC_SLOT(100) SPEC_SLOT(101) SPEC_SLOT(102) SPEC_SLOT(103)
+SPEC_SLOT(104) SPEC_SLOT(105) SPEC_SLOT(106) SPEC_SLOT(107) SPEC_SLOT(108) SPEC_SLOT(109) SPEC_SLOT(110) SPEC_SLOT(111)
+SPEC_SLOT(112) SPEC_SLOT(113) SPEC_SLOT(114) SPEC_SLOT(115) SPEC_SLOT(116) SPEC_SLOT(117) SPEC_SLOT(118) SPEC_SLOT(119)
+SPEC_SLOT(120) SPEC_SLOT(121) SPEC_SLOT(122) SPEC_SLOT(123) SPEC_SLOT(124) SPEC_SLOT(125) SPEC_SLOT(126) SPEC_SLOT(127)
+SPEC_SLOT(128) SPEC_SLOT(129) SPEC_SLOT(130) SPEC_SLOT(131) SPEC_SLOT(132) SPEC_SLOT(133) SPEC_SLOT(134) SPEC_SLOT(135)
+#endif
+
+vec4 spec_r[16];
+vec4 spec_temporary(uint source) {
+    const uint reg = (source >> 2) & 0xfu;
+    return (source & 3u) != 1u ? vec4(0.0) : reg == 12u ? o_pos : spec_r[reg];
+}
+void nvxx_slot(uvec4 op, uvec4 target, uint state, uint base, uint constants) {
+    const vec4 a = nvxx_operand(op.y, op, target, state, base, constants, spec_temporary(op.y));
+    const vec4 b = nvxx_operand(op.z, op, target, state, base, constants, spec_temporary(op.z));
+    const vec4 c = nvxx_operand(op.w, op, target, state, base, constants, spec_temporary(op.w));
+    vec4 mac_result, ilu_result;
+    nvxx_execute(op, target, a, b, c, mac_result, ilu_result);
+    const uint out_mac = target.y & 0xfu, out_ilu = (target.y >> 8) & 0xfu;
+    if ((op.x & 0xfu) != 0u && out_mac != 0u) {
+        const uint r = (target.y >> 4) & 0xfu;
+        spec_r[r] = mix(spec_r[r], mac_result, nvxx_mask(out_mac));
+    }
+    if (((op.x >> 4) & 7u) != 0u && out_ilu != 0u) {
+        const uint r = (target.y >> 12) & 0xfu;
+        spec_r[r] = mix(spec_r[r], ilu_result, nvxx_mask(out_ilu));
+    }
+}
+#define SPEC_RUN(k) \
+    if (k < SPEC_LENGTH) \
+        nvxx_slot(uvec4(SPEC_##k##_OX, SPEC_##k##_OY, SPEC_##k##_OZ, SPEC_##k##_OW), uvec4(SPEC_##k##_TX, SPEC_##k##_TY, 0u, 0u), \
+                  state, base, constants);
+void nvxx_specialized(uint state, uint base, uint out_at) {
+    const uint constants = vertex_states[state].control.z;
+    for (uint i = 0u; i < 16u; ++i) spec_r[i] = vec4(0.0);
+    nvxx_reset();
+    SPEC_RUN(0) SPEC_RUN(1) SPEC_RUN(2) SPEC_RUN(3) SPEC_RUN(4) SPEC_RUN(5) SPEC_RUN(6) SPEC_RUN(7)
+    SPEC_RUN(8) SPEC_RUN(9) SPEC_RUN(10) SPEC_RUN(11) SPEC_RUN(12) SPEC_RUN(13) SPEC_RUN(14) SPEC_RUN(15)
+#if NVXX_SPEC_SLOTS > 16
+    SPEC_RUN(16) SPEC_RUN(17) SPEC_RUN(18) SPEC_RUN(19) SPEC_RUN(20) SPEC_RUN(21) SPEC_RUN(22) SPEC_RUN(23)
+    SPEC_RUN(24) SPEC_RUN(25) SPEC_RUN(26) SPEC_RUN(27) SPEC_RUN(28) SPEC_RUN(29) SPEC_RUN(30) SPEC_RUN(31)
+#endif
+#if NVXX_SPEC_SLOTS > 32
+    SPEC_RUN(32) SPEC_RUN(33) SPEC_RUN(34) SPEC_RUN(35) SPEC_RUN(36) SPEC_RUN(37) SPEC_RUN(38) SPEC_RUN(39)
+    SPEC_RUN(40) SPEC_RUN(41) SPEC_RUN(42) SPEC_RUN(43) SPEC_RUN(44) SPEC_RUN(45) SPEC_RUN(46) SPEC_RUN(47)
+    SPEC_RUN(48) SPEC_RUN(49) SPEC_RUN(50) SPEC_RUN(51) SPEC_RUN(52) SPEC_RUN(53) SPEC_RUN(54) SPEC_RUN(55)
+    SPEC_RUN(56) SPEC_RUN(57) SPEC_RUN(58) SPEC_RUN(59) SPEC_RUN(60) SPEC_RUN(61) SPEC_RUN(62) SPEC_RUN(63)
+#endif
+#if NVXX_SPEC_SLOTS > 64
+    SPEC_RUN(64) SPEC_RUN(65) SPEC_RUN(66) SPEC_RUN(67) SPEC_RUN(68) SPEC_RUN(69) SPEC_RUN(70) SPEC_RUN(71)
+    SPEC_RUN(72) SPEC_RUN(73) SPEC_RUN(74) SPEC_RUN(75) SPEC_RUN(76) SPEC_RUN(77) SPEC_RUN(78) SPEC_RUN(79)
+    SPEC_RUN(80) SPEC_RUN(81) SPEC_RUN(82) SPEC_RUN(83) SPEC_RUN(84) SPEC_RUN(85) SPEC_RUN(86) SPEC_RUN(87)
+    SPEC_RUN(88) SPEC_RUN(89) SPEC_RUN(90) SPEC_RUN(91) SPEC_RUN(92) SPEC_RUN(93) SPEC_RUN(94) SPEC_RUN(95)
+#endif
+#if NVXX_SPEC_SLOTS > 96
+    SPEC_RUN(96) SPEC_RUN(97) SPEC_RUN(98) SPEC_RUN(99) SPEC_RUN(100) SPEC_RUN(101) SPEC_RUN(102) SPEC_RUN(103)
+    SPEC_RUN(104) SPEC_RUN(105) SPEC_RUN(106) SPEC_RUN(107) SPEC_RUN(108) SPEC_RUN(109) SPEC_RUN(110) SPEC_RUN(111)
+    SPEC_RUN(112) SPEC_RUN(113) SPEC_RUN(114) SPEC_RUN(115) SPEC_RUN(116) SPEC_RUN(117) SPEC_RUN(118) SPEC_RUN(119)
+    SPEC_RUN(120) SPEC_RUN(121) SPEC_RUN(122) SPEC_RUN(123) SPEC_RUN(124) SPEC_RUN(125) SPEC_RUN(126) SPEC_RUN(127)
+    SPEC_RUN(128) SPEC_RUN(129) SPEC_RUN(130) SPEC_RUN(131) SPEC_RUN(132) SPEC_RUN(133) SPEC_RUN(134) SPEC_RUN(135)
+#endif
+    nvxx_store(state, out_at);
+}
+#endif
+
+void main() {
+    const uvec4 work = chunks[transform_push.first_chunk + gl_WorkGroupID.x];
+    const uint lane = gl_LocalInvocationIndex;
+    uint taken = work.x, in_chunk = lane;
+    uvec4 chunk = chunks[taken];
+    while (in_chunk >= chunk.z) {
+        in_chunk -= chunk.z;
+        if (++taken == work.x + work.y) return;
+        chunk = chunks[taken];
+    }
+    const uint state = chunk.x, vertex = chunk.y + in_chunk;
+    const uint base = vertex_states[state].record.x + vertex * vertex_states[state].record.y;
+    const uint at = (chunk.w + in_chunk) * 9u;
+#ifdef NVXX_TRANSFORM_SPECIALIZED
+    nvxx_specialized(state, base, at);
+    return;
+#endif
+    if (vertex_states[state].control.x != 0u) {
+        nvxx_program(state, base, lane, at);
+        return;
+    }
+    vec4 v[16];
+    for (uint a = 0u; a < 16u; ++a) v[a] = nvxx_input(state, base, a);
+    const VertexOut outs = nvxx_fixed(state, v);
+    transformed[at] = outs.position;
+    transformed[at + 1u] = outs.diffuse;
+    transformed[at + 2u] = outs.specular;
+    transformed[at + 3u] = outs.fog;
+    for (uint s = 0u; s < 4u; ++s) transformed[at + 4u + s] = outs.tex[s];
+    transformed[at + 8u] = vec4(outs.point_size, 0.0, 0.0, 0.0);
+}

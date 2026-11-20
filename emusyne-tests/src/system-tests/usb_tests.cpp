@@ -1,0 +1,444 @@
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "component/usb/hub.h"
+#include "component/usb/ohci.h"
+#include "system/xbox/usb/controller.h"
+
+// The shared OHCI controller driven the way a host driver drives it, with EDs and TDs in flat
+// memory, and the launch Xbox's wiring: its internal hub on root port 1, an Xbox controller (a
+// hub with the XID gamepad) on the internal hub's port 3, where front port 1 is wired.
+namespace {
+
+void require(bool condition, const char *message) {
+    if (condition) return;
+    std::fprintf(stderr, "usb failed: %s\n", message);
+    std::exit(1);
+}
+
+constexpr u32 hcca = 0x1000;
+constexpr u32 not_accessed = 0xf;
+
+struct host {
+    std::vector<u8> ram = std::vector<u8>(1u << 20);
+    USB::OHCI::core hc;
+    USB::OHCI::memory memory{this, read, write};
+    u32 free = 0x10000;
+
+    static bool read(void *c, u32 address, void *data, u32 size) {
+        auto &h = *static_cast<host *>(c);
+        if (u64(address) + size > h.ram.size()) return false;
+        std::memcpy(data, h.ram.data() + address, size);
+        return true;
+    }
+    static bool write(void *c, u32 address, const void *data, u32 size) {
+        auto &h = *static_cast<host *>(c);
+        if (u64(address) + size > h.ram.size()) return false;
+        std::memcpy(h.ram.data() + address, data, size);
+        return true;
+    }
+    u32 r32(u32 address) const { u32 v; std::memcpy(&v, ram.data() + address, 4); return v; }
+    void w32(u32 address, u32 v) { std::memcpy(ram.data() + address, &v, 4); }
+    u32 reg(u32 offset) const { u32 v = 0; hc.read(offset, 4, v, 0); return v; }
+    // As the board does, a write to HcCommandStatus rings the control and bulk lists' doorbells.
+    void reg(u32 offset, u32 v) {
+        require(hc.write(offset, 4, v), "register write accepted");
+        if (offset == 0x08) hc.service_lists(memory);
+    }
+    u32 alloc(u32 bytes) { const u32 at = free; free += (bytes + 15) & ~15u; return at; }
+
+    host() {
+        hc.frame_ticks = 1;
+        hc.reset();
+    }
+    // The driver's start: an HCCA, an empty periodic table, all lists enabled, operational.
+    void start() {
+        reg(0x18, hcca);
+        for (u32 n = 0; n < 32; ++n) w32(hcca + n * 4, 0);
+        reg(0x10, 0x80000000u | 0x42); // MIE, WDH, RHSC
+        reg(0x04, 0x80 | 0x04 | 0x10);  // operational, periodic and control lists
+    }
+    void frames(u32 count) { while (count--) hc.run_frame(memory); }
+
+    // A general TD: direction (0 SETUP, 1 OUT, 2 IN), toggle (2 DATA0, 3 DATA1), interrupt delay.
+    u32 td(u32 direction, u32 toggle, u32 delay, u32 buffer, u32 length, bool rounding = true) {
+        const u32 at = alloc(16);
+        w32(at, (not_accessed << 28) | (toggle << 24) | (delay << 21) | (direction << 19) | (rounding ? 1u << 18 : 0));
+        w32(at + 4, length ? buffer : 0);
+        w32(at + 8, 0);
+        w32(at + 12, length ? buffer + length - 1 : 0);
+        return at;
+    }
+    u32 ed(u8 address, u8 endpoint, u32 packet, u32 head, u32 tail) {
+        const u32 at = alloc(16);
+        w32(at, address | u32(endpoint) << 7 | packet << 16);
+        w32(at + 4, tail);
+        w32(at + 8, head);
+        w32(at + 12, 0);
+        return at;
+    }
+
+    // A control transfer on the control list: setup, an optional data stage, status. Returns the
+    // IN data and each TD's condition code.
+    struct result { std::vector<u8> data; u32 setup_code{}, data_code{}, status_code{}; };
+    result control(u8 address, u8 packet, std::array<u8, 8> setup, std::vector<u8> out = {}, u16 in = 0) {
+        const u32 setup_buffer = alloc(8);
+        std::memcpy(ram.data() + setup_buffer, setup.data(), 8);
+        const u32 length = in ? in : u32(out.size());
+        const u32 data_buffer = alloc(length ? length : 16);
+        if (!out.empty()) std::memcpy(ram.data() + data_buffer, out.data(), out.size());
+        const u32 dummy = alloc(16);
+        const u32 status = td(in ? 1 : 2, 3, 0, 0, 0);
+        const u32 data = length ? td(in ? 2 : 1, 3, 7, data_buffer, length) : 0;
+        const u32 first = td(0, 2, 7, setup_buffer, 8);
+        w32(first + 8, data ? data : status);
+        if (data) w32(data + 8, status);
+        w32(status + 8, dummy);
+        const u32 list = ed(address, 0, packet, first, dummy);
+        reg(0x20, list);
+        reg(0x08, 2); // CLF
+        for (u32 n = 0; n < 8 && (r32(list + 8) & ~15u) != dummy && !(r32(list + 8) & 1); ++n) frames(1);
+        result r;
+        r.setup_code = r32(first) >> 28;
+        r.data_code = data ? r32(data) >> 28 : 0;
+        r.status_code = r32(status) >> 28;
+        if (in && data) {
+            const u32 cbp = r32(data + 4);
+            const u32 moved = cbp ? cbp - data_buffer : length;
+            r.data.assign(ram.begin() + data_buffer, ram.begin() + data_buffer + moved);
+        }
+        return r;
+    }
+    // One bulk transfer on the bulk list: out's bytes, or up to in bytes back. Returns the IN data
+    // and the TD's condition code (in data_code).
+    result bulk(u8 address, u8 endpoint, std::vector<u8> out, u32 in = 0) {
+        const u32 length = in ? in : u32(out.size());
+        const u32 buffer = alloc(length ? length : 16);
+        if (!out.empty()) std::memcpy(ram.data() + buffer, out.data(), out.size());
+        const u32 dummy = alloc(16);
+        const u32 data = td(in ? 2 : 1, 0, 0, buffer, length);
+        w32(data + 8, dummy);
+        const u32 list = ed(address, endpoint, 64, data, dummy);
+        reg(0x28, list);
+        reg(0x08, 4); // BLF
+        for (u32 n = 0; n < 8 && (r32(list + 8) & ~15u) != dummy && !(r32(list + 8) & 1); ++n) frames(1);
+        result r;
+        r.data_code = r32(data) >> 28;
+        if (in) {
+            const u32 cbp = r32(data + 4);
+            r.data.assign(ram.begin() + buffer, ram.begin() + buffer + (cbp ? cbp - buffer : length));
+        }
+        return r;
+    }
+};
+
+std::array<u8, 8> setup(u8 type, u8 request, u16 value, u16 index, u16 length) {
+    return {type, request, u8(value), u8(value >> 8), u8(index), u8(index >> 8), u8(length), u8(length >> 8)};
+}
+
+struct rig {
+    host h;
+    USB::hub internal{0x045e, 0x0287, 4, 0, false};
+    XBOX::USB::controller pad{0};
+    rig() {
+        h.hc.attach(0, &internal);
+        internal.attach(3, &pad.hub);
+    }
+    HID_digital_button &button(const char *name) {
+        for (auto &b : pad.hid.controller.digital_buttons)
+            if (!std::strcmp(b.name, name)) return b;
+        require(false, "button exists");
+        std::abort();
+    }
+    HID_analog_axis &axis(const char *name) {
+        for (auto &a : pad.hid.controller.analog_axes)
+            if (!std::strcmp(a.name, name)) return a;
+        require(false, "axis exists");
+        std::abort();
+    }
+    void port_reset() {
+        h.reg(0x54, 0x10);
+        h.frames(10);
+    }
+};
+
+void root_hub() {
+    rig r;
+    require((r.h.reg(0x48) & 0xff) == 4, "USB0-style controller reports four root ports");
+    require(r.h.reg(0x54) == 0x10101, "the internal hub shows as connected with a change, powered");
+    require(r.h.hc.interrupt_status & 0x40, "the connection raises a root hub status change");
+    r.h.start();
+    r.h.reg(0x54, 0x10000); // clear CSC
+    r.h.reg(0x0c, 0x40);
+    r.h.reg(0x58, 0x10);
+    require(r.h.reg(0x58) & 0x10000, "resetting an empty port reports the missing connection");
+    r.h.reg(0x54, 0x10);
+    require(r.h.reg(0x54) & 0x10, "a port reset is in progress");
+    r.h.frames(9);
+    require(!(r.h.reg(0x54) & 2), "the port stays disabled until the reset ends");
+    r.h.frames(1);
+    require((r.h.reg(0x54) & 0x100013) == 0x100003, "10 ms later the port is enabled with a reset change");
+    require(r.h.hc.interrupt_status & 0x40, "the reset's end raises a root hub status change");
+    r.h.hc.attach(0, nullptr);
+    require((r.h.reg(0x54) & 0x30003) == 0x30000, "unplugging reports the connection and enable changes");
+}
+
+// A hub at the default address becomes address, is configured, powers its ports and reports the
+// device on port child, which it then resets.
+void open_hub(rig &r, u8 address, u8 ports, u8 fixed, u8 child) {
+    auto d = r.h.control(0, 8, setup(0x80, 6, 0x0100, 0, 8), {}, 8);
+    require(d.setup_code == 0 && d.data_code == 0 && d.status_code == 0, "hub GET_DESCRIPTOR completes");
+    require(d.data.size() == 8 && d.data[4] == 9 && d.data[7] == 8, "a hub's device descriptor: hub class, 8-byte EP0");
+    require(r.h.control(0, 8, setup(0, 5, address, 0, 0)).status_code == 0, "hub SET_ADDRESS");
+    require(r.h.control(0, 8, setup(0x80, 6, 0x0100, 0, 18), {}, 18).setup_code == 5,
+            "nothing answers the default address once the hub has its own");
+    d = r.h.control(address, 8, setup(0x80, 6, 0x0200, 0, 255), {}, 255);
+    require(d.data.size() == 25 && d.data[14] == 9 && d.data[20] == 0x81, "hub configuration: one hub interface, status endpoint 81h");
+    require(r.h.control(address, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "hub SET_CONFIGURATION");
+    d = r.h.control(address, 8, setup(0xa0, 6, 0x2900, 0, 9), {}, 9);
+    require(d.data.size() == 9 && d.data[2] == ports && d.data[7] == fixed, "hub descriptor: port count and fixed ports");
+    for (u16 port = 1; port <= ports; ++port)
+        require(r.h.control(address, 8, setup(0x23, 3, 8, port, 0)).status_code == 0, "SET_FEATURE(PORT_POWER)");
+    // The status change endpoint names the port with the device on it.
+    const u32 dummy = r.h.alloc(16), buffer = r.h.alloc(16);
+    const u32 poll = r.h.td(2, 2, 0, buffer, 1);
+    r.h.w32(poll + 8, dummy);
+    const u32 interrupt = r.h.ed(address, 1, 8, poll, dummy);
+    for (u32 n = 0; n < 32; ++n) r.h.w32(hcca + n * 4, interrupt);
+    r.h.frames(1);
+    require((r.h.r32(poll) >> 28) == 0 && r.h.ram[buffer] == u8(1u << child), "the hub reports a change on the device's port");
+    d = r.h.control(address, 8, setup(0xa3, 0, 0, child, 4), {}, 4);
+    require(d.data.size() == 4 && d.data[0] == 0x01 && d.data[1] == 0x01 && d.data[2] == 0x01,
+            "the port: connected and powered, connection changed");
+    require(r.h.control(address, 8, setup(0x23, 1, 16, child, 0)).status_code == 0, "CLEAR_FEATURE(C_PORT_CONNECTION)");
+    require(r.h.control(address, 8, setup(0x23, 3, 4, child, 0)).status_code == 0, "SET_FEATURE(PORT_RESET)");
+    r.h.frames(10);
+    d = r.h.control(address, 8, setup(0xa3, 0, 0, child, 4), {}, 4);
+    require(d.data[0] == 0x03 && d.data[2] == 0x10, "the port enabled after its reset, with a reset change");
+    for (u32 n = 0; n < 32; ++n) r.h.w32(hcca + n * 4, 0);
+}
+
+// Everything a host driver does to reach the gamepad: the internal hub, the controller's hub on
+// its port 3, then the gamepad on that hub's port 1, at address 3.
+void enumerate(rig &r) {
+    r.h.start();
+    r.port_reset();
+    open_hub(r, 1, 4, 0, 3);
+    open_hub(r, 2, 3, 0x02, 1);
+    auto d = r.h.control(0, 8, setup(0x80, 6, 0x0100, 0, 8), {}, 8);
+    require(d.data.size() == 8 && d.data[7] == 64, "the gamepad's first 8 bytes name a 64-byte EP0");
+    require(r.h.control(0, 64, setup(0, 5, 3, 0, 0)).status_code == 0, "gamepad SET_ADDRESS");
+    d = r.h.control(3, 64, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.data.size() == 18 && d.data[8] == 0x5e && d.data[9] == 0x04 && d.data[10] == 0x02 && d.data[11] == 0x02,
+            "the gamepad is Microsoft's 0202h");
+    d = r.h.control(3, 64, setup(0x80, 6, 0x0200, 0, 255), {}, 255);
+    require(d.data.size() == 32 && d.data[14] == 0x58 && d.data[15] == 0x42 && d.data[20] == 0x82 && d.data[27] == 0x02,
+            "XID interface 58h/42h with endpoints 82h and 02h");
+    require(r.h.control(3, 64, setup(0, 9, 1, 0, 0)).status_code == 0, "gamepad SET_CONFIGURATION");
+    d = r.h.control(3, 64, setup(0xc1, 6, 0x4200, 0, 16), {}, 16);
+    require(d.data.size() == 16 && d.data[1] == 0x42 && d.data[4] == 1 && d.data[6] == 20 && d.data[7] == 6,
+            "XID descriptor: a gamepad with 20-byte input and 6-byte output reports");
+    d = r.h.control(3, 64, setup(0xc1, 1, 0x0300, 0, 20), {}, 20);
+    require(d.data_code == 4, "an unknown XID request stalls");
+}
+
+void gamepad_reports() {
+    rig r;
+    enumerate(r);
+    const u32 dummy = r.h.alloc(16);
+    const u32 buffer = r.h.alloc(32);
+    const auto poll = [&] {
+        const u32 t = r.h.td(2, 2, 0, buffer, 32);
+        r.h.w32(t + 8, dummy);
+        return t;
+    };
+    u32 t = poll();
+    const u32 interrupt = r.h.ed(3, 2, 32, t, dummy);
+    for (u32 n = 0; n < 32; ++n) r.h.w32(hcca + n * 4, interrupt);
+    r.h.frames(1);
+    require((r.h.r32(t) >> 28) == 0 && r.h.r32(t + 4) == buffer + 20, "the first poll gets a 20-byte report");
+    const u8 *report = r.h.ram.data() + buffer;
+    require(report[0] == 0 && report[1] == 20 && report[2] == 0 && report[4] == 0 && report[12] == 0 && report[13] == 0,
+            "at rest: no buttons, centred sticks");
+    t = poll();
+    r.h.w32(interrupt + 8, t);
+    r.h.frames(1);
+    require((r.h.r32(t) >> 28) == not_accessed, "an unchanged pad NAKs the poll");
+    r.button("a").state = 1;
+    r.button("up").state = 1;
+    r.button("back").state = 1;
+    r.axis("left_stick_x").value = 0;
+    r.axis("left_stick_y").value = 0;
+    r.axis("right_trigger").value = 65535;
+    r.h.frames(1);
+    require((r.h.r32(t) >> 28) == 0, "a change completes the waiting poll");
+    require(report[2] == 0x21 && report[4] == 0xff && report[11] == 0xff, "up and BACK, A and the right trigger at full");
+    const i16 x = i16(report[12] | report[13] << 8), y = i16(report[14] | report[15] << 8);
+    require(x == -32768 && y == 32767, "the left stick fully left is -32768, fully up +32767");
+    // Rumble: SET_REPORT on the control pipe and the output endpoint alike.
+    require(r.h.control(3, 64, setup(0x21, 9, 0x0200, 0, 6), {0, 6, 0x34, 0x12, 0x78, 0x56}).status_code == 0,
+            "SET_REPORT carries a rumble report");
+    require(r.pad.pad.rumble[0] == 0x1234 && r.pad.pad.rumble[1] == 0x5678, "the motors take the report's strengths");
+    const auto &played = r.pad.hid.controller.rumble;
+    require(played.seq == 1 && played.duration_ms == 0 && played.low > 0.07f && played.low < 0.072f &&
+            played.high > 0.33f && played.high < 0.34f, "the host's controller plays them until the next report");
+    require(r.h.control(3, 64, setup(0x21, 9, 0x0200, 0, 6), {0, 6, 0x34, 0x12, 0x78, 0x56}).status_code == 0 &&
+            played.seq == 1, "a report that changes nothing is not played again");
+}
+
+void done_queue() {
+    rig r;
+    r.h.start();
+    r.port_reset();
+    r.h.reg(0x0c, 0xffffffffu);
+    const u32 frame = r.h.hc.frame_number;
+    auto d = r.h.control(0, 8, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.status_code == 0, "a transfer retires");
+    require(r.h.hc.frame_number == frame, "a transfer queued mid-frame retires at its doorbell, in that frame");
+    require(!(r.h.hc.interrupt_status & 2) && r.h.hc.done_head, "retired TDs wait in HcDoneHead for the frame's end");
+    r.h.frames(1);
+    require(r.h.hc.interrupt_status & 2, "its status TD (no delay) is written back at the next frame boundary");
+    const u32 head = r.h.r32(hcca + 0x84) & ~15u;
+    require(head && (r.h.r32(head) >> 28) == 0, "HccaDoneHead names the last retired TD");
+    require(!r.h.hc.done_head, "HcDoneHead empties once written back");
+    // A transfer to an address nobody holds. Its SETUP TD asks for no interrupt, but an error is
+    // written back at the next frame anyway: nothing else on its halted ED will retire.
+    r.h.reg(0x0c, 2);
+    d = r.h.control(9, 8, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.setup_code == 5, "no device at that address: DeviceNotResponding");
+    r.h.frames(1);
+    require(r.h.hc.interrupt_status & 2, "the error reaches the done queue at the next frame boundary");
+}
+
+}
+
+// A memory unit's SCSI command over bulk-only transport at address: the command block, its data
+// (out, or in bytes back) and its status block.
+struct scsi_result { std::vector<u8> data; u32 status{0xff}, residue{}; };
+scsi_result scsi(rig &r, u8 address, std::vector<u8> command, std::vector<u8> out = {}, u32 in = 0) {
+    static u32 tag = 1;
+    std::vector<u8> block(31, 0);
+    const auto put32 = [&](u32 at, u32 v) { for (u32 n = 0; n < 4; ++n) block[at + n] = u8(v >> (8 * n)); };
+    put32(0, 0x43425355);
+    put32(4, tag);
+    put32(8, in ? in : u32(out.size()));
+    block[12] = in ? 0x80 : 0;
+    block[14] = u8(command.size());
+    std::copy(command.begin(), command.end(), block.begin() + 15);
+    require(r.h.bulk(address, 2, block).data_code == 0, "the command block goes out");
+    scsi_result result;
+    if (in) {
+        auto d = r.h.bulk(address, 1, {}, in);
+        require(d.data_code == 0, "the data comes in");
+        result.data = d.data;
+    } else if (!out.empty()) {
+        require(r.h.bulk(address, 2, out).data_code == 0, "the data goes out");
+    }
+    const auto status = r.h.bulk(address, 1, {}, 13);
+    require(status.data_code == 0 && status.data.size() == 13, "a 13-byte status block comes back");
+    const auto get32 = [&](u32 at) { u32 v = 0; for (u32 n = 0; n < 4; ++n) v |= u32(status.data[at + n]) << (8 * n); return v; };
+    require(get32(0) == 0x53425355 && get32(4) == tag, "the status block's signature and the command's tag");
+    result.residue = get32(8);
+    result.status = status.data[12];
+    ++tag;
+    return result;
+}
+
+// A card mounted in slot A after the controller is up shows on the hub's port 2: the host resets
+// and enumerates the unit, which then serves the SCSI block commands over its 512-byte sectors.
+void memory_units() {
+    rig r;
+    enumerate(r);
+    r.h.reg(0x04, r.h.reg(0x04) | 0x20); // bulk list
+    XBOX::USB::memory_unit unit{1};
+    std::vector<u8> card(XBOX::USB::memory_unit::card_size, 0);
+    auto &store = unit.storage.removable_storage.store;
+    std::memcpy(card.data(), store.init_data, store.init_data_size);
+    store.data = card.data();
+    store.actual_size = card.size();
+    store.ready_to_use = true;
+    r.pad.slots[0] = &unit;
+    unit.storage.connected = true;
+    r.pad.name_slots();
+    require(!std::strcmp(unit.storage.removable_storage.slot_id, "1A") && !unit.storage.removable_storage.per_game_capable,
+            "slot A of controller 1 is 1A, the console's card");
+    r.h.frames(1);
+    // The controller's hub reports the change on port 2; the host resets the port.
+    const u32 dummy = r.h.alloc(16), buffer = r.h.alloc(16);
+    const u32 poll = r.h.td(2, 2, 0, buffer, 1);
+    r.h.w32(poll + 8, dummy);
+    const u32 interrupt = r.h.ed(2, 1, 8, poll, dummy);
+    for (u32 n = 0; n < 32; ++n) r.h.w32(hcca + n * 4, interrupt);
+    r.h.frames(1);
+    require((r.h.r32(poll) >> 28) == 0 && (r.h.ram[buffer] & 0x04), "the controller's hub reports port 2");
+    for (u32 n = 0; n < 32; ++n) r.h.w32(hcca + n * 4, 0);
+    auto d = r.h.control(2, 8, setup(0xa3, 0, 0, 2, 4), {}, 4);
+    require(d.data.size() == 4 && (d.data[0] & 1) && (d.data[2] & 1), "port 2: connected, connection changed");
+    require(r.h.control(2, 8, setup(0x23, 1, 16, 2, 0)).status_code == 0, "CLEAR_FEATURE(C_PORT_CONNECTION)");
+    require(r.h.control(2, 8, setup(0x23, 3, 4, 2, 0)).status_code == 0, "SET_FEATURE(PORT_RESET)");
+    r.h.frames(10);
+    d = r.h.control(0, 8, setup(0x80, 6, 0x0100, 0, 8), {}, 8);
+    require(d.data.size() == 8 && d.data[7] == 64, "the unit's first 8 bytes name a 64-byte EP0");
+    require(r.h.control(0, 64, setup(0, 5, 4, 0, 0)).status_code == 0, "unit SET_ADDRESS");
+    d = r.h.control(4, 64, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.data.size() == 18 && d.data[8] == 0x5e && d.data[9] == 0x04 && d.data[10] == 0x80 && d.data[11] == 0x02,
+            "the unit is Microsoft's 0280h");
+    d = r.h.control(4, 64, setup(0x80, 6, 0x0200, 0, 255), {}, 255);
+    require(d.data.size() == 32 && d.data[14] == 0x08 && d.data[15] == 0x42 && d.data[16] == 0x50 && d.data[20] == 0x81 &&
+            d.data[27] == 0x02, "mass storage 08h/42h, bulk-only, endpoints 81h and 02h");
+    require(r.h.control(4, 64, setup(0, 9, 1, 0, 0)).status_code == 0, "unit SET_CONFIGURATION");
+    d = r.h.control(4, 64, setup(0xa1, 0xfe, 0, 0, 1), {}, 1);
+    require(d.data.size() == 1 && d.data[0] == 0, "one logical unit");
+    // SCSI.
+    auto x = scsi(r, 4, {0x12, 0, 0, 0, 36, 0}, {}, 36);
+    require(x.status == 0 && x.data.size() == 36 && x.data[0] == 0 && x.data[1] == 0x80, "INQUIRY: removable direct access");
+    x = scsi(r, 4, {0x00, 0, 0, 0, 0, 0});
+    require(x.status == 0, "TEST UNIT READY with a card");
+    x = scsi(r, 4, {0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0}, {}, 8);
+    require(x.status == 0 && x.data.size() == 8 && x.data[0] == 0 && x.data[1] == 0 && x.data[2] == 0x3f && x.data[3] == 0xff &&
+            x.data[6] == 2 && x.data[7] == 0, "READ CAPACITY: 16384 sectors of 512 bytes");
+    x = scsi(r, 4, {0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0}, {}, 512);
+    require(x.status == 0 && x.data.size() == 512 && !std::memcmp(x.data.data(), "FATX", 4) && x.data[8] == 4 && x.data[12] == 1,
+            "a new card is formatted: FATX, clusters of four 4 KB pages, the root directory in cluster 1");
+    x = scsi(r, 4, {0x28, 0, 0, 0, 0, 8, 0, 0, 1, 0}, {}, 512);
+    require(x.data[0] == 0xf8 && x.data[1] == 0xff && x.data[2] == 0xff && x.data[3] == 0xff && x.data[4] == 0,
+            "its FAT: the media entry, the root directory's one cluster, the rest free");
+    x = scsi(r, 4, {0x28, 0, 0, 0, 0, 16, 0, 0, 1, 0}, {}, 512);
+    require(x.data[0] == 0xff, "its root directory is empty");
+    std::vector<u8> pattern(1024);
+    for (u32 n = 0; n < pattern.size(); ++n) pattern[n] = u8(n * 7 + 3);
+    store.dirty = false;
+    x = scsi(r, 4, {0x2a, 0, 0, 0, 0, 100, 0, 0, 2, 0}, pattern);
+    require(x.status == 0 && x.residue == 0 && store.dirty, "WRITE(10) of two sectors dirties the card");
+    require(!std::memcmp(card.data() + 100 * 512, pattern.data(), pattern.size()), "the sectors land on the card");
+    x = scsi(r, 4, {0x28, 0, 0, 0, 0, 100, 0, 0, 2, 0}, {}, 1024);
+    require(x.status == 0 && x.data == pattern, "READ(10) gives them back");
+    x = scsi(r, 4, {0x28, 0, 0, 0, 0x3f, 0xff, 0, 0, 2, 0}, {}, 1024);
+    require(x.status == 1 && x.residue == 1024, "a read past the end fails, its data all padding");
+    x = scsi(r, 4, {0x03, 0, 0, 0, 18, 0}, {}, 18);
+    require(x.status == 0 && x.data[2] == 5 && x.data[12] == 0x21, "REQUEST SENSE: ILLEGAL REQUEST, LBA out of range");
+    x = scsi(r, 4, {0x99, 0, 0, 0, 0, 0});
+    require(x.status == 1, "an unknown command fails");
+    x = scsi(r, 4, {0x03, 0, 0, 0, 18, 0}, {}, 18);
+    require(x.data[2] == 5 && x.data[12] == 0x20, "REQUEST SENSE: invalid command operation code");
+    // Ejecting the card takes the unit out of its slot.
+    unit.storage.connected = false;
+    r.h.frames(1);
+    d = r.h.control(2, 8, setup(0xa3, 0, 0, 2, 4), {}, 4);
+    require(!(d.data[0] & 1) && (d.data[2] & 1), "port 2: disconnected, connection changed");
+    r.pad.slots[0] = nullptr;
+    store.data = nullptr;
+    store.ready_to_use = false;
+}
+
+int main() {
+    root_hub();
+    gamepad_reports();
+    done_queue();
+    memory_units();
+    std::puts("usb: all checks passed");
+    return 0;
+}

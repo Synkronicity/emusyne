@@ -1,0 +1,888 @@
+#include "render/nvxx_renderer_vk.h"
+
+#ifdef JSM_VULKAN
+#include <algorithm>
+#include <array>
+#include <cstring>
+
+#include "component/gpu/nvxx/swizzle.h"
+#include "render/vk_context.h"
+#include "vma/vk_mem_alloc.h"
+
+bool NVxx_renderer::take_readback(readback &buffer, VkDeviceSize bytes) {
+    for (size_t i = 0; i < spare_readbacks.size(); ++i)
+        if (spare_readbacks[i].capacity >= bytes) {
+            buffer.buffer = spare_readbacks[i].buffer;
+            buffer.allocation = spare_readbacks[i].allocation;
+            buffer.mapped = spare_readbacks[i].mapped;
+            buffer.capacity = spare_readbacks[i].capacity;
+            spare_readbacks.erase(spare_readbacks.begin() + static_cast<std::ptrdiff_t>(i));
+            return true;
+        }
+    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    create.size = bytes;
+    create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo host{};
+    host.usage = VMA_MEMORY_USAGE_AUTO;
+    host.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator, &create, &host, &buffer.buffer, &allocation, &info) != VK_SUCCESS) {
+        buffer.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    buffer.allocation = allocation;
+    buffer.mapped = info.pMappedData;
+    buffer.capacity = bytes;
+    return true;
+}
+
+void NVxx_renderer::record_readbacks(NVxx::render_batch &batch, VkCommandBuffer command_buffer) {
+    readback_set &set = *recording_readbacks;
+    for (const auto &target : batch.targets) {
+        if (!target.store) continue;
+        gpu_surface *surface = get_surface(target.state);
+        const u32 bytes = surface ? surface_pixel_bytes(surface->format) : 0;
+        if (!bytes) continue;
+        surface = latest_alias(surface);
+        readback copy{target.state, surface->width, surface->height, bytes, target.dithered};
+        if (surface->sixths != scale_one && !resolve_surface(command_buffer, *surface)) continue;
+        if (!take_readback(copy, static_cast<VkDeviceSize>(surface->width) * surface->height * 4)) continue;
+        const VkImage image = surface->sixths != scale_one ? surface->resolve : surface->color;
+        VkImageLayout &layout = surface->sixths != scale_one ? surface->resolve_layout : surface->color_layout;
+        image_barrier(command_buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {surface->width, surface->height, 1};
+        vkCmdCopyImageToBuffer(command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.buffer, 1, &region);
+        image_barrier(command_buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host.buffer = copy.buffer;
+        host.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0,
+                             nullptr, 1, &host, 0, nullptr);
+        set.targets.push_back(copy);
+    }
+    render_ready = [this, done = recording_readbacks] { convert_readbacks(*done); };
+}
+
+// Pitch-linear colour surfaces by SET_SURFACE_FORMAT bits 3:0: X1R5G5B5 (1, 2), R5G6B5 (3), the
+// 8:8:8 formats with an X or X1A7 byte (4-7) and A8R8G8B8 (8). Odd-numbered X formats keep the
+// spare bits at one, even ones at zero. Targets hold R in the low byte.
+u32 NVxx_renderer::surface_pixel_bytes(u32 format) { return NVxx::surface_bytes(format); }
+namespace {
+u32 expand5(u32 v) { return (v << 3) | (v >> 2); }
+u32 expand6(u32 v) { return (v << 2) | (v >> 4); }
+}
+u32 NVxx_renderer::rgba_from_surface(u32 format, u32 value) {
+    switch (format & 0xf) {
+        case 1: case 2:
+            return expand5((value >> 10) & 31) | expand5((value >> 5) & 31) << 8 | expand5(value & 31) << 16 | 0xff000000u;
+        case 3:
+            return expand5((value >> 11) & 31) | expand6((value >> 5) & 63) << 8 | expand5(value & 31) << 16 | 0xff000000u;
+        default: {
+            const u32 alpha = (format & 0xf) == 8 ? value >> 24 : 0xffu;
+            return ((value >> 16) & 0xff) | (value & 0xff00) | (value & 0xff) << 16 | alpha << 24;
+        }
+    }
+}
+
+void NVxx_renderer::rgba_row_from_surface(u32 format, u32 bytes, const u8 *row, u32 width, u32 *out) {
+    const u32 kind = format & 0xf;
+    const auto each = [&](auto convert) {
+        for (u32 x = 0; x < width; ++x) out[x] = convert(x);
+    };
+    const auto word16 = [&](u32 x) {
+        u16 value;
+        std::memcpy(&value, row + static_cast<size_t>(x) * 2, 2);
+        return static_cast<u32>(value);
+    };
+    const auto word32 = [&](u32 x) {
+        u32 value;
+        std::memcpy(&value, row + static_cast<size_t>(x) * 4, 4);
+        return value;
+    };
+    if (bytes == 2 && (kind == 1 || kind == 2))
+        each([&](u32 x) {
+            const u32 v = word16(x);
+            return expand5((v >> 10) & 31) | expand5((v >> 5) & 31) << 8 | expand5(v & 31) << 16 | 0xff000000u;
+        });
+    else if (bytes == 2 && kind == 3)
+        each([&](u32 x) {
+            const u32 v = word16(x);
+            return expand5((v >> 11) & 31) | expand6((v >> 5) & 63) << 8 | expand5(v & 31) << 16 | 0xff000000u;
+        });
+    else if (bytes == 4 && kind == 8)
+        each([&](u32 x) {
+            const u32 v = word32(x);
+            return ((v >> 16) & 0xff) | (v & 0xff00) | (v & 0xff) << 16 | (v & 0xff000000u);
+        });
+    else if (bytes == 4 && kind != 1 && kind != 2 && kind != 3)
+        each([&](u32 x) {
+            const u32 v = word32(x);
+            return ((v >> 16) & 0xff) | (v & 0xff00) | (v & 0xff) << 16 | 0xff000000u;
+        });
+    else
+        each([&](u32 x) {
+            u32 value = 0;
+            std::memcpy(&value, row + static_cast<size_t>(x) * bytes, bytes);
+            return rgba_from_surface(format, value);
+        });
+}
+
+void NVxx_renderer::draw_to_memory(NVxx::render_batch &batch, std::shared_ptr<std::vector<NVxx::stored_target>> stores,
+                                   bool full_precision) {
+    if (!initialized || batch.commands.empty()) return;
+    apply_overlays(batch);
+    fit_commands(batch.commands);
+    render_scale_now();
+    measure_surfaces(batch.commands);
+    std::vector<u32> pixels;
+    VkCommandBuffer composed_loads{};
+    for (size_t i = 0; i < batch.targets.size(); ++i) {
+        const auto &target = batch.targets[i];
+        gpu_surface *surface = get_surface(target.state);
+        if (!surface || target.memory.empty()) continue;
+        if (const auto made = std::find_if(composing.targets.begin(), composing.targets.end(),
+                                           [&](const composed_target &composed) { return composed.target == i; });
+            made != composing.targets.end()) {
+            if (load_composed_target(i, target, *surface, *made, composed_loads) && target.memory_newest)
+                surface->drawn = ++draw_serial;
+            continue;
+        }
+        const u32 bytes = surface_pixel_bytes(surface->format);
+        const u32 pitch = target.memory_pitch;
+        if (!bytes || pitch < surface->width * bytes) continue;
+        pixels.assign(static_cast<size_t>(surface->width) * surface->height, 0xff000000u);
+        for (u32 y = 0; y < surface->height; ++y) {
+            const size_t row = static_cast<size_t>(y) * pitch;
+            if (row + static_cast<size_t>(surface->width) * bytes > target.memory.size()) break;
+            rgba_row_from_surface(surface->format, bytes, target.memory.data() + row, surface->width,
+                                  pixels.data() + static_cast<size_t>(y) * surface->width);
+        }
+        load_surface_rgba(*surface, pixels.data());
+        if (target.memory_newest) surface->drawn = ++draw_serial;
+    }
+    if (composed_loads) {
+        submit_transfer(composed_loads);
+        if (overlay_check) check_composed_loads(batch);
+    }
+    release_compose();
+    if (!stores) {
+        draw(batch, nullptr);
+        drop_composed_textures();
+        return;
+    }
+    recording_readbacks = std::make_shared<readback_set>();
+    recording_readbacks->stores = std::move(stores);
+    recording_readbacks->full_precision = full_precision;
+    draw(batch, &NVxx_renderer::record_readbacks);
+    drop_composed_textures();
+    recording_readbacks.reset();
+}
+
+void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
+    const auto same = [](const NVxx::graphics::surface_t &a, const NVxx::graphics::surface_t &b) {
+        return a.color_offset == b.color_offset && a.zeta_offset == b.zeta_offset && a.pitch == b.pitch &&
+               a.zeta_pitch == b.zeta_pitch && NVxx::target_format(a.format) == NVxx::target_format(b.format);
+    };
+    const auto surface_of = [&](const NVxx::graphics::surface_t &state) -> const gpu_surface * {
+        const surface_key key{state.color_offset, state.zeta_offset, 0, 0, state.pitch, state.zeta_pitch,
+                              NVxx::target_format(state.format), 0};
+        const auto found = surfaces.find(key);
+        return found == surfaces.end() ? nullptr : &found->second;
+    };
+    const auto whole = [&](const NVxx::render_batch::overlay_source &source, u64 &end) {
+        const gpu_surface *found = surface_of(source.state);
+        if (!found || !found->color) return false;
+        const gpu_surface &surface = *found;
+        const auto &state = source.state;
+        const u32 bytes = surface_pixel_bytes(surface.format);
+        const u64 length = NVxx::surface_span(state, surface.width, surface.height);
+        if (!length || source.base + length > source.memory_size) return false;
+        if (state.type == 2) {
+            const u32 log_u = (state.format >> 16) & 0xff, log_v = state.format >> 24;
+            if (surface.width != (1u << log_u) || surface.height != (1u << log_v)) return false;
+        } else if (state.pitch != surface.width * bytes) {
+            return false;
+        }
+        end = source.base + length;
+        return true;
+    };
+    const auto span_of = [&](const NVxx::render_batch::overlay_source &source) {
+        const gpu_surface *found = surface_of(source.state);
+        return found ? NVxx::surface_span(source.state, found->width, found->height) : static_cast<u64>(0);
+    };
+    const auto uncovered = [&](std::vector<NVxx::render_batch::overlay_source> &overlays, u64 at, u64 bytes) {
+        std::vector<std::pair<u64, u64>> later;
+        for (size_t i = overlays.size(); i-- > 0;) {
+            const auto &source = overlays[i];
+            const u64 span = span_of(source);
+            const u64 from = std::max(source.base, at), to = std::min(source.base + span, at + bytes);
+            const bool hidden = span && (from >= to || std::any_of(later.begin(), later.end(), [&](const auto &range) {
+                return range.first <= from && to <= range.second;
+            }));
+            u64 end = 0;
+            if (!hidden && whole(source, end)) later.push_back({source.base, end});
+            if (hidden) overlays.erase(overlays.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    };
+    for (auto &target : batch.targets)
+        if (!target.overlays.empty()) uncovered(target.overlays, target.memory_base, target.memory.size());
+    for (auto &image : batch.textures)
+        if (!image.overlays.empty()) uncovered(image.overlays, image.base, image.bytes.size());
+    std::vector<u8> target_on_gpu(batch.targets.size()), texture_on_gpu(batch.textures.size());
+    if (overlay_gpu && overlay_pipeline) compose_overlays(batch, target_on_gpu, texture_on_gpu);
+    std::vector<std::vector<u8>> cpu_targets(overlay_check ? batch.targets.size() : 0),
+        cpu_textures(overlay_check ? batch.textures.size() : 0);
+    struct cpu_memory {
+        std::vector<u8> *bytes;
+        u64 at;
+        const std::vector<NVxx::render_batch::overlay_source> *overlays;
+    };
+    std::vector<cpu_memory> on_cpu;
+    for (size_t i = 0; i < batch.targets.size(); ++i) {
+        auto &target = batch.targets[i];
+        if (target.overlays.empty()) continue;
+        if (!target_on_gpu[i]) on_cpu.push_back({&target.memory, target.memory_base, &target.overlays});
+        else if (overlay_check) on_cpu.push_back({&(cpu_targets[i] = target.memory), target.memory_base, &target.overlays});
+    }
+    for (size_t i = 0; i < batch.textures.size(); ++i) {
+        auto &image = batch.textures[i];
+        if (image.overlays.empty()) continue;
+        if (!texture_on_gpu[i]) on_cpu.push_back({&image.bytes, image.base, &image.overlays});
+        else if (overlay_check) on_cpu.push_back({&(cpu_textures[i] = image.bytes), image.base, &image.overlays});
+    }
+    NVxx::render_batch read{};
+    for (const auto &memory : on_cpu)
+        for (const auto &source : *memory.overlays)
+            if (std::none_of(read.targets.begin(), read.targets.end(), [&](const NVxx::render_batch::target &t) {
+                    return same(t.state, source.state) && t.dithered == source.dithered;
+                })) {
+                NVxx::render_batch::target target{source.state};
+                target.dithered = source.dithered;
+                read.targets.push_back(target);
+            }
+    auto stores = std::make_shared<std::vector<NVxx::stored_target>>();
+    if (!read.targets.empty()) read_targets(read, stores);
+    std::vector<const NVxx::stored_target *> stored(read.targets.size());
+    for (size_t i = 0, n = 0; i < read.targets.size() && n < stores->size(); ++i)
+        if (same((*stores)[n].state, read.targets[i].state)) stored[i] = &(*stores)[n++];
+    const auto readback_of = [&](const NVxx::graphics::surface_t &state, bool dithered) -> const NVxx::stored_target * {
+        for (size_t i = 0; i < read.targets.size(); ++i)
+            if (same(read.targets[i].state, state) && read.targets[i].dithered == dithered) return stored[i];
+        return nullptr;
+    };
+    const auto store_over = [&](std::vector<u8> &bytes, u64 at, const std::vector<NVxx::render_batch::overlay_source> &overlays) {
+        for (const auto &source : overlays) {
+            const NVxx::stored_target *stored = readback_of(source.state, source.dithered);
+            if (!stored) continue;
+            const auto &state = stored->state;
+            const size_t row = static_cast<size_t>(stored->width) * stored->bytes;
+            const u64 length = NVxx::surface_span(state, stored->width, stored->height);
+            if (!length || source.base + length > source.memory_size || stored->rows.size() < row * stored->height)
+                continue;
+            const u64 from = std::max(source.base, at), to = std::min(source.base + length, at + bytes.size());
+            if (from >= to) continue;
+            if (state.type == 2) {
+                std::vector<u8> image(length);
+                std::memcpy(image.data() + (from - source.base), bytes.data() + (from - at), to - from);
+                const u32 log_u = (state.format >> 16) & 0xff, log_v = state.format >> 24;
+                NVxx::swizzle_rect(stored->rows.data(), row, stored->width, stored->height, stored->bytes,
+                                   NVxx::swizzle_for(1u << log_u, 1u << log_v), image.data());
+                std::memcpy(bytes.data() + (from - at), image.data() + (from - source.base), to - from);
+            } else {
+                for (u32 y = 0; y < stored->height; ++y) {
+                    const u64 begin = source.base + static_cast<u64>(y) * state.pitch;
+                    const u64 low = std::max(begin, from), high = std::min(begin + row, to);
+                    if (low < high)
+                        std::memcpy(bytes.data() + (low - at), stored->rows.data() + y * row + (low - begin), high - low);
+                }
+            }
+        }
+    };
+    for (const auto &memory : on_cpu) store_over(*memory.bytes, memory.at, *memory.overlays);
+    if (overlay_check && composing.buffer) check_composed(batch, cpu_targets, cpu_textures);
+    for (size_t i = 0; i < batch.targets.size(); ++i) {
+        auto &target = batch.targets[i];
+        target.overlays.clear();
+        if (target.memory_type != 2 || target_on_gpu[i]) continue;
+        target.memory_type = 0;
+        const std::vector<u8> swizzled = std::move(target.memory);
+        const u32 log_u = (target.state.format >> 16) & 0xff, log_v = target.state.format >> 24;
+        target.memory.resize(static_cast<size_t>(target.memory_pitch) * target.height);
+        NVxx::unswizzle_rect(swizzled.data(), NVxx::swizzle_for(1u << log_u, 1u << log_v), target.width, target.height,
+                             NVxx::surface_bytes(target.state.format), target.memory.data(), target.memory_pitch);
+    }
+    for (auto &image : batch.textures) image.overlays.clear();
+}
+
+NVxx_renderer::gpu_surface *NVxx_renderer::find_surface(const NVxx::graphics::surface_t &state) {
+    const surface_key key{state.color_offset, state.zeta_offset, 0, 0, state.pitch, state.zeta_pitch,
+                          NVxx::target_format(state.format), 0};
+    const auto found = surfaces.find(key);
+    return found == surfaces.end() ? nullptr : &found->second;
+}
+
+void NVxx_renderer::dispatch_overlay(VkCommandBuffer command, const overlay_push &push, u32 width, u32 height) {
+    vkCmdPushConstants(command, overlay_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+    vkCmdDispatch(command, (width + 63) / 64, height, 1);
+}
+
+static void overlay_barrier(VkCommandBuffer command, VkPipelineStageFlags from, VkAccessFlags written,
+                            VkPipelineStageFlags to, VkAccessFlags used) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = written;
+    barrier.dstAccessMask = used;
+    vkCmdPipelineBarrier(command, from, to, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu,
+                                     std::vector<u8> &texture_on_gpu) {
+    using source_t = NVxx::render_batch::overlay_source;
+    const auto read_surface = [&](const NVxx::graphics::surface_t &state) -> gpu_surface * {
+        gpu_surface *surface = find_surface(state);
+        return surface ? latest_alias(surface) : nullptr;
+    };
+    const auto storable = [&](const std::vector<source_t> &overlays, u64 at) {
+        for (const auto &source : overlays) {
+            const gpu_surface *held = find_surface(source.state);
+            const gpu_surface *read = held ? latest_alias(const_cast<gpu_surface *>(held)) : nullptr;
+            if (!read || !read->color) return false;
+            const u32 bytes = surface_pixel_bytes(held->format);
+            if ((bytes != 2 && bytes != 4) || NVxx::surface_bytes(source.state.format) != bytes) return false;
+            if (((source.base - at) & 3) != 0) return false;
+            if (source.state.type == 2 ? bytes == 2 && read->width < 2 : (source.state.pitch & 3) != 0) return false;
+        }
+        return true;
+    };
+    struct consumer {
+        bool texture{};
+        size_t index{};
+        u64 at{};
+        const std::vector<u8> *bytes{};
+        const std::vector<source_t> *overlays{};
+        u32 memory_word{}, output_word{}, order{};
+        NVxx::texture_layout layout{};
+        gpu_texture made{};
+    };
+    std::vector<consumer> consumers;
+    for (size_t i = 0; i < batch.targets.size(); ++i) {
+        const auto &target = batch.targets[i];
+        const u32 bytes = NVxx::surface_bytes(target.state.format);
+        if (target.overlays.empty() || target.memory.empty() || (bytes != 2 && bytes != 4) ||
+            !storable(target.overlays, target.memory_base))
+            continue;
+        consumers.push_back({false, i, target.memory_base, &target.memory, &target.overlays});
+    }
+    for (size_t i = 0; i < batch.textures.size(); ++i) {
+        const auto &image = batch.textures[i];
+        if (image.overlays.empty() || !storable(image.overlays, image.base)) continue;
+        NVxx::graphics::tex_stage_t stage{};
+        stage.offset = image.key.offset;
+        stage.format = image.key.format;
+        stage.control1 = image.key.control1;
+        stage.image_rect = image.key.image_rect;
+        const NVxx::texture_layout layout = NVxx::layout_of(stage);
+        if (layout.volume || !layout.width || !layout.height || layout.width > 4096 || layout.height > 4096 ||
+            image.bytes.size() < layout.face_bytes * layout.faces ||
+            (layout.linear && layout.pitch < layout.width * layout.texel))
+            continue;
+        u8 byte_of[4]{};
+        switch (layout.color) {
+            case 0x06: case 0x07: case 0x3a: case 0x3b: case 0x3c:
+            case 0x12: case 0x1e: case 0x3f: case 0x40: case 0x41:
+                if (!NVxx::texel_byte_order(layout.color, byte_of)) continue;
+                break;
+            case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11: case 0x1c: case 0x1d:
+                break;
+            default:
+                continue;
+        }
+        consumer made{true, i, image.base, &image.bytes, &image.overlays};
+        made.layout = layout;
+        made.order = static_cast<u32>(byte_of[0]) | static_cast<u32>(byte_of[1]) << 8 | static_cast<u32>(byte_of[2]) << 16 | static_cast<u32>(byte_of[3]) << 24;
+        made.made = make_texture_image(layout.width, layout.height, layout.faces, layout.levels, 0);
+        if (!made.made.image) continue;
+        consumers.push_back(std::move(made));
+    }
+    if (consumers.empty()) return false;
+    u64 words = 0;
+    for (auto &c : consumers) {
+        c.memory_word = static_cast<u32>(words);
+        words += (c.bytes->size() + 3) / 4;
+    }
+    std::vector<std::pair<gpu_surface *, u32>> images;
+    for (const auto &c : consumers)
+        for (const auto &source : *c.overlays) {
+            gpu_surface *read = read_surface(source.state);
+            if (std::none_of(images.begin(), images.end(), [&](const auto &image) { return image.first == read; })) {
+                images.push_back({read, static_cast<u32>(words)});
+                words += static_cast<u64>(read->width) * read->height;
+            }
+        }
+    for (auto &c : consumers) {
+        if (!c.texture) continue;
+        c.output_word = static_cast<u32>(words);
+        for (u32 level = 0; level < c.layout.levels; ++level)
+            words += static_cast<u64>(std::max(c.layout.width >> level, 1u)) * std::max(c.layout.height >> level, 1u) * c.layout.faces;
+    }
+    const auto drop_textures = [&] {
+        for (auto &c : consumers)
+            if (c.made.image) destroy_texture(c.made);
+    };
+    if (words >= (static_cast<u64>(1) << 30)) {
+        drop_textures();
+        return false;
+    }
+    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    create.size = static_cast<VkDeviceSize>(std::max<u64>(words, 1)) * 4;
+    create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo host{};
+    host.usage = VMA_MEMORY_USAGE_AUTO;
+    host.flags = (overlay_check ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                                : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) |
+                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator, &create, &host, &buffer, &allocation, &info) != VK_SUCCESS) {
+        drop_textures();
+        return false;
+    }
+    size_t targets = 0;
+    for (const auto &c : consumers) targets += !c.texture;
+    const std::vector<VkDescriptorSetLayout> set_layouts(1 + targets, overlay_set_layout);
+    std::vector<VkDescriptorSet> sets(set_layouts.size());
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = overlay_pool;
+    allocate.descriptorSetCount = static_cast<u32>(sets.size());
+    allocate.pSetLayouts = set_layouts.data();
+    if (vkAllocateDescriptorSets(ctx->device, &allocate, sets.data()) != VK_SUCCESS) {
+        static bool said = false;
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "\nNVxx_renderer: overlay descriptor pool used up, composing a batch's overlays on the CPU\n");
+        vmaDestroyBuffer(allocator, buffer, allocation);
+        drop_textures();
+        return false;
+    }
+    const VkDescriptorSet set = sets[0];
+    const VkDescriptorBufferInfo whole{buffer, 0, VK_WHOLE_SIZE};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    for (u32 i = 0; i < writes.size(); ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &whole;
+    }
+    vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    u8 *const mapped = static_cast<u8 *>(info.pMappedData);
+    for (const auto &c : consumers) {
+        const size_t length = c.bytes->size();
+        std::memcpy(mapped + static_cast<size_t>(c.memory_word) * 4, c.bytes->data(), length);
+        std::memset(mapped + static_cast<size_t>(c.memory_word) * 4 + length, 0, ((length + 3) & ~static_cast<size_t>(3)) - length);
+    }
+    vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+
+    VkCommandBuffer command = begin_command();
+    std::vector<bool> copied(images.size());
+    for (size_t n = 0; n < images.size(); ++n) {
+        gpu_surface &surface = *images[n].first;
+        if (surface.sixths != scale_one && !resolve_surface(command, surface)) continue;
+        const VkImage image = surface.sixths != scale_one ? surface.resolve : surface.color;
+        VkImageLayout &layout = surface.sixths != scale_one ? surface.resolve_layout : surface.color_layout;
+        image_barrier(command, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.bufferOffset = static_cast<VkDeviceSize>(images[n].second) * 4;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {surface.width, surface.height, 1};
+        vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        image_barrier(command, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        copied[n] = true;
+    }
+    overlay_barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_layout, 0, 1, &set, 0, nullptr);
+    const auto after_compute = [&] {
+        overlay_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    };
+    for (const auto &c : consumers) {
+        const u64 bytes = c.bytes->size();
+        for (const auto &source : *c.overlays) {
+            const gpu_surface *read = read_surface(source.state);
+            const size_t n = static_cast<size_t>(std::find_if(images.begin(), images.end(),
+                                                 [&](const auto &image) { return image.first == read; }) - images.begin());
+            if (!copied[n]) continue;
+            const u64 length = NVxx::surface_span(source.state, read->width, read->height);
+            if (!length || source.base + length > source.memory_size || source.base >= c.at + bytes ||
+                source.base + length <= c.at)
+                continue;
+            const u32 pixel_bytes = NVxx::surface_bytes(source.state.format);
+            overlay_push push{};
+            push.mode = 0;
+            push.memory = c.memory_word;
+            push.memory_bytes = static_cast<u32>(bytes);
+            push.base = static_cast<i32>(static_cast<i64>(source.base) - static_cast<i64>(c.at));
+            push.pixels = images[n].second;
+            push.width = read->width;
+            push.height = read->height;
+            push.pitch = source.state.pitch;
+            push.format = source.state.format & 0xf;
+            push.flags = (source.dithered ? 1u : 0u) | (source.state.type == 2 ? 2u : 0u);
+            if (source.state.type == 2) {
+                const u32 log_u = (source.state.format >> 16) & 0xff, log_v = source.state.format >> 24;
+                const NVxx::swizzle_masks masks = NVxx::swizzle_for(1u << log_u, 1u << log_v);
+                push.mask_x = masks.x;
+                push.mask_y = masks.y;
+            }
+            push.groups = pixel_bytes == 4 ? read->width : (read->width + 1) / 2;
+            dispatch_overlay(command, push, push.groups, push.height);
+            after_compute();
+        }
+    }
+    bool decoded = false;
+    for (auto &c : consumers) {
+        if (!c.texture) continue;
+        u32 out = c.output_word;
+        for (u32 face = 0; face < c.layout.faces; ++face) {
+            u32 read = static_cast<u32>(c.layout.face_bytes * face);
+            for (u32 level = 0; level < c.layout.levels; ++level) {
+                const u32 w = std::max(c.layout.width >> level, 1u), h = std::max(c.layout.height >> level, 1u);
+                overlay_push push{};
+                push.mode = 2;
+                push.memory = c.memory_word;
+                push.memory_bytes = static_cast<u32>(c.bytes->size());
+                push.base = static_cast<i32>(read);
+                push.pixels = out;
+                push.width = w;
+                push.height = h;
+                push.pitch = c.layout.pitch;
+                push.format = c.layout.color;
+                push.flags = c.layout.linear ? 0u : 2u;
+                const NVxx::swizzle_masks masks = NVxx::swizzle_for(w, h);
+                push.mask_x = masks.x;
+                push.mask_y = masks.y;
+                push.order = c.order;
+                dispatch_overlay(command, push, w, h);
+                read += static_cast<u32>(c.layout.level_bytes(level));
+                out += w * h;
+            }
+        }
+        decoded = true;
+    }
+    if (decoded) {
+        overlay_barrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        for (auto &c : consumers) {
+            if (!c.texture) continue;
+            image_barrier(command, c.made.image, VK_IMAGE_ASPECT_COLOR_BIT, c.made.layout,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            const std::vector<VkBufferImageCopy> copies = texture_copies(
+                c.layout.width, c.layout.height, c.layout.faces, c.layout.levels, 0, static_cast<VkDeviceSize>(c.output_word) * 4);
+            vkCmdCopyBufferToImage(command, buffer, c.made.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   static_cast<u32>(copies.size()), copies.data());
+            image_barrier(command, c.made.image, VK_IMAGE_ASPECT_COLOR_BIT, c.made.layout,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+    submit_transfer(command);
+    composing.buffer = buffer;
+    composing.allocation = allocation;
+    composing.mapped = mapped;
+    composing.set = set;
+    size_t next_set = 1;
+    for (auto &c : consumers) {
+        if (c.texture) {
+            texture_on_gpu[c.index] = 1;
+            composing.texture_words.push_back({c.index, c.memory_word, c.output_word});
+            composing.textures.push_back({batch.textures[c.index].key, std::exchange(c.made, gpu_texture{})});
+        } else {
+            target_on_gpu[c.index] = 1;
+            composing.targets.push_back({c.index, c.memory_word, static_cast<u32>(c.bytes->size()), sets[next_set++], {}});
+        }
+    }
+    return true;
+}
+
+bool NVxx_renderer::load_composed_target(size_t index, const NVxx::render_batch::target &target, gpu_surface &surface,
+                                         composed_target &composed, VkCommandBuffer &loads) {
+    const u32 bytes = surface_pixel_bytes(surface.format);
+    const u32 pitch = target.memory_pitch;
+    if (!bytes || pitch < surface.width * bytes) return false;
+    const bool swizzled = target.memory_type == 2;
+    const u64 size = swizzled ? static_cast<u64>(pitch) * target.height : composed.memory_bytes;
+    const u64 row = static_cast<u64>(surface.width) * bytes;
+    const u32 rows = size < row ? 0 : static_cast<u32>(std::min<u64>(surface.height, (size - row) / pitch + 1));
+    if (surface.sixths != scale_one && !make_resolve_image(surface)) return false;
+    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    create.size = static_cast<VkDeviceSize>(surface.width) * surface.height * 4;
+    create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo where{};
+    where.usage = VMA_MEMORY_USAGE_AUTO;
+    if (overlay_check) where.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer out{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator, &create, &where, &out, &allocation, &info) != VK_SUCCESS) return false;
+    const VkDescriptorSet set = composed.set;
+    const std::array<VkDescriptorBufferInfo, 2> infos{{{composing.buffer, 0, VK_WHOLE_SIZE}, {out, 0, VK_WHOLE_SIZE}}};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    for (u32 i = 0; i < writes.size(); ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    if (!loads) {
+        loads = begin_command();
+        overlay_barrier(loads, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    overlay_push push{};
+    push.mode = 1;
+    push.memory = composed.memory_word;
+    push.memory_bytes = composed.memory_bytes;
+    push.width = surface.width;
+    push.height = surface.height;
+    push.pitch = pitch;
+    push.format = surface.format & 0xf;
+    push.rows = rows;
+    if (swizzled) {
+        const u32 log_u = (target.state.format >> 16) & 0xff, log_v = target.state.format >> 24;
+        const NVxx::swizzle_masks masks = NVxx::swizzle_for(1u << log_u, 1u << log_v);
+        push.flags = 2;
+        push.mask_x = masks.x;
+        push.mask_y = masks.y;
+    }
+    vkCmdBindPipeline(loads, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_pipeline);
+    vkCmdBindDescriptorSets(loads, VK_PIPELINE_BIND_POINT_COMPUTE, overlay_layout, 0, 1, &set, 0, nullptr);
+    dispatch_overlay(loads, push, surface.width, surface.height);
+    overlay_barrier(loads, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT);
+    const VkImage image = surface.sixths != scale_one ? surface.resolve : surface.color;
+    VkImageLayout &layout = surface.sixths != scale_one ? surface.resolve_layout : surface.color_layout;
+    image_barrier(loads, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const u32 layers = surface.sixths != scale_one ? 1 : eye_layers();
+    std::array<VkBufferImageCopy, 2> copies{};
+    for (u32 layer = 0; layer < layers; ++layer) {
+        copies[layer].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1};
+        copies[layer].imageExtent = {surface.width, surface.height, 1};
+    }
+    vkCmdCopyBufferToImage(loads, out, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, layers, copies.data());
+    if (surface.sixths != scale_one) {
+        image_barrier(loads, surface.resolve, VK_IMAGE_ASPECT_COLOR_BIT, surface.resolve_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        image_barrier(loads, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        std::array<VkImageBlit, 2> blits{};
+        for (u32 eye = 0; eye < eye_layers(); ++eye) {
+            VkImageBlit &blit = blits[eye];
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, eye, 1};
+            blit.srcOffsets[1] = {static_cast<i32>(surface.width), static_cast<i32>(surface.height), 1};
+            blit.dstOffsets[1] = {static_cast<i32>(scaled(surface.width, surface.sixths)), static_cast<i32>(scaled(surface.height, surface.sixths)), 1};
+        }
+        vkCmdBlitImage(loads, surface.resolve, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.color,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, eye_layers(), blits.data(), VK_FILTER_NEAREST);
+    } else {
+        image_barrier(loads, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    composing.loads.push_back({index, out, allocation, info.pMappedData});
+    return true;
+}
+
+void NVxx_renderer::release_compose() {
+    const auto release_buffer = [&](VkBuffer buffer, void *allocation) {
+        if (!submissions.empty()) submissions.back().staging.emplace_back(buffer, allocation);
+        else vmaDestroyBuffer(allocator, buffer, static_cast<VmaAllocation>(allocation));
+    };
+    const auto release_set = [&](VkDescriptorSet set) {
+        if (!submissions.empty()) submissions.back().overlay_sets.push_back(set);
+        else vkFreeDescriptorSets(ctx->device, overlay_pool, 1, &set);
+    };
+    if (composing.buffer) {
+        release_buffer(composing.buffer, composing.allocation);
+        release_set(composing.set);
+    }
+    for (const auto &composed : composing.targets) release_set(composed.set);
+    for (const auto &load : composing.loads) release_buffer(load.buffer, load.allocation);
+    auto textures = std::move(composing.textures);
+    composing = {};
+    composing.textures = std::move(textures);
+}
+
+void NVxx_renderer::drop_composed_textures() {
+    for (auto &[key, texture] : composing.textures)
+        if (texture.image || texture.view) defer_destroy([this, old = texture]() mutable { destroy_texture(old); });
+    composing.textures.clear();
+}
+
+static void overlay_compare(const char *what, u32 address, const u8 *cpu, const u8 *gpu, size_t bytes, u64 &checked,
+                            u64 &mismatches) {
+    ++checked;
+    size_t first = bytes, count = 0;
+    for (size_t i = 0; i < bytes; ++i)
+        if (cpu[i] != gpu[i]) {
+            if (first == bytes) first = i;
+            ++count;
+        }
+    if (!count) return;
+    if (++mismatches <= 32)
+        std::fprintf(stderr, "\n[overlay-check] %s %08x: %zu of %zu bytes differ, first at +%zx (cpu %02x, gpu %02x)\n", what,
+                     address, count, bytes, first, cpu[first], gpu[first]);
+}
+
+void NVxx_renderer::check_composed(NVxx::render_batch &batch, std::vector<std::vector<u8>> &cpu_targets,
+                                   const std::vector<std::vector<u8>> &cpu_textures) {
+    finish_render();
+    vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(composing.allocation), 0, VK_WHOLE_SIZE);
+    const u8 *const gpu = static_cast<const u8 *>(composing.mapped);
+    for (auto &composed : composing.targets) {
+        overlay_compare("target memory", batch.targets[composed.target].state.color_offset, cpu_targets[composed.target].data(),
+                        gpu + static_cast<size_t>(composed.memory_word) * 4, composed.memory_bytes, overlay_checked, overlay_mismatches);
+        composed.checked = std::move(cpu_targets[composed.target]);
+    }
+    for (const auto &composed : composing.texture_words) {
+        const auto &image = batch.textures[composed.texture];
+        const std::vector<u8> &bytes = cpu_textures[composed.texture];
+        overlay_compare("texture memory", image.key.offset, bytes.data(), gpu + static_cast<size_t>(composed.memory_word) * 4,
+                        bytes.size(), overlay_checked, overlay_mismatches);
+        NVxx::graphics::tex_stage_t stage{};
+        stage.offset = image.key.offset;
+        stage.format = image.key.format;
+        stage.control1 = image.key.control1;
+        stage.image_rect = image.key.image_rect;
+        const NVxx::texture_layout layout = NVxx::layout_of(stage);
+        size_t out = static_cast<size_t>(composed.output_word) * 4;
+        for (u32 face = 0; face < layout.faces; ++face) {
+            size_t read = layout.face_bytes * face;
+            for (u32 level = 0; level < layout.levels; ++level) {
+                const u32 w = std::max(layout.width >> level, 1u), h = std::max(layout.height >> level, 1u);
+                std::vector<u8> pixels(static_cast<size_t>(w) * h * 4);
+                if (NVxx::decode_texels(layout.color, layout.linear, layout.pitch, bytes.data() + read, w, h, nullptr, 0,
+                                        pixels.data()))
+                    overlay_compare("texture texels", image.key.offset, pixels.data(), gpu + out, pixels.size(), overlay_checked,
+                                    overlay_mismatches);
+                read += layout.level_bytes(level);
+                out += pixels.size();
+            }
+        }
+    }
+}
+
+void NVxx_renderer::check_composed_loads(NVxx::render_batch &batch) {
+    finish_render();
+    for (const auto &load : composing.loads) {
+        const auto composed = std::find_if(composing.targets.begin(), composing.targets.end(),
+                                           [&](const composed_target &t) { return t.target == load.target; });
+        const auto &target = batch.targets[load.target];
+        gpu_surface *surface = get_surface(target.state);
+        if (composed == composing.targets.end() || composed->checked.empty() || !surface || !load.mapped) continue;
+        std::vector<u8> rows = composed->checked;
+        const u32 bytes = surface_pixel_bytes(surface->format);
+        if (target.memory_type == 2) {
+            const u32 log_u = (target.state.format >> 16) & 0xff, log_v = target.state.format >> 24;
+            rows.assign(static_cast<size_t>(target.memory_pitch) * target.height, 0);
+            NVxx::unswizzle_rect(composed->checked.data(), NVxx::swizzle_for(1u << log_u, 1u << log_v), target.width,
+                                 target.height, NVxx::surface_bytes(target.state.format), rows.data(), target.memory_pitch);
+        }
+        std::vector<u32> pixels(static_cast<size_t>(surface->width) * surface->height, 0xff000000u);
+        for (u32 y = 0; y < surface->height; ++y) {
+            const size_t row = static_cast<size_t>(y) * target.memory_pitch;
+            if (row + static_cast<size_t>(surface->width) * bytes > rows.size()) break;
+            rgba_row_from_surface(surface->format, bytes, rows.data() + row, surface->width, pixels.data() + static_cast<size_t>(y) * surface->width);
+        }
+        vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(load.allocation), 0, VK_WHOLE_SIZE);
+        overlay_compare("target pixels", target.state.color_offset, reinterpret_cast<const u8 *>(pixels.data()),
+                        static_cast<const u8 *>(load.mapped), pixels.size() * 4, overlay_checked, overlay_mismatches);
+    }
+}
+
+void NVxx_renderer::read_targets(NVxx::render_batch &batch, std::shared_ptr<std::vector<NVxx::stored_target>> stores) {
+    if (!initialized || batch.targets.empty()) return;
+    finish_render();
+    recording_readbacks = std::make_shared<readback_set>();
+    recording_readbacks->stores = std::move(stores);
+    const auto set = recording_readbacks;
+    VkCommandBuffer command = begin_command();
+    record_readbacks(batch, command);
+    render_ready = nullptr;
+    recording_readbacks.reset();
+    submit_and_wait(command);
+    convert_readbacks(*set);
+}
+
+void NVxx_renderer::convert_readbacks(readback_set &set) {
+    static constexpr i32 bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    auto &stores = *set.stores;
+    for (auto &copy : set.targets) {
+        const bool dither = copy.dithered && copy.bytes == 2;
+        const size_t count = static_cast<size_t>(copy.width) * copy.height;
+        vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(copy.allocation), 0, count * 4);
+        const u32 *const image = static_cast<const u32 *>(copy.mapped);
+        NVxx::stored_target stored{copy.state, copy.width, copy.height, copy.bytes, {}, {}};
+        stored.rows.resize(count * copy.bytes);
+        if (copy.bytes == 2) {
+            static const auto levels = [] {
+                std::array<std::array<std::array<u8, 256>, 17>, 2> table{};
+                for (u32 cell = 0; cell < 17; ++cell)
+                    for (u32 v = 0; v < 256; ++v) {
+                        const auto scale = [&](u32 maximum) {
+                            return cell == 16 ? (v * maximum + 127) / 255
+                                              : std::min(maximum, (v * maximum * 32 + (2 * cell + 1) * 255) / (255 * 32));
+                        };
+                        table[0][cell][v] = static_cast<u8>(scale(31));
+                        table[1][cell][v] = static_cast<u8>(scale(63));
+                    }
+                return table;
+            }();
+            const u32 color = copy.state.format & 0xf;
+            const bool r5g6b5 = color == 3;
+            const u16 spare = color == 2 ? 0x8000 : 0;
+            for (u32 y = 0; y < copy.height; ++y) {
+                const u32 *source = image + static_cast<size_t>(y) * copy.width;
+                u8 *row = stored.rows.data() + static_cast<size_t>(y) * copy.width * 2;
+                for (u32 x = 0; x < copy.width; ++x) {
+                    const u32 cell = dither ? static_cast<u32>(bayer[y & 3][x & 3]) : 16;
+                    const auto &five = levels[0][cell];
+                    const u32 rgba = source[x];
+                    const u32 r = five[rgba & 0xff], b = five[rgba >> 16 & 0xff];
+                    const u16 value = r5g6b5 ? static_cast<u16>(r << 11 | levels[1][cell][rgba >> 8 & 0xff] << 5 | b)
+                                             : static_cast<u16>(spare | r << 10 | five[rgba >> 8 & 0xff] << 5 | b);
+                    std::memcpy(row + static_cast<size_t>(x) * 2, &value, 2);
+                }
+            }
+        } else {
+            // The 32-bit formats: the top byte is alpha, its half with the X1A7 formats, or the spare bits.
+            u32 *const out = reinterpret_cast<u32 *>(stored.rows.data());
+            const auto convert = [&](auto top) {
+                for (size_t i = 0; i < count; ++i) {
+                    const u32 rgba = image[i];
+                    out[i] = top(rgba) | (rgba & 0xff00u) | (rgba & 0xffu) << 16 | (rgba >> 16 & 0xffu);
+                }
+            };
+            switch (copy.state.format & 0xf) {
+                case 4: convert([](u32) { return 0u; }); break;
+                case 5: convert([](u32) { return 0xff000000u; }); break;
+                case 6: convert([](u32 rgba) { return (rgba >> 25) << 24; }); break;
+                case 7: convert([](u32 rgba) { return 0x80000000u | (rgba >> 25) << 24; }); break;
+                default: convert([](u32 rgba) { return rgba & 0xff000000u; }); break;
+            }
+        }
+        if (set.full_precision) stored.rgba.assign(image, image + count);
+        stores.push_back(std::move(stored));
+        spare_readbacks.push_back(copy);
+    }
+    set.targets.clear();
+}
+#endif

@@ -20,13 +20,25 @@
       }
     },
     {
+      "name": "macos-release-xbox",
+      "displayName": "macOS Release (Xbox)",
+      "inherits": "macos-release",
+      "binaryDir": "${sourceDir}/cmake-build-macos-release-xbox",
+      "cacheVariables": {
+        "EMUSYNE_CORES": "xbox",
+        "EMUSYNE_PRODUCT_ID": "emusyne-xbox",
+        "EMUSYNE_PRODUCT_NAME": "Emusyne Xbox",
+        "BUILD_TESTING": "OFF"
+      }
+    },
+    {
       "name": "macos-asan",
       "displayName": "macOS ASan",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/cmake-build-macos-asan",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "JOCASTA_ASAN": "ON"
+        "EMUSYNE_ASAN": "ON"
       }
     },
     {
@@ -46,7 +58,19 @@
       "binaryDir": "${sourceDir}/cmake-build-windows-clang-mingw-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/windows-clang-mingw.cmake",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": "-s"
+      }
+    },
+    {
+      "name": "windows-clang-mingw-relsym",
+      "displayName": "Windows clang-mingw Release (symbols, unstripped)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/cmake-build-windows-clang-mingw-relsym",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/windows-clang-mingw.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": ""
       }
     },
     {
@@ -56,7 +80,8 @@
       "binaryDir": "${sourceDir}/cmake-build-linux-x64-debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "JOCASTA_BUILD_GUI": "ON"
+        "EMUSYNE_BUILD_GUI": "ON",
+        "EMUSYNE_BUILD_VULKAN": "ON"
       }
     },
     {
@@ -66,7 +91,8 @@
       "binaryDir": "${sourceDir}/cmake-build-linux-x64-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "JOCASTA_BUILD_GUI": "ON"
+        "EMUSYNE_BUILD_GUI": "ON",
+        "EMUSYNE_BUILD_VULKAN": "ON"
       }
     },
     {
@@ -111,7 +137,7 @@
       },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "JOCASTA_DREAMCAST": "ON"
+        "EMUSYNE_DREAMCAST": "ON"
       }
     },
     {
@@ -124,7 +150,7 @@
       "inherits": "dreamcast-debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "JOCASTA_DREAMCAST": "ON"
+        "EMUSYNE_DREAMCAST": "ON"
       },
       "environment": {
         "KOS_CFLAGS": " -O2 -fno-PIC -fno-PIE -fomit-frame-pointer -m4-single -ml -mfsrra -mfsca -ffunction-sections -fdata-sections -matomic-model=soft-gusa -ftls-model=local-exec -D__DREAMCAST__ -I/opt/toolchains/dc/kos/include -I/opt/toolchains/dc/kos/kernel/arch/dreamcast/include -I/opt/toolchains/dc/kos/addons/include/ -I/opt/toolchains/dc/kos-ports/include -D_arch_dreamcast -D_arch_sub_pristine -Wall",

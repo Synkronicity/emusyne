@@ -1,0 +1,1596 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#include <WinHvPlatform.h>
+#include "whp_runtime.h"
+#include "whp_code_memory.h"
+#include "whp_stage1.h"
+#include "whp_profile_stack.h"
+#include "helpers/console_diagnostics.h"
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <chrono>
+#include <string>
+#include <algorithm>
+#include <atomic>
+#include <vector>
+#include <cpuid.h>
+#include <x86intrin.h>
+
+extern "C" {
+__attribute__((weak)) volatile unsigned char x86_guest_ts = 0;
+}
+
+namespace whp {
+bool capture_environment();
+bool attach_crt_thread();
+bool install_stdio_service();
+bool install_time_service();
+bool install_sync_service();
+bool install_lifetime_service();
+extern "C" void whp_guest_entry();
+extern "C" void whp_payload_return();
+extern "C" void whp_page_fault();
+extern "C" void whp_divide_error();
+extern "C" void whp_general_protection();
+extern "C" void whp_debug_trap();
+extern "C" void whp_x87_error();
+extern "C" void whp_simd_error();
+extern "C" void whp_device_not_available();
+extern "C" void whp_unhandled();
+extern "C" void whp_timer_interrupt();
+extern "C" void whp_wake_interrupt();
+extern "C" void whp_spurious_interrupt();
+extern "C" void whp_service_exit();
+extern "C" void whp_service_return();
+extern "C" void whp_service_return_flush();
+extern "C" int whp_host_call(unsigned id, void *request);
+
+namespace {
+constexpr size_t pool_bytes = 64ull << 20;
+constexpr size_t arena_bytes = 4ull << 20;
+struct span {
+    uintptr_t address{};
+    size_t bytes{};
+    uint64_t physical{};
+    bool writable{}, executable{};
+};
+struct runtime {
+    WHV_PARTITION_HANDLE partition{};
+    bool vp{}, initialized{}, running{};
+    bool large_backing{true};
+    DWORD owner{}; bool thread_attached{};
+    unsigned char *pool{}, *arena{};
+    uint64_t next_physical{0x01000000};
+    std::array<span, 4096> spans{};
+    size_t span_count{};
+    stage1_tables tables{};
+    void *fault_opaque{};
+    fault_handler fault{};
+    struct fault_snapshot {
+        std::array<uint64_t, 16> gpr{};
+        uint64_t pc{}, flags{}, error{}, address{};
+    } last_fault{};
+    bool has_fault{}, last_fault_handled{}, in_fault{};
+    std::array<host_service_handler, 32> services{};
+    uint64_t entries{}, faults{}, services_called{}, mappings{}, fills{}, fill_bytes{};
+    uint64_t service_flushes{};
+} state;
+uint64_t vm_generation{};
+uint64_t entries_ever{};
+volatile uint64_t progress_marks{};
+void forget_vm();
+uint64_t backing_physical(uintptr_t address, size_t bytes) {
+    constexpr uint64_t large_mask = (1ull << 21) - 1;
+    return state.next_physical + (state.large_backing && bytes > large_mask
+        ? ((address - state.next_physical) & large_mask) : 0);
+}
+struct resident_profile {
+    bool configured{}, stacks{};
+    FILE *file{}, *frames{}, *services{};
+    struct service_totals { uint64_t count{}, host_ns{}, max_host_ns{}; };
+    std::array<service_totals, 32> service_frame{};
+    uint64_t first{}, last{UINT64_MAX}, samples{};
+    DWORD period{10};
+    void configure() {
+        if (configured) return;
+        configured = true;
+        if (const char *value = std::getenv("WHP_PROFILE_STACKS")) stacks = std::strcmp(value, "1") == 0;
+        const char *path = std::getenv("WHP_PROFILE_CSV");
+        if (const char *v = std::getenv("WHP_PROFILE_FIRST_FRAME")) first = std::strtoull(v, nullptr, 10);
+        if (const char *v = std::getenv("WHP_PROFILE_LAST_FRAME")) last = std::strtoull(v, nullptr, 10);
+        if (const char *v = std::getenv("WHP_PROFILE_PERIOD_MS")) {
+            const unsigned long ms = std::strtoul(v, nullptr, 10);
+            period = ms ? static_cast<DWORD>(ms) : 1;
+            // Threadpool timers tick at the system timer resolution (~15.6 ms by default).
+            if (period < 16)
+                if (HMODULE winmm = LoadLibraryW(L"winmm.dll"))
+                    if (auto begin = reinterpret_cast<UINT(WINAPI *)(UINT)>(
+                            reinterpret_cast<void *>(GetProcAddress(winmm, "timeBeginPeriod"))))
+                        begin(1);
+        }
+        if (path && *path) {
+            file = std::fopen(path, "w");
+            if (!file) std::fprintf(stderr, "[whp-profile] cannot open %s\n", path);
+            else {
+                std::fprintf(file, "# image_base=0x%llx period_ms=%lu; wall-time cancellation samples, not on-core CPU samples\n",
+                    (unsigned long long)reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)), (unsigned long)period);
+                std::fprintf(file, "frame,rip,rsp,in_fault,unix_ns%s\n", stacks ? ",stack_stop,stack_rips" : "");
+            }
+        }
+        if (const char *stats = std::getenv("WHP_PROFILE_STATS_CSV"); stats && *stats) {
+            frames = std::fopen(stats, "w");
+            services = std::fopen((std::string(stats) + ".services.csv").c_str(), "w");
+            if (!frames || !services) {
+                std::fprintf(stderr, "[whp-profile] cannot open frame/service stats for %s\n", stats);
+                if (frames) std::fclose(frames);
+                if (services) std::fclose(services);
+                frames = services = nullptr;
+            } else {
+                std::fprintf(frames, "frame,completed,result,resident_faults,mapped_pages,host_services,table_bytes_added,vp_loop_wall_ns\n");
+                std::fprintf(services, "frame,service_id,count,host_ns,max_host_ns\n");
+            }
+        }
+    }
+    bool enabled(uint64_t frame) const { return file && frame >= first && frame < last; }
+    bool stats_enabled(uint64_t frame) const { return frames && frame >= first && frame < last; }
+    void close() {
+        if (file) { std::fclose(file); std::fprintf(stderr, "[whp-profile] samples=%llu\n", (unsigned long long)samples); }
+        if (frames) std::fclose(frames);
+        if (services) std::fclose(services);
+        *this = {};
+    }
+} profile;
+uint64_t profile_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()) .count());
+}
+struct frame_measurement {
+    bool active{}, completed{};
+    int result{};
+    uint64_t frame{}, faults{}, mappings{}, services{}, table_bytes{}, started{};
+    frame_measurement() : active(profile.stats_enabled(state.entries)) {
+        if (!active) return;
+        frame = state.entries; faults = state.faults; mappings = state.mappings;
+        services = state.services_called; table_bytes = state.tables.used_bytes();
+        profile.service_frame = {};
+        started = profile_now_ns();
+    }
+    void note_service(size_t id, uint64_t start) {
+        if (!active) return;
+        const uint64_t elapsed = profile_now_ns() - start;
+        auto &totals = profile.service_frame[id];
+        ++totals.count; totals.host_ns += elapsed;
+        if (elapsed > totals.max_host_ns) totals.max_host_ns = elapsed;
+    }
+    ~frame_measurement() {
+        if (!active) return;
+        const uint64_t elapsed = profile_now_ns() - started;
+        std::fprintf(profile.frames, "%llu,%u,%d,%llu,%llu,%llu,%llu,%llu\n",
+            (unsigned long long)frame, unsigned(completed), result,
+            (unsigned long long)(state.faults - faults),
+            (unsigned long long)(state.mappings - mappings),
+            (unsigned long long)(state.services_called - services),
+            (unsigned long long)(state.tables.used_bytes() - table_bytes),
+            (unsigned long long)elapsed);
+        for (size_t id = 0; id < profile.service_frame.size(); ++id) {
+            const auto &totals = profile.service_frame[id];
+            if (totals.count) std::fprintf(profile.services, "%llu,%zu,%llu,%llu,%llu\n",
+                (unsigned long long)frame, id, (unsigned long long)totals.count,
+                (unsigned long long)totals.host_ns, (unsigned long long)totals.max_host_ns);
+        }
+    }
+};
+bool ok(HRESULT rc, const char *operation) {
+    if (SUCCEEDED(rc)) return true;
+    std::fprintf(stderr, "[whp] %s failed: HRESULT=%08lx\n", operation, static_cast<unsigned long>(rc));
+    return false;
+}
+bool set_scalar(WHV_REGISTER_NAME name, uint64_t value) {
+    WHV_REGISTER_VALUE v{}; v.Reg64 = value;
+    return ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v), "set register");
+}
+bool set_segment(WHV_REGISTER_NAME name, uint64_t base, uint32_t limit, uint16_t selector, uint16_t attributes) {
+    WHV_REGISTER_VALUE v{};
+    v.Segment.Base = base; v.Segment.Limit = limit;
+    v.Segment.Selector = selector; v.Segment.Attributes = attributes;
+    return ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v), "set segment");
+}
+bool set_table(WHV_REGISTER_NAME name, uint64_t base, uint16_t limit) {
+    WHV_REGISTER_VALUE v{}; v.Table.Base = base; v.Table.Limit = limit;
+    return ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v), "set table");
+}
+bool range(uintptr_t address, size_t bytes) {
+    return bytes && !((address | bytes) & 4095) && address < (1ull << 47) && bytes <= (1ull << 47) - address;
+}
+const span *find_span(uintptr_t address, size_t bytes) {
+    if (!bytes) return nullptr;
+    for (size_t i = 0; i != state.span_count; ++i) {
+        const auto &s = state.spans[i];
+        if (address >= s.address && address - s.address < s.bytes && bytes <= s.bytes - (address - s.address))
+            return &s;
+    }
+    return nullptr;
+}
+#pragma pack(push, 1)
+struct idt_gate { uint16_t lo, selector; uint8_t ist, attr; uint16_t mid; uint32_t hi, zero; };
+#pragma pack(pop)
+static_assert(sizeof(idt_gate) == 16);
+void gate(unsigned vector, const void *handler, uint8_t ist = 1) {
+    const auto address = reinterpret_cast<uintptr_t>(handler);
+    const idt_gate value{uint16_t(address), 8, ist, 0x8e, uint16_t(address >> 16), uint32_t(address >> 32), 0};
+    std::memcpy(state.arena + 0x1000 + vector * sizeof(value), &value, sizeof(value));
+}
+
+// MONITORX/MWAITX: the store itself wakes the waiter, with no VM exit.
+constexpr unsigned dynamic_service = 18;
+struct dynamic_timer_state {
+    alignas(64) volatile uint64_t target{};
+    alignas(64) volatile LONG fired{};
+    volatile LONG stop{};
+    int64_t offset{};
+    uint64_t hz{};
+    bool mwaitx{};
+    volatile bool guest_calibrated{};
+    HANDLE thread{};
+    timer_handler handler{};
+    void *opaque{};
+    uint64_t grace{};
+    uint64_t stops{}, handled{}, stale{}, waits{};
+} dynamic;
+// The local APIC register page relocated to the top of the VP's guest-physical space, 36 bits:
+// the hypervisor rejects an APIC base at 64 GB.
+constexpr uint64_t apic_physical = (1ull << 36) - 4096;
+constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_spurious_vector = 0xFF;
+struct resident_timer_state {
+    volatile uint32_t *regs{};
+    uint64_t apic_hz{};
+    uint64_t ticks_per_counter32{};
+    timer_handler handler{};
+    void *opaque{};
+    timer_handler wake_handler{};
+    void *wake_opaque{};
+    bool configured{};
+    volatile uint64_t armed{};
+    volatile uint64_t nap_until{};
+    resident_timer_stats stats{};
+} apic;
+int tables_busy = 0;
+struct tables_guard {
+    tables_guard() { __atomic_add_fetch(&tables_busy, 1, __ATOMIC_RELAXED); asm volatile("" ::: "memory"); }
+    ~tables_guard() { asm volatile("" ::: "memory"); __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED); }
+};
+struct checkpoint_state {
+    uint64_t page{};
+    checkpoint_handler handler{};
+    void *opaque{};
+    volatile bool armed{};
+    uint64_t arms{}, hits{};
+} checkpoint;
+struct wait_request { uint64_t counter; uint64_t host; uint32_t calibrate; };
+uint64_t host_to_guest(uint64_t host) { return host + static_cast<uint64_t>(dynamic.offset); }
+__attribute__((target("mwaitx")))
+void monitor_wait(const volatile uint64_t *word, uint64_t seen, uint64_t ticks) {
+    _mm_monitorx(const_cast<uint64_t *>(word), 0, 0);
+    if (*word != seen) return;
+    // ECX bit 1 enables the EBX timeout, counted at the TSC rate; EAX 0 asks for C1.
+    _mm_mwaitx(2, 0, static_cast<unsigned>(std::min<uint64_t>(ticks, 0xffffffffu)));
+}
+void wait_for_change(const volatile uint64_t *word, uint64_t seen, uint64_t ticks) {
+    if (dynamic.mwaitx) { monitor_wait(word, seen, ticks); return; }
+    const uint64_t end = __rdtsc() + ticks;
+    const uint64_t coarse = dynamic.hz / 400;
+    while (*word == seen) {
+        const uint64_t now = __rdtsc();
+        if (now >= end) return;
+        if (end - now > coarse) SwitchToThread();
+        else _mm_pause();
+    }
+}
+// Waitable timers wake 0.5-1.5 ms late.
+void host_wait_until(uint64_t counter) {
+    static volatile uint64_t never_written{};
+    static thread_local HANDLE coarse{};
+    for (;;) {
+        const uint64_t now = host_to_guest(__rdtsc());
+        if (now >= counter) return;
+        const uint64_t remaining = counter - now, margin = dynamic.hz / 500;
+        if (remaining > margin) {
+            if (!coarse) coarse = CreateWaitableTimerExW(nullptr, nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(
+                static_cast<unsigned __int128>(remaining - margin) * 10'000'000 / dynamic.hz);
+            if (coarse && due.QuadPart < 0 && SetWaitableTimer(coarse, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(coarse, INFINITE);
+                continue;
+            }
+        }
+        wait_for_change(&never_written, 0, std::min(remaining, margin));
+    }
+}
+DWORD WINAPI dynamic_timer_thread(void *) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    const uint64_t idle = std::max<uint64_t>(1, dynamic.hz / 1000);
+    while (!dynamic.stop) {
+        const uint64_t target = dynamic.target;
+        if (!target || dynamic.fired) { wait_for_change(&dynamic.target, target, idle); continue; }
+        const uint64_t now = host_to_guest(__rdtsc()), due = target + dynamic.grace;
+        if (now < due) { wait_for_change(&dynamic.target, target, due - now); continue; }
+        if (InterlockedCompareExchange64(reinterpret_cast<volatile LONG64 *>(&dynamic.target), 0,
+                static_cast<LONG64>(target)) != static_cast<LONG64>(target)) continue;
+        InterlockedExchange(&dynamic.fired, 1);
+        ++dynamic.stops;
+        WHvCancelRunVirtualProcessor(state.partition, 0, 0);
+    }
+    return 0;
+}
+int dynamic_wait_invoke(void *, void *request) noexcept {
+    auto &r = *static_cast<wait_request *>(request);
+    if (r.calibrate) { r.host = __rdtsc(); return 0; }
+    ++dynamic.waits;
+    dynamic.target = 0;
+    host_wait_until(static_cast<wait_request *>(request)->counter);
+    return 0;
+}
+bool calibrate_counter() {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(0x80000007, &a, &b, &c, &d) || !(d & (1u << 8))) {
+        std::fprintf(stderr, "[whp-hybrid] the TSC is not invariant\n");
+        return false;
+    }
+    dynamic.mwaitx = __get_cpuid(0x80000001, &a, &b, &c, &d) && (c & (1u << 29));
+    LARGE_INTEGER frequency{}, q0{}, q1{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&q0);
+    const uint64_t t0 = __rdtsc();
+    Sleep(100);
+    QueryPerformanceCounter(&q1);
+    const uint64_t t1 = __rdtsc();
+    dynamic.hz = static_cast<uint64_t>(static_cast<unsigned __int128>(t1 - t0) *
+        static_cast<uint64_t>(frequency.QuadPart) / static_cast<uint64_t>(q1.QuadPart - q0.QuadPart));
+    // The stopped VP's TSC register is the counter its RDTSC reads.
+    WHV_REGISTER_NAME name = WHvX64RegisterTsc;
+    WHV_REGISTER_VALUE value{};
+    const uint64_t before = __rdtsc();
+    if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value), "read VP TSC"))
+        return false;
+    const uint64_t after = __rdtsc();
+    dynamic.offset = static_cast<int64_t>(value.Reg64 - (before / 2 + after / 2));
+    uint64_t grace_us = 20;
+    if (const char *value = std::getenv("WHP_DYNAMIC_GRACE_US")) grace_us = std::strtoull(value, nullptr, 10);
+    dynamic.grace = dynamic.hz * grace_us / 1'000'000;
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp-hybrid] counter=TSC %.6f MHz offset=%lld wait=%s grace=%llu us\n",
+                     dynamic.hz / 1e6, static_cast<long long>(dynamic.offset),
+                     dynamic.mwaitx ? "mwaitx" : "spin", static_cast<unsigned long long>(grace_us));
+    return dynamic.hz != 0;
+}
+}
+void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us) {
+    wait_for_change(word, seen, std::max<uint64_t>(1, dynamic.hz * us / 1'000'000));
+}
+extern "C" {
+uint64_t whp_checkpoint_va = 0;
+uint64_t whp_checkpoint_return = 0;
+void whp_checkpoint_flush();
+extern const uint32_t whp_c_mxcsr;
+const uint32_t whp_c_mxcsr = 0x1F80;
+}
+
+static bool vp_fsgsbase{};
+bool fsgsbase() { return vp_fsgsbase; }
+bool claim_low_va() {
+    static bool claimed{};
+    if (claimed) return true;
+    constexpr uintptr_t low = 64ull << 30, shared_granule = 0x7ffe0000, above = 0x7fff0000;
+    const auto shared = [](uintptr_t page) { return page == 0x7ffe0 || page == 0x7ffe8; };
+    for (size_t i = 0; i != state.span_count; ++i)
+        if (state.spans[i].address < low && !(state.spans[i].bytes == 4096 && shared(state.spans[i].address >> 12)))
+            return false;
+    // The shared pages' 64 KiB granule: nothing else can be placed in it.
+    void *const below = VirtualAlloc(reinterpret_cast<void *>(0x10000), shared_granule - 0x10000,
+                                     MEM_RESERVE, PAGE_NOACCESS);
+    void *const rest = below ? VirtualAlloc(reinterpret_cast<void *>(above), low - above, MEM_RESERVE, PAGE_NOACCESS)
+                             : nullptr;
+    if (below && rest) return claimed = true;
+    if (below) VirtualFree(below, 0, MEM_RELEASE);
+    for (uintptr_t at = 0x10000; at < low;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void *>(at), &info, sizeof info)) return false;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress), end = base + info.RegionSize;
+        if (info.State != MEM_FREE && !(info.RegionSize == 4096 && shared(base >> 12))) {
+            if (console_diagnostics)
+                std::fprintf(stderr, "[whp] host memory at %012llx-%012llx: no guest view at address 0\n",
+                             (unsigned long long)base, (unsigned long long)end);
+            return false;
+        }
+        at = end > at ? end : at + 0x10000;
+    }
+    return false;
+}
+bool resident() {
+    uint16_t cs;
+    asm volatile("mov %%cs, %0" : "=r"(cs));
+    return (cs & 3) == 0;
+}
+namespace {
+// The stopped VP's TSC register need not match what its RDTSC returns.
+void calibrate_guest_counter() {
+    if (dynamic.guest_calibrated || !resident()) return;
+    int64_t best_offset = dynamic.offset;
+    uint64_t best_span = ~uint64_t{0};
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        wait_request request{0, 0, 1};
+        const uint64_t before = __rdtsc();
+        if (whp_host_call(dynamic_service, &request)) return;
+        const uint64_t after = __rdtsc();
+        if (after - before < best_span) {
+            best_span = after - before;
+            best_offset = static_cast<int64_t>(before / 2 + after / 2 - request.host);
+        }
+    }
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp-hybrid] resident counter offset=%lld (VP register said %lld, "
+                             "host call %.1f us)\n", static_cast<long long>(best_offset),
+                     static_cast<long long>(dynamic.offset), best_span * 1e6 / dynamic.hz);
+    dynamic.offset = best_offset;
+    dynamic.guest_calibrated = true;
+}
+}
+uint64_t timer_registers::get(unsigned n) const {
+    if (context) return n < 16 ? context->gpr[n] : 0;
+    WHV_REGISTER_NAME name = static_cast<WHV_REGISTER_NAME>(WHvX64RegisterRax + n);
+    WHV_REGISTER_VALUE value{};
+    if (n >= 16 || !ok(WHvGetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value),
+                       "read stopped VP register")) return 0;
+    return value.Reg64;
+}
+void timer_registers::set(unsigned n, uint64_t value) const {
+    if (context) {
+        if (n < 16) context->gpr[n] = value;
+        return;
+    }
+    WHV_REGISTER_NAME name = static_cast<WHV_REGISTER_NAME>(WHvX64RegisterRax + n);
+    WHV_REGISTER_VALUE v{};
+    v.Reg64 = value;
+    if (n < 16) ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &v),
+                   "write stopped VP register");
+}
+bool timer_registers::protect_checkpoint() const {
+    if (!checkpoint.page || !checkpoint.handler) return false;
+    if (checkpoint.armed) return true;
+    if (context) {
+        if (__atomic_load_n(&tables_busy, __ATOMIC_RELAXED)) { ++apic.stats.refused_checkpoints; return false; }
+        if (!state.tables.protect(checkpoint.page, 4096, true, false, true)) return false;
+        checkpoint.armed = true;
+        ++checkpoint.arms;
+        return true;
+    }
+    const bool pending = state.tables.host_invalidation_pending();
+    if (!state.tables.protect(checkpoint.page, 4096, true, false, false)) return false;
+    if (!pending) state.tables.acknowledge_host_invalidation();
+    checkpoint.armed = true;
+    WHV_REGISTER_NAME name = WHvX64RegisterRip;
+    WHV_REGISTER_VALUE value{};
+    if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value), "read checkpoint RIP"))
+        return false;
+    whp_checkpoint_return = value.Reg64;
+    value.Reg64 = reinterpret_cast<uintptr_t>(&whp_checkpoint_flush);
+    if (!ok(WHvSetVirtualProcessorRegisters(state.partition, 0, &name, 1, &value), "enter checkpoint flush"))
+        return false;
+    ++checkpoint.arms;
+    return true;
+}
+bool set_timer_handler(timer_handler handler, void *opaque) {
+    if (state.running || !state.vp) return false;
+    dynamic.handler = handler;
+    dynamic.opaque = opaque;
+    if (!handler) return true;
+    if (!dynamic.hz && !calibrate_counter()) return false;
+    if (!state.services[dynamic_service].invoke &&
+        !set_host_service(dynamic_service, {nullptr, sizeof(wait_request), &dynamic_wait_invoke}))
+        return false;
+    if (!dynamic.thread) {
+        dynamic.stop = 0;
+        dynamic.thread = CreateThread(nullptr, 64 * 1024, &dynamic_timer_thread, nullptr, 0, nullptr);
+        if (!dynamic.thread) return false;
+    }
+    return true;
+}
+bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque) {
+    if (reinterpret_cast<uintptr_t>(page) & 4095) return false;
+    checkpoint.page = reinterpret_cast<uintptr_t>(page);
+    checkpoint.handler = handler;
+    checkpoint.opaque = opaque;
+    checkpoint.armed = false;
+    whp_checkpoint_va = checkpoint.page;
+    return true;
+}
+void unprotect_checkpoint() {
+    if (!checkpoint.armed) return;
+    const tables_guard busy;
+    checkpoint.armed = false;
+    if (!state.tables.protect(checkpoint.page, 4096, true, true, resident())) std::abort();
+}
+uint64_t guest_counter() {
+    if (!resident()) return host_to_guest(__rdtsc());
+    if (!dynamic.guest_calibrated) calibrate_guest_counter();
+    return __rdtsc();
+}
+uint64_t guest_counter_frequency() { return dynamic.hz; }
+const volatile uint64_t *service_timer_target() { return &dynamic.target; }
+void schedule_service_timer(uint64_t compare) {
+    if (!dynamic.guest_calibrated) calibrate_guest_counter();
+    dynamic.target = compare;
+}
+void unschedule_service_timer() { dynamic.target = 0; }
+void wait_until(uint64_t counter) {
+    if (!resident()) { host_wait_until(counter); return; }
+    if (!dynamic.guest_calibrated) calibrate_guest_counter();
+    wait_request request{counter, 0, 0};
+    whp_host_call(dynamic_service, &request);
+}
+namespace {
+void apic_configure() {
+    apic.regs[0xF0 / 4] = 0x100 | apic_spurious_vector; // SVR: software-enabled
+    apic.regs[0x3E0 / 4] = 0xB; // divide by 1
+    apic.regs[0x320 / 4] = apic_timer_vector; // LVT timer: one-shot, unmasked
+    apic.configured = true;
+}
+bool resident_timer_interrupt(fault_context &context) {
+    apic.regs[0xB0 / 4] = 0; // EOI
+    ++apic.stats.interrupts;
+    const bool nap = apic.nap_until && apic.armed == apic.nap_until;
+    apic.armed = 0;
+    if (nap || !apic.handler) return true;
+    apic.nap_until = 0;
+    const timer_registers registers{&context};
+    const uint64_t next = apic.handler(apic.opaque, context.pc, __rdtsc(), registers);
+    if (next) resident_schedule_service_timer(next);
+    return true;
+}
+bool resident_wake_interrupt(fault_context &context) {
+    apic.regs[0xB0 / 4] = 0; // EOI
+    ++apic.stats.wakes;
+    if (!apic.wake_handler) return true;
+    const timer_registers registers{&context};
+    const uint64_t next = apic.wake_handler(apic.wake_opaque, context.pc, __rdtsc(), registers);
+    if (next) {
+        apic.nap_until = 0;
+        resident_schedule_service_timer(next);
+    }
+    return true;
+}
+}
+bool set_resident_wake_handler(timer_handler handler, void *opaque) {
+    if (state.running || !state.vp) return false;
+    if (handler && !apic.regs) return false;
+    apic.wake_handler = handler;
+    apic.wake_opaque = opaque;
+    return true;
+}
+std::atomic<bool> wakes_open{};
+std::atomic<unsigned> wakes_under_way{};
+void request_resident_wake() {
+    wakes_under_way.fetch_add(1);
+    struct done { ~done() { wakes_under_way.fetch_sub(1); } } leaving;
+    // The local APIC accepts it once software-enabled.
+    if (!wakes_open.load() || !state.partition || !apic.regs || !apic.configured || !apic.wake_handler) return;
+    WHV_INTERRUPT_CONTROL wake{};
+    wake.Type = WHvX64InterruptTypeFixed;
+    wake.DestinationMode = WHvX64InterruptDestinationModePhysical;
+    wake.TriggerMode = WHvX64InterruptTriggerModeEdge;
+    wake.Destination = 0; // VP 0's APIC ID
+    wake.Vector = apic_wake_vector;
+    __atomic_add_fetch(&apic.stats.wakes_requested, 1, __ATOMIC_RELAXED);
+    WHvRequestInterrupt(state.partition, &wake, sizeof wake);
+}
+bool set_resident_timer_handler(timer_handler handler, void *opaque) {
+    if (state.running || !state.vp) return false;
+    if (handler && !apic.regs) {
+        std::fprintf(stderr, "[whp-apic] no local APIC: the partition was created without one\n");
+        return false;
+    }
+    apic.handler = handler;
+    apic.opaque = opaque;
+    apic.configured = false;
+    apic.armed = 0;
+    if (!handler) return true;
+    if (!dynamic.hz && !calibrate_counter()) return false;
+    apic.ticks_per_counter32 = static_cast<uint64_t>((static_cast<unsigned __int128>(apic.apic_hz) << 32) / dynamic.hz);
+    if (!state.services[dynamic_service].invoke &&
+        !set_host_service(dynamic_service, {nullptr, sizeof(wait_request), &dynamic_wait_invoke}))
+        return false;
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp-apic] resident service timer: local APIC %.0f MHz, vector %02x\n",
+                     apic.apic_hz / 1e6, apic_timer_vector);
+    return true;
+}
+void resident_schedule_service_timer(uint64_t compare) {
+    if (!resident() || !apic.regs) return;
+    if (!dynamic.guest_calibrated) calibrate_guest_counter();
+    if (!apic.configured) apic_configure();
+    // Each write is a hypervisor intercept.
+    if (compare == apic.armed) { ++apic.stats.same_arms; return; }
+    const uint64_t now = __rdtsc();
+    uint64_t ticks = compare > now ? static_cast<uint64_t>(
+        (static_cast<unsigned __int128>(compare - now) * apic.ticks_per_counter32) >> 32) : 0;
+    ticks = std::clamp<uint64_t>(ticks, 1, 0xffffffffu);
+    apic.armed = compare;
+    apic.regs[0x380 / 4] = static_cast<uint32_t>(ticks); // initial count: (re)starts the one-shot
+    ++apic.stats.arms;
+}
+void resident_unschedule_service_timer() {
+    if (!resident() || !apic.regs || !apic.armed) return;
+    apic.regs[0x380 / 4] = 0;
+    apic.armed = 0;
+}
+// STI's one-instruction shadow makes the HLT the place an already pending interrupt is taken.
+void resident_wait_until(uint64_t counter) {
+    if (!resident()) { host_wait_until(counter); return; }
+    ++apic.stats.waits;
+    for (;;) {
+        asm volatile("cli" ::: "memory");
+        if (__rdtsc() >= counter) break;
+        if (apic.armed != counter) resident_schedule_service_timer(counter);
+        ++apic.stats.halts;
+        asm volatile("sti; hlt" ::: "memory");
+    }
+    asm volatile("sti" ::: "memory");
+}
+// Read with interrupts off: one arriving after the read is taken at the HLT, in STI's shadow.
+void resident_halt_until_event(uint64_t counter, const volatile bool *woken) {
+    if (!resident()) { host_wait_until(counter); return; }
+    ++apic.stats.waits;
+    asm volatile("cli" ::: "memory");
+    if (!*woken && __rdtsc() < counter) {
+        if (apic.armed != counter) resident_schedule_service_timer(counter);
+        ++apic.stats.halts;
+        asm volatile("sti; hlt" ::: "memory");
+    }
+    asm volatile("sti" ::: "memory");
+}
+// On Intel a guest spinning on PAUSE becomes pause-loop exits.
+bool resident_nap(uint64_t ticks) {
+    if (!resident() || !apic.regs || !apic.configured) return false;
+    uint64_t flags;
+    asm volatile("pushfq; popq %0" : "=r"(flags)::"memory");
+    if (!(flags & 0x200)) return false;
+    asm volatile("cli" ::: "memory");
+    const uint64_t prior = apic.armed, until = __rdtsc() + ticks;
+    if (prior && prior <= until) {
+        ++apic.stats.naps;
+        asm volatile("sti; hlt" ::: "memory"); // STI's shadow: a pending interrupt is taken at the HLT
+        return true;
+    }
+    resident_schedule_service_timer(until);
+    apic.nap_until = until;
+    ++apic.stats.naps;
+    asm volatile("sti; hlt" ::: "memory");
+    asm volatile("cli" ::: "memory");
+    const bool napping = apic.nap_until == until;
+    apic.nap_until = 0;
+    if (napping) {
+        if (prior) resident_schedule_service_timer(prior);
+        else if (apic.armed == until) resident_unschedule_service_timer();
+    }
+    asm volatile("sti" ::: "memory");
+    return true;
+}
+resident_timer_stats get_resident_timer_stats() {
+    auto stats = apic.stats;
+    stats.checkpoint_arms = checkpoint.arms;
+    stats.checkpoint_hits = checkpoint.hits;
+    return stats;
+}
+bool available() {
+    BOOL present{};
+    return SUCCEEDED(WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &present, sizeof(present), nullptr)) && present;
+}
+bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
+    const auto address = reinterpret_cast<uintptr_t>(pointer);
+    if (!state.partition || state.running || !range(address, bytes) || state.span_count == state.spans.size()) return false;
+    if (const auto *s = find_span(address, bytes))
+        return (!writable || s->writable) && (!executable || s->executable);
+    for (size_t i = 0; i != state.span_count; ++i) {
+        const auto &s = state.spans[i];
+        if (address < s.address + s.bytes && s.address < address + bytes) return false;
+    }
+    const auto physical = backing_physical(address, bytes);
+    if (physical + bytes > apic_physical) return false;
+    auto flags = WHvMapGpaRangeFlagRead;
+    if (writable) flags = WHV_MAP_GPA_RANGE_FLAGS(flags | WHvMapGpaRangeFlagWrite);
+    if (executable) flags = WHV_MAP_GPA_RANGE_FLAGS(flags | WHvMapGpaRangeFlagExecute);
+    if (!ok(WHvMapGpaRange(state.partition, pointer, physical, bytes, flags), "map stable backing")) return false;
+    if (!state.tables.map(address, physical, bytes, writable, executable, false, state.large_backing)) {
+        WHvUnmapGpaRange(state.partition, physical, bytes);
+        return false;
+    }
+    state.spans[state.span_count++] = {address, bytes, physical, writable, executable};
+    state.next_physical = physical + bytes;
+    return true;
+}
+namespace {
+constexpr unsigned fill_service = 19;
+struct fill_request { uint64_t address; };
+int host_fill(void *, void *request) noexcept {
+    const uintptr_t address = static_cast<fill_request *>(request)->address & ~uintptr_t{4095};
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return -1;
+    uintptr_t begin = reinterpret_cast<uintptr_t>(info.BaseAddress), end = begin + info.RegionSize;
+    // VirtualQuery merges like pages.
+    for (size_t i = 0; i != state.span_count; ++i) {
+        const auto &s = state.spans[i];
+        const uintptr_t s_end = s.address + s.bytes;
+        if (address >= s.address && address < s_end) return -1;
+        if (s_end <= address && s_end > begin) begin = s_end;
+        if (s.address > address && s.address < end) end = s.address;
+    }
+    const DWORD p = info.Protect & 0xff;
+    const bool writable = p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+                          p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    const bool executable = p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
+                            p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    if (!add_memory(reinterpret_cast<void *>(begin), end - begin, writable, executable)) return -1;
+    ++state.fills;
+    state.fill_bytes += end - begin;
+    return 0;
+}
+}
+bool fill_memory(uint64_t address) {
+    fill_request request{address};
+    return resident() && whp_host_call(fill_service, &request) == 0;
+}
+namespace {
+constexpr size_t commit_chunk = 2ull << 20;
+constexpr unsigned commit_service = 20;
+struct lazy_region {
+    uintptr_t base{};
+    size_t bytes{};
+    DWORD protect{};
+    std::array<std::atomic<uint64_t>, (16ull << 30) / commit_chunk / 64> committed{};
+    bool chunk_committed(size_t c) const {
+        return (committed[c / 64].load(std::memory_order_acquire) >> (c % 64)) & 1;
+    }
+};
+std::array<lazy_region, 4> lazy_regions{};
+std::atomic<size_t> lazy_count{};
+struct commit_request { uintptr_t address; size_t bytes; uint32_t error; };
+lazy_region *lazy_region_of(uintptr_t address, size_t bytes) {
+    for (size_t i = 0, n = lazy_count.load(std::memory_order_acquire); i != n; ++i) {
+        auto &r = lazy_regions[i];
+        if (address >= r.base && bytes <= r.bytes && address - r.base <= r.bytes - bytes) return &r;
+    }
+    return nullptr;
+}
+uint32_t commit_chunks(lazy_region &r, uintptr_t address, size_t bytes) noexcept {
+    const size_t last = (address + bytes - 1 - r.base) / commit_chunk;
+    for (size_t c = (address - r.base) / commit_chunk; c <= last;) {
+        if (r.chunk_committed(c)) { ++c; continue; }
+        size_t end = c + 1;
+        while (end <= last && !r.chunk_committed(end)) ++end;
+        const uintptr_t begin = r.base + c * commit_chunk;
+        const size_t run = std::min((end - c) * commit_chunk, r.bytes - c * commit_chunk);
+        if (!VirtualAlloc(reinterpret_cast<void *>(begin), run, MEM_COMMIT, r.protect)) {
+            const DWORD error = GetLastError();
+            std::fprintf(stderr, "[whp] cannot commit %zu bytes at %p (Windows error %lu%s)\n", run,
+                         reinterpret_cast<void *>(begin), static_cast<unsigned long>(error),
+                         error == ERROR_COMMITMENT_LIMIT ? ": the system's commit limit" : "");
+            return error ? error : ERROR_NOT_ENOUGH_MEMORY;
+        }
+        for (; c != end; ++c) r.committed[c / 64].fetch_or(uint64_t{1} << (c % 64), std::memory_order_release);
+    }
+    return 0;
+}
+int host_commit(void *, void *request) noexcept {
+    auto &q = *static_cast<commit_request *>(request);
+    auto *r = lazy_region_of(q.address, q.bytes);
+    q.error = r ? commit_chunks(*r, q.address, q.bytes) : ERROR_INVALID_ADDRESS;
+    return 0;
+}
+}
+bool add_lazy_region(void *address, size_t bytes, bool executable) {
+    const size_t n = lazy_count.load(std::memory_order_relaxed);
+    if (!bytes || n == lazy_regions.size() || bytes > lazy_regions[0].committed.size() * 64 * commit_chunk)
+        return false;
+    auto &r = lazy_regions[n];
+    r.base = reinterpret_cast<uintptr_t>(address);
+    r.bytes = bytes;
+    r.protect = executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+    lazy_count.store(n + 1, std::memory_order_release);
+    return true;
+}
+uint32_t commit_memory(void *address, size_t bytes) {
+    const auto a = reinterpret_cast<uintptr_t>(address);
+    auto *r = bytes ? lazy_region_of(a, bytes) : nullptr;
+    if (!r) return ERROR_INVALID_ADDRESS;
+    const size_t last = (a + bytes - 1 - r->base) / commit_chunk;
+    size_t c = (a - r->base) / commit_chunk;
+    while (c <= last && r->chunk_committed(c)) ++c;
+    if (c > last) return 0;
+    if (!resident()) return commit_chunks(*r, a, bytes);
+    commit_request request{a, bytes, ERROR_NOT_ENOUGH_MEMORY};
+    return whp_host_call(commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
+}
+extern "C" uint32_t whp_commit_memory(void *address, size_t bytes) { return commit_memory(address, bytes); }
+bool add_module(const void *symbol) {
+    if (state.running) return false;
+    HMODULE module{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(symbol), &module)) return false;
+    const auto *base = reinterpret_cast<const unsigned char *>(module);
+    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    const auto end = reinterpret_cast<uintptr_t>(base) + nt->OptionalHeader.SizeOfImage;
+    auto current = reinterpret_cast<uintptr_t>(base);
+    while (current < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void *>(current), &info, sizeof(info)) || !info.RegionSize) return false;
+        const auto next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+        if (next <= current || next > end) return false;
+        const DWORD p = info.Protect & 0xff;
+        if (info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) && p != PAGE_NOACCESS) {
+            const bool writable = p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+                                  p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+            const bool executable = p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
+                                    p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+            if (!add_memory(reinterpret_cast<void *>(current), next - current, writable, executable)) return false;
+        }
+        current = next;
+    }
+    return true;
+}
+bool add_object(void *pointer, size_t bytes, bool writable) {
+    const auto address = reinterpret_cast<uintptr_t>(pointer);
+    if (!bytes || address >= (1ull << 47) || bytes > (1ull << 47) - address) return false;
+    const auto end = (address + bytes + 4095) & ~uintptr_t{4095};
+    for (auto page = address & ~uintptr_t{4095}; page < end; page += 4096) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void *>(page), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+        if (!add_memory(reinterpret_cast<void *>(page), 4096, writable)) return false;
+    }
+    return true;
+}
+bool attach_current_thread() {
+    if (!state.initialized || state.running) return false;
+    const DWORD tid = GetCurrentThreadId();
+    if (state.owner && state.owner != tid) return false;
+    if (state.thread_attached) return true;
+    if (!capture_environment() || !attach_crt_thread()) return false;
+    const auto teb = reinterpret_cast<uintptr_t>(NtCurrentTeb());
+    if (!add_object(reinterpret_cast<void *>(teb), 0x2000)) return false;
+    const auto stack_base = *reinterpret_cast<uintptr_t *>(teb + 8);
+    const auto stack_limit = *reinterpret_cast<uintptr_t *>(teb + 16);
+    if (stack_limit >= stack_base || !add_memory(reinterpret_cast<void *>(stack_limit), stack_base - stack_limit, true)) return false;
+    uintptr_t tls_vector{};
+    std::memcpy(&tls_vector, reinterpret_cast<void *>(teb + 0x58), sizeof(tls_vector));
+    HMODULE module{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&initialize), &module)) return false;
+    const auto *base = reinterpret_cast<const unsigned char *>(module);
+    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+    const auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+    if (dir.VirtualAddress) {
+        const auto *tls = reinterpret_cast<const IMAGE_TLS_DIRECTORY64 *>(base + dir.VirtualAddress);
+        const auto index = *reinterpret_cast<const DWORD *>(tls->AddressOfIndex);
+        if (!tls_vector || index >= 4096 || !add_object(reinterpret_cast<void *>(tls_vector + index * 8), 8)) return false;
+        const auto block = *reinterpret_cast<uintptr_t *>(tls_vector + index * 8);
+        const auto size = tls->EndAddressOfRawData - tls->StartAddressOfRawData + tls->SizeOfZeroFill;
+        if (!block || !size || !add_object(reinterpret_cast<void *>(block), size)) return false;
+    }
+    if (!set_segment(WHvX64RegisterGs, teb, 0xffffffff, 16, 0xc093)) return false;
+    state.owner = tid;
+    state.thread_attached = true;
+    return true;
+}
+bool initialize() {
+    if (state.initialized) return true;
+    if (vm_generation) forget_vm();
+    if (const char *value = std::getenv("WHP_LARGE_BACKING")) state.large_backing = std::strcmp(value, "0") != 0;
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp] large stable-backing leaves=%s; guest aliases remain 4 KiB\n",
+                     state.large_backing ? "on" : "off");
+    if (!install_stdio_service() || !install_time_service() || !install_lifetime_service() || !install_sync_service()) return false;
+    HANDLE token{};
+    TOKEN_ELEVATION elevation{}; DWORD got{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    const bool token_ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &got) != 0;
+    CloseHandle(token);
+    if (!token_ok || elevation.TokenIsElevated) {
+        std::fprintf(stderr, "[whp] requires an unelevated process; no elevation will be requested\n");
+        return false;
+    }
+    if (!available()) return false;
+    uint64_t supported_exceptions{};
+    WHV_PROCESSOR_XSAVE_FEATURES host_xsave{};
+    if (!ok(WHvGetCapability(WHvCapabilityCodeExceptionExitBitmap, &supported_exceptions,
+                            sizeof(supported_exceptions), nullptr), "query exception intercepts") ||
+        !ok(WHvGetCapability(WHvCapabilityCodeProcessorXsaveFeatures, &host_xsave, sizeof(host_xsave), nullptr),
+            "query AVX state support")) return false;
+    if (!host_xsave.XsaveSupport || !host_xsave.AvxSupport || !host_xsave.Avx2Support) {
+        std::fprintf(stderr, "[whp] the hypervisor offers no AVX2 state (xsave=%llx)\n",
+                     (unsigned long long)host_xsave.AsUINT64);
+        return false;
+    }
+    WHV_PROCESSOR_FEATURES_BANKS host_banks{};
+    host_banks.BanksCount = WHV_PROCESSOR_FEATURES_BANKS_COUNT;
+    const bool have_banks = SUCCEEDED(WHvGetCapability(WHvCapabilityCodeProcessorFeaturesBanks,
+                                                      &host_banks, sizeof(host_banks), nullptr));
+    const bool host_cet = have_banks && (host_banks.Bank1.CetSsSupport || host_banks.Bank1.CetIbtSupport);
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp] host xsave=%llx features=%llx/%llx\n", (unsigned long long)host_xsave.AsUINT64,
+                     (unsigned long long)host_banks.AsUINT64[0], (unsigned long long)host_banks.AsUINT64[1]);
+    // #PF, #GP, #DB and #DE, #MF/#XM and #NM
+    const uint64_t exception_mask = supported_exceptions &
+        ~((1ull << 19) | (1ull << 16) | (1ull << 14) | (1ull << 13) | (1ull << 7) | (1ull << 1) | 1ull);
+    if (console_diagnostics) std::fprintf(stderr, "[whp] diagnostic exception mask=%llx\n", (unsigned long long)exception_mask);
+    //   0: AVX2 state only, XSAVE, AVX, AVX2, FMA.
+    //   1: as 0, with CET left out: CET state is supervisor state, which needs the XSAVES
+    //      that 0 leaves out.
+    //   2: AVX2 state plus the XSAVEOPT, XSAVEC and XSAVES forms.
+    //   3: the host's own XSAVE features.
+    unsigned attempt = 0;
+    if (const char *value = std::getenv("WHP_SETUP")) attempt = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
+    bool apic_emulated = false, set_up = false;
+    for (; attempt < 4 && !set_up; ++attempt) {
+        if (attempt == 1 && !host_cet) continue;
+        WHV_PROCESSOR_XSAVE_FEATURES xsave = host_xsave;
+        if (attempt <= 1) xsave.AsUINT64 &= 0x1d;
+        else if (attempt == 2) xsave.AsUINT64 &= 0x1d | 0x1802;
+        if (!ok(WHvCreatePartition(&state.partition), "create partition")) return false;
+        WHV_EXTENDED_VM_EXITS exception_exits{};
+        exception_exits.ExceptionExit = 1;
+        bool good = ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeExtendedVmExits,
+                                    &exception_exits, sizeof(exception_exits)), "enable fatal exception diagnostics") &&
+            ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeExceptionExitBitmap,
+                                    &exception_mask, sizeof(exception_mask)), "keep page, alignment, divide, debug and FP faults resident") &&
+            ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeProcessorXsaveFeatures,
+                                    &xsave, sizeof(xsave)), "set the XSAVE features");
+        if (good && attempt == 1) {
+            WHV_PROCESSOR_FEATURES_BANKS banks = host_banks;
+            banks.Bank1.CetSsSupport = banks.Bank1.CetIbtSupport = 0;
+            good = ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeProcessorFeaturesBanks,
+                                              &banks, sizeof(banks)), "leave CET out");
+        }
+        // The local APIC, xAPIC: HLT then halts inside the hypervisor rather than exiting.
+        WHV_PARTITION_PROPERTY apic_mode{};
+        apic_mode.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
+        apic_emulated = good && ok(WHvSetPartitionProperty(state.partition,
+            WHvPartitionPropertyCodeLocalApicEmulationMode, &apic_mode, sizeof(apic_mode)), "emulate the local APIC");
+        UINT32 count = 1;
+        good = good && ok(WHvSetPartitionProperty(state.partition, WHvPartitionPropertyCodeProcessorCount,
+                                                  &count, sizeof(count)), "set CPU count");
+        const HRESULT rc = good ? WHvSetupPartition(state.partition) : E_FAIL;
+        set_up = good && SUCCEEDED(rc);
+        const char *cet = attempt == 1 ? ", CET left out" : "";
+        if (set_up) {
+            if (attempt || console_diagnostics)
+                std::fprintf(stderr, "[whp] partition setup %u taken (xsave=%llx%s)\n",
+                             attempt, (unsigned long long)xsave.AsUINT64, cet);
+        } else if (good)
+            std::fprintf(stderr, "[whp] partition setup %u refused: HRESULT=%08lx (xsave=%llx%s)\n",
+                         attempt, (unsigned long)rc, (unsigned long long)xsave.AsUINT64, cet);
+        if (!set_up) { WHvDeletePartition(state.partition); state.partition = {}; }
+    }
+    if (!set_up) {
+        std::fprintf(stderr, "[whp] the hypervisor refused every partition setup\n");
+        shutdown();
+        return false;
+    }
+    if (!ok(WHvCreateVirtualProcessor(state.partition, 0, 0), "create VP")) { shutdown(); return false; }
+    state.vp = true;
+    wakes_open = true;
+    state.pool = static_cast<unsigned char *>(VirtualAlloc(nullptr, pool_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    state.arena = static_cast<unsigned char *>(VirtualAlloc(nullptr, arena_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!state.pool || !state.arena || !state.tables.initialize(state.pool, pool_bytes,
+            backing_physical(reinterpret_cast<uintptr_t>(state.pool), pool_bytes)) ||
+        !add_memory(state.pool, pool_bytes, true) || !add_memory(state.arena, arena_bytes, true) ||
+        !add_module(reinterpret_cast<void *>(&initialize))) { shutdown(); return false; }
+
+    auto put = [](size_t offset, uint64_t value) { std::memcpy(state.arena + offset, &value, sizeof(value)); };
+    put(8, 0x00af9b000000ffffull); put(16, 0x00cf93000000ffffull);
+    const auto tss = reinterpret_cast<uintptr_t>(state.arena + 0x2000);
+    put(24, 103 | ((tss & 0xffffff) << 16) | (0x89ull << 40) | ((tss & 0xff000000) << 32));
+    put(32, tss >> 32);
+    put(0x2000 + 36, reinterpret_cast<uintptr_t>(state.arena + 0x40000));
+    for (unsigned i = 0; i != 256; ++i) gate(i, reinterpret_cast<void *>(&whp_unhandled));
+    gate(14, reinterpret_cast<void *>(&whp_page_fault));
+    gate(0, reinterpret_cast<void *>(&whp_divide_error));
+    gate(13, reinterpret_cast<void *>(&whp_general_protection));
+    gate(1, reinterpret_cast<void *>(&whp_debug_trap));
+    gate(16, reinterpret_cast<void *>(&whp_x87_error));
+    gate(19, reinterpret_cast<void *>(&whp_simd_error));
+    gate(7, reinterpret_cast<void *>(&whp_device_not_available));
+    // IST2; spurious interrupts need no EOI.
+    put(0x2000 + 44, reinterpret_cast<uintptr_t>(state.arena + 0x140000));
+    gate(apic_timer_vector, reinterpret_cast<void *>(&whp_timer_interrupt), 2);
+    gate(apic_wake_vector, reinterpret_cast<void *>(&whp_wake_interrupt), 2);
+    gate(apic_spurious_vector, reinterpret_cast<void *>(&whp_spurious_interrupt), 2);
+    // CR4.FSGSBASE where the CPU has it, CPUID.(7,0):EBX[0].
+    unsigned eax7{}, ebx7{}, ecx7{}, edx7{};
+    vp_fsgsbase = __get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7) && (ebx7 & 1) &&
+                  set_scalar(WHvX64RegisterCr4, 0x40620 | 0x10000);
+    bool good = set_scalar(WHvX64RegisterCr0, 0x80010033) &&
+                set_scalar(WHvX64RegisterCr3, state.tables.root_physical()) &&
+                set_scalar(WHvX64RegisterCr4, vp_fsgsbase ? 0x50620 : 0x40620) &&
+                set_scalar(WHvX64RegisterXCr0, 7) &&
+                set_scalar(WHvX64RegisterEfer, 0xd00) &&
+                set_segment(WHvX64RegisterCs, 0, 0xffffffff, 8, 0xa09b);
+    for (auto name : {WHvX64RegisterDs, WHvX64RegisterEs, WHvX64RegisterSs, WHvX64RegisterFs, WHvX64RegisterGs})
+        good = set_segment(name, 0, 0xffffffff, 16, 0xc093) && good;
+    good = good && set_segment(WHvX64RegisterTr, tss, 103, 24, 0x8b) &&
+           set_table(WHvX64RegisterGdtr, reinterpret_cast<uintptr_t>(state.arena), 39) &&
+           set_table(WHvX64RegisterIdtr, reinterpret_cast<uintptr_t>(state.arena + 0x1000), 4095);
+    if (!good) { shutdown(); return false; }
+    if (apic_emulated) {
+        WHV_CAPABILITY clock{};
+        void *page = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS);
+        const char *failed = !page                                                                          ? "no host VA"
+            : !set_scalar(WHvX64RegisterApicBase, apic_physical | 0x900)                                    ? "APIC base rejected"
+            : !state.tables.map(reinterpret_cast<uintptr_t>(page), apic_physical, 4096, true, false, false) ? "page not mapped"
+            : FAILED(WHvGetCapability(WHvCapabilityCodeInterruptClockFrequency, &clock, sizeof(clock), nullptr)) ||
+              !clock.InterruptClockFrequency ? "no APIC timer frequency" : nullptr;
+        if (!failed) {
+            apic.regs = static_cast<volatile uint32_t *>(page);
+            apic.apic_hz = clock.InterruptClockFrequency;
+        } else std::fprintf(stderr, "[whp] the local APIC could not be placed (%s, GPA %llx); no resident service timer\n",
+                            failed, static_cast<unsigned long long>(apic_physical));
+    }
+    if (!set_host_service(fill_service, {nullptr, sizeof(fill_request), &host_fill}) ||
+        !set_host_service(commit_service, {nullptr, sizeof(commit_request), &host_commit})) { shutdown(); return false; }
+    ++vm_generation;
+    state.initialized = true;
+    if (console_diagnostics)
+        std::fprintf(stderr, "[whp] initialized unelevated x64 resident runtime; %zu stable spans\n", state.span_count);
+    return true;
+}
+bool set_fault_handler(void *opaque, fault_handler handler) {
+    if (state.running) return false;
+    state.fault_opaque = opaque; state.fault = handler;
+    return true;
+}
+bool set_host_service(unsigned id, host_service_handler handler) {
+    if (state.running || id >= state.services.size() || !handler.invoke || !handler.request_bytes ||
+        handler.request_bytes > (1u << 20) || state.services[id].invoke) return false;
+    state.services[id] = handler;
+    return true;
+}
+int call_host_service(unsigned id, void *request) {
+    return resident() ? whp_host_call(id, request) : -1;
+}
+bool map_memory(uint64_t va, const void *backing, size_t bytes, bool writable) {
+    const tables_guard busy;
+    const auto address = reinterpret_cast<uintptr_t>(backing);
+    const auto *s = find_span(address, bytes);
+    if (!state.initialized || !s || (writable && !s->writable) ||
+        !state.tables.map(va, s->physical + address - s->address, bytes, writable, false, resident())) return false;
+    state.mappings += bytes / 4096;
+    return true;
+}
+bool protect_memory(uint64_t va, size_t bytes, bool readable, bool writable) {
+    const tables_guard busy;
+    return state.initialized && state.tables.protect(va, bytes, readable, writable, resident());
+}
+bool unmap_memory(uint64_t va, size_t bytes) {
+    const tables_guard busy;
+    return state.initialized && state.tables.unmap(va, bytes, resident());
+}
+namespace {
+// The host's shared pages: 0x7FFE0000, the user shared data, and 0x7FFE8000, the hypervisor's,
+// which ntdll reads at fixed addresses.
+struct shared_pages_state {
+    struct page { uint64_t va{}, entry{}, *leaf{}; };
+    struct site { uint64_t pc{}, caller{}, count{}; };
+    bool out{}, found{};
+    std::array<page, 2> pages{};
+    unsigned page_count{}, mapped{};
+    std::array<std::pair<uint64_t, uint64_t>, 128> modules{};
+    unsigned module_count{};
+    std::array<site, 256> sites{};
+    uint64_t reads{}, lost{}, ticks{}, step_start{}, exe_begin{}, exe_end{};
+} shared;
+void forget_vm() {
+    if (apic.regs) VirtualFree(const_cast<uint32_t *>(apic.regs), 0, MEM_RELEASE);
+    apic = {};
+    dynamic = {};
+    checkpoint = {};
+    shared.out = shared.found = false;
+    shared.pages = {};
+    shared.page_count = shared.mapped = shared.module_count = 0;
+}
+bool host_code(uint64_t pc) {
+    for (unsigned i = 0; i != shared.module_count; ++i)
+        if (pc - shared.modules[i].first < shared.modules[i].second) return true;
+    return false;
+}
+uint64_t shared_read_caller(uint64_t sp) {
+    uint64_t base{}, limit{};
+    asm volatile("mov %%gs:8, %0\n\tmov %%gs:16, %1" : "=r"(base), "=r"(limit));
+    const auto arena = reinterpret_cast<uint64_t>(state.arena);
+    const uint64_t end = sp >= limit && sp < base ? base
+                       : sp >= arena && sp < arena + arena_bytes ? arena + arena_bytes : sp;
+    for (uint64_t at = sp; at + 8 <= end && at < sp + 64 * 8; at += 8) {
+        const uint64_t value = *reinterpret_cast<const uint64_t *>(at);
+        if (value >= shared.exe_begin && value < shared.exe_end) return value;
+    }
+    return 0;
+}
+void shared_read_record(uint64_t pc, uint64_t caller) {
+    const size_t mask = shared.sites.size() - 1;
+    size_t at = ((pc ^ (caller << 1)) * 0x9e3779b97f4a7c15ull) >> 56;
+    for (size_t probe = 0; probe <= mask; ++probe, at = (at + 1) & mask) {
+        auto &s = shared.sites[at];
+        if (!s.count) { s.pc = pc; s.caller = caller; s.count = 1; return; }
+        if (s.pc == pc && s.caller == caller) { ++s.count; return; }
+    }
+    ++shared.lost;
+}
+bool shared_page_event(fault_context &context) {
+    if (context.error == fault_context::debug_trap) {
+        uint64_t dr6;
+        asm volatile("mov %%dr6, %0" : "=r"(dr6));
+        if (!(dr6 & (1u << 14))) return false; // not a single step
+        asm volatile("mov %0, %%dr6" ::"r"(dr6 & ~(uint64_t{1} << 14)));
+        context.flags &= ~uint64_t{0x100};
+        if (shared.mapped) {
+            for (unsigned i = 0; i != shared.page_count; ++i)
+                if (shared.mapped & (1u << i)) {
+                    *shared.pages[i].leaf = 0;
+                    asm volatile("invlpg (%0)" ::"r"(shared.pages[i].va) : "memory");
+                }
+            shared.mapped = 0;
+            shared.ticks += __rdtsc() - shared.step_start;
+        }
+        return true;
+    }
+    // A not-present #PF
+    if (context.error >= 0x10000 || (context.error & 1)) return false;
+    for (unsigned i = 0; i != shared.page_count; ++i) {
+        auto &p = shared.pages[i];
+        if ((context.address & ~uint64_t{4095}) != p.va) continue;
+        if (!host_code(context.pc)) return false;
+        if (!shared.mapped) shared.step_start = __rdtsc();
+        ++shared.reads;
+        shared_read_record(context.pc, shared_read_caller(context.gpr[rsp]));
+        *p.leaf = p.entry; // a not-present leaf is never cached: no INVLPG
+        shared.mapped |= 1u << i;
+        context.flags |= 0x100; // TF: a #DB after the one instruction
+        return true;
+    }
+    return false;
+}
+std::string shared_read_where(uint64_t address) {
+    char text[512];
+    if (!address) return "-";
+    HMODULE module{};
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(address), &module)) {
+        std::snprintf(text, sizeof text, "%llx", (unsigned long long)address);
+        return text;
+    }
+    char path[MAX_PATH]{};
+    GetModuleFileNameA(module, path, sizeof path);
+    const char *name = std::strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    const auto *base = reinterpret_cast<const unsigned char *>(module);
+    const auto rva = static_cast<uint32_t>(address - reinterpret_cast<uint64_t>(base));
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
+        base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    const auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    const char *best{};
+    uint32_t best_rva{};
+    if (dir.VirtualAddress) {
+        const auto *e = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY *>(base + dir.VirtualAddress);
+        const auto *functions = reinterpret_cast<const uint32_t *>(base + e->AddressOfFunctions);
+        const auto *names = reinterpret_cast<const uint32_t *>(base + e->AddressOfNames);
+        const auto *ordinals = reinterpret_cast<const uint16_t *>(base + e->AddressOfNameOrdinals);
+        for (DWORD i = 0; i != e->NumberOfNames; ++i) {
+            const uint32_t f = functions[ordinals[i]];
+            if (f <= rva && f >= best_rva && (f < dir.VirtualAddress || f >= dir.VirtualAddress + dir.Size)) {
+                best = reinterpret_cast<const char *>(base + names[i]);
+                best_rva = f;
+            }
+        }
+    }
+    if (best) std::snprintf(text, sizeof text, "%s+%x (%s+%x)", name, rva, best, rva - best_rva);
+    else std::snprintf(text, sizeof text, "%s+%x", name, rva);
+    return text;
+}
+void shared_reads_report() {
+    if (!shared.reads) return;
+    const uint64_t tsc_hz = guest_counter_frequency();
+    std::fprintf(stderr, "[whp] host code read the host's shared pages %llu times, outside the VM's view of them",
+                 (unsigned long long)shared.reads);
+    if (tsc_hz) std::fprintf(stderr, " (%.2f us each)", double(shared.ticks) / double(tsc_hz) * 1e6 / double(shared.reads));
+    std::fprintf(stderr, "%s\n", shared.lost ? "; some not attributed" : "");
+    std::vector<shared_pages_state::site> sites;
+    for (const auto &s : shared.sites) if (s.count) sites.push_back(s);
+    std::sort(sites.begin(), sites.end(), [](const auto &a, const auto &b) { return a.count > b.count; });
+    for (size_t i = 0; i != sites.size() && i != 20; ++i)
+        std::fprintf(stderr, "[whp]   %10llu  %s, caller %s\n", (unsigned long long)sites[i].count,
+                     shared_read_where(sites[i].pc).c_str(), shared_read_where(sites[i].caller).c_str());
+}
+bool find_shared_pages() {
+    shared.found = true;
+    for (const uint64_t va : {uint64_t{0x7ffe0000}, uint64_t{0x7ffe8000}}) {
+        if (!find_span(va, 4096)) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (!VirtualQuery(reinterpret_cast<void *>(va), &info, sizeof info) || info.State != MEM_COMMIT ||
+                (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !add_memory(reinterpret_cast<void *>(va), 4096, false))
+                continue;
+        }
+        uint64_t *leaf = state.tables.leaf_entry(va);
+        if (leaf && (*leaf & 1)) shared.pages[shared.page_count++] = {va, *leaf, leaf};
+    }
+    HMODULE modules[128];
+    DWORD needed{};
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof modules, &needed)) return false;
+    for (DWORD i = 0; i != std::min<DWORD>(needed / sizeof(HMODULE), 128); ++i) {
+        MODULEINFO info{};
+        if (GetModuleInformation(GetCurrentProcess(), modules[i], &info, sizeof info))
+            shared.modules[shared.module_count++] = {reinterpret_cast<uint64_t>(info.lpBaseOfDll), info.SizeOfImage};
+        if (modules[i] == GetModuleHandleW(nullptr)) {
+            shared.exe_begin = reinterpret_cast<uint64_t>(info.lpBaseOfDll);
+            shared.exe_end = shared.exe_begin + info.SizeOfImage;
+        }
+    }
+    static const bool reported = std::atexit(shared_reads_report) == 0;
+    return shared.page_count != 0;
+}
+}
+bool set_shared_pages_out(bool out) {
+    if (!state.initialized || state.running) return false;
+    if (out == shared.out) return true;
+    if (out && !shared.found && !find_shared_pages()) return false;
+    if (!shared.page_count) return !out;
+    for (unsigned i = 0; i != shared.page_count; ++i) *shared.pages[i].leaf = out ? 0 : shared.pages[i].entry;
+    shared.out = out;
+    return true;
+}
+extern "C" bool whp_resident_page_fault(fault_context *context) {
+    if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
+    if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
+    if (shared.out && shared_page_event(*context)) return true;
+    state.faults++;
+    // a #PF write
+    if (checkpoint.armed && checkpoint.handler && context->error < 0x10000 && (context->error & 2) &&
+        context->address - checkpoint.page < 4096) {
+        ++checkpoint.hits;
+        return checkpoint.handler(checkpoint.opaque, context->address, *context);
+    }
+    if (state.in_fault) return false;
+    state.in_fault = true;
+    for (size_t i = 0; i < context->gpr.size(); ++i) {
+        volatile uint64_t &destination = state.last_fault.gpr[i];
+        destination = context->gpr[i];
+    }
+    state.last_fault.pc = context->pc;
+    state.last_fault.flags = context->flags;
+    state.last_fault.error = context->error;
+    state.last_fault.address = context->address;
+    state.has_fault = true;
+    state.last_fault_handled = state.fault && state.fault(state.fault_opaque, *context);
+    state.in_fault = false;
+    return state.last_fault_handled;
+}
+uint64_t entry_count() { return entries_ever; }
+void note_progress() { progress_marks = progress_marks + 1; }
+int enter(int (*fn)(void *), void *arg) {
+    if (!state.initialized || state.running || !fn) return -1;
+    if (!attach_current_thread()) return -1;
+    WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags, WHvX64RegisterRcx, WHvX64RegisterRdx};
+    WHV_REGISTER_VALUE values[5]{};
+    values[0].Reg64 = reinterpret_cast<uintptr_t>(&whp_guest_entry);
+    values[1].Reg64 = reinterpret_cast<uintptr_t>(state.arena + arena_bytes) - 8;
+    values[2].Reg64 = apic.handler ? 0x202 : 2; // IF
+    values[3].Reg64 = reinterpret_cast<uintptr_t>(fn);
+    values[4].Reg64 = reinterpret_cast<uintptr_t>(arg);
+    if (!ok(WHvSetVirtualProcessorRegisters(state.partition, 0, names, 5, values), "set payload entry")) return -1;
+    state.tables.acknowledge_host_invalidation();
+    profile.configure();
+    const bool sampling = profile.enabled(state.entries);
+    struct deadline_guard {
+        PTP_TIMER timer{};
+        WHV_PARTITION_HANDLE partition{};
+        volatile LONG expired{};
+        uint64_t progress{};
+        ~deadline_guard() {
+            if (!timer) return;
+            SetThreadpoolTimer(timer, nullptr, 0, 0);
+            WaitForThreadpoolTimerCallbacks(timer, TRUE);
+            CloseThreadpoolTimer(timer);
+        }
+    } deadline;
+    deadline.partition = state.partition;
+    deadline.timer = CreateThreadpoolTimer(
+        [](PTP_CALLBACK_INSTANCE, void *opaque, PTP_TIMER) {
+            auto &guard = *static_cast<deadline_guard *>(opaque);
+            // Windows 9x spins in its idle loop instead of halting.
+            if (const uint64_t marks = progress_marks; marks != guard.progress) {
+                guard.progress = marks;
+                return;
+            }
+            InterlockedExchange(&guard.expired, 1);
+            WHvCancelRunVirtualProcessor(guard.partition, 0, 0);
+        }, &deadline, nullptr);
+    if (!deadline.timer) return -1;
+    ULARGE_INTEGER due{};
+    due.QuadPart = static_cast<uint64_t>(-60ll * 10000000);
+    FILETIME due_time{due.LowPart, due.HighPart};
+    deadline.progress = progress_marks;
+    SetThreadpoolTimer(deadline.timer, &due_time, 60000, 0);
+    uint64_t deadline_scheduled_at = GetTickCount64();
+    deadline_guard sample_timer;
+    if (sampling) {
+        sample_timer.timer = CreateThreadpoolTimer(
+            [](PTP_CALLBACK_INSTANCE, void *partition, PTP_TIMER) {
+                WHvCancelRunVirtualProcessor(partition, 0, 0);
+            }, state.partition, nullptr);
+        if (!sample_timer.timer) return -1;
+        ULARGE_INTEGER sample_due{};
+        const int64_t first = 1 + static_cast<int64_t>(__rdtsc() % (profile.period * 10000ull));
+        sample_due.QuadPart = static_cast<uint64_t>(-first);
+        FILETIME sample_time{sample_due.LowPart, sample_due.HighPart};
+        SetThreadpoolTimer(sample_timer.timer, &sample_time, profile.period, 0);
+    }
+    frame_measurement measurement;
+    state.entries++;
+    entries_ever++;
+    state.has_fault = false;
+    for (;;) {
+        WHV_RUN_VP_EXIT_CONTEXT out{};
+        state.running = true;
+        const HRESULT rc = WHvRunVirtualProcessor(state.partition, 0, &out, sizeof(out));
+        state.running = false;
+        if (!ok(rc, "run resident payload")) return -1;
+        if (out.ExitReason == WHvRunVpExitReasonCanceled && InterlockedExchange(&dynamic.fired, 0)) {
+            ++dynamic.handled;
+            const uint64_t next = dynamic.handler
+                ? dynamic.handler(dynamic.opaque, out.VpContext.Rip, host_to_guest(__rdtsc()),
+                                 timer_registers{})
+                : 0;
+            const uint64_t current = dynamic.target, watchdog = next > dynamic.grace ? next - dynamic.grace : 1;
+            if (next) dynamic.target = current && current < watchdog ? current : watchdog;
+            continue;
+        }
+        if (out.ExitReason == WHvRunVpExitReasonCanceled && dynamic.handler && !profile.file &&
+            !InterlockedCompareExchange(&deadline.expired, 0, 0)) {
+            ++dynamic.stale;
+            continue;
+        }
+        if (out.ExitReason == WHvRunVpExitReasonCanceled && profile.file &&
+            !InterlockedCompareExchange(&deadline.expired, 0, 0)) {
+            if (!sampling) continue;
+            const WHV_REGISTER_NAME sample_names[] = {WHvX64RegisterRip, WHvX64RegisterRsp,
+                WHvX64RegisterRax, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRbx,
+                WHvX64RegisterRbp, WHvX64RegisterRsi, WHvX64RegisterRdi, WHvX64RegisterR8,
+                WHvX64RegisterR9, WHvX64RegisterR10, WHvX64RegisterR11, WHvX64RegisterR12,
+                WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15};
+            WHV_REGISTER_VALUE sample_values[17]{};
+            if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, sample_names,
+                profile.stacks ? 17 : 2, sample_values), "sample VP")) return -1;
+            FILETIME timestamp{};
+            GetSystemTimePreciseAsFileTime(&timestamp);
+            const uint64_t ticks = (uint64_t(timestamp.dwHighDateTime) << 32) | timestamp.dwLowDateTime;
+            const uint64_t unix_ns = (ticks - UINT64_C(116444736000000000)) * 100;
+            std::fprintf(profile.file, "%llu,0x%llx,0x%llx,%u,%llu",
+                (unsigned long long)(state.entries - 1), (unsigned long long)sample_values[0].Reg64,
+                (unsigned long long)sample_values[1].Reg64, state.in_fault, (unsigned long long)unix_ns);
+            if (profile.stacks) {
+                std::array<uint64_t, 17> registers{};
+                constexpr unsigned indices[]{2, 3, 4, 5, 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0};
+                for (unsigned n = 0; n < 17; ++n) registers[n] = sample_values[indices[n]].Reg64;
+                const auto trace = capture_profile_stack(registers);
+                std::fprintf(profile.file, ",%s,", trace.stop);
+                for (unsigned n = 0; n < trace.count; ++n) std::fprintf(profile.file, "%s0x%llx", n ? ";" : "",
+                    static_cast<unsigned long long>(trace.pcs[n]));
+            }
+            std::fputc('\n', profile.file);
+            ++profile.samples;
+            continue;
+        }
+        const bool port_exit = out.ExitReason == WHvRunVpExitReasonX64IoPortAccess;
+        if (port_exit && out.IoPortAccess.PortNumber == 0xE8 &&
+            out.VpContext.Rip == reinterpret_cast<uintptr_t>(&whp_payload_return)) {
+            WHV_REGISTER_VALUE result{};
+            const WHV_REGISTER_NAME name = WHvX64RegisterRax;
+            if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, &name, 1, &result), "read payload result")) return -1;
+            measurement.completed = true;
+            measurement.result = static_cast<int>(result.Reg64);
+            return static_cast<int>(result.Reg64);
+        }
+        if (port_exit && out.IoPortAccess.PortNumber == 0xE9 &&
+            out.VpContext.Rip == reinterpret_cast<uintptr_t>(&whp_service_exit)) {
+            const uint64_t service_started = measurement.active ? profile_now_ns() : 0;
+            WHV_REGISTER_NAME service_names[] = {WHvX64RegisterRcx, WHvX64RegisterRdx};
+            WHV_REGISTER_VALUE service_values[2]{};
+            if (!ok(WHvGetVirtualProcessorRegisters(state.partition, 0, service_names, 2, service_values), "read service request")) return -1;
+            const auto id = service_values[0].Reg64;
+            const auto request = service_values[1].Reg64;
+            if (id >= state.services.size()) return -1;
+            const auto &service = state.services[id];
+            const auto *s = find_span(request, service.request_bytes);
+            if (!service.invoke || !s || !s->writable) return -1;
+            const int result = service.invoke(service.opaque, reinterpret_cast<void *>(request));
+            state.services_called++;
+            if (const uint64_t now = GetTickCount64(); now - deadline_scheduled_at >= 1000) {
+                deadline_scheduled_at = now;
+                SetThreadpoolTimer(deadline.timer, &due_time, 60000, 0);
+            }
+            const bool flush = state.tables.host_invalidation_pending();
+            const auto continuation = flush ? &whp_service_return_flush : &whp_service_return;
+            if (!set_scalar(WHvX64RegisterRax, static_cast<uint64_t>(result)) ||
+                !set_scalar(WHvX64RegisterRip, reinterpret_cast<uintptr_t>(continuation))) return -1;
+            state.tables.acknowledge_host_invalidation();
+            state.service_flushes += flush;
+            measurement.note_service(id, service_started);
+            continue;
+        }
+        std::fprintf(stderr, "[whp] unexpected exit=%x pc=%llx\n", unsigned(out.ExitReason),
+                     static_cast<unsigned long long>(out.VpContext.Rip));
+        if (out.ExitReason == WHvRunVpExitReasonMemoryAccess)
+            for (size_t i = 0; i != state.span_count; ++i) {
+                const auto &s = state.spans[i];
+                if (out.MemoryAccess.Gpa - s.physical >= s.bytes) continue;
+                const uintptr_t host = s.address + (out.MemoryAccess.Gpa - s.physical);
+                std::fprintf(stderr, "[whp] resident code touched %p: %s\n", reinterpret_cast<void *>(host),
+                             lazy_region_of(host, 1) ? "reserved, never committed (commit_memory)"
+                                                     : "no host memory behind it");
+            }
+        const WHV_REGISTER_NAME live_names[]{WHvX64RegisterRax, WHvX64RegisterRcx,
+            WHvX64RegisterRdx, WHvX64RegisterRbx, WHvX64RegisterRsp, WHvX64RegisterRbp,
+            WHvX64RegisterRsi, WHvX64RegisterRdi, WHvX64RegisterR8, WHvX64RegisterR9,
+            WHvX64RegisterR10, WHvX64RegisterR11, WHvX64RegisterR12, WHvX64RegisterR13,
+            WHvX64RegisterR14, WHvX64RegisterR15};
+        WHV_REGISTER_VALUE live_values[16]{};
+        if (SUCCEEDED(WHvGetVirtualProcessorRegisters(state.partition, 0, live_names, 16, live_values)))
+            for (unsigned n = 0; n < 16; ++n)
+                std::fprintf(stderr, "[whp] live gpr[%u]=%llx\n", n,
+                             (unsigned long long)live_values[n].Reg64);
+        if (out.VpContext.Rip >= 64 && find_span(out.VpContext.Rip - 64, 192)) {
+            const auto *bytes = reinterpret_cast<const unsigned char *>(out.VpContext.Rip - 64);
+            std::fprintf(stderr, "[whp] live code@%llx=", (unsigned long long)(out.VpContext.Rip - 64));
+            for (unsigned n = 0; n < 192; ++n) std::fprintf(stderr, "%02x", bytes[n]);
+            std::fputc('\n', stderr);
+        }
+        if (out.ExitReason == WHvRunVpExitReasonException)
+            std::fprintf(stderr, "[whp] exception vector=%u error=%x\n",
+                         unsigned(out.VpException.ExceptionType), unsigned(out.VpException.ErrorCode));
+        HMODULE module{};
+        wchar_t module_path[512]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(state.has_fault ? state.last_fault.pc : out.VpContext.Rip), &module)) {
+            GetModuleFileNameW(module, module_path, 512);
+            std::fprintf(stderr, "[whp] module=%ls rva=%llx\n", module_path,
+                (unsigned long long)((state.has_fault ? state.last_fault.pc : out.VpContext.Rip) - reinterpret_cast<uintptr_t>(module)));
+        }
+        if (state.has_fault) {
+            std::fprintf(stderr, "[whp] callback handled=%u\n", state.last_fault_handled);
+            const auto &c = state.last_fault;
+            std::fprintf(stderr, "[whp] fault pc=%llx address=%llx error=%llx sp=%llx\n",
+                (unsigned long long)c.pc, (unsigned long long)c.address,
+                (unsigned long long)c.error, (unsigned long long)c.gpr[rsp]);
+            for (unsigned i = 0; i < 16; ++i)
+                std::fprintf(stderr, "[whp] fault gpr[%u]=%llx\n", i,
+                    (unsigned long long)c.gpr[i]);
+            if (c.pc >= 32 && find_span(c.pc - 32, 96)) {
+                const auto *bytes = reinterpret_cast<const unsigned char *>(c.pc - 32);
+                std::fprintf(stderr, "[whp] fault code@%llx=", (unsigned long long)(c.pc - 32));
+                for (unsigned i = 0; i < 96; ++i) std::fprintf(stderr, "%02x", bytes[i]);
+                std::fprintf(stderr, "\n");
+            }
+            const auto stack = c.gpr[rsp];
+            if (find_span(stack, 32 * sizeof(uint64_t))) {
+                const auto *words = reinterpret_cast<const uint64_t *>(stack);
+                for (unsigned i = 0; i < 32; ++i) {
+                    std::fprintf(stderr, "[whp] stack-word+%x=%llx\n", i * 8, (unsigned long long)words[i]);
+                    HMODULE owner{};
+                    wchar_t name[512]{};
+                    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(words[i]), &owner)) {
+                        GetModuleFileNameW(owner, name, 512);
+                        std::fprintf(stderr, "[whp] stack+%x value=%llx module=%ls rva=%llx\n",
+                            i * 8, (unsigned long long)words[i], name,
+                            (unsigned long long)(words[i] - reinterpret_cast<uintptr_t>(owner)));
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+}
+memory_stats get_memory_stats() { return {state.faults, state.mappings, state.tables.used_bytes(), state.service_flushes}; }
+uint64_t generation() { return vm_generation; }
+bool initialized() { return state.initialized; }
+bool add_runtime_modules() {
+    // kernel32: a thread_local with a destructor registers it through mingw's
+    // __mingw_cxa_thread_atexit, which calls TlsGetValue/TlsSetValue (user-mode TEB access).
+    for (const wchar_t *name : {L"ucrtbase.dll", L"kernelbase.dll", L"kernel32.dll", L"ntdll.dll",
+                                L"libc++.dll", L"libunwind.dll"}) {
+        if (HMODULE module = GetModuleHandleW(name); module && !add_module(module)) return false;
+    }
+    return add_memory(reinterpret_cast<void *>(0x7ffe0000), 4096, false);
+}
+bool shutdown() {
+    if (state.running) return false;
+    wakes_open = false;
+    while (wakes_under_way.load()) SwitchToThread();
+    bool good = true;
+    if (dynamic.thread) {
+        dynamic.stop = 1;
+        dynamic.target = ~uint64_t{0};
+        WaitForSingleObject(dynamic.thread, 2000);
+        CloseHandle(dynamic.thread);
+        dynamic.thread = {};
+        dynamic.handler = {};
+        if (console_diagnostics)
+            std::fprintf(stderr, "[whp-hybrid] stops=%llu handled=%llu stale=%llu waits=%llu "
+                                 "checkpoint-arms=%llu checkpoint-hits=%llu\n",
+                (unsigned long long)dynamic.stops, (unsigned long long)dynamic.handled,
+                (unsigned long long)dynamic.stale, (unsigned long long)dynamic.waits,
+                (unsigned long long)checkpoint.arms, (unsigned long long)checkpoint.hits);
+    }
+    if (state.vp && console_diagnostics) {
+        WHV_PROCESSOR_RUNTIME_COUNTERS runtime_counters{};
+        const HRESULT runtime_rc = WHvGetVirtualProcessorCounters(state.partition, 0,
+            WHvProcessorCounterSetRuntime, &runtime_counters, sizeof(runtime_counters), nullptr);
+        if (SUCCEEDED(runtime_rc))
+            std::fprintf(stderr, "[whp-runtime] total-ms=%.3f hypervisor-ms=%.3f\n",
+                runtime_counters.TotalRuntime100ns / 10000.0, runtime_counters.HypervisorRuntime100ns / 10000.0);
+        else std::fprintf(stderr, "[whp-runtime] counters unavailable HRESULT=%08lx\n", (unsigned long)runtime_rc);
+        WHV_PROCESSOR_ACTIVITY_COUNTERS activity{};
+        if (SUCCEEDED(WHvGetVirtualProcessorCounters(state.partition, 0,
+                WHvProcessorCounterSetIntercepts, &activity, sizeof(activity), nullptr))) {
+            const auto report = [](const char *name, const WHV_PROCESSOR_INTERCEPT_COUNTER &counter) {
+                std::fprintf(stderr, "[whp-intercepts] %s count=%llu time-ms=%.3f\n", name,
+                    (unsigned long long)counter.Count, counter.Time100ns / 10000.0);
+            };
+            report("page-invalidations", activity.PageInvalidations);
+            report("control-registers", activity.ControlRegisterAccesses);
+            report("page-faults", activity.PageFaultIntercepts);
+            report("nested-page-faults", activity.NestedPageFaultIntercepts);
+            report("halt", activity.HaltInstructions);
+            report("other", activity.OtherIntercepts);
+        }
+    }
+    const bool counted = state.partition && console_diagnostics;
+    if (state.vp) good = ok(WHvDeleteVirtualProcessor(state.partition, 0), "delete VP") && good;
+    if (state.partition) good = ok(WHvDeletePartition(state.partition), "delete partition") && good;
+    if (!good) return false;
+    if (state.pool) VirtualFree(state.pool, 0, MEM_RELEASE);
+    if (state.arena) VirtualFree(state.arena, 0, MEM_RELEASE);
+    if (counted) {
+        std::fprintf(stderr, "[whp] entries=%llu resident-faults=%llu host-services=%llu table-bytes=%zu\n",
+            (unsigned long long)state.entries, (unsigned long long)state.faults,
+            (unsigned long long)state.services_called, state.tables.used_bytes());
+        std::fprintf(stderr, "[whp] host-service-tlb-flushes=%llu fills=%llu fill-bytes=%llu\n",
+            (unsigned long long)state.service_flushes, (unsigned long long)state.fills,
+            (unsigned long long)state.fill_bytes);
+        std::fprintf(stderr, "[whp] large-leaf-installs=%llu large-leaf-splits=%llu\n",
+            (unsigned long long)state.tables.large_leaf_installs(), (unsigned long long)state.tables.large_leaf_splits());
+        for (size_t i = 0, n = lazy_count.load(std::memory_order_acquire); i != n; ++i) {
+            const auto &r = lazy_regions[i];
+            size_t chunks = 0;
+            for (const auto &word : r.committed) chunks += __builtin_popcountll(word.load(std::memory_order_relaxed));
+            std::fprintf(stderr, "[whp] %s region %p + %zu MiB: %zu MiB committed on use\n",
+                         r.protect == PAGE_EXECUTE_READWRITE ? "executable" : "data", reinterpret_cast<void *>(r.base),
+                         r.bytes >> 20, chunks * (commit_chunk >> 20));
+        }
+    }
+    profile.close();
+    state = {};
+    return true;
+}
+}
+
+
+

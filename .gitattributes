@@ -6,3 +6,9 @@
 
 # Shell scripts are always checked out using LF locally
 *.sh eol=lf
+
+# Xbox executables (a vendored dashboard) are binary
+*.xbe binary
+
+# Compiler profiles (emusyne-android/pgo) are binary
+*.profdata binary

@@ -1,0 +1,487 @@
+#include "raw_disc_source.h"
+#include "host_memory.h"
+#include "qcow2_host.h"
+#include "helpers/machine_nvram.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+class positional_file {
+public:
+    positional_file() = default;
+    positional_file(const positional_file &) = delete;
+    positional_file &operator=(const positional_file &) = delete;
+    ~positional_file() { close(); }
+#if defined(_WIN32)
+    bool open(const char *path) {
+        close();
+        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        handle = h;
+        return true;
+    }
+    bool read(u64 offset, void *out, u64 bytes) const {
+        if (!handle) return false;
+        auto *at = static_cast<u8 *>(out);
+        while (bytes) {
+            // A synchronous handle reads at the OVERLAPPED's offset.
+            OVERLAPPED where{};
+            where.Offset = DWORD(offset);
+            where.OffsetHigh = DWORD(offset >> 32);
+            DWORD got = 0;
+            if (!ReadFile(static_cast<HANDLE>(handle), at, DWORD(std::min<u64>(bytes, 1u << 30)), &got, &where) || !got)
+                return false;
+            at += got; offset += got; bytes -= got;
+        }
+        return true;
+    }
+    void low_priority() const {
+        if (!handle) return;
+        FILE_IO_PRIORITY_HINT_INFO hint{};
+        hint.PriorityHint = IoPriorityHintLow;
+        SetFileInformationByHandle(static_cast<HANDLE>(handle), FileIoPriorityHintInfo, &hint, sizeof hint);
+    }
+    void close() {
+        if (handle) CloseHandle(static_cast<HANDLE>(handle));
+        handle = nullptr;
+    }
+private:
+    void *handle{};
+#else
+    bool open(const char *path) {
+        close();
+        fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        return fd >= 0;
+    }
+    bool read(u64 offset, void *out, u64 bytes) const {
+        if (fd < 0) return false;
+        auto *at = static_cast<u8 *>(out);
+        while (bytes) {
+            const ssize_t got = ::pread(fd, at, static_cast<size_t>(std::min<u64>(bytes, 1u << 30)), static_cast<off_t>(offset));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            at += got; offset += static_cast<u64>(got); bytes -= static_cast<u64>(got);
+        }
+        return true;
+    }
+    void low_priority() const {}
+    void close() {
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+    }
+private:
+    i32 fd{-1};
+#endif
+};
+
+u64 spare_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    return GlobalMemoryStatusEx(&status) ? u64(status.ullAvailPhys) : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    return pages > 0 && page > 0 ? static_cast<u64>(pages) * static_cast<u64>(page) / 2 : 0;
+#endif
+}
+u8 *reserve(u64 bytes) {
+#if defined(_WIN32)
+    return static_cast<u8 *>(VirtualAlloc(nullptr, SIZE_T(bytes), MEM_RESERVE, PAGE_NOACCESS));
+#else
+    // Anonymous pages take memory only once touched.
+    void *p = mmap(nullptr, static_cast<size_t>(bytes), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? nullptr : static_cast<u8 *>(p);
+#endif
+}
+bool commit(u8 *at, u64 bytes) {
+#if defined(_WIN32)
+    return VirtualAlloc(at, SIZE_T(bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+    return true;
+#endif
+}
+void release(u8 *p, u64 bytes) {
+    if (!p) return;
+#if defined(_WIN32)
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    munmap(p, static_cast<size_t>(bytes));
+#endif
+}
+bool all_zero(const u8 *p, u64 bytes) {
+    u64 any = 0, i = 0;
+    for (; i + 8 <= bytes; i += 8) { u64 v; std::memcpy(&v, p + i, 8); any |= v; }
+    for (; i < bytes; ++i) any |= p[i];
+    return !any;
+}
+constexpr u64 margin = static_cast<u64>(2) << 30;
+std::atomic<u64> resident{};
+constexpr u64 chunk = static_cast<u64>(8) << 20;
+constexpr u64 block = static_cast<u64>(64) << 10;
+constexpr u64 none = ~static_cast<u64>(0);
+enum : u8 { in_file = 0, in_memory = 1, empty = 2 };
+
+struct raw_disc {
+    // Reads on one synchronous handle take turns.
+    positional_file file, loading;
+    std::string what;
+    u64 base{}, size{};
+    u8 *memory{};
+    std::vector<std::atomic<u8>> state;
+    std::vector<u8> done;
+    std::atomic<u64> jump{none};
+    std::atomic<u64> held{};
+    std::atomic<bool> stop{};
+    std::thread loader;
+    ~raw_disc() {
+        stop.store(true, std::memory_order_relaxed);
+        if (loader.joinable()) loader.join();
+        resident.fetch_sub(held.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        release(memory, size);
+    }
+    [[nodiscard]] bool known(u64 offset, u64 bytes) const {
+        if (!memory) return false;
+        for (u64 b = offset / block; b <= (offset + bytes - 1) / block; ++b)
+            if (state[b].load(std::memory_order_acquire) == in_file) return false;
+        return true;
+    }
+    void copy_out(u64 offset, u8 *out, u64 bytes) const {
+        while (bytes) {
+            const u64 b = offset / block, n = std::min(bytes, (b + 1) * block - offset);
+            if (state[b].load(std::memory_order_acquire) == in_memory) std::memcpy(out, memory + offset, n);
+            else std::memset(out, 0, n);
+            offset += n; out += n; bytes -= n;
+        }
+    }
+    bool read(u64 offset, u8 *out, u64 bytes) {
+        if (offset > size || bytes > size - offset) return false;
+        if (!bytes) return true;
+        if (known(offset, bytes)) {
+            copy_out(offset, out, bytes);
+            return true;
+        }
+        if (memory) jump.store(offset / chunk, std::memory_order_relaxed);
+        return file.read(base + offset, out, bytes);
+    }
+    bool take(u64 b) {
+        const u64 at = b * block, n = std::min(block, size - at);
+#if defined(_WIN32)
+        if (spare_memory() < margin || !commit(memory + at, n)) return false;
+#else
+        if (resident.load(std::memory_order_relaxed) + n + margin > spare_memory()) return false;
+#endif
+        resident.fetch_add(n, std::memory_order_relaxed);
+        held.fetch_add(n, std::memory_order_relaxed);
+        return true;
+    }
+    void load() {
+        const auto started = std::chrono::steady_clock::now();
+        const u64 chunks = done.size();
+        std::vector<u8> staging(static_cast<size_t>(std::min(chunk, size)));
+        u64 cursor = 0, left = chunks;
+        bool short_of_memory = false;
+        while (left && !stop.load(std::memory_order_relaxed) && !short_of_memory) {
+            if (const u64 asked = jump.exchange(none, std::memory_order_relaxed); asked != none) cursor = asked;
+            u64 c = cursor;
+            for (u64 n = 0; n < chunks && done[c]; ++n) c = (c + 1) % chunks;
+            const u64 at = c * chunk, n = std::min(chunk, size - at);
+            if (!loading.read(base + at, staging.data(), n)) {
+                std::fprintf(stderr, "[disc] %s: a read of the load failed at %.1f GB: the rest is read as asked\n",
+                             what.c_str(), static_cast<f64>(at) / (1 << 30));
+                return;
+            }
+            for (u64 off = 0; off < n && !short_of_memory; off += block) {
+                const u64 b = (at + off) / block, m = std::min(block, n - off);
+                if (state[b].load(std::memory_order_relaxed) != in_file) continue;
+                if (all_zero(staging.data() + off, m)) state[b].store(empty, std::memory_order_release);
+                else if (take(b)) {
+                    std::memcpy(memory + at + off, staging.data() + off, m);
+                    state[b].store(in_memory, std::memory_order_release);
+                } else short_of_memory = true;
+            }
+            done[c] = 1;
+            cursor = (c + 1) % chunks;
+            --left;
+        }
+        const f64 seconds = std::chrono::duration<f64>(std::chrono::steady_clock::now() - started).count();
+        const f64 data = static_cast<f64>(held.load(std::memory_order_relaxed)) / (1 << 20);
+        if (short_of_memory)
+            std::fprintf(stderr, "[disc] %s: memory ran short after %.0f MB of its data (%.1f s): the rest is read as asked\n",
+                         what.c_str(), data, seconds);
+        else if (!left)
+            std::fprintf(stderr, "[disc] %s: in memory, %.1f s (%.0f MB of data, the rest empty)\n", what.c_str(), seconds, data);
+    }
+};
+bool read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
+    return static_cast<raw_disc *>(ctx)->read(offset, out, bytes);
+}
+
+bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, const char *what) {
+    auto disc = std::make_shared<raw_disc>();
+    disc->what = what;
+    disc->base = offset;
+    disc->size = size;
+    if (!size || !disc->file.open(path)) {
+        std::fprintf(stderr, "[disc] %s: cannot open %s\n", what, path);
+        return false;
+    }
+    CHD_LOAD_MODE mode = mfs->chd_mode;
+#if defined(__ANDROID__)
+    // Android takes an app's anonymous memory back well before it runs out. The kernel's cache of
+    // the file holds a disc as well and lets it go for free.
+    if (mode != CHD_TO_RAM && mode != CHD_STREAM) {
+        mode = CHD_STREAM;
+        std::fprintf(stderr, "[disc] %s: read as asked (Android: the system's file cache holds it)\n", what);
+    }
+#endif
+    if (mode != CHD_STREAM && too_large_to_load(size)) {
+        mode = CHD_STREAM;
+        std::fprintf(stderr, "[disc] %s: %.1f GB is more than half this computer's memory (%.1f GB): read as asked\n",
+                     what, static_cast<f64>(size) / (1 << 30), static_cast<f64>(host_physical_memory()) / (1 << 30));
+    }
+    if (mode != CHD_STREAM) {
+        const u64 spare = spare_memory();
+        if (spare < margin)
+            std::fprintf(stderr, "[disc] %s: this machine has no memory to spare (%.1f GB free): read as asked\n",
+                         what, static_cast<f64>(spare) / (1 << 30));
+        else if (!disc->loading.open(path) || !(disc->memory = reserve(size)))
+            std::fprintf(stderr, "[disc] %s: no room for %.1f GB: read as asked\n", what, static_cast<f64>(size) / (1 << 30));
+        else {
+            disc->state = std::vector<std::atomic<u8>>((size + block - 1) / block);
+            disc->done.assign((size + chunk - 1) / chunk, 0);
+            std::fprintf(stderr, "[disc] %s: loading what %.1f GB hold into memory%s\n", what, static_cast<f64>(size) / (1 << 30),
+                         mode == CHD_TO_RAM ? " before it starts" : "");
+            if (mode == CHD_TO_RAM) disc->load();
+            else {
+                disc->loading.low_priority();
+                disc->loader = std::thread([raw = disc.get()] { raw->load(); });
+            }
+        }
+    }
+    mfs->disc_rd = {};
+    mfs->disc_rd.ctx = disc.get();
+    mfs->disc_rd.read_bytes = &read_bytes;
+    mfs->disc_rd.bytes = size;
+    mfs->disc_source = disc;
+    return true;
+}
+
+constexpr auto write_back_idle = std::chrono::seconds(1);
+constexpr auto write_back_longest = std::chrono::seconds(5);
+
+struct qcow2_disk {
+    std::unique_ptr<qcow2::image> image;
+    std::unique_ptr<qcow2_host::mapped_nvram> nvram;
+    std::string what;
+    u64 size{};
+    bool in_place{};
+    u8 *changed{};
+    std::vector<u8> dirty;
+    bool failed{};
+    std::mutex lock;
+    std::condition_variable wake;
+    std::thread writer;
+    bool waiting{};
+    bool stopping{};
+    std::chrono::steady_clock::time_point first_write, last_write;
+    ~qcow2_disk() {
+        if (writer.joinable()) {
+            {
+                const std::lock_guard<std::mutex> hold(lock);
+                stopping = true;
+            }
+            wake.notify_one();
+            writer.join();
+        }
+        if (in_place && image && !image->close())
+            std::fprintf(stderr, "[disc] %s: the image could not be flushed as it closed: %s\n", what.c_str(),
+                         image->error().c_str());
+        release(changed, size);
+    }
+    bool fail(const char *doing) {
+        if (!failed)
+            std::fprintf(stderr, "[disc] %s: a %s failed: %s\n", what.c_str(), doing, image->error().c_str());
+        failed = true;
+        return false;
+    }
+    void start_writer() {
+        writer = std::thread([this] {
+            std::unique_lock<std::mutex> hold(lock);
+            while (!stopping) {
+                if (!waiting) {
+                    wake.wait(hold);
+                    continue;
+                }
+                const auto due = std::min(last_write + write_back_idle, first_write + write_back_longest);
+                if (std::chrono::steady_clock::now() < due) {
+                    wake.wait_until(hold, due);
+                    continue;
+                }
+                waiting = false;
+                if (!image->write_tables()) fail("write-back");
+            }
+        });
+    }
+    bool read(u64 offset, u8 *out, u64 bytes) {
+        if (offset > size || bytes > size - offset) return false;
+        const std::lock_guard<std::mutex> hold(lock);
+        if (!changed) return image->read(offset, std::span<u8>(out, bytes)) || fail("read");
+        while (bytes) {
+            const u64 b = offset / block;
+            u64 n = std::min(bytes, (b + 1) * block - offset);
+            if (dirty[b]) std::memcpy(out, changed + offset, n);
+            else {
+                for (u64 next = b + 1; n < bytes && !dirty[next]; ++next) n = std::min(bytes, n + block);
+                if (!image->read(offset, std::span<u8>(out, n))) return fail("read");
+            }
+            offset += n; out += n; bytes -= n;
+        }
+        return true;
+    }
+    bool write(u64 offset, const u8 *in, u64 bytes) {
+        if (offset > size || bytes > size - offset) return false;
+        std::unique_lock<std::mutex> hold(lock);
+        if (!changed) {
+            if (!image->write(offset, std::span<const u8>(in, bytes))) return fail("write");
+            last_write = std::chrono::steady_clock::now();
+            if (waiting) return true;
+            waiting = true;
+            first_write = last_write;
+            hold.unlock();
+            wake.notify_one();
+            return true;
+        }
+        while (bytes) {
+            const u64 b = offset / block, n = std::min(bytes, (b + 1) * block - offset);
+            if (!dirty[b]) {
+                const u64 start = b * block, length = std::min(block, size - start);
+                if (!commit(changed + start, length)) return false;
+                if (!image->read(start, std::span<u8>(changed + start, length))) return fail("read");
+                dirty[b] = 1;
+            }
+            std::memcpy(changed + offset, in, n);
+            offset += n; in += n; bytes -= n;
+        }
+        return true;
+    }
+    bool flush() {
+        const std::lock_guard<std::mutex> hold(lock);
+        waiting = false;
+        return !in_place || image->flush() || fail("flush");
+    }
+};
+bool qcow2_read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
+    return static_cast<qcow2_disk *>(ctx)->read(offset, out, bytes);
+}
+bool qcow2_write_bytes(void *ctx, u64 offset, const u8 *in, u64 bytes) {
+    return static_cast<qcow2_disk *>(ctx)->write(offset, in, bytes);
+}
+bool qcow2_flush(void *ctx) { return static_cast<qcow2_disk *>(ctx)->flush(); }
+std::string size_text(u64 bytes) {
+    char text[32];
+    if (bytes >= (static_cast<u64>(1) << 30)) std::snprintf(text, sizeof text, "%.1f GB", static_cast<f64>(bytes) / (1 << 30));
+    else std::snprintf(text, sizeof text, "%.0f MB", static_cast<f64>(bytes) / (1 << 20));
+    return text;
+}
+// xemu's save states, each with the machine's memory and devices, and snapshots of the disk alone.
+std::string snapshot_text(const qcow2::image &image) {
+    u64 states = 0, state_bytes = 0, disk_only = 0;
+    for (const qcow2::snapshot &snapshot : image.snapshots()) {
+        if (snapshot.vm_state_size) {
+            ++states;
+            state_bytes += snapshot.vm_state_size;
+        } else ++disk_only;
+    }
+    std::string text;
+    if (states)
+        text = std::to_string(states) + (states == 1 ? " xemu save state" : " xemu save states") + " (" +
+               size_text(state_bytes) + " of saved machine state)";
+    if (disk_only) {
+        if (!text.empty()) text += " and ";
+        text += std::to_string(disk_only) + (disk_only == 1 ? " snapshot" : " snapshots") + " of the disk alone";
+    }
+    return text;
+}
+}
+
+bool raw_disc_attach(multi_file_set *mfs, const char *path, u64 offset, u64 size, const char *what) {
+    return attach_disc(mfs, path, offset, size, what);
+}
+bool qcow2_disk_in_place(const disc_reader &reader) {
+    return reader.read_bytes == &qcow2_read_bytes && reader.ctx && static_cast<const qcow2_disk *>(reader.ctx)->in_place;
+}
+
+bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, bool session_only,
+                       std::string &note, std::string &error) {
+    bool in_use = false;
+    auto disk = std::make_shared<qcow2_disk>();
+    disk->what = what;
+    disk->image = qcow2_host::open_disk(path, !session_only, note, error, in_use);
+    if (!disk->image) {
+        std::fprintf(stderr, "[disc] %s: %s%s\n", what, in_use ? "" : "cannot open the image: ", error.c_str());
+        return false;
+    }
+    disk->size = disk->image->size();
+    disk->in_place = disk->image->writable();
+    if (session_only) note = "it was opened to be read only";
+    if (!disk->in_place) {
+        if (!(disk->changed = reserve(disk->size))) {
+            error = "no room for " + size_text(disk->size) + " of writes";
+            std::fprintf(stderr, "[disc] %s: %s\n", what, error.c_str());
+            return false;
+        }
+        disk->dirty.assign((disk->size + block - 1) / block, 0);
+        std::fprintf(stderr, "[disc] %s: QCOW2, %s; not written (%s): what the machine writes lasts until it closes\n",
+                     what, size_text(disk->size).c_str(), note.c_str());
+    } else {
+        std::fprintf(stderr, "[disc] %s: QCOW2, %s, written in place\n", what, size_text(disk->size).c_str());
+        disk->start_writer();
+        bool created = false;
+        std::string why;
+        disk->nvram = qcow2_host::map_nvram(path, created, why);
+        if (!disk->nvram)
+            std::fprintf(stderr, "[disc] %s: its NVRAM file (%s.nvram) is not used (%s): the EEPROM and clock last "
+                                 "until the machine closes\n", what, path, why.c_str());
+        else if (created)
+            std::fprintf(stderr, "[disc] %s: a new NVRAM file, %s.nvram, keeps the EEPROM and clock from this first "
+                                 "start on. Saves that cannot be copied to another console are signed with the "
+                                 "EEPROM's key: xemu's need xemu's eeprom.bin in the BIOS folder before a disk's "
+                                 "first start\n", what, path);
+    }
+    if (const std::string snapshots = snapshot_text(*disk->image); !snapshots.empty()) {
+        const bool one = disk->image->snapshots().size() == 1;
+        const char *kept = disk->in_place ? (one ? "writing the disk leaves it as it is"
+                                                 : "writing the disk leaves them as they are")
+                                          : (one ? "it stays as it is" : "they stay as they are");
+        std::fprintf(stderr, "[disc] %s: the image holds %s; %s\n", what, snapshots.c_str(), kept);
+    }
+    mfs->disc_rd = {};
+    mfs->disc_rd.ctx = disk.get();
+    mfs->disc_rd.read_bytes = &qcow2_read_bytes;
+    mfs->disc_rd.write_bytes = &qcow2_write_bytes;
+    mfs->disc_rd.flush = &qcow2_flush;
+    mfs->disc_rd.bytes = disk->size;
+    mfs->disc_source = disk;
+    mfs->nvram = disk->nvram ? disk->nvram->bytes : nullptr;
+    mfs->nvram_bytes = disk->nvram ? machine_nvram::file_bytes : 0;
+    return true;
+}

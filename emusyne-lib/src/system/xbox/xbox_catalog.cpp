@@ -1,0 +1,347 @@
+#include "helpers/catalog_hid_common.h"
+#include "xbox.h"
+#include "xbox_catalog.h"
+namespace {
+CT_ATTACHMENT_CONTRACT(controller_contract, "xbox.controller_port", "Xbox controller port");
+CT_ATTACHMENT_CONTRACT(expansion_contract, "xbox.expansion_slot", "Xbox controller expansion slot");
+CT_ENDPOINTS(controller_endpoints, CT_ENDPOINT("usb", "xbox.controller_port", XBOX::USB::DEVICE::bind_controller_endpoint));
+CT_CONTROLS(controller_controls,
+    CT_CONT_DPAD, CT_FACE_DIAMOND(Y, B, A, X),
+    CT_CONTROL("white", "White", "controller.fire5"),
+    CT_CONTROL("black", "Black", "controller.fire6"),
+    CT_START_ONLY, CT_CONT_SELECT("back", "Back"),
+    CT_CONTROL("left_stick", "Left stick", "controller.stick_left_click"),
+    CT_CONTROL("right_stick", "Right stick", "controller.stick_right_click"),
+    {.id = {"left_stick_x"}, .label = "Left stick X", .kind = HCK_analog_axis, .semantic_id = {"controller.stick_x"}},
+    {.id = {"left_stick_y"}, .label = "Left stick Y", .kind = HCK_analog_axis, .semantic_id = {"controller.stick_y"}},
+    {.id = {"right_stick_x"}, .label = "Right stick X", .kind = HCK_analog_axis, .semantic_id = {"controller.right_stick_x"}},
+    {.id = {"right_stick_y"}, .label = "Right stick Y", .kind = HCK_analog_axis, .semantic_id = {"controller.right_stick_y"}},
+    {.id = {"left_trigger"}, .label = "Left trigger", .kind = HCK_analog_axis, .semantic_id = {"controller.shoulder_left"}},
+    {.id = {"right_trigger"}, .label = "Right trigger", .kind = HCK_analog_axis, .semantic_id = {"controller.shoulder_right"}});
+// The Duke's face: triggers on top, the left stick above the d-pad, BACK and START between, the
+// face buttons top right with white and black below them, the right stick bottom centre.
+CT_LAYOUT_DESCRIPTION(controller_layout, "Xbox Controller", 13, 7.4f,
+    CT_LAYOUT_SIZED("left_trigger", "LT", 0, 0, 2.6f, .7f),
+    CT_LAYOUT_SIZED("right_trigger", "RT", 10.4f, 0, 2.6f, .7f),
+    CT_LAYOUT_SIZED("left_stick_x", "", .2f, 1, 2.6f, 2.6f),
+    CT_LAYOUT_SIZED("left_stick", "L3", .85f, 3.75f, 1.3f, .7f),
+    CT_LAYOUT_SIZED("back", "BACK", 4.8f, 1.4f, 1.5f, .7f),
+    CT_LAYOUT_SIZED("start", "START", 6.7f, 1.4f, 1.5f, .7f),
+    CT_LAYOUT("y", "Y", 11, 1), CT_LAYOUT("x", "X", 10, 2),
+    CT_LAYOUT("b", "B", 12, 2), CT_LAYOUT("a", "A", 11, 3),
+    CT_LAYOUT_SIZED("white", "W", 9.9f, 4.3f, .9f, .8f),
+    CT_LAYOUT_SIZED("black", "Bk", 11.2f, 4.6f, .9f, .8f),
+    CT_LAYOUT("up", "Up", 3.5f, 3.6f), CT_LAYOUT("left", "Left", 2.5f, 4.6f),
+    CT_LAYOUT("right", "Right", 4.5f, 4.6f), CT_LAYOUT("down", "Down", 3.5f, 5.6f),
+    CT_LAYOUT_SIZED("right_stick_x", "", 6.6f, 3.6f, 2.6f, 2.6f),
+    CT_LAYOUT_SIZED("right_stick", "R3", 7.25f, 6.35f, 1.3f, .7f));
+CT_INTERFACES(controller_interfaces,
+    CT_HID_INTERFACE("controls", "Xbox controller", HID_CONTROLLER,
+        XBOX::USB::DEVICE::bind_controller_hid, controller_controls, controller_layout));
+// The expansion slots on top of the controller: A (top) and B (bottom).
+CT_PORTS(controller_slots,
+    CT_PORT("slot.1", "Expansion slot A", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_controller_slot),
+    CT_PORT("slot.2", "Expansion slot B", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_controller_slot));
+CT_DEVICE_TYPE(xbox_controller, "xbox.controller", "Xbox Controller",
+    CT_FACTORY(XBOX::USB::DEVICE::create_controller, XBOX::USB::DEVICE::release_controller),
+    CT_POWER(XBOX::USB::DEVICE::power_on_controller, XBOX::USB::DEVICE::power_off_controller),
+    CT_ENDPOINT_LIST(controller_endpoints), CT_PORT_LIST(controller_slots), CT_INTERFACE_LIST(controller_interfaces));
+// A memory unit: an 8 MB card.
+CT_ENDPOINTS(memory_unit_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_memory_unit_endpoint));
+CT_EXTENSIONS(memory_unit_extensions, ".bin");
+CT_RESOURCES(memory_unit_resources,
+    CT_RUNTIME_BUFFERED_RESOURCE("flash", "Memory unit card", memory_unit_extensions));
+CT_INTERFACES(memory_unit_interfaces,
+    CT_RESOURCE_INTERFACE("storage", "Memory unit storage", HID_REMOVABLE_STORAGE,
+        XBOX::USB::DEVICE::bind_memory_unit_storage, "flash"));
+CT_DEVICE_TYPE(xbox_memory_unit, "xbox.memory_unit", "Xbox Memory Unit",
+    CT_FACTORY(XBOX::USB::DEVICE::create_memory_unit, XBOX::USB::DEVICE::release_memory_unit),
+    CT_POWER(XBOX::USB::DEVICE::power_on_memory_unit, XBOX::USB::DEVICE::power_off_memory_unit),
+    CT_ENDPOINT_LIST(memory_unit_endpoints), CT_INTERFACE_LIST(memory_unit_interfaces),
+    CT_RESOURCE_LIST(memory_unit_resources));
+CT_PORTS(ports,
+    CT_PORT("controller.1", "Controller port 1", "xbox.controller_port", XBOX::USB::bind_controller_port),
+    CT_PORT("controller.2", "Controller port 2", "xbox.controller_port", XBOX::USB::bind_controller_port),
+    CT_PORT("controller.3", "Controller port 3", "xbox.controller_port", XBOX::USB::bind_controller_port),
+    CT_PORT("controller.4", "Controller port 4", "xbox.controller_port", XBOX::USB::bind_controller_port));
+CT_EXTENSIONS(dvd_extensions, ".iso", ".xiso");
+// The console's hard disk: the dashboard on C:, saves on E:.
+CT_EXTENSIONS(machine_extensions, ".qcow2");
+CT_RESOURCES(resources,
+    CT_MEDIA_RESOURCE("optical_disc", "DVD image", dvd_extensions),
+    CT_FRONTEND_DISK_RESOURCE("hard_disk", "Xbox hard disk", CAP_power_on, machine_extensions, {}),
+    CT_FIRMWARE_RESOURCE("firmware", "Xbox firmware"));
+CT_INTERFACES(interfaces,
+    CT_RESOURCE_INTERFACE("optical_drive", "DVD drive", HID_DISC_DRIVE,
+        CT_BIND(XBOX::core, pios.optical_drive), "optical_disc"),
+    CT_RESOURCE_INTERFACE("hard_disk_drive", "Hard disk", HID_DISC_DRIVE,
+        CT_BIND(XBOX::core, pios.hard_disk), "hard_disk"),
+    CT_INTERFACE("audio", "PCM audio output", HID_AUDIO_CHANNEL, CT_BIND(XBOX::core, pios.audio)),
+    CT_INTERFACE("rtc", "MCPX RTC", HID_RTC, CT_BIND(XBOX::core, pios.rtc)),
+    CT_CONTROL_INTERFACE("chassis", "Console controls", HID_CHASSIS,
+        CT_BIND(XBOX::core, pios.chassis), catalog_hid::power_reset_controls),
+    CT_INTERFACE("display", "TV output (NV2A pending)", HID_DISPLAY, CT_BIND(XBOX::core, pios.display)));
+DEVICE_WITH_PORTS("xbox.console", "Xbox");
+CT_FIRMWARE_FILES(firmware_files,
+    // The Complex 4627 flash image (1 MiB).
+    CT_FIRMWARE_FILE("Complex_4627.bin", "34f1c8ded59116436065783f8ad2ef0939df3cbfc76277ec9e5c41bf9ccb93cd",
+        "Xbox flash BIOS"),
+    CT_FIRMWARE_FILE("mcpx_1.0.bin", "e99e3a772bf5f5d262786aee895664eb96136196e37732fe66e14ae062f20335", "MCPX 1.0 boot ROM"),
+    // Saves that cannot be copied to another console are signed with its HDD key.
+    CT_OPTIONAL_FIRMWARE_FILE("eeprom.bin", "", "Console EEPROM image (new machines generate one without it)"),
+    CT_OPTIONAL_FIRMWARE_FILE("dolby_ep.bin", "", "Dolby EP encoder ROM"));
+CT_FIRMWARE(firmware, "xbox", firmware_files);
+CT_CONFIG_FIELDS(configuration,
+    {.id = {"memory_overhead_percent"}, .label = "MMU/cache cycle overhead (%)", .kind = CVK_integer,
+        .default_integer = 5, .has_integer_range = true, .minimum_integer = 0, .maximum_integer = 100},
+    {.id = {"debug_serial"}, .label = "Development serial port", .kind = CVK_boolean, .default_integer = 0});
+CT_LAUNCH_RESOURCES(launch_resources,
+    CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox.console", "optical_disc"),
+    CT_LAUNCH_RESOURCE("hard_disk", "Hard disk", "xbox.console", "hard_disk"));
+CT_OPTION_CHOICES(timing_choices,
+    CT_CHOICE("lle", "LLE", 0),
+    CT_CHOICE("hle_uncapped", "HLE/uncapped", 2),
+    CT_CHOICE("hle_paced", "HLE/paced", 1));
+CT_OPTION_CHOICES(drive_timing_choices,
+    CT_CHOICE("instant", "Instant (buggy)", 0),
+    CT_CHOICE("fast", "Fast", 1),
+    CT_CHOICE("realistic", "Realistic", 2));
+CT_OPTION_CHOICES(render_scale_choices,
+    CT_CHOICE("auto", "Auto (Performance)", 0),
+    CT_CHOICE("auto_quality", "Auto (Quality)", 99),
+    CT_CHOICE("1x", "1x", 1),
+    CT_CHOICE("1.5x", "1.5x", 109),
+    CT_CHOICE("1.67x", "1.67x", 110),
+    CT_CHOICE("2x", "2x", 2),
+    CT_CHOICE("3x", "3x", 3),
+    CT_CHOICE("4x", "4x", 4),
+    CT_CHOICE("5x", "5x", 5),
+    CT_CHOICE("6x", "6x", 6),
+    CT_CHOICE("7x", "7x", 7),
+    CT_CHOICE("8x", "8x", 8));
+CT_OPTION_CHOICES(scaling_choices,
+    CT_CHOICE("sharp_bilinear", "Sharp bilinear", 0),
+    CT_CHOICE("bilinear", "Bilinear", 1),
+    CT_CHOICE("nearest", "Nearest neighbour", 2));
+CT_OPTION_CHOICES(ssaa_choices,
+    CT_CHOICE("off", "Off", 1),
+    CT_CHOICE("2x2", "4x (2x2)", 2),
+    CT_CHOICE("4x4", "16x (4x4)", 4));
+// The dashboard's console settings, written into the EEPROM where games read them.
+CT_OPTION_CHOICES(video_mode_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("normal", "Normal (4:3)", 1),
+    CT_CHOICE("letterbox", "Letterbox", 2),
+    CT_CHOICE("widescreen", "Widescreen (anamorphic 16:9)", 3),
+    CT_CHOICE("automatic", "Automatic (widescreen where the game supports it)", 4));
+CT_OPTION_CHOICES(spatial_audio_choices,
+    CT_CHOICE("automatic", "Automatic", 2),
+    CT_CHOICE("on", "On", 1),
+    CT_CHOICE("off", "Off", 0));
+CT_OPTION_CHOICES(head_tracking_choices,
+    CT_CHOICE("off", "Off", 0),
+    CT_CHOICE("macos", "macOS (recentres itself)", 1),
+    CT_CHOICE("emusyne", "Emusyne (macOS 14+, Motion & Fitness access)", 2));
+CT_OPTION_CHOICES(dsp_emulation_choices,
+    CT_CHOICE("emulated", "On (accurate)", 1),
+    CT_CHOICE("off", "Off (performance)", 0));
+CT_OPTION_CHOICES(disc_loading_choices,
+    CT_CHOICE("async", "Into memory in the background", 0),
+    CT_CHOICE("ram", "Into memory before it starts", 2),
+    CT_CHOICE("stream", "Read as needed (minimal memory)", 3));
+CT_OPTION_CHOICES(network_choices,
+    CT_CHOICE("off", "No cable", 0),
+    CT_CHOICE("internet", "Internet", 1),
+    CT_CHOICE("insignia", "Internet with Insignia (Xbox Live)", 2));
+CT_OPTION_CHOICES(hd_mode_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("none", "None", 1),
+    CT_CHOICE("480p", "480p", 2),
+    CT_CHOICE("720p", "480p and 720p", 3),
+    CT_CHOICE("1080i", "480p, 720p and 1080i", 4));
+CT_OPTION_CHOICES(audio_mode_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("stereo", "Stereo", 1),
+    CT_CHOICE("mono", "Mono", 2),
+    CT_CHOICE("surround", "Dolby Surround", 3));
+CT_OPTION_CHOICES(digital_audio_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("off", "Off", 1),
+    CT_CHOICE("dolby_digital", "Dolby Digital", 2),
+    CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
+CT_OPTION_CHOICES(time_zone_choices,
+    CT_CHOICE("dashboard", "Dashboard", 0),
+    CT_CHOICE("host", "This computer's", 1));
+CT_OPTION_CHOICES(cpu_choices,
+    CT_CHOICE("recompiler", "Recompiler", 0),
+    CT_CHOICE("interpreter", "Interpreter (slow, for troubleshooting)", 1));
+CT_OPTION_CHOICES(region_choices,
+    CT_CHOICE("automatic", "Automatic (the game's)", 4),
+    CT_CHOICE("machine", "Machine's own", 0),
+    CT_CHOICE("north_america", "North America (NTSC)", 1),
+    CT_CHOICE("japan", "Japan (NTSC-J)", 2),
+    CT_CHOICE("europe", "Europe (PAL)", 3));
+// The AV cable the console reports (the SMC's AV pack): composite has no digital audio out; the
+// Advanced (S-Video) and HDTV (component) packs have an optical out, and HDTV adds 480p-1080i.
+CT_OPTION_CHOICES(av_pack_choices,
+    CT_CHOICE("composite", "Standard (composite)", 0),
+    CT_CHOICE("svideo", "Advanced (S-Video, optical out)", 1),
+    CT_CHOICE("hdtv", "HDTV (component, optical out)", 2));
+CT_OPTION_CHOICES(gpu_speed_choices,
+    CT_CHOICE("host", "This computer's", 1),
+    CT_CHOICE("2x", "2x as fast", 2),
+    CT_CHOICE("3x", "3x as fast", 3),
+    CT_CHOICE("4x", "4x as fast", 4),
+    CT_CHOICE("8x", "8x as fast", 8));
+CT_OPTIONS(options,
+    CT_CORE_OPTION_CHOICE("xbox_timing", "Timing", 2, timing_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
+        CT_OPTION_HELP("LLE: exact device timing, slower. HLE: real time, uncapped or held to "
+                       "the Xbox's speed (paced). Applies at the next frame.")),
+    CT_CORE_OPTION_CHOICE("xbox_gpu_speed", "GPU speed (testing)", 1, gpu_speed_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
+        CT_OPTION_HELP("For testing: the game sees the GPU's work done this many times faster "
+                       "than this computer's GPU does it, in HLE timing. What the GPU really "
+                       "takes beyond that falls behind. Applies at once.")),
+    CT_CORE_OPTION_BOOL("xbox_cpu_cycles", "Count CPU cycles (uncapped)", 1,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
+        CT_OPTION_HELP("Uncapped HLE: count the CPU's modeled cycles, for measuring its speed (MHz, "
+                       "behind). The game never sees them either way. Applies at the next frame.")),
+    CT_CORE_OPTION_CHOICE("xbox_cpu", "CPU", 0, cpu_choices,
+        CT_OPTION_CATEGORY("CPU"),
+        CT_OPTION_HELP("Recompiler: fast. Interpreter: much slower, for telling whether a "
+                       "problem is the recompiler's. Applies at the next start.")),
+    CT_CORE_OPTION_BOOL("xbox_fast_sse", "Fast SSE", 0, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("CPU"),
+        CT_OPTION_HELP("Skip the rare SSE exception flags the Xbox's CPU would set: a little "
+                       "faster; a game that reads them can go wrong. Applies at the next "
+                       "frame.")),
+    CT_CORE_OPTION_CHOICE("xbox_drive_timing", "Drive timing", 1, drive_timing_choices,
+        CT_OPTION_CATEGORY("Storage"),
+        CT_OPTION_HELP("When disk reads finish. Fast: right after the request. Realistic: as "
+                       "slow as the console's drives, the DVD spinning up before it reads a disc "
+                       "(after power-on and when its tray closes). Instant: inside the request "
+                       "(breaks some loading screens).")),
+    CT_FRONTEND_OPTION_CHOICE("chd_mode", "Game disc loading", 0, disc_loading_choices, CT_OPTION_POWER_ON,
+        CT_OPTION_CATEGORY("Storage"),
+        CT_OPTION_HELP("How the game disc reaches memory. In the background: it loads while "
+                       "the game runs. Before it starts: the game waits for it. Read as needed: "
+                       "no memory used, but a slow drive can stutter.")),
+    CT_FRONTEND_OPTION_CHOICE("render_scale", "Render scale", 0, render_scale_choices, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("The 3D's size as a multiple of the Xbox's resolution. Auto (Performance): the "
+                       "window's own pixels, to the nearest sixth over them (on a Steam Deck 1.5x for a 16:9 "
+                       "game, 1.67x for a 4:3 one), the least work and battery that fills the screen. Auto "
+                       "(Quality): the smallest of 1x, 1.5x, 1.67x, 2x, 3x and 4x that covers the window, "
+                       "which may draw more than it shows. Either goes a step lower while the GPU cannot keep "
+                       "up. A fixed scale (up to 8x) stays put however the GPU copes. Chosen while a game "
+                       "runs, it is that game's.")),
+    CT_FRONTEND_OPTION_CHOICE("scaling", "Scaling", 0, scaling_choices, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("How the picture is scaled to the screen. Sharp bilinear: each pixel stays a crisp "
+                       "block, with soft edges a screen pixel wide where the scale is not a whole multiple. "
+                       "Bilinear: smooth. Nearest neighbour: blocks, uneven where the scale is not whole. "
+                       "A render scale that matches the screen (Auto (Performance) on a Steam Deck) "
+                       "shows the same under all three; a larger one is averaged down.")),
+    CT_FRONTEND_OPTION_CHOICE("ssaa", "Supersampling", 1, ssaa_choices, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("Draw the 3D at 4 (2x2) or 16 (4x4) samples a pixel: smoother edges, at 4 or "
+                       "16 times the GPU work. With the render scale, up to 16x the Xbox's resolution "
+                       "across, as far as the GPU's largest image holds the game's targets: 8x with "
+                       "16x supersampling draws as 8x with 4x.")),
+    CT_FRONTEND_OPTION_BOOL("precise_shader_math", "Precise shader math", 0, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("Exact shader arithmetic, so effects drawn in several passes (glows, "
+                       "blurs) keep their colours. About 10% more GPU time. Applies when "
+                       "Emusyne next starts.")),
+    CT_FRONTEND_OPTION_CHOICE("spatial_audio", "Spatial audio (5.1)", 2, spatial_audio_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("Play the console's 5.1 around you. Automatic: on when, as Emusyne starts, the sound "
+                       "output has more than two channels (a 5.1 or 7.1 output, or headphones with Windows "
+                       "Sonic or Dolby Atmos on) or, on macOS, is headphones. macOS: headphones as virtual "
+                       "speakers that stay put as you turn your head (AirPods). Windows "
+                       "and Linux: to a 5.1 or 7.1 output's own speakers (on Linux, the sound server's "
+                       "surround profile). A stereo output gets the console's stereo fold. Games mix "
+                       "full 5.1 only for Dolby Digital, so the console says Dolby Digital (Advanced "
+                       "AV pack) unless you set Digital audio or AV pack yourself. Applies at the "
+                       "next start."),
+        CT_OPTION_REQUIRES("frontend.spatial_audio")),
+    CT_FRONTEND_OPTION_CHOICE("head_tracking", "Head tracking (AirPods)", 1, head_tracking_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("With head-tracking headphones the sound stays put as you turn. macOS: "
+                       "the system tracks and recentres. Emusyne: Emusyne tracks (it asks for "
+                       "Motion access; Recenter Head Tracking sets the front)."),
+        CT_OPTION_REQUIRES("frontend.head_tracking")),
+    CT_CORE_OPTION_CHOICE("xbox_dsp_emulation", "Audio DSPs", 1, dsp_emulation_choices,
+        CT_OPTION_CATEGORY("Audio"),
+        CT_OPTION_HELP("The console's two audio DSPs. On: the game's effects (reverb, filters) "
+                       "as the console plays them. Off, for slow computers: every sound still "
+                       "plays, without those effects. Switches at once; effects a game set while "
+                       "off return when it sets them again."),
+        CT_OPTION_LEGACY_VALUE(1)),
+    CT_CORE_OPTION_CHOICE("xbox_region", "Console region", 4, region_choices,
+        CT_OPTION_CATEGORY("Console"),
+        CT_OPTION_HELP("The console's region and TV standard. Automatic: the region the game "
+                       "disc says it is for (North America first where it allows several); "
+                       "without a disc, the machine's own. A game from another region can "
+                       "refuse to start or restart itself. Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_av_pack", "AV pack", 0, av_pack_choices,
+        CT_OPTION_CATEGORY("Console"),
+        CT_OPTION_HELP("The AV cable the console has. Digital audio needs the Advanced or "
+                       "HDTV pack, 480p and HD modes the HDTV pack. Applies at the next "
+                       "restart.")),
+    CT_CORE_OPTION_CHOICE("xbox_network", "Network", 0, network_choices,
+        CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Console"),
+        CT_OPTION_HELP("Plugs in the console's network cable: it reaches the internet through "
+                       "this computer, nothing to set up here. With Insignia, the console looks up "
+                       "Xbox Live at Insignia, its fan-run revival (register the console once with "
+                       "Insignia's Setup Assistant). Online play runs in real time: use Timing "
+                       "HLE/uncapped or HLE/paced. Switches at once, like the cable.")),
+    CT_CORE_OPTION_CHOICE("xbox_video_mode", "Video mode", 4, video_mode_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The dashboard's video setting. Widescreen: games that support it draw "
+                       "16:9. Automatic: widescreen for the games known to support it. "
+                       "Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_hd_modes", "HDTV modes", 1, hd_mode_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The progressive and HD modes the TV accepts (games use them only with "
+                       "the HDTV pack). Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_audio_mode", "Audio mode", 1, audio_mode_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("The dashboard's audio mode. Dolby Surround: surround mixed into the "
+                       "stereo (Pro Logic). Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_digital_audio", "Digital audio", 1, digital_audio_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("Dolby Digital and DTS on the optical output (needs an AV pack with "
+                       "one). Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)),
+    CT_CORE_OPTION_CHOICE("xbox_time_zone", "Time zone", 1, time_zone_choices,
+        CT_OPTION_CATEGORY("Dashboard Overrides"),
+        CT_OPTION_HELP("This computer's time zone and daylight-saving rules, or the "
+                       "dashboard's. Applies at the next restart."),
+        CT_OPTION_LEGACY_VALUE(0)));
+MODES(CT_CORE_MODE("xbox.lle", "Xbox", jsm::systems::XBOX, "xbox.console",
+    CT_MODE_CONFIGURATION(configuration), CT_MODE_OPTIONS(options), CT_MODE_FIRMWARE(firmware),
+    CT_MODE_LAUNCH_RESOURCES(launch_resources)));
+FAMILY("xbox", "Microsoft Xbox", "Microsoft");
+}
+REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_memory_unit);
+bool xbox_system_config_from_request(const machine_construction_request &request,
+    system_config &config, configuration_error &error) {
+    error.clear();
+    if (!request.family || request.family->id != catalog_id{"xbox"} || !request.mode ||
+        request.mode->id != catalog_id{"xbox.lle"})
+        return configuration_fail(error, CFE_unknown_mode, "xbox.lle", "not an Xbox construction request");
+    const auto *overhead = request.configuration.find("memory_overhead_percent");
+    const auto *serial = request.configuration.find("debug_serial");
+    if (!overhead || !serial || overhead->value.integer < 0 || overhead->value.integer > 100)
+        return configuration_fail(error, CFE_unsupported_mode, "xbox.lle", "invalid Xbox construction configuration");
+    config = {};
+    config.xbox_memory_overhead_percent = static_cast<i32>(overhead->value.integer);
+    config.xbox_debug_serial = serial->value.integer != 0;
+    return true;
+}

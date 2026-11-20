@@ -1,0 +1,69 @@
+// Emusyne's Android app: SDL's activity running libmain.so, the GUI built by CMake for Android
+// (EMUSYNE_BUILD_GUI=ON, arm64-v8a). The library is built first; this project only packages it.
+//
+// Machine paths, from local.properties or -P:
+//   sdl3.source   SDL3's source tree, for its Java glue (the version libmain.so links statically)
+//   emusyne.libs  the folder holding arm64-v8a/libmain.so (default: the Android build's android-libs)
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath "com.android.tools.build:gradle:8.1.4"
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+apply plugin: "com.android.application"
+
+def localProperties = new Properties()
+def localFile = file("local.properties")
+if (localFile.exists()) localFile.withInputStream { localProperties.load(it) }
+def machinePath = { String name, String fallback ->
+    project.findProperty(name) ?: localProperties.getProperty(name) ?: fallback
+}
+def sdlSource = machinePath("sdl3.source", null)
+if (!sdlSource) throw new GradleException("sdl3.source (local.properties or -P) must name SDL3's source tree")
+def nativeLibs = machinePath("emusyne.libs", "../cmake-build-android-arm64-release/android-libs")
+
+android {
+    namespace "dev.emusyne.app"
+    compileSdk 35
+    ndkVersion "30.0.16248370" // strips libmain.so's debug information as it packages it
+
+    defaultConfig {
+        applicationId "dev.emusyne.app"
+        minSdk 32 // the native build's API level
+        targetSdk 32
+        versionCode 1
+        versionName "0.1.0"
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile "AndroidManifest.xml"
+            java.srcDirs = ["java", "${sdlSource}/android-project/app/src/main/java"]
+            res.srcDirs = ["res"]
+            jniLibs.srcDirs = [nativeLibs]
+        }
+    }
+
+    buildTypes {
+        release {
+            // Sideloaded: the debug key signs it.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    lint {
+        abortOnError false
+    }
+}

@@ -1,0 +1,194 @@
+#include "nvxx.h"
+
+namespace NVxx {
+core::method_outcome core::raster_method(u32 method, u32 parameter) {
+    // Texture stages: one per 40h bytes from 1B00h.
+    if (method >= 0x1b00 && method < 0x1b00 + 4 * 0x40) {
+        const u32 stage = (method - 0x1b00) / 0x40, reg = (method - 0x1b00) % 0x40;
+        auto &t = pgraph.texture_stages[stage];
+        switch (reg) {
+            case 0x00: t.offset = parameter; break;
+            case 0x04: t.format = parameter; break;
+            case 0x08: t.address = parameter; break;
+            case 0x0c: t.control0 = parameter; break;
+            case 0x10: t.control1 = parameter; break;
+            case 0x14: t.filter = parameter; break;
+            case 0x1c: t.image_rect = parameter; break;
+            case 0x20: t.palette = parameter; break;
+            case 0x24: t.border_color = parameter; break;
+            case 0x28: case 0x2c: case 0x30: case 0x34: case 0x38: case 0x3c: t.bump[(reg - 0x28) / 4] = parameter; break;
+            default: break;
+        }
+        return method_outcome::applied;
+    }
+    if (method == 0x0290) {
+        // SET_CONTROL0 carries stencil-write enable, Z format and Z perspective. Alpha/depth
+        // tests and colour/depth write masks are independent NV097 methods.
+        pgraph.render_state.stencil_write_enable = parameter & 1;
+        pgraph.render_state.w_buffer = (parameter >> 16) & 1;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0300 && method <= 0x03a0) {
+        auto &rs = pgraph.render_state;
+        switch (method) {
+            case 0x0300: rs.alpha_test_enable = parameter; return method_outcome::applied;
+            case 0x0304: rs.blend_enable = parameter; return method_outcome::applied;
+            case 0x0308: rs.cull_enable = parameter; return method_outcome::applied;
+            case 0x030c: rs.depth_test_enable = parameter; return method_outcome::applied;
+            case 0x0310: rs.dither_enable = parameter; return method_outcome::applied;
+            case 0x032c: rs.stencil_test_enable = parameter; return method_outcome::applied;
+            case 0x0318: pgraph.raster.point_params_enable = parameter & 1; return method_outcome::applied;
+            case 0x031c: pgraph.raster.point_sprite = parameter & 1; return method_outcome::applied;
+            case 0x0320: pgraph.raster.line_smooth = parameter & 1; return method_outcome::applied;
+            case 0x0324: pgraph.raster.poly_smooth = pgraph.render_state.poly_smooth = parameter & 1; return method_outcome::applied;
+            case 0x037c:
+                if (parameter != 0x1d00 && parameter != 0x1d01) return method_outcome::rejected;
+                pgraph.raster.shade_mode = parameter; return method_outcome::applied;
+            case 0x0380: pgraph.raster.line_width = parameter & 0x1ff; return method_outcome::applied;
+            case 0x0330: rs.offset_point = parameter & 1; return method_outcome::applied;
+            case 0x0334: rs.offset_line = parameter & 1; return method_outcome::applied;
+            case 0x0338: rs.offset_fill = parameter & 1; return method_outcome::applied;
+            case 0x034c: pgraph.blend_color = parameter; return method_outcome::applied;
+            case 0x0384: pgraph.polygon_offset_factor = parameter; return method_outcome::applied;
+            case 0x0388: pgraph.polygon_offset_bias = parameter; return method_outcome::applied;
+            case 0x0394: pgraph.clip_min = parameter; return method_outcome::applied;
+            case 0x0398: pgraph.clip_max = parameter; return method_outcome::applied;
+            case 0x033c: rs.alpha_func = parameter; return method_outcome::applied;
+            case 0x0340: rs.alpha_ref = parameter; return method_outcome::applied;
+            case 0x0344: rs.blend_sfactor = parameter; return method_outcome::applied;
+            case 0x0348: rs.blend_dfactor = parameter; return method_outcome::applied;
+            case 0x0350: rs.blend_equation = parameter; return method_outcome::applied;
+            case 0x0354: rs.depth_func = parameter; return method_outcome::applied;
+            case 0x0358: rs.color_mask = parameter; return method_outcome::applied;
+            case 0x035c: rs.depth_mask = parameter; return method_outcome::applied;
+            case 0x0360: rs.stencil_write_mask = parameter & 0xff; return method_outcome::applied;
+            case 0x0364: rs.stencil_func = parameter & 7; return method_outcome::applied;
+            case 0x0368: rs.stencil_ref = parameter & 0xff; return method_outcome::applied;
+            case 0x036c: rs.stencil_read_mask = parameter & 0xff; return method_outcome::applied;
+            case 0x0370:
+            case 0x0374:
+            case 0x0378: {
+                u32 op = 1;
+                switch (parameter) {
+                    case 0x0000: op = 2; break; // ZERO
+                    case 0x1e01: op = 3; break; // REPLACE
+                    case 0x1e02: op = 4; break; // INCRSAT
+                    case 0x1e03: op = 5; break; // DECRSAT
+                    case 0x150a: op = 6; break; // INVERT
+                    case 0x8507: op = 7; break; // INCR (wrap)
+                    case 0x8508: op = 8; break; // DECR (wrap)
+                    default: op = 1; break; // KEEP
+                }
+                if (method == 0x0370) rs.stencil_op_fail = op;
+                else if (method == 0x0374) rs.stencil_op_zfail = op;
+                else rs.stencil_op_zpass = op;
+                return method_outcome::applied;
+            }
+            case 0x038c: rs.front_polygon_mode = parameter; return method_outcome::applied;
+            case 0x0390: rs.back_polygon_mode = parameter; return method_outcome::applied;
+            case 0x039c: rs.cull_face = parameter; return method_outcome::applied;
+            case 0x03a0: rs.front_face = parameter; return method_outcome::applied;
+            default: break;
+        }
+        return method_outcome::not_mine;
+    }
+    if (method >= 0x0200 && method <= 0x0214) {
+        auto &sf = pgraph.surface;
+        switch (method) {
+            case 0x0200: sf.clip_x = parameter & 0xffff; sf.clip_w = parameter >> 16; break;
+            case 0x0204: sf.clip_y = parameter & 0xffff; sf.clip_h = parameter >> 16; break;
+            case 0x0208: sf.format = parameter; sf.type = (parameter >> 8) & 0xf; break;
+            case 0x020c:
+                sf.pitch = parameter & 0xffff;
+                sf.zeta_pitch = parameter >> 16;
+                break;
+            case 0x0210: sf.color_offset = parameter; break;
+            case 0x0214:
+                sf.zeta_offset = parameter;
+                break;
+        }
+        return method_outcome::applied;
+    }
+    // Window clipping: the type, then eight rectangles' horizontal and vertical bounds.
+    if (method == 0x02b4) { pgraph.raster.window_clip_type = parameter & 1; return method_outcome::applied; }
+    if (method >= 0x02c0 && method < 0x02e0) { pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter; return method_outcome::applied; }
+    if (method >= 0x02e0 && method < 0x0300) { pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x043c) { pgraph.raster.point_size = parameter & 0x1ff; return method_outcome::applied; }
+    if (method >= 0x0a30 && method < 0x0a50) { pgraph.raster.point_params[(method - 0x0a30) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x09fc) { pgraph.raster.provoking_vertex = parameter; return method_outcome::applied; }
+    if (method >= 0x0ae0 && method < 0x0af0) { pgraph.raster.color_key[(method - 0x0ae0) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x147c) { pgraph.raster.stipple_enable = parameter & 1; return method_outcome::applied; }
+    if (method >= 0x1480 && method < 0x1500) { pgraph.raster.stipple_pattern[(method - 0x1480) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x16bc) { pgraph.raster.edge_flag = parameter & 1; return method_outcome::applied; }
+    if (method == 0x1710) return method_outcome::applied; // VTXBUF_VALIDATE
+    if (method == 0x17bc) { pgraph.raster.logic_op_enable = parameter & 1; return method_outcome::applied; }
+    if (method == 0x17c0) { pgraph.raster.logic_op = parameter; return method_outcome::applied; }
+    if (method == 0x1d7c) { pgraph.raster.antialiasing_control = parameter; return method_outcome::applied; }
+    if (method == 0x09f8) { pgraph.unk_09f8 = parameter; return method_outcome::applied; }
+    if (method == 0x1d80) { pgraph.unk_1d80 = parameter; return method_outcome::applied; }
+    if (method == 0x1d84) { pgraph.unk_1d84 = parameter; return method_outcome::applied; }
+    if (method == 0x1e68) { pgraph.shadow_zslope_threshold = parameter; return method_outcome::applied; }
+    if (method == 0x1e98) { pgraph.transform_program_cxt_write_enable = parameter; return method_outcome::applied; }
+    if (method == 0x1d78) {
+        // SET_ZMIN_MAX_CONTROL: ZCLAMP_EN (bits 7:4) culls (0) or clamps (1) depth outside the clip
+        // range.
+        const u32 zclamp = (parameter >> 4) & 0xf;
+        if (zclamp > 1) return method_outcome::rejected;
+        pgraph.zmin_max_control = parameter;
+        pgraph.render_state.depth_clamp = zclamp;
+        return method_outcome::applied;
+    }
+    if (method >= 0x1d8c && method <= 0x1d9c) {
+        auto &sf = pgraph.surface;
+        switch (method) {
+            case 0x1d8c: sf.clear_zstencil = parameter; break;
+            case 0x1d90: sf.clear_color = parameter; break;
+            case 0x1d94:
+                // CLEAR_SURFACE executes against the currently bound surface.
+                sf.clear_flags = parameter;
+                if (host.capture_render_commands) {
+                    graphics::clear_capture_t clear{sf};
+                    resolve_surface_addresses(clear.surface_state);
+                    note_recorded(clear.surface_state, (parameter & 0xf0) != 0, nullptr, 0, true);
+                    host.render_commands.emplace_back(clear);
+                }
+                break;
+            case 0x1d98: {
+                const u32 first = parameter & 0xffff, last = parameter >> 16;
+                sf.clear_rect_x = first; sf.clear_rect_w = last >= first ? last - first + 1 : 0;
+                break;
+            }
+            case 0x1d9c: {
+                const u32 first = parameter & 0xffff, last = parameter >> 16;
+                sf.clear_rect_y = first; sf.clear_rect_h = last >= first ? last - first + 1 : 0;
+                break;
+            }
+        }
+        return method_outcome::applied;
+    }
+    // Register combiners: the general stages' inputs, outputs and factors, and the final combiner.
+    if (method >= 0x0260 && method <= 0x027c) { pgraph.comb_alpha_icw[(method - 0x0260) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x0288) { pgraph.comb_spec_fog0 = parameter; return method_outcome::applied; }
+    if (method == 0x028c) { pgraph.comb_spec_fog1 = parameter; return method_outcome::applied; }
+    if (method >= 0x0a60 && method <= 0x0a7c) { pgraph.comb_factor0[(method - 0x0a60) / 4] = parameter; return method_outcome::applied; }
+    if (method >= 0x0a80 && method <= 0x0a9c) { pgraph.comb_factor1[(method - 0x0a80) / 4] = parameter; return method_outcome::applied; }
+    if (method >= 0x0aa0 && method <= 0x0abc) { pgraph.comb_alpha_ocw[(method - 0x0aa0) / 4] = parameter; return method_outcome::applied; }
+    if (method >= 0x0ac0 && method <= 0x0adc) { pgraph.comb_color_icw[(method - 0x0ac0) / 4] = parameter; return method_outcome::applied; }
+    if (method >= 0x1e40 && method <= 0x1e5c) { pgraph.comb_color_ocw[(method - 0x1e40) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x1e60) { pgraph.comb_control = parameter; return method_outcome::applied; }
+    if (method == 0x1e6c) { pgraph.shadow_depth_func = parameter & 7; return method_outcome::applied; }
+    if (method == 0x1e70) {
+        pgraph.shader_stage_program = parameter;
+        pgraph.render_state.depth_replace = 0;
+        for (u32 stage = 1; stage < 4; ++stage) if (((parameter >> (stage * 5)) & 31) == 10) pgraph.render_state.depth_replace = 1;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e74) { pgraph.dot_rgbmapping = parameter & 0xfff; return method_outcome::applied; }
+    if (method == 0x1e78) { pgraph.other_stage_input = parameter; return method_outcome::applied; }
+    if (method == 0x17f8) { pgraph.shader_clip_plane_mode = parameter; return method_outcome::applied; }
+    if (method >= 0x181c && method < 0x1828) { pgraph.eye_vector[(method - 0x181c) / 4] = parameter; return method_outcome::applied; }
+    if (method == 0x1e20) { pgraph.comb_spec_fog_factor0 = parameter; return method_outcome::applied; }
+    if (method == 0x1e24) { pgraph.comb_spec_fog_factor1 = parameter; return method_outcome::applied; }
+    return method_outcome::not_mine;
+}
+}

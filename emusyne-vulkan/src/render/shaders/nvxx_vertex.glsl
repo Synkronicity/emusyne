@@ -1,0 +1,250 @@
+#ifdef NVXX_RAW_DECODE
+layout(set=1,binding=0) writeonly buffer VertexInputs { vec4 vertex_inputs[]; };
+#else
+layout(set=1,binding=0) readonly buffer VertexInputs { vec4 vertex_inputs[]; };
+#endif
+
+struct VertexState {
+    uvec4 control;
+    uvec4 record;
+    ivec4 slot[4];
+    vec4 constant_attribute[16];
+    vec4 point_params[2];
+    uvec4 point;
+    // SET_VERTEX_DATA_ARRAY_FORMAT: type 3:0, size 7:4, stride 31:8.
+    uvec4 raw;
+    uvec4 raw_at[4];
+    uvec4 raw_format[4];
+};
+layout(set=1,binding=1) readonly buffer VertexStates { VertexState vertex_states[]; };
+layout(set=1,binding=9) readonly buffer VertexRaw { uint vertex_raw[]; };
+layout(set=1,binding=10) readonly buffer VertexOf { uint vertex_of[]; };
+layout(set=1,binding=2) readonly buffer Programs { uvec4 program_ops[]; };
+// Constant blocks of 192 rows (c0-c191).
+layout(set=1,binding=3) readonly buffer Constants { vec4 constant_rows[]; };
+
+struct FixedLight {
+    vec4 ambient, diffuse, specular;
+    vec4 half_vector;
+    vec4 direction;
+    vec4 spot;
+    vec4 position;
+    vec4 attenuation;
+};
+struct FixedState {
+    FixedLight lights[8];
+    uvec4 control;
+    vec4 scene;
+    vec4 factor;
+    vec4 eye;
+    uvec4 texgen[4];
+    vec4 texgen_plane[16];
+    uvec4 texture_matrix_enable;
+    vec4 texture_matrix[16];
+    uvec4 fog;
+    vec4 fog_coefficients;
+    vec4 fog_plane;    // SET_FOG_PLANE: the planar fog's distance is its value at the eye-space position
+};
+layout(set=1,binding=4) readonly buffer FixedStates { FixedState fixed_states[]; };
+
+struct VertexOut {
+    vec4 position;
+    vec4 diffuse, specular, fog;
+    vec4 tex[4];
+    float point_size;
+};
+
+// The NV2A does not let multiplication of finite numbers produce infinity, and normalizes
+// infinities to the largest representable magnitude.
+bool nvxx_is_inf(float x) { return (floatBitsToUint(x) & 0x7fffffffu) == 0x7f800000u; }
+float nvxx_largest(float x) { return uintBitsToFloat((floatBitsToUint(x) & 0xff000000u) + 0x7fffffu); }
+float nvxx_fix_inf(float x) { return nvxx_is_inf(x) ? nvxx_largest(x) : x; }
+// The Kelvin's multiplier: 0.0 times anything, infinities and NaNs included, is +0.0, and a
+// product of finite numbers stops at the largest magnitude instead of reaching infinity.
+// NV_vertex_program 2.14.1.11: programs select by multiplying by 1.0 or 0.0, and a skinning
+// program's unweighted bone may hold garbage.
+float nvxx_mul(float a, float b) {
+    if (a == 0.0 || b == 0.0) return 0.0;
+    float o = a * b;
+    return nvxx_is_inf(o) && !nvxx_is_inf(a) && !nvxx_is_inf(b) ? nvxx_largest(o) : o;
+}
+float nvxx_dot3(vec4 a, vec4 b) { return nvxx_mul(a.x, b.x) + nvxx_mul(a.y, b.y) + nvxx_mul(a.z, b.z); }
+float nvxx_dot4(vec4 a, vec4 b) { return nvxx_dot3(a, b) + nvxx_mul(a.w, b.w); }
+
+vec3 nvxx_normalized(vec3 v) {
+    const float length = sqrt(dot(v, v));
+    return length > 0.0 ? v / length : v;
+}
+vec4 nvxx_rows(uint constants, uint first, vec4 v) {
+    return vec4(dot(constant_rows[constants + first], v), dot(constant_rows[constants + first + 1u], v),
+                dot(constant_rows[constants + first + 2u], v), dot(constant_rows[constants + first + 3u], v));
+}
+
+// The fog register the combiners read: FOG_COLOR (red in the low byte) and the fog unit's factor
+// for distance, 1 while fog is off. Linear k0 + k1·d - 1; exponential k0 + 2^(16·k1·d) - 1.5 and
+// k0 + 2^(-32·(k1·d)²) - 1.5. The fixed-function stage measures the distance as FOG_GEN_MODE says; a
+// program gives it in oFog.x.
+vec4 nvxx_fog_register(uint f, float distance) {
+    const uvec4 fog = fixed_states[f].fog;
+    float factor = 1.0;
+    if (fog.z != 0u) {
+        const float k0 = fixed_states[f].fog_coefficients.x, k1 = fixed_states[f].fog_coefficients.y;
+        if (fog.x == 0x802u || fog.x == 0x803u || fog.x == 0x804u) distance = abs(distance);
+        if (fog.x == 0x800u || fog.x == 0x802u) factor = k0 + exp2(16.0 * k1 * distance) - 1.5;
+        else if (fog.x == 0x801u || fog.x == 0x803u) factor = k0 + exp2(-32.0 * (k1 * distance) * (k1 * distance)) - 1.5;
+        else factor = k0 + k1 * distance - 1.0;
+        factor = isnan(factor) ? 1.0 : clamp(factor, 0.0, 1.0);
+    }
+    return vec4(float(fog.w & 0xffu) / 255.0, float((fog.w >> 8) & 0xffu) / 255.0,
+                float((fog.w >> 16) & 0xffu) / 255.0, factor);
+}
+
+VertexOut nvxx_fixed(uint state, vec4 v[16]) {
+    const uint constants = vertex_states[state].control.z, f = vertex_states[state].control.w;
+    VertexOut outs;
+    const vec4 position = v[0];
+    const uvec4 control = fixed_states[f].control;
+
+    // Eye space: a modelview for positions, its inverse's rows for normals. Skinning, SKIN_MODE,
+    // blends modelview i, c8 + 8i, and its inverse, c12 + 8i, by the weights, attribute 1:
+    // modes 1-6 blend 2, 2, 3, 3, 4 and 4 matrices, the odd ones making the last weight up to 1.
+    // Without it modelview 0 alone.
+    const uint skin = (control.w >> 8) & 15u;
+    const uint blended = skin != 0u ? (skin + 3u) / 2u : 1u;
+    const vec3 normal_in = v[2].xyz;
+    vec4 eye = vec4(0.0);
+    vec3 normal = vec3(0.0);
+    float remaining = 1.0;
+    for (uint i = 0u; i < blended; ++i) {
+        float weight = 1.0;
+        if (skin != 0u) {
+            weight = (skin & 1u) != 0u && i == blended - 1u ? remaining : v[1][i];
+            remaining -= weight;
+        }
+        const uint inverse = constants + 12u + 8u * i;
+        eye += nvxx_rows(constants, 8u + 8u * i, position) * weight;
+        normal += vec3(dot(constant_rows[inverse].xyz, normal_in), dot(constant_rows[inverse + 1u].xyz, normal_in),
+                       dot(constant_rows[inverse + 2u].xyz, normal_in)) * weight;
+    }
+    const vec3 eye3 = eye.w != 0.0 ? eye.xyz * (1.0 / eye.w) : eye.xyz;
+    if ((control.w & 2u) != 0u) normal = nvxx_normalized(normal);
+
+    // The composite matrix (c0) carries the viewport scale; the offset (c59) follows the divide. A
+    // skinned vertex's composite takes the blended eye-space position.
+    const vec4 clip = nvxx_rows(constants, 0u, skin != 0u ? eye : position);
+    const vec4 offset = constant_rows[constants + 59u];
+    const float w = abs(clip.w) > 1e-20 ? clip.w : (clip.w < 0.0 ? -1e-20 : 1e-20);
+    outs.position = vec4(clip.xyz / w + offset.xyz, w);
+    const bool local_viewer = fixed_states[f].eye.w != 0.0;
+    const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : vec3(0.0, 0.0, 1.0);
+
+    const vec4 vertex_diffuse = v[3], vertex_specular = v[4];
+    if ((control.w & 1u) == 0u) {
+        outs.diffuse = vertex_diffuse;
+        outs.specular = vertex_specular;
+    } else {
+        // COLOR_MATERIAL: 1 tracks the vertex diffuse colour, 2 its specular, in place of the
+        // material colour the driver then left out of the products it loaded.
+        const uint cm = control.z;
+        const uint emission = cm & 3u, ambient = (cm >> 2) & 3u, diffuse = (cm >> 4) & 3u, specular = (cm >> 6) & 3u;
+        #define NVXX_TRACKED(mode) ((mode) == 1u ? vertex_diffuse : vertex_specular)
+        vec3 primary = fixed_states[f].scene.xyz, secondary = vec3(0.0);
+        const uint scene_source = (ambient == 1u || ambient == 2u) ? ambient : emission;
+        if (scene_source == 1u || scene_source == 2u) primary += fixed_states[f].factor.xyz * NVXX_TRACKED(scene_source).xyz;
+        const float exponent = fixed_states[f].factor.w;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint type = (control.x >> (i * 2u)) & 3u;
+            if (type == 0u) continue;
+            const FixedLight light = fixed_states[f].lights[i];
+            vec3 to_light, half_;
+            float attenuation = 1.0;
+            if (type == 1u) {
+                to_light = nvxx_normalized(light.direction.xyz);
+                half_ = local_viewer ? nvxx_normalized(to_light + to_viewer) : light.half_vector.xyz;
+            } else {
+                const vec3 delta = light.position.xyz - eye3;
+                const float distance = sqrt(dot(delta, delta));
+                if (light.half_vector.w > 0.0 && distance > light.half_vector.w) continue;
+                to_light = distance > 0.0 ? delta * (1.0 / distance) : delta;
+                half_ = nvxx_normalized(to_light + to_viewer);
+                const float divisor = light.attenuation.x + light.attenuation.y * distance + light.attenuation.z * distance * distance;
+                attenuation = divisor > 0.0 ? 1.0 / divisor : 1.0;
+                if (type == 3u) {
+                    const float ramp = dot(light.spot.xyz, to_light) + light.spot.w;
+                    if (ramp <= 0.0) continue;
+                    attenuation *= pow(min(ramp, 1.0), light.position.w);
+                }
+            }
+            const float n_dot_l = max(0.0, dot(normal, to_light));
+            const float n_dot_h = max(0.0, dot(normal, half_));
+            const float power = n_dot_l > 0.0 && n_dot_h > 0.0 ? pow(n_dot_h, exponent) : 0.0;
+            const vec3 light_ambient = (ambient == 1u || ambient == 2u) ? light.ambient.xyz * NVXX_TRACKED(ambient).xyz : light.ambient.xyz;
+            const vec3 light_diffuse = (diffuse == 1u || diffuse == 2u) ? light.diffuse.xyz * NVXX_TRACKED(diffuse).xyz : light.diffuse.xyz;
+            const vec3 light_specular = (specular == 1u || specular == 2u) ? light.specular.xyz * NVXX_TRACKED(specular).xyz : light.specular.xyz;
+            primary += (light_ambient + light_diffuse * n_dot_l) * attenuation;
+            secondary += light_specular * (power * attenuation);
+        }
+        // Without separate specular the highlight joins the primary colour.
+        if ((control.w & 4u) == 0u && (control.y & 1u) == 0u) {
+            primary += secondary;
+            secondary = vec3(0.0);
+        }
+        const float alpha = (diffuse == 1u || diffuse == 2u) ? NVXX_TRACKED(diffuse).w : fixed_states[f].scene.w;
+        #undef NVXX_TRACKED
+        outs.diffuse = clamp(vec4(primary, alpha), 0.0, 1.0);
+        outs.specular = vec4(clamp(secondary, 0.0, 1.0), 1.0);
+    }
+
+    // Texture coordinates: generated per component, then the texture matrix.
+    const vec3 eye_direction = nvxx_normalized(eye3);
+    const vec3 reflection = eye_direction - normal * (2.0 * dot(normal, eye_direction));
+    for (uint s = 0u; s < 4u; ++s) {
+        vec4 coordinate = v[9u + s];
+        const uvec4 modes = fixed_states[f].texgen[s];
+        for (uint k = 0u; k < 4u; ++k) {
+            const vec4 plane = fixed_states[f].texgen_plane[s * 4u + k];
+            switch (modes[k]) {
+                case 0x2400u: coordinate[k] = dot(plane, eye); break;         // EYE_LINEAR
+                case 0x2401u: coordinate[k] = dot(plane, position); break;    // OBJECT_LINEAR
+                case 0x2402u:                                                 // SPHERE_MAP
+                    if (k < 2u) {
+                        const float m = 2.0 * sqrt(reflection.x * reflection.x + reflection.y * reflection.y +
+                                                   (reflection.z + 1.0) * (reflection.z + 1.0));
+                        coordinate[k] = m > 0.0 ? reflection[k] / m + 0.5 : 0.5;
+                    }
+                    break;
+                case 0x8511u: if (k < 3u) coordinate[k] = normal[k]; break;    // NORMAL_MAP
+                case 0x8512u: if (k < 3u) coordinate[k] = reflection[k]; break; // REFLECTION_MAP
+                default: break;
+            }
+        }
+        if (fixed_states[f].texture_matrix_enable[s] != 0u)
+            coordinate = vec4(dot(fixed_states[f].texture_matrix[s * 4u], coordinate),
+                              dot(fixed_states[f].texture_matrix[s * 4u + 1u], coordinate),
+                              dot(fixed_states[f].texture_matrix[s * 4u + 2u], coordinate),
+                              dot(fixed_states[f].texture_matrix[s * 4u + 3u], coordinate));
+        outs.tex[s] = coordinate;
+    }
+
+    float distance;
+    switch (fixed_states[f].fog.y) {
+        case 0u: distance = vertex_specular.w; break;
+        case 1u: distance = sqrt(dot(eye3, eye3)); break;
+        case 2u: distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w; break;
+        case 3u: distance = abs(dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w); break;
+        default: distance = v[5].x; break;
+    }
+    outs.fog = nvxx_fog_register(f, distance);
+    // The point size from the eye distance d, SET_POINT_PARAMS_ENABLE:
+    // 1 / sqrt(p0 + p1 d + p2 d^2), plus p6, scaled by p3 and offset by p7, between p7 and p7 + p3,
+    // at most 63.875 pixels.
+    outs.point_size = 0.0;
+    if (vertex_states[state].point.x != 0u) {
+        const vec4 a = vertex_states[state].point_params[0], b = vertex_states[state].point_params[1];
+        const float d = sqrt(dot(eye3, eye3));
+        const float smallest = min(b.w, 63.875), largest = min(a.w + smallest, 63.875);
+        const float size = inversesqrt(max(a.x + a.y * d + a.z * d * d, 1e-30)) + b.z;
+        outs.point_size = clamp(size * a.w + b.w, smallest, largest);
+    }
+    return outs;
+}

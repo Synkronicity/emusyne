@@ -3,7 +3,7 @@ set -euo pipefail
 
 BUILD_TYPE="${1:-release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CDI="$ROOT/dist/jocasta-cast-${BUILD_TYPE}.cdi"
+CDI="$ROOT/dist/emusyne-cast-${BUILD_TYPE}.cdi"
 
 if [ ! -f "$CDI" ]; then
   echo "Missing CDI: $CDI"

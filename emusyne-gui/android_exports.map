@@ -1,0 +1,6 @@
+/* libmain.so exports only what Android and SDL look up by name: the rest stays local, and the
+   linker drops what nothing reaches. */
+{
+    global: JNI_OnLoad; SDL_main; Java_*;
+    local: *;
+};

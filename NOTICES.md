@@ -1,15 +1,43 @@
 # Third-Party Notices
 
-Jocasta is distributed under the MIT License (see `LICENSE`). Portions of
-Jocasta are derived from or ported from other open-source projects. Those
-portions remain under their original licenses, and the required copyright and
-permission notices are reproduced below.
+Emusyne is distributed under the PolyForm Noncommercial License 1.0.0, with an
+additional permission for videos, streams and other content (see `LICENSE`).
+That license covers Emusyne's own code only. The third-party code below keeps its
+original license, and the required copyright and permission notices are kept,
+either in the component's own license file or source headers or reproduced below.
+Releases before this one were distributed under the MIT License, and stay so.
+
+## Bundled libraries
+
+| Component | Where | License |
+|---|---|---|
+| MIR (Vladimir Makarov), Emusyne's fork | `emusyne-lib/src/vendor/mir` | MIT (`LICENSE`) |
+| mimalloc (Microsoft, Daan Leijen) | `emusyne-lib/vendor/mimalloc` | MIT (`LICENSE`) |
+| nanosha256 (oopsio) | `emusyne-gui/vendor/nanosha256`, `emusyne-lib/vendor/nanosha256` | MIT (`LICENSE`) |
+| SoftFloat, release 2 (John R. Hauser), as adapted by MAME | `emusyne-lib/src/vendor/softfloat` | SoftFloat's own terms (notice in `softfloat.h`) |
+| xxHash (Yann Collet) | `emusyne-lib/src/vendor/xxhash` | BSD 2-Clause (in `xxhash.h`) |
+| Dear ImGui (Omar Cornut), Emusyne's fork | `emusyne-gui/vendor/myimgui` | MIT (`LICENSE.txt`); its Japanese glyph ranges in `imgui_draw.cpp` come from lists published under CC BY 4.0 |
+| miniaudio (mackron) | `emusyne-gui/vendor/miniaudio` | Public domain (Unlicense) or MIT No Attribution (`LICENSE`) |
+| miniz (Rich Geldreich, RAD Game Tools, Valve Software) | `emusyne-gui/vendor/miniz` | MIT (`LICENSE`) |
+| mINI (Danijel Durakovic) | `emusyne-gui/vendor/mINI` | MIT (`LICENSE`) |
+| libchdr (Romain Tisserand) | `emusyne-gui/vendor/libchdr` | BSD 3-Clause (`LICENSE.txt`) |
+| zstd, in libchdr (Meta Platforms, Inc. and affiliates) | `emusyne-gui/vendor/libchdr/deps/zstd-1.5.7` | BSD (below; chosen of its BSD or GPLv2 licenses) |
+| LZMA SDK, in libchdr (Igor Pavlov) | `emusyne-gui/vendor/libchdr/deps/lzma-25.01` | Public domain (`LICENSE`) |
+| miniz, in libchdr | `emusyne-gui/vendor/libchdr/deps/miniz-3.1.1` | MIT |
+| clownresampler (Clownacy) | `emusyne-gui/vendor/clownresampler` | Zero-clause BSD (`LICENCE.txt`) |
+| stb_image, stb_image_write (Sean Barrett) | `emusyne-gui/vendor/stb_image.h`, `stb_image_write.h` | Public domain or MIT (end of each file) |
+| tinyfiledialogs (Guillaume Vareille) | `emusyne-gui/vendor/tinyfiledialogs` | zlib (in `tinyfiledialogs.h`) |
+| Vulkan Memory Allocator (Advanced Micro Devices) | `emusyne-gui/vendor/vma` | MIT (in `vk_mem_alloc.h`) |
+| nxdk runtime, inside the Xbox dashboard `xboxdash.xbe` | `emusyne-lib/src/system/xbox/dashboard` | MIT; CC0-1.0 (PDCLib); Apache-2.0 with the LLVM exception (compiler-rt builtins) |
+
+Not bundled: the PC's Bochs system and VGA BIOS (LGPL) are downloaded by the user
+from the Bochs project when asked for, and never shipped with Emusyne.
 
 ---
 
 ## ares
 
-Some subsystems of Jocasta were modeled on **ares**
+Some subsystems of Emusyne were modeled on **ares**
 (https://github.com/ares-emulator/ares), reference commit
 `e67f0cefc5e156439528bc7fa73a0af8a7640775` (2026-06-04). ares is distributed
 under the ISC license, which permits this use provided the following copyright
@@ -32,4 +60,45 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+---
+
+## zstd
+
+libchdr (`emusyne-gui/vendor/libchdr`) carries zstd 1.5.7 (https://github.com/facebook/zstd),
+which is offered under a BSD license or the GPLv2. Emusyne uses it under the BSD
+license:
+
+```
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

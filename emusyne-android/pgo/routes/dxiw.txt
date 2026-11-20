@@ -1,0 +1,1 @@
+--press a:3600:3608 --press start:4208:4216 --press a:4516:4524 --press a:5724:5732 --press down:6632:6638 --press down:6658:6664 --press down:6684:6690 --press down:6710:6716 --press a:6746:6754 --press a:7954:7962 --press left_stick_up:11862:12102 --press right_stick_right:12462:12502 --press left_stick_up:13062:13362

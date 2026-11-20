@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_spirv_intrinsics : require
+
+spirv_execution_mode(capabilities = [4466], 4461, 32); // SignedZeroInfNanPreserve, 32-bit floats
+
+layout(local_size_x = 64) in;
+// a dispatch holds 65535 workgroups at most
+layout(push_constant) uniform DecodePush { uint first_chunk; } decode_push;
+#define NVXX_RAW_DECODE
+#include "nvxx_vertex.glsl"
+
+layout(set=1,binding=14) readonly buffer DecodeChunks { uvec4 decode_chunks[]; };
+
+// value / divisor exactly rounded: the hardware's reciprocal is approximate.
+float nvxx_over(float value, float divisor, uint reciprocal_bits) {
+    const float reciprocal = uintBitsToFloat(reciprocal_bits);
+    precise float q = value * reciprocal;  // precise: each fma one rounding, as GLSL promises it only so
+    precise float remainder = fma(-q, divisor, value);
+    precise float quotient = fma(remainder, reciprocal, q);
+    return quotient;
+}
+const uint nvxx_over_255 = 0x3b808081u, nvxx_over_32767 = 0x38000100u, nvxx_over_1023 = 0x3a802008u,
+           nvxx_over_511 = 0x3b004020u;
+uint nvxx_raw_byte(uint at) { return (vertex_raw[at >> 2] >> ((at & 3u) * 8u)) & 255u; }
+uint nvxx_raw_word(uint at) {
+    if ((at & 3u) == 0u) return vertex_raw[at >> 2];
+    return nvxx_raw_byte(at) | nvxx_raw_byte(at + 1u) << 8 | nvxx_raw_byte(at + 2u) << 16 | nvxx_raw_byte(at + 3u) << 24;
+}
+int nvxx_raw_short(uint at) { return (int(nvxx_raw_byte(at) | nvxx_raw_byte(at + 1u) << 8) << 16) >> 16; }
+// The components its format supplies, the rest 0, 0, 0, 1.
+vec4 nvxx_raw_input(uint state, uint r, uint a) {
+    const uvec4 raw = vertex_states[state].raw;
+    const uint vertex = raw.y != 0xffffffffu ? vertex_of[raw.y + r] : raw.z + r;
+    const uint format = vertex_states[state].raw_format[a >> 2][a & 3u];
+    const uint type = format & 15u, size = (format >> 4) & 15u, stride = format >> 8;
+    const uint at = raw.x + vertex_states[state].raw_at[a >> 2][a & 3u] + vertex * stride;
+    const uint components = min(type == 6u ? 3u : size, 4u);
+    float c[4] = float[4](0.0, 0.0, 0.0, 1.0);
+    if (type == 2u) {
+        for (uint i = 0u; i < 4u; ++i) if (i < components) c[i] = uintBitsToFloat(nvxx_raw_word(at + i * 4u));
+    } else if (type == 0u || type == 4u) {  // UB_D3D (BGRA), UB_OGL (RGBA)
+        const uint word = nvxx_raw_word(at);
+        for (uint i = 0u; i < 4u; ++i)
+            if (i < components) {
+                const uint byte = type == 0u ? (i < 3u ? 2u - i : 3u) : i;
+                c[i] = nvxx_over(float((word >> (byte * 8u)) & 255u), 255.0, nvxx_over_255);
+            }
+    } else if (type == 1u || type == 5u) {  // S1 (normalised), S32K
+        for (uint i = 0u; i < 4u; ++i)
+            if (i < components) {
+                const float s = float(nvxx_raw_short(at + i * 2u));
+                c[i] = type == 1u ? nvxx_over(s, 32767.0, nvxx_over_32767) : s;
+            }
+    } else if (type == 6u) {  // CMP: 11:11:10 signed normalised, from the bottom
+        const uint word = nvxx_raw_word(at);
+        c[0] = max(nvxx_over(float(int(word << 21) >> 21), 1023.0, nvxx_over_1023), -1.0);
+        c[1] = max(nvxx_over(float(int(word << 10) >> 21), 1023.0, nvxx_over_1023), -1.0);
+        c[2] = max(nvxx_over(float(int(word) >> 22), 511.0, nvxx_over_511), -1.0);
+    } else {
+        for (uint i = 0u; i < 4u; ++i) if (i < components) c[i] = 0.0;
+    }
+    return vec4(c[0], c[1], c[2], c[3]);
+}
+
+
+void main() {
+    const uvec4 chunk = decode_chunks[decode_push.first_chunk + gl_WorkGroupID.x];
+    const uint lane = gl_LocalInvocationIndex;
+    if (lane >= chunk.z) return;
+    const uint state = chunk.x, stride = vertex_states[state].record.y;
+    const uint out_at = chunk.w + lane * stride;
+    for (uint a = 0u; a < 16u; ++a) {
+        const int slot = vertex_states[state].slot[a >> 2][a & 3u];
+        if (slot >= 0) vertex_inputs[out_at + uint(slot)] = nvxx_raw_input(state, chunk.y + lane, a);
+    }
+}

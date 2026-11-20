@@ -1,0 +1,241 @@
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/modules)
+
+# Vulkan renderer module: the shared vk_context plus one concrete renderer class per system
+# (dc_gpu_renderer, pc_glide_renderer). No abstraction layer -- consumers construct the renderer
+# they need with the shared vk_context. emusyne-lib stays Vulkan-free; only this module (and the
+# GUI/headless executables that link it) see Vulkan.
+
+# Vulkan (MoltenVK on macOS). Prefer find_package; fall back to Homebrew paths.
+find_package(Vulkan QUIET)
+if(NOT Vulkan_FOUND)
+    find_path(Vulkan_INCLUDE_DIRS NAMES vulkan/vulkan.h PATHS /opt/homebrew/include /usr/local/include)
+    find_library(Vulkan_LIBRARIES NAMES vulkan vulkan.1 PATHS /opt/homebrew/lib /usr/local/lib)
+endif()
+message(STATUS "Vulkan include: ${Vulkan_INCLUDE_DIRS}  lib: ${Vulkan_LIBRARIES}")
+
+# ---- Renderer shaders: GLSL -> SPIR-V, emitted as comma-separated uint32 lists (.spv.inc)
+# that the renderers #include into `static const uint32_t name_spv[] = { ... };`. Offline via glslc.
+find_program(GLSLC_EXECUTABLE NAMES glslc PATHS /opt/homebrew/bin /usr/local/bin)
+if(NOT GLSLC_EXECUTABLE)
+    message(FATAL_ERROR "glslc not found (needed to compile the Vulkan renderer shaders)")
+endif()
+set(DC_SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
+file(MAKE_DIRECTORY "${DC_SHADER_GEN_DIR}")
+set(DC_SHADER_SRCS
+        src/render/shaders/snap.vert
+        src/render/shaders/snap.frag
+        src/render/shaders/modvol.frag
+        src/render/shaders/modshadow.frag
+        src/render/shaders/resolve.vert
+        src/render/shaders/resolve.frag
+        src/render/shaders/snap_oit.frag
+        src/render/shaders/snap_oit_nolock.frag
+        src/render/shaders/oit_resolve.frag
+        src/render/shaders/rtt_view.comp
+        src/render/shaders/pc_glide.vert
+        src/render/shaders/pc_glide.frag
+        src/render/shaders/pc_glide_display.vert
+        src/render/shaders/pc_glide_display.frag
+        src/render/shaders/nvxx.vert
+        src/render/shaders/nvxx.frag
+        src/render/shaders/nvxx_transform.comp
+        src/render/shaders/nvxx_overlay.comp
+        src/render/shaders/nvxx_texture.comp
+        src/render/shaders/nvxx_indices.comp
+        src/render/shaders/nvxx_raw.comp
+        src/render/shaders/nvxx_display.vert
+        src/render/shaders/nvxx_display.frag
+        src/render/shaders/nvxx_clear.vert
+        src/render/shaders/nvxx_clear.frag
+        src/render/shaders/nvxx_zeta_colour.frag
+        src/render/shaders/nvxx_colour_zeta.frag
+        src/render/shaders/nvxx_probe.vert
+        src/render/shaders/nvxx_probe.frag)
+# The NVxx fragment ubershader unoptimized: glslc's -O inlines every function and unrolls its loops, 34,000
+# lines of MSL for each variant against 3,000 and 5.5 MB more in the executable, which Metal's own compiler
+# does as well where it pays (no GPU time lost).
+set(NVXX_FRAG_OPT -O0)
+set(DC_SHADER_OUTS "")
+foreach(_sh ${DC_SHADER_SRCS})
+    get_filename_component(_name "${_sh}" NAME)
+    set(_out "${DC_SHADER_GEN_DIR}/${_name}.spv.inc")
+    set(_opt -O)
+    if(_name STREQUAL "nvxx.frag")
+        set(_opt ${NVXX_FRAG_OPT})
+    endif()
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} ${_opt} --target-env=vulkan1.2 -mfmt=num
+                    "${CMAKE_CURRENT_SOURCE_DIR}/${_sh}" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_sh}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/dc_shading.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/dc_fragment_state.inc"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+            COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+# The NVxx vertex stage for stereo (NVxx_renderer::set_stereo): multiview's second view, the right eye's,
+# moved across.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_stereo.vert.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=vert -DNVXX_STEREO=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.vert" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+        COMMENT "glslc nvxx.vert (stereo) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# The NVxx fragment ubershader again for the draws that write their own depth (a w-buffer, CONTROL0
+# Z_PERSPECTIVE, or a clip range that clamps): a variant of its own, so the rest keep early depth tests.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_depth.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_WRITES_DEPTH=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+        COMMENT "glslc nvxx.frag (writes depth) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# And for faces with SET_POLY_SMOOTH_ENABLE, each coverage-scaling its alpha (fragment barycentrics):
+# without and with its own depth.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_smooth.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_POLY_SMOOTH=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+        COMMENT "glslc nvxx.frag (smoothed faces) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_smooth_depth.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_POLY_SMOOTH=1
+                -DNVXX_WRITES_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+        COMMENT "glslc nvxx.frag (smoothed faces, writes depth) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# And for the draws that blend into the target the pixel they read from it (NVxx::target_blend_of): a
+# dual-source blend's two outputs, without and with its own depth.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_blend.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_TARGET_BLEND=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+        COMMENT "glslc nvxx.frag (target blend) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_blend_depth.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_TARGET_BLEND=1
+                -DNVXX_WRITES_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+        COMMENT "glslc nvxx.frag (target blend, writes depth) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# And for the draws whose pixel the blender or the colour mask takes from the target (dynamic rendering
+# local read): plain, writing its own depth, smoothed, and both.
+foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_smooth;-DNVXX_POLY_SMOOTH=1"
+                 "reads_smooth_depth;-DNVXX_POLY_SMOOTH=1;-DNVXX_WRITES_DEPTH=1")
+    list(GET _variant 0 _name)
+    list(SUBLIST _variant 1 -1 _defines)
+    set(_out "${DC_SHADER_GEN_DIR}/nvxx_${_name}.frag.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_READS_TARGET=1
+                    ${_defines} "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+            COMMENT "glslc nvxx.frag (${_name}) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+# The NVxx transform pass again specialized for one vertex program (its instructions as constants,
+# unrolled): modules of their own, so the interpreter's pipeline stays quick to build, one for each
+# size of program (16, 32, 64 or 96 instructions: NVxx_renderer::transform_slots).
+foreach(_slots 16 32 64 96)
+    set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_specialized_${_slots}.comp.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_TRANSFORM_SPECIALIZED=1
+                    -DNVXX_SPEC_SLOTS=${_slots} "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+            COMMENT "glslc nvxx_transform.comp (specialized, ${_slots} slots) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
+
+include_directories("${EMUSYNE_LOCAL_LIBS_DIR}/include")
+
+# Each machine's renderer builds with its core (cmake/EmusyneCores.cmake).
+set(EMUSYNE_VULKAN_SOURCES
+        src/render/vk_context.cpp
+        src/render/vk_external_memory.cpp
+        src/render/vk_context.h
+        src/render/vk_vma_impl.cpp
+        src/render/render_worker.h
+        src/render/host_display.h)
+emusyne_core_selected(_dreamcast_renderer dreamcast)
+if(_dreamcast_renderer)
+    list(APPEND EMUSYNE_VULKAN_SOURCES
+        src/render/dc_gpu_renderer_vk.cpp
+        src/render/dc_gpu_textures_vk.cpp
+        src/render/dc_gpu_draw_vk.cpp
+        src/render/dc_gpu_framebuffer_vk.cpp
+        src/render/dc_gpu_display_vk.cpp
+        src/render/dc_gpu_renderer_vk.h
+        src/render/dc_host_renderer_vk.cpp
+        src/render/dc_host_renderer_vk.h)
+endif()
+emusyne_core_selected(_glide_renderer pc)
+if(_glide_renderer)
+    list(APPEND EMUSYNE_VULKAN_SOURCES
+        src/render/pc_glide_renderer_vk.cpp
+        src/render/pc_glide_display_vk.cpp
+        src/render/pc_glide_renderer_vk.h)
+endif()
+emusyne_core_selected(_nvxx_renderer pc xbox)
+if(_nvxx_renderer)
+    list(APPEND EMUSYNE_VULKAN_SOURCES
+        src/render/nvxx_renderer_vk.cpp
+        src/render/nvxx_vertices_vk.cpp
+        src/render/nvxx_textures_vk.cpp
+        src/render/nvxx_surfaces_vk.cpp
+        src/render/nvxx_display_vk.cpp
+        src/render/nvxx_memory_vk.cpp
+        src/render/nvxx_renderer_vk.h
+        src/render/nvxx_host_renderer_vk.cpp
+        src/render/nvxx_host_renderer_vk.h
+        src/render/nvxx_inspect_vk.cpp
+        src/render/nvxx_inspect_vk.h
+        src/render/nvxx_render_worker_vk.cpp
+        src/render/nvxx_render_worker_vk.h)
+endif()
+add_library(emusyne-vulkan STATIC ${EMUSYNE_VULKAN_SOURCES})
+add_dependencies(emusyne-vulkan dc_vk_shaders)
+target_include_directories(emusyne-vulkan PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/emusyne-lib/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor     # vma (vk_mem_alloc.h), self-contained copy
+        "${EMUSYNE_LOCAL_LIBS_DIR}/include"    # SDL3 etc.
+        ${Vulkan_INCLUDE_DIRS}
+        ${DC_SHADER_GEN_DIR})
+target_compile_definitions(emusyne-vulkan PUBLIC JSM_VULKAN)
+# Every allocator is created for Vulkan 1.2, and Android's libvulkan for API level 32 exports no 1.3
+# functions: VMA is built without its 1.3 paths there, in every file that includes it alike.
+if(ANDROID)
+    target_compile_definitions(emusyne-vulkan PUBLIC VMA_VULKAN_VERSION=1002000)
+endif()
+# The MoltenVK the Vulkan loader is pointed at first (vk_select_moltenvk): ours, built from the fork whose
+# fragment shaders read colour input attachments through framebuffer fetch, until MoltenVK's own does.
+set(EMUSYNE_MOLTENVK_ICD "${EMUSYNE_LOCAL_LIBS_DIR}/MoltenVK/MoltenVK_icd.json" CACHE FILEPATH
+    "MoltenVK ICD manifest preferred over the system's (empty for the system's alone)")
+if(APPLE AND EMUSYNE_MOLTENVK_ICD)
+    target_compile_definitions(emusyne-vulkan PRIVATE EMUSYNE_MOLTENVK_ICD="${EMUSYNE_MOLTENVK_ICD}")
+endif()
+target_link_directories(emusyne-vulkan PUBLIC
+        "${EMUSYNE_LOCAL_LIBS_DIR}/bin" "${EMUSYNE_LOCAL_LIBS_DIR}/lib")
+target_link_libraries(emusyne-vulkan PUBLIC emusyne-lib ${EMUSYNE_SDL3_LIBRARY} ${Vulkan_LIBRARIES})
+
+if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)
+    set_property(SOURCE src/render/pc_glide_renderer_vk.cpp APPEND PROPERTY
+                 COMPILE_DEFINITIONS PC_GLIDE_TEXTURE_PROFILE=1)
+endif()
+
+# The pipeline compiler threads use pthread_create with an explicit stack size; on llvm-mingw
+# that is winpthreads, which the executables must link (libc++ alone resolves std::thread only).
+if(WIN32)
+    target_link_libraries(emusyne-vulkan PUBLIC pthread)
+endif()
