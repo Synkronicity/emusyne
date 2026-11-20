@@ -82,6 +82,7 @@ struct core {
     board_port port;
     void reset();
     void pfifo_pull();
+    template<bool observed> void pfifo_pull_with();
     // TEMP: the pull a flip counter's advance releases waits for the CPU to go idle, or for its due time.
     bool defer_flip_pull{}, pull_deferred{};
     // TEMP XBOX_PULL_JOB: this thread runs the deferred pull as a job, with the CPU running: it takes the
@@ -147,7 +148,7 @@ struct core {
     void take_deferred_pull() { pull_deferred = false; pfifo_pull(); }
     // Start of vertical blank: PCRTC latches the vblank interrupt.
     void vblank(bool flush = true);
-    void pgraph_method(u32 subchannel, u32 method, u32 parameter);
+    template<bool observed> void pgraph_method(u32 subchannel, u32 method, u32 parameter);
     graphics_2d g2d;
     dma_object dma_decode(u32 instance);
     dma_object dma_decode(const u8 *memory, u32 instance) const;
@@ -430,8 +431,8 @@ private:
     // A NOTIFY of type 1 interrupts as NOTIFICATION, trapping the method that completed it.
     void notify_interrupt(u32 subchannel, u32 method, u32 parameter);
     bool ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine);
-    void puller_method(u32 subchannel, u32 method, u32 parameter);
-    u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n);
+    template<bool observed> void puller_method(u32 subchannel, u32 method, u32 parameter);
+    template<bool observed> u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n);
     void software_method(u32 subchannel, u32 method, u32 parameter);
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);

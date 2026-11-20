@@ -69,6 +69,7 @@ void core::switch_graphics_channel(u32 channel) {
 // the puller stops on them with CACHE_ERROR and leaves the method at CACHE1 GET for the
 // driver's interrupt handler, the resolved instance of any object it names in HASH. The
 // handler advances GET and turns PULL0 back on.
+template<bool observed>
 void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
     auto &f = pfifo.cache;
     const u32 chid = f.push1 & 0x1f, shift = (subchannel & 7) * 4;
@@ -82,7 +83,7 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
             if (!engine) { software_method(subchannel, method, parameter); return; }
             parameter = instance;
         }
-        pgraph_method(subchannel, 0, parameter);
+        pgraph_method<observed>(subchannel, 0, parameter);
         return;
     }
     if (method == 0x50) { f.ref = parameter; return; }
@@ -92,12 +93,14 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
         software_method(subchannel, method, parameter);
         return;
     }
-    pgraph_method(subchannel, method, parameter);
+    pgraph_method<observed>(subchannel, method, parameter);
 }
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
+template<bool observed>
 u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n) {
-    if (port.method_observed || pgraph.notify_pending || g2d.pending) return 0;
+    if constexpr (observed) return 0;
+    if (pgraph.notify_pending || g2d.pending) return 0;
     const auto &f = pfifo.cache;
     const u32 shift = (subchannel & 7) * 4;
     if ((f.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf))) return 0;
@@ -647,6 +650,11 @@ static void note_job_words(u32 cls, u32 method, u32 n) {
     }
 }
 void core::pfifo_pull() {
+    if (port.method_observed) pfifo_pull_with<true>();
+    else pfifo_pull_with<false>();
+}
+template<bool observed>
+void core::pfifo_pull_with() {
     if (pulling || (pull_deferred && !on_pull_job)) return; // TEMP pull_deferred
     pulling = true;
     // Direct3D's GetVisibilityTestResult polls a visibility test's report.
@@ -762,7 +770,7 @@ void core::pfifo_pull() {
                     n = std::min<u32>(n, static_cast<u32>((static_cast<u64>(limit) + 1 - get) / 4));
                     if (put > get) n = std::min(n, (put - get) / 4);
                     const u8 *span = n <= 1 ? nullptr : clean_page ? view.page_bytes + offset : dma_bytes(at, n * 4);
-                    if ((taken = span ? puller_burst(subchannel, method, increments, span, n) : 0)) {
+                    if ((taken = span ? puller_burst<observed>(subchannel, method, increments, span, n) : 0)) {
                         if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken); // TEMP
                         get += taken * 4;
                         if (get > limit) get = 0;
@@ -777,7 +785,7 @@ void core::pfifo_pull() {
                 if (!taken) {
                     if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, 1); // TEMP
                     get = (get + 4 > limit) ? 0 : get + 4;
-                    if ((method == 0x17fc || method == 0x1800 || method == 0x1808) && !port.method_observed &&
+                    if ((method == 0x17fc || method == 0x1800 || method == 0x1808) && !observed &&
                        !pgraph.notify_pending && !g2d.pending && (f.push1 & 0x1f) == graphics_channel &&
                        !(software_bound & (1u << subchannel))) {
                         const u32 cls = pgraph.context_cache[subchannel][0] & 0xfff;
@@ -789,7 +797,7 @@ void core::pfifo_pull() {
                             goto consumed;
                         }
                     }
-                    puller_method(subchannel, method, word);
+                    puller_method<observed>(subchannel, method, word);
                     consumed:
                     ++f.dcount;
                     if (increments) f.dma_state = (f.dma_state & ~0x1ffcu) | ((method + 4) & 0x1ffcu);

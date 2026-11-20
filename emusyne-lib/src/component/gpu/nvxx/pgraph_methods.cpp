@@ -2,6 +2,7 @@
 #include "helpers/report_unmodelled.h"
 
 namespace NVxx {
+template<bool observed>
 void core::pgraph_method(u32 subchannel, u32 method, u32 parameter) {
     ++pgraph.evidence.methods;
     if (g2d.pending && !continues_waiting_upload(subchannel, method)) draw_waiting_upload();
@@ -34,8 +35,13 @@ void core::pgraph_method(u32 subchannel, u32 method, u32 parameter) {
         }
     }
     if (!implemented) report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)", static_cast<u64>(cls) << 16 | method);
-    if (port.method_observed) port.method_observed(port.context, subchannel, method, parameter, implemented);
+    if constexpr (observed) {
+        if (port.method_observed) port.method_observed(port.context, subchannel, method, parameter, implemented);
+    }
 }
+
+template void core::pgraph_method<false>(u32 subchannel, u32 method, u32 parameter);
+template void core::pgraph_method<true>(u32 subchannel, u32 method, u32 parameter);
 void core::bind_notifier(u32 subchannel, u32 handle) {
     u32 dma = 0, engine = 0;
     if (handle && !ramht_lookup(handle, pfifo.cache.push1 & 0x1f, dma, engine)) dma = 0;
