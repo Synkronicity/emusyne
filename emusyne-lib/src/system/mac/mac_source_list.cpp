@@ -4,7 +4,6 @@
 #include <cstring>
 #include <list>
 #include <cstdio>
-#include <cassert>
 
 #include "helpers/path_util.h"
 
@@ -74,6 +73,9 @@ void core::load_symbols(debugger_interface &dif) {
     size_t len = 0;
     ssize_t read=0;
 
+    FILE *fp = fopen(dasm.path, "r");
+    if (!fp) return;
+
     dbg.source_listing.view = dif.make_view(dview_source_listing);
     auto &lv = dbg.source_listing.view.get().source_listing;
     lv.lines.reserve(40000);
@@ -82,12 +84,6 @@ void core::load_symbols(debugger_interface &dif) {
     lv.get_realtime_vars.ptr = this;
     lv.get_realtime_vars.func = &get_vars;
     lv.base_addr = 0x400000;
-
-    FILE *fp = fopen(dasm.path, "r");
-    if (!fp) {
-        assert(1==2);
-        return;
-    }
     i32 max_len = 0;
     u32 last_addr = 0;
     u32 num_lines = 0;
