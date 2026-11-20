@@ -17,6 +17,7 @@
 #include "shfs_rom.h"
 #include "pc_ide_setup_rom.h"
 #include "helpers/debug.h"
+#include "helpers/debugger/gdbstub.h"
 #include "component/cpu/x86/native/para/para_execution.h"
 
 namespace PC {
@@ -434,6 +435,7 @@ core::core(const system_config &cfg) : cpu{configured_cpu(cfg)} {
 }
 
 core::~core() {
+    gdb_va_translate_release(this);
     if (const auto &c = ata.media_timing.counters; c.commands) {
         const auto s = [](u64 ns) { return static_cast<f64>(ns) / 1e9; };
         fprintf(stderr,

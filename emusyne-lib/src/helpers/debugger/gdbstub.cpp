@@ -9,7 +9,7 @@
 
 #ifdef _WIN32
 gdbstub *gdbstub::active = nullptr;
-bool gdbstub::init(jsm_system *, debugger_interface *, i32) { return false; }
+bool gdbstub::init(jsm_system *, debugger_interface *, i32) { printf("\n[gdb] the gdb stub is not available on Windows"); return false; }
 void gdbstub::shutdown() {}
 void gdbstub::poll() {}
 u32 (*gdb_va_translate)(void *ctx, u32 va) = nullptr;
@@ -40,6 +40,11 @@ static void put_hex32_le(std::string &s, u32 v) {
 
 bool gdbstub::init(jsm_system *s, debugger_interface *d, i32 port) {
     sys = s; dbgr = d;
+    dasm = find_dasm();
+    if (!dasm || !dasm->gdb_arch) {
+        printf("\n[gdb] this core has no gdb support");
+        return false;
+    }
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { printf("\n[gdb] socket() failed"); return false; }
     i32 one = 1;
@@ -51,7 +56,6 @@ bool gdbstub::init(jsm_system *s, debugger_interface *d, i32 port) {
     if (bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) { printf("\n[gdb] bind(%d) failed: %s", port, strerror(errno)); close(listen_fd); listen_fd = -1; return false; }
     listen(listen_fd, 1);
     fcntl(listen_fd, F_SETFL, O_NONBLOCK);
-    dasm = find_dasm();
     active = this;
     printf("\n[gdb] stub listening on 127.0.0.1:%d (lldb: gdb-remote %d)", port, port);
     return true;
@@ -315,3 +319,10 @@ void gdbstub::handle_packet(const std::string &pkt) {
     }
 }
 #endif
+
+void gdb_va_translate_release(void *ctx)
+{
+    if (gdb_va_translate_ctx != ctx) return;
+    gdb_va_translate = nullptr;
+    gdb_va_translate_ctx = nullptr;
+}

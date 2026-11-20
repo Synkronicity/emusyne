@@ -4,6 +4,7 @@
 #include "dc_bus.h"
 #include "dc_fastmem.h"
 #include "dc_debugger.h"
+#include "helpers/debugger/gdbstub.h"
 
 
 namespace DREAMCAST {
@@ -538,6 +539,7 @@ core::~core() {
     // the SH4 core (cpu) is a member, so ITS destructor (which stops async) runs AFTER this body -- too
     // late, teardown_mmu would already have unmapped the shared RAM backing out from under an in-flight worker.
     cpu.stop_async_jit();
+    gdb_va_translate_release(&cpu);
     if (cpu.fastmem_base) dc_fastmem::teardown(cpu.fastmem_base);
     else if (cpu.mmu_win_base) dc_fastmem::teardown_mmu();
     else if (RAM) free(RAM);

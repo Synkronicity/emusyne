@@ -212,8 +212,8 @@ struct disassembly_view {
     } cpu{};
     breakpoints_t breakpoints{};
     jsm_string processor_name{40};
-    const char *gdb_arch{"sh4"};
-    const char *gdb_feature{"org.gnu.gdb.sh.core"};
+    const char *gdb_arch{};
+    const char *gdb_feature{};
 
     u32 addr_column_size{}; // how many columns to put in address of disassembly view
     u32 has_context{};

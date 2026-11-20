@@ -347,7 +347,10 @@ i32 run_game(const run_config &input_config)
     gdbstub gstub;
     if (cfg.gdb_port) {
         ::dbg.do_debug = true;
-        gstub.init(sys, &dbgr, cfg.gdb_port);
+        if (!gstub.init(sys, &dbgr, cfg.gdb_port)) {
+            printf("\n--gdb: the gdb stub did not start\n");
+            return 1;
+        }
         printf("\n[gdb] waiting for client to attach on port %d before frame 0...\n", cfg.gdb_port);
         while (!gstub.is_halted()) { gstub.poll(); usleep(1000); }
     }

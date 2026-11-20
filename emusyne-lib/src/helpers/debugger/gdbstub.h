@@ -9,6 +9,7 @@ struct disassembly_view;
 
 extern u32 (*gdb_va_translate)(void *ctx, u32 va);
 extern void *gdb_va_translate_ctx;
+void gdb_va_translate_release(void *ctx);
 
 struct gdbstub {
     bool init(jsm_system *sys, debugger_interface *dbgr, i32 port);

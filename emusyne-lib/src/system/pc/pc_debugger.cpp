@@ -89,8 +89,10 @@ void core::setup_debugger_interface(debugger_interface &intf)
     dv.mem_end = 0xFFFFFFFFu;
     dv.addr_column_size = 8;
     dv.processor_name.sprintf("i386");
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     dv.gdb_arch = "i386";
     dv.gdb_feature = "org.gnu.gdb.i386.core";
+#endif
     static const char *names[] = {
         "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
         "eip", "eflags", "cs", "ss", "ds", "es", "fs", "gs"

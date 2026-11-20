@@ -695,6 +695,8 @@ static void setup_sh4_disassembly(debugger_interface *dbgr, core *th)
     dv->addr_column_size = 8;
     dv->has_context = 0;
     dv->processor_name.sprintf("sh4");
+    dv->gdb_arch = "sh4";
+    dv->gdb_feature = "org.gnu.gdb.sh.core";
 
     create_and_bind_registers_sh4(th, dv);
     dv->breakpoints.bind(&th->cpu.bp);
