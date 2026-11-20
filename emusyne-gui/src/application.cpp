@@ -9614,10 +9614,7 @@ void imgui_emusyne_app::render_main_menu_bar()
 
         // Debugging (trace) toggle — mirrors the "Trace enabled" checkbox in the Play window
         bool dbg_on = dbg.do_debug;
-        if (ImGui::MenuItem("Enable Debugging", nullptr, dbg_on, has_sys)) {
-            if (dbg_on) dbg_disable_trace();
-            else        dbg_enable_trace();
-        }
+        if (ImGui::MenuItem("Enable Debugging", nullptr, dbg_on, has_sys)) set_debug_by_user(!dbg_on);
 
         ImGui::Separator();
 
@@ -14002,7 +13999,7 @@ void imgui_emusyne_app::toggle_all_debug()
         for (u32 s = 0; s < debug_stash_count; s++)
             for (u32 i = 0; i < windows.num; i++)
                 if (windows.items[i].id == debug_stash_ids[s]) { set_managed_window_enabled(&windows.items[i], true); break; }
-        if (debug_stash_trace && !dbg.do_debug) dbg_enable_trace();
+        if (debug_stash_trace) set_debug_by_user(true);
         debug_suspended = false;
         debug_stash_count = 0;
     } else {
@@ -14010,12 +14007,51 @@ void imgui_emusyne_app::toggle_all_debug()
         for (u32 i = 0; i < windows.num; i++)
             if (windows.items[i].enabled && windows.items[i].kind >= mwk_debug_console && debug_stash_count < MAX_MANAGED_WINDOWS)
                 debug_stash_ids[debug_stash_count++] = windows.items[i].id;
-        debug_stash_trace = dbg.do_debug;
+        debug_stash_trace = debug_manual;
         for (u32 i = 0; i < windows.num; i++)
             if (windows.items[i].kind >= mwk_debug_console)
                 set_managed_window_enabled(&windows.items[i], false);
+        debug_manual = debug_auto = debug_suppressed = false;
         if (dbg.do_debug) dbg_disable_trace();
         debug_suspended = true;
+    }
+}
+
+void imgui_emusyne_app::set_debug_by_user(bool on)
+{
+    debug_manual = on;
+    debug_auto = false;
+    debug_suppressed = false;
+    if (on) {
+        if (!dbg.do_debug) dbg_enable_trace();
+        return;
+    }
+    debug_suppressed_heavy = {};
+    for (u32 i = 0; i < windows.num; i++)
+        if (windows.items[i].enabled && windows.items[i].debug_cost == DVCOST_HEAVY) {
+            debug_suppressed_heavy[i >> 6] |= 1ull << (i & 63);
+            debug_suppressed = true;
+        }
+    if (dbg.do_debug) dbg_disable_trace();
+}
+
+void imgui_emusyne_app::update_heavy_debug()
+{
+    std::array<u64, (MAX_MANAGED_WINDOWS + 63) / 64> heavy{};
+    bool heavy_open = false;
+    for (u32 i = 0; i < windows.num; i++)
+        if (windows.items[i].enabled && windows.items[i].debug_cost == DVCOST_HEAVY) {
+            heavy[i >> 6] |= 1ull << (i & 63);
+            heavy_open = true;
+        }
+    if (debug_suppressed && (heavy != debug_suppressed_heavy)) debug_suppressed = false;
+    if (heavy_open && !debug_suppressed && !dbg.do_debug) {
+        dbg_enable_trace();
+        debug_auto = true;
+    }
+    else if (!heavy_open && debug_auto) {
+        debug_auto = false;
+        if (!debug_manual && dbg.do_debug) dbg_disable_trace();
     }
 }
 
@@ -15005,13 +15041,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // views (waveform-v2, the DC poly-picker) gate their extra collection on their own is_visible in the
         // core; neither forces do_debug. The cost is per VIEW (the same window kind is light on DC, heavy on
         // NDS), copied onto the managed window at registration.
-        {
-            bool heavy_open = false;
-            for (u32 i = 0; i < windows.num; i++)
-                if (windows.items[i].enabled && windows.items[i].debug_cost == DVCOST_HEAVY) { heavy_open = true; break; }
-            if (!benchmark_mode && heavy_open && !dbg.do_debug)
-                dbg_enable_trace(); // manual "Debugging enabled (slower)" checkbox still disables it
-        }
+        if (!benchmark_mode) update_heavy_debug();
 
         if (dbg.do_break) {
             if (fsys->run_state == FSS_play)
@@ -15895,10 +15925,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 ImGui::PushID(5);
                 ImGui::Checkbox("Debugging enabled (slower)", &trace_enabled);
                 ImGui::PopID();
-                if (dbg.do_debug != trace_enabled) {
-                    if (trace_enabled) dbg_enable_trace();
-                    else dbg_disable_trace();
-                }
+                if (dbg.do_debug != trace_enabled) set_debug_by_user(trace_enabled);
                 // DC renderer toggles (SW/565/SSAA/OIT) live in Settings -> Options -> Display.
             }
             ImGui::EndChild();

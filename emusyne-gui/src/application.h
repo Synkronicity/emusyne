@@ -97,6 +97,12 @@ struct imgui_emusyne_app {
     u32 debug_stash_count{};
     bool debug_stash_trace{};
     void toggle_all_debug();
+    bool debug_manual{};
+    bool debug_auto{};
+    bool debug_suppressed{};
+    std::array<u64, (MAX_MANAGED_WINDOWS + 63) / 64> debug_suppressed_heavy{};
+    void set_debug_by_user(bool on);
+    void update_heavy_debug();
     managed_window *register_managed_window(u32 id, enum managed_window_kind kind, const char *name, u32 default_enabled);
     void set_managed_window_enabled(managed_window *mw, bool enabled);
     bool begin_managed_window(managed_window *mw, const char *name, ImGuiWindowFlags flags = 0);
