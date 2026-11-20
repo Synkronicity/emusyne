@@ -263,7 +263,7 @@ static void render_image_view_palette(debugger_interface *dbgr, debugger_view *d
     image_view *iv = &dview->image;
     iv->draw_which_buf ^= 1;
     auto *outbuf = static_cast<u32 *>(iv->img_buf[iv->draw_which_buf].ptr);
-    memset(outbuf, 0, out_width * (((16 * PAL_BOX_SIZE_W_BORDER) * 2) + 2)); // Clear out at least 4 rows worth
+    memset(outbuf, 0, static_cast<size_t>(out_width) * iv->height * sizeof(u32));
 
     u32 offset = 0;
     u32 y_offset = 0;

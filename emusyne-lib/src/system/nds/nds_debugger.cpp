@@ -18,7 +18,7 @@ static void render_image_view_palette(debugger_interface *dbgr, debugger_view *d
     image_view *iv = &dview->image;
     iv->draw_which_buf ^= 1;
     u32 *outbuf = static_cast<u32 *>(iv->img_buf[iv->draw_which_buf].ptr);
-    memset(outbuf, 0, out_width * (((16 * PAL_BOX_SIZE_W_BORDER) * 5) + 2));
+    memset(outbuf, 0, static_cast<size_t>(out_width) * iv->height * sizeof(u32));
     u32 which = dview->options[0].radiogroup.value;
 
     // We get a 32x32 playground, ish.
