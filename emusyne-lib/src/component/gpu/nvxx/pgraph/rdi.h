@@ -1,5 +1,5 @@
 #pragma once
-#include "pgraph_memory.h"
+#include "memory.h"
 
 namespace NVxx {
 // Indexed interface to internal unit state. EA is the memory-configuration copy.

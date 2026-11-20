@@ -2,7 +2,7 @@
 
 #include "emusyne_build_config.h"
 #if EMUSYNE_HAS_CORE(xbox) || EMUSYNE_HAS_CORE(pc)
-#include "component/gpu/nvxx/texture_format.h"
+#include "component/gpu/nvxx/texture/texture_format.h"
 #define XPR_ICON_DECODER 1
 #endif
 

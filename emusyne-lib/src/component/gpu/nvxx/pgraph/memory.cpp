@@ -1,4 +1,4 @@
-#include "pgraph_memory.h"
+#include "memory.h"
 
 namespace NVxx {
 bool graphics_memory::read(u32 offset, u32 &value) const {

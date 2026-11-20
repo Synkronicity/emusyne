@@ -1,4 +1,4 @@
-#include "nvxx.h"
+#include "../nvxx.h"
 
 namespace NVxx {
 core::method_outcome core::raster_method(u32 method, u32 parameter) {

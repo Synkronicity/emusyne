@@ -19,8 +19,8 @@
 #include "render/vk_context.h"
 #include "helpers/work_pool.h"
 #include "helpers/ram_write_log.h"
-#include "component/gpu/nvxx/swizzle.h"
-#include "component/gpu/nvxx/texture_format.h"
+#include "component/gpu/nvxx/texture/swizzle.h"
+#include "component/gpu/nvxx/texture/texture_format.h"
 
 namespace {
 struct write_log_session {

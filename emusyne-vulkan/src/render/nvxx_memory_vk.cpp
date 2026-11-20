@@ -5,7 +5,7 @@
 #include <array>
 #include <cstring>
 
-#include "component/gpu/nvxx/swizzle.h"
+#include "component/gpu/nvxx/texture/swizzle.h"
 #include "render/vk_context.h"
 #include "vma/vk_mem_alloc.h"
 

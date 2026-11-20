@@ -1,5 +1,5 @@
 #pragma once
-#include "tiles.h"
+#include "../texture/tiles.h"
 
 namespace NVxx {
 struct graphics_memory {

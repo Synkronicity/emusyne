@@ -1,4 +1,4 @@
-#include "pgraph_control.h"
+#include "control.h"
 
 namespace NVxx {
 const std::array<u32 graphics_control::*, 10> graphics_control::fields{

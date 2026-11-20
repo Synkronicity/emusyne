@@ -1,4 +1,4 @@
-#include "nvxx.h"
+#include "../nvxx.h"
 #include <algorithm>
 #include <cstring>
 

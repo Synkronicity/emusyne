@@ -6,7 +6,7 @@
 #include <cstring>
 
 #include "render/vk_context.h"
-#include "component/gpu/nvxx/texture_format.h"
+#include "component/gpu/nvxx/texture/texture_format.h"
 #include "vma/vk_mem_alloc.h"
 
 NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(

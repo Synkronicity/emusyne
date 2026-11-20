@@ -1,9 +1,9 @@
 #pragma once
 #include "helpers/int.h"
-#include "pgraph.h"
-#include "prmcio.h"
-#include "pvideo.h"
-#include "texture_format.h"
+#include "pgraph/pgraph.h"
+#include "display/prmcio.h"
+#include "display/pvideo.h"
+#include "texture/texture_format.h"
 #include "component/gpu/coherence/source_check.h"
 #include <array>
 #include <memory>

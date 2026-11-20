@@ -8,15 +8,15 @@
 #include <map>
 #include <vector>
 #include "ptimer.h"
-#include "pfifo.h"
-#include "prmcio.h"
-#include "pvideo.h"
-#include "pgraph.h"
-#include "pgraph_2d.h"
-#include "tiles.h"
+#include "pfifo/pfifo.h"
+#include "display/prmcio.h"
+#include "display/pvideo.h"
+#include "pgraph/pgraph.h"
+#include "pgraph/2d.h"
+#include "texture/tiles.h"
 #include "regs.h"
 #include "chip.h"
-#include "dma.h"
+#include "pfifo/dma.h"
 #include "component/gpu/coherence/board.h"
 #include "component/gpu/coherence/page_set.h"
 

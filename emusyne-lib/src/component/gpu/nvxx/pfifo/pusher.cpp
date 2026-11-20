@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include "helpers/report_unmodelled.h"
-#include "nvxx.h"
+#include "../nvxx.h"
 #include <cstdio>
 #include <cstring>
 #include <algorithm>

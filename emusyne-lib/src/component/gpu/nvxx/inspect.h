@@ -1,7 +1,7 @@
 #pragma once
 #include "helpers/int.h"
-#include "pgraph.h"
-#include "vsh.h"
+#include "pgraph/pgraph.h"
+#include "pgraph/vsh.h"
 #include <string>
 
 namespace NVxx::inspect {

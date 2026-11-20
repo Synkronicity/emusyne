@@ -9,8 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "component/gpu/nvxx/fixed_function.h"
-#include "component/gpu/nvxx/vsh.h"
+#include "component/gpu/nvxx/pgraph/fixed_function.h"
+#include "component/gpu/nvxx/pgraph/vsh.h"
 #include "render/vk_context.h"
 #include "vma/vk_mem_alloc.h"
 

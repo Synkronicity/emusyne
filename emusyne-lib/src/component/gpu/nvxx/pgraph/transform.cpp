@@ -1,5 +1,5 @@
 #include <cmath>
-#include "nvxx.h"
+#include "../nvxx.h"
 #include <cstring>
 
 namespace NVxx {

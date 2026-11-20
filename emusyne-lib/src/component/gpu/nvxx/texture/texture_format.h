@@ -1,6 +1,6 @@
 #pragma once
 #include "helpers/int.h"
-#include "pgraph.h"
+#include "../pgraph/pgraph.h"
 
 namespace NVxx {
 // Kelvin texture formats: TEX_FORMAT's COLOR, bits 15:8.

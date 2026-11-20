@@ -1,5 +1,5 @@
-#include "nvxx.h"
-#include "regs.h"
+#include "../nvxx.h"
+#include "../regs.h"
 #include <array>
 #include <cstring>
 

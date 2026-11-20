@@ -1,5 +1,5 @@
-#include "nvxx.h"
-#include "swizzle.h"
+#include "../nvxx.h"
+#include "../texture/swizzle.h"
 #include "helpers/report_unmodelled.h"
 
 #include <algorithm>

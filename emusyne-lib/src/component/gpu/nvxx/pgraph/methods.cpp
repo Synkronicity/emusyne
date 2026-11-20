@@ -1,4 +1,4 @@
-#include "nvxx.h"
+#include "../nvxx.h"
 #include "helpers/report_unmodelled.h"
 
 namespace NVxx {

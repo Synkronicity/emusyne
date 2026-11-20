@@ -1,4 +1,4 @@
-#include "pfifo_cache.h"
+#include "cache.h"
 
 namespace NVxx {
 bool fifo_cache::read(u32 offset, u32 &value) const {

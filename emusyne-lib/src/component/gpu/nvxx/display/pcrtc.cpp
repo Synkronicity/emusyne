@@ -1,6 +1,6 @@
-#include "nvxx.h"
+#include "../nvxx.h"
 #include <algorithm>
-#include "regs.h"
+#include "../regs.h"
 #include <cstdio>
 
 namespace NVxx {

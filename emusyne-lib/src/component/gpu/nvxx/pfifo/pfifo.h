@@ -1,6 +1,6 @@
 #pragma once
 #include "helpers/int.h"
-#include "pfifo_cache.h"
+#include "cache.h"
 
 namespace NVxx {
 struct fifo {

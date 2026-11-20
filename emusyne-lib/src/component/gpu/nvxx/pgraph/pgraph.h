@@ -1,9 +1,9 @@
 #pragma once
 #include "helpers/int.h"
 #include "fixed_function.h"
-#include "pgraph_context.h"
-#include "pgraph_control.h"
-#include "pgraph_rdi.h"
+#include "context.h"
+#include "control.h"
+#include "rdi.h"
 #include "vsh.h"
 #include <algorithm>
 #include <cstring>
