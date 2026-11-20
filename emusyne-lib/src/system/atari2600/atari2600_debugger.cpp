@@ -151,41 +151,6 @@ static void setup_dbglog(core &th, debugger_interface &dbgr)
     cpucat.add_node(dv, "Writes", "cpu.write", A26_CAT_CPU_WRITE, cpu_color);
 }
 
-static void setup_events_view(core& th, debugger_interface &dbgr)
-{
-    th.dbg.events.view = dbgr.make_view(dview_events);
-    auto *dview = &th.dbg.events.view.get();
-    events_view &ev = dview->events;
-
-    ev.timing = ev_timing_master_clock;
-    ev.master_clocks.per_line = 3420;
-    ev.master_clocks.height = 262;
-    ev.master_clocks.ptr = &th.master_clock;
-
-    for (u32 i = 0; i < 2; i++) {
-        ev.display[i].width = 160 + 52;
-        ev.display[i].height = 262; // 262 pixels high NTSC
-
-        ev.display[i].buf = nullptr;
-        ev.display[i].frame_num = 0;
-    }
-
-    ev.associated_display = th.tia.display_ptr;
-
-    DEBUG_REGISTER_EVENT_CATEGORY("TIA events", A26_EVENT_CATEGORY_TIA);
-    DEBUG_REGISTER_EVENT_CATEGORY("CPU events", A26_EVENT_CATEGORY_CPU);
-
-    ev.events.reserve(A26_EVENT_MAX);
-
-    //DEBUG_REGISTER_EVENT("IRQ: HBlank", 0xFF0000, A26_EVENT_CATEGORY_TIA, A26_EVENT_WHAT, true);
-
-    SET_EVENT_VIEW(th.tia);
-    SET_EVENT_VIEW(th.cpu);
-
-    debugger_report_frame(th.dbg.interface);
-}
-
-
 void core::setup_debugger_interface(debugger_interface &dbgr) {
     dbg.interface = &dbgr;
     dbgr.views.reserve(15);
@@ -194,6 +159,5 @@ void core::setup_debugger_interface(debugger_interface &dbgr) {
 
     setup_dbglog(*this, dbgr);
     setup_disassembly_view(*this, dbgr);
-    setup_events_view(*this, dbgr);
 }
 }

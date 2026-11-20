@@ -73,7 +73,6 @@ struct core : jsm_system {
     } case_switches{};
 
     DBG_START
-        DBG_EVENT_VIEW
         DBG_CPU_REG_START1 *A, *X, *Y, *P, *S, *PC DBG_CPU_REG_END1
         DBG_MEMORY_VIEW
         DBG_LOG_VIEW_SIMPLE

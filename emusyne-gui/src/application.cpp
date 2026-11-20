@@ -6057,8 +6057,9 @@ void imgui_emusyne_app::render_memory_view() {
 
 void imgui_emusyne_app::render_event_view()
 {
+    if (!fsys || !fsys->events.view) return;
     managed_window *mw = register_managed_window(0x25, mwk_debug_events, "Event Viewer", EVENT_VIEWER_DEFAULT_ENABLE);
-    if (mw->enabled && fsys && fsys->events.view && fsys->has_played_once) {
+    if (mw->enabled && fsys->has_played_once) {
         if (begin_managed_window(mw, "Event Viewer")) {
             static bool ozoom = false;
             ImGui::Checkbox("2x Zoom", &ozoom);

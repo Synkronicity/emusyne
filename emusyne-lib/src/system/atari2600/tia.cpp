@@ -451,7 +451,6 @@ void TIA::write(u16 addr, u8 *data)
 
 void TIA::new_frame()
 {
-    if (::dbg.do_debug) debugger_report_frame(dbg.interface);
     // Update internal state
     vcounter = 0;
     io.hmoved = 0;

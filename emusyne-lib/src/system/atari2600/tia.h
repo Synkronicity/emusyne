@@ -117,10 +117,6 @@ struct TIA {
         u32 delay{};
     } write_queue[TIA_WQ_MAX]{};
 
-    DBG_START
-    DBG_EVENT_VIEW
-    DBG_END
-
 private:
     void flip_buffer();
     void WQ_add(u32 num, u32 val, u32 delay);
