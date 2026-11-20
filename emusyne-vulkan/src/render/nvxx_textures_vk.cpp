@@ -622,6 +622,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
     const bool signed_channels = (stage.filter >> 28) != 0;
     if (texture.view && !(texture.blocks && signed_channels)) return &texture;
     if (texture.undecodable) return &white_texture;
+#if defined(XBOX_DIAG)
     struct timed_making {
         size_t bytes;
         std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
@@ -632,6 +633,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
                 std::chrono::steady_clock::now() - began) .count()), std::memory_order_relaxed);
         }
     } timing{texture.source.size()};
+#endif
     if (texture.view) {
         std::vector<u8> bytes = std::move(texture.source);
         defer_destroy([this, old = texture]() mutable { destroy_texture(old); });

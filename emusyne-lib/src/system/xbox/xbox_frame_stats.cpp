@@ -38,9 +38,11 @@ core::work_counts core::take_work_counts() const {
     w.gpu_wait_ns = r.gpu_wait_ns.load(std::memory_order_relaxed);
     w.service_ns = r.service_ns.load(std::memory_order_relaxed);
     w.draws = r.draws.load(std::memory_order_relaxed);
+#if defined(XBOX_DIAG)
     w.textures = r.textures.load(std::memory_order_relaxed);
     w.texture_ns = r.texture_ns.load(std::memory_order_relaxed);
     w.texture_bytes = r.texture_bytes.load(std::memory_order_relaxed);
+#endif
     w.render_busy_ns = r.render_busy_ns.load(std::memory_order_relaxed);
     w.queue_wait_ns = r.queue_wait_ns.load(std::memory_order_relaxed);
 #if defined(XBOX_DIAG)
@@ -152,13 +154,17 @@ void core::write_frame_stats() {
         const auto &r = s.ring[s.written % frame_stats_state::ring_size];
         const f64 c = r.cycles ? static_cast<f64>(r.cycles) : 1.0;
         const auto &w = r.work;
-        // The APU window's accesses and the GPU's register time are counted with EMUSYNE_XBOX_DIAG only.
-        char apu_accesses[24]{}, gpu_access[24]{};
+        // The APU window's accesses, the GPU's register time and the texture decodes are counted with
+        // EMUSYNE_XBOX_DIAG only.
+        char apu_accesses[24]{}, gpu_access[24]{}, textures[24]{}, texture_ms[24]{}, texture_kb[24]{};
 #if defined(XBOX_DIAG)
         std::snprintf(apu_accesses, sizeof apu_accesses, "%llu", static_cast<unsigned long long>(w.apu_accesses));
         std::snprintf(gpu_access, sizeof gpu_access, "%.2f", w.gpu_access_ticks * ticks_to_ms);
+        std::snprintf(textures, sizeof textures, "%llu", static_cast<unsigned long long>(w.textures));
+        std::snprintf(texture_ms, sizeof texture_ms, "%.2f", w.texture_ns / 1e6);
+        std::snprintf(texture_kb, sizeof texture_kb, "%llu", static_cast<unsigned long long>(w.texture_bytes / 1024));
 #endif
-        std::fprintf(s.csv, "%llu,%s,%llu,%llu,%llu,%.1f,%.1f,%.1f,%.1f,%llu,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%s,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%llu,%llu,%llu,%llu,%.2f,%llu,%.2f,%.2f,%s,%.2f,%.2f,%llu\n",
+        std::fprintf(s.csv, "%llu,%s,%llu,%llu,%llu,%.1f,%.1f,%.1f,%.1f,%llu,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%s,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%llu,%llu,%llu,%s,%s,%s,%.2f,%.2f,%s,%.2f,%.2f,%llu\n",
                      static_cast<unsigned long long>(r.frame),
                      modes[r.mode], static_cast<unsigned long long>(r.board_ns), static_cast<unsigned long long>(r.run_ns),
                      static_cast<unsigned long long>(r.cycles), r.mhz(), 100.0 * r.idle / c, 100.0 * r.wait / c, 100.0 * r.fence / c,
@@ -171,8 +177,8 @@ void core::write_frame_stats() {
                      r.behind_code * 1e3 / static_cast<f64>(cpu_tick_hz), r.behind_gaps * 1e3 / static_cast<f64>(cpu_tick_hz),
                      r.behind_at_idle * 1e3 / static_cast<f64>(cpu_tick_hz), w.service_ns / 1e6,
                      static_cast<unsigned long long>(r.starts), static_cast<unsigned long long>(r.overlay),
-                     static_cast<unsigned long long>(w.draws), static_cast<unsigned long long>(w.textures), w.texture_ns / 1e6,
-                     static_cast<unsigned long long>(w.texture_bytes / 1024), w.render_busy_ns / 1e6, w.queue_wait_ns / 1e6,
+                     static_cast<unsigned long long>(w.draws), textures, texture_ms,
+                     texture_kb, w.render_busy_ns / 1e6, w.queue_wait_ns / 1e6,
                      gpu_access, w.apu_wait_ticks * ticks_to_ms, w.serve_ns / 1e6,
                      static_cast<unsigned long long>(r.end_ns));
     }

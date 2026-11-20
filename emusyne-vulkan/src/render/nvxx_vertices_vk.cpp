@@ -165,7 +165,11 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     const bool quads = lines && (render_sixths != scale_one || draw.raster.line_width != 8 || draw.raster.line_smooth);
     const size_t first_segment = batch.segments.size();
     const size_t first_index = batch.index_end;
+#if defined(NVXX_ELEMENT_VS)
     static const bool element_vs = test_env("NVXX_ELEMENT_VS") != nullptr; // TEMP experiment
+#else
+    constexpr bool element_vs = false;
+#endif
     const bool per_element = element_vs && !draw.elements.empty();
     const u32 base = per_element ? 0 : batch.vertices;
     if (const size_t most = first_index + static_cast<size_t>(count) * 3; batch.indices.capacity() < most)
@@ -353,8 +357,6 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function));
         batch.fixed_at.emplace(draw.fixed_function.get(), fixed);
     }
-    static const bool trivial = test_env("NVXX_TRANSFORM_TRIVIAL") != nullptr; // TEMP experiment
-    if (trivial) program.second = 0;
     state.control = {draw.execution_mode != 0 ? 1u : 0u, program.first, constants, fixed};
     state.record = {first_record, draw.stride, 0, program.second};
     for (u32 i = 0; i < 8; ++i) state.point_params[i] = std::bit_cast<f32>(draw.raster.point_params[i]);
