@@ -6074,9 +6074,9 @@ void imgui_emusyne_app::render_event_view()
                     for (u32 evi = 0; evi < fsys->events.view->events.size(); evi++) {
                         auto &event = fsys->events.view->events.at(evi);
                         if (event.registered && (event.category_id == cat.id)) {
-                            color_edits[idx][0] = (float) (event.color & 0xFF) / 255.0;
-                            color_edits[idx][1] = (float) ((event.color >> 8) & 0xFF) / 255.0;
-                            color_edits[idx][2] = (float) ((event.color >> 16) & 0xFF) / 255.0;
+                            color_edits[idx][0] = static_cast<float>((event.color >> 16) & 0xFF) / 255.0f;
+                            color_edits[idx][1] = static_cast<float>((event.color >> 8) & 0xFF) / 255.0f;
+                            color_edits[idx][2] = static_cast<float>(event.color & 0xFF) / 255.0f;
                             bool mval = event.display_enabled;
                             ImGui::PushID(evi*2);
                             ImGui::Checkbox("", &mval);
@@ -6084,7 +6084,11 @@ void imgui_emusyne_app::render_event_view()
                             ImGui::PopID();
                             ImGui::SameLine();
                             ImGui::PushID((evi*2)+1);
-                            ImGui::ColorEdit3(event.name, color_edits[idx], ImGuiColorEditFlags_NoInputs);
+                            if (ImGui::ColorEdit3(event.name, color_edits[idx], ImGuiColorEditFlags_NoInputs)) {
+                                u32 rgb = 0;
+                                for (float c : color_edits[idx]) rgb = (rgb << 8) | static_cast<u32>(std::clamp(c, 0.0f, 1.0f) * 255.0f + 0.5f);
+                                event.color = rgb;
+                            }
                             ImGui::PopID();
                             idx++;
                         }
