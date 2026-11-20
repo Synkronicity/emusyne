@@ -83,7 +83,7 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
             if (!engine) { software_method(subchannel, method, parameter); return; }
             parameter = instance;
         }
-        pgraph_method<observed>(subchannel, 0, parameter);
+        pgraph_method_as<observed>(subchannel, 0, parameter);
         return;
     }
     if (method == 0x50) { f.ref = parameter; return; }
@@ -93,7 +93,7 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
         software_method(subchannel, method, parameter);
         return;
     }
-    pgraph_method<observed>(subchannel, method, parameter);
+    pgraph_method_as<observed>(subchannel, method, parameter);
 }
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.

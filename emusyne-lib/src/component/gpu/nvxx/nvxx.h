@@ -148,7 +148,11 @@ struct core {
     void take_deferred_pull() { pull_deferred = false; pfifo_pull(); }
     // Start of vertical blank: PCRTC latches the vblank interrupt.
     void vblank(bool flush = true);
-    template<bool observed> void pgraph_method(u32 subchannel, u32 method, u32 parameter);
+    void pgraph_method(u32 subchannel, u32 method, u32 parameter) {
+        if (port.method_observed) pgraph_method_as<true>(subchannel, method, parameter);
+        else pgraph_method_as<false>(subchannel, method, parameter);
+    }
+    template<bool observed> void pgraph_method_as(u32 subchannel, u32 method, u32 parameter);
     graphics_2d g2d;
     dma_object dma_decode(u32 instance);
     dma_object dma_decode(const u8 *memory, u32 instance) const;
