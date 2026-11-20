@@ -1429,6 +1429,21 @@ void AppSettings::set_setting_int(const char* key, int v)
     m_ini["settings"][key] = std::to_string(v);
     save();
 }
+f32 AppSettings::get_setting_float(const char *key, f32 def) const
+{
+    if (!key || !m_ini.has("settings")) return def;
+    auto sec = m_ini.get("settings");
+    if (!sec.has(key)) return def;
+    try { return std::stof(sec.get(key)); } catch (...) { return def; }
+}
+void AppSettings::set_setting_float(const char *key, f32 value)
+{
+    if (!key) return;
+    char text[32];
+    snprintf(text, sizeof(text), "%g", static_cast<f64>(value));
+    m_ini["settings"][key] = text;
+    save();
+}
 
 bool AppSettings::has_show_virtual_controller_override(const char* core_key) const
 {

@@ -174,6 +174,8 @@ public:
     void set_setting_bool(const char* key, bool v);
     int get_setting_int(const char* key, int def) const;
     void set_setting_int(const char* key, int v);
+    f32 get_setting_float(const char *key, f32 def) const;
+    void set_setting_float(const char *key, f32 value);
     // Per-core overrides
     bool has_show_virtual_controller_override(const char* core_key) const;
     bool get_show_virtual_controller(const char* core_key) const;  // override value only

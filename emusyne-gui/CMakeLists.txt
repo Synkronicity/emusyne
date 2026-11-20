@@ -66,6 +66,8 @@ target_sources(
         src/keymap_translate.h
         src/gamepad_input.cpp
         src/gamepad_input.h
+        src/fps_camera_controls.cpp
+        src/fps_camera_controls.h
         src/audiowrap.cpp
         src/spatial_audio_mac.cpp
         src/spatial_sound_win.cpp

@@ -88,7 +88,6 @@ int xbox_display_frame_limit(double machine_fps);
 // The vblanks a frame a game is held to under its setting (XBOX::core::frame_limit; 0 not held).
 int xbox_frame_limit_vblanks(AppSettings &settings, const std::string &game_id, double machine_fps);
 struct imgui_emusyne_app {
-    bool window_steal_input{false};
     void render_source_list_view(bool update_dasm_scroll);
     managed_windows windows{};
     // Master debug toggle: one switch that closes every open debug window + turns tracing off, and on the

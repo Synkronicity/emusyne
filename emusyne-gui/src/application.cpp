@@ -62,6 +62,7 @@ extern char **environ;
 #include "../vendor/stb_image_write.h" // DC_GUIFLICK diag dump (impl lives in full_sys.cpp)
 #include "keymap_translate.h"
 #include "gamepad_input.h"
+#include "fps_camera_controls.h"
 #include "ui_script.h"
 #include "xr_quest.h"
 #include "head_tracking.h"
@@ -4741,6 +4742,8 @@ static void apply_replay_input(full_system *fsys, const std::string &spec) {
 static bool update_input(full_system *fsys, AppSettings &settings, const char *core_key, u32 *hotkeys, ImGuiIO &io,
     bool fullscreen = false, bool virtual_inputs = true) {
     bool reset_requested = false;
+    // A free camera with focus takes the host keyboard and pads: the machine sees them released.
+    const bool camera_has_input = fps_camera::owns_input();
     // Virtual keys are always a valid emulated-keyboard source. Physical
     // host keys only join them while keyboard capture is enabled.
     if (fsys->io.keyboard.vec) {
@@ -4757,7 +4760,7 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
                 g_capture_swallow_key = ImGuiKey_None;
             for (u32 i = 0; i < kbd->num_keys; i++) {
                 int sc = (kbd->key_defs[i] != JK_NONE) ? jk_to_sdl_scancode(kbd->key_defs[i]) : 0;
-                u32 physical = g_keyboard_captured && sc && sdl_kb[sc];
+                u32 physical = !camera_has_input && g_keyboard_captured && sc && sdl_kb[sc];
                 if (physical && g_capture_swallow_key != ImGuiKey_None &&
                     jk_to_imgui(kbd->key_defs[i]) == g_capture_swallow_key) physical = 0;
                 kbd->physical_key_states[i] = physical;
@@ -4827,8 +4830,8 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
         auto &pio = cptr->get();
         if (!pio.connected || !pio.enabled) continue;
         JSM_CONTROLLER *ctr = &pio.controller;
-        const int padix = pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
-        const bool kbd_this = kbd_player == pnum + 1;
+        const int padix = camera_has_input ? -1 : pad_for_player[pnum + 1]; // host gamepad driving this player, or -1
+        const bool kbd_this = !camera_has_input && kbd_player == pnum + 1;
 
         // Force feedback: when the core posts a new rumble command (e.g. the DC Puru Puru Pack), fire it
         // on the host pad assigned to this player. A command with no duration (the Xbox's motors) holds
@@ -5049,11 +5052,11 @@ static bool update_input(full_system *fsys, AppSettings &settings, const char *c
 
                 if (db.kind == DBK_SWITCH) {
                     // Toggle on rising edge only
-                    if (hk.was_pressed() || gui)
+                    if ((!camera_has_input && hk.was_pressed()) || gui)
                         db.state ^= 1u;
                 } else {
                     // Momentary: high while hotkey held, or for one frame on GUI click
-                    db.physical_state = hk.is_held() ? 1u : 0u;
+                    db.physical_state = !camera_has_input && hk.is_held() ? 1u : 0u;
                     db.virtual_state = gui ? 1u : 0u;
                     db.resolve_input();
                 }
@@ -5497,7 +5500,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
 
         float scale = 1.0f;
         i32 native_x = 0, native_y = 0;
-        bool btn_down = ImGui::IsMouseDown(0);
+        const bool btn_down = ImGui::IsMouseDown(0) && !fps_camera::mouse_captured();
 
         if (composite && n2.x > 0 && n2.y > 0) {
             // ── Composite: both screens drawn inside this one window ─────────
@@ -5742,7 +5745,7 @@ static void render_emu_window2(full_system *fsys, ImGuiIO& io, void *nearest_sam
             out.backbuffer_texture.height);
         i32 native_x = pointer.x;
         i32 native_y = pointer.y;
-        bool btn_down = ImGui::IsMouseDown(0);
+        const bool btn_down = ImGui::IsMouseDown(0) && !fps_camera::mouse_captured();
         fsys->update_touch(native_x, native_y, btn_down);
         fsys->update_mouse(native_x, native_y, btn_down, pointer.inside && !g_mouse_captured);
 
@@ -5788,7 +5791,7 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
 
-    bool btn_down = ImGui::IsMouseDown(0);
+    const bool btn_down = ImGui::IsMouseDown(0) && !fps_camera::mouse_captured();
 
     if (fsys->has_second_display() && fsys->output2.display && fsys->output2.with_overscan.x_size > 0) {
         // ── Dual-screen composite layout ─────────────────────────────────────
@@ -6837,95 +6840,6 @@ void imgui_emusyne_app::render_dbglog_views(bool update_dasm_scroll, u64 cur_tim
     }
 }
 
-//  First-person debug-camera input
-// Drives image_view::FPS_controls (pos[3] world position, rot[2] = pitch,yaw in
-// turns). The NDS core rebuilds the camera matrix from these each frame and clamps
-// pitch / wraps yaw, so we only ever accumulate deltas here.
-static constexpr float FPS_TWO_PI = 6.28318530718f;
-
-static void fps_orient(const float rot[2], float fwd[3], float rgt[3])
-{
-    float pitch = rot[0] * FPS_TWO_PI, yaw = rot[1] * FPS_TWO_PI;
-    float cp = std::cos(pitch), sp = std::sin(pitch), cy = std::cos(yaw), sy = std::sin(yaw);
-    fwd[0] = cp * sy; fwd[1] = sp; fwd[2] = -cp * cy;
-    rgt[0] = cy; rgt[1] = 0.0f; rgt[2] = sy;
-}
-
-// Keyboard / mouse / gamepad driving of a focused freecam window.
-static void fps_camera_input(image_view *iv, ImGuiIO &io)
-{
-    auto *c = &iv->FPS_controls;
-    float fwd[3], rgt[3];
-    fps_orient(c->rot, fwd, rgt);
-
-    bool sprint = ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift);
-    float spd = sprint ? 0.20f : 0.05f;
-    float mv[3] = {0, 0, 0};
-    float dyaw = 0.0f, dpitch = 0.0f;
-
-    if (ImGui::IsKeyDown(ImGuiKey_W)) { mv[0] += fwd[0]; mv[1] += fwd[1]; mv[2] += fwd[2]; }
-    if (ImGui::IsKeyDown(ImGuiKey_S)) { mv[0] -= fwd[0]; mv[1] -= fwd[1]; mv[2] -= fwd[2]; }
-    if (ImGui::IsKeyDown(ImGuiKey_D)) { mv[0] += rgt[0]; mv[2] += rgt[2]; }
-    if (ImGui::IsKeyDown(ImGuiKey_A)) { mv[0] -= rgt[0]; mv[2] -= rgt[2]; }
-    if (ImGui::IsKeyDown(ImGuiKey_E) || ImGui::IsKeyDown(ImGuiKey_Space)) mv[1] += 1.0f;
-    if (ImGui::IsKeyDown(ImGuiKey_Q)) mv[1] -= 1.0f;
-
-    const float arrow = 0.004f;
-    if (ImGui::IsKeyDown(ImGuiKey_LeftArrow)) dyaw -= arrow;
-    if (ImGui::IsKeyDown(ImGuiKey_RightArrow)) dyaw += arrow;
-    if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) dpitch += arrow;
-    if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) dpitch -= arrow;
-
-    // Gamepad: left stick = move (+forward), right stick = look.
-    auto ana = [](ImGuiKey k) { const ImGuiKeyData *d = ImGui::GetKeyData(k); return d ? d->AnalogValue : 0.0f; };
-    float glx = ana(ImGuiKey_GamepadLStickRight) - ana(ImGuiKey_GamepadLStickLeft);
-    float gly = ana(ImGuiKey_GamepadLStickUp)    - ana(ImGuiKey_GamepadLStickDown);
-    float grx = ana(ImGuiKey_GamepadRStickRight) - ana(ImGuiKey_GamepadRStickLeft);
-    float gry = ana(ImGuiKey_GamepadRStickUp)    - ana(ImGuiKey_GamepadRStickDown);
-    mv[0] += fwd[0] * gly + rgt[0] * glx; mv[1] += fwd[1] * gly; mv[2] += fwd[2] * gly + rgt[2] * glx;
-    dyaw += grx * 0.006f; dpitch += gry * 0.006f;
-
-    // Mouse look while the right button is held (left click is reserved for picking).
-    if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-        dyaw   += io.MouseDelta.x * 0.0015f;
-        dpitch -= io.MouseDelta.y * 0.0015f;
-    }
-
-    c->pos[0] += mv[0] * spd; c->pos[1] += mv[1] * spd; c->pos[2] += mv[2] * spd;
-    c->rot[1] += dyaw; c->rot[0] += dpitch;
-}
-
-// On-screen control pad so the freecam is fully usable with the mouse alone.
-static void render_freecam_virtual_pad(image_view *iv)
-{
-    auto *c = &iv->FPS_controls;
-    float fwd[3], rgt[3];
-    fps_orient(c->rot, fwd, rgt);
-    const float SPD = 0.05f, LS = 0.006f;
-    ImVec2 bs(30, 26);
-    auto held = [&](const char *l) { ImGui::Button(l, bs); return ImGui::IsItemActive(); };
-
-    ImGui::BeginGroup(); // move cluster
-    ImGui::Dummy(bs); ImGui::SameLine();
-    if (held("W##fc")) { c->pos[0] += fwd[0] * SPD; c->pos[1] += fwd[1] * SPD; c->pos[2] += fwd[2] * SPD; }
-    ImGui::SameLine(); if (held("Up##fcu")) c->pos[1] += SPD;
-    if (held("A##fc")) { c->pos[0] -= rgt[0] * SPD; c->pos[2] -= rgt[2] * SPD; } ImGui::SameLine();
-    if (held("S##fc")) { c->pos[0] -= fwd[0] * SPD; c->pos[1] -= fwd[1] * SPD; c->pos[2] -= fwd[2] * SPD; } ImGui::SameLine();
-    if (held("D##fc")) { c->pos[0] += rgt[0] * SPD; c->pos[2] += rgt[2] * SPD; } ImGui::SameLine();
-    if (held("Dn##fcd")) c->pos[1] -= SPD;
-    ImGui::EndGroup();
-
-    ImGui::SameLine(0, 24);
-
-    ImGui::BeginGroup(); // look cluster
-    ImGui::Dummy(bs); ImGui::SameLine(); if (held("^##fcl")) c->rot[0] += LS; ImGui::SameLine(); ImGui::Dummy(bs);
-    if (held("<##fcl")) c->rot[1] -= LS; ImGui::SameLine();
-    if (held("v##fcl")) c->rot[0] -= LS; ImGui::SameLine();
-    if (held(">##fcl")) c->rot[1] += LS;
-    ImGui::EndGroup();
-}
-
-
 // Generic command/display/polygon-list view (dview_command_list): one browsable table per core
 // that captures a render's draw commands (PS1 GP0, NDS 3D polys, DC TA lists...). The core's
 // update_func fills entries[] and mirrors disabled[]/sel_index into its own inspector each frame;
@@ -7017,12 +6931,10 @@ void imgui_emusyne_app::render_image_views(ImGuiIO& io)
             if (begin_managed_window(mw, iv->label)) {
                 iv->is_visible = true;
                 view_drawn = true;
-                bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-                if (focused && iv->FPS_controls.enable) {
-                    window_steal_input = true; // ask the input loop not to also drive the game
-                    fps_camera_input(iv, io);
-                }
+                const bool free_camera = iv->FPS_controls.enable;
+                const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
                 render_debugger_widgets(myv.view->options);
+                if (free_camera) fps_camera::draw_help(focused);
                 fsys->image_view_present(*myv.view, myv.texture);
                 ImVec2 img_min = ImGui::GetCursorScreenPos();
                 ImGui::Image(myv.texture.for_image(), myv.texture.sz_for_display, myv.texture.uv0, myv.texture.uv1);
@@ -7034,10 +6946,15 @@ void imgui_emusyne_app::render_image_views(ImGuiIO& io)
                     iv->mouse_over = ImGui::IsItemHovered();
                     iv->mouse_down = ImGui::IsItemActive();
                     iv->mouse_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-                    iv->mouse_wheel = iv->mouse_over ? io.MouseWheel : 0.0f; // scroll cycles overlapping polys
+                    // The wheel cycles overlapping polys, or sets a free camera's speed.
+                    iv->mouse_wheel = iv->mouse_over && !free_camera ? io.MouseWheel : 0.0f;
+                    if (free_camera) ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
                 }
-                if (iv->FPS_controls.enable)
-                    render_freecam_virtual_pad(iv);
+                if (free_camera) {
+                    auto &camera = iv->FPS_controls;
+                    fps_camera::drive(camera.pos, camera.rot, io, settings, focused, iv->mouse_over);
+                    fps_camera::draw_controls(camera.pos, camera.rot, io, settings);
+                }
                 render_debugger_post_widgets(myv.view->options);
             }
             ImGui::End();
@@ -15200,9 +15117,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // suppress hotkeys that would otherwise fire on those same keys.
         // This covers keyboard-only cores (Apple IIe, C64, etc.) and
         // keyboard+controller cores alike.
-        // A binder waiting for a key takes it from the hotkeys too.
+        // A binder waiting for a key takes it from the hotkeys too, and so does a free camera with focus.
+        const bool camera_has_input = fps_camera::owns_input();
         const bool suppress_kbd_hotkeys = benchmark_mode || // benchmarks: ignore stray host input (replay drives)
-            io.WantTextInput || (g_keyboard_captured && fsys->io.keyboard.vec) || Binding::capturing();
+            io.WantTextInput || (g_keyboard_captured && fsys->io.keyboard.vec) || Binding::capturing() ||
+            camera_has_input;
 
         // Capture release: Alt+Esc while captured (plain Esc belongs to the guest — Deus Ex
         // and most games use it for their own menus); window-focus loss + mouse side button
@@ -15224,7 +15143,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // The Begin Keyboard Capture hotkey (default Enter) turns capture on when it's off. The
         // engaging press is a UI gesture only -- it is swallowed until released, so the guest never
         // sees it. Gated on WantTextInput so typing into a GUI text field doesn't flip capture.
-        if (has_live_keyboard && !g_keyboard_captured && !io.WantTextInput && !Binding::capturing()) {
+        if (has_live_keyboard && !g_keyboard_captured && !io.WantTextInput && !Binding::capturing() && !camera_has_input) {
             const Binding begin_kb = settings.get_hotkey("begin_keyboard_capture");
             if (begin_kb.was_pressed()) {
                 focus_for_capture();
@@ -15233,7 +15152,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
         // Toggle Mouse Capture flips mouse capture alone (unbound by default).
-        if (!Binding::capturing() && settings.get_hotkey("toggle_mouse_capture").was_pressed()) {
+        if (!Binding::capturing() && !camera_has_input && settings.get_hotkey("toggle_mouse_capture").was_pressed()) {
             if (g_mouse_captured) release_mouse_capture();
             else if (mouse_capturable) start_mouse_capture(fsys);
         }
@@ -15241,7 +15160,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         // mouse together: if either is captured, everything releases; otherwise both engage.
         {
             const Binding both = settings.get_hotkey("toggle_input_capture");
-            if (!Binding::capturing() && both.was_pressed()) {
+            if (!Binding::capturing() && !camera_has_input && both.was_pressed()) {
                 if (g_mouse_captured || g_keyboard_captured) {
                     release_input_capture();
                 } else {
@@ -16662,6 +16581,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
             if (event.type == SDL_EVENT_QUIT) quit = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) quit = true;
 
+            if (fps_camera::mouse_captured()) fps_camera::handle_event(event);
             // While input is captured for the DC, feed the host mouse into the accumulator the guest drains.
             if (g_mouse_captured) {
                 // Timed feed: when the event happened, in host steady-clock time (SDL stamps
@@ -16714,17 +16634,19 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 }
             }
         }
-        // Apply SDL relative-mouse mode to match the capture state: grabs the mouse and hides the cursor
-        // while captured (relative mode hides it automatically; HideCursor is explicit belt-and-suspenders),
-        // and restores a visible cursor on release.
+        fps_camera::new_frame();
+        // Apply SDL relative-mouse mode to match the capture state (the guest's or a free camera's): grabs the
+        // mouse and hides the cursor while captured (relative mode hides it automatically; HideCursor is
+        // explicit belt-and-suspenders), and restores a visible cursor on release.
+        const bool mouse_captured = g_mouse_captured || fps_camera::mouse_captured();
         {
             static bool rel_on = false;
-            if (g_mouse_captured != rel_on) {
-                bool ok = SDL_SetWindowRelativeMouseMode(window, g_mouse_captured);
-                if (g_mouse_captured) SDL_HideCursor();
+            if (mouse_captured != rel_on) {
+                bool ok = SDL_SetWindowRelativeMouseMode(window, mouse_captured);
+                if (mouse_captured) SDL_HideCursor();
                 else SDL_ShowCursor();
                 // Refused while the window is not focused: try again next frame.
-                if (ok) rel_on = g_mouse_captured;
+                if (ok) rel_on = mouse_captured;
 #if DC_DIAG
                     printf("[KBMDIAG] capture=%d SetWindowRelativeMouseMode->%d (%s) relmode_now=%d\n",
                         g_mouse_captured, ok, ok ? "ok" : SDL_GetError(), SDL_GetWindowRelativeMouseMode(window));
@@ -16740,7 +16662,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         // While captured, make ImGui ignore the mouse entirely (NewFrame parks MousePos off-screen + clears
         // buttons): host clicks/drags went to the guest's accumulator above, but ImGui was still seeing the
         // same events and dragging windows / nav. This is the mouse analogue of gating the pad while captured.
-        if (g_mouse_captured) io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        if (mouse_captured) io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
         else io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
         gp::new_frame(); // snapshot pad 0 button/axis edges for this frame's input read
 
