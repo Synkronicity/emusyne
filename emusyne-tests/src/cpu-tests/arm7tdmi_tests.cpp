@@ -665,7 +665,7 @@ void test_arm7tdmi()
     arm7_test_struct ts(&blah);
     rt.ptr = &ts;
 
-    ts.cpu.setup_tracing(&rt, &ts.trace_cycles, 0);
+    ts.cpu.setup_tracing(&rt, &ts.trace_cycles);
     ts.cpu.read_func8 = &read_test_cpu<1, false, false>;
     ts.cpu.read_func16 = &read_test_cpu<2, false, false>;
     ts.cpu.read_func32 = &read_test_cpu<4, false, false>;
@@ -686,7 +686,7 @@ void test_arm7tdmi()
 
     ts.cpu.read_ptr = ts.cpu.write_ptr = ts.cpu.fetch_ptr = &ts;
 
-    ts.cpu.setup_tracing(&rt, &ts.trace_cycles, 0);
+    ts.cpu.setup_tracing(&rt, &ts.trace_cycles);
 
     dbg_init();
     dbg_disable_trace();
