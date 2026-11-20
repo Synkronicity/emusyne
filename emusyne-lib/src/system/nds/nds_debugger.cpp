@@ -400,15 +400,20 @@ void core::update_debug_cam_matrix() {
 
     float m[16];
 
-    // Row-major VIEW matrix
-    m[0] = rx; m[1] = ry; m[2] = rz; m[3] = -(rx * px + ry * py + rz * pz);
-    m[4] = ux; m[5] = uy; m[6] = uz; m[7] = -(ux * px + uy * py + uz * pz);
-    m[8] = -fx; m[9] = -fy; m[10] = -fz; m[11] = (fx * px + fy * py + fz * pz);
-    m[12] = 0.0f; m[13] = 0.0f; m[14] = 0.0f; m[15] = 1.0f;
+    // The view matrix in the geometry engine's layout: it multiplies row vectors, so the rotation is transposed
+    // and the translation is the bottom row.
+    m[0] = rx; m[1] = ux; m[2] = -fx; m[3] = 0.0f;
+    m[4] = ry; m[5] = uy; m[6] = -fy; m[7] = 0.0f;
+    m[8] = rz; m[9] = uz; m[10] = -fz; m[11] = 0.0f;
+    m[12] = -(rx * px + ry * py + rz * pz);
+    m[13] = -(ux * px + uy * py + uz * pz);
+    m[14] = fx * px + fy * py + fz * pz;
+    m[15] = 1.0f;
     for (u32 i = 0; i < 16; i++) {
-        ge.debug_cam.mtx[i] = static_cast<i32>(lround(m[i] * 4096.0f));
+        const i32 value = static_cast<i32>(lround(m[i] * 4096.0f));
+        if (ge.debug_cam.mtx[i] != value) ge.clip_mtx_dirty = true;
+        ge.debug_cam.mtx[i] = value;
     }
-
 }
 
 
