@@ -549,8 +549,8 @@ bool open_import(const std::string &path, std::time_t now, import_package &out, 
     return xbox_saves::sets_from_files(files, source, fatx_time_of(now), out.sets, error);
 }
 
-bool open_disk_import(const std::string &disk_path, std::time_t now, const signing *source_keys,
-                      import_package &out, std::string &error) {
+bool open_disk_import(const std::string &disk_path, const std::string &source_console, std::time_t now,
+                      const signing *source_keys, import_package &out, std::string &error) {
     out.path = disk_path;
     out.sets.clear();
     out.held.clear();
@@ -560,7 +560,6 @@ bool open_disk_import(const std::string &disk_path, std::time_t now, const signi
     if (!disk) return false;
     std::vector<xbox_saves::title_info> titles;
     if (!xbox_saves::list_titles(disk->e, titles, error)) return false;
-    const std::string console = console_of_disk(disk_path);
     for (const xbox_saves::title_info &title : titles) {
         if (title.saves.empty()) continue;
         xbox_saves::gather_request request;
@@ -579,7 +578,7 @@ bool open_disk_import(const std::string &disk_path, std::time_t now, const signi
         set.signatures_console = found.title && found.console;
         set.signatures = std::move(signed_files.signatures);
         set.source = disk_path;
-        set.console = console;
+        set.console = source_console;
         set.captured = static_cast<i64>(now);
         set.reason = "import";
         out.sets.push_back(std::move(set));

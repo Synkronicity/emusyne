@@ -122,8 +122,8 @@ struct import_package {
     std::unique_ptr<ZIP> zip;
 };
 bool open_import(const std::string &path, std::time_t now, import_package &out, std::string &error);
-bool open_disk_import(const std::string &disk_path, std::time_t now, const signing *source_keys,
-                      import_package &out, std::string &error);
+bool open_disk_import(const std::string &disk_path, const std::string &source_console, std::time_t now,
+                      const signing *source_keys, import_package &out, std::string &error);
 bool import_set(fatx::volume &e, import_package &package, const xbox_saves::save_set &set,
                 xbox_saves::existing_saves mode, std::time_t now, const std::string &disk_console, const signing *keys,
                 xbox_saves::apply_result &result, resign_outcome &outcome, std::string &error);

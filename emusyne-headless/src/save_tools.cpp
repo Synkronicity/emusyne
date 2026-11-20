@@ -244,7 +244,8 @@ i32 run_save_tool(i32 argc, char **argv) {
         const std::string from = argv[3];
         const bool from_disk = from.size() > 6 && from.compare(from.size() - 6, 6, ".qcow2") == 0;
         const xbox_save_files::signing source_keys = xbox_save_files::signing_for_disk(from, discs);
-        if (!(from_disk ? xbox_save_files::open_disk_import(from, now, &source_keys, package, error)
+        const std::string source_console = from_disk ? xbox_save_files::console_of_disk(from) : std::string();
+        if (!(from_disk ? xbox_save_files::open_disk_import(from, source_console, now, &source_keys, package, error)
                         : xbox_save_files::open_import(from, now, package, error))) {
             std::fprintf(stderr, "import failed: %s\n", error.c_str());
             return 1;
