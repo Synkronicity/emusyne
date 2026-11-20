@@ -100,13 +100,13 @@ static void create_and_bind_registers(core* th, disassembly_view *dv)
 
     rg = &dv->cpu.regs.emplace_back();
     snprintf(rg->name, sizeof(rg->name), "IR");
-    rg->kind = RK_bool;
+    rg->kind = RK_int16;
     rg->custom_render = nullptr;
     rg->index = tkindex++;
 
     rg = &dv->cpu.regs.emplace_back();
     snprintf(rg->name, sizeof(rg->name), "IRC");
-    rg->kind = RK_bool;
+    rg->kind = RK_int16;
     rg->custom_render = nullptr;
     rg->index = tkindex++;
 
@@ -168,8 +168,8 @@ static void fill_disassembly_view(void *genptr, disassembly_view &dview)
     th->dbg.dasm.trace->bool_data = th->cpu.regs.SR.T;
     th->dbg.dasm.IMASK->int32_data = th->cpu.regs.SR.I;
     th->dbg.dasm.CSR->int32_data = th->cpu.regs.SR.u & 0x1F;
-    th->dbg.dasm.IR->int32_data = th->cpu.regs.IR;
-    th->dbg.dasm.IRC->int32_data = th->cpu.regs.IRC;
+    th->dbg.dasm.IR->int16_data = static_cast<u16>(th->cpu.regs.IR);
+    th->dbg.dasm.IRC->int16_data = static_cast<u16>(th->cpu.regs.IRC);
 }
 
 int print_addr(void *, u32 addr, char *out, size_t out_sz) {

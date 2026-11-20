@@ -246,13 +246,13 @@ static void create_and_bind_registers_m68k(core* th, disassembly_view *dv)
 
     rg = &dv->cpu.regs.emplace_back();
     snprintf(rg->name, sizeof(rg->name), "IR");
-    rg->kind = RK_bool;
+    rg->kind = RK_int16;
     rg->custom_render = nullptr;
     rg->index = tkindex++;
 
     rg = &dv->cpu.regs.emplace_back();
     snprintf(rg->name, sizeof(rg->name), "IRC");
-    rg->kind = RK_bool;
+    rg->kind = RK_int16;
     rg->custom_render = nullptr;
     rg->index = tkindex++;
 
@@ -299,8 +299,8 @@ static void fill_disassembly_view_m68k(void *genptr, disassembly_view &dview)
     th->dbg.dasm_m68k.trace->bool_data = th->m68k.regs.SR.T;
     th->dbg.dasm_m68k.IMASK->int32_data = th->m68k.regs.SR.I;
     th->dbg.dasm_m68k.CSR->int32_data = th->m68k.regs.SR.u & 0x1F;
-    th->dbg.dasm_m68k.IR->int32_data = th->m68k.regs.IR;
-    th->dbg.dasm_m68k.IRC->int32_data = th->m68k.regs.IRC;
+    th->dbg.dasm_m68k.IR->int16_data = static_cast<u16>(th->m68k.regs.IR);
+    th->dbg.dasm_m68k.IRC->int16_data = static_cast<u16>(th->m68k.regs.IRC);
 }
 
 static disassembly_vars get_disassembly_vars_m68k(void *genptr, disassembly_view &dv)
