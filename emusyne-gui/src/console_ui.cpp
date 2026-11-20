@@ -1555,6 +1555,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::fast_forward, "Fast-forward speed"});
         rows.push_back({settings_row::on_boot, "When a game starts"});
         rows.push_back({settings_row::perf_log, "Performance log"});
+        rows.push_back({settings_row::save_report, "Save bug report"});
         add_options(true);
         rows.push_back({settings_row::heading, "Interface"});
         rows.push_back({settings_row::window_mode, "Window"});
@@ -1733,6 +1734,9 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         break;
     case settings_row::perf_log:
         app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
+        break;
+    case settings_row::save_report:
+        if (!step) save_bug_report(app);
         break;
     case settings_row::hotkeys:
         if (step) return;
@@ -1971,6 +1975,11 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::perf_log) {
             help = "How each game runs, with this computer's CPU, GPU and system, written to " + app.perf_log_file() +
                    ". Send that file with a report.";
+        } else if (row.kind == settings_row::save_report) {
+            const std::u8string folder = (std::filesystem::path(app.settings.ini_folder_path()) / "bug-reports").u8string();
+            help = "One zip to add to a bug report, saved in " + std::string(folder.begin(), folder.end()) +
+                   ": this session's log and the one before, the performance log, the settings and the game's newest "
+                   "screenshot. Your home folder and user name are taken out of the text files in it.";
         } else if (row.kind == settings_row::full_gui) {
             help = "The desktop version's menu bar and windows over this interface, which stays: its menu still opens "
                    "over a game, and turns them off again.";
@@ -2601,9 +2610,10 @@ void console_ui::render(imgui_emusyne_app &app) {
     nav_input nav = read_nav(keys_ours, current == screen::games);
     if (app.show_bios_warning || app.show_load_error) nav = {}; // the panel over this answers the buttons
     const bool asking_quit = quit_asked;  // asked on an earlier frame: the press that asked is not its answer
-    const bool asking_computer = computer_asked, asking_full_gui = full_gui_asked;
+    const bool asking_computer = computer_asked, asking_full_gui = full_gui_asked, showing_report = report_shown;
     const nav_input quit_nav = nav;
-    if (asking_quit || asking_computer || asking_full_gui) nav = {};
+    if (asking_quit || asking_computer || asking_full_gui || showing_report) nav = {};
+    follow_bug_report(app);
     const view_rect screen = screen_rect(!active);
     const view_rect *vp = &screen;
     const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
@@ -2618,7 +2628,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     if (!active) ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow()); // under the full GUI's windows
     home_focused = !active && ImGui::IsWindowFocused();
     mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
-                 !app.xbox_disk_choice.open && !quit_asked && !computer_asked && !full_gui_asked &&
+                 !app.xbox_disk_choice.open && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
                  !(current == screen::xbox_saves && app.xbox_saves.confirm_wanted);
     read_wheel();
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -2711,6 +2721,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     if (asking_quit) render_quit_question(quit_nav);
     else if (asking_computer) render_computer_question(app, quit_nav);
     else if (asking_full_gui) render_full_gui_notice(app, quit_nav);
+    else if (showing_report) render_bug_report_panel(app, quit_nav);
     ImGui::End();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
@@ -2749,10 +2760,42 @@ int console_ui::question_panel(const nav_input &nav, const std::string &title, c
     const float x = a.x + 32 * s;
     text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, title.c_str(), wrap);
     text(dl, 20 * s, {x, a.y + 82 * s}, COL_DIM, message.c_str(), wrap);
-    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{hint_key("A"), yes}, {hint_key("B"), no}}, true);
+    const int clicked = no ? clickable_hints(dl, {x, b.y - 50 * s}, s, {{hint_key("A"), yes}, {hint_key("B"), no}}, true)
+                           : clickable_hints(dl, {x, b.y - 50 * s}, s, {{hint_key("A"), yes}}, true);
     if (nav.accept || clicked == 0) return 0;
-    if (nav.back || clicked == 1) return 1;
+    if (nav.back || clicked == 1) return no ? 1 : 0;
     return -1;
+}
+
+void console_ui::save_bug_report(imgui_emusyne_app &app) {
+    if (!app.bug_reports.start(app, false, false)) {
+        show_toast("A bug report is being saved");
+        return;
+    }
+    report_shown = report_waiting = true;
+}
+
+void console_ui::render_bug_report_panel(imgui_emusyne_app &app, const nav_input &nav) {
+    int answer;
+    if (app.bug_reports.writing())
+        answer = question_panel(nav, "Saving a bug report…", "Its zip goes in the bug-reports folder beside the settings.",
+                                "OK", nullptr);
+    else if (app.bug_reports.failed())
+        answer = question_panel(nav, "The bug report was not saved", app.bug_reports.result(), "OK", nullptr);
+    else
+        answer = question_panel(nav, "Bug report saved",
+                                app.bug_reports.result() + "\n\nAdd this file to the bug report: drag it onto the issue's page.",
+                                "OK", nullptr);
+    if (answer >= 0) report_shown = false;
+}
+
+void console_ui::follow_bug_report(imgui_emusyne_app &app) {
+    if (!report_waiting || app.bug_reports.writing()) return;
+    report_waiting = false;
+    if (report_shown) return;
+    const std::string &result = app.bug_reports.result();
+    if (app.bug_reports.failed()) show_toast("The bug report was not saved");
+    else show_toast("Bug report saved: " + result.substr(result.find_last_of("/\\") + 1));
 }
 
 void console_ui::render_computer_question(imgui_emusyne_app &app, const nav_input &nav) {
@@ -2861,7 +2904,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     // header: a section's title (empty: a divider), which the focus passes over.
-    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, controllers, settings, quit };
+    enum menu_action { resume, save_state, load_state, header, quick_option, present_option, rumble, fullscreen, full_gui, game_scale, frame_limit, render_scale, scaling, stats, hard_disk, controllers, settings, save_report, quit };
     const std::string game_id = app.fsys ? app.fsys->game_settings_id() : std::string();
     // The render scale, this game's own (Default: every game's) or every game's: Auto (Performance, Quality), or a
     // fixed multiple of the resolution, here up to 4x (xbox_catalog.cpp's values; 99 Auto (Quality), 109 1.5x and
@@ -2969,6 +3012,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     items.push_back({header, ""});
     items.push_back({controllers, "Controllers"});
     items.push_back({settings, "Settings"});
+    items.push_back({save_report, "Save bug report"});
     items.push_back({quit, "Quit game"});
     const int count = static_cast<int>(items.size());
     menu_focus = std::clamp(menu_focus, 0, count - 1);
@@ -3112,6 +3156,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         settings_focus = 0;
         list_scroll = 0;
         break;
+    case save_report: save_bug_report(app); break;
     case quit: quit_game(app); break;
     default: break;
     }
@@ -3232,7 +3277,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     // shows how to open the menu for its first seconds.
     if (app.fsys != hinted_machine) { hinted_machine = app.fsys; hint_until = ImGui::GetTime() + 5.0; }
     // The menu's: a full GUI's windows under it are shut out while it is open. Not while the full GUI's notice is up.
-    mouse_here = !app.show_bios_warning && !app.xbox_disk_choice.open && !full_gui_asked;
+    mouse_here = !app.show_bios_warning && !app.xbox_disk_choice.open && !full_gui_asked && !report_shown;
     // The running machine's console, not the one browsed last (a game started from the desktop's recent
     // list or a command line): the menu's quick options, settings and controllers are that console's only.
     if (const core_mode_description *mode = get_hardware_catalog().find_core_mode(app.which))
@@ -3241,9 +3286,10 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     nav_input nav = app.xbox_disk_choice.open ? nav_input{} : read_nav();
     if (app.show_bios_warning) nav = {};
     // The full GUI's notice, asked on an earlier frame from the menu, answers the buttons over it.
-    const bool asking_full_gui = full_gui_asked;
+    const bool asking_full_gui = full_gui_asked, showing_report = report_shown;
     const nav_input notice_nav = nav;
-    if (asking_full_gui) nav = {};
+    if (asking_full_gui || showing_report) nav = {};
+    follow_bug_report(app);
     read_wheel();
     const ImGuiViewport *vp = ImGui::GetMainViewport();
     const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
@@ -3308,6 +3354,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
     }
     render_menu(app, dl, s, nav);
     if (asking_full_gui) render_full_gui_notice(app, notice_nav);
+    else if (showing_report) render_bug_report_panel(app, notice_nav);
     if (now < toast_until) {
         const ImVec2 size = text_size(20 * s, toast.c_str());
         text(dl, 20 * s, {vp->Pos.x + vp->Size.x - size.x - 40 * s, vp->Pos.y + 32 * s}, COL_TEXT, toast.c_str());

@@ -1533,6 +1533,59 @@ std::string imgui_emusyne_app::gpu_description() const {
     return text;
 }
 
+void imgui_emusyne_app::render_bug_report_window()
+{
+    if (!show_bug_report) return;
+    const ImGuiViewport *viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::Begin("Save Bug Report", &show_bug_report, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        return;
+    }
+    if (ImGui::IsWindowAppearing()) {
+        bug_report_capture = bug_report::newest_capture(*this);
+        bug_report_with_capture = false;
+    }
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34.0f);
+    ImGui::TextUnformatted("One zip to add to a bug report: this session's log and the one before, the performance "
+                           "log, the settings and the game's newest screenshot. Your home folder and user name are "
+                           "taken out of the text files in it.");
+    if (fsys && fsys->sys && fsys->sys->kind == jsm::systems::XBOX) {
+        if (bug_report_capture.bytes) {
+            char label[96];
+            std::snprintf(label, sizeof label, "Include the newest Render Inspector capture (%.1f MB)",
+                          static_cast<double>(bug_report_capture.bytes) / 1048576.0);
+            ImGui::Checkbox(label, &bug_report_with_capture);
+            if (ImGui::IsItemHovered()) {
+                const std::u8string name = bug_report_capture.nvxf.filename().u8string();
+                ImGui::SetTooltip("%s, saved with the inspector's Save frame", reinterpret_cast<const char *>(name.c_str()));
+            }
+        } else {
+            ImGui::TextDisabled("No Render Inspector capture of this game to include.");
+        }
+    }
+    const bool writing = bug_reports.writing();
+    ImGui::BeginDisabled(writing);
+    if (ImGui::Button(writing ? "Saving...###save" : "Save###save"))
+        bug_reports.start(*this, bug_report_with_capture && bug_report_capture.bytes, true);
+    ImGui::EndDisabled();
+    if (!writing && !bug_reports.result().empty()) {
+        if (bug_reports.failed()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Not saved:");
+            ImGui::TextUnformatted(bug_reports.result().c_str());
+        } else {
+            ImGui::TextUnformatted("Saved:");
+            ImGui::TextUnformatted(bug_reports.result().c_str());
+            if (ImGui::Button("Open Folder")) {
+                const std::u8string folder = (std::filesystem::path(settings.ini_folder_path()) / "bug-reports").u8string();
+                SDL_OpenURL(("file://" + std::string(folder.begin(), folder.end())).c_str());
+            }
+        }
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::End();
+}
+
 void imgui_emusyne_app::tick_perf_log(const ImGuiIO &io)
 {
     perf_log_game &game = g_perf_game;
@@ -9474,6 +9527,10 @@ void imgui_emusyne_app::render_main_menu_bar()
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("How each game ran, written to %s.\nSend that file with a report.", perf_log_file().c_str());
         if (ImGui::MenuItem("Open Performance Log Folder")) open_perf_log_folder();
+        if (ImGui::MenuItem("Save Bug Report...")) show_bug_report = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("One zip for a bug report: this session's log, the settings, the performance log\n"
+                              "and the game's newest screenshot.");
         ImGui::Separator();
         if (ImGui::MenuItem("Settings..."))
             show_settings_window = true;
@@ -14884,6 +14941,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
     if (needs_first_run) { render_first_run_screen(); return; } // full-window mode until a profile is chosen
     { u64 _rp0=SDL_GetTicksNS(); reap_fsys(); g_ml_reap_ns += SDL_GetTicksNS()-_rp0; } // free cores deferred from last frame's switch (GPU now idle) before any drawing
     tick_perf_log(io);
+    bug_reports.poll();
     std::string window_title = fsys && !fsys->display_name().empty()
         ? fsys->display_name() + " — " EMUSYNE_PRODUCT_NAME : idle_window_title();
     if (console.active) window_title = console.window_title(*this, std::move(window_title));
@@ -16095,6 +16153,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
         render_xbox_save_manager();
         render_machine_configuration_window();
         render_settings_window();
+        render_bug_report_window();
         UIPROF(g_ui_menu_ns, render_main_menu_bar());
         if (console.available && fsys) console.render_in_game(*this);
     }

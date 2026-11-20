@@ -106,8 +106,8 @@ struct console_ui {
     struct settings_row {
         enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
-                      bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, hotkeys, hotkey, xbox_saves,
-                      quit } kind{heading};
+                      bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, save_report, hotkeys, hotkey,
+                      xbox_saves, quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys])
         int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
@@ -214,6 +214,8 @@ private:
     const core_family_description *computer_asked{};
     bool full_gui_asked{};                    // the full GUI's notice is up
     std::string full_gui_toast;               // what its OK says after
+    bool report_shown{};                      // Save bug report's panel is up
+    bool report_waiting{};                    // the report it asked for, not yet written (follow_bug_report)
     // The keyboard and mouse were used last, not a controller: the hints name keys.
     bool keys_last{};
     bool keys_ours{};                         // the keyboard is the screens' (no full GUI window has it)
@@ -310,8 +312,15 @@ private:
     void render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
     void render_quit_question(const nav_input &nav);
     void render_computer_question(imgui_emusyne_app &app, const nav_input &nav);
+    // `no` null: A's answer alone, which B gives too.
     int question_panel(const nav_input &nav, const std::string &title, const std::string &message, const char *yes,
                        const char *no);
+    // Save bug report (the menu over a game, Other settings): the report, without a capture, and its panel,
+    // which says where it went.
+    void save_bug_report(imgui_emusyne_app &app);
+    void render_bug_report_panel(imgui_emusyne_app &app, const nav_input &nav);
+    // Its report written after its panel was closed: a toast says where it went.
+    void follow_bug_report(imgui_emusyne_app &app);
     // The full GUI from this interface ([console] full_gui_noticed): the first time, a notice of whom it is for,
     // which turns it on (and shows `toast_after`) or goes back.
     void full_gui_on(imgui_emusyne_app &app, std::string toast_after = {});

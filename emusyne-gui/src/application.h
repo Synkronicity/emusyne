@@ -28,6 +28,7 @@
 #include "emu_thread.h" // GUI multithread: run advance_time on a worker; GUI thread keeps all Vulkan
 #include "console_ui.h"
 #include "xbox_saves_page.h"
+#include "bug_report.h"
 
 bool system_accepts_filename(jsm::systems sys, const char *filename);
 // Whether this frontend has what an option needs (its required_capability_id).
@@ -221,6 +222,12 @@ struct imgui_emusyne_app {
     void open_perf_log_folder() const;
     // The Vulkan device as the performance log and a bug report name it; empty before there is one.
     [[nodiscard]] std::string gpu_description() const;
+    // File > Save Bug Report... (and the console's Save bug report): one report written at a time.
+    bug_report bug_reports;
+    bool show_bug_report{};
+    bool bug_report_with_capture{};
+    bug_report::capture bug_report_capture;  // the window's, found as it opens
+    void render_bug_report_window();
     struct pc_glide_renderer *pc_renderer{};
     // Second renderer instance backing the Render Inspector's debug view (triangle filter /
     // history scrubbing) so the live play-window render stays untouched — the PC analogue of
