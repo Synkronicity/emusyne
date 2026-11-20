@@ -286,7 +286,7 @@ static void setup_m68k_disassembly(debugger_interface *dbgr, core* th)
     disassembly_view *dv = &dview->disassembly;
     dv->mem_end = 0xFFFFFF;
     dv->addr_column_size = 6;
-    dv->has_context = 1;
+    dv->has_context = 0;
     dv->processor_name.sprintf("m68000");
 
     create_and_bind_registers_m68k(th, dv);

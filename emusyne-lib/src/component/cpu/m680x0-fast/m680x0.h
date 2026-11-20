@@ -215,7 +215,6 @@ struct core {
     void serialize(serialized_state &m_state);
     void deserialize(serialized_state &m_state);
     void disassemble_entry(disassembly_entry &entry);
-    void pprint_ea(ins_t &ins, u32 opnum, jsm_string *outstr) const;
 
     UOP uop_pool[UOP_POOL_MAX]{};
     u16 opcode_seq[65536]{};

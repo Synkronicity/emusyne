@@ -270,104 +270,6 @@ void PINS::deserialize(serialized_state &m_state) {
 
 namespace M68x {
 template<M68x_kinds cpukind>
-void core<cpukind>::pprint_ea(ins_t &m_ins, u32 opnum, jsm_string *outstr) const {
-    EA *ea = &m_ins.ea[opnum];
-    u32 kind = 0;
-    if (opnum == 0) {
-        switch (m_ins.operand_mode) {
-            case OM_none:
-            case OM_qimm:
-                break;
-            case OM_ea_r:
-            case OM_ea:
-            case OM_ea_ea:
-                if (ea->kind == AM_data_register_direct) kind = 2;
-                else if (ea->kind == AM_address_register_indirect) kind = 1;
-                else kind = 3;
-                break;
-            case OM_r:
-            case OM_r_ea:
-            case OM_r_r:
-                if (ea->kind == AM_data_register_direct)
-                    kind = 2;
-                else
-                    kind = 1;
-                break;
-            case OM_qimm_qimm:
-            case OM_qimm_r:
-            case OM_qimm_ea:
-                break;
-            default:
-                printf("\nFORGOT DISASM1 FOR OM %d", m_ins.operand_mode);
-                break;
-        }
-    }
-    else {
-        switch (m_ins.operand_mode) {
-            case OM_r:
-            case OM_ea:
-            case OM_none:
-                break;
-            case OM_r_r:
-            case OM_ea_r:
-            case OM_qimm_r:
-                if (ea->kind == AM_data_register_direct)
-                    kind = 2;
-                else if (ea->kind == AM_address_register_direct)
-                    kind = 1;
-                else
-                    assert(1 == 2);
-                break;
-            case OM_r_ea:
-            case OM_qimm_ea:
-            case OM_ea_ea:
-                if (ea->kind == AM_data_register_direct) kind = 2;
-                else if (ea->kind == AM_address_register_indirect) kind = 1;
-                else kind = 3;
-                break;
-            case OM_qimm:
-            case OM_qimm_qimm:
-                break;
-            default:
-                printf("\nFORGOT DISASM2 FOR OM %d", m_ins.operand_mode);
-                break;
-        }
-    }
-    if (kind == 3) {
-        switch (ea->kind) {
-            case AM_address_register_indirect_with_predecrement:
-            case AM_address_register_indirect:
-            case AM_address_register_indirect_with_postincrement:
-            case AM_address_register_indirect_with_displacement:
-            case AM_address_register_indirect_with_index:
-            case AM_address_register_direct:
-                kind = 1;
-                break;
-            default:
-                kind = 0;
-                break;
-        }
-    }
-    switch (kind) {
-        case 0:
-            break;
-        case 1:
-            if (outstr) outstr->sprintf("A%d:%08x", ea->reg, regs.A[ea->reg]);
-            else dbg_printf("A%d:%08x", ea->reg, regs.A[ea->reg]);
-            break;
-        case 2:
-            if (outstr) outstr->sprintf("D%d:%08x", ea->reg, regs.D[ea->reg]);
-            else dbg_printf("D%d:%08x", ea->reg, regs.D[ea->reg]);
-            break;
-        nodefault
-    }
-    if ((kind != 0) && (opnum == 0)) {
-        if (outstr) outstr->sprintf("  ");
-        else dbg_printf("  ");
-    }
-}
-
-template<M68x_kinds cpukind>
 void core<cpukind>::disassemble_entry(disassembly_entry &entry)
 {
     const u16 IR = trace.strct.read_trace_m68k(trace.strct.ptr, entry.addr, 1, 1) & 0xFFFF;
@@ -378,8 +280,6 @@ void core<cpukind>::disassemble_entry(disassembly_entry &entry)
     ctxt ct{};
     m_ins.disasm(m_ins, mPC, trace.strct, entry.dasm, ct);
     entry.ins_size_bytes = mPC - entry.addr;
-    pprint_ea(m_ins, 0, &entry.context);
-    pprint_ea(m_ins, 1, &entry.context);
 }
 }
 
