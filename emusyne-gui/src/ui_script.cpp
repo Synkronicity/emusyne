@@ -7,6 +7,8 @@
 #include <fstream>
 #include <sstream>
 
+#include <SDL3/SDL.h>
+
 #include "imgui.h"
 #include "console_ui.h"
 
@@ -137,6 +139,12 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         const i32 button = verb == "click" ? ImGuiMouseButton_Left : ImGuiMouseButton_Right;
         io.AddMouseButtonEvent(button, true);
         mouse_up = button + 1;
+    } else if (verb == "motion") {
+        // Relative mouse motion, as SDL reports it in relative mode.
+        SDL_Event event{};
+        event.type = SDL_EVENT_MOUSE_MOTION;
+        if (words >> event.motion.xrel >> event.motion.yrel) SDL_PushEvent(&event);
+        else bad();
     } else if (verb == "wheel") {
         f32 dy = 0;
         if (words >> dy) io.AddMouseWheelEvent(0.0f, dy);
