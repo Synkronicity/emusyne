@@ -6136,7 +6136,7 @@ static bool render_node(dbglog_view &view, dbglog_category_node &node, u32 *id_p
         any_checked |= node.enabled;
 
         node.break_on_fire = rn_checkboxes_break[id];
-        view.ids_enabled[node.category_id] = rn_checkboxes[id];
+        view.set_enabled(node.category_id, rn_checkboxes[id]);
         view.id_break[node.category_id] = rn_checkboxes_break[id];
     } else {
         // We are a further branch

@@ -151,8 +151,14 @@ void dbglog_view::extra_printf( const char *format, ...) {
     updated = 3;
 }
 
+void dbglog_view::set_enabled(u32 id, bool enabled)
+{
+    if (enabled && !items.data) items.data = std::make_unique<dbglog_entry[]>(MAX_DBGLOG_LINES);
+    __atomic_store_n(&ids_enabled[id], static_cast<u32>(enabled), __ATOMIC_RELEASE);
+}
+
 void dbglog_view::add_printf(u32 id, u64 timecode, dbglog_severity severity, const char *format, ...) {
-    if (!ids_enabled[id]) return;
+    if (!__atomic_load_n(&ids_enabled[id], __ATOMIC_ACQUIRE)) return;
     if (items.len >= MAX_DBGLOG_LINES) {
         // Move first entry forward
         items.first_entry = (items.first_entry + 1) % MAX_DBGLOG_LINES;

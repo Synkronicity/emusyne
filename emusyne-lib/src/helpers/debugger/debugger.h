@@ -7,6 +7,7 @@
 #include <array>
 #include <algorithm>
 #include <cstring>
+#include <memory>
 
 #include "helpers/physical_io.h"
 #include "helpers/int.h"
@@ -339,6 +340,7 @@ struct dbglog_view {
     void add_item(u32 id, u64 timecode, dbglog_severity severity, const char *txt);
     void extra_printf( const char *format, ...);
     void add_printf(u32 id, u64 timecode, dbglog_severity severity, const char *format, ...);
+    void set_enabled(u32 id, bool enabled);
     void render_to_buffer(char *output, u64 sz);
     u32 count_visible_lines();
     u32 get_nth_visible(u32 n);
@@ -356,7 +358,7 @@ struct dbglog_view {
     bool has_extra{};
 
     struct {
-        dbglog_entry data[MAX_DBGLOG_LINES]{};
+        std::unique_ptr<dbglog_entry[]> data{};
         u32 first_entry{}, next_entry{}, len{};
     } items{};
 
