@@ -107,6 +107,7 @@ extern char **environ;
 #include "helpers/work_pool.h"
 #include "helpers/host_info.h"
 #include "perf_log.h"
+#include "console_log.h"
 #include "helpers/test_env.h"
 
 // The window's title with no machine open: the product's name (cmake/EmusyneProduct.cmake), or for
@@ -14686,6 +14687,7 @@ void imgui_emusyne_app::render_first_run_screen()
         settings.load(); // ensure_defaults() + save() writes the ini in the chosen location
         apply_compatibility_settings(settings);
         needs_first_run = false;
+        console_log::open(settings.ini_folder_path());
         // The Full GUI chosen with it, kept in the new profile (--console or --desktop still decides this launch).
         if (console.available) {
             if (console.interface_given) settings.set_console_value("interface", first_run_full_gui ? "desktop" : "console");
@@ -17330,6 +17332,8 @@ int main(int argc, char** argv)
         console_diagnostics = v && *v ? std::strcmp(v, "0") != 0 : tooling;
     }
 #endif
+    // The console's output kept beside the settings too (console_log::open, once their folder is known).
+    console_log::start();
     // Which build, on what machine: the first lines of a tester's log.
     std::fprintf(stderr, "[build] %s\n", emusyne::build::version_line().c_str());
     log_host_info();
@@ -17387,6 +17391,7 @@ int main(int argc, char** argv)
     app.el1_requested = request_el1;
     app.el1_preflight = test_env("EL1_PREFLIGHT_ONLY") && !std::strcmp(test_env("EL1_PREFLIGHT_ONLY"), "1");
     app.do_setup_onstart();
+    if (!app.needs_first_run) console_log::open(app.settings.ini_folder_path());
     app.parse_command_line(argc, argv);
 #if defined(EMUSYNE_XR)
     if (xr) return xr_vulkan_main(app, xr_hz);
