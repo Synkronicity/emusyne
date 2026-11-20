@@ -119,6 +119,12 @@ static inline f64 sh4_sqrt(f64 x) {
 #endif
 #define DISPATCH_NEXT if constexpr (chain) SH4_TAIL_DISPATCH
 
+#if DC_LOCKSTEP_DIAG
+  #define SH4_TLB_DIAG_CHAIN(lva) if (cpu->tlb_diag && cpu->tlb_diag_disp) fprintf(cpu->tlb_diag, "D c %08x\n", lva);
+#else
+  #define SH4_TLB_DIAG_CHAIN(lva)
+#endif
+
 #if SH4_TAILCALL
   #define SH4_LINK_DISPATCH { \
       /* bakelink>=2 CI edge profiling: cur_block is the FINISHING block here and regs.PC its exit VA */ \
@@ -126,7 +132,7 @@ static inline f64 sh4_sqrt(f64 x) {
           if (sh4_block_t *_cb = cpu->cur_block; _cb && _cb->jit_state == 0) core::bake_prof_record(_cb, cpu->regs.PC); \
       if ((i64)*cpu->tmu.master_cycles >= cpu->scheduler->next_event_tc) return; \
       u32 _lva = cpu->regs.PC; \
-      if (cpu->mmu_on) { if (cpu->tlb_diag && cpu->tlb_diag_disp) fprintf(cpu->tlb_diag, "D c %08x\n", _lva); \
+      if (cpu->mmu_on) { SH4_TLB_DIAG_CHAIN(_lva) \
                          _lva = cpu->translate_slow<false,true>(_lva, _lva); if (!_lva) return; } \
       u32 _pa = _lva & 0x1FFF'FFFF; \
       if (static_cast<u32>(_pa - 0x0C00'0000) >= 0x0200'0000) return; \

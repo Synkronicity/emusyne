@@ -200,8 +200,10 @@ namespace SH4 {
                 }
                 bool s = true;
                 ma_write(addr, sz, val, &s);
-                if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.regwrite_id]) {
-                    sh4dbgloglog(trace.regwrite_id, DBGLS_TRACE, "WR REG %08x(%d): %lld", addr, s, val);
+                if constexpr (do_debug) {
+                    if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.regwrite_id]) {
+                        sh4dbgloglog(trace.regwrite_id, DBGLS_TRACE, "WR REG %08x(%d): %lld", addr, s, val);
+                    }
                 }
                 if (!s) {
                     printf("\nSH4 missed register write %08x(%d)", addr, sz);

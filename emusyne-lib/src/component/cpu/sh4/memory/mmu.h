@@ -42,7 +42,9 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
                     raise_exception(0x0A0u, 0x100u);
                     return 0;
                 }
+#if DC_LOCKSTEP_DIAG
                 mmu_xlat_count++;
+#endif
                 return static_cast<u32>(va + ic.delta);
             }
         }
@@ -67,7 +69,9 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
                 return 0;
             }
             const u32 om = offmask[e.sz & 3];
+#if DC_LOCKSTEP_DIAG
             mmu_xlat_count++;
+#endif
             u32 pa = ((e.ppn << 10) & ~om) | (va & om);
             if (pa) { dxlate_t &ic = ixlate[(va >> 10) & (IXLATE_N - 1)]; ic.tag = va >> 10; ic.asid = e.asid; ic.delta = static_cast<i32>(pa - va); ic.epoch = tlb_epoch; ic.pr = e.pr; ic.sh = e.sh; }
             return pa ? pa : 1u;
@@ -88,7 +92,9 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
                 return 0;
             }
             const u32 om = offmask[e.sz & 3];
+#if DC_LOCKSTEP_DIAG
             mmu_xlat_count++;
+#endif
             u32 pa = ((e.ppn << 10) & ~om) | (va & om);
             if (pa) { dxlate_t &ic = ixlate[(va >> 10) & (IXLATE_N - 1)]; ic.tag = va >> 10; ic.asid = e.asid; ic.delta = static_cast<i32>(pa - va); ic.epoch = tlb_epoch; ic.pr = e.pr; ic.sh = e.sh; }
             return pa ? pa : 1u;
@@ -104,7 +110,9 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
                 return 0;
             }
             const u32 om = offmask[e.sz & 3];
+#if DC_LOCKSTEP_DIAG
             mmu_xlat_count++;
+#endif
             u32 pa = ((e.ppn << 10) & ~om) | (va & om);
             if (pa) { dxlate_t &ic = ixlate[(va >> 10) & (IXLATE_N - 1)]; ic.tag = va >> 10; ic.asid = e.asid; ic.delta = static_cast<i32>(pa - va); ic.epoch = tlb_epoch; ic.pr = e.pr; ic.sh = e.sh; }
             return pa ? pa : 1u;
@@ -128,7 +136,9 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
                 if (!wok) { regs.PTEH.vpn = va >> 10; regs.TEA = va; regs.PC = faulting_pc; mmu_prot_count++; raise_exception(0x0C0u, 0x100u); return 0; }
                 if (!e.d) { regs.PTEH.vpn = va >> 10; regs.TEA = va; regs.PC = faulting_pc; mmu_ipw_count++; raise_exception(0x080u, 0x100u); return 0; }
             }
+#if DC_LOCKSTEP_DIAG
             mmu_xlat_count++;
+#endif
 #if DC_FLATCHK
             { g_flat_sz[e.sz & 3]++; if ((e.sz & 3) == 0 && cur_block) cur_block->flat_unsafe = 1; }
 #endif
@@ -148,7 +158,9 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
                 if (!wok) { regs.PTEH.vpn = va >> 10; regs.TEA = va; regs.PC = faulting_pc; mmu_prot_count++; raise_exception(0x0C0u, 0x100u); return 0; }
                 if (!e.d) { regs.PTEH.vpn = va >> 10; regs.TEA = va; regs.PC = faulting_pc; mmu_ipw_count++; raise_exception(0x080u, 0x100u); return 0; }
             }
+#if DC_LOCKSTEP_DIAG
             mmu_xlat_count++;
+#endif
 #if DC_FLATCHK
             { g_flat_sz[e.sz & 3]++; if ((e.sz & 3) == 0 && cur_block) cur_block->flat_unsafe = 1; }
 #endif
