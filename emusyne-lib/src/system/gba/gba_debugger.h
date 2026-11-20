@@ -35,14 +35,4 @@ enum DBLOG_CATEGORIES {
     CAT_PPU_BG_MODE,
 };
 
-#ifndef FOR_DREAMCAST
-
-#define dbgloglog(r_cat, r_severity, r_format, ...) if (dbg.dvptr->ids_enabled[r_cat]) dbg.dvptr->add_printf(r_cat, clock.master_cycle_count9+waitstates.current_transaction, r_severity, r_format, __VA_ARGS__);
-
-#else
-
-#define dbgloglog(...)
-
-#endif
-
 }

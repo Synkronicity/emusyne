@@ -3,9 +3,6 @@
 #include "helpers/debugger/debugger.h"
 #include "helpers/sys_interface.h"
 
-#undef DBG_EVENT
-#define DBG_EVENT(x) debugger_report_event(snes->dbg.events.view, x)
-
 
 #define BPP_2 0
 #define BPP_4 1

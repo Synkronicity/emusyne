@@ -108,34 +108,6 @@ dbglog_category_node &dbglog_category_node::add_node(dbglog_view &dv, const char
     return d;
 }
 
-void dbglog_view::add_item(u32 id, u64 timecode, dbglog_severity severity, const char *txt)
-{
-    printf("\nLog ID %d", id);
-    if (!this->ids_enabled[id]) return;
-    if (this->items.len >= MAX_DBGLOG_LINES) {
-        // Move first entry forward
-        this->items.first_entry = (this->items.first_entry + 1) % MAX_DBGLOG_LINES;
-    }
-    dbglog_entry *e = &this->items.data[this->items.next_entry];
-    e->category_id = id;
-    e->timecode = timecode;
-    e->severity = severity;
-    e->text.quickempty();
-    e->extra.quickempty();
-    e->text.sprintf("%s", txt);
-    e->file_written = false;
-    dbglog_file_write_line(e->text.ptr);
-    e->file_written = true;
-
-    this->items.next_entry = (this->items.next_entry + 1) % MAX_DBGLOG_LINES;
-
-    if (this->items.len < MAX_DBGLOG_LINES) {
-        this->items.len++;
-    }
-    this->updated = 3;
-}
-
-
 void dbglog_view::extra_printf( const char *format, ...) {
     dbglog_entry *e = last_added;
     if (!e) {
@@ -190,29 +162,6 @@ void dbglog_view::add_printf(u32 id, u64 timecode, dbglog_severity severity, con
         char reason[500];
         snprintf(reason, sizeof(reason), "DBG BREAK FOR CAT: %s - %s!", id_to_category[id]->name, e->text.ptr);
         dbg_break(reason, timecode);
-    }
-}
-
-void dbglog_view::render_to_buffer(char *output, u64 sz)
-{
-    u32 total_line = 0;
-    u32 total_len = 0;
-    char *ptr = output;
-    *ptr = 0;
-    u32 idx = items.first_entry;
-    while (total_line<items.len) {
-        dbglog_entry *item = &items.data[idx];
-        idx = (idx + 1) % items.len;
-        total_line++;
-        if (!ids_enabled[item->category_id]) continue;
-
-        if (total_len >= sz) {
-            printf("\nERROR EXCEED VIEW RENDER BUFFER SIZE!");
-            return;
-        }
-        u32 len = snprintf(ptr, sz - total_len, "\n%s", item->text.ptr);
-        total_len += len;
-        ptr += len;
     }
 }
 

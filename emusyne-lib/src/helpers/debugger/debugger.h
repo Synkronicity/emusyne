@@ -337,11 +337,9 @@ struct dbglog_category_node {
 };
 
 struct dbglog_view {
-    void add_item(u32 id, u64 timecode, dbglog_severity severity, const char *txt);
     void extra_printf( const char *format, ...);
     void add_printf(u32 id, u64 timecode, dbglog_severity severity, const char *format, ...);
     void set_enabled(u32 id, bool enabled);
-    void render_to_buffer(char *output, u64 sz);
     u32 count_visible_lines();
     u32 get_nth_visible(u32 n);
     u32 get_next_visible(u32 start);

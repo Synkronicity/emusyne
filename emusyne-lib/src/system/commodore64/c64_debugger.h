@@ -3,9 +3,6 @@
 #include "helpers/debugger/debugger.h"
 #include "helpers/sys_interface.h"
 
-#undef DBG_EVENT
-#define DBG_EVENT(x) debugger_report_event(snes->dbg.events.view, x)
-
 enum C64_DBLOG_CATEGORIES {
     C64_CAT_UNKNOWN = 0,
     C64_CAT_CPU_INSTRUCTION,

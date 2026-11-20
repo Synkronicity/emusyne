@@ -41,11 +41,5 @@ enum TG16_EVENTS {
 };
 
 
-#ifdef FOR_DREAMCAST
-#define dbgloglog(...)
-#else
-#define dbgloglog(r_cat, r_severity, r_format, ...) if (this->dbg.dvptr->ids_enabled[r_cat]) dbglog_view_add_printf(this->dbg.dvptr, r_cat, this->clock.master_cycle_count9+this->waitstates.current_transaction, r_severity, r_format, __VA_ARGS__);
-#endif
-
 void TG16J_setup_debugger_interface(jsm_system *, debugger_interface *dbgr);
 
