@@ -230,7 +230,6 @@ void core::run_arm_block() {
 template<bool do_debug>
 void core::run_arm_block(u64 block_end) {
     if (regs.ARMRST) return; // ARM held in reset
-    if constexpr (do_debug) block_end = timing.next_block_cycle;
     if (!do_debug && arm_jit_on) {
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
         u64 before = cpu.executed_instructions;
