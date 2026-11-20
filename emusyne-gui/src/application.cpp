@@ -2649,9 +2649,10 @@ void imgui_emusyne_app::render_pc_glide_view(bool render_debug)
             ImGui::TextDisabled("muted: %zu", muted_triangles.size());
             ImGui::SameLine();
             if (ImGui::Button("Dump frame")) {
-                char dump_path[160];
-                snprintf(dump_path, sizeof dump_path, "glide-frame-%llu.txt",
-                         static_cast<unsigned long long>(shown_frame.sequence));
+                const std::string inspector_root = (std::filesystem::path(settings.ini_folder_path()) / "inspector").string();
+                const std::string dump_file = fsys ? fsys->numbered_dump_base(inspector_root, {".txt"}) + ".txt"
+                                                   : inspector_root + "/glide-frame.txt";
+                const char *dump_path = dump_file.c_str();
                 if (FILE *out = fopen(dump_path, "w")) {
                     fprintf(out,
                             "frame %llu %ux%u tris=%zu clears=%zu clear=%u "
@@ -2735,8 +2736,8 @@ void imgui_emusyne_app::render_pc_glide_view(bool render_debug)
                                     vertex.tmu[1].oow);
                     }
                     fclose(out);
-                    fprintf(stderr, "[glide-dump] wrote %s (%zu triangles)\n",
-                            dump_path, shown_frame.triangles.size());
+                    fprintf(stderr, "[glide-dump] wrote %s (frame %llu, %zu triangles)\n", dump_path,
+                            static_cast<unsigned long long>(shown_frame.sequence), shown_frame.triangles.size());
                 }
             }
 
