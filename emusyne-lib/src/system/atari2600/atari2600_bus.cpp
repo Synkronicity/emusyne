@@ -122,7 +122,7 @@ void core::CPU_run_cycle()
     }
     cpu.pins.D = cpu_bus.D;
     if constexpr (do_debug) {
-        if (!cpu_bus.RW) dbgloglog(A26_CAT_CPU_WRITE, DBGLS_TRACE, "%04x   (read)  %02x", cpu_bus.Addr.u, cpu_bus.D);
+        if (!cpu_bus.RW) dbgloglog(A26_CAT_CPU_READ, DBGLS_TRACE, "%04x   (read)  %02x", cpu_bus.Addr.u, cpu_bus.D);
     }
 }
 
