@@ -33,10 +33,12 @@ struct core {
     bool femem_write_pending{};
     u64 fe_deadline{};
     DSP::core gp{DSP::kind::general}, ep{DSP::kind::encoder};
+#if XBOX_BOOT_DIAG
     struct voice_statistics {
         u64 frames{}, nonzero_frames{}, nonzero_words{};
         u32 peak{};
     } voice_stats;
+#endif
     std::array<u32, 0x400> &mix() { return gp.mix; }
     const std::array<u32, 0x400> &mix() const { return gp.mix; }
     // The voice processor's last frame, the 32 bins clamped to 24 bits, until the next frame's
@@ -48,7 +50,12 @@ struct core {
     std::array<u32, 5> voice_tables{}; // voice, SGE, SSL, HRTF target/current
     u32 setup_written{};
     bool boot_control_read{};
-    void reset() { sample_counter = 0; sample_ticks = sample_remainder = 0; ep_frames = 0; front_end.reset(); gp.reset(); ep.reset(); voice_stats = {}; voice_output = {}; voice_output_ready = false; voice_tables = {}; setup_values = {}; setup_written = 0; boot_control_read = false; se_control = interrupt_status = interrupt_enable = control_1510 = trap_force1 = 0; femem_address = femem_data = 0; femem_write_pending = false; fe_deadline = 0; }
+    void reset() {
+#if XBOX_BOOT_DIAG
+        voice_stats = {};
+#endif
+        sample_counter = 0; sample_ticks = sample_remainder = 0; ep_frames = 0; front_end.reset(); gp.reset(); ep.reset(); voice_output = {}; voice_output_ready = false; voice_tables = {}; setup_values = {}; setup_written = 0; boot_control_read = false; se_control = interrupt_status = interrupt_enable = control_1510 = trap_force1 = 0; femem_address = femem_data = 0; femem_write_pending = false; fe_deadline = 0;
+    }
     bool irq() const { return (interrupt_enable & reg::global_interrupt) && (__atomic_load_n(&interrupt_status, __ATOMIC_ACQUIRE) & interrupt_enable & reg::supported_events); }
     bool read(u32 offset, u8 width, u32 &value);
     bool write(u32 offset, u8 width, u32 value);

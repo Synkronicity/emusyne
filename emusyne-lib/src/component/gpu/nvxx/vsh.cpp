@@ -1,7 +1,6 @@
 #include "vsh.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 
 namespace NVxx::VSH {
 namespace {
@@ -60,7 +59,6 @@ u32 core::run(const program_words &program, u32 start) {
             const vec a = fetch(a_mux, a_r, a_swz, a_neg);
             const vec b = fetch(b_mux, b_r, b_swz, b_neg);
             const vec cc = fetch(c_mux, c_r, c_swz, c_neg);
-            if (trace) std::printf("   A=%f,%f,%f,%f B=%f,%f,%f,%f C=%f,%f,%f,%f\n", a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], cc[0], cc[1], cc[2], cc[3]);
             switch (mac) {
                 case 1: mac_result = a; break; // MOV
                 case 2: for (u32 i = 0; i < 4; ++i) mac_result[i] = fix_inf_mult(a[i], b[i]); break; // MUL
@@ -108,9 +106,6 @@ u32 core::run(const program_words &program, u32 start) {
             }
         }
         const vec &result = out_mux ? ilu_result : mac_result;
-        if (trace) std::printf("VSH@%u d3=%08x mac=%u ilu=%u A(mux=%u r=%u swz=%02x neg=%u) B(mux=%u r=%u) C(mux=%u) out(orb=%u o=%x addr=%u r=%u mac=%x) -> %f %f %f %f\n",
-            at, d3, mac, ilu, a_mux, a_r, a_swz, a_neg, b_mux, b_r, c_mux, out_orb, out_o, out_addr, out_r, out_mac,
-            result[0], result[1], result[2], result[3]);
         // NV2A write masks name components in reverse bit order
         // (W=1, Z=2, Y=4, X=8), so mask bit (3-c) selects component c.
         const auto wm = [&](u32 mask, u32 k) { return mask & (1u << (3 - k)); };

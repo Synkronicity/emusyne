@@ -144,6 +144,7 @@ bool core::run_dma(void *context, dma_transfer transfer) {
                 if (!dma_word(addresses[i], word, true)) return false;
                 parameter_block |= addresses[i] == 0xbc2;
             }
+#if XBOX_BOOT_DIAG
             const u32 direction = outward ? 1 : 0;
             dma_stats.words[direction][buffer] += n;
             for (u32 i = 0; i < n; ++i) {
@@ -151,6 +152,7 @@ bool core::run_dma(void *context, dma_transfer transfer) {
                 for (u32 j = 0; j < bytes_per_word; ++j) nonzero |= bytes[i * bytes_per_word + j] != 0;
                 if (nonzero) ++dma_stats.nonzero[direction][buffer];
             }
+#endif
             done += n; dma.words += n;
             if (f) f->current = static_cast<u32>(offset);
         }

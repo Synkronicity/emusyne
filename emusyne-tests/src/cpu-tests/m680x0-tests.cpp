@@ -1873,12 +1873,12 @@ void test_m68040_mmu()
     mmu_w32_x(0x1000, 0x2000 | 3);
     mmu_w32_x(0x2000, 0x3000 | 3);
     mmu_w32_x(0x3000 + 0x12 * 4, 0x00054000 | 1);
-    CHECK(cpu.mmu_translate(0x00012345, 5, false, false, pa), "A: read walk resident");
+    CHECK(cpu.mmu_translate(0x00012345, 5, false, pa), "A: read walk resident");
     CHECK(pa == 0x00054345, "A: read walk PA");
     CHECK((mmu_r32_x(0x1000) & 8) != 0, "A: root U set");
     CHECK((mmu_r32_x(0x2000) & 8) != 0, "A: pointer U set");
     CHECK((mmu_r32_x(0x3048) & 0x18) == 0x08, "A: page U set, M clear after read");
-    CHECK(cpu.mmu_translate(0x00012345, 5, true, false, pa), "A: write walk resident");
+    CHECK(cpu.mmu_translate(0x00012345, 5, true, pa), "A: write walk resident");
     CHECK((mmu_r32_x(0x3048) & 0x10) != 0, "A: page M set after write (TLB M-upgrade re-walk)");
 
     // --- B. write protect at the pointer level: LA 0x02012345 (RI 1) ---
@@ -1887,8 +1887,8 @@ void test_m68040_mmu()
     mmu_w32_x(0x1004, 0x2200 | 3 | 4); // WP on the root descriptor
     mmu_w32_x(0x2200, 0x3100 | 3);
     mmu_w32_x(0x3100 + 0x12 * 4, 0x00056000 | 1);
-    CHECK(cpu.mmu_translate(0x02012345, 5, false, false, pa) && pa == 0x00056345, "B: WP page readable");
-    CHECK(!cpu.mmu_translate(0x02012345, 5, true, false, pa), "B: WP page write faults");
+    CHECK(cpu.mmu_translate(0x02012345, 5, false, pa) && pa == 0x00056345, "B: WP page readable");
+    CHECK(!cpu.mmu_translate(0x02012345, 5, true, pa), "B: WP page write faults");
     CHECK((mmu_r32_x(0x3148) & 0x10) == 0, "B: M NOT set by denied write");
     CHECK((mmu_r32_x(0x3148) & 0x08) != 0, "B: U still set by denied write");
 
@@ -1896,8 +1896,8 @@ void test_m68040_mmu()
     mmu_w32_x(0x1008, 0x2400 | 3);
     mmu_w32_x(0x2400, 0x3200 | 3);
     mmu_w32_x(0x3200 + 0x12 * 4, 0x00058000 | 1 | 0x80); // S bit
-    CHECK(cpu.mmu_translate(0x04012345, 5, false, false, pa) && pa == 0x00058345, "C: super read ok");
-    CHECK(!cpu.mmu_translate(0x04012345, 1, false, false, pa), "C: user read faults");
+    CHECK(cpu.mmu_translate(0x04012345, 5, false, pa) && pa == 0x00058345, "C: super read ok");
+    CHECK(!cpu.mmu_translate(0x04012345, 1, false, pa), "C: user read faults");
 
     // --- D. nonresident + indirect descriptors: RI 3 ---
     mmu_w32_x(0x100C, 0x2600 | 3);
@@ -1905,31 +1905,31 @@ void test_m68040_mmu()
     // PGI 0x12 left invalid (0); PGI 0x13 indirect -> real descriptor at 0x4000
     mmu_w32_x(0x3300 + 0x13 * 4, 0x4000 | 2);
     mmu_w32_x(0x4000, 0x0005A000 | 1);
-    CHECK(!cpu.mmu_translate(0x06012345, 5, false, false, pa), "D: invalid page desc faults");
-    CHECK(cpu.mmu_translate(0x06013345, 5, false, false, pa) && pa == 0x0005A345, "D: indirect descriptor resolves");
+    CHECK(!cpu.mmu_translate(0x06012345, 5, false, pa), "D: invalid page desc faults");
+    CHECK(cpu.mmu_translate(0x06013345, 5, false, pa) && pa == 0x0005A345, "D: indirect descriptor resolves");
     CHECK((mmu_r32_x(0x4000) & 8) != 0, "D: U set on the REAL (indirect target) descriptor");
 
     // --- E. TLB caching + PFLUSH ---
     // B's page number (0x2012) aliases A's TLB slot (0x12 mod 1024) -- legitimate direct-
     // mapped eviction -- so re-prime A's entry first, then corrupt the descriptor behind
     // the TLB's back.
-    CHECK(cpu.mmu_translate(0x00012345, 5, false, false, pa), "E: re-prime");
+    CHECK(cpu.mmu_translate(0x00012345, 5, false, pa), "E: re-prime");
     mmu_w32_x(0x3048, 0);
-    CHECK(cpu.mmu_translate(0x00012345, 5, false, false, pa) && pa == 0x00054345, "E: stale TLB entry still hits");
+    CHECK(cpu.mmu_translate(0x00012345, 5, false, pa) && pa == 0x00054345, "E: stale TLB entry still hits");
     cpu.mmu_op_pflush(0xF518, 0); // PFLUSHA
-    CHECK(!cpu.mmu_translate(0x00012345, 5, false, false, pa), "E: after PFLUSHA the walk sees the corruption");
+    CHECK(!cpu.mmu_translate(0x00012345, 5, false, pa), "E: after PFLUSHA the walk sees the corruption");
     mmu_w32_x(0x3048, 0x00054000 | 1 | 0x18); // restore, U|M preserved (G checks M below)
 
     // --- F. TTR transparent translation ---
     cpu.mmu_dtt[0] = (0x40u << 24) | (0x00u << 16) | 0x8000 | 0x4000; // base 0x40, exact, E, both spaces
-    CHECK(cpu.mmu_translate(0x40123456, 5, true, false, pa) && pa == 0x40123456, "F: DTT0 transparent hit");
-    CHECK(!cpu.mmu_translate(0x40123456, 6, false, false, pa), "F: DTT does not cover program space");
+    CHECK(cpu.mmu_translate(0x40123456, 5, true, pa) && pa == 0x40123456, "F: DTT0 transparent hit");
+    CHECK(!cpu.mmu_translate(0x40123456, 6, false, pa), "F: DTT does not cover program space");
     cpu.mmu_dtt[1] = (0x50u << 24) | (0x00u << 16) | 0x8000 | 0x4000 | 0x04; // + write protect
-    CHECK(cpu.mmu_translate(0x50000000, 5, false, false, pa), "F: WP TTR readable");
-    CHECK(!cpu.mmu_translate(0x50000000, 5, true, false, pa), "F: WP TTR write faults");
+    CHECK(cpu.mmu_translate(0x50000000, 5, false, pa), "F: WP TTR readable");
+    CHECK(!cpu.mmu_translate(0x50000000, 5, true, pa), "F: WP TTR write faults");
     cpu.mmu_dtt[0] = (0x60u << 24) | (0x00u << 16) | 0x8000 | 0x2000; // super-only S-field
-    CHECK(cpu.mmu_translate(0x60000000, 5, false, false, pa), "F: super-only TTR, super access");
-    CHECK(!cpu.mmu_translate(0x60000000, 1, false, false, pa) || pa != 0x60000000, "F: super-only TTR skipped for user");
+    CHECK(cpu.mmu_translate(0x60000000, 5, false, pa), "F: super-only TTR, super access");
+    CHECK(!cpu.mmu_translate(0x60000000, 1, false, pa) || pa != 0x60000000, "F: super-only TTR skipped for user");
     cpu.mmu_dtt[0] = cpu.mmu_dtt[1] = 0;
 
     // --- G. PTEST / MMUSR ---
@@ -1951,7 +1951,7 @@ void test_m68040_mmu()
     // LA 0x00013345: RI 0, PI 0, PGI (>>13)&0x1F = 9
     mmu_w32_x(0x2000, 0x3400 | 3); // repoint PI 0 at an 8K page table
     mmu_w32_x(0x3400 + 9 * 4, 0x0005C000 | 1);
-    CHECK(cpu.mmu_translate(0x00013345, 5, false, false, pa) && pa == 0x0005D345, "H: 8K walk PA (page 0x5C000 + offset 0x1345)");
+    CHECK(cpu.mmu_translate(0x00013345, 5, false, pa) && pa == 0x0005D345, "H: 8K walk PA (page 0x5C000 + offset 0x1345)");
     cpu.mmu_tc = 0x8000;
     mmu_w32_x(0x2000, 0x3000 | 3); // restore 4K table
     cpu.mmu_tlb_flush_all(false);

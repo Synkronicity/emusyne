@@ -115,6 +115,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_frame_stats.cpp"
         "src/system/xbox/xbox_diagnostics.cpp"
         "src/system/xbox/xbox.h"
+        "src/system/xbox/xbox_boot_diag.h"
         "src/system/xbox/xbox_bus.cpp"
         "src/system/xbox/xbox_nic.cpp"
         "src/system/xbox/xbox_pci.cpp"
@@ -1223,6 +1224,24 @@ if(EMUSYNE_PC_CODE_WRITE_PROFILE)
     # write. PUBLIC keeps the templated CPU layout and the host-MMU fault profiler consistent in
     # every translation unit.
     target_compile_definitions(emusyne-lib PUBLIC PC_CODE_WRITE_PROFILE=1)
+endif()
+
+if(EMUSYNE_PC_CODE_WRITE_CENSUS)
+    # PUBLIC because the census state is part of the x86 core's layout, which the PC and Xbox
+    # boards print at teardown. Ordinary builds have no census state, counter or flag test.
+    target_compile_definitions(emusyne-lib PUBLIC PC_CODE_WRITE_CENSUS=1)
+endif()
+
+if(EMUSYNE_PC_CHURN_CENSUS)
+    # PUBLIC because the counters are part of the x86 core's layout. Ordinary builds count nothing
+    # and emit no seam increments into para code.
+    target_compile_definitions(emusyne-lib PUBLIC PC_CHURN_CENSUS=1)
+endif()
+
+if(EMUSYNE_XBOX_DIAG)
+    # PUBLIC because the diagnostics' state is part of the Xbox board's and the APU DSPs' layout.
+    # Ordinary builds have no state, counter, timer or test for them.
+    target_compile_definitions(emusyne-lib PUBLIC XBOX_DIAG=1)
 endif()
 
 if(EMUSYNE_PC_GLIDE_TEXTURE_PROFILE)

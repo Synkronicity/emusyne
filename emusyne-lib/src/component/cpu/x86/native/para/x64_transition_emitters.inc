@@ -42,15 +42,21 @@ void *x86_native_jit<V>::make_x64_flags_entry(MIR_context_t mc, state *st, void 
             a.export_flags(st->layout, a);
         }
         a.materialize_clock(st->layout);
+#if defined(PC_CHURN_CENSUS)
         a.mem(0xff, 0, 15, st->layout.churn_seam_entry, true);
+#endif
+#if defined(PC_CHURN_CENSUS) || defined(PC_CODE_WRITE_CENSUS)
         {
             const auto *labels = st->x64_driver_labels.data();
             const auto *slot = static_cast<void *const *>(target);
             u32 kind = 11;
             if (indirect && slot >= labels && slot < labels + st->x64_driver_labels.size()) kind = static_cast<u32>(slot - labels);
             else if (indirect && target == &st->x64_raw_canonical_resume) kind = native_flags ? 10 : 9;
+#if defined(PC_CHURN_CENSUS)
             a.mem(0xff, 0, 15, st->layout.churn_seam_kind + static_cast<i64>(kind) * 8, true);
-            if (kind == 0 && std::getenv("PC_CODE_WRITE_CENSUS")) {
+#endif
+#if defined(PC_CODE_WRITE_CENSUS)
+            if (kind == 0 && test_env("PC_CODE_WRITE_CENSUS")) {
                 if (!census_resolver_hist) census_resolver_hist = new u64[1u << 20]();
                 if (!census_resolver_tag) census_resolver_tag = new u32[1u << 20]();
                 a.bytes({0x45, 0x89, 0xd8}); // mov r8d,r11d
@@ -60,7 +66,9 @@ void *x86_native_jit<V>::make_x64_flags_entry(MIR_context_t mc, state *st, void 
                 a.mov64(10, reinterpret_cast<u64>(census_resolver_tag));
                 a.bytes({0x47, 0x89, 0x1c, 0x82}); // mov [r10+r8*4],r11d
             }
+#endif
         }
+#endif
         if (st->real_ts) x64::ts_border_enter(a, st->layout.guest_ts);
         emit_x64_x87_ownership(a, st, true);
         for (u32 n = 0; n < 8; ++n) {
@@ -109,7 +117,9 @@ void x86_native_jit<V>::build_x64_flags_release(MIR_context_t mc, state *st) {
             release.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf8}); // movq xmm15,r8
 #endif
             const auto &l = st->layout;
+#if defined(PC_CHURN_CENSUS)
             release.mem(0xff, 0, 15, l.churn_seam_release, true);
+#endif
             release.store8(l.d_acpl, 255);
             release.mov_imm(8, 0); release.mem(0x89, 8, 15, l.d_reset, true);
             if (st->real_ts) x64::ts_border_leave(release, st->layout.guest_ts);

@@ -240,9 +240,11 @@
         L.reo = off(&c->restart_eip_only);
         L.vbe = off(&c->d.virtual_block_end);
         L.d_acpl = off(&c->d.access_cpl);
+#if defined(PC_CHURN_CENSUS)
         L.churn_seam_entry = off(&c->churn.seam_entry);
         L.churn_seam_release = off(&c->churn.seam_release);
         L.churn_seam_kind = off(&c->churn.seam_kind[0]);
+#endif
         L.cbse = off(&c->cached_block_start_eip);
         L.d_reset = off(&c->d.virtual_block_end);
         L.d_cyc = off(&c->d.cyc);

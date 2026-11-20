@@ -460,8 +460,6 @@ struct core : jsm_system {
     u64 irq_lat_hist[9]{};
     u64 irq_lat_count{}, irq_lat_max{}, irq_lat_max_at{};
 #endif
-    struct port_census_entry { u64 reads{}, writes{}, wait_ticks{}; };
-    bool port_census_enabled{std::getenv("PC_PORT_CENSUS") != nullptr};
     bool controller_read_waits{test_env("PC_IO_READ_WAITS") &&
                                std::strcmp(test_env("PC_IO_READ_WAITS"), "1") == 0};
     bool controller_waits_off{test_env("PC_IO_READ_WAITS") &&
@@ -471,11 +469,6 @@ struct core : jsm_system {
     }
     // The IDE data port's programmed PIO cycle per 16-bit transfer: PIIX IDETIM, drive 0.
     [[nodiscard]] u32 ide_pio_cycle_ns(bool secondary) const;
-    std::unique_ptr<port_census_entry[]> port_census{};
-    std::unordered_map<u32, u64> bus_read_pages{};
-    u64 port_census_master_start{};
-    void note_bus_read_census(u32 addr) { bus_read_pages[addr >> 12]++; }
-    void print_port_census(u64 frame);
 #if PC_NONRAM_CENSUS
     struct nonram_count {
         u64 read[3]{};

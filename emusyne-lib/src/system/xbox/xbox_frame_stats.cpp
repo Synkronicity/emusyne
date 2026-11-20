@@ -20,7 +20,9 @@ core::work_counts core::take_work_counts() const {
     for (const auto *dsp : {&apu.gp, &apu.ep}) {
         w.dsp_ticks += dsp->run_tsc;
         w.dsp_words += dsp->program_revision;
+#if defined(XBOX_DIAG)
         for (u64 n : dsp->host_accesses) w.apu_accesses += n;
+#endif
         if (!dsp->jit) continue;
         const auto &j = dsp->jit->stats;
         w.dsp_compile_ns += j.compile_ns - j.background_ns; w.dsp_background_ns += j.background_ns;
@@ -41,7 +43,9 @@ core::work_counts core::take_work_counts() const {
     w.texture_bytes = r.texture_bytes.load(std::memory_order_relaxed);
     w.render_busy_ns = r.render_busy_ns.load(std::memory_order_relaxed);
     w.queue_wait_ns = r.queue_wait_ns.load(std::memory_order_relaxed);
+#if defined(XBOX_DIAG)
     w.gpu_access_ticks = gpu_access_ticks;
+#endif
     w.apu_wait_ticks = apu_thread.lock_ticks + apu_thread.sync_ticks;
     w.serve_ns = dynamic.serve_total;
     return w;
@@ -148,14 +152,20 @@ void core::write_frame_stats() {
         const auto &r = s.ring[s.written % frame_stats_state::ring_size];
         const f64 c = r.cycles ? static_cast<f64>(r.cycles) : 1.0;
         const auto &w = r.work;
-        std::fprintf(s.csv, "%llu,%s,%llu,%llu,%llu,%.1f,%.1f,%.1f,%.1f,%llu,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%llu,%llu,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%llu\n",
+        // The APU window's accesses and the GPU's register time are counted with EMUSYNE_XBOX_DIAG only.
+        char apu_accesses[24]{}, gpu_access[24]{};
+#if defined(XBOX_DIAG)
+        std::snprintf(apu_accesses, sizeof apu_accesses, "%llu", static_cast<unsigned long long>(w.apu_accesses));
+        std::snprintf(gpu_access, sizeof gpu_access, "%.2f", w.gpu_access_ticks * ticks_to_ms);
+#endif
+        std::fprintf(s.csv, "%llu,%s,%llu,%llu,%llu,%.1f,%.1f,%.1f,%.1f,%llu,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%s,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%llu,%llu,%llu,%llu,%.2f,%llu,%.2f,%.2f,%s,%.2f,%.2f,%llu\n",
                      static_cast<unsigned long long>(r.frame),
                      modes[r.mode], static_cast<unsigned long long>(r.board_ns), static_cast<unsigned long long>(r.run_ns),
                      static_cast<unsigned long long>(r.cycles), r.mhz(), 100.0 * r.idle / c, 100.0 * r.wait / c, 100.0 * r.fence / c,
                      static_cast<unsigned long long>(r.flips), ticks_ms ? static_cast<f64>(w.dsp_ticks) / ticks_ms : 0.0, w.dsp_compile_ns / 1e6,
                      w.dsp_background_ns / 1e6,
                      static_cast<unsigned long long>(w.dsp_regions), static_cast<unsigned long long>(w.dsp_aside), static_cast<unsigned long long>(w.dsp_revived),
-                     static_cast<unsigned long long>(w.dsp_words), static_cast<unsigned long long>(w.dsp_misses), static_cast<unsigned long long>(w.apu_accesses),
+                     static_cast<unsigned long long>(w.dsp_words), static_cast<unsigned long long>(w.dsp_misses), apu_accesses,
                      static_cast<unsigned long long>(w.para_compiles), static_cast<unsigned long long>(w.pipelines), w.pipeline_ns / 1e6,
                      static_cast<unsigned long long>(w.generic_pipelines), w.generic_pipeline_ns / 1e6, w.gpu_wait_ns / 1e6,
                      r.behind_code * 1e3 / static_cast<f64>(cpu_tick_hz), r.behind_gaps * 1e3 / static_cast<f64>(cpu_tick_hz),
@@ -163,7 +173,7 @@ void core::write_frame_stats() {
                      static_cast<unsigned long long>(r.starts), static_cast<unsigned long long>(r.overlay),
                      static_cast<unsigned long long>(w.draws), static_cast<unsigned long long>(w.textures), w.texture_ns / 1e6,
                      static_cast<unsigned long long>(w.texture_bytes / 1024), w.render_busy_ns / 1e6, w.queue_wait_ns / 1e6,
-                     w.gpu_access_ticks * ticks_to_ms, w.apu_wait_ticks * ticks_to_ms, w.serve_ns / 1e6,
+                     gpu_access, w.apu_wait_ticks * ticks_to_ms, w.serve_ns / 1e6,
                      static_cast<unsigned long long>(r.end_ns));
     }
     std::fflush(s.csv);

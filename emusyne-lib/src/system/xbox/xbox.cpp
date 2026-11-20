@@ -76,7 +76,6 @@ core::core(const system_config &config) : ram(ram_size),
             std::fprintf(stderr, "[xbox-clock] dynamic real-time timing, %s: nominal 733 MHz\n",
                          dynamic.paced ? "paced" : "uncapped");
     }
-    if (const char *v = std::getenv("XBOX_EVENT_CENSUS")) event_census.on = std::strcmp(v, "0") != 0;
     forced_fences = config.xbox_honest_fences ? 1 : config.xbox_run_ahead_fences ? 2 : 0;
     honest_fences = forced_fences == 1 ||
                     (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
@@ -175,12 +174,13 @@ core::core(const system_config &config) : ram(ram_size),
     }
     cpu.bus_ptr = this;
     cpu.set_pending_ram(&pending_cpu_begin, &pending_cpu_end, &pending_cpu_pages);
-    if (const char *v = std::getenv("XBOX_SETTLE_CENSUS")) settle_census.enabled = std::strcmp(v, "0") != 0;
-    if (const char *v = std::getenv("XBOX_EIP_CENSUS"); v && std::strcmp(v, "0") != 0) {
+#if defined(XBOX_DIAG)
+    if (const char *v = test_env("XBOX_EIP_CENSUS"); v && std::strcmp(v, "0") != 0) {
         eip_census.enabled = true;
         eip_census.from_frame = std::strtoull(v, nullptr, 10);
         eip_census.table.assign(static_cast<size_t>(1) << 16, {0, 0});
     }
+#endif
     cpu.resolve_physical_context = this;
     cpu.resolve_physical = [](void *p, u32 address) {
         return static_cast<core *>(p)->ram_backing_address(address);
@@ -218,9 +218,9 @@ core::~core() {
     if (dynamic.host.release) dynamic.host.release(this);
     stop_apu_thread();
     release_machine_nvram();
-    report_settle_census();
+    report_eip_census();
     report_dsp_census();
-    if (std::getenv("PC_CODE_WRITE_CENSUS")) cpu.print_code_write_census(0);
+    cpu.print_code_write_census(0);
     if (console_diagnostics) print_dynamic_census();
     print_frame_stats();
     if (console_diagnostics) { extern void park_lead_print(f64); park_lead_print(static_cast<f64>(dynamic.host.counter_hz)); } // TEMP
@@ -896,14 +896,6 @@ u32 core::finish_frame() {
     if (gpu.host.capture_render_commands && !gpu.host.renderer.flush) { gpu.host.render_commands.clear(); gpu.host.same_state_serial = 0; }
     dynamic_resume();
     auto &display = pios.display.display;
-    const auto start_eip_census = [this] {
-        if (eip_census.enabled && !eip_census.started && frames >= eip_census.from_frame) [[unlikely]] {
-            eip_census.started = true;
-            eip_census.start = cpu.native_debug();
-            eip_census.start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()) .count();
-        }
-    };
     if (dynamic.enabled) {
         run_cycles(frame_cycles);
         if (!stopped.valid) ++frames;

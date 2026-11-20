@@ -182,8 +182,7 @@ u32 core<V>::native_exec_cell(decoded_cell *cell, u32 index, bool para) {
         const bool para_terminal = para && (index & 0x8000'0000u);
         index &= 0x7FFF'FFFFu;
         if (dynamic_poll_target) [[unlikely]] dynamic_poll_native();
-        if (para && code_write_census) [[unlikely]]
-            coverage_helper[cell->opcode == 0x0F ? 0x100u + cell->opcode2 : cell->opcode]++;
+        if (para && code_write_census) [[unlikely]] note_helper_census(*cell);
         const u64 para_mask = native_state_mask;
         const u32 para_next = regs.EIP + cell->length;
         bool para_sync = para && decoded_cell_may_set_synchronous_exit(

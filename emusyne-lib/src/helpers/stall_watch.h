@@ -1,11 +1,13 @@
 #pragma once
 #include "helpers/int.h"
+#if defined(XBOX_DIAG)
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include "helpers/test_env.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
 #endif
@@ -42,7 +44,7 @@ struct watch {
 };
 inline thread_local watch state;
 inline void configure() {
-    const char *v = std::getenv("XBOX_STALL_MS");
+    const char *v = test_env("XBOX_STALL_MS");
     const f64 ms = v && *v ? std::strtod(v, nullptr) : 0.0;
     if (ms <= 0) return;
     const auto c0 = std::chrono::steady_clock::now(); const u64 t0 = now();
@@ -100,3 +102,15 @@ inline void step(u64 frame, u64 board_ns) {
     s.entries = 0; s.last = t; s.depth = 0;
 }
 }
+#else
+namespace jsm::stall {
+inline void configure() {}
+struct scope {
+    explicit scope(const char *, u64 = 0) {}
+    scope(const scope &) = delete; scope &operator=(const scope &) = delete;
+};
+inline void left_frame() {}
+inline void entered_frame() {}
+inline void step(u64, u64) {}
+}
+#endif

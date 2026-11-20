@@ -65,10 +65,8 @@ u8 MEM::read_IO(u16 addr, u8 old, bool has_effect) {
 }
 
 void MEM::write_IO(u16 addr, u8 val) {
-    if (addr == 0xD7FF) {
-        bus->write_testbench(val);
-        return;
-    }
+    // $D7FF is also the last of the SID's mirrors.
+    if (addr == 0xD7FF) bus->write_testbench(val);
     switch (addr & 0xDF00) {
         case 0xD000:
         case 0xD100:

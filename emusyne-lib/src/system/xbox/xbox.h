@@ -40,14 +40,7 @@
 #include <array>
 #include <span>
 #include <vector>
-
-#ifndef XBOX_BOOT_DIAG
-#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-#define XBOX_BOOT_DIAG 1
-#else
-#define XBOX_BOOT_DIAG 0
-#endif
-#endif
+#include "xbox_boot_diag.h"
 
 namespace XBOX {
 enum class access_kind : u8 { memory_read, memory_write, io_read, io_write, device_transfer, smc_boot, cpu_config, pm_event, dsp_execution, voice_execution };
@@ -209,9 +202,6 @@ struct core final : jsm_system {
     bool apu_hold_frame(u64 step);
     u64 apu_frame_deadline() const;
     bool walk_idle_voices(bool fresh);
-    struct { std::FILE *bins{}, *out{}; u64 first{}, last{}, pushed{}; bool checked{}; } bin_dump;
-    void dump_voice_frame();
-    void dump_audio(f32 left, f32 right);
     bool bootstrap_apu();
     void advance_apu(u64 now);
     bool service_apu_dma(APU::DSP::core &dsp, u64 now);
@@ -374,8 +364,6 @@ struct core final : jsm_system {
     void advance_devices(u64 now);
     void advance_devices_to(u64 now);
     [[nodiscard]] u64 device_deadline() const;
-    struct { bool on{}; u64 by[11]{}, usb_frames[2]{}, usb_events{}; } event_census;
-    void note_event_source(u64 event);
     void complete_smbus(u64 now);
     AGP::bridge agp;
     AGP::port host_agp, gpu_agp;
@@ -462,8 +450,10 @@ struct core final : jsm_system {
                                 bool guest_code = false) {
         dynamic.timer_stop = false;
         dynamic.woken = true;
+#if defined(XBOX_DIAG)
         if (eip_census.enabled && frames >= eip_census.from_frame) [[unlikely]]
             eip_census.note(guest_code ? cpu.native_block_eip(host_pc) : generated_code ? 1u : 0u);
+#endif
         if (!dynamic.slice_active || dynamic.pacing_wait) return 0;
         dynamic.interrupts++;
         if (guest_code && dynamic.in_place)
@@ -551,8 +541,6 @@ struct core final : jsm_system {
     void set_audio_ring(audio_output_ring *ring) override { audio_ring = ring; }
     void audio_rings_ready() override { audio_ring = pios.audio.audio_channel.ring; attach_surround_tap(); }
     void push_audio(f32 left, f32 right) {
-        if (bin_dump.out) dump_audio(left, right);
-        ++bin_dump.pushed;
         if (audio_ring->channels == 2) { audio_ring->push(left, right); return; }
         if (surround.age <= 2 && apu.se_control == 0x0f) return;
         const f32 frame[6]{left, 0.0f, right, 0.0f, 0.0f, 0.0f};
@@ -833,13 +821,11 @@ struct core final : jsm_system {
     u32 pending_joined_begin{}, pending_joined_end{};
     bool recompute_pending_cpu();
     bool settle_pending_ram(u32 physical, u32 bytes, bool write) {
-        if (settle_census.enabled) [[unlikely]] settle_census.calls++;
         return (write ? cpu.pending_ram(physical, bytes) : pending_read(physical, bytes)) &&
                settle_pending_ram_now(physical, bytes, write,
                                       write ? NVxx::core::report_access::write : NVxx::core::report_access::read);
     }
     bool settle_pending_ram_unknown(u32 physical, u32 bytes) {
-        if (settle_census.enabled) [[unlikely]] settle_census.calls++;
         return cpu.pending_ram(physical, bytes) &&
                settle_pending_ram_now(physical, bytes, true, NVxx::core::report_access::unknown);
     }
@@ -850,22 +836,10 @@ struct core final : jsm_system {
     void settle_ram(u32 physical, u32 bytes) { settle_pending_ram(physical, bytes, true); }
     void code_written(u32 physical, u32 bytes) { cpu.device_code_was_written(physical, bytes); }
     [[nodiscard]] u8 *ram_at(u32 physical) { return ram_data() + physical; }
-    struct settle_census_t {
-        bool enabled{};
-        struct key_t {
-            u32 page{};
-            u8 write{}, in_store{}, in_rw{}, in_rr{}, span_only{}, rr_bytes{};
-            bool operator==(const key_t &) const = default;
-        };
-        struct row_t { key_t key; u64 count{}, ns{}, waited{}; u32 eip{}; };
-        std::vector<row_t> rows;
-        std::vector<std::pair<u32, u64>> eips;
-        u64 calls{}, pending{}, ns{};
-    } settle_census;
-    void report_settle_census() const;
     void report_dsp_census() const;
     bool dsp_frame_start{};
     static bool choose_dsp_frame_start();
+#if defined(XBOX_DIAG)
     struct eip_census_t {
         bool enabled{};
         u64 from_frame{};
@@ -882,6 +856,12 @@ struct core final : jsm_system {
             }
         }
     } eip_census;
+    void start_eip_census();
+    void report_eip_census() const;
+#else
+    void start_eip_census() {}
+    void report_eip_census() const {}
+#endif
 
     void write_io(u16 port, u32 value, u8 width);
     void set_gpio_input(u8 pin, bool high);
@@ -935,6 +915,7 @@ private:
     bool gpu_instance_write(u32 offset, u8 width, u32 value);
     u32 gpu_framebuffer_read(u32 offset, u8 width) const;
     void gpu_framebuffer_write(u32 offset, u8 width, u32 value);
+#if defined(XBOX_DIAG)
     u64 gpu_access_ticks{};
     struct gpu_access_timer {
         core &board;
@@ -942,6 +923,11 @@ private:
         explicit gpu_access_timer(core &b) : board(b), began(b.dynamic.host.counter ? b.dynamic.host.counter() : 0) {}
         ~gpu_access_timer() { if (began) board.gpu_access_ticks += board.dynamic.host.counter() - began; }
     };
+#else
+    struct gpu_access_timer {
+        explicit gpu_access_timer(core &) {}
+    };
+#endif
     bool gpu_mmio_read(u32 offset, u8 width, u32 &value);
     bool gpu_mmio_write(u32 offset, u8 width, u32 value);
     void bind_gpu_port();

@@ -308,13 +308,13 @@ struct core {
     }
     bool mmu_enabled() const { return (mmu_tc & 0x8000) != 0; }
 
-    u32 mmu_read_phys32(u32 addr, bool debug);
-    void mmu_write_phys32(u32 addr, u32 val, bool debug);
+    u32 mmu_read_phys32(u32 addr);
+    void mmu_write_phys32(u32 addr, u32 val);
     void mmu_tlb_flush_all(bool nonglobal_only);
     void mmu_tlb_flush_page(u32 addr, bool super, bool nonglobal_only);
     u32 mmu_ttr_match(u32 addr, bool super, bool data) const;
-    u32 mmu_table_walk(u32 addr, bool super, bool write, bool debug);
-    bool mmu_translate(u32 addr, u32 fc, bool write, bool debug, u32 &out_pa);
+    u32 mmu_table_walk(u32 addr, bool super, bool write);
+    bool mmu_translate(u32 addr, u32 fc, bool write, u32 &out_pa);
     void mmu_op_ptest(u32 areg_val, bool write_test);
     void mmu_op_pflush(u32 opcode, u32 areg_val);
     void fpgen_do_exec();

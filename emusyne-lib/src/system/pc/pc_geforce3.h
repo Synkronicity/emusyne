@@ -57,10 +57,10 @@ struct geforce3 {
     bool rom_offset(u32 address, u32 width, u32 &offset) const;
 
     // BAR0: engine registers, PRAMIN, PROM and the PBUS configuration mirror.
-    bool mmio_read(u32 offset, u8 width, u32 &value);
-    bool mmio_write(u32 offset, u8 width, u32 value);
+    bool mmio_read(u32 offset, u8 width, u32 &value) { return (this->*mmio_read_handler)(offset, width, value); }
+    bool mmio_write(u32 offset, u8 width, u32 value) { return (this->*mmio_write_handler)(offset, width, value); }
     u32 vram_read(u32 offset, u8 width) const;
-    void vram_write(u32 offset, u8 width, u32 value);
+    void vram_write(u32 offset, u8 width, u32 value) { (this->*vram_write_handler)(offset, width, value); }
     u8 rom_read(u32 offset) const;
     [[nodiscard]] bool irq() const { return gpu.irq(); }
     // Legacy VGA side. The card adds the NV extended CRTC file, 19h and up, unlocked by 57h in
@@ -127,6 +127,12 @@ private:
     };
     std::FILE *trace{};
     trace_record trace_last{};
+    template<bool traced> bool mmio_read_as(u32 offset, u8 width, u32 &value);
+    template<bool traced> bool mmio_write_as(u32 offset, u8 width, u32 value);
+    template<bool traced> void vram_write_as(u32 offset, u8 width, u32 value);
+    bool (geforce3::*mmio_read_handler)(u32, u8, u32 &){&geforce3::mmio_read_as<false>};
+    bool (geforce3::*mmio_write_handler)(u32, u8, u32){&geforce3::mmio_write_as<false>};
+    void (geforce3::*vram_write_handler)(u32, u8, u32){&geforce3::vram_write_as<false>};
     void trace_access(char direction, u32 offset, u8 width, u32 value, bool answered);
     void trace_flush();
     static i32 vga_alias_port(u32 offset);

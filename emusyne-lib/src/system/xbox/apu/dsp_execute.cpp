@@ -1126,10 +1126,16 @@ bool core::decode_cached(u32 pc, u32 op, bool repeated, instruction &ins, fault 
 
 void note_call_at_loop_end() {
     static std::atomic<bool> noted;
-    if (!noted.exchange(true))
+    if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true))
         report_unmodelled("Xbox APU", "DSP call as a DO loop's last instruction (restricted): the pass ends at its return, assumed");
 }
 bool core::run(u64 limit, u64 &executed) {
+    if (jit && jit->check) return jit->census ? run_loop<true, true>(limit, executed) : run_loop<true, false>(limit, executed);
+    if (jit && jit->census) return run_loop<false, true>(limit, executed);
+    return run_loop<false, false>(limit, executed);
+}
+template<bool check, bool census>
+bool core::run_loop(u64 limit, u64 &executed) {
     executed = 0;
     ++run_calls;
     const u64 starts = dma.starts;
@@ -1142,10 +1148,10 @@ bool core::run(u64 limit, u64 &executed) {
         if (jit) {
             if (cpu.stopped != fault::none) return false;
             u64 ran = 0; u32 reason = 0;
-            bool entered = jit_run(limit - executed, ran, reason);
+            bool entered = jit_run<check, census>(limit - executed, ran, reason);
             if (!entered) {
                 const bool compiling = jit_compile_now(cpu.pc);
-                entered = jit_run(limit - executed, ran, reason);
+                entered = jit_run<check, census>(limit - executed, ran, reason);
                 if (!entered && compiling) {
                     for (u32 k = 0; k < 32 && executed < limit; ++k) {
                         if (!execute_one()) return false;

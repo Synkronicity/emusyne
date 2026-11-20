@@ -52,7 +52,9 @@ bool core<V>::native_fault_helper_reconstruct_win(u64 host_pc, const u64 *host_g
 
 template<variants V>
 void core<V>::native_note_code_write(u32 physical, u32 size) {
+#if defined(PC_CHURN_CENSUS)
     churn.code_write_note++;
+#endif
     if (native_fault_pins_published) {
         if (native_fault_artifact && native_artifact_source_overlap(native_fault_artifact, physical, size))
             native_checked_write_self_invalidated = true;
@@ -358,7 +360,9 @@ template<variants V>
 bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                                         const u64 *host_vregs, const u64 *host_flags) {
 #if defined(EMUSYNE_X64_PARA)
+#if defined(PC_CHURN_CENSUS)
     churn.fault_publish++;
+#endif
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);

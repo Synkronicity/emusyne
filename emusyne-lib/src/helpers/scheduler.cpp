@@ -3,13 +3,9 @@
 #include <cstring>
 #include <cassert>
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <unordered_set>
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
 #include "scheduler.h"
 #include "helpers/debug.h"
 
@@ -35,162 +31,6 @@ void scheduler_deadline_diagnostic::note(const scheduler_event &event,
         static_cast<unsigned long long>(event.id));
 }
 #endif
-
-namespace schedprof {
-bool enabled = [] { const char *e = getenv("DC_EVPROF"); return e && *e != '0'; }();
-
-namespace {
-    struct slot_t { const void *key; unsigned long long ns; u32 n; };
-    constexpr u32 CAP = 256;
-    slot_t g_slots[CAP];
-
-    inline slot_t &find(const void *key) {
-        u32 h = static_cast<u32>(reinterpret_cast<uintptr_t>(key) >> 4) & (CAP - 1);
-        for (u32 i = 0; i < CAP; i++, h = (h + 1) & (CAP - 1)) {
-            if (g_slots[h].key == key || g_slots[h].key == nullptr) { g_slots[h].key = key; return g_slots[h]; }
-        }
-        return g_slots[0];
-    }
-}
-
-inline unsigned long long now_ns() {
-    return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()) .count());
-}
-
-void charge(const void *key, unsigned long long ns) { slot_t &s = find(key); s.ns += ns; s.n++; }
-
-void reset() { memset(g_slots, 0, sizeof(g_slots)); }
-
-void dump(void *stream, f64 frame_ms)
-{
-    FILE *f = static_cast<FILE *>(stream);
-    for (i32 rank = 0; rank < 6; rank++) {
-        u32 best = CAP;
-        for (u32 i = 0; i < CAP; i++)
-            if (g_slots[i].key && (best == CAP || g_slots[i].ns > g_slots[best].ns)) best = i;
-        if (best == CAP || g_slots[best].ns == 0) break;
-        const void *k = g_slots[best].key;
-        const char *name = "?";
-        if (k == reinterpret_cast<const void *>(1)) name = "SH4-run-chunk";
-#ifndef _WIN32
-        else { Dl_info di; if (dladdr(k, &di) && di.dli_sname) name = di.dli_sname; }
-#endif
-        fprintf(f, "    %-52.52s %7.2f ms (%5.1f%%) x%u\n", name,
-                g_slots[best].ns / 1e6, 100.0 * (g_slots[best].ns / 1e6) / (frame_ms > 0 ? frame_ms : 1),
-                g_slots[best].n);
-        g_slots[best].ns = 0;
-    }
-}
-} // namespace schedprof
-
-namespace jitterprof {
-bool enabled = [] { const char *e = getenv("SCHED_JITTER_PROFILE"); return e && *e != '0'; }();
-namespace {
-    unsigned long long g_hist[9];
-    unsigned long long g_count, g_max;
-    const void *g_max_cb;
-    long long g_max_clock;
-    constexpr unsigned long long edges[8] = {8, 32, 128, 512, 2048, 8192, 32768, 131072};
-    struct dumper {
-        ~dumper() {
-            if (!enabled || !g_count) return;
-            static constexpr const char *bucket_name[9] = {"<=8", "<=32", "<=128", "<=512",
-                                                           "<=2k", "<=8k", "<=32k", "<=128k",
-                                                           ">128k"};
-            fprintf(stderr, "[SCHED-JITTER] n=%llu max=%llu cb=%p at_clock=%lld buckets{",
-                    g_count, g_max, g_max_cb, g_max_clock);
-            for (u32 i = 0; i < 9; i++)
-                fprintf(stderr, "%s%s=%llu", i ? " " : "", bucket_name[i], g_hist[i]);
-            fputs("}\n", stderr);
-        }
-    } g_dumper;
-}
-inline void note(const void *cb, long long jitter, long long clock) {
-    const unsigned long long j = jitter < 0 ? 0 : static_cast<unsigned long long>(jitter);
-    u32 bucket = 8;
-    for (u32 i = 0; i < 8; i++) if (j <= edges[i]) { bucket = i; break; }
-    g_hist[bucket]++;
-    g_count++;
-    if (j > g_max) { g_max = j; g_max_cb = cb; g_max_clock = clock; }
-}
-} // namespace jitterprof
-
-namespace eventtrace {
-namespace {
-    struct state_t {
-        FILE *file{};
-        unsigned long long sequence{};
-        unsigned long long hash{1469598103934665603ull};
-        unsigned long long every{};
-        long long from{};
-        long long to{std::numeric_limits<long long>::max()};
-        bool detailed_window{};
-
-        state_t() {
-            const char *path = getenv("SCHED_EVENT_TRACE");
-            if (!path || !*path) return;
-            file = fopen(path, "w");
-            if (const char *value = getenv("SCHED_EVENT_TRACE_FROM")) {
-                from = strtoll(value, nullptr, 10);
-                detailed_window = true;
-            }
-            if (const char *value = getenv("SCHED_EVENT_TRACE_TO")) {
-                to = strtoll(value, nullptr, 10);
-                detailed_window = true;
-            }
-            if (const char *value = getenv("SCHED_EVENT_TRACE_EVERY"))
-                every = strtoull(value, nullptr, 10);
-            if (!every && !detailed_window) detailed_window = true;
-        }
-        ~state_t() {
-            if (!file) return;
-            if (every)
-                fprintf(file, "final n=%llu h=%016llx\n", sequence, hash);
-            fclose(file);
-        }
-    } state;
-}
-
-inline void note(const scheduler_event *event, const void *callback, long long actual,
-                 long long jitter) {
-    if (!state.file) return;
-    const unsigned long long sequence = state.sequence++;
-
-    uintptr_t image_offset = reinterpret_cast<uintptr_t>(callback);
-    const char *symbol = "?";
-#ifndef _WIN32
-    Dl_info info{};
-    if (dladdr(callback, &info)) {
-        image_offset -= reinterpret_cast<uintptr_t>(info.dli_fbase);
-        if (info.dli_sname) symbol = info.dli_sname;
-    }
-#endif
-    const auto mix = [](unsigned long long hash, unsigned long long value) {
-        return (hash ^ value) * 1099511628211ull;
-    };
-    state.hash = mix(state.hash, static_cast<unsigned long long>(event->timecode));
-    state.hash = mix(state.hash, static_cast<unsigned long long>(actual));
-    state.hash = mix(state.hash, static_cast<unsigned long long>(jitter));
-    state.hash = mix(state.hash, static_cast<unsigned long long>(image_offset));
-    state.hash = mix(state.hash, static_cast<unsigned long long>(event->key));
-    state.hash = mix(state.hash, event->tag);
-    state.hash = mix(state.hash, static_cast<unsigned long long>(event->id));
-
-    if (state.detailed_window && actual >= state.from && actual <= state.to)
-        fprintf(state.file,
-                "n=%llu scheduled=%lld actual=%lld jitter=%lld callback=%llx symbol=%s "
-                "key=%llu tag=%u id=%llu h=%016llx\n",
-                sequence, static_cast<long long>(event->timecode), actual, jitter,
-                static_cast<unsigned long long>(image_offset), symbol,
-                static_cast<unsigned long long>(event->key), event->tag,
-                static_cast<unsigned long long>(event->id), state.hash);
-    if (state.every && (sequence + 1) % state.every == 0) {
-        fprintf(state.file, "ck=%llu actual=%lld h=%016llx\n", sequence + 1, actual, state.hash);
-        fflush(state.file);
-    }
-}
-} // namespace eventtrace
 
 void scheduler_t::del_event(scheduler_event *e)
 {
@@ -541,9 +381,6 @@ u32 scheduler_t::dispatch_first()
         deadline_diagnostic.note(*e, callback, static_cast<u64>(actual),
                                  static_cast<u64>(jitter));
 #endif
-    if (jitterprof::enabled)
-        jitterprof::note(reinterpret_cast<const void *>(callback), jitter, actual);
-    eventtrace::note(e, reinterpret_cast<const void *>(callback), actual, jitter);
     set_first_event(e->next);
     if (e->still_sched) *e->still_sched = false;
     e->next = nullptr;
@@ -551,13 +388,7 @@ u32 scheduler_t::dispatch_first()
     g_ev_total++;
 #endif
     in_event = true;
-    if (schedprof::enabled) {
-        const auto t0 = schedprof::now_ns();
-        callback(e->bound_func.ptr, e->key, actual, static_cast<u32>(jitter));
-        schedprof::charge(reinterpret_cast<const void *>(callback), schedprof::now_ns() - t0);
-    } else {
-        callback(e->bound_func.ptr, e->key, actual, static_cast<u32>(jitter));
-    }
+    callback(e->bound_func.ptr, e->key, actual, static_cast<u32>(jitter));
     const u32 tag = e->tag;
     del_event(e);
     in_event = false;
@@ -596,13 +427,7 @@ void scheduler_t::run_loop(u64 limit)
 #if DC_EVCOUNT
                 g_sh4_segments++;
 #endif
-                if (schedprof::enabled) {
-                    const auto t0 = schedprof::now_ns();
-                    run.func[do_debug](run.ptr, budget, *clock, 0);
-                    schedprof::charge(reinterpret_cast<const void *>(1), schedprof::now_ns() - t0);
-                } else {
-                    run.func[do_debug](run.ptr, budget, *clock, 0);
-                }
+                run.func[do_debug](run.ptr, budget, *clock, 0);
                 if constexpr (!until_tag)
                     cycles_left_to_run -= current_time() - loop_start_clock;
                 continue;

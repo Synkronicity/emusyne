@@ -923,7 +923,9 @@ X86_PRESERVE_NONE void core<V>::cached_block_native_prefix_entry(
 
 template<variants V>
 bool core<V>::cached_dispatch_validate(decoded_block &block) requires(hot_slow) {
+#if defined(PC_CHURN_CENSUS)
     churn.dispatch_validate++;
+#endif
     const u32 linear = segd[SEG_CS].base + regs.EIP;
     if (!block.valid || block.cells.empty() || !block.byte_span ||
         block.start_linear != linear || block.mode != cached_block_mode() ||

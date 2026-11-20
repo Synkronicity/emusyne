@@ -264,7 +264,11 @@ void dump(const XBOX::core &b) {
             b.aci_pci.control4c, b.apu_pci.command, b.apu_pci.memory_bar, b.apu_pci.interrupt_line);
         std::puts("PROVISIONAL audio config reset profiles: ACI4C=00010106, APU4C=050A/tail=00020001; reset unmeasured, engines pending");
     }
-    std::printf("APU voice context: selected=%u locked=%zu writes=%llu activations=%llu rendered-frames=%llu mix-frames=%llu nonzero-frames=%llu nonzero-words=%llu peak=%u\n", b.apu.front_end.voices.selected, b.apu.front_end.voices.locked.count(), static_cast<unsigned long long>(b.apu.front_end.voices.writes), static_cast<unsigned long long>(b.apu.front_end.voices.activations), static_cast<unsigned long long>(b.apu.front_end.voices.rendered_frames), static_cast<unsigned long long>(b.apu.voice_stats.frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_words), b.apu.voice_stats.peak);
+    std::printf("APU voice context: selected=%u locked=%zu writes=%llu activations=%llu rendered-frames=%llu", b.apu.front_end.voices.selected, b.apu.front_end.voices.locked.count(), static_cast<unsigned long long>(b.apu.front_end.voices.writes), static_cast<unsigned long long>(b.apu.front_end.voices.activations), static_cast<unsigned long long>(b.apu.front_end.voices.rendered_frames));
+#if XBOX_BOOT_DIAG
+    std::printf(" mix-frames=%llu nonzero-frames=%llu nonzero-words=%llu peak=%u", static_cast<unsigned long long>(b.apu.voice_stats.frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_frames), static_cast<unsigned long long>(b.apu.voice_stats.nonzero_words), b.apu.voice_stats.peak);
+#endif
+    std::puts("");
     std::printf("APU FE: control=%08x method=%04x param=%08x pending=%08x ists=%08x ien=%08x femem=%07x\n",
         b.apu.front_end.control, b.apu.front_end.decoded_method, b.apu.front_end.decoded_parameter,
         b.apu.front_end.pending_events, b.apu.interrupt_status, b.apu.interrupt_enable, b.apu.femem_address);
@@ -316,6 +320,7 @@ void dump(const XBOX::core &b) {
             std::printf(" [%u]=%08x", index, page);
         }
         std::puts("");
+#if XBOX_BOOT_DIAG
         for (u32 direction = 0; direction < 2; ++direction) {
             std::printf("DSP %s DMA lifetime %s:", dsp == &b.apu.gp ? "GP" : "EP", direction ? "out" : "in");
             for (u32 buffer = 0; buffer < 16; ++buffer) if (dsp->dma_stats.words[direction][buffer])
@@ -324,6 +329,7 @@ void dump(const XBOX::core &b) {
                     static_cast<unsigned long long>(dsp->dma_stats.words[direction][buffer]));
             std::puts("");
         }
+#endif
     }
     for (u8 n : {static_cast<u8>(XBOX::ACI::core::pcm_out), static_cast<u8>(XBOX::ACI::core::spdif_out)}) {
         const auto &stream = b.aci.streams[n];

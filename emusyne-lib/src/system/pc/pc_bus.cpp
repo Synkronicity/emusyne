@@ -519,7 +519,6 @@ void core::print_progress_counters(u64 frame) {
         selected_cpu.print_churn_census(frame);
         selected_cpu.print_code_write_census(frame);
     });
-    print_port_census(frame);
     if (host_mmu_enabled) X86::host_mmu::print_counters();
 }
 
@@ -527,7 +526,6 @@ void core::print_progress_counters(u64 frame) {
 
 u8 core::bus_rd8(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);
-    if (th->port_census_enabled) [[unlikely]] th->note_bus_read_census(addr);
 #if PC_NONRAM_CENSUS
     th->note_cpu_nonram(addr, 1, false);
 #endif
@@ -536,7 +534,6 @@ u8 core::bus_rd8(void *ptr, u32 addr) {
 template<bool do_debug>
 u16 core::bus_rd16(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);
-    if (th->port_census_enabled) [[unlikely]] th->note_bus_read_census(addr);
 #if PC_NONRAM_CENSUS
     th->note_cpu_nonram(addr, 2, false);
 #endif
@@ -545,7 +542,6 @@ u16 core::bus_rd16(void *ptr, u32 addr) {
 template<bool do_debug>
 u32 core::bus_rd32(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);
-    if (th->port_census_enabled) [[unlikely]] th->note_bus_read_census(addr);
 #if PC_NONRAM_CENSUS
     th->note_cpu_nonram(addr, 4, false);
 #endif
@@ -619,12 +615,6 @@ void core::charge_port_wait(u16 port, u8 width, bool write) {
         entry[1] += ticks;
     }
 #endif
-    if (port_census_enabled) [[unlikely]] {
-        if (!port_census) port_census = std::make_unique<port_census_entry[]>(0x10000);
-        auto &entry = port_census[port];
-        (write ? entry.writes : entry.reads)++;
-        entry.wait_ticks += ticks;
-    }
     if (ticks) cpu.visit([ticks](auto &selected) { selected.charge_bus_wait(ticks); });
     // Award POST 14h: a BIOS latching a PIT count right after loading it, with delay-port writes
     // between, must find the count loaded.
@@ -658,35 +648,6 @@ void core::dump_port_phase_census() const {
     }
 }
 #endif
-
-void core::print_port_census(u64 frame) {
-    if (!port_census_enabled) return;
-    const u64 now = clock.now();
-    fprintf(stderr, "[pc-port-census] frame=%llu master-delta=%llu\n", static_cast<unsigned long long>(frame),
-            static_cast<unsigned long long>(now - port_census_master_start));
-    port_census_master_start = now;
-    if (port_census) {
-        std::vector<std::pair<u64, u32>> ports;
-        for (u32 port = 0; port < 0x10000; port++)
-            if (port_census[port].reads + port_census[port].writes)
-                ports.push_back({port_census[port].reads + port_census[port].writes, port});
-        std::sort(ports.begin(), ports.end(), std::greater<>());
-        for (size_t n = 0; n < ports.size() && n < 16; n++) {
-            const auto &entry = port_census[ports[n].second];
-            fprintf(stderr, "  port %04x reads=%llu writes=%llu wait-ticks=%llu\n", ports[n].second,
-                    static_cast<unsigned long long>(entry.reads), static_cast<unsigned long long>(entry.writes),
-                    static_cast<unsigned long long>(entry.wait_ticks));
-        }
-        std::fill_n(port_census.get(), 0x10000, port_census_entry{});
-    }
-    std::vector<std::pair<u64, u32>> pages;
-    for (auto &[page, count] : bus_read_pages) pages.push_back({count, page});
-    std::sort(pages.begin(), pages.end(), std::greater<>());
-    for (size_t n = 0; n < pages.size() && n < 12; n++)
-        fprintf(stderr, "  bus-read page=%08x reads=%llu\n", pages[n].second << 12,
-                static_cast<unsigned long long>(pages[n].first));
-    bus_read_pages.clear();
-}
 
 template<bool do_debug>
 u8 core::bus_in8(void *ptr, u16 port) {

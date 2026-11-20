@@ -10,8 +10,7 @@ struct core {
     std::array<AC97::ICH::stream, 4> streams;
     struct output_state {
         u64 ticks{}, fraction{}, words{}, nonzero_words{};
-        std::array<i16, 128> recent{};
-        u32 cursor{}, peak{};
+        u32 peak{};
         i16 left{}; bool have_left{};
     };
     std::array<output_state, 4> outputs;

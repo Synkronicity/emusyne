@@ -1,6 +1,4 @@
 #include "xbox.h"
-#include <cstdlib>
-#include <string>
 #include "apu/voice_pcm.h"
 #include <algorithm>
 #include <bitset>
@@ -232,53 +230,26 @@ bool core::process_voice_frame() {
         __atomic_fetch_or(&apu.interrupt_status, apu.front_end.pending_events, __ATOMIC_ACQ_REL); apu.front_end.pending_events = 0;
         ++voices.rendered_frames;
     }
+#if XBOX_BOOT_DIAG
     bool nonzero_frame = false;
+#endif
     for (u32 n = 0; n < mix.size(); ++n) {
         const i64 sample = std::clamp(mix[n], static_cast<i64>(-0x800000), static_cast<i64>(0x7fffff));
         apu.voice_output[n] = static_cast<u32>(sample) & 0xffffff;
+#if XBOX_BOOT_DIAG
         if (sample) {
             nonzero_frame = true; ++apu.voice_stats.nonzero_words;
             const u32 magnitude = static_cast<u32>(sample < 0 ? -sample : sample);
             apu.voice_stats.peak = std::max(apu.voice_stats.peak, magnitude);
         }
+#endif
     }
     apu.voice_output_ready = true;
+#if XBOX_BOOT_DIAG
     ++apu.voice_stats.frames;
     if (nonzero_frame) ++apu.voice_stats.nonzero_frames;
+#endif
     return true;
-}
-void core::dump_voice_frame() {
-    if (!bin_dump.checked) {
-        bin_dump.checked = true;
-        const char *v = std::getenv("EMUSYNE_APU_BIN_DUMP");
-        if (!v || !*v) return;
-        std::string spec(v);
-        const auto b = spec.rfind(':'), a = spec.rfind(':', b - 1);
-        if (b == std::string::npos || a == std::string::npos || a == 0) return;
-        bin_dump.first = static_cast<u64>(std::stod(spec.substr(a + 1, b - a - 1)) * static_cast<f64>(timing_hz));
-        bin_dump.last = static_cast<u64>(std::stod(spec.substr(b + 1)) * static_cast<f64>(timing_hz));
-        const std::string path = spec.substr(0, a);
-        bin_dump.bins = std::fopen((path + ".bins").c_str(), "wb");
-    }
-    if (!bin_dump.bins) return;
-    if (master_cycles < bin_dump.first) return;
-    if (master_cycles > bin_dump.last) {
-        std::fclose(bin_dump.bins); bin_dump.bins = nullptr;
-        if (bin_dump.out) { std::fclose(bin_dump.out); bin_dump.out = nullptr; }
-        return;
-    }
-    if (!bin_dump.out) {
-        const char *v = std::getenv("EMUSYNE_APU_BIN_DUMP");
-        std::string spec(v); spec = spec.substr(0, spec.rfind(':', spec.rfind(':') - 1));
-        bin_dump.out = std::fopen((spec + ".out").c_str(), "wb");
-        if (bin_dump.out) std::fwrite(&bin_dump.pushed, 8, 1, bin_dump.out);
-    }
-    std::fwrite(&bin_dump.pushed, 8, 1, bin_dump.bins);
-    std::fwrite(apu.voice_output.data(), 4, apu.voice_output.size(), bin_dump.bins);
-}
-void core::dump_audio(f32 left, f32 right) {
-    const f32 pair[2]{left, right};
-    std::fwrite(pair, 4, 2, bin_dump.out);
 }
 // DirectSound's bins, the XDK's DSMIXBIN order: 0-5 the speakers, front left, right, centre, LFE,
 // back left, right; 6-9 the 3D voices' crosstalk-cancellation inputs for the front and back pairs,
@@ -310,7 +281,6 @@ void core::mix_without_dsps(bool rendered) {
 }
 void core::publish_voice_frame() {
     if (!apu.voice_output_ready) return;
-    dump_voice_frame();
     apu.mix() = apu.voice_output;
     apu.voice_output_ready = false;
 }

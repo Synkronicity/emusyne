@@ -186,8 +186,3 @@ struct scheduler_action_return {
 
 scheduled_bound_function *scheduler_bind_function(scheduler_callback func, void *ptr);
 
-namespace schedprof {
-    extern bool enabled;
-    void reset();
-    void dump(void *stream, f64 frame_ms);
-}

@@ -24,7 +24,7 @@ void output_words(void *opaque, const i16 *samples, u32 count) {
     auto &t = *static_cast<transfer *>(opaque); auto &b = t.board;
     auto &out = b.aci.outputs[t.stream];
     for (u32 n = 0; n < count; ++n) {
-        out.recent[out.cursor++ & 127] = samples[n]; ++out.words;
+        ++out.words;
         if (samples[n]) ++out.nonzero_words;
         const i32 signed_sample = samples[n];
         out.peak = std::max(out.peak, static_cast<u32>(signed_sample < 0 ? -signed_sample : signed_sample));

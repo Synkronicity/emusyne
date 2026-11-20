@@ -1,5 +1,6 @@
 #pragma once
 #include "helpers/int.h"
+#include "system/xbox/xbox_boot_diag.h"
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -189,10 +190,12 @@ struct core {
         bool in_flight{};
         u64 done_at{};
     } dma;
+#if XBOX_BOOT_DIAG
     struct dma_statistics {
         std::array<std::array<u64, 16>, 2> words{};
         std::array<std::array<u64, 16>, 2> nonzero{};
     } dma_stats;
+#endif
     using dma_transfer = bool (*)(void *, bool, u32, u8 *, u32, bool);
     struct dma_observer {
         void *opaque{};
@@ -227,6 +230,7 @@ struct core {
     bool jit_read_register(u32 code, u32 &value, fault &why);
     bool jit_write_register(u32 code, u32 value, fault &why);
     bool run(u64 limit, u64 &executed);
+    template<bool check, bool census> bool run_loop(u64 limit, u64 &executed);
     // The architecture forbids a two-word instruction under REP.
     bool decode(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
     bool decode_parallel(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
@@ -272,7 +276,7 @@ struct core {
     u8 *window{}, *window_unmapped{};
     bool window_tried{};
 
-    bool jit_run(u64 budget, u64 &executed, u32 &reason);
+    template<bool check, bool census> bool jit_run(u64 budget, u64 &executed, u32 &reason);
     void jit_frame_start();
     void jit_program_changed(u32 address);
     void jit_mark_checked(u32 pc);
@@ -280,6 +284,7 @@ struct core {
     bool jit_compile_now(u32 pc);
     u64 budget_debt{};
     u64 ran_instructions{}, run_calls{}, run_tsc{}, code_tsc{};
+#if defined(XBOX_DIAG)
     mutable std::array<u64, 8> host_accesses{};
     void count_host_access(u32 offset, bool write) const {
         const bool gp = model == kind::general;
@@ -291,6 +296,9 @@ struct core {
         else return;
         ++host_accesses[area + (write ? 4 : 0)];
     }
+#else
+    void count_host_access(u32, bool) const {}
+#endif
     struct host_word { u64 reads{}, writes{}, changes{}; u32 first{}, last{}; bool seen{}; };
     mutable std::map<u32, host_word> host_words;
     mutable std::vector<std::array<u32, 3>> host_order;

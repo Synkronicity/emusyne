@@ -98,7 +98,6 @@ i32 NES_APU::get_noise_channel_output(u32 is_debug)
 i32 NES_APU::get_triangle_channel_output(u32 is_debug)
 {
     struct NESSNDCHAN &c = channels[TRIANGLE];
-    if (is_debug && !c.ext_enable) return 0;
     if (c.length_counter.enabled == 0) return 0;
     if (c.length_counter.overflow) return 0;
     if (c.period.reload < 2) return 0;

@@ -208,14 +208,18 @@ static void run_para_state_terminal_contract() {
         u64 master=0;
         // Threshold 1 compiles each block on its first entry: only those first entries (and the
         // final JMP $) may come from C. Stop at the JMP $ rather than spinning on it.
+#if defined(PC_CHURN_CENSUS)
         const u64 begins=m.cpu.churn.begin_block;
+#endif
         for(u32 slice=0;slice<1000 && r.EIP!=0x115;++slice) {
             const i64 deadline=static_cast<i64>(master+1000000);
             m.cpu.begin_virtual_block();
             m.cpu.run_virtual_block(&master,&deadline,master+1000000,64*12+4);
             m.cpu.end_virtual_block();
         }
+#if defined(PC_CHURN_CENSUS)
         const u64 c_entries=m.cpu.churn.begin_block-begins;
+#endif
         std::vector<u64> actual{r.EAX,r.EBX,r.ECX,r.ESI,r.EDI,r.EIP,r.F.pack()&0x8d5,r.DS,r.ES};
         checks++;
         if(!backend)oracle=actual;
@@ -231,11 +235,16 @@ static void run_para_state_terminal_contract() {
             if(after.para_entries==before.para_entries) {
                 failures++;printf("FAIL para state terminal: loop never ran as a direct block\n");
             }
+            if(r.EAX!=0) {
+                failures++;printf("FAIL para state terminal: eax=%llx after the loop\n",(unsigned long long)r.EAX);
+            }
+#if defined(PC_CHURN_CENSUS)
             // Three terminal helpers per iteration used to cost three C re-entries each.
-            if(r.EAX!=0 || c_entries>16) {
+            if(c_entries>16) {
                 failures++;printf("FAIL para state terminal: %llu C block entries for 64 iterations\n",
                                   (unsigned long long)c_entries);
             }
+#endif
         }
     }
     unsetenv("PC_CI_PARA");
