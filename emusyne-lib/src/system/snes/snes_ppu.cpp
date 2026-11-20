@@ -1305,13 +1305,16 @@ void hdma(void *ptr, u64 key, u64 clock, u32 jitter)
     }
 }
 
+template<bool do_debug>
 void assert_hirq(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *snes = static_cast<SNES::core *>(ptr);
     R5A22::core *th = &snes->r5a22;
     th->status.hirq_line = key;
     snes->r5a22.update_irq();
-    if (key) DBG_EVENT(DBG_SNES_EVENT_HIRQ);
+    if constexpr (do_debug) {
+        if (key) DBG_EVENT(DBG_SNES_EVENT_HIRQ);
+    }
 }
 
 static void schedule_scanline(void *ptr, u64 key, u64 clock, u32 jitter)
@@ -1336,10 +1339,10 @@ static void schedule_scanline(void *ptr, u64 key, u64 clock, u32 jitter)
 
     // HIRQ
     if (snes->r5a22.io.irq_enable) {
-        if (!snes->r5a22.io.hirq_enable) assert_hirq(snes, 0, cur, 0);
+        if (!snes->r5a22.io.hirq_enable) assert_hirq<false>(snes, 0, cur, 0);
         else
             // io.htime is already in master clocks; this is the IRQ unit's counter delay.
-            snes->ppu.hirq.sched_id = snes->scheduler.only_add_abs(cur + snes->r5a22.io.htime + 10, 1, snes, &assert_hirq, &snes->ppu.hirq.still_sched);
+            snes->ppu.hirq.sched_id = snes->scheduler.only_add_abs(cur + snes->r5a22.io.htime + 10, 1, snes, &assert_hirq<false>, &assert_hirq<true>, &snes->ppu.hirq.still_sched);
     }
     snes->r5a22.update_irq();
 
@@ -1428,7 +1431,7 @@ void core::register_scheduler_callbacks()
     snes->scheduler.register_callback(snes, &hdma_setup, &hdma_setup, nullptr);
     snes->scheduler.register_callback(snes, &hblank, &hblank, nullptr);
     snes->scheduler.register_callback(snes, &dram_refresh, &dram_refresh, nullptr);
-    snes->scheduler.register_callback(snes, &assert_hirq, &assert_hirq, &hirq.still_sched);
+    snes->scheduler.register_callback(snes, &assert_hirq<false>, &assert_hirq<true>, &hirq.still_sched);
     snes->scheduler.register_cancellation_pointer(&hirq.sched_id);
     snes->scheduler.register_callback(snes, &hdma, &hdma, nullptr);
     snes->scheduler.register_callback(snes, &schedule_scanline, &schedule_scanline, nullptr);

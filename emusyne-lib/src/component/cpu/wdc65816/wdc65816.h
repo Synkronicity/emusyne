@@ -98,7 +98,7 @@ struct core {
     void set_IRQ_level(u32 level);
     void set_NMI_level(u32 level);
     void pprint_context(jsm_string *out);
-    void cycle();
+    template<bool do_debug> void cycle();
     void setup_tracing(jsm_debug_read_trace *strct);
     void serialize(serialized_state &state);
     void deserialize(serialized_state &state);

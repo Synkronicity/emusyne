@@ -134,6 +134,7 @@ void core::irqdump(u32 nmi)
     printf("\nAT %s. PC:%06x  D:%04x  X:%04x  Y:%04x  S:%04x  E:%d  WAI:%d  cyc:%lld", nmi ? "NMI" : "IRQ", (regs.PBR << 16) | regs.PC, regs.D, regs.X, regs.Y, regs.S, regs.E, regs.WAI, *master_clock);
 }
 
+template<bool do_debug>
 void core::cycle()
 {
     int_clock++;
@@ -147,12 +148,12 @@ void core::cycle()
             if (regs.NMI_pending) {
                 regs.NMI_pending = 0;
                 regs.IR = OP::NMI;
-                DBG_EVENT(dbg.events.NMI);
+                if constexpr (do_debug) DBG_EVENT(dbg.events.NMI);
                 regs.interrupt_pending = regs.IRQ_pending;
             }
             else if (regs.IRQ_pending) {
                 regs.IR = OP::IRQ;
-                DBG_EVENT(dbg.events.IRQ);
+                if constexpr (do_debug) DBG_EVENT(dbg.events.IRQ);
             }
             regs.WAI = 0;
         }
@@ -162,11 +163,14 @@ void core::cycle()
         }
         regs.old_I = regs.P.I;
         ins = get_decoded_opcode();
-        trace_format();
+        if constexpr (do_debug) trace_format();
     }
 
     ins(regs, pins);
 }
+
+template void core::cycle<false>();
+template void core::cycle<true>();
 
 core::core(u64 *m_clock) : master_clock(m_clock) {
     dbg.events.IRQ = -1;

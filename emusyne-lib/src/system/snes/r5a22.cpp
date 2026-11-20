@@ -75,13 +75,14 @@ u32 DMA_CHANNEL::hdma_setup()
     return hdma_reload();
 }
 
+template<bool do_debug>
 u32 DMA_CHANNEL::dma_run()
 {
     u32 nc = 0;
     if (index == 0) {
         nc += 8;
     }
-    dma_transfer((source_bank << 16) | source_address, index, 0);
+    dma_transfer<do_debug>((source_bank << 16) | source_address, index, 0);
     index++;
     nc += 8;
     if (!fixed_transfer) {
@@ -546,9 +547,10 @@ void core::cycle_alu()
     }
 }
 
+template<bool do_debug>
 void core::cycle_cpu()
 {
-    cpu.cycle();
+    cpu.cycle<do_debug>();
     u32 cpu_addr = (cpu.pins.BA << 16) | cpu.pins.Addr;
     snes->clock.cpu.divider = cpu.pins.PDV ? static_cast<i32>(mem_timing(cpu_addr, ROMspeed)) : 6;
     if (cpu.pins.PDV) { // Read/write. th ONLY WORKS FOR PDV MODE not expanded pins
@@ -557,13 +559,13 @@ void core::cycle_cpu()
              //   dbgloglog(snes, SNES_CAT_WDC_WRITE, DBGLS_INFO, "%06x   (write MAIL%d) %02x", cpu_addr, cpu_addr & 3, cpu.pins.D);
             //}
             //else {
-                dbgloglog(snes, SNES_CAT_WDC_WRITE, DBGLS_INFO, "%06x   (write) %02x", cpu_addr, cpu.pins.D);
+                if constexpr (do_debug) dbgloglog(snes, SNES_CAT_WDC_WRITE, DBGLS_INFO, "%06x   (write) %02x", cpu_addr, cpu.pins.D);
             //}
             snes->mem.write_bus_A(cpu_addr, cpu.pins.D);
         }
         else { // Read
             cpu.pins.D = snes->mem.read_bus_A(cpu_addr, cpu.pins.D, 1);
-                dbgloglog(snes, SNES_CAT_WDC_READ, DBGLS_INFO, "%06x   (read) %02x", cpu_addr, cpu.pins.D);
+                if constexpr (do_debug) dbgloglog(snes, SNES_CAT_WDC_READ, DBGLS_INFO, "%06x   (read) %02x", cpu_addr, cpu.pins.D);
             //}
         }
     }
@@ -598,6 +600,7 @@ static inline void dma_writeB(SNES::core *snes, u32 addr, u32 val, u32 valid)
     if (valid) snes->mem.write_bus_A(0x2100 | addr, val);
 }
 
+template<bool do_debug>
 void DMA_CHANNEL::dma_transfer(u32 addrA, u32 iindex, u32 hdma_mode)
 {
     u32 addrB = target_address;
@@ -619,38 +622,43 @@ void DMA_CHANNEL::dma_transfer(u32 addrA, u32 iindex, u32 hdma_mode)
     u32 data;
     if (direction == 0) {
         data = dma_readA(snes, addrA);
-        if (!hdma_mode) {
-            dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO,
-                      "DMA%d A->B addrA:%06x addrB:%04x val:%02X valid:%d tsize:%d index:%d vram_addr:%04x", num,
-                      addrA, 0x2100 | addrB, data, valid, transfer_size, iindex, snes->ppu.io.vram.addr);
-        }
-        else {
-            dbgloglog(snes, SNES_CAT_HDMA_WRITE, DBGLS_INFO,
-                      "HDMA%d A->B addrA:%06x  addrB:%04x  val:%02X  valid:%d  tsize:%d  index:%d  line_ctr:%02x  y:%d", num,
-                      addrA, 0x2100 | addrB, data, valid, transfer_size, iindex, line_counter, snes->clock.ppu.y);
+        if constexpr (do_debug) {
+            if (!hdma_mode) {
+                dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO,
+                          "DMA%d A->B addrA:%06x addrB:%04x val:%02X valid:%d tsize:%d index:%d vram_addr:%04x", num,
+                          addrA, 0x2100 | addrB, data, valid, transfer_size, iindex, snes->ppu.io.vram.addr);
+            }
+            else {
+                dbgloglog(snes, SNES_CAT_HDMA_WRITE, DBGLS_INFO,
+                          "HDMA%d A->B addrA:%06x  addrB:%04x  val:%02X  valid:%d  tsize:%d  index:%d  line_ctr:%02x  y:%d", num,
+                          addrA, 0x2100 | addrB, data, valid, transfer_size, iindex, line_counter, snes->clock.ppu.y);
+            }
         }
         dma_writeB(snes, addrB, data, valid);
         //printf("\nDMA%d from %04x to 21%02x len:%d", num, addrA, addrB, transfer_size);
     }
     else {
         data = dma_readB(snes, addrB, valid);
-        if (!hdma_mode) {
-            dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO,
-                      "DMA%d B->A addrA:%06x addrB:%04x val:%02X tsize:%d index:%d", num, addrA, 0x2100 | addrB,
-                      data, transfer_size, iindex);
-        }
-        else {
-            dbgloglog(snes, SNES_CAT_HDMA_WRITE, DBGLS_INFO,
-                      "HDMA%d B->A addrA:%06x  addrB:%04x  val:%02X  tsize:%d  index:%d  line_ctr:%02x  y:%d", num, addrA, 0x2100 | addrB,
-                      data, transfer_size, iindex, line_counter, snes->clock.ppu.y);
+        if constexpr (do_debug) {
+            if (!hdma_mode) {
+                dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO,
+                          "DMA%d B->A addrA:%06x addrB:%04x val:%02X tsize:%d index:%d", num, addrA, 0x2100 | addrB,
+                          data, transfer_size, iindex);
+            }
+            else {
+                dbgloglog(snes, SNES_CAT_HDMA_WRITE, DBGLS_INFO,
+                          "HDMA%d B->A addrA:%06x  addrB:%04x  val:%02X  tsize:%d  index:%d  line_ctr:%02x  y:%d", num, addrA, 0x2100 | addrB,
+                          data, transfer_size, iindex, line_counter, snes->clock.ppu.y);
 
+            }
+            dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO, "DMA%d B->A addrA:%06x addrB:%04x val:%02X tsize:%d index:%d", num, addrA, 0x2100 | addrB, data, transfer_size, iindex);
         }
-        dbgloglog(snes, SNES_CAT_DMA_WRITE, DBGLS_INFO, "DMA%d B->A addrA:%06x addrB:%04x val:%02X tsize:%d index:%d", num, addrA, 0x2100 | addrB, data, transfer_size, iindex);
         dma_writeA(snes, addrA, data);
         //printf("\nDMA%d from 21%02x to %04x", num, addrB, addrA);
     }
 }
 
+template<bool do_debug>
 u32 DMA_CHANNEL::hdma_transfer()
 {
     constexpr int HDMA_LENGTHS[8] = {1, 2, 2, 4, 4, 4, 2, 4};
@@ -658,7 +666,9 @@ u32 DMA_CHANNEL::hdma_transfer()
     if (!hdma_do_transfer) return 0;
     u32 cost = 0;
     for (i32 idx = 0; idx < HDMA_LENGTHS[transfer_mode]; idx++) {
-        if (dbg.do_break) return cost;
+        if constexpr (do_debug) {
+            if (dbg.do_break) return cost;
+        }
         u32 addr;
         if (indirect) {
             addr = (indirect_bank << 16) | indirect_address;
@@ -668,7 +678,7 @@ u32 DMA_CHANNEL::hdma_transfer()
             addr = (source_bank << 16) | hdma_address;
             hdma_address = (hdma_address + 1) & 0xFFFF;
         }
-        dma_transfer(addr, idx, 1);
+        dma_transfer<do_debug>(addr, idx, 1);
         cost += 8;
     }
     return cost;
@@ -682,6 +692,7 @@ u32 DMA_CHANNEL::hdma_advance()
     return hdma_reload();
 }
 
+template<bool do_debug>
 u32 core::dma_run()
 {
     u32 any_going = 0;
@@ -689,11 +700,15 @@ u32 core::dma_run()
         status.hdma_pending = 0;
         u32 cost = 8;
         for (auto & ch : dma.channels) {
-            if (dbg.do_break) return cost;
-            if (ch.hdma_enable && !ch.hdma_completed) cost += ch.hdma_transfer();
+            if constexpr (do_debug) {
+                if (dbg.do_break) return cost;
+            }
+            if (ch.hdma_enable && !ch.hdma_completed) cost += ch.hdma_transfer<do_debug>();
         }
         for (auto & ch : dma.channels) {
-            if (dbg.do_break) return cost;
+            if constexpr (do_debug) {
+                if (dbg.do_break) return cost;
+            }
             if (ch.hdma_enable && !ch.hdma_completed) cost += ch.hdma_advance();
         }
 
@@ -710,9 +725,11 @@ u32 core::dma_run()
 
     u32 cost = 0;
     for (auto & ch : dma.channels) {
-        if (dbg.do_break) return cost;
+        if constexpr (do_debug) {
+            if (dbg.do_break) return cost;
+        }
         if (ch.dma_enable) {
-            cost = ch.dma_run();
+            cost = ch.dma_run<do_debug>();
             any_going++;
             break;
         }
@@ -733,7 +750,7 @@ static void do_run_cpu(void *ptr, u64 key, u64 clock, u32 jitter)
         do_run_dma<do_debug>(ptr, key, clock, jitter);
         return;
     }
-    th->cycle_cpu();
+    th->cycle_cpu<do_debug>();
     th->cycle_alu();
     th->sch.cpu_next_fire = static_cast<u64>(clock) + snes->clock.cpu.divider;
     th->sch.cpu_is_dma = 0;
@@ -746,7 +763,7 @@ static void do_run_dma(void *ptr, u64 key, u64 clock, u32 jitter)
 {
     auto *snes = static_cast<SNES::core *>(ptr);
     core *th = &snes->r5a22;
-    u32 cost = th->dma_run();
+    u32 cost = th->dma_run<do_debug>();
     th->cycle_alu();
     th->sch.cpu_next_fire = static_cast<u64>(clock) + cost;
     th->sch.cpu_is_dma = th->status.dma_running;

@@ -17,10 +17,10 @@ struct DMA_CHANNEL {
     void hdma_reset();
     u32 hdma_reload();
     u32 hdma_setup();
-    u32 dma_run();
-    u32 hdma_transfer();
+    template<bool do_debug> u32 dma_run();
+    template<bool do_debug> u32 hdma_transfer();
     u32 hdma_advance();
-    void dma_transfer(u32 addrA, u32 index, u32 hdma_mode);
+    template<bool do_debug> void dma_transfer(u32 addrA, u32 index, u32 hdma_mode);
     void clear_values();
     u32 dma_enable{}, status{}, hdma_enable{}, direction{}, indirect{}, unused{}, reverse_transfer{}, fixed_transfer{};
     u32 transfer_mode{}, target_address{}, source_address{}, dma_pause{};
@@ -38,9 +38,9 @@ struct core {
     void hblank(u32 which);
     u32 reg_read(u32 addr, u32 old, bool has_effect, memmap_block *bl);
     void reg_write(u32 addr, u32 val, memmap_block *bl);
-    void cycle_cpu();
+    template<bool do_debug> void cycle_cpu();
     void cycle_alu();
-    u32 dma_run();
+    template<bool do_debug> u32 dma_run();
 
 private:
     void dma_reset();
