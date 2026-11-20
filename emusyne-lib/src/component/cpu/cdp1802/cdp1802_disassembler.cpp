@@ -220,6 +220,6 @@ void disassemble_entry(core *cpu, disassembly_entry& entry) {
     u16 PC = entry.addr;
     ctxt ctx;
     disassemble(PC, cpu->trace.strct, entry.dasm, ctx);
-    entry.ins_size_bytes = PC - entry.addr;
+    entry.ins_size_bytes = static_cast<u16>(PC - entry.addr);
 }
 }
