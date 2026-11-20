@@ -12,6 +12,13 @@ struct memory_view;
 #undef interface
 #endif
 
+struct dbg_event_id {
+    u32 id{~0u};
+    dbg_event_id() = default;
+    dbg_event_id(u32 v) : id(v) {}
+    operator i32() const { return static_cast<i32>(id); }
+};
+
 #define DBG_START struct { struct debugger_interface *interface{};
 
 #define DBG_CPU_REG_START1 struct { struct cpu_reg_context
@@ -38,7 +45,7 @@ struct memory_view;
 #define DBG_COMMAND_LIST_VIEW(name) cvec_ptr<debugger_view> name{};
 
 #define DBG_EVENT_VIEW struct { cvec_ptr<debugger_view> view{}; } events{};
-#define DBG_EVENT_VIEW_START struct { cvec_ptr<debugger_view> view{}; u32
+#define DBG_EVENT_VIEW_START struct { cvec_ptr<debugger_view> view{}; dbg_event_id
 #define DBG_EVENT_VIEW_END ;} events{};
 
 #define DBG_TRACE_VIEW struct trace_view *tvptr{};
@@ -51,13 +58,13 @@ struct memory_view;
 #define MDBG_IMAGE_VIEW(name) cvec_ptr<debugger_view> name{};
 #define DBG_IMAGE_VIEWS_END } image_views{};
 
-#define DBG_EVENT_VIEW_ONLY_START struct { struct { cvec_ptr<debugger_view> view{}; u32
+#define DBG_EVENT_VIEW_ONLY_START struct { struct { cvec_ptr<debugger_view> view{}; dbg_event_id
 #define DBG_EVENT_VIEW_ONLY_END ;} events{}; } dbg{};
 
 #define DBG_END } dbg{};
 
 #define DBG_EVENT_VIEW_ONLY struct { struct { cvec_ptr<debugger_view> view{}; } events{}; } dbg{}
-#define DBG_EVENT_VIEW_ONLY_IDS_START struct { struct { cvec_ptr<debugger_view> view{}; u32
+#define DBG_EVENT_VIEW_ONLY_IDS_START struct { struct { cvec_ptr<debugger_view> view{}; dbg_event_id
 #define DBG_EVENT_VIEW_ONLY_IDS_END ; } events{}; } dbg{};
 #define DBG_TRACE_VIEW_INIT this->dbg.tvptr = nullptr
 

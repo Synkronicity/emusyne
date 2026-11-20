@@ -27,9 +27,6 @@ u8 M6502_P::getbyte() {
 core::core(ins_func *opcode_table) : opcode_table(opcode_table) {
     current_instruction = opcode_table[0];
     trace.cycles = &trace.my_cycles;
-
-    dbg.events.IRQ = -1;
-    dbg.events.NMI = -1;
 }
 
 void core::power_on()

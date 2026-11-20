@@ -173,8 +173,6 @@ template void core::cycle<false>();
 template void core::cycle<true>();
 
 core::core(u64 *m_clock) : master_clock(m_clock) {
-    dbg.events.IRQ = -1;
-    dbg.events.NMI = -1;
     regs.S = 0x1FF;
 }
 

@@ -61,9 +61,6 @@ void REGS::exchange_shadow_af()
 
 core::core(bool in_CMOS) : CMOS(in_CMOS)
 {
-    dbg.events.IRQ = -1;
-    dbg.events.NMI = -1;
-
     IRQ_pending = NMI_pending = NMI_line = false;
 
     trace.last_cycle = 0;
