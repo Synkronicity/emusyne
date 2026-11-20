@@ -54,7 +54,7 @@ cvec_ptr<debugger_view> debugger_interface::make_view(debugger_view_kinds kind)
 #define UPDATE_ON_PAUSE_DEFAULT 1
 #define UPDATE_ON_STEP_DEFAULT 1
 
-debugger_view::debugger_view(debugger_view_kinds kind) : kind(kind), memory{}
+debugger_view::debugger_view(debugger_view_kinds kind) : kind(kind)
 {
     update.on_break = UPDATE_ON_BREAK_DEFAULT;
     update.on_line.enabled = UPDATE_ON_LINE_ENABLED_DEFAULT;

@@ -821,7 +821,7 @@ struct debugger_view {
         image_view image;
         waveform_view waveform;
         debug::waveform2::view waveform2;
-        trace_view trace{};
+        trace_view trace;
         console_view console;
         dbglog_view dbglog;
         memory_view memory;
