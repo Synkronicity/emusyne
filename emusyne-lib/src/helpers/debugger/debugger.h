@@ -810,6 +810,7 @@ struct debugger_interface {
     cvec_ptr<debugger_view> make_view(debugger_view_kinds kind);
     u32 smallest_step; // smallest possible step
     bool supported_by_core;
+    bool supports_step_render{};
 };
 
 //dbglog_category_node &dbglog_category_get_root(dbglog_view &dv);

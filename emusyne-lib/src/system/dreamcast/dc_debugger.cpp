@@ -783,6 +783,7 @@ void core::setup_debugger_interface(debugger_interface &dbgr)
 
     dbgr.supported_by_core = true;
     dbgr.smallest_step = 1;
+    dbgr.supports_step_render = true;
     setup_dbglog(&dbgr, this);
     setup_image_view_sysinfo(this, &dbgr);
     setup_image_view_texture(this, &dbgr);

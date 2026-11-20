@@ -15918,9 +15918,11 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
                 ImGui::SameLine();
                 ImGui::InputInt("frames", &steps[2]);
 
-                ImGui::PushID(4);
-                step_render = ImGui::Button("Step Render");
-                ImGui::PopID();
+                if (fsys->dbgr.supports_step_render) {
+                    ImGui::PushID(4);
+                    step_render = ImGui::Button("Step Render");
+                    ImGui::PopID();
+                }
 
                 ImGui::PushID(5);
                 ImGui::Checkbox("Debugging enabled (slower)", &trace_enabled);
