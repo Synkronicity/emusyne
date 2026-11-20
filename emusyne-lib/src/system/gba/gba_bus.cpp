@@ -670,7 +670,7 @@ template<bool do_debug>
 void block_step_cpu_cached(void *ptr, u64 key, u64 clock, u32 jitter) {
     auto *th = static_cast<GBA::core *>(ptr);
     th->waitstates.current_transaction = 0;
-    th->cpu.cached_run<true, true, false>(key);
+    th->cpu.cached_run<do_debug, true, false>(key);
 }
 
 template<bool do_debug>

@@ -1055,7 +1055,7 @@ void core::do_hblank(bool in_hblank) {
         gba->io.IF |= io.hblank_irq_enable << 1;
         if (old_IF != gba->io.IF) {
             gba->eval_irqs(); // TODO: fix DBG_EVENT again...
-            DBG_EVENT(DBG_GBA_EVENT_SET_HBLANK_IRQ);
+            if constexpr (do_debug) DBG_EVENT(DBG_GBA_EVENT_SET_HBLANK_IRQ);
         }
 
         // Check if we have any DMA transfers that need to go...

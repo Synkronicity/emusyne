@@ -46,7 +46,7 @@ static void sample_audio_debug_max(void *ptr, u64 key, u64 clock, u32 jitter)
     debug_waveform *dw = th->audio.main_waveform;
     if (!dw || dw->user.buf_pos >= dw->samples_requested) return; // buffer full -- stop
     dw->user.next_sample_cycle += dw->user.cycle_stride;
-    static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = th->apu.mix_sample(true);
+    static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = th->apu.mix_sample<true>();
     dw->user.buf_pos++;
     th->audio.next_sample_cycle_max += th->audio.master_cycles_per_max_sample;
     th->scheduler.only_add_abs(static_cast<i64>(th->audio.next_sample_cycle_max), 0, th, &sample_audio_debug_max, nullptr);
@@ -222,13 +222,13 @@ static void sample_audio(void *ptr, u64 key, u64 clock, u32 jitter) {
         th->audio.next_sample_cycle += th->audio.master_cycles_per_audio_sample;
         th->scheduler.only_add_abs(static_cast<i64>(th->audio.next_sample_cycle), 0, th, &sample_audio, nullptr);
         if (th->audio.buf->upos < (th->audio.buf->samples_len << 1)) {
-            th->apu.mix_sample(false);
+            th->apu.mix_sample<false>();
             static_cast<float *>(th->audio.buf->ptr)[th->audio.buf->upos] = th->apu.output.float_l;
             static_cast<float *>(th->audio.buf->ptr)[th->audio.buf->upos+1] = th->apu.output.float_r;
         }
         th->audio.buf->upos+=2;
     }*/
-    th->apu.mix_sample(false);
+    th->apu.mix_sample<false>();
     th->audio.output_ring->push(th->apu.output.float_l, th->apu.output.float_r);
     th->audio.next_sample_cycle += th->audio.master_cycles_per_audio_sample;
     th->scheduler.only_add_abs(static_cast<i64>(th->audio.next_sample_cycle), 0, th, &sample_audio, nullptr);

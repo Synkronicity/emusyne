@@ -689,13 +689,16 @@ float core::sample_channel(const u32 n) const {
     return static_cast<float>(sample << 7) / 32768.0f;
 }
 
-float core::mix_sample(const bool is_debug)
+template<bool is_debug>
+float core::mix_sample()
 {
     float s = 0.0f;
     if (io.master_enable && (ext_enable || is_debug)) {
         i32 left = 0, right = 0;
         for (const auto &m_fifo : fifo) {
-            if (!m_fifo.ext_enable && !is_debug) continue;
+            if constexpr (!is_debug) {
+                if (!m_fifo.ext_enable) continue;
+            }
             if (m_fifo.enable_l) {
                 left += m_fifo.output << m_fifo.vol; // 8 to 9 bits
             }
@@ -733,6 +736,9 @@ float core::mix_sample(const bool is_debug)
     }
     return s;
 }
+
+template float core::mix_sample<false>();
+template float core::mix_sample<true>();
 
 void CHANNEL::tick_pulse_period()
 {

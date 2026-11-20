@@ -116,7 +116,7 @@ struct core {
     void sound_FIFO(u32 num);
     [[nodiscard]] float sample_channel_for_GBA(u32 cnum) const;
     [[nodiscard]] float sample_channel(u32 n) const;
-    float mix_sample(bool is_debug);
+    template<bool is_debug> float mix_sample();
     void tick_psg();
     void sample_psg();
     void cycle();
