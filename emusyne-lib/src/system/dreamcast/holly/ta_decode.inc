@@ -466,3 +466,42 @@ void core::parse_modvol_tri() {
     ingest_tri(&a, &b, &c);
 }
 
+void core::parse_sprite() {
+    auto &cp = ta.cur_poly;
+    cp.isp_tsp_word.u = cR64(ta.cmd_buffer, 4);
+    cp.isp_tsp_word.texture = ta.global_params.texture;
+    cp.isp_tsp_word.offset = ta.global_params.offset;
+    cp.isp_tsp_word.gouraud = ta.global_params.gouraud;
+    cp.isp_tsp_word.uv_16bit = 1; // sprite UVs are always 16-bit
+    cp.tsp_word.u = cR64(ta.cmd_buffer, 8);
+    cp.tcw.normal.u = cR64(ta.cmd_buffer, 12);
+    u32 base = static_cast<u32>(cR32(ta.cmd_buffer, 16)); // packed ARGB8888 sprite colour
+    cp.face.a = ((base >> 24) & 0xFF) / 255.0f;
+    cp.face.r = ((base >> 16) & 0xFF) / 255.0f;
+    cp.face.g = ((base >> 8) & 0xFF) / 255.0f;
+    cp.face.b = (base & 0xFF) / 255.0f;
+}
+
+// Sprite quad vertex: 4 corners A,B,C,D, 16-bit UVs.
+// Each sprite command is one complete quad -> ingest two triangles immediately.
+void core::parse_sprite_vertex() {
+    f32 *f = reinterpret_cast<f32 *>(ta.cmd_buffer);
+    VERTEX a{}, b{}, c{}, d{};
+    a.x = f[1]; a.y = f[2]; a.z = f[3];
+    b.x = f[4]; b.y = f[5]; b.z = f[6];
+    c.x = f[7]; c.y = f[8]; c.z = f[9];
+    d.x = f[10]; d.y = f[11];
+    d.z = a.z + (c.z - b.z);
+    if (ta.cur_poly.pcw.texture) {
+        auto U = [&](u32 o) { u32 h = static_cast<u32>(cR32(ta.cmd_buffer, o)) & 0xFFFF0000; return *reinterpret_cast<f32 *>(&h); };
+        auto V = [&](u32 o) { u32 h = static_cast<u32>(cR32(ta.cmd_buffer, o)) << 16; return *reinterpret_cast<f32 *>(&h); };
+        a.u = U(0x34); a.v = V(0x34); // AU/AV at byte 0x34, BU/BV 0x38, CU/CV 0x3C
+        b.u = U(0x38); b.v = V(0x38);
+        c.u = U(0x3C); c.v = V(0x3C);
+        d.u = a.u + (c.u - b.u);
+        d.v = a.v + (c.v - b.v);
+    }
+    auto &fc = ta.cur_poly.face;
+    for (VERTEX *v : {&a, &b, &c, &d}) { v->r = fc.r; v->g = fc.g; v->b = fc.b; v->a = fc.a; }
+    ingest_quad(&a, &b, &c, &d);
+}
