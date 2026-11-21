@@ -58,9 +58,9 @@ SCOPES = {
         "emusyne-vulkan/src/render/shaders/dc_shading.glsl",
         "emusyne-vulkan/src/render/shaders/dc_fragment_state.inc",
         *["emusyne-vulkan/src/render/shaders/" + name for name in (
-            "snap.vert", "snap.frag", "snap_oit.frag", "snap_oit_nolock.frag",
-            "modvol.frag", "modshadow.frag", "resolve.vert", "resolve.frag",
-            "oit_resolve.frag")],
+            "dc_snap.vert", "dc_snap.frag", "dc_snap_oit.frag", "dc_snap_oit_nolock.frag",
+            "dc_modvol.frag", "dc_modshadow.frag", "dc_resolve.vert", "dc_resolve.frag",
+            "dc_oit_resolve.frag")],
     ],
     "glide-renderer": [
         "emusyne-lib/src/system/pc/pc_glide.cpp",

@@ -4,31 +4,31 @@
 namespace {
 
 const u32 snap_vs_spv[] = {
-#include "snap.vert.spv.inc"
+#include "dc_snap.vert.spv.inc"
 };
 const u32 snap_fs_spv[] = {
-#include "snap.frag.spv.inc"
+#include "dc_snap.frag.spv.inc"
 };
 const u32 modvol_fs_spv[] = {
-#include "modvol.frag.spv.inc"
+#include "dc_modvol.frag.spv.inc"
 };
 const u32 modshadow_fs_spv[] = {
-#include "modshadow.frag.spv.inc"
+#include "dc_modshadow.frag.spv.inc"
 };
 const u32 resolve_vs_spv[] = {
-#include "resolve.vert.spv.inc"
+#include "dc_resolve.vert.spv.inc"
 };
 const u32 resolve_fs_spv[] = {
-#include "resolve.frag.spv.inc"
+#include "dc_resolve.frag.spv.inc"
 };
 const u32 snap_oit_fs_spv[] = {
-#include "snap_oit.frag.spv.inc"
+#include "dc_snap_oit.frag.spv.inc"
 };
 const u32 snap_oit_nolock_fs_spv[] = {
-#include "snap_oit_nolock.frag.spv.inc"
+#include "dc_snap_oit_nolock.frag.spv.inc"
 };
 const u32 oit_resolve_fs_spv[] = {
-#include "oit_resolve.frag.spv.inc"
+#include "dc_oit_resolve.frag.spv.inc"
 };
 
 } // namespace

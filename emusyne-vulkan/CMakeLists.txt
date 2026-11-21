@@ -26,16 +26,16 @@ endif()
 set(DC_SHADER_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 file(MAKE_DIRECTORY "${DC_SHADER_GEN_DIR}")
 set(DC_SHADER_SRCS
-        src/render/shaders/snap.vert
-        src/render/shaders/snap.frag
-        src/render/shaders/modvol.frag
-        src/render/shaders/modshadow.frag
-        src/render/shaders/resolve.vert
-        src/render/shaders/resolve.frag
-        src/render/shaders/snap_oit.frag
-        src/render/shaders/snap_oit_nolock.frag
-        src/render/shaders/oit_resolve.frag
-        src/render/shaders/rtt_view.comp
+        src/render/shaders/dc_snap.vert
+        src/render/shaders/dc_snap.frag
+        src/render/shaders/dc_modvol.frag
+        src/render/shaders/dc_modshadow.frag
+        src/render/shaders/dc_resolve.vert
+        src/render/shaders/dc_resolve.frag
+        src/render/shaders/dc_snap_oit.frag
+        src/render/shaders/dc_snap_oit_nolock.frag
+        src/render/shaders/dc_oit_resolve.frag
+        src/render/shaders/dc_rtt_view.comp
         src/render/shaders/pc_glide.vert
         src/render/shaders/pc_glide.frag
         src/render/shaders/pc_glide_display.vert

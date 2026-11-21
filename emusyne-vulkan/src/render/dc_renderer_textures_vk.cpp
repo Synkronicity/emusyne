@@ -3,7 +3,7 @@
 #ifdef JSM_VULKAN
 namespace {
 const u32 rtt_view_cs_spv[] = {
-#include "rtt_view.comp.spv.inc"
+#include "dc_rtt_view.comp.spv.inc"
 };
 constexpr size_t rtt_view_cs_bytes = sizeof(rtt_view_cs_spv);
 }
