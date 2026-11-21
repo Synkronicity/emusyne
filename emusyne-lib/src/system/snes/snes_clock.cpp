@@ -12,10 +12,10 @@ void CLOCK::fill_timing_ntsc()
     timing.frame.master_cycles = timing.line.master_cycles * 262;
     timing.second.master_cycles = timing.master_hz; // 21,477,270 Hz
 
-    apu.sample.stride = static_cast<long double>(timing.second.master_cycles) / 32000.0;
-    apu.cycle.stride = static_cast<long double>(timing.second.master_cycles) / 1024000.0;
-    apu.env.stride = static_cast<long double>(timing.second.master_cycles) / 32000.0;
-    apu.sample.pitch_ratio = static_cast<long double>(timing.second.master_cycles) / 131072.0;
+    apu.sample.stride = static_cast<double>(timing.second.master_cycles) / 32000.0;
+    apu.cycle.stride = static_cast<double>(timing.second.master_cycles) / 1024000.0;
+    apu.env.stride = static_cast<double>(timing.second.master_cycles) / 32000.0;
+    apu.sample.pitch_ratio = static_cast<double>(timing.second.master_cycles) / 131072.0;
 
     timing.line.hdma_setup_position = rev == 1 ? 12 + 8 : 12;
     timing.line.dram_refresh = rev == 1 ? 530 : 538;
@@ -36,10 +36,10 @@ void CLOCK::fill_timing_pal()
     timing.frame.master_cycles = timing.line.master_cycles * 312;
     timing.second.master_cycles = timing.master_hz;
 
-    apu.sample.stride = static_cast<long double>(timing.second.master_cycles) / 32000.0;
-    apu.cycle.stride = static_cast<long double>(timing.second.master_cycles) / 1024000.0;
-    apu.env.stride = static_cast<long double>(timing.second.master_cycles) / 32000.0;
-    apu.sample.pitch_ratio = static_cast<long double>(timing.second.master_cycles) / 131072.0;
+    apu.sample.stride = static_cast<double>(timing.second.master_cycles) / 32000.0;
+    apu.cycle.stride = static_cast<double>(timing.second.master_cycles) / 1024000.0;
+    apu.env.stride = static_cast<double>(timing.second.master_cycles) / 32000.0;
+    apu.sample.pitch_ratio = static_cast<double>(timing.second.master_cycles) / 131072.0;
 
     timing.line.hdma_setup_position = rev == 1 ? 12 + 8 : 12;
     timing.line.dram_refresh = rev == 1 ? 530 : 538;

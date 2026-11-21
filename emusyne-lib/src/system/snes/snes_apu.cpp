@@ -172,7 +172,7 @@ static u8 readDSP(void *ptr, u16 addr)
         case 0x3C:
             return snes->apu.dsp.io.EVOLR;
         case 0x4C:
-            snes->scheduler.only_add_abs(static_cast<i64>(static_cast<long double>(snes->clock.master_cycle_count) + (63.0 * snes->clock.apu.ratio)), 0, snes, &clear_kon, nullptr);
+            snes->scheduler.only_add_abs(static_cast<i64>(static_cast<double>(snes->clock.master_cycle_count) + (63.0 * snes->clock.apu.ratio)), 0, snes, &clear_kon, nullptr);
             return snes->apu.dsp.io.KON;
         case 0x5C:
             return snes->apu.dsp.io.KOFF;
@@ -303,8 +303,8 @@ void DSP::update_noise()
 {
     if (noise.sch_still) apu->snes->scheduler.delete_if_exist(noise.sch_id);
     if (io.FLG.noise_freq) {
-        noise.stride = static_cast<long double>(env_periods[io.FLG.noise_freq]) * apu->snes->clock.apu.env.stride;
-        noise.next_update = static_cast<long double>(apu->snes->clock.master_cycle_count) + noise.stride;
+        noise.stride = static_cast<double>(env_periods[io.FLG.noise_freq]) * apu->snes->clock.apu.env.stride;
+        noise.next_update = static_cast<double>(apu->snes->clock.master_cycle_count) + noise.stride;
         noise.sch_id = apu->snes->scheduler.only_add_abs(static_cast<i64>(noise.next_update), 0, apu->snes, &do_noise, &noise.sch_still);
     }
 }
@@ -665,7 +665,7 @@ static void DSP_cycle(void *ptr, u64 key, u64 clock, u32 jitter)
 
 void core::schedule_first()
 {
-    const auto now = static_cast<long double>(snes->clock.master_cycle_count);
+    const auto now = static_cast<double>(snes->clock.master_cycle_count);
     snes->clock.apu.cycle.next = now + snes->clock.apu.cycle.stride;
     snes->clock.apu.sample.next = now + snes->clock.apu.sample.stride;
 
