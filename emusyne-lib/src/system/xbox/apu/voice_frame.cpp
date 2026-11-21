@@ -35,12 +35,16 @@ bool sample_read(void *opaque, u64 address, u8 *bytes, u32 count) {
         const u32 table = b.ram_backing_address(static_cast<u32>(entry));
         if (table > core::ram_size - 4) return false;
         b.apu_settle(table, 4, false);
-        u32 page; std::memcpy(&page, b.ram_data() + table, 4);
+        u32 page;
+        std::memcpy(&page, b.ram_data() + table, 4);
         const u32 physical = b.ram_backing_address((page & 0xfffff000) | static_cast<u32>(address & 4095));
         const u32 n = std::min(count, 4096 - static_cast<u32>(address & 4095));
         if (physical > core::ram_size - n) return false;
         b.apu_settle(physical, n, false);
-        std::memcpy(bytes, b.ram_data() + physical, n); bytes += n; address += n; count -= n;
+        std::memcpy(bytes, b.ram_data() + physical, n);
+        bytes += n;
+        address += n;
+        count -= n;
     }
     return true;
 }
@@ -63,7 +67,10 @@ bool physical_read(void *opaque, u64 address, u8 *bytes, u32 count) {
         const u32 physical = b.ram_backing_address(static_cast<u32>(address));
         if (physical > core::ram_size - n) return false;
         b.apu_settle(physical, n, false);
-        std::memcpy(bytes, b.ram_data() + physical, n); bytes += n; address += n; count -= n;
+        std::memcpy(bytes, b.ram_data() + physical, n);
+        bytes += n;
+        address += n;
+        count -= n;
     }
     return true;
 }
@@ -95,7 +102,8 @@ bool core::walk_idle_voices(bool fresh) {
         const u32 physical = ram_backing_address(static_cast<u32>(address));
         if (physical > ram_size - 4) return false;
         apu_settle(physical, 4, false);
-        std::memcpy(&value, ram_data() + physical, 4); return true;
+        std::memcpy(&value, ram_data() + physical, 4);
+        return true;
     };
     u32 index = fresh ? 0 : fe.idle_list;
     // On from NEXT as the driver left it. DirectSound, taking a buffer's voices out of the list,
@@ -110,16 +118,19 @@ bool core::walk_idle_voices(bool fresh) {
             fe.idle_seen.set(handle);
             u32 state, link;
             if (!word(handle, 0x54, state) || !word(handle, 0x7c, link)) {
-                apu_fail(access_kind::voice_execution, static_cast<u32>(static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128), handle, 4); return false;
+                apu_fail(access_kind::voice_execution, static_cast<u32>(static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128), handle, 4);
+                return false;
             }
             if (!(state & (1u << 21))) {
                 // SE2FE_IDLE_VOICE, the voice: the front end traps (reason 0xF00) for the handler.
-                lists[index].current = handle; lists[index].next = static_cast<u16>(link);
+                lists[index].current = handle;
+                lists[index].next = static_cast<u16>(link);
                 __atomic_fetch_or(&fe.control, APU::reg::fe_trapped | 0xf00u, __ATOMIC_ACQ_REL);
                 fe.decoded_method = 0x8000;
                 fe.decoded_parameter = handle;
                 __atomic_fetch_or(&apu.interrupt_status, static_cast<u32>(APU::FE::core::trap_interrupt), __ATOMIC_ACQ_REL);
-                fe.idle_list = static_cast<u8>(index); fe.idle_walk = true;
+                fe.idle_list = static_cast<u8>(index);
+                fe.idle_walk = true;
                 ++idle_census.traps;
                 return true;
             }
@@ -134,7 +145,10 @@ bool core::walk_idle_voices(bool fresh) {
 bool core::process_voice_frame() {
     struct timed {
         u64 t0 = DSP56300::census_ticks();
-        ~timed() { voice_census.ticks += DSP56300::census_ticks() - t0; ++voice_census.frames; }
+        ~timed() {
+            voice_census.ticks += DSP56300::census_ticks() - t0;
+            ++voice_census.frames;
+        }
     } timing;
     auto &voices = apu.front_end.voices;
     if (!apu.voice_tables[0]) return true;
@@ -145,25 +159,32 @@ bool core::process_voice_frame() {
         const u32 physical = ram_backing_address(static_cast<u32>(address));
         if (physical > ram_size - 4) return false;
         apu_settle(physical, 4, false);
-        std::memcpy(&value, ram_data() + physical, 4); return true;
+        std::memcpy(&value, ram_data() + physical, 4);
+        return true;
     };
     struct listed { u16 handle; u32 address; std::array<u32, 32> read; };
     thread_local std::vector<APU::VOICE::voice_job> jobs;
     thread_local std::vector<listed> order;
-    jobs.clear(); order.clear();
+    jobs.clear();
+    order.clear();
     std::bitset<256> seen;
     for (const auto &list : voices.lists) {
         u16 handle = list.top;
         while (handle != 0xffff) {
             const u32 address = static_cast<u32>(static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128);
             if (handle >= 256 || seen[handle]) {
-                if (apu_host.thread.async.load(std::memory_order_relaxed)) { apu_host.thread.broken_lists++; break; }
-                apu_fail(access_kind::voice_execution, address, handle, 4); return false;
+                if (apu_host.thread.async.load(std::memory_order_relaxed)) {
+                    apu_host.thread.broken_lists++;
+                    break;
+                }
+                apu_fail(access_kind::voice_execution, address, handle, 4);
+                return false;
             }
             seen.set(handle);
             u32 state, link;
             if (!word(handle, 0x54, state) || !word(handle, 0x7c, link)) {
-                apu_fail(access_kind::voice_execution, address, handle, 4); return false;
+                apu_fail(access_kind::voice_execution, address, handle, 4);
+                return false;
             }
             // A paused voice sits the frame out. A locked one plays on: the lock only brackets the
             // host's update of the record, and the hardware's voice processor waits for the unlock
@@ -174,7 +195,8 @@ bool core::process_voice_frame() {
                     apu_settle(address, sizeof record, false);
                     std::memcpy(record.data(), ram_data() + address, sizeof record);
                 } else for (u32 n = 0; n < record.size(); ++n) if (!word(handle, n * 4, record[n])) {
-                    apu_fail(access_kind::voice_execution, address + n * 4, handle, 4); return false;
+                    apu_fail(access_kind::voice_execution, address + n * 4, handle, 4);
+                    return false;
                 }
                 // One of the first 64 voices is a 3D voice, unless the 2D list holds it: Knockout
                 // Kings 2002's DirectSound plays its stereo menu music through handles 52 and 55 on
@@ -216,8 +238,10 @@ bool core::process_voice_frame() {
         if (!render(first, last - first)) return false;
     }
     for (size_t n = 0; n < jobs.size(); ++n) {
-        const auto &job = jobs[n]; const auto &entry = order[n];
-        const u16 handle = entry.handle; const u32 address = entry.address;
+        const auto &job = jobs[n];
+        const auto &entry = order[n];
+        const u16 handle = entry.handle;
+        const u32 address = entry.address;
         const bool stream = (job.record[1] >> 24) & 1;
         for (u32 offset : {0x34u, 0x54u, 0x58u, 0x5cu}) voice_store_back(*this, address + offset, entry.read[offset / 4], job.record[offset / 4]);
         if (stream) for (u32 offset : {0x20u, 0x24u}) voice_store_back(*this, address + offset, entry.read[offset / 4], job.record[offset / 4]);
@@ -227,15 +251,18 @@ bool core::process_voice_frame() {
             if (!(job.ssl_done & (1u << list))) continue;
             if (!apu.front_end.notify(handle, list ? APU::FE::core::notifier_sslb_done : APU::FE::core::notifier_ssla_done,
                                      1, this, voice_store)) {
-                apu_fail(access_kind::voice_execution, address + 0x54, job.record[0x54 / 4], 4); return false;
+                apu_fail(access_kind::voice_execution, address + 0x54, job.record[0x54 / 4], 4);
+                return false;
             }
         }
         if (job.ended && !stream) {
             if (!apu.front_end.notify(handle, APU::FE::core::notifier_ssla_done, 1, this, voice_store)) {
-                apu_fail(access_kind::voice_execution, address + 0x54, job.record[0x54 / 4], 4); return false;
+                apu_fail(access_kind::voice_execution, address + 0x54, job.record[0x54 / 4], 4);
+                return false;
             }
         }
-        __atomic_fetch_or(&apu.interrupt_status, apu.front_end.pending_events, __ATOMIC_ACQ_REL); apu.front_end.pending_events = 0;
+        __atomic_fetch_or(&apu.interrupt_status, apu.front_end.pending_events, __ATOMIC_ACQ_REL);
+        apu.front_end.pending_events = 0;
         ++voices.rendered_frames;
     }
 #if XBOX_BOOT_DIAG
@@ -246,7 +273,8 @@ bool core::process_voice_frame() {
         apu.voice_output[n] = static_cast<u32>(sample) & 0xffffff;
 #if XBOX_BOOT_DIAG
         if (sample) {
-            nonzero_frame = true; ++apu.voice_stats.nonzero_words;
+            nonzero_frame = true;
+            ++apu.voice_stats.nonzero_words;
             const u32 magnitude = static_cast<u32>(sample < 0 ? -sample : sample);
             apu.voice_stats.peak = std::max(apu.voice_stats.peak, magnitude);
         }
@@ -274,8 +302,12 @@ void core::mix_without_dsps(bool rendered) {
         std::array<f32, 32 * 6> frames;
         for (u32 k = 0; k < 32; ++k) {
             f32 *f = &frames[k * 6]; // L C R Ls Rs LFE
-            f[0] = bin(0, k) + bin(6, k); f[1] = bin(2, k); f[2] = bin(1, k) + bin(7, k);
-            f[3] = bin(4, k) + bin(8, k); f[4] = bin(5, k) + bin(9, k); f[5] = bin(3, k);
+            f[0] = bin(0, k) + bin(6, k);
+            f[1] = bin(2, k);
+            f[2] = bin(1, k) + bin(7, k);
+            f[3] = bin(4, k) + bin(8, k);
+            f[4] = bin(5, k) + bin(9, k);
+            f[5] = bin(3, k);
             for (u32 c = 0; c < 6; ++c) f[c] = std::clamp(f[c], -1.0f, 1.0f);
         }
         audio_ring->push_frames(frames.data(), 32);

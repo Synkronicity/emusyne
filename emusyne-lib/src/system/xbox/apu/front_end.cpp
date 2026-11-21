@@ -7,7 +7,8 @@ bool core::write_control(u32 value) {
     // Method-mode free/halted/trapped, the trap reason field, the low
     // enable/configuration bits and bit12 are the documented FECTL surface.
     if (value & ~0x1fefu) return false;
-    __atomic_store_n(&control, value, __ATOMIC_RELEASE); return true;
+    __atomic_store_n(&control, value, __ATOMIC_RELEASE);
+    return true;
 }
 
 bool core::notify(u32 handle, u32 notifier, u32 status, void *context, bool (*write_word)(void *, u64, u32)) {
@@ -39,11 +40,14 @@ bool core::enqueue(u32 method, u32 parameter) {
         case 0x1808: supported = setup_1148_written; break;
         // Five unidentified setup methods carry FFF in the supplied BIOS.
         case 0x2a0: case 0x2a4: case 0x2a8: case 0x2ac: case 0x2b0:
-            supported = parameter == 0xfff; break;
+            supported = parameter == 0xfff;
+            break;
     }
     if (!supported) return false;
-    commands[tail] = {method, parameter}; tail = (tail + 1) % ring;
-    __atomic_add_fetch(&count, 1, __ATOMIC_RELEASE); return true;
+    commands[tail] = {method, parameter};
+    tail = (tail + 1) % ring;
+    __atomic_add_fetch(&count, 1, __ATOMIC_RELEASE);
+    return true;
 }
 
 bool core::drain(bool bus_master, u32 sge_table, void *context, bool (*write_word)(void *, u64, u32),
@@ -94,9 +98,12 @@ bool core::drain(bool bus_master, u32 sge_table, void *context, bool (*write_wor
         else if (method == 0x2c0) for (u8 n = 0; n < 4; ++n) hrtf_submixes[n] = (parameter >> (n * 8)) & 31;
         else {
             const u8 n = (method - 0x2a0) / 4;
-            boot_methods[n] = parameter; boot_methods_written |= 1u << n;
+            boot_methods[n] = parameter;
+            boot_methods_written |= 1u << n;
         }
-        decoded_method = method; decoded_parameter = parameter; head = (head + 1) % ring;
+        decoded_method = method;
+        decoded_parameter = parameter;
+        head = (head + 1) % ring;
         __atomic_sub_fetch(&count, 1, __ATOMIC_RELEASE);
     }
     return true;
@@ -153,7 +160,8 @@ bool core::front_end_pass() {
             const u32 physical=b.ram_backing_address(static_cast<u32>(address));
             if (physical>ram_size-4)return false;
             b.apu_settle(physical,4,false);
-            std::memcpy(&value,b.ram_data()+physical,4);return true;
+            std::memcpy(&value,b.ram_data()+physical,4);
+            return true;
         }, apu.voice_tables[2], apu.voice_tables[3]);
     if (apu.front_end.idle_walk && !(apu.front_end.control & APU::reg::fe_method_mode)) {
         if (!(apu.trap_force1 & 0x8000u)) apu.front_end.idle_walk = false;

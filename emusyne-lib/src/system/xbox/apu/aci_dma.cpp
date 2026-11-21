@@ -16,13 +16,16 @@ bool memory_read(void *opaque, u64 address, u8 *out, u32 size) {
         if (physical > core::ram_size - count) return false;
         b.apu_settle(physical, count, false);
         std::memcpy(out, b.ram_data() + physical, count);
-        address += count; out += count; size -= count;
+        address += count;
+        out += count;
+        size -= count;
     }
     return true;
 }
 
 void output_words(void *opaque, const i16 *samples, u32 count) {
-    auto &t = *static_cast<transfer *>(opaque); auto &b = t.board;
+    auto &t = *static_cast<transfer *>(opaque);
+    auto &b = t.board;
     auto &out = b.aci.outputs[t.stream];
     for (u32 n = 0; n < count; ++n) {
 #if XBOX_BOOT_DIAG
@@ -31,8 +34,10 @@ void output_words(void *opaque, const i16 *samples, u32 count) {
         const i32 signed_sample = samples[n];
         out.peak = std::max(out.peak, static_cast<u32>(signed_sample < 0 ? -signed_sample : signed_sample));
 #endif
-        if (!out.have_left) { out.left = samples[n]; out.have_left = true; }
-        else {
+        if (!out.have_left) {
+            out.left = samples[n];
+            out.have_left = true;
+        } else {
             if (t.stream == ACI::core::pcm_out && b.audio_ring && !b.apu_host.aci_apu_fed && !b.dsps_off)
                 b.push_audio(static_cast<f32>(out.left) / 32768.0f, static_cast<f32>(samples[n]) / 32768.0f);
             out.have_left = false;
@@ -49,7 +54,9 @@ bool core::aci_pcm_ring_contains(u32 physical, u32 bytes) const {
         if (entry + 8 > 0x100000000ull) return false;
         const u32 at = ram_backing_address(static_cast<u32>(entry));
         if (at > ram_size - 8) return false;
-        u32 address, flags; std::memcpy(&address, ram_data() + at, 4); std::memcpy(&flags, ram_data() + at + 4, 4);
+        u32 address, flags;
+        std::memcpy(&address, ram_data() + at, 4);
+        std::memcpy(&flags, ram_data() + at + 4, 4);
         const u32 start = ram_backing_address(address & ~1u);
         const u64 end = static_cast<u64>(start) + static_cast<u64>(flags & 0xffff) * 2;
         if (physical >= start && static_cast<u64>(physical) + bytes <= end) return true;
@@ -63,14 +70,21 @@ void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
     if (!audio_ring || dsps_off) return;
     for (u32 n = 0; n + 1 < count; n += 2) {
         const i16 sample = static_cast<i16>(static_cast<u16>(bytes[n]) | static_cast<u16>(bytes[n + 1]) << 8);
-        if (!apu_host.aci_tap_pair.have_left) { apu_host.aci_tap_pair.left = sample; apu_host.aci_tap_pair.have_left = true; continue; }
+        if (!apu_host.aci_tap_pair.have_left) {
+            apu_host.aci_tap_pair.left = sample;
+            apu_host.aci_tap_pair.have_left = true;
+            continue;
+        }
         push_audio(static_cast<f32>(apu_host.aci_tap_pair.left) / 32768.0f, static_cast<f32>(sample) / 32768.0f);
         apu_host.aci_tap_pair.have_left = false;
     }
 }
 
 bool core::service_aci() {
-    if (!(aci.streams[ACI::core::pcm_out].control & 1)) { apu_host.aci_apu_fed = false; apu_host.aci_tap_pair = {}; }
+    if (!(aci.streams[ACI::core::pcm_out].control & 1)) {
+        apu_host.aci_apu_fed = false;
+        apu_host.aci_tap_pair = {};
+    }
     if ((aci_pci.command & 4) && aci.link.ready()) {
         for (u8 n : {static_cast<u8>(ACI::core::pcm_out), static_cast<u8>(ACI::core::spdif_out)}) {
             transfer context{*this, n};
@@ -81,7 +95,8 @@ bool core::service_aci() {
     update_aci_irq();
     const u64 due = aci_deadline();
     schedule_deadline(due);
-    cpu.refresh_scheduler_deadline(); return true;
+    cpu.refresh_scheduler_deadline();
+    return true;
 }
 
 u64 core::aci_deadline() const {
@@ -92,7 +107,8 @@ u64 core::aci_event() const {
     u64 due = std::numeric_limits<i64>::max();
     if (!(aci_pci.command & 4) || !aci.link.ready()) return due;
     for (u8 n : {static_cast<u8>(ACI::core::pcm_out), static_cast<u8>(ACI::core::spdif_out)}) {
-        const auto &stream = aci.streams[n]; const auto &clock = aci.outputs[n];
+        const auto &stream = aci.streams[n];
+        const auto &clock = aci.outputs[n];
         if (!(stream.control & 1)) continue;
         u32 words = stream.words_to_boundary();
         if (!words && stream.finished && !(stream.status & AC97::ICH::status::fifo_error)) words = 1;
@@ -104,12 +120,15 @@ u64 core::aci_event() const {
 void core::advance_aci(u64 now) {
     if (apu_stopped()) return;
     for (u8 n : {static_cast<u8>(ACI::core::pcm_out), static_cast<u8>(ACI::core::spdif_out)}) {
-        auto &stream = aci.streams[n]; auto &clock = aci.outputs[n];
+        auto &stream = aci.streams[n];
+        auto &clock = aci.outputs[n];
         if (now <= clock.ticks) continue;
-        const u64 elapsed = now - clock.ticks; clock.ticks = now;
+        const u64 elapsed = now - clock.ticks;
+        clock.ticks = now;
         if (!(stream.control & 1) || !(aci_pci.command & 4) || !aci.link.ready()) continue;
         const unsigned __int128 scaled = static_cast<unsigned __int128>(elapsed) * word_rate + clock.fraction;
-        u64 words = static_cast<u64>(scaled / timing_hz); clock.fraction = static_cast<u64>(scaled % timing_hz);
+        u64 words = static_cast<u64>(scaled / timing_hz);
+        clock.fraction = static_cast<u64>(scaled % timing_hz);
         transfer context{*this, n};
         while (words) {
             const u32 count = static_cast<u32>(std::min(words, static_cast<u64>(0x10000)));
@@ -118,7 +137,8 @@ void core::advance_aci(u64 now) {
             // leaves RUN asserted; reaching LVI wraps the shared FIFO instead
             // of stopping like an Intel ICH software-owned descriptor queue.
             if (!stream.consume(count, &context, memory_read, output_words, true)) {
-                apu_fail(access_kind::device_transfer, stream.buffer_address, stream.remaining, 2); return;
+                apu_fail(access_kind::device_transfer, stream.buffer_address, stream.remaining, 2);
+                return;
             }
             words -= count;
         }

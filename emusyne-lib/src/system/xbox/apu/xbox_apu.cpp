@@ -41,29 +41,41 @@ bool core::read(u32 offset, u8 width, u32 &value) {
         return true;
     }
     if (width != 4 || (offset & 3)) return false;
-    if (offset == 0x20010) { value = front_end.free_bytes(); return true; }
+    if (offset == 0x20010) {
+        value = front_end.free_bytes();
+        return true;
+    }
     if ((offset >= 0x3ff00 && offset <= 0x3ff5c) || (offset >= 0x5ff00 && offset <= 0x5ff5c)) {
-        auto &dsp = offset < 0x40000 ? gp : ep; const u32 at = offset & 0xffff;
+        auto &dsp = offset < 0x40000 ? gp : ep;
+        const u32 at = offset & 0xffff;
         if (!dsp.read_host_setup(at, value)) return false;
-        dsp.note_host_access(at, false, value); return true;
+        dsp.note_host_access(at, false, value);
+        return true;
     }
     if ((offset >= 0x30000 && offset < 0x3fffc) || (offset >= 0x50000 && offset < 0x5fffc)) {
-        auto &dsp = offset < 0x40000 ? gp : ep; const u32 at = offset & 0xffff;
+        auto &dsp = offset < 0x40000 ? gp : ep;
+        const u32 at = offset & 0xffff;
         dsp.count_host_access(at, false);
         if (!dsp.read_memory(at, value)) return false;
-        dsp.note_host_access(at, false, value); return true;
+        dsp.note_host_access(at, false, value);
+        return true;
     }
-    if (offset >= 0x202c && offset <= 0x203c) { value = voice_tables[(offset - 0x202c) / 4]; return true; }
+    if (offset >= 0x202c && offset <= 0x203c) {
+        value = voice_tables[(offset - 0x202c) / 4];
+        return true;
+    }
     if ((offset >= 0x3024 && offset <= 0x307c) || (offset >= 0x4024 && offset <= 0x407c)) {
         auto &dsp = offset < 0x4000 ? gp : ep;
         if (!dsp.read_fifo((offset & 0xfff) - 0x24, value)) return false;
-        dsp.note_host_access(0xf000 | (offset & 0xfff), false, value); return true;
+        dsp.note_host_access(0xf000 | (offset & 0xfff), false, value);
+        return true;
     }
     const auto setup = halted_setup(offset);
     if (setup.index >= 0) {
         // Retail clears 201C with an AND-zero RMW before its first write.
         if (!(setup_written & (1u << setup.index)) && offset != 0x201c) return false;
-        value = setup_values[setup.index]; return true;
+        value = setup_values[setup.index];
+        return true;
     }
     if (offset >= reg::voice_list_base && offset < reg::voice_list_end) {
         const auto &list = front_end.voices.lists[(offset - reg::voice_list_base) / 12];
@@ -94,7 +106,9 @@ bool core::read(u32 offset, u8 width, u32 &value) {
         case 0x1324: value = femem_address; return true;
         case 0x1334: value = femem_data; return true;
         case reg::boot_control_1510:
-            boot_control_read = true; value = control_1510; return true;
+            boot_control_read = true;
+            value = control_1510;
+            return true;
         case reg::se_control: value = se_control; return true;
         default: return false;
     }
@@ -104,16 +118,22 @@ bool core::write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
     if (offset >= 0x20000 && offset < 0x22000) return front_end.enqueue(offset - 0x20000, value);
     if ((offset >= 0x3ff00 && offset <= 0x3ff5c) || (offset >= 0x5ff00 && offset <= 0x5ff5c)) {
-        auto &dsp = offset < 0x40000 ? gp : ep; const u32 at = offset & 0xffff;
+        auto &dsp = offset < 0x40000 ? gp : ep;
+        const u32 at = offset & 0xffff;
         dsp.note_host_access(at, true, value);
         return dsp.write_host_setup(at, value);
     }
     if ((offset >= 0x30000 && offset < 0x3fffc) || (offset >= 0x50000 && offset < 0x5fffc)) {
-        auto &dsp = offset < 0x40000 ? gp : ep; const u32 at = offset & 0xffff;
-        dsp.count_host_access(at, true); dsp.note_host_access(at, true, value & 0xffffff);
+        auto &dsp = offset < 0x40000 ? gp : ep;
+        const u32 at = offset & 0xffff;
+        dsp.count_host_access(at, true);
+        dsp.note_host_access(at, true, value & 0xffffff);
         return dsp.write_memory(at, value);
     }
-    if (offset >= 0x202c && offset <= 0x203c) { voice_tables[(offset - 0x202c) / 4] = value; return true; }
+    if (offset >= 0x202c && offset <= 0x203c) {
+        voice_tables[(offset - 0x202c) / 4] = value;
+        return true;
+    }
     if ((offset >= 0x3024 && offset <= 0x307c) || (offset >= 0x4024 && offset <= 0x407c)) {
         auto &dsp = offset < 0x4000 ? gp : ep;
         dsp.note_host_access(0xf000 | (offset & 0xfff), true, value);
@@ -125,7 +145,9 @@ bool core::write(u32 offset, u8 width, u32 value) {
         // Retail does this for 2008 after releasing the front end.
         if ((setup_written & (1u << setup.index)) && value == setup_values[setup.index]) return true;
         if ((front_end.control & reg::fe_method_mode) != reg::fe_halted || value != setup.value) return false;
-        setup_values[setup.index] = value; setup_written |= 1u << setup.index; return true;
+        setup_values[setup.index] = value;
+        setup_written |= 1u << setup.index;
+        return true;
     }
     if (offset >= reg::voice_list_base && offset < reg::voice_list_end) {
         if (value > 0xffff) return false;
@@ -150,18 +172,21 @@ bool core::write(u32 offset, u8 width, u32 value) {
         case reg::trap_force1:
             // Idle-voice trap selection.
             if (value & ~0x8000u) return false;
-            trap_force1 = value; return true;
+            trap_force1 = value;
+            return true;
         case reg::gp_reset: case reg::ep_reset:
             if (offset == reg::ep_reset && value == 3 && ep.reset_control != 3) ep_frames = 0;
             return (offset == reg::gp_reset ? gp : ep).write_reset(value);
         case reg::interrupt_status: __atomic_fetch_and(&interrupt_status, ~(value & reg::supported_events), __ATOMIC_ACQ_REL); return true;
         case reg::interrupt_enable:
             if (value & ~(reg::supported_events | reg::global_interrupt)) return false;
-            interrupt_enable = value; return true;
+            interrupt_enable = value;
+            return true;
         case reg::boot_control_1510:
             // Real retail initialization performs a Boolean bit0 RMW here.
             if (value & ~1u) return false;
-            control_1510 = value; return true;
+            control_1510 = value;
+            return true;
         case reg::fe_control: return front_end.write_control(value);
         case 0x1148: if (value != 1) return false; front_end.setup_1148_written = true; return true;
         case 0x115c: front_end.notify_address = value; return true;
@@ -169,7 +194,8 @@ bool core::write(u32 offset, u8 width, u32 value) {
         case 0x1334: femem_data = value; femem_write_pending = true; return true;
         case reg::se_control:
             if ((value & ~7u) && value != 0x0f) return false;
-            se_control = value; return true;
+            se_control = value;
+            return true;
         default: return false;
     }
 }
@@ -208,7 +234,8 @@ u32 gp_mailbox_word(core &board) {
     const u32 table = board.ram_backing_address(static_cast<u32>(entry));
     if (table > core::ram_size - 4) return ~0u;
     board.apu_settle(table, 4, false);
-    u32 page; std::memcpy(&page, board.ram_data() + table, 4);
+    u32 page;
+    std::memcpy(&page, board.ram_data() + table, 4);
     const u32 address = board.ram_backing_address((page & 0xfffff000) | 0x810);
     return address <= core::ram_size - 4 ? address : ~0u;
 }
@@ -218,7 +245,8 @@ void answer_gp_mailbox(core &board) {
     const u32 address = gp_mailbox_word(board);
     if (address == ~0u) return;
     board.apu_settle(address, 4, false);
-    u32 command; std::memcpy(&command, board.ram_data() + address, 4);
+    u32 command;
+    std::memcpy(&command, board.ram_data() + address, 4);
     if (!command) return;
     ++gp_mailbox_answers;
     const u32 zero = 0;
@@ -226,7 +254,8 @@ void answer_gp_mailbox(core &board) {
 }
 
 bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
-    auto &s = *static_cast<scratch_reader *>(opaque); auto &b = s.board;
+    auto &s = *static_cast<scratch_reader *>(opaque);
+    auto &b = s.board;
     if (!s.dsp.scratch_table) return false;
     while (size) {
         const u32 index = offset >> 12;
@@ -236,13 +265,16 @@ bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
         const u32 table = b.ram_backing_address(static_cast<u32>(entry));
         if (table > core::ram_size - 4) return false;
         b.apu_settle(table, 4, false);
-        u32 page; std::memcpy(&page, b.ram_data() + table, 4);
+        u32 page;
+        std::memcpy(&page, b.ram_data() + table, 4);
         const u32 address = b.ram_backing_address((page & 0xfffff000) | (offset & 4095));
         const u32 length = std::min(size, 4096 - (offset & 4095));
         if (address > core::ram_size - length) return false;
         b.apu_settle(address, length, false);
         std::memcpy(out, b.ram_data() + address, length);
-        offset += length; out += length; size -= length;
+        offset += length;
+        out += length;
+        size -= length;
     }
     return true;
 }
@@ -257,6 +289,7 @@ u64 core::apu_event() const {
 }
 
 u64 core::apu_frame_deadline() const { return frame_deadline(apu); }
+
 u64 core::apu_deadline() const {
     u64 due = apu_host.thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : apu_event();
     if (apu.fe_deadline) due = std::min(due, apu.fe_deadline);
@@ -282,16 +315,24 @@ void core::advance_apu_work(u64 now) {
             return part.begin + static_cast<u64>((scaled + dsp_rate - 1) / dsp_rate);
         };
         for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
-            auto &state = dsp->cpu; auto &part = slices[index++]; part.dsp = dsp;
+            auto &state = dsp->cpu;
+            auto &part = slices[index++];
+            part.dsp = dsp;
             if (dsp->reset_control != 3 || !state.booted || end <= state.observed_ticks) continue;
             if (state.stopped != DSP56300::core::fault::none) return;
-            if (state.anchor_pending) { state.anchor_pending = false; state.observed_ticks = end; }
-            part.begin = state.observed_ticks; part.remainder = state.clock_remainder;
+            if (state.anchor_pending) {
+                state.anchor_pending = false;
+                state.observed_ticks = end;
+            }
+            part.begin = state.observed_ticks;
+            part.remainder = state.clock_remainder;
             const unsigned __int128 scaled = static_cast<unsigned __int128>(end - part.begin) * dsp_rate + part.remainder;
             part.total = state.frame_wait ? 0 : static_cast<u64>(scaled / denominator);
-            state.clock_remainder = static_cast<u64>(scaled % denominator); state.observed_ticks = end;
+            state.clock_remainder = static_cast<u64>(scaled % denominator);
+            state.observed_ticks = end;
             const u64 owed = std::min(part.total, dsp->budget_debt);
-            part.total -= owed; dsp->budget_debt -= owed;
+            part.total -= owed;
+            dsp->budget_debt -= owed;
             part.live = true;
         }
         // The DMA chains are all the two cores see of each other: everything else a core does
@@ -331,7 +372,10 @@ void core::advance_apu_work(u64 now) {
                     }
                     part.dsp->run_tsc += DSP56300::census_ticks() - began;
                     part.done += ran;
-                    if (!ok) { stop(*part.dsp); return false; }
+                    if (!ok) {
+                        stop(*part.dsp);
+                        return false;
+                    }
                     if (part.dsp->cpu.frame_wait) part.total = part.done;
                     chain[index] = part.dsp->dma.starts != starts;
                 }
@@ -343,8 +387,14 @@ void core::advance_apu_work(u64 now) {
                 auto &part = parts[first];
                 chain[first] = false;
                 bool moved;
-                { const jsm::stall::scope timed("APU DMA (a DSP's chain)"); moved = service_apu_dma(*part.dsp, deadline(part, part.done)); }
-                if (!moved) { stop(*part.dsp); return false; }
+                {
+                    const jsm::stall::scope timed("APU DMA (a DSP's chain)");
+                    moved = service_apu_dma(*part.dsp, deadline(part, part.done));
+                }
+                if (!moved) {
+                    stop(*part.dsp);
+                    return false;
+                }
             }
             return true;
         };
@@ -382,7 +432,10 @@ void core::advance_apu_work(u64 now) {
                         // The GP gets the frame the voices rendered the frame before, a frame behind.
                         publish_voice_frame();
                         bool rendered;
-                        { const jsm::stall::scope timed("voice frame"); rendered = process_voice_frame(); }
+                        {
+                            const jsm::stall::scope timed("voice frame");
+                            rendered = process_voice_frame();
+                        }
                         if (!rendered) return;
                         // A trapped idle voice latches the front-end event.
                         apu_irq_changed();
@@ -394,16 +447,20 @@ void core::advance_apu_work(u64 now) {
                 }
                 std::array<slice, 2> starting{};
                 if (frame) for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
-                    auto &part = starting[index++]; part.dsp = dsp;
+                    auto &part = starting[index++];
+                    part.dsp = dsp;
                     if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
-                    dsp->cpu.peripheral_status |= 2; dsp->cpu.frame_wait = false;
+                    dsp->cpu.peripheral_status |= 2;
+                    dsp->cpu.frame_wait = false;
                     dsp->census_second = static_cast<u32>(end / timing_hz);
                     if (dsp->jit) {
                         const jsm::stall::scope timed("DSP frame start (regions in, compiles)");
                         dsp->jit_frame_start();
                     }
                     if (dsp_frame_start && dsp->cpu.booted && dsp->cpu.stopped == DSP56300::core::fault::none) {
-                        part.begin = end; part.at_start = true; part.live = true;
+                        part.begin = end;
+                        part.at_start = true;
+                        part.live = true;
                         part.total = dsp_rate / clocks_per_instruction * (dsp == &apu.gp ? 32 : 256) / 48'000;
                     }
                 }
@@ -440,7 +497,8 @@ bool core::bootstrap_apu() {
     if (on_apu_thread()) return true;
     const u64 due = apu_deadline();
     schedule_deadline(due);
-    cpu.refresh_scheduler_deadline(); return true;
+    cpu.refresh_scheduler_deadline();
+    return true;
 }
 
 void core::switch_dsps(u64 now) {
@@ -456,7 +514,9 @@ void core::switch_dsps(u64 now) {
         bool held = false;
         for (u32 n = 0; n < 2; ++n) if (running(*dsps[n])) {
             dsps[n]->cpu.booted = false;
-            dsp_held[n] = true; dsp_held_boot[n] = dsps[n]->cpu.booted_at; held = true;
+            dsp_held[n] = true;
+            dsp_held_boot[n] = dsps[n]->cpu.booted_at;
+            held = true;
         }
         if (held && first) dsp_held_phase = apu.ep_frames & 7;
         return;
@@ -465,7 +525,11 @@ void core::switch_dsps(u64 now) {
         if ((apu.ep_frames & 7) != dsp_held_phase) return;
         for (u32 n = 0; n < 2; ++n) {
             auto &dsp = *dsps[n];
-            if (dsp_held[n]) { dsp.cpu.booted = true; dsp.cpu.anchor_pending = true; dsp.budget_debt = 0; }
+            if (dsp_held[n]) {
+                dsp.cpu.booted = true;
+                dsp.cpu.anchor_pending = true;
+                dsp.budget_debt = 0;
+            }
             dsp_held[n] = false;
         }
     }
@@ -509,7 +573,10 @@ void core::report_dsp_census() const {
         }
         if (!dsp->ran_instructions) continue;
         u64 hash = 1469598103934665603ull;
-        for (u32 word : dsp->program) { hash ^= word; hash *= 1099511628211ull; }
+        for (u32 word : dsp->program) {
+            hash ^= word;
+            hash *= 1099511628211ull;
+        }
         const DSP56300::JIT::statistics none{}, &s = dsp->jit ? dsp->jit->stats : none;
         std::fprintf(stderr, "[dsp-census] %s: %llu instructions in %.1f guest s (%.2f M a second, %.2f ticks each, %.2f in compiled code), %llu runs, "
                             "%llu compiled (%.1f instructions each, %.0f a second), %llu misses, %llu regions (%llu invalidated, "
@@ -552,7 +619,9 @@ void core::report_dsp_census() const {
         {
             std::string calls;
             for (u32 k = 0; k < s.helpers.size(); ++k) if (s.helpers[k]) {
-                char t[64]; std::snprintf(t, sizeof t, " %s %.0f/s", DSP56300::JIT::helper_names[k], static_cast<f64>(s.helpers[k]) / seconds); calls += t;
+                char t[64];
+                std::snprintf(t, sizeof t, " %s %.0f/s", DSP56300::JIT::helper_names[k], static_cast<f64>(s.helpers[k]) / seconds);
+                calls += t;
             }
             std::vector<std::pair<u32, u64>> words(s.data_words.begin(), s.data_words.end());
             std::sort(words.begin(), words.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
@@ -564,7 +633,9 @@ void core::report_dsp_census() const {
             if (!calls.empty()) std::fprintf(stderr, "[dsp-census] %s helper calls:%s\n", dsp == &apu.gp ? "GP" : "EP", calls.c_str());
             std::string codes;
             for (u32 k = 0; k < s.register_writes.size(); ++k) if (s.register_writes[k]) {
-                char t[40]; std::snprintf(t, sizeof t, " %u:%.0f/s", k, static_cast<f64>(s.register_writes[k]) / seconds); codes += t;
+                char t[40];
+                std::snprintf(t, sizeof t, " %u:%.0f/s", k, static_cast<f64>(s.register_writes[k]) / seconds);
+                codes += t;
             }
             if (!codes.empty())
                 std::fprintf(stderr, "[dsp-census] %s control register writes by code:%s\n", dsp == &apu.gp ? "GP" : "EP", codes.c_str());
@@ -583,11 +654,15 @@ void core::report_dsp_census() const {
                              static_cast<unsigned long long>(mw[n].first & 0xffffff), static_cast<f64>(mw[n].second) / seconds);
         }
 #endif
-        std::string changes; u32 shown = 0;
+        std::string changes;
+        u32 shown = 0;
         for (u32 s = 0; s < dsp->program_changes.size() && shown < 80; ++s) {
             const auto &c = dsp->program_changes[s];
             if (!c[0] && !c[1]) continue;
-            char t[40]; std::snprintf(t, sizeof t, " %u:%u/%u", s, c[0], c[1]); changes += t; ++shown;
+            char t[40];
+            std::snprintf(t, sizeof t, " %u:%u/%u", s, c[0], c[1]);
+            changes += t;
+            ++shown;
         }
         if (!changes.empty())
             std::fprintf(stderr, "[dsp-census] %s program changes by guest second (s:words/regions set aside):%s\n",

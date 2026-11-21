@@ -50,6 +50,7 @@ bool core::start(u32 value, u32 table, void *context,
         if (!write(context, previous_address, (previous_link & 0xffff0000) | handle)) return false;
         ++writes;
     }
-    ++activations; return true;
+    ++activations;
+    return true;
 }
 }

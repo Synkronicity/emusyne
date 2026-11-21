@@ -10,7 +10,10 @@ void surround_node(void *opaque, u32 control, u32 base, u32 size, u32 count, u32
     const u32 format = (control >> 10) & 7, buffer = (control >> 5) & 15;
     const bool channel = (control & 2) && !(control & 1) && buffer == 14 && format == 6 && size == 0x7ff && count == 32 &&
                        offset == 0 && n == 32;
-    if (!channel || tap.nodes >= 6) { tap.nodes = 0; return; }
+    if (!channel || tap.nodes >= 6) {
+        tap.nodes = 0;
+        return;
+    }
     for (u32 k = 0; k < 32; ++k) tap.words[tap.nodes][k] = static_cast<f32>(static_cast<i32>(words[k] << 8) >> 8) / 8388608.0f;
     tap.base[tap.nodes++] = base;
 }
@@ -33,7 +36,11 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
             auto &[x1, x2, y1, y2] = board.apu_host.surround.filter[channel][s];
             for (f64 &x : v) {
                 const f64 y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-                x2 = x1; x1 = x; y2 = y1; y1 = y; x = y;
+                x2 = x1;
+                x1 = x;
+                y2 = y1;
+                y1 = y;
+                x = y;
             }
         }
         for (u32 k = 0; k < 32; ++k) frames[k * 6 + channel] = static_cast<f32>(v[k]);
@@ -50,7 +57,8 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
 void surround_chain_end(void *opaque) {
     auto &board = *static_cast<core *>(opaque);
     auto &tap = board.apu_host.surround;
-    const u32 nodes = tap.nodes; tap.nodes = 0;
+    const u32 nodes = tap.nodes;
+    tap.nodes = 0;
     if (nodes != 6) return;
     const u32 first = *std::min_element(tap.base.begin(), tap.base.end());
     std::array<i32, 6> slot{-1, -1, -1, -1, -1, -1};

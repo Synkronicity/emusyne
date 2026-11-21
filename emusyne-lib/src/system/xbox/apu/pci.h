@@ -13,7 +13,10 @@ struct aci_pci_config {
     bool profile_read{};
     bool read(u8 offset, u32 &value) {
         if (offset >= 0x40) profile_read = true;
-        if (offset >= 0x10 && offset <= 0x18) { value = bars[(offset - 0x10) / 4]; return true; }
+        if (offset >= 0x10 && offset <= 0x18) {
+            value = bars[(offset - 0x10) / 4];
+            return true;
+        }
         switch (offset) {
             case 0x00: value = 0x01b110de; return true;
             case 0x04: value = 0x00b00000 | command; return true;
@@ -26,25 +29,29 @@ struct aci_pci_config {
             default: value = 0; return true;
         }
     }
+
     bool write(u8 offset, u32 value, u32 mask) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         if (offset >= 0x10 && offset <= 0x18) {
             const u8 n = (offset - 0x10) / 4;
             const u32 address_mask = n == 0 ? 0xffffff00 : n == 1 ? 0xffffff80 : 0xfffff000;
-            bars[n] = (merge(bars[n]) & address_mask) | (n < 2 ? 1 : 0); return true;
+            bars[n] = (merge(bars[n]) & address_mask) | (n < 2 ? 1 : 0);
+            return true;
         }
         switch (offset) {
             case 0x00: case 0x08: case 0x0c: case 0x34: case 0x44: return true;
             case 0x04:
                 if (value & mask & 0xfff8) return false;
-                command = merge(command) & 7; return true;
+                command = merge(command) & 7;
+                return true;
             case 0x1c: case 0x20: case 0x24: case 0x28: case 0x2c: case 0x30: case 0x38: return true;
             case 0x3c: interrupt_line = merge(interrupt_line); return true;
             case 0x4c: {
                 const u32 next = merge(control4c), profile = next & ~spdif_irq_enable;
                 // Other fields: settings seen in the hardware dump/Cromwell firmware.
                 if (profile != 0x00010106 && profile != 0x107) return false;
-                control4c = next; return true;
+                control4c = next;
+                return true;
             }
             default: return offset >= 0x40 && !(value & mask);
         }
@@ -71,13 +78,15 @@ struct apu_pci_config {
             default: value = offset >= 0x50 ? 0x00020001 : 0; return true;
         }
     }
+
     bool write(u8 offset, u32 value, u32 mask) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         switch (offset) {
             case 0x00: case 0x08: case 0x0c: case 0x34: case 0x44: return true;
             case 0x04:
                 if (value & mask & 0xfff8) return false;
-                command = merge(command) & 6; return true;
+                command = merge(command) & 6;
+                return true;
             case 0x10: memory_bar = merge(memory_bar) & 0xfff80000; return true;
             case 0x14: case 0x18: case 0x1c: case 0x20: case 0x24:
             case 0x28: case 0x2c: case 0x30: case 0x38: return true;

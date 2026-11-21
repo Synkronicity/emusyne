@@ -15,7 +15,8 @@ struct core {
         u64 words{}, nonzero_words{};
         u32 peak{};
 #endif
-        i16 left{}; bool have_left{};
+        i16 left{};
+        bool have_left{};
     };
     std::array<output_state, 4> outputs;
     // The S/PDIF output's channel status, 17Ch, IEC 60958 consumer bits 0-31: bit 1 non-audio,
@@ -23,7 +24,13 @@ struct core {
     // writes 02000000h, PCM, and 02000002h with the dashboard's Dolby Digital on.
     u32 setup_17c{};
     bool setup_17c_written{};
-    void reset() { link.reset(codec); for (auto &s : streams) s.reset(); setup_17c = 0; setup_17c_written = false; outputs = {}; }
+    void reset() {
+        link.reset(codec);
+        for (auto &s : streams) s.reset();
+        setup_17c = 0;
+        setup_17c_written = false;
+        outputs = {};
+    }
     u32 interrupt_summary() const;
     bool irq(bool spdif_enabled) const;
     // codec at 000, bus master at 100. I/O BARs alias these.

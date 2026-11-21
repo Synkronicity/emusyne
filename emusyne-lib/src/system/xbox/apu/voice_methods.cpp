@@ -40,7 +40,10 @@ bool core::accepts(u32 method, u32 value) {
 bool core::command(u32 method, u32 value, u32 table, void *context,
                    bool (*read)(void *, u64, u32 &), bool (*write)(void *, u64, u32)) {
     if (!accepts(method, value)) return false;
-    if (method == 0x120) { antecedent = value; return true; }
+    if (method == 0x120) {
+        antecedent = value;
+        return true;
+    }
     if (method == 0x124) return start(value, table, context, read, write);
     if (method == 0x128) {
         // VOICE_OFF clears the active bit only; the record stays linked until
@@ -51,7 +54,8 @@ bool core::command(u32 method, u32 value, u32 table, void *context,
         u32 state = 0;
         if (!read(context, address, state)) return false;
         if (!write(context, address, state & ~(1u << 21))) return false;
-        ++writes; return true;
+        ++writes;
+        return true;
     }
     if (method == 0x12c) {
         // VOICE_RELEASE moves both generators to RELEASE and loads their
@@ -65,16 +69,24 @@ bool core::command(u32 method, u32 value, u32 table, void *context,
         state = (state & 0x00ffffffu) | (6u << 28) | (6u << 24);
         count = (((ea_rate & 0xfffu) * 16) & 0xffffu) | ((((ef_rate & 0xfffu) * 16) & 0xffffu) << 16);
         if (!write(context, address + 0x54, state) || !write(context, address + 0x34, count)) return false;
-        writes += 2; return true;
+        writes += 2;
+        return true;
     }
-    if (method == 0x2f8) { selected = static_cast<u16>(value); return true; }
-    if (method == 0x2fc) { locked.set(selected, value != 0); return true; }
+    if (method == 0x2f8) {
+        selected = static_cast<u16>(value);
+        return true;
+    }
+    if (method == 0x2fc) {
+        locked.set(selected, value != 0);
+        return true;
+    }
     const auto target = method == 0x140 ? field{0x54, 0x40000} : destination(method);
     const u64 address = static_cast<u64>(table) + static_cast<u64>(method == 0x140 ? value & 255 : selected) * record_size + target.offset;
     if (!table || (table & 3) || address > 0xfffffffcu || !write) return false;
     u32 old = 0;
     if (target.mask != 0xffffffff && (!read || !read(context, address, old))) return false;
     if (!write(context, address, (old & ~target.mask) | (value & target.mask))) return false;
-    ++writes; return true;
+    ++writes;
+    return true;
 }
 }

@@ -210,7 +210,10 @@ void core::apu_thread_main() {
         u64 done = t.done.load(std::memory_order_relaxed);
         const u64 ahead = t.urgent.load(std::memory_order_acquire) > done ? 1 : step_ticks;
         if (t.failed.load(std::memory_order_relaxed) || stopped.valid || horizon < done + ahead) {
-            static const u32 sleep_us = [] {const char *v=test_env("XBOX_APU_SLEEP");return v ? static_cast<u32>(std::strtoul(v,nullptr,10)) : 0u; }(); // TEMP: a real sleep, not MWAITX
+            static const u32 sleep_us = [] { // TEMP: a real sleep, not MWAITX
+                const char *v = test_env("XBOX_APU_SLEEP");
+                return v ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : 0u;
+            }();
             if (sleep_us) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
             else if (t.wait) {
                 u32 us = 1000;
@@ -238,7 +241,11 @@ void core::apu_thread_main() {
                     if (async) apu_thread_service(reached);
                     step = std::min({until, apu_event(), aci_event()});
                     if (step <= reached) step = until;
-                    if (apu_hold_frame(step)) { held = true; reached_at = reached; break; }
+                    if (apu_hold_frame(step)) {
+                        held = true;
+                        reached_at = reached;
+                        break;
+                    }
                 }
                 advance_apu_work(step);
                 if (apu_stopped()) break;
@@ -276,12 +283,27 @@ bool core::apu_hold_frame(u64 step) {
         h.holding.store(false, std::memory_order_relaxed);
         h.began = 0;
     };
-    if (!halted) { end_hold(); h.spent = false; return false; }
-    if (!h.limit_ms || h.spent || !dynamic.enabled || apu.se_control != 0x0f) { end_hold(); return false; }
+    if (!halted) {
+        end_hold();
+        h.spent = false;
+        return false;
+    }
+    if (!h.limit_ms || h.spent || !dynamic.enabled || apu.se_control != 0x0f) {
+        end_hold();
+        return false;
+    }
     if (step < apu_frame_deadline()) return false;
     const u64 now = dynamic.host.counter();
-    if (!h.began) { h.began = now; h.holding.store(true, std::memory_order_relaxed); return true; }
-    if ((now - h.began) * 1000 >= h.limit_ms * dynamic.host.counter_hz) { end_hold(); h.spent = true; return false; }
+    if (!h.began) {
+        h.began = now;
+        h.holding.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    if ((now - h.began) * 1000 >= h.limit_ms * dynamic.host.counter_hz) {
+        end_hold();
+        h.spent = true;
+        return false;
+    }
     return true;
 }
 
@@ -331,7 +353,8 @@ void core::lock_apu() {
     const u64 began = dynamic.host.counter ? dynamic.host.counter() : 0;
     if (t.lock_mode) t.cpu_wants_lock.store(true, std::memory_order_relaxed); // TEMP XBOX_APU_LOCK=0: unfair
     apu_waiter wait{*this};
-    do wait(); while (t.lock.test_and_set(std::memory_order_acquire));
+    do wait();
+    while (t.lock.test_and_set(std::memory_order_acquire));
     t.cpu_wants_lock.store(false, std::memory_order_relaxed);
     if (began) t.lock_ticks += dynamic.host.counter() - began;
 }
@@ -346,7 +369,10 @@ void core::lock_apu_state() {
     auto &t = apu_host.thread;
     if (!t.enabled) return;
     const bool thread = on_apu_thread();
-    if (t.lock_mode < 2) { if (!thread) lock_apu(); return; } // TEMP XBOX_APU_LOCK=0/1: the one lock
+    if (t.lock_mode < 2) { // TEMP XBOX_APU_LOCK=0/1: the one lock
+        if (!thread) lock_apu();
+        return;
+    }
     if (thread) {
         while (t.state_lock.test_and_set(std::memory_order_acquire)) relax();
         return;
@@ -355,7 +381,8 @@ void core::lock_apu_state() {
     t.contended++;
     const u64 began = dynamic.host.counter ? dynamic.host.counter() : 0;
     apu_waiter wait{*this};
-    do wait(); while (t.state_lock.test_and_set(std::memory_order_acquire));
+    do wait();
+    while (t.state_lock.test_and_set(std::memory_order_acquire));
     if (began) t.lock_ticks += dynamic.host.counter() - began;
 }
 
@@ -363,7 +390,10 @@ void core::unlock_apu_state() {
     auto &t = apu_host.thread;
     if (!t.enabled) return;
     const bool thread = on_apu_thread();
-    if (t.lock_mode < 2) { if (!thread) unlock_apu(); return; } // TEMP XBOX_APU_LOCK=0/1: the one lock
+    if (t.lock_mode < 2) { // TEMP XBOX_APU_LOCK=0/1: the one lock
+        if (!thread) unlock_apu();
+        return;
+    }
     if (!thread) {
         publish_apu_lines(true);
     }
@@ -498,7 +528,10 @@ void core::apu_sync_front_end() {
     const u64 give_up = began ? began + dynamic.host.counter_hz / 200 : 0;
     apu_kick();
     while (__atomic_load_n(&fe.count, __ATOMIC_ACQUIRE) && !t.quit.load(std::memory_order_relaxed) && !apu_stopped()) {
-        if (give_up && dynamic.host.counter() >= give_up) { t.fe_sync_gave_up++; break; }
+        if (give_up && dynamic.host.counter() >= give_up) {
+            t.fe_sync_gave_up++;
+            break;
+        }
         serve_request(*this);
         relax();
     }
@@ -628,7 +661,10 @@ void core::apu_set_async(bool on) {
 }
 
 void core::apu_settle(u32 physical, u32 bytes, bool write) {
-    if (!on_apu_thread()) { settle_pending_ram(physical, bytes, write); return; }
+    if (!on_apu_thread()) {
+        settle_pending_ram(physical, bytes, write);
+        return;
+    }
     if (!cpu.pending_ram(physical, bytes)) return;
     apu_host.thread.request_kinds[0]++;
     APU::host_thread::request_t r{physical, bytes, nullptr, write};
@@ -636,6 +672,7 @@ void core::apu_settle(u32 physical, u32 bytes, bool write) {
 }
 
 void core::apu_store_now(u32 physical, const void *data, u32 bytes) { device_write(physical, data, bytes); }
+
 i32 core::apu_store_kind(u32 physical, u32 bytes) const {
     const u8 watchers = ram_watchers(physical, bytes);
     namespace fm = X86::host_mmu;
@@ -652,9 +689,16 @@ bool core::apu_post_code_store(u32 physical, u32 bytes) {
 }
 
 void core::apu_store(u32 physical, const void *data, u32 bytes) {
-    if (!on_apu_thread()) { apu_store_now(physical, data, bytes); return; }
+    if (!on_apu_thread()) {
+        apu_store_now(physical, data, bytes);
+        return;
+    }
     const i32 kind = apu_store_kind(physical, bytes);
-    if (!kind) { std::memcpy(host_ram_data() + physical, data, bytes); jsm::g_ram_write_log.note(ram_data() + physical, bytes); return; }
+    if (!kind) {
+        std::memcpy(host_ram_data() + physical, data, bytes);
+        jsm::g_ram_write_log.note(ram_data() + physical, bytes);
+        return;
+    }
     apu_host.thread.request_kinds[kind]++;
     if (kind == 3) {
         std::memcpy(host_ram_data() + physical, data, bytes);
@@ -692,7 +736,10 @@ void core::apu_irq_changed() {
 }
 
 void core::apu_fail(access_kind kind, u32 address, u32 value, u8 width) {
-    if (!on_apu_thread()) { fail(kind, address, value, width); return; }
+    if (!on_apu_thread()) {
+        fail(kind, address, value, width);
+        return;
+    }
     if (apu_host.thread.failed.load(std::memory_order_relaxed)) return;
     apu_host.thread.failure = {kind, address, value, width};
     apu_host.thread.failed.store(true, std::memory_order_release);

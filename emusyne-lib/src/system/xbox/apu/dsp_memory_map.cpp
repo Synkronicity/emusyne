@@ -28,7 +28,10 @@ void core::note_past_gp_memory(bool y_space, u32 address) {
 }
 
 bool core::host_logging() {
-    static const bool on = [] {const char *v=std::getenv("EMUSYNE_APU_HOST_LOG");return v && *v && std::strcmp(v,"0")!=0; }();
+    static const bool on = [] {
+        const char *v = std::getenv("EMUSYNE_APU_HOST_LOG");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
     return on;
 }
 
@@ -53,9 +56,14 @@ bool core::write_memory(u32 offset, u32 value) {
     else if (offset >= 0xa000 && offset < 0xe000) {
         auto &word = program[(offset - 0xa000) / 4];
         if (word != value) {
-            word = value; ++program_revision; note_program_change(1, 0);
+            word = value;
+            ++program_revision;
+            note_program_change(1, 0);
             const u32 at = (offset - 0xa000) / 4;
-            if (jit_code[at]) { if (jit_deferring) jit_changed.set(at); else jit_program_changed(at); }
+            if (jit_code[at]) {
+                if (jit_deferring) jit_changed.set(at);
+                else jit_program_changed(at);
+            }
         }
     } else return false;
     return true;
@@ -74,7 +82,12 @@ bool core::write_program(u32 address, u32 value) {
     if (address >= program.size()) return false;
     auto &word = program[address];
     value &= 0xffffff;
-    if (word != value) { word = value; ++program_revision; note_program_change(1, 0); if (jit_code[address]) jit_program_changed(address); }
+    if (word != value) {
+        word = value;
+        ++program_revision;
+        note_program_change(1, 0);
+        if (jit_code[address]) jit_program_changed(address);
+    }
     return true;
 }
 
@@ -82,28 +95,63 @@ bool core::read_data(bool ys, u32 address, u32 &value) const {
     if (ys) {
         if (model == kind::encoder) {
             const u32 a = address & ep_y_decode;
-            if (a < ep_y_ram) { value = y[a]; return true; }
-            if (a >= ep_y_rom && a < ep_y_rom + y_rom.size()) { value = y_rom[a - ep_y_rom]; return true; }
+            if (a < ep_y_ram) {
+                value = y[a];
+                return true;
+            }
+            if (a >= ep_y_rom && a < ep_y_rom + y_rom.size()) {
+                value = y_rom[a - ep_y_rom];
+                return true;
+            }
             return false;
         }
         const u32 a = gp_data_address(true, address);
-        if (a >= 0x800u) { note_past_gp_memory(true, address); value = 0; return true; }
-        value = y[a]; return true;
+        if (a >= 0x800u) {
+            note_past_gp_memory(true, address);
+            value = 0;
+            return true;
+        }
+        value = y[a];
+        return true;
     }
     if (model == kind::general && address < 0xffff80u) {
         const u32 a = gp_data_address(false, address);
-        if (a < mix_alias) { value = x[a]; return true; }
-        if (in_mix_alias(model, a)) { value = mix[a - mix_alias]; return true; }
-        if (a >= 0x1400 && a < 0x1800) { value = mix[a - 0x1400]; return true; }
-        note_past_gp_memory(false, address); value = 0; return true;
+        if (a < mix_alias) {
+            value = x[a];
+            return true;
+        }
+        if (in_mix_alias(model, a)) {
+            value = mix[a - mix_alias];
+            return true;
+        }
+        if (a >= 0x1400 && a < 0x1800) {
+            value = mix[a - 0x1400];
+            return true;
+        }
+        note_past_gp_memory(false, address);
+        value = 0;
+        return true;
     }
-    if (address < 0xc00u) { value = x[address]; return true; }
+    if (address < 0xc00u) {
+        value = x[address];
+        return true;
+    }
     if (address >= 0xffffb0 && address <= 0xffffb2) {
-        value = cpu.processor_control[address - 0xffffb0]; return true;
+        value = cpu.processor_control[address - 0xffffb0];
+        return true;
     }
-    if (address == 0xffffb3) { value = cpu.serial_status; return true; }
-    if (model == kind::encoder && address == 0xffffca) { value = cpu.encoder_control_ca; return true; }
-    if (address == 0xffffc5) { value = cpu.peripheral_status; return true; }
+    if (address == 0xffffb3) {
+        value = cpu.serial_status;
+        return true;
+    }
+    if (model == kind::encoder && address == 0xffffca) {
+        value = cpu.encoder_control_ca;
+        return true;
+    }
+    if (address == 0xffffc5) {
+        value = cpu.peripheral_status;
+        return true;
+    }
     if (address >= 0xffffd4 && address <= 0xffffd7) return read_dma(address, value);
     return false;
 }
@@ -113,30 +161,55 @@ bool core::write_data(bool ys, u32 address, u32 value) {
     if (ys) {
         if (model == kind::encoder) {
             const u32 a = address & ep_y_decode;
-            if (a < ep_y_ram) { y[a] = value; return true; }
+            if (a < ep_y_ram) {
+                y[a] = value;
+                return true;
+            }
             // A write to the ROM is a bus cycle that changes nothing.
             return a >= ep_y_rom && a < ep_y_rom + y_rom.size();
         }
         const u32 a = gp_data_address(true, address);
-        if (a >= 0x800u) { note_past_gp_memory(true, address); return true; }
-        y[a] = value; return true;
+        if (a >= 0x800u) {
+            note_past_gp_memory(true, address);
+            return true;
+        }
+        y[a] = value;
+        return true;
     }
     if (model == kind::general && address < 0xffff80u) {
         const u32 a = gp_data_address(false, address);
-        if (a < mix_alias) { x[a] = value; return true; }
-        if (in_mix_alias(model, a)) { mix[a - mix_alias] = value; return true; }
-        if (a >= 0x1400 && a < 0x1800) { mix[a - 0x1400] = value; return true; }
-        note_past_gp_memory(false, address); return true;
+        if (a < mix_alias) {
+            x[a] = value;
+            return true;
+        }
+        if (in_mix_alias(model, a)) {
+            mix[a - mix_alias] = value;
+            return true;
+        }
+        if (a >= 0x1400 && a < 0x1800) {
+            mix[a - 0x1400] = value;
+            return true;
+        }
+        note_past_gp_memory(false, address);
+        return true;
     }
-    if (address < 0xc00u) { x[address] = value; return true; }
+    if (address < 0xc00u) {
+        x[address] = value;
+        return true;
+    }
     if (address >= 0xffffb0 && address <= 0xffffb2) {
-        cpu.processor_control[address - 0xffffb0] = value; return true;
+        cpu.processor_control[address - 0xffffb0] = value;
+        return true;
     }
-    if (model == kind::encoder && address == 0xffffca) { cpu.encoder_control_ca = value; return true; }
+    if (model == kind::encoder && address == 0xffffca) {
+        cpu.encoder_control_ca = value;
+        return true;
+    }
     // Start-frame: both programs write one here and resume when the
     // APU's next 32-sample frame latches status bit 1.
     if (address == 0xffffc4 && value == 1) {
-        cpu.frame_wait = true; retire_dma(true);
+        cpu.frame_wait = true;
+        retire_dma(true);
         if (host_logging()) {
             if (!host_order.empty() && host_order.back()[0] == 0x7fff0000u) ++host_order.back()[1];
             else if (host_order.size() < 4096) host_order.push_back({0x7fff0000u, 1, static_cast<u32>(host_count)});
@@ -144,7 +217,10 @@ bool core::write_data(bool ys, u32 address, u32 value) {
         return true;
     }
     // DSP interrupt status, including DMA end-of-list.
-    if (address == 0xffffc5) { cpu.peripheral_status &= ~value; return true; }
+    if (address == 0xffffc5) {
+        cpu.peripheral_status &= ~value;
+        return true;
+    }
     if (address >= 0xffffd4 && address <= 0xffffd7) return write_dma(address, value);
     return false;
 }

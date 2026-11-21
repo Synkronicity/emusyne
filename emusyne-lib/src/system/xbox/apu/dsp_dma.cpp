@@ -26,13 +26,17 @@ bool core::write_dma(u32 address, u32 value) {
     switch (address) {
         case 0xffffd4:
             if (value & ~0x7fffu) return false;
-            dma.next = value; dma.pending = true; return started();
+            dma.next = value;
+            dma.pending = true;
+            return started();
         case 0xffffd5:
             if (value & ~0x7fffu) return false;
-            dma.start = value; return true;
+            dma.start = value;
+            return true;
         case 0xffffd7:
             if (value) return false;
-            dma.configuration = value; return true;
+            dma.configuration = value;
+            return true;
         case 0xffffd6:
             switch (value) {
                 case 0: return true;
@@ -54,8 +58,11 @@ bool core::dma_word(u32 address, u32 &value, bool write) {
     // Bit 14 set: no memory. An outward node reads zeros from it: the Dolby EP's loader sets it for
     // the IEC 61937 stuffing, the zero fill around each AC-3 burst on the S/PDIF FIFO, a node with a
     // count and no source.
-    else if (address >= 0x4000 && address < 0x8000) { if (write) return false; value = 0; return true; }
-    else return false;
+    else if (address >= 0x4000 && address < 0x8000) {
+        if (write) return false;
+        value = 0;
+        return true;
+    } else return false;
     return write ? write_memory(host, value) : read_memory(host, value);
 }
 
@@ -74,7 +81,10 @@ bool core::run_dma(void *context, dma_transfer transfer) {
     struct deferred_invalidation {
         core &dsp;
         explicit deferred_invalidation(core &d) : dsp(d) { dsp.jit_deferring = true; }
-        ~deferred_invalidation() { dsp.jit_deferring = false; if (dsp.jit_changed.any()) dsp.jit_program_words_changed(); }
+        ~deferred_invalidation() {
+            dsp.jit_deferring = false;
+            if (dsp.jit_changed.any()) dsp.jit_program_words_changed();
+        }
     } deferred{*this};
     const u64 words_before = dma.words;
     std::bitset<0x4000> visited;
@@ -116,7 +126,9 @@ bool core::run_dma(void *context, dma_transfer transfer) {
                 const u32 part = static_cast<u32>(std::min(static_cast<u64>(length), until));
                 if (!part || address + part > 0x100000000ull ||
                     !transfer(context, fifo_buffer, static_cast<u32>(address), bytes, part, outward)) return false;
-                bytes += part; length -= part; offset += part;
+                bytes += part;
+                length -= part;
+                offset += part;
                 if (f && offset == f->end) offset = f->base;
                 else if (circular && offset == size) offset = 0;
             }
@@ -158,11 +170,13 @@ bool core::run_dma(void *context, dma_transfer transfer) {
                 if (nonzero) ++dma_stats.nonzero[direction][buffer];
             }
 #endif
-            done += n; dma.words += n;
+            done += n;
+            dma.words += n;
             if (f) f->current = static_cast<u32>(offset);
         }
         if (!f && (control & 16)) {
-            u32 writeback = static_cast<u32>(offset); if (!dma_word(node + 4, writeback, true)) return false;
+            u32 writeback = static_cast<u32>(offset);
+            if (!dma_word(node + 4, writeback, true)) return false;
         }
         if (parameter_block && skip_ac3_encoder && model == kind::encoder) {
             u32 length = 0, encode = 0;
@@ -174,10 +188,12 @@ bool core::run_dma(void *context, dma_transfer transfer) {
                                              "output, which the host does not play");
             }
         }
-        dma.next = d[0]; ++dma.nodes;
+        dma.next = d[0];
+        ++dma.nodes;
     }
     if (observer.chain_end) observer.chain_end(observer.opaque);
-    dma.pending = false; dma.in_flight = true;
+    dma.pending = false;
+    dma.in_flight = true;
     dma.done_at = cpu.instructions + std::max<u64>(1, dma.words - words_before);
     return true;
 }

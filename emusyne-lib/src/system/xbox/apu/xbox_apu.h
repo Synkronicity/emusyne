@@ -55,8 +55,24 @@ struct core {
 #if XBOX_BOOT_DIAG
         voice_stats = {};
 #endif
-        sample_counter = 0; sample_ticks = sample_remainder = 0; ep_frames = 0; front_end.reset(); gp.reset(); ep.reset(); voice_output = {}; voice_output_ready = false; voice_tables = {}; setup_values = {}; setup_written = 0; boot_control_read = false; se_control = interrupt_status = interrupt_enable = control_1510 = trap_force1 = 0; femem_address = femem_data = 0; femem_write_pending = false; fe_deadline = 0;
+        sample_counter = 0;
+        sample_ticks = sample_remainder = 0;
+        ep_frames = 0;
+        front_end.reset();
+        gp.reset();
+        ep.reset();
+        voice_output = {};
+        voice_output_ready = false;
+        voice_tables = {};
+        setup_values = {};
+        setup_written = 0;
+        boot_control_read = false;
+        se_control = interrupt_status = interrupt_enable = control_1510 = trap_force1 = 0;
+        femem_address = femem_data = 0;
+        femem_write_pending = false;
+        fe_deadline = 0;
     }
+
     bool irq() const { return (interrupt_enable & reg::global_interrupt) && (__atomic_load_n(&interrupt_status, __ATOMIC_ACQUIRE) & interrupt_enable & reg::supported_events); }
     bool read(u32 offset, u8 width, u32 &value);
     bool write(u32 offset, u8 width, u32 value);

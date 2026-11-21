@@ -47,6 +47,7 @@ f32 floor1(f32 v) {
 
 // The 128-byte voice record (32 dwords).
 u32 get(const std::array<u32, 32> &r, u32 byte, u32 shift, u32 mask) { return (r[byte / 4] >> shift) & mask; }
+
 void set(std::array<u32, 32> &r, u32 byte, u32 shift, u32 mask, u32 value) {
     r[byte / 4] = (r[byte / 4] & ~(mask << shift)) | ((value & mask) << shift);
 }
@@ -80,40 +81,63 @@ f64 step_envelope(std::array<u32, 32> &r, bool a) {
     const auto count = [&] { return get(r, 0x34, count_shift, 0xffff); };
     const auto set_count = [&](u32 v) { set(r, 0x34, count_shift, 0xffff, v); };
     const auto set_cur = [&](u32 v) { set(r, 0x54, cur_shift, 0xf, v); };
-    const auto level = [&](f64 units) {set(r,lvl_byte,24,0xff,std::min(255u,static_cast<u32>(units)/8));return units/2048.0; };
+    const auto level = [&](f64 units) {
+        set(r, lvl_byte, 24, 0xff, std::min(255u, static_cast<u32>(units) / 8));
+        return units / 2048.0;
+    };
     switch (cur) {
         case 0: // OFF
-            set_count(0); return level(a ? 2048.0 : 0.0);
+            set_count(0);
+            return level(a ? 2048.0 : 0.0);
         case 1: { // DELAY
             u32 c = count();
-            if (c == 0) set_cur(2); else --c;
-            set_count(c); return level(0.0);
+            if (c == 0) set_cur(2);
+            else --c;
+            set_count(c);
+            return level(0.0);
         }
         case 2: { // ATTACK
             const u32 c = std::min(count() + 1, 0xffffu);
             const f64 units = attack_rate == 0 ? 2048.0 : std::min(2048.0, std::floor(2048.0 * static_cast<f64>(c) / static_cast<f64>(attack_rate * 16)));
-            if (attack_rate == 0 || c >= attack_rate * 16) { set_cur(3); set_count(hold_time * 16); }
-            else set_count(c);
+            if (attack_rate == 0 || c >= attack_rate * 16) {
+                set_cur(3);
+                set_count(hold_time * 16);
+            } else set_count(c);
             return level(units);
         }
         case 3: { // HOLD
             u32 c = count();
-            if (c == 0) set_cur(4); else --c;
-            set_count(c); return level(2048.0);
+            if (c == 0) set_cur(4);
+            else --c;
+            set_count(c);
+            return level(2048.0);
         }
         case 4: { // DECAY
-            if (decay_rate == 0) { set_cur(5); set_count(0); return level(2048.0); }
+            if (decay_rate == 0) {
+                set_cur(5);
+                set_count(0);
+                return level(2048.0);
+            }
             const u32 c = std::min(count() + 1, 0xffffu);
             f64 units = std::floor(2048.0 * std::exp(-static_cast<f64>(c) / static_cast<f64>(2 * decay_rate)));
-            if (units <= sustain) { units = sustain; set_cur(5); set_count(0); }
-            else set_count(c);
+            if (units <= sustain) {
+                units = sustain;
+                set_cur(5);
+                set_count(0);
+            } else set_count(c);
             return level(units);
         }
         case 5: // SUSTAIN
-            set_count(0); set(r, lvl_byte, 24, 0xff, sustain_level); return sustain / 2048.0;
+            set_count(0);
+            set(r, lvl_byte, 24, 0xff, sustain_level);
+            return sustain / 2048.0;
         case 6: { // RELEASE
             const u32 c = count(), t = release_rate * 16 > c ? release_rate * 16 - c : 0;
-            if (release_rate == 0 || t >= release_rate * 15) { set_cur(7); set_count(0); return 0.0; }
+            if (release_rate == 0 || t >= release_rate * 15) {
+                set_cur(7);
+                set_count(0);
+                return 0.0;
+            }
             set_count(c ? c - 1 : 0);
             const f64 start = static_cast<f64>(get(r, lvl_byte, 24, 0xff)) * 8.0;
             const f64 fall = std::floor(start * std::exp(-static_cast<f64>(t) / static_cast<f64>(2 * release_rate)));
@@ -142,7 +166,10 @@ lfo_bend step_lfos(const std::array<u32, 32> &r, voice_state &state) {
     }
     std::array<f32, 2> value{};
     for (u32 k = 0; k < 2; ++k) {
-        if (state.lfo_wait[k]) { --state.lfo_wait[k]; continue; }
+        if (state.lfo_wait[k]) {
+            --state.lfo_wait[k];
+            continue;
+        }
         state.lfo_phase[k] = static_cast<u16>(state.lfo_phase[k] + ((deltas >> (k ? 22 : 12)) & 0x3ff));
         const i32 p = state.lfo_phase[k];
         value[k] = static_cast<f32>(p < 0x4000 ? p : p < 0xc000 ? 0x8000 - p : p - 0x10000) / 16384.0f;
@@ -181,18 +208,21 @@ u64 exponential(f64 x) {
 // this frame's across the frame in its log form, as the gains do: pitch 0 to -1000h advanced the
 // cursor 23 samples on that frame, the sum of 2^(-n/32).
 u64 cursor_step(f64 pitch) { return static_cast<u64>(std::exp2(pitch / 4096.0) * 65536.0); }
+
 void cursor_steps(voice_state &state, f64 pitch, std::array<u64, 32> &steps) {
     const f64 from = state.pitched ? static_cast<f64>(state.pitch) : pitch;
     if (from == pitch) steps.fill(cursor_step(pitch));
     else for (u32 n = 0; n < 32; ++n) steps[n] = cursor_step(from + (pitch - from) * static_cast<f64>(n) / 32.0);
-    state.pitch = static_cast<f32>(pitch); state.pitched = true;
+    state.pitch = static_cast<f32>(pitch);
+    state.pitched = true;
 }
 
 // A 24-bit sample fills its 32-bit container's top three bytes, as a 32-bit one does: the GP writes
 // the samples DirectSound plays through 24-bit voices with DMA format 2, the 24-bit word in the top
 // three bytes.
 i32 pcm_value(const u8 *data, u32 bytes, u32 format) {
-    u32 value = 0; for (u32 k = 0; k < bytes; ++k) value |= static_cast<u32>(data[k]) << (k * 8);
+    u32 value = 0;
+    for (u32 k = 0; k < bytes; ++k) value |= static_cast<u32>(data[k]) << (k * 8);
     switch (format) {
         case 0: return (static_cast<i32>(value) - 128) << 16;
         case 1: return static_cast<i32>(static_cast<i16>(value)) << 8;
@@ -235,7 +265,8 @@ struct adpcm_block {
                 samples[n][ch] = static_cast<i16>(predictor);
             }
         }
-        block = wanted; return true;
+        block = wanted;
+        return true;
     }
 };
 struct voice_frame {
@@ -305,7 +336,10 @@ void interpolate(voice_frame &out, const std::array<std::array<taps8, 32>, 2> &t
                  const std::array<f32, 32> &fraction, u32 played) {
     const auto &steps = lagrange_steps();
     for (u32 ch = 0; ch < out.channels; ++ch) for (u32 n = 0; n < 32; ++n) {
-        if (n >= played) { out.samples[ch][n] = 0.0f; continue; }
+        if (n >= played) {
+            out.samples[ch][n] = 0.0f;
+            continue;
+        }
         const auto &t = taps[ch][n];
         out.samples[ch][n] = fraction[n] == 0.0f ? t[3] : lagrange(steps, t.data(), fraction[n]);
     }
@@ -317,7 +351,10 @@ void interpolate_window(voice_frame &out, const source_window &window, const std
                         const std::array<f32, 32> &fraction, u32 played) {
     const auto &steps = lagrange_steps();
     for (u32 ch = 0; ch < out.channels; ++ch) for (u32 n = 0; n < 32; ++n) {
-        if (n >= played) { out.samples[ch][n] = 0.0f; continue; }
+        if (n >= played) {
+            out.samples[ch][n] = 0.0f;
+            continue;
+        }
         const f32 *t = window[ch].data() + base[n];
         out.samples[ch][n] = fraction[n] == 0.0f ? t[3] : lagrange(steps, t, fraction[n]);
     }
@@ -354,10 +391,13 @@ struct adpcm_stream_cache {
     u32 victim{};
     const adpcm_block *load(void *context, sample_reader physical, u64 at, u32 channels) {
         for (u32 n = 0; n < 2; ++n) if (address[n] == at) return &blocks[n];
-        const u32 n = victim; victim ^= 1;
-        blocks[n].block = ~0u; address[n] = ~0ull;
+        const u32 n = victim;
+        victim ^= 1;
+        blocks[n].block = ~0u;
+        address[n] = ~0ull;
         if (!blocks[n].load(context, physical, at, 0, channels)) return nullptr;
-        address[n] = at; return &blocks[n];
+        address[n] = at;
+        return &blocks[n];
     }
 };
 enum class stream_at { sample, dry, bad };
@@ -366,15 +406,26 @@ struct held_page {
     const u8 *bytes{};
     const u8 *at(void *context, page_map map, u64 address, u32 n) {
         if (!map || (address & 4095) + n > 4096) return nullptr;
-        if ((address >> 12) != page) { page = address >> 12; bytes = map(context, page << 12); }
+        if ((address >> 12) != page) {
+            page = address >> 12;
+            bytes = map(context, page << 12);
+        }
         return bytes ? bytes + (address & 4095) : nullptr;
     }
 };
 bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sample_reader physical, page_map map,
                     u32 ssl_table, u8 &done) {
-    out.record = job.record; out.state = *job.state; out.ended = false; out.audible = false; out.filtered = false; out.peq = false;
-    out.three_d = job.three_d; out.spatial = false; out.i3dl2 = false;
-    auto &record = out.record; auto &state = out.state;
+    out.record = job.record;
+    out.state = *job.state;
+    out.ended = false;
+    out.audible = false;
+    out.filtered = false;
+    out.peq = false;
+    out.three_d = job.three_d;
+    out.spatial = false;
+    out.i3dl2 = false;
+    auto &record = out.record;
+    auto &state = out.state;
     const u32 fmt = record[1], format = (fmt >> 28) & 3, container = fmt >> 30;
     const u32 channels = (fmt & 0x08000000) ? 2 : 1, stride = ((fmt >> 16) & 31) + 1;
     const u32 bytes = container == 0 ? 1 : container == 1 ? 2 : container == 3                                  ? 4 : 0;
@@ -384,7 +435,11 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
        (format == 0 && bytes != 1) || (format == 1 && bytes != 2) || (format >= 2 && bytes != 4))) ||
        (fmt & 0x04200000)) return false;
     out.channels = channels;
-    if (((record[0x54 / 4] >> 28) & 0xf) == 7) { set(record, 0x54, 21, 1, 0); out.ended = true; return true; }
+    if (((record[0x54 / 4] >> 28) & 0xf) == 7) {
+        set(record, 0x54, 21, 1, 0);
+        out.ended = true;
+        return true;
+    }
     const auto list_base = [&](u32 list) { return (record[(list ? 0x5c : 0x20) / 4] >> 8) & 0xffff; };
     const auto list_count = [&](u32 list) { return record[(list ? 0x5c : 0x20) / 4] & 0xff; };
     held_page table_page, sample_page;
@@ -392,8 +447,13 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
         const u64 at = static_cast<u64>(ssl_table) + static_cast<u64>(page) * 8;
         std::array<u8, 8> raw{};
         const u8 *bytes = table_page.at(context, map, at, 8);
-        if (!bytes) { if (!physical(context, at, raw.data(), 8)) return false; bytes = raw.data(); }
-        u32 length; std::memcpy(&segment.address, bytes, 4); std::memcpy(&length, bytes + 4, 4);
+        if (!bytes) {
+            if (!physical(context, at, raw.data(), 8)) return false;
+            bytes = raw.data();
+        }
+        u32 length;
+        std::memcpy(&segment.address, bytes, 4);
+        std::memcpy(&length, bytes + 4, 4);
         segment.samples = length & 0xffff;
         return ((length >> 16) & 3) == container && (((length >> 23) & 1) ? 2u : 1u) == channels && ((length >> 18) & 31) + 1 == stride;
     };
@@ -406,13 +466,15 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
             if (c.segment >= list_count(c.list)) {
                 if (!list_count(c.list)) return stream_at::dry;
                 if (finished) *finished |= static_cast<u8>(1u << c.list);
-                c.list ^= 1; c.segment = 0;
+                c.list ^= 1;
+                c.segment = 0;
                 if (!list_count(c.list) || (finished && (*finished >> c.list) & 1)) return stream_at::dry;
                 continue;
             }
             if (!entry(list_base(c.list) + c.segment, segment)) return stream_at::bad;
             if (c.index < segment.samples) return stream_at::sample;
-            c.index -= segment.samples; ++c.segment;
+            c.index -= segment.samples;
+            ++c.segment;
         }
         return stream_at::bad;
     };
@@ -422,17 +484,24 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
         if (adpcm) { // a 16-bit sample, in the voice's 24-bit range as a PCM16 voice's
             const adpcm_block *block = adpcm_cache.load(context, physical, static_cast<u64>(segment.address) + static_cast<u64>(index / 64) * 36 * channels, channels);
             if (!block) return false;
-            value = static_cast<f32>(static_cast<i32>(block->samples[index % 64][ch]) << 8); return true;
+            value = static_cast<f32>(static_cast<i32>(block->samples[index % 64][ch]) << 8);
+            return true;
         }
         const u64 address = static_cast<u64>(segment.address) + static_cast<u64>(index) * frame_bytes + ch * bytes;
         std::array<u8, 4> raw{};
         const u8 *data = sample_page.at(context, map, address, bytes);
-        if (!data) { if (!physical(context, address, raw.data(), bytes)) return false; data = raw.data(); }
-        value = static_cast<f32>(pcm_value(data, bytes, format)); return true;
+        if (!data) {
+            if (!physical(context, address, raw.data(), bytes)) return false;
+            data = raw.data();
+        }
+        value = static_cast<f32>(pcm_value(data, bytes, format));
+        return true;
     };
     const voice_controls controls = step_controls(record, state);
-    out.amplitude = controls.ea; out.lfo_attenuation = controls.lfo.attenuation;
-    std::array<u64, 32> steps; cursor_steps(state, controls.pitch, steps);
+    out.amplitude = controls.ea;
+    out.lfo_attenuation = controls.lfo.attenuation;
+    std::array<u64, 32> steps;
+    cursor_steps(state, controls.pitch, steps);
     const cursor from{state.ssl_list & 1u, record[0x24 / 4] & 0xff, record[0x58 / 4] & 0xffffff};
     cursor c = from;
     u32 phase = state.phase;
@@ -446,16 +515,24 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
         if (at == stream_at::bad) return false;
         if (at == stream_at::dry) {
             played = n;
-            if (persist) { c.index = 0; phase = 0; }
-            else { set(record, 0x54, 21, 1, 0); out.ended = true; }
+            if (persist) {
+                c.index = 0;
+                phase = 0;
+            } else {
+                set(record, 0x54, 21, 1, 0);
+                out.ended = true;
+            }
             break;
         }
         offset[n] = static_cast<u32>(travelled);
         fraction[n] = static_cast<f32>(phase) * (1.0f / 65536.0f);
         const u64 position = static_cast<u64>(phase) + steps[n];
-        c.index += static_cast<u32>(position >> 16); travelled += position >> 16; phase = static_cast<u32>(position & 0xffff);
+        c.index += static_cast<u32>(position >> 16);
+        travelled += position >> 16;
+        phase = static_cast<u32>(position & 0xffff);
     }
-    std::array<u32, 32 * 8 + 3> wanted; u32 count = 0;
+    std::array<u32, 32 * 8 + 3> wanted;
+    u32 count = 0;
     std::array<u32, 33> first{};
     i64 unlisted = 0;
     const auto list = [&](i64 from, i64 to) {
@@ -469,19 +546,27 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
     if (!out.ended) first[32] = list(static_cast<i64>(travelled) - 3, static_cast<i64>(travelled) - 1);
     std::array<std::array<f32, 32 * 8 + 3>, 2> values;
     {
-        cursor w = from; u64 at = 0; bool dry = false; u8 walked = 0;
-        ssl_segment segment; bool in_segment = false;
+        cursor w = from;
+        u64 at = 0;
+        bool dry = false;
+        u8 walked = 0;
+        ssl_segment segment;
+        bool in_segment = false;
         std::array<f32, 2> last{state.past[0][2], state.past[1][2]};
         for (u32 i = 0; i < count; ++i) {
             if (!dry) {
-                w.index += wanted[i] - static_cast<u32>(at); at = wanted[i];
+                w.index += wanted[i] - static_cast<u32>(at);
+                at = wanted[i];
                 if (!in_segment || w.index >= segment.samples) {
                     const stream_at where = seek(w, segment, &walked);
                     if (where == stream_at::bad) return false;
                     in_segment = where == stream_at::sample;
                 }
                 if (in_segment) {
-                    for (u32 ch = 0; ch < channels; ++ch) { if (!fetch(segment, w.index, ch, values[ch][i])) return false; last[ch] = values[ch][i]; }
+                    for (u32 ch = 0; ch < channels; ++ch) {
+                        if (!fetch(segment, w.index, ch, values[ch][i])) return false;
+                        last[ch] = values[ch][i];
+                    }
                     continue;
                 }
                 dry = true;
@@ -528,15 +613,26 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
     record[0x24 / 4] = (record[0x24 / 4] & 0xff000000) | (list_base(c.list) << 8) | (c.segment & 0xff);
     record[0x58 / 4] = (record[0x58 / 4] & 0xff000000) | (c.index & 0xffffff);
     for (u32 list = 0; list < 2; ++list) if ((done >> list) & 1) record[(list ? 0x5c : 0x20) / 4] &= ~0xffu;
-    state.phase = static_cast<u16>(phase); state.ssl_list = static_cast<u8>(c.list); state.past = past;
-    out.played = played; out.audible = played != 0;
+    state.phase = static_cast<u16>(phase);
+    state.ssl_list = static_cast<u8>(c.list);
+    state.past = past;
+    out.played = played;
+    out.audible = played != 0;
     return true;
 }
 
 bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reader read) {
-    out.record = job.record; out.state = *job.state; out.ended = false; out.audible = false; out.filtered = false; out.peq = false;
-    out.three_d = job.three_d; out.spatial = false; out.i3dl2 = false;
-    auto &record = out.record; auto &state = out.state;
+    out.record = job.record;
+    out.state = *job.state;
+    out.ended = false;
+    out.audible = false;
+    out.filtered = false;
+    out.peq = false;
+    out.three_d = job.three_d;
+    out.spatial = false;
+    out.i3dl2 = false;
+    auto &record = out.record;
+    auto &state = out.state;
     const u32 fmt = record[1], format = (fmt >> 28) & 3, container = fmt >> 30;
     const u32 channels = (fmt & 0x08000000) ? 2 : 1, stride = ((fmt >> 16) & 31) + 1;
     const u32 bytes = container == 0 ? 1 : container == 1 ? 2 : container == 3                                  ? 4 : 0;
@@ -554,10 +650,16 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
     if (loop > end) return false;
     // An amplitude envelope that has finished its release turns the voice off, as does a one-shot
     // cursor already past its buffer (its end moved below it).
-    if (((record[0x54 / 4] >> 28) & 0xf) == 7 || (cursor > end && !looping)) { set(record, 0x54, 21, 1, 0); out.ended = true; return true; }
+    if (((record[0x54 / 4] >> 28) & 0xf) == 7 || (cursor > end && !looping)) {
+        set(record, 0x54, 21, 1, 0);
+        out.ended = true;
+        return true;
+    }
     const voice_controls controls = step_controls(record, state);
-    out.amplitude = controls.ea; out.lfo_attenuation = controls.lfo.attenuation;
-    std::array<u64, 32> steps; cursor_steps(state, controls.pitch, steps);
+    out.amplitude = controls.ea;
+    out.lfo_attenuation = controls.lfo.attenuation;
+    std::array<u64, 32> steps;
+    cursor_steps(state, controls.pitch, steps);
     // The cursor is 16.16: its fraction carries from frame to frame, and a loop keeps it. Past a
     // one-shot's end the resampler reads silence.
     const u32 start = std::min(cursor, end), span = end - loop + 1;
@@ -573,19 +675,28 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
     u32 played = 32;
     for (u32 n = 0; n < 32; ++n) {
         if (!looping && static_cast<u64>(start) + (walk >> 16) > end) {
-            played = n; set(record, 0x54, 21, 1, 0); out.ended = true; break;
+            played = n;
+            set(record, 0x54, 21, 1, 0);
+            out.ended = true;
+            break;
         }
         offset[n] = static_cast<u32>(walk >> 16);
         fraction[n] = static_cast<f32>(walk & 0xffff) * (1.0f / 65536.0f);
         walk += steps[n];
     }
     const u64 travelled = walk >> 16;
-    if (!looping && !out.ended && static_cast<u64>(start) + travelled > end) { set(record, 0x54, 21, 1, 0); out.ended = true; }
+    if (!looping && !out.ended && static_cast<u64>(start) + travelled > end) {
+        set(record, 0x54, 21, 1, 0);
+        out.ended = true;
+    }
     i64 low = std::numeric_limits<i64>::max(), high = -1;
     const auto note = [&](i64 path) {
         if (path < 0) return;
         const i64 at = sample_at(static_cast<u64>(path));
-        if (at >= 0) { low = std::min(low, at); high = std::max(high, at); }
+        if (at >= 0) {
+            low = std::min(low, at);
+            high = std::max(high, at);
+        }
     };
     const i64 first_path = played ? static_cast<i64>(offset[0]) - 3 : static_cast<i64>(travelled) - 3;
     i64 last_path = played ? static_cast<i64>(offset[played - 1]) + 4 : first_path - 1;
@@ -615,17 +726,28 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
         }
     }
     const auto value = [&](u32 ch, i64 path, f32 &v) {
-        if (path < 0) { v = state.past[ch][3 + path]; return true; }
+        if (path < 0) {
+            v = state.past[ch][3 + path];
+            return true;
+        }
         const i64 at = sample_at(static_cast<u64>(path));
-        if (at < 0) { v = 0.0f; return true; }
+        if (at < 0) {
+            v = 0.0f;
+            return true;
+        }
         if (adpcm) {
             auto &block = blocks[(at / 64) & 1];
             if (!block.load(context, read, base, static_cast<u32>(at / 64), channels)) return false;
-            v = static_cast<f32>(static_cast<i32>(block.samples[at % 64][ch]) << 8); return true;
+            v = static_cast<f32>(static_cast<i32>(block.samples[at % 64][ch]) << 8);
+            return true;
         }
-        if (whole) { v = converted[ch][at - low]; return true; }
+        if (whole) {
+            v = converted[ch][at - low];
+            return true;
+        }
         if (!read(context, base + static_cast<u64>(at) * frame_bytes + ch * bytes, raw.data(), bytes)) return false;
-        v = static_cast<f32>(pcm_value(raw.data(), bytes, format)); return true;
+        v = static_cast<f32>(pcm_value(raw.data(), bytes, format));
+        return true;
     };
     std::array<std::array<f32, 3>, 2> past{};
     if (windowed) {
@@ -651,8 +773,10 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
     const u64 at = looping ? static_cast<u64>(sample_at(travelled)) : static_cast<u64>(start) + travelled;
     record[0x58 / 4] = (record[0x58 / 4] & 0xff000000) | (static_cast<u32>(at) & 0xffffff);
     record[0x5c / 4] = (record[0x5c / 4] & 0xff000000) | end;
-    state.phase = static_cast<u16>(walk); state.past = past;
-    out.played = played; out.audible = played != 0;
+    state.phase = static_cast<u16>(walk);
+    state.past = past;
+    out.played = played;
+    out.audible = played != 0;
     return true;
 }
 
@@ -665,7 +789,9 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
 // at full. The coefficient moves from the last frame's to this frame's across the frame, a
 // straight line in f.
 void finish_source(voice_frame &out, const voice_controls &controls) {
-    auto &record = out.record; auto &state = out.state; const u32 channels = out.channels;
+    auto &record = out.record;
+    auto &state = out.state;
+    const u32 channels = out.channels;
     // Filter mode: 0 bypass, 1 DLS2, 2 ParaEQ, 3 DLS2 and ParaEQ (a stereo voice bypasses mode 3).
     // A 3D voice's modes add the I3DL2 filter instead: 1 DLS2 and I3DL2, 2 ParaEQ and I3DL2, 3 I3DL2
     // alone.
@@ -706,7 +832,8 @@ void finish_source(voice_frame &out, const voice_controls &controls) {
             out.peq_f[ch] = coefficient(word);
             out.peq_f_from[ch] = state.peq_set ? state.peq_f[ch] : out.peq_f[ch];
             state.peq_f[ch] = out.peq_f[ch];
-            out.peq_q[ch] = q; out.peq_g[ch] = static_cast<f32>(static_cast<i16>(word >> 16)) / 8192.0f * q;
+            out.peq_q[ch] = q;
+            out.peq_g[ch] = static_cast<f32>(static_cast<i16>(word >> 16)) / 8192.0f * q;
         }
     }
     state.peq_set = peq;
@@ -767,8 +894,14 @@ void run_filters(std::span<filter_lane> lanes) {
         if (width < 8) for (auto &step : x) std::fill(step.begin() + width, step.end(), 0.0f);
         for (size_t lane = 0; lane < width; ++lane) {
             const auto &l = lanes[at + lane];
-            f_from[lane] = l.f_from; f_to[lane] = l.f; q[lane] = l.q; low[lane] = *l.low; band[lane] = *l.band;
-            keep_low[lane] = l.peaking ? 0.0f : 1.0f; keep_x[lane] = l.peaking ? 1.0f : 0.0f; band_gain[lane] = l.peaking ? l.band_gain : 0.0f;
+            f_from[lane] = l.f_from;
+            f_to[lane] = l.f;
+            q[lane] = l.q;
+            low[lane] = *l.low;
+            band[lane] = *l.band;
+            keep_low[lane] = l.peaking ? 0.0f : 1.0f;
+            keep_x[lane] = l.peaking ? 1.0f : 0.0f;
+            band_gain[lane] = l.peaking ? l.band_gain : 0.0f;
             for (u32 n = 0; n < 32; ++n) x[n][lane] = l.samples[n];
         }
         const auto load = [](const f32 *p) { return *reinterpret_cast<const f32x4 *>(p); };
@@ -782,16 +915,21 @@ void run_filters(std::span<filter_lane> lanes) {
             const f32x4 f0 = fa0 + fd0 * along[n], f1 = fa1 + fd1 * along[n];
             const f32x4 d0 = min4(q0, 3.0f - 2.0f * f0), d1 = min4(q1, 3.0f - 2.0f * f1);
             const f32x4 high0 = round16(in0 - low0 - d0 * band0), high1 = round16(in1 - low1 - d1 * band1);
-            band0 = round16(band0 + f0 * high0); band1 = round16(band1 + f1 * high1);
-            low0 = round16(low0 + f0 * band0); low1 = round16(low1 + f1 * band1);
+            band0 = round16(band0 + f0 * high0);
+            band1 = round16(band1 + f1 * high1);
+            low0 = round16(low0 + f0 * band0);
+            low1 = round16(low1 + f1 * band1);
             *reinterpret_cast<f32x4 *>(&x[n][0]) = kl0 * low0 + kx0 * round16(in0 + g0 * band0);
             *reinterpret_cast<f32x4 *>(&x[n][4]) = kl1 * low1 + kx1 * round16(in1 + g1 * band1);
         }
-        *reinterpret_cast<f32x4 *>(&low[0]) = low0; *reinterpret_cast<f32x4 *>(&low[4]) = low1;
-        *reinterpret_cast<f32x4 *>(&band[0]) = band0; *reinterpret_cast<f32x4 *>(&band[4]) = band1;
+        *reinterpret_cast<f32x4 *>(&low[0]) = low0;
+        *reinterpret_cast<f32x4 *>(&low[4]) = low1;
+        *reinterpret_cast<f32x4 *>(&band[0]) = band0;
+        *reinterpret_cast<f32x4 *>(&band[4]) = band1;
         for (size_t lane = 0; lane < width; ++lane) {
             const auto &l = lanes[at + lane];
-            *l.low = low[lane]; *l.band = band[lane];
+            *l.low = low[lane];
+            *l.band = band[lane];
             for (u32 n = 0; n < 32; ++n) l.samples[n] = x[n][lane];
         }
     }
@@ -825,7 +963,8 @@ void hrtf(voice_frame &frame, const std::array<u8, 64> &entry) {
     const f32 delay = static_cast<f32>(static_cast<i16>(static_cast<u16>(entry[62] | (entry[63] << 8)))) / 512.0f;
     auto &state = frame.state;
     const bool moving = state.hrtf_set && (state.hrtf_taps != taps || state.hrtf_delay != delay);
-    const auto from = state.hrtf_taps; const f32 from_delay = state.hrtf_delay;
+    const auto from = state.hrtf_taps;
+    const f32 from_delay = state.hrtf_delay;
     auto &history = state.hrtf_history;
     constexpr u32 kept = std::tuple_size<decltype(voice_state::hrtf_history)>::value;
     std::array<f32, kept + 32> line;
@@ -834,14 +973,19 @@ void hrtf(voice_frame &frame, const std::array<u8, 64> &entry) {
     for (u32 ear = 0; ear < 2; ++ear) {
         if (!moving) {
             const f32 lag = std::max(0.0f, ear ? -delay : delay);
-            const u32 whole = static_cast<u32>(lag); const f32 part = lag - static_cast<f32>(whole);
+            const u32 whole = static_cast<u32>(lag);
+            const f32 part = lag - static_cast<f32>(whole);
             const u32 low = kept - 30 - whole;
             alignas(16) std::array<f32, 62> delayed;
-            for (u32 i = 0; i < 62; ++i) { const u32 at = low + i; delayed[i] = line[at] + (line[at - 1] - line[at]) * part; }
+            for (u32 i = 0; i < 62; ++i) {
+                const u32 at = low + i;
+                delayed[i] = line[at] + (line[at - 1] - line[at]) * part;
+            }
             for (u32 n = 0; n < 32; n += 4) {
                 f32x4 sum = 0.0f;
                 for (u32 tap = 0; tap < 31; ++tap) {
-                    f32x4 at; std::memcpy(&at, &delayed[n + 30 - tap], sizeof at);
+                    f32x4 at;
+                    std::memcpy(&at, &delayed[n + 30 - tap], sizeof at);
                     sum += taps[ear][tap] * at;
                 }
                 *reinterpret_cast<f32x4 *>(&frame.ears[ear][n]) = sum;
@@ -852,7 +996,8 @@ void hrtf(voice_frame &frame, const std::array<u8, 64> &entry) {
             const f32 w = moving ? static_cast<f32>(n) / 32.0f : 1.0f;
             const f32 d = moving ? from_delay + (delay - from_delay) * w : delay;
             const f32 lag = std::max(0.0f, ear ? -d : d);
-            const u32 whole = static_cast<u32>(lag); const f32 part = lag - static_cast<f32>(whole);
+            const u32 whole = static_cast<u32>(lag);
+            const f32 part = lag - static_cast<f32>(whole);
             f32 sum = 0;
             for (u32 tap = 0; tap < 31; ++tap) {
                 const u32 at = kept + n - tap - whole;
@@ -862,7 +1007,9 @@ void hrtf(voice_frame &frame, const std::array<u8, 64> &entry) {
             frame.ears[ear][n] = sum;
         }
     }
-    state.hrtf_taps = taps; state.hrtf_delay = delay; state.hrtf_set = true;
+    state.hrtf_taps = taps;
+    state.hrtf_delay = delay;
+    state.hrtf_set = true;
     std::copy(line.end() - kept, line.end(), history.begin());
     frame.spatial = true;
 }
@@ -876,8 +1023,15 @@ void hrtf(voice_frame &frame, const std::array<u8, 64> &entry) {
 // filter, mode 3 with FCA 0 and the I3DL2's words in FCB. Filtered as a 2D voice, that mode 3 is
 // DLS2 from FCA 0 (f = 1, q = 0), an undamped fs/6 oscillator.
 bool prepare_multipass(const voice_job &job, voice_frame &out, const std::array<i64, 1024> &mix) {
-    out.record = job.record; out.state = *job.state; out.ended = false; out.audible = false; out.filtered = false; out.peq = false;
-    out.three_d = job.three_d; out.spatial = false; out.i3dl2 = false;
+    out.record = job.record;
+    out.state = *job.state;
+    out.ended = false;
+    out.audible = false;
+    out.filtered = false;
+    out.peq = false;
+    out.three_d = job.three_d;
+    out.spatial = false;
+    out.i3dl2 = false;
     auto &record = out.record;
     const u32 fmt = record[1];
     if (fmt & 0x08000000) {
@@ -885,16 +1039,22 @@ bool prepare_multipass(const voice_job &job, voice_frame &out, const std::array<
         return false;
     }
     out.channels = 1;
-    if (((record[0x54 / 4] >> 28) & 0xf) == 7) { set(record, 0x54, 21, 1, 0); out.ended = true; return true; }
+    if (((record[0x54 / 4] >> 28) & 0xf) == 7) {
+        set(record, 0x54, 21, 1, 0);
+        out.ended = true;
+        return true;
+    }
     const voice_controls controls = step_controls(record, out.state);
-    out.amplitude = controls.ea; out.lfo_attenuation = controls.lfo.attenuation;
+    out.amplitude = controls.ea;
+    out.lfo_attenuation = controls.lfo.attenuation;
     // The voice-format headroom (13:15) scales the bin up 2^headroom, undoing the bin headroom its
     // voices mixed in with. A memory voice's is ignored.
     const u32 bin = (fmt >> 16) & 31;
     const f32 scale = static_cast<f32>(1u << ((fmt >> 13) & 7));
     for (u32 n = 0; n < 32; ++n) out.samples[0][n] = static_cast<f32>(std::clamp(mix[bin * 32 + n], static_cast<i64>(-0x800000), static_cast<i64>(0x7fffff))) * scale;
     finish_source(out, controls);
-    out.played = 32; out.audible = true;
+    out.played = 32;
+    out.audible = true;
     return true;
 }
 
@@ -911,9 +1071,12 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
     for (size_t n = 0; n < jobs.size(); ++n) {
         const bool stream = (jobs[n].record[1] >> 24) & 1, multipass = (jobs[n].record[1] >> 21) & 1;
         if ((jobs[n].three_d && !three_d) ||
-           !(multipass      ? prepare_multipass(jobs[n], frames[n], mix)
-             : stream ? prepare_stream(jobs[n], frames[n], context, physical, map, ssl_table, done[n])
-                      : prepare(jobs[n], frames[n], context, read))) { failed = n; return false; }
+            !(multipass ? prepare_multipass(jobs[n], frames[n], mix)
+              : stream ? prepare_stream(jobs[n], frames[n], context, physical, map, ssl_table, done[n])
+              : prepare(jobs[n], frames[n], context, read))) {
+            failed = n;
+            return false;
+        }
     }
     for (size_t n = 0; n < jobs.size(); ++n) {
         auto &frame = frames[n];
@@ -938,7 +1101,10 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
     for (size_t n = 0; n < jobs.size(); ++n) {
         auto &frame = frames[n];
         if (!frame.i3dl2) continue;
-        if (!frame.audible) { frame.state.i3dl2 = {}; continue; }
+        if (!frame.audible) {
+            frame.state.i3dl2 = {};
+            continue;
+        }
         const f32 a_direct = frame.i3dl2_a[0], a_room = frame.i3dl2_a[1];
         for (u32 ch = 0; ch < frame.channels; ++ch) {
             f32 direct = frame.state.i3dl2[ch][0], room = frame.state.i3dl2[ch][1];
@@ -957,10 +1123,16 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
         auto &frame = frames[n];
         const u16 entry = static_cast<u16>(frame.record[0x1c / 4]);
         if (!frame.three_d || entry == 0xffff) continue;
-        if (!frame.audible) { frame.state.hrtf_history = {}; continue; }
+        if (!frame.audible) {
+            frame.state.hrtf_history = {};
+            continue;
+        }
         std::array<u8, 64> raw{};
         if (!three_d->hrtf_table || !physical ||
-           !physical(context, static_cast<u64>(three_d->hrtf_table) + static_cast<u64>(entry) * 64, raw.data(), 64)) { failed = n; return false; }
+            !physical(context, static_cast<u64>(three_d->hrtf_table) + static_cast<u64>(entry) * 64, raw.data(), 64)) {
+            failed = n;
+            return false;
+        }
         hrtf(frame, raw);
     }
     // A voice that ended inside the frame contributes only the samples it played; its filter's
@@ -996,7 +1168,11 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
     std::bitset<32> touched;
     for (size_t n = 0; n < jobs.size(); ++n) {
         auto &frame = frames[n];
-        if (!frame.audible) { frame.state.route_gain = {}; frame.state.gains = false; continue; }
+        if (!frame.audible) {
+            frame.state.route_gain = {};
+            frame.state.gains = false;
+            continue;
+        }
         const auto &record = frame.record;
         // FFFh turns a route off whatever the amplitude LFO does. The LFO's part is whole units.
         const i32 lfo = static_cast<i32>(std::floor(frame.lfo_attenuation));
@@ -1008,12 +1184,16 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
             u32 attenuation;
             if (route < 6) attenuation = (record[24 + route / 2] >> (route % 2 ? 20 : 4)) & 0xfff;
             else {
-                attenuation = 0; for (u32 k = 0; k < 3; ++k) attenuation |= ((record[24 + k] >> ((route - 6) * 16)) & 15) << (k * 4);
+                attenuation = 0;
+                for (u32 k = 0; k < 3; ++k) attenuation |= ((record[24 + k] >> ((route - 6) * 16)) & 15) << (k * 4);
             }
             // A bin's headroom attenuates whatever reaches it. The HRTF headroom (SET_HRTF_HEADROOM)
             // does not, and the voice-format headroom field changed nothing in 2D voices. A 3D voice
             // without an HRTF entry (FFFFh) is silent on its submix routes.
-            if (submix && !frame.spatial) { frame.state.route_gain[route] = 0.0f; continue; }
+            if (submix && !frame.spatial) {
+                frame.state.route_gain[route] = 0.0f;
+                continue;
+            }
             const u32 shift = headroom[bin];
             const f32 to = attenuation == 0xfff ? 0.0f : static_cast<f32>((static_cast<u64>(attenuation_gain(static_cast<i32>(attenuation) + lfo)) * level) >> 11);
             const f32 from = frame.state.gains ? frame.state.route_gain[route] : 0.0f;
@@ -1043,7 +1223,9 @@ bool render_frame(std::span<voice_job> jobs, std::array<i64, 1024> &mix, const s
             for (u32 lane = 0; lane < 4; ++lane) mix[bin * 32 + k + lane] += rounded[lane];
         }
     for (size_t n = 0; n < jobs.size(); ++n) {
-        jobs[n].record = frames[n].record; *jobs[n].state = frames[n].state; jobs[n].ended = frames[n].ended;
+        jobs[n].record = frames[n].record;
+        *jobs[n].state = frames[n].state;
+        jobs[n].ended = frames[n].ended;
         jobs[n].ssl_done = done[n];
     }
     return true;
@@ -1055,7 +1237,8 @@ bool render_pcm(std::array<u32, 32> &record, std::array<i64, 1024> &mix,
     voice_job job{record, &state, false};
     size_t failed = 0;
     if (!render_frame(std::span<voice_job>(&job, 1), mix, headroom, context, read, failed)) return false;
-    record = job.record; ended = job.ended;
+    record = job.record;
+    ended = job.ended;
     return true;
 }
 }

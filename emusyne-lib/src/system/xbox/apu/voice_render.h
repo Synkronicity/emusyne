@@ -6,15 +6,26 @@ namespace XBOX::APU::VOICE {
 // A voice: the hardware keeps the sub-sample phase of its cursor and its filters' memories in the
 // record: the PS bytes of CUR_PSL_START/CUR_PSH_SAMPLE and CUR_FSA..FSC by their names, in formats
 // not yet known.
-struct voice_state { u16 phase{}; std::array<f32, 2> low{}, band{}; u8 ssl_list{}; std::array<f32, 96> hrtf_history{};
-                    std::array<std::array<f32, 3>, 2> past{};
-                    std::array<f32, 2> peq_low{}, peq_band{};
-                    std::array<f32, 8> route_gain{}; bool gains{};
-                    std::array<std::array<f32, 2>, 2> i3dl2{};
-                    f32 pitch{}; bool pitched{};
-                    std::array<f32, 2> dls2_f{}, peq_f{}; bool dls2_set{}, peq_set{};
-                    std::array<std::array<f32, 31>, 2> hrtf_taps{}; f32 hrtf_delay{}; bool hrtf_set{};
-                    std::array<u16, 2> lfo_phase{}, lfo_wait{}; bool lfo_set{}; };
+struct voice_state {
+    u16 phase{};
+    std::array<f32, 2> low{}, band{};
+    u8 ssl_list{};
+    std::array<f32, 96> hrtf_history{};
+    std::array<std::array<f32, 3>, 2> past{};
+    std::array<f32, 2> peq_low{}, peq_band{};
+    std::array<f32, 8> route_gain{};
+    bool gains{};
+    std::array<std::array<f32, 2>, 2> i3dl2{};
+    f32 pitch{};
+    bool pitched{};
+    std::array<f32, 2> dls2_f{}, peq_f{};
+    bool dls2_set{}, peq_set{};
+    std::array<std::array<f32, 31>, 2> hrtf_taps{};
+    f32 hrtf_delay{};
+    bool hrtf_set{};
+    std::array<u16, 2> lfo_phase{}, lfo_wait{};
+    bool lfo_set{};
+};
 using sample_reader = bool (*)(void *, u64, u8 *, u32);
 using page_map = const u8 *(*)(void *, u64);
 // A voice turned itself off at a one-shot buffer's end or when its amplitude envelope has
