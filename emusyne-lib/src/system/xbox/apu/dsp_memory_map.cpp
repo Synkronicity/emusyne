@@ -1,4 +1,4 @@
-#include "dsp56300.h"
+#include "component/cpu/dsp56300/dsp56300.h"
 #include "helpers/report_unmodelled.h"
 #include <cstdlib>
 #include <cstring>
