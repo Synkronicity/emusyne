@@ -584,10 +584,10 @@ static void render_image_view_plane(debugger_interface *dbgr, debugger_view *dvi
     // Clear output
     image_view *iv = &dview->image;
     u32 *outbuf = static_cast<u32 *>(iv->img_buf[iv->draw_which_buf].ptr);
-    memset(outbuf, 0, out_width * 4 * 1024);
+    memset(outbuf, 0, out_width * 4 * iv->height);
     u32 fw = th->vdp.io.foreground_width * 8;
     u32 fh = th->vdp.io.foreground_height * 8;
-    for (u32 y = 0; y < fh; y++) {
+    for (u32 y = 0; y < fh && y < iv->height; y++) {
         u32 *rowptr = outbuf + (y * out_width);
         for (u32 x = 0; x < fh; x++) {
             rowptr[x] = 0xFF000000;
