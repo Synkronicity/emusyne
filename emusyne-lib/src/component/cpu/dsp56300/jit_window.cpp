@@ -66,7 +66,10 @@ bool window_ready(core &dsp) {
     bool ok = backend.map(at, dsp.x.data(), 0x3000);
     if (gp) ok = ok && backend.map(at + 0x3000, dsp.mix.data(), 0x1000) && backend.map(at + 0x5000, dsp.mix.data(), 0x1000);
     ok = ok && backend.map(at + core::y_window, dsp.y.data(), gp ? 0x2000 : 0x1000);
-    if (!ok) { std::fprintf(stderr, "[dsp-jit] the %s's window did not map: none\n", gp ? "GP" : "EP"); return false; }
+    if (!ok) {
+        std::fprintf(stderr, "[dsp-jit] the %s's window did not map: none\n", gp ? "GP" : "EP");
+        return false;
+    }
     if (fastmem_fault_test(dsp.model)) {
         u8 *const none = reserve_near(dsp);
         if (!none || none == reinterpret_cast<u8 *>(~uintptr_t{0})) return false;

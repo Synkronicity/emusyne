@@ -77,7 +77,8 @@ struct region {
     u32 instructions{}, blocks{};
     u64 runs{}, ran{};
     core *dsp{};
-    uintptr_t machine{}; size_t machine_bytes{};
+    uintptr_t machine{};
+    size_t machine_bytes{};
     std::vector<fault_site> sites;
     std::vector<fault_point> points;
     uintptr_t landing{};
