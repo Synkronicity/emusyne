@@ -40,9 +40,9 @@ static struct sigaction g_old_segv{}, g_old_bus{};
 
 void set_el1_window(void *base) { g_el1_window = base; }
 
-void set_el1_mapper(void *opaque, el1_map_fn fn) {
+void set_el1_mapper(void *opaque, el1_map_fn mapper) {
     g_el1_mapper_opaque = opaque;
-    g_el1_mapper = fn;
+    g_el1_mapper = mapper;
 }
 
 bool el1_active() { return g_el1_window != nullptr; }
@@ -50,42 +50,42 @@ void *el1_ram_base() { return g_core ? static_cast<void *>(g_core->ram_base) : n
 
 #if defined(__aarch64__)
 #if defined(__APPLE__)
-static inline u64 get_reg(ucontext_t *uc, u32 n) {
-    auto &s = uc->uc_mcontext->__ss;
-    if (n <= 28) return s.__x[n];
-    if (n == 29) return s.__fp;
-    if (n == 30) return s.__lr;
+static inline u64 get_reg(ucontext_t *context, u32 reg) {
+    auto &thread_state = context->uc_mcontext->__ss;
+    if (reg <= 28) return thread_state.__x[reg];
+    if (reg == 29) return thread_state.__fp;
+    if (reg == 30) return thread_state.__lr;
     return 0; // 31 = xzr
 }
 
-static inline void set_reg(ucontext_t *uc, u32 n, u64 v) {
-    auto &s = uc->uc_mcontext->__ss;
-    if (n <= 28) s.__x[n] = v;
-    else if (n == 29) s.__fp = v;
-    else if (n == 30) s.__lr = v;
+static inline void set_reg(ucontext_t *context, u32 reg, u64 value) {
+    auto &thread_state = context->uc_mcontext->__ss;
+    if (reg <= 28) thread_state.__x[reg] = value;
+    else if (reg == 29) thread_state.__fp = value;
+    else if (reg == 30) thread_state.__lr = value;
 }
 
-static inline u64 get_pc(ucontext_t *uc) { return uc->uc_mcontext->__ss.__pc; }
-static inline void set_pc(ucontext_t *uc, u64 v) { uc->uc_mcontext->__ss.__pc = v; }
+static inline u64 get_pc(ucontext_t *context) { return context->uc_mcontext->__ss.__pc; }
+static inline void set_pc(ucontext_t *context, u64 value) { context->uc_mcontext->__ss.__pc = value; }
 
 // A scalar FP/SIMD load: the register's other bits clear.
-static inline bool get_vreg(ucontext_t *uc, u32 n, u64 &v) {
-    v = static_cast<u64>(uc->uc_mcontext->__ns.__v[n]);
+static inline bool get_vreg(ucontext_t *context, u32 reg, u64 &value) {
+    value = static_cast<u64>(context->uc_mcontext->__ns.__v[reg]);
     return true;
 }
 
-static inline bool set_vreg(ucontext_t *uc, u32 n, u64 v) {
-    uc->uc_mcontext->__ns.__v[n] = v;
+static inline bool set_vreg(ucontext_t *context, u32 reg, u64 value) {
+    context->uc_mcontext->__ns.__v[reg] = value;
     return true;
 }
 
 // A data abort's ESR: WnR (bit 6) tells a write from a read.
-static inline bool fault_is_write(ucontext_t *uc) { return (uc->uc_mcontext->__es.__esr >> 6) & 1; }
+static inline bool fault_is_write(ucontext_t *context) { return (context->uc_mcontext->__es.__esr >> 6) & 1; }
 #else
-static inline u64 get_reg(ucontext_t *uc, u32 n) { return n < 31 ? uc->uc_mcontext.regs[n] : 0; }
-static inline void set_reg(ucontext_t *uc, u32 n, u64 v) { if (n < 31) uc->uc_mcontext.regs[n] = v; }
-static inline u64 get_pc(ucontext_t *uc) { return uc->uc_mcontext.pc; }
-static inline void set_pc(ucontext_t *uc, u64 v) { uc->uc_mcontext.pc = v; }
+static inline u64 get_reg(ucontext_t *context, u32 reg) { return reg < 31 ? context->uc_mcontext.regs[reg] : 0; }
+static inline void set_reg(ucontext_t *context, u32 reg, u64 value) { if (reg < 31) context->uc_mcontext.regs[reg] = value; }
+static inline u64 get_pc(ucontext_t *context) { return context->uc_mcontext.pc; }
+static inline void set_pc(ucontext_t *context, u64 value) { context->uc_mcontext.pc = value; }
 // The FP/SIMD bank lives in a variable record of __reserved here.
 static inline bool get_vreg(ucontext_t *, u32, u64 &) { return false; }
 static inline bool set_vreg(ucontext_t *, u32, u64) { return false; }
@@ -94,20 +94,20 @@ static inline bool fault_is_write(ucontext_t *) { return false; } // the ESR is 
 // LDR/STR with an unsigned 12-bit offset: bits 29:24 = 111001, 111101 for FP/SIMD; a register
 // offset: 111000 / 111100 with bit 21 set, bits 11:10 = 10.
 enum a64_load_kind : u8 { a64_zero = 0, a64_sign64 = 1, a64_sign32 = 2, a64_fp = 3 };
-static bool decode_access(ucontext_t *uc, bool &is_write, u8 &sz, u64 &sval, u32 &ilen, u32 &lreg, u8 &lkind) {
-    const u32 insn = *reinterpret_cast<u32 *>(get_pc(uc));
-    const u32 fam = (insn >> 24) & 0x3F;
-    if ((fam & ~0x05u) != 0x38) return false;
-    if (!(fam & 1)) { // not the 12-bit form
+static bool decode_access(ucontext_t *context, bool &is_write, u8 &sz, u64 &store_value, u32 &insn_length, u32 &load_reg, u8 &load_kind) {
+    const u32 insn = *reinterpret_cast<u32 *>(get_pc(context));
+    const u32 family = (insn >> 24) & 0x3F;
+    if ((family & ~0x05u) != 0x38) return false;
+    if (!(family & 1)) { // not the 12-bit form
         const u32 mode = (insn >> 10) & 3, reg_form = (insn >> 21) & 1;
         if (!(reg_form ? mode == 2 : mode == 0)) return false;
     }
-    const bool fp = (fam & 0x04) != 0;
+    const bool is_fp = (family & 0x04) != 0;
     const u32 size = insn >> 30, opc = (insn >> 22) & 3;
     u8 kind = a64_zero;
-    if (fp) {
+    if (is_fp) {
         u64 bank;
-        if ((opc & 2) || !get_vreg(uc, 0, bank)) return false; // a Q register
+        if ((opc & 2) || !get_vreg(context, 0, bank)) return false; // a Q register
         is_write = opc == 0;
         kind = a64_fp;
     } else {
@@ -117,36 +117,36 @@ static bool decode_access(ucontext_t *uc, bool &is_write, u8 &sz, u64 &sval, u32
         kind = opc == 2 ? a64_sign64 : opc == 3 ? a64_sign32 : a64_zero;
     }
     sz = static_cast<u8>(1u << size);
-    lreg = insn & 0x1F;
-    lkind = static_cast<u8>(kind | (size << 4));
+    load_reg = insn & 0x1F;
+    load_kind = static_cast<u8>(kind | (size << 4));
     if (is_write) {
-        if (!fp) sval = get_reg(uc, lreg);
-        else get_vreg(uc, lreg, sval);
-        if (sz < 8) sval &= (1ull << (sz * 8)) - 1;
+        if (!is_fp) store_value = get_reg(context, load_reg);
+        else get_vreg(context, load_reg, store_value);
+        if (sz < 8) store_value &= (1ull << (sz * 8)) - 1;
     }
-    ilen = 4;
+    insn_length = 4;
     return true;
 }
 
 // MOV.B/MOV.W are LDRSB/LDRSH, so a negative byte or word from a register reads negative.
-static void complete_load(ucontext_t *uc, u32 lreg, u8 lkind, u64 val) {
-    const u32 bits = 8u << ((lkind >> 4) & 3);
-    const u64 sext = bits < 64 ? static_cast<u64>(static_cast<i64>(val << (64 - bits)) >> (64 - bits)) : val;
-    switch (static_cast<a64_load_kind>(lkind & 3)) {
-        case a64_zero: set_reg(uc, lreg, val); break;
-        case a64_sign64: set_reg(uc, lreg, sext); break;
-        case a64_sign32: set_reg(uc, lreg, static_cast<u32>(sext)); break;
-        case a64_fp: set_vreg(uc, lreg, val); break;
+static void complete_load(ucontext_t *context, u32 load_reg, u8 load_kind, u64 val) {
+    const u32 bits = 8u << ((load_kind >> 4) & 3);
+    const u64 sign_extended = bits < 64 ? static_cast<u64>(static_cast<i64>(val << (64 - bits)) >> (64 - bits)) : val;
+    switch (static_cast<a64_load_kind>(load_kind & 3)) {
+        case a64_zero: set_reg(context, load_reg, val); break;
+        case a64_sign64: set_reg(context, load_reg, sign_extended); break;
+        case a64_sign32: set_reg(context, load_reg, static_cast<u32>(sign_extended)); break;
+        case a64_fp: set_vreg(context, load_reg, val); break;
     }
 }
 
 #elif defined(__x86_64__)
-static inline u64 get_pc(ucontext_t *uc) { return static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]); }
-static inline void set_pc(ucontext_t *uc, u64 v) { uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(v); }
+static inline u64 get_pc(ucontext_t *context) { return static_cast<u64>(context->uc_mcontext.gregs[REG_RIP]); }
+static inline void set_pc(ucontext_t *context, u64 value) { context->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(value); }
 static const i32 GREG_MAP[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
                                   REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
-static inline u64 get_reg(ucontext_t *uc, u32 n) { return static_cast<u64>(uc->uc_mcontext.gregs[GREG_MAP[n & 15]]); }
-static inline void set_reg(ucontext_t *uc, u32 n, u64 v) { uc->uc_mcontext.gregs[GREG_MAP[n & 15]] = static_cast<greg_t>(v); }
+static inline u64 get_reg(ucontext_t *context, u32 reg) { return static_cast<u64>(context->uc_mcontext.gregs[GREG_MAP[reg & 15]]); }
+static inline void set_reg(ucontext_t *context, u32 reg, u64 value) { context->uc_mcontext.gregs[GREG_MAP[reg & 15]] = static_cast<greg_t>(value); }
 
 using fault_context = ucontext_t;
 #include "x86_fault_decode.inc"
@@ -203,23 +203,23 @@ static bool cp_alias_live(i32 slot, u32 idx, u32 page) {
 }
 
 static void cp_compact(u32 page) {
-    auto &al = g_cp_alias[page];
-    std::sort(al.begin(), al.end());
-    al.erase(std::unique(al.begin(), al.end()), al.end());
-    size_t w = 0;
-    for (u32 a : al) if (cp_alias_live(static_cast<i32>(a >> 20), a & 0xF'FFFFu, page)) al[w++] = a;
-    al.resize(w);
+    auto &aliases = g_cp_alias[page];
+    std::sort(aliases.begin(), aliases.end());
+    aliases.erase(std::unique(aliases.begin(), aliases.end()), aliases.end());
+    size_t kept = 0;
+    for (u32 a : aliases) if (cp_alias_live(static_cast<i32>(a >> 20), a & 0xF'FFFFu, page)) aliases[kept++] = a;
+    aliases.resize(kept);
 }
 
-static void cp_note_map(i32 slot, u32 idx0, u32 page0, u32 n, u8 *dst) {
+static void cp_note_map(i32 slot, u32 idx0, u32 page0, u32 count, u8 *dst) {
     auto &live = g_cp_live[slot];
-    for (u32 g = 0; g < n && page0 + g < CP_NP; g++) {
-        const u32 p = page0 + g;
-        live[idx0 + g] = p;
-        auto &al = g_cp_alias[p];
-        al.push_back((static_cast<u32>(slot) << 20) | (idx0 + g));
-        if (al.size() >= 32 && (al.size() & 31) == 0) cp_compact(p);
-        if (g_cp_state[p] == 1) mprotect(dst + (static_cast<u64>(g) << 12), 4096, PROT_READ);
+    for (u32 g = 0; g < count && page0 + g < CP_NP; g++) {
+        const u32 page = page0 + g;
+        live[idx0 + g] = page;
+        auto &aliases = g_cp_alias[page];
+        aliases.push_back((static_cast<u32>(slot) << 20) | (idx0 + g));
+        if (aliases.size() >= 32 && (aliases.size() & 31) == 0) cp_compact(page);
+        if (g_cp_state[page] == 1) mprotect(dst + (static_cast<u64>(g) << 12), 4096, PROT_READ);
     }
 }
 
@@ -249,25 +249,25 @@ static u32 g_hpsz = 0, g_bake_np = 0;
 static u8 *g_bake_state = nullptr;
 static volatile bool g_bake_flush = false;
 static bool g_bake_enabled = true;
-static void bake_mprotect_page(u32 hp, i32 prot) {
-    u32 base = hp * g_hpsz;
+static void bake_mprotect_page(u32 host_page, i32 prot) {
+    u32 base = host_page * g_hpsz;
     for (u32 r : REGION_BASES) for (u32 m : RAM_MIRRORS) mprotect(g_base + r + m + base, g_hpsz, prot);
 }
 
 u8 bake_page_state(u32 off) { return (g_base && g_bake_state && g_bake_enabled) ? g_bake_state[(off & 0x00FF'FFFF) / g_hpsz] : 2; }
 
-void bake_set_enabled(bool e) {
-    if (e == g_bake_enabled) return;
-    g_bake_enabled = e;
-    if (!e) bake_reset();
+void bake_set_enabled(bool enabled) {
+    if (enabled == g_bake_enabled) return;
+    g_bake_enabled = enabled;
+    if (!enabled) bake_reset();
 }
 
 void bake_protect(u32 off) {
     if (!g_base || !g_bake_state) return;
-    u32 hp = (off & 0x00FF'FFFF) / g_hpsz;
-    if (g_bake_state[hp] != 0) return;
-    g_bake_state[hp] = 1;
-    bake_mprotect_page(hp, PROT_READ);
+    u32 host_page = (off & 0x00FF'FFFF) / g_hpsz;
+    if (g_bake_state[host_page] != 0) return;
+    g_bake_state[host_page] = 1;
+    bake_mprotect_page(host_page, PROT_READ);
 }
 
 bool bake_take_flush() {
@@ -284,10 +284,10 @@ void bake_reset() {
 }
 
 
-static bool handle_mmu(siginfo_t *si, void *ctx);
-static bool handle(i32 sig, siginfo_t *si, void *ctx) {
-    u8 *addr = static_cast<u8 *>(si->si_addr);
-    if (g_pool && addr >= g_pool && addr < g_pool + static_cast<u64>(MMU_ASID_SLOTS) * g_winsz) return handle_mmu(si, ctx);
+static bool handle_mmu(siginfo_t *info, void *ctx);
+static bool handle(i32 sig, siginfo_t *info, void *ctx) {
+    u8 *addr = static_cast<u8 *>(info->si_addr);
+    if (g_pool && addr >= g_pool && addr < g_pool + static_cast<u64>(MMU_ASID_SLOTS) * g_winsz) return handle_mmu(info, ctx);
 #if DC_CODEPROT_POSIX
     if (g_cp_state && g_ram_shm && addr >= g_ram_shm && addr < g_ram_shm + ram_shm_size() &&
         (static_cast<ucontext_t *>(ctx)->uc_mcontext.gregs[REG_ERR] & 2) &&
@@ -296,62 +296,62 @@ static bool handle(i32 sig, siginfo_t *si, void *ctx) {
 #endif
     if (!g_base || addr < g_base || addr >= g_base + FASTMEM_SIZE) return false;
     if (g_bake_state) {
-        u32 ro = static_cast<u32>(addr - g_base) & 0x1FFF'FFFF;
-        if (ro - 0x0C00'0000u < 0x0400'0000u) {
-            u32 hp = (ro & 0x00FF'FFFF) / g_hpsz;
-            if (g_bake_state[hp] == 1) {
-                bake_mprotect_page(hp, PROT_READ | PROT_WRITE);
-                g_bake_state[hp] = 2;
+        u32 phys_offset = static_cast<u32>(addr - g_base) & 0x1FFF'FFFF;
+        if (phys_offset - 0x0C00'0000u < 0x0400'0000u) {
+            u32 host_page = (phys_offset & 0x00FF'FFFF) / g_hpsz;
+            if (g_bake_state[host_page] == 1) {
+                bake_mprotect_page(host_page, PROT_READ | PROT_WRITE);
+                g_bake_state[host_page] = 2;
                 g_bake_flush = true;
                 return true;
             }
         }
     }
-    ucontext_t *uc = static_cast<ucontext_t *>(ctx);
+    ucontext_t *context = static_cast<ucontext_t *>(ctx);
     bool is_write;
     u8 sz;
-    u64 sval = 0;
-    u32 ilen, lreg;
-    u8 lkind;
-    if (!decode_access(uc, is_write, sz, sval, ilen, lreg, lkind)) return false;
+    u64 store_value = 0;
+    u32 insn_length, load_reg;
+    u8 load_kind;
+    if (!decode_access(context, is_write, sz, store_value, insn_length, load_reg, load_kind)) return false;
     u32 va = static_cast<u32>(addr - g_base);
 #ifdef DC_FASTMEM_DIAG
     {
-        static u64 hist[64]{}, tot = 0;
+        static u64 hist[64]{}, total = 0;
         hist[(va >> 26) & 63]++;
-        if ((++tot & 0xFFFFF) == 0) {
-            fprintf(stderr, "[fastmem-flt] %lluM by 64M bucket:", (unsigned long long)(tot / 1000000));
-            for (i32 i = 0; i < 64; i++) if (hist[i] > tot / 100) fprintf(stderr, " %08llx=%lluK", (unsigned long long)i << 26, (unsigned long long)(hist[i] / 1000));
+        if ((++total & 0xFFFFF) == 0) {
+            fprintf(stderr, "[fastmem-flt] %lluM by 64M bucket:", (unsigned long long)(total / 1000000));
+            for (i32 i = 0; i < 64; i++) if (hist[i] > total / 100) fprintf(stderr, " %08llx=%lluK", (unsigned long long)i << 26, (unsigned long long)(hist[i] / 1000));
             fprintf(stderr, "\n");
         }
     }
 #endif
     g_core->note_fastmem_fault();
 #if defined(__x86_64__)
-    if (lkind == 100) {
-        fused_access f;
-        if (!decode_fused(reinterpret_cast<const u8 *>(get_pc(uc)), f) || f.sz == 8) return false;
+    if (load_kind == 100) {
+        fused_access fused;
+        if (!decode_fused(reinterpret_cast<const u8 *>(get_pc(context)), fused) || fused.sz == 8) return false;
         u64 result = 0, flags = 0;
         bool writes = false;
-        run_fused(f, g_core->jit_bus_read(va, f.sz), get_reg(uc, f.src),
-                  static_cast<u64>(uc->uc_mcontext.gregs[REG_EFL]), result, writes, flags);
-        if (writes && f.to_reg) set_reg(uc, f.src, fused_reg_result(f, get_reg(uc, f.src), result));
-        else if (writes) g_core->jit_bus_write(va, f.sz, result);
-        uc->uc_mcontext.gregs[REG_EFL] = static_cast<greg_t>(flags);
-        set_pc(uc, get_pc(uc) + f.len);
+        run_fused(fused, g_core->jit_bus_read(va, fused.sz), get_reg(context, fused.src),
+                  static_cast<u64>(context->uc_mcontext.gregs[REG_EFL]), result, writes, flags);
+        if (writes && fused.to_reg) set_reg(context, fused.src, fused_reg_result(fused, get_reg(context, fused.src), result));
+        else if (writes) g_core->jit_bus_write(va, fused.sz, result);
+        context->uc_mcontext.gregs[REG_EFL] = static_cast<greg_t>(flags);
+        set_pc(context, get_pc(context) + fused.len);
         return true;
     }
 #endif
-    if (is_write) g_core->jit_bus_write(va, sz, sval);
-    else complete_load(uc, lreg, lkind, g_core->jit_bus_read(va, sz));
-    set_pc(uc, get_pc(uc) + ilen);
+    if (is_write) g_core->jit_bus_write(va, sz, store_value);
+    else complete_load(context, load_reg, load_kind, g_core->jit_bus_read(va, sz));
+    set_pc(context, get_pc(context) + insn_length);
     return true;
 }
 
-static void chain(struct sigaction *old, i32 sig, siginfo_t *si, void *ctx) {
+static void chain(struct sigaction *old, i32 sig, siginfo_t *info, void *ctx) {
     if (old->sa_flags & SA_SIGINFO) {
         if (old->sa_sigaction) {
-            old->sa_sigaction(sig, si, ctx);
+            old->sa_sigaction(sig, info, ctx);
             return;
         }
     } else if (old->sa_handler == SIG_IGN) return;
@@ -363,28 +363,28 @@ static void chain(struct sigaction *old, i32 sig, siginfo_t *si, void *ctx) {
     raise(sig);
 }
 
-static void on_signal(i32 sig, siginfo_t *si, void *ctx) {
-    if (handle(sig, si, ctx)) return;
-    chain(sig == SIGBUS ? &g_old_bus : &g_old_segv, sig, si, ctx);
+static void on_signal(i32 sig, siginfo_t *info, void *ctx) {
+    if (handle(sig, info, ctx)) return;
+    chain(sig == SIGBUS ? &g_old_bus : &g_old_segv, sig, info, ctx);
 }
 
 bool handle_el1_fault(u64 address, u64 *gprs, u64 *pc, u64 *simd_low, u64 *simd_high) {
 #if defined(__aarch64__) && defined(__APPLE__)
-    const auto load = [&](__darwin_mcontext64 &m) {
-        for (u32 i = 0; i <= 28; i++) m.__ss.__x[i] = gprs[i];
-        m.__ss.__fp = gprs[29];
-        m.__ss.__lr = gprs[30];
-        m.__ss.__pc = *pc;
-        for (u32 i = 0; i < 32; i++) m.__ns.__v[i] = (static_cast<__uint128_t>(simd_high[i]) << 64) | simd_low[i];
+    const auto load = [&](__darwin_mcontext64 &machine_context) {
+        for (u32 i = 0; i <= 28; i++) machine_context.__ss.__x[i] = gprs[i];
+        machine_context.__ss.__fp = gprs[29];
+        machine_context.__ss.__lr = gprs[30];
+        machine_context.__ss.__pc = *pc;
+        for (u32 i = 0; i < 32; i++) machine_context.__ns.__v[i] = (static_cast<__uint128_t>(simd_high[i]) << 64) | simd_low[i];
     };
-    const auto store = [&](const __darwin_mcontext64 &m) {
-        for (u32 i = 0; i <= 28; i++) gprs[i] = m.__ss.__x[i];
-        gprs[29] = m.__ss.__fp;
-        gprs[30] = m.__ss.__lr;
-        *pc = m.__ss.__pc;
+    const auto store = [&](const __darwin_mcontext64 &machine_context) {
+        for (u32 i = 0; i <= 28; i++) gprs[i] = machine_context.__ss.__x[i];
+        gprs[29] = machine_context.__ss.__fp;
+        gprs[30] = machine_context.__ss.__lr;
+        *pc = machine_context.__ss.__pc;
         for (u32 i = 0; i < 32; i++) {
-            simd_low[i] = static_cast<u64>(m.__ns.__v[i]);
-            simd_high[i] = static_cast<u64>(m.__ns.__v[i] >> 64);
+            simd_low[i] = static_cast<u64>(machine_context.__ns.__v[i]);
+            simd_high[i] = static_cast<u64>(machine_context.__ns.__v[i] >> 64);
         }
     };
     const bool in_fastmem = g_base && address >= reinterpret_cast<u64>(g_base) &&
@@ -395,50 +395,50 @@ bool handle_el1_fault(u64 address, u64 *gprs, u64 *pc, u64 *simd_low, u64 *simd_
     if (!in_fastmem && !in_pool) return false;
     if (g_el1_mmu && g_pool && address >= reinterpret_cast<u64>(g_pool) &&
         address < reinterpret_cast<u64>(g_pool) + static_cast<u64>(MMU_ASID_SLOTS) * g_winsz) {
-        ucontext_t muc{};
-        __darwin_mcontext64 mmc{};
-        muc.uc_mcontext = &mmc;
-        load(mmc);
+        ucontext_t mmu_context{};
+        __darwin_mcontext64 mmu_machine_context{};
+        mmu_context.uc_mcontext = &mmu_machine_context;
+        load(mmu_machine_context);
         bool is_write = false;
         u8 sz = 4;
         u64 val = 0;
-        u32 ilen = 0, lreg = 0;
-        u8 lkind = 100;
-        const bool decoded = decode_access(&muc, is_write, sz, val, ilen, lreg, lkind);
+        u32 insn_length = 0, load_reg = 0;
+        u8 load_kind = 100;
+        const bool decoded = decode_access(&mmu_context, is_write, sz, val, insn_length, load_reg, load_kind);
         if (!decoded) return false;
-        const u64 eoff = (address - reinterpret_cast<u64>(g_pool)) % g_winsz;
-        const u32 va = static_cast<u32>(eoff);
-        const i32 r = g_core->jit_mmu_fault(va, sz, is_write, val);
-        if (r == 3) return false;
-        if (r == 0) return true;
-        if (r == 1 && decoded && lkind != 100) {
+        const u64 window_offset = (address - reinterpret_cast<u64>(g_pool)) % g_winsz;
+        const u32 va = static_cast<u32>(window_offset);
+        const i32 outcome = g_core->jit_mmu_fault(va, sz, is_write, val);
+        if (outcome == 3) return false;
+        if (outcome == 0) return true;
+        if (outcome == 1 && decoded && load_kind != 100) {
             g_core->note_fastmem_fault();
-            if (!is_write) complete_load(&muc, lreg, lkind, val);
-            set_pc(&muc, get_pc(&muc) + ilen);
+            if (!is_write) complete_load(&mmu_context, load_reg, load_kind, val);
+            set_pc(&mmu_context, get_pc(&mmu_context) + insn_length);
         } else {
 #if SH4_CI_WIN_OK
             if (g_core->ci_win && !g_core->in_native) siglongjmp(g_core->ci_jmp, 1);
 #endif
             if (!g_core->in_native || !g_core->mmu_bail_target) return false;
-            set_pc(&muc, reinterpret_cast<u64>(g_core->mmu_bail_target));
+            set_pc(&mmu_context, reinterpret_cast<u64>(g_core->mmu_bail_target));
         }
-        store(mmc);
+        store(mmu_machine_context);
         return true;
     }
     const u64 full = address - reinterpret_cast<u64>(g_base);
-    const u32 m = static_cast<u32>(full & 0x1F00'0000ull);
-    if (m >= 0x0C00'0000u && m <= 0x0F00'0000u) { // RAM alias: 0x0C..0x0F
+    const u32 region = static_cast<u32>(full & 0x1F00'0000ull);
+    if (region >= 0x0C00'0000u && region <= 0x0F00'0000u) { // RAM alias: 0x0C..0x0F
         if (!g_el1_mapper) return false;
         return g_el1_mapper(g_el1_mapper_opaque, full & ~0x00FF'FFFFull, 0, RAM_SIZE, true);
     }
-    ucontext_t uc{};
-    __darwin_mcontext64 mc{};
-    uc.uc_mcontext = &mc;
-    load(mc);
-    siginfo_t si{};
-    si.si_addr = reinterpret_cast<void *>(address);
-    if (!handle(0, &si, &uc)) return false;
-    store(mc);
+    ucontext_t context{};
+    __darwin_mcontext64 machine_context{};
+    context.uc_mcontext = &machine_context;
+    load(machine_context);
+    siginfo_t info{};
+    info.si_addr = reinterpret_cast<void *>(address);
+    if (!handle(0, &info, &context)) return false;
+    store(machine_context);
     return true;
 #else
     return false;
@@ -495,8 +495,8 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
         return nullptr;
     }
     for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) {
-        void *p = mmap(static_cast<u8 *>(base) + rb + m, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, fd, 0);
-        if (p == MAP_FAILED) {
+        void *mapped = mmap(static_cast<u8 *>(base) + rb + m, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
             perror("[fastmem] map RAM mirror");
             munmap(base, FASTMEM_SIZE);
             close(fd);
@@ -512,12 +512,12 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
     g_hpsz = static_cast<u32>(sysconf(_SC_PAGESIZE));
     g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
     g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
-    struct sigaction sa{};
-    sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, &g_old_segv);
-    sigaction(SIGBUS, &sa, &g_old_bus);
+    struct sigaction action{};
+    action.sa_sigaction = on_signal;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, &g_old_segv);
+    sigaction(SIGBUS, &action, &g_old_bus);
     fprintf(stderr, "[fastmem] hardware fastmem up: region %p (4GB full-VA, linear), RAM mapped at 28 aliases\n", base);
     *ram_out = ram;
     return g_base;
@@ -548,46 +548,46 @@ void teardown(u8 *base) {
 }
 
 
-static bool handle_mmu(siginfo_t *si, void *ctx) {
-    ucontext_t *uc = static_cast<ucontext_t *>(ctx);
-    u64 eoff = static_cast<u64>(static_cast<u8 *>(si->si_addr) - g_pool) % g_winsz;
-    u32 va = static_cast<u32>(eoff);
+static bool handle_mmu(siginfo_t *info, void *ctx) {
+    ucontext_t *context = static_cast<ucontext_t *>(ctx);
+    u64 window_offset = static_cast<u64>(static_cast<u8 *>(info->si_addr) - g_pool) % g_winsz;
+    u32 va = static_cast<u32>(window_offset);
     bool is_write;
     u8 sz;
     u64 val = 0;
-    u32 ilen = 0, lreg = 0;
-    u8 lkind;
+    u32 insn_length = 0, load_reg = 0;
+    u8 load_kind;
     // The page-fault error code gives read-vs-write.
-    bool decoded = decode_access(uc, is_write, sz, val, ilen, lreg, lkind);
+    bool decoded = decode_access(context, is_write, sz, val, insn_length, load_reg, load_kind);
     if (!decoded) {
 #if defined(__x86_64__)
-        is_write = (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+        is_write = (context->uc_mcontext.gregs[REG_ERR] & 2) != 0;
 #else
-        is_write = fault_is_write(uc);
+        is_write = fault_is_write(context);
 #endif
         sz = 4;
-        lkind = 100;
+        load_kind = 100;
         g_hm.decode_fallbacks++;
     }
-    i32 r = g_core->jit_mmu_fault(va, sz, is_write, val);
-    switch (r & 3) {
+    i32 outcome = g_core->jit_mmu_fault(va, sz, is_write, val);
+    switch (outcome & 3) {
         case 0: g_hm.map_faults++; break;
         case 1: g_hm.mmio_faults++; break;
         case 2: g_hm.true_bails++; break;
         default: g_hm.chain_faults++; break;
     }
-    if (r == 3) return false;
-    if (r == 0) return true;
-    if (r == 1 && lkind != 100) {
+    if (outcome == 3) return false;
+    if (outcome == 0) return true;
+    if (outcome == 1 && load_kind != 100) {
         g_core->note_fastmem_fault();
-        if (!is_write) complete_load(uc, lreg, lkind, val);
-        set_pc(uc, get_pc(uc) + ilen);
+        if (!is_write) complete_load(context, load_reg, load_kind, val);
+        set_pc(context, get_pc(context) + insn_length);
         return true;
     }
 #if SH4_CI_WIN_OK
     if (!g_core->in_native) siglongjmp(g_core->ci_jmp, 1);
 #endif
-    set_pc(uc, reinterpret_cast<u64>(g_core->mmu_bail_target));
+    set_pc(context, reinterpret_cast<u64>(g_core->mmu_bail_target));
     return true;
 }
 
@@ -649,12 +649,12 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
     g_cp_flush = false;
     g_codeprot_en = false;
 #endif
-    struct sigaction sa{};
-    sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, &g_old_segv);
-    sigaction(SIGBUS, &sa, &g_old_bus);
+    struct sigaction action{};
+    action.sa_sigaction = on_signal;
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, &g_old_segv);
+    sigaction(SIGBUS, &action, &g_old_bus);
     fprintf(stderr, "[hostmmu] host-MMU fastmem up: pool %p (%dx%lluGB per-ASID, flat 4KB), RAM shm %.0fMB\n", pool, MMU_ASID_SLOTS, static_cast<unsigned long long>(g_winsz >> 30), static_cast<f64>(ram_shm_size()) / 1048576.0);
     *ram_out = static_cast<u8 *>(ram);
     *win_out = g_cur_win;
@@ -680,17 +680,17 @@ static std::unordered_map<u32, u32> g_px_views[MMU_ASID_SLOTS];
 static i32 px_cur_slot() { return static_cast<i32>((g_cur_win - g_pool) / g_winsz); }
 
 static void px_forget(i32 slot, u64 begin, u64 end) {
-    auto &vs = g_px_views[slot];
-    if (vs.empty()) return;
-    if (end - begin >= (static_cast<u64>(vs.size()) << 12)) {
-        for (auto it = vs.begin(); it != vs.end();) {
+    auto &views = g_px_views[slot];
+    if (views.empty()) return;
+    if (end - begin >= (static_cast<u64>(views.size()) << 12)) {
+        for (auto it = views.begin(); it != views.end();) {
             const u64 at = static_cast<u64>(it->first) << 12;
-            if (at >= begin && at < end) it = vs.erase(it);
+            if (at >= begin && at < end) it = views.erase(it);
             else ++it;
         }
         return;
     }
-    for (u64 at = begin; at < end; at += 4096) vs.erase(static_cast<u32>(at >> 12));
+    for (u64 at = begin; at < end; at += 4096) views.erase(static_cast<u32>(at >> 12));
 }
 
 static void px_evict_slot(i32 slot) {
@@ -748,33 +748,33 @@ void mmu_map_page(u32 va, u32 pa, u8 pr, u32 pgbytes) {
     i32 prot = PROT_READ | ((pr & 2) ? PROT_WRITE : 0);
     u8 *dst0 = g_cur_win + va;
     for (u32 off = 0; off < pgbytes;) {
-        u32 p = (pa + off) & 0x00FF'FFFFu;
-        u32 len = std::min(pgbytes - off, static_cast<u32>(RAM_SIZE) - p);
-        if (mmap(dst0 + off, len, prot, MAP_FIXED | MAP_SHARED, g_ramfd, p) == MAP_FAILED) {
+        u32 ram_offset = (pa + off) & 0x00FF'FFFFu;
+        u32 len = std::min(pgbytes - off, static_cast<u32>(RAM_SIZE) - ram_offset);
+        if (mmap(dst0 + off, len, prot, MAP_FIXED | MAP_SHARED, g_ramfd, ram_offset) == MAP_FAILED) {
             perror("[hostmmu] map flat RAM");
             std::abort();
         }
 #if DC_CODEPROT_POSIX
         if (g_codeprot_en)
-            cp_note_map(static_cast<i32>((g_cur_win - g_pool) / g_winsz), (va + off) >> 12, p >> 12, len >> 12, dst0 + off);
+            cp_note_map(static_cast<i32>((g_cur_win - g_pool) / g_winsz), (va + off) >> 12, ram_offset >> 12, len >> 12, dst0 + off);
 #endif
         {
-            auto &vs = g_px_views[px_cur_slot()];
-            for (u32 g = 0; g < (len >> 12); g++) vs[((va + off) >> 12) + g] = (p >> 12) + g;
+            auto &views = g_px_views[px_cur_slot()];
+            for (u32 g = 0; g < (len >> 12); g++) views[((va + off) >> 12) + g] = (ram_offset >> 12) + g;
         }
         g_hm.mmap_calls++;
         g_hm.mapped_granules += len >> 12;
         off += len;
     }
-    size_t rlen = pgbytes;
+    size_t range_bytes = pgbytes;
     if (g_maptrk_n > 0 && g_maptrk_dst[g_maptrk_n - 1] + g_maptrk_len[g_maptrk_n - 1] == dst0) {
-        g_maptrk_len[g_maptrk_n - 1] += rlen;
-    } else if (g_maptrk_n > 0 && dst0 + rlen == g_maptrk_dst[g_maptrk_n - 1]) {
+        g_maptrk_len[g_maptrk_n - 1] += range_bytes;
+    } else if (g_maptrk_n > 0 && dst0 + range_bytes == g_maptrk_dst[g_maptrk_n - 1]) {
         g_maptrk_dst[g_maptrk_n - 1] = dst0;
-        g_maptrk_len[g_maptrk_n - 1] += rlen;
+        g_maptrk_len[g_maptrk_n - 1] += range_bytes;
     } else if (g_maptrk_n < MAPTRK_CAP) {
         g_maptrk_dst[g_maptrk_n] = dst0;
-        g_maptrk_len[g_maptrk_n] = rlen;
+        g_maptrk_len[g_maptrk_n] = range_bytes;
         g_maptrk_n++;
     } else g_maptrk_ovf = true;
 }
@@ -839,13 +839,13 @@ void teardown_mmu() {
     g_core = nullptr;
 }
 #if defined(__linux__)
-void set_ti_lazy(bool e) { g_px_lazy = e; }
+void set_ti_lazy(bool enabled) { g_px_lazy = enabled; }
 #else
 void set_ti_lazy(bool) {}
 #endif
 #if DC_CODEPROT_POSIX
-void set_codeprot(bool e) {
-    const bool on = e && g_cp_state && !g_el1_mmu;
+void set_codeprot(bool enabled) {
+    const bool on = enabled && g_cp_state && !g_el1_mmu;
     if (on && !g_codeprot_en) {
         const bool lazy = g_px_lazy;
         g_px_lazy = false;
@@ -857,14 +857,14 @@ void set_codeprot(bool e) {
 
 u8 codeprot_protect(u32 off, u32 span) {
     if (!g_codeprot_en || !g_ram_shm) return 0;
-    const u32 o = off & 0x00FF'FFFFu;
-    const u32 p0 = o >> 12, p1 = (o + (span ? span - 1 : 0)) >> 12;
-    if (p1 >= CP_NP) return 0;
-    for (u32 p = p0; p <= p1; p++) if (g_cp_writes[p] >= 2) {
+    const u32 ram_offset = off & 0x00FF'FFFFu;
+    const u32 first_page = ram_offset >> 12, last_page = (ram_offset + (span ? span - 1 : 0)) >> 12;
+    if (last_page >= CP_NP) return 0;
+    for (u32 p = first_page; p <= last_page; p++) if (g_cp_writes[p] >= 2) {
         g_cp_refused++;
         return 0;
     }
-    for (u32 p = p0; p <= p1; p++) {
+    for (u32 p = first_page; p <= last_page; p++) {
         if (g_cp_state[p] == 1) continue;
         g_cp_state[p] = 1;
         g_cp_protects++;
@@ -878,12 +878,12 @@ u8 codeprot_protect(u32 off, u32 span) {
 
 bool codeprot_write(u32 off) {
     if (!g_cp_state) return false;
-    const u32 p = (off & 0x00FF'FFFFu) >> 12;
-    if (g_cp_state[p] != 1) return false;
-    g_cp_state[p] = 2;
-    if (g_cp_writes[p] < 255) g_cp_writes[p]++;
+    const u32 page = (off & 0x00FF'FFFFu) >> 12;
+    if (g_cp_state[page] != 1) return false;
+    g_cp_state[page] = 2;
+    if (g_cp_writes[page] < 255) g_cp_writes[page]++;
     g_cp_write_events++;
-    mprotect(g_ram_shm + (static_cast<u64>(p) << 12), 4096, PROT_READ | PROT_WRITE);
+    mprotect(g_ram_shm + (static_cast<u64>(page) << 12), 4096, PROT_READ | PROT_WRITE);
     g_cp_flush = true;
     return true;
 }
@@ -910,31 +910,31 @@ void mmu_flush() {
         // P1/P2 are identity.
         g_px_gen++;
         const i32 slot = px_cur_slot();
-        auto &vs = g_px_views[slot];
+        auto &views = g_px_views[slot];
         static std::vector<u32> stale;
         stale.clear();
-        for (const auto &kv : vs) {
+        for (const auto &kv : views) {
             const u32 va = kv.first << 12;
             if (va & 0x8000'0000u) continue;
-            u32 pg = 0, ptel = 0;
-            const bool ok = g_core->wince_walk_pa(va, pg, &ptel) && (ptel & ((1u << 7) | (1u << 4))) &&
-                            !(pg & 3u) && ((((pg >> 2) ^ kv.second) & 0xFFFu) == 0);
+            u32 pa_granule = 0, ptel = 0;
+            const bool ok = g_core->wince_walk_pa(va, pa_granule, &ptel) && (ptel & ((1u << 7) | (1u << 4))) &&
+                            !(pa_granule & 3u) && ((((pa_granule >> 2) ^ kv.second) & 0xFFFu) == 0);
             if (!ok) stale.push_back(kv.first);
         }
         std::sort(stale.begin(), stale.end());
         u8 *win = win_of_slot(slot);
         for (size_t i = 0; i < stale.size();) {
-            size_t j = i + 1;
-            while (j < stale.size() && stale[j] == stale[j - 1] + 1) j++;
-            const u64 begin = static_cast<u64>(stale[i]) << 12, end = static_cast<u64>(stale[j - 1] + 1) << 12;
+            size_t run_end = i + 1;
+            while (run_end < stale.size() && stale[run_end] == stale[run_end - 1] + 1) run_end++;
+            const u64 begin = static_cast<u64>(stale[i]) << 12, end = static_cast<u64>(stale[run_end - 1] + 1) << 12;
             mmap(win + begin, end - begin, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
 #if DC_CODEPROT_POSIX
             cp_forget(slot, begin, end);
 #endif
             g_hm.unmap_calls++;
-            i = j;
+            i = run_end;
         }
-        for (u32 idx : stale) vs.erase(idx);
+        for (u32 idx : stale) views.erase(idx);
         g_px_slot_gen[slot] = g_px_gen;
         g_hm.flush_ranges++;
         return;
@@ -951,21 +951,21 @@ void mmu_flush() {
         static u32 g_srt[MAPTRK_CAP];
         for (u32 i = 0; i < g_maptrk_n; i++) g_srt[i] = i;
         std::sort(g_srt, g_srt + g_maptrk_n, [](u32 a, u32 b) { return g_maptrk_dst[a] < g_maptrk_dst[b]; });
-        u32 nsys = 0;
+        u32 range_count = 0;
         u8 *lo = g_maptrk_dst[g_srt[0]], *hi = lo + g_maptrk_len[g_srt[0]];
         for (u32 k = 1; k < g_maptrk_n; k++) {
-            u8 *d = g_maptrk_dst[g_srt[k]], *e = d + g_maptrk_len[g_srt[k]];
-            if (d <= hi) { if (e > hi) hi = e; }
+            u8 *range_start = g_maptrk_dst[g_srt[k]], *range_end = range_start + g_maptrk_len[g_srt[k]];
+            if (range_start <= hi) { if (range_end > hi) hi = range_end; }
             else {
                 mmap(lo, static_cast<size_t>(hi - lo), PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
-                nsys++;
-                lo = d;
-                hi = e;
+                range_count++;
+                lo = range_start;
+                hi = range_end;
             }
         }
         mmap(lo, static_cast<size_t>(hi - lo), PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
-        nsys++;
-        g_hm.flush_ranges += nsys;
+        range_count++;
+        g_hm.flush_ranges += range_count;
     }
     g_maptrk_n = 0;
     g_maptrk_ovf = false;

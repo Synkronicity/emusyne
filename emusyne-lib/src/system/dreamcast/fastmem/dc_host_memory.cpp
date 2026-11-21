@@ -56,10 +56,10 @@ static bool dc_wince_tlb_approved(const char *product_id) {
 
 void HOST_MEMORY::relayout_mmu() {
     if (bus->RAM && !bus->cpu.mmu_win_base) {
-        const char *ip = static_cast<const char *>(bus->RAM) + 0x8040;
-        u32 n = 0;
-        for (; n < 10 && ip[n] > ' '; ++n) disc_product_id[n] = ip[n];
-        disc_product_id[n] = 0;
+        const char *product_field = static_cast<const char *>(bus->RAM) + 0x8040;
+        u32 length = 0;
+        for (; length < 10 && product_field[length] > ' '; ++length) disc_product_id[length] = product_field[length];
+        disc_product_id[length] = 0;
         disc_wince_approved = dc_wince_tlb_approved(disc_product_id);
         fprintf(stderr, "[dc] IP.BIN product='%s' wince-approved=%d\n", disc_product_id, disc_wince_approved);
     }

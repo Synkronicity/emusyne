@@ -18,7 +18,7 @@ constexpr std::array<u32, 7> EL1_REGION_BASES = {0x0000'0000u, 0x2000'0000u, 0x4
                                                    0x8000'0000u, 0xA000'0000u, 0xC000'0000u};
 using el1_map_fn = bool (*)(void *opaque, u64 window_offset, u64 backing_offset, u64 bytes, bool writable);
 void set_el1_window(void *base);
-void set_el1_mapper(void *opaque, el1_map_fn fn);
+void set_el1_mapper(void *opaque, el1_map_fn mapper);
 bool el1_active();
 void *el1_ram_base();
 bool handle_el1_fault(u64 address, u64 *gprs, u64 *pc, u64 *simd_low, u64 *simd_high);
@@ -36,7 +36,7 @@ u8 bake_page_state(u32 ram_off);
 void bake_protect(u32 ram_off);
 bool bake_take_flush();
 void bake_reset();
-void bake_set_enabled(bool e);
+void bake_set_enabled(bool enabled);
 
 u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out);
 void teardown_mmu();
@@ -46,14 +46,14 @@ void *mmu_set_asid(u32 asid);
 void mmu_map_page(u32 va, u32 pa, u8 pr, u32 pgbytes);
 void mmu_unmap_page(u32 va, u32 pgbytes);
 void mmu_flush();
-void set_codeprot(bool e);
+void set_codeprot(bool enabled);
 u8 codeprot_protect(u32 ram_off, u32 span);
 bool codeprot_write(u32 ram_off);
 bool codeprot_take_flush();
 #if defined(_WIN32) && DC_HOSTMMU_DIAG
 void hostmmu_forensic_dump(u32 guest_pc, u32 guest_tea, u32 expevt);
 #endif
-void set_ti_lazy(bool e);
+void set_ti_lazy(bool enabled);
 struct hm_stats {
     u64 map_faults, mmio_faults, true_bails, chain_faults;
     u64 mmap_calls, unmap_calls, mapped_granules;
