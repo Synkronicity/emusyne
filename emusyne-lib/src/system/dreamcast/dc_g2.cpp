@@ -6,10 +6,10 @@ namespace DREAMCAST {
 
 G2::G2(core *parent) : bus(parent) {
     for (u32 i = 0; i < 4; i++) {
-        auto &c = channel[i];
-        c.num = i;
-        c.subsystem = static_cast<G2_DMA_channel_name>(i);
-        c.bus = bus;
+        auto &dma_channel = channel[i];
+        dma_channel.num = i;
+        dma_channel.subsystem = static_cast<G2_DMA_channel_name>(i);
+        dma_channel.bus = bus;
     }
 }
 

@@ -89,8 +89,8 @@ static void sch_run_block(void *bound_ptr, u64 num, u64 current_clock, u32 jitte
 
 template<bool do_debug>
 void core::run_block(u64 num) {
-    i32 n = static_cast<i32>(num);
-    n -= cpu_pause_cycles;
+    i32 cycles = static_cast<i32>(num);
+    cycles -= cpu_pause_cycles;
     cpu_pause_cycles = 0;
     cpu.regs.FPSCR_update(0, 0); // re-assert the SH4 rounding mode each run slice: the host FPCR is a
     // (Over/underclock now scales the SH4 timing charge directly -- see core::clk_charge / sh4_clock_pct --
@@ -101,9 +101,9 @@ void core::run_block(u64 num) {
     if constexpr (!do_debug) {
         if (cpu.cached_mode) {
 #if DC_SUBSYS_TIMING
-            dbg_run_cached += static_cast<u64>(n);
+            dbg_run_cached += static_cast<u64>(cycles);
 #endif
-            cpu.run_cycles_cached(n);
+            cpu.run_cycles_cached(cycles);
 #if DC_SUBSYS_TIMING
             dbg_t_sh4 += dbg_now_ns() - _t0;
 #endif
@@ -111,9 +111,9 @@ void core::run_block(u64 num) {
         }
     }
 #if DC_SUBSYS_TIMING
-    dbg_run_slow += static_cast<u64>(n);
+    dbg_run_slow += static_cast<u64>(cycles);
 #endif
-    cpu.run_cycles<do_debug>(n);
+    cpu.run_cycles<do_debug>(cycles);
 #if DC_SUBSYS_TIMING
     dbg_t_sh4 += dbg_now_ns() - _t0;
 #endif
@@ -148,9 +148,9 @@ static void aica_irq(void *ptr, bool is_true) {
     // keeps the recalc cost to actual edges, while still lowering on MCIPD-clear so the
     // SCPU doorbell no longer storms the SH4. hirq_aica = holly_ext|1 -> SB_ISTEXT bit 1.
     auto *th = static_cast<core *>(ptr);
-    bool cur = (th->sb.io.SB_ISTEXT.u >> 1) & 1;
-    if (is_true) { if (!cur) th->sb.raise_interrupt(HOLLY::hirq_aica, -1); }
-    else { if (cur) th->sb.lower_interrupt(HOLLY::hirq_aica); }
+    bool asserted = (th->sb.io.SB_ISTEXT.u >> 1) & 1;
+    if (is_true) { if (!asserted) th->sb.raise_interrupt(HOLLY::hirq_aica, -1); }
+    else { if (asserted) th->sb.lower_interrupt(HOLLY::hirq_aica); }
 }
     
 core::core() :
@@ -202,10 +202,10 @@ core::core() :
     aica.ext_irq_ptr = this;
 
     snprintf(label, sizeof(label), "Dreamcast");
-    jsm_debug_read_trace dt;
-    dt.read_trace_arm = &read_trace_cpu;
-    dt.ptr = this;
-    cpu.setup_tracing(dt, &master_cycles);
+    jsm_debug_read_trace trace;
+    trace.read_trace_arm = &read_trace_cpu;
+    trace.ptr = this;
+    cpu.setup_tracing(trace, &master_cycles);
 
     described_inputs = false;
 

@@ -70,8 +70,8 @@ void core::get_framevars(framevars &out)
     out.executed_instructions = cpu.retired_instr;
 }
 
-static void cdda_mix_trampoline(void *ctx, i32 &l, i32 &r) {
-    static_cast<GDROM::DRIVE *>(ctx)->mix_cdda(l, r);
+static void cdda_mix_trampoline(void *ctx, i32 &left, i32 &right) {
+    static_cast<GDROM::DRIVE *>(ctx)->mix_cdda(left, right);
 }
 
 void core::reset()
@@ -243,30 +243,30 @@ static void DCIO_load_program(jsm_system *system, multi_file_set &mfs, physical_
     static_cast<core *>(system)->sideload(mfs);
 }
 
-static void setup_crt(JSM_DISPLAY *d)
+static void setup_crt(JSM_DISPLAY *display)
 {
-    d->kind = jsm::CRT;
-    d->enabled = true;
+    display->kind = jsm::CRT;
+    display->enabled = true;
 
-    d->fps = 59.94;
-    // removed: d->fps_override_hint = 60;
+    display->fps = 59.94;
+    // removed: display->fps_override_hint = 60;
 
-    d->pixelometry.cols.left_hblank = 0;
-    d->pixelometry.cols.right_hblank = 168;
-    d->pixelometry.cols.visible = 640;
-    d->pixelometry.cols.max_visible = 640;
-    d->pixelometry.offset.x = 0;
+    display->pixelometry.cols.left_hblank = 0;
+    display->pixelometry.cols.right_hblank = 168;
+    display->pixelometry.cols.visible = 640;
+    display->pixelometry.cols.max_visible = 640;
+    display->pixelometry.offset.x = 0;
 
-    d->pixelometry.rows.top_vblank = 0;
-    d->pixelometry.rows.visible = 480;
-    d->pixelometry.rows.max_visible = 480;
-    d->pixelometry.rows.bottom_vblank = 48;
-    d->pixelometry.offset.y = 0;
+    display->pixelometry.rows.top_vblank = 0;
+    display->pixelometry.rows.visible = 480;
+    display->pixelometry.rows.max_visible = 480;
+    display->pixelometry.rows.bottom_vblank = 48;
+    display->pixelometry.offset.y = 0;
 
-    d->geometry.physical_aspect_ratio.width = 4;
-    d->geometry.physical_aspect_ratio.height = 3;
+    display->geometry.physical_aspect_ratio.width = 4;
+    display->geometry.physical_aspect_ratio.height = 3;
 
-    d->pixelometry.overscan.left = d->pixelometry.overscan.right = d->pixelometry.overscan.top = d->pixelometry.overscan.bottom = 0;
+    display->pixelometry.overscan.left = display->pixelometry.overscan.right = display->pixelometry.overscan.top = display->pixelometry.overscan.bottom = 0;
 }
 
 void core::describe_io()

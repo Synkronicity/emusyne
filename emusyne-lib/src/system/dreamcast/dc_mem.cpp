@@ -9,29 +9,29 @@
 
 namespace DREAMCAST {
 
-void core::mmap_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC rf, MEM_WRITE_FUNC wf) {
+void core::mmap_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC read_fn, MEM_WRITE_FUNC write_fn) {
     range_start = getbits<20, 28>(range_start);
     range_end = getbits<20, 28>(range_end);
     for (u32 i = range_start; i <= range_end; i++) {
-        mem.pages[do_debug][sz >> 1][i].read = rf;
-        mem.pages[do_debug][sz >> 1][i].write = wf;
+        mem.pages[do_debug][sz >> 1][i].read = read_fn;
+        mem.pages[do_debug][sz >> 1][i].write = write_fn;
         mem.pages[do_debug][sz >> 1][i].ptr = ptr;
     }
 }
 
-void core::mmap_io_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC rf, MEM_WRITE_FUNC wf) {
+void core::mmap_io_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC read_fn, MEM_WRITE_FUNC write_fn) {
     // 0x005F'xx00 is what we care abut
     range_start = getbits<8, 15>(range_start);
     range_end = getbits<8, 15>(range_end);
     for (u32 i = range_start; i <= range_end; i++) {
-        mem.iopages[do_debug][sz >> 1][i].read = rf;
-        mem.iopages[do_debug][sz >> 1][i].write = wf;
+        mem.iopages[do_debug][sz >> 1][i].read = read_fn;
+        mem.iopages[do_debug][sz >> 1][i].write = write_fn;
         mem.iopages[do_debug][sz >> 1][i].ptr = ptr;
     }
 }
 
-#define RFUNC(n) template<u8 sz, bool do_debug> static u64 read_##n(void *ptr, u32 addr, bool *s)
-#define WFUNC(n) template<u8 sz, bool do_debug> static void write_##n(void *ptr, u32 addr, u64 val, bool *s)
+#define RFUNC(n) template<u8 sz, bool do_debug> static u64 read_##n(void *ptr, u32 addr, bool *success)
+#define WFUNC(n) template<u8 sz, bool do_debug> static void write_##n(void *ptr, u32 addr, u64 val, bool *success)
 
 #include <unordered_map>
 #include <vector>
@@ -44,18 +44,18 @@ static u64 g_iord_total = 0;
 static void note_io_rd(u32, u32, u64) {}
 #else
 static void note_io_rd(u32 addr, u32 pc, u64 val) {
-    u32 a = addr & 0x1FFFFFFF;
-    g_iord_addr[a]++;
+    u32 phys_addr = addr & 0x1FFFFFFF;
+    g_iord_addr[phys_addr]++;
     g_iord_pc[pc]++;
-    g_iord_lastval[a] = static_cast<u32>(val);
+    g_iord_lastval[phys_addr] = static_cast<u32>(val);
     if (++g_iord_total >= 3000000) {
-        std::vector<std::pair<u32, u64>> ad(g_iord_addr.begin(), g_iord_addr.end());
+        std::vector<std::pair<u32, u64>> addrs(g_iord_addr.begin(), g_iord_addr.end());
         std::vector<std::pair<u32, u64>> pcs(g_iord_pc.begin(), g_iord_pc.end());
-        std::sort(ad.begin(), ad.end(), [](auto &x, auto &y) { return x.second > y.second; });
+        std::sort(addrs.begin(), addrs.end(), [](auto &x, auto &y) { return x.second > y.second; });
         std::sort(pcs.begin(), pcs.end(), [](auto &x, auto &y) { return x.second > y.second; });
         printf("\n=== SH4 I/O read histogram (top addrs) ===");
-        for (u32 i = 0; i < ad.size() && i < 14; i++)
-            printf("\n  addr %08x  x%-8llu  lastval=%08x", ad[i].first, ad[i].second, g_iord_lastval[ad[i].first]);
+        for (u32 i = 0; i < addrs.size() && i < 14; i++)
+            printf("\n  addr %08x  x%-8llu  lastval=%08x", addrs[i].first, addrs[i].second, g_iord_lastval[addrs[i].first]);
         printf("\n=== top polling PCs ===");
         for (u32 i = 0; i < pcs.size() && i < 14; i++) printf("\n  pc %08x  x%llu", pcs[i].first, pcs[i].second);
         g_iord_addr.clear();
@@ -67,13 +67,13 @@ static void note_io_rd(u32 addr, u32 pc, u64 val) {
 #endif
 
 RFUNC(bad) {
-    *s = false;
+    *success = false;
     printf("\nUnmapped read to %08x(%d)", addr, sz);
     return 0;
 }
 
 WFUNC(bad) {
-    *s = false;
+    *success = false;
     printf("\nUnmapped write to %08x(%d): %08llx", addr, sz, val);
 }
 
@@ -90,20 +90,20 @@ RFUNC(flash) {
 }
 
 WFUNC(flash) {
-    *s = true;
+    *success = true;
     static_cast<core *>(ptr)->flash.write(addr, static_cast<u8>(val));
 }
 
 RFUNC(io) {
     auto *th = static_cast<core *>(ptr);
-    auto &t = th->mem.iopages[do_debug][sz >> 1][getbits<8, 15>(addr)];
-    return t.read(t.ptr, addr, s);
+    auto &page = th->mem.iopages[do_debug][sz >> 1][getbits<8, 15>(addr)];
+    return page.read(page.ptr, addr, success);
 }
 
 WFUNC(io) {
     auto *th = static_cast<core *>(ptr);
-    auto &t = th->mem.iopages[do_debug][sz >> 1][getbits<8, 15>(addr)];
-    t.write(t.ptr, addr, val, s);
+    auto &page = th->mem.iopages[do_debug][sz >> 1][getbits<8, 15>(addr)];
+    page.write(page.ptr, addr, val, success);
 }
 
 RFUNC(modem) {
@@ -114,31 +114,31 @@ RFUNC(modem) {
 
 WFUNC(modem) {
     // With no modem fitted the G2 bus floats, so a write goes nowhere.
-    *s = true;
+    *success = true;
 }
 
 RFUNC(aica_reg) {
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->aica.read_reg<sz, do_debug>(addr, s);
-    note_io_rd(addr, th->cpu.regs.PC, v);
-    return v;
+    u64 value = th->aica.read_reg<sz, do_debug>(addr, success);
+    note_io_rd(addr, th->cpu.regs.PC, value);
+    return value;
 }
 
 WFUNC(aica_reg) {
     auto *th = static_cast<core *>(ptr);
-    th->aica.write_reg<sz, do_debug>(addr, val, s);
+    th->aica.write_reg<sz, do_debug>(addr, val, success);
 }
 
 RFUNC(aica_mem) {
     void *RAM = static_cast<core *>(ptr)->aica.RAM;
-    u64 r;
-    if constexpr (sz == 1) r = static_cast<u8 *>(RAM)[addr & 0x1F'FFFF];
-    else if constexpr (sz == 2) r = static_cast<u16 *>(RAM)[(addr & 0x1F'FFFF) >> 1];
-    else if constexpr (sz == 4) r = static_cast<u32 *>(RAM)[(addr & 0x1F'FFFF) >> 2];
-    else if constexpr (sz == 8) r = static_cast<u64 *>(RAM)[(addr & 0x1F'FFFF) >> 3];
+    u64 value;
+    if constexpr (sz == 1) value = static_cast<u8 *>(RAM)[addr & 0x1F'FFFF];
+    else if constexpr (sz == 2) value = static_cast<u16 *>(RAM)[(addr & 0x1F'FFFF) >> 1];
+    else if constexpr (sz == 4) value = static_cast<u32 *>(RAM)[(addr & 0x1F'FFFF) >> 2];
+    else if constexpr (sz == 8) value = static_cast<u64 *>(RAM)[(addr & 0x1F'FFFF) >> 3];
     else { NOGOHERE; }
-    note_io_rd(addr, 0, r);
-    return r;
+    note_io_rd(addr, 0, value);
+    return value;
 }
 
 WFUNC(aica_mem) {
@@ -207,27 +207,27 @@ WFUNC(VRAM32) {
 
 RFUNC(VRAM32_fb) {
     auto *th = static_cast<core *>(ptr);
-    return read_VRAM32<sz, do_debug>(th->holly.RAM, addr, s);
+    return read_VRAM32<sz, do_debug>(th->holly.RAM, addr, success);
 }
 
 WFUNC(VRAM32_fb) {
     auto *th = static_cast<core *>(ptr);
     th->holly.note_fb_write32(addr & 0x7FFFFF);
     th->holly.mark_framebuffer_written(addr & 0x7fffffu, sz);
-    write_VRAM32<sz, do_debug>(th->holly.RAM, addr, val, s);
+    write_VRAM32<sz, do_debug>(th->holly.RAM, addr, val, success);
 }
 
 // 64-bit VRAM area (0x04/0x06)
 RFUNC(VRAM_trk) {
     auto *th = static_cast<core *>(ptr);
-    return read_VRAM<sz, do_debug>(th->holly.RAM, addr, s);
+    return read_VRAM<sz, do_debug>(th->holly.RAM, addr, success);
 }
 
 WFUNC(VRAM_trk) {
     auto *th = static_cast<core *>(ptr);
     th->holly.note_fb_write64(addr & 0x7FFFFF, sz);
     th->holly.mark_vram_written(addr & 0x7FFFFF, sz);
-    write_VRAM<sz, do_debug>(th->holly.RAM, addr, val, s);
+    write_VRAM<sz, do_debug>(th->holly.RAM, addr, val, success);
 }
 
 RFUNC(PVR_area4) {
@@ -244,8 +244,8 @@ RFUNC(PVR_area4) {
     }
 
     bool access32 = ((addr & 0x0200'0000) ? th->sb.io.SB_LMMODE1 : th->sb.io.SB_LMMODE0) == 1;
-    if (access32) return read_VRAM32<sz, do_debug>(th->holly.RAM, addr, s);
-    return read_VRAM<sz, do_debug>(th->holly.RAM, addr, s);
+    if (access32) return read_VRAM32<sz, do_debug>(th->holly.RAM, addr, success);
+    return read_VRAM<sz, do_debug>(th->holly.RAM, addr, success);
 }
 
 WFUNC(PVR_area4) {
@@ -253,7 +253,7 @@ WFUNC(PVR_area4) {
     u32 area_addr = addr & 0x01FF'FFE0;
 
     if (area_addr < 0x0080'0000) {
-        th->holly.write_ta_fifo(addr, sz, val, s);
+        th->holly.write_ta_fifo(addr, sz, val, success);
         return;
     }
 
@@ -267,11 +267,11 @@ WFUNC(PVR_area4) {
     if (access32) {
         th->holly.note_fb_write32(addr & 0x7FFFFF);
         th->holly.mark_framebuffer_written(addr & 0x7fffffu, sz);
-        return write_VRAM32<sz, do_debug>(th->holly.RAM, addr, val, s);
+        return write_VRAM32<sz, do_debug>(th->holly.RAM, addr, val, success);
     }
     th->holly.note_fb_write64(addr & 0x7FFFFF, sz);
     th->holly.mark_vram_written(addr & 0x7FFFFF, sz);
-    return write_VRAM<sz, do_debug>(th->holly.RAM, addr, val, s);
+    return write_VRAM<sz, do_debug>(th->holly.RAM, addr, val, success);
 }
 
 template<u8 sz> static void touch_vram32(core *th, u32 addr) {
@@ -296,32 +296,32 @@ template<u8 sz> static void touch_texture_path(core *th, u32 addr) {
 
 RFUNC(VRAM32_fb_pending) {
     touch_vram32<sz>(static_cast<core *>(ptr), addr);
-    return read_VRAM32_fb<sz, do_debug>(ptr, addr, s);
+    return read_VRAM32_fb<sz, do_debug>(ptr, addr, success);
 }
 
 WFUNC(VRAM32_fb_pending) {
     touch_vram32<sz>(static_cast<core *>(ptr), addr);
-    write_VRAM32_fb<sz, do_debug>(ptr, addr, val, s);
+    write_VRAM32_fb<sz, do_debug>(ptr, addr, val, success);
 }
 
 RFUNC(VRAM_trk_pending) {
     touch_vram64<sz>(static_cast<core *>(ptr), addr);
-    return read_VRAM_trk<sz, do_debug>(ptr, addr, s);
+    return read_VRAM_trk<sz, do_debug>(ptr, addr, success);
 }
 
 WFUNC(VRAM_trk_pending) {
     touch_vram64<sz>(static_cast<core *>(ptr), addr);
-    write_VRAM_trk<sz, do_debug>(ptr, addr, val, s);
+    write_VRAM_trk<sz, do_debug>(ptr, addr, val, success);
 }
 
 RFUNC(PVR_area4_pending) {
     touch_texture_path<sz>(static_cast<core *>(ptr), addr);
-    return read_PVR_area4<sz, do_debug>(ptr, addr, s);
+    return read_PVR_area4<sz, do_debug>(ptr, addr, success);
 }
 
 WFUNC(PVR_area4_pending) {
     touch_texture_path<sz>(static_cast<core *>(ptr), addr);
-    write_PVR_area4<sz, do_debug>(ptr, addr, val, s);
+    write_PVR_area4<sz, do_debug>(ptr, addr, val, success);
 }
 
 template<u8 sz> u64 core::debugger_read(u32 addr) {
@@ -348,24 +348,24 @@ WFUNC(nothing) {
 }
 
 RFUNC(RAM) {
-    u8 *p = static_cast<u8 *>(ptr);
-    u32 a = addr & 0xFF'FFFF;
-    if constexpr (sz == 1) return p[(a)];
-    if constexpr (sz == 2) return *reinterpret_cast<u16 *>(p + (a & ~1u));
-    if constexpr (sz == 4) return *reinterpret_cast<u32 *>(p + (a & ~3u));
-    if constexpr (sz == 8) return *reinterpret_cast<u64 *>(p + (a & ~7u));
+    u8 *ram = static_cast<u8 *>(ptr);
+    u32 offset = addr & 0xFF'FFFF;
+    if constexpr (sz == 1) return ram[(offset)];
+    if constexpr (sz == 2) return *reinterpret_cast<u16 *>(ram + (offset & ~1u));
+    if constexpr (sz == 4) return *reinterpret_cast<u32 *>(ram + (offset & ~3u));
+    if constexpr (sz == 8) return *reinterpret_cast<u64 *>(ram + (offset & ~7u));
     NOGOHERE;
 }
 
     static const u32 maskalign[9] = { 0, 0xFFFFFFFF, 0xFFFFFFFE, 0, 0xFFFFFFFC, 0, 0, 0, 0xFFFFFFF8 };
 
 WFUNC(RAM) {
-    u8 *p = static_cast<u8 *>(ptr);
-    u32 a = addr & 0xFF'FFFF;
-    if constexpr (sz == 1) p[(a)] = val;
-    else if constexpr (sz == 2) *reinterpret_cast<u16 *>(p + (a & ~1u)) = val;
-    else if constexpr (sz == 4) *reinterpret_cast<u32 *>(p + (a & ~3u)) = val;
-    else if constexpr (sz == 8) *reinterpret_cast<u64 *>(p + (a & ~7u)) = val;
+    u8 *ram = static_cast<u8 *>(ptr);
+    u32 offset = addr & 0xFF'FFFF;
+    if constexpr (sz == 1) ram[(offset)] = val;
+    else if constexpr (sz == 2) *reinterpret_cast<u16 *>(ram + (offset & ~1u)) = val;
+    else if constexpr (sz == 4) *reinterpret_cast<u32 *>(ram + (offset & ~3u)) = val;
+    else if constexpr (sz == 8) *reinterpret_cast<u64 *>(ram + (offset & ~7u)) = val;
     else {
         NOGOHERE;
     }
@@ -374,81 +374,81 @@ WFUNC(RAM) {
 RFUNC(io_sys) {
     CHECK_SZ("sysr");
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->sb.read(addr, sz, s);
-    note_io_rd(addr, th->cpu.regs.PC, v);
-    return v;
+    u64 value = th->sb.read(addr, sz, success);
+    note_io_rd(addr, th->cpu.regs.PC, value);
+    return value;
 }
 
 WFUNC(io_sys) {
     CHECK_SZ("sysw");
     auto *th = static_cast<core *>(ptr);
-    th->sb.write(addr, sz, val, s);
+    th->sb.write(addr, sz, val, success);
 }
 
 RFUNC(io_maple) {
     CHECK_SZ("mapler");
     auto *th = static_cast<core *>(ptr);
-    return th->maple.read_io(addr, sz, s);
+    return th->maple.read_io(addr, sz, success);
 }
 
 WFUNC(io_maple) {
     CHECK_SZ("maplew");
     auto *th = static_cast<core *>(ptr);
-    th->maple.write_io(addr, sz, val, s);
+    th->maple.write_io(addr, sz, val, success);
 }
 
 RFUNC(io_gdrom) {
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->gdrom.read_io(addr, sz, s);
-    note_io_rd(addr, th->cpu.regs.PC, v);
-    return v;
+    u64 value = th->gdrom.read_io(addr, sz, success);
+    note_io_rd(addr, th->cpu.regs.PC, value);
+    return value;
 }
 
 WFUNC(io_gdrom) {
     auto *th = static_cast<core *>(ptr);
-    th->gdrom.write_io(addr, sz, val, s);
+    th->gdrom.write_io(addr, sz, val, success);
 }
 
 RFUNC(io_g1) {
     CHECK_SZ("g1r");
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->g1.read(addr, sz, s);
-    note_io_rd(addr, th->cpu.regs.PC, v);
-    return v;
+    u64 value = th->g1.read(addr, sz, success);
+    note_io_rd(addr, th->cpu.regs.PC, value);
+    return value;
 }
 
 WFUNC(io_g1) {
     CHECK_SZ("g1w");
     auto *th = static_cast<core *>(ptr);
-    th->g1.write(addr, sz, val, s);
+    th->g1.write(addr, sz, val, success);
 }
 
 RFUNC(io_g2) {
     CHECK_SZ("g2r");
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->read_io_g2(addr, sz, s);
-    note_io_rd(addr, th->cpu.regs.PC, v);
-    return v;
+    u64 value = th->read_io_g2(addr, sz, success);
+    note_io_rd(addr, th->cpu.regs.PC, value);
+    return value;
 }
 
 WFUNC(io_g2) {
     CHECK_SZ("g2w");
     auto *th = static_cast<core *>(ptr);
-    th->write_io_g2(addr, sz, val, s);
+    th->write_io_g2(addr, sz, val, success);
 }
 
 RFUNC(io_holly) {
     CHECK_SZ("hollyr");
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->holly.read_io(addr, sz, s);
-    note_io_rd(addr, th->cpu.regs.PC, v);
-    return v;
+    u64 value = th->holly.read_io(addr, sz, success);
+    note_io_rd(addr, th->cpu.regs.PC, value);
+    return value;
 }
 
 WFUNC(io_holly) {
     CHECK_SZ("hollyw");
     auto *th = static_cast<core *>(ptr);
-    th->holly.write_io(addr, sz, val, s);
+    th->holly.write_io(addr, sz, val, success);
 }
 
 RFUNC(TAFIFO) {
@@ -458,7 +458,7 @@ RFUNC(TAFIFO) {
 
 WFUNC(TAFIFO) {
     auto *th = static_cast<core *>(ptr);
-    th->holly.write_ta_fifo(addr, sz, val, s);
+    th->holly.write_ta_fifo(addr, sz, val, success);
 }
 
 void core::setup_mmap() {

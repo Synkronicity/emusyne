@@ -55,9 +55,9 @@ static void gd_sch_dma_done(void *ptr, u64 key, u64 clock, u32 jitter) {
 static constexpr u64 GDROM_CYCLES_PER_SECTOR = CYCLES_PER_SEC / 900;
 
 static inline u64 gd_dma_delay(u32 bytes) {
-    u64 d = (bytes > 10240) ? (static_cast<u64>(bytes) * GDROM_CYCLES_PER_SECTOR / 2048)
+    u64 delay = (bytes > 10240) ? (static_cast<u64>(bytes) * GDROM_CYCLES_PER_SECTOR / 2048)
                             : (static_cast<u64>(bytes) * 2);
-    return d < 16 ? 16 : d;
+    return delay < 16 ? 16 : delay;
 }
 
 static void gd_sch_stream_tick(void *ptr, u64 key, u64 clock, u32 jitter) {
@@ -113,28 +113,28 @@ void DRIVE::stream_drain() {
     auto &g1 = bus->g1.io;
     if (!stream.kick_active || !(g1.SB_GDST & 1) || !(g1.SB_GDEN & 1) || dma_done.still_sch) return;
 
-    u64 n = stream.kick_want - stream.kick_done;
+    u64 burst_bytes = stream.kick_want - stream.kick_done;
 
-    u64 b = stream.drained_bytes, endb = b + n;
+    u64 drained = stream.drained_bytes, drained_end = drained + burst_bytes;
     bool stalled = false;
-    while (b < endb) {
-        u32 sec = stream.base_fad + static_cast<u32>(b / stream.ssz);
-        u32 intra = static_cast<u32>(b % stream.ssz);
+    while (drained < drained_end) {
+        u32 sector = stream.base_fad + static_cast<u32>(drained / stream.ssz);
+        u32 intra = static_cast<u32>(drained % stream.ssz);
         u32 run = stream.ssz - intra;
-        if (run > endb - b) run = static_cast<u32>(endb - b);
+        if (run > drained_end - drained) run = static_cast<u32>(drained_end - drained);
         bool pending = false;
-        const u8 *src = disc.try_sector(sec, pending);
+        const u8 *src = disc.try_sector(sector, pending);
         if (pending) {
-            disc.prefetch(sec, static_cast<u32>(stream.total_bytes / stream.ssz - b / stream.ssz));
+            disc.prefetch(sector, static_cast<u32>(stream.total_bytes / stream.ssz - drained / stream.ssz));
             stalled = true;
             break;
         }
         if (src) gd_dma_write(stream.dma_dst, src + stream.off + intra, run);
         stream.dma_dst += run;
-        b += run;
+        drained += run;
     }
-    stream.kick_done += b - stream.drained_bytes;
-    stream.drained_bytes = b;
+    stream.kick_done += drained - stream.drained_bytes;
+    stream.drained_bytes = drained;
     {
         u32 drained_sectors = static_cast<u32>(stream.drained_bytes / stream.ssz);
         read_params.start_sector = stream.base_fad + drained_sectors;
@@ -204,10 +204,10 @@ u32 DRIVE::read_user_offset(u32 ssz, u32 fad) {
     if (ssz == 2340) return 12;
     if (ssz != 2048) return 0;
     if (disc.valid) {
-        u32 ti = disc.get_track_from_LBA(fad);
-        if (ti < disc.num_tracks) {
-            if (disc.tracks[ti].sector_size == 2048) return 0;
-            if (disc.tracks[ti].mode == CDMODE_MODE2) return 24;
+        u32 track = disc.get_track_from_LBA(fad);
+        if (track < disc.num_tracks) {
+            if (disc.tracks[track].sector_size == 2048) return 0;
+            if (disc.tracks[track].mode == CDMODE_MODE2) return 24;
         }
     }
     return 16;
@@ -459,17 +459,17 @@ void DRIVE::spi_cd_read() {
     if (sector_number.status == GD_PLAY) sector_number.status = GD_PAUSE;
     cdda.playing = 0;
     cdda.buf_valid = false;
-    auto &rc = packet_cmd.GDReadBlock;
+    auto &read_cmd = packet_cmd.GDReadBlock;
     u32 sector_size = 2048;
-    if (rc.head && rc.subh && rc.data && rc.expdtype == 3 && rc.other == 0) sector_size = 2340;
-    else if (rc.other == 1 || rc.expdtype == 1) sector_size = 2352;
+    if (read_cmd.head && read_cmd.subh && read_cmd.data && read_cmd.expdtype == 3 && read_cmd.other == 0) sector_size = 2340;
+    else if (read_cmd.other == 1 || read_cmd.expdtype == 1) sector_size = 2352;
 
-    read_params.start_sector = rc.prmtype
-        ? (rc.b[2] * 60 * 75 + rc.b[3] * 75 + rc.b[4])
-        : ((rc.b[2] << 16) | (rc.b[3] << 8) | rc.b[4]);
+    read_params.start_sector = read_cmd.prmtype
+        ? (read_cmd.b[2] * 60 * 75 + read_cmd.b[3] * 75 + read_cmd.b[4])
+        : ((read_cmd.b[2] << 16) | (read_cmd.b[3] << 8) | read_cmd.b[4]);
     read_params.remaining_sectors = (packet_cmd.data_8[0] == 0x30)
-        ? ((rc.b[8] << 16) | (rc.b[9] << 8) | rc.b[10])
-        : ((rc.b[6] << 8) | rc.b[7]);
+        ? ((read_cmd.b[8] << 16) | (read_cmd.b[9] << 8) | read_cmd.b[10])
+        : ((read_cmd.b[6] << 8) | read_cmd.b[7]);
     read_params.sector_size = sector_size;
 
     dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_READ fad %d count %d size %d dma %d",
@@ -484,26 +484,26 @@ void DRIVE::spi_cd_read() {
 
 void DRIVE::spi_request_session() {
     u32 session = packet_cmd.data_8[2];
-    u8 si[6]{};
-    si[0] = sector_number.status;
+    u8 response[6]{};
+    response[0] = sector_number.status;
     u32 nsessions = disc.valid ? disc.num_sessions() : 1;
     if (session == 0) {
-        si[2] = nsessions;
+        response[2] = nsessions;
         u32 endfad = disc.end_of_last_track;
-        si[3] = endfad >> 16;
-        si[4] = endfad >> 8;
-        si[5] = endfad;
+        response[3] = endfad >> 16;
+        response[4] = endfad >> 8;
+        response[5] = endfad;
     } else if (session <= nsessions) {
         i32 first_no = 1;
         u32 start_fad = 150;
         disc.session_info(session, first_no, start_fad);
-        si[2] = first_no <= 0 ? 1 : first_no;
-        si[3] = start_fad >> 16;
-        si[4] = start_fad >> 8;
-        si[5] = start_fad;
+        response[2] = first_no <= 0 ? 1 : first_no;
+        response[3] = start_fad >> 16;
+        response[4] = start_fad >> 8;
+        response[5] = start_fad;
     }
     dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_SES session %d", session);
-    spi_pio_end(si, packet_cmd.data_8[4], gds_pio_end);
+    spi_pio_end(response, packet_cmd.data_8[4], gds_pio_end);
 }
 
 void DRIVE::spi_request_status() {
@@ -551,39 +551,39 @@ void DRIVE::spi_get_subcode() {
     u32 format = packet_cmd.data_8[1] & 0xF;
     u32 alloc_len = (packet_cmd.data_8[3] << 8) | packet_cmd.data_8[4];
     u32 fad = cdda.playing ? cdda.current_fad : read_params.start_sector;
-    u8 sc[100]{};
-    sc[1] = sector_number.status == GD_PLAY ? 0x11 : (sector_number.status == GD_PAUSE ? 0x12 : 0x15);
+    u8 subcode[100]{};
+    subcode[1] = sector_number.status == GD_PLAY ? 0x11 : (sector_number.status == GD_PAUSE ? 0x12 : 0x15);
     u32 tracknum = 0, index = 0, mm = 0, ss = 0, ff = 0;
     if (disc.valid) disc.track_CD_time(fad, tracknum, index, mm, ss, ff);
     u32 elapsed = CD::msf_to_lba(mm, ss, ff);
     u32 size = 4;
     if (format == 1) {
         size = 0xE;
-        sc[3] = 0xE;
-        sc[4] = (4 << 4) | 1;
-        sc[5] = tracknum + 1;
-        sc[6] = index;
-        sc[7] = elapsed >> 16;
-        sc[8] = elapsed >> 8;
-        sc[9] = elapsed;
-        sc[11] = fad >> 16;
-        sc[12] = fad >> 8;
-        sc[13] = fad;
+        subcode[3] = 0xE;
+        subcode[4] = (4 << 4) | 1;
+        subcode[5] = tracknum + 1;
+        subcode[6] = index;
+        subcode[7] = elapsed >> 16;
+        subcode[8] = elapsed >> 8;
+        subcode[9] = elapsed;
+        subcode[11] = fad >> 16;
+        subcode[12] = fad >> 8;
+        subcode[13] = fad;
     }
-    else sc[3] = 4;
+    else subcode[3] = 4;
     dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_GET_SCD fmt %d fad %d", format, fad);
-    u32 n = size < alloc_len ? size : alloc_len;
-    spi_pio_end(sc, n < sizeof(sc) ? n : sizeof(sc), gds_pio_end);
+    u32 length = size < alloc_len ? size : alloc_len;
+    spi_pio_end(subcode, length < sizeof(subcode) ? length : sizeof(subcode), gds_pio_end);
 }
 
 void DRIVE::spi_cd_seek() {
     stream_cancel();
     u32 param_type = packet_cmd.data_8[1] & 7;
-    auto &b = packet_cmd.data_8;
+    auto &packet = packet_cmd.data_8;
     dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_SEEK ptype %d", param_type);
     switch (param_type) {
-        case 1: read_params.start_sector = (b[2] << 16) | (b[3] << 8) | b[4]; sector_number.status = GD_PAUSE; break;
-        case 2: read_params.start_sector = b[2] * 60 * 75 + b[3] * 75 + b[4]; sector_number.status = GD_PAUSE; break;
+        case 1: read_params.start_sector = (packet[2] << 16) | (packet[3] << 8) | packet[4]; sector_number.status = GD_PAUSE; break;
+        case 2: read_params.start_sector = packet[2] * 60 * 75 + packet[3] * 75 + packet[4]; sector_number.status = GD_PAUSE; break;
         case 3: read_params.start_sector = 150; sector_number.status = GD_STANDBY; cdda.playing = 0; break;
         case 4: sector_number.status = GD_PAUSE; cdda.playing = 0; break;
         default: break;
@@ -604,14 +604,14 @@ void DRIVE::mix_cdda(i32 &out_l, i32 &out_r) {
         cdda.buf_valid = true;
     }
 
-    auto *smp = reinterpret_cast<const i16 *>(cdda.buf);
-    i32 l = smp[cdda.sample_in_sector * 2], r = smp[cdda.sample_in_sector * 2 + 1];
+    auto *samples = reinterpret_cast<const i16 *>(cdda.buf);
+    i32 left = samples[cdda.sample_in_sector * 2], right = samples[cdda.sample_in_sector * 2 + 1];
     if (disc.cdda_bigendian) {
-        l = static_cast<i16>(__builtin_bswap16(static_cast<u16>(l)));
-        r = static_cast<i16>(__builtin_bswap16(static_cast<u16>(r)));
+        left = static_cast<i16>(__builtin_bswap16(static_cast<u16>(left)));
+        right = static_cast<i16>(__builtin_bswap16(static_cast<u16>(right)));
     }
-    out_l += l;
-    out_r += r;
+    out_l += left;
+    out_r += right;
     if (++cdda.sample_in_sector >= 588) {
         cdda.sample_in_sector = 0;
         cdda.buf_valid = false;
@@ -741,24 +741,24 @@ void DRIVE::enter_read_sector_pio() {
     // byte_count is a 16-bit register: a full 32-sector (65536-byte) block would wrap it to 0,
     // leaving the gdc driver to drain "0 bytes" and the command to never complete.
     u32 max_sectors = ((sizeof(pio_buff.data) - 1) / ssz);
-    u32 n = read_params.remaining_sectors;
+    u32 sectors = read_params.remaining_sectors;
     gd_states next = gds_pio_end;
-    if (n > max_sectors) {
-        n = max_sectors;
+    if (sectors > max_sectors) {
+        sectors = max_sectors;
         next = gds_readsector_pio;
     }
 
     u8 *dst = reinterpret_cast<u8 *>(pio_buff.data);
-    disc.prefetch(read_params.start_sector, n);
-    for (u32 i = 0; i < n; i++) {
+    disc.prefetch(read_params.start_sector, sectors);
+    for (u32 i = 0; i < sectors; i++) {
         u8 *src = disc.ptr_to_data_abs(read_params.start_sector + i);
         if (src) memcpy(dst, src + off, ssz);
         else memset(dst, 0, ssz);
         dst += ssz;
     }
-    read_params.start_sector += n;
-    read_params.remaining_sectors -= n;
-    spi_pio_end(nullptr, n * ssz, next);
+    read_params.start_sector += sectors;
+    read_params.remaining_sectors -= sectors;
+    spi_pio_end(nullptr, sectors * ssz, next);
 }
 
 void DRIVE::reset() {
@@ -951,7 +951,7 @@ u64 DRIVE::read_io8(u32 addr, bool *success)
             }
             else
             {
-                u32 rv = pio_buff.data[pio_buff.index];
+                u32 word = pio_buff.data[pio_buff.index];
                 pio_buff.index += 1;
                 byte_count.u -= 2;
                 if (pio_buff.index == pio_buff.size)
@@ -959,7 +959,7 @@ u64 DRIVE::read_io8(u32 addr, bool *success)
                     assert(pio_buff.next_state != gds_pio_send_data);
                     setstate(pio_buff.next_state);
                 }
-                return rv;
+                return word;
             }
             return 0;
         case 0x005F7084: // Error
@@ -1001,29 +1001,29 @@ void DRIVE::insert_disc(multi_file_set &mfs) {
     if (disc.valid) {
         for (auto &t : disc.tracks) {
             if (t.area != GD_AREA_HIGH || t.mode == CDMODE_AUDIO) continue;
-            u8 *ip = disc.ptr_to_data_abs(t.idx1_lba);
-            if (!ip) break;
+            u8 *ip_bin = disc.ptr_to_data_abs(t.idx1_lba);
+            if (!ip_bin) break;
             // IP.BIN user data starts after the sector preamble: MODE1-raw = 16, MODE2 Form1 = 24,
             // and a COOKED sector stores the user data at the slot start = 0.
-            u32 udoff = 0;
+            u32 user_data_offset = 0;
             bool found = false;
             for (u32 cand : {read_user_offset(2048, t.idx1_lba), 16u, 24u, 0u})
-                if (!memcmp(ip + cand, "SEGA SEGAKATANA", 15)) {
-                    udoff = cand;
+                if (!memcmp(ip_bin + cand, "SEGA SEGAKATANA", 15)) {
+                    user_data_offset = cand;
                     found = true;
                     break;
                 }
             if (found) {
                 // IP.BIN byte 0x3D = peripheral/VGA flag: '1' if the game supports the VGA box.
-                bus->cpu.disc_supports_vga = (ip[udoff + 0x3D] == '1');
-                const void *areas = ip + udoff + 0x30;
-                bool ju = memchr(areas, 'J', 8), us = memchr(areas, 'U', 8), eu = memchr(areas, 'E', 8);
-                u32 &reg = bus->settings.region;
-                if (ju || us || eu) {
-                    if (reg == 0 && !ju) reg = us ? 1 : 2;
-                    else if (reg == 1 && !us) reg = eu ? 2 : 0;
-                    else if (reg == 2 && !eu) reg = us ? 1 : 0;
-                    else if (reg == 3) reg = us ? 1 : (eu ? 2 : 0);
+                bus->cpu.disc_supports_vga = (ip_bin[user_data_offset + 0x3D] == '1');
+                const void *areas = ip_bin + user_data_offset + 0x30;
+                bool region_japan = memchr(areas, 'J', 8), region_usa = memchr(areas, 'U', 8), region_europe = memchr(areas, 'E', 8);
+                u32 &region = bus->settings.region;
+                if (region_japan || region_usa || region_europe) {
+                    if (region == 0 && !region_japan) region = region_usa ? 1 : 2;
+                    else if (region == 1 && !region_usa) region = region_europe ? 2 : 0;
+                    else if (region == 2 && !region_europe) region = region_usa ? 1 : 0;
+                    else if (region == 3) region = region_usa ? 1 : (region_europe ? 2 : 0);
                 }
             }
             break;

@@ -36,20 +36,20 @@ struct core : jsm_system {
         bool success = true;
         u32 full_addr = addr;
         addr &= 0x1FFF'FFFF;
-        auto &t = mem.pages[do_debug][sz >> 1][getbits<20, 28>(addr)];
-        u64 v = t.read(t.ptr, addr, &success);
+        auto &page = mem.pages[do_debug][sz >> 1][getbits<20, 28>(addr)];
+        u64 value = page.read(page.ptr, addr, &success);
         if constexpr(do_debug) {
-            dbgloglog(DCD_BUS_READ, DBGLS_TRACE, "RD %08x(%d): %08llx", addr, sz, v);
+            dbgloglog(DCD_BUS_READ, DBGLS_TRACE, "RD %08x(%d): %08llx", addr, sz, value);
         }
 
         if (!success) {
             printf("\nMISSED READ %08x(%d)\n", full_addr, sz);
-            static int a = 0;
-            if (a++ >= 10) {
+            static int misses = 0;
+            if (misses++ >= 10) {
                 dbg_break("TOO MANY BAD READ", master_cycles);
             }
         }
-        return v;
+        return value;
     }
 
     template<u8 sz, bool do_debug>
@@ -57,8 +57,8 @@ struct core : jsm_system {
         bool success = true;
         u32 full_addr = addr;
         addr &= 0x1FFF'FFFF;
-        auto &t = mem.pages[do_debug][sz >> 1][getbits<20, 28>(addr)];
-        t.write(t.ptr, addr, val, &success);
+        auto &page = mem.pages[do_debug][sz >> 1][getbits<20, 28>(addr)];
+        page.write(page.ptr, addr, val, &success);
         if (cpu.cached_mode && static_cast<u32>(addr - 0x0C00'0000) < 0x0200'0000)
             cpu.block_store.mark_dirty(addr & 0xFF'FFFF);
         if constexpr(do_debug) {
@@ -67,8 +67,8 @@ struct core : jsm_system {
 
         if (!success) {
             printf("\nMISSED WRITE %08x(%d):%08llx\n", full_addr, sz, val);
-            static int a = 0;
-            if (a++ >= 10) {
+            static int misses = 0;
+            if (misses++ >= 10) {
                 dbg_break("TOO MANY BAD WRITE", master_cycles);
             }
         }
@@ -156,8 +156,8 @@ private:
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS
     void frame_stats(u64 dbg_sh4_before, u64 dbg_arm_before);
 #endif
-    void mmap_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC rf, MEM_WRITE_FUNC wf);
-    void mmap_io_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC rf, MEM_WRITE_FUNC wf);
+    void mmap_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC read_fn, MEM_WRITE_FUNC write_fn);
+    void mmap_io_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC read_fn, MEM_WRITE_FUNC write_fn);
 
     void CPU_state_after_boot_rom();
     void RAM_state_after_boot_rom();
