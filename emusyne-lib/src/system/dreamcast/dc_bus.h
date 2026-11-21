@@ -18,6 +18,7 @@
 #include "dc_gdrom.h"
 #include "dc_flash.h"
 #include "dc_g1.h"
+#include "fastmem/dc_host_memory.h"
 #include "dc_rtc.h"
 #include "dc_g2.h"
 #include "aica/dc_aica.h"
@@ -102,10 +103,7 @@ struct core : jsm_system {
     MEM mem{};
     void *RAM{};
 
-    u8 wince_tlb_mode{2};
-    u8 ti_lazy_mode{2};
-    bool disc_wince_approved{};
-    char disc_product_id[16]{}; // IP.BIN product number, offset 0x40, 10 chars
+    HOST_MEMORY host_memory{this};
 
     struct {
         u32 broadcast{0}; // 0 -> NTSC{}, 1 -> PAL{}, 2 -> PAL/M{}, 3 -> PAL/N{}, 4 -> default
@@ -153,19 +151,15 @@ struct core : jsm_system {
     } pios{};
     void do_sideload();
 
-private:
     void setup_mmap();
-    bool bring_up_hw_fastmem();
-    void mmu_relayout_now();
+
+private:
 #if DC_DUMPRAM || DC_HASHLOG || DC_HASHCHK
     void log_frame_ram();
 #endif
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS
     void frame_stats(u64 dbg_sh4_before, u64 dbg_arm_before);
 #endif
-    bool want_hostmem{true};
-    bool want_sq_burst{true};
-    bool want_premap{true};
     void mmap_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC rf, MEM_WRITE_FUNC wf);
     void mmap_io_range(u32 range_start, u32 range_end, u32 do_debug, u32 sz, void *ptr, MEM_READ_FUNC rf, MEM_WRITE_FUNC wf);
 

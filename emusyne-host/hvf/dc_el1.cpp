@@ -56,8 +56,8 @@ void mmu_unmap(void *opaque, uint32_t va, uint32_t pgbytes) {
 
 void mmu_flush(void *opaque) {
     auto &s = *static_cast<adapter *>(opaque);
-    const bool retain = s.dc && (s.dc->ti_lazy_mode == 1 ||
-        (s.dc->ti_lazy_mode == 2 && s.dc->disc_wince_approved));
+    const bool retain = s.dc && (s.dc->host_memory.ti_lazy_mode == 1 ||
+        (s.dc->host_memory.ti_lazy_mode == 2 && s.dc->host_memory.disc_wince_approved));
     require_mapping(s.mmu.invalidate(retain));
 }
 

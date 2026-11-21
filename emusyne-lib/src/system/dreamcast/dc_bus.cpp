@@ -197,7 +197,7 @@ core::core() :
     cpu.fetch_ins_debug = &cpu_fetch_ins<true>;
     cpu.sq_select = &dc_sq_select;
     cpu.sq_flush_phys = &dc_sq_flush_phys;
-    cpu.mmu_relayout = [](void *ctx) { static_cast<core *>(ctx)->mmu_relayout_now(); };
+    cpu.mmu_relayout = [](void *ctx) { static_cast<core *>(ctx)->host_memory.relayout_mmu(); };
     cpu.mmu_relayout_ctx = this;
 
     aica.ext_irq = &aica_irq;

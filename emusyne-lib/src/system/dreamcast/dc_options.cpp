@@ -18,22 +18,22 @@ void core::option_changed(const char *key, i32 value)
             cpu.cached_mode = want_cached; cpu.jit_enable = want_jit; cpu.drop_block_cache();
         }
         if (want_jit) {
-            bring_up_hw_fastmem();
+            host_memory.bring_up_fastmem();
             cpu.jit_async = true;
-            if (cpu.mmu_on && want_hostmem && !cpu.mmu_win_base) cpu.mmu_reset_pending = true;
+            if (cpu.mmu_on && host_memory.want_hostmem && !cpu.mmu_win_base) cpu.mmu_reset_pending = true;
         }
         else if (cpu.jit_mmu) cpu.jit_mmu = false;
     }
     else if (strcmp(key, "sh4_jit_mmu") == 0) {
         if (value == 1) {
-            want_hostmem = true;
+            host_memory.want_hostmem = true;
             if (cpu.mmu_on && !cpu.mmu_win_base) cpu.mmu_reset_pending = true;
             else if (cpu.mmu_hostmem) {
-                bool want = cpu.jit_enable && want_hostmem;
+                bool want = cpu.jit_enable && host_memory.want_hostmem;
                 if (cpu.jit_mmu != want) { cpu.jit_mmu = want; cpu.drop_block_cache(); }
             }
         } else {
-            want_hostmem = false;
+            host_memory.want_hostmem = false;
             if (cpu.jit_mmu) { cpu.jit_mmu = false; cpu.drop_block_cache(); }
         }
     }
@@ -113,7 +113,7 @@ void core::option_changed(const char *key, i32 value)
     }
     else if (strcmp(key, "sh4_hw_fastmem") == 0) {
         bool want = (value == 1);
-        if (want) bring_up_hw_fastmem();
+        if (want) host_memory.bring_up_fastmem();
         else if (cpu.hw_fastmem) { cpu.hw_fastmem = false; cpu.drop_block_cache(); }
     }
     else if (strcmp(key, "sh4_jit_bake") == 0) {
@@ -122,9 +122,9 @@ void core::option_changed(const char *key, i32 value)
     }
     else if (strcmp(key, "sh4_jit_mmu_hostmem") == 0) {
         bool want = (value != 0);
-        want_hostmem = want;
+        host_memory.want_hostmem = want;
         if (cpu.mmu_win_base) {
-            bool new_jit_mmu = cpu.jit_enable && cpu.mmu_hostmem && want_hostmem;
+            bool new_jit_mmu = cpu.jit_enable && cpu.mmu_hostmem && host_memory.want_hostmem;
             if (cpu.jit_mmu != new_jit_mmu) { cpu.jit_mmu = new_jit_mmu; cpu.drop_block_cache(); }
         } else if (want && cpu.mmu_on) {
             cpu.mmu_reset_pending = true;
@@ -135,7 +135,7 @@ void core::option_changed(const char *key, i32 value)
     }
     else if (strcmp(key, "sh4_jit_mmu_premap") == 0) {
         bool want = (value != 0);
-        want_premap = want;
+        host_memory.want_premap = want;
         if (cpu.mmu_hostmem) {
             cpu.mmu_premap = want;
             if (!want) cpu.premap_clear();
@@ -143,22 +143,22 @@ void core::option_changed(const char *key, i32 value)
     }
     else if (strcmp(key, "sh4_mmu_sq_pref_burst") == 0) {
         bool want = (value != 0);
-        want_sq_burst = want;
+        host_memory.want_sq_burst = want;
         if (cpu.sq_flush_phys_enable != want) {
             cpu.sq_flush_phys_enable = want;
             cpu.drop_block_cache();
         }
     }
     else if (strcmp(key, "sh4_mmu_ti_lazy") == 0) {
-        ti_lazy_mode = (value < 0 || value > 2) ? 0u : static_cast<u8>(value);
-        if (cpu.mmu_hostmem) mmu_relayout_now();
+        host_memory.ti_lazy_mode = (value < 0 || value > 2) ? 0u : static_cast<u8>(value);
+        if (cpu.mmu_hostmem) host_memory.relayout_mmu();
     }
     else if (strcmp(key, "sh4_jit_xpage_link") == 0) {
         cpu.jit_xpage_link = (value != 0);
     }
     else if (strcmp(key, "sh4_wince_tlb_hack") == 0) {
-        wince_tlb_mode = (value < 0 || value > 2) ? 0u : static_cast<u8>(value);
-        cpu.wince_tlb_hack = (wince_tlb_mode == 1) ? 2u : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
+        host_memory.wince_tlb_mode = (value < 0 || value > 2) ? 0u : static_cast<u8>(value);
+        cpu.wince_tlb_hack = (host_memory.wince_tlb_mode == 1) ? 2u : (host_memory.wince_tlb_mode == 2 && host_memory.disc_wince_approved) ? 2u : 0u;
 #if DC_DIAG || DC_HOSTMMU_DIAG
         cpu.dbg_wince_tlb_fill = cpu.dbg_wince_tlb_data_fill = cpu.dbg_wince_tlb_instr_fill = 0;
         cpu.dbg_wince_tlb_fail = cpu.dbg_wince_tlb_cycles = 0;
