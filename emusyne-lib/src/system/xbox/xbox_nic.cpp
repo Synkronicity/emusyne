@@ -7,9 +7,13 @@ constexpr u32 insignia_dns = 0x2e6540af; // 46.101.64.175
 }
 
 NVNET::mac::memory core::nic_memory() { return {this, bus_master_read, bus_master_write}; }
+
 // Without bus mastering the controller cannot reach its ring.
 void core::nic_transmit() {
-    if (!(net_pci.command & 4)) { net.kick = false; return; }
+    if (!(net_pci.command & 4)) {
+        net.kick = false;
+        return;
+    }
     net.transmit(nic_memory(), [&](const std::vector<u8> &frame) {
         (void)nic_link.to_host.push(frame.data(), frame.size());
     });

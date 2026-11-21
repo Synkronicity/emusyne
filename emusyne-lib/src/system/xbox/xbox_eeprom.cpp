@@ -7,9 +7,14 @@ namespace {
 void rc4(const u8 *key, size_t key_size, u8 *data, size_t size) {
     u8 s[256];
     for (u32 n = 0; n < 256; ++n) s[n] = static_cast<u8>(n);
-    for (u32 n = 0, j = 0; n < 256; ++n) { j = (j + s[n] + key[n % key_size]) & 255; std::swap(s[n], s[j]); }
+    for (u32 n = 0, j = 0; n < 256; ++n) {
+        j = (j + s[n] + key[n % key_size]) & 255;
+        std::swap(s[n], s[j]);
+    }
     for (size_t n = 0, i = 0, j = 0; n < size; ++n) {
-        i = (i + 1) & 255; j = (j + s[i]) & 255; std::swap(s[i], s[j]);
+        i = (i + 1) & 255;
+        j = (j + s[i]) & 255;
+        std::swap(s[i], s[j]);
         data[n] ^= s[(s[i] + s[j]) & 255];
     }
 }
@@ -20,7 +25,8 @@ u32 eeprom_checksum(const u8 *data, size_t size) {
     for (size_t n = 0; n + 4 <= size; n += 4) {
         const u32 v = u32{data[n]} | (u32{data[n + 1]} << 8) | (u32{data[n + 2]} << 16) | (u32{data[n + 3]} << 24);
         const u64 sum = ((u64{high} << 32) | low) + v;
-        high = static_cast<u32>(sum >> 32); low += v;
+        high = static_cast<u32>(sum >> 32);
+        low += v;
     }
     return ~(high + low);
 }
@@ -141,14 +147,23 @@ bool apply_console_settings(std::array<u8, 256> &e, const console_settings &sett
     if (settings.audio_mode >= 1 && settings.audio_mode <= 3) audio = (audio & ~0xffu) | static_cast<u32>(settings.audio_mode == 2 ? 1 : settings.audio_mode == 3 ? 2 : 0);
     if (settings.digital_audio >= 1 && settings.digital_audio <= 3)
         audio = (audio & ~0x00030000u) | (settings.digital_audio == 2 ? 0x00010000u : settings.digital_audio == 3 ? 0x00030000u : 0u);
-    put32(&e[0x94], video); put32(&e[0x98], audio);
+    put32(&e[0x94], video);
+    put32(&e[0x98], audio);
     if (settings.time_zone == 1 && zone) {
         for (u32 at = 0x64; at < 0x90; ++at) e[at] = 0;
         put32(&e[0x64], static_cast<u32>(zone->bias));
-        std::copy_n(zone->standard_name, 4, &e[0x68]); std::copy_n(zone->daylight_name, 4, &e[0x6c]);
-        const auto put_rule = [&](u32 at, const host_time_zone::rule &r) {e[at]=r.month;e[at+1]=r.week;e[at+2]=r.weekday;e[at+3]=r.hour; };
-        put_rule(0x78, zone->standard_date); put_rule(0x7c, zone->daylight_date);
-        put32(&e[0x88], static_cast<u32>(zone->standard_bias)); put32(&e[0x8c], static_cast<u32>(zone->daylight_bias));
+        std::copy_n(zone->standard_name, 4, &e[0x68]);
+        std::copy_n(zone->daylight_name, 4, &e[0x6c]);
+        const auto put_rule = [&](u32 at, const host_time_zone::rule &r) {
+            e[at] = r.month;
+            e[at + 1] = r.week;
+            e[at + 2] = r.weekday;
+            e[at + 3] = r.hour;
+        };
+        put_rule(0x78, zone->standard_date);
+        put_rule(0x7c, zone->daylight_date);
+        put32(&e[0x88], static_cast<u32>(zone->standard_bias));
+        put32(&e[0x8c], static_cast<u32>(zone->daylight_bias));
         other = zone->daylight() ? other & ~2u : other | 2u;
         put32(&e[0xb8], other);
     }

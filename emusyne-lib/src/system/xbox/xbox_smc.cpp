@@ -7,7 +7,10 @@ void core::advance(u64 now) {
         challenge_due = now + challenge_ticks;
     }
     if (boot != boot_state::challenge) return;
-    if (now >= challenge_due) { boot = boot_state::timed_out; return; }
+    if (now >= challenge_due) {
+        boot = boot_state::timed_out;
+        return;
+    }
     if (!response_submitted) return;
     // P01 PIC 0BF6..0C32. Each addition wraps to a byte. The second mix uses challenge[2], not [3].
     const u8 first_mix = (challenge[0] << 2) ^ (challenge[1] + 0x39) ^
@@ -32,7 +35,8 @@ bool core::transfer(bool read, u8 command, u8 &data) {
             case 0x11: data = interrupt_reasons; interrupt_reasons = 0; return true;
             case 0x1b: data = scratch; return true;
             case 0x1c: case 0x1d: case 0x1e: case 0x1f:
-                data = challenge[command - 0x1c]; return true;
+                data = challenge[command - 0x1c];
+                return true;
             case 0x01: {
                 constexpr u8 version[]{'P', '0', '1'};
                 data = version[version_index];
@@ -42,10 +46,12 @@ bool core::transfer(bool read, u8 command, u8 &data) {
             // P01 reads use different command numbers than report writes.
             case 0x14:
                 if (!failures_written) return false;
-                data = ram_failures; return true;
+                data = ram_failures;
+                return true;
             case 0x15:
                 if (!population_written) return false;
-                data = ram_population; return true;
+                data = ram_population;
+                return true;
             default: return false;
         }
     }
@@ -78,12 +84,16 @@ bool core::transfer(bool read, u8 command, u8 &data) {
         case 0x1a: interrupt_enable = data; return true;
         case 0x1b: scratch = data; return true;
         case 0x20:
-            response[0] = data; return true;
+            response[0] = data;
+            return true;
         case 0x21:
-            response[1] = data; response_submitted = true; return true;
+            response[1] = data;
+            response_submitted = true;
+            return true;
         case 0x01:
             if (data) return false;
-            version_index = 0; return true;
+            version_index = 0;
+            return true;
         case 0x12:
             // P01 accepts population FF or 00, or 0F with failures F0.
             if (!population_written) return false;

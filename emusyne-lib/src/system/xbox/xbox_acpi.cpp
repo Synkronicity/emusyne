@@ -24,11 +24,13 @@ void ACPI::update_interrupt() {
 }
 
 void ACPI::latch_event(u16 events) {
-    pm_gpe.status |= events; update_interrupt();
+    pm_gpe.status |= events;
+    update_interrupt();
 }
 
 void ACPI::latch_fixed_event(u16 events) {
-    pm_fixed.status |= events & 0x8f31; update_interrupt();
+    pm_fixed.status |= events & 0x8f31;
+    update_interrupt();
 }
 
 void ACPI::advance(u64 now) {
@@ -61,7 +63,8 @@ bool ACPI::read_fixed_hardware(u8 offset, u8 width, u32 &value) {
         return true;
     }
     if ((offset == 4 && (width == 1 || width == 2)) || (offset == 5 && width == 1)) {
-        value = (pm1_control >> ((offset - 4) * 8)) & lane_mask(width); return true;
+        value = (pm1_control >> ((offset - 4) * 8)) & lane_mask(width);
+        return true;
     }
     if ((offset == 0x28 && (width == 1 || width == 2)) || (offset == 0x29 && width == 1)) {
         advance(bus->now());
@@ -90,15 +93,21 @@ bool ACPI::write_fixed_hardware(u8 offset, u8 width, u32 value) {
         const u16 enable = (bank.enable & ~(mask >> 16)) | (bits >> 16);
         if (offset < 4 && (enable & ~0x0721)) return false;
         advance(bus->now());
-        bank.status &= ~bits; bank.enable = enable;
-        update_interrupt(); schedule(); return true;
+        bank.status &= ~bits;
+        bank.enable = enable;
+        update_interrupt();
+        schedule();
+        return true;
     }
     if ((offset == 4 && (width == 1 || width == 2)) || (offset == 5 && width == 1)) {
         const u32 shift = (offset - 4) * 8, mask = lane_mask(width) << shift;
         const u32 next = (pm1_control & ~mask) | ((value << shift) & mask);
         if (next & ~0x1c03u) return false;
         advance(bus->now());
-        pm1_control = next; update_interrupt(); schedule(); return true;
+        pm1_control = next;
+        update_interrupt();
+        schedule();
+        return true;
     }
     if ((offset == 0x28 && (width == 1 || width == 2)) || (offset == 0x29 && width == 1)) {
         advance(bus->now());
@@ -106,7 +115,9 @@ bool ACPI::write_fixed_hardware(u8 offset, u8 width, u32 value) {
         // Summary and reserved bits ignore writes. Clearing an alias updates the single
         // underlying latch.
         pm_gpe.status &= ~(bits & 0x4720);
-        update_interrupt(); schedule(); return true;
+        update_interrupt();
+        schedule();
+        return true;
     }
     // PM08 is read-only. Writes have no reset/phase side effect.
     return within(offset, width, 8);
@@ -184,7 +195,10 @@ bool ACPI::gpio_level(u8 pin, bool &high) const {
     // Alternate functions can drive the pad themselves.
     if (gpio[pin].control & 8) return false;
     const i32 drive = gpio_output(pin);
-    if (drive >= 0) { high = drive; return true; }
+    if (drive >= 0) {
+        high = drive;
+        return true;
+    }
     if (!gpio[pin].input_known) return false;
     high = gpio[pin].input;
     return true;

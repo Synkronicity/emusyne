@@ -55,29 +55,40 @@ struct eeprom_device {
     bool load(std::span<const u8> image) {
         if (image.size() != bytes.size()) return false;
         std::copy(image.begin(), image.end(), bytes.begin());
-        loaded = true; dirty = false; cursor = 0; program = {}; return true;
+        loaded = true;
+        dirty = false;
+        cursor = 0;
+        program = {};
+        return true;
     }
+
     void advance(u64 now) {
         if (!program.count || now < program.due) return;
         for (u8 n = 0; n < program.count; ++n) {
             const u8 at = (program.offset & 0xf8) | ((program.offset + n) & 7);
             const u8 value = program.data >> (8 * n);
-            dirty |= bytes[at] != value; bytes[at] = value;
+            dirty |= bytes[at] != value;
+            bytes[at] = value;
         }
         program = {};
     }
+
     void rebase_clock(u64 now) {
         // Board CPU reset does not erase NVRAM or cut EEPROM power.
         advance(now);
         if (program.count) program.due -= now;
         cursor = 0;
     }
+
     result transfer(bool read, u8 type, u8 command, u16 &data, u64 address_at, u64 stop_at) {
         if (!loaded || type > 3) return result::unavailable;
         advance(address_at);
         if (program.count) return result::nack;
         if (type == 0) return result::ack; // address-only ACK polling
-        if (type == 1 && !read) { cursor = static_cast<u8>(data); return result::ack; } // dummy address write
+        if (type == 1 && !read) { // dummy address write
+            cursor = static_cast<u8>(data);
+            return result::ack;
+        }
         if (type >= 2) cursor = command;
         const u8 count = type == 3 ? 2 : 1;
         if (read) {

@@ -33,14 +33,18 @@ void RTC::schedule() {
 }
 
 void RTC::advance(u64 now) {
-    if (!running(chip)) { chip.uip = false; return; }
+    if (!running(chip)) {
+        chip.uip = false;
+        return;
+    }
     if (now < clock.epoch) return;
     const u64 ticks = static_cast<u64>(static_cast<unsigned __int128>(now - clock.epoch) * 32768 / core::timing_hz);
     if (ticks < clock.observed) return;
     const u32 step = period(chip.ram[10]);
     if (step && ticks / step > clock.observed / step) chip.periodic_tick();
     while (ticks >= clock.update_due) {
-        chip.tick_second(); clock.update_due += 32768;
+        chip.tick_second();
+        clock.update_due += 32768;
     }
     clock.observed = ticks;
     // Atomic calendar transfer preceded by eight oscillator clocks of warning.
@@ -52,7 +56,8 @@ bool RTC::read(u16 port, u8 width, u32 &value) {
     if (width != 1 || (port != 0x71 && port != 0x73)) return false;
     advance(bus->now());
     value = chip.read(1);
-    bus->lpc.set_irq(8, chip.irq_active()); schedule();
+    bus->lpc.set_irq(8, chip.irq_active());
+    schedule();
     return true;
 }
 
@@ -76,10 +81,13 @@ bool RTC::write(u16 port, u8 width, u8 value) {
     else chip.write(port & 1, value);
     if (port == 0x70) clock.nmi_disabled = value & 0x80;
     if ((port & 1) && index == 10 && was_running != running(chip)) {
-        clock.epoch = now; clock.observed = 0;
+        clock.epoch = now;
+        clock.observed = 0;
         clock.update_due = 16384; // divider release: first update at 500 ms
     }
-    advance(now); bus->lpc.set_irq(8, chip.irq_active()); schedule();
+    advance(now);
+    bus->lpc.set_irq(8, chip.irq_active());
+    schedule();
     return true;
 }
 
@@ -103,9 +111,12 @@ rtc_datetime civil_from_seconds(i64 seconds) {
     const i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
     const i64 month = mp < 10 ? mp + 3 : mp - 9;
     rtc_datetime out{};
-    out.year = static_cast<u16>(yoe + era * 400 + (month <= 2)); out.month = static_cast<u8>(month);
+    out.year = static_cast<u16>(yoe + era * 400 + (month <= 2));
+    out.month = static_cast<u8>(month);
     out.day = static_cast<u8>(doy - (153 * mp + 2) / 5 + 1);
-    out.hour = static_cast<u8>(of_day / 3600); out.minute = static_cast<u8>(of_day / 60 % 60); out.second = static_cast<u8>(of_day % 60);
+    out.hour = static_cast<u8>(of_day / 3600);
+    out.minute = static_cast<u8>(of_day / 60 % 60);
+    out.second = static_cast<u8>(of_day % 60);
     out.weekday = static_cast<u8>(((days % 7) + 11) % 7); // 1970-01-01 was a Thursday (4)
     return out;
 }
@@ -118,8 +129,12 @@ i64 seconds_from_civil(const rtc_datetime &t) {
 i64 RTC::utc() const {
     // The kernel keeps 2000-2099 in the two-digit year.
     rtc_datetime t{};
-    t.year = static_cast<u16>(2000 + chip.decode(chip.ram[9])); t.month = chip.decode(chip.ram[8]); t.day = chip.decode(chip.ram[7]);
-    t.hour = chip.hour(); t.minute = chip.decode(chip.ram[2]); t.second = chip.decode(chip.ram[0]);
+    t.year = static_cast<u16>(2000 + chip.decode(chip.ram[9]));
+    t.month = chip.decode(chip.ram[8]);
+    t.day = chip.decode(chip.ram[7]);
+    t.hour = chip.hour();
+    t.minute = chip.decode(chip.ram[2]);
+    t.second = chip.decode(chip.ram[0]);
     if (t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 || t.hour > 23 || t.minute > 59 || t.second > 59) return -1;
     return seconds_from_civil(t);
 }
@@ -127,9 +142,13 @@ i64 RTC::utc() const {
 void RTC::set_utc(i64 seconds) {
     const rtc_datetime t = civil_from_seconds(seconds);
     if (t.year < 2000 || t.year > 2099) return;
-    chip.ram[0] = chip.encode(t.second); chip.ram[2] = chip.encode(t.minute); chip.set_hour(t.hour);
+    chip.ram[0] = chip.encode(t.second);
+    chip.ram[2] = chip.encode(t.minute);
+    chip.set_hour(t.hour);
     chip.ram[6] = chip.encode(t.weekday); // 0 is Sunday: what the kernel itself writes
-    chip.ram[7] = chip.encode(t.day); chip.ram[8] = chip.encode(t.month); chip.ram[9] = chip.encode(t.year % 100);
+    chip.ram[7] = chip.encode(t.day);
+    chip.ram[8] = chip.encode(t.month);
+    chip.ram[9] = chip.encode(t.year % 100);
     // The century in 7Fh, where the kernel reads it with the year and writes it when it sets the clock.
     chip.ram[0x7f] = chip.encode(t.year / 100);
 }
@@ -154,7 +173,9 @@ bool core::set_current_rtc_epoch(i64 epoch) {
     if (epoch < 0) return false;
     rtc.set_utc(epoch);
     JSM_RTC &pio = pios.rtc.rtc;
-    pio.user = civil_from_seconds(epoch + pio.utc_offset); pio.source = RTC_SOURCE_USER; pio.reseed = false;
+    pio.user = civil_from_seconds(epoch + pio.utc_offset);
+    pio.source = RTC_SOURCE_USER;
+    pio.reseed = false;
     sync_rtc_pio();
     return rtc.utc() == epoch;
 }

@@ -27,7 +27,8 @@ bool SMBUS::read(u16 port, u8 width, u32 &value) const {
     const u32 offset = port - (pci.bars[region] & ~1u);
     if (region == 2) {
         if (offset || width != 1 || !io.bar2_written) return false;
-        value = io.bar2_control; return true;
+        value = io.bar2_control;
+        return true;
     }
     if (width != 1 && width != 2) return false;
     switch (offset) {
@@ -51,7 +52,9 @@ bool SMBUS::write(u16 port, u8 width, u32 value) {
     if (region == 2) {
         // Observed firmware write and real 1.3 readback; clock meaning unknown.
         if (offset || width != 1 || value != 0x70) return false;
-        io.bar2_control = value; io.bar2_written = true; return true;
+        io.bar2_control = value;
+        io.bar2_written = true;
+        return true;
     }
     if (width != 1 && width != 2) return false;
     switch (offset) {
@@ -61,14 +64,21 @@ bool SMBUS::write(u16 port, u8 width, u32 value) {
             // START and ABORT are commands; cycle type and interrupt enable retain their value.
             if (value & ~0x3fu || (value & 7) > 3) return false;
             if (value & 0x20) {
-                if (io.pending) { io.pending = false; io.status = (io.status & ~8u) | 1; }
-                io.control = value & 0x17; update_interrupt(); return true;
+                if (io.pending) {
+                    io.pending = false;
+                    io.status = (io.status & ~8u) | 1;
+                }
+                io.control = value & 0x17;
+                update_interrupt();
+                return true;
             }
             if ((value & 8) && !io.pending && (io.address >> 1) >= 0x78) return false;
-            io.control = value & 0x17; update_interrupt();
+            io.control = value & 0x17;
+            update_interrupt();
             if (!(value & 8) || io.pending) return true;
             io.request = {io.address, io.command, static_cast<u8>(value & 7), io.data, port};
-            io.pending = true; io.status |= 8;
+            io.pending = true;
+            io.status |= 8;
             // Address/command/data bytes plus ACK bits; START/STOP allowance.
             const u32 type = value & 7;
             const u32 bytes = type == 0 ? 1 : type == 1 ? 2 : (io.address & 1)                   ? type + 2 : type + 1;
@@ -76,7 +86,8 @@ bool SMBUS::write(u16 port, u8 width, u32 value) {
             io.address_at = start + 10 * bit_ticks; // START + address/ACK
             io.due = start + (bytes * 9 + 2) * bit_ticks;
             bus->schedule_deadline(io.due);
-            bus->cpu.refresh_scheduler_deadline(); return true;
+            bus->cpu.refresh_scheduler_deadline();
+            return true;
         }
         case 3: return width == 1 && value == 0;
         case 4: if (value > 255) return false; io.address = value; return true;
@@ -98,8 +109,11 @@ void SMBUS::complete(u64 now) {
             bus->ata.optical.present() ? SMC::core::tray_loaded : SMC::core::tray_empty;
         if (smc.transfer(r.address & 1, r.command, data)) {
             if (r.address & 1) io.data = (io.data & 0xff00) | data;
-            io.pending = false; io.status = (io.status & ~8u) | 0x10;
-            io.completed_at = now; ++io.transactions; update_interrupt();
+            io.pending = false;
+            io.status = (io.status & ~8u) | 0x10;
+            io.completed_at = now;
+            ++io.transactions;
+            update_interrupt();
             if (smc.tray_request != SMC::core::tray_operation::none) {
                 bus->move_tray(smc.tray_request == SMC::core::tray_operation::open);
                 smc.tray_request = SMC::core::tray_operation::none;
@@ -110,8 +124,12 @@ void SMBUS::complete(u64 now) {
     if (slave == 0x45 && r.type == 2) {
         if (r.address & 1) io.data = (io.data & 0xff00) | encoder.registers[r.command];
         else encoder.registers[r.command] = r.data;
-        io.pending = false; io.status = (io.status & ~8u) | 0x10;
-        io.completed_at = now; ++io.transactions; update_interrupt(); return;
+        io.pending = false;
+        io.status = (io.status & ~8u) | 0x10;
+        io.completed_at = now;
+        ++io.transactions;
+        update_interrupt();
+        return;
     }
     if (slave == 0x54) {
         u16 data = r.data;
@@ -121,15 +139,22 @@ void SMBUS::complete(u64 now) {
             if ((r.address & 1) && result == eeprom_device::result::ack) io.data = data;
             io.pending = false;
             io.status = (io.status & ~8u) | (result == eeprom_device::result::ack ? 0x10 : 4);
-            io.completed_at = now; ++io.transactions; update_interrupt(); return;
+            io.completed_at = now;
+            ++io.transactions;
+            update_interrupt();
+            return;
         }
     }
     // These components exist on this board.
     if (slave == 0x10 || slave == 0x4c || slave == 0x54) {
         std::printf("SMC-DIAG slave=%02x type=%u rw=%u cmd=%02x data=%02x port=%04x\n", slave, r.type, r.address & 1, r.command, r.data, r.port);
-        bus->fail(access_kind::device_transfer, r.port, 8 | r.type, 1); return;
+        bus->fail(access_kind::device_transfer, r.port, 8 | r.type, 1);
+        return;
     }
-    io.pending = false; io.status = (io.status & ~8u) | 4; // absent slave: no ACK
-    io.completed_at = now; ++io.transactions; update_interrupt();
+    io.pending = false;
+    io.status = (io.status & ~8u) | 4; // absent slave: no ACK
+    io.completed_at = now;
+    ++io.transactions;
+    update_interrupt();
 }
 }

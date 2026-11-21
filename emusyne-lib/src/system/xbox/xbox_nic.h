@@ -51,6 +51,7 @@ struct mac {
         phy[4] = 0x01e1; // advertising 10/100 half/full
         connect(plugged, false);
     }
+
     void connect(bool plugged, bool announce = true) {
         cable = plugged;
         phy[1] = plugged ? 0x782d : 0x7809; // status: 10/100 half/full capable, autonegotiation able (+ link, complete)
@@ -60,6 +61,7 @@ struct mac {
             regs[irq_status / 4] |= irq_link;
         }
     }
+
     [[nodiscard]] bool irq() const { return (regs[irq_status / 4] & regs[irq_mask / 4]) != 0; }
     [[nodiscard]] bool receiving() const { return cable && (regs[receiver_control / 4] & 1); }
     bool read(u32 offset, u8 width, u32 &value) const {
@@ -75,6 +77,7 @@ struct mac {
         value = width == 4 ? reg : (reg >> shift) & ((1u << (width * 8)) - 1);
         return true;
     }
+
     bool write(u32 offset, u8 width, u32 value) {
         if ((width != 1 && width != 2 && width != 4) || (offset & (width - 1)) || offset >= size) return false;
         const u32 word = offset & ~3u, shift = (offset & 3) * 8;
@@ -113,6 +116,7 @@ struct mac {
             default: reg = (reg & ~lanes) | value; return true;
         }
     }
+
     template<class Send> bool transmit(const memory &m, Send &&send) {
         kick = false;
         if (!(regs[transmitter_control / 4] & 1)) return true;
@@ -139,6 +143,7 @@ struct mac {
         if (completed) regs[irq_status / 4] |= irq_tx_ok;
         return true;
     }
+
     // padded to Ethernet's 60-byte minimum
     bool receive(const memory &m, const u8 *frame, u32 size) {
         if (!receiving()) return false;
@@ -155,6 +160,7 @@ struct mac {
         regs[irq_status / 4] |= irq_rx;
         return true;
     }
+
 private:
     void phy_write(u8 index, u16 value) {
         switch (index) {
@@ -186,13 +192,15 @@ struct pci_config {
             default: value = 0; return true;
         }
     }
+
     bool write(u8 offset, u32 value, u32 mask) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         switch (offset) {
             case 0x00: case 0x08: case 0x0c: case 0x34: case 0x44: return true;
             case 0x04:
                 if (value & mask & 0xfff8) return false;
-                command = merge(command) & 7; return true;
+                command = merge(command) & 7;
+                return true;
             case 0x10: memory_bar = merge(memory_bar) & 0xfffffc00; return true;
             case 0x14: io_bar = (merge(io_bar) & 0xfffffff8) | 1; return true;
             case 0x18: case 0x1c: case 0x20: case 0x24:

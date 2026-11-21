@@ -27,13 +27,16 @@ struct pci_config {
             default: value = 0; return true;
         }
     }
+
     bool write(u8 offset, u32 value, u32 mask) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         switch (offset) {
             case 0x00: case 0x0c: case 0x34: case 0x44: return true;
             case 0x04:
                 if (value & mask & 0xfffa) return false;
-                command = merge(command) & 5; dma_fault_status &= ~static_cast<u16>((value & mask) >> 16); return true;
+                command = merge(command) & 5;
+                dma_fault_status &= ~static_cast<u16>((value & mask) >> 16);
+                return true;
             case 0x08: return !(value & mask & 0x500);
             case 0x20: dma_bar = (merge(dma_bar) & 0xfffffff0) | 1; return true;
             case 0x3c: interrupt_line = merge(interrupt_line); return true;
@@ -44,14 +47,17 @@ struct pci_config {
             case 0x4c: return (value & mask) == (0x900u & mask);
             case 0x50:
                 if (value & mask & ~3u) return false;
-                channels = merge(channels); return true;
+                channels = merge(channels);
+                return true;
             case 0x58: data_timing = merge(data_timing); return true;
             case 0x5c:
                 if (value & mask & 0xff00) return false; // reserved byte5D
-                command_timing = merge(command_timing); return true;
+                command_timing = merge(command_timing);
+                return true;
             case 0x60:
                 if (value & mask & ~0xc7c7c7c7u) return false;
-                udma_timing = merge(udma_timing); return true;
+                udma_timing = merge(udma_timing);
+                return true;
             // The kernel restores its full configuration snapshot.
             default: return offset >= 0x64 && !(value & mask);
         }

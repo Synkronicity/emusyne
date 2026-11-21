@@ -37,7 +37,8 @@ u8 LPC::device_irq_line(irq_source source) const {
             // On-chip selectors in USB0, USB1, NIC, APU, ACI, unused, IDE order.
             const u8 n = static_cast<u8>(source) - static_cast<u8>(irq_source::usb0);
             if (n > 5) return 0xff;
-            line = (irq_routes.internal >> (4 * (n == 5 ? 6 : n))) & 15; break;
+            line = (irq_routes.internal >> (4 * (n == 5 ? 6 : n))) & 15;
+            break;
         }
     }
     return line && line < 16 && line != 2 ? line : 0xff;
@@ -78,7 +79,9 @@ bool LPC::irq_route_write(u8 offset, u32 value, u32 mask) {
         const u8 irq = (next >> shift) & (offset == 0x6c ? 15 : 255);
         if (irq == 2 || irq > (offset == 0x68 ? 16 : 15)) return false;
     }
-    word = next; route_device_irqs(); return true;
+    word = next;
+    route_device_irqs();
+    return true;
 }
 
 u8 LPC::acknowledge_irq() {
