@@ -117,6 +117,12 @@ private:
     }
     void read_color_rect(u32 w, u32 h, u32 *out);
     bool alloc_targets();
+    void size_oit_node_budget();
+    void load_shaders();
+    bool create_fog_table_buffer();
+    void build_modifier_volume_pipelines();
+    void build_resolve_pipeline();
+    void build_oit_pipelines();
     void free_targets();
     void ensure_vbuf(u32 bytes);
     void seed_target(const snapshot &s, const u32 *seed, u32 tw, u32 th);
