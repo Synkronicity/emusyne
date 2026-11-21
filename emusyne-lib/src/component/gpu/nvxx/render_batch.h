@@ -164,6 +164,7 @@ inline u32 samples_across(u32 format) {
 }
 
 inline u32 samples_down(u32 format) { return ((format >> 12) & 0xf) == 2 ? 2 : 1; }
+
 inline u32 surface_width(const graphics::surface_t &state) {
     return (state.clip_w ? state.clip_x + state.clip_w : 640) * samples_across(state.format);
 }
@@ -177,6 +178,7 @@ inline u32 surface_height(const graphics::surface_t &state) {
 // nor on the sample mode in bits 15:12, as each sample is a pixel in memory; the Xbox kernel clears
 // its logo's render target as rows, then draws it swizzled.
 inline u32 target_format(u32 format) { return format & ~0xff00u; }
+
 inline u64 surface_span(const graphics::surface_t &state, u32 width, u32 height) {
     const u32 bytes = surface_bytes(state.format);
     if (!bytes || !width || !height) return 0;

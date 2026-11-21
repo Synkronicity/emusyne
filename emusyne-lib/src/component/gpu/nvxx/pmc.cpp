@@ -6,7 +6,9 @@ void core::set_engines(u32 value) {
     const u32 next = value & regs::engine_mask, disabled = engines & ~next;
     // Board RAM, PCI configuration, oscillator coefficients and unrelated engines survive a local engine reset.
     if (disabled & regs::engine_timer) {
-        const u64 observed = ptimer.observed; ptimer = {}; ptimer.observed = observed;
+        const u64 observed = ptimer.observed;
+        ptimer = {};
+        ptimer.observed = observed;
     }
     if (disabled & regs::engine_fifo) {
         pfifo = {};
@@ -26,7 +28,9 @@ void core::set_engines(u32 value) {
     if (disabled & regs::engine_crtc) {
         // Gating PCRTC delivery does not erase the programmed scanout base. The retail kernel
         // can program START before a later engine-enable transition.
-        pcrtc.pending = 0; pcrtc.enable = 0; pcrtc.raster = 0;
+        pcrtc.pending = 0;
+        pcrtc.enable = 0;
+        pcrtc.raster = 0;
         prmcio = {};
     }
     if (disabled & regs::engine_fb) pfb = {};

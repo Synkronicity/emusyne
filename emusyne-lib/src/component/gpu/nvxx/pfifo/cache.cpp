@@ -46,7 +46,8 @@ bool fifo_cache::read(u32 offset, u32 &value) const {
                 value = (offset & 4) ? cache_data[slot] : cache_method[slot];
                 return true;
             }
-            value = 0; return true;
+            value = 0;
+            return true;
     }
 }
 
@@ -79,7 +80,8 @@ bool fifo_cache::write(u32 offset, u32 value) {
         case 0x122c:
             if (value & ~0xffffu) return false;
             if (value != dma_instance) dma_ctl &= ~dma_ctl_valid;
-            dma_instance = value; return true;
+            dma_instance = value;
+            return true;
         case 0x1240: if (value & ~0x1ffffffcu) return false; dma_put = value; return true;
         case 0x1244: if (value & ~0x1ffffffcu) return false; dma_get = value; return true;
         case 0x124c: if (value & ~0x1ffffffdu) return false; subroutine = value; return true;

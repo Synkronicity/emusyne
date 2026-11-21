@@ -103,7 +103,10 @@ void s3tc_palette(const u8 *block, bool dxt1, u8 (&colours)[4][4]) {
     const u32 c0 = static_cast<u32>(block[0]) | static_cast<u32>(block[1]) << 8, c1 = static_cast<u32>(block[2]) | static_cast<u32>(block[3]) << 8;
     const auto expand = [](u32 c, u8(&rgba)[4]) {
         const u32 r = c >> 11 & 31, g = c >> 5 & 63, b = c & 31;
-        rgba[0] = static_cast<u8>(r << 3 | r >> 2); rgba[1] = static_cast<u8>(g << 2 | g >> 4); rgba[2] = static_cast<u8>(b << 3 | b >> 2); rgba[3] = 255;
+        rgba[0] = static_cast<u8>(r << 3 | r >> 2);
+        rgba[1] = static_cast<u8>(g << 2 | g >> 4);
+        rgba[2] = static_cast<u8>(b << 3 | b >> 2);
+        rgba[3] = 255;
     };
     expand(c0, colours[0]);
     expand(c1, colours[1]);
@@ -157,7 +160,10 @@ void decode_s3tc(u32 color, const u8 *source, u32 w, u32 h, u8 *out) {
                     const u32 texel = y * 4 + x;
                     u8 *pixel = out + (static_cast<size_t>(py) * w + px) * 4;
                     const u8 *chosen = colours[(indices >> (2 * texel)) & 3];
-                    pixel[0] = chosen[0]; pixel[1] = chosen[1]; pixel[2] = chosen[2]; pixel[3] = chosen[3];
+                    pixel[0] = chosen[0];
+                    pixel[1] = chosen[1];
+                    pixel[2] = chosen[2];
+                    pixel[3] = chosen[3];
                     if (color == 0x0e) pixel[3] = static_cast<u8>(((block[texel / 2] >> (4 * (texel & 1))) & 15) * 17);
                     else if (color == 0x0f) pixel[3] = alphas[(alpha_indices >> (3 * texel)) & 7];
                 }
@@ -236,8 +242,10 @@ bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 w, u
             if (!palette || !palette_entries || !rows(1)) return false;
             for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
                 const u8 *entry = palette + static_cast<size_t>(raw[i] < palette_entries ? raw[i] : 0) * 4;
-                out[i * 4 + 0] = entry[2]; out[i * 4 + 1] = entry[1];
-                out[i * 4 + 2] = entry[0]; out[i * 4 + 3] = entry[3];
+                out[i * 4 + 0] = entry[2];
+                out[i * 4 + 1] = entry[1];
+                out[i * 4 + 2] = entry[0];
+                out[i * 4 + 3] = entry[3];
             }
             return true;
         case 0x00: case 0x01: case 0x13: case 0x19: case 0x1a: case 0x1b: case 0x1f: case 0x20: {
@@ -343,16 +351,22 @@ bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 w, u
         u8 *pixel = out + i * 4;
         switch (kind) {
             case 1: case 2:
-                pixel[0] = five(v >> 10 & 31); pixel[1] = five(v >> 5 & 31); pixel[2] = five(v & 31);
+                pixel[0] = five(v >> 10 & 31);
+                pixel[1] = five(v >> 5 & 31);
+                pixel[2] = five(v & 31);
                 pixel[3] = kind == 2 || (v & 0x8000) ? 255 : 0;
                 break;
             case 3:
-                pixel[0] = static_cast<u8>((v >> 8 & 15) * 17); pixel[1] = static_cast<u8>((v >> 4 & 15) * 17);
-                pixel[2] = static_cast<u8>((v & 15) * 17); pixel[3] = static_cast<u8>((v >> 12) * 17);
+                pixel[0] = static_cast<u8>((v >> 8 & 15) * 17);
+                pixel[1] = static_cast<u8>((v >> 4 & 15) * 17);
+                pixel[2] = static_cast<u8>((v & 15) * 17);
+                pixel[3] = static_cast<u8>((v >> 12) * 17);
                 break;
             default:
-                pixel[0] = five(v >> 11 & 31); pixel[1] = static_cast<u8>((v >> 5 & 63) << 2 | (v >> 5 & 63) >> 4);
-                pixel[2] = five(v & 31); pixel[3] = 255;
+                pixel[0] = five(v >> 11 & 31);
+                pixel[1] = static_cast<u8>((v >> 5 & 63) << 2 | (v >> 5 & 63) >> 4);
+                pixel[2] = five(v & 31);
+                pixel[3] = 255;
                 break;
         }
     }

@@ -27,12 +27,27 @@ core::method_outcome core::transform_method(u32 method, u32 parameter) {
         if (slot % 4 == 3) ++pgraph.transform_constant_load;
         return method_outcome::applied;
     }
-    if (method == 0x1e9c) { pgraph.transform_program_load = parameter; return method_outcome::applied; }
-    if (method == 0x1ea0) { pgraph.transform_program_start = parameter; return method_outcome::applied; }
-    if (method == 0x1ea4) { pgraph.transform_constant_load = parameter; return method_outcome::applied; }
-    if (method == 0x1e94) { pgraph.transform_execution_mode = parameter; return method_outcome::applied; }
+    if (method == 0x1e9c) {
+        pgraph.transform_program_load = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1ea0) {
+        pgraph.transform_program_start = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1ea4) {
+        pgraph.transform_constant_load = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e94) {
+        pgraph.transform_execution_mode = parameter;
+        return method_outcome::applied;
+    }
     // SET_TRANSFORM_DATA: the four words of v0 the vertex-state program reads.
-    if (method >= 0x1e80 && method <= 0x1e8c) { pgraph.vertex_state_v0[(method - 0x1e80) / 4] = parameter; return method_outcome::applied; }
+    if (method >= 0x1e80 && method <= 0x1e8c) {
+        pgraph.vertex_state_v0[(method - 0x1e80) / 4] = parameter;
+        return method_outcome::applied;
+    }
     // Fixed-function matrix uploads: the XF context rows the vertex programs read.
     if (method >= 0x0440 && method < 0x0480) { // SET_PROJECTION_MATRIX
         const u32 slot = (method - 0x0440) / 4;
@@ -73,7 +88,8 @@ core::method_outcome core::transform_method(u32 method, u32 parameter) {
         for (u32 i = 0; i < 192; ++i) for (u32 j = 0; j < 4; ++j) std::memcpy(&vsh.c[i][j], &pgraph.transform_constants[i * 4 + j], 4);
         for (u32 i = 0; i < 16; ++i) vsh.v[i] = {0, 0, 0, 0};
         for (u32 i = 0; i < 4; ++i) std::memcpy(&vsh.v[0][i], &pgraph.vertex_state_v0[i], 4);
-        vsh.a0 = {0, 0, 0, 0}; for (u32 k = 0; k < 12; ++k) vsh.o[k] = {0, 0, 0, 0};
+        vsh.a0 = {0, 0, 0, 0};
+        for (u32 k = 0; k < 12; ++k) vsh.o[k] = {0, 0, 0, 0};
         vsh.run(pgraph.transform_program, pgraph.transform_program_start);
         // Outputs: o-registers and any writable-constant writes both become
         // the constant block.

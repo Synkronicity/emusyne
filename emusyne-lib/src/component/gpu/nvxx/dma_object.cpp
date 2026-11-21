@@ -6,6 +6,7 @@
 
 namespace NVxx {
 dma_object core::dma_decode(u32 instance) { return dma_decode(port.memory(port.context), instance); }
+
 dma_object core::dma_decode(const u8 *memory, u32 instance) const {
     const u32 flags = instance_dword(memory, instance);
     dma_object object;

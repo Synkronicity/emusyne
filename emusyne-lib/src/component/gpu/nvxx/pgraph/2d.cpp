@@ -109,6 +109,7 @@ u32 colour_bytes(colour c) { return c == colour::x8r8g8b8 || c == colour::a8r8g8
 
 u32 expand5(u32 v) { return v << 3 | v >> 2; }
 u32 expand6(u32 v) { return v << 2 | v >> 4; }
+
 u32 to_argb(colour from, u32 v) {
     switch (from) {
         case colour::r5g6b5:
@@ -161,6 +162,7 @@ const object_2d *find_object(core &gpu, u32 instance) {
 }
 
 bool swizzled(const object_2d &surface) { return surface.cls == SWZSURF || surface.cls == SWZSURF_NV4; }
+
 const object_2d *surface_of(core &gpu, const object_2d &source) {
     const object_2d *surface = find_object(gpu, source.method[slots_of(source.cls).surface >> 2]);
     return surface && (surface->cls == SURF2D || surface->cls == SURF2D_NV4 || swizzled(*surface)) ? surface : nullptr;
@@ -191,9 +193,11 @@ struct target {
         x1 = std::min(x1, right);
         y1 = std::min(y1, bottom);
     }
+
     u32 in_format(colour from, u32 value) const {
         return from == colour::native || raw ? value : from_argb(format, to_argb(from, value));
     }
+
     // In the surface's own format the _AND operations keep every source pixel, none discarded
     // for its alpha.
     bool draws_all(colour from) const { return from == colour::native || operation > BLEND_AND; }
@@ -210,6 +214,7 @@ struct target {
         const u32 set = (pattern_msb ? word >> ((at & ~7u) + 7 - (at & 7)) : word >> at) & 1;
         return pattern_colour[set];
     }
+
     void store_pixel(u32 at, s32 px, s32 y, u32 s) {
         dma_address address;
         const u8 *memory = nullptr;
@@ -221,6 +226,7 @@ struct target {
         }
         gpu.dma_store(address, &s, bytes);
     }
+
     void span(s32 x, s32 y, u32 count, const u32 *source, u32 step, const u8 *drawn, colour from) {
         if (y < y0 || y >= y1) return;
         const s32 first = std::max(x, x0);

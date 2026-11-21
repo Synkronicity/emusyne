@@ -23,6 +23,7 @@ vec4 constant_row(const std::array<u32, 192 * 4> &constants, u32 row) {
 f32 dot3(const vec3 &a, const vec3 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 f32 dot4(const vec4 &a, const vec4 &b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]; }
 vec3 xyz(const vec4 &v) { return {v[0], v[1], v[2]}; }
+
 vec3 normalized(const vec3 &v) {
     const f32 length = std::sqrt(dot3(v, v));
     return length > 0.0f ? vec3{v[0] / length, v[1] / length, v[2] / length} : v;
@@ -31,6 +32,7 @@ vec3 normalized(const vec3 &v) {
 vec3 add(const vec3 &a, const vec3 &b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
 vec3 scaled(const vec3 &a, f32 s) { return {a[0] * s, a[1] * s, a[2] * s}; }
 vec3 modulated(const vec3 &a, const vec3 &b) { return {a[0] * b[0], a[1] * b[1], a[2] * b[2]}; }
+
 vec4 transform(const std::array<vec4, 4> &rows, const vec4 &v) {
     return {dot4(rows[0], v), dot4(rows[1], v), dot4(rows[2], v), dot4(rows[3], v)};
 }
@@ -84,23 +86,59 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         else return false;
         return true;
     }
-    if (in(0x03c0, 16)) { state.texgen[slot(0x03c0) / 4][slot(0x03c0) % 4] = parameter; return true; }
-    if (in(0x0420, 4)) { state.texture_matrix_enable[slot(0x0420)] = parameter; return true; }
-    if (in(0x06c0, 64)) { state.texture_matrix[slot(0x06c0) / 16][slot(0x06c0) % 16] = value; return true; }
+    if (in(0x03c0, 16)) {
+        state.texgen[slot(0x03c0) / 4][slot(0x03c0) % 4] = parameter;
+        return true;
+    }
+    if (in(0x0420, 4)) {
+        state.texture_matrix_enable[slot(0x0420)] = parameter;
+        return true;
+    }
+    if (in(0x06c0, 64)) {
+        state.texture_matrix[slot(0x06c0) / 16][slot(0x06c0) % 16] = value;
+        return true;
+    }
     if (in(0x0840, 64)) {
         const u32 at = slot(0x0840);
         state.texgen_plane[at / 16][(at / 4) % 4][at % 4] = value;
         return true;
     }
-    if (in(0x03a8, 3)) { state.factor[slot(0x03a8)] = value; return true; }
-    if (in(0x17b0, 3)) { state.back_factor[slot(0x17b0)] = value; return true; }
-    if (in(0x0a10, 3)) { state.scene[slot(0x0a10)] = value; return true; }
-    if (in(0x17a0, 3)) { state.back_scene[slot(0x17a0)] = value; return true; }
-    if (in(0x09e0, 6)) { state.shininess[slot(0x09e0)] = value; return true; }
-    if (in(0x1e28, 6)) { state.back_shininess[slot(0x1e28)] = value; return true; }
-    if (in(0x0a50, 4)) { state.eye[slot(0x0a50)] = value; return true; }
-    if (in(0x09c0, 3)) { state.fog_coefficients[slot(0x09c0)] = value; return true; }
-    if (in(0x09d0, 4)) { state.fog_plane[slot(0x09d0)] = value; return true; }
+    if (in(0x03a8, 3)) {
+        state.factor[slot(0x03a8)] = value;
+        return true;
+    }
+    if (in(0x17b0, 3)) {
+        state.back_factor[slot(0x17b0)] = value;
+        return true;
+    }
+    if (in(0x0a10, 3)) {
+        state.scene[slot(0x0a10)] = value;
+        return true;
+    }
+    if (in(0x17a0, 3)) {
+        state.back_scene[slot(0x17a0)] = value;
+        return true;
+    }
+    if (in(0x09e0, 6)) {
+        state.shininess[slot(0x09e0)] = value;
+        return true;
+    }
+    if (in(0x1e28, 6)) {
+        state.back_shininess[slot(0x1e28)] = value;
+        return true;
+    }
+    if (in(0x0a50, 4)) {
+        state.eye[slot(0x0a50)] = value;
+        return true;
+    }
+    if (in(0x09c0, 3)) {
+        state.fog_coefficients[slot(0x09c0)] = value;
+        return true;
+    }
+    if (in(0x09d0, 4)) {
+        state.fog_plane[slot(0x09d0)] = value;
+        return true;
+    }
     switch (method) {
         case 0x0294: state.light_model = parameter; return true;
         case 0x0298: state.color_material = parameter; return true;

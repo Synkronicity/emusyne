@@ -17,13 +17,16 @@ bool core::pramdac_read(u32 offset, u8 width, u32 &value) const {
         case regs::PRAMDAC_VPLL_COEFF: value = vpll.coefficient; break;
         case regs::PRAMDAC_NVPLL_COEFF:
             if (!nvpll.coefficient_written) return false;
-            value = nvpll.coefficient; break;
+            value = nvpll.coefficient;
+            break;
         case regs::PRAMDAC_PLL_COEFF_SELECT:
             if (!nvpll.select_written) return false;
-            value = nvpll.select; break;
+            value = nvpll.select;
+            break;
         case regs::PRAMDAC_PLL_TEST_COUNTER:
             // immediately-locked PLLs, including VPLL2
-            value = 0xf8000000u; break;
+            value = 0xf8000000u;
+            break;
         case regs::PRAMDAC_GENERAL_CONTROL: value = general_control; break;
         case regs::PRAMDAC_CURSOR_POSITION: value = cursor_position; break;
         case regs::PRAMDAC_FP_VDISPLAY_END: value = fp.vdisplay_end; break;
@@ -58,16 +61,23 @@ bool core::pramdac_write(u32 offset, u8 width, u32 value) {
     switch (base) {
         case regs::PRAMDAC_VPLL_COEFF:
             if (next & ~regs::nvpll_fields) return false;
-            vpll.coefficient = next; return true;
+            vpll.coefficient = next;
+            return true;
         case regs::PRAMDAC_MPLL_COEFF:
             if (next & ~regs::nvpll_fields) return false;
-            mpll.coefficient = next; mpll.written = true; return true;
+            mpll.coefficient = next;
+            mpll.written = true;
+            return true;
         case regs::PRAMDAC_NVPLL_COEFF:
             if (next & ~regs::nvpll_fields) return false;
-            nvpll.coefficient = next; nvpll.coefficient_written = true; return true;
+            nvpll.coefficient = next;
+            nvpll.coefficient_written = true;
+            return true;
         case regs::PRAMDAC_PLL_COEFF_SELECT:
             if (next & ~model.pll_select_mask) return false;
-            nvpll.select = next; nvpll.select_written = true; return true;
+            nvpll.select = next;
+            nvpll.select_written = true;
+            return true;
         case regs::PRAMDAC_PLL_TEST_COUNTER: return true;
         case regs::PRAMDAC_GENERAL_CONTROL: general_control = next; return true;
         case regs::PRAMDAC_CURSOR_POSITION: cursor_position = next; return true;

@@ -20,7 +20,8 @@ bool video_overlay::read(u32 offset, u8 width, u32 &value) const {
     if (n >= 0) {
         const auto &b = buffers[(offset >> 2) & 1];
         if (!(b.configured & (1u << n))) return false;
-        value = b.*fields[n]; return true;
+        value = b.*fields[n];
+        return true;
     }
     switch (offset) {
         case 0x088: value = burst; return true;
@@ -42,6 +43,7 @@ bool video_overlay::displayable(const bank &b) {
 
 namespace {
 u32 clamp_byte(i32 v) { return static_cast<u32>(v < 0 ? 0 : v > 255 ? 255 : v); }
+
 // ITU-R BT.601 or BT.709 (FORMAT bit 24), studio swing, to full-range RGB: the standard 8.8
 // fixed-point coefficients (1.164, 1.596, 0.391, 0.813, 2.018 and 1.164, 1.793, 0.213, 0.533, 2.112).
 u32 rgb_of(i32 y, i32 u, i32 v, bool bt709) {
@@ -65,9 +67,12 @@ bool video_overlay::place(u64 memory_size, u32 width, u32 height, placement &p) 
     // without a STOP or another submission, once its movie ends.
     if (b.size_in == 0xffffffffu) return false;
     p.b = &b;
-    p.in_w = b.size_in & 0x7ff; p.in_h = (b.size_in >> 16) & 0x7ff;
-    p.out_x = b.point_out & 0xfff; p.out_y = (b.point_out >> 16) & 0xfff;
-    p.out_w = b.size_out & 0xfff; p.out_h = (b.size_out >> 16) & 0xfff;
+    p.in_w = b.size_in & 0x7ff;
+    p.in_h = (b.size_in >> 16) & 0x7ff;
+    p.out_x = b.point_out & 0xfff;
+    p.out_y = (b.point_out >> 16) & 0xfff;
+    p.out_w = b.size_out & 0xfff;
+    p.out_h = (b.size_out >> 16) & 0xfff;
     p.pitch = b.format & 0x1fff;
     if (!p.in_w || !p.in_h || !p.out_w || !p.out_h || !p.pitch || p.out_x >= width || p.out_y >= height) return false;
     p.out_w = std::min(p.out_w, width - p.out_x);
@@ -113,12 +118,15 @@ void video_overlay::composite(const frame &f) const {
         }
     };
     const auto with_bt709 = [&](auto yuyv_c, auto keyed_c) {
-        if (bt709) rows(yuyv_c, keyed_c, std::true_type{}); else rows(yuyv_c, keyed_c, std::false_type{});
+        if (bt709) rows(yuyv_c, keyed_c, std::true_type{});
+        else rows(yuyv_c, keyed_c, std::false_type{});
     };
     const auto with_keyed = [&](auto yuyv_c) {
-        if (keyed) with_bt709(yuyv_c, std::true_type{}); else with_bt709(yuyv_c, std::false_type{});
+        if (keyed) with_bt709(yuyv_c, std::true_type{});
+        else with_bt709(yuyv_c, std::false_type{});
     };
-    if (yuyv) with_keyed(std::true_type{}); else with_keyed(std::false_type{});
+    if (yuyv) with_keyed(std::true_type{});
+    else with_keyed(std::false_type{});
 }
 
 bool video_overlay::source_span(u64 memory_size, u64 &begin, u64 &end) const {
@@ -136,7 +144,10 @@ video_overlay::sealed video_overlay::seal(const u8 *memory, u64 memory_size, u32
     s.shown = true;
     s.format = p.b->format;
     s.color_key = color_key & 0xffffff;
-    s.out_x = p.out_x; s.out_y = p.out_y; s.out_w = p.out_w; s.out_h = p.out_h;
+    s.out_x = p.out_x;
+    s.out_y = p.out_y;
+    s.out_w = p.out_w;
+    s.out_h = p.out_h;
     s.columns.resize(p.out_w);
     for (u32 x = 0; x < p.out_w; ++x) s.columns[x] = p.column(x);
     s.rows.resize(p.out_h);
@@ -172,7 +183,9 @@ bool video_overlay::write(u32 offset, u8 width, u32 value) {
     const i32 n = field(offset);
     if (n >= 0) {
         auto &b = buffers[(offset >> 2) & 1];
-        b.*fields[n] = value; b.configured |= 1u << n; return true;
+        b.*fields[n] = value;
+        b.configured |= 1u << n;
+        return true;
     }
     switch (offset) {
         case 0x088: burst = value; return true;
@@ -188,7 +201,8 @@ bool video_overlay::write(u32 offset, u8 width, u32 value) {
             return true;
         case 0x704:
             if (value > 1) return false;
-            stop = value; return true;
+            stop = value;
+            return true;
         case 0xb00: color_key = value; color_key_written = true; return true;
         default: return false;
     }

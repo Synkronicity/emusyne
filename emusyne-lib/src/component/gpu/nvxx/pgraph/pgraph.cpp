@@ -34,8 +34,15 @@ bool graphics::read(u32 offset, u8 width, u32 &value) {
                 value = context_register(context_cache[((offset - 0x160) & 0x1f) / 4], (offset - 0x160) / 0x20);
                 return true;
             }
-            if (offset == 0x718) { value = notify; return true; }
-            if (!control.owns(offset)) { if (offset & 3) return false; value = regs[offset / 4]; return true; }
+            if (offset == 0x718) {
+                value = notify;
+                return true;
+            }
+            if (!control.owns(offset)) {
+                if (offset & 3) return false;
+                value = regs[offset / 4];
+                return true;
+            }
             return control.read(offset, value);
     }
 }
@@ -68,12 +75,17 @@ bool graphics::write(u32 offset, u8 width, u32 value) {
             return true;
         case 0x710:
             regs[0x710 / 4] = value;
-            flip_write = (value >> 20) & 7; flip_read = (value >> 24) & 7; flip_modulo = (value >> 28) & 7;
+            flip_write = (value >> 20) & 7;
+            flip_read = (value >> 24) & 7;
+            flip_modulo = (value >> 28) & 7;
             released = true;
             return true;
         case 0x71c:
             // Bit 1 advances READ_3D; bit 0 is the 2D counter.
-            if (value & 2) { flip_read = next_flip(flip_read); released = true; }
+            if (value & 2) {
+                flip_read = next_flip(flip_read);
+                released = true;
+            }
             return true;
         // 788 is a transfer command, not retained "loaded" status.
         default:
@@ -82,8 +94,15 @@ bool graphics::write(u32 offset, u8 width, u32 value) {
                 set_context_register(context_cache[((offset - 0x160) & 0x1f) / 4], (offset - 0x160) / 0x20, value);
                 return true;
             }
-            if (offset == 0x718) { notify = value; return true; }
-            if (!control.owns(offset)) { if (offset & 3) return false; regs[offset / 4] = value; return true; }
+            if (offset == 0x718) {
+                notify = value;
+                return true;
+            }
+            if (!control.owns(offset)) {
+                if (offset & 3) return false;
+                regs[offset / 4] = value;
+                return true;
+            }
             return control.write(offset, value);
     }
 }

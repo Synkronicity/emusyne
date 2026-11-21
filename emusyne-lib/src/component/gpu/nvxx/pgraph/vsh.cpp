@@ -13,17 +13,21 @@ f32 fix_inf_mult(f32 a, f32 b) {
     if (a == 0.0f || b == 0.0f) return 0.0f;
     const f32 o = a * b;
     if (!std::isinf(o) || std::isinf(a) || std::isinf(b)) return o;
-    u32 bits; std::memcpy(&bits, &o, 4);
+    u32 bits;
+    std::memcpy(&bits, &o, 4);
     bits = (bits & 0xFF000000u) + 0x7FFFFF;
-    f32 r; std::memcpy(&r, &bits, 4);
+    f32 r;
+    std::memcpy(&r, &bits, 4);
     return r;
 }
 
 f32 fix_inf(f32 in) {
     if (!std::isinf(in)) return in;
-    u32 bits; std::memcpy(&bits, &in, 4);
+    u32 bits;
+    std::memcpy(&bits, &in, 4);
     bits = (bits & 0xFF000000u) + 0x7FFFFF;
-    f32 r; std::memcpy(&r, &bits, 4);
+    f32 r;
+    std::memcpy(&r, &bits, 4);
     return r;
 }
 
@@ -43,7 +47,11 @@ u32 core::run(const program_words &program, u32 start) {
         const u32 out_mac = (d3 >> 24) & 0xf, out_r = (d3 >> 20) & 0xf, out_ilu = (d3 >> 16) & 0xf, out_o = (d3 >> 12) & 0xf;
         const u32 out_orb = (d3 >> 11) & 1, out_addr = (d3 >> 3) & 0xff, out_mux = (d3 >> 2) & 1, a0x = (d3 >> 1) & 1, final = d3 & 1;
         last_instruction = at;
-        if (mac == 0 && ilu == 0) { if (final) break; at += 4; continue; }
+        if (mac == 0 && ilu == 0) {
+            if (final) break;
+            at += 4;
+            continue;
+        }
         const i32 a0i = static_cast<i32>(a0[0]);
         const auto fetch = [&](u32 mux, u32 reg, u32 swz_bits, u32 neg) -> vec {
             vec s{};
@@ -83,28 +91,63 @@ u32 core::run(const program_words &program, u32 start) {
             const vec cc = fetch(c_mux, c_r, c_swz, c_neg);
             switch (ilu) {
                 case 1: ilu_result = cc; break; // MOV
-                case 2: { const f32 in = cc[0]; f32 r; // RCP
-                    if (in == 1.0f) r = 1.0f; else if (in == 0.0f) r = std::signbit(in) ? -INFINITY : INFINITY; else r = 1.0f / in;
-                    ilu_result = {r, r, r, r}; } break;
-                case 3: { f32 in = cc[0], r; // RCC
-                    if (in == 1.0f) r = 1.0f; else { r = 1.0f / in;
-                        if (r > 0.0f) { if (r < 5.42101e-20f) r = 5.42101e-20f; else if (r > 1.884467e19f) r = 1.884467e19f; }
-                        else { if (r < -1.884467e19f) r = -1.884467e19f; else if (r > -5.42101e-20f) r = -5.42101e-20f; } }
-                    ilu_result = {r, r, r, r}; } break;
-                case 4: { const f32 in = std::fabs(cc[0]); f32 r; // RSQ
-                    if (in == 1.0f) r = 1.0f; else if (in == 0.0f) r = INFINITY; else r = 1.0f / std::sqrt(in);
-                    ilu_result = {r, r, r, r}; } break;
-                case 5: { const f32 t = std::floor(cc[0]); // EXP
-                    ilu_result = {std::exp2(t), cc[0] - t, std::exp2(cc[0]), 1.0f}; } break;
-                case 6: { const f32 t = std::fabs(cc[0]); // LOG
+                case 2: { // RCP
+                    const f32 in = cc[0];
+                    f32 r;
+                    if (in == 1.0f) r = 1.0f;
+                    else if (in == 0.0f) r = std::signbit(in) ? -INFINITY : INFINITY;
+                    else r = 1.0f / in;
+                    ilu_result = {r, r, r, r};
+                } break;
+                case 3: { // RCC
+                    f32 in = cc[0], r;
+                    if (in == 1.0f) r = 1.0f;
+                    else {
+                        r = 1.0f / in;
+                        if (r > 0.0f) {
+                            if (r < 5.42101e-20f) r = 5.42101e-20f;
+                            else if (r > 1.884467e19f) r = 1.884467e19f;
+                        } else {
+                            if (r < -1.884467e19f) r = -1.884467e19f;
+                            else if (r > -5.42101e-20f) r = -5.42101e-20f;
+                        }
+                    }
+                    ilu_result = {r, r, r, r};
+                } break;
+                case 4: { // RSQ
+                    const f32 in = std::fabs(cc[0]);
+                    f32 r;
+                    if (in == 1.0f) r = 1.0f;
+                    else if (in == 0.0f) r = INFINITY;
+                    else r = 1.0f / std::sqrt(in);
+                    ilu_result = {r, r, r, r};
+                } break;
+                case 5: { // EXP
+                    const f32 t = std::floor(cc[0]);
+                    ilu_result = {std::exp2(t), cc[0] - t, std::exp2(cc[0]), 1.0f};
+                } break;
+                case 6: { // LOG
+                    const f32 t = std::fabs(cc[0]);
                     if (t == 0.0f) ilu_result = {-INFINITY, 1.0f, -INFINITY, 1.0f};
                     else if (std::isinf(t)) ilu_result = {INFINITY, 1.0f, INFINITY, 1.0f};
-                    else { u32 ti; std::memcpy(&ti, &t, 4); const u32 mant = (ti & 0x7fffffu) | 0x3f800000u; f32 m; std::memcpy(&m, &mant, 4);
-                        ilu_result = {static_cast<f32>(static_cast<i32>((ti >> 23) & 0xff) - 127), m, std::log2(t), 1.0f}; } } break;
-                case 7: { const f32 kMax = 127.9961f; // LIT
+                    else {
+                        u32 ti;
+                        std::memcpy(&ti, &t, 4);
+                        const u32 mant = (ti & 0x7fffffu) | 0x3f800000u;
+                        f32 m;
+                        std::memcpy(&m, &mant, 4);
+                        ilu_result = {static_cast<f32>(static_cast<i32>((ti >> 23) & 0xff) - 127), m, std::log2(t), 1.0f};
+                    }
+                } break;
+                case 7: { // LIT
+                    const f32 kMax = 127.9961f;
                     ilu_result = {1.0f, 0.0f, 0.0f, 1.0f};
                     const f32 power = cc[3] < -kMax ? -kMax : (cc[3] > kMax ? kMax : cc[3]);
-                    if (cc[0] > 0.0f) { ilu_result[1] = cc[0]; if (cc[1] > 0.0f) ilu_result[2] = std::pow(cc[1], power); } } break;
+                    if (cc[0] > 0.0f) {
+                        ilu_result[1] = cc[0];
+                        if (cc[1] > 0.0f) ilu_result[2] = std::pow(cc[1], power);
+                    }
+                } break;
                 default: break;
             }
         }

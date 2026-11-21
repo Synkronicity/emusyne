@@ -3,7 +3,9 @@
 namespace NVxx {
 bool graphics_rdi::select(u32 value) {
     if (value & ~0x01ff1ffcu) return false;
-    index = value; index_written = true; return true;
+    index = value;
+    index_written = true;
+    return true;
 }
 
 i32 graphics_rdi::memory_offset() const {
@@ -23,15 +25,22 @@ bool graphics_rdi::read(u32 &value) {
     if (!index_written) return false;
     const u32 select = index >> 16;
     if (select == 0xea && (index & 0x1ffc) >= 0xb0 && (index & 0x1ffc) < 0x110) {
-        value = memory_tail[((index & 0x1ffc) - 0xb0) / 4]; advance(); return true;
+        value = memory_tail[((index & 0x1ffc) - 0xb0) / 4];
+        advance();
+        return true;
     }
     if (select == 0xea) {
         const i32 offset = memory_offset();
         if (offset < 0 || !memory.read(static_cast<u32>(offset), value)) return false;
-        advance(); return true;
+        advance();
+        return true;
     }
     // Context RAMSELs 0xdf/0xe0: trap context save
-    if (select == 0xdf || select == 0xe0) { advance(); value = 0; return true; }
+    if (select == 0xdf || select == 0xe0) {
+        advance();
+        value = 0;
+        return true;
+    }
     return false;
 }
 
@@ -39,14 +48,20 @@ bool graphics_rdi::write(u32 value) {
     if (!index_written) return false;
     const u32 select = index >> 16;
     if (select == 0xea && (index & 0x1ffc) >= 0xb0 && (index & 0x1ffc) < 0x110) {
-        memory_tail[((index & 0x1ffc) - 0xb0) / 4] = value; advance(); return true;
+        memory_tail[((index & 0x1ffc) - 0xb0) / 4] = value;
+        advance();
+        return true;
     }
     if (select == 0xea) {
         const i32 offset = memory_offset();
         if (offset < 0 || !memory.write(static_cast<u32>(offset), value)) return false;
-        advance(); return true;
+        advance();
+        return true;
     }
-    if (select == 0xdf || select == 0xe0) { advance(); return true; }
+    if (select == 0xdf || select == 0xe0) {
+        advance();
+        return true;
+    }
     return false;
 }
 }

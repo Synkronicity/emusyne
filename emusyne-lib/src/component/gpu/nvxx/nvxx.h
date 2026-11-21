@@ -32,6 +32,7 @@ struct report_ring {
         counts[serial % size].store(count, std::memory_order_relaxed);
         serials[serial % size].store(serial, std::memory_order_release);
     }
+
     [[nodiscard]] bool read(u32 serial, u32 &count) const {
         if (serials[serial % size].load(std::memory_order_acquire) != serial) return false;
         count = counts[serial % size].load(std::memory_order_relaxed);
@@ -110,6 +111,7 @@ struct core {
                 return {true, c.ring_epoch, c.ring_at, c.ring_lap};
         return {true, push_ring.epoch, push_ring_position(), push_ring.laps};
     }
+
     [[nodiscard]] bool pull_job_fence_out_of_reach(const pull_job_fence_t &fence, u32 put, u32 step) const {
         if (!port.lapped_fences_release || !fence.any) return true;
         const auto &r = push_ring;
@@ -119,6 +121,7 @@ struct core {
         const i64 reach = std::max(static_cast<i64>(0x20000), 2 * static_cast<i64>(std::max(r.step, step)));
         return (static_cast<i64>(fence.lap) + 1 - static_cast<i64>(lap)) * size + static_cast<i64>(fence.at) - static_cast<i64>(put) >= reach;
     }
+
     [[nodiscard]] u32 pull_job_put_step(u32 put, u32 last) const {
         return push_ring.wrapped && put > last && last >= push_ring.start ? put - last : 0;
     }
@@ -139,6 +142,7 @@ struct core {
         __atomic_store_n(&push_ring.wrap_put, put, __ATOMIC_RELEASE);
         __atomic_store_n(&push_ring.put_wrapped, true, __ATOMIC_RELEASE);
     }
+
     void pull_job_guard(u32 put, u32 last) { guard_ring_lap(put, true, last); }
     [[nodiscard]] u32 pull_job_told_get() const { return told_get(); }
     void pull_job_publish() {
@@ -146,7 +150,11 @@ struct core {
         publish_due = false;
         publish_pending();
     }
-    void take_deferred_pull() { pull_deferred = false; pfifo_pull(); }
+
+    void take_deferred_pull() {
+        pull_deferred = false;
+        pfifo_pull();
+    }
     // Start of vertical blank: PCRTC latches the vblank interrupt.
     void vblank(bool flush = true);
     void pgraph_method(u32 subchannel, u32 method, u32 parameter) {
@@ -244,11 +252,13 @@ struct core {
         }
         if (port.pending_published) port.pending_published(port.context);
     }
+
     void finish_renderer() {
         flush_render_commands();
         if (host.renderer.wait_drawn && host.renderer.handed)
             host.renderer.wait_drawn(host.renderer.context, host.renderer.handed);
     }
+
     void batch_handed(u64 job) {
         host.renderer.handed = job;
         for (auto completion = completions.rbegin(); completion != completions.rend() && !completion->job; ++completion)
@@ -273,7 +283,10 @@ struct core {
         if (begin < host.store_end && end > host.store_begin && host.renderer.settle && stores_pending(begin, end)) {
             const u64 t0 = on_pull_job ? job_wait_now() : 0; // TEMP
             host.renderer.settle(host.renderer.context, begin, end);
-            if (t0) { job_waits[1].ns += job_wait_now() - t0; job_waits[1].n++; }
+            if (t0) {
+                job_waits[1].ns += job_wait_now() - t0;
+                job_waits[1].n++;
+            }
         }
     }
     enum class report_access : u8 { read, write, unknown };
@@ -285,6 +298,7 @@ struct core {
             if ((host.store_pages[page >> 6] >> (page & 63)) & 1) return stores_overlap(begin, end);
         return false;
     }
+
     [[nodiscard]] bool stores_overlap(u32 begin, u32 end) const {
         if (host.store_ranges.empty()) return true;
         for (const auto &[from, to] : host.store_ranges) {
@@ -293,18 +307,22 @@ struct core {
         }
         return false;
     }
+
     [[nodiscard]] bool renderer_displays() const { return host.renderer.display != nullptr; }
     [[nodiscard]] u64 vblank_count() const { return vblanks; }
     void seal_display(const scanout_geometry &scanned) {
         host.display_owed = !host.renderer.display(host.renderer.context, scanned);
     }
+
     [[nodiscard]] bool display_due() const {
         return host.display_owed && host.renderer.batches_waiting &&
                host.renderer.batches_waiting->load(std::memory_order_acquire) == 0;
     }
+
     bool take_display(u32 *out, u32 stride, u32 width, u32 height) const {
         return host.renderer.take_display && host.renderer.take_display(host.renderer.context, out, stride, width, height);
     }
+
     bool show_frame(const scanout_geometry &scanned, bool exact, u32 *out, u32 stride, u32 width, u32 height) const {
         return host.renderer.show_frame &&
                host.renderer.show_frame(host.renderer.context, scanned, exact, out, stride, width, height);
@@ -376,11 +394,15 @@ struct core {
     u32 instance_address(u32 offset) const {
         return memory_size - regs::instance_bytes + (regs::instance_bytes - 64 - (offset & ~63u)) + (offset & 63);
     }
+
     void instance_written() { ++draw_state_serial; }
     // An aligned word lies whole in one of the 64-byte blocks the mapping reverses.
     u32 instance_dword(const u8 *memory, u32 offset) const {
         u32 value = 0;
-        if (!(offset & 3)) { std::memcpy(&value, memory + instance_address(offset), 4); return value; }
+        if (!(offset & 3)) {
+            std::memcpy(&value, memory + instance_address(offset), 4);
+            return value;
+        }
         for (u32 i = 0; i < 4; ++i) value |= static_cast<u32>(memory[instance_address(offset + i)]) << (i * 8);
         return value;
     }
@@ -490,6 +512,7 @@ private:
         return (method == 0x110 && port.wait_for_idle_holds) ||
                (pgraph.notify_pending && pgraph.notify_type == 1 && method != 0x104);
     }
+
     [[nodiscard]] bool push_page_clean(u32 local) const {
         const u64 begin = local, end = begin + 4096;
         if ((end <= host.recorded_writes.begin || begin >= host.recorded_writes.end) &&
@@ -538,6 +561,7 @@ private:
             card.pull_job_fence_tripwire(); // TEMP
             if (!card.fence_work_depth++ && card.port.fence_work_begin) token = card.port.fence_work_begin(card.port.context);
         }
+
         ~fence_work() {
             if (!--card.fence_work_depth && card.port.fence_work_end) card.port.fence_work_end(card.port.context, token);
         }

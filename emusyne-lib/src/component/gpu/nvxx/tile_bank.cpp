@@ -12,8 +12,14 @@ bool tile_bank::read(u32 offset, u32 &value) const {
             default: return false;
         }
     }
-    if (offset >= 0xc0 && offset < 0xe0) { value = compression[(offset - 0xc0) / 4]; return true; }
-    if (offset == 0xe4) { value = compression_offset; return true; }
+    if (offset >= 0xc0 && offset < 0xe0) {
+        value = compression[(offset - 0xc0) / 4];
+        return true;
+    }
+    if (offset == 0xe4) {
+        value = compression_offset;
+        return true;
+    }
     return false;
 }
 
@@ -31,10 +37,12 @@ bool tile_bank::write(u32 offset, u32 value) {
         }
     }
     if (offset >= 0xc0 && offset < 0xe0) {
-        compression[(offset - 0xc0) / 4] = value; return true;
+        compression[(offset - 0xc0) / 4] = value;
+        return true;
     }
     if (offset == 0xe4) {
-        compression_offset = value; return true;
+        compression_offset = value;
+        return true;
     }
     return false;
 }

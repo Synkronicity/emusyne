@@ -11,6 +11,7 @@ struct interval {
     bool zero() const { return lo == 0.f && hi == 0.f; }
 };
 interval operator+(interval a, interval b) { return {a.lo + b.lo, a.hi + b.hi}; }
+
 interval operator*(interval a, interval b) {
     if (a.zero() || b.zero()) return {};
     const f32 p[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
@@ -32,12 +33,14 @@ form constant(f32 lo, f32 hi) { return {{lo, hi}}; }
 form failed() { return {.bad = true}; }
 form operator+(const form &x, const form &y) { return {x.k + y.k, x.a + y.a, x.m + y.m, x.bad || y.bad}; }
 form scaled(const form &x, interval s) { return {x.k * s, x.a * s, x.m * s, x.bad}; }
+
 form operator*(const form &x, const form &y) {
     if (x.bad || y.bad || (x.depends() && y.depends())) return failed();
     return x.depends() ? scaled(x, y.k) : scaled(y, x.k);
 }
 
 form affine(const form &x, f32 scale, f32 offset) { return scaled(x, {scale, scale}) + constant(offset, offset); }
+
 form clamped(const form &x, f32 lo, f32 hi) {
     if (x.bad) return x;
     if (!x.depends()) return constant(std::clamp(x.k.lo, lo, hi), std::clamp(x.k.hi, lo, hi));
@@ -59,6 +62,7 @@ value either(const value &x, const value &y) { return {either(x.rgb, y.rgb), eit
 value both(f32 lo, f32 hi) { return {constant(lo, hi), constant(lo, hi)}; }
 form alpha_as_colour(const form &alpha) { return alpha; }
 form blue_as_alpha(const form &rgb) { return rgb.m.zero() ? form{rgb.k, rgb.a, {}, rgb.bad} : failed(); }
+
 // A combiner constant (A8R8G8B8).
 value argb(u32 c) {
     const f32 r = static_cast<f32>((c >> 16) & 255) / 255.f, g = static_cast<f32>((c >> 8) & 255) / 255.f, b = static_cast<f32>(c & 255) / 255.f;
@@ -94,6 +98,7 @@ struct combiners {
             default: return x;
         }
     }
+
     static value mapped(const value &x, u32 m) {
         switch (m) {
             case 0x08: return affine(x, 1.f, -.5f);
@@ -104,22 +109,27 @@ struct combiners {
             default: return x;
         }
     }
+
     static value dotted(const value &x, const value &y) {
         if (x.rgb.depends() || y.rgb.depends() || x.rgb.bad || y.rgb.bad) return {failed(), failed()};
         const interval p = x.rgb.k * y.rgb.k, sum = p + p + p;
         return {form{sum}, form{sum}};
     }
+
     void write_rgb(u32 d, const form &f) {
         if (d == 4 || d == 5 || (d >= 8 && d <= 13)) regs[d].rgb = f;
     }
+
     void write_alpha(u32 d, const form &f) {
         if (d == 4 || d == 5 || (d >= 8 && d <= 13)) regs[d].alpha = f;
     }
+
     value spare_sum(bool invert_v1, bool invert_r0, bool clamp) {
         const value v1 = invert_v1 ? affine(regs[5], -1.f, 1.f) : regs[5];
         const value r0 = invert_r0 ? affine(regs[12], -1.f, 1.f) : regs[12];
         return clamp ? clamped(v1 + r0, 0.f, 1.f) : v1 + r0;
     }
+
     void stage(u32 n) {
         const u32 flags = draw.combiner_control >> 8, ci = draw.color_icw[n], co = draw.color_ocw[n];
         const u32 ai = draw.alpha_icw[n], ao = draw.alpha_ocw[n];

@@ -22,14 +22,19 @@ bool core::prmvio_read(u32 offset, u8 width, u32 &value) {
         case 0x3c8: value = vga.dac_write_index; return true;
         case 0x3c9:
             value = vga.palette[static_cast<u32>(vga.dac_read_index) * 3 + vga.dac_sub_index];
-            if (++vga.dac_sub_index == 3) { vga.dac_sub_index = 0; ++vga.dac_read_index; }
+            if (++vga.dac_sub_index == 3) {
+                vga.dac_sub_index = 0;
+                ++vga.dac_read_index;
+            }
             return true;
         case 0x3ca: value = vga.feature_control; return true;
         case 0x3ba: case 0x3da:
             // The read resets the attribute flip-flop.
             value = (vga.seq[1] & 0x20) ? 0 : 1;
             if (vga.retrace_flip) value |= 8;
-            vga.retrace_flip ^= 1; vga.attr_flip_flop = 0; return true;
+            vga.retrace_flip ^= 1;
+            vga.attr_flip_flop = 0;
+            return true;
         case 0x3ce: value = vga.gfx_index; return true;
         case 0x3cf: value = vga.gfx[vga.gfx_index]; return true;
         default: return false;
@@ -41,9 +46,11 @@ bool core::prmvio_write(u32 offset, u8 width, u32 value) {
     switch (offset & 0x3ff) {
         case 0x3c3:
             if (value & ~1u) return false;
-            video_subsystem = static_cast<u8>(value); return true;
+            video_subsystem = static_cast<u8>(value);
+            return true;
         case 0x3c2:
-            misc_output = static_cast<u8>(value & ~0x10u); return true;
+            misc_output = static_cast<u8>(value & ~0x10u);
+            return true;
         case 0x3c0:
             if (!vga.attr_flip_flop) {
                 vga.attr_index = static_cast<u8>(value & 0x3f);
@@ -56,7 +63,8 @@ bool core::prmvio_write(u32 offset, u8 width, u32 value) {
                 case 0x14: vga.attr[0x14] = static_cast<u8>(value & ~0xf0u); break;
                 default: break;
             }
-            vga.attr_flip_flop ^= 1; return true;
+            vga.attr_flip_flop ^= 1;
+            return true;
         case 0x3c4: vga.seq_index = static_cast<u8>(value & 7); return true;
         case 0x3c5: vga.seq[vga.seq_index] = static_cast<u8>(value & vga_seq_mask[vga.seq_index]); return true;
         case 0x3c6: vga.pel_mask = static_cast<u8>(value); return true;
@@ -67,7 +75,8 @@ bool core::prmvio_write(u32 offset, u8 width, u32 value) {
             if (++vga.dac_sub_index == 3) {
                 std::memcpy(&vga.palette[static_cast<u32>(vga.dac_write_index) * 3], vga.dac_cache.data(), 3);
                 vga.palette_written = true;
-                vga.dac_sub_index = 0; ++vga.dac_write_index;
+                vga.dac_sub_index = 0;
+                ++vga.dac_write_index;
             }
             return true;
         case 0x3ca: vga.feature_control = static_cast<u8>(value & 0x10u); return true;

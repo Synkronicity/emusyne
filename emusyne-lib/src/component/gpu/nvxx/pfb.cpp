@@ -34,9 +34,18 @@ bool core::pfb_read(u32 offset, u8 width, u32 &value) const {
     if (width != 4) return false;
     if ((offset >= 0x100240 && offset < 0x1002c0) || (offset >= 0x100300 && offset < 0x100320) || offset == 0x100324)
         return pfb.tiles.read(offset - 0x100240, value);
-    if (offset == regs::PFB_MEM_AMOUNT) { value = memory_size; return true; }
-    if (offset == regs::PFB_NVM) { value = pfb.protection; return true; }
-    if (offset == regs::PFB_WBC) { value = 0; return true; }
+    if (offset == regs::PFB_MEM_AMOUNT) {
+        value = memory_size;
+        return true;
+    }
+    if (offset == regs::PFB_NVM) {
+        value = pfb.protection;
+        return true;
+    }
+    if (offset == regs::PFB_WBC) {
+        value = 0;
+        return true;
+    }
     const i32 n = pfb_index(offset);
     if (n < 0 || !(pfb.written & (1u << n))) return false;
     value = pfb.controls[n];
@@ -51,7 +60,8 @@ bool core::pfb_write(u32 offset, u8 width, u32 value) {
     if (offset == regs::PFB_WBC) return true; // write-back fence
     if (offset == regs::PFB_NVM) {
         if (value & ~0xf1u) return false;
-        pfb.protection = value; return true;
+        pfb.protection = value;
+        return true;
     }
     const i32 n = pfb_index(offset);
     if (n < 0) return false;

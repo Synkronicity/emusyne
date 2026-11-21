@@ -43,7 +43,10 @@ bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
                 else {
                     ++callback_changes;
                     callback_count += callbacks_since_change;
-                    if (callback_changes >= 64) { callback_changes /= 2; callback_count /= 2; }
+                    if (callback_changes >= 64) {
+                        callback_changes /= 2;
+                        callback_count /= 2;
+                    }
                 }
                 callbacks_since_change = 0;
                 callback_streak = callback_changes >= 8 && callback_count * 4 >= callback_changes * 3 && callback_count * 4 <= callback_changes * 5 ? 8 : 0;
@@ -51,7 +54,8 @@ bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
                 scanout_vblank = vblanks;
                 if (host.flipped_at == ~0u) host.flipped_at = static_cast<u32>(host.render_commands.size());
             }
-            pcrtc.start = start; return true;
+            pcrtc.start = start;
+            return true;
         }
         case regs::PCRTC_RASTER: return true;
         case regs::PCRTC_INTR: pcrtc.pending &= ~(written & regs::pcrtc_vblank); return true;

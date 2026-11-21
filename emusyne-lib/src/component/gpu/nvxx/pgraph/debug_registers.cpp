@@ -18,11 +18,13 @@ i32 graphics_control::index(u32 offset) {
 bool graphics_control::read(u32 offset, u32 &value) const {
     if (offset == 0x080) {
         if (!reset_released) return false;
-        value = 0; return true;
+        value = 0;
+        return true;
     }
     const i32 n = index(offset);
     if (n < 0 || !(written & (1u << n))) return false;
-    value = this->*fields[n]; return true;
+    value = this->*fields[n];
+    return true;
 }
 
 bool graphics_control::write(u32 offset, u32 value) {
@@ -30,12 +32,15 @@ bool graphics_control::write(u32 offset, u32 value) {
         // Zero releases the reset controls after PMC reset. Nonzero requests
         // selective index/vertex/CAS reset.
         if (value) return false;
-        reset_released = true; return true;
+        reset_released = true;
+        return true;
     }
     const i32 n = index(offset);
     if (n < 0) return false;
     // DEBUG_1 bit24 invalidates vertex caches.
     if (offset == 0x084 && (value & 0x01000000)) return false;
-    this->*fields[n] = value; written |= 1u << n; return true;
+    this->*fields[n] = value;
+    written |= 1u << n;
+    return true;
 }
 }

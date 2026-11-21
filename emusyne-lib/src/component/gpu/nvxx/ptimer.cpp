@@ -9,11 +9,13 @@ void timer::compare_again() {
 
 void timer::advance(u64 now, u64 source_hz, u64 host_hz) {
     if (now < observed) return;
-    const u64 elapsed = now - observed; observed = now;
+    const u64 elapsed = now - observed;
+    observed = now;
     if (!running() || !source_hz) return;
     const u64 denominator = host_hz * divisor;
     const unsigned __int128 scaled = static_cast<unsigned __int128>(elapsed) * source_hz * multiplier + fraction;
-    const u64 ticks = static_cast<u64>(scaled / denominator); fraction = static_cast<u64>(scaled % denominator);
+    const u64 ticks = static_cast<u64>(scaled / denominator);
+    fraction = static_cast<u64>(scaled % denominator);
     counter = (counter + ticks) & counter_mask;
     if (alarm_written) {
         if (ticks >= remaining) {
@@ -52,10 +54,14 @@ bool timer::write(u32 offset, u32 value) {
         case 0x140: enable = value & 1; return true;
         case 0x200:
             if (!static_cast<u16>(value) || multiplier > static_cast<u16>(value)) return false;
-            divisor = static_cast<u16>(value); fraction = 0; return true;
+            divisor = static_cast<u16>(value);
+            fraction = 0;
+            return true;
         case 0x210:
             if (static_cast<u16>(value) > divisor) return false;
-            multiplier = static_cast<u16>(value); fraction = 0; return true;
+            multiplier = static_cast<u16>(value);
+            fraction = 0;
+            return true;
         case 0x400: counter = (counter & ~(period - 1)) | (value >> 5); fraction = 0; compare_again(); return true;
         case 0x410: counter = (counter & (period - 1)) | (static_cast<u64>(value & 0x1fffffff) << 27); fraction = 0; compare_again(); return true;
         case 0x420: alarm = value & 0xffffffe0; alarm_written = true; compare_again(); return true;

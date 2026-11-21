@@ -27,7 +27,8 @@ struct graphics {
     // Trapped method/parameter and the notification source, read back by the driver.
     u32 trapped_addr{}, trapped_data{}, nsource{};
     // NOTIFY on the 3D object arms a notifier write for the end of the next method.
-    bool notify_pending{}; u32 notify_type{};
+    bool notify_pending{};
+    u32 notify_type{};
     VSH::program_words transform_program{}; // dwords, 4 per instruction
     u32 transform_program_load{};
     std::array<u32, 192 * 4> transform_constants{}; // dwords, 4 per constant
@@ -258,9 +259,13 @@ struct graphics {
     static u32 context_register(const std::array<u32, 5> &object, u32 index) {
         return index < 3 ? object[index] : index == 3 ? object[4] >> 4 : object[3];
     }
+
     static void set_context_register(std::array<u32, 5> &object, u32 index, u32 value) {
-        if (index < 3) object[index] = value; else if (index == 3) object[4] = (value & 0xffffu) << 4; else object[3] = value;
+        if (index < 3) object[index] = value;
+        else if (index == 3) object[4] = (value & 0xffffu) << 4;
+        else object[3] = value;
     }
+
     void load_object(u32 subchannel) {
         for (u32 i = 0; i < 5; ++i) context.object[i] = context_register(context_cache[subchannel & 7], i);
     }

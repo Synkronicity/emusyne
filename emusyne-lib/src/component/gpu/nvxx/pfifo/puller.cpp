@@ -10,8 +10,12 @@
 
 namespace NVxx {
 u32 core::instance_dword(u32 offset) { return instance_dword(port.memory(port.context), offset); }
+
 void core::instance_write_dword(u32 offset, u32 value) {
-    if (port.coherent_write) { port.coherent_write(port.context, instance_address(offset), &value, 4); return; }
+    if (port.coherent_write) {
+        port.coherent_write(port.context, instance_address(offset), &value, 4);
+        return;
+    }
     u8 *const memory = port.memory(port.context);
     for (u32 i = 0; i < 4; ++i) memory[instance_address(offset + i)] = static_cast<u8>(value >> (i * 8));
 }
@@ -81,13 +85,19 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
             f.engine = (f.engine & ~(0xfu << shift)) | (engine << shift);
             software_bound = engine ? software_bound & ~(1u << subchannel) : software_bound | (1u << subchannel);
             f.hash1 = instance >> 4;
-            if (!engine) { software_method(subchannel, method, parameter); return; }
+            if (!engine) {
+                software_method(subchannel, method, parameter);
+                return;
+            }
             parameter = instance;
         }
         pgraph_method_as<observed>(subchannel, 0, parameter);
         return;
     }
-    if (method == 0x50) { f.ref = parameter; return; }
+    if (method == 0x50) {
+        f.ref = parameter;
+        return;
+    }
     if (method >= 0x100 && (software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf)) {
         u32 instance, engine;
         if (method >= 0x180 && method < 0x200 && ramht_lookup(parameter, chid, instance, engine)) f.hash1 = instance >> 4;
@@ -106,7 +116,11 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
     if ((f.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf))) return 0;
     const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     if (!cls || is_2d_class(cls)) return 0;
-    const auto word = [bytes](u32 i) {u32 w;std::memcpy(&w,bytes+static_cast<size_t>(i)*4,4);return w; };
+    const auto word = [bytes](u32 i) {
+        u32 w;
+        std::memcpy(&w, bytes + static_cast<size_t>(i) * 4, 4);
+        return w;
+    };
     constexpr size_t inline_cap = 1u << 20;
     u32 taken = 0;
     if (!increments && (method == 0x1800 || method == 0x1808)) {
@@ -117,8 +131,11 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
         const u32 fit = static_cast<u32>(std::min<size_t>(n, room));
         elements.resize(size + static_cast<size_t>(fit) * (pairs ? 2 : 1));
         u32 *out = elements.data() + size;
-        if (pairs) for (u32 i = 0; i < fit; ++i) { const u32 w = word(i); out[2 * i] = w & 0xffff; out[2 * i + 1] = w >> 16; }
-        else std::memcpy(out, bytes, static_cast<size_t>(fit) * 4);
+        if (pairs) for (u32 i = 0; i < fit; ++i) {
+            const u32 w = word(i);
+            out[2 * i] = w & 0xffff;
+            out[2 * i + 1] = w >> 16;
+        } else std::memcpy(out, bytes, static_cast<size_t>(fit) * 4);
         taken = n;
     } else if (!increments && method == 0x1818) {
         auto &array = pgraph.inline_array;
@@ -269,7 +286,14 @@ bool core::renderer_holds(u32 subchannel, u32 method) {
         return false;
     }
     holding_for_renderer = true;
-    if (port.renderer_wait) { const u64 t0 = on_pull_job ? job_wait_now() : 0; port.renderer_wait(port.context); if (t0) { job_waits[2].ns += job_wait_now() - t0; job_waits[2].n++; } } // TEMP timing
+    if (port.renderer_wait) { // TEMP timing
+        const u64 t0 = on_pull_job ? job_wait_now() : 0;
+        port.renderer_wait(port.context);
+        if (t0) {
+            job_waits[2].ns += job_wait_now() - t0;
+            job_waits[2].n++;
+        }
+    }
     return true;
 }
 
@@ -296,13 +320,16 @@ job_method_row job_methods[256];
 bool job_methods_on;
 job_wait_row job_waits[4];
 u64 job_wait_now() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+
 static void note_job_words(u32 cls, u32 method, u32 n) {
     const u32 key = cls << 16 | method;
     u32 i = (key * 2654435761u) >> 24;
     for (u32 k = 0; k < 256; ++k, i = (i + 1) & 255) {
         auto &r = job_methods[i];
         if (r.words && r.key != key) continue;
-        r.key = key; r.words += n; r.runs++;
+        r.key = key;
+        r.words += n;
+        r.runs++;
         return;
     }
 }
@@ -336,21 +363,33 @@ void core::pfifo_pull_with() {
     auto &f = pfifo.cache;
     // The hardware puller runs continuously.
     for (u32 n = 0; n < 0x400000; ++n) {
-        if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { ++pull_job_stops[15]; return; } // TEMP
+        if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { // TEMP
+            ++pull_job_stops[15];
+            return;
+        }
         if (!(f.caches & 1)) return; // CACHE1 admitted
         if (!(f.push0 & 1)) return;
         if (!(f.dma_push & 1) || (f.dma_push & 0x1000)) return; // access and unread status
         if (f.dma_state & 0xe0000000u) return; // latched error stops dispatch
         if (f.status & 0x10) return; // driver commanded stall
         if (f.pull0 & 0x100) return; // a software method awaits the driver
-        if (!pgraph.accepting()) { if (on_pull_job) ++pull_job_stops[0]; return; } // PGRAPH holds for its driver (TEMP count)
-        if (on_pull_job && pfifo.requested) { ++pull_job_stops[13]; return; } // TEMP
+        if (!pgraph.accepting()) { // PGRAPH holds for its driver (TEMP count)
+            if (on_pull_job) ++pull_job_stops[0];
+            return;
+        }
+        if (on_pull_job && pfifo.requested) { // TEMP
+            ++pull_job_stops[13];
+            return;
+        }
         if (!pfifo.held && pfifo.requested && switch_to_requested_channel()) continue;
         u32 get = f.dma_get, put = f.dma_put;
         if (get == put) {
             pfifo.held = false;
             if (push_ring.outside) push_ring_back(get);
-            if (on_pull_job) { ++pull_job_stops[14]; return; } // TEMP
+            if (on_pull_job) { // TEMP
+                ++pull_job_stops[14];
+                return;
+            }
             if (switch_to_requested_channel() || resume_unfinished_channel()) continue;
             return;
         }
@@ -415,14 +454,23 @@ void core::pfifo_pull_with() {
                 const u32 left = (f.dma_state >> 18) & 0x7ff;
                 const bool increments = (f.dma_state & 1) == 0;
                 const u32 method = f.dma_state & 0x1ffc;
-                if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { ++pull_job_stops[15]; return; } // TEMP
+                if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { // TEMP
+                    ++pull_job_stops[15];
+                    return;
+                }
                 if (on_pull_job && !pull_job_takes(subchannel, method, word)) return; // TEMP
                 pfifo.held = (method == 0x130 && flip_stall_holds(subchannel)) ||
                            ((method == 0x12c || method == 0x130 || method == 0x100) && present_holds(subchannel, method, word)) ||
                            (host.renderer.finished && renderer_may_hold(subchannel, method) &&
                             renderer_holds(subchannel, method));
-                if (pfifo.held) { if (on_pull_job) ++pull_job_stops[9]; return; } // TEMP count
-                if (pull_stop_for_job && pull_job_takes(subchannel, method, word, false)) { pull_wants_job = true; return; } // TEMP
+                if (pfifo.held) { // TEMP count
+                    if (on_pull_job) ++pull_job_stops[9];
+                    return;
+                }
+                if (pull_stop_for_job && pull_job_takes(subchannel, method, word, false)) { // TEMP
+                    pull_wants_job = true;
+                    return;
+                }
                 u32 taken = 0;
                 if (f.dcount && left > 1) {
                     u32 n = std::min(left, (0x1000u - offset) / 4);
@@ -487,19 +535,32 @@ void core::pfifo_pull_with() {
             continue;
         } else if ((word & 0xe0000003u) == 0x20000000u) {
             // Old JUMP form.
-            f.jmp_shadow = get + 4; get = word & 0x1fffffffu;
+            f.jmp_shadow = get + 4;
+            get = word & 0x1fffffffu;
             note_push_jump(f.jmp_shadow - 4, get);
         } else if ((word & 3u) == 1) {
-            f.jmp_shadow = get + 4; get = word & ~3u;
+            f.jmp_shadow = get + 4;
+            get = word & ~3u;
             note_push_jump(f.jmp_shadow - 4, get);
         } else if ((word & 3u) == 2) {
-            if (f.subroutine & 1) { stall_pusher(1u << 29, get, word); return; }
-            f.subroutine = get + 4; f.subroutine |= 1;
-            if (!push_ring.outside) { push_ring.call_left = true; push_ring_left(get); }
+            if (f.subroutine & 1) {
+                stall_pusher(1u << 29, get, word);
+                return;
+            }
+            f.subroutine = get + 4;
+            f.subroutine |= 1;
+            if (!push_ring.outside) {
+                push_ring.call_left = true;
+                push_ring_left(get);
+            }
             get = word & ~3u;
         } else if (word == 0x00020000u) {
-            if (!(f.subroutine & 1)) { stall_pusher(3u << 29, get, word); return; }
-            get = f.subroutine & ~3u; f.subroutine = 0;
+            if (!(f.subroutine & 1)) {
+                stall_pusher(3u << 29, get, word);
+                return;
+            }
+            get = f.subroutine & ~3u;
+            f.subroutine = 0;
             if (push_ring.call_left) push_ring_back(get);
         } else if ((word & 0xe0030003u) == 0) {
             get = advance;
@@ -515,7 +576,8 @@ void core::pfifo_pull_with() {
             if (port.command_fault)
                 port.command_fault(port.context, {instance, instance_dword(instance), limit, instance_dword(instance + 8),
                                                  at.address, get, put, word});
-            stall_pusher(4u << 29, get, word); return;
+            stall_pusher(4u << 29, get, word);
+            return;
         }
         f.dma_get = get;
         // A consumed word clears the low-mark hold.

@@ -46,7 +46,14 @@ bool core::defer_completion(const deferred_completion &completion) {
     kept.job = host.render_commands.empty() ? host.renderer.handed : 0;
     completions_due = completions_retired + completions.size();
     push_completion(kept);
-    if (port.renderer_wait) { const u64 t0 = on_pull_job ? job_wait_now() : 0; port.renderer_wait(port.context); if (t0) { job_waits[2].ns += job_wait_now() - t0; job_waits[2].n++; } } // TEMP timing
+    if (port.renderer_wait) { // TEMP timing
+        const u64 t0 = on_pull_job ? job_wait_now() : 0;
+        port.renderer_wait(port.context);
+        if (t0) {
+            job_waits[2].ns += job_wait_now() - t0;
+            job_waits[2].n++;
+        }
+    }
     return true;
 }
 
@@ -124,11 +131,17 @@ void core::complete_through(size_t count) {
     fence_work work(*this);
     completions_due = std::max(completions_due, completions_retired + count);
     u64 job = completions[count - 1].job;
-    if (!job) { flush_render_commands(); job = host.renderer.handed; }
+    if (!job) {
+        flush_render_commands();
+        job = host.renderer.handed;
+    }
     if (job && host.renderer.wait_drawn) {
         const u64 t0 = on_pull_job ? job_wait_now() : 0; // TEMP
         host.renderer.wait_drawn(host.renderer.context, job);
-        if (t0) { job_waits[0].ns += job_wait_now() - t0; job_waits[0].n++; }
+        if (t0) {
+            job_waits[0].ns += job_wait_now() - t0;
+            job_waits[0].n++;
+        }
     }
     advance_renderer();
 }

@@ -64,9 +64,18 @@ bool core::pgraph_apply(u32 subchannel, u32 method, u32 parameter) {
     if (outcome == method_outcome::not_mine && owner != 5) {
         owner = 1;
         outcome = draw_method(method, parameter);
-        if (outcome == method_outcome::not_mine) { owner = 2; outcome = transform_method(method, parameter); }
-        if (outcome == method_outcome::not_mine) { owner = 3; outcome = raster_method(method, parameter); }
-        if (outcome == method_outcome::not_mine) { owner = 4; outcome = channel_method(subchannel, method, parameter); }
+        if (outcome == method_outcome::not_mine) {
+            owner = 2;
+            outcome = transform_method(method, parameter);
+        }
+        if (outcome == method_outcome::not_mine) {
+            owner = 3;
+            outcome = raster_method(method, parameter);
+        }
+        if (outcome == method_outcome::not_mine) {
+            owner = 4;
+            outcome = channel_method(subchannel, method, parameter);
+        }
         if (outcome == method_outcome::not_mine) owner = 5;
     }
     if (outcome != method_outcome::not_mine) return outcome == method_outcome::applied;
@@ -74,7 +83,8 @@ bool core::pgraph_apply(u32 subchannel, u32 method, u32 parameter) {
         pgraph.fixed_blocks.written = true;
         return true;
     }
-    pgraph.evidence.last_method = method; pgraph.evidence.last_subchannel = subchannel;
+    pgraph.evidence.last_method = method;
+    pgraph.evidence.last_subchannel = subchannel;
     return false;
 }
 
@@ -94,14 +104,17 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
         if (parameter) {
             const u32 chid = pfifo.cache.push1 & 0x1f;
             pgraph.trapped_addr = (chid << 20) | ((subchannel & 7) << 16) | (method & 0x1fff);
-            pgraph.trapped_data = parameter; pgraph.nsource = 1; pgraph.pending |= graphics::intr_error;
+            pgraph.trapped_data = parameter;
+            pgraph.nsource = 1;
+            pgraph.pending |= graphics::intr_error;
         }
         return method_outcome::applied;
     }
     if (method == 0x104) {
         // NOTIFY: a notifier write for the end of the next method.
         if (parameter > 1) return method_outcome::rejected;
-        pgraph.notify_pending = true; pgraph.notify_type = parameter;
+        pgraph.notify_pending = true;
+        pgraph.notify_type = parameter;
         pgraph.notify = graphics::notify_armed | (parameter == 1 ? graphics::notify_awaken : 0u);
         return method_outcome::applied;
     }
@@ -142,7 +155,10 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
     // the depth and stencil tests; CLEAR_REPORT_VALUE zeroes the count and GET_REPORT writes it into
     // the report DMA object, SET_CONTEXT_DMA_REPORT, at the offset in its low 24 bits. Both take the
     // report type (GET_REPORT in bits 31:24): z-pass pixel count 1, the only one.
-    if (method == 0x17cc) { pgraph.zpass_pixel_count_enable = parameter & 1; return method_outcome::applied; }
+    if (method == 0x17cc) {
+        pgraph.zpass_pixel_count_enable = parameter & 1;
+        return method_outcome::applied;
+    }
     if (method == 0x17c8 || method == 0x17d0) {
         const bool clear = method == 0x17c8;
         if ((clear ? parameter : parameter >> 24) != 1) return method_outcome::rejected;
@@ -156,7 +172,10 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
         }
         return method_outcome::applied;
     }
-    if (method == 0x1d6c) { pgraph.semaphore_offset = parameter; return method_outcome::applied; }
+    if (method == 0x1d6c) {
+        pgraph.semaphore_offset = parameter;
+        return method_outcome::applied;
+    }
     if (method == 0x1d70) {
         // BACK_END_WRITE_SEMAPHORE_RELEASE: store the parameter at the stored offset in the
         // semaphore's DMA object once the draws before it are done. The desktop Direct3D driver's
@@ -175,8 +194,10 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
 void core::write_report(u32 dma, u32 offset, u32 serial, const u32 *time) {
     if (!dma) return;
     u32 words[4]{};
-    if (time) { words[0] = time[0]; words[1] = time[1]; }
-    else {
+    if (time) {
+        words[0] = time[0];
+        words[1] = time[1];
+    } else {
         if (!ptimer.read(0x400, words[0])) words[0] = 0;
         if (!ptimer.read(0x410, words[1])) words[1] = 0;
     }

@@ -14,7 +14,8 @@ f32 vtx_comp(const u8 *p, u32 type, u32 c) {
         case 6: { // CMP
             // One word of three signed normalised fields from the bottom, 11:11:10 bits (Xbox
             // Direct3D's NORMPACKED3, a packed normal): x and y over 1023, z over 511.
-            u32 w; std::memcpy(&w, p, 4);
+            u32 w;
+            std::memcpy(&w, p, 4);
             const i32 field = c == 0 ? static_cast<i32>(w << 21) >> 21 : c == 1 ? static_cast<i32>(w << 10) >> 21 : static_cast<i32>(w) >> 22;
             return std::max(static_cast<f32>(field) / (c == 2 ? 511.0f : 1023.0f), -1.0f);
         }
@@ -96,7 +97,10 @@ void lay_out_vertices(const graphics &pg, graphics::draw_capture_t &s, u32 recor
     s.stride = 0;
     for (u32 a = 0; a < 16; ++a) {
         s.constant[a] = {0, 0, 0, 1};
-        if (supplied[a]) { s.slot[a] = static_cast<i32>(s.stride++); continue; }
+        if (supplied[a]) {
+            s.slot[a] = static_cast<i32>(s.stride++);
+            continue;
+        }
         s.slot[a] = -1;
         if (!pg.imm_given[a]) continue;
         s.vfmt[a] = (4u << 4) | 2u;
@@ -124,7 +128,10 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     if (method == 0x1800) {
         // ARRAY_ELEMENT16: two 16-bit indices per dword.
         ranges_to_elements();
-        if (pgraph.inline_elements.size() < (1u << 20)) { pgraph.inline_elements.push_back(parameter & 0xffff); pgraph.inline_elements.push_back((parameter >> 16) & 0xffff); }
+        if (pgraph.inline_elements.size() < (1u << 20)) {
+            pgraph.inline_elements.push_back(parameter & 0xffff);
+            pgraph.inline_elements.push_back((parameter >> 16) & 0xffff);
+        }
         return method_outcome::applied;
     }
     if (method == 0x1808) {
@@ -148,33 +155,62 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     // Immediate vertex submission. Slot 0 completing a vertex finishes it.
     if (method >= 0x1880 && method < 0x1900) {
         const u32 slot = (method - 0x1880) / 4, part = slot % 2, attr = slot / 2;
-        if (attr < 16) { std::memcpy(&pgraph.imm_value[attr][part], &parameter, 4); pgraph.imm_value[attr][2] = 0.0f; pgraph.imm_value[attr][3] = 1.0f; imm_set(pgraph, attr); if (attr == 0 && part == 1) imm_finish(pgraph); }
+        if (attr < 16) {
+            std::memcpy(&pgraph.imm_value[attr][part], &parameter, 4);
+            pgraph.imm_value[attr][2] = 0.0f;
+            pgraph.imm_value[attr][3] = 1.0f;
+            imm_set(pgraph, attr);
+            if (attr == 0 && part == 1) imm_finish(pgraph);
+        }
         return method_outcome::applied;
     }
     if (method >= 0x1900 && method < 0x1940) {
         // SET_VERTEX_DATA2S: two signed shorts, as they are (not normalised), the rest (0, 1).
         const u32 attr = (method - 0x1900) / 4;
-        if (attr < 16) { pgraph.imm_value[attr] = {static_cast<f32>(static_cast<i16>(parameter & 0xffff)), static_cast<f32>(static_cast<i16>(parameter >> 16)), 0.0f, 1.0f}; imm_set(pgraph, attr); if (attr == 0) imm_finish(pgraph); }
+        if (attr < 16) {
+            pgraph.imm_value[attr] = {static_cast<f32>(static_cast<i16>(parameter & 0xffff)), static_cast<f32>(static_cast<i16>(parameter >> 16)), 0.0f, 1.0f};
+            imm_set(pgraph, attr);
+            if (attr == 0) imm_finish(pgraph);
+        }
         return method_outcome::applied;
     }
     if (method >= 0x1940 && method < 0x1980) {
         const u32 attr = (method - 0x1940) / 4;
-        if (attr < 16) { for (u32 c = 0; c < 4; ++c) pgraph.imm_value[attr][c] = ((parameter >> (c * 8)) & 0xff) / 255.0f; imm_set(pgraph, attr); if (attr == 0) imm_finish(pgraph); }
+        if (attr < 16) {
+            for (u32 c = 0; c < 4; ++c) pgraph.imm_value[attr][c] = ((parameter >> (c * 8)) & 0xff) / 255.0f;
+            imm_set(pgraph, attr);
+            if (attr == 0) imm_finish(pgraph);
+        }
         return method_outcome::applied;
     }
     if (method >= 0x1980 && method < 0x1a00) {
         const u32 slot = (method - 0x1980) / 4, part = slot % 2, attr = slot / 2;
-        if (attr < 16) { pgraph.imm_value[attr][part * 2] = static_cast<f32>(static_cast<i16>(parameter & 0xffff)); pgraph.imm_value[attr][part * 2 + 1] = static_cast<f32>(static_cast<i16>(parameter >> 16)); imm_set(pgraph, attr); if (attr == 0 && part == 1) imm_finish(pgraph); }
+        if (attr < 16) {
+            pgraph.imm_value[attr][part * 2] = static_cast<f32>(static_cast<i16>(parameter & 0xffff));
+            pgraph.imm_value[attr][part * 2 + 1] = static_cast<f32>(static_cast<i16>(parameter >> 16));
+            imm_set(pgraph, attr);
+            if (attr == 0 && part == 1) imm_finish(pgraph);
+        }
         return method_outcome::applied;
     }
     if (method >= 0x1a00 && method < 0x1b00) {
         const u32 slot = (method - 0x1a00) / 4, part = slot % 4, attr = slot / 4;
-        if (attr < 16) { std::memcpy(&pgraph.imm_value[attr][part], &parameter, 4); imm_set(pgraph, attr); if (attr == 0 && part == 3) imm_finish(pgraph); }
+        if (attr < 16) {
+            std::memcpy(&pgraph.imm_value[attr][part], &parameter, 4);
+            imm_set(pgraph, attr);
+            if (attr == 0 && part == 3) imm_finish(pgraph);
+        }
         return method_outcome::applied;
     }
     if (method >= 0x1500 && method < 0x16a0 && legacy_attribute_method(pgraph, method, parameter)) return method_outcome::applied;
-    if (method >= 0x1720 && method < 0x1760) { pgraph.vertex_arrays[(method - 0x1720) / 4].offset = parameter; return method_outcome::applied; }
-    if (method >= 0x1760 && method < 0x17a0) { pgraph.vertex_arrays[(method - 0x1760) / 4].format = parameter; return method_outcome::applied; }
+    if (method >= 0x1720 && method < 0x1760) {
+        pgraph.vertex_arrays[(method - 0x1720) / 4].offset = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x1760 && method < 0x17a0) {
+        pgraph.vertex_arrays[(method - 0x1760) / 4].format = parameter;
+        return method_outcome::applied;
+    }
     if (method != 0x17fc) return method_outcome::not_mine;
     // SET_BEGIN_END.
     if (parameter != 0) {
@@ -213,8 +249,12 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
                 const u32 type = va.format & 0xf, count = (va.format >> 4) & 0xf;
                 if (!count) continue;
                 const u32 size = (type == 0 || type == 4) ? 1 : ((type == 1 || type == 5) ? 2 : 4);
-                offset = (offset + size - 1) & ~(size - 1); ao[a] = offset; asz[a] = size; acnt[a] = count;
-                offset += size * count; offset = (offset + size - 1) & ~(size - 1);
+                offset = (offset + size - 1) & ~(size - 1);
+                ao[a] = offset;
+                asz[a] = size;
+                acnt[a] = count;
+                offset += size * count;
+                offset = (offset + size - 1) & ~(size - 1);
             }
             const u32 vstride = offset;
             const u8 *bytes = reinterpret_cast<const u8 *>(pgraph.inline_array.data());
@@ -247,15 +287,18 @@ graphics::draw_capture_t core::begin_draw_capture() {
     graphics::draw_capture_t s;
     s.program = pgraph.program_blocks.share(pgraph.transform_program);
     s.constants = pgraph.constant_blocks.share(pgraph.transform_constants);
-    s.prim = pgraph.primitive_mode; s.prog_start = pgraph.transform_program_start;
+    s.prim = pgraph.primitive_mode;
+    s.prog_start = pgraph.transform_program_start;
     s.execution_mode = pgraph.transform_execution_mode & 3;
     for (u32 t = 0; t < 4; ++t) s.stages[t] = pgraph.texture_stages[t];
     s.rs = pgraph.render_state;
     for (u32 a = 0; a < 16; ++a) s.vfmt[a] = pgraph.vertex_arrays[a].format;
     s.count_zpass = pgraph.zpass_pixel_count_enable != 0;
     s.blend_color = pgraph.blend_color;
-    s.offset_factor = pgraph.polygon_offset_factor; s.offset_bias = pgraph.polygon_offset_bias;
-    s.clip_min = pgraph.clip_min; s.clip_max = pgraph.clip_max;
+    s.offset_factor = pgraph.polygon_offset_factor;
+    s.offset_bias = pgraph.polygon_offset_bias;
+    s.clip_min = pgraph.clip_min;
+    s.clip_max = pgraph.clip_max;
     s.raster = pgraph.raster;
     return s;
 }
@@ -269,7 +312,10 @@ void distinct_records(const u32 *elements, u32 count, u32 low, u32 high, std::ve
         if (table.size() <= high - low) table.resize(static_cast<size_t>(high - low) + 1, ~0u);
         for (u32 i = 0; i < count; ++i) {
             u32 &record = table[elements[i] - low];
-            if (record == ~0u) { record = static_cast<u32>(distinct.size()); distinct.push_back(elements[i]); }
+            if (record == ~0u) {
+                record = static_cast<u32>(distinct.size());
+                distinct.push_back(elements[i]);
+            }
             records_of[i] = record;
         }
         for (const u32 index : distinct) table[index - low] = ~0u;
@@ -303,7 +349,10 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
     u32 low = first, high = first + (count - 1);
     if (elements) {
         low = high = elements[0];
-        for (u32 i = 1; i < count; ++i) { low = std::min(low, elements[i]); high = std::max(high, elements[i]); }
+        for (u32 i = 1; i < count; ++i) {
+            low = std::min(low, elements[i]);
+            high = std::max(high, elements[i]);
+        }
         if (static_cast<u64>(high - low) > static_cast<u64>(count) * 2 + 256) return false;
     }
     struct span_t { const u8 *begin; u64 size; u32 attribute; };
@@ -322,13 +371,18 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
         spans[nspans++] = {base, span, a};
     }
     std::sort(spans.begin(), spans.begin() + nspans, [](const span_t &x, const span_t &y) { return x.begin < y.begin; });
-    source.low = low; source.high = high;
+    source.low = low;
+    source.high = high;
     source.raw_at = {};
-    source.nruns = 0; source.bytes = 0;
+    source.nruns = 0;
+    source.bytes = 0;
     for (u32 n = 0; n < nspans;) {
         const u8 *begin = spans[n].begin, *end = begin + spans[n].size;
         u32 last = n + 1;
-        while (last < nspans && spans[last].begin <= end) { end = std::max(end, spans[last].begin + spans[last].size); ++last; }
+        while (last < nspans && spans[last].begin <= end) {
+            end = std::max(end, spans[last].begin + spans[last].size);
+            ++last;
+        }
         for (; n < last; ++n) source.raw_at[spans[n].attribute] = static_cast<u32>(source.bytes + static_cast<size_t>(spans[n].begin - begin));
         source.runs[source.nruns++] = {begin, static_cast<size_t>(end - begin)};
         source.bytes += static_cast<size_t>(end - begin);
@@ -356,15 +410,23 @@ void core::gather_array_attributes(graphics::draw_capture_t &s, u32 count, u32 f
         return;
     }
     const auto reuse = [](auto &storage, auto &spares) {
-        if (!storage.capacity() && !spares.empty()) { storage.swap(spares.back()); spares.pop_back(); }
+        if (!storage.capacity() && !spares.empty()) {
+            storage.swap(spares.back());
+            spares.pop_back();
+        }
         storage.clear();
     };
     reuse(s.raw, host.raw_spares);
     source->append(s.raw);
     s.raw_at = source->raw_at;
     for (u32 a = 0; a < 16; ++a) s.raw_format[a] = pgraph.vertex_arrays[a].format;
-    s.raw_low = source->low; s.raw_high = source->high; s.raw_first = first;
-    if (elements) { reuse(s.raw_indices, host.raw_index_spares); s.raw_indices.assign(elements, elements + count); }
+    s.raw_low = source->low;
+    s.raw_high = source->high;
+    s.raw_first = first;
+    if (elements) {
+        reuse(s.raw_indices, host.raw_index_spares);
+        s.raw_indices.assign(elements, elements + count);
+    }
     s.raw_pending = true;
     lay_out_vertices(pgraph, s, 0, supplied);
 }
@@ -382,12 +444,14 @@ template<class Each> void walk_portions(graphics::draw_capture_t &s, Each &&each
         const u32 *named = nullptr;
         u32 records = count, from = first;
         if (span) {
-            records = high - low + 1; from = low;
+            records = high - low + 1;
+            from = low;
             for (u32 i = 0; i < count; ++i) s.elements.push_back(base + elements[i] - low);
         } else if (elements) {
             distinct_records(elements, count, low, high, distinct, table, records_of);
             for (u32 i = 0; i < count; ++i) s.elements.push_back(base + records_of[i]);
-            records = static_cast<u32>(distinct.size()); named = distinct.data();
+            records = static_cast<u32>(distinct.size());
+            named = distinct.data();
         }
         s.records = base + records;
         each(bytes_at, at, low, base, records, from, named);
@@ -446,14 +510,20 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &s, u32 count, u
     distinct.clear();
     if (elements) {
         low = high = elements[0];
-        for (u32 i = 1; i < count; ++i) { low = std::min(low, elements[i]); high = std::max(high, elements[i]); }
+        for (u32 i = 1; i < count; ++i) {
+            low = std::min(low, elements[i]);
+            high = std::max(high, elements[i]);
+        }
         s.elements.resize(count);
         if (static_cast<u64>(high - low) < std::min<u64>(static_cast<u64>(count) * 4 + 4096, 1u << 22)) {
             auto &table = element_records;
             if (table.size() <= high - low) table.resize(static_cast<size_t>(high - low) + 1, ~0u);
             for (u32 i = 0; i < count; ++i) {
                 u32 &record = table[elements[i] - low];
-                if (record == ~0u) { record = static_cast<u32>(distinct.size()); distinct.push_back(elements[i]); }
+                if (record == ~0u) {
+                    record = static_cast<u32>(distinct.size());
+                    distinct.push_back(elements[i]);
+                }
                 s.elements[i] = record;
             }
             for (const u32 index : distinct) table[index - low] = ~0u;
@@ -487,16 +557,22 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
     s.surface_state = pgraph.surface;
     resolve_draw_addresses(s);
     s.fixed_function = pgraph.fixed_blocks.share(pgraph.fixed_function);
-    s.color_icw = pgraph.comb_color_icw; s.color_ocw = pgraph.comb_color_ocw;
-    s.alpha_icw = pgraph.comb_alpha_icw; s.alpha_ocw = pgraph.comb_alpha_ocw;
-    s.factor0 = pgraph.comb_factor0; s.factor1 = pgraph.comb_factor1;
+    s.color_icw = pgraph.comb_color_icw;
+    s.color_ocw = pgraph.comb_color_ocw;
+    s.alpha_icw = pgraph.comb_alpha_icw;
+    s.alpha_ocw = pgraph.comb_alpha_ocw;
+    s.factor0 = pgraph.comb_factor0;
+    s.factor1 = pgraph.comb_factor1;
     s.combiner_control = pgraph.comb_control;
-    s.final0 = pgraph.comb_spec_fog0; s.final1 = pgraph.comb_spec_fog1;
+    s.final0 = pgraph.comb_spec_fog0;
+    s.final1 = pgraph.comb_spec_fog1;
     s.final_factor0 = pgraph.comb_spec_fog_factor0;
     s.final_factor1 = pgraph.comb_spec_fog_factor1;
-    s.stage_program = pgraph.shader_stage_program; s.stage_input = pgraph.other_stage_input;
+    s.stage_program = pgraph.shader_stage_program;
+    s.stage_input = pgraph.other_stage_input;
     s.shadow_func = pgraph.shadow_depth_func;
-    s.dot_rgbmapping = pgraph.dot_rgbmapping; s.clip_plane_mode = pgraph.shader_clip_plane_mode;
+    s.dot_rgbmapping = pgraph.dot_rgbmapping;
+    s.clip_plane_mode = pgraph.shader_clip_plane_mode;
     s.eye_vector = pgraph.eye_vector;
     ++host.draws;
     host.same_state_serial = draw_object_words(host.same_state_objects) ? draw_state_serial : 0;
@@ -542,11 +618,16 @@ bool core::draw_object_words(std::array<u32, 12> &words) {
                           pgraph.context_dma[dma_texture_a], pgraph.context_dma[dma_texture_b]};
     for (u32 n = 0; n < 4; ++n) {
         const u32 handle = objects[n];
-        if (!handle) { words[n * 3] = words[n * 3 + 1] = words[n * 3 + 2] = 0; continue; }
+        if (!handle) {
+            words[n * 3] = words[n * 3 + 1] = words[n * 3 + 2] = 0;
+            continue;
+        }
         if (static_cast<u64>(handle) + 12 > regs::instance_bytes) return false;
         const u32 flags = instance_dword(memory, handle);
         if (((flags >> 12) & 1) && !((flags >> 13) & 1)) return false; // a page list, not linear
-        words[n * 3] = flags; words[n * 3 + 1] = instance_dword(memory, handle + 4); words[n * 3 + 2] = instance_dword(memory, handle + 8);
+        words[n * 3] = flags;
+        words[n * 3 + 1] = instance_dword(memory, handle + 4);
+        words[n * 3 + 2] = instance_dword(memory, handle + 8);
     }
     return true;
 }

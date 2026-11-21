@@ -30,14 +30,20 @@ bool fifo::write(u32 offset, u8 width, u32 value) {
         case 0x4c: if (value & ~0x1fffffu) return false; timeslice = value; return true;
         case 0x210:
             if (value & ~0x030301f0u) return false;
-            ramht = value; configured |= 1; return true;
+            ramht = value;
+            configured |= 1;
+            return true;
         case 0x214:
             // NV2A uses additional high context-configuration bits.
             if (value & ~0x00ff01fcu) return false;
-            ramfc = value; configured |= 2; return true;
+            ramfc = value;
+            configured |= 2;
+            return true;
         case 0x218:
             if (value & ~0x000101feu) return false;
-            ramro = value; configured |= 4; return true;
+            ramro = value;
+            configured |= 4;
+            return true;
         default: return cache.write(offset, value);
     }
 }

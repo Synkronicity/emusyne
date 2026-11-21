@@ -77,6 +77,7 @@ const char *blend_equation(u32 equation) {
 
 const char *polygon_mode(u32 mode) { return mode == 0x1b00 ? "point" : mode == 0x1b01 ? "line" : "fill"; }
 const char *cull_face(u32 face) { return face == 0x0404 ? "front" : face == 0x0405 ? "back" : face == 0x0408                                                           ? "both" : "?"; }
+
 // SET_SURFACE_FORMAT's color (bits 3:0) and zeta (bits 7:4) formats.
 const char *color_format(u32 format) {
     static const char *const names[] = {"none", "X1R5G5B5-Z", "X1R5G5B5-O", "R5G6B5", "X8R8G8B8-Z", "X8R8G8B8-O",
@@ -148,8 +149,14 @@ void combiner_portion(std::string &out, u32 stage, bool alpha, u32 icw, u32 ocw)
     const std::string cd = cd_dot ? "dot(" + c + ", " + d + ")" : c + " * " + d;
     appendf(out, "  stage%u %s:", stage, alpha ? "A  " : "RGB");
     bool any = false;
-    if (ab_dst) { appendf(out, " %s%s = %s;", combiner_register(ab_dst), suffix, ab.c_str()); any = true; }
-    if (cd_dst) { appendf(out, " %s%s = %s;", combiner_register(cd_dst), suffix, cd.c_str()); any = true; }
+    if (ab_dst) {
+        appendf(out, " %s%s = %s;", combiner_register(ab_dst), suffix, ab.c_str());
+        any = true;
+    }
+    if (cd_dst) {
+        appendf(out, " %s%s = %s;", combiner_register(cd_dst), suffix, cd.c_str());
+        any = true;
+    }
     if (sum_dst) {
         appendf(out, " %s%s = %s;", combiner_register(sum_dst), suffix,
                 mux ? ("mux(" + ab + " | " + cd + ")").c_str() : ("(" + ab + ") + (" + cd + ")").c_str());

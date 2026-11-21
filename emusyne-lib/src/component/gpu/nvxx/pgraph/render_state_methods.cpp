@@ -43,7 +43,8 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
             case 0x0324: pgraph.raster.poly_smooth = pgraph.render_state.poly_smooth = parameter & 1; return method_outcome::applied;
             case 0x037c:
                 if (parameter != 0x1d00 && parameter != 0x1d01) return method_outcome::rejected;
-                pgraph.raster.shade_mode = parameter; return method_outcome::applied;
+                pgraph.raster.shade_mode = parameter;
+                return method_outcome::applied;
             case 0x0380: pgraph.raster.line_width = parameter & 0x1ff; return method_outcome::applied;
             case 0x0330: rs.offset_point = parameter & 1; return method_outcome::applied;
             case 0x0334: rs.offset_line = parameter & 1; return method_outcome::applied;
@@ -110,25 +111,79 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         return method_outcome::applied;
     }
     // Window clipping: the type, then eight rectangles' horizontal and vertical bounds.
-    if (method == 0x02b4) { pgraph.raster.window_clip_type = parameter & 1; return method_outcome::applied; }
-    if (method >= 0x02c0 && method < 0x02e0) { pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter; return method_outcome::applied; }
-    if (method >= 0x02e0 && method < 0x0300) { pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x043c) { pgraph.raster.point_size = parameter & 0x1ff; return method_outcome::applied; }
-    if (method >= 0x0a30 && method < 0x0a50) { pgraph.raster.point_params[(method - 0x0a30) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x09fc) { pgraph.raster.provoking_vertex = parameter; return method_outcome::applied; }
-    if (method >= 0x0ae0 && method < 0x0af0) { pgraph.raster.color_key[(method - 0x0ae0) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x147c) { pgraph.raster.stipple_enable = parameter & 1; return method_outcome::applied; }
-    if (method >= 0x1480 && method < 0x1500) { pgraph.raster.stipple_pattern[(method - 0x1480) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x16bc) { pgraph.raster.edge_flag = parameter & 1; return method_outcome::applied; }
+    if (method == 0x02b4) {
+        pgraph.raster.window_clip_type = parameter & 1;
+        return method_outcome::applied;
+    }
+    if (method >= 0x02c0 && method < 0x02e0) {
+        pgraph.raster.window_clip_horizontal[(method - 0x02c0) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x02e0 && method < 0x0300) {
+        pgraph.raster.window_clip_vertical[(method - 0x02e0) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x043c) {
+        pgraph.raster.point_size = parameter & 0x1ff;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0a30 && method < 0x0a50) {
+        pgraph.raster.point_params[(method - 0x0a30) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x09fc) {
+        pgraph.raster.provoking_vertex = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0ae0 && method < 0x0af0) {
+        pgraph.raster.color_key[(method - 0x0ae0) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x147c) {
+        pgraph.raster.stipple_enable = parameter & 1;
+        return method_outcome::applied;
+    }
+    if (method >= 0x1480 && method < 0x1500) {
+        pgraph.raster.stipple_pattern[(method - 0x1480) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x16bc) {
+        pgraph.raster.edge_flag = parameter & 1;
+        return method_outcome::applied;
+    }
     if (method == 0x1710) return method_outcome::applied; // VTXBUF_VALIDATE
-    if (method == 0x17bc) { pgraph.raster.logic_op_enable = parameter & 1; return method_outcome::applied; }
-    if (method == 0x17c0) { pgraph.raster.logic_op = parameter; return method_outcome::applied; }
-    if (method == 0x1d7c) { pgraph.raster.antialiasing_control = parameter; return method_outcome::applied; }
-    if (method == 0x09f8) { pgraph.unk_09f8 = parameter; return method_outcome::applied; }
-    if (method == 0x1d80) { pgraph.unk_1d80 = parameter; return method_outcome::applied; }
-    if (method == 0x1d84) { pgraph.unk_1d84 = parameter; return method_outcome::applied; }
-    if (method == 0x1e68) { pgraph.shadow_zslope_threshold = parameter; return method_outcome::applied; }
-    if (method == 0x1e98) { pgraph.transform_program_cxt_write_enable = parameter; return method_outcome::applied; }
+    if (method == 0x17bc) {
+        pgraph.raster.logic_op_enable = parameter & 1;
+        return method_outcome::applied;
+    }
+    if (method == 0x17c0) {
+        pgraph.raster.logic_op = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1d7c) {
+        pgraph.raster.antialiasing_control = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x09f8) {
+        pgraph.unk_09f8 = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1d80) {
+        pgraph.unk_1d80 = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1d84) {
+        pgraph.unk_1d84 = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e68) {
+        pgraph.shadow_zslope_threshold = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e98) {
+        pgraph.transform_program_cxt_write_enable = parameter;
+        return method_outcome::applied;
+    }
     if (method == 0x1d78) {
         // SET_ZMIN_MAX_CONTROL: ZCLAMP_EN (bits 7:4) culls (0) or clamps (1) depth outside the clip
         // range.
@@ -155,40 +210,90 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 break;
             case 0x1d98: {
                 const u32 first = parameter & 0xffff, last = parameter >> 16;
-                sf.clear_rect_x = first; sf.clear_rect_w = last >= first ? last - first + 1 : 0;
+                sf.clear_rect_x = first;
+                sf.clear_rect_w = last >= first ? last - first + 1 : 0;
                 break;
             }
             case 0x1d9c: {
                 const u32 first = parameter & 0xffff, last = parameter >> 16;
-                sf.clear_rect_y = first; sf.clear_rect_h = last >= first ? last - first + 1 : 0;
+                sf.clear_rect_y = first;
+                sf.clear_rect_h = last >= first ? last - first + 1 : 0;
                 break;
             }
         }
         return method_outcome::applied;
     }
     // Register combiners: the general stages' inputs, outputs and factors, and the final combiner.
-    if (method >= 0x0260 && method <= 0x027c) { pgraph.comb_alpha_icw[(method - 0x0260) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x0288) { pgraph.comb_spec_fog0 = parameter; return method_outcome::applied; }
-    if (method == 0x028c) { pgraph.comb_spec_fog1 = parameter; return method_outcome::applied; }
-    if (method >= 0x0a60 && method <= 0x0a7c) { pgraph.comb_factor0[(method - 0x0a60) / 4] = parameter; return method_outcome::applied; }
-    if (method >= 0x0a80 && method <= 0x0a9c) { pgraph.comb_factor1[(method - 0x0a80) / 4] = parameter; return method_outcome::applied; }
-    if (method >= 0x0aa0 && method <= 0x0abc) { pgraph.comb_alpha_ocw[(method - 0x0aa0) / 4] = parameter; return method_outcome::applied; }
-    if (method >= 0x0ac0 && method <= 0x0adc) { pgraph.comb_color_icw[(method - 0x0ac0) / 4] = parameter; return method_outcome::applied; }
-    if (method >= 0x1e40 && method <= 0x1e5c) { pgraph.comb_color_ocw[(method - 0x1e40) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x1e60) { pgraph.comb_control = parameter; return method_outcome::applied; }
-    if (method == 0x1e6c) { pgraph.shadow_depth_func = parameter & 7; return method_outcome::applied; }
+    if (method >= 0x0260 && method <= 0x027c) {
+        pgraph.comb_alpha_icw[(method - 0x0260) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x0288) {
+        pgraph.comb_spec_fog0 = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x028c) {
+        pgraph.comb_spec_fog1 = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0a60 && method <= 0x0a7c) {
+        pgraph.comb_factor0[(method - 0x0a60) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0a80 && method <= 0x0a9c) {
+        pgraph.comb_factor1[(method - 0x0a80) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0aa0 && method <= 0x0abc) {
+        pgraph.comb_alpha_ocw[(method - 0x0aa0) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x0ac0 && method <= 0x0adc) {
+        pgraph.comb_color_icw[(method - 0x0ac0) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x1e40 && method <= 0x1e5c) {
+        pgraph.comb_color_ocw[(method - 0x1e40) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e60) {
+        pgraph.comb_control = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e6c) {
+        pgraph.shadow_depth_func = parameter & 7;
+        return method_outcome::applied;
+    }
     if (method == 0x1e70) {
         pgraph.shader_stage_program = parameter;
         pgraph.render_state.depth_replace = 0;
         for (u32 stage = 1; stage < 4; ++stage) if (((parameter >> (stage * 5)) & 31) == 10) pgraph.render_state.depth_replace = 1;
         return method_outcome::applied;
     }
-    if (method == 0x1e74) { pgraph.dot_rgbmapping = parameter & 0xfff; return method_outcome::applied; }
-    if (method == 0x1e78) { pgraph.other_stage_input = parameter; return method_outcome::applied; }
-    if (method == 0x17f8) { pgraph.shader_clip_plane_mode = parameter; return method_outcome::applied; }
-    if (method >= 0x181c && method < 0x1828) { pgraph.eye_vector[(method - 0x181c) / 4] = parameter; return method_outcome::applied; }
-    if (method == 0x1e20) { pgraph.comb_spec_fog_factor0 = parameter; return method_outcome::applied; }
-    if (method == 0x1e24) { pgraph.comb_spec_fog_factor1 = parameter; return method_outcome::applied; }
+    if (method == 0x1e74) {
+        pgraph.dot_rgbmapping = parameter & 0xfff;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e78) {
+        pgraph.other_stage_input = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x17f8) {
+        pgraph.shader_clip_plane_mode = parameter;
+        return method_outcome::applied;
+    }
+    if (method >= 0x181c && method < 0x1828) {
+        pgraph.eye_vector[(method - 0x181c) / 4] = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e20) {
+        pgraph.comb_spec_fog_factor0 = parameter;
+        return method_outcome::applied;
+    }
+    if (method == 0x1e24) {
+        pgraph.comb_spec_fog_factor1 = parameter;
+        return method_outcome::applied;
+    }
     return method_outcome::not_mine;
 }
 }
