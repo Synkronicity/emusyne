@@ -1,4 +1,4 @@
-u64 core::ma_read(u32 addr, u8 sz, bool *success) {
+u64 core::onchip_read(u32 addr, u8 sz, bool *success) {
     u32 full_addr = addr;
     u32 up_addr = addr | 0xE0000000;
     addr &= 0x1FFFFFFF;
@@ -161,7 +161,7 @@ void core::utlb_load_ldtlb()
     utlb[i].d = static_cast<u8>(regs.PTEL.d);
     utlb[i].c = static_cast<u8>(regs.PTEL.c);
 #if DC_BRANCH_STATS
-    bst_mmu(utlb[i].sz, static_cast<u8>(utlb[i].asid));
+    branch_stats_tlb_load(utlb[i].sz, static_cast<u8>(utlb[i].asid));
 #endif
     utlb[i].wt = static_cast<u8>(regs.PTEL.wt);
     if (!regs.PTEL.v) {
@@ -181,7 +181,7 @@ void core::update_sq_remap(u32 vpn, u32 ppn)
     }
 }
 
-void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
+void core::onchip_write(u32 addr, u8 sz, u64 val, bool *success) {
     u32 full_addr = addr;
     u32 up_addr = addr | 0xF0000000;
     addr &= 0x1FFFFFFF;
@@ -260,7 +260,7 @@ void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
             utlb[i].v = static_cast<u8>((val >> 8) & 1);
             update_sq_remap(utlb_vpn[i], (val >> 10) & 0x7FFFF);
 #if DC_BRANCH_STATS
-            bst_mmu(utlb[i].sz, static_cast<u8>(utlb[i].asid));
+            branch_stats_tlb_load(utlb[i].sz, static_cast<u8>(utlb[i].asid));
 #endif
         }
         return;
@@ -272,7 +272,7 @@ void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
         case 0xFF000000: {
             if ((val & 0xFF) != (regs.PTEH.u & 0xFF)) {
 #if DC_BRANCH_STATS
-                bst.mmu_asid_switch++;
+                branch_stats.mmu_asid_switch++;
 #endif
 #if DC_PTCOUNT
                 g_ptcfg.note(val & 0xFF, regs.TTB);

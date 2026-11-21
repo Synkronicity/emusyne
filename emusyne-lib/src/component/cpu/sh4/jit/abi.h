@@ -119,7 +119,7 @@ struct sh4_mir_layout { i64 r, pc, sr, macl, mach, ram_base, pr, mc_ptr, fb0, fb
                             mmu_win_base, mmu_bail_target, mmu_fault_pc, ihp, ccr, oc, dslice, clk_acc,
                             retired_instr,
                             net_off,
-                            pteh, tlb_epoch, dxl_r, dxl_w; };
+                            pteh, tlb_epoch, dxl_read, dxl_write; };
 
 struct sh4_mir_link {
     u32 start_pc;

@@ -156,11 +156,11 @@ static u32 jit_tramp_xlate_rd(void *cpu, u32 va, u32 fault_pc, u32) {
     c->dbg_xl_r++;
 #endif
     if (!c->xlate_data_needed(va)) {
-        c->dxl_fill(c->dxl_r, va, va);
+        c->dxl_fill(c->dxl_read, va, va);
         return va;
     }
     u32 t = c->translate_slow<false, false>(va, fault_pc);
-    if (t) c->dxl_fill(c->dxl_r, va, t);
+    if (t) c->dxl_fill(c->dxl_read, va, t);
     return t;
 }
 
@@ -171,15 +171,15 @@ static u32 jit_tramp_xlate_wr(void *cpu, u32 va, u32 fault_pc, u32) {
 #endif
     if (__builtin_expect((va & 0xFC00'0000u) == 0xE000'0000u, 0)) {
         if (!c->sq_fault_check(va, fault_pc)) return 0u;
-        c->dxl_fill(c->dxl_w, va, va);
+        c->dxl_fill(c->dxl_write, va, va);
         return va;
     }
     if (!c->xlate_data_needed(va)) {
-        c->dxl_fill(c->dxl_w, va, va);
+        c->dxl_fill(c->dxl_write, va, va);
         return va;
     }
     u32 t = c->translate_slow<true, false>(va, fault_pc);
-    if (t) c->dxl_fill(c->dxl_w, va, t);
+    if (t) c->dxl_fill(c->dxl_write, va, t);
     return t;
 }
 
@@ -210,7 +210,7 @@ static sh4_mir_layout make_layout(core *c) {
         core_off(c, &c->retired_instr),
         static_cast<i64>(offsetof(scheduler_t, next_event_tc)),
         core_off(c, &c->regs.PTEH.u), core_off(c, &c->tlb_epoch),
-        core_off(c, &c->dxl_r[0]), core_off(c, &c->dxl_w[0])};
+        core_off(c, &c->dxl_read[0]), core_off(c, &c->dxl_write[0])};
 }
 
 void wire_mir_trampolines(sh4_mir *jit) {

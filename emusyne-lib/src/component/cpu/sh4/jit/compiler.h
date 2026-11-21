@@ -631,7 +631,7 @@ struct sh4_mir {
             if (dxl_on) {
                 va_r = txa;
                 emit2(MIR_MOV, reg_op(txa), reg_op(addr));
-                i64 dxl = is_write ? layout.dxl_w : layout.dxl_r;
+                i64 dxl = is_write ? layout.dxl_write : layout.dxl_read;
                 emit3(MIR_URSH, reg_op(tmp_const), reg_op(txa), int_op(10));
                 emit3(MIR_AND, reg_op(tmp_const), reg_op(tmp_const), int_op(255));
                 emit3(MIR_LSH, reg_op(tmp_const), reg_op(tmp_const), int_op(4));

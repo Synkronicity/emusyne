@@ -137,7 +137,7 @@ namespace SH4 {
                     // TODO: exception
                     printf("\nWARNING USER ACCESS %08x", addr);
                 }
-                u64 v = ma_read(addr, sz, &s);
+                u64 v = onchip_read(addr, sz, &s);
                 if constexpr (do_debug) {
                     if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.regread_id]) {
                         sh4dbgloglog(trace.regread_id, DBGLS_TRACE, "RD REG %08x(%d): %lld", addr, s, v);
@@ -211,7 +211,7 @@ namespace SH4 {
                     printf("\nWARNING USER ACCESS %08x", addr);
                 }
                 bool s = true;
-                ma_write(addr, sz, val, &s);
+                onchip_write(addr, sz, val, &s);
                 if constexpr (do_debug) {
                     if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.regwrite_id]) {
                         sh4dbgloglog(trace.regwrite_id, DBGLS_TRACE, "WR REG %08x(%d): %lld", addr, s, val);

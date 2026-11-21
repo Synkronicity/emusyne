@@ -204,7 +204,7 @@ static void emplace_mnemonic(u32 opcode, const char *mnon, u32 n, u32 m, u32 d, 
     *copy_to = 0;
 }
 
-static void cpSH4(u32 dest, u32 src, bool mmu) {
+static void copy_decoded_slice(u32 dest, u32 src, bool mmu) {
     ins_t(*DEC)[2][4][65536] = mmu ? decoded_mmu : decoded;
     ins_t(*CHN)[65536] = mmu ? decoded_chain_mmu : decoded_chain;
     for (u32 c = 0; c < 2; c++) for (u32 d = 0; d < 2; d++)
@@ -527,7 +527,7 @@ void core::decode_fill() {
 
     // Now copy all SZ=0 PR=0 instructions to SZ=0 PR=1, SZ=1 PR=0, and SZ=1 PR=1
     for (u32 szpr = 1; szpr < 4; szpr++) {
-    cpSH4(szpr, 0, MMU);
+    copy_decoded_slice(szpr, 0, MMU);
     }
 
     // do PR=0 SZ=1, copy to PR=1 SZ=1

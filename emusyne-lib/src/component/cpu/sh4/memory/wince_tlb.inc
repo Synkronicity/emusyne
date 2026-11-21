@@ -73,7 +73,7 @@ const core::utlb_entry *core::wince_try_fill_utlb(u32 va, u32 kind)
         dbg_wince_tlb_fill++;
 #endif
 #if DC_BRANCH_STATS
-        bst_mmu(e.sz, static_cast<u8>(e.asid));
+        branch_stats_tlb_load(e.sz, static_cast<u8>(e.asid));
 #endif
         return &e;
     };

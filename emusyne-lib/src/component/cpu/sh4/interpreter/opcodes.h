@@ -178,15 +178,15 @@ SH4ins(EMPTY) {
 #include "opcodes_shift.inc"
 
 #if DC_BRANCH_STATS
-#define BST_COND(taken) do { if (taken) cpu->bst.cond_taken++; else cpu->bst.cond_nottaken++; cpu->bst_static(false); } while (0)
-#define BST_BRA() do { cpu->bst.bra++; cpu->bst_static(true); } while (0)
-#define BST_BSR(ret) do { cpu->bst.bsr++; cpu->bst_static(false); cpu->bst_push(ret); } while (0)
-#define BST_JMP() do { cpu->bst.jmp++; cpu->bst_break_static(); } while (0)
-#define BST_JSR(ret,tgt) do { cpu->bst.jsr++; cpu->bst_break_static(); cpu->bst_push(ret); cpu->bst_jsr_rtsnop(tgt); } while (0)
-#define BST_RTS(tgt) do { cpu->bst.rts++; cpu->bst_break_static(); cpu->bst_ret(tgt); } while (0)
-#define BST_RTE() do { cpu->bst.rte++; cpu->bst_break_static(); } while (0)
-#define BST_BRAF() do { cpu->bst.braf++; cpu->bst_break_static(); } while (0)
-#define BST_BSRF(ret) do { cpu->bst.bsrf++; cpu->bst_break_static(); cpu->bst_push(ret); } while (0)
+#define BST_COND(taken) do { if (taken) cpu->branch_stats.cond_taken++; else cpu->branch_stats.cond_nottaken++; cpu->branch_stats_static_branch(false); } while (0)
+#define BST_BRA() do { cpu->branch_stats.bra++; cpu->branch_stats_static_branch(true); } while (0)
+#define BST_BSR(ret) do { cpu->branch_stats.bsr++; cpu->branch_stats_static_branch(false); cpu->branch_stats_push_return(ret); } while (0)
+#define BST_JMP() do { cpu->branch_stats.jmp++; cpu->branch_stats_end_static_run(); } while (0)
+#define BST_JSR(ret,tgt) do { cpu->branch_stats.jsr++; cpu->branch_stats_end_static_run(); cpu->branch_stats_push_return(ret); cpu->branch_stats_jsr_to_rts_nop(tgt); } while (0)
+#define BST_RTS(tgt) do { cpu->branch_stats.rts++; cpu->branch_stats_end_static_run(); cpu->branch_stats_return(tgt); } while (0)
+#define BST_RTE() do { cpu->branch_stats.rte++; cpu->branch_stats_end_static_run(); } while (0)
+#define BST_BRAF() do { cpu->branch_stats.braf++; cpu->branch_stats_end_static_run(); } while (0)
+#define BST_BSRF(ret) do { cpu->branch_stats.bsrf++; cpu->branch_stats_end_static_run(); cpu->branch_stats_push_return(ret); } while (0)
 #else
 #define BST_COND(taken)   ((void)0)
 #define BST_BRA()         ((void)0)
