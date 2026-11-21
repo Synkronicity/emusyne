@@ -484,6 +484,7 @@ struct core final : jsm_system {
     void describe_io() override;
     void get_framevars(framevars &out) override;
     u32 finish_frame() override;
+    void end_frame();
     std::mutex *frame_input_mutex{};
     std::function<void(bool latched)> input_latched;
     void latch_input();

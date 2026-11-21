@@ -587,14 +587,7 @@ u32 core::finish_frame() {
             display_frame();
             display.active_draw_buffer ^= 1;
         }
-        {
-            const jsm::stall::scope timed("frame end (suspend, frame stats, watches)");
-            dynamic_suspend();
-            frame_stats.note_frame();
-            diagnostics.watch_kernel_launches();
-            diagnostics.watch_stuck_guest();
-        }
-        jsm::stall::left_frame();
+        end_frame();
         return display.active_draw_buffer;
     }
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
@@ -607,6 +600,11 @@ u32 core::finish_frame() {
         scan_out();
         display.active_draw_buffer ^= 1;
     }
+    end_frame();
+    return display.active_draw_buffer;
+}
+
+void core::end_frame() {
     {
         const jsm::stall::scope timed("frame end (suspend, frame stats, watches)");
         dynamic_suspend();
@@ -615,7 +613,6 @@ u32 core::finish_frame() {
         diagnostics.watch_stuck_guest();
     }
     jsm::stall::left_frame();
-    return display.active_draw_buffer;
 }
 
 void core::latch_input() {
