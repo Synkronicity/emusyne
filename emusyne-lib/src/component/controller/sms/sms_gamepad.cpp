@@ -69,8 +69,8 @@ void SMSGG_gamepad::latch()
         B_GET(down, 1);
         B_GET(left, 2);
         B_GET(right, 3);
-        B_GET(tr, 4);
-        B_GET(tl, 5);
+        B_GET(tl, 4);
+        B_GET(tr, 5);
         if (variant == jsm::systems::GG) {
             B_GET(start, 6);
         }
