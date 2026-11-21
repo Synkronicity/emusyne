@@ -17,6 +17,7 @@ static constexpr u64 ARM_TSCALE = 1764;
 static constexpr u64 ARM_CYC = 15625;
 static constexpr u64 ARM_R16 = 62500;
 #if DC_LOCKSTEP_DIAG
+u32 rtc_fifo(u32 live);
 void rtc_fifo_record();
 void rtc_fifo_replay();
 #endif

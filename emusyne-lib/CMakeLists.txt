@@ -890,6 +890,7 @@ set(SOURCE_LIST
         "src/system/dreamcast/dc_debugger.cpp"
         "src/system/dreamcast/dc_debugger.h"
         "src/system/dreamcast/aica/dc_aica.cpp"
+        "src/system/dreamcast/aica/registers.cpp"
         "src/system/dreamcast/aica/arm.cpp"
         "src/system/dreamcast/aica/arm_lockstep.cpp"
         "src/system/dreamcast/aica/dsp.cpp"
