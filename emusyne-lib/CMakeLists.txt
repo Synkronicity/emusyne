@@ -76,6 +76,7 @@ set(SOURCE_LIST
         "src/system/xbox/apu/xbox_aci.cpp"
         "src/system/xbox/apu/aci_dma.cpp"
         "src/system/xbox/apu/xbox_apu.cpp"
+        "src/system/xbox/apu/dsp_census.cpp"
         "src/system/xbox/apu/voice_frame.cpp"
         "src/system/xbox/apu/dsp_dma_memory.cpp"
         "src/system/xbox/apu/surround_tap.cpp"
