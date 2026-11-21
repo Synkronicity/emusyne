@@ -209,6 +209,7 @@ void NES_APU::write_IO(u32 addr, u8 val)
         case 0x4017: {
             // frame counter
             this->frame_counter.mode = (val >> 7) & 1;
+            this->frame_counter.step_mod = this->frame_counter.mode ? 5 : 4;
             if (this->frame_counter.mode) {
                 quarter_frame();
                 half_frame();
