@@ -963,9 +963,9 @@ private:
 #include "cached/lifecycle.h"
 #include "memory/access.h"
 #include "memory/mmu.h"
-#include "interpreter/execute.h"
+#include "interpreter/run.h"
 
 #ifndef SH4_NOIMPL
 #include "interpreter/opcodes.h"
-#include "cached/execute.h"
+#include "cached/build.h"
 #endif

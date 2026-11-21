@@ -15,7 +15,7 @@
 #include "../interpreter/decode.h"
 
 #include "abi.h"
-#include "opcodes.h"
+#include "emitters.h"
 
 namespace SH4 {
 struct sh4_mir_seg { const u16 *ops; u32 nops; u32 pc; u32 off; void *blk; };

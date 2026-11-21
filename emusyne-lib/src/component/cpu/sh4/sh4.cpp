@@ -370,7 +370,7 @@ void core::reset()
     block_abort = false;
 }
 
-#include "memory/registers.inc"
+#include "memory/onchip_io.inc"
 void core::setup_tracing(jsm_debug_read_trace &rt, u64 *trace_cycles_in)
 {
     trace.ok = true;
