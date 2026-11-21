@@ -57,7 +57,7 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
         const u32 bus = function >> 16, secondary = (agp.buses >> 8) & 255;
         if (!secondary || bus != secondary || bus > ((agp.buses >> 16) & 255) || (agp.buses & 255) ||
             (function & 0xffff)) { value = 0xffffffff; return true; }
-        return gpu_config_read(offset, value);
+        return gpu_port.config_read(offset, value);
     }
     if ((pci_address & 0x00ffff00) != 0x00000800) return false;
     for (u32 n = 0; n < lpc_boot_offsets.size(); ++n) if (offset == lpc_boot_offsets[n]) {
@@ -175,7 +175,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         const u32 bus = function >> 16, secondary = (agp.buses >> 8) & 255;
         if (!secondary || bus != secondary || bus > ((agp.buses >> 16) & 255) || (agp.buses & 255) ||
             (function & 0xffff)) return true;
-        return gpu_config_write(offset, value, mask);
+        return gpu_port.config_write(offset, value, mask);
     }
     if ((pci_address & 0x00ffff00) != 0x00000800) return false;
     for (u32 n = 0; n < lpc_boot_offsets.size(); ++n) if (offset == lpc_boot_offsets[n]) {

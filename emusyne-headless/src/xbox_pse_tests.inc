@@ -168,7 +168,7 @@ int pse_payload(void *ptr) {
     }
     // Large mappings of device memory still use the ordinary board callbacks.
     b.agp.command=2;b.agp.memory=0xfdf0fd00;
-    b.gpu_pci.command=2;b.gpu_pci.mmio_bar=0xfd000000;
+    b.gpu_port.pci.command=2;b.gpu_port.pci.mmio_bar=0xfd000000;
     if(!setup(0xfd000087,true,false))return 1;
     cpu.regs.ESI=0x40000000;b.run_cycles(100'000);
     if(!check(!cpu.halted && !b.stopped.valid && cpu.regs.EBX==0x02a000a3,

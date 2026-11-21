@@ -29,11 +29,11 @@ template<class Check> bool pbus_pci_tests(XBOX::core &b,Check check) {
     write(0x80010004,6);b.write_memory(0xfc001806,0xffff,2);
     if(!check(b.read_memory(0xfc001804,4)==0x02b00006 && !b.stopped.valid))return false;
     b.write_memory(0xfc001804,0x100,2);
-    if(!check(b.stopped.valid && b.gpu_pci.command==6))return false;b.stopped={};
+    if(!check(b.stopped.valid && b.gpu_port.pci.command==6))return false;b.stopped={};
     for(u32 address:{0xfc0017ffu,0xfc001803u,0xfc0018ffu,0xfc001900u}) {
         b.read_memory(address,2);if(!check(b.stopped.valid && b.stopped.address==address))return false;b.stopped={};
     }
     b.write_memory(0xfc001803,0,2);
-    if(!check(b.stopped.valid && b.gpu_pci.command==6))return false;
+    if(!check(b.stopped.valid && b.gpu_port.pci.command==6))return false;
     b.reset();return true;
 }

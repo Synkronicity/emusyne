@@ -6,24 +6,24 @@
 namespace XBOX {
 // Both configuration mechanism #1 and PBUS use the same PCI state.
 // The MMIO alias is independent of CF8 and retains all normal mapping effects.
-bool core::gpu_config_read(u8 offset, u32 &value) {
+bool GPU_PORT::config_read(u8 offset, u32 &value) {
     switch (offset) {
         case 0x44: value = 0x00200002; return true;
         case 0x48: value = AGP::port::status(true); return true;
-        case 0x4c: value = gpu_agp.command; return true;
-        default: return gpu_pci.read(offset, value);
+        case 0x4c: value = agp.command; return true;
+        default: return pci.read(offset, value);
     }
 }
 
-bool core::gpu_config_write(u8 offset, u32 value, u32 mask) {
+bool GPU_PORT::config_write(u8 offset, u32 value, u32 mask) {
     switch (offset) {
         case 0x44: case 0x48: return true;
-        case 0x4c: return gpu_agp.write(true, value, mask);
+        case 0x4c: return agp.write(true, value, mask);
         default: {
-            const u32 command = gpu_pci.command, ram = gpu_pci.ram_bar, mmio = gpu_pci.mmio_bar;
-            if (!gpu_pci.write(offset, value, mask, ram_size)) return false;
-            if (((command ^ gpu_pci.command) & 2) || ram != gpu_pci.ram_bar || mmio != gpu_pci.mmio_bar)
-                cpu.physical_decode_changed();
+            const u32 command = pci.command, ram = pci.ram_bar, mmio = pci.mmio_bar;
+            if (!pci.write(offset, value, mask, core::ram_size)) return false;
+            if (((command ^ pci.command) & 2) || ram != pci.ram_bar || mmio != pci.mmio_bar)
+                bus->cpu.physical_decode_changed();
             return true;
         }
     }
@@ -39,16 +39,16 @@ bool config_lane(u32 offset, u8 width) {
 }
 }
 
-void core::bind_gpu_port() {
-    auto &p = gpu.port;
-    p.context = this;
+void GPU_PORT::bind() {
+    auto &p = bus->gpu.port;
+    p.context = bus;
     p.memory = [](void *b) { return static_cast<core *>(b)->ram_data(); };
     p.host_memory = [](void *b) { return static_cast<core *>(b)->host_ram_data(); };
     p.backing_address = [](void *b, u32 address) {
         return static_cast<core *>(b)->ram_backing_address(address);
     };
     p.coherent_write = [](void *b, u32 offset, const void *data, u32 size) {
-        static_cast<core *>(b)->gpu_coherent_write(offset, data, size);
+        static_cast<core *>(b)->gpu_port.coherent_write(offset, data, size);
     };
     // The NV2A is the Xbox's memory controller: a DMA object's PCI or AGP target addresses the
     // same shared RAM as a local one.
@@ -61,7 +61,7 @@ void core::bind_gpu_port() {
         auto &board = *static_cast<core *>(b);
         const u32 offset = board.ram_backing_address(at.address);
         if (static_cast<u64>(offset) + size > board.ram_size) return false;
-        board.gpu_coherent_write(offset, data, size);
+        board.gpu_port.coherent_write(offset, data, size);
         return true;
     };
     p.system_alias = [](void *b, const NVxx::dma_address &at, u32 size, u32 &offset) {
@@ -73,7 +73,7 @@ void core::bind_gpu_port() {
     // vblank latches as the beam leaves the last line shown; the lines after it are the blank.
     p.beam = [](void *b, u32 &line, bool &vblank) {
         const auto &board = *static_cast<const core *>(b);
-        constexpr u64 period = timing_hz / 60;
+        constexpr u64 period = core::timing_hz / 60;
         const auto &fp = board.gpu.fp;
         const bool programmed = fp.vdisplay_end && fp.vtotal > fp.vdisplay_end && fp.vtotal < 0x1000;
         const u32 lines = programmed ? fp.vtotal + 1 : 525, visible = programmed ? fp.vdisplay_end + 1 : 480;
@@ -94,8 +94,8 @@ void core::bind_gpu_port() {
         }
         if (board.gpu_renderer_poll_at) return;
         const i32 woken = board.dynamic.host.wake ? board.gpu.request_renderer_wake(board.dynamic.host.wake) : -1;
-        const u64 ns = woken > 0 ? renderer_fallback_ns : renderer_poll_ns;
-        board.gpu_renderer_poll_at = board.now() + timing_hz / 1'000'000 * (ns / 1000);
+        const u64 ns = woken > 0 ? core::renderer_fallback_ns : core::renderer_poll_ns;
+        board.gpu_renderer_poll_at = board.now() + core::timing_hz / 1'000'000 * (ns / 1000);
         board.schedule_deadline(board.gpu_renderer_poll_at);
         board.cpu.refresh_scheduler_deadline();
     };
@@ -141,18 +141,18 @@ void core::bind_gpu_port() {
 }
 
 // The kernel never points the GPU at paging structures.
-void core::gpu_coherent_write(u32 offset, const void *data, u32 size) {
+void GPU_PORT::coherent_write(u32 offset, const void *data, u32 size) {
     if (NVxx::core::on_pull_job) { // TEMP: a settle on the job: the RAM's watchers are the CPU thread's
-        auto &j = pull_job;
+        auto &j = bus->pull_job;
         j.request_bytes.assign(static_cast<const u8 *>(data), static_cast<const u8 *>(data) + size);
         j.request_slot = {offset, size};
         j.stores++;
         j.request.store(true, std::memory_order_release);
-        if (dynamic.host.wake) dynamic.host.wake();
+        if (bus->dynamic.host.wake) bus->dynamic.host.wake();
         while (j.request.load(std::memory_order_acquire) && !j.quit.load(std::memory_order_relaxed)) std::this_thread::yield();
         return;
     }
-    X86::host_mmu::device_write(*this, offset, data, size, X86::host_mmu::ram_writer::gpu);
+    X86::host_mmu::device_write(*bus, offset, data, size, X86::host_mmu::ram_writer::gpu);
 }
 
 bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
@@ -174,7 +174,7 @@ bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
         if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post(); // TEMP
         return ok;
     }
-    if (!config_lane(offset, width) || !gpu_config_read(static_cast<u8>(offset & 0xfc), value)) return false;
+    if (!config_lane(offset, width) || !gpu_port.config_read(static_cast<u8>(offset & 0xfc), value)) return false;
     value >>= (offset & 3) * 8;
     if (width < 4) value &= (1u << (width * 8)) - 1;
     return true;
@@ -215,6 +215,6 @@ bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
     }
     if (!config_lane(offset, width)) return false;
     const u32 shift = (offset & 3) * 8, mask = width == 4 ? 0xffffffffu : ((1u << (width * 8)) - 1) << shift;
-    return gpu_config_write(static_cast<u8>(offset & 0xfc), value << shift, mask);
+    return gpu_port.config_write(static_cast<u8>(offset & 0xfc), value << shift, mask);
 }
 }

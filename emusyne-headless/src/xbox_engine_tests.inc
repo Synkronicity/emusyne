@@ -39,7 +39,7 @@ template<class Check> bool gpu_engine_tests(XBOX::core &b,Check check) {
     if(!check(read(PMC_ENABLE)==engine_mask && read(PFB_MEM_AMOUNT)==XBOX::core::ram_size && !b.stopped.valid))return false;
     read(0x100200);if(!check(b.stopped.valid))return false;b.stopped={}; // no fabricated post-reset configuration
     write(PMC_INTR_ENABLE,2);write(PMC_INTR,pmc_software);write(PMC_ENABLE,0);
-    if(!check(b.gpu.irq() && read(PMC_INTR)==pmc_software && b.gpu_pci.mmio_bar==0xfd000000 && b.gpu.core_clock_hz()==233333333))return false;
+    if(!check(b.gpu.irq() && read(PMC_INTR)==pmc_software && b.gpu_port.pci.mmio_bar==0xfd000000 && b.gpu.core_clock_hz()==233333333))return false;
     b.reset();if(!check(b.gpu.engines==engine_mask && !b.gpu.irq() && !b.gpu.ptimer.counter))return false;
     return true;
 }

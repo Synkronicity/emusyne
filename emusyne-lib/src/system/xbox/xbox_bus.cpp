@@ -296,7 +296,7 @@ bool core::uart_decodes(u16 port) const {
 }
 
 bool core::gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offset) const {
-    if (!(agp.command & gpu_pci.command & 2) || !width) return false;
+    if (!(agp.command & gpu_port.pci.command & 2) || !width) return false;
     const u64 end = static_cast<u64>(address) + width - 1;
     if (end > 0xffffffff) return false;
     const auto contains = [&](u32 window) {
@@ -304,7 +304,7 @@ bool core::gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offs
     };
     // A prefetchable BAR may also be placed in the ordinary memory window.
     if (!contains(agp.memory) && !(framebuffer && contains(agp.prefetch))) return false;
-    const u32 base = framebuffer ? gpu_pci.ram_bar & ~(ram_size - 1) : gpu_pci.mmio_bar;
+    const u32 base = framebuffer ? gpu_port.pci.ram_bar & ~(ram_size - 1) : gpu_port.pci.mmio_bar;
     const u32 size = framebuffer ? ram_size : 0x1000000;
     if (address < base || end >= static_cast<u64>(base) + size) return false;
     offset = address - base;

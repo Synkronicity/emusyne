@@ -39,7 +39,7 @@
 #include "apu/host.h"
 #include "apu/xbox_aci.h"
 #include "apu/xbox_apu.h"
-#include "gpu/pci.h"
+#include "gpu/xbox_gpu.h"
 #include "xbox_agp.h"
 #include "usb/xbox_controller.h"
 #include "usb/xbox_usb.h"
@@ -215,8 +215,8 @@ struct core final : jsm_system {
     void advance_devices_to(u64 now);
     [[nodiscard]] u64 device_deadline() const;
     AGP::bridge agp;
-    AGP::port host_agp, gpu_agp;
-    NV2A::pci_config gpu_pci;
+    AGP::port host_agp;
+    GPU_PORT gpu_port{this};
     u32 host_dram_84{};
     u8 provisional_pci{};
     NVxx::core gpu{NVxx::nv2a, ram_size};
@@ -588,16 +588,12 @@ private:
     void ide_transfer();
     void update_ide_irq();
     bool pci_read(u8 offset, u32 &value, u32 mask);
-    bool gpu_config_read(u8 offset, u32 &value);
-    bool gpu_config_write(u8 offset, u32 value, u32 mask);
     bool gpu_instance_read(u32 offset, u8 width, u32 &value);
     bool gpu_instance_write(u32 offset, u8 width, u32 value);
     u32 gpu_framebuffer_read(u32 offset, u8 width) const;
     void gpu_framebuffer_write(u32 offset, u8 width, u32 value);
     bool gpu_mmio_read(u32 offset, u8 width, u32 &value);
     bool gpu_mmio_write(u32 offset, u8 width, u32 value);
-    void bind_gpu_port();
-    void gpu_coherent_write(u32 offset, const void *data, u32 size);
     void scan_out();
     [[nodiscard]] NVxx::scanout_geometry scanned_geometry() const;
     static constexpr u32 max_picture_width = 1920, max_picture_height = 1080;

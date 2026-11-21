@@ -127,7 +127,7 @@ int bar1_payload(void *ptr) {
     check(b.read_memory(0xf4301000,4)==0xaabbccdd,"new BAR same backing");
     config(0x10014,0xf0000008);config(0xf024,0xf3f0f000);run(0x19000);
     b.write_memory(0xfd001804,0,2);
-    check(!cpu.host_mmu_mapping_flags[0x40000] && !b.gpu_pci.command,"PBUS command revokes warm BAR alias");
+    check(!cpu.host_mmu_mapping_flags[0x40000] && !b.gpu_port.pci.command,"PBUS command revokes warm BAR alias");
     config(0x10004,2);run(0x19000);
     b.write_memory(0xfd001814,0xf4000008,4);
     check(!cpu.host_mmu_mapping_flags[0x40000] && b.ram_backing_address(0xf0300000)==0xf0300000,"PBUS BAR relocation revokes warm alias");

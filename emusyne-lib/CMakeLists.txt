@@ -121,6 +121,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_bus.cpp"
         "src/system/xbox/xbox_nic.cpp"
         "src/system/xbox/xbox_pci.cpp"
+        "src/system/xbox/gpu/xbox_gpu.h"
         "src/system/xbox/gpu/xbox_gpu.cpp"
         "src/system/xbox/gpu/timing.cpp"
         "src/system/xbox/gpu/scan_out.cpp"

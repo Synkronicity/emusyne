@@ -378,11 +378,11 @@ void dump(const XBOX::core &b) {
         if (b.acpi.gpio_control(pin) & 8) alternate_gpio |= 1u << pin;
     if (alternate_gpio) std::printf("GPIO alternate mux mask=%08x (pad producers/wiring pending; level reads unsupported)\n", alternate_gpio);
     if (b.agp.profile_read) std::puts("PROVISIONAL AGP vendor config profile: post-boot constants; reset and undriven header fields unmeasured");
-    std::printf("AGP commands host=%08x GPU=%08x (link controls; request engine pending)\n", b.host_agp.command, b.gpu_agp.command);
-    if (b.gpu_pci.profile_read) {
+    std::printf("AGP commands host=%08x GPU=%08x (link controls; request engine pending)\n", b.host_agp.command, b.gpu_port.agp.command);
+    if (b.gpu_port.pci.profile_read) {
         std::printf("NV2A PCI command=%04x BARs=%08x/%08x/%08x line=%u legacy=%u\n",
-            b.gpu_pci.command, b.gpu_pci.mmio_bar, b.gpu_pci.ram_bar, b.gpu_pci.bar2,
-            b.gpu_pci.interrupt_line, b.gpu_pci.legacy_decode);
+            b.gpu_port.pci.command, b.gpu_port.pci.mmio_bar, b.gpu_port.pci.ram_bar, b.gpu_port.pci.bar2,
+            b.gpu_port.pci.interrupt_line, b.gpu_port.pci.legacy_decode);
         std::puts("PROVISIONAL NV2A config: vendor58/5C/80 post-boot profile; reset unmeasured, BAR2 mapping unknown");
     }
     std::printf("P6 APIC_BASE=%08x present=%u (control only; APIC MMIO/delivery pending)\n",
@@ -1176,7 +1176,7 @@ i32 northbridge_test() {
     write(0x80010054, 0);
     if (!check(read(0x80010054) == 0)) return 1;
     write(0x80010054, 2);
-    if (!check(b.stopped.valid && b.gpu_pci.legacy_decode == 0)) return 1;
+    if (!check(b.stopped.valid && b.gpu_port.pci.legacy_decode == 0)) return 1;
     b.stopped = {}; write(0x80010054, 1); write(0x80010064, 3);
     if (!check(b.stopped.valid && read(0x80010064) == 0)) return 1;
     b.stopped = {}; write(0x80010058, 0);
@@ -1189,7 +1189,7 @@ i32 northbridge_test() {
     b.reset(); write(0x8000f018, 0x10100);
     if (!check(read(0x80010018) == 8 && read(0x80010004) == 0x02b00000 &&
               read(0x8001000c) == 0 && read(0x8001002c) == 0 &&
-              read(0x8001003c) == 0x01050100 && b.gpu_pci.legacy_decode == 1 && !b.gpu_pci.profile_read)) return 1;
+              read(0x8001003c) == 0x01050100 && b.gpu_port.pci.legacy_decode == 1 && !b.gpu_port.pci.profile_read)) return 1;
     if (!check(read(0x80000040) == 0x00206002 && read(0x80000044) == 0x1f000217 &&
               read(0x80010044) == 0x00200002 && read(0x80010048) == 0x1f000017 &&
               read(0x80000048) == 0 && read(0x8001004c) == 0)) return 1;
@@ -1208,13 +1208,13 @@ i32 northbridge_test() {
     if (!check(read(0x8001004c) == 0x07000114)) return 1;
     for (u32 bad : {0x100u, 0x113u, 0x20000114u}) {
         write(0x8001004c, bad);
-        if (!check(b.stopped.valid && b.gpu_agp.command == 0x07000114)) return 1;
+        if (!check(b.stopped.valid && b.gpu_port.agp.command == 0x07000114)) return 1;
         b.stopped = {};
     }
     write(0x8001004c, 0x07000014); write(0x80000048, 0x14);
     if (!check(!b.stopped.valid && read(0x80000048) == 0x14 && read(0x8001004c) == 0x07000014)) return 1;
     write(0x80000048, 0x314);
-    if (!check(read(0x80000048) == 0x314 && b.gpu_agp.command == 0x07000014)) return 1;
+    if (!check(read(0x80000048) == 0x314 && b.gpu_port.agp.command == 0x07000014)) return 1;
     write(0x80000048, 0x14);
     write(0x8000f04c, 1); write(0x80000084, 0x07ffffff);
     if (!check(read(0x8000f04c) == 1 && read(0x80000084) == 0x07ffffff && b.provisional_pci == 3)) return 1;
@@ -1260,7 +1260,7 @@ i32 northbridge_test() {
     if (!check(b.stopped.valid && b.host_dram_84 == 0 && !b.provisional_pci)) return 1;
     b.reset();
     if (!check(read(0x8000f018) == 0 && read(0x8000f020) == 0xfff0 && read(0x8000f024) == 0xfff0 &&
-              !b.provisional_pci && !b.stopped.valid && !b.host_agp.command && !b.gpu_agp.command)) return 1;
+              !b.provisional_pci && !b.stopped.valid && !b.host_agp.command && !b.gpu_port.agp.command)) return 1;
     write(0x8000f018, 0x00010100); write(0x80010010, 0xfd000000);
     write(0x80010004, 2); write(0x8000f004, 2); write(0x8000f020, 0xfdf0fd00);
     if (!check(b.read_memory(0xfd000000, 4) == 0x02a000a3 && !b.stopped.valid)) return 1;

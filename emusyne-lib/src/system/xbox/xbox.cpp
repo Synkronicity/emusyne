@@ -178,7 +178,7 @@ core::core(const system_config &config) : ram(ram_size),
         board.diagnostics.record(event_kind::serial, 0, value, 1);
     };
 #endif
-    bind_gpu_port();
+    gpu_port.bind();
     reset();
 }
 
@@ -538,8 +538,8 @@ void core::reset() {
     }
     smbus.smc.av_pins = av_pack; // the cable attached: 6 the standard composite cable (AVIP mode pins 110)
     agp = {};
-    host_agp = {}; gpu_agp = {};
-    gpu_pci = {};
+    host_agp = {}; gpu_port.agp = {};
+    gpu_port.pci = {};
     // Reset revokes BAR decode.
     if (shared_ram) cpu.physical_decode_changed();
     host_dram_84 = 0;
