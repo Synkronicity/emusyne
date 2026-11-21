@@ -119,10 +119,10 @@ struct sh4_mir {
 #define SH4_EPI_SHARE 1
 #endif
 
-    void *build_driver(const sh4_mir_layout &L, const sh4_mir_dispatch &D);
+    void *build_driver(const sh4_mir_layout &layout, const sh4_mir_dispatch &dispatch);
 
 #if SH4_EPI_SHARE
-    void *build_epi_handler(const sh4_mir_layout &L, const sh4_mir_dispatch &D);
+    void *build_epi_handler(const sh4_mir_layout &layout, const sh4_mir_dispatch &dispatch);
 #endif
 
     mir_block_fn compile_block(const u16 *opcodes, u32 nops, const sh4_mir_layout &layout, u32 end_pc, u8 entry_slice = 0, sh4_mir_link *lk = nullptr, bool mmu = false, bool nofast = false,
