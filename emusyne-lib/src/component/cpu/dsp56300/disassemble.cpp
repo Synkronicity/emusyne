@@ -76,12 +76,12 @@ const char *data_name(u32 index) {
 constexpr u8 pairs[16][2]{{0, 0}, {2, 2}, {1, 0}, {3, 2}, {0, 3}, {2, 0}, {1, 2}, {3, 1},
                           {1, 1}, {3, 3}, {0, 1}, {2, 3}, {3, 0}, {0, 2}, {2, 1}, {1, 3}};
 std::string alu_text(const alu_operation &alu) {
-    const char *d = alu.d ? "b" : "a";
+    const char *destination = alu.accumulator ? "b" : "a";
     if (alu.kind == alu_operation::form::multiply) {
         const auto &p = pairs[alu.source & 7];
         std::string name = (alu.flags & 2) ? "mac" : "mpy";
         if (alu.flags & 1) name += "r";
-        return name + " " + ((alu.flags & 4) ? "-" : "") + data_name(p[0]) + "," + data_name(p[1]) + "," + d;
+        return name + " " + ((alu.flags & 4) ? "-" : "") + data_name(p[0]) + "," + data_name(p[1]) + "," + destination;
     }
     static const char *const names[] = {"add", "sub", "tfr", "cmp", "neg", "abs", "not", "clr", "tst", "addr", "addl", "asr", "asl",
         "or", "subl", "subr", "and", "lsr", "lsl", "eor", "ror", "rol", "rnd", "max", "maxm", "adc", "sbc", "cmpm"};
@@ -89,12 +89,12 @@ std::string alu_text(const alu_operation &alu) {
     switch (alu.op) {
         case alu_op::neg: case alu_op::abs: case alu_op::not_: case alu_op::clr: case alu_op::tst: case alu_op::asr:
         case alu_op::asl: case alu_op::lsr: case alu_op::lsl: case alu_op::ror: case alu_op::rol: case alu_op::rnd:
-            return name + " " + d;
+            return name + " " + destination;
         case alu_op::max: case alu_op::maxm: return name + " a,b";
-        case alu_op::addr: case alu_op::addl: case alu_op::subl: case alu_op::subr: return name + " " + (alu.d ? "a" : "b") + "," + d;
+        case alu_op::addr: case alu_op::addl: case alu_op::subl: case alu_op::subr: return name + " " + (alu.accumulator ? "a" : "b") + "," + destination;
         case alu_op::and_: case alu_op::or_: case alu_op::eor:
-            return name + " " + data_name(alu.source == 4 ? 0 : alu.source == 5 ? 2 : alu.source == 6 ? 1 : 3) + "," + d;
-        default: return name + " " + jjj_name(alu.source, alu.d) + "," + d;
+            return name + " " + data_name(alu.source == 4 ? 0 : alu.source == 5 ? 2 : alu.source == 6 ? 1 : 3) + "," + destination;
+        default: return name + " " + jjj_name(alu.source, alu.accumulator) + "," + destination;
     }
 }
 

@@ -40,7 +40,7 @@ struct alu_operation {
     enum class form : u8 { none, alu, multiply };
     form kind{};
     alu_op op{};
-    u8 d{}, source{}, flags{};
+    u8 accumulator{}, source{}, flags{};
 };
 // Modes 0-7 are the MMM address register modes on Rn: (Rn)-Nn, (Rn)+Nn, (Rn)-, (Rn)+, (Rn),
 // (Rn+Nn), (unused), -(Rn).

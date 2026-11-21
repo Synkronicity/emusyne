@@ -31,14 +31,14 @@ bool decode_alu(u32 low, alu_operation &alu) {
     const u8 d = static_cast<u8>((low >> 3) & 1);
     if (low & 0x80) {
         alu.kind = alu_operation::form::multiply;
-        alu.d = d;
+        alu.accumulator = d;
         alu.source = static_cast<u8>((low >> 4) & 7);
         alu.flags = static_cast<u8>(low & 7);
         return true;
     }
     const u32 jjj = (low >> 4) & 7, kkk = low & 7;
     alu.kind = alu_operation::form::alu;
-    alu.d = d;
+    alu.accumulator = d;
     alu.source = static_cast<u8>(jjj);
     const auto set = [&](alu_op o) {
         alu.op = o;
@@ -125,7 +125,7 @@ bool core::parallel_destinations_legal(const instruction &ins) {
     if (written[0] && written[0] == written[1]) return false;
     u32 alu_writes = 0;
     bool msp_only = false;
-    if (ins.alu.kind == alu_operation::form::multiply) alu_writes = 1u << ins.alu.d;
+    if (ins.alu.kind == alu_operation::form::multiply) alu_writes = 1u << ins.alu.accumulator;
     else if (ins.alu.kind == alu_operation::form::alu) {
         switch (ins.alu.op) {
             case alu_op::cmp: case alu_op::tst: case alu_op::cmpm: break;
@@ -133,9 +133,9 @@ bool core::parallel_destinations_legal(const instruction &ins) {
             case alu_op::and_: case alu_op::or_: case alu_op::eor: case alu_op::not_:
             case alu_op::lsl: case alu_op::lsr: case alu_op::rol: case alu_op::ror:
                 msp_only = true;
-                alu_writes = 1u << ins.alu.d;
+                alu_writes = 1u << ins.alu.accumulator;
                 break;
-            default: alu_writes = 1u << ins.alu.d; break;
+            default: alu_writes = 1u << ins.alu.accumulator; break;
         }
     }
     for (u32 acc = 0; acc < 2; ++acc) {

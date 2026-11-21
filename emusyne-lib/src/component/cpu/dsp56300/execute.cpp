@@ -51,22 +51,22 @@ constexpr u8 qqqq_pairs[16][2]{{0, 0}, {2, 2}, {1, 0}, {3, 2}, {0, 3}, {2, 0}, {
 
 struct engine {
     core &dsp;
-    core::execution &c;
+    core::execution &cpu;
     bool vector_mode;
     fault why{fault::none};
-    engine(core &d, core::execution &e) : dsp(d), c(e), vector_mode(e.vector_left != 0) {}
+    engine(core &owner, core::execution &state) : dsp(owner), cpu(state), vector_mode(state.vector_left != 0) {}
     bool fail(fault f) {
         if (why == fault::none) why = f;
         return false;
     }
 
     u32 scaling() const { // 0 none, 1 down, 2 up
-        const u32 s = (c.sr >> 10) & 3;
+        const u32 s = (cpu.sr >> 10) & 3;
         return s == 3 ? 0 : s;
     }
 
-    bool sixteen() const { return c.sr & sr_sa; }
-    bool compat() const { return c.sr & sr_sc; }
+    bool sixteen() const { return cpu.sr & sr_sa; }
+    bool compat() const { return cpu.sr & sr_sc; }
     u32 width() const { return sixteen() ? 40 : 56; }
     u32 part() const { return sixteen() ? 16 : 24; }
     u64 width_mask() const { return (1ull << width()) - 1; }
@@ -76,7 +76,7 @@ struct engine {
 
     // condition codes (table 12-18)
     bool condition(u32 cccc) const {
-        const bool C = c.sr & sr_c, V = c.sr & sr_v, Z = c.sr & sr_z, N = c.sr & sr_n, U = c.sr & sr_u, E = c.sr & sr_e, L = c.sr & sr_l;
+        const bool C = cpu.sr & sr_c, V = cpu.sr & sr_v, Z = cpu.sr & sr_z, N = cpu.sr & sr_n, U = cpu.sr & sr_u, E = cpu.sr & sr_e, L = cpu.sr & sr_l;
         switch (cccc & 15) {
             case 0x0: return !C;
             case 0x8: return C;
@@ -99,8 +99,8 @@ struct engine {
 
     bool condition_holds(u32 cccc) const { return cccc >= 16 || condition(cccc); }
 
-    i64 acc_value(u32 d) const {
-        const u64 a = c.accumulator[d & 1];
+    i64 acc_value(u32 accumulator) const {
+        const u64 a = cpu.accumulator[accumulator & 1];
         if (!sixteen()) return sext(a, 56);
         return sext((((a >> 48) & 0xff) << 32) | (((a >> 32) & 0xffff) << 16) | ((a >> 8) & 0xffff), 40);
     }
@@ -111,7 +111,7 @@ struct engine {
         return (((u >> 32) & 0xff) << 48) | (((u >> 16) & 0xffff) << 32) | ((u & 0xffff) << 8);
     }
 
-    void set_acc(u32 d, i64 v) { c.accumulator[d & 1] = acc_image(v); }
+    void set_acc(u32 accumulator, i64 v) { cpu.accumulator[accumulator & 1] = acc_image(v); }
     // A 24-bit data-ALU register as an operand: sign-extended with a zero LSP. In SA mode its
     // 16-bit datum is bits 23-8 and the low eight bits are ignored.
     i64 register_word(u32 r) const {
@@ -129,13 +129,13 @@ struct engine {
     }
 
     // The MSP logical operations work on: bits 47-24, or 47-32 in SA mode.
-    u32 msp(u32 d) const {
-        const u64 a = c.accumulator[d & 1];
+    u32 msp(u32 accumulator) const {
+        const u64 a = cpu.accumulator[accumulator & 1];
         return sixteen() ? static_cast<u32>((a >> 32) & 0xffff) : static_cast<u32>((a >> 24) & 0xffffff);
     }
 
-    void set_msp(u32 d, u32 v) {
-        u64 &a = c.accumulator[d & 1];
+    void set_msp(u32 accumulator, u32 v) {
+        u64 &a = cpu.accumulator[accumulator & 1];
         if (sixteen()) a = (a & ~(0xffffull << 32)) | (static_cast<u64>(v & 0xffff) << 32);
         else a = (a & ~(0xffffffull << 24)) | (static_cast<u64>(v & 0xffffff) << 24);
     }
@@ -191,14 +191,14 @@ struct engine {
         if (!(static_cast<u64>(v) & width_mask())) f |= sr_z;
         if (overflow) f |= sr_v | sr_l;
         const u32 cleared = sr_e | sr_u | sr_n | sr_z | sr_v | (carry >= 0 ? sr_c : 0);
-        c.sr = (c.sr & ~cleared) | f | (carry > 0 ? sr_c : 0);
+        cpu.sr = (cpu.sr & ~cleared) | f | (carry > 0 ? sr_c : 0);
     }
 
     // Arithmetic Saturation mode (3.2.3, SR.SM) limits an arithmetic result to 48 bits, 32 in SA
     // mode, by the three-bit test EXT[7], EXT[0], MSP[23], setting V; a rounding instruction
     // saturates to a rounded positive limit.
-    void finish(u32 d, i64 v, bool overflow, i32 carry, bool store, bool saturable, bool rounded = false) {
-        if (saturable && (c.sr & sr_sm)) {
+    void finish(u32 accumulator, i64 v, bool overflow, i32 carry, bool store, bool saturable, bool rounded = false) {
+        if (saturable && (cpu.sr & sr_sm)) {
             const u32 w = width();
             const u32 test = (static_cast<u32>(bit(v, w - 1)) << 2) | (static_cast<u32>(bit(v, w - 8)) << 1) | static_cast<u32>(bit(v, w - 9));
             if (test != 0 && test != 7) {
@@ -207,14 +207,14 @@ struct engine {
                 overflow = true;
             }
         }
-        if (store) set_acc(d, v);
+        if (store) set_acc(accumulator, v);
         standard_flags(v, overflow, carry);
     }
 
     // Logical results: N the MSB of the part, Z over the part, V cleared.
     void logic_flags(u32 v) {
         const u32 top = part() - 1;
-        c.sr = (c.sr & ~(sr_n | sr_z | sr_v)) | (((v >> top) & 1) ? sr_n : 0) | ((v & part_mask()) ? 0 : sr_z);
+        cpu.sr = (cpu.sr & ~(sr_n | sr_z | sr_v)) | (((v >> top) & 1) ? sr_n : 0) | ((v & part_mask()) ? 0 : sr_z);
     }
 
     // Rounding at the LSP's MSB (moved by the scaling mode): two's complement (SR.RM) adds half an
@@ -225,19 +225,19 @@ struct engine {
         const sum r = add(v, static_cast<i64>(1) << position, 0);
         i64 x = r.value;
         const i64 low = (static_cast<i64>(1) << (position + 1)) - 1;
-        if (!(c.sr & sr_rm) && !(x & low)) x &= ~(static_cast<i64>(1) << (position + 1));
+        if (!(cpu.sr & sr_rm) && !(x & low)) x &= ~(static_cast<i64>(1) << (position + 1));
         overflow = r.overflow;
         return x & ~low;
     }
 
-    i64 offset_register(u32 rn) const { return compat() ? sext(c.n[rn] & 0xffff, 16) : sext(c.n[rn], 24); }
+    i64 offset_register(u32 rn) const { return compat() ? sext(cpu.n[rn] & 0xffff, 16) : sext(cpu.n[rn], 24); }
     // Rn plus an offset under Mn: linear ($xxFFFF), reverse carry ($xx0000), modulo M = m+1
     // ($xx0001-$xx7FFF) within the 2^k block holding Rn, where an offset that is a multiple of 2^k
     // moves to the same place in another block, or multiple wrap-around ($xx8001-$xxBFFF with
     // 2^k-1 below bit 14). Other values are reserved.
     bool modify(u32 rn, i64 offset, u32 &result) {
-        const u32 m = c.m[rn] & 0xffff, mask = address_mask();
-        const u32 r = c.r[rn] & mask;
+        const u32 m = cpu.m[rn] & 0xffff, mask = address_mask();
+        const u32 r = cpu.r[rn] & mask;
         if (m == 0xffff) {
             result = static_cast<u32>(static_cast<i64>(r) + offset) & mask;
             return true;
@@ -273,7 +273,7 @@ struct engine {
     struct address_update { bool active{}; u32 rn{}, value{}; };
     bool effective(const operand &o, u32 &address, address_update &update) {
         update = {};
-        const u32 rn = o.rn & 7, r = c.r[rn] & address_mask();
+        const u32 rn = o.rn & 7, r = cpu.r[rn] & address_mask();
         u32 value = 0;
         const auto post = [&](i64 offset) {
             if (!modify(rn, offset, value)) return false;
@@ -295,35 +295,35 @@ struct engine {
         }
     }
 
-    void apply(const address_update &u) { if (u.active) c.r[u.rn] = u.value & address_mask(); }
+    void apply(const address_update &u) { if (u.active) cpu.r[u.rn] = u.value & address_mask(); }
 
-    bool extended() const { return c.omr & omr_sen; }
-    void raise(u8 exception) { c.pending_exceptions |= exception; }
+    bool extended() const { return cpu.omr & omr_sen; }
+    void raise(u8 exception) { cpu.pending_exceptions |= exception; }
     // With the extension on (OMR.SEN) at most fourteen entries stay on chip: a push that fills the
     // chip moves the least recently used entry to EP (X memory, Y with OMR.XYS); a pull that
     // leaves one brings the most recently spilled entry back.
     bool spill() {
-        const bool y = c.omr & omr_xys;
-        while (extended() && c.sc > 14) {
-            const u32 slot = (c.sp - c.sc + 1) & 15;
-            if (!dsp.write_data(y, c.ep & 0xffffff, c.stack[slot].ssh) ||
-               !dsp.write_data(y, (c.ep + 1) & 0xffffff, c.stack[slot].ssl))
+        const bool y = cpu.omr & omr_xys;
+        while (extended() && cpu.sc > 14) {
+            const u32 slot = (cpu.sp - cpu.sc + 1) & 15;
+            if (!dsp.write_data(y, cpu.ep & 0xffffff, cpu.stack[slot].ssh) ||
+               !dsp.write_data(y, (cpu.ep + 1) & 0xffffff, cpu.stack[slot].ssl))
                 return fail(fault::data_address);
-            c.ep = (c.ep + 2) & 0xffffff;
-            c.sc = (c.sc - 1) & 0x1f;
-            c.omr |= omr_wrp;
+            cpu.ep = (cpu.ep + 2) & 0xffffff;
+            cpu.sc = (cpu.sc - 1) & 0x1f;
+            cpu.omr |= omr_wrp;
         }
         return true;
     }
 
     bool fill() {
-        const bool y = c.omr & omr_xys;
-        while (extended() && c.sc < 2 && c.sp > c.sc) {
-            c.ep = (c.ep - 2) & 0xffffff;
-            const u32 slot = (c.sp - c.sc) & 15;
-            if (!dsp.read_data(y, c.ep, c.stack[slot].ssh) || !dsp.read_data(y, (c.ep + 1) & 0xffffff, c.stack[slot].ssl))
+        const bool y = cpu.omr & omr_xys;
+        while (extended() && cpu.sc < 2 && cpu.sp > cpu.sc) {
+            cpu.ep = (cpu.ep - 2) & 0xffffff;
+            const u32 slot = (cpu.sp - cpu.sc) & 15;
+            if (!dsp.read_data(y, cpu.ep, cpu.stack[slot].ssh) || !dsp.read_data(y, (cpu.ep + 1) & 0xffffff, cpu.stack[slot].ssl))
                 return fail(fault::data_address);
-            c.sc = (c.sc + 1) & 0x1f;
+            cpu.sc = (cpu.sc + 1) & 0x1f;
         }
         return true;
     }
@@ -333,47 +333,47 @@ struct engine {
     // exception on its rising edge too, per the OMR bit definitions).
     bool push_entry(u32 ssh, u32 ssl, bool keep_ssl = false) {
         if (!extended()) {
-            const u32 p = c.sp & 15;
-            u32 flags = c.sp & 0x30;
+            const u32 p = cpu.sp & 15;
+            u32 flags = cpu.sp & 0x30;
             if (p == 15) {
                 if (!(flags & 0x10)) raise(exc_stack);
                 flags |= 0x10;
             }
-            c.sp = flags | ((p + 1) & 15);
+            cpu.sp = flags | ((p + 1) & 15);
         } else {
-            if (c.sp == c.sz) {
-                if (!(c.omr & omr_eov)) raise(exc_stack);
-                c.omr |= omr_eov;
+            if (cpu.sp == cpu.sz) {
+                if (!(cpu.omr & omr_eov)) raise(exc_stack);
+                cpu.omr |= omr_eov;
             }
-            c.sp = (c.sp + 1) & 0xffffff;
+            cpu.sp = (cpu.sp + 1) & 0xffffff;
         }
-        auto &entry = c.stack[c.sp & 15];
+        auto &entry = cpu.stack[cpu.sp & 15];
         entry.ssh = ssh & 0xffffff;
         if (!keep_ssl) entry.ssl = ssl & 0xffffff;
-        c.sc = (c.sc + 1) & 0x1f;
+        cpu.sc = (cpu.sc + 1) & 0x1f;
         return spill();
     }
 
     // Pull: the entry is read, then SP retreats. A borrow out of P[3:0] (SP = 0) sets SE and UF,
     // SP reading $3F; with the extension SP = 0 sets EUN.
     bool pull_entry(u32 &ssh, u32 &ssl) {
-        const auto &entry = c.stack[c.sp & 15];
+        const auto &entry = cpu.stack[cpu.sp & 15];
         ssh = entry.ssh;
         ssl = entry.ssl;
         if (!extended()) {
-            const u32 p = c.sp & 15;
+            const u32 p = cpu.sp & 15;
             if (!p) {
-                if (!(c.sp & 0x10)) raise(exc_stack);
-                c.sp = 0x3f;
-            } else c.sp = (c.sp & 0x30) | (p - 1);
+                if (!(cpu.sp & 0x10)) raise(exc_stack);
+                cpu.sp = 0x3f;
+            } else cpu.sp = (cpu.sp & 0x30) | (p - 1);
         } else {
-            if (!c.sp) {
-                if (!(c.omr & omr_eun)) raise(exc_stack);
-                c.omr |= omr_eun;
+            if (!cpu.sp) {
+                if (!(cpu.omr & omr_eun)) raise(exc_stack);
+                cpu.omr |= omr_eun;
             }
-            c.sp = (c.sp - 1) & 0xffffff;
+            cpu.sp = (cpu.sp - 1) & 0xffffff;
         }
-        c.sc = (c.sc - 1) & 0x1f;
+        cpu.sc = (cpu.sc - 1) & 0x1f;
         return fill();
     }
 
@@ -381,8 +381,8 @@ struct engine {
     // the long interrupt (2.3.2.5): the interrupted program's PC and SR are stacked, LF, the
     // scaling bits and SA clear, and the mask rises to these exceptions' level 3.
     bool call(u32 return_pc, u32 target, u32 &next) {
-        if (!push_entry(vector_mode ? c.resume_pc : return_pc, c.sr)) return false;
-        if (vector_mode) c.sr = (c.sr & ~(sr_lf | sr_s0 | sr_s1 | sr_sa)) | sr_i;
+        if (!push_entry(vector_mode ? cpu.resume_pc : return_pc, cpu.sr)) return false;
+        if (vector_mode) cpu.sr = (cpu.sr & ~(sr_lf | sr_s0 | sr_s1 | sr_sa)) | sr_i;
         next = target & 0xffffff;
         return true;
     }
@@ -392,10 +392,10 @@ struct engine {
     bool end_loop() {
         u32 ssh, ssl;
         if (!pull_entry(ssh, ssl)) return false;
-        c.sr = (c.sr & ~(sr_lf | sr_fv)) | (ssl & (sr_lf | sr_fv));
+        cpu.sr = (cpu.sr & ~(sr_lf | sr_fv)) | (ssl & (sr_lf | sr_fv));
         if (!pull_entry(ssh, ssl)) return false;
-        c.la = ssh;
-        c.lc = ssl;
+        cpu.la = ssh;
+        cpu.lc = ssl;
         return true;
     }
 
@@ -405,14 +405,14 @@ struct engine {
     void latch_scaling(i64 v) {
         const u32 w = width(), s = scaling();
         const u32 grow = s == 1 ? w - 9 : s == 2 ? w - 11 : w - 10;
-        if (bit(v, grow) != bit(v, grow - 1)) c.sr |= sr_s;
+        if (bit(v, grow) != bit(v, grow - 1)) cpu.sr |= sr_s;
     }
 
-    u32 read_accumulator(u32 d) {
-        const i64 v = acc_value(d);
+    u32 read_accumulator(u32 accumulator) {
+        const i64 v = acc_value(accumulator);
         latch_scaling(v);
         if (extension_in_use(v)) {
-            c.sr |= sr_l;
+            cpu.sr |= sr_l;
             return v < 0 ? (sixteen() ? 0xff8000 : 0x800000) : (sixteen() ? 0x007fff : 0x7fffff);
         }
         const u32 s = scaling(), shift = s == 1 ? part() + 1 : s == 2 ? part() - 1 : part();
@@ -421,11 +421,11 @@ struct engine {
     }
 
     // A full accumulator onto both buses (48 bits, 32 in SA mode): the same scaling and limiting.
-    void read_accumulator_long(u32 d, u32 &high, u32 &low) {
-        const i64 v = acc_value(d);
+    void read_accumulator_long(u32 accumulator, u32 &high, u32 &low) {
+        const i64 v = acc_value(accumulator);
         latch_scaling(v);
         if (extension_in_use(v)) {
-            c.sr |= sr_l;
+            cpu.sr |= sr_l;
             if (sixteen()) {
                 high = v < 0 ? 0xff8000 : 0x007fff;
                 low = v < 0 ? 0 : 0xffff;
@@ -446,40 +446,40 @@ struct engine {
         }
     }
 
-    void write_accumulator_word(u32 d, u32 value) { set_acc(d, bus_word(value)); }
+    void write_accumulator_word(u32 accumulator, u32 value) { set_acc(accumulator, bus_word(value)); }
     // Partial data-ALU registers on the bus: a 16-bit datum in bits 23-8 travels right-aligned.
     u32 sixteen_out(u32 r) const { return sixteen() ? (r >> 8) & 0xffff : r; }
     u32 sixteen_in(u32 v) const { return sixteen() ? (v & 0xffff) << 8 : v & 0xffffff; }
     u32 compat_out(u32 v) const { return compat() ? v & 0xffff : v & 0xffffff; }
     bool read_register(u32 code, u32 &value) {
         switch (code) {
-            case r_x0: case r_x1: case r_y0: case r_y1: value = sixteen_out(c.data[code - r_x0]); return true;
-            case r_a0: case r_b0: value = sixteen_out(static_cast<u32>(c.accumulator[code & 1]) & 0xffffff); return true;
-            case r_a1: case r_b1: value = sixteen_out(static_cast<u32>(c.accumulator[code & 1] >> 24) & 0xffffff); return true;
-            case r_a2: case r_b2: value = static_cast<u32>(sext(c.accumulator[code & 1] >> 48, 8)) & 0xffffff; return true;
+            case r_x0: case r_x1: case r_y0: case r_y1: value = sixteen_out(cpu.data[code - r_x0]); return true;
+            case r_a0: case r_b0: value = sixteen_out(static_cast<u32>(cpu.accumulator[code & 1]) & 0xffffff); return true;
+            case r_a1: case r_b1: value = sixteen_out(static_cast<u32>(cpu.accumulator[code & 1] >> 24) & 0xffffff); return true;
+            case r_a2: case r_b2: value = static_cast<u32>(sext(cpu.accumulator[code & 1] >> 48, 8)) & 0xffffff; return true;
             case r_a: case r_b: value = read_accumulator(code & 1); return true;
-            case r_ep: value = compat_out(c.ep); return true;
-            case r_vba: value = compat_out(c.vba & 0xffff00); return true;
-            case r_sc: value = c.sc & 0x1f; return true;
-            case r_sz: value = compat_out(c.sz); return true;
-            case r_sr: value = compat_out(c.sr); return true;
-            case r_omr: value = compat_out(c.omr); return true;
-            case r_sp: value = compat_out(c.sp); return true;
+            case r_ep: value = compat_out(cpu.ep); return true;
+            case r_vba: value = compat_out(cpu.vba & 0xffff00); return true;
+            case r_sc: value = cpu.sc & 0x1f; return true;
+            case r_sz: value = compat_out(cpu.sz); return true;
+            case r_sr: value = compat_out(cpu.sr); return true;
+            case r_omr: value = compat_out(cpu.omr); return true;
+            case r_sp: value = compat_out(cpu.sp); return true;
             case r_ssh: { u32 ssh, ssl; if (!pull_entry(ssh, ssl)) return false; value = compat_out(ssh); return true; }
-            case r_ssl: value = compat_out(c.stack[c.sp & 15].ssl); return true;
-            case r_la: value = compat_out(c.la); return true;
-            case r_lc: value = compat_out(c.lc); return true;
+            case r_ssl: value = compat_out(cpu.stack[cpu.sp & 15].ssl); return true;
+            case r_la: value = compat_out(cpu.la); return true;
+            case r_lc: value = compat_out(cpu.lc); return true;
             default:
                 if (code >= r_r0 && code < r_r0 + 8) {
-                    value = compat_out(c.r[code - r_r0]);
+                    value = compat_out(cpu.r[code - r_r0]);
                     return true;
                 }
                 if (code >= r_n0 && code < r_n0 + 8) {
-                    value = compat_out(c.n[code - r_n0]);
+                    value = compat_out(cpu.n[code - r_n0]);
                     return true;
                 }
                 if (code >= r_m0 && code < r_m0 + 8) {
-                    value = compat_out(c.m[code - r_m0]);
+                    value = compat_out(cpu.m[code - r_m0]);
                     return true;
                 }
                 return fail(fault::mode);
@@ -490,46 +490,46 @@ struct engine {
         value &= 0xffffff;
         const u32 narrow = compat_out(value);
         switch (code) {
-            case r_x0: case r_x1: case r_y0: case r_y1: c.data[code - r_x0] = sixteen_in(value); return true;
+            case r_x0: case r_x1: case r_y0: case r_y1: cpu.data[code - r_x0] = sixteen_in(value); return true;
             case r_a0: case r_b0: {
-                u64 &a = c.accumulator[code & 1];
+                u64 &a = cpu.accumulator[code & 1];
                 a = (a & ~0xffffffull) | sixteen_in(value);
                 return true;
             }
             case r_a1: case r_b1: {
-                u64 &a = c.accumulator[code & 1];
+                u64 &a = cpu.accumulator[code & 1];
                 a = (a & ~(0xffffffull << 24)) | (static_cast<u64>(sixteen_in(value)) << 24);
                 return true;
             }
             case r_a2: case r_b2: {
-                u64 &a = c.accumulator[code & 1];
+                u64 &a = cpu.accumulator[code & 1];
                 a = (a & ~(0xffull << 48)) | (static_cast<u64>(value & 0xff) << 48);
                 return true;
             }
             case r_a: case r_b: write_accumulator_word(code & 1, value); return true;
-            case r_ep: c.ep = narrow; return true;
-            case r_vba: c.vba = narrow & 0xffff00; return true;
-            case r_sc: c.sc = value & 0x1f; return spill() && fill();
-            case r_sz: c.sz = narrow; return true;
+            case r_ep: cpu.ep = narrow; return true;
+            case r_vba: cpu.vba = narrow & 0xffff00; return true;
+            case r_sc: cpu.sc = value & 0x1f; return spill() && fill();
+            case r_sz: cpu.sz = narrow; return true;
             // With SC set, SR and OMR writes leave their top byte.
-            case r_sr: c.sr = (compat() ? (c.sr & 0xff0000) | (value & 0xffff) : value) & sr_writable; return true;
-            case r_omr: c.omr = (compat() ? (c.omr & 0xff0000) | (value & 0xffff) : value) & omr_writable; return true;
-            case r_sp: c.sp = extended() ? narrow : narrow & 0x3f; return true;
+            case r_sr: cpu.sr = (compat() ? (cpu.sr & 0xff0000) | (value & 0xffff) : value) & sr_writable; return true;
+            case r_omr: cpu.omr = (compat() ? (cpu.omr & 0xff0000) | (value & 0xffff) : value) & omr_writable; return true;
+            case r_sp: cpu.sp = extended() ? narrow : narrow & 0x3f; return true;
             case r_ssh: return push_entry(narrow, 0, true);
-            case r_ssl: c.stack[c.sp & 15].ssl = narrow; return true;
-            case r_la: c.la = narrow; return true;
-            case r_lc: c.lc = narrow; return true;
+            case r_ssl: cpu.stack[cpu.sp & 15].ssl = narrow; return true;
+            case r_la: cpu.la = narrow; return true;
+            case r_lc: cpu.lc = narrow; return true;
             default:
                 if (code >= r_r0 && code < r_r0 + 8) {
-                    c.r[code - r_r0] = narrow;
+                    cpu.r[code - r_r0] = narrow;
                     return true;
                 }
                 if (code >= r_n0 && code < r_n0 + 8) {
-                    c.n[code - r_n0] = narrow;
+                    cpu.n[code - r_n0] = narrow;
                     return true;
                 }
                 if (code >= r_m0 && code < r_m0 + 8) {
-                    c.m[code - r_m0] = narrow;
+                    cpu.m[code - r_m0] = narrow;
                     return true;
                 }
                 return fail(fault::mode);
@@ -541,11 +541,11 @@ struct engine {
     bool write_short_immediate(u32 code, u32 imm) {
         imm &= 0xff;
         switch (code) {
-            case r_x0: case r_x1: case r_y0: case r_y1: c.data[code - r_x0] = imm << 16; return true;
-            case r_a: case r_b: c.accumulator[code & 1] = static_cast<u64>(sext(imm, 8) << 40) & mask56; return true;
+            case r_x0: case r_x1: case r_y0: case r_y1: cpu.data[code - r_x0] = imm << 16; return true;
+            case r_a: case r_b: cpu.accumulator[code & 1] = static_cast<u64>(sext(imm, 8) << 40) & mask56; return true;
             case r_a0: case r_b0: case r_a1: case r_b1: {
                 const u32 shift = code >= r_a1 ? 24 : 0;
-                u64 &a = c.accumulator[code & 1];
+                u64 &a = cpu.accumulator[code & 1];
                 a = (a & ~(0xffffffull << shift)) | (static_cast<u64>(sixteen() ? imm << 8 : imm) << shift);
                 return true;
             }
@@ -557,11 +557,11 @@ struct engine {
     bool read_long(u32 lll, u32 &high, u32 &low) {
         switch (lll & 7) {
             case 0: case 1:
-                high = sixteen_out(static_cast<u32>(c.accumulator[lll & 1] >> 24) & 0xffffff);
-                low = sixteen_out(static_cast<u32>(c.accumulator[lll & 1]) & 0xffffff);
+                high = sixteen_out(static_cast<u32>(cpu.accumulator[lll & 1] >> 24) & 0xffffff);
+                low = sixteen_out(static_cast<u32>(cpu.accumulator[lll & 1]) & 0xffffff);
                 return true;
-            case 2: high = sixteen_out(c.data[1]); low = sixteen_out(c.data[0]); return true;
-            case 3: high = sixteen_out(c.data[3]); low = sixteen_out(c.data[2]); return true;
+            case 2: high = sixteen_out(cpu.data[1]); low = sixteen_out(cpu.data[0]); return true;
+            case 3: high = sixteen_out(cpu.data[3]); low = sixteen_out(cpu.data[2]); return true;
             case 4: case 5: read_accumulator_long(lll & 1, high, low); return true;
             case 6: high = read_accumulator(0); low = read_accumulator(1); return true;
             default: high = read_accumulator(1); low = read_accumulator(0); return true;
@@ -573,12 +573,12 @@ struct engine {
         low &= 0xffffff;
         switch (lll & 7) {
             case 0: case 1: {
-                u64 &a = c.accumulator[lll & 1];
+                u64 &a = cpu.accumulator[lll & 1];
                 a = (a & (0xffull << 48)) | (static_cast<u64>(sixteen_in(high)) << 24) | sixteen_in(low);
                 return true;
             }
-            case 2: c.data[1] = sixteen_in(high); c.data[0] = sixteen_in(low); return true;
-            case 3: c.data[3] = sixteen_in(high); c.data[2] = sixteen_in(low); return true;
+            case 2: cpu.data[1] = sixteen_in(high); cpu.data[0] = sixteen_in(low); return true;
+            case 3: cpu.data[3] = sixteen_in(high); cpu.data[2] = sixteen_in(low); return true;
             case 4: case 5:
                 if (sixteen()) set_acc(lll & 1, sext((static_cast<u64>(high & 0xffff) << 16) | (low & 0xffff), 32));
                 else set_acc(lll & 1, sext((static_cast<u64>(high) << 24) | low, 48));
@@ -590,19 +590,19 @@ struct engine {
 
     u32 sss_register(u32 sss) const { // SSS/sss: A1, B1, X0, Y0, X1, Y1
         switch (sss) {
-            case 2: return static_cast<u32>(c.accumulator[0] >> 24) & 0xffffff;
-            case 3: return static_cast<u32>(c.accumulator[1] >> 24) & 0xffffff;
-            case 4: return c.data[0];
-            case 5: return c.data[2];
-            case 6: return c.data[1];
-            default: return c.data[3];
+            case 2: return static_cast<u32>(cpu.accumulator[0] >> 24) & 0xffffff;
+            case 3: return static_cast<u32>(cpu.accumulator[1] >> 24) & 0xffffff;
+            case 4: return cpu.data[0];
+            case 5: return cpu.data[2];
+            case 6: return cpu.data[1];
+            default: return cpu.data[3];
         }
     }
 
     u32 qqq_register(u32 qqq) const { // qqq: A0, B0, X0, Y0, X1, Y1
         switch (qqq) {
-            case 2: return static_cast<u32>(c.accumulator[0]) & 0xffffff;
-            case 3: return static_cast<u32>(c.accumulator[1]) & 0xffffff;
+            case 2: return static_cast<u32>(cpu.accumulator[0]) & 0xffffff;
+            case 3: return static_cast<u32>(cpu.accumulator[1]) & 0xffffff;
             default: return sss_register(qqq);
         }
     }
@@ -645,24 +645,24 @@ struct engine {
     }
 
     // JJJ sources: 0 the other accumulator, 2 X, 3 Y, 4 X0, 5 Y0, 6 X1, 7 Y1.
-    i64 jjj_source(u32 jjj, u32 d) const {
+    i64 jjj_source(u32 jjj, u32 accumulator) const {
         switch (jjj) {
-            case 0: case 1: return acc_value(d ^ 1);
-            case 2: return long_word(c.data[1], c.data[0]);
-            case 3: return long_word(c.data[3], c.data[2]);
-            default: return register_word(c.data[jj_index[jjj - 4]]);
+            case 0: case 1: return acc_value(accumulator ^ 1);
+            case 2: return long_word(cpu.data[1], cpu.data[0]);
+            case 3: return long_word(cpu.data[3], cpu.data[2]);
+            default: return register_word(cpu.data[jj_index[jjj - 4]]);
         }
     }
 
     // TFR/Tcc: a plain register transfer, without the shifter, limiter, flags or saturation.
-    void transfer_source(u32 jjj, u32 d) {
-        if (jjj < 2) c.accumulator[d & 1] = c.accumulator[(d ^ 1) & 1];
-        else set_acc(d, jjj_source(jjj, d));
+    void transfer_source(u32 jjj, u32 accumulator) {
+        if (jjj < 2) cpu.accumulator[accumulator & 1] = cpu.accumulator[(accumulator ^ 1) & 1];
+        else set_acc(accumulator, jjj_source(jjj, accumulator));
     }
 
     // Arithmetic shifts of a whole accumulator (bit-field unit, no saturation): V when bit W-1
     // changes during the shift, C the last bit out (cleared for a zero count).
-    void shift_left(u32 d, i64 source, u32 count, bool c_affected = true) {
+    void shift_left(u32 accumulator, i64 source, u32 count, bool c_affected = true) {
         const u32 w = width();
         i64 result = source;
         bool carry = false, overflow = false;
@@ -678,21 +678,21 @@ struct engine {
                 overflow = source != 0 && source != -1;
             }
         }
-        set_acc(d, result);
+        set_acc(accumulator, result);
         standard_flags(result, overflow, c_affected ? static_cast<i32>(carry) : -1);
     }
 
-    void shift_right(u32 d, i64 source, u32 count, bool c_affected = true) {
+    void shift_right(u32 accumulator, i64 source, u32 count, bool c_affected = true) {
         const u32 w = width();
         const i64 result = source >> std::min(count, 63u);
         const bool carry = count && (count <= w ? bit(source, count - 1) : source < 0);
-        set_acc(d, result);
+        set_acc(accumulator, result);
         standard_flags(result, false, c_affected ? static_cast<i32>(carry) : -1);
     }
 
     // LSL/LSR on the MSP: zeros enter, C the last bit out.
-    void logical_shift(u32 d, bool left, u32 count) {
-        const u32 p = part(), v = msp(d);
+    void logical_shift(u32 accumulator, bool left, u32 count) {
+        const u32 p = part(), v = msp(accumulator);
         u32 result = 0;
         bool carry = false;
         if (left) {
@@ -702,9 +702,9 @@ struct engine {
             if (count && count <= p) carry = (v >> (count - 1)) & 1;
             result = count < p ? v >> count : 0;
         }
-        set_msp(d, result);
+        set_msp(accumulator, result);
         logic_flags(result);
-        c.sr = (c.sr & ~sr_c) | (carry ? sr_c : 0);
+        cpu.sr = (cpu.sr & ~sr_c) | (carry ? sr_c : 0);
     }
 
     // Fractional multiplication: the integer product shifted left once.
@@ -713,12 +713,12 @@ struct engine {
     }
 
     // MPY/MAC/MPYR/MACR: C is unaffected.
-    void multiply(u32 d, i64 prod, u32 flags, bool saturable, u32 accumulate_shift = 0) {
+    void multiply(u32 accumulator, i64 prod, u32 flags, bool saturable, u32 accumulate_shift = 0) {
         if (flags & 4) prod = -prod;
         i64 value = prod;
         bool overflow = false;
         if (flags & 2) {
-            const sum r = add(acc_value(d) >> accumulate_shift, prod, 0);
+            const sum r = add(acc_value(accumulator) >> accumulate_shift, prod, 0);
             value = r.value;
             overflow = r.overflow;
         }
@@ -727,120 +727,120 @@ struct engine {
             value = round(value, rounded_overflow);
             overflow = overflow || rounded_overflow;
         }
-        finish(d, value, overflow, -1, true, saturable, flags & 1);
+        finish(accumulator, value, overflow, -1, true, saturable, flags & 1);
     }
 
     void run_alu(const alu_operation &alu) {
-        const u32 d = alu.d;
+        const u32 accumulator = alu.accumulator;
         if (alu.kind == alu_operation::form::multiply) {
             const auto &pair = qqqq_pairs[alu.source & 7];
-            const u32 s1 = c.data[pair[0]], s2 = c.data[pair[1]];
+            const u32 s1 = cpu.data[pair[0]], s2 = cpu.data[pair[1]];
             // Double Precision Multiply mode (SR.DM, 3.2.4.1; not in SA mode) turns four
             // operations into the DSP56000 algorithm's steps: MPY Y0,X0 multiplies unsigned,
             // MAC X1,Y0 is DMACsu, MAC X0,Y1 is MACsu Y1,X0, and MAC Y1,X1 is DMACss.
-            if ((c.sr & sr_dm) && !sixteen() && !(alu.flags & 5)) {
+            if ((cpu.sr & sr_dm) && !sixteen() && !(alu.flags & 5)) {
                 const u32 q = alu.source & 7;
                 const bool accumulate = alu.flags & 2;
                 if (q == 5 && !accumulate) {
-                    multiply(d, product(s1, s2, true, true), alu.flags, false);
+                    multiply(accumulator, product(s1, s2, true, true), alu.flags, false);
                     return;
                 }
                 if (q == 6 && accumulate) {
-                    multiply(d, product(s1, s2, false, true), alu.flags, false, 24);
+                    multiply(accumulator, product(s1, s2, false, true), alu.flags, false, 24);
                     return;
                 }
                 if (q == 4 && accumulate) {
-                    multiply(d, product(s2, s1, false, true), alu.flags, false);
+                    multiply(accumulator, product(s2, s1, false, true), alu.flags, false);
                     return;
                 }
                 if (q == 7 && accumulate) {
-                    multiply(d, product(s1, s2, false, false), alu.flags, true, 24);
+                    multiply(accumulator, product(s1, s2, false, false), alu.flags, true, 24);
                     return;
                 }
             }
-            multiply(d, product(s1, s2, false, false), alu.flags, true);
+            multiply(accumulator, product(s1, s2, false, false), alu.flags, true);
             return;
         }
         switch (alu.op) {
             case alu_op::add: case alu_op::adc: case alu_op::sub: case alu_op::sbc: case alu_op::cmp: {
                 const bool with_carry = alu.op == alu_op::adc || alu.op == alu_op::sbc;
-                const u32 carry_in = with_carry && (c.sr & sr_c) ? 1 : 0;
-                const i64 s = jjj_source(alu.source, d), dv = acc_value(d);
+                const u32 carry_in = with_carry && (cpu.sr & sr_c) ? 1 : 0;
+                const i64 s = jjj_source(alu.source, accumulator), dv = acc_value(accumulator);
                 const sum r = (alu.op == alu_op::add || alu.op == alu_op::adc) ? add(dv, s, carry_in) : subtract(dv, s, carry_in);
-                finish(d, r.value, r.overflow, r.carry, alu.op != alu_op::cmp, true);
+                finish(accumulator, r.value, r.overflow, r.carry, alu.op != alu_op::cmp, true);
                 return;
             }
-            case alu_op::tfr: transfer_source(alu.source, d); return;
+            case alu_op::tfr: transfer_source(alu.source, accumulator); return;
             case alu_op::cmpm: {
                 const u32 w = width();
                 const auto magnitude = [&](i64 v) { return v < 0 ? sext(static_cast<u64>(-v), w) : v; };
-                const sum r = subtract(magnitude(acc_value(d)), magnitude(jjj_source(alu.source, d)), 0);
-                finish(d, r.value, r.overflow, r.carry, false, true);
+                const sum r = subtract(magnitude(acc_value(accumulator)), magnitude(jjj_source(alu.source, accumulator)), 0);
+                finish(accumulator, r.value, r.overflow, r.carry, false, true);
                 return;
             }
             case alu_op::neg: {
-                const sum r = subtract(0, acc_value(d), 0);
-                finish(d, r.value, r.overflow, -1, true, true);
+                const sum r = subtract(0, acc_value(accumulator), 0);
+                finish(accumulator, r.value, r.overflow, -1, true, true);
                 return;
             }
             case alu_op::abs: {
-                const i64 v = acc_value(d);
+                const i64 v = acc_value(accumulator);
                 if (v >= 0) {
-                    finish(d, v, false, -1, true, true);
+                    finish(accumulator, v, false, -1, true, true);
                     return;
                 }
                 const sum r = subtract(0, v, 0);
-                finish(d, r.value, r.overflow, -1, true, true);
+                finish(accumulator, r.value, r.overflow, -1, true, true);
                 return;
             }
-            case alu_op::clr: finish(d, 0, false, -1, true, false); return;
-            case alu_op::tst: standard_flags(acc_value(d), false); return;
+            case alu_op::clr: finish(accumulator, 0, false, -1, true, false); return;
+            case alu_op::tst: standard_flags(acc_value(accumulator), false); return;
             case alu_op::rnd: {
                 bool overflow = false;
-                const i64 v = round(acc_value(d), overflow);
-                finish(d, v, overflow, -1, true, true, true);
+                const i64 v = round(acc_value(accumulator), overflow);
+                finish(accumulator, v, overflow, -1, true, true, true);
                 return;
             }
             case alu_op::addr: case alu_op::subr: {
-                const i64 half = acc_value(d) >> 1, s = acc_value(d ^ 1);
+                const i64 half = acc_value(accumulator) >> 1, s = acc_value(accumulator ^ 1);
                 const sum r = alu.op == alu_op::addr ? add(half, s, 0) : subtract(half, s, 0);
-                finish(d, r.value, r.overflow, r.carry, true, true);
+                finish(accumulator, r.value, r.overflow, r.carry, true, true);
                 return;
             }
             case alu_op::addl: case alu_op::subl: {
                 // 2D +- S: V also when the shift changes the MSB.
                 const u32 w = width();
-                const i64 dv = acc_value(d);
+                const i64 dv = acc_value(accumulator);
                 const i64 twice = sext(static_cast<u64>(dv) << 1, w);
                 const bool shift_overflow = bit(dv, w - 1) != bit(dv, w - 2);
-                const sum r = alu.op == alu_op::addl ? add(twice, acc_value(d ^ 1), 0) : subtract(twice, acc_value(d ^ 1), 0);
-                finish(d, r.value, r.overflow || shift_overflow, r.carry, true, true);
+                const sum r = alu.op == alu_op::addl ? add(twice, acc_value(accumulator ^ 1), 0) : subtract(twice, acc_value(accumulator ^ 1), 0);
+                finish(accumulator, r.value, r.overflow || shift_overflow, r.carry, true, true);
                 return;
             }
-            case alu_op::asl: shift_left(d, acc_value(d), 1); return;
-            case alu_op::asr: shift_right(d, acc_value(d), 1); return;
-            case alu_op::lsl: logical_shift(d, true, 1); return;
-            case alu_op::lsr: logical_shift(d, false, 1); return;
+            case alu_op::asl: shift_left(accumulator, acc_value(accumulator), 1); return;
+            case alu_op::asr: shift_right(accumulator, acc_value(accumulator), 1); return;
+            case alu_op::lsl: logical_shift(accumulator, true, 1); return;
+            case alu_op::lsr: logical_shift(accumulator, false, 1); return;
             case alu_op::rol: case alu_op::ror: {
-                const u32 p = part(), v = msp(d), carry_in = (c.sr & sr_c) ? 1 : 0;
+                const u32 p = part(), v = msp(accumulator), carry_in = (cpu.sr & sr_c) ? 1 : 0;
                 const bool left = alu.op == alu_op::rol;
                 const u32 carry = left ? (v >> (p - 1)) & 1 : v & 1;
                 const u32 result = left ? ((v << 1) | carry_in) & part_mask() : (v >> 1) | (carry_in << (p - 1));
-                set_msp(d, result);
+                set_msp(accumulator, result);
                 logic_flags(result);
-                c.sr = (c.sr & ~sr_c) | (carry ? sr_c : 0);
+                cpu.sr = (cpu.sr & ~sr_c) | (carry ? sr_c : 0);
                 return;
             }
             case alu_op::and_: case alu_op::or_: case alu_op::eor: {
-                const u32 s = logic_source(c.data[jj_index[alu.source & 3]]), v = msp(d);
+                const u32 s = logic_source(cpu.data[jj_index[alu.source & 3]]), v = msp(accumulator);
                 const u32 result = alu.op == alu_op::and_ ? v & s : alu.op == alu_op::or_ ? v | s : v ^ s;
-                set_msp(d, result);
+                set_msp(accumulator, result);
                 logic_flags(result);
                 return;
             }
             case alu_op::not_: {
-                const u32 result = ~msp(d) & part_mask();
-                set_msp(d, result);
+                const u32 result = ~msp(accumulator) & part_mask();
+                set_msp(accumulator, result);
                 logic_flags(result);
                 return;
             }
@@ -854,8 +854,8 @@ struct engine {
                     b = b < 0 ? sext(static_cast<u64>(-b), w) : b;
                 }
                 const bool transfer = subtract(b, a, 0).value <= 0;
-                if (transfer) c.accumulator[1] = c.accumulator[0];
-                c.sr = (c.sr & ~sr_c) | (transfer ? 0 : sr_c);
+                if (transfer) cpu.accumulator[1] = cpu.accumulator[0];
+                cpu.sr = (cpu.sr & ~sr_c) | (transfer ? 0 : sr_c);
                 return;
             }
         }
@@ -865,7 +865,6 @@ struct engine {
 
 bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
     engine e{*this, cpu};
-    auto &c = cpu;
     const auto finish = [&](bool ok) {
         if (ok && e.why == fault::none) return true;
         why = e.why != fault::none ? e.why : fault::mode;
@@ -875,8 +874,8 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
     case op::nop: return true;
     case op::cache:
         // The cache instructions trap as illegal with the cache disabled.
-        if (!(c.sr & sr_ce)) {
-            c.illegal_pc = pc;
+        if (!(cpu.sr & sr_ce)) {
+            cpu.illegal_pc = pc;
             e.raise(exc_illegal);
             return true;
         }
@@ -887,13 +886,13 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             e.apply(update);
         }
         return true;
-    case op::illegal: c.illegal_pc = pc; e.raise(exc_illegal); return true;
+    case op::illegal: cpu.illegal_pc = pc; e.raise(exc_illegal); return true;
     case op::trap: if (e.condition_holds(ins.condition)) e.raise(exc_trap); return true;
     case op::debug:
         // DEBUG waits for OnCE commands.
-        if (e.condition_holds(ins.condition)) c.halted = true;
+        if (e.condition_holds(ins.condition)) cpu.halted = true;
         return true;
-    case op::halt: c.halted = true; return true;
+    case op::halt: cpu.halted = true; return true;
     case op::dsp_reset:
         // RESET: the on-chip peripherals return to their reset state; the core is untouched.
         dma = dma_state{};
@@ -908,13 +907,13 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         u32 ssh, ssl;
         if (!e.pull_entry(ssh, ssl)) return finish(false);
         next = ssh & 0xffffff;
-        c.sr = ssl & sr_writable;
+        cpu.sr = ssl & sr_writable;
         return finish(true);
     }
     case op::enddo: return finish(e.end_loop());
     case op::brk: {
         if (!e.condition_holds(ins.condition)) return true;
-        const u32 last = c.la;
+        const u32 last = cpu.la;
         if (!e.end_loop()) return finish(false);
         next = (last + 1) & 0xffffff;
         return finish(true);
@@ -934,7 +933,7 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
     }
     case op::branch: {
         if (!e.condition_holds(ins.condition)) return true;
-        const u32 target = (pc + (ins.a ? c.r[ins.b & 7] : ins.target)) & 0xffffff;
+        const u32 target = (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff;
         if (ins.flags & 1) return finish(e.call(next, target, next));
         next = target;
         return true;
@@ -965,7 +964,7 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             if (in_memory) { if (!e.write_memory(ins.c, address, changed)) return finish(false); }
             else if (!e.write_register(ins.at.value, changed)) return finish(false);
         }
-        if (!(sr && ins.a != 3)) c.sr = (c.sr & ~sr_c) | (tested ? sr_c : 0);
+        if (!(sr && ins.a != 3)) cpu.sr = (cpu.sr & ~sr_c) | (tested ? sr_c : 0);
         e.apply(update);
         return finish(true);
     }
@@ -975,16 +974,16 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // FV and leaves LC; a counted DO clears FV, or a loop nested in a DO FOREVER would inherit
         // it. A zero count skips the body unless SC is set, where it means 65536.
         const u32 loop_end = ((ins.flags & 1) ? pc + ins.target : ins.target) & 0xffffff;
-        if (!e.push_entry(c.la, c.lc)) return finish(false);
+        if (!e.push_entry(cpu.la, cpu.lc)) return finish(false);
         if (!ins.a) {
             u32 count;
             if (!e.read_operand(ins.at, ins.c, count)) return finish(false);
-            c.lc = count & e.address_mask();
+            cpu.lc = count & e.address_mask();
         }
-        if (!e.push_entry(next, c.sr)) return finish(false);
-        c.la = loop_end;
-        c.sr = (c.sr & ~sr_fv) | sr_lf | (ins.a ? sr_fv : 0);
-        if (!ins.a && !c.lc && !e.compat()) {
+        if (!e.push_entry(next, cpu.sr)) return finish(false);
+        cpu.la = loop_end;
+        cpu.sr = (cpu.sr & ~sr_fv) | sr_lf | (ins.a ? sr_fv : 0);
+        if (!ins.a && !cpu.lc && !e.compat()) {
             if (!e.end_loop()) return finish(false);
             next = (loop_end + 1) & 0xffffff;
         }
@@ -1001,11 +1000,11 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             why = fault::program_address;
             return false;
         }
-        c.saved_lc = c.lc;
-        c.lc = count;
-        c.repeat_left = count ? count : 65536;
-        c.repeat_pc = next;
-        c.repeat_opcode = word & 0xffffff;
+        cpu.saved_lc = cpu.lc;
+        cpu.lc = count;
+        cpu.repeat_left = count ? count : 65536;
+        cpu.repeat_pc = next;
+        cpu.repeat_opcode = word & 0xffffff;
         return finish(true);
     }
     case op::parallel: {
@@ -1040,9 +1039,9 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             }
         }
         if (ins.alu.kind != alu_operation::form::none && e.condition_holds(ins.condition)) {
-            const u32 ccr = c.sr & 0xff;
+            const u32 ccr = cpu.sr & 0xff;
             e.run_alu(ins.alu);
-            if (ins.condition_keeps_ccr) c.sr = (c.sr & ~0xffu) | ccr;
+            if (ins.condition_keeps_ccr) cpu.sr = (cpu.sr & ~0xffu) | ccr;
         }
         for (u32 n = 0; n < 2; ++n) {
             const transfer &t = ins.moves[n];
@@ -1111,13 +1110,13 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         return finish(e.write_register(ins.a, value));
     }
     case op::lra:
-        return finish(e.write_register(ins.c, (pc + (ins.a ? c.r[ins.b & 7] : ins.target)) & 0xffffff));
+        return finish(e.write_register(ins.c, (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff));
     case op::vsl: {
         // X:ea = S[47:24]; Y:ea = S[22:0] shifted left with bit i entering the LSB.
         u32 address;
         engine::address_update update;
         if (!e.effective(ins.at, address, update)) return finish(false);
-        const u64 a = c.accumulator[ins.a & 1];
+        const u64 a = cpu.accumulator[ins.a & 1];
         if (!e.write_memory(0, address, static_cast<u32>(a >> 24) & 0xffffff) ||
            !e.write_memory(1, address, ((static_cast<u32>(a) << 1) | ins.b) & 0xffffff)) return finish(false);
         e.apply(update);
@@ -1141,7 +1140,7 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
     }
     case op::logic_control: {
         // MR and CCR are SR's middle and low bytes; COM and EOM are OMR's low and middle bytes.
-        u32 &reg = ins.a < 2 ? c.sr : c.omr;
+        u32 &reg = ins.a < 2 ? cpu.sr : cpu.omr;
         const u32 shift = (ins.a == 0 || ins.a == 3) ? 8 : 0, byte = (reg >> shift) & 0xff;
         const u32 result = (ins.flags & 1) ? (byte | ins.imm) : (byte & ins.imm);
         reg = (reg & ~(0xffu << shift)) | ((result & 0xff) << shift);
@@ -1168,29 +1167,29 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // is added when the signs of D and S differ and subtracted when they match. C = NOT the
         // result's sign (the quotient bit); V (and L) when the shift changed the sign.
         const u32 w = e.width();
-        const i64 dv = e.acc_value(ins.b), s = e.register_word(c.data[jj_index[ins.a & 3]]);
+        const i64 dv = e.acc_value(ins.b), s = e.register_word(cpu.data[jj_index[ins.a & 3]]);
         const bool differ = (dv < 0) != (s < 0), overflow = engine::bit(dv, w - 1) != engine::bit(dv, w - 2);
-        const i64 shifted = sext((static_cast<u64>(dv) << 1) | ((c.sr & sr_c) ? 1 : 0), w);
+        const i64 shifted = sext((static_cast<u64>(dv) << 1) | ((cpu.sr & sr_c) ? 1 : 0), w);
         const engine::sum r = differ ? e.add(shifted, s, 0) : e.subtract(shifted, s, 0);
         e.set_acc(ins.b, r.value);
-        c.sr = (c.sr & ~(sr_c | sr_v)) | (engine::bit(r.value, w - 1) ? 0 : sr_c) | (overflow ? sr_v | sr_l : 0);
+        cpu.sr = (cpu.sr & ~(sr_c | sr_v)) | (engine::bit(r.value, w - 1) ? 0 : sr_c) | (overflow ? sr_v | sr_l : 0);
         return true;
     }
     case op::norm: {
         // One normalization step from the current E, U and Z: ASL and Rn-1 when the extension is
         // unused, the value unnormalized and not zero; ASR and Rn+1 when the extension is in use;
         // otherwise nothing.
-        const bool E = c.sr & sr_e, U = c.sr & sr_u, Z = c.sr & sr_z;
+        const bool E = cpu.sr & sr_e, U = cpu.sr & sr_u, Z = cpu.sr & sr_z;
         if (!E && U && !Z) {
             u32 value;
             if (!e.modify(ins.a & 7, -1, value)) return finish(false);
             e.shift_left(ins.b, e.acc_value(ins.b), 1, false);
-            c.r[ins.a & 7] = value;
+            cpu.r[ins.a & 7] = value;
         } else if (E) {
             u32 value;
             if (!e.modify(ins.a & 7, 1, value)) return finish(false);
             e.shift_right(ins.b, e.acc_value(ins.b), 1, false);
-            c.r[ins.a & 7] = value;
+            cpu.r[ins.a & 7] = value;
         }
         return finish(true);
     }
@@ -1260,27 +1259,27 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         const u32 bits = e.width() - 8;
         const u64 mask = (1ull << bits) - 1;
         const u64 s2 = static_cast<u64>(e.acc_value(ins.b)) & mask;
-        const u64 s1 = ins.a ? static_cast<u64>(e.register_word(c.data[jj_index[(ins.a - 4) & 3]])) & mask : static_cast<u64>(e.acc_value(ins.b ^ 1)) & mask;
+        const u64 s1 = ins.a ? static_cast<u64>(e.register_word(cpu.data[jj_index[(ins.a - 4) & 3]])) & mask : static_cast<u64>(e.acc_value(ins.b ^ 1)) & mask;
         const u64 result = (s2 - s1) & mask;
-        c.sr = (c.sr & ~(sr_c | sr_v | sr_z | sr_n)) | (s1 > s2 ? sr_c : 0) | (result ? 0 : sr_z) | (((result >> (bits - 1)) & 1) ? sr_n : 0);
+        cpu.sr = (cpu.sr & ~(sr_c | sr_v | sr_z | sr_n)) | (s1 > s2 ? sr_c : 0) | (result ? 0 : sr_z) | (((result >> (bits - 1)) & 1) ? sr_n : 0);
         return true;
     }
     case op::multiply_n: {
         // S times 2^-n.
-        const i64 s = e.multiplicand(c.data[qq_n_index[ins.a & 3]], false);
+        const i64 s = e.multiplicand(cpu.data[qq_n_index[ins.a & 3]], false);
         const u32 n = ins.imm & 31, p = e.part();
         e.multiply(ins.b, n <= p ? s * (static_cast<i64>(1) << (p - n)) : s >> (n - p), ins.flags, true);
         return true;
     }
     case op::multiply_imm: {
         const i64 imm = e.sixteen() ? sext(ins.imm & 0xffff, 16) : sext(ins.imm, 24);
-        e.multiply(ins.b, imm * e.multiplicand(c.data[jj_index[ins.a & 3]], false) * 2, ins.flags, true);
+        e.multiply(ins.b, imm * e.multiplicand(cpu.data[jj_index[ins.a & 3]], false) * 2, ins.flags, true);
         return true;
     }
     case op::multiply_su: {
         // Signed times unsigned, or unsigned times unsigned; never saturated.
         const auto &pair = qqqq_pairs[ins.a & 15];
-        const i64 prod = e.product(c.data[pair[0]], c.data[pair[1]], ins.flags & 4, true);
+        const i64 prod = e.product(cpu.data[pair[0]], cpu.data[pair[1]], ins.flags & 4, true);
         e.multiply(ins.b, prod, ((ins.flags & 1) ? 4u : 0u) | ((ins.flags & 2) ? 2u : 0u), false);
         return true;
     }
@@ -1289,14 +1288,14 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // added; only the signed form saturates.
         const auto &pair = qqqq_pairs[ins.a & 15];
         const u32 mode = (ins.flags >> 1) & 3; // 0 ss, 2 su, 3 uu
-        const i64 prod = e.product(c.data[pair[0]], c.data[pair[1]], mode == 3, mode >= 2);
+        const i64 prod = e.product(cpu.data[pair[0]], cpu.data[pair[1]], mode == 3, mode >= 2);
         e.multiply(ins.b, prod, ((ins.flags & 1) ? 4u : 0u) | 2u, mode == 0, e.part());
         return true;
     }
     case op::tcc:
         if (!e.condition_holds(ins.condition)) return true;
         if (ins.flags & 1) e.transfer_source(ins.a, ins.b);
-        if (ins.flags & 2) c.r[ins.imm & 7] = c.r[ins.c & 7];
+        if (ins.flags & 2) cpu.r[ins.imm & 7] = cpu.r[ins.c & 7];
         return true;
     }
     why = fault::mode;
@@ -1419,25 +1418,24 @@ bool core::run_loop(u64 limit, u64 &executed) {
 }
 
 bool core::execute_one() {
-    auto &c = cpu;
-    if (c.stopped != fault::none) return false;
-    if (c.halted) {
-        ++c.instructions;
+    if (cpu.stopped != fault::none) return false;
+    if (cpu.halted) {
+        ++cpu.instructions;
         retire_dma();
         return true;
     }
     const auto stop = [&](fault f, u32 word) {
-        c.stopped = f;
-        c.fault_word = word;
+        cpu.stopped = f;
+        cpu.fault_word = word;
         return false;
     };
     // A fast interrupt's vector words run in place of the next fetches with PC frozen; a REP's
     // latched instruction runs from its register without refetching.
-    const bool in_vector = c.vector_left != 0;
-    const bool repeated = !in_vector && c.repeat_left != 0;
-    const u32 pc = in_vector ? c.vector_pc : repeated ? c.repeat_pc : c.pc;
+    const bool in_vector = cpu.vector_left != 0;
+    const bool repeated = !in_vector && cpu.repeat_left != 0;
+    const u32 pc = in_vector ? cpu.vector_pc : repeated ? cpu.repeat_pc : cpu.pc;
     u32 word;
-    if (repeated) word = c.repeat_opcode;
+    if (repeated) word = cpu.repeat_opcode;
     else if (!read_program(pc, word)) return stop(fault::program_address, pc);
     instruction ins;
     fault why = fault::none;
@@ -1460,65 +1458,64 @@ bool core::execute_one() {
     u32 next = fall_through;
     if (!execute(ins, pc, next, why)) return stop(why, word);
     if (repeated) {
-        if (c.repeat_left > 1) {
-            --c.repeat_left;
-            c.lc = (c.lc - 1) & (c.sr & sr_sc ? 0xffff : 0xffffff);
-            next = c.repeat_pc;
+        if (cpu.repeat_left > 1) {
+            --cpu.repeat_left;
+            cpu.lc = (cpu.lc - 1) & (cpu.sr & sr_sc ? 0xffff : 0xffffff);
+            next = cpu.repeat_pc;
         } else {
-            c.repeat_left = 0;
-            c.lc = c.saved_lc;
+            cpu.repeat_left = 0;
+            cpu.lc = cpu.saved_lc;
         }
     }
     if (in_vector) {
         // A change of flow ends the fast interrupt: a JSR-type call has formed the long interrupt,
         // a plain jump continues where it went.
         if (next != fall_through) {
-            c.vector_left = 0;
-            c.pc = next;
+            cpu.vector_left = 0;
+            cpu.pc = next;
         } else {
-            c.vector_pc = next;
-            c.vector_left = ins.words >= c.vector_left ? 0 : c.vector_left - ins.words;
+            cpu.vector_pc = next;
+            cpu.vector_left = ins.words >= cpu.vector_left ? 0 : cpu.vector_left - ins.words;
         }
     } else {
         // The hardware loop: when the instruction whose last word is LA falls through, a REP's
         // latched instruction after its final pass, DO FOREVER returns to the loop top with LC
         // counted down untested; otherwise LC = 1 ends the loop and any other count loops again.
         const bool returned = ins.kind == op::rts && next != fall_through;
-        if ((c.sr & sr_lf) && !c.repeat_left && (next == fall_through || returned) && next == ((c.la + 1) & 0xffffff)) {
+        if ((cpu.sr & sr_lf) && !cpu.repeat_left && (next == fall_through || returned) && next == ((cpu.la + 1) & 0xffffff)) {
             if (returned) note_call_at_loop_end();
-            const u32 lc_mask = c.sr & sr_sc ? 0xffff : 0xffffff;
-            if (c.sr & sr_fv) {
-                c.lc = (c.lc - 1) & lc_mask;
-                next = c.stack[c.sp & 15].ssh;
-            } else if ((c.lc & lc_mask) == 1) {
-                engine e{*this, c};
+            const u32 lc_mask = cpu.sr & sr_sc ? 0xffff : 0xffffff;
+            if (cpu.sr & sr_fv) {
+                cpu.lc = (cpu.lc - 1) & lc_mask;
+                next = cpu.stack[cpu.sp & 15].ssh;
+            } else if ((cpu.lc & lc_mask) == 1) {
+                engine e{*this, cpu};
                 if (!e.end_loop()) return stop(e.why != fault::none ? e.why : fault::stack, word);
             } else {
-                c.lc = (c.lc - 1) & lc_mask;
-                next = c.stack[c.sp & 15].ssh;
+                cpu.lc = (cpu.lc - 1) & lc_mask;
+                next = cpu.stack[cpu.sp & 15].ssh;
             }
         }
-        c.pc = next;
+        cpu.pc = next;
     }
     // Exceptions the instruction raised are taken once it completes, except inside a REP or a
     // fast interrupt (neither is interruptible).
-    if (c.pending_exceptions && !c.repeat_left && !c.vector_left && !c.halted) take_exception();
-    ++c.instructions;
+    if (cpu.pending_exceptions && !cpu.repeat_left && !cpu.vector_left && !cpu.halted) take_exception();
+    ++cpu.instructions;
     retire_dma();
     return true;
 }
 
 // The highest-priority pending exception runs its two vector words; the rest stay pending.
 void core::take_exception() {
-    auto &c = cpu;
     u32 index = 0;
-    while (!(c.pending_exceptions & (1u << index))) ++index;
-    c.pending_exceptions &= static_cast<u8>(~(1u << index));
-    ++c.exceptions_taken[index];
+    while (!(cpu.pending_exceptions & (1u << index))) ++index;
+    cpu.pending_exceptions &= static_cast<u8>(~(1u << index));
+    ++cpu.exceptions_taken[index];
     if (index == 1) report_illegal();
-    c.resume_pc = c.pc;
-    c.vector_pc = ((c.vba & 0xffff00) + 2 + 2 * index) & 0xffffff;
-    c.vector_left = 2;
+    cpu.resume_pc = cpu.pc;
+    cpu.vector_pc = ((cpu.vba & 0xffff00) + 2 + 2 * index) & 0xffffff;
+    cpu.vector_left = 2;
 }
 
 // An illegal instruction (2.3.2.2): an undefined operation code, ILLEGAL (13-76), or a cache

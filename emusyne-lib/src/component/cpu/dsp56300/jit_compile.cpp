@@ -195,69 +195,69 @@ struct former {
     std::vector<u32> work;
     bool ext_lf{}, ext_fv{};
     u32 ext_la{}, ext_top{};
-    former(core &d, const request &r) : dsp(d), req(r) {
+    former(core &owner, const request &wanted) : dsp(owner), req(wanted) {
         context start;
-        start.mode = r.key.sr_high & ~(sr_lf | sr_fv);
+        start.mode = wanted.key.sr_high & ~(sr_lf | sr_fv);
         contexts.push_back(start);
-        ext_lf = r.key.sr_high & sr_lf;
-        ext_fv = r.key.sr_high & sr_fv;
-        ext_la = r.key.la;
-        ext_top = r.loop_top;
+        ext_lf = wanted.key.sr_high & sr_lf;
+        ext_fv = wanted.key.sr_high & sr_fv;
+        ext_la = wanted.key.la;
+        ext_top = wanted.loop_top;
     }
 
-    u32 intern(const context &c) {
-        for (u32 i = 0; i < contexts.size(); ++i) if (contexts[i] == c) return i;
-        contexts.push_back(c);
+    u32 intern(const context &value) {
+        for (u32 i = 0; i < contexts.size(); ++i) if (contexts[i] == value) return i;
+        contexts.push_back(value);
         return static_cast<u32>(contexts.size() - 1);
     }
 
-    const frame *loop_of(u32 c) const {
-        const auto &fr = contexts[c].frames;
+    const frame *loop_of(u32 context_index) const {
+        const auto &fr = contexts[context_index].frames;
         for (auto it = fr.rbegin(); it != fr.rend(); ++it) if (!it->call) return &*it;
         return nullptr;
     }
 
-    bool top_loop(u32 c) const { return !contexts[c].frames.empty() && !contexts[c].frames.back().call; }
-    bool top_call(u32 c) const { return !contexts[c].frames.empty() && contexts[c].frames.back().call; }
-    u32 count(u32 c, bool calls) const {
+    bool top_loop(u32 context_index) const { return !contexts[context_index].frames.empty() && !contexts[context_index].frames.back().call; }
+    bool top_call(u32 context_index) const { return !contexts[context_index].frames.empty() && contexts[context_index].frames.back().call; }
+    u32 count(u32 context_index, bool calls) const {
         u32 k = 0;
-        for (const frame &x : contexts[c].frames) k += x.call == calls;
+        for (const frame &x : contexts[context_index].frames) k += x.call == calls;
         return k;
     }
 
-    bool in_loop(u32 c) const { return loop_of(c) || ext_lf; }
-    u32 la_of(u32 c) const {
-        const frame *l = loop_of(c);
+    bool in_loop(u32 context_index) const { return loop_of(context_index) || ext_lf; }
+    u32 la_of(u32 context_index) const {
+        const frame *l = loop_of(context_index);
         return l ? l->last : ext_la;
     }
 
-    u32 sr_high(u32 c) const {
-        const u32 mode = contexts[c].mode;
-        const frame *l = loop_of(c);
+    u32 sr_high(u32 context_index) const {
+        const u32 mode = contexts[context_index].mode;
+        const frame *l = loop_of(context_index);
         if (!l) return mode | (req.key.sr_high & (sr_lf | sr_fv));
         return mode | sr_lf | (l->forever ? sr_fv : 0);
     }
 
-    u32 pop(u32 c) {
-        context x = contexts[c];
+    u32 pop(u32 context_index) {
+        context x = contexts[context_index];
         x.frames.pop_back();
         return intern(x);
     }
 
-    i32 find(u32 pc, u32 c) {
+    i32 find(u32 pc, u32 context_index) {
         pc &= 0xffffff;
-        if (auto it = at.find({pc, c}); it != at.end()) return static_cast<i32>(it->second);
+        if (auto it = at.find({pc, context_index}); it != at.end()) return static_cast<i32>(it->second);
         if (nodes.size() >= max_nodes || pc >= 0x1d19) return -1;
         if (req.vector && !nodes.empty()) return -1;
         u32 word;
         if (!dsp.read_program(pc, word)) return -1;
         node n;
         n.pc = pc;
-        n.ctx = c;
+        n.ctx = context_index;
         n.word = word;
         nodes.push_back(n);
         const u32 index = static_cast<u32>(nodes.size() - 1);
-        at[{pc, c}] = index;
+        at[{pc, context_index}] = index;
         work.push_back(index);
         return static_cast<i32>(index);
     }
@@ -514,11 +514,11 @@ bool resident_registers() {
 struct emitter {
     core &dsp;
     state &jit;
-    region &r;
-    former &f;
+    region &compiled;
+    former &flow;
     MIR_context_t ctx;
-    MIR_item_t fi{};
-    MIR_func_t fn{};
+    MIR_item_t func_item{};
+    MIR_func_t func{};
     MIR_reg_t p_dsp{}, p_budget{}, p_entry{}, left{}, base{}, i0{};
     MIR_reg_t ex_pc{}, ex_left{}, ex_reason{}, ex_slot{};
     MIR_label_t exit_label{};
@@ -579,7 +579,7 @@ struct emitter {
     void loop_exit_stores() {
         const u32 m = held_mask();
         emit_stores(m, held);
-        if (loop_active && !loop_broken) loop_exits.push_back({DLIST_TAIL(MIR_insn_t, fn->insns), m});
+        if (loop_active && !loop_broken) loop_exits.push_back({DLIST_TAIL(MIR_insn_t, func->insns), m});
     }
 
     void patch_loop_exits(u32 m) {
@@ -588,7 +588,7 @@ struct emitter {
             if (!extra) continue;
             MIR_insn_t at = p.after;
             for (MIR_insn_t i : store_insns(extra, held)) {
-                MIR_insert_insn_after(ctx, fi, at, i);
+                MIR_insert_insn_after(ctx, func_item, at, i);
                 at = i;
             }
         }
@@ -621,8 +621,8 @@ struct emitter {
 
     compile_space space;
     bool window_ok{};
-    emitter(core &d, state &j, compile_space sp, bool window, region &rg, former &fm)
-        : dsp(d), jit(j), r(rg), f(fm), ctx(sp.ctx), space(sp), window_ok(window) {
+    emitter(core &owner, state &jit_state, compile_space compile, bool window, region &target_region, former &region_flow)
+        : dsp(owner), jit(jit_state), compiled(target_region), flow(region_flow), ctx(compile.ctx), space(compile), window_ok(window) {
         const auto off = [&](const void *p) { return static_cast<i64>(static_cast<const char *>(p) - reinterpret_cast<const char *>(&dsp)); };
         o_pc = off(&dsp.cpu.pc);
         o_sr = off(&dsp.cpu.sr);
@@ -674,7 +674,7 @@ struct emitter {
         o_jit_why = off(&dsp.jit_why);
         o_m = off(&dsp.cpu.m[0]);
         o_jit_base = off(&dsp.jit_base);
-        vector_words = fm.req.vector;
+        vector_words = region_flow.req.vector;
     }
 
     MIR_op_t reg_op(MIR_reg_t v) { return MIR_new_reg_op(ctx, v); }
@@ -683,16 +683,16 @@ struct emitter {
     MIR_op_t mem64(i64 disp) { return MIR_new_mem_op(ctx, MIR_T_I64, disp, p_dsp, 0, 1); }
     MIR_op_t mem8(i64 disp) { return MIR_new_mem_op(ctx, MIR_T_U8, disp, p_dsp, 0, 1); }
     MIR_op_t label_op(MIR_label_t l) { return MIR_new_label_op(ctx, l); }
-    void append(MIR_insn_t i) { MIR_append_insn(ctx, fi, i); }
+    void append(MIR_insn_t i) { MIR_append_insn(ctx, func_item, i); }
     void emit(MIR_insn_code_t c, MIR_op_t a, MIR_op_t b) { append(MIR_new_insn(ctx, c, a, b)); }
     void emit(MIR_insn_code_t c, MIR_op_t a, MIR_op_t b, MIR_op_t d) { append(MIR_new_insn(ctx, c, a, b, d)); }
     MIR_reg_t temp() {
         char n[16];
         std::snprintf(n, sizeof n, "t%u", temps++);
-        return MIR_new_func_reg(ctx, fn, MIR_T_I64, n);
+        return MIR_new_func_reg(ctx, func, MIR_T_I64, n);
     }
 
-    MIR_reg_t named(const char *s) { return MIR_new_func_reg(ctx, fn, MIR_T_I64, s); }
+    MIR_reg_t named(const char *s) { return MIR_new_func_reg(ctx, func, MIR_T_I64, s); }
     MIR_label_t label() { return MIR_new_label(ctx); }
     void place(MIR_label_t l) { append(l); }
     void jmp(MIR_label_t l) { append(MIR_new_insn(ctx, MIR_JMP, label_op(l))); }
@@ -716,8 +716,8 @@ struct emitter {
         return d;
     }
 
-    const mode &key() const { return r.key; }
-    u32 sr_mode() const { return cur ? f.sr_high(cur->ctx) : r.key.sr_high; }
+    const mode &key() const { return compiled.key; }
+    u32 sr_mode() const { return cur ? flow.sr_high(cur->ctx) : compiled.key.sr_high; }
     bool saturation_mode() const { return sr_mode() & sr_sm; }
     bool rounding_mode() const { return sr_mode() & sr_rm; }
     bool double_precision_mode() const { return sr_mode() & sr_dm; }
@@ -766,7 +766,7 @@ struct emitter {
         staging = true;
         restarted = false;
         staged_mask = 0;
-        stage_point = DLIST_TAIL(MIR_insn_t, fn->insns);
+        stage_point = DLIST_TAIL(MIR_insn_t, func->insns);
     }
 
     std::array<MIR_reg_t, items> view() const {
@@ -791,11 +791,11 @@ struct emitter {
             if (item >= item_flags && !sr_word) {
                 sr_word = temp();
                 const MIR_insn_t read = MIR_new_insn(ctx, MIR_MOV, reg_op(sr_word), mem32(o_sr));
-                MIR_insert_insn_after(ctx, fi, at, read);
+                MIR_insert_insn_after(ctx, func_item, at, read);
                 at = read;
             }
             for (MIR_insn_t i : load_insns(item, v)) {
-                MIR_insert_insn_after(ctx, fi, at, i);
+                MIR_insert_insn_after(ctx, func_item, at, i);
                 at = i;
             }
             if (staging && stage_point == was) stage_point = at;
@@ -812,7 +812,7 @@ struct emitter {
         staged_mask |= 1u << item;
         MIR_insn_t &at = restarted ? point : stage_point;
         const MIR_insn_t init = MIR_new_insn(ctx, MIR_MOV, reg_op(staged[item]), reg_op(v));
-        MIR_insert_insn_after(ctx, fi, at, init);
+        MIR_insert_insn_after(ctx, func_item, at, init);
         at = init;
         return staged[item];
     }
@@ -855,19 +855,19 @@ struct emitter {
 
     void sync_calls() {
         std::vector<MIR_insn_t> calls;
-        for (MIR_insn_t i = DLIST_HEAD(MIR_insn_t, fn->insns); i; i = DLIST_NEXT(MIR_insn_t, i)) if (i->code == MIR_CALL) calls.push_back(i);
+        for (MIR_insn_t i = DLIST_HEAD(MIR_insn_t, func->insns); i; i = DLIST_NEXT(MIR_insn_t, i)) if (i->code == MIR_CALL) calls.push_back(i);
         for (MIR_insn_t call : calls) {
-            for (MIR_insn_t s : store_insns(written, held)) MIR_insert_insn_before(ctx, fi, call, s);
+            for (MIR_insn_t s : store_insns(written, held)) MIR_insert_insn_before(ctx, func_item, call, s);
             MIR_insn_t after = call;
             if (sr_word) {
                 const MIR_insn_t read = MIR_new_insn(ctx, MIR_MOV, reg_op(sr_word), mem32(o_sr));
-                MIR_insert_insn_after(ctx, fi, after, read);
+                MIR_insert_insn_after(ctx, func_item, after, read);
                 after = read;
             }
             for (u32 item = 0; item < items; ++item) {
                 if (!held[item]) continue;
                 for (MIR_insn_t l : load_insns(item, held[item])) {
-                    MIR_insert_insn_after(ctx, fi, after, l);
+                    MIR_insert_insn_after(ctx, func_item, after, l);
                     after = l;
                 }
             }
@@ -950,8 +950,8 @@ struct emitter {
         return m;
     }
 
-    MIR_reg_t get_acc(u32 d) { return get(d & 1); }
-    MIR_reg_t put_acc(u32 d) { return put(d & 1); }
+    MIR_reg_t get_acc(u32 accumulator) { return get(accumulator & 1); }
+    MIR_reg_t put_acc(u32 accumulator) { return put(accumulator & 1); }
     MIR_reg_t get_data(u32 i) { return get(item_data + i); }
     MIR_reg_t put_data(u32 i) { return put(item_data + i); }
     MIR_reg_t get_r(u32 i) { return get(item_r + (i & 7)); }
@@ -1052,29 +1052,29 @@ struct emitter {
         return x.label;
     }
 
-    MIR_label_t chain_to(u32 pc, u32 c) {
+    MIR_label_t chain_to(u32 pc, u32 context_index) {
         const MIR_label_t out = exit_to(pc, after_adjust(), exit::next);
         pc &= 0xffffff;
-        if (chaining() && !vector_words && !in_rep && c != dynamic_context && pc < 0x2000) {
-            deferred.back().slot = &jit.table_for(mode_at(c)).slots[pc];
+        if (chaining() && !vector_words && !in_rep && context_index != dynamic_context && pc < 0x2000) {
+            deferred.back().slot = &jit.table_for(mode_at(context_index)).slots[pc];
             deferred.back().why = exit_why::chainable;
         }
         return out;
     }
 
-    MIR_label_t chain_to_reg(MIR_reg_t pc, u32 c) {
+    MIR_label_t chain_to_reg(MIR_reg_t pc, u32 context_index) {
         const MIR_label_t out = exit_to_reg(pc, after_adjust(), exit::next);
-        if (chaining() && !vector_words && !in_rep && c != dynamic_context) {
-            deferred.back().table = &jit.table_for(mode_at(c));
+        if (chaining() && !vector_words && !in_rep && context_index != dynamic_context) {
+            deferred.back().table = &jit.table_for(mode_at(context_index));
             deferred.back().why = exit_why::chainable;
         }
         return out;
     }
 
-    mode mode_at(u32 c) const {
-        mode m = r.key;
-        m.sr_high = f.sr_high(c);
-        m.la = (m.sr_high & sr_lf) ? f.la_of(c) : 0;
+    mode mode_at(u32 context_index) const {
+        mode m = compiled.key;
+        m.sr_high = flow.sr_high(context_index);
+        m.la = (m.sr_high & sr_lf) ? flow.la_of(context_index) : 0;
         return m;
     }
 
@@ -1086,8 +1086,8 @@ struct emitter {
     u32 part_width() const { return sixteen() ? 16 : 24; }
     i64 width_mask() const { return (static_cast<i64>(1) << alu_width()) - 1; }
     i64 part_mask() const { return (static_cast<i64>(1) << part_width()) - 1; }
-    MIR_reg_t acc(u32 d) {
-        const MIR_reg_t a = get_acc(d);
+    MIR_reg_t acc(u32 accumulator) {
+        const MIR_reg_t a = get_acc(accumulator);
         if (!sixteen()) return a;
         const MIR_reg_t v = compute(MIR_RSH, reg_op(a), int_op(48));
         emit(MIR_LSH, reg_op(v), reg_op(v), int_op(32));
@@ -1115,10 +1115,10 @@ struct emitter {
         return a;
     }
 
-    void set_acc(u32 d, MIR_reg_t v) { emit(MIR_MOV, reg_op(put_acc(d)), reg_op(image(v))); }
+    void set_acc(u32 accumulator, MIR_reg_t v) { emit(MIR_MOV, reg_op(put_acc(accumulator)), reg_op(image(v))); }
     // A 24-bit register's datum in SA mode: bits 23-8.
-    MIR_reg_t datum(MIR_reg_t r) {
-        const MIR_reg_t v = compute(MIR_URSH, reg_op(r), int_op(8));
+    MIR_reg_t datum(MIR_reg_t word) {
+        const MIR_reg_t v = compute(MIR_URSH, reg_op(word), int_op(8));
         emit(MIR_AND, reg_op(v), reg_op(v), int_op(0xffff));
         return v;
     }
@@ -1160,9 +1160,9 @@ struct emitter {
         return d;
     }
 
-    MIR_reg_t jjj_source(u32 jjj, u32 d) {
+    MIR_reg_t jjj_source(u32 jjj, u32 accumulator) {
         switch (jjj) {
-            case 0: case 1: return acc(d ^ 1);
+            case 0: case 1: return acc(accumulator ^ 1);
             case 2: return long_word(get_data(1), get_data(0));
             case 3: return long_word(get_data(3), get_data(2));
             default: return register_word(reg_op(get_data(jj_index[jjj - 4])));
@@ -1252,7 +1252,7 @@ struct emitter {
 
     // An arithmetic result: saturated in SM mode to W-8 bits by the test of bits W-1, W-8 and W-9;
     // a rounding instruction to a rounded limit.
-    void finish(u32 d, MIR_reg_t v, MIR_op_t overflow, bool has_carry, MIR_op_t carry, bool store, bool saturable, bool rounded) {
+    void finish(u32 accumulator, MIR_reg_t v, MIR_op_t overflow, bool has_carry, MIR_op_t carry, bool store, bool saturable, bool rounded) {
         MIR_reg_t value = v;
         MIR_op_t ovf = overflow;
         if (saturable && saturation_mode()) {
@@ -1275,20 +1275,20 @@ struct emitter {
             emit(MIR_MOV, reg_op(value), int_op(rounded ? max & ~part_mask() : max));
             place(fine);
         }
-        if (store) set_acc(d, value);
+        if (store) set_acc(accumulator, value);
         standard_flags(value, ovf, has_carry, carry);
     }
 
     // The MSP logical operations work on: bits 47-24, or 47-32 in SA mode.
-    MIR_reg_t msp(u32 d) {
-        const MIR_reg_t v = compute(MIR_RSH, reg_op(get_acc(d)), int_op(sixteen() ? 32 : 24));
+    MIR_reg_t msp(u32 accumulator) {
+        const MIR_reg_t v = compute(MIR_RSH, reg_op(get_acc(accumulator)), int_op(sixteen() ? 32 : 24));
         emit(MIR_AND, reg_op(v), reg_op(v), int_op(part_mask()));
         return v;
     }
 
-    void set_msp(u32 d, MIR_reg_t v) {
+    void set_msp(u32 accumulator, MIR_reg_t v) {
         const u32 at = sixteen() ? 32 : 24;
-        const MIR_reg_t a = put_acc(d);
+        const MIR_reg_t a = put_acc(accumulator);
         emit(MIR_AND, reg_op(a), reg_op(a), int_op(~(part_mask() << at)));
         const MIR_reg_t s = compute(MIR_LSH, reg_op(v), int_op(at));
         emit(MIR_OR, reg_op(a), reg_op(a), reg_op(s));
@@ -1330,8 +1330,8 @@ struct emitter {
 
     // A full accumulator onto the bus: S latched, the MSP taken at the scaled position (in SA mode a
     // 16-bit datum, sign-extended), limited (L set) when the integer portion is in use.
-    MIR_reg_t read_accumulator(u32 d) {
-        const MIR_reg_t v = acc(d);
+    MIR_reg_t read_accumulator(u32 accumulator) {
+        const MIR_reg_t v = acc(accumulator);
         latch_scaling(v);
         const MIR_reg_t lim = put_flag(flag_l);
         const MIR_reg_t out = compute(MIR_RSH, reg_op(v), int_op(scaling() == 1 ? part_width() + 1 : scaling() == 2 ? part_width() - 1 : part_width()));
@@ -1640,22 +1640,22 @@ struct emitter {
         return out;
     }
 
-    MIR_reg_t modify(u32 rn, MIR_reg_t r, MIR_reg_t offset, i64 k) {
+    MIR_reg_t modify(u32 rn, MIR_reg_t address, MIR_reg_t offset, i64 k) {
         const u32 m = key().m[rn & 7] & 0xffff;
         const MIR_op_t delta = offset ? reg_op(offset) : int_op(k);
         // In SC mode Rn and the result are 16 bits.
-        if (compat()) r = compute(MIR_AND, reg_op(r), int_op(0xffff));
+        if (compat()) address = compute(MIR_AND, reg_op(address), int_op(0xffff));
         if (m == 0xffff) {
-            const MIR_reg_t v = compute(MIR_ADD, reg_op(r), delta);
+            const MIR_reg_t v = compute(MIR_ADD, reg_op(address), delta);
             emit(MIR_AND, reg_op(v), reg_op(v), int_op(address_mask()));
             return v;
         }
         if ((m & 0xc000) == 0x8000) {
             // Multiple wrap-around: the low bits (2^k - 1) wrap, the bits above them stay.
             const u32 wrap = m & 0x3fff;
-            const MIR_reg_t v = compute(MIR_ADD, reg_op(r), delta);
+            const MIR_reg_t v = compute(MIR_ADD, reg_op(address), delta);
             emit(MIR_AND, reg_op(v), reg_op(v), int_op(wrap));
-            const MIR_reg_t high = compute(MIR_AND, reg_op(r), int_op(address_mask() & ~static_cast<i64>(wrap)));
+            const MIR_reg_t high = compute(MIR_AND, reg_op(address), int_op(address_mask() & ~static_cast<i64>(wrap)));
             emit(MIR_OR, reg_op(v), reg_op(v), reg_op(high));
             return v;
         }
@@ -1671,7 +1671,7 @@ struct emitter {
         if (!m) {
             // Reverse carry: the bit-reversed magnitude added to (or taken from) the bit-reversed
             // address, the carry running from the MSB down.
-            const MIR_reg_t reversed = bit_reverse24(r);
+            const MIR_reg_t reversed = bit_reverse24(address);
             MIR_reg_t sum;
             if (offset) {
                 emit(MIR_AND, reg_op(magnitude), reg_op(magnitude), int_op(0xffffff));
@@ -1692,8 +1692,8 @@ struct emitter {
         const u32 modulus = m + 1;
         u32 block = 1;
         while (block < modulus) block <<= 1;
-        const MIR_reg_t v = compute(MIR_ADD, reg_op(r), delta);
-        const MIR_reg_t base = compute(MIR_AND, reg_op(r), int_op(~static_cast<i64>(block - 1)));
+        const MIR_reg_t v = compute(MIR_ADD, reg_op(address), delta);
+        const MIR_reg_t base = compute(MIR_AND, reg_op(address), int_op(~static_cast<i64>(block - 1)));
         const MIR_label_t done = label();
         if (offset) {
             const MIR_reg_t within = compute(MIR_AND, reg_op(magnitude), int_op(block - 1));
@@ -1993,7 +1993,7 @@ struct emitter {
     }
 
     void alu(const alu_operation &a) {
-        const u32 d = a.d;
+        const u32 accumulator = a.accumulator;
         if (a.kind == alu_operation::form::multiply) {
             const auto &p = qqqq_pairs[a.source & 7];
             // Double Precision Multiply mode (SR.DM; not in SA mode) turns four operations into the
@@ -2003,81 +2003,81 @@ struct emitter {
                 const u32 q = a.source & 7;
                 const bool accumulate = a.flags & 2;
                 if (q == 5 && !accumulate) {
-                    multiply(d, product(p[0], p[1], true, true), a.flags, false);
+                    multiply(accumulator, product(p[0], p[1], true, true), a.flags, false);
                     return;
                 }
                 if (q == 6 && accumulate) {
-                    multiply(d, product(p[0], p[1], false, true), a.flags, false, 24);
+                    multiply(accumulator, product(p[0], p[1], false, true), a.flags, false, 24);
                     return;
                 }
                 if (q == 4 && accumulate) {
-                    multiply(d, product(p[1], p[0], false, true), a.flags, false);
+                    multiply(accumulator, product(p[1], p[0], false, true), a.flags, false);
                     return;
                 }
                 if (q == 7 && accumulate) {
-                    multiply(d, product(p[0], p[1], false, false), a.flags, true, 24);
+                    multiply(accumulator, product(p[0], p[1], false, false), a.flags, true, 24);
                     return;
                 }
             }
-            multiply(d, product(p[0], p[1], false, false), a.flags, true);
+            multiply(accumulator, product(p[0], p[1], false, false), a.flags, true);
             return;
         }
         switch (a.op) {
             case alu_op::add: case alu_op::adc: case alu_op::sub: case alu_op::sbc: case alu_op::cmp: {
                 const bool with_carry = a.op == alu_op::adc || a.op == alu_op::sbc;
-                const MIR_reg_t s = jjj_source(a.source, d);
+                const MIR_reg_t s = jjj_source(a.source, accumulator);
                 const MIR_op_t cin = with_carry ? reg_op(get_flag(flag_c)) : int_op(0);
-                const sum res = (a.op == alu_op::add || a.op == alu_op::adc) ? addw(reg_op(acc(d)), reg_op(s), cin, with_carry) : subw(reg_op(acc(d)), reg_op(s), cin, with_carry);
-                finish(d, res.value, reg_op(res.overflow), true, reg_op(res.carry), a.op != alu_op::cmp, true, false);
+                const sum res = (a.op == alu_op::add || a.op == alu_op::adc) ? addw(reg_op(acc(accumulator)), reg_op(s), cin, with_carry) : subw(reg_op(acc(accumulator)), reg_op(s), cin, with_carry);
+                finish(accumulator, res.value, reg_op(res.overflow), true, reg_op(res.carry), a.op != alu_op::cmp, true, false);
                 return;
             }
             case alu_op::tfr:
                 // The other accumulator moves as it is.
                 if (a.source < 2) {
-                    const MIR_reg_t s = get_acc(d ^ 1);
-                    emit(MIR_MOV, reg_op(put_acc(d)), reg_op(s));
-                } else set_acc(d, jjj_source(a.source, d));
+                    const MIR_reg_t s = get_acc(accumulator ^ 1);
+                    emit(MIR_MOV, reg_op(put_acc(accumulator)), reg_op(s));
+                } else set_acc(accumulator, jjj_source(a.source, accumulator));
                 return;
             case alu_op::cmpm: {
-                const MIR_reg_t s = jjj_source(a.source, d);
-                const MIR_reg_t ma = magnitude(acc(d)), ms = magnitude(s);
+                const MIR_reg_t s = jjj_source(a.source, accumulator);
+                const MIR_reg_t ma = magnitude(acc(accumulator)), ms = magnitude(s);
                 const sum res = subw(reg_op(ma), reg_op(ms), int_op(0), false);
-                finish(d, res.value, reg_op(res.overflow), true, reg_op(res.carry), false, true, false);
+                finish(accumulator, res.value, reg_op(res.overflow), true, reg_op(res.carry), false, true, false);
                 return;
             }
             case alu_op::neg: {
-                const auto [v, o] = addw_value(int_op(0), reg_op(acc(d)), true);
-                finish(d, v, reg_op(o), false, int_op(0), true, true, false);
+                const auto [v, o] = addw_value(int_op(0), reg_op(acc(accumulator)), true);
+                finish(accumulator, v, reg_op(o), false, int_op(0), true, true, false);
                 return;
             }
             case alu_op::abs: {
-                const MIR_reg_t v = acc(d), value = mov(reg_op(v)), overflow = mov(int_op(0));
+                const MIR_reg_t v = acc(accumulator), value = mov(reg_op(v)), overflow = mov(int_op(0));
                 const MIR_label_t done = label();
                 branch(MIR_BGE, done, reg_op(v), int_op(0));
                 const auto [nv, no] = addw_value(int_op(0), reg_op(v), true);
                 emit(MIR_MOV, reg_op(value), reg_op(nv));
                 emit(MIR_MOV, reg_op(overflow), reg_op(no));
                 place(done);
-                finish(d, value, reg_op(overflow), false, int_op(0), true, true, false);
+                finish(accumulator, value, reg_op(overflow), false, int_op(0), true, true, false);
                 return;
             }
-            case alu_op::clr: emit(MIR_MOV, reg_op(put_acc(d)), int_op(0)); standard_flags(mov(int_op(0)), int_op(0), false, int_op(0)); return;
-            case alu_op::tst: standard_flags(acc(d), int_op(0), false, int_op(0)); return;
+            case alu_op::clr: emit(MIR_MOV, reg_op(put_acc(accumulator)), int_op(0)); standard_flags(mov(int_op(0)), int_op(0), false, int_op(0)); return;
+            case alu_op::tst: standard_flags(acc(accumulator), int_op(0), false, int_op(0)); return;
             case alu_op::rnd: {
-                const auto [x, o] = round_value(acc(d));
-                finish(d, x, reg_op(o), false, int_op(0), true, true, true);
+                const auto [x, o] = round_value(acc(accumulator));
+                finish(accumulator, x, reg_op(o), false, int_op(0), true, true, true);
                 return;
             }
             case alu_op::addr: case alu_op::subr: {
-                const MIR_reg_t half = compute(MIR_RSH, reg_op(acc(d)), int_op(1));
-                const MIR_reg_t other = acc(d ^ 1);
+                const MIR_reg_t half = compute(MIR_RSH, reg_op(acc(accumulator)), int_op(1));
+                const MIR_reg_t other = acc(accumulator ^ 1);
                 const sum res = a.op == alu_op::addr ? addw(reg_op(half), reg_op(other), int_op(0), false) : subw(reg_op(half), reg_op(other), int_op(0), false);
-                finish(d, res.value, reg_op(res.overflow), true, reg_op(res.carry), true, true, false);
+                finish(accumulator, res.value, reg_op(res.overflow), true, reg_op(res.carry), true, true, false);
                 return;
             }
             case alu_op::addl: case alu_op::subl: {
                 // 2D +- S: V also when the shift changes the MSB.
-                const MIR_reg_t v = acc(d), other = acc(d ^ 1);
+                const MIR_reg_t v = acc(accumulator), other = acc(accumulator ^ 1);
                 const MIR_reg_t twice = compute(MIR_LSH, reg_op(v), int_op(1));
                 emit(MIR_LSH, reg_op(twice), reg_op(twice), int_op(64 - alu_width()));
                 emit(MIR_RSH, reg_op(twice), reg_op(twice), int_op(64 - alu_width()));
@@ -2086,15 +2086,15 @@ struct emitter {
                 emit(MIR_AND, reg_op(top), reg_op(top), int_op(1));
                 const sum res = a.op == alu_op::addl ? addw(reg_op(twice), reg_op(other), int_op(0), false) : subw(reg_op(twice), reg_op(other), int_op(0), false);
                 emit(MIR_OR, reg_op(res.overflow), reg_op(res.overflow), reg_op(top));
-                finish(d, res.value, reg_op(res.overflow), true, reg_op(res.carry), true, true, false);
+                finish(accumulator, res.value, reg_op(res.overflow), true, reg_op(res.carry), true, true, false);
                 return;
             }
-            case alu_op::asl: shift_left(d, acc(d), 1); return;
-            case alu_op::asr: shift_right(d, acc(d), 1); return;
-            case alu_op::lsl: logical_shift(d, true, 1); return;
-            case alu_op::lsr: logical_shift(d, false, 1); return;
+            case alu_op::asl: shift_left(accumulator, acc(accumulator), 1); return;
+            case alu_op::asr: shift_right(accumulator, acc(accumulator), 1); return;
+            case alu_op::lsl: logical_shift(accumulator, true, 1); return;
+            case alu_op::lsr: logical_shift(accumulator, false, 1); return;
             case alu_op::rol: case alu_op::ror: {
-                const MIR_reg_t v = msp(d), cin = get_flag(flag_c);
+                const MIR_reg_t v = msp(accumulator), cin = get_flag(flag_c);
                 const bool left_ = a.op == alu_op::rol;
                 const MIR_reg_t carry = left_ ? compute(MIR_URSH, reg_op(v), int_op(part_width() - 1)) : compute(MIR_AND, reg_op(v), int_op(1));
                 if (left_) emit(MIR_AND, reg_op(carry), reg_op(carry), int_op(1));
@@ -2108,24 +2108,24 @@ struct emitter {
                     const MIR_reg_t c = compute(MIR_LSH, reg_op(cin), int_op(part_width() - 1));
                     emit(MIR_OR, reg_op(result), reg_op(result), reg_op(c));
                 }
-                set_msp(d, result);
+                set_msp(accumulator, result);
                 logic_flags(result);
                 emit(MIR_MOV, reg_op(put_flag(flag_c)), reg_op(carry));
                 return;
             }
             case alu_op::and_: case alu_op::or_: case alu_op::eor: {
                 // A register's word (its datum in SA mode) with the MSP.
-                const MIR_reg_t r = get_data(jj_index[a.source & 3]), s = sixteen() ? datum(r) : r, v = msp(d);
+                const MIR_reg_t register_word = get_data(jj_index[a.source & 3]), s = sixteen() ? datum(register_word) : register_word, v = msp(accumulator);
                 const MIR_reg_t result = compute(a.op == alu_op::and_ ? MIR_AND : a.op == alu_op::or_ ? MIR_OR : MIR_XOR, reg_op(v), reg_op(s));
                 emit(MIR_AND, reg_op(result), reg_op(result), int_op(part_mask()));
-                set_msp(d, result);
+                set_msp(accumulator, result);
                 logic_flags(result);
                 return;
             }
             case alu_op::not_: {
-                const MIR_reg_t v = msp(d);
+                const MIR_reg_t v = msp(accumulator);
                 const MIR_reg_t result = compute(MIR_XOR, reg_op(v), int_op(part_mask()));
-                set_msp(d, result);
+                set_msp(accumulator, result);
                 logic_flags(result);
                 return;
             }
@@ -2151,11 +2151,11 @@ struct emitter {
 
     // ASL/ASR by a constant (the bit-field unit, no saturation): V when bit W-1 changes during the
     // shift, C the last bit out (none for a zero count).
-    void shift_left(u32 d, MIR_reg_t source, u32 count, bool c_affected = true) {
+    void shift_left(u32 accumulator, MIR_reg_t source, u32 count, bool c_affected = true) {
         const u32 w = alu_width();
         if (!count) {
             const MIR_reg_t v = mov(reg_op(source));
-            set_acc(d, v);
+            set_acc(accumulator, v);
             standard_flags(v, int_op(0), c_affected, int_op(0));
             return;
         }
@@ -2175,11 +2175,11 @@ struct emitter {
             const MIR_reg_t s = compute(MIR_ADD, reg_op(source), int_op(1));
             overflow = compute(MIR_UGT, reg_op(s), int_op(1));
         }
-        set_acc(d, result);
+        set_acc(accumulator, result);
         standard_flags(result, reg_op(overflow), c_affected, reg_op(carry));
     }
 
-    void shift_right(u32 d, MIR_reg_t source, u32 count, bool c_affected = true) {
+    void shift_right(u32 accumulator, MIR_reg_t source, u32 count, bool c_affected = true) {
         const MIR_reg_t result = compute(MIR_RSH, reg_op(source), int_op(std::min(count, 63u)));
         MIR_reg_t carry;
         if (!count) carry = mov(int_op(0));
@@ -2187,14 +2187,14 @@ struct emitter {
             carry = compute(MIR_URSH, reg_op(source), int_op(count - 1));
             emit(MIR_AND, reg_op(carry), reg_op(carry), int_op(1));
         } else carry = compute(MIR_URSH, reg_op(source), int_op(63));
-        set_acc(d, result);
+        set_acc(accumulator, result);
         standard_flags(result, int_op(0), c_affected, reg_op(carry));
     }
 
     // LSL/LSR on the MSP (a part's bits): zeros enter, C the last bit out.
-    void logical_shift(u32 d, bool left_, u32 count) {
+    void logical_shift(u32 accumulator, bool left_, u32 count) {
         const u32 p = part_width();
-        const MIR_reg_t v = msp(d);
+        const MIR_reg_t v = msp(accumulator);
         const MIR_reg_t carry = mov(int_op(0));
         if (count && count <= p) {
             emit(MIR_URSH, reg_op(carry), reg_op(v), int_op(left_ ? p - count : count - 1));
@@ -2207,14 +2207,14 @@ struct emitter {
                 emit(MIR_AND, reg_op(result), reg_op(result), int_op(part_mask()));
             } else result = compute(MIR_URSH, reg_op(v), int_op(count));
         } else result = mov(int_op(0));
-        set_msp(d, result);
+        set_msp(accumulator, result);
         logic_flags(result);
         emit(MIR_MOV, reg_op(put_flag(flag_c)), reg_op(carry));
     }
 
     // ASL: V when the bits shifted through bit W-1 are not all the sign, C the last bit out (none
     // for a zero count).
-    void shift_left_by(u32 d, MIR_reg_t source, MIR_reg_t count, bool c_affected) {
+    void shift_left_by(u32 accumulator, MIR_reg_t source, MIR_reg_t count, bool c_affected) {
         const u32 w = alu_width();
         const MIR_reg_t moved = compute(MIR_LSH, reg_op(source), reg_op(count));
         const MIR_reg_t result = compute(MIR_LSH, reg_op(moved), int_op(64 - w));
@@ -2232,23 +2232,23 @@ struct emitter {
         emit(MIR_AND, reg_op(carry), reg_op(carry), int_op(1));
         const MIR_reg_t moved_any = compute(MIR_NE, reg_op(count), int_op(0));
         emit(MIR_AND, reg_op(carry), reg_op(carry), reg_op(moved_any));
-        set_acc(d, result);
+        set_acc(accumulator, result);
         standard_flags(result, reg_op(overflow), c_affected, reg_op(carry));
     }
 
     // ASR: C the last bit out (the sign past bit W-1, none for a zero count); never V.
-    void shift_right_by(u32 d, MIR_reg_t source, MIR_reg_t count, bool c_affected) {
+    void shift_right_by(u32 accumulator, MIR_reg_t source, MIR_reg_t count, bool c_affected) {
         const MIR_reg_t result = compute(MIR_RSH, reg_op(source), reg_op(count));
         const MIR_reg_t carry = compute(MIR_LSH, reg_op(source), int_op(1));
         emit(MIR_RSH, reg_op(carry), reg_op(carry), reg_op(count));
         emit(MIR_AND, reg_op(carry), reg_op(carry), int_op(1));
-        set_acc(d, result);
+        set_acc(accumulator, result);
         standard_flags(result, int_op(0), c_affected, reg_op(carry));
     }
 
     // LSL/LSR on the MSP: zeros enter, C the last bit out (none for a zero count or past the part).
-    void logical_shift_by(u32 d, bool left_, MIR_reg_t count) {
-        const MIR_reg_t v = msp(d);
+    void logical_shift_by(u32 accumulator, bool left_, MIR_reg_t count) {
+        const MIR_reg_t v = msp(accumulator);
         MIR_reg_t result, carry;
         if (left_) {
             const MIR_reg_t moved = compute(MIR_LSH, reg_op(v), reg_op(count));
@@ -2261,7 +2261,7 @@ struct emitter {
             carry = compute(MIR_AND, reg_op(moved), int_op(1));
             result = compute(MIR_URSH, reg_op(moved), int_op(1));
         }
-        set_msp(d, result);
+        set_msp(accumulator, result);
         logic_flags(result);
         emit(MIR_MOV, reg_op(put_flag(flag_c)), reg_op(carry));
     }
@@ -2284,8 +2284,8 @@ struct emitter {
     }
 
     // A six-bit count or field of a register's word, from its datum in SA mode.
-    MIR_reg_t control_field(MIR_reg_t r, u32 low) {
-        const MIR_reg_t v = compute(MIR_URSH, reg_op(r), int_op((sixteen() ? 8 : 0) + low));
+    MIR_reg_t control_field(MIR_reg_t word, u32 low) {
+        const MIR_reg_t v = compute(MIR_URSH, reg_op(word), int_op((sixteen() ? 8 : 0) + low));
         emit(MIR_AND, reg_op(v), reg_op(v), int_op(63));
         return v;
     }
@@ -2296,14 +2296,14 @@ struct emitter {
     void emit_norm(const instruction &ins) {
         const u32 rn = ins.a & 7, d = ins.b & 1;
         const MIR_reg_t e = flag_E(get_flag(flag_e)), u = flag_U(get_flag(flag_e)), z = mov(reg_op(get_flag(flag_z)));
-        const MIR_reg_t r = get_r(rn), source = acc(d);
+        const MIR_reg_t address = get_r(rn), source = acc(d);
         const MIR_label_t right = label(), done = label();
         branch(MIR_BNE, right, reg_op(e), int_op(0));
         branch(MIR_BEQ, done, reg_op(u), int_op(0));
         branch(MIR_BNE, done, reg_op(z), int_op(0));
         if (!agu(rn)) fault(core::fault::mode);
         else {
-            const MIR_reg_t v = modify(rn, r, 0, -1);
+            const MIR_reg_t v = modify(rn, address, 0, -1);
             shift_left(d, source, 1, false);
             emit(MIR_MOV, reg_op(put_r(rn)), reg_op(v));
         }
@@ -2311,7 +2311,7 @@ struct emitter {
         place(right);
         if (!agu(rn)) fault(core::fault::mode);
         else {
-            const MIR_reg_t v = modify(rn, r, 0, 1);
+            const MIR_reg_t v = modify(rn, address, 0, 1);
             shift_right(d, source, 1, false);
             emit(MIR_MOV, reg_op(put_r(rn)), reg_op(v));
         }
@@ -2406,25 +2406,25 @@ struct emitter {
     struct bit_field { MIR_reg_t width, offset, mask; };
     bit_field field_control(const instruction &ins) {
         const MIR_reg_t control = (ins.flags & 2) ? mov(int_op(ins.imm & 0xffffff)) : sss_register(ins.a);
-        bit_field f;
-        f.width = control_field(control, 12);
-        f.offset = control_field(control, 0);
-        f.mask = mov(int_op(1));
-        emit(MIR_LSH, reg_op(f.mask), reg_op(f.mask), reg_op(f.width));
-        emit(MIR_SUB, reg_op(f.mask), reg_op(f.mask), int_op(1));
-        return f;
+        bit_field layout;
+        layout.width = control_field(control, 12);
+        layout.offset = control_field(control, 0);
+        layout.mask = mov(int_op(1));
+        emit(MIR_LSH, reg_op(layout.mask), reg_op(layout.mask), reg_op(layout.width));
+        emit(MIR_SUB, reg_op(layout.mask), reg_op(layout.mask), int_op(1));
+        return layout;
     }
 
     // EXTRACT(U) S2 field into D, right-aligned, sign- or zero-extended. C and V cleared.
     void emit_extract(const instruction &ins) {
-        const bit_field f = field_control(ins);
+        const bit_field layout = field_control(ins);
         const MIR_reg_t field = compute(MIR_AND, reg_op(acc(ins.c & 1)), int_op(width_mask()));
-        emit(MIR_URSH, reg_op(field), reg_op(field), reg_op(f.offset));
-        emit(MIR_AND, reg_op(field), reg_op(field), reg_op(f.mask));
+        emit(MIR_URSH, reg_op(field), reg_op(field), reg_op(layout.offset));
+        emit(MIR_AND, reg_op(field), reg_op(field), reg_op(layout.mask));
         if (!(ins.flags & 1)) {
             // Signed: the field's top bit extends it (an empty field stays zero).
             const MIR_reg_t up = mov(int_op(64));
-            emit(MIR_SUB, reg_op(up), reg_op(up), reg_op(f.width));
+            emit(MIR_SUB, reg_op(up), reg_op(up), reg_op(layout.width));
             emit(MIR_LSH, reg_op(field), reg_op(field), reg_op(up));
             emit(MIR_RSH, reg_op(field), reg_op(field), reg_op(up));
         }
@@ -2436,12 +2436,12 @@ struct emitter {
     // INSERT: S1's low bits placed at the offset in D, D's other bits kept. C and V cleared. In SA
     // mode the word is the datum and the offset carries a bias of 16 (a negative place shifts right).
     void emit_insert(const instruction &ins) {
-        const bit_field f = field_control(ins);
+        const bit_field layout = field_control(ins);
         const MIR_reg_t raw = qqq_register(ins.c);
-        const MIR_reg_t placed = compute(MIR_AND, reg_op(sixteen() ? datum(raw) : raw), reg_op(f.mask));
-        const MIR_reg_t place_mask = mov(reg_op(f.mask));
+        const MIR_reg_t placed = compute(MIR_AND, reg_op(sixteen() ? datum(raw) : raw), reg_op(layout.mask));
+        const MIR_reg_t place_mask = mov(reg_op(layout.mask));
         if (sixteen()) {
-            const MIR_reg_t place = compute(MIR_SUB, reg_op(f.offset), int_op(16));
+            const MIR_reg_t place = compute(MIR_SUB, reg_op(layout.offset), int_op(16));
             const MIR_reg_t negative = compute(MIR_LT, reg_op(place), int_op(0)), all = temp();
             emit(MIR_NEG, reg_op(all), reg_op(negative));
             const MIR_reg_t right = temp();
@@ -2454,8 +2454,8 @@ struct emitter {
                 emit(MIR_URSH, reg_op(v), reg_op(v), reg_op(right));
             }
         } else {
-            emit(MIR_LSH, reg_op(placed), reg_op(placed), reg_op(f.offset));
-            emit(MIR_LSH, reg_op(place_mask), reg_op(place_mask), reg_op(f.offset));
+            emit(MIR_LSH, reg_op(placed), reg_op(placed), reg_op(layout.offset));
+            emit(MIR_LSH, reg_op(place_mask), reg_op(place_mask), reg_op(layout.offset));
         }
         emit(MIR_AND, reg_op(place_mask), reg_op(place_mask), int_op(width_mask()));
         const MIR_reg_t kept = compute(MIR_XOR, reg_op(place_mask), int_op(-1));
@@ -2469,7 +2469,7 @@ struct emitter {
     }
 
     // MPY/MAC/MPYR/MACR: C is unaffected. DMAC shifts the accumulator right by a part first.
-    void multiply(u32 d, MIR_reg_t product, u32 flags, bool saturable, u32 accumulate_shift = 0) {
+    void multiply(u32 accumulator, MIR_reg_t product, u32 flags, bool saturable, u32 accumulate_shift = 0) {
         MIR_reg_t prod = product;
         if (flags & 4) {
             prod = temp();
@@ -2478,7 +2478,7 @@ struct emitter {
         MIR_reg_t value = prod;
         const MIR_reg_t overflow = mov(int_op(0));
         if (flags & 2) {
-            MIR_reg_t a = acc(d);
+            MIR_reg_t a = acc(accumulator);
             if (accumulate_shift) a = compute(MIR_RSH, reg_op(a), int_op(accumulate_shift));
             const auto [v, o] = addw_value(reg_op(a), reg_op(prod));
             value = v;
@@ -2489,7 +2489,7 @@ struct emitter {
             value = x;
             emit(MIR_OR, reg_op(overflow), reg_op(overflow), reg_op(o));
         }
-        finish(d, value, reg_op(overflow), false, int_op(0), true, saturable, flags & 1);
+        finish(accumulator, value, reg_op(overflow), false, int_op(0), true, saturable, flags & 1);
     }
 
     // A multiplier input from X0, X1, Y0, Y1: its datum in SA mode.
@@ -2561,8 +2561,8 @@ struct emitter {
 
     // A full accumulator onto both buses (48 bits, 32 in SA mode): S latched as for one word, the
     // value limited (L set) when its integer portion is in use, shifted by the scaling mode.
-    void read_accumulator_long(u32 d, MIR_reg_t &high, MIR_reg_t &low) {
-        const MIR_reg_t v = acc(d);
+    void read_accumulator_long(u32 accumulator, MIR_reg_t &high, MIR_reg_t &low) {
+        const MIR_reg_t v = acc(accumulator);
         latch_scaling(v);
         const MIR_reg_t lim = put_flag(flag_l);
         const MIR_reg_t scaled = scaling() == 1 ? compute(MIR_RSH, reg_op(v), int_op(1)) : scaling() == 2 ? compute(MIR_LSH, reg_op(v), int_op(1)) : mov(reg_op(v));
@@ -2596,7 +2596,7 @@ struct emitter {
     // The L: pairs (table 12-15): A10, B10, X, Y, A, B, AB, BA; high is the X word, low the Y word.
     // In SA mode the registers' parts move their data.
     void read_long(u32 lll, MIR_reg_t &high, MIR_reg_t &low) {
-        const auto word = [&](MIR_reg_t r) { return sixteen() ? datum(r) : mov(reg_op(r)); };
+        const auto word = [&](MIR_reg_t value) { return sixteen() ? datum(value) : mov(reg_op(value)); };
         switch (lll & 7) {
             case 0: case 1: high = msp(lll & 1); low = sixteen() ? datum(get_acc(lll & 1)) : compute(MIR_AND, reg_op(get_acc(lll & 1)), int_op(0xffffff)); return;
             case 2: high = word(get_data(1)); low = word(get_data(0)); return;
@@ -3009,7 +3009,7 @@ struct emitter {
 
     void leave_for(const node &n, MIR_reg_t next, bool same_mode = false) {
         flush();
-        if (f.in_loop(n.ctx) || vector_words) {
+        if (flow.in_loop(n.ctx) || vector_words) {
             const MIR_label_t other = label();
             branch(MIR_BNE, other, reg_op(next), int_op((n.pc + n.ins.words) & 0xffffff));
             leave_after_instruction(n);
@@ -3065,7 +3065,7 @@ struct emitter {
     void emit_enddo(const node &n) {
         if (loop_active) loop_broken = true;
         flush();
-        const MIR_reg_t raised = end_loop_status(f.top_loop(n.ctx));
+        const MIR_reg_t raised = end_loop_status(flow.top_loop(n.ctx));
         if (n.ctx_after == dynamic_context) {
             leave_after_instruction(n);
             return;
@@ -3086,8 +3086,8 @@ struct emitter {
         flush();
         const MIR_label_t stay = label();
         if (ins.condition < 16) branch_if_zero(stay, reg_op(condition(ins.condition)));
-        if (f.top_loop(n.ctx)) {
-            const u32 next = (f.contexts[n.ctx].frames.back().last + 1) & 0xffffff;
+        if (flow.top_loop(n.ctx)) {
+            const u32 next = (flow.contexts[n.ctx].frames.back().last + 1) & 0xffffff;
             const MIR_reg_t raised = end_loop_status(true);
             if (next == ft) leave_after_instruction(n);
             else {
@@ -3095,7 +3095,7 @@ struct emitter {
                 branch_if_zero(go_on, reg_op(raised));
                 jmp(exit_to(next, after_adjust(), exit::next));
                 place(go_on);
-                go(next, f.pop(n.ctx), false);
+                go(next, flow.pop(n.ctx), false);
             }
         } else {
             const MIR_reg_t next = mov(mem32(o_la));
@@ -3114,8 +3114,8 @@ struct emitter {
         else write_operand(ins.at, 2, register_value(ins.a));
     }
 
-    const node &N(u32 i) const { return f.nodes[i]; }
-    void go(u32 pc, u32 c, bool leave) {
+    const node &N(u32 i) const { return flow.nodes[i]; }
+    void go(u32 pc, u32 context_index, bool leave) {
         pc &= 0xffffff;
         if (vector_words) {
             // A vector word's change of flow ends the fast interrupt, unless it is to the next word.
@@ -3124,11 +3124,11 @@ struct emitter {
             return;
         }
         if (!leave) {
-            for (u32 k = 0; k < 2; ++k) if (trace_label[k] && pc == trace_pc[k] && c == trace_ctx[k]) {
+            for (u32 k = 0; k < 2; ++k) if (trace_label[k] && pc == trace_pc[k] && context_index == trace_ctx[k]) {
                 jmp(trace_label[k]);
                 return;
             }
-            if (auto it = f.at.find({pc, c}); it != f.at.end() && N(it->second).block != ~0u) {
+            if (auto it = flow.at.find({pc, context_index}); it != flow.at.end() && N(it->second).block != ~0u) {
                 const node &to = N(it->second);
                 const block &b = blocks[to.block];
                 if (to.index == 0) {
@@ -3150,7 +3150,7 @@ struct emitter {
             }
         }
         if (!leave) {
-            jmp(chain_to(pc, c));
+            jmp(chain_to(pc, context_index));
             return;
         }
         jmp(exit_to(pc, after_adjust(), exit::next));
@@ -3169,15 +3169,15 @@ struct emitter {
             return;
         }
         const u32 c = n.ctx_after;
-        if (!(f.in_loop(c) && ft == ((f.la_of(c) + 1) & 0xffffff))) {
+        if (!(flow.in_loop(c) && ft == ((flow.la_of(c) + 1) & 0xffffff))) {
             go(ft, c, leave);
             return;
         }
-        if (f.top_call(c)) {
+        if (flow.top_call(c)) {
             leave_after_instruction(n);
             return;
         }
-        const auto &loops = f.contexts[c].frames;
+        const auto &loops = flow.contexts[c].frames;
         const auto step_back = [&](MIR_reg_t count) {
             emit(MIR_SUB, reg_op(count), reg_op(count), int_op(1));
             emit(MIR_AND, reg_op(count), reg_op(count), int_op(address_mask()));
@@ -3193,13 +3193,13 @@ struct emitter {
                 const MIR_reg_t top = mov(mem32(o_stack, sp, 8));
                 if (!leave) {
                     const MIR_label_t other = label();
-                    branch(MIR_BNE, other, reg_op(top), int_op(f.ext_top));
+                    branch(MIR_BNE, other, reg_op(top), int_op(flow.ext_top));
                     jmp(loop_head);
                     place(other);
                 }
                 jmp(leave ? exit_to_reg(top, after_adjust(), exit::next) : chain_to_reg(top, c));
             };
-            if (f.ext_fv) {
+            if (flow.ext_fv) {
                 back();
                 return;
             }
@@ -3210,7 +3210,7 @@ struct emitter {
             const u32 carried = dirty;
             dirty = 0;
             end_loop_call(n);
-            jmp(exit_to(f.ext_la + 1, after_adjust(), exit::next));
+            jmp(exit_to(flow.ext_la + 1, after_adjust(), exit::next));
             dirty = carried;
             patching = true;
             place(again);
@@ -3224,22 +3224,22 @@ struct emitter {
                 const MIR_reg_t sp = mov(mem32(o_sp));
                 emit(MIR_AND, reg_op(sp), reg_op(sp), int_op(15));
                 const MIR_reg_t top = mov(mem32(o_stack, sp, 8));
-                if (f.ext_top && !leave) {
+                if (flow.ext_top && !leave) {
                     const MIR_label_t other = label();
-                    branch(MIR_BNE, other, reg_op(top), int_op(f.ext_top));
-                    go(f.ext_top, c, false);
+                    branch(MIR_BNE, other, reg_op(top), int_op(flow.ext_top));
+                    go(flow.ext_top, c, false);
                     place(other);
                 }
                 jmp(leave ? exit_to_reg(top, after_adjust(), exit::next) : chain_to_reg(top, c));
             };
-            if (f.ext_fv) {
+            if (flow.ext_fv) {
                 back_to_top();
                 return;
             }
             const MIR_label_t again = label();
             branch(MIR_BNE, again, loop_count(count), int_op(1));
             end_loop_call(n);
-            jmp(exit_to(f.ext_la + 1, after_adjust(), exit::next));
+            jmp(exit_to(flow.ext_la + 1, after_adjust(), exit::next));
             place(again);
             back_to_top();
             return;
@@ -3264,7 +3264,7 @@ struct emitter {
             const u32 carried = dirty;
             dirty = 0;
             end_loop_call(n, true);
-            go(l.last + 1, f.pop(c), leave);
+            go(l.last + 1, flow.pop(c), leave);
             dirty = carried;
             patching = true;
             place(again);
@@ -3279,7 +3279,7 @@ struct emitter {
         const MIR_label_t again = label();
         branch(MIR_BNE, again, loop_count(count), int_op(1));
         end_loop_call(n, true);
-        go(l.last + 1, f.pop(c), leave);
+        go(l.last + 1, flow.pop(c), leave);
         place(again);
         step_back(count);
         go(l.top, c, leave);
@@ -3830,7 +3830,7 @@ struct emitter {
             default:
                 if (n.static_mode) {
                     const MIR_reg_t sr = compute(MIR_AND, reg_op(mov(mem32(o_sr))), int_op(0xff));
-                    emit(MIR_OR, reg_op(sr), reg_op(sr), int_op(static_cast<i64>(f.sr_high(n.ctx_after))));
+                    emit(MIR_OR, reg_op(sr), reg_op(sr), int_op(static_cast<i64>(flow.sr_high(n.ctx_after))));
                     emit(MIR_MOV, mem32(o_sr), reg_op(sr));
                 } else {
                     begin_staging();
@@ -3939,8 +3939,8 @@ struct emitter {
     }
 
     static constexpr u32 max_trace = 8;
-    bool traceable(const node &x, u32 c) const {
-        if (x.ctx != c || x.ctx_after != c || x.rep || x.mode_change || x.m_guard || x.static_mode || x.stop != core::fault::none ||
+    bool traceable(const node &x, u32 context_index) const {
+        if (x.ctx != context_index || x.ctx_after != context_index || x.rep || x.mode_change || x.m_guard || x.static_mode || x.stop != core::fault::none ||
            x.leaves_after || x.body_stop != core::fault::none || x.callee_ctx != ~0u || x.return_ctx != ~0u) return false;
         switch (x.ins.kind) {
             case op::jump: case op::branch: case op::bit_branch: case op::rts: case op::rti: case op::do_loop:
@@ -3958,16 +3958,16 @@ struct emitter {
         }
         if (is_call(n.ins) || (n.ins.kind != op::bit_branch && n.ins.a)) return {};
         const u32 c = n.ctx;
-        if (n.ctx_after != c || c == dynamic_context || !f.in_loop(c) || f.top_call(c)) return {};
-        const frame *l = f.loop_of(c);
-        const u32 top = l ? l->top : f.ext_top, la = l ? l->last : f.ext_la;
-        const node &head = f.nodes[b.nodes.front()];
+        if (n.ctx_after != c || c == dynamic_context || !flow.in_loop(c) || flow.top_call(c)) return {};
+        const frame *l = flow.loop_of(c);
+        const u32 top = l ? l->top : flow.ext_top, la = l ? l->last : flow.ext_la;
+        const node &head = flow.nodes[b.nodes.front()];
         if (head.pc != top || head.ctx != c) return {};
         std::array<std::vector<u32>, 2> runs;
         for (u32 k = 0; k < 2; ++k) {
             auto &run = runs[k];
             for (u32 at = n.succ[k];;) {
-                const node &x = f.nodes[at];
+                const node &x = flow.nodes[at];
                 if (!traceable(x, c) || run.size() >= max_trace) {
                     run.clear();
                     break;
@@ -3984,13 +3984,13 @@ struct emitter {
         return runs;
     }
 
-    bool plain_head(const block &b, u32 c) const {
-        for (u32 i = 0; i + 1 < b.nodes.size(); ++i) if (!traceable(f.nodes[b.nodes[i]], c)) return false;
+    bool plain_head(const block &b, u32 context_index) const {
+        for (u32 i = 0; i + 1 < b.nodes.size(); ++i) if (!traceable(flow.nodes[b.nodes[i]], context_index)) return false;
         return true;
     }
 
     void form_blocks() {
-        auto &nodes = f.nodes;
+        auto &nodes = flow.nodes;
         for (u32 i = 0; i < nodes.size(); ++i) for (u32 s : nodes[i].succ) {
             ++nodes[s].preds;
             if (nodes[i].sequential) ++nodes[s].seq_preds;
@@ -4009,7 +4009,7 @@ struct emitter {
                 const node &n = nodes[at_node];
                 if (!n.sequential && b.nodes.size() < max_block) {
                     const auto runs = trace_successor(b, n);
-                    const bool both = diamonds(r.pc) && !runs[0].empty() && !runs[1].empty() && plain_head(b, n.ctx) &&
+                    const bool both = diamonds(compiled.pc) && !runs[0].empty() && !runs[1].empty() && plain_head(b, n.ctx) &&
                                     b.nodes.size() + runs[0].size() + runs[1].size() <= max_block;
                     const auto &one = !runs[0].empty() ? runs[0] : runs[1];
                     if (both || (!one.empty() && b.nodes.size() + one.size() <= max_block)) {
@@ -4020,8 +4020,8 @@ struct emitter {
                             b.trace_split = static_cast<u32>(b.nodes.size());
                             b.nodes.insert(b.nodes.end(), runs[1].begin(), runs[1].end());
                             if (const char *v = std::getenv("EMUSYNE_DSP_JIT_DIAMOND_LOG"); v && *v == '1') {
-                                std::fprintf(stderr, "[dsp-jit] diamond in region %04x (%s, sr %06x):\n", r.pc,
-                                             dsp.model == kind::general ? "GP" : "EP", r.key.sr_high);
+                                std::fprintf(stderr, "[dsp-jit] diamond in region %04x (%s, sr %06x):\n", compiled.pc,
+                                             dsp.model == kind::general ? "GP" : "EP", compiled.key.sr_high);
                                 for (u32 k = 0; k < b.nodes.size(); ++k) {
                                     const node &x = nodes[b.nodes[k]];
                                     std::fprintf(stderr, "    %s %04x  %s\n", k <= b.trace_at ? "head" : k < b.trace_split ? "A   " : "B   ",
@@ -4053,7 +4053,7 @@ struct emitter {
             for (u32 i : b.nodes) {
                 const node &n = nodes[i];
                 const instruction &ins = n.ins;
-                if (f.in_loop(n.ctx) && ((n.pc + ins.words) & 0xffffff) == ((f.la_of(n.ctx) + 1) & 0xffffff)) return false;
+                if (flow.in_loop(n.ctx) && ((n.pc + ins.words) & 0xffffff) == ((flow.la_of(n.ctx) + 1) & 0xffffff)) return false;
                 if (ins.kind == op::nop) continue;
                 if (ins.kind != op::bit_branch || is_call(ins) || ins.at.mode != operand::absolute || ins.c != 0 ||
                    !is_peripheral(ins.at.value & 0xffffff) || !peripheral_readable(dsp.model, ins.at.value & 0xffffff)) return false;
@@ -4100,8 +4100,8 @@ struct emitter {
         std::vector<u8> state(blocks.size());
         std::function<void(u32)> walk = [&](u32 bi) {
             state[bi] = 1;
-            for (u32 s : f.nodes[blocks[bi].nodes.back()].succ) {
-                const u32 to = f.nodes[s].block;
+            for (u32 s : flow.nodes[blocks[bi].nodes.back()].succ) {
+                const u32 to = flow.nodes[s].block;
                 if (to == ~0u) continue;
                 if (state[to] == 1) head[to] = true;
                 else if (!state[to]) walk(to);
@@ -4113,32 +4113,32 @@ struct emitter {
     }
 
     bool self_loop(const block &b) const {
-        const node &first = f.nodes[b.nodes.front()], &last = f.nodes[b.nodes.back()];
+        const node &first = flow.nodes[b.nodes.front()], &last = flow.nodes[b.nodes.back()];
         switch (last.ins.kind) {
             case op::jump: case op::branch: case op::bit_branch: case op::rts: case op::do_loop: case op::enddo: case op::brk:
                 return false;
             default: break;
         }
         const u32 c = last.ctx_after;
-        if (c == dynamic_context || c != first.ctx || f.top_call(c)) return false;
-        if (f.contexts[c].frames.empty())
-            return f.ext_lf && f.ext_top == first.pc && ((last.pc + last.ins.words) & 0xffffff) == ((f.ext_la + 1) & 0xffffff);
-        const frame &l = f.contexts[c].frames.back();
+        if (c == dynamic_context || c != first.ctx || flow.top_call(c)) return false;
+        if (flow.contexts[c].frames.empty())
+            return flow.ext_lf && flow.ext_top == first.pc && ((last.pc + last.ins.words) & 0xffffff) == ((flow.ext_la + 1) & 0xffffff);
+        const frame &l = flow.contexts[c].frames.back();
         return l.top == first.pc && ((last.pc + last.ins.words) & 0xffffff) == ((l.last + 1) & 0xffffff);
     }
 
     void make_entries() {
         for (u32 bi = 0; bi < blocks.size(); ++bi) {
             auto &b = blocks[bi];
-            const node &n = f.nodes[b.nodes[0]];
+            const node &n = flow.nodes[b.nodes[0]];
             auto e = std::make_unique<entry>();
-            e->owner = &r;
+            e->owner = &compiled;
             e->pc = n.pc;
-            e->index = static_cast<u32>(r.entries.size());
-            e->key = r.key;
-            e->key.sr_high = f.sr_high(n.ctx);
-            e->key.la = (e->key.sr_high & sr_lf) ? f.la_of(n.ctx) : 0;
-            const auto &frames = f.contexts[n.ctx].frames;
+            e->index = static_cast<u32>(compiled.entries.size());
+            e->key = compiled.key;
+            e->key.sr_high = flow.sr_high(n.ctx);
+            e->key.la = (e->key.sr_high & sr_lf) ? flow.la_of(n.ctx) : 0;
+            const auto &frames = flow.contexts[n.ctx].frames;
             u32 depth = 0;
             for (u32 j = static_cast<u32>(frames.size()); j--;) {
                 if (frames[j].call) {
@@ -4151,9 +4151,9 @@ struct emitter {
                 u32 below = j;
                 while (below && frames[below - 1].call) --below;
                 if (!below) {
-                    outer_high = r.key.sr_high;
-                    outer_lf = r.key.sr_high & sr_lf;
-                    outer_la = r.key.la;
+                    outer_high = compiled.key.sr_high;
+                    outer_lf = compiled.key.sr_high & sr_lf;
+                    outer_la = compiled.key.la;
                 } else {
                     outer_high = sr_lf | (frames[below - 1].forever ? sr_fv : 0);
                     outer_lf = true;
@@ -4164,11 +4164,11 @@ struct emitter {
                 depth += 2;
             }
             e->on_chip = depth;
-            e->rep_resume = f.req.rep_resume && b.nodes[0] == 0;
-            e->rep_word = e->rep_resume ? f.req.rep_word & 0xffffff : 0;
-            e->vector = b.nodes[0] == 0 ? f.req.vector : 0;
+            e->rep_resume = flow.req.rep_resume && b.nodes[0] == 0;
+            e->rep_word = e->rep_resume ? flow.req.rep_word & 0xffffff : 0;
+            e->vector = b.nodes[0] == 0 ? flow.req.vector : 0;
             b.entry = static_cast<i32>(e->index);
-            r.entries.push_back(std::move(e));
+            compiled.entries.push_back(std::move(e));
         }
     }
 
@@ -4229,13 +4229,13 @@ struct emitter {
         imp_pwrite = MIR_new_import(ctx, "dsp56300_jit_write_program");
         char fname[64];
         std::snprintf(fname, sizeof fname, "%s_f", name);
-        fi = MIR_new_func(ctx, fname, 0, nullptr, 0);
-        fn = fi->u.func;
+        func_item = MIR_new_func(ctx, fname, 0, nullptr, 0);
+        func = func_item->u.func;
         p_dsp = named("dsp");
         p_budget = named("budget");
         p_entry = named("entry");
-        r.dsp = &dsp;
-        emit(MIR_MOV, reg_op(p_dsp), MIR_new_mem_op(ctx, MIR_T_I64, 0, mov(int_op(static_cast<i64>(reinterpret_cast<uintptr_t>(&r.dsp)))), 0, 1));
+        compiled.dsp = &dsp;
+        emit(MIR_MOV, reg_op(p_dsp), MIR_new_mem_op(ctx, MIR_T_I64, 0, mov(int_op(static_cast<i64>(reinterpret_cast<uintptr_t>(&compiled.dsp)))), 0, 1));
         emit(MIR_MOV, reg_op(p_budget), mem64(o_jit_left));
         emit(MIR_MOV, reg_op(p_entry), mem64(o_jit_entry));
         left = named("left");
@@ -4250,12 +4250,12 @@ struct emitter {
         form_blocks();
         make_entries();
         for (auto &b : blocks) b.label = label();
-        r.profile.clear();
+        compiled.profile.clear();
         if (profiling()) {
-            r.profile.resize(blocks.size());
+            compiled.profile.resize(blocks.size());
             for (u32 bi = 0; bi < blocks.size(); ++bi) {
-                r.profile[bi].pc = f.nodes[blocks[bi].nodes[0]].pc;
-                r.profile[bi].instructions = blocks[bi].trace_split ? blocks[bi].trace_split : static_cast<u32>(blocks[bi].nodes.size());
+                compiled.profile[bi].pc = flow.nodes[blocks[bi].nodes[0]].pc;
+                compiled.profile[bi].instructions = blocks[bi].trace_split ? blocks[bi].trace_split : static_cast<u32>(blocks[bi].nodes.size());
             }
         }
         emit(MIR_MOV, reg_op(i0), mem64(o_instructions));
@@ -4285,8 +4285,8 @@ struct emitter {
             landing = label();
             branch(MIR_BEQ, landing, reg_op(p_entry), int_op(-1));
         }
-        entry_point = DLIST_TAIL(MIR_insn_t, fn->insns);
-        std::vector<MIR_label_t> targets(r.entries.size());
+        entry_point = DLIST_TAIL(MIR_insn_t, func->insns);
+        std::vector<MIR_label_t> targets(compiled.entries.size());
         for (const auto &b : blocks) if (b.entry >= 0) targets[static_cast<u32>(b.entry)] = b.label;
         dispatch(0, static_cast<u32>(targets.size()), targets);
         const std::vector<bool> budget_at = budget_blocks();
@@ -4300,7 +4300,7 @@ struct emitter {
                 dirty = 0;
                 sr_word = 0;
             }
-            const node &head = f.nodes[b.nodes[0]];
+            const node &head = flow.nodes[b.nodes[0]];
             cur_index = 0;
             cur = &head;
             cur_checked = jit.checked_sites[head.pc & 0x1fff].load(std::memory_order_relaxed);
@@ -4314,8 +4314,8 @@ struct emitter {
                 patch.clear();
                 loop_exits.clear();
             }
-            if (!r.profile.empty()) {
-                const MIR_reg_t at = mov(int_op(static_cast<i64>(reinterpret_cast<uintptr_t>(&r.profile[bi].passes))));
+            if (!compiled.profile.empty()) {
+                const MIR_reg_t at = mov(int_op(static_cast<i64>(reinterpret_cast<uintptr_t>(&compiled.profile[bi].passes))));
                 const MIR_reg_t passes = mov(MIR_new_mem_op(ctx, MIR_T_I64, 0, at, 0, 1));
                 emit(MIR_ADD, reg_op(passes), reg_op(passes), int_op(1));
                 emit(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, at, 0, 1), reg_op(passes));
@@ -4355,12 +4355,12 @@ struct emitter {
                         if (k && !b.trace_split) break;
                         run_label[k] = label();
                         trace_label[k] = run_label[k];
-                        trace_pc[k] = f.nodes[b.nodes[at]].pc;
-                        trace_ctx[k] = f.nodes[b.nodes[at]].ctx;
+                        trace_pc[k] = flow.nodes[b.nodes[at]].pc;
+                        trace_ctx[k] = flow.nodes[b.nodes[at]].ctx;
                     }
                 }
                 const bool last = i + 1 == b.nodes.size() || (b.trace_split && i + 1 == b.trace_split);
-                emit_node(f.nodes[b.nodes[i]], last);
+                emit_node(flow.nodes[b.nodes[i]], last);
                 if (branch) {
                     trace_label = {};
                     branch_held = held;
@@ -4390,7 +4390,7 @@ struct emitter {
             std::vector<MIR_op_t> ops{MIR_new_uint_op(ctx, MIR_USE_CODE_MARKER), MIR_new_uint_op(ctx, s + 1)};
             for (u32 item = 0; item < items; ++item) if (sites[s].mask & (1u << item)) ops.push_back(reg_op(sites[s].held[item]));
             ops.push_back(reg_op(left));
-            MIR_insert_insn_before(ctx, fi, sites[s].access, MIR_new_insn_arr(ctx, MIR_USE, ops.size(), ops.data()));
+            MIR_insert_insn_before(ctx, func_item, sites[s].access, MIR_new_insn_arr(ctx, MIR_USE, ops.size(), ops.data()));
         }
         for (const auto &x : deferred) {
             place(x.label);
@@ -4470,17 +4470,17 @@ struct emitter {
         if (resident) sync_calls();
         MIR_finish_func(ctx);
         MIR_finish_module(ctx);
-        if (const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"); dump && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == r.pc)) {
-            std::fprintf(stderr, "[dsp-jit] region %04x key sr %06x la %x top %x: %zu nodes, %zu blocks\n", r.pc, r.key.sr_high, r.key.la, f.ext_top, f.nodes.size(), blocks.size());
+        if (const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"); dump && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == compiled.pc)) {
+            std::fprintf(stderr, "[dsp-jit] region %04x key sr %06x la %x top %x: %zu nodes, %zu blocks\n", compiled.pc, compiled.key.sr_high, compiled.key.la, flow.ext_top, flow.nodes.size(), blocks.size());
             for (u32 bi = 0; bi < blocks.size(); ++bi) {
                 const auto &b = blocks[bi];
-                const node &h = f.nodes[b.nodes[0]];
+                const node &h = flow.nodes[b.nodes[0]];
                 std::fprintf(stderr, "  block %u: pc %04x ctx %u len %zu entry %d preds %u seq %u self %d:", bi, h.pc, h.ctx, b.nodes.size(), b.entry, h.preds, h.seq_preds, static_cast<i32>(self_loop(b)));
-                for (u32 i : b.nodes) std::fprintf(stderr, " %x", f.nodes[i].pc);
+                for (u32 i : b.nodes) std::fprintf(stderr, " %x", flow.nodes[i].pc);
                 std::fprintf(stderr, "\n");
             }
-            std::fprintf(stderr, "[dsp-jit] region %04x MIR:\n", r.pc);
-            MIR_output_item(ctx, stderr, fi);
+            std::fprintf(stderr, "[dsp-jit] region %04x MIR:\n", compiled.pc);
+            MIR_output_item(ctx, stderr, func_item);
         }
         MIR_load_module(ctx, module);
         MIR_load_external(ctx, "dsp56300_jit_read_peripheral", reinterpret_cast<void *>(&dsp56300_jit_read_peripheral));
@@ -4501,57 +4501,57 @@ struct emitter {
         MIR_load_external(ctx, "dsp56300_jit_write_program", reinterpret_cast<void *>(&dsp56300_jit_write_program));
         FILE *gen_debug = nullptr;
         if (const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"), *file = std::getenv("EMUSYNE_DSP_JIT_GEN_DEBUG");
-           dump && file && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == r.pc) && (gen_debug = std::fopen(file, "a"))) {
+           dump && file && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == compiled.pc) && (gen_debug = std::fopen(file, "a"))) {
             MIR_gen_set_debug_file(ctx, gen_debug);
             MIR_gen_set_debug_level(ctx, 2);
         }
         marker_sink sink;
         if (fast) sink.recipe.resize(sites.size()), sink.use_offset.assign(sites.size(), ~0u);
-        if (fast || !r.profile.empty()) {
-            fn->machine_code_marker = &note_marker;
-            fn->machine_code_marker_data = &sink;
+        if (fast || !compiled.profile.empty()) {
+            func->machine_code_marker = &note_marker;
+            func->machine_code_marker_data = &sink;
         }
         MIR_link(ctx, MIR_set_gen_interface, nullptr);
         struct release { MIR_context_t ctx; MIR_module_t module; ~release() { MIR_remove_module(ctx, module); } } released{ctx, module};
-        r.code = MIR_gen(ctx, fi) ? fn->machine_code : nullptr;
-        if (r.code && !r.profile.empty()) {
-            for (const auto &[b, offset] : sink.blocks) if (b < r.profile.size()) r.profile[b].offset = std::min(r.profile[b].offset, offset);
-            r.machine = reinterpret_cast<uintptr_t>(fn->machine_code);
-            r.machine_bytes = fn->machine_code_len;
+        compiled.code = MIR_gen(ctx, func_item) ? func->machine_code : nullptr;
+        if (compiled.code && !compiled.profile.empty()) {
+            for (const auto &[b, offset] : sink.blocks) if (b < compiled.profile.size()) compiled.profile[b].offset = std::min(compiled.profile[b].offset, offset);
+            compiled.machine = reinterpret_cast<uintptr_t>(func->machine_code);
+            compiled.machine_bytes = func->machine_code_len;
         }
-        if (const char *v = std::getenv("EMUSYNE_DSP_JIT_DRIVER_DUMP"); r.code && v && *v == '1') {
-            const auto *b = static_cast<const u8 *>(fn->machine_code);
-            std::fprintf(stderr, "[dsp-jit] region %04x %p prologue:", r.pc, fn->machine_code);
-            for (size_t k = 0; k < 48 && k < fn->machine_code_len; ++k) std::fprintf(stderr, " %02x", b[k]);
+        if (const char *v = std::getenv("EMUSYNE_DSP_JIT_DRIVER_DUMP"); compiled.code && v && *v == '1') {
+            const auto *b = static_cast<const u8 *>(func->machine_code);
+            std::fprintf(stderr, "[dsp-jit] region %04x %p prologue:", compiled.pc, func->machine_code);
+            for (size_t k = 0; k < 48 && k < func->machine_code_len; ++k) std::fprintf(stderr, " %02x", b[k]);
             std::fprintf(stderr, "\n");
         }
-        fn->machine_code_marker = nullptr;
-        fn->machine_code_marker_data = nullptr;
+        func->machine_code_marker = nullptr;
+        func->machine_code_marker_data = nullptr;
         if (gen_debug) {
             MIR_gen_set_debug_file(ctx, nullptr);
             std::fclose(gen_debug);
         }
-        if (!r.code) return false;
+        if (!compiled.code) return false;
         if (fast && !sites.empty()) {
             if (sink.bad || sink.landing.size() != 1) {
                 static u32 shown = 0;
                 if (shown++ < 8) {
-                    std::fprintf(stderr, "[dsp-jit] region %04x: its unchecked accesses are not recoverable (reason %d detail %llx, %zu landings, %zu sites)", r.pc, sink.bad, static_cast<unsigned long long>(sink.detail), sink.landing.size(), sites.size());
+                    std::fprintf(stderr, "[dsp-jit] region %04x: its unchecked accesses are not recoverable (reason %d detail %llx, %zu landings, %zu sites)", compiled.pc, sink.bad, static_cast<unsigned long long>(sink.detail), sink.landing.size(), sites.size());
                     if (sink.bad == 6) {
                         const u32 from = static_cast<u32>(sink.detail >> 32), to = static_cast<u32>(sink.detail);
-                        const auto *code = static_cast<const u8 *>(fn->machine_code);
+                        const auto *code = static_cast<const u8 *>(func->machine_code);
                         std::fprintf(stderr, ":");
-                        for (u32 k = from; k < to + 8 && k < fn->machine_code_len; ++k) std::fprintf(stderr, "%s%02x", k == to ? " | " : " ", code[k]);
+                        for (u32 k = from; k < to + 8 && k < func->machine_code_len; ++k) std::fprintf(stderr, "%s%02x", k == to ? " | " : " ", code[k]);
                     }
                     std::fprintf(stderr, "\n");
                 }
                 fast_failed = true;
                 return false;
             }
-            r.dsp = &dsp;
-            r.machine = reinterpret_cast<uintptr_t>(fn->machine_code);
-            r.machine_bytes = fn->machine_code_len;
-            r.landing = r.machine + sink.landing[0];
+            compiled.dsp = &dsp;
+            compiled.machine = reinterpret_cast<uintptr_t>(func->machine_code);
+            compiled.machine_bytes = func->machine_code_len;
+            compiled.landing = compiled.machine + sink.landing[0];
             for (const pending_site &s : sites) {
                 fault_site out;
                 out.pc = s.pc;
@@ -4573,10 +4573,10 @@ struct emitter {
                     }
                     out.items.push_back(it);
                 }
-                r.sites.push_back(std::move(out));
+                compiled.sites.push_back(std::move(out));
             }
-            r.points = std::move(sink.points);
-            std::sort(r.points.begin(), r.points.end(), [](const fault_point &a, const fault_point &b) { return a.offset < b.offset; });
+            compiled.points = std::move(sink.points);
+            std::sort(compiled.points.begin(), compiled.points.end(), [](const fault_point &a, const fault_point &b) { return a.offset < b.offset; });
         }
         return true;
     }
