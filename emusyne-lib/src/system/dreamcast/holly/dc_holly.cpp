@@ -107,14 +107,14 @@ u64 g_render_starts = 0, g_ta_inits = 0;
 static u64 g_vbl_count = 0;
 #endif
 #include "spg.inc"
-u64 core::read_io(u32 addr, u8 sz, bool *success) {
+u64 core::read_io(u32 addr, u8 size, bool *success) {
     addr = (addr & 0x0000FFFF) | 0x005F0000;
     // TA/PVR core registers (0x005F8000-0x005F9FFF) are 32-bit-access-only: sub-32-bit reads return 0 on
     // real HW (cf. Flycast sb_mem.cpp ReadMem_area0 "House of the Dead 2"). HL Gold (WinCE) byte-reads
     // PVR_REVISION(0x005F8004) into a HW-revision gate ((rev<<8|sb_rev) < 0x1000); returning the real
     // byte 0x11 makes the gate read "new HW" and the level-1 resource thread blocks forever (no read #58).
-    if (sz != 4 && addr >= 0x005F8000 && addr <= 0x005F9FFF) return 0;
-    u32 v;
+    if (size != 4 && addr >= 0x005F8000 && addr <= 0x005F9FFF) return 0;
+    u32 spg_status;
     switch (addr) {
         case 0x005F74B0:
             return (0b0000 << 4) | // sys mode mass production
@@ -161,10 +161,10 @@ u64 core::read_io(u32 addr, u8 sz, bool *success) {
         case 0x005F8108: { return PAL_RAM_CTRL; }
         case 0x005F811C: { return PT_ALPHA_REF; } // punch-through alpha-test threshold
         case 0x005F810C: // SPG_STATUS read-only
-            v = get_SPG_line() & 0x3FF;
-            v |= (spg_field & 1) << 10; // fieldnum: interlace field. Matches Flycast.
-            v |= (in_vblank) << 13; // vsync
-            return v;
+            spg_status = get_SPG_line() & 0x3FF;
+            spg_status |= (spg_field & 1) << 10; // fieldnum: interlace field. Matches Flycast.
+            spg_status |= (in_vblank) << 13; // vsync
+            return spg_status;
         case 0x005F8110: { return FB_BURSTCTRL.u; }
         case 0x005F8118: { return Y_COEFF.u; }
         case 0x005F8124: { return TA_OL_BASE.u; }
@@ -191,7 +191,7 @@ u64 core::read_io(u32 addr, u8 sz, bool *success) {
     }
 
     *success = false;
-    printf("\nHOLLY read bad reg %08x(%d)", addr, sz);
+    printf("\nHOLLY read bad reg %08x(%d)", addr, size);
     return 0;
 }
 
@@ -367,65 +367,65 @@ void core::TA_cmd() {
 
 #include "pvr_dma.inc"
 
-void core::set_poly_tex(POLY &p) {
-    poly_offset = p.pcw.offset;
-    uclip_mode = p.user_clip_mode;
-    uclip_x0 = static_cast<i32>(p.clip_x0 * hscale_xmul);
-    uclip_y0 = p.clip_y0;
-    uclip_x1 = static_cast<i32>(p.clip_x1 * hscale_xmul);
-    uclip_y1 = p.clip_y1;
-    fog_ctrl = p.tsp_word.fog_ctrl;
+void core::set_poly_tex(POLY &poly) {
+    poly_offset = poly.pcw.offset;
+    uclip_mode = poly.user_clip_mode;
+    uclip_x0 = static_cast<i32>(poly.clip_x0 * hscale_xmul);
+    uclip_y0 = poly.clip_y0;
+    uclip_x1 = static_cast<i32>(poly.clip_x1 * hscale_xmul);
+    uclip_y1 = poly.clip_y1;
+    fog_ctrl = poly.tsp_word.fog_ctrl;
     fog_col = (fog_ctrl == 1) ? FOG_COL_VERT.u : FOG_COL_RAM;
-    cull_mode = p.isp_tsp_word.culling_mode;
-    tex_on = p.pcw.texture;
+    cull_mode = poly.isp_tsp_word.culling_mode;
+    tex_on = poly.pcw.texture;
     // Historical scrub: default this poly's texel fetches to live VRAM; the captured-bytes redirect is armed
     // at the end of the function once the texture is known found. Clearing first avoids a stale range leaking
     // from the previous poly onto a non-textured or pool-miss poly. Uses the inspector's OWN redirect field
     // (not rtt_tex_snap, which the emu thread nulls every start_render -> would race this under gui_mt).
     if (inspect_hist_map) inspect_tex_ptr = nullptr;
     if (!tex_on) return;
-    tex_base = p.tcw.normal.tex_addr << 3;
-    tex_w = 8 << p.tsp_word.tex_u_size;
-    tex_h = 8 << p.tsp_word.tex_v_size;
+    tex_base = poly.tcw.normal.tex_addr << 3;
+    tex_w = 8 << poly.tsp_word.tex_u_size;
+    tex_h = 8 << poly.tsp_word.tex_v_size;
     // Stride-select textures store rows at TEXT_CONTROL.stride*32
     // texels regardless of tex_u_size; non-twiddled offset must step by this, not by tex_w.
-    tex_row_stride = (p.tcw.normal.stride_select && p.tcw.normal.scan_order)
+    tex_row_stride = (poly.tcw.normal.stride_select && poly.tcw.normal.scan_order)
                    ? (TEXT_CONTROL.stride & 0x1F) * 32 : tex_w;
-    tex_fmt = p.tcw.normal.pixel_format;
-    tex_vq = p.tcw.normal.vq_compressed;
-    tex_filter = p.tsp_word.filter_mode != 0;
-    tex_clamp_u = (p.tsp_word.clamp_uv >> 1) & 1; // high bit = U, low = V
-    tex_clamp_v = p.tsp_word.clamp_uv & 1;
-    tex_flip_u = (p.tsp_word.flip_uv >> 1) & 1;
-    tex_flip_v = p.tsp_word.flip_uv & 1;
+    tex_fmt = poly.tcw.normal.pixel_format;
+    tex_vq = poly.tcw.normal.vq_compressed;
+    tex_filter = poly.tsp_word.filter_mode != 0;
+    tex_clamp_u = (poly.tsp_word.clamp_uv >> 1) & 1; // high bit = U, low = V
+    tex_clamp_v = poly.tsp_word.clamp_uv & 1;
+    tex_flip_u = (poly.tsp_word.flip_uv >> 1) & 1;
+    tex_flip_v = poly.tsp_word.flip_uv & 1;
     if (tex_fmt == 5 || tex_fmt == 6) { // Pal4/Pal8 use the palette TCW layout
-        tex_pal = p.tcw.palette.pal_select;
+        tex_pal = poly.tcw.palette.pal_select;
         tex_twiddled = true;
     } else {
-        tex_twiddled = (p.tcw.normal.scan_order == 0); // scan_order 0 = twiddled, 1 = non-twiddled
+        tex_twiddled = (poly.tcw.normal.scan_order == 0); // scan_order 0 = twiddled, 1 = non-twiddled
     }
-    tex_mipmapped = p.tcw.normal.mipmapped;
+    tex_mipmapped = poly.tcw.normal.mipmapped;
     if (tex_mipmapped) { // mipmapped: square, twiddled pyramid
         tex_cb_base = tex_base; // pyramid base; codebook for VQ
-        tex_mi = p.tsp_word.tex_u_size + 3; // log2 = idx into the mip-point tables
+        tex_mi = poly.tsp_word.tex_u_size + 3; // log2 = idx into the mip-point tables
         tex_bpp = (tex_fmt == 5) ? 4 : (tex_fmt == 6) ? 8 : 16;
         set_mip_level(0);
     } else if (tex_vq) {
         tex_vq_idx_base = tex_base + VQ_CODEBOOK_SIZE;
     }
-    tex_shading = p.tsp_word.tex_shading_instruction;
+    tex_shading = poly.tsp_word.tex_shading_instruction;
 
     // Historical scrub: point the tex_R8/tex_R16 redirect at this texture's captured bytes so it samples the
     // VRAM contents of the frame being scrubbed, not live VRAM. Resolve via the VRAM-independent texkey ->
     // captured content hash -> pool bytes (never re-fold live VRAM, which would mismatch the capture).
     if (inspect_hist_map) {
-        auto mi = inspect_hist_map->find(inspect_texkey(p.tcw, p.tsp_word));
-        if (mi != inspect_hist_map->end()) {
-            auto pe = inspect_hist_tex->find(mi->second);
-            if (pe != inspect_hist_tex->end() && !pe->second.bytes.empty()) {
-                inspect_tex_ptr = pe->second.bytes.data();
-                inspect_tex_lo = pe->second.vbase;
-                inspect_tex_hi = pe->second.vbase + pe->second.vsize;
+        auto texkey_entry = inspect_hist_map->find(inspect_texkey(poly.tcw, poly.tsp_word));
+        if (texkey_entry != inspect_hist_map->end()) {
+            auto pool_entry = inspect_hist_tex->find(texkey_entry->second);
+            if (pool_entry != inspect_hist_tex->end() && !pool_entry->second.bytes.empty()) {
+                inspect_tex_ptr = pool_entry->second.bytes.data();
+                inspect_tex_lo = pool_entry->second.vbase;
+                inspect_tex_hi = pool_entry->second.vbase + pool_entry->second.vsize;
             }
         }
     }
@@ -443,10 +443,10 @@ template void core::start_render<true>();
 
 template<bool do_debug>
 static void render_event(void *ptr, u64 key, u64 clock, u32 jitter) {
-    core *c = static_cast<core *>(ptr);
-    bool cap = c->bus->dbg.image_views.render_debug.get().image.is_visible;
-    if (do_debug || cap) c->start_render<true>();
-    else c->start_render<false>();
+    core *th = static_cast<core *>(ptr);
+    bool debug_view_visible = th->bus->dbg.image_views.render_debug.get().image.is_visible;
+    if (do_debug || debug_view_visible) th->start_render<true>();
+    else th->start_render<false>();
     if (::dbg.break_on_render) {
         ::dbg.break_on_render = false;
         ::dbg.do_break = true;
@@ -472,8 +472,8 @@ void core::ta_select_param_buffer(u32 base)
         ta_parked_bytes = ta_bytes;
     }
     ta_bytes = 0;
-    for (auto &l : ta.poly_lists) l.clear(); // fresh set for the new buffer
-    for (auto &g : ta.modvol_groups) g.clear();
+    for (auto &list : ta.poly_lists) list.clear(); // fresh set for the new buffer
+    for (auto &groups : ta.modvol_groups) groups.clear();
     ta_live_base = base;
 }
 
@@ -531,19 +531,19 @@ void core::ta_mark_object_list_blocks(u32 render_pass)
 
     u32 addr = TA_OL_BASE.u;
     const u32 tiles = (TA_GLOB_TILE_CLIP.tile_y_num + 1) * (TA_GLOB_TILE_CLIP.tile_x_num + 1);
-    u32 blk = ta_opb_size(TA_ALLOC_CTRL.u & 3); // opaque
-    if (empty_opaque) addr += blk * tiles;
-    if (blk == 0 || empty_opaque) {
+    u32 block_size = ta_opb_size(TA_ALLOC_CTRL.u & 3); // opaque
+    if (empty_opaque) addr += block_size * tiles;
+    if (block_size == 0 || empty_opaque) {
         addr += ta_opb_size((TA_ALLOC_CTRL.u >> 4) & 3) * tiles; // skip opaque modvols
-        blk = ta_opb_size((TA_ALLOC_CTRL.u >> 8) & 3); // translucent
-        if (blk == 0) {
+        block_size = ta_opb_size((TA_ALLOC_CTRL.u >> 8) & 3); // translucent
+        if (block_size == 0) {
             addr += ta_opb_size((TA_ALLOC_CTRL.u >> 12) & 3) * tiles; // skip translucent modvols
-            blk = ta_opb_size((TA_ALLOC_CTRL.u >> 16) & 3); // punch-through
-            if (blk == 0) return; // every list empty
+            block_size = ta_opb_size((TA_ALLOC_CTRL.u >> 16) & 3); // punch-through
+            if (block_size == 0) return; // every list empty
         }
     }
-    touch_area32(addr & 0x7FFFFC, std::min((addr & 0x7FFFFC) + tiles * blk, 0x80'0000u));
-    for (u32 t = 0; t < tiles; t++, addr += blk)
+    touch_area32(addr & 0x7FFFFC, std::min((addr & 0x7FFFFC) + tiles * block_size, 0x80'0000u));
+    for (u32 t = 0; t < tiles; t++, addr += block_size)
         cW32(RAM, pvr_map32(addr & 0x7FFFFC), TA_OL_BASE.u); // the tag CORE reads back
 }
 
@@ -658,7 +658,7 @@ void core::TA_list_init(bool continuation) {
     ta.uclip_x1 = ta.uclip_y1 = 0xFFFF;
 }
 
-void core::write_io(u32 addr, u8 sz, u64 val, bool *success) {
+void core::write_io(u32 addr, u8 size, u64 val, bool *success) {
 
     addr = (addr & 0x0000FFFF) | 0x005F0000;
     switch (addr) {
@@ -679,8 +679,8 @@ void core::write_io(u32 addr, u8 sz, u64 val, bool *success) {
 #if DC_DIAG
             g_render_starts++;
 #endif
-            i64 tcode = static_cast<i64>(bus->master_cycles) + 200;
-            bus->scheduler.only_add_abs(tcode, 0, this, &render_event<false>, &render_event<true>, nullptr);
+            i64 render_at = static_cast<i64>(bus->master_cycles) + 200;
+            bus->scheduler.only_add_abs(render_at, 0, this, &render_event<false>, &render_event<true>, nullptr);
             return;
         }
         case 0x005f8144: // TA_LIST_INIT
@@ -781,7 +781,7 @@ void core::write_io(u32 addr, u8 sz, u64 val, bool *success) {
     }
 
     *success = false;
-    printf("\nHOLLY write bad reg %08x(%d): %08llx", addr, sz, val);
+    printf("\nHOLLY write bad reg %08x(%d): %08llx", addr, size, val);
 }
 
 }

@@ -8,8 +8,8 @@ struct core;
 
 struct SYSTEM_BUS {
     explicit SYSTEM_BUS(core *parent) : bus(parent) {}
-    u64 read(u32 addr, u8 sz, bool *success);
-    void write(u32 addr, u8 sz, u64 val, bool *success);
+    u64 read(u32 addr, u8 size, bool *success);
+    void write(u32 addr, u8 size, u64 val, bool *success);
     void raise_interrupt(HOLLY::interruptmasks irq_num, i64 delay);
     void eval_interrupt(HOLLY::interruptmasks irq_num, bool is_true);
     void lower_interrupt(HOLLY::interruptmasks irq_num);

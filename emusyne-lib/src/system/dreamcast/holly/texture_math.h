@@ -4,15 +4,15 @@ namespace DREAMCAST::HOLLY {
 // DC twiddled texel index in a w*h texture; the min dimension is bit-interleaved, any excess in
 // the larger dimension is laid out as linear square blocks
 static inline u32 twiddle(u32 x, u32 y, u32 w, u32 h) {
-    u32 sq = w < h ? w : h;
-    u32 r = 0, bit = 0;
-    for (u32 m = 1; m < sq; m <<= 1, bit++) {
-        r |= ((y >> bit) & 1) << (2 * bit);
-        r |= ((x >> bit) & 1) << (2 * bit + 1);
+    u32 square = w < h ? w : h;
+    u32 index = 0, bit = 0;
+    for (u32 m = 1; m < square; m <<= 1, bit++) {
+        index |= ((y >> bit) & 1) << (2 * bit);
+        index |= ((x >> bit) & 1) << (2 * bit + 1);
     }
-    if (w > h) r += (x & ~(sq - 1)) * h;
-    else if (h > w) r += (y & ~(sq - 1)) * w;
-    return r;
+    if (w > h) index += (x & ~(square - 1)) * h;
+    else if (h > w) index += (y & ~(square - 1)) * w;
+    return index;
 }
 
 // Mipmapped textures store the chain smallest->largest; the TCW base points at the 1x1 level, so we

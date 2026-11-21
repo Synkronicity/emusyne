@@ -7,11 +7,11 @@ void core::start_render() {
             ta_stage_idx = 0;
         }
 #if DC_TA_PROF
-        u64 _d0 = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+        u64 drain_start_ns = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
 #endif
         ta_q.drain();
 #if DC_TA_PROF
-        dbg_ta_drain_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - _d0;
+        dbg_ta_drain_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - drain_start_ns;
 #endif
     }
     ta_bind_render_buffer(0);
@@ -20,8 +20,8 @@ void core::start_render() {
 #endif
     if (bench_parse_only) {
         render_happened = true;
-        for (auto &l : ta.poly_lists) l.clear();
-        for (auto &g : ta.modvol_groups) g.clear();
+        for (auto &list : ta.poly_lists) list.clear();
+        for (auto &groups : ta.modvol_groups) groups.clear();
         ta.modvol_group_active = false;
         bus->sb.raise_interrupt(hirq_render_done_isp, RENDER_DONE_BASE_CYC);
         bus->sb.raise_interrupt(hirq_render_done_tsp, RENDER_DONE_BASE_CYC + RENDER_DONE_BASE_CYC / 16);
@@ -29,7 +29,7 @@ void core::start_render() {
         return;
     }
 #if DC_SUBSYS_TIMING
-    u64 _hr0 = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+    u64 render_start_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now().time_since_epoch()) .count());
 #endif
     bool first_render_of_frame = !render_happened;
@@ -47,32 +47,32 @@ void core::start_render() {
         fprintf(g_dump_f, "FPU_SHAD_SCALE scale=%u bit8=%u  ISP_BACKGND shadow=%u tag=%06x off=%u\n",
             FPU_SHAD_SCALE.scale & 0xFF, FPU_SHAD_SCALE.intensity_shadow_enable,
             ISP_BACKGND_T.shadow, ISP_BACKGND_T.tag_addr, ISP_BACKGND_T.tag_offset);
-        auto dump_shadow_receivers = [&](i32 li, const char *name) {
+        auto dump_shadow_receivers = [&](i32 list_index, const char *name) {
             u32 shadow = 0, tex = 0, depth[8]{};
-            for (auto &p : ta.poly_lists[li]) {
-                shadow += p.pcw.shadow ? 1 : 0;
-                tex += p.pcw.texture ? 1 : 0;
-                depth[p.isp_tsp_word.depth_compare_mode & 7]++;
+            for (auto &poly : ta.poly_lists[list_index]) {
+                shadow += poly.pcw.shadow ? 1 : 0;
+                tex += poly.pcw.texture ? 1 : 0;
+                depth[poly.isp_tsp_word.depth_compare_mode & 7]++;
             }
             fprintf(g_dump_f, "%s shadow=%u/%zu tex=%u depth[0..7]=%u,%u,%u,%u,%u,%u,%u,%u\n",
-                name, shadow, ta.poly_lists[li].size(), tex,
+                name, shadow, ta.poly_lists[list_index].size(), tex,
                 depth[0], depth[1], depth[2], depth[3], depth[4], depth[5], depth[6], depth[7]);
         };
-        auto dump_modvols = [&](i32 li, const char *name) {
+        auto dump_modvols = [&](i32 list_index, const char *name) {
             u32 instr[8]{}, pcw_vol = 0, pcw_shadow = 0;
-            for (auto &p : ta.poly_lists[li]) {
-                instr[p.isp_tsp_word.depth_compare_mode & 7]++;
-                pcw_vol += p.pcw.volume ? 1 : 0;
-                pcw_shadow += p.pcw.shadow ? 1 : 0;
+            for (auto &poly : ta.poly_lists[list_index]) {
+                instr[poly.isp_tsp_word.depth_compare_mode & 7]++;
+                pcw_vol += poly.pcw.volume ? 1 : 0;
+                pcw_shadow += poly.pcw.shadow ? 1 : 0;
             }
             fprintf(g_dump_f, "%s tris=%zu groups=%zu pcw.vol=%u pcw.shad=%u instr[N,I,O,3,4,5,6,7]=%u,%u,%u,%u,%u,%u,%u,%u\n",
-                name, ta.poly_lists[li].size(), ta.modvol_groups[li].size(), pcw_vol, pcw_shadow,
+                name, ta.poly_lists[list_index].size(), ta.modvol_groups[list_index].size(), pcw_vol, pcw_shadow,
                 instr[0], instr[1], instr[2], instr[3], instr[4], instr[5], instr[6], instr[7]);
-            for (u32 i = 0; i < ta.modvol_groups[li].size(); i++) {
-                auto &g = ta.modvol_groups[li][i];
+            for (u32 i = 0; i < ta.modvol_groups[list_index].size(); i++) {
+                auto &group = ta.modvol_groups[list_index][i];
                 fprintf(g_dump_f, "  group%u first=%u count=%u instr=%u pcw.vol=%u pcw.shad=%u cull=%u pcw=%08x isp=%08x\n",
-                    i, g.first, g.count, g.isp.depth_compare_mode, g.pcw.volume, g.pcw.shadow,
-                    g.isp.culling_mode, g.pcw.u, g.isp.u);
+                    i, group.first, group.count, group.isp.depth_compare_mode, group.pcw.volume, group.pcw.shadow,
+                    group.isp.culling_mode, group.pcw.u, group.isp.u);
             }
         };
         dump_shadow_receivers(0, "Opaque");
@@ -101,16 +101,16 @@ void core::start_render() {
     // ISP_BACKGND_T points to an ISP/TSP/TCW + 3 vertices in the param area, addressed through
     // the 32-bit-area interleave exactly as the CORE reads its object lists.
     {
-        u32 bp = PARAM_BASE + (ISP_BACKGND_T.tag_addr << 2);
-        touch_area32(bp & 0x7FFFFC, (bp & 0x7FFFFC) + 4);
-        u32 isp = static_cast<u32>(cR32(RAM, pvr_map32(bp)));
+        u32 bg_param_addr = PARAM_BASE + (ISP_BACKGND_T.tag_addr << 2);
+        touch_area32(bg_param_addr & 0x7FFFFC, (bg_param_addr & 0x7FFFFC) + 4);
+        u32 isp = static_cast<u32>(cR32(RAM, pvr_map32(bg_param_addr)));
         bool tex = (isp >> 25) & 1, uv16 = (isp >> 22) & 1;
         u32 vstride = (3 + ISP_BACKGND_T.skip * (ISP_BACKGND_T.shadow + 1)) * 4; // bytes per vertex
-        u32 vbase = bp + 12 + (ISP_BACKGND_T.shadow ? 8 : 0) + ISP_BACKGND_T.tag_offset * vstride;
-        u32 coff = 12 + (tex ? (uv16 ? 4 : 8) : 0); // x,y,z, optional UV, then packed base colour
-        touch_area32((vbase + coff) & 0x7FFFFC, ((vbase + coff) & 0x7FFFFC) + 4);
-        u32 col = static_cast<u32>(cR32(RAM, pvr_map32(vbase + coff)));
-        u32 r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
+        u32 vbase = bg_param_addr + 12 + (ISP_BACKGND_T.shadow ? 8 : 0) + ISP_BACKGND_T.tag_offset * vstride;
+        u32 color_offset = 12 + (tex ? (uv16 ? 4 : 8) : 0); // x,y,z, optional UV, then packed base colour
+        touch_area32((vbase + color_offset) & 0x7FFFFC, ((vbase + color_offset) & 0x7FFFFC) + 4);
+        u32 packed_color = static_cast<u32>(cR32(RAM, pvr_map32(vbase + color_offset)));
+        u32 r = (packed_color >> 16) & 0xFF, g = (packed_color >> 8) & 0xFF, b = packed_color & 0xFF;
         if (capture_hw_snap) {
             hw_snap.bg_r = r / 255.0f;
             hw_snap.bg_g = g / 255.0f;
@@ -142,10 +142,10 @@ void core::start_render() {
         if (!skip_software_raster && !render_skip) {
             // The pixel clip, FB_X/Y_CLIP, gates the whole tile-accumulator->FB writeback,
             // background included: FB content outside the rect persists.
-            const f32 br = r / 255.0f, bgc = g / 255.0f, bb = b / 255.0f;
+            const f32 bg_red = r / 255.0f, bg_green = g / 255.0f, bg_blue = b / 255.0f;
             for (i32 y = static_cast<i32>(y_min); y <= static_cast<i32>(y_max) && y < 480; y++)
                 for (i32 x = static_cast<i32>(x_min); x <= static_cast<i32>(x_max) && x < 640; x++)
-                    fb_write_pixel<do_debug>(x, y, 1.0f, br, bgc, bb);
+                    fb_write_pixel<do_debug>(x, y, 1.0f, bg_red, bg_green, bg_blue);
         }
     }
 
@@ -153,48 +153,48 @@ void core::start_render() {
     memset(depth_buf, 0, 640 * 480 * sizeof(f32));
 
     if constexpr (do_debug) {
-        bool cap = bus->dbg.image_views.render_debug.get().image.is_visible;
-        if (cap) {
-            auto &b = render_dbg.buf[render_dbg.wbuf];
-            b.snap.clear();
-            b.snap_list.clear();
-            b.pixel.assign(640 * 480, -1);
-            b.fb_addr = FB_W_SOF1.u;
-            b.fb_stride = FB_W_LINESTRIDE.u * 8;
-            b.fb_packmode = FB_W_CTRL.fb_packmode;
-            render_dbg.cur_pixel = b.pixel.data();
+        bool debug_view_visible = bus->dbg.image_views.render_debug.get().image.is_visible;
+        if (debug_view_visible) {
+            auto &capture = render_dbg.buf[render_dbg.wbuf];
+            capture.snap.clear();
+            capture.snap_list.clear();
+            capture.pixel.assign(640 * 480, -1);
+            capture.fb_addr = FB_W_SOF1.u;
+            capture.fb_stride = FB_W_LINESTRIDE.u * 8;
+            capture.fb_packmode = FB_W_CTRL.fb_packmode;
+            render_dbg.cur_pixel = capture.pixel.data();
         } else {
             render_dbg.cur_pixel = nullptr;
         }
     }
 
     blend_on = false;
-    for (auto &p : ta.poly_lists[0]) {
-        set_poly_tex(p);
-        depth_cmp = p.isp_tsp_word.depth_compare_mode;
-        depth_write = !p.isp_tsp_word.z_write_disable;
+    for (auto &poly : ta.poly_lists[0]) {
+        set_poly_tex(poly);
+        depth_cmp = poly.isp_tsp_word.depth_compare_mode;
+        depth_write = !poly.isp_tsp_word.z_write_disable;
         if constexpr (do_debug) if (render_dbg.cur_pixel) {
-            auto &b = render_dbg.buf[render_dbg.wbuf];
-            b.snap.push_back(p);
-            b.snap_list.push_back(0);
-            render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1;
+            auto &capture = render_dbg.buf[render_dbg.wbuf];
+            capture.snap.push_back(poly);
+            capture.snap_list.push_back(0);
+            render_dbg.cur_idx = static_cast<i32>(capture.snap.size()) - 1;
         }
-        draw_tri<do_debug>(&p.vtx[0], &p.vtx[1], &p.vtx[2]);
+        draw_tri<do_debug>(&poly.vtx[0], &poly.vtx[1], &poly.vtx[2]);
     }
 
     alpha_test = true;
     alpha_ref = PT_ALPHA_REF / 255.0f; // 0x005F811C punch-through threshold
-    for (auto &p : ta.poly_lists[4]) {
-        set_poly_tex(p);
-        depth_cmp = p.isp_tsp_word.depth_compare_mode;
-        depth_write = !p.isp_tsp_word.z_write_disable;
+    for (auto &poly : ta.poly_lists[4]) {
+        set_poly_tex(poly);
+        depth_cmp = poly.isp_tsp_word.depth_compare_mode;
+        depth_write = !poly.isp_tsp_word.z_write_disable;
         if constexpr (do_debug) if (render_dbg.cur_pixel) {
-            auto &b = render_dbg.buf[render_dbg.wbuf];
-            b.snap.push_back(p);
-            b.snap_list.push_back(4);
-            render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1;
+            auto &capture = render_dbg.buf[render_dbg.wbuf];
+            capture.snap.push_back(poly);
+            capture.snap_list.push_back(4);
+            render_dbg.cur_idx = static_cast<i32>(capture.snap.size()) - 1;
         }
-        draw_tri<do_debug>(&p.vtx[0], &p.vtx[1], &p.vtx[2]);
+        draw_tri<do_debug>(&poly.vtx[0], &poly.vtx[1], &poly.vtx[2]);
     }
     alpha_test = false;
 
@@ -205,26 +205,26 @@ void core::start_render() {
     // Equal-Z ties resolve earlier-submitted = farther, per the manual.
     std::vector<POLY *> sorted;
     sorted.reserve(ta.poly_lists[2].size());
-    for (auto &p : ta.poly_lists[2]) sorted.push_back(&p);
-    std::stable_sort(sorted.begin(), sorted.end(), [](POLY *a, POLY *b) {
-        return (a->vtx[0].z + a->vtx[1].z + a->vtx[2].z) < (b->vtx[0].z + b->vtx[1].z + b->vtx[2].z);
+    for (auto &poly : ta.poly_lists[2]) sorted.push_back(&poly);
+    std::stable_sort(sorted.begin(), sorted.end(), [](POLY *lhs, POLY *rhs) {
+        return (lhs->vtx[0].z + lhs->vtx[1].z + lhs->vtx[2].z) < (rhs->vtx[0].z + rhs->vtx[1].z + rhs->vtx[2].z);
     });
 
     blend_on = true;
     depth_write = false;
     depth_cmp = 6; // auto-sort disables the per-poly depth compare: always "greater or equal"
-    for (POLY *pp : sorted) {
-        POLY &p = *pp;
-        set_poly_tex(p);
-        blend_src = p.tsp_word.SRC_alpha_instr;
-        blend_dst = p.tsp_word.DST_alpha_instr;
+    for (POLY *poly_ptr : sorted) {
+        POLY &poly = *poly_ptr;
+        set_poly_tex(poly);
+        blend_src = poly.tsp_word.SRC_alpha_instr;
+        blend_dst = poly.tsp_word.DST_alpha_instr;
         if constexpr (do_debug) if (render_dbg.cur_pixel) {
-            auto &b = render_dbg.buf[render_dbg.wbuf];
-            b.snap.push_back(p);
-            b.snap_list.push_back(2);
-            render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1;
+            auto &capture = render_dbg.buf[render_dbg.wbuf];
+            capture.snap.push_back(poly);
+            capture.snap_list.push_back(2);
+            render_dbg.cur_idx = static_cast<i32>(capture.snap.size()) - 1;
         }
-        draw_tri<do_debug>(&p.vtx[0], &p.vtx[1], &p.vtx[2]);
+        draw_tri<do_debug>(&poly.vtx[0], &poly.vtx[1], &poly.vtx[2]);
     }
     blend_on = false;
     tex_on = false;
@@ -232,11 +232,11 @@ void core::start_render() {
     rtt_tex_snap = nullptr;
 
     if constexpr (do_debug) if (render_dbg.cur_pixel) {
-        auto &b = render_dbg.buf[render_dbg.wbuf];
-        for (i32 li : {1, 3, 5})
-            for (auto &p : ta.poly_lists[li]) {
-                b.snap.push_back(p);
-                b.snap_list.push_back(static_cast<u8>(li));
+        auto &capture = render_dbg.buf[render_dbg.wbuf];
+        for (i32 list_index : {1, 3, 5})
+            for (auto &poly : ta.poly_lists[list_index]) {
+                capture.snap.push_back(poly);
+                capture.snap_list.push_back(static_cast<u8>(list_index));
             }
     }
 
@@ -246,10 +246,10 @@ void core::start_render() {
 #if DC_RENDLOG
     {
         u64 geo_hash = 0xcbf29ce484222325ull;
-        for (auto &l : ta.poly_lists) for (auto &p : l) for (u32 vi = 0; vi < p.num_vtx; vi++) {
+        for (auto &list : ta.poly_lists) for (auto &poly : list) for (u32 vi = 0; vi < poly.num_vtx; vi++) {
             u32 bits[3];
-            memcpy(bits, &p.vtx[vi].x, 12);
-            for (u32 b : bits) geo_hash = (geo_hash ^ b) * 0x100000001b3ull;
+            memcpy(bits, &poly.vtx[vi].x, 12);
+            for (u32 word : bits) geo_hash = (geo_hash ^ word) * 0x100000001b3ull;
         }
         fprintf(stderr, "[rend vbl%llu] geohash=%016llx hash=%016llx dmas=%llu sqb=%llu wrb=%llu bytes=%llu FB_W=%08x FB_R=%08x PARAM=%08x TAISP=%08x OL=%08x live=%08x park=%08x  O=%zu OMV=%zu T=%zu TMV=%zu PT=%zu Spr=%zu%s\n",
                 (unsigned long long)g_vbl_count, (unsigned long long)geo_hash, (unsigned long long)ta_hash_last,
@@ -261,7 +261,7 @@ void core::start_render() {
     }
 #endif
     if (capture_hw_snap) {
-        std::lock_guard<std::mutex> lk(render_passes_mtx);
+        std::lock_guard<std::mutex> lock(render_passes_mtx);
         for (i32 i = 0; i < 6; i++) {
             hw_snap.lists[i].swap(ta.poly_lists[i]);
             hw_snap.modvol_groups[i].swap(ta.modvol_groups[i]);
@@ -276,47 +276,47 @@ void core::start_render() {
         const u64 seen = inspect_seen_seq.load(std::memory_order_relaxed);
         if (seen && render_frame_seq >= seen && render_frame_seq - seen <= 4) {
           if (!inspect_history_offset && !inspect_hold) {
-            InspectFrame f;
-            f.id = inspect_next_id++;
-            f.geo = hw_snap;
+            InspectFrame frame;
+            frame.id = inspect_next_id++;
+            frame.geo = hw_snap;
             for (i32 li = 0; li < 6; li++) {
-                for (auto &p : hw_snap.lists[li]) {
-                    if (!p.pcw.texture) continue;
-                    const u64 key = inspect_texkey(p.tcw, p.tsp_word);
-                    if (f.tex_map.count(key)) continue;
-                    const u64 hash = texture_source_hash(p.tcw, p.tsp_word);
-                    f.tex_map.emplace(key, hash);
-                    auto pit = inspect_tex_pool.find(hash);
-                    if (pit == inspect_tex_pool.end()) {
+                for (auto &poly : hw_snap.lists[li]) {
+                    if (!poly.pcw.texture) continue;
+                    const u64 key = inspect_texkey(poly.tcw, poly.tsp_word);
+                    if (frame.tex_map.count(key)) continue;
+                    const u64 hash = texture_source_hash(poly.tcw, poly.tsp_word);
+                    frame.tex_map.emplace(key, hash);
+                    auto pool_entry = inspect_tex_pool.find(hash);
+                    if (pool_entry == inspect_tex_pool.end()) {
                         u32 vbase, vsize;
-                        texture_vram_range(p.tcw, p.tsp_word, vbase, vsize);
-                        TexEntry e;
-                        e.vbase = vbase;
-                        e.vsize = vsize;
-                        e.refs = 0;
-                        e.bytes.resize(vsize);
+                        texture_vram_range(poly.tcw, poly.tsp_word, vbase, vsize);
+                        TexEntry entry;
+                        entry.vbase = vbase;
+                        entry.vsize = vsize;
+                        entry.refs = 0;
+                        entry.bytes.resize(vsize);
                         const u32 first = std::min(vsize, 0x800000u - vbase);
-                        memcpy(e.bytes.data(), RAM + vbase, first);
-                        if (first < vsize) memcpy(e.bytes.data() + first, RAM, vsize - first);
-                        pit = inspect_tex_pool.emplace(hash, std::move(e)).first;
+                        memcpy(entry.bytes.data(), RAM + vbase, first);
+                        if (first < vsize) memcpy(entry.bytes.data() + first, RAM, vsize - first);
+                        pool_entry = inspect_tex_pool.emplace(hash, std::move(entry)).first;
                     }
                     bool dup = false;
-                    for (u64 h : f.tex_hashes) if (h == hash) {
+                    for (u64 existing : frame.tex_hashes) if (existing == hash) {
                         dup = true;
                         break;
                     }
                     if (!dup) {
-                        f.tex_hashes.push_back(hash);
-                        pit->second.refs++;
+                        frame.tex_hashes.push_back(hash);
+                        pool_entry->second.refs++;
                     }
                 }
             }
-            f.clut.assign(PALETTE_RAM, PALETTE_RAM + 1024);
-            f.pal_ctrl = PAL_RAM_CTRL;
-            inspect_history.push_back(std::move(f));
+            frame.clut.assign(PALETTE_RAM, PALETTE_RAM + 1024);
+            frame.pal_ctrl = PAL_RAM_CTRL;
+            inspect_history.push_back(std::move(frame));
             while (inspect_history.size() > inspect_history_max) {
-                for (u64 h : inspect_history.front().tex_hashes) {
-                    auto it = inspect_tex_pool.find(h);
+                for (u64 hash : inspect_history.front().tex_hashes) {
+                    auto it = inspect_tex_pool.find(hash);
                     if (it != inspect_tex_pool.end() && --it->second.refs == 0) inspect_tex_pool.erase(it);
                 }
                 inspect_history.pop_front();
@@ -338,21 +338,21 @@ void core::start_render() {
     if (!skip_software_raster && !render_skip)
         mark_framebuffer_written(FB_W_SOF1.u, (FB_Y_CLIP.max + 1) * FB_W_LINESTRIDE.u * 8);
 
-    for (auto &l : ta.poly_lists) l.clear();
-    for (auto &g : ta.modvol_groups) g.clear();
+    for (auto &list : ta.poly_lists) list.clear();
+    for (auto &groups : ta.modvol_groups) groups.clear();
     ta.modvol_group_active = false;
 
     const u64 render_bytes = ta_bytes;
     ta_bytes = 0;
     ta_unbind_render_buffer();
-    i64 rdone = static_cast<i64>(RENDER_DONE_BASE_CYC + render_bytes * RENDER_DONE_CYC_PER_BYTE);
-    if (rdone > RENDER_DONE_MAX_CYC) rdone = RENDER_DONE_MAX_CYC;
-    bus->sb.raise_interrupt(hirq_render_done_isp, rdone);
-    bus->sb.raise_interrupt(hirq_render_done_tsp, rdone + rdone / 16);
-    bus->sb.raise_interrupt(hirq_render_done_video, rdone + rdone / 8);
+    i64 render_done_delay = static_cast<i64>(RENDER_DONE_BASE_CYC + render_bytes * RENDER_DONE_CYC_PER_BYTE);
+    if (render_done_delay > RENDER_DONE_MAX_CYC) render_done_delay = RENDER_DONE_MAX_CYC;
+    bus->sb.raise_interrupt(hirq_render_done_isp, render_done_delay);
+    bus->sb.raise_interrupt(hirq_render_done_tsp, render_done_delay + render_done_delay / 16);
+    bus->sb.raise_interrupt(hirq_render_done_video, render_done_delay + render_done_delay / 8);
 #if DC_SUBSYS_TIMING
     dbg_t_render += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch()) .count()) - _hr0;
+                        std::chrono::steady_clock::now().time_since_epoch()) .count()) - render_start_ns;
 #endif
 }
 

@@ -44,7 +44,7 @@ struct core {
 
     void reset();
     template<bool do_debug> void start_render();
-    void set_poly_tex(POLY &p);
+    void set_poly_tex(POLY &poly);
     // 0 none; 1 cull-if-small; 2 cull-if-negative; 3 cull-if-positive. Every nonzero mode also culls
     // |area| < FPU_CULL_VAL.
     inline bool cull_tri(f32 area, u32 mode) const { return HOLLY::cull_tri(area, mode, FPU_CULL_VAL.f); }
@@ -54,16 +54,16 @@ struct core {
     void new_frame();
     void process_global_pcw(PCW cmd);
     void capture_user_clip();
-    u64 read_io(u32 addr, u8 sz, bool *success);
-    void write_io(u32 addr, u8 sz, u64 val, bool *success);
-    void write_ta_fifo(u32 addr, u8 sz, u64 val, bool *success);
+    u64 read_io(u32 addr, u8 size, bool *success);
+    void write_io(u32 addr, u8 size, u64 val, bool *success);
+    void write_ta_fifo(u32 addr, u8 size, u64 val, bool *success);
     void ta_fifo_burst32(const u8 *data);
 
 #if DC_RENDLOG
     u64 ta_hash_run{0xcbf29ce484222325ull};
     u64 ta_hash_last{};
-    void ta_hash32(u32 v) {
-        ta_hash_run = (ta_hash_run ^ v) * 0x100000001b3ull;
+    void ta_hash32(u32 word) {
+        ta_hash_run = (ta_hash_run ^ word) * 0x100000001b3ull;
     }
 
     void ta_hash_latch() {
@@ -160,9 +160,9 @@ struct core {
     } render_dbg;
     void recalc_frame_timing();
     u64 schedule_frame(scheduler_callback vblankfunc, u64 cur_clock);
-    u32 get_polygon_typenum(u8 wrd);
-    u32 get_vertex_typenum(u8 wrd);
-    u32 get_sprite_typenum(u8 wrd);
+    u32 get_polygon_typenum(u8 obj_control);
+    u32 get_vertex_typenum(u8 obj_control);
+    u32 get_sprite_typenum(u8 obj_control);
     u32 poly_size(u32 poly_kind);
     u32 vertex_size(u32 vertex_kind);
     u32 sprite_vertex_size(u32 vertex_kind);
@@ -226,7 +226,7 @@ struct core {
     void ta_region_tile_addr_and_size(u32 &addr, u32 &size) const;
     // CORE writes back no tile past the region array's tiles.
     void region_extent(u16 &w, u16 &h) const;
-    static constexpr u32 ta_opb_size(u32 n) { return n == 0 ? 0 : 16u << n; }
+    static constexpr u32 ta_opb_size(u32 size_code) { return size_code == 0 ? 0 : 16u << size_code; }
     bool ta_render_bound{};
     void ingest_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2);
     void rasterize_modvol(VERTEX *v0, VERTEX *v1, VERTEX *v2, bool or_mode);
@@ -241,7 +241,7 @@ struct core {
     void setpix_packmode(i32 x, i32 y, f32 r, f32 g, f32 b);
     template<bool do_debug> void fb_write_pixel(i32 x, i32 y, f32 a, f32 r, f32 g, f32 b);
     template<bool do_debug> void fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b);
-    template<bool do_debug> void blend_pixel(i32 x, i32 y, f32 sr, f32 sg, f32 sb, f32 sa);
+    template<bool do_debug> void blend_pixel(i32 x, i32 y, f32 src_r, f32 src_g, f32 src_b, f32 src_a);
     template<bool do_debug> void sample_texture(i32 tx, i32 ty, f32 *out_argb);
     template<bool do_debug> void sample_texture_f(f32 fx, f32 fy, f32 *out_argb);
     void decode_texture_to_rgba(const TCW &tcw, const TSP_WORD &tsp, u32 *out, u32 mip_level = 0);
@@ -474,13 +474,13 @@ public:
     void mark_vram_written(u32 off, u32 size) {
         if (!size) return;
         const u64 version = vram_write_generation.fetch_add(1, std::memory_order_relaxed) + 1;
-        for_vram_pages(off, size, [&](u32 p) { vram_page_epoch[p].store(version, std::memory_order_release); });
+        for_vram_pages(off, size, [&](u32 page) { vram_page_epoch[page].store(version, std::memory_order_release); });
     }
 
     u64 vram_range_epoch(u32 off, u32 size) const {
         u64 version = 0;
-        for_vram_pages(off, size, [&](u32 p) {
-            const u64 page_version = vram_page_epoch[p].load(std::memory_order_acquire);
+        for_vram_pages(off, size, [&](u32 page) {
+            const u64 page_version = vram_page_epoch[page].load(std::memory_order_acquire);
             if (page_version > version) version = page_version;
         });
         return version;
@@ -498,18 +498,18 @@ public:
     const u8 *inspect_tex_ptr{};
     u32 inspect_tex_lo{}, inspect_tex_hi{};
     template<bool do_debug>
-    inline u8 tex_R8(u32 a) const {
-        a &= 0x7fffffu;
+    inline u8 tex_R8(u32 addr) const {
+        addr &= 0x7fffffu;
         if constexpr (do_debug) {
-            const u32 historical = (a - inspect_tex_lo) & 0x7fffffu;
+            const u32 historical = (addr - inspect_tex_lo) & 0x7fffffu;
             if (inspect_tex_ptr && historical < inspect_tex_hi - inspect_tex_lo) return inspect_tex_ptr[historical];
         }
-        return (rtt_tex_snap && a >= rtt_tex_lo && a < rtt_tex_hi) ? rtt_tex_snap[a - rtt_tex_lo] : RAM[a];
+        return (rtt_tex_snap && addr >= rtt_tex_lo && addr < rtt_tex_hi) ? rtt_tex_snap[addr - rtt_tex_lo] : RAM[addr];
     }
 
     template<bool do_debug>
-    inline u16 tex_R16(u32 a) const {
-        return static_cast<u16>(tex_R8<do_debug>(a) | (static_cast<u16>(tex_R8<do_debug>(a + 1)) << 8));
+    inline u16 tex_R16(u32 addr) const {
+        return static_cast<u16>(tex_R8<do_debug>(addr) | (static_cast<u16>(tex_R8<do_debug>(addr + 1)) << 8));
     }
 
     template<bool do_debug>
@@ -878,7 +878,7 @@ public:
     u32 yuv_buf_len{};
     u8 yuv_buf[512]{}; // one macroblock of input: 384 for 420, 512 for 422
     void yuv_dma(u32 src_addr, u32 len);
-    void yuv_fifo_write(u64 val, u8 sz); // YUV input FIFO: 0x10800000
+    void yuv_fifo_write(u64 val, u8 size); // YUV input FIFO: 0x10800000
     void yuv_emit_macroblock();
     union { // TA_OL_LIMIT
         struct {

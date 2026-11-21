@@ -29,64 +29,64 @@ void decode_texture_to_rgba(const texture_source &source, const TCW &tcw, const 
         if (vq) vq_idx_base = cb_base + VQMipPoint[idx];
         else data_base = cb_base + OtherMipPoint[idx] * bpp / 8;
     }
-    const u32 pal = tcw.palette.pal_select;
-    auto q = [](f32 v) -> u32 {
-        i32 i = static_cast<i32>(v * 255.0f + 0.5f);
-        return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i);
+    const u32 palette_select = tcw.palette.pal_select;
+    auto to_byte = [](f32 value) -> u32 {
+        i32 scaled = static_cast<i32>(value * 255.0f + 0.5f);
+        return static_cast<u32>(scaled < 0 ? 0 : scaled > 255 ? 255 : scaled);
     };
-    auto pack = [&](f32 a, f32 r, f32 g, f32 b) -> u32 { return (q(a) << 24) | (q(b) << 16) | (q(g) << 8) | q(r); };
+    auto pack = [&](f32 a, f32 r, f32 g, f32 b) -> u32 { return (to_byte(a) << 24) | (to_byte(b) << 16) | (to_byte(g) << 8) | to_byte(r); };
 
     for (u32 y = 0; y < h; y++) {
         for (u32 x = 0; x < w; x++) {
             f32 a = 1, r = 0, g = 0, b = 0;
             if (paletted) {
-                u32 off = twiddle(x, y, w, h), pidx;
-                if (fmt == 6) pidx = (((pal & 0x30) << 4) | static_cast<u32>(read8(data_base + off))) & 0x3FF;
+                u32 off = twiddle(x, y, w, h), palette_index;
+                if (fmt == 6) palette_index = (((palette_select & 0x30) << 4) | static_cast<u32>(read8(data_base + off))) & 0x3FF;
                 else {
                     u32 byte = static_cast<u32>(read8(data_base + (off >> 1)));
-                    pidx = ((pal << 4) | ((byte >> ((off & 1) * 4)) & 0xF)) & 0x3FF;
+                    palette_index = ((palette_select << 4) | ((byte >> ((off & 1) * 4)) & 0xF)) & 0x3FF;
                 }
-                u32 c = source.palette[pidx];
+                u32 entry = source.palette[palette_index];
                 switch (source.pal_ctrl & 3) {
-                    case 0: a = (c & 0x8000) ? 1.f : 0.f; r = ((c >> 10) & 0x1F) / 31.f; g = ((c >> 5) & 0x1F) / 31.f; b = (c & 0x1F) / 31.f; break;
-                    case 1: a = 1.f; r = ((c >> 11) & 0x1F) / 31.f; g = ((c >> 5) & 0x3F) / 63.f; b = (c & 0x1F) / 31.f; break;
-                    case 2: a = ((c >> 12) & 0xF) / 15.f; r = ((c >> 8) & 0xF) / 15.f; g = ((c >> 4) & 0xF) / 15.f; b = (c & 0xF) / 15.f; break;
-                    default: a = ((c >> 24) & 0xFF) / 255.f; r = ((c >> 16) & 0xFF) / 255.f; g = ((c >> 8) & 0xFF) / 255.f; b = (c & 0xFF) / 255.f; break;
+                    case 0: a = (entry & 0x8000) ? 1.f : 0.f; r = ((entry >> 10) & 0x1F) / 31.f; g = ((entry >> 5) & 0x1F) / 31.f; b = (entry & 0x1F) / 31.f; break;
+                    case 1: a = 1.f; r = ((entry >> 11) & 0x1F) / 31.f; g = ((entry >> 5) & 0x3F) / 63.f; b = (entry & 0x1F) / 31.f; break;
+                    case 2: a = ((entry >> 12) & 0xF) / 15.f; r = ((entry >> 8) & 0xF) / 15.f; g = ((entry >> 4) & 0xF) / 15.f; b = (entry & 0xF) / 15.f; break;
+                    default: a = ((entry >> 24) & 0xFF) / 255.f; r = ((entry >> 16) & 0xFF) / 255.f; g = ((entry >> 8) & 0xFF) / 255.f; b = (entry & 0xFF) / 255.f; break;
                 }
             } else if (fmt == 3) { // YUV422: texel pair shares U,V: even=[Y0|U], odd=[Y1|V]. Can be VQ.
-                u32 he, ho;
+                u32 even_texel, odd_texel;
                 if (vq) { // VQ-YUV422: even/odd of the pair live in the same 2x2 codebook block, sub 0/2 or 1/3
                     u32 idx = static_cast<u32>(read8(vq_idx_base + twiddle(x >> 1, y >> 1, w >> 1, h >> 1)));
                     u32 sub = (y & 1);
-                    he = read16(cb_base + idx * 8 + sub * 2);
-                    ho = read16(cb_base + idx * 8 + (sub | 2u) * 2);
+                    even_texel = read16(cb_base + idx * 8 + sub * 2);
+                    odd_texel = read16(cb_base + idx * 8 + (sub | 2u) * 2);
                 } else {
-                    u32 xe = x & ~1u, xo = x | 1u;
-                    u32 oe = twiddled ? twiddle(xe, y, w, h) : y * row_stride + xe;
-                    u32 oo = twiddled ? twiddle(xo, y, w, h) : y * row_stride + xo;
-                    he = read16(data_base + oe * 2);
-                    ho = read16(data_base + oo * 2);
+                    u32 even_x = x & ~1u, odd_x = x | 1u;
+                    u32 even_offset = twiddled ? twiddle(even_x, y, w, h) : y * row_stride + even_x;
+                    u32 odd_offset = twiddled ? twiddle(odd_x, y, w, h) : y * row_stride + odd_x;
+                    even_texel = read16(data_base + even_offset * 2);
+                    odd_texel = read16(data_base + odd_offset * 2);
                 }
-                f32 Y = (x & 1) ? (ho >> 8) : (he >> 8), rr, gg, bb;
-                yuv_to_rgb(Y, he & 0xFF, ho & 0xFF, rr, gg, bb);
+                f32 Y = (x & 1) ? (odd_texel >> 8) : (even_texel >> 8), red, green, blue;
+                yuv_to_rgb(Y, even_texel & 0xFF, odd_texel & 0xFF, red, green, blue);
                 a = 1.f;
-                r = rr / 255.f;
-                g = gg / 255.f;
-                b = bb / 255.f;
+                r = red / 255.f;
+                g = green / 255.f;
+                b = blue / 255.f;
             } else {
-                u32 d;
+                u32 texel;
                 if (vq) {
                     u32 idx = static_cast<u32>(read8(vq_idx_base + twiddle(x >> 1, y >> 1, w >> 1, h >> 1)));
                     u32 sub = (y & 1) | ((x & 1) << 1);
-                    d = read16(cb_base + idx * 8 + sub * 2);
+                    texel = read16(cb_base + idx * 8 + sub * 2);
                 } else {
                     u32 off = twiddled ? twiddle(x, y, w, h) : y * row_stride + x;
-                    d = read16(data_base + off * 2);
+                    texel = read16(data_base + off * 2);
                 }
                 switch (fmt) {
-                    case 0: a = (d & 0x8000) ? 1.f : 0.f; r = ((d >> 10) & 0x1F) / 31.f; g = ((d >> 5) & 0x1F) / 31.f; b = (d & 0x1F) / 31.f; break;
-                    case 1: a = 1.f; r = ((d >> 11) & 0x1F) / 31.f; g = ((d >> 5) & 0x3F) / 63.f; b = (d & 0x1F) / 31.f; break;
-                    default: a = ((d >> 12) & 0xF) / 15.f; r = ((d >> 8) & 0xF) / 15.f; g = ((d >> 4) & 0xF) / 15.f; b = (d & 0xF) / 15.f; break;
+                    case 0: a = (texel & 0x8000) ? 1.f : 0.f; r = ((texel >> 10) & 0x1F) / 31.f; g = ((texel >> 5) & 0x1F) / 31.f; b = (texel & 0x1F) / 31.f; break;
+                    case 1: a = 1.f; r = ((texel >> 11) & 0x1F) / 31.f; g = ((texel >> 5) & 0x3F) / 63.f; b = (texel & 0x1F) / 31.f; break;
+                    default: a = ((texel >> 12) & 0xF) / 15.f; r = ((texel >> 8) & 0xF) / 15.f; g = ((texel >> 4) & 0xF) / 15.f; b = (texel & 0xF) / 15.f; break;
                 }
             }
             out[y * w + x] = pack(a, r, g, b);
@@ -96,7 +96,7 @@ void decode_texture_to_rgba(const texture_source &source, const TCW &tcw, const 
 
 void texture_vram_range(u32 text_control, const TCW &tcw, const TSP_WORD &tsp, u32 &base, u32 &size) {
     const u32 fmt = tcw.normal.pixel_format;
-    const bool pal = fmt == 5 || fmt == 6;
+    const bool paletted = fmt == 5 || fmt == 6;
     const u32 w = 8u << tsp.tex_u_size;
     const bool mip = tcw.normal.mipmapped;
     const u32 h = mip ? w : (8u << tsp.tex_v_size);
@@ -104,7 +104,7 @@ void texture_vram_range(u32 text_control, const TCW &tcw, const TSP_WORD &tsp, u
     base = (tcw.normal.tex_addr << 3) & 0x7fffffu;
     if (tcw.normal.vq_compressed) size = (mip ? VQMipPoint[tsp.tex_u_size + 3] : VQ_CODEBOOK_SIZE) + w * h / 4;
     else {
-        const u32 stride = !pal && tcw.normal.stride_select && tcw.normal.scan_order ? (text_control & 31) * 32 : w;
+        const u32 stride = !paletted && tcw.normal.stride_select && tcw.normal.scan_order ? (text_control & 31) * 32 : w;
         size = ((h - 1) * stride + w) * bpp / 8;
         if (mip) size += OtherMipPoint[tsp.tex_u_size + 3] * bpp / 8;
     }
@@ -112,8 +112,8 @@ void texture_vram_range(u32 text_control, const TCW &tcw, const TSP_WORD &tsp, u
 
 u64 texture_source::range_version(u32 off, u32 size) const {
     u64 version = 0;
-    core::for_vram_pages(off, size, [&](u32 p) {
-        const u64 page_version = live_versions ? live_versions[p].load(std::memory_order_acquire) : versions[p];
+    core::for_vram_pages(off, size, [&](u32 page) {
+        const u64 page_version = live_versions ? live_versions[page].load(std::memory_order_acquire) : versions[page];
         if (page_version > version) version = page_version;
     });
     return version;

@@ -16,8 +16,8 @@ void core::TA_FIFO_DMA(u32 src_addr, u32 tx_len, void *src, u32 src_len)
 void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
 {
 #if DC_TA_PROF || DC_RENDLOG
-    u64 _p0 = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
-    u64 _t0 = emu_rdtsc();
+    u64 start_ns = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+    u64 start_tsc = emu_rdtsc();
     {
         dbg_ta_dmas++;
         dbg_ta_bursts += tx_len >> 5;
@@ -53,21 +53,21 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
     }
 #if DC_TA_PROF || DC_RENDLOG
     {
-        dbg_ta_fifo_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - _p0;
-        dbg_ta_tsc += emu_rdtsc() - _t0;
+        dbg_ta_fifo_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - start_ns;
+        dbg_ta_tsc += emu_rdtsc() - start_tsc;
     }
 #endif
 }
 
-    void core::write_ta_fifo(u32 addr, u8 sz, u64 val, bool *success) {
-    auto push32 = [&](u32 v) {
+    void core::write_ta_fifo(u32 addr, u8 size, u64 val, bool *success) {
+    auto push32 = [&](u32 word) {
 #if DC_RENDLOG
-        ta_hash32(v);
+        ta_hash32(word);
 #endif
         ta_bytes += 4; // render-done cost model
         if (ta_async_on) {
             // Stage into a producer-local 32-byte burst, hand off to the worker on each full burst.
-            cW32(ta_stage, ta_stage_idx, v);
+            cW32(ta_stage, ta_stage_idx, word);
             ta_stage_idx += 4;
             if (ta_stage_idx == 32) {
 #if DC_TA_PROF || DC_RENDLOG
@@ -79,7 +79,7 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
             }
             return;
         }
-        cW32(ta.cmd_buffer, ta.cmd_buffer_index, v);
+        cW32(ta.cmd_buffer, ta.cmd_buffer_index, word);
         ta.cmd_buffer_index += 4;
 
         if ((ta.cmd_buffer_index & 0x1F) == 0) {
@@ -89,30 +89,30 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
         assert(ta.cmd_buffer_index < sizeof(ta.cmd_buffer));
     };
 
-    if (sz == 4) {
+    if (size == 4) {
         push32(static_cast<u32>(val));
         return;
     }
 
-    if (sz == 8) {
+    if (size == 8) {
         push32(static_cast<u32>(val));
         push32(static_cast<u32>(val >> 32));
         return;
     }
 
-    printf("\nWARN TA FIFO write size %d addr=%08x val=%08llx", sz, addr, val);
+    printf("\nWARN TA FIFO write size %d addr=%08x val=%08llx", size, addr, val);
 }
 
 void core::ta_fifo_burst32(const u8 *data) {
 #if DC_TA_PROF || DC_RENDLOG
     dbg_ta_sq_bursts++;
-    u64 t0 = emu_rdtsc();
+    u64 start_tsc = emu_rdtsc();
 #endif
 #if DC_RENDLOG
     for (u32 i = 0; i < 32; i += 4) {
-        u32 v;
-        memcpy(&v, data + i, 4);
-        ta_hash32(v);
+        u32 word;
+        memcpy(&word, data + i, 4);
+        ta_hash32(word);
     }
 #endif
     ta_bytes += 32; // render-done cost model
@@ -122,13 +122,13 @@ void core::ta_fifo_burst32(const u8 *data) {
             ta_sq_pub_ctr = 0;
         }
 #if DC_TA_PROF || DC_RENDLOG
-        dbg_ta_tsc += emu_rdtsc() - t0;
+        dbg_ta_tsc += emu_rdtsc() - start_tsc;
 #endif
         return;
     }
     ta_process_burst(data);
 #if DC_TA_PROF || DC_RENDLOG
-    dbg_ta_tsc += emu_rdtsc() - t0;
+    dbg_ta_tsc += emu_rdtsc() - start_tsc;
 #endif
 }
 
@@ -184,21 +184,21 @@ void core::ta_producer_step(const u8 *burst32) {
 
     PCW cmd;
     memcpy(&cmd.u, burst32, 4); // at a boundary: this burst's first word is a real PCW
-    const u32 pt = cmd.para_type;
+    const u32 para_type = cmd.para_type;
 
-    if (pt < 6 && ta_prod.first_gp) { // TA_cmd: first global param of a list establishes list_type
+    if (para_type < 6 && ta_prod.first_gp) { // TA_cmd: first global param of a list establishes list_type
         ta_prod.first_gp = false;
         if (cmd.list_type <= HPL_punchthru) ta_prod.list_type = cmd.list_type;
     }
-    if (pt == 4) { // poly/MV header
+    if (para_type == 4) { // poly/MV header
         ta_prod.sprite = false;
         ta_prod.glob_lo8 = cmd.u & 0xFF;
-    } else if (pt == 5) { // sprite header
+    } else if (para_type == 5) { // sprite header
         ta_prod.sprite = true;
         ta_prod.glob_lo8 = cmd.u & 0xFF;
-    } else if (pt == 6) { ta_prod.glob_lo8 = cmd.u & 0xFF; } // reserved global
+    } else if (para_type == 6) { ta_prod.glob_lo8 = cmd.u & 0xFF; } // reserved global
 
-    if (pt == 0) { // END_OF_LIST -- raise here, on the thread that owns the scheduler
+    if (para_type == 0) { // END_OF_LIST -- raise here, on the thread that owns the scheduler
         interruptmasks irqn = ta_list_irq(ta_prod.list_type);
         if (irqn != hirq_render_done_video) bus->sb.raise_interrupt(irqn, 200);
         ta_prod.list_type = HPL_none;
@@ -217,9 +217,9 @@ void core::set_ta_async(bool on) {
     if (on == ta_async_on) return;
     if (on) {
         ta_prod_reset();
-        ta_q.start([this](const u8 *d) {
+        ta_q.start([this](const u8 *burst) {
             t_ta_worker = true;
-            ta_process_burst(d);
+            ta_process_burst(burst);
         });
         ta_async_on = true;
     } else {

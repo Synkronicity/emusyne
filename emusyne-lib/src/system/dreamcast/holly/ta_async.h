@@ -78,26 +78,26 @@ struct ta_async {
 
 private:
     void worker_main() {
-        u64 t = 0;
+        u64 consumed = 0;
         for (;;) {
-            u64 h = head.load(std::memory_order_acquire);
-            if (t == h) {
-                for (i32 s = 0; s < 1024 && t == head.load(std::memory_order_acquire); s++) TA_PAUSE();
-                h = head.load(std::memory_order_acquire);
-                if (t == h) {
+            u64 published = head.load(std::memory_order_acquire);
+            if (consumed == published) {
+                for (i32 s = 0; s < 1024 && consumed == head.load(std::memory_order_acquire); s++) TA_PAUSE();
+                published = head.load(std::memory_order_acquire);
+                if (consumed == published) {
                     if (stop_flag.load(std::memory_order_acquire)) return;
                     parked.store(true, std::memory_order_seq_cst);
-                    if (head.load(std::memory_order_seq_cst) == t) head.wait(t, std::memory_order_acquire);
+                    if (head.load(std::memory_order_seq_cst) == consumed) head.wait(consumed, std::memory_order_acquire);
                     parked.store(false, std::memory_order_seq_cst);
                     continue;
                 }
             }
             if (stop_flag.load(std::memory_order_acquire)) return;
-            while (t < h) {
-                process(ring[t & MASK].b);
-                t++;
+            while (consumed < published) {
+                process(ring[consumed & MASK].b);
+                consumed++;
             }
-            tail.store(t, std::memory_order_release);
+            tail.store(consumed, std::memory_order_release);
         }
     }
 

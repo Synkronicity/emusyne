@@ -17,10 +17,10 @@ static void delayed_raise_interrupt(void *ptr, u64 key, u64 clock, u32 jitter)
 void SYSTEM_BUS::raise_interrupt(HOLLY::interruptmasks irq_num, i64 delay)
 {
     if (delay > 0) {
-        i64 tcode = static_cast<i64>(bus->master_cycles) + delay;
+        i64 raise_at = static_cast<i64>(bus->master_cycles) + delay;
         u64 key = irq_num;
 
-        bus->scheduler.add_or_run_abs(tcode, key, this, &delayed_raise_interrupt, nullptr);
+        bus->scheduler.add_or_run_abs(raise_at, key, this, &delayed_raise_interrupt, nullptr);
         return;
     }
 #if DC_DIAG
@@ -93,14 +93,14 @@ void SYSTEM_BUS::recalc_interrupts() {
     if (level4) highest_level = 4;
     if (level6) highest_level = 6;
 
-    u32 lv = IRQ_outputs[highest_level];
+    u32 irl_code = IRQ_outputs[highest_level];
 #ifdef DCDBG_HOLLY_IRQ
-    printf("\nSET HOLLY IRQ OUT LEVEL TO %d", lv);
+    printf("\nSET HOLLY IRQ OUT LEVEL TO %d", irl_code);
 #endif
-    bus->cpu.set_IRL(lv);
+    bus->cpu.set_IRL(irl_code);
 }
 
-u64 SYSTEM_BUS::read(u32 addr, u8 sz, bool *success) {
+u64 SYSTEM_BUS::read(u32 addr, u8 size, bool *success) {
     switch (addr) {
         case 0x005F6800: { return io.SB_C2DSTAT; }
         case 0x005F6804: { return io.SB_C2DLEN; }
@@ -141,7 +141,7 @@ u64 SYSTEM_BUS::read(u32 addr, u8 sz, bool *success) {
         case 0x005F6954: { return io.SB_G2DTEXT; }
     }
     *success = false;
-    printf("\nBUS read bad reg %08x(%d)", addr, sz);
+    printf("\nBUS read bad reg %08x(%d)", addr, size);
     return 0;
 }
 
@@ -191,17 +191,17 @@ void SYSTEM_BUS::write_SDST(u32 val)
     u32 sddiv = 0;
     auto next_table_link = [&]() -> u32 {
         u32 base = io.SB_SDSTAW & 0xFFFFFF;
-        u32 boff = base + sddiv * (io.SB_SDWLT == 0 ? 2u : 4u);
-        u32 v = (io.SB_SDWLT == 0) ? *reinterpret_cast<u16 *>(ram + (boff)) : *reinterpret_cast<u32 *>(ram + (boff));
+        u32 entry_addr = base + sddiv * (io.SB_SDWLT == 0 ? 2u : 4u);
+        u32 entry = (io.SB_SDWLT == 0) ? *reinterpret_cast<u16 *>(ram + (entry_addr)) : *reinterpret_cast<u32 *>(ram + (entry_addr));
         sddiv++;
-        return v;
+        return entry;
     };
     u32 link = next_table_link();
     for (u32 guard = 0; link != 2 && guard < 0x40000; ++guard) {
-        u32 ea = (io.SB_SDBAAW + (io.SB_SDLAS ? (link << 5) : (link & ~31u))) & 0xFFFFFF;
-        u32 size = *reinterpret_cast<u32 *>(ram + (ea + 0x18)); // 32-byte units
-        u32 next = *reinterpret_cast<u32 *>(ram + (ea + 0x1C));
-        if (size) bus->holly.TA_FIFO_load(ea, size << 5, ram);
+        u32 block_addr = (io.SB_SDBAAW + (io.SB_SDLAS ? (link << 5) : (link & ~31u))) & 0xFFFFFF;
+        u32 size = *reinterpret_cast<u32 *>(ram + (block_addr + 0x18)); // 32-byte units
+        u32 next = *reinterpret_cast<u32 *>(ram + (block_addr + 0x1C));
+        if (size) bus->holly.TA_FIFO_load(block_addr, size << 5, ram);
         link = (next == 1) ? next_table_link() : next;
     }
     io.SB_SDST = 0;
@@ -210,7 +210,7 @@ void SYSTEM_BUS::write_SDST(u32 val)
 }
 
 
-void SYSTEM_BUS::write(u32 addr, u8 sz, u64 val, bool *success) {
+void SYSTEM_BUS::write(u32 addr, u8 size, u64 val, bool *success) {
     switch (addr) {
         case 0x005F6800: { io.SB_C2DSTAT = (val & 0x03FFFFE0); /*printf("\nSB-C2DSTAT WRITE %08llx cyc:%llu", val, sh4.trace_cycles)*/ (void)0; return; }
         case 0x005F6804: { io.SB_C2DLEN = (val & 0x00FFFFE0); return; }
@@ -248,7 +248,7 @@ void SYSTEM_BUS::write(u32 addr, u8 sz, u64 val, bool *success) {
     }
 
     *success = false;
-    printf("\nBUS write bad reg %08x(%d): %08llx", addr, sz, val);
+    printf("\nBUS write bad reg %08x(%d): %08llx", addr, size, val);
 }
 
 }

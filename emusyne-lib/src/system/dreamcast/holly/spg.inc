@@ -27,15 +27,15 @@ void core::vblank_in()
     bus->sb.raise_interrupt(hirq_vblank_in, -1);
 #if DC_DIAG
     // The raised-interrupt histogram and the render/frame rate, every 60 vblanks.
-    static u32 vb = 0;
-    if (++vb % 60 == 0) {
-        static const char *tn[3] = {"NRM", "EXT", "ERR"};
-        printf("\n[HOLLY @vb%u] interlace=%u renders/60=%llu ta_inits/60=%llu |", vb, SPG_CONTROL.interlace, g_render_starts, g_ta_inits);
+    static u32 vblank_count = 0;
+    if (++vblank_count % 60 == 0) {
+        static const char *bank_names[3] = {"NRM", "EXT", "ERR"};
+        printf("\n[HOLLY @vb%u] interlace=%u renders/60=%llu ta_inits/60=%llu |", vblank_count, SPG_CONTROL.interlace, g_render_starts, g_ta_inits);
         g_render_starts = 0;
         g_ta_inits = 0;
         for (u32 t = 0; t < 3; t++)
             for (u32 b = 0; b < 32; b++)
-                if (g_holly_irq_cnt[t][b]) printf(" %s%u=%llu", tn[t], b, g_holly_irq_cnt[t][b]);
+                if (g_holly_irq_cnt[t][b]) printf(" %s%u=%llu", bank_names[t], b, g_holly_irq_cnt[t][b]);
     }
 #endif
 }
@@ -61,12 +61,12 @@ void core::arm_lightgun(i32 x, i32 y) {
         return;
     }
     // H/V counter offsets to the first active pixel.
-    u32 v = static_cast<u32>(y / (SPG_CONTROL.interlace ? 2 : 1)) + SPG_VBLANK_INT.vblank_out_line + 40;
-    u32 h = static_cast<u32>(x) + 347;
-    v ^= (lightgun_flip >> 1) & 1;
-    h ^= lightgun_flip & 1;
+    u32 v_pos = static_cast<u32>(y / (SPG_CONTROL.interlace ? 2 : 1)) + SPG_VBLANK_INT.vblank_out_line + 40;
+    u32 h_pos = static_cast<u32>(x) + 347;
+    v_pos ^= (lightgun_flip >> 1) & 1;
+    h_pos ^= lightgun_flip & 1;
     lightgun_flip++;
-    SPG_TRIGGER_POS = ((v & 0x3FF) << 16) | (h & 0x3FF);
+    SPG_TRIGGER_POS = ((v_pos & 0x3FF) << 16) | (h_pos & 0x3FF);
 }
 
 

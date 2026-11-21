@@ -15,10 +15,10 @@ static inline u32 pvr_map32(u32 addr) {
     static constexpr u32 static_bits = VRAM_MASK - (VRAM_BANK_BIT * 2 - 1) + 3;
     static constexpr u32 offset_bits = (VRAM_BANK_BIT - 1) & ~3;
     u32 bank = (addr & VRAM_BANK_BIT) / VRAM_BANK_BIT;
-    u32 rv = addr & static_bits;
-    rv |= (addr & offset_bits) * 2;
-    rv |= bank * 4;
-    return rv & VRAM_MASK;
+    u32 mapped = addr & static_bits;
+    mapped |= (addr & offset_bits) * 2;
+    mapped |= bank * 4;
+    return mapped & VRAM_MASK;
 }
 
 static inline u32 pvr_unmap32(u32 linear) {
@@ -284,9 +284,9 @@ struct poly_arena {
     void clear() { n = 0; }
     [[nodiscard]] size_t size() const { return n; }
     [[nodiscard]] bool empty() const { return n == 0; }
-    void swap(poly_arena &o) {
-        buf.swap(o.buf);
-        std::swap(n, o.n);
+    void swap(poly_arena &other) {
+        buf.swap(other.buf);
+        std::swap(n, other.n);
     }
 
     POLY *data() { return buf.data(); }
@@ -301,8 +301,8 @@ struct poly_arena {
 
 static inline bool cull_tri(f32 area, u32 mode, f32 cull_val) {
     if (mode == 0) return false;
-    const f32 aa = area < 0.0f ? -area : area;
-    if (aa < cull_val) return true;
+    const f32 abs_area = area < 0.0f ? -area : area;
+    if (abs_area < cull_val) return true;
     return (mode == 2 && area < 0.0f) || (mode == 3 && area > 0.0f);
 }
 
