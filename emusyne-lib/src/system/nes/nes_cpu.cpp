@@ -149,6 +149,7 @@ void r2A03::write_reg(u32 addr, u32 val)
             return;
         case 0x4016: // JOYSER0
             controller_port1.latch(val&1);
+            controller_port2.latch(val&1);
             return;
         default:
             nes->apu.write_IO(addr, val);
