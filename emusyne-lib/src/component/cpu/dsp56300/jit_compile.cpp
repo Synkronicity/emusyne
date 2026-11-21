@@ -4715,7 +4715,7 @@ void build_driver(core &dsp, state &jit) {
 }
 
 struct background {
-    struct job { request q; std::unique_ptr<compile_input> input; u64 revision{}; bool guest_code{}; };
+    struct job { request wanted; std::unique_ptr<compile_input> input; u64 revision{}; bool guest_code{}; };
     spin_lock lock;
     std::deque<job> jobs;
     std::vector<finished> done;
@@ -4760,20 +4760,20 @@ struct background {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            job j;
+            job next;
             {
                 std::lock_guard held(lock);
                 if (jobs.empty()) continue;
-                j = std::move(jobs.front());
+                next = std::move(jobs.front());
                 jobs.pop_front();
                 queued.fetch_sub(1, std::memory_order_relaxed);
             }
             const auto start = std::chrono::steady_clock::now();
-            core::program_view = &j.input->program;
+            core::program_view = &next.input->program;
             finished out;
-            out.q = j.q;
-            out.revision = j.revision;
-            out.r = compile(dsp, jit, j.q, {context(j.guest_code), &names[j.guest_code]}, j.input->window, out.fell_back);
+            out.wanted = next.wanted;
+            out.revision = next.revision;
+            out.compiled = compile(dsp, jit, next.wanted, {context(next.guest_code), &names[next.guest_code]}, next.input->window, out.fell_back);
             core::program_view = nullptr;
             out.ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
             std::lock_guard held(lock);
@@ -4791,13 +4791,13 @@ void start_background(core &dsp, state &jit) {
     }
 }
 
-void submit(core &dsp, state &jit, const request &q) {
+void submit(core &dsp, state &jit, const request &wanted) {
     prepare_context(dsp, jit);
     auto input = std::make_unique<compile_input>();
     input->program = dsp.program;
     input->window = window_ready(dsp);
     std::lock_guard held(jit.worker->lock);
-    jit.worker->jobs.push_back({q, std::move(input), dsp.program_revision, !jsm::mir_code::host_thread});
+    jit.worker->jobs.push_back({wanted, std::move(input), dsp.program_revision, !jsm::mir_code::host_thread});
     jit.worker->queued.fetch_add(1, std::memory_order_release);
 }
 
@@ -4867,37 +4867,37 @@ u64 hash_words(const core &dsp, const std::vector<u32> &words) {
     return h;
 }
 
-std::unique_ptr<region> compile(core &dsp, state &jit, const request &q, compile_space space, bool window, bool &fell_back) {
+std::unique_ptr<region> compile(core &dsp, state &jit, const request &wanted, compile_space space, bool window, bool &fell_back) {
     fell_back = false;
-    former f(dsp, q);
-    if (!f.run()) return nullptr;
-    auto r = std::make_unique<region>();
-    r->pc = q.pc;
-    r->key = q.key;
+    former flow(dsp, wanted);
+    if (!flow.run()) return nullptr;
+    auto compiled = std::make_unique<region>();
+    compiled->pc = wanted.pc;
+    compiled->key = wanted.key;
     std::set<u32> words;
-    for (const auto &n : f.nodes) {
+    for (const auto &n : flow.nodes) {
         words.insert(n.pc);
         for (u32 k = 1; k < n.ins.words; ++k) words.insert((n.pc + k) & 0xffffff);
     }
-    r->words.assign(words.begin(), words.end());
-    r->hash = hash_words(dsp, r->words);
-    r->instructions = static_cast<u32>(f.nodes.size());
-    emitter e(dsp, jit, space, window, *r, f);
-    if (!e.generate()) {
-        if (!e.fast_failed) return nullptr;
+    compiled->words.assign(words.begin(), words.end());
+    compiled->hash = hash_words(dsp, compiled->words);
+    compiled->instructions = static_cast<u32>(flow.nodes.size());
+    emitter attempt(dsp, jit, space, window, *compiled, flow);
+    if (!attempt.generate()) {
+        if (!attempt.fast_failed) return nullptr;
         fell_back = true;
-        r->sites.clear();
-        r->points.clear();
-        r->entries.clear();
-        former again(dsp, q);
+        compiled->sites.clear();
+        compiled->points.clear();
+        compiled->entries.clear();
+        former again(dsp, wanted);
         if (!again.run()) return nullptr;
-        emitter checked(dsp, jit, space, window, *r, again);
+        emitter checked(dsp, jit, space, window, *compiled, again);
         checked.allow_fast = false;
         if (!checked.generate()) return nullptr;
-        r->blocks = static_cast<u32>(checked.blocks.size());
-        return r;
+        compiled->blocks = static_cast<u32>(checked.blocks.size());
+        return compiled;
     }
-    r->blocks = static_cast<u32>(e.blocks.size());
-    return r;
+    compiled->blocks = static_cast<u32>(attempt.blocks.size());
+    return compiled;
 }
 }

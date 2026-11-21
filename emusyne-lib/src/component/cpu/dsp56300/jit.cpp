@@ -479,29 +479,29 @@ void core::jit_frame_start() {
         changed = true;
     };
     if (j.async) {
-        for (auto &f : take_finished(j)) {
+        for (auto &result : take_finished(j)) {
             j.pending.erase(std::remove_if(j.pending.begin(), j.pending.end(),
-                                           [&](const request &p) { return same_request(p, f.q); }), j.pending.end());
-            j.stats.compile_ns += f.ns;
-            j.stats.background_ns += f.ns;
-            if (!f.r) {
-                if (f.revision == program_revision) {
+                                           [&](const request &p) { return same_request(p, result.wanted); }), j.pending.end());
+            j.stats.compile_ns += result.ns;
+            j.stats.background_ns += result.ns;
+            if (!result.compiled) {
+                if (result.revision == program_revision) {
                     ++j.stats.failed;
-                    j.failed[f.q.pc & 0x1fff].push_back(f.q);
+                    j.failed[result.wanted.pc & 0x1fff].push_back(result.wanted);
                 }
                 continue;
             }
-            if (f.fell_back) ++j.stats.window_fallbacks;
-            if (hash_words(*this, f.r->words) != f.r->hash) {
+            if (result.fell_back) ++j.stats.window_fallbacks;
+            if (hash_words(*this, result.compiled->words) != result.compiled->hash) {
                 ++j.stats.stale;
                 ++j.stats.regions;
-                add_window_code(*f.r);
-                f.r->valid = false;
-                j.regions.push_back(std::move(f.r));
+                add_window_code(*result.compiled);
+                result.compiled->valid = false;
+                j.regions.push_back(std::move(result.compiled));
                 j.checked_revision = ~0ull;
                 continue;
             }
-            install(std::move(f.r));
+            install(std::move(result.compiled));
         }
     }
     for (const auto &q : j.queue) {

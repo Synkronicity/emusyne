@@ -160,12 +160,12 @@ bool window_ready(core &dsp);
 void add_window_code(region &r);
 void remove_window_code(region &r);
 bool handle_window_fault(u64 address, const u64 *gpr, u64 &pc);
-std::unique_ptr<region> compile(core &dsp, state &jit, const request &r, compile_space space, bool window, bool &fell_back);
+std::unique_ptr<region> compile(core &dsp, state &jit, const request &wanted, compile_space space, bool window, bool &fell_back);
 bool flush_if_full(core &dsp, state &jit);
 void prepare_context(core &dsp, state &jit);
-struct finished { request q; std::unique_ptr<region> r; bool fell_back{}; u64 ns{}; u64 revision{}; };
+struct finished { request wanted; std::unique_ptr<region> compiled; bool fell_back{}; u64 ns{}; u64 revision{}; };
 void start_background(core &dsp, state &jit);
-void submit(core &dsp, state &jit, const request &q);
+void submit(core &dsp, state &jit, const request &wanted);
 std::vector<finished> take_finished(state &jit);
 u64 hash_words(const core &dsp, const std::vector<u32> &words);
 extern "C" {
