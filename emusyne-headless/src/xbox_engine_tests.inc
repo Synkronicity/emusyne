@@ -10,7 +10,7 @@ template<class Check> bool gpu_engine_tests(XBOX::core &b,Check check) {
     write(0x680500,0x11c01);write(0x68050c,0x400);
     write(0x9200,3);write(0x9210,2);write(0x9420,320);write(0x9140,1);write(PMC_INTR_ENABLE,1);
     b.master_cycles=5000;b.advance_gpu(5000);
-    if(!check(b.gpu.ptimer.pending && b.gpu.irq() && (b.pic[0].level&0x20)))return false;
+    if(!check(b.gpu.ptimer.pending && b.gpu.irq() && (b.lpc.pic[0].level&0x20)))return false;
     b.gpu.pcrtc.pending=1;write(PCRTC_INTR_ENABLE,1);
     write(PMC_ENABLE,engine_mask&~engine_timer);
     if(!check(!b.gpu.ptimer.counter && !b.gpu.ptimer.pending && !b.gpu.ptimer.divisor && !b.gpu.ptimer.alarm_written &&
@@ -29,7 +29,7 @@ template<class Check> bool gpu_engine_tests(XBOX::core &b,Check check) {
     if(!check(b.gpu_deadline()==due && b.gpu.ptimer.divisor==3))return false;
     write(PCRTC_START,0x032a4000);
     write(PMC_ENABLE,engine_mask&~engine_crtc);
-    if(!check(!b.gpu.pcrtc.pending && !b.gpu.pcrtc.enable && !b.gpu.irq() && b.gpu_deadline()==due && !(b.pic[0].level&0x20)))return false;
+    if(!check(!b.gpu.pcrtc.pending && !b.gpu.pcrtc.enable && !b.gpu.irq() && b.gpu_deadline()==due && !(b.lpc.pic[0].level&0x20)))return false;
     if(!check(read(PCRTC_INTR)==0 && read(PCRTC_START)==0x032a4000 && !b.stopped.valid))return false;
     write(PMC_ENABLE,engine_mask);write(0x100200,0x12345678);b.write_memory(0x300000,0xabcdef12,4);
     write(PMC_ENABLE,engine_mask&~engine_fb);

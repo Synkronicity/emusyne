@@ -120,6 +120,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_pci.cpp"
         "src/system/xbox/gpu/xbox_nv2a.cpp"
         "src/system/xbox/gpu/nv2a_memory.cpp"
+        "src/system/xbox/xbox_lpc.h"
         "src/system/xbox/xbox_lpc.cpp"
         "src/system/xbox/xbox_acpi.h"
         "src/system/xbox/xbox_acpi.cpp"

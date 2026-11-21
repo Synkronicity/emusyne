@@ -28,7 +28,7 @@ void core::advance_nic() {
         }
         in.pop();
     }
-    if (moved) set_device_irq(irq_source::nic, net.irq());
+    if (moved) lpc.set_device_irq(irq_source::nic, net.irq());
 }
 
 // The PHY reports the change and the NIC interrupts as its driver asked.
@@ -39,7 +39,7 @@ void core::apply_network_request() {
     nic_link.dns_server.store(request == 2 ? insignia_dns : 0, std::memory_order_relaxed);
     nic_link.plugged.store(request != 0, std::memory_order_release);
     net.connect(request != 0);
-    set_device_irq(irq_source::nic, net.irq());
+    lpc.set_device_irq(irq_source::nic, net.irq());
     static constexpr const char *modes[]{"no cable", "cable in", "cable in, Insignia's DNS"};
     std::fprintf(stderr, "[xbox] network: %s (frame %llu)\n", modes[network_mode], static_cast<unsigned long long>(frames));
 }

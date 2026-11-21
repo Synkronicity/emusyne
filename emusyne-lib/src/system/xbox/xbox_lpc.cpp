@@ -1,35 +1,33 @@
 #include "xbox_bus.h"
 
 namespace XBOX {
-void core::interrupt_boundary() {
-    if (dynamic.enabled && dynamic.slice_active) {
-        dynamic_stop_now();
-        return;
+LPC::LPC(core *parent) : bus(parent) {
+    const char *irq_names[]{"GPU", "USB0", "USB1", "NIC", "APU", "ACI", "IDE", "SCI", "SMBus"};
+    for (auto &pin : irq_pins) pin.mux.setup_irq(0, "direct", IRQMBK_flipflop);
+    for (u8 n = 0; n < static_cast<u8>(irq_source::count); ++n) {
+        device_irqs.setup_irq(n, irq_names[n], IRQMBK_flipflop);
+        for (auto &pin : irq_pins) pin.mux.setup_irq(n + 1, irq_names[n], IRQMBK_flipflop);
     }
-    cpu_slice.stop(cpu_clock, cpu.cpu_clock());
-    next_deadline = static_cast<i64>(cpu_slice.active ? cpu_slice.board_end : master_cycles);
-    cpu.refresh_scheduler_deadline();
-    dynamic_stop_now();
 }
 
-void core::update_intr() {
+void LPC::update_intr() {
     pic[0].raise(2, pic[1].pending() != 0);
-    const bool was = cpu.pin_INTR;
-    cpu.pin_INTR = pic[0].pending() != 0;
-    if (!was && cpu.pin_INTR) cpu.request_pending_interrupt_boundary();
+    const bool was = bus->cpu.pin_INTR;
+    bus->cpu.pin_INTR = pic[0].pending() != 0;
+    if (!was && bus->cpu.pin_INTR) bus->cpu.request_pending_interrupt_boundary();
 }
 
-void core::set_irq(u8 irq, bool asserted) {
+void LPC::set_irq(u8 irq, bool asserted) {
     if (irq >= 16 || irq == 2) return;
     auto &mux = irq_pins[irq].mux;
     const bool rising = asserted && !(mux.IF & 1);
     mux.set_level(0, asserted);
-    if (irq == 8 && rising) acpi.latch_fixed_event(0x0400);
+    if (irq == 8 && rising) bus->acpi.latch_fixed_event(0x0400);
     pic[irq >> 3].raise(irq & 7, mux.IF != 0);
     update_intr();
 }
 
-u8 core::device_irq_line(irq_source source) const {
+u8 LPC::device_irq_line(irq_source source) const {
     u8 line;
     switch (source) {
         case irq_source::gpu: line = irq_routes.external >> 16; break; // PIRQC
@@ -45,7 +43,7 @@ u8 core::device_irq_line(irq_source source) const {
     return line && line < 16 && line != 2 ? line : 0xff;
 }
 
-void core::set_device_irq(irq_source source, bool asserted) {
+void LPC::set_device_irq(irq_source source, bool asserted) {
     const u8 index = static_cast<u8>(source);
     if (index >= static_cast<u8>(irq_source::count)) return;
     const u64 before = device_irqs.IF;
@@ -60,7 +58,7 @@ void core::set_device_irq(irq_source source, bool asserted) {
     update_intr();
 }
 
-void core::route_device_irqs() {
+void LPC::route_device_irqs() {
     for (u8 line = 0; line < 16; ++line) {
         if (line == 2) continue;
         auto &mux = irq_pins[line].mux;
@@ -71,7 +69,7 @@ void core::route_device_irqs() {
     update_intr();
 }
 
-bool core::irq_route_write(u8 offset, u32 value, u32 mask) {
+bool LPC::irq_route_write(u8 offset, u32 value, u32 mask) {
     u32 &word = offset == 0x64 ? irq_routes.system : offset == 0x68 ? irq_routes.external : irq_routes.internal;
     const u32 next = (word & ~mask) | (value & mask);
     // 0 disables a source; external 10 also disables routing. IRQ2 is reserved for cascade.
@@ -83,22 +81,22 @@ bool core::irq_route_write(u8 offset, u32 value, u32 mask) {
     word = next; route_device_irqs(); return true;
 }
 
-u8 core::acknowledge_irq() {
+u8 LPC::acknowledge_irq() {
     const u8 line = pic[0].highest();
-    count_irq(line);
-    if (line != 0xff) dynamic.interrupt_taken(dynamic.cpu_cycles, cpu_tick_hz);
+    bus->count_irq(line);
+    if (line != 0xff) bus->dynamic.interrupt_taken(bus->dynamic.cpu_cycles, core::cpu_tick_hz);
     u8 vector = pic[0].ack();
     if (line == 2) {
         vector = pic[1].ack();
         // Slave INT drops during acknowledge, then may reassert for a higher request or AEOI.
         pic[0].raise(2, false);
     }
-    access_trace(0x10000000 | static_cast<u32>(line), vector, 1, false);
+    bus->access_trace(0x10000000 | static_cast<u32>(line), vector, 1, false);
     update_intr();
     return vector;
 }
 
-bool core::pic_read(u16 port, u8 width, u32 &value) {
+bool LPC::pic_read(u16 port, u8 width, u32 &value) {
     if (width != 1) return false;
     if (port == 0x4d0 || port == 0x4d1) value = pic[port & 1].level_mask;
     else {
@@ -111,7 +109,7 @@ bool core::pic_read(u16 port, u8 width, u32 &value) {
     return true;
 }
 
-bool core::pic_write(u16 port, u8 width, u8 value) {
+bool LPC::pic_write(u16 port, u8 width, u8 value) {
     if (width != 1) return false;
     if (port == 0x4d0 || port == 0x4d1) {
         // MCPX exposes per-input trigger selection, including USB on IRQ1.
@@ -132,7 +130,7 @@ bool core::pic_write(u16 port, u8 width, u8 value) {
     return true;
 }
 
-bool core::legacy_control_write(u16 port, u8 width, u32 value) {
+bool LPC::legacy_control_write(u16 port, u8 width, u32 value) {
     if (port != 0x61 || width != 1) return false;
     // Bits 2/3 disable and clear SERR/IOCHK respectively.
     // Upper bits are status, not writable storage.
@@ -141,5 +139,14 @@ bool core::legacy_control_write(u16 port, u8 width, u32 value) {
     if (value & 4) legacy_nmi.status &= ~0x80;
     if (value & 8) legacy_nmi.status &= ~0x40;
     return true;
+}
+
+void LPC::reset() {
+    for (auto &controller : pic) controller.reset();
+    irq_routes = {};
+    device_irqs.reset();
+    for (auto &pin : irq_pins) pin.mux.reset();
+    control81 = {};
+    legacy_nmi = {};
 }
 }

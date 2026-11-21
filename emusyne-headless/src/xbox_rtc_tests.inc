@@ -72,7 +72,7 @@ int rtc_test() {
             check(b->rtc.deadline()==std::min(due,hz*((due-1)/hz+1)),"periodic deadline keeps exact fractional phase");
             at(due-1);check(!(b->rtc.chip.ram[12]&0x40),"periodic flag not early");
             at(due);check((b->rtc.chip.ram[12]&0x40) && b->cpu.pin_INTR,"periodic deadline asserts cascade");
-            check(b->acknowledge_irq()==0x38,"IRQ8 vector");
+            check(b->lpc.acknowledge_irq()==0x38,"IRQ8 vector");
             const auto flags=br(12);check((flags&0xc0)==0xc0 && !b->rtc.chip.irq_active(),"guest C read deasserts RTC");
             b->write_io(0xa0,0x20,1);b->write_io(0x20,0x20,1);
             check(!b->cpu.pin_INTR,"EOIs do not retrigger cleared RTC");
@@ -147,7 +147,7 @@ int rtc_payload(void *ptr) {
         cpu.halted=cpu.shutdown=cpu.pin_INTR=false;cpu.interrupt_inhibit=0;cpu.rf_pending_clear=false;
         b.stopped={};std::memset(b.ram_data()+0x310000,0,32);
         for(u16 port:{0x20,0xa0}) {
-            b.pic[port==0xa0].reset();
+            b.lpc.pic[port==0xa0].reset();
             b.write_io(port,0x11,1);b.write_io(port+1,port==0x20?0x30:0x38,1);
             b.write_io(port+1,port==0x20?4:2,1);b.write_io(port+1,1,1);
         }
@@ -174,7 +174,7 @@ int rtc_payload(void *ptr) {
             std::printf("RTC CPU halted=%u irqs=%u last=%llu due=%llu late=%lld\n",halted,data[0],
                 (unsigned long long)last,(unsigned long long)due(4),(long long)(last-due(4)));
         if(!check(data[0]==4 && (data[3]&0xff)==0xc0 && last>=due(4) && last-due(4)<137 &&
-            !b.pic[0].isr && !b.pic[1].isr && !cpu.pin_INTR && !b.stopped.valid,
+            !b.lpc.pic[0].isr && !b.lpc.pic[1].isr && !cpu.pin_INTR && !b.stopped.valid,
             "four autonomous periodic IRQs with C read, EOIs and IRET"))return 1;
         if(!check(halted?cpu.halted:data[4]>100,"guest resumes work or returns to HLT"))return 1;
     }

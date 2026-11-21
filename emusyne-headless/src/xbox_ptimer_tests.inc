@@ -42,8 +42,8 @@ template<class Check> bool ptimer_tests(XBOX::core &b,Check check) {
     if(!check(due==65 && b.next_deadline==65 && !b.stopped.valid))return false;
     b.advance_gpu(due-1);if(!check(!b.gpu.ptimer.pending && !b.gpu.irq()))return false;
     b.advance_gpu(due);
-    if(!check(b.gpu.ptimer.pending && b.gpu.irq() && (b.pic[0].level&0x20) && b.gpu.interrupt_status()==0x100000))return false;
+    if(!check(b.gpu.ptimer.pending && b.gpu.irq() && (b.lpc.pic[0].level&0x20) && b.gpu.interrupt_status()==0x100000))return false;
     b.master_cycles=due;write(0x9100,1);
-    if(!check(!b.gpu.irq() && !(b.pic[0].level&0x20) && b.gpu_deadline()>due))return false;
+    if(!check(!b.gpu.irq() && !(b.lpc.pic[0].level&0x20) && b.gpu_deadline()>due))return false;
     b.reset();return true;
 }

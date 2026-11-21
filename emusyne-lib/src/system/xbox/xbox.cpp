@@ -171,12 +171,6 @@ core::core(const system_config &config) : ram(ram_size),
     usb[0].attach(0, &internal_hub);
     constexpr u8 front_ports[4]{3, 4, 1, 2};
     for (u8 n = 0; n < controller_ports.size(); ++n) controller_ports[n] = {this, front_ports[n]};
-    const char *irq_names[]{"GPU", "USB0", "USB1", "NIC", "APU", "ACI", "IDE", "SCI", "SMBus"};
-    for (auto &pin : irq_pins) pin.mux.setup_irq(0, "direct", IRQMBK_flipflop);
-    for (u8 n = 0; n < static_cast<u8>(irq_source::count); ++n) {
-        device_irqs.setup_irq(n, irq_names[n], IRQMBK_flipflop);
-        for (auto &pin : irq_pins) pin.mux.setup_irq(n + 1, irq_names[n], IRQMBK_flipflop);
-    }
     cpu.bus_ptr = this;
     cpu.set_pending_ram(&pending_cpu_begin, &pending_cpu_end, &pending_cpu_pages);
 #if defined(XBOX_DIAG)
@@ -190,7 +184,7 @@ core::core(const system_config &config) : ram(ram_size),
     cpu.resolve_physical = [](void *p, u32 address) {
         return static_cast<core *>(p)->ram_backing_address(address);
     };
-    cpu.intr_ack = [](void *p) { return static_cast<core *>(p)->acknowledge_irq(); };
+    cpu.intr_ack = [](void *p) { return static_cast<core *>(p)->lpc.acknowledge_irq(); };
     cpu.interrupt_boundary = [](void *p) { static_cast<core *>(p)->interrupt_boundary(); };
     cpu.bus_access[0] = {
         .read8 = [](void *p, u32 a) -> u8 { return static_cast<core *>(p)->read_memory(a, 1); },
@@ -534,18 +528,14 @@ void core::reset() {
     sio_index = sio_ldn = 0;
     sio_regs = {};
     uart.reset();
-    for (auto &controller : pic) controller.reset();
+    lpc.reset();
     rtc.reset();
     pit.reset();
-    irq_routes = {}; device_irqs.reset();
-    for (auto &pin : irq_pins) pin.mux.reset();
     pci_address = 0;
     lpc_bar = 1;
     lpc_command = 0;
-    lpc_control81 = {};
     host_link = {};
     lpc_link = {};
-    legacy_nmi = {};
     gpu_vblank_at = 0;
     gpu_renderer_poll_at = 0;
     frame_event_at = frame_cycles;

@@ -459,7 +459,7 @@ void core::advance_gpu(u64 now) {
             else if (gpu_renderer_poll_at && gpu_renderer_poll_at <= now) pull_job_wait(~2u);
             else {
                 gpu.ptimer.advance(now, gpu.timer_clock_hz(), timing_hz);
-                set_device_irq(irq_source::gpu, gpu.irq());
+                lpc.set_device_irq(irq_source::gpu, gpu.irq());
                 return;
             }
         }
@@ -501,7 +501,7 @@ void core::advance_gpu(u64 now) {
         const jsm::stall::scope timed("the CPU's pull, the job resumed");
         pull_for_cpu_then_job();
     }
-    set_device_irq(irq_source::gpu, gpu.irq());
+    lpc.set_device_irq(irq_source::gpu, gpu.irq());
 }
 
 u64 core::gpu_deadline() const {

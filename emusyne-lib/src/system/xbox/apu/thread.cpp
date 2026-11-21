@@ -395,7 +395,7 @@ void core::publish_apu_lines(bool from_thread) {
     const bool apu_line = apu.irq(), aci_line = aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable);
     auto &t = apu_thread;
     if (t.async.load(std::memory_order_relaxed)) {
-        const u64 driven = device_irqs.IF;
+        const u64 driven = lpc.device_irqs.IF;
         if (apu_line != static_cast<bool>((driven >> static_cast<u8>(irq_source::apu)) & 1) || aci_line != static_cast<bool>((driven >> static_cast<u8>(irq_source::aci)) & 1))
             t.irq_dirty.store(true, std::memory_order_release);
         return;
@@ -417,12 +417,12 @@ void core::serve_apu_thread() {
     }
     if (t.async.load(std::memory_order_relaxed)) {
         if (t.irq_dirty.load(std::memory_order_relaxed) && t.irq_dirty.exchange(false, std::memory_order_acq_rel)) {
-            set_device_irq(irq_source::apu, apu.irq());
+            lpc.set_device_irq(irq_source::apu, apu.irq());
             update_aci_irq();
         }
     } else if (t.irq_dirty.load(std::memory_order_relaxed) && t.irq_dirty.exchange(false, std::memory_order_acq_rel)) {
-        set_device_irq(irq_source::apu, t.apu_line.load(std::memory_order_relaxed));
-        set_device_irq(irq_source::aci, t.aci_line.load(std::memory_order_relaxed));
+        lpc.set_device_irq(irq_source::apu, t.apu_line.load(std::memory_order_relaxed));
+        lpc.set_device_irq(irq_source::aci, t.aci_line.load(std::memory_order_relaxed));
     }
     if (t.failed.load(std::memory_order_acquire) && !stopped.valid) {
         const auto &f = t.failure;
@@ -537,7 +537,7 @@ bool core::apu_store_async(u32 offset, u8 width, u32 value) {
     auto &t = apu_thread;
     if (offset == APU::reg::interrupt_status || offset == APU::reg::interrupt_enable) {
         if (!apu.write(offset, width, value)) return false;
-        set_device_irq(irq_source::apu, apu.irq());
+        lpc.set_device_irq(irq_source::apu, apu.irq());
         return true;
     }
     // Only the CPU reads this one back, nothing runs on it, and a driver read-modifies-writes it about 300 times a second.
@@ -688,7 +688,7 @@ void core::apu_store_back(u32 physical, u32 seen, u32 value) {
 
 void core::apu_irq_changed() {
     if (on_apu_thread()) return;
-    set_device_irq(irq_source::apu, apu.irq());
+    lpc.set_device_irq(irq_source::apu, apu.irq());
 }
 
 void core::apu_fail(access_kind kind, u32 address, u32 value, u8 width) {

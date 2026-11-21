@@ -56,7 +56,7 @@ int eeprom_test() {
     b.advance_devices(read_due);
     check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.status==0x10 &&
           b.smbus.io.data==(image[255]|(u16(image[0])<<8)) &&
-          (b.device_irqs.IF&(1u<<unsigned(XBOX::core::irq_source::smbus))),"EEPROM word completion drives host IRQ");
+          (b.lpc.device_irqs.IF&(1u<<unsigned(XBOX::irq_source::smbus))),"EEPROM word completion drives host IRQ");
     setup();transfer(false,3,7,0x1234);const u64 abort_due=b.smbus.io.due;
     b.write_io(0xc002,0x33,1);b.advance_devices(abort_due);
     check(b.smbus.eeprom.bytes==image && !b.smbus.eeprom.program.count && !b.smbus.io.transactions,"host abort never issues device write");

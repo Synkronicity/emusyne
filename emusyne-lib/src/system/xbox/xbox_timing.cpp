@@ -153,7 +153,7 @@ bool core::pace_dynamic_slice() {
     auto &d = dynamic;
     u64 rewound = 0;
     const bool held = d.pace(d.host, d.clock, master_cycles, d.cpu_cycles, cpu_tick_hz,
-                             pic[0].isr || pic[1].isr || !cpu.regs.F.IF, cpu.pin_INTR && cpu.regs.F.IF,
+                             lpc.pic[0].isr || lpc.pic[1].isr || !cpu.regs.F.IF, cpu.pin_INTR && cpu.regs.F.IF,
                              cpu.take_wait_loop_cycles(), d.pace_wait_ticks, rewound);
     const u64 parked = std::exchange(d.park_waited, 0);
     if (rewound) {
@@ -520,6 +520,17 @@ void core::dynamic_stop_now() {
     if (!dynamic.slice_active) return;
     cpu.dynamic_request_break();
     dynamic.due_now++;
+}
+
+void core::interrupt_boundary() {
+    if (dynamic.enabled && dynamic.slice_active) {
+        dynamic_stop_now();
+        return;
+    }
+    cpu_slice.stop(cpu_clock, cpu.cpu_clock());
+    next_deadline = static_cast<i64>(cpu_slice.active ? cpu_slice.board_end : master_cycles);
+    cpu.refresh_scheduler_deadline();
+    dynamic_stop_now();
 }
 
 void core::print_dynamic_census() const {

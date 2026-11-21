@@ -25,10 +25,10 @@ template<class Check> bool gpu_fifo_tests(XBOX::core &b,Check check) {
     fifo.pending=0x1001;write(0x140,1);
     if(!check(read(0x2100)==0x1001 && !b.gpu.irq()))return false;
     write(0x2140,0x1000);
-    if(!check(read(0x100)==pmc_pfifo && b.gpu.irq() && (b.pic[0].level&0x20)))return false;
+    if(!check(read(0x100)==pmc_pfifo && b.gpu.irq() && (b.lpc.pic[0].level&0x20)))return false;
     write(0x100,pmc_pfifo);write(0x2100,1);
     if(!check(read(0x2100)==0x1000 && b.gpu.irq()))return false;
-    write(0x2140,0);if(!check(!b.gpu.irq() && !(b.pic[0].level&0x20) && read(0x2100)==0x1000))return false;
+    write(0x2140,0);if(!check(!b.gpu.irq() && !(b.lpc.pic[0].level&0x20) && read(0x2100)==0x1000))return false;
     write(0x2140,0xffffffff);write(0x2100,0xffffefff);
     if(!check(read(0x2140)==0x01111111 && b.gpu.irq()))return false;
     b.gpu.pcrtc.pending=1;write(0x600140,1);write(0x2100,0x1000);

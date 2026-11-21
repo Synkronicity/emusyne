@@ -100,11 +100,11 @@ int pit_test() {
     check(b->pit.deadline()==edge(1),"first load deadline at 1.125MHz");
     at(1);check(b->pit.chip.ch[0].count==5 && !b->cpu.pin_INTR,"loaded PIT under masked PIC");
     at(5);check(!b->pit.chip.ch[0].out,"mode2 low pulse before terminal rise");
-    b->pic[0].irr=0; // remove the programming transition, independently test timed edge
+    b->lpc.pic[0].irr=0; // remove the programming transition, independently test timed edge
     b->write_io(0x21,0xfe,1);const u64 due=at(6);
-    check(b->cpu.pin_INTR && b->acknowledge_irq()==0x30 && due==edge(6),"IRQ0 at exact rational deadline");
+    check(b->cpu.pin_INTR && b->lpc.acknowledge_irq()==0x30 && due==edge(6),"IRQ0 at exact rational deadline");
     b->write_io(0x20,0x20,1);at(11);
-    check(b->cpu.pin_INTR && b->acknowledge_irq()==0x30,"next timed IRQ0 edge");
+    check(b->cpu.pin_INTR && b->lpc.acknowledge_irq()==0x30,"next timed IRQ0 edge");
     b->write_io(0x43,0,1);check(b->read_io(0x40,1)==5 && b->read_io(0x40,1)==0,"board latch/read path");
     for(u8 control:{0x74,0xb4}) {fresh();b->write_io(0x43,control,1);check(b->stopped.valid,"unconnected channel enable stops");}
     fresh();b->write_io(0x43,0x34,1);b->write_io(0x40,1,1);b->write_io(0x40,0,1);
@@ -151,7 +151,7 @@ int pit_payload(void *ptr) {
         cpu.halted=cpu.shutdown=cpu.pin_INTR=false;cpu.interrupt_inhibit=0;cpu.rf_pending_clear=false;
         b.stopped={};std::memset(b.ram_data()+0x310000,0,32);
         for(u16 port:{0x20,0xa0}) {
-            b.pic[port==0xa0].reset();
+            b.lpc.pic[port==0xa0].reset();
             b.write_io(port,0x11,1);b.write_io(port+1,port==0x20?0x30:0x38,1);
             b.write_io(port+1,port==0x20?4:2,1);b.write_io(port+1,1,1);
         }
@@ -167,7 +167,7 @@ int pit_payload(void *ptr) {
         b.write_io(0x40,count,1);b.write_io(0x40,0,1);
         // The mode word itself raises OUT. Acknowledge that real initial edge
         // separately so the measurement contains only clock-generated edges.
-        if(!check(b.acknowledge_irq()==0x30,"programming OUT edge acknowledged"))return 1;
+        if(!check(b.lpc.acknowledge_irq()==0x30,"programming OUT edge acknowledged"))return 1;
         b.write_io(0x20,0x20,1);
         const u64 load_clock=b.pit.observed[0]+1;
         const auto due=[&](u32 n){return u64((static_cast<unsigned __int128>(load_clock+n*count)*
@@ -182,7 +182,7 @@ int pit_payload(void *ptr) {
             std::printf("PIT CPU mode=%u halted=%u irqs=%u last=%llu due=%llu late=%lld\n",mode,halted,data[0],
                 (unsigned long long)last,(unsigned long long)due(4),(long long)(last-due(4)));
         if(!check(data[0]==4 && last>=due(4) && last-due(4)<137 &&
-            !b.pic[0].isr && !cpu.pin_INTR && !b.stopped.valid,
+            !b.lpc.pic[0].isr && !cpu.pin_INTR && !b.stopped.valid,
             "four autonomous IRQ0 edges with bounded latency, EOI and IRET"))return 1;
         if(!check(halted?cpu.halted:data[4]>100,"guest resumes work or returns to HLT"))return 1;
     }

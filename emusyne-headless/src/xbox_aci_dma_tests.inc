@@ -56,16 +56,16 @@ template<class Check> void aci_dma_board_tests(XBOX::core &b,Check check) {
     const u64 end=(4*XBOX::core::timing_hz+95999)/96000;
     b.advance_aci(first-1);check(!s.transferred_words,"no sample consumed before clock boundary");
     b.advance_aci(first);check(s.transferred_words==1 && !ring->available(),"odd sample waits for stereo partner");
-    b.advance_aci(end-1);check(s.transferred_words==3 && !(b.pic[0].level&0x40),"completion IRQ waits for final word");
+    b.advance_aci(end-1);check(s.transferred_words==3 && !(b.lpc.pic[0].level&0x40),"completion IRQ waits for final word");
     b.advance_aci(end);float output[4]{};
     check(!b.apu.ep.encoder_rom,"PCM regression runs without optional encoder firmware");
     check(s.transferred_words==4 && !s.finished && s.loaded && s.remaining==4 &&
-          (b.pic[0].level&0x40) && ring->pop(output,2)==2,"Xbox last DMA word wraps the APU FIFO and drives IRQ");
+          (b.lpc.pic[0].level&0x40) && ring->pop(output,2)==2,"Xbox last DMA word wraps the APU FIFO and drives IRQ");
     check(output[0]==-1.0f && output[1]==0.5f && output[2]==0.25f && output[3]==-0.5f,"PCM output uses actual signed samples");
     std::array<u32,4> output_bits{};
     std::memcpy(output_bits.data(),output,sizeof output);
     check(output_bits==std::array<u32,4>{0xbf800000,0x3f000000,0x3e800000,0xbf000000},"firmware-absent PCM sample bits remain identical");
-    b.master_cycles=end;write(0x116,8,2);check(!(b.pic[0].level&0x40),"guest acknowledge drops completed DMA IRQ");
+    b.master_cycles=end;write(0x116,8,2);check(!(b.lpc.pic[0].level&0x40),"guest acknowledge drops completed DMA IRQ");
     b.write_memory(0x8000,0x2000e000,4);b.write_memory(0x8004,0xa0006000,4);
     b.advance_aci(end*2);check(s.transferred_words==8 && ring->pop(output,2)==2 &&
         output[0]==-0.25f && output[1]==0.25f && output[2]==0.75f && output[3]==-0.75f,

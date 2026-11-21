@@ -17,13 +17,13 @@ int acpi_test() {
         b.write_io(0x4d1,0x10,1); // SCI level, IRQ12
         b.write_io(base+4,1,1); // OS selects SCI
     };
-    const auto sci=[&] { return bool(b.pic[1].level & 0x10); };
+    const auto sci=[&] { return bool(b.lpc.pic[1].level & 0x10); };
     config();
     check(b.read_io(0x8020,4)==0 && !sci(),"zero event reset profile");
     b.acpi.latch_event(0x0202);
     check(b.read_io(0x8020,2)==0x0202 && !sci(),"masked events latch");
     b.write_io(0x8022,2,1);
-    check(b.cpu.pin_INTR && b.acknowledge_irq()==0x3c,"pending unmask asserts routed SCI");
+    check(b.cpu.pin_INTR && b.lpc.acknowledge_irq()==0x3c,"pending unmask asserts routed SCI");
     b.write_io(0xa0,0x20,1);b.write_io(0x20,0x20,1);
     check(b.cpu.pin_INTR,"SCI stays asserted across EOI until event ack");
     b.write_io(0x8020,0,1);
@@ -32,7 +32,7 @@ int acpi_test() {
     check(b.read_io(0x8020,2)==0x0200 && !sci(),"W1C withdraws only acknowledged event");
     // The master may already have latched the slave's earlier edge. Clearing
     // the device must not erase that PIC request; INTA sees a spurious IRQ15.
-    check(b.cpu.pin_INTR && b.acknowledge_irq()==0x3f,"acknowledged SCI does not erase a latched cascade edge");
+    check(b.cpu.pin_INTR && b.lpc.acknowledge_irq()==0x3f,"acknowledged SCI does not erase a latched cascade edge");
     b.write_io(0x20,0x20,1);
     b.write_io(0x8023,2,1);
     check(b.read_io(0x8022,2)==0x0202 && b.cpu.pin_INTR,"high enable lane preserves low byte");
@@ -117,16 +117,16 @@ int acpi_test() {
     check(b.acpi.deadline()==counter_deadline(half),"enabled clean timer publishes exact first deadline");
     b.write_io(0x8002,0,2);
     check(b.acpi.deadline()==never,"disabling clean timer removes future callback");
-    config(); b.write_io(0x8002,0x0401,2);b.set_irq(8,true);
+    config(); b.write_io(0x8002,0x0401,2);b.lpc.set_irq(8,true);
     check(b.read_io(0x8000,2)==0x0400 && sci(),"RTC source independently latches fixed event");
     b.acpi.latch_event(2);b.write_io(0x8022,2,2);
     b.write_io(0x8000,0x0400,2);
     check(!b.read_io(0x8000,2) && sci(),"GP source survives fixed-event acknowledgement");
     b.write_io(0x8020,2,2);
     check(!sci(),"last event clears shared SCI");
-    b.set_irq(8,true);
+    b.lpc.set_irq(8,true);
     check(!b.read_io(0x8000,2),"held RTC request is not a new interrupt edge");
-    b.set_irq(8,false);b.set_irq(8,true);
+    b.lpc.set_irq(8,false);b.lpc.set_irq(8,true);
     check(b.read_io(0x8000,2)==0x0400 && sci(),"fresh RTC edge rearms fixed latch");
     b.write_io(0x8002,0xffff,2);
     check(b.stopped.valid && b.read_io(0x8002,2)==0x0401,"reserved fixed enable write stops before mutation");

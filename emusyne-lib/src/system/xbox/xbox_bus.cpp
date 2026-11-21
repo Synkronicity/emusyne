@@ -67,7 +67,7 @@ bool core::usb_memory_offset(u32 address, u32 width, u8 &unit, u32 &offset) cons
 }
 
 void core::update_usb_irq(u8 unit) {
-    set_device_irq(unit ? irq_source::usb1 : irq_source::usb0, usb[unit].irq());
+    lpc.set_device_irq(unit ? irq_source::usb1 : irq_source::usb0, usb[unit].irq());
 }
 
 // The bus time of a CPU access to a device: hardware's CPU waits out each read's round trip, so a
@@ -213,7 +213,7 @@ void core::write_memory(u32 address, u32 value, u8 width) {
             }
             const auto store = [&] {
                 if (!apu.write(offset, width, value) || !service_apu()) fail(access_kind::memory_write, address, value, width);
-                else set_device_irq(irq_source::apu, apu.irq());
+                else lpc.set_device_irq(irq_source::apu, apu.irq());
             };
             if (apu_access_free(offset, true)) {
                 if (!apu.write(offset, width, value) || !service_apu()) fail(access_kind::memory_write, address, value, width);
@@ -239,7 +239,7 @@ void core::write_memory(u32 address, u32 value, u8 width) {
             if (!net.write(offset, width, value)) fail(access_kind::memory_write, address, value, width);
             else {
                 if (net.kick) nic_transmit();
-                set_device_irq(irq_source::nic, net.irq());
+                lpc.set_device_irq(irq_source::nic, net.irq());
             }
             return;
         }
@@ -321,7 +321,7 @@ u32 core::read_io(u16 port, u8 width) {
     u32 value = 0xffffffff, aci_offset;
     access_trace(0x20000000 | port, 0, width, false);
     if (port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1) {
-        if (!pic_read(port, width, value)) fail(access_kind::io_read, port, 0, width);
+        if (!lpc.pic_read(port, width, value)) fail(access_kind::io_read, port, 0, width);
     }
     else if (aci_io_offset(port, width, aci_offset)) {
         if (!stopped.valid) {
@@ -389,7 +389,7 @@ void core::write_io(u16 port, u32 value, u8 width) {
     record(event_kind::io_write, port, value, width);
 #endif
     if (port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1) {
-        if (!pic_write(port, width, value)) fail(access_kind::io_write, port, value, width);
+        if (!lpc.pic_write(port, width, value)) fail(access_kind::io_write, port, value, width);
         return;
     }
     u32 aci_offset;
@@ -430,7 +430,7 @@ void core::write_io(u16 port, u32 value, u8 width) {
         return;
     }
     if (port == 0x61) {
-        if (!legacy_control_write(port, width, value)) fail(access_kind::io_write, port, value, width);
+        if (!lpc.legacy_control_write(port, width, value)) fail(access_kind::io_write, port, value, width);
         return;
     }
     if (pm_decodes(port, width)) {

@@ -14,7 +14,7 @@ bool core::ide_dma_decodes(u16 port, u8 width) const {
 void core::update_ide_irq() {
     const bool level = ata.irq() && (!ide_done_at || now() >= ide_done_at);
     if (level && !ata.sampled_irq) ata.bm[0].status |= 4;
-    ata.sampled_irq = level; set_device_irq(irq_source::ide, level);
+    ata.sampled_irq = level; lpc.set_device_irq(irq_source::ide, level);
 }
 
 bool core::ide_dma_read(u16 port, u8 width, u32 &value) {

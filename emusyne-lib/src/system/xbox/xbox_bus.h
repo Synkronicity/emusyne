@@ -9,13 +9,11 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-#include "helpers/better_irq_multiplexer.h"
 #include "helpers/console_diagnostics.h"
 #include "helpers/sys_interface.h"
 #include "component/cpu/x86/x86.h"
 #include "component/gpu/nvxx/nvxx.h"
 #include "component/misc/ata/optical_timing.h"
-#include "component/misc/pic8259/pic8259.h"
 #include "component/misc/uart8250/uart8250.h"
 #include "component/net/link.h"
 #include "component/timing/dynamic_clock.h"
@@ -29,6 +27,7 @@
 #include "xbox_eeprom.h"
 #include "xbox_ht.h"
 #include "xbox_ide.h"
+#include "xbox_lpc.h"
 #include "xbox_net.h"
 #include "xbox_pit.h"
 #include "xbox_rtc.h"
@@ -101,7 +100,7 @@ struct core final : jsm_system {
     u8 forced_fences{};
     void apply_fence_policy();
     UART8250::core uart;
-    std::array<PIC8259::core, 2> pic;
+    LPC lpc{this};
     PIT pit{this};
     RTC rtc{this};
     // The CPU counts its own ticks, hundredths of a 733 MHz cycle.
@@ -109,26 +108,14 @@ struct core final : jsm_system {
     static constexpr u64 cpu_tick_hz = 73'300'000'000ull;
     void advance_gpu(u64 now);
     u64 gpu_deadline() const;
-    void set_irq(u8 irq, bool asserted); // IRQ2 is internal cascade
-    u8 acknowledge_irq();
-    enum class irq_source : u8 { gpu, usb0, usb1, nic, apu, aci, ide, sci, smbus, count };
-    void set_device_irq(irq_source source, bool asserted);
     // The SMC's interrupt: its reasons latch and EXTSMI# (GPE0 status bit 1) raises SCI.
     void raise_smc_interrupt(u8 reasons);
     void move_tray(bool open);
     ACPI acpi{this};
-    struct { u32 external{}, internal{}, system{}; } irq_routes;
-    IRQ_multiplexer_b device_irqs{static_cast<u8>(irq_source::count)};
-    u64 irq_source_asserts[static_cast<u8>(irq_source::count)]{};
-    struct irq_pin { IRQ_multiplexer_b mux{1 + static_cast<u8>(irq_source::count)}; };
-    std::array<irq_pin, 16> irq_pins;
     u32 pci_address{};
     u32 lpc_bar{1};
     u16 lpc_command{};
-    struct { u8 value{}; bool written{}; } lpc_control81;
     HT::endpoint host_link, lpc_link;
-    // AT-compatible NMI source controls.
-    struct { u8 disable{}, status{}; } legacy_nmi;
 
     struct { u32 control_6c{}, aperture_control{}; u8 written{}; } host_boot;
     // 60/B4 are read before being written.
@@ -890,14 +877,7 @@ private:
     void compose_scanout(const NVxx::scanout_geometry &s);
     void scan_ram(const NVxx::scanout_geometry &s, u32 *out, u32 stride, u32 width, u32 height);
     bool pci_write(u8 offset, u32 value, u32 mask);
-    void update_intr();
-    void route_device_irqs();
-    u8 device_irq_line(irq_source source) const;
-    bool irq_route_write(u8 offset, u32 value, u32 mask);
     void interrupt_boundary();
-    bool pic_write(u16 port, u8 width, u8 value);
-    bool pic_read(u16 port, u8 width, u32 &value);
-    bool legacy_control_write(u16 port, u8 width, u32 value);
     bool pm_decodes(u16 port, u8 width) const;
 #if XBOX_BOOT_DIAG
     void record(event_kind kind, u32 address = 0, u32 value = 0, u8 width = 0);

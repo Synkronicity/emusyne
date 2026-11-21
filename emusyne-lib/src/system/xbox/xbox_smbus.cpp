@@ -9,7 +9,7 @@ bool SMBUS::irq_pending() const {
 }
 
 void SMBUS::update_interrupt() {
-    bus->set_device_irq(core::irq_source::smbus, irq_pending());
+    bus->lpc.set_device_irq(irq_source::smbus, irq_pending());
 }
 
 i32 SMBUS::decoded_bar(u16 port, u8 width) const {

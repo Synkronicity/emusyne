@@ -252,9 +252,9 @@ void dump(const XBOX::core &b) {
     std::puts("");
     std::printf("MCPX ROM visible=%u\n", b.mcpx_visible);
     std::printf("PROVISIONAL IRQ route reset zero: system=%08x external=%08x internal=%08x sources=%04x\n",
-        b.irq_routes.system, b.irq_routes.external, b.irq_routes.internal, static_cast<u32>(b.device_irqs.IF));
+        b.lpc.irq_routes.system, b.lpc.irq_routes.external, b.lpc.irq_routes.internal, static_cast<u32>(b.lpc.device_irqs.IF));
     std::printf("PROVISIONAL LPC81=%02x written=%u (zero reset unmeasured; bit3 effects unknown)\n",
-        b.lpc_control81.value, b.lpc_control81.written);
+        b.lpc.control81.value, b.lpc.control81.written);
     std::printf("IDE command=%04x BAR4=%08x channels=%02x timing=%08x/%08x/%08x\n",
         b.ide_pci.command, b.ide_pci.dma_bar, b.ide_pci.channels, b.ide_pci.data_timing,
         b.ide_pci.command_timing, b.ide_pci.udma_timing);
@@ -277,7 +277,7 @@ void dump(const XBOX::core &b) {
         b.apu.front_end.control, b.apu.front_end.decoded_method, b.apu.front_end.decoded_parameter,
         b.apu.front_end.pending_events, b.apu.interrupt_status, b.apu.interrupt_enable, b.apu.femem_address);
     std::printf("IRQ source asserts(gpu,usb0,usb1,nic,apu,aci,ide,sci,smbus):");
-    for (u8 s = 0; s < static_cast<u8>(XBOX::core::irq_source::count); ++s) std::printf(" %llu", static_cast<unsigned long long>(b.irq_source_asserts[s]));
+    for (u8 s = 0; s < static_cast<u8>(XBOX::irq_source::count); ++s) std::printf(" %llu", static_cast<unsigned long long>(b.lpc.irq_source_asserts[s]));
     std::puts("");
     if (b.apu.voice_tables[0]) {
         const u64 address = static_cast<u64>(b.apu.voice_tables[0]) + static_cast<u64>(b.apu.front_end.voices.selected) * 128;
@@ -399,7 +399,7 @@ void dump(const XBOX::core &b) {
         else std::printf("VA %08x unmapped\n", va);
     }
     std::printf("IRQ routes ext=%08x int=%08x sys=%08x levels=%llx\n",
-        b.irq_routes.external, b.irq_routes.internal, b.irq_routes.system, static_cast<unsigned long long>(b.device_irqs.IF));
+        b.lpc.irq_routes.external, b.lpc.irq_routes.internal, b.lpc.irq_routes.system, static_cast<unsigned long long>(b.lpc.device_irqs.IF));
     {
         const auto rd = [&](u32 p) {u32 v=0;for (u32 i=0;i<4;++i)v|=static_cast<u32>(b.ram_data()[b.ram_backing_address(p+i)])<<(i*8);return v; };
         const u32 cr3 = r.CR3 & ~0xfffu;
@@ -412,7 +412,7 @@ void dump(const XBOX::core &b) {
         std::printf("\n");
     }
     std::printf("INT state: EFLAGS=%08x IF=%u PIC imr=%02x/%02x irr=%02x/%02x isr=%02x/%02x PIT0 out=%u configured=%u APIC_BASE=%08x pit-obs=%llu\n",
-        r.F.pack(), static_cast<u32>(r.F.pack() & 0x200) != 0, b.pic[0].imr, b.pic[1].imr, b.pic[0].irr, b.pic[1].irr, b.pic[0].isr, b.pic[1].isr,
+        r.F.pack(), static_cast<u32>(r.F.pack() & 0x200) != 0, b.lpc.pic[0].imr, b.lpc.pic[1].imr, b.lpc.pic[0].irr, b.lpc.pic[1].irr, b.lpc.pic[0].isr, b.lpc.pic[1].isr,
         b.pit.chip.ch[0].out, b.pit.chip.ch[0].configured, b.cpu.apic_base.value, static_cast<unsigned long long>(b.pit.observed[0]));
 #if XBOX_BOOT_DIAG
     {
@@ -712,16 +712,16 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfd, 0, 1);
     if (b.mcpx_visible || b.read_io(0xcfd, 1) != 0 || b.stopped.valid) return false;
     b.write_io(0xcfd, 8, 1); b.write_io(0xcfc, 0, 2);
-    if (!b.stopped.valid || b.mcpx_visible || b.lpc_control81.value != 8) return false;
+    if (!b.stopped.valid || b.mcpx_visible || b.lpc.control81.value != 8) return false;
     for (u8 lane : {0, 2, 3}) {
         b.stopped = {}; (void)b.read_io(0xcfc + lane, 1); if (!b.stopped.valid) return false;
     }
     b.stopped = {}; (void)b.read_io(0xcfc, 4); if (!b.stopped.valid) return false;
     b.stopped = {}; (void)b.read_io(0xcfc, 2); if (!b.stopped.valid) return false;
     b.stopped = {}; b.write_io(0xcfd, 0x18, 1);
-    if (!b.stopped.valid || b.lpc_control81.value != 8) return false;
+    if (!b.stopped.valid || b.lpc.control81.value != 8) return false;
     b.reset(); select(0x80000880);
-    if (b.read_io(0xcfd, 1) != 0 || b.lpc_control81.written || !b.mcpx_visible) return false;
+    if (b.read_io(0xcfd, 1) != 0 || b.lpc.control81.written || !b.mcpx_visible) return false;
     // MCPX IDE identity and its sole 16-byte bus-master BAR.
     b.reset(); select(0x80004800);
     if (b.read_io(0xcfc, 4) != 0x01bc10de || b.read_io(0xcfe, 2) != 0x01bc) return false;
@@ -757,7 +757,7 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 0, 4);
     if (b.read_io(0xcfc, 4) != 0x44) return false;
     select(0x8000483c); b.write_io(0xcfc, 0xffffffff, 4);
-    if (b.read_io(0xcfc, 4) != 0x010300ff || b.irq_routes.internal) return false;
+    if (b.read_io(0xcfc, 4) != 0x010300ff || b.lpc.irq_routes.internal) return false;
     b.reset(); select(0x80004808); b.write_io(0xcfd, 0x8b, 1);
     if (!b.stopped.valid) return false;
     b.reset(); select(0x80004820);
@@ -811,7 +811,7 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfc, 8, 1);
     if (!b.stopped.valid || b.net_pci.command != 7) return false;
     b.stopped = {}; select(0x8000203c); b.write_io(0xcfc, 0xffffffff, 4);
-    if (b.read_io(0xcfc, 4) != 0x140101ff || b.irq_routes.internal) return false;
+    if (b.read_io(0xcfc, 4) != 0x140101ff || b.lpc.irq_routes.internal) return false;
     b.reset();
     for (u32 offset = 0; offset < 0x100; offset += 4) {
         select(0x80002000 | offset); const u32 value = b.read_io(0xcfc, 4);
@@ -871,7 +871,7 @@ bool pci_test(XBOX::core &b) {
     }
     if (b.usb_pci[0].interrupt_line != 0xa5 || b.usb_pci[1].interrupt_line != 0x5a ||
        b.usb_pci[0].memory_bar != 0xfed00000 || b.usb_pci[1].memory_bar != 0xfed08000 ||
-       b.irq_routes.internal) return false;
+       b.lpc.irq_routes.internal) return false;
     b.reset();
     for (const auto &usb : b.usb_pci)
         if (usb.command || usb.memory_bar || usb.boot_control50 || usb.interrupt_line ||
@@ -910,7 +910,7 @@ bool pci_test(XBOX::core &b) {
     if (b.read_io(0xcfc, 4) != 0x00b00006) return false;
     select(0x8000303c); b.write_io(0xcfc, 6, 1);
     select(0x8000283c); b.write_io(0xcfc, 5, 1);
-    if (b.irq_routes.internal || b.aci_pci.interrupt_line != 6 || b.apu_pci.interrupt_line != 5) return false;
+    if (b.lpc.irq_routes.internal || b.aci_pci.interrupt_line != 6 || b.apu_pci.interrupt_line != 5) return false;
     for (u32 address : {0xfec00000u, 0xfe800000u}) {
         b.stopped = {}; (void)b.read_memory(address, 4); if (!b.stopped.valid) return false;
     }
@@ -1011,23 +1011,23 @@ i32 northbridge_test() {
     if (!check(b.stopped.valid)) return 1;
     b.reset();
     // NMI controls are masks/acknowledgements, not ordinary writable status.
-    b.legacy_nmi.status = 0xc0;
+    b.lpc.legacy_nmi.status = 0xc0;
     b.write_io(0x61, 8, 1);
-    if (!check(!b.stopped.valid && b.legacy_nmi.disable == 8 && b.legacy_nmi.status == 0x80)) return 1;
+    if (!check(!b.stopped.valid && b.lpc.legacy_nmi.disable == 8 && b.lpc.legacy_nmi.status == 0x80)) return 1;
     b.write_io(0x61, 0xc0, 1);
-    if (!check(!b.stopped.valid && !b.legacy_nmi.disable && b.legacy_nmi.status == 0x80)) return 1;
+    if (!check(!b.stopped.valid && !b.lpc.legacy_nmi.disable && b.lpc.legacy_nmi.status == 0x80)) return 1;
     b.write_io(0x61, 4, 1);
-    if (!check(!b.stopped.valid && b.legacy_nmi.disable == 4 && !b.legacy_nmi.status)) return 1;
-    b.legacy_nmi.status = 0xc0; b.write_io(0x61, 12, 1);
-    if (!check(b.legacy_nmi.disable == 12 && !b.legacy_nmi.status)) return 1;
+    if (!check(!b.stopped.valid && b.lpc.legacy_nmi.disable == 4 && !b.lpc.legacy_nmi.status)) return 1;
+    b.lpc.legacy_nmi.status = 0xc0; b.write_io(0x61, 12, 1);
+    if (!check(b.lpc.legacy_nmi.disable == 12 && !b.lpc.legacy_nmi.status)) return 1;
     for (u8 width : {1, 2, 4}) {
         b.stopped = {}; b.write_io(0x61, width == 1 ? 3 : 0, width);
-        if (!check(b.stopped.valid && b.legacy_nmi.disable == 12)) return 1;
+        if (!check(b.stopped.valid && b.lpc.legacy_nmi.disable == 12)) return 1;
     }
     b.stopped = {}; (void)b.read_io(0x61, 1);
     if (!check(b.stopped.valid)) return 1;
     b.reset();
-    if (!check(!b.legacy_nmi.disable && !b.legacy_nmi.status)) return 1;
+    if (!check(!b.lpc.legacy_nmi.disable && !b.lpc.legacy_nmi.status)) return 1;
     {
         const auto owner = std::make_unique<NVxx::core>(NVxx::nv2a, 64 * 1024 * 1024); auto &gpu = *owner;
         gpu.reset(); u32 sample = 0;
@@ -1172,7 +1172,7 @@ i32 northbridge_test() {
     write(0x80010040, 0x11223344); write(0x8001002c, 0xffffffff);
     if (!check(read(0x8001002c) == 0x11223344 && read(0x80010040) == 0x11223344)) return 1;
     write(0x8001003c, 0xffffffff);
-    if (!check(read(0x8001003c) == 0x010501ff && b.irq_routes.external == 0)) return 1;
+    if (!check(read(0x8001003c) == 0x010501ff && b.lpc.irq_routes.external == 0)) return 1;
     write(0x80010054, 0);
     if (!check(read(0x80010054) == 0)) return 1;
     write(0x80010054, 2);
@@ -1658,7 +1658,7 @@ i32 smbus_test() {
         b.write_io(0xcf8, 0x80000810, 4); b.write_io(0xcfc, 0x8001, 4);
         b.write_io(0xcf8, 0x80000804, 4); b.write_io(0xcfc, 1, 2);
     };
-    const auto irq = [&] { return static_cast<bool>(b.pic[1].level & 8); };
+    const auto irq = [&] { return static_cast<bool>(b.lpc.pic[1].level & 8); };
     irq_setup();
     b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 1, 1); b.write_io(0xc002, 0x1a, 1);
     const auto irq_due = b.smbus.io.due;
@@ -1667,7 +1667,7 @@ i32 smbus_test() {
     if (!check(b.read_io(0xc000, 1) == 8 && !irq())) return 1;
     b.advance_devices(irq_due);
     if (!check(irq() && b.cpu.pin_INTR && b.read_io(0xc006, 1) == 'P' &&
-              b.read_io(0xc000, 1) == 0x10 && b.read_io(0x8028, 2) == 0x800 && b.acknowledge_irq() == 0x3b)) return 1;
+              b.read_io(0xc000, 1) == 0x10 && b.read_io(0x8028, 2) == 0x800 && b.lpc.acknowledge_irq() == 0x3b)) return 1;
     b.write_io(0xa0, 0x20, 1); b.write_io(0x20, 0x20, 1);
     if (!check(irq() && b.cpu.pin_INTR)) return 1;
     b.write_io(0x8029, 8, 1); b.write_io(0xc000, 4, 1);
@@ -1677,11 +1677,11 @@ i32 smbus_test() {
     b.write_io(0xc002, 0x12, 1);
     if (!check(irq() && b.smbus.io.transactions == 1 && !b.smbus.io.pending)) return 1;
     b.write_io(0xcf8, 0x80000864, 4); b.write_io(0xcfd, 13, 1);
-    if (!check(!irq() && (b.pic[1].level & 0x20))) return 1;
+    if (!check(!irq() && (b.lpc.pic[1].level & 0x20))) return 1;
     // BAR decode changes do not clear a live device interrupt.
-    pci(4, 0); if (!check(b.pic[1].level & 0x20)) return 1;
+    pci(4, 0); if (!check(b.lpc.pic[1].level & 0x20)) return 1;
     pci(0x14, 0xd001); pci(4, 1); b.write_io(0xd000, 0x10, 2);
-    if (!check(!(b.pic[1].level & 0x20) && !b.read_io(0x8028, 2))) return 1;
+    if (!check(!(b.lpc.pic[1].level & 0x20) && !b.read_io(0x8028, 2))) return 1;
     b.advance_devices(irq_due + 100000);
     if (!check(b.smbus.io.transactions == 1 && !b.smbus.io.pending)) return 1;
     // Every terminal status is gated.
@@ -1705,7 +1705,7 @@ i32 smbus_test() {
     if (!check(!irq() && b.smbus.io.status == 4)) return 1;
     b.write_io(0xc002, 0x10, 1);
     if (!check(irq() && !b.smbus.io.pending)) return 1;
-    b.reset(); if (!check(!b.device_irqs.IF && !b.smbus.io.control && !b.smbus.io.status)) return 1;
+    b.reset(); if (!check(!b.lpc.device_irqs.IF && !b.smbus.io.control && !b.smbus.io.status)) return 1;
     // Cable sense is physical board input, not writable SMC register storage.
     for (u8 pins = 0; pins < 8; ++pins) {
         XBOX::SMC::core smc; smc.av_pins = pins; u8 result = 0xff;

@@ -39,15 +39,15 @@ int apu_test() {
     for(u32 bit:{0x10u,0x20u,0x40u}) {
         b.apu.interrupt_status=bit;
         b.write_memory(0xfe801004,bit,4);
-        check(!b.apu.irq() && !(b.pic[0].level&0x20),"global enable gates pending event");
+        check(!b.apu.irq() && !(b.lpc.pic[0].level&0x20),"global enable gates pending event");
         b.write_memory(0xfe801004,1,4);
         check(!b.apu.irq(),"per-source enable gates pending event");
         b.write_memory(0xfe801004,bit|1,4);
-        check(b.apu.irq() && (b.pic[0].level&0x20) && b.read_memory(0xfe801000,4)==(bit|1),"pending enabled event drives APU pin");
+        check(b.apu.irq() && (b.lpc.pic[0].level&0x20) && b.read_memory(0xfe801000,4)==(bit|1),"pending enabled event drives APU pin");
         b.write_memory(0xfe801000,1,4);
         check(b.apu.irq(),"summary cannot acknowledge source");
         b.write_memory(0xfe801000,bit,4);
-        check(!b.apu.irq() && !(b.pic[0].level&0x20) && b.read_memory(0xfe801000,4)==0,"source W1C drops pin and summary");
+        check(!b.apu.irq() && !(b.lpc.pic[0].level&0x20) && b.read_memory(0xfe801000,4)==0,"source W1C drops pin and summary");
     }
     for(u32 offset=0x2054;offset<0x2078;offset+=4) {
         b.write_memory(0xfe800000+offset,0xffff,4);

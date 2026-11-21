@@ -66,6 +66,6 @@ bool core::aci_io_offset(u16 port, u32 width, u32 &offset) const {
 }
 
 void core::update_aci_irq() {
-    set_device_irq(irq_source::aci, aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable));
+    lpc.set_device_irq(irq_source::aci, aci.irq(aci_pci.control4c & AUDIO::aci_pci_config::spdif_irq_enable));
 }
 }

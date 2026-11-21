@@ -73,28 +73,28 @@ int pic_test() {
             b->write_io(port+1,port==0x20?4:2,1);b->write_io(port+1,automatic?3:1,1);
         }
     };
-    board_init();b->write_io(0x21,0xff,1);b->set_irq(14,true);
-    check(!b->cpu.pin_INTR && b->pic[0].irr==4,"master mask blocks cascade");
+    board_init();b->write_io(0x21,0xff,1);b->lpc.set_irq(14,true);
+    check(!b->cpu.pin_INTR && b->lpc.pic[0].irr==4,"master mask blocks cascade");
     b->write_io(0x21,0xfb,1);check(b->cpu.pin_INTR,"unmask cascade asserts CPU INTR");
-    check(b->acknowledge_irq()==0x3e && b->pic[0].isr==4 && b->pic[1].isr==0x40,"slave vector and both ISR bits");
-    b->set_irq(15,true);b->write_io(0xa0,0x20,1);
+    check(b->lpc.acknowledge_irq()==0x3e && b->lpc.pic[0].isr==4 && b->lpc.pic[1].isr==0x40,"slave vector and both ISR bits");
+    b->lpc.set_irq(15,true);b->write_io(0xa0,0x20,1);
     check(!b->cpu.pin_INTR,"slave EOI still blocked by master ISR");
-    b->write_io(0x20,0x20,1);check(b->cpu.pin_INTR && b->acknowledge_irq()==0x3f,"both EOIs release next slave");
-    board_init(true);b->set_irq(15,true);b->set_irq(14,true);
-    check(b->acknowledge_irq()==0x3e && b->cpu.pin_INTR && b->acknowledge_irq()==0x3f,"AEOI cascade rearms edge for next slave");
-    board_init();b->write_io(0x4d1,0x80,1);b->set_irq(15,true);b->set_irq(15,false);
-    check(b->cpu.pin_INTR && b->acknowledge_irq()==0x3f && b->pic[0].isr==4 && !b->pic[1].isr,"spurious slave retains master cascade ISR only");
-    board_init();check(b->acknowledge_irq()==0x37 && !b->pic[0].isr,"spurious master");
-    b->write_io(0x4d0,2,1);b->set_irq(1,true);b->acknowledge_irq();b->write_io(0x20,0x20,1);
+    b->write_io(0x20,0x20,1);check(b->cpu.pin_INTR && b->lpc.acknowledge_irq()==0x3f,"both EOIs release next slave");
+    board_init(true);b->lpc.set_irq(15,true);b->lpc.set_irq(14,true);
+    check(b->lpc.acknowledge_irq()==0x3e && b->cpu.pin_INTR && b->lpc.acknowledge_irq()==0x3f,"AEOI cascade rearms edge for next slave");
+    board_init();b->write_io(0x4d1,0x80,1);b->lpc.set_irq(15,true);b->lpc.set_irq(15,false);
+    check(b->cpu.pin_INTR && b->lpc.acknowledge_irq()==0x3f && b->lpc.pic[0].isr==4 && !b->lpc.pic[1].isr,"spurious slave retains master cascade ISR only");
+    board_init();check(b->lpc.acknowledge_irq()==0x37 && !b->lpc.pic[0].isr,"spurious master");
+    b->write_io(0x4d0,2,1);b->lpc.set_irq(1,true);b->lpc.acknowledge_irq();b->write_io(0x20,0x20,1);
     check(b->cpu.pin_INTR && b->read_io(0x4d0,1)==2,"Xbox IRQ1 can be level sensitive");
-    b->set_irq(1,false);check(!b->cpu.pin_INTR,"Xbox level deassertion");
+    b->lpc.set_irq(1,false);check(!b->cpu.pin_INTR,"Xbox level deassertion");
     for(u16 port:{0x20,0x21,0xa0,0xa1,0x4d0,0x4d1}) {
-        board_init();const auto before=b->pic;
-        b->write_io(port,0,2);check(b->stopped.valid && std::memcmp(before.data(),b->pic.data(),sizeof before)==0,"unsupported width stops without PIC mutation");
+        board_init();const auto before=b->lpc.pic;
+        b->write_io(port,0,2);check(b->stopped.valid && std::memcmp(before.data(),b->lpc.pic.data(),sizeof before)==0,"unsupported width stops without PIC mutation");
     }
     for(u8 unsupported:{0x00,0x09,0x11}) {
         board_init();b->write_io(0x20,0x11,1);b->write_io(0x21,0x30,1);b->write_io(0x21,4,1);
-        b->write_io(0x21,unsupported,1);check(b->stopped.valid && b->pic[0].icw_step==3,"unsupported ICW4 stops before mutation");
+        b->write_io(0x21,unsupported,1);check(b->stopped.valid && b->lpc.pic[0].icw_step==3,"unsupported ICW4 stops before mutation");
     }
     std::printf("Xbox/shared PIC checks=%u failures=%u\n",checks,failures);
     return failures?1:0;
@@ -149,7 +149,7 @@ int pic_payload(void *ptr) {
     const auto get=[&](u32 offset) {u32 value;std::memcpy(&value,b.ram_data()+0x310000+offset,4);return value;};
     const auto check=[&](bool ok,const char *label) {
         ++t.checks;if(!ok){++t.failures;std::printf("PIC CPU FAIL: %s eip=%x intr=%u isr=%x/%x count=%u return=%x work=%u\n",
-            label,cpu.regs.EIP,cpu.pin_INTR,b.pic[0].isr,b.pic[1].isr,get(0),get(4),get(8));}return ok;
+            label,cpu.regs.EIP,cpu.pin_INTR,b.lpc.pic[0].isr,b.lpc.pic[1].isr,get(0),get(4),get(8));}return ok;
     };
     const auto setup=[&](u32 entry,bool user=true) {
         cpu.regs=initial;std::copy(segments.begin(),segments.end(),cpu.segd);
@@ -161,11 +161,11 @@ int pic_payload(void *ptr) {
         const u64 gate=(u64(cpu.regs.CS)<<16)|0x00008e0000006000ull;
         for(u32 n=0x30;n<0x40;++n)std::memcpy(b.ram_data()+0x5000+n*8,&gate,8);
         cpu.halted=cpu.shutdown=cpu.pin_INTR=false;cpu.interrupt_inhibit=0;cpu.rf_pending_clear=false;
-        b.stopped={};b.irq_routes={};b.device_irqs.reset();b.gpu.pmc={};
-        for(auto &pin:b.irq_pins)pin.mux.reset();
+        b.stopped={};b.lpc.irq_routes={};b.lpc.device_irqs.reset();b.gpu.pmc={};
+        for(auto &pin:b.lpc.irq_pins)pin.mux.reset();
         std::memset(b.ram_data()+0x310000,0,32);
         for(u16 port:{0x20,0xa0}) {
-            b.pic[port==0xa0].reset();
+            b.lpc.pic[port==0xa0].reset();
             b.write_io(port,0x11,1);b.write_io(port+1,port==0x20?0x30:0x38,1);
             b.write_io(port+1,port==0x20?4:2,1);b.write_io(port+1,1,1);
         }
@@ -177,15 +177,15 @@ int pic_payload(void *ptr) {
     if(!check(!b.stopped.valid && get(0x10)>10,"ordinary loop warmup"))return 1;
     if(t.native && !check(cpu.native_debug().entries_native>before,"native loop executed"))return 1;
     // IF=0 retains a real slave IRQ without invoking its handler.
-    b.set_irq(14,true);b.run_cycles(100'000);
+    b.lpc.set_irq(14,true);b.run_cycles(100'000);
     if(!check(!get(0) && cpu.pin_INTR,"IF masks pending slave"))return 1;
     cpu.regs.EIP=0x1a100;cpu.native_mask_refresh();
     const u32 work=get(0x10);b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a107 && get(8)==work+1 &&
-        !b.pic[0].isr && !b.pic[1].isr && !b.stopped.valid,"STI shadow, slave vector, EOI and IRET"))return 1;
+        !b.lpc.pic[0].isr && !b.lpc.pic[1].isr && !b.stopped.valid,"STI shadow, slave vector, EOI and IRET"))return 1;
     // An I/O instruction can open the PIC mask while IF was already enabled. The CPU takes the
     // IRQ where it tests its deadline, at the end of the block: the following store retires first.
-    setup(0x1a200);cpu.regs.F.IF=1;b.write_io(0x21,0xff,1);b.set_irq(0,true);
+    setup(0x1a200);cpu.regs.F.IF=1;b.write_io(0x21,0xff,1);b.lpc.set_irq(0,true);
     b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a20e && get(0x0c)==0xdeadbeef && get(0x18)==0xdeadbeef &&
         !b.stopped.valid,"OUT unmask interrupts at the block end"))return 1;
@@ -201,7 +201,7 @@ int pic_payload(void *ptr) {
     // from the genuinely native ring-three loop above.
     setup(0x1a300,false);b.run_cycles(100'000);
     if(!check(cpu.halted && cpu.regs.EIP==0x1a302 && !get(0),"HLT retires without interrupt"))return 1;
-    b.set_irq(0,true);b.run_cycles(100'000);
+    b.lpc.set_irq(0,true);b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a302 && get(0x10)==1 && cpu.halted &&
         cpu.regs.EIP==0x1a309 && !b.stopped.valid,"IRQ wakes HLT and IRET resumes after HLT"))return 1;
     const auto configure_pm=[&] {
@@ -215,7 +215,7 @@ int pic_payload(void *ptr) {
     setup(0x1a500);configure_pm();cpu.regs.F.IF=1;
     b.acpi.latch_fixed_event(1);b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a511 && get(0x0c)==0xdeadbeef &&
-        get(0x18)==0xdeadbeef && !(b.pic[1].level&0x10) && !b.stopped.valid,
+        get(0x18)==0xdeadbeef && !(b.lpc.pic[1].level&0x10) && !b.stopped.valid,
         "PM timer unmask interrupts at the block end and guest W1C clears SCI"))return 1;
     setup(0x1a300,false);configure_pm();
     // Start just before a real bit31 transition; do not execute hundreds of
@@ -247,7 +247,7 @@ int pic_payload(void *ptr) {
     b.skip_board_time(b.smbus.io.due);b.advance_devices(b.master_cycles);
     cpu.regs.F.IF=1;b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a611 && get(0x0c)==0xdeadbeef && get(0x18)==0xdeadbeef &&
-        get(0x1c)==0x10 && !b.smbus.io.status && !(b.pic[1].level&8) && !b.stopped.valid,
+        get(0x1c)==0x10 && !b.smbus.io.status && !(b.lpc.pic[1].level&8) && !b.stopped.valid,
         "SMBus unmask interrupts at the block end; guest reads and clears completion"))return 1;
     setup(0x1a300,false);configure_smbus();b.write_io(0xc002,0x1a,1);
     const u64 transfer_due=b.smbus.io.due;b.run_cycles(50'000);

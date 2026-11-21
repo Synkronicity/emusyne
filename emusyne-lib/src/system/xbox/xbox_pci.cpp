@@ -65,12 +65,12 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
         value = lpc_boot.controls[n]; return true;
     }
     switch (offset) {
-        case 0x64: value = irq_routes.system; return true;
-        case 0x68: value = irq_routes.external; return true;
-        case 0x6c: value = irq_routes.internal; return true;
+        case 0x64: value = lpc.irq_routes.system; return true;
+        case 0x68: value = lpc.irq_routes.external; return true;
+        case 0x6c: value = lpc.irq_routes.internal; return true;
         case 0x80:
             if (mask != 0xff00) return false;
-            value = static_cast<u32>(lpc_control81.value) << 8; return true;
+            value = static_cast<u32>(lpc.control81.value) << 8; return true;
         case 0x54: value = lpc_link.read(); return true;
         case 0x00: value = 0x01b210de; return true;
         case 0x04: value = lpc_command; return true;
@@ -184,7 +184,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         lpc_boot.written |= 1u << n; return true;
     }
     switch (offset) {
-        case 0x64: case 0x68: case 0x6c: return irq_route_write(offset, value, mask);
+        case 0x64: case 0x68: case 0x6c: return lpc.irq_route_write(offset, value, mask);
         case 0x54: return lpc_link.write(value, mask);
         case 0x80: {
             // MCPX 1.0 ROM hide
@@ -193,7 +193,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
             if (!low && mask != 0xff00) return false;
             if (low && !(value & 2) && !mcpx_visible) return false;
             if (mask & 0xff00) {
-                lpc_control81.value = (value >> 8) & 8; lpc_control81.written = true;
+                lpc.control81.value = (value >> 8) & 8; lpc.control81.written = true;
             }
             if (low && (value & 2) && mcpx_visible) {
                 mcpx_visible = false;

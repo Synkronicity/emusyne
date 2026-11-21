@@ -23,8 +23,8 @@ void PIT::advance(u64 now) {
         const u64 edges = chip.ch[n].tick(clocks - observed[n]);
         observed[n] = clocks;
         if (!n) {
-            if (edges) { bus->set_irq(0, false); bus->set_irq(0, true); }
-            bus->set_irq(0, chip.ch[0].out && chip.ch[0].configured);
+            if (edges) { bus->lpc.set_irq(0, false); bus->lpc.set_irq(0, true); }
+            bus->lpc.set_irq(0, chip.ch[0].out && chip.ch[0].configured);
         }
     }
 }
@@ -52,7 +52,7 @@ bool PIT::write(u16 port, u8 width, u8 value) {
     }
     advance(bus->now());
     chip.write(selected, value);
-    bus->set_irq(0, chip.ch[0].out && chip.ch[0].configured);
+    bus->lpc.set_irq(0, chip.ch[0].out && chip.ch[0].configured);
     schedule(); return true;
 }
 

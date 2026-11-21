@@ -49,19 +49,19 @@ int aci_test() {
     b.write_io(0xcf8,0x8000086c,4);b.write_io(0xcfc,6u<<16,4);
     for(auto bits:std::array<std::array<u8,2>,3>{{{{4,4}},{{8,16}},{{16,8}}}}) {
         pcm.status=1|bits[0];write(0x11b,0,1);
-        check(!(b.pic[0].level&0x40),"disabled PCM source does not drive IRQ");
+        check(!(b.lpc.pic[0].level&0x40),"disabled PCM source does not drive IRQ");
         write(0x11b,bits[1],1);
-        check((b.pic[0].level&0x40) && (read(0x130)&0x40),"enabled PCM source drives IRQ without global GPI enable");
-        write(0x130,0x40);check(b.pic[0].level&0x40,"global summary cannot acknowledge stream");
+        check((b.lpc.pic[0].level&0x40) && (read(0x130)&0x40),"enabled PCM source drives IRQ without global GPI enable");
+        write(0x130,0x40);check(b.lpc.pic[0].level&0x40,"global summary cannot acknowledge stream");
         write(0x116,bits[0],2);
-        check(!(b.pic[0].level&0x40) && read(0x116,2)==1,"W1C source drops IRQ and retains halted status");
+        check(!(b.lpc.pic[0].level&0x40) && read(0x116,2)==1,"W1C source drops IRQ and retains halted status");
     }
     spdif.status=9;write(0x17b,16,1);
-    check(!(b.pic[0].level&0x40) && (read(0x130)&0x10),"MCPX S/PDIF PCI gate blocks only its pin contribution");
-    pci(0x4c,0x01010106);check(b.pic[0].level&0x40,"enabling S/PDIF gate exposes pending event");
+    check(!(b.lpc.pic[0].level&0x40) && (read(0x130)&0x10),"MCPX S/PDIF PCI gate blocks only its pin contribution");
+    pci(0x4c,0x01010106);check(b.lpc.pic[0].level&0x40,"enabling S/PDIF gate exposes pending event");
     pcm.status=9;write(0x11b,16,1);write(0x176,8,2);
-    check(b.pic[0].level&0x40,"acknowledging S/PDIF preserves pending PCM");
-    write(0x116,8,2);check(!(b.pic[0].level&0x40),"last stream acknowledge drops shared IRQ");
+    check(b.lpc.pic[0].level&0x40,"acknowledging S/PDIF preserves pending PCM");
+    write(0x116,8,2);check(!(b.lpc.pic[0].level&0x40),"last stream acknowledge drops shared IRQ");
     write(0x110,0x45678);write(0x11b,0x1e,1);
     check(read(0x110)==0 && read(0x114)==0x10000 && read(0x118)==0x1c000000,"stream reset self-clears and retains written IRQ enables");
     check(read(0x170)==0x12340 && read(0x7c,2)==0x574d,"stream reset leaves sibling and codec alone");

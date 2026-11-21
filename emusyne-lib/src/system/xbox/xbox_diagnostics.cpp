@@ -174,13 +174,13 @@ void core::report_stuck_guest() {
     if (kernel_watch.resolved)
         fprintf(stderr, "[xbox-stuck]   KeTickCount %u, LaunchDataPage %08x\n", u32_at(kernel_watch.tick_at),
                 u32_at(kernel_watch.launch_at));
-    fprintf(stderr, "[xbox-stuck]   PIC master irr/isr/imr %02x/%02x/%02x, slave %02x/%02x/%02x\n", pic[0].irr,
-            pic[0].isr, pic[0].imr, pic[1].irr, pic[1].isr, pic[1].imr);
+    fprintf(stderr, "[xbox-stuck]   PIC master irr/isr/imr %02x/%02x/%02x, slave %02x/%02x/%02x\n", lpc.pic[0].irr,
+            lpc.pic[0].isr, lpc.pic[0].imr, lpc.pic[1].irr, lpc.pic[1].isr, lpc.pic[1].imr);
     static const char *const names[] = {"gpu", "usb0", "usb1", "nic", "apu", "aci", "ide", "sci", "smbus"};
     fprintf(stderr, "[xbox-stuck]   device lines (level line asserts):");
     for (u8 s = 0; s < static_cast<u8>(irq_source::count); ++s)
-        fprintf(stderr, " %s=%u/%u/%llu", names[s], static_cast<u32>((device_irqs.IF >> s) & 1),
-                device_irq_line(static_cast<irq_source>(s)), static_cast<unsigned long long>(irq_source_asserts[s]));
+        fprintf(stderr, " %s=%u/%u/%llu", names[s], static_cast<u32>((lpc.device_irqs.IF >> s) & 1),
+                lpc.device_irq_line(static_cast<irq_source>(s)), static_cast<unsigned long long>(lpc.irq_source_asserts[s]));
     fprintf(stderr, "\n");
     const u64 at = now();
     fprintf(stderr, "[xbox-stuck]   IDE: irq=%u selected=%u last command %02x; disk status %02x error %02x dma %u; "

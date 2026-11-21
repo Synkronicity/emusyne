@@ -45,14 +45,14 @@ void RTC::advance(u64 now) {
     clock.observed = ticks;
     // Atomic calendar transfer preceded by eight oscillator clocks of warning.
     chip.uip = !(chip.ram[11] & 0x80) && ticks + 8 >= clock.update_due;
-    bus->set_irq(8, chip.irq_active());
+    bus->lpc.set_irq(8, chip.irq_active());
 }
 
 bool RTC::read(u16 port, u8 width, u32 &value) {
     if (width != 1 || (port != 0x71 && port != 0x73)) return false;
     advance(bus->now());
     value = chip.read(1);
-    bus->set_irq(8, chip.irq_active()); schedule();
+    bus->lpc.set_irq(8, chip.irq_active()); schedule();
     return true;
 }
 
@@ -79,7 +79,7 @@ bool RTC::write(u16 port, u8 width, u8 value) {
         clock.epoch = now; clock.observed = 0;
         clock.update_due = 16384; // divider release: first update at 500 ms
     }
-    advance(now); bus->set_irq(8, chip.irq_active()); schedule();
+    advance(now); bus->lpc.set_irq(8, chip.irq_active()); schedule();
     return true;
 }
 

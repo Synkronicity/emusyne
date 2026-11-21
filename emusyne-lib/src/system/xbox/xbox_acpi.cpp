@@ -18,7 +18,7 @@ void ACPI::update_interrupt() {
     const u16 selected = (pm_gpe.status & pm_gpe.enable) | (fixed & 0x0700);
     // AMD-family timer/global events always select SCI. Other fixed/GP events select SCI or
     // legacy SMI using PM04.
-    bus->set_device_irq(core::irq_source::sci, (fixed & 0x21) || (selected && (pm1_control & 1)));
+    bus->lpc.set_device_irq(irq_source::sci, (fixed & 0x21) || (selected && (pm1_control & 1)));
     if (selected && !(pm1_control & 1))
         bus->fail(access_kind::pm_event, (bus->lpc_bar & 0xffffff00) + 0x20, selected, 2);
 }
