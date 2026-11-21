@@ -102,6 +102,11 @@ struct DIAGNOSTICS {
     std::array<gpu_write_sample, 128> gpu_writes{};
     u32 gpu_write_count{};
     struct { u32 instance{}, object{}, limit{}, frame{}, address{}, get{}, put{}, word{}; bool valid{}; } gpu_command_fault;
+    struct dsp_dma_statistics {
+        std::array<std::array<u64, 16>, 2> words{};
+        std::array<std::array<u64, 16>, 2> nonzero{};
+    };
+    std::array<dsp_dma_statistics, 2> dsp_dma_stats{};
 #endif
     // XLaunchNewImage leaves its LAUNCH_DATA_PAGE at LaunchDataPage, ordinal 164, and quick-reboots
     // through HalReturnToFirmware, ordinal 49, and the kernel it restarts counts KeTickCount,

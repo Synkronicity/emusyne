@@ -325,12 +325,13 @@ void dump(const XBOX::core &b) {
         }
         std::puts("");
 #if XBOX_BOOT_DIAG
+        const auto &dma_stats = b.diagnostics.dsp_dma_stats[dsp == &b.apu.ep];
         for (u32 direction = 0; direction < 2; ++direction) {
             std::printf("DSP %s DMA lifetime %s:", dsp == &b.apu.gp ? "GP" : "EP", direction ? "out" : "in");
-            for (u32 buffer = 0; buffer < 16; ++buffer) if (dsp->dma_stats.words[direction][buffer])
+            for (u32 buffer = 0; buffer < 16; ++buffer) if (dma_stats.words[direction][buffer])
                 std::printf(" b%u=%llu/%llu", buffer,
-                    static_cast<unsigned long long>(dsp->dma_stats.nonzero[direction][buffer]),
-                    static_cast<unsigned long long>(dsp->dma_stats.words[direction][buffer]));
+                    static_cast<unsigned long long>(dma_stats.nonzero[direction][buffer]),
+                    static_cast<unsigned long long>(dma_stats.words[direction][buffer]));
             std::puts("");
         }
 #endif

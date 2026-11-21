@@ -1,6 +1,5 @@
 #pragma once
 #include "helpers/int.h"
-#include "system/xbox/xbox_boot_diag.h"
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -191,12 +190,6 @@ struct core {
         bool in_flight{};
         u64 done_at{};
     } dma;
-#if XBOX_BOOT_DIAG
-    struct dma_statistics {
-        std::array<std::array<u64, 16>, 2> words{};
-        std::array<std::array<u64, 16>, 2> nonzero{};
-    } dma_stats;
-#endif
     using dma_transfer = bool (*)(void *, bool, u32, u8 *, u32, bool);
     struct dma_observer {
         void *opaque{};
