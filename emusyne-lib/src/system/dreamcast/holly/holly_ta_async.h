@@ -37,6 +37,7 @@ struct ta_async {
         worker = std::thread(&ta_async::worker_main, this);
         started = true;
     }
+
     ~ta_async() { stop(); }
     void stop() {
         if (!started) return;
@@ -46,6 +47,7 @@ struct ta_async {
         if (worker.joinable()) worker.join();
         started = false;
     }
+
     [[nodiscard]] bool running() const { return started; }
 
     void submit(const u8 *data) {

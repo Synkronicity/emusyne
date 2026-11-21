@@ -112,10 +112,12 @@ struct sh4_block_arena {
         n++;
         return new (chunks[ci].mem + off) sh4_block_t();
     }
+
     void clear() {
         for (size_t i = 0; i < n; i++) chunks[i / CHUNK].mem[i % CHUNK].~sh4_block_t();
         n = 0;
     }
+
     ~sh4_block_arena() {
         clear();
         for (auto &c : chunks) { if (c.low) sh4_low_chunk_free(c.mem); else ::operator delete(c.mem); }
@@ -154,6 +156,7 @@ struct sh4_block_store {
         }
         return bl;
     }
+
     sh4_block_t *peek(u32 off) const {
         sh4_block_t *const *tbl = l2[(off & 0xFF'FFFFu) >> 12];
         return tbl ? tbl[(off & 0xFFFu) >> 1] : nullptr;
@@ -176,15 +179,18 @@ struct sh4_block_store {
         if (last >= NPAGES) last = NPAGES - 1;
         u32 s = last - p + 1; return s > 3 ? 3 : s;
     }
+
     bool stale(const sh4_block_t *bl) const {
         u32 p = bl->start_off >> 12, s = span_pages(bl);
         for (u32 i = 0; i < s; i++) if (page_ver[p + i] != bl->ver[i]) return true;
         return false;
     }
+
     void snapshot(sh4_block_t *bl) {
         u32 p = bl->start_off >> 12, s = span_pages(bl);
         for (u32 i = 0; i < s; i++) bl->ver[i] = page_ver[p + i];
     }
+
     void reset() {
         for (u32 i = 0; i < NPAGES; i++) { delete[] l2[i]; l2[i] = nullptr; page_ver[i] = 0; }
         pool.clear(); freelist.clear();

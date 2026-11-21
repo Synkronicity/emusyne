@@ -153,6 +153,7 @@ struct sh4_bake_audit_t {
             for (u32 g = (off & 0xFF'FFFF) >> SHIFT[i], ge = ((off + span - 1) & 0xFF'FFFF) >> SHIFT[i]; g <= ge; g++)
                 if (!st[i][g]) st[i][g] = 1;
     }
+
     [[gnu::always_inline]] inline void on_store(u32 off) {
         stores++;
         for (i32 i = 0; i < 3; i++) {
@@ -160,12 +161,14 @@ struct sh4_bake_audit_t {
             if (st[i][g] == 1) { st[i][g] = 2; faults[i]++; }
         }
     }
+
     [[gnu::always_inline]] inline void on_lit_exec(u32 off) {
         for (i32 i = 0; i < 3; i++) {
             u32 g = (off & 0xFF'FFFF) >> SHIFT[i];
             if (st[i][g] == 1) lit_clean[i]++; else if (st[i][g] == 2) lit_broken[i]++; else lit_pre[i]++;
         }
     }
+
     void report() const {
         fprintf(stderr, "\n[bake-audit] hot_blocks=%llu lit_sites=%llu ram_stores=%llu\n",
                 (unsigned long long)hot_blocks, (unsigned long long)lit_sites, (unsigned long long)stores);
@@ -179,6 +182,7 @@ struct sh4_bake_audit_t {
                     (c + b) ? 100.0 * c / (c + b) : 0.0, (unsigned long long)faults[i], np, nb);
         }
     }
+
     ~sh4_bake_audit_t() { report(); }
 };
 inline sh4_bake_audit_t g_bake_audit;
@@ -197,6 +201,7 @@ struct sh4_mmu_lit_audit_t {
                 (unsigned long long)beyond1k, sites ? 100.0 * beyond1k / sites : 0,
                 (unsigned long long)crosspage, sites ? 100.0 * crosspage / sites : 0);
     }
+
     ~sh4_mmu_lit_audit_t() { report(); }
 };
 inline sh4_mmu_lit_audit_t g_mmu_lit_audit;
@@ -214,6 +219,7 @@ struct sh4_hl_audit_t {
         if (te) fprintf(stderr, "[hl-audit] TOTAL static-terminal exits=%lluM  overall hit ceiling=%.1f%%  (uncond=%.0f%% of exits, cond=%.0f%%)\n",
             (unsigned long long)(te / 1000000), 100.0 * th / te, 100.0 * exits[1] / te, 100.0 * exits[2] / te);
     }
+
     ~sh4_hl_audit_t() { report(); }
 };
 inline sh4_hl_audit_t g_hl_audit;
@@ -265,6 +271,7 @@ struct sh4_fpx_audit_t {
         for (i32 r = 0; r < 16; r++) if (carry_reg[r]) fprintf(stderr, " FR%d:%.2f", r, 100.0 * carry_reg[r] / edges);
         fprintf(stderr, "\n");
     }
+
     ~sh4_fpx_audit_t() { report(); }
 };
 inline sh4_fpx_audit_t g_fpx_audit;
@@ -360,6 +367,7 @@ struct core {
         update_decode_slice();
         drop_block_cache();
     }
+
     void enable_mmu_runtime() {
         if (mmu_on) return;
         ensure_mmu_decode();
@@ -369,10 +377,12 @@ struct core {
         mmu_reset_pending = true;
         jit_regpin = 0;
     }
+
     [[gnu::always_inline]] bool mmu_needed_at_fetch(u32 va) const {
         return __builtin_expect(!mmu_on && regs.MMUCR.at, 0)
             && ((va < 0x8000'0000u) || ((va & 0xE000'0000u) == 0xC000'0000u));
     }
+
     [[gnu::always_inline]] bool xlate_data_needed(u32 va) const {
         return regs.MMUCR.at && ((va < 0x8000'0000u) || ((va & 0xE000'0000u) == 0xC000'0000u));
     }
@@ -401,6 +411,7 @@ struct core {
         bst.mmu_epoch++;
 #endif
     }
+
     [[gnu::always_inline]] void tlb_bump_epoch_noflush() { tlb_epoch++;
 #if DC_LOCKSTEP_DIAG
         if (tlb_diag) fprintf(tlb_diag, "B n ep=%u pc=%08x cyc=%llu\n", tlb_epoch, regs.PC, (unsigned long long)*tmu.master_cycles);
@@ -544,6 +555,7 @@ struct core {
         if (vamap) memset(vamap, 0, sizeof(vamap_slot) * VAMAP_N);
 #endif
     }
+
     void stop_async_jit() { if (async_jit.running()) async_jit.stop(); }
     ~core();
     u64 dbg_compiles{}, dbg_recompiles{}, dbg_selfcheck{};
@@ -579,6 +591,7 @@ struct core {
             if (dbg_hm_pc[s] == pc) { dbg_hm_pccnt[s]++; return; } }
         dbg_hm_pc_ovf++;
     }
+
     static inline void histo_note(u32 *keys, u32 *cnts, u32 n, u32 key, u64 &ovf) {
         u32 h = ((key * 2654435761u) >> 12) & (n - 1);
         for (u32 i = 0; i < 32; i++) { u32 s = (h + i) & (n - 1);
@@ -650,6 +663,7 @@ struct core {
     static inline u32 bst_h(u32 r) { return r > 64 ? 64 : r; }
     void bst_break_static() { bst.static_run_hist[bst_h(bst.cur_static_run)]++; bst.cur_static_run = 0;
                               bst.bra_run_hist[bst_h(bst.cur_bra_run)]++; bst.cur_bra_run = 0; }
+
     void bst_static(bool is_bra) { bst.cur_static_run++; if (is_bra) bst.cur_bra_run++; else { bst.bra_run_hist[bst_h(bst.cur_bra_run)]++; bst.cur_bra_run = 0; } }
     void bst_push(u32 ret) { bst.ras_push++; if (bst.ras_sp < 4096) { bst.ras[bst.ras_sp++] = ret; if (bst.ras_sp > bst.ras_max) bst.ras_max = bst.ras_sp; } else bst.ras_overflow++; }
     void bst_ret(u32 target) { bst.ras_pop++;
@@ -659,9 +673,11 @@ struct core {
             bst.ras_sp -= (d + 1); return; } }
         bst.ras_miss++; bst.ras_sp--;
     }
+
     void bst_jsr_rtsnop(u32 target) { u32 pa = target & 0x1FFF'FFFF;
         if (static_cast<u32>(pa - 0x0C00'0000u) < 0x0200'0000u) { const u16 *p = reinterpret_cast<const u16 *>(ram_at(pa));
             if (p[0] == 0x000B && p[1] == 0x0009) bst.jsr_rtsnop++; } }
+
     void dump_branch_stats() {
         auto &b = bst; u64 total = b.cond_taken + b.cond_nottaken + b.bra + b.bsr + b.jmp + b.jsr + b.rts + b.rte + b.braf + b.bsrf;
         if (!total) return;
@@ -880,10 +896,12 @@ struct core {
         switch (sz) { case 1: return mem_read<1, false>(addr); case 2: return mem_read<2, false>(addr);
                       case 4: return mem_read<4, false>(addr); default: return mem_read<8, false>(addr); }
     }
+
     void jit_bus_write(u32 addr, u8 sz, u64 val) {
         switch (sz) { case 1: mem_write<1, false, false>(addr, val); break; case 2: mem_write<2, false, false>(addr, val); break;
                       case 4: mem_write<4, false, false>(addr, val); break; default: mem_write<8, false, false>(addr, val); break; }
     }
+
     void jit_ldtlb() { utlb_load_ldtlb(); update_sq_remap(regs.PTEH.vpn, regs.PTEL.ppn); }
 
     DBG_START

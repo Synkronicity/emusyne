@@ -4,12 +4,14 @@ static u64 jit_tramp_read(void *cpu, u32 addr, u32 sz) {
     g_bus_hist_r.note(addr);
 #endif
     return static_cast<core *>(cpu)->jit_bus_read(addr, static_cast<u8>(sz)); }
+
 static void jit_tramp_write(void *cpu, u32 addr, u32 sz, u64 v) {
 #ifdef DC_DIAG_JIT
     static_cast<core *>(cpu)->dbg_bus_w++;
     g_bus_hist_w.note(addr);
 #endif
     static_cast<core *>(cpu)->jit_bus_write(addr, static_cast<u8>(sz), v); }
+
 static void jit_tramp_dirty(void *cpu, u32 ram_off) { static_cast<core *>(cpu)->block_store.mark_dirty(ram_off); }
 #ifdef DC_DIAG_JIT
 u64 g_dbg_sqrt_f, g_dbg_sqrt_d;
@@ -22,17 +24,20 @@ static f32 jit_tramp_sqrt(f32 x) {
     g_dbg_sqrt_f++;
 #endif
     return sh4_sqrtf(x); }
+
 static f64 jit_tramp_sqrt_d(f64 x) {
 #ifdef DC_DIAG_JIT
     g_dbg_sqrt_d++;
 #endif
     return sh4_sqrt(x); }
+
 static void jit_tramp_frchg(void *cpu) { auto *c = static_cast<core *>(cpu); TRAMP_CNT(c, TRAMP_FRCHG); c->regs.FPSCR.FR ^= 1; c->regs.FPSCR_bankswitch(); }
 static void jit_tramp_ldsfpscr(void *cpu, u32 val) { auto *c = static_cast<core *>(cpu); TRAMP_CNT(c, TRAMP_LDSFPSCR); c->regs.FPSCR_set(val); c->update_decode_slice(); }
 static void jit_tramp_ldcsr(void *cpu, u32 val) { auto *c = static_cast<core *>(cpu); TRAMP_CNT(c, TRAMP_LDCSR); c->sr_write(val & 0x700083F3); c->irq_recheck(); }
 static void jit_tramp_rte(void *cpu) { auto *c = static_cast<core *>(cpu); TRAMP_CNT(c, TRAMP_RTE); c->sr_write(c->regs.SSR); c->irq_recheck(); }
 static void jit_tramp_ldtlb(void *cpu) { TRAMP_CNT(static_cast<core *>(cpu), TRAMP_LDTLB); static_cast<core *>(cpu)->jit_ldtlb(); }
 static void jit_tramp_fschg(void *cpu) { auto *c = static_cast<core *>(cpu); TRAMP_CNT(c, TRAMP_FSCHG); c->regs.FPSCR.SZ ^= 1; c->update_decode_slice(); }
+
 static void jit_tramp_ftrv(void *cpu, u32 n) { // FTRV, PR=0: FV[n] = XMTRX * FV[n].
     #pragma clang fp contract(off)
     auto *c = static_cast<core *>(cpu);

@@ -130,6 +130,7 @@ static const i32 GREG_MAP[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, RE
                                   REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
 static inline u64 get_reg(ucontext_t *uc, u32 n) { return static_cast<u64>(uc->uc_mcontext.gregs[GREG_MAP[n & 15]]); }
 static inline void set_reg(ucontext_t *uc, u32 n, u64 v) { uc->uc_mcontext.gregs[GREG_MAP[n & 15]] = static_cast<greg_t>(v); }
+
 static bool decode_access(ucontext_t *uc, bool &is_write, u8 &sz, u64 &sval, u32 &ilen, u32 &lreg, u8 &lkind) {
     const u8 *p0 = reinterpret_cast<const u8 *>(get_pc(uc)), *ip = p0;
     bool osz = false; u8 rex = 0;
@@ -316,6 +317,7 @@ static void bake_mprotect_page(u32 hp, i32 prot) {
 
 u8 bake_page_state(u32 off) { return (g_base && g_bake_state && g_bake_enabled) ? g_bake_state[(off & 0x00FF'FFFF) / g_hpsz] : 2; }
 void bake_set_enabled(bool e) { if (e == g_bake_enabled) return; g_bake_enabled = e; if (!e) bake_reset(); }
+
 void bake_protect(u32 off) {
     if (!g_base || !g_bake_state) return;
     u32 hp = (off & 0x00FF'FFFF) / g_hpsz;
@@ -325,6 +327,7 @@ void bake_protect(u32 off) {
 }
 
 bool bake_take_flush() { if (!g_bake_flush) return false; g_bake_flush = false; return true; }
+
 void bake_reset() {
     if (!g_bake_state) return;
     for (u32 hp = 0; hp < g_bake_np; hp++) if (g_bake_state[hp] == 1) bake_mprotect_page(hp, PROT_READ | PROT_WRITE);
@@ -617,6 +620,7 @@ static u32 g_px_gen = 0;
 static u32 g_px_slot_gen[MMU_ASID_SLOTS];
 static std::unordered_map<u32, u32> g_px_views[MMU_ASID_SLOTS];
 static i32 px_cur_slot() { return static_cast<i32>((g_cur_win - g_pool) / g_winsz); }
+
 static void px_forget(i32 slot, u64 begin, u64 end) {
     auto &vs = g_px_views[slot];
     if (vs.empty()) return;
@@ -1067,6 +1071,7 @@ static void cp_note_map(i32 slot, u32 base_idx, u32 page0, u32 n, u8 *dst) {
 }
 
 void set_codeprot(bool e) { g_codeprot_en = e && g_cp_state; }
+
 u8 codeprot_protect(u32 off, u32 span) {
     if (!g_codeprot_en || !g_ram_shm) return 0;
     const u32 o = off & 0x00FF'FFFFu;
@@ -1134,6 +1139,7 @@ static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, DWORD prot) {
 
 static inline u64 get_pc(CONTEXT *c) { return c->Rip; }
 static inline void set_pc(CONTEXT *c, u64 v) { c->Rip = v; }
+
 static inline DWORD64 *reg_slot(CONTEXT *c, u32 n) {
     switch (n & 15) {
         case 0: return &c->Rax; case 1: return &c->Rcx; case 2: return &c->Rdx;  case 3: return &c->Rbx;
@@ -1243,6 +1249,7 @@ static void bake_vprotect_page(u32 hp, DWORD prot) {
 }
 
 u8 bake_page_state(u32 off) { return (g_base && g_bake_state && g_bake_enabled) ? g_bake_state[(off & 0x00FF'FFFF) / g_hpsz] : 2; }
+
 void bake_protect(u32 off) {
     if (!g_base || !g_bake_state) return;
     u32 hp = (off & 0x00FF'FFFF) / g_hpsz;
@@ -1252,6 +1259,7 @@ void bake_protect(u32 off) {
 }
 
 bool bake_take_flush() { if (!g_bake_flush) return false; g_bake_flush = false; return true; }
+
 void bake_reset() {
     if (!g_bake_state) return;
     for (u32 hp = 0; hp < g_bake_np; hp++) if (g_bake_state[hp] == 1) bake_vprotect_page(hp, PAGE_READWRITE);
@@ -1260,6 +1268,7 @@ void bake_reset() {
 }
 
 void bake_set_enabled(bool e) { if (e == g_bake_enabled) return; g_bake_enabled = e; if (!e) bake_reset(); }
+
 static bool bake_on_write_fault(u8 *addr) {
     if (!g_bake_state) return false;
     if (addr < g_base || addr >= g_base + FASTMEM_SIZE) return false;

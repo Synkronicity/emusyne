@@ -32,21 +32,25 @@ struct CONTROLLER {
         if (slot_dev[i] != SLOT_VMU || !slot_object[i]) return nullptr;
         return static_cast<VMU *>(slot_object[i]);
     }
+
     PURUPURU *slot_puru(i32 i) {
         if (slot_dev[i] != SLOT_PURU || !slot_object[i]) return nullptr;
         return static_cast<PURUPURU *>(slot_object[i]);
     }
+
     bool slot_mounted(i32 i) const {
         auto *self = const_cast<CONTROLLER *>(this);
         VMU *active_vmu = self->slot_vmu(i);
         PURUPURU *active_puru = self->slot_puru(i);
         return active_vmu ? active_vmu->mounted() : active_puru && active_puru->mounted();
     }
+
     void slot_write(i32 i, u32 v) {
         if (PURUPURU *active = slot_puru(i)) active->write(v);
         else if (VMU *active = slot_vmu(i))
             active->write(v);
     }
+
     u32 slot_read(i32 i, bool &m) {
         if (PURUPURU *active = slot_puru(i)) return active->read(m);
         if (VMU *active = slot_vmu(i)) return active->read(m);
@@ -60,6 +64,7 @@ struct CONTROLLER {
             if (VMU *active = self->slot_vmu(i); active && active->mounted()) return true;
         return false;
     }
+
     u8 expansion_bits() const {
         u8 m = 0;
         for (i32 i = 0; i < 2; i++)

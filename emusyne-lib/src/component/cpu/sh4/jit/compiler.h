@@ -86,6 +86,7 @@ struct sh4_mir {
                 }
         if (gaps) { fprintf(stderr, "[sh4-mir] FATAL: %d supported-but-unbound opcode/slice pairs -> silent miscompile. Aborting.\n", gaps); abort(); }
     }
+
     void finish() { if (ctx) { MIR_gen_finish(ctx); MIR_finish(ctx); ctx = nullptr; } }
     void reset() { finish(); driver_entry = nullptr; compiled_fi = nullptr; code_lo = code_hi = 0; init(); }
 

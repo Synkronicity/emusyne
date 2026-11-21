@@ -45,6 +45,7 @@ static u32 arm_ins_timing(void *ptr, u32 addr, u8 access) {
 }
 
 static void arm_noop_cb(void *, u64, u64, u32) {}
+
 void core::arm_force_event() {
     arm_sched.add_next(0, this, &arm_noop_cb, nullptr);
 }

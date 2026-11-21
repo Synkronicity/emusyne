@@ -78,6 +78,7 @@ struct arm32_mir {
         u32 w = (addr & (table_span - 1)) >> 2;
         for (u32 i = 0; i < nwords; i++, w++) code_bits[w >> 6] |= 1ull << (w & 63);
     }
+
     bool covers(u32 addr, u32 sz) const {
         u32 w0 = (addr & (table_span - 1)) >> 2, w1 = ((addr + sz - 1) & (table_span - 1)) >> 2;
         if (code_bits[w0 >> 6] & (1ull << (w0 & 63))) return true;
@@ -95,10 +96,12 @@ struct arm32_mir {
         hot.entries = entries_data;
         if (!ctx) { ctx = MIR_init2(nullptr, jsm::mir_code::sh4_allocator()); MIR_gen_init(ctx); }
     }
+
     void term() {
         if (ctx) { MIR_gen_finish(ctx); MIR_finish(ctx); ctx = nullptr; }
         entries.clear();
     }
+
     void flush() {
         std::fill(entries.begin(), entries.end(), 0u);
         std::fill(code_bits.begin(), code_bits.end(), 0ull);
@@ -113,6 +116,7 @@ struct arm32_mir {
         if (e == ENTRY_NOJIT) return ENTRY_NOJIT_FN();
         return reinterpret_cast<arm_native_fn>(code_base + (e - 1));
     }
+
     void mark_nojit(u32 addr) { entries[(addr & (table_span - 1)) >> 2] = ENTRY_NOJIT; }
     void install(u32 addr, void *native) {
         u8 *p = static_cast<u8 *>(native);

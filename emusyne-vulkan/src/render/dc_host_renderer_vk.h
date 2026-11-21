@@ -61,6 +61,7 @@ struct dc_host_renderer {
         t.wait_ns = worker.waited_ns();
         return t;
     }
+
     [[nodiscard]] u64 render_busy_ns() const { return worker.busy_ns(); }
     [[nodiscard]] u64 machine_wait_ns() const { return worker.waited_ns(); }
 

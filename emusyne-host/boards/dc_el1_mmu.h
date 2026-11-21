@@ -28,6 +28,7 @@ public:
         stale_.fill(false);
         for (auto &pages : pages_) pages.clear();
     }
+
     bool select(uint32_t asid) {
         if (asid > 255) return false;
         for (size_t s = 0; s < slot_count; ++s)
@@ -49,6 +50,7 @@ public:
         owners_[s] = static_cast<int>(asid); current_ = s;
         return true;
     }
+
     uint64_t base() const { return pool_ + current_ * slot_bytes; }
     bool map(uint32_t va, uint32_t pa, uint8_t pr, uint32_t bytes) {
         if (!bytes || ((static_cast<uint64_t>(va) | pa | bytes) & 4095) ||
@@ -71,6 +73,7 @@ public:
         }
         return true;
     }
+
     bool unmap(uint32_t va, uint32_t bytes) {
         if (!bytes) return true;
         const uint64_t begin = static_cast<uint64_t>(va) & ~4095ull;
@@ -86,6 +89,7 @@ public:
         }
         return true;
     }
+
     bool flush() {
         if (!unmap_(opaque_, pool_, slot_count * slot_bytes)) return false;
         for (auto &pages : pages_) pages.clear();
@@ -93,6 +97,7 @@ public:
         ++stats.full_flushes;
         return true;
     }
+
     bool invalidate(bool retain) {
         if (!retain || !validate_ || owners_[current_] < 0) return flush();
         ++stats.selective_flushes;

@@ -19,7 +19,9 @@ namespace SH4 {
         }
         return h;
     }
+
     inline u32 core::region_hash(const sh4_block_t *bl) const { return region_hash(bl->start_off, bl->rgn_seg, bl->rgn_n); }
+
     inline bool core::region_overlaps(const sh4_block_t *bl, u32 off, u32 len) const {
         const u32 page = bl->start_off & 0xFF'F000u;
         for (u32 q = 0; q < bl->rgn_n; q++) {

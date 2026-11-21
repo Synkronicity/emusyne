@@ -87,6 +87,7 @@ struct sh4_async_jit {
         u64 cur = comp_ns_max.load(std::memory_order_relaxed);
         while (ns > cur && !comp_ns_max.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
     }
+
     [[nodiscard]] u64 compile_ns_total() const { return comp_ns_total.load(std::memory_order_relaxed); }
     u64 take_compile_ns_max() { return comp_ns_max.exchange(0, std::memory_order_relaxed); }
 

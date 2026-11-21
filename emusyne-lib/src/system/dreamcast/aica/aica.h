@@ -210,11 +210,13 @@ struct core {
         arm_block_cache.clear_all_blocks();
         arm_code_lo = 0xFFFF'FFFF; arm_code_hi = 0;
     }
+
     void arm_cache_flush() {
         arm_ci_flush();
         arm_jit.flush();
         arm_force_event();
     }
+
     void mark_code_dirty(u32 off, u8 sz) {
         if (!arm_cached && !arm_jit_on) return;
         off &= 0x1F'FFFF;

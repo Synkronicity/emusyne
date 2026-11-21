@@ -284,6 +284,7 @@ static void decode_and_iterate_opcodes(const char *inpt, ins_func ins00, ins_fun
 // regular, n-field irrelevant: a handful of low bytes in the 0- and 4-families, plus 0xfffd.
 static bool s_sh4_hw_undef_map = true;
 bool hw_undef_map_enabled() { return s_sh4_hw_undef_map; }
+
 static inline bool sh4_hw_undef_traps(u32 op) {
     const u32 hi = op >> 12, lb = op & 0xFFu;
     if (hi == 0x0) return lb == 0x3b || lb == 0x4b || lb == 0x5b || lb == 0x6b || lb == 0x7b || lb == 0xca || lb == 0xda || lb == 0xea;

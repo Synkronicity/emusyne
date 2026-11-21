@@ -20,6 +20,7 @@ struct mappings {
         cookie = it->second.cookie;
         return true;
     }
+
     static bool map(void *p, uint64_t va, const void *ram, size_t n, bool rw) {
         auto &m = *static_cast<mappings *>(p); ++m.maps;
         if (m.fail_map) return false;
@@ -27,6 +28,7 @@ struct mappings {
             m.pages[va + i] = {static_cast<const uint8_t *>(ram) + i, rw};
         return true;
     }
+
     static bool unmap(void *p, uint64_t va, size_t n) {
         auto &m = *static_cast<mappings *>(p); ++m.unmaps;
         if (m.fail_unmap) return false;

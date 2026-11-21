@@ -41,10 +41,12 @@ struct sh4_emit_ctx {
         e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(value)));
         e2(MIR_FMOV, reg(dst), MIR_new_mem_op(ctx, MIR_T_F, 0, tfn, 0, 1));
     }
+
     void fp_const(MIR_reg_t dst, const f64 *value) {
         e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(value)));
         e2(MIR_DMOV, reg(dst), MIR_new_mem_op(ctx, MIR_T_D, 0, tfn, 0, 1));
     }
+
     void log_imm(MIR_insn_code_t c, MIR_op_t d, MIR_op_t a, i64 v) { e2(MIR_MOV, reg(t3), imm(v)); e3(c, d, a, reg(t3)); }
     u32 n() const { return (op >> 8) & 0xF; }
     u32 m() const { return (op >> 4) & 0xF; }
@@ -116,6 +118,7 @@ static void emit_DIV0U(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->
 static void emit_CLRS(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->sr)); e.log_imm(MIR_ANDS, e.reg(e.t0), e.reg(e.t0), ~0x2); e.e2(MIR_MOV, e.MEM(e.L->sr), e.reg(e.t0)); }
 static void emit_SETS(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->sr)); e.e3(MIR_ORS, e.reg(e.t0), e.reg(e.t0), e.imm(2)); e.e2(MIR_MOV, e.MEM(e.L->sr), e.reg(e.t0)); }
 static void emit_OCB(sh4_emit_ctx &) {}
+
 static void emit_SLEEP(sh4_emit_ctx &e) {
 #if SH4_REFINE_STATS
     e.e2(MIR_MOV, e.reg(e.tc), e.imm(reinterpret_cast<i64>(&g_refine.sleep_native)));
@@ -129,6 +132,7 @@ static void emit_SLEEP(sh4_emit_ctx &e) {
 static void emit_MOVT(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.Rr(e.n()), e.T()); }
 static void emit_MOV(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.Rr(e.n()), e.Rr(e.m())); }
 static void emit_MOVI(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.Rr(e.n()), e.imm(e.simm())); }
+
 static void emit_MOVA(sh4_emit_ctx &e) { u32 pc = e.cur_pc();
     e.e2(MIR_MOV, e.Rr(0), e.imm(static_cast<i64>(static_cast<u32>((pc & 0xFFFFFFFCu) + static_cast<u32>(e.op & 0xFF) * 4 + 4)))); }
 
@@ -167,32 +171,44 @@ static void emit_CMPGE(sh4_emit_ctx &e) { e.e3(MIR_GES, e.reg(e.t1), e.Rr(e.n())
 static void emit_CMPHI(sh4_emit_ctx &e) { e.e3(MIR_UGTS, e.reg(e.t1), e.Rr(e.n()), e.Rr(e.m())); e.setTr(e.t1); }
 static void emit_CMPGT(sh4_emit_ctx &e) { e.e3(MIR_GTS, e.reg(e.t1), e.Rr(e.n()), e.Rr(e.m())); e.setTr(e.t1); }
 static void emit_MULL(sh4_emit_ctx &e) { e.e3(MIR_MULS, e.reg(e.t0), e.Rr(e.n()), e.Rr(e.m())); e.e2(MIR_MOV, e.MEM(e.L->macl), e.reg(e.t0)); }
+
 static void emit_SWAPB(sh4_emit_ctx &e) { e.log_imm(MIR_ANDS, e.reg(e.t0), e.Rr(e.m()), 0xFFFF0000); e.e3(MIR_URSHS, e.reg(e.t1), e.Rr(e.m()), e.imm(8)); e.log_imm(MIR_ANDS, e.reg(e.t1), e.reg(e.t1), 0xFF);
     e.e3(MIR_LSHS, e.reg(e.t2), e.Rr(e.m()), e.imm(8)); e.log_imm(MIR_ANDS, e.reg(e.t2), e.reg(e.t2), 0xFF00); e.e3(MIR_ORS, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e3(MIR_ORS, e.Rr(e.n()), e.reg(e.t0), e.reg(e.t2)); }
+
 static void emit_SWAPW(sh4_emit_ctx &e) { e.e3(MIR_URSHS, e.reg(e.t0), e.Rr(e.m()), e.imm(16)); e.e3(MIR_LSHS, e.reg(e.t1), e.Rr(e.m()), e.imm(16)); e.e3(MIR_ORS, e.Rr(e.n()), e.reg(e.t0), e.reg(e.t1)); }
 static void emit_XTRCT(sh4_emit_ctx &e) { e.e3(MIR_LSHS, e.reg(e.t0), e.Rr(e.m()), e.imm(16)); e.e3(MIR_URSHS, e.reg(e.t1), e.Rr(e.n()), e.imm(16)); e.e3(MIR_ORS, e.Rr(e.n()), e.reg(e.t0), e.reg(e.t1)); }
 static void emit_MULSW(sh4_emit_ctx &e) { e.e2(MIR_EXT16, e.reg(e.t0), e.Rr(e.n())); e.e2(MIR_EXT16, e.reg(e.t1), e.Rr(e.m())); e.e3(MIR_MULS, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e2(MIR_MOV, e.MEM(e.L->macl), e.reg(e.t0)); }
 static void emit_MULUW(sh4_emit_ctx &e) { e.e3(MIR_ANDS, e.reg(e.t0), e.Rr(e.n()), e.imm(0xFFFF)); e.e3(MIR_ANDS, e.reg(e.t1), e.Rr(e.m()), e.imm(0xFFFF)); e.e3(MIR_MULS, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e2(MIR_MOV, e.MEM(e.L->macl), e.reg(e.t0)); }
+
 static void emit_DMULSL(sh4_emit_ctx &e) { e.e2(MIR_EXT32, e.reg(e.t0), e.Rr(e.n())); e.e2(MIR_EXT32, e.reg(e.t1), e.Rr(e.m())); e.e3(MIR_MUL, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1));
     e.e2(MIR_MOV, e.MEM(e.L->macl), e.reg(e.t0)); e.e3(MIR_RSH, e.reg(e.t1), e.reg(e.t0), e.imm(32)); e.e2(MIR_MOV, e.MEM(e.L->mach), e.reg(e.t1)); }
+
 static void emit_DMULUL(sh4_emit_ctx &e) { e.e2(MIR_UEXT32, e.reg(e.t0), e.Rr(e.n())); e.e2(MIR_UEXT32, e.reg(e.t1), e.Rr(e.m())); e.e3(MIR_MUL, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1));
     e.e2(MIR_MOV, e.MEM(e.L->macl), e.reg(e.t0)); e.e3(MIR_URSH, e.reg(e.t1), e.reg(e.t0), e.imm(32)); e.e2(MIR_MOV, e.MEM(e.L->mach), e.reg(e.t1)); }
+
 static void emit_CMPSTR(sh4_emit_ctx &e) { e.e3(MIR_XORS, e.reg(e.t0), e.Rr(e.n()), e.Rr(e.m())); e.e2(MIR_MOV, e.reg(e.t3), e.imm(0x01010101)); e.e3(MIR_SUBS, e.reg(e.t1), e.reg(e.t0), e.reg(e.t3));
     e.log_imm(MIR_XORS, e.reg(e.t2), e.reg(e.t0), 0xFFFFFFFF); e.e3(MIR_ANDS, e.reg(e.t1), e.reg(e.t1), e.reg(e.t2)); e.log_imm(MIR_ANDS, e.reg(e.t1), e.reg(e.t1), 0x80808080); e.e3(MIR_NES, e.reg(e.t1), e.reg(e.t1), e.imm(0)); e.setTr(e.t1); }
+
 static void emit_ADDC(sh4_emit_ctx &e) { e.e3(MIR_ADDS, e.reg(e.t0), e.Rr(e.n()), e.Rr(e.m())); e.e2(MIR_MOV, e.reg(e.t1), e.T());
     e.e3(MIR_UGTS, e.reg(e.t3), e.Rr(e.n()), e.reg(e.t0)); e.e3(MIR_ADDS, e.Rr(e.n()), e.reg(e.t0), e.reg(e.t1)); e.e3(MIR_UGTS, e.reg(e.t2), e.reg(e.t0), e.Rr(e.n())); e.e3(MIR_ORS, e.reg(e.t3), e.reg(e.t3), e.reg(e.t2)); e.setTr(e.t3); }
+
 static void emit_SUBC(sh4_emit_ctx &e) { e.e3(MIR_SUBS, e.reg(e.t0), e.Rr(e.n()), e.Rr(e.m())); e.e2(MIR_MOV, e.reg(e.t1), e.T());
     e.e3(MIR_ULTS, e.reg(e.t3), e.Rr(e.n()), e.reg(e.t0)); e.e3(MIR_SUBS, e.Rr(e.n()), e.reg(e.t0), e.reg(e.t1)); e.e3(MIR_ULTS, e.reg(e.t2), e.reg(e.t0), e.Rr(e.n())); e.e3(MIR_ORS, e.reg(e.t3), e.reg(e.t3), e.reg(e.t2)); e.setTr(e.t3); }
+
 static void emit_ADDV(sh4_emit_ctx &e) { e.e2(MIR_EXT32, e.reg(e.t0), e.Rr(e.n())); e.e2(MIR_EXT32, e.reg(e.t1), e.Rr(e.m())); e.e3(MIR_ADD, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1));
     e.e2(MIR_EXT32, e.reg(e.t3), e.reg(e.t0)); e.e3(MIR_NE, e.reg(e.t3), e.reg(e.t0), e.reg(e.t3)); e.e3(MIR_ADDS, e.Rr(e.n()), e.Rr(e.n()), e.Rr(e.m())); e.setTr(e.t3); }
+
 static void emit_SUBV(sh4_emit_ctx &e) { e.e2(MIR_EXT32, e.reg(e.t0), e.Rr(e.n())); e.e2(MIR_EXT32, e.reg(e.t1), e.Rr(e.m())); e.e3(MIR_SUB, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1));
     e.e2(MIR_EXT32, e.reg(e.t3), e.reg(e.t0)); e.e3(MIR_NE, e.reg(e.t3), e.reg(e.t0), e.reg(e.t3)); e.e3(MIR_SUBS, e.Rr(e.n()), e.Rr(e.n()), e.Rr(e.m())); e.setTr(e.t3); }
+
 static void emit_NEGC(sh4_emit_ctx &e) { e.e2(MIR_NEGS, e.reg(e.t0), e.Rr(e.m())); e.e2(MIR_MOV, e.reg(e.t1), e.T());
     e.e3(MIR_SUBS, e.Rr(e.n()), e.reg(e.t0), e.reg(e.t1)); e.e3(MIR_NES, e.reg(e.t3), e.reg(e.t0), e.imm(0)); e.e3(MIR_ULTS, e.reg(e.t2), e.reg(e.t0), e.Rr(e.n())); e.e3(MIR_ORS, e.reg(e.t3), e.reg(e.t3), e.reg(e.t2)); e.setTr(e.t3); }
+
 static void emit_DIV0S(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->sr)); e.log_imm(MIR_ANDS, e.reg(e.t0), e.reg(e.t0), ~0x301);
     e.e3(MIR_URSHS, e.reg(e.t1), e.Rr(e.n()), e.imm(31)); e.e3(MIR_URSHS, e.reg(e.t2), e.Rr(e.m()), e.imm(31)); e.e3(MIR_XORS, e.reg(e.t3), e.reg(e.t1), e.reg(e.t2));
     e.e3(MIR_LSHS, e.reg(e.t1), e.reg(e.t1), e.imm(8)); e.e3(MIR_ORS, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e3(MIR_LSHS, e.reg(e.t2), e.reg(e.t2), e.imm(9)); e.e3(MIR_ORS, e.reg(e.t0), e.reg(e.t0), e.reg(e.t2));
     e.e3(MIR_ORS, e.reg(e.t0), e.reg(e.t0), e.reg(e.t3)); e.e2(MIR_MOV, e.MEM(e.L->sr), e.reg(e.t0)); e.reloadT(); }
+
 static void emit_DIV1(sh4_emit_ctx &e) {
     e.flushT();
     MIR_label_t Lsub = MIR_new_label(e.ctx), Ldone = MIR_new_label(e.ctx);
@@ -349,8 +365,10 @@ static void emit_XORIMM(sh4_emit_ctx &e) { e.log_imm(MIR_XORS, e.Rr(0), e.Rr(0),
 static void emit_ORIMM(sh4_emit_ctx &e) { e.log_imm(MIR_ORS, e.Rr(0), e.Rr(0), e.zimm()); }
 
 static void emit_MOVCAL(sh4_emit_ctx &e) { e.emit_store(e.r[e.n()], 4, e.r[0]); }
+
 static void emit_TASB(sh4_emit_ctx &e) { e.emit_load(e.r[e.n()], 1, e.tval); e.e3(MIR_EQS, e.reg(e.t1), e.reg(e.tval), e.imm(0)); e.setTr(e.t1);
     e.e3(MIR_ORS, e.reg(e.t0), e.reg(e.tval), e.imm(0x80)); e.emit_store(e.r[e.n()], 1, e.t0); }
+
 static void emit_MACX(sh4_emit_ctx &e) { i32 sz = ((e.op & 0xF00F) == 0x000F) ? 4 : 2;
     e.emit_load(e.r[e.n()], sz, e.t0); if (sz == 4) e.e2(MIR_EXT32, e.reg(e.t0), e.reg(e.t0));
     e.emit_load(e.r[e.m()], sz, e.t1); if (sz == 4) e.e2(MIR_EXT32, e.reg(e.t1), e.reg(e.t1));
@@ -427,12 +445,16 @@ static void emit_MOVLLG(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e
 static void emit_MOVBSG(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.imm(e.zimm() * 1)); e.emit_store(e.taddr, 1, e.r[0]); }
 static void emit_MOVWSG(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.imm(e.zimm() * 2)); e.emit_store(e.taddr, 2, e.r[0]); }
 static void emit_MOVLSG(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.imm(e.zimm() * 4)); e.emit_store(e.taddr, 4, e.r[0]); }
+
 static void emit_TSTB_GBR(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.Rr(0)); e.emit_load(e.taddr, 1, e.t0);
     e.log_imm(MIR_ANDS, e.reg(e.t0), e.reg(e.t0), e.zimm()); e.e3(MIR_EQS, e.reg(e.t1), e.reg(e.t0), e.imm(0)); e.setTr(e.t1); }
+
 static void emit_ANDB_GBR(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.Rr(0)); e.emit_load(e.taddr, 1, e.t0);
     e.log_imm(MIR_ANDS, e.reg(e.t0), e.reg(e.t0), e.zimm()); e.emit_store(e.taddr, 1, e.t0); }
+
 static void emit_XORB_GBR(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.Rr(0)); e.emit_load(e.taddr, 1, e.t0);
     e.log_imm(MIR_XORS, e.reg(e.t0), e.reg(e.t0), e.zimm()); e.emit_store(e.taddr, 1, e.t0); }
+
 static void emit_ORB_GBR(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.taddr), e.MEM(e.L->gbr)); e.e3(MIR_ADDS, e.reg(e.taddr), e.reg(e.taddr), e.Rr(0)); e.emit_load(e.taddr, 1, e.t0);
     e.log_imm(MIR_ORS, e.reg(e.t0), e.reg(e.t0), e.zimm()); e.emit_store(e.taddr, 1, e.t0); }
 
@@ -528,46 +550,64 @@ static void emit_STCL_RBANK(sh4_emit_ctx &e) {
 
 static void emit_FADD(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_DMOV, e.reg(e.dt0), e.DRf(e.dn())); e.e2(MIR_DMOV, e.reg(e.dt1), e.DRf(e.dm())); e.e3(MIR_DADD, e.reg(e.dt0), e.reg(e.dt0), e.reg(e.dt1)); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); }
     else { e.e2(MIR_FMOV, e.reg(e.ft0), e.FRf(e.n())); e.e2(MIR_FMOV, e.reg(e.ft1), e.FRf(e.m())); e.e3(MIR_FADD, e.reg(e.ft0), e.reg(e.ft0), e.reg(e.ft1)); e.e2(MIR_FMOV, e.FRf(e.n()), e.reg(e.ft0)); } }
+
 static void emit_FSUB(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_DMOV, e.reg(e.dt0), e.DRf(e.dn())); e.e2(MIR_DMOV, e.reg(e.dt1), e.DRf(e.dm())); e.e3(MIR_DSUB, e.reg(e.dt0), e.reg(e.dt0), e.reg(e.dt1)); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); }
     else { e.e2(MIR_FMOV, e.reg(e.ft0), e.FRf(e.n())); e.e2(MIR_FMOV, e.reg(e.ft1), e.FRf(e.m())); e.e3(MIR_FSUB, e.reg(e.ft0), e.reg(e.ft0), e.reg(e.ft1)); e.e2(MIR_FMOV, e.FRf(e.n()), e.reg(e.ft0)); } }
+
 static void emit_FMUL(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_DMOV, e.reg(e.dt0), e.DRf(e.dn())); e.e2(MIR_DMOV, e.reg(e.dt1), e.DRf(e.dm())); e.e3(MIR_DMUL, e.reg(e.dt0), e.reg(e.dt0), e.reg(e.dt1)); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); }
     else { e.e2(MIR_FMOV, e.reg(e.ft0), e.FRf(e.n())); e.e2(MIR_FMOV, e.reg(e.ft1), e.FRf(e.m())); e.e3(MIR_FMUL, e.reg(e.ft0), e.reg(e.ft0), e.reg(e.ft1)); e.e2(MIR_FMOV, e.FRf(e.n()), e.reg(e.ft0)); } }
+
 static void emit_FDIV(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_DMOV, e.reg(e.dt0), e.DRf(e.dn())); e.e2(MIR_DMOV, e.reg(e.dt1), e.DRf(e.dm())); e.e3(MIR_DDIV, e.reg(e.dt0), e.reg(e.dt0), e.reg(e.dt1)); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); }
     else { e.e2(MIR_FMOV, e.reg(e.ft0), e.FRf(e.n())); e.e2(MIR_FMOV, e.reg(e.ft1), e.FRf(e.m())); e.e3(MIR_FDIV, e.reg(e.ft0), e.reg(e.ft0), e.reg(e.ft1)); e.e2(MIR_FMOV, e.FRf(e.n()), e.reg(e.ft0)); } }
+
 static void emit_FCMPEQ(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_MOV, e.reg(e.t0), e.DRu(e.dn())); e.e2(MIR_MOV, e.reg(e.t3), e.DRu(e.dm())); e.e3(MIR_EQ, e.reg(e.t1), e.reg(e.t0), e.reg(e.t3)); e.setTr(e.t1); }
     else { e.e2(MIR_FMOV, e.reg(e.ft0), e.FRf(e.n())); e.e2(MIR_FMOV, e.reg(e.ft1), e.FRf(e.m())); e.e3(MIR_FEQ, e.reg(e.t1), e.reg(e.ft0), e.reg(e.ft1)); e.setTr(e.t1); } }
+
 static void emit_FCMPGT(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_DMOV, e.reg(e.dt0), e.DRf(e.dn())); e.e2(MIR_DMOV, e.reg(e.dt1), e.DRf(e.dm())); e.e3(MIR_DGT, e.reg(e.t1), e.reg(e.dt0), e.reg(e.dt1)); e.setTr(e.t1); }
     else { e.e2(MIR_FMOV, e.reg(e.ft0), e.FRf(e.n())); e.e2(MIR_FMOV, e.reg(e.ft1), e.FRf(e.m())); e.e3(MIR_FGT, e.reg(e.t1), e.reg(e.ft0), e.reg(e.ft1)); e.setTr(e.t1); } }
+
 static void emit_FMOVREG(sh4_emit_ctx &e) { if (e.cur_sz) { e.e2(MIR_MOV, e.reg(e.t0), e.DRX(e.m())); e.e2(MIR_MOV, e.DRX(e.n()), e.reg(e.t0)); }
     else { e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.m())); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); } }
+
 static void emit_FNEG(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_MOV, e.reg(e.t0), e.DRu(e.dn())); e.log_imm(MIR_XOR, e.reg(e.t0), e.reg(e.t0), static_cast<i64>(0x8000000000000000ULL)); e.e2(MIR_MOV, e.DRu(e.dn()), e.reg(e.t0)); }
     else { e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.n())); e.log_imm(MIR_XORS, e.reg(e.t0), e.reg(e.t0), 0x80000000); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); } }
+
 static void emit_FABS(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_MOV, e.reg(e.t0), e.DRu(e.dn())); e.log_imm(MIR_AND, e.reg(e.t0), e.reg(e.t0), static_cast<i64>(0x7FFFFFFFFFFFFFFFULL)); e.e2(MIR_MOV, e.DRu(e.dn()), e.reg(e.t0)); }
     else { e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.n())); e.log_imm(MIR_ANDS, e.reg(e.t0), e.reg(e.t0), 0x7FFFFFFF); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); } }
+
 static void emit_FLDI0(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.imm(0)); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); }
 static void emit_FLDI1(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.imm(0x3F800000)); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); }
+
 static void emit_FMOVSL(sh4_emit_ctx &e) { if (e.cur_sz) { e.e2(MIR_MOV, e.reg(e.taddr), e.Rr(e.m())); e.emit_load_pair32(e.taddr, e.t0, e.t1);
         e.e3(MIR_LSH, e.reg(e.t0), e.reg(e.t0), e.imm(32)); e.e3(MIR_OR, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e2(MIR_MOV, e.DRX(e.n()), e.reg(e.t0)); }
     else { e.e2(MIR_MOV, e.reg(e.taddr), e.Rr(e.m())); e.emit_load(e.taddr, 4, e.t0); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); } }
+
 static void emit_FMOVSLP(sh4_emit_ctx &e) { if (e.cur_sz) { e.e2(MIR_MOV, e.reg(e.taddr), e.Rr(e.m())); e.emit_load_pair32(e.taddr, e.t0, e.t1);
         e.e3(MIR_LSH, e.reg(e.t0), e.reg(e.t0), e.imm(32)); e.e3(MIR_OR, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e2(MIR_MOV, e.DRX(e.n()), e.reg(e.t0)); e.e3(MIR_ADDS, e.Rr(e.m()), e.Rr(e.m()), e.imm(8)); }
     else { e.e2(MIR_MOV, e.reg(e.taddr), e.Rr(e.m())); e.emit_load(e.taddr, 4, e.t0); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); e.e3(MIR_ADDS, e.Rr(e.m()), e.Rr(e.m()), e.imm(4)); } }
+
 static void emit_FMOVSL0(sh4_emit_ctx &e) { if (e.cur_sz) { e.e3(MIR_ADDS, e.reg(e.taddr), e.Rr(0), e.Rr(e.m())); e.emit_load_pair32(e.taddr, e.t0, e.t1);
         e.e3(MIR_LSH, e.reg(e.t0), e.reg(e.t0), e.imm(32)); e.e3(MIR_OR, e.reg(e.t0), e.reg(e.t0), e.reg(e.t1)); e.e2(MIR_MOV, e.DRX(e.n()), e.reg(e.t0)); }
     else { e.e3(MIR_ADDS, e.reg(e.taddr), e.Rr(0), e.Rr(e.m())); e.emit_load(e.taddr, 4, e.t0); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); } }
+
 static void emit_FMOVSS(sh4_emit_ctx &e) { if (e.cur_sz) { e.e2(MIR_MOV, e.reg(e.t0), e.DRX(e.m())); e.e3(MIR_URSH, e.reg(e.t1), e.reg(e.t0), e.imm(32)); e.e2(MIR_MOV, e.reg(e.taddr), e.Rr(e.n())); e.emit_store_pair32(e.taddr, e.t1, e.t0); }
     else { e.e2(MIR_MOV, e.reg(e.taddr), e.Rr(e.n())); e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.m())); e.emit_store(e.taddr, 4, e.t0); } }
+
 static void emit_FMOVSSM(sh4_emit_ctx &e) { if (e.cur_sz) { e.e3(MIR_SUBS, e.reg(e.taddr), e.Rr(e.n()), e.imm(8)); e.e2(MIR_MOV, e.reg(e.t0), e.DRX(e.m())); e.e3(MIR_URSH, e.reg(e.t1), e.reg(e.t0), e.imm(32)); e.emit_store_pair32(e.taddr, e.t1, e.t0); e.e3(MIR_SUBS, e.Rr(e.n()), e.Rr(e.n()), e.imm(8)); }
     else { e.e3(MIR_SUBS, e.reg(e.taddr), e.Rr(e.n()), e.imm(4)); e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.m())); e.emit_store(e.taddr, 4, e.t0); e.e3(MIR_SUBS, e.Rr(e.n()), e.Rr(e.n()), e.imm(4)); } }
+
 static void emit_FMOVSS0(sh4_emit_ctx &e) { if (e.cur_sz) { e.e2(MIR_MOV, e.reg(e.t0), e.DRX(e.m())); e.e3(MIR_URSH, e.reg(e.t1), e.reg(e.t0), e.imm(32)); e.e3(MIR_ADDS, e.reg(e.taddr), e.Rr(0), e.Rr(e.n())); e.emit_store_pair32(e.taddr, e.t1, e.t0); }
     else { e.e3(MIR_ADDS, e.reg(e.taddr), e.Rr(0), e.Rr(e.n())); e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.m())); e.emit_store(e.taddr, 4, e.t0); } }
+
 static void emit_FLDS(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.FRu(e.n())); e.e2(MIR_MOV, e.MEM(e.L->fpul), e.reg(e.t0)); }
 static void emit_FSTS(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->fpul)); e.e2(MIR_MOV, e.FRu(e.n()), e.reg(e.t0)); }
 // PR=0 FCNVSD/FCNVDS is undefined
 static void emit_FCNVSD(sh4_emit_ctx &e) { if (!e.cur_pr) return; e.e2(MIR_F2D, e.reg(e.dt0), MIR_new_mem_op(e.ctx, MIR_T_F, e.L->fpul, e.cpu, 0, 1)); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); }
 static void emit_FCNVDS(sh4_emit_ctx &e) { if (!e.cur_pr) return; e.e2(MIR_DMOV, e.reg(e.dt0), e.DRf(e.dn())); e.e2(MIR_D2F, MIR_new_mem_op(e.ctx, MIR_T_F, e.L->fpul, e.cpu, 0, 1), e.reg(e.dt0)); }
+
 static void emit_FLOAT(sh4_emit_ctx &e) { if (e.cur_pr) { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->fpul)); e.e2(MIR_I2D, e.reg(e.dt0), e.reg(e.t0)); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); }
     else { e.e2(MIR_MOV, e.reg(e.t0), e.MEM(e.L->fpul)); e.e2(MIR_I2F, e.reg(e.ft0), e.reg(e.t0)); e.e2(MIR_FMOV, e.FRf(e.n()), e.reg(e.ft0)); } }
+
 static void emit_FTRC(sh4_emit_ctx &e) {
     if (e.cur_pr) { // FTRC_double DRm,FPUL: NaN -> 0x80000000; >=2^31-1 -> 0x7FFFFFFF; <=-2^31 -> 0x80000000; else trunc
         MIR_label_t Ldnum = MIR_new_label(e.ctx), Ldup = MIR_new_label(e.ctx), Ldlo = MIR_new_label(e.ctx), Lddone = MIR_new_label(e.ctx);
@@ -610,6 +650,7 @@ static void emit_FTRC(sh4_emit_ctx &e) {
 
 static void emit_FMAC(sh4_emit_ctx &e) { e.e2(MIR_F2D, e.reg(e.dt0), e.FRf(e.n())); e.e2(MIR_F2D, e.reg(e.dt1), e.FRf(0)); e.e2(MIR_F2D, e.reg(e.dt2), e.FRf(e.m()));
     e.e3(MIR_DMUL, e.reg(e.dt1), e.reg(e.dt1), e.reg(e.dt2)); e.e3(MIR_DADD, e.reg(e.dt0), e.reg(e.dt0), e.reg(e.dt1)); e.e2(MIR_D2F, e.FRf(e.n()), e.reg(e.dt0)); }
+
 static void emit_FSQRT(sh4_emit_ctx &e) {
     if (e.cur_pr) { e.e2(MIR_DMOV, e.reg(e.dt1), e.DRf(e.dn())); e.e2(MIR_MOV, e.reg(e.tfn), e.imm(reinterpret_cast<i64>(e.fsqrt_d)));
         e.pin_csync_pre(); MIR_append_insn(e.ctx, e.fi, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_sqrt_d), e.reg(e.tfn), e.reg(e.dt0), e.reg(e.dt1))); e.pin_csync_post(); e.e2(MIR_DMOV, e.DRf(e.dn()), e.reg(e.dt0)); return; }
@@ -751,6 +792,7 @@ static void emit_BTS_BFS(sh4_emit_ctx &e) {
 }
 
 static void emit_JMP(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.tbr), e.Rr(e.n())); *e.have_delayed = *e.ends_in_branch = true; }
+
 static void emit_JSR(sh4_emit_ctx &e) {
     e.e2(MIR_MOV, e.reg(e.tbr), e.Rr(e.n()));
     e.e2(MIR_MOV, e.reg(e.t0), e.imm(static_cast<i64>(e.end_pc))); e.e2(MIR_MOV, e.MEM(e.L->pr), e.reg(e.t0));
@@ -769,6 +811,7 @@ static void emit_BSRF(sh4_emit_ctx &e) {
 }
 
 static void emit_RTS(sh4_emit_ctx &e) { e.e2(MIR_MOV, e.reg(e.tbr), e.MEM(e.L->pr)); *e.have_delayed = *e.ends_in_branch = true; }
+
 static void emit_RTE(sh4_emit_ctx &e) {
     e.e2(MIR_MOV, e.reg(e.tbr), e.MEM(e.L->spc));
     *e.have_delayed = *e.ends_in_branch = *e.is_rte = true;

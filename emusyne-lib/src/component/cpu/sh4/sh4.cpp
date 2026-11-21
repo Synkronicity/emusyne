@@ -33,6 +33,7 @@ struct ptcfg_tracker {
             fprintf(stderr, "[ptcfg] events=%llu distinct: asid=%zu ttb=%zu (asid,ttb)=%zu content=%zu/%llu\n",
                     switches, asids.size(), ttbs.size(), pairs.size(), content.size(), content_samples); }
     }
+
     void note_content(u64 h) { content_samples++; content.insert(h); }
     void note_sz(u32 sz) { szhist[sz & 3]++; }
     ~ptcfg_tracker() {
@@ -72,6 +73,7 @@ struct bus_hist_t {
         if (!e.n) { e.addr = addr; e.n = 1; return; }
         if (!--e.n) e.addr = addr;
     }
+
     void report(const char *tag) {
         fprintf(stderr, "[bus-hist %s] regions:", tag);
         for (u32 r = 0; r < 256; r++) if (region[r]) fprintf(stderr, " %02x=%llu", r, (unsigned long long)region[r]);

@@ -256,6 +256,7 @@ struct POLY {
         clip_x0 = other.clip_x0; clip_y0 = other.clip_y0;
         clip_x1 = other.clip_x1; clip_y1 = other.clip_y1;
     }
+
     void clear() {
         num_vtx = 0;
         face.r = face.g = face.b = face.a = 0;
@@ -291,6 +292,7 @@ struct poly_arena {
         if (n >= buf.size()) buf.resize(buf.empty() ? 1024 : buf.size() * 2);
         return buf[n++];
     }
+
     void clear() { n = 0; }
     [[nodiscard]] size_t size() const { return n; }
     [[nodiscard]] bool empty() const { return n == 0; }
@@ -392,6 +394,7 @@ struct core {
     void ta_hash32(u32 v) {
         ta_hash_run = (ta_hash_run ^ v) * 0x100000001b3ull;
     }
+
     void ta_hash_latch() {
         ta_hash_last = ta_hash_run;
         ta_hash_run = 0xcbf29ce484222325ull;
@@ -717,6 +720,7 @@ public:
                 if (!list.empty()) return false;
             return true;
         }
+
         // A degenerate FB_X/Y_CLIP window: the render writes no pixel.
         [[nodiscard]] bool writes_nothing() const { return clip_x1 <= clip_x0 || clip_y1 <= clip_y0; }
         void take(render_snapshot_t &from) {
@@ -785,11 +789,13 @@ public:
         for (u32 i = 0, p = off >> VRAM_PAGE_SHIFT; i < count; ++i)
             fn((p + i) & (VRAM_NPAGES - 1));
     }
+
     void mark_vram_written(u32 off, u32 size) {
         if (!size) return;
         const u64 version = vram_write_generation.fetch_add(1, std::memory_order_relaxed) + 1;
         for_vram_pages(off, size, [&](u32 p) { vram_page_epoch[p].store(version, std::memory_order_release); });
     }
+
     u64 vram_range_epoch(u32 off, u32 size) const {
         u64 version = 0;
         for_vram_pages(off, size, [&](u32 p) {
@@ -820,10 +826,12 @@ public:
         }
         return (rtt_tex_snap && a >= rtt_tex_lo && a < rtt_tex_hi) ? rtt_tex_snap[a - rtt_tex_lo] : RAM[a];
     }
+
     template<bool do_debug>
     inline u16 tex_R16(u32 a) const {
         return static_cast<u16>(tex_R8<do_debug>(a) | (static_cast<u16>(tex_R8<do_debug>(a + 1)) << 8));
     }
+
     template<bool do_debug>
     inline u32 pal_entry(u32 idx) const {
         if constexpr (do_debug) {
@@ -831,6 +839,7 @@ public:
         }
         return PALETTE_RAM[idx];
     }
+
     template<bool do_debug>
     inline u32 pal_ctrl_reg() const {
         if constexpr (do_debug) {
@@ -848,11 +857,13 @@ public:
         cpu_fb_pages[(off >> 18) & 31] |= 1ull << ((off >> 12) & 63);
         if (off >= fb_watch_lo && off < fb_watch_hi) fb_dirty = true;
     }
+
     bool cpu_wrote_range(u32 lo, u32 hi) const {
         for (u32 p = lo >> 12; p < ((hi + 0xFFF) >> 12) && p < 0x80'0000 / 4096; p++)
             if ((cpu_fb_pages[p >> 6] >> (p & 63)) & 1) return true;
         return false;
     }
+
     void note_fb_write64(u32 off, u32 bytes) {
         for (u32 o = 0; o < bytes; o += 4) note_fb_write32(pvr_unmap32((off + o) & 0x7F'FFFF));
     }
@@ -885,13 +896,16 @@ public:
         const u32 page = (area32 & 0x7F'FFFFu) >> VRAM_PAGE_SHIFT;
         return (vram_pending_pages[page >> 6] >> (page & 63)) & 1;
     }
+
     void touch_area32(u32 begin, u32 end) const {
         if (vram_pending && end > begin) host_renderer.touch(host_renderer.context, begin, end);
     }
+
     void touch_linear(u32 begin, u32 end) const {
         if (!vram_pending || end <= begin) return;
         for_area32_spans(begin, end, [&](u32 from, u32 to) { host_renderer.touch(host_renderer.context, from, to); });
     }
+
     // 64-bit-order VRAM: the even words are bank 0's, the odd words bank 1's.
     template<class Fn> static void for_area32_spans(u32 begin, u32 end, Fn fn) {
         const u32 length = end - begin;
@@ -912,6 +926,7 @@ public:
             spans(0u, begin + length - 0x80'0000u);
         }
     }
+
     void end_frame() {
         if (host_renderer.frame_end && !render_skip) host_renderer.frame_end(host_renderer.context);
     }

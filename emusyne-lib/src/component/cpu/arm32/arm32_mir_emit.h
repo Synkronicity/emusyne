@@ -33,6 +33,7 @@ MIR_reg_t arm32_mir<cpukind>::gr_ref(emit_state &S, u32 i) {
 
 template<armtype cpukind>
 MIR_op_t arm32_mir<cpukind>::guest_reg(emit_state &S, u32 i) { return R(gr_ref(S, i)); }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::set_guest(emit_state &S, u32 i, MIR_op_t src) {
     MIR_reg_t r = gr_ref(S, i);
@@ -211,6 +212,7 @@ template<armtype cpukind>
 void arm32_mir<cpukind>::clk_sync_call(emit_state &S) { e2(S, MIR_MOV, MB(MIR_T_I64, 0, S.clkaddr), R(S.clkr)); }
 template<armtype cpukind>
 void arm32_mir<cpukind>::clk_reload(emit_state &S) { e2(S, MIR_MOV, R(S.clkr), MB(MIR_T_I64, 0, S.clkaddr)); }
+
 template<armtype cpukind>
 void arm32_mir<cpukind>::emit_slow_read(emit_state &S, MIR_reg_t addr, u32 sz, MIR_reg_t out) {
     clk_sync_call(S);
