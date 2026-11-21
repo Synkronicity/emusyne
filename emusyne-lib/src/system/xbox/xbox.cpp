@@ -32,6 +32,65 @@ core::core(const system_config &config) : ram(ram_size),
 #endif
         host_zone_known = query_host_time_zone(civil.tm_year + 1900, host_zone);
     }
+    configure_timing(config);
+    DSP56300::JIT::configure(apu.gp, "GP");
+    DSP56300::JIT::configure(apu.ep, "EP");
+    apu.ep.skip_ac3_encoder = true;
+    jsm::stall::configure();
+    if (const char *path = std::getenv("XBOX_FRAME_STATS"); path && *path && !frame_stats.open_csv(path))
+        std::fprintf(stderr, "[xbox-frames] cannot write %s\n", path);
+    configure_cpu(config);
+    rtc.chip.reset();
+    rtc.chip.ram[6] = 7; rtc.chip.ram[7] = rtc.chip.ram[8] = 1; // 2000-01-01, Saturday
+    // USB0 has four root ports and USB1 two; a frame is a millisecond.
+    usb[1].port_count = 2;
+    for (auto &host : usb) host.frame_ticks = timing_hz / 1000;
+    usb[0].attach(0, &internal_hub);
+    constexpr u8 front_ports[4]{3, 4, 1, 2};
+    for (u8 n = 0; n < controller_ports.size(); ++n) controller_ports[n] = {this, front_ports[n]};
+    cpu.bus_ptr = this;
+    cpu.set_pending_ram(&pending_cpu_begin, &pending_cpu_end, &pending_cpu_pages);
+#if defined(XBOX_DIAG)
+    if (const char *v = test_env("XBOX_EIP_CENSUS"); v && std::strcmp(v, "0") != 0) {
+        diagnostics.eip_census.enabled = true;
+        diagnostics.eip_census.from_frame = std::strtoull(v, nullptr, 10);
+        diagnostics.eip_census.table.assign(static_cast<size_t>(1) << 16, {0, 0});
+    }
+#endif
+    cpu.resolve_physical_context = this;
+    cpu.resolve_physical = [](void *p, u32 address) {
+        return static_cast<core *>(p)->ram_backing_address(address);
+    };
+    cpu.intr_ack = [](void *p) { return static_cast<core *>(p)->lpc.acknowledge_irq(); };
+    cpu.interrupt_boundary = [](void *p) { static_cast<core *>(p)->interrupt_boundary(); };
+    cpu.bus_access[0] = {
+        .read8 = [](void *p, u32 a) -> u8 { return static_cast<core *>(p)->read_memory(a, 1); },
+        .read16 = [](void *p, u32 a) -> u16 { return static_cast<core *>(p)->read_memory(a, 2); },
+        .read32 = [](void *p, u32 a) -> u32 { return static_cast<core *>(p)->read_memory(a, 4); },
+        .write8 = [](void *p, u32 a, u8 v) { static_cast<core *>(p)->write_memory(a, v, 1); },
+        .write16 = [](void *p, u32 a, u16 v) { static_cast<core *>(p)->write_memory(a, v, 2); },
+        .write32 = [](void *p, u32 a, u32 v) { static_cast<core *>(p)->write_memory(a, v, 4); },
+        .in8 = [](void *p, u16 a) -> u8 { return static_cast<core *>(p)->read_io(a, 1); },
+        .in16 = [](void *p, u16 a) -> u16 { return static_cast<core *>(p)->read_io(a, 2); },
+        .in32 = [](void *p, u16 a) -> u32 { return static_cast<core *>(p)->read_io(a, 4); },
+        .out8 = [](void *p, u16 a, u8 v) { static_cast<core *>(p)->write_io(a, v, 1); },
+        .out16 = [](void *p, u16 a, u16 v) { static_cast<core *>(p)->write_io(a, v, 2); },
+        .out32 = [](void *p, u16 a, u32 v) { static_cast<core *>(p)->write_io(a, v, 4); },
+    };
+    cpu.select_bus_access<false>();
+#if XBOX_BOOT_DIAG
+    uart.tx_ctx = this;
+    uart.tx_byte = [](void *p, u8 value) {
+        auto &board = *static_cast<core *>(p);
+        board.diagnostics.capture.transmit(value);
+        board.diagnostics.record(event_kind::serial, 0, value, 1);
+    };
+#endif
+    gpu_port.bind();
+    reset();
+}
+
+void core::configure_timing(const system_config &config) {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (const char *text = test_env("XBOX_LOCKSTEP"); text && *text && std::strcmp(text, "0"))
         lockstep = 1;
@@ -51,18 +110,15 @@ core::core(const system_config &config) : ram(ram_size),
     honest_fences = forced_fences == 1 ||
                     (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
     gpu.hand_over_by_progress = dynamic.enabled;
-    DSP56300::JIT::configure(apu.gp, "GP");
-    DSP56300::JIT::configure(apu.ep, "EP");
-    apu.ep.skip_ac3_encoder = true;
+}
+
+void core::configure_cpu(const system_config &config) {
     cpu.instruction_tick_scale = 100 + std::clamp(config.xbox_memory_overhead_percent, 0, 100);
     cpu.timestamp_tick_divisor = 100;
     cpu.xbox_cpuid = true;
     cpu.wait_loops_idle = true;
     // Its kernel and games run at CPL 0.
     cpu.region_supervisor_memory = true;
-    jsm::stall::configure();
-    if (const char *path = std::getenv("XBOX_FRAME_STATS"); path && *path && !frame_stats.open_csv(path))
-        std::fprintf(stderr, "[xbox-frames] cannot write %s\n", path);
     // The Xbox's first megabyte is all RAM: no PC adapter/BIOS/VGA hole.
     cpu.set_fast_ram_hole(0, 0);
     cpu.apic_present = true;
@@ -134,54 +190,6 @@ core::core(const system_config &config) : ram(ram_size),
     }
 #endif
     cpu.configure_execution(execution);
-    rtc.chip.reset();
-    rtc.chip.ram[6] = 7; rtc.chip.ram[7] = rtc.chip.ram[8] = 1; // 2000-01-01, Saturday
-    // USB0 has four root ports and USB1 two; a frame is a millisecond.
-    usb[1].port_count = 2;
-    for (auto &host : usb) host.frame_ticks = timing_hz / 1000;
-    usb[0].attach(0, &internal_hub);
-    constexpr u8 front_ports[4]{3, 4, 1, 2};
-    for (u8 n = 0; n < controller_ports.size(); ++n) controller_ports[n] = {this, front_ports[n]};
-    cpu.bus_ptr = this;
-    cpu.set_pending_ram(&pending_cpu_begin, &pending_cpu_end, &pending_cpu_pages);
-#if defined(XBOX_DIAG)
-    if (const char *v = test_env("XBOX_EIP_CENSUS"); v && std::strcmp(v, "0") != 0) {
-        diagnostics.eip_census.enabled = true;
-        diagnostics.eip_census.from_frame = std::strtoull(v, nullptr, 10);
-        diagnostics.eip_census.table.assign(static_cast<size_t>(1) << 16, {0, 0});
-    }
-#endif
-    cpu.resolve_physical_context = this;
-    cpu.resolve_physical = [](void *p, u32 address) {
-        return static_cast<core *>(p)->ram_backing_address(address);
-    };
-    cpu.intr_ack = [](void *p) { return static_cast<core *>(p)->lpc.acknowledge_irq(); };
-    cpu.interrupt_boundary = [](void *p) { static_cast<core *>(p)->interrupt_boundary(); };
-    cpu.bus_access[0] = {
-        .read8 = [](void *p, u32 a) -> u8 { return static_cast<core *>(p)->read_memory(a, 1); },
-        .read16 = [](void *p, u32 a) -> u16 { return static_cast<core *>(p)->read_memory(a, 2); },
-        .read32 = [](void *p, u32 a) -> u32 { return static_cast<core *>(p)->read_memory(a, 4); },
-        .write8 = [](void *p, u32 a, u8 v) { static_cast<core *>(p)->write_memory(a, v, 1); },
-        .write16 = [](void *p, u32 a, u16 v) { static_cast<core *>(p)->write_memory(a, v, 2); },
-        .write32 = [](void *p, u32 a, u32 v) { static_cast<core *>(p)->write_memory(a, v, 4); },
-        .in8 = [](void *p, u16 a) -> u8 { return static_cast<core *>(p)->read_io(a, 1); },
-        .in16 = [](void *p, u16 a) -> u16 { return static_cast<core *>(p)->read_io(a, 2); },
-        .in32 = [](void *p, u16 a) -> u32 { return static_cast<core *>(p)->read_io(a, 4); },
-        .out8 = [](void *p, u16 a, u8 v) { static_cast<core *>(p)->write_io(a, v, 1); },
-        .out16 = [](void *p, u16 a, u16 v) { static_cast<core *>(p)->write_io(a, v, 2); },
-        .out32 = [](void *p, u16 a, u32 v) { static_cast<core *>(p)->write_io(a, v, 4); },
-    };
-    cpu.select_bus_access<false>();
-#if XBOX_BOOT_DIAG
-    uart.tx_ctx = this;
-    uart.tx_byte = [](void *p, u8 value) {
-        auto &board = *static_cast<core *>(p);
-        board.diagnostics.capture.transmit(value);
-        board.diagnostics.record(event_kind::serial, 0, value, 1);
-    };
-#endif
-    gpu_port.bind();
-    reset();
 }
 
 core::~core() {

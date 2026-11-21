@@ -48,6 +48,8 @@ namespace XBOX {
 struct core final : jsm_system {
     explicit core(const system_config &config);
     ~core() override;
+    void configure_timing(const system_config &config);
+    void configure_cpu(const system_config &config);
     bool install_aperture();
     void (*media_inserted)(core &){};
     u8 *ram_data() { return shared_ram ? shared_ram : ram.data(); }
