@@ -39,9 +39,15 @@ void core::advance_devices_to(u64 now) {
             service_front_end(now);
         }
     } else {
-        { const jsm::stall::scope timed("APU catch-up (voices, DSPs)"); advance_apu(now); }
+        {
+            const jsm::stall::scope timed("APU catch-up (voices, DSPs)");
+            advance_apu(now);
+        }
         if (stopped.valid) return;
-        { const jsm::stall::scope timed("ACI (audio codec)"); advance_aci(now); }
+        {
+            const jsm::stall::scope timed("ACI (audio codec)");
+            advance_aci(now);
+        }
     }
     if (stopped.valid) return;
     if (ide_done_at && now >= ide_done_at) {
@@ -59,8 +65,14 @@ void core::advance_devices_to(u64 now) {
         pit.advance(now);
         acpi.advance(now);
     }
-    { const jsm::stall::scope timed("GPU catch-up"); advance_gpu(now); }
-    { const jsm::stall::scope timed("USB"); advance_usb(now); }
+    {
+        const jsm::stall::scope timed("GPU catch-up");
+        advance_gpu(now);
+    }
+    {
+        const jsm::stall::scope timed("USB");
+        advance_usb(now);
+    }
     advance_nic();
     const auto failed = [&] {
         if (smbus.smc.boot != SMC::core::boot_state::failed && smbus.smc.boot != SMC::core::boot_state::timed_out) return false;
@@ -208,7 +220,10 @@ bool core::park_wait_loop() {
     } else if (dynamic.host.halt_until_event) {
         // TEMP: how little C0 time keeps a frame on time. SPIN_US: spin this long into each park, then halt.
         // SPIN_END_US: halt, wake this long before the event, and spin into it, the core awake when work lands.
-        const auto env_us = [](const char *name) { const char *v = test_env(name); return v ? std::strtoull(v, nullptr, 10) : u64{0}; };
+        const auto env_us = [](const char *name) {
+            const char *v = test_env(name);
+            return v ? std::strtoull(v, nullptr, 10) : u64{0};
+        };
         static const u64 park_spin_us = env_us("XBOX_PARK_SPIN_US"), park_end_us = env_us("XBOX_PARK_SPIN_END_US");
         if (park_spin_us) {
             const u64 stop = std::min(until, counter + park_spin_us * dynamic.host.counter_hz / 1000000);
@@ -230,7 +245,10 @@ bool core::park_wait_loop() {
                     const i64 miss = static_cast<i64>(late) - static_cast<i64>(park_late_mean);
                     park_late_mean = static_cast<u64>(static_cast<i64>(park_late_mean) + miss / 16);
                     park_late_dev = static_cast<u64>(static_cast<i64>(park_late_dev) + (std::abs(miss) - static_cast<i64>(park_late_dev)) / 16);
-                    park_lead_n++; park_lead_late += late; park_lead_given += lead; park_lead_missed += now > until;
+                    park_lead_n++;
+                    park_lead_late += late;
+                    park_lead_given += lead;
+                    park_lead_missed += now > until;
                 }
             }
             while (!woken && dynamic.host.counter() < until) DYNAMIC::relax();
@@ -452,7 +470,10 @@ void core::dynamic_refresh_tsc() {
     cpu.dynamic_host_work = [](void *opaque, u64 began) { static_cast<core *>(opaque)->dynamic_host_work(began); };
     cpu.dynamic_host_work_opaque = this;
     cpu.dynamic_host_work_min = dynamic.clock.compile_allowance;
-    static const u32 floor_shift = [] { const char *v = test_env("XBOX_TSC_FLOOR"); return v ? static_cast<u32>(std::atoi(v)) : 0u; }(); // TEMP A/B
+    static const u32 floor_shift = [] { // TEMP A/B
+        const char *v = test_env("XBOX_TSC_FLOOR");
+        return v ? static_cast<u32>(std::atoi(v)) : 0u;
+    }();
     dynamic.clock.tsc_floor_shift = floor_shift;
     dynamic.clock.tsc_parameters(dynamic.host.counter(), tsc_hz, dynamic.tsc_carry, cpu.dynamic_tsc_counter_start,
                                  cpu.dynamic_tsc_base, cpu.dynamic_tsc_per_tick);

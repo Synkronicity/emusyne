@@ -60,7 +60,9 @@ bool core::usb_memory_offset(u32 address, u32 width, u8 &unit, u32 &offset) cons
     for (u8 n = 0; n < usb.size(); ++n) {
         const u32 base = usb_pci[n].memory_bar;
         if ((usb_pci[n].command & 2) && base && address >= base && end <= static_cast<u64>(base) + 0x1000) {
-            unit = n; offset = address - base; return true;
+            unit = n;
+            offset = address - base;
+            return true;
         }
     }
     return false;
@@ -95,7 +97,8 @@ u32 core::read_memory(u32 address, u8 width) {
     u32 value = 0;
     if (address >= ram_size) diagnostics.access_trace(address, 0, width, false, cpu.regs.EIP);
     if (address >= ram_size) {
-        u32 offset; u8 usb_unit;
+        u32 offset;
+        u8 usb_unit;
         if (usb_memory_offset(address, width, usb_unit, offset)) {
             access_wait(register_read_ns);
             if (!usb[usb_unit].read(offset, width, value, now()))
@@ -109,12 +112,18 @@ u32 core::read_memory(u32 address, u8 width) {
                 if (stopped.valid) return 0xffffffff;
             }
             if (apu_async()) {
-                if (!aci.read(offset, width, value)) { fail(access_kind::memory_read, address, 0, width); return 0xffffffff; }
+                if (!aci.read(offset, width, value)) {
+                    fail(access_kind::memory_read, address, 0, width);
+                    return 0xffffffff;
+                }
                 return value;
             }
             apu_poll_sync();
             apu_state_lock held(*this);
-            if (!aci.read(offset, width, value)) { fail(access_kind::memory_read, address, 0, width); return 0xffffffff; }
+            if (!aci.read(offset, width, value)) {
+                fail(access_kind::memory_read, address, 0, width);
+                return 0xffffffff;
+            }
             apu_poll_note(0x80000000u | offset, value);
             return value;
         }
@@ -129,7 +138,10 @@ u32 core::read_memory(u32 address, u8 width) {
                     cpu.native_device_getter(address, &apu.front_end.count, APU::FE::core::capacity * 4, (APU::FE::core::capacity - 1) * 4);
                 if (apu_read_queued(offset, width, value)) return value;
                 if (!apu_read_needs_no_sync(offset) && apu_stores_with_effects_pending()) apu_sync_stores();
-                if (!apu.read(offset, width, value)) { fail(access_kind::memory_read, address, 0, width); return 0xffffffff; }
+                if (!apu.read(offset, width, value)) {
+                    fail(access_kind::memory_read, address, 0, width);
+                    return 0xffffffff;
+                }
                 return value;
             }
             const bool front_end = offset >= 0x20000 && offset < 0x22000;
@@ -143,13 +155,19 @@ u32 core::read_memory(u32 address, u8 width) {
                 apu_state_lock held(*this);
                 known = apu.read(offset, width, value);
             }
-            if (!known) { fail(access_kind::memory_read, address, 0, width); return 0xffffffff; }
+            if (!known) {
+                fail(access_kind::memory_read, address, 0, width);
+                return 0xffffffff;
+            }
             if (!front_end) apu_poll_note(offset, value);
             return value;
         }
         if (gpu_memory_offset(address, width, false, offset)) {
             access_wait(register_read_ns);
-            if (!gpu_mmio_read(offset, width, value)) { fail(access_kind::memory_read, address, 0, width); return 0xffffffff; }
+            if (!gpu_mmio_read(offset, width, value)) {
+                fail(access_kind::memory_read, address, 0, width);
+                return 0xffffffff;
+            }
             return value;
         }
         if (gpu_memory_offset(address, width, true, offset)) {
@@ -173,7 +191,10 @@ u32 core::read_memory(u32 address, u8 width) {
         else if (a < dram_window_size) byte = absent_ram_byte;
         else if (firmware_ready && mcpx_visible && a >= 0xfffffe00) byte = mcpx[a - 0xfffffe00];
         else if (firmware_ready && a >= 0xff000000) byte = flash[a & (flash.size() - 1)];
-        else { fail(access_kind::memory_read, address, 0, width); byte = 0xff; }
+        else {
+            fail(access_kind::memory_read, address, 0, width);
+            byte = 0xff;
+        }
         value |= static_cast<u32>(byte) << (i * 8);
     }
     return value;
@@ -183,7 +204,8 @@ void core::write_memory(u32 address, u32 value, u8 width) {
     const jsm::stall::scope timed("memory write (device)", address);
     diagnostics.access_trace(address, value, width, true, cpu.regs.EIP);
     if (address >= ram_size) {
-        u32 offset; u8 usb_unit;
+        u32 offset;
+        u8 usb_unit;
         if (usb_memory_offset(address, width, usb_unit, offset)) {
             const bool was_operational = usb[usb_unit].operational();
             if (!usb[usb_unit].write(offset, width, value)) fail(access_kind::memory_write, address, value, width);
@@ -191,14 +213,18 @@ void core::write_memory(u32 address, u32 value, u8 width) {
                 // HcCommandStatus: a doorbell for the control or bulk list, which the controller
                 // takes up within the frame; without bus mastering it cannot reach its lists.
                 if (offset == 8 && (usb_pci[usb_unit].command & 4)) usb[usb_unit].service_lists(usb_memory());
-                usb_state_changed(usb_unit, was_operational); update_usb_irq(usb_unit);
+                usb_state_changed(usb_unit, was_operational);
+                update_usb_irq(usb_unit);
             }
             return;
         }
         if (aci_memory_offset(address, width, offset)) {
             advance_devices(now());
             if (stopped.valid) return;
-            if (apu_async()) { aci_store_async(offset, width, value); return; }
+            if (apu_async()) {
+                aci_store_async(offset, width, value);
+                return;
+            }
             apu_state_lock held(*this);
             if (!aci.write(offset, width, value) || !service_aci()) fail(access_kind::memory_write, address, value, width);
             else update_aci_irq();
@@ -256,7 +282,10 @@ void core::write_memory(u32 address, u32 value, u8 width) {
             else ram_data()[a] = byte;
         }
         else if (a < dram_window_size) continue; // no chip owns this bank
-        else { fail(access_kind::memory_write, address, value, width); return; }
+        else {
+            fail(access_kind::memory_write, address, value, width);
+            return;
+        }
     }
 }
 
@@ -280,7 +309,9 @@ void core::device_read(u32 physical, void *data, u32 bytes) {
         const u32 run = std::min(bytes, 4096 - (physical & 4095));
         settle_pending_ram(physical, run, false);
         std::memcpy(out, ram_data() + physical, run);
-        physical += run; out += run; bytes -= run;
+        physical += run;
+        out += run;
+        bytes -= run;
     }
 }
 
@@ -396,7 +427,10 @@ void core::write_io(u16 port, u32 value, u8 width) {
     if (aci_io_offset(port, width, aci_offset)) {
         advance_devices(now());
         if (stopped.valid) return;
-        if (apu_async()) { aci_store_async(aci_offset, width, value); return; }
+        if (apu_async()) {
+            aci_store_async(aci_offset, width, value);
+            return;
+        }
         apu_state_lock held(*this);
         if (!aci.write(aci_offset, width, value) || !service_aci()) fail(access_kind::io_write, port, value, width);
         else update_aci_irq();
@@ -404,15 +438,25 @@ void core::write_io(u16 port, u32 value, u8 width) {
     }
     if (ide_dma_decodes(port, width)) {
         if (!ide_dma_write(port, width, value)) fail(access_kind::io_write, port, value, width);
-        update_ide_irq(); return;
+        update_ide_irq();
+        return;
     }
     if (ide_decodes(port)) {
         ata.optical.becoming_ready = drive_timing_mode == drive_timing::realistic && now() < optical_ready_at;
         if (!ata.write(port, width, value)) fail(access_kind::io_write, port, value, width);
-        ide_transfer(); update_ide_irq(); return;
+        ide_transfer();
+        update_ide_irq();
+        return;
     }
-    if (port == 0xcf8 && width == 4) { pci_address = value & 0x80fffffc; return; }
-    if (port == 0xcf9 && width == 1) { reset_control = value & 0x0a; reset_control_request |= (value & 4) != 0; return; }
+    if (port == 0xcf8 && width == 4) {
+        pci_address = value & 0x80fffffc;
+        return;
+    }
+    if (port == 0xcf9 && width == 1) {
+        reset_control = value & 0x0a;
+        reset_control_request |= (value & 4) != 0;
+        return;
+    }
     if (port >= 0xcfc && static_cast<u32>(port) + width <= 0xd00 &&
         (width == 1 || width == 2 || width == 4) && !(port & (width - 1))) {
         const u32 shift = (port & 3) * 8;
@@ -447,7 +491,10 @@ void core::write_io(u16 port, u32 value, u8 width) {
         if (!smbus.write(port, width, value)) fail(access_kind::io_write, port, value, width);
         return;
     }
-    if (width == 1 && uart_decodes(port)) { uart.write(port & 7, value); return; }
+    if (width == 1 && uart_decodes(port)) {
+        uart.write(port & 7, value);
+        return;
+    }
     if (width == 1 && !serial_enabled && (port == 0x2e || port == 0x2f)) return;
     if (width == 1 && serial_enabled && port == 0x2e) {
         if (value == 0x55) sio_config = true;

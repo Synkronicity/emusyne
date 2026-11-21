@@ -21,7 +21,8 @@ core::core(const system_config &config) : ram(ram_size),
     serial_enabled(config.xbox_debug_serial) {
     kind = jsm::systems::XBOX;
     std::snprintf(label, sizeof label, "Xbox");
-    has.load_BIOS = true; has.set_audio_ring = true;
+    has.load_BIOS = true;
+    has.set_audio_ring = true;
     dsp_frame_start = choose_dsp_frame_start();
     g_work_pool.reserve_threads(3 + (apu_gets_thread(false) ? 1 : 0));
     {
@@ -77,7 +78,10 @@ core::core(const system_config &config) : ram(ram_size),
     if (console_diagnostics)
         cpu.guest_exception = [](void *p, u8 vector, i32 err, u32 eip, u32 cr2) {
             auto &g = static_cast<core *>(p)->diagnostics.guest_exceptions;
-            if (vector == 7) { ++g.lazy_x87; return; }
+            if (vector == 7) {
+                ++g.lazy_x87;
+                return;
+            }
             if (g.count < g.notes.size()) g.notes[g.count] = {static_cast<core *>(p)->frames, eip, cr2, err, vector};
             ++g.count;
         };
@@ -133,7 +137,8 @@ core::core(const system_config &config) : ram(ram_size),
     }
 #endif
     cpu.configure_execution(execution);
-    rtc.chip.reset(); rtc.chip.ram[6] = 7; rtc.chip.ram[7] = rtc.chip.ram[8] = 1; // 2000-01-01, Saturday
+    rtc.chip.reset();
+    rtc.chip.ram[6] = 7; rtc.chip.ram[7] = rtc.chip.ram[8] = 1; // 2000-01-01, Saturday
     // USB0 has four root ports and USB1 two; a frame is a millisecond.
     usb[1].port_count = 2;
     for (auto &host : usb) host.frame_ticks = timing_hz / 1000;
@@ -191,7 +196,10 @@ core::~core() {
     cpu.print_code_write_census(0);
     if (console_diagnostics) print_dynamic_census();
     frame_stats.print();
-    if (console_diagnostics) { extern void park_lead_print(f64); park_lead_print(static_cast<f64>(dynamic.host.counter_hz)); } // TEMP
+    if (console_diagnostics) { // TEMP
+        extern void park_lead_print(f64);
+        park_lead_print(static_cast<f64>(dynamic.host.counter_hz));
+    }
     frame_stats.open_csv(nullptr);
     if (!shared_ram) return;
     if (host_ram) jsm::g_ram_write_log.detach();
@@ -325,7 +333,10 @@ bool core::install_aperture() {
 bool core::load_firmware(std::span<const u8> bios, std::span<const u8> boot) {
     // Real flash capacities.
     if ((bios.size() != 256 * 1024 && bios.size() != 512 * 1024 && bios.size() != 1024 * 1024) ||
-        boot.size() != mcpx.size()) { firmware_ready = false; return false; }
+        boot.size() != mcpx.size()) {
+        firmware_ready = false;
+        return false;
+    }
     flash.assign(bios.begin(), bios.end());
     std::copy(boot.begin(), boot.end(), mcpx.begin());
     firmware_ready = true;
@@ -344,18 +355,29 @@ void core::load_BIOS(multi_file_set &files) {
         const auto bytes = std::span(static_cast<const u8 *>(file.buf.ptr), file.buf.size);
         if (!std::strcmp(file.name, "mcpx_1.0.bin")) boot = bytes;
         else if (!std::strcmp(file.name, "Complex_4627.bin")) bios = bytes;
-        else if (!std::strcmp(file.name, "eeprom.bin")) { console = bytes; console_supplied = true; }
-        else if (!std::strcmp(file.name, "dolby_ep.bin")) { encoder = bytes; encoder_supplied = true; }
+        else if (!std::strcmp(file.name, "eeprom.bin")) {
+            console = bytes;
+            console_supplied = true;
+        } else if (!std::strcmp(file.name, "dolby_ep.bin")) {
+            encoder = bytes;
+            encoder_supplied = true;
+        }
     }
     smbus.eeprom = {};
     eeprom_from_file = console_supplied;
-    if (console_supplied && !smbus.eeprom.load(console)) { firmware_ready = false; return; }
+    if (console_supplied && !smbus.eeprom.load(console)) {
+        firmware_ready = false;
+        return;
+    }
     if (!console_supplied) {
         const auto made = default_eeprom();
         smbus.eeprom.load(made);
     }
     bind_machine_nvram();
-    if (encoder_supplied && !apu.ep.load_encoder_rom(encoder)) { firmware_ready = false; return; }
+    if (encoder_supplied && !apu.ep.load_encoder_rom(encoder)) {
+        firmware_ready = false;
+        return;
+    }
     // The EP's Y ROM: the Dolby Digital encoder's tables, from ATSC A/52.
     apu.ep.load_computed_y_rom();
     load_firmware(bios, boot);
@@ -377,7 +399,8 @@ void core::bind_machine_nvram() {
                      stored ? "the EEPROM it kept" : eeprom_from_file ? "the firmware folder's eeprom.bin"
                                                                      : "a generated EEPROM (no eeprom.bin)");
     }
-    rtc.chip.ram = slot + nvram_cmos; rtc.chip.ram_size = sizeof rtc.chip.ram_internal;
+    rtc.chip.ram = slot + nvram_cmos;
+    rtc.chip.ram_size = sizeof rtc.chip.ram_internal;
 }
 
 void core::release_machine_nvram() {
@@ -447,14 +470,24 @@ void core::reset() {
     diagnostics.kernel_watch = {};
     diagnostics.guest_exceptions = {};
     diagnostics.stuck_watch = {};
-    ide_pci = {}; ata.reset(); ide_done_at = ide_done_cpu = 0; hdd_timing.reset(0); dvd_timing.reset(0);
-    net_pci = {}; net.reset();
+    ide_pci = {};
+    ata.reset();
+    ide_done_at = ide_done_cpu = 0;
+    hdd_timing.reset(0);
+    dvd_timing.reset(0);
+    net_pci = {};
+    net.reset();
     pull_job_wait(~0u); // TEMP
     {
         apu_lock held(*this);
-        aci_pci = {}; aci.reset(); apu_host.aci_apu_fed = false; apu_host.aci_tap_pair = {};
-        apu_host.surround.age = ~0u; apu_host.surround.nodes = 0;
-        apu_pci = {}; apu.reset();
+        aci_pci = {};
+        aci.reset();
+        apu_host.aci_apu_fed = false;
+        apu_host.aci_tap_pair = {};
+        apu_host.surround.age = ~0u;
+        apu_host.surround.nodes = 0;
+        apu_pci = {};
+        apu.reset();
         rebase_apu_thread();
     }
     smbus.io = {};
@@ -468,7 +501,8 @@ void core::reset() {
     }
     smbus.smc.av_pins = av_pack; // the cable attached: 6 the standard composite cable (AVIP mode pins 110)
     agp = {};
-    host_agp = {}; gpu_port.agp = {};
+    host_agp = {};
+    gpu_port.agp = {};
     gpu_port.pci = {};
     // Reset revokes BAR decode.
     if (shared_ram) cpu.physical_decode_changed();
@@ -569,7 +603,11 @@ u32 core::diagnostic_step() {
     return cost;
 }
 #endif
-u32 core::step_master(u32 cycles) { run_cycles(cycles); return 0; }
+u32 core::step_master(u32 cycles) {
+    run_cycles(cycles);
+    return 0;
+}
+
 void core::option_changed(const char *key, i32 value) {
     if (std::string replacement(key); core_option_replace_deprecated(replacement, value, true, "a core option")) {
         option_changed(replacement.c_str(), value);
@@ -609,11 +647,13 @@ void core::option_changed(const char *key, i32 value) {
     bool console_setting = false;
     for (const auto &setting : settings)
         if (!std::strcmp(key, setting.key) && value >= 0 && value <= setting.last) {
-            console_options.*setting.field = value; console_setting = true;
+            console_options.*setting.field = value;
+            console_setting = true;
         }
     if (!std::strcmp(key, "xbox_av_pack") && value >= 0 && value <= 2) {
         static constexpr u8 packs[3]{6, 4, 1};
-        av_pack = packs[value]; console_setting = true;
+        av_pack = packs[value];
+        console_setting = true;
     }
     if (console_setting && !frames && !cpu_ticks) {
         smbus.smc.av_pins = av_pack;
@@ -670,7 +710,8 @@ void core::set_dynamic_pacing(bool paced) {
     if (host_call && apu_host.thread.enabled)
         host_call([](void *board) {
             auto &b = *static_cast<core *>(board);
-            if (b.dynamic.paced) b.stop_pull_job(); else b.start_pull_job();
+            if (b.dynamic.paced) b.stop_pull_job();
+            else b.start_pull_job();
             return 0;
         }, this);
     std::fprintf(stderr, "[xbox-clock] timing now HLE/%s (frame %llu)\n", paced ? "paced" : "uncapped",
@@ -809,7 +850,10 @@ u32 core::finish_frame() {
     latch_input();
     cpu.begin_ctrans_frame();
     sync_rtc_pio();
-    if (gpu.host.capture_render_commands && !gpu.host.renderer.flush) { gpu.host.render_commands.clear(); gpu.host.same_state_serial = 0; }
+    if (gpu.host.capture_render_commands && !gpu.host.renderer.flush) {
+        gpu.host.render_commands.clear();
+        gpu.host.same_state_serial = 0;
+    }
     dynamic_resume();
     auto &display = pios.display.display;
     if (dynamic.enabled) {
@@ -889,9 +933,11 @@ void core::describe_io() {
     pios.chassis.init(HID_CHASSIS, true, true, true, true);
     auto &power = pios.chassis.chassis.digital_buttons.emplace_back();
     std::snprintf(power.name, sizeof power.name, "Power");
-    power.common_id = DBCID_ch_power; power.state = 1;
+    power.common_id = DBCID_ch_power;
+    power.state = 1;
     auto &reset = pios.chassis.chassis.digital_buttons.emplace_back();
-    std::snprintf(reset.name, sizeof reset.name, "Reset"); reset.common_id = DBCID_ch_reset;
+    std::snprintf(reset.name, sizeof reset.name, "Reset");
+    reset.common_id = DBCID_ch_reset;
     pios.rtc.init(HID_RTC, true, true, false, false);
     pios.rtc.rtc.present = pios.rtc.rtc.has_date = true;
     std::snprintf(pios.rtc.rtc.label, sizeof pios.rtc.rtc.label, "MCPX RTC");

@@ -196,7 +196,8 @@ struct core final : jsm_system {
     void apu_thread_service(u64 at);
     void apu_set_async(bool on);
     void apu_poll_note(u32 key, u32 value);
-    void apu_publish_horizon(u64 now);    void apu_store(u32 physical, const void *data, u32 bytes);
+    void apu_publish_horizon(u64 now);
+    void apu_store(u32 physical, const void *data, u32 bytes);
     void apu_store_now(u32 physical, const void *data, u32 bytes);
     void apu_store_back(u32 physical, u32 seen, u32 value);
     [[nodiscard]] i32 apu_store_kind(u32 physical, u32 bytes) const;
@@ -318,14 +319,17 @@ struct core final : jsm_system {
 #endif
         return counter_now + dynamic.host.watchdog_ticks;
     }
+
     [[nodiscard]] bool dynamic_in_place_wanted() const {
         return dynamic.in_place && dynamic.slice_active && !dynamic.pacing_wait && !cpu.dynamic_break_pending &&
                !stopped.valid;
     }
+
     template<class Registers>
     u64 dynamic_in_place(u64 host_pc, const Registers &registers) {
         return dynamic_timer_interrupt(host_pc, dynamic.host.counter(), true, registers, true);
     }
+
     void dynamic_checkpoint(u32 page_offset, u64 host_pc, u64 *gprs) {
         dynamic.checkpoints++;
         cpu.dynamic_checkpoint(page_offset, host_pc, gprs);
@@ -383,9 +387,16 @@ struct core final : jsm_system {
     void reset() override;
     audio_output_ring *audio_ring{};
     void set_audio_ring(audio_output_ring *ring) override { audio_ring = ring; }
-    void audio_rings_ready() override { audio_ring = pios.audio.audio_channel.ring; attach_surround_tap(); }
+    void audio_rings_ready() override {
+        audio_ring = pios.audio.audio_channel.ring;
+        attach_surround_tap();
+    }
+
     void push_audio(f32 left, f32 right) {
-        if (audio_ring->channels == 2) { audio_ring->push(left, right); return; }
+        if (audio_ring->channels == 2) {
+            audio_ring->push(left, right);
+            return;
+        }
         if (apu_host.surround.age <= 2 && apu.se_control == 0x0f) return;
         const f32 frame[6]{left, 0.0f, right, 0.0f, 0.0f, 0.0f};
         audio_ring->push_frames(frame, 1);
@@ -521,7 +532,9 @@ struct core final : jsm_system {
     [[nodiscard]] bool pull_job_free_put(u32 value);
     u32 deferred_missed{}, deferred_skipped{};
     void take_deferred_pull_idle() {
-        gpu_pull_due = 0; deferred_at_idle++; deferred_missed = 0;
+        gpu_pull_due = 0;
+        deferred_at_idle++;
+        deferred_missed = 0;
         gpu.take_deferred_pull();
         schedule_deadline(gpu_deadline());
         cpu.refresh_scheduler_deadline();

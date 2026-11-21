@@ -13,7 +13,8 @@ struct port {
         const u32 rate = next & 7;
         // Invalid enabled configurations have unspecified hardware behavior.
         if ((next & 0x100) && (!rate || (rate & (rate - 1)) || (master && (next >> 24) > 31))) return false;
-        command = next; return true;
+        command = next;
+        return true;
     }
 };
 struct bridge {
@@ -43,15 +44,18 @@ struct bridge {
             default: value = offset >= 0x58 ? 0xffffffff : 0; return true;
         }
     }
+
     bool write(u8 offset, u32 value, u32 mask) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         switch (offset) {
             case 0x00: case 0x08: return true;
             case 0x04:
                 if (value & mask & 0xfff8) return false;
-                command = merge(command) & 7; return true;
+                command = merge(command) & 7;
+                return true;
             case 0x0c:
-                cache_latency = merge(cache_latency); return true;
+                cache_latency = merge(cache_latency);
+                return true;
             case 0x10: case 0x14: case 0x28: case 0x2c: case 0x30:
             case 0x34: case 0x38: return true;
             case 0x18: buses = merge(buses); return true;
@@ -62,15 +66,19 @@ struct bridge {
                 // Fast back-to-back is transaction timing only.
                 const u32 next = merge((static_cast<u32>(bridge_control) << 16) | interrupt_line);
                 if (next & 0xff7f0000) return false;
-                interrupt_line = next; bridge_control = next >> 16; return true;
+                interrupt_line = next;
+                bridge_control = next >> 16;
+                return true;
             }
             case 0x4c: {
                 const u32 next = merge(boot_control_4c);
                 if (next != 1 && next != boot_control_4c) return false;
-                boot_control_4c = next; return true;
+                boot_control_4c = next;
+                return true;
             }
             default: {
-                u32 previous; read(offset, previous);
+                u32 previous;
+                read(offset, previous);
                 return (value & mask) == (previous & mask);
             }
         }
