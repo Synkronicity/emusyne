@@ -170,6 +170,12 @@ private:
     void setup_mmap();
     bool bring_up_hw_fastmem();
     void mmu_relayout_now();
+#if DC_DUMPRAM || DC_HASHLOG || DC_HASHCHK
+    void log_frame_ram();
+#endif
+#if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS
+    void frame_stats(u64 dbg_sh4_before, u64 dbg_arm_before);
+#endif
     bool want_hostmem{true};
     bool want_sq_burst{true};
     bool want_premap{true};
