@@ -81,7 +81,6 @@ struct core : jsm_system {
     void pause_cpu_for(u32 num);
 
     template<bool do_debug> void run_block(u64 num);
-    i32 cycles_left{};
     i32 cpu_pause_cycles{};
 
     scheduler_t scheduler;
@@ -111,9 +110,6 @@ struct core : jsm_system {
         u32 region{1}; // 0 -> JP{}, 1 -> USA{}, 2 -> EU{}, 3 -> default
     } settings{};
 
-    struct {
-        u64 frame_start_cycle{};
-    } clock{};
     FLASH flash{this};
 
     RTC rtc{this};
@@ -129,7 +125,7 @@ struct core : jsm_system {
 
     u64 master_cycles{};
 
-    void new_frame(u64 clockc);
+    void new_frame();
     void schedule_frame(u64 start_clock, bool is_first);
 
     void vblank(u64 clk, bool status);
@@ -201,7 +197,6 @@ public:
     void stop() final;
     void get_framevars(framevars& out) final;
     void reset() final;
-    void killall();
     u32 finish_frame() final;
     u32 finish_scanline() final;
     u32 step_master(u32 howmany) final;

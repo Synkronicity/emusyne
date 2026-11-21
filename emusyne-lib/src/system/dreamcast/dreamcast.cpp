@@ -101,14 +101,8 @@ void core::reset()
 }
 
 
-void core::killall()
+void core::new_frame()
 {
-
-}
-
-void core::new_frame(u64 clockc)
-{
-    clock.frame_start_cycle = clockc;
     holly.master_frame++;
     holly.new_frame();
     maple.per_frame();
@@ -153,8 +147,7 @@ void do_next_scheduled_frame(void *bound_ptr, u64 key, u64 current_clock, u32 ji
 void core::schedule_frame(u64 start_clock, bool is_first)
 {
     if (!is_first) {
-        new_frame(start_clock);
-        clock.frame_start_cycle = start_clock;
+        new_frame();
     }
     else {
         holly.recalc_frame_timing();
