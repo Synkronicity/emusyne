@@ -10,9 +10,9 @@
 namespace XBOX {
 u64 core::device_deadline() const {
     u64 due = std::numeric_limits<i64>::max();
-    if (smbus.pending) due = std::min(due, static_cast<u64>(smbus.due));
+    if (smbus.io.pending) due = std::min(due, static_cast<u64>(smbus.io.due));
     if (ide_done_at) due = std::min(due, ide_done_at);
-    if (smc.boot == SMC::core::boot_state::challenge) due = std::min(due, static_cast<u64>(smc.challenge_due));
+    if (smbus.smc.boot == SMC::core::boot_state::challenge) due = std::min(due, static_cast<u64>(smbus.smc.challenge_due));
     for (const u64 device : {rtc.deadline(), pit.deadline(), pm_deadline(), gpu_deadline(), apu_deadline(),
                           aci_deadline(), usb_deadline()}) due = std::min(due, device);
     return due;
@@ -63,20 +63,20 @@ void core::advance_devices_to(u64 now) {
     { const jsm::stall::scope timed("USB"); advance_usb(now); }
     advance_nic();
     const auto failed = [&] {
-        if (smc.boot != SMC::core::boot_state::failed && smc.boot != SMC::core::boot_state::timed_out) return false;
-        fail(access_kind::smc_boot, 0x21, static_cast<u32>(smc.boot), 1);
+        if (smbus.smc.boot != SMC::core::boot_state::failed && smbus.smc.boot != SMC::core::boot_state::timed_out) return false;
+        fail(access_kind::smc_boot, 0x21, static_cast<u32>(smbus.smc.boot), 1);
         return true;
     };
     // A write's page lands when its cycle ends, read again or not.
-    if (eeprom.program.count) {
-        eeprom.advance(now);
+    if (smbus.eeprom.program.count) {
+        smbus.eeprom.advance(now);
         publish_eeprom();
     }
-    if (smbus.pending && smbus.due <= now) {
-        const u64 due = smbus.due;
+    if (smbus.io.pending && smbus.io.due <= now) {
+        const u64 due = smbus.io.due;
         advance_smc(due);
         if (failed()) return;
-        complete_smbus(now);
+        smbus.complete(now);
         advance_smc(due);
     }
     advance_smc(now);
@@ -96,26 +96,26 @@ void core::hold_ide_for_cpu() {
 }
 
 void core::hold_smc_for_cpu() {
-    if (smc.boot != SMC::core::boot_state::challenge || !smc_challenge_cpu) return;
+    if (smbus.smc.boot != SMC::core::boot_state::challenge || !smc_challenge_cpu) return;
     const u64 had = cpu_time_now();
     if (had >= smc_challenge_cpu) return;
     const u64 board = std::max(master_cycles, board_at(dynamic.host.counter()));
     const u64 look = board + std::max<u64>(smc_challenge_cpu - had, ide_cpu_wait_ticks);
-    if (look > smc.challenge_due) {
-        smc.challenge_due = look;
-        schedule_deadline(smc.challenge_due);
+    if (look > smbus.smc.challenge_due) {
+        smbus.smc.challenge_due = look;
+        schedule_deadline(smbus.smc.challenge_due);
     }
 }
 
 void core::advance_smc(u64 now) {
-    const bool waiting = smc.boot == SMC::core::boot_state::waiting_ram;
-    if (dynamic.enabled && smc.boot == SMC::core::boot_state::challenge && now >= smc.challenge_due) {
+    const bool waiting = smbus.smc.boot == SMC::core::boot_state::waiting_ram;
+    if (dynamic.enabled && smbus.smc.boot == SMC::core::boot_state::challenge && now >= smbus.smc.challenge_due) {
         const u64 had = cpu_time_now();
         if (had < smc_challenge_cpu)
-            smc.challenge_due = now + std::max<u64>(smc_challenge_cpu - had, timing_hz / 1'000'000);
+            smbus.smc.challenge_due = now + std::max<u64>(smc_challenge_cpu - had, timing_hz / 1'000'000);
     }
-    smc.advance(now);
-    if (waiting && smc.boot == SMC::core::boot_state::challenge)
+    smbus.smc.advance(now);
+    if (waiting && smbus.smc.boot == SMC::core::boot_state::challenge)
         smc_challenge_cpu = dynamic.enabled ? cpu_time_now() + SMC::core::challenge_ticks * 40 : 0;
 }
 

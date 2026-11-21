@@ -126,6 +126,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_rtc.cpp"
         "src/system/xbox/xbox_pit.h"
         "src/system/xbox/xbox_pit.cpp"
+        "src/system/xbox/xbox_smbus.h"
         "src/system/xbox/xbox_smbus.cpp"
         "src/system/xbox/xbox_smc.cpp"
         "src/system/xbox/xbox_smc.h"

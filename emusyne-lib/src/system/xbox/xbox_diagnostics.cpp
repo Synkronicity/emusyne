@@ -55,16 +55,16 @@ void core::watch_kernel_launches() {
         if (!w.tick_at || !w.launch_at) return;
         w.resolved = true;
         u32 region = 0;
-        const bool sealed = eeprom.loaded && eeprom_region(eeprom.bytes, region);
+        const bool sealed = smbus.eeprom.loaded && eeprom_region(smbus.eeprom.bytes, region);
         u32 standard;
-        std::memcpy(&standard, &eeprom.bytes[0x58], 4);
+        std::memcpy(&standard, &smbus.eeprom.bytes[0x58], 4);
         const char *place = !sealed ? "unknown (another key seals it)" : region == 1 ? "North America" :
                             region == 2                                                            ? "Japan" : region == 4                                                            ? "Europe" : "unknown";
         const char *tv = standard == 0x00400100 ? "NTSC-M" : standard == 0x00400200 ? "NTSC-J" :
                          standard == 0x00800300                                                ? "PAL-I" : standard == 0x00400400                                                ? "PAL-M" : "unknown";
         // A PAL console's dashboard switch for 60 Hz (PAL60): a title that offers 60 Hz reads it.
         u32 video;
-        std::memcpy(&video, &eeprom.bytes[0x94], 4);
+        std::memcpy(&video, &smbus.eeprom.bytes[0x94], 4);
         const char *pal60 = standard != 0x00800300 ? "" : (video & 0x00400000) ? ", 60 Hz allowed (PAL60)" : ", 50 Hz only";
         fprintf(stderr, "[xbox-kernel] frame %llu: the console's region is %s, its video %s (%08x)%s\n",
                 static_cast<unsigned long long>(frames), place, tv, standard, pal60);
@@ -77,12 +77,12 @@ void core::watch_kernel_launches() {
     // clock drives the CRTC, which keeps 525 lines a frame for a 640x480 picture the encoder
     // scales to PAL's 576.
     if (const auto &fp = gpu.fp; fp.vdisplay_end && fp.vtotal > fp.vdisplay_end) {
-        const u32 field = encoder.registers[0x84] | static_cast<u32>(encoder.registers[0x86] >> 7) << 8;
+        const u32 field = smbus.encoder.registers[0x84] | static_cast<u32>(smbus.encoder.registers[0x86] >> 7) << 8;
         const u64 mode = static_cast<u64>(fp.hdisplay_end) | static_cast<u64>(fp.vdisplay_end) << 16 | static_cast<u64>(fp.vtotal) << 32 | static_cast<u64>(field) << 48;
         if (mode != w.mode_said) {
             w.mode_said = mode;
             u32 standard;
-            std::memcpy(&standard, &eeprom.bytes[0x58], 4);
+            std::memcpy(&standard, &smbus.eeprom.bytes[0x58], 4);
             const char *rate = field >= 280 && field <= 290 ? "625 lines at 50 Hz (PAL50)"
                              : field < 236 || field > 246                ? "not a standard-definition TV mode"
                              : standard == 0x00800300                    ? "525 lines at 60 Hz (PAL60)" : "525 lines at 60 Hz";
@@ -199,7 +199,7 @@ void core::report_stuck_guest() {
             intr_enable, fifo, graph, crtc);
     fprintf(stderr, "[xbox-stuck]   APU: status %08x enable %08x, SE control %x, front end control %08x, samples %u; "
             "SMBus status %02x pending %u\n", apu.interrupt_status, apu.interrupt_enable, apu.se_control,
-            apu.front_end.control, apu.sample_counter, smbus.status, static_cast<u32>(smbus.pending));
+            apu.front_end.control, apu.sample_counter, smbus.io.status, static_cast<u32>(smbus.io.pending));
     for (const auto *dsp : {&apu.gp, &apu.ep}) {
         const auto &c = dsp->cpu;
         fprintf(stderr, "[xbox-stuck]   %s: reset %x, %s, pc %06x sr %06x sp %x, %s%s, stopped %u (word %06x), "

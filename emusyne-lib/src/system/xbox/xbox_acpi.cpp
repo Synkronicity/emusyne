@@ -28,17 +28,17 @@ void core::latch_pm_event(u16 events) {
 }
 
 void core::raise_smc_interrupt(u8 reasons) {
-    smc.interrupt_reasons |= reasons; latch_pm_event(0x0002);
+    smbus.smc.interrupt_reasons |= reasons; latch_pm_event(0x0002);
 }
 
 void core::move_tray(bool open) {
-    if (smc.tray_open == open) return;
-    smc.tray_open = open; ata.optical.tray_open = open;
+    if (smbus.smc.tray_open == open) return;
+    smbus.smc.tray_open = open; ata.optical.tray_open = open;
     pios.optical_drive.disc_drive.door_open = open;
     if (!open) ata.optical.media_changed = true;
     if (!master_cycles) return;
     if (!open) optical_ready_at = now() + optical_spin_up_ticks;
-    smc.tray_moved(open);
+    smbus.smc.tray_moved(open);
     raise_smc_interrupt(open ? SMC::core::reason_tray_opening : SMC::core::reason_tray_closed);
 }
 
@@ -85,7 +85,7 @@ bool core::acpi_read(u8 offset, u8 width, u32 &value) {
         // summary at PM28 bit1.
         const u16 status = (pm_gpe.status & 0x4720) |
                          ((pm_fixed.status & pm_fixed.enable) ? 4 : 0) |
-                         (smbus_irq_pending() ? 0x0800 : 0);
+                         (smbus.irq_pending() ? 0x0800 : 0);
         value = (status >> ((offset - 0x28) * 8)) & lane_mask(width);
         return true;
     }

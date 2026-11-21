@@ -453,26 +453,26 @@ void dump(const XBOX::core &b) {
     }
     if (b.chain_unavailable) std::printf("STOP host: Xbox dispatch aperture is not installed; normal execution unavailable\n");
     std::printf("PROVISIONAL unpopulated DRAM 04000000-07ffffff reads=%02x, writes discarded (bus sample unmeasured)\n", b.absent_ram_byte);
-    if (b.smc.population_written || b.smc.failures_written)
+    if (b.smbus.smc.population_written || b.smbus.smc.failures_written)
         std::printf("SMC RAM report: population=%02x failures=%02x submitted=%u passed=%u (LED/power timing pending)\n",
-            b.smc.ram_population, b.smc.ram_failures, b.smc.ram_report_submitted, b.smc.ram_report_passed);
+            b.smbus.smc.ram_population, b.smbus.smc.ram_failures, b.smbus.smc.ram_report_submitted, b.smbus.smc.ram_report_passed);
     std::printf("SMC challenge=%02x%02x%02x%02x response=%02x%02x submitted=%u state=%u (0=RAM wait,1=challenge,2=passed,3=failed,4=timeout)\n",
-        b.smc.challenge[0], b.smc.challenge[1], b.smc.challenge[2], b.smc.challenge[3],
-        b.smc.response[0], b.smc.response[1], b.smc.response_submitted, static_cast<u32>(b.smc.boot));
+        b.smbus.smc.challenge[0], b.smbus.smc.challenge[1], b.smbus.smc.challenge[2], b.smbus.smc.challenge[3],
+        b.smbus.smc.response[0], b.smbus.smc.response[1], b.smbus.smc.response_submitted, static_cast<u32>(b.smbus.smc.boot));
     std::printf("ATA selected=%u command=%02x commands=%llu disk=%llu disc=%llu status=%02x/%02x error=%02x/%02x\n",
         b.ata.selected, b.ata.last_command, b.ata.commands, b.ata.drives[0].image_size, b.ata.disc.size(),
         b.ata.drives[0].status, b.ata.drives[1].status, b.ata.drives[0].error, b.ata.drives[1].error);
     std::printf("ATA features=%02x/%02x count=%02x/%02x\n", b.ata.drives[0].features, b.ata.drives[1].features, b.ata.drives[0].sec_count, b.ata.drives[1].sec_count);
-    std::printf("EEPROM loaded=%u dirty=%u programming=%u (session memory; source image unchanged)\n", b.eeprom.loaded, b.eeprom.dirty, static_cast<bool>(b.eeprom.program.count));
-    std::printf("SMC AV mode pins=%u (cold-boot standard composite cable; scanout pending)\n", b.smc.av_pins);
-    if (b.smbus.bar2_written) std::printf("PROVISIONAL SMBus BAR2 control=%02x (clock formula unknown; modeled bus 100 kHz)\n", b.smbus.bar2_control);
-    if (b.smbus.pending) std::printf("SMBus pending: slave=%02x read=%u command=%02x type=%u data=%04x due=%llu\n",
-        b.smbus.request.address >> 1, b.smbus.request.address & 1, b.smbus.request.command, b.smbus.request.type,
-        b.smbus.request.data, static_cast<unsigned long long>(b.smbus.due));
-if (b.encoder.registers != decltype(b.encoder.registers){}) {
+    std::printf("EEPROM loaded=%u dirty=%u programming=%u (session memory; source image unchanged)\n", b.smbus.eeprom.loaded, b.smbus.eeprom.dirty, static_cast<bool>(b.smbus.eeprom.program.count));
+    std::printf("SMC AV mode pins=%u (cold-boot standard composite cable; scanout pending)\n", b.smbus.smc.av_pins);
+    if (b.smbus.io.bar2_written) std::printf("PROVISIONAL SMBus BAR2 control=%02x (clock formula unknown; modeled bus 100 kHz)\n", b.smbus.io.bar2_control);
+    if (b.smbus.io.pending) std::printf("SMBus pending: slave=%02x read=%u command=%02x type=%u data=%04x due=%llu\n",
+        b.smbus.io.request.address >> 1, b.smbus.io.request.address & 1, b.smbus.io.request.command, b.smbus.io.request.type,
+        b.smbus.io.request.data, static_cast<unsigned long long>(b.smbus.io.due));
+if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
         std::printf("SMBus Xcalibur encoder registers:");
-        for (u32 n = 0; n < b.encoder.registers.size(); ++n) if (b.encoder.registers[n])
-            std::printf(" %02x=%02x", n, b.encoder.registers[n]);
+        for (u32 n = 0; n < b.smbus.encoder.registers.size(); ++n) if (b.smbus.encoder.registers[n])
+            std::printf(" %02x=%02x", n, b.smbus.encoder.registers[n]);
         std::puts("");
     }
     if (b.gpu.nvpll.coefficient_written || b.gpu.nvpll.select_written)
@@ -1451,14 +1451,14 @@ i32 smbus_test() {
     const auto pci = [&](u32 reg, u32 value) {b.write_io(0xcf8,0x80000900|reg,4);b.write_io(0xcfc,value,4); };
     const auto setup = [&]() {b.reset();pci(0x14,0xc001);pci(0x18,0xc201);pci(4,1); };
     setup(); b.write_io(0xc200, 0x70, 1);
-    if (!check(b.read_io(0xc200, 1) == 0x70 && b.smbus.bar2_written && !b.stopped.valid)) return 1;
+    if (!check(b.read_io(0xc200, 1) == 0x70 && b.smbus.io.bar2_written && !b.stopped.valid)) return 1;
     pci(0x18, 0xd201); b.write_io(0xc200, 0x70, 1);
     if (!check(b.stopped.valid)) return 1;
     b.stopped = {}; if (!check(b.read_io(0xd200, 1) == 0x70 && !b.stopped.valid)) return 1;
     pci(0x18, 0x1000d201); (void)b.read_io(0xd200, 1);
     if (!check(b.stopped.valid)) return 1;
     setup(); b.write_io(0xc200, 0x71, 1);
-    if (!check(b.stopped.valid && !b.smbus.bar2_written)) return 1;
+    if (!check(b.stopped.valid && !b.smbus.io.bar2_written)) return 1;
     setup(); pci(4, 0); (void)b.read_io(0xc000, 1);
     if (!check(b.stopped.valid)) return 1;
     for (u8 type = 0; type < 4; ++type) for (bool read : {false, true}) {
@@ -1466,76 +1466,76 @@ i32 smbus_test() {
         b.write_io(0xc006, 0x1234, 2); b.write_io(0xc007, 0xab, 1);
         if (!check(b.read_io(0xc006, 2) == 0xab34 && b.read_io(0xc007, 1) == 0xab)) return 1;
         b.write_io(0xc002, 8 | type, 1);
-        const u64 due = b.smbus.due;
+        const u64 due = b.smbus.io.due;
         constexpr u32 write_bits[]{11, 20, 29, 38}, read_bits[]{11, 20, 38, 47};
-        if (!check(due == (read ? read_bits[type] : write_bits[type]) * XBOX::core::smbus_bit_ticks)) return 1;
-        if (!check(b.smbus.pending && b.read_io(0xc000, 2) == 8 && b.read_io(0xc002, 2) == type && due > 0)) return 1;
+        if (!check(due == (read ? read_bits[type] : write_bits[type]) * XBOX::SMBUS::bit_ticks)) return 1;
+        if (!check(b.smbus.io.pending && b.read_io(0xc000, 2) == 8 && b.read_io(0xc002, 2) == type && due > 0)) return 1;
         b.write_io(0xc000, 0xffff, 2);
         if (!check(b.read_io(0xc000, 2) == 8)) return 1;
         // Writes while busy cannot alter the in-flight transaction or restart it.
         b.write_io(0xc004, 0x20, 1); b.write_io(0xc006, 0xffff, 2); b.write_io(0xc008, 0x11, 1);
         b.write_io(0xc002, 0xb, 1);
-        if (!check(b.smbus.due == due && b.smbus.request.address == (0xcc | read) &&
-                  b.smbus.request.command == 0x5a && b.smbus.request.data == 0xab34 && b.smbus.request.type == type)) return 1;
+        if (!check(b.smbus.io.due == due && b.smbus.io.request.address == (0xcc | read) &&
+                  b.smbus.io.request.command == 0x5a && b.smbus.io.request.data == 0xab34 && b.smbus.io.request.type == type)) return 1;
         b.advance_devices(due - 1);
-        if (!check(b.read_io(0xc000, 1) == 8 && !b.smbus.transactions)) return 1;
+        if (!check(b.read_io(0xc000, 1) == 8 && !b.smbus.io.transactions)) return 1;
         b.advance_devices(due);
-        if (!check(!b.smbus.pending && b.read_io(0xc000, 1) == 4 && b.smbus.transactions == 1 && !b.stopped.valid)) return 1;
+        if (!check(!b.smbus.io.pending && b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1 && !b.stopped.valid)) return 1;
         b.advance_devices(due + 100); b.write_io(0xc000, 0x10, 1);
-        if (!check(b.read_io(0xc000, 1) == 4 && b.smbus.transactions == 1)) return 1;
+        if (!check(b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1)) return 1;
         b.write_io(0xc000, 4, 1);
         if (!check(b.read_io(0xc000, 1) == 0)) return 1;
     }
-    setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0xa, 1); const u64 due = b.smbus.due;
+    setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0xa, 1); const u64 due = b.smbus.io.due;
     b.write_io(0xc002, 0x20, 1); b.advance_devices(due);
-    if (!check(!b.smbus.pending && b.read_io(0xc000, 2) == 1 && !b.smbus.transactions)) return 1;
+    if (!check(!b.smbus.io.pending && b.read_io(0xc000, 2) == 1 && !b.smbus.io.transactions)) return 1;
     b.write_io(0xc000, 1, 2); if (!check(b.read_io(0xc000, 2) == 0)) return 1;
     setup(); b.write_io(0xc002, 0x4a, 1);
-    if (!check(b.stopped.valid && !b.smbus.pending)) return 1;
+    if (!check(b.stopped.valid && !b.smbus.io.pending)) return 1;
     setup(); b.write_io(0xc004, 0x8a, 1); b.write_io(0xc008, 0xba, 1); b.write_io(0xc006, 0x3f, 1);
-    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && !b.smbus.pending && b.smbus.transactions == 1 &&
-              b.read_io(0xc000, 1) == 0x10 && b.encoder.registers[0xba] == 0x3f)) return 1;
+    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.transactions == 1 &&
+              b.read_io(0xc000, 1) == 0x10 && b.smbus.encoder.registers[0xba] == 0x3f)) return 1;
     b.write_io(0xc000, 0x10, 1); b.write_io(0xc004, 0x8b, 1); b.write_io(0xc006, 0xab00, 2);
-    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.due);
-    if (!check(b.read_io(0xc006, 2) == 0xab3f && b.smbus.transactions == 2 && !b.stopped.valid)) return 1;
+    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(b.read_io(0xc006, 2) == 0xab3f && b.smbus.io.transactions == 2 && !b.stopped.valid)) return 1;
     b.write_io(0xc004, 0x8a, 1); b.write_io(0xc006, 0x80, 1); b.write_io(0xc002, 0xa, 1);
-    b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && !b.smbus.pending && b.smbus.transactions == 3 &&
-              b.encoder.registers[0xba] == 0x80)) return 1;
-    b.reset(); if (!check(!b.smbus.pending && !b.smbus.bar2_written && !b.smbus.status)) return 1;
+    b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.transactions == 3 &&
+              b.smbus.encoder.registers[0xba] == 0x80)) return 1;
+    b.reset(); if (!check(!b.smbus.io.pending && !b.smbus.io.bar2_written && !b.smbus.io.status)) return 1;
     setup();
     const auto version_start = [&](bool read, u8 data = 0, u8 type = 2) {
         b.write_io(0xc000, 0x37, 1); b.write_io(0xc004, read ? 0x21 : 0x20, 1);
         b.write_io(0xc008, 1, 1); b.write_io(0xc006, 0xab00 | data, 2); b.write_io(0xc002, 8 | type, 1);
     };
     for (u8 expected : {'P', '0', '1', 'P', '0'}) {
-        version_start(true); const auto index = b.smc.version_index;
-        b.advance_devices(b.smbus.due - 1);
-        if (!check(b.smc.version_index == index && b.read_io(0xc006, 2) == 0xab00)) return 1;
-        b.advance_devices(b.smbus.due);
+        version_start(true); const auto index = b.smbus.smc.version_index;
+        b.advance_devices(b.smbus.io.due - 1);
+        if (!check(b.smbus.smc.version_index == index && b.read_io(0xc006, 2) == 0xab00)) return 1;
+        b.advance_devices(b.smbus.io.due);
         if (!check(!b.stopped.valid && b.read_io(0xc000, 1) == 0x10 && b.read_io(0xc006, 2) == (0xab00 | expected))) return 1;
     }
-    version_start(false); b.advance_devices(b.smbus.due - 1);
-    if (!check(b.smc.version_index == 2)) return 1;
-    b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.version_index == 0 && b.smbus.transactions == 6)) return 1;
-    version_start(true); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.due);
-    if (!check(b.smc.version_index == 0 && b.smbus.transactions == 6)) return 1;
-    version_start(true); b.advance_devices(b.smbus.due);
-    if (!check(b.read_io(0xc006, 2) == 0xab50 && b.smc.version_index == 1)) return 1;
-    version_start(false, 1); b.advance_devices(b.smbus.due);
-    if (!check(b.stopped.valid && b.smc.version_index == 1 && b.smbus.transactions == 7)) return 1;
-    setup(); version_start(true, 0, 3); b.advance_devices(b.smbus.due);
-    if (!check(b.stopped.valid && b.smc.version_index == 0 && !b.smbus.transactions)) return 1;
-    b.reset(); if (!check(b.smc.version_index == 0)) return 1;
+    version_start(false); b.advance_devices(b.smbus.io.due - 1);
+    if (!check(b.smbus.smc.version_index == 2)) return 1;
+    b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.version_index == 0 && b.smbus.io.transactions == 6)) return 1;
+    version_start(true); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(b.smbus.smc.version_index == 0 && b.smbus.io.transactions == 6)) return 1;
+    version_start(true); b.advance_devices(b.smbus.io.due);
+    if (!check(b.read_io(0xc006, 2) == 0xab50 && b.smbus.smc.version_index == 1)) return 1;
+    version_start(false, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(b.stopped.valid && b.smbus.smc.version_index == 1 && b.smbus.io.transactions == 7)) return 1;
+    setup(); version_start(true, 0, 3); b.advance_devices(b.smbus.io.due);
+    if (!check(b.stopped.valid && b.smbus.smc.version_index == 0 && !b.smbus.io.transactions)) return 1;
+    b.reset(); if (!check(b.smbus.smc.version_index == 0)) return 1;
     // Tray state: closed on an empty drive, and closed on a disc once one is in.
     for (const bool disc : {false, true}) {
         std::string error;
         if (disc && !check(b.ata.mount_disc(std::vector<u8>(2048), error))) return 1;
         setup(); b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 3, 1);
-        b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.due);
-        if (!check(!b.stopped.valid && b.smbus.transactions == 1 && b.read_io(0xc000, 1) == 0x10 &&
+        b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+        if (!check(!b.stopped.valid && b.smbus.io.transactions == 1 && b.read_io(0xc000, 1) == 0x10 &&
                   (b.read_io(0xc006, 2) & 255) == (disc ? 0x60 : 0x40))) return 1;
     }
     b.ata.optical.close(); b.ata.disc = {};
@@ -1548,45 +1548,45 @@ i32 smbus_test() {
     for (const report_case c : {report_case{0x0f, 0xf0, true}, {0x0f, 0, false}, {0x0f, 0xf1, false},
                             {0xff, 0, true}, {0xff, 0xff, true}, {0, 0xf0, true}, {0xf0, 0x0f, false}}) {
         setup(); report_start(false, 0x13, c.population);
-        b.advance_devices(b.smbus.due - 1);
-        if (!check(!b.smc.population_written && !b.smc.ram_report_submitted)) return 1;
-        b.advance_devices(b.smbus.due);
-        if (!check(b.smc.population_written && b.smc.ram_population == c.population && !b.smc.ram_report_submitted && !b.stopped.valid)) return 1;
+        b.advance_devices(b.smbus.io.due - 1);
+        if (!check(!b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted)) return 1;
+        b.advance_devices(b.smbus.io.due);
+        if (!check(b.smbus.smc.population_written && b.smbus.smc.ram_population == c.population && !b.smbus.smc.ram_report_submitted && !b.stopped.valid)) return 1;
         report_start(false, 0x12, c.failures);
         // Host register changes must not replace the latched report.
         b.write_io(0xc006, c.failures ^ 0xff, 1); b.write_io(0xc008, 0x13, 1);
-        b.advance_devices(b.smbus.due - 1);
-        if (!check(!b.smc.ram_report_submitted)) return 1;
-        b.advance_devices(b.smbus.due);
-        if (!check(b.smc.ram_report_submitted && b.smc.ram_report_passed == c.passed && b.smc.ram_failures == c.failures && !b.stopped.valid)) return 1;
-        report_start(true, 0x14, 0); b.advance_devices(b.smbus.due);
+        b.advance_devices(b.smbus.io.due - 1);
+        if (!check(!b.smbus.smc.ram_report_submitted)) return 1;
+        b.advance_devices(b.smbus.io.due);
+        if (!check(b.smbus.smc.ram_report_submitted && b.smbus.smc.ram_report_passed == c.passed && b.smbus.smc.ram_failures == c.failures && !b.stopped.valid)) return 1;
+        report_start(true, 0x14, 0); b.advance_devices(b.smbus.io.due);
         if (!check(b.read_io(0xc006, 2) == (0xab00 | c.failures) && !b.stopped.valid)) return 1;
-        report_start(true, 0x15, 0); b.advance_devices(b.smbus.due);
+        report_start(true, 0x15, 0); b.advance_devices(b.smbus.io.due);
         if (!check(b.read_io(0xc006, 2) == (0xab00 | c.population) && !b.stopped.valid)) return 1;
     }
-    setup(); report_start(false, 0x19, 0x00); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.reset_on_eject == 0 && b.smbus.transactions == 1)) return 1;
-    report_start(false, 0x19, 0x01); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.reset_on_eject == 1)) return 1;
-    report_start(false, 0x1a, 0x01); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.interrupt_enable == 1)) return 1;
-    report_start(false, 0x05, 0x02); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.fan_mode == 2)) return 1;
-    b.smc.interrupt_reasons = 0x08; report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.interrupt_reasons == 0)) return 1;
-    report_start(false, 0x0e, 0x5a); b.advance_devices(b.smbus.due);
-    report_start(true, 0x0f, 0); b.advance_devices(b.smbus.due);
+    setup(); report_start(false, 0x19, 0x00); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.reset_on_eject == 0 && b.smbus.io.transactions == 1)) return 1;
+    report_start(false, 0x19, 0x01); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.reset_on_eject == 1)) return 1;
+    report_start(false, 0x1a, 0x01); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.interrupt_enable == 1)) return 1;
+    report_start(false, 0x05, 0x02); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.fan_mode == 2)) return 1;
+    b.smbus.smc.interrupt_reasons = 0x08; report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.interrupt_reasons == 0)) return 1;
+    report_start(false, 0x0e, 0x5a); b.advance_devices(b.smbus.io.due);
+    report_start(true, 0x0f, 0); b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && (b.read_io(0xc006, 2) & 255) == 0x5a)) return 1;
-    setup(); report_start(false, 0x13, 0x0f); b.advance_devices(b.smbus.due);
-    report_start(false, 0x12, 0xf0); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.due);
-    if (!check(!b.smc.ram_report_submitted && !b.smc.failures_written && b.smbus.transactions == 1)) return 1;
+    setup(); report_start(false, 0x13, 0x0f); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x12, 0xf0); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.smbus.smc.ram_report_submitted && !b.smbus.smc.failures_written && b.smbus.io.transactions == 1)) return 1;
     for (u8 command : {0x12, 0x13}) {
-        setup(); report_start(true, command, 0); b.advance_devices(b.smbus.due);
-        if (!check(b.stopped.valid && b.smbus.transactions == 0)) return 1;
+        setup(); report_start(true, command, 0); b.advance_devices(b.smbus.io.due);
+        if (!check(b.stopped.valid && b.smbus.io.transactions == 0)) return 1;
     }
-    setup(); report_start(true, 0x14, 0); b.advance_devices(b.smbus.due);
+    setup(); report_start(true, 0x14, 0); b.advance_devices(b.smbus.io.due);
     if (!check(b.stopped.valid)) return 1;
-    b.reset(); if (!check(!b.smc.failures_written && !b.smc.population_written && !b.smc.ram_report_submitted && !b.smc.ram_report_passed)) return 1;
+    b.reset(); if (!check(!b.smbus.smc.failures_written && !b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted && !b.smbus.smc.ram_report_passed)) return 1;
     // Fixed arithmetic vectors traced through retail P01 0BF6..0C32.
     struct challenge_case { std::array<u8, 4> bytes; std::array<u8, 2> answer; };
     for (const challenge_case c : {challenge_case{{0, 0, 0, 0}, {0xae, 0xd7}},
@@ -1613,39 +1613,39 @@ i32 smbus_test() {
         if (!check(smc.boot == (answer == 0x7d40 ? XBOX::SMC::core::boot_state::passed : XBOX::SMC::core::boot_state::failed))) return 1;
     }
     // The SMBus transaction latches the response and commits only at completion.
-    setup(); report_start(false, 0x13, 0x0f); b.advance_devices(b.smbus.due);
-    report_start(false, 0x12, 0xf0); b.advance_devices(b.smbus.due);
-    if (!check(b.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
-    report_start(false, 0x20, 0x40); b.advance_devices(b.smbus.due);
-    report_start(false, 0x21, 0x7d); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.due);
-    if (!check(!b.smc.response_submitted && b.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
+    setup(); report_start(false, 0x13, 0x0f); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x12, 0xf0); b.advance_devices(b.smbus.io.due);
+    if (!check(b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
+    report_start(false, 0x20, 0x40); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x21, 0x7d); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.smbus.smc.response_submitted && b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
     report_start(false, 0x21, 0x7d); b.write_io(0xc006, 0, 1); b.write_io(0xc008, 0x20, 1);
-    b.advance_devices(b.smbus.due - 1);
-    if (!check(!b.smc.response_submitted)) return 1;
-    b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.boot == XBOX::SMC::core::boot_state::passed)) return 1;
-    b.advance_devices(b.smc.challenge_due);
+    b.advance_devices(b.smbus.io.due - 1);
+    if (!check(!b.smbus.smc.response_submitted)) return 1;
+    b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::passed)) return 1;
+    b.advance_devices(b.smbus.smc.challenge_due);
     if (!check(!b.stopped.valid)) return 1;
     for (bool timely : {false, true}) {
-        setup(); b.smc.ram_report_submitted = b.smc.ram_report_passed = true; b.advance_devices(0);
-        report_start(false, 0x20, 0x40); b.advance_devices(b.smbus.due);
+        setup(); b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true; b.advance_devices(0);
+        report_start(false, 0x20, 0x40); b.advance_devices(b.smbus.io.due);
         report_start(false, 0x21, 0x7d);
-        b.smc.challenge_due = timely ? b.smbus.due + 1 : b.smbus.due - 1;
-        b.advance_devices(b.smbus.due + 100);
-        if (!check(b.stopped.valid == !timely && b.smc.boot == (timely ?
+        b.smbus.smc.challenge_due = timely ? b.smbus.io.due + 1 : b.smbus.io.due - 1;
+        b.advance_devices(b.smbus.io.due + 100);
+        if (!check(b.stopped.valid == !timely && b.smbus.smc.boot == (timely ?
             XBOX::SMC::core::boot_state::passed : XBOX::SMC::core::boot_state::timed_out))) return 1;
     }
-    setup(); b.smc.ram_report_submitted = b.smc.ram_report_passed = true; b.advance_devices(1000);
-    const u64 deadline = b.smc.challenge_due;
+    setup(); b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true; b.advance_devices(1000);
+    const u64 deadline = b.smbus.smc.challenge_due;
     b.advance_devices(deadline - 1);
-    if (!check(!b.stopped.valid && b.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
+    if (!check(!b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
     b.advance_devices(deadline);
-    if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::smc_boot && b.smc.boot == XBOX::SMC::core::boot_state::timed_out)) return 1;
-    setup(); b.smc.ram_report_submitted = b.smc.ram_report_passed = true; b.advance_devices(0);
-    report_start(false, 0x20, 0x41); b.advance_devices(b.smbus.due);
-    report_start(false, 0x21, 0x7d); b.advance_devices(b.smbus.due);
-    if (!check(b.stopped.valid && b.smc.boot == XBOX::SMC::core::boot_state::failed && !b.smbus.pending)) return 1;
-    b.reset(); if (!check(b.smc.boot == XBOX::SMC::core::boot_state::waiting_ram && !b.smc.response_submitted)) return 1;
+    if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::smc_boot && b.smbus.smc.boot == XBOX::SMC::core::boot_state::timed_out)) return 1;
+    setup(); b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true; b.advance_devices(0);
+    report_start(false, 0x20, 0x41); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x21, 0x7d); b.advance_devices(b.smbus.io.due);
+    if (!check(b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::failed && !b.smbus.io.pending)) return 1;
+    b.reset(); if (!check(b.smbus.smc.boot == XBOX::SMC::core::boot_state::waiting_ram && !b.smbus.smc.response_submitted)) return 1;
     // IRQ11 is a routed level, separate from SCI; W1C deasserts only the host source.
     const auto irq_setup = [&] {
         setup();
@@ -1661,8 +1661,8 @@ i32 smbus_test() {
     const auto irq = [&] { return static_cast<bool>(b.pic[1].level & 8); };
     irq_setup();
     b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 1, 1); b.write_io(0xc002, 0x1a, 1);
-    const auto irq_due = b.smbus.due;
-    if (!check(b.smbus.pending && b.read_io(0xc002, 1) == 0x12 && !irq() && !b.stopped.valid)) return 1;
+    const auto irq_due = b.smbus.io.due;
+    if (!check(b.smbus.io.pending && b.read_io(0xc002, 1) == 0x12 && !irq() && !b.stopped.valid)) return 1;
     b.advance_devices(irq_due - 1);
     if (!check(b.read_io(0xc000, 1) == 8 && !irq())) return 1;
     b.advance_devices(irq_due);
@@ -1675,7 +1675,7 @@ i32 smbus_test() {
     b.write_io(0xc002, 2, 1);
     if (!check(!irq() && b.read_io(0xc000, 1) == 0x10 && !b.read_io(0x8028, 2))) return 1;
     b.write_io(0xc002, 0x12, 1);
-    if (!check(irq() && b.smbus.transactions == 1 && !b.smbus.pending)) return 1;
+    if (!check(irq() && b.smbus.io.transactions == 1 && !b.smbus.io.pending)) return 1;
     b.write_io(0xcf8, 0x80000864, 4); b.write_io(0xcfd, 13, 1);
     if (!check(!irq() && (b.pic[1].level & 0x20))) return 1;
     // BAR decode changes do not clear a live device interrupt.
@@ -1683,29 +1683,29 @@ i32 smbus_test() {
     pci(0x14, 0xd001); pci(4, 1); b.write_io(0xd000, 0x10, 2);
     if (!check(!(b.pic[1].level & 0x20) && !b.read_io(0x8028, 2))) return 1;
     b.advance_devices(irq_due + 100000);
-    if (!check(b.smbus.transactions == 1 && !b.smbus.pending)) return 1;
+    if (!check(b.smbus.io.transactions == 1 && !b.smbus.io.pending)) return 1;
     // Every terminal status is gated.
     for (u8 status : {1, 2, 4, 8, 0x10, 0x20}) {
-        irq_setup(); b.smbus.status = status;
+        irq_setup(); b.smbus.io.status = status;
         b.write_io(0xc002, 0x10, 1);
         if (!check(irq() == (status != 8))) return 1;
         b.write_io(0xc000, status, 1);
         if (!check(!irq() && b.read_io(0xc000, 1) == (status == 8 ? 8 : 0))) return 1;
     }
     irq_setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0x1a, 1);
-    b.advance_devices(b.smbus.due);
-    if (!check(irq() && b.smbus.status == 4 && b.smbus.transactions == 1)) return 1;
+    b.advance_devices(b.smbus.io.due);
+    if (!check(irq() && b.smbus.io.status == 4 && b.smbus.io.transactions == 1)) return 1;
     irq_setup(); b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 1, 1); b.write_io(0xc002, 0x1a, 1);
-    const auto abort_due = b.smbus.due; b.write_io(0xc002, 0x32, 1);
-    if (!check(irq() && b.smbus.status == 1 && !b.smbus.pending && b.smbus.control == 0x12)) return 1;
+    const auto abort_due = b.smbus.io.due; b.write_io(0xc002, 0x32, 1);
+    if (!check(irq() && b.smbus.io.status == 1 && !b.smbus.io.pending && b.smbus.io.control == 0x12)) return 1;
     b.write_io(0xc000, 1, 1); b.advance_devices(abort_due);
-    if (!check(!irq() && !b.smbus.transactions)) return 1;
+    if (!check(!irq() && !b.smbus.io.transactions)) return 1;
     irq_setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0xa, 1);
-    b.advance_devices(b.smbus.due);
-    if (!check(!irq() && b.smbus.status == 4)) return 1;
+    b.advance_devices(b.smbus.io.due);
+    if (!check(!irq() && b.smbus.io.status == 4)) return 1;
     b.write_io(0xc002, 0x10, 1);
-    if (!check(irq() && !b.smbus.pending)) return 1;
-    b.reset(); if (!check(!b.device_irqs.IF && !b.smbus.control && !b.smbus.status)) return 1;
+    if (!check(irq() && !b.smbus.io.pending)) return 1;
+    b.reset(); if (!check(!b.device_irqs.IF && !b.smbus.io.control && !b.smbus.io.status)) return 1;
     // Cable sense is physical board input, not writable SMC register storage.
     for (u8 pins = 0; pins < 8; ++pins) {
         XBOX::SMC::core smc; smc.av_pins = pins; u8 result = 0xff;
@@ -1715,12 +1715,12 @@ i32 smbus_test() {
     }
     irq_setup(); b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 4, 1);
     b.write_io(0xc006, 0xabcd, 2); b.write_io(0xc002, 0x1a, 1);
-    const auto av_due = b.smbus.due; b.advance_devices(av_due - 1);
-    if (!check(b.smbus.pending && b.smbus.data == 0xabcd && !irq())) return 1;
+    const auto av_due = b.smbus.io.due; b.advance_devices(av_due - 1);
+    if (!check(b.smbus.io.pending && b.smbus.io.data == 0xabcd && !irq())) return 1;
     b.advance_devices(av_due);
-    if (!check(!b.stopped.valid && !b.smbus.pending && b.smbus.data == 0xab06 &&
-              b.smbus.status == 0x10 && irq())) return 1;
-    b.reset(); if (!check(b.smc.av_pins == 6)) return 1;
+    if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.data == 0xab06 &&
+              b.smbus.io.status == 0x10 && irq())) return 1;
+    b.reset(); if (!check(b.smbus.smc.av_pins == 6)) return 1;
     for (u32 value = 0; value < 256; ++value) {
         XBOX::SMC::core smc; smc.interrupt_reasons = value; u8 data = 0xff;
         if (!check(smc.transfer(true, 0x11, data) && data == value && !smc.interrupt_reasons)) return 1;
@@ -1729,26 +1729,26 @@ i32 smbus_test() {
         data = 0; if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
         data = 0; if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
     }
-    irq_setup(); b.smc.interrupt_reasons = 0x28; b.latch_pm_event(2);
+    irq_setup(); b.smbus.smc.interrupt_reasons = 0x28; b.latch_pm_event(2);
     b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 0x11, 1); b.write_io(0xc002, 0x1a, 1);
-    b.advance_devices(b.smbus.due - 1);
-    if (!check(b.smc.interrupt_reasons == 0x28 && !irq())) return 1;
-    b.write_io(0xc002, 0x22, 1); b.advance_devices(b.smbus.due);
-    if (!check(b.smc.interrupt_reasons == 0x28 && !b.smbus.transactions)) return 1;
-    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0x1a, 1); b.advance_devices(b.smbus.due);
-    if (!check(b.smbus.data == 0x28 && !b.smc.interrupt_reasons && irq() &&
+    b.advance_devices(b.smbus.io.due - 1);
+    if (!check(b.smbus.smc.interrupt_reasons == 0x28 && !irq())) return 1;
+    b.write_io(0xc002, 0x22, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(b.smbus.smc.interrupt_reasons == 0x28 && !b.smbus.io.transactions)) return 1;
+    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0x1a, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(b.smbus.io.data == 0x28 && !b.smbus.smc.interrupt_reasons && irq() &&
               b.read_io(0x8020, 2) == 2)) return 1;
     // Device reason, host completion, and ACPI event are independent latches.
     b.write_io(0xc000, 0x10, 1);
     if (!check(!irq() && b.read_io(0x8020, 2) == 2)) return 1;
     b.write_io(0xc004, 0x20, 1); b.write_io(0xc008, 0x1b, 1); b.write_io(0xc006, 0xa5, 1);
-    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.due - 1);
-    if (!check(!b.smc.scratch)) return 1;
-    b.write_io(0xc002, 0x22, 1); b.advance_devices(b.smbus.due);
-    if (!check(!b.smc.scratch)) return 1;
-    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.due);
-    if (!check(b.smc.scratch == 0xa5 && !b.stopped.valid)) return 1;
-    b.reset(); if (!check(!b.smc.scratch && !b.smc.interrupt_reasons)) return 1;
+    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due - 1);
+    if (!check(!b.smbus.smc.scratch)) return 1;
+    b.write_io(0xc002, 0x22, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.smbus.smc.scratch)) return 1;
+    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(b.smbus.smc.scratch == 0xa5 && !b.stopped.valid)) return 1;
+    b.reset(); if (!check(!b.smbus.smc.scratch && !b.smbus.smc.interrupt_reasons)) return 1;
     // Retail P01 tests only bit0 of command0B. The request is committed at
     // SMBus completion, never at START or on an aborted transaction.
     for (u32 value = 0; value < 256; ++value) {
@@ -1757,13 +1757,13 @@ i32 smbus_test() {
     }
     irq_setup(); b.write_io(0xc004, 0x20, 1); b.write_io(0xc008, 0x0b, 1);
     b.write_io(0xc006, 0, 1); b.write_io(0xc002, 0x1a, 1);
-    const auto clamp_due = b.smbus.due; b.advance_devices(clamp_due - 1);
-    if (!check(b.smc.audio_clamp_requested && !irq())) return 1;
+    const auto clamp_due = b.smbus.io.due; b.advance_devices(clamp_due - 1);
+    if (!check(b.smbus.smc.audio_clamp_requested && !irq())) return 1;
     b.write_io(0xc002, 0x22, 1); b.advance_devices(clamp_due);
-    if (!check(b.smc.audio_clamp_requested && !b.smbus.transactions)) return 1;
-    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0x1a, 1); b.advance_devices(b.smbus.due);
-    if (!check(!b.smc.audio_clamp_requested && irq() && !b.stopped.valid)) return 1;
-    b.reset(); if (!check(b.smc.audio_clamp_requested)) return 1;
+    if (!check(b.smbus.smc.audio_clamp_requested && !b.smbus.io.transactions)) return 1;
+    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0x1a, 1); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.smbus.smc.audio_clamp_requested && irq() && !b.stopped.valid)) return 1;
+    b.reset(); if (!check(b.smbus.smc.audio_clamp_requested)) return 1;
     // Command 02h takes a value, not a bitfield: 01h reset, 40h power cycle, 80h power off.
     // A reset keeps the scratch register, a power cycle clears it.
     for (u32 value = 0; value < 256; ++value) {
@@ -1772,14 +1772,14 @@ i32 smbus_test() {
         if (!check(smc.transfer(false, 0x02, data) == known && smc.power_request == (known ? value : 0))) return 1;
     }
     for (const u8 request : {XBOX::SMC::core::power_reset, XBOX::SMC::core::power_cycle, XBOX::SMC::core::power_off}) {
-        setup(); report_start(false, 0x1b, 0x05); b.advance_devices(b.smbus.due);
-        report_start(false, 0x02, request); b.advance_devices(b.smbus.due);
-        if (!check(!b.stopped.valid && b.smc.power_request == request && b.smbus.transactions == 2)) return 1;
+        setup(); report_start(false, 0x1b, 0x05); b.advance_devices(b.smbus.io.due);
+        report_start(false, 0x02, request); b.advance_devices(b.smbus.io.due);
+        if (!check(!b.stopped.valid && b.smbus.smc.power_request == request && b.smbus.io.transactions == 2)) return 1;
         b.apply_power_request();
         framevars vars; b.get_framevars(vars);
         const bool off = request == XBOX::SMC::core::power_off;
-        if (!check(!b.smc.power_request && vars.power_off_requested == off && b.smbus.transactions == (off ? 2u : 0u) &&
-                  b.smc.scratch == (request == XBOX::SMC::core::power_cycle ? 0 : 5))) return 1;
+        if (!check(!b.smbus.smc.power_request && vars.power_off_requested == off && b.smbus.io.transactions == (off ? 2u : 0u) &&
+                  b.smbus.smc.scratch == (request == XBOX::SMC::core::power_cycle ? 0 : 5))) return 1;
         b.reset(); b.get_framevars(vars);
         if (!check(!vars.power_off_requested)) return 1;
     }
@@ -1804,27 +1804,27 @@ i32 smbus_test() {
     }
     // The tray opens, the kernel answers 0Dh 08h, and the board restarts with the tray still open
     // and the scratch register kept.
-    setup(); report_start(false, 0x19, 0x00); b.advance_devices(b.smbus.due);
-    report_start(false, 0x1b, 0x04); b.advance_devices(b.smbus.due);
-    b.master_cycles = b.smbus.due;
+    setup(); report_start(false, 0x19, 0x00); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x1b, 0x04); b.advance_devices(b.smbus.io.due);
+    b.master_cycles = b.smbus.io.due;
     b.move_tray(true);
-    if (!check(!b.stopped.valid && b.smc.tray_open && b.smc.eject_reset_held &&
-              (b.smc.interrupt_reasons & XBOX::SMC::core::reason_tray_opening))) return 1;
-    report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.power_request == XBOX::SMC::core::power_reset)) return 1;
+    if (!check(!b.stopped.valid && b.smbus.smc.tray_open && b.smbus.smc.eject_reset_held &&
+              (b.smbus.smc.interrupt_reasons & XBOX::SMC::core::reason_tray_opening))) return 1;
+    report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.power_request == XBOX::SMC::core::power_reset)) return 1;
     b.apply_power_request();
-    if (!check(!b.master_cycles && !b.smbus.transactions && b.smc.tray_open && b.ata.optical.tray_open &&
-              b.smc.scratch == 4 && !b.smc.eject_reset_held && !b.smc.power_request)) return 1;
+    if (!check(!b.master_cycles && !b.smbus.io.transactions && b.smbus.smc.tray_open && b.ata.optical.tray_open &&
+              b.smbus.smc.scratch == 4 && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
     // The dashboard's setting: the tray opens and nothing is held.
-    setup(); report_start(false, 0x19, 0x01); b.advance_devices(b.smbus.due);
-    b.master_cycles = b.smbus.due;
+    setup(); report_start(false, 0x19, 0x01); b.advance_devices(b.smbus.io.due);
+    b.master_cycles = b.smbus.io.due;
     b.move_tray(false); b.move_tray(true);
-    report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.due);
-    if (!check(!b.stopped.valid && b.smc.tray_open && !b.smc.eject_reset_held && !b.smc.power_request)) return 1;
+    report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.io.due);
+    if (!check(!b.stopped.valid && b.smbus.smc.tray_open && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
     // Port CF9: the kernel's reboot writes 0Eh after the SMC's 02h 01h; the kind bits read back,
     // and RST_CPU restarts the board, keeping the SMC's scratch register.
-    setup(); report_start(false, 0x1b, 0x05); b.advance_devices(b.smbus.due);
-    b.master_cycles = b.smbus.due;
+    setup(); report_start(false, 0x1b, 0x05); b.advance_devices(b.smbus.io.due);
+    b.master_cycles = b.smbus.io.due;
     b.write_io(0xcf9, 0x0a, 1);
     if (!check(!b.stopped.valid && b.read_io(0xcf9, 1) == 0x0a && b.master_cycles)) return 1;
     b.apply_power_request();
@@ -1832,7 +1832,7 @@ i32 smbus_test() {
     b.write_io(0xcf9, 0x0e, 1);
     if (!check(!b.stopped.valid)) return 1;
     b.apply_power_request();
-    if (!check(!b.master_cycles && b.smc.scratch == 5 && !b.read_io(0xcf9, 1))) return 1;
+    if (!check(!b.master_cycles && b.smbus.smc.scratch == 5 && !b.read_io(0xcf9, 1))) return 1;
     b.master_cycles = 1; b.apply_power_request();
     if (!check(b.master_cycles == 1)) return 1;
     std::printf("Xbox SMBus checks=%u PASS\n", checks); return 0;
@@ -2141,7 +2141,7 @@ i32 io_clock_test(bool native) {
         board.run_cycles(10'000'000);
         return board.stopped.valid?1:0;
     }, &t);
-    const u64 due = b->smbus.due, transactions = b->smbus.transactions;
+    const u64 due = b->smbus.io.due, transactions = b->smbus.io.transactions;
     const auto entries = cpu.native_debug().entries_native;
     const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
     const bool good = !status && shutdown && transactions == 1 && due == io_clock_test_due && (!native || entries);
@@ -2504,20 +2504,20 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
     const auto *flags = X86::host_mmu::mapping_flags();
     bool good = first_good && !status && !b->stopped.valid && low == 10000 && high == 10000 &&
         (flags[0xa0] & 2) && (flags[0x110] & 2) && (!native || debug.entries_native > 0) &&
-        (!smbus || (!b->smbus.pending && b->smbus.status == 4 && b->smbus.transactions == 1 &&
-                    b->smbus.completed_at >= b->smbus.due && b->smbus.completed_at - b->smbus.due < 5000));
+        (!smbus || (!b->smbus.io.pending && b->smbus.io.status == 4 && b->smbus.io.transactions == 1 &&
+                    b->smbus.io.completed_at >= b->smbus.io.due && b->smbus.io.completed_at - b->smbus.io.due < 5000));
     if (smbus) std::printf("Xbox non-polling SMBus native=%u transactions=%llu status=%02x pending=%u %s\n",
-        native, static_cast<unsigned long long>(b->smbus.transactions), b->smbus.status, b->smbus.pending, good ? "PASS" : "FAIL");
+        native, static_cast<unsigned long long>(b->smbus.io.transactions), b->smbus.io.status, b->smbus.io.pending, good ? "PASS" : "FAIL");
     std::printf("Xbox aperture native=%u low=%u high=%u write-aliases=%u/%u native-entries=%llu %s\n",
         native, low, high, flags[0xa0], flags[0x110], static_cast<unsigned long long>(debug.entries_native), good ? "PASS" : "FAIL");
     if (smbus && good) {
-        b->smc.ram_report_submitted = b->smc.ram_report_passed = true;
+        b->smbus.smc.ram_report_submitted = b->smbus.smc.ram_report_passed = true;
         b->advance_devices(b->master_cycles);
-        const u64 due = b->smc.challenge_due = b->master_cycles + 10'000;
+        const u64 due = b->smbus.smc.challenge_due = b->master_cycles + 10'000;
         c.budget = 100'000;
         const i32 timeout_status = el1::enter(payload, &c);
         good = !timeout_status && b->stopped.valid && b->stopped.kind == XBOX::access_kind::smc_boot &&
-            b->smc.boot == XBOX::SMC::core::boot_state::timed_out &&
+            b->smbus.smc.boot == XBOX::SMC::core::boot_state::timed_out &&
             b->master_cycles >= due && b->master_cycles - due < 5000;
         std::printf("Xbox non-polling SMC watchdog native=%u lateness=%llu %s\n", native,
             static_cast<unsigned long long>(b->master_cycles - due), good ? "PASS" : "FAIL");
@@ -2813,7 +2813,7 @@ int main(int argc, char **argv) {
         if (test) { result = self_test(chain_test, native); return; }
         auto b = std::make_unique<XBOX::core>(system_config{});
         if (!b->load_firmware(bios, mcpx)) { result = 2; return; }
-        if (!console_eeprom.empty() && !b->eeprom.load(console_eeprom)) { result = 2; return; }
+        if (!console_eeprom.empty() && !b->smbus.eeprom.load(console_eeprom)) { result = 2; return; }
         if (!dolby_image.empty() && !b->apu.ep.load_encoder_rom(dolby_image)) { result = 2; return; }
         std::string media_error;
         if (!hdd_path.empty()) {
@@ -2897,7 +2897,7 @@ int main(int argc, char **argv) {
             }
         }
 #endif
-        b->eeprom.advance(b->master_cycles);
+        b->smbus.eeprom.advance(b->master_cycles);
         dump(*b);
         if (!el1::shutdown()) result = 1;
         if (!step) el1::remove_pc_memory();

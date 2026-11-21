@@ -233,7 +233,7 @@ int pic_payload(void *ptr) {
         b.pm_deadline()>b.master_cycles,
         "PM deadline wakes HLT once, guest acks event, IRET resumes after HLT"))return 1;
     const auto configure_smbus=[&] {
-        b.smbus={};
+        b.smbus.io={};
         b.write_io(0xcf8,0x80000914,4);b.write_io(0xcfc,0xc001,4);
         b.write_io(0xcf8,0x80000904,4);b.write_io(0xcfc,1,2);
         b.write_io(0xcf8,0x80000864,4);b.write_io(0xcfd,11,1);
@@ -244,22 +244,22 @@ int pic_payload(void *ptr) {
     };
     setup(0x1a600);configure_smbus();
     b.write_io(0xc002,0xa,1);
-    b.skip_board_time(b.smbus.due);b.advance_devices(b.master_cycles);
+    b.skip_board_time(b.smbus.io.due);b.advance_devices(b.master_cycles);
     cpu.regs.F.IF=1;b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a611 && get(0x0c)==0xdeadbeef && get(0x18)==0xdeadbeef &&
-        get(0x1c)==0x10 && !b.smbus.status && !(b.pic[1].level&8) && !b.stopped.valid,
+        get(0x1c)==0x10 && !b.smbus.io.status && !(b.pic[1].level&8) && !b.stopped.valid,
         "SMBus unmask interrupts at the block end; guest reads and clears completion"))return 1;
     setup(0x1a300,false);configure_smbus();b.write_io(0xc002,0x1a,1);
-    const u64 transfer_due=b.smbus.due;b.run_cycles(50'000);
-    if(!check(cpu.halted && !get(0) && b.smbus.pending && !b.smbus.transactions,
+    const u64 transfer_due=b.smbus.io.due;b.run_cycles(50'000);
+    if(!check(cpu.halted && !get(0) && b.smbus.io.pending && !b.smbus.io.transactions,
         "HLT waits for in-flight SMBus transfer"))return 1;
     b.run_cycles(transfer_due-b.master_cycles+100'000);
     if(!check(get(0)==1 && get(4)==0x1a302 && get(0x10)==1 && get(0x1c)==0x10 &&
-        cpu.halted && cpu.regs.EIP==0x1a309 && !b.stopped.valid && !b.smbus.pending &&
-        !b.smbus.status && b.smbus.transactions==1 && b.smbus.completed_at==transfer_due,
+        cpu.halted && cpu.regs.EIP==0x1a309 && !b.stopped.valid && !b.smbus.io.pending &&
+        !b.smbus.io.status && b.smbus.io.transactions==1 && b.smbus.io.completed_at==transfer_due,
         "SMBus deadline wakes HLT, handler acks completion and IRET resumes"))return 1;
     b.run_cycles(100'000);
-    if(!check(get(0)==1 && cpu.halted && b.smbus.transactions==1,
+    if(!check(get(0)==1 && cpu.halted && b.smbus.io.transactions==1,
         "completed SMBus request creates no repeated callbacks or IRQs"))return 1;
     return 0;
 }

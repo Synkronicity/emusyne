@@ -25,10 +25,10 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
         return usb_pci[unit].read(unit, offset, value);
     }
     if (function == 0x900) {
-        if (offset >= 0x10 && offset <= 0x18) { value = smbus_pci.bars[(offset - 0x10) / 4]; return true; }
+        if (offset >= 0x10 && offset <= 0x18) { value = smbus.pci.bars[(offset - 0x10) / 4]; return true; }
         switch (offset) {
             case 0x00: value = 0x01b410de; return true;
-            case 0x04: value = smbus_pci.command; return true;
+            case 0x04: value = smbus.pci.command; return true;
             case 0x08: value = 0x0c0500b1; return true;
             case 0x0c: value = 0x00800000; return true;
             case 0x1c: case 0x20: case 0x24: case 0x30: value = 0; return true;
@@ -128,13 +128,13 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
     if (function == 0x900) {
         if (offset >= 0x10 && offset <= 0x18) {
             const u32 n = (offset - 0x10) / 4;
-            smbus_pci.bars[n] = (merge(smbus_pci.bars[n]) & (n == 2 ? 0xffffffe0 : 0xfffffff0)) | 1;
+            smbus.pci.bars[n] = (merge(smbus.pci.bars[n]) & (n == 2 ? 0xffffffe0 : 0xfffffff0)) | 1;
             return true;
         }
         switch (offset) {
             case 0x04:
                 if (value & mask & ~7u) return false;
-                smbus_pci.command = merge(smbus_pci.command); return true;
+                smbus.pci.command = merge(smbus.pci.command); return true;
             case 0x00: case 0x08: case 0x0c:
             case 0x1c: case 0x20: case 0x24: case 0x30: return true;
             default: return false;

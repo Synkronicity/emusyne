@@ -45,32 +45,32 @@ int eeprom_test() {
 
     auto board=std::make_unique<XBOX::core>(system_config{});auto &b=*board;
     const auto pci=[&](u32 reg,u32 value){b.write_io(0xcf8,0x80000900|reg,4);b.write_io(0xcfc,value,4);};
-    const auto setup=[&]{b.reset();b.eeprom.load(image);pci(0x14,0xc001);pci(4,1);};
+    const auto setup=[&]{b.reset();b.smbus.eeprom.load(image);pci(0x14,0xc001);pci(4,1);};
     const auto transfer=[&](bool read,u8 type,u8 offset,u16 value) {
         b.write_io(0xc000,0x37,1);b.write_io(0xc004,read?0xa9:0xa8,1);
         b.write_io(0xc008,offset,1);b.write_io(0xc006,value,2);b.write_io(0xc002,0x18|type,1);
     };
     setup();transfer(true,3,255,0x1234);
-    const u64 read_due=b.smbus.due;
-    b.advance_devices(read_due-1);check(b.smbus.pending && b.smbus.data==0x1234,"host cannot read before bus completion");
+    const u64 read_due=b.smbus.io.due;
+    b.advance_devices(read_due-1);check(b.smbus.io.pending && b.smbus.io.data==0x1234,"host cannot read before bus completion");
     b.advance_devices(read_due);
-    check(!b.stopped.valid && !b.smbus.pending && b.smbus.status==0x10 &&
-          b.smbus.data==(image[255]|(u16(image[0])<<8)) &&
+    check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.status==0x10 &&
+          b.smbus.io.data==(image[255]|(u16(image[0])<<8)) &&
           (b.device_irqs.IF&(1u<<unsigned(XBOX::core::irq_source::smbus))),"EEPROM word completion drives host IRQ");
-    setup();transfer(false,3,7,0x1234);const u64 abort_due=b.smbus.due;
+    setup();transfer(false,3,7,0x1234);const u64 abort_due=b.smbus.io.due;
     b.write_io(0xc002,0x33,1);b.advance_devices(abort_due);
-    check(b.eeprom.bytes==image && !b.eeprom.program.count && !b.smbus.transactions,"host abort never issues device write");
-    setup();transfer(false,3,7,0x1234);b.master_cycles=b.smbus.due;b.advance_devices(b.master_cycles);
-    const u64 write_due=b.eeprom.program.due;
-    check(b.smbus.status==0x10 && b.eeprom.program.count==2 && b.eeprom.bytes==image,"host completes before EEPROM finishes programming");
-    transfer(true,3,7,0x4321);b.master_cycles=b.smbus.due;b.advance_devices(b.master_cycles);
-    check(b.smbus.status==4 && b.smbus.data==0x4321 && !b.stopped.valid,"busy EEPROM NACK becomes host protocol error");
-    b.master_cycles=write_due;transfer(true,3,7,0);b.master_cycles=b.smbus.due;b.advance_devices(b.master_cycles);
-    check(b.smbus.status==0x10 && b.smbus.data==(0x34|(u16(image[8])<<8)) && b.eeprom.bytes[0]==0x12,
+    check(b.smbus.eeprom.bytes==image && !b.smbus.eeprom.program.count && !b.smbus.io.transactions,"host abort never issues device write");
+    setup();transfer(false,3,7,0x1234);b.master_cycles=b.smbus.io.due;b.advance_devices(b.master_cycles);
+    const u64 write_due=b.smbus.eeprom.program.due;
+    check(b.smbus.io.status==0x10 && b.smbus.eeprom.program.count==2 && b.smbus.eeprom.bytes==image,"host completes before EEPROM finishes programming");
+    transfer(true,3,7,0x4321);b.master_cycles=b.smbus.io.due;b.advance_devices(b.master_cycles);
+    check(b.smbus.io.status==4 && b.smbus.io.data==0x4321 && !b.stopped.valid,"busy EEPROM NACK becomes host protocol error");
+    b.master_cycles=write_due;transfer(true,3,7,0);b.master_cycles=b.smbus.io.due;b.advance_devices(b.master_cycles);
+    check(b.smbus.io.status==0x10 && b.smbus.io.data==(0x34|(u16(image[8])<<8)) && b.smbus.eeprom.bytes[0]==0x12,
           "ready read increments across page despite write page wrap");
-    b.reset();check(b.eeprom.loaded && b.eeprom.bytes[7]==0x34 && b.eeprom.bytes[0]==0x12,"board reset preserves programmed contents");
-    setup();b.eeprom={};transfer(true,3,0,0);b.advance_devices(b.smbus.due);
-    check(b.stopped.valid && b.stopped.kind==XBOX::access_kind::device_transfer && !(b.smbus.status&0x10),"missing image stops without false completion");
+    b.reset();check(b.smbus.eeprom.loaded && b.smbus.eeprom.bytes[7]==0x34 && b.smbus.eeprom.bytes[0]==0x12,"board reset preserves programmed contents");
+    setup();b.smbus.eeprom={};transfer(true,3,0,0);b.advance_devices(b.smbus.io.due);
+    check(b.stopped.valid && b.stopped.kind==XBOX::access_kind::device_transfer && !(b.smbus.io.status&0x10),"missing image stops without false completion");
 
     // The dashboard's console settings (XBOX::apply_console_settings), where the 4034 dashboard
     // writes them, the user section's checksum kept.
@@ -229,7 +229,7 @@ int eeprom_test() {
     {
         std::array<u8,machine_nvram::file_bytes> record{};
         auto first=std::make_unique<XBOX::core>(system_config{});
-        first->eeprom.load(image);
+        first->smbus.eeprom.load(image);
         std::array<u8,256> cmos{};
         std::copy(first->rtc.chip.ram,first->rtc.chip.ram+256,cmos.begin());
         first->nvram_record=record.data();first->bind_machine_nvram();
@@ -239,7 +239,7 @@ int eeprom_test() {
               "a new NVRAM record takes the loaded EEPROM and the board's CMOS");
         check(first->rtc.chip.ram==machine_nvram::bytes(record.data())+256,"the CMOS is the record's own bytes");
         first->rtc.chip.ram[0x20]=0x5a;
-        first->eeprom.bytes[0x70]^=0xff;first->eeprom.dirty=true;first->publish_eeprom();
+        first->smbus.eeprom.bytes[0x70]^=0xff;first->smbus.eeprom.dirty=true;first->publish_eeprom();
         check(machine_nvram::bytes(record.data())[0x70]==u8(image[0x70]^0xff) &&
               machine_nvram::bytes(record.data())[256+0x20]==0x5a,"EEPROM and CMOS writes reach the record");
         first->release_machine_nvram();
@@ -247,9 +247,9 @@ int eeprom_test() {
               "released, the board keeps the CMOS it had");
         first.reset();
         auto second=std::make_unique<XBOX::core>(system_config{});
-        second->eeprom.load(XBOX::default_eeprom());
+        second->smbus.eeprom.load(XBOX::default_eeprom());
         second->nvram_record=record.data();second->bind_machine_nvram();
-        check(second->eeprom.bytes[0x70]==u8(image[0x70]^0xff) && std::equal(image.begin()+0x71,image.end(),second->eeprom.bytes.begin()+0x71) &&
+        check(second->smbus.eeprom.bytes[0x70]==u8(image[0x70]^0xff) && std::equal(image.begin()+0x71,image.end(),second->smbus.eeprom.bytes.begin()+0x71) &&
               second->rtc.chip.ram[0x20]==0x5a,"a kept record's EEPROM and CMOS win over the firmware folder's");
         second->release_machine_nvram();
         std::array<u8,machine_nvram::file_bytes> unloaded{};

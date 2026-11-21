@@ -358,8 +358,8 @@ u32 core::read_io(u16 port, u8 width) {
     else if (pm_decodes(port, width)) {
         if (!pm_read(port & 0xff, width, value)) fail(access_kind::io_read, port, 0, width);
     }
-    else if (smbus_region(port, width) >= 0) {
-        if (!smbus_read(port, width, value)) fail(access_kind::io_read, port, 0, width);
+    else if (smbus.decoded_bar(port, width) >= 0) {
+        if (!smbus.read(port, width, value)) fail(access_kind::io_read, port, 0, width);
     }
     else if (width == 1 && uart_decodes(port)) value = uart.read(port & 7);
     // 80C0: the kernel samples bit5 during display init; its default bus read is FF.
@@ -438,8 +438,8 @@ void core::write_io(u16 port, u32 value, u8 width) {
 #endif
         return;
     }
-    if (smbus_region(port, width) >= 0) {
-        if (!smbus_write(port, width, value)) fail(access_kind::io_write, port, value, width);
+    if (smbus.decoded_bar(port, width) >= 0) {
+        if (!smbus.write(port, width, value)) fail(access_kind::io_write, port, value, width);
         return;
     }
     if (width == 1 && uart_decodes(port)) { uart.write(port & 7, value); return; }

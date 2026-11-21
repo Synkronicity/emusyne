@@ -384,12 +384,12 @@ void core::load_BIOS(multi_file_set &files) {
         else if (!std::strcmp(file.name, "eeprom.bin")) { console = bytes; console_supplied = true; }
         else if (!std::strcmp(file.name, "dolby_ep.bin")) { encoder = bytes; encoder_supplied = true; }
     }
-    eeprom = {};
+    smbus.eeprom = {};
     eeprom_from_file = console_supplied;
-    if (console_supplied && !eeprom.load(console)) { firmware_ready = false; return; }
+    if (console_supplied && !smbus.eeprom.load(console)) { firmware_ready = false; return; }
     if (!console_supplied) {
         const auto made = default_eeprom();
-        eeprom.load(made);
+        smbus.eeprom.load(made);
     }
     bind_machine_nvram();
     if (encoder_supplied && !apu.ep.load_encoder_rom(encoder)) { firmware_ready = false; return; }
@@ -403,11 +403,11 @@ void core::bind_machine_nvram() {
     if (!record) return;
     u8 *slot = machine_nvram::bytes(record);
     const u64 stored = machine_nvram::stored(record);
-    if (stored >= nvram_cmos) eeprom.load({slot + nvram_eeprom, eeprom.bytes.size()});
-    else if (!eeprom.loaded) return;
+    if (stored >= nvram_cmos) smbus.eeprom.load({slot + nvram_eeprom, smbus.eeprom.bytes.size()});
+    else if (!smbus.eeprom.loaded) return;
     if (stored < nvram_bytes) {
         std::array<u8, nvram_bytes> bytes{};
-        std::copy(eeprom.bytes.begin(), eeprom.bytes.end(), bytes.begin() + nvram_eeprom);
+        std::copy(smbus.eeprom.bytes.begin(), smbus.eeprom.bytes.end(), bytes.begin() + nvram_eeprom);
         std::copy(rtc.chip.ram, rtc.chip.ram + sizeof rtc.chip.ram_internal, bytes.begin() + nvram_cmos);
         machine_nvram::store(record, bytes);
         std::fprintf(stderr, "Xbox machine: its EEPROM and CMOS are kept beside its disk from now on, starting from %s\n",
@@ -427,10 +427,10 @@ void core::release_machine_nvram() {
 }
 
 void core::publish_eeprom() {
-    if (!eeprom.dirty) return;
+    if (!smbus.eeprom.dirty) return;
     if (nvram_record && machine_nvram::stored(nvram_record) >= nvram_cmos)
-        std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, eeprom.bytes.data(), eeprom.bytes.size());
-    eeprom.dirty = false;
+        std::memcpy(machine_nvram::bytes(nvram_record) + nvram_eeprom, smbus.eeprom.bytes.data(), smbus.eeprom.bytes.size());
+    smbus.eeprom.dirty = false;
 }
 
 namespace {
@@ -506,7 +506,7 @@ bool core::set_current_rtc_epoch(i64 epoch) {
 void core::reset() {
     dsps_off = dsp_off_request.load(std::memory_order_relaxed);
     dsp_held = {};
-    eeprom.rebase_clock(master_cycles);
+    smbus.eeprom.rebase_clock(master_cycles);
     publish_eeprom();
     apply_console_options(); // the kernel reads the EEPROM as it boots
     cpu.reset();
@@ -554,7 +554,7 @@ void core::reset() {
     dram_pci = {};
     usb_pci = {};
     for (auto &controller : usb) controller.reset();
-    smbus_pci = {};
+    smbus.pci = {};
     kernel_watch = {};
     guest_exceptions = {};
     stuck_watch = {};
@@ -568,16 +568,16 @@ void core::reset() {
         apu_pci = {}; apu.reset();
         rebase_apu_thread();
     }
-    smbus = {};
+    smbus.io = {};
     gpu.reset();
-    encoder = {};
+    smbus.encoder = {};
     {
-        const bool tray_open = smc.tray_open; // mechanical: a reset leaves the tray where it is
-        smc = {};
-        smc.tray_open = tray_open;
+        const bool tray_open = smbus.smc.tray_open; // mechanical: a reset leaves the tray where it is
+        smbus.smc = {};
+        smbus.smc.tray_open = tray_open;
         smc_challenge_cpu = 0;
     }
-    smc.av_pins = av_pack; // the cable attached: 6 the standard composite cable (AVIP mode pins 110)
+    smbus.smc.av_pins = av_pack; // the cable attached: 6 the standard composite cable (AVIP mode pins 110)
     agp = {};
     host_agp = {}; gpu_agp = {};
     gpu_pci = {};
@@ -732,7 +732,7 @@ void core::option_changed(const char *key, i32 value) {
         av_pack = packs[value]; console_setting = true;
     }
     if (console_setting && !frames && !cpu_ticks) {
-        smc.av_pins = av_pack;
+        smbus.smc.av_pins = av_pack;
         apply_console_options();
     }
 }
@@ -753,9 +753,9 @@ void core::apply_console_options() {
         const u32 allowed = disc_regions.load(std::memory_order_relaxed);
         settings.region = allowed & 1 ? 1 : allowed & 2 ? 2 : allowed & 4                               ? 3 : 0;
     }
-    if (!eeprom.loaded || !apply_console_settings(eeprom.bytes, settings, host_zone_known ? &host_zone : nullptr))
+    if (!smbus.eeprom.loaded || !apply_console_settings(smbus.eeprom.bytes, settings, host_zone_known ? &host_zone : nullptr))
         return;
-    eeprom.dirty = true;
+    smbus.eeprom.dirty = true;
     publish_eeprom();
 }
 
@@ -853,7 +853,7 @@ void core::update_display_aspect() {
     // The HD modes (720p, 1080i: 1280 columns and more) are 16:9 whatever the setting; at 480 lines
     // it is EEPROM 94h bit 16, the dashboard's Widescreen.
     const bool widescreen = display.pixelometry.cols.visible >= 1280 ||
-        (eeprom.loaded && (eeprom.bytes[0x96] & 1) && disc_widescreen.load(std::memory_order_relaxed));
+        (smbus.eeprom.loaded && (smbus.eeprom.bytes[0x96] & 1) && disc_widescreen.load(std::memory_order_relaxed));
     const u32 width = widescreen ? 16 : 4;
     if (display.geometry.physical_aspect_ratio.width == width) return;
     display.set_physical_aspect(width, widescreen ? 9 : 3);
@@ -889,9 +889,9 @@ void core::apply_sse_exact_request() {
 }
 
 void core::apply_power_request() {
-    u8 request = smc.power_request;
+    u8 request = smbus.smc.power_request;
     if (!request && !reset_control_request) [[likely]] return;
-    smc.power_request = 0;
+    smbus.smc.power_request = 0;
     if (reset_control_request && !request) request = SMC::core::power_reset; // CF9: a reset
     reset_control_request = false;
     if (request == SMC::core::power_off) {
@@ -900,9 +900,9 @@ void core::apply_power_request() {
     }
     // The SMC runs on through a reset: its scratch register, the kernel's notes to the boot after
     // (the tray to open, the short animation, the dashboard to start), stays. A power cycle clears it.
-    const u8 scratch = smc.scratch;
+    const u8 scratch = smbus.smc.scratch;
     reset();
-    if (request == SMC::core::power_reset) smc.scratch = scratch;
+    if (request == SMC::core::power_reset) smbus.smc.scratch = scratch;
 }
 
 u32 core::finish_frame() {

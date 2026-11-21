@@ -31,7 +31,7 @@
 #include "xbox_net.h"
 #include "xbox_pit.h"
 #include "xbox_rtc.h"
-#include "xbox_smc.h"
+#include "xbox_smbus.h"
 #include "xbox_titles.h"
 #include "apu/audio_pci.h"
 #include "apu/xbox_aci.h"
@@ -159,7 +159,6 @@ struct core final : jsm_system {
     static constexpr std::array<std::string_view, 4> controller_port_ids{"controller.1", "controller.2", "controller.3", "controller.4"};
     std::array<USB::controller_port, 4> controller_ports{};
     bool populate_hardware_session(emulation_session &session, u64 root_device_id, session_error &error) override;
-    struct { std::array<u32, 3> bars{1, 1, 1}; u16 command{}; } smbus_pci;
     IDE::pci_config ide_pci;
     IDE::channel ata;
     NVNET::pci_config net_pci;
@@ -313,18 +312,7 @@ struct core final : jsm_system {
     u64 aci_event() const;
     void advance_apu_work(u64 now);
     bool net_memory_offset(u32 address, u32 width, u32 &offset) const;
-    struct {
-        u8 status{}, control{}, address{}, command{}, bar2_control{};
-        u16 data{};
-        bool bar2_written{}, pending{};
-        u64 due{}, transactions{}, completed_at{}, address_at{};
-        struct { u8 address{}, command{}, type{}; u16 data{}, port{}; } request;
-    } smbus;
-    static constexpr u64 smbus_bit_ticks = timing_hz / 100'000;
-    // SMBus Xcalibur video encoder: a 256-byte register file.
-    struct { std::array<u8, 256> registers{}; } encoder;
-    SMC::core smc;
-    eeprom_device eeprom;
+    SMBUS smbus{this};
 #if XBOX_BOOT_DIAG
     // What the boot's wait loops poll: the notifier at 3FB3000h, PFIFO GET at FD0032A4h
     // and FD800044h.
@@ -356,7 +344,6 @@ struct core final : jsm_system {
     void advance_devices(u64 now);
     void advance_devices_to(u64 now);
     [[nodiscard]] u64 device_deadline() const;
-    void complete_smbus(u64 now);
     AGP::bridge agp;
     AGP::port host_agp, gpu_agp;
     NV2A::pci_config gpu_pci;
@@ -515,6 +502,7 @@ struct core final : jsm_system {
     u64 frame_event_at{};
     static constexpr u64 frame_cycles = timing_hz / 60;
     stop_record stopped{};
+    void fail(access_kind kind, u32 address, u32 value, u8 width);
     struct { physical_io_device chassis{}, display{}, audio{}, optical_drive{}, hard_disk{}, rtc{}; } pios;
 #if XBOX_BOOT_DIAG
     boot_capture capture;
@@ -888,7 +876,6 @@ private:
     bool sio_config{};
     u8 sio_index{}, sio_ldn{};
     std::array<std::array<u8, 256>, 6> sio_regs{};
-    void fail(access_kind kind, u32 address, u32 value, u8 width);
     bool uart_decodes(u16 port) const;
     bool ide_decodes(u16 port) const;
     bool ide_dma_decodes(u16 port, u8 width) const;
@@ -939,11 +926,6 @@ private:
     bool pm_decodes(u16 port, u8 width) const;
     bool pm_read(u8 offset, u8 width, u32 &value);
     bool pm_write(u8 offset, u8 width, u32 value);
-    i32 smbus_region(u16 port, u8 width) const;
-    bool smbus_irq_pending() const;
-    void update_smbus_interrupt();
-    bool smbus_read(u16 port, u8 width, u32 &value) const;
-    bool smbus_write(u16 port, u8 width, u32 value);
 #if XBOX_BOOT_DIAG
     void record(event_kind kind, u32 address = 0, u32 value = 0, u8 width = 0);
 #endif
