@@ -15930,7 +15930,14 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (step_scanlines) { dbg_unbreak(); step_machine(0, steps[1], 0); last_frame_was_whole = false; stepped = true; }
             if (step_clocks)    { dbg_unbreak(); step_machine(steps[0], 0, 0); last_frame_was_whole = false; stepped = true; }
             if (step_frames)    { dbg_unbreak(); step_machine(0, 0, steps[2]); last_frame_was_whole = true; stepped = true; }
-            if (step_render) { ::dbg.break_on_render = true; dbg_unbreak(); step_machine(0, 0, 600); last_frame_was_whole = true; stepped = true; }
+            if (step_render) {
+                ::dbg.break_on_render = true;
+                dbg_unbreak();
+                step_machine(0, 0, 600);
+                ::dbg.break_on_render = false;
+                last_frame_was_whole = true;
+                stepped = true;
+            }
             if (stepped) fsys->present();
 
             // ── Chassis controls (pause buttons, switches, etc.) ─────────────
