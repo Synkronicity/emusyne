@@ -3,7 +3,7 @@
 //
 
 #include "fsca.h"
-#include "fsca-table.h"
+#include "fsca_table.h"
 namespace SH4 {
 float sin_table[0x14000];
 

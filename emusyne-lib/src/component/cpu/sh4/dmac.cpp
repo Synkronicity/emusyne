@@ -4,7 +4,7 @@
 
 #include <cstdio>
 
-#include "sh4_dmac.h"
+#include "dmac.h"
 #include "sh4.h"
 
 #include "helpers/int.h"

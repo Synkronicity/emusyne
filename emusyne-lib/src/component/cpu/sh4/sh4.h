@@ -37,15 +37,15 @@
 #include "helpers/scheduler.h"
 #include "helpers/emu_rdtsc.h"
 #include "diagnostics/profiler.h"
-#include "sh4_timing.h"
+#include "timing.h"
 #include "helpers/debugger/debuggerdefs.h"
 #include "helpers/debugger/debugger.h"
 #include "helpers/elf_helpers.h"
-#include "sh4_debugger.h"
+#include "debug_log.h"
 
 #include "fsca.h"
 #include "tmu.h"
-#include "sh4_dmac.h"
+#include "dmac.h"
 #include "interpreter/decode.h"
 #include "jit/async.h"
 

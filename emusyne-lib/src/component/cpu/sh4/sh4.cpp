@@ -11,9 +11,9 @@
 #include "jit/compiler.h"
 #include "interpreter/decode.h"
 #include "fsca.h"
-#include "sh4_debugger.h"
+#include "debug_log.h"
 #include "tmu.h"
-#include "sh4_interrupts.h"
+#include "interrupts.h"
 
 // TTB is the per-process page-table root, ASID the 8-bit tag WinCE recycles.
 #if DC_PTCOUNT

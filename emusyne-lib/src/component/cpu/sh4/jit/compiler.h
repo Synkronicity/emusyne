@@ -11,7 +11,7 @@
 #include "mir.h"
 #include "mir-gen.h"
 #include "../diagnostics/profiler.h"
-#include "../sh4_timing.h"
+#include "../timing.h"
 #include "../interpreter/decode.h"
 
 #include "abi.h"

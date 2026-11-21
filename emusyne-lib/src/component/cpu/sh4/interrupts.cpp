@@ -6,9 +6,9 @@
 #include "helpers/debugger/debuggerdefs.h"
 #include "helpers/debugger/debugger.h"
 
-#include "sh4_debugger.h"
+#include "debug_log.h"
 #include "sh4.h"
-#include "sh4_interrupts.h"
+#include "interrupts.h"
 
 namespace dc_fastmem { void hostmmu_forensic_dump(u32 guest_pc, u32 guest_tea, u32 expevt); }
 

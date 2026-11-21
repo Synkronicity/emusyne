@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Generates emusyne-lib/src/component/cpu/sh4/sh4_timing_tab.h: per-opcode pipeline-timing
+# Generates emusyne-lib/src/component/cpu/sh4/timing_table.h: per-opcode pipeline-timing
 # attributes DERIVED from the SH-4 Software Manual (Renesas REJ09B0318-0600, Section 8):
 #   - Table 8.1: instruction groups (MT/EX/BR/LS/FE/CO)
 #   - Table 8.2: parallel-executability (dual-issue pairing; MT+MT pairs, other same-group
@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
 OPCODES_CPP = os.path.join(REPO, 'emusyne-lib/src/component/cpu/sh4/interpreter/decode.cpp')
 MANUAL = os.path.join(HERE, 'manual_table83.txt')
-OUT = os.path.join(REPO, 'emusyne-lib/src/component/cpu/sh4/sh4_timing_tab.h')
+OUT = os.path.join(REPO, 'emusyne-lib/src/component/cpu/sh4/timing_table.h')
 
 GROUPS = {'MT': 0, 'EX': 1, 'BR': 2, 'LS': 3, 'FE': 4, 'CO': 5}
 

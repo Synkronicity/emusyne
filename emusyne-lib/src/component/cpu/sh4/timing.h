@@ -4,7 +4,7 @@
 
 #include <cstring>
 #include "helpers/int.h"
-#include "sh4_timing_tab.h"
+#include "timing_table.h"
 
 namespace SH4 {
 
