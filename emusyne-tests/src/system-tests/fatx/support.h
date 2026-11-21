@@ -31,6 +31,7 @@ struct rng {
         state ^= state << 17;
         return state;
     }
+
     u32 below(u32 n) { return n ? static_cast<u32>(next() % n) : 0; }
 };
 

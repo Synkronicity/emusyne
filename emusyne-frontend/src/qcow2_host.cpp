@@ -52,6 +52,7 @@ struct host_file final : qcow2::file_io {
     ~host_file() override {
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
     }
+
     bool read_at(u64 offset, std::span<u8> out) override {
         u8 *at = out.data();
         u64 left = out.size();
@@ -66,6 +67,7 @@ struct host_file final : qcow2::file_io {
         }
         return true;
     }
+
     bool write_at(u64 offset, std::span<const u8> in) override {
         const u8 *at = in.data();
         u64 left = in.size();
@@ -80,16 +82,19 @@ struct host_file final : qcow2::file_io {
         }
         return true;
     }
+
     bool flush() override { return FlushFileBuffers(handle) != 0; }
     u64 size() const override {
         LARGE_INTEGER bytes{};
         return GetFileSizeEx(handle, &bytes) ? static_cast<u64>(bytes.QuadPart) : 0;
     }
+
     bool set_size(u64 bytes) override {
         FILE_END_OF_FILE_INFO end{};
         end.EndOfFile.QuadPart = static_cast<LONGLONG>(bytes);
         return SetFileInformationByHandle(handle, FileEndOfFileInfo, &end, sizeof end) != 0;
     }
+
     bool punch_hole(u64 offset, u64 bytes) override {
         DWORD returned = 0;
         if (!sparse) {
@@ -194,6 +199,7 @@ struct host_file final : qcow2::file_io {
     ~host_file() override {
         if (fd >= 0) ::close(fd);
     }
+
     bool read_at(u64 offset, std::span<u8> out) override {
         u8 *at = out.data();
         u64 left = out.size();
@@ -206,6 +212,7 @@ struct host_file final : qcow2::file_io {
         }
         return true;
     }
+
     bool write_at(u64 offset, std::span<const u8> in) override {
         const u8 *at = in.data();
         u64 left = in.size();
@@ -218,12 +225,14 @@ struct host_file final : qcow2::file_io {
         }
         return true;
     }
+
     bool flush() override {
 #if defined(__APPLE__)
         if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
         return ::fsync(fd) == 0;
     }
+
     bool barrier() override {
 #if defined(__APPLE__) && defined(F_BARRIERFSYNC)
         if (::fcntl(fd, F_BARRIERFSYNC) == 0) return true;
@@ -232,10 +241,12 @@ struct host_file final : qcow2::file_io {
         return ::fsync(fd) == 0;
 #endif
     }
+
     u64 size() const override {
         struct stat st{};
         return ::fstat(fd, &st) == 0 ? static_cast<u64>(st.st_size) : 0;
     }
+
     bool set_size(u64 bytes) override { return ::ftruncate(fd, static_cast<off_t>(bytes)) == 0; }
     bool punch_hole(u64 offset, u64 bytes) override {
 #if defined(__APPLE__)

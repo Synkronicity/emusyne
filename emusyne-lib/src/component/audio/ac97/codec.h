@@ -16,6 +16,7 @@ struct wm9709 final : codec {
         if (index == 0x7e) { value = 0x4c09; return true; }
         return false;
     }
+
     bool write(u8 index, u16) override {
         return index != 0x5a; // undocumented factory test mode
     }

@@ -50,6 +50,7 @@ class sampler {
         clock_gettime(clock, &t);
         return static_cast<uint64_t>(t.tv_sec) * 1000000000 + static_cast<uint64_t>(t.tv_nsec);
     }
+
     static void handler(i32, siginfo_t *, void *context) {
         const i32 saved_errno = errno;
         sampler *s = active.load(std::memory_order_acquire);
@@ -67,6 +68,7 @@ class sampler {
         }
         errno = saved_errno;
     }
+
     void timer_loop() {
         sigset_t set;
         sigemptyset(&set); sigaddset(&set, signal_number);
@@ -97,6 +99,7 @@ class sampler {
         }
         timer_cpu_ns_ = clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu0;
     }
+
     void write_output() {
         FILE *f = fopen(path_.c_str(), "wb");
         if (!f) { fprintf(stderr, "[native-pc-sample] output failed: %s\n", strerror(errno)); return; }
@@ -144,6 +147,7 @@ class sampler {
             rate_, count, seconds > 0 ? count / seconds : 0, sent_, skipped_, coalesced_,
             static_cast<u32>(full_), ok && closed ? "ok" : "FAILED");
     }
+
 public:
     ~sampler() { stop(); }
     bool start(const std::string &path, uint64_t hz, uint64_t capacity = 8u * 1024 * 1024) {
@@ -173,6 +177,7 @@ public:
         catch (...) { stop(); throw; }
         return true;
     }
+
     void set_frame(uint64_t frame) { frame_.store(frame, std::memory_order_relaxed); }
     void stop() {
         if (!running_) return;

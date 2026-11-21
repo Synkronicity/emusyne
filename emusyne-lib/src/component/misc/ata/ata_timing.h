@@ -216,9 +216,11 @@ private:
         }
         return r;
     }
+
     [[nodiscard]] std::uint32_t zone_end_cylinder(std::uint32_t z) const noexcept {
         return z + 1 < profile_.zone_count ? profile_.zones[z + 1].first_cylinder : profile_.cylinders;
     }
+
     [[nodiscard]] std::uint64_t capacity(std::uint32_t heads) const noexcept {
         std::uint64_t sectors = 0;
         for (std::uint32_t z = 0; z < profile_.zone_count; ++z)
@@ -226,12 +228,15 @@ private:
                        profile_.zones[z].sectors_per_track;
         return sectors;
     }
+
     [[nodiscard]] std::uint32_t segment_sectors() const noexcept {
         return std::max<std::uint32_t>(1, profile_.buffer_sectors / std::max<std::uint32_t>(1, segment_count()));
     }
+
     [[nodiscard]] std::uint32_t segment_count() const noexcept {
         return std::clamp<std::uint32_t>(profile_.segments, 1, max_segments);
     }
+
     [[nodiscard]] std::uint64_t write_capacity() const noexcept {
         return std::max<std::uint64_t>(1, profile_.buffer_sectors / 2);
     }
@@ -241,10 +246,12 @@ private:
                                                                       : head_cylinder_ - p.cylinder, write);
         return seek ? seek : p.track != head_track_ ? profile_.head_switch_ns : 0;
     }
+
     [[nodiscard]] std::uint64_t switch_to(const place &p) const noexcept {
         return p.track == head_track_      ? 0
              : p.cylinder != head_cylinder_ ? profile_.cylinder_switch_ns : profile_.head_switch_ns;
     }
+
     void book(const place &p, std::uint64_t seek, std::uint64_t settled, std::uint64_t done,
               bool write) noexcept {
         const std::uint64_t sector = revolution_ns() / p.sectors_per_track;
@@ -255,12 +262,14 @@ private:
         head_cylinder_ = p.cylinder;
         head_track_ = p.track;
     }
+
     std::uint64_t access(const place &p, std::uint64_t at, bool write) noexcept {
         const std::uint64_t seek = seek_to(p, write);
         const std::uint64_t done = sector_done_ns(p, at + seek);
         book(p, seek, at + seek, done, write);
         return done;
     }
+
     std::uint64_t next_sequential(const place &p, std::uint64_t at, bool write) noexcept {
         const std::uint64_t settled = at + switch_to(p);
         const std::uint64_t done = sector_done_ns(p, settled);
@@ -302,11 +311,13 @@ private:
             if (++s.end - s.first > segment_sectors()) s.first = s.end - segment_sectors();
         }
     }
+
     void stop_stream(std::uint64_t at) noexcept {
         if (!streaming_) return;
         stream_to(at);
         streaming_ = false;
     }
+
     void background(std::uint64_t now) noexcept {
         drain(now);
         if (!write_count_) stream_to(now);
@@ -320,12 +331,14 @@ private:
         }
         return victim;
     }
+
     [[nodiscard]] segment *cached(std::uint64_t lba) noexcept {
         for (std::uint32_t n = 0; n < segment_count(); ++n)
             if (segments_[n].valid && lba >= segments_[n].first && lba < segments_[n].end)
                 return &segments_[n];
         return nullptr;
     }
+
     [[nodiscard]] bool pending_write(std::uint64_t lba) const noexcept {
         for (std::uint32_t n = 0; n < write_count_; ++n)
             if (lba >= writes_[n].first && lba < writes_[n].first + writes_[n].count) return true;

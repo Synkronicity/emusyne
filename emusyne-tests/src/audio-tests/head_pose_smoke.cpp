@@ -28,6 +28,7 @@ head_quat cm_attitude(double yaw, double pitch, double roll)
 }
 
 head_quat negated(const head_quat &q) { return {-q.w, -q.x, -q.y, -q.z}; }
+
 // Angles equal as directions: yaw and roll wrap at 180.
 bool same_angle(double a, double b, double within = 1e-3)
 {

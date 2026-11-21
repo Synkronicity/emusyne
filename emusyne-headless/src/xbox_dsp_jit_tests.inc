@@ -17,6 +17,7 @@ struct dsp_program_builder {
         const u32 base=bases[pick(std::size(bases))];
         return base+pick(base==0x2000?0x100:0x800);
     }
+
     // One instruction at pc (with its extension word when it has one); returns its length.
     u32 emit(u32 pc) {
         auto &p=d.program;

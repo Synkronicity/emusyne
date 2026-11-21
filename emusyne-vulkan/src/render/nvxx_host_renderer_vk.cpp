@@ -28,6 +28,7 @@ struct write_log_session {
     explicit write_log_session(bool wanted) : open(wanted && jsm::g_ram_write_log.active()) {
         if (open) jsm::g_ram_write_log.begin_session();
     }
+
     ~write_log_session() { if (open) jsm::g_ram_write_log.end_session(); }
 };
 }

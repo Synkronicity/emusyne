@@ -35,6 +35,7 @@ HANDLE as_handle(i32 handle) { return reinterpret_cast<HANDLE>(static_cast<intpt
 
 const char *extension() { return VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME; }
 VkExternalMemoryHandleTypeFlagBits handle_type() { return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT; }
+
 bool get(VkDevice device, VkDeviceMemory memory, i32 &handle) {
     const auto get_handle =
         reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandleKHR"));
@@ -66,6 +67,7 @@ VkResult import(VkDevice device, i32 handle, VkImage image, VkDeviceSize size, u
 #elif defined(__linux__) && !defined(__ANDROID__)
 const char *extension() { return VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME; }
 VkExternalMemoryHandleTypeFlagBits handle_type() { return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT; }
+
 bool get(VkDevice device, VkDeviceMemory memory, i32 &handle) {
     const auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
     VkMemoryGetFdInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
@@ -97,6 +99,7 @@ const char *extension() { return nullptr; }
 VkExternalMemoryHandleTypeFlagBits handle_type() { return static_cast<VkExternalMemoryHandleTypeFlagBits>(0); }
 bool get(VkDevice, VkDeviceMemory, i32 &) { return false; }
 void close(i32) {}
+
 VkResult import(VkDevice, i32, VkImage, VkDeviceSize, uint32_t, VkDeviceMemory &) {
     return VK_ERROR_FEATURE_NOT_PRESENT;
 }

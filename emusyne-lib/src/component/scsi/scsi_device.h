@@ -40,6 +40,7 @@ struct device {
         size_bytes = 0;
         media_changed = true;
     }
+
     bool present() const {
         return fp != nullptr || disc.valid || (resident && resident->size()) || (mapped && size_bytes) ||
                (read_at && size_bytes);

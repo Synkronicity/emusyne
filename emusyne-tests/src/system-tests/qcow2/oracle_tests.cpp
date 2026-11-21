@@ -41,16 +41,19 @@ struct SCENARIO {
     void touch(u64 offset, u64 bytes) {
         for (u64 c = offset / cluster; bytes && c <= (offset + bytes - 1) / cluster; ++c) touched.insert(c);
     }
+
     void write(u64 offset, u64 bytes, u8 value) {
         pending.push_back("write -P " + hex8(value) + " " + number(offset) + " " + number(bytes));
         model.live.fill(offset, bytes, value);
         touch(offset, bytes);
     }
+
     void zero(u64 offset, u64 bytes, bool unmap = false) {
         pending.push_back(std::string("write -z ") + (unmap ? "-u " : "") + number(offset) + " " + number(bytes));
         model.live.fill(offset, bytes, 0);
         touch(offset, bytes);
     }
+
     // A compressed write, which qcow2 takes only into a cluster with no host offset; a plain write of
     // the cluster where one may have it. Each ends its qemu-io run: in one run, freeing a compressed
     // cluster's host cluster and reusing it for a table makes qemu 11.1.2's next compressed write
@@ -63,6 +66,7 @@ struct SCENARIO {
         touch(offset, bytes);
         flush();
     }
+
     void discard(u64 offset, u64 bytes) {
         pending.push_back("discard " + number(offset) + " " + number(bytes));
         touch(offset, bytes);
@@ -71,12 +75,14 @@ struct SCENARIO {
         const u64 end = std::min(model.live.size, (offset + bytes) / cluster * cluster);
         if (end > first) model.live.fill(first, end - first, 0);
     }
+
     bool flush() {
         if (pending.empty() || failed) return !failed;
         failed = !q.io(image, pending, "-f qcow2");
         pending.clear();
         return check(!failed, image + ": qemu-io");
     }
+
     // A snapshot; with refcounts under 16 bits qemu refuses one that would overflow a refcount (every
     // snapshot adds a reference to each cluster, and compressed clusters share host clusters), and
     // qemu 11.1.2 leaks the cluster it had taken for the snapshot's L1 table.
@@ -90,6 +96,7 @@ struct SCENARIO {
         failed = !check(refcount_bits < 16, image + ": snapshot " + name);
         leaky = true;
     }
+
     void drop_snapshot(const std::string &name) {
         if (!model.snapshots.count(name)) return;
         flush();

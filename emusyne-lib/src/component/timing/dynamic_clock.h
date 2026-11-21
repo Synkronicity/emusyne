@@ -30,12 +30,15 @@ struct clock {
         compile_allowance = host_hz / 4000;
         compile_budget = host_hz / 250;
     }
+
     [[nodiscard]] u64 nominal_counter(u64 b) const {
         return static_cast<u64>((static_cast<unsigned __int128>(b) * period_q32 >> 32) / board_frame);
     }
+
     [[nodiscard]] u64 nominal_board(u64 c) const {
         return static_cast<u64>((static_cast<unsigned __int128>(c) * board_frame << 32) / period_q32);
     }
+
     [[nodiscard]] u64 due_counter(u64 b) const { return epoch_counter + nominal_counter(b - epoch_board); }
     void anchor(u64 now, u64 board) {
         anchor_counter = epoch_counter = now;
@@ -56,6 +59,7 @@ struct clock {
         if (fresh || c < target_counter) return stopped;
         return std::max(stopped, boundary_before(c).board);
     }
+
     [[nodiscard]] u64 mapped(u64 c) const {
         if (c <= anchor_counter) return anchor_board;
         if (c < target_counter)
@@ -63,6 +67,7 @@ struct clock {
                                                    (segment_end_board - anchor_board) / (target_counter - anchor_counter));
         return target_board + nominal_board(c - target_counter);
     }
+
     [[nodiscard]] u64 counter_at(u64 b) const {
         if (b <= anchor_board) return anchor_counter;
         if (b < segment_end_board)
@@ -73,6 +78,7 @@ struct clock {
         return target_counter + static_cast<u64>(((static_cast<unsigned __int128>(b - target_board) * period_q32 >> 32) +
                                                   board_frame - 1) / board_frame);
     }
+
     [[nodiscard]] bool contracted() const {
         return nominal_counter(segment_end_board - anchor_board) > target_counter - anchor_counter + 1;
     }
@@ -99,10 +105,12 @@ struct clock {
         restart(now, seen);
         return true;
     }
+
     void slice_ends(u64 now) {
         slice_end_counter = now;
         between_slices = true;
     }
+
     bool charge(u64 began, u64 now) {
         if (!anchored || fresh || !between_slices || now <= began) return false;
         slice_end_counter = std::min(now, slice_end_counter + (now - std::max(began, slice_end_counter)));
@@ -110,6 +118,7 @@ struct clock {
         charged_counter += now - began;
         return true;
     }
+
     bool advance(u64 now) {
         if (now < target_counter) return false;
         do {
@@ -127,6 +136,7 @@ struct clock {
         } while (now >= target_counter);
         return true;
     }
+
     bool host_work(u64 began, u64 now) {
         if (!anchored || fresh || between_slices) return false;
         const bool crossed = advance(now);
@@ -184,6 +194,7 @@ private:
             at = {next, at.board + board_frame};
         }
     }
+
     [[nodiscard]] u64 boundary_counter(u64 previous, u64 nominal) const {
         if (!display_refresh || !display_period) return nominal;
         const u64 last = display_refresh->load(std::memory_order_acquire);
@@ -200,6 +211,7 @@ private:
         const i64 at = refresh + k * p;
         return at > static_cast<i64>(previous) ? static_cast<u64>(at) : nominal;
     }
+
     void restart(u64 now, u64 seen) {
         anchor_counter = now;
         anchor_board = seen;
@@ -219,6 +231,7 @@ struct pacer {
     [[nodiscard]] u64 allowed(const clock &c, u64 b) const {
         return static_cast<u64>(static_cast<unsigned __int128>(b - frame_board) * nominal_hz / c.board_hz);
     }
+
     void begin(const clock &c, u64 now_board, u64 cycles) {
         const u64 start = now_board / c.board_frame * c.board_frame;
         if (frames && start == frame_key) return;
@@ -233,6 +246,7 @@ struct pacer {
         frame_cycles = base;
         frames++;
     }
+
     u64 forgive(const clock &c, u64 now_board, u64 cycles, u64 waited) {
         const u64 used = cycles - frame_cycles, now = allowed(c, now_board);
         if (!waited || used <= now) return 0;
@@ -241,11 +255,13 @@ struct pacer {
         forgiven_cycles += lead;
         return lead;
     }
+
     [[nodiscard]] u64 resume_board(const clock &c, u64 now_board, u64 cycles) const {
         const u64 used = cycles - frame_cycles;
         if (used <= allowed(c, now_board)) return 0;
         return frame_board + static_cast<u64>((static_cast<unsigned __int128>(used) * c.board_hz + nominal_hz - 1) / nominal_hz);
     }
+
     [[nodiscard]] u64 deadline(const clock &c, u64 until_board) const {
         return frame_cycles + allowed(c, until_board);
     }

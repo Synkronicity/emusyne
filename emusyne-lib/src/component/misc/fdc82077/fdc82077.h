@@ -39,6 +39,7 @@ struct core {
         const bool busy = result_ready() || exec_pending || fifo_in_n != 0;
         return static_cast<u8>(0x80 | (result_ready() ? 0x40 : 0) | (busy ? 0x10 : 0) | seek_busy);
     }
+
     [[nodiscard]] bool media_present() const { return media && media->present; }
 
     static u32 param_len(u8 cmd) { // parameter bytes after the opcode

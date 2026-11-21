@@ -78,6 +78,7 @@ struct scope {
 };
 inline void left_frame() { if (settings.on) state.left = now(); }
 inline void entered_frame() { if (settings.on && state.left) note("outside the machine (the frontend, between frames)", 0, 0, now() - state.left); }
+
 inline void step(u64 frame, u64 board_ns) {
     auto &s = state;
     if (!settings.on) return;

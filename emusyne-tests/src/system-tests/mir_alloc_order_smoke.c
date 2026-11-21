@@ -14,6 +14,7 @@ static int compare(const void *a, const void *b) {
 }
 
 static int sign(int x) { return (x > 0) - (x < 0); }
+
 int main(void) {
   struct key keys[] = {
       {1, 0, 0, 1}, {1, 100, 10, 2}, {0, 1000, 20, 3}, {0, 1000, 30, 4},

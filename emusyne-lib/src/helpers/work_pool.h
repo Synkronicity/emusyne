@@ -37,6 +37,7 @@ public:
         for (i32 i = 0; i < n; i++) workers.emplace_back([this, i] { worker_loop(i); });
         for (auto &t : workers) set_below_normal(t.native_handle());
     }
+
     void configure(i32 n) { configured = (n < -1) ? -1 : (n > CAP ? CAP : n); }
     // A worker on a hyperthread of one of the threads slows it.
     void reserve_threads(i32 n) { reserved_threads = n; }
@@ -73,6 +74,7 @@ public:
         workers.clear();
         std::lock_guard<std::mutex> lk(m); hi.clear(); lo.clear();
     }
+
     ~WorkPool() { stop(); }
 
     i32 size() const { return static_cast<i32>(workers.size()); }

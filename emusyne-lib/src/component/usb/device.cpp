@@ -15,6 +15,7 @@ void device::bus_reset() {
 }
 
 bool device::configure(u8 value) { return value <= 1; }
+
 bool device::standard_request(const setup_packet &s, std::vector<u8> &out) {
     switch (s.request) {
         case 0x00: // GET_STATUS: bus powered, no remote wakeup, endpoints not halted

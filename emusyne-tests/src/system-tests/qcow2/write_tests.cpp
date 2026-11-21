@@ -144,6 +144,7 @@ struct CRASH_MODEL {
             versions[s].push_back(current.bytes(s * 512, std::min<u64>(512, current.size - s * 512)));
         }
     }
+
     void flushed() {
         durable = current;
         versions.clear();
@@ -219,12 +220,14 @@ struct RUNNER {
         img = open_state(state, writer_options(&files, cache_bytes), error);
         return img != nullptr;
     }
+
     i64 index_of(const std::string &name) const {
         for (u64 n = 0; n < img->snapshots().size(); ++n) {
             if (img->snapshots()[n].name == name) return static_cast<i64>(n);
         }
         return -1;
     }
+
     // Runs one operation, the model following what succeeded; false when the image refused or failed.
     bool run(const OP &op) {
         switch (op.kind) {

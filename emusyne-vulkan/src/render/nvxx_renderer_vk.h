@@ -84,10 +84,12 @@ struct NVxx_renderer {
             census = other.census;
             return *this;
         }
+
         void add(u64 n) {
             value.fetch_add(n, std::memory_order_relaxed);
             if (census) census->fetch_add(n, std::memory_order_relaxed);
         }
+
         [[nodiscard]] u64 load() const { return value.load(std::memory_order_relaxed); }
     };
     counter gpu_wait_ns{jsm::render_census.gpu_wait_ns}, pipeline_ns{jsm::render_census.pipeline_ns},

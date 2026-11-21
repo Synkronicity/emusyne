@@ -22,6 +22,7 @@ inline head_quat operator*(const head_quat &a, const head_quat &b)
 }
 
 inline head_quat head_conjugate(const head_quat &q) { return {q.w, -q.x, -q.y, -q.z}; }
+
 inline bool head_normalize(const head_quat &q, head_quat &out)
 {
     const f64 n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
@@ -39,6 +40,7 @@ inline void head_rotate(const head_quat &q, const f64 v[3], f64 out[3])
 }
 
 inline head_quat head_about_up(f64 radians) { return {std::cos(radians * 0.5), 0.0, 0.0, std::sin(radians * 0.5)}; }
+
 inline f64 head_heading(const head_quat &q)
 {
     static const f64 right_axis[3]{1, 0, 0}, forward_axis[3]{0, 1, 0};

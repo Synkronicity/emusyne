@@ -16,6 +16,7 @@ static void note (struct allocation_stats *s, size_t size) {
 }
 
 static void *count_malloc (size_t size, void *arg) { note (arg, size); return malloc (size); }
+
 static void *count_calloc (size_t n, size_t size, void *arg) {
   note (arg, n * size);
   return calloc (n, size);

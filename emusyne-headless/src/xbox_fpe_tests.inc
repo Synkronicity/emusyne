@@ -50,6 +50,7 @@ const std::vector<case_t> &cases() {
 }
 
 u32 entry(size_t n) { return code_base+u32(n)*256; }
+
 std::vector<u8> code(const case_t &c) {
     std::vector<u8> bytes=c.x87?x87_prologue(c.masked):sse_prologue();
     bytes.insert(bytes.end(),c.trigger.begin(),c.trigger.end());
@@ -76,6 +77,7 @@ struct case_t {
     u32 mxcsr{};   // the MXCSR at the end (0: not checked)
 };
 void put(std::vector<u8> &v,u32 at,u64 value,unsigned bytes) {for(unsigned n=0;n<bytes;++n)v[at+n]=u8(value>>(8*n));}
+
 std::vector<u8> at(std::initializer_list<u8> op,u32 address) { // op [disp32]
     std::vector<u8> v(op);for(unsigned n=0;n<4;++n)v.push_back(u8(address>>(8*n)));return v;
 }
@@ -158,6 +160,7 @@ const std::vector<case_t> &cases() {
 }
 
 u32 entry(size_t n) { return fpe::entry(fpe::cases().size()+n); }
+
 void write_sources(XBOX::core &b) {
     const auto image=fx_image();
     std::memcpy(b.ram_data()+fx_source,image.data(),image.size());

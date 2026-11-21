@@ -46,12 +46,15 @@ struct attached {
     attached(const std::string &path, bool session_only) {
         ok = qcow2_disk_attach(&files, path.c_str(), "test disk", session_only, note, error);
     }
+
     bool read(u64 offset, std::vector<u8> &out) const {
         return files.disc_rd.read_bytes(files.disc_rd.ctx, offset, out.data(), out.size());
     }
+
     bool write(u64 offset, const std::vector<u8> &in) const {
         return files.disc_rd.write_bytes(files.disc_rd.ctx, offset, in.data(), in.size());
     }
+
     bool flush() const { return files.disc_rd.flush(files.disc_rd.ctx); }
     // The core lets its copy go: the image is flushed, closed and unlocked.
     void close() {

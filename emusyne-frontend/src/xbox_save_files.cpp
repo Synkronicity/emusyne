@@ -91,6 +91,7 @@ bool hex_name(const std::string &name, size_t digits) {
 
 // macOS's "._" AppleDouble files on exFAT and FAT drives are not the archive's.
 bool blob_name(const std::string &name) { return hex_name(name, 64); }
+
 bool manifest_name_of(const std::string &name) {
     return name.size() == 20 && name.compare(16, 4, ".txt") == 0 && hex_name(name.substr(0, 16), 16);
 }

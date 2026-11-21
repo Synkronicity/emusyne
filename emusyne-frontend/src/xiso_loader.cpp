@@ -76,6 +76,7 @@ bool mfs_add_xiso_path(multi_file_set *ROMs, const char *path) {
 namespace {
 u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
 u16 le16(const u8 *p) { return static_cast<u16>(p[0] | p[1] << 8); }
+
 bool read_at(std::ifstream &file, u64 at, void *into, size_t bytes) {
     file.clear();
     file.seekg(static_cast<std::streamoff>(at));

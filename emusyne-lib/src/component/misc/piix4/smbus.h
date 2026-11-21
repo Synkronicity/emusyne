@@ -22,9 +22,11 @@ public:
     [[nodiscard]] bool irq_pending() const noexcept {
         return ((control_ & 0x01) && (status_ & 0x0e)) || (status_ & 0x10);
     }
+
     [[nodiscard]] bool spd_present(std::uint8_t slot) const noexcept {
         return slot < present_.size() && present_[slot];
     }
+
     [[nodiscard]] std::uint8_t spd_byte(std::uint8_t slot, std::uint8_t index) const noexcept {
         return spd_present(slot) ? spd_[slot][index] : 0xff;
     }

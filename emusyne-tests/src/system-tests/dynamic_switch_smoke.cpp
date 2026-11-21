@@ -21,6 +21,7 @@ struct fake_cpu {
         return dynamic_tsc_base + static_cast<u64>(
             static_cast<unsigned __int128>(c - dynamic_tsc_counter_start) * dynamic_tsc_per_tick >> 32);
     }
+
     [[nodiscard]] u64 shown() const {
         return (dynamic_timing ? dynamic_timestamp_at(g_counter) : timestamp_cycles(cycles)) + tsc_offset;
     }

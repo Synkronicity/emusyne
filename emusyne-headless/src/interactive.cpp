@@ -41,6 +41,7 @@ struct gf3_texture_census {
                rs.blend_dfactor, rs.alpha_test_enable, rs.alpha_func, rs.alpha_ref, rs.stencil_test_enable, rs.color_mask,
                d->stage_program);
     }
+
     static void describe(const NVxx::graphics::draw_capture_t *d) {
         const auto &sf = d->surface_state;
         printf("DESC prim=%u n=%u exec=%u surf=%08x fmt=%08x prog=%08x input=%08x dotmap=%03x comb=%08x final=%08x/%08x "
@@ -113,6 +114,7 @@ struct gf3_texture_census {
             }
         }
     }
+
     static void observe(void *context, const NVxx::core &gpu) {
         auto &self = *static_cast<gf3_texture_census *>(context);
         u32 index = 0;
@@ -141,6 +143,7 @@ struct gf3_texture_census {
             }
         }
     }
+
     void print() {
         printf("interactive: vkstats %llu draws\n", static_cast<unsigned long long>(census_draws));
         for (const auto &[key, use] : texture_census)

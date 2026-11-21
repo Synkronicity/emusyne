@@ -17,6 +17,7 @@ public:
         next_block_ = ~std::uint64_t{0};
         free_ns_ = 0;
     }
+
     [[nodiscard]] std::uint64_t blocks() const noexcept { return total_blocks_; }
 
     // The drive takes one command at a time: a read starts when the last has finished.

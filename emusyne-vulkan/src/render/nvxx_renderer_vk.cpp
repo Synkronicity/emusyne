@@ -1130,6 +1130,7 @@ struct NVxx_renderer::generic_prebuild {
         for (pthread_t thread : threads) pthread_join(thread, nullptr);
         joined = true;
     }
+
     ~generic_prebuild() { join(); }
 };
 

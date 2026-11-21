@@ -77,6 +77,7 @@ bool query_host_time_zone(i32 year, host_time_zone &zone) {
 #else
 namespace {
 bool leap(i32 year) { return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0; }
+
 i32 month_days(i32 year, i32 month) {
     static const i32 days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     return month == 2 && leap(year) ? 29 : days[month - 1];

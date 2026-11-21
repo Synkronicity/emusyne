@@ -15,6 +15,7 @@ constexpr u8 end_mark_zero = 0x00;
 constexpr u8 deleted_mark = 0xE5;
 
 u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
+
 void put_le32(u8 *p, u32 v) {
     p[0] = static_cast<u8>(v);
     p[1] = static_cast<u8>(v >> 8);

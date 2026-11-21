@@ -6,10 +6,12 @@ template<variants V> struct x86_region_test_access {
         cpu.d.asize32 = true;
         return cpu.template cached_read<T, false, false, false, false, false, true>(SEG_DS, linear);
     }
+
     template<class T> static void alias_write(core<V> &cpu, u32 linear, T value) {
         cpu.d.asize32 = true;
         cpu.template cached_write<T, false, false, false, false, false, true>(SEG_DS, linear, value);
     }
+
     static void alias_invalidate(core<V> &cpu, u32 linear) { cpu.invalidate_tlb(linear); }
 };
 }

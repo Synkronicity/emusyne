@@ -21,11 +21,13 @@ struct volume::CHECKER {
     void message(std::string text) {
         if (report.messages.size() < check_report::max_messages) report.messages.push_back(std::move(text));
     }
+
     void error(u64 &kind, std::string text) {
         ++kind;
         ++report.errors;
         message(std::move(text));
     }
+
     void note(std::string text) {
         ++report.notes;
         message("note: " + std::move(text));

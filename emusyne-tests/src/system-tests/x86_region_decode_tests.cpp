@@ -22,6 +22,7 @@ template<variants V> struct x86_region_test_access {
         return ordinary && protected_successor && ordinary != protected_successor &&
             single == cpu.resolve_generic_cell_exec(cell, true);
     }
+
     static bool generic_body_is_bound(core<V> &cpu, bool prepared_ea) {
         typename core<V>::decoded_cell_build cell{};
         cell.opcode = 0xF5; // CMC, with observable flag output and no service calls.
@@ -62,6 +63,7 @@ template<variants V> struct x86_region_test_access {
         r.ok = cpu.decode_region_instruction(pc, r.cell, source, r.physical, r.bytes);
         return r;
     }
+
     static result architectural(core<V> &cpu, u32 pc, u32 physical_page) {
         result r;
         r.ok = cpu.decode_cached_instruction(pc, r.cell,
@@ -73,15 +75,18 @@ template<variants V> struct x86_region_test_access {
                          region::limits budget = {}) {
         return cpu.discover_cached_region(pc, source, budget);
     }
+
     static auto snapshot(core<V> &cpu, u32 linear, u32 physical) {
         return cpu.snapshot_cached_region(linear, physical);
     }
+
     static void cached_translation(core<V> &cpu, u32 linear, u32 physical, u8 permissions) {
         auto &entry = cpu.tlb[(linear >> 12) & 2047];
         entry.tag = (linear >> 12) + 1;
         entry.physical_page = physical;
         entry.permissions = permissions;
     }
+
     static void clear_translation(core<V> &cpu, u32 linear) {
         cpu.tlb[(linear >> 12) & 2047] = {};
     }
@@ -107,6 +112,7 @@ template<variants V> struct x86_region_test_access {
         if (!cpu.compile_cached_region_cells(*owner, std::move(region))) owner.reset();
         return owner;
     }
+
     static bool baked_costs_match(const typename core<V>::decoded_block &owner) {
         const auto &region = *owner.region_data();
         for (u32 b = 0; b < region.graph.blocks.size(); ++b) {
@@ -130,9 +136,11 @@ template<variants V> struct x86_region_test_access {
         }
         return true;
     }
+
     static u64 hash(core<V> &cpu, const typename core<V>::decoded_block &owner) {
         return cpu.cached_block_hash(owner);
     }
+
     static bool overlaps(const typename core<V>::decoded_block &owner, u32 physical, u32 size) {
         return core<V>::code_write_overlaps_owner_source(owner, physical, size);
     }
@@ -223,6 +231,7 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return result;
     }
+
     static bool same(const result &a, const result &b) {
         const auto &x = a.cell, &y = b.cell;
 #define SAME(f) if (x.f != y.f) return false

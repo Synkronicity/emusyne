@@ -47,6 +47,7 @@ u16 get16(const u8 *p) { return u16(p[0] << 8 | p[1]); }
 u32 get32(const u8 *p) { return u32(p[0]) << 24 | u32(p[1]) << 16 | u32(p[2]) << 8 | p[3]; }
 void put16(u8 *p, u32 v) { p[0] = u8(v >> 8); p[1] = u8(v); }
 void put32(u8 *p, u32 v) { p[0] = u8(v >> 24); p[1] = u8(v >> 16); p[2] = u8(v >> 8); p[3] = u8(v); }
+
 u16 fold(u32 sum) {
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return u16(~sum);
@@ -134,11 +135,13 @@ struct machine_end {
         cable->dns_server = dns_server;
         cable->plugged = true;
     }
+
     bool start() { return router.start(); }
     void send(const u8 *frame, size_t size) {
         if (size > NET::link::frame_limit) return check(false, "a test frame fits Ethernet");
         while (!cable->to_host.push(frame, size)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+
     bool receive(std::vector<u8> &f) {
         u32 size;
         const u8 *frame = cable->to_guest.front(size);
@@ -147,6 +150,7 @@ struct machine_end {
         cable->to_guest.pop();
         return true;
     }
+
     [[nodiscard]] NET::router::statistics stats() const { return router.stats(); }
 };
 

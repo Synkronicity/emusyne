@@ -35,6 +35,7 @@ class windows_test_aperture {
         fprintf(stderr, "Windows test aperture: %s failed (%lu)\n", operation, GetLastError());
         std::abort();
     }
+
     void isolate(uintptr_t address) {
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof(info)) ||
@@ -48,6 +49,7 @@ class windows_test_aperture {
         if (end - address != page_ && !VirtualFree(reinterpret_cast<void *>(address), page_,
                 MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split page");
     }
+
     void release(uint8_t *base, size_t bytes) {
         if (!base) return;
         revoke(base, bytes);
@@ -88,6 +90,7 @@ public:
         if (!hot || !slow) fail("reserve apertures");
         return page_;
     }
+
     bool map(void *destination, size_t bytes, uint64_t offset) {
         const auto first = reinterpret_cast<uintptr_t>(destination);
         for (size_t n = 0; n < bytes; n += page_) {
@@ -114,6 +117,7 @@ public:
         }
         return true;
     }
+
     void revoke(void *base, size_t bytes) {
         const auto first = reinterpret_cast<uintptr_t>(base);
         auto it = views_.lower_bound(first);
@@ -123,6 +127,7 @@ public:
             it = views_.erase(it);
         }
     }
+
     ~windows_test_aperture() {
         release(hot, hot_bytes_);
         release(slow, aperture_bytes_);
@@ -143,6 +148,7 @@ class windows_test_projected_memory {
         fprintf(stderr, "Windows projected memory: %s failed (%lu)\n", operation, GetLastError());
         std::abort();
     }
+
 public:
     uint8_t *base() const { return base_; }
     size_t span() const { return bytes_; }
@@ -165,6 +171,7 @@ public:
             if (!map(section_, GetCurrentProcess(), base_ + v * bytes, 0, bytes,
                      MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) fail("map view");
     }
+
     ~windows_test_projected_memory() {
         for (unsigned v = 0; v < views_; ++v) UnmapViewOfFile(base_ + v * bytes_);
         if (section_) CloseHandle(section_);

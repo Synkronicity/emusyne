@@ -21,10 +21,12 @@ struct CHANNEL {
         if (!reload) return modulus();
         return bcd() ? (reload >> 12) * 1000 + ((reload >> 8) & 15) * 100 + ((reload >> 4) & 15) * 10 + (reload & 15) : reload;
     }
+
     [[nodiscard]] u16 counter_value() const {
         const u32 v = count % modulus();
         return bcd() ? ((v / 1000) << 12) | (((v / 100) % 10) << 8) | (((v / 10) % 10) << 4) | (v % 10) : v;
     }
+
     [[nodiscard]] u8 status() const { return control | (out ? 0x80 : 0) | (null_count ? 0x40 : 0); }
     void program(u8 word) {
         const bool pin = gate;
@@ -33,6 +35,7 @@ struct CHANNEL {
         mode = (word >> 1) & 7; if (mode >= 6) mode -= 4;
         configured = true; out = mode != 0;
     }
+
     void write_count(u8 value) {
         if (!configured || !access) return;
         if (access == 3 && !write_high) {
@@ -45,12 +48,15 @@ struct CHANNEL {
         if (mode == 0) out = false;
         if (mode == 0 || mode == 4 || ((mode == 2 || mode == 3) && !armed)) pending_load = true;
     }
+
     void latch() {
         if (!latched) { latched_count = counter_value(); latched = true; }
     }
+
     void latch_status() {
         if (!status_latched) { latched_status = status(); status_latched = true; }
     }
+
     u8 read_count() {
         if (status_latched) { status_latched = false; return latched_status; }
         const u16 value = latched ? latched_count : counter_value();
@@ -60,12 +66,14 @@ struct CHANNEL {
         read_high = !read_high; if (!read_high) latched = false;
         return result;
     }
+
     void set_gate(bool value) {
         const bool rising = value && !gate;
         gate = value;
         if ((mode == 2 || mode == 3) && !gate) out = true;
         if (rising && valid_reload && (mode == 1 || mode == 2 || mode == 3 || mode == 5)) pending_load = true;
     }
+
     void load(bool high = true) {
         active_reload = period(); null_count = false; armed = true; pending_load = false; terminal = false; pulse_low = false;
         count = active_reload;
@@ -77,6 +85,7 @@ struct CHANNEL {
         } else if (mode == 1) out = false;
         else if (mode != 0) out = true;
     }
+
     [[nodiscard]] bool clock_enabled() const { return gate || mode == 1 || mode == 5; }
     [[nodiscard]] u32 next_transition() const {
         if (pending_load) return 1;
@@ -87,6 +96,7 @@ struct CHANNEL {
         if (mode == 3) return phase_left;
         return std::max(1u, count);
     }
+
     u64 tick(u64 clocks) {
         u64 edges = 0;
         while (clocks) {
@@ -143,6 +153,7 @@ struct core {
         } else if (!(value & 0x30)) ch[selected].latch();
         else ch[selected].program(value);
     }
+
     u8 read(u8 port) { return port < 3 ? ch[port].read_count() : 0xff; }
 };
 

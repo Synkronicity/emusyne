@@ -20,6 +20,7 @@ struct link {
             head.store(at + 1, std::memory_order_release);
             return true;
         }
+
         const u8 *front(u32 &size) const {
             const u32 at = tail.load(std::memory_order_relaxed);
             if (head.load(std::memory_order_acquire) == at) return nullptr;
@@ -27,6 +28,7 @@ struct link {
             size = s.size;
             return s.data;
         }
+
         void pop() { tail.store(tail.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
         [[nodiscard]] bool empty() const {
             return head.load(std::memory_order_acquire) == tail.load(std::memory_order_acquire);

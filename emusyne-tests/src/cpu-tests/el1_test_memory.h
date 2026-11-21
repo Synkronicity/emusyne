@@ -143,12 +143,14 @@ public:
         }
         fail("aperture pool exhausted");
     }
+
     bool map(void *destination, size_t bytes, uint64_t offset) {
         const auto first = reinterpret_cast<uint64_t>(destination);
         if (!el1::map_resident_memory(first, physical + offset, bytes, false)) return false;
         for (size_t n = 0; n < bytes; n += page) slot_->views.push_back(first + n);
         return true;
     }
+
     void revoke(void *base, size_t bytes) {
         const auto first = reinterpret_cast<uint64_t>(base);
         auto &views = slot_->views;
@@ -162,6 +164,7 @@ public:
         }
         views.resize(kept);
     }
+
     ~el1_test_aperture() {
         if (!slot_) return;
         for (uint64_t view : slot_->views)
@@ -359,6 +362,7 @@ public:
         for (unsigned v = 0; v < X86::host_mmu_para_views; ++v) map(X86::host_mmu_para_view_offset(bytes, v));
 #endif
     }
+
     ~projected_memory() {
         if (!slot_) return;
         for (uint64_t address : mapped_)

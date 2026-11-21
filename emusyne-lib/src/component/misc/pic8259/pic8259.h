@@ -25,6 +25,7 @@ struct core {
         const u8 mask = level_inputs();
         irr = (irr & ~mask) | (level & mask);
     }
+
     void set_level_mask(u8 mask) { level_mask = mask; sample_levels(); }
     void raise(u8 line, bool asserted) {
         const u8 bit = 1 << (line & 7);
@@ -39,6 +40,7 @@ struct core {
         else level &= ~bit;
         sample_levels();
     }
+
     [[nodiscard]] u8 first(u8 bits) const {
         for (u8 rank = 0; rank < 8; ++rank) {
             const u8 line = (priority_base + rank) & 7;
@@ -46,6 +48,7 @@ struct core {
         }
         return 0xff;
     }
+
     [[nodiscard]] u8 service_blockers() const { return isr & (special_mask ? ~imr : 0xff); }
     [[nodiscard]] u8 pending() const {
         if (!initialized) return 0;
@@ -58,6 +61,7 @@ struct core {
         }
         return eligible;
     }
+
     [[nodiscard]] u8 highest() const { return first(pending()); }
     u8 ack() {
         const u8 line = highest();
@@ -73,6 +77,7 @@ struct core {
         sample_levels();
         return vector_base + line;
     }
+
     void write(u8 port, u8 val) {
         if (!port) {
             if (val & 0x10) {
@@ -109,6 +114,7 @@ struct core {
         } else imr = val;
         if (initialized) sample_levels();
     }
+
     u8 read(u8 port) {
         if (poll) {
             poll = false;

@@ -34,12 +34,14 @@ struct host {
         std::memcpy(data, h.ram.data() + address, size);
         return true;
     }
+
     static bool write(void *c, u32 address, const void *data, u32 size) {
         auto &h = *static_cast<host *>(c);
         if (u64(address) + size > h.ram.size()) return false;
         std::memcpy(h.ram.data() + address, data, size);
         return true;
     }
+
     u32 r32(u32 address) const { u32 v; std::memcpy(&v, ram.data() + address, 4); return v; }
     void w32(u32 address, u32 v) { std::memcpy(ram.data() + address, &v, 4); }
     u32 reg(u32 offset) const { u32 v = 0; hc.read(offset, 4, v, 0); return v; }
@@ -48,12 +50,14 @@ struct host {
         require(hc.write(offset, 4, v), "register write accepted");
         if (offset == 0x08) hc.service_lists(memory);
     }
+
     u32 alloc(u32 bytes) { const u32 at = free; free += (bytes + 15) & ~15u; return at; }
 
     host() {
         hc.frame_ticks = 1;
         hc.reset();
     }
+
     // The driver's start: an HCCA, an empty periodic table, all lists enabled, operational.
     void start() {
         reg(0x18, hcca);
@@ -61,6 +65,7 @@ struct host {
         reg(0x10, 0x80000000u | 0x42); // MIE, WDH, RHSC
         reg(0x04, 0x80 | 0x04 | 0x10);  // operational, periodic and control lists
     }
+
     void frames(u32 count) { while (count--) hc.run_frame(memory); }
 
     // A general TD: direction (0 SETUP, 1 OUT, 2 IN), toggle (2 DATA0, 3 DATA1), interrupt delay.
@@ -72,6 +77,7 @@ struct host {
         w32(at + 12, length ? buffer + length - 1 : 0);
         return at;
     }
+
     u32 ed(u8 address, u8 endpoint, u32 packet, u32 head, u32 tail) {
         const u32 at = alloc(16);
         w32(at, address | u32(endpoint) << 7 | packet << 16);
@@ -112,6 +118,7 @@ struct host {
         }
         return r;
     }
+
     // One bulk transfer on the bulk list: out's bytes, or up to in bytes back. Returns the IN data
     // and the TD's condition code (in data_code).
     result bulk(u8 address, u8 endpoint, std::vector<u8> out, u32 in = 0) {
@@ -147,18 +154,21 @@ struct rig {
         h.hc.attach(0, &internal);
         internal.attach(3, &pad.hub);
     }
+
     HID_digital_button &button(const char *name) {
         for (auto &b : pad.hid.controller.digital_buttons)
             if (!std::strcmp(b.name, name)) return b;
         require(false, "button exists");
         std::abort();
     }
+
     HID_analog_axis &axis(const char *name) {
         for (auto &a : pad.hid.controller.analog_axes)
             if (!std::strcmp(a.name, name)) return a;
         require(false, "axis exists");
         std::abort();
     }
+
     void port_reset() {
         h.reg(0x54, 0x10);
         h.frames(10);

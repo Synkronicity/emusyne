@@ -116,6 +116,7 @@ static void verify(const graph &g, limits budget) {
 }
 
 static uint32_t random32(uint32_t &s) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+
 static void compare_paths(const graph &g, const program &p, uint32_t seed) {
     if (g.blocks.empty()) return;
     uint32_t pc = g.blocks.front().pc, block_id = 0;

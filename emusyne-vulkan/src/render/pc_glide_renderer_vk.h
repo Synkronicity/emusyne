@@ -24,6 +24,7 @@ struct pc_glide_renderer {
     [[nodiscard]] VkImageView output_view() const {
         return display_gamma_active ? display_view : color_display_view;
     }
+
     [[nodiscard]] VkImageView depth_output_view() const { return depth_display_view; }
     [[nodiscard]] VkImageView inspect_texture(
         const std::shared_ptr<const PC::glide_texture> &texture);

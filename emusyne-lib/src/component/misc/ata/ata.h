@@ -81,6 +81,7 @@ struct core {
     [[nodiscard]] bool present() const {
         return (resident && resident->size()) || (image && image_size) || (read_at && image_size);
     }
+
     [[nodiscard]] bool selected() const { return !dev1(); }
     [[nodiscard]] bool dev1() const { return endpoint == endpoint_kind::packet || (endpoint == endpoint_kind::channel && (drvhead & 0x10)); }
     [[nodiscard]] bool cd_present() const { return cd && (endpoint == endpoint_kind::packet || cd->present()); }
@@ -121,6 +122,7 @@ struct core {
         } else for (u32 i = 0; i < 512; i++) buf[i] = (present() && off + i < image_size) ? image[off + i] : 0;
         buf_pos = 0; buf_len = 512;
     }
+
     void store_buf_to(u32 lba) {
         activity = true;
         const u64 off = static_cast<u64>(lba) * 512;
@@ -144,6 +146,7 @@ struct core {
         if (dev1()) return (status & 0x08) != 0;
         return (status & 0x08) && buf_pos < buf_len; // DRQ
     }
+
     u16 read_data16() {
         if (dma_pending || !(status & 8) || (status & 0x80)) return 0xffff;
         if (dev1() && cd_present() && !pkt_data.empty()) return atapi_read16();
@@ -160,6 +163,7 @@ struct core {
         }
         return v;
     }
+
     void write_data16(u16 v) {
         if (dma_pending || !(status & 8) || (status & 0x80)) return;
         if (dev1() && cd_present() && cdb_phase) { atapi_write16(v); return; }
@@ -189,6 +193,7 @@ struct core {
             else { status &= ~0x08; writing = false; set_irq(); }
         }
     }
+
     void next_sector_ready() {
 #if defined(PC_IRQ_CENSUS)
         ++stat_sector_phases;

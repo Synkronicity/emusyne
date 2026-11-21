@@ -42,14 +42,17 @@ struct board {
         };
         gpu.reset();
     }
+
     void instance32(u32 offset, u32 value) {
         for (u32 i = 0; i < 4; ++i) memory[gpu.instance_address(offset + i)] = static_cast<u8>(value >> (8 * i));
     }
+
     u32 read_instance32(u32 offset) {
         u32 value = 0;
         for (u32 i = 0; i < 4; ++i) value |= u32(memory[gpu.instance_address(offset + i)]) << (8 * i);
         return value;
     }
+
     void ram32(u32 address, u32 value) { std::memcpy(memory.data() + address, &value, 4); }
     bool reg(u32 offset, u32 value) { return gpu.write(offset, 4, value); }
     u32 reg(u32 offset) {

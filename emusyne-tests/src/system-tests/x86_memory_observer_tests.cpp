@@ -30,6 +30,7 @@ template<variants V> struct x86_region_test_access {
         CHECK(count.demand_bytes == 30);
         CHECK(cpu.memory_observer->depth == 0);
     }
+
     static void crossings(core<V> &cpu) {
         const auto before = cpu.memory_observer->models[0].total();
         cpu.wr32(SEG_DS, 0x4FFE, 0x76543210);
@@ -39,10 +40,12 @@ template<variants V> struct x86_region_test_access {
         CHECK(count.loads == 2 && count.stores == 2);
         CHECK(cpu.memory_observer->depth == 0);
     }
+
     static void cached_translation(core<V> &cpu, u32 linear, u32 physical) {
         auto &e = cpu.tlb[(linear >> 12) & 2047];
         e.tag = (linear >> 12) + 1; e.physical_page = physical; e.permissions = 7;
     }
+
     static void run_block(core<V> &cpu, u64 &master) {
         typename core<V>::decoded_block owner;
         cpu.regs.EIP = 0x1000;

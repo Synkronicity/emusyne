@@ -31,16 +31,19 @@ struct service {
     [[nodiscard]] u64 timer_target(const clock &c) const {
         return c.counter_at(pace_check_board ? std::min(event_board, pace_check_board) : event_board);
     }
+
     void arm(const host_timer &host, const clock &c) const { host.arm(timer_target(c)); }
     [[nodiscard]] bool paused(const host_timer &host, u64 counter) const {
         return static_cast<unsigned __int128>(counter - suspend_counter) * 1'000'000'000u >
                static_cast<unsigned __int128>(max_gap_ns) * host.counter_hz;
     }
+
     void interrupt_taken(u64 cycles, u64 nominal_hz) {
         if (!paced) return;
         in_service = true;
         service_limit = cycles + nominal_hz / (1'000'000'000 / service_limit_ns);
     }
+
     bool pace(const host_timer &host, const clock &c, u64 master, u64 cycles, u64 nominal_hz, bool handling,
               bool deliverable, u64 wait_loop_cycles, u64 &waits, u64 &rewound) {
         const u64 now = host.counter();

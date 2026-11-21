@@ -50,6 +50,7 @@ struct host_copies {
             add(u64(span.first), u64(span.second));
         };
     }
+
     void hand_over(batch &&handed, bool merged) {
         for (const Key &key : handed.keys) records[key].last_job = handed.job;
         if (merged && !pending.empty()) {
@@ -63,6 +64,7 @@ struct host_copies {
             pending.push_back(std::move(handed));
         }
     }
+
     [[nodiscard]] size_t last_over(u32 begin, u32 end) const {
         size_t last = pending.size();
         for (size_t i = 0; i < pending.size(); ++i)
@@ -70,10 +72,12 @@ struct host_copies {
                 if (begin < to && end > from) last = i;
         return last;
     }
+
     template<typename SpanOf>
     std::vector<Key> closure(u32 begin, u32 end, SpanOf span_of) {
         return closure_of_spans(begin, end, one_span(span_of));
     }
+
     template<typename SpansOf>
     std::vector<Key> closure_of_spans(u32 begin, u32 end, SpansOf spans_of) {
         const batch &all = pending.back();
@@ -98,10 +102,12 @@ struct host_copies {
         std::sort(order.begin(), order.end(), [&](const Key &a, const Key &b) { return records[a].serial < records[b].serial; });
         return order;
     }
+
     template<typename Leaves, typename SpanOf>
     void leave(Leaves leaves, SpanOf span_of, u64 memory_size) {
         leave_spans(leaves, one_span(span_of), memory_size);
     }
+
     template<typename Leaves, typename SpansOf>
     void leave_spans(Leaves leaves, SpansOf spans_of, u64 memory_size) {
         batch &all = pending.back();
@@ -113,6 +119,7 @@ struct host_copies {
             });
         if (all.keys.empty()) pending.clear();
     }
+
     void pending_memory(u64 memory_size, std::vector<u64> &pages, std::vector<std::pair<u32, u32>> &ranges, u32 &begin,
                         u32 &end) const {
         u32 first = 0xffffffffu, last = 0;
@@ -157,6 +164,7 @@ struct early_stores {
         ring.push_back({job, std::move(stores)});
         if (ring.size() > count) ring.pop_front();
     }
+
     [[nodiscard]] const entry *of(u64 job) const {
         for (const auto &e : ring)
             if (e.job == job) return &e;

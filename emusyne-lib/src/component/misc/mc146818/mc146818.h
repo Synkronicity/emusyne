@@ -63,22 +63,27 @@ struct core {
         ram[0x0C] = 0;
         mark_dirty();
     }
+
     [[nodiscard]] bool irq_active() const { return (ram[0x0C] & ram[0x0B] & 0x70) != 0; }
     void periodic_tick() { ram[0x0C] |= 0x40; }
     [[nodiscard]] u8 decode(u8 value) const {
         return (ram[0x0B] & 4) ? value : (value >> 4) * 10 + (value & 15);
     }
+
     [[nodiscard]] u8 encode(u8 value) const {
         return (ram[0x0B] & 4) ? value : (value / 10) * 16 + value % 10;
     }
+
     [[nodiscard]] u8 hour() const {
         const u8 h = decode(ram[4] & 0x7f);
         return (ram[0x0B] & 2) ? h : h % 12 + ((ram[4] & 0x80) ? 12 : 0);
     }
+
     void set_hour(u8 h) {
         ram[4] = (ram[0x0B] & 2) ? encode(h) :
             encode(h % 12 ? h % 12 : 12) | (h >= 12 ? 0x80 : 0);
     }
+
     void tick_second() {
         if (ram[0x0B] & 0x80) return;
         mark_dirty();
@@ -129,6 +134,7 @@ struct core {
         if (ram[index] != val) mark_dirty();
         ram[index] = val;
     }
+
     u8 read(u8 port) {
         if (!port) return index;
         if (index >= ram_size) return 0xff;
@@ -157,6 +163,7 @@ struct core {
         }
         write(port & 1, val);
     }
+
     [[nodiscard]] u8 read_banked(u8 port, bool upper_enabled) {
         if ((port & 2) && upper_enabled) {
             if (!(port & 1)) return 0xff; // 72h is a write-only index port

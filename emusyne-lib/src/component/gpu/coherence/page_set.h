@@ -16,6 +16,7 @@ struct page_set {
         end = 0;
         spans.clear();
     }
+
     bool add(u64 from, u64 to, u64 memory_size) {
         to = std::min(to, memory_size);
         if (from >= to) return false;
@@ -37,6 +38,7 @@ struct page_set {
         end = std::max(end, (last + 1) << 12);
         return grew;
     }
+
     [[nodiscard]] bool overlaps(u64 from, u64 to) const {
         if (from >= end || to <= begin || from >= to) return false;
         const u64 last = (std::min(to, end) - 1) >> 12;
@@ -44,6 +46,7 @@ struct page_set {
             if ((bits[page >> 6] >> (page & 63)) & 1) return true;
         return false;
     }
+
     [[nodiscard]] bool touches(u64 from, u64 to) const {
         if (!overlaps(from, to)) return false;
         for (const auto &[first, last] : spans)
