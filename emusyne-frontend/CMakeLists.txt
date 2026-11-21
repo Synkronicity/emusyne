@@ -24,6 +24,7 @@ add_library(emusyne-frontend STATIC
         src/xbox_save_files.cpp  # Xbox game saves: export, import and the archive
         src/xbox_save_files.h
         src/xbox_save_console.cpp  # the console a disk's saves are signed on and the titles' keys (the Xbox core's EEPROM and certificate code)
+        src/xbox_auto_scale.h
         src/miniz_export.h)
 
 target_include_directories(emusyne-frontend PUBLIC

@@ -39,8 +39,8 @@
 #include "apu/host.h"
 #include "apu/xbox_aci.h"
 #include "apu/xbox_apu.h"
-#include "gpu/nv2a_pci.h"
-#include "gpu/xbox_agp.h"
+#include "gpu/pci.h"
+#include "xbox_agp.h"
 #include "usb/xbox_controller.h"
 #include "usb/xbox_usb.h"
 
