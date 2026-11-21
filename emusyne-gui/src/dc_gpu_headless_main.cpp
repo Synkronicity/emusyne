@@ -32,9 +32,20 @@
 #include "chd_source.h"
 #include "helpers/test_env.h"
 
+namespace headless {
+u32 crc32_buf(const void *data, size_t len);
+}
+
 namespace {
 
 struct input_window { u64 start{}, end{}; std::string button; i32 analog_raw = -1; };
+
+void print_usage()
+{
+    printf("usage: emusyne-headless dreamcast.retail <disc.gdi|.cue|.cdi|.chd> --hw-render|--hw-every [--bios dir] [--frames N]\n"
+           "    [--interval N] [--shot F]... [--out prefix] [--crc] [--press btn:start:end]... [--replay f.einp] [--rtc epoch]\n"
+           "    [--chd-mode ram|disc|async|stream] [--option key=value] [--saves dir] [--clock pct] [--bench-from F] [--vk-validation]\n");
+}
 
 static const core_option_description *dreamcast_option(std::string_view id)
 {
@@ -214,6 +225,8 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
     std::string rom, bios = std::string(get_user_dir()) + "/Documents/emu/bios/dreamcast", outp = "/tmp/dcgpu";
     std::string saves_base;
     u64 frames = 200;
+    u64 interval = 0;
+    bool crc = false;
     u64 gpu_bench_from = 0;
     bool benchmark = false, vk_validation = false;
     f64 clock_pct = 100;
@@ -241,6 +254,8 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         else if (arg == "--frames") frames = strtoull(next("--frames").c_str(), nullptr, 10);
         else if (arg == "--out") outp = next("--out");
         else if (arg == "--shot") shots.push_back(strtoull(next("--shot").c_str(), nullptr, 10));
+        else if (arg == "--interval") interval = strtoull(next("--interval").c_str(), nullptr, 10);
+        else if (arg == "--crc") crc = true;
         else if (arg == "--press") {
             std::string spec = next("--press");
             size_t first_colon = spec.find(':'), second_colon = spec.find(':', first_colon + 1);
@@ -273,9 +288,18 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         }
         else if (arg == "--replay") replay_file = next("--replay");
         else if (arg == "--rtc") rtc_epoch = strtoll(next("--rtc").c_str(), nullptr, 10);
-        else if (arg == "dreamcast.retail") continue;
-        else if (arg[0] != '-') rom = arg;
-        else continue;
+        else if (arg == "--legacy" || arg == "--el1") continue;
+        else if (arg == "dreamcast.retail" || arg == "auto") continue;
+        else if (arg.rfind("--", 0) == 0) {
+            printf("unknown option '%s'\n", arg.c_str());
+            print_usage();
+            return 1;
+        }
+        else if (!rom.empty()) {
+            printf("unexpected argument %s (disc is %s)\n", arg.c_str(), rom.c_str());
+            return 1;
+        }
+        else rom = arg;
     }
 
     input_record_header replay_header;
@@ -336,10 +360,12 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         printf("--replay: %s -> %zu windows, %llu frames, rtc %lld\n", replay_file.c_str(), inputs.size(), static_cast<unsigned long long>(next_frame), static_cast<long long>(rtc_epoch));
     }
     if (rom.empty()) {
-        printf("usage: emusyne-gpu-headless <disc.gdi|.chd> [--bios dir] [--frames N] [--shot F]... [--replay f.einp] [--rtc epoch] [--hw-every] [--bench-from F] [--vk-validation] [--option key=value]\n");
+        print_usage();
         return 1;
     }
-    if (shots.empty()) shots.push_back(frames - 1);
+    if (interval)
+        for (u64 frame = 0; frame < frames; frame += interval) shots.push_back(frame);
+    if (shots.empty() || interval) shots.push_back(frames - 1);
 
     if (!has_replay) {
         if (!make_machine_construction_request(
@@ -396,6 +422,11 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         chd_loaded = mfs_add_chd_path(&mfs, rom.c_str(), mfs.chd_mode == CHD_ASYNC ? &disc_async : nullptr);
     else {
         std::filesystem::path file_path = rom;
+        std::error_code status_error;
+        if (!std::filesystem::is_regular_file(file_path, status_error)) {
+            printf("failed to load disc %s: no such file\n", rom.c_str());
+            return 1;
+        }
         std::string dir = file_path.parent_path().string();
         if (dir.empty()) dir = ".";
         mfs.clear();
@@ -561,6 +592,9 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
             if (!host.take_display(hw_pixels.data(), &shown)) std::fill(hw_pixels.begin(), hw_pixels.end(), 0xff000000u);
             snprintf(path, sizeof(path), "%s_hw_f%05llu.png", outp.c_str(), static_cast<unsigned long long>(f));
             stbi_write_png(path, 640, 480, 4, hw_pixels.data(), 640 * 4);
+            if (crc)
+                printf("CRC-HW f%05llu %08X 640x480\n", static_cast<unsigned long long>(f),
+                       headless::crc32_buf(hw_pixels.data(), hw_pixels.size() * sizeof(u32)));
             const auto counts = host.counts();
             printf("[shot f%llu] frame %llu  renders=%llu rtt=%llu blits=%llu presents=%llu holds=%llu stores=%llu "
                    "touches=%llu dropped=%llu views=%llu pages=%llu\n",
@@ -577,6 +611,9 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         jsm_present(sys, jsm::systems::DREAMCAST, *disp, sw_pixels.data(), 0, 0, w, h, nullptr, out_cols, out_rows, updated_uv);
         snprintf(path, sizeof(path), "%s_sw_f%05llu.png", outp.c_str(), static_cast<unsigned long long>(f));
         stbi_write_png(path, static_cast<i32>(w), static_cast<i32>(h), 4, sw_pixels.data(), static_cast<i32>(w * 4));
+        if (crc)
+            printf("CRC f%05llu %08X %ux%u\n", static_cast<unsigned long long>(f),
+                   headless::crc32_buf(sw_pixels.data(), static_cast<size_t>(w) * h * 4), w, h);
         printf("  wrote %s_{sw,hw}_f%05llu.png  (sw %ux%u)\n", outp.c_str(), static_cast<unsigned long long>(f), w, h);
     }
 
