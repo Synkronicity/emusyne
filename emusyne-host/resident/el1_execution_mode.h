@@ -31,7 +31,6 @@ inline constexpr const char *unavailable_reason =
     "Legacy process execution requires an explicit --legacy override.";
 #endif
 
-// On Windows the PC and Xbox run only in the Windows Hypervisor Platform's VM.
 inline constexpr bool x86_machines_unavailable =
 #if defined(_WIN32) && !defined(EMUSYNE_HAS_WHP)
     true;
