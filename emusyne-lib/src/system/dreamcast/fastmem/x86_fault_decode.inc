@@ -1,13 +1,26 @@
 static bool decode_access(fault_context *uc, bool &is_write, u8 &sz, u64 &sval, u32 &ilen, u32 &lreg, u8 &lkind) {
     const u8 *p0 = reinterpret_cast<const u8 *>(get_pc(uc)), *ip = p0;
-    bool osz = false; u8 rex = 0;
+    bool osz = false;
+    u8 rex = 0;
     for (;;) {
-        if (*ip == 0x66) { osz = true; ip++; continue; }
-        if ((*ip & 0xF0) == 0x40) { rex = *ip; ip++; continue; }
+        if (*ip == 0x66) {
+            osz = true;
+            ip++;
+            continue;
+        }
+        if ((*ip & 0xF0) == 0x40) {
+            rex = *ip;
+            ip++;
+            continue;
+        }
         break;
     }
-    u8 op = *ip++, op2 = 0; bool two = false;
-    if (op == 0x0F) { two = true; op2 = *ip++; }
+    u8 op = *ip++, op2 = 0;
+    bool two = false;
+    if (op == 0x0F) {
+        two = true;
+        op2 = *ip++;
+    }
     const bool w = (rex & 8) != 0;
     lkind = 0;
     u8 g1 = 0;
@@ -54,19 +67,30 @@ static bool decode_access(fault_context *uc, bool &is_write, u8 &sz, u64 &sval, 
         is_write = (g1 == 0xF6 || g1 == 0xF7) ? (reg == 2 || reg == 3) : (reg != 7);
         lkind = 100;
     }
-    if (rm == 4) { u8 sib = *ip++; if (mod == 0 && (sib & 7) == 5) ip += 4; }
-    else if (mod == 0 && rm == 5) ip += 4;
-    if (mod == 1) ip += 1; else if (mod == 2) ip += 4;
+    if (rm == 4) {
+        u8 sib = *ip++;
+        if (mod == 0 && (sib & 7) == 5) ip += 4;
+    } else if (mod == 0 && rm == 5) ip += 4;
+    if (mod == 1) ip += 1;
+    else if (mod == 2) ip += 4;
     const u32 dreg = reg | ((rex & 4) ? 8u : 0u);
-    if (op == 0xC6) { sval = *ip; ip += 1; }
-    else if (op == 0xC7) { i32 imm; memcpy(&imm, ip, 4); ip += 4; sval = static_cast<u64>(static_cast<i64>(imm)); }
-    else if (g1 == 0x80) ip += 1; // grp1 imm8
+    if (op == 0xC6) {
+        sval = *ip;
+        ip += 1;
+    } else if (op == 0xC7) {
+        i32 imm;
+        memcpy(&imm, ip, 4);
+        ip += 4;
+        sval = static_cast<u64>(static_cast<i64>(imm));
+    } else if (g1 == 0x80) ip += 1; // grp1 imm8
     else if (g1 == 0x81) ip += (osz ? 2 : 4); // grp1 imm16/32
     else if (g1 == 0x83) ip += 1; // grp1 imm8 (sign-ext)
     else if ((g1 == 0xF6) && (reg == 0 || reg == 1)) ip += 1; // grp3 test imm8
     else if ((g1 == 0xF7) && (reg == 0 || reg == 1)) ip += (osz ? 2 : 4); // grp3 test imm16/32
-    else if (is_write && !g1) { u64 v = get_reg(uc, dreg);
-                           sval = sz == 1 ? (v & 0xFF) : sz == 2 ? (v & 0xFFFF) : sz == 4                         ? (v & 0xFFFF'FFFFull) : v; }
+    else if (is_write && !g1) {
+        u64 v = get_reg(uc, dreg);
+        sval = sz == 1 ? (v & 0xFF) : sz == 2 ? (v & 0xFFFF) : sz == 4                         ? (v & 0xFFFF'FFFFull) : v;
+    }
     lreg = dreg;
     ilen = static_cast<u32>(ip - p0);
     return true;

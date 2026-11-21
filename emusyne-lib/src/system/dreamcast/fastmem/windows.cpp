@@ -75,8 +75,14 @@ static volatile long long g_fseq = 0;
 static void fring_push(u8 type, u32 va, u32 slot, u32 gen, u64 rip = 0, u8 aux = 0) {
     u64 s = static_cast<u64>(_InterlockedIncrement64(&g_fseq)) - 1;
     forensic_ev &e = g_fring[s & 511];
-    e.seq = s; e.tid = GetCurrentThreadId(); e.type = type; e.aux = aux;
-    e.va = va; e.slot = slot; e.gen = gen; e.rip = rip;
+    e.seq = s;
+    e.tid = GetCurrentThreadId();
+    e.type = type;
+    e.aux = aux;
+    e.va = va;
+    e.slot = slot;
+    e.gen = gen;
+    e.rip = rip;
 }
 #endif
 static hm_stats g_hm{};
@@ -89,13 +95,19 @@ static unsigned long long g_mmup_map, g_mmup_unmap, g_mmup_veh, g_mmup_reval, g_
 static unsigned long long g_mmup_map_n, g_mmup_unmap_n;
 struct mmup_scope { unsigned long long *a, t0; explicit mmup_scope(unsigned long long *x) : a(x), t0(__rdtsc()) {} ~mmup_scope() { *a += __rdtsc() - t0; } };
 static void mmuprof_dump() {
-    unsigned long long span = __rdtsc() - g_mmup_t0; if (!span) return;
+    unsigned long long span = __rdtsc() - g_mmup_t0;
+    if (!span) return;
     auto p = [&](unsigned long long v) { return 100.0 * static_cast<f64>(v) / static_cast<f64>(span); };
     fprintf(stderr, "[mmu-prof] of wall: MapView %.2f%% (%llu calls) UnmapView %.2f%% (%llu calls) VEH-total %.2f%% TI-reval %.2f%%\n",
             p(g_mmup_map), g_mmup_map_n, p(g_mmup_unmap), g_mmup_unmap_n, p(g_mmup_veh), p(g_mmup_reval));
 }
 
-static struct mmup_init_t { mmup_init_t() { g_mmup_t0 = __rdtsc(); atexit(mmuprof_dump); } } g_mmup_init;
+static struct mmup_init_t {
+    mmup_init_t() {
+        g_mmup_t0 = __rdtsc();
+        atexit(mmuprof_dump);
+    }
+} g_mmup_init;
 #endif
 
 static constexpr u64 ram_shm_size() { return RAM_SIZE; }
@@ -116,7 +128,8 @@ static inline u64 slotbit(i32 slot, u64 idx) { return static_cast<u64>(slot) * g
 static void unmap_view(i32 slot, u32 base_idx, u32 ngran) {
     {
 #if DC_MMU_PROF
-        mmup_scope s(&g_mmup_unmap); g_mmup_unmap_n++;
+        mmup_scope s(&g_mmup_unmap);
+        g_mmup_unmap_n++;
 #endif
         p_UnmapViewOfFileEx(win_of_slot(slot) + (static_cast<u64>(base_idx) << 12), MEM_PRESERVE_PLACEHOLDER);
     }
@@ -131,16 +144,29 @@ static void drop_overlap(i32 slot, u32 base, u32 n) {
     if (vs.empty()) return;
     for (u32 g = 0; g < n;) {
         u32 idx = base + g;
-        if (idx >= g_widx_n || !tbit(g_wmapped, slotbit(slot, idx))) { g++; continue; }
+        if (idx >= g_widx_n || !tbit(g_wmapped, slotbit(slot, idx))) {
+            g++;
+            continue;
+        }
         u32 lo = idx >= (MAX_VIEW_GRAN - 1) ? idx - (MAX_VIEW_GRAN - 1) : 0;
         u32 fb = 0, fn = 0;
         for (u32 b = idx;; b--) {
             auto it = vs.find(b);
-            if (it != vs.end() && b + view_len(it->second) > idx) { fb = b; fn = view_len(it->second); break; }
+            if (it != vs.end() && b + view_len(it->second) > idx) {
+                fb = b;
+                fn = view_len(it->second);
+                break;
+            }
             if (b == lo) break;
         }
-        if (fn) { unmap_view(slot, fb, fn); vs.erase(fb); g = (fb + fn) - base; }
-        else { cbit(g_wmapped, slotbit(slot, idx)); g++; }
+        if (fn) {
+            unmap_view(slot, fb, fn);
+            vs.erase(fb);
+            g = (fb + fn) - base;
+        } else {
+            cbit(g_wmapped, slotbit(slot, idx));
+            g++;
+        }
     }
 }
 
@@ -153,11 +179,15 @@ static bool map_run(i32 slot, u32 base_idx, u64 base_gran, u32 n, DWORD prot) {
         g_dbg_coal_retry++;
         VirtualFree(dst, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
         VirtualFree(dst, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        if (!map_view_at(dst, base_gran << 12, size, prot)) { g_dbg_coal_fail++; return false; }
+        if (!map_view_at(dst, base_gran << 12, size, prot)) {
+            g_dbg_coal_fail++;
+            return false;
+        }
     }
     for (u32 g = 0; g < n; g++) sbit(g_wmapped, slotbit(slot, base_idx + g));
     g_slot_views[slot][base_idx] = (static_cast<u64>(base_gran) << 32) | n;
-    g_hm.mmap_calls++; g_hm.mapped_granules += n;
+    g_hm.mmap_calls++;
+    g_hm.mapped_granules += n;
     if (g_codeprot_en) cp_note_map(slot, base_idx, static_cast<u32>(base_gran), n, dst);
     return true;
 }
@@ -206,7 +236,10 @@ static void cp_note_map(i32 slot, u32 base_idx, u32 page0, u32 n, u8 *dst) {
         auto &al = g_cp_alias[p];
         al.push_back((static_cast<u32>(slot) << 20) | (base_idx + g));
         if (al.size() >= 32 && (al.size() & 31) == 0) cp_compact(p);
-        if (g_cp_state[p] == 1) { DWORD old; VirtualProtect(dst + (static_cast<u64>(g) << 12), 4096, PAGE_READONLY, &old); }
+        if (g_cp_state[p] == 1) {
+            DWORD old;
+            VirtualProtect(dst + (static_cast<u64>(g) << 12), 4096, PAGE_READONLY, &old);
+        }
     }
 }
 
@@ -217,10 +250,14 @@ u8 codeprot_protect(u32 off, u32 span) {
     const u32 o = off & 0x00FF'FFFFu;
     const u32 p0 = o >> 12, p1 = (o + (span ? span - 1 : 0)) >> 12;
     if (p1 >= CP_NP) return 0;
-    for (u32 p = p0; p <= p1; p++) if (g_cp_writes[p] >= 2) { g_cp_refused++; return 0; }
+    for (u32 p = p0; p <= p1; p++) if (g_cp_writes[p] >= 2) {
+        g_cp_refused++;
+        return 0;
+    }
     for (u32 p = p0; p <= p1; p++) {
         if (g_cp_state[p] == 1) continue;
-        g_cp_state[p] = 1; g_cp_protects++;
+        g_cp_state[p] = 1;
+        g_cp_protects++;
         DWORD old;
         VirtualProtect(g_ram_shm + (static_cast<u64>(p) << 12), 4096, PAGE_READONLY, &old);
         cp_compact(p);
@@ -237,12 +274,17 @@ bool codeprot_write(u32 off) {
     g_cp_state[p] = 2;
     if (g_cp_writes[p] < 255) g_cp_writes[p]++;
     g_cp_write_events++;
-    DWORD old; VirtualProtect(g_ram_shm + (static_cast<u64>(p) << 12), 4096, PAGE_READWRITE, &old);
+    DWORD old;
+    VirtualProtect(g_ram_shm + (static_cast<u64>(p) << 12), 4096, PAGE_READWRITE, &old);
     g_cp_flush = true;
     return true;
 }
 
-bool codeprot_take_flush() { if (!g_cp_flush) return false; g_cp_flush = false; return true; }
+bool codeprot_take_flush() {
+    if (!g_cp_flush) return false;
+    g_cp_flush = false;
+    return true;
+}
 
 // VirtualAlloc2 / MapViewOfFile3 live in kernelbase.dll, Win10+.
 typedef PVOID(WINAPI *VirtualAlloc2_fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, PVOID, ULONG);
@@ -262,15 +304,19 @@ static bool resolve_apis() {
 
 static bool map_view_at(u8 *dst, u64 file_off, u64 bytes, DWORD prot) {
 #if DC_MMU_PROF
-    mmup_scope s(&g_mmup_map); g_mmup_map_n++;
+    mmup_scope s(&g_mmup_map);
+    g_mmup_map_n++;
 #endif
     if (!p_MapViewOfFile3(g_mmu_section, GetCurrentProcess(), dst, file_off, static_cast<SIZE_T>(bytes),
                           MEM_REPLACE_PLACEHOLDER, prot, nullptr, 0)) {
         g_hm.true_bails++;
 #if DC_HOSTMMU_DIAG
-        { static u64 n = 0; if (n++ < 12)
+        {
+            static u64 n = 0;
+            if (n++ < 12)
             fprintf(stderr, "[hmmap] FAIL err=%lu dst=%p foff=%llx bytes=%llx prot=%lx\n",
-                    GetLastError(), (void *)dst, (unsigned long long)file_off, (unsigned long long)bytes, prot); }
+                    GetLastError(), (void *)dst, (unsigned long long)file_off, (unsigned long long)bytes, prot);
+        }
 #endif
         return false;
     }
@@ -300,7 +346,8 @@ static u8 *g_bake_state = nullptr;
 static volatile bool g_bake_flush = false;
 static bool g_bake_enabled = true;
 static void bake_vprotect_page(u32 hp, DWORD prot) {
-    u32 base = hp * g_hpsz; DWORD old;
+    u32 base = hp * g_hpsz;
+    DWORD old;
     for (u32 r : REGION_BASES) for (u32 m : RAM_MIRRORS) VirtualProtect(g_base + r + m + base, g_hpsz, prot, &old);
 }
 
@@ -314,7 +361,11 @@ void bake_protect(u32 off) {
     bake_vprotect_page(hp, PAGE_READONLY);
 }
 
-bool bake_take_flush() { if (!g_bake_flush) return false; g_bake_flush = false; return true; }
+bool bake_take_flush() {
+    if (!g_bake_flush) return false;
+    g_bake_flush = false;
+    return true;
+}
 
 void bake_reset() {
     if (!g_bake_state) return;
@@ -323,7 +374,11 @@ void bake_reset() {
     g_bake_flush = false;
 }
 
-void bake_set_enabled(bool e) { if (e == g_bake_enabled) return; g_bake_enabled = e; if (!e) bake_reset(); }
+void bake_set_enabled(bool e) {
+    if (e == g_bake_enabled) return;
+    g_bake_enabled = e;
+    if (!e) bake_reset();
+}
 
 static bool bake_on_write_fault(u8 *addr) {
     if (!g_bake_state) return false;
@@ -333,20 +388,26 @@ static bool bake_on_write_fault(u8 *addr) {
     u32 hp = (ro & 0x00FF'FFFF) / g_hpsz;
     if (g_bake_state[hp] != 1) return false;
     bake_vprotect_page(hp, PAGE_READWRITE);
-    g_bake_state[hp] = 2; g_bake_flush = true;
+    g_bake_state[hp] = 2;
+    g_bake_flush = true;
     return true;
 }
 
 static bool handle_fault(u8 *addr, CONTEXT *uc) {
     if (!g_base || addr < g_base || addr >= g_base + FASTMEM_SIZE) return false;
-    bool is_write; u8 sz; u64 sval = 0; u32 ilen, lreg; u8 lkind;
+    bool is_write;
+    u8 sz;
+    u64 sval = 0;
+    u32 ilen, lreg;
+    u8 lkind;
     if (!decode_access(uc, is_write, sz, sval, ilen, lreg, lkind)) return false;
     u32 va = static_cast<u32>(addr - g_base);
     g_core->note_fastmem_fault();
     if (lkind == 100) {
         fused_access f;
         if (!decode_fused(reinterpret_cast<const u8 *>(get_pc(uc)), f) || f.sz == 8) return false;
-        u64 result = 0, flags = 0; bool writes = false;
+        u64 result = 0, flags = 0;
+        bool writes = false;
         run_fused(f, g_core->jit_bus_read(va, f.sz), get_reg(uc, f.src), uc->EFlags, result, writes, flags);
         if (writes && f.to_reg) set_reg(uc, f.src, fused_reg_result(f, get_reg(uc, f.src), result));
         else if (writes) g_core->jit_bus_write(va, f.sz, result);
@@ -361,21 +422,26 @@ static bool handle_fault(u8 *addr, CONTEXT *uc) {
 }
 
 static void crash_report(const char *where, u8 *addr, bool is_write, CONTEXT *uc) {
-    static u64 n = 0; if (n++ >= 8) return;
+    static u64 n = 0;
+    if (n++ >= 8) return;
     const char *reg = "other";
     if (g_pool && addr >= g_pool && addr < g_pool + static_cast<u64>(MMU_ASID_SLOTS) * g_winsz) {
         i32 slot = static_cast<i32>((addr - g_pool) / g_winsz);
         u64 eoff = (addr - g_pool) - static_cast<u64>(slot) * g_winsz;
         u32 va = static_cast<u32>(eoff);
         fprintf(stderr, "[CRASH] %s window addr=%p slot=%d va=%08x wr=%d rip=%p\n",
-                where, (void *)addr, slot, va, is_write, (void *)get_pc(uc)); return;
+                where, (void *)addr, slot, va, is_write, (void *)get_pc(uc));
+        return;
     }
-    u64 rip = get_pc(uc); u8 *modbase = reinterpret_cast<u8 *>(GetModuleHandleW(nullptr));
+    u64 rip = get_pc(uc);
+    u8 *modbase = reinterpret_cast<u8 *>(GetModuleHandleW(nullptr));
     if (g_ram_shm && addr >= g_ram_shm && addr < g_ram_shm + ram_shm_size()) reg = "ram_shm";
     else if (g_base && addr >= g_base && addr < g_base + FASTMEM_SIZE) reg = "nonmmu-fastmem";
-    MEMORY_BASIC_INFORMATION mbi{}; SIZE_T q = VirtualQuery(addr, &mbi, sizeof mbi);
+    MEMORY_BASIC_INFORMATION mbi{};
+    SIZE_T q = VirtualQuery(addr, &mbi, sizeof mbi);
     const char *st = !q ? "query-fail" : mbi.State == MEM_COMMIT ? "COMMIT" : mbi.State == MEM_RESERVE                               ? "RESERVE" : "FREE";
-    MEMORY_BASIC_INFORMATION sb{}; VirtualQuery(g_ram_shm, &sb, sizeof sb);
+    MEMORY_BASIC_INFORMATION sb{};
+    VirtualQuery(g_ram_shm, &sb, sizeof sb);
     const char *sst = sb.State == MEM_COMMIT ? "COMMIT" : sb.State == MEM_RESERVE ? "RESERVE" : "FREE";
     void *core_rb = g_core ? g_core->ram_base : nullptr;
     fprintf(stderr, "[CRASH] %s addr=%p (shm+%lld) region=%s wr=%d rip=%p rva=%llx | vq:%s prot=%lx base=%p rgn=%llx | g_ram_shm=%p vq:%s rgn=%llx | core.ram_base=%p\n",
@@ -415,7 +481,8 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
             fprintf(stderr, "[fastmem] refused: another SH4 core owns the fastmem region (one per process); this core runs without fastmem\n");
             return nullptr;
         }
-        *ram_out = g_base + 0x0C00'0000; return g_base;
+        *ram_out = g_base + 0x0C00'0000;
+        return g_base;
     }
     if (!resolve_apis()) {
         fprintf(stderr, "[fastmem] VirtualAlloc2/MapViewOfFile3 unavailable (need Windows 10+); running without fastmem\n");
@@ -423,11 +490,18 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
     }
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                     static_cast<DWORD>(RAM_SIZE >> 32), static_cast<DWORD>(RAM_SIZE & 0xFFFF'FFFFu), nullptr);
-    if (!sec) { fprintf(stderr, "[fastmem] CreateFileMapping failed (%lu)\n", GetLastError()); return nullptr; }
+    if (!sec) {
+        fprintf(stderr, "[fastmem] CreateFileMapping failed (%lu)\n", GetLastError());
+        return nullptr;
+    }
 
     u8 *base = static_cast<u8 *>(p_VirtualAlloc2(nullptr, nullptr, FASTMEM_SIZE,
                                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
-    if (!base) { fprintf(stderr, "[fastmem] VirtualAlloc2 reserve failed (%lu)\n", GetLastError()); CloseHandle(sec); return nullptr; }
+    if (!base) {
+        fprintf(stderr, "[fastmem] VirtualAlloc2 reserve failed (%lu)\n", GetLastError());
+        CloseHandle(sec);
+        return nullptr;
+    }
 
     i32 mapped = 0;
     for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) {
@@ -446,25 +520,43 @@ u8 *setup(SH4::core *sh4, void *cur_ram, u8 **ram_out) {
     {
         u8 *ram = base + 0x0C00'0000;
         memcpy(ram, cur_ram, RAM_SIZE);
-        { volatile u8 sink = 0;
-          for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) {
-              u8 *a = base + rb + m;
-              for (u64 off = 0; off < RAM_SIZE; off += 4096) sink = static_cast<u8>(sink + a[off]);
-          }
-          (void)sink; }
-        g_base = base; g_core = sh4; g_section = sec;
-        { SYSTEM_INFO si; GetSystemInfo(&si); g_hpsz = si.dwPageSize; // 4KB on Win x64
-          g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
-          g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1)); }
+        {
+            volatile u8 sink = 0;
+            for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) {
+                u8 *a = base + rb + m;
+                for (u64 off = 0; off < RAM_SIZE; off += 4096) sink = static_cast<u8>(sink + a[off]);
+            }
+            (void)sink;
+        }
+        g_base = base;
+        g_core = sh4;
+        g_section = sec;
+        {
+            SYSTEM_INFO si;
+            GetSystemInfo(&si);
+            g_hpsz = si.dwPageSize; // 4KB on Win x64
+            g_bake_np = static_cast<u32>(RAM_SIZE) / g_hpsz;
+            g_bake_state = static_cast<u8 *>(calloc(g_bake_np, 1));
+        }
         g_veh = AddVectoredExceptionHandler(1 /*call first*/, veh);
-        if (!g_veh) { fprintf(stderr, "[fastmem] AddVectoredExceptionHandler failed\n"); g_base = nullptr; g_core = nullptr; g_section = nullptr; goto fail; }
+        if (!g_veh) {
+            fprintf(stderr, "[fastmem] AddVectoredExceptionHandler failed\n");
+            g_base = nullptr;
+            g_core = nullptr;
+            g_section = nullptr;
+            goto fail;
+        }
         fprintf(stderr, "[fastmem] hardware fastmem up (Windows): region %p (4GB full-VA, linear), RAM mapped at 28 aliases\n", static_cast<void *>(base));
         *ram_out = ram;
         return base;
     }
 
 fail:
-    for (i32 i = 0; i < mapped; i++) { u32 rb = REGION_BASES[i / 4]; u32 m = RAM_MIRRORS[i % 4]; UnmapViewOfFile(base + rb + m); }
+    for (i32 i = 0; i < mapped; i++) {
+        u32 rb = REGION_BASES[i / 4];
+        u32 m = RAM_MIRRORS[i % 4];
+        UnmapViewOfFile(base + rb + m);
+    }
     VirtualFree(base, 0, MEM_RELEASE);
     CloseHandle(sec);
     return nullptr;
@@ -473,13 +565,22 @@ fail:
 void teardown(u8 *base) {
     if (!base || base != g_base) return;
     if (!g_pool) {
-        if (g_veh) { RemoveVectoredExceptionHandler(g_veh); g_veh = nullptr; }
+        if (g_veh) {
+            RemoveVectoredExceptionHandler(g_veh);
+            g_veh = nullptr;
+        }
         g_core = nullptr;
     }
-    if (g_bake_state) { free(g_bake_state); g_bake_state = nullptr; }
+    if (g_bake_state) {
+        free(g_bake_state);
+        g_bake_state = nullptr;
+    }
     for (u32 rb : REGION_BASES) for (u32 m : RAM_MIRRORS) UnmapViewOfFile(base + rb + m);
     VirtualFree(base, 0, MEM_RELEASE);
-    if (g_section) { CloseHandle(g_section); g_section = nullptr; }
+    if (g_section) {
+        CloseHandle(g_section);
+        g_section = nullptr;
+    }
     g_base = nullptr;
 }
 
@@ -619,18 +720,29 @@ void *mmu_set_asid(u32 asid) {
 #if DC_HOSTMMU_DIAG
                 fring_push(FEV_SWITCH_EVICT, asid, static_cast<u32>(s), g_win_gen);
 #endif
-                evict_slot(s); g_slot_gen[s] = g_win_gen;
+                evict_slot(s);
+                g_slot_gen[s] = g_win_gen;
             }
 #if DC_HOSTMMU_DIAG
             else fring_push(FEV_SWITCH, asid, static_cast<u32>(s), g_win_gen);
 #endif
-            g_cur_slot = s; return win_of_slot(s);
+            g_cur_slot = s;
+            return win_of_slot(s);
         }
     g_hm.asid_switches++;
     i32 slot = -1;
-    for (i32 s = 0; s < MMU_ASID_SLOTS; s++) if (g_slot_asid[s] < 0) { slot = s; break; }
-    if (slot < 0) { slot = static_cast<i32>(g_slot_rr++ % MMU_ASID_SLOTS); g_hm.asid_evicts++; evict_slot(slot); }
-    g_slot_asid[slot] = a; g_cur_slot = slot; g_slot_gen[slot] = g_win_gen;
+    for (i32 s = 0; s < MMU_ASID_SLOTS; s++) if (g_slot_asid[s] < 0) {
+        slot = s;
+        break;
+    }
+    if (slot < 0) {
+        slot = static_cast<i32>(g_slot_rr++ % MMU_ASID_SLOTS);
+        g_hm.asid_evicts++;
+        evict_slot(slot);
+    }
+    g_slot_asid[slot] = a;
+    g_cur_slot = slot;
+    g_slot_gen[slot] = g_win_gen;
     return win_of_slot(slot);
 }
 
@@ -639,31 +751,53 @@ static bool handle_mmu(u8 *addr, bool hw_write, CONTEXT *uc) {
     i32 slot = static_cast<i32>(poff / g_winsz);
     u64 eoff = poff - static_cast<u64>(slot) * g_winsz;
     u32 va = static_cast<u32>(eoff);
-    bool is_write; u8 sz; u64 val = 0; u32 ilen = 0, lreg = 0; u8 lkind;
+    bool is_write;
+    u8 sz;
+    u64 val = 0;
+    u32 ilen = 0, lreg = 0;
+    u8 lkind;
     bool decoded = decode_access(uc, is_write, sz, val, ilen, lreg, lkind);
-    if (!decoded) { is_write = hw_write; sz = 4; lkind = 100; g_hm.decode_fallbacks++; }
+    if (!decoded) {
+        is_write = hw_write;
+        sz = 4;
+        lkind = 100;
+        g_hm.decode_fallbacks++;
+    }
     i32 r = g_core->jit_mmu_fault(va, sz, is_write, val);
 #if DC_HOSTMMU_DIAG
     fring_push(FEV_FAULT, va, static_cast<u32>(slot), g_win_gen,
                static_cast<u64>(uc->Rip), static_cast<u8>((r & 3) | (is_write ? 4 : 0)));
 #endif
-    switch (r & 3) { case 0: g_hm.map_faults++; break; case 1: g_hm.mmio_faults++; break;
-                     case 2: g_hm.true_bails++; break; default: g_hm.chain_faults++; break; }
+    switch (r & 3) {
+        case 0: g_hm.map_faults++; break;
+        case 1: g_hm.mmio_faults++; break;
+        case 2: g_hm.true_bails++; break;
+        default: g_hm.chain_faults++; break;
+    }
 #if DC_HOSTMMU_DIAG
-    { static u64 n = 0; static u32 lva = 0; static u64 same = 0; static u64 lowfaults = 0;
-        if (va == lva) same++; else same = 0; lva = va;
-        bool low = va < 0x8000'0000u; if (low) lowfaults++;
+    {
+        static u64 n = 0;
+        static u32 lva = 0;
+        static u64 same = 0;
+        static u64 lowfaults = 0;
+        if (va == lva) same++;
+        else same = 0;
+        lva = va;
+        bool low = va < 0x8000'0000u;
+        if (low) lowfaults++;
         if ((n++ & 0x7F) == 0 || same == 3000 || (low && lowfaults <= 40))
             fprintf(stderr, "[hmflt] #%llu va=%08x r=%d wr=%d sz=%u same=%llu low=%llu (map=%llu bail=%llu mmio=%llu)\n",
                     (unsigned long long)n, va, r, is_write, sz, (unsigned long long)same, (unsigned long long)lowfaults,
-                    (unsigned long long)g_hm.map_faults, (unsigned long long)g_hm.true_bails, (unsigned long long)g_hm.mmio_faults); }
+                    (unsigned long long)g_hm.map_faults, (unsigned long long)g_hm.true_bails, (unsigned long long)g_hm.mmio_faults);
+    }
 #endif
     if (r == 3) return false;
     if (r == 0) return true;
     if (r == 1 && lkind != 100) {
         g_core->note_fastmem_fault();
         if (!is_write) complete_load(uc, lreg, lkind, val);
-        set_pc(uc, get_pc(uc) + ilen); return true;
+        set_pc(uc, get_pc(uc) + ilen);
+        return true;
     }
 #if SH4_CI_WIN_OK
     if (!g_core->in_native) SH4_CI_LONGJMP(g_core->ci_jmp);
@@ -673,12 +807,19 @@ static bool handle_mmu(u8 *addr, bool hw_write, CONTEXT *uc) {
 }
 
 u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
-    if (g_pool) { *ram_out = g_ram_shm; *win_out = g_pool; return g_pool; }
+    if (g_pool) {
+        *ram_out = g_ram_shm;
+        *win_out = g_pool;
+        return g_pool;
+    }
     if (!resolve_apis() || !p_UnmapViewOfFileEx) {
         fprintf(stderr, "[hostmmu] VirtualAlloc2/MapViewOfFile3/UnmapViewOfFileEx unavailable; staying on software MMU\n");
-        *ram_out = nullptr; *win_out = nullptr; return nullptr;
+        *ram_out = nullptr;
+        *win_out = nullptr;
+        return nullptr;
     }
-    SYSTEM_INFO si; GetSystemInfo(&si);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
     if (!g_hpsz) g_hpsz = si.dwPageSize; // 4KB on win x64
     if (g_hpsz != 4096) {
         fprintf(stderr, "[hostmmu] flat windows require 4KB host pages; using software MMU\n");
@@ -688,29 +829,51 @@ u8 *setup_mmu(SH4::core *sh4, void *cur_ram, u8 **ram_out, u8 **win_out) {
 
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                     static_cast<DWORD>(shmsz >> 32), static_cast<DWORD>(shmsz & 0xFFFF'FFFFu), nullptr);
-    if (!sec) { fprintf(stderr, "[hostmmu] CreateFileMapping failed (%lu)\n", GetLastError()); return nullptr; }
+    if (!sec) {
+        fprintf(stderr, "[hostmmu] CreateFileMapping failed (%lu)\n", GetLastError());
+        return nullptr;
+    }
     u8 *shm = static_cast<u8 *>(MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(shmsz)));
-    if (!shm) { fprintf(stderr, "[hostmmu] base MapViewOfFile failed (%lu)\n", GetLastError()); CloseHandle(sec); return nullptr; }
+    if (!shm) {
+        fprintf(stderr, "[hostmmu] base MapViewOfFile failed (%lu)\n", GetLastError());
+        CloseHandle(sec);
+        return nullptr;
+    }
     memcpy(shm, cur_ram, RAM_SIZE);
 
     const u64 poolsz = static_cast<u64>(MMU_ASID_SLOTS) * g_winsz;
     u8 *pool = static_cast<u8 *>(p_VirtualAlloc2(nullptr, nullptr, static_cast<SIZE_T>(poolsz),
                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
-    if (!pool) { fprintf(stderr, "[hostmmu] reserve window pool failed (%lu)\n", GetLastError()); UnmapViewOfFile(shm); CloseHandle(sec); return nullptr; }
+    if (!pool) {
+        fprintf(stderr, "[hostmmu] reserve window pool failed (%lu)\n", GetLastError());
+        UnmapViewOfFile(shm);
+        CloseHandle(sec);
+        return nullptr;
+    }
 
-    g_pool = pool; g_ram_shm = shm; g_mmu_section = sec; g_core = sh4;
+    g_pool = pool;
+    g_ram_shm = shm;
+    g_mmu_section = sec;
+    g_core = sh4;
     g_wmapped = static_cast<u8 *>(calloc((static_cast<u64>(MMU_ASID_SLOTS) * g_widx_n) >> 3, 1));
-    for (i32 s = 0; s < MMU_ASID_SLOTS; s++) { g_slot_asid[s] = -1; g_slot_views[s].clear(); g_slot_views[s].reserve(1u << 12); }
+    for (i32 s = 0; s < MMU_ASID_SLOTS; s++) {
+        g_slot_asid[s] = -1;
+        g_slot_views[s].clear();
+        g_slot_views[s].reserve(1u << 12);
+    }
     g_slot_asid[0] = static_cast<i32>(sh4->regs.PTEH.asid);
-    g_cur_slot = 0; g_slot_rr = 0;
+    g_cur_slot = 0;
+    g_slot_rr = 0;
     g_cp_state = static_cast<u8 *>(calloc(CP_NP, 1));
     g_cp_writes = static_cast<u8 *>(calloc(CP_NP, 1));
     g_cp_alias = new std::vector<u32>[CP_NP];
-    g_cp_flush = false; g_codeprot_en = false;
+    g_cp_flush = false;
+    g_codeprot_en = false;
     if (!g_veh) g_veh = AddVectoredExceptionHandler(1, veh);
     fprintf(stderr, "[hostmmu] host-MMU flat up (Windows): %d ASID windows @%p (%lluGB each, 4KB pages), RAM %.0fMB\n",
             MMU_ASID_SLOTS, static_cast<void *>(pool), static_cast<unsigned long long>(g_winsz >> 30), static_cast<f64>(shmsz) / 1048576.0);
-    *ram_out = shm; *win_out = pool;
+    *ram_out = shm;
+    *win_out = pool;
     return pool;
 }
 
@@ -721,14 +884,26 @@ void teardown_mmu() {
     if (g_codeprot_en) fprintf(stderr, "[codeprot] protected-pages=%llu write-events=%llu refused-blocks=%llu\n",
             (unsigned long long)g_cp_protects, (unsigned long long)g_cp_write_events, (unsigned long long)g_cp_refused);
     g_codeprot_en = false;
-    for (i32 s = 0; s < MMU_ASID_SLOTS; s++) { evict_slot(s); g_slot_asid[s] = -1; }
+    for (i32 s = 0; s < MMU_ASID_SLOTS; s++) {
+        evict_slot(s);
+        g_slot_asid[s] = -1;
+    }
     VirtualFree(g_pool, 0, MEM_RELEASE);
     if (g_ram_shm) UnmapViewOfFile(g_ram_shm);
     if (g_mmu_section) CloseHandle(g_mmu_section);
-    if (g_wmapped) { free(g_wmapped); g_wmapped = nullptr; }
-    free(g_cp_state); g_cp_state = nullptr; free(g_cp_writes); g_cp_writes = nullptr;
-    delete[] g_cp_alias; g_cp_alias = nullptr;
-    g_pool = nullptr; g_ram_shm = nullptr; g_mmu_section = nullptr;
+    if (g_wmapped) {
+        free(g_wmapped);
+        g_wmapped = nullptr;
+    }
+    free(g_cp_state);
+    g_cp_state = nullptr;
+    free(g_cp_writes);
+    g_cp_writes = nullptr;
+    delete[] g_cp_alias;
+    g_cp_alias = nullptr;
+    g_pool = nullptr;
+    g_ram_shm = nullptr;
+    g_mmu_section = nullptr;
 }
 
 
@@ -746,7 +921,10 @@ void *sh4_low_chunk_alloc(size_t bytes) {
     void *p = dc_fastmem::p_VirtualAlloc2(GetCurrentProcess(), nullptr, bytes,
                                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ep, 1);
     static u32 logged = 0;
-    if (logged < 4) { logged++; fprintf(stderr, "[blkpool] low-VA chunk %p (%zu KB)%s\n", p, bytes >> 10, p ? "" : " FAILED -> heap fallback"); }
+    if (logged < 4) {
+        logged++;
+        fprintf(stderr, "[blkpool] low-VA chunk %p (%zu KB)%s\n", p, bytes >> 10, p ? "" : " FAILED -> heap fallback");
+    }
     return p;
 }
 

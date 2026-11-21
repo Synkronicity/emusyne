@@ -18,10 +18,19 @@ struct fused_access {
 
 inline bool decode_fused(const u8 *p0, fused_access &f) {
     const u8 *ip = p0;
-    bool osz = false; u8 rex = 0;
+    bool osz = false;
+    u8 rex = 0;
     for (;;) {
-        if (*ip == 0x66) { osz = true; ip++; continue; }
-        if ((*ip & 0xF0) == 0x40) { rex = *ip; ip++; continue; }
+        if (*ip == 0x66) {
+            osz = true;
+            ip++;
+            continue;
+        }
+        if ((*ip & 0xF0) == 0x40) {
+            rex = *ip;
+            ip++;
+            continue;
+        }
         break;
     }
     const bool w = (rex & 8) != 0;
@@ -30,7 +39,9 @@ inline bool decode_fused(const u8 *p0, fused_access &f) {
     const bool alu = f.op < 0x40 && (f.op & 7) < 4; // 00-03 ADD ... 38-3B CMP: r/m, r and r, r/m
     if (f.op == 0x0F) {
         if (*ip++ != 0xAF) return false;
-        f.op = 0xAF; f.sz = w ? 8 : (osz ? 2 : 4); f.to_reg = true; // imul r, r/m
+        f.op = 0xAF; // imul r, r/m
+        f.sz = w ? 8 : (osz ? 2 : 4);
+        f.to_reg = true;
     } else if (alu) {
         f.sz = (f.op & 1) ? (w ? 8 : (osz ? 2 : 4)) : 1;
         f.to_reg = (f.op & 2) != 0;
@@ -43,13 +54,28 @@ inline bool decode_fused(const u8 *p0, fused_access &f) {
     const u8 mod = modrm >> 6, reg = (modrm >> 3) & 7, rm = modrm & 7;
     if (mod == 3) return false;
     f.sub = alu ? static_cast<u8>(f.op >> 3) : reg;
-    if (rm == 4) { const u8 sib = *ip++; if (mod == 0 && (sib & 7) == 5) ip += 4; }
-    else if (mod == 0 && rm == 5) ip += 4;
-    if (mod == 1) ip += 1; else if (mod == 2) ip += 4;
-    const auto imm8 = [&] { f.imm = static_cast<u64>(static_cast<i64>(static_cast<i8>(*ip))); ip += 1; };
+    if (rm == 4) {
+        const u8 sib = *ip++;
+        if (mod == 0 && (sib & 7) == 5) ip += 4;
+    } else if (mod == 0 && rm == 5) ip += 4;
+    if (mod == 1) ip += 1;
+    else if (mod == 2) ip += 4;
+    const auto imm8 = [&] {
+        f.imm = static_cast<u64>(static_cast<i64>(static_cast<i8>(*ip)));
+        ip += 1;
+    };
     const auto imm_v = [&] {
-        if (osz) { i16 v; memcpy(&v, ip, 2); ip += 2; f.imm = static_cast<u64>(static_cast<i64>(v)); }
-        else { i32 v; memcpy(&v, ip, 4); ip += 4; f.imm = static_cast<u64>(static_cast<i64>(v)); }
+        if (osz) {
+            i16 v;
+            memcpy(&v, ip, 2);
+            ip += 2;
+            f.imm = static_cast<u64>(static_cast<i64>(v));
+        } else {
+            i32 v;
+            memcpy(&v, ip, 4);
+            ip += 4;
+            f.imm = static_cast<u64>(static_cast<i64>(v));
+        }
     };
     switch (f.op) {
         case 0x80: case 0x83: imm8(); break;
@@ -89,8 +115,10 @@ inline void run_fused(const fused_access &f, u64 m, u64 src, u64 flags, u64 &res
         af = ((x ^ y ^ r) & 0x10) != 0;
     };
     writes = false;
-    if (f.op == 0x84 || f.op == 0x85) { r = m & b; logic = true; }
-    else if (f.op == 0xF6 || f.op == 0xF7) {
+    if (f.op == 0x84 || f.op == 0x85) {
+        r = m & b;
+        logic = true;
+    } else if (f.op == 0xF6 || f.op == 0xF7) {
         switch (f.sub) {
             case 0: case 1: r = m & b; logic = true; break; // TEST r/m, imm
             case 2: r = ~m & mask; writes = true; flags_change = false; break; // NOT: no flags
@@ -120,7 +148,11 @@ inline void run_fused(const fused_access &f, u64 m, u64 src, u64 flags, u64 &res
     result = r;
     flags_out = flags;
     if (!flags_change) return;
-    if (logic) { cf = false; of = false; af = false; }
+    if (logic) {
+        cf = false;
+        of = false;
+        af = false;
+    }
     constexpr u64 CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800;
     flags_out &= ~(CF | PF | AF | ZF | SF | OF);
     if (cf) flags_out |= CF;

@@ -9,11 +9,19 @@ namespace DREAMCAST {
 
 bool HOST_MEMORY::bring_up_fastmem() {
     if (bus->cpu.hw_fastmem) return true;
-    if (bus->cpu.fastmem_base) { bus->cpu.hw_fastmem = true; bus->cpu.drop_block_cache(); return true; }
+    if (bus->cpu.fastmem_base) {
+        bus->cpu.hw_fastmem = true;
+        bus->cpu.drop_block_cache();
+        return true;
+    }
     u8 *newram = nullptr;
     u8 *base = dc_fastmem::setup(&bus->cpu, bus->RAM, &newram);
     if (!base) return false;
-    free(bus->RAM); bus->RAM = newram; bus->cpu.ram_base = newram; bus->cpu.fastmem_base = base; bus->cpu.hw_fastmem = true;
+    free(bus->RAM);
+    bus->RAM = newram;
+    bus->cpu.ram_base = newram;
+    bus->cpu.fastmem_base = base;
+    bus->cpu.hw_fastmem = true;
     bus->cpu.bake_state_fn = &dc_fastmem::bake_page_state;
     bus->cpu.bake_protect_fn = &dc_fastmem::bake_protect;
     bus->cpu.bake_flush_fn = &dc_fastmem::bake_take_flush;
@@ -49,7 +57,8 @@ static bool dc_wince_tlb_approved(const char *product_id) {
 void HOST_MEMORY::relayout_mmu() {
     if (bus->RAM && !bus->cpu.mmu_win_base) {
         const char *ip = static_cast<const char *>(bus->RAM) + 0x8040;
-        u32 n = 0; for (; n < 10 && ip[n] > ' '; ++n) disc_product_id[n] = ip[n];
+        u32 n = 0;
+        for (; n < 10 && ip[n] > ' '; ++n) disc_product_id[n] = ip[n];
         disc_product_id[n] = 0;
         disc_wince_approved = dc_wince_tlb_approved(disc_product_id);
         fprintf(stderr, "[dc] IP.BIN product='%s' wince-approved=%d\n", disc_product_id, disc_wince_approved);
@@ -74,7 +83,8 @@ void HOST_MEMORY::relayout_mmu() {
         bus->cpu.wince_tlb_hack = (wince_tlb_mode == 1)         ? 2u
                            : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
         bus->cpu.ci_win = bus->cpu.ci_hostmem;
-        bus->cpu.mmu_map = &dc_fastmem::mmu_map_page; bus->cpu.mmu_flush_cb = &dc_fastmem::mmu_flush;
+        bus->cpu.mmu_map = &dc_fastmem::mmu_map_page;
+        bus->cpu.mmu_flush_cb = &dc_fastmem::mmu_flush;
         bus->cpu.mmu_unmap_cb = &dc_fastmem::mmu_unmap_page;
         bus->cpu.mmu_asid_cb = &dc_fastmem::mmu_set_asid;
         bus->cpu.jit_mmu = bus->cpu.jit_enable && want_hostmem;
@@ -94,25 +104,37 @@ void HOST_MEMORY::relayout_mmu() {
         dc_fastmem::set_ti_lazy(ti_lazy_mode == 1 || (ti_lazy_mode == 2 && disc_wince_approved));
         return;
     }
-    if ((!bus->cpu.jit_enable || !want_hostmem) && !bus->cpu.ci_hostmem) { bus->cpu.jit_mmu = false; return; }
+    if ((!bus->cpu.jit_enable || !want_hostmem) && !bus->cpu.ci_hostmem) {
+        bus->cpu.jit_mmu = false;
+        return;
+    }
     if (bus->cpu.jit_async) bus->cpu.async_jit.drain();
     bus->gdrom.dma_complete_now();
     u8 *newram = nullptr, *win = nullptr;
-    if (!dc_fastmem::setup_mmu(&bus->cpu, bus->RAM, &newram, &win)) { bus->cpu.jit_mmu = false; return; }
+    if (!dc_fastmem::setup_mmu(&bus->cpu, bus->RAM, &newram, &win)) {
+        bus->cpu.jit_mmu = false;
+        return;
+    }
     bool was_window = (bus->cpu.fastmem_base != nullptr);
     if (!was_window) free(bus->RAM);
-    bus->RAM = newram; bus->cpu.ram_base = newram;
+    bus->RAM = newram;
+    bus->cpu.ram_base = newram;
     bus->setup_mmap();
-    if (was_window) { dc_fastmem::teardown(bus->cpu.fastmem_base); bus->cpu.fastmem_base = nullptr; }
+    if (was_window) {
+        dc_fastmem::teardown(bus->cpu.fastmem_base);
+        bus->cpu.fastmem_base = nullptr;
+    }
     bus->cpu.hw_fastmem = false;
-    bus->cpu.mmu_win_base = win; bus->cpu.mmu_hostmem = true;
+    bus->cpu.mmu_win_base = win;
+    bus->cpu.mmu_hostmem = true;
     bus->cpu.mmu_premap = want_premap;
     bus->cpu.sq_flush_phys_enable = want_sq_burst;
     bus->cpu.wince_tlb_hack = (wince_tlb_mode == 1)         ? 2u
                        : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
     dc_fastmem::set_ti_lazy(ti_lazy_mode == 1 || (ti_lazy_mode == 2 && disc_wince_approved));
     bus->cpu.ci_win = bus->cpu.ci_hostmem;
-    bus->cpu.mmu_map = &dc_fastmem::mmu_map_page; bus->cpu.mmu_flush_cb = &dc_fastmem::mmu_flush;
+    bus->cpu.mmu_map = &dc_fastmem::mmu_map_page;
+    bus->cpu.mmu_flush_cb = &dc_fastmem::mmu_flush;
     bus->cpu.mmu_unmap_cb = &dc_fastmem::mmu_unmap_page;
     bus->cpu.mmu_asid_cb = &dc_fastmem::mmu_set_asid;
     bus->cpu.bake_state_fn = nullptr;
