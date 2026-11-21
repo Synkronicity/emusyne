@@ -126,6 +126,8 @@ private:
     void build_modifier_volume_pipelines();
     void build_resolve_pipeline();
     void build_oit_pipelines();
+    void destroy_view_decoder();
+    void destroy_pipelines();
     void free_targets();
     void ensure_vbuf(u32 bytes);
     void seed_target(const snapshot &s, const u32 *seed, u32 tw, u32 th);

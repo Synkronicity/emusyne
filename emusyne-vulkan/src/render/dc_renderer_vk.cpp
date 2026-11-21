@@ -985,6 +985,42 @@ void dc_renderer::teardown() {
     }
     for (auto &c : copies) if (c.buffer) vmaDestroyBuffer(allocator, c.buffer, static_cast<VmaAllocation>(c.allocation));
     copies.clear();
+    destroy_view_decoder();
+    for (auto &slot : displays) destroy_display(slot);
+    if (small_img) {
+        vmaDestroyImage(allocator, small_img, static_cast<VmaAllocation>(small_alloc));
+        small_img = nullptr;
+        small_alloc = nullptr;
+    }
+    for (auto &kv : texcache) if (kv.second.t.img != white_tex.img) destroy_tex(kv.second.t);
+    texcache.clear();
+    if (vbuf) {
+        vmaDestroyBuffer(allocator, vbuf, static_cast<VmaAllocation>(vbuf_alloc));
+        vbuf = nullptr;
+    }
+    if (fog_table_buf) {
+        vmaDestroyBuffer(allocator, fog_table_buf, static_cast<VmaAllocation>(fog_table_alloc));
+        fog_table_buf = nullptr;
+        fog_table_alloc = nullptr;
+        fog_table_map = nullptr;
+    }
+    for (auto &kv : samplers) if (kv.second && kv.second != ctx->sampler_nearest) vkDestroySampler(ctx->device, kv.second, nullptr);
+    samplers.clear();
+    destroy_tex(white_tex);
+    destroy_pipelines();
+    free_targets();
+    if (cmd_pool) {
+        vkDestroyCommandPool(ctx->device, cmd_pool, nullptr);
+        cmd_pool = nullptr;
+    }
+    if (allocator) {
+        vmaDestroyAllocator(allocator);
+        allocator = nullptr;
+    }
+    initialized = false;
+}
+
+void dc_renderer::destroy_view_decoder() {
     if (view_table_buf) {
         vmaDestroyBuffer(allocator, view_table_buf, static_cast<VmaAllocation>(view_table_alloc));
         view_table_buf = nullptr;
@@ -1010,27 +1046,9 @@ void dc_renderer::teardown() {
         view_cs = nullptr;
     }
     view_pipeline_failed = false;
-    for (auto &slot : displays) destroy_display(slot);
-    if (small_img) {
-        vmaDestroyImage(allocator, small_img, static_cast<VmaAllocation>(small_alloc));
-        small_img = nullptr;
-        small_alloc = nullptr;
-    }
-    for (auto &kv : texcache) if (kv.second.t.img != white_tex.img) destroy_tex(kv.second.t);
-    texcache.clear();
-    if (vbuf) {
-        vmaDestroyBuffer(allocator, vbuf, static_cast<VmaAllocation>(vbuf_alloc));
-        vbuf = nullptr;
-    }
-    if (fog_table_buf) {
-        vmaDestroyBuffer(allocator, fog_table_buf, static_cast<VmaAllocation>(fog_table_alloc));
-        fog_table_buf = nullptr;
-        fog_table_alloc = nullptr;
-        fog_table_map = nullptr;
-    }
-    for (auto &kv : samplers) if (kv.second && kv.second != ctx->sampler_nearest) vkDestroySampler(ctx->device, kv.second, nullptr);
-    samplers.clear();
-    destroy_tex(white_tex);
+}
+
+void dc_renderer::destroy_pipelines() {
     auto kill_pipe = [&](VkPipeline &p) {
         if (p) {
             vkDestroyPipeline(ctx->device, p, nullptr);
@@ -1095,15 +1113,5 @@ void dc_renderer::teardown() {
     kill_sh(snap_oit_fs);
     kill_sh(snap_oit_nolock_fs);
     kill_sh(oit_resolve_fs);
-    free_targets();
-    if (cmd_pool) {
-        vkDestroyCommandPool(ctx->device, cmd_pool, nullptr);
-        cmd_pool = nullptr;
-    }
-    if (allocator) {
-        vmaDestroyAllocator(allocator);
-        allocator = nullptr;
-    }
-    initialized = false;
 }
 #endif
