@@ -141,6 +141,9 @@ template<kind model, typename Bus, typename Disc> struct IWM {
     FDD<model, Bus, Disc> drive[2];
     std::vector<Disc> my_disks{};
     FDD<model, Bus, Disc> *selected_drive = &drive[0];
+    static constexpr u64 disk2_motor_off_delay = 14'318'180;
+    u64 motor_off_at{~0ull};
+    FDD<model, Bus, Disc> *motor_off_drive{};
 
     struct {
         u8 HEADSEL{}, CA0{}, CA1{}, CA2{}, LSTRB{}, ENABLE{}, SELECT{}, Q6{}, Q7{};
@@ -689,6 +692,9 @@ void IWM<model, Bus, Disc>::update_pwm(u8 val) {
 
 template<kind model, typename Bus, typename Disc>
 void IWM<model, Bus, Disc>::reset() {
+    if (motor_off_drive) motor_off_drive->write_motor_on(false);
+    motor_off_at = ~0ull;
+    motor_off_drive = nullptr;
     for (auto &d : drive) {
         d.head.track_num = 0;
         d.quarter_track = 0;
@@ -745,6 +751,11 @@ void IWM<model, Bus, Disc>::clock() {
     // Both Mac drives run their spindles independently; only the selected one feeds RDDATA.
     bool fluxed;
     if constexpr (model == apple2) {
+        if (bus->clock.master_cycles >= motor_off_at) {
+            motor_off_at = ~0ull;
+            motor_off_drive->write_motor_on(false);
+            motor_off_drive = nullptr;
+        }
         fluxed = selected_drive->clock();
     } else {
         const bool f0 = drive[0].clock();
@@ -929,8 +940,18 @@ void IWM<model, Bus, Disc>::access(u32 addr) {
                 selected_drive->phases |= (1u << p);
                 break;
             }
-            case 8: selected_drive->write_motor_on(false); break;
-            case 9: selected_drive->write_motor_on(true); break;
+            case 8:
+                if (selected_drive->motor_on && motor_off_at == ~0ull) {
+                    motor_off_at = bus->clock.master_cycles + disk2_motor_off_delay;
+                    motor_off_drive = selected_drive;
+                }
+                break;
+            case 9:
+                if (motor_off_drive && motor_off_drive != selected_drive) motor_off_drive->write_motor_on(false);
+                motor_off_at = ~0ull;
+                motor_off_drive = nullptr;
+                selected_drive->write_motor_on(true);
+                break;
             case 10: selected_drive = &drive[0]; break;
             case 11:
                 // Its status reads "not present", reg 7, which is how the .Sony driver learns the
