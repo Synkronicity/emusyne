@@ -38,6 +38,7 @@ void core::load_state(serialized_state &state, deserialize_ret &ret)
 {
     state.iter.offset = 0;
     have_sched_section = false; u32 sched_off = 0;
+    audio_output_ring *const output_ring = audio.output_ring;
 
     for (auto &sec : state.sections) {
         state.iter.offset = sec.offset;
@@ -55,6 +56,7 @@ void core::load_state(serialized_state &state, deserialize_ret &ret)
             default: break;
         }
     }
+    audio.output_ring = output_ring;
 
     scheduler.clear();
     register_scheduler_callbacks();
