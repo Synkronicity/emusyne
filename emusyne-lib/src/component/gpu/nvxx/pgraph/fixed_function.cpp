@@ -60,7 +60,7 @@ f32 spot_exponent(const fixed_function_state::light &light) { return curve_expon
 
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter) {
     const f32 value = as_float(parameter);
-    const auto in = [&](u32 first, u32 count) { return method >= first && method < first + count * 4; };
+    const auto in_range = [&](u32 first, u32 count) { return method >= first && method < first + count * 4; };
     const auto slot = [&](u32 first) { return (method - first) / 4; };
     if (method >= 0x1000 && method < 0x1400) {
         auto &light = state.lights[(method - 0x1000) / 0x80];
@@ -86,56 +86,56 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
         else return false;
         return true;
     }
-    if (in(0x03c0, 16)) {
+    if (in_range(0x03c0, 16)) {
         state.texgen[slot(0x03c0) / 4][slot(0x03c0) % 4] = parameter;
         return true;
     }
-    if (in(0x0420, 4)) {
+    if (in_range(0x0420, 4)) {
         state.texture_matrix_enable[slot(0x0420)] = parameter;
         return true;
     }
-    if (in(0x06c0, 64)) {
+    if (in_range(0x06c0, 64)) {
         state.texture_matrix[slot(0x06c0) / 16][slot(0x06c0) % 16] = value;
         return true;
     }
-    if (in(0x0840, 64)) {
+    if (in_range(0x0840, 64)) {
         const u32 at = slot(0x0840);
         state.texgen_plane[at / 16][(at / 4) % 4][at % 4] = value;
         return true;
     }
-    if (in(0x03a8, 3)) {
+    if (in_range(0x03a8, 3)) {
         state.factor[slot(0x03a8)] = value;
         return true;
     }
-    if (in(0x17b0, 3)) {
+    if (in_range(0x17b0, 3)) {
         state.back_factor[slot(0x17b0)] = value;
         return true;
     }
-    if (in(0x0a10, 3)) {
+    if (in_range(0x0a10, 3)) {
         state.scene[slot(0x0a10)] = value;
         return true;
     }
-    if (in(0x17a0, 3)) {
+    if (in_range(0x17a0, 3)) {
         state.back_scene[slot(0x17a0)] = value;
         return true;
     }
-    if (in(0x09e0, 6)) {
+    if (in_range(0x09e0, 6)) {
         state.shininess[slot(0x09e0)] = value;
         return true;
     }
-    if (in(0x1e28, 6)) {
+    if (in_range(0x1e28, 6)) {
         state.back_shininess[slot(0x1e28)] = value;
         return true;
     }
-    if (in(0x0a50, 4)) {
+    if (in_range(0x0a50, 4)) {
         state.eye[slot(0x0a50)] = value;
         return true;
     }
-    if (in(0x09c0, 3)) {
+    if (in_range(0x09c0, 3)) {
         state.fog_coefficients[slot(0x09c0)] = value;
         return true;
     }
-    if (in(0x09d0, 4)) {
+    if (in_range(0x09d0, 4)) {
         state.fog_plane[slot(0x09d0)] = value;
         return true;
     }

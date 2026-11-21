@@ -190,7 +190,7 @@ void DIAGNOSTICS::report_stuck_guest() {
             "DVD status %02x error %02x dma %u; bus master %02x/%02x; completion %s%lld us\n",
             static_cast<u32>(bus->ata.irq()), bus->ata.selected, bus->ata.last_command, bus->ata.drives[0].status, bus->ata.drives[0].error,
             static_cast<u32>(bus->ata.drives[0].dma_pending), bus->ata.drives[1].status, bus->ata.drives[1].error,
-            static_cast<u32>(bus->ata.drives[1].dma_pending), bus->ata.bm[0].command, bus->ata.bm[0].status,
+            static_cast<u32>(bus->ata.drives[1].dma_pending), bus->ata.bus_masters[0].command, bus->ata.bus_masters[0].status,
             bus->ide_done_at ? "due in " : "none ", bus->ide_done_at ? static_cast<long long>(static_cast<i64>(bus->ide_done_at - at) / static_cast<i64>(core::timing_hz / 1'000'000)) : 0ll);
     u32 intr = 0, intr_enable = 0, fifo = 0, graph = 0, crtc = 0;
     bus->gpu.read(0x000100, 4, intr);

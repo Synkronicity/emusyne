@@ -13,7 +13,7 @@ bool core::ide_dma_decodes(u16 port, u8 width) const {
 
 void core::update_ide_irq() {
     const bool level = ata.irq() && (!ide_done_at || now() >= ide_done_at);
-    if (level && !ata.sampled_irq) ata.bm[0].status |= 4;
+    if (level && !ata.sampled_irq) ata.bus_masters[0].status |= 4;
     ata.sampled_irq = level;
     lpc.set_device_irq(irq_source::ide, level);
 }
@@ -22,8 +22,8 @@ bool core::ide_dma_read(u16 port, u8 width, u32 &value) {
     value = 0;
     for (u8 n = 0; n < width; ++n) {
         const u8 offset = (port + n) & 15, reg = offset & 7;
-        const auto &bm = ata.bm[offset >> 3];
-        const u8 byte = reg == 0 ? bm.command : reg == 2 ? bm.status : reg >= 4 ? static_cast<u8>(bm.table >> (8 * (reg - 4))) : 0;
+        const auto &master = ata.bus_masters[offset >> 3];
+        const u8 byte = reg == 0 ? master.command : reg == 2 ? master.status : reg >= 4 ? static_cast<u8>(master.table >> (8 * (reg - 4))) : 0;
         value |= static_cast<u32>(byte) << (n * 8);
     }
     return true;
@@ -34,21 +34,21 @@ bool core::ide_dma_write(u16 port, u8 width, u32 value) {
         const u8 offset = (port + n) & 15, reg = offset & 7, byte = value >> (n * 8);
         if ((reg == 1 || reg == 3) && byte) return false;
         if (offset == 8 && (byte & 1)) return false; // secondary cable is not wired
-        const auto &bm = ata.bm[offset >> 3];
-        if (reg == 0 && (bm.status & 1) && (byte & 1) && ((byte ^ bm.command) & 8)) return false;
+        const auto &master = ata.bus_masters[offset >> 3];
+        if (reg == 0 && (master.status & 1) && (byte & 1) && ((byte ^ master.command) & 8)) return false;
     }
     for (u8 n = 0; n < width; ++n) {
         const u8 offset = (port + n) & 15, reg = offset & 7, byte = value >> (n * 8);
-        auto &bm = ata.bm[offset >> 3];
+        auto &master = ata.bus_masters[offset >> 3];
         if (reg == 0) {
-            const bool start = (byte & 1) && !(bm.command & 1);
-            bm.command = byte & 9;
-            if (!(byte & 1)) bm.status &= ~1u;
-            else if (start) bm.status |= 1;
-        } else if (reg == 2) bm.status = (bm.status & ~static_cast<u8>(byte & 6) & ~0x60u) | (byte & 0x60);
+            const bool start = (byte & 1) && !(master.command & 1);
+            master.command = byte & 9;
+            if (!(byte & 1)) master.status &= ~1u;
+            else if (start) master.status |= 1;
+        } else if (reg == 2) master.status = (master.status & ~static_cast<u8>(byte & 6) & ~0x60u) | (byte & 0x60);
         else if (reg >= 4) {
             const u32 shift = 8 * (reg - 4);
-            bm.table = ((bm.table & ~(255u << shift)) | (static_cast<u32>(byte) << shift)) & ~3u;
+            master.table = ((master.table & ~(255u << shift)) | (static_cast<u32>(byte) << shift)) & ~3u;
         }
     }
     ide_transfer();
@@ -56,15 +56,15 @@ bool core::ide_dma_write(u16 port, u8 width, u32 value) {
 }
 
 void core::ide_transfer() {
-    auto &bm = ata.bm[0];
+    auto &master = ata.bus_masters[0];
     auto &drive = ata.drives[ata.selected];
-    if (!(bm.status & 1) || !(bm.command & 1) || !drive.dma_pending) return;
+    if (!(master.status & 1) || !(master.command & 1) || !drive.dma_pending) return;
     if (!(ide_pci.command & 4) || !(ide_pci.channels & 2)) return;
     const auto bus_error = [&] {
-        bm.status = (bm.status & ~1u) | 2;
+        master.status = (master.status & ~1u) | 2;
         ide_pci.dma_fault_status |= 0x2000;
     };
-    if (static_cast<bool>(bm.command & 8) != drive.dma_to_host) {
+    if (static_cast<bool>(master.command & 8) != drive.dma_to_host) {
         bus_error();
         return;
     }
@@ -78,7 +78,7 @@ void core::ide_transfer() {
     struct segment { u32 physical, count; };
     std::vector<segment> parts;
     size_t remaining = drive.dma_data.size() - drive.dma_position;
-    u32 table = bm.table;
+    u32 table = master.table;
     bool end = false;
     while (remaining) {
         u32 physical;
@@ -88,8 +88,8 @@ void core::ide_transfer() {
         }
         settle_pending_ram(physical, 8, false);
         const auto *p = ram_data() + physical;
-        const auto le = [&](u32 off) { return static_cast<u32>(p[off]) | (static_cast<u32>(p[off + 1]) << 8) | (static_cast<u32>(p[off + 2]) << 16) | (static_cast<u32>(p[off + 3]) << 24); };
-        const u32 address = le(0), descriptor = le(4), length = (descriptor & 0xfffe) ? descriptor & 0xfffe : 65536;
+        const auto le32 = [&](u32 off) { return static_cast<u32>(p[off]) | (static_cast<u32>(p[off + 1]) << 8) | (static_cast<u32>(p[off + 2]) << 16) | (static_cast<u32>(p[off + 3]) << 24); };
+        const u32 address = le32(0), descriptor = le32(4), length = (descriptor & 0xfffe) ? descriptor & 0xfffe : 65536;
         const u32 count = std::min<size_t>(length, remaining);
         if ((address & 1) || (descriptor & 0x7fff0001) || (address & 0xffff) + length > 65536 ||
             !ram_span(address, count, physical)) {
@@ -121,7 +121,7 @@ void core::ide_transfer() {
         const size_t sectors = drive.dma_position / 512;
         drive.sec_count = static_cast<u8>(drive.xfer_left - sectors);
     }
-    if (end) bm.status &= ~1u;
+    if (end) master.status &= ~1u;
     // Short EOT leaves the device requesting the rest, with no IRQ.
     // Oversized PRDs leave Active set until software stops the controller.
     const size_t moved = drive.dma_position - started;

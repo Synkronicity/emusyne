@@ -20,7 +20,7 @@ struct channel {
     u8 selected{}, control{}, last_command{};
     u64 commands{};
     struct bus_master { u8 command{}, status{}; u32 table{}; };
-    std::array<bus_master, 2> bm{};
+    std::array<bus_master, 2> bus_masters{};
     bool sampled_irq{};
     channel() {
         drives[0].endpoint = ATA::core::endpoint_kind::disk;
@@ -39,7 +39,7 @@ struct channel {
     void reset() {
         selected = control = last_command = 0;
         commands = 0;
-        bm = {};
+        bus_masters = {};
         sampled_irq = false;
         for (auto &drive : drives) {
             drive.reset();

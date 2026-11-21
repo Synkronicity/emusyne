@@ -13,18 +13,21 @@ struct work_counts {
     u64 pipelines{}, pipeline_ns{}, generic_pipelines{}, generic_pipeline_ns{}, gpu_wait_ns{}, service_ns{};
     u64 draws{}, textures{}, texture_ns{}, texture_bytes{}, render_busy_ns{}, queue_wait_ns{};
     u64 gpu_access_ticks{}, apu_wait_ticks{}, serve_ns{};
-    [[nodiscard]] work_counts since(const work_counts &o) const {
-        const auto d = [](u64 a, u64 b) { return a >= b ? a - b : 0; };
-        return {d(dsp_ticks, o.dsp_ticks), d(dsp_compile_ns, o.dsp_compile_ns),
-                d(dsp_background_ns, o.dsp_background_ns), d(dsp_regions, o.dsp_regions),
-                d(dsp_aside, o.dsp_aside), d(dsp_revived, o.dsp_revived), d(dsp_words, o.dsp_words),
-                d(dsp_misses, o.dsp_misses), d(apu_accesses, o.apu_accesses), d(para_compiles, o.para_compiles),
-                d(pipelines, o.pipelines), d(pipeline_ns, o.pipeline_ns), d(generic_pipelines, o.generic_pipelines),
-                d(generic_pipeline_ns, o.generic_pipeline_ns), d(gpu_wait_ns, o.gpu_wait_ns),
-                d(service_ns, o.service_ns), d(draws, o.draws), d(textures, o.textures),
-                d(texture_ns, o.texture_ns), d(texture_bytes, o.texture_bytes),
-                d(render_busy_ns, o.render_busy_ns), d(queue_wait_ns, o.queue_wait_ns),
-                d(gpu_access_ticks, o.gpu_access_ticks), d(apu_wait_ticks, o.apu_wait_ticks), d(serve_ns, o.serve_ns)};
+    [[nodiscard]] work_counts since(const work_counts &earlier) const {
+        const auto difference = [](u64 a, u64 b) { return a >= b ? a - b : 0; };
+        return {difference(dsp_ticks, earlier.dsp_ticks), difference(dsp_compile_ns, earlier.dsp_compile_ns),
+                difference(dsp_background_ns, earlier.dsp_background_ns), difference(dsp_regions, earlier.dsp_regions),
+                difference(dsp_aside, earlier.dsp_aside), difference(dsp_revived, earlier.dsp_revived),
+                difference(dsp_words, earlier.dsp_words), difference(dsp_misses, earlier.dsp_misses),
+                difference(apu_accesses, earlier.apu_accesses), difference(para_compiles, earlier.para_compiles),
+                difference(pipelines, earlier.pipelines), difference(pipeline_ns, earlier.pipeline_ns),
+                difference(generic_pipelines, earlier.generic_pipelines), difference(generic_pipeline_ns, earlier.generic_pipeline_ns),
+                difference(gpu_wait_ns, earlier.gpu_wait_ns), difference(service_ns, earlier.service_ns),
+                difference(draws, earlier.draws), difference(textures, earlier.textures),
+                difference(texture_ns, earlier.texture_ns), difference(texture_bytes, earlier.texture_bytes),
+                difference(render_busy_ns, earlier.render_busy_ns), difference(queue_wait_ns, earlier.queue_wait_ns),
+                difference(gpu_access_ticks, earlier.gpu_access_ticks), difference(apu_wait_ticks, earlier.apu_wait_ticks),
+                difference(serve_ns, earlier.serve_ns)};
     }
 };
 
@@ -43,11 +46,11 @@ struct frame_record {
         return counted ? mhz() < 733.0 * 0.995 : idle_share() < 0.005;
     }
 
-    [[nodiscard]] bool worse_than(const frame_record &o) const {
-        if (!mode) return run_ns * o.board_ns > o.run_ns * board_ns;
-        if (counted) return mhz() < o.mhz();
-        const f64 a = idle_share(), b = o.idle_share();
-        return a != b ? a < b : run_ns > o.run_ns;
+    [[nodiscard]] bool worse_than(const frame_record &other) const {
+        if (!mode) return run_ns * other.board_ns > other.run_ns * board_ns;
+        if (counted) return mhz() < other.mhz();
+        const f64 a = idle_share(), b = other.idle_share();
+        return a != b ? a < b : run_ns > other.run_ns;
     }
 };
 

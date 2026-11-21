@@ -437,18 +437,18 @@ void dump(const XBOX::core &b) {
     std::printf("IRQ routes ext=%08x int=%08x sys=%08x levels=%llx\n",
         b.lpc.irq_routes.external, b.lpc.irq_routes.internal, b.lpc.irq_routes.system, static_cast<unsigned long long>(b.lpc.device_irqs.IF));
     {
-        const auto rd = [&](u32 p) {
+        const auto read_dword = [&](u32 p) {
             u32 v = 0;
             for (u32 i = 0; i < 4; ++i) v |= static_cast<u32>(b.ram_data()[b.ram_backing_address(p + i)]) << (i * 8);
             return v;
         };
         const u32 cr3 = r.CR3 & ~0xfffu;
-        const u32 pde = rd(cr3 + (((0xd0008000u >> 22) & 0x3ff) * 4));
+        const u32 pde = read_dword(cr3 + (((0xd0008000u >> 22) & 0x3ff) * 4));
         std::printf("PDE[d0008000]=%08x", pde);
-        if (pde & 1) std::printf(" PTE=%08x", rd((pde & ~0xfffu) + (((0xd0008000u >> 12) & 0x3ff) * 4)));
+        if (pde & 1) std::printf(" PTE=%08x", read_dword((pde & ~0xfffu) + (((0xd0008000u >> 12) & 0x3ff) * 4)));
         std::printf("\n");
         std::printf("RAM 0x1350..0x1380:");
-        for (u32 p = 0x1350; p <= 0x1380; p += 4) std::printf(" %08x", rd(p));
+        for (u32 p = 0x1350; p <= 0x1380; p += 4) std::printf(" %08x", read_dword(p));
         std::printf("\n");
     }
     std::printf("INT state: EFLAGS=%08x IF=%u PIC imr=%02x/%02x irr=%02x/%02x isr=%02x/%02x PIT0 out=%u configured=%u APIC_BASE=%08x pit-obs=%llu\n",

@@ -140,9 +140,9 @@ u32 core::run(const program_words &program, u32 start) {
                     }
                 } break;
                 case 7: { // LIT
-                    const f32 kMax = 127.9961f;
+                    const f32 power_limit = 127.9961f;
                     ilu_result = {1.0f, 0.0f, 0.0f, 1.0f};
-                    const f32 power = cc[3] < -kMax ? -kMax : (cc[3] > kMax ? kMax : cc[3]);
+                    const f32 power = cc[3] < -power_limit ? -power_limit : (cc[3] > power_limit ? power_limit : cc[3]);
                     if (cc[0] > 0.0f) {
                         ilu_result[1] = cc[0];
                         if (cc[1] > 0.0f) ilu_result[2] = std::pow(cc[1], power);
@@ -154,14 +154,14 @@ u32 core::run(const program_words &program, u32 start) {
         const vec &result = out_mux ? ilu_result : mac_result;
         // NV2A write masks name components in reverse bit order
         // (W=1, Z=2, Y=4, X=8), so mask bit (3-c) selects component c.
-        const auto wm = [&](u32 mask, u32 k) { return mask & (1u << (3 - k)); };
+        const auto writes = [&](u32 mask, u32 k) { return mask & (1u << (3 - k)); };
         if (out_orb == 1) {
-            for (u32 k = 0; k < 4; ++k) if (wm(out_o, k)) o[out_addr & 0xf][k] = result[k];
+            for (u32 k = 0; k < 4; ++k) if (writes(out_o, k)) o[out_addr & 0xf][k] = result[k];
         } else {
-            for (u32 k = 0; k < 4; ++k) if (wm(out_o, k)) c[out_addr & 0xff][k] = result[k];
+            for (u32 k = 0; k < 4; ++k) if (writes(out_o, k)) c[out_addr & 0xff][k] = result[k];
         }
-        if (mac != 0) for (u32 k = 0; k < 4; ++k) if (wm(out_mac, k)) r[out_r & 0xf][k] = mac_result[k];
-        if (ilu != 0) for (u32 k = 0; k < 4; ++k) if (wm(out_ilu, k)) r[((mac != 0) ? 1 : out_r) & 0xf][k] = ilu_result[k];
+        if (mac != 0) for (u32 k = 0; k < 4; ++k) if (writes(out_mac, k)) r[out_r & 0xf][k] = mac_result[k];
+        if (ilu != 0) for (u32 k = 0; k < 4; ++k) if (writes(out_ilu, k)) r[((mac != 0) ? 1 : out_r) & 0xf][k] = ilu_result[k];
         if (final) break;
         at += 4;
     }

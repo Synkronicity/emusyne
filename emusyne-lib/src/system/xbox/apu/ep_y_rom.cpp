@@ -575,11 +575,11 @@ std::array<u32, 0x800> make_y_rom() {
     // order mapped to slots L=0 C=1 R=2 Ls=3 Rs=4, a single surround to Ls,
     // dual mono to L/R), then the LFE slot 5, padded with -1 to 6 words.
     {
-        constexpr i32 kOrder[8][5] = {
+        constexpr i32 channel_slots[8][5] = {
             {0, 2, -1, -1, -1}, {1, -1, -1, -1, -1}, {0, 2, -1, -1, -1}, {0, 1, 2, -1, -1},
             {0, 2, 3, -1, -1}, {0, 1, 2, 3, -1}, {0, 2, 3, 4, -1}, {0, 1, 2, 3, 4},
         };
-        for (const auto &row : kOrder) {
+        for (const auto &row : channel_slots) {
             i32 n = 0;
             for (i32 s : row)
                 if (s >= 0) r[at++] = i24(s), ++n;
