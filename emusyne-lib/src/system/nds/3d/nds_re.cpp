@@ -2,6 +2,7 @@
 // Created by . on 3/12/25.
 //
 
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
@@ -900,11 +901,6 @@ void RE::apply_fog_line(LINEBUFFER *l)
     }
 }
 
-int poly_comparator(const void *a, const void *b)
-{
-    return ((POLY *)a)->sorting_key - ((POLY *)b)->sorting_key;
-}
-
 void RE::copy_and_sort_list(BUFFERS *b, POLY_LIST *rl)
 {
     rl->len = 0;
@@ -927,7 +923,8 @@ void RE::copy_and_sort_list(BUFFERS *b, POLY_LIST *rl)
     }
     u32 num_to_sort = b->translucent_y_sorting_manual ? rl->num_opaque : b->polygon_index;
 
-    qsort(rl->items, num_to_sort, sizeof(rl->items[0]), &poly_comparator);
+    std::stable_sort(rl->items, rl->items + num_to_sort,
+                     [](const POLY *a, const POLY *b) { return a->sorting_key < b->sorting_key; });
 }
 
 template<bool do_debug>
