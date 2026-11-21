@@ -38,8 +38,8 @@ constexpr size_t early_limit = 4u << 20;
 constexpr size_t chunk_bytes = 64u << 10;
 
 struct stream_pipe {
-    int console{-1}; // what the copier writes to: the stream's file before start()
-    int read_end{-1}, write_end{-1};
+    i32 console{-1}; // what the copier writes to: the stream's file before start()
+    i32 read_end{-1}, write_end{-1};
     std::atomic<bool> busy{}; // a chunk taken from the pipe is being written out
     std::atomic<bool> ended{}; // every writing end closed and the pipe read out
     std::thread copier;
@@ -49,7 +49,7 @@ struct stream_pipe {
 struct log_state {
     bool started{};
     std::atomic<bool> stopped{};
-    int consoles[2]{-1, -1}; // stdout's and stderr's files before start()
+    i32 consoles[2]{-1, -1}; // stdout's and stderr's files before start()
     stream_pipe pipes[2];
     i32 pipe_count{};
     std::mutex lock; // the file and the early output, shared by the copiers, open() and contents()
@@ -71,15 +71,15 @@ log_state &state() {
 }
 
 #if defined(_WIN32)
-int stream_console(int fd) {
+i32 stream_console(i32 fd) {
     const intptr_t handle = _get_osfhandle(fd);
     if (handle == -1 || handle == -2) return -1; // started without a console
-    const int copy = _dup(fd);
+    const i32 copy = _dup(fd);
     // The stream's own text mode turns its "\n" into "\r\n" before the pipe: the copy passes bytes as they are.
     if (copy >= 0) _setmode(copy, _O_BINARY);
     return copy;
 }
-bool same_file(int a, int b) {
+bool same_file(i32 a, i32 b) {
     if (a < 0 || b < 0) return a < 0 && b < 0;
     const HANDLE handle_a = reinterpret_cast<HANDLE>(_get_osfhandle(a));
     const HANDLE handle_b = reinterpret_cast<HANDLE>(_get_osfhandle(b));
@@ -90,44 +90,44 @@ bool same_file(int a, int b) {
     return info_a.dwVolumeSerialNumber == info_b.dwVolumeSerialNumber && info_a.nFileIndexHigh == info_b.nFileIndexHigh &&
            info_a.nFileIndexLow == info_b.nFileIndexLow;
 }
-bool make_pipe(int (&ends)[2]) { return _pipe(ends, static_cast<unsigned>(chunk_bytes), _O_BINARY | _O_NOINHERIT) == 0; }
-i64 read_some(int fd, char *to, size_t size) { return _read(fd, to, static_cast<unsigned>(size)); }
-bool write_all(int fd, const char *from, size_t size) {
+bool make_pipe(i32 (&ends)[2]) { return _pipe(ends, static_cast<u32>(chunk_bytes), _O_BINARY | _O_NOINHERIT) == 0; }
+i64 read_some(i32 fd, char *to, size_t size) { return _read(fd, to, static_cast<u32>(size)); }
+bool write_all(i32 fd, const char *from, size_t size) {
     while (size) {
-        const int wrote = _write(fd, from, static_cast<unsigned>(size));
+        const i32 wrote = _write(fd, from, static_cast<u32>(size));
         if (wrote <= 0) return false;
         from += wrote;
         size -= static_cast<size_t>(wrote);
     }
     return true;
 }
-void put_stream(int from, int stream) { _dup2(from, stream); }
-void close_fd(int fd) { _close(fd); }
+void put_stream(i32 from, i32 stream) { _dup2(from, stream); }
+void close_fd(i32 fd) { _close(fd); }
 void nap_ms(u32 ms) { Sleep(ms); }
 // Another run's log open for writing refuses this one's.
 std::FILE *open_log_file(const fs::path &path) { return _wfsopen(path.c_str(), L"w+b", _SH_DENYWR); }
 bool cut_file(std::FILE *file, u64 size) { return _chsize(_fileno(file), static_cast<long>(size)) == 0; }
 #else
-int stream_console(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
-bool same_file(int a, int b) {
+i32 stream_console(i32 fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
+bool same_file(i32 a, i32 b) {
     struct stat info_a{}, info_b{};
     const bool has_a = a >= 0 && fstat(a, &info_a) == 0, has_b = b >= 0 && fstat(b, &info_b) == 0;
     if (!has_a || !has_b) return !has_a && !has_b;
     return info_a.st_dev == info_b.st_dev && info_a.st_ino == info_b.st_ino;
 }
-bool make_pipe(int (&ends)[2]) {
+bool make_pipe(i32 (&ends)[2]) {
     if (pipe(ends) != 0) return false;
     fcntl(ends[0], F_SETFD, FD_CLOEXEC);
     fcntl(ends[1], F_SETFD, FD_CLOEXEC);
     return true;
 }
-i64 read_some(int fd, char *to, size_t size) {
+i64 read_some(i32 fd, char *to, size_t size) {
     for (;;) {
         const ssize_t got = read(fd, to, size);
         if (got >= 0 || errno != EINTR) return got;
     }
 }
-bool write_all(int fd, const char *from, size_t size) {
+bool write_all(i32 fd, const char *from, size_t size) {
     while (size) {
         const ssize_t wrote = write(fd, from, size);
         if (wrote < 0 && errno == EINTR) continue;
@@ -137,15 +137,15 @@ bool write_all(int fd, const char *from, size_t size) {
     }
     return true;
 }
-u64 pending(int fd) {
-    int available = 0;
+u64 pending(i32 fd) {
+    i32 available = 0;
     if (ioctl(fd, FIONREAD, &available) != 0 || available < 0) return 0;
     return static_cast<u64>(available);
 }
-void put_stream(int from, int stream) {
+void put_stream(i32 from, i32 stream) {
     while (dup2(from, stream) < 0 && errno == EINTR) {}
 }
-void close_fd(int fd) { close(fd); }
+void close_fd(i32 fd) { close(fd); }
 void nap_ms(u32 ms) {
     const timespec span{0, static_cast<long>(ms) * 1000000L};
     nanosleep(&span, nullptr);
@@ -195,7 +195,7 @@ void keep(log_state &s, const char *data, size_t size) {
 // The copiers allocate nothing: a thread that allocates before the WHP heap is registered unsettles its spans.
 void copy_pipe(log_state &s, stream_pipe &p) {
     char *const chunk = p.chunk;
-    int console = p.console;
+    i32 console = p.console;
     for (;;) {
         const i64 got = read_some(p.read_end, chunk, chunk_bytes);
         if (got <= 0) break;
@@ -267,7 +267,7 @@ void stop() {
 }
 
 // abort() (an assert, std::terminate) ends the process before the copiers wrote out what it said last.
-void on_abort(int) {
+void on_abort(i32) {
     log_state &s = state();
     if (s.stopped.exchange(true)) return;
     restore_streams(s);
@@ -321,13 +321,13 @@ bool console_log::start() {
     s.consoles[1] = stream_console(2);
     s.pipe_count = same_file(s.consoles[0], s.consoles[1]) ? 1 : 2;
     for (i32 i = 0; i < s.pipe_count; ++i) {
-        int ends[2];
+        i32 ends[2];
         if (!make_pipe(ends)) {
             for (i32 made = 0; made < i; ++made) {
                 close_fd(s.pipes[made].read_end);
                 close_fd(s.pipes[made].write_end);
             }
-            for (int &console : s.consoles) {
+            for (i32 &console : s.consoles) {
                 if (console >= 0) close_fd(console);
                 console = -1;
             }
@@ -339,10 +339,10 @@ bool console_log::start() {
         s.pipes[i].console = s.consoles[s.pipe_count == 1 ? 1 : i];
     }
     for (i32 stream = 0; stream < 2; ++stream) {
-        const int write_end = s.pipes[s.pipe_count == 1 ? 0 : stream].write_end;
+        const i32 write_end = s.pipes[s.pipe_count == 1 ? 0 : stream].write_end;
 #if defined(_WIN32)
         // The stream keeps its mode (text: "\n" written as "\r\n"); the pipe's end it writes to now is binary.
-        const int mode = _setmode(stream + 1, _O_BINARY);
+        const i32 mode = _setmode(stream + 1, _O_BINARY);
         put_stream(write_end, stream + 1);
         if (mode != -1) _setmode(stream + 1, mode);
 #else

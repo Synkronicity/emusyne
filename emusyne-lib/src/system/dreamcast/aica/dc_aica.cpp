@@ -92,7 +92,7 @@ void core::recalc_interrupts_arm() {
     }
 }
 
-void core::raise_interrupt(int num) {
+void core::raise_interrupt(i32 num) {
     u32 bit = 1 << num;
     irq.IF |= bit;
     regs.MC_IF |= bit;

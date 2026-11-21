@@ -44,7 +44,7 @@ struct core : jsm_system {
 
         if (!success) {
             printf("\nMISSED READ %08x(%d)\n", full_addr, sz);
-            static int misses = 0;
+            static i32 misses = 0;
             if (misses++ >= 10) {
                 dbg_break("TOO MANY BAD READ", master_cycles);
             }
@@ -67,7 +67,7 @@ struct core : jsm_system {
 
         if (!success) {
             printf("\nMISSED WRITE %08x(%d):%08llx\n", full_addr, sz, val);
-            static int misses = 0;
+            static i32 misses = 0;
             if (misses++ >= 10) {
                 dbg_break("TOO MANY BAD WRITE", master_cycles);
             }

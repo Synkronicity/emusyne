@@ -191,7 +191,7 @@ void core::sample_audio()
 {
     if (audio.output_ring && (clock.master_clock >= static_cast<u64>(audio.next_sample_cycle))) {
         audio.next_sample_cycle += audio.master_cycles_per_audio_sample;
-        float s = apu.mix_sample<false>();
+        f32 s = apu.mix_sample<false>();
         audio.output_ring->push(s, s);
     }
 
@@ -201,7 +201,7 @@ void core::sample_audio()
     if (clock.master_clock >= dw->user.next_sample_cycle) {
         if (dw->user.buf_pos < dw->samples_requested) {
             dw->user.next_sample_cycle += dw->user.cycle_stride;
-            static_cast<float *>(dw->buf.ptr)[dw->user.buf_pos] = apu.mix_sample<true>();
+            static_cast<f32 *>(dw->buf.ptr)[dw->user.buf_pos] = apu.mix_sample<true>();
             dw->user.buf_pos++;
         }
     }

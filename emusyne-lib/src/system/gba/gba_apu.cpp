@@ -690,7 +690,7 @@ float core::sample_channel(const u32 n) const {
 }
 
 template<bool is_debug>
-float core::mix_sample()
+f32 core::mix_sample()
 {
     float s = 0.0f;
     if (io.master_enable && (ext_enable || is_debug)) {
@@ -737,8 +737,8 @@ float core::mix_sample()
     return s;
 }
 
-template float core::mix_sample<false>();
-template float core::mix_sample<true>();
+template f32 core::mix_sample<false>();
+template f32 core::mix_sample<true>();
 
 void CHANNEL::tick_pulse_period()
 {

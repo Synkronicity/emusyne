@@ -47,7 +47,7 @@ struct ch {
     } output{};
 
     struct {
-        double next_sample{}, stride{};
+        f64 next_sample{}, stride{};
         u64 sch_id{};
         bool sch_still{};
         u32 counter{};
@@ -107,7 +107,7 @@ struct ch {
         u64 sch_id{};
         bool sch_still{};
 
-        double next_update{}, stride{};
+        f64 next_update{}, stride{};
 
         u32 counter{};
     } env{};
@@ -132,7 +132,7 @@ struct DSP {
     struct {
         i16 level{};
         u32 rate{};
-        double next_update{}, stride{};
+        f64 next_update{}, stride{};
         u64 sch_id{};
         bool sch_still{};
     } noise{};

@@ -9,7 +9,7 @@ float sin_table[0x14000];
 
 void generate_fsca_table()
 {
-    float *source = reinterpret_cast<float *>(fsca_table_bin);
+    f32 *source = reinterpret_cast<f32 *>(fsca_table_bin);
     for (int i=0;i<0x10000;i++)
     {
         if (i<0x8000) {

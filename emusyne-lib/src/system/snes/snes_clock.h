@@ -33,21 +33,21 @@ struct CLOCK {
 
     struct {
         i32 divider{};
-        double has{};
-        double ratio{};
+        f64 has{};
+        f64 ratio{};
 
         u64 self_clock{};
 
         struct {
-            double next{}, stride{}, pitch_ratio{};
+            f64 next{}, stride{}, pitch_ratio{};
         } sample{};
 
         struct {
-            double next{}, stride{};
+            f64 next{}, stride{};
         } cycle{};
 
         struct {
-            double stride{};
+            f64 stride{};
         } env{};
 
     } apu{};

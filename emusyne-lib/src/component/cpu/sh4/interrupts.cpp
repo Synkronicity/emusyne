@@ -119,7 +119,7 @@ void core::select_debug_handlers(bool do_debug)
 }
 
 // -1 if we're good. 0 if we're bad. +1 if we need to swap
-static int compare_sh4i(const void *lhs, const void *rhs)
+static i32 compare_sh4i(const void *lhs, const void *rhs)
 {
     auto *left = static_cast<const IRQ_SOURCE *>(lhs);
     auto *right = static_cast<const IRQ_SOURCE *>(rhs);
@@ -132,7 +132,7 @@ static int compare_sh4i(const void *lhs, const void *rhs)
     return 1;
 }
 
-    static void bubble_sort(void *ptrs[], u8 count, int (*compare_func)(const void *lhs, const void *rhs))
+    static void bubble_sort(void *ptrs[], u8 count, i32 (*compare_func)(const void *lhs, const void *rhs))
 {
     if (count < 2) return;
 

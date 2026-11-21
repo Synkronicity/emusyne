@@ -508,29 +508,29 @@ void NES_APU::cycle() {
 static const float div15 = 1.0f / 15.0f;
 
 template<bool is_debug>
-float NES_APU::mix_sample()
+f32 NES_APU::mix_sample()
 {
     float output = 0.0f;
-    output += static_cast<float>(get_pulse_channel_output<is_debug>(PULSE0)) * div15 * 0.2f;
-    output += static_cast<float>(get_pulse_channel_output<is_debug>(PULSE1)) * div15 * 0.2f;
-    output += static_cast<float>(get_triangle_channel_output<is_debug>()) * div15 * 0.2f;
-    output += static_cast<float>(get_noise_channel_output<is_debug>()) * div15 * 0.2f;
+    output += static_cast<f32>(get_pulse_channel_output<is_debug>(PULSE0)) * div15 * 0.2f;
+    output += static_cast<f32>(get_pulse_channel_output<is_debug>(PULSE1)) * div15 * 0.2f;
+    output += static_cast<f32>(get_triangle_channel_output<is_debug>()) * div15 * 0.2f;
+    output += static_cast<f32>(get_noise_channel_output<is_debug>()) * div15 * 0.2f;
     return output;
 }
 
-template float NES_APU::mix_sample<false>();
-template float NES_APU::mix_sample<true>();
+template f32 NES_APU::mix_sample<false>();
+template f32 NES_APU::mix_sample<true>();
 
 float NES_APU::sample_channel(int cnum)
 {
     switch(cnum) {
         case 0:
         case 1:
-            return static_cast<float>(get_pulse_channel_output<true>(cnum)) * div15;
+            return static_cast<f32>(get_pulse_channel_output<true>(cnum)) * div15;
         case 2:
-            return static_cast<float>(get_triangle_channel_output<true>()) * div15;
+            return static_cast<f32>(get_triangle_channel_output<true>()) * div15;
         case 3:
-            return static_cast<float>(get_noise_channel_output<true>()) * div15;
+            return static_cast<f32>(get_noise_channel_output<true>()) * div15;
     }
     return 0.0f;
 }

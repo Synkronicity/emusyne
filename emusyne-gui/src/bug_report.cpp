@@ -150,10 +150,10 @@ void add_home(user_spellings &user, std::string home) {
 
 #if defined(_WIN32)
 std::string narrow(const std::wstring &wide, UINT code_page) {
-    const int length = WideCharToMultiByte(code_page, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    const i32 length = WideCharToMultiByte(code_page, 0, wide.c_str(), static_cast<i32>(wide.size()), nullptr, 0, nullptr, nullptr);
     if (length <= 0) return {};
     std::string out(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(code_page, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), length, nullptr, nullptr);
+    WideCharToMultiByte(code_page, 0, wide.c_str(), static_cast<i32>(wide.size()), out.data(), length, nullptr, nullptr);
     return out;
 }
 // Windows' programs write a path in the code page or in UTF-8, and a folder by its short (8.3) name as well.

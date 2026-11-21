@@ -92,8 +92,8 @@ template<kind model, typename Bus, typename Disc> struct FDD {
     // Apple II Disk II: 4-phase stepper state
     u8 phases{}; // bitmask of energised phases (bits 0-3)
     u32 quarter_track{}; // head position in quarter-tracks; track = quarter_track/2
-    double next_flux_tick{};
-    double ticks_per_flux{};
+    f64 next_flux_tick{};
+    f64 ticks_per_flux{};
     u64 track_pos;
 
     u64 last_RPM_change_time{};
@@ -262,8 +262,8 @@ void FDD<model, Bus, Disc>::calculate_ticks_per_flux()
         return;
     if (RPM == 0) { ticks_per_flux = 10000000000; }
     auto &track = disc->disc.tracks[head.track_num];
-    double num_bits = track.encoded_data.num_bits;
-    double bits_per_second = (num_bits * RPM) / 60.0;
+    f64 num_bits = track.encoded_data.num_bits;
+    f64 bits_per_second = (num_bits * RPM) / 60.0;
     ticks_per_flux = cycles_per_second() / bits_per_second;
 }
 

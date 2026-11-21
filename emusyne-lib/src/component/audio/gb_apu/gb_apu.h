@@ -77,7 +77,7 @@ struct core {
     u8 read_IO(u32 addr, u8 old_val, bool has_effect) const;
     void write_IO(u32 addr, u8 val);
     bool ext_enable{true};
-    template<bool is_debug> float mix_sample() const;
+    template<bool is_debug> f32 mix_sample() const;
     float sample_channel(int cnum);
 
     CHAN channels[4]{};

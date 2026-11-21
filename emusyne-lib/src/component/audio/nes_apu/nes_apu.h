@@ -13,7 +13,7 @@ struct NES_APU {
     void write_IO(u32 addr, u8 val);
     u8 read_IO(u32 addr, u8 old_val, u32 has_effect);
     void cycle();
-    template<bool is_debug> float mix_sample();
+    template<bool is_debug> f32 mix_sample();
     float sample_channel(int cnum);
     void reset();
     void serialize(serialized_state &state);

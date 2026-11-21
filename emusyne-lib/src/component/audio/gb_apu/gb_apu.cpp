@@ -507,7 +507,7 @@ void core::cycle()
 }
 
 template<bool is_debug>
-float core::mix_sample() const {
+f32 core::mix_sample() const {
     float output = 0;
     if constexpr (!is_debug) {
         if (!ext_enable || !io.master_on) return 0;
@@ -543,8 +543,8 @@ float core::mix_sample() const {
     return output;
 }
 
-template float core::mix_sample<false>() const;
-template float core::mix_sample<true>() const;
+template f32 core::mix_sample<false>() const;
+template f32 core::mix_sample<true>() const;
 
 float CHAN::sample() const {
     float output = 0;
