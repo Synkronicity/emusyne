@@ -34,7 +34,7 @@ bool dc_host_renderer::attach(DREAMCAST::HOLLY::core &machine) {
     if (!started) {
         started = true;
         vk = new vk_context();
-        if (!vk->init(nullptr, false) || !worker.start(vk)) {
+        if (!vk->init(nullptr, vk_validation) || !worker.start(vk)) {
             std::fprintf(stderr, "[dc] no Vulkan renderer for Holly; the display shows VRAM\n");
             worker.stop();
             vk->destroy();

@@ -20,6 +20,7 @@ struct dc_host_renderer {
     bool attach(DREAMCAST::HOLLY::core &holly);
     void detach();
     [[nodiscard]] bool attached() const { return holly != nullptr; }
+    bool vk_validation{};
 
     struct settings {
         u32 ssaa{1}, width{640}, height{480};

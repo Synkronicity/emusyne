@@ -511,6 +511,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
             }
         }
         host.configure(config);
+        host.vk_validation = vk_validation;
         if (!host.attach(dc->holly)) {
             printf("no host renderer\n");
             return 1;

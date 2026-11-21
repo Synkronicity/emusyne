@@ -595,8 +595,9 @@ void dc_renderer::load_shaders() {
     modshadow_fs = load_spv(modshadow_fs_spv, sizeof(modshadow_fs_spv));
     resolve_vs = load_spv(resolve_vs_spv, sizeof(resolve_vs_spv));
     resolve_fs = load_spv(resolve_fs_spv, sizeof(resolve_fs_spv));
-    snap_oit_fs = load_spv(snap_oit_fs_spv, sizeof(snap_oit_fs_spv));
-    snap_oit_nolock_fs = load_spv(snap_oit_nolock_fs_spv, sizeof(snap_oit_nolock_fs_spv));
+    // The interlocked shader declares the FragmentShaderPixelInterlockEXT capability, which the device must enable.
+    if (ctx->frag_shader_interlock) snap_oit_fs = load_spv(snap_oit_fs_spv, sizeof(snap_oit_fs_spv));
+    else snap_oit_nolock_fs = load_spv(snap_oit_nolock_fs_spv, sizeof(snap_oit_nolock_fs_spv));
     oit_resolve_fs = load_spv(oit_resolve_fs_spv, sizeof(oit_resolve_fs_spv));
 }
 

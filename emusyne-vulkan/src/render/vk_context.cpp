@@ -114,6 +114,7 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
 #endif
     window = in_window;
     const bool validation = enable_validation && layer_available(VALIDATION_LAYER);
+    if (enable_validation && !validation) printf("vk: %s is not installed; running without validation\n", VALIDATION_LAYER);
 
     VkApplicationInfo ai = {};
     ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
