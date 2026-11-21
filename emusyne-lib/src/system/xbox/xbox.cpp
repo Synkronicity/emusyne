@@ -1,4 +1,4 @@
-#include "xbox.h"
+#include "xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
 #include "component/timing/dynamic_switch.h"
 #include "helpers/hardware_catalog.h"

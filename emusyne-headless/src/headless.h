@@ -11,7 +11,7 @@
 #include "system/pc/pc_bus.h"
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include "system/xbox/gpu/auto_scale.h"
 #endif
 #ifdef JSM_VULKAN

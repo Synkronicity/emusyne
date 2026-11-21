@@ -1,5 +1,5 @@
 #include "xbox_titles.h"
-#include "xbox.h"
+#include "xbox_bus.h"
 #include "component/cpu/x86/host_mmu/ram_watch.h"
 #include "helpers/test_env.h"
 #include <algorithm>

@@ -13,7 +13,7 @@
 #include "system/pc/pc_bus.h"
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include "helpers/mir_code_allocator.h"
 #include <pthread.h>
 #include <sys/qos.h>

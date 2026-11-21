@@ -8,7 +8,7 @@
 
 #include "helpers/mir_code_allocator.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include "helpers/test_env.h"
 
 namespace process_host {

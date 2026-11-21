@@ -7,7 +7,7 @@
 // instruction's and the target has written nothing. An access that succeeds leaves A, D and the bytes as
 // the hardware does.
 // usage: xbox-pf-direction-test ci|mir|copied|tiered
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #if defined(__x86_64__) // x86-64's fault path is the resident runtime's: under KVM here
 #include "resident/el1_host.h"

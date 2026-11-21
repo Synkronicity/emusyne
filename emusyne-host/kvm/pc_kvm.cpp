@@ -8,7 +8,7 @@
 #include "component/cpu/x86/native/common/recovery_exception.h"
 #include "component/cpu/x86/native/common/recovery_unwind.h"
 #include "system/pc/pc_bus.h"
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
 #include "kvm_runtime.h"
 #include "kvm_code_memory.h"

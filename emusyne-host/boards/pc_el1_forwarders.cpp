@@ -6,7 +6,7 @@
 #include "pc_whp.h"
 #include "whp_heap_memory.h"
 #if EMUSYNE_HAS_CORE(xbox)
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #endif
 namespace el1 {
 bool prepare_pc_memory() { return whp::heap_memory::initialize() && whp::prepare_pc_memory(); }
@@ -37,7 +37,7 @@ bool install_cpu_faults(cpu_fault_handler handler, void *opaque) { return whp::i
 #elif defined(EMUSYNE_HAS_KVM)
 #include "pc_kvm.h"
 #if EMUSYNE_HAS_CORE(xbox)
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #endif
 namespace el1 {
 bool prepare_pc_memory() { return kvm::prepare_pc_memory(); }

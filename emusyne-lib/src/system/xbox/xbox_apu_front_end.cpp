@@ -1,4 +1,4 @@
-#include "xbox.h"
+#include "xbox_bus.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #include <cstring>
 

@@ -1,4 +1,4 @@
-#include "../xbox.h"
+#include "../xbox_bus.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>

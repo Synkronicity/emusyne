@@ -1,4 +1,4 @@
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include "system/xbox/xbox_catalog.h"
 #include "net/router.h"
 #include "system/xbox/apu/voice_pcm.h"

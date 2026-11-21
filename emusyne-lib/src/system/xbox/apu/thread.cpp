@@ -1,4 +1,4 @@
-#include "../xbox.h"
+#include "../xbox_bus.h"
 #include "helpers/ram_write_log.h"
 #include "component/cpu/dsp56300/jit.h"
 #include "component/cpu/x86/host_mmu/ram_watch.h"

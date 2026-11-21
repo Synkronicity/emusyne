@@ -1,4 +1,4 @@
-#include "../xbox.h"
+#include "../xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
 #include "helpers/work_pool.h"
 #include "helpers/stall_watch.h"

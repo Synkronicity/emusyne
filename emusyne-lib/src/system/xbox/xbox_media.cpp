@@ -1,4 +1,4 @@
-#include "xbox.h"
+#include "xbox_bus.h"
 #include "xbox_titles.h"
 #include "helpers/stall_watch.h"
 #include "helpers/machine_nvram.h"

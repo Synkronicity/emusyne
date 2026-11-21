@@ -1,5 +1,5 @@
 #include "xbox_controller.h"
-#include "system/xbox/xbox.h"
+#include "system/xbox/xbox_bus.h"
 #include <cstdio>
 
 namespace XBOX::USB {

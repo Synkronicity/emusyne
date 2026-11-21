@@ -1,4 +1,4 @@
-#include "../xbox.h"
+#include "../xbox_bus.h"
 #include "voice_pcm.h"
 #include <algorithm>
 #include <bitset>

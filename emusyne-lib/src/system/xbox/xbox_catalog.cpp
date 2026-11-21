@@ -1,5 +1,5 @@
 #include "helpers/catalog_hid_common.h"
-#include "xbox.h"
+#include "xbox_bus.h"
 #include "xbox_catalog.h"
 namespace {
 CT_ATTACHMENT_CONTRACT(controller_contract, "xbox.controller_port", "Xbox controller port");

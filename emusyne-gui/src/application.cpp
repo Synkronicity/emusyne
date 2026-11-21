@@ -92,7 +92,7 @@ extern char **environ;
 #include "render/nvxx_host_renderer_vk.h"
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
-#include "system/xbox/xbox.h" // XBOX::core for the EL1 execution path
+#include "system/xbox/xbox_bus.h" // XBOX::core for the EL1 execution path
 #include "system/xbox/xbox_new_machine.h"
 #endif
 #include "full_sys.h"

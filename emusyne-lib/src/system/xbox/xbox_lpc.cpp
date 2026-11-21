@@ -1,4 +1,4 @@
-#include "xbox.h"
+#include "xbox_bus.h"
 
 namespace XBOX {
 void core::interrupt_boundary() {

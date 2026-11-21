@@ -1,5 +1,5 @@
 #include "xbox_aci.h"
-#include "../xbox.h"
+#include "../xbox_bus.h"
 
 namespace XBOX::ACI {
 i32 core::stream_at(u32 offset) const {
