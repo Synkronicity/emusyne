@@ -7,7 +7,7 @@
 
 namespace NES {
 
-u32 CART::read_ines1_header(const char *fil, size_t fil_sz)
+u32 CART::read_ines1_header(const u8 *fil, size_t fil_sz)
 {
     printf("\niNES version 1 header found");
     header.prg_rom_size = 16384 * fil[4];
@@ -28,7 +28,7 @@ u32 CART::read_ines1_header(const char *fil, size_t fil_sz)
     return true;
 }
 
-u32 CART::read_ines2_header(const char *fil, size_t fil_sz)
+u32 CART::read_ines2_header(const u8 *fil, size_t fil_sz)
 {
     printf("iNES version 2 header found");
     u32 prgrom_msb = fil[9] & 0x0F;
@@ -114,11 +114,12 @@ u32 CART::load_ROM_from_RAM(char* fil, u64 fil_sz)
         printf("\nBad iNES header");
         return false;
     }
+    const auto *header_bytes = reinterpret_cast<const u8 *>(fil);
     u32 worked = true;
-    if ((fil[7] & 12) == 8)
-        worked = read_ines2_header(fil, fil_sz);
+    if ((header_bytes[7] & 12) == 8)
+        worked = read_ines2_header(header_bytes, fil_sz);
     else
-        worked = read_ines1_header(fil, fil_sz);
+        worked = read_ines1_header(header_bytes, fil_sz);
     if (!worked) return false;
 
     u32 header_size = 16 + (header.trainer_present ? 512 : 0);

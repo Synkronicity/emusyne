@@ -22,8 +22,8 @@ enum PPU_mirror_modes {
 
 struct CART {
     explicit CART(core *nes) : nes(nes) {};
-    u32 read_ines1_header(const char *fil, size_t fil_sz);
-    u32 read_ines2_header(const char *fil, size_t fil_sz);
+    u32 read_ines1_header(const u8 *fil, size_t fil_sz);
+    u32 read_ines2_header(const u8 *fil, size_t fil_sz);
     void read_ROM_RAM(const char* inp, size_t inp_size);
     u32 load_ROM_from_RAM(char* fil, u64 fil_sz);
 
