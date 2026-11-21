@@ -34,8 +34,8 @@ struct timer {
     u32 m_step{1};
     s32 c_step{1};
 
-    void write(u16 val, u8 bnum);
-    u16 read(u8 bnum);
+    void write(u16 val, u8 byte_index);
+    u16 read(u8 byte_index);
 };
 
 typedef union r16s {
@@ -139,7 +139,7 @@ struct audio_channel {
     void get_next_sample();
     void eg_step();
     f32 eg_gain(u32 atten) const;
-    u32 aeg_eff_rate(u32 re) const;
+    u32 aeg_eff_rate(u32 rate) const;
 
     u32 counter{};
     u32 eg_val{};
@@ -234,26 +234,26 @@ struct core {
         addr &= 0x00FF'FFFF;
         if (addr < 0x80'0000) {
             if (has_effect) cpu_mem_delay(sz);
-            u32 v;
-            if constexpr (sz == 1) v = static_cast<u8 *>(RAM)[addr & 0x1F'FFFF];
-            else if constexpr (sz == 2) v = static_cast<u16 *>(RAM)[(addr & 0x1F'FFFF) >> 1];
-            else if constexpr (sz == 4) v = static_cast<u32 *>(RAM)[(addr & 0x1F'FFFF) >> 2];
+            u32 value;
+            if constexpr (sz == 1) value = static_cast<u8 *>(RAM)[addr & 0x1F'FFFF];
+            else if constexpr (sz == 2) value = static_cast<u16 *>(RAM)[(addr & 0x1F'FFFF) >> 1];
+            else if constexpr (sz == 4) value = static_cast<u32 *>(RAM)[(addr & 0x1F'FFFF) >> 2];
             else {
                 NOGOHERE;
-                v = 0;
+                value = 0;
             }
 #if ARM32_LOCKSTEP
-            if (arm_ls.on && has_effect && !(access & ARM32P_code)) arm_ls.reads.push_back({addr, v, sz});
+            if (arm_ls.on && has_effect && !(access & ARM32P_code)) arm_ls.reads.push_back({addr, value, sz});
 #endif
-            return v;
+            return value;
         }
         timing.next_block_cycle += ARM_CYC;
         bool success = true;
-        u32 v = static_cast<u32>(read_reg<sz, do_debug>(0x80'0000 | (addr & 0x7FFF), &success));
+        u32 value = static_cast<u32>(read_reg<sz, do_debug>(0x80'0000 | (addr & 0x7FFF), &success));
 #if ARM32_LOCKSTEP
-        if (arm_ls.on && has_effect && !(access & ARM32P_code)) arm_ls.reads.push_back({addr, v, sz});
+        if (arm_ls.on && has_effect && !(access & ARM32P_code)) arm_ls.reads.push_back({addr, value, sz});
 #endif
-        return v;
+        return value;
     }
 
     template<u8 sz, bool do_debug>
@@ -283,17 +283,17 @@ struct core {
         static constexpr u32 mszmask[9] = { 0, 0xF'FFFF, 0xF'FFFE, 0, 0xF'FFFC, 0, 0, 0, 0xF'FFF8 };
         addr &= mszmask[sz];
         addr |= 0x80'0000;
-        u64 v = read_reg8(addr, success);
-        if constexpr (sz >= 2) v |= read_reg8(addr+1, success) << 8;
+        u64 value = read_reg8(addr, success);
+        if constexpr (sz >= 2) value |= read_reg8(addr+1, success) << 8;
         if constexpr (sz >= 4) {
-            v |= read_reg8(addr+2, success) << 16;
-            v |= read_reg8(addr+3, success) << 24;
+            value |= read_reg8(addr+2, success) << 16;
+            value |= read_reg8(addr+3, success) << 24;
         }
         if constexpr (sz == 8) {
-            v |= read_reg8(addr+4, success) << 32;
-            v |= read_reg8(addr+5, success) << 40;
-            v |= read_reg8(addr+6, success) << 48;
-            v |= read_reg8(addr+7, success) << 56;
+            value |= read_reg8(addr+4, success) << 32;
+            value |= read_reg8(addr+5, success) << 40;
+            value |= read_reg8(addr+6, success) << 48;
+            value |= read_reg8(addr+7, success) << 56;
         }
         if (!*success) {
             static u32 last_warned = 0xFFFFFFFF;
@@ -302,7 +302,7 @@ struct core {
                 last_warned = addr;
             }
         }
-        return v;
+        return value;
     }
 
     template<u8 sz, bool do_debug>

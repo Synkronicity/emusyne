@@ -30,9 +30,9 @@ u32 rtc_fifo(u32 live) {
         return live;
     }
     if (g_rtc_replay == 2 && !g_rtc_fifo.empty()) {
-        u32 v = g_rtc_fifo.front();
+        u32 value = g_rtc_fifo.front();
         g_rtc_fifo.pop_front();
-        return v;
+        return value;
     }
     return live;
 }
@@ -76,11 +76,11 @@ void core::recalc_interrupts_arm() {
             u32 bit = 1 << i;
             if (irq.IE & irq.IF & bit) {
                 u32 sci_idx = i < 7 ? i : 7;
-                u32 b0 = (regs.SCILV0 >> sci_idx) & 1;
-                u32 b1 = (regs.SCILV1 >> sci_idx) & 1;
-                u32 b2 = (regs.SCILV2 >> sci_idx) & 1;
+                u32 level0 = (regs.SCILV0 >> sci_idx) & 1;
+                u32 level1 = (regs.SCILV1 >> sci_idx) & 1;
+                u32 level2 = (regs.SCILV2 >> sci_idx) & 1;
                 regs.INTREQ &= ~7;
-                regs.INTREQ |= b0 | (b1 << 1) | (b2 << 2);
+                regs.INTREQ |= level0 | (level1 << 1) | (level2 << 2);
                 break;
             }
         }
@@ -224,10 +224,10 @@ core::core(scheduler_t *scheduler_in, u64 *master_clock_in) :
     }
 
     for (u32 i = 0; i < 64; i++) {
-        auto &c = channels[i];
-        c.num = i;
-        c.bus = this;
-        c.disable();
+        auto &channel = channels[i];
+        channel.num = i;
+        channel.bus = this;
+        channel.disable();
     }
 }
 
@@ -257,10 +257,10 @@ static const i32 g_arm_ins_dump = (atexit([] {
 #endif
 #if DC_AICA_TIME
     if (g_aica_time_ticks) {
-        f64 n = static_cast<f64>(g_aica_time_ticks);
+        f64 ticks = static_cast<f64>(g_aica_time_ticks);
         fprintf(stderr, "[aica-time] ticks=%llu  ns/tick: arm=%.0f chan=%.0f dsp=%.0f other=%.0f total=%.0f  share%%: arm=%.1f chan=%.1f dsp=%.1f\n",
-            (unsigned long long)g_aica_time_ticks, g_aica_ns_arm / n, g_aica_ns_chan / n, g_aica_ns_dsp / n,
-            (g_aica_ns_tick - g_aica_ns_arm - g_aica_ns_chan - g_aica_ns_dsp) / n, g_aica_ns_tick / n,
+            (unsigned long long)g_aica_time_ticks, g_aica_ns_arm / ticks, g_aica_ns_chan / ticks, g_aica_ns_dsp / ticks,
+            (g_aica_ns_tick - g_aica_ns_arm - g_aica_ns_chan - g_aica_ns_dsp) / ticks, g_aica_ns_tick / ticks,
             100.0 * g_aica_ns_arm / g_aica_ns_tick, 100.0 * g_aica_ns_chan / g_aica_ns_tick, 100.0 * g_aica_ns_dsp / g_aica_ns_tick);
     }
 #endif
@@ -290,11 +290,11 @@ i32 volume_lut[16];
 i32 tl_lut[1024];
 const u32 SendLevel[16] = {255, 14 << 3, 13 << 3, 12 << 3, 11 << 3, 10 << 3, 9 << 3, 8 << 3,
                             7 << 3, 6 << 3, 5 << 3, 4 << 3, 3 << 3, 2 << 3, 1 << 3, 0 << 3};
-inline i32 tl_att(i32 v, u32 att) { return att < 256 ? static_cast<i32>((static_cast<i64>(v) * tl_lut[att]) >> 15) : 0; }
+inline i32 tl_att(i32 sample, u32 att) { return att < 256 ? static_cast<i32>((static_cast<i64>(sample) * tl_lut[att]) >> 15) : 0; }
 // DSP input send: 20-bit, not 16-bit: a full-scale slot lands as a 20-bit MIXS value; the DSP then
 // promotes MIXS<<4 to 24-bit.
-inline i32 tl_att_dsp(i32 v, u32 att) { return att < 256 ? static_cast<i32>((static_cast<i64>(v) * tl_lut[att]) >> 11) : 0; }
-inline i32 vol_att(i32 v, u32 vol) { return static_cast<i32>((static_cast<i64>(v) * volume_lut[vol & 0xF]) >> 15); }
+inline i32 tl_att_dsp(i32 sample, u32 att) { return att < 256 ? static_cast<i32>((static_cast<i64>(sample) * tl_lut[att]) >> 11) : 0; }
+inline i32 vol_att(i32 sample, u32 vol) { return static_cast<i32>((static_cast<i64>(sample) * volume_lut[vol & 0xF]) >> 15); }
 }
 
 #include "channel.inc"
@@ -337,12 +337,12 @@ void core::gen_one_sample(u64 schedule_target) {
 
     // External input -> EXTS for the DSP.
     if (cdda_mix) {
-        i32 cl = 0, cr = 0;
-        cdda_mix(cdda_ctx, cl, cr);
-        dsp.EXTS[0] = static_cast<u16>(static_cast<i16>(CLAMP(cl, -0x8000, 0x7FFF)));
-        dsp.EXTS[1] = static_cast<u16>(static_cast<i16>(CLAMP(cr, -0x8000, 0x7FFF)));
-        out_l += cl;
-        out_r += cr;
+        i32 cdda_left = 0, cdda_right = 0;
+        cdda_mix(cdda_ctx, cdda_left, cdda_right);
+        dsp.EXTS[0] = static_cast<u16>(static_cast<i16>(CLAMP(cdda_left, -0x8000, 0x7FFF)));
+        dsp.EXTS[1] = static_cast<u16>(static_cast<i16>(CLAMP(cdda_right, -0x8000, 0x7FFF)));
+        out_l += cdda_left;
+        out_r += cdda_right;
     }
 
 #if DC_AICA_TIME
@@ -350,11 +350,11 @@ void core::gen_one_sample(u64 schedule_target) {
 #endif
     if (dsp.dirty) {
         dsp_decode();
-        u64 h = dsp_mpro_hash();
-        if (h != dsp.jit_hash) {
+        u64 mpro_hash = dsp_mpro_hash();
+        if (mpro_hash != dsp.jit_hash) {
             dsp.jit = nullptr;
             dsp.jit_pending = true;
-            dsp.jit_hash = h;
+            dsp.jit_hash = mpro_hash;
         }
     }
     if (!dsp.stopped && !dsp_off) {
@@ -364,22 +364,22 @@ void core::gen_one_sample(u64 schedule_target) {
         else run_dsp();
 #if DC_DSP_HASH
         {
-            u64 h = g_dsp_hash;
+            u64 hash = g_dsp_hash;
             for (u32 i = 0; i < 16; i++) {
-                h ^= dsp.EFREG[i];
-                h *= 1099511628211ull;
+                hash ^= dsp.EFREG[i];
+                hash *= 1099511628211ull;
             }
             for (u32 i = 0; i < 128; i++) {
-                h ^= dsp.TEMP[i];
-                h *= 1099511628211ull;
+                hash ^= dsp.TEMP[i];
+                hash *= 1099511628211ull;
             }
             for (u32 i = 0; i < 32; i++) {
-                h ^= dsp.MEMS[i];
-                h *= 1099511628211ull;
+                hash ^= dsp.MEMS[i];
+                hash *= 1099511628211ull;
             }
-            h ^= dsp.MDEC_CT;
-            h *= 1099511628211ull;
-            g_dsp_hash = h;
+            hash ^= dsp.MDEC_CT;
+            hash *= 1099511628211ull;
+            g_dsp_hash = hash;
         }
 #endif
         // Effect return: mix EFREG[0..15] to the output via each slot's send level + pan;
@@ -390,12 +390,12 @@ void core::gen_one_sample(u64 schedule_target) {
             if (!sdl) continue;
             i32 temp = vol_att(static_cast<i16>(dsp.EFREG[i]), sdl);
             u32 pan = regs.DSP_OUT_1[i].EFPAN & 0x1F;
-            i32 sc = vol_att(temp, 0xF - (pan & 0xF));
+            i32 far_side = vol_att(temp, 0xF - (pan & 0xF));
             if (pan & 0x10) {
                 out_l += temp;
-                out_r += sc;
+                out_r += far_side;
             } else {
-                out_l += sc;
+                out_l += far_side;
                 out_r += temp;
             }
         }
@@ -412,9 +412,9 @@ void core::gen_one_sample(u64 schedule_target) {
     }
 #endif
     // Master volume: scales the final mix; 0xF = unity, 0 = mute.
-    i32 mv = volume_lut[regs.MVOL & 0xF];
-    out_l = static_cast<i32>((static_cast<i64>(out_l) * mv) >> 15);
-    out_r = static_cast<i32>((static_cast<i64>(out_r) * mv) >> 15);
+    i32 master_volume = volume_lut[regs.MVOL & 0xF];
+    out_l = static_cast<i32>((static_cast<i64>(out_l) * master_volume) >> 15);
+    out_r = static_cast<i32>((static_cast<i64>(out_r) * master_volume) >> 15);
 
     out_l = CLAMP(out_l, -0x8000, 0x7FFF);
     out_r = CLAMP(out_r, -0x8000, 0x7FFF);
@@ -431,8 +431,8 @@ void core::gen_one_sample(u64 schedule_target) {
             else vmu_beep.value = CLAMP(vmu_beep.value - SLOPE, -16384, 16383);
             vmu_beep.counter = (vmu_beep.counter + 1) % vmu_beep.period;
         }
-        f32 s = vmu_beep.value / 32768.0f;
-        vmu_beep_ring->push(s, s);
+        f32 beep_sample = vmu_beep.value / 32768.0f;
+        vmu_beep_ring->push(beep_sample, beep_sample);
     }
 }
 

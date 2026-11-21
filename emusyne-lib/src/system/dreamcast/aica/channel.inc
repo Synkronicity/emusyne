@@ -131,14 +131,14 @@ void audio_channel::tick() {
             lfo_state++;
             lfo_counter = period;
         }
-        u32 rv;
+        u32 lfo_wave;
         switch (regs.ALFOWS) {
-            case 0: rv = lfo_state; break; // sawtooth
-            case 1: rv = (lfo_state & 0x80) ? 0xFFu : 0u; break; // square
-            case 2: rv = static_cast<u32>(((lfo_state & 0x7F) ^ (lfo_state & 0x80 ? 0x7F : 0)) << 1); break; // triangle
-            default: rv = static_cast<u32>((lfo_state >> 3) ^ (lfo_state << 3) ^ (lfo_state & 0xE3)); break; // noise
+            case 0: lfo_wave = lfo_state; break; // sawtooth
+            case 1: lfo_wave = (lfo_state & 0x80) ? 0xFFu : 0u; break; // square
+            case 2: lfo_wave = static_cast<u32>(((lfo_state & 0x7F) ^ (lfo_state & 0x80 ? 0x7F : 0)) << 1); break; // triangle
+            default: lfo_wave = static_cast<u32>((lfo_state >> 3) ^ (lfo_state << 3) ^ (lfo_state & 0xE3)); break; // noise
         }
-        alfo = (rv & 0xFF) >> (8 - regs.ALFOS);
+        alfo = (lfo_wave & 0xFF) >> (8 - regs.ALFOS);
     }
 
     u32 total_level = regs.TL + alfo;
@@ -190,10 +190,10 @@ bool eg_tables_ready = false;
 void eg_init_tables() {
     const f64 allsteps = 1024.0 * (1 << EG_SHIFT) - 1;
     for (i32 i = 0; i < 64; i++) {
-        f64 at = AEG_Attack_Time[i], dt = AEG_DSR_Time[i];
-        AEG_ATT_SPS[i] = at < 0 ? 0u : at == 0 ? static_cast<u32>(1 << EG_SHIFT)
-            : static_cast<u32>(llround((1.0 / (1.0 - 1.0 / pow(0x280, 1.0 / (44.1 * at)))) * (1 << EG_SHIFT)));
-        AEG_DSR_SPS[i] = dt < 0 ? 0u : dt == 0 ? static_cast<u32>(allsteps) : static_cast<u32>(llround(allsteps / (44.1 * dt)));
+        f64 attack_time = AEG_Attack_Time[i], decay_time = AEG_DSR_Time[i];
+        AEG_ATT_SPS[i] = attack_time < 0 ? 0u : attack_time == 0 ? static_cast<u32>(1 << EG_SHIFT)
+            : static_cast<u32>(llround((1.0 / (1.0 - 1.0 / pow(0x280, 1.0 / (44.1 * attack_time)))) * (1 << EG_SHIFT)));
+        AEG_DSR_SPS[i] = decay_time < 0 ? 0u : decay_time == 0 ? static_cast<u32>(allsteps) : static_cast<u32>(llround(allsteps / (44.1 * decay_time)));
     }
     for (i32 i = 0; i < 1024; i++) eg_gain_lut[i] = static_cast<f32>(pow(2.0, -i / 64.0));
     for (i32 v = 1; v < 16; v++) volume_lut[v] = static_cast<i32>((1 << 15) / pow(2.0, (15 - v) / 2.0));
@@ -204,12 +204,12 @@ void eg_init_tables() {
 
 // Effective EG rate = 2*rate + key-rate scaling, minus 0xF when KRS is the "disabled" value 0xF;
 // the octave/FNS terms apply even when KRS=0xF.
-u32 audio_channel::aeg_eff_rate(u32 re) const {
-    s32 rv = static_cast<s32>(regs.KRS) + static_cast<s32>(regs.FNS >> 9) + static_cast<s32>(re) * 2;
-    if (regs.KRS == 0xF) rv -= 0xF;
-    if (regs.OCT & 8) rv -= static_cast<s32>(16 - regs.OCT) * 2;
-    else rv += static_cast<s32>(regs.OCT) * 2;
-    return rv < 0 ? 0u : rv > 0x3F ? 0x3Fu : static_cast<u32>(rv);
+u32 audio_channel::aeg_eff_rate(u32 rate) const {
+    s32 effective = static_cast<s32>(regs.KRS) + static_cast<s32>(regs.FNS >> 9) + static_cast<s32>(rate) * 2;
+    if (regs.KRS == 0xF) effective -= 0xF;
+    if (regs.OCT & 8) effective -= static_cast<s32>(16 - regs.OCT) * 2;
+    else effective += static_cast<s32>(regs.OCT) * 2;
+    return effective < 0 ? 0u : effective > 0x3F ? 0x3Fu : static_cast<u32>(effective);
 }
 
 void audio_channel::adsr_load_attack() {

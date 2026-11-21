@@ -8,22 +8,22 @@
 
 namespace DREAMCAST::AICA {
 
-void timer::write(u16 val, u8 bnum) {
-    if (!bnum) {
+void timer::write(u16 val, u8 byte_index) {
+    if (!byte_index) {
         regs.TIM = val & 0xFF;
     }
     else {
         regs.CTL = val & 7;
-        u32 n_step = 1u << regs.CTL;
-        if (n_step != m_step) {
-            m_step = n_step;
+        u32 new_step = 1u << regs.CTL;
+        if (new_step != m_step) {
+            m_step = new_step;
             c_step = static_cast<s32>(m_step);
         }
     }
 }
 
-u16 timer::read(u8 bnum) {
-    if (!bnum) return regs.TIM;
+u16 timer::read(u8 byte_index) {
+    if (!byte_index) return regs.TIM;
     return regs.CTL;
 }
 
@@ -38,65 +38,65 @@ u64 core::read_reg8(u32 addr, bool *success) {
     if (addr < 0x80'2048) { // DSP-out mixer block: EFREG0-15 + EXTS0/1, TWO bytes each -- 0x2044's
         return addr & 1 ? regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFSDL : regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFPAN;
     }
-    u32 v = 0;
+    u32 result = 0;
     switch (addr) {
         case 0x0080'2800:
-            setbits<0, 3>(v, regs.MVOL);
-            setbits<4, 7>(v, regs.VER);
-            return v;
+            setbits<0, 3>(result, regs.MVOL);
+            setbits<4, 7>(result, regs.VER);
+            return result;
         case 0x0080'2801:
-            setbit<0>(v, regs.DAC18B);
-            setbit<1>(v, regs.MEM8MB);
-            setbit<7>(v, regs.MONO);
-            return v;
+            setbit<0>(result, regs.DAC18B);
+            setbit<1>(result, regs.MEM8MB);
+            setbit<7>(result, regs.MONO);
+            return result;
         case 0x0080'2804: return getbits<11, 18>(regs.RBP);
         case 0x0080'2805:
-            setbits<0, 3>(v, getbits<19, 22>(regs.RBP));
-            setbits<5, 6>(v, regs.RBL);
-            setbit<7>(v, regs.TSTB0);
-            return v;
+            setbits<0, 3>(result, getbits<19, 22>(regs.RBP));
+            setbits<5, 6>(result, regs.RBL);
+            setbit<7>(result, regs.TSTB0);
+            return result;
         case 0x0080'2808: return 0;
         case 0x0080'2809: return 0;
         case 0x0080'280C: return 0;
         case 0x0080'280D:
-            setbits<0, 5>(v, regs.MSLC);
-            setbit<6>(v, regs.AFSET);
-            return v;
+            setbits<0, 5>(result, regs.MSLC);
+            setbit<6>(result, regs.AFSET);
+            return result;
         case 0x0080'2810: return getbyte<0>(channels[regs.MSLC].regs.EGC);
         case 0x0080'2811: {
-            auto &c = channels[regs.MSLC];
-            setbits<0, 4>(v, getbits<8, 12>(c.regs.EGC));
-            setbits<5, 6>(v, c.regs.SGC);
-            setbit<7>(v, c.regs.LP);
-            c.regs.LP = 0; // LP (loop-end) status is READ-TO-CLEAR (Flycast sgc_if.cpp: looped=0 after read at
-            return v;
+            auto &channel = channels[regs.MSLC];
+            setbits<0, 4>(result, getbits<8, 12>(channel.regs.EGC));
+            setbits<5, 6>(result, channel.regs.SGC);
+            setbit<7>(result, channel.regs.LP);
+            channel.regs.LP = 0; // LP (loop-end) status is READ-TO-CLEAR (Flycast sgc_if.cpp: looped=0 after read at
+            return result;
         }
         case 0x0080'2814: return getbyte<0>(channels[regs.MSLC].adpcm.sample_num);
         case 0x0080'2815: return getbyte<1>(channels[regs.MSLC].adpcm.sample_num);
 
         case 0x0080'2880:
-            setbits<0, 3>(v, regs.MRWINH);
-            setbit<4>(v, regs.TSTB0);
-            setbits<5, 7>(v, regs.TSCD);
-            return v;
+            setbits<0, 3>(result, regs.MRWINH);
+            setbit<4>(result, regs.TSTB0);
+            setbits<5, 7>(result, regs.TSCD);
+            return result;
         case 0x0080'2881:
-            setbits<1, 7>(v, getbits<16, 22>(regs.DMEA));
-            return v;
+            setbits<1, 7>(result, getbits<16, 22>(regs.DMEA));
+            return result;
         case 0x0080'2884: return getbyte<0>(regs.DMEA);
         case 0x0080'2885: return getbyte<1>(regs.DMEA);
         case 0x0080'2888: return regs.DRGA << 1;
         case 0x0080'2889:
-            setbits<0, 6>(v, getbits<8, 14>(regs.DRGA));
-            setbit<7>(v, regs.DGATE);
-            return v;
+            setbits<0, 6>(result, getbits<8, 14>(regs.DRGA));
+            setbit<7>(result, regs.DGATE);
+            return result;
         case 0x0080'288C:
-            setbits<1, 7>(v, getbits<1, 7>(regs.DLG));
-            setbit<0>(v, regs.DEXE);
-            return v;
+            setbits<1, 7>(result, getbits<1, 7>(regs.DLG));
+            setbit<0>(result, regs.DEXE);
+            return result;
         case 0x0080'288D:
-            setbits<0, 6>(v, getbits<8, 14>(regs.DLG));
-            setbit<7>(v, regs.DDIR);
-            return v;
+            setbits<0, 6>(result, getbits<8, 14>(regs.DLG));
+            setbit<7>(result, regs.DDIR);
+            return result;
         case 0x0080'2890: return timers[0].read(0);
         case 0x0080'2891: return timers[0].read(1);
         case 0x0080'2894: return timers[1].read(0);
@@ -169,36 +169,36 @@ u64 core::read_reg8(u32 addr, bool *success) {
     // n = addr >> 2
     // n & 3 is MPRO portion
     // n >> 2 is MPRO num
-        u64 ve = dsp.MPRO[n >> 2];
+        u64 mpro_word = dsp.MPRO[n >> 2];
         switch (n & 3) {
-            case 0: return getbyte(ve >> 48, addr & 1);
-            case 1: return getbyte((ve >> 32) & 0xFFFF, addr & 1);
-            case 2: return getbyte((ve >> 16) & 0xFFFF, addr & 1);
-            case 3: return getbyte(ve & 0xFFFF, addr & 1);
+            case 0: return getbyte(mpro_word >> 48, addr & 1);
+            case 1: return getbyte((mpro_word >> 32) & 0xFFFF, addr & 1);
+            case 2: return getbyte((mpro_word >> 16) & 0xFFFF, addr & 1);
+            case 3: return getbyte(mpro_word & 0xFFFF, addr & 1);
         }
     }
 
     DSPA(0x0080'4000, 0x0080'43FF)
-        v = dsp.TEMP[n >> 1];
+        result = dsp.TEMP[n >> 1];
         switch (n & 1) {
-            case 0: return getbyte(v & 0xFF, addr & 1);
-            case 1: return getbyte(v >> 8, addr & 1);
+            case 0: return getbyte(result & 0xFF, addr & 1);
+            case 1: return getbyte(result >> 8, addr & 1);
         }
     }
 
     DSPA(0x0080'4400, 0x0080'44FF)
-        v = dsp.MEMS[n >> 1];
+        result = dsp.MEMS[n >> 1];
         switch (n & 1) {
-            case 0: return getbyte(v & 0xFF, addr & 1);
-            case 1: return getbyte(v >> 8, addr & 1);
+            case 0: return getbyte(result & 0xFF, addr & 1);
+            case 1: return getbyte(result >> 8, addr & 1);
         }
     }
 
     DSPA(0x0080'4500, 0x0080'457F)
-        v = dsp.MIXS[n >> 1];
+        result = dsp.MIXS[n >> 1];
         switch (n & 1) {
-            case 0: return getbyte(v & 0xF, addr & 1);
-            case 1: return getbyte(v >> 4, addr & 1);
+            case 0: return getbyte(result & 0xF, addr & 1);
+            case 1: return getbyte(result >> 4, addr & 1);
         }
     }
 
@@ -257,16 +257,16 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
             return;
         case 0x0080'2810: setbyte<0>(channels[regs.MSLC].regs.EGC, val); return;
         case 0x0080'2811: {
-            auto &c = channels[regs.MSLC];
-            setbits<8, 12>(c.regs.EGC, getbits<0,4>(val));
-            c.regs.SGC = getbits<5, 6>(val);
-            c.regs.LP = getbit<7>(val);
+            auto &channel = channels[regs.MSLC];
+            setbits<8, 12>(channel.regs.EGC, getbits<0,4>(val));
+            channel.regs.SGC = getbits<5, 6>(val);
+            channel.regs.LP = getbit<7>(val);
             return;
         }
 
         case 0x0080'2814:
         case 0x0080'2815: {
-            auto &c = channels[regs.MSLC];
+            auto &channel = channels[regs.MSLC];
             printf("\nWARN TRY TO WRITE SAMPLE POS??");
             return;
         }
@@ -331,11 +331,11 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
                 arm_cache_flush(); // driver swaps happen under ARMRST
 #if ARM32_LOCKSTEP
                 if (arm_ls.on) {
-                    auto &sh = *arm_ls.shadow;
-                    sh.regs = cpu.regs;
-                    sh.fill_regmap();
-                    sh.regs.R[15] = cpu.regs.R[15] - 8;
-                    sh.reload_pipeline<false, false>();
+                    auto &shadow = *arm_ls.shadow;
+                    shadow.regs = cpu.regs;
+                    shadow.fill_regmap();
+                    shadow.regs.R[15] = cpu.regs.R[15] - 8;
+                    shadow.reload_pipeline<false, false>();
                     arm_ls.clock = 0;
                     arm_ls.reads.clear();
                     arm_ls.writes.clear();
@@ -439,26 +439,26 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
 #undef DSPA
 
 u16 audio_channel::read_LPSGCEGC() const {
-    u16 v = regs.EGC;
-    v |= regs.SGC << 13;
-    v |= regs.LP << 15;
-    return v;
+    u16 result = regs.EGC;
+    result |= regs.SGC << 13;
+    result |= regs.LP << 15;
+    return result;
 }
 
 u16 audio_channel::read_reg8(u32 addr, bool *success) {
-    u32 v = 0;
+    u32 result = 0;
     switch (addr) {
         case 0x00:
-            setbits<0, 6>(v, getbits<16, 22>(regs.SA));
-            setbit<7>(v, getbit<0>(regs.PCMS));
-            return v;
+            setbits<0, 6>(result, getbits<16, 22>(regs.SA));
+            setbit<7>(result, getbit<0>(regs.PCMS));
+            return result;
         case 0x01:
-            setbit<0>(v, getbit<1>(regs.PCMS));
-            setbit<1>(v, regs.LPCTL);
-            setbit<2>(v, regs.SSCTL);
-            setbit<6>(v, regs.KYONB);
-            setbit<7>(v, regs.KYONEX);
-            return v;
+            setbit<0>(result, getbit<1>(regs.PCMS));
+            setbit<1>(result, regs.LPCTL);
+            setbit<2>(result, regs.SSCTL);
+            setbit<6>(result, regs.KYONB);
+            setbit<7>(result, regs.KYONEX);
+            return result;
         case 0x04: return getbyte<0>(regs.SA);
         case 0x05: return getbyte<1>(regs.SA);
         case 0x08: return getbyte<0>(regs.LSA);
@@ -466,46 +466,46 @@ u16 audio_channel::read_reg8(u32 addr, bool *success) {
         case 0x0C: return getbyte<0>(regs.LEA);
         case 0x0D: return getbyte<1>(regs.LEA);
         case 0x10:
-            setbits<0, 4>(v, regs.AR);
-            setbits<6, 7>(v, getbits<0, 1>(regs.D1R));
-            return v;
+            setbits<0, 4>(result, regs.AR);
+            setbits<6, 7>(result, getbits<0, 1>(regs.D1R));
+            return result;
         case 0x11:
-            setbits<0, 2>(v, getbits<2, 4>(regs.D1R));
-            setbits<3, 7>(v, regs.D2R);
-            return v;
+            setbits<0, 2>(result, getbits<2, 4>(regs.D1R));
+            setbits<3, 7>(result, regs.D2R);
+            return result;
         case 0x14:
-            setbits<0, 4>(v, regs.RR);
-            setbits<5, 7>(v, getbits<0, 2>(regs.DL));
-            return v;
+            setbits<0, 4>(result, regs.RR);
+            setbits<5, 7>(result, getbits<0, 2>(regs.DL));
+            return result;
         case 0x15:
-            setbits<0, 1>(v, getbits<3, 4>(regs.DL));
-            setbits<2, 3>(v, regs.KRS);
-            setbit<6>(v, regs.LPSLNK);
-            return v;
+            setbits<0, 1>(result, getbits<3, 4>(regs.DL));
+            setbits<2, 3>(result, regs.KRS);
+            setbit<6>(result, regs.LPSLNK);
+            return result;
         case 0x18: return getbyte<0>(regs.FNS);
         case 0x19:
-            setbits<0, 1>(v, getbits<8, 9>(regs.FNS));
-            setbits<3, 6>(v, regs.OCT);
-            return v;
+            setbits<0, 1>(result, getbits<8, 9>(regs.FNS));
+            setbits<3, 6>(result, regs.OCT);
+            return result;
         case 0x1C:
-            setbits<0, 2>(v, regs.ALFOS);
-            setbits<3, 4>(v, regs.ALFOWS);
-            setbits<5, 7>(v, regs.PLFOS);
-            return v;
+            setbits<0, 2>(result, regs.ALFOS);
+            setbits<3, 4>(result, regs.ALFOWS);
+            setbits<5, 7>(result, regs.PLFOS);
+            return result;
         case 0x1D:
-            setbits<0,1>(v, regs.PLFOWS);
-            setbits<2,6>(v, regs.LFOF);
-            setbit<7>(v, regs.LFORE);
-            return v;
+            setbits<0,1>(result, regs.PLFOWS);
+            setbits<2,6>(result, regs.LFOF);
+            setbit<7>(result, regs.LFORE);
+            return result;
         case 0x20:
-            setbits<0, 3>(v, regs.ISEL);
-            setbits<4, 7>(v, regs.IMXL);
-            return v;
+            setbits<0, 3>(result, regs.ISEL);
+            setbits<4, 7>(result, regs.IMXL);
+            return result;
         case 0x21: return 0; // +20 high byte: reserved
         case 0x24: return regs.DIPAN;
         case 0x25:
-            setbits<0, 3>(v, regs.DISDL);
-            return v;
+            setbits<0, 3>(result, regs.DISDL);
+            return result;
         case 0x28: return regs.Q;
         case 0x29: return regs.TL; // +28 high byte: TL[7:0]
         case 0x2C: return getbyte<0>(regs.FLV[0]);

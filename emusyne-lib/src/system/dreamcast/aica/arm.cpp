@@ -24,8 +24,8 @@ static void arm_write_data(void *ptr, u32 addr, u8 access, u32 val) {
 
 
 void core::cpu_mem_delay(u8 sz) {
-    u32 r = sz == 4 ? 2 : 1;
-    timing.next_block_cycle += r * ARM_R16;
+    u32 bus_reads = sz == 4 ? 2 : 1;
+    timing.next_block_cycle += bus_reads * ARM_R16;
 }
 
 template<u8 sz, bool do_debug>
@@ -61,43 +61,43 @@ static void aica_arm_run_cb(void *ptr, u64, u64, u32) {
     }
     while (th->timing.next_block_cycle < static_cast<u64>(th->arm_sched.next_event_tc) * ARM_TSCALE) {
 #if ARM32_LOCKSTEP
-        bool ls = th->arm_ls.on;
+        bool lockstep = th->arm_ls.on;
         bool irq_pend = cpu.regs.IRQ_line, fiq_pend = cpu.regs.FIQ_line;
 #endif
         cpu.IRQcheck<false, false, false>();
 #if ARM32_LOCKSTEP
-        if (ls) {
+        if (lockstep) {
             th->arm_ls.shadow->regs.IRQ_line = irq_pend;
             th->arm_ls.shadow->regs.FIQ_line = fiq_pend;
             th->arm_ls.shadow->IRQcheck<false, false, false>();
         }
-        u64 ls_c0 = th->timing.next_block_cycle;
-        u64 ls_e0 = cpu.executed_instructions;
+        u64 clock_before = th->timing.next_block_cycle;
+        u64 executed_before = cpu.executed_instructions;
 #endif
         u32 fetch_addr = (cpu.regs.R[15] - 8) & 0x1F'FFFF;
-        auto fn = th->arm_jit.lookup(fetch_addr);
-        if (!fn) {
+        auto entry = th->arm_jit.lookup(fetch_addr);
+        if (!entry) {
             void *native = th->arm_jit.compile_block(fetch_addr, static_cast<const u8 *>(th->RAM));
             if (native) {
                 th->arm_jit.install(fetch_addr, native);
                 th->arm_jit.mark_code(fetch_addr, th->arm_jit.last_block_words);
-                fn = th->arm_jit.lookup(fetch_addr);
+                entry = th->arm_jit.lookup(fetch_addr);
             } else {
                 th->arm_jit.mark_nojit(fetch_addr);
-                fn = th->arm_jit.ENTRY_NOJIT_FN();
+                entry = th->arm_jit.ENTRY_NOJIT_FN();
             }
         }
-        bool via_ci = (fn == th->arm_jit.ENTRY_NOJIT_FN());
+        bool via_ci = (entry == th->arm_jit.ENTRY_NOJIT_FN());
         if (via_ci) {
-            auto *bl = cpu.template get_next_block<false>();
-            cpu.template execute_cached_block<false, false, false, false, false>(bl);
+            auto *block = cpu.template get_next_block<false>();
+            cpu.template execute_cached_block<false, false, false, false, false>(block);
         } else {
-            void *hc = &th->arm_jit.hot;
-            for (void *nx = fn(hc); nx;) nx = reinterpret_cast<ARM32::arm_native_fn>(nx)(hc);
+            void *hot_ctx = &th->arm_jit.hot;
+            for (void *next = entry(hot_ctx); next;) next = reinterpret_cast<ARM32::arm_native_fn>(next)(hot_ctx);
         }
 #if ARM32_LOCKSTEP
-        if (ls) th->arm_lockstep_step_shadow(cpu.executed_instructions - ls_e0, fetch_addr,
-                                             th->timing.next_block_cycle - ls_c0);
+        if (lockstep) th->arm_lockstep_step_shadow(cpu.executed_instructions - executed_before, fetch_addr,
+                                             th->timing.next_block_cycle - clock_before);
 #endif
     }
     th->arm_sched_clock = th->timing.next_block_cycle / ARM_TSCALE;
@@ -123,8 +123,8 @@ static void aica_arm_msr_exit(void *ptr) {
 
 static void aica_arm_mul_charge(void *ptr, u32 multiplier, u32 accumulate) {
     auto *th = static_cast<core *>(static_cast<ARM32::arm_hot_ctx *>(ptr)->owner);
-    u32 n = std::countl_zero(multiplier) >> 1; // ARM7DI MUL booth cycles, bounded [0,16]
-    th->timing.next_block_cycle += (n + (accumulate ? 1 : 0)) * ARM_CYC;
+    u32 booth_cycles = std::countl_zero(multiplier) >> 1; // ARM7DI MUL booth cycles, bounded [0,16]
+    th->timing.next_block_cycle += (booth_cycles + (accumulate ? 1 : 0)) * ARM_CYC;
 }
 
 static void aica_arm_slow_write(void *ptr, u32 addr, u32 val, u32 sz) {
@@ -143,9 +143,9 @@ static void *aica_get_cached_block(void *ptr, u32 addr) {
 static void aica_register_cached_block(void *ptr, void *block_ptr) {
     auto *th = static_cast<core *>(ptr);
     th->arm_block_cache.template commit<0>(block_ptr);
-    auto *bl = static_cast<ARM32::core<ARM32::AT_ARM7DI, scheduler_t>::cached_block_t *>(block_ptr);
-    if (bl->cached_addr < th->arm_code_lo) th->arm_code_lo = bl->cached_addr;
-    if (bl->cached_addr + bl->sz > th->arm_code_hi) th->arm_code_hi = bl->cached_addr + bl->sz;
+    auto *block = static_cast<ARM32::core<ARM32::AT_ARM7DI, scheduler_t>::cached_block_t *>(block_ptr);
+    if (block->cached_addr < th->arm_code_lo) th->arm_code_lo = block->cached_addr;
+    if (block->cached_addr + block->sz > th->arm_code_hi) th->arm_code_hi = block->cached_addr + block->sz;
 }
 
 static void arm_idle(void *ptr, u32 num) {
@@ -198,33 +198,33 @@ void core::init_arm() {
     }
 
     {
-        auto &JL = arm_jit.L;
-        auto &JH = arm_jit.hot;
-        JH.regs = &cpu.regs.R[0];
-        JH.clock = &timing.next_block_cycle;
-        JH.next_event = &arm_sched.next_event_tc;
-        JH.ram = static_cast<u8 *>(RAM);
-        JH.owner = this;
-        JL.cpsr_rel = reinterpret_cast<const char *>(&cpu.regs.CPSR.lo) - reinterpret_cast<const char *>(&cpu.regs.R[0]);
-        JL.nzcv_rel = reinterpret_cast<const char *>(&cpu.regs.N) - reinterpret_cast<const char *>(&cpu.regs.R[0]);
+        auto &jit_layout = arm_jit.L;
+        auto &jit_hot = arm_jit.hot;
+        jit_hot.regs = &cpu.regs.R[0];
+        jit_hot.clock = &timing.next_block_cycle;
+        jit_hot.next_event = &arm_sched.next_event_tc;
+        jit_hot.ram = static_cast<u8 *>(RAM);
+        jit_hot.owner = this;
+        jit_layout.cpsr_rel = reinterpret_cast<const char *>(&cpu.regs.CPSR.lo) - reinterpret_cast<const char *>(&cpu.regs.R[0]);
+        jit_layout.nzcv_rel = reinterpret_cast<const char *>(&cpu.regs.N) - reinterpret_cast<const char *>(&cpu.regs.R[0]);
         static_assert(offsetof(ARM32::REGS, V) - offsetof(ARM32::REGS, N) == 12, "emitter indexes NZCV as four contiguous u32s off nzcv_rel");
-        JL.clock_scale = ARM_TSCALE;
+        jit_layout.clock_scale = ARM_TSCALE;
         arm_sched.run.func[0] = &aica_arm_run_cb;
         arm_sched.run.func[1] = &aica_arm_run_cb;
         arm_sched.run.ptr = this;
-        JL.addr_mask = 0x00FF'FFFF;
-        JL.ram_bit = 0x80'0000;
-        JL.ram_mask = 0x1F'FFFF;
-        JL.fetch_charge = 2 * ARM_R16;
-        JL.data_charge16 = ARM_R16;
-        JL.data_charge32 = 2 * ARM_R16;
-        JL.reg_charge = ARM_CYC;
-        JL.idle_charge = ARM_CYC;
-        JL.slow_read = &aica_arm_slow_read;
-        JL.slow_write = &aica_arm_slow_write;
-        JL.mul_charge = reinterpret_cast<void (*)(void *, u32, u32)>(&aica_arm_mul_charge);
-        JL.interp_one = &aica_arm_interp_one;
-        JL.msr_exit = &aica_arm_msr_exit;
+        jit_layout.addr_mask = 0x00FF'FFFF;
+        jit_layout.ram_bit = 0x80'0000;
+        jit_layout.ram_mask = 0x1F'FFFF;
+        jit_layout.fetch_charge = 2 * ARM_R16;
+        jit_layout.data_charge16 = ARM_R16;
+        jit_layout.data_charge32 = 2 * ARM_R16;
+        jit_layout.reg_charge = ARM_CYC;
+        jit_layout.idle_charge = ARM_CYC;
+        jit_layout.slow_read = &aica_arm_slow_read;
+        jit_layout.slow_write = &aica_arm_slow_write;
+        jit_layout.mul_charge = reinterpret_cast<void (*)(void *, u32, u32)>(&aica_arm_mul_charge);
+        jit_layout.interp_one = &aica_arm_interp_one;
+        jit_layout.msr_exit = &aica_arm_msr_exit;
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
         arm_jit.hot.icount = &cpu.executed_instructions;
 #endif
@@ -255,8 +255,8 @@ void core::run_arm_block(u64 block_end) {
         u64 before = cpu.executed_instructions;
 #endif
         do {
-            auto *bl = cpu.get_next_block<false>();
-            cpu.execute_cached_block<false, false, true, false, false>(bl);
+            auto *block = cpu.get_next_block<false>();
+            cpu.execute_cached_block<false, false, true, false, false>(block);
         } while (timing.next_block_cycle < block_end);
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
         g_aica_arm_ins += cpu.executed_instructions - before;

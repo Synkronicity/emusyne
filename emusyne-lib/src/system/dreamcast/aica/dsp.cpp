@@ -16,25 +16,25 @@ namespace DREAMCAST::AICA {
 
 
 // AICA 16-bit float <-> 24-bit signed int for the ring buffer.
-static i32 dsp_fp_to_int(u16 v) {
-    i32 sign = (v >> 15) & 1, exp = (v >> 11) & 0xF, mant = v & 0x7FF;
-    i32 u = (mant << 11) | (sign << 22);
+static i32 dsp_fp_to_int(u16 value) {
+    i32 sign = (value >> 15) & 1, exp = (value >> 11) & 0xF, mant = value & 0x7FF;
+    i32 result = (mant << 11) | (sign << 22);
     if (exp > 11) exp = 11;
-    else u ^= 1 << 22;
-    u |= sign << 23;
-    return sign_extend<24>(u) >> exp;
+    else result ^= 1 << 22;
+    result |= sign << 23;
+    return sign_extend<24>(result) >> exp;
 }
 
-static u16 dsp_int_to_fp(i32 v) {
-    i32 sign = (v >> 23) & 1, exp = 0;
-    i32 t = (v ^ (v << 1)) & 0xFFFFFF;
-    while (exp < 12 && !(t & 0x800000)) {
-        t <<= 1;
+static u16 dsp_int_to_fp(i32 value) {
+    i32 sign = (value >> 23) & 1, exp = 0;
+    i32 sign_changes = (value ^ (value << 1)) & 0xFFFFFF;
+    while (exp < 12 && !(sign_changes & 0x800000)) {
+        sign_changes <<= 1;
         exp++;
     }
-    v <<= (exp < 12 ? exp : 11);
-    v = (v >> 11) & 0x7FF;
-    return static_cast<u16>(v | (sign << 15) | (exp << 11));
+    value <<= (exp < 12 ? exp : 11);
+    value = (value >> 11) & 0x7FF;
+    return static_cast<u16>(value | (sign << 15) | (exp << 11));
 }
 
 void core::dsp_decode() {
@@ -171,20 +171,20 @@ void core::compile_dsp() {
     MIR_reg_t MV[4] = {new_reg("MV0"), new_reg("MV1"), new_reg("MV2"), new_reg("MV3")}, FRC = new_reg("FRC"), YRG = new_reg("YRG"), ADR = new_reg("ADR");
     MIR_reg_t MDEC = new_reg("MDEC"), RMASK = new_reg("RMASK"), RBPr = new_reg("RBPr"), RAMr = new_reg("RAMr");
     MIR_reg_t tmp0 = new_reg("t0"), tmp1 = new_reg("t1"), tmp2 = new_reg("t2"), mem_addr = new_reg("ad"), call_target = new_reg("fnr"), temp_value = new_reg("tem");
-    auto append = [&](MIR_insn_t i) { MIR_append_insn(ctx, func_item, i); };
-    auto reg_op = [&](MIR_reg_t r) { return MIR_new_reg_op(ctx, r); };
-    auto int_op = [&](int64_t v) { return MIR_new_int_op(ctx, v); };
-    auto mem_disp = [&](MIR_type_t ty, int64_t d, MIR_reg_t b) { return MIR_new_mem_op(ctx, ty, d, b, 0, 1); };
-    auto mem_index = [&](MIR_type_t ty, MIR_reg_t b, MIR_reg_t idx) { return MIR_new_mem_op(ctx, ty, 0, b, idx, 1); };
-    auto emit2 = [&](MIR_insn_code_t c, MIR_op_t a, MIR_op_t b) { append(MIR_new_insn(ctx, c, a, b)); };
-    auto emit3 = [&](MIR_insn_code_t c, MIR_op_t a, MIR_op_t b, MIR_op_t d) { append(MIR_new_insn(ctx, c, a, b, d)); };
-    auto field_off = [&](const void *p) { return static_cast<int64_t>(static_cast<const char *>(p) - reinterpret_cast<const char *>(this)); };
+    auto append = [&](MIR_insn_t insn) { MIR_append_insn(ctx, func_item, insn); };
+    auto reg_op = [&](MIR_reg_t reg) { return MIR_new_reg_op(ctx, reg); };
+    auto int_op = [&](int64_t value) { return MIR_new_int_op(ctx, value); };
+    auto mem_disp = [&](MIR_type_t type, int64_t disp, MIR_reg_t base) { return MIR_new_mem_op(ctx, type, disp, base, 0, 1); };
+    auto mem_index = [&](MIR_type_t type, MIR_reg_t base, MIR_reg_t index) { return MIR_new_mem_op(ctx, type, 0, base, index, 1); };
+    auto emit2 = [&](MIR_insn_code_t code, MIR_op_t op1, MIR_op_t op2) { append(MIR_new_insn(ctx, code, op1, op2)); };
+    auto emit3 = [&](MIR_insn_code_t code, MIR_op_t op1, MIR_op_t op2, MIR_op_t op3) { append(MIR_new_insn(ctx, code, op1, op2, op3)); };
+    auto field_off = [&](const void *field) { return static_cast<int64_t>(static_cast<const char *>(field) - reinterpret_cast<const char *>(this)); };
     const int64_t oMEMS = field_off(&dsp.MEMS[0]), oTEMP = field_off(&dsp.TEMP[0]), oEFR = field_off(&dsp.EFREG[0]), oMIXS = field_off(&dsp.MIXS[0]),
         oEXTS = field_off(&dsp.EXTS[0]), oCOEF = field_off(&dsp.COEF[0]), oMADRS = field_off(&dsp.MADRS[0]), oMDEC = field_off(&dsp.MDEC_CT),
         oRBP = field_off(&regs.RBP), oRBL = field_off(&regs.RBL), oRAM = field_off(&RAM);
-    auto sign_extend24 = [&](MIR_reg_t r) {
-        emit3(MIR_LSHS,reg_op(r),reg_op(r),int_op(8));
-        emit3(MIR_RSHS,reg_op(r),reg_op(r),int_op(8));
+    auto sign_extend24 = [&](MIR_reg_t reg) {
+        emit3(MIR_LSHS,reg_op(reg),reg_op(reg),int_op(8));
+        emit3(MIR_RSHS,reg_op(reg),reg_op(reg),int_op(8));
     };
 
     emit2(MIR_MOV, reg_op(RAMr), mem_disp(MIR_T_P, oRAM, cpu));
@@ -243,13 +243,13 @@ void core::compile_dsp() {
         if (inst.SHFT == 1 || inst.SHFT == 2) emit3(MIR_LSHS, reg_op(SHF), reg_op(ACC), int_op(1));
         else emit2(MIR_MOV, reg_op(SHF), reg_op(ACC));
         if (inst.SHFT < 2) {
-            MIR_label_t Lhi = MIR_new_label(ctx), Llo = MIR_new_label(ctx);
-            append(MIR_new_insn(ctx, MIR_BLES, MIR_new_label_op(ctx, Lhi), reg_op(SHF), int_op(0x7FFFFF)));
+            MIR_label_t skip_high_clamp = MIR_new_label(ctx), skip_low_clamp = MIR_new_label(ctx);
+            append(MIR_new_insn(ctx, MIR_BLES, MIR_new_label_op(ctx, skip_high_clamp), reg_op(SHF), int_op(0x7FFFFF)));
             emit2(MIR_MOV, reg_op(SHF), int_op(0x7FFFFF));
-            append(Lhi);
-            append(MIR_new_insn(ctx, MIR_BGES, MIR_new_label_op(ctx, Llo), reg_op(SHF), int_op(-0x800000)));
+            append(skip_high_clamp);
+            append(MIR_new_insn(ctx, MIR_BGES, MIR_new_label_op(ctx, skip_low_clamp), reg_op(SHF), int_op(-0x800000)));
             emit2(MIR_MOV, reg_op(SHF), int_op(-0x800000));
-            append(Llo);
+            append(skip_low_clamp);
         } else sign_extend24(SHF);
         emit2(MIR_EXT32, reg_op(tmp0), reg_op(X));
         emit2(MIR_EXT32, reg_op(tmp1), reg_op(Y));
@@ -323,10 +323,10 @@ void core::compile_dsp() {
     }
     emit3(MIR_SUBS, reg_op(MDEC), reg_op(MDEC), int_op(1));
     {
-        MIR_label_t Lnz = MIR_new_label(ctx);
-        append(MIR_new_insn(ctx, MIR_BNES, MIR_new_label_op(ctx, Lnz), reg_op(MDEC), int_op(0)));
+        MIR_label_t skip_wrap = MIR_new_label(ctx);
+        append(MIR_new_insn(ctx, MIR_BNES, MIR_new_label_op(ctx, skip_wrap), reg_op(MDEC), int_op(0)));
         emit3(MIR_ADDS, reg_op(MDEC), reg_op(RMASK), int_op(1));
-        append(Lnz);
+        append(skip_wrap);
     }
     emit2(MIR_MOV, mem_disp(MIR_T_U32, oMDEC, cpu), reg_op(MDEC));
     append(MIR_new_ret_insn(ctx, 0));
