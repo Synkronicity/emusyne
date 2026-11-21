@@ -506,7 +506,7 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
 #endif
 }
 
-#include "render/ta_decode.inc"
+#include "ta_decode.inc"
 
 #include "render/software_raster.inc"
 
@@ -764,7 +764,7 @@ void core::set_poly_tex(POLY &p) {
 
 #include "render/inspector.inc"
 
-#include "render/submission.inc"
+#include "render/start_render.inc"
 
 template void core::draw_tri<false>(VERTEX *, VERTEX *, VERTEX *);
 template void core::draw_tri<true>(VERTEX *, VERTEX *, VERTEX *);
