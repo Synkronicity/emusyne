@@ -79,7 +79,6 @@ set(SOURCE_LIST
         "src/system/xbox/apu/dma.cpp"
         "src/system/xbox/apu/thread.cpp"
         "src/system/xbox/apu/xbox_apu.h"
-        "src/system/xbox/apu/apu.cpp"
         "src/system/xbox/apu/dsp_dma.cpp"
         "src/system/xbox/apu/dsp_y_rom.cpp"
         "src/system/xbox/apu/voice_context.h"
