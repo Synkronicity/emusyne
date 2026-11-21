@@ -21,7 +21,7 @@ static void wrme(void *ptr, u32 val) { static_cast<MOUSE *>(ptr)->write(val); }
 
 void MOUSE::write(u32 val) {
     switch (state) {
-        case cstate_wait:
+        case MAPLE::cstate_wait:
             fw.u = val;
             if (fw.receiver_addr != my_address) {
                 printf("\nMOUSE: BAD ADDRESS %02x", fw.receiver_addr);
@@ -31,15 +31,15 @@ void MOUSE::write(u32 val) {
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
-            else state = cstate_recv_cmd;
+            else state = MAPLE::cstate_recv_cmd;
             return;
-        case cstate_recv_cmd:
+        case MAPLE::cstate_recv_cmd:
             cW32(buf, buf_index, val);
             buf_index += 4;
             tx_len--;
             if (tx_len == 0) cmd();
             return;
-        case cstate_transmit:
+        case MAPLE::cstate_transmit:
             printf("\nMOUSE: write during transmit!?");
             break;
     }
@@ -47,27 +47,27 @@ void MOUSE::write(u32 val) {
 
 void MOUSE::cmd() {
     CRC = 0xFF;
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == CMD_host_device_info_request) cmd_device_info();
-        else send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
+        else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
     switch (fw.cmd) {
-        case CMD_host_device_info_request: cmd_device_info(); return;
-        case CMD_host_get_condition: cmd_get_condition(); return;
-        case CMD_host_reset:               reset(); send_buffer(CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_device_info_request: cmd_device_info(); return;
+        case MAPLE::CMD_host_get_condition: cmd_get_condition(); return;
+        case MAPLE::CMD_host_reset:               reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         default: break;
     }
     printf("\nMOUSE: unknown cmd %02x", fw.cmd);
 }
 
-void MOUSE::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
+void MOUSE::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     u32 *b32 = reinterpret_cast<u32 *>(ptr);
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    FRAME_WORD f{};
+    MAPLE::FRAME_WORD f{};
     f.receiver_addr = 0;
     f.sender_addr = my_address;
     f.num_words = num_words;
@@ -77,13 +77,13 @@ void MOUSE::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
 }
 
 void MOUSE::cmd_device_info() {
     waiting_for_device_info = false;
     u32 b32[28] = {};
-    b32[0] = bswap_32(FC_mouse);
+    b32[0] = bswap_32(MAPLE::FC_mouse);
     b32[1] = 0x00070E00; // function data: 3 buttons + 3 axes
     b32[2] = 0;
     b32[3] = 0;
@@ -91,7 +91,7 @@ void MOUSE::cmd_device_info() {
     strcpy(reinterpret_cast<char *>(b32) + 18, "Dreamcast Mouse              ");
     strcpy(reinterpret_cast<char *>(b32) + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.    ");
     b32[27] = 0x0190 | (0x01F4 << 16); // standby 40 mA / max 50 mA
-    send_buffer(CMD_guest_device_info, b32, 28);
+    send_buffer(MAPLE::CMD_guest_device_info, b32, 28);
 }
 
 void MOUSE::cmd_get_condition() {
@@ -118,23 +118,23 @@ void MOUSE::cmd_get_condition() {
     // wheel, then axis4..8 unused. Unused axes report CENTER 0x200, not 0.
     const u16 ctr = 0x200;
     u32 b32[6] = {};
-    b32[0] = bswap_32(FC_mouse);
+    b32[0] = bswap_32(MAPLE::FC_mouse);
     b32[1] = static_cast<u32>(b);
     b32[2] = static_cast<u32>(ax) | (static_cast<u32>(ay) << 16); // axis1 X, axis2 Y
     b32[3] = static_cast<u32>(aw) | (static_cast<u32>(ctr) << 16); // axis3 wheel, axis4
     b32[4] = static_cast<u32>(ctr) | (static_cast<u32>(ctr) << 16);
     b32[5] = static_cast<u32>(ctr) | (static_cast<u32>(ctr) << 16);
-    send_buffer(CMD_guest_data_transfer, b32, 6);
+    send_buffer(MAPLE::CMD_guest_data_transfer, b32, 6);
 }
 
 u32 MOUSE::read(bool &more) {
-    if (state != cstate_transmit) printf("\nMOUSE: read in bad state");
+    if (state != MAPLE::cstate_transmit) printf("\nMOUSE: read in bad state");
     u32 v = 0xFFFFFFFF;
     if (tx_len) {
         v = cR32(buf, buf_index);
         buf_index += 4;
         tx_len--;
-        if (tx_len == 0) { more = false; state = cstate_wait; }
+        if (tx_len == 0) { more = false; state = MAPLE::cstate_wait; }
         else more = true;
     } else {
         more = false;
@@ -144,7 +144,7 @@ u32 MOUSE::read(bool &more) {
 }
 
 void MOUSE::connect_to_port(MAPLE::PORT *p) {
-    state = cstate_wait;
+    state = MAPLE::cstate_wait;
     buf_index = 0;
     tx_len = 0;
     waiting_for_device_info = false;

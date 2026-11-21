@@ -68,7 +68,7 @@ void VMU::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connec
 
 void VMU::write(u32 val) {
     switch (state) {
-        case cstate_wait:
+        case MAPLE::cstate_wait:
             fw.u = val;
             if (fw.receiver_addr != my_address) {
                 printf("\nVMU: BAD ADDRESS %02x", fw.receiver_addr);
@@ -78,57 +78,57 @@ void VMU::write(u32 val) {
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
-            else state = cstate_recv_cmd;
+            else state = MAPLE::cstate_recv_cmd;
             return;
-        case cstate_recv_cmd:
+        case MAPLE::cstate_recv_cmd:
             cW32(buf, buf_index, val);
             buf_index += 4;
             tx_len--;
             if (tx_len == 0) cmd();
             return;
-        case cstate_transmit:
+        case MAPLE::cstate_transmit:
             printf("\nVMU: WRITE DURING TRANSMIT!?");
             return;
     }
 }
 
 void VMU::cmd() {
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == CMD_host_device_info_request) cmd_device_info();
-        else send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
+        else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
     switch (fw.cmd) {
-        case CMD_host_device_info_request: cmd_device_info(); return;
-        case CMD_host_get_merory_info: cmd_get_media_info(); return;
-        case CMD_host_block_read: cmd_block_read(); return;
-        case CMD_host_block_write: cmd_block_write(); return;
-        case CMD_host_get_last_error: send_buffer(CMD_guest_ack, nullptr, 0); return;
-        case CMD_host_reset:               if (aica) aica->set_vmu_beep(0, 0); reset(); send_buffer(CMD_guest_ack, nullptr, 0); return;
-        case CMD_host_shutdown:            if (aica) aica->set_vmu_beep(0, 0); send_buffer(CMD_guest_ack, nullptr, 0); return;
-        case CMD_host_set_condition: { // VMU timer function drives the buzzer: T1LR/T1LC in the condition word
+        case MAPLE::CMD_host_device_info_request: cmd_device_info(); return;
+        case MAPLE::CMD_host_get_merory_info: cmd_get_media_info(); return;
+        case MAPLE::CMD_host_block_read: cmd_block_read(); return;
+        case MAPLE::CMD_host_block_write: cmd_block_write(); return;
+        case MAPLE::CMD_host_get_last_error: send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_reset:               if (aica) aica->set_vmu_beep(0, 0); reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_shutdown:            if (aica) aica->set_vmu_beep(0, 0); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_set_condition: { // VMU timer function drives the buzzer: T1LR/T1LC in the condition word
             u32 function = fw.num_words >= 1 ? bswap_32(static_cast<u32>(cR32(buf, 4))) : 0;
-            if (function != FC_timer) { send_buffer(CMD_guest_function_code_not_supported, nullptr, 0); return; }
+            if (function != MAPLE::FC_timer) { send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0); return; }
             if (aica && fw.num_words >= 2) {
                 u8 alw = static_cast<u8>(buf[8]); // T1LR: low bytes of the condition word
                 u8 ald = static_cast<u8>(buf[9]); // T1LC
                 aica->set_vmu_beep(alw, ald);
             }
-            send_buffer(CMD_guest_ack, nullptr, 0);
+            send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
             return;
         }
         default: break;
     }
-    send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
 }
 
-void VMU::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
+void VMU::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     u32 *b32 = reinterpret_cast<u32 *>(ptr);
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    FRAME_WORD f{};
+    MAPLE::FRAME_WORD f{};
     // A reply is FROM this device TO the host that queried it, i.e. swap the command's addresses.
     f.receiver_addr = fw.sender_addr;
     f.sender_addr = fw.receiver_addr;
@@ -139,13 +139,13 @@ void VMU::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
 }
 
 void VMU::cmd_device_info() {
     waiting_for_device_info = false;
     u32 b32[28] = {};
-    b32[0] = bswap_32(FC_storage | FC_screen | FC_timer); // a VMU is storage + LCD + clock
+    b32[0] = bswap_32(MAPLE::FC_storage | MAPLE::FC_screen | MAPLE::FC_timer); // a VMU is storage + LCD + clock
     b32[1] = 0x403f7e7e; // clock function data
     b32[2] = 0x00100500; // LCD function data
     b32[3] = 0x00410f00; // storage function data
@@ -153,56 +153,56 @@ void VMU::cmd_device_info() {
     strcpy(reinterpret_cast<char *>(b32) + 18, "Visual Memory                ");
     strcpy(reinterpret_cast<char *>(b32) + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.    ");
     b32[27] = 0x007C | (0x0082 << 16); // standby 12.4 mA, max 13 mA
-    send_buffer(CMD_guest_device_info, b32, 28);
+    send_buffer(MAPLE::CMD_guest_device_info, b32, 28);
 }
 
 void VMU::cmd_get_media_info() {
-    if (!mounted()) { send_buffer(CMD_guest_file_error, nullptr, 0); return; }
+    if (!mounted()) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
-    if (function == FC_storage) {
+    if (function == MAPLE::FC_storage) {
         // function code word + 24-byte storage media info; matches the root block's 0x40 area
         u8 resp[28] = {};
-        cW32(resp, 0, bswap_32(FC_storage));
+        cW32(resp, 0, bswap_32(MAPLE::FC_storage));
         memcpy(resp + 4, flash() + 0xFF * 512 + 0x40, 24);
-        send_buffer(CMD_guest_data_transfer, resp, 7);
+        send_buffer(MAPLE::CMD_guest_data_transfer, resp, 7);
         return;
     }
-    if (function == FC_screen) { // LCD media info: 48x32 mono panel
+    if (function == MAPLE::FC_screen) { // LCD media info: 48x32 mono panel
         u8 resp[8] = {};
-        cW32(resp, 0, bswap_32(FC_screen));
+        cW32(resp, 0, bswap_32(MAPLE::FC_screen));
         resp[4] = 47; // X dots - 1
         resp[5] = 31; // Y dots - 1
         resp[6] = (1 << 4) | 0; // 1 colour, 0 contrast levels
         resp[7] = 2; // padding
-        send_buffer(CMD_guest_data_transfer, resp, 2);
+        send_buffer(MAPLE::CMD_guest_data_transfer, resp, 2);
         return;
     }
-    send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
 }
 
 void VMU::cmd_block_read() {
-    if (!mounted()) { send_buffer(CMD_guest_file_error, nullptr, 0); return; }
+    if (!mounted()) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
     u32 loc = cR32(buf, 8);
-    if (function == FC_storage) {
+    if (function == MAPLE::FC_storage) {
         u32 block = bswap_32(loc) & 0xFFFF;
         if (block > 255) block &= 255;
         u32 resp[130]; // func(1) + location(1) + 512 bytes (128 words)
-        resp[0] = bswap_32(FC_storage);
+        resp[0] = bswap_32(MAPLE::FC_storage);
         resp[1] = loc;
         memcpy(&resp[2], flash() + block * 512, 512);
-        send_buffer(CMD_guest_data_transfer, resp, 130);
+        send_buffer(MAPLE::CMD_guest_data_transfer, resp, 130);
         return;
     }
-    if (function == FC_screen) { // LCD read-back: func + location echo + the 192-byte framebuffer
+    if (function == MAPLE::FC_screen) { // LCD read-back: func + location echo + the 192-byte framebuffer
         u32 resp[50];
-        resp[0] = bswap_32(FC_screen);
+        resp[0] = bswap_32(MAPLE::FC_screen);
         resp[1] = loc;
         memcpy(&resp[2], lcd_fb, sizeof(lcd_fb));
-        send_buffer(CMD_guest_data_transfer, resp, 50);
+        send_buffer(MAPLE::CMD_guest_data_transfer, resp, 50);
         return;
     }
-    if (function == FC_timer) { // VMU RTC read: func + 8-byte datetime: y_lo,y_hi,mon,day,h,m,s,0
+    if (function == MAPLE::FC_timer) { // VMU RTC read: func + 8-byte datetime: y_lo,y_hi,mon,day,h,m,s,0
         rtc_datetime dt{};
         if (rtc) {
             JSM_RTC &r = rtc->rtc;
@@ -214,44 +214,44 @@ void VMU::cmd_block_read() {
             dt.hour = static_cast<u8>(lt.tm_hour); dt.minute = static_cast<u8>(lt.tm_min); dt.second = static_cast<u8>(lt.tm_sec);
         }
         u8 resp[12] = {};
-        cW32(resp, 0, bswap_32(FC_timer));
+        cW32(resp, 0, bswap_32(MAPLE::FC_timer));
         resp[4] = dt.year & 0xFF; resp[5] = (dt.year >> 8) & 0xFF; resp[6] = dt.month; resp[7] = dt.day;
         resp[8] = dt.hour; resp[9] = dt.minute; resp[10] = dt.second; resp[11] = 0;
-        send_buffer(CMD_guest_data_transfer, resp, 3);
+        send_buffer(MAPLE::CMD_guest_data_transfer, resp, 3);
         return;
     }
-    send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
 }
 
 void VMU::cmd_block_write() {
-    if (!mounted()) { send_buffer(CMD_guest_file_error, nullptr, 0); return; }
+    if (!mounted()) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
     u32 write_len = (fw.num_words >= 2 ? fw.num_words - 2 : 0) * 4;
 
-    if (function == FC_screen) {
+    if (function == MAPLE::FC_screen) {
         // LCD icon update: the game pushes a 48x32 mono framebuffer (192 bytes) to the VMU screen and
         // waits for the device to acknowledge.
         u32 n = write_len < sizeof(lcd_fb) ? write_len : static_cast<u32>(sizeof(lcd_fb));
         memcpy(lcd_fb, buf + 12, n); // data follows header + func + location
         update_lcd();
-        send_buffer(CMD_guest_ack, nullptr, 0);
+        send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
         return;
     }
-    if (function == FC_timer) {
-        send_buffer(CMD_guest_ack, nullptr, 0);
+    if (function == MAPLE::FC_timer) {
+        send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
         return;
     }
-    if (function != FC_storage) { send_buffer(CMD_guest_function_code_not_supported, nullptr, 0); return; }
+    if (function != MAPLE::FC_storage) { send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0); return; }
 
     u32 loc = cR32(buf, 8);
     u32 swapped = bswap_32(loc);
     u32 block = swapped & 0xFFFF;
     u32 phase = (swapped >> 16) & 0xFF;
     u32 write_adr = block * 512 + phase * (512 / 4);
-    if (write_adr + write_len > 128 * 1024) { send_buffer(CMD_guest_file_error, nullptr, 0); return; }
+    if (write_adr + write_len > 128 * 1024) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
     memcpy(flash() + write_adr, buf + 12, write_len);
     pio->removable_storage.store.dirty = true;
-    send_buffer(CMD_guest_ack, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
 }
 
 // 48x32 1bpp LCD framebuffer. Row = 6 bytes; LSB = leftmost pixel; a set bit is a lit LCD pixel.
@@ -299,7 +299,7 @@ u32 VMU::read(bool &more) {
         buf_index += 4;
         tx_len--;
         more = tx_len != 0;
-        if (!more) state = cstate_wait;
+        if (!more) state = MAPLE::cstate_wait;
     } else {
         more = false;
     }

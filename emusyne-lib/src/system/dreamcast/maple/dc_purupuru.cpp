@@ -14,56 +14,56 @@ void PURUPURU::setup(physical_io_device *controller_pio, u32 slot_index, bool is
 
 void PURUPURU::write(u32 val) {
     switch (state) {
-        case cstate_wait:
+        case MAPLE::cstate_wait:
             fw.u = val;
             if (fw.receiver_addr != my_address) { printf("\nPURUPURU: BAD ADDRESS %02x", fw.receiver_addr); return; }
             tx_len = fw.num_words;
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
-            else state = cstate_recv_cmd;
+            else state = MAPLE::cstate_recv_cmd;
             return;
-        case cstate_recv_cmd:
+        case MAPLE::cstate_recv_cmd:
             cW32(buf, buf_index, val);
             buf_index += 4;
             tx_len--;
             if (tx_len == 0) cmd();
             return;
-        case cstate_transmit:
+        case MAPLE::cstate_transmit:
             printf("\nPURUPURU: WRITE DURING TRANSMIT!?");
             return;
     }
 }
 
 void PURUPURU::cmd() {
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == CMD_host_device_info_request) cmd_device_info(false);
-        else send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info(false);
+        else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
     switch (fw.cmd) {
-        case CMD_host_device_info_request: cmd_device_info(false); return;
-        case CMD_host_extended_device_info_request: cmd_device_info(true); return;
-        case CMD_host_get_condition: cmd_get_condition(); return;
-        case CMD_host_get_merory_info: cmd_get_media_info(); return;
-        case CMD_host_block_read: cmd_block_read(); return;
-        case CMD_host_block_write: cmd_block_write(); return;
-        case CMD_host_set_condition: cmd_set_condition(); return;
-        case CMD_host_get_last_error: send_buffer(CMD_guest_ack, nullptr, 0); return;
-        case CMD_host_reset:                        reset(); send_buffer(CMD_guest_ack, nullptr, 0); return;
-        case CMD_host_shutdown: send_buffer(CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_device_info_request: cmd_device_info(false); return;
+        case MAPLE::CMD_host_extended_device_info_request: cmd_device_info(true); return;
+        case MAPLE::CMD_host_get_condition: cmd_get_condition(); return;
+        case MAPLE::CMD_host_get_merory_info: cmd_get_media_info(); return;
+        case MAPLE::CMD_host_block_read: cmd_block_read(); return;
+        case MAPLE::CMD_host_block_write: cmd_block_write(); return;
+        case MAPLE::CMD_host_set_condition: cmd_set_condition(); return;
+        case MAPLE::CMD_host_get_last_error: send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_reset:                        reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_shutdown: send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         default: break;
     }
-    send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
 }
 
-void PURUPURU::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
+void PURUPURU::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     u32 *b32 = reinterpret_cast<u32 *>(ptr);
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    FRAME_WORD f{};
+    MAPLE::FRAME_WORD f{};
     f.receiver_addr = fw.sender_addr;
     f.sender_addr = fw.receiver_addr;
     f.num_words = num_words;
@@ -73,13 +73,13 @@ void PURUPURU::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
 }
 
 void PURUPURU::cmd_device_info(bool extended) {
     waiting_for_device_info = false;
     u32 b32[28] = {};
-    b32[0] = bswap_32(FC_vibration);
+    b32[0] = bswap_32(MAPLE::FC_vibration);
     b32[1] = 0x00000101; // vibration function data
     b32[2] = 0;
     b32[3] = 0;
@@ -87,40 +87,40 @@ void PURUPURU::cmd_device_info(bool extended) {
     strcpy(reinterpret_cast<char *>(b32) + 18, "Puru Puru Pack               ");
     strcpy(reinterpret_cast<char *>(b32) + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.    ");
     b32[27] = 0x00C8 | (0x0640 << 16); // standby 20 mA, max 160 mA
-    send_buffer(extended ? CMD_guest_extended_device_info : CMD_guest_device_info, b32, 28);
+    send_buffer(extended ? MAPLE::CMD_guest_extended_device_info : MAPLE::CMD_guest_device_info, b32, 28);
 }
 
 void PURUPURU::cmd_get_condition() {
     u32 resp[2];
-    resp[0] = bswap_32(FC_vibration);
+    resp[0] = bswap_32(MAPLE::FC_vibration);
     resp[1] = VIBSET;
-    send_buffer(CMD_guest_data_transfer, resp, 2);
+    send_buffer(MAPLE::CMD_guest_data_transfer, resp, 2);
 }
 
 void PURUPURU::cmd_get_media_info() {
     u32 resp[2];
-    resp[0] = bswap_32(FC_vibration);
+    resp[0] = bswap_32(MAPLE::FC_vibration);
     resp[1] = 0x3B07E010; // PuruPuru vibration specs
-    send_buffer(CMD_guest_data_transfer, resp, 2);
+    send_buffer(MAPLE::CMD_guest_data_transfer, resp, 2);
 }
 
 void PURUPURU::cmd_block_read() {
     u32 resp[3];
-    resp[0] = bswap_32(FC_vibration);
+    resp[0] = bswap_32(MAPLE::FC_vibration);
     resp[1] = 0;
     resp[2] = 2u | (static_cast<u32>(AST) << 16);
-    send_buffer(CMD_guest_data_transfer, resp, 3);
+    send_buffer(MAPLE::CMD_guest_data_transfer, resp, 3);
 }
 
 void PURUPURU::cmd_block_write() {
     AST = static_cast<u8>(buf[14]); // auto-stop time: payload byte 10 (frame header 4 + 10)
     AST_ms = AST * 250 + 250;
-    send_buffer(CMD_guest_ack, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
 }
 
 void PURUPURU::cmd_set_condition() {
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
-    if (function != FC_vibration) { send_buffer(CMD_guest_function_code_not_supported, nullptr, 0); return; }
+    if (function != MAPLE::FC_vibration) { send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0); return; }
     VIBSET = cR32(buf, 8);
 
     u8 POW_POS = (VIBSET >> 8) & 0x7;
@@ -149,7 +149,7 @@ void PURUPURU::cmd_set_condition() {
         ctrl_pio->controller.rumble.duration_ms = duration_ms;
         ctrl_pio->controller.rumble.seq++;
     }
-    send_buffer(CMD_guest_ack, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
 }
 
 u32 PURUPURU::read(bool &more) {
@@ -159,7 +159,7 @@ u32 PURUPURU::read(bool &more) {
         buf_index += 4;
         tx_len--;
         more = tx_len != 0;
-        if (!more) state = cstate_wait;
+        if (!more) state = MAPLE::cstate_wait;
     } else {
         more = false;
     }

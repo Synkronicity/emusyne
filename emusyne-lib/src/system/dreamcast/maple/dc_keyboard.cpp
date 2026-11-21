@@ -49,7 +49,7 @@ static void wrme(void *ptr, u32 val) { static_cast<KEYBOARD *>(ptr)->write(val);
 
 void KEYBOARD::write(u32 val) {
     switch (state) {
-        case cstate_wait:
+        case MAPLE::cstate_wait:
             fw.u = val;
             if (fw.receiver_addr != my_address) {
                 printf("\nKEYBOARD: BAD ADDRESS %02x", fw.receiver_addr);
@@ -59,15 +59,15 @@ void KEYBOARD::write(u32 val) {
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
-            else state = cstate_recv_cmd;
+            else state = MAPLE::cstate_recv_cmd;
             return;
-        case cstate_recv_cmd:
+        case MAPLE::cstate_recv_cmd:
             cW32(buf, buf_index, val);
             buf_index += 4;
             tx_len--;
             if (tx_len == 0) cmd();
             return;
-        case cstate_transmit:
+        case MAPLE::cstate_transmit:
             printf("\nKEYBOARD: write during transmit!?");
             break;
     }
@@ -75,27 +75,27 @@ void KEYBOARD::write(u32 val) {
 
 void KEYBOARD::cmd() {
     CRC = 0xFF;
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == CMD_host_device_info_request) cmd_device_info();
-        else send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
+        else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
     switch (fw.cmd) {
-        case CMD_host_device_info_request: cmd_device_info(); return;
-        case CMD_host_get_condition: cmd_get_condition(); return;
-        case CMD_host_reset:               reset(); send_buffer(CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_device_info_request: cmd_device_info(); return;
+        case MAPLE::CMD_host_get_condition: cmd_get_condition(); return;
+        case MAPLE::CMD_host_reset:               reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         default: break;
     }
     printf("\nKEYBOARD: unknown cmd %02x", fw.cmd);
 }
 
-void KEYBOARD::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
+void KEYBOARD::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     u32 *b32 = reinterpret_cast<u32 *>(ptr);
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    FRAME_WORD f{};
+    MAPLE::FRAME_WORD f{};
     f.receiver_addr = 0;
     f.sender_addr = my_address;
     f.num_words = num_words;
@@ -105,13 +105,13 @@ void KEYBOARD::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
 }
 
 void KEYBOARD::cmd_device_info() {
     waiting_for_device_info = false;
     u32 b32[28] = {};
-    b32[0] = bswap_32(FC_keyboard);
+    b32[0] = bswap_32(MAPLE::FC_keyboard);
     // function data, bytes: [region][key-count code][0][LED-control]. US 104-key, keyboard-controlled LEDs.
     b32[1] = 0x02 | (0x05 << 8) | (0u << 16) | (0x80u << 24);
     b32[2] = 0;
@@ -120,7 +120,7 @@ void KEYBOARD::cmd_device_info() {
     strcpy(reinterpret_cast<char *>(b32) + 18, "Dreamcast Keyboard           ");
     strcpy(reinterpret_cast<char *>(b32) + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.    ");
     b32[27] = 0x01AE | (0x01F5 << 16); // standby 43 mA / max 50.1 mA
-    send_buffer(CMD_guest_device_info, b32, 28);
+    send_buffer(MAPLE::CMD_guest_device_info, b32, 28);
 }
 
 void KEYBOARD::cmd_get_condition() {
@@ -136,20 +136,20 @@ void KEYBOARD::cmd_get_condition() {
     }
     // function code, then [modifier|led|key0|key1], [key2|key3|key4|key5].
     u32 b32[3] = {};
-    b32[0] = bswap_32(FC_keyboard);
+    b32[0] = bswap_32(MAPLE::FC_keyboard);
     b32[1] = static_cast<u32>(shift) | (static_cast<u32>(led) << 8) | (static_cast<u32>(keys[0]) << 16) | (static_cast<u32>(keys[1]) << 24);
     b32[2] = static_cast<u32>(keys[2]) | (static_cast<u32>(keys[3]) << 8) | (static_cast<u32>(keys[4]) << 16) | (static_cast<u32>(keys[5]) << 24);
-    send_buffer(CMD_guest_data_transfer, b32, 3);
+    send_buffer(MAPLE::CMD_guest_data_transfer, b32, 3);
 }
 
 u32 KEYBOARD::read(bool &more) {
-    if (state != cstate_transmit) printf("\nKEYBOARD: read in bad state");
+    if (state != MAPLE::cstate_transmit) printf("\nKEYBOARD: read in bad state");
     u32 v = 0xFFFFFFFF;
     if (tx_len) {
         v = cR32(buf, buf_index);
         buf_index += 4;
         tx_len--;
-        if (tx_len == 0) { more = false; state = cstate_wait; }
+        if (tx_len == 0) { more = false; state = MAPLE::cstate_wait; }
         else more = true;
     } else {
         more = false;
@@ -159,7 +159,7 @@ u32 KEYBOARD::read(bool &more) {
 }
 
 void KEYBOARD::connect_to_port(MAPLE::PORT *p) {
-    state = cstate_wait;
+    state = MAPLE::cstate_wait;
     buf_index = 0;
     tx_len = 0;
     waiting_for_device_info = false;

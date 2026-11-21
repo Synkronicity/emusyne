@@ -68,8 +68,8 @@ void CONTROLLER::write(u32 val) {
     // The expansion-slot devices share this controller's maple port: the first word of a frame
     // selects the target slot by receiver address.
     if (relay_slot >= 0) { slot_write(relay_slot, val); return; }
-    if (state == cstate_wait) {
-        FRAME_WORD probe; probe.u = val;
+    if (state == MAPLE::cstate_wait) {
+        MAPLE::FRAME_WORD probe; probe.u = val;
         for (i32 i = 0; i < 2; i++) {
             if (slot_mounted(i) && probe.receiver_addr == slot_addr(i)) {
                 relay_slot = i; slot_write(i, val); return;
@@ -77,7 +77,7 @@ void CONTROLLER::write(u32 val) {
         }
     }
     switch (state) {
-        case cstate_wait:
+        case MAPLE::cstate_wait:
             fw.u = val;
             if (fw.receiver_addr != my_address) {
                 printf("\nCONTROLLER: BAD ADDRES %02x", fw.receiver_addr);
@@ -89,9 +89,9 @@ void CONTROLLER::write(u32 val) {
             if (tx_len == 0)
                 cmd();
             else
-                state = cstate_recv_cmd;
+                state = MAPLE::cstate_recv_cmd;
             return;
-        case cstate_recv_cmd:
+        case MAPLE::cstate_recv_cmd:
             if (tx_len < 1) {
                 printf("\nBAD CMD TX LEN == 0!");
                 return;
@@ -102,7 +102,7 @@ void CONTROLLER::write(u32 val) {
             if (tx_len == 0)
                 cmd();
             return;
-        case cstate_transmit:
+        case MAPLE::cstate_transmit:
             printf("\nUH OH WRITE DURING TRANSMIT!?");
             break;
     }
@@ -112,20 +112,20 @@ void CONTROLLER::write(u32 val) {
 void CONTROLLER::cmd() {
 
     CRC = 0xFF;
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == CMD_host_device_info_request) cmd_device_info();
-        else send_buffer(CMD_guest_function_code_not_supported, nullptr, 0);
+        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
+        else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
     switch (fw.cmd) {
-        case CMD_host_device_info_request:
+        case MAPLE::CMD_host_device_info_request:
             cmd_device_info();
             return;
-        case CMD_host_get_condition:
+        case MAPLE::CMD_host_get_condition:
             cmd_get_condition();
             return;
-        case CMD_host_reset:
+        case MAPLE::CMD_host_reset:
             cmd_reset();
             return;
         default: break;
@@ -133,12 +133,12 @@ void CONTROLLER::cmd() {
     printf("\nUNKNOWN CMD %02x", fw.cmd);
 }
 
-void CONTROLLER::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
+void CONTROLLER::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     u32 *b32 = reinterpret_cast<u32 *>(ptr);
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    FRAME_WORD f{};
+    MAPLE::FRAME_WORD f{};
     f.receiver_addr = 0;
     f.sender_addr = my_address | expansion_bits();
     f.num_words = num_words;
@@ -154,12 +154,12 @@ void CONTROLLER::send_buffer(COMMANDS cmd, void *ptr, u32 num_words) {
         CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     }
     cW8(buf, 7 + (num_words * 4), CRC);
-    state = cstate_transmit;
+    state = MAPLE::cstate_transmit;
 }
 
 void CONTROLLER::cmd_reset() {
     reset();
-    send_buffer(CMD_guest_ack, nullptr, 0);
+    send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
 }
 
 void CONTROLLER::cmd_get_condition() {
@@ -187,16 +187,16 @@ void CONTROLLER::cmd_get_condition() {
 
     // Response: function code, then kcode+rtrig+ltrig, then the four analog bytes.
     u32 b32[3];
-    b32[0] = bswap_32(FC_controller);
+    b32[0] = bswap_32(MAPLE::FC_controller);
     b32[1] = static_cast<u32>(kcode) | (static_cast<u32>(rtrig) << 16) | (static_cast<u32>(ltrig) << 24);
     b32[2] = static_cast<u32>(joyx) | (static_cast<u32>(joyy) << 8) | (0x80u << 16) | (0x80u << 24);
-    send_buffer(CMD_guest_data_transfer, b32, 3);
+    send_buffer(MAPLE::CMD_guest_data_transfer, b32, 3);
 }
 
 void CONTROLLER::cmd_device_info() {
     waiting_for_device_info = false;
     u32 b32[28] = {};
-    b32[0] = bswap_32(FC_controller);
+    b32[0] = bswap_32(MAPLE::FC_controller);
 
     // Function-data block: which buttons/axes this controller has. The game reads this to build its
     // button map, so it must match a real Dreamcast pad, 0xfe060f00. Big-endian byte layout:
@@ -208,7 +208,7 @@ void CONTROLLER::cmd_device_info() {
     strcpy(reinterpret_cast<char *>(b32) + 18, "Dreamcast Controller         ");
     strcpy(reinterpret_cast<char *>(b32) + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.    ");
     b32[27] = 0x01AE | (0x01F4 << 16);
-    send_buffer(CMD_guest_device_info, b32, 28);
+    send_buffer(MAPLE::CMD_guest_device_info, b32, 28);
 }
 
 u32 CONTROLLER::read(bool &more) {
@@ -217,7 +217,7 @@ u32 CONTROLLER::read(bool &more) {
         if (!more) relay_slot = -1;
         return v;
     }
-    if (state != cstate_transmit) {
+    if (state != MAPLE::cstate_transmit) {
         printf("\nWARN BAD TRANSMIT!?!?!");
     }
     u32 v = 0xFFFFFFFF;
@@ -227,7 +227,7 @@ u32 CONTROLLER::read(bool &more) {
         tx_len--;
         if (tx_len == 0) {
             more = false;
-            state = cstate_wait;
+            state = MAPLE::cstate_wait;
         }
         else
             more = true;
@@ -245,7 +245,7 @@ bool CONTROLLER::connect_to_port(MAPLE::PORT *p) {
     if (!pio_bind_buttons(pio->controller, buttons,
         {"up", "down", "left", "right", "a", "b", "x", "y", "start"}))
         return false;
-    state = cstate_wait;
+    state = MAPLE::cstate_wait;
     buf_index = 0;
     tx_len = 0;
     relay_slot = -1;

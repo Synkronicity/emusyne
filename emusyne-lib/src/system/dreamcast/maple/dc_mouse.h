@@ -20,12 +20,12 @@ struct MOUSE {
     void cmd();
     void cmd_device_info();
     void cmd_get_condition();
-    void send_buffer(COMMANDS cmd, void *ptr, u32 num_words);
+    void send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words);
 
     bool waiting_for_device_info{true};
-    FRAME_WORD fw{};
+    MAPLE::FRAME_WORD fw{};
     u32 tx_len{};
-    CSTATE state{};
+    MAPLE::CSTATE state{};
     char buf[2048];
     u8 buf_index{};
     u8 my_address{0x20}; // main device of its maple port

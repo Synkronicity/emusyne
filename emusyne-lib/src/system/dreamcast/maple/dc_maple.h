@@ -3,6 +3,12 @@
 #include "helpers/hardware_catalog.h"
 #include "helpers/int.h"
 
+namespace DREAMCAST {
+    struct core;
+}
+
+
+namespace DREAMCAST::MAPLE {
 enum CSTATE {
     cstate_wait = 0,
     cstate_recv_cmd = 1,
@@ -64,12 +70,6 @@ enum FUNCTION_CODES {
     FC_mouse = 0x200
 };
 
-namespace DREAMCAST {
-    struct core;
-}
-
-
-namespace DREAMCAST::MAPLE {
 enum devices : u8 {
     DK_NONE,
     DK_CONTROLLER,

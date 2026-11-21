@@ -24,8 +24,8 @@ struct VMU {
 
     void write(u32 val);
     u32 read(bool &more);
-    void reset() { waiting_for_device_info = true; state = cstate_wait; }
-    void wire_reset() { state = cstate_wait; buf_index = 0; tx_len = 0; }
+    void reset() { waiting_for_device_info = true; state = MAPLE::cstate_wait; }
+    void wire_reset() { state = MAPLE::cstate_wait; buf_index = 0; tx_len = 0; }
     void reconcile();
     void *last_store{};
     bool was_mounted{};
@@ -35,15 +35,15 @@ struct VMU {
     void cmd_get_media_info();
     void cmd_block_read();
     void cmd_block_write();
-    void send_buffer(COMMANDS cmd, void *ptr, u32 num_words);
+    void send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words);
 
     u8 *flash() { return static_cast<u8 *>(pio->removable_storage.store.data); }
     u8 lcd_fb[192]{};
 
     bool waiting_for_device_info{true};
-    FRAME_WORD fw{};
+    MAPLE::FRAME_WORD fw{};
     u32 tx_len{};
-    CSTATE state{};
+    MAPLE::CSTATE state{};
     char buf[2048];
     u32 buf_index{};
     u8 my_address{0x01}; // first expansion slot on the controller's maple port

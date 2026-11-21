@@ -20,8 +20,8 @@ struct PURUPURU {
 
     void write(u32 val);
     u32 read(bool &more);
-    void reset() { waiting_for_device_info = true; state = cstate_wait; }
-    void wire_reset() { state = cstate_wait; buf_index = 0; tx_len = 0; }
+    void reset() { waiting_for_device_info = true; state = MAPLE::cstate_wait; }
+    void wire_reset() { state = MAPLE::cstate_wait; buf_index = 0; tx_len = 0; }
 
     void cmd();
     void cmd_device_info(bool extended);
@@ -30,12 +30,12 @@ struct PURUPURU {
     void cmd_block_read();
     void cmd_block_write();
     void cmd_set_condition();
-    void send_buffer(COMMANDS cmd, void *ptr, u32 num_words);
+    void send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words);
 
     bool waiting_for_device_info{true};
-    FRAME_WORD fw{};
+    MAPLE::FRAME_WORD fw{};
     u32 tx_len{};
-    CSTATE state{};
+    MAPLE::CSTATE state{};
     char buf[512];
     u32 buf_index{};
     u8 my_address{0x02};
