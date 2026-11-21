@@ -110,7 +110,7 @@ void DRIVE::stream_tick() {
 }
 
 void DRIVE::stream_drain() {
-    auto &g1 = bus->g1;
+    auto &g1 = bus->g1.io;
     if (!stream.kick_active || !(g1.SB_GDST & 1) || !(g1.SB_GDEN & 1) || dma_done.still_sch) return;
 
     u64 n = stream.kick_want - stream.kick_done;
@@ -214,7 +214,7 @@ u32 DRIVE::read_user_offset(u32 ssz, u32 fad) {
 }
 
 void DRIVE::dma_start() {
-    auto &g1 = bus->g1;
+    auto &g1 = bus->g1.io;
     if (!(g1.SB_GDST & 1) || !(g1.SB_GDEN & 1) || state != gds_readsector_dma)
         return;
     if (dma_done.still_sch)
@@ -253,7 +253,7 @@ void DRIVE::dma_start() {
 }
 
 void DRIVE::do_dma_done() {
-    auto &g1 = bus->g1;
+    auto &g1 = bus->g1.io;
     g1.SB_GDLEND = dma_done.transferred;
     g1.SB_GDST = 0;
     bus->sb.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
@@ -262,7 +262,7 @@ void DRIVE::do_dma_done() {
 }
 
 void DRIVE::do_dma_burst_done() {
-    auto &g1 = bus->g1;
+    auto &g1 = bus->g1.io;
     g1.SB_GDLEND = dma_done.transferred;
     g1.SB_GDST = 0;
     bus->sb.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);

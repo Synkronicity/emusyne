@@ -405,7 +405,7 @@ WFUNC(io_gdrom) {
 RFUNC(io_g1) {
     CHECK_SZ("g1r");
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->read_io_g1(addr, sz, s);
+    u64 v = th->g1.read(addr, sz, s);
     note_io_rd(addr, th->cpu.regs.PC, v);
     return v;
 }
@@ -413,7 +413,7 @@ RFUNC(io_g1) {
 WFUNC(io_g1) {
     CHECK_SZ("g1w");
     auto *th = static_cast<core *>(ptr);
-    th->write_io_g1(addr, sz, val, s);
+    th->g1.write(addr, sz, val, s);
 }
 
 RFUNC(io_g2) {

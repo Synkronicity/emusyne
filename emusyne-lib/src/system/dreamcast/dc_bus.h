@@ -16,6 +16,7 @@
 #include "holly/dc_system_bus.h"
 #include "helpers/better_irq_multiplexer.h"
 #include "dc_gdrom.h"
+#include "dc_g1.h"
 #include "dc_g2.h"
 #include "aica/dc_aica.h"
 #include "component/cpu/sh4/sh4.h"
@@ -147,8 +148,6 @@ struct core : jsm_system {
     void vblank(u64 clk, bool status);
     void hblank(u64 clk, bool status);
 
-    u64 read_io_g1(u32 addr, u8 sz, bool *success);
-    void write_io_g1(u32 addr, u8 sz, u64 val, bool *success);
     u64 read_io_g2(u32 addr, u8 sz, bool *success);
     void write_io_g2(u32 addr, u8 sz, u64 val, bool *success);
 
@@ -241,30 +240,7 @@ public:
 
 public:
     SYSTEM_BUS sb{this};
-    struct {
-        u32 SB_GDSTAR{};  // 0x005F7404
-        u32 SB_GDLEN{};  // 0x005F7408
-        u32 SB_GDDIR{};  // 0x005F740C
-        u32 SB_GDEN{};  // 0x005F7414
-        u32 SB_GDST{};  // 0x005F7418
-        u32 SB_GDLEND{}; // 0x005F74F8: bytes transferred by the last GD-DMA
-        u32 SB_G1RRC{};  // 0x005F7480
-        u32 SB_G1RWC{};  // 0x005F7484
-        u32 SB_G1FRC{};  // 0x005F7488
-        u32 SB_G1FWC{};  // 0x005F748C
-        u32 SB_G1CRC{};  // 0x005F7490
-        u32 SB_G1CWC{};  // 0x005F7494
-        u32 SB_G1GDRC{};  // 0x005F74A0
-        u32 SB_G1GDWC{};  // 0x005F74A4
-        u32 SB_G1CRDYC{};  // 0x005F74B4
-        union {  // SB_GDAPRO
-            struct {
-                u32 bottom_address : 8;
-                u32 top_address : 7;
-            };
-            u32 u{};
-        } SB_GDAPRO;  // 0x005F74B8
-    } g1{};
+    G1 g1{this};
 };
 
 }
