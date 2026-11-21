@@ -5,28 +5,28 @@ namespace SH4 {
 
     template<u8 sz> [[gnu::always_inline]] inline u64 core::win_read(u32 va) {
 #if SH4_CI_WIN_OK
-        u8 *p = static_cast<u8 *>(mmu_win_base) + va;
-        u64 v;
+        u8 *host_ptr = static_cast<u8 *>(mmu_win_base) + va;
+        u64 value;
 #if defined(__aarch64__)
-        if constexpr (sz == 1) asm volatile("ldrb %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
-        else if constexpr (sz == 2) asm volatile("ldrh %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
+        if constexpr (sz == 1) asm volatile("ldrb %w0, [%1]" : "=r"(value) : "r"(host_ptr) : "memory");
+        else if constexpr (sz == 2) asm volatile("ldrh %w0, [%1]" : "=r"(value) : "r"(host_ptr) : "memory");
         else if constexpr (sz == 4) {
-            u32 t;
-            asm volatile("ldr %w0, [%1]" : "=r"(t) : "r"(p) : "memory");
-            v = t;
+            u32 word;
+            asm volatile("ldr %w0, [%1]" : "=r"(word) : "r"(host_ptr) : "memory");
+            value = word;
         }
-        else asm volatile("ldr %0, [%1]" : "=r"(v) : "r"(p) : "memory");
+        else asm volatile("ldr %0, [%1]" : "=r"(value) : "r"(host_ptr) : "memory");
 #else
-        if constexpr (sz == 1) asm volatile("movzbl (%1), %k0" : "=r"(v) : "r"(p) : "memory");
-        else if constexpr (sz == 2) asm volatile("movzwl (%1), %k0" : "=r"(v) : "r"(p) : "memory");
+        if constexpr (sz == 1) asm volatile("movzbl (%1), %k0" : "=r"(value) : "r"(host_ptr) : "memory");
+        else if constexpr (sz == 2) asm volatile("movzwl (%1), %k0" : "=r"(value) : "r"(host_ptr) : "memory");
         else if constexpr (sz == 4) {
-            u32 t;
-            asm volatile("movl (%1), %0" : "=r"(t) : "r"(p) : "memory");
-            v = t;
+            u32 word;
+            asm volatile("movl (%1), %0" : "=r"(word) : "r"(host_ptr) : "memory");
+            value = word;
         }
-        else asm volatile("movq (%1), %0" : "=r"(v) : "r"(p) : "memory");
+        else asm volatile("movq (%1), %0" : "=r"(value) : "r"(host_ptr) : "memory");
 #endif
-        return v;
+        return value;
 #else
         return 0;
 #endif
@@ -34,17 +34,17 @@ namespace SH4 {
 
     template<u8 sz> [[gnu::always_inline]] inline void core::win_write(u32 va, u64 val) {
 #if SH4_CI_WIN_OK
-        u8 *p = static_cast<u8 *>(mmu_win_base) + va;
+        u8 *host_ptr = static_cast<u8 *>(mmu_win_base) + va;
 #if defined(__aarch64__)
-        if constexpr (sz == 1) asm volatile("strb %w0, [%1]" ::"r"(static_cast<u32>(val)), "r"(p) : "memory");
-        else if constexpr (sz == 2) asm volatile("strh %w0, [%1]" ::"r"(static_cast<u32>(val)), "r"(p) : "memory");
-        else if constexpr (sz == 4) asm volatile("str %w0, [%1]" ::"r"(static_cast<u32>(val)), "r"(p) : "memory");
-        else asm volatile("str %0, [%1]" ::"r"(val), "r"(p) : "memory");
+        if constexpr (sz == 1) asm volatile("strb %w0, [%1]" ::"r"(static_cast<u32>(val)), "r"(host_ptr) : "memory");
+        else if constexpr (sz == 2) asm volatile("strh %w0, [%1]" ::"r"(static_cast<u32>(val)), "r"(host_ptr) : "memory");
+        else if constexpr (sz == 4) asm volatile("str %w0, [%1]" ::"r"(static_cast<u32>(val)), "r"(host_ptr) : "memory");
+        else asm volatile("str %0, [%1]" ::"r"(val), "r"(host_ptr) : "memory");
 #else
-        if constexpr (sz == 1) asm volatile("movb %b0, (%1)" ::"q"(static_cast<u32>(val)), "r"(p) : "memory");
-        else if constexpr (sz == 2) asm volatile("movw %w0, (%1)" ::"r"(static_cast<u32>(val)), "r"(p) : "memory");
-        else if constexpr (sz == 4) asm volatile("movl %k0, (%1)" ::"r"(static_cast<u32>(val)), "r"(p) : "memory");
-        else asm volatile("movq %0, (%1)" ::"r"(val), "r"(p) : "memory");
+        if constexpr (sz == 1) asm volatile("movb %b0, (%1)" ::"q"(static_cast<u32>(val)), "r"(host_ptr) : "memory");
+        else if constexpr (sz == 2) asm volatile("movw %w0, (%1)" ::"r"(static_cast<u32>(val)), "r"(host_ptr) : "memory");
+        else if constexpr (sz == 4) asm volatile("movl %k0, (%1)" ::"r"(static_cast<u32>(val)), "r"(host_ptr) : "memory");
+        else asm volatile("movq %0, (%1)" ::"r"(val), "r"(host_ptr) : "memory");
 #endif
 #endif
     }
@@ -52,13 +52,13 @@ namespace SH4 {
     inline i32 core::jit_mmu_fault(u32 va, u8 sz, bool is_write, u64 &val) {
         // Enforces protection + initial-page-write exactly: WinCE's IPW-based dirty tracking.
 #if DC_HOSTMMU_DIAG
-        u64 im0 = mmu_ipw_count, pm0 = mmu_prot_count;
+        u64 ipw_before = mmu_ipw_count, prot_before = mmu_prot_count;
 #endif
         u32 pa = is_write ? translate_slow<true, false>(va, mmu_fault_pc)
                           : translate_slow<false, false>(va, mmu_fault_pc);
         if (!pa) {
 #if DC_HOSTMMU_DIAG
-            u8 kind = (mmu_ipw_count != im0) ? 2 : (mmu_prot_count != pm0) ? 1 : 0;
+            u8 kind = (mmu_ipw_count != ipw_before) ? 2 : (mmu_prot_count != prot_before) ? 1 : 0;
             dbg_bail_note(mmu_fault_pc, va, kind, is_write ? 1 : 0, in_native ? 1 : 0);
 #endif
             return 2;
@@ -66,19 +66,19 @@ namespace SH4 {
         u32 phys = pa & 0x1FFF'FFFFu;
         if (static_cast<u32>(phys - 0x0C00'0000u) < 0x0200'0000u) {
             if (is_write && codeprot_write_cb) codeprot_write_cb(phys & 0x00FF'FFFFu);
-            static constexpr u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
-            const utlb_entry *fe = nullptr;
+            static constexpr u32 offset_masks[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
+            const utlb_entry *hit_entry = nullptr;
             for (const auto &e : utlb)
-                if (e.v && ((va & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3])) && (e.sh || e.asid == regs.PTEH.asid)) {
-                    fe = &e;
+                if (e.v && ((va & ~offset_masks[e.sz & 3]) == ((e.vpn << 10) & ~offset_masks[e.sz & 3])) && (e.sh || e.asid == regs.PTEH.asid)) {
+                    hit_entry = &e;
                     break;
                 }
-            if (!fe) {
+            if (!hit_entry) {
                 if (mmu_map) mmu_map(va & ~0xFFFu, (phys & 0x00FF'FFFFu) & ~0xFFFu, 2, 0x1000);
                 return 0;
             }
-            u32 m = om4[fe->sz & 3], pg = m + 1;
-            if ((fe->sz & 3) == 0) {
+            u32 offset_mask = offset_masks[hit_entry->sz & 3], page_bytes = offset_mask + 1;
+            if ((hit_entry->sz & 3) == 0) {
 #if DC_FLATCHK
                 extern u64 g_flat1k_soft;
                 g_flat1k_soft++;
@@ -87,16 +87,16 @@ namespace SH4 {
                 regs.PC = mmu_fault_pc;
                 return 2;
             }
-            if (pg > mmu_max_pgbytes) mmu_max_pgbytes = pg;
-            bool rw = is_write || (fe->d && (fe->pr & 1));
-            u32 vbase = va & ~m, pbase = (phys & 0x00FF'FFFFu) & ~m;
-            u32 base = vbase, len = pg;
-            if (pg > 0x10000) {
+            if (page_bytes > mmu_max_pgbytes) mmu_max_pgbytes = page_bytes;
+            bool writable = is_write || (hit_entry->d && (hit_entry->pr & 1));
+            u32 vbase = va & ~offset_mask, pbase = (phys & 0x00FF'FFFFu) & ~offset_mask;
+            u32 base = vbase, len = page_bytes;
+            if (page_bytes > 0x10000) {
                 base = va & ~0xFFFFu;
-                u32 end = vbase + pg;
+                u32 end = vbase + page_bytes;
                 len = (end - base > 0x10000) ? 0x10000 : end - base;
             }
-            if (mmu_map) mmu_map(base, pbase + (base - vbase), rw ? 2 : 0, len);
+            if (mmu_map) mmu_map(base, pbase + (base - vbase), writable ? 2 : 0, len);
             return 0;
         }
         if (is_write) jit_bus_write(pa, sz, val);
@@ -104,26 +104,26 @@ namespace SH4 {
         return 1;
     }
 
-    inline void core::win_premap_entry(const utlb_entry &e) {
-        if (!mmu_premap || !mmu_map || !e.v) return;
-        if ((e.sz & 3) == 0) return;
-        if (!e.sh && e.asid != regs.PTEH.asid) return;
-        static constexpr u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
-        u32 m = om4[e.sz & 3];
-        u32 phys = ((e.ppn << 10) & ~m) & 0x1FFF'FFFFu;
+    inline void core::win_premap_entry(const utlb_entry &entry) {
+        if (!mmu_premap || !mmu_map || !entry.v) return;
+        if ((entry.sz & 3) == 0) return;
+        if (!entry.sh && entry.asid != regs.PTEH.asid) return;
+        static constexpr u32 offset_masks[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
+        u32 offset_mask = offset_masks[entry.sz & 3];
+        u32 phys = ((entry.ppn << 10) & ~offset_mask) & 0x1FFF'FFFFu;
         if (static_cast<u32>(phys - 0x0C00'0000u) >= 0x0200'0000u) return;
-        u32 pva = (e.vpn << 10) & ~m, ppn = phys & 0x00FF'FFFFu, pgb = m + 1;
-        u8 rw = (e.d && (e.pr & 1)) ? 1 : 0;
-        u32 h = (pva >> 10) & (PREMAP_HASH - 1);
-        while (premap_tbl[h].used && premap_tbl[h].pva != pva) h = (h + 1) & (PREMAP_HASH - 1);
-        premap_ent &slot = premap_tbl[h];
+        u32 page_va = (entry.vpn << 10) & ~offset_mask, ppn = phys & 0x00FF'FFFFu, page_bytes = offset_mask + 1;
+        u8 writable = (entry.d && (entry.pr & 1)) ? 1 : 0;
+        u32 bucket = (page_va >> 10) & (PREMAP_HASH - 1);
+        while (premap_tbl[bucket].used && premap_tbl[bucket].pva != page_va) bucket = (bucket + 1) & (PREMAP_HASH - 1);
+        premap_ent &slot = premap_tbl[bucket];
         if (slot.used) {
-            if (slot.ppn == ppn && slot.pgb == pgb && slot.rw == rw) return;
-            if (slot.pgb > pgb) win_unmap(pva + pgb, slot.pgb - pgb);
+            if (slot.ppn == ppn && slot.pgb == page_bytes && slot.rw == writable) return;
+            if (slot.pgb > page_bytes) win_unmap(page_va + page_bytes, slot.pgb - page_bytes);
         }
-        if (pgb > mmu_max_pgbytes) mmu_max_pgbytes = pgb;
-        mmu_map(pva, ppn, rw ? 2 : 0, pgb > 0x10000 ? 0x10000 : pgb);
-        slot = {pva, ppn, pgb, rw, 1};
+        if (page_bytes > mmu_max_pgbytes) mmu_max_pgbytes = page_bytes;
+        mmu_map(page_va, ppn, writable ? 2 : 0, page_bytes > 0x10000 ? 0x10000 : page_bytes);
+        slot = {page_va, ppn, page_bytes, writable, 1};
     }
 
     template<u8 sz, bool do_debug>
@@ -131,22 +131,22 @@ namespace SH4 {
         if (mmio_probe && cur_block && !cur_block->no_fastmem) fastmem_mark_block();
         if (!do_debug || !test_bus)
         if (((addr & 0x1FFF'FFFF) >= 0x1C00'0000) || (addr >= 0xE0000000)) {
-            bool s = true;
+            bool handled = true;
             if ((addr & 0xF000'0000) == 0x1000'0000 || (addr & 0xF000'0000) == 0xF000'0000) {
                 if ((addr >= 0xFC00'0000) && (!regs.SR.MD)) {
                     // TODO: exception
                     printf("\nWARNING USER ACCESS %08x", addr);
                 }
-                u64 v = onchip_read(addr, sz, &s);
+                u64 value = onchip_read(addr, sz, &handled);
                 if constexpr (do_debug) {
                     if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.regread_id]) {
-                        sh4dbgloglog(trace.regread_id, DBGLS_TRACE, "RD REG %08x(%d): %lld", addr, s, v);
+                        sh4dbgloglog(trace.regread_id, DBGLS_TRACE, "RD REG %08x(%d): %lld", addr, handled, value);
                     }
                 }
-                if (!s) {
+                if (!handled) {
                     printf("\nSH4 missed register read %08x(%d)", addr, sz);
                 }
-                return v;
+                return value;
             }
             if ((addr >= 0x7C000000) && (addr <= 0x7FFFFFFF)) {
                 if (regs.CCR.OIX == 0) addr = ((addr & 0x2000) >> 1) | (addr & 0xFFF);
@@ -161,43 +161,43 @@ namespace SH4 {
                 return 0;
             }
         }
-        u64 v;
+        u64 value;
         if constexpr (do_debug) {
-            if constexpr (sz == 1) v = read8_debug(mptr, addr);
-            else if constexpr (sz == 2) v = read16_debug(mptr, addr);
-            else if constexpr (sz == 4) v = read32_debug(mptr, addr);
-            else v = read64_debug(mptr, addr);
+            if constexpr (sz == 1) value = read8_debug(mptr, addr);
+            else if constexpr (sz == 2) value = read16_debug(mptr, addr);
+            else if constexpr (sz == 4) value = read32_debug(mptr, addr);
+            else value = read64_debug(mptr, addr);
         }
         else {
-            if constexpr (sz == 1) v = read8(mptr, addr);
-            else if constexpr (sz == 2) v = read16(mptr, addr);
-            else if constexpr (sz == 4) v = read32(mptr, addr);
-            else v = read64(mptr, addr);
+            if constexpr (sz == 1) value = read8(mptr, addr);
+            else if constexpr (sz == 2) value = read16(mptr, addr);
+            else if constexpr (sz == 4) value = read32(mptr, addr);
+            else value = read64(mptr, addr);
         }
-        if constexpr (sz < 8) v &= (1ull << (sz * 8)) - 1;
-        return v;
+        if constexpr (sz < 8) value &= (1ull << (sz * 8)) - 1;
+        return value;
     }
 
     template<u8 sz, bool do_debug>
     [[gnu::always_inline]] inline u64 core::mem_read(u32 addr) {
         u32 pa = addr & 0x1FFF'FFFF;
         if (ram_base && (pa - 0x0C00'0000) < 0x0200'0000) {
-            u8 *r = ram_at(pa);
-            u64 v;
-            if constexpr (sz == 1) v = *r;
-            else if constexpr (sz == 2) v = *reinterpret_cast<u16 *>(r);
-            else if constexpr (sz == 4) v = *reinterpret_cast<u32 *>(r);
-            else v = *reinterpret_cast<u64 *>(r);
+            u8 *host_ptr = ram_at(pa);
+            u64 value;
+            if constexpr (sz == 1) value = *host_ptr;
+            else if constexpr (sz == 2) value = *reinterpret_cast<u16 *>(host_ptr);
+            else if constexpr (sz == 4) value = *reinterpret_cast<u32 *>(host_ptr);
+            else value = *reinterpret_cast<u64 *>(host_ptr);
 #if DC_LOCKSTEP_DIAG
-            if (__builtin_expect(jit_rcap != nullptr, 0)) jit_rcap->push_back({addr, v, sz, regs.PC, *tmu.master_cycles, regs.MMUCR.u});
+            if (__builtin_expect(jit_rcap != nullptr, 0)) jit_rcap->push_back({addr, value, sz, regs.PC, *tmu.master_cycles, regs.MMUCR.u});
 #endif
-            return v;
+            return value;
         }
-        u64 v = mem_read_slow<sz, do_debug>(addr);
+        u64 value = mem_read_slow<sz, do_debug>(addr);
 #if DC_LOCKSTEP_DIAG
-        if (__builtin_expect(jit_rcap != nullptr, 0)) jit_rcap->push_back({addr, v, sz, regs.PC, *tmu.master_cycles, regs.MMUCR.u});
+        if (__builtin_expect(jit_rcap != nullptr, 0)) jit_rcap->push_back({addr, value, sz, regs.PC, *tmu.master_cycles, regs.MMUCR.u});
 #endif
-        return v;
+        return value;
     }
 
     template<u8 sz, bool do_debug>
@@ -210,14 +210,14 @@ namespace SH4 {
                     // TODO: exception
                     printf("\nWARNING USER ACCESS %08x", addr);
                 }
-                bool s = true;
-                onchip_write(addr, sz, val, &s);
+                bool handled = true;
+                onchip_write(addr, sz, val, &handled);
                 if constexpr (do_debug) {
                     if (dbg.dvptr && dbg.dvptr->ids_enabled[trace.regwrite_id]) {
-                        sh4dbgloglog(trace.regwrite_id, DBGLS_TRACE, "WR REG %08x(%d): %lld", addr, s, val);
+                        sh4dbgloglog(trace.regwrite_id, DBGLS_TRACE, "WR REG %08x(%d): %lld", addr, handled, val);
                     }
                 }
-                if (!s) {
+                if (!handled) {
                     printf("\nSH4 missed register write %08x(%d)", addr, sz);
                 }
                 return;
@@ -275,11 +275,11 @@ namespace SH4 {
         u32 pa = addr & 0x1FFF'FFFF;
         if (ram_base && (pa - 0x0C00'0000) < 0x0200'0000) {
             u32 off = pa & 0x00FF'FFFF;
-            u8 *r = ram_at(off);
-            if constexpr (sz == 1) *r = static_cast<u8>(val);
-            else if constexpr (sz == 2) *reinterpret_cast<u16 *>(r) = static_cast<u16>(val);
-            else if constexpr (sz == 4) *reinterpret_cast<u32 *>(r) = static_cast<u32>(val);
-            else *reinterpret_cast<u64 *>(r) = val;
+            u8 *host_ptr = ram_at(off);
+            if constexpr (sz == 1) *host_ptr = static_cast<u8>(val);
+            else if constexpr (sz == 2) *reinterpret_cast<u16 *>(host_ptr) = static_cast<u16>(val);
+            else if constexpr (sz == 4) *reinterpret_cast<u32 *>(host_ptr) = static_cast<u32>(val);
+            else *reinterpret_cast<u64 *>(host_ptr) = val;
 #if SH4_BAKE_AUDIT
             g_bake_audit.on_store(off);
 #endif
@@ -290,14 +290,14 @@ namespace SH4 {
             if ((addr & 0xFC00'0000) == 0xE000'0000 && (!do_debug || !test_bus)) {
                 if (mmio_probe && cur_block && !cur_block->no_fastmem) fastmem_mark_block();
                 u32 sqnum = (addr >> 5) & 1;
-                u32 sqo = addr & 0x1F;
+                u32 sq_offset = addr & 0x1F;
 #if DC_DIAG
 #if DC_DIAG
                 dbg_sq_writes++;
 #endif
 #endif
-                if constexpr (sz == 4) reinterpret_cast<u32 *>(SQ[sqnum])[sqo >> 2] = static_cast<u32>(val);
-                else reinterpret_cast<u64 *>(SQ[sqnum])[sqo >> 3] = val;
+                if constexpr (sz == 4) reinterpret_cast<u32 *>(SQ[sqnum])[sq_offset >> 2] = static_cast<u32>(val);
+                else reinterpret_cast<u64 *>(SQ[sqnum])[sq_offset >> 3] = val;
                 return;
             }
         }

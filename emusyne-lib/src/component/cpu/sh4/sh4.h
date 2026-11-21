@@ -141,7 +141,7 @@ struct ins_t;
 struct core {
     explicit core(scheduler_t *scheduler_in, u64 *timer_cycles_in);
     void reset();
-    void setup_tracing(jsm_debug_read_trace &rt, u64 *trace_cycles_in);
+    void setup_tracing(jsm_debug_read_trace &read_trace_in, u64 *trace_cycles_in);
     REGS regs{};
 
     u32 cable_type{1};
@@ -238,43 +238,43 @@ struct core {
 
     u32 translate_debug(u32 va) {
         if (!regs.MMUCR.at) return va;
-        const bool xlat = (va < 0x8000'0000u) || ((va & 0xE000'0000u) == 0xC000'0000u);
-        if (!xlat) return va;
+        const bool translated = (va < 0x8000'0000u) || ((va & 0xE000'0000u) == 0xC000'0000u);
+        if (!translated) return va;
         static const u32 offmask[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
         const u32 asid = regs.PTEH.asid;
-        auto tryone = [&](const utlb_entry &e) -> u32 {
-            if (!e.v) return 0;
-            const u32 om = offmask[e.sz & 3];
-            if ((va & ~om) != ((e.vpn << 10) & ~om)) return 0;
-            if (!(e.sh || e.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) return 0;
-            u32 pa = ((e.ppn << 10) & ~om) | (va & om);
+        auto match_entry = [&](const utlb_entry &entry) -> u32 {
+            if (!entry.v) return 0;
+            const u32 offset_mask = offmask[entry.sz & 3];
+            if ((va & ~offset_mask) != ((entry.vpn << 10) & ~offset_mask)) return 0;
+            if (!(entry.sh || entry.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) return 0;
+            u32 pa = ((entry.ppn << 10) & ~offset_mask) | (va & offset_mask);
             return pa ? pa : 1u;
         };
         for (auto &e : itlb) {
-            u32 pa = tryone(e);
+            u32 pa = match_entry(e);
             if (pa) return pa;
         }
         for (auto &e : utlb) {
-            u32 pa = tryone(e);
+            u32 pa = match_entry(e);
             if (pa) return pa;
         }
         return 0;
     }
 
     bool passive_xlate(u32 va, u32 &pa, u32 &offmask) const {
-        static const u32 ofm[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
+        static const u32 offset_masks[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
         const u32 asid = regs.PTEH.asid;
-        auto tryone = [&](const utlb_entry &e) -> bool {
-            if (!e.v) return false;
-            const u32 om = ofm[e.sz & 3];
-            if ((va & ~om) != ((e.vpn << 10) & ~om)) return false;
-            if (!(e.sh || e.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) return false;
-            pa = ((e.ppn << 10) & ~om) | (va & om);
-            offmask = om;
+        auto match_entry = [&](const utlb_entry &entry) -> bool {
+            if (!entry.v) return false;
+            const u32 offset_mask = offset_masks[entry.sz & 3];
+            if ((va & ~offset_mask) != ((entry.vpn << 10) & ~offset_mask)) return false;
+            if (!(entry.sh || entry.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) return false;
+            pa = ((entry.ppn << 10) & ~offset_mask) | (va & offset_mask);
+            offmask = offset_mask;
             return true;
         };
-        for (auto &e : itlb) if (tryone(e)) return true;
-        for (auto &e : utlb) if (tryone(e)) return true;
+        for (auto &e : itlb) if (match_entry(e)) return true;
+        for (auto &e : utlb) if (match_entry(e)) return true;
         return false;
     }
 
@@ -314,9 +314,9 @@ struct core {
     u64 clk_acc{};
     u64 retired_instr{};
     bool jit_icount{false};
-    inline i64 clk_charge(i64 c) {
-        if (clk_inv_q16 == 65536u) return c;
-        clk_acc += static_cast<u64>(c) * clk_inv_q16;
+    inline i64 clk_charge(i64 cycles) {
+        if (clk_inv_q16 == 65536u) return cycles;
+        clk_acc += static_cast<u64>(cycles) * clk_inv_q16;
         i64 out = static_cast<i64>(clk_acc >> 16);
         clk_acc &= 0xFFFFu;
         return out;
@@ -342,10 +342,10 @@ struct core {
     void jit_full_flush();
     inline void note_compile(void *code_addr, uintptr_t &lo, uintptr_t &hi) {
         dbg_jit_compiles.fetch_add(1, std::memory_order_relaxed);
-        uintptr_t a = reinterpret_cast<uintptr_t>(code_addr);
-        if (!a) return;
-        if (!lo || a < lo) lo = a;
-        if (a > hi) hi = a;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(code_addr);
+        if (!addr) return;
+        if (!lo || addr < lo) lo = addr;
+        if (addr > hi) hi = addr;
         if (hi - lo >= JIT_FLUSH_CODE_BYTES) jit_flush_pending.store(true, std::memory_order_relaxed);
     }
     bool jit_no_fastmem{};
@@ -354,9 +354,9 @@ struct core {
     std::vector<jit_wrec> *jit_rcap{};
     FILE *tlb_diag{};
     bool tlb_diag_disp{};
-    bool try_run_native(sh4_block_t *bl, u8 slice);
-    bool jit_ensure(sh4_block_t *bl, u8 slice);
-    bool enqueue_compile(sh4_block_t *bl, u8 slice);
+    bool try_run_native(sh4_block_t *block, u8 slice);
+    bool jit_ensure(sh4_block_t *block, u8 slice);
+    bool enqueue_compile(sh4_block_t *block, u8 slice);
     void *jit_link();
 #if SH4_VAMAP
     void *jit_link_inner();
@@ -364,8 +364,8 @@ struct core {
 #endif
     void *jit_link_slow(u32 off, u32 va, u8 slice);
     void *ensure_jit();
-    void set_async_workers(i32 n);
-    void async_compile(const sh4_compile_job &j, i32 wid);
+    void set_async_workers(i32 worker_count);
+    void async_compile(const sh4_compile_job &job, i32 worker_id);
     void drop_block_cache() {
         if (jit_async) async_jit.drain();
         block_store.reset();
@@ -407,37 +407,37 @@ struct core {
     u32 dbg_hm_pccnt[DBG_HM_PCN]{};
     u64 dbg_hm_pc_ovf{};
     void dbg_hm_note_pc(u32 pc) {
-        u32 h = ((pc * 2654435761u) >> 15) & (DBG_HM_PCN - 1);
+        u32 bucket = ((pc * 2654435761u) >> 15) & (DBG_HM_PCN - 1);
         for (i32 i = 0; i < 32; i++) {
-            u32 s = (h + static_cast<u32>(i)) & (DBG_HM_PCN - 1);
-            if (dbg_hm_pccnt[s] == 0) {
-                dbg_hm_pc[s] = pc;
-                dbg_hm_pccnt[s] = 1;
+            u32 slot = (bucket + static_cast<u32>(i)) & (DBG_HM_PCN - 1);
+            if (dbg_hm_pccnt[slot] == 0) {
+                dbg_hm_pc[slot] = pc;
+                dbg_hm_pccnt[slot] = 1;
                 return;
             }
-            if (dbg_hm_pc[s] == pc) {
-                dbg_hm_pccnt[s]++;
+            if (dbg_hm_pc[slot] == pc) {
+                dbg_hm_pccnt[slot]++;
                 return;
             }
         }
         dbg_hm_pc_ovf++;
     }
 
-    static inline void histo_note(u32 *keys, u32 *cnts, u32 n, u32 key, u64 &ovf) {
-        u32 h = ((key * 2654435761u) >> 12) & (n - 1);
+    static inline void histo_note(u32 *keys, u32 *counts, u32 capacity, u32 key, u64 &overflow) {
+        u32 bucket = ((key * 2654435761u) >> 12) & (capacity - 1);
         for (u32 i = 0; i < 32; i++) {
-            u32 s = (h + i) & (n - 1);
-            if (cnts[s] == 0) {
-                keys[s] = key;
-                cnts[s] = 1;
+            u32 slot = (bucket + i) & (capacity - 1);
+            if (counts[slot] == 0) {
+                keys[slot] = key;
+                counts[slot] = 1;
                 return;
             }
-            if (keys[s] == key) {
-                cnts[s]++;
+            if (keys[slot] == key) {
+                counts[slot]++;
                 return;
             }
         }
-        ovf++;
+        overflow++;
     }
     static constexpr u32 DBG_BAIL_N = 1024;
     u64 dbg_bail_kind[3][2][2]{};
@@ -445,8 +445,8 @@ struct core {
     u64 dbg_bail_pc_ovf{};
     u32 dbg_bail_pg[DBG_BAIL_N]{}, dbg_bail_pgcnt[DBG_BAIL_N]{};
     u64 dbg_bail_pg_ovf{};
-    void dbg_bail_note(u32 pc, u32 va, u8 kind, u8 rw, u8 native) {
-        dbg_bail_kind[kind > 2 ? 0 : kind][rw & 1][native & 1]++;
+    void dbg_bail_note(u32 pc, u32 va, u8 kind, u8 is_write, u8 native) {
+        dbg_bail_kind[kind > 2 ? 0 : kind][is_write & 1][native & 1]++;
         histo_note(dbg_bail_pc, dbg_bail_pccnt, DBG_BAIL_N, pc, dbg_bail_pc_ovf);
         histo_note(dbg_bail_pg, dbg_bail_pgcnt, DBG_BAIL_N, va >> 12, dbg_bail_pg_ovf);
     }
@@ -462,14 +462,14 @@ struct core {
     vamap_slot *vamap{};
     bool vamap_on{false};
     u64 dbg_vamap_hit{};
-    void vamap_fill(u32 va, u8 slice, sh4_block_t *bl);
+    void vamap_fill(u32 va, u8 slice, sh4_block_t *block);
     struct dxl_ent { u32 tag; u32 epoch; i32 delta; u32 pad; };
     dxl_ent dxl_read[256]{}, dxl_write[256]{};
     bool dxl_on{};
-    [[gnu::always_inline]] void dxl_fill(dxl_ent *tbl, u32 va, u32 pa) {
+    [[gnu::always_inline]] void dxl_fill(dxl_ent *table, u32 va, u32 pa) {
         if (__builtin_expect(!dxl_on, 1)) return;
         // SR.MD (bit 30)
-        tbl[(va >> 10) & 255] = {((va >> 10) & 0x3F'FFFFu) | (static_cast<u32>(regs.PTEH.asid) << 22)
+        table[(va >> 10) & 255] = {((va >> 10) & 0x3F'FFFFu) | (static_cast<u32>(regs.PTEH.asid) << 22)
                                   | (regs.SR.u & 0x4000'0000u), tlb_epoch, static_cast<i32>(pa - va), 0};
     }
 #endif
@@ -504,13 +504,13 @@ struct core {
         u64 mmu_epoch = 0;
         u64 mmu_asid_switch = 0;
     } branch_stats;
-    void branch_stats_tlb_load(u8 sz, u8 asid) {
+    void branch_stats_tlb_load(u8 size_code, u8 asid) {
         branch_stats.mmu_ldtlb++;
-        branch_stats.mmu_pgsz[sz & 3]++;
+        branch_stats.mmu_pgsz[size_code & 3]++;
         branch_stats.mmu_asid[asid] = 1;
     }
 
-    static inline u32 branch_stats_bucket(u32 r) { return r > 64 ? 64 : r; }
+    static inline u32 branch_stats_bucket(u32 run_length) { return run_length > 64 ? 64 : run_length; }
     void branch_stats_end_static_run() {
         branch_stats.static_run_hist[branch_stats_bucket(branch_stats.cur_static_run)]++;
         branch_stats.cur_static_run = 0;
@@ -559,42 +559,42 @@ struct core {
     void branch_stats_jsr_to_rts_nop(u32 target) {
         u32 pa = target & 0x1FFF'FFFF;
         if (static_cast<u32>(pa - 0x0C00'0000u) < 0x0200'0000u) {
-            const u16 *p = reinterpret_cast<const u16 *>(ram_at(pa));
-            if (p[0] == 0x000B && p[1] == 0x0009) branch_stats.jsr_rtsnop++;
+            const u16 *code = reinterpret_cast<const u16 *>(ram_at(pa));
+            if (code[0] == 0x000B && code[1] == 0x0009) branch_stats.jsr_rtsnop++;
         }
     }
 
     void dump_branch_stats() {
-        auto &b = branch_stats;
-        u64 total = b.cond_taken + b.cond_nottaken + b.bra + b.bsr + b.jmp + b.jsr + b.rts + b.rte + b.braf + b.bsrf;
+        auto &stats = branch_stats;
+        u64 total = stats.cond_taken + stats.cond_nottaken + stats.bra + stats.bsr + stats.jmp + stats.jsr + stats.rts + stats.rte + stats.braf + stats.bsrf;
         if (!total) return;
-        u64 cond = b.cond_taken + b.cond_nottaken, suncond = b.bra + b.bsr, dyn = b.jmp + b.jsr + b.rts + b.rte + b.braf + b.bsrf;
+        u64 cond = stats.cond_taken + stats.cond_nottaken, static_uncond = stats.bra + stats.bsr, dyn = stats.jmp + stats.jsr + stats.rts + stats.rte + stats.braf + stats.bsrf;
         fprintf(stderr, "\n[branch-stats] total=%lluM  cond=%.1f%% (T %.0f%%/NT %.0f%%)  static-uncond=%.1f%% (bra %llu bsr %llu)  dynamic=%.1f%%\n",
-            (unsigned long long)(total / 1000000), 100.0 * cond / total, 100.0 * b.cond_taken / (cond ? cond : 1), 100.0 * b.cond_nottaken / (cond ? cond : 1),
-            100.0 * suncond / total, (unsigned long long)b.bra, (unsigned long long)b.bsr, 100.0 * dyn / total);
+            (unsigned long long)(total / 1000000), 100.0 * cond / total, 100.0 * stats.cond_taken / (cond ? cond : 1), 100.0 * stats.cond_nottaken / (cond ? cond : 1),
+            100.0 * static_uncond / total, (unsigned long long)stats.bra, (unsigned long long)stats.bsr, 100.0 * dyn / total);
         fprintf(stderr, "[branch-stats]   dyn breakdown: jmp=%llu jsr=%llu rts=%llu rte=%llu braf=%llu bsrf=%llu  | jsr->RTS;NOP=%llu (%.1f%% of jsr)\n",
-            (unsigned long long)b.jmp, (unsigned long long)b.jsr, (unsigned long long)b.rts, (unsigned long long)b.rte, (unsigned long long)b.braf, (unsigned long long)b.bsrf,
-            (unsigned long long)b.jsr_rtsnop, b.jsr ? 100.0 * b.jsr_rtsnop / b.jsr : 0.0);
-        u64 srt = 0;
-        for (u32 i = 0; i < 65; i++) srt += b.static_run_hist[i];
+            (unsigned long long)stats.jmp, (unsigned long long)stats.jsr, (unsigned long long)stats.rts, (unsigned long long)stats.rte, (unsigned long long)stats.braf, (unsigned long long)stats.bsrf,
+            (unsigned long long)stats.jsr_rtsnop, stats.jsr ? 100.0 * stats.jsr_rtsnop / stats.jsr : 0.0);
+        u64 static_runs = 0;
+        for (u32 i = 0; i < 65; i++) static_runs += stats.static_run_hist[i];
         fprintf(stderr, "[branch-stats]   static-reach run length (consec static-target branches before a dynamic wall), %%<=N: ");
         for (u32 n : {0u, 1u, 2u, 3u, 4u, 7u, 15u, 31u, 64u}) {
-            u64 a = 0;
-            for (u32 i = 0; i <= n && i < 65; i++) a += b.static_run_hist[i];
-            fprintf(stderr, "<=%u:%.0f%% ", n, srt ? 100.0 * a / srt : 0);
+            u64 at_most = 0;
+            for (u32 i = 0; i <= n && i < 65; i++) at_most += stats.static_run_hist[i];
+            fprintf(stderr, "<=%u:%.0f%% ", n, static_runs ? 100.0 * at_most / static_runs : 0);
         }
-        fprintf(stderr, "  (mean run interrupted by dyn every ~%.1f branches)\n", srt ? static_cast<f64>(cond + suncond) / dyn : 0.0);
-        u64 rp = b.ras_pop ? b.ras_pop : 1;
+        fprintf(stderr, "  (mean run interrupted by dyn every ~%.1f branches)\n", static_runs ? static_cast<f64>(cond + static_uncond) / dyn : 0.0);
+        u64 pops = stats.ras_pop ? stats.ras_pop : 1;
         fprintf(stderr, "[branch-stats]   RAS: push=%llu pop=%llu  hit-top=%.1f%% hit-deep=%.1f%% miss=%.1f%% underflow=%.1f%%  maxdepth=%u avg-deep-search=%.2f\n",
-            (unsigned long long)b.ras_push, (unsigned long long)b.ras_pop, 100.0 * b.ras_hit_top / rp, 100.0 * b.ras_hit_deep / rp, 100.0 * b.ras_miss / rp, 100.0 * b.ras_underflow / rp,
-            b.ras_max, b.ras_hit_deep ? static_cast<f64>(b.ras_deepsteps) / b.ras_hit_deep : 0.0);
-        if (b.mmu_ldtlb) {
-            u32 nasid = 0;
-            for (u32 i = 0; i < 256; i++) nasid += b.mmu_asid[i];
-            u64 m = b.mmu_ldtlb;
+            (unsigned long long)stats.ras_push, (unsigned long long)stats.ras_pop, 100.0 * stats.ras_hit_top / pops, 100.0 * stats.ras_hit_deep / pops, 100.0 * stats.ras_miss / pops, 100.0 * stats.ras_underflow / pops,
+            stats.ras_max, stats.ras_hit_deep ? static_cast<f64>(stats.ras_deepsteps) / stats.ras_hit_deep : 0.0);
+        if (stats.mmu_ldtlb) {
+            u32 distinct_asids = 0;
+            for (u32 i = 0; i < 256; i++) distinct_asids += stats.mmu_asid[i];
+            u64 loads = stats.mmu_ldtlb;
             fprintf(stderr, "[branch-stats]   MMU: utlb-loads=%llu  pagesize 1KB=%.1f%% 4KB=%.1f%% 64KB=%.1f%% 1MB=%.1f%%  distinct-ASIDs=%u  tlb-invalidations(epoch-bumps)=%llu\n",
-                (unsigned long long)m, 100.0 * b.mmu_pgsz[0] / m, 100.0 * b.mmu_pgsz[1] / m, 100.0 * b.mmu_pgsz[2] / m, 100.0 * b.mmu_pgsz[3] / m, nasid, (unsigned long long)b.mmu_epoch);
-            fprintf(stderr, "[branch-stats]   MMU: ASID-switches=%llu (host-map flush points if flush-on-switch)\n", (unsigned long long)b.mmu_asid_switch);
+                (unsigned long long)loads, 100.0 * stats.mmu_pgsz[0] / loads, 100.0 * stats.mmu_pgsz[1] / loads, 100.0 * stats.mmu_pgsz[2] / loads, 100.0 * stats.mmu_pgsz[3] / loads, distinct_asids, (unsigned long long)stats.mmu_epoch);
+            fprintf(stderr, "[branch-stats]   MMU: ASID-switches=%llu (host-map flush points if flush-on-switch)\n", (unsigned long long)stats.mmu_asid_switch);
         }
         fprintf(stderr, "[branch-stats]   MMU faults: guest-TLB-miss=%llu prot=%llu ipw=%llu\n",
             (unsigned long long)mmu_miss_count, (unsigned long long)mmu_prot_count, (unsigned long long)mmu_ipw_count);
@@ -611,7 +611,7 @@ struct core {
     u64 st_ran_pending{};
 
     inline u32 block_hash(u32 off, u32 byte_span) const;
-    inline bool block_smc_dirty(sh4_block_t *bl, u32 off);
+    inline bool block_smc_dirty(sh4_block_t *block, u32 off);
     u64 dbg_ici_count{};
 #if DC_SUBSYS_TIMING
     u64 dbg_drain_calls{}, dbg_drain_ns{};
@@ -622,12 +622,12 @@ struct core {
 #if DC_JIT_STATS
     u64 dbg_hl_detect{}, dbg_hl_fill{};
 #endif
-    [[gnu::always_inline]] static inline void unlink_in_edges(sh4_block_t *b);
+    [[gnu::always_inline]] static inline void unlink_in_edges(sh4_block_t *block);
 #if DC_JIT_STATS
     u64 dbg_bake_baked{}, dbg_bake_requeue{};
 #endif
     [[gnu::cold]] void bake_note_flush();
-    [[gnu::cold]] void bake_requeue(sh4_block_t *cb);
+    [[gnu::cold]] void bake_requeue(sh4_block_t *block);
     [[gnu::cold]] void unlink_all_edges();
     // every guest SR write that can set FD: LDC SR / LDC.L @Rm+,SR / RTE; exception entry only ORs
     // MD/RB/BL and reset clears FD.
@@ -642,31 +642,31 @@ struct core {
             bake_note_flush();
         }
     }
-    [[gnu::always_inline]] inline void fill_edge(sh4_block_t *cb, sh4_block_t *s, u32 va);
-    [[gnu::always_inline]] static inline void bake_prof_record(sh4_block_t *bl, u32 xva);
+    [[gnu::always_inline]] inline void fill_edge(sh4_block_t *prev_block, sh4_block_t *next_block, u32 va);
+    [[gnu::always_inline]] static inline void bake_prof_record(sh4_block_t *block, u32 exit_va);
     struct sh4_bake_req { sh4_block_t *blk[2]{}; void *fi[2]{}; u32 va[2]{}; u32 gen[2]{}; u8 want{}; };
     inline u8 detect_static_edges(u32 pc, u32 start_off, u32 byte_span, u32 va_out[2]);
-    sh4_block_t *resolve_bake_target(u32 va, u8 slice, u32 src_pc, u32 src_off, u32 ofm);
-    u8 fd_guard_omit(sh4_block_t *bl, u32 pc);
-    void bake_plan(sh4_block_t *bl, u32 pc, u8 slice, sh4_bake_req &q);
-    void plan_region(sh4_block_t *bl, u32 pc, u8 slice, sh4_region_plan &rp);
-    u32 region_hash(u32 start_off, const u32 *seg, u32 nseg) const;
-    u32 region_hash(const sh4_block_t *bl) const;
-    bool region_overlaps(const sh4_block_t *bl, u32 off, u32 len) const;
+    sh4_block_t *resolve_bake_target(u32 va, u8 slice, u32 src_pc, u32 src_off, u32 offset_mask);
+    u8 fd_guard_omit(sh4_block_t *block, u32 pc);
+    void bake_plan(sh4_block_t *block, u32 pc, u8 slice, sh4_bake_req &request);
+    void plan_region(sh4_block_t *block, u32 pc, u8 slice, sh4_region_plan &plan);
+    u32 region_hash(u32 start_off, const u32 *segments, u32 segment_count) const;
+    u32 region_hash(const sh4_block_t *block) const;
+    bool region_overlaps(const sh4_block_t *block, u32 off, u32 len) const;
     u8 jit_regions{};
     bool jit_regions_checked{};
     u16 jit_hot_n{SH4_JIT_HOT};
     bool jit_hot_checked{};
     std::vector<sh4_block_t *> susp_list;
-    void susp_register(sh4_block_t *bl) {
-        if (!bl->on_susp) {
-            bl->on_susp = 1;
-            susp_list.push_back(bl);
+    void susp_register(sh4_block_t *block) {
+        if (!block->on_susp) {
+            block->on_susp = 1;
+            susp_list.push_back(block);
         }
     }
     u64 dbg_ici_scanned{};
     void ic_invalidate_blocks();
-    [[gnu::always_inline]] inline bool verify_gen(sh4_block_t *bl, u32 off);
+    [[gnu::always_inline]] inline bool verify_gen(sh4_block_t *block, u32 off);
     void invalidate_code_range(u32 off, u32 len);
     inline void dma_wrote_code(u32 off, u32 len);
     void note_fastmem_fault();
@@ -675,7 +675,7 @@ struct core {
     u8 slice_sens[65536]{};
     u8 sz_sens[65536]{};
     bool fp_pr_pin{true};
-    void accumulate_slice_sens(const ins_t (*tbl)[65536]);
+    void accumulate_slice_sens(const ins_t (*slice_tables)[65536]);
     u8 needs_pc[65536]{};
     u32 cur_base_pc{};
 
@@ -728,18 +728,18 @@ struct core {
     bool codeprot_on{}, codeprot_checked{};
     u8 (*codeprot_protect_cb)(u32 off, u32 span){};
     bool (*codeprot_write_cb)(u32 off){};
-    bool codeprot_try(sh4_block_t *bl);
+    bool codeprot_try(sh4_block_t *block);
     u32 mmu_max_pgbytes{0x1000};
     void win_unmap(u32 va, u32 bytes) { if (mmu_hostmem && mmu_unmap_cb) mmu_unmap_cb(va, bytes); }
-    template<typename E> void win_unmap_entry(const E &e) {
-        static const u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
-        u32 m = om4[e.sz & 3];
-        win_unmap((e.vpn << 10) & ~m, m + 1);
+    template<typename E> void win_unmap_entry(const E &entry) {
+        static const u32 offset_masks[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
+        u32 offset_mask = offset_masks[entry.sz & 3];
+        win_unmap((entry.vpn << 10) & ~offset_mask, offset_mask + 1);
     }
     void (*mmu_relayout)(void *ctx){};
     void *mmu_relayout_ctx{};
     i32 jit_mmu_fault(u32 va, u8 sz, bool is_write, u64 &val);
-    void win_premap_entry(const utlb_entry &e);
+    void win_premap_entry(const utlb_entry &entry);
     void (*sq_flush[2])(void *mptr, u32 naddr, const u8 *sq){};
     bool sq_flush_phys_enable{};
     bool (*sq_flush_phys)(void *mptr, u32 naddr, const u8 *sq){};
@@ -748,13 +748,13 @@ struct core {
     void (*bake_protect_fn)(u32 ram_off){};
     bool (*bake_flush_fn)(){};
     ins_t *decoded_slice[2][2]{};
-    static bool is_fpu_opcode(u32 op) {
-        if ((op >> 12) == 0xF) return true;
-        u32 m = op & 0xF0FF;
-        return m == 0x005A || m == 0x006A
-            || m == 0x405A || m == 0x406A
-            || m == 0x4056 || m == 0x4066
-            || m == 0x4052 || m == 0x4062;
+    static bool is_fpu_opcode(u32 opcode) {
+        if ((opcode >> 12) == 0xF) return true;
+        u32 masked = opcode & 0xF0FF;
+        return masked == 0x005A || masked == 0x006A
+            || masked == 0x405A || masked == 0x406A
+            || masked == 0x4056 || masked == 0x4066
+            || masked == 0x4052 || masked == 0x4062;
     }
     u32 (*fetch_ins)(void *ptr, u32 addr){};
     u64 (*read8)(void *ptr, u32 addr){};
@@ -848,12 +848,12 @@ private:
     void IRQ_set_highest_priority();
 public:
     void update_decode_slice() {
-        u32 i = (regs.FPSCR.SZ << 1) | regs.FPSCR.PR;
-        auto(*D)[2][4][65536] = mmu_on ? decoded_mmu : decoded;
-        decoded_slice[0][0] = D[0][0][i];
-        decoded_slice[0][1] = D[0][1][i];
-        decoded_slice[1][0] = D[1][0][i];
-        decoded_slice[1][1] = D[1][1][i];
+        u32 slice = (regs.FPSCR.SZ << 1) | regs.FPSCR.PR;
+        auto(*decode_tables)[2][4][65536] = mmu_on ? decoded_mmu : decoded;
+        decoded_slice[0][0] = decode_tables[0][0][slice];
+        decoded_slice[0][1] = decode_tables[0][1][slice];
+        decoded_slice[1][0] = decode_tables[1][0][slice];
+        decoded_slice[1][1] = decode_tables[1][1][slice];
     }
 private:
     template<bool do_debug>
@@ -868,8 +868,8 @@ public:
 private:
     void ensure_mmu_decode();
     void set_FRQCR(u32 val);
-    void build_block(sh4_block_t *bl, u32 off, u8 slice);
-    template<bool icount> void execute_block(sh4_block_t *bl);
+    void build_block(sh4_block_t *block, u32 off, u8 slice);
+    template<bool icount> void execute_block(sh4_block_t *block);
     SH4_PRESERVE_NONE static void ins_BLOCKEND(core *cpu, ins_t *ins);
 
 #include "interpreter/opcode_declarations.inc"

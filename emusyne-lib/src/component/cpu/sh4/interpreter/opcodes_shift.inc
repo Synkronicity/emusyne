@@ -1,8 +1,8 @@
 SH4ins(ROTCL) {
-    u32 v = (RN >> 31);
+    u32 old_msb = (RN >> 31);
     assert(cpu->regs.SR.T < 2);
     RN = (RN << 1) | cpu->regs.SR.T;
-    cpu->regs.SR.T = v;
+    cpu->regs.SR.T = old_msb;
     PCinc;
     DISPATCH_NEXT;
 }
@@ -32,9 +32,9 @@ SH4ins(ROTR) {
 }
 
 SH4ins(SHAD) {
-    u32 s = RM & 0x80000000;
+    u32 sign = RM & 0x80000000;
 
-    if (s == 0) RN <<= RM & 0x1F;
+    if (sign == 0) RN <<= RM & 0x1F;
     else if ((RM & 0x1F) == 0)
     {
         //RN=(u32)(((i32)RN)>>31);
@@ -62,9 +62,9 @@ SH4ins(SHAR) {
 }
 
 SH4ins(SHLD) {
-    u32 sgn = RM & 0x80000000;
+    u32 sign = RM & 0x80000000;
 
-    if (sgn == 0) RN <<= (RM & 0x1F);
+    if (sign == 0) RN <<= (RM & 0x1F);
     else if ((RM & 0x1F) == 0) RN = 0;
     else RN = static_cast<u32>(RN) >> ((~RM & 0x1F) + 1);
 

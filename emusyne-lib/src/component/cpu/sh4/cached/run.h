@@ -5,16 +5,16 @@
 namespace SH4 {
 
 template<bool icount>
-inline void core::execute_block(sh4_block_t *bl) {
-    ins_t *p = bl->ins.data();
-    cur_block = bl;
+inline void core::execute_block(sh4_block_t *block) {
+    ins_t *cells = block->ins.data();
+    cur_block = block;
     cur_base_pc = regs.PC;
-    u32 n = bl->n;
-    *tmu.master_cycles += clk_charge(bl->tcyc);
-    if constexpr (icount) retired_instr += n;
-    regs.PC = cur_base_pc + bl->byte_span;
-    for (u32 i = 0; i < n; i++) {
-        p[i].exec(this, &p[i]);
+    u32 count = block->n;
+    *tmu.master_cycles += clk_charge(block->tcyc);
+    if constexpr (icount) retired_instr += count;
+    regs.PC = cur_base_pc + block->byte_span;
+    for (u32 i = 0; i < count; i++) {
+        cells[i].exec(this, &cells[i]);
         if (block_abort) {
             block_abort = false;
             break;
@@ -36,11 +36,11 @@ inline void core::run_cycles_cached_as(i32) {
 #if SH4_CI_WIN_OK
     if (ci_win && SH4_CI_SETJMP(ci_jmp)) {
 #if !defined(_WIN32)
-        sigset_t _ss;
-        sigemptyset(&_ss);
-        sigaddset(&_ss, SIGSEGV);
-        sigaddset(&_ss, SIGBUS);
-        sigprocmask(SIG_UNBLOCK, &_ss, nullptr); // POSIX: signals stay blocked in the handler after the jump
+        sigset_t fault_signals;
+        sigemptyset(&fault_signals);
+        sigaddset(&fault_signals, SIGSEGV);
+        sigaddset(&fault_signals, SIGBUS);
+        sigprocmask(SIG_UNBLOCK, &fault_signals, nullptr); // POSIX: signals stay blocked in the handler after the jump
 #endif
         mmu_ds_branch_pc = 0;
         block_abort = false;
@@ -78,96 +78,96 @@ inline void core::run_cycles_cached_as(i32) {
             continue;
         }
         u32 off = pa & 0x00FF'FFFF;
-        sh4_block_t *bl = block_store.get(off);
+        sh4_block_t *block = block_store.get(off);
 #if SH4_HARDLINK_AUDIT
-        if (sh4_block_t *hlp = hl_prev; hlp && hlp->hl_kind && hlp->valid) {
-            u32 k = hlp->hl_kind;
-            g_hl_audit.exits[k]++;
-            bool st = (off == hlp->hl_va[0]) || (k == 2 && off == hlp->hl_va[1]);
-            if (st) {
-                g_hl_audit.static_edge[k]++;
-                if (bl->valid) g_hl_audit.hit[k]++;
+        if (sh4_block_t *audit_prev = hl_prev; audit_prev && audit_prev->hl_kind && audit_prev->valid) {
+            u32 exit_kind = audit_prev->hl_kind;
+            g_hl_audit.exits[exit_kind]++;
+            bool on_static_edge = (off == audit_prev->hl_va[0]) || (exit_kind == 2 && off == audit_prev->hl_va[1]);
+            if (on_static_edge) {
+                g_hl_audit.static_edge[exit_kind]++;
+                if (block->valid) g_hl_audit.hit[exit_kind]++;
             }
         }
-        hl_prev = bl;
+        hl_prev = block;
 #endif
         u8 slice = static_cast<u8>((regs.FPSCR.SZ << 1) | regs.FPSCR.PR);
 #if SH4_SMC_FLUSH_ONLY
-        if (!bl->valid || (bl->sens && bl->slice != slice) || !verify_gen(bl, off)) {
+        if (!block->valid || (block->sens && block->slice != slice) || !verify_gen(block, off)) {
 #else
-        if (!bl->valid || (bl->sens && bl->slice != slice) || block_smc_dirty(bl, off)) {
+        if (!block->valid || (block->sens && block->slice != slice) || block_smc_dirty(block, off)) {
 #endif
-            if (bl->valid && bl->slice == slice) dbg_recompiles++;
+            if (block->valid && block->slice == slice) dbg_recompiles++;
             dbg_compiles++;
-            build_block(bl, off, slice);
-            bl->native = nullptr;
-            bl->native_fi = nullptr;
-            bl->jit_state = 0;
-            bl->jit_hot = 0;
-            bl->jit_va = 0;
-            unlink_in_edges(bl);
-            bl->native_gen++;
-            if (bl->has_bakes) {
-                bl->has_bakes = 0;
+            build_block(block, off, slice);
+            block->native = nullptr;
+            block->native_fi = nullptr;
+            block->jit_state = 0;
+            block->jit_hot = 0;
+            block->jit_va = 0;
+            unlink_in_edges(block);
+            block->native_gen++;
+            if (block->has_bakes) {
+                block->has_bakes = 0;
                 bake_note_flush();
             }
         }
 #if SH4_BAKE_AUDIT
-        if (bl->jit_hot < SH4_JIT_HOT && ++bl->jit_hot == SH4_JIT_HOT) {
+        if (block->jit_hot < SH4_JIT_HOT && ++block->jit_hot == SH4_JIT_HOT) {
             g_bake_audit.hot_blocks++;
-            g_bake_audit.protect_range(off, bl->byte_span);
-            for (u32 i = 0; i < bl->n; i++) {
-                const ins_t &c = bl->ins[i];
-                bool lit = c.exec == &core::ins_MOVLI_RAM<true, false, true> || c.exec == &core::ins_MOVWI_RAM<true, false, true>
-                        || c.exec == &core::ins_MOVLI_RAM<true, false, true, true> || c.exec == &core::ins_MOVWI_RAM<true, false, true, true>;
+            g_bake_audit.protect_range(off, block->byte_span);
+            for (u32 i = 0; i < block->n; i++) {
+                const ins_t &cell = block->ins[i];
+                bool lit = cell.exec == &core::ins_MOVLI_RAM<true, false, true> || cell.exec == &core::ins_MOVWI_RAM<true, false, true>
+                        || cell.exec == &core::ins_MOVLI_RAM<true, false, true, true> || cell.exec == &core::ins_MOVWI_RAM<true, false, true, true>;
                 if (!lit) continue;
-                u32 lo = (static_cast<u32>(static_cast<u16>(c.disp)) << 16) | static_cast<u32>(c.imm);
-                g_bake_audit.protect_range(lo, 4);
+                u32 lit_off = (static_cast<u32>(static_cast<u16>(cell.disp)) << 16) | static_cast<u32>(cell.imm);
+                g_bake_audit.protect_range(lit_off, 4);
                 g_bake_audit.lit_sites++;
             }
         }
 #endif
 #if SH4_FPX_AUDIT
-        if (!bl->fpx_scanned && bl->valid) {
-            u32 rd = 0, wr = 0;
-            for (u32 i = 0; i < bl->n; i++) {
-                u16 op = *reinterpret_cast<const u16 *>(ram_at(off + i * 2));
-                u32 ord = 0, owr = 0;
-                sh4_fpx_scan_op(op, bl->slice, ord, owr);
-                rd |= ord & ~wr;
-                wr |= owr;
+        if (!block->fpx_scanned && block->valid) {
+            u32 live_in = 0, written = 0;
+            for (u32 i = 0; i < block->n; i++) {
+                u16 opcode = *reinterpret_cast<const u16 *>(ram_at(off + i * 2));
+                u32 op_reads = 0, op_writes = 0;
+                sh4_fpx_scan_op(opcode, block->slice, op_reads, op_writes);
+                live_in |= op_reads & ~written;
+                written |= op_writes;
             }
-            bl->fpx_in = static_cast<u16>(rd);
-            bl->fpx_out = static_cast<u16>(wr);
-            bl->fpx_scanned = 1;
+            block->fpx_in = static_cast<u16>(live_in);
+            block->fpx_out = static_cast<u16>(written);
+            block->fpx_scanned = 1;
         }
-        if (sh4_block_t *fp = fpx_prev; fp && bl->fpx_scanned) {
-            u32 carry = fp->fpx_out & bl->fpx_in;
+        if (sh4_block_t *prev_block = fpx_prev; prev_block && block->fpx_scanned) {
+            u32 carry = prev_block->fpx_out & block->fpx_in;
             g_fpx_audit.edges++;
-            if (bl->fpx_in) g_fpx_audit.edges_fpin++;
+            if (block->fpx_in) g_fpx_audit.edges_fpin++;
             if (carry) {
                 g_fpx_audit.carry_edges++;
-                u32 c = static_cast<u32>(__builtin_popcount(carry));
-                g_fpx_audit.carry_regs += c;
-                g_fpx_audit.carry_hist[c]++;
+                u32 carried = static_cast<u32>(__builtin_popcount(carry));
+                g_fpx_audit.carry_regs += carried;
+                g_fpx_audit.carry_hist[carried]++;
                 for (u32 r = carry; r;) {
-                    u32 b = static_cast<u32>(__builtin_ctz(r));
-                    g_fpx_audit.carry_reg[b]++;
+                    u32 reg = static_cast<u32>(__builtin_ctz(r));
+                    g_fpx_audit.carry_reg[reg]++;
                     r &= r - 1;
                 }
             }
-            g_fpx_audit.in_regs += __builtin_popcount(bl->fpx_in);
+            g_fpx_audit.in_regs += __builtin_popcount(block->fpx_in);
         }
-        fpx_prev = bl;
+        fpx_prev = block;
 #endif
-        if (__builtin_expect(bl->has_fpu && regs.SR.FD, 0)) {
+        if (__builtin_expect(block->has_fpu && regs.SR.FD, 0)) {
 #if DC_FD_COUNT
             dbg_fd_interp_ins++;
 #endif
             fetch_and_exec<false>(false);
             continue;
         }
-        if (jit_enable && (jit_mmu || !mmu_on) && try_run_native(bl, slice)) {
+        if (jit_enable && (jit_mmu || !mmu_on) && try_run_native(block, slice)) {
 #ifdef DC_DIAG_JIT
             dbg_native_dispatch++;
 #endif
@@ -177,21 +177,21 @@ inline void core::run_cycles_cached_as(i32) {
             continue;
         }
 #ifdef DC_DIAG_JIT
-        dbg_cached_ins += bl->n;
+        dbg_cached_ins += block->n;
 #endif
 #if DC_JIT_STATS
         if (jit_enable) st_cached_disp++;
 #endif
         mmio_probe = hw_fastmem;
 #if SH4_TAILCALL
-        ins_t *i0 = bl->ins.data();
-        cur_block = bl;
+        ins_t *first_cell = block->ins.data();
+        cur_block = block;
         cur_base_pc = regs.PC;
-        *tmu.master_cycles += clk_charge(bl->tcyc);
-        if constexpr (icount) retired_instr += bl->n;
-        i0->exec(this, i0);
+        *tmu.master_cycles += clk_charge(block->tcyc);
+        if constexpr (icount) retired_instr += block->n;
+        first_cell->exec(this, first_cell);
 #else
-        execute_block<icount>(bl);
+        execute_block<icount>(block);
 #endif
         mmio_probe = false;
     }

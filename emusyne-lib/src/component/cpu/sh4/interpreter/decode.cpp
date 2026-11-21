@@ -83,9 +83,9 @@ ins_t decoded_chain_mmu[4][65536];
 char disassembled[4][65536][30];
 char mnemonic[4][65536][30];
 
-void process_instruct(sh4_str_ret *r, const char* stri)
+void process_instruct(sh4_str_ret *fields, const char* pattern)
 {
-    *r = {};
+    *fields = {};
 
     enum ddd{
         nothing,
@@ -95,106 +95,106 @@ void process_instruct(sh4_str_ret *r, const char* stri)
         in_i
     } doing=nothing, new_doing=nothing;
 
-    u32 val = 0x10000;
+    u32 bit = 0x10000;
 
     for (u32 i = 0; i < 16; i++) {
-        val >>= 1;
-        u8 chr = stri[i];
-        u32 *max = nullptr;
-        u32 *msk = nullptr;
-        if ((chr == '0') || (chr == '1')) {
-            if (chr == '1') r->mask |= val;
+        bit >>= 1;
+        u8 pattern_char = pattern[i];
+        u32 *field_max = nullptr;
+        u32 *field_mask = nullptr;
+        if ((pattern_char == '0') || (pattern_char == '1')) {
+            if (pattern_char == '1') fields->mask |= bit;
             switch(doing) {
                 case nothing:
                     break;
                 case in_d:
-                    r->d_shift = 16 - i;
+                    fields->d_shift = 16 - i;
                     break;
                 case in_m:
-                    r->m_shift = 16 - i;
+                    fields->m_shift = 16 - i;
                     break;
                 case in_n:
-                    r->n_shift = 16 - i;
+                    fields->n_shift = 16 - i;
                     break;
                 case in_i:
-                    r->i_shift = 16 - i;
+                    fields->i_shift = 16 - i;
             }
             doing = nothing;
             continue;
         }
-        if (chr == 'n') {
-            max = &r->n_max;
-            msk = &r->n_mask;
+        if (pattern_char == 'n') {
+            field_max = &fields->n_max;
+            field_mask = &fields->n_mask;
             new_doing = in_n;
         }
-        else if (chr == 'm') {
-            max = &r->m_max;
-            msk = &r->m_mask;
+        else if (pattern_char == 'm') {
+            field_max = &fields->m_max;
+            field_mask = &fields->m_mask;
             new_doing = in_m;
         }
-        else if (chr == 'i') {
-            max = &r->i_max;
-            msk = &r->i_mask;
+        else if (pattern_char == 'i') {
+            field_max = &fields->i_max;
+            field_mask = &fields->i_mask;
             new_doing = in_i;
         }
-        else {//if (chr == 'd') {
-            max = &r->d_max;
-            msk = &r->d_mask;
+        else {//if (pattern_char == 'd') {
+            field_max = &fields->d_max;
+            field_mask = &fields->d_mask;
             new_doing = in_d;
         }
-        *msk = ((*msk) << 1) | 1;
-        *max = (*msk) + 1;
+        *field_mask = ((*field_mask) << 1) | 1;
+        *field_max = (*field_mask) + 1;
         if (new_doing != doing) {
             switch(doing) {
                 case nothing:
                     break;
                 case in_d:
-                    r->d_shift = 16 - i;
+                    fields->d_shift = 16 - i;
                     break;
                 case in_m:
-                    r->m_shift = 16 - i;
+                    fields->m_shift = 16 - i;
                     break;
                 case in_n:
-                    r->n_shift = 16 - i;
+                    fields->n_shift = 16 - i;
                     break;
                 case in_i:
-                    r->i_shift = 16 - i;
+                    fields->i_shift = 16 - i;
             }
         }
         doing = new_doing;
     }
 }
 
-static void emplace_mnemonic(u32 opcode, const char *mnon, u32 n, u32 m, u32 d, u32 imm, u32 szpr)
+static void emplace_mnemonic(u32 opcode, const char *mnemonic_template, u32 n, u32 m, u32 d, u32 imm, u32 szpr)
 {
-    strcpy(mnemonic[szpr][opcode], mnon);
+    strcpy(mnemonic[szpr][opcode], mnemonic_template);
 
     char *copy_to = disassembled[szpr][opcode];
     *copy_to = 0;
 
-    u32 l = 0;
-    for (const char *mn = const_cast<char *>(mnon); *mn!=0; mn++) {
+    u32 written = 0;
+    for (const char *mn = const_cast<char *>(mnemonic_template); *mn!=0; mn++) {
         if ((*mn == 'R') && ((*(mn+1) == 'n') || (*(mn+1) == 'm'))) {
             // Rm or Rn
-            u32 rl = snprintf(copy_to, 30, "R%d", *(mn+1) == 'n' ? n : m);
-            copy_to += rl;
-            l += rl;
+            u32 printed = snprintf(copy_to, 30, "R%d", *(mn+1) == 'n' ? n : m);
+            copy_to += printed;
+            written += printed;
             mn++;
             continue;
         }
         if ((*mn == 'd') && (*(mn+1) == 'i') && (*(mn+2) == 's')) {
             // disp
-            u32 rl = snprintf(copy_to, 30 - l, "%02x", d);
-            copy_to += rl;
-            l += rl;
+            u32 printed = snprintf(copy_to, 30 - written, "%02x", d);
+            copy_to += printed;
+            written += printed;
             mn += 3;
             continue;
         }
         if ((*mn == 'i') && (*(mn+1) == 'm' && (*(mn+2) == 'm'))) {
             // imm
-            u32 rl = snprintf(copy_to, 30 - l, "%d", imm);
-            copy_to += rl;
-            l += rl;
+            u32 printed = snprintf(copy_to, 30 - written, "%d", imm);
+            copy_to += printed;
+            written += printed;
             mn += 2;
             continue;
         }
@@ -214,27 +214,27 @@ static void copy_decoded_slice(u32 dest, u32 src, bool mmu) {
     memcpy(&mnemonic[dest][0], &mnemonic[src][0], 65535*30);
 }
 
-static void iterate_opcodes(sh4_str_ret *r, ins_func ins00, ins_func ins01, ins_func ins10, ins_func ins11, ins_func ins_chain, const char *mnem, u32 override, u32 szpr, bool mmu)
+static void iterate_opcodes(sh4_str_ret *fields, ins_func ins00, ins_func ins01, ins_func ins10, ins_func ins11, ins_func ins_chain, const char *mnemonic_template, u32 override, u32 szpr, bool mmu)
 {
     ins_t(*DEC)[2][4][65536] = mmu ? decoded_mmu : decoded;
     ins_t(*CHN)[65536] = mmu ? decoded_chain_mmu : decoded_chain;
-    ins_func ex[2][2] = {{ins00, ins01}, {ins10, ins11}};
+    ins_func handlers[2][2] = {{ins00, ins01}, {ins10, ins11}};
     // Go at least once through each of n, m, d, and i
-    u32 n_max = r->n_max ? r->n_max : 1;
-    u32 m_max = r->m_max ? r->m_max : 1;
-    u32 d_max = r->d_max ? r->d_max : 1;
-    u32 i_max = r->i_max ? r->i_max : 1;
+    u32 n_max = fields->n_max ? fields->n_max : 1;
+    u32 m_max = fields->m_max ? fields->m_max : 1;
+    u32 d_max = fields->d_max ? fields->d_max : 1;
+    u32 i_max = fields->i_max ? fields->i_max : 1;
     for (u32 n = 0; n < n_max; n++) {
         for (u32 m = 0; m < m_max; m++) {
             for (u32 d = 0; d < d_max; d++) {
                 for (u32 i = 0; i < i_max; i++) {
                     u32 d_times = 1;
                     u32 opcode = 0;
-                    if (r->n_max > 0) opcode |= (n << r->n_shift);
-                    if (r->m_max > 0) opcode |= (m << r->m_shift);
-                    if (r->d_max > 0) opcode |= (d << r->d_shift);
-                    if (r->i_max > 0) opcode |= (i << r->i_shift);
-                    opcode |= r->mask;
+                    if (fields->n_max > 0) opcode |= (n << fields->n_shift);
+                    if (fields->m_max > 0) opcode |= (m << fields->m_shift);
+                    if (fields->d_max > 0) opcode |= (d << fields->d_shift);
+                    if (fields->i_max > 0) opcode |= (i << fields->i_shift);
+                    opcode |= fields->mask;
 
                     if ((!override) && (DEC[0][0][szpr][opcode].exec != nullptr)) {
                         assert(1==0);
@@ -243,16 +243,16 @@ static void iterate_opcodes(sh4_str_ret *r, ins_func ins00, ins_func ins01, ins_
                         assert(1==0);
                     }
                     for (u32 c = 0; c < 2; c++) for (u32 dd = 0; dd < 2; dd++) {
-                        ins_t *is = &DEC[c][dd][szpr][opcode];
-                        is->Rn = static_cast<u8>(n);
-                        is->Rm = static_cast<u8>(m);
-                        is->imm = static_cast<u16>(i);
-                        is->disp = static_cast<i16>(d * d_times);
-                        is->exec = ex[c][dd];
+                        ins_t *cell = &DEC[c][dd][szpr][opcode];
+                        cell->Rn = static_cast<u8>(n);
+                        cell->Rm = static_cast<u8>(m);
+                        cell->imm = static_cast<u16>(i);
+                        cell->disp = static_cast<i16>(d * d_times);
+                        cell->exec = handlers[c][dd];
                     }
                     CHN[szpr][opcode] = DEC[1][0][szpr][opcode];
                     CHN[szpr][opcode].exec = ins_chain;
-                    emplace_mnemonic(opcode, mnem, n, m, d, i, szpr);
+                    emplace_mnemonic(opcode, mnemonic_template, n, m, d, i, szpr);
 
                     if (szpr > 0) {
                         // copy to szpr=3
@@ -269,11 +269,11 @@ static void iterate_opcodes(sh4_str_ret *r, ins_func ins00, ins_func ins01, ins_
     }
 }
 
-static void decode_and_iterate_opcodes(const char *inpt, ins_func ins00, ins_func ins01, ins_func ins10, ins_func ins11, ins_func ins_chain, const char *mnem, u32 override, u32 szpr, bool mmu)
+static void decode_and_iterate_opcodes(const char *pattern, ins_func ins00, ins_func ins01, ins_func ins10, ins_func ins11, ins_func ins_chain, const char *mnemonic_template, u32 override, u32 szpr, bool mmu)
 {
-    sh4_str_ret a;
-    process_instruct(&a, inpt);
-    iterate_opcodes(&a, ins00, ins01, ins10, ins11, ins_chain, mnem, override, szpr, mmu);
+    sh4_str_ret fields;
+    process_instruct(&fields, pattern);
+    iterate_opcodes(&fields, ins00, ins01, ins10, ins11, ins_chain, mnemonic_template, override, szpr, mmu);
 }
 
 #define OE(opcstr, func, mn) decode_and_iterate_opcodes(opcstr, func<false,false,false,MMU>, func<false,true,false,MMU>, func<true,false,false,MMU>, func<true,true,false,MMU>, func<true,false,true,MMU>, mn, 0, 0, MMU)
@@ -285,11 +285,11 @@ static void decode_and_iterate_opcodes(const char *inpt, ins_func ins00, ins_fun
 static bool s_sh4_hw_undef_map = true;
 bool hw_undef_map_enabled() { return s_sh4_hw_undef_map; }
 
-static inline bool sh4_hw_undef_traps(u32 op) {
-    const u32 hi = op >> 12, lb = op & 0xFFu;
-    if (hi == 0x0) return lb == 0x3b || lb == 0x4b || lb == 0x5b || lb == 0x6b || lb == 0x7b || lb == 0xca || lb == 0xda || lb == 0xea;
-    if (hi == 0x4) return lb == 0xc2 || lb == 0xc6 || lb == 0xca || lb == 0xd2 || lb == 0xd6 || lb == 0xda || lb == 0xe2 || lb == 0xe6 || lb == 0xea;
-    return op == 0xfffdu;
+static inline bool sh4_hw_undef_traps(u32 opcode) {
+    const u32 high_nibble = opcode >> 12, low_byte = opcode & 0xFFu;
+    if (high_nibble == 0x0) return low_byte == 0x3b || low_byte == 0x4b || low_byte == 0x5b || low_byte == 0x6b || low_byte == 0x7b || low_byte == 0xca || low_byte == 0xda || low_byte == 0xea;
+    if (high_nibble == 0x4) return low_byte == 0xc2 || low_byte == 0xc6 || low_byte == 0xca || low_byte == 0xd2 || low_byte == 0xd6 || low_byte == 0xda || low_byte == 0xe2 || low_byte == 0xe6 || low_byte == 0xea;
+    return opcode == 0xfffdu;
 }
 
 template<bool MMU>
@@ -581,22 +581,22 @@ void core::decode_fill() {
     for (u32 szpr = 0; szpr < 4; szpr++) {
         for (u32 i = 0; i < 65536; i++) {
             if (!DEC[0][0][szpr][i].exec) {
-                const char *mn;
+                const char *label;
                 if (s_sh4_hw_undef_map && (i & 0xF0FFu) == 0x000Bu) {
                     SH4_ASSIGN_INS(ins_RTS);
-                    mn = "rts(n)";
+                    label = "rts(n)";
                 } else if (s_sh4_hw_undef_map && (i & 0xF0FFu) == 0x002Bu) {
                     SH4_ASSIGN_INS(ins_RTE);
-                    mn = "rte(n)";
+                    label = "rte(n)";
                 } else if (s_sh4_hw_undef_map && !sh4_hw_undef_traps(i)) {
                     SH4_ASSIGN_INS(ins_NOP);
-                    mn = "undef-nop";
+                    label = "undef-nop";
                 } else {
                     SH4_ASSIGN_INS(ins_EMPTY);
-                    mn = "UNKNOWN OPCODE";
+                    label = "UNKNOWN OPCODE";
                 }
-                snprintf(disassembled[szpr][i], 30, "%s %04x", mn, i);
-                snprintf(mnemonic[szpr][i], 30, "%s %04x", mn, i);
+                snprintf(disassembled[szpr][i], 30, "%s %04x", label, i);
+                snprintf(mnemonic[szpr][i], 30, "%s %04x", label, i);
                 unencoded++;
             }
         }

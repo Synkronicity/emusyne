@@ -11,8 +11,8 @@ SH4ins(ANDI) {
 }
 
 SH4ins(ANDM) {
-    u32 r = READ8(R(0) + cpu->regs.GBR) & IMM & 0xFF;
-    WRITE8(R(0) + cpu->regs.GBR, r);
+    u32 result = READ8(R(0) + cpu->regs.GBR) & IMM & 0xFF;
+    WRITE8(R(0) + cpu->regs.GBR, result);
     PCinc;
     DISPATCH_NEXT;
 }

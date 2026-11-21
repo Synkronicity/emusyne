@@ -12,22 +12,22 @@ u64 core::onchip_read(u32 addr, u8 sz, bool *success) {
     }
     // ITLB/UTLB memory-mapped TLB arrays (manual 3.7). Reads return the entry; no associative op on read.
     if ((up_addr >= 0xF2000000) && (up_addr <= 0xF2FFFFFF)) { // ITLB address array: VPN[31:10] V[8] ASID[7:0]
-        const auto &t = itlb[(up_addr >> 8) & 3];
-        return (static_cast<u64>(t.vpn) << 10) | (static_cast<u64>(t.v) << 8) | (t.asid & 0xFF);
+        const auto &entry = itlb[(up_addr >> 8) & 3];
+        return (static_cast<u64>(entry.vpn) << 10) | (static_cast<u64>(entry.v) << 8) | (entry.asid & 0xFF);
     }
     if ((up_addr >= 0xF3000000) && (up_addr <= 0xF3FFFFFF)) { // ITLB data array 1
-        const auto &t = itlb[(up_addr >> 8) & 3];
-        return (static_cast<u64>(t.ppn & 0x7FFFF) << 10) | (static_cast<u64>(t.v) << 8) | (static_cast<u64>((t.sz >> 1) & 1) << 7)
-             | (static_cast<u64>(t.pr & 3) << 5) | (static_cast<u64>(t.sz & 1) << 4) | (static_cast<u64>(t.c) << 3) | (static_cast<u64>(t.d) << 2) | (static_cast<u64>(t.sh) << 1) | t.wt;
+        const auto &entry = itlb[(up_addr >> 8) & 3];
+        return (static_cast<u64>(entry.ppn & 0x7FFFF) << 10) | (static_cast<u64>(entry.v) << 8) | (static_cast<u64>((entry.sz >> 1) & 1) << 7)
+             | (static_cast<u64>(entry.pr & 3) << 5) | (static_cast<u64>(entry.sz & 1) << 4) | (static_cast<u64>(entry.c) << 3) | (static_cast<u64>(entry.d) << 2) | (static_cast<u64>(entry.sh) << 1) | entry.wt;
     }
     if ((up_addr >= 0xF6000000) && (up_addr <= 0xF6FFFFFF)) { // UTLB address array: VPN[31:10] D[9] V[8] ASID[7:0]
-        const auto &t = utlb[(up_addr >> 8) & 0x3F];
-        return (static_cast<u64>(t.vpn) << 10) | (static_cast<u64>(t.d) << 9) | (static_cast<u64>(t.v) << 8) | (t.asid & 0xFF);
+        const auto &entry = utlb[(up_addr >> 8) & 0x3F];
+        return (static_cast<u64>(entry.vpn) << 10) | (static_cast<u64>(entry.d) << 9) | (static_cast<u64>(entry.v) << 8) | (entry.asid & 0xFF);
     }
     if ((up_addr >= 0xF7000000) && (up_addr <= 0xF7FFFFFF)) { // UTLB data array 1
-        const auto &t = utlb[(up_addr >> 8) & 0x3F];
-        return (static_cast<u64>(t.ppn & 0x7FFFF) << 10) | (static_cast<u64>(t.v) << 8) | (static_cast<u64>((t.sz >> 1) & 1) << 7)
-             | (static_cast<u64>(t.pr & 3) << 5) | (static_cast<u64>(t.sz & 1) << 4) | (static_cast<u64>(t.c) << 3) | (static_cast<u64>(t.d) << 2) | (static_cast<u64>(t.sh) << 1) | t.wt;
+        const auto &entry = utlb[(up_addr >> 8) & 0x3F];
+        return (static_cast<u64>(entry.ppn & 0x7FFFF) << 10) | (static_cast<u64>(entry.v) << 8) | (static_cast<u64>((entry.sz >> 1) & 1) << 7)
+             | (static_cast<u64>(entry.pr & 3) << 5) | (static_cast<u64>(entry.sz & 1) << 4) | (static_cast<u64>(entry.c) << 3) | (static_cast<u64>(entry.d) << 2) | (static_cast<u64>(entry.sh) << 1) | entry.wt;
     }
 
     if ((up_addr >= 0xFFA0'0000) && (up_addr <= 0xFFA0'FFFF)) {
@@ -107,30 +107,30 @@ u64 core::onchip_read(u32 addr, u8 sz, bool *success) {
             //       This is needed for the bios to work properly, without it, it will
             //       go to sleep mode with all interrupts disabled early on.
             // Note future: Apparently this is using GPIO pins, 2 of which are tied together?
-            u32 tpctra = regs.PCTRA;
-            u32 tpdtra = regs.PDTRA;
+            u32 pctra = regs.PCTRA;
+            u32 pdtra = regs.PDTRA;
 
-            u16 tfinal = 0;
-            if ((tpctra & 0xf) == 0x8) {
-                tfinal = 3;
-            } else if ((tpctra & 0xf) == 0xB) {
-                tfinal = 3;
+            u16 result = 0;
+            if ((pctra & 0xf) == 0x8) {
+                result = 3;
+            } else if ((pctra & 0xf) == 0xB) {
+                result = 3;
             } else {
-                tfinal = 0;
+                result = 0;
             }
 
-            if (((tpctra & 0xf) == 0xB) && ((tpdtra & 0xf) == 2)) {
-                tfinal = 0;
-            } else if (((tpctra & 0xf) == 0xC) && ((tpdtra & 0xf) == 2)) {
-                tfinal = 3;
+            if (((pctra & 0xf) == 0xB) && ((pdtra & 0xf) == 2)) {
+                result = 0;
+            } else if (((pctra & 0xf) == 0xC) && ((pdtra & 0xf) == 2)) {
+                result = 3;
             }
 
             // Cable in PDTRA bits[9:8]: VGA=0b00, RGB=0b10, composite=0b11
-            u32 eff = cable_type;
-            if (eff == 1 && !disc_supports_vga) eff = 3;
-            u32 bits = (eff == 1) ? 0u : eff;
-            tfinal |= (bits << 8);
-            return tfinal;
+            u32 cable = cable_type;
+            if (cable == 1 && !disc_supports_vga) cable = 3;
+            u32 bits = (cable == 1) ? 0u : cable;
+            result |= (bits << 8);
+            return result;
         }
     }
 
@@ -149,27 +149,27 @@ void core::utlb_load_ldtlb()
     // LDTLB: PTEH + PTEL -> UTLB[MMUCR.URC]. LDTLB writes ONLY the UTLB; per the SH4 manual it
     // does NOT touch the ITLB mapping until MMUCR.TI / an explicit ITLB-array write / its own
     // LRU replacement.
-    u32 i = regs.MMUCR.urc & 0x3F;
-    utlb_entry ldtlb_old = utlb[i];
-    utlb[i].vpn = regs.PTEH.vpn;
-    utlb[i].asid = regs.PTEH.asid;
-    utlb[i].ppn = regs.PTEL.ppn;
-    utlb[i].sz = static_cast<u8>((regs.PTEL.sz_b << 1) | regs.PTEL.sz_a);
-    utlb[i].pr = static_cast<u8>(regs.PTEL.pr);
-    utlb[i].v = static_cast<u8>(regs.PTEL.v);
-    utlb[i].sh = static_cast<u8>(regs.PTEL.sh);
-    utlb[i].d = static_cast<u8>(regs.PTEL.d);
-    utlb[i].c = static_cast<u8>(regs.PTEL.c);
+    u32 slot = regs.MMUCR.urc & 0x3F;
+    utlb_entry ldtlb_old = utlb[slot];
+    utlb[slot].vpn = regs.PTEH.vpn;
+    utlb[slot].asid = regs.PTEH.asid;
+    utlb[slot].ppn = regs.PTEL.ppn;
+    utlb[slot].sz = static_cast<u8>((regs.PTEL.sz_b << 1) | regs.PTEL.sz_a);
+    utlb[slot].pr = static_cast<u8>(regs.PTEL.pr);
+    utlb[slot].v = static_cast<u8>(regs.PTEL.v);
+    utlb[slot].sh = static_cast<u8>(regs.PTEL.sh);
+    utlb[slot].d = static_cast<u8>(regs.PTEL.d);
+    utlb[slot].c = static_cast<u8>(regs.PTEL.c);
 #if DC_BRANCH_STATS
-    branch_stats_tlb_load(utlb[i].sz, static_cast<u8>(utlb[i].asid));
+    branch_stats_tlb_load(utlb[slot].sz, static_cast<u8>(utlb[slot].asid));
 #endif
-    utlb[i].wt = static_cast<u8>(regs.PTEL.wt);
+    utlb[slot].wt = static_cast<u8>(regs.PTEL.wt);
     if (!regs.PTEL.v) {
         tlb_bump_epoch_noflush();
         if (ldtlb_old.v) win_unmap_entry(ldtlb_old);
         win_unmap((regs.PTEH.vpn << 10) & ~(mmu_max_pgbytes - 1), mmu_max_pgbytes);
     } else if (mmu_premap) {
-        win_premap_entry(utlb[i]);
+        win_premap_entry(utlb[slot]);
     }
 }
 
@@ -202,65 +202,65 @@ void core::onchip_write(u32 addr, u8 sz, u64 val, bool *success) {
         return;
     }
     if ((up_addr >= 0xF2000000) && (up_addr <= 0xF2FFFFFF)) {
-        auto &t = itlb[(up_addr >> 8) & 3];
-        t.vpn = static_cast<u32>(val >> 10);
-        t.v = static_cast<u8>((val >> 8) & 1);
-        t.asid = static_cast<u32>(val & 0xFF);
+        auto &entry = itlb[(up_addr >> 8) & 3];
+        entry.vpn = static_cast<u32>(val >> 10);
+        entry.v = static_cast<u8>((val >> 8) & 1);
+        entry.asid = static_cast<u32>(val & 0xFF);
         return;
     }
     if ((up_addr >= 0xF3000000) && (up_addr <= 0xF3FFFFFF)) {
-        auto &t = itlb[(up_addr >> 8) & 3];
-        t.ppn = static_cast<u32>((val >> 10) & 0x7FFFF);
-        t.v = static_cast<u8>((val >> 8) & 1);
-        t.sz = static_cast<u8>((((val >> 7) & 1) << 1) | ((val >> 4) & 1));
-        t.pr = static_cast<u8>((val >> 5) & 3);
-        t.c = static_cast<u8>((val >> 3) & 1);
-        t.d = static_cast<u8>((val >> 2) & 1);
-        t.sh = static_cast<u8>((val >> 1) & 1);
-        t.wt = static_cast<u8>(val & 1);
+        auto &entry = itlb[(up_addr >> 8) & 3];
+        entry.ppn = static_cast<u32>((val >> 10) & 0x7FFFF);
+        entry.v = static_cast<u8>((val >> 8) & 1);
+        entry.sz = static_cast<u8>((((val >> 7) & 1) << 1) | ((val >> 4) & 1));
+        entry.pr = static_cast<u8>((val >> 5) & 3);
+        entry.c = static_cast<u8>((val >> 3) & 1);
+        entry.d = static_cast<u8>((val >> 2) & 1);
+        entry.sh = static_cast<u8>((val >> 1) & 1);
+        entry.wt = static_cast<u8>(val & 1);
         return;
     }
     if ((up_addr >= 0xF6000000) && (up_addr <= 0xF6FFFFFF)) { // UTLB address array: VPN[31:10] D[9] V[8] ASID[7:0]
         tlb_bump_epoch_noflush();
         u32 vpn = static_cast<u32>(val >> 10);
         if (up_addr & 0x80u) { // A=1: associative write -- find entries matching VPN+PTEH.ASID, write D/V only
-            static const u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
-            for (auto &e : utlb) if (e.v && (((vpn << 10) & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3]))
+            static const u32 offset_masks[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
+            for (auto &e : utlb) if (e.v && (((vpn << 10) & ~offset_masks[e.sz & 3]) == ((e.vpn << 10) & ~offset_masks[e.sz & 3]))
                                           && (e.sh || e.asid == regs.PTEH.asid)) {
                 win_unmap_entry(e);
                 e.d = static_cast<u8>((val >> 9) & 1);
                 e.v = static_cast<u8>((val >> 8) & 1);
             }
-            for (auto &e : itlb) if (e.v && (((vpn << 10) & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3]))) e.v = static_cast<u8>((val >> 8) & 1);
+            for (auto &e : itlb) if (e.v && (((vpn << 10) & ~offset_masks[e.sz & 3]) == ((e.vpn << 10) & ~offset_masks[e.sz & 3]))) e.v = static_cast<u8>((val >> 8) & 1);
             win_unmap((vpn << 10) & ~(mmu_max_pgbytes - 1), mmu_max_pgbytes);
             return;
         }
-        u32 i = (up_addr >> 8) & 0x3F; // A=0: indexed write; writes only this UTLB slot, does NOT touch the ITLB
-        if (utlb[i].v) win_unmap_entry(utlb[i]);
-        utlb_vpn[i] = val >> 10;
-        utlb[i].vpn = vpn;
-        utlb[i].asid = static_cast<u32>(val & 0xFF);
-        utlb[i].d = static_cast<u8>((val >> 9) & 1);
-        utlb[i].v = static_cast<u8>((val >> 8) & 1);
+        u32 slot = (up_addr >> 8) & 0x3F; // A=0: indexed write; writes only this UTLB slot, does NOT touch the ITLB
+        if (utlb[slot].v) win_unmap_entry(utlb[slot]);
+        utlb_vpn[slot] = val >> 10;
+        utlb[slot].vpn = vpn;
+        utlb[slot].asid = static_cast<u32>(val & 0xFF);
+        utlb[slot].d = static_cast<u8>((val >> 9) & 1);
+        utlb[slot].v = static_cast<u8>((val >> 8) & 1);
         win_unmap((vpn << 10) & ~(mmu_max_pgbytes - 1), mmu_max_pgbytes);
         return;
     }
     if ((up_addr >= 0xF7000000) && (up_addr <= 0xF7FFFFFF)) {
         tlb_bump_epoch_noflush();
         if ((up_addr & 0x00800000) == 0) { // data array 1: same field layout as PTEL
-            u32 i = (addr >> 8) & 0x3F;
-            if (utlb[i].v) win_unmap_entry(utlb[i]);
-            utlb[i].ppn = static_cast<u32>((val >> 10) & 0x7FFFF);
-            utlb[i].wt = static_cast<u8>(val & 1);
-            utlb[i].sh = static_cast<u8>((val >> 1) & 1);
-            utlb[i].d = static_cast<u8>((val >> 2) & 1);
-            utlb[i].c = static_cast<u8>((val >> 3) & 1);
-            utlb[i].sz = static_cast<u8>((((val >> 7) & 1) << 1) | ((val >> 4) & 1)); // sz_b:sz_a
-            utlb[i].pr = static_cast<u8>((val >> 5) & 3);
-            utlb[i].v = static_cast<u8>((val >> 8) & 1);
-            update_sq_remap(utlb_vpn[i], (val >> 10) & 0x7FFFF);
+            u32 slot = (addr >> 8) & 0x3F;
+            if (utlb[slot].v) win_unmap_entry(utlb[slot]);
+            utlb[slot].ppn = static_cast<u32>((val >> 10) & 0x7FFFF);
+            utlb[slot].wt = static_cast<u8>(val & 1);
+            utlb[slot].sh = static_cast<u8>((val >> 1) & 1);
+            utlb[slot].d = static_cast<u8>((val >> 2) & 1);
+            utlb[slot].c = static_cast<u8>((val >> 3) & 1);
+            utlb[slot].sz = static_cast<u8>((((val >> 7) & 1) << 1) | ((val >> 4) & 1)); // sz_b:sz_a
+            utlb[slot].pr = static_cast<u8>((val >> 5) & 3);
+            utlb[slot].v = static_cast<u8>((val >> 8) & 1);
+            update_sq_remap(utlb_vpn[slot], (val >> 10) & 0x7FFFF);
 #if DC_BRANCH_STATS
-            branch_stats_tlb_load(utlb[i].sz, static_cast<u8>(utlb[i].asid));
+            branch_stats_tlb_load(utlb[slot].sz, static_cast<u8>(utlb[slot].asid));
 #endif
         }
         return;
@@ -298,25 +298,25 @@ void core::onchip_write(u32 addr, u8 sz, u64 val, bool *success) {
                 tlb_bump_epoch();
 #if DC_PTCOUNT
                 if (ram_base && regs.MMUCR.at) {
-                    auto rd = [&](u32 a) -> u32 { return *reinterpret_cast<const u32 *>(ram_at(a)); };
-                    u64 h = 1469598103934665603ull;
+                    auto read_ram32 = [&](u32 guest_addr) -> u32 { return *reinterpret_cast<const u32 *>(ram_at(guest_addr)); };
+                    u64 table_hash = 1469598103934665603ull;
                     for (u32 l1 = 0; l1 < 128; l1++) {
-                        u32 group = rd(regs.TTB + (l1 << 2));
+                        u32 group = read_ram32(regs.TTB + (l1 << 2));
                         if (!group) continue;
                         for (u32 l2 = 0; l2 < 512; l2++) {
-                            u32 ptab = rd(group + (l2 << 2));
-                            if (!(ptab & 0x8000'0000u)) continue;
+                            u32 page_table = read_ram32(group + (l2 << 2));
+                            if (!(page_table & 0x8000'0000u)) continue;
                             for (u32 l3 = 0; l3 < 16; l3++) {
-                                u32 pte = rd(ptab + 12u + (l3 << 2));
+                                u32 pte = read_ram32(page_table + 12u + (l3 << 2));
                                 if (!pte) continue;
                                 u32 ptel = (pte - 1u) & 0x1FFFFDFFu;
                                 if (!((ptel >> 8) & 1)) continue; // V bit
                                 g_ptcfg.note_sz((((ptel >> 7) & 1) << 1) | ((ptel >> 4) & 1)); // SZ: 0=1KB 1=4KB 2=64KB 3=1MB
-                                h = (h ^ (((u64)l1 << 40) ^ ((u64)l2 << 24) ^ ((u64)l3 << 16) ^ pte)) * 1099511628211ull;
+                                table_hash = (table_hash ^ (((u64)l1 << 40) ^ ((u64)l2 << 24) ^ ((u64)l3 << 16) ^ pte)) * 1099511628211ull;
                             }
                         }
                     }
-                    g_ptcfg.note_content(h);
+                    g_ptcfg.note_content(table_hash);
                 }
 #endif
             }

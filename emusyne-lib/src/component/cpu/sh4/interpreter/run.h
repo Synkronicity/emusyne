@@ -30,64 +30,64 @@ namespace SH4 {
     {
 #if DC_WINCE_DBGMSG
         if (regs.PC == 0x8c023510u) {
-            auto pxl = [&](u32 va) -> u32 {
+            auto peek_translate = [&](u32 va) -> u32 {
                 if (!regs.MMUCR.at) return va;
                 if (!((va < 0x80000000u) || ((va & 0xE0000000u) == 0xC0000000u))) return va;
-                static const u32 om4[4] = {0x3FF, 0xFFF, 0xFFFF, 0xFFFFF};
+                static const u32 offset_masks[4] = {0x3FF, 0xFFF, 0xFFFF, 0xFFFFF};
                 u32 asid = regs.PTEH.asid;
                 for (i32 i = 0; i < 64; i++) {
-                    const auto &e = utlb[i];
-                    if (!e.v) continue;
-                    u32 om = om4[e.sz & 3];
-                    if ((va & ~om) != ((e.vpn << 10) & ~om)) continue;
-                    if (!(e.sh || e.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) continue;
-                    return ((e.ppn << 10) & ~om) | (va & om);
+                    const auto &entry = utlb[i];
+                    if (!entry.v) continue;
+                    u32 offset_mask = offset_masks[entry.sz & 3];
+                    if ((va & ~offset_mask) != ((entry.vpn << 10) & ~offset_mask)) continue;
+                    if (!(entry.sh || entry.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) continue;
+                    return ((entry.ppn << 10) & ~offset_mask) | (va & offset_mask);
                 }
                 return 0;
             };
             char buf[256];
-            i32 n = 0;
-            u32 p = regs.R[4];
+            i32 length = 0;
+            u32 string_va = regs.R[4];
             for (i32 k = 0; k < 255; k++) {
-                u32 ro = pxl(p + k * 2) & 0xFFFFFF;
-                u32 c = (ram_base && ro < 0x1000000) ? *reinterpret_cast<u16 *>(ram_at(ro)) : 0;
-                if (!c) break;
-                buf[n++] = (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '.';
+                u32 ram_off = peek_translate(string_va + k * 2) & 0xFFFFFF;
+                u32 code_unit = (ram_base && ram_off < 0x1000000) ? *reinterpret_cast<u16 *>(ram_at(ram_off)) : 0;
+                if (!code_unit) break;
+                buf[length++] = (code_unit >= 0x20 && code_unit < 0x7f) ? static_cast<char>(code_unit) : '.';
             }
-            buf[n] = 0;
+            buf[length] = 0;
             printf("[WinCE] %s\n", buf);
         }
 #endif
-        u32 fva = regs.PC;
+        u32 fetch_addr = regs.PC;
         // Instruction Address Error is a pre-translation check on real SH4: an odd PC,
         // or a P4 fetch, traps to VBR+0x100 regardless of MMU state.
-        if ((fva & 1u) || ((fva >> 29) == 7u)) {
-            regs.PTEH.vpn = fva >> 10;
-            regs.TEA = fva;
-            regs.PC = fva;
+        if ((fetch_addr & 1u) || ((fetch_addr >> 29) == 7u)) {
+            regs.PTEH.vpn = fetch_addr >> 10;
+            regs.TEA = fetch_addr;
+            regs.PC = fetch_addr;
             mmu_iaderr_count++;
             raise_exception(0x0E0u, 0x100u);
             if (is_delay_slot) block_abort = true;
             return;
         }
-        if (mmu_needed_at_fetch(fva) && !is_delay_slot) {
+        if (mmu_needed_at_fetch(fetch_addr) && !is_delay_slot) {
             enable_mmu_runtime();
             return;
         }
         if (mmu_on) {
 #if DC_LOCKSTEP_DIAG
-            if (tlb_diag && tlb_diag_disp) fprintf(tlb_diag, "D f %08x\n", fva);
+            if (tlb_diag && tlb_diag_disp) fprintf(tlb_diag, "D f %08x\n", fetch_addr);
 #endif
-            fva = translate_slow<false, true>(fva, fva);
-            if (!fva) {
+            fetch_addr = translate_slow<false, true>(fetch_addr, fetch_addr);
+            if (!fetch_addr) {
                 if (is_delay_slot) block_abort = true;
                 return;
             }
         }
-        u32 pa = fva & 0x1FFF'FFFF;
+        u32 pa = fetch_addr & 0x1FFF'FFFF;
         u32 opcode = (ram_base && (pa - 0x0C00'0000) < 0x0200'0000)
                      ? *reinterpret_cast<u16 *>(ram_at(pa))
-                     : fetch_ins(mptr, fva);
+                     : fetch_ins(mptr, fetch_addr);
 
         if (timing_model) {
             if (is_delay_slot && cached_mode) {

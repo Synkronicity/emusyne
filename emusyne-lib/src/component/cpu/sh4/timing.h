@@ -16,22 +16,22 @@ inline void sh4_timing_build() {
     static bool built = false;
     if (built) return;
     built = true;
-    auto apply = [](u16 *t, const sh4_timing_row &r) {
+    auto apply = [](u16 *attrs, const sh4_timing_row &row) {
         u32 mask = 0, val = 0;
         for (u32 i = 0; i < 16; i++) {
-            char ch = r.pattern[i];
+            char pattern_char = row.pattern[i];
             u32 bit = 15 - i;
-            if (ch == '0' || ch == '1') {
+            if (pattern_char == '0' || pattern_char == '1') {
                 mask |= 1u << bit;
-                if (ch == '1') val |= 1u << bit;
+                if (pattern_char == '1') val |= 1u << bit;
             }
         }
-        u16 packed = static_cast<u16>(r.issue | (r.group << 8) | (r.is_mem << 11));
+        u16 packed = static_cast<u16>(row.issue | (row.group << 8) | (row.is_mem << 11));
         for (u32 op = 0; op < 65536; op++)
-            if ((op & mask) == val) t[op] = packed;
+            if ((op & mask) == val) attrs[op] = packed;
     };
-    u16 dflt = 1 | (SH4_TG_CO << 8);
-    for (u32 op = 0; op < 65536; op++) sh4_timing_attr[0][op] = dflt;
+    u16 default_attrs = 1 | (SH4_TG_CO << 8);
+    for (u32 op = 0; op < 65536; op++) sh4_timing_attr[0][op] = default_attrs;
     for (const auto &r : sh4_timing_rows) apply(sh4_timing_attr[0], r);
     for (u32 s = 1; s < 4; s++) memcpy(sh4_timing_attr[s], sh4_timing_attr[0], sizeof sh4_timing_attr[0]);
     for (const auto &o : sh4_timing_ovrs) apply(sh4_timing_attr[o.szpr], o.row);
@@ -50,27 +50,27 @@ struct sh4_timing_state {
     }
 
     u32 step(u16 attrs, bool mmu) {
-        u32 cyc = 0, unit = (attrs >> 8) & 7;
+        u32 cycles = 0, unit = (attrs >> 8) & 7;
         if ((attrs >> 11) & 1 && memops < SH4_TIMING_MEMOPS_CAP) {
             memops++;
-            cyc += sh4_timing_mem_cost(mmu);
+            cycles += sh4_timing_mem_cost(mmu);
         }
         if (last_unit == SH4_TG_CO || unit == SH4_TG_CO || (last_unit == unit && unit != SH4_TG_MT)) {
             last_unit = static_cast<u8>(unit);
-            cyc += attrs & 0xFF;
+            cycles += attrs & 0xFF;
         } else {
             last_unit = SH4_TG_CO;
         }
-        return cyc;
+        return cycles;
     }
 };
 
-inline u32 sh4_timing_block_cycles(const u16 *ops, u32 n, u8 slice, bool mmu) {
-    sh4_timing_state st;
-    const u16 *tab = sh4_timing_attr[slice & 3];
-    u32 cyc = 0;
-    for (u32 i = 0; i < n; i++) cyc += st.step(tab[ops[i]], mmu);
-    return cyc ? cyc : 1;
+inline u32 sh4_timing_block_cycles(const u16 *ops, u32 count, u8 slice, bool mmu) {
+    sh4_timing_state timing;
+    const u16 *timing_attrs = sh4_timing_attr[slice & 3];
+    u32 cycles = 0;
+    for (u32 i = 0; i < count; i++) cycles += timing.step(timing_attrs[ops[i]], mmu);
+    return cycles ? cycles : 1;
 }
 
 } // namespace SH4

@@ -30,9 +30,9 @@ SH4ins(LDCMSR) {
 #if DC_DIAG
     cpu->dbg_ldcsr_count++;
 #endif
-    u32 r = READ32(RM) & 0x700083F3;
+    u32 new_sr = READ32(RM) & 0x700083F3;
     RM += 4;
-    cpu->sr_write(r);
+    cpu->sr_write(new_sr);
    PCinc;
     cpu->irq_recheck();
     DISPATCH_NEXT;
@@ -206,7 +206,7 @@ SH4ins(PREF) {
     u32 addr = RN;
     if ((addr & 0xEC000000) == 0xE0000000) {
         u32 sq = (addr >> 5) & 1;
-        bool mp = cpu->mmio_probe;
+        bool saved_probe = cpu->mmio_probe;
         cpu->mmio_probe = false;
 #if DC_DIAG
 #if DC_DIAG
@@ -233,7 +233,7 @@ SH4ins(PREF) {
                 cpu->sq_flush[sq](cpu->mptr, naddr, cpu->SQ[sq]);
             else for (u32 i = 0; i < 8; i++) WRITE32(naddr + (i << 2), *reinterpret_cast<u32 *>(&cpu->SQ[sq][i << 2]));
         }
-        cpu->mmio_probe = mp;
+        cpu->mmio_probe = saved_probe;
     }
     PCinc;
     DISPATCH_NEXT;

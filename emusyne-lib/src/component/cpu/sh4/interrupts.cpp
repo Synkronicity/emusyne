@@ -48,8 +48,8 @@ void core::raise_exception(u32 expevt, u32 vector_offset)
     if (expevt == 0x800u) {
         {
             dbg_fd800++;
-            static std::unordered_set<u32> pcs;
-            if (pcs.insert(regs.PC).second) dbg_fd800_pcs = pcs.size();
+            static std::unordered_set<u32> seen_pcs;
+            if (seen_pcs.insert(regs.PC).second) dbg_fd800_pcs = seen_pcs.size();
             if ((dbg_fd800 & 0x3FF) == 1) fprintf(stderr, "[fd-count] 0x800 raises=%llu distinct-PCs=%llu arms=%llu traps=%llu divert-ins=%llu (pc=%08x)\n",
                         (unsigned long long)dbg_fd800, (unsigned long long)dbg_fd800_pcs,
                         (unsigned long long)dbg_fd_windows, (unsigned long long)dbg_fd_traps,
@@ -119,22 +119,22 @@ void core::select_debug_handlers(bool do_debug)
 }
 
 // -1 if we're good. 0 if we're bad. +1 if we need to swap
-static int compare_sh4i(const void *a, const void *b)
+static int compare_sh4i(const void *lhs, const void *rhs)
 {
-    auto *p1 = static_cast<const IRQ_SOURCE *>(a);
-    auto *p2 = static_cast<const IRQ_SOURCE *>(b);
-    if (p1->priority > p2->priority) return -1;
-    if (p1->priority == p2->priority) {
-        if (p1->sub_priority > p2->sub_priority) return -1;
-        if (p1->sub_priority == p2->sub_priority) return 0;
+    auto *left = static_cast<const IRQ_SOURCE *>(lhs);
+    auto *right = static_cast<const IRQ_SOURCE *>(rhs);
+    if (left->priority > right->priority) return -1;
+    if (left->priority == right->priority) {
+        if (left->sub_priority > right->sub_priority) return -1;
+        if (left->sub_priority == right->sub_priority) return 0;
         return 1;
     }
     return 1;
 }
 
-    static void bubble_sort(void *ptrs[], u8 sz, int (*compare_func)(const void *a, const void *b))
+    static void bubble_sort(void *ptrs[], u8 count, int (*compare_func)(const void *lhs, const void *rhs))
 {
-    if (sz < 2) return;
+    if (count < 2) return;
 
     bool swapped;
     void *ptr_tmp;
@@ -142,7 +142,7 @@ static int compare_sh4i(const void *a, const void *b)
     do {
         swapped = false;
 
-        const u32 limit = static_cast<u32>(sz) - 1;
+        const u32 limit = static_cast<u32>(count) - 1;
         for (u32 i = 0; i < limit; i++) {
             if (compare_func(ptrs[i], ptrs[i + 1]) > 0) {
                 ptr_tmp = ptrs[i];

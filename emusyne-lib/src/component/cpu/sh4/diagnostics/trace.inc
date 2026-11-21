@@ -5,8 +5,8 @@ void core::trace_format(ins_t *ins) {
     }
     if (do_dbglog) {
         trace.str.quickempty();
-        dbglog_view *dv = dbg.dvptr;
-        dv->add_printf(dbg.dv_id, *trace.cycles, DBGLS_TRACE, "%08x  %s", regs.PC, disassembled[SH4_decoded_index][ins->opcode]);
+        dbglog_view *log_view = dbg.dvptr;
+        log_view->add_printf(dbg.dv_id, *trace.cycles, DBGLS_TRACE, "%08x  %s", regs.PC, disassembled[SH4_decoded_index][ins->opcode]);
         bool spaces_needed = false;
         if (ins->Rn < 16) {
             spaces_needed = true;
@@ -19,7 +19,7 @@ void core::trace_format(ins_t *ins) {
         }
         if (spaces_needed) trace.str.sprintf("  ");
         trace.str.sprintf("IMASK:%x  HIGHEST:%x  T:%d", regs.SR.IMASK, interrupt_highest_priority, regs.SR.T);
-        dv->extra_printf("%s", trace.str.ptr);
+        log_view->extra_printf("%s", trace.str.ptr);
     }
 }
 

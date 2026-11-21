@@ -26,9 +26,9 @@ SH4ins(ADDC) {
 
 SH4ins(ADDV) {
     // Thanks Reicast!
-    i64 br = static_cast<i64>(static_cast<i32>(RN)) + static_cast<i64>(static_cast<i32>(RM));
+    i64 wide_sum = static_cast<i64>(static_cast<i32>(RN)) + static_cast<i64>(static_cast<i32>(RM));
 
-    cpu->regs.SR.T = (br >= 0x80000000) || (br < static_cast<i64>(0xFFFFFFFF80000000u));
+    cpu->regs.SR.T = (wide_sum >= 0x80000000) || (wide_sum < static_cast<i64>(0xFFFFFFFF80000000u));
 
     RN += RM;
 
@@ -85,8 +85,8 @@ SH4ins(CMPPZ) {
 }
 
 SH4ins(CMPSTR) {
-    u32 r = RN ^ RM;
-    cpu->regs.SR.T = (!(r & 0xFF000000)) || (!(r & 0xFF0000)) || (!(r & 0xFF00)) || (!(r & 0xFF));
+    u32 differing_bits = RN ^ RM;
+    cpu->regs.SR.T = (!(differing_bits & 0xFF000000)) || (!(differing_bits & 0xFF0000)) || (!(differing_bits & 0xFF00)) || (!(differing_bits & 0xFF));
     PCinc;
     DISPATCH_NEXT;
 }
@@ -159,9 +159,9 @@ SH4ins(DIV1) {
 SH4ins(DMULS) {
     const i64 rn = static_cast<i64>(static_cast<i32>(RN));
     const i64 rm = static_cast<i64>(static_cast<i32>(RM));
-    const i64 r = rn * rm;
-    cpu->regs.MACH = static_cast<u32>(r >> 32);
-    cpu->regs.MACL = static_cast<u32>(r & 0xFFFFFFFF);
+    const i64 product = rn * rm;
+    cpu->regs.MACH = static_cast<u32>(product >> 32);
+    cpu->regs.MACL = static_cast<u32>(product & 0xFFFFFFFF);
     PCinc;
     DISPATCH_NEXT;
 }
@@ -170,9 +170,9 @@ SH4ins(DMULU) {
     // TODO: this appears correct...but...maybe try weird sh4-instrs version?
     u64 n = RN;
     u64 m = RM;
-    u64 r = n * m;
-    cpu->regs.MACH = ((r >> 32) & 0xFFFFFFFF);
-    cpu->regs.MACL = r & 0xFFFFFFFF;
+    u64 product = n * m;
+    cpu->regs.MACH = ((product >> 32) & 0xFFFFFFFF);
+    cpu->regs.MACL = product & 0xFFFFFFFF;
     PCinc;
     DISPATCH_NEXT;
 }
@@ -216,9 +216,9 @@ SH4ins(MACL) {
     RM += 4;
     RN += 4;
     i64 mac = (static_cast<i64>(cpu->regs.MACH) << 32) | cpu->regs.MACL;
-    i64 r = (rn * rm) + mac;
-    cpu->regs.MACH = (r >> 32);
-    cpu->regs.MACL = (r & 0xFFFFFFFF);
+    i64 result = (rn * rm) + mac;
+    cpu->regs.MACH = (result >> 32);
+    cpu->regs.MACL = (result & 0xFFFFFFFF);
     PCinc;
     DISPATCH_NEXT;
 }
@@ -229,9 +229,9 @@ SH4ins(MACW) {
     RN += 2;
     RM += 2;
     i64 mac = (static_cast<i64>(cpu->regs.MACH) << 32) | cpu->regs.MACL;
-    i64 r = (rn * rm) + mac;
-    cpu->regs.MACH = static_cast<u32>(static_cast<i32>(r >> 32));
-    cpu->regs.MACL = static_cast<u32>(static_cast<i32>(r & 0xFFFFFFFF));
+    i64 result = (rn * rm) + mac;
+    cpu->regs.MACH = static_cast<u32>(static_cast<i32>(result >> 32));
+    cpu->regs.MACL = static_cast<u32>(static_cast<i32>(result & 0xFFFFFFFF));
     PCinc;
     DISPATCH_NEXT;
 }
@@ -291,9 +291,9 @@ SH4ins(SUBC) {
 }
 
 SH4ins(SUBV) {
-    i64 br = static_cast<i64>(static_cast<i32>(RN)) - static_cast<i64>(static_cast<i32>(RM));
+    i64 wide_difference = static_cast<i64>(static_cast<i32>(RN)) - static_cast<i64>(static_cast<i32>(RM));
 
-    cpu->regs.SR.T = (br >= 0x80000000) || (br < static_cast<i64>(0xFFFFFFFF80000000u));
+    cpu->regs.SR.T = (wide_difference >= 0x80000000) || (wide_difference < static_cast<i64>(0xFFFFFFFF80000000u));
     RN -= RM;
 
     PCinc;

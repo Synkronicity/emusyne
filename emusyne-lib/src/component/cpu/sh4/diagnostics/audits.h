@@ -29,9 +29,9 @@ struct sh4_bake_audit_t {
     [[gnu::always_inline]] inline void on_store(u32 off) {
         stores++;
         for (i32 i = 0; i < 3; i++) {
-            u32 g = (off & 0xFF'FFFF) >> SHIFT[i];
-            if (st[i][g] == 1) {
-                st[i][g] = 2;
+            u32 page = (off & 0xFF'FFFF) >> SHIFT[i];
+            if (st[i][page] == 1) {
+                st[i][page] = 2;
                 faults[i]++;
             }
         }
@@ -39,9 +39,9 @@ struct sh4_bake_audit_t {
 
     [[gnu::always_inline]] inline void on_lit_exec(u32 off) {
         for (i32 i = 0; i < 3; i++) {
-            u32 g = (off & 0xFF'FFFF) >> SHIFT[i];
-            if (st[i][g] == 1) lit_clean[i]++;
-            else if (st[i][g] == 2) lit_broken[i]++;
+            u32 page = (off & 0xFF'FFFF) >> SHIFT[i];
+            if (st[i][page] == 1) lit_clean[i]++;
+            else if (st[i][page] == 2) lit_broken[i]++;
             else lit_pre[i]++;
         }
     }
@@ -49,17 +49,17 @@ struct sh4_bake_audit_t {
     void report() const {
         fprintf(stderr, "\n[bake-audit] hot_blocks=%llu lit_sites=%llu ram_stores=%llu\n",
                 (unsigned long long)hot_blocks, (unsigned long long)lit_sites, (unsigned long long)stores);
-        static const char *nm[3] = {"4K", "16K", "64K"};
+        static const char *size_names[3] = {"4K", "16K", "64K"};
         for (i32 i = 0; i < 3; i++) {
-            u64 c = lit_clean[i], b = lit_broken[i];
-            u32 np = 0, nb = 0;
+            u64 clean = lit_clean[i], broken = lit_broken[i];
+            u32 protected_pages = 0, broken_pages = 0;
             for (u32 g = 0; g < (0x0100'0000u >> SHIFT[i]); g++) {
-                np += st[i][g] == 1;
-                nb += st[i][g] == 2;
+                protected_pages += st[i][g] == 1;
+                broken_pages += st[i][g] == 2;
             }
             fprintf(stderr, "[bake-audit] %-3s: lit-exec clean=%llu broken=%llu prewarm=%llu -> bakeable %.2f%% | faults=%llu | pages protected=%u broken=%u\n",
-                    nm[i], (unsigned long long)c, (unsigned long long)b, (unsigned long long)lit_pre[i],
-                    (c + b) ? 100.0 * c / (c + b) : 0.0, (unsigned long long)faults[i], np, nb);
+                    size_names[i], (unsigned long long)clean, (unsigned long long)broken, (unsigned long long)lit_pre[i],
+                    (clean + broken) ? 100.0 * clean / (clean + broken) : 0.0, (unsigned long long)faults[i], protected_pages, broken_pages);
         }
     }
 
@@ -91,16 +91,16 @@ inline sh4_mmu_lit_audit_t g_mmu_lit_audit;
 struct sh4_hl_audit_t {
     u64 exits[3]{}, static_edge[3]{}, hit[3]{};
     void report() const {
-        static const char *nm[3] = {"?", "uncond", "cond"};
-        u64 te = exits[1] + exits[2], th = hit[1] + hit[2];
+        static const char *kind_names[3] = {"?", "uncond", "cond"};
+        u64 total_exits = exits[1] + exits[2], total_hits = hit[1] + hit[2];
         for (i32 k = 1; k <= 2; k++) {
-            u64 e = exits[k];
-            if (!e) continue;
+            u64 kind_exits = exits[k];
+            if (!kind_exits) continue;
             fprintf(stderr, "[hl-audit] %-6s exits=%lluM  static-edge=%.1f%%  target-JIT'd (hit ceiling)=%.1f%%\n",
-                nm[k], (unsigned long long)(e / 1000000), 100.0 * static_edge[k] / e, 100.0 * hit[k] / e);
+                kind_names[k], (unsigned long long)(kind_exits / 1000000), 100.0 * static_edge[k] / kind_exits, 100.0 * hit[k] / kind_exits);
         }
-        if (te) fprintf(stderr, "[hl-audit] TOTAL static-terminal exits=%lluM  overall hit ceiling=%.1f%%  (uncond=%.0f%% of exits, cond=%.0f%%)\n",
-            (unsigned long long)(te / 1000000), 100.0 * th / te, 100.0 * exits[1] / te, 100.0 * exits[2] / te);
+        if (total_exits) fprintf(stderr, "[hl-audit] TOTAL static-terminal exits=%lluM  overall hit ceiling=%.1f%%  (uncond=%.0f%% of exits, cond=%.0f%%)\n",
+            (unsigned long long)(total_exits / 1000000), 100.0 * total_hits / total_exits, 100.0 * exits[1] / total_exits, 100.0 * exits[2] / total_exits);
     }
 
     ~sh4_hl_audit_t() { report(); }
@@ -159,42 +159,42 @@ struct sh4_fpx_audit_t {
 };
 inline sh4_fpx_audit_t g_fpx_audit;
 // SZ=1 FMOVs with an odd reg designator address the back bank (XD).
-inline void sh4_fpx_scan_op(u16 op, u8 slice, u32 &rd, u32 &wr) {
-    if ((op & 0xF000) != 0xF000) return;
+inline void sh4_fpx_scan_op(u16 opcode, u8 slice, u32 &reads, u32 &writes) {
+    if ((opcode & 0xF000) != 0xF000) return;
     bool pr = slice & 1, sz = (slice >> 1) & 1;
-    u32 n = (op >> 8) & 0xF, m = (op >> 4) & 0xF, l4 = op & 0xF;
-    auto one = [](u32 r) { return 1u << r; };
-    auto pair = [](u32 r) { return 3u << (r & ~1u); };
-    auto arith = [&](u32 r) { return pr ? pair(r) : one(r); };
-    auto movw = [&](u32 r) { return sz ? ((r & 1) ? 0u : pair(r)) : one(r); }; // odd+SZ = XD (back bank)
-    switch (l4) {
-    case 0x0: case 0x1: case 0x2: case 0x3: rd |= arith(n) | arith(m); wr |= arith(n); return; // FADD/FSUB/FMUL/FDIV
-    case 0x4: case 0x5: rd |= arith(n) | arith(m); return; // FCMP
-    case 0x6: case 0x8: case 0x9: wr |= movw(n); return; // FMOV loads
-    case 0x7: case 0xA: case 0xB: rd |= movw(m); return; // FMOV stores
-    case 0xC: rd |= movw(m); wr |= movw(n); return; // FMOV reg,reg
-    case 0xE: rd |= one(0) | one(m) | one(n); wr |= one(n); return; // FMAC
+    u32 n = (opcode >> 8) & 0xF, m = (opcode >> 4) & 0xF, low_nibble = opcode & 0xF;
+    auto one = [](u32 reg) { return 1u << reg; };
+    auto pair = [](u32 reg) { return 3u << (reg & ~1u); };
+    auto arith = [&](u32 reg) { return pr ? pair(reg) : one(reg); };
+    auto fmov_regs = [&](u32 reg) { return sz ? ((reg & 1) ? 0u : pair(reg)) : one(reg); }; // odd+SZ = XD (back bank)
+    switch (low_nibble) {
+    case 0x0: case 0x1: case 0x2: case 0x3: reads |= arith(n) | arith(m); writes |= arith(n); return; // FADD/FSUB/FMUL/FDIV
+    case 0x4: case 0x5: reads |= arith(n) | arith(m); return; // FCMP
+    case 0x6: case 0x8: case 0x9: writes |= fmov_regs(n); return; // FMOV loads
+    case 0x7: case 0xA: case 0xB: reads |= fmov_regs(m); return; // FMOV stores
+    case 0xC: reads |= fmov_regs(m); writes |= fmov_regs(n); return; // FMOV reg,reg
+    case 0xE: reads |= one(0) | one(m) | one(n); writes |= one(n); return; // FMAC
     case 0xD:
-        switch ((op >> 4) & 0xF) {
-        case 0x0: wr |= one(n); return; // FSTS FPUL,FRn
-        case 0x1: rd |= one(n); return; // FLDS FRn,FPUL
-        case 0x2: wr |= arith(n); return; // FLOAT
-        case 0x3: rd |= arith(n); return; // FTRC
-        case 0x4: case 0x5: case 0x6: rd |= arith(n); wr |= arith(n); return; // FNEG/FABS/FSQRT
-        case 0x7: rd |= one(n); wr |= one(n); return; // FSRRA
-        case 0x8: case 0x9: wr |= one(n); return; // FLDI0/FLDI1
-        case 0xA: wr |= pair(n); return; // FCNVSD FPUL,DRn
-        case 0xB: rd |= pair(n); return; // FCNVDS DRn,FPUL
-        case 0xE: { u32 fn = n & 0xC, fm = (n & 3) << 2; rd |= (0xFu << fm) | (0xFu << fn); wr |= one(fn + 3); return; } // FIPR
+        switch ((opcode >> 4) & 0xF) {
+        case 0x0: writes |= one(n); return; // FSTS FPUL,FRn
+        case 0x1: reads |= one(n); return; // FLDS FRn,FPUL
+        case 0x2: writes |= arith(n); return; // FLOAT
+        case 0x3: reads |= arith(n); return; // FTRC
+        case 0x4: case 0x5: case 0x6: reads |= arith(n); writes |= arith(n); return; // FNEG/FABS/FSQRT
+        case 0x7: reads |= one(n); writes |= one(n); return; // FSRRA
+        case 0x8: case 0x9: writes |= one(n); return; // FLDI0/FLDI1
+        case 0xA: writes |= pair(n); return; // FCNVSD FPUL,DRn
+        case 0xB: reads |= pair(n); return; // FCNVDS DRn,FPUL
+        case 0xE: { u32 fvn_base = n & 0xC, fvm_base = (n & 3) << 2; reads |= (0xFu << fvm_base) | (0xFu << fvn_base); writes |= one(fvn_base + 3); return; } // FIPR
         case 0xF:
             if ((n & 3) == 1) { // FTRV: XMTRX = back bank
-                u32 fv = n & 0xC;
-                rd |= 0xFu << fv;
-                wr |= 0xFu << fv;
+                u32 fv_base = n & 0xC;
+                reads |= 0xFu << fv_base;
+                writes |= 0xFu << fv_base;
                 return;
             }
             if (!(n & 1)) { // FSCA FPUL,DRn
-                wr |= pair(n);
+                writes |= pair(n);
                 return;
             }
             return; // FRCHG/FSCHG/etc.
@@ -209,7 +209,7 @@ inline void sh4_fpx_scan_op(u16 op, u8 slice, u32 &rd, u32 &wr) {
 inline unsigned long long g_sh4p_ici = 0, g_sh4p_sq = 0, g_sh4p_ici_n = 0, g_sh4p_sq_n = 0, g_sh4p_t0 = 0;
 inline unsigned long long g_sh4p_refill = 0, g_sh4p_refill_n = 0;
 struct sh4prof_scope { unsigned long long *a, t0;
-    explicit sh4prof_scope(unsigned long long *x) : a(x), t0(emu_rdtsc()) {}
+    explicit sh4prof_scope(unsigned long long *accumulator) : a(accumulator), t0(emu_rdtsc()) {}
     ~sh4prof_scope() { *a += emu_rdtsc() - t0; } };
 #endif
 
@@ -217,13 +217,13 @@ struct sh4prof_scope { unsigned long long *a, t0;
 inline unsigned long long g_flat_sz[4] = {0, 0, 0, 0};
 inline unsigned long long g_flat_blk_total = 0, g_flat_blk_unsafe = 0;
 struct flatchk_dump { ~flatchk_dump() {
-    unsigned long long a = g_flat_sz[0] + g_flat_sz[1] + g_flat_sz[2] + g_flat_sz[3];
-    if (!a) a = 1;
+    unsigned long long accesses = g_flat_sz[0] + g_flat_sz[1] + g_flat_sz[2] + g_flat_sz[3];
+    if (!accesses) accesses = 1;
     fprintf(stderr, "[flatchk] ACCESSES by page size: 1KB=%.2f%% 4KB=%.2f%% 64KB=%.2f%% 1MB=%.2f%%  (n=%llu)\n",
-            100.0 * g_flat_sz[0] / a, 100.0 * g_flat_sz[1] / a, 100.0 * g_flat_sz[2] / a, 100.0 * g_flat_sz[3] / a, a);
-    unsigned long long b = g_flat_blk_total ? g_flat_blk_total : 1;
+            100.0 * g_flat_sz[0] / accesses, 100.0 * g_flat_sz[1] / accesses, 100.0 * g_flat_sz[2] / accesses, 100.0 * g_flat_sz[3] / accesses, accesses);
+    unsigned long long blocks = g_flat_blk_total ? g_flat_blk_total : 1;
     fprintf(stderr, "[flatchk] BLOCKS (hot/compiled): %llu total, %llu touched a 1KB page = %.2f%% big-page-unsafe\n",
-            g_flat_blk_total, g_flat_blk_unsafe, 100.0 * g_flat_blk_unsafe / b); } };
+            g_flat_blk_total, g_flat_blk_unsafe, 100.0 * g_flat_blk_unsafe / blocks); } };
 inline flatchk_dump g_flatchk_dump;
 #endif
 

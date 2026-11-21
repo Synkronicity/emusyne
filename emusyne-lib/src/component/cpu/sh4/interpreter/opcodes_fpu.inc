@@ -284,12 +284,12 @@ SH4ins(FIPR) {
         i64 m = (ins->Rm & 3) << 2;
         assert(ins->Rn < 4);
         assert(ins->Rm < 4);
-        f32 idp = static_cast<f32>(static_cast<f64>(fpFR(n + 0)) * static_cast<f64>(fpFR(m + 0)));
-        idp = static_cast<f32>(idp + static_cast<f64>(fpFR(n + 1)) * static_cast<f64>(fpFR(m + 1)));
-        idp = static_cast<f32>(idp + static_cast<f64>(fpFR(n + 2)) * static_cast<f64>(fpFR(m + 2)));
-        idp = static_cast<f32>(idp + static_cast<f64>(fpFR(n + 3)) * static_cast<f64>(fpFR(m + 3)));
+        f32 dot = static_cast<f32>(static_cast<f64>(fpFR(n + 0)) * static_cast<f64>(fpFR(m + 0)));
+        dot = static_cast<f32>(dot + static_cast<f64>(fpFR(n + 1)) * static_cast<f64>(fpFR(m + 1)));
+        dot = static_cast<f32>(dot + static_cast<f64>(fpFR(n + 2)) * static_cast<f64>(fpFR(m + 2)));
+        dot = static_cast<f32>(dot + static_cast<f64>(fpFR(n + 3)) * static_cast<f64>(fpFR(m + 3)));
 
-        fpFR(n + 3) = idp;
+        fpFR(n + 3) = dot;
     }
     // PR=1: FIPR has no double-precision form. Real SH7091 leaves both the FR and XF banks
     // untouched, a silent NOP, not an exception.

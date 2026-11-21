@@ -9,12 +9,12 @@ float sin_table[0x14000];
 
 void generate_fsca_table()
 {
-    float *p = reinterpret_cast<float *>(fsca_table_bin);
+    float *source = reinterpret_cast<float *>(fsca_table_bin);
     for (int i=0;i<0x10000;i++)
     {
         if (i<0x8000) {
-            sin_table[i] = *p;
-            p++;
+            sin_table[i] = *source;
+            source++;
         }
         else if (i==0x8000) sin_table[i]=0;
         else// if (i > 0x8000)

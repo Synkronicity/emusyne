@@ -37,19 +37,19 @@ struct ptcfg_tracker {
         }
     }
 
-    void note_content(u64 h) {
+    void note_content(u64 content_hash) {
         content_samples++;
-        content.insert(h);
+        content.insert(content_hash);
     }
 
-    void note_sz(u32 sz) { szhist[sz & 3]++; }
+    void note_sz(u32 size_code) { szhist[size_code & 3]++; }
     ~ptcfg_tracker() {
-        unsigned long long tot = szhist[0] + szhist[1] + szhist[2] + szhist[3];
-        if (!tot) tot = 1;
+        unsigned long long total = szhist[0] + szhist[1] + szhist[2] + szhist[3];
+        if (!total) total = 1;
         fprintf(stderr, "[ptcfg FINAL] events=%llu distinct: asid=%zu ttb=%zu (asid,ttb)=%zu | page-table content: %zu distinct states over %llu samples\n",
                 switches, asids.size(), ttbs.size(), pairs.size(), content.size(), content_samples);
         fprintf(stderr, "[ptsize] PTE page-size mix (last-epoch walks): 1KB=%.1f%% 4KB=%.1f%% 64KB=%.1f%% 1MB=%.1f%%  (n=%llu PTEs)\n",
-                100.0 * szhist[0] / tot, 100.0 * szhist[1] / tot, 100.0 * szhist[2] / tot, 100.0 * szhist[3] / tot, tot); }
+                100.0 * szhist[0] / total, 100.0 * szhist[1] / total, 100.0 * szhist[2] / total, 100.0 * szhist[3] / total, total); }
 };
 ptcfg_tracker g_ptcfg;
 }
@@ -76,17 +76,17 @@ struct bus_hist_t {
     u64 region[256];
     void note(u32 addr) {
         region[(addr >> 24) & 0xFF]++;
-        auto &e = slot[(addr >> 2) & 4095];
-        if (e.addr == addr) {
-            e.n++;
+        auto &entry = slot[(addr >> 2) & 4095];
+        if (entry.addr == addr) {
+            entry.n++;
             return;
         }
-        if (!e.n) {
-            e.addr = addr;
-            e.n = 1;
+        if (!entry.n) {
+            entry.addr = addr;
+            entry.n = 1;
             return;
         }
-        if (!--e.n) e.addr = addr;
+        if (!--entry.n) entry.addr = addr;
     }
 
     void report(const char *tag) {
@@ -95,14 +95,14 @@ struct bus_hist_t {
         fprintf(stderr, "\n[bus-hist %s] top:", tag);
         for (i32 k = 0; k < 12; k++) {
             u64 best = 0;
-            u32 bi = 0;
+            u32 best_index = 0;
             for (u32 i = 0; i < 4096; i++) if (slot[i].n > best) {
                 best = slot[i].n;
-                bi = i;
+                best_index = i;
             }
             if (!best) break;
-            fprintf(stderr, " %08x=%llu", slot[bi].addr, (unsigned long long)best);
-            slot[bi].n = 0;
+            fprintf(stderr, " %08x=%llu", slot[best_index].addr, (unsigned long long)best);
+            slot[best_index].n = 0;
         }
         fprintf(stderr, "\n");
     }
@@ -245,14 +245,14 @@ core::core(scheduler_t *scheduler_in, u64 *timer_cycles_in) :
     reset();
 }
 
-void core::set_async_workers(i32 n) {
+void core::set_async_workers(i32 worker_count) {
     if (!async_jit.running() && async_ctxs.empty()) return;
     bool was_running = async_jit.running();
     async_jit.stop();
     for (void *c : async_ctxs) {
-        auto *m = static_cast<sh4_mir *>(c);
-        m->finish();
-        delete m;
+        auto *mir_ctx = static_cast<sh4_mir *>(c);
+        mir_ctx->finish();
+        delete mir_ctx;
     }
     async_ctxs.clear();
     if (was_running) jit_full_flush();
@@ -260,54 +260,54 @@ void core::set_async_workers(i32 n) {
 
 #if SH4_REFINE_STATS
 void sh4_refine_ras(u32 kind, u32 value) {
-    auto &g = g_refine;
+    auto &stats = g_refine;
     if (kind == 0) {
-        g.ras_call++;
-        g.ras[g.ras_sp & 15] = value;
-        g.ras_sp++;
+        stats.ras_call++;
+        stats.ras[stats.ras_sp & 15] = value;
+        stats.ras_sp++;
         return;
     }
-    g.ras_ret++;
-    const u32 depth = g.ras_sp < 16 ? g.ras_sp : 16;
+    stats.ras_ret++;
+    const u32 depth = stats.ras_sp < 16 ? stats.ras_sp : 16;
     for (u32 d = 0; d < depth; d++)
-        if (g.ras[(g.ras_sp - 1 - d) & 15] == value) {
-            if (d == 0) g.ras_top++;
-            else g.ras_deep++;
-            g.ras_sp -= d + 1;
+        if (stats.ras[(stats.ras_sp - 1 - d) & 15] == value) {
+            if (d == 0) stats.ras_top++;
+            else stats.ras_deep++;
+            stats.ras_sp -= d + 1;
             return;
         }
-    g.ras_miss++;
+    stats.ras_miss++;
 }
 
 void sh4_refine_report() {
-    const auto &g = g_refine;
-    const auto pct = [](u64 a, u64 b) { return b ? 100.0 * static_cast<f64>(a) / static_cast<f64>(b) : 0.0; };
-    const u64 exits = g.exit_static + g.exit_cond + g.exit_rts + g.exit_indirect + g.exit_rte + g.exit_cut1k + g.exit_cap + g.exit_fall;
+    const auto &stats = g_refine;
+    const auto pct = [](u64 part, u64 whole) { return whole ? 100.0 * static_cast<f64>(part) / static_cast<f64>(whole) : 0.0; };
+    const u64 exits = stats.exit_static + stats.exit_cond + stats.exit_rts + stats.exit_indirect + stats.exit_rte + stats.exit_cut1k + stats.exit_cap + stats.exit_fall;
     fprintf(stderr, "[refine] compiled=%llu (demoted %llu, mmu %llu) | regions=%llu (%.2f segments each): internal edges %llu, exits %llu\n",
-            (unsigned long long)g.compiled.load(), (unsigned long long)g.compiled_demoted.load(), (unsigned long long)g.compiled_mmu.load(),
-            (unsigned long long)g.rgn_compiled.load(), g.rgn_compiled.load() ? (f64)g.rgn_segs.load() / (f64)g.rgn_compiled.load() : 0.0,
-            (unsigned long long)g.rgn_internal, (unsigned long long)g.rgn_external);
+            (unsigned long long)stats.compiled.load(), (unsigned long long)stats.compiled_demoted.load(), (unsigned long long)stats.compiled_mmu.load(),
+            (unsigned long long)stats.rgn_compiled.load(), stats.rgn_compiled.load() ? (f64)stats.rgn_segs.load() / (f64)stats.rgn_compiled.load() : 0.0,
+            (unsigned long long)stats.rgn_internal, (unsigned long long)stats.rgn_external);
     fprintf(stderr, "[refine] exits=%llu: static %.1f%% (in-page %.1f%%) cond %.1f%% (in-page %.1f%%) rts %.1f%% indirect %.1f%% "
                     "rte %.1f%% cut1k %.1f%% cap %.1f%% fall %.1f%%\n", (unsigned long long)exits,
-            pct(g.exit_static, exits), pct(g.exit_static_page, exits), pct(g.exit_cond, exits), pct(g.exit_cond_page, exits),
-            pct(g.exit_rts, exits), pct(g.exit_indirect, exits), pct(g.exit_rte, exits), pct(g.exit_cut1k, exits),
-            pct(g.exit_cap, exits), pct(g.exit_fall, exits));
-    const u64 cond_plain = g.exit_cond - g.exit_cond_delayed;
+            pct(stats.exit_static, exits), pct(stats.exit_static_page, exits), pct(stats.exit_cond, exits), pct(stats.exit_cond_page, exits),
+            pct(stats.exit_rts, exits), pct(stats.exit_indirect, exits), pct(stats.exit_rte, exits), pct(stats.exit_cut1k, exits),
+            pct(stats.exit_cap, exits), pct(stats.exit_fall, exits));
+    const u64 cond_plain = stats.exit_cond - stats.exit_cond_delayed;
     fprintf(stderr, "[refine] cond: plain BT/BF %llu (taken %.1f%%, backward in-page target %.1f%%) | BT/S BF/S %llu (taken %.1f%%)\n",
-            (unsigned long long)cond_plain, pct(g.exit_cond_taken, cond_plain), pct(g.exit_cond_back, cond_plain),
-            (unsigned long long)g.exit_cond_delayed, pct(g.exit_cond_delayed_taken, g.exit_cond_delayed));
-    const u64 acc = g.acc_window + g.acc_window_cf + g.acc_fastmem + g.acc_fastmem_cf + g.acc_dem_ram + g.acc_dem_bus;
+            (unsigned long long)cond_plain, pct(stats.exit_cond_taken, cond_plain), pct(stats.exit_cond_back, cond_plain),
+            (unsigned long long)stats.exit_cond_delayed, pct(stats.exit_cond_delayed_taken, stats.exit_cond_delayed));
+    const u64 accesses = stats.acc_window + stats.acc_window_cf + stats.acc_fastmem + stats.acc_fastmem_cf + stats.acc_dem_ram + stats.acc_dem_bus;
     fprintf(stderr, "[refine] accesses=%llu (window and xlate: loads+stores; fastmem and demoted arms: loads): window %.1f%% (+cf %.1f%%) fastmem %.1f%% (+cf %.1f%%) demoted-ram %.1f%% demoted-bus %.1f%% "
-                    "| xlate probes %llu (inline hits %.1f%%)\n", (unsigned long long)acc,
-            pct(g.acc_window, acc), pct(g.acc_window_cf, acc), pct(g.acc_fastmem, acc), pct(g.acc_fastmem_cf, acc),
-            pct(g.acc_dem_ram, acc), pct(g.acc_dem_bus, acc), (unsigned long long)g.acc_xlate, pct(g.acc_xlate_hit, g.acc_xlate));
+                    "| xlate probes %llu (inline hits %.1f%%)\n", (unsigned long long)accesses,
+            pct(stats.acc_window, accesses), pct(stats.acc_window_cf, accesses), pct(stats.acc_fastmem, accesses), pct(stats.acc_fastmem_cf, accesses),
+            pct(stats.acc_dem_ram, accesses), pct(stats.acc_dem_bus, accesses), (unsigned long long)stats.acc_xlate, pct(stats.acc_xlate_hit, stats.acc_xlate));
     fprintf(stderr, "[refine] mmu spills: regs=%llu T=%llu fault-pc=%llu (per window access %.2f)\n",
-            (unsigned long long)g.spill_regs, (unsigned long long)g.spill_t, (unsigned long long)g.fault_pc,
-            g.acc_window + g.acc_window_cf ? static_cast<f64>(g.spill_regs + g.spill_t + g.fault_pc) /
-                static_cast<f64>(g.acc_window + g.acc_window_cf) : 0.0);
+            (unsigned long long)stats.spill_regs, (unsigned long long)stats.spill_t, (unsigned long long)stats.fault_pc,
+            stats.acc_window + stats.acc_window_cf ? static_cast<f64>(stats.spill_regs + stats.spill_t + stats.fault_pc) /
+                static_cast<f64>(stats.acc_window + stats.acc_window_cf) : 0.0);
     fprintf(stderr, "[refine] sleep: native=%llu ci=%llu | ras: calls=%llu rets=%llu top %.1f%% deep %.1f%% miss %.1f%%\n",
-            (unsigned long long)g.sleep_native, (unsigned long long)g.sleep_ci, (unsigned long long)g.ras_call,
-            (unsigned long long)g.ras_ret, pct(g.ras_top, g.ras_ret), pct(g.ras_deep, g.ras_ret), pct(g.ras_miss, g.ras_ret));
+            (unsigned long long)stats.sleep_native, (unsigned long long)stats.sleep_ci, (unsigned long long)stats.ras_call,
+            (unsigned long long)stats.ras_ret, pct(stats.ras_top, stats.ras_ret), pct(stats.ras_deep, stats.ras_ret), pct(stats.ras_miss, stats.ras_ret));
 }
 #endif
 core::~core() {
@@ -324,16 +324,16 @@ core::~core() {
     }
     {
         u64 nulls = dbg_link_notready + dbg_link_nonram + dbg_link_mmu + dbg_link_fd;
-        u64 ev_ends = dbg_native_dispatch > nulls ? dbg_native_dispatch - nulls : 0;
-        u64 trans = dbg_drv_fast + dbg_hardlink_hits + dbg_link_calls;
+        u64 event_ends = dbg_native_dispatch > nulls ? dbg_native_dispatch - nulls : 0;
+        u64 transitions = dbg_drv_fast + dbg_hardlink_hits + dbg_link_calls;
         fprintf(stderr, "[burst] bursts=%llu | transitions=%llu (hardlink=%llu drv-fast=%llu link_resolve=%llu of which C-fast=%llu)\n",
-              (unsigned long long)dbg_native_dispatch, (unsigned long long)trans,
+              (unsigned long long)dbg_native_dispatch, (unsigned long long)transitions,
               (unsigned long long)dbg_hardlink_hits, (unsigned long long)dbg_drv_fast,
               (unsigned long long)dbg_link_calls, (unsigned long long)dbg_link_fast);
         fprintf(stderr, "[burst] ends: event=%llu notready=%llu nonram=%llu mmu=%llu fd=%llu | blocks/burst=%.1f\n",
-              (unsigned long long)ev_ends, (unsigned long long)dbg_link_notready, (unsigned long long)dbg_link_nonram,
+              (unsigned long long)event_ends, (unsigned long long)dbg_link_notready, (unsigned long long)dbg_link_nonram,
               (unsigned long long)dbg_link_mmu, (unsigned long long)dbg_link_fd,
-              dbg_native_dispatch ? (f64)(trans + dbg_native_dispatch) / (f64)dbg_native_dispatch : 0.0);
+              dbg_native_dispatch ? (f64)(transitions + dbg_native_dispatch) / (f64)dbg_native_dispatch : 0.0);
         extern u64 g_dbg_sqrt_f, g_dbg_sqrt_d;
         fprintf(stderr, "[burst] C call-outs: bus_r=%llu bus_w=%llu xl=%llu sqrtf=%llu sqrtd=%llu frchg=%llu fschg=%llu ldsfpscr=%llu ldcsr=%llu rte=%llu ldtlb=%llu pref=%llu\n",
               (unsigned long long)dbg_bus_r, (unsigned long long)dbg_bus_w, (unsigned long long)(dbg_xl_r + dbg_xl_w),
@@ -350,13 +350,13 @@ core::~core() {
 #endif
 #if SH4_RPIN_AUDIT
     {
-        u64 saved = g_rpin_audit[0], blocks = g_rpin_audit[1], exc = g_rpin_audit[2], entries = g_rpin_audit[3];
-        u64 xl = dbg_xl_r + dbg_xl_w;
+        u64 saved = g_rpin_audit[0], blocks = g_rpin_audit[1], native_exceptions = g_rpin_audit[2], entries = g_rpin_audit[3];
+        u64 xlate_calls = dbg_xl_r + dbg_xl_w;
         long long net = static_cast<long long>(saved) - 14ll * static_cast<long long>(entries)
-                      - 7ll * static_cast<long long>(xl) - 14ll * static_cast<long long>(exc);
+                      - 7ll * static_cast<long long>(xlate_calls) - 14ll * static_cast<long long>(native_exceptions);
         fprintf(stderr, "[rpin-audit] saved_ops=%llu native_blocks=%llu (%.2f/blk) | entries=%llu xl_calls=%llu exc_in_native=%llu\n",
               (unsigned long long)saved, (unsigned long long)blocks, blocks ? (f64)saved / (f64)blocks : 0.0,
-              (unsigned long long)entries, (unsigned long long)xl, (unsigned long long)exc);
+              (unsigned long long)entries, (unsigned long long)xlate_calls, (unsigned long long)native_exceptions);
         fprintf(stderr, "[rpin-audit] best-case net = saved - 14*entries - 7*xl - 14*exc = %lld mem-ops (positive = regpin would pay)\n", net);
     }
 #endif
@@ -376,9 +376,9 @@ core::~core() {
 #endif
     async_jit.stop();
     for (void *c : async_ctxs) {
-        auto *m = static_cast<sh4_mir *>(c);
-        m->finish();
-        delete m;
+        auto *mir_ctx = static_cast<sh4_mir *>(c);
+        mir_ctx->finish();
+        delete mir_ctx;
     }
     async_ctxs.clear();
 }
@@ -386,9 +386,9 @@ core::~core() {
 void REGS::swap_register_banks()
 {
     for (u32 i = 0; i < 8; i++) {
-        u32 t = R[i];
+        u32 saved = R[i];
         R[i] = R_[i];
-        R_[i] = t;
+        R_[i] = saved;
     }
 }
 
@@ -413,10 +413,10 @@ void core::reset()
 
 #include "memory/onchip_io.inc"
 #include "memory/wince_tlb.inc"
-void core::setup_tracing(jsm_debug_read_trace &rt, u64 *trace_cycles_in)
+void core::setup_tracing(jsm_debug_read_trace &read_trace_in, u64 *trace_cycles_in)
 {
     trace.ok = true;
-    jsm_copy_read_trace(&read_trace, &rt);
+    jsm_copy_read_trace(&read_trace, &read_trace_in);
     trace.cycles = trace_cycles_in;
 }
 

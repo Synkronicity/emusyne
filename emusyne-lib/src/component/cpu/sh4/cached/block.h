@@ -97,7 +97,7 @@ struct sh4_block_t {
 // Below 2GB, absolute references encode as 8-byte [disp32]-absolute loads instead of a 10-byte
 // movabs. macOS reserves the low 4GB.
 void *sh4_low_chunk_alloc(size_t bytes);
-void sh4_low_chunk_free(void *p);
+void sh4_low_chunk_free(void *chunk);
 
 struct sh4_block_arena {
     static constexpr size_t CHUNK = 2048;
@@ -105,14 +105,14 @@ struct sh4_block_arena {
     std::vector<chunk_t> chunks;
     size_t n{};
     sh4_block_t *emplace_back() {
-        size_t ci = n / CHUNK, off = n % CHUNK;
-        if (ci == chunks.size()) {
-            void *m = sh4_low_chunk_alloc(sizeof(sh4_block_t) * CHUNK);
-            if (m) chunks.push_back({static_cast<sh4_block_t *>(m), 1});
+        size_t chunk_index = n / CHUNK, index_in_chunk = n % CHUNK;
+        if (chunk_index == chunks.size()) {
+            void *memory = sh4_low_chunk_alloc(sizeof(sh4_block_t) * CHUNK);
+            if (memory) chunks.push_back({static_cast<sh4_block_t *>(memory), 1});
             else chunks.push_back({static_cast<sh4_block_t *>(::operator new(sizeof(sh4_block_t) * CHUNK)), 0});
         }
         n++;
-        return new (chunks[ci].mem + off) sh4_block_t();
+        return new (chunks[chunk_index].mem + index_in_chunk) sh4_block_t();
     }
 
     void clear() {
@@ -141,41 +141,41 @@ struct sh4_block_store {
 
     sh4_block_t *get(u32 off) {
         u32 page = off >> 12;
-        sh4_block_t **tbl = l2[page];
-        if (!tbl) {
-            tbl = new sh4_block_t *[PAGE_SLOTS] {};
-            l2[page] = tbl;
+        sh4_block_t **slots = l2[page];
+        if (!slots) {
+            slots = new sh4_block_t *[PAGE_SLOTS] {};
+            l2[page] = slots;
         }
         u32 slot = (off & 0xFFF) >> 1;
-        sh4_block_t *bl = tbl[slot];
-        if (!bl) {
+        sh4_block_t *block = slots[slot];
+        if (!block) {
             if (!freelist.empty()) {
-                bl = freelist.back();
+                block = freelist.back();
                 freelist.pop_back();
-            } else bl = pool.emplace_back();
-            bl->valid = 0;
-            bl->start_off = off;
-            bl->async_state = 0;
-            bl->no_fastmem = 0;
-            bl->code_prot = 0;
+            } else block = pool.emplace_back();
+            block->valid = 0;
+            block->start_off = off;
+            block->async_state = 0;
+            block->no_fastmem = 0;
+            block->code_prot = 0;
 #if DC_FLATCHK
-            bl->flat_unsafe = 0;
+            block->flat_unsafe = 0;
 #endif
-            bl->in_edges.clear();
-            bl->bake_want = 0;
-            bl->bake_requeues = 0;
-            bl->has_bakes = 0;
-            bl->rgn_n = 0;
-            bl->no_region = 0;
-            bl->prof_cnt[0] = bl->prof_cnt[1] = 0;
-            tbl[slot] = bl;
+            block->in_edges.clear();
+            block->bake_want = 0;
+            block->bake_requeues = 0;
+            block->has_bakes = 0;
+            block->rgn_n = 0;
+            block->no_region = 0;
+            block->prof_cnt[0] = block->prof_cnt[1] = 0;
+            slots[slot] = block;
         }
-        return bl;
+        return block;
     }
 
     sh4_block_t *peek(u32 off) const {
-        sh4_block_t *const *tbl = l2[(off & 0xFF'FFFFu) >> 12];
-        return tbl ? tbl[(off & 0xFFFu) >> 1] : nullptr;
+        sh4_block_t *const *slots = l2[(off & 0xFF'FFFFu) >> 12];
+        return slots ? slots[(off & 0xFFFu) >> 1] : nullptr;
     }
 #if SH4_SMC_FLUSH_ONLY
     void mark_dirty(u32) {}
@@ -184,28 +184,28 @@ struct sh4_block_store {
     void mark_dirty(u32 off) { page_ver[(off & 0xFF'FFFF) >> 12]++; }
     void mark_dirty_range(u32 off, u32 len) {
         off &= 0xFF'FFFF;
-        u32 p0 = off >> 12, p1 = (len > 1 ? off + len - 1 : off) >> 12;
-        if (p1 >= NPAGES) p1 = NPAGES - 1;
-        for (u32 p = p0; p <= p1; p++) page_ver[p]++;
+        u32 first_page = off >> 12, last_page = (len > 1 ? off + len - 1 : off) >> 12;
+        if (last_page >= NPAGES) last_page = NPAGES - 1;
+        for (u32 p = first_page; p <= last_page; p++) page_ver[p]++;
     }
 #endif
-    u32 span_pages(const sh4_block_t *bl) const {
-        u32 p = bl->start_off >> 12;
-        u32 last = (bl->start_off + (bl->byte_span ? bl->byte_span - 1 : 0)) >> 12;
-        if (last >= NPAGES) last = NPAGES - 1;
-        u32 s = last - p + 1;
-        return s > 3 ? 3 : s;
+    u32 span_pages(const sh4_block_t *block) const {
+        u32 first_page = block->start_off >> 12;
+        u32 last_page = (block->start_off + (block->byte_span ? block->byte_span - 1 : 0)) >> 12;
+        if (last_page >= NPAGES) last_page = NPAGES - 1;
+        u32 pages = last_page - first_page + 1;
+        return pages > 3 ? 3 : pages;
     }
 
-    bool stale(const sh4_block_t *bl) const {
-        u32 p = bl->start_off >> 12, s = span_pages(bl);
-        for (u32 i = 0; i < s; i++) if (page_ver[p + i] != bl->ver[i]) return true;
+    bool stale(const sh4_block_t *block) const {
+        u32 first_page = block->start_off >> 12, pages = span_pages(block);
+        for (u32 i = 0; i < pages; i++) if (page_ver[first_page + i] != block->ver[i]) return true;
         return false;
     }
 
-    void snapshot(sh4_block_t *bl) {
-        u32 p = bl->start_off >> 12, s = span_pages(bl);
-        for (u32 i = 0; i < s; i++) bl->ver[i] = page_ver[p + i];
+    void snapshot(sh4_block_t *block) {
+        u32 first_page = block->start_off >> 12, pages = span_pages(block);
+        for (u32 i = 0; i < pages; i++) block->ver[i] = page_ver[first_page + i];
     }
 
     void reset() {
