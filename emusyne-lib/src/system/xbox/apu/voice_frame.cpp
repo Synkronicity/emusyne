@@ -38,13 +38,13 @@ bool sample_read(void *opaque, u64 address, u8 *bytes, u32 count) {
         u32 page;
         std::memcpy(&page, b.ram_data() + table, 4);
         const u32 physical = b.ram_backing_address((page & 0xfffff000) | static_cast<u32>(address & 4095));
-        const u32 n = std::min(count, 4096 - static_cast<u32>(address & 4095));
-        if (physical > core::ram_size - n) return false;
-        b.apu_settle(physical, n, false);
-        std::memcpy(bytes, b.ram_data() + physical, n);
-        bytes += n;
-        address += n;
-        count -= n;
+        const u32 run = std::min(count, 4096 - static_cast<u32>(address & 4095));
+        if (physical > core::ram_size - run) return false;
+        b.apu_settle(physical, run, false);
+        std::memcpy(bytes, b.ram_data() + physical, run);
+        bytes += run;
+        address += run;
+        count -= run;
     }
     return true;
 }
@@ -63,14 +63,14 @@ bool physical_read(void *opaque, u64 address, u8 *bytes, u32 count) {
     auto &b = *static_cast<core *>(opaque);
     if (address + count > 0x100000000ull) return false;
     while (count) {
-        const u32 n = std::min(count, 4096 - static_cast<u32>(address & 4095));
+        const u32 run = std::min(count, 4096 - static_cast<u32>(address & 4095));
         const u32 physical = b.ram_backing_address(static_cast<u32>(address));
-        if (physical > core::ram_size - n) return false;
-        b.apu_settle(physical, n, false);
-        std::memcpy(bytes, b.ram_data() + physical, n);
-        bytes += n;
-        address += n;
-        count -= n;
+        if (physical > core::ram_size - run) return false;
+        b.apu_settle(physical, run, false);
+        std::memcpy(bytes, b.ram_data() + physical, run);
+        bytes += run;
+        address += run;
+        count -= run;
     }
     return true;
 }
@@ -94,8 +94,8 @@ void report_voice_census() {
 }
 
 bool core::walk_idle_voices(bool fresh) {
-    auto &fe = apu.front_end;
-    auto &lists = fe.voices.lists;
+    auto &front_end = apu.front_end;
+    auto &lists = front_end.voices.lists;
     const auto word = [&](u16 handle, u32 offset, u32 &value) {
         const u64 address = static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128 + offset;
         if ((address & 3) || address > 0xfffffffcu) return false;
@@ -105,17 +105,17 @@ bool core::walk_idle_voices(bool fresh) {
         std::memcpy(&value, ram_data() + physical, 4);
         return true;
     };
-    u32 index = fresh ? 0 : fe.idle_list;
+    u32 index = fresh ? 0 : front_end.idle_list;
     // On from NEXT as the driver left it. DirectSound, taking a buffer's voices out of the list,
     // rewrites CURRENT/NEXT when they name them: to the next buffer's first voice and its link, or,
     // for the list's last buffer, CURRENT gone and NEXT the list's top as it found it.
     u16 handle = fresh ? lists[0].top : lists[index].next;
-    if (fresh) fe.idle_seen.reset();
+    if (fresh) front_end.idle_seen.reset();
     else ++idle_census.resumed;
-    fe.idle_walk = false;
+    front_end.idle_walk = false;
     for (;;) {
-        while (handle < 256 && !fe.idle_seen[handle]) {
-            fe.idle_seen.set(handle);
+        while (handle < 256 && !front_end.idle_seen[handle]) {
+            front_end.idle_seen.set(handle);
             u32 state, link;
             if (!word(handle, 0x54, state) || !word(handle, 0x7c, link)) {
                 apu_fail(access_kind::voice_execution, static_cast<u32>(static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128), handle, 4);
@@ -125,12 +125,12 @@ bool core::walk_idle_voices(bool fresh) {
                 // SE2FE_IDLE_VOICE, the voice: the front end traps (reason 0xF00) for the handler.
                 lists[index].current = handle;
                 lists[index].next = static_cast<u16>(link);
-                __atomic_fetch_or(&fe.control, APU::reg::fe_trapped | 0xf00u, __ATOMIC_ACQ_REL);
-                fe.decoded_method = 0x8000;
-                fe.decoded_parameter = handle;
+                __atomic_fetch_or(&front_end.control, APU::reg::fe_trapped | 0xf00u, __ATOMIC_ACQ_REL);
+                front_end.decoded_method = 0x8000;
+                front_end.decoded_parameter = handle;
                 __atomic_fetch_or(&apu.interrupt_status, static_cast<u32>(APU::FE::core::trap_interrupt), __ATOMIC_ACQ_REL);
-                fe.idle_list = static_cast<u8>(index);
-                fe.idle_walk = true;
+                front_end.idle_list = static_cast<u8>(index);
+                front_end.idle_walk = true;
                 ++idle_census.traps;
                 return true;
             }

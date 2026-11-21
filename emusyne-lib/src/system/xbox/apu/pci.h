@@ -33,9 +33,9 @@ struct aci_pci_config {
     bool write(u8 offset, u32 value, u32 mask) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         if (offset >= 0x10 && offset <= 0x18) {
-            const u8 n = (offset - 0x10) / 4;
-            const u32 address_mask = n == 0 ? 0xffffff00 : n == 1 ? 0xffffff80 : 0xfffff000;
-            bars[n] = (merge(bars[n]) & address_mask) | (n < 2 ? 1 : 0);
+            const u8 bar = (offset - 0x10) / 4;
+            const u32 address_mask = bar == 0 ? 0xffffff00 : bar == 1 ? 0xffffff80 : 0xfffff000;
+            bars[bar] = (merge(bars[bar]) & address_mask) | (bar < 2 ? 1 : 0);
             return true;
         }
         switch (offset) {

@@ -519,15 +519,15 @@ void core::apu_sync_stores() {
 // a selected voice, a list's top.
 void core::apu_sync_front_end() {
     auto &apu_thread = apu_host.thread;
-    const auto &fe = apu.front_end;
-    if (!__atomic_load_n(&fe.count, __ATOMIC_ACQUIRE)) return;
-    const u32 control = __atomic_load_n(&fe.control, __ATOMIC_ACQUIRE);
+    const auto &front_end = apu.front_end;
+    if (!__atomic_load_n(&front_end.count, __ATOMIC_ACQUIRE)) return;
+    const u32 control = __atomic_load_n(&front_end.control, __ATOMIC_ACQUIRE);
     if ((control & 0xe0) || (control & 0x1007) != 0x1007) return;
     apu_thread.fe_syncs++;
     const u64 began = dynamic.host.counter ? dynamic.host.counter() : 0;
     const u64 give_up = began ? began + dynamic.host.counter_hz / 200 : 0;
     apu_kick();
-    while (__atomic_load_n(&fe.count, __ATOMIC_ACQUIRE) && !apu_thread.quit.load(std::memory_order_relaxed) && !apu_stopped()) {
+    while (__atomic_load_n(&front_end.count, __ATOMIC_ACQUIRE) && !apu_thread.quit.load(std::memory_order_relaxed) && !apu_stopped()) {
         if (give_up && dynamic.host.counter() >= give_up) {
             apu_thread.fe_sync_gave_up++;
             break;
@@ -629,13 +629,13 @@ void core::apu_thread_service(u64 at) {
             apu_fail(access_kind::memory_write, apu_pci.memory_bar + s.offset, s.value, s.width);
         apu_thread.store_tail.store(++tail, std::memory_order_release);
     }
-    auto &fe = apu.front_end;
-    const bool walk_on = fe.idle_walk && !(__atomic_load_n(&fe.control, __ATOMIC_ACQUIRE) & APU::reg::fe_method_mode);
+    auto &front_end = apu.front_end;
+    const bool walk_on = front_end.idle_walk && !(__atomic_load_n(&front_end.control, __ATOMIC_ACQUIRE) & APU::reg::fe_method_mode);
     if (pass || walk_on) {
         apu_thread.walking.store(true, std::memory_order_seq_cst);
-        fe.drain_limit = pass;
+        front_end.drain_limit = pass;
         front_end_pass();
-        fe.drain_limit = ~0u;
+        front_end.drain_limit = ~0u;
         apu_thread.walking.store(false, std::memory_order_release);
     }
 }

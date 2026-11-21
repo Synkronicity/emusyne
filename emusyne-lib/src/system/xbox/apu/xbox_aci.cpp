@@ -29,8 +29,8 @@ bool core::read(u32 offset, u8 width, u32 &value) {
     }
     if (offset < 0x80) return link.read_codec(offset, width, value, codec);
     if (offset >= 0x12c && offset <= 0x134) return link.read(offset - 0x100, width, interrupt_summary(), value);
-    const i32 n = stream_at(offset);
-    return n >= 0 && streams[n].read(offset & 15, width, value);
+    const i32 stream = stream_at(offset);
+    return stream >= 0 && streams[stream].read(offset & 15, width, value);
 }
 
 bool core::write(u32 offset, u8 width, u32 value) {
@@ -42,14 +42,14 @@ bool core::write(u32 offset, u8 width, u32 value) {
     }
     if (offset < 0x80) return link.write_codec(offset, width, value, codec);
     if (offset >= 0x12c && offset <= 0x134) return link.write(offset - 0x100, width, value, codec);
-    const i32 n = stream_at(offset);
+    const i32 stream = stream_at(offset);
     const u32 lane = offset & 15;
-    if ((n == pcm_in || n == mic_in) && lane <= 11 && lane + width > 11 && ((value >> ((11 - lane) * 8)) & 1)) return false;
-    if (n < 0 || !streams[n].write(lane, width, value)) return false;
+    if ((stream == pcm_in || stream == mic_in) && lane <= 11 && lane + width > 11 && ((value >> ((11 - lane) * 8)) & 1)) return false;
+    if (stream < 0 || !streams[stream].write(lane, width, value)) return false;
     if (lane <= 11 && lane + width > 11 && ((value >> ((11 - lane) * 8)) & 2)) {
-        const u64 ticks = outputs[n].ticks;
-        outputs[n] = {};
-        outputs[n].ticks = ticks;
+        const u64 ticks = outputs[stream].ticks;
+        outputs[stream] = {};
+        outputs[stream].ticks = ticks;
     }
     return true;
 }
