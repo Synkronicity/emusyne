@@ -29,7 +29,8 @@ struct sh4_block_t {
     u8 has_fpu{};
     std::vector<ins_t> ins;
     sh4_block_t *link_next{}, *link_alt{};
-    u32 link_epoch{}; u8 link_asid{};
+    u32 link_epoch{};
+    u8 link_asid{};
     void *native{};
     void *native_fi{};
     u32 jit_va{};
@@ -69,7 +70,8 @@ struct sh4_block_t {
     u32 async_edge_va[2]{};
     u8 async_edge_kind{};
     u32 native_gen{};
-    u32 prof_va[2]{}; u8 prof_cnt[2]{};
+    u32 prof_va[2]{};
+    u8 prof_cnt[2]{};
     u8 bake_want{};
     u8 bake_requeues{};
     u8 async_baked_mask{};
@@ -120,7 +122,10 @@ struct sh4_block_arena {
 
     ~sh4_block_arena() {
         clear();
-        for (auto &c : chunks) { if (c.low) sh4_low_chunk_free(c.mem); else ::operator delete(c.mem); }
+        for (auto &c : chunks) {
+            if (c.low) sh4_low_chunk_free(c.mem);
+            else ::operator delete(c.mem);
+        }
     }
 };
 
@@ -137,20 +142,31 @@ struct sh4_block_store {
     sh4_block_t *get(u32 off) {
         u32 page = off >> 12;
         sh4_block_t **tbl = l2[page];
-        if (!tbl) { tbl = new sh4_block_t *[PAGE_SLOTS] {}; l2[page] = tbl; }
+        if (!tbl) {
+            tbl = new sh4_block_t *[PAGE_SLOTS] {};
+            l2[page] = tbl;
+        }
         u32 slot = (off & 0xFFF) >> 1;
         sh4_block_t *bl = tbl[slot];
         if (!bl) {
-            if (!freelist.empty()) { bl = freelist.back(); freelist.pop_back(); }
-            else bl = pool.emplace_back();
-            bl->valid = 0; bl->start_off = off; bl->async_state = 0;
-            bl->no_fastmem = 0; bl->code_prot = 0;
+            if (!freelist.empty()) {
+                bl = freelist.back();
+                freelist.pop_back();
+            } else bl = pool.emplace_back();
+            bl->valid = 0;
+            bl->start_off = off;
+            bl->async_state = 0;
+            bl->no_fastmem = 0;
+            bl->code_prot = 0;
 #if DC_FLATCHK
             bl->flat_unsafe = 0;
 #endif
             bl->in_edges.clear();
-            bl->bake_want = 0; bl->bake_requeues = 0; bl->has_bakes = 0;
-            bl->rgn_n = 0; bl->no_region = 0;
+            bl->bake_want = 0;
+            bl->bake_requeues = 0;
+            bl->has_bakes = 0;
+            bl->rgn_n = 0;
+            bl->no_region = 0;
             bl->prof_cnt[0] = bl->prof_cnt[1] = 0;
             tbl[slot] = bl;
         }
@@ -177,7 +193,8 @@ struct sh4_block_store {
         u32 p = bl->start_off >> 12;
         u32 last = (bl->start_off + (bl->byte_span ? bl->byte_span - 1 : 0)) >> 12;
         if (last >= NPAGES) last = NPAGES - 1;
-        u32 s = last - p + 1; return s > 3 ? 3 : s;
+        u32 s = last - p + 1;
+        return s > 3 ? 3 : s;
     }
 
     bool stale(const sh4_block_t *bl) const {
@@ -192,8 +209,13 @@ struct sh4_block_store {
     }
 
     void reset() {
-        for (u32 i = 0; i < NPAGES; i++) { delete[] l2[i]; l2[i] = nullptr; page_ver[i] = 0; }
-        pool.clear(); freelist.clear();
+        for (u32 i = 0; i < NPAGES; i++) {
+            delete[] l2[i];
+            l2[i] = nullptr;
+            page_ver[i] = 0;
+        }
+        pool.clear();
+        freelist.clear();
     }
 };
 

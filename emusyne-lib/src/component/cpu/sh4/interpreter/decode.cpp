@@ -582,10 +582,19 @@ void core::decode_fill() {
         for (u32 i = 0; i < 65536; i++) {
             if (!DEC[0][0][szpr][i].exec) {
                 const char *mn;
-                if (s_sh4_hw_undef_map && (i & 0xF0FFu) == 0x000Bu) { SH4_ASSIGN_INS(ins_RTS); mn = "rts(n)"; }
-                else if (s_sh4_hw_undef_map && (i & 0xF0FFu) == 0x002Bu) { SH4_ASSIGN_INS(ins_RTE); mn = "rte(n)"; }
-                else if (s_sh4_hw_undef_map && !sh4_hw_undef_traps(i)) { SH4_ASSIGN_INS(ins_NOP); mn = "undef-nop"; }
-                else { SH4_ASSIGN_INS(ins_EMPTY); mn = "UNKNOWN OPCODE"; }
+                if (s_sh4_hw_undef_map && (i & 0xF0FFu) == 0x000Bu) {
+                    SH4_ASSIGN_INS(ins_RTS);
+                    mn = "rts(n)";
+                } else if (s_sh4_hw_undef_map && (i & 0xF0FFu) == 0x002Bu) {
+                    SH4_ASSIGN_INS(ins_RTE);
+                    mn = "rte(n)";
+                } else if (s_sh4_hw_undef_map && !sh4_hw_undef_traps(i)) {
+                    SH4_ASSIGN_INS(ins_NOP);
+                    mn = "undef-nop";
+                } else {
+                    SH4_ASSIGN_INS(ins_EMPTY);
+                    mn = "UNKNOWN OPCODE";
+                }
                 snprintf(disassembled[szpr][i], 30, "%s %04x", mn, i);
                 snprintf(mnemonic[szpr][i], 30, "%s %04x", mn, i);
                 unencoded++;

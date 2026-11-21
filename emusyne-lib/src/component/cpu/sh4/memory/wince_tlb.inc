@@ -22,7 +22,8 @@ bool core::wince_walk_pa(u32 va, u32 &pa_gran, u32 *ptel_out)
 const core::utlb_entry *core::wince_try_fill_utlb(u32 va, u32 kind)
 {
 #if DC_SH4_PROF
-    sh4prof_scope sprof(&g_sh4p_refill); g_sh4p_refill_n++;
+    sh4prof_scope sprof(&g_sh4p_refill);
+    g_sh4p_refill_n++;
 #endif
     if (!wince_tlb_hack || !ram_base || !regs.MMUCR.at) return nullptr;
     if (wince_tlb_hack != 1 && !(wince_tlb_hack & kind)) return nullptr;

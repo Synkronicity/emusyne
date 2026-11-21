@@ -30,14 +30,19 @@ struct sh4_bake_audit_t {
         stores++;
         for (i32 i = 0; i < 3; i++) {
             u32 g = (off & 0xFF'FFFF) >> SHIFT[i];
-            if (st[i][g] == 1) { st[i][g] = 2; faults[i]++; }
+            if (st[i][g] == 1) {
+                st[i][g] = 2;
+                faults[i]++;
+            }
         }
     }
 
     [[gnu::always_inline]] inline void on_lit_exec(u32 off) {
         for (i32 i = 0; i < 3; i++) {
             u32 g = (off & 0xFF'FFFF) >> SHIFT[i];
-            if (st[i][g] == 1) lit_clean[i]++; else if (st[i][g] == 2) lit_broken[i]++; else lit_pre[i]++;
+            if (st[i][g] == 1) lit_clean[i]++;
+            else if (st[i][g] == 2) lit_broken[i]++;
+            else lit_pre[i]++;
         }
     }
 
@@ -48,7 +53,10 @@ struct sh4_bake_audit_t {
         for (i32 i = 0; i < 3; i++) {
             u64 c = lit_clean[i], b = lit_broken[i];
             u32 np = 0, nb = 0;
-            for (u32 g = 0; g < (0x0100'0000u >> SHIFT[i]); g++) { np += st[i][g] == 1; nb += st[i][g] == 2; }
+            for (u32 g = 0; g < (0x0100'0000u >> SHIFT[i]); g++) {
+                np += st[i][g] == 1;
+                nb += st[i][g] == 2;
+            }
             fprintf(stderr, "[bake-audit] %-3s: lit-exec clean=%llu broken=%llu prewarm=%llu -> bakeable %.2f%% | faults=%llu | pages protected=%u broken=%u\n",
                     nm[i], (unsigned long long)c, (unsigned long long)b, (unsigned long long)lit_pre[i],
                     (c + b) ? 100.0 * c / (c + b) : 0.0, (unsigned long long)faults[i], np, nb);
@@ -85,9 +93,12 @@ struct sh4_hl_audit_t {
     void report() const {
         static const char *nm[3] = {"?", "uncond", "cond"};
         u64 te = exits[1] + exits[2], th = hit[1] + hit[2];
-        for (i32 k = 1; k <= 2; k++) { u64 e = exits[k]; if (!e) continue;
+        for (i32 k = 1; k <= 2; k++) {
+            u64 e = exits[k];
+            if (!e) continue;
             fprintf(stderr, "[hl-audit] %-6s exits=%lluM  static-edge=%.1f%%  target-JIT'd (hit ceiling)=%.1f%%\n",
-                nm[k], (unsigned long long)(e / 1000000), 100.0 * static_edge[k] / e, 100.0 * hit[k] / e); }
+                nm[k], (unsigned long long)(e / 1000000), 100.0 * static_edge[k] / e, 100.0 * hit[k] / e);
+        }
         if (te) fprintf(stderr, "[hl-audit] TOTAL static-terminal exits=%lluM  overall hit ceiling=%.1f%%  (uncond=%.0f%% of exits, cond=%.0f%%)\n",
             (unsigned long long)(te / 1000000), 100.0 * th / te, 100.0 * exits[1] / te, 100.0 * exits[2] / te);
     }
@@ -176,8 +187,16 @@ inline void sh4_fpx_scan_op(u16 op, u8 slice, u32 &rd, u32 &wr) {
         case 0xB: rd |= pair(n); return; // FCNVDS DRn,FPUL
         case 0xE: { u32 fn = n & 0xC, fm = (n & 3) << 2; rd |= (0xFu << fm) | (0xFu << fn); wr |= one(fn + 3); return; } // FIPR
         case 0xF:
-            if ((n & 3) == 1) { u32 fv = n & 0xC; rd |= 0xFu << fv; wr |= 0xFu << fv; return; } // FTRV: XMTRX = back bank
-            if (!(n & 1)) { wr |= pair(n); return; } // FSCA FPUL,DRn
+            if ((n & 3) == 1) { // FTRV: XMTRX = back bank
+                u32 fv = n & 0xC;
+                rd |= 0xFu << fv;
+                wr |= 0xFu << fv;
+                return;
+            }
+            if (!(n & 1)) { // FSCA FPUL,DRn
+                wr |= pair(n);
+                return;
+            }
             return; // FRCHG/FSCHG/etc.
         default: return;
         }
@@ -198,7 +217,8 @@ struct sh4prof_scope { unsigned long long *a, t0;
 inline unsigned long long g_flat_sz[4] = {0, 0, 0, 0};
 inline unsigned long long g_flat_blk_total = 0, g_flat_blk_unsafe = 0;
 struct flatchk_dump { ~flatchk_dump() {
-    unsigned long long a = g_flat_sz[0] + g_flat_sz[1] + g_flat_sz[2] + g_flat_sz[3]; if (!a) a = 1;
+    unsigned long long a = g_flat_sz[0] + g_flat_sz[1] + g_flat_sz[2] + g_flat_sz[3];
+    if (!a) a = 1;
     fprintf(stderr, "[flatchk] ACCESSES by page size: 1KB=%.2f%% 4KB=%.2f%% 64KB=%.2f%% 1MB=%.2f%%  (n=%llu)\n",
             100.0 * g_flat_sz[0] / a, 100.0 * g_flat_sz[1] / a, 100.0 * g_flat_sz[2] / a, 100.0 * g_flat_sz[3] / a, a);
     unsigned long long b = g_flat_blk_total ? g_flat_blk_total : 1;

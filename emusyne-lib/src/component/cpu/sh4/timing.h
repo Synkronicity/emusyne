@@ -21,7 +21,10 @@ inline void sh4_timing_build() {
         for (u32 i = 0; i < 16; i++) {
             char ch = r.pattern[i];
             u32 bit = 15 - i;
-            if (ch == '0' || ch == '1') { mask |= 1u << bit; if (ch == '1') val |= 1u << bit; }
+            if (ch == '0' || ch == '1') {
+                mask |= 1u << bit;
+                if (ch == '1') val |= 1u << bit;
+            }
         }
         u16 packed = static_cast<u16>(r.issue | (r.group << 8) | (r.is_mem << 11));
         for (u32 op = 0; op < 65536; op++)
@@ -41,10 +44,17 @@ inline u32 sh4_timing_mem_cost(bool mmu) { return mmu ? 5 : 2; }
 struct sh4_timing_state {
     u8 last_unit = SH4_TG_CO;
     u8 memops = 0;
-    void reset() { last_unit = SH4_TG_CO; memops = 0; }
+    void reset() {
+        last_unit = SH4_TG_CO;
+        memops = 0;
+    }
+
     u32 step(u16 attrs, bool mmu) {
         u32 cyc = 0, unit = (attrs >> 8) & 7;
-        if ((attrs >> 11) & 1 && memops < SH4_TIMING_MEMOPS_CAP) { memops++; cyc += sh4_timing_mem_cost(mmu); }
+        if ((attrs >> 11) & 1 && memops < SH4_TIMING_MEMOPS_CAP) {
+            memops++;
+            cyc += sh4_timing_mem_cost(mmu);
+        }
         if (last_unit == SH4_TG_CO || unit == SH4_TG_CO || (last_unit == unit && unit != SH4_TG_MT)) {
             last_unit = static_cast<u8>(unit);
             cyc += attrs & 0xFF;

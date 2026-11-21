@@ -9,9 +9,11 @@ namespace SH4 {
 // Hardware sqrt: the instruction honors the current rounding mode but does not change it.
 static inline f32 sh4_sqrtf(f32 x) {
 #if defined(__aarch64__)
-    asm("fsqrt %s0, %s0" : "+w"(x)); return x;
+    asm("fsqrt %s0, %s0" : "+w"(x));
+    return x;
 #elif defined(__x86_64__) || defined(__i386__)
-    asm("sqrtss %0, %0" : "+x"(x)); return x;
+    asm("sqrtss %0, %0" : "+x"(x));
+    return x;
 #else
     return sqrtf(x);
 #endif
@@ -19,9 +21,11 @@ static inline f32 sh4_sqrtf(f32 x) {
 
 static inline f64 sh4_sqrt(f64 x) {
 #if defined(__aarch64__)
-    asm("fsqrt %d0, %d0" : "+w"(x)); return x;
+    asm("fsqrt %d0, %d0" : "+w"(x));
+    return x;
 #elif defined(__x86_64__) || defined(__i386__)
-    asm("sqrtsd %0, %0" : "+x"(x)); return x;
+    asm("sqrtsd %0, %0" : "+x"(x));
+    return x;
 #else
     return sqrt(x);
 #endif
@@ -156,8 +160,13 @@ static inline f64 sh4_sqrt(f64 x) {
 SH4ins(EMPTY) {
     // Illegal opcode -> SH4 General Illegal Instruction exception, EXPEVT 0x180, PC=VBR+0x100.
     // 0x0000 acts as a NOP on real hardware: the MS WinCE compiler emits it in delay slots.
-    { static i32 warned = 0; if (warned < 8) { warned++;
-        printf("\n[SH4] illegal opcode %04x at %08x -> illegal-instruction exception", ins->opcode, CUR_PC); } }
+    {
+        static i32 warned = 0;
+        if (warned < 8) {
+            warned++;
+            printf("\n[SH4] illegal opcode %04x at %08x -> illegal-instruction exception", ins->opcode, CUR_PC);
+        }
+    }
     if constexpr (chain) cpu->regs.PC = CUR_PC;
     cpu->raise_exception(0x180, 0x100);
     if constexpr (chain) cpu->block_abort = true;

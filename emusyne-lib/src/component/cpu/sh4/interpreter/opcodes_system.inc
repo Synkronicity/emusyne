@@ -206,7 +206,8 @@ SH4ins(PREF) {
     u32 addr = RN;
     if ((addr & 0xEC000000) == 0xE0000000) {
         u32 sq = (addr >> 5) & 1;
-        bool mp = cpu->mmio_probe; cpu->mmio_probe = false;
+        bool mp = cpu->mmio_probe;
+        cpu->mmio_probe = false;
 #if DC_DIAG
 #if DC_DIAG
         cpu->dbg_sq_flushes++;
@@ -214,7 +215,8 @@ SH4ins(PREF) {
 #endif
         if (cpu->regs.MMUCR.at) {
             // MMU on: the SQ external address is translated once. One UTLB associative access: URC advances.
-            cpu->regs.MMUCR.urc++; if (cpu->regs.MMUCR.urb == cpu->regs.MMUCR.urc) cpu->regs.MMUCR.urc = 0;
+            cpu->regs.MMUCR.urc++;
+            if (cpu->regs.MMUCR.urb == cpu->regs.MMUCR.urc) cpu->regs.MMUCR.urc = 0;
             u32 naddr = cpu->sq_remap[(addr >> 20) & 0x3F] | (addr & 0x000FFFE0);
 #if SH4_BAKE_AUDIT
             if (static_cast<u32>((naddr & 0x1FFF'FFFF) - 0x0C00'0000) < 0x0200'0000) g_bake_audit.on_store(naddr & 0x00FF'FFFF);

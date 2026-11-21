@@ -202,14 +202,21 @@ void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
     }
     if ((up_addr >= 0xF2000000) && (up_addr <= 0xF2FFFFFF)) {
         auto &t = itlb[(up_addr >> 8) & 3];
-        t.vpn = static_cast<u32>(val >> 10); t.v = static_cast<u8>((val >> 8) & 1); t.asid = static_cast<u32>(val & 0xFF);
+        t.vpn = static_cast<u32>(val >> 10);
+        t.v = static_cast<u8>((val >> 8) & 1);
+        t.asid = static_cast<u32>(val & 0xFF);
         return;
     }
     if ((up_addr >= 0xF3000000) && (up_addr <= 0xF3FFFFFF)) {
         auto &t = itlb[(up_addr >> 8) & 3];
-        t.ppn = static_cast<u32>((val >> 10) & 0x7FFFF); t.v = static_cast<u8>((val >> 8) & 1);
-        t.sz = static_cast<u8>((((val >> 7) & 1) << 1) | ((val >> 4) & 1)); t.pr = static_cast<u8>((val >> 5) & 3);
-        t.c = static_cast<u8>((val >> 3) & 1); t.d = static_cast<u8>((val >> 2) & 1); t.sh = static_cast<u8>((val >> 1) & 1); t.wt = static_cast<u8>(val & 1);
+        t.ppn = static_cast<u32>((val >> 10) & 0x7FFFF);
+        t.v = static_cast<u8>((val >> 8) & 1);
+        t.sz = static_cast<u8>((((val >> 7) & 1) << 1) | ((val >> 4) & 1));
+        t.pr = static_cast<u8>((val >> 5) & 3);
+        t.c = static_cast<u8>((val >> 3) & 1);
+        t.d = static_cast<u8>((val >> 2) & 1);
+        t.sh = static_cast<u8>((val >> 1) & 1);
+        t.wt = static_cast<u8>(val & 1);
         return;
     }
     if ((up_addr >= 0xF6000000) && (up_addr <= 0xF6FFFFFF)) { // UTLB address array: VPN[31:10] D[9] V[8] ASID[7:0]
@@ -218,7 +225,11 @@ void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
         if (up_addr & 0x80u) { // A=1: associative write -- find entries matching VPN+PTEH.ASID, write D/V only
             static const u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
             for (auto &e : utlb) if (e.v && (((vpn << 10) & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3]))
-                                          && (e.sh || e.asid == regs.PTEH.asid)) { win_unmap_entry(e); e.d = static_cast<u8>((val >> 9) & 1); e.v = static_cast<u8>((val >> 8) & 1); }
+                                          && (e.sh || e.asid == regs.PTEH.asid)) {
+                win_unmap_entry(e);
+                e.d = static_cast<u8>((val >> 9) & 1);
+                e.v = static_cast<u8>((val >> 8) & 1);
+            }
             for (auto &e : itlb) if (e.v && (((vpn << 10) & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3]))) e.v = static_cast<u8>((val >> 8) & 1);
             win_unmap((vpn << 10) & ~(mmu_max_pgbytes - 1), mmu_max_pgbytes);
             return;
@@ -267,27 +278,43 @@ void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
 #endif
                 if (mmu_hostmem && mmu_asid_cb) mmu_win_base = mmu_asid_cb(val & 0xFF);
             }
-            regs.PTEH.u = val & 0xFFFFFCFF; return; }
+            regs.PTEH.u = val & 0xFFFFFCFF;
+            return;
+        }
         case 0xFF000004: { regs.PTEL.u = val & 0x1FFFFDFF; return; }
         case 0xFF000008: {
 #if DC_PTCOUNT
             g_ptcfg.note(regs.PTEH.u & 0xFF, val);
 #endif
-            regs.TTB = val; return; }
+            regs.TTB = val;
+            return;
+        }
         case 0xFF00000C: { regs.TEA = val; return; }
         case 0xFF000010: {
-            if (val & 0x4u) { for (auto &e : utlb) e.v = 0; for (auto &e : itlb) e.v = 0; tlb_bump_epoch(); // MMUCR.TI: invalidate all UTLB+ITLB entries
+            if (val & 0x4u) { // MMUCR.TI: invalidate all UTLB+ITLB entries
+                for (auto &e : utlb) e.v = 0;
+                for (auto &e : itlb) e.v = 0;
+                tlb_bump_epoch();
 #if DC_PTCOUNT
                 if (ram_base && regs.MMUCR.at) {
                     auto rd = [&](u32 a) -> u32 { return *reinterpret_cast<const u32 *>(ram_at(a)); };
                     u64 h = 1469598103934665603ull;
-                    for (u32 l1 = 0; l1 < 128; l1++) { u32 group = rd(regs.TTB + (l1 << 2)); if (!group) continue;
-                        for (u32 l2 = 0; l2 < 512; l2++) { u32 ptab = rd(group + (l2 << 2)); if (!(ptab & 0x8000'0000u)) continue;
-                            for (u32 l3 = 0; l3 < 16; l3++) { u32 pte = rd(ptab + 12u + (l3 << 2)); if (!pte) continue;
+                    for (u32 l1 = 0; l1 < 128; l1++) {
+                        u32 group = rd(regs.TTB + (l1 << 2));
+                        if (!group) continue;
+                        for (u32 l2 = 0; l2 < 512; l2++) {
+                            u32 ptab = rd(group + (l2 << 2));
+                            if (!(ptab & 0x8000'0000u)) continue;
+                            for (u32 l3 = 0; l3 < 16; l3++) {
+                                u32 pte = rd(ptab + 12u + (l3 << 2));
+                                if (!pte) continue;
                                 u32 ptel = (pte - 1u) & 0x1FFFFDFFu;
                                 if (!((ptel >> 8) & 1)) continue; // V bit
                                 g_ptcfg.note_sz((((ptel >> 7) & 1) << 1) | ((ptel >> 4) & 1)); // SZ: 0=1KB 1=4KB 2=64KB 3=1MB
-                                h = (h ^ (((u64)l1 << 40) ^ ((u64)l2 << 24) ^ ((u64)l3 << 16) ^ pte)) * 1099511628211ull; } } }
+                                h = (h ^ (((u64)l1 << 40) ^ ((u64)l2 << 24) ^ ((u64)l3 << 16) ^ pte)) * 1099511628211ull;
+                            }
+                        }
+                    }
                     g_ptcfg.note_content(h);
                 }
 #endif
@@ -296,14 +323,17 @@ void core::ma_write(u32 addr, u8 sz, u64 val, bool *success) {
             // privileged mode; SQMD changes whether a user-mode SQ store may pass its check.
             if ((regs.MMUCR.u ^ val) & 0x301u) tlb_bump_epoch_noflush();
             regs.MMUCR.u = val & 0xFCFCFF01; // TI always reads back 0
-            return; }
+            return;
+        }
         case 0xFF000014: { regs.CCN_BASRA = val; return; }
         case 0xFF000018: { regs.CCN_BASRB = val; return; }
         case 0xFF00001C: {
 #if SH4_SMC_FLUSH_ONLY
             if (val & 0x800u) ic_invalidate_blocks();
 #endif
-            regs.CCR.u = val & 0x000089AF; return; }
+            regs.CCR.u = val & 0x000089AF;
+            return;
+        }
         case 0xFF000020: { regs.TRAPA = (val & 0x3FC); return; }
         case 0xFF000024: { regs.EXPEVT = (val & 0xFFF); return; }
         case 0xFF000028: { regs.INTEVT = (val & 0xFFFF); return; }

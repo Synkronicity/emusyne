@@ -10,12 +10,20 @@ namespace SH4 {
 #if defined(__aarch64__)
         if constexpr (sz == 1) asm volatile("ldrb %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
         else if constexpr (sz == 2) asm volatile("ldrh %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
-        else if constexpr (sz == 4) { u32 t; asm volatile("ldr %w0, [%1]" : "=r"(t) : "r"(p) : "memory"); v = t; }
+        else if constexpr (sz == 4) {
+            u32 t;
+            asm volatile("ldr %w0, [%1]" : "=r"(t) : "r"(p) : "memory");
+            v = t;
+        }
         else asm volatile("ldr %0, [%1]" : "=r"(v) : "r"(p) : "memory");
 #else
         if constexpr (sz == 1) asm volatile("movzbl (%1), %k0" : "=r"(v) : "r"(p) : "memory");
         else if constexpr (sz == 2) asm volatile("movzwl (%1), %k0" : "=r"(v) : "r"(p) : "memory");
-        else if constexpr (sz == 4) { u32 t; asm volatile("movl (%1), %0" : "=r"(t) : "r"(p) : "memory"); v = t; }
+        else if constexpr (sz == 4) {
+            u32 t;
+            asm volatile("movl (%1), %0" : "=r"(t) : "r"(p) : "memory");
+            v = t;
+        }
         else asm volatile("movq (%1), %0" : "=r"(v) : "r"(p) : "memory");
 #endif
         return v;
@@ -61,7 +69,10 @@ namespace SH4 {
             static constexpr u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
             const utlb_entry *fe = nullptr;
             for (const auto &e : utlb)
-                if (e.v && ((va & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3])) && (e.sh || e.asid == regs.PTEH.asid)) { fe = &e; break; }
+                if (e.v && ((va & ~om4[e.sz & 3]) == ((e.vpn << 10) & ~om4[e.sz & 3])) && (e.sh || e.asid == regs.PTEH.asid)) {
+                    fe = &e;
+                    break;
+                }
             if (!fe) {
                 if (mmu_map) mmu_map(va & ~0xFFFu, (phys & 0x00FF'FFFFu) & ~0xFFFu, 2, 0x1000);
                 return 0;
@@ -81,13 +92,15 @@ namespace SH4 {
             u32 vbase = va & ~m, pbase = (phys & 0x00FF'FFFFu) & ~m;
             u32 base = vbase, len = pg;
             if (pg > 0x10000) {
-                base = va & ~0xFFFFu; u32 end = vbase + pg;
+                base = va & ~0xFFFFu;
+                u32 end = vbase + pg;
                 len = (end - base > 0x10000) ? 0x10000 : end - base;
             }
             if (mmu_map) mmu_map(base, pbase + (base - vbase), rw ? 2 : 0, len);
             return 0;
         }
-        if (is_write) jit_bus_write(pa, sz, val); else val = jit_bus_read(pa, sz);
+        if (is_write) jit_bus_write(pa, sz, val);
+        else val = jit_bus_read(pa, sz);
         return 1;
     }
 
@@ -171,7 +184,8 @@ namespace SH4 {
     [[gnu::always_inline]] inline u64 core::mem_read(u32 addr) {
         u32 pa = addr & 0x1FFF'FFFF;
         if (ram_base && (pa - 0x0C00'0000) < 0x0200'0000) {
-            u8 *r = ram_at(pa); u64 v;
+            u8 *r = ram_at(pa);
+            u64 v;
             if constexpr (sz == 1) v = *r;
             else if constexpr (sz == 2) v = *reinterpret_cast<u16 *>(r);
             else if constexpr (sz == 4) v = *reinterpret_cast<u32 *>(r);
@@ -264,7 +278,8 @@ namespace SH4 {
 #endif
         u32 pa = addr & 0x1FFF'FFFF;
         if (ram_base && (pa - 0x0C00'0000) < 0x0200'0000) {
-            u32 off = pa & 0x00FF'FFFF; u8 *r = ram_at(off);
+            u32 off = pa & 0x00FF'FFFF;
+            u8 *r = ram_at(off);
             if constexpr (sz == 1) *r = static_cast<u8>(val);
             else if constexpr (sz == 2) *reinterpret_cast<u16 *>(r) = static_cast<u16>(val);
             else if constexpr (sz == 4) *reinterpret_cast<u32 *>(r) = static_cast<u32>(val);

@@ -205,17 +205,22 @@ struct core {
     static constexpr u32 IXLATE_N = 256;
     dxlate_t ixlate[IXLATE_N]{};
     u32 tlb_epoch{1};
-    [[gnu::always_inline]] void tlb_bump_epoch() { tlb_epoch++;
+    [[gnu::always_inline]] void tlb_bump_epoch() {
+        tlb_epoch++;
 #if DC_LOCKSTEP_DIAG
         if (tlb_diag) fprintf(tlb_diag, "B f ep=%u pc=%08x cyc=%llu\n", tlb_epoch, regs.PC, (unsigned long long)*tmu.master_cycles);
 #endif
-        if (mmu_hostmem && mmu_flush_cb) { mmu_flush_cb(); if (mmu_premap) premap_clear(); }
+        if (mmu_hostmem && mmu_flush_cb) {
+            mmu_flush_cb();
+            if (mmu_premap) premap_clear();
+        }
 #if DC_BRANCH_STATS
         bst.mmu_epoch++;
 #endif
     }
 
-    [[gnu::always_inline]] void tlb_bump_epoch_noflush() { tlb_epoch++;
+    [[gnu::always_inline]] void tlb_bump_epoch_noflush() {
+        tlb_epoch++;
 #if DC_LOCKSTEP_DIAG
         if (tlb_diag) fprintf(tlb_diag, "B n ep=%u pc=%08x cyc=%llu\n", tlb_epoch, regs.PC, (unsigned long long)*tmu.master_cycles);
 #endif
@@ -245,8 +250,14 @@ struct core {
             u32 pa = ((e.ppn << 10) & ~om) | (va & om);
             return pa ? pa : 1u;
         };
-        for (auto &e : itlb) { u32 pa = tryone(e); if (pa) return pa; }
-        for (auto &e : utlb) { u32 pa = tryone(e); if (pa) return pa; }
+        for (auto &e : itlb) {
+            u32 pa = tryone(e);
+            if (pa) return pa;
+        }
+        for (auto &e : utlb) {
+            u32 pa = tryone(e);
+            if (pa) return pa;
+        }
         return 0;
     }
 
@@ -258,7 +269,9 @@ struct core {
             const u32 om = ofm[e.sz & 3];
             if ((va & ~om) != ((e.vpn << 10) & ~om)) return false;
             if (!(e.sh || e.asid == asid || (regs.MMUCR.sv && regs.SR.MD))) return false;
-            pa = ((e.ppn << 10) & ~om) | (va & om); offmask = om; return true;
+            pa = ((e.ppn << 10) & ~om) | (va & om);
+            offmask = om;
+            return true;
         };
         for (auto &e : itlb) if (tryone(e)) return true;
         for (auto &e : utlb) if (tryone(e)) return true;
@@ -353,7 +366,11 @@ struct core {
     void *ensure_jit();
     void set_async_workers(i32 n);
     void async_compile(const sh4_compile_job &j, i32 wid);
-    void drop_block_cache() { if (jit_async) async_jit.drain(); block_store.reset(); susp_list.clear(); cur_block = nullptr;
+    void drop_block_cache() {
+        if (jit_async) async_jit.drain();
+        block_store.reset();
+        susp_list.clear();
+        cur_block = nullptr;
 #if SH4_VAMAP
         if (vamap) memset(vamap, 0, sizeof(vamap_slot) * VAMAP_N);
 #endif
@@ -386,26 +403,48 @@ struct core {
 #if DC_HOSTMMU_DIAG
     u64 dbg_hm_demotes{};
     static constexpr i32 DBG_HM_PCN = 512;
-    u32 dbg_hm_pc[DBG_HM_PCN]{}; u32 dbg_hm_pccnt[DBG_HM_PCN]{}; u64 dbg_hm_pc_ovf{};
+    u32 dbg_hm_pc[DBG_HM_PCN]{};
+    u32 dbg_hm_pccnt[DBG_HM_PCN]{};
+    u64 dbg_hm_pc_ovf{};
     void dbg_hm_note_pc(u32 pc) {
         u32 h = ((pc * 2654435761u) >> 15) & (DBG_HM_PCN - 1);
-        for (i32 i = 0; i < 32; i++) { u32 s = (h + static_cast<u32>(i)) & (DBG_HM_PCN - 1);
-            if (dbg_hm_pccnt[s] == 0) { dbg_hm_pc[s] = pc; dbg_hm_pccnt[s] = 1; return; }
-            if (dbg_hm_pc[s] == pc) { dbg_hm_pccnt[s]++; return; } }
+        for (i32 i = 0; i < 32; i++) {
+            u32 s = (h + static_cast<u32>(i)) & (DBG_HM_PCN - 1);
+            if (dbg_hm_pccnt[s] == 0) {
+                dbg_hm_pc[s] = pc;
+                dbg_hm_pccnt[s] = 1;
+                return;
+            }
+            if (dbg_hm_pc[s] == pc) {
+                dbg_hm_pccnt[s]++;
+                return;
+            }
+        }
         dbg_hm_pc_ovf++;
     }
 
     static inline void histo_note(u32 *keys, u32 *cnts, u32 n, u32 key, u64 &ovf) {
         u32 h = ((key * 2654435761u) >> 12) & (n - 1);
-        for (u32 i = 0; i < 32; i++) { u32 s = (h + i) & (n - 1);
-            if (cnts[s] == 0) { keys[s] = key; cnts[s] = 1; return; }
-            if (keys[s] == key) { cnts[s]++; return; } }
+        for (u32 i = 0; i < 32; i++) {
+            u32 s = (h + i) & (n - 1);
+            if (cnts[s] == 0) {
+                keys[s] = key;
+                cnts[s] = 1;
+                return;
+            }
+            if (keys[s] == key) {
+                cnts[s]++;
+                return;
+            }
+        }
         ovf++;
     }
     static constexpr u32 DBG_BAIL_N = 1024;
     u64 dbg_bail_kind[3][2][2]{};
-    u32 dbg_bail_pc[DBG_BAIL_N]{}, dbg_bail_pccnt[DBG_BAIL_N]{}; u64 dbg_bail_pc_ovf{};
-    u32 dbg_bail_pg[DBG_BAIL_N]{}, dbg_bail_pgcnt[DBG_BAIL_N]{}; u64 dbg_bail_pg_ovf{};
+    u32 dbg_bail_pc[DBG_BAIL_N]{}, dbg_bail_pccnt[DBG_BAIL_N]{};
+    u64 dbg_bail_pc_ovf{};
+    u32 dbg_bail_pg[DBG_BAIL_N]{}, dbg_bail_pgcnt[DBG_BAIL_N]{};
+    u64 dbg_bail_pg_ovf{};
     void dbg_bail_note(u32 pc, u32 va, u8 kind, u8 rw, u8 native) {
         dbg_bail_kind[kind > 2 ? 0 : kind][rw & 1][native & 1]++;
         histo_note(dbg_bail_pc, dbg_bail_pccnt, DBG_BAIL_N, pc, dbg_bail_pc_ovf);
@@ -452,9 +491,12 @@ struct core {
     struct branch_stats {
         u64 cond_taken = 0, cond_nottaken = 0;
         u64 bra = 0, bsr = 0, jmp = 0, jsr = 0, rts = 0, rte = 0, braf = 0, bsrf = 0;
-        u64 static_run_hist[65] = {}; u32 cur_static_run = 0;
-        u64 bra_run_hist[65] = {}; u32 cur_bra_run = 0;
-        u32 ras[4096] = {}; u32 ras_sp = 0, ras_max = 0;
+        u64 static_run_hist[65] = {};
+        u32 cur_static_run = 0;
+        u64 bra_run_hist[65] = {};
+        u32 cur_bra_run = 0;
+        u32 ras[4096] = {};
+        u32 ras_sp = 0, ras_max = 0;
         u64 ras_push = 0, ras_pop = 0, ras_hit_top = 0, ras_hit_deep = 0, ras_miss = 0, ras_underflow = 0, ras_overflow = 0, ras_deepsteps = 0;
         u64 jsr_rtsnop = 0;
         u64 mmu_ldtlb = 0, mmu_pgsz[4] = {};
@@ -462,27 +504,69 @@ struct core {
         u64 mmu_epoch = 0;
         u64 mmu_asid_switch = 0;
     } bst;
-    void bst_mmu(u8 sz, u8 asid) { bst.mmu_ldtlb++; bst.mmu_pgsz[sz & 3]++; bst.mmu_asid[asid] = 1; }
-    static inline u32 bst_h(u32 r) { return r > 64 ? 64 : r; }
-    void bst_break_static() { bst.static_run_hist[bst_h(bst.cur_static_run)]++; bst.cur_static_run = 0;
-                              bst.bra_run_hist[bst_h(bst.cur_bra_run)]++; bst.cur_bra_run = 0; }
-
-    void bst_static(bool is_bra) { bst.cur_static_run++; if (is_bra) bst.cur_bra_run++; else { bst.bra_run_hist[bst_h(bst.cur_bra_run)]++; bst.cur_bra_run = 0; } }
-    void bst_push(u32 ret) { bst.ras_push++; if (bst.ras_sp < 4096) { bst.ras[bst.ras_sp++] = ret; if (bst.ras_sp > bst.ras_max) bst.ras_max = bst.ras_sp; } else bst.ras_overflow++; }
-    void bst_ret(u32 target) { bst.ras_pop++;
-        if (bst.ras_sp == 0) { bst.ras_underflow++; return; }
-        for (u32 d = 0; d < bst.ras_sp && d < 64; d++) { if (bst.ras[bst.ras_sp - 1 - d] == target) {
-            if (d == 0) bst.ras_hit_top++; else { bst.ras_hit_deep++; bst.ras_deepsteps += d; }
-            bst.ras_sp -= (d + 1); return; } }
-        bst.ras_miss++; bst.ras_sp--;
+    void bst_mmu(u8 sz, u8 asid) {
+        bst.mmu_ldtlb++;
+        bst.mmu_pgsz[sz & 3]++;
+        bst.mmu_asid[asid] = 1;
     }
 
-    void bst_jsr_rtsnop(u32 target) { u32 pa = target & 0x1FFF'FFFF;
-        if (static_cast<u32>(pa - 0x0C00'0000u) < 0x0200'0000u) { const u16 *p = reinterpret_cast<const u16 *>(ram_at(pa));
-            if (p[0] == 0x000B && p[1] == 0x0009) bst.jsr_rtsnop++; } }
+    static inline u32 bst_h(u32 r) { return r > 64 ? 64 : r; }
+    void bst_break_static() {
+        bst.static_run_hist[bst_h(bst.cur_static_run)]++;
+        bst.cur_static_run = 0;
+        bst.bra_run_hist[bst_h(bst.cur_bra_run)]++;
+        bst.cur_bra_run = 0;
+    }
+
+    void bst_static(bool is_bra) {
+        bst.cur_static_run++;
+        if (is_bra) bst.cur_bra_run++;
+        else {
+            bst.bra_run_hist[bst_h(bst.cur_bra_run)]++;
+            bst.cur_bra_run = 0;
+        }
+    }
+
+    void bst_push(u32 ret) {
+        bst.ras_push++;
+        if (bst.ras_sp < 4096) {
+            bst.ras[bst.ras_sp++] = ret;
+            if (bst.ras_sp > bst.ras_max) bst.ras_max = bst.ras_sp;
+        } else bst.ras_overflow++;
+    }
+
+    void bst_ret(u32 target) {
+        bst.ras_pop++;
+        if (bst.ras_sp == 0) {
+            bst.ras_underflow++;
+            return;
+        }
+        for (u32 d = 0; d < bst.ras_sp && d < 64; d++) {
+            if (bst.ras[bst.ras_sp - 1 - d] == target) {
+                if (d == 0) bst.ras_hit_top++;
+                else {
+                    bst.ras_hit_deep++;
+                    bst.ras_deepsteps += d;
+                }
+                bst.ras_sp -= (d + 1);
+                return;
+            }
+        }
+        bst.ras_miss++;
+        bst.ras_sp--;
+    }
+
+    void bst_jsr_rtsnop(u32 target) {
+        u32 pa = target & 0x1FFF'FFFF;
+        if (static_cast<u32>(pa - 0x0C00'0000u) < 0x0200'0000u) {
+            const u16 *p = reinterpret_cast<const u16 *>(ram_at(pa));
+            if (p[0] == 0x000B && p[1] == 0x0009) bst.jsr_rtsnop++;
+        }
+    }
 
     void dump_branch_stats() {
-        auto &b = bst; u64 total = b.cond_taken + b.cond_nottaken + b.bra + b.bsr + b.jmp + b.jsr + b.rts + b.rte + b.braf + b.bsrf;
+        auto &b = bst;
+        u64 total = b.cond_taken + b.cond_nottaken + b.bra + b.bsr + b.jmp + b.jsr + b.rts + b.rte + b.braf + b.bsrf;
         if (!total) return;
         u64 cond = b.cond_taken + b.cond_nottaken, suncond = b.bra + b.bsr, dyn = b.jmp + b.jsr + b.rts + b.rte + b.braf + b.bsrf;
         fprintf(stderr, "\n[branch-stats] total=%lluM  cond=%.1f%% (T %.0f%%/NT %.0f%%)  static-uncond=%.1f%% (bra %llu bsr %llu)  dynamic=%.1f%%\n",
@@ -491,18 +575,27 @@ struct core {
         fprintf(stderr, "[branch-stats]   dyn breakdown: jmp=%llu jsr=%llu rts=%llu rte=%llu braf=%llu bsrf=%llu  | jsr->RTS;NOP=%llu (%.1f%% of jsr)\n",
             (unsigned long long)b.jmp, (unsigned long long)b.jsr, (unsigned long long)b.rts, (unsigned long long)b.rte, (unsigned long long)b.braf, (unsigned long long)b.bsrf,
             (unsigned long long)b.jsr_rtsnop, b.jsr ? 100.0 * b.jsr_rtsnop / b.jsr : 0.0);
-        u64 srt = 0; for (u32 i = 0; i < 65; i++) srt += b.static_run_hist[i];
+        u64 srt = 0;
+        for (u32 i = 0; i < 65; i++) srt += b.static_run_hist[i];
         fprintf(stderr, "[branch-stats]   static-reach run length (consec static-target branches before a dynamic wall), %%<=N: ");
-        for (u32 n : {0u, 1u, 2u, 3u, 4u, 7u, 15u, 31u, 64u}) { u64 a = 0; for (u32 i = 0; i <= n && i < 65; i++) a += b.static_run_hist[i]; fprintf(stderr, "<=%u:%.0f%% ", n, srt ? 100.0 * a / srt : 0); }
+        for (u32 n : {0u, 1u, 2u, 3u, 4u, 7u, 15u, 31u, 64u}) {
+            u64 a = 0;
+            for (u32 i = 0; i <= n && i < 65; i++) a += b.static_run_hist[i];
+            fprintf(stderr, "<=%u:%.0f%% ", n, srt ? 100.0 * a / srt : 0);
+        }
         fprintf(stderr, "  (mean run interrupted by dyn every ~%.1f branches)\n", srt ? static_cast<f64>(cond + suncond) / dyn : 0.0);
         u64 rp = b.ras_pop ? b.ras_pop : 1;
         fprintf(stderr, "[branch-stats]   RAS: push=%llu pop=%llu  hit-top=%.1f%% hit-deep=%.1f%% miss=%.1f%% underflow=%.1f%%  maxdepth=%u avg-deep-search=%.2f\n",
             (unsigned long long)b.ras_push, (unsigned long long)b.ras_pop, 100.0 * b.ras_hit_top / rp, 100.0 * b.ras_hit_deep / rp, 100.0 * b.ras_miss / rp, 100.0 * b.ras_underflow / rp,
             b.ras_max, b.ras_hit_deep ? static_cast<f64>(b.ras_deepsteps) / b.ras_hit_deep : 0.0);
-        if (b.mmu_ldtlb) { u32 nasid = 0; for (u32 i = 0; i < 256; i++) nasid += b.mmu_asid[i]; u64 m = b.mmu_ldtlb;
+        if (b.mmu_ldtlb) {
+            u32 nasid = 0;
+            for (u32 i = 0; i < 256; i++) nasid += b.mmu_asid[i];
+            u64 m = b.mmu_ldtlb;
             fprintf(stderr, "[branch-stats]   MMU: utlb-loads=%llu  pagesize 1KB=%.1f%% 4KB=%.1f%% 64KB=%.1f%% 1MB=%.1f%%  distinct-ASIDs=%u  tlb-invalidations(epoch-bumps)=%llu\n",
                 (unsigned long long)m, 100.0 * b.mmu_pgsz[0] / m, 100.0 * b.mmu_pgsz[1] / m, 100.0 * b.mmu_pgsz[2] / m, 100.0 * b.mmu_pgsz[3] / m, nasid, (unsigned long long)b.mmu_epoch);
-            fprintf(stderr, "[branch-stats]   MMU: ASID-switches=%llu (host-map flush points if flush-on-switch)\n", (unsigned long long)b.mmu_asid_switch); }
+            fprintf(stderr, "[branch-stats]   MMU: ASID-switches=%llu (host-map flush points if flush-on-switch)\n", (unsigned long long)b.mmu_asid_switch);
+        }
         fprintf(stderr, "[branch-stats]   MMU faults: guest-TLB-miss=%llu prot=%llu ipw=%llu\n",
             (unsigned long long)mmu_miss_count, (unsigned long long)mmu_prot_count, (unsigned long long)mmu_ipw_count);
     }
@@ -544,7 +637,10 @@ struct core {
 #if DC_FD_COUNT
         if (__builtin_expect(!old_fd && regs.SR.FD, 0)) dbg_fd_windows++;
 #endif
-        if (__builtin_expect(!mmu_on && !old_fd && regs.SR.FD, 0)) { unlink_all_edges(); bake_note_flush(); }
+        if (__builtin_expect(!mmu_on && !old_fd && regs.SR.FD, 0)) {
+            unlink_all_edges();
+            bake_note_flush();
+        }
     }
     [[gnu::always_inline]] inline void fill_edge(sh4_block_t *cb, sh4_block_t *s, u32 va);
     [[gnu::always_inline]] static inline void bake_prof_record(sh4_block_t *bl, u32 xva);
@@ -562,7 +658,12 @@ struct core {
     u16 jit_hot_n{SH4_JIT_HOT};
     bool jit_hot_checked{};
     std::vector<sh4_block_t *> susp_list;
-    void susp_register(sh4_block_t *bl) { if (!bl->on_susp) { bl->on_susp = 1; susp_list.push_back(bl); } }
+    void susp_register(sh4_block_t *bl) {
+        if (!bl->on_susp) {
+            bl->on_susp = 1;
+            susp_list.push_back(bl);
+        }
+    }
     u64 dbg_ici_scanned{};
     void ic_invalidate_blocks();
     [[gnu::always_inline]] inline bool verify_gen(sh4_block_t *bl, u32 off);
@@ -632,7 +733,8 @@ struct core {
     void win_unmap(u32 va, u32 bytes) { if (mmu_hostmem && mmu_unmap_cb) mmu_unmap_cb(va, bytes); }
     template<typename E> void win_unmap_entry(const E &e) {
         static const u32 om4[4] = {0x3FFu, 0xFFFu, 0xFFFFu, 0xFFFFFu};
-        u32 m = om4[e.sz & 3]; win_unmap((e.vpn << 10) & ~m, m + 1);
+        u32 m = om4[e.sz & 3];
+        win_unmap((e.vpn << 10) & ~m, m + 1);
     }
     void (*mmu_relayout)(void *ctx){};
     void *mmu_relayout_ctx{};
@@ -696,16 +798,27 @@ struct core {
     void give_memaccess(memaccess_t *to);
 
     u64 jit_bus_read(u32 addr, u8 sz) {
-        switch (sz) { case 1: return mem_read<1, false>(addr); case 2: return mem_read<2, false>(addr);
-                      case 4: return mem_read<4, false>(addr); default: return mem_read<8, false>(addr); }
+        switch (sz) {
+            case 1: return mem_read<1, false>(addr);
+            case 2: return mem_read<2, false>(addr);
+            case 4: return mem_read<4, false>(addr);
+            default: return mem_read<8, false>(addr);
+        }
     }
 
     void jit_bus_write(u32 addr, u8 sz, u64 val) {
-        switch (sz) { case 1: mem_write<1, false, false>(addr, val); break; case 2: mem_write<2, false, false>(addr, val); break;
-                      case 4: mem_write<4, false, false>(addr, val); break; default: mem_write<8, false, false>(addr, val); break; }
+        switch (sz) {
+            case 1: mem_write<1, false, false>(addr, val); break;
+            case 2: mem_write<2, false, false>(addr, val); break;
+            case 4: mem_write<4, false, false>(addr, val); break;
+            default: mem_write<8, false, false>(addr, val); break;
+        }
     }
 
-    void jit_ldtlb() { utlb_load_ldtlb(); update_sq_remap(regs.PTEH.vpn, regs.PTEL.ppn); }
+    void jit_ldtlb() {
+        utlb_load_ldtlb();
+        update_sq_remap(regs.PTEH.vpn, regs.PTEL.ppn);
+    }
 
     DBG_START
         console_view *console{};

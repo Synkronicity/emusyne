@@ -104,7 +104,7 @@ void TMU_chan::underflow() {
 }
 
 static void sch_chan_underflow(void *ptr, u64 key, u64 clock, u32 jitter) {
-    auto *th = static_cast<TMU *>(ptr);;
+    auto *th = static_cast<TMU *>(ptr);
     th->channels[key].underflow();
 }
 

@@ -27,17 +27,25 @@ struct ptcfg_tracker {
     unsigned long long switches = 0, last_print = 0;
     void note(u32 asid, u32 ttb) {
         switches++;
-        asids.insert(asid); ttbs.insert(ttb);
+        asids.insert(asid);
+        ttbs.insert(ttb);
         pairs.insert((static_cast<u64>(asid) << 32) | ttb);
-        if (switches - last_print >= 1000) { last_print = switches;
+        if (switches - last_print >= 1000) {
+            last_print = switches;
             fprintf(stderr, "[ptcfg] events=%llu distinct: asid=%zu ttb=%zu (asid,ttb)=%zu content=%zu/%llu\n",
-                    switches, asids.size(), ttbs.size(), pairs.size(), content.size(), content_samples); }
+                    switches, asids.size(), ttbs.size(), pairs.size(), content.size(), content_samples);
+        }
     }
 
-    void note_content(u64 h) { content_samples++; content.insert(h); }
+    void note_content(u64 h) {
+        content_samples++;
+        content.insert(h);
+    }
+
     void note_sz(u32 sz) { szhist[sz & 3]++; }
     ~ptcfg_tracker() {
-        unsigned long long tot = szhist[0] + szhist[1] + szhist[2] + szhist[3]; if (!tot) tot = 1;
+        unsigned long long tot = szhist[0] + szhist[1] + szhist[2] + szhist[3];
+        if (!tot) tot = 1;
         fprintf(stderr, "[ptcfg FINAL] events=%llu distinct: asid=%zu ttb=%zu (asid,ttb)=%zu | page-table content: %zu distinct states over %llu samples\n",
                 switches, asids.size(), ttbs.size(), pairs.size(), content.size(), content_samples);
         fprintf(stderr, "[ptsize] PTE page-size mix (last-epoch walks): 1KB=%.1f%% 4KB=%.1f%% 64KB=%.1f%% 1MB=%.1f%%  (n=%llu PTEs)\n",
@@ -69,8 +77,15 @@ struct bus_hist_t {
     void note(u32 addr) {
         region[(addr >> 24) & 0xFF]++;
         auto &e = slot[(addr >> 2) & 4095];
-        if (e.addr == addr) { e.n++; return; }
-        if (!e.n) { e.addr = addr; e.n = 1; return; }
+        if (e.addr == addr) {
+            e.n++;
+            return;
+        }
+        if (!e.n) {
+            e.addr = addr;
+            e.n = 1;
+            return;
+        }
         if (!--e.n) e.addr = addr;
     }
 
@@ -78,10 +93,17 @@ struct bus_hist_t {
         fprintf(stderr, "[bus-hist %s] regions:", tag);
         for (u32 r = 0; r < 256; r++) if (region[r]) fprintf(stderr, " %02x=%llu", r, (unsigned long long)region[r]);
         fprintf(stderr, "\n[bus-hist %s] top:", tag);
-        for (i32 k = 0; k < 12; k++) { u64 best = 0; u32 bi = 0;
-            for (u32 i = 0; i < 4096; i++) if (slot[i].n > best) { best = slot[i].n; bi = i; }
+        for (i32 k = 0; k < 12; k++) {
+            u64 best = 0;
+            u32 bi = 0;
+            for (u32 i = 0; i < 4096; i++) if (slot[i].n > best) {
+                best = slot[i].n;
+                bi = i;
+            }
             if (!best) break;
-            fprintf(stderr, " %08x=%llu", slot[bi].addr, (unsigned long long)best); slot[bi].n = 0; }
+            fprintf(stderr, " %08x=%llu", slot[bi].addr, (unsigned long long)best);
+            slot[bi].n = 0;
+        }
         fprintf(stderr, "\n");
     }
 };
@@ -232,7 +254,11 @@ void core::set_async_workers(i32 n) {
     if (!async_jit.running() && async_ctxs.empty()) return;
     bool was_running = async_jit.running();
     async_jit.stop();
-    for (void *c : async_ctxs) { auto *m = static_cast<sh4_mir *>(c); m->finish(); delete m; }
+    for (void *c : async_ctxs) {
+        auto *m = static_cast<sh4_mir *>(c);
+        m->finish();
+        delete m;
+    }
     async_ctxs.clear();
     if (was_running) jit_full_flush();
 }
@@ -240,12 +266,18 @@ void core::set_async_workers(i32 n) {
 #if SH4_REFINE_STATS
 void sh4_refine_ras(u32 kind, u32 value) {
     auto &g = g_refine;
-    if (kind == 0) { g.ras_call++; g.ras[g.ras_sp & 15] = value; g.ras_sp++; return; }
+    if (kind == 0) {
+        g.ras_call++;
+        g.ras[g.ras_sp & 15] = value;
+        g.ras_sp++;
+        return;
+    }
     g.ras_ret++;
     const u32 depth = g.ras_sp < 16 ? g.ras_sp : 16;
     for (u32 d = 0; d < depth; d++)
         if (g.ras[(g.ras_sp - 1 - d) & 15] == value) {
-            if (d == 0) g.ras_top++; else g.ras_deep++;
+            if (d == 0) g.ras_top++;
+            else g.ras_deep++;
             g.ras_sp -= d + 1;
             return;
         }
@@ -288,41 +320,50 @@ core::~core() {
     sh4_refine_report();
 #endif
 #ifdef DC_DIAG_JIT
-    g_bus_hist_r.report("rd"); g_bus_hist_w.report("wr");
-    { fprintf(stderr, "[pref-dest]"); for (u32 r = 0; r < 256; r++) if (g_pref_dest[r]) fprintf(stderr, " %02x=%llu", r, (unsigned long long)g_pref_dest[r]); fprintf(stderr, "\n"); }
-    { u64 nulls = dbg_link_notready + dbg_link_nonram + dbg_link_mmu + dbg_link_fd;
-      u64 ev_ends = dbg_native_dispatch > nulls ? dbg_native_dispatch - nulls : 0;
-      u64 trans = dbg_drv_fast + dbg_hardlink_hits + dbg_link_calls;
-      fprintf(stderr, "[burst] bursts=%llu | transitions=%llu (hardlink=%llu drv-fast=%llu link_resolve=%llu of which C-fast=%llu)\n",
+    g_bus_hist_r.report("rd");
+    g_bus_hist_w.report("wr");
+    {
+        fprintf(stderr, "[pref-dest]");
+        for (u32 r = 0; r < 256; r++) if (g_pref_dest[r]) fprintf(stderr, " %02x=%llu", r, (unsigned long long)g_pref_dest[r]);
+        fprintf(stderr, "\n");
+    }
+    {
+        u64 nulls = dbg_link_notready + dbg_link_nonram + dbg_link_mmu + dbg_link_fd;
+        u64 ev_ends = dbg_native_dispatch > nulls ? dbg_native_dispatch - nulls : 0;
+        u64 trans = dbg_drv_fast + dbg_hardlink_hits + dbg_link_calls;
+        fprintf(stderr, "[burst] bursts=%llu | transitions=%llu (hardlink=%llu drv-fast=%llu link_resolve=%llu of which C-fast=%llu)\n",
               (unsigned long long)dbg_native_dispatch, (unsigned long long)trans,
               (unsigned long long)dbg_hardlink_hits, (unsigned long long)dbg_drv_fast,
               (unsigned long long)dbg_link_calls, (unsigned long long)dbg_link_fast);
-      fprintf(stderr, "[burst] ends: event=%llu notready=%llu nonram=%llu mmu=%llu fd=%llu | blocks/burst=%.1f\n",
+        fprintf(stderr, "[burst] ends: event=%llu notready=%llu nonram=%llu mmu=%llu fd=%llu | blocks/burst=%.1f\n",
               (unsigned long long)ev_ends, (unsigned long long)dbg_link_notready, (unsigned long long)dbg_link_nonram,
               (unsigned long long)dbg_link_mmu, (unsigned long long)dbg_link_fd,
               dbg_native_dispatch ? (f64)(trans + dbg_native_dispatch) / (f64)dbg_native_dispatch : 0.0);
-      extern u64 g_dbg_sqrt_f, g_dbg_sqrt_d;
-      fprintf(stderr, "[burst] C call-outs: bus_r=%llu bus_w=%llu xl=%llu sqrtf=%llu sqrtd=%llu frchg=%llu fschg=%llu ldsfpscr=%llu ldcsr=%llu rte=%llu ldtlb=%llu pref=%llu\n",
+        extern u64 g_dbg_sqrt_f, g_dbg_sqrt_d;
+        fprintf(stderr, "[burst] C call-outs: bus_r=%llu bus_w=%llu xl=%llu sqrtf=%llu sqrtd=%llu frchg=%llu fschg=%llu ldsfpscr=%llu ldcsr=%llu rte=%llu ldtlb=%llu pref=%llu\n",
               (unsigned long long)dbg_bus_r, (unsigned long long)dbg_bus_w, (unsigned long long)(dbg_xl_r + dbg_xl_w),
               (unsigned long long)g_dbg_sqrt_f, (unsigned long long)g_dbg_sqrt_d,
               (unsigned long long)dbg_tramp[TRAMP_FRCHG], (unsigned long long)dbg_tramp[TRAMP_FSCHG],
               (unsigned long long)dbg_tramp[TRAMP_LDSFPSCR], (unsigned long long)dbg_tramp[TRAMP_LDCSR],
               (unsigned long long)dbg_tramp[TRAMP_RTE], (unsigned long long)dbg_tramp[TRAMP_LDTLB],
-              (unsigned long long)dbg_tramp[TRAMP_PREF]); }
+              (unsigned long long)dbg_tramp[TRAMP_PREF]);
+    }
 #endif
 #if DC_CF_VERIFY
     if (g_cf_mismatch) fprintf(stderr, "[cf-verify] const-fold address MISMATCHES=%llu last: op=%04x blk=%08x\n",
                                (unsigned long long)g_cf_mismatch, g_cf_mm_op, g_cf_mm_blk);
 #endif
 #if SH4_RPIN_AUDIT
-    { u64 saved = g_rpin_audit[0], blocks = g_rpin_audit[1], exc = g_rpin_audit[2], entries = g_rpin_audit[3];
-      u64 xl = dbg_xl_r + dbg_xl_w;
-      long long net = static_cast<long long>(saved) - 14ll * static_cast<long long>(entries)
+    {
+        u64 saved = g_rpin_audit[0], blocks = g_rpin_audit[1], exc = g_rpin_audit[2], entries = g_rpin_audit[3];
+        u64 xl = dbg_xl_r + dbg_xl_w;
+        long long net = static_cast<long long>(saved) - 14ll * static_cast<long long>(entries)
                       - 7ll * static_cast<long long>(xl) - 14ll * static_cast<long long>(exc);
-      fprintf(stderr, "[rpin-audit] saved_ops=%llu native_blocks=%llu (%.2f/blk) | entries=%llu xl_calls=%llu exc_in_native=%llu\n",
+        fprintf(stderr, "[rpin-audit] saved_ops=%llu native_blocks=%llu (%.2f/blk) | entries=%llu xl_calls=%llu exc_in_native=%llu\n",
               (unsigned long long)saved, (unsigned long long)blocks, blocks ? (f64)saved / (f64)blocks : 0.0,
               (unsigned long long)entries, (unsigned long long)xl, (unsigned long long)exc);
-      fprintf(stderr, "[rpin-audit] best-case net = saved - 14*entries - 7*xl - 14*exc = %lld mem-ops (positive = regpin would pay)\n", net); }
+        fprintf(stderr, "[rpin-audit] best-case net = saved - 14*entries - 7*xl - 14*exc = %lld mem-ops (positive = regpin would pay)\n", net);
+    }
 #endif
 #if DC_JIT_STATS
     if (jit_hardlink) fprintf(stderr, "[hardlink] detect=%llu fills=%llu TOTAL fast-path hits=%llu\n", (unsigned long long)dbg_hl_detect, (unsigned long long)dbg_hl_fill, (unsigned long long)dbg_hardlink_hits);
@@ -335,10 +376,15 @@ core::~core() {
 #endif
 #endif
 #if SH4_VAMAP
-    free(vamap); vamap = nullptr;
+    free(vamap);
+    vamap = nullptr;
 #endif
     async_jit.stop();
-    for (void *c : async_ctxs) { auto *m = static_cast<sh4_mir *>(c); m->finish(); delete m; }
+    for (void *c : async_ctxs) {
+        auto *m = static_cast<sh4_mir *>(c);
+        m->finish();
+        delete m;
+    }
     async_ctxs.clear();
 }
 

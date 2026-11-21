@@ -37,11 +37,31 @@ SH4ins(MOVLI) {
 #else
 #define BAKE_AUDIT_LIT(ins)
 #endif
-SH4ins(MOVLI_RAM) { BAKE_AUDIT_LIT(ins) auto *p = cpu->ram_at(BAKED_OFF(ins)); RN = *reinterpret_cast<u32 *>(p); PCinc; DISPATCH_NEXT; }
-SH4ins(MOVWI_RAM) { BAKE_AUDIT_LIT(ins) auto *p = cpu->ram_at(BAKED_OFF(ins)); RN = sign_extend<16>(*reinterpret_cast<u16 *>(p)); PCinc; DISPATCH_NEXT; }
+SH4ins(MOVLI_RAM) {
+    BAKE_AUDIT_LIT(ins) auto *p = cpu->ram_at(BAKED_OFF(ins));
+    RN = *reinterpret_cast<u32 *>(p);
+    PCinc;
+    DISPATCH_NEXT;
+}
+
+SH4ins(MOVWI_RAM) {
+    BAKE_AUDIT_LIT(ins) auto *p = cpu->ram_at(BAKED_OFF(ins));
+    RN = sign_extend<16>(*reinterpret_cast<u16 *>(p));
+    PCinc;
+    DISPATCH_NEXT;
+}
 #define BAKED_VAL(ins) ((static_cast<u32>(static_cast<u16>((ins)->disp)) << 16) | static_cast<u32>((ins)->imm))
-SH4ins(MOVLI_CONST) { RN = BAKED_VAL(ins); PCinc; DISPATCH_NEXT; }
-SH4ins(MOVWI_CONST) { RN = sign_extend<16>(static_cast<u16>((ins)->imm)); PCinc; DISPATCH_NEXT; }
+SH4ins(MOVLI_CONST) {
+    RN = BAKED_VAL(ins);
+    PCinc;
+    DISPATCH_NEXT;
+}
+
+SH4ins(MOVWI_CONST) {
+    RN = sign_extend<16>(static_cast<u16>((ins)->imm));
+    PCinc;
+    DISPATCH_NEXT;
+}
 
 SH4ins(MOVBL)
 {

@@ -46,8 +46,10 @@ void core::raise_exception(u32 expevt, u32 vector_offset)
 {
 #if DC_FD_COUNT
     if (expevt == 0x800u) {
-        { dbg_fd800++;
-            static std::unordered_set<u32> pcs; if (pcs.insert(regs.PC).second) dbg_fd800_pcs = pcs.size();
+        {
+            dbg_fd800++;
+            static std::unordered_set<u32> pcs;
+            if (pcs.insert(regs.PC).second) dbg_fd800_pcs = pcs.size();
             if ((dbg_fd800 & 0x3FF) == 1) fprintf(stderr, "[fd-count] 0x800 raises=%llu distinct-PCs=%llu arms=%llu traps=%llu divert-ins=%llu (pc=%08x)\n",
                         (unsigned long long)dbg_fd800, (unsigned long long)dbg_fd800_pcs,
                         (unsigned long long)dbg_fd_windows, (unsigned long long)dbg_fd_traps,
@@ -62,7 +64,10 @@ void core::raise_exception(u32 expevt, u32 vector_offset)
         dbg_nullfaults++;
 #if defined(_WIN32) && DC_HOSTMMU_DIAG
         static i32 forensic_dumps = 0;
-        if (forensic_dumps < 3) { forensic_dumps++; ::dc_fastmem::hostmmu_forensic_dump(regs.PC, regs.TEA, expevt); }
+        if (forensic_dumps < 3) {
+            forensic_dumps++;
+            ::dc_fastmem::hostmmu_forensic_dump(regs.PC, regs.TEA, expevt);
+        }
 #endif
     }
 #if DC_LOCKSTEP_DIAG

@@ -33,7 +33,11 @@ namespace SH4 {
 
     inline bool core::block_smc_dirty(sh4_block_t *bl, u32 off) {
         if (!block_store.stale(bl)) return false;
-        if (block_hash(off, bl->byte_span) == bl->hash) { block_store.snapshot(bl); dbg_selfcheck++; return false; }
+        if (block_hash(off, bl->byte_span) == bl->hash) {
+            block_store.snapshot(bl);
+            dbg_selfcheck++;
+            return false;
+        }
         return true;
     }
 
@@ -65,12 +69,21 @@ namespace SH4 {
         dbg_bake_requeue++;
 #endif
         if (cb->jit_state != 1) return;
-        if (jit_async) { cb->bake_rq = 1; return; }
-        cb->native = nullptr; cb->native_fi = nullptr; cb->jit_state = 0; cb->jit_va = 0;
+        if (jit_async) {
+            cb->bake_rq = 1;
+            return;
+        }
+        cb->native = nullptr;
+        cb->native_fi = nullptr;
+        cb->jit_state = 0;
+        cb->jit_va = 0;
         cb->jit_hot = static_cast<u16>(jit_hot_n - 1);
         cb->native_gen++;
         unlink_in_edges(cb);
-        if (cb->has_bakes) { cb->has_bakes = 0; bake_note_flush(); }
+        if (cb->has_bakes) {
+            cb->has_bakes = 0;
+            bake_note_flush();
+        }
     }
 
     [[gnu::cold]] inline void core::unlink_all_edges() {
@@ -92,9 +105,13 @@ namespace SH4 {
         i32 i = (cb->edge_va[0] == va) ? 0 : (cb->edge_kind == 2 && cb->edge_va[1] == va) ? 1 : -1;
         if (i < 0) return;
         if (__builtin_expect(s->has_fpu && cb->fd_unguarded, 0)) return;
-        if (__builtin_expect(cb->bake_want & (1u << i), 0)) { bake_requeue(cb); return; }
+        if (__builtin_expect(cb->bake_want & (1u << i), 0)) {
+            bake_requeue(cb);
+            return;
+        }
         if (cb->edge_block[i] == s) return;
-        cb->edge_block[i] = s; s->in_edges.push_back(&cb->edge_block[i]);
+        cb->edge_block[i] = s;
+        s->in_edges.push_back(&cb->edge_block[i]);
 #if DC_JIT_STATS
         dbg_hl_fill++;
 #endif
@@ -103,8 +120,13 @@ namespace SH4 {
     [[gnu::always_inline]] inline void core::bake_prof_record(sh4_block_t *bl, u32 xva) {
         if (bl->prof_cnt[0] && bl->prof_va[0] == xva) { if (bl->prof_cnt[0] < 255) bl->prof_cnt[0]++; }
         else if (bl->prof_cnt[1] && bl->prof_va[1] == xva) { if (bl->prof_cnt[1] < 255) bl->prof_cnt[1]++; }
-        else if (!bl->prof_cnt[0]) { bl->prof_va[0] = xva; bl->prof_cnt[0] = 1; }
-        else if (!bl->prof_cnt[1]) { bl->prof_va[1] = xva; bl->prof_cnt[1] = 1; }
+        else if (!bl->prof_cnt[0]) {
+            bl->prof_va[0] = xva;
+            bl->prof_cnt[0] = 1;
+        } else if (!bl->prof_cnt[1]) {
+            bl->prof_va[1] = xva;
+            bl->prof_cnt[1] = 1;
+        }
     }
 
     inline u8 core::detect_static_edges(u32 pc, u32 start_off, u32 byte_span, u32 va_out[2]) {
@@ -113,15 +135,23 @@ namespace SH4 {
             u16 br = *reinterpret_cast<u16 *>(ram_at((start_off + (n - 2) * 2) & 0xFF'FFFFu));
             u32 bpc = pc + (n - 2) * 2;
             if ((br & 0xF000) == 0xA000 || (br & 0xF000) == 0xB000) { // BRA / BSR
-                va_out[0] = bpc + 4 + static_cast<u32>(sign_extend<12>(br & 0xFFF)) * 2; return 1; }
+                va_out[0] = bpc + 4 + static_cast<u32>(sign_extend<12>(br & 0xFFF)) * 2;
+                return 1;
+            }
             if ((br & 0xFF00) == 0x8D00 || (br & 0xFF00) == 0x8F00) { // BT/S / BF/S
-                va_out[0] = bpc + 4 + static_cast<u32>(sign_extend<8>(br & 0xFF)) * 2; va_out[1] = bpc + 4; return 2; }
+                va_out[0] = bpc + 4 + static_cast<u32>(sign_extend<8>(br & 0xFF)) * 2;
+                va_out[1] = bpc + 4;
+                return 2;
+            }
         }
         if (n >= 1) {
             u16 br = *reinterpret_cast<u16 *>(ram_at((start_off + (n - 1) * 2) & 0xFF'FFFFu));
             u32 bpc = pc + (n - 1) * 2;
             if ((br & 0xFF00) == 0x8900 || (br & 0xFF00) == 0x8B00) { // BT / BF
-                va_out[0] = bpc + 4 + static_cast<u32>(sign_extend<8>(br & 0xFF)) * 2; va_out[1] = bpc + 2; return 2; }
+                va_out[0] = bpc + 4 + static_cast<u32>(sign_extend<8>(br & 0xFF)) * 2;
+                va_out[1] = bpc + 2;
+                return 2;
+            }
         }
         return 0;
     }
@@ -177,21 +207,28 @@ namespace SH4 {
         for (u32 i = 0; i < ek; i++) {
             if (jit_bakelink >= 2) {
                 u32 tot = static_cast<u32>(bl->prof_cnt[0]) + bl->prof_cnt[1];
-                if (tot < 2) { if (!mmu_on) q.want |= 1u << i; continue; }
+                if (tot < 2) {
+                    if (!mmu_on) q.want |= 1u << i;
+                    continue;
+                }
                 bool warm = false;
                 for (u32 j = 0; j < 2; j++)
                     if (bl->prof_va[j] == eva[i] && bl->prof_cnt[j] >= 2 && bl->prof_cnt[j] * 4u >= tot * 3u) warm = true;
                 if (!warm) continue;
             }
             if (sh4_block_t *t = resolve_bake_target(eva[i], slice, pc, bl->start_off, ofm)) {
-                q.blk[i] = t; q.fi[i] = t->native_fi; q.va[i] = eva[i]; q.gen[i] = t->native_gen;
+                q.blk[i] = t;
+                q.fi[i] = t->native_fi;
+                q.va[i] = eva[i];
+                q.gen[i] = t->native_gen;
             } else if (!mmu_on) q.want |= 1u << i;
         }
     }
 
     inline void core::ic_invalidate_blocks() {
 #if DC_SH4_PROF
-        sh4prof_scope sprof(&g_sh4p_ici); g_sh4p_ici_n++;
+        sh4prof_scope sprof(&g_sh4p_ici);
+        g_sh4p_ici_n++;
 #endif
         dbg_ici_count++;
         ici_gen++;
@@ -214,14 +251,25 @@ namespace SH4 {
     }
 
     [[gnu::always_inline]] inline bool core::verify_gen(sh4_block_t *bl, u32 off) {
-        if (bl->code_prot) { bl->verified_gen = ici_gen; return true; }
+        if (bl->code_prot) {
+            bl->verified_gen = ici_gen;
+            return true;
+        }
         if (bl->verified_gen == ici_gen) return true;
-        if (block_hash(off, bl->byte_span) != bl->hash) { dbg_vfail = 1; return false; }
-        if (bl->jit_state == 1 && bl->rgn_n && region_hash(bl) != bl->rgn_hash) { dbg_vfail = 3; return false; }
+        if (block_hash(off, bl->byte_span) != bl->hash) {
+            dbg_vfail = 1;
+            return false;
+        }
+        if (bl->jit_state == 1 && bl->rgn_n && region_hash(bl) != bl->rgn_hash) {
+            dbg_vfail = 3;
+            return false;
+        }
         if (bl->jit_state == 1 && bl->devirt) {
             if (*reinterpret_cast<const u16 *>(ram_at(bl->devirt_stub_off)) != 0x000Bu ||
-                *reinterpret_cast<const u16 *>(ram_at(bl->devirt_stub_off + 2u)) != 0x0009u)
-                { dbg_vfail = 2; return false; }
+                *reinterpret_cast<const u16 *>(ram_at(bl->devirt_stub_off + 2u)) != 0x0009u) {
+                dbg_vfail = 2;
+                return false;
+            }
         }
         bl->verified_gen = ici_gen;
         if (bl->jit_state == 1 && !bl->jit_va) bl->jit_va = bl->native_va;
@@ -259,14 +307,27 @@ namespace SH4 {
                 bool ov = bl->start_off < off + len && off < bl->start_off + bl->byte_span;
                 if (bl->valid && ov && block_hash(bl->start_off, bl->byte_span) != bl->hash) {
                     bl->valid = 0;
-                    bl->native = nullptr; bl->native_fi = nullptr; bl->jit_state = 0; bl->jit_hot = 0; bl->jit_va = 0; bl->devirt = 0;
+                    bl->native = nullptr;
+                    bl->native_fi = nullptr;
+                    bl->jit_state = 0;
+                    bl->jit_hot = 0;
+                    bl->jit_va = 0;
+                    bl->devirt = 0;
                     unlink_in_edges(bl);
                     bl->native_gen++;
-                    if (bl->has_bakes) { bl->has_bakes = 0; bake_note_flush(); }
+                    if (bl->has_bakes) {
+                        bl->has_bakes = 0;
+                        bake_note_flush();
+                    }
                     any = true;
                 } else if (bl->valid && bl->jit_state == 1 && bl->rgn_n && region_overlaps(bl, off, len)
                            && region_hash(bl) != bl->rgn_hash) {
-                    bl->native = nullptr; bl->native_fi = nullptr; bl->jit_state = 0; bl->jit_hot = 0; bl->jit_va = 0; bl->devirt = 0;
+                    bl->native = nullptr;
+                    bl->native_fi = nullptr;
+                    bl->jit_state = 0;
+                    bl->jit_hot = 0;
+                    bl->jit_va = 0;
+                    bl->devirt = 0;
                     unlink_in_edges(bl);
                     bl->native_gen++;
                     any = true;
@@ -289,13 +350,17 @@ namespace SH4 {
         if (sh4_block_t *bl = cur_block) {
             if (bl->no_fastmem) return;
 #if DC_HOSTMMU_DIAG
-            dbg_hm_demotes++; dbg_hm_note_pc(cur_base_pc);
+            dbg_hm_demotes++;
+            dbg_hm_note_pc(cur_base_pc);
 #endif
             if (bl->rgn_n && (bl->jit_state == 1 || bl->no_region)) {
                 if (bl->no_region) return;
                 bl->no_region = 1;
             } else bl->no_fastmem = 1;
-            bl->native = nullptr; bl->native_fi = nullptr; bl->jit_state = 0; bl->jit_va = 0;
+            bl->native = nullptr;
+            bl->native_fi = nullptr;
+            bl->jit_state = 0;
+            bl->jit_va = 0;
             unlink_in_edges(bl);
             bl->native_gen++;
         }
@@ -306,15 +371,20 @@ namespace SH4 {
     [[gnu::cold]] inline void core::fastmem_mark_block() {
         cur_block->no_fastmem = 1;
 #ifdef DC_DIAG_JIT
-        static u64 mk = 0; if (((++mk) & 0x3FF) == 1) fprintf(stderr, "[fastmem] warmup-marked blocks=%llu\n", (unsigned long long)mk);
+        static u64 mk = 0;
+        if (((++mk) & 0x3FF) == 1) fprintf(stderr, "[fastmem] warmup-marked blocks=%llu\n", (unsigned long long)mk);
 #endif
     }
 
     [[gnu::noinline]] inline sh4_block_t *core::link_slow(u32 off, u8 slice) {
         sh4_block_t *s = block_store.get(off);
         if (sh4_block_t *cb = cur_block) {
-            if (cb->link_next != s) { cb->link_alt = cb->link_next; cb->link_next = s; }
-            cb->link_epoch = tlb_epoch; cb->link_asid = static_cast<u8>(regs.PTEH.asid);
+            if (cb->link_next != s) {
+                cb->link_alt = cb->link_next;
+                cb->link_next = s;
+            }
+            cb->link_epoch = tlb_epoch;
+            cb->link_asid = static_cast<u8>(regs.PTEH.asid);
         }
         if (!s->valid || (s->sens && s->slice != slice)
 #if SH4_SMC_FLUSH_ONLY
@@ -324,10 +394,17 @@ namespace SH4 {
 #endif
            ) {
             build_block(s, off, slice);
-            s->native = nullptr; s->native_fi = nullptr; s->jit_state = 0; s->jit_hot = 0; s->jit_va = 0;
+            s->native = nullptr;
+            s->native_fi = nullptr;
+            s->jit_state = 0;
+            s->jit_hot = 0;
+            s->jit_va = 0;
             unlink_in_edges(s);
             s->native_gen++;
-            if (s->has_bakes) { s->has_bakes = 0; bake_note_flush(); }
+            if (s->has_bakes) {
+                s->has_bakes = 0;
+                bake_note_flush();
+            }
         }
         cur_block = s;
         return s;
@@ -342,7 +419,10 @@ namespace SH4 {
 #else
                 && !block_store.stale(s)
 #endif
-               ) { cur_block = s; return s; }
+               ) {
+                cur_block = s;
+                return s;
+            }
             s = cb->link_alt;
             if (s && s->start_off == off && s->valid && (!s->sens || s->slice == slice)
 #if SH4_SMC_FLUSH_ONLY
@@ -350,7 +430,10 @@ namespace SH4 {
 #else
                 && !block_store.stale(s)
 #endif
-               ) { cur_block = s; return s; }
+               ) {
+                cur_block = s;
+                return s;
+            }
         }
         return link_slow(off, slice);
     }

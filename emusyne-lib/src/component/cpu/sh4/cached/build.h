@@ -18,7 +18,10 @@ inline void core::accumulate_slice_sens(const ins_t (*tbl)[65536]) {
     for (u32 op = 0; op < 65536; op++) {
         if (!slice_sens[op])
             for (u32 s = 1; s < 4; s++)
-                if (memcmp(&tbl[0][op], &tbl[s][op], sizeof(ins_t)) != 0) { slice_sens[op] = 1; break; }
+                if (memcmp(&tbl[0][op], &tbl[s][op], sizeof(ins_t)) != 0) {
+                    slice_sens[op] = 1;
+                    break;
+                }
         if (!sz_sens[op] && memcmp(&tbl[0][op], &tbl[2][op], sizeof(ins_t)) != 0) sz_sens[op] = 1;
     }
 }
@@ -64,7 +67,8 @@ inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
     bl->bake_requeues = 0;
     ins_t *tbl = (mmu_on ? decoded_chain_mmu : decoded_chain)[slice];
     u32 a = off;
-    u8 sens = 0, sz_only = 0; bool pr_pin = false;
+    u8 sens = 0, sz_only = 0;
+    bool pr_pin = false;
     for (u32 i = 0; i < decode_cap; i++) {
         u32 ao = a & 0x00FF'FFFF;
         u16 opcode = *reinterpret_cast<u16 *>(ram_at(ao));
@@ -78,15 +82,27 @@ inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
         a += 2;
         if (c) {
 #if SH4_HARDLINK_AUDIT
-            { u32 toff = (a - 2) & 0x00FF'FFFF; u32 hi = opcode & 0xF000, hh = opcode & 0xFF00; bl->hl_kind = 0;
-              if (hi == 0xA000 || hi == 0xB000) { bl->hl_kind = 1; // BRA / BSR
-                  bl->hl_va[0] = (toff + 4 + static_cast<u32>(sign_extend<12>(opcode & 0xFFF)) * 2) & 0x00FF'FFFF; }
-              else if (hh == 0x8900 || hh == 0x8B00) { bl->hl_kind = 2; // BT / BF (non-delayed)
-                  bl->hl_va[0] = (toff + 4 + static_cast<u32>(sign_extend<8>(opcode & 0xFF)) * 2) & 0x00FF'FFFF; bl->hl_va[1] = (toff + 2) & 0x00FF'FFFF; }
-              else if (hh == 0x8D00 || hh == 0x8F00) { bl->hl_kind = 2; // BTS / BFS (delayed)
-                  bl->hl_va[0] = (toff + 4 + static_cast<u32>(sign_extend<8>(opcode & 0xFF)) * 2) & 0x00FF'FFFF; bl->hl_va[1] = (toff + 4) & 0x00FF'FFFF; } }
+            {
+                u32 toff = (a - 2) & 0x00FF'FFFF;
+                u32 hi = opcode & 0xF000, hh = opcode & 0xFF00;
+                bl->hl_kind = 0;
+                if (hi == 0xA000 || hi == 0xB000) { // BRA / BSR
+                    bl->hl_kind = 1;
+                    bl->hl_va[0] = (toff + 4 + static_cast<u32>(sign_extend<12>(opcode & 0xFFF)) * 2) & 0x00FF'FFFF;
+                } else if (hh == 0x8900 || hh == 0x8B00) { // BT / BF (non-delayed)
+                    bl->hl_kind = 2;
+                    bl->hl_va[0] = (toff + 4 + static_cast<u32>(sign_extend<8>(opcode & 0xFF)) * 2) & 0x00FF'FFFF;
+                    bl->hl_va[1] = (toff + 2) & 0x00FF'FFFF;
+                } else if (hh == 0x8D00 || hh == 0x8F00) { // BTS / BFS (delayed)
+                    bl->hl_kind = 2;
+                    bl->hl_va[0] = (toff + 4 + static_cast<u32>(sign_extend<8>(opcode & 0xFF)) * 2) & 0x00FF'FFFF;
+                    bl->hl_va[1] = (toff + 4) & 0x00FF'FFFF;
+                }
+            }
 #endif
-            if (c == 2) a += 2; break; }
+            if (c == 2) a += 2;
+            break;
+        }
         if ((a & 0x00FF'FFFF) == 0) break;
         if (mmu_on && (a & 0x3FFu) == 0) break;
     }
@@ -136,7 +152,10 @@ inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
     bl->has_fpu = 0;
     if (mmu_on) {
         for (u32 i = 0; i < bl->n; i++)
-            if (is_fpu_opcode(bl->ins[i].opcode)) { bl->has_fpu = 1; break; }
+            if (is_fpu_opcode(bl->ins[i].opcode)) {
+                bl->has_fpu = 1;
+                break;
+            }
         if (!bl->has_fpu && bl->byte_span > bl->n * 2u) {
             u16 slot = *reinterpret_cast<u16 *>(ram_at((off + bl->byte_span - 2) & 0x00FF'FFFF));
             if (is_fpu_opcode(slot)) bl->has_fpu = 1;
@@ -186,11 +205,14 @@ inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
                 u32 lit_va = is_l ? ((cell_va & ~3u) + static_cast<u32>(c.disp) * 4 + 4)
                                    : (cell_va + static_cast<u32>(c.disp) * 2 + 4);
 #if SH4_MMU_LIT_AUDIT
-                { bool sp = (lit_va & ~ofm) == page_base_va;
-                  bool s1k = (lit_va & ~0x3FFu) == (regs.PC & ~0x3FFu);
-                  g_mmu_lit_audit.sites++;
-                  if (s1k) g_mmu_lit_audit.same1k++;
-                  if (sp) g_mmu_lit_audit.samepage++; else g_mmu_lit_audit.crosspage++; }
+                {
+                    bool sp = (lit_va & ~ofm) == page_base_va;
+                    bool s1k = (lit_va & ~0x3FFu) == (regs.PC & ~0x3FFu);
+                    g_mmu_lit_audit.sites++;
+                    if (s1k) g_mmu_lit_audit.same1k++;
+                    if (sp) g_mmu_lit_audit.samepage++;
+                    else g_mmu_lit_audit.crosspage++;
+                }
 #endif
                 if ((lit_va & ~ofm) != page_base_va) continue;
                 u32 lit_pa = page_base_pa | (lit_va & ofm);
