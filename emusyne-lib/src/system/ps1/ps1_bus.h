@@ -171,6 +171,9 @@ struct core : jsm_system {
     bool gpu_replay_inspect();
     GPU_FRAME_CAPTURE *gpu_cap_selected();
 
+    u32 vblank_display_start{};
+    void break_on_flip();
+
     struct {
         bool described_inputs{};
         i64 cycles_left{};

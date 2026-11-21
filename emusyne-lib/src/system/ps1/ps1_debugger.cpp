@@ -1246,6 +1246,7 @@ void core::setup_debugger_interface(debugger_interface &dbgr)
 
     dbgr.supported_by_core = true;
     dbgr.smallest_step = 1;
+    dbgr.supports_step_render = true;
     setup_console_view(this, &dbgr);
     setup_dbglog(&dbgr, this);
     setup_waveforms(*this, &dbgr);

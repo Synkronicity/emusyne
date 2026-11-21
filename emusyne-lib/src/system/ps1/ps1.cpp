@@ -63,6 +63,7 @@ static void vblank(void *bound_ptr, u64 key, u64 current_clock, u32 jitter)
         th->gpu_capture_on_new_frame();
         th->prepare_output_frame();
     }
+    else th->break_on_flip();
     th->clock.in_vblank = key;
     th->timers[1].vblank(key);
     if (false) {
@@ -378,6 +379,17 @@ void core::gpu_capture_on_flip(u32 disp_x, u32 disp_y)
     if (disp_x == gpu_cap.last_disp_x && disp_y == gpu_cap.last_disp_y) return;
     gpu_cap.last_disp_x = disp_x; gpu_cap.last_disp_y = disp_y;
     gpu_capture_finalize(true);
+}
+
+void core::break_on_flip()
+{
+    const u32 display_start = gpu.display_vram_x_start | (gpu.display_vram_y_start << 10);
+    const bool flipped = display_start != vblank_display_start;
+    vblank_display_start = display_start;
+    if (flipped && ::dbg.break_on_render) {
+        ::dbg.break_on_render = false;
+        ::dbg.do_break = true;
+    }
 }
 
 void core::gpu_capture_on_new_frame()
