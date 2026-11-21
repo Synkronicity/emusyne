@@ -205,7 +205,8 @@ template void core::do_cycle<true>();
 void core::sideload(multi_file_set &mfs) {
     if (ends_with(mfs.files[0].name, ".ch8")) {
         memcpy(RAM, chip8_interpreter, 0x200);
-        const size_t sz = mfs.files[0].buf.size < 0x1E00 ? mfs.files[0].buf.size : 0x1E00;
+        const size_t room = sizeof(RAM) - 0x200;
+        const size_t sz = mfs.files[0].buf.size < room ? mfs.files[0].buf.size : room;
         memcpy(RAM+0x200, mfs.files[0].buf.ptr, sz);
 
     }
