@@ -60,12 +60,17 @@ void dump_vk_frame(NVxx_renderer &renderer, const std::string &dir, u64 frame) {
     if (!width || !height) return;
     std::vector<u32> pixels(static_cast<size_t>(width) * height);
     if (!renderer.read_rgba(pixels.data())) return;
-    char path[512]; std::snprintf(path, sizeof path, "%s/xbox_vk_%04llu.ppm", dir.c_str(),
-                                static_cast<unsigned long long>(frame));
-    FILE *f = std::fopen(path, "wb"); if (!f) return;
+    char path[512];
+    std::snprintf(path, sizeof path, "%s/xbox_vk_%04llu.ppm", dir.c_str(), static_cast<unsigned long long>(frame));
+    FILE *f = std::fopen(path, "wb");
+    if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", width, height);
     u32 nonzero = 0;
-    for (u32 pixel : pixels) { if (pixel & 0xffffff) ++nonzero; const u8 rgb[3] = {static_cast<u8>(pixel), static_cast<u8>(pixel >> 8), static_cast<u8>(pixel >> 16)}; std::fwrite(rgb, 1, 3, f); }
+    for (u32 pixel : pixels) {
+        if (pixel & 0xffffff) ++nonzero;
+        const u8 rgb[3] = {static_cast<u8>(pixel), static_cast<u8>(pixel >> 8), static_cast<u8>(pixel >> 16)};
+        std::fwrite(rgb, 1, 3, f);
+    }
     std::fclose(f);
     std::printf("Vulkan frame %llu -> %s (nonzero=%u)\n", static_cast<unsigned long long>(frame), path, nonzero);
 }
@@ -76,11 +81,18 @@ void describe_vk_commands(const XBOX::core &b) {
     const auto &commands = b.gpu.host.render_commands;
     for (size_t i = 0; i < commands.size(); ++i) {
         if (std::holds_alternative<NVxx::graphics::report_capture_t>(commands[i])) continue;
-        const auto &surface = NVxx::command_surface(commands[i]); auto &t = surfaces[surface.color_offset];
+        const auto &surface = NVxx::command_surface(commands[i]);
+        auto &t = surfaces[surface.color_offset];
         const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&commands[i]);
-        if (!draw) { ++t.clears; t.flags = surface.clear_flags; t.color = surface.clear_color; continue; }
+        if (!draw) {
+            ++t.clears;
+            t.flags = surface.clear_flags;
+            t.color = surface.clear_color;
+            continue;
+        }
         const auto &c = *draw;
-        ++t.draws; t.vertices += c.count;
+        ++t.draws;
+        t.vertices += c.count;
         if (surface.color_offset == 0x032a4000) {
             std::printf("VK final[%zu] prim=%u n=%u tex0=%08x fmt=%08x mode=%u comb=%08x final=%08x/%08x mask=%08x cull=%u/%04x/%04x depth=%u/%u/%u stencil=%u\n",
                         i, c.prim, c.count, c.stages[0].offset, c.stages[0].format,
@@ -101,12 +113,18 @@ void describe_vk_commands(const XBOX::core &b) {
 }
 
 void dump_vk_surface(NVxx_renderer &renderer, const std::string &dir, u32 address) {
-    std::vector<u32> pixels; u32 width{}, height{};
+    std::vector<u32> pixels;
+    u32 width{}, height{};
     if (!renderer.read_surface_rgba(address, pixels, width, height)) return;
-    char path[512]; std::snprintf(path, sizeof path, "%s/xbox_vk_surface_%08x.ppm", dir.c_str(), address);
-    FILE *f = std::fopen(path, "wb"); if (!f) return;
+    char path[512];
+    std::snprintf(path, sizeof path, "%s/xbox_vk_surface_%08x.ppm", dir.c_str(), address);
+    FILE *f = std::fopen(path, "wb");
+    if (!f) return;
     std::fprintf(f, "P6\n%u %u\n255\n", width, height);
-    for (u32 value : pixels) { const u8 rgb[3] = {static_cast<u8>(value), static_cast<u8>(value >> 8), static_cast<u8>(value >> 16)}; std::fwrite(rgb, 1, 3, f); }
+    for (u32 value : pixels) {
+        const u8 rgb[3] = {static_cast<u8>(value), static_cast<u8>(value >> 8), static_cast<u8>(value >> 16)};
+        std::fwrite(rgb, 1, 3, f);
+    }
     std::fclose(f);
 }
 #endif
@@ -174,7 +192,11 @@ void dump(const XBOX::core &b) {
         const u32 fb = b.ram_backing_address(0x03fb3000);
         if (fb <= XBOX::core::ram_size - 64) {
             std::printf("WAIT region @03fb3000:");
-            for (u32 i = 0; i < 16; ++i) { u32 w; std::memcpy(&w, b.ram_data() + fb + i * 4, 4); std::printf(" %08x", w); }
+            for (u32 i = 0; i < 16; ++i) {
+                u32 w;
+                std::memcpy(&w, b.ram_data() + fb + i * 4, 4);
+                std::printf(" %08x", w);
+            }
             std::puts("");
         }
 #if XBOX_BOOT_DIAG
@@ -207,7 +229,10 @@ void dump(const XBOX::core &b) {
         for (u32 off = 0; off < NVxx::regs::instance_bytes && shown < 40; off += 4) {
             const u32 p = b.gpu.instance_address(off);
             const u32 w = static_cast<u32>(b.ram_data()[p]) | (static_cast<u32>(b.ram_data()[p + 1]) << 8) | (static_cast<u32>(b.ram_data()[p + 2]) << 16) | (static_cast<u32>(b.ram_data()[p + 3]) << 24);
-            if (w) { std::printf(" %06x=%08x", off, w); ++shown; }
+            if (w) {
+                std::printf(" %06x=%08x", off, w);
+                ++shown;
+            }
         }
         std::puts("");
     }
@@ -215,7 +240,11 @@ void dump(const XBOX::core &b) {
         const u32 base = b.ram_backing_address(0x03881300);
         if (base <= XBOX::core::ram_size - 64) {
             std::printf("PUSH tail @03881300:");
-            for (u32 i = 0; i < 16; ++i) { u32 w; std::memcpy(&w, b.ram_data() + base + i * 4, 4); std::printf(" %08x", w); }
+            for (u32 i = 0; i < 16; ++i) {
+                u32 w;
+                std::memcpy(&w, b.ram_data() + base + i * 4, 4);
+                std::printf(" %08x", w);
+            }
             std::puts("");
         }
     }
@@ -286,7 +315,9 @@ void dump(const XBOX::core &b) {
             if (physical <= XBOX::core::ram_size - 128) {
                 std::printf("APU selected voice record at=%08x:", physical);
                 for (u32 offset = 0; offset < 128; offset += 4) {
-                    u32 value; std::memcpy(&value, b.ram_data() + physical + offset, 4); std::printf(" %08x", value);
+                    u32 value;
+                    std::memcpy(&value, b.ram_data() + physical + offset, 4);
+                    std::printf(" %08x", value);
                 }
                 std::puts("");
             }
@@ -301,7 +332,8 @@ void dump(const XBOX::core &b) {
         const u32 first = dsp->cpu.pc > 8 ? dsp->cpu.pc - 8 : 0;
         std::printf("DSP %s code @%06x:", dsp == &b.apu.gp ? "GP" : "EP", first);
         for (u32 address = first; address <= dsp->cpu.pc + 8; ++address) {
-            u32 word{}; if (dsp->read_program(address, word)) std::printf(" %06x", word);
+            u32 word{};
+            if (dsp->read_program(address, word)) std::printf(" %06x", word);
             else std::printf(" ??????");
         }
         std::puts("");
@@ -320,7 +352,8 @@ void dump(const XBOX::core &b) {
         if (dsp->fifo_table) for (u32 index = 0; index <= dsp->fifo_max_sge; ++index) {
             const u32 physical = b.ram_backing_address(dsp->fifo_table + index * 8);
             if (physical > XBOX::core::ram_size - 4) break;
-            u32 page{}; std::memcpy(&page, b.ram_data() + physical, 4);
+            u32 page{};
+            std::memcpy(&page, b.ram_data() + physical, 4);
             std::printf(" [%u]=%08x", index, page);
         }
         std::puts("");
@@ -351,12 +384,14 @@ void dump(const XBOX::core &b) {
             u32 address{}, flags{};
             std::memcpy(&address, b.ram_data() + descriptor, 4);
             std::memcpy(&flags, b.ram_data() + descriptor + 4, 4);
-            u64 nonzero = 0; u32 peak = 0;
+            u64 nonzero = 0;
+            u32 peak = 0;
             const u32 words = static_cast<u16>(flags);
             for (u32 word = 0; word < words; ++word) {
                 const u32 physical = b.ram_backing_address(address + word * 2);
                 if (physical > XBOX::core::ram_size - 2) break;
-                i16 sample{}; std::memcpy(&sample, b.ram_data() + physical, 2);
+                i16 sample{};
+                std::memcpy(&sample, b.ram_data() + physical, 2);
                 if (sample) ++nonzero;
                 const i32 signed_sample = sample;
                 peak = std::max(peak, static_cast<u32>(signed_sample < 0 ? -signed_sample : signed_sample));
@@ -402,7 +437,11 @@ void dump(const XBOX::core &b) {
     std::printf("IRQ routes ext=%08x int=%08x sys=%08x levels=%llx\n",
         b.lpc.irq_routes.external, b.lpc.irq_routes.internal, b.lpc.irq_routes.system, static_cast<unsigned long long>(b.lpc.device_irqs.IF));
     {
-        const auto rd = [&](u32 p) {u32 v=0;for (u32 i=0;i<4;++i)v|=static_cast<u32>(b.ram_data()[b.ram_backing_address(p+i)])<<(i*8);return v; };
+        const auto rd = [&](u32 p) {
+            u32 v = 0;
+            for (u32 i = 0; i < 4; ++i) v |= static_cast<u32>(b.ram_data()[b.ram_backing_address(p + i)]) << (i * 8);
+            return v;
+        };
         const u32 cr3 = r.CR3 & ~0xfffu;
         const u32 pde = rd(cr3 + (((0xd0008000u >> 22) & 0x3ff) * 4));
         std::printf("PDE[d0008000]=%08x", pde);
@@ -434,7 +473,11 @@ void dump(const XBOX::core &b) {
     }
     {
         FILE *kd = fopen("/tmp/xbox_kernel.bin", "wb");
-        if (kd) { const u32 base = b.ram_backing_address(0x00010000); fwrite(b.ram_data() + base, 1, 2u << 20, kd); fclose(kd); }
+        if (kd) {
+            const u32 base = b.ram_backing_address(0x00010000);
+            fwrite(b.ram_data() + base, 1, 2u << 20, kd);
+            fclose(kd);
+        }
     }
     {
         const u32 fb = b.ram_backing_address(0x03620000);
@@ -470,7 +513,7 @@ void dump(const XBOX::core &b) {
     if (b.smbus.io.pending) std::printf("SMBus pending: slave=%02x read=%u command=%02x type=%u data=%04x due=%llu\n",
         b.smbus.io.request.address >> 1, b.smbus.io.request.address & 1, b.smbus.io.request.command, b.smbus.io.request.type,
         b.smbus.io.request.data, static_cast<unsigned long long>(b.smbus.io.due));
-if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
+    if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
         std::printf("SMBus Xcalibur encoder registers:");
         for (u32 n = 0; n < b.smbus.encoder.registers.size(); ++n) if (b.smbus.encoder.registers[n])
             std::printf(" %02x=%02x", n, b.smbus.encoder.registers[n]);
@@ -494,7 +537,8 @@ if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
     std::printf("USB PCI interrupt-line bytes=%02x,%02x\n",
         b.usb_pci[0].interrupt_line, b.usb_pci[1].interrupt_line);
     for (u8 unit = 0; unit < 2; ++unit) {
-        const auto &config = b.usb_pci[unit]; const auto &usb = b.usb[unit];
+        const auto &config = b.usb_pci[unit];
+        const auto &usb = b.usb[unit];
         if (config.profile_read || config.control50_written)
             std::printf("PROVISIONAL USB%u config: command=%04x BAR0=%08x 50=%08x; zero reset controls and 4C=%u unmeasured; 50 effects unknown\n",
                 unit, config.command, config.memory_bar, config.boot_control50, 2 + unit);
@@ -534,8 +578,16 @@ if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
 #if XBOX_BOOT_DIAG
     constexpr u32 kernel_physical = 0x10000;
     const auto *memory = b.ram_data();
-    const auto word = [&](u32 at) {u16 v;std::memcpy(&v,memory+at,2);return v; };
-    const auto dword = [&](u32 at) {u32 v;std::memcpy(&v,memory+at,4);return v; };
+    const auto word = [&](u32 at) {
+        u16 v;
+        std::memcpy(&v, memory + at, 2);
+        return v;
+    };
+    const auto dword = [&](u32 at) {
+        u32 v;
+        std::memcpy(&v, memory + at, 4);
+        return v;
+    };
     for (const auto *dsp : {&b.apu.gp, &b.apu.ep}) {
         const char *name = dsp == &b.apu.gp ? "GP" : "EP";
         for (const auto table : {dsp->scratch_table, dsp->fifo_table}) {
@@ -582,7 +634,8 @@ if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
             }
             for (u32 n = 0; n < sections; ++n) {
                 const u32 s = table + n * 40, va = dword(s + 12), size = dword(s + 8);
-                char name[9]{}; std::memcpy(name, memory + s, 8);
+                char name[9]{};
+                std::memcpy(name, memory + s, 8);
                 std::printf("  PE section %s RVA=%08x size=%08x flags=%08x current-eip=%u\n",
                     name, va, size, dword(s + 36), u64(r.EIP) >= u64(image_base) + va && u64(r.EIP) < u64(image_base) + va + size);
             }
@@ -639,11 +692,21 @@ std::array<u8, 512> test_rom() {
         p.insert(p.end(), {0xba, static_cast<u8>(port), static_cast<u8>(port >> 8), 0xb0, value, 0xee});
     };
     out(0x80, 0x42);
-    out(0x2e, 0x55); out(0x2e, 7); out(0x2f, 4);
-    out(0x2e, 0x60); out(0x2f, 3); out(0x2e, 0x61); out(0x2f, 0xf8);
-    out(0x2e, 0x30); out(0x2f, 1); out(0x2e, 0xaa);
+    out(0x2e, 0x55);
+    out(0x2e, 7);
+    out(0x2f, 4);
+    out(0x2e, 0x60);
+    out(0x2f, 3);
+    out(0x2e, 0x61);
+    out(0x2f, 0xf8);
+    out(0x2e, 0x30);
+    out(0x2f, 1);
+    out(0x2e, 0xaa);
     out(0x3fb, 0x80); out(0x3f8, 1); out(0x3f9, 0); // DLAB: never serial bytes
-    out(0x3fb, 3); out(0x3f8, 0x30); out(0x3f8, 0x30); out(0x3f8, 0);
+    out(0x3fb, 3);
+    out(0x3f8, 0x30);
+    out(0x3f8, 0x30);
+    out(0x3f8, 0);
     // RDTSC, CPUID descriptors, then REP STOSB.
     p.insert(p.end(), {0x0f, 0x31, 0x66, 0xa3, 0x00, 0x10,
         0x66, 0xb8, 2, 0, 0, 0, 0x0f, 0xa2, 0x66, 0x89, 0x16, 0x04, 0x10,
@@ -664,33 +727,44 @@ bool pci_test(XBOX::core &b) {
         b.read_io(0xcfe, 2) != 0x01b2 || b.read_io(0xcff, 1) != 1) return false;
     b.write_io(0xcfc, 0, 4);
     if (b.read_io(0xcfc, 4) != 0x01b210de) return false;
-    select(0x80000810); b.write_io(0xcfc, 0xffffffff, 4);
+    select(0x80000810);
+    b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0xffffff01) return false;
     b.write_io(0xcfc, 0x8123, 4);
     if (b.read_io(0xcfc, 4) != 0x8101) return false;
     b.write_io(0xcfd, 0x92, 1);
     if (b.read_io(0xcfc, 4) != 0x9201) return false;
-    select(0x80000804); b.write_io(0xcfc, 3, 2);
+    select(0x80000804);
+    b.write_io(0xcfc, 3, 2);
     if (b.read_io(0xcfc, 2) != 3) return false;
     b.write_io(0xcfc, 0, 1);
     if (b.read_io(0xcfc, 2) != 0 || b.stopped.valid) return false;
-    select(0x00000810); b.write_io(0xcfc, 0, 4);
+    select(0x00000810);
+    b.write_io(0xcfc, 0, 4);
     if (b.read_io(0xcfc, 4) != 0xffffffff || b.read_io(0xcff, 1) != 0xff || b.stopped.valid) return false;
     select(0x80000810);
     if (b.read_io(0xcfc, 4) != 0x9201) return false;
-    b.reset(); select(0x8000088c); (void)b.read_io(0xcfc, 4);
+    b.reset();
+    select(0x8000088c);
+    (void)b.read_io(0xcfc, 4);
     if (!b.stopped.valid) return false;
-    b.reset(); select(0x8000088c); b.write_io(0xcff, 0x40, 1);
+    b.reset();
+    select(0x8000088c);
+    b.write_io(0xcff, 0x40, 1);
     if (!b.stopped.valid) return false;
-    b.reset(); select(0x8000088c); b.write_io(0xcfc, 0x40000000, 4);
+    b.reset();
+    select(0x8000088c);
+    b.write_io(0xcfc, 0x40000000, 4);
     if (b.stopped.valid || b.read_io(0xcfc, 4) != 0x40000000) return false;
     b.write_io(0xcff, 0x48, 1); // later Cromwell update, preserving other lanes
     if (b.stopped.valid || b.read_io(0xcfc, 4) != 0x48000000 || b.read_io(0xcfe, 2) != 0x4800) return false;
-    select(0x80000890); (void)b.read_io(0xcfc, 4);
+    select(0x80000890);
+    (void)b.read_io(0xcfc, 4);
     if (!b.stopped.valid) return false;
     // The selector alone does not hide ROM. All low-lane access widths do.
     for (u8 width : {1, 2, 4}) {
-        b.reset(); select(0x80000880);
+        b.reset();
+        select(0x80000880);
         if (!b.mcpx_visible) return false;
         b.write_io(0xcfc, 0, width);
         if (!b.mcpx_visible || b.stopped.valid) return false;
@@ -699,12 +773,16 @@ bool pci_test(XBOX::core &b) {
         b.write_io(0xcfc, 2, width);
         if (b.mcpx_visible || b.stopped.valid) return false;
     }
-    b.reset(); select(0x00000880); b.write_io(0xcfc, 2, 1);
+    b.reset();
+    select(0x00000880);
+    b.write_io(0xcfc, 2, 1);
     if (!b.mcpx_visible || b.stopped.valid) return false;
-    select(0x80000880); b.write_io(0xcfd, 2, 1);
+    select(0x80000880);
+    b.write_io(0xcfd, 2, 1);
     if (!b.stopped.valid || !b.mcpx_visible) return false;
     // Byte81 control is separate from ROM hide.
-    b.reset(); select(0x80000880);
+    b.reset();
+    select(0x80000880);
     if (b.read_io(0xcfd, 1) != 0 || b.stopped.valid) return false;
     b.write_io(0xcfd, b.read_io(0xcfd, 1) | 8, 1);
     if (b.read_io(0xcfd, 1) != 8 || !b.mcpx_visible || b.stopped.valid) return false;
@@ -712,19 +790,29 @@ bool pci_test(XBOX::core &b) {
     if (b.mcpx_visible || b.read_io(0xcfd, 1) != 8 || b.stopped.valid) return false;
     b.write_io(0xcfd, 0, 1);
     if (b.mcpx_visible || b.read_io(0xcfd, 1) != 0 || b.stopped.valid) return false;
-    b.write_io(0xcfd, 8, 1); b.write_io(0xcfc, 0, 2);
+    b.write_io(0xcfd, 8, 1);
+    b.write_io(0xcfc, 0, 2);
     if (!b.stopped.valid || b.mcpx_visible || b.lpc.control81.value != 8) return false;
     for (u8 lane : {0, 2, 3}) {
-        b.stopped = {}; (void)b.read_io(0xcfc + lane, 1); if (!b.stopped.valid) return false;
+        b.stopped = {};
+        (void)b.read_io(0xcfc + lane, 1);
+        if (!b.stopped.valid) return false;
     }
-    b.stopped = {}; (void)b.read_io(0xcfc, 4); if (!b.stopped.valid) return false;
-    b.stopped = {}; (void)b.read_io(0xcfc, 2); if (!b.stopped.valid) return false;
-    b.stopped = {}; b.write_io(0xcfd, 0x18, 1);
+    b.stopped = {};
+    (void)b.read_io(0xcfc, 4);
+    if (!b.stopped.valid) return false;
+    b.stopped = {};
+    (void)b.read_io(0xcfc, 2);
+    if (!b.stopped.valid) return false;
+    b.stopped = {};
+    b.write_io(0xcfd, 0x18, 1);
     if (!b.stopped.valid || b.lpc.control81.value != 8) return false;
-    b.reset(); select(0x80000880);
+    b.reset();
+    select(0x80000880);
     if (b.read_io(0xcfd, 1) != 0 || b.lpc.control81.written || !b.mcpx_visible) return false;
     // MCPX IDE identity and its sole 16-byte bus-master BAR.
-    b.reset(); select(0x80004800);
+    b.reset();
+    select(0x80004800);
     if (b.read_io(0xcfc, 4) != 0x01bc10de || b.read_io(0xcfe, 2) != 0x01bc) return false;
     b.write_io(0xcfc, 0, 4);
     if (b.read_io(0xcfc, 4) != 0x01bc10de) return false;
@@ -741,14 +829,17 @@ bool pci_test(XBOX::core &b) {
     b.write_io(0xcfd, 0xc0, 1);
     if (b.read_io(0xcfc, 4) != 0xc061) return false;
     for (u8 offset : {0x10, 0x14, 0x18, 0x1c, 0x24}) {
-        select(0x80004800 | offset); b.write_io(0xcfc, 0xffffffff, 4);
+        select(0x80004800 | offset);
+        b.write_io(0xcfc, 0xffffffff, 4);
         if (b.read_io(0xcfc, 4) != 0) return false;
     }
-    select(0x80004804); b.write_io(0xcfc, 5, 2);
+    select(0x80004804);
+    b.write_io(0xcfc, 5, 2);
     if (b.read_io(0xcfc, 2) != 5 || b.stopped.valid) return false;
     b.write_io(0xcfc, 2, 1);
     if (!b.stopped.valid || b.ide_pci.command != 5) return false;
-    b.stopped = {}; b.write_io(0xcfc, 0, 2);
+    b.stopped = {};
+    b.write_io(0xcfc, 0, 2);
     if (b.read_io(0xcfc, 2) != 0 || b.stopped.valid) return false;
     if (b.read_io(0xcfe, 2) != 0x00b0) return false;
     b.write_io(0xcfc, 0xffff0005, 4);
@@ -757,75 +848,102 @@ bool pci_test(XBOX::core &b) {
     if (b.read_io(0xcfc, 4) != 0x44) return false;
     b.write_io(0xcfc, 0, 4);
     if (b.read_io(0xcfc, 4) != 0x44) return false;
-    select(0x8000483c); b.write_io(0xcfc, 0xffffffff, 4);
+    select(0x8000483c);
+    b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0x010300ff || b.lpc.irq_routes.internal) return false;
-    b.reset(); select(0x80004808); b.write_io(0xcfd, 0x8b, 1);
+    b.reset();
+    select(0x80004808);
+    b.write_io(0xcfd, 0x8b, 1);
     if (!b.stopped.valid) return false;
-    b.reset(); select(0x80004820);
+    b.reset();
+    select(0x80004820);
     if (b.read_io(0xcfc, 4) != 1 || b.ide_pci.command) return false;
-    (void)b.read_io(0x1f7, 1); if (!b.stopped.valid) return false;
-    b.reset(); select(0x80004844);
+    (void)b.read_io(0x1f7, 1);
+    if (!b.stopped.valid) return false;
+    b.reset();
+    select(0x80004844);
     if (b.read_io(0xcfc, 4) != 0x00020001) return false;
-    select(0x80004850); b.write_io(0xcfc, 2, 4);
+    select(0x80004850);
+    b.write_io(0xcfc, 2, 4);
     if (b.read_io(0xcfc, 4) != 2) return false;
     b.write_io(0xcfc, 3, 1);
     if (b.read_io(0xcfc, 4) != 3) return false;
     b.write_io(0xcfd, 1, 1);
     if (!b.stopped.valid || b.ide_pci.channels != 3) return false;
-    b.stopped = {}; select(0x80004858); b.write_io(0xcfc, 0x20202020, 4);
+    b.stopped = {};
+    select(0x80004858);
+    b.write_io(0xcfc, 0x20202020, 4);
     b.write_io(0xcff, 0x31, 1);
     if (b.read_io(0xcfc, 4) != 0x31202020) return false;
-    select(0x8000485c); b.write_io(0xcfc, 0xffff00ff, 4);
+    select(0x8000485c);
+    b.write_io(0xcfc, 0xffff00ff, 4);
     if (b.read_io(0xcfc, 4) != 0xffff00ff) return false;
     b.write_io(0xcfd, 1, 1);
     if (!b.stopped.valid || b.ide_pci.command_timing != 0xffff00ff) return false;
-    b.stopped = {}; select(0x80004860); b.write_io(0xcfc, 0xc0c0c0c0, 4);
+    b.stopped = {};
+    select(0x80004860);
+    b.write_io(0xcfc, 0xc0c0c0c0, 4);
     b.write_io(0xcff, 0xc5, 1);
     if (b.read_io(0xcfc, 4) != 0xc5c0c0c0) return false;
     b.write_io(0xcfc, 0x08, 1);
     if (!b.stopped.valid || b.ide_pci.udma_timing != 0xc5c0c0c0) return false;
-    b.stopped = {}; select(0x80004848); b.write_io(0xcfc, 3, 2);
+    b.stopped = {};
+    select(0x80004848);
+    b.write_io(0xcfc, 3, 2);
     if (!b.stopped.valid) return false;
     b.reset();
     for (u32 offset = 0; offset < 0x100; offset += 4) {
-        select(0x80004800 | offset); const u32 value = b.read_io(0xcfc, 4);
+        select(0x80004800 | offset);
+        const u32 value = b.read_io(0xcfc, 4);
         b.write_io(0xcfc, value, 4);
     }
     if (b.stopped.valid || !b.ide_pci.profile_read || b.ide_pci.channels ||
        b.ide_pci.data_timing || b.ide_pci.command_timing || b.ide_pci.udma_timing) return false;
-    select(0x80004864); b.write_io(0xcfc, 1, 4);
+    select(0x80004864);
+    b.write_io(0xcfc, 1, 4);
     if (!b.stopped.valid) return false;
-    b.reset(); select(0x80002000);
+    b.reset();
+    select(0x80002000);
     if (b.read_io(0xcfc, 4) != 0x01c310de) return false;
-    select(0x80002010); b.write_io(0xcfc, 0xffffffff, 4);
+    select(0x80002010);
+    b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0xfffffc00) return false;
     b.write_io(0xcfc, 0xfef003ff, 4);
     if (b.read_io(0xcfc, 4) != 0xfef00000) return false;
     b.write_io(0xcfd, 0x12, 1);
     if (b.read_io(0xcfc, 4) != 0xfef01000) return false;
-    select(0x80002014); b.write_io(0xcfc, 0xffffffff, 4);
+    select(0x80002014);
+    b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0xfffffff9) return false;
     b.write_io(0xcfc, 0xe006, 4);
     if (b.read_io(0xcfc, 4) != 0xe001) return false;
-    select(0x80002004); b.write_io(0xcfc, 0x00b00007, 4);
+    select(0x80002004);
+    b.write_io(0xcfc, 0x00b00007, 4);
     if (b.read_io(0xcfc, 4) != 0x00b00007) return false;
     b.write_io(0xcfc, 8, 1);
     if (!b.stopped.valid || b.net_pci.command != 7) return false;
-    b.stopped = {}; select(0x8000203c); b.write_io(0xcfc, 0xffffffff, 4);
+    b.stopped = {};
+    select(0x8000203c);
+    b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0x140101ff || b.lpc.irq_routes.internal) return false;
     b.reset();
     for (u32 offset = 0; offset < 0x100; offset += 4) {
-        select(0x80002000 | offset); const u32 value = b.read_io(0xcfc, 4);
+        select(0x80002000 | offset);
+        const u32 value = b.read_io(0xcfc, 4);
         b.write_io(0xcfc, value, 4);
     }
     if (b.stopped.valid || !b.net_pci.profile_read || b.net_pci.memory_bar ||
        b.net_pci.io_bar != 1 || b.net_pci.command || b.net_pci.interrupt_line) return false;
-    select(0x80002048); b.write_io(0xcfc, 0x100, 2);
+    select(0x80002048);
+    b.write_io(0xcfc, 0x100, 2);
     if (!b.stopped.valid) return false;
     // The controller's registers decode once memory space is on. No cable is attached: an MII read
     // of the PHY's status completes at once with the link down, and the DMA engines read idle.
-    b.reset(); select(0x80002010); b.write_io(0xcfc, 0xfef00000, 4);
-    select(0x80002004); b.write_io(0xcfc, 7, 2);
+    b.reset();
+    select(0x80002010);
+    b.write_io(0xcfc, 0xfef00000, 4);
+    select(0x80002004);
+    b.write_io(0xcfc, 7, 2);
     if (b.read_memory(0xfef00000, 4) || b.stopped.valid) return false; // no interrupt pending
     b.write_memory(0xfef00190, (1u << 5) | 1, 4);
     if ((b.read_memory(0xfef00190, 4) & 0x8000) || (b.read_memory(0xfef00194, 4) & 4)) return false;
@@ -836,25 +954,34 @@ bool pci_test(XBOX::core &b) {
     for (u8 unit = 0; unit < 2; ++unit) {
         const u32 device = unit ? 0x80001800 : 0x80001000;
         auto usb_select = [&](u8 offset) { select(device | offset); };
-        usb_select(0x00); if (b.read_io(0xcfc, 4) != 0x01c210de) return false;
-        usb_select(0x3c); b.write_io(0xcfc, unit ? 0x5a : 0xa5, 1);
-        usb_select(0x10); b.write_io(0xcfc, 0xffffffff, 4);
+        usb_select(0x00);
+        if (b.read_io(0xcfc, 4) != 0x01c210de) return false;
+        usb_select(0x3c);
+        b.write_io(0xcfc, unit ? 0x5a : 0xa5, 1);
+        usb_select(0x10);
+        b.write_io(0xcfc, 0xffffffff, 4);
         if (b.read_io(0xcfc, 4) != 0xfffff000) return false;
         const u32 base = unit ? 0xfed08000 : 0xfed00000;
         b.write_io(0xcfc, base | 0xfff, 4);
         if (b.read_io(0xcfc, 4) != base) return false;
-        usb_select(0x04); b.write_io(0xcfc, 0x00b00007, 4);
+        usb_select(0x04);
+        b.write_io(0xcfc, 0x00b00007, 4);
         if (b.read_io(0xcfc, 4) != 0x00b00006) return false;
-        usb_select(0x50); b.write_io(0xcfc, unit ? 0x30 : 0x0f, 4);
+        usb_select(0x50);
+        b.write_io(0xcfc, unit ? 0x30 : 0x0f, 4);
         for (u32 offset = 0; offset < 0x100; offset += 4) {
-            usb_select(offset); const u32 value = b.read_io(0xcfc, 4);
+            usb_select(offset);
+            const u32 value = b.read_io(0xcfc, 4);
             b.write_io(0xcfc, value, 4);
         }
         usb_select(0x3c);
         if (b.read_io(0xcfc, 4) != (0x01030100u | (unit ? 0x5au : 0xa5u)) || b.stopped.valid) return false;
-        usb_select(0x50); b.write_io(0xcfc, unit ? 0x0f : 0x30, 4);
+        usb_select(0x50);
+        b.write_io(0xcfc, unit ? 0x0f : 0x30, 4);
         if (!b.stopped.valid || b.usb_pci[unit].boot_control50 != (unit ? 0x30u : 0x0fu)) return false;
-        b.stopped = {}; usb_select(0x48); b.write_io(0xcfc, 3, 2);
+        b.stopped = {};
+        usb_select(0x48);
+        b.write_io(0xcfc, 3, 2);
         if (!b.stopped.valid) return false;
         b.stopped = {};
         // USB0 has four root ports and USB1 two, always powered. USB0's first carries the
@@ -879,51 +1006,75 @@ bool pci_test(XBOX::core &b) {
            usb.profile_read || usb.control50_written) return false;
     for (u32 device : {0x80003000u, 0x80002800u}) {
         for (u32 offset = 0; offset < 0x100; offset += 4) {
-            select(device | offset); const u32 value = b.read_io(0xcfc, 4);
+            select(device | offset);
+            const u32 value = b.read_io(0xcfc, 4);
             b.write_io(0xcfc, value, 4);
         }
         if (b.stopped.valid) return false;
     }
-    select(0x80003000); if (b.read_io(0xcfc, 4) != 0x01b110de) return false;
-    select(0x80002800); if (b.read_io(0xcfc, 4) != 0x01b010de) return false;
+    select(0x80003000);
+    if (b.read_io(0xcfc, 4) != 0x01b110de) return false;
+    select(0x80002800);
+    if (b.read_io(0xcfc, 4) != 0x01b010de) return false;
     const u32 aci_masks[]{0xffffff01, 0xffffff81, 0xfffff000};
     const u32 aci_bases[]{0xd001, 0xd201, 0xfec00000};
     for (u32 n = 0; n < 3; ++n) {
-        select(0x80003010 + n * 4); b.write_io(0xcfc, 0xffffffff, 4);
+        select(0x80003010 + n * 4);
+        b.write_io(0xcfc, 0xffffffff, 4);
         if (b.read_io(0xcfc, 4) != aci_masks[n]) return false;
         b.write_io(0xcfc, aci_bases[n], 4);
         if (b.read_io(0xcfc, 4) != aci_bases[n]) return false;
     }
-    select(0x8000304c); b.write_io(0xcff, 1, 1);
+    select(0x8000304c);
+    b.write_io(0xcff, 1, 1);
     if (b.read_io(0xcfc, 4) != 0x01010106) return false;
-    b.write_io(0xcff, 0, 1); if (b.read_io(0xcfc, 4) != 0x00010106) return false;
-    b.write_io(0xcfc, 0x107, 4); if (b.read_io(0xcfc, 4) != 0x107) return false;
+    b.write_io(0xcff, 0, 1);
+    if (b.read_io(0xcfc, 4) != 0x00010106) return false;
+    b.write_io(0xcfc, 0x107, 4);
+    if (b.read_io(0xcfc, 4) != 0x107) return false;
     b.write_io(0xcfc, 0xffffffff, 4);
     if (!b.stopped.valid || b.aci_pci.control4c != 0x107) return false;
-    b.stopped = {}; select(0x80002810); b.write_io(0xcfc, 0xffffffff, 4);
+    b.stopped = {};
+    select(0x80002810);
+    b.write_io(0xcfc, 0xffffffff, 4);
     if (b.read_io(0xcfc, 4) != 0xfff80000) return false;
-    b.write_io(0xcfc, 0xfe87ffff, 4); if (b.read_io(0xcfc, 4) != 0xfe800000) return false;
-    select(0x800028fc); if (b.read_io(0xcfc, 4) != 0x20001) return false;
-    b.write_io(0xcfc, 0, 4); if (!b.stopped.valid) return false;
-    b.stopped = {}; select(0x80003004); b.write_io(0xcfc, 7, 2);
+    b.write_io(0xcfc, 0xfe87ffff, 4);
+    if (b.read_io(0xcfc, 4) != 0xfe800000) return false;
+    select(0x800028fc);
+    if (b.read_io(0xcfc, 4) != 0x20001) return false;
+    b.write_io(0xcfc, 0, 4);
+    if (!b.stopped.valid) return false;
+    b.stopped = {};
+    select(0x80003004);
+    b.write_io(0xcfc, 7, 2);
     if (b.read_io(0xcfc, 4) != 0x00b00007) return false;
-    select(0x80002804); b.write_io(0xcfc, 7, 2);
+    select(0x80002804);
+    b.write_io(0xcfc, 7, 2);
     if (b.read_io(0xcfc, 4) != 0x00b00006) return false;
-    select(0x8000303c); b.write_io(0xcfc, 6, 1);
-    select(0x8000283c); b.write_io(0xcfc, 5, 1);
+    select(0x8000303c);
+    b.write_io(0xcfc, 6, 1);
+    select(0x8000283c);
+    b.write_io(0xcfc, 5, 1);
     if (b.lpc.irq_routes.internal || b.aci_pci.interrupt_line != 6 || b.apu_pci.interrupt_line != 5) return false;
     for (u32 address : {0xfec00000u, 0xfe800000u}) {
-        b.stopped = {}; (void)b.read_memory(address, 4); if (!b.stopped.valid) return false;
+        b.stopped = {};
+        (void)b.read_memory(address, 4);
+        if (!b.stopped.valid) return false;
     }
     b.reset();
     if (b.aci_pci.bars != std::array<u32, 3>{1, 1, 0} || b.aci_pci.command ||
        b.aci_pci.interrupt_line || b.aci_pci.control4c != 0x10106 || b.aci_pci.profile_read ||
        b.apu_pci.memory_bar || b.apu_pci.command || b.apu_pci.interrupt_line || b.apu_pci.profile_read) return false;
-    b.reset(); select(0x80000890); b.write_io(0xcfc, 2, 4);
+    b.reset();
+    select(0x80000890);
+    b.write_io(0xcfc, 2, 4);
     if (!b.stopped.valid || !b.mcpx_visible) return false;
-    b.reset(); select(0x80000a00); (void)b.read_io(0xcfc, 4);
+    b.reset();
+    select(0x80000a00);
+    (void)b.read_io(0xcfc, 4);
     if (!b.stopped.valid) return false;
-    b.reset(); return true;
+    b.reset();
+    return true;
 }
 #include "xbox_pbus_tests.inc"
 #include "xbox_gpu_irq_tests.inc"
@@ -939,13 +1090,24 @@ bool pci_test(XBOX::core &b) {
 #include "xbox_pfifo_pull_tests.inc"
 #include "xbox_tile_tests.inc"
 i32 northbridge_test() {
-    auto board = std::make_unique<XBOX::core>(system_config{}); auto &b = *board;
+    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto &b = *board;
     if (!pci_test(b)) return 1;
     u32 checks = 0;
-    const auto check = [&](bool good) {++checks;if (!good)std::printf("Xbox PCI check %u FAIL\n",checks);return good; };
+    const auto check = [&](bool good) {
+        ++checks;
+        if (!good) std::printf("Xbox PCI check %u FAIL\n", checks);
+        return good;
+    };
 
-        const auto read = [&](u32 selector) {b.write_io(0xcf8,selector,4);return b.read_io(0xcfc,4); };
-    const auto write = [&](u32 selector, u32 value) {b.write_io(0xcf8,selector,4);b.write_io(0xcfc,value,4); };
+        const auto read = [&](u32 selector) {
+            b.write_io(0xcf8, selector, 4);
+            return b.read_io(0xcfc, 4);
+        };
+    const auto write = [&](u32 selector, u32 value) {
+        b.write_io(0xcf8, selector, 4);
+        b.write_io(0xcfc, value, 4);
+    };
     // HT control/config: immutable capability, masked writes and W1C errors.
     for (u32 selector : {0x80000064u, 0x80000854u}) {
         auto &link = selector == 0x80000064 ? b.host_link : b.lpc_link;
@@ -986,13 +1148,16 @@ i32 northbridge_test() {
     if (!check(read(0x8000006c) == 0x0f0f0f21)) return 1;
     (void)read(0x80000080);
     if (!check(b.stopped.valid)) return 1;
-    b.stopped = {}; b.write_io(0xcfd, 1, 1);
+    b.stopped = {};
+    b.write_io(0xcfd, 1, 1);
     if (!check(b.stopped.valid && !(b.host_boot.written & 2))) return 1;
-    b.stopped = {}; write(0x80000080, 0x100);
+    b.stopped = {};
+    write(0x80000080, 0x100);
     if (!check(read(0x80000080) == 0x100 && b.host_boot.written == 3 && !b.stopped.valid)) return 1;
     write(0x80000080, 0x101);
     if (!check(b.stopped.valid && b.host_boot.aperture_control == 0x100)) return 1;
-    b.stopped = {}; b.write_io(0xcfd, 0, 1);
+    b.stopped = {};
+    b.write_io(0xcfd, 0, 1);
     if (!check(read(0x80000080) == 0 && !b.stopped.valid)) return 1;
     write(0x80000080, 0x100);
     (void)b.read_memory(0x40000000, 4);
@@ -1001,14 +1166,17 @@ i32 northbridge_test() {
     if (!check(!b.host_boot.written && !b.host_boot.control_6c && !b.host_boot.aperture_control)) return 1;
     // A retail board has no development Super I/O to latch a configuration sequence.
     for (u8 index : {7, 0x20, 0x30, 0x60, 0x61}) {
-        b.write_io(0x2e, 0x55, 1); b.write_io(0x2e, index, 1); b.write_io(0x2f, 0x42, 1);
+        b.write_io(0x2e, 0x55, 1);
+        b.write_io(0x2e, index, 1);
+        b.write_io(0x2f, 0x42, 1);
         if (!check(b.read_io(0x2e, 1) == 0xff && b.read_io(0x2f, 1) == 0xff &&
                   !b.stopped.valid)) return 1;
         b.write_io(0x2e, 0xaa, 1);
     }
     b.write_io(0x2e, 0x55, 2);
     if (!check(b.stopped.valid)) return 1;
-    b.stopped = {}; (void)b.read_io(0x2d, 1);
+    b.stopped = {};
+    (void)b.read_io(0x2d, 1);
     if (!check(b.stopped.valid)) return 1;
     b.reset();
     // NMI controls are masks/acknowledgements, not ordinary writable status.
@@ -1019,19 +1187,24 @@ i32 northbridge_test() {
     if (!check(!b.stopped.valid && !b.lpc.legacy_nmi.disable && b.lpc.legacy_nmi.status == 0x80)) return 1;
     b.write_io(0x61, 4, 1);
     if (!check(!b.stopped.valid && b.lpc.legacy_nmi.disable == 4 && !b.lpc.legacy_nmi.status)) return 1;
-    b.lpc.legacy_nmi.status = 0xc0; b.write_io(0x61, 12, 1);
+    b.lpc.legacy_nmi.status = 0xc0;
+    b.write_io(0x61, 12, 1);
     if (!check(b.lpc.legacy_nmi.disable == 12 && !b.lpc.legacy_nmi.status)) return 1;
     for (u8 width : {1, 2, 4}) {
-        b.stopped = {}; b.write_io(0x61, width == 1 ? 3 : 0, width);
+        b.stopped = {};
+        b.write_io(0x61, width == 1 ? 3 : 0, width);
         if (!check(b.stopped.valid && b.lpc.legacy_nmi.disable == 12)) return 1;
     }
-    b.stopped = {}; (void)b.read_io(0x61, 1);
+    b.stopped = {};
+    (void)b.read_io(0x61, 1);
     if (!check(b.stopped.valid)) return 1;
     b.reset();
     if (!check(!b.lpc.legacy_nmi.disable && !b.lpc.legacy_nmi.status)) return 1;
     {
-        const auto owner = std::make_unique<NVxx::core>(NVxx::nv2a, 64 * 1024 * 1024); auto &gpu = *owner;
-        gpu.reset(); u32 sample = 0;
+        const auto owner = std::make_unique<NVxx::core>(NVxx::nv2a, 64 * 1024 * 1024);
+        auto &gpu = *owner;
+        gpu.reset();
+        u32 sample = 0;
         if (!check(!gpu.read(0x121c, 4, sample))) return 1;
         gpu.write(0x1228, 4, 0x40004);
         if (!check(!gpu.read(0x121c, 4, sample))) return 1;
@@ -1053,7 +1226,8 @@ i32 northbridge_test() {
             gpu.write(0x1220, 4, enable);
             if (!check(!gpu.read(0x121c, 4, sample))) return 1;
         }
-        gpu.write(0x1220, 4, 0xf0f0f); gpu.reset();
+        gpu.write(0x1220, 4, 0xf0f0f);
+        gpu.reset();
         if (!check(!gpu.read(0x121c, 4, sample))) return 1;
     }
     b.write_memory(0x00555548, 0x12345678, 4);
@@ -1066,7 +1240,8 @@ i32 northbridge_test() {
     if (!check(b.read_memory(0x03fffffe, 4) == 0xffffabcd && !b.stopped.valid && b.ram.size() == 0x04000000)) return 1;
     (void)b.read_memory(0x08000000, 4);
     if (!check(b.stopped.valid && b.stopped.address == 0x08000000)) return 1;
-    b.reset(); b.write_memory(0x08000000, 0, 4);
+    b.reset();
+    b.write_memory(0x08000000, 0, 4);
     if (!check(b.stopped.valid)) return 1;
     b.reset();
     if (!check(read(0x80000860) == 0 && read(0x800008b4) == 0 && !b.stopped.valid)) return 1;
@@ -1075,21 +1250,28 @@ i32 northbridge_test() {
     b.stopped = {};
     write(0x80000860, read(0x80000860) | 0x400);
     write(0x800008b4, (read(0x800008b4) & 0xfffff0ff) | 0xf00);
-    write(0x8000084c, 0xfdde); write(0x8000089c, 0x871cc707);
+    write(0x8000084c, 0xfdde);
+    write(0x8000089c, 0x871cc707);
     if (!check(read(0x80000860) == 0x400 && read(0x800008b4) == 0xf00 &&
               read(0x8000084c) == 0xfdde && read(0x8000089c) == 0x871cc707 && b.lpc_boot.written == 15)) return 1;
-    b.write_io(0xcf8, 0x800008b4, 4); b.write_io(0xcfc, 0x12, 1); b.write_io(0xcfe, 1, 2);
+    b.write_io(0xcf8, 0x800008b4, 4);
+    b.write_io(0xcfc, 0x12, 1);
+    b.write_io(0xcfe, 1, 2);
     if (!check(read(0x800008b4) == 0x00010f12 && read(0x80000860) == 0x400 && !b.stopped.valid)) return 1;
     if (!check(read(0x80000300) == 0x02a610de && read(0x80000308) == 0x050000a1 && read(0x8000030c) == 0x00800000)) return 1;
     write(0x80000300, 0xffffffff);
     if (!check(read(0x80000300) == 0x02a610de)) return 1;
     (void)read(0x80000340);
     if (!check(b.stopped.valid && !b.dram_pci.written)) return 1;
-    b.stopped = {}; b.write_io(0xcfc, 0xff, 1);
+    b.stopped = {};
+    b.write_io(0xcfc, 0xff, 1);
     if (!check(b.stopped.valid && !b.dram_pci.written)) return 1;
     b.stopped = {};
-    write(0x80000340, 0xf0f0c0c0); write(0x80000344, 0x00c00000); write(0x8000035c, 0x04070000);
-    write(0x8000036c, 0x00230801); write(0x8000036c, 0x01230801);
+    write(0x80000340, 0xf0f0c0c0);
+    write(0x80000344, 0x00c00000);
+    write(0x8000035c, 0x04070000);
+    write(0x8000036c, 0x00230801);
+    write(0x8000036c, 0x01230801);
     if (!check(read(0x80000340) == 0xf0f0c0c0 && read(0x80000344) == 0xc00000 &&
               read(0x8000035c) == 0x04070000 && read(0x8000036c) == 0x01230801 && b.dram_pci.written == 15)) return 1;
     b.write_io(0xcfd, 0xab, 1);
@@ -1098,7 +1280,8 @@ i32 northbridge_test() {
         if (!check(read(selector) == 0x01c210de && read(selector + 8) == 0x0c0310b1 && read(selector + 0xc) == 0)) return 1;
         write(selector + 0x3c, 0xffffffff);
         if (!check(read(selector + 0x3c) == 0x010301ff)) return 1;
-        b.write_io(0xcfd, 0, 1); b.write_io(0xcfe, 0, 2);
+        b.write_io(0xcfd, 0, 1);
+        b.write_io(0xcfe, 0, 2);
         if (!check(b.read_io(0xcfc, 4) == 0x010301ff)) return 1;
         b.write_io(0xcfc, 0x35, 1);
         if (!check(read(selector + 0x3c) == 0x01030135 && !b.stopped.valid)) return 1;
@@ -1106,7 +1289,8 @@ i32 northbridge_test() {
     write(0x8000103c, 0xa5);
     if (!check(read(0x8000103c) == 0x010301a5 && read(0x8000183c) == 0x01030135)) return 1;
     for (u32 selector : {0x80000870u, 0x80000368u, 0x80000100u, 0x80000200u, 0x80001110u, 0x80001904u}) {
-        b.stopped = {}; (void)read(selector);
+        b.stopped = {};
+        (void)read(selector);
         if (!check(b.stopped.valid)) return 1;
     }
     b.reset();
@@ -1118,7 +1302,9 @@ i32 northbridge_test() {
         write(0x80000910 + n * 4, 0xffffffff);
         if (!check(read(0x80000910 + n * 4) == (n == 2 ? 0xffffffe1 : 0xfffffff1))) return 1;
     }
-    write(0x80000914, 0xc001); write(0x80000918, 0xc201); write(0x80000904, 1);
+    write(0x80000914, 0xc001);
+    write(0x80000918, 0xc201);
+    write(0x80000904, 1);
     if (!check(read(0x80000914) == 0xc001 && read(0x80000918) == 0xc201 && read(0x80000904) == 1 && !b.stopped.valid)) return 1;
     write(0x80000914, 0x1234c00f);
     if (!check(read(0x80000914) == 0x1234c001 && read(0x80000918) == 0xc201)) return 1;
@@ -1146,9 +1332,11 @@ i32 northbridge_test() {
     if (!check(read(0x8000f03c) == 0x00800006)) return 1;
     write(0x8000f03c, 0x00400009);
     if (!check(b.stopped.valid && b.agp.bridge_control == 0x80 && b.agp.interrupt_line == 6)) return 1;
-    b.stopped = {}; write(0x8000f044, 0);
+    b.stopped = {};
+    write(0x8000f044, 0);
     if (!check(b.stopped.valid && read(0x8000f044) == 0x80000000)) return 1;
-    b.stopped = {}; write(0x8000f004, 0xffff0007);
+    b.stopped = {};
+    write(0x8000f004, 0xffff0007);
     if (!check(!b.stopped.valid && read(0x8000f004) == 0x02200007)) return 1;
     write(0x8000f004, 0x100);
     if (!check(b.stopped.valid && b.agp.command == 7)) return 1;
@@ -1170,7 +1358,8 @@ i32 northbridge_test() {
     if (!check(b.read_io(0xcfc, 4) == 0xfc000008)) return 1;
     write(0x8001000c, 0xffffffff);
     if (!check(read(0x8001000c) == 0xffff)) return 1;
-    write(0x80010040, 0x11223344); write(0x8001002c, 0xffffffff);
+    write(0x80010040, 0x11223344);
+    write(0x8001002c, 0xffffffff);
     if (!check(read(0x8001002c) == 0x11223344 && read(0x80010040) == 0x11223344)) return 1;
     write(0x8001003c, 0xffffffff);
     if (!check(read(0x8001003c) == 0x010501ff && b.lpc.irq_routes.external == 0)) return 1;
@@ -1178,26 +1367,34 @@ i32 northbridge_test() {
     if (!check(read(0x80010054) == 0)) return 1;
     write(0x80010054, 2);
     if (!check(b.stopped.valid && b.gpu_port.pci.legacy_decode == 0)) return 1;
-    b.stopped = {}; write(0x80010054, 1); write(0x80010064, 3);
+    b.stopped = {};
+    write(0x80010054, 1);
+    write(0x80010064, 3);
     if (!check(b.stopped.valid && read(0x80010064) == 0)) return 1;
-    b.stopped = {}; write(0x80010058, 0);
+    b.stopped = {};
+    write(0x80010058, 0);
     if (!check(b.stopped.valid && read(0x80010058) == 0x23d6ce)) return 1;
-    b.stopped = {}; write(0x80010004, 0xffff0007);
+    b.stopped = {};
+    write(0x80010004, 0xffff0007);
     if (!check(!b.stopped.valid && read(0x80010004) == 0x02b00007)) return 1;
-    write(0x8000f004, 2); write(0x8000f020, 0xfc00fc00);
+    write(0x8000f004, 2);
+    write(0x8000f020, 0xfc00fc00);
     (void)b.read_memory(0xfc000000, 4);
     if (!check(b.stopped.valid)) return 1;
-    b.reset(); write(0x8000f018, 0x10100);
+    b.reset();
+    write(0x8000f018, 0x10100);
     if (!check(read(0x80010018) == 8 && read(0x80010004) == 0x02b00000 &&
               read(0x8001000c) == 0 && read(0x8001002c) == 0 &&
               read(0x8001003c) == 0x01050100 && b.gpu_port.pci.legacy_decode == 1 && !b.gpu_port.pci.profile_read)) return 1;
     if (!check(read(0x80000040) == 0x00206002 && read(0x80000044) == 0x1f000217 &&
               read(0x80010044) == 0x00200002 && read(0x80010048) == 0x1f000017 &&
               read(0x80000048) == 0 && read(0x8001004c) == 0)) return 1;
-    write(0x80000044, 0); write(0x80010048, 0);
+    write(0x80000044, 0);
+    write(0x80010048, 0);
     if (!check(read(0x80000044) == 0x1f000217 && read(0x80010048) == 0x1f000017)) return 1;
     for (u32 rate : {1u, 2u, 4u}) {
-        write(0x80000048, 0x110 | rate); write(0x8001004c, 0x1f000110 | rate);
+        write(0x80000048, 0x110 | rate);
+        write(0x8001004c, 0x1f000110 | rate);
         if (!check(!b.stopped.valid && read(0x80000048) == (0x110 | rate) &&
                   read(0x8001004c) == (0x1f000110 | rate))) return 1;
     }
@@ -1212,19 +1409,24 @@ i32 northbridge_test() {
         if (!check(b.stopped.valid && b.gpu_port.agp.command == 0x07000114)) return 1;
         b.stopped = {};
     }
-    write(0x8001004c, 0x07000014); write(0x80000048, 0x14);
+    write(0x8001004c, 0x07000014);
+    write(0x80000048, 0x14);
     if (!check(!b.stopped.valid && read(0x80000048) == 0x14 && read(0x8001004c) == 0x07000014)) return 1;
     write(0x80000048, 0x314);
     if (!check(read(0x80000048) == 0x314 && b.gpu_port.agp.command == 0x07000014)) return 1;
     write(0x80000048, 0x14);
-    write(0x8000f04c, 1); write(0x80000084, 0x07ffffff);
+    write(0x8000f04c, 1);
+    write(0x80000084, 0x07ffffff);
     if (!check(read(0x8000f04c) == 1 && read(0x80000084) == 0x07ffffff && b.provisional_pci == 3)) return 1;
     write(0x80000084, 0x03ffffff);
     if (!check(read(0x80000084) == 0x03ffffff && b.ram.size() == 64 * 1024 * 1024 && !b.stopped.valid)) return 1;
-    write(0x80010010, 0xffffffff); write(0x80010014, 0xffffffff);
+    write(0x80010010, 0xffffffff);
+    write(0x80010014, 0xffffffff);
     if (!check(read(0x80010010) == 0xff000000 && read(0x80010014) == 0xfc000008)) return 1;
-    write(0x80010010, 0x0f000000); write(0x80010014, 0xf0000000);
-    write(0x8000f020, 0x0ff00f00); write(0x8000f024, 0xf7f0f000);
+    write(0x80010010, 0x0f000000);
+    write(0x80010014, 0xf0000000);
+    write(0x8000f020, 0x0ff00f00);
+    write(0x8000f024, 0xf7f0f000);
     u32 offset = 0xdeadbeef;
     if (!check(!b.gpu_memory_offset(0x0f0010b0, 4, false, offset))) return 1;
     write(0x80010004, 7);
@@ -1240,7 +1442,8 @@ i32 northbridge_test() {
     if (!check(b.gpu_memory_offset(0xf3fffffc, 4, true, offset) && offset == 0x3fffffc &&
               !b.gpu_memory_offset(0xf4000000, 1, true, offset) && !b.gpu_memory_offset(0xffffffff, 4, true, offset))) return 1;
     // Prefetch window cannot capture non-prefetchable MMIO.
-    write(0x8000f020, 0x0000fff0); write(0x8000f024, 0x0ff00f00);
+    write(0x8000f020, 0x0000fff0);
+    write(0x8000f024, 0x0ff00f00);
     if (!check(!b.gpu_memory_offset(0x0f0010b0, 4, false, offset))) return 1;
     write(0x8000f020, 0xf3f0f000);
     if (!check(b.gpu_memory_offset(0xf0001234, 4, true, offset) && offset == 0x1234)) return 1;
@@ -1255,40 +1458,49 @@ i32 northbridge_test() {
     if (!check(b.read_io(0xcfc, 4) == 0xfe000000)) return 1;
     write(0x8000f018, 0x00010200);
     if (!check(read(0x80020000) == 0xffffffff && !b.stopped.valid)) return 1;
-    b.reset(); write(0x8000f04c, 2);
+    b.reset();
+    write(0x8000f04c, 2);
     if (!check(b.stopped.valid && b.agp.boot_control_4c == 0 && !b.provisional_pci)) return 1;
-    b.reset(); write(0x80000084, 0xffffffff);
+    b.reset();
+    write(0x80000084, 0xffffffff);
     if (!check(b.stopped.valid && b.host_dram_84 == 0 && !b.provisional_pci)) return 1;
     b.reset();
     if (!check(read(0x8000f018) == 0 && read(0x8000f020) == 0xfff0 && read(0x8000f024) == 0xfff0 &&
               !b.provisional_pci && !b.stopped.valid && !b.host_agp.command && !b.gpu_port.agp.command)) return 1;
-    write(0x8000f018, 0x00010100); write(0x80010010, 0xfd000000);
-    write(0x80010004, 2); write(0x8000f004, 2); write(0x8000f020, 0xfdf0fd00);
+    write(0x8000f018, 0x00010100);
+    write(0x80010010, 0xfd000000);
+    write(0x80010004, 2);
+    write(0x8000f004, 2);
+    write(0x8000f020, 0xfdf0fd00);
     if (!check(b.read_memory(0xfd000000, 4) == 0x02a000a3 && !b.stopped.valid)) return 1;
     (void)b.read_memory(0xfd0010b0, 4);
     if (!check(b.stopped.valid && !b.gpu.pbus.written)) return 1;
     b.stopped = {};
-    b.write_memory(0xfd0010b0, 0x07633461, 4); b.write_memory(0xfd0010cc, 0x66660000, 4);
+    b.write_memory(0xfd0010b0, 0x07633461, 4);
+    b.write_memory(0xfd0010cc, 0x66660000, 4);
     if (!check(b.read_memory(0xfd0010b0, 4) == 0x07633461 && b.read_memory(0xfd0010cc, 4) == 0x66660000 &&
               b.gpu.pbus.written == 3 && !b.stopped.valid)) return 1;
     b.write_memory(0xfd0010b0, 0x01000010, 4);
     if (!check(b.read_memory(0xfd0010b0, 4) == 0x01000010 && b.read_memory(0xfd0010cc, 4) == 0x66660000)) return 1;
     b.write_memory(0xfd0010b0, 0xff, 1);
     if (!check(b.stopped.valid && b.gpu.pbus.controls[0] == 0x01000010)) return 1;
-    b.stopped = {}; b.write_memory(0xfd0010c0, 0, 4);
+    b.stopped = {};
+    b.write_memory(0xfd0010c0, 0, 4);
     if (!check(b.stopped.valid && b.gpu.pbus.written == 3)) return 1;
     b.stopped = {};
     constexpr u32 more_controls[]{0x10b8, 0x10d4, 0x10b4, 0x10bc, 0x10c4, 0x10c8, 0x10d8, 0x10dc, 0x10e8, 0x1220, 0x1228, 0x1264, 0x1210, 0x1214, 0x122c, 0x1230, 0x1234, 0x1238, 0x123c, 0x1240, 0x1244, 0x1248, 0x124c, 0x1250, 0x1218};
     for (u32 offset : more_controls) {
         (void)b.read_memory(0xfd000000 + offset, 4);
         if (!check(b.stopped.valid)) return 1;
-        b.stopped = {}; b.write_memory(0xfd000000 + offset, offset ^ 0x5a5a1234, 4);
+        b.stopped = {};
+        b.write_memory(0xfd000000 + offset, offset ^ 0x5a5a1234, 4);
     }
     for (u32 offset : more_controls)
         if (!check(b.read_memory(0xfd000000 + offset, 4) == (offset ^ 0x5a5a1234) && !b.stopped.valid)) return 1;
     if (!check(b.gpu.pbus.written == 0x7ffffff && b.read_memory(0xfd0010b0, 4) == 0x01000010 &&
               b.read_memory(0xfd0010cc, 4) == 0x66660000)) return 1;
-    b.write_memory(0xfd001220, 0xf0f0f, 4); b.write_memory(0xfd001228, 0x40004, 4);
+    b.write_memory(0xfd001220, 0xf0f0f, 4);
+    b.write_memory(0xfd001228, 0x40004, 4);
     if (!check(b.read_memory(0xfd00121c, 4) == 93 && !b.stopped.valid)) return 1;
     b.write_memory(0xfd001228, 0x40000, 4);
     if (!check(b.read_memory(0xfd00121c, 4) == 74 && !b.stopped.valid)) return 1;
@@ -1296,37 +1508,47 @@ i32 northbridge_test() {
     for (u32 offset : pfb_controls) {
         (void)b.read_memory(0xfd000000 + offset, 4);
         if (!check(b.stopped.valid)) return 1;
-        b.stopped = {}; b.write_memory(0xfd000000 + offset, offset ^ 0x5a5a1234, 4);
+        b.stopped = {};
+        b.write_memory(0xfd000000 + offset, offset ^ 0x5a5a1234, 4);
     }
     for (u32 offset : pfb_controls)
         if (!check(b.read_memory(0xfd000000 + offset, 4) == (offset ^ 0x5a5a1234) && !b.stopped.valid)) return 1;
     if (!check(b.gpu.pfb.written == 16383 && b.read_memory(0xfd10020c, 4) == 0x04000000)) return 1;
-    b.stopped = {}; b.write_memory(0xfd100410, 0x18000, 4);
+    b.stopped = {};
+    b.write_memory(0xfd100410, 0x18000, 4);
     if (!check(!b.stopped.valid && b.read_memory(0xfd100410, 4) == 0)) return 1;
     // USER is PFIFO's channel-control aperture, not generic storage. Channel
     // zero becomes a DMA channel only after MODE and CACHE1 select it.
-    b.stopped = {}; b.write_memory(0xfd800040, 0x03880000, 4);
+    b.stopped = {};
+    b.write_memory(0xfd800040, 0x03880000, 4);
     if (!check(b.stopped.valid && !b.gpu.pfifo.cache.dma_put)) return 1;
-    b.stopped = {}; b.gpu.pfifo.cache.channel_mode = 1; b.gpu.pfifo.cache.push1 = 0x100;
+    b.stopped = {};
+    b.gpu.pfifo.cache.channel_mode = 1;
+    b.gpu.pfifo.cache.push1 = 0x100;
     b.write_memory(0xfd800040, 0x03880000, 4);
     if (!check(!b.stopped.valid && b.gpu.pfifo.cache.dma_put == 0x03880000 &&
               b.read_memory(0xfd800040, 4) == 0x03880000)) return 1;
     b.write_memory(0xfd800043, 0x5a, 1);
     if (!check(b.stopped.valid && b.gpu.pfifo.cache.dma_put == 0x03880000)) return 1;
-    b.stopped = {}; b.write_memory(0xfda00040, 4, 4);
+    b.stopped = {};
+    b.write_memory(0xfda00040, 4, 4);
     if (!check(b.stopped.valid)) return 1;
-    b.stopped = {}; b.write_memory(0xfd10020c, 0x08000000, 4);
+    b.stopped = {};
+    b.write_memory(0xfd10020c, 0x08000000, 4);
 
     if (!check(b.read_memory(0xfd10020c, 4) == 0x04000000 && b.ram.size() == 0x04000000 && !b.stopped.valid)) return 1;
     b.write_memory(0xfd100200, 0, 1);
     if (!check(b.stopped.valid && b.gpu.pfb.controls[0] == (0x100200 ^ 0x5a5a1234))) return 1;
-    b.stopped = {}; b.write_memory(0xfd100380, 0, 4);
+    b.stopped = {};
+    b.write_memory(0xfd100380, 0, 4);
     if (!check(b.stopped.valid && b.gpu.pfb.written == 16383)) return 1;
-    b.stopped = {}; b.write_memory(0xfd100334, 0x1234, 4);
+    b.stopped = {};
+    b.write_memory(0xfd100334, 0x1234, 4);
     if (!check(!b.stopped.valid && b.read_memory(0xfd100334, 4) == 0x1234 && b.gpu.pfb.written == 16383)) return 1;
     b.stopped = {};
     if (!check(b.read_memory(0xfd101000, 4) == 0 && !b.stopped.valid && !b.gpu.straps.overridden)) return 1;
-    b.stopped = {}; b.write_memory(0xfd101000, 0x803d4401, 4);
+    b.stopped = {};
+    b.write_memory(0xfd101000, 0x803d4401, 4);
     if (!check(b.read_memory(0xfd101000, 4) == 0x803d4401 && !b.stopped.valid)) return 1;
     b.write_memory(0xfd101000, 0x80004000, 4);
     if (!check(b.read_memory(0xfd101000, 4) == 0x80004000 && !b.stopped.valid)) return 1;
@@ -1336,7 +1558,8 @@ i32 northbridge_test() {
     if (!check(b.gpu.core_clock_hz() == 0)) return 1;
     (void)b.read_memory(0xfd680500, 4);
     if (!check(b.stopped.valid && !b.gpu.nvpll.coefficient_written)) return 1;
-    b.stopped = {}; b.write_memory(0xfd680500, 0x00011c01, 4);
+    b.stopped = {};
+    b.write_memory(0xfd680500, 0x00011c01, 4);
     if (!check(b.read_memory(0xfd680500, 4) == 0x00011c01 && b.gpu.core_clock_hz() == 0)) return 1;
     b.write_memory(0xfd68050c, 0x000a0400, 4);
     if (!check(b.read_memory(0xfd68050c, 4) == 0x000a0400 && b.gpu.core_clock_hz() == 233333333 && !b.stopped.valid)) return 1;
@@ -1344,22 +1567,27 @@ i32 northbridge_test() {
     if (!check(b.gpu.core_clock_hz() == 50000000)) return 1;
     b.write_memory(0xfd68050c, 0x000a0000, 4);
     if (!check(b.gpu.core_clock_hz() == 0)) return 1;
-    b.write_memory(0xfd68050c, 0x400, 4); b.write_memory(0xfd680500, 0x1c00, 4);
+    b.write_memory(0xfd68050c, 0x400, 4);
+    b.write_memory(0xfd680500, 0x1c00, 4);
     if (!check(b.gpu.core_clock_hz() == 0 && !b.stopped.valid)) return 1;
     b.write_memory(0xfd680500, 0x00011c01, 4);
     b.write_memory(0xfd680500, 0x80011c01, 4);
     if (!check(b.stopped.valid && b.gpu.nvpll.coefficient == 0x00011c01)) return 1;
-    b.stopped = {}; b.write_memory(0xfd68050c, 0x200, 4);
+    b.stopped = {};
+    b.write_memory(0xfd68050c, 0x200, 4);
     if (!check(b.stopped.valid && b.gpu.nvpll.select == 0x400)) return 1;
-    b.stopped = {}; b.write_memory(0xfd680503, 0, 2);
+    b.stopped = {};
+    b.write_memory(0xfd680503, 0, 2);
     if (!check(b.stopped.valid && b.gpu.nvpll.coefficient == 0x00011c01)) return 1;
-    b.stopped = {}; b.write_memory(0xfd680510, 0, 4);
+    b.stopped = {};
+    b.write_memory(0xfd680510, 0, 4);
     if (!check(!b.stopped.valid && b.read_memory(0xfd680510, 4) == 0 && b.gpu.core_clock_hz() == 233333333)) return 1;
     b.stopped = {};
     (void)b.read_memory(0xfd000003, 2);
     if (!check(b.stopped.valid && b.stopped.address == 0xfd000003)) return 1;
     for (u32 address : {0xfd00120cu, 0xfd10120cu, 0xfd681500u, 0xfd000fffu, 0xfd100fffu}) {
-        b.stopped = {}; (void)b.read_memory(address, (address & 1) ? 2 : 4);
+        b.stopped = {};
+        (void)b.read_memory(address, (address & 1) ? 2 : 4);
         if (!check(b.stopped.valid && b.stopped.address == address)) return 1;
     }
     if (!check(b.gpu.pbus.controls[0] == 0x01000010 && b.gpu.core_clock_hz() == 233333333)) return 1;
@@ -1374,42 +1602,91 @@ i32 northbridge_test() {
 
 i32 nic_test() {
     using mac = XBOX::NVNET::mac;
-    auto board = std::make_unique<XBOX::core>(system_config{}); auto &b = *board;
+    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto &b = *board;
     u32 checks = 0;
-    const auto check = [&](bool good) {++checks;if (!good)std::printf("Xbox NIC check %u FAIL\n",checks);return good; };
+    const auto check = [&](bool good) {
+        ++checks;
+        if (!good) std::printf("Xbox NIC check %u FAIL\n", checks);
+        return good;
+    };
     constexpr u32 nic = 0xfef00000, rx_ring = 0x100000, rx_buffers = 0x110000, tx_ring = 0x120000, frame_at = 0x130000;
-    const auto pci = [&](u32 reg, u32 value) {b.write_io(0xcf8,0x80002000|reg,4);b.write_io(0xcfc,value,4); };
-    const auto mii = [&](u8 reg) {b.write_memory(nic+0x190,(mac::phy_address<<5)|reg,4);return b.read_memory(nic+0x194,4); };
+    const auto pci = [&](u32 reg, u32 value) {
+        b.write_io(0xcf8, 0x80002000 | reg, 4);
+        b.write_io(0xcfc, value, 4);
+    };
+    const auto mii = [&](u8 reg) {
+        b.write_memory(nic + 0x190, (mac::phy_address << 5) | reg, 4);
+        return b.read_memory(nic + 0x194, 4);
+    };
     const auto put32 = [&](u32 at, u32 value) { b.device_write(at, &value, 4); };
-    const auto get32 = [&](u32 at) {u32 value;b.device_read(at,&value,4);return value; };
-    const auto network = [&](i32 mode) {b.option_changed("xbox_network",mode);b.apply_network_request(); };
+    const auto get32 = [&](u32 at) {
+        u32 value;
+        b.device_read(at, &value, 4);
+        return value;
+    };
+    const auto network = [&](i32 mode) {
+        b.option_changed("xbox_network", mode);
+        b.apply_network_request();
+    };
     NET::router far(b.nic_link);
     if (!check(far.start())) return 1;
-    b.reset(); pci(0x10, nic); pci(4, 7);
+    b.reset();
+    pci(0x10, nic);
+    pci(4, 7);
     b.write_memory(nic + 0x004, mac::irq_rx | mac::irq_tx_ok | mac::irq_link, 4);
     if (!check(!(mii(1) & 4) && !b.read_memory(nic, 4) && !b.nic_link.plugged)) return 1;
     network(1);
     if (!check(b.nic_link.plugged && !b.nic_link.dns_server && (mii(1) & 4) && mii(5) == 0x41e1 && (b.read_memory(nic, 4) & mac::irq_link) && b.net.irq())) return 1;
     b.write_memory(nic, mac::irq_link, 4);
     if (!check(!b.read_memory(nic, 4) && !b.net.irq())) return 1;
-    for (u32 i = 0; i < 4; ++i) { put32(rx_ring + i * 8, rx_buffers + i * 0x800); put32(rx_ring + i * 8 + 4, mac::rx_avail | 0x600); }
-    b.write_memory(nic + 0x100, tx_ring, 4); b.write_memory(nic + 0x104, rx_ring, 4);
+    for (u32 i = 0; i < 4; ++i) {
+        put32(rx_ring + i * 8, rx_buffers + i * 0x800);
+        put32(rx_ring + i * 8 + 4, mac::rx_avail | 0x600);
+    }
+    b.write_memory(nic + 0x100, tx_ring, 4);
+    b.write_memory(nic + 0x104, rx_ring, 4);
     b.write_memory(nic + 0x108, (3u << 16) | 3u, 4);
-    b.write_memory(nic + 0x094, 1, 4); b.write_memory(nic + 0x084, 1, 4);
+    b.write_memory(nic + 0x094, 1, 4);
+    b.write_memory(nic + 0x084, 1, 4);
     std::vector<u8> f(14 + 20 + 8 + 300);
-    const auto be16 = [&](size_t at, u32 v) {f[at]=static_cast<u8>(v>>8);f[at+1]=static_cast<u8>(v); };
+    const auto be16 = [&](size_t at, u32 v) {
+        f[at] = static_cast<u8>(v >> 8);
+        f[at + 1] = static_cast<u8>(v);
+    };
     std::memset(f.data(), 0xff, 6);
     constexpr u8 console[6]{0x00, 0x50, 0xf2, 0x12, 0x34, 0x56};
-    std::memcpy(&f[6], console, 6); be16(12, 0x0800);
-    f[14] = 0x45; be16(16, 20 + 8 + 300); f[22] = 64; f[23] = 17; std::memset(&f[30], 0xff, 4);
-    u32 sum = 0; for (size_t i = 14; i < 34; i += 2) sum += static_cast<u32>(f[i]) << 8 | f[i + 1];
+    std::memcpy(&f[6], console, 6);
+    be16(12, 0x0800);
+    f[14] = 0x45;
+    be16(16, 20 + 8 + 300);
+    f[22] = 64;
+    f[23] = 17;
+    std::memset(&f[30], 0xff, 4);
+    u32 sum = 0;
+    for (size_t i = 14; i < 34; i += 2) sum += static_cast<u32>(f[i]) << 8 | f[i + 1];
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     be16(24, ~sum & 0xffff);
-    be16(34, 68); be16(36, 67); be16(38, 8 + 300);
-    u8 *d = &f[42]; d[0] = 1; d[1] = 1; d[2] = 6; d[4] = 0xa5; std::memcpy(d + 28, console, 6);
-    d[236] = 0x63; d[237] = 0x82; d[238] = 0x53; d[239] = 0x63; d[240] = 53; d[241] = 1; d[242] = 1; d[243] = 255;
+    be16(34, 68);
+    be16(36, 67);
+    be16(38, 8 + 300);
+    u8 *d = &f[42];
+    d[0] = 1;
+    d[1] = 1;
+    d[2] = 6;
+    d[4] = 0xa5;
+    std::memcpy(d + 28, console, 6);
+    d[236] = 0x63;
+    d[237] = 0x82;
+    d[238] = 0x53;
+    d[239] = 0x63;
+    d[240] = 53;
+    d[241] = 1;
+    d[242] = 1;
+    d[243] = 255;
     b.device_write(frame_at, f.data(), static_cast<u32>(f.size()));
-    put32(tx_ring, frame_at); put32(tx_ring + 4, mac::tx_valid | mac::tx_lastpacket | static_cast<u32>(f.size() - 1));
+    put32(tx_ring, frame_at);
+    put32(tx_ring + 4, mac::tx_valid | mac::tx_lastpacket | static_cast<u32>(f.size() - 1));
     b.write_memory(nic + 0x144, mac::txrx_kick, 4);
     if (!check(!(get32(tx_ring + 4) & mac::tx_valid) && (b.read_memory(nic, 4) & mac::irq_tx_ok) && !b.stopped.valid)) return 1;
     b.write_memory(nic, mac::irq_tx_ok, 4);
@@ -1419,8 +1696,10 @@ i32 nic_test() {
     }
     const u32 flags = get32(rx_ring + 4), length = flags & 0xffff;
     if (!check(!(flags & mac::rx_avail) && (flags & mac::rx_descriptor_valid) && length >= 14 + 20 + 8 + 240 && length <= 0x600)) return 1;
-    std::vector<u8> r(length); b.device_read(rx_buffers, r.data(), length);
-    const u8 *offer = &r[42]; u8 type = 0;
+    std::vector<u8> r(length);
+    b.device_read(rx_buffers, r.data(), length);
+    const u8 *offer = &r[42];
+    u8 type = 0;
     for (u32 i = 240; i + 1 < length - 42 && offer[i] != 255; i += 2 + offer[i + 1]) if (offer[i] == 53) type = offer[i + 2];
     constexpr u8 everyone[6]{0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     if (!check((!std::memcmp(r.data(), console, 6) || !std::memcmp(r.data(), everyone, 6)) && r[23] == 17 && r[37] == 68 && type == 2 &&
@@ -1429,42 +1708,72 @@ i32 nic_test() {
               far.stats().frames_from_guest == 1)) return 1;
     b.write_memory(nic, mac::irq_rx, 4);
     for (u32 i = 1; i < 4; ++i) put32(rx_ring + i * 8 + 4, 0);
-    put32(tx_ring + 8, frame_at); put32(tx_ring + 12, mac::tx_valid | mac::tx_lastpacket | static_cast<u32>(f.size() - 1));
+    put32(tx_ring + 8, frame_at);
+    put32(tx_ring + 12, mac::tx_valid | mac::tx_lastpacket | static_cast<u32>(f.size() - 1));
     b.write_memory(nic + 0x144, mac::txrx_kick, 4);
     for (i32 tries = 0; tries < 200 && b.nic_link.to_guest.empty(); ++tries) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    b.advance_devices(1); b.advance_devices(1);
+    b.advance_devices(1);
+    b.advance_devices(1);
     if (!check(!b.nic_link.to_guest.empty() && !get32(rx_ring + 12) && !(b.read_memory(nic, 4) & mac::irq_rx))) return 1;
-    put32(rx_ring + 12, mac::rx_avail | 0x600); b.advance_devices(1);
+    put32(rx_ring + 12, mac::rx_avail | 0x600);
+    b.advance_devices(1);
     if (!check(b.nic_link.to_guest.empty() && (get32(rx_ring + 12) & mac::rx_descriptor_valid) &&
               (b.read_memory(nic, 4) & mac::irq_rx))) return 1;
-    b.write_memory(nic, mac::irq_rx, 4); network(0);
+    b.write_memory(nic, mac::irq_rx, 4);
+    network(0);
     if (!check(!b.nic_link.plugged && !(mii(1) & 4) && (b.read_memory(nic, 4) & mac::irq_link))) return 1;
-    network(2); b.reset(); pci(0x10, nic); pci(4, 7);
+    network(2);
+    b.reset();
+    pci(0x10, nic);
+    pci(4, 7);
     if (!check(b.nic_link.plugged && b.nic_link.dns_server == 0x2e6540af && (mii(1) & 4) && !b.stopped.valid)) return 1;
     std::printf("Xbox NIC checks=%u PASS\n", checks);
     return 0;
 }
 
 i32 smbus_test() {
-    auto board = std::make_unique<XBOX::core>(system_config{}); auto &b = *board;
+    auto board = std::make_unique<XBOX::core>(system_config{});
+    auto &b = *board;
     u32 checks = 0;
-    const auto check = [&](bool good) {++checks;if (!good)std::printf("Xbox SMBus check %u FAIL\n",checks);return good; };
-    const auto pci = [&](u32 reg, u32 value) {b.write_io(0xcf8,0x80000900|reg,4);b.write_io(0xcfc,value,4); };
-    const auto setup = [&]() {b.reset();pci(0x14,0xc001);pci(0x18,0xc201);pci(4,1); };
-    setup(); b.write_io(0xc200, 0x70, 1);
+    const auto check = [&](bool good) {
+        ++checks;
+        if (!good) std::printf("Xbox SMBus check %u FAIL\n", checks);
+        return good;
+    };
+    const auto pci = [&](u32 reg, u32 value) {
+        b.write_io(0xcf8, 0x80000900 | reg, 4);
+        b.write_io(0xcfc, value, 4);
+    };
+    const auto setup = [&]() {
+        b.reset();
+        pci(0x14, 0xc001);
+        pci(0x18, 0xc201);
+        pci(4, 1);
+    };
+    setup();
+    b.write_io(0xc200, 0x70, 1);
     if (!check(b.read_io(0xc200, 1) == 0x70 && b.smbus.io.bar2_written && !b.stopped.valid)) return 1;
-    pci(0x18, 0xd201); b.write_io(0xc200, 0x70, 1);
+    pci(0x18, 0xd201);
+    b.write_io(0xc200, 0x70, 1);
     if (!check(b.stopped.valid)) return 1;
-    b.stopped = {}; if (!check(b.read_io(0xd200, 1) == 0x70 && !b.stopped.valid)) return 1;
-    pci(0x18, 0x1000d201); (void)b.read_io(0xd200, 1);
+    b.stopped = {};
+    if (!check(b.read_io(0xd200, 1) == 0x70 && !b.stopped.valid)) return 1;
+    pci(0x18, 0x1000d201);
+    (void)b.read_io(0xd200, 1);
     if (!check(b.stopped.valid)) return 1;
-    setup(); b.write_io(0xc200, 0x71, 1);
+    setup();
+    b.write_io(0xc200, 0x71, 1);
     if (!check(b.stopped.valid && !b.smbus.io.bar2_written)) return 1;
-    setup(); pci(4, 0); (void)b.read_io(0xc000, 1);
+    setup();
+    pci(4, 0);
+    (void)b.read_io(0xc000, 1);
     if (!check(b.stopped.valid)) return 1;
     for (u8 type = 0; type < 4; ++type) for (bool read : {false, true}) {
-        setup(); b.write_io(0xc004, 0xcc | read, 1); b.write_io(0xc008, 0x5a, 1);
-        b.write_io(0xc006, 0x1234, 2); b.write_io(0xc007, 0xab, 1);
+        setup();
+        b.write_io(0xc004, 0xcc | read, 1);
+        b.write_io(0xc008, 0x5a, 1);
+        b.write_io(0xc006, 0x1234, 2);
+        b.write_io(0xc007, 0xab, 1);
         if (!check(b.read_io(0xc006, 2) == 0xab34 && b.read_io(0xc007, 1) == 0xab)) return 1;
         b.write_io(0xc002, 8 | type, 1);
         const u64 due = b.smbus.io.due;
@@ -1474,7 +1783,9 @@ i32 smbus_test() {
         b.write_io(0xc000, 0xffff, 2);
         if (!check(b.read_io(0xc000, 2) == 8)) return 1;
         // Writes while busy cannot alter the in-flight transaction or restart it.
-        b.write_io(0xc004, 0x20, 1); b.write_io(0xc006, 0xffff, 2); b.write_io(0xc008, 0x11, 1);
+        b.write_io(0xc004, 0x20, 1);
+        b.write_io(0xc006, 0xffff, 2);
+        b.write_io(0xc008, 0x11, 1);
         b.write_io(0xc002, 0xb, 1);
         if (!check(b.smbus.io.due == due && b.smbus.io.request.address == (0xcc | read) &&
                   b.smbus.io.request.command == 0x5a && b.smbus.io.request.data == 0xab34 && b.smbus.io.request.type == type)) return 1;
@@ -1482,119 +1793,179 @@ i32 smbus_test() {
         if (!check(b.read_io(0xc000, 1) == 8 && !b.smbus.io.transactions)) return 1;
         b.advance_devices(due);
         if (!check(!b.smbus.io.pending && b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1 && !b.stopped.valid)) return 1;
-        b.advance_devices(due + 100); b.write_io(0xc000, 0x10, 1);
+        b.advance_devices(due + 100);
+        b.write_io(0xc000, 0x10, 1);
         if (!check(b.read_io(0xc000, 1) == 4 && b.smbus.io.transactions == 1)) return 1;
         b.write_io(0xc000, 4, 1);
         if (!check(b.read_io(0xc000, 1) == 0)) return 1;
     }
-    setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0xa, 1); const u64 due = b.smbus.io.due;
-    b.write_io(0xc002, 0x20, 1); b.advance_devices(due);
+    setup();
+    b.write_io(0xc004, 0xcc, 1);
+    b.write_io(0xc002, 0xa, 1);
+    const u64 due = b.smbus.io.due;
+    b.write_io(0xc002, 0x20, 1);
+    b.advance_devices(due);
     if (!check(!b.smbus.io.pending && b.read_io(0xc000, 2) == 1 && !b.smbus.io.transactions)) return 1;
-    b.write_io(0xc000, 1, 2); if (!check(b.read_io(0xc000, 2) == 0)) return 1;
-    setup(); b.write_io(0xc002, 0x4a, 1);
+    b.write_io(0xc000, 1, 2);
+    if (!check(b.read_io(0xc000, 2) == 0)) return 1;
+    setup();
+    b.write_io(0xc002, 0x4a, 1);
     if (!check(b.stopped.valid && !b.smbus.io.pending)) return 1;
-    setup(); b.write_io(0xc004, 0x8a, 1); b.write_io(0xc008, 0xba, 1); b.write_io(0xc006, 0x3f, 1);
-    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+    setup();
+    b.write_io(0xc004, 0x8a, 1);
+    b.write_io(0xc008, 0xba, 1);
+    b.write_io(0xc006, 0x3f, 1);
+    b.write_io(0xc002, 0xa, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.transactions == 1 &&
               b.read_io(0xc000, 1) == 0x10 && b.smbus.encoder.registers[0xba] == 0x3f)) return 1;
-    b.write_io(0xc000, 0x10, 1); b.write_io(0xc004, 0x8b, 1); b.write_io(0xc006, 0xab00, 2);
-    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+    b.write_io(0xc000, 0x10, 1);
+    b.write_io(0xc004, 0x8b, 1);
+    b.write_io(0xc006, 0xab00, 2);
+    b.write_io(0xc002, 0xa, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.read_io(0xc006, 2) == 0xab3f && b.smbus.io.transactions == 2 && !b.stopped.valid)) return 1;
-    b.write_io(0xc004, 0x8a, 1); b.write_io(0xc006, 0x80, 1); b.write_io(0xc002, 0xa, 1);
+    b.write_io(0xc004, 0x8a, 1);
+    b.write_io(0xc006, 0x80, 1);
+    b.write_io(0xc002, 0xa, 1);
     b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.transactions == 3 &&
               b.smbus.encoder.registers[0xba] == 0x80)) return 1;
-    b.reset(); if (!check(!b.smbus.io.pending && !b.smbus.io.bar2_written && !b.smbus.io.status)) return 1;
+    b.reset();
+    if (!check(!b.smbus.io.pending && !b.smbus.io.bar2_written && !b.smbus.io.status)) return 1;
     setup();
     const auto version_start = [&](bool read, u8 data = 0, u8 type = 2) {
-        b.write_io(0xc000, 0x37, 1); b.write_io(0xc004, read ? 0x21 : 0x20, 1);
-        b.write_io(0xc008, 1, 1); b.write_io(0xc006, 0xab00 | data, 2); b.write_io(0xc002, 8 | type, 1);
+        b.write_io(0xc000, 0x37, 1);
+        b.write_io(0xc004, read ? 0x21 : 0x20, 1);
+        b.write_io(0xc008, 1, 1);
+        b.write_io(0xc006, 0xab00 | data, 2);
+        b.write_io(0xc002, 8 | type, 1);
     };
     for (u8 expected : {'P', '0', '1', 'P', '0'}) {
-        version_start(true); const auto index = b.smbus.smc.version_index;
+        version_start(true);
+        const auto index = b.smbus.smc.version_index;
         b.advance_devices(b.smbus.io.due - 1);
         if (!check(b.smbus.smc.version_index == index && b.read_io(0xc006, 2) == 0xab00)) return 1;
         b.advance_devices(b.smbus.io.due);
         if (!check(!b.stopped.valid && b.read_io(0xc000, 1) == 0x10 && b.read_io(0xc006, 2) == (0xab00 | expected))) return 1;
     }
-    version_start(false); b.advance_devices(b.smbus.io.due - 1);
+    version_start(false);
+    b.advance_devices(b.smbus.io.due - 1);
     if (!check(b.smbus.smc.version_index == 2)) return 1;
     b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.version_index == 0 && b.smbus.io.transactions == 6)) return 1;
-    version_start(true); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.io.due);
+    version_start(true);
+    b.write_io(0xc002, 0x20, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.smbus.smc.version_index == 0 && b.smbus.io.transactions == 6)) return 1;
-    version_start(true); b.advance_devices(b.smbus.io.due);
+    version_start(true);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.read_io(0xc006, 2) == 0xab50 && b.smbus.smc.version_index == 1)) return 1;
-    version_start(false, 1); b.advance_devices(b.smbus.io.due);
+    version_start(false, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.stopped.valid && b.smbus.smc.version_index == 1 && b.smbus.io.transactions == 7)) return 1;
-    setup(); version_start(true, 0, 3); b.advance_devices(b.smbus.io.due);
+    setup();
+    version_start(true, 0, 3);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.stopped.valid && b.smbus.smc.version_index == 0 && !b.smbus.io.transactions)) return 1;
-    b.reset(); if (!check(b.smbus.smc.version_index == 0)) return 1;
+    b.reset();
+    if (!check(b.smbus.smc.version_index == 0)) return 1;
     // Tray state: closed on an empty drive, and closed on a disc once one is in.
     for (const bool disc : {false, true}) {
         std::string error;
         if (disc && !check(b.ata.mount_disc(std::vector<u8>(2048), error))) return 1;
-        setup(); b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 3, 1);
-        b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+        setup();
+        b.write_io(0xc004, 0x21, 1);
+        b.write_io(0xc008, 3, 1);
+        b.write_io(0xc002, 0xa, 1);
+        b.advance_devices(b.smbus.io.due);
         if (!check(!b.stopped.valid && b.smbus.io.transactions == 1 && b.read_io(0xc000, 1) == 0x10 &&
                   (b.read_io(0xc006, 2) & 255) == (disc ? 0x60 : 0x40))) return 1;
     }
-    b.ata.optical.close(); b.ata.disc = {};
+    b.ata.optical.close();
+    b.ata.disc = {};
     const auto report_start = [&](bool read, u8 command, u8 data) {
-        b.write_io(0xc000, 0x37, 1); b.write_io(0xc004, read ? 0x21 : 0x20, 1);
-        b.write_io(0xc008, command, 1); b.write_io(0xc006, 0xab00 | data, 2); b.write_io(0xc002, 0xa, 1);
+        b.write_io(0xc000, 0x37, 1);
+        b.write_io(0xc004, read ? 0x21 : 0x20, 1);
+        b.write_io(0xc008, command, 1);
+        b.write_io(0xc006, 0xab00 | data, 2);
+        b.write_io(0xc002, 0xa, 1);
     };
     // Retail P01 command behavior, including FF/00 population acceptance and invalid combinations.
     struct report_case { u8 population, failures; bool passed; };
     for (const report_case c : {report_case{0x0f, 0xf0, true}, {0x0f, 0, false}, {0x0f, 0xf1, false},
                             {0xff, 0, true}, {0xff, 0xff, true}, {0, 0xf0, true}, {0xf0, 0x0f, false}}) {
-        setup(); report_start(false, 0x13, c.population);
+        setup();
+        report_start(false, 0x13, c.population);
         b.advance_devices(b.smbus.io.due - 1);
         if (!check(!b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted)) return 1;
         b.advance_devices(b.smbus.io.due);
         if (!check(b.smbus.smc.population_written && b.smbus.smc.ram_population == c.population && !b.smbus.smc.ram_report_submitted && !b.stopped.valid)) return 1;
         report_start(false, 0x12, c.failures);
         // Host register changes must not replace the latched report.
-        b.write_io(0xc006, c.failures ^ 0xff, 1); b.write_io(0xc008, 0x13, 1);
+        b.write_io(0xc006, c.failures ^ 0xff, 1);
+        b.write_io(0xc008, 0x13, 1);
         b.advance_devices(b.smbus.io.due - 1);
         if (!check(!b.smbus.smc.ram_report_submitted)) return 1;
         b.advance_devices(b.smbus.io.due);
         if (!check(b.smbus.smc.ram_report_submitted && b.smbus.smc.ram_report_passed == c.passed && b.smbus.smc.ram_failures == c.failures && !b.stopped.valid)) return 1;
-        report_start(true, 0x14, 0); b.advance_devices(b.smbus.io.due);
+        report_start(true, 0x14, 0);
+        b.advance_devices(b.smbus.io.due);
         if (!check(b.read_io(0xc006, 2) == (0xab00 | c.failures) && !b.stopped.valid)) return 1;
-        report_start(true, 0x15, 0); b.advance_devices(b.smbus.io.due);
+        report_start(true, 0x15, 0);
+        b.advance_devices(b.smbus.io.due);
         if (!check(b.read_io(0xc006, 2) == (0xab00 | c.population) && !b.stopped.valid)) return 1;
     }
-    setup(); report_start(false, 0x19, 0x00); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(false, 0x19, 0x00);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.reset_on_eject == 0 && b.smbus.io.transactions == 1)) return 1;
-    report_start(false, 0x19, 0x01); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x19, 0x01);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.reset_on_eject == 1)) return 1;
-    report_start(false, 0x1a, 0x01); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x1a, 0x01);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.interrupt_enable == 1)) return 1;
-    report_start(false, 0x05, 0x02); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x05, 0x02);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.fan_mode == 2)) return 1;
-    b.smbus.smc.interrupt_reasons = 0x08; report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.io.due);
+    b.smbus.smc.interrupt_reasons = 0x08;
+    report_start(false, 0x0d, 0x08);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.interrupt_reasons == 0)) return 1;
-    report_start(false, 0x0e, 0x5a); b.advance_devices(b.smbus.io.due);
-    report_start(true, 0x0f, 0); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x0e, 0x5a);
+    b.advance_devices(b.smbus.io.due);
+    report_start(true, 0x0f, 0);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && (b.read_io(0xc006, 2) & 255) == 0x5a)) return 1;
-    setup(); report_start(false, 0x13, 0x0f); b.advance_devices(b.smbus.io.due);
-    report_start(false, 0x12, 0xf0); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(false, 0x13, 0x0f);
+    b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x12, 0xf0);
+    b.write_io(0xc002, 0x20, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.smbus.smc.ram_report_submitted && !b.smbus.smc.failures_written && b.smbus.io.transactions == 1)) return 1;
     for (u8 command : {0x12, 0x13}) {
-        setup(); report_start(true, command, 0); b.advance_devices(b.smbus.io.due);
+        setup();
+        report_start(true, command, 0);
+        b.advance_devices(b.smbus.io.due);
         if (!check(b.stopped.valid && b.smbus.io.transactions == 0)) return 1;
     }
-    setup(); report_start(true, 0x14, 0); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(true, 0x14, 0);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.stopped.valid)) return 1;
-    b.reset(); if (!check(!b.smbus.smc.failures_written && !b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted && !b.smbus.smc.ram_report_passed)) return 1;
+    b.reset();
+    if (!check(!b.smbus.smc.failures_written && !b.smbus.smc.population_written && !b.smbus.smc.ram_report_submitted && !b.smbus.smc.ram_report_passed)) return 1;
     // Fixed arithmetic vectors traced through retail P01 0BF6..0C32.
     struct challenge_case { std::array<u8, 4> bytes; std::array<u8, 2> answer; };
     for (const challenge_case c : {challenge_case{{0, 0, 0, 0}, {0xae, 0xd7}},
             {{255, 255, 255, 255}, {0x17, 0x7d}}, {{0x52, 0x72, 0xea, 0x46}, {0x40, 0x7d}},
             {{1, 2, 4, 8}, {0x4b, 0x85}}, {{0x80, 0x7f, 0xfe, 1}, {0xc1, 0x65}}}) {
-        XBOX::SMC::core smc; smc.challenge = c.bytes;
-        smc.ram_report_submitted = smc.ram_report_passed = true; smc.advance(0);
+        XBOX::SMC::core smc;
+        smc.challenge = c.bytes;
+        smc.ram_report_submitted = smc.ram_report_passed = true;
+        smc.advance(0);
         for (u8 n = 0; n < 4; ++n) { u8 data = 0;
             if (!check(smc.transfer(true, 0x1c + n, data) && data == c.bytes[n])) return 1;
         }
@@ -1609,18 +1980,29 @@ i32 smbus_test() {
         if (!check(smc.boot == XBOX::SMC::core::boot_state::passed)) return 1;
     }
     for (u32 answer = 0; answer < 65536; ++answer) {
-        XBOX::SMC::core smc; smc.ram_report_submitted = smc.ram_report_passed = true;
-        smc.response = {static_cast<u8>(answer), static_cast<u8>(answer >> 8)}; smc.response_submitted = true; smc.advance(0);
+        XBOX::SMC::core smc;
+        smc.ram_report_submitted = smc.ram_report_passed = true;
+        smc.response = {static_cast<u8>(answer), static_cast<u8>(answer >> 8)};
+        smc.response_submitted = true;
+        smc.advance(0);
         if (!check(smc.boot == (answer == 0x7d40 ? XBOX::SMC::core::boot_state::passed : XBOX::SMC::core::boot_state::failed))) return 1;
     }
     // The SMBus transaction latches the response and commits only at completion.
-    setup(); report_start(false, 0x13, 0x0f); b.advance_devices(b.smbus.io.due);
-    report_start(false, 0x12, 0xf0); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(false, 0x13, 0x0f);
+    b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x12, 0xf0);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
-    report_start(false, 0x20, 0x40); b.advance_devices(b.smbus.io.due);
-    report_start(false, 0x21, 0x7d); b.write_io(0xc002, 0x20, 1); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x20, 0x40);
+    b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x21, 0x7d);
+    b.write_io(0xc002, 0x20, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.smbus.smc.response_submitted && b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
-    report_start(false, 0x21, 0x7d); b.write_io(0xc006, 0, 1); b.write_io(0xc008, 0x20, 1);
+    report_start(false, 0x21, 0x7d);
+    b.write_io(0xc006, 0, 1);
+    b.write_io(0xc008, 0x20, 1);
     b.advance_devices(b.smbus.io.due - 1);
     if (!check(!b.smbus.smc.response_submitted)) return 1;
     b.advance_devices(b.smbus.io.due);
@@ -1628,40 +2010,57 @@ i32 smbus_test() {
     b.advance_devices(b.smbus.smc.challenge_due);
     if (!check(!b.stopped.valid)) return 1;
     for (bool timely : {false, true}) {
-        setup(); b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true; b.advance_devices(0);
-        report_start(false, 0x20, 0x40); b.advance_devices(b.smbus.io.due);
+        setup();
+        b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true;
+        b.advance_devices(0);
+        report_start(false, 0x20, 0x40);
+        b.advance_devices(b.smbus.io.due);
         report_start(false, 0x21, 0x7d);
         b.smbus.smc.challenge_due = timely ? b.smbus.io.due + 1 : b.smbus.io.due - 1;
         b.advance_devices(b.smbus.io.due + 100);
         if (!check(b.stopped.valid == !timely && b.smbus.smc.boot == (timely ?
             XBOX::SMC::core::boot_state::passed : XBOX::SMC::core::boot_state::timed_out))) return 1;
     }
-    setup(); b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true; b.advance_devices(1000);
+    setup();
+    b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true;
+    b.advance_devices(1000);
     const u64 deadline = b.smbus.smc.challenge_due;
     b.advance_devices(deadline - 1);
     if (!check(!b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::challenge)) return 1;
     b.advance_devices(deadline);
     if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::smc_boot && b.smbus.smc.boot == XBOX::SMC::core::boot_state::timed_out)) return 1;
-    setup(); b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true; b.advance_devices(0);
-    report_start(false, 0x20, 0x41); b.advance_devices(b.smbus.io.due);
-    report_start(false, 0x21, 0x7d); b.advance_devices(b.smbus.io.due);
+    setup();
+    b.smbus.smc.ram_report_submitted = b.smbus.smc.ram_report_passed = true;
+    b.advance_devices(0);
+    report_start(false, 0x20, 0x41);
+    b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x21, 0x7d);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.stopped.valid && b.smbus.smc.boot == XBOX::SMC::core::boot_state::failed && !b.smbus.io.pending)) return 1;
-    b.reset(); if (!check(b.smbus.smc.boot == XBOX::SMC::core::boot_state::waiting_ram && !b.smbus.smc.response_submitted)) return 1;
+    b.reset();
+    if (!check(b.smbus.smc.boot == XBOX::SMC::core::boot_state::waiting_ram && !b.smbus.smc.response_submitted)) return 1;
     // IRQ11 is a routed level, separate from SCI; W1C deasserts only the host source.
     const auto irq_setup = [&] {
         setup();
         for (u16 p : {0x20, 0xa0}) {
-            b.write_io(p, 0x11, 1); b.write_io(p + 1, p == 0x20 ? 0x30 : 0x38, 1);
-            b.write_io(p + 1, p == 0x20 ? 4 : 2, 1); b.write_io(p + 1, 1, 1);
+            b.write_io(p, 0x11, 1);
+            b.write_io(p + 1, p == 0x20 ? 0x30 : 0x38, 1);
+            b.write_io(p + 1, p == 0x20 ? 4 : 2, 1);
+            b.write_io(p + 1, 1, 1);
         }
         b.write_io(0x4d1, 0x28, 1); // IRQ11 and relocation IRQ13 level
-        b.write_io(0xcf8, 0x80000864, 4); b.write_io(0xcfc, 0x0b0c, 2);
-        b.write_io(0xcf8, 0x80000810, 4); b.write_io(0xcfc, 0x8001, 4);
-        b.write_io(0xcf8, 0x80000804, 4); b.write_io(0xcfc, 1, 2);
+        b.write_io(0xcf8, 0x80000864, 4);
+        b.write_io(0xcfc, 0x0b0c, 2);
+        b.write_io(0xcf8, 0x80000810, 4);
+        b.write_io(0xcfc, 0x8001, 4);
+        b.write_io(0xcf8, 0x80000804, 4);
+        b.write_io(0xcfc, 1, 2);
     };
     const auto irq = [&] { return static_cast<bool>(b.lpc.pic[1].level & 8); };
     irq_setup();
-    b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 1, 1); b.write_io(0xc002, 0x1a, 1);
+    b.write_io(0xc004, 0x21, 1);
+    b.write_io(0xc008, 1, 1);
+    b.write_io(0xc002, 0x1a, 1);
     const auto irq_due = b.smbus.io.due;
     if (!check(b.smbus.io.pending && b.read_io(0xc002, 1) == 0x12 && !irq() && !b.stopped.valid)) return 1;
     b.advance_devices(irq_due - 1);
@@ -1669,162 +2068,238 @@ i32 smbus_test() {
     b.advance_devices(irq_due);
     if (!check(irq() && b.cpu.pin_INTR && b.read_io(0xc006, 1) == 'P' &&
               b.read_io(0xc000, 1) == 0x10 && b.read_io(0x8028, 2) == 0x800 && b.lpc.acknowledge_irq() == 0x3b)) return 1;
-    b.write_io(0xa0, 0x20, 1); b.write_io(0x20, 0x20, 1);
+    b.write_io(0xa0, 0x20, 1);
+    b.write_io(0x20, 0x20, 1);
     if (!check(irq() && b.cpu.pin_INTR)) return 1;
-    b.write_io(0x8029, 8, 1); b.write_io(0xc000, 4, 1);
+    b.write_io(0x8029, 8, 1);
+    b.write_io(0xc000, 4, 1);
     if (!check(irq() && b.read_io(0x8028, 2) == 0x800)) return 1;
     b.write_io(0xc002, 2, 1);
     if (!check(!irq() && b.read_io(0xc000, 1) == 0x10 && !b.read_io(0x8028, 2))) return 1;
     b.write_io(0xc002, 0x12, 1);
     if (!check(irq() && b.smbus.io.transactions == 1 && !b.smbus.io.pending)) return 1;
-    b.write_io(0xcf8, 0x80000864, 4); b.write_io(0xcfd, 13, 1);
+    b.write_io(0xcf8, 0x80000864, 4);
+    b.write_io(0xcfd, 13, 1);
     if (!check(!irq() && (b.lpc.pic[1].level & 0x20))) return 1;
     // BAR decode changes do not clear a live device interrupt.
-    pci(4, 0); if (!check(b.lpc.pic[1].level & 0x20)) return 1;
-    pci(0x14, 0xd001); pci(4, 1); b.write_io(0xd000, 0x10, 2);
+    pci(4, 0);
+    if (!check(b.lpc.pic[1].level & 0x20)) return 1;
+    pci(0x14, 0xd001);
+    pci(4, 1);
+    b.write_io(0xd000, 0x10, 2);
     if (!check(!(b.lpc.pic[1].level & 0x20) && !b.read_io(0x8028, 2))) return 1;
     b.advance_devices(irq_due + 100000);
     if (!check(b.smbus.io.transactions == 1 && !b.smbus.io.pending)) return 1;
     // Every terminal status is gated.
     for (u8 status : {1, 2, 4, 8, 0x10, 0x20}) {
-        irq_setup(); b.smbus.io.status = status;
+        irq_setup();
+        b.smbus.io.status = status;
         b.write_io(0xc002, 0x10, 1);
         if (!check(irq() == (status != 8))) return 1;
         b.write_io(0xc000, status, 1);
         if (!check(!irq() && b.read_io(0xc000, 1) == (status == 8 ? 8 : 0))) return 1;
     }
-    irq_setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0x1a, 1);
+    irq_setup();
+    b.write_io(0xc004, 0xcc, 1);
+    b.write_io(0xc002, 0x1a, 1);
     b.advance_devices(b.smbus.io.due);
     if (!check(irq() && b.smbus.io.status == 4 && b.smbus.io.transactions == 1)) return 1;
-    irq_setup(); b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 1, 1); b.write_io(0xc002, 0x1a, 1);
-    const auto abort_due = b.smbus.io.due; b.write_io(0xc002, 0x32, 1);
+    irq_setup();
+    b.write_io(0xc004, 0x21, 1);
+    b.write_io(0xc008, 1, 1);
+    b.write_io(0xc002, 0x1a, 1);
+    const auto abort_due = b.smbus.io.due;
+    b.write_io(0xc002, 0x32, 1);
     if (!check(irq() && b.smbus.io.status == 1 && !b.smbus.io.pending && b.smbus.io.control == 0x12)) return 1;
-    b.write_io(0xc000, 1, 1); b.advance_devices(abort_due);
+    b.write_io(0xc000, 1, 1);
+    b.advance_devices(abort_due);
     if (!check(!irq() && !b.smbus.io.transactions)) return 1;
-    irq_setup(); b.write_io(0xc004, 0xcc, 1); b.write_io(0xc002, 0xa, 1);
+    irq_setup();
+    b.write_io(0xc004, 0xcc, 1);
+    b.write_io(0xc002, 0xa, 1);
     b.advance_devices(b.smbus.io.due);
     if (!check(!irq() && b.smbus.io.status == 4)) return 1;
     b.write_io(0xc002, 0x10, 1);
     if (!check(irq() && !b.smbus.io.pending)) return 1;
-    b.reset(); if (!check(!b.lpc.device_irqs.IF && !b.smbus.io.control && !b.smbus.io.status)) return 1;
+    b.reset();
+    if (!check(!b.lpc.device_irqs.IF && !b.smbus.io.control && !b.smbus.io.status)) return 1;
     // Cable sense is physical board input, not writable SMC register storage.
     for (u8 pins = 0; pins < 8; ++pins) {
-        XBOX::SMC::core smc; smc.av_pins = pins; u8 result = 0xff;
+        XBOX::SMC::core smc;
+        smc.av_pins = pins;
+        u8 result = 0xff;
         if (!check(smc.transfer(true, 4, result) && result == pins)) return 1;
-        result = 0xff; if (!check(smc.transfer(true, 4, result) && result == pins)) return 1;
-        result = pins ^ 7; if (!check(!smc.transfer(false, 4, result) && smc.av_pins == pins)) return 1;
+        result = 0xff;
+        if (!check(smc.transfer(true, 4, result) && result == pins)) return 1;
+        result = pins ^ 7;
+        if (!check(!smc.transfer(false, 4, result) && smc.av_pins == pins)) return 1;
     }
-    irq_setup(); b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 4, 1);
-    b.write_io(0xc006, 0xabcd, 2); b.write_io(0xc002, 0x1a, 1);
-    const auto av_due = b.smbus.io.due; b.advance_devices(av_due - 1);
+    irq_setup();
+    b.write_io(0xc004, 0x21, 1);
+    b.write_io(0xc008, 4, 1);
+    b.write_io(0xc006, 0xabcd, 2);
+    b.write_io(0xc002, 0x1a, 1);
+    const auto av_due = b.smbus.io.due;
+    b.advance_devices(av_due - 1);
     if (!check(b.smbus.io.pending && b.smbus.io.data == 0xabcd && !irq())) return 1;
     b.advance_devices(av_due);
     if (!check(!b.stopped.valid && !b.smbus.io.pending && b.smbus.io.data == 0xab06 &&
               b.smbus.io.status == 0x10 && irq())) return 1;
-    b.reset(); if (!check(b.smbus.smc.av_pins == 6)) return 1;
+    b.reset();
+    if (!check(b.smbus.smc.av_pins == 6)) return 1;
     for (u32 value = 0; value < 256; ++value) {
-        XBOX::SMC::core smc; smc.interrupt_reasons = value; u8 data = 0xff;
+        XBOX::SMC::core smc;
+        smc.interrupt_reasons = value;
+        u8 data = 0xff;
         if (!check(smc.transfer(true, 0x11, data) && data == value && !smc.interrupt_reasons)) return 1;
         if (!check(smc.transfer(true, 0x11, data) && !data)) return 1;
-        data = value; if (!check(smc.transfer(false, 0x1b, data))) return 1;
-        data = 0; if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
-        data = 0; if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
+        data = value;
+        if (!check(smc.transfer(false, 0x1b, data))) return 1;
+        data = 0;
+        if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
+        data = 0;
+        if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
     }
-    irq_setup(); b.smbus.smc.interrupt_reasons = 0x28; b.acpi.latch_event(2);
-    b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 0x11, 1); b.write_io(0xc002, 0x1a, 1);
+    irq_setup();
+    b.smbus.smc.interrupt_reasons = 0x28;
+    b.acpi.latch_event(2);
+    b.write_io(0xc004, 0x21, 1);
+    b.write_io(0xc008, 0x11, 1);
+    b.write_io(0xc002, 0x1a, 1);
     b.advance_devices(b.smbus.io.due - 1);
     if (!check(b.smbus.smc.interrupt_reasons == 0x28 && !irq())) return 1;
-    b.write_io(0xc002, 0x22, 1); b.advance_devices(b.smbus.io.due);
+    b.write_io(0xc002, 0x22, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.smbus.smc.interrupt_reasons == 0x28 && !b.smbus.io.transactions)) return 1;
-    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0x1a, 1); b.advance_devices(b.smbus.io.due);
+    b.write_io(0xc000, 0x37, 1);
+    b.write_io(0xc002, 0x1a, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.smbus.io.data == 0x28 && !b.smbus.smc.interrupt_reasons && irq() &&
               b.read_io(0x8020, 2) == 2)) return 1;
     // Device reason, host completion, and ACPI event are independent latches.
     b.write_io(0xc000, 0x10, 1);
     if (!check(!irq() && b.read_io(0x8020, 2) == 2)) return 1;
-    b.write_io(0xc004, 0x20, 1); b.write_io(0xc008, 0x1b, 1); b.write_io(0xc006, 0xa5, 1);
-    b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due - 1);
+    b.write_io(0xc004, 0x20, 1);
+    b.write_io(0xc008, 0x1b, 1);
+    b.write_io(0xc006, 0xa5, 1);
+    b.write_io(0xc002, 0xa, 1);
+    b.advance_devices(b.smbus.io.due - 1);
     if (!check(!b.smbus.smc.scratch)) return 1;
-    b.write_io(0xc002, 0x22, 1); b.advance_devices(b.smbus.io.due);
+    b.write_io(0xc002, 0x22, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.smbus.smc.scratch)) return 1;
-    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0xa, 1); b.advance_devices(b.smbus.io.due);
+    b.write_io(0xc000, 0x37, 1);
+    b.write_io(0xc002, 0xa, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(b.smbus.smc.scratch == 0xa5 && !b.stopped.valid)) return 1;
-    b.reset(); if (!check(!b.smbus.smc.scratch && !b.smbus.smc.interrupt_reasons)) return 1;
+    b.reset();
+    if (!check(!b.smbus.smc.scratch && !b.smbus.smc.interrupt_reasons)) return 1;
     // Retail P01 tests only bit0 of command0B. The request is committed at
     // SMBus completion, never at START or on an aborted transaction.
     for (u32 value = 0; value < 256; ++value) {
-        XBOX::SMC::core smc; u8 data = value;
+        XBOX::SMC::core smc;
+        u8 data = value;
         if (!check(smc.transfer(false, 0x0b, data) && smc.audio_clamp_requested == static_cast<bool>(value & 1))) return 1;
     }
-    irq_setup(); b.write_io(0xc004, 0x20, 1); b.write_io(0xc008, 0x0b, 1);
-    b.write_io(0xc006, 0, 1); b.write_io(0xc002, 0x1a, 1);
-    const auto clamp_due = b.smbus.io.due; b.advance_devices(clamp_due - 1);
+    irq_setup();
+    b.write_io(0xc004, 0x20, 1);
+    b.write_io(0xc008, 0x0b, 1);
+    b.write_io(0xc006, 0, 1);
+    b.write_io(0xc002, 0x1a, 1);
+    const auto clamp_due = b.smbus.io.due;
+    b.advance_devices(clamp_due - 1);
     if (!check(b.smbus.smc.audio_clamp_requested && !irq())) return 1;
-    b.write_io(0xc002, 0x22, 1); b.advance_devices(clamp_due);
+    b.write_io(0xc002, 0x22, 1);
+    b.advance_devices(clamp_due);
     if (!check(b.smbus.smc.audio_clamp_requested && !b.smbus.io.transactions)) return 1;
-    b.write_io(0xc000, 0x37, 1); b.write_io(0xc002, 0x1a, 1); b.advance_devices(b.smbus.io.due);
+    b.write_io(0xc000, 0x37, 1);
+    b.write_io(0xc002, 0x1a, 1);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.smbus.smc.audio_clamp_requested && irq() && !b.stopped.valid)) return 1;
-    b.reset(); if (!check(b.smbus.smc.audio_clamp_requested)) return 1;
+    b.reset();
+    if (!check(b.smbus.smc.audio_clamp_requested)) return 1;
     // Command 02h takes a value, not a bitfield: 01h reset, 40h power cycle, 80h power off.
     // A reset keeps the scratch register, a power cycle clears it.
     for (u32 value = 0; value < 256; ++value) {
-        XBOX::SMC::core smc; u8 data = value;
+        XBOX::SMC::core smc;
+        u8 data = value;
         const bool known = value == 0x01 || value == 0x40 || value == 0x80;
         if (!check(smc.transfer(false, 0x02, data) == known && smc.power_request == (known ? value : 0))) return 1;
     }
     for (const u8 request : {XBOX::SMC::core::power_reset, XBOX::SMC::core::power_cycle, XBOX::SMC::core::power_off}) {
-        setup(); report_start(false, 0x1b, 0x05); b.advance_devices(b.smbus.io.due);
-        report_start(false, 0x02, request); b.advance_devices(b.smbus.io.due);
+        setup();
+        report_start(false, 0x1b, 0x05);
+        b.advance_devices(b.smbus.io.due);
+        report_start(false, 0x02, request);
+        b.advance_devices(b.smbus.io.due);
         if (!check(!b.stopped.valid && b.smbus.smc.power_request == request && b.smbus.io.transactions == 2)) return 1;
         b.apply_power_request();
-        framevars vars; b.get_framevars(vars);
+        framevars vars;
+        b.get_framevars(vars);
         const bool off = request == XBOX::SMC::core::power_off;
         if (!check(!b.smbus.smc.power_request && vars.power_off_requested == off && b.smbus.io.transactions == (off ? 2u : 0u) &&
                   b.smbus.smc.scratch == (request == XBOX::SMC::core::power_cycle ? 0 : 5))) return 1;
-        b.reset(); b.get_framevars(vars);
+        b.reset();
+        b.get_framevars(vars);
         if (!check(!vars.power_off_requested)) return 1;
     }
     // Reset on eject (19h: 0 enables it, 1 disables it): a tray that opens while it is enabled holds a
     // system reset until flag 08h of command 0Dh releases it; disabling it drops the hold.
     {
-        XBOX::SMC::core smc; u8 data = 0;
+        XBOX::SMC::core smc;
+        u8 data = 0;
         smc.tray_moved(false);
         if (!check(!smc.eject_reset_held)) return 1;
         smc.tray_moved(true);
         if (!check(smc.eject_reset_held)) return 1;
-        data = 0x04; if (!check(smc.transfer(false, 0x0d, data) && smc.eject_reset_held && !smc.power_request)) return 1;
-        data = 0x08; if (!check(smc.transfer(false, 0x0d, data) && !smc.eject_reset_held &&
-                            smc.power_request == XBOX::SMC::core::power_reset)) return 1;
+        data = 0x04;
+        if (!check(smc.transfer(false, 0x0d, data) && smc.eject_reset_held && !smc.power_request)) return 1;
+        data = 0x08;
+        if (!check(smc.transfer(false, 0x0d, data) && !smc.eject_reset_held &&
+                   smc.power_request == XBOX::SMC::core::power_reset)) return 1;
         smc.power_request = 0;
-        data = 0x08; if (!check(smc.transfer(false, 0x0d, data) && !smc.power_request)) return 1;
+        data = 0x08;
+        if (!check(smc.transfer(false, 0x0d, data) && !smc.power_request)) return 1;
         smc.tray_moved(true);
-        data = 0x01; if (!check(smc.transfer(false, 0x19, data) && !smc.eject_reset_held)) return 1;
-        data = 0x08; if (!check(smc.transfer(false, 0x0d, data) && !smc.power_request)) return 1;
+        data = 0x01;
+        if (!check(smc.transfer(false, 0x19, data) && !smc.eject_reset_held)) return 1;
+        data = 0x08;
+        if (!check(smc.transfer(false, 0x0d, data) && !smc.power_request)) return 1;
         smc.tray_moved(true);
         if (!check(!smc.eject_reset_held)) return 1;
     }
     // The tray opens, the kernel answers 0Dh 08h, and the board restarts with the tray still open
     // and the scratch register kept.
-    setup(); report_start(false, 0x19, 0x00); b.advance_devices(b.smbus.io.due);
-    report_start(false, 0x1b, 0x04); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(false, 0x19, 0x00);
+    b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x1b, 0x04);
+    b.advance_devices(b.smbus.io.due);
     b.master_cycles = b.smbus.io.due;
     b.move_tray(true);
     if (!check(!b.stopped.valid && b.smbus.smc.tray_open && b.smbus.smc.eject_reset_held &&
               (b.smbus.smc.interrupt_reasons & XBOX::SMC::core::reason_tray_opening))) return 1;
-    report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.io.due);
+    report_start(false, 0x0d, 0x08);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.power_request == XBOX::SMC::core::power_reset)) return 1;
     b.apply_power_request();
     if (!check(!b.master_cycles && !b.smbus.io.transactions && b.smbus.smc.tray_open && b.ata.optical.tray_open &&
               b.smbus.smc.scratch == 4 && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
     // The dashboard's setting: the tray opens and nothing is held.
-    setup(); report_start(false, 0x19, 0x01); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(false, 0x19, 0x01);
+    b.advance_devices(b.smbus.io.due);
     b.master_cycles = b.smbus.io.due;
-    b.move_tray(false); b.move_tray(true);
-    report_start(false, 0x0d, 0x08); b.advance_devices(b.smbus.io.due);
+    b.move_tray(false);
+    b.move_tray(true);
+    report_start(false, 0x0d, 0x08);
+    b.advance_devices(b.smbus.io.due);
     if (!check(!b.stopped.valid && b.smbus.smc.tray_open && !b.smbus.smc.eject_reset_held && !b.smbus.smc.power_request)) return 1;
     // Port CF9: the kernel's reboot writes 0Eh after the SMC's 02h 01h; the kind bits read back,
     // and RST_CPU restarts the board, keeping the SMC's scratch register.
-    setup(); report_start(false, 0x1b, 0x05); b.advance_devices(b.smbus.io.due);
+    setup();
+    report_start(false, 0x1b, 0x05);
+    b.advance_devices(b.smbus.io.due);
     b.master_cycles = b.smbus.io.due;
     b.write_io(0xcf9, 0x0a, 1);
     if (!check(!b.stopped.valid && b.read_io(0xcf9, 1) == 0x0a && b.master_cycles)) return 1;
@@ -1834,9 +2309,11 @@ i32 smbus_test() {
     if (!check(!b.stopped.valid)) return 1;
     b.apply_power_request();
     if (!check(!b.master_cycles && b.smbus.smc.scratch == 5 && !b.read_io(0xcf9, 1))) return 1;
-    b.master_cycles = 1; b.apply_power_request();
+    b.master_cycles = 1;
+    b.apply_power_request();
     if (!check(b.master_cycles == 1)) return 1;
-    std::printf("Xbox SMBus checks=%u PASS\n", checks); return 0;
+    std::printf("Xbox SMBus checks=%u PASS\n", checks);
+    return 0;
 }
 
 i32 pm_test() {
@@ -1844,8 +2321,10 @@ i32 pm_test() {
     auto &b = *board;
     const auto configure = [&](u32 bar = 0x8001, u16 command = 1) {
         b.reset();
-        b.write_io(0xcf8, 0x80000810, 4); b.write_io(0xcfc, bar, 4);
-        b.write_io(0xcf8, 0x80000804, 4); b.write_io(0xcfc, command, 2);
+        b.write_io(0xcf8, 0x80000810, 4);
+        b.write_io(0xcfc, bar, 4);
+        b.write_io(0xcf8, 0x80000804, 4);
+        b.write_io(0xcfc, command, 2);
     };
     const auto halted = [&](u16 base) {
         return b.read_io(base + 0x48, 2) == 0x800 && b.read_io(base + 0x48, 1) == 0 && b.read_io(base + 0x49, 1) == 8;
@@ -1861,7 +2340,8 @@ i32 pm_test() {
     b.write_io(0x8049, 8, 1);
     b.write_io(0x8048, 0, 1); // low-byte write preserves high-byte halt
     if (!check(halted(0x8000) && !b.stopped.valid)) return 1;
-    configure(0x9201); b.write_io(0x9248, 0x800, 2);
+    configure(0x9201);
+    b.write_io(0x9248, 0x800, 2);
     if (!check(halted(0x9200) && !b.stopped.valid)) return 1;
     b.write_io(0x8049, 8, 1);
     if (!check(b.stopped.valid && b.stopped.address == 0x8049 && halted(0x9200))) return 1;
@@ -1871,25 +2351,30 @@ i32 pm_test() {
         if (!check(b.stopped.valid)) return 1;
     }
     for (u16 base : {0x8000, 0xff00}) {
-        configure(base | 1); b.write_io(base + 0x49, 8, 1);
+        configure(base | 1);
+        b.write_io(base + 0x49, 8, 1);
         if (!check(halted(base) && !b.stopped.valid)) return 1;
     }
     struct access { u16 port; u32 value; u8 width; };
     for (auto a : {access{0x8049, 0, 1}, {0x8049, 9, 1}, {0x8049, 10, 1},
                    {0x8049, 12, 1}, {0x8048, 1, 1}, {0x8048, 0x801, 2},
                    {0x8047, 0, 1}, {0x804a, 0, 1}, {0x8048, 0x800, 4}, {0x8049, 8, 2}}) {
-        configure(); b.write_io(0x8049, 8, 1); b.write_io(a.port, a.value, a.width);
+        configure();
+        b.write_io(0x8049, 8, 1);
+        b.write_io(a.port, a.value, a.width);
         if (!check(b.stopped.valid && b.stopped.address == a.port && halted(0x8000))) return 1;
     }
     for (auto a : {access{0x8047, 0, 1}, {0x804a, 0, 1}, {0x8048, 0, 4}, {0x8049, 0, 2}}) {
-        configure(); (void)b.read_io(a.port, a.width);
+        configure();
+        (void)b.read_io(a.port, a.width);
         if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::io_read)) return 1;
     }
     configure();
     if (!check(b.read_io(0x8048, 2) == 0 && !b.stopped.valid)) return 1;
     // Resume-enable byte lanes and reserved fields.
     if (!check(b.read_io(0x8004, 2) == 0 && !b.stopped.valid)) return 1;
-    b.write_io(0x8004, 1, 1); b.write_io(0x8005, 0x1c, 1);
+    b.write_io(0x8004, 1, 1);
+    b.write_io(0x8005, 0x1c, 1);
     if (!check(b.read_io(0x8004, 2) == 0x1c01 && b.read_io(0x8004, 1) == 1 &&
               b.read_io(0x8005, 1) == 0x1c && !b.cpu.pin_INTR)) return 1;
     b.write_io(0x8004, 3, 1);
@@ -1901,29 +2386,37 @@ i32 pm_test() {
     }
     b.write_io(0x8004, 0, 2);
     if (!check(b.read_io(0x8004, 2) == 0 && !b.stopped.valid)) return 1;
-    configure(0x9201); b.write_io(0x9204, 1, 2);
+    configure(0x9201);
+    b.write_io(0x9204, 1, 2);
     if (!check(b.read_io(0x9204, 2) == 1 && !b.stopped.valid)) return 1;
     configure();
     if (!check(b.read_io(0x8004, 2) == 0 && !b.stopped.valid)) return 1;
     if (!check(b.read_io(0x8026, 2) == 0x2200)) return 1;
     b.write_io(0x8026, 1, 1);
     if (!check(b.read_io(0x8026, 2) == 0x2201 && b.read_io(0x8027, 1) == 0x22 && !b.stopped.valid)) return 1;
-    b.write_io(0x8027, 0x7f, 1); b.write_io(0x8026, 0xf, 1);
+    b.write_io(0x8027, 0x7f, 1);
+    b.write_io(0x8026, 0xf, 1);
     if (!check(b.read_io(0x8026, 2) == 0x7f0f && !b.stopped.valid)) return 1;
     b.write_io(0x8026, 0x80, 1);
     if (!check(b.stopped.valid && b.read_io(0x8026, 2) == 0x7f0f)) return 1;
-    configure(); b.write_io(0x8026, 0, 2);
+    configure();
+    b.write_io(0x8026, 0, 2);
     if (!check(!b.stopped.valid && b.read_io(0x8026, 2) == 0)) return 1;
     for (u8 pin = 0; pin < 26; ++pin) {
-        configure(); const u16 port = 0x80c0 + pin; bool active;
-        b.acpi.set_gpio_input(pin, true); b.write_io(port, 0, 1);
+        configure();
+        const u16 port = 0x80c0 + pin;
+        bool active;
+        b.acpi.set_gpio_input(pin, true);
+        b.write_io(port, 0, 1);
         if (!check(b.read_io(port, 1) == 0x20 && b.acpi.gpio_output(pin) == -1 &&
                    b.acpi.gpio_input_active(pin, active) && !active && !b.stopped.valid)) return 1;
         b.acpi.set_gpio_input(pin, false);
         if (!check(b.read_io(port, 1) == 0x40 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
         b.write_io(port, 0x42, 1); // select latch, W1C while level remains active
         if (!check(b.read_io(port, 1) == 2 && b.acpi.gpio_input_active(pin, active) && !active)) return 1;
-        b.acpi.set_gpio_input(pin, true); b.acpi.set_gpio_input(pin, false); b.acpi.set_gpio_input(pin, true);
+        b.acpi.set_gpio_input(pin, true);
+        b.acpi.set_gpio_input(pin, false);
+        b.acpi.set_gpio_input(pin, true);
         if (!check(b.read_io(port, 1) == 0x62 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
         b.write_io(port, 0x41, 1); // active high, clear latch
         if (!check(b.read_io(port, 1) == 0x21 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
@@ -1931,34 +2424,46 @@ i32 pm_test() {
         if (!check(b.read_io(port, 1) == 4 && b.acpi.gpio_output(pin) == 0)) return 1;
         b.write_io(port, 0x45, 1);
         if (!check(b.read_io(port, 1) == 0x25 && b.acpi.gpio_output(pin) == 1 && !b.stopped.valid)) return 1;
-        b.acpi.set_gpio_input(pin, false); b.write_io(port, 0x41, 1); // release output
+        b.acpi.set_gpio_input(pin, false);
+        b.write_io(port, 0x41, 1); // release output
         if (!check(b.read_io(port, 1) == 1 && b.acpi.gpio_output(pin) == -1 && !b.stopped.valid)) return 1;
     }
     // Alternate selection releases the GPIO driver.
     for (u8 pin = 0; pin < 26; ++pin) for (u8 mode = 8; mode < 16; ++mode) {
-        configure(); const u16 port = 0x80c0 + pin; bool active;
-        b.acpi.set_gpio_input(pin, false); b.write_io(port, 0x45, 1);
+        configure();
+        const u16 port = 0x80c0 + pin;
+        bool active;
+        b.acpi.set_gpio_input(pin, false);
+        b.write_io(port, 0x45, 1);
         const auto deadline = b.next_deadline;
         b.write_io(port, mode | 0x40, 1);
         if (!check(!b.stopped.valid && b.acpi.gpio_control(pin) == mode &&
                   b.acpi.gpio_output(pin) == -1 &&
                   b.next_deadline == deadline && !b.acpi.gpio_input_active(pin, active))) return 1;
-        b.acpi.set_gpio_input(pin, true); b.acpi.set_gpio_input(pin, false);
+        b.acpi.set_gpio_input(pin, true);
+        b.acpi.set_gpio_input(pin, false);
         (void)b.read_io(port, 1);
         if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::io_read)) return 1;
-        b.stopped = {}; b.write_io(port, 1, 1); // preserve latch
+        b.stopped = {};
+        b.write_io(port, 1, 1); // preserve latch
         if (!check(b.read_io(port, 1) == 1 && !b.stopped.valid && b.acpi.gpio_output(pin) == -1 &&
                   b.acpi.gpio_input_active(pin, active) && !active)) return 1;
     }
     for (u8 value : {6, 7, 16, 24, 128, 136}) {
-        configure(); b.acpi.set_gpio_input(25, true); b.write_io(0x80d9, value, 1);
+        configure();
+        b.acpi.set_gpio_input(25, true);
+        b.write_io(0x80d9, value, 1);
         if (!check(b.stopped.valid && b.read_io(0x80d9, 1) == 0x20 && b.acpi.gpio_output(25) == -1)) return 1;
     }
-    configure(); (void)b.read_io(0x80d9, 1);
+    configure();
+    (void)b.read_io(0x80d9, 1);
     if (!check(b.stopped.valid)) return 1;
-    configure(); b.write_io(0x80d9, 0, 1);
+    configure();
+    b.write_io(0x80d9, 0, 1);
     if (!check(!b.stopped.valid)) return 1;
-    configure(0x9201); b.write_io(0x92d9, 5, 1); b.write_io(0x9226, 1, 1);
+    configure(0x9201);
+    b.write_io(0x92d9, 5, 1);
+    b.write_io(0x9226, 1, 1);
     if (!check(!b.stopped.valid && (b.read_io(0x92d9, 1) & 0x3f) == 0x25 && b.read_io(0x9226, 2) == 0x2201)) return 1;
     configure();
     if (!check(b.read_io(0x8026, 2) == 0x2200 && b.acpi.gpio_output(25) == -1)) return 1;
@@ -1968,7 +2473,9 @@ i32 pm_test() {
 
 struct imul_context { XBOX::core *board; bool native; u32 checks{}, failures{}; };
 i32 imul_payload(void *p) {
-    auto &t = *static_cast<imul_context *>(p); auto &b = *t.board; auto &cpu = b.cpu;
+    auto &t = *static_cast<imul_context *>(p);
+    auto &b = *t.board;
+    auto &cpu = b.cpu;
     if (t.native) cpu.set_native_enabled(true);
     constexpr u32 values[] = {0, 1, 0xffffffff, 0x7fff, 0x8000, 0x7fffffff, 0x80000000};
     for (u32 form = 0; form < 3; ++form) for (bool word : {false, true}) for (bool memory : {false, true}) {
@@ -1976,8 +2483,13 @@ i32 imul_payload(void *p) {
         const auto before = cpu.native_debug().entries_native;
         for (u32 left : values) for (u32 right : values) for (u32 pattern = 0; pattern < 16; ++pattern) {
             const u32 flags = 2 | ((pattern & 1) ? 4 : 0) | ((pattern & 2) ? 16 : 0) | ((pattern & 4) ? 64 : 0) | ((pattern & 8) ? 128 : 0);
-            cpu.regs.EIP = entry; cpu.regs.ESP = 0x80000; cpu.regs.ESI = left; cpu.regs.EBX = right; cpu.regs.F.unpack(flags);
-            std::memcpy(b.ram_data() + 0x300000, &right, 4); cpu.native_mask_refresh();
+            cpu.regs.EIP = entry;
+            cpu.regs.ESP = 0x80000;
+            cpu.regs.ESI = left;
+            cpu.regs.EBX = right;
+            cpu.regs.F.unpack(flags);
+            std::memcpy(b.ram_data() + 0x300000, &right, 4);
+            cpu.native_mask_refresh();
             b.run_cycles(100'000);
             const i64 x = word ? static_cast<i16>(form ? right : left) : static_cast<i32>(form ? right : left);
             const i64 y = form ? -1 : word ? static_cast<i16>(right) : static_cast<i32>(right);
@@ -1994,7 +2506,10 @@ i32 imul_payload(void *p) {
                 return 1;
             }
         }
-        if (t.native && cpu.native_debug().entries_native == before) { ++t.failures; return 1; }
+        if (t.native && cpu.native_debug().entries_native == before) {
+            ++t.failures;
+            return 1;
+        }
     }
     // One-operand MUL/IMUL: the full product and preserved undefined P6 flags, including
     // byte/word register preservation.
@@ -2006,19 +2521,33 @@ i32 imul_payload(void *p) {
         for (u32 left : values) for (u32 right : values) for (u32 pattern = 0; pattern < 16; ++pattern) {
             const u32 flags = 2 | ((pattern & 1) ? 4 : 0) | ((pattern & 2) ? 16 : 0) | ((pattern & 4) ? 64 : 0) | ((pattern & 8) ? 128 : 0);
             constexpr u32 old_dx = 0x12345678;
-            cpu.regs.EIP = entry; cpu.regs.ESP = 0x80000; cpu.regs.ESI = left; cpu.regs.EDI = old_dx;
-            cpu.regs.EBX = right; cpu.regs.F.unpack(flags);
-            std::memcpy(b.ram_data() + 0x300000, &right, 4); cpu.native_mask_refresh(); b.run_cycles(100'000);
+            cpu.regs.EIP = entry;
+            cpu.regs.ESP = 0x80000;
+            cpu.regs.ESI = left;
+            cpu.regs.EDI = old_dx;
+            cpu.regs.EBX = right;
+            cpu.regs.F.unpack(flags);
+            std::memcpy(b.ram_data() + 0x300000, &right, 4);
+            cpu.native_mask_refresh();
+            b.run_cycles(100'000);
             const u64 product = sign ? static_cast<u64>(signed_value(left) * signed_value(right)) : static_cast<u64>(left & mask) * (right & mask);
             const u32 low = static_cast<u32>(product) & mask, high = static_cast<u32>(product >> width) & mask;
             const bool overflow = sign ? static_cast<i64>(product) != signed_value(low) : high != 0;
             const u32 expected_ax = width == 8 ? (left & 0xffff0000) | static_cast<u16>(product) : width == 16 ? (left & 0xffff0000) | low : low;
             const u32 expected_dx = width == 8 ? old_dx : width == 16 ? (old_dx & 0xffff0000) | high : high;
-            u32 actual[3]{}; std::memcpy(actual, b.ram_data() + 0x310000, sizeof actual); ++t.checks;
+            u32 actual[3]{};
+            std::memcpy(actual, b.ram_data() + 0x310000, sizeof actual);
+            ++t.checks;
             if (b.stopped.valid || actual[0] != expected_ax || actual[2] != expected_dx ||
-               (actual[1] & 0x8d5) != ((flags | (overflow ? 0x801 : 0)) & 0x8d5)) { ++t.failures; return 1; }
+                (actual[1] & 0x8d5) != ((flags | (overflow ? 0x801 : 0)) & 0x8d5)) {
+                ++t.failures;
+                return 1;
+            }
         }
-        if (t.native && cpu.native_debug().entries_native == before) { ++t.failures; return 1; }
+        if (t.native && cpu.native_debug().entries_native == before) {
+            ++t.failures;
+            return 1;
+        }
     }
     return 0;
 }
@@ -2048,11 +2577,14 @@ i32 dsp_rom_probe(std::span<const u8> image) {
           dsp.cpu.stopped == DSP56300::core::fault::none) {
         if (dsp.cpu.frame_wait) {
             if (injected_frame) break;
-            dsp.cpu.peripheral_status |= 2; dsp.cpu.frame_wait = false; injected_frame = true;
+            dsp.cpu.peripheral_status |= 2;
+            dsp.cpu.frame_wait = false;
+            injected_frame = true;
         }
         dsp.execute_one();
     }
-    u32 opcode{}; dsp.read_program(dsp.cpu.pc, opcode);
+    u32 opcode{};
+    dsp.read_program(dsp.cpu.pc, opcode);
     std::printf("EP ROM probe instructions=%llu PC=%06x opcode=%06x fault=%u word=%06x frame-wait=%u injected-frame=%u dma-pending=%u\n",
         static_cast<unsigned long long>(dsp.cpu.instructions), dsp.cpu.pc, opcode,
         static_cast<u32>(dsp.cpu.stopped), dsp.cpu.fault_word, dsp.cpu.frame_wait, injected_frame, dsp.dma.pending);
@@ -2065,7 +2597,8 @@ struct tsc_context { XBOX::core *board; };
 i32 tsc_payload(void *p) {
     auto &b = *static_cast<tsc_context *>(p)->board;
     for (u32 pass = 0; pass < 3; ++pass) {
-        b.cpu.regs.EIP = 0x10000; b.cpu.native_mask_refresh();
+        b.cpu.regs.EIP = 0x10000;
+        b.cpu.native_mask_refresh();
         b.run_cycles(10'000'000);
         if (b.stopped.valid) return 1;
     }
@@ -2089,19 +2622,32 @@ i32 tsc_test(bool native) {
         0x0f, 0x31, 0xa3, 0x08, 0x00, 0x0a, 0x00, 0x89, 0x15, 0x0c, 0x00, 0x0a, 0x00, // rdtsc; mov [a0008h],eax/edx
         0xeb, 0xfe};
     std::memcpy(b->ram_data() + 0x10000, code, sizeof code);
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 0x1b; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 0x1b;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
     cpu.regs.ESP = 0x80000;
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 3; }
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 3;
+    }
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     tsc_context t{b.get()};
     const i32 status = el1::enter(tsc_payload, &t);
     u64 first{}, second{};
-    std::memcpy(&first, b->ram_data() + 0xa0000, 8); std::memcpy(&second, b->ram_data() + 0xa0008, 8);
+    std::memcpy(&first, b->ram_data() + 0xa0000, 8);
+    std::memcpy(&second, b->ram_data() + 0xa0008, 8);
     const u64 delta = second - first;
     const auto entries = cpu.native_debug().entries_native;
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     const bool good = !status && shutdown && delta == tsc_test_loop_cycles && (!native || entries);
     std::printf("Xbox TSC jit-enabled=%u delta=%llu (want %llu) native-entries=%llu %s\n", native,
                 static_cast<unsigned long long>(delta), static_cast<unsigned long long>(tsc_test_loop_cycles),
@@ -2122,7 +2668,8 @@ i32 io_clock_test(bool native) {
     put(0x1000, 0x2007);
     for (u32 n = 0; n < 1024; ++n) put(0x2000 + n * 4, (n << 12) | 7);
     b->write_io(0xcf8, 0x80000914, 4); b->write_io(0xcfc, 0xc001, 4); // the SMBus I/O BAR at C000h
-    b->write_io(0xcf8, 0x80000904, 4); b->write_io(0xcfc, 1, 4);
+    b->write_io(0xcf8, 0x80000904, 4);
+    b->write_io(0xcfc, 1, 4);
     const u8 code[] = {
         0x66, 0xba, 0x04, 0xc0, 0xb0, 0xcc, 0xee, // address CCh (no slave answers)
         0x0f, 0xaf, 0xc3, 0x0f, 0xaf, 0xc3, 0x0f, 0xaf, 0xc3, // imul eax,ebx x6
@@ -2130,12 +2677,24 @@ i32 io_clock_test(bool native) {
         0x66, 0xba, 0x02, 0xc0, 0xb0, 0x08, 0xee, // start a quick transaction
         0xeb, 0xfe};
     std::memcpy(b->ram_data() + 0x10000, code, sizeof code);
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 0x1b; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
-    cpu.regs.ESP = 0x80000; cpu.regs.F.IOPL = 3; // port I/O at CPL 3
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 3; }
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 0x1b;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
+    cpu.regs.ESP = 0x80000;
+    cpu.regs.F.IOPL = 3; // port I/O at CPL 3
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 3;
+    }
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     tsc_context t{b.get()};
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
@@ -2144,7 +2703,8 @@ i32 io_clock_test(bool native) {
     }, &t);
     const u64 due = b->smbus.io.due, transactions = b->smbus.io.transactions;
     const auto entries = cpu.native_debug().entries_native;
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     const bool good = !status && shutdown && transactions == 1 && due == io_clock_test_due && (!native || entries);
     std::printf("Xbox I/O clock jit-enabled=%u due=%llu (want %llu) transactions=%llu native-entries=%llu %s\n",
                 native, static_cast<unsigned long long>(due), static_cast<unsigned long long>(io_clock_test_due),
@@ -2154,18 +2714,26 @@ i32 io_clock_test(bool native) {
 
 struct device_write_context { XBOX::core *board; u32 first[2]{}, second[2]{}; u8 watchers[2]{}; };
 i32 device_write_payload(void *p) {
-    auto &t = *static_cast<device_write_context *>(p); auto &b = *t.board;
-    const auto get = [&](u32 a) {u32 v;std::memcpy(&v,b.ram_data()+a,4);return v; };
+    auto &t = *static_cast<device_write_context *>(p);
+    auto &b = *t.board;
+    const auto get = [&](u32 a) {
+        u32 v;
+        std::memcpy(&v, b.ram_data() + a, 4);
+        return v;
+    };
     b.run_cycles(100'000);
-    t.first[0] = get(0x50000); t.first[1] = get(0x50004);
-    t.watchers[0] = b.ram_watchers(0x20000, 11); t.watchers[1] = b.ram_watchers(0x2000 + 0x40 * 4, 4);
+    t.first[0] = get(0x50000);
+    t.first[1] = get(0x50004);
+    t.watchers[0] = b.ram_watchers(0x20000, 11);
+    t.watchers[1] = b.ram_watchers(0x2000 + 0x40 * 4, 4);
     const u8 function[] = {0xc7, 0x05, 0x04, 0x00, 0x05, 0x00, 0x02, 0, 0, 0, 0xc3}; // mov dword [50004h],2; ret
     const u32 pte = 0x31007;
     b.device_write(0x20000, function, sizeof function);
     b.device_write(0x2000 + 0x40 * 4, &pte, 4);
     b.cpu.regs.EIP = 0x10000;
     b.run_cycles(100'000);
-    t.second[0] = get(0x50000); t.second[1] = get(0x50004);
+    t.second[0] = get(0x50000);
+    t.second[1] = get(0x50004);
     return b.stopped.valid ? 1 : 0;
 }
 
@@ -2181,26 +2749,41 @@ i32 device_write_test(bool native) {
     put(0x1000, 0x2007);
     for (u32 n = 0; n < 1024; ++n) put(0x2000 + n * 4, (n << 12) | 7);
     put(0x2000 + 0x40 * 4, 0x30007); // linear 40000h: physical 30000h
-    put(0x30000, 0x11111111); put(0x31000, 0x22222222);
+    put(0x30000, 0x11111111);
+    put(0x31000, 0x22222222);
     u8 code[] = {
         0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8, // mov eax,cr3; mov cr3,eax
         0xa1, 0x00, 0x00, 0x04, 0x00, // mov eax,[40000h]
         0xa3, 0x00, 0x00, 0x05, 0x00, // mov [50000h],eax
         0xe8, 0, 0, 0, 0, // call 20000h
         0xeb, 0xfe}; // jmp $
-    const u32 call = 0x20000 - (0x10000 + 21); std::memcpy(code + 17, &call, 4);
+    const u32 call = 0x20000 - (0x10000 + 21);
+    std::memcpy(code + 17, &call, 4);
     std::memcpy(b->ram_data() + 0x10000, code, sizeof code);
     const u8 function[] = {0xc7, 0x05, 0x04, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 0xc3}; // mov dword [50004h],1; ret
     std::memcpy(b->ram_data() + 0x20000, function, sizeof function);
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 8; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x10; cpu.regs.ESP = 0x80000;
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 0; }
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 8;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x10;
+    cpu.regs.ESP = 0x80000;
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 0;
+    }
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     device_write_context t{b.get()};
     const i32 status = el1::enter(device_write_payload, &t);
     const auto entries = cpu.native_debug().entries_native;
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     const bool watched = (t.watchers[0] & X86::host_mmu::watch_code) && (t.watchers[1] & X86::host_mmu::watch_table);
     const bool good = !status && shutdown && watched && t.first[0] == 0x11111111 && t.first[1] == 1 &&
                     t.second[0] == 0x22222222 && t.second[1] == 2 && (!native || entries);
@@ -2220,12 +2803,21 @@ i32 mmio_clock_test(bool native) {
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
-    put(0x1000, 0x2007); put(0x1000 + (0xfd000000u >> 22) * 4, 0x3007);
-    for (u32 n = 0; n < 1024; ++n) { put(0x2000 + n * 4, (n << 12) | 7); put(0x3000 + n * 4, (0xfd000000u + (n << 12)) | 7); }
-    const auto pci = [&](u32 offset, u32 data) {b->write_io(0xcf8,0x80000000|offset,4);b->write_io(0xcfc,data,4); };
+    put(0x1000, 0x2007);
+    put(0x1000 + (0xfd000000u >> 22) * 4, 0x3007);
+    for (u32 n = 0; n < 1024; ++n) {
+        put(0x2000 + n * 4, (n << 12) | 7);
+        put(0x3000 + n * 4, (0xfd000000u + (n << 12)) | 7);
+    }
+    const auto pci = [&](u32 offset, u32 data) {
+        b->write_io(0xcf8, 0x80000000 | offset, 4);
+        b->write_io(0xcfc, data, 4);
+    };
     const auto gpu = [&](u32 offset, u32 data) { b->write_memory(0xfd000000 + offset, data, 4); };
     pci(0xf018, 0x10100); pci(0xf020, 0xfdf0fd00); pci(0x10010, 0xfd000000); // the NV2A's registers at FD000000h
-    pci(0xf004, 2); pci(0x10004, 2); pci(0x868, 5u << 16);
+    pci(0xf004, 2);
+    pci(0x10004, 2);
+    pci(0x868, 5u << 16);
     gpu(0x680500, 0x11c01); gpu(0x68050c, 0x400); gpu(0x9200, 1); gpu(0x9210, 1); // PTIMER at its 233 MHz source
     std::vector<u8> code = {0xb9, 0x03, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x0a, 0x00, 0xeb, 0x00}; // mov ecx,3; mov edi,A0000h; jmp
     const size_t loop = code.size();
@@ -2234,20 +2826,34 @@ i32 mmio_clock_test(bool native) {
     code.push_back(static_cast<u8>(loop - (code.size() + 1))); // mov [edi],eax; add edi,4;
     code.insert(code.end(), {0xeb, 0xfe}); // dec ecx; jnz; jmp $
     std::memcpy(b->ram_data() + 0x10000, code.data(), code.size());
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 0x1b; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23; cpu.regs.ESP = 0x80000;
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 3; }
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 0x1b;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
+    cpu.regs.ESP = 0x80000;
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 3;
+    }
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     tsc_context t{b.get()};
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(10'000'000);
         return board.stopped.valid?1:0;
     }, &t);
-    u32 times[3]; std::memcpy(times, b->ram_data() + 0xa0000, sizeof times);
+    u32 times[3];
+    std::memcpy(times, b->ram_data() + 0xa0000, sizeof times);
     const auto entries = cpu.native_debug().entries_native;
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     const bool good = !status && shutdown && !std::memcmp(times, mmio_clock_test_times, sizeof times) &&
                     (!native || entries);
     std::printf("Xbox MMIO clock jit-enabled=%u PTIMER %08x %08x %08x (want %08x %08x %08x) native-entries=%llu %s\n",
@@ -2274,22 +2880,37 @@ i32 rep_map_test(bool native) {
         0x0f, 0x31, 0x89, 0xc3, 0xf3, 0xa5, 0x0f, 0x31, 0x29, 0xd8, // rdtsc; mov ebx,eax; rep movsd; rdtsc; sub eax,ebx
         0xa3, 0, 0, 0x31, 0, 0xeb, 0xfe}; // mov [310000h],eax; jmp $
     std::memcpy(b->ram_data() + 0x10000, code, sizeof code);
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 8; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x10; cpu.regs.ESP = 0x80000;
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 0; }
-    cpu.segd[X86::SEG_CS].limit = 0xbfffffff; cpu.segd[X86::SEG_CS].flat = cpu.segd[X86::SEG_CS].flat_write = false;
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 8;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x10;
+    cpu.regs.ESP = 0x80000;
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 0;
+    }
+    cpu.segd[X86::SEG_CS].limit = 0xbfffffff;
+    cpu.segd[X86::SEG_CS].flat = cpu.segd[X86::SEG_CS].flat_write = false;
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     tsc_context t{b.get()};
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(10'000'000);
         return board.stopped.valid?1:0;
     }, &t);
-    u32 tsc; std::memcpy(&tsc, b->ram_data() + 0x310000, 4);
+    u32 tsc;
+    std::memcpy(&tsc, b->ram_data() + 0x310000, 4);
     const bool copied = !std::memcmp(b->ram_data() + 0x300f04, b->ram_data() + 0x200000, 256);
     const auto entries = cpu.native_debug().entries_native;
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     const bool good = !status && shutdown && copied && tsc == rep_map_test_tsc && (!native || entries);
     std::printf("Xbox REP mapping retry jit-enabled=%u TSC across the copy=%u (want %u) copied=%u native-entries=%llu %s\n",
                 native, tsc, rep_map_test_tsc, copied, static_cast<unsigned long long>(entries), good ? "PASS" : "FAIL");
@@ -2306,9 +2927,16 @@ i32 deadline_test(bool native) {
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
-    put(0x1000, 0x2007); put(0x1000 + (0xfd000000u >> 22) * 4, 0x3007);
-    for (u32 n = 0; n < 1024; ++n) { put(0x2000 + n * 4, (n << 12) | 7); put(0x3000 + n * 4, (0xfd000000u + (n << 12)) | 7); }
-    const auto pci = [&](u32 offset, u32 data) {b->write_io(0xcf8,0x80000000|offset,4);b->write_io(0xcfc,data,4); };
+    put(0x1000, 0x2007);
+    put(0x1000 + (0xfd000000u >> 22) * 4, 0x3007);
+    for (u32 n = 0; n < 1024; ++n) {
+        put(0x2000 + n * 4, (n << 12) | 7);
+        put(0x3000 + n * 4, (0xfd000000u + (n << 12)) | 7);
+    }
+    const auto pci = [&](u32 offset, u32 data) {
+        b->write_io(0xcf8, 0x80000000 | offset, 4);
+        b->write_io(0xcfc, data, 4);
+    };
     const auto gpu = [&](u32 offset, u32 data) { b->write_memory(0xfd000000 + offset, data, 4); };
     pci(0xf018, 0x10100); pci(0xf020, 0xfdf0fd00); pci(0x10010, 0xfd000000); // the NV2A's registers at FD000000h
     pci(0xf004, 2); pci(0x10004, 2); pci(0x868, 5u << 16); // its interrupt on IRQ5
@@ -2329,31 +2957,52 @@ i32 deadline_test(bool native) {
         0x4b, 0x75, 0xe2, // dec ebx; jnz L
         0x89, 0x0d, 4, 0, 0x31, 0, 0xeb, 0xfe}; // mov [310004h],ecx; jmp $
     std::memcpy(b->ram_data() + 0x10000, code, sizeof code);
-    put(0x310000, 0xffffffff); put(0x310004, 0xffffffff);
+    put(0x310000, 0xffffffff);
+    put(0x310004, 0xffffffff);
     std::memset(b->ram_data() + 0x100000, 0xff, 0x100000);
     for (u16 port : {0x20, 0xa0}) {
-        b->write_io(port, 0x11, 1); b->write_io(port + 1, port == 0x20 ? 0x30 : 0x38, 1);
-        b->write_io(port + 1, port == 0x20 ? 4 : 2, 1); b->write_io(port + 1, 1, 1);
+        b->write_io(port, 0x11, 1);
+        b->write_io(port + 1, port == 0x20 ? 0x30 : 0x38, 1);
+        b->write_io(port + 1, port == 0x20 ? 4 : 2, 1);
+        b->write_io(port + 1, 1, 1);
         b->write_io(port + 1, port == 0x20 ? 0xdf : 0xff, 1); // IRQ5 alone
     }
     b->write_io(0x70, 11, 1); b->write_io(0x71, 2, 1); // RTC sources masked
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.GDTR.base = 0x4000; cpu.regs.GDTR.limit = 0x17; cpu.regs.IDTR.base = 0x5000; cpu.regs.IDTR.limit = 0x1ff;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 8; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x10; cpu.regs.ESP = 0x80000;
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.GDTR.base = 0x4000;
+    cpu.regs.GDTR.limit = 0x17;
+    cpu.regs.IDTR.base = 0x5000;
+    cpu.regs.IDTR.limit = 0x1ff;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 8;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x10;
+    cpu.regs.ESP = 0x80000;
     cpu.regs.F.IF = 1;
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 0; }
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 0;
+    }
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     tsc_context t{b.get()};
     const i32 status = el1::enter(+[](void *p) {
         auto &board=*static_cast<tsc_context *>(p)->board;
         board.run_cycles(100'000'000);
         return board.stopped.valid?1:0;
     }, &t);
-    u32 counts[2]; std::memcpy(counts, b->ram_data() + 0x310000, sizeof counts);
-    u32 filled = 0; for (u32 n = 0; n < 0x100000; n += 4) filled += !std::memcmp(b->ram_data() + 0x100000 + n, "\0\0\0", 4);
+    u32 counts[2];
+    std::memcpy(counts, b->ram_data() + 0x310000, sizeof counts);
+    u32 filled = 0;
+    for (u32 n = 0; n < 0x100000; n += 4) filled += !std::memcmp(b->ram_data() + 0x100000 + n, "\0\0\0", 4);
     const auto entries = cpu.native_debug().entries_native;
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     const bool good = !status && shutdown && counts[0] == deadline_test_ecx && counts[1] == 0 && filled == 0x40000 &&
                     (!native || entries);
     std::printf("Xbox mid-slice deadline jit-enabled=%u ECX at IRQ5=%x (want %x) after=%x filled=%x native-entries=%llu %s\n",
@@ -2368,7 +3017,8 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
     config.pc_execution.profiles.division = idiv;
 #endif
     auto b = std::make_unique<XBOX::core>(config);
-    b->cpu.set_native_enabled(false); b->cpu.set_native_async(false);
+    b->cpu.set_native_enabled(false);
+    b->cpu.set_native_async(false);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
     const auto put = [&](u32 a, u32 v) { std::memcpy(b->ram_data() + a, &v, 4); };
@@ -2382,24 +3032,36 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
         std::vector<u8> code{0x89, 0xf0}; // reset EAX from ESI without changing flags
         const auto imm = [&](u32 v, u32 bytes = 4) {for (u32 n=0;n<bytes;++n)code.push_back(v>>(n*8)); };
         if (word) code.push_back(0x66);
-        if (!form) { code.push_back(0x0f); code.push_back(0xaf); } else code.push_back(form == 1 ? 0x69 : 0x6b);
-        code.push_back(memory ? 5 : 0xc3); if (memory) imm(0x300000);
+        if (!form) {
+            code.push_back(0x0f);
+            code.push_back(0xaf);
+        } else code.push_back(form == 1 ? 0x69 : 0x6b);
+        code.push_back(memory ? 5 : 0xc3);
+        if (memory) imm(0x300000);
         if (form) imm(0xffffffff, form == 2 ? 1 : word ? 2 : 4);
-        code.insert(code.end(), {0xa3}); imm(0x310000);
-        code.insert(code.end(), {0x9c, 0x5a, 0x89, 0x15}); imm(0x310004);
-        code.push_back(0xe9); imm(-static_cast<i32>(code.size() + 4));
+        code.insert(code.end(), {0xa3});
+        imm(0x310000);
+        code.insert(code.end(), {0x9c, 0x5a, 0x89, 0x15});
+        imm(0x310004);
+        code.push_back(0xe9);
+        imm(-static_cast<i32>(code.size() + 4));
         std::memcpy(b->ram_data() + 0x14000 + (form * 4 + word * 2 + memory) * 256, code.data(), code.size());
     }
     if (imul) for (u32 size = 0; size < 3; ++size) for (bool sign : {false, true}) for (bool memory : {false, true}) {
         std::vector<u8> code{0x89, 0xf0, 0x89, 0xfa}; // EAX=ESI; EDX=EDI; flags unchanged
         const auto imm = [&](u32 v) {for (u32 n=0;n<4;++n)code.push_back(v>>(n*8)); };
         if (size == 1) code.push_back(0x66);
-        code.push_back(size ? 0xf7 : 0xf6); code.push_back((sign ? 5 : 4) * 8 + (memory ? 5 : 0xc3));
+        code.push_back(size ? 0xf7 : 0xf6);
+        code.push_back((sign ? 5 : 4) * 8 + (memory ? 5 : 0xc3));
         if (memory) imm(0x300000);
-        code.push_back(0xa3); imm(0x310000);
-        code.insert(code.end(), {0x89, 0x15}); imm(0x310008);
-        code.insert(code.end(), {0x9c, 0x5a, 0x89, 0x15}); imm(0x310004);
-        code.push_back(0xe9); imm(-static_cast<i32>(code.size() + 4));
+        code.push_back(0xa3);
+        imm(0x310000);
+        code.insert(code.end(), {0x89, 0x15});
+        imm(0x310008);
+        code.insert(code.end(), {0x9c, 0x5a, 0x89, 0x15});
+        imm(0x310004);
+        code.push_back(0xe9);
+        imm(-static_cast<i32>(code.size() + 4));
         std::memcpy(b->ram_data() + 0x16000 + (size * 4 + sign * 2 + memory) * 256, code.data(), code.size());
     }
     if (idiv) prepare_idiv(*b);
@@ -2412,82 +3074,122 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
     if (bar1) prepare_bar1(*b);
     if (cpl0) prepare_cpl0(*b);
     if (ata) prepare_ata_cpu(*b);
-    auto &cpu = b->cpu; cpu.regs = X86::REGS{};
-    cpu.regs.CR0 = 0x80000001; cpu.regs.CR3 = 0x1000; cpu.regs.CR4 = 0x600;
-    cpu.regs.EIP = 0x10000; cpu.regs.CS = 0x1b; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
+    auto &cpu = b->cpu;
+    cpu.regs = X86::REGS{};
+    cpu.regs.CR0 = 0x80000001;
+    cpu.regs.CR3 = 0x1000;
+    cpu.regs.CR4 = 0x600;
+    cpu.regs.EIP = 0x10000;
+    cpu.regs.CS = 0x1b;
+    cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 0x23;
     cpu.regs.ESP = 0x80000;
-    for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 3; }
-    if (idiv || fpe) { cpu.regs.GDTR.base = 0x4000; cpu.regs.GDTR.limit = 0x27;
-        cpu.regs.IDTR.base = 0x5000; cpu.regs.IDTR.limit = fpe ? 20 * 8 - 1 : 7; }
-    cpu.native_mask_refresh(); X86::host_mmu::flush();
+    for (auto &d : cpu.segd) {
+        d.base = 0;
+        d.limit = 0xffffffff;
+        d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+        d.pl = 3;
+    }
+    if (idiv || fpe) {
+        cpu.regs.GDTR.base = 0x4000;
+        cpu.regs.GDTR.limit = 0x27;
+        cpu.regs.IDTR.base = 0x5000;
+        cpu.regs.IDTR.limit = fpe ? 20 * 8 - 1 : 7;
+    }
+    cpu.native_mask_refresh();
+    X86::host_mmu::flush();
     if (ata) {
-        ata_cpu_context t{b.get(), native}; const i32 status = el1::enter(ata_cpu_payload, &t);
+        ata_cpu_context t{b.get(), native};
+        const i32 status = el1::enter(ata_cpu_payload, &t);
         std::printf("Xbox ATA CPU jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory(); return status || !shutdown || t.failures ? 1 : 0;
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
+        return status || !shutdown || t.failures ? 1 : 0;
     }
     if (cpl0) {
-        cpl0_context t{b.get(), native}; const i32 status = el1::enter(cpl0_payload, &t);
+        cpl0_context t{b.get(), native};
+        const i32 status = el1::enter(cpl0_payload, &t);
         std::printf("Xbox CPL0 jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (bar1) {
-        bar1_context t{b.get(), native}; const i32 status = el1::enter(bar1_payload, &t);
+        bar1_context t{b.get(), native};
+        const i32 status = el1::enter(bar1_payload, &t);
         std::printf("Xbox BAR1 jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (pit) {
-        pit_context t{b.get(), native}; const i32 status = el1::enter(pit_payload, &t);
+        pit_context t{b.get(), native};
+        const i32 status = el1::enter(pit_payload, &t);
         std::printf("Xbox PIT CPU jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (rtc) {
-        rtc_context t{b.get(), native}; const i32 status = el1::enter(rtc_payload, &t);
+        rtc_context t{b.get(), native};
+        const i32 status = el1::enter(rtc_payload, &t);
         std::printf("Xbox RTC CPU jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (pic) {
-        pic_context t{b.get(), native}; const i32 status = el1::enter(pic_payload, &t);
+        pic_context t{b.get(), native};
+        const i32 status = el1::enter(pic_payload, &t);
         std::printf("Xbox PIC CPU jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (fpe) {
-        fpe_context t{b.get(), native}; const i32 status = el1::enter(fpe_payload, &t);
+        fpe_context t{b.get(), native};
+        const i32 status = el1::enter(fpe_payload, &t);
         std::printf("Xbox FPE native=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (idiv) {
-        idiv_context t{b.get(), native}; const i32 status = el1::enter(idiv_payload, &t);
+        idiv_context t{b.get(), native};
+        const i32 status = el1::enter(idiv_payload, &t);
         std::printf("Xbox IDIV native=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (pse) {
-        pse_context t{b.get(), native}; const i32 status = el1::enter(pse_payload, &t);
+        pse_context t{b.get(), native};
+        const i32 status = el1::enter(pse_payload, &t);
         std::printf("Xbox PSE jit-enabled=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (mtrr) {
-        mtrr_context t{b.get(), native}; const i32 status = el1::enter(mtrr_payload, &t);
+        mtrr_context t{b.get(), native};
+        const i32 status = el1::enter(mtrr_payload, &t);
         std::printf("Xbox MTRR/PAT/APIC jit-enabled=%u checks=%u failures=%u (MSRs use CI)\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (imul) {
-        imul_context t{b.get(), native}; const i32 status = el1::enter(imul_payload, &t);
+        imul_context t{b.get(), native};
+        const i32 status = el1::enter(imul_payload, &t);
         std::printf("Xbox IMUL native=%u checks=%u failures=%u\n", native, t.checks, t.failures);
-        const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+        const bool shutdown = el1::shutdown();
+        el1::remove_pc_memory();
         return status || !shutdown || t.failures ? 1 : 0;
     }
     if (smbus) {
-        b->write_io(0xcf8, 0x80000914, 4); b->write_io(0xcfc, 0xc001, 4);
-        b->write_io(0xcf8, 0x80000904, 4); b->write_io(0xcfc, 1, 4);
+        b->write_io(0xcf8, 0x80000914, 4);
+        b->write_io(0xcfc, 0xc001, 4);
+        b->write_io(0xcf8, 0x80000904, 4);
+        b->write_io(0xcfc, 1, 4);
         b->write_io(0xc004, 0xcc, 1); b->write_io(0xc002, 8, 1); // quick cycle to absent slave
     }
     context c{b.get(), smbus ? 20'000'000ull : 8'000'000ull, false, native};
@@ -2501,7 +3203,9 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
         status = el1::enter(payload, &c);
     }
     const auto debug = cpu.native_debug();
-    u32 low{}, high{}; std::memcpy(&low, b->ram_data() + 0xa0000, 4); std::memcpy(&high, b->ram_data() + 0x110000, 4);
+    u32 low{}, high{};
+    std::memcpy(&low, b->ram_data() + 0xa0000, 4);
+    std::memcpy(&high, b->ram_data() + 0x110000, 4);
     const auto *flags = X86::host_mmu::mapping_flags();
     bool good = first_good && !status && !b->stopped.valid && low == 10000 && high == 10000 &&
         (flags[0xa0] & 2) && (flags[0x110] & 2) && (!native || debug.entries_native > 0) &&
@@ -2524,13 +3228,16 @@ i32 aperture_test(bool native, bool imul = false, bool smbus = false, bool idiv 
             static_cast<unsigned long long>(b->master_cycles - due), good ? "PASS" : "FAIL");
     }
     if (!good) dump(*b);
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     return good && shutdown ? 0 : 1;
 }
 
 struct io_stop_context { XBOX::core *board; bool native; u32 checks{}; };
 i32 io_stop_payload(void *p) {
-    auto &t = *static_cast<io_stop_context *>(p); auto &b = *t.board; auto &cpu = b.cpu;
+    auto &t = *static_cast<io_stop_context *>(p);
+    auto &b = *t.board;
+    auto &cpu = b.cpu;
     if (t.native) cpu.set_native_enabled(true);
     for (u8 op : {0xe4, 0xe5, 0xe6, 0xe7, 0xec, 0xed, 0xee, 0xef}) for (bool word : {false, true}) {
         if (word && !(op & 1)) continue;
@@ -2539,18 +3246,28 @@ i32 io_stop_payload(void *p) {
         std::vector<u8> code{0xba, 0x23, 0xf1, 0, 0, 0xb8, 0x78, 0x56, 0x34, 0x12};
         const u32 instruction = entry + code.size();
         if (word) code.push_back(0x66);
-        code.push_back(op); if (op < 0xec) code.push_back(0x23);
+        code.push_back(op);
+        if (op < 0xec) code.push_back(0x23);
         const u32 next = entry + code.size();
         code.insert(code.end(), {0xff, 0x05, 0, 0, 2, 0, 0xeb, 0xfe});
         std::memcpy(b.ram_data() + entry, code.data(), code.size());
         cpu.regs = X86::REGS{};
-        cpu.regs.CR0 = 1; cpu.regs.CS = 8; cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 16;
+        cpu.regs.CR0 = 1;
+        cpu.regs.CS = 8;
+        cpu.regs.SS = cpu.regs.DS = cpu.regs.ES = 16;
         cpu.regs.EIP = entry;
-        for (auto &d : cpu.segd) { d.base = 0; d.limit = 0xffffffff; d.db = d.wr = d.valid = d.flat = d.flat_write = true; d.pl = 0; }
-        cpu.native_mask_refresh(); b.stopped = {};
+        for (auto &d : cpu.segd) {
+            d.base = 0;
+            d.limit = 0xffffffff;
+            d.db = d.wr = d.valid = d.flat = d.flat_write = true;
+            d.pl = 0;
+        }
+        cpu.native_mask_refresh();
+        b.stopped = {};
         const u64 before = b.cpu_ticks;
         b.run_cycles(100000);
-        u32 suffix{}; std::memcpy(&suffix, b.ram_data() + 0x20000, 4);
+        u32 suffix{};
+        std::memcpy(&suffix, b.ram_data() + 0x20000, 4);
         const u32 width = (op & 1) ? (word ? 2 : 4) : 1;
         const u32 mask = width == 4 ? 0xffffffff : (1u << (width * 8)) - 1;
         const u32 eax = (0x12345678 & ~mask) | mask;
@@ -2574,13 +3291,16 @@ i32 io_stop_payload(void *p) {
 #include "xbox_rom_tests.inc"
 i32 io_stop_test(bool native) {
     auto b = std::make_unique<XBOX::core>(system_config{});
-    b->cpu.set_native_enabled(false); b->cpu.set_native_async(false);
+    b->cpu.set_native_enabled(false);
+    b->cpu.set_native_async(false);
     std::vector<u8> flash(256 * 1024, 0xff);
     if (!b->load_firmware(flash, test_rom()) || !b->install_aperture() || !el1::install_pc_memory()) return 3;
-    io_stop_context t{b.get(), native}; const i32 status = el1::enter(io_stop_payload, &t);
+    io_stop_context t{b.get(), native};
+    const i32 status = el1::enter(io_stop_payload, &t);
     std::printf("Xbox I/O stop native=%u checks=%u %s\n", native, t.checks, status ? "FAIL" : "PASS");
     if (status) dump(*b);
-    const bool shutdown = el1::shutdown(); el1::remove_pc_memory();
+    const bool shutdown = el1::shutdown();
+    el1::remove_pc_memory();
     return status || !shutdown ? 1 : 0;
 }
 
@@ -2608,7 +3328,8 @@ i32 self_test(bool chain, bool native) {
 #if !XBOX_BOOT_DIAG
             if (steps) continue;
 #endif
-            system_config config{}; config.xbox_debug_serial = true;
+            system_config config{};
+            config.xbox_debug_serial = true;
             config.xbox_memory_overhead_percent = percent;
             auto b = std::make_unique<XBOX::core>(config);
             b->cpu.set_native_enabled(false);
@@ -2625,10 +3346,12 @@ i32 self_test(bool chain, bool native) {
             if (chain && (!b->install_aperture() || !el1::install_pc_memory())) return 1;
             context c{b.get(), 10'000'000, steps, native};
             i32 status = el1::enter(payload, &c);
-            u32 tsc = 0, tsc_after = 0; std::memcpy(&tsc, b->ram_data() + 0x1000, 4);
+            u32 tsc = 0, tsc_after = 0;
+            std::memcpy(&tsc, b->ram_data() + 0x1000, 4);
             std::memcpy(&tsc_after, b->ram_data() + 0x100c, 4);
             u32 l2 = 0, leaf1_ebx = 0;
-            std::memcpy(&l2, b->ram_data() + 0x1004, 4); std::memcpy(&leaf1_ebx, b->ram_data() + 0x1008, 4);
+            std::memcpy(&l2, b->ram_data() + 0x1004, 4);
+            std::memcpy(&leaf1_ebx, b->ram_data() + 0x1008, 4);
             bool good = l2 == 0x0c040841 && leaf1_ebx == 0 && !status && b->stopped.valid && b->stopped.address == 0xf123 &&
                 b->stopped.value == 0x5a && b->uart.divisor == 1;
             for (u32 i = 0; i < 100; ++i) good &= b->ram_data()[0x2000 + i] == 0xa5;
@@ -2642,7 +3365,10 @@ i32 self_test(bool chain, bool native) {
                 b->cpu.regs.EIP == b->stopped.eip + 1;
             std::printf("Xbox synthetic percent=%u adapter=%s ticks=%llu tsc=%u after=%u cpu=%llu %s\n", percent,
                 steps ? "step" : "chain", static_cast<unsigned long long>(b->master_cycles), tsc, tsc_after, static_cast<unsigned long long>(b->cpu.cpu_clock()), good ? "PASS" : "FAIL");
-            if (!good) { ++failures; dump(*b); }
+            if (!good) {
+                ++failures;
+                dump(*b);
+            }
             if (chain) {
                 if (!el1::shutdown()) return 1;
                 el1::remove_pc_memory();
@@ -2669,68 +3395,99 @@ int main(int argc, char **argv) {
     std::string hdd_path;
     for (i32 n = 1; n < argc; ++n) if (!std::strcmp(argv[n], "--hdd") || !std::strcmp(argv[n], "--disc")) {
         const bool hdd = !std::strcmp(argv[n], "--hdd");
-        if ((hdd ? !hdd_path.empty() : !disc_image.empty()) || n + 1 >= argc) { std::fprintf(stderr, "media option requires one image\n"); return 2; }
+        if ((hdd ? !hdd_path.empty() : !disc_image.empty()) || n + 1 >= argc) {
+            std::fprintf(stderr, "media option requires one image\n");
+            return 2;
+        }
         if (hdd) hdd_path = argv[n + 1];
         else {
             disc_image = read_file(argv[n + 1], 1ull << 30);
-            if (disc_image.empty()) { std::fprintf(stderr, "Could not read media image (limit 1GiB source bytes)\n"); return 2; }
+            if (disc_image.empty()) {
+                std::fprintf(stderr, "Could not read media image (limit 1GiB source bytes)\n");
+                return 2;
+            }
         }
         for (i32 at = n; at + 2 < argc; ++at) argv[at] = argv[at + 2];
-        argc -= 2; argv[argc] = nullptr; --n;
+        argc -= 2;
+        argv[argc] = nullptr;
+        --n;
     }
     for (i32 n = 1; n < argc; ++n) if (!std::strcmp(argv[n], "--eeprom")) {
         if (!console_eeprom.empty() || n + 1 >= argc) {
-            std::fprintf(stderr, "--eeprom requires one 256-byte image\n"); return 2;
+            std::fprintf(stderr, "--eeprom requires one 256-byte image\n");
+            return 2;
         }
         console_eeprom = read_file(argv[n + 1]);
         if (console_eeprom.size() != 256) {
-            std::fprintf(stderr, "EEPROM image must contain exactly 256 bytes\n"); return 2;
+            std::fprintf(stderr, "EEPROM image must contain exactly 256 bytes\n");
+            return 2;
         }
         for (i32 at = n; at + 2 < argc; ++at) argv[at] = argv[at + 2];
-        argc -= 2; argv[argc] = nullptr; --n;
+        argc -= 2;
+        argv[argc] = nullptr;
+        --n;
     }
     for (i32 n = 1; n < argc; ++n) if (!std::strcmp(argv[n], "--dolby-ep")) {
         if (!dolby_image.empty() || n + 1 >= argc) {
-            std::fprintf(stderr, "--dolby-ep requires one 29056-byte image\n"); return 2;
+            std::fprintf(stderr, "--dolby-ep requires one 29056-byte image\n");
+            return 2;
         }
         dolby_image = read_file(argv[n + 1]);
         if (dolby_image.size() != 29056) {
-            std::fprintf(stderr, "Dolby encoder image must contain exactly 29056 bytes\n"); return 2;
+            std::fprintf(stderr, "Dolby encoder image must contain exactly 29056 bytes\n");
+            return 2;
         }
         for (i32 at = n; at + 2 < argc; ++at) argv[at] = argv[at + 2];
-        argc -= 2; argv[argc] = nullptr; --n;
+        argc -= 2;
+        argv[argc] = nullptr;
+        --n;
     }
     u64 run_frames = 0;
 #ifdef JSM_VULKAN
-    u64 vk_shot = 0, vk_every = 0; std::string vk_frame_dir;
+    u64 vk_shot = 0, vk_every = 0;
+    std::string vk_frame_dir;
 #endif
     for (i32 n = 1; n < argc; ++n) if (!std::strcmp(argv[n], "--run-frames")) {
         if (run_frames || n + 1 >= argc || !std::isdigit(static_cast<u8>(argv[n + 1][0]))) {
-            std::fprintf(stderr, "--run-frames requires a frame count\n"); return 2;
+            std::fprintf(stderr, "--run-frames requires a frame count\n");
+            return 2;
         }
         run_frames = std::strtoull(argv[n + 1], nullptr, 0);
         for (i32 at = n; at + 2 < argc; ++at) argv[at] = argv[at + 2];
-        argc -= 2; argv[argc] = nullptr; --n;
+        argc -= 2;
+        argv[argc] = nullptr;
+        --n;
     }
 #ifdef JSM_VULKAN
     for (i32 n = 1; n < argc; ++n) if (!std::strcmp(argv[n], "--vk-shot")) {
         if (vk_shot || n + 2 >= argc || !std::isdigit(static_cast<u8>(argv[n + 1][0]))) {
-            std::fprintf(stderr, "--vk-shot requires a frame number and output directory\n"); return 2;
+            std::fprintf(stderr, "--vk-shot requires a frame number and output directory\n");
+            return 2;
         }
-        vk_shot = std::strtoull(argv[n + 1], nullptr, 0); vk_frame_dir = argv[n + 2];
+        vk_shot = std::strtoull(argv[n + 1], nullptr, 0);
+        vk_frame_dir = argv[n + 2];
         for (i32 at = n; at + 3 < argc; ++at) argv[at] = argv[at + 3];
-        argc -= 3; argv[argc] = nullptr; --n;
+        argc -= 3;
+        argv[argc] = nullptr;
+        --n;
     }
     for (i32 n = 1; n < argc; ++n) if (!std::strcmp(argv[n], "--vk-every")) {
         if (vk_every || vk_shot || n + 2 >= argc || !std::isdigit(static_cast<u8>(argv[n + 1][0])) ||
            !std::strtoull(argv[n + 1], nullptr, 0)) {
-            std::fprintf(stderr, "--vk-every requires a frame interval and output directory, without --vk-shot\n"); return 2;
+            std::fprintf(stderr, "--vk-every requires a frame interval and output directory, without --vk-shot\n");
+            return 2;
         }
-        vk_every = std::strtoull(argv[n + 1], nullptr, 0); vk_frame_dir = argv[n + 2];
+        vk_every = std::strtoull(argv[n + 1], nullptr, 0);
+        vk_frame_dir = argv[n + 2];
         for (i32 at = n; at + 3 < argc; ++at) argv[at] = argv[at + 3];
-        argc -= 3; argv[argc] = nullptr; --n;
+        argc -= 3;
+        argv[argc] = nullptr;
+        --n;
     }
-    if (vk_every && !run_frames) { std::fprintf(stderr, "--vk-every requires --run-frames\n"); return 2; }
+    if (vk_every && !run_frames) {
+        std::fprintf(stderr, "--vk-every requires --run-frames\n");
+        return 2;
+    }
 #endif
     if (argc == 2 && !std::strcmp(argv[1], "--irq-route-test")) return irq_route_test();
     if (argc == 2 && !std::strcmp(argv[1], "--pit-pc-test")) {
@@ -2748,7 +3505,10 @@ int main(int argc, char **argv) {
     if ((argc == 3 || argc == 4) && !std::strcmp(argv[1], "--dsp-jit-fuzz"))
         return dsp_jit_fuzz(std::strtoull(argv[2], nullptr, 10), argc == 4 ? std::strtoull(argv[3], nullptr, 10) : 1);
     if (argc == 2 && !std::strcmp(argv[1], "--dsp-rom-probe")) {
-        if (dolby_image.empty()) { std::fprintf(stderr, "--dsp-rom-probe requires --dolby-ep IMAGE\n"); return 2; }
+        if (dolby_image.empty()) {
+            std::fprintf(stderr, "--dsp-rom-probe requires --dolby-ep IMAGE\n");
+            return 2;
+        }
         return dsp_rom_probe(dolby_image);
     }
     if (argc == 2 && !std::strcmp(argv[1], "--ata-test")) return ata_test();
@@ -2784,38 +3544,80 @@ int main(int argc, char **argv) {
     const i32 first = (native || step) && !test ? 2 : 1;
     if (!test && argc != first + 2 && (step || argc != first + 3)) {
         std::fprintf(stderr, "frames: --run-frames N [--vk-shot FRAME DIR | --vk-every N DIR] (Vulkan renders)\n");
-        std::fprintf(stderr, "usage: xbox-boot --cpl0-{ci,jit} | --bar1-{ci,jit} | --rom-{ci,jit} | --pit-test | --pit-{ci,jit} | --rtc-test | --rtc-{ci,jit} | --pic-test | --pic-{ci,jit} | --pci-test | --acpi-test | --pm-test | --smbus-test | --nic-test | --self-test[-ci|-jit] | --aperture-{ci,jit} | --imul-{ci,jit} | --idiv-{ci,jit} | --fpe-{ci,jit} | --mtrr-{ci,jit} | --pse-{ci,jit} | --io-stop-{ci,jit} | --tsc-{ci,jit} | --io-clock-{ci,jit} | --mmio-clock-{ci,jit} | --device-write-{ci,jit} | --deadline-{ci,jit} | --rep-map-{ci,jit} | [--jit] [--eeprom eeprom.bin] [--dolby-ep dolby_ep.bin] [--hdd disk.qcow2] [--disc title.iso] flash.bin mcpx.bin [ticks] | --step flash.bin mcpx.bin\n"); return 2;
+        std::fprintf(stderr, "usage: xbox-boot --cpl0-{ci,jit} | --bar1-{ci,jit} | --rom-{ci,jit} | --pit-test | --pit-{ci,jit} | --rtc-test | --rtc-{ci,jit} | --pic-test | --pic-{ci,jit} | --pci-test | --acpi-test | --pm-test | --smbus-test | --nic-test | --self-test[-ci|-jit] | --aperture-{ci,jit} | --imul-{ci,jit} | --idiv-{ci,jit} | --fpe-{ci,jit} | --mtrr-{ci,jit} | --pse-{ci,jit} | --io-stop-{ci,jit} | --tsc-{ci,jit} | --io-clock-{ci,jit} | --mmio-clock-{ci,jit} | --device-write-{ci,jit} | --deadline-{ci,jit} | --rep-map-{ci,jit} | [--jit] [--eeprom eeprom.bin] [--dolby-ep dolby_ep.bin] [--hdd disk.qcow2] [--disc title.iso] flash.bin mcpx.bin [ticks] | --step flash.bin mcpx.bin\n");
+        return 2;
     }
     u64 boot_ticks = 1'000'000'000;
     if (!test && argc == first + 3) {
         const char *begin = argv[first + 2], *end = begin + std::strlen(begin);
         const auto parsed = std::from_chars(begin, end, boot_ticks);
         if (parsed.ec != std::errc{} || parsed.ptr != end || !boot_ticks) {
-            std::fprintf(stderr, "ticks must be a positive decimal integer\n"); return 2;
+            std::fprintf(stderr, "ticks must be a positive decimal integer\n");
+            return 2;
         }
     }
     std::vector<u8> bios, mcpx;
     if (!test) {
-        bios = read_file(argv[first]); mcpx = read_file(argv[first + 1]);
+        bios = read_file(argv[first]);
+        mcpx = read_file(argv[first + 1]);
         if (bios.empty() || mcpx.size() != 512) return 2;
     }
     if (!el1::prepare_pc_memory()) return 3;
     i32 result = 1;
     std::thread worker([&] {
-        if (rom) { result = rom_test(native); return; }
-        if (io_stop) { result = io_stop_test(native); return; }
-        if (aperture) { result = aperture_test(native, imul, smbus, idiv, mtrr, pse, pic, rtc, pit, bar1, cpl0, ata, fpe); return; }
-        if (tsc) { result = tsc_test(native); return; }
-        if (io_clock) { result = io_clock_test(native); return; }
-        if (mmio_clock) { result = mmio_clock_test(native); return; }
-        if (device_write) { result = device_write_test(native); return; }
-        if (deadline) { result = deadline_test(native); return; }
-        if (rep_map) { result = rep_map_test(native); return; }
-        if (test) { result = self_test(chain_test, native); return; }
+        if (rom) {
+            result = rom_test(native);
+            return;
+        }
+        if (io_stop) {
+            result = io_stop_test(native);
+            return;
+        }
+        if (aperture) {
+            result = aperture_test(native, imul, smbus, idiv, mtrr, pse, pic, rtc, pit, bar1, cpl0, ata, fpe);
+            return;
+        }
+        if (tsc) {
+            result = tsc_test(native);
+            return;
+        }
+        if (io_clock) {
+            result = io_clock_test(native);
+            return;
+        }
+        if (mmio_clock) {
+            result = mmio_clock_test(native);
+            return;
+        }
+        if (device_write) {
+            result = device_write_test(native);
+            return;
+        }
+        if (deadline) {
+            result = deadline_test(native);
+            return;
+        }
+        if (rep_map) {
+            result = rep_map_test(native);
+            return;
+        }
+        if (test) {
+            result = self_test(chain_test, native);
+            return;
+        }
         auto b = std::make_unique<XBOX::core>(system_config{});
-        if (!b->load_firmware(bios, mcpx)) { result = 2; return; }
-        if (!console_eeprom.empty() && !b->smbus.eeprom.load(console_eeprom)) { result = 2; return; }
-        if (!dolby_image.empty() && !b->apu.ep.load_encoder_rom(dolby_image)) { result = 2; return; }
+        if (!b->load_firmware(bios, mcpx)) {
+            result = 2;
+            return;
+        }
+        if (!console_eeprom.empty() && !b->smbus.eeprom.load(console_eeprom)) {
+            result = 2;
+            return;
+        }
+        if (!dolby_image.empty() && !b->apu.ep.load_encoder_rom(dolby_image)) {
+            result = 2;
+            return;
+        }
         std::string media_error;
         if (!hdd_path.empty()) {
             multi_file_set disk;
@@ -2823,18 +3625,30 @@ int main(int argc, char **argv) {
             const std::filesystem::path folder = file.has_parent_path() ? file.parent_path() : std::filesystem::path(".");
             disk.add_reference(file.filename().string().c_str(), folder.string().c_str());
             std::string note;
-            if (!qcow2_disk_attach(&disk, hdd_path.c_str(), "hard disk", true, note, media_error)) { result = 2; return; }
+            if (!qcow2_disk_attach(&disk, hdd_path.c_str(), "hard disk", true, note, media_error)) {
+                result = 2;
+                return;
+            }
             b->describe_io();
             auto &drive = b->pios.hard_disk;
             drive.disc_drive.insert_disc(b.get(), drive, disk);
-            if (!drive.disc_drive.media_present) { std::fprintf(stderr, "Storage: the hard disk was not attached\n"); result = 2; return; }
+            if (!drive.disc_drive.media_present) {
+                std::fprintf(stderr, "Storage: the hard disk was not attached\n");
+                result = 2;
+                return;
+            }
         }
         if (!disc_image.empty() && !b->ata.mount_disc(std::move(disc_image), media_error)) {
-            std::fprintf(stderr, "Storage: %s\n", media_error.c_str()); result = 2; return;
+            std::fprintf(stderr, "Storage: %s\n", media_error.c_str());
+            result = 2;
+            return;
         }
         b->cpu.set_native_enabled(false);
         b->cpu.set_native_async(false);
-        if (!step && (!b->install_aperture() || !el1::install_pc_memory())) { result = 3; return; }
+        if (!step && (!b->install_aperture() || !el1::install_pc_memory())) {
+            result = 3;
+            return;
+        }
         context c{b.get(), step ? 100000ull : boot_ticks, step, native, run_frames
 #ifdef JSM_VULKAN
                   , vk_shot, vk_frame_dir
@@ -2906,5 +3720,6 @@ int main(int argc, char **argv) {
         if (!result && b->chain_unavailable) result = 5;
         if (!result && b->cpu.shutdown) result = 6;
     });
-    worker.join(); return result;
+    worker.join();
+    return result;
 }
