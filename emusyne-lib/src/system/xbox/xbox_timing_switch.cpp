@@ -1,0 +1,97 @@
+#include "xbox_bus.h"
+#include "component/timing/dynamic_switch.h"
+#include "helpers/test_env.h"
+#include <cstdio>
+#include <cstring>
+
+namespace XBOX {
+void core::apply_timing_request() {
+    const i32 request = timing_request.exchange(-1, std::memory_order_acq_rel);
+    if (request < 0) return;
+    if (lockstep && request != static_cast<i32>(timing::fixed)) {
+        std::fprintf(stderr, "[xbox-clock] lockstep keeps LLE timing (frame %llu)\n",
+                     static_cast<unsigned long long>(frames));
+        return;
+    }
+    const auto wanted = static_cast<timing>(request);
+    if (wanted == timing::fixed) {
+        if (dynamic.enabled) leave_dynamic_timing();
+        return;
+    }
+    const bool paced = wanted == timing::paced;
+    if (!dynamic.enabled) enter_dynamic_timing(paced);
+    else if (paced != dynamic.paced) set_dynamic_pacing(paced);
+}
+
+void core::set_dynamic_pacing(bool paced) {
+    DYNAMIC::restart_pacer(dynamic, paced);
+    cpu.set_dynamic_timing(true, paced);
+    apply_fence_policy();
+    apu_set_async(!paced && !(test_env("XBOX_APU_ASYNC") && !std::strcmp(test_env("XBOX_APU_ASYNC"), "0")));
+    // TEMP: the pull job is uncapped's (start_pull_job).
+    if (host_call && apu_host.thread.enabled)
+        host_call([](void *board) {
+            auto &b = *static_cast<core *>(board);
+            if (b.dynamic.paced) b.stop_pull_job();
+            else b.start_pull_job();
+            return 0;
+        }, this);
+    std::fprintf(stderr, "[xbox-clock] timing now HLE/%s (frame %llu)\n", paced ? "paced" : "uncapped",
+                 static_cast<unsigned long long>(frames));
+}
+
+bool core::enter_dynamic_timing(bool paced) {
+    if (!dynamic_host_ready) {
+        std::fprintf(stderr, "[xbox-clock] HLE timing needs a resident host (EL1, WHP) with its service "
+                             "timer: the machine stays LLE\n");
+        return false;
+    }
+    dynamic.cpu_cycles = cpu.cpu_clock();
+    DYNAMIC::enter_dynamic(dynamic, dynamic.clock, cpu, paced,
+                           DYNAMIC::board_tsc(master_cycles, timing_hz, cpu_tick_hz / 100));
+    dynamic.enabled = true;
+    dynamic.live = dynamic.slice_active = false;
+    gpu.hand_over_by_progress = true;
+    apply_fence_policy();
+    if (host_call)
+        host_call([](void *board) {
+            auto &b = *static_cast<core *>(board);
+            b.reset_dsp_code();
+            b.start_apu_thread();
+            return 0;
+        }, this);
+    timing_generation.fetch_add(1, std::memory_order_release);
+    if (frames || console_diagnostics)
+        std::fprintf(stderr, "[xbox-clock] LLE gives way to HLE/%s (frame %llu)\n", paced ? "paced" : "uncapped",
+                     static_cast<unsigned long long>(frames));
+    return true;
+}
+
+void core::leave_dynamic_timing() {
+    if (apu_host.thread.worker.joinable()) {
+        finish_apu_thread_work();
+        if (host_call)
+            host_call([](void *board) {
+                auto &b = *static_cast<core *>(board);
+                b.stop_apu_thread();
+                b.reset_dsp_code();
+                return 0;
+            }, this);
+    }
+    DYNAMIC::leave_dynamic(dynamic, dynamic.host, cpu, dynamic.cpu_cycles);
+    cpu_ticks = dynamic.cpu_cycles;
+    cpu_clock.rebase(master_cycles, cpu_ticks);
+    dynamic.enabled = dynamic.live = dynamic.slice_active = false;
+    frame_event_at = master_cycles + frame_cycles;
+    gpu.hand_over_by_progress = false;
+    apply_fence_policy();
+    timing_generation.fetch_add(1, std::memory_order_release);
+    std::fprintf(stderr, "[xbox-clock] HLE timing gives way to LLE (frame %llu)\n",
+                 static_cast<unsigned long long>(frames));
+}
+
+void core::apply_fence_policy() {
+    honest_fences = forced_fences == 1 || (forced_fences == 0 && dynamic.enabled && !dynamic.paced);
+    if (gpu.host.renderer.drawn) gpu.host.renderer.finished = honest_fences ? gpu.host.renderer.drawn : nullptr;
+}
+}
