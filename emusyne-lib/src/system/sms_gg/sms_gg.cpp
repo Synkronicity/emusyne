@@ -101,12 +101,14 @@ jsm_system *SMSGG_new(jsm::systems variant, jsm::regions region) {
     return th;
 }
 
-static void setup_crt_sms(JSM_DISPLAY *d)
+static void setup_crt_sms(JSM_DISPLAY *d, const SMSGG::CLOCK &clock)
 {
     d->kind = jsm::display_kinds::CRT;
     d->enabled = true;
 
     d->fps = 59.922743;
+    if (clock.timing.region == jsm::display_standards::PAL)
+        d->fps = clock.master_cycles_per_second / (684.0 * clock.timing.frame_lines);
     //d->fps_override_hint = 60;
 
     d->pixelometry.cols.left_hblank = 12;
@@ -155,12 +157,12 @@ void setup_lcd_gg(JSM_DISPLAY *d)
     d->pixelometry.overscan.top = d->pixelometry.overscan.bottom = 24;
 }
 
-static void setup_audio(physical_io_device &pio)
+static void setup_audio(physical_io_device &pio, const SMSGG::CLOCK &clock)
 {
     pio.init(HID_AUDIO_CHANNEL, true, true, false, true);
     JSM_AUDIO_CHANNEL *chan = &pio.audio_channel;
     // PSG clock = 10.738635 MHz crystal / 48 = 223,721 Hz
-    chan->sample_rate = (u32)(10738635.0 / 48.0);
+    chan->sample_rate = static_cast<u32>(clock.master_cycles_per_second / 48.0);
     chan->low_pass_filter = 16000;
 }
 
@@ -212,12 +214,12 @@ void SMSGG::core::describe_io()
     if (variant == jsm::systems::GG)
         setup_lcd_gg(&d->display);
     else
-        setup_crt_sms(&d->display);
+        setup_crt_sms(&d->display, clock);
 
     vdp.display = nullptr;
     vdp.cur_output = static_cast<u16 *>(d->display.output[0]);
     d->display.active_draw_buffer = 0;
-    setup_audio(pios.audio);
+    setup_audio(pios.audio, clock);
 
     physical_io_device *pio = &vdp.display_ptr.get();
     vdp.display = &pio->display;
