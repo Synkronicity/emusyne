@@ -47,6 +47,7 @@ private:
 namespace NGP::CART {
 
 struct cart {
+    ~cart();
     void load_rom(persistent_store *store, const u8 *data, u32 sz);
     void unload();
     void reset();

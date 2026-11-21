@@ -130,6 +130,11 @@ namespace NGP::CART {
 
 static constexpr u32 CHIP_MAX = 0x200000;
 
+cart::~cart()
+{
+    free(rom_seed);
+}
+
 void cart::load_rom(persistent_store *store_in, const u8 *data, u32 sz)
 {
     unload();
