@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.31.0)
 
-# --- macOS: prefer real upstream (Homebrew) clang for the SH4/SH2 cached-interpreter fast path ---
+# --- macOS: prefer real upstream (Homebrew) clang for the SH-4 interpreter's and x86 recompiler's fast dispatch ---
 # Apple clang SILENTLY disables the preserve_none tail-dispatch (see sh4_interpreter_opcodes.h), making the
 # cached interpreter ~4x slower (uncached-like; Soul Calibur ~120 MIPS instead of ~600). If the user hasn't
 # pinned a compiler, auto-pick Homebrew LLVM so a fresh `cmake -B build` is fast by default. Existing build
@@ -9,9 +9,9 @@ if(APPLE AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX} AND NOT DEF
     find_program(EMUSYNE_BREW_CLANGXX clang++ PATHS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin NO_DEFAULT_PATH)
     find_program(EMUSYNE_BREW_CLANG   clang   PATHS /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin NO_DEFAULT_PATH)
     if(EMUSYNE_BREW_CLANGXX AND EMUSYNE_BREW_CLANG)
-        set(CMAKE_C_COMPILER   "${EMUSYNE_BREW_CLANG}"   CACHE FILEPATH "C compiler (auto: Homebrew LLVM for SH4 preserve_none)")
-        set(CMAKE_CXX_COMPILER "${EMUSYNE_BREW_CLANGXX}" CACHE FILEPATH "C++ compiler (auto: Homebrew LLVM for SH4 preserve_none)")
-        message(STATUS "emusyne: auto-selected Homebrew clang for the SH4/SH2 preserve_none fast path: ${EMUSYNE_BREW_CLANGXX}")
+        set(CMAKE_C_COMPILER   "${EMUSYNE_BREW_CLANG}"   CACHE FILEPATH "C compiler (auto: Homebrew LLVM for preserve_none)")
+        set(CMAKE_CXX_COMPILER "${EMUSYNE_BREW_CLANGXX}" CACHE FILEPATH "C++ compiler (auto: Homebrew LLVM for preserve_none)")
+        message(STATUS "emusyne: auto-selected Homebrew clang for the SH-4 and x86 preserve_none fast dispatch: ${EMUSYNE_BREW_CLANGXX}")
     endif()
 endif()
 
@@ -22,9 +22,9 @@ include(CTest)
 # Set -DEMUSYNE_ALLOW_SLOW_COMPILER=ON to CONFIGURE / CLEAN / BUILD with Apple clang or older clang anyway
 # (e.g. to clean an old IDE build dir, let an IDE index, or make a one-off debug build). The cached
 # interpreter then drops preserve_none -> ~4x slower, but stays correct.
-option(EMUSYNE_ALLOW_SLOW_COMPILER "Allow a non-clang>=21 compiler (Apple/older clang); ~4x slower SH4/SH2" OFF)
+option(EMUSYNE_ALLOW_SLOW_COMPILER "Allow a non-clang>=21 compiler (Apple/older clang); ~4x slower SH-4, slower x86 recompiler" OFF)
 
-# --- HARD guard: require real upstream Clang >= 21 (the SH4/SH2 preserve_none fast dispatch needs it). ---
+# --- HARD guard: require real upstream Clang >= 21 (the SH-4 and x86 preserve_none fast dispatch needs it). ---
 # Apple clang miscompiles preserve_none and older clang lacks it -> a ~4x-slower, uncached-like interpreter.
 # Refuse to configure rather than silently build a crippled emulator (override: EMUSYNE_ALLOW_SLOW_COMPILER).
 # Mirrors the #error in sh4_interpreter_opcodes.h so both the build system and the compiler enforce it.
@@ -32,14 +32,14 @@ if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VE
     if(EMUSYNE_ALLOW_SLOW_COMPILER)
         message(WARNING
             "emusyne: configuring with ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} because "
-            "EMUSYNE_ALLOW_SLOW_COMPILER=ON. The SH4/SH2 cached interpreter drops preserve_none and runs "
+            "EMUSYNE_ALLOW_SLOW_COMPILER=ON. The SH-4 cached interpreter and the x86 recompiler drop preserve_none; the SH-4 runs "
             "~4x slower (Soul Calibur ~122 MIPS vs 516). Use upstream clang>=21 for the fast path.")
         add_compile_definitions(EMUSYNE_ALLOW_SLOW_COMPILER)
     else()
         message(FATAL_ERROR
             "\n==================================================================\n"
             "emusyne requires upstream Clang >= 21 -- got ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}.\n"
-            "The SH4/SH2 cached interpreter needs musttail + preserve_none; Apple clang\n"
+            "The SH-4 cached interpreter and the x86 recompiler need musttail + preserve_none; Apple clang\n"
             "MISCOMPILES preserve_none and older/other compilers lack it -> ~4x slower\n"
             "(Soul Calibur 122 MIPS vs 516). Build refused.\n"
             "Fix (macOS) -- use a FRESH build dir:\n"
