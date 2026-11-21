@@ -44,29 +44,6 @@ bool core::ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine) {
     return false;
 }
 
-void core::save_graphics_context() {
-    if (graphics_channel >= channel_contexts.size()) return;
-    auto &saved = channel_contexts[graphics_channel];
-    saved.bindings = pgraph.context_cache;
-    saved.software_bound = software_bound;
-#define NVXX_KELVIN_SAVE(name) saved.kelvin.name=pgraph.name;
-    NVXX_KELVIN_CONTEXT(NVXX_KELVIN_SAVE)
-#undef NVXX_KELVIN_SAVE
-}
-
-void core::switch_graphics_channel(u32 channel) {
-    save_graphics_context();
-    const auto &saved = channel_contexts[channel];
-    pgraph.context_cache = saved.bindings;
-    software_bound = saved.software_bound;
-#define NVXX_KELVIN_LOAD(name) pgraph.name=saved.kelvin.name;
-    NVXX_KELVIN_CONTEXT(NVXX_KELVIN_LOAD)
-#undef NVXX_KELVIN_LOAD
-    pgraph.program_blocks.written = pgraph.constant_blocks.written = pgraph.fixed_blocks.written = true;
-    ++draw_state_serial;
-    graphics_channel = channel;
-}
-
 // Methods below 100h belong to the FIFO object. SET_OBJECT resolves its handle through RAMHT
 // before PGRAPH binds the instance. REF_CNT updates the channel reference read back through USER.
 // RAMHT also names each object's engine, which the puller records per subchannel in
