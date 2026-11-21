@@ -67,6 +67,7 @@
                     st->compile_frame_replay.size(), replay);
         }
     }
+
     static bool replay_budget_open(state *st) {
         if (st->compile_frame_replay.empty()) return true;
         if (st->draining.load(std::memory_order_acquire)) return true;
@@ -74,6 +75,7 @@
                st->worker_started.load(std::memory_order_relaxed) <
                    st->replay_start_limit.load(std::memory_order_acquire);
     }
+
     static bool claim_replay_start(state *st) {
         if (st->draining.load(std::memory_order_acquire)) {
             st->worker_started.fetch_add(1, std::memory_order_relaxed);
@@ -120,6 +122,7 @@
         }
         st->replay_workers_active.fetch_sub(1, std::memory_order_acq_rel);
     }
+
     static void kick_replay_workers(state *st) {
         if (st->compile_frame_replay.empty() || !replay_budget_open(st)) return;
         const u64 pending = outstanding(st);

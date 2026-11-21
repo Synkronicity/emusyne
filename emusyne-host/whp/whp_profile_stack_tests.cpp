@@ -18,6 +18,7 @@ volatile unsigned consumed{};
 
 [[gnu::noinline]] whp::profile_stack middle() {auto r=capture();consumed=consumed+1;return r;}
 [[gnu::noinline]] whp::profile_stack outer() {auto r=middle();consumed=consumed+1;return r;}
+
 bool inside(uint64_t pc,const void *fn) {
     DWORD64 base{};auto *entry=RtlLookupFunctionEntry(reinterpret_cast<uint64_t>(fn),&base,nullptr);
     return entry && pc>=base+entry->BeginAddress && pc<base+entry->EndAddress;

@@ -7,10 +7,12 @@
         e.place(done);
         return true;
     }
+
     static MIR_type_t mt(u32 size) {
         return size == 1 ? MIR_T_U8 : size == 2 ? MIR_T_U16
                               : size == 4                         ? MIR_T_U32 : MIR_T_U64;
     }
+
     static bool window_on_dtlb_miss(const ectx &e) {
 #if !defined(PC_CI_SUPERVISOR_WINDOWS)
         return e.nb->region && (e.snap & C::NSM_HOST_MMU) && (e.cpl == 3 || e.cpl == 0);
@@ -18,13 +20,16 @@
         return false;
 #endif
     }
+
     static void checked_access_site(ectx &e) {
         if (window_on_dtlb_miss(e)) e.stage_raw_access();
         else e.fault_anchor();
     }
+
     static void checked_access_done(ectx &e) {
         if (window_on_dtlb_miss(e)) e.clear_staged_adj();
     }
+
     static void fast_addr(ectx &e, u32 seg, MIR_reg_t offr, u32 size, bool write,
                           MIR_label_t Lslow, MIR_label_t Lcode = nullptr, bool force_slow = false,
                           bool preserve_nzcv = false) {
@@ -199,6 +204,7 @@
         e.e3(MIR_ADD, e.r(e.taddr), e.r(e.taddr), e.r(e.t3));
         e.place(Lhit);
     }
+
     static void emit_bump(ectx &e) {
     }
 
@@ -218,6 +224,7 @@
              : size == 2  ? reinterpret_cast<const void *>(&h_rd16)
                          : reinterpret_cast<const void *>(&h_rd32);
     }
+
     static const void *write_helper(u32 size, u32 kind, bool checked = false) {
         assert(size == 1 || size == 2 || size == 4);
         if (kind == SK_CACHED && checked)
@@ -237,11 +244,13 @@
     static bool raw_diagnostic_block(const ectx &e) {
         return e.lockstep_block || e.raw_watch_block;
     }
+
     static u64 raw_write_meta(const ectx &e, u32 size) {
         const u32 site_eip = e.nb->dbg_eip + e.offs[e.k];
         return (static_cast<u64>(site_eip) << 32) |
                (static_cast<u64>(e.k & 0xffffu) << 8) | size;
     }
+
     static MIR_reg_t lockstep_capture_raw_linear(ectx &e, u32 seg, MIR_reg_t offset, bool write) {
         if (!raw_diagnostic_block(e)) return offset;
         const bool snap_flat =
@@ -262,10 +271,12 @@
         }
         return e.lockstep_raw_linear;
     }
+
     static bool native_load_watch_site(const ectx &e) {
         const auto &pc = e.st->memory_watch.load_eip;
         return pc && *pc == e.nb->dbg_eip + e.offs[e.k];
     }
+
     static void native_load_watch_capture_address(ectx &e, u32 seg, MIR_reg_t offset) {
         if (!native_load_watch_site(e)) return;
         e.e2(MIR_UEXT32, e.r(e.native_load_watch_address), e.r(offset));
@@ -273,16 +284,19 @@
             e.e3(MIR_OR, e.r(e.native_load_watch_address),
                  e.r(e.native_load_watch_address), e.i(static_cast<i64>(seg) << 32));
     }
+
     static void native_load_watch(ectx &e, MIR_reg_t value) {
         if (!native_load_watch_site(e)) return;
         e.call_rv3(reinterpret_cast<const void *>(&h_native_watch_load), e.p_x3, value,
                    e.r(e.taddr), e.r(e.native_load_watch_address), e.r(value));
     }
+
     static void lockstep_raw_read(ectx &e, MIR_reg_t linear, u32 size, MIR_reg_t value) {
         if (e.lockstep_block)
             e.call_rv3(reinterpret_cast<const void *>(&h_lockstep_raw_read), e.p_x3, value,
                        e.r(linear), e.r(value), e.i(size));
     }
+
     static void lockstep_raw_write(ectx &e, MIR_reg_t linear, u32 size, MIR_reg_t value) {
         if (!raw_diagnostic_block(e)) return;
         if (e.raw_watch_block && !e.lockstep_block) {
@@ -304,6 +318,7 @@
         e.call_v3(reinterpret_cast<const void *>(&h_lockstep_raw_write), e.p_w,
                   e.r(linear), e.r(value), e.i(raw_write_meta(e, size)));
     }
+
     static void lockstep_raw_host_write(ectx &e, MIR_reg_t host, u32 size, MIR_reg_t value) {
         if (!raw_diagnostic_block(e)) return;
         e.call_v3(reinterpret_cast<const void *>(&h_lockstep_raw_host_write), e.p_w,
@@ -313,6 +328,7 @@
     static MIR_reg_t lockstep_capture_raw_linear(ectx &, u32, MIR_reg_t offset, bool) {
         return offset;
     }
+
     static void lockstep_raw_read(ectx &, MIR_reg_t, u32, MIR_reg_t) {}
     static void lockstep_raw_write(ectx &, MIR_reg_t, u32, MIR_reg_t) {}
     static void lockstep_raw_host_write(ectx &, MIR_reg_t, u32, MIR_reg_t) {}
@@ -376,6 +392,7 @@
         }
         e.place(Ldone);
     }
+
     static void emit_code_offspan_check(ectx &e, u32 size, MIR_label_t Lslow) {
         e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_U32, e.L->te_phys, e.rmwe));
         e.e3(MIR_URSH, e.r(e.t2), e.r(e.t0), e.i(12));
@@ -399,6 +416,7 @@
         e.e3(MIR_AND, e.r(e.t5), e.r(e.t5), e.r(e.t4));
         e.br(MIR_BNE, Lslow, e.r(e.t5), e.i(0));
     }
+
     static void emit_code_offspan_store(ectx &e, u32 size, MIR_reg_t valr,
                                          MIR_label_t Lslow) {
         emit_code_offspan_check(e, size, Lslow);
@@ -408,6 +426,7 @@
         e.census_bump(&e.st->sc_code_offspan, 1);
 #endif
     }
+
     static void mem_write(ectx &e, u32 seg, MIR_reg_t offr, u32 size, MIR_reg_t valr, u32 kind,
                           bool force_slow = false) {
         MIR_label_t Lslow = e.lab(), Ldone = e.lab();
@@ -465,6 +484,7 @@
         e.finish_fault_helper();
         e.place(Ldone);
     }
+
     static void mem_read_f32(ectx &e, u32 seg, MIR_reg_t offr, MIR_reg_t dstf, u32 kind) {
         if (e.nb->region) {
             mem_read(e, seg, offr, 4, e.ores, kind);
@@ -502,6 +522,7 @@
         e.e2(MIR_I2FB, e.r(dstf), e.r(e.t0));
         e.place(Ldone);
     }
+
     static void mem_write_f32(ectx &e, u32 seg, MIR_reg_t offr, MIR_reg_t valf, u32 kind) {
         if (e.nb->region) {
             e.e2(MIR_F2IB, e.r(e.ores), e.r(valf));
@@ -616,6 +637,7 @@
         e.e2(MIR_MOV, e.r(e.rmwm), e.i(1));
         e.place(Ldone);
     }
+
     static void mem_commit_retained(ectx &e, u32 size, MIR_reg_t valr, MIR_reg_t target = 0,
                                     MIR_reg_t linear = 0, i64 offset = 0) {
         if (!target) target = e.rmwa;
@@ -639,6 +661,7 @@
             emit_bump(e);
         }
     }
+
     static bool resolve_retains(const ectx &e) {
         return e.nb->region || (e.raw_write_active()
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
@@ -646,6 +669,7 @@
 #endif
             );
     }
+
     static void mem_rmw_commit(ectx &e, u32 size, MIR_reg_t valr) {
         if (resolve_retains(e)) {
             mem_commit_retained(e, size, valr);
@@ -680,6 +704,7 @@
         e.call_v1(f, e.p_c1, e.r(valr), true, true);
         e.place(Ldone);
     }
+
     static void mem_write_resolve(ectx &e, u32 seg, MIR_reg_t offr, u32 size) {
         MIR_label_t Lslow = e.lab(), Ldone = e.lab();
         const bool raw_access = e.raw_write_active()
@@ -736,4 +761,5 @@
         e.e2(MIR_MOV, e.r(e.rmwm), e.i(1));
         e.place(Ldone);
     }
+
     static void mem_write_commit(ectx &e, u32 size, MIR_reg_t valr) { mem_rmw_commit(e, size, valr); }

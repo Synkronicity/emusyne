@@ -25,6 +25,7 @@ struct fixture {
             if (s.last > address) return {query_state::occupied, s.first, s.last - s.first};
         return {query_state::no_more_regions};
     }
+
     bool reserve(uint64_t address, uint64_t bytes) {
         if (fail_map) return false;
         const uint64_t last = address + bytes;
@@ -36,6 +37,7 @@ struct fixture {
         mappings.push_back({address, last});
         return true;
     }
+
     result run(uint64_t bytes, uint64_t &cursor, uint64_t &chosen) {
         return next_fit(floor, ceiling, page, bytes, cursor, chosen,
             [&](uint64_t address) { return query(address); },

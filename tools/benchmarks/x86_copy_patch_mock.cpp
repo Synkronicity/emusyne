@@ -210,6 +210,7 @@ public:
     Arena() : bytes_(16u * 1024u * 1024u) {
         for (size_t i = 0; i < bytes_.size(); i += 4096) bytes_[i] = 0;
     }
+
     uint8_t *take(size_t n) {
         if (n > bytes_.size()) throw std::runtime_error("block exceeds arena");
         if (cursor_ + n > bytes_.size()) cursor_ = 0;

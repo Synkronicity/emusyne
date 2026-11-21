@@ -5,6 +5,7 @@
                form == L::X87_FISTP64 || form == L::X87_FNSTCW || form == L::X87_FIST16 ||
                form == L::X87_FISTP16 || form == L::X87_FNSTSW;
     }
+
     static u32 baseline_x87_memory_width(u32 form) {
         using L = baseline_template_library;
         if (form == L::X87_FLDCW || form == L::X87_FNSTCW || form == L::X87_FNSTSW ||
@@ -19,6 +20,7 @@
             return 2;
         return 1;
     }
+
     static u32 baseline_x87_memory_form(const cell_t &c) {
         using L = baseline_template_library;
         if (!c.has_modrm || c.ea.is_reg || c.has_lock) return L::X87_FORMS;

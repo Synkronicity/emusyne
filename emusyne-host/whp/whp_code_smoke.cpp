@@ -22,6 +22,7 @@ void *tracked_map(size_t bytes, void *) {
 }
 
 int execute_mir(void *code) { return reinterpret_cast<int (*)()>(code)(); }
+
 bool check_mir_contexts() {
     // Idle CPU variants/workers must not each reserve 256 MB from a shared pool.
     auto allocator = *whp::code_memory::allocator();

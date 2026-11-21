@@ -2141,6 +2141,7 @@ static void para_test_fault_remove(void *) {
 
 static u8 *para_test_window_alloc(size_t bytes) {return el1_test_memory::anonymous(bytes,PROT_READ|PROT_WRITE);}
 static void para_test_window_free(u8 *window,size_t) {el1_test_memory::release(window);}
+
 static bool para_test_window_protect(void *at,size_t bytes,bool readwrite) {
     return el1_test_memory::protect(at,bytes,readwrite?PROT_READ|PROT_WRITE:PROT_NONE);
 }
@@ -2161,11 +2162,13 @@ static void *para_test_fault_install(para_test_fault_handler handler) {
 }
 
 static void para_test_fault_remove(void *token) {RemoveVectoredExceptionHandler(token);para_test_fault_current=nullptr;}
+
 static u8 *para_test_window_alloc(size_t bytes) {
     return static_cast<u8*>(VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
 }
 
 static void para_test_window_free(u8 *window,size_t) {VirtualFree(window,0,MEM_RELEASE);}
+
 static bool para_test_window_protect(void *at,size_t bytes,bool readwrite) {
     DWORD previous{};return VirtualProtect(at,bytes,readwrite?PAGE_READWRITE:PAGE_NOACCESS,&previous);
 }
@@ -2213,6 +2216,7 @@ static u8 *para_test_window_alloc(size_t bytes) {
 }
 
 static void para_test_window_free(u8 *window,size_t bytes) {munmap(window,bytes);}
+
 static bool para_test_window_protect(void *at,size_t bytes,bool readwrite) {
     return mprotect(at,bytes,readwrite?PROT_READ|PROT_WRITE:PROT_NONE)==0;
 }
@@ -3685,9 +3689,11 @@ static void run_para_iret_contract() {
 // would hand a helper cell.
 static u64 para_port_log;
 static u8 para_port_in8(void *, u16 port) { return static_cast<u8>(port * 7 + 0x35); }
+
 static void para_port_out8(void *, u16 port, u8 value) {
     para_port_log = para_port_log * 0x100000001b3ull ^ (static_cast<u64>(port) << 8 | value);
 }
+
 static void run_para_narrow_service_contract() {
 #if defined(EMUSYNE_X64_PARA)
     using sample=std::array<u64,11>;

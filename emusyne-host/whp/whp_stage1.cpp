@@ -24,6 +24,7 @@ public:
         if (full_) changed_ = true;
         else asm volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
+
     ~tlb_updates() {
         if (changed_) {
             uint64_t root;

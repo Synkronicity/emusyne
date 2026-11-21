@@ -53,12 +53,14 @@ struct program {
     void imm(u32 v){for(u32 n=0;n<4;++n)bytes.push_back(v>>(8*n));}
     u32 branch(u8 cond){if(cond==0xff)emit({0xe9});else emit({0x0f,u8(0x80|cond)});
         u32 p=bytes.size();imm(0);return p;}
+
     void bind(u32 p,u32 target){const i32 d=i32(target)-i32(p+4);std::memcpy(bytes.data()+p,&d,4);}
     void bind(u32 p){bind(p,bytes.size());}
     void marker(u32 value){emit({0xc7,0x05});imm(done);imm(value);}
 };
 bool has_fp(u32 shape){return shape==1 || shape==3 || shape==4;}
 bool loops_pair(u32 shape){return shape==2 || shape==3;}
+
 program make_program(u32 shape) {
     program p;
     // Unequal arms, with the condition in EBP so RDTSC cannot change later iterations.

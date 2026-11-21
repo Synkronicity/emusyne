@@ -58,6 +58,7 @@ template<variants V> struct x86_limited_cs_test_access {
         }
         return status;
     }
+
     static bool checked_roundtrip(core<V> &cpu, u32 linear) {
         for (const auto &[key, owner] : cpu.persistent_current) {
             if (!owner->valid || owner->start_linear != linear ||
@@ -76,6 +77,7 @@ template<variants V> struct x86_limited_cs_test_access {
         }
         return false;
     }
+
     static void invalidate_data_page(core<V> &cpu, u32 linear) {
         cpu.invalidate_tlb(linear);
     }

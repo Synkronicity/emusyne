@@ -46,6 +46,7 @@ class capture {
         fprintf(stderr, "[el1-profile] Hypervisor API failed: %#x\n", static_cast<unsigned>(rc));
         std::abort();
     }
+
     uint64_t ns(uint64_t ticks) const { return ticks * tb_.numer / tb_.denom; }
     static uint64_t number(const char *key, uint64_t fallback) {
         const char *text = getenv(key);
@@ -57,6 +58,7 @@ class capture {
             std::abort();
         return value;
     }
+
     void finish_host(uint64_t now) {
         if (!host_start_)
             return;
@@ -65,6 +67,7 @@ class capture {
         bin.ticks += now - host_start_;
         host_start_ = 0;
     }
+
     void start_sampler(hv_vcpu_t vcpu) {
         sampler_stop.store(false, std::memory_order_release);
         sampler_done.store(false, std::memory_order_release);
@@ -89,6 +92,7 @@ class capture {
             sampler_done.store(true, std::memory_order_release);
         }).detach();
     }
+
     void stop_sampler() {
         sampler_stop.store(true, std::memory_order_release);
         while (!sampler_done.load(std::memory_order_acquire)) std::this_thread::yield();
@@ -105,6 +109,7 @@ class capture {
         control_status.last_frame = frame_;
         control_status.elapsed_ns = started_ ? ns((finished_ ? end_ : mach_absolute_time()) - start_) : 0;
     }
+
     void end_interval(hv_vcpu_t vcpu) {
         if (!active_) return;
         const auto now = mach_absolute_time();
@@ -114,12 +119,14 @@ class capture {
         mapping_profile::active = false;
         active_ = false;
     }
+
     bool output_error(const std::string &file) {
         const std::string message = "Cannot save " + file + ": " + std::strerror(errno);
         std::fprintf(stderr, "[el1-profile] %s\n", message.c_str());
         publish(profile_state::failed, message);
         return false;
     }
+
     bool close_output(FILE *file, const std::string &path) {
         const bool failed = std::ferror(file);
         const int write_error = failed ? errno : 0;
@@ -145,6 +152,7 @@ class capture {
             stop(vcpu);
         }
     }
+
     void begin_frame(hv_vcpu_t vcpu, uint64_t frame) {
         poll(vcpu);
         if (!configured_ || start_requested.load(std::memory_order_acquire)) {
@@ -206,6 +214,7 @@ class capture {
         frame_start_ = mach_absolute_time();
         sampling.store(true, std::memory_order_release);
     }
+
     void end_frame(hv_vcpu_t vcpu) {
         if (!active_)
             return;
@@ -219,6 +228,7 @@ class capture {
             control_status.elapsed_ns = ns(mach_absolute_time() - start_);
         }
     }
+
     void before_run(hv_vcpu_t vcpu) {
         if (!active_)
             return;
@@ -226,6 +236,7 @@ class capture {
         finish_host(now);
         run_start_ = mach_absolute_time();
     }
+
     bool after_run(hv_vcpu_t vcpu, const hv_vcpu_exit_t &exit) {
         if (!active_)
             return false;
@@ -273,6 +284,7 @@ class capture {
             full_ = true;
         return true;
     }
+
     void stop(hv_vcpu_t vcpu) {
         if (!started_ || finished_)
             return;

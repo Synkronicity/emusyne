@@ -30,6 +30,7 @@
     static u64 catalog_hash_bytes(u64 h, const void *data, size_t size) {
         return code_hashing::append(h, static_cast<const u8 *>(data), size);
     }
+
     static u64 catalog_build_id() {
         static constexpr u64 SNAPSHOT_ABI = 7;
         const u64 sizes[] = {
@@ -39,14 +40,17 @@
         u64 h = code_hashing::seed;
         return catalog_hash_bytes(h, sizes, sizeof(sizes));
     }
+
     static cell_t catalog_encode_cell(const cell_t &cell) {
         cell_t out = cell;
         out.exec = nullptr;
         return out;
     }
+
     static void catalog_decode_cell(cell_t &cell) {
         cell.exec = nullptr;
     }
+
     static bool catalog_portable_block(state *st, const native_block *nb) {
         if (nb->region || !nb->icount || nb->cells.size() < nb->icount ||
             !nb->key.byte_span || nb->key.byte_span > 4096 ||
@@ -65,6 +69,7 @@
         }
         return true;
     }
+
     static u64 catalog_config_id(const state *st) {
         const u64 values[] = {
             st->ccall, st->x87fast, st->x87inline, st->x87bulkspill,
@@ -77,10 +82,12 @@
         };
         return catalog_hash_bytes(code_hashing::seed, values, sizeof(values));
     }
+
     static catalog_key make_catalog_key(const native_block *nb, u32 compiled_linear) {
         return {nb->key, compiled_linear, nb->fp_variant,
                 static_cast<u8>(nb->checked_memory ? 2 : nb->checked_write ? 1 : 0)};
     }
+
     static void catalog_clear_loaded(state *st) {
         st->catalog_stop.store(true, std::memory_order_release);
         st->catalog_lookup.clear();
@@ -91,6 +98,7 @@
         st->catalog_started = false;
         st->catalog_next.store(0, std::memory_order_relaxed);
     }
+
     static void catalog_load(state *st) {
         static_assert(std::is_trivially_copyable_v<cell_t>);
         if (st->catalog_path.empty() || st->catalog_load_attempted) return;
@@ -198,6 +206,7 @@
         fprintf(stderr, "[x86-native-catalog] loaded %zu ordered snapshots from %s\n",
                 st->catalog_compile_order.size(), st->catalog_path.c_str());
     }
+
     static std::unique_ptr<native_block> catalog_take(state *st, const key_t &key,
                                                        u32 compiled_linear, u8 fp_variant,
                                                        u8 memory_tier) {
@@ -243,6 +252,7 @@
         else if (ownership == 4) st->catalog_ready_hits++;
         return nb;
     }
+
     static void catalog_start(C *c, state *st) {
 #if defined(__aarch64__)
         if (!X86_JIT_SHARED_BOUNDARY || !st->async || !c->code_page_version || !st->catalog_loaded ||
@@ -317,6 +327,7 @@
 #else
 #endif
     }
+
     static void catalog_save(state *st) {
         if (st->catalog_path.empty()) return;
         std::vector<native_block *> blocks;

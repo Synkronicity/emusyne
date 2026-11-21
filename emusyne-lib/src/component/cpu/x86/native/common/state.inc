@@ -98,6 +98,7 @@
         return false;
 #endif
     }
+
     // TS and EM checks raise the guest's #NM or #UD.
     static bool reflect_device_unavailable(C &cpu, u64 pc, const u64 *gprs,
                                            const u64 *simd_low, const u64 *flags, const void *fxsave) {
@@ -125,6 +126,7 @@
         return false;
 #endif
     }
+
     static bool reflect_alignment_error(C &cpu, u64 pc, const u64 *gprs,
                                          const u64 *simd_low, const u64 *flags,
                                          const void *fxsave) {
@@ -138,6 +140,7 @@
         return false;
 #endif
     }
+
     static bool reflect_divide_error(C &cpu, u64 pc, const u64 *gprs,
                                      const u64 *simd_low, const u64 *flags,
                                      const void *fxsave) {
@@ -345,6 +348,7 @@
         u16 ci_cell(u32 instruction) const {
             return static_cast<u16>(region ? region->sites[instruction].ci_cell : instruction);
         }
+
         bool has_ci_cell(u32 cell) const {
             return region ? region->has_ci_cell(cell) : cell < icount;
         }
@@ -451,6 +455,7 @@
         const size_t word = cell >> 6;
         return word < mask.size() && (mask[word] & (UINT64_C(1) << (cell & 63))) != 0;
     }
+
     static void set_checked_write_cell(std::vector<u64> &mask, u32 cell) {
         const size_t word = cell >> 6;
         if (mask.size() <= word) mask.resize(word + 1);
@@ -461,16 +466,19 @@
     static u32 checked_ram_slot(const u32 *site) {
         return static_cast<u32>(((reinterpret_cast<uintptr_t>(site) >> 2) * UINT64_C(0x9E3779B97F4A7C15)) >> 52);
     }
+
     static bool clear_checked_write_cell(std::vector<u64> &mask, u32 cell) {
         if (!checked_write_cell(mask, cell)) return false;
         mask[cell >> 6] &= ~(UINT64_C(1) << (cell & 63));
         return true;
     }
+
     [[nodiscard]] static bool any_checked_cell(const std::vector<u64> &mask) {
         for (u64 word : mask)
             if (word) return true;
         return false;
     }
+
     static void apply_checked_write_policy(native_block &artifact,
                                            const native_family &family) {
         artifact.checked_write = family.memory_tier >= 1;
@@ -480,6 +488,7 @@
         artifact.checked_memory_cells = family.checked_memory_cells;
         artifact.sse_exact_cells = family.sse_exact_cells;
     }
+
     static void apply_ci_checked_write_policy(C *cpu, block_t &block, const native_family &family) {
         if (family.memory_tier != 1) return;
         if (const auto *region = block.region_data()) {

@@ -55,9 +55,11 @@ struct fake_cpu {
         code_page[2] = true;
         code_page[5] = true;
     }
+
     void host_mmu_fault_publish_pins(const u64 *, u64, u32, bool, const u64 *) {
         calls.emplace_back("publish-pins");
     }
+
     bool host_mmu_validation_fault_redirect(u64, u32, bool, u64 &) { return false; }
     void host_mmu_fault_resume_pins() { calls.emplace_back("resume-pins"); }
     bool host_mmu_fault_needs_segment_check(u32) { calls.emplace_back("segment"); return false; }
@@ -67,16 +69,19 @@ struct fake_cpu {
         physical = physical_page[linear >> 12] + (linear & 0xfffu);
         return true;
     }
+
     bool host_mmu_physical_is_code(u32 physical) {
         calls.emplace_back("is-code:" + std::to_string(physical >> 12));
         return code_page[physical >> 12];
     }
+
     bool host_mmu_fault_memory_access(u64, const u64 *, const u64 *, access &out) {
         calls.emplace_back("metadata");
         if (!metadata_available) return false;
         out = described;
         return true;
     }
+
     bool host_mmu_write_access_linear(const access &a, u32 fault_linear, u32 &first) {
         calls.emplace_back("linear");
         if (a.address < write_window_base || a.address - write_window_base > 0xffffffffull)
@@ -85,40 +90,48 @@ struct fake_cpu {
         return static_cast<u64>(fault_linear) >= first &&
                static_cast<u64>(fault_linear) < static_cast<u64>(first) + a.size;
     }
+
     const u8 *host_mmu_fault_ram(u32 physical, u32 size) {
         calls.emplace_back("backing:" + std::to_string(physical));
         return static_cast<u64>(physical) + size <= ram.size() ? ram.data() + physical : nullptr;
     }
+
     bool host_mmu_fault_is_native() const { return native_executing; }
     bool host_mmu_active_source_page(u32 physical) {
         calls.emplace_back("active:" + std::to_string(physical >> 12));
         return active_page[physical >> 12];
     }
+
     bool host_mmu_active_source_overlap(u32 physical, u32 size) {
         calls.emplace_back("overlap:" + std::to_string(physical));
         const u32 page = physical >> 12;
         return active_page[page] && physical < source_end[page] &&
                static_cast<u64>(physical) + size > source_begin[page];
     }
+
     void host_mmu_commit_offsource_store(u32 physical, const u8 *bytes, u32 size) {
         calls.emplace_back("commit:" + std::to_string(physical) + ":" +
                            std::to_string(size));
         if (static_cast<u64>(physical) + size > ram.size()) throw interrupted("bad backing");
         std::copy_n(bytes, size, ram.data() + physical);
     }
+
     bool host_mmu_fault_source_store_resume(u64, const u64 *, u64 &resume) {
         calls.emplace_back("source-continuation");
         resume = committed_exit;
         return committed_exit != 0;
     }
+
     void host_mmu_commit_source_store(u32 physical, const u8 *bytes, u32 size) {
         calls.emplace_back("source-commit:" + std::to_string(physical));
         host_mmu_commit_offsource_store(physical, bytes, size);
         source_invalidated = true;
     }
+
     void host_mmu_fault_source_store_committed(u64, const u64 *) {
         calls.emplace_back("source-successor");
     }
+
     bool host_mmu_release_inactive_code_page(u32 physical) {
         calls.emplace_back("release:" + std::to_string(physical >> 12));
         const u32 page = physical >> 12;
@@ -126,6 +139,7 @@ struct fake_cpu {
         code_page[page] = false;
         return true;
     }
+
     bool host_mmu_cached_translate(u32, bool, u32 &) { return false; }
     bool host_mmu_translation_table(u32, u32 &) { return false; }
     bool host_mmu_begin_code_write(u32 physical) {
@@ -133,6 +147,7 @@ struct fake_cpu {
         code_page[physical >> 12] = false;
         return true;
     }
+
     void host_mmu_cancel_code_write(u32) { calls.emplace_back("cancel"); }
     [[noreturn]] void host_mmu_bail(bool demote = true) {
         calls.emplace_back(demote ? "bail:checked" : "bail:retry");
@@ -186,6 +201,7 @@ bool page_table_write_fault(u32 physical) {
 
 bool context_cache_active() { return false; }
 bool track_page_table(u32) { return true; }
+
 bool write_alias_requires_fault(u32 physical) {
     current->calls.emplace_back("is-watched:" + std::to_string(physical >> 12));
     return current->watched_page[physical >> 12];

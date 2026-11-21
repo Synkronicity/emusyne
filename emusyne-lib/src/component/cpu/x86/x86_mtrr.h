@@ -16,12 +16,14 @@ struct mtrr_state {
     static constexpr bool valid_type(u8 type) {
         return type == 0 || type == 1 || type == 4 || type == 5 || type == 6;
     }
+
     static constexpr i32 fixed_index(u32 msr) {
         if (msr == 0x250) return 0;
         if (msr >= 0x258 && msr <= 0x259) return 1 + msr - 0x258;
         if (msr >= 0x268 && msr <= 0x26f) return 3 + msr - 0x268;
         return -1;
     }
+
     bool read(u32 msr, u64 &value) const {
         if (msr == 0xfe) value = capability;
         else if (msr == 0x2ff) value = default_type;
@@ -30,6 +32,7 @@ struct mtrr_state {
         else return false;
         return true;
     }
+
     // #GP(0), including writes to the read-only capability MSR or absent registers.
     bool write(u32 msr, u64 value) {
         if (msr == 0x2ff) {

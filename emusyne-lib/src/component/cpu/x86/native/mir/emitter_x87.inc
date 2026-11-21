@@ -19,11 +19,13 @@
                 }
             }
         }
+
         void x87_reset_notes() {
             x87_last_opc = x87_fault_opc = 0;
             x87_last_seg = x87_data_seg = -1;
             x87_data_valid = false;
         }
+
         void region_x87_model() {
             for (u32 n = 0; n < 8; ++n)
                 xs[n] = {XS_UNKNOWN, 0, false, xbase[n]};
@@ -31,12 +33,15 @@
             x87_res_count = 0;
             vtop_valid = xmeta_valid = xmeta_dirty = true;
         }
+
         bool region_x87_plain_merge() const {
             return st->x87precision != X87::core::NATIVE_MIXED && x87_double != x87_float_bank;
         }
+
         bool region_x87_merges(u32 n) const {
             return (xs[n].res == XS_RES || xs[n].res == XS_GHOST) && x87_value_needs_store(n);
         }
+
         u8 region_x87_wide_clear() const {
             u8 mask = 0;
             for (u32 n = 0; n < 8; ++n) {
@@ -46,6 +51,7 @@
             }
             return mask;
         }
+
         void region_x87_merge() {
             for (u32 n = 0; n < 8; ++n) {
                 if (xs[n].res == XS_GHOST || xs[n].res == XS_EMPTY)
@@ -70,11 +76,13 @@
                 }
             }
         }
+
         // Nearly every instruction ends with C1 = 0.
         void x87_defer_c1_clear() {
             x87_c1_pending = true;
             if (!x87_inline) x87_publish_c1_clear();
         }
+
         void x87_publish_c1_clear() {
             if (!x87_c1_pending) return;
             put(MIR_new_insn(mc, MIR_MOV, r(xmeta_tmp), m(MIR_T_U16, L->fsw, cpu)));
@@ -82,6 +90,7 @@
             e2(MIR_MOV, m(MIR_T_U16, L->fsw, cpu), r(xmeta_tmp));
             if (!x87_inline) x87_c1_pending = false;
         }
+
         void region_x87_edge() {
             x87_publish_c1_clear();
             x87_c1_pending = false;
@@ -126,6 +135,7 @@
             region_x87_model();
             x87_reset_notes();
         }
+
         void region_x87_publish() {
             region_x87_merge();
             if (region_x87_publisher) {
@@ -150,6 +160,7 @@
             x87_meta_spill(true);
             region_x87_publish_stores(i(-xu));
         }
+
         void region_x87_publish_stores(MIR_op_t top_delta) {
             for (u32 n = 0; n < 8; ++n) {
                 if (!(region_x87_slots & (1u << n))) continue;
@@ -187,6 +198,7 @@
                 e2(MIR_MOV, r(gmask), r(t4));
             }
         }
+
         void x87_meta_acquire() {
             if (xmeta_valid) return;
             const auto top = need_vtop();
@@ -204,10 +216,12 @@
             e3(MIR_AND, r(xraw), r(xraw), i(255));
             xmeta_valid = true;
         }
+
         void x87_tag_read(u32 k, MIR_reg_t dst) {
             e3(MIR_URSH, r(dst), r(xtags), i(k * 8));
             e3(MIR_AND, r(dst), r(dst), i(255));
         }
+
         void x87_tag_write(u32 k, MIR_op_t value, bool clear_raw = false) {
             e3(MIR_LSH, r(xmeta_tmp), value, i(k * 8));
             e3(MIR_AND, r(xtags), r(xtags), i(static_cast<i64>(~(0xFFull << (k * 8)))));
@@ -215,6 +229,7 @@
             if (clear_raw) e3(MIR_AND, r(xraw), r(xraw), i(255 ^ (1u << k)));
             xmeta_dirty = true;
         }
+
         void x87_meta_spill(bool keep) {
             if (xmeta_valid && xmeta_dirty) {
                 const auto top = need_vtop();
@@ -233,6 +248,7 @@
             }
             if (!keep) xmeta_valid = xmeta_dirty = false;
         }
+
         bool x87_value_needs_store(u32 k) const {
             return xs[k].dirty || (x87_double == x87_float_bank);
         }
@@ -251,6 +267,7 @@
             e3(MIR_AND, r(t5), r(t5), i(7));
             e2(MIR_MOV, m(MIR_T_U8, L->ftop, cpu), r(t5));
         }
+
         void clear_staged_adj(bool force = false,
                               MIR_reg_t scratch = MIR_NON_VAR) {
             if (!stage_adj_pending && !force) return;
@@ -259,6 +276,7 @@
             e2(MIR_MOV, m(MIR_T_I8, L->ftop_adj, cpu), r(scratch));
             stage_adj_pending = false;
         }
+
         void finish_fault_helper() {
             clear_staged_adj();
             if (rep_cycle_live) {
@@ -266,6 +284,7 @@
                 e2(MIR_MOV, m(MIR_T_I32, L->settle_dynamic, cpu), r(t5));
             }
         }
+
         void finish_raw_access() {
 #if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
             clear_staged_adj();
@@ -273,7 +292,9 @@
             finish_fault_helper();
 #endif
         }
+
         u32 kof(i32 sti) const { return static_cast<u32>(sti - xu) & 7; }
+
         MIR_reg_t need_vtop() {
             if (!vtop_valid) {
                 e2(MIR_MOV, r(vtop), m(MIR_T_U8, L->ftop, cpu));
@@ -281,10 +302,12 @@
             }
             return vtop;
         }
+
         void xslot_reg(u32 k, MIR_reg_t dst) {
             e3(MIR_ADD, r(dst), r(need_vtop()), i(k));
             e3(MIR_AND, r(dst), r(dst), i(7));
         }
+
         void x87_swap_mmx_payload(u32 a, u32 b) {
             if (a == b) return;
             xslot_reg(a, t3);
@@ -456,6 +479,7 @@
                 }
             }
         }
+
         void x87_spill(bool keep, bool direct_top = false) {
             if (!x87_inline) return;
             x87_publish_c1_clear();

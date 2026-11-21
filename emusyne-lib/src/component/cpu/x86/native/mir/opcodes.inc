@@ -13,6 +13,7 @@
             e.stf_imm(e.L->f_af, 1);
         }
     }
+
     // osize16 2/3-operand IMUL 0F AF, 69, 6B: dest is the low 16 of the product, CF/OF set
     // when it doesn't fit signed-16.
     static void emit_imul16(ectx &e, u32 reg, MIR_reg_t a, MIR_reg_t b) {
@@ -29,12 +30,14 @@
             e.stf_imm(e.L->f_af, 1);
         }
     }
+
     static void load_rm32_sx(ectx &e, const cell_t &c, MIR_reg_t dst) {
         if (c.ea.is_reg) { e.e2(MIR_MOV, e.r(dst), e.r(e.GR(c.modrm & 7))); return; }
         emit_ea(e, c);
         mem_read(e, ea_seg(c), e.tea, 4, dst, SK_CACHED);
         sx32(e, dst);
     }
+
     static void load_rm16_sx(ectx &e, const cell_t &c, MIR_reg_t dst) {
         if (c.ea.is_reg) { e.e2(MIR_EXT16, e.r(dst), e.r(e.GR(c.modrm & 7))); return; }
         emit_ea(e, c);
@@ -1105,6 +1108,7 @@
         }
         if (dst != slot.v) e.e2(MIR_DMOV, e.r(dst), e.r(slot.v));
     }
+
     static void mmx_store_bank(ectx &e, u32 index, MIR_reg_t src) {
 #if X86_JIT_X64_PIN
         if (X87::core::host_simd_semantics(e.nb->snap_x87mode)) {
@@ -1119,6 +1123,7 @@
         slot.valid = true;
         slot.dirty = true;
     }
+
     static void mmx_read_mem64(ectx &e, const cell_t &c, MIR_reg_t dst) {
         emit_ea(e, c);
         u32 width = 8;
@@ -1128,6 +1133,7 @@
         mem_read(e, ea_seg(c), e.tea, width, e.oa, SK_CACHED);
         e.e2(MIR_I2DB, e.r(dst), e.r(e.oa));
     }
+
     static void mmx_native_significand(ectx &e, u32 p, bool narrow) {
         const u32 fraction_bits = narrow ? 23 : 52;
         const u64 fraction_mask = (UINT64_C(1) << fraction_bits) - 1;
@@ -1221,6 +1227,7 @@
         }
         e.mmx_ready = true;
     }
+
     static void mmx_binary(ectx &e, const cell_t &c, MIR_insn_code_t code) {
         const u32 dst = (c.modrm >> 3) & 7, rm = c.modrm & 7;
         if (c.ea.is_reg) {
@@ -1234,6 +1241,7 @@
         e.put(MIR_new_insn(e.mc, code, e.r(e.mmxr), e.r(e.mmxa), e.r(e.mmxb)));
         mmx_store_bank(e, dst, e.mmxr);
     }
+
     static void mmx_variable_shift(ectx &e, const cell_t &c, MIR_insn_code_t code,
                                    u32 width) {
         const u32 dst = (c.modrm >> 3) & 7, rm = c.modrm & 7;
@@ -1256,6 +1264,7 @@
         e.put(MIR_new_insn(e.mc, code, e.r(e.mmxr), e.r(e.mmxa), e.r(e.mmxb)));
         mmx_store_bank(e, dst, e.mmxr);
     }
+
     // Snapshot a physical MMX payload without taking ownership. Faulting stores must leave
     // the prior x87 tags/TOP/ownership untouched until every selected destination is writable.
     static MIR_reg_t mmx_peek_bits(ectx &e, u32 index, const char *name) {
@@ -1287,6 +1296,7 @@
         e.e2(MIR_MOV, e.r(result), e.m(MIR_T_U64, e.L->fmmx + index * 8, e.cpu));
         e.place(done); return result;
     }
+
     static void emit_mmx_direct(ectx &e, const cell_t &c) {
         const u8 op = c.opcode2;
         const u32 dst = (c.modrm >> 3) & 7, sub = dst, rm = c.modrm & 7;

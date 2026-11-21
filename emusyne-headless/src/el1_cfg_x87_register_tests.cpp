@@ -38,6 +38,7 @@ struct state {
 struct context { PC::core *pc; bool ci; std::string_view op; u32 rc; bool fault,rare,packed,skip_load; u32 cases{},failures{}; };
 void put32(PC::core &pc,u32 addr,u32 n){std::memcpy(pc.ram_at(addr),&n,4);}
 u32 get32(PC::core &pc,u32 addr){u32 n;std::memcpy(&n,pc.ram_at(addr),4);return n;}
+
 // A binary64 as forced FP32 narrows it under the guest RC.
 u32 narrow(u64 wide,u32 rc){
     static constexpr int modes[4]={FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO};

@@ -38,6 +38,7 @@ const char *names[]{"fnv64", "xxh64", "xxh3-sse2", "wyhash", "mir-hash", "crc64-
 volatile uint64_t sink;
 uint32_t next(uint32_t &r) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return r; }
 uint64_t crc_reference(const uint8_t *p, size_t n) { uint64_t h = ~0ull; while (n--) { h ^= *p++; for (int b = 0; b < 8; ++b) h = (h >> 1) ^ (0xc96c5795d7870f42ull & (0ull - (h & 1))); } return ~h; }
+
 NOINLINE uint64_t streaming(unsigned method, const uint8_t *p, size_t n, size_t chunk) {
  if (method == 0) return fnv64(p, n);
  if (method == 1) { XXH64_state_t s; XXH64_reset(&s, 0); for (size_t i = 0; i < n; i += chunk) XXH64_update(&s, p + i, std::min(chunk, n - i)); return XXH64_digest(&s); }
@@ -78,6 +79,7 @@ int tests() {
 
 struct Probe { size_t offset, length; };
 void report(const char *kind, size_t working, const char *length, const char *name, std::vector<double> values) { std::sort(values.begin(), values.end()); printf("%s,%zu,%s,%s,%.3f,%.3f,%.3f\n", kind, working, length, name, values[values.size() / 2], values[1], values[values.size() - 2]); fflush(stdout); }
+
 void bench(const std::vector<size_t> &observed) {
  puts("kind,working_bytes,block_bytes,algorithm,median_ns,p20_ns,p80_ns");
  SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << 4);

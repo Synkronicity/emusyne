@@ -34,6 +34,7 @@ u16 get16(PC::core &pc, u32 at) {
 }
 
 constexpr u32 handler_for(u32 vector) { return handler + (vector - 12) * 16; }
+
 void advance(PC::core &pc) {
     pc.scheduler.only_add_abs_w_tag(pc.clock.master_cycles + 20'000, 0, nullptr,
         [](void *, u64, u64, u32) {}, nullptr, 9);

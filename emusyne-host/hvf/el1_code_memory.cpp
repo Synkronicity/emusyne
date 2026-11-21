@@ -21,6 +21,7 @@ uintptr_t base{};
 size_t granule{}, live{};
 size_t first_free{};
 bool occupied(size_t page) { return (used[page / 64] >> (page % 64)) & 1; }
+
 template<class Fn> bool each_word(size_t first, size_t count, Fn &&fn) {
     for (size_t p = first, end = first + count; p < end;) {
         const size_t bit = p % 64, take = std::min<size_t>(64 - bit, end - p);
@@ -103,6 +104,7 @@ bool initialize() {
 }
 
 MIR_code_alloc *allocator() { return &callbacks; }
+
 bool contains(uintptr_t address, size_t bytes) {
     return base && bytes && address >= base && bytes <= capacity && address - base <= capacity - bytes;
 }

@@ -32,6 +32,7 @@ public:
         }
         return true;
     }
+
     [[nodiscard]] bool read(uint32_t linear, uint8_t &value, uint32_t &physical) const {
         for (const auto &page : pages_) {
             if ((linear & ~4095u) != page.linear) continue;

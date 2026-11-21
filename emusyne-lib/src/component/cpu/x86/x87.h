@@ -98,9 +98,11 @@ struct core {
             return NATIVE_FP32;
         return fallback;
     }
+
     static void set_default_native_precision(const char *v) {
         default_native_precision = parse_native_precision(v, NATIVE_FP32);
     }
+
     static bool parse_note_publication(const char *v, u8 &out) {
         if (!v || !*v) return false;
         if (!std::strcmp(v, "packed") || !std::strcmp(v, "0")) {
@@ -113,6 +115,7 @@ struct core {
         }
         return false;
     }
+
     static void set_default_note_publication(const char *v) {
         u8 parsed{};
         if (!parse_note_publication(v, parsed)) {
@@ -140,18 +143,22 @@ struct core {
     [[nodiscard]] bool native_float_bank() const {
         return mode == 2 && native_precision == NATIVE_FP32;
     }
+
     [[nodiscard]] u32 effective_native_precision() const {
         if (native_precision == NATIVE_FP32) return 0;
         if (native_precision == NATIVE_FP64) return 2;
         return (cw >> 8) & 3;
     }
+
     [[nodiscard]] f64 native_bank_get(u32 p) const {
         return native_precision == NATIVE_FP32 && !(native_wide_mask & (1u << p))
             ? static_cast<f64>(st_f[p]) : st_d[p];
     }
+
     [[nodiscard]] bool native_bank_wide(u32 p) const {
         return native_precision != NATIVE_FP64 && (native_wide_mask & (1u << p));
     }
+
     void native_bank_set(u32 p, f64 v, bool wide = false) {
         if (native_precision == NATIVE_FP32) {
             if (wide) {
@@ -298,6 +305,7 @@ struct core {
         mode = m;
         enable_host_fpu(m >= 1);
     }
+
     [[nodiscard]] static f64 to_dbl(floatx80 v) { return static_cast<f64>(to_ld(v)); }
     [[nodiscard]] static floatx80 from_dbl(f64 d) { return from_ld(d); }
     [[nodiscard]] static value dv(f64 d) { value v{}; v.d = d; return v; }
@@ -305,6 +313,7 @@ struct core {
     [[nodiscard]] value from_x80(floatx80 x) const {
         return mode == 2 ? dv(to_dbl(x)) : xv(x);
     }
+
     [[nodiscard]] floatx80 to_x80(value v) const {
         return mode == 2 ? from_dbl(v.d) : v.x;
     }
@@ -314,6 +323,7 @@ struct core {
         if (enabled && !profile_data) profile_data = std::make_unique<profile_state>();
         else if (!enabled) profile_data.reset();
     }
+
     template<u64 profile_state::*Counter>
     [[gnu::always_inline]] void profile_increment() {
         if (profile_data) ++(profile_data.get()->*Counter);
@@ -380,6 +390,7 @@ struct core {
         host_control_valid = true;
         host_control_pending = false;
     }
+
     // MXCSR.RC: same nearest/down/up/chop order
     bool apply_sse_rounding(u32 rounding) {
 #if defined(__aarch64__)
@@ -425,6 +436,7 @@ struct core {
 #endif
             fpu.apply_host_control();
         }
+
         ~scoped_reconstruction_control() {
             if (!active) return;
             fpu.host_control_valid = valid;
@@ -549,6 +561,7 @@ struct core {
         for (u32 i = 0; i < 8; i++) r = static_cast<u16>(r | (static_cast<u16>(tag[i] & 3) << (i * 2)));
         return r;
     }
+
     // The tag word as the hardware's FSTENV/FSAVE store it (SDM Vol. 3: the 32-bit x87 FPUs
     // examine each non-empty register): its contents' class, whatever a loaded tag word or an MMX
     // instruction left there (an MMX register's 0xFFFF exponent is special). Only empty versus
@@ -567,6 +580,7 @@ struct core {
         }
         return r;
     }
+
     void set_tag_word(u16 v) {
         for (u32 i = 0; i < 8; i++) tag[i] = (v >> (i * 2)) & 3;
     }
@@ -584,6 +598,7 @@ struct core {
         // only bits 0-5 are maskable; SF rides along with IE and is not itself masked
         if ((exc & 0x3F) & ~static_cast<u16>(cw & 0x3F)) sw |= SW_ES | SW_B;
     }
+
     // FLDCW/FLDENV can unmask an already-latched exception, or mask the one that is asserting
     void reeval_es() {
         if (sw & 0x3F & ~static_cast<u16>(cw & 0x3F)) sw |= SW_ES | SW_B;
@@ -622,34 +637,41 @@ struct core {
         r.low |= 0xC000000000000000ULL;
         return r;
     }
+
     // The x87 delivers the indefinite QNaN only when no operand was a NaN; an operand NaN keeps
     // its payload even when that is all ones.
     static floatx80 fix_nan(floatx80 r, floatx80 a, floatx80 b) {
         if ((r.high & 0x7FFF) != 0x7FFF || (r.low << 1) == 0) return r;
         return is_nan(a) || is_nan(b) ? pick_nan(a, b) : indefinite();
     }
+
     // an x87 source operand that is denormal raises DE regardless of what the operation does
     void note_denormal(floatx80 v) {
         if ((v.high & 0x7FFF) == 0 && v.low != 0) raise(SW_DE);
     }
+
     static floatx80 zero(bool neg) { return packFloatx80(neg, 0, 0); }
     static floatx80 infinity(bool neg) { return packFloatx80(neg, 0x7FFF, 0x8000000000000000ULL); }
     [[nodiscard]] value indefinite_value() const {
         return mode == 2 ? dv(std::numeric_limits<f64>::quiet_NaN()) : xv(indefinite());
     }
+
     [[nodiscard]] value zero_value(bool neg) const {
         return mode == 2 ? dv(std::copysign(0.0, neg ? -1.0 : 1.0)) : xv(zero(neg));
     }
+
     [[nodiscard]] value infinity_value(bool neg) const {
         const f64 d = neg ? -std::numeric_limits<f64>::infinity()
                              : std::numeric_limits<f64>::infinity();
         return mode == 2 ? dv(d) : xv(infinity(neg));
     }
+
     [[nodiscard]] value negate(value v) const {
         if (mode == 2) v.d = -v.d;
         else v.x.high ^= 0x8000;
         return v;
     }
+
     [[nodiscard]] value absolute(value v) const {
         if (mode == 2) v.d = std::fabs(v.d);
         else v.x.high &= 0x7FFF;
@@ -859,6 +881,7 @@ struct core {
         if (mmx_raw_mask & (1u << p)) return packFloatx80(1, 0x7FFF, mmx[p]);
         return mode == 2 ? from_dbl(native_bank_get(p)) : st[p];
     }
+
     [[nodiscard]] floatx80 raw(u32 i) const { return raw_physical((top + i) & 7); }
 
     // FXSAVE stores register payloads in logical ST order while its abridged tag
@@ -945,14 +968,17 @@ struct core {
         native_wide_mask = 0;
         top = 0; // every MMX instruction aliases physical R0-R7 and forces x87 TOS to 000B
     }
+
     [[nodiscard]] u64 mmx_get(u32 p) {
         begin_mmx();
         return mmx[p & 7];
     }
+
     [[nodiscard]] u64 mmx_peek(u32 p) const {
         p &= 7;
         return (mmx_raw_mask & (1u << p)) ? mmx[p] : raw_physical(p).low;
     }
+
     void mmx_set(u32 p, u64 value) {
         begin_mmx();
         mmx[p & 7] = value;
@@ -960,6 +986,7 @@ struct core {
         if (host_simd_semantics(mode)) mmx_raw_mask |= static_cast<u8>(1u << (p & 7));
 #endif
     }
+
     void emms() {
         // Intel SDM Vol. 3A Table 14-2: EMMS empties the tags and sets TOS to 000B.
         top = 0;
@@ -980,6 +1007,7 @@ struct core {
         else st[p] = v.x;
         tag[p] = classify(v);
     }
+
     void set_rounded_integer(u32 i, value v) {
         if (mode != 2 || native_precision != NATIVE_FP32) {
             set(i, v);
@@ -992,6 +1020,7 @@ struct core {
         native_wide_mask &= static_cast<u8>(~(1u << p));
         tag[p] = classify(v);
     }
+
     void set_raw(u32 i, value v, u8 t) { // FRSTOR trusts the incoming tag word, as the 387 does
         u32 p = (top + i) & 7;
         mmx_raw_mask &= static_cast<u8>(~(1u << p));
@@ -999,6 +1028,7 @@ struct core {
         else st[p] = v.x;
         tag[p] = t;
     }
+
     void set_raw_x80(u32 i, floatx80 v, u8 t) {
         const u32 p = (top + i) & 7;
         // The data field remains architectural even with an empty tag, for example after EMMS.
@@ -1022,16 +1052,19 @@ struct core {
             st_f[p] = static_cast<f32>(st_d[p]);
         }
     }
+
     void release(u32 i) {
         const u32 p = (top + i) & 7;
         tag[p] = TAG_empty;
         retire_width(p);
     }
+
     void pop() {
         tag[top] = TAG_empty;
         retire_width(top);
         top = (top + 1) & 7;
     }
+
     void exchange_checked(u32 i) {
         bool e0 = empty(0), ei = empty(i);
         if (!e0 && !ei) {
@@ -1293,6 +1326,7 @@ struct core {
         if ((v & 0x7F800000u) == 0 && (v & 0x7FFFFFu) != 0) raise(SW_DE);
         return from_f32(v);
     }
+
     value from_f64_note(u64 v) {
         if ((v & 0x7FF0000000000000ULL) == 0 && (v & 0xFFFFFFFFFFFFFULL) != 0) raise(SW_DE);
         return from_f64(v);
@@ -1310,6 +1344,7 @@ struct core {
         fold();
         return xv(r);
     }
+
     value from_f64(u64 v) {
         if (mode == 2) return dv(native_f64(v));
         const u32 exponent = static_cast<u32>((v >> 52) & 0x7FF);
@@ -1322,6 +1357,7 @@ struct core {
         fold();
         return xv(r);
     }
+
     value from_i32(i32 v) const { return mode == 2 ? dv(static_cast<f64>(v)) : xv(exact_from_i64(v)); }
     value from_i64(i64 v) {
         if (mode != 2) return xv(exact_from_i64(v));
@@ -1355,6 +1391,7 @@ struct core {
         fold();
         return r;
     }
+
     u64 to_f64(value v) {
         if (mode == 2) {
             sw &= ~static_cast<u16>(SW_C1);
@@ -1652,6 +1689,7 @@ struct core {
         return mode == 2 ? std::fabs(v.d) >= 0x1p63
                          : (v.x.high & 0x7FFF) >= 16383 + 63;
     }
+
     // A NaN operand is the result, quieted, with IE only for an SNaN; the result is exact,
     // so no PE.
     [[nodiscard]] bool nan_operands(floatx80 a, floatx80 b, floatx80 &r) {
@@ -1660,6 +1698,7 @@ struct core {
         r = pick_nan(a, b);
         return true;
     }
+
     // FSIN/FCOS/FSINCOS/FPTAN: a NaN is its own result; an infinity is an invalid operation,
     // giving the indefinite, SDM vol. 1, table 8-10. C2 is clear.
     [[nodiscard]] bool trig_special(floatx80 v, floatx80 &r) {

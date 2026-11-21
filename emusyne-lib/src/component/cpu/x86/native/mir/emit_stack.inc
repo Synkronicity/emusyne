@@ -3,20 +3,24 @@
         e.req |= wide ? C::NSM_SS32 : C::NSM_SS16;
         return wide;
     }
+
     static void stack_offset(ectx &e, MIR_reg_t dst, i64 delta = 0) {
         e.e3(MIR_ADDS, e.r(dst), e.r(e.GR(4)), e.i(delta));
         if (!stack32(e)) e.e2(MIR_UEXT16, e.r(dst), e.r(dst));
     }
+
     static void stack_commit(ectx &e, MIR_reg_t value) {
         if (stack32(e)) e.set32(4, value);
         else e.set16(4, value);
     }
+
     static void emit_stack_push(ectx &e, MIR_reg_t valr, u32 size) {
         e.pin(4);
         stack_offset(e, e.tea, -static_cast<i64>(size));
         mem_write(e, SEG_SS, e.tea, size, valr, SK_CACHED);
         stack_commit(e, e.tea);
     }
+
     static void emit_stack_pop(ectx &e, MIR_reg_t dst, u32 size) {
         e.pin(4);
         stack_offset(e, e.tea);
@@ -24,9 +28,11 @@
         stack_offset(e, e.tea, size);
         stack_commit(e, e.tea);
     }
+
     static void emit_push32v(ectx &e, MIR_reg_t valr) {
         emit_stack_push(e, valr, 4);
     }
+
     static void emit_pop32(ectx &e, MIR_reg_t dst) {
         emit_stack_pop(e, dst, 4);
     }

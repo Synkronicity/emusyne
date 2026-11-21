@@ -56,6 +56,7 @@
         if (++run.count == checked_demotion_run)
             cpu->native_queue_checked_demotion(reinterpret_cast<uintptr_t>(site));
     }
+
     static void forget_checked_ram(C *cpu, const u32 *site) {
         auto &run = static_cast<state *>(cpu->native_state)->checked_ram_runs[checked_ram_slot(site)];
         if (run.site == site) run.count = 0;

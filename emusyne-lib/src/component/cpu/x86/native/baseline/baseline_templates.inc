@@ -74,6 +74,7 @@
         cpu->native_settle_prefix = prefix;
         cpu->fault(Vector);
     }
+
     template<u8 Vector>
     [[noreturn]] static void baseline_raise_string_fault(
         C *cpu, cell_t *cell, u32 prefix, u32 guest_eip) {
@@ -86,6 +87,7 @@
         cpu->native_settle_prefix = prefix;
         cpu->fault(Vector);
     }
+
     template<u32 Segment>
     static void baseline_segment_load(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip,
                                       u32 selector) {
@@ -99,6 +101,7 @@
         cpu->executing_cell = nullptr;
         cpu->virtual_end() = cpu->virtual_end() || virtual_end;
     }
+
     // Port I/O in V86, or CPL above IOPL in protected mode: the TSS permission-bitmap walk,
     // which raises #GP or #PF.
     template<u32 Bytes, bool Write, bool Checked>
@@ -128,6 +131,7 @@
             else return cpu->io_r32(address);
         }
     }
+
     template<u32 Bytes>
     static void baseline_io_permission(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip,
                                        u32 port, u32) {
@@ -141,14 +145,17 @@
         cpu->executing_cell = nullptr;
         cpu->virtual_end() = cpu->virtual_end() || virtual_end;
     }
+
     template<bool Write, bool Checked>
     static u64 baseline_port_service(u32 bytes) {
         return bytes == 1 ? reinterpret_cast<u64>(&baseline_port_io<1, Write, Checked>)
              : bytes == 2  ? reinterpret_cast<u64>(&baseline_port_io<2, Write, Checked>)
                           : reinterpret_cast<u64>(&baseline_port_io<4, Write, Checked>);
     }
+
     // CLTS clears CR0.TS.
     static void baseline_mask_refresh(C *cpu) { cpu->native_mask_refresh(); }
+
     template<u32 N>
     static void baseline_write_control(C *cpu, cell_t *cell, u32, u32 guest_eip, u32 value) {
         cpu->regs.EIP = guest_eip + cell->length;
@@ -156,10 +163,12 @@
         else if constexpr (N == 3) cpu->write_cr3(value);
         else cpu->write_cr4(value);
     }
+
     static void baseline_invlpg(C *cpu, cell_t *cell, u32, u32 guest_eip, u32 linear) {
         cpu->regs.EIP = guest_eip + cell->length;
         cpu->invalidate_tlb(linear);
     }
+
     // DR7 or its DR5 alias.
     static void baseline_write_dr7(C *cpu, cell_t *, u32, u32, u32 value) {
         if (value & 0xFFu)
@@ -167,6 +176,7 @@
                            "compares addresses against DR0-DR3: it will never fire", value);
         cpu->regs.DR7 = value;
     }
+
     template<u16 Code>
     static void baseline_far(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip, u32 target,
                              u32 selector) {
@@ -178,6 +188,7 @@
         cpu->far_service(*cell, Code, target, static_cast<u16>(selector));
         cpu->executing_cell = nullptr;
     }
+
     // LLDT/LTR/VERR/VERW/LAR/LSL: descriptor-table walks that can raise #GP, #NP or #PF.
     template<u8 Op2, u32 Sub>
     static void baseline_descriptor(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip,
@@ -194,6 +205,7 @@
         cpu->virtual_end() = cpu->virtual_end() || virtual_end;
         cpu->regs.EIP = guest_eip + cell->length;
     }
+
     // FWAIT with an unmasked exception pending: #MF, or FERR# toward IRQ 13 with CR0.NE clear.
     static void baseline_fpu_error(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip, u32) {
         const bool virtual_end = cpu->virtual_end();
@@ -207,6 +219,7 @@
         cpu->virtual_end() = cpu->virtual_end() || virtual_end;
         cpu->regs.EIP = guest_eip + cell->length;
     }
+
     // RDPMC, with its CR4.PCE and counter-index #GP.
     static void baseline_rdpmc(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip, u32) {
         const bool virtual_end = cpu->virtual_end();
@@ -220,6 +233,7 @@
         cpu->virtual_end() = cpu->virtual_end() || virtual_end;
         cpu->regs.EIP = guest_eip + cell->length;
     }
+
     template<bool Exit>
     static void baseline_sysenter(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip, u32, u32) {
         cpu->prepare_direct_ci_exception(*cell);
@@ -230,6 +244,7 @@
         cpu->sysenter_instruction(Exit);
         cpu->executing_cell = nullptr;
     }
+
     static void baseline_hypercall(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip, u32 fn) {
         cpu->prepare_direct_ci_exception(*cell);
         cpu->regs.EIP = guest_eip;
@@ -242,6 +257,7 @@
         if (!cpu->hypercall || !cpu->call_hypercall(static_cast<u8>(fn)))
             cpu->fault(6);
     }
+
     // RDMSR/WRMSR over EDX:EAX/ECX; an unknown or read-only index raises #GP.
     template<bool Write>
     static void baseline_msr(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip, u32) {
@@ -294,16 +310,19 @@
             default: return {};
         }
     }
+
     static void baseline_popf_service(C *cpu) {
         cpu->native_mask_refresh();
         if (C::traits::isa386 && cpu->regs.F.RF) cpu->rf_pending_clear = true;
         cpu->request_pending_interrupt_boundary();
     }
+
     static void baseline_deferred_fetch(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip,
                                         typename C::host_dispatch_owner *owner, u32 index) {
         cpu->native_deferred_fetch(*cell, prefix, guest_eip,
                                    __atomic_load_n(&owner->owner, __ATOMIC_ACQUIRE), index);
     }
+
     static void baseline_x87_exact(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip,
                                    u64 operand, u32 bytes, u64) {
         auto *st = static_cast<state *>(cpu->native_state);
@@ -313,6 +332,7 @@
                             (reg ? 8u | (cell->modrm & 7u) : 0u)]++;
         cpu->native_x87_exact(*cell, prefix, guest_eip, operand, bytes);
     }
+
     static u64 baseline_service(C *cpu, native_block *artifact, u32 site, u32 eip_base,
                                 u64 operand, u32 bytes, u64 operand_high) {
         const auto &service = artifact->service_sites[site];
@@ -322,6 +342,7 @@
                         operand, bytes, operand_high);
         return u64{service.gate_cycles} << 32 | service.next_offset;
     }
+
     static void baseline_simd_exact(C *cpu, cell_t *cell, u32 prefix, u32 guest_eip,
                                     u64 operand, u32 bytes, u64 operand_high) {
         auto *st = static_cast<state *>(cpu->native_state);
@@ -332,7 +353,9 @@
         cpu->native_simd_exact(*cell, prefix, guest_eip, operand, operand_high, bytes);
         cpu->fpu.apply_sse_rounding(cpu->mxcsr >> 13);
     }
+
     static void baseline_irq_boundary(C *cpu) { cpu->request_pending_interrupt_boundary(); }
+
     // The next instruction starts beyond CS's limit: #GP at that boundary.
     static void baseline_post_fetch_fault(C *cpu, cell_t *cell, u32 prefix, u32 next_eip) {
         cpu->prepare_direct_ci_exception(*cell);
@@ -2024,6 +2047,7 @@
                     library.error.c_str());
         return library.valid;
     }
+
     // A function-local static of a class template is a weak definition, which Mach-O cannot
     // zero-fill.
     static const baseline_template_library &baseline_templates(
@@ -2274,6 +2298,7 @@
                (cell.opcode == 0xff && cell.has_modrm &&
                 (((cell.modrm >> 3) & 7) == 2 || ((cell.modrm >> 3) & 7) == 4));
     }
+
     // A 16-bit transfer wraps IP.
     static bool baseline_within_cs_pin(const native_block &artifact) {
         const u64 start = artifact.dbg_eip, pin = artifact.cs_pin_limit;

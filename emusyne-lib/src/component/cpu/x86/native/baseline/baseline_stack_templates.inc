@@ -8,6 +8,7 @@
                                    .offset = tail, .reg = ret});
                 return define_outlined(body, words, patches, recovery, cold);
             };
+
             // The stack offset becomes SP for a 16-bit SS, then SS's limit check, #SS, and base
             // give the linear address.
             const auto stack_address = [&](std::vector<u32> &words,
@@ -29,6 +30,7 @@
                                    .scale_log2 = 3});
                 words.push_back(0x8b20414au | (offset << 16)); // add x10,x10,wOffset,uxtw
             };
+
             const auto stack_pointer = [&](std::vector<u32> &words,
                 std::vector<native_ci::patch> &patches, bool push, u32 bytes,
                 u64 stack = P_STACK) {
@@ -41,6 +43,7 @@
                                    .initial_bits = 4});
                 stack_address(words, patches, push, bytes);
             };
+
             // The stack register: all of it with SS32, SP alone with a 16-bit SS.
             const auto stack_commit = [&](std::vector<u32> &words,
                 std::vector<native_ci::patch> &patches, u64 stack = P_STACK) {
@@ -55,6 +58,7 @@
                                        .offset = at, .parameter_id = P_SS_WIDTH,
                                        .initial_bits = 31});
             };
+
             const auto stack_source = [&](std::vector<u32> &words,
                 std::vector<native_ci::patch> &patches, u32 bits, u32 target) {
                 const size_t at = words.size() * sizeof(u32);
@@ -66,6 +70,7 @@
                         : native_ci::patch_kind::a64_rm,
                     .offset = at, .parameter_id = P_SOURCE});
             };
+
             const auto stack_immediate = [&](std::vector<u32> &words,
                 std::vector<native_ci::patch> &patches, u64 parameter, u32 target) {
                 const size_t at = words.size() * sizeof(u32);
@@ -76,10 +81,12 @@
                                    .offset = at, .parameter_id = parameter,
                                    .reg = static_cast<u8>(target)});
             };
+
             const auto stack_pc = [&](std::vector<u32> &words,
                 std::vector<native_ci::patch> &patches, u32 source) {
                 words.push_back(a64_rr(0x2a000000u, 20, 31, source));
             };
+
             const auto return_address_value = [&]() -> native_ci::memory_access {
                 if (segmented) return {.base = {10}, .value_register = {11}};
                 return {.base = {10}, .constant = {0, P_FALLTHROUGH}, .constant_value = true};
@@ -397,6 +404,7 @@
                                        [has_base][has_index][scale],
                                     words, patches, recovery)) return;
                 }
+
             for (u32 width = 0; width < 2; ++width)
                 for (u32 address16 = 0; address16 < 2; ++address16)
                     for (u32 has_base = 0; has_base < 2; ++has_base)
@@ -461,6 +469,7 @@
                     if (!stack_seal(near_indirect_reg[call][width],
                                     words, patches, recovery, cold)) return;
                 }
+
             for (u32 call = 0; call < 2; ++call)
                 for (u32 width = 0; width < 2; ++width)
                     for (u32 direct = 0; direct < 2; ++direct)

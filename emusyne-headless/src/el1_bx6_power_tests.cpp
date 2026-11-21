@@ -31,24 +31,29 @@ struct fixture {
         pc.io_write32(0xcf8, 0x80000000u | (u32{device} << 11) |
                                    (u32{function} << 8) | (register_index & 0xfcu));
     }
+
     void pci_write(u8 register_index, u8 value) {
         select_pci(pm_device, pm_function, register_index);
         pc.io_write8(static_cast<u16>(0xcfc + (register_index & 3)), value);
     }
+
     u8 pci_read(u8 register_index) {
         select_pci(pm_device, pm_function, register_index);
         return pc.io_read8(static_cast<u16>(0xcfc + (register_index & 3)));
     }
+
     void base(u16 requested) {
         pci_write(0x40, static_cast<u8>(requested | 0x3f));
         pci_write(0x41, static_cast<u8>(requested >> 8));
         pci_write(0x42, 0xff);
         pci_write(0x43, 0xff);
     }
+
     void enable(u16 requested) {
         base(requested);
         pci_write(0x80, 1); // PMIOSE, independent of the function's PCI IOSE bit.
     }
+
     void fresh() {
         pc.reset();
         check(!pc.guest_power_off, "reset clears the previous power-off request");

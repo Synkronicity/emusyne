@@ -62,6 +62,7 @@ struct fixture {
             std::fprintf(stderr, "EL1 GeForce3: %s\n", description);
         }
     }
+
     void crtc(u8 index, u8 value) {
         pc.io_write8(0x3d4, index);
         pc.io_write8(0x3d5, value);

@@ -61,11 +61,13 @@
             return nb->checked_memory ||
                 checked_write_cell(nb->checked_memory_cells, nb->ci_cell(k));
         }
+
         bool raw_read_active() const { return raw_read && !checked_read_active(); }
         bool checked_write_active() const {
             if (checked_read_active() || nb->checked_write_all) return true;
             return checked_write_cell(nb->checked_write_cells, nb->ci_cell(k));
         }
+
         bool raw_write_active() const { return raw_write && !checked_write_active(); }
         void begin_self_write_watch() {
             if (self_write_check_pending) return;
@@ -90,6 +92,7 @@
 #endif
             return flags_out && k < ncells ? flags_out[k] : 0x3f;
         }
+
         u8 fault_live_flags() const {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (st->diagnostics.verify_fault_pins) return 0x3f;
@@ -117,6 +120,7 @@
             for (u32 n = 0; n < 8; ++n)
                 e2(MIR_DMOV, r(mmx[n].v), m(MIR_T_D, L->fmmx + n * 8, cpu));
         }
+
         void region_mmx_model(bool ready) {
             for (u32 n = 0; n < 8; ++n) {
                 mmx[n].valid = true;
@@ -166,23 +170,28 @@
             sse_cr4_checked = false;
             sse_gates_valid = 0;
         }
+
         void xmm_forget() {
             for (u32 n = 0; n < 8; ++n) xmm_valid[n] = xmm_dirty[n] = false;
             sse_forget();
         }
+
         MIR_op_t xmm_bank_op(u32 n) {
             return MIR_new_mem_op(mc, MIR_T_V128, L->xmm + static_cast<i64>(n) * 16, cpu, 0, 1);
         }
+
         u8 xmm_dirty_mask() const {
             u8 mask = 0;
             for (u32 n = 0; n < 8; ++n) mask |= static_cast<u8>(xmm_dirty[n] << n);
             return mask;
         }
+
         void xmm_note_write() {
             if (xmm_entry_k == k) return;
             xmm_entry_k = k;
             xmm_entry_dirty = xmm_dirty_mask();
         }
+
         void xmm_spill(bool keep) {
             for (u32 n = 0; n < 8; ++n) {
                 if (!xmm_dirty[n]) continue;
@@ -191,6 +200,7 @@
                 if (!keep) xmm_dirty[n] = false;
             }
         }
+
         void xmm_spill_exit(u32 index) {
             const u8 dirty = index == k && xmm_entry_k == k ? xmm_entry_dirty : xmm_dirty_mask();
             for (u32 n = 0; n < 8; ++n)
@@ -199,10 +209,12 @@
                     xmm_bank_written = true;
                 }
         }
+
         void xmm_reload() {
             for (u32 n = 0; n < 8; ++n)
                 if (xmm_valid[n]) put(MIR_new_insn(mc, MIR_VMOV, r(xmm_v[n]), xmm_bank_op(n)));
         }
+
         void xmm_join(ectx &arm) {
             for (u32 n = 0; n < 8; ++n) {
                 if (!xmm_v[n]) xmm_v[n] = arm.xmm_v[n];
@@ -287,6 +299,7 @@
         u32 next_offset() const {
             return nb->region ? nb->region->sites[k].next_offset : offs[k + 1];
         }
+
         MIR_op_t r(MIR_reg_t x) { return MIR_new_reg_op(mc, x); }
         MIR_op_t i(i64 v) { return MIR_new_int_op(mc, v); }
         MIR_op_t m(MIR_type_t t, i64 disp, MIR_reg_t base) {
@@ -297,9 +310,11 @@
             }
             return op;
         }
+
         MIR_op_t mi(MIR_type_t t, i64 disp, MIR_reg_t base, MIR_reg_t index) {
             return MIR_new_mem_op(mc, t, disp, base, index, 1);
         }
+
         void put(MIR_insn_t in) {
 #if X86_JIT_X64_PIN
             if (in->code == MIR_JRET) {
@@ -400,12 +415,14 @@
             }
             return greg[idx];
         }
+
         void pin(u32 idx) { (void)GR(idx); }
         bool write_through(u32 idx) const { return st->write_through_mask & (1u << idx); }
         void gwt(u32 idx) {
             if (write_through(idx))
                 e2(MIR_MOV, m(MIR_T_I32, L->reg[idx], cpu), r(greg[idx]));
         }
+
         void gwt_partial(u32 idx) { gwt(idx); }
         // On aarch64, 32-bit instructions zero-extend.
         void set32(u32 idx, MIR_reg_t src) {
@@ -414,12 +431,14 @@
             gdirty[idx] = true;
             gwt(idx);
         }
+
         void set32_sx(u32 idx, MIR_reg_t src) {
             gload[idx] = true;
             e2(MIR_MOV, r(greg[idx]), r(src));
             gdirty[idx] = true;
             gwt(idx);
         }
+
         void set16(u32 idx, MIR_reg_t src) {
             MIR_reg_t old = GR(idx);
 #if defined(__aarch64__)
@@ -433,6 +452,7 @@
             gdirty[idx] = true;
             gwt_partial(idx);
         }
+
         void set8(u32 r8, MIR_reg_t src) { // hardware reg8 order: 0-3 low byte, 4-7 high byte
             const u32 idx = r8 & 3;
             MIR_reg_t old = GR(idx);
@@ -453,6 +473,7 @@
             gdirty[idx] = true;
             gwt_partial(idx);
         }
+
         MIR_reg_t get8(u32 r8, MIR_reg_t dst) {
             if (r8 < 4) {
                 e3(MIR_AND, r(dst), r(GR(r8)), i(0xFF));
@@ -462,6 +483,7 @@
             }
             return dst;
         }
+
         MIR_reg_t get16(u32 idx, MIR_reg_t dst) {
             e3(MIR_AND, r(dst), r(GR(idx)), i(0xFFFF));
             return dst;
@@ -476,16 +498,19 @@
             if (off == L->f_of) return 5;
             return -1;
         }
+
         static constexpr i32 fnzcv_shift(i32 n) {
             // CF, PF, AF, ZF, SF, OF
             constexpr i32 shifts[6] = {29, -1, -1, 30, 31, 28};
             return shifts[n];
         }
+
         static constexpr i32 faux_shift(i32 n) { return n == 1 ? 0 : n == 2 ? 8 : -1; }
         i64 foff(i32 n) const {
             const i64 offs6[6] = {L->f_cf, L->f_pf, L->f_af, L->f_zf, L->f_sf, L->f_of};
             return offs6[n];
         }
+
         void fload_all(bool load_nzcv = true, bool load_aux = true) {
 #if X86_JIT_FLAG_NZCV
             if (load_nzcv) e2(MIR_MOV, r(freg[0]), m(MIR_T_U32, L->f_nzcv, cpu));
@@ -494,6 +519,7 @@
             for (i32 n = 0; n < 6; n++) e2(MIR_MOV, r(freg[n]), m(MIR_T_U8, foff(n), cpu));
 #endif
         }
+
         void aux_pack(MIR_reg_t dst) {
 #if X86_JIT_FLAG_NZCV
             e3(MIR_XOR, r(faux_tmp), r(freg[3]), r(freg[4]));
@@ -504,6 +530,7 @@
 #else
 #endif
         }
+
         void aux_unpack(MIR_reg_t src) {
 #if X86_JIT_FLAG_NZCV
             e2(MIR_MOV, r(freg[3]), r(src));
@@ -513,6 +540,7 @@
 #else
 #endif
         }
+
         void import_loaded_nzcv_to_pstate() {
 #if X86_JIT_FLAG_NZCV && X86_JIT_NZCV_CFG
             put(MIR_new_insn(mc, MIR_PSTATE_SET, r(freg[2]), r(freg[0])));
@@ -533,6 +561,7 @@
             e3(MIR_ADD, r(diag_val), r(diag_val), i(static_cast<i64>(delta)));
             e2(MIR_MOV, dm(), r(diag_val));
         }
+
         void stats_bump(u64 *ctr, u64 delta = 1) {
             if (!st->stats || !delta) return;
             e2(MIR_MOV, r(diag_addr), i(reinterpret_cast<i64>(ctr)));
@@ -541,6 +570,7 @@
             e3(MIR_ADD, r(diag_val), r(diag_val), i(static_cast<i64>(delta)));
             e2(MIR_MOV, dm(), r(diag_val));
         }
+
         void flag_census_bump(u64 *ctr, u64 delta = 1) {
             if (!st->flag_census || !delta) return;
             e2(MIR_MOV, r(diag_addr), i(reinterpret_cast<i64>(ctr)));
@@ -549,6 +579,7 @@
             e3(MIR_ADD, r(diag_val), r(diag_val), i(static_cast<i64>(delta)));
             e2(MIR_MOV, dm(), r(diag_val));
         }
+
         void div_census_bump(u64 *ctr) {
             if (!st->div_census) return;
             e2(MIR_MOV, r(diag_addr), i(reinterpret_cast<i64>(ctr)));
@@ -643,6 +674,7 @@
             e2(MIR_MOV, r(dst), r(freg[n]));
 #endif
         }
+
         void ldf_bit(i64 off, MIR_reg_t dst) {
             ldf(off, dst);
 #if !X86_JIT_FLAG_NZCV
@@ -654,6 +686,7 @@
             }
 #endif
         }
+
         void stf(i64 off, MIR_reg_t src) {
             const i32 n = fidx(off);
             if (n < 0) { e2(MIR_MOV, m(MIR_T_U8, off, cpu), r(src)); return; }
@@ -683,6 +716,7 @@
 #endif
             fwritten |= 1u << n;
         }
+
         void stf_imm(i64 off, i64 v) {
             const i32 n = fidx(off);
             if (n < 0) {
@@ -721,12 +755,14 @@
                 if (!write_through(n) && (n < X86_JIT_REGPIN_COUNT || gdirty[n]))
                     e2(MIR_MOV, m(MIR_T_I32, L->reg[n], cpu), r(greg[n]));
         }
+
         void flush_gregs() {
             for (u32 n = X86_JIT_REGPIN_COUNT; n < 8; n++)
                 if (!write_through(n) && gdirty[n])
                     e2(MIR_MOV, m(MIR_T_I32, L->reg[n], cpu), r(greg[n]));
             for (u32 n = 0; n < 8; n++) gdirty[n] = false;
         }
+
         void reload_after_exec_cell() {
             for (u32 n = 0; n < X86_JIT_REGPIN_COUNT; n++) {
                 e2(MIR_MOV, r(greg[n]), m(MIR_T_I32, L->reg[n], cpu));
@@ -742,6 +778,7 @@
             e2(MIR_MOV, r(tfn), i(0));
             e2(MIR_MOV, m(MIR_T_U8, L->gpr_pins_live, cpu), r(tfn));
         }
+
         void gpr_pin_acquire() {
             e2(MIR_MOV, r(tfn), i(1));
             e2(MIR_MOV, m(MIR_T_U8, L->gpr_pins_live, cpu), r(tfn));

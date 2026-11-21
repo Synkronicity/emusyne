@@ -49,6 +49,7 @@ struct program {
         if (cond == 0xff) emit({0xe9}); else emit({0x0f, static_cast<u8>(0x80 | cond)});
         const u32 at = static_cast<u32>(bytes.size()); imm(0); return at;
     }
+
     void bind(u32 at, u32 target) { const i32 d = i32(target) - i32(at + 4); std::memcpy(bytes.data() + at, &d, 4); }
     void bind(u32 at) { bind(at, static_cast<u32>(bytes.size())); }
     void marker(u32 value) { emit({0xc7, 0x05}); imm(done); imm(value); }

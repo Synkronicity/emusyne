@@ -279,6 +279,7 @@ struct dispatch_suffix_dependency {
         l.push_back(this);
         linear_registered = true;
     }
+
     ~dispatch_suffix_dependency() {
         const auto remove = [this](auto &index, u32 key, size_t pos, bool physical_index) {
             auto found = index.find(key);
@@ -294,6 +295,7 @@ struct dispatch_suffix_dependency {
         if (physical_registered) remove(g_suffix_physical, physical, physical_pos, true);
         if (linear_registered) remove(g_suffix_linear, linear, linear_pos, false);
     }
+
     void invalidate() {
         proof->suffix_invalid = 1;
         __atomic_store_n(slot, validation, __ATOMIC_RELEASE);
@@ -569,6 +571,7 @@ static u32 g_zero_para{~0u};
 static constexpr u64 zero_view_bytes = 1ull << 32;
 static bool zero_excluded(u64 page) { return page == 0x7ffe0 || page == 0x7ffe8; }
 static bool zero_active() { return g_zero_view && g_mapping_backend.map; }
+
 template<class F> static void zero_ranges(u64 offset, u64 length, F &&fn) {
     const u64 end = std::min(offset + length, zero_view_bytes);
     for (u64 at = offset; at < end;) {

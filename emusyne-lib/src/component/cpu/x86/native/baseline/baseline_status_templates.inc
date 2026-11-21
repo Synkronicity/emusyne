@@ -59,6 +59,7 @@
                 if (!carry_control[operation].define_aarch64(
                         words, patches, no_recovery, error)) return;
             }
+
             for (u32 value = 0; value < 2; ++value) {
                 const std::array<u32, 3> words{
                     value ? 0x52800029u : 0x52800009u,
@@ -208,6 +209,7 @@
             const auto cmp_w = [](u32 rn, u32 imm) {
                 return 0x7100001fu | (imm << 10) | (rn << 5);
             };
+
             const auto cset_w = [](u32 rd, u32 inverted_condition) {
                 return 0x1a9f07e0u | (inverted_condition << 12) | rd;
             };
@@ -223,6 +225,7 @@
                 words.push_back(a64_rr(0x2a000000u, 6, 6, scratch, 30));
                 words.push_back(a64_rr(0x2a000000u, 12, result, af, 8));
             };
+
             for (u32 form = 0; form < 4; ++form) {
                 const bool subtract = form & 1;
                 const bool ascii = form >= 2;

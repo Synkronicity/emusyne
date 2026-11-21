@@ -51,11 +51,13 @@ struct machine {
         if (addr >= WINDOW) return OVER_MARK;
         return static_cast<machine *>(ptr)->mem[addr];
     }
+
     static void wr8(void *ptr, u32 addr, u8 val) {
         addr &= MEM_SIZE - 1;
         if (bus_owned(addr)) return; // device space: the store is swallowed
         static_cast<machine *>(ptr)->mem[addr] = val;
     }
+
     static u8 in8(void *, u16) { return 0xFF; }
     static void out8(void *, u16, u8) {}
 
@@ -68,6 +70,7 @@ struct machine {
         cpu.out8 = &machine::out8;
         if (fast) cpu.set_fast_ram(mem, WINDOW);
     }
+
     ~machine() { page_aligned_ram::release(mem); }
 
     void reset_real() {
@@ -109,6 +112,7 @@ struct width_machine {
         return m->mem[addr & (MEM_SIZE - 1)] |
                (static_cast<u16>(m->mem[(addr + 1) & (MEM_SIZE - 1)]) << 8);
     }
+
     static u32 rd32(void *ptr, u32 addr) {
         auto *m = self(ptr);
         m->read32_count++;
@@ -117,6 +121,7 @@ struct width_machine {
                (m->mem[(addr + 2) & (MEM_SIZE - 1)] << 16) |
                (static_cast<u32>(m->mem[(addr + 3) & (MEM_SIZE - 1)]) << 24);
     }
+
     static void wr8(void *ptr, u32 addr, u8 val) { self(ptr)->mem[addr & (MEM_SIZE - 1)] = val; }
     static void wr16(void *ptr, u32 addr, u16 val) {
         auto *m = self(ptr);
@@ -124,6 +129,7 @@ struct width_machine {
         m->mem[addr & (MEM_SIZE - 1)] = static_cast<u8>(val);
         m->mem[(addr + 1) & (MEM_SIZE - 1)] = static_cast<u8>(val >> 8);
     }
+
     static void wr32(void *ptr, u32 addr, u32 val) {
         auto *m = self(ptr);
         m->write32_count++;
@@ -132,6 +138,7 @@ struct width_machine {
         m->mem[(addr + 2) & (MEM_SIZE - 1)] = static_cast<u8>(val >> 16);
         m->mem[(addr + 3) & (MEM_SIZE - 1)] = static_cast<u8>(val >> 24);
     }
+
     static u8 in8(void *, u16) { return 0xFF; }
     static void out8(void *, u16, u8) {}
     static u32 in32(void *ptr, u16 port) {
@@ -140,6 +147,7 @@ struct width_machine {
         m->last_in_port = port;
         return 0xA1B2C3D4u;
     }
+
     static void out32(void *ptr, u16 port, u32 val) {
         auto *m = self(ptr);
         m->out32_count++;
@@ -156,6 +164,7 @@ struct width_machine {
         cpu.out8 = &out8; cpu.out32 = &out32;
         reset_flat();
     }
+
     ~width_machine() { page_aligned_ram::release(mem); }
 
     void reset_flat() {
@@ -239,6 +248,7 @@ static void s_hole_edge(X86::REGS &r, u8 *mem) {
 
 // Wholly inside the hole -- the window must decline and let the bus answer with HOLE_MARK.
 static void s_hole_inside(X86::REGS &r, u8 *) { r.EBX = 0xB8000; }
+
 // Straddle the top of the window.
 static void s_limit_edge(X86::REGS &r, u8 *mem) {
     r.EBX = WINDOW - 2;

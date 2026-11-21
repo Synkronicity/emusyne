@@ -28,11 +28,13 @@ struct emitter {
             if (part) code.push_back(0xf2800000u | (word << 21) | (part << 5) | reg);
         }
     }
+
     size_t placeholder() { const auto n = code.size(); code.push_back(0); return n; }
     void branch(size_t at, size_t to, uint32_t opcode) {
         const auto distance = static_cast<int32_t>(to) - static_cast<int32_t>(at);
         code[at] = opcode | ((static_cast<uint32_t>(distance) & 0x7ffffu) << 5);
     }
+
     void seed() {
 #if X86_CODE_HASH_PAIRED_CRC
         constant(16, UINT32_MAX); constant(23, UINT32_MAX);
@@ -40,10 +42,12 @@ struct emitter {
         constant(16, code_hashing::seed); constant(23, UINT64_C(1099511628211));
 #endif
     }
+
     void load(uint32_t opcode) {
         assert(load_count < 4);
         loads[load_count++] = code.size(); code.push_back(opcode);
     }
+
     void span(uint32_t pointer, uint32_t count) {
 #if X86_CODE_HASH_PAIRED_CRC
         code.push_back(0xf100201fu | (count << 5)); // cmp count,#8
@@ -70,6 +74,7 @@ struct emitter {
         branch(placeholder(), byte, 0x54000001u); // b.ne
         branch(empty, code.size(), 0xb4000000u | count); // cbz count
     }
+
     native_span_hash_code publish(MIR_context_t context) {
 #if X86_CODE_HASH_PAIRED_CRC
         code.push_back(0xaa178210u); // orr x16,x16,x23,lsl#32

@@ -1,4 +1,5 @@
     [[nodiscard]] u32 phys(u32 seg, u32 off) const { return (segd[seg].base + off) & traits::addr_mask; }
+
     [[gnu::visibility("hidden")]] void span_chk(u32 seg, u32 off, u32 size) {
         // 386: an access past the segment limit faults #SS via SS, else #GP.
         if (!traits::isa386) return;
@@ -20,6 +21,7 @@
             if ((size == 2 || size == 4 || size == 8) && (lin & (size - 1))) fault_err(17, 0);
         }
     }
+
     // The board's adapter hole, a PC's 640K-1MB adapter/BIOS/VGA space, is not DRAM.
     [[nodiscard]] u8 *ram_at(u32 p, u32 n) const {
         if (p >= fast_ram_limit || n > fast_ram_limit - p) return nullptr;
@@ -27,13 +29,16 @@
         if (pending_ram(p, n)) return nullptr;
         return fast_ram + p;
     }
+
     void invalidate_tlb_host_pages() {
         if (!tlb) return;
         for (u32 n = 0; n < 2048; n++) tlb[n].host_page = nullptr;
     }
+
     [[gnu::always_inline, nodiscard]] bool software_mmu_active() const {
         return software_mmu_enabled && traits::isa386 && (regs.CR0 & 0x80000000u);
     }
+
     template<bool AssumePaged = false, bool AssumeUser = false>
     [[gnu::always_inline, nodiscard]] u8 *software_mmu_at(
         u32 linear, u32 n, bool write, u32 *physical = nullptr, bool supervisor = false) {
@@ -80,11 +85,13 @@
         if (physical) *physical = entry.physical_page | offset;
         return entry.host_page + offset;
     }
+
     // A live TLB entry remains authoritative until invalidated, even if a guest edited its PTE.
     [[nodiscard]] bool can_translate_fetch(u32 linear) const {
         u32 physical;
         return probe_translate_fetch(linear, physical, true);
     }
+
     template<bool RamOnly = false>
     [[nodiscard]] bool probe_translate_fetch(u32 linear, u32 &physical,
                                               bool instruction_token = false) const {
@@ -123,6 +130,7 @@
         physical = backing_physical(pte & 0xFFFFF000u) | (linear & 0xFFFu);
         return (pte & 1) && (!user || (pde & pte & 4));
     }
+
     [[nodiscard]] u32 translate_fetch(u32 linear) {
         const u32 linear_page = linear & 0xFFFFF000u;
         if (!d.fetch_phys_valid || d.fetch_linear_page != linear_page) {
@@ -133,6 +141,7 @@
         }
         return d.fetch_physical_page | (linear & 0xFFFu);
     }
+
     [[gnu::always_inline, nodiscard]] const u8 *host_mmu_read_at(u32 linear, u32 n) const {
         if (!cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
@@ -142,6 +151,7 @@
 #endif
         return host_mmu_window + linear;
     }
+
     [[gnu::always_inline, nodiscard]] u8 *host_mmu_write_at(u32 linear, u32 n) const {
         if (!cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
@@ -151,9 +161,11 @@
 #endif
         return host_mmu_write_window + linear;
     }
+
     [[gnu::always_inline, nodiscard]] const u8 *host_mmu_raw_read_at(u32 linear) const {
         return host_mmu_window + linear;
     }
+
     [[gnu::always_inline, nodiscard]] u8 *host_mmu_raw_write_at(u32 linear) const {
         return host_mmu_write_window + linear;
     }
@@ -199,6 +211,7 @@
         out.host = window + linear;
         return out;
     }
+
     [[nodiscard]] u32 checked_data_xlate(u32 linear, u32 n, bool write) {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (native_lockstep && bus_ptr == this) return xlate(linear, write);
@@ -206,6 +219,7 @@
         const auto prepared = prepare_host_access(linear, n, write);
         return prepared.translated ? prepared.physical : xlate(linear, write);
     }
+
     [[gnu::always_inline, nodiscard]] const u8 *stack_host_read_at(u32 linear, u32 n) {
         if (!stack_cache_enabled) return host_mmu_read_at(linear, n);
         if (!cached_chain_host_mmu ||
@@ -223,6 +237,7 @@
         }
         return stack_cache_read_page + (linear & 0xFFFu);
     }
+
     [[gnu::always_inline, nodiscard]] u8 *stack_host_write_at(u32 linear, u32 n) {
         if (!stack_cache_enabled || !cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
@@ -238,15 +253,18 @@
         }
         return stack_cache_write_page + (linear & 0xFFFu);
     }
+
     [[gnu::always_inline, nodiscard]] u32 host_mmu_mapped_physical(u32 linear) const {
         std::atomic_signal_fence(std::memory_order_seq_cst);
         const u32 page =
             __atomic_load_n(&host_mmu_physical_page[linear >> 12], __ATOMIC_ACQUIRE) - 1;
         return (page << 12) | (linear & 0xFFFu);
     }
+
     [[gnu::always_inline]] void bump_code_page(u32 physical_page) {
         bump_code_page_span(physical_page << 12, 1u << 12);
     }
+
     [[gnu::always_inline]] static bool code_write_overlaps_owner_source(
         const decoded_block &owner, u32 physical, u32 size) {
         if (!size) return false;
@@ -280,6 +298,7 @@
             }
         return false;
     }
+
     template<bool instruction_write = true>
     [[gnu::always_inline]] void bump_code_page_span(u32 physical, u32 size) {
         if (!code_page_version) return;
@@ -402,6 +421,7 @@
         }
 #endif
     }
+
     void mark_code_page(u32 physical_page) {
         u32 &version = code_page_version[physical_page];
         const bool first_code = version == 0;
@@ -434,10 +454,12 @@
             }
         }
     }
+
     [[nodiscard]] bool one_page(u32 lin, u32 off, u32 n) const {
         return n && n - 1 <= 0xffffffffu - off &&
                succ(off, n - 1) == off + n - 1 && (lin & 0xFFFu) <= 0x1000u - n;
     }
+
     // SS.B, not the instruction's address-size prefix, controls stack-pointer wrapping.
     [[nodiscard]] static bool one_linear_page(u32 lin, u32 off, u32 n) {
         return n && n - 1 <= 0xffffffffu - off && (lin & 0xFFFu) <= 0x1000u - n;
@@ -472,6 +494,7 @@
 #endif
         if (block_boundary) block_boundary(bus_ptr);
     }
+
     void write_cr4(u32 value) {
         constexpr u32 implemented = 4u | (traits::isa_pse ? 0x10u : 0u) |
             (traits::isa686 ? 0x100u : 0u) | (traits::isa_fxsr ? 0x200u : 0u) |
@@ -490,6 +513,7 @@
             virtual_end() = true;
         }
     }
+
     void write_cr0(u32 value) {
         const bool paging_changed = (regs.CR0 ^ value) & 0x80000000u;
 #if defined(PC_MEMORY_TIMING)
@@ -505,6 +529,7 @@
         if (paging_changed) flush_tlb();
         if (paging_changed && block_boundary) block_boundary(bus_ptr);
     }
+
     void flush_tlb(bool discard_all = false) {
         if (tlb) memset(tlb.get(), 0, sizeof(tlb_entry) * 2048);
         if (discard_all && host_mmu_flush_all) host_mmu_flush_all(bus_ptr);
@@ -515,6 +540,7 @@
         invalidate_fetch_a_cache(discard_all || host_mmu_context_token == 0);
         native_ret_sp = 0;
     }
+
     void invalidate_tlb(u32 lin) {
         bool host_done = false;
 #if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
@@ -570,6 +596,7 @@
         native_ret_sp = 0;
         if (block_boundary) block_boundary(bus_ptr);
     }
+
     [[nodiscard]] u32 peek_phys32(u32 a) const {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (native_lockstep && bus_ptr == this)
@@ -584,6 +611,7 @@
         return b0 | (static_cast<u32>(b1) << 8) | (static_cast<u32>(b2) << 16) |
                (static_cast<u32>(b3) << 24);
     }
+
     // page-table walk uses physical addresses, never re-translated
     [[nodiscard]] u32 rd_phys32(u32 a) {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
@@ -593,6 +621,7 @@
             return r[0] | (r[1] << 8) | (r[2] << 16) | (static_cast<u32>(r[3]) << 24);
         return phys_r32(a);
     }
+
     template<bool instruction_write>
     void wr_phys8_origin(u32 a, u8 v) {
 #if defined(PC_MEMORY_TIMING)
@@ -613,6 +642,7 @@
         else write8(bus_ptr, a, v);
         if (host_mmu_internal_write) host_mmu_internal_write(bus_ptr, a, false);
     }
+
     void wr_phys8(u32 a, u8 v) { wr_phys8_origin<true>(a, v); }
     void wr_fetch_accessed8(u32 a, u8 v) { wr_phys8_origin<false>(a, v); }
     // #PF: CR2 = faulting linear address; error code bits = P(present) | W(write) | U(user).
@@ -689,6 +719,7 @@
         }
         return physical_page | (lin & 0xFFFu);
     }
+
     // linear -> physical. Identity unless CR0.PG.
     u32 xlate(u32 lin, bool write, bool supervisor = false) {
         const bool paging = traits::isa386 && (regs.CR0 & 0x80000000u);
@@ -735,6 +766,7 @@
         }
         return walk_xlate<1>(lin, write, supervisor);
     }
+
     u32 reuse_xlate_for_write(u32 lin, u32 physical) {
         if (!traits::isa386 || !(regs.CR0 & 0x80000000u)) return physical;
         const u8 effective_cpl = effective_access_cpl();

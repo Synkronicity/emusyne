@@ -274,12 +274,14 @@
     static u8 ins_probe_in8(void *, u16) { return u8(++ins_probe_reads); }
     static u16 ins_probe_in16(void *, u16) { return u16(++ins_probe_reads); }
     static u32 ins_probe_in32(void *, u16) { return ++ins_probe_reads; }
+
     static bool ins_probe(void *opaque, uint64_t address, el1::fault_context &context) {
         // A raw mapping/code-page bailout after IN would replay an irreversible
         // device read. Catch that unsafe access rather than letting this test
         // crash or silently repair the alias and conceal the missing preflight.
         longjmp(ins_probe_escape, 1);
     }
+
     static bool direct_ins_preflight(core<V> &cpu, u8 *mem, u64 &cases) {
         constexpr u32 bytes = 0x20000, destination = 0xA080;
         auto *window = el1_test_memory::anonymous(bytes, PROT_NONE);

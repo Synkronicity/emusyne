@@ -17,6 +17,7 @@
                 }
                 words.push_back(0x12001000u | (output << 5) | output); // and #31
             };
+
             const auto append_shift_result = [&](
                     std::vector<u32> &words, u32 operation, u32 bits) {
                 if (operation == 0 || operation == 1) { // ROL/ROR
@@ -71,6 +72,7 @@
                         words.push_back(a64_ubfx_w(11, 11, 0, bits));
                 }
             };
+
             const auto append_shift_flags = [&](
                     std::vector<u32> &words, u32 operation, u32 bits) {
                 if (operation <= 3) {
@@ -289,6 +291,7 @@
                     words.push_back(a64_ubfx_x(11, 11, 0, 16));
                 }
             };
+
             const auto append_dshift_flags = [&](
                     std::vector<u32> &words, bool left, u32 bits) {
                 if (left) {

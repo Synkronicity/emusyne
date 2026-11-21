@@ -86,6 +86,7 @@ struct host_dispatch_validation_chain {
     host_dispatch_validation_chain(host_dispatch_validation_chain &&other) noexcept {
         *this = std::move(other);
     }
+
     host_dispatch_validation_chain &operator=(host_dispatch_validation_chain &&other) noexcept {
         if (this == &other) return *this;
         clear();
@@ -94,6 +95,7 @@ struct host_dispatch_validation_chain {
         for (auto *p = first; p; p = p->next) p->chain = this;
         return *this;
     }
+
     void clear() { while (first) first->detach(); }
     ~host_dispatch_validation_chain() { clear(); }
 };

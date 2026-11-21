@@ -30,6 +30,7 @@ struct api {
     decltype(&WakeAllConditionVariable) wake_all = resolve<decltype(wake_all)>("WakeAllConditionVariable");
 };
 api &native() { static api functions; return functions; }
+
 int invoke(void *, void *opaque) noexcept {
     auto &r = *static_cast<request *>(opaque);
     auto &a = native();
@@ -58,6 +59,7 @@ void dispatch(request &r) {
 
 void WINAPI acquire(PSRWLOCK lock) { request r{operation::acquire, lock}; dispatch(r); }
 void WINAPI release(PSRWLOCK lock) { request r{operation::release, lock}; dispatch(r); }
+
 BOOLEAN WINAPI try_acquire(PSRWLOCK lock) {
     request r{operation::try_acquire, lock}; dispatch(r); return r.result != FALSE;
 }

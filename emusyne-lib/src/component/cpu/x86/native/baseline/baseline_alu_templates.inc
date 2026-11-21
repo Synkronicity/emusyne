@@ -10,6 +10,7 @@
                     .offset = at, .parameter_id = parameter,
                     .initial_bits = static_cast<u8>(initial)});
             };
+
             const auto append_imul_immediate = [&](
                     std::vector<u32> &words, std::vector<native_ci::patch> &patches) {
                 const size_t at = words.size() * sizeof(u32);
@@ -18,6 +19,7 @@
                 patches.push_back({.kind = native_ci::patch_kind::constant64,
                     .offset = at, .parameter_id = P_IMMEDIATE, .reg = 10});
             };
+
             const auto append_imul_product = [&](
                     std::vector<u32> &words, u32 bits) {
                 words.push_back(a64_rr(0x9b207c00u, 11, 9, 10)); // smull x11,w9,w10
@@ -30,6 +32,7 @@
                 }
                 words.push_back(0x1a9f07e9u); // cset w9,ne
             };
+
             const auto append_imul_flags = [&](
                     std::vector<u32> &words, u32 bits,
                     bool signed_multiply = true) {
@@ -160,6 +163,7 @@
                 set_internal_cb(words, zero, words.size(), 9, false);
                 return first_visible;
             };
+
             for (u32 reverse = 0; reverse < 2; ++reverse) {
                 for (u32 width = 0; width < 2; ++width) {
                     const u32 bits = width == 0 ? 16 : 32;
@@ -394,6 +398,7 @@
                 words.push_back(a64_ubfx_w(
                     10, 10, 0, bits == 16 ? 4 : 5));
             };
+
             const auto append_bt_body = [&](
                     std::vector<u32> &words,
                     std::vector<native_ci::patch> &patches,
@@ -413,6 +418,7 @@
                 words.push_back(a64_bfi_x(6, 10, 29, 1));
                 return flag;
             };
+
             for (u32 operation = 0; operation < 4; ++operation) {
                 for (u32 width = 0; width < 2; ++width) {
                     const u32 bits = width == 0 ? 16 : 32;
@@ -622,6 +628,7 @@
                         P_DESTINATION, 2, bits, false);
                 }
             };
+
             for (u32 signed_multiply = 0; signed_multiply < 2; ++signed_multiply) {
                 for (u32 width = 0; width < 3; ++width) {
                     const u32 bits = width == 0 ? 8 : width == 1 ? 16 : 32;
@@ -789,6 +796,7 @@
                     .offset = tail, .reg = ret});
                 return mutation;
             };
+
             const auto append_div_narrow = [&](
                     std::vector<u32> &words, std::vector<native_ci::patch> &patches,
                     outlined_code &cold, u32 bits, bool region) {
@@ -831,6 +839,7 @@
                     .offset = tail, .reg = ret});
                 return mutation;
             };
+
             for (u32 sign = 0; sign < 2; ++sign) {
                 for (u32 region = 0; region < 2; ++region) {
                     for (u32 source_high = 0; source_high < 2; ++source_high) {

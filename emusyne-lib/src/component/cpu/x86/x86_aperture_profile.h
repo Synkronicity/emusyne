@@ -19,6 +19,7 @@ class aperture_profile {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()) .count();
     }
+
     static std::shared_ptr<std::FILE> open(const char *path) {
         static std::mutex mutex;
         static std::map<std::string, std::weak_ptr<std::FILE>> streams;
@@ -38,15 +39,18 @@ class aperture_profile {
         slot = result;
         return result;
     }
+
 public:
     aperture_profile(const char *path, const void *cpu)
         : stream(open(path)), file(stream.get()), owner(reinterpret_cast<std::uintptr_t>(cpu)) {
     }
+
     ~aperture_profile() {
         if (!file) return;
         std::fprintf(file, "%llu,%llx,end,%u\n", (unsigned long long)now(),
                      (unsigned long long)owner, previous);
     }
+
     [[gnu::noinline]] void select(unsigned domain) {
         if (previous == domain || rows > 5000000) return;
         previous = domain;

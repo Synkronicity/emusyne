@@ -6,26 +6,34 @@
     static bool sse_promoted_cell(const ectx &e, u32 k) {
         return checked_write_cell(e.nb->sse_exact_cells, e.nb->ci_cell(k));
     }
+
     static bool sse_exact_cell(const ectx &e, u32 k) { return e.st->sse_exact_arms || sse_promoted_cell(e, k); }
+
     static void sse_cold_exit(ectx &e, native_block *nb, u32 k) {
         e.e2(MIR_MOV, e.r(e.t0), e.i(1));
         e.e2(MIR_MOV, e.m(MIR_T_U8, e.L->sse_cold_exit, e.cpu), e.r(e.t0));
         emit_indexed_ci_bail(e, nb, k);
     }
+
     static MIR_reg_t v128_temp(ectx &e, const char *) { return e.temp(MIR_T_V128); }
     static MIR_reg_t v128_int(ectx &e, const char *) { return e.temp(MIR_T_I64); }
+
     static void vop(ectx &e, MIR_insn_code_t code, MIR_reg_t d) {
         e.put(MIR_new_insn(e.mc, code, e.r(d)));
     }
+
     static void vop(ectx &e, MIR_insn_code_t code, MIR_reg_t d, MIR_reg_t a) {
         e.put(MIR_new_insn(e.mc, code, e.r(d), e.r(a)));
     }
+
     static void vop(ectx &e, MIR_insn_code_t code, MIR_reg_t d, MIR_reg_t a, MIR_reg_t b) {
         e.put(MIR_new_insn(e.mc, code, e.r(d), e.r(a), e.r(b)));
     }
+
     static void vopi(ectx &e, MIR_insn_code_t code, MIR_reg_t d, MIR_reg_t a, i64 imm) {
         e.put(MIR_new_insn(e.mc, code, e.r(d), e.r(a), e.i(imm)));
     }
+
     static MIR_reg_t xmm_home(ectx &e, u32 n) {
         if (!e.xmm_v[n]) {
             char name[16];
@@ -34,7 +42,9 @@
         }
         return e.xmm_v[n];
     }
+
     static MIR_op_t xmm_bank(ectx &e, u32 n) { return e.xmm_bank_op(n); }
+
     static MIR_reg_t xmm_read(ectx &e, u32 n) {
         n &= 7;
         const auto v = xmm_home(e, n);
@@ -44,6 +54,7 @@
         }
         return v;
     }
+
     static void xmm_write(ectx &e, u32 n, MIR_reg_t value) {
         n &= 7;
         const auto v = xmm_home(e, n);
@@ -52,9 +63,11 @@
         e.xmm_valid[n] = true;
         e.xmm_dirty[n] = true;
     }
+
     static void xmm_homes(ectx &e) {
         for (u32 n = 0; n < 8; ++n) xmm_home(e, n);
     }
+
     static MIR_reg_t v128_address(ectx &e, const cell_t &c) {
         emit_ea(e, c);
         if (!c.asize32) e.e2(MIR_UEXT16, e.r(e.tea), e.r(e.tea));
@@ -62,6 +75,7 @@
         e.e2(MIR_MOV, e.r(address), e.r(e.tea));
         return address;
     }
+
     // A 32-bit lane value AArch64's MOVI encodes: imm8 shifted left by 0, 8, 16 or 24, or by 8 or 16
     // with ones shifted in (MVNI encodes the inverses).
     static bool v128_movi_lane(u32 v) {
@@ -70,6 +84,7 @@
             if (!(v & ~(0xffu << s))) return true;
         return false;
     }
+
     static MIR_reg_t v128_splat(ectx &e, u32 lane, const char *name) {
         const auto v = v128_temp(e, name);
         if (v128_movi_lane(lane) || v128_movi_lane(~lane)) {
@@ -81,11 +96,13 @@
         vop(e, MIR_VDUP32, v, bits);
         return v;
     }
+
     static MIR_reg_t v128_load(ectx &e, const cell_t &c, u32 bytes, MIR_label_t rare, bool aligned) {
         const auto address = v128_address(e, c);
         if (aligned) sse_alignment(e, c, address, 15, rare);
         return v128_read(e, c, address, bytes);
     }
+
     static MIR_reg_t v128_read(ectx &e, const cell_t &c, MIR_reg_t address, u32 bytes) {
         const auto lo = v128_int(e, "load_lo");
         mem_read(e, ea_seg(c), address, bytes == 4 ? 4 : 8, lo, SK_CACHED);
@@ -100,6 +117,7 @@
         if (hi != MIR_NON_VAR) vop(e, MIR_VINSHI64, v, v, hi);
         return v;
     }
+
     // All 16 bytes in one host store: a store that faults on either page changes neither, on the
     // M4 and the Quest's A78C.
     static void v128_store_raw(ectx &e, u32 seg, MIR_reg_t address, MIR_reg_t v) {
@@ -122,6 +140,7 @@
         e.place(Lslow);
         emit_memory_slow_exit(e, Ldone, true);
     }
+
     static void v128_store(ectx &e, const cell_t &c, MIR_reg_t v, u32 bytes, MIR_label_t rare,
                            bool aligned, bool high = false) {
         const auto address = v128_address(e, c);
@@ -226,16 +245,19 @@
         e.sse_gates_valid |= static_cast<u16>(1u << needs);
         return bad;
     }
+
     // PE: once set it stays set.
     static u32 v128_arithmetic_needs(const ectx &e) {
         return V128_PE | (e.sse_fast ? V128_MASKED : 0u) | V128_RC;
     }
+
     static MIR_reg_t v128_zero_lanes(ectx &e, MIR_reg_t v, MIR_reg_t zero) {
         const auto w = v128_temp(e, "zero_w");
         vopi(e, MIR_VSHL32I, w, v, 1);
         vop(e, MIR_VCMEQ32, w, w, zero);
         return w;
     }
+
     // zero, or normal and below `below` in magnitude: with w = bits << 1, w == 0, or
     // 2^24 <= w < below << 1.
     static void v128_input(ectx &e, MIR_reg_t ok, MIR_reg_t v, MIR_reg_t zero,
@@ -264,6 +286,7 @@
         }
         vop(e, MIR_VAND, ok, ok, t);
     }
+
     // FCMEQ would signal Invalid on a signaling NaN; a NaN being bits << 1 above 0xff000000.
     static void v128_ordered(ectx &e, MIR_reg_t ok, MIR_reg_t v, bool scalar = false) {
         const auto t = v128_temp(e, "ordered");
@@ -277,6 +300,7 @@
         vop(e, MIR_VFCMEQ32, t, v, v);
         vop(e, MIR_VAND, ok, ok, t);
     }
+
     // x86's reciprocals raise no exception.
     static MIR_reg_t v128_reciprocal_operand(ectx &e, u8 op, MIR_reg_t ok, MIR_reg_t src, MIR_reg_t zero,
                                              MIR_reg_t one) {
@@ -291,6 +315,7 @@
         e.put(MIR_new_insn(e.mc, MIR_VBSL, e.r(operand), e.r(ok), e.r(src), e.r(one)));
         return operand;
     }
+
     // CMPPS's UNORD: either operand is a NaN.
     static void v128_unordered(ectx &e, MIR_reg_t d, MIR_reg_t a, MIR_reg_t b) {
         const auto t = v128_temp(e, "unordered"), ones = v128_temp(e, "unordered_ones");
@@ -300,6 +325,7 @@
         vop(e, MIR_VCMEQ32, ones, t, t);
         vop(e, MIR_VXOR, d, d, ones);
     }
+
     static void v128_test(ectx &e, MIR_reg_t ok, MIR_reg_t gate, MIR_label_t rare,
                           bool low_lane = false) {
         if (ok == MIR_NON_VAR) {
@@ -317,6 +343,7 @@
         if (gate != MIR_NON_VAR) e.e3(MIR_OR, e.r(m), e.r(m), e.r(gate));
         e.br(MIR_BNE, rare, e.r(m), e.i(0));
     }
+
     // SHUFPS x, x, 00/55/AA/FF, the broadcast of one register's lane, is two ZIPs of it with itself:
     // ZIP1 or ZIP2 doubles the low or high pair, the second picks the lane.
     static MIR_reg_t v128_shuffle(ectx &e, MIR_reg_t dst, MIR_reg_t src, u32 sel, const char *name) {
@@ -331,11 +358,13 @@
         }
         return result;
     }
+
     static MIR_reg_t v128_low_lane(ectx &e, MIR_reg_t dst, MIR_reg_t result) {
         const auto merged = v128_temp(e, "scalar");
         e.put(MIR_new_insn(e.mc, MIR_VINSV32, e.r(merged), e.r(dst), e.r(result), e.i(0)));
         return merged;
     }
+
     // ADDPS/ADDSS, MULPS/MULSS, SUBPS/SUBSS, DIVPS/DIVSS: a scalar form computes lane 0 alone and
     // keeps the destination's others.
     static MIR_insn_code_t v128_arith_code(u8 op, bool scalar) {
@@ -598,11 +627,13 @@
             default: return false;
         }
     }
+
     static bool sse_run_tested(const cell_t &c) {
         const u8 op = c.opcode2;
         return op == 0x51 || op == 0x52 || op == 0x53 || op == 0x58 || op == 0x59 || op == 0x5c ||
                op == 0x5d || op == 0x5e || op == 0x5f || op == 0xc2;
     }
+
     static bool emit_sse_run(ectx &e, native_block *nb) {
         if (!e.st->sse_v128 || !e.st->sse_runs_enabled || nb->snap_x87mode < 1 ||
             nb->checked_memory || nb->checked_write_all)

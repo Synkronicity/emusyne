@@ -11,6 +11,7 @@
 
 namespace {
 void put32(PC::core &pc,u32 a,u32 v) { std::memcpy(pc.ram_at(a),&v,4); }
+
 // Run to `cycles` from now. The WHP CPU's clock follows host time, so a run can overshoot its
 // budget (the first entry's setup charges ~14M cycles); run_for_cycles carries that as debt and
 // skips the later short runs. A tagged deadline event runs to an absolute time instead.

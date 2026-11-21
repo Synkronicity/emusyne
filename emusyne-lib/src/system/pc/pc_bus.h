@@ -154,6 +154,7 @@ struct cpu_dispatch {
         }
         std::abort();
     }
+
     template<typename Fn> void visit_bank(Fn &&fn) {
 #if PC_PENTIUM_CPUS
         if (pentium_kind(selected)) {
@@ -165,6 +166,7 @@ struct cpu_dispatch {
         fn(early.cpu8086); fn(early.cpu286); fn(early.cpu386); fn(early.cpu486);
 #endif
     }
+
     [[nodiscard]] u8 *checkpoint_page() {
 #if PC_PENTIUM_CPUS
         u8 *const page = selected == cpu_kind::i80586 ? pentium.checkpoint586
@@ -200,9 +202,11 @@ struct cpu_dispatch {
     void set_native_el1_direct_read(bool enabled) {
         visit([enabled](auto &cpu) { cpu.set_native_el1_direct_read(enabled); });
     }
+
     bool host_mmu_translate(u32 linear, bool write, u32 &physical) {
         return visit([&](auto &cpu) { return cpu.host_mmu_translate(linear, write, physical); });
     }
+
     [[noreturn]] void host_mmu_bail() {
         visit([](auto &cpu) { cpu.host_mmu_bail(); });
         __builtin_unreachable();
@@ -218,48 +222,60 @@ struct cpu_dispatch {
     void select_bus_access() {
         visit([](auto &cpu) { cpu.template select_bus_access<do_debug>(); });
     }
+
     bool peek_translate(u32 lin, u32 &phys_out) {
         return visit([&](auto &cpu) { return cpu.peek_translate(lin, phys_out); });
     }
+
     void reset() { visit([](auto &cpu) { cpu.reset(); }); }
     void request_reset() { visit([](auto &cpu) { cpu.request_reset(); }); }
     bool reset_requested() {
         return visit([](auto &cpu) { return cpu.reset_requested(); });
     }
+
     bool service_requested_reset() {
         return visit([](auto &cpu) { return cpu.service_requested_reset(); });
     }
+
     u32 step() { return visit([](auto &cpu) { return cpu.step(); }); }
     u32 step_unchecked() { return visit([](auto &cpu) { return cpu.step_unchecked(); }); }
     template<bool do_debug> requires(do_debug)
     u32 debugger_step_unchecked(u64 *scheduler_cycles = nullptr) {
         return visit([=](auto &cpu) { return cpu.debugger_step_unchecked(scheduler_cycles); });
     }
+
     void run(u64 *master_cycles, const i64 *next_event,
                                   u64 fallback_deadline) {
         visit([=](auto &cpu) { cpu.run(master_cycles, next_event, fallback_deadline); });
     }
+
     void idle_until(u64 *master_cycles, u64 deadline) {
         visit([=](auto &cpu) { cpu.idle_until(master_cycles, deadline); });
     }
+
     u32 step_unchecked_no_interrupt() {
         return visit([](auto &cpu) { return cpu.step_unchecked_no_interrupt(); });
     }
+
     bool service_pending_interrupt() {
         return visit([](auto &cpu) { return cpu.service_pending_interrupt(); });
     }
+
     void begin_scheduler_slice(u64 *master_cycles, const i64 *next_event,
                                u64 fallback_deadline) {
         visit([=](auto &cpu) {
             cpu.begin_scheduler_slice(master_cycles, next_event, fallback_deadline);
         });
     }
+
     void end_scheduler_slice() {
         visit([](auto &cpu) { cpu.end_scheduler_slice(); });
     }
+
     [[nodiscard]] u32 virtual_block_instruction_limit() {
         return visit([](auto &cpu) { return cpu.virtual_block_instruction_limit(); });
     }
+
     u32 run_virtual_block(u64 *master_cycles, const i64 *next_event,
                                                u64 fallback_deadline,
                                                u32 max_instructions) {
@@ -268,6 +284,7 @@ struct cpu_dispatch {
                                          fallback_deadline, max_instructions);
         });
     }
+
     u32 finish_fault_step() { return visit([](auto &cpu) { return cpu.finish_fault_step(); }); }
     [[nodiscard]] u32 settle_virtual_block_escape(u32 current_cycles,
                                                   bool include_current) {
@@ -275,30 +292,37 @@ struct cpu_dispatch {
             return cpu.settle_virtual_block_escape(current_cycles, include_current);
         });
     }
+
     [[nodiscard]] u32 interrupted_step_cycles() {
         return visit([](auto &cpu) { return cpu.interrupted_step_cycles(); });
     }
+
     void begin_virtual_block() { visit([](auto &cpu) { cpu.begin_virtual_block(); }); }
     void end_virtual_block() { visit([](auto &cpu) { cpu.end_virtual_block(); }); }
     void code_was_written(u32 physical, u32 size) {
         visit([=](auto &cpu) { cpu.code_was_written(physical, size); });
     }
+
     [[nodiscard]] bool ends_virtual_block() {
         return visit([](auto &cpu) { return cpu.ends_virtual_block(); });
     }
+
     X86::fault_jmp_context &fault_context() {
         return visit([](auto &cpu) -> X86::fault_jmp_context & { return cpu.fault_context(); });
     }
+
     X86::REGS &regs() { return visit([](auto &cpu) -> X86::REGS & { return cpu.regs; }); }
     X86::native_hypercall_area &hypercall_acceleration() {
         return visit([](auto &cpu) -> X86::native_hypercall_area & {
             return cpu.hypercall_acceleration;
         });
     }
+
     [[nodiscard]] u32 cs_base() { return visit([](auto &cpu) { return cpu.cs_base(); }); }
     [[nodiscard]] u32 ss_base() {
         return visit([](auto &cpu) { return cpu.segd[X86::SEG_SS].base; });
     }
+
     [[nodiscard]] bool halted() { return visit([](auto &cpu) { return cpu.halted; }); }
     [[nodiscard]] bool pin_intr() { return visit([](auto &cpu) { return cpu.pin_INTR; }); }
     [[nodiscard]] bool pin_nmi() { return visit([](auto &cpu) { return cpu.pin_NMI; }); }
@@ -310,9 +334,11 @@ struct cpu_dispatch {
     [[nodiscard]] bool ci_profile_enabled() {
         return visit([](auto &cpu) { return cpu.ci_profile_enabled(); });
     }
+
     void add_ci_profile_host_ns(u64 ns) {
         visit([ns](auto &cpu) { cpu.add_ci_profile_host_ns(ns); });
     }
+
     void dump_ci_profile() { visit([](auto &cpu) { cpu.dump_ci_profile(); }); }
 
 #endif
@@ -325,11 +351,13 @@ struct cpu_dispatch {
     void pause_native_compile_frame() {
         visit([](auto &cpu) { cpu.pause_ctrans_frame(); });
     }
+
     void set_ad_fifo(std::vector<X86::ad_write> *f) { visit([f](auto &cpu) { cpu.ad_fifo = f; }); }
 #endif
     void set_irq_record(std::vector<X86::irq_event> *f) {
         visit([f](auto &cpu) { cpu.irq_record = f; });
     }
+
     void set_irq_replay(const std::vector<X86::irq_event> *f) {
         visit([f](auto &cpu) {
             cpu.irq_replay = f;
@@ -337,33 +365,40 @@ struct cpu_dispatch {
             cpu.irq_replay_mismatch = 0;
         });
     }
+
     bool irq_replaying() { return visit([](auto &cpu) { return cpu.irq_replaying(); }); }
     u64 replay_next_cyc() { return visit([](auto &cpu) { return cpu.replay_next_cyc(); }); }
     size_t irq_replay_consumed() {
         return visit([](auto &cpu) { return cpu.irq_replay_pos; });
     }
+
     u64 irq_replay_mismatches() {
         return visit([](auto &cpu) { return cpu.irq_replay_mismatch; });
     }
+
     std::pair<u8, u8> irq_replay_first_mismatch() {
         return visit([](auto &cpu) {
             return std::pair<u8, u8>{cpu.irq_replay_bad_got, cpu.irq_replay_bad_expected};
         });
     }
+
     void set_io_record(std::vector<X86::io_event> *f) {
         visit([f](auto &cpu) { cpu.io_record = f; });
     }
+
     void set_io_replay(const std::vector<X86::io_event> *f) {
         visit([f](auto &cpu) {
             cpu.io_replay = f; cpu.io_replay_pos = 0; cpu.io_underrun = false; cpu.io_mismatch = 0;
             cpu.io_bad_seen = false;
         });
     }
+
     u64 io_mismatch() { return visit([](auto &cpu) { return cpu.io_mismatch; }); }
     bool io_underrun() { return visit([](auto &cpu) { return cpu.io_underrun; }); }
     size_t io_replay_consumed() {
         return visit([](auto &cpu) { return cpu.io_replay_pos; });
     }
+
     void io_first_mismatch(char *buf, size_t n) {
         visit([buf, n](auto &cpu) {
             if (!cpu.io_bad_seen) { snprintf(buf, n, "(underrun only)"); return; }
@@ -530,6 +565,7 @@ struct core : jsm_system {
     [[nodiscard]] bool dynamic_ready() const {
         return clock.dynamic && clock.host.ready();
     }
+
     template<class Registers>
     u64 dynamic_timer_interrupt(u64 host_pc, u64 counter_now, bool generated_code,
                                const Registers &registers) {

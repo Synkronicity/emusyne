@@ -31,6 +31,7 @@ void x86_native_jit<V>::emit_x64_x87_ownership(x64::pinned_integer_artifact &a, 
 #else
 #endif
     }
+
 template<variants V>
 void *x86_native_jit<V>::make_x64_flags_entry(MIR_context_t mc, state *st, void *target, bool indirect,
                                       bool native_flags) {

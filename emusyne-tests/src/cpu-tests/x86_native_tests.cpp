@@ -129,9 +129,11 @@ template<variants V> struct x86_region_test_access {
         u8 bytes[8];
         cpu.read_desc(selector, bytes);
     }
+
     static void set_decode_limit(core<V> &cpu, u32 limit) {
         cpu.cached_decode_instruction_limit = limit;
     }
+
     static bool baseline_cfg_live_install(core<V> &cpu, u8 *mem) {
         static const u8 code[]{
             0xB8,0x00,0x00,0x00,0x00, // mov eax,0
@@ -315,6 +317,7 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return ok;
     }
+
     // A copied body proven against the CS limit pin carries the pin's generation bit. When the guest
     // lowers its CS limit (Thief: to 0x8003CFFF), the pin moves a generation on and that bit is never
     // admitted again: the body must retire at its owner's next CI entry and the owner compile again
@@ -411,9 +414,11 @@ template<variants V> struct x86_region_test_access {
         if(owner) {cpu.native_attach(*owner);cpu.native_note_entry(*owner);}
         cpu.end_virtual_block();return owner;
     }
+
     static void *para_owner_artifact(void *owner) {
         return owner?static_cast<typename core<V>::decoded_block *>(owner)->native:nullptr;
     }
+
     // A CI instruction whose host access faulted and was repaired resumes with its decode state:
     // a REP string in flight, a pending TF trap and an interrupt-frame access CPL survive.
     static bool ci_fault_resume_keeps_decode(core<V> &cpu, unsigned &bad) {
@@ -428,6 +433,7 @@ template<variants V> struct x86_region_test_access {
         bad += cpu.d.access_cpl != 0; bad += cpu.d.cyc != 1234;
         return true;
     }
+
     // Every instruction site of every current native owner becomes a checked-memory site, as a
     // faulting access makes it one at a time.
     static u32 promote_all_checked(core<V> &cpu) {
@@ -440,6 +446,7 @@ template<variants V> struct x86_region_test_access {
                 if(owner->instruction_slot(cell)) {cpu.native_promote_checked_memory_site(*owner,cell);++sites;}
         return sites;
     }
+
     static bool para_checked_site(core<V> &cpu,bool promote,u32 cell=0) {
         if(promote) {
             cpu.regs.EIP=0x100;cpu.begin_virtual_block();cpu.compile_pending_cached_block();
@@ -450,6 +457,7 @@ template<variants V> struct x86_region_test_access {
         for(unsigned n=0;n<2048;++n)cpu.tlb[n].user_tag=0;
         return true;
     }
+
     static bool promote_published_entry(core<V> &cpu, u32 eip, bool whole) {
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         auto **slots = static_cast<void **>(cpu.native_host_dispatch_aperture);
@@ -464,9 +472,11 @@ template<variants V> struct x86_region_test_access {
         return false;
 #endif
     }
+
     static u32 source_version(core<V> &cpu, u32 physical) {
         return cpu.code_page_version[physical >> 12];
     }
+
     static bool para_fault_publish(core<V> &cpu,u64 pc,const u64 *gpr,u64 flags,unsigned &bad,
                                    const void *fxsave=nullptr) {
         typename core<V>::native_fault_site_info site{};
@@ -624,6 +634,7 @@ template<variants V> struct x86_region_test_access {
         rf_clear_before_successor = !cpu->regs.F.RF && !cpu->rf_pending_clear;
         [[clang::musttail]] return rf_probe_next(cpu, cell);
     }
+
     static bool reflected_rf_resume(core<V> &cpu, u8 *mem, bool prefix, bool nonflat,
                                     bool guest_fault) {
         constexpr u32 entry = 0x1000;
@@ -724,6 +735,7 @@ template<variants V> struct x86_region_test_access {
             cpu->advance_decoded_eip(end[-1].length);
         }
     }
+
     static void direct_test_entry(core<V> &cpu, typename core<V>::decoded_cell *cell) {
         cpu.begin_ci_clock(cpu.cached_chain_master_cycles);
         // An isolated body still has the same owner-entry PC convention as a
@@ -1379,6 +1391,7 @@ template<variants V> struct x86_region_test_access {
         // Keep the tail installed for each subsequent raw ring-3 retry.
         cpu.host_mmu_bail();
     }
+
     static bool cfg_fault(void *, uint64_t address, el1::fault_context &context) {
         const size_t page = static_cast<size_t>(getpagesize());
         const uintptr_t data = reinterpret_cast<uintptr_t>(cfg_fault_window) +
@@ -1663,10 +1676,12 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return ok;
     }
+
     static void warm_checked_range(core<V> &cpu, u32 start, u32 size) {
         for (u32 offset = 0; offset < size; offset += 4096)
             (void)cpu.xlate(start + offset, true);
     }
+
     static cfg_result execute_cfg(core<V> &cpu, const region::snapshot &source,
                                    u64 deadline, bool native, bool zero_cycles = false,
                                    u32 fault_mode = 0, bool write = false,
@@ -1955,6 +1970,7 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return out;
     }
+
     static bool native_unknown_width_store(core<V> &cpu, u8 *mem,
                                             const region::snapshot &source, bool cfg, u64 &cases) {
         const u32 entry = cpu.regs.EIP, top = cpu.fpu.top;
@@ -2062,6 +2078,7 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return ok;
     }
+
     static bool linear_helper_clock_reconstruction(core<V> &cpu, u32 start) {
         for (const auto &[key, owner] : cpu.persistent_current) {
             (void)key;
@@ -2097,6 +2114,7 @@ template<variants V> struct x86_region_test_access {
         printf("FAIL linear-helper-clock: no compiled linear owner\n");
         return false;
     }
+
     static bool signal_source_write(core<V> &cpu, u32 start) {
 #if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
         for (const auto &[key, owner] : cpu.persistent_current) {
@@ -2130,12 +2148,14 @@ template<variants V> struct x86_region_test_access {
         return true;
 #endif
     }
+
     static void poison_legacy_write_spans(core<V> &cpu) {
         cpu.native_checked_write_source_start[0] = 0xabc001;
         cpu.native_checked_write_source_start[1] = 0xabc002;
         cpu.native_checked_write_source_end[0] = 0xdef001;
         cpu.native_checked_write_source_end[1] = 0xdef002;
     }
+
     static bool rearm_is_not_byte_validation(core<V> &cpu, u8 *ram) {
         cpu.begin_virtual_block();
         cpu.compile_pending_cached_block();
@@ -2151,6 +2171,7 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return result == core<V>::cached_block_stale;
     }
+
     static void revoke_test_fetch_proof(core<V> &cpu) {
         cpu.invalidate_fetch_a_cache();
     }
@@ -2191,12 +2212,14 @@ template<variants V> struct x86_region_test_access {
         cpu.native_executing = saved_native;
         return ok;
     }
+
     static bool legacy_write_spans_untouched(const core<V> &cpu) {
         return cpu.native_checked_write_source_start[0] == 0xabc001 &&
                cpu.native_checked_write_source_start[1] == 0xabc002 &&
                cpu.native_checked_write_source_end[0] == 0xdef001 &&
                cpu.native_checked_write_source_end[1] == 0xdef002;
     }
+
     static void wide_decode_budget(core<V> &cpu, u32 instructions, u32 pages) {
         assert(cpu.persistent_current.empty());
         assert(instructions && instructions <= 4096 && pages >= 2 && pages <= 32);
@@ -2212,12 +2235,14 @@ template<variants V> struct x86_region_test_access {
             if (owner->start_linear == start) return {owner, owner->cells.data()};
         return {};
     }
+
     static bool production_region(const core<V> &cpu, u32 start) {
         for (const auto &[key, owner] : cpu.persistent_current)
             if (owner->start_linear == start)
                 return owner->region_data() && owner->region_data()->graph.blocks.size() > 1;
         return false;
     }
+
     static bool first_unit_instructions(const core<V> &cpu, u32 start, u32 count) {
         for (const auto &[key, owner] : cpu.persistent_current) {
             if (owner->start_linear != start) continue;
@@ -2227,6 +2252,7 @@ template<variants V> struct x86_region_test_access {
         }
         return false;
     }
+
     static bool instruction_count(core<V> &cpu, u32 start, u32 count) {
         for (const auto &[key, owner] : cpu.persistent_current) {
             (void)key;
@@ -2234,6 +2260,7 @@ template<variants V> struct x86_region_test_access {
         }
         return false;
     }
+
     static bool source_count(core<V> &cpu, u32 start, u32 pages) {
         for (const auto &[key, owner] : cpu.persistent_current) {
             (void)key;
@@ -2243,6 +2270,7 @@ template<variants V> struct x86_region_test_access {
         }
         return false;
     }
+
     static bool multi_source_ownership(core<V> &cpu, u8 *memory, u32 count, bool alias) {
         typename core<V>::decoded_block block;
         block.physical_start = block.start_linear = 0x40ff8;
@@ -2298,6 +2326,7 @@ template<variants V> struct x86_region_test_access {
 #endif
         return ok;
     }
+
     static std::array<bool, 3> fault_only_code_commit_policy(
         core<V> &cpu, u8 *memory, u32 source, u32 offsource) {
         typename core<V>::decoded_block active{};
@@ -2334,9 +2363,11 @@ template<variants V> struct x86_region_test_access {
         cpu.native_code_write_ci_resume_exit_after_retry = previous_exit;
         return {classified, off_committed, source_committed};
     }
+
     static u32 code_page_generation(const core<V> &cpu, u32 physical) {
         return cpu.code_page_version[physical >> 12];
     }
+
     static bool source_identity(core<V> &cpu, u32 start, u32 first, u32 second) {
         for (const auto &[key, owner] : cpu.persistent_current) {
             (void)key;
@@ -2821,6 +2852,7 @@ public:
                 }
         }
     }
+
     void invalidate(u32 physical_page) {
         invalidate_suffixes(physical_page, 0, true);
         if (physical_page >= PHYSICAL_PAGES ||
@@ -4225,10 +4257,12 @@ struct machine {
         addr &= MEM_SIZE - 1;
         return static_cast<machine *>(ptr)->mem[addr];
     }
+
     static void wr8(void *ptr, u32 addr, u8 val) {
         addr &= MEM_SIZE - 1;
         static_cast<machine *>(ptr)->mem[addr] = val;
     }
+
     static u8 in8(void *ptr, u16 port) {
         auto *m = static_cast<machine *>(ptr);
         m->port_reads++;
@@ -4239,6 +4273,7 @@ struct machine {
         }
         return 0xFF;
     }
+
     static void out8(void *ptr, u16 port, u8 value) {
         auto *m = static_cast<machine *>(ptr);
         m->port_writes++;
@@ -4250,9 +4285,11 @@ struct machine {
             m->cpu.refresh_scheduler_deadline(); // same queue-mutation seam as the PC scheduler
         }
     }
+
     static void interrupt_boundary(void *ptr) {
         static_cast<machine *>(ptr)->interrupt_boundaries++;
     }
+
     static bool hyper(void *ptr, u8 fn) {
         auto *m = static_cast<machine *>(ptr);
         m->hypercalls++;
@@ -4291,6 +4328,7 @@ struct machine {
         if (m->reset_on_hypercall) m->cpu.request_reset();
         return true;
     }
+
     static bool native_hypercall_plan(u8 fn, X86::native_hypercall_plan &plan) {
         if (fn == 0x5C) {
             plan = {};
@@ -4333,20 +4371,25 @@ struct machine {
             bank, linear, physical, entry, fallback,
             validation, byte_span, owner_version, owner_rearm, sources, source_count, validations);
     }
+
     static void invalidate_dispatch(void *ptr, u32 physical_page) {
         static_cast<machine *>(ptr)->dispatch.invalidate(physical_page);
     }
+
     static void code_write_dispatch(void *ptr, u32 physical, u32 size,
                                     u32 version, u8 phase) {
         static_cast<machine *>(ptr)->dispatch.code_write(
             physical, size, version, phase);
     }
+
     static bool invalidate_dispatch_bank(void *ptr, u8 bank) {
         return static_cast<machine *>(ptr)->dispatch.invalidate_bank(bank);
     }
+
     static void invalidate_all_dispatch(void *ptr) {
         static_cast<machine *>(ptr)->dispatch.invalidate_all();
     }
+
     static void reset_dispatch(void *ptr) {
         static_cast<machine *>(ptr)->dispatch.reset();
     }
@@ -6193,9 +6236,11 @@ struct simd_core_bench {
     static u8 rd8(void *ptr, u32 addr) {
         return static_cast<simd_core_bench *>(ptr)->mem[addr & 0x00FF'FFFFu];
     }
+
     static void wr8(void *ptr, u32 addr, u8 value) {
         static_cast<simd_core_bench *>(ptr)->mem[addr & 0x00FF'FFFFu] = value;
     }
+
     static u8 in8(void *, u16) { return 0xFF; }
     static void out8(void *, u16, u8) {}
 
@@ -6209,20 +6254,25 @@ struct simd_core_bench {
             bank, linear, physical, entry, fallback,
             validation, byte_span, owner_version, owner_rearm, sources, source_count, validations);
     }
+
     static void invalidate_dispatch(void *ptr, u32 physical_page) {
         static_cast<simd_core_bench *>(ptr)->dispatch.invalidate(physical_page);
     }
+
     static void code_write_dispatch(void *ptr, u32 physical, u32 size,
                                     u32 version, u8 phase) {
         static_cast<simd_core_bench *>(ptr)->dispatch.code_write(
             physical, size, version, phase);
     }
+
     static bool invalidate_dispatch_bank(void *ptr, u8 bank) {
         return static_cast<simd_core_bench *>(ptr)->dispatch.invalidate_bank(bank);
     }
+
     static void invalidate_all_dispatch(void *ptr) {
         static_cast<simd_core_bench *>(ptr)->dispatch.invalidate_all();
     }
+
     static void reset_dispatch(void *ptr) {
         static_cast<simd_core_bench *>(ptr)->dispatch.reset();
     }
@@ -9972,6 +10022,7 @@ struct bus_windows {
         }
         return false;
     }
+
     void install(machine &m, bool ram = false) {
         auto &c = m.cpu;
         held &h = each[used++];
@@ -9988,6 +10039,7 @@ struct bus_windows {
         c.native_mask_refresh();
         if (used == 1) el1_test_memory::push_handler(&fault, this);
     }
+
     ~bus_windows() {
         if (!used) return;
         el1_test_memory::pop_handler(&fault);
@@ -12372,6 +12424,7 @@ struct rng {
         s ^= s >> 27;
         return static_cast<u32>((s * 0x2545F4914F6CDD1Dull) >> 32);
     }
+
     u32 pick(u32 n) { return next() % n; }
 };
 
@@ -22723,6 +22776,7 @@ struct sse_exact_arms_scope {
         if (const char *value = getenv("PC_CI_SSE_EXACT_ARMS")) { had = true; saved = value; }
         setenv("PC_CI_SSE_EXACT_ARMS", "1", 1);
     }
+
     ~sse_exact_arms_scope() {
         if (had) setenv("PC_CI_SSE_EXACT_ARMS", saved.c_str(), 1);
         else unsetenv("PC_CI_SSE_EXACT_ARMS");
@@ -28116,10 +28170,12 @@ struct legacy_cached_task_machine {
         addr &= MEM_SIZE - 1;
         return m->mem[addr];
     }
+
     static void wr8(void *ptr, u32 addr, u8 value) {
         auto *m = static_cast<legacy_cached_task_machine *>(ptr);
         m->mem[addr & (MEM_SIZE - 1)] = value;
     }
+
     static u8 in8(void *, u16) { return 0xFF; }
     static void out8(void *, u16, u8) {}
     static void interrupt_boundary(void *ptr) {
@@ -28139,19 +28195,24 @@ struct legacy_cached_task_machine {
             bank, linear, physical, entry, fallback, validation, byte_span,
             owner_version, owner_rearm, sources, source_count, validations);
     }
+
     static void invalidate_dispatch(void *ptr, u32 page) {
         static_cast<legacy_cached_task_machine *>(ptr)->dispatch.invalidate(page);
     }
+
     static void code_write_dispatch(void *ptr, u32 physical, u32 size, u32 version, u8 phase) {
         static_cast<legacy_cached_task_machine *>(ptr)->dispatch.code_write(
             physical, size, version, phase);
     }
+
     static bool invalidate_dispatch_bank(void *ptr, u8 bank) {
         return static_cast<legacy_cached_task_machine *>(ptr)->dispatch.invalidate_bank(bank);
     }
+
     static void invalidate_all_dispatch(void *ptr) {
         static_cast<legacy_cached_task_machine *>(ptr)->dispatch.invalidate_all();
     }
+
     static void reset_dispatch(void *ptr) {
         static_cast<legacy_cached_task_machine *>(ptr)->dispatch.reset();
     }
@@ -28184,6 +28245,7 @@ struct legacy_cached_task_machine {
         }
 #endif
     }
+
     ~legacy_cached_task_machine() { page_aligned_ram::release(mem); }
 };
 
@@ -28719,27 +28781,34 @@ struct packed_mov_code {
         if (size == data.size()) std::abort();
         data[size++] = value;
     }
+
     void word(u16 value) {
         byte(static_cast<u8>(value));
         byte(static_cast<u8>(value >> 8));
     }
+
     void dword(u32 value) {
         word(static_cast<u16>(value));
         word(static_cast<u16>(value >> 16));
     }
+
     void mov_imm32(u8 reg, u32 value) {
         byte(static_cast<u8>(0xB8 + reg));
         dword(value);
     }
+
     void capture8(u32 address) {
         byte(0xA2); dword(address); // mov [abs32], al
     }
+
     void capture16(u32 address) {
         byte(0x66); byte(0xA3); dword(address); // mov [abs32], ax
     }
+
     void capture32(u32 address) {
         byte(0xA3); dword(address); // mov [abs32], eax
     }
+
     void finish(u32 gs_base) {
         // Keep the completion marker at physical SENTINEL even in the checked run, where GS has
         // a deliberately non-zero base.  32-bit segment addition wraps before paging.
@@ -29081,6 +29150,7 @@ struct packed_mov_leaf_observer_binding {
     explicit packed_mov_leaf_observer_binding(core<v80586> &target) : cpu(target) {
         cpu.set_cached_mov_leaf_observer(&state);
     }
+
     ~packed_mov_leaf_observer_binding() {
         cpu.set_cached_mov_leaf_observer(nullptr);
     }
@@ -29641,6 +29711,7 @@ struct cached_lea_program {
     void note_leaf(bool operand32, bool address32) {
         selected[operand32][address32]++;
     }
+
     void capture_reg(u8 reg, u32 value) {
         code.byte(0x89);
         code.byte(static_cast<u8>((reg << 3) | 5));

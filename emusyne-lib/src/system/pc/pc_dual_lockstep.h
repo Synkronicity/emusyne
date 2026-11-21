@@ -31,9 +31,11 @@ struct dual_lockstep {
     void record_port_read(uint16_t port, uint8_t size, uint32_t value, uint64_t cycle) {
         fifo.push_back({rec_kind::port_read, size, port, 0, value, cycle});
     }
+
     void record_irq_accept(uint8_t vector, uint32_t eip, uint64_t cycle) {
         fifo.push_back({rec_kind::irq_accept, vector, 0, eip, 0, cycle});
     }
+
     void record_device_write(uint32_t address, uint8_t size, uint32_t value, uint64_t cycle) {
         fifo.push_back({rec_kind::device_write, size, 0, address, value, cycle});
     }

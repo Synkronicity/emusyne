@@ -29,6 +29,7 @@ constexpr u32 handler=0x11000, data=0x12000, suffix=0x15000, stack=0x18000;
 struct state { PC::core *pc; u32 address; bool write; bool premap; bool async_probe; bool premap_supervisor; };
 void put32(PC::core &pc,u32 a,u32 v) { std::memcpy(pc.ram_at(a),&v,4); }
 u32 get32(PC::core &pc,u32 a) { u32 v; std::memcpy(&v,pc.ram_at(a),4); return v; }
+
 // Run to `cycles` from now. The WHP CPU's clock follows host time, so a run can overshoot its
 // budget; run_for_cycles carries that as debt and skips the later short runs. A tagged
 // deadline event runs to an absolute time instead.

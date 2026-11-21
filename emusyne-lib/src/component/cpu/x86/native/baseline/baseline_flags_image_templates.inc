@@ -6,6 +6,7 @@
                 patches.push_back({.kind = native_ci::patch_kind::a64_uimm12, .offset = at,
                                    .parameter_id = parameter, .scale_log2 = 0});
             };
+
             for (u32 o32 = 0; o32 < 2; ++o32) {
                 const u32 mask = o32 ? C::traits::eflags_mask32 : 0x7fd5u;
                 std::vector<u32> words{a64_ubfx_w(11, 6, 29, 1), 0x321f016bu}; // CF | 2
@@ -45,6 +46,7 @@
                     .memory = {.base = {10}, .value_register = {11}}}};
                 if (!stack_seal(pushf[o32], words, patches, recovery)) return;
             }
+
             for (u32 o32 = 0; o32 < 2; ++o32)
                 for (u32 iopl_locked = 0; iopl_locked < 2; ++iopl_locked)
                     for (u32 if_locked = 0; if_locked < 2; ++if_locked) {
@@ -108,6 +110,7 @@
                         if (!stack_seal(popf[o32][iopl_locked][if_locked],
                                         words, patches, recovery)) return;
                     }
+
             for (u32 o32 = 0; o32 < 2; ++o32) {
                 // PUSHA: ESP and every GPR stay at entry until all eight stores succeed,
                 // and completed stores survive a later fault.
@@ -155,6 +158,7 @@
                 if (!define_memory(pusha[o32], words, patches, recovery,
                                    native_ci::fault_order::progressive)) return;
             }
+
             for (u32 o32 = 0; o32 < 2; ++o32) {
                 // POPA: the ESP slot is read and discarded; ESP moves last.
                 const u32 width = o32 ? 4 : 2;

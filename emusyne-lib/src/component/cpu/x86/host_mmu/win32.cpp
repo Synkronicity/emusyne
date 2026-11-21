@@ -18,6 +18,7 @@ DWORD protection(i32 prot) {
 }
 
 long page_size() { SYSTEM_INFO info; GetSystemInfo(&info); return static_cast<long>(info.dwPageSize); }
+
 i32 create_backing(uint64_t bytes) {
     if (!bytes) return -1;
     for (size_t i = 0; i != sections.size(); ++i) {

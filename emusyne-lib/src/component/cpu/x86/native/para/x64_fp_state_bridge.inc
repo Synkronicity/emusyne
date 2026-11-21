@@ -30,6 +30,7 @@
                     body.effective_address(c.ea);
                     if (!image) segment_address(seg, store, width);
                 }
+
                 if (pending_exit || image) {
                     if (pending_exit) { // FNSTSW neither waits nor changes state
                         body.bytes({0x48, 0x8d, 0x64, 0x24, 0xf8}); // lea rsp,[rsp-8]
@@ -54,10 +55,12 @@
                     if (bytes == 2) { body.byte(0x40 | 4 | (base >> 3)); body.bytes({0x0f, 0xb7}); body.memory_operand(9, base, d); }
                     else body.mem(0x8b, 9, base, d, bytes == 8);
                 };
+
                 const auto store9 = [&](u32 base, i64 d, u32 bytes) {
                     if (bytes == 2) body.byte(0x66);
                     body.mem(0x89, 9, base, d, bytes == 8);
                 };
+
                 const auto word_at = [&](i64 d, u32 value) { // mov word [r8+d],imm16
                     body.byte(0x66); body.mem(0xc7, 0, 8, d); body.byte(value & 255); body.byte(value >> 8);
                 };

@@ -141,6 +141,7 @@
         emit_x87_ci_bail(e, nb);
         e.place(Ldone);
     }
+
     static void emit_x87_region_snan_bail(ectx &e, native_block *nb, u32 k) {
         MIR_label_t Ldone = e.lab();
         e.e3(MIR_AND, e.r(e.t1), e.r(e.region_x87_wide), e.i(1u << k));

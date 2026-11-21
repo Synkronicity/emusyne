@@ -43,10 +43,12 @@
             default: return "unknown";
         }
     }
+
     static u64 profile_wall_ns() {
         return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()) .count());
     }
+
     static void retire_profile_generation(state *st) {
         if (!st->profile_map) return;
         const u64 now = profile_wall_ns();
@@ -54,6 +56,7 @@
         for (auto &rec : st->profile_records)
             if (!rec.retired_unix_ns) rec.retired_unix_ns = now;
     }
+
     static void record_profile_block(state *st, native_block *nb, size_t context) {
         if (!st->profile_map || !nb->machine_code || !nb->machine_code_len) return;
         profile_record rec{};
@@ -124,6 +127,7 @@
         }
 #endif
     }
+
     static void record_profile_driver(state *st, void *code, size_t len,
                                       std::vector<profile_marker> markers) {
         if (!st->profile_map || !code || !len) return;
@@ -151,6 +155,7 @@
         }
         st->profile_records.push_back(std::move(rec));
     }
+
     static void dump_profile_map(state *st) {
         if (!st->profile_map || st->profile_map_path.empty()) return;
         std::lock_guard<std::mutex> lk(st->profile_map_m);

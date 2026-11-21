@@ -7,6 +7,7 @@
         e.br(MIR_BNE, rare, e.r(e.t0), e.i(0));
         e.place(normal);
     }
+
     // From finite operands only overflow makes an infinity; a division by zero raised ZE. A masked
     // overflow's result is infinity or the largest normal, as MXCSR.RC says, with OE and PE.
     static void sse_overflow_lane(ectx &e, MIR_reg_t bits, MIR_label_t rare) {
@@ -16,10 +17,12 @@
         sse_finite_lane(e, bits, rare);
         e.place(infinite);
     }
+
     static void sse_magnitude_below(ectx &e, u32 k) {
         e.e3(MIR_SUB, e.r(e.t1), e.r(e.t0), e.i(k));
         e.e3(MIR_URSH, e.r(e.t1), e.r(e.t1), e.i(63));
     }
+
     // A denormal operand sets DE; Katmai has no DAZ.
     static void sse_operand_lane(ectx &e, MIR_reg_t bits, MIR_label_t rare, MIR_reg_t denormals) {
         const auto done = e.lab();
@@ -32,6 +35,7 @@
         e.e2(MIR_MOV, e.r(denormals), e.i(0x02));
         e.place(done);
     }
+
     // The smallest normal, rounded up from a tiny value, is where the host's tininess, before
     // rounding, and SoftFloat's, after, disagree on UE.
     static void sse_result_lane(ectx &e, MIR_reg_t bits, MIR_label_t rare, MIR_reg_t tiny,
@@ -51,6 +55,7 @@
         e.e2(MIR_MOV, e.r(minimum), e.i(1)); // the smallest normal
         e.place(done);
     }
+
     // Under FTZ and a masked UM: a subnormal result flushed to a signed zero with UE and PE.
     static void sse_arith_status(ectx &e, MIR_reg_t control, MIR_reg_t flags, MIR_reg_t denormals,
                                  MIR_reg_t tiny, MIR_reg_t minimum, std::array<MIR_reg_t, 4> &lanes,
@@ -77,6 +82,7 @@
         }
         e.place(settled);
     }
+
     static MIR_reg_t sse_fp_lane(ectx &e, MIR_insn_code_t op, MIR_reg_t a, MIR_reg_t b,
                                  MIR_reg_t control, MIR_reg_t flags, u32 lane) {
         const auto packed = sse_reg(e, "fp_packed", lane), result = sse_reg(e, "fp_result", lane);
@@ -86,6 +92,7 @@
         e.e3(MIR_OR, e.r(flags), e.r(flags), e.r(e.t0));
         return result;
     }
+
     static std::array<MIR_reg_t, 4> sse_fp_vector(ectx &e, MIR_insn_code_t op,
             const std::array<MIR_reg_t, 4> &a, const std::array<MIR_reg_t, 4> &b,
             MIR_reg_t control, MIR_reg_t flags) {
@@ -112,6 +119,7 @@
         }
         return result;
     }
+
     static std::array<MIR_reg_t, 2> sse_fp_pair(ectx &e, MIR_insn_code_t op,
             MIR_reg_t source, MIR_reg_t control, MIR_reg_t flags) {
         const auto packed = sse_reg(e, "fp_pair_result");
@@ -121,6 +129,7 @@
         e.e3(MIR_URSH, e.r(lanes[1]), e.r(packed), e.i(32));
         return lanes;
     }
+
     // The host FPCR holds MXCSR.RC, MXCSR.PE is set and masked, every input is zero or normal and
     // every result normal with an exponent of 2 or more, or an exact zero. Then the host's
     // arithmetic is the instruction's, nothing else in MXCSR changes.
@@ -134,6 +143,7 @@
         e.e3(MIR_XOR, e.r(t), e.r(t), e.i(1));
         e.e3(MIR_OR, e.r(bad), e.r(bad), e.r(t));
     }
+
     // An overflow under a directed RC gives FLT_MAX. An exponent of 2 or more: no underflow, before
     // or after rounding. Zero: exact for add, sub and sqrt; for mul only with a zero input, for div
     // only with a zero dividend.
@@ -148,6 +158,7 @@
         e.e3(MIR_XOR, e.r(t), e.r(t), e.i(1));
         e.e3(MIR_OR, e.r(bad), e.r(bad), e.r(t));
     }
+
     static void sse_lane_bits(ectx &e, MIR_reg_t to, u32 n, u32 lane) {
 #if defined(__aarch64__)
         if (e.xmm_valid[n & 7]) {
@@ -157,12 +168,14 @@
 #endif
         e.e2(MIR_MOV, e.r(to), e.m(MIR_T_U32, e.L->xmm + (n & 7) * 16 + lane * 4, e.cpu));
     }
+
     static MIR_reg_t sse_fast_zero(ectx &e, MIR_reg_t bits, u32 id) {
         const auto z = sse_reg(e, "fast_zero", id);
         e.e3(MIR_AND, e.r(z), e.r(bits), e.i(0x7fffffff));
         e.e3(MIR_EQ, e.r(z), e.r(z), e.i(0));
         return z;
     }
+
     static bool sse_fp_fast(ectx &e, const cell_t &c, MIR_label_t slow, std::array<MIR_reg_t, 4> &out) {
         const u8 op = c.opcode2;
         const u32 reg = (c.modrm >> 3) & 7, rm = c.modrm & 7;
@@ -275,6 +288,7 @@
         e.br(MIR_BNE, slow, e.r(bad), e.i(0));
         return true;
     }
+
     static bool emit_sse_fp_scalar(ectx &e, const cell_t &c, MIR_label_t rare, MIR_label_t done) {
         const u8 op = c.opcode2;
         const u32 reg = (c.modrm >> 3) & 7, rm = c.modrm & 7;
@@ -406,6 +420,7 @@
         e.jmp(done); e.place(rare); emit_indexed_ci_bail(e, e.nb, e.k); e.place(done);
         return true;
     }
+
     static void emit_sse_fp(ectx &e, const cell_t &c) {
         const u8 op = c.opcode2;
         const u32 reg = (c.modrm >> 3) & 7, rm = c.modrm & 7;

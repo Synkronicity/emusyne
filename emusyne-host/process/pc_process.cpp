@@ -52,6 +52,7 @@ void apu_thread_wait(const volatile u64 *word, u64 seen, u32 us) {
 }
 
 int xbox_host_call(int (*fn)(void *), void *context) { return fn(context); }
+
 void release_xbox(void *board) {
     if (board != dynamic_xbox) return;
     set_timer_handlers(nullptr, nullptr, nullptr);

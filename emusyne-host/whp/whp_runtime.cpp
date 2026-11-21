@@ -135,6 +135,7 @@ struct resident_profile {
             }
         }
     }
+
     bool enabled(uint64_t frame) const { return file && frame >= first && frame < last; }
     bool stats_enabled(uint64_t frame) const { return frames && frame >= first && frame < last; }
     void close() {
@@ -160,6 +161,7 @@ struct frame_measurement {
         profile.service_frame = {};
         started = profile_now_ns();
     }
+
     void note_service(size_t id, uint64_t start) {
         if (!active) return;
         const uint64_t elapsed = profile_now_ns() - start;
@@ -167,6 +169,7 @@ struct frame_measurement {
         ++totals.count; totals.host_ns += elapsed;
         if (elapsed > totals.max_host_ns) totals.max_host_ns = elapsed;
     }
+
     ~frame_measurement() {
         if (!active) return;
         const uint64_t elapsed = profile_now_ns() - started;
@@ -278,6 +281,7 @@ struct checkpoint_state {
 } checkpoint;
 struct wait_request { uint64_t counter; uint64_t host; uint32_t calibrate; };
 uint64_t host_to_guest(uint64_t host) { return host + static_cast<uint64_t>(dynamic.offset); }
+
 __attribute__((target("mwaitx")))
 void monitor_wait(const volatile uint64_t *word, uint64_t seen, uint64_t ticks) {
     _mm_monitorx(const_cast<uint64_t *>(word), 0, 0);
@@ -396,6 +400,7 @@ const uint32_t whp_c_mxcsr = 0x1F80;
 
 static bool vp_fsgsbase{};
 bool fsgsbase() { return vp_fsgsbase; }
+
 bool claim_low_va() {
     static bool claimed{};
     if (claimed) return true;
@@ -546,12 +551,14 @@ uint64_t guest_counter() {
 
 uint64_t guest_counter_frequency() { return dynamic.hz; }
 const volatile uint64_t *service_timer_target() { return &dynamic.target; }
+
 void schedule_service_timer(uint64_t compare) {
     if (!dynamic.guest_calibrated) calibrate_guest_counter();
     dynamic.target = compare;
 }
 
 void unschedule_service_timer() { dynamic.target = 0; }
+
 void wait_until(uint64_t counter) {
     if (!resident()) { host_wait_until(counter); return; }
     if (!dynamic.guest_calibrated) calibrate_guest_counter();
@@ -1393,6 +1400,7 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
 
 uint64_t entry_count() { return entries_ever; }
 void note_progress() { progress_marks = progress_marks + 1; }
+
 int enter(int (*fn)(void *), void *arg) {
     if (!state.initialized || state.running || !fn) return -1;
     if (!attach_current_thread()) return -1;
@@ -1622,6 +1630,7 @@ int enter(int (*fn)(void *), void *arg) {
 memory_stats get_memory_stats() { return {state.faults, state.mappings, state.tables.used_bytes(), state.service_flushes}; }
 uint64_t generation() { return vm_generation; }
 bool initialized() { return state.initialized; }
+
 bool add_runtime_modules() {
     // kernel32: a thread_local with a destructor registers it through mingw's
     // __mingw_cxa_thread_atexit, which calls TlsGetValue/TlsSetValue (user-mode TEB access).

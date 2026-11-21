@@ -6,12 +6,14 @@
         e.mmx_ready = false;
         e.xmm_spill(false); e.xmm_forget(); e.xmm_bank_written = true;
     }
+
     static MIR_reg_t fx_physical(ectx &e, MIR_reg_t top, u32 n) {
         const auto p = sse_reg(e, "fx_physical", n);
         e.e3(MIR_ADD, e.r(p), e.r(top), e.i(n));
         e.e3(MIR_AND, e.r(p), e.r(p), e.i(7));
         return p;
     }
+
     static void fx_widen(ectx &e, MIR_reg_t p, MIR_reg_t lo, MIR_reg_t hi, bool narrow,
                          MIR_label_t rare) {
         const u32 frac = narrow ? 23 : 52, bias = narrow ? 127 : 1023;
@@ -35,6 +37,7 @@
         e.br(MIR_BNE, rare, e.r(lo), e.i(0));
         e.place(done);
     }
+
     static void fx_round(ectx &e, MIR_reg_t value, MIR_reg_t sign, MIR_reg_t rc, u32 shift) {
         const u64 half = u64{1} << (shift - 1), mask = (half << 1) - 1;
         const auto nearest = e.lab(), up = e.lab(), increment = e.lab(), done = e.lab();
@@ -53,6 +56,7 @@
         e.place(increment); e.e3(MIR_ADD, e.r(value), e.r(value), e.i(1));
         e.place(done);
     }
+
     static void fx_restore_mask(ectx &e, MIR_reg_t cw, MIR_reg_t wide) {
         const auto masked = e.lab(), pc_done = e.lab(), narrow = e.lab(), done = e.lab();
         constexpr u64 changed = C::NSM_FP_MASKED | C::NSM_FP32 | C::NSM_FP64 |
@@ -76,6 +80,7 @@
         e.place(done); e.e2(MIR_MOV, e.m(MIR_T_U64, e.L->nsm, e.cpu), e.r(e.t5));
         e.e2(MIR_MOV, e.r(e.gmask), e.r(e.t5));
     }
+
     static void emit_fxstate(ectx &e, const cell_t &c) {
         const bool restore = ((c.modrm >> 3) & 7) == 1;
         if (c.ea.is_reg || c.rep || !c.osize32 || c.has_lock) {

@@ -39,6 +39,7 @@
                     segment_address(SEG_SS, false, 4); fault(false, 4);
                     body.mem(0x8b, 10, 8, 0);
                 };
+
                 for (u32 i = 0; i < plan.stores; ++i) {
                     const auto &store = plan.store[i]; argument(store.argument);
                     if (store.kind == native_hypercall_store_kind::bool_value) {
@@ -47,6 +48,7 @@
                     body.mem(store.kind == native_hypercall_store_kind::u32_value ? 0x89 : 0x88,
                              10, 15, area + store.area_offset);
                 }
+
                 if (lookup.values) {
                     argument(lookup.argument);
                     body.byte(0x9c);

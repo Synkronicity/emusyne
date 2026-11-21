@@ -106,6 +106,7 @@
                         arpl_mem[address16][has_base][has_index][scale],
                         words, patches, recovery)) return;
             }
+
             for (u32 o32 = 0; o32 < 2; ++o32)
             for (u32 level = 0; level < 32; ++level) {
                 // ENTER: ESP/EBP move only after every access. Nested source frames are read at

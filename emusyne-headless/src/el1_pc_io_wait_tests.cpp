@@ -20,6 +20,7 @@ namespace {
 constexpr u32 code = 0x10000, data = 0x40000, output = 0x50000, stack = 0x60000;
 constexpr u32 deadline_tag = 0x494f5754; // IOWT
 void deadline_event(void *, u64, u64, u32) {}
+
 u32 get32(PC::core &pc, u32 address) {
     u32 value{};
     std::memcpy(&value, pc.ram_at(address), 4);
@@ -65,10 +66,12 @@ struct program {
     void out_al(u32 port, u8 value) {
         mov_dx(port); emit({0xb0, value, 0xee});
     }
+
     void done() {
         emit({0xc7, 0x05}); imm(output + 16); imm(1);
         emit({0xeb, 0xfe});
     }
+
     void jnz(u32 target) {
         emit({0x75, static_cast<u8>(static_cast<i32>(target) -
                                    static_cast<i32>(bytes.size() + 2))});
@@ -139,6 +142,7 @@ struct fixture {
                 case_name.data(), message, static_cast<unsigned long long>(observed));
         }
     }
+
     void state(u32 entry, u16 port) {
         std::memset(pc.ram_at(output), 0xff, 20);
         std::memset(pc.ram_at(data), 0x5a, 256);
@@ -165,6 +169,7 @@ struct fixture {
             cpu.native_mask_refresh();
         });
     }
+
     void run_to_marker() {
         for (u32 attempt = 0; attempt < 4 && get32(pc, output + 16) != 1; ++attempt) {
             const u64 deadline = pc.clock.master_cycles + pc.clock.master_duration_for_cpu(20'000);
@@ -174,6 +179,7 @@ struct fixture {
         }
         check(get32(pc, output + 16) == 1, "guest program reached marker");
     }
+
     u64 measure(u32 entry, u16 port) {
         state(entry, port);
         run_to_marker();
@@ -214,6 +220,7 @@ struct fixture {
                 frame_after.cpu_cycle - frame_before.cpu_cycle,
                 frame_before.cpu_cycle_valid && frame_after.cpu_cycle_valid};
     }
+
     void print_poll(u32 mhz, const char *name, const poll_sample &s) {
         const double host_ns = static_cast<double>(s.host_ns ? s.host_ns : 1);
         const double actual_eq_mhz = 1000.0 * s.cpu_ticks / host_ns;
@@ -226,6 +233,7 @@ struct fixture {
             static_cast<unsigned long long>(s.tsc_ticks), host_ns / 1'000'000.0,
             actual_eq_mhz, target_board_eq_mhz);
     }
+
     void poll_and_short_event() {
         if (!governed) return; // This comparison needs the 1 GHz board domain.
         constexpr u32 poll_site = code + 0x4000, rep_site = poll_site + 0x100;
@@ -356,6 +364,7 @@ struct fixture {
               "single I/O step returns its exact CPU-cycle charge", consumed);
         return {consumed, tsc_after - tsc_before};
     }
+
     void decoded_legacy_ports() {
         constexpr u32 site = code + 0x5000;
         const auto baseline_in = step_io(site, 0xee, false);
@@ -400,6 +409,7 @@ struct fixture {
         }
         pc.bx6.isa[0xcb] = original_cb;
     }
+
     void scheduled_debug_refresh_edge() {
         if (!governed) return;
         constexpr u32 site = code + 0x6000;
@@ -441,6 +451,7 @@ struct fixture {
         pc.clock.end_cpu_slice(std::max({pc.clock.master_cycles, second_time,
                                          pc.clock.master_target_for_cpu(cursor)}));
     }
+
     void exercise() {
         poll_and_short_event();
         u32 site = code;

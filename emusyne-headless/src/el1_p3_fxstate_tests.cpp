@@ -29,6 +29,7 @@ u32 get32(PC::core &p,u32 a){u32 v;std::memcpy(&v,p.ram_at(a),4);return v;}
 using image=std::array<u8,512>;
 void put(image &v,u32 at,u64 n,u32 size){for(u32 i=0;i<size;++i)v[at+i]=n>>(i*8);}
 u64 get(const image &v,u32 at,u32 size){u64 r=0;for(u32 i=0;i<size;++i)r|=u64(v[at+i])<<(i*8);return r;}
+
 u64 rounded(u64 n,u32 shift,bool negative,u32 rc){
     const u64 discarded=n&((u64{1}<<shift)-1),half=u64{1}<<(shift-1),q=n>>shift;
     const bool increment=rc==0?(discarded>half || (discarded==half && (q&1))):

@@ -180,6 +180,7 @@
             }
         }
     }
+
     static void shift32_cl(ectx &e, u32 sop) {
         if (sop == SH_setmo) sop = SH_shl;
         const x86_mir_layout *L = e.L;

@@ -24,6 +24,7 @@ template<variants V> struct x86_region_test_access {
                     if(node.insn.pc==site)return true;
         return false;
     }
+
     static bool admitted(core<V> &cpu,u32 entry) {
         // The fixture maps code linear==physical; snapshots start at the entry's page.
         const auto pages=cpu.snapshot_cached_region(entry&~4095u,entry&~4095u);

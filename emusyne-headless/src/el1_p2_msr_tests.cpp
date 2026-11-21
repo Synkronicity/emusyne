@@ -182,6 +182,7 @@ struct fixture {
         const auto r = access(msr, 0xdeadbeef12345678ull, false);
         check(r.marker == 1 && r.value == expected, "readback mismatch", msr, r.value);
     }
+
     void write(u32 msr, u64 value) { access(msr, value, true); }
 
     void command(u32 address, u32 control) {
@@ -196,6 +197,7 @@ struct fixture {
         write(0x118, ecc);
         command(address, (way << 8) | 0x1c); // TWW
     }
+
     void read_line(u32 address, u32 way, const std::array<u64, 4> &data, u64 ecc) {
         command(address, (way << 8) | 0x0e); // TRR
         read(0x119, (way << 8) | (way << 10) | 0x0e);

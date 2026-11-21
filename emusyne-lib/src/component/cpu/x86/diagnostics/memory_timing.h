@@ -45,6 +45,7 @@ public:
             throw std::invalid_argument("invalid cache geometry");
         lines.resize(g.entries);
     }
+
     line *find(u64 address, bool touch = true) {
         const auto number = address / g.line_bytes;
         for (u32 i = start(number); i < start(number) + g.ways; ++i) {
@@ -56,6 +57,7 @@ public:
         }
         return nullptr;
     }
+
     line insert(u64 address, bool dirty = false, bool global = false) {
         if (auto *l = find(address)) { l->dirty |= dirty; l->global = global; return {}; }
         const auto number = address / g.line_bytes;
@@ -69,16 +71,20 @@ public:
         *victim = {number, ++clock, true, dirty, global};
         return old;
     }
+
     line erase(u64 address) {
         if (auto *l = find(address, false)) { auto old = *l; *l = {}; return old; }
         return {};
     }
+
     void clear(bool preserve_global = false) {
         for (auto &l : lines) if (!preserve_global || !l.global) l = {};
     }
+
     template<class F> void for_each(F f) {
         for (auto &l : lines) if (l.valid) f(l);
     }
+
     u32 line_bytes() const { return g.line_bytes; }
 };
 
@@ -106,6 +112,7 @@ struct counters {
 #undef X86_MT_SUB
         return c;
     }
+
     template<class F> void visit(F f) const {
 #define X86_MT_VISIT(n) f(#n,n);
         X86_MEMORY_TIMING_COUNTERS(X86_MT_VISIT)
@@ -138,6 +145,7 @@ class model {
         count.inclusion_invalidations += u64(i.valid) + u64(d.valid);
         if (old.dirty || d.dirty) ++count.memory_line_writebacks;
     }
+
     void access_l2(u64 address, bool writeback, source origin) {
         ++count.l2_lookups;
         if (origin == source::walker) ++count.walker_l2_lookups;
@@ -147,6 +155,7 @@ class model {
         if (!writeback) ++count.memory_line_reads;
         evict_l2(l2.insert(address, writeback));
     }
+
     void access_line(u64 address, bool write, source origin) {
         const bool instruction = origin == source::instruction;
         auto &l1 = instruction ? l1i : l1d;
@@ -164,6 +173,7 @@ class model {
             access_l2(old.number * l1.line_bytes(), true, source::data);
         }
     }
+
     void physical_access(u32 address, u32 size, bool write, source origin, memory_type type) {
         if (type == memory_type::uncacheable) {
             ++count.uncacheable_accesses; count.uncacheable_bytes += size; return;
@@ -173,6 +183,7 @@ class model {
         for (u64 line = u64(address) / bytes * bytes; line <= last; line += bytes)
             access_line(line, write, origin);
     }
+
     void translation(const demand &d) {
         if (!d.paging) return;
         auto &tlb = d.kind == access_kind::fetch ? itlb : dtlb;
@@ -197,6 +208,7 @@ public:
         if (cfg.l1i.line_bytes != cfg.l1d.line_bytes || cfg.l1d.line_bytes != cfg.l2.line_bytes)
             throw std::invalid_argument("mixed cache-line sizes are not supported");
     }
+
     const configuration &config() const { return cfg; }
     const counters &total() const { return count; }
     counters frame() { auto delta = count - previous; previous = count; return delta; }
@@ -221,6 +233,7 @@ public:
         physical_access(d.physical, d.size, d.kind == access_kind::store,
             d.kind == access_kind::fetch ? source::instruction : source::data, d.type);
     }
+
     void ad_update(u32 physical, u32 before, u32 after,
                    memory_type type = memory_type::write_back) {
         const u32 changed = before ^ after;
@@ -231,11 +244,13 @@ public:
         count.observed_d_sets += (changed & 0x40) != 0;
         physical_access(physical, 4, true, source::ad_update, type);
     }
+
     void port(bool write, u32 port_number, u32 size) {
         if (port_number > 65535 || (size != 1 && size != 2 && size != 4))
             throw std::invalid_argument("invalid port transaction");
         if (write) ++count.port_writes; else ++count.port_reads;
     }
+
     void reload_cr3(u32 value, bool global_enabled) {
         ++count.cr3_reloads;
         // A PGE change flushes everything; same-value CR3 reload is still a flush.
@@ -243,19 +258,23 @@ public:
         itlb.clear(keep); dtlb.clear(keep); directory.clear();
         cr3 = value; pge = global_enabled;
     }
+
     u32 current_cr3() const { return cr3; }
     void cold_capture_start() {
         l1i.clear(); l1d.clear(); l2.clear();
         itlb.clear(); dtlb.clear(); directory.clear();
     }
+
     void flush_translations() {
         ++count.other_tlb_flushes;
         itlb.clear(); dtlb.clear(); directory.clear();
     }
+
     void invlpg(u32 linear) {
         ++count.invlpgs;
         itlb.erase(linear >> 12); dtlb.erase(linear >> 12); directory.clear();
     }
+
     void flush_caches(bool writeback) {
         ++count.cache_flushes;
         if (writeback) {

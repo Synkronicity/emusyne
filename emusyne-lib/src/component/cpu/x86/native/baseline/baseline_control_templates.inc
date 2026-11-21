@@ -68,6 +68,7 @@
                 set_internal_b(words, done, words.size());
                 words.push_back(0x2a0903f4u); // mov w20,w9
             };
+
             const auto define_jcc = [&](native_ci::instruction_template &out,
                                         std::vector<u32> words, i32 condition = -1) {
                 std::vector<native_ci::patch> patches;
@@ -83,6 +84,7 @@
                                    .offset = tail, .reg = ret});
                 return define_outlined(out, words, patches, no_recovery, cold);
             };
+
             for (u8 cc = 0; cc < 16; ++cc) {
                 if (!define_jcc(jcc[cc], baseline_condition_words(cc))) return;
                 for (u32 inverted = 0; inverted < 2; ++inverted) {

@@ -27,6 +27,7 @@ struct scope {
         : target(active && resident ? &op : nullptr), start(target ? ticks() : 0) {
         if (target) { ++target->calls; target->pages += bytes / 4096; }
     }
+
     ~scope() { if (target) target->ticks += ticks() - start; }
 };
 } // namespace el1::mapping_profile

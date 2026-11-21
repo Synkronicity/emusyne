@@ -10,6 +10,7 @@
         }
         return ok;
     }
+
     static void x87_fixture(core<V> &c, bool raw, u32 precision, u32 note, u32 trial) {
         far_fixture(c, 1, raw, true, true);
         c.cached_chain_force_checked = !raw;
@@ -28,6 +29,7 @@
         if (trial == 4) { c.fpu.set_cw(0x037E); c.fpu.raise(X87::SW_IE); }
         c.native_mask_refresh();
     }
+
     static void x87_memory_fixture(u8 *mem) {
         memset(mem, 0, 0xC000);
         const u8 code_desc[]{0xFF,0xFF,0,0,0,0xFB,0xCF,0};
@@ -43,6 +45,7 @@
         const u32 cw = 0x037F, sw = 0, tags = 0xFFFF;
         memcpy(mem+0x8000,&cw,4); memcpy(mem+0x8004,&sw,4); memcpy(mem+0x8008,&tags,4);
     }
+
     static bool direct_x87_family(core<V> &cpu, core<V> &reference,
                                   u8 *mem, u8 *reference_mem, u64 &cases) {
         bool ok = true; u64 faults = 0, unpublished = 0;
@@ -166,6 +169,7 @@
         // Do not edit the context's PC: resume the exact interrupted load/store.
         return true;
     }
+
     static bool direct_x87_raw_faults(core<V> &cpu, core<V> &reference,
                                       u8 *reference_mem, u64 &cases) {
         const size_t page=getpagesize(), bytes=4*page;

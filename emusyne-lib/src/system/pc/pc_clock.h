@@ -116,6 +116,7 @@ struct CLOCK {
     [[nodiscard]] u64 master_target_for_cpu(u64 target) const {
         return dynamic_cpu ? split.board_at(target) : target;
     }
+
     [[nodiscard]] u64 master_duration_for_cpu(u64 cycles) const {
         return dynamic_cpu ? split.board_duration(cycles) : cycles;
     }
@@ -218,6 +219,7 @@ struct CLOCK {
     void end_cpu_slice() {
         if (dynamic_cpu) master_cycles = cpu_slice.end(split, cpu_cycles);
     }
+
     void end_cpu_slice(u64 master_end) {
         if (!dynamic_cpu) return;
         master_cycles = master_end;

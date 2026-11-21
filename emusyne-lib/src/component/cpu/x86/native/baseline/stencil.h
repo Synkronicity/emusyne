@@ -463,6 +463,7 @@ public:
         static std::atomic<uint64_t> words{};
         return words;
     }
+
     static size_t prune_outlined(std::vector<uint32_t> &words, std::vector<patch> &patches,
                                  size_t cold_offset) {
         const size_t hot = cold_offset / 4, total = words.size();
@@ -599,6 +600,7 @@ public:
         uint64_t ignored{};
         return parameter_default(id, ignored);
     }
+
     size_t size() const { return bytes_.size(); }
     fault_order order() const { return fault_order_; }
     size_t cold_offset() const { return cold_offset_; }
@@ -615,6 +617,7 @@ private:
         return kind != patch_kind::terminal && kind != patch_kind::edge &&
                kind != patch_kind::cold_link && kind != patch_kind::service_link;
     }
+
     bool finish_bytes(std::span<const uint8_t> code, std::string &error) {
         ready_ = false;
         if (code.size() < 4 || code.size() % 4 || code.size() != executable_size_ ||
@@ -819,10 +822,12 @@ private:
         ready_ = true;
         return true;
     }
+
     static bool fail(std::string &error, const char *message) {
         error = message;
         return false;
     }
+
     template<typename F>
     static void for_each_access_value(const memory_access &access, F &&fn) {
         fn(access.displacement);
@@ -832,6 +837,7 @@ private:
         fn(access.value_register2);
         fn(access.constant);
     }
+
     template<typename F>
     void for_each_parameter(F &&fn) const {
         for (const auto &site : recovery_sites_)
@@ -842,6 +848,7 @@ private:
         for (const auto &site : patches_)
             if (parameter_patch(site.kind)) fn(site.parameter_id, site.initial_bits);
     }
+
     bool parameter_default(uint64_t id, uint64_t &bits) const {
         if (ready_) {
             const size_t slot = parameter_slot(id);
@@ -867,6 +874,7 @@ private:
         return at != parameter_slots_.end() && at->id == id
             ? static_cast<size_t>(at - parameter_slots_.begin()) : no_slot;
     }
+
     void index_parameters() {
         parameter_slots_.clear();
         for_each_parameter([&](uint64_t id, uint64_t initial) {
@@ -906,6 +914,7 @@ public:
         release();
         alloc_ = alloc;
     }
+
     [[nodiscard]] bool attached() const { return alloc_ != nullptr; }
     uint8_t *publish(std::span<const uint8_t> prefix, std::span<const uint8_t> code,
                      size_t alignment) {
@@ -930,10 +939,12 @@ public:
         if (!protect(begin, length, PROT_READ_EXEC)) return nullptr;
         return entry;
     }
+
     void release() {
         for (const auto &chunk : chunks_) MIR_mem_unmap(alloc_, chunk.start, chunk.size);
         chunks_.clear();
     }
+
     [[nodiscard]] size_t used_bytes() const {
         size_t total = 0;
         for (const auto &chunk : chunks_) total += chunk.used;
@@ -954,6 +965,7 @@ private:
         return size;
 #endif
     }
+
     bool protect(uint8_t *at, size_t length, MIR_mem_protect_t protection) {
 #if defined(__APPLE__) && defined(__aarch64__)
         // MAP_JIT toggles the thread's write window.
@@ -1052,10 +1064,12 @@ public:
             return cell < guest_bodies_.size()
                 ? base_ + inventory_[guest_bodies_[cell]].offset : nullptr;
         }
+
         uint8_t *exit_site(size_t cell) const {
             return cell < guest_bodies_.size()
                 ? base_ + inventory_[guest_bodies_[cell]].tail : nullptr;
         }
+
         std::span<const body> inventory() const { return inventory_; }
         std::span<const bound_recovery_site> recovery_sites() const { return recovery_sites_; }
         std::span<const bound_helper_return> helper_returns() const { return helper_returns_; }
@@ -1071,6 +1085,7 @@ public:
                 });
             return it != recovery_sites_.end() && it->offset == offset ? &*it : nullptr;
         }
+
         size_t size() const { return size_; }
     private:
         friend class sequence;
@@ -1087,10 +1102,12 @@ public:
         wrap_bindings_ = std::move(bindings);
         wrap_pending_ = true;
     }
+
     void fall_through_next(bool value = true) { fall_through_next_ = value; }
     void bind_next(std::span<const parameter> bindings) {
         next_bindings_.insert(next_bindings_.end(), bindings.begin(), bindings.end());
     }
+
     void offer_next(std::vector<parameter> bindings) { next_offers_ = std::move(bindings); }
     using template_transform =
         std::function<const instruction_template *(const instruction_template &, std::string &)>;
@@ -1598,6 +1615,7 @@ public:
     size_t guest_body(size_t cell) const {
         return cell < guest_bodies_.size() ? guest_bodies_[cell] : no_body;
     }
+
     std::span<const bound_recovery_site> recovery_sites() const { return recovery_sites_; }
 
     bool merge_cold(std::string &error) {
@@ -1774,6 +1792,7 @@ private:
             static_cast<int64_t>(inline_end + island_reach(link.reach)) -
                 static_cast<int64_t>(outlined_end));
     }
+
     bool cold_island_due(const instruction_template &source, std::span<const uint8_t> code,
                          size_t start) const {
         if (cold_bytes_.empty()) return false;
@@ -1796,6 +1815,7 @@ private:
         }
         return false;
     }
+
     bool place_cold_island() {
         const size_t at = bytes_.size(), base = at + 4;
         uint32_t over{};
@@ -1834,40 +1854,52 @@ private:
                 if (edge.successor == no_body && !edge.exits_to_suffix) return false;
         return true;
     }
+
     static bool valid_edge(const body &cell, size_t edge) {
         return edge == 0 || edge - 1 < cell.edges.size();
     }
+
     static size_t edge_offset(const body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].offset : cell.tail;
     }
+
     static size_t edge_successor(const body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].successor : cell.successor;
     }
+
     static size_t &edge_successor(body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].successor : cell.successor;
     }
+
     static size_t edge_incoming_slot(const body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].incoming_slot : cell.incoming_slot;
     }
+
     static size_t &edge_incoming_slot(body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].incoming_slot : cell.incoming_slot;
     }
+
     static bool edge_fallthrough(const body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].allow_fallthrough : cell.allow_fallthrough;
     }
+
     static bool &edge_fallthrough(body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].allow_fallthrough : cell.allow_fallthrough;
     }
+
     static bool edge_exits(const body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].exits_to_suffix : cell.exits_to_suffix;
     }
+
     static bool &edge_exits(body &cell, size_t edge) {
         return edge ? cell.edges[edge - 1].exits_to_suffix : cell.exits_to_suffix;
     }
+
     static bool has_edges(const instruction_template &source) {
         return std::any_of(source.patches_.begin(), source.patches_.end(),
                            [](const patch &site) { return site.kind == patch_kind::edge; });
     }
+
     static bool reserve_incoming(std::vector<incoming_patch> &sites, size_t extra,
                                  std::string &error) {
         const size_t maximum = sites.max_size();
@@ -1881,6 +1913,7 @@ private:
         catch (const std::bad_alloc &) { return fail(error, "Cannot reserve stencil incoming sites"); }
         return true;
     }
+
     static bool successor_word(size_t source, size_t target, bool allow_fallthrough,
                                uint32_t &word) {
         if (allow_fallthrough && target == source + 4) {
@@ -1892,6 +1925,7 @@ private:
             encode_branch(source > target ? -static_cast<int64_t>(distance)
                                           : static_cast<int64_t>(distance), word);
     }
+
     static bool fail(std::string &error, const char *message) {
         error = message;
         return false;

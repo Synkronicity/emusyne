@@ -246,6 +246,7 @@ bool fault(void *opaque, fault_context &context) {
 }
 
 bool in_code_pool(uint64_t pc, void *) noexcept { return code_memory::contains(pc, 1); }
+
 uint64_t unwind_lookup(uint64_t pc, const uint64_t *gprs) noexcept {
     return sysv_unwind::return_pc(pc, gprs, &in_code_pool, nullptr);
 }

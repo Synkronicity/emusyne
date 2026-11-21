@@ -134,6 +134,7 @@ public:
         pending_count = &count;
         *pending_count = static_cast<u32>(pending_swaps.size());
     }
+
     void clear_pending_swaps() {
         pending_swaps.clear();
         *pending_count = 0;

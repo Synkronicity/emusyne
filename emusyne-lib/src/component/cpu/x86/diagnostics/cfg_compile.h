@@ -64,6 +64,7 @@ public:
              entry < options.entry_range->second) ||
             contains(options.pcs, entry, count, pc_at);
     }
+
     bool take(stage phase) {
         auto &used = counts[static_cast<u32>(phase)];
         u32 n = used.load(std::memory_order_relaxed);

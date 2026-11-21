@@ -255,6 +255,7 @@ struct ps2_mouse_device {
         const bool queued = kbc->push_aux_motion(delta_x, delta_y, wheel, static_cast<u8>(buttons & 7));
         return queued;
     }
+
     [[nodiscard]] bool timed() const { return kbc && hid.mouse.poll_until; }
     bool tick_until(u64 host_ns) {
         if (!kbc || !hid.mouse.poll_until) return false;
@@ -361,6 +362,7 @@ void detach_ps2_mouse(void *device) { static_cast<ps2_mouse_device *>(device)->d
 
 bool tick_ps2_mouse(void *device) { return static_cast<ps2_mouse_device *>(device)->tick(); }
 bool timed_ps2_mouse(void *device) { return static_cast<ps2_mouse_device *>(device)->timed(); }
+
 bool tick_ps2_mouse_until(void *device, u64 host_ns) {
     return static_cast<ps2_mouse_device *>(device)->tick_until(host_ns);
 }

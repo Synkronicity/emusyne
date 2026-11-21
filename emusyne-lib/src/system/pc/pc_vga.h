@@ -46,6 +46,7 @@ struct DISPI {
     [[nodiscard]] bool lfb_empty() const {
         return shared_lfb ? !shared_lfb_present : lfb.empty();
     }
+
     [[nodiscard]] size_t lfb_size() const { return lfb_empty() ? 0 : LFB_SIZE; }
     [[nodiscard]] u8 *lfb_ptr(u32 off) {
         if (off >= LFB_SIZE || lfb_empty()) return nullptr;
@@ -53,9 +54,11 @@ struct DISPI {
             ? shared_lfb + off
             : lfb.data() + off;
     }
+
     [[nodiscard]] const u8 *lfb_ptr(u32 off) const {
         return const_cast<DISPI *>(this)->lfb_ptr(off);
     }
+
     void attach_shared_lfb(u8 *backing) {
         if (shared_lfb == backing) return;
         const bool present = !lfb.empty();
@@ -69,6 +72,7 @@ struct DISPI {
             lfb.shrink_to_fit();
         }
     }
+
     void detach_shared_lfb() {
         if (!shared_lfb) return;
         if (shared_lfb_present) {
@@ -80,6 +84,7 @@ struct DISPI {
         shared_lfb = nullptr;
         shared_lfb_present = false;
     }
+
     void clear_lfb() {
         ensure_lfb();
         if (!shared_lfb) {
@@ -88,6 +93,7 @@ struct DISPI {
         }
         memset(shared_lfb, 0, LFB_SIZE);
     }
+
     void copy_lfb_out(u8 *dest, u32 off, size_t size) const {
         if (off >= lfb_size()) return;
         size = std::min<size_t>(size, lfb_size() - off);
@@ -124,6 +130,7 @@ struct DISPI {
             default: return 0xFF;
         }
     }
+
     void write(u16 val) {
         switch (index) {
             case REG_ID: id = val; return;
@@ -154,25 +161,30 @@ struct DISPI {
         if (shared_lfb) shared_lfb_present = true;
         else if (lfb.empty()) lfb.assign(LFB_SIZE, 0);
     }
+
     [[nodiscard]] u8 lfb_read(u32 off) const {
         const u8 *p = lfb_ptr(off);
         return p ? *p : 0xFF;
     }
+
     [[nodiscard]] u16 lfb_read16(u32 off) const {
         if (off > lfb_size() || lfb_size() - off < 2) return 0xFFFF;
         return static_cast<u16>(lfb_read(off) | (lfb_read(off + 1) << 8));
     }
+
     [[nodiscard]] u32 lfb_read32(u32 off) const {
         if (off > lfb_size() || lfb_size() - off < 4) return 0xFFFF'FFFFu;
         return lfb_read(off) | (lfb_read(off + 1) << 8) | (lfb_read(off + 2) << 16) |
                (static_cast<u32>(lfb_read(off + 3)) << 24);
     }
+
     void lfb_write(u32 off, u8 val) { if (u8 *p = lfb_ptr(off)) *p = val; }
     void lfb_write16(u32 off, u16 val) {
         if (off > lfb_size() || lfb_size() - off < 2) return;
         lfb_write(off, static_cast<u8>(val));
         lfb_write(off + 1, static_cast<u8>(val >> 8));
     }
+
     void lfb_write32(u32 off, u32 val) {
         if (off > lfb_size() || lfb_size() - off < 4) return;
         lfb_write(off, static_cast<u8>(val));
@@ -213,6 +225,7 @@ struct VGA {
             win_read = win_write = 0;
         }
     }
+
     [[nodiscard]] u32 window_read_off() const { return seg_select ? win_read : dispi.bank_offset(); }
     [[nodiscard]] u32 window_write_off() const { return seg_select ? win_write : dispi.bank_offset(); }
     u8 dac_state{}, dac_idx{}, dac_sub{};
@@ -254,6 +267,7 @@ struct VGA {
         }
         if (dispi.on()) dispi.bpp = depth;
     }
+
     [[nodiscard]] bool chain_odd_even() const { return (gc[6] & 2) != 0; }
     [[nodiscard]] bool chain4() const { return (seq[4] & 8) != 0; }
     [[nodiscard]] bool graphics_mode() const { return (gc[6] & 1) != 0; }
@@ -275,6 +289,7 @@ struct VGA {
                                   ((crtc[7] & 0x40u) << 3);
         return last_scanline + 1;
     }
+
     void bounded_text_dimensions(u32 max_width, u32 max_height, u32 &width, u32 &height) const {
         const u32 cell_width = text_cell_width();
         width = std::min(text_columns(), max_width / cell_width) * cell_width;

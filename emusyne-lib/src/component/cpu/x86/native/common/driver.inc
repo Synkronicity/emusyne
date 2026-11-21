@@ -72,6 +72,7 @@
     static bool h_validation_rearm(void *cpu, u32 first, u32 second) {
         return static_cast<C *>(cpu)->host_mmu_rearm_code_pages(first, second);
     }
+
     static bool h_validation_rearm_many(void *cpu, void *owner) {
         return static_cast<C *>(cpu)->rearm_cached_block_sources(
             *static_cast<typename C::decoded_block *>(owner));
@@ -91,6 +92,7 @@
 #else
 #endif
     }
+
     static void X86_PARA_C_ABI h_x64_x87_release(void *opaque) {
 #if X86_JIT_X64_PIN
         if (!static_cast<C *>(opaque)->native_host_x87_prepare()) abort();

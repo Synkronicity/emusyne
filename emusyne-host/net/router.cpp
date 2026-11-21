@@ -61,6 +61,7 @@ void close_socket(socket_t s) { ::close(s); }
 int last_error() { return errno; }
 bool would_block(int e) { return e == EWOULDBLOCK || e == EAGAIN; }
 bool connecting(int e) { return e == EINPROGRESS || e == EWOULDBLOCK || e == EAGAIN; }
+
 bool set_nonblocking(socket_t s) {
     const int flags = fcntl(s, F_GETFL, 0);
     return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
@@ -227,6 +228,7 @@ struct router::impl {
         to_guest.push_back(std::move(frame));
         ++counters.frames_to_guest;
     }
+
     void emit_ipv4(u8 protocol, u32 source, u32 destination, const u8 *payload, size_t size, bool broadcast = false) {
         const u16 id = ip_id++;
         size_t offset = 0;
@@ -254,6 +256,7 @@ struct router::impl {
             offset += part;
         } while (offset < size);
     }
+
     void emit_udp(u32 source, u16 source_port, u32 destination, u16 destination_port, const u8 *data, size_t size,
                   bool broadcast = false) {
         std::vector<u8> d(8 + size);
@@ -265,6 +268,7 @@ struct router::impl {
         put16(d.data() + 6, sum ? sum : 0xffff);
         emit_ipv4(proto_udp, source, destination, d.data(), d.size(), broadcast);
     }
+
     void emit_tcp(u32 source, u16 source_port, u32 destination, u16 destination_port, u32 seq, u32 ack, u8 flags,
                   u16 window, const u8 *data, size_t size, bool mss_option = false) {
         const size_t header = mss_option ? 24 : 20;
@@ -285,6 +289,7 @@ struct router::impl {
         put16(s.data() + 16, transport_checksum(proto_tcp, source, destination, s.data(), s.size()));
         emit_ipv4(proto_tcp, source, destination, s.data(), s.size());
     }
+
     void emit_tcp(const tcp_connection &c, u32 seq, u8 flags, const u8 *data = nullptr, size_t size = 0,
                   bool mss_option = false) {
         emit_tcp(c.remote, c.remote_port, c.guest, c.guest_port, seq, c.rcv_nxt, flags, c.window(), data, size,
@@ -308,6 +313,7 @@ struct router::impl {
                 return drop();
         }
     }
+
     void drop() { ++counters.frames_dropped; }
 
     void arp(const u8 *p, size_t size) {
@@ -342,6 +348,7 @@ struct router::impl {
         if (flags & 0x3fff) return fragment(p, header, total);
         packet(p[9], source, get32(p + 16), p + header, total - header);
     }
+
     void fragment(const u8 *p, size_t header, size_t total) {
         const u32 flags = get16(p + 6), offset = (flags & 0x1fff) * 8, end = offset + static_cast<u32>(total - header);
         if (end > 0xffff) return drop();
@@ -371,6 +378,7 @@ struct router::impl {
         reassembly.erase(set);
         packet(whole.protocol, whole.source, whole.destination, whole.data.data(), whole.total);
     }
+
     void packet(u8 protocol, u32 source, u32 destination, const u8 *p, size_t size) {
         switch (protocol) {
             case proto_icmp: return icmp(source, destination, p, size);
@@ -416,6 +424,7 @@ struct router::impl {
         b->last = clock_type::now();
         ++counters.udp_datagrams_out;
     }
+
     udp_binding *binding(u16 guest_port) {
         for (auto &b : udp)
             if (b.guest_port == guest_port) return &b;
@@ -435,6 +444,7 @@ struct router::impl {
         poke();
         return &udp.back();
     }
+
     void udp_in(udp_binding &b) {
         u8 buffer[65536];
         for (;;) {
@@ -456,6 +466,7 @@ struct router::impl {
         const u32 configured = cable.dns_server.load(std::memory_order_relaxed);
         return configured ? configured : router_address;
     }
+
     void dhcp(const u8 *p, size_t size) {
         if (size < 240 || p[0] != 1 || p[1] != 1 || p[2] != 6 || get32(p + 236) != 0x63825363) return drop();
         u8 type = 0;
@@ -535,6 +546,7 @@ struct router::impl {
         lookups.push_back(std::move(q));
         resolver_wake.notify_one();
     }
+
     void resolve() {
         for (;;) {
             dns_lookup q;
@@ -568,6 +580,7 @@ struct router::impl {
             poke();
         }
     }
+
     void dns_answers() {
         std::deque<dns_lookup> done;
         {
@@ -595,6 +608,7 @@ struct router::impl {
             if (c->remote == remote && c->remote_port == remote_port && c->guest_port == guest_port) return c.get();
         return nullptr;
     }
+
     void tcp_segment(u32 source, u32 destination, const u8 *p, size_t size) {
         if (size < 20) return drop();
         const size_t header = static_cast<size_t>(p[12] >> 4) * 4;
@@ -663,6 +677,7 @@ struct router::impl {
         settle(*c);
         poke();
     }
+
     void open(u32 guest, u32 remote, const u8 *p, size_t header) {
         auto c = std::make_unique<tcp_connection>();
         c->guest = guest;
@@ -703,11 +718,13 @@ struct router::impl {
         tcp.push_back(std::move(c));
         poke();
     }
+
     void connected(tcp_connection &c) {
         c.state = tcp_connection::phase::syn_received;
         emit_tcp(c, c.iss, tcp_syn | tcp_ack, nullptr, 0, true);
         c.retransmit_at = clock_type::now() + milliseconds(c.rto);
     }
+
     void flush(tcp_connection &c) {
         while (!c.outbound.empty()) {
             const auto put = ::send(c.s, reinterpret_cast<const char *>(c.outbound.data()), static_cast<int>(c.outbound.size()),
@@ -723,6 +740,7 @@ struct router::impl {
             c.host_shut = true;
         }
     }
+
     // One byte past a closed window, as a probe.
     void to_guest_data(tcp_connection &c) {
         if (c.state != tcp_connection::phase::open) return;
@@ -742,6 +760,7 @@ struct router::impl {
         }
         if (sent_any && c.retransmit_at == time_point{}) c.retransmit_at = clock_type::now() + milliseconds(c.rto);
     }
+
     void settle(tcp_connection &c) {
         if (c.state == tcp_connection::phase::open && c.fin_acked && c.guest_fin && c.outbound.empty()) {
             close_socket(c.s);
@@ -750,16 +769,19 @@ struct router::impl {
             c.linger_until = clock_type::now() + milliseconds(10000);
         }
     }
+
     void reset(tcp_connection &c) {
         emit_tcp(c, c.snd_nxt(), tcp_rst | tcp_ack);
         close(c);
     }
+
     void close(tcp_connection &c) {
         if (c.s != no_socket) close_socket(c.s);
         c.s = no_socket;
         c.state = tcp_connection::phase::closed;
         c.linger_until = clock_type::now();
     }
+
     void tcp_ready(tcp_connection &c, short revents) {
         if (c.state == tcp_connection::phase::connecting) {
             if (!(revents & (POLLOUT | POLLERR | POLLHUP))) return;
@@ -793,6 +815,7 @@ struct router::impl {
         to_guest_data(c);
         settle(c);
     }
+
     void tcp_timers(time_point now) {
         for (auto &p : tcp) {
             tcp_connection &c = *p;
@@ -896,6 +919,7 @@ struct router::impl {
         }
         if (was_plugged) fine_timer(false);
     }
+
     void deliver() {
         while (!to_guest.empty()) {
             const std::vector<u8> &f = to_guest.front();
@@ -904,6 +928,7 @@ struct router::impl {
             to_guest.pop_front();
         }
     }
+
     void forget() {
         for (auto &b : udp) close_socket(b.s);
         for (auto &c : tcp)
@@ -936,6 +961,7 @@ struct router::impl {
         set_nonblocking(wake_socket);
         return true;
     }
+
     void stop() {
         quit.store(true);
         {
@@ -960,6 +986,7 @@ struct router::impl {
 };
 
 router::router(NET::link &cable) : state(std::make_unique<impl>(cable)) {}
+
 router::~router() {
     state->stop();
     const statistics &c = state->counters;

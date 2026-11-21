@@ -44,6 +44,7 @@ struct context {
 };
 void put32(PC::core &pc,u32 addr,u32 n){std::memcpy(pc.ram_at(addr),&n,4);}
 u32 get32(PC::core &pc,u32 addr){u32 n;std::memcpy(&n,pc.ram_at(addr),4);return n;}
+
 std::vector<u8> program(operation op,u32 shape) {
     // Shape 0 keeps unknown entry operands; shape 1 joins F32/F64 loads;
     // shape 2 proves F64 on both arms; shape 3 carries widths around a backedge.

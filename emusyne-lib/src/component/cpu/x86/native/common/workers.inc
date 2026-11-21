@@ -3,6 +3,7 @@
         for (u64 h = hotness >> 7; h && b < state::PEND_BANDS - 1; h >>= 1) b++;
         return b;
     }
+
     static native_block *pend_pop(state *st) {
         std::lock_guard<std::mutex> lk(st->pend_m);
         const u64 head = st->pend_head.load(std::memory_order_acquire);
@@ -67,11 +68,13 @@
 #endif
         return best;
     }
+
     static u64 outstanding(state *st) {
         const u64 sub = st->submitted.load(std::memory_order_acquire);
         const u64 don = st->completed.load(std::memory_order_acquire);
         return sub > don ? sub - don : 0;
     }
+
     static void on_complete(state *st) {
         st->completed.fetch_add(1, std::memory_order_acq_rel);
         if (st->draining.load(std::memory_order_acquire)) {
@@ -79,12 +82,14 @@
             st->idle_cv.notify_all();
         }
     }
+
     static void publish_upgrade_ready(state *st, native_block *nb) {
         auto *head = st->upgrade_ready.load(std::memory_order_relaxed);
         do { nb->ready_next = head; }
         while (!st->upgrade_ready.compare_exchange_weak(
             head, nb, std::memory_order_release, std::memory_order_relaxed));
     }
+
     static void run_one_worker(state *st, i32 wid) {
         const size_t idx = static_cast<size_t>(wid) < st->worker_ctx.size()
                                ? static_cast<size_t>(wid) : 0;
@@ -117,6 +122,7 @@
         }
         on_complete(st);
     }
+
     static void drain(state *st) {
         st->catalog_stop.store(true, std::memory_order_release);
         if (!st->async) return;
@@ -148,10 +154,12 @@
         });
         st->draining.store(false, std::memory_order_release);
     }
+
     static void ensure_worker_contexts(state *st) {
         for (auto &c : st->worker_ctx)
             if (!c) c = create_mir_context();
     }
+
     static void finish_worker_contexts(state *st) {
         for (auto &c : st->worker_ctx) {
             if (!c) continue;
@@ -160,6 +168,7 @@
             c = nullptr;
         }
     }
+
     static bool enqueue(state *st, native_block *nb) {
         ensure_worker_contexts(st);
         if (outstanding(st) >= state::ASYNC_CAP) {

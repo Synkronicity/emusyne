@@ -12,6 +12,7 @@ template<variants V> struct x86_region_test_access {
         const auto &m = *static_cast<const memory *>(context);
         return physical < m.bytes.size() ? m.bytes[physical] : 0xff;
     }
+
     static u32 cost(core<V> &cpu, bool mode32, const std::vector<u8> &code,
                     const char *label, unsigned &failures) {
         memory m;
@@ -37,23 +38,28 @@ template<variants V> struct x86_region_test_access {
         cpu.read8 = nullptr;
         return cell.modeled_cycles;
     }
+
     static void native(core<V> &cpu, bool active) { cpu.native_executing = active; }
     static u8 transfer_read(void *context, u32 physical) {
         const auto &m = *static_cast<const transfer_memory *>(context);
         return physical < m.bytes.size() ? m.bytes[physical] : 0xff;
     }
+
     static void transfer_write(void *context, u32 physical, u8 value) {
         auto &m = *static_cast<transfer_memory *>(context);
         if (physical < m.bytes.size()) m.bytes[physical] = value;
     }
+
     static void put16(transfer_memory &m, u32 at, u16 value) {
         m.bytes[at] = value;
         m.bytes[at + 1] = value >> 8;
     }
+
     static void put32(transfer_memory &m, u32 at, u32 value) {
         put16(m, at, value);
         put16(m, at + 2, value >> 16);
     }
+
     static void descriptor(transfer_memory &m, u32 at, u8 access) {
         // Flat, 32-bit segment with a 64-KiB byte limit and base zero.
         m.bytes[at + 0] = 0xff;
@@ -63,6 +69,7 @@ template<variants V> struct x86_region_test_access {
         m.bytes[at + 6] = 0x40;
         m.bytes[at + 7] = 0;
     }
+
     static void gate(transfer_memory &m, u32 at, u16 selector, u32 offset, u8 access) {
         put16(m, at, offset);
         put16(m, at + 2, selector);
@@ -70,6 +77,7 @@ template<variants V> struct x86_region_test_access {
         m.bytes[at + 5] = access;
         put16(m, at + 6, offset >> 16);
     }
+
     static void attach(core<V> &cpu, transfer_memory &m) {
         cpu.bus_ptr = &m;
         cpu.read8 = &transfer_read;
@@ -90,6 +98,7 @@ template<variants V> struct x86_region_test_access {
             seg.pl = 0;
         }
     }
+
     static void protected_mode(core<V> &cpu, transfer_memory &m) {
         attach(cpu, m);
         descriptor(m, 0x1008, 0x9a); // ring-0 code selector 08
@@ -102,6 +111,7 @@ template<variants V> struct x86_region_test_access {
         cpu.regs.IDTR.base = 0x2000;
         cpu.regs.IDTR.limit = 0x1ff;
     }
+
     static u32 real_into(core<V> &cpu, transfer_memory &m, bool overflow) {
         attach(cpu, m);
         cpu.segd[SEG_CS].db = false;
@@ -113,12 +123,14 @@ template<variants V> struct x86_region_test_access {
         core<V>::ins_into(&cpu);
         return cpu.take_standalone_bus_wait(3);
     }
+
     static u32 pm_int_same(core<V> &cpu, transfer_memory &m) {
         protected_mode(cpu, m);
         gate(m, 0x2000 + 0x20 * 8, 0x08, 0x300, 0x8e);
         cpu.do_interrupt(0x20, -1, true);
         return cpu.take_standalone_bus_wait(17);
     }
+
     static u32 pm_gate_call_same(core<V> &cpu, transfer_memory &m) {
         protected_mode(cpu, m);
         gate(m, 0x1018, 0x08, 0x350, 0x8c);

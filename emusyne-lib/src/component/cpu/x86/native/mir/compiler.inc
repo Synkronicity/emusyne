@@ -574,14 +574,17 @@
             known &= other.known & ~(wide ^ other.wide);
             wide &= known;
         }
+
         void set(u32 slot, bool is_known, bool is_wide) {
             known = static_cast<u8>((known & ~(1u << slot)) | (is_known ? 1u << slot : 0));
             wide = static_cast<u8>((wide & ~(1u << slot)) | (is_known && is_wide ? 1u << slot : 0));
         }
+
         void copy(u32 dst, u32 src) { set(dst, known & (1u << src), wide & (1u << src)); }
         void push(bool is_known, bool is_wide) {
             known = static_cast<u8>(known << 1); wide = static_cast<u8>(wide << 1); set(0, is_known, is_wide);
         }
+
         void pop() {
             // A pop: the old ST0 becomes logical ST7.
             known = static_cast<u8>((known >> 1) | 0x80); wide >>= 1;
@@ -624,6 +627,7 @@
         }
         return f;
     }
+
     static std::vector<x87_width_facts> region_x87_widths(const native_block &nb) {
         if (!nb.region) return {};
         const auto &blocks = nb.region->blocks;
@@ -669,6 +673,7 @@
                                         FLV_SF | FLV_OF, FLV_ZF | FLV_SF | FLV_OF};
         return reads[(cc >> 1) & 7];
     }
+
     static std::pair<u8, u8> status_flag_effect(const cell_t &c) {
         const u32 op = c.opcode, op2 = c.opcode2, sub = (c.modrm >> 3) & 7;
         constexpr u8 none = 0, all = FLV_ALL;
@@ -729,6 +734,7 @@
             return {none, none}; // moves, extensions, MMX/SSE data
         return {all, none};
     }
+
     // Cannot raise a guest exception, whose frame would push EFLAGS.
     static bool status_flags_fault_free(const cell_t &c) {
         const u32 op = c.opcode, op2 = c.opcode2, sub = (c.modrm >> 3) & 7;
@@ -752,6 +758,7 @@
             return reg;
         return false;
     }
+
     static bool status_flags_leave(const cell_t &c) {
         const u32 op = c.opcode, sub = (c.modrm >> 3) & 7;
         return (op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE3) ||
@@ -759,6 +766,7 @@
             (op >= 0xCA && op <= 0xCF) || (op == 0xFF && sub >= 2 && sub <= 5) ||
             (op == 0x0F && c.opcode2 >= 0x80 && c.opcode2 <= 0x8F);
     }
+
     static std::vector<u8> status_flags_live(const native_block &nb,
                                              std::vector<u8> *observed_out = nullptr) {
         std::vector<u8> live(nb.icount + 1, FLV_ALL), observed(nb.icount + 1, FLV_ALL);
@@ -789,6 +797,7 @@
                  {MIR_T_D, "d0"}, {MIR_T_D, "d1"}, {MIR_T_D, "d2"}, {MIR_T_D, "d3"},
                  {MIR_T_D, "d4"}, {MIR_T_D, "d5"}, {MIR_T_D, "d6"}, {MIR_T_D, "d7"}}};
     }
+
     static MIR_item_t emit_region_x87_publication_function(const ectx &owner) {
         if (!owner.region_x87_publisher) return nullptr;
         ectx p{};
@@ -840,6 +849,7 @@
             std::chrono::steady_clock::now().time_since_epoch()) .count());
 #endif
     }
+
     static bool try_compile_para(MIR_context_t mc, state *st, native_block *nb, size_t ctx_index) {
 #if X86_JIT_X64_PIN
         if (!st->para_enabled) return false;

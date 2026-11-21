@@ -27,15 +27,18 @@
     static constexpr bool direct_katmai_mmx_0f(u8 op) {
         return katmai_mmx_0f(op);
     }
+
     static constexpr bool direct_sse_move_0f(u8 op) {
         return (op >= 0x10 && op <= 0x18) || op == 0x28 || op == 0x29 || op == 0x2b ||
                op == 0x50 || (op >= 0x54 && op <= 0x57) || op == 0xc6;
     }
+
     static constexpr bool direct_sse_fp_0f(u8 op) {
         return (op >= 0x2a && op <= 0x2f && op != 0x2b) ||
                (op >= 0x51 && op <= 0x53) || op == 0x58 || op == 0x59 ||
                (op >= 0x5c && op <= 0x5f) || op == 0xc2;
     }
+
     // Encoding-level #UD forms. FE /2-7 and FF /7 are #UD on 286+.
     static bool baseline_static_ud(const cell_t &c, u8 mode) {
         const u8 op = c.opcode;

@@ -39,6 +39,7 @@ struct bench {
         th->mem[addr & 0xFFFFFF] = val;
         if (th->wlog_n < 256) th->wlog[th->wlog_n++] = addr & 0xFFFFFF;
     }
+
     static u8 in8(void *, u16) { return 0xFF; }
     static void out8(void *, u16, u8) {}
 
@@ -50,6 +51,7 @@ struct bench {
         cpu.in8 = &bench::in8;
         cpu.out8 = &bench::out8;
     }
+
     ~bench() { page_aligned_ram::release(mem); }
 
     void prime(std::initializer_list<u8> code) { prime(code.begin(), static_cast<u8>(code.size())); }
@@ -73,21 +75,26 @@ struct bench {
             mem[v * 4 + 3] = 0;
         }
     }
+
     [[nodiscard]] u32 rd32(u32 a) const {
         return mem[a] | (mem[a + 1] << 8) | (mem[a + 2] << 16) | (static_cast<u32>(mem[a + 3]) << 24);
     }
+
     [[nodiscard]] u16 rd16(u32 a) const { return mem[a] | (mem[a + 1] << 8); }
     [[nodiscard]] u64 rd64(u32 a) const {
         return rd32(a) | (static_cast<u64>(rd32(a + 4)) << 32);
     }
+
     void wr32(u32 a, u32 v) {
         mem[a] = v & 0xFF; mem[a + 1] = (v >> 8) & 0xFF;
         mem[a + 2] = (v >> 16) & 0xFF; mem[a + 3] = v >> 24;
     }
+
     // true when the last step ended in the handler for `vector`
     [[nodiscard]] bool faulted(u8 vector) const {
         return cpu.regs.CS == 0 && cpu.regs.EIP == FAULT_IP_BASE + vector * 0x100u;
     }
+
     [[nodiscard]] bool no_fault() const { return cpu.regs.EIP < FAULT_IP_BASE; }
     [[nodiscard]] bool wrote(u32 addr) const {
         for (u32 i = 0; i < wlog_n; i++) if (wlog[i] == addr) return true;

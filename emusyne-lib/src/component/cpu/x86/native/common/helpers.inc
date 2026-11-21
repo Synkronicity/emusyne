@@ -21,6 +21,7 @@
         }
         st->ccall_site_overflow++;
     }
+
     [[gnu::always_inline]] static inline void cprof_mem(C *c, u32 family, u64 seg64,
                                                         u64 off64, u32 size, bool write,
                                                         bool checked = false) {
@@ -67,6 +68,7 @@
         return c->template cached_read<u8, false, false, false, false, false, true>(
             static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_read16(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_CACHED);
@@ -75,6 +77,7 @@
         return c->template cached_read<u16, false, false, false, false, false, true>(
             static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_read32(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_CACHED);
@@ -83,6 +86,7 @@
         return c->template cached_read<u32, false, false, false, false, false, true>(
             static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_checked_read64(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_CACHED);
@@ -93,6 +97,7 @@
         const u32 hi = c->template cached_read<u32, false, false, false, false, false, true>(static_cast<u32>(seg), static_cast<u32>(off) + 4);
         return static_cast<u64>(lo) | (static_cast<u64>(hi) << 32);
     }
+
     static u64 h_checked_read8(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_CACHED);
@@ -100,6 +105,7 @@
 #endif
         return c->template cached_read<u8, false, false, false, false, false, true>(static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_checked_read16(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_CACHED);
@@ -107,6 +113,7 @@
 #endif
         return c->template cached_read<u16, false, false, false, false, false, true>(static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_checked_read32(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_CACHED);
@@ -114,6 +121,7 @@
 #endif
         return c->template cached_read<u32, false, false, false, false, false, true>(static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static void h_write8(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_CACHED);
@@ -125,6 +133,7 @@
         cprof_write_result(c, seg, off, 1);
 #endif
     }
+
     static void h_write16(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_CACHED);
@@ -136,6 +145,7 @@
         cprof_write_result(c, seg, off, 2);
 #endif
     }
+
     static void h_write32(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_CACHED);
@@ -147,6 +157,7 @@
         cprof_write_result(c, seg, off, 4);
 #endif
     }
+
     static void h_checked_write8(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_CACHED);
@@ -157,6 +168,7 @@
         cprof_write_result(c, seg, off, 1);
 #endif
     }
+
     static void h_checked_write16(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_CACHED);
@@ -167,6 +179,7 @@
         cprof_write_result(c, seg, off, 2);
 #endif
     }
+
     static void h_checked_write32(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_CACHED);
@@ -177,6 +190,7 @@
         cprof_write_result(c, seg, off, 4);
 #endif
     }
+
     static u64 h_rd8(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_DIRECT);
@@ -184,6 +198,7 @@
 #endif
         return c->rd8(static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_rd16(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_DIRECT);
@@ -191,6 +206,7 @@
 #endif
         return c->rd16(static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static u64 h_rd32(C *c, u64 seg, u64 off) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_READ_DIRECT);
@@ -198,6 +214,7 @@
 #endif
         return c->rd32(static_cast<u32>(seg), static_cast<u32>(off));
     }
+
     static void h_wr8(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_DIRECT);
@@ -205,6 +222,7 @@
 #endif
         c->wr8(static_cast<u32>(seg), static_cast<u32>(off), static_cast<u8>(v));
     }
+
     static void h_wr16(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_DIRECT);
@@ -212,6 +230,7 @@
 #endif
         c->wr16(static_cast<u32>(seg), static_cast<u32>(off), static_cast<u16>(v));
     }
+
     static void h_wr32(C *c, u64 seg, u64 off, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_DIRECT);
@@ -262,6 +281,7 @@
                             c->native_lockstep_retired_hint, 1});
         }
     }
+
     static void h_native_watch_raw_write(C *c, u32 linear, u64 value, u64 meta) {
         const auto &cfg = c->native_memory_watch_options;
         if (cfg.physical_bytes.empty()) return;
@@ -290,10 +310,12 @@
             }
         }
     }
+
     static u64 h_lockstep_raw_read(C *c, u64 linear, u64 value, u64 size) {
         h_lockstep_raw_record(c, static_cast<u32>(linear), value, static_cast<u32>(size), false);
         return value;
     }
+
     static u64 h_native_watch_load(C *c, u64 host, u64 packed_address, u64 value) {
         const u32 offset = static_cast<u32>(packed_address);
         const u32 seg = static_cast<u32>(packed_address >> 32);
@@ -331,11 +353,13 @@
         fflush(out);
         std::_Exit(89);
     }
+
     static void h_lockstep_raw_write(C *c, u64 linear, u64 value, u64 meta) {
         const u32 size = static_cast<u32>(meta & 0xffu);
         h_lockstep_raw_record(c, static_cast<u32>(linear), value, size, true);
         h_native_watch_raw_write(c, static_cast<u32>(linear), value, meta);
     }
+
     static void h_lockstep_raw_host_write(C *c, u64 host, u64 value, u64 meta) {
         const u32 linear = static_cast<u32>(
             host - reinterpret_cast<u64>(c->host_mmu_write_window));
@@ -362,6 +386,7 @@
             c->native_rmw_direct_commit_ok(access) ? access.ram : nullptr;
         return access.value;
     }
+
     static u64 h_rmw_resolve8(C *c, u64 seg, u64 off) { return h_rmw_resolve<u8, false>(c, seg, off); }
     static u64 h_rmw_resolve16(C *c, u64 seg, u64 off) { return h_rmw_resolve<u16, false>(c, seg, off); }
     static u64 h_rmw_resolve32(C *c, u64 seg, u64 off) { return h_rmw_resolve<u32, false>(c, seg, off); }
@@ -370,30 +395,35 @@
     static u64 h_checked_rmw_resolve16(C *c, u64 seg, u64 off) { return h_rmw_resolve<u16, true>(c, seg, off); }
     static u64 h_checked_rmw_resolve32(C *c, u64 seg, u64 off) { return h_rmw_resolve<u32, true>(c, seg, off); }
     static u64 h_checked_rmw_resolve64(C *c, u64 seg, u64 off) { return h_rmw_resolve<u64, true>(c, seg, off); }
+
     static void h_rmw_commit8(C *c, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_RMW_COMMIT);
 #endif
         c->commit_rmw(S(c)->rmw8, static_cast<u8>(v));
     }
+
     static void h_rmw_commit16(C *c, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_RMW_COMMIT);
 #endif
         c->commit_rmw(S(c)->rmw16, static_cast<u16>(v));
     }
+
     static void h_rmw_commit32(C *c, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_RMW_COMMIT);
 #endif
         c->commit_rmw(S(c)->rmw32, static_cast<u32>(v));
     }
+
     static void h_rmw_commit64(C *c, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_RMW_COMMIT);
 #endif
         c->commit_rmw(S(c)->rmw64, v);
     }
+
     static u64 h_write_resolve(C *c, u64 seg, u64 off, u64 size) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_RESOLVE);
@@ -415,6 +445,7 @@
                 return 0;
         }
     }
+
     static u64 h_checked_write_resolve(C *c, u64 seg, u64 off, u64 size) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_WRITE_RESOLVE);
@@ -428,30 +459,35 @@
         }
         return 0;
     }
+
     static void h_push32(C *c, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_PUSH32);
 #endif
         c->push32(static_cast<u32>(v));
     }
+
     static u64 h_pop32(C *c) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_POP32);
 #endif
         return c->pop32();
     }
+
     static void h_push16(C *c, u64 v) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_PUSH16);
 #endif
         c->push16(static_cast<u16>(v));
     }
+
     static u64 h_pop16(C *c) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_POP16);
 #endif
         return c->pop16();
     }
+
     static u64 h_mask_refresh(C *c) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_MASK_REFRESH);
@@ -459,6 +495,7 @@
         c->native_mask_refresh();
         return 0;
     }
+
     static u64 h_irq_boundary(C *c) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_IRQ_BOUNDARY);
@@ -466,6 +503,7 @@
         c->request_pending_interrupt_boundary();
         return 0;
     }
+
     static void h_ret_near32(C *c, u64 imm) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_RET32);
@@ -478,6 +516,7 @@
         else c->regs.SP += static_cast<u16>(4 + imm);
         c->regs.EIP = target;
     }
+
     // DIV/IDIV #DE rolls EIP back to the DIV and leaves the pre-instruction
     // registers/flags standing.
     static u64 h_div_de(C *c) {
@@ -487,6 +526,7 @@
         c->fault_keep_flags(0);
         return 1;
     }
+
     static u64 h_gp13(C *c) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_GP13);
@@ -494,6 +534,7 @@
         c->fault(13);
         return 1;
     }
+
     static u64 h_set_seg(C *c, u64 idx, u64 selector) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_SEG_LOAD);
@@ -502,34 +543,43 @@
         if (idx == SEG_SS) c->interrupt_inhibit = true;
         return 0;
     }
+
     static u64 h_x87_apply_host_control(C *c) {
         c->fpu.apply_host_control();
         return 0;
     }
+
     static u64 h_mxcsr_take_host_status(C *c) { c->mxcsr_take_host_status(); return 0; }
     static u64 h_mxcsr_drop_host_status(C *c) { c->mxcsr_drop_host_status(); return 0; }
+
     static u64 h_sse_apply_rounding(C *c) {
         return c->fpu.apply_sse_rounding(c->mxcsr >> 13) ? 0 : 1;
     }
+
     static u64 X86_PARA_C_ABI h_para_exec_cell(C *c, u64 cell, u64 idx) {
         return c->native_exec_cell(reinterpret_cast<cell_t *>(cell), static_cast<u32>(idx), true);
     }
+
     static u64 X86_PARA_C_ABI h_para_device(C *c, u64 linear, u64 size, u64 mode) {
         return c->native_device_access(static_cast<u32>(linear), static_cast<u32>(size),
                                        static_cast<u32>(mode));
     }
+
     static u64 X86_PARA_C_ABI h_para_port(C *c, u64 port, u64 value, u64 mode) {
         return c->native_port_access(static_cast<u16>(port), static_cast<u32>(value),
                                      static_cast<u32>(mode));
     }
+
     static u64 X86_PARA_C_ABI h_para_invlpg(C *c, u64 linear) {
         c->native_invlpg(static_cast<u32>(linear));
         return 0;
     }
+
     static u64 X86_PARA_C_ABI h_para_cr0(C *c, u64 value) {
         c->native_write_cr0(static_cast<u32>(value));
         return 0;
     }
+
     static u64 h_exec_cell(C *c, u64 cell, u64 idx) {
 #if defined(PC_CI_NATIVE_CCALL_PROFILE)
         cprof(c, CPH_EXEC_CELL);
@@ -681,6 +731,7 @@
         for (u32 n = 0; n < p.size(); n++)
             c->native_pointer[NP_HELPER_BASE + n] = p[n].target;
     }
+
     static u32 native_pointer_index(const void *p) {
         const auto &h = helper_pointers();
         for (u32 n = 0; n < h.size(); n++)

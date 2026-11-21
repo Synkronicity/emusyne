@@ -15,16 +15,20 @@ struct integer_body {
         if (rex != 0x40) byte(rex);
         byte(op); byte(0xc0 | ((reg & 7) << 3) | (rm & 7));
     }
+
     void mov_imm(u32 reg, uint32_t v) {
         if (reg >= 8) byte(0x41);
         byte(0xb8 + (reg & 7)); imm32(v);
     }
+
     void alu_flags(u32) {
         flags_written = true;
     }
+
     size_t branch(u32 condition) {
         byte(0x0f); byte(0x80 + condition); const auto patch = code.size(); imm32(0); return patch;
     }
+
     void bind(size_t patch) {
         const uint32_t rel = static_cast<uint32_t>(code.size() - patch - 4);
         for (u32 n = 0; n < 4; ++n) code[patch + n] = rel >> (8 * n);
@@ -38,6 +42,7 @@ struct integer_body {
         }
         byte(0x9c);
     }
+
     void pop_flags() { byte(0x9d); flags_pop = code.size(); }
     void rollback(size_t to) {
         code.resize(to);
@@ -47,6 +52,7 @@ struct integer_body {
         }
         flags_pop = SIZE_MAX;
     }
+
     template<class Cell> bool shift32_cell(const Cell &c) {
         const u32 op = c.opcode, sub = (c.modrm >> 3) & 7, dst = pin(c.modrm & 7);
         if (!c.osize32 || !c.has_modrm || !c.ea.is_reg || sub < 4 ||
@@ -58,6 +64,7 @@ struct integer_body {
         rr(op, sub, dst); if (op == 0xc1) byte(c.immediate0);
         flags_written = true; return true;
     }
+
     template<class Cell> bool cell(const Cell &c) {
         if (c.has_lock || c.rep) return false;
         const u32 op = c.opcode, sub = (c.modrm >> 3) & 7;
@@ -168,6 +175,7 @@ struct integer_body {
         if (op == 0xff && sub <= 1) { rr(op, sub, rm); flags_written = true; return true; }
         return false;
     }
+
     // MOV/LEA/Jcc preserve the native flags.
     void continuation(uint32_t next, i32 condition = -1, int32_t relative = 0) {
         for (u32 b : {0x4c, 0x8b, 0x44, 0x24, 0x28, 0x45, 0x8b, 0x48, 0x24}) byte(b);
@@ -180,6 +188,7 @@ struct integer_body {
         }
         for (u32 b : {0x45, 0x89, 0x48, 0x24}) byte(b);
     }
+
     void charge(uint32_t cycles) {
         // LEA preserves all guest flags.
         for (u32 b : {0x4d, 0x8d, 0xad}) byte(b);
@@ -228,6 +237,7 @@ struct pinned_integer_artifact : integer_body {
         if (!fold.on) return 1;
         return (fold.base < 16 && fold.base >= 8 ? 1u : 0u) | (fold.index < 16 && fold.index >= 8 ? 2u : 0u);
     }
+
     void memory_operand(u32 reg, u32 base, int64_t displacement) {
         if (fold.on && base == 8 && !displacement) {
             const u32 b = fold.base, x = fold.index == 16 ? 4 : fold.index & 7;
@@ -248,25 +258,31 @@ struct pinned_integer_artifact : integer_body {
         if ((base & 7) == 4) byte(0x24);
         if (mod == 1) byte(disp); else if (mod == 2) imm32(disp);
     }
+
     void mem(u32 op, u32 reg, u32 base, int64_t displacement, bool wide = false) {
         byte(0x40 | (wide ? 8 : 0) | ((reg >> 3) << 2) | (base == 8 && !displacement ? operand_rex() : base >> 3)); byte(op);
         memory_operand(reg, base, displacement);
     }
+
     void load8(u32 reg, u32 base, int64_t displacement) {
         byte(0x40 | ((reg >> 3) << 2) | (base >> 3)); bytes({0x0f, 0xb6});
         memory_operand(reg, base, displacement);
     }
+
     void store8(int64_t displacement, u32 value) {
         mem(0xc6, 0, 15, displacement); byte(value);
     }
+
     void add_mem(u32 base, int64_t displacement, uint32_t value, bool wide = true) {
         mem(0x81, 0, base, displacement, wide); imm32(value);
     }
+
     void add_mem_neutral(u32 base, int64_t displacement, uint32_t value, bool wide = true) {
         mem(0x8b, 9, base, displacement, wide);
         mem(0x8d, 9, 9, static_cast<int32_t>(value), wide);
         mem(0x89, 9, base, displacement, wide);
     }
+
     template<class Layout> void materialize_clock(const Layout &l) {
         mem(0x8b, 8, 15, l.ccdl, true);
         bytes({0x4f, 0x8d, 0x04, 0x28}); // lea r8,[r8+r13]
@@ -301,6 +317,7 @@ struct pinned_integer_artifact : integer_body {
         } while (p < 128 && (q1 < delta || (q1 == delta && r1 == 0)));
         return {q2 + 1, add, p - 64};
     }
+
     // BMI2 MULX/SHRX and LEA, without touching guest RFLAGS.
     void udiv_rax(uint64_t d) {
         const auto m = magic_unsigned(d);
@@ -319,6 +336,7 @@ struct pinned_integer_artifact : integer_body {
         mov_imm(8, m.shift - 1);
         bytes({0xc4, 0xc2, 0xbb, 0xf7, 0xc2}); // shrx rax,r10,r8
     }
+
     // JECXZ tests the architectural count without disturbing guest RFLAGS.
     size_t count_branch(bool zero, bool word = false) {
         if (word) {
@@ -335,6 +353,7 @@ struct pinned_integer_artifact : integer_body {
         if (zero) bytes({0xeb, 5});
         byte(0xe9); const auto patch = code.size(); imm32(0); return patch;
     }
+
     size_t deadline_neutral() {
         bytes({0x49, 0x89, 0xca}); // mov r10,rcx
         bytes({0x4d, 0x89, 0xe8, 0x49, 0xf7, 0xd0}); // mov r8,r13; not r8
@@ -356,6 +375,7 @@ struct pinned_integer_artifact : integer_body {
         bytes({0x4c, 0x89, 0xd1});
         return exhausted;
     }
+
     size_t mask_rejected_neutral(u32 base, int64_t displacement, uint64_t mask) {
         bytes({0x49, 0x89, 0xc1, 0x9f, 0x0f, 0x90, 0xc0}); // mov r9,rax; lahf; seto al
         if (mask <= 0xffffffffull) { mem(0xf7, 0, base, displacement); imm32(static_cast<uint32_t>(mask)); }
@@ -366,6 +386,7 @@ struct pinned_integer_artifact : integer_body {
         bytes({0x04, 0x7f, 0x9e, 0x4c, 0x89, 0xc8}); // add al,127; sahf; mov rax,r9
         return rejected;
     }
+
     // LEA keeps the guest arithmetic flags live. Truncation is the guest's address-size wrap.
     template<class EA> void effective_address(const EA &ea) {
         const u32 base = ea.base == 255 ? 5 : pin(ea.base);
@@ -378,6 +399,7 @@ struct pinned_integer_artifact : integer_body {
         if (ea.base == 255 || mod == 2) imm32(disp); else if (mod == 1) byte(disp);
         if (!ea.address32) bytes({0x45, 0x0f, 0xb7, 0xc0}); // movzx r8d,r8w
     }
+
     template<class Cell> static bool lock_memory_cell(const Cell &c) {
         if (!c.has_modrm || c.ea.is_reg) return false;
         const u32 op = c.opcode, sub = (c.modrm >> 3) & 7;
@@ -392,6 +414,7 @@ struct pinned_integer_artifact : integer_body {
         if (op == 0xf6 || op == 0xf7) return sub == 2 || sub == 3;
         return (op == 0xfe || op == 0xff) && sub < 2;
     }
+
     template<class Cell> static bool memory_cell(const Cell &c, bool &write) {
         if (c.rep || (c.has_lock && !lock_memory_cell(c))) return false;
         const u32 op = c.opcode, sub = (c.modrm >> 3) & 7;
@@ -416,6 +439,7 @@ struct pinned_integer_artifact : integer_body {
         }
         return false;
     }
+
     // High byte registers cannot coexist with a REX memory base.
     void extract_high_byte(u32 parent) {
         bytes({0x49, 0x89, 0xc1}); // mov r9,rax
@@ -423,6 +447,7 @@ struct pinned_integer_artifact : integer_body {
         rr(0x89, 0, 10);
         bytes({0x4c, 0x89, 0xc8}); // mov rax,r9
     }
+
     void insert_high_byte(u32 parent) {
         const u32 borrowed = parent == 0 ? 1 : 0;
         bytes({0x49, 0x89, 0xc1 | (borrowed << 3)}); // mov r9,borrowed
@@ -430,16 +455,19 @@ struct pinned_integer_artifact : integer_body {
         bytes({0x88, 0xc4 | (borrowed << 3) | parent}); // mov ah/ch/dh/bh,al/cl
         bytes({0x4c, 0x89, 0xc8 | borrowed});
     }
+
     template<class Cell> void memory_prepare(const Cell &c) {
         const auto op = c.opcode;
         if ((op == 0x88 || op == 0x84 || op == 0x86 || (op < 0x40 && ((op & 7) == 0 || (op & 7) == 2))) &&
            ((c.modrm >> 3) & 7) >= 4) extract_high_byte((c.modrm >> 3) & 3);
     }
+
     template<class Cell> void memory_commit(const Cell &c) {
         if ((c.opcode != 0x8a && c.opcode != 0x86 && !(c.opcode < 0x38 && (c.opcode & 7) == 2)) || ((c.modrm >> 3) & 7) < 4) return;
         const u32 parent = (c.modrm >> 3) & 3;
         insert_high_byte(parent);
     }
+
     template<class Cell> bool extend_register(const Cell &c) {
         if (c.opcode != 0x0f || !c.has_modrm || !c.ea.is_reg ||
            (c.opcode2 != 0xb6 && c.opcode2 != 0xb7 && c.opcode2 != 0xbe && c.opcode2 != 0xbf)) return false;
@@ -453,6 +481,7 @@ struct pinned_integer_artifact : integer_body {
         byte(0x40 | ((destination >> 3) << 2) | (source >> 3)); bytes({0x0f, c.opcode2});
         byte(0xc0 | ((destination & 7) << 3) | (source & 7)); return true;
     }
+
     template<class Cell> void memory_instruction(const Cell &c) {
         const u32 op = c.opcode, sub = (c.modrm >> 3) & 7, reg = pin(sub);
         if (fold.on && fold.fs) byte(0x64); // FS
@@ -499,6 +528,7 @@ struct pinned_integer_artifact : integer_body {
         }
         else if (op == 0xff || (op == 0xf7 && sub == 3)) { flags_written = true; }
     }
+
     template<class Layout> void import_flags(const Layout &l, int64_t parity_pointer) {
         // Bit 1 and the host's IF.
         mov_imm(10, 0x202);
@@ -516,6 +546,7 @@ struct pinned_integer_artifact : integer_body {
         }
         bytes({0x41, 0x52, 0x9d}); // push r10; popfq
     }
+
     template<class Layout> void export_flags(const Layout &l, const integer_body &body) {
         const int64_t offsets[]{l.f_cf, l.f_pf, l.f_af, l.f_zf, l.f_sf, l.f_df, l.f_of};
         const u32 bits[]{0, 2, 4, 6, 7, 10, 11};

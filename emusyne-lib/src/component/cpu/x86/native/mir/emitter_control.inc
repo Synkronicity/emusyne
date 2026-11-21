@@ -6,6 +6,7 @@
             return false;
 #endif
         }
+
         void emit_x87_comparison(bool wide, MIR_reg_t lhs, MIR_reg_t rhs,
                                  bool allow_forward = false) {
             bool forward = false;
@@ -48,6 +49,7 @@
 #endif
             e3(MIR_LSH, r(t0), r(dst), i(8));
         }
+
         bool keep_pstate_across_internal_op() const {
 #if X86_JIT_NZCV_CFG
             return nzcv_pending && pstate_live;
@@ -55,6 +57,7 @@
             return false;
 #endif
         }
+
         void save_live_pstate(nzcv_reason reason) {
 #if X86_JIT_NZCV_CFG
             put(MIR_new_insn(mc, MIR_PSTATE_GET, r(pstate_save_tmp), r(freg[2])));
@@ -65,6 +68,7 @@
 #else
 #endif
         }
+
         void restore_live_pstate() {
 #if X86_JIT_NZCV_CFG
             put(MIR_new_insn(mc, MIR_PSTATE_SET, r(freg[2]), r(pstate_save_tmp)));
@@ -73,6 +77,7 @@
 #endif
 #endif
         }
+
         void e2(MIR_insn_code_t c, MIR_op_t d, MIR_op_t a) {
             const bool keep = pstate_clobber(c) && keep_pstate_across_internal_op();
             if (keep) save_live_pstate(NZR_CLOBBER);
@@ -84,6 +89,7 @@
                 a.u.mem.disp == L->fsw && a.u.mem.base == cpu)
                 put(MIR_new_insn(mc, MIR_AND, d, d, i(~static_cast<i64>(X87::SW_C1))));
         }
+
         void e3(MIR_insn_code_t c, MIR_op_t d, MIR_op_t a, MIR_op_t b) {
             const bool keep = pstate_clobber(c) && keep_pstate_across_internal_op();
             if (keep) save_live_pstate(NZR_CLOBBER);
@@ -91,14 +97,17 @@
             put(MIR_new_insn(mc, c, d, a, b));
             if (keep) restore_live_pstate();
         }
+
         cfg_owner current_cfg_owner() const {
             return {nzcv_pending, pstate_live, pstate_sub, pstate_mask, pstate_cell};
         }
+
         static bool same_cfg_owner(const cfg_owner &a, const cfg_owner &b) {
             if (a.pending != b.pending) return false;
             if (!a.pending) return true;
             return a.live == b.live && a.sub == b.sub && a.mask == b.mask && a.cell == b.cell;
         }
+
         void adopt_cfg_owner(const cfg_owner &o) {
             nzcv_pending = o.pending;
             pstate_live = o.live;
@@ -106,6 +115,7 @@
             pstate_mask = o.mask;
             pstate_cell = o.cell;
         }
+
         void emit_cfg_owner_conversion(const cfg_owner &from, const cfg_owner &to) {
 #if X86_JIT_NZCV_CFG
             if (same_cfg_owner(from, to)) return;
@@ -130,6 +140,7 @@
 #else
 #endif
         }
+
         void queue_cfg_edge_conversion(MIR_insn_t branch, MIR_label_t target,
                                        const cfg_owner &from, const cfg_owner &to) {
 #if X86_JIT_NZCV_CFG
@@ -139,6 +150,7 @@
 #else
 #endif
         }
+
         void note_cfg_edge(MIR_insn_t branch, MIR_label_t target) {
 #if X86_JIT_NZCV_CFG
             auto &ls = cfg_labels[target];
@@ -152,11 +164,14 @@
 #else
 #endif
         }
+
         void put_branch(MIR_insn_t branch, MIR_label_t target) {
             put(branch);
             note_cfg_edge(branch, target);
         }
+
         MIR_label_t lab() { return MIR_new_label(mc); }
+
         void place(MIR_label_t l) {
 #if X86_JIT_NZCV_CFG
             auto &ls = cfg_labels[l];
@@ -177,6 +192,7 @@
 #endif
             put(l);
         }
+
         void flush_cfg_trampolines() {
 #if X86_JIT_NZCV_CFG
             for (const auto &t : cfg_trampolines) {
@@ -187,6 +203,7 @@
             cfg_trampolines.clear();
 #endif
         }
+
         void br(MIR_insn_code_t c, MIR_label_t l, MIR_op_t a, MIR_op_t b) {
 #if X86_JIT_NZCV_CFG
             if (keep_pstate_across_internal_op()) {
@@ -220,6 +237,7 @@
             MIR_insn_t branch = MIR_new_insn(mc, c, MIR_new_label_op(mc, l), a, b);
             put_branch(branch, l);
         }
+
         bool can_preserve_pstate_diamond() const {
 #if X86_JIT_NZCV_CFG
             return nzcv_pending && pstate_live;
@@ -227,6 +245,7 @@
             return false;
 #endif
         }
+
         void br_eq_preserve(MIR_insn_code_t c, MIR_label_t l, MIR_op_t a, MIR_op_t b,
                             bool preserve) {
 #if X86_JIT_NZCV_CFG
@@ -251,6 +270,7 @@
 #endif
             br(c, l, a, b);
         }
+
         void br_straddle_preserve(MIR_label_t l, MIR_reg_t page_off, u32 size,
                                    bool preserve) {
 #if X86_JIT_NZCV_CFG
@@ -288,6 +308,7 @@
             cfg_reachable = false;
 #endif
         }
+
         void ret_imm(i64 v) {
             e2(MIR_MOV, r(t5), i(v));
             put(MIR_new_ret_insn(mc, 1, r(t5)));

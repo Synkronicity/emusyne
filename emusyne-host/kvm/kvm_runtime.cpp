@@ -170,12 +170,14 @@ inline void wrmsr(uint32_t msr, uint64_t value) {
 }
 
 inline void invlpg(uint64_t va) { asm volatile("invlpg (%0)" ::"r"(va) : "memory"); }
+
 inline void reload_cr3() {
     uint64_t cr3;
     asm volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3)::"memory");
 }
 
 uint64_t *table_at(uint64_t physical) { return reinterpret_cast<uint64_t *>(state.pool + (physical - pool_physical)); }
+
 uint64_t table_alloc() {
     if (state.pool_used + page > pool_bytes) return 0;
     const uint64_t physical = pool_physical + state.pool_used;
@@ -233,6 +235,7 @@ public:
         else if (full_) changed_ = true;
         else invlpg(va);
     }
+
     ~tlb_updates() { if (changed_) reload_cr3(); }
 };
 constexpr uint64_t pte_accessed_dirty = 0x60; // the hardware's A/D
@@ -423,6 +426,7 @@ void mark_host_write(uint64_t p, uint64_t n) {
 }
 
 bool in_write_log(uint64_t p) { return wlog.on && p >= wlog.base && p - wlog.base < wlog.pages * page; }
+
 void mark_host_iov(const iovec *iov, uint64_t count, uint64_t bytes) {
     for (uint64_t n = 0; n < count && bytes; ++n) {
         const uint64_t take = std::min<uint64_t>(bytes, iov[n].iov_len);
@@ -733,6 +737,7 @@ bool resident() {
 }
 
 bool fsgsbase() { return false; } // FS is glibc TLS here
+
 bool claim_low_va() {
     constexpr uintptr_t lo = 0x10000, hi = uintptr_t{64} << 30;
     void *got = mmap(reinterpret_cast<void *>(lo), hi - lo, PROT_NONE,
@@ -765,6 +770,7 @@ bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
 
 bool add_module(const void *) { return true; }
 bool add_object(void *pointer, size_t bytes, bool writable) { return add_memory(pointer, bytes, writable); }
+
 bool attach_current_thread() {
     const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
     if (state.owner && state.owner != tid) return false;
@@ -1234,6 +1240,7 @@ bool initialized() { return state.initialized; }
 memory_stats get_memory_stats() { return {state.faults, state.mappings, state.pool_used, state.service_flushes}; }
 bool add_runtime_modules() { return true; }
 exit_stats get_exit_stats() { return state.exits; }
+
 void count_syscalls_by_number(uint64_t *counts, size_t n) {
     for (size_t i = 0; i < n && i < state.syscalls.size(); ++i) counts[i] = state.syscalls[i];
 }
@@ -1361,6 +1368,7 @@ bool timer_registers::protect_checkpoint() const {
 }
 
 static void kick_handler(int) {}
+
 static bool install_kick() {
     static bool installed = false;
     if (installed) return true;
@@ -1461,6 +1469,7 @@ void unprotect_checkpoint() {
 
 uint64_t guest_counter() { return __rdtsc(); }
 uint64_t guest_counter_frequency() { return state.tsc_hz; }
+
 // MONITORX/MWAITX: user-level on AMD, with a TSC timeout.
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us) {
     static const bool mwaitx = [] {
@@ -1481,6 +1490,7 @@ void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t
 
 void schedule_service_timer(uint64_t compare) { dynamic.target = compare; }
 void unschedule_service_timer() { dynamic.target = 0; }
+
 void wait_until(uint64_t counter) {
     if (!resident()) { host_wait_until(counter); return; }
     wait_request request{counter};

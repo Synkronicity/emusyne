@@ -1,6 +1,7 @@
         void charge(i64 cycles) {
             if (cycles) e3(MIR_ADD, r(gbudget), r(gbudget), i(cycles));
         }
+
         void store_cycles(u32 upto) {
             e2(MIR_MOV, r(tclk), m(MIR_T_I64, L->ccdl, cpu));
             e3(MIR_ADD, r(tclk), r(tclk), r(gbudget));
@@ -9,6 +10,7 @@
             if (prefix[upto]) e3(MIR_ADD, r(tclk), r(tclk), i(static_cast<i64>(prefix[upto])));
             e2(MIR_MOV, m(MIR_T_I64, L->cycles, cpu), r(tclk));
         }
+
         void store_boundary_cycles() {
             e2(MIR_MOV, r(tclk), m(MIR_T_I64, L->ccdl, cpu));
             e3(MIR_ADD, r(tclk), r(tclk), r(gbudget));
@@ -16,18 +18,21 @@
             e3(MIR_ADD, r(tclk), r(tclk), r(tclk2));
             e2(MIR_MOV, m(MIR_T_I64, L->cycles, cpu), r(tclk));
         }
+
         void publish_master() {
             e2(MIR_MOV, r(tclk), m(MIR_T_I64, L->ccdl, cpu));
             e3(MIR_ADD, r(tclk), r(tclk), r(gbudget));
             e2(MIR_MOV, r(tclk2), m(MIR_T_I64, L->ccmc, cpu));
             e2(MIR_MOV, m(MIR_T_I64, 0, tclk2), r(tclk));
         }
+
         void reload_budget() {
             e2(MIR_MOV, r(tclk2), m(MIR_T_I64, L->ccmc, cpu));
             e2(MIR_MOV, r(tclk), m(MIR_T_I64, 0, tclk2));
             e2(MIR_MOV, r(tclk2), m(MIR_T_I64, L->ccdl, cpu));
             e3(MIR_SUB, r(gbudget), r(tclk), r(tclk2));
         }
+
         u16 staged_decoded_cycles() const {
             const u8 op = cell().opcode;
             const bool dynamic_rep =
@@ -37,6 +42,7 @@
                        ? 0
                        : static_cast<u16>(C::decoded_prefix_cycles(cell()) + stage_cyc_extra);
         }
+
         void stage_fault_x87(bool release_phys = true, bool publish_fault_note = true) {
             mmx_spill(true);
             if (x87_fault_opc && publish_fault_note) {
@@ -54,12 +60,14 @@
                 x87_spill(true);
             }
         }
+
         void rep_progress_cycles(MIR_reg_t dst) {
             if (cell().asize32) e2(MIR_UEXT32, r(dst), r(GR(1)));
             else e3(MIR_AND, r(dst), r(GR(1)), i(0xFFFF));
             e3(MIR_SUB, r(dst), r(rep_entry), r(dst));
             e3(MIR_MUL, r(dst), r(dst), i(rep_m));
         }
+
         void stage_fault(bool publish_gregs = false, bool restart_image = true) {
 #if defined(PC_CI_RUNTIME_PROFILES)
             census_bump(&st->sc_stage_fault, 1);
@@ -92,6 +100,7 @@
             e2(MIR_MOV, r(t5), i(prefix[k]));
             e2(MIR_MOV, m(MIR_T_I32, L->settle_prefix, cpu), r(t5));
         }
+
         void fault_site_marker(u8 kind) {
             const u32 id = static_cast<u32>(nb->fault_sites.size());
             fault_site site{offs[k], prefix[k],
@@ -213,6 +222,7 @@
             put(MIR_new_insn_arr(mc, MIR_USE, nops, ops));
             pending_fault_marker = id + 1;
         }
+
         void helper_return_marker() {
             if (!st->fault_site_meta) return;
             const u32 id = static_cast<u32>(nb->fault_sites.size());
@@ -222,6 +232,7 @@
             MIR_op_t ops[] = {i(static_cast<i64>(MIR_USE_PROFILE_MARKER)), i(id)};
             put(MIR_new_insn_arr(mc, MIR_USE, 2, ops));
         }
+
         void rep_checkpoint() {
             const u32 id = static_cast<u32>(nb->fault_sites.size());
             nb->fault_sites.push_back({offs[k], prefix[k],
@@ -232,6 +243,7 @@
             pending_fault_marker = id + 1;
             e2(MIR_MOV, m(MIR_T_I64, -24, cpu), i(0));
         }
+
         void stage_raw_access(u8 kind = 0) {
 #if X86_JIT_FLAG_NZCV
             if (nzcv_pending) {
@@ -269,6 +281,7 @@
             gpr_pin_release();
 #endif
         }
+
         void gpr_call_restore() {
 #if X86_JIT_GPR_PIN_CALLER
             reload_after_exec_cell();
@@ -352,6 +365,7 @@
             if (reconstruct_fault || self_write_check_pending) helper_return_marker();
             call_end(saved);
         }
+
         void call_v3(const void *f, MIR_item_t proto, MIR_op_t a1, MIR_op_t a2, MIR_op_t a3,
                      bool preserve_nzcv = true, bool reconstruct_fault = false) {
             const auto saved = call_begin(preserve_nzcv);
@@ -361,6 +375,7 @@
             if (reconstruct_fault || self_write_check_pending) helper_return_marker();
             call_end(saved);
         }
+
         void call_v1(const void *f, MIR_item_t proto, MIR_op_t a1,
                      bool preserve_nzcv = true, bool reconstruct_fault = false) {
             const auto saved = call_begin(preserve_nzcv);
@@ -370,6 +385,7 @@
             if (reconstruct_fault || self_write_check_pending) helper_return_marker();
             call_end(saved);
         }
+
         void call_rv0(const void *f, MIR_item_t proto, MIR_reg_t ret,
                       bool preserve_nzcv = true, bool reconstruct_fault = false) {
             const auto saved = call_begin(preserve_nzcv);
@@ -379,12 +395,14 @@
             if (reconstruct_fault || self_write_check_pending) helper_return_marker();
             call_end(saved);
         }
+
         void call_direct_rv0(const void *f, MIR_reg_t ret) {
             const auto saved = call_begin();
             e2(MIR_MOV, r(tfn), i(reinterpret_cast<i64>(f)));
             put(MIR_new_call_insn(mc, 4, MIR_new_ref_op(mc, p_r0), r(tfn), r(ret), r(cpu)));
             call_end(saved);
         }
+
         void call_direct_rv2(const void *f, MIR_reg_t ret, MIR_op_t a1, MIR_op_t a2) {
             const auto saved = call_begin();
             e2(MIR_MOV, r(tfn), i(reinterpret_cast<i64>(f)));
@@ -392,6 +410,7 @@
                                   a2));
             call_end(saved);
         }
+
         void ensure_x87_host_control() {
             if (x87_host_control_clean) return;
             MIR_label_t Lclean = lab();
@@ -402,6 +421,7 @@
             x87_host_control_clean = true;
             sse_forget();
         }
+
         void call_rv3(const void *f, MIR_item_t proto, MIR_reg_t ret, MIR_op_t a1, MIR_op_t a2,
                       MIR_op_t a3, bool preserve_nzcv = true,
                       bool reconstruct_fault = false) {
@@ -413,6 +433,7 @@
             if (reconstruct_fault || self_write_check_pending) helper_return_marker();
             call_end(saved);
         }
+
         void call_xspill(const void *f, MIR_item_t proto, MIR_reg_t ret, MIR_op_t mask,
                          MIR_op_t (&bits)[8]) {
             const auto saved = call_begin();

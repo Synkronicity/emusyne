@@ -14,6 +14,7 @@ static void resolve_host() {
 
 void *malloc(size_t bytes) { return mi_malloc(bytes); }
 void *calloc(size_t count, size_t bytes) { return mi_calloc(count, bytes); }
+
 void free(void *p) {
     if (!p || mi_is_in_heap_region(p)) mi_free(p);
     else { if (!host_free) resolve_host(); host_free(p); }

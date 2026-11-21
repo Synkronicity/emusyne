@@ -314,6 +314,7 @@
         L.native_pointer = off(&c->native_pointer[0]);
         return L;
     }
+
     static i64 off2(const void *base, const void *p) {
         return static_cast<i64>(reinterpret_cast<const char *>(p) -
                                 reinterpret_cast<const char *>(base));

@@ -55,6 +55,7 @@
                     .offset = tail, .reg = ret});
                 return out.define_aarch64(words, patches, no_recovery, error);
             };
+
             for (u32 operation = 0; operation < 9; ++operation)
                 for (u32 width = 0; width < 3; ++width)
                     for (u32 source_high = 0; source_high < 2; ++source_high)

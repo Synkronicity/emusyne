@@ -35,6 +35,7 @@ struct boundary_diagnostic_config {
     bool force(u64 cycle) const {
         return force_every_boundary || (force_window && force_window->contains(cycle));
     }
+
     bool valid() const {
         return (!trace || trace->first <= trace->last) &&
                (!force_window || force_window->first <= force_window->last) &&

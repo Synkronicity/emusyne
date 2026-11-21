@@ -129,6 +129,7 @@
         return c.seg_override < 0 ? static_cast<u32>(c.ea.default_seg)
                                   : static_cast<u32>(c.seg_override);
     }
+
     static MIR_reg_t emit_ea(ectx &e, const cell_t &c) {
         const i64 displacement = static_cast<i64>(c.ea.displacement);
         bool started = false;
@@ -148,6 +149,7 @@
         if (!c.ea.address32) e.e2(MIR_UEXT16, e.r(e.tea), e.r(e.tea));
         return e.tea;
     }
+
     // Target checks precede CALL/RET stack commits: exception delivery retains its original EIP
     // and register image.
     static void check_code_target(ectx &e, MIR_reg_t target) {
@@ -160,12 +162,14 @@
         e.cfg_reachable = false;
         e.place(valid);
     }
+
     static void branch_target(ectx &e, MIR_reg_t dst, i64 delta) {
         e.e3(MIR_ADD, e.r(dst), e.r(e.veip), e.i(delta));
         if (!e.cell().osize32 || !(e.snap & (C::NSM_FLAT0 << SEG_CS)))
             e.e2(e.cell().osize32 ? MIR_UEXT32 : MIR_UEXT16, e.r(dst), e.r(dst));
         if (!e.cs_pin_bit) check_code_target(e, dst);
     }
+
     static void store_eip(ectx &e, i64 delta, bool branch = false) {
         if (branch) branch_target(e, e.t5, delta);
         else {
@@ -181,6 +185,7 @@
 #endif
         e.did_eip = true;
     }
+
     static void store_eip_reg(ectx &e, MIR_reg_t v) {
 #if X86_JIT_PC_RESIDENT
         e.e2(MIR_UEXT32, e.r(e.gpc), e.r(v));
@@ -190,6 +195,7 @@
 #endif
         e.did_eip = true;
     }
+
     static void sx32(ectx &e, MIR_reg_t v) { e.e2(MIR_EXT32, e.r(v), e.r(v)); }
 
     static void load_reg_operand(ectx &e, u32 idx, u32 bits, MIR_reg_t dst) {
@@ -197,11 +203,13 @@
         else if (bits == 16) e.get16(idx, dst);
         else e.e2(MIR_MOV, e.r(dst), e.r(e.GR(idx)));
     }
+
     static void store_reg_operand(ectx &e, u32 idx, u32 bits, MIR_reg_t src) {
         if (bits == 8) e.set8(idx, src);
         else if (bits == 16) e.set16(idx, src);
         else e.set32(idx, src);
     }
+
     static i64 imm_for(const cell_t &c, u32 bits) { // grp1/ALU immediate with 83's sign-extension
         const u32 v = c.immediate0;
         if (c.opcode == 0x83)

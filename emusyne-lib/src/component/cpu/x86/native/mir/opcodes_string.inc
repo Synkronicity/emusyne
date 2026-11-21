@@ -62,6 +62,7 @@
         return true;
 #endif
     }
+
     static void emit_rep_bulk(ectx &e, const cell_t &c, u32 op, MIR_label_t Ltop, MIR_label_t Lstop) {
         const bool movs = op == 0xA4 || op == 0xA5;
         const u32 esz = (op & 1) ? (c.osize32 ? 4u : 2u) : 1u, lg = esz == 4 ? 2u : esz == 2 ? 1u : 0u;

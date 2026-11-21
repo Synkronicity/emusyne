@@ -76,10 +76,12 @@ struct observer {
         std::fputs("]}\n", output);
         std::fflush(output);
     }
+
     ~observer() {
         if (!finished) finish(false);
         if (output) std::fclose(output);
     }
+
     void access(const demand &d) { for (auto &m : models) m.access(d); }
     void pressure(const page_table_pressure &tables, const projection_pressure &host,
                   bool after_cr3, u64 frame) {
@@ -101,6 +103,7 @@ struct observer {
             (unsigned long long)c.itlb_misses, (unsigned long long)c.dtlb_misses,
             (unsigned long long)c.cr3_reloads);
     }
+
     void port(bool write, u32 number, u32 width, u32 cr3) {
         for (auto &m : models) m.port(write, number, width);
         const u64 key = (u64(fetch_pc) << 24) | (u64(number) << 8) | (width << 1) | write;
@@ -115,6 +118,7 @@ struct observer {
         }
         ++port_overflow; ++frame_port_overflow;
     }
+
     void print_ports(u64 frame) {
         for (const auto &site : ports) if (site.count)
             std::fprintf(output, "{\"type\":\"port_site\",\"frame\":%llu,\"linear_pc\":%u,"
@@ -127,12 +131,14 @@ struct observer {
                 (unsigned long long)frame, (unsigned long long)frame_port_overflow);
         ports.fill({}); frame_port_overflow = 0;
     }
+
     void fault() {
         if (active && depth) ++faulted_scopes;
         depth = 0;
         fetch_unretired = false;
         ++generation;
     }
+
     void print(const char *kind, const model &m, const counters &c, u64 frame, u64 cycles) {
         std::fprintf(output, "{\"type\":\"%s\",\"model\":\"%.*s\",\"frame\":%llu,"
             "\"guest_cycles\":%llu,\"counts\":{", kind, (int)m.config().name.size(),
@@ -145,6 +151,7 @@ struct observer {
         });
         std::fputs("}}\n", output);
     }
+
     void frame(u64 frame, u64 cycles) {
         if (finished) return;
         if (active) {
@@ -163,6 +170,7 @@ struct observer {
         }
         active = next_active;
     }
+
     void finish(bool interval_complete) {
         if (finished) return;
         finished = true;

@@ -16,6 +16,7 @@ struct memory_layout {
     bool is_lfb(u32 address) const {
         return lfb_active && address >= lfb_base && address - lfb_base < lfb_bytes;
     }
+
     bool is_hole(u32 address) const {
         return legacy_hole && address >= 0xa0000 && address < 0x100000;
     }

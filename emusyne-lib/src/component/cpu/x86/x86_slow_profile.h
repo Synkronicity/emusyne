@@ -35,22 +35,27 @@ struct slow_profile {
         std::fputs("mask,name\n", bits_file);
         std::fputs("frame,native,ci,resume,resolver\n", hot_file);
     }
+
     ~slow_profile() {
         if (file) std::fclose(file);
         if (keys_file) std::fclose(keys_file);
         if (bits_file) std::fclose(bits_file);
         if (hot_file) std::fclose(hot_file);
     }
+
     void label(const char *name, std::uint64_t mask) {
         std::fprintf(bits_file, "%016llx,%s\n", (unsigned long long)mask, name);
     }
+
     std::uint64_t *select_key(unsigned reason, unsigned mode, unsigned hot_mode,
                              std::uint64_t hot_key, std::uint64_t current_key) {
         return key_counts[{reason, mode, hot_mode, hot_key, current_key}].data();
     }
+
     std::uint64_t *select(unsigned reason, unsigned mode) {
         return counts.data() + ((reason * modes + mode) * width);
     }
+
     template<class Cell> static unsigned family(const Cell *cells, unsigned count) {
         unsigned bits = 0;
         for (unsigned i = 0; i < count; ++i) {
@@ -67,6 +72,7 @@ struct slow_profile {
         }
         return bits;
     }
+
     void finish_frame() {
         std::uint64_t totals[4]{};
         for (unsigned b = 0; b < width; ++b) totals[b / families] += hot_counts[b];

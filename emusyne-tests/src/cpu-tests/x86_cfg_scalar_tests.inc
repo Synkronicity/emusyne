@@ -13,6 +13,7 @@ template<class Machine> struct cfg_shared_ram {
         m.cpu.set_fast_ram(backing,size);
         m.cpu.host_mmu_window = m.cpu.host_mmu_write_window = window;
     }
+
     ~cfg_shared_ram() {
         m.mem = original; m.cpu.set_fast_ram(original,size);
         m.cpu.host_mmu_window = m.cpu.host_mmu_write_window = original;

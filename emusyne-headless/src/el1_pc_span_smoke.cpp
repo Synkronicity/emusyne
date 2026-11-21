@@ -19,6 +19,7 @@ constexpr u32 handler=0x11000, data=0x12000, suffix=0x15000, stack=0x18000;
 struct state { PC::core *pc; u32 address, warm_address; bool write; bool premap; bool base_displacement; u64 native_before{}, test_fault_before{}, test_fault_after{}; };
 void put32(PC::core &pc,u32 a,u32 v) { std::memcpy(pc.ram_at(a),&v,4); }
 u32 get32(PC::core &pc,u32 a) { u32 v; std::memcpy(&v,pc.ram_at(a),4); return v; }
+
 void run_phase(PC::core &pc) {
     // Cached execution stops at real scheduler events, not run_for_cycles' soft
     // budget. Give each warm/test phase its own actual deadline; otherwise the

@@ -1,6 +1,7 @@
     static MIR_reg_t sse_reg(ectx &e, const char *, u32 = 0, MIR_type_t type = MIR_T_I64) {
         return e.temp(type);
     }
+
     static MIR_reg_t sse_address(ectx &e, const cell_t &c, const char *name = "address") {
         emit_ea(e, c);
         if (!c.asize32) e.e2(MIR_UEXT16, e.r(e.tea), e.r(e.tea));
@@ -12,6 +13,7 @@
 #endif
         return address;
     }
+
     static MIR_reg_t sse_piece(ectx &e, MIR_reg_t address, u32 offset) {
 #if X86_JIT_X64_PIN
         e.e3(MIR_ADD, e.r(e.tpiece), e.r(address), e.i(offset));
@@ -21,6 +23,7 @@
         return e.tea;
 #endif
     }
+
     static void sse_gate(ectx &e, MIR_label_t bad) {
         e.req |= C::NSM_FPU_OK | C::NSM_CS32;
         // CR4.OSFXSR
@@ -30,6 +33,7 @@
         e.br(MIR_BEQ, bad, e.r(e.t0), e.i(0));
         e.sse_cr4_checked = true;
     }
+
     static void sse_alignment(ectx &e, const cell_t &c, MIR_reg_t address,
                               u32 mask, MIR_label_t bad) {
         // Alignment is architectural, after segment-base addition.
@@ -43,6 +47,7 @@
         }
         e.br(MIR_BNE, bad, e.r(e.t0), e.i(0));
     }
+
     static std::array<MIR_reg_t, 4> sse_load_bank(ectx &e, u32 index, const char *name) {
         std::array<MIR_reg_t, 4> value{};
         for (u32 n = 0; n < 4; ++n) {
@@ -51,6 +56,7 @@
         }
         return value;
     }
+
     static std::array<MIR_reg_t, 4> sse_read(ectx &e, const cell_t &c, u32 bytes,
                                            MIR_label_t bad, bool aligned = true) {
         if (c.ea.is_reg) return sse_load_bank(e, c.modrm & 7, "source");
@@ -65,6 +71,7 @@
         }
         return value;
     }
+
     static void sse_store_bank(ectx &e, u32 index, const std::array<MIR_reg_t, 4> &value,
                                u32 count = 4, u32 start = 0) {
 #if defined(__aarch64__)
@@ -81,6 +88,7 @@
         e.xmm_bank_written = true;
 #endif
     }
+
     static void sse_write(ectx &e, const cell_t &c, const std::array<MIR_reg_t, 4> &value,
                           u32 bytes, MIR_label_t bad, bool aligned = false) {
         const auto address = sse_address(e, c);
@@ -98,6 +106,7 @@
             mem_write(e, ea_seg(c), sse_piece(e, address, n), size, piece, SK_CACHED);
         }
     }
+
     static void emit_sse_moves(ectx &e, const cell_t &c) {
         const u8 op = c.opcode2;
         const u32 reg = (c.modrm >> 3) & 7, rm = c.modrm & 7;

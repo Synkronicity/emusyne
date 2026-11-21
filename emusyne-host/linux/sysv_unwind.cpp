@@ -84,6 +84,7 @@ int64_t sleb(const uint8_t *&p) {
 }
 
 template<typename T> T load(const uint8_t *p) { T v; std::memcpy(&v, p, sizeof v); return v; }
+
 bool encoded(const uint8_t *&p, uint8_t enc, uintptr_t datarel, uint64_t &out) {
     if (enc == 0xff) { out = 0; return true; }
     const uint8_t *field = p;

@@ -25,6 +25,7 @@ struct guard {
     ~guard() { lock.clear(std::memory_order_release); }
 };
 bool occupied(size_t page) { return (used[page / 64] >> (page % 64)) & 1; }
+
 void mark(size_t page, bool value) {
     if (value) used[page / 64] |= uint64_t{1} << (page % 64);
     else used[page / 64] &= ~(uint64_t{1} << (page % 64));
@@ -141,6 +142,7 @@ bool initialize(size_t bytes) {
 }
 
 MIR_code_alloc *allocator() { return &callbacks; }
+
 bool contains(uintptr_t address, size_t bytes) {
     return base && bytes && address >= base && bytes <= capacity && address - base <= capacity - bytes;
 }

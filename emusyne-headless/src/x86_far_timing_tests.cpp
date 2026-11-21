@@ -11,6 +11,7 @@ template<variants V> struct x86_region_test_access {
         const auto &m = *static_cast<const memory *>(p);
         return physical < m.bytes.size() ? m.bytes[physical] : 0xff;
     }
+
     static u32 cost(core<V> &cpu, bool mode32, std::initializer_list<u8> code,
                     u8 expected_length, const char *label, unsigned &failures) {
         memory m;

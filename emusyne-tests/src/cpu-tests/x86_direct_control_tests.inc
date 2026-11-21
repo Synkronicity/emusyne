@@ -155,6 +155,7 @@
             direct_fault_cpu->d.start_IP == 0xBAD00000;
         return direct_fault(opaque, address, context);
     }
+
     static bool direct_control_raw_faults(core<V> &cpu, u64 &cases) {
         constexpr size_t bytes = 0x10000;
         auto *window = el1_test_memory::anonymous(bytes, PROT_READ | PROT_WRITE);

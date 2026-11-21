@@ -112,11 +112,13 @@ struct rep_batch_snapshot {
         di += completed * width;
         return true;
     }
+
     void resume(std::uint32_t &cx, std::uint32_t &si, std::uint32_t &di) {
         if (!pending) return;
         cx = ecx; si = esi; di = edi;
         pending = false;
     }
+
     void abandon() { pending = false; }
 };
 

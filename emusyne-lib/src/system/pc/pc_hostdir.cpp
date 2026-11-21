@@ -68,6 +68,7 @@ std::string to_83(const std::string &in)
 }
 
 void put16(std::vector<u8> &v, size_t off, u16 x) { v[off] = x & 0xFF; v[off + 1] = x >> 8; }
+
 void put32(std::vector<u8> &v, size_t off, u32 x)
 {
     v[off] = x & 0xFF; v[off + 1] = (x >> 8) & 0xFF; v[off + 2] = (x >> 16) & 0xFF; v[off + 3] = x >> 24;

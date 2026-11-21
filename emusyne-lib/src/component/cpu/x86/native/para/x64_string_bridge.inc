@@ -109,23 +109,28 @@
                     body.byte(0x66); body.byte(0x48 | ((xmm >> 3) << 2) | (reg >> 3));
                     body.bytes({0x0f, 0x6e, 0xc0 | ((xmm & 7) << 3) | (reg & 7)});
                 };
+
                 const auto from_xmm = [&](u32 reg, u32 xmm, bool wide = true) {
                     body.byte(0x66); body.byte(0x40 | (wide ? 8 : 0) | ((xmm >> 3) << 2) | (reg >> 3));
                     body.bytes({0x0f, 0x7e, 0xc0 | ((xmm & 7) << 3) | (reg & 7)});
                 };
+
                 const auto sub_xmm = [&](u32 dst, u32 src) {
                     body.byte(0x66); body.byte(0x40 | ((dst >> 3) << 2) | (src >> 3));
                     body.bytes({0x0f, 0xfb, 0xc0 | ((dst & 7) << 3) | (src & 7)});
                 };
+
                 const auto lea_add = [&](u32 reg, u32 index, u8 disp8) { // lea reg,[reg+index+disp8]
                     body.bytes({static_cast<u8>(0x48 | ((reg >> 3) << 2) | ((index >> 3) << 1) | (reg >> 3)), 0x8d,
                                 static_cast<u8>((disp8 ? 0x44 : 0x04) | ((reg & 7) << 3)),
                                 static_cast<u8>(((index & 7) << 3) | (reg & 7))});
                     if (disp8) body.byte(disp8);
                 };
+
                 const auto movzx16 = [&](u32 reg) {
                     body.bytes({0x0f, 0xb7, static_cast<u8>(0xc0 | ((reg & 7) << 3) | (reg & 7))});
                 };
+
                 const auto rebase = [&](u32 reg, u32 window, u32 seg, u32 upper) {
                     body.rr(0x89, reg, reg); // mov esi,esi
                     if (a16) {
@@ -141,6 +146,7 @@
                     from_xmm(10, window);
                     lea_add(reg, 10, 0);
                 };
+
                 const auto unbase = [&](u32 reg, u32 seg, u32 upper) {
                     body.mem(0x8b, 10, 15, l.segd + seg * l.segd_stride + l.sg_base);
                     body.bytes({0x49, 0xf7, 0xd2}); // not r10
@@ -178,6 +184,7 @@
                 size_t zero = 0;
                 if (st->real_ts) x64::ts_border_enter_neutral(body, l.guest_ts);
                 if (!c.rep) { expand_down_checks(); based_checks(); }
+
                 if (c.rep) {
                     zero = body.count_branch(true, a16); // a 16-bit REP counts CX
                     expand_down_checks();
@@ -191,6 +198,7 @@
                         to_xmm(8, 9);
                     } else { body.rr(0x89, 1, 9); to_xmm(8, 9); }
                 }
+
                 if (c.rep && !exit_deadline) {
                     to_xmm(9, 9); from_xmm(1, 9);
                 } else if (c.rep) {
@@ -213,6 +221,7 @@
                     body.bind(all); from_xmm(9, 8); to_xmm(9, 9); body.bind(selected);
                     from_xmm(1, 9);
                 }
+
                 if (reads_source) {
                     if (src_based) rebase(6, 14, source, 8);
                     else {
@@ -220,6 +229,7 @@
                         body.bytes({0x4a, 0x8d, 0x34, 0x06}); // lea rsi,[rsi+r8]
                     }
                 }
+
                 if (destination) {
                     if (dst_based) rebase(7, destination_base, SEG_ES, 9);
                     else {
@@ -245,10 +255,12 @@
                     to_xmm(12, 6); sub_xmm(12, 14); from_xmm(6, 12, false);
                     if (src_based) unbase(6, source, 8);
                 }
+
                 if (destination) {
                     to_xmm(12, 7); sub_xmm(12, destination_base); from_xmm(7, 12, false);
                     if (dst_based) unbase(7, SEG_ES, 9);
                 }
+
                 if (c.rep) {
                     // A compare may stop: hardware RCX contains the unexecuted part.
                     if (compare) { to_xmm(12, 1); sub_xmm(9, 12); }

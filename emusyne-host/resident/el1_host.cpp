@@ -22,6 +22,7 @@ uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
 void schedule_service_timer(uint64_t) {}
 void unschedule_service_timer() {}
+
 bool set_host_service(host_service id, host_service_handler h) {
     return whp::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
 }
@@ -38,6 +39,7 @@ bool map_resident_memory(uint64_t va, const void *p, size_t n, bool w) { return 
 bool protect_resident_memory(uint64_t va, size_t n, bool r, bool w) { return whp::protect_memory(va, n, r, w); }
 bool unmap_resident_memory(uint64_t va, size_t n) { return whp::unmap_memory(va, n); }
 bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
+
 resident_memory_stats get_resident_memory_stats() {
     const auto s = whp::get_memory_stats(); return {s.faults, s.mappings, s.table_bytes};
 }
@@ -48,6 +50,7 @@ bool available() { return whp::available(); }
 bool shutdown() { return whp::shutdown(); }
 void mark_process_layout() {}
 bool restartable() { return !whp::initialized(); }
+
 int enter(int (*fn)(void *), void *arg) {
     static uint64_t prepared{};
     if (prepared != whp::generation()) {
@@ -83,6 +86,7 @@ uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
 void schedule_service_timer(uint64_t) {}
 void unschedule_service_timer() {}
+
 bool set_host_service(host_service id, host_service_handler h) {
     return kvm::set_host_service(static_cast<unsigned>(id), {h.opaque, h.request_bytes, h.invoke});
 }
@@ -99,6 +103,7 @@ bool map_resident_memory(uint64_t va, const void *p, size_t n, bool w) { return 
 bool protect_resident_memory(uint64_t va, size_t n, bool r, bool w) { return kvm::protect_memory(va, n, r, w); }
 bool unmap_resident_memory(uint64_t va, size_t n) { return kvm::unmap_memory(va, n); }
 bool map_resident_linear_page(uint32_t, const void *, bool) { return false; }
+
 resident_memory_stats get_resident_memory_stats() {
     const auto s = kvm::get_memory_stats(); return {s.faults, s.mappings, s.table_bytes};
 }

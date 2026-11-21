@@ -319,6 +319,7 @@ void halt_until_event(uint64_t counter, const volatile bool *woken) {
 }
 
 void wait_until(uint64_t counter) { halt_until_event(counter, nullptr); }
+
 bool nap(uint64_t ticks) {
     halt_until_event(guest_counter() + ticks, nullptr);
     return true;

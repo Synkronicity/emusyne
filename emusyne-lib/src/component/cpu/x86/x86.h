@@ -170,6 +170,7 @@ public:
         d.rep_budget_end = true;
         virtual_end() = true;
     }
+
     [[nodiscard]] bool reset_requested() const { return guest_reset_pending; }
     bool service_requested_reset() {
         if (!guest_reset_pending) return false;
@@ -198,6 +199,7 @@ public:
     [[nodiscard]] u32 interrupted_step_cycles() {
         return take_standalone_bus_wait(instruction_ticks(d.cyc));
     }
+
     fault_jmp_context &fault_context() { return fault_jmp; }
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     fault_jmp_context &active_fault_context();
@@ -211,6 +213,7 @@ public:
         cached_chain_host_mmu = raw;
         return result;
     }
+
     [[nodiscard]] bool host_mmu_supervisor_windows() const {
 #if defined(PC_CI_SUPERVISOR_WINDOWS)
         return host_mmu_projection_span != 0;
@@ -218,6 +221,7 @@ public:
         return false;
 #endif
     }
+
     [[nodiscard]] bool host_mmu_cpl_admitted() const {
 #if defined(PC_CI_SUPERVISOR_WINDOWS)
         return cpl() == 3 || host_mmu_supervisor_windows();
@@ -225,13 +229,16 @@ public:
         return cpl() == 3 || cpl() == 0;
 #endif
     }
+
     [[nodiscard]] u32 host_mmu_projection(bool write) const {
         if (!host_mmu_supervisor_windows() || cpl() == 3) return write ? 1 : 0;
         return write ? ((regs.CR0 & 0x10000u) ? 3 : 4) : 2;
     }
+
     [[nodiscard]] u8 host_mmu_alias_bit(bool write) const {
         return static_cast<u8>(1u << host_mmu_projection(write));
     }
+
     void host_mmu_set_windows(u8 *read, u8 *write, u64 span = 0) {
         host_mmu_window = read; host_mmu_write_window = write;
 #if defined(PC_CI_SUPERVISOR_WINDOWS)
@@ -240,6 +247,7 @@ public:
 #else
 #endif
     }
+
     void host_mmu_refresh_windows() {
 #if defined(PC_CI_SUPERVISOR_WINDOWS) && !defined(PC_CI_ONE_WINDOW)
         if (host_mmu_projection_span) {
@@ -262,6 +270,7 @@ public:
         } else host_mmu_para_window = host_mmu_window == host_mmu_write_window ? host_mmu_window : nullptr;
 #endif
     }
+
     template<bool RequireChain = true>
     bool host_mmu_translate(u32 linear, bool write, u32 &physical) {
         if ((RequireChain && !cached_chain_active) || access_cpl_active() ||
@@ -309,6 +318,7 @@ public:
 #endif
         return true;
     }
+
     [[nodiscard]] bool native_device_translate(u32 linear, u32 size, bool write, u32 &physical) const {
         if (!tlb || !(regs.CR0 & 0x80000000u) || (linear & 0xFFFu) + size > 0x1000u) return false;
         const tlb_entry &entry = tlb[(linear >> 12) & 2047];
@@ -321,6 +331,7 @@ public:
         if (write && physical_page_sourced(physical)) return false;
         return !ram_at(physical, size);
     }
+
     [[nodiscard]] bool native_device_walk_quiet(u32 linear, bool write) const {
         if (!traits::isa386 || !(regs.CR0 & 0x80000000u)) return false;
         const u32 pde_a = backing_physical((regs.CR3 & 0xFFFFF000u) + ((linear >> 22) << 2));
@@ -336,9 +347,11 @@ public:
         if (!(pte & 1) || !(pte & 0x20) || (user && !((pde & 4) && (pte & 4)))) return false;
         return !write || ((((pde & 2) && (pte & 2)) || !protect) && (pte & 0x40));
     }
+
     void native_device_getter(u32 linear, const u32 *word, u32 zero, u32 nonzero) {
         native_getter_word = word; native_getter_zero = zero; native_getter_nonzero = nonzero; native_getter_linear = linear;
     }
+
     [[nodiscard]] u64 native_device_access(u32 linear, u32 size, u32 mode) {
         if (mode != 3 && !native_device_translate(linear, size, mode != 0, native_device_physical)) {
             u32 walked;
@@ -365,6 +378,7 @@ public:
         executing_cell = cell;
         return result;
     }
+
     [[nodiscard]] u64 native_port_access(u16 port, u32 value, u32 mode) {
         const decoded_cell *const cell = executing_cell;
         executing_cell = nullptr;
@@ -382,12 +396,14 @@ public:
         native_narrow_settle();
         return result;
     }
+
     void native_narrow_settle() {
         if (native_checked_write_self_invalidated) {
             native_checked_write_self_invalidated = false;
             virtual_end() = true;
         }
     }
+
     void native_invlpg(u32 linear) {
         const decoded_cell *const cell = executing_cell;
         executing_cell = nullptr;
@@ -396,6 +412,7 @@ public:
         executing_cell = cell;
         native_narrow_settle();
     }
+
     void native_sync_ts() {
 #if defined(EMUSYNE_X64_PARA)
         if (!native_real_ts) return;
@@ -410,6 +427,7 @@ public:
         }
 #endif
     }
+
     void native_write_cr0(u32 value) {
         const u64 before = native_state_mask;
         const u32 before_cr0 = regs.CR0;
@@ -422,6 +440,7 @@ public:
         const u64 changed = native_state_mask ^ before;
         if ((native_real_ts ? changed & ~NSM_FPU_OK : changed) || ((before_cr0 ^ value) & ~0x8u)) virtual_end() = true;
     }
+
     [[nodiscard]] bool host_mmu_cached_translate(u32 linear, bool write, u32 &physical) const {
         if (!cached_chain_active ||
             !(regs.CR0 & 0x80000000u) || access_cpl_active() || !host_mmu_cpl_admitted() || !tlb)
@@ -451,6 +470,7 @@ public:
         return true;
 #endif
     }
+
     [[nodiscard]] bool host_mmu_window_maps(u32 linear, bool write, u32 &physical) const {
 #if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         if (!cached_chain_active ||
@@ -470,6 +490,7 @@ public:
         return host_mmu_cached_translate(linear, write, physical);
 #endif
     }
+
     void host_mmu_refresh_tlb_host_page(u32 linear, u32 physical) {
         if (!tlb || !software_mmu_enabled) return;
         tlb_entry &cached = tlb[(linear >> 12) & 2047];
@@ -478,6 +499,7 @@ public:
             return;
         cached.host_page = ram_at(cached.physical_page, 0x1000);
     }
+
     [[nodiscard]] bool host_mmu_code_page_store(u32 linear, u32 size, u32 &physical,
                                                 bool &decoded) const {
 #if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
@@ -505,6 +527,7 @@ public:
         return false;
 #endif
     }
+
     // Win9x's actual switching convention: CR3 itself is normally unchanged, while the first
     // present private-arena PDE selects the process page tables. A/PWT/PCD changes do not change
     // an address-space mapping.
@@ -550,6 +573,7 @@ public:
         key ^= static_cast<u64>(host_mmu_access_key()) << 48;
         return true;
     }
+
     [[nodiscard]] bool host_mmu_translation_table(u32 linear, u32 &table_page) const {
         if (!(regs.CR0 & 0x80000000u)) return false;
 #if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
@@ -567,6 +591,7 @@ public:
         return true;
 #endif
     }
+
     [[nodiscard]] bool host_mmu_fetch_table(u32 linear, u32 &table_page) const {
         if (!traits::isa386 || !(regs.CR0 & 0x80000000u)) return false;
         const u32 pde_a = backing_physical((regs.CR3 & 0xFFFFF000u) + ((linear >> 22) << 2));
@@ -580,6 +605,7 @@ public:
         table_page = pte_a & 0xFFFFF000u;
         return true;
     }
+
     [[nodiscard]] bool host_mmu_translation_live(u32 linear, u32 table_page) const {
         if (!tlb) return false;
         const u32 linear_page = linear >> 12;
@@ -587,16 +613,20 @@ public:
         return entry.tag == linear_page + 1 &&
                (entry.pte_address & 0xFFFFF000u) == table_page;
     }
+
     [[nodiscard]] bool large_page(u32 pde) const {
         return traits::isa_pse && (regs.CR4 & 0x10) && (pde & 0x80);
     }
+
     [[nodiscard]] static bool large_page_reserved(u32 pde) {
         // PSE-36 is not advertised: bits 13..21 are reserved. P3 adds PAT at 12.
         return (pde & (traits::isa_pat ? 0x003fe000u : 0x003ff000u)) != 0;
     }
+
     [[nodiscard]] static u32 large_page_base(u32 lin, u32 pde) {
         return (pde & 0xffc00000u) | (lin & 0x003ff000u);
     }
+
     [[nodiscard]] bool host_mmu_probe_page(u32 linear, host_mmu_page_state &out) const {
         out = {};
         if (!traits::isa386 || !(regs.CR0 & 0x80000000u)) return false;
@@ -626,17 +656,21 @@ public:
         out.supervisor_read_ready = accessed;
         return true;
     }
+
     [[nodiscard]] bool host_mmu_physical_is_code(u32 physical) const {
         return code_page_state && code_page_state[physical >> 12] == 1;
     }
+
     [[nodiscard]] bool physical_page_sourced(u32 physical) const {
         return code_page_version && code_page_version[physical >> 12];
     }
+
     [[nodiscard]] bool host_mmu_fault_is_ci_site(u64 host_pc, const u64 *host_gprs) const {
         ci_fault::identity identity{};
         return host_pc && ci_fault::lookup(host_pc, host_gprs, identity) &&
                identity.cpu == reinterpret_cast<uintptr_t>(this);
     }
+
     [[nodiscard]] bool host_mmu_fault_memory_access(u64 host_pc, const u64 *host_gprs,
                                                     const u64 *host_vregs,
                                                     host_fault::access &out) const {
@@ -652,6 +686,7 @@ public:
         memcpy(&instruction, reinterpret_cast<const void *>(host_pc), sizeof instruction);
         return host_fault::decode_ci_scalar(instruction, host_gprs, out);
     }
+
     [[nodiscard]] bool host_mmu_write_access_linear(const host_fault::access &access,
                                                     u32 fault_linear, u32 &linear) const {
         if (!access.size) return false;
@@ -665,9 +700,11 @@ public:
         linear = static_cast<u32>(start);
         return true;
     }
+
     [[nodiscard]] const u8 *host_mmu_fault_ram(u32 physical, u32 size) const {
         return ram_at(physical, size);
     }
+
     [[nodiscard]] bool host_mmu_fault_is_native() const { return native_executing; }
 #if defined(PC_CI_RUNTIME_PROFILES)
     std::unordered_map<u64, u64> code_store_fault_sites, code_bump_sites, code_bump_targets;
@@ -679,6 +716,7 @@ public:
                          ((regs.CR0 & 1) ? 4u : 0u) | (segd[SEG_CS].db ? 8u : 0u);
         return (mode << 32) | (segd[SEG_CS].base + eip);
     }
+
     void host_mmu_note_code_store() { code_store_fault_sites[profile_writer_key()]++; }
     void note_code_bump(u32 physical) {
         const u64 writer = profile_writer_key();
@@ -701,6 +739,7 @@ public:
             if (active_cached_block->source_page(n) == page) return true;
         return false;
     }
+
     [[nodiscard]] bool host_mmu_active_source_overlap(u32 physical, u32 size) const {
         if (!size) return false;
 #if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || \
@@ -712,12 +751,14 @@ public:
         return (cached_chain_active || virtual_block_active) && active_cached_block &&
                code_write_overlaps_owner_source(*active_cached_block, physical, size);
     }
+
     void host_mmu_commit_offsource_store(u32 physical, const u8 *bytes, u32 size) {
         u8 *const backing = ram_at(physical, size);
         assert(backing && bytes && size);
         memcpy(backing, bytes, size);
         bump_code_page_span<false>(physical, size);
     }
+
     [[nodiscard]] bool host_mmu_fault_source_store_resume(
         u64 host_pc, const u64 *host_gprs, u64 &resume_pc) const {
         if (native_executing) return false;
@@ -735,6 +776,7 @@ public:
         resume_pc = identity.committed_exit_pc ? identity.committed_exit_pc : host_pc + 4;
         return true;
     }
+
     void host_mmu_fault_source_store_committed(u64 host_pc, const u64 *host_gprs) {
         if (!cached_chain_active) return;
         ci_fault::identity identity{};
@@ -745,6 +787,7 @@ public:
             !install_ci_source_store_successor(reinterpret_cast<decoded_cell *>(identity.cell)))
             std::abort();
     }
+
     void host_mmu_commit_source_store(u32 physical, const u8 *bytes, u32 size) {
         u8 *const backing = ram_at(physical, size);
         assert(backing && bytes && size);
@@ -752,6 +795,7 @@ public:
         assert(!native_executing);
         bump_code_page_span(physical, size);
     }
+
     [[nodiscard]] bool host_mmu_release_inactive_code_page(u32 physical) {
         if (!code_page_version || !host_mmu_physical_is_code(physical) ||
             host_mmu_active_source_page(physical))
@@ -793,6 +837,7 @@ public:
                                             host_flags, static_cast<const u8 *>(host_fxsave), out,
                                             reinterpret_cast<uintptr_t>(host_mmu_para_window));
     }
+
     [[nodiscard]] bool host_mmu_set_source_exit(u64 host_pc) {
         if (!native_executing || !native_fault_generated || !native_fault_cell_end) return false;
         host_mmu_clear_source_exit();
@@ -807,11 +852,13 @@ public:
                      ::"r"(native_source_exit_pc), "r"(u64{1}) : "memory"); // L0, execute
         return true;
     }
+
     void host_mmu_clear_source_exit() {
         if (!native_source_exit_pending) return;
         native_source_exit_pending = false;
         asm volatile("movq %0, %%dr7\n\tmovq %0, %%dr6" ::"r"(u64{0}) : "memory");
     }
+
     [[nodiscard]] bool host_mmu_source_exit_trap(u64 pc, u64 *gprs, u64 *resume_pc) {
         u64 dr6{};
         asm volatile("movq %%dr6, %0" : "=r"(dr6));
@@ -828,17 +875,20 @@ public:
         *resume_pc = boundary;
         return true;
     }
+
     void host_mmu_commit_source_store(u32 physical, const u8 *bytes, u32 size, u16 mask) {
         u8 *const backing = ram_at(physical, size);
         for (u32 n = 0; n < size; ++n)
             if (mask >> n & 1u) backing[n] = bytes[n];
         bump_code_page_span<false>(physical, size);
     }
+
     [[nodiscard]] u32 host_mmu_fault_store_origin(u64 host_pc, const u64 *host_gprs) const {
         if (native_executing) return native_fault_generated ? 0 : 1;
         ci_fault::identity identity{};
         return host_gprs && ci_fault::lookup(host_pc, host_gprs, identity) ? 2 : 3;
     }
+
     void host_mmu_commit_offsource_store(u32 physical, const u8 *bytes, u32 size, u16 mask) {
         u8 *const backing = ram_at(physical, size);
         for (u32 n = 0; n < size; ++n)
@@ -869,6 +919,7 @@ public:
             active_cached_block->instruction_slot(static_cast<u32>(index)))
             promote_ci_checked_write(*active_cached_block, static_cast<u32>(index));
     }
+
     [[nodiscard]] bool host_mmu_fault_cell_is_string() const {
         if (native_executing)
             return native_fault_artifact && native_fault_ci_cell != UINT32_MAX &&
@@ -882,6 +933,7 @@ public:
                    native_artifact_cell_writes(native_fault_artifact, native_fault_ci_cell, linear);
         return native_fault_guest_eip_valid && executing_cell && cell_writes_at(*executing_cell, linear);
     }
+
     template<typename Cell> [[nodiscard]] bool cell_writes_at(const Cell &cell, u32 linear) const {
         if (cell.has_modrm && cell.ea.is_reg) return false;
         const u32 reg = (cell.modrm >> 3) & 7;
@@ -957,6 +1009,7 @@ public:
         return false;
 #endif
     }
+
     void host_mmu_finish_code_write(u32 physical_page) {
         if (!code_page_state || host_mmu_code_write_retry_page != physical_page) return;
 #if defined(PC_CI_NATIVE_HOST_DISPATCH)
@@ -978,6 +1031,7 @@ public:
             state = 0;
         }
     }
+
     void host_mmu_cancel_code_write(u32 physical_page) {
         if (!code_page_state || host_mmu_code_write_retry_page != physical_page) return;
 #if defined(PC_CI_NATIVE_HOST_DISPATCH)
@@ -1194,6 +1248,7 @@ public:
         }
         X86_HOST_MMU_LONGJMP(active_fault_context());
     }
+
     void begin_virtual_block() {
         virtual_block_active = true;
         native_settle_dynamic = 0;
@@ -1203,6 +1258,7 @@ public:
 
         begin_cached_block();
     }
+
     void begin_scheduler_slice(u64 *master_cycles, const i64 *next_event,
                                u64 fallback_deadline) {
         rep_master_cycles = master_cycles;
@@ -1222,6 +1278,7 @@ public:
 #endif
         refresh_scheduler_deadline();
     }
+
     void refresh_scheduler_deadline() {
         if (!rep_master_cycles) return;
         const i64 next = rep_next_event ? *rep_next_event : -1;
@@ -1231,6 +1288,7 @@ public:
         cached_chain_deadline = std::min(cached_chain_deadline, native_start_deadline_limit);
 #endif
     }
+
     void end_scheduler_slice() {
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (block_hotness_profile && rep_master_cycles)
@@ -1248,11 +1306,13 @@ public:
         wait_loops_idle = idle;
         native_board_policy_changed();
     }
+
     void set_region_supervisor_memory(bool supervisor) {
         if (supervisor == region_supervisor_memory) return;
         region_supervisor_memory = supervisor;
         native_board_policy_changed();
     }
+
     void set_dynamic_timing(bool dynamic, bool paced) {
         const bool was_free = dynamic_timing && !dynamic_paced;
         dynamic_paced = paced;
@@ -1271,6 +1331,7 @@ public:
         dynamic_count_cycles = count;
         if (dynamic_timing && !dynamic_paced) native_dynamic_timing_changed();
     }
+
     [[nodiscard]] bool native_charges_cycles() const { return !dynamic_timing || dynamic_paced || dynamic_count_cycles; }
     void hypercall_cost_changed() {
         native_hypercall_header header{};
@@ -1283,6 +1344,7 @@ public:
             if (peek_translate(first + offset, physical)) code_was_written(physical & ~0xFFFu, 0x1000);
         }
     }
+
     void set_cpu_clock(u64 value) { cycles = value; }
     bool dynamic_paced{};
     u64 (*dynamic_counter)(){};
@@ -1294,11 +1356,13 @@ public:
     void host_work_begin() {
         if (dynamic_host_work && !dynamic_host_work_depth++) dynamic_host_work_began = dynamic_counter();
     }
+
     void host_work_end() {
         if (!dynamic_host_work_depth || --dynamic_host_work_depth || !dynamic_host_work) return;
         if (dynamic_counter() - dynamic_host_work_began > dynamic_host_work_min)
             dynamic_host_work(dynamic_host_work_opaque, dynamic_host_work_began);
     }
+
     void host_work_abandoned() {
         if (!dynamic_host_work_depth) return;
         dynamic_host_work_depth = 1;
@@ -1317,10 +1381,12 @@ public:
             static_cast<unsigned __int128>(counter - dynamic_tsc_counter_start) *
             dynamic_tsc_per_tick >> 32);
     }
+
     template<class Cell> [[nodiscard]] u64 ci_timestamp(const Cell *cell) const {
         return dynamic_timing ? dynamic_timestamp_at(dynamic_counter())
                              : timestamp_cycles(ci_instruction_cycles(cell));
     }
+
     [[nodiscard]] u64 ci_timestamp() const { return ci_timestamp(executing_cell); }
     bool dynamic_break_pending{};
     i64 dynamic_forced_budget{};
@@ -1339,6 +1405,7 @@ public:
         dynamic_poll_stops++;
         return true;
     }
+
     void dynamic_poll_native() {
         const volatile u64 *const word = dynamic_poll_target;
         if (!word || dynamic_break_pending) return;
@@ -1360,6 +1427,7 @@ public:
         dynamic_break_pending = true;
         native_mask_refresh();
     }
+
     [[nodiscard]] u64 interrupted_deadline() const { return cached_chain_deadline; }
     void restore_interrupted_deadline(u64 deadline) { cached_chain_deadline = deadline; }
     void dynamic_clear_break() {
@@ -1368,6 +1436,7 @@ public:
         dynamic_break_pending = false;
         native_mask_refresh();
     }
+
     template<class Registers>
     forced_exit force_scheduler_deadline(u64 host_pc, bool generated_code,
                                          const Registers &registers) {
@@ -1408,6 +1477,7 @@ public:
 #endif
         return forced_exit::retry;
     }
+
     void dynamic_checkpoint(u32 page_offset, u64 host_pc, u64 *gprs) {
         dynamic_checkpoint_hits++;
 #if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || \
@@ -1439,11 +1509,13 @@ public:
         wait_loop_cycles = 0;
         return cycles;
     }
+
     i64 take_dynamic_forced_budget() {
         const i64 budget = dynamic_forced_budget;
         dynamic_forced_budget = 0;
         return budget;
     }
+
     void end_virtual_block() {
         end_cached_block();
         virtual_block_active = false;
@@ -1454,11 +1526,13 @@ public:
         native_settle_dynamic = 0;
         end_scheduler_slice();
     }
+
     [[nodiscard]] bool virtual_block_is_active() const { return virtual_block_active; }
     [[nodiscard]] bool has_native_code_write_ci_resume() const {
         return native_code_write_ci_resume_pending ||
                native_memory_reflect_ci_resume_pending;
     }
+
     [[nodiscard]] bool ends_virtual_block() const { return virtual_end(); }
     [[nodiscard]] bool interrupts_enabled() const { return regs.F.IF && !interrupt_inhibit; }
     void request_pending_interrupt_boundary() {
@@ -1538,6 +1612,7 @@ public:
         return timestamp_epoch_value + quotient * timestamp_rate_numerator +
             remainder * timestamp_rate_numerator / timestamp_rate_denominator;
     }
+
     void set_timestamp_rate(u32 denominator) {
         assert(timestamp_rate_numerator && denominator);
         if (denominator == timestamp_rate_denominator) return;
@@ -1550,6 +1625,7 @@ public:
     [[nodiscard]] u32 diagnostic_instruction_eip() const {
         return executing_cell ? decoded_cell_eip(*executing_cell) : d.start_IP;
     }
+
     [[nodiscard]] u64 diagnostic_instruction_ticks() const {
         return ci_instruction_cycles(executing_cell);
     }
@@ -1563,6 +1639,7 @@ public:
             if (ci_clock_source) return *ci_clock_source + ci_clock_bias;
         return cycles;
     }
+
     void begin_ci_clock(u64 *source) {
         if constexpr (traits::timing_p5 || traits::timing_p6) {
             if (!source || ci_clock_source) return;
@@ -1570,6 +1647,7 @@ public:
             ci_clock_source = source;
         }
     }
+
     void end_ci_clock() {
         if constexpr (traits::timing_p5 || traits::timing_p6) {
             if (!ci_clock_source) return;
@@ -1578,22 +1656,26 @@ public:
             ci_clock_source = nullptr;
         }
     }
+
     void charge_bus_wait(u64 ticks) {
         if (!ticks) return;
         if (rep_master_cycles) *rep_master_cycles += ticks;
         else standalone_bus_wait += ticks;
         if (native_executing || !ci_clock_source) cycles += ticks;
     }
+
     void charge_instruction_extra(u32 clocks) {
         if constexpr (traits::timing_p5 || traits::timing_p6)
             charge_bus_wait(instruction_ticks(clocks));
     }
+
     [[nodiscard]] u32 take_standalone_bus_wait(u32 fixed) {
         assert(standalone_bus_wait <= UINT32_MAX - fixed);
         const u32 total = fixed + static_cast<u32>(standalone_bus_wait);
         standalone_bus_wait = 0;
         return total;
     }
+
     // Pentium/P6 TSC continues through HLT, Intel SDM vol.3B, 19.17.
     void idle_until(u64 *master_cycles, u64 deadline) {
         assert(!ci_clock_source);
@@ -1645,6 +1727,7 @@ public:
         stamp = code_write_frame_epoch;
         code_write_frame_current.unique_pages++;
     }
+
     [[gnu::always_inline]] void profile_code_write_bump_page(u32 physical) {
         if (!code_write_bump_frame_stamp) return;
         u32 &stamp = code_write_bump_frame_stamp[physical >> 12];
@@ -1652,6 +1735,7 @@ public:
         stamp = code_write_frame_epoch;
         code_write_frame_current.unique_bumped_pages++;
     }
+
     void sample_code_write_frame() {
         code_write_frames.push_back(code_write_frame_current);
         code_write_frame_current = {};
@@ -1672,6 +1756,7 @@ public:
         ctrans_op[op]++;
         if (op == 0x0F) ctrans_op0f[op2]++;
     }
+
     void note_ctrans_ci_block() {
 #if defined(X86_SLOW_PROFILE)
         slow_ci_pending = true;
@@ -1842,9 +1927,11 @@ public:
     [[nodiscard]] u64 ci_profile_retired() const {
         return ci_profile ? ci_profile->retired : 0;
     }
+
     [[nodiscard]] u64 ci_profile_block_entries() const {
         return ci_profile ? ci_profile->block_entries : 0;
     }
+
     [[nodiscard]] u64 ci_profile_mode_retired(u32 mode) const {
         return ci_profile && mode < 4 ? ci_profile->mode_retired[mode] : 0;
     }
@@ -1888,12 +1975,14 @@ public:
     [[nodiscard]] u32 backing_physical(u32 physical) const {
         return resolve_physical ? resolve_physical(resolve_physical_context, physical) : physical;
     }
+
     void physical_decode_changed() {
         flush_tlb(true);
         invalidate_stack_cache();
         d.fetch_phys_valid = false;
         virtual_end() = true;
     }
+
     void code_was_written(u32 physical, u32 size) { note_code_write(physical, size); }
     u32 device_servicing{};
     void device_code_was_written(u32 physical, u32 size) {
@@ -1905,11 +1994,13 @@ public:
             bump_code_page_span<false>(lo, hi - lo);
         }
     }
+
     void invalidate_stack_cache() {
         stack_cache_linear_page = 0xFFFF'FFFFu;
         stack_cache_read_page = nullptr;
         stack_cache_write_page = nullptr;
     }
+
     void set_fast_ram(u8 *ptr, u32 limit) {
         const bool changed =
             fast_ram != ptr || fast_ram_no_debug_limit != limit;
@@ -1920,6 +2011,7 @@ public:
             invalidate_fetch_a_cache();
         }
     }
+
     void set_fast_ram_hole(u32 begin, u32 end) {
         if (fast_ram_hole_begin == begin && fast_ram_hole_end == end) return;
         fast_ram_hole_begin = begin;
@@ -1969,6 +2061,7 @@ public:
         phys_out = backing_physical(pte & 0xFFFFF000u) | (lin & 0xFFFu);
         return true;
     }
+
     [[nodiscard]] el1_read_walk_result el1_prepare_read_page(u32 lin) {
         el1_read_walk_result out{};
         const bool paging = traits::isa386 && (regs.CR0 & 0x80000000u);
@@ -2003,6 +2096,7 @@ public:
         out.mapped = true;
         return out;
     }
+
     [[noreturn]] void el1_reflect_page_fault(u32 linear, u32 error) {
         pf(linear, (error & 2) != 0, (error & 4) != 0, error & 9);
     }
@@ -2024,6 +2118,7 @@ public:
     void set_pending_ram(const u32 *begin, const u32 *end, const std::vector<u64> *pages) {
         pending_ram_begin = begin; pending_ram_end = end; pending_ram_pages = pages;
     }
+
     void pending_ram_changed() { invalidate_tlb_host_pages(); }
     [[nodiscard]] bool pending_ram(u32 p, u32 n) const {
         if (!pending_ram_end || p >= *pending_ram_end || p + n <= *pending_ram_begin) return false;
@@ -2120,10 +2215,12 @@ public:
         return (regs.CR0 & 1u) && !regs.F.VM && cs.valid && cs.base == 0 && !cs.ed && cs.db &&
                cs.limit != 0xFFFF'FFFFu;
     }
+
     [[nodiscard]] u64 native_cs_pin_bit() const {
         return native_cs_limit_pin_enabled && native_cs_pin_generation < 3 && native_cs_pin_shape() &&
                segd[SEG_CS].limit >= native_cs_limit_pin ? NSM_CS_PIN0 << native_cs_pin_generation : 0;
     }
+
     [[nodiscard]] bool native_cs_pinned() const { return native_cs_pin_bit() != 0; }
     [[nodiscard]] bool native_cs_pinned_hot() const {
         return native_cs_limit_pin_hot && native_cs_pinned();
@@ -2176,6 +2273,7 @@ public:
             invalidate_tlb_host_pages();
         }
     }
+
     template<typename Access, typename... Args>
     [[gnu::always_inline]] auto call_out(Access access, Args... args) {
         const u32 published = publish_call_out_clock(executing_cell);
@@ -2188,47 +2286,55 @@ public:
             return value;
         }
     }
+
     [[nodiscard]] u16 phys_r16(u32 addr) {
         if (read16) return call_out(read16, addr);
         const u8 lo = call_out(read8, addr);
         const u8 hi = call_out(read8, addr + 1);
         return lo | (static_cast<u16>(hi) << 8);
     }
+
     [[nodiscard]] u32 phys_r32(u32 addr) {
         if (read32) return call_out(read32, addr);
         const u16 lo = phys_r16(addr);
         const u16 hi = phys_r16(addr + 2);
         return lo | (static_cast<u32>(hi) << 16);
     }
+
     void phys_w16(u32 addr, u16 val) {
         note_code_write(addr, 2);
         if (write16) { call_out(write16, addr, val); return; }
         call_out(write8, addr, val & 0xFF);
         call_out(write8, addr + 1, val >> 8);
     }
+
     void phys_w32(u32 addr, u32 val) {
         note_code_write(addr, 4);
         if (write32) { call_out(write32, addr, val); return; }
         phys_w16(addr, val & 0xFFFF);
         phys_w16(addr + 2, val >> 16);
     }
+
     [[nodiscard]] u16 raw_in16(u16 port) {
         if (in16) return in16(bus_ptr, port);
         const u8 lo = in8(bus_ptr, port);
         const u8 hi = in8(bus_ptr, port + 1);
         return lo | (static_cast<u16>(hi) << 8);
     }
+
     void raw_out16(u16 port, u16 val) {
         if (out16) { out16(bus_ptr, port, val); return; }
         out8(bus_ptr, port, val & 0xFF);
         out8(bus_ptr, port + 1, val >> 8);
     }
+
     [[nodiscard]] u32 raw_in32(u16 port) {
         if (in32) return in32(bus_ptr, port);
         const u16 lo = raw_in16(port);
         const u16 hi = raw_in16(port + 2);
         return lo | (static_cast<u32>(hi) << 16);
     }
+
     [[nodiscard]] u8 io_r8(u16 port) {
 #if defined(PC_MEMORY_TIMING)
         if (memory_observer && memory_observer->active)
@@ -2247,6 +2353,7 @@ public:
         return in8(bus_ptr, port);
 #endif
     }
+
     void io_w8(u16 port, u8 val) {
 #if defined(PC_MEMORY_TIMING)
         if (memory_observer && memory_observer->active)
@@ -2258,6 +2365,7 @@ public:
 #endif
         out8(bus_ptr, port, val);
     }
+
     [[nodiscard]] u16 io_r16(u16 port) {
 #if defined(PC_MEMORY_TIMING)
         if (memory_observer && memory_observer->active)
@@ -2276,6 +2384,7 @@ public:
         return raw_in16(port);
 #endif
     }
+
     void io_w16(u16 port, u16 val) {
 #if defined(PC_MEMORY_TIMING)
         if (memory_observer && memory_observer->active)
@@ -2287,6 +2396,7 @@ public:
 #endif
         raw_out16(port, val);
     }
+
     [[nodiscard]] u32 io_r32(u16 port) {
 #if defined(PC_MEMORY_TIMING)
         if (memory_observer && memory_observer->active)
@@ -2305,6 +2415,7 @@ public:
         return raw_in32(port);
 #endif
     }
+
     void io_w32(u16 port, u32 val) {
 #if defined(PC_MEMORY_TIMING)
         if (memory_observer && memory_observer->active)
@@ -2406,6 +2517,7 @@ private:
         }
         return 0;
     }
+
     [[gnu::always_inline]] void retract_call_out_clock(u32 published) {
         if (published) {
             ci_clock_bias -= published;
@@ -2705,20 +2817,24 @@ private:
         bool ci_checked_bound() const {
             return extra_sources && extra_sources->ci_checked_bound;
         }
+
         decoded_region *region_data() const {
             return extra_sources ? extra_sources->region.get() : nullptr;
         }
+
         const decoded_cell &instruction(u32 ordinal) const {
             assert(ordinal < instruction_count);
             const auto *region = region_data();
             return cells[region ? region->node_cells[ordinal] : ordinal];
         }
+
         bool instruction_slot(u32 index) const {
             if (const auto *region = region_data())
                 return index < region->sites.size() &&
                     region->sites[index].node != region::no_index;
             return index < instruction_count && cells.size() == static_cast<size_t>(instruction_count) + 1;
         }
+
         bool instruction_prefix(u32 index, u32 &offset, u32 &cycles, u32 &retired) const {
             if (!instruction_slot(index)) return false;
             if (const auto *region = region_data()) {
@@ -2736,6 +2852,7 @@ private:
             }
             return true;
         }
+
         u32 &source_page(u32 n) { return n < 2 ? page[n] : extra_sources->sources[n - 2].physical; }
         u32 source_page(u32 n) const { return n < 2 ? page[n] : extra_sources->sources[n - 2].physical; }
         u32 &source_version(u32 n) { return n < 2 ? page_version[n] : extra_sources->sources[n - 2].version; }
@@ -2748,15 +2865,18 @@ private:
             source_version(page_count) = version;
             ++page_count;
         }
+
         u32 source_begin(u32 n) const {
             return n ? source_page(n) << 12 : physical_start;
         }
+
         u32 source_size(u32 n) const {
             const u32 first_room = 4096u - (physical_start & 0xfffu);
             const u32 preceding = n ? first_room + (n - 1) * 4096u : 0;
             return preceding >= byte_span ? 0 :
                 std::min<u32>(byte_span - preceding, n ? 4096u : first_room);
         }
+
         template<class F> void visit_source_spans(F &&visit) const {
             if (const auto *region = region_data()) {
                 for (const auto &span : region->sources)
@@ -2770,14 +2890,17 @@ private:
                 offset += length;
             }
         }
+
         u32 source_linear_page_offset(u32 n) const {
             const auto *region = region_data();
             return region ? region->page_offsets[n] : n * 4096u;
         }
+
         u32 dispatch_source_count() const {
             const auto *region = region_data();
             return region ? static_cast<u32>(region->sources.size()) : page_count;
         }
+
         host_dispatch_source_span dispatch_source(u32 n) const {
             if (const auto *region = region_data()) {
                 const auto &span = region->sources[n];
@@ -2789,6 +2912,7 @@ private:
             return {source_page(n), ((start_linear >> 12) + n) & 0xfffffu,
                     begin, begin + source_size(n)};
         }
+
         u32 dispatch_primary_bytes() const {
             const auto *region = region_data();
             return region ? region->sources.front().length : byte_span;
@@ -2879,6 +3003,7 @@ private:
         para_region_superseded->valid = false;
         para_region_superseded = nullptr;
     }
+
     static constexpr u64 persistent_block_key(
         u32 physical, u32 linear, u8 mode, u32 map_generation) {
         u64 key = (static_cast<u64>(mode) << 32) | physical;
@@ -2887,6 +3012,7 @@ private:
         key ^= key >> 29;
         return key;
     }
+
     decoded_block *allocate_pending_persistent_block() {
         discard_pending_persistent_block();
         const size_t slab = persistent_block_count >> persistent_slab_shift;
@@ -2898,6 +3024,7 @@ private:
         *pending_persistent_block = decoded_block{};
         return pending_persistent_block;
     }
+
     void discard_pending_persistent_block() {
         if (!pending_persistent_block) return;
         *pending_persistent_block = decoded_block{};
@@ -2942,6 +3069,7 @@ private:
         }
         code_byte_maps[slot - 1][(physical & 0xFFFu) >> 6] |= 1ull << (physical & 63u);
     }
+
     [[nodiscard]] bool code_bytes_overlap(u32 physical, u32 size) const {
         if (!code_byte_map_index) return true;
         const u32 slot = code_byte_map_index[physical >> 12];
@@ -2953,6 +3081,7 @@ private:
             if (map[b >> 6] & (1ull << (b & 63u))) return true;
         return false;
     }
+
     void clear_code_bytes(u32 physical, u32 size) {
         if (!code_byte_map_index) return;
         const u32 slot = code_byte_map_index[physical >> 12];
@@ -3008,6 +3137,7 @@ private:
         if (!(mode & 1u)) return 2; // 16-bit protected mode
         return ((mode >> 3) & 3u) == 3 ? 4 : 3; // 32-bit user / kernel
     }
+
     void note_entry_census() {
         const u64 stable = native_host_dispatch_stable_key(native_mask_compute());
         const u8 mode = cached_block_mode();
@@ -3022,6 +3152,7 @@ private:
         e.mode = cached_block_mode();
         e.cs_base = segd[SEG_CS].base;
     }
+
     void note_block_entry_census(const decoded_block &block) {
         const u32 c = coverage_class(block.mode);
         if (block.native_live) {
@@ -3042,6 +3173,7 @@ private:
             hot.cs = regs.CS;
         }
     }
+
     void note_ci_exit_census() {
         const auto *owner = static_cast<const decoded_block *>(native_burst_ci);
         const u32 cell = native_burst_ci_cell;
@@ -3057,9 +3189,11 @@ private:
                     !dc.asize32 && dc.rep && (regs.ECX >> 16) ? 1 : 2]++;
         }
     }
+
     void note_helper_census(const decoded_cell &cell) {
         coverage_helper[cell.opcode == 0x0F ? 0x100u + cell.opcode2 : cell.opcode]++;
     }
+
     void note_publish_refusal(u32 reason) { publish_refusals[reason]++; }
     void note_revalidate_path(u8 path) { code_revalidate_path = path; }
  public:
@@ -3325,10 +3459,12 @@ private:
         fetch_a_link_epoch = (static_cast<u64>(host_mmu_context_token) << 32) |
                              fetch_a_link_mutation_generation;
     }
+
     void set_host_mmu_context_token(u32 token) {
         host_mmu_context_token = token;
         refresh_fetch_a_link_epoch();
     }
+
     void invalidate_fetch_a_cache(bool invalidate_links = true) {
         if (invalidate_links) {
             if (++fetch_a_link_mutation_generation == 0)
@@ -3551,6 +3687,7 @@ private:
         }
         return false;
     }
+
     bool native_fault_helper_reconstruct(uintptr_t frame) {
         native_fault_site_info owner{};
         uintptr_t pc{};
@@ -3566,6 +3703,7 @@ private:
         native_fault_guest_eip_valid = true;
         return true;
     }
+
     __attribute__((noinline)) void native_note_code_write(u32 physical, u32 size) {
         if (native_fault_pins_published) {
             if (native_fault_artifact &&
@@ -3588,6 +3726,7 @@ private:
         if (native_artifact_source_overlap(owner.artifact, physical, size))
             native_checked_write_self_invalidated = true;
     }
+
     __attribute__((noinline)) bool native_fault_helper_reconstruct_current() {
         return native_fault_helper_reconstruct(
             reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
@@ -3661,11 +3800,13 @@ public:
         native_ret_fill_rec = nullptr;
         native_ret_fill_eip = 0;
     }
+
     [[nodiscard]] bool fetch_a_entry_proven(u32 linear) const {
         const u32 linear_page = linear >> 12;
         const u64 tag = (static_cast<u64>(fetch_a_generation) << 32) | linear_page;
         return fetch_a_cache[linear_page & (fetch_a_cache_size - 1)].tag == tag;
     }
+
     void host_mmu_set_context_token(u32 token, u64 key = 0) {
         set_host_mmu_context_token(token);
     }
@@ -3721,6 +3862,7 @@ public:
     bool native_fault_helper_reconstruct_current() {
         return native_fault_helper_reconstruct_win(0, nullptr);
     }
+
     void host_mmu_fault_publish_native(const u64 *host_gprs, u64 host_pc,
                                        const u64 *host_vregs, const u64 *host_flags = nullptr,
                                        const void *host_fxsave = nullptr) {
@@ -3763,6 +3905,7 @@ public:
         native_fault_guest_eip = start_regs.EIP;
         native_fault_guest_eip_valid = true;
     }
+
     // A CPU takes an interrupt between a REP's iterations: ECX the remaining count, ESI/EDI
     // advanced. The REP resumes at its EIP.
     [[noreturn]] void native_rep_stop(const u64 *host_gprs, u64 host_pc, const u64 *host_vregs,
@@ -3986,6 +4129,7 @@ public:
 #else
 #endif
     }
+
     void host_mmu_fault_resume_pins() {
 #if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
         ci_fault_rep_batch.resume(regs.ECX, regs.ESI, regs.EDI);
@@ -4089,14 +4233,17 @@ public:
         // Validate segmentation before paging effects.
         return linear >= 0xfffff000u && native_fault_guest_eip_valid;
     }
+
     void set_cached_chain_enabled(bool e) { cached_chain_enabled = e; }
     [[nodiscard]] bool configure_cached_block_clock(u64 target_hz);
     void set_cached_stack_guard_observer(u64 *counts) {
         cached_guard_observer = counts;
     }
+
     void set_cached_x87_memory_guard_observer(u64 *counts) {
         cached_guard_observer = counts;
     }
+
     void set_cached_mov_leaf_observer(cached_mov_leaf_observer_state *observer) {
         cached_mov_leaf_observer = observer;
     }
@@ -4115,6 +4262,7 @@ public:
         asm volatile("msr fpsr, xzr");
 #endif
     }
+
     void mxcsr_drop_host_status() {
 #if defined(__aarch64__)
         if (!sse_exact_flags) asm volatile("msr fpsr, xzr");
@@ -4249,6 +4397,7 @@ public:
         native_host_x87_dirty = true;
         return true;
     }
+
     bool native_host_x87_commit() {
         if (!native_host_x87_dirty) return true;
         native_host_x87_dirty = false;
@@ -4263,6 +4412,7 @@ public:
         }
         return unpacked;
     }
+
     [[gnu::cold]] void native_guest_x87_pointers(const u8 *image) {
         u16 fop;
         u64 fip, fdp;
@@ -4284,6 +4434,7 @@ public:
 #else
 #endif
     }
+
     [[gnu::cold]] void native_note_unmasked_fp() {
         static std::atomic<u64> seen[64]{};
         const u32 x87 = fpu.cw & 0x3f, sse = (mxcsr >> 7) & 0x3f;
@@ -4348,10 +4499,12 @@ public:
         if (was_wide) [[unlikely]]
             native_state_mask = (native_state_mask & ~NSM_X87_NARROW) | NSM_X87_WIDE;
     }
+
     [[nodiscard]] u64 mmx_get(u32 p) {
         begin_mmx();
         return fpu.mmx[p & 7];
     }
+
     void mmx_set(u32 p, u64 value) {
         begin_mmx();
         fpu.mmx[p & 7] = value;
@@ -4359,6 +4512,7 @@ public:
         if (X87::core::host_simd_semantics(fpu.mode)) fpu.mmx_raw_mask |= static_cast<u8>(1u << (p & 7));
 #endif
     }
+
     [[nodiscard]] u64 native_capability_compute() const {
         u64 m = 0;
         for (u32 s = 0; s < 6; s++) {
@@ -4419,9 +4573,11 @@ public:
         }
         return m;
     }
+
     [[nodiscard]] u64 native_mask_compute() const {
         return ((~native_capability_compute()) & NSM_CAPABILITIES) | NSM_UNADOPTED;
     }
+
     [[nodiscard]] u64 native_x87_control_admission_class(u64 mask) const {
         const u64 relevant = fpu.native_precision == X87::core::NATIVE_MIXED
             ? NSM_FP_MASKED | NSM_FP32 | NSM_FP64
@@ -4439,6 +4595,7 @@ public:
     [[nodiscard]] u64 native_host_dispatch_stable_key(u64 mask) const {
         return mask & ~NSM_DISPATCH_VOLATILE;
     }
+
     [[nodiscard]] bool native_host_dispatch_prepare_user_bank() {
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         // RF must be retired by the first completed instruction.
@@ -4586,9 +4743,11 @@ public:
         u64 next = raw;
         return next;
     }
+
     [[nodiscard]] u64 native_mask_expected() const {
         return native_mask_expected(native_mask_compute());
     }
+
     [[nodiscard]] u8 host_mmu_access_key() const {
         if (!(regs.CR0 & 0x80000000u)) return 3;
         return cpl() == 3 ? 0 : (regs.CR0 & 0x10000u) ? 1 : 2;
@@ -4936,6 +5095,7 @@ private:
         explicit hash_memo_scope(core *c) : cpu(c) {
             if (!cpu->hash_memo_depth++) cpu->hash_memo.valid = false;
         }
+
         ~hash_memo_scope() {
             if (!--cpu->hash_memo_depth) cpu->hash_memo.valid = false;
         }
@@ -5030,18 +5190,23 @@ public:
     [[nodiscard]] bool &virtual_end() {
         return d.virtual_block_end;
     }
+
     [[nodiscard]] const bool &virtual_end() const {
         return d.virtual_block_end;
     }
+
     [[nodiscard]] bool access_cpl_active() const {
         return d.access_cpl >= 0;
     }
+
     [[nodiscard]] u8 effective_access_cpl() const {
         return d.access_cpl >= 0 ? static_cast<u8>(d.access_cpl) : cpl();
     }
+
     void set_access_cpl(u8 value) {
         d.access_cpl = static_cast<i8>(value);
     }
+
     void clear_access_cpl() {
         d.access_cpl = -1;
     }
@@ -5244,6 +5409,7 @@ private:
                        (static_cast<u32>(p[7]) << 24);
         return static_cast<T>(lo | (static_cast<u64>(hi) << 32));
     }
+
     template<typename T>
     void store_direct(u8 *p, T value) {
         p[0] = static_cast<u8>(value);
@@ -5259,6 +5425,7 @@ private:
             p[7] = static_cast<u8>(value >> 56);
         }
     }
+
     template<typename T, bool LinearStack = false>
     [[gnu::noinline, nodiscard]] T cached_read_slow(u32 seg, u32 off, u32 linear,
                                                     bool single_page) {
@@ -5281,6 +5448,7 @@ private:
             return rd32(seg, off);
         }
     }
+
     template<typename T, bool LinearStack = false>
     [[gnu::noinline]] void cached_write_slow(u32 seg, u32 off, u32 linear,
                                              bool single_page, T value) {
@@ -5316,6 +5484,7 @@ private:
             else wr32(seg, off, static_cast<u32>(value));
         }
     }
+
     template<typename T, bool GuardedFlatPaged = false, bool GuardedEdPaged = false,
              bool AssumeHostMmu = false, bool LinearStack = false, bool AssumeA32 = false,
              bool ForceChecked = false, bool DynamicFaultCycles = false>
@@ -5387,6 +5556,7 @@ private:
         });
 #endif
     }
+
     template<typename T, bool GuardedFlatPaged = false, bool GuardedEdPaged = false,
              bool AssumeHostMmu = false, bool LinearStack = false, bool AssumeA32 = false,
              bool ForceChecked = false, bool DynamicFaultCycles = false>
@@ -5484,16 +5654,19 @@ private:
         });
 #endif
     }
+
     template<typename T, bool AssumeHostMmu>
     [[gnu::always_inline, nodiscard]] T cached_string_read(u32 seg, u32 off) {
         return cached_read<T, AssumeHostMmu, false, AssumeHostMmu,
                            false, false, false, true>(seg, off, instruction_ticks(d.cyc));
     }
+
     template<typename T, bool AssumeHostMmu>
     [[gnu::always_inline]] void cached_string_write(u32 seg, u32 off, T value) {
         cached_write<T, AssumeHostMmu, false, AssumeHostMmu,
                      false, false, false, true>(seg, off, value, instruction_ticks(d.cyc));
     }
+
     template<typename T>
     [[nodiscard]] T read_physical(u32 physical) {
         if constexpr (sizeof(T) == 1) return call_out(read8, physical);
@@ -5502,6 +5675,7 @@ private:
         return static_cast<T>(phys_r32(physical) |
                               (static_cast<u64>(phys_r32(physical + 4)) << 32));
     }
+
     template<typename T>
     void write_physical(u32 physical, T value) {
         if constexpr (sizeof(T) == 1) {
@@ -5516,6 +5690,7 @@ private:
             phys_w32(physical + 4, static_cast<u32>(value >> 32));
         }
     }
+
     template<typename T>
     [[gnu::noinline, nodiscard]] rmw_access<T> resolve_rmw_slow(u32 seg, u32 off,
                                                                u32 linear,
@@ -5541,6 +5716,7 @@ private:
                             (static_cast<T>(rd32(seg, succ(off, 4))) << 32);
         return access;
     }
+
     template<typename T, bool GuardedFlatPaged = false, bool AssumeHostMmu = false,
              bool ForceChecked = false>
     [[gnu::always_inline, nodiscard]] rmw_access<T> resolve_rmw(u32 seg, u32 off) {
@@ -5623,6 +5799,7 @@ private:
         });
 #endif
     }
+
     template<typename T>
     [[gnu::noinline, nodiscard]] rmw_access<T> resolve_write_slow(u32 seg, u32 off,
                                                                  u32 linear,
@@ -5640,6 +5817,7 @@ private:
         access.spanning = true;
         return access;
     }
+
     template<typename T, bool GuardedFlatPaged = false, bool AssumeHostMmu = false,
              bool ForceChecked = false>
     [[gnu::always_inline, nodiscard]] rmw_access<T> resolve_write(u32 seg, u32 off) {
@@ -5704,6 +5882,7 @@ private:
         }
         return resolve_write_slow<T>(seg, off, linear, single_page);
     }
+
     template<typename T>
     [[gnu::always_inline]] void commit_rmw(rmw_access<T> &access, T value) {
 #if defined(PC_MEMORY_TIMING)
@@ -5734,6 +5913,7 @@ private:
         });
 #endif
     }
+
     template<typename T>
     [[gnu::always_inline, nodiscard]] bool native_rmw_direct_commit_ok(
         const rmw_access<T> &access) {
@@ -5762,6 +5942,7 @@ private:
         return true;
 #endif
     }
+
     template<typename T, rm_form Form, bool GuardedFlatPaged = false,
              bool AssumeHostMmu = false>
     [[gnu::always_inline, nodiscard]] T read_rm_form() {
@@ -5777,6 +5958,7 @@ private:
             return read_rm32();
         }
     }
+
     template<typename T, rm_form Form, bool AssumeHostMmu = false>
     [[gnu::always_inline]] void write_rm_form(T value) {
         if constexpr (Form == rm_form::reg) {
@@ -5791,6 +5973,7 @@ private:
             else write_rm32(static_cast<u32>(value));
         }
     }
+
     // A multi-byte store that spans two pages must fault before committing any byte: the whole
     // access is discarded, not partially applied.
     void wr_probe(u32 seg, u32 off, u32 size) {
@@ -5807,6 +5990,7 @@ private:
         // boundary itself.
         xlate(last & ~0xFFFu, true);
     }
+
     void mem_probe(u32 seg, u32 off, u32 size, bool write) {
         span_chk(seg, off, size);
         if (write && traits::isa386 && (regs.CR0 & 1) && !regs.F.VM && !segd[seg].wr)
@@ -5817,6 +6001,7 @@ private:
         xlate(first, write);
         if ((first & ~0xFFFu) != (last & ~0xFFFu)) xlate(last & ~0xFFFu, write);
     }
+
     // Stack pointer updates wrap according to SS.B, independently of instruction address size;
     // a 16-bit stack range crossing the pointer wrap has two discontiguous segment ranges.
     void stack_mem_probe(u32 off, u32 size, bool write) {
@@ -5836,6 +6021,7 @@ private:
         mem_probe(SEG_SS, off, first_size, write);
         if (first_size != size) mem_probe(SEG_SS, 0, size - first_size, write);
     }
+
     // Descriptor tables and TSS state are addressed linearly by the processor and use supervisor
     // page permissions even when the instruction or event originated at CPL 3.
     u8 sys_rd8(u32 lin) {
@@ -5847,6 +6033,7 @@ private:
         });
 #endif
     }
+
     u16 sys_rd16(u32 lin) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(lin, 2, false, [&]() -> u16 {
@@ -5866,6 +6053,7 @@ private:
         });
 #endif
     }
+
     u32 sys_rd32(u32 lin) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(lin, 4, false, [&]() -> u32 {
@@ -5886,6 +6074,7 @@ private:
         });
 #endif
     }
+
     void sys_wr8(u32 lin, u8 val) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(lin, 1, true, [&]() -> void {
@@ -5899,6 +6088,7 @@ private:
         });
 #endif
     }
+
     void sys_wr16(u32 lin, u16 val) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(lin, 2, true, [&]() -> void {
@@ -5925,6 +6115,7 @@ private:
         });
 #endif
     }
+
     void sys_wr32(u32 lin, u32 val) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(lin, 4, true, [&]() -> void {
@@ -5951,6 +6142,7 @@ private:
         });
 #endif
     }
+
     u8 rd8(u32 seg, u32 off) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(seg, off), 1, false, [&]() -> u8 {
@@ -5982,6 +6174,7 @@ private:
         });
 #endif
     }
+
     void wr8(u32 seg, u32 off, u8 val) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(seg, off), 1, true, [&]() -> void {
@@ -6025,18 +6218,21 @@ private:
         });
 #endif
     }
+
     [[nodiscard]] u32 succ(u32 off, u32 n) const {
         // Address size truncates the initial EA, not subsequent bytes of one
         // operand. On 386+ the segment limit determines whether its end is legal.
         if constexpr (traits::isa386) return off + n;
         return (off + n) & 0xFFFF;
     }
+
     // segment-register load: real mode = base tracks selector; protected mode reads the GDT
     // descriptor.
     void set_seg(u32 idx, u16 sel, bool validate = false) {
         set_seg_inner(idx, sel, validate);
         native_mask_refresh();
     }
+
     [[nodiscard]] SEGD descriptor_cache(u16 sel, const u8 *b) const {
         SEGD out{};
         out.base = b[2] | (b[3] << 8) | (b[4] << 16) | (static_cast<u32>(b[7]) << 24);
@@ -6052,6 +6248,7 @@ private:
         out.flat_write = out.flat && out.wr;
         return out;
     }
+
     // Pentium's per-operand page-fault atomicity: separate pushes still commit sequentially and
     // stand if a later push faults.
     template<typename T>
@@ -6107,6 +6304,7 @@ private:
         });
 #endif
     }
+
     template<typename T>
     void staged_stack_push(const SEGD &ss_cache, u32 &esp, T value) {
         if (ss_cache.db) {
@@ -6119,6 +6317,7 @@ private:
             esp = (esp & 0xFFFF0000u) | next;
         }
     }
+
     template<typename T>
     [[nodiscard]] T staged_stack_read(const SEGD &ss_cache, u32 off) {
 #if defined(PC_MEMORY_TIMING)
@@ -6155,6 +6354,7 @@ private:
         });
 #endif
     }
+
     template<typename T>
     [[nodiscard]] T staged_stack_pop(const SEGD &ss_cache, u32 &esp) {
         const u32 off = ss_cache.db ? esp : static_cast<u16>(esp);
@@ -6163,6 +6363,7 @@ private:
         else esp = (esp & 0xFFFF0000u) | static_cast<u16>(esp + sizeof(T));
         return value;
     }
+
     void set_seg_inner(u32 idx, u16 sel, bool validate) {
         const auto publish_selector = [&] {
             switch (idx) {
@@ -6235,6 +6436,7 @@ private:
             if (cached_chain_active) cached_chain_host_mmu = false;
         }
     }
+
     // On a return to lesser privilege, IRET/RET far outward, any of DS/ES/FS/GS whose
     // descriptor DPL is more privileged than the new CPL becomes unusable and is nulled.
     // Conforming code is exempt.
@@ -6252,6 +6454,7 @@ private:
         }
         return mask;
     }
+
     void apply_stale_seg_mask(u8 mask) {
         const u32 segs[4] = {SEG_ES, SEG_DS, SEG_FS, SEG_GS};
         u16 *sel[4] = {&regs.ES, &regs.DS, &regs.FS, &regs.GS};
@@ -6264,6 +6467,7 @@ private:
             }
         }
     }
+
     // 32-bit TSS: ESPn@4+8n, SSn@8+8n; 16-bit TSS: SPn@2+4n, SSn@4+4n. The TSS width comes
     // from the TR descriptor type.
     void read_tss_stack(u8 ring, u32 &sp, u16 &ss) {
@@ -6277,6 +6481,7 @@ private:
         sp = tss32 ? sys_rd32(t + spo) : sys_rd16(t + spo);
         ss = sys_rd16(t + sso);
     }
+
     // The inner-ring stack from the current TSS: failures are #TS, except a well formed segment
     // that is simply absent, which is #SS.
     void load_tss_stack(u8 ring, u32 &sp, u16 &ss, SEGD &ss_cache, u8 &ss_access) {
@@ -6290,6 +6495,7 @@ private:
         ss_cache = descriptor_cache(ss, b);
         ss_access = b[5];
     }
+
     // The table-limit check Intel requires before any use of a selector. The out-of-range
     // selector raises #GP for an ordinary transfer, #TS when it came out of a TSS.
     void read_desc_checked(u16 sel, u8 *b, u8 ec_vector) {
@@ -6297,6 +6503,7 @@ private:
         if (static_cast<u32>(sel & 0xFFF8) + 7 > tlim) fault_err(ec_vector, sel & 0xFFFC);
         read_desc(sel, b);
     }
+
     // 8-byte supervisor-linear descriptor fetch honoring the selector's TI bit (GDT vs LDT)
     void read_desc(u16 sel, u8 *b) {
         u32 tbase = (sel & 4) ? regs.LDTR.base : regs.GDTR.base;
@@ -6306,17 +6513,20 @@ private:
         store_direct(b, lo);
         store_direct(b + 4, hi);
     }
+
     // Loading a selector into a segment register sets the descriptor's Accessed bit in memory;
     // an OS uses it to tell which descriptors have ever been used. Only application segments,
     // S=1, have this bit; for system descriptors that position means something else.
     void mark_accessed(u16 sel, const u8 *b) {
         mark_accessed(sel, b[5]);
     }
+
     void mark_accessed(u16 sel, u8 access) {
         if (!(access & 0x10) || (access & 0x01)) return;
         const u32 tbase = (sel & 4) ? regs.LDTR.base : regs.GDTR.base;
         sys_wr8((tbase + (sel & 0xFFF8u) + 5) & traits::addr_mask, access | 0x01);
     }
+
     u16 rd16s(u32 off) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(SEG_SS, off), 2, false, [&]() -> u16 {
@@ -6358,6 +6568,7 @@ private:
         });
 #endif
     }
+
     void wr16s(u32 off, u16 val) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(SEG_SS, off), 2, true, [&]() -> void {
@@ -6422,6 +6633,7 @@ private:
         });
 #endif
     }
+
     u32 rd32s(u32 off) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(SEG_SS, off), 4, false, [&]() -> u32 {
@@ -6467,6 +6679,7 @@ private:
         });
 #endif
     }
+
     void wr32s(u32 off, u32 val) {
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(SEG_SS, off), 4, true, [&]() -> void {
@@ -6608,9 +6821,11 @@ private:
         return traits::timing_p6 ? p6 : traits::timing_p5 ? p5
                                 : traits::isa486                              ? v486 : v386;
     }
+
     [[nodiscard]] static constexpr u32 cyc(u32 v386, u32 v486, u32 p5) {
         return cyc(v386, v486, p5, p5);
     }
+
     [[nodiscard]] static constexpr u32 cyc(u32 v386, u32 v486) {
         return cyc(v386, v486, v486, v486);
     }
@@ -6623,6 +6838,7 @@ private:
         if (!(traits::isa386 && (regs.CR0 & 1))) return true;
         return cpl() <= regs.F.IOPL;
     }
+
     // Unlike CLI/STI, I/O instructions are not purely IOPL-gated on a 386: an unprivileged
     // protected-mode access, and EVERY V86 access regardless of IOPL, consults the TSS I/O
     // permission bitmap, and only a set bit or a bitmap that does not cover the port faults.
@@ -6643,31 +6859,37 @@ private:
         }
         return true;
     }
+
     [[nodiscard]] u32 str_si() const { return d.asize32 ? regs.ESI : regs.SI; }
     [[nodiscard]] u32 str_di() const { return d.asize32 ? regs.EDI : regs.DI; }
     void adv_si(i32 delta) {
         if (d.asize32) regs.ESI += delta;
         else regs.SI += delta;
     }
+
     void adv_di(i32 delta) {
         if (d.asize32) regs.EDI += delta;
         else regs.DI += delta;
     }
+
     [[nodiscard]] bool cx_zero() const { return d.asize32 ? regs.ECX == 0 : regs.CX == 0; }
     void cx_dec() {
         if (d.asize32) regs.ECX--;
         else regs.CX--;
     }
+
     void cx_inc() {
         if (d.asize32) regs.ECX++;
         else regs.CX++;
     }
+
     [[nodiscard]] u32 rep_iteration_cycles(u32 legacy) const {
         if (!d.rep) return legacy;
         if constexpr (traits::timing_p5 || traits::timing_p6)
             return modeled_instruction_cycles(legacy);
         return legacy;
     }
+
     void begin_rep_budget(u32 iteration_cycles) {
         rep_count = rep_count_unbounded;
         if (!d.rep) return;
@@ -6712,10 +6934,12 @@ private:
 #endif
 
     }
+
     void consume_rep_budget(u32 iterations = 1) {
         if (rep_count != rep_count_unbounded)
             rep_count = iterations < rep_count ? rep_count - iterations : 0;
     }
+
     [[nodiscard]] bool yield_exhausted_rep(bool repeat = true) {
         if (!d.rep) return false;
         asm volatile("" : "+m"(rep_count));
@@ -6726,6 +6950,7 @@ private:
         d.rep_budget_end = true;
         return true;
     }
+
     void finish_rep_cycles(u32 iteration_cycles) {
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (ci_profile && d.rep) [[unlikely]]
@@ -6741,6 +6966,7 @@ private:
         }
         d.cyc += 1;
     }
+
     // MOVS with overlapping source/destination ranges is sequential x86 copying, not
     // memcpy/memmove semantics.
     template<typename T>
@@ -6796,6 +7022,7 @@ private:
 
         return iterations;
     }
+
     template<typename T>
     [[gnu::always_inline, nodiscard]] u32 batch_rep_stos(T value) {
         constexpr u32 size = sizeof(T);
@@ -6979,6 +7206,7 @@ private:
             return replay_bytes && off - replay_offset < replay_bytes &&
                    off - replay_offset + size <= replay_bytes;
         }
+
         void prepare() {}
         void fault(u32 vector) { cpu->fault(vector); }
         void x87_wait() { if (host_fp_errors && cpu->fpu.pending()) cpu->fpu_error(); }
@@ -6995,12 +7223,14 @@ private:
             return cell->seg_override < 0 ? static_cast<u32>(cell->ea.default_seg)
                                           : static_cast<u32>(cell->seg_override);
         }
+
         [[nodiscard]] u32 gpr(u32 n) const {
             const u32 *const bank[8] = {&cpu->regs.EAX, &cpu->regs.ECX, &cpu->regs.EDX,
                                         &cpu->regs.EBX, &cpu->regs.ESP, &cpu->regs.EBP,
                                         &cpu->regs.ESI, &cpu->regs.EDI};
             return *bank[n & 7];
         }
+
         [[nodiscard]] u32 offset() const {
             const auto &ea = cell->ea;
             u32 off = static_cast<u32>(ea.displacement);
@@ -7008,6 +7238,7 @@ private:
             if (ea.index != 0xFF) off += gpr(ea.index) << ea.scale;
             return cell->asize32 ? off : off & 0xFFFFu;
         }
+
         [[nodiscard]] u32 succ(u32 off, u32 n) const { return off + n; }
         [[nodiscard]] u8 immediate8() const { return static_cast<u8>(cell->immediate0); }
         template<typename T> void set_gpr(u32 reg, T value) {
@@ -7015,6 +7246,7 @@ private:
             const u32 offset = sizeof(T) == 1 ? ((reg & 3) * 4 + (reg >> 2)) : reg * 4;
             __builtin_memcpy(reinterpret_cast<u8 *>(&cpu->regs) + offset, &value, sizeof(T));
         }
+
         template<typename T> [[nodiscard]] T get_gpr(u32 reg) const {
             const u32 offset = sizeof(T) == 1 ? ((reg & 3) * 4 + (reg >> 2)) : reg * 4;
             T value;
@@ -7022,6 +7254,7 @@ private:
                              sizeof(T));
             return value;
         }
+
         template<typename T> T read(u32 seg, u32 off) {
             if (replayed(off, sizeof(T))) {
                 T value;
@@ -7033,20 +7266,24 @@ private:
             else if constexpr (sizeof(T) == 4) return cpu->rd32(seg, off);
             else return cpu->fpu_rd64(seg, off);
         }
+
         template<typename T> void write(u32 seg, u32 off, T value) {
             if constexpr (sizeof(T) == 1) cpu->wr8(seg, off, value);
             else if constexpr (sizeof(T) == 2) cpu->wr16(seg, off, value);
             else if constexpr (sizeof(T) == 4) cpu->wr32(seg, off, value);
             else cpu->fpu_wr64(seg, off, value);
         }
+
         template<typename T, rm_form Form> T read_rm() {
             if constexpr (Form == rm_form::memory) return read<T>(segment(), offset());
             else return get_gpr<T>(modrm() & 7);
         }
+
         template<typename T, rm_form Form> void write_rm(T value) {
             if constexpr (Form == rm_form::memory) write<T>(segment(), offset(), value);
             else set_gpr<T>(modrm() & 7, value);
         }
+
         u64 read64(u32 seg, u32 off) { return read<u64>(seg, off); }
         void write64(u32 seg, u32 off, u64 value) { cpu->fpu_wr64(seg, off, value); }
         void probe(u32 seg, u32 off, u32 size, bool write, bool = false) {
@@ -7161,6 +7398,7 @@ private:
             cpu->d.cyc += Extra;
             cpu->fault(vector);
         }
+
         void error() { cpu->fpu_error(); }
         void charge() {}
         [[nodiscard]] u32 eip() const { return guest_eip; }
@@ -7170,6 +7408,7 @@ private:
                                         &cpu->regs.ESI, &cpu->regs.EDI};
             return *bank[n & 7];
         }
+
         [[nodiscard]] u32 offset() const {
             const auto &ea = cell->ea;
             u32 off = static_cast<u32>(ea.displacement);
@@ -7177,6 +7416,7 @@ private:
             if (ea.index != 0xFF) off += reg(ea.index) << ea.scale;
             return cell->asize32 ? off : off & 0xFFFFu;
         }
+
         [[nodiscard]] bool osize32() const { return cell->osize32; }
         template<typename T> T read(u32 seg, u32 off) {
             if (bytes >= sizeof(T) && off == operand_offset) return static_cast<T>(operand);
@@ -7184,15 +7424,18 @@ private:
             else if constexpr (sizeof(T) == 2) return cpu->rd16(seg, off);
             else return cpu->rd32(seg, off);
         }
+
         template<typename T> void write(u32 seg, u32 off, T value) {
             if constexpr (sizeof(T) == 1) cpu->wr8(seg, off, value);
             else if constexpr (sizeof(T) == 2) cpu->wr16(seg, off, value);
             else cpu->wr32(seg, off, value);
         }
+
         u64 read64(u32 seg, u32 off) {
             if (bytes >= 8 && off == operand_offset) return operand;
             return cpu->fpu_rd64(seg, off);
         }
+
         void write64(u32 seg, u32 off, u64 value) { cpu->fpu_wr64(seg, off, value); }
         floatx80 read80(u32 seg, u32 off) {
             cpu->mem_probe(seg, off, 10, false);
@@ -7201,6 +7444,7 @@ private:
             value.high = read<u16>(seg, off + 8);
             return value;
         }
+
         void write80(u32 seg, u32 off, X87::core::value value) {
             cpu->mem_probe(seg, off, 10, true);
             const floatx80 bits = cpu->fpu.to_x80(value);

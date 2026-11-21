@@ -39,6 +39,7 @@
                     }
                     return base * sizeof(u32);
                 };
+
                 const auto splice_outlined = [](outlined_code &cold,
                                                 const a64_fragment &fragment) {
                     assert(fragment.recovery.empty() && fragment.links.empty());
@@ -51,6 +52,7 @@
                     }
                     return base;
                 };
+
                 const auto seal = [&](native_ci::instruction_template &body,
                                       std::vector<u32> &words,
                                       std::vector<native_ci::patch> &patches,
@@ -62,6 +64,7 @@
                                        .offset = tail, .reg = ret});
                     return define_outlined(body, words, patches, recovery, cold);
                 };
+
                 // An SS load opens the shadow for the next instruction.
                 const auto finish = [&](u32 form, std::vector<u32> &words,
                                         std::vector<native_ci::patch> &patches,
@@ -77,6 +80,7 @@
                                            .offset = at, .parameter_id = P_INHIBIT});
                     }
                 };
+
                 for (u32 form = 0; form < 5; ++form)
                 for (u32 region = 0; region < (form == 1 || form == 2 ? 1u : 2u); ++region) {
                     const a64_fragment &fragment = *move_fragments[form][region];
@@ -146,6 +150,7 @@
                                   recovery)) return;
                     }
                 }
+
                 for (u32 kind = 0; kind < 4; ++kind)
                 for (u32 region = 0; region < 2; ++region)
                 for (u32 o32 = 0; o32 < 2; ++o32)

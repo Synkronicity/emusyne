@@ -39,20 +39,24 @@ struct Vm {
         if (partition) WHvDeletePartition(partition);
         if (ram) VirtualFree(ram, 0, MEM_RELEASE);
     }
+
     void scalar(WHV_REGISTER_NAME name, uint64_t v) {
         WHV_REGISTER_VALUE value{}; value.Reg64 = v;
         hr(WHvSetVirtualProcessorRegisters(partition, 0, &name, 1, &value), "set scalar register");
     }
+
     void segment(WHV_REGISTER_NAME name, uint64_t base, uint32_t limit, uint16_t sel, uint16_t attr) {
         WHV_REGISTER_VALUE v{};
         v.Segment.Base = base; v.Segment.Limit = limit;
         v.Segment.Selector = sel; v.Segment.Attributes = attr;
         hr(WHvSetVirtualProcessorRegisters(partition, 0, &name, 1, &v), "set segment register");
     }
+
     void table(WHV_REGISTER_NAME name, uint64_t base, uint16_t limit) {
         WHV_REGISTER_VALUE v{}; v.Table.Base = base; v.Table.Limit = limit;
         hr(WHvSetVirtualProcessorRegisters(partition, 0, &name, 1, &v), "set descriptor table");
     }
+
     void enterAt(uint64_t rip, uint64_t count = 1) {
         WHV_REGISTER_NAME names[] = {WHvX64RegisterRip, WHvX64RegisterRcx, WHvX64RegisterRsp, WHvX64RegisterRflags};
         WHV_REGISTER_VALUE values[4]{};
@@ -60,6 +64,7 @@ struct Vm {
         values[2].Reg64 = 0x80000; values[3].Reg64 = 2;
         hr(WHvSetVirtualProcessorRegisters(partition, 0, names, 4, values), "set entry registers");
     }
+
     void run() {
         WHV_RUN_VP_EXIT_CONTEXT out{};
         hr(WHvRunVirtualProcessor(partition, 0, &out, sizeof(out)), "run VP");

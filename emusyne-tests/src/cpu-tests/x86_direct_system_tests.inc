@@ -5,15 +5,19 @@
                          u64(system_io_cpu->regs.EIP), system_io_cpu->cycles})
             system_io_digest = (system_io_digest ^ part) * 1099511628211ull;
     }
+
     static u8 system_in8(void *, u16 port) {
         const u8 value = port ^ 0xA5; system_io_note(port, value, 1, false); return value;
     }
+
     static u16 system_in16(void *, u16 port) {
         const u16 value = port ^ 0xABCD; system_io_note(port, value, 2, false); return value;
     }
+
     static u32 system_in32(void *, u16 port) {
         const u32 value = port ^ 0x87654321u; system_io_note(port, value, 4, false); return value;
     }
+
     static void system_out8(void *, u16 port, u8 value) { system_io_note(port, value, 1, true); }
     static void system_out16(void *, u16 port, u16 value) { system_io_note(port, value, 2, true); }
     static void system_out32(void *, u16 port, u32 value) { system_io_note(port, value, 4, true); }
@@ -286,6 +290,7 @@
             cpu.executing_cell == direct_fault_cell + 1 && cpu.d.start_IP == 0xBAD00000;
         return direct_fault(opaque, address, context);
     }
+
     static bool direct_system_raw_faults(core<V> &cpu, u64 &cases) {
         constexpr size_t bytes = 0x10000;
         auto *window = el1_test_memory::anonymous(bytes, PROT_READ | PROT_WRITE);

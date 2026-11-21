@@ -63,6 +63,7 @@
         nb.memory_access_recipes.push_back(recipe);
         return index;
     }
+
     static bool decode_memory_access(const memory_access_recipe &recipe,
                                      const u64 *host_gprs, const u64 *host_vregs,
                                      host_fault::access &out) {
@@ -106,6 +107,7 @@
         out = access;
         return true;
     }
+
     static void note_machine_marker(void *opaque, uint64_t id, size_t offset,
                                     MIR_reg_t base_reg, MIR_insn_t marker_insn) {
         auto *sink = static_cast<machine_marker_sink *>(opaque);
@@ -210,6 +212,7 @@
                 hit.block, hit.marker};
         return hit;
     }
+
     static fault_hit scan_fault_marker(const state *st, uintptr_t pc) {
         for (const auto &ranges : st->fault_ranges) {
             if (ranges.empty() || pc < ranges.front().lo || pc >= ranges.back().hi) continue;
@@ -225,9 +228,11 @@
         }
         return {};
     }
+
     static void note_checkpoint_exit(void *opaque, size_t store, size_t exit, MIR_insn_t) {
         static_cast<native_block *>(opaque)->checkpoint_exits.emplace_back(static_cast<u32>(store), static_cast<u32>(exit));
     }
+
     static uintptr_t find_checkpoint_exit(const state *st, uintptr_t pc) {
         const native_block *nb = find_code_range(st, pc);
         if (!nb) return 0;
@@ -248,15 +253,18 @@
             read_first |= reads & ~written;
             written |= writes;
         }
+
         void use_xmm(u32 reads, u32 writes) {
             xmm_read_first |= reads & ~xmm_written;
             xmm_written |= writes;
         }
+
         // Register r's parts at an operand width: 8 (AL..BL, then AH..BH), 16 or 32.
         static u32 part(u32 r, u32 width) {
             if (width == 8) return r < 4 ? 1u << (3 * r) : 2u << (3 * (r - 4));
             return (width == 16 ? 3u : 7u) << (3 * (r & 7));
         }
+
         bool cell(const cell_t &c, bool window_ok) {
             const u32 op = c.opcode, modrm = c.modrm, sub = (modrm >> 3) & 7;
             // Scalar SSE: F3/F2 are its mandatory prefixes, not REPs.
@@ -348,6 +356,7 @@
             }
             return true;
         }
+
         bool branch(const cell_t &c, i64 &taken) {
             const u32 op = c.opcode;
             const bool jcc8 = op >= 0x70 && op <= 0x7f, jcc32 = op == 0x0f && c.opcode2 >= 0x80 && c.opcode2 <= 0x8f;
@@ -360,12 +369,14 @@
             use(flags, 0);
             return true;
         }
+
         bool walk(const cell_t *cells, u32 count, bool window_ok, i64 &taken) {
             if (!count || count > 16) return false;
             for (u32 n = 0; n + 1 < count; ++n)
                 if (!cell(cells[n], window_ok)) return false;
             return branch(cells[count - 1], taken);
         }
+
         [[nodiscard]] bool waits() const {
             return polls && !(read_first & written) && !(xmm_read_first & xmm_written);
         }
@@ -560,6 +571,7 @@
         heads.erase(std::unique(heads.begin(), heads.end()), heads.end());
         return heads;
     }
+
     static std::vector<wait_loop> region_wait_laps(region::graph &graph, const std::vector<wait_loop> &loops,
                                                    bool mark) {
         std::vector<wait_loop> laps;
@@ -612,12 +624,14 @@
         }
         return laps;
     }
+
     static bool wait_loop_shape(const native_block &nb) {
         if (nb.region || !nb.icount || nb.icount > 16 || nb.cells.size() < nb.icount) return false;
         wait_shape shape;
         i64 taken = -1;
         return shape.walk(nb.cells.data(), nb.icount, false, taken) && taken == 0 && shape.waits();
     }
+
     static bool wait_cycle_shape(const cell_t *own, u32 own_count, const cell_t *partner, u32 partner_count,
                                  i64 delta, bool &window) {
         wait_shape shape;
@@ -628,6 +642,7 @@
         window = shape.window;
         return true;
     }
+
     static void note_wait_cycle(C *cpu, u32 start_linear, u32 physical_start, u8 mode, bool one_page,
                                 native_block &nb, block_t **partner_out = nullptr) {
         if (partner_out) *partner_out = nullptr;
@@ -666,10 +681,12 @@
 #else
 #endif
     }
+
     static void note_wait_cycle(C *cpu, block_t &block, native_block &nb, block_t **partner_out = nullptr) {
         note_wait_cycle(cpu, block.start_linear, block.physical_start, block.mode, block.page_count == 1, nb,
                         partner_out);
     }
+
     static void renote_wait_cycle(C *cpu, native_block &nb) {
         const bool one_page = nb.source_count == 1 && nb.source_span_end[0] > nb.source_span_start[0] &&
                               (nb.source_span_start[0] >> 12) == ((nb.source_span_end[0] - 1) >> 12);
@@ -699,6 +716,7 @@
             return nullptr;
         return owner;
     }
+
     static bool wait_cycle_member(C *cpu, const block_t &owner, u32 physical_start, u8 mode) {
         const u32 n = owner.instruction_count;
         wait_shape probe;
@@ -711,10 +729,12 @@
         return partner && wait_cycle_shape(owner.cells.data(), n, partner->cells.data(),
                                            partner->instruction_count, taken, window);
     }
+
     static u32 wait_chain_span(const block_t &owner) {
         const auto &last = owner.cells[owner.instruction_count - 1];
         return static_cast<u32>(last.pc_offset) + last.length;
     }
+
     static bool wait_chain_walk(C *cpu, u32 head, u32 close, u32 physical_start, u8 mode, wait_chain &chain) {
         const char *why = nullptr;
         const bool ok = wait_chain_walk_why(cpu, head, close, physical_start, mode, chain, why);
@@ -722,6 +742,7 @@
             fprintf(stderr, "[x86-wait-chain] no chain %08x..%08x: %s (link %u)\n", head, close, why, chain.count);
         return ok;
     }
+
     static bool wait_chain_walk_why(C *cpu, u32 head, u32 close, u32 physical_start, u8 mode, wait_chain &chain,
                                     const char *&why) {
         if (head >= close || (head >> 12) != (close >> 12)) { why = "range"; return false; }
@@ -833,9 +854,11 @@
 #else
 #endif
     }
+
     static void note_wait_chain(C *cpu, block_t &block, native_block &nb, wait_chain *found = nullptr) {
         note_wait_chain(cpu, block.start_linear, block.physical_start, block.mode, block.page_count == 1, nb, found);
     }
+
     static void renote_wait_chain_links(C *cpu, const wait_chain &chain, u32 self) {
 #if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         for (u32 i = 0; i < chain.count; ++i)
@@ -845,6 +868,7 @@
 #else
 #endif
     }
+
     static void note_wait_roles(C *cpu, block_t &block, native_block &nb) {
         block_t *partner = nullptr;
         note_wait_cycle(cpu, block, nb, &partner);
@@ -856,21 +880,25 @@
 #else
 #endif
     }
+
     static bool wait_chain_idles(const state *st, const native_block &nb) {
         return st->wait_loops_idle && nb.wait_chain_role && nb.wait_chain_cost && nb.modeled_sum &&
                !nb.checked_memory && !nb.checked_write && !any_checked_cell(nb.checked_memory_cells) &&
                !any_checked_cell(nb.checked_write_cells);
     }
+
     static bool wait_loop_idles(const state *st, const native_block &nb) {
         return st->wait_loops_idle && nb.wait_loop && nb.modeled_sum && !nb.checked_memory &&
                !nb.checked_write && !any_checked_cell(nb.checked_memory_cells) &&
                !any_checked_cell(nb.checked_write_cells);
     }
+
     static bool wait_cycle_idles(const state *st, const native_block &nb) {
         return st->wait_loops_idle && nb.wait_cycle_delta && nb.wait_cycle_cost && nb.modeled_sum &&
                !nb.checked_memory && !nb.checked_write && !any_checked_cell(nb.checked_memory_cells) &&
                !any_checked_cell(nb.checked_write_cells);
     }
+
     static const native_block *find_code_range(const state *st, uintptr_t pc) {
         for (const auto &ranges : st->fault_ranges) {
             if (ranges.empty() || pc < ranges.front().lo || pc >= ranges.back().hi) continue;
@@ -880,10 +908,12 @@
         }
         return nullptr;
     }
+
     static bool same_fault_marker(const fault_marker &a, const fault_marker &b) {
         return a.code_offset == b.code_offset && a.site == b.site && a.base_reg == b.base_reg &&
                a.recipe == b.recipe && a.access == b.access;
     }
+
     static bool publish_fault_sites(state *st, native_block *nb) {
         if (!st->fault_site_meta) return true;
         if (!nb->machine_code || nb->code_context >= state::CTX_MAX) return false;
@@ -932,6 +962,7 @@
         st->fault_sites_published += markers.size();
         return true;
     }
+
     static size_t code_bytes(state *st) {
         size_t total = 0;
         for (size_t n = 0; n < state::CTX_MAX; n++) {
