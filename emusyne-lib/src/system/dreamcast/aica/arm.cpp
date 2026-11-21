@@ -67,7 +67,8 @@ static void aica_arm_run_cb(void *ptr, u64, u64, u32) {
         cpu.IRQcheck<false, false, false>();
 #if ARM32_LOCKSTEP
         if (ls) {
-            th->arm_ls.shadow->regs.IRQ_line = irq_pend; th->arm_ls.shadow->regs.FIQ_line = fiq_pend;
+            th->arm_ls.shadow->regs.IRQ_line = irq_pend;
+            th->arm_ls.shadow->regs.FIQ_line = fiq_pend;
             th->arm_ls.shadow->IRQcheck<false, false, false>();
         }
         u64 ls_c0 = th->timing.next_block_cycle;

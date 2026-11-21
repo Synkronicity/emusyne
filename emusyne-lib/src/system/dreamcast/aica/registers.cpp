@@ -15,7 +15,10 @@ void timer::write(u16 val, u8 bnum) {
     else {
         regs.CTL = val & 7;
         u32 n_step = 1u << regs.CTL;
-        if (n_step != m_step) { m_step = n_step; c_step = static_cast<s32>(m_step); }
+        if (n_step != m_step) {
+            m_step = n_step;
+            c_step = static_cast<s32>(m_step);
+        }
     }
 }
 
@@ -221,7 +224,7 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
     }
     if (addr < 0x80'2048) { // the block's last byte is EXTS1's EFSDL at 0x2045
         if (addr & 1) regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFSDL = val & 0x1F;
-        else regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFPAN = val & 0x1F;;
+        else regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFPAN = val & 0x1F;
         return;
     }
     switch (addr) {
@@ -333,7 +336,9 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
                     sh.fill_regmap();
                     sh.regs.R[15] = cpu.regs.R[15] - 8;
                     sh.reload_pipeline<false, false>();
-                    arm_ls.clock = 0; arm_ls.reads.clear(); arm_ls.writes.clear();
+                    arm_ls.clock = 0;
+                    arm_ls.reads.clear();
+                    arm_ls.writes.clear();
                 }
 #endif
             }
@@ -485,7 +490,7 @@ u16 audio_channel::read_reg8(u32 addr, bool *success) {
         case 0x1C:
             setbits<0, 2>(v, regs.ALFOS);
             setbits<3, 4>(v, regs.ALFOWS);
-            setbits<5, 7>(v, regs.PLFOS);;
+            setbits<5, 7>(v, regs.PLFOS);
             return v;
         case 0x1D:
             setbits<0,1>(v, regs.PLFOWS);

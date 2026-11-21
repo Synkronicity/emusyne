@@ -209,7 +209,8 @@ struct core {
 #endif
     void arm_ci_flush() {
         arm_block_cache.clear_all_blocks();
-        arm_code_lo = 0xFFFF'FFFF; arm_code_hi = 0;
+        arm_code_lo = 0xFFFF'FFFF;
+        arm_code_hi = 0;
     }
 
     void arm_cache_flush() {
@@ -237,7 +238,10 @@ struct core {
             if constexpr (sz == 1) v = static_cast<u8 *>(RAM)[addr & 0x1F'FFFF];
             else if constexpr (sz == 2) v = static_cast<u16 *>(RAM)[(addr & 0x1F'FFFF) >> 1];
             else if constexpr (sz == 4) v = static_cast<u32 *>(RAM)[(addr & 0x1F'FFFF) >> 2];
-            else { NOGOHERE; v = 0; }
+            else {
+                NOGOHERE;
+                v = 0;
+            }
 #if ARM32_LOCKSTEP
             if (arm_ls.on && has_effect && !(access & ARM32P_code)) arm_ls.reads.push_back({addr, v, sz});
 #endif
@@ -293,7 +297,10 @@ struct core {
         }
         if (!*success) {
             static u32 last_warned = 0xFFFFFFFF;
-            if (addr != last_warned) { DC_DIAGF("\nAICA missed reg read %08x(%d)", addr, sz); last_warned = addr; }
+            if (addr != last_warned) {
+                DC_DIAGF("\nAICA missed reg read %08x(%d)", addr, sz);
+                last_warned = addr;
+            }
         }
         return v;
     }
@@ -317,7 +324,10 @@ struct core {
         }
         if (!*success) {
             static u32 last_warned = 0xFFFFFFFF;
-            if (addr != last_warned) { printf("\nAICA missed reg write to %08x(%d): %08llx", addr, sz, val); last_warned = addr; }
+            if (addr != last_warned) {
+                printf("\nAICA missed reg write to %08x(%d): %08llx", addr, sz, val);
+                last_warned = addr;
+            }
         }
     }
 

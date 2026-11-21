@@ -81,7 +81,10 @@ void audio_channel::get_next_sample() {
 
 void audio_channel::tick() {
     // TODO:
-    if (!keyed_on) { out_l = out_r = 0; return; }
+    if (!keyed_on) {
+        out_l = out_r = 0;
+        return;
+    }
     u32 LFO = 0;
     u32 FNS = regs.FNS + 0x400;
     // TODO: LFO
@@ -116,7 +119,10 @@ void audio_channel::tick() {
 
     eg_step();
     u32 atten = eg_val >> 16;
-    if (atten >= 0x3FF) { out_l = out_r = 0; return; }
+    if (atten >= 0x3FF) {
+        out_l = out_r = 0;
+        return;
+    }
     val = static_cast<i32>(val * eg_gain(atten));
 
     // Amplitude LFO: a free-running 0..255 oscillator; the selected waveform, scaled by depth, is
@@ -126,7 +132,10 @@ void audio_channel::tick() {
         i32 N = regs.LFOF, S = N >> 2, M = (~N) & 3, G = 128 >> S;
         u32 period = static_cast<u32>((G - 1) << 2) + static_cast<u32>(G) * (M + 1);
         if (lfo_counter == 0) lfo_counter = period;
-        if (--lfo_counter == 0) { lfo_state++; lfo_counter = period; }
+        if (--lfo_counter == 0) {
+            lfo_state++;
+            lfo_counter = period;
+        }
         u32 rv;
         switch (regs.ALFOWS) {
             case 0: rv = lfo_state; break; // sawtooth
@@ -161,7 +170,10 @@ void audio_channel::keyon() {
     regs.LP = 0;
     adpcm.addr = regs.SA;
     keyed_on = true;
-    if (regs.LFORE) { lfo_state = 0; lfo_counter = 0; } // LFO reset enable: restart the oscillator phase on key-on
+    if (regs.LFORE) { // LFO reset enable: restart the oscillator phase on key-on
+        lfo_state = 0;
+        lfo_counter = 0;
+    }
 }
 
 // AICA envelope generator: attack is exponential toward 0; decay1/decay2/release are linear.
@@ -224,7 +236,10 @@ void audio_channel::eg_step() {
                 u32 dec = static_cast<u32>((static_cast<u64>(eg_val) << EG_SHIFT) / eg_attack_rate) + 1;
                 // LPSLNK holds the attack at full volume once it completes; the attack->decay1
                 // transition is instead gated on the playback address reaching LSA.
-                if (dec >= eg_val) { eg_val = 0; if (!regs.LPSLNK) regs.SGC = 1; } else eg_val -= dec;
+                if (dec >= eg_val) {
+                    eg_val = 0;
+                    if (!regs.LPSLNK) regs.SGC = 1;
+                } else eg_val -= dec;
             }
             break;
         }
@@ -234,11 +249,17 @@ void audio_channel::eg_step() {
             break;
         case 2: // decay2: linear toward silent
             eg_val += eg_decay2_rate;
-            if ((eg_val >> EG_SHIFT) >= 0x3FF) { eg_val = 0x3FFu << EG_SHIFT; regs.SGC = 3; }
+            if ((eg_val >> EG_SHIFT) >= 0x3FF) {
+                eg_val = 0x3FFu << EG_SHIFT;
+                regs.SGC = 3;
+            }
             break;
         case 3: // release
             eg_val += eg_release_rate;
-            if ((eg_val >> EG_SHIFT) >= 0x3FF) { eg_val = 0x3FFu << EG_SHIFT; end_processing(); }
+            if ((eg_val >> EG_SHIFT) >= 0x3FF) {
+                eg_val = 0x3FFu << EG_SHIFT;
+                end_processing();
+            }
             break;
     }
     regs.EGC = eg_val >> EG_SHIFT;

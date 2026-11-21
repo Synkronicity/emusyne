@@ -26,8 +26,12 @@ static u32 arm_ls_read(void *ptr, u32 addr, u8 access) {
     auto *th = static_cast<core *>(ptr);
     u32 a = addr & 0x00FF'FFFF;
     th->arm_ls.clock += a < 0x80'0000 ? (sz == 4 ? 2u : 1u) * ARM_R16 : ARM_CYC;
-    if (th->arm_ls.reads.empty()) { arm_ls_fail(th, "READ underrun", addr, 0, 0); return 0; }
-    auto r = th->arm_ls.reads.front(); th->arm_ls.reads.pop_front();
+    if (th->arm_ls.reads.empty()) {
+        arm_ls_fail(th, "READ underrun", addr, 0, 0);
+        return 0;
+    }
+    auto r = th->arm_ls.reads.front();
+    th->arm_ls.reads.pop_front();
     if (r.addr != a || r.sz != sz) arm_ls_fail(th, "READ addr/sz mismatch", a, r.addr, (u32)r.sz);
     return r.val;
 }
@@ -37,8 +41,12 @@ static void arm_ls_write(void *ptr, u32 addr, u8 access, u32 val) {
     auto *th = static_cast<core *>(ptr);
     u32 a = addr & 0x00FF'FFFF;
     th->arm_ls.clock += a < 0x80'0000 ? (sz == 4 ? 2u : 1u) * ARM_R16 : ARM_CYC;
-    if (th->arm_ls.writes.empty()) { arm_ls_fail(th, "WRITE underrun", a, 0, val); return; }
-    auto r = th->arm_ls.writes.front(); th->arm_ls.writes.pop_front();
+    if (th->arm_ls.writes.empty()) {
+        arm_ls_fail(th, "WRITE underrun", a, 0, val);
+        return;
+    }
+    auto r = th->arm_ls.writes.front();
+    th->arm_ls.writes.pop_front();
     if (r.addr != a || r.sz != sz || r.val != val) arm_ls_fail(th, "WRITE mismatch", a, r.val, val);
 }
 
@@ -51,13 +59,27 @@ void core::arm_lockstep_enable() {
     if (arm_ls.shadow) return;
     arm_ls.shadow = new ARM32::core<ARM32::AT_ARM7DI, scheduler_t>(scheduler, &arm_ls.dummy_clock, &arm_ls.dummy_waits);
     auto &sh = *arm_ls.shadow;
-    sh.fetch_ptr = this; sh.read_ptr = this; sh.write_ptr = this; sh.idle_ptr = this; sh.ins_timing_ptr = this;
-    sh.fetch_ins_func16 = &arm_ls_fetch<2>; sh.fetch_ins_func32 = &arm_ls_fetch<4>;
-    sh.fetch_ins_func16_debug = &arm_ls_fetch<2>; sh.fetch_ins_func32_debug = &arm_ls_fetch<4>;
-    sh.read_func8 = &arm_ls_read<1>; sh.read_func16 = &arm_ls_read<2>; sh.read_func32 = &arm_ls_read<4>;
-    sh.read_func8_debug = &arm_ls_read<1>; sh.read_func16_debug = &arm_ls_read<2>; sh.read_func32_debug = &arm_ls_read<4>;
-    sh.write_func8 = &arm_ls_write<1>; sh.write_func16 = &arm_ls_write<2>; sh.write_func32 = &arm_ls_write<4>;
-    sh.write_func8_debug = &arm_ls_write<1>; sh.write_func16_debug = &arm_ls_write<2>; sh.write_func32_debug = &arm_ls_write<4>;
+    sh.fetch_ptr = this;
+    sh.read_ptr = this;
+    sh.write_ptr = this;
+    sh.idle_ptr = this;
+    sh.ins_timing_ptr = this;
+    sh.fetch_ins_func16 = &arm_ls_fetch<2>;
+    sh.fetch_ins_func32 = &arm_ls_fetch<4>;
+    sh.fetch_ins_func16_debug = &arm_ls_fetch<2>;
+    sh.fetch_ins_func32_debug = &arm_ls_fetch<4>;
+    sh.read_func8 = &arm_ls_read<1>;
+    sh.read_func16 = &arm_ls_read<2>;
+    sh.read_func32 = &arm_ls_read<4>;
+    sh.read_func8_debug = &arm_ls_read<1>;
+    sh.read_func16_debug = &arm_ls_read<2>;
+    sh.read_func32_debug = &arm_ls_read<4>;
+    sh.write_func8 = &arm_ls_write<1>;
+    sh.write_func16 = &arm_ls_write<2>;
+    sh.write_func32 = &arm_ls_write<4>;
+    sh.write_func8_debug = &arm_ls_write<1>;
+    sh.write_func16_debug = &arm_ls_write<2>;
+    sh.write_func32_debug = &arm_ls_write<4>;
     sh.idle_func = &arm_ls_idle;
     sh.regs = cpu.regs;
     sh.fill_regmap();
@@ -67,7 +89,9 @@ void core::arm_lockstep_enable() {
         sh.regs.R[15] = cpu.regs.R[15] - 8;
         sh.reload_pipeline<false, false>();
     }
-    arm_ls.clock = 0; arm_ls.reads.clear(); arm_ls.writes.clear();
+    arm_ls.clock = 0;
+    arm_ls.reads.clear();
+    arm_ls.writes.clear();
     arm_jit.lockstep = true;
     arm_jit.hot.icount = &cpu.executed_instructions;
     arm_jit.flush();
@@ -110,9 +134,13 @@ void core::arm_lockstep_step_shadow(u64 n, u32 block_pc, u64 primary_delta) {
     }
     if (!arm_ls.reads.empty() || !arm_ls.writes.empty()) {
         arm_ls_fail(this, "FIFO leftover", static_cast<u32>(arm_ls.reads.size()), static_cast<u32>(arm_ls.writes.size()), 0);
-        arm_ls.reads.clear(); arm_ls.writes.clear();
+        arm_ls.reads.clear();
+        arm_ls.writes.clear();
     }
-    if (arm_ls.fails > 12) { fprintf(stderr, "[arm-lockstep] too many failures; aborting\n"); abort(); }
+    if (arm_ls.fails > 12) {
+        fprintf(stderr, "[arm-lockstep] too many failures; aborting\n");
+        abort();
+    }
 }
 #endif // ARM32_LOCKSTEP
 

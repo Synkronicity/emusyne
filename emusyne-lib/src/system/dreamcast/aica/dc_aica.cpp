@@ -25,12 +25,23 @@ namespace DREAMCAST::AICA {
 std::deque<u32> g_rtc_fifo;
 i32 g_rtc_replay = 0;
 u32 rtc_fifo(u32 live) {
-    if (g_rtc_replay == 1) { g_rtc_fifo.push_back(live); return live; }
-    if (g_rtc_replay == 2 && !g_rtc_fifo.empty()) { u32 v = g_rtc_fifo.front(); g_rtc_fifo.pop_front(); return v; }
+    if (g_rtc_replay == 1) {
+        g_rtc_fifo.push_back(live);
+        return live;
+    }
+    if (g_rtc_replay == 2 && !g_rtc_fifo.empty()) {
+        u32 v = g_rtc_fifo.front();
+        g_rtc_fifo.pop_front();
+        return v;
+    }
     return live;
 }
 
-void rtc_fifo_record() { g_rtc_replay = 1; g_rtc_fifo.clear(); }
+void rtc_fifo_record() {
+    g_rtc_replay = 1;
+    g_rtc_fifo.clear();
+}
+
 void rtc_fifo_replay() { g_rtc_replay = 2; }
 #endif
 void timer::tick() {
@@ -111,7 +122,9 @@ static void sch_cpu_tick(void *ptr, u64 key, u64 clock, u32 jitter) {
     g_ev_cpu++;
 #endif
 #if DC_SUBSYS_TIMING
-    u64 t0 = dbg_now_ns(); th->cpu_tick<do_debug>(); th->dbg_t_arm += dbg_now_ns() - t0;
+    u64 t0 = dbg_now_ns();
+    th->cpu_tick<do_debug>();
+    th->dbg_t_arm += dbg_now_ns() - t0;
 #else
     th->cpu_tick<do_debug>();
 #endif
@@ -132,7 +145,9 @@ static void sch_audio_tick(void *ptr, u64 key, u64 clock, u32 jitter) {
     g_ev_audio++;
 #endif
 #if DC_SUBSYS_TIMING
-    u64 t0 = dbg_now_ns(); th->audio_tick<do_debug>(); th->dbg_t_snd += dbg_now_ns() - t0;
+    u64 t0 = dbg_now_ns();
+    th->audio_tick<do_debug>();
+    th->dbg_t_snd += dbg_now_ns() - t0;
 #else
     th->audio_tick<do_debug>();
 #endif
@@ -322,10 +337,14 @@ void core::gen_one_sample(u64 schedule_target) {
 #endif
 
     // External input -> EXTS for the DSP.
-    if (cdda_mix) { i32 cl = 0, cr = 0; cdda_mix(cdda_ctx, cl, cr);
+    if (cdda_mix) {
+        i32 cl = 0, cr = 0;
+        cdda_mix(cdda_ctx, cl, cr);
         dsp.EXTS[0] = static_cast<u16>(static_cast<i16>(CLAMP(cl, -0x8000, 0x7FFF)));
         dsp.EXTS[1] = static_cast<u16>(static_cast<i16>(CLAMP(cr, -0x8000, 0x7FFF)));
-        out_l += cl; out_r += cr; }
+        out_l += cl;
+        out_r += cr;
+    }
 
 #if DC_AICA_TIME
     t3 = now_ns();
@@ -333,19 +352,36 @@ void core::gen_one_sample(u64 schedule_target) {
     if (dsp.dirty) {
         dsp_decode();
         u64 h = dsp_mpro_hash();
-        if (h != dsp.jit_hash) { dsp.jit = nullptr; dsp.jit_pending = true; dsp.jit_hash = h; }
+        if (h != dsp.jit_hash) {
+            dsp.jit = nullptr;
+            dsp.jit_pending = true;
+            dsp.jit_hash = h;
+        }
     }
     if (!dsp.stopped && !dsp_off) {
         // Hardware runs all 128 steps every output sample, so the wave-RAM delay line and MDEC_CT
         // always advance at 44.1 kHz.
-        if (dsp.jit) dsp.jit(this); else run_dsp(); // 128 steps: MIXS/EXTS/MEMS -> EFREG
+        if (dsp.jit) dsp.jit(this); // 128 steps: MIXS/EXTS/MEMS -> EFREG
+        else run_dsp();
 #if DC_DSP_HASH
         {
             u64 h = g_dsp_hash;
-            for (u32 i = 0; i < 16; i++) { h ^= dsp.EFREG[i]; h *= 1099511628211ull; }
-            for (u32 i = 0; i < 128; i++) { h ^= dsp.TEMP[i];  h *= 1099511628211ull; }
-            for (u32 i = 0; i < 32; i++) { h ^= dsp.MEMS[i];  h *= 1099511628211ull; }
-            h ^= dsp.MDEC_CT; h *= 1099511628211ull; g_dsp_hash = h; }
+            for (u32 i = 0; i < 16; i++) {
+                h ^= dsp.EFREG[i];
+                h *= 1099511628211ull;
+            }
+            for (u32 i = 0; i < 128; i++) {
+                h ^= dsp.TEMP[i];
+                h *= 1099511628211ull;
+            }
+            for (u32 i = 0; i < 32; i++) {
+                h ^= dsp.MEMS[i];
+                h *= 1099511628211ull;
+            }
+            h ^= dsp.MDEC_CT;
+            h *= 1099511628211ull;
+            g_dsp_hash = h;
+        }
 #endif
         // Effect return: mix EFREG[0..15] to the output via each slot's send level + pan;
         // the near side gets the full EFSDL-scaled value, the far side gets an extra pan
@@ -356,15 +392,24 @@ void core::gen_one_sample(u64 schedule_target) {
             i32 temp = vol_att(static_cast<i16>(dsp.EFREG[i]), sdl);
             u32 pan = regs.DSP_OUT_1[i].EFPAN & 0x1F;
             i32 sc = vol_att(temp, 0xF - (pan & 0xF));
-            if (pan & 0x10) { out_l += temp; out_r += sc; } else { out_l += sc; out_r += temp; }
+            if (pan & 0x10) {
+                out_l += temp;
+                out_r += sc;
+            } else {
+                out_l += sc;
+                out_r += temp;
+            }
         }
     }
 
 #if DC_AICA_TIME
     {
         i64 t4 = now_ns();
-        g_aica_ns_arm += t1 - t0; g_aica_ns_chan += t2 - t1; g_aica_ns_dsp += t4 - t3;
-        g_aica_ns_tick += t4 - t0; g_aica_time_ticks++;
+        g_aica_ns_arm += t1 - t0;
+        g_aica_ns_chan += t2 - t1;
+        g_aica_ns_dsp += t4 - t3;
+        g_aica_ns_tick += t4 - t0;
+        g_aica_time_ticks++;
     }
 #endif
     // Master volume: scales the final mix; 0xF = unity, 0 = mute.
@@ -426,7 +471,8 @@ void core::kyonex() {
 void core::reset() {
     cpu.reset<false>();
     arm_block_cache.reset();
-    arm_code_lo = 0xFFFF'FFFF; arm_code_hi = 0;
+    arm_code_lo = 0xFFFF'FFFF;
+    arm_code_hi = 0;
     for (auto &c : channels) c.disable();
     regs.MOEMP = 1;
 
