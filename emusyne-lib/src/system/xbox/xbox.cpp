@@ -94,7 +94,7 @@ core::core(const system_config &config) : ram(ram_size),
     // Its kernel and games run at CPL 0.
     cpu.region_supervisor_memory = true;
     jsm::stall::configure();
-    if (const char *path = std::getenv("XBOX_FRAME_STATS"); path && *path && !open_frame_stats(path))
+    if (const char *path = std::getenv("XBOX_FRAME_STATS"); path && *path && !frame_stats.open_csv(path))
         std::fprintf(stderr, "[xbox-frames] cannot write %s\n", path);
     // The Xbox's first megabyte is all RAM: no PC adapter/BIOS/VGA hole.
     cpu.set_fast_ram_hole(0, 0);
@@ -221,9 +221,9 @@ core::~core() {
     report_dsp_census();
     cpu.print_code_write_census(0);
     if (console_diagnostics) print_dynamic_census();
-    print_frame_stats();
+    frame_stats.print();
     if (console_diagnostics) { extern void park_lead_print(f64); park_lead_print(static_cast<f64>(dynamic.host.counter_hz)); } // TEMP
-    open_frame_stats(nullptr);
+    frame_stats.open_csv(nullptr);
     if (!shared_ram) return;
     if (host_ram) jsm::g_ram_write_log.detach();
     host_ram = nullptr;
@@ -896,7 +896,7 @@ u32 core::finish_frame() {
     pull_job_wait(~0u);
     struct job_done_at_return { core &board; ~job_done_at_return() { board.pull_job_wait(~0u); } } job_done{*this};
     gpu.defer_flip_pull = dynamic.enabled && (deferred_pull_ns || pull_job.on); // TEMP
-    frame_stats.run_start_ns = frame_stats_ns();
+    frame_stats.run_start_ns = frame_stats.host_ns();
     apply_power_request();
     apply_timing_request();
     apply_x87_precision_request();
@@ -927,7 +927,7 @@ u32 core::finish_frame() {
         {
             const jsm::stall::scope timed("frame end (suspend, frame stats, watches)");
             dynamic_suspend();
-            note_frame_stats();
+            frame_stats.note_frame();
             watch_kernel_launches();
             watch_stuck_guest();
         }
@@ -947,7 +947,7 @@ u32 core::finish_frame() {
     {
         const jsm::stall::scope timed("frame end (suspend, frame stats, watches)");
         dynamic_suspend();
-        note_frame_stats();
+        frame_stats.note_frame();
         watch_kernel_launches();
         watch_stuck_guest();
     }

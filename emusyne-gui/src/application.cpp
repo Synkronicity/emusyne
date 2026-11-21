@@ -1326,11 +1326,11 @@ void imgui_emusyne_app::update_perf_line()
     static xbox_perf_counts last;
     static double guest_fps, cpu_ms, gpu_ms, wait_ms, held_ms, sim_speed, gpu_load = -1.0;
     static bool have_costs;
-    // The window's slowest frame (XBOX::core::frame_record, read from the core's ring as the worker
+    // The window's slowest frame (XBOX::frame_record, read from the core's ring as the worker
     // left it): under dynamic timing its CPU speed, idle credited, and its idle share; on a fixed clock
     // the host time it took against its board time.
     static u64 frames_seen;
-    static XBOX::core::frame_record worst;
+    static XBOX::frame_record worst;
     static bool have_worst;
     // Under dynamic timing, the window's frames' fall behind real time, a frame on average (ms): in code,
     // in the devices' turns after it, and the most on going idle (frame_record's behind_*).
@@ -1358,11 +1358,11 @@ void imgui_emusyne_app::update_perf_line()
         // overwriting are left alone (a margin of the ring).
         const auto &stats = xbox.frame_stats;
         const u64 recorded = stats.recorded.load(std::memory_order_acquire);
-        constexpr u64 readable = XBOX::core::frame_stats_state::ring_size - 256;
+        constexpr u64 readable = XBOX::FRAME_STATS::ring_size - 256;
         have_worst = false;
         double code = 0, gaps = 0, at_idle = 0, late = 0, counted = 0;
         for (u64 n = std::max(frames_seen, recorded > readable ? recorded - readable : u64{0}); n < recorded; ++n) {
-            const auto r = stats.ring[n % XBOX::core::frame_stats_state::ring_size];
+            const auto r = stats.ring[n % XBOX::FRAME_STATS::ring_size];
             if (!have_worst || r.worse_than(worst)) worst = r;
             have_worst = true;
             code += static_cast<double>(r.behind_code);

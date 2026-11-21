@@ -25,6 +25,7 @@
 #include "xbox_acpi.h"
 #include "xbox_ata.h"
 #include "xbox_eeprom.h"
+#include "xbox_frame_stats.h"
 #include "xbox_ht.h"
 #include "xbox_ide.h"
 #include "xbox_lpc.h"
@@ -631,80 +632,7 @@ struct core final : jsm_system {
     } stuck_watch;
     void watch_stuck_guest();
     void report_stuck_guest();
-    struct work_counts {
-        u64 dsp_ticks{}, dsp_compile_ns{}, dsp_background_ns{}, dsp_regions{}, dsp_aside{}, dsp_revived{}, dsp_words{}, dsp_misses{};
-        u64 apu_accesses{}, para_compiles{};
-        u64 pipelines{}, pipeline_ns{}, generic_pipelines{}, generic_pipeline_ns{}, gpu_wait_ns{}, service_ns{};
-        u64 draws{}, textures{}, texture_ns{}, texture_bytes{}, render_busy_ns{}, queue_wait_ns{};
-        u64 gpu_access_ticks{}, apu_wait_ticks{}, serve_ns{};
-        [[nodiscard]] work_counts since(const work_counts &o) const {
-            const auto d = [](u64 a, u64 b) { return a >= b ? a - b : 0; };
-            return {d(dsp_ticks, o.dsp_ticks), d(dsp_compile_ns, o.dsp_compile_ns),
-                    d(dsp_background_ns, o.dsp_background_ns), d(dsp_regions, o.dsp_regions),
-                    d(dsp_aside, o.dsp_aside), d(dsp_revived, o.dsp_revived), d(dsp_words, o.dsp_words),
-                    d(dsp_misses, o.dsp_misses), d(apu_accesses, o.apu_accesses), d(para_compiles, o.para_compiles),
-                    d(pipelines, o.pipelines), d(pipeline_ns, o.pipeline_ns), d(generic_pipelines, o.generic_pipelines),
-                    d(generic_pipeline_ns, o.generic_pipeline_ns), d(gpu_wait_ns, o.gpu_wait_ns),
-                    d(service_ns, o.service_ns), d(draws, o.draws), d(textures, o.textures),
-                    d(texture_ns, o.texture_ns), d(texture_bytes, o.texture_bytes),
-                    d(render_busy_ns, o.render_busy_ns), d(queue_wait_ns, o.queue_wait_ns),
-                    d(gpu_access_ticks, o.gpu_access_ticks), d(apu_wait_ticks, o.apu_wait_ticks), d(serve_ns, o.serve_ns)};
-        }
-    };
-    [[nodiscard]] work_counts take_work_counts() const;
-    struct frame_record {
-        u64 frame{}, board_ns{}, run_ns{}, cycles{}, idle{}, wait{}, fence{}, flips{};
-        u64 end_ns{};
-        u64 starts{}, overlay{};
-        i64 behind_code{}, behind_gaps{}, behind_at_idle{};
-        work_counts work{};
-        u8 mode{};
-        bool counted{true};
-        [[nodiscard]] f64 mhz() const { return counted && board_ns ? cycles * 1e3 / static_cast<f64>(board_ns) : 0.0; }
-        [[nodiscard]] f64 idle_share() const { return cycles ? static_cast<f64>(idle) / static_cast<f64>(cycles) : 0.0; }
-        [[nodiscard]] bool slow() const {
-            if (!mode) return run_ns > board_ns;
-            return counted ? mhz() < 733.0 * 0.995 : idle_share() < 0.005;
-        }
-        [[nodiscard]] bool worse_than(const frame_record &o) const {
-            if (!mode) return run_ns * o.board_ns > o.run_ns * board_ns;
-            if (counted) return mhz() < o.mhz();
-            const f64 a = idle_share(), b = o.idle_share();
-            return a != b ? a < b : run_ns > o.run_ns;
-        }
-    };
-    struct frame_window {
-        u64 frames{}, slow{};
-        frame_record worst{};
-    };
-    struct frame_stats_state {
-        static constexpr u32 ring_size = 4096;
-        std::array<frame_record, ring_size> ring{};
-        std::atomic<u64> recorded{};
-        u64 written{};
-        bool primed{};
-        u8 last_mode{};
-        bool last_counted{true};
-        u64 run_start_ns{}, last_board{}, last_cycles{}, last_idle{}, last_wait{}, last_fence{}, last_flips{};
-        u64 last_starts{}, last_overlay{};
-        i64 last_behind_code{}, last_behind_gaps{};
-        work_counts last_work{};
-        u64 first_ticks{}, first_ns{};
-        frame_window window;
-        static constexpr u32 worst_kept = 8;
-        struct census {
-            frame_window frames;
-            std::array<frame_record, worst_kept> worst{};
-            u32 worst_count{};
-        };
-        std::array<census, 3> run{};
-        std::FILE *csv{};
-    } frame_stats;
-    [[nodiscard]] u64 frame_stats_ns() const;
-    void note_frame_stats();
-    bool open_frame_stats(const char *path);
-    void write_frame_stats();
-    void print_frame_stats() const;
+    FRAME_STATS frame_stats{this};
     // TEMP: XBOX_DEFER_FLIP_PULL=<us>: the flip's pull at the CPU's next idle, or that long after.
     u64 gpu_pull_due{}, deferred_pull_ns{}, deferred_at_due{}, deferred_at_idle{}, deferred_now{};
     // TEMP XBOX_PULL_JOB=1, dynamic timing, a host the APU's thread runs on: a flip's pull runs off the CPU's
@@ -756,12 +684,6 @@ struct core final : jsm_system {
         gpu.take_deferred_pull();
         schedule_deadline(gpu_deadline());
         cpu.refresh_scheduler_deadline();
-    }
-    frame_window take_frame_window() {
-        write_frame_stats();
-        const frame_window w = frame_stats.window;
-        frame_stats.window = {};
-        return w;
     }
     u32 step_master(u32 cycles) override;
     void run_cycles(u64 cycles);
@@ -826,6 +748,19 @@ struct core final : jsm_system {
     void write_io(u16 port, u32 value, u8 width);
     bool gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offset) const;
     u32 ram_backing_address(u32 address) const;
+#if defined(XBOX_DIAG)
+    u64 gpu_access_ticks{};
+    struct gpu_access_timer {
+        core &board;
+        const u64 began;
+        explicit gpu_access_timer(core &b) : board(b), began(b.dynamic.host.counter ? b.dynamic.host.counter() : 0) {}
+        ~gpu_access_timer() { if (began) board.gpu_access_ticks += board.dynamic.host.counter() - began; }
+    };
+#else
+    struct gpu_access_timer {
+        explicit gpu_access_timer(core &) {}
+    };
+#endif
 private:
     bool io_described{};
     u8 *shared_ram{};
@@ -852,19 +787,6 @@ private:
     bool gpu_instance_write(u32 offset, u8 width, u32 value);
     u32 gpu_framebuffer_read(u32 offset, u8 width) const;
     void gpu_framebuffer_write(u32 offset, u8 width, u32 value);
-#if defined(XBOX_DIAG)
-    u64 gpu_access_ticks{};
-    struct gpu_access_timer {
-        core &board;
-        const u64 began;
-        explicit gpu_access_timer(core &b) : board(b), began(b.dynamic.host.counter ? b.dynamic.host.counter() : 0) {}
-        ~gpu_access_timer() { if (began) board.gpu_access_ticks += board.dynamic.host.counter() - began; }
-    };
-#else
-    struct gpu_access_timer {
-        explicit gpu_access_timer(core &) {}
-    };
-#endif
     bool gpu_mmio_read(u32 offset, u8 width, u32 &value);
     bool gpu_mmio_write(u32 offset, u8 width, u32 value);
     void bind_gpu_port();

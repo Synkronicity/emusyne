@@ -110,6 +110,7 @@ set(SOURCE_LIST
         "src/component/net/link.h"
         "src/system/xbox/xbox.cpp"
         "src/system/xbox/xbox_timing.cpp"
+        "src/system/xbox/xbox_frame_stats.h"
         "src/system/xbox/xbox_frame_stats.cpp"
         "src/system/xbox/xbox_diagnostics.cpp"
         "src/system/xbox/xbox.h"

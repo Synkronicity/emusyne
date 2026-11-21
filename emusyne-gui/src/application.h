@@ -462,7 +462,7 @@ struct imgui_emusyne_app {
         u64 cycles{}, idle{}, board_ns{}, run_ns{}, flips{};
         double behind_code_ms{}, behind_gaps_ms{}, behind_at_idle_ms{};
         u8 mode{255};
-        bool counted{true}; // XBOX::core::frame_record::counted
+        bool counted{true}; // XBOX::frame_record::counted
     };
     std::vector<bench_xbox_frame> bench_xbox_frames;
     u64 bench_xbox_recorded = 0;

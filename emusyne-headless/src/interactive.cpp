@@ -305,7 +305,7 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                << " scanout_starts=" << static_cast<XBOX::core *>(sys)->gpu.scanout_starts
                << " overlay_frames=" << static_cast<XBOX::core *>(sys)->gpu.pvideo.frames_shown;
         if (cfg.kind == jsm::XBOX) {
-            const auto w = static_cast<XBOX::core *>(sys)->take_frame_window();
+            const auto w = static_cast<XBOX::core *>(sys)->frame_stats.take_window();
             if (w.frames) {
                 char text[160];
                 const f64 c = w.worst.cycles ? static_cast<f64>(w.worst.cycles) : 1.0;
@@ -511,10 +511,10 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                 if (sscanf(line.c_str(), "%*s %511[^\r\n]", fp) != 1 || !*fp)
                     printf("interactive: framestats needs <file.csv> or off\n");
                 else if (std::strcmp(fp, "off") == 0) {
-                    xbox.open_frame_stats(nullptr);
+                    xbox.frame_stats.open_csv(nullptr);
                     printf("interactive: framestats off\n");
                 } else
-                    printf("interactive: framestats -> %s %s\n", fp, xbox.open_frame_stats(fp) ? "ok" : "failed");
+                    printf("interactive: framestats -> %s %s\n", fp, xbox.frame_stats.open_csv(fp) ? "ok" : "failed");
                 fflush(stdout);
                 continue;
             }
