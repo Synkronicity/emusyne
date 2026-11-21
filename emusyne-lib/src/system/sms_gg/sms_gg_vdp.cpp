@@ -414,7 +414,7 @@ void VDP::new_scanline()
     }
 
     if constexpr (do_debug) debugger_report_line(bus->dbg.interface, (i32)bus->clock.vpos);
-    if (bus->clock.vpos <= bus->clock.timing.rendered_lines) {
+    if (bus->clock.vpos < bus->clock.timing.rendered_lines) {
         auto *rw = &bus->dbg_data.rows[bus->clock.vpos];
         rw->io.hscroll = latch.hscroll;
         rw->io.vscroll = latch.vscroll;
