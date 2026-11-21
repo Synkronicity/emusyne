@@ -18,6 +18,7 @@
 #include "dc_gdrom.h"
 #include "dc_flash.h"
 #include "dc_g1.h"
+#include "dc_rtc.h"
 #include "dc_g2.h"
 #include "aica/dc_aica.h"
 #include "component/cpu/sh4/sh4.h"
@@ -117,11 +118,7 @@ struct core : jsm_system {
     } clock{};
     FLASH flash{this};
 
-    bool rtc_seeded{};
-    u32 rtc_base{};
-    void sync_rtc();
-    rtc_datetime rtc_seed_datetime();
-    void sync_aica_rtc();
+    RTC rtc{this};
 
     void set_audio_ring(audio_output_ring *ring) final;
     void audio_rings_ready() final;

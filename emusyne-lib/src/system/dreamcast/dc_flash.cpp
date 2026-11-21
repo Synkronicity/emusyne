@@ -63,7 +63,7 @@ void FLASH::fixup() {
 
     u8 blk[BLK];
     memset(blk, 0xFF, sizeof(blk));
-    u32 now = bus->rtc_base; // absolute wall-clock base
+    u32 now = bus->rtc.base; // absolute wall-clock base
     blk[0] = 0x05; blk[1] = 0x00; // block_id = SYSCFG
     blk[2] = now & 0xFF; blk[3] = (now >> 8) & 0xFF; // time_lo
     blk[4] = (now >> 16) & 0xFF; blk[5] = (now >> 24) & 0xFF; // time_hi

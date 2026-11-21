@@ -48,7 +48,7 @@ void core::play()
 {
     holly.cur_output = static_cast<u32 *>(holly.display->output[0]);
     flash.ensure_bound();
-    sync_rtc();
+    rtc.sync();
     flash.fixup();
 }
 
@@ -85,12 +85,12 @@ void core::reset()
     g2.reset();
     aica.cdda_ctx = &gdrom;
     aica.cdda_mix = &cdda_mix_trampoline;
-    sync_aica_rtc();
+    rtc.sync_aica();
     scheduler.clear();
     master_cycles = 0;
 
     flash.ensure_bound();
-    sync_rtc();
+    rtc.sync();
     flash.fixup();
 
     schedule_frame(0, true);
@@ -175,7 +175,7 @@ u32 core::finish_frame()
     u64 dbg_arm_before = AICA::g_aica_arm_ins;
 #endif
     flash.ensure_bound();
-    sync_rtc();
+    rtc.sync();
     aica.compile_dsp_if_pending();
     // MoltenVK/Metal flips FTZ.
     cpu.regs.FPSCR_set(cpu.regs.FPSCR_get());

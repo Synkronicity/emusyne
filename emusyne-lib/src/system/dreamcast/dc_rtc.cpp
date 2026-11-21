@@ -31,8 +31,8 @@ static u32 dc_seconds_since_1950(const rtc_datetime &t) {
     return static_cast<u32>(days * 86400 + static_cast<i64>(t.hour) * 3600 + static_cast<i64>(t.minute) * 60 + t.second);
 }
 
-rtc_datetime core::rtc_seed_datetime() {
-    JSM_RTC &pio = pios.rtc.rtc;
+rtc_datetime RTC::seed_datetime() {
+    JSM_RTC &pio = bus->pios.rtc.rtc;
     if (pio.wall_valid) return pio.source == RTC_SOURCE_USER ? pio.user : pio.wall;
     rtc_datetime dt;
     time_t now = time(nullptr);
@@ -42,8 +42,8 @@ rtc_datetime core::rtc_seed_datetime() {
     return dt;
 }
 
-void core::sync_aica_rtc() {
-    aica.rtc.counter = dc_seconds_since_1950(rtc_seed_datetime());
+void RTC::sync_aica() {
+    bus->aica.rtc.counter = dc_seconds_since_1950(seed_datetime());
 }
 
 bool core::get_current_rtc_epoch(i64 &epoch_out) {
@@ -75,7 +75,7 @@ bool core::set_current_rtc_local(i64 local_seconds) {
     dt.weekday = static_cast<u8>((days + 4) % 7); // 1970-01-01 was a Thursday
     p.source = RTC_SOURCE_USER;
     p.wall_valid = true;
-    sync_aica_rtc();
+    rtc.sync_aica();
     return true;
 }
 
@@ -90,22 +90,22 @@ bool core::set_current_rtc_epoch(i64 epoch) {
     dt.weekday = static_cast<u8>(lt.tm_wday);
     p.source = RTC_SOURCE_USER;
     p.wall_valid = true;
-    sync_aica_rtc();
+    rtc.sync_aica();
     return true;
 }
 
-void core::sync_rtc() {
-    JSM_RTC &p = pios.rtc.rtc;
+void RTC::sync() {
+    JSM_RTC &p = bus->pios.rtc.rtc;
     bool seed = false;
     rtc_datetime dt;
-    if (!rtc_seeded) {
-        dt = rtc_seed_datetime();
-        seed = true; rtc_seeded = true;
+    if (!seeded) {
+        dt = seed_datetime();
+        seed = true; seeded = true;
     } else if (p.reseed) {
         dt = (p.source == RTC_SOURCE_USER) ? p.user : p.wall;
         seed = true; p.reseed = false;
     }
-    if (seed) rtc_base = dc_seconds_since_1950(dt);
+    if (seed) base = dc_seconds_since_1950(dt);
 }
 
 }

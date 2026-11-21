@@ -205,7 +205,7 @@ i32 dc_lockstep(const run_config &cfg) {
     printf("[lockstep] per-frame full-state diff, frame %llu..%llu (finish_frame driving; %zu input windows).\n", (unsigned long long)cfg.lockstep_start, (unsigned long long)maxf, cfg.inputs.size());
     for (u64 f = 0; f < cfg.lockstep_start; f++) {
         apply_inputs(padsA, cfg, f); apply_inputs(padsB, cfg, f);
-        dcB->rtc_base = dcA->rtc_base; dcB->rtc_seeded = dcA->rtc_seeded;
+        dcB->rtc.base = dcA->rtc.base; dcB->rtc.seeded = dcA->rtc.seeded;
         AICA::rtc_fifo_record(); dcA->cpu.regs.FPSCR_set(dcA->cpu.regs.FPSCR_get()); A->finish_frame();
         AICA::rtc_fifo_replay(); dcB->cpu.regs.FPSCR_set(dcB->cpu.regs.FPSCR_get()); B->finish_frame();
     }
@@ -223,7 +223,7 @@ i32 dc_lockstep(const run_config &cfg) {
     u32 diverging_frames = 0;
     for (u64 f = cfg.lockstep_start; f < maxf; f++) {
         apply_inputs(padsA, cfg, f); apply_inputs(padsB, cfg, f);
-        dcB->rtc_base = dcA->rtc_base; dcB->rtc_seeded = dcA->rtc_seeded;
+        dcB->rtc.base = dcA->rtc.base; dcB->rtc.seeded = dcA->rtc.seeded;
         u64 c0 = *dcA->cpu.tmu.master_cycles;
         wA.clear(); wB.clear(); rA.clear(); rB.clear();
         dcA->cpu.jit_wcap = &wA; dcB->cpu.jit_wcap = &wB;
