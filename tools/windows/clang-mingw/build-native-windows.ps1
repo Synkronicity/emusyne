@@ -21,6 +21,10 @@
             <llvm-mingw>\x86_64-w64-mingw32\lib\libvulkan-1.dll.a   (import lib,
                 generated with: llvm-dlltool -m i386:x86-64 -D vulkan-1.dll -d vulkan-1.def -l ...)
       - glslc  (from the LunarG Vulkan SDK)                   auto-detected under C:\VulkanSDK
+      - the Windows Hypervisor Platform (the PC and Xbox run on it): winhvplatform.h and
+        libwinhvplatform.a come with llvm-mingw; a Windows SDK's WinHvPlatform.h and
+        WinHvPlatform.lib are the fallback
+            -- install: winget install -e --id Microsoft.WindowsSDK.10.0.26100
 
     The real vulkan-1.dll ships with the user's GPU driver, so it is never bundled --
     we only link against the generated import lib. SDL3.dll / libc++.dll / libunwind.dll
@@ -54,7 +58,10 @@ param(
     [int]      $Jobs = [Math]::Min(16, [Environment]::ProcessorCount),
 
     # Wipe the preset's build dir before configuring.
-    [switch]   $Clean
+    [switch]   $Clean,
+
+    # Build even without the Windows Hypervisor Platform: the PC and Xbox will not run.
+    [switch]   $NoWhp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +112,32 @@ Assert-Path (Join-Path $Sysroot 'lib\libvulkan-1.dll.a')                    'Vul
 Assert-Path $Glslc                                                          'glslc (LunarG Vulkan SDK)'
 if ($CMakeBin) { Assert-Path (Join-Path $CMakeBin 'cmake.exe') 'CMake >= 3.31 (set -CMakeBin, `$env:CMAKE_BIN, or extract CMake to C:\cmake)' }
 
+# The Windows Hypervisor Platform, where CMake looks for it: llvm-mingw's, else the newest Windows SDK's.
+$Kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+function Find-Whp {
+    $header = @((Join-Path $LlvmMingwRoot 'include\winhvplatform.h'), (Join-Path $Sysroot 'include\winhvplatform.h')) |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($header -and (Test-Path (Join-Path $Sysroot 'lib\libwinhvplatform.a'))) { return 'llvm-mingw' }
+    $sdk = Get-ChildItem (Join-Path $Kits 'Include') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\d+(\.\d+){3}$' -and
+                       (Test-Path (Join-Path $_.FullName 'um\WinHvPlatform.h')) -and
+                       (Test-Path (Join-Path $Kits "Lib\$($_.Name)\um\x64\WinHvPlatform.lib")) } |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    if ($sdk) { return "Windows SDK $($sdk.Name)" }
+    return $null
+}
+$Whp = Find-Whp
+if (-not $Whp) {
+    $message = "No Windows Hypervisor Platform: the PC and Xbox need winhvplatform.h and its import library, " +
+        "found in neither llvm-mingw ($LlvmMingwRoot) nor a Windows SDK ($Kits).`n" +
+        "Update llvm-mingw (https://github.com/mstorsjo/llvm-mingw/releases; its releases include both), " +
+        "or install the Windows SDK:`n    winget install -e --id Microsoft.WindowsSDK.10.0.26100`n" +
+        "then run this script again. -NoWhp builds without them, and the PC and Xbox will not run."
+    if (-not $NoWhp) { throw $message }
+    Write-Warning $message
+    $Whp = 'none: the PC and Xbox will not run'
+}
+
 # CMake (>=3.31) first, then ninja + the mingw drivers, then glslc -- all on PATH for this process.
 # Putting $CMakeBin ahead of the msys2 bin dir shadows any older cmake already on PATH.
 $env:PATH = ($(if ($CMakeBin) { "$CMakeBin;" }) + "$LlvmMingwRoot\bin;" + (Split-Path $Glslc) + ";" + $env:PATH)
@@ -116,6 +149,7 @@ Write-Host " repo root   : $RepoRoot"
 Write-Host " llvm-mingw  : $LlvmMingwRoot"
 Write-Host " SDL3 dir    : $Sdl3Dir"
 Write-Host " glslc       : $Glslc"
+Write-Host " WHP         : $Whp"
 Write-Host " presets     : $($Presets -join ', ')"
 Write-Host " targets     : $($Targets -join ', ')"
 Write-Host "==================================================================="
