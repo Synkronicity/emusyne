@@ -159,6 +159,7 @@ set(SOURCE_LIST
         "src/component/gpu/nvxx/pfb.cpp"
         "src/component/gpu/nvxx/display/pcrtc.cpp"
         "src/component/gpu/nvxx/display/prmcio.h"
+        "src/component/gpu/nvxx/display/scanout.h"
         "src/component/gpu/nvxx/display/prmcio.cpp"
         "src/component/gpu/nvxx/ptimer.h"
         "src/component/gpu/nvxx/ptimer.cpp"

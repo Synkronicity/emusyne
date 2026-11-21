@@ -1,7 +1,7 @@
 #pragma once
 #include "helpers/int.h"
 #include "pgraph/pgraph.h"
-#include "display/prmcio.h"
+#include "display/scanout.h"
 #include "display/pvideo.h"
 #include "texture/texture_format.h"
 #include "component/gpu/coherence/source_check.h"

@@ -10,6 +10,7 @@
 #include "ptimer.h"
 #include "pfifo/pfifo.h"
 #include "display/prmcio.h"
+#include "display/scanout.h"
 #include "display/pvideo.h"
 #include "pgraph/pgraph.h"
 #include "pgraph/2d.h"
