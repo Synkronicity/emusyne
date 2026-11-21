@@ -156,6 +156,7 @@ set(SOURCE_LIST
         "src/component/gpu/nvxx/regs.h"
         "src/component/gpu/nvxx/pmc.cpp"
         "src/component/gpu/nvxx/display/pramdac.cpp"
+        "src/component/gpu/nvxx/display/prmvio.cpp"
         "src/component/gpu/nvxx/pfb.cpp"
         "src/component/gpu/nvxx/display/pcrtc.cpp"
         "src/component/gpu/nvxx/display/prmcio.h"
