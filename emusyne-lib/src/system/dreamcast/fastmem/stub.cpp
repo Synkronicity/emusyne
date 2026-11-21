@@ -25,7 +25,7 @@ void set_el1_window(void *) {}
 void set_el1_mapper(void *, el1_map_fn) {}
 bool el1_active() { return false; }
 void *el1_ram_base() { return nullptr; }
-bool handle_el1_fault(u64, u64 *, u64 *, u64 *) { return false; }
+bool handle_el1_fault(u64, u64 *, u64 *, u64 *, u64 *) { return false; }
 void set_el1_mmu_backend(void *, el1_mmu_asid_fn, el1_mmu_map_fn,
                          el1_mmu_unmap_fn, el1_mmu_flush_fn) {}
 u8 *relayout_el1(u8 **win, u8 **ram) { *win = nullptr; *ram = nullptr; return nullptr; }
