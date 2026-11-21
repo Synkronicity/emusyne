@@ -47,12 +47,7 @@ struct core {
     void set_poly_tex(POLY &p);
     // 0 none; 1 cull-if-small; 2 cull-if-negative; 3 cull-if-positive. Every nonzero mode also culls
     // |area| < FPU_CULL_VAL.
-    inline bool cull_tri(f32 area, u32 mode) const {
-        if (mode == 0) return false;
-        const f32 aa = area < 0.0f ? -area : area;
-        if (aa < FPU_CULL_VAL.f) return true;
-        return (mode == 2 && area < 0.0f) || (mode == 3 && area > 0.0f);
-    }
+    inline bool cull_tri(f32 area, u32 mode) const { return HOLLY::cull_tri(area, mode, FPU_CULL_VAL.f); }
     void render_inspect(u32 *out_rgba);
     void vblank_in();
     void vblank_out();

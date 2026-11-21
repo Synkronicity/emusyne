@@ -293,6 +293,13 @@ struct poly_arena {
     const POLY &operator[](size_t i) const { return buf[i]; }
 };
 
+static inline bool cull_tri(f32 area, u32 mode, f32 cull_val) {
+    if (mode == 0) return false;
+    const f32 aa = area < 0.0f ? -area : area;
+    if (aa < cull_val) return true;
+    return (mode == 2 && area < 0.0f) || (mode == 3 && area > 0.0f);
+}
+
 struct render_registers {
     u32 fog_table[128]{};
     u32 fog_col_ram{}, fog_col_vert{}, fog_density{};
@@ -304,12 +311,7 @@ struct render_registers {
     u32 text_control{};
     u32 fb_kval{};
     // FPU_CULL_VAL culls |area| below it in every nonzero mode; 2 culls negative, 3 positive.
-    [[nodiscard]] bool cull_tri(f32 area, u32 mode) const {
-        if (mode == 0) return false;
-        const f32 aa = area < 0.0f ? -area : area;
-        if (aa < cull_val) return true;
-        return (mode == 2 && area < 0.0f) || (mode == 3 && area > 0.0f);
-    }
+    [[nodiscard]] bool cull_tri(f32 area, u32 mode) const { return HOLLY::cull_tri(area, mode, cull_val); }
 };
 
 struct texture_dependency {
