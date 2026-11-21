@@ -2,7 +2,7 @@
 
 #include "helpers/catalog_hid_common.h"
 #include "system/dreamcast/dc_bus.h"
-#include "system/dreamcast/dc_peripheral_devices.h"
+#include "system/dreamcast/maple/dc_peripheral_devices.h"
 
 namespace
 {

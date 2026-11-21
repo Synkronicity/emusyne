@@ -4,7 +4,7 @@
 
 #include "dc_controller.h"
 #include "dc_vmu.h"
-#include "dc_bus.h"
+#include "../dc_bus.h"
 
 namespace DREAMCAST::PERIPHERAL {
 void CONTROLLER::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected)

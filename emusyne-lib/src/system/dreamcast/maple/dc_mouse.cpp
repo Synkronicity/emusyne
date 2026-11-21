@@ -3,7 +3,7 @@
 #include "helpers/multisize_memaccess.h"
 
 #include "dc_mouse.h"
-#include "dc_bus.h"
+#include "../dc_bus.h"
 
 namespace DREAMCAST::PERIPHERAL {
 

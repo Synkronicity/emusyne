@@ -1,11 +1,11 @@
-#include "system/dreamcast/dc_peripheral_devices.h"
+#include "system/dreamcast/maple/dc_peripheral_devices.h"
 
-#include "system/dreamcast/dc_controller.h"
-#include "system/dreamcast/dc_gun.h"
-#include "system/dreamcast/dc_keyboard.h"
-#include "system/dreamcast/dc_mouse.h"
-#include "system/dreamcast/dc_purupuru.h"
-#include "system/dreamcast/dc_vmu.h"
+#include "system/dreamcast/maple/dc_controller.h"
+#include "system/dreamcast/maple/dc_gun.h"
+#include "system/dreamcast/maple/dc_keyboard.h"
+#include "system/dreamcast/maple/dc_mouse.h"
+#include "system/dreamcast/maple/dc_purupuru.h"
+#include "system/dreamcast/maple/dc_vmu.h"
 
 namespace DREAMCAST::PERIPHERAL::DEVICE
 {
