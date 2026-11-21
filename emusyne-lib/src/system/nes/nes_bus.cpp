@@ -251,19 +251,22 @@ void core::set_cart(physical_io_device &pio)
     if (cart.header.chr_rom_size > 0) {
         printf("\nCHR ROM: %d bytes/%ld", cart.header.chr_rom_size, cart.CHR_ROM.size);
         CHR_ROM.copy_from_buf(cart.CHR_ROM);
-        num_CHR_ROM_banks1K = CHR_ROM.sz >> 10;
-        num_CHR_ROM_banks2K = CHR_ROM.sz >> 11;
-        num_CHR_ROM_banks4K = CHR_ROM.sz >> 12;
-        num_CHR_ROM_banks8K = CHR_ROM.sz >> 13;
-        if (num_CHR_ROM_banks1K == 0) num_CHR_ROM_banks1K = 1;
-        if (num_CHR_ROM_banks2K == 0) num_CHR_ROM_banks2K = 1;
-        if (num_CHR_ROM_banks4K == 0) num_CHR_ROM_banks4K = 1;
-        if (num_CHR_ROM_banks8K == 0) num_CHR_ROM_banks8K = 1;
     }
     if (cart.header.chr_ram_present) {
         CHR_RAM.allocate(cart.header.chr_ram_size);
         printf("\nCHR RAM: %ld bytes", CHR_RAM.sz);
         num_CHR_RAM_banks = CHR_RAM.sz >> 10;
+    }
+    const u64 chr_size = cart.header.chr_rom_size > 0 ? CHR_ROM.sz : CHR_RAM.sz;
+    if (chr_size > 0) {
+        num_CHR_ROM_banks1K = chr_size >> 10;
+        num_CHR_ROM_banks2K = chr_size >> 11;
+        num_CHR_ROM_banks4K = chr_size >> 12;
+        num_CHR_ROM_banks8K = chr_size >> 13;
+        if (num_CHR_ROM_banks1K == 0) num_CHR_ROM_banks1K = 1;
+        if (num_CHR_ROM_banks2K == 0) num_CHR_ROM_banks2K = 1;
+        if (num_CHR_ROM_banks4K == 0) num_CHR_ROM_banks4K = 1;
+        if (num_CHR_ROM_banks8K == 0) num_CHR_ROM_banks8K = 1;
     }
     SRAM = &pio.cartridge_port.SRAM;
     SRAM->requested_size = cart.header.prg_ram_size;
