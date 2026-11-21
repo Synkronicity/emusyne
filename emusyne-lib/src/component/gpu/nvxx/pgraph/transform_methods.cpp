@@ -15,8 +15,8 @@ core::method_outcome core::transform_method(u32 method, u32 parameter) {
     // 4-dword row.
     if (method >= 0x0b00 && method <= 0x0b7c) {
         const u32 slot = (method - 0x0b00) / 4;
-        const u32 at = (pgraph.transform_program_load * 4) + (slot % 4);
-        if (at < pgraph.transform_program.size()) pgraph.transform_program[at] = parameter;
+        const u32 program_word = (pgraph.transform_program_load * 4) + (slot % 4);
+        if (program_word < pgraph.transform_program.size()) pgraph.transform_program[program_word] = parameter;
         pgraph.program_blocks.written = true;
         if (slot % 4 == 3) ++pgraph.transform_program_load;
         return method_outcome::applied;

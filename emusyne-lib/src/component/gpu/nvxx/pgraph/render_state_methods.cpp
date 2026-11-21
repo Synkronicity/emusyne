@@ -4,19 +4,19 @@ namespace NVxx {
 core::method_outcome core::raster_method(u32 method, u32 parameter) {
     // Texture stages: one per 40h bytes from 1B00h.
     if (method >= 0x1b00 && method < 0x1b00 + 4 * 0x40) {
-        const u32 stage = (method - 0x1b00) / 0x40, reg = (method - 0x1b00) % 0x40;
-        auto &t = pgraph.texture_stages[stage];
-        switch (reg) {
-            case 0x00: t.offset = parameter; break;
-            case 0x04: t.format = parameter; break;
-            case 0x08: t.address = parameter; break;
-            case 0x0c: t.control0 = parameter; break;
-            case 0x10: t.control1 = parameter; break;
-            case 0x14: t.filter = parameter; break;
-            case 0x1c: t.image_rect = parameter; break;
-            case 0x20: t.palette = parameter; break;
-            case 0x24: t.border_color = parameter; break;
-            case 0x28: case 0x2c: case 0x30: case 0x34: case 0x38: case 0x3c: t.bump[(reg - 0x28) / 4] = parameter; break;
+        const u32 stage = (method - 0x1b00) / 0x40, stage_offset = (method - 0x1b00) % 0x40;
+        auto &texture_stage = pgraph.texture_stages[stage];
+        switch (stage_offset) {
+            case 0x00: texture_stage.offset = parameter; break;
+            case 0x04: texture_stage.format = parameter; break;
+            case 0x08: texture_stage.address = parameter; break;
+            case 0x0c: texture_stage.control0 = parameter; break;
+            case 0x10: texture_stage.control1 = parameter; break;
+            case 0x14: texture_stage.filter = parameter; break;
+            case 0x1c: texture_stage.image_rect = parameter; break;
+            case 0x20: texture_stage.palette = parameter; break;
+            case 0x24: texture_stage.border_color = parameter; break;
+            case 0x28: case 0x2c: case 0x30: case 0x34: case 0x38: case 0x3c: texture_stage.bump[(stage_offset - 0x28) / 4] = parameter; break;
             default: break;
         }
         return method_outcome::applied;

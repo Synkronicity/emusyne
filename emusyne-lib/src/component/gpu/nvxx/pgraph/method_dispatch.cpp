@@ -43,10 +43,10 @@ void core::pgraph_method_as(u32 subchannel, u32 method, u32 parameter) {
 template void core::pgraph_method_as<false>(u32 subchannel, u32 method, u32 parameter);
 template void core::pgraph_method_as<true>(u32 subchannel, u32 method, u32 parameter);
 void core::bind_notifier(u32 subchannel, u32 handle) {
-    u32 dma = 0, engine = 0;
-    if (handle && !ramht_lookup(handle, pfifo.cache.push1 & 0x1f, dma, engine)) dma = 0;
+    u32 notifier_instance = 0, engine = 0;
+    if (handle && !ramht_lookup(handle, pfifo.cache.push1 & 0x1f, notifier_instance, engine)) notifier_instance = 0;
     auto &object = pgraph.context_cache[subchannel & 7];
-    object[1] = (object[1] & 0xffffu) | ((dma >> 4) << 16);
+    object[1] = (object[1] & 0xffffu) | ((notifier_instance >> 4) << 16);
     if (object[4] && object[4] + 8 <= regs::instance_bytes) instance_write_dword(object[4] + 4, object[1]);
     pgraph.load_object(subchannel);
 }
