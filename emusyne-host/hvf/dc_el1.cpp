@@ -8,7 +8,7 @@
 #include "helpers/work_pool.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
-#include "system/dreamcast/dc_fastmem.h"
+#include "system/dreamcast/fastmem/dc_fastmem.h"
 #include "system/dreamcast/dc_bus.h"
 #include <cstdio>
 #include <cstdlib>

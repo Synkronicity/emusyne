@@ -1,5 +1,5 @@
 #include "dc_bus.h"
-#include "dc_fastmem.h"
+#include "fastmem/dc_fastmem.h"
 #include <cstring>
 
 namespace DREAMCAST {

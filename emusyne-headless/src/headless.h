@@ -53,7 +53,7 @@
 #include "chd_source.h"
 #if EMUSYNE_HAS_CORE(dreamcast)
 #include "system/dreamcast/dc_bus.h"
-#include "system/dreamcast/dc_fastmem.h"
+#include "system/dreamcast/fastmem/dc_fastmem.h"
 #endif
 // NOTE: deliberately NO per-core headers here. The headless harness builds against the generic
 // jsm_system interface only, so it can't be broken by churn in any individual core (e.g. NGP/CPU

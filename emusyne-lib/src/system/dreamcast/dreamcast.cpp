@@ -8,7 +8,7 @@
 
 #include "dreamcast.h"
 #include "dc_bus.h"
-#include "dc_fastmem.h"
+#include "fastmem/dc_fastmem.h"
 #include "system/dreamcast/dc_diag.h"
 #include "helpers/elf_helpers.h"
 #include "helpers/multisize_memaccess.h"

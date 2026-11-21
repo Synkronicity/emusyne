@@ -1,5 +1,5 @@
 #include "dc_fastmem.h"
-#include "dc_x86_fused.h"
+#include "x86_rmw_fault.h"
 #include "helpers/test_env.h"
 
 #if (defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))) && (defined(__APPLE__) || defined(__linux__))

@@ -2,7 +2,7 @@
 
 #include "helpers/multisize_memaccess.h"
 #include "dc_bus.h"
-#include "dc_fastmem.h"
+#include "fastmem/dc_fastmem.h"
 #include "dc_debugger.h"
 #include "helpers/debugger/gdbstub.h"
 
