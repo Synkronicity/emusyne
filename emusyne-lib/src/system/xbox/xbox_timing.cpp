@@ -13,7 +13,7 @@ u64 core::device_deadline() const {
     if (smbus.pending) due = std::min(due, static_cast<u64>(smbus.due));
     if (ide_done_at) due = std::min(due, ide_done_at);
     if (smc.boot == SMC::core::boot_state::challenge) due = std::min(due, static_cast<u64>(smc.challenge_due));
-    for (const u64 device : {rtc.deadline(), pit_deadline(), pm_deadline(), gpu_deadline(), apu_deadline(),
+    for (const u64 device : {rtc.deadline(), pit.deadline(), pm_deadline(), gpu_deadline(), apu_deadline(),
                           aci_deadline(), usb_deadline()}) due = std::min(due, device);
     return due;
 }
@@ -56,7 +56,7 @@ void core::advance_devices_to(u64 now) {
     {
         const jsm::stall::scope timed("timers (RTC, PIT, PM)");
         rtc.advance(now);
-        advance_pit(now);
+        pit.advance(now);
         advance_pm_timer(now);
     }
     { const jsm::stall::scope timed("GPU catch-up"); advance_gpu(now); }

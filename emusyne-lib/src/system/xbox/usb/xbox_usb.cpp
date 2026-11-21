@@ -59,8 +59,8 @@ void core::usb_state_changed(u8 unit, bool was_operational) {
     // A controller's frame phase is its own on hardware: its first frame comes within a frame of
     // its going operational. The kernel's PIT ticks every millisecond, exactly, 1125 of its
     // 1.125 MHz clocks.
-    const u64 at = now(), pit = pit_deadline();
-    host.next_frame = pit > at && pit <= at + host.frame_ticks ? pit : (at / host.frame_ticks + 1) * host.frame_ticks;
+    const u64 at = now(), pit_due = pit.deadline();
+    host.next_frame = pit_due > at && pit_due <= at + host.frame_ticks ? pit_due : (at / host.frame_ticks + 1) * host.frame_ticks;
     schedule_deadline(host.next_frame);
     cpu.refresh_scheduler_deadline();
 }

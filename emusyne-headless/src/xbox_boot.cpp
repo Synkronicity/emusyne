@@ -413,7 +413,7 @@ void dump(const XBOX::core &b) {
     }
     std::printf("INT state: EFLAGS=%08x IF=%u PIC imr=%02x/%02x irr=%02x/%02x isr=%02x/%02x PIT0 out=%u configured=%u APIC_BASE=%08x pit-obs=%llu\n",
         r.F.pack(), static_cast<u32>(r.F.pack() & 0x200) != 0, b.pic[0].imr, b.pic[1].imr, b.pic[0].irr, b.pic[1].irr, b.pic[0].isr, b.pic[1].isr,
-        b.pit.ch[0].out, b.pit.ch[0].configured, b.cpu.apic_base.value, static_cast<unsigned long long>(b.pit_observed[0]));
+        b.pit.chip.ch[0].out, b.pit.chip.ch[0].configured, b.cpu.apic_base.value, static_cast<unsigned long long>(b.pit.observed[0]));
 #if XBOX_BOOT_DIAG
     {
         const u32 begin = b.recent_access_count > 256 ? b.recent_access_count - 256 : 0;

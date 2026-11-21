@@ -89,17 +89,17 @@ int pit_test() {
         b->write_io(0x21,4,1);b->write_io(0x21,1,1);b->write_io(0x21,0xff,1);
     };
     const auto at=[&](u64 clocks) {
-        const u64 now=u64((static_cast<unsigned __int128>(clocks)*XBOX::core::timing_hz+XBOX::core::pit_hz-1)/XBOX::core::pit_hz);
-        b->master_cycles=now;b->cpu.cycles=now;b->advance_pit(now);return now;
+        const u64 now=u64((static_cast<unsigned __int128>(clocks)*XBOX::core::timing_hz+XBOX::PIT::hz-1)/XBOX::PIT::hz);
+        b->master_cycles=now;b->cpu.cycles=now;b->pit.advance(now);return now;
     };
     // The board time of PIT clock edge n (board time is nanoseconds; the PIT runs at 1.125 MHz).
     const auto edge=[](u64 clocks) {
-        return u64((static_cast<unsigned __int128>(clocks)*XBOX::core::timing_hz+XBOX::core::pit_hz-1)/XBOX::core::pit_hz);
+        return u64((static_cast<unsigned __int128>(clocks)*XBOX::core::timing_hz+XBOX::PIT::hz-1)/XBOX::PIT::hz);
     };
     fresh();b->write_io(0x43,0x34,1);b->write_io(0x40,5,1);b->write_io(0x40,0,1);
-    check(b->pit_deadline()==edge(1),"first load deadline at 1.125MHz");
-    at(1);check(b->pit.ch[0].count==5 && !b->cpu.pin_INTR,"loaded PIT under masked PIC");
-    at(5);check(!b->pit.ch[0].out,"mode2 low pulse before terminal rise");
+    check(b->pit.deadline()==edge(1),"first load deadline at 1.125MHz");
+    at(1);check(b->pit.chip.ch[0].count==5 && !b->cpu.pin_INTR,"loaded PIT under masked PIC");
+    at(5);check(!b->pit.chip.ch[0].out,"mode2 low pulse before terminal rise");
     b->pic[0].irr=0; // remove the programming transition, independently test timed edge
     b->write_io(0x21,0xfe,1);const u64 due=at(6);
     check(b->cpu.pin_INTR && b->acknowledge_irq()==0x30 && due==edge(6),"IRQ0 at exact rational deadline");
@@ -108,10 +108,10 @@ int pit_test() {
     b->write_io(0x43,0,1);check(b->read_io(0x40,1)==5 && b->read_io(0x40,1)==0,"board latch/read path");
     for(u8 control:{0x74,0xb4}) {fresh();b->write_io(0x43,control,1);check(b->stopped.valid,"unconnected channel enable stops");}
     fresh();b->write_io(0x43,0x34,1);b->write_io(0x40,1,1);b->write_io(0x40,0,1);
-    check(b->stopped.valid && !b->pit.ch[0].valid_reload,"illegal periodic count1 stops before mutation");
+    check(b->stopped.valid && !b->pit.chip.ch[0].valid_reload,"illegal periodic count1 stops before mutation");
     fresh();b->write_io(0x43,0x31,1);b->write_io(0x40,0xfa,1);b->write_io(0x40,0,1);
-    check(b->stopped.valid && !b->pit.ch[0].valid_reload,"invalid BCD reload stops");
-    fresh();b->write_io(0x43,0x34,2);check(b->stopped.valid && !b->pit.ch[0].configured,"wide access rejected");
+    check(b->stopped.valid && !b->pit.chip.ch[0].valid_reload,"invalid BCD reload stops");
+    fresh();b->write_io(0x43,0x34,2);check(b->stopped.valid && !b->pit.chip.ch[0].configured,"wide access rejected");
     fresh();b->read_io(0x43,1);check(b->stopped.valid,"write-only control port read stops");
     std::printf("Xbox/shared PIT checks=%u failures=%u\n",checks,failures);
     return failures?1:0;
@@ -136,10 +136,10 @@ int pit_payload(void *ptr) {
     const auto initial=cpu.regs;const auto segments=std::to_array(cpu.segd);
     const auto check=[&](bool ok,const char *label) {
         ++t.checks;if(!ok){++t.failures;std::printf("PIT CPU FAIL: %s eip=%x clock=%llu due=%llu\n",
-            label,cpu.regs.EIP,(unsigned long long)b.master_cycles,(unsigned long long)b.pit_deadline());}return ok;
+            label,cpu.regs.EIP,(unsigned long long)b.master_cycles,(unsigned long long)b.pit.deadline());}return ok;
     };
     for(u8 mode:{2,3})for(bool halted:{false,true}) {
-        b.pit.reset();b.advance_pit(b.master_cycles);
+        b.pit.chip.reset();b.pit.advance(b.master_cycles);
         cpu.regs=initial;std::copy(segments.begin(),segments.end(),cpu.segd);
         cpu.regs.CS=halted?8:0x1b;cpu.regs.SS=cpu.regs.DS=cpu.regs.ES=halted?0x10:0x23;
         for(auto &d:cpu.segd)d.pl=halted?0:3;
@@ -169,9 +169,9 @@ int pit_payload(void *ptr) {
         // separately so the measurement contains only clock-generated edges.
         if(!check(b.acknowledge_irq()==0x30,"programming OUT edge acknowledged"))return 1;
         b.write_io(0x20,0x20,1);
-        const u64 load_clock=b.pit_observed[0]+1;
+        const u64 load_clock=b.pit.observed[0]+1;
         const auto due=[&](u32 n){return u64((static_cast<unsigned __int128>(load_clock+n*count)*
-            XBOX::core::timing_hz+XBOX::core::pit_hz-1)/XBOX::core::pit_hz);};
+            XBOX::core::timing_hz+XBOX::PIT::hz-1)/XBOX::PIT::hz);};
         cpu.regs.F.IF=1;
         b.run_cycles(due(4)+1'400-b.master_cycles); // the fourth handler's run, under one period
         u32 data[5];std::memcpy(data,b.ram_data()+0x310000,sizeof data);

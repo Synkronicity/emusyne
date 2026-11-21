@@ -16,7 +16,6 @@
 #include "component/gpu/nvxx/nvxx.h"
 #include "component/misc/ata/optical_timing.h"
 #include "component/misc/pic8259/pic8259.h"
-#include "component/misc/pit8254/pit8254.h"
 #include "component/misc/uart8250/uart8250.h"
 #include "component/net/link.h"
 #include "component/timing/dynamic_clock.h"
@@ -30,6 +29,7 @@
 #include "xbox_ht.h"
 #include "xbox_ide.h"
 #include "xbox_net.h"
+#include "xbox_pit.h"
 #include "xbox_rtc.h"
 #include "xbox_smc.h"
 #include "xbox_titles.h"
@@ -101,11 +101,7 @@ struct core final : jsm_system {
     void apply_fence_policy();
     UART8250::core uart;
     std::array<PIC8259::core, 2> pic;
-    PIT8254::core pit;
-    std::array<u64, 3> pit_observed{};
-    static constexpr u64 pit_hz = 1'125'000;
-    void advance_pit(u64 now);
-    u64 pit_deadline() const;
+    PIT pit{this};
     RTC rtc{this};
     // The CPU counts its own ticks, hundredths of a 733 MHz cycle.
     static constexpr u64 timing_hz = TIMING::split_clock::board_hz;
@@ -937,9 +933,6 @@ private:
     u8 device_irq_line(irq_source source) const;
     bool irq_route_write(u8 offset, u32 value, u32 mask);
     void interrupt_boundary();
-    bool pit_read(u16 port, u8 width, u32 &value);
-    bool pit_write(u16 port, u8 width, u8 value);
-    void pit_schedule();
     bool pic_write(u16 port, u8 width, u8 value);
     bool pic_read(u16 port, u8 width, u32 &value);
     bool legacy_control_write(u16 port, u8 width, u32 value);

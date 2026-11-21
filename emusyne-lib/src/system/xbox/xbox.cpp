@@ -536,7 +536,7 @@ void core::reset() {
     uart.reset();
     for (auto &controller : pic) controller.reset();
     rtc.reset();
-    pit.reset(); pit_observed = {};
+    pit.reset();
     irq_routes = {}; device_irqs.reset();
     for (auto &pin : irq_pins) pin.mux.reset();
     pci_address = 0;
