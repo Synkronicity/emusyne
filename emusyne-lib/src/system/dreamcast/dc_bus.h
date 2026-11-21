@@ -206,6 +206,11 @@ public:
     void describe_io() final;
     bool populate_hardware_session(emulation_session &session, u64 root_device_id, session_error &error) final;
     void option_changed(const char* key, i32 value) final;
+    bool sh4_execution_option_changed(const char *key, i32 value);
+    bool sh4_jit_option_changed(const char *key, i32 value);
+    bool sh4_mmu_option_changed(const char *key, i32 value);
+    bool aica_option_changed(const char *key, i32 value);
+    bool device_option_changed(const char *key, i32 value);
     //void save_state(serialized_state &state) final;
     //void load_state(serialized_state &state, deserialize_ret &ret) final;
     bool get_current_rtc_epoch(i64 &epoch_out) final;
