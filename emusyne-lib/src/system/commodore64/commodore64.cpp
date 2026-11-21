@@ -228,7 +228,7 @@ jsm_system *Commodore64_new(jsm::systems in_kind, bool light_pen)
     th->light_pen_enabled = light_pen;
     C64::populate_opts(th);
 
-    snprintf(th->label, sizeof(th->label), "Commodore54");
+    snprintf(th->label, sizeof(th->label), "Commodore 64");
 
     jsm_debug_read_trace dt;
     dt.read_trace = &C64::read_trace_m6502;
