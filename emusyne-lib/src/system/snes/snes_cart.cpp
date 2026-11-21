@@ -132,6 +132,7 @@ u32 CART::load_ROM_from_RAM(char* fil, u64 fil_sz, physical_io_device &pio)
     }
     ROM.allocate(fil_sz);
     memcpy(ROM.ptr, fil, fil_sz);
+    header.rom_size = static_cast<u32>(ROM.size);
     header.offset = find_cart_header();
     printf("\nCART HEADER DETECTED AT %06x", header.offset);
 
