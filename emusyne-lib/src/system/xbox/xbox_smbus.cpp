@@ -81,7 +81,7 @@ bool SMBUS::write(u16 port, u8 width, u32 value) {
             io.status |= 8;
             // Address/command/data bytes plus ACK bits; START/STOP allowance.
             const u32 type = value & 7;
-            const u32 bytes = type == 0 ? 1 : type == 1 ? 2 : (io.address & 1)                   ? type + 2 : type + 1;
+            const u32 bytes = type == 0 ? 1 : type == 1 ? 2 : (io.address & 1) ? type + 2 : type + 1;
             const u64 start = bus->now();
             io.address_at = start + 10 * bit_ticks; // START + address/ACK
             io.due = start + (bytes * 9 + 2) * bit_ticks;

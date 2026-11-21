@@ -4,8 +4,10 @@ namespace DSP56300 {
 namespace {
 i32 host_index(u32 offset) {
     switch (offset) {
-        case 0xff00: return 0; case 0xff04: return 1;
-        case 0xff10: return 2; case 0xff14: return 3;
+        case 0xff00: return 0;
+        case 0xff04: return 1;
+        case 0xff10: return 2;
+        case 0xff14: return 3;
         default: return -1;
     }
 }
@@ -89,8 +91,10 @@ bool core::read_fifo(u32 offset, u32 &value) const {
     if ((offset & 3) || offset >= 0x60) return false;
     const auto &f = fifos[offset / 16];
     switch (offset & 15) {
-        case 0: value = f.base; return true; case 4: value = f.end; return true;
-        case 8: value = f.current; return true; default: return false;
+        case 0: value = f.base; return true;
+        case 4: value = f.end; return true;
+        case 8: value = f.current; return true;
+        default: return false;
     }
 }
 
@@ -100,7 +104,8 @@ bool core::write_fifo(u32 offset, u32 value) {
     switch (offset & 15) {
         case 0: f.base = value & 0xffff00; return true;
         case 4: f.end = value & 0xffff00; return true;
-        case 8: f.current = value & 0xfffffc; return true; default: return false;
+        case 8: f.current = value & 0xfffffc; return true;
+        default: return false;
     }
 }
 

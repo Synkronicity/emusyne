@@ -62,9 +62,9 @@ void DIAGNOSTICS::watch_kernel_launches() {
         u32 standard;
         std::memcpy(&standard, &bus->smbus.eeprom.bytes[0x58], 4);
         const char *place = !sealed ? "unknown (another key seals it)" : region == 1 ? "North America" :
-                            region == 2                                                            ? "Japan" : region == 4                                                            ? "Europe" : "unknown";
+                            region == 2 ? "Japan" : region == 4 ? "Europe" : "unknown";
         const char *tv = standard == 0x00400100 ? "NTSC-M" : standard == 0x00400200 ? "NTSC-J" :
-                         standard == 0x00800300                                                ? "PAL-I" : standard == 0x00400400                                                ? "PAL-M" : "unknown";
+                         standard == 0x00800300 ? "PAL-I" : standard == 0x00400400 ? "PAL-M" : "unknown";
         // A PAL console's dashboard switch for 60 Hz (PAL60): a title that offers 60 Hz reads it.
         u32 video;
         std::memcpy(&video, &bus->smbus.eeprom.bytes[0x94], 4);
@@ -87,8 +87,8 @@ void DIAGNOSTICS::watch_kernel_launches() {
             u32 standard;
             std::memcpy(&standard, &bus->smbus.eeprom.bytes[0x58], 4);
             const char *rate = field >= 280 && field <= 290 ? "625 lines at 50 Hz (PAL50)"
-                             : field < 236 || field > 246                ? "not a standard-definition TV mode"
-                             : standard == 0x00800300                    ? "525 lines at 60 Hz (PAL60)" : "525 lines at 60 Hz";
+                             : field < 236 || field > 246 ? "not a standard-definition TV mode"
+                             : standard == 0x00800300 ? "525 lines at 60 Hz (PAL60)" : "525 lines at 60 Hz";
             fprintf(stderr, "[xbox-video] frame %llu: the display: a %ux%u picture, the TV encoder %u active lines a "
                             "field: %s\n",
                     static_cast<unsigned long long>(bus->frames), fp.hdisplay_end + 1, fp.vdisplay_end + 1, field, rate);
@@ -130,7 +130,7 @@ void DIAGNOSTICS::watch_kernel_launches() {
                                                       ": the title may not run from this media"};
                 static constexpr const char *settings[]{": the clock", ": the time zone", ": the language", ": video",
                                                         ": audio"};
-                const char *detail = reason == 1 && first < std::size(errors)            ? errors[first]
+                const char *detail = reason == 1 && first < std::size(errors) ? errors[first]
                                    : reason == 3 && first >= 0x40 && first < 0x40 + std::size(settings) ? settings[first - 0x40]
                                    : "";
                 fprintf(stderr, "[xbox-kernel] frame %llu: the title asks the dashboard for %s%s (reason %u, context "

@@ -16,7 +16,9 @@ i32 graphics_rdi::memory_offset() const {
     if (address >= 0x50 && address < 0x70) return static_cast<i32>((address - 0x50) * 4 + 8);
     if (address >= 0x90 && address < 0xb0) return static_cast<i32>(address - 0x10);
     switch (address) {
-        case 0: return 0xa4; case 4: return 0xa8; case 0xc: return 0xa0;
+        case 0: return 0xa4;
+        case 4: return 0xa8;
+        case 0xc: return 0xa0;
         default: return -1;
     }
 }

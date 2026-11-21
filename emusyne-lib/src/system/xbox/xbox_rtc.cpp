@@ -7,7 +7,7 @@ namespace {
 // Number of 32768 Hz oscillator ticks per selected periodic interrupt.
 u32 period(u8 control) {
     const u8 rate = control & 15;
-    return !rate ? 0 : rate == 1 ? 128 : rate == 2              ? 256 : 1u << (rate - 1);
+    return !rate ? 0 : rate == 1 ? 128 : rate == 2 ? 256 : 1u << (rate - 1);
 }
 
 bool running(const MC146818::core &rtc) { return (rtc.ram[10] & 0x70) == 0x20; }

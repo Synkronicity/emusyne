@@ -1370,7 +1370,7 @@ struct emitter {
             case r_sr: value = current_sr(); e3(MIR_AND, R(value), R(value), I(address_mask())); return true;
             case r_lc: value = op3(MIR_AND, R(get(item_lc)), I(address_mask())); return true;
             case r_la: case r_ep: case r_sz: case r_omr: case r_sp: {
-                const i64 o = code == r_la ? o_la : code == r_ep ? o_ep : code == r_sz                               ? o_sz : code == r_omr                              ? o_omr : o_sp;
+                const i64 o = code == r_la ? o_la : code == r_ep ? o_ep : code == r_sz ? o_sz : code == r_omr ? o_omr : o_sp;
                 value = mov(M32(o));
                 e3(MIR_AND, R(value), R(value), I(address_mask()));
                 return true;

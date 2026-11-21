@@ -15,17 +15,28 @@ namespace {
 struct setup_field { i32 index; u32 value; };
 setup_field halted_setup(u32 offset) {
     switch (offset) {
-        case 0x1508: return {0, 0x00800040}; case 0x150c: return {1, 0};
-        case 0x1104: return {2, 0xff}; case 0x1108: return {3, 0x3f};
-        case 0x111c: return {4, 0x7f}; case 0x1124: return {5, 0x1fff};
-        case 0x1138: return {6, 0x7ff}; case 0x1158: return {7, 0x20};
-        case 0x112c: return {8, 0}; case 0x1130: return {9, 0x08000000};
-        case 0x1140: return {10, 0}; case 0x1144: return {11, 0x08000000};
-        case 0x1150: return {12, 0}; case 0x1154: return {13, 0x08000000};
-        case 0x2008: return {14, 0x800}; case 0x2010: return {15, 0x800};
-        case 0x2014: return {16, 0x400}; case 0x2018: return {17, 0x7ff};
-        case 0x201c: return {18, 0}; case 0x2020: return {19, 0x600};
-        case 0x2024: return {20, 0x100}; case 0x2028: return {21, 0x100};
+        case 0x1508: return {0, 0x00800040};
+        case 0x150c: return {1, 0};
+        case 0x1104: return {2, 0xff};
+        case 0x1108: return {3, 0x3f};
+        case 0x111c: return {4, 0x7f};
+        case 0x1124: return {5, 0x1fff};
+        case 0x1138: return {6, 0x7ff};
+        case 0x1158: return {7, 0x20};
+        case 0x112c: return {8, 0};
+        case 0x1130: return {9, 0x08000000};
+        case 0x1140: return {10, 0};
+        case 0x1144: return {11, 0x08000000};
+        case 0x1150: return {12, 0};
+        case 0x1154: return {13, 0x08000000};
+        case 0x2008: return {14, 0x800};
+        case 0x2010: return {15, 0x800};
+        case 0x2014: return {16, 0x400};
+        case 0x2018: return {17, 0x7ff};
+        case 0x201c: return {18, 0};
+        case 0x2020: return {19, 0x600};
+        case 0x2024: return {20, 0x100};
+        case 0x2028: return {21, 0x100};
         default: return {-1, 0};
     }
 }
@@ -80,16 +91,22 @@ bool core::read(u32 offset, u8 width, u32 &value) {
     if (offset >= reg::voice_list_base && offset < reg::voice_list_end) {
         const auto &list = front_end.voices.lists[(offset - reg::voice_list_base) / 12];
         switch ((offset - reg::voice_list_base) % 12) {
-            case 0: value = list.top; break; case 4: value = list.current; break; case 8: value = list.next; break;
+            case 0: value = list.top; break;
+            case 4: value = list.current; break;
+            case 8: value = list.next; break;
         }
         return true;
     }
     switch (offset) {
         case reg::sample_count: value = sample_counter; return true;
-        case 0x2040: value = gp.scratch_table; return true; case 0x2044: value = gp.fifo_table; return true;
-        case 0x2048: value = ep.scratch_table; return true; case 0x204c: value = ep.fifo_table; return true;
-        case 0x20d4: value = gp.scratch_max_sge; return true; case 0x20d8: value = gp.fifo_max_sge; return true;
-        case 0x20dc: value = ep.scratch_max_sge; return true; case 0x20e0: value = ep.fifo_max_sge; return true;
+        case 0x2040: value = gp.scratch_table; return true;
+        case 0x2044: value = gp.fifo_table; return true;
+        case 0x2048: value = ep.scratch_table; return true;
+        case 0x204c: value = ep.fifo_table; return true;
+        case 0x20d4: value = gp.scratch_max_sge; return true;
+        case 0x20d8: value = gp.fifo_max_sge; return true;
+        case 0x20dc: value = ep.scratch_max_sge; return true;
+        case 0x20e0: value = ep.fifo_max_sge; return true;
         case reg::trap_force0: value = 0; return true;
         case reg::trap_force1: value = trap_force1; return true;
         case reg::gp_reset: value = gp.reset_control; return true;
@@ -153,14 +170,18 @@ bool core::write(u32 offset, u8 width, u32 value) {
         if (value > 0xffff) return false;
         auto &list = front_end.voices.lists[(offset - reg::voice_list_base) / 12];
         switch ((offset - reg::voice_list_base) % 12) {
-            case 0: list.top = value; break; case 4: list.current = value; break; case 8: list.next = value; break;
+            case 0: list.top = value; break;
+            case 4: list.current = value; break;
+            case 8: list.next = value; break;
         }
         return true;
     }
     switch (offset) {
         case reg::sample_count: if (value) return false; sample_counter = 0; sample_remainder = 0; return true;
-        case 0x2040: gp.scratch_table = value; return true; case 0x2044: gp.fifo_table = value; return true;
-        case 0x2048: ep.scratch_table = value; return true; case 0x204c: ep.fifo_table = value; return true;
+        case 0x2040: gp.scratch_table = value; return true;
+        case 0x2044: gp.fifo_table = value; return true;
+        case 0x2048: ep.scratch_table = value; return true;
+        case 0x204c: ep.fifo_table = value; return true;
         case 0x20d4: case 0x20d8: case 0x20dc: case 0x20e0:
             if (value > 0xffff) return false;
             if (offset == 0x20d4) gp.scratch_max_sge = value;

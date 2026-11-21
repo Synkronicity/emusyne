@@ -4,8 +4,10 @@
 namespace XBOX::ACI {
 i32 core::stream_at(u32 offset) const {
     switch (offset & ~15u) {
-        case 0x100: return pcm_in; case 0x110: return pcm_out;
-        case 0x120: return mic_in; case 0x170: return spdif_out;
+        case 0x100: return pcm_in;
+        case 0x110: return pcm_out;
+        case 0x120: return mic_in;
+        case 0x170: return spdif_out;
         default: return -1;
     }
 }

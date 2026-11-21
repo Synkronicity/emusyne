@@ -37,7 +37,7 @@ const char *condition_name(u32 cccc) {
     return names[cccc & 15];
 }
 
-const char *space_name(u32 space) { return space == 0 ? "x:" : space == 1 ? "y:" : space == 2                                                      ? "p:" : ""; }
+const char *space_name(u32 space) { return space == 0 ? "x:" : space == 1 ? "y:" : space == 2 ? "p:" : ""; }
 
 std::string operand_text(const operand &o) {
     const std::string r = "r" + std::to_string(o.rn & 7), n = "n" + std::to_string(o.rn & 7);
@@ -93,7 +93,7 @@ std::string alu_text(const alu_operation &alu) {
         case alu_op::max: case alu_op::maxm: return name + " a,b";
         case alu_op::addr: case alu_op::addl: case alu_op::subl: case alu_op::subr: return name + " " + (alu.d ? "a" : "b") + "," + d;
         case alu_op::and_: case alu_op::or_: case alu_op::eor:
-            return name + " " + data_name(alu.source == 4 ? 0 : alu.source == 5 ? 2 : alu.source == 6                       ? 1 : 3) + "," + d;
+            return name + " " + data_name(alu.source == 4 ? 0 : alu.source == 5 ? 2 : alu.source == 6 ? 1 : 3) + "," + d;
         default: return name + " " + jjj_name(alu.source, alu.d) + "," + d;
     }
 }
@@ -196,7 +196,7 @@ std::string disassemble(const instruction &ins, u32 pc) {
                    "," + (ins.b ? "b" : "a");
         }
         case op::inc_dec: return std::string(ins.a ? "dec " : "inc ") + (ins.b ? "b" : "a");
-        case op::div: return std::string("div ") + data_name(ins.a == 0 ? 0 : ins.a == 1 ? 2 : ins.a == 2                  ? 1 : 3) + "," + (ins.b ? "b" : "a");
+        case op::div: return std::string("div ") + data_name(ins.a == 0 ? 0 : ins.a == 1 ? 2 : ins.a == 2 ? 1 : 3) + "," + (ins.b ? "b" : "a");
         case op::norm: return "norm r" + std::to_string(ins.a & 7) + "," + (ins.b ? "b" : "a");
         case op::tcc: {
             std::string text = "t" + cc;

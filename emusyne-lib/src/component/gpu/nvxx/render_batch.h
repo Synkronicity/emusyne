@@ -140,7 +140,7 @@ inline void clear_color_rgba(u32 surface_format, u32 value, f32 rgba[4]) {
         rgba[0] = static_cast<f32>((value >> 16) & 255) / 255.f;
         rgba[1] = static_cast<f32>((value >> 8) & 255) / 255.f;
         rgba[2] = static_cast<f32>(value & 255) / 255.f;
-        rgba[3] = color == 8           ? static_cast<f32>(value >> 24) / 255.f
+        rgba[3] = color == 8 ? static_cast<f32>(value >> 24) / 255.f
                   : color == 6 || color == 7 ? static_cast<f32>((value >> 24) & 0x7f) / 127.f : 1.f;
     }
 }

@@ -428,7 +428,7 @@ bool prepare_stream(const voice_job &job, voice_frame &out, void *context, sampl
     auto &state = out.state;
     const u32 fmt = record[1], format = (fmt >> 28) & 3, container = fmt >> 30;
     const u32 channels = (fmt & 0x08000000) ? 2 : 1, stride = ((fmt >> 16) & 31) + 1;
-    const u32 bytes = container == 0 ? 1 : container == 1 ? 2 : container == 3                                  ? 4 : 0;
+    const u32 bytes = container == 0 ? 1 : container == 1 ? 2 : container == 3 ? 4 : 0;
     const bool adpcm = container == 2;
     const bool persist = (fmt >> 23) & 1;
     if (!physical || !ssl_table || (adpcm ? stride != channels : (!bytes || stride < channels ||
@@ -635,7 +635,7 @@ bool prepare(const voice_job &job, voice_frame &out, void *context, sample_reade
     auto &state = out.state;
     const u32 fmt = record[1], format = (fmt >> 28) & 3, container = fmt >> 30;
     const u32 channels = (fmt & 0x08000000) ? 2 : 1, stride = ((fmt >> 16) & 31) + 1;
-    const u32 bytes = container == 0 ? 1 : container == 1 ? 2 : container == 3                                  ? 4 : 0;
+    const u32 bytes = container == 0 ? 1 : container == 1 ? 2 : container == 3 ? 4 : 0;
     const bool adpcm = container == 2;
     // A PCM sample step is a block of samples-per-block samples, the voice's channels first (the other
     // voices of an interleaved multichannel source start further in); an ADPCM block holds one

@@ -23,7 +23,7 @@ bool core::ide_dma_read(u16 port, u8 width, u32 &value) {
     for (u8 n = 0; n < width; ++n) {
         const u8 offset = (port + n) & 15, reg = offset & 7;
         const auto &bm = ata.bm[offset >> 3];
-        const u8 byte = reg == 0 ? bm.command : reg == 2 ? bm.status : reg >= 4                                   ? static_cast<u8>(bm.table >> (8 * (reg - 4))) : 0;
+        const u8 byte = reg == 0 ? bm.command : reg == 2 ? bm.status : reg >= 4 ? static_cast<u8>(bm.table >> (8 * (reg - 4))) : 0;
         value |= static_cast<u32>(byte) << (n * 8);
     }
     return true;

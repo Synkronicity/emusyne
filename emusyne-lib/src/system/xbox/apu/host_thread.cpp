@@ -676,7 +676,7 @@ void core::apu_store_now(u32 physical, const void *data, u32 bytes) { device_wri
 i32 core::apu_store_kind(u32 physical, u32 bytes) const {
     const u8 watchers = ram_watchers(physical, bytes);
     namespace fm = X86::host_mmu;
-    return watchers & fm::watch_gpu ? 1 : watchers & fm::watch_table ? 2 : watchers & fm::watch_code                                  ? 3 : 0;
+    return watchers & fm::watch_gpu ? 1 : watchers & fm::watch_table ? 2 : watchers & fm::watch_code ? 3 : 0;
 }
 
 bool core::apu_post_code_store(u32 physical, u32 bytes) {
