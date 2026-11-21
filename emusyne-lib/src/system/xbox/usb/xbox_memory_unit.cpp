@@ -299,4 +299,33 @@ handshake memory_unit::data_in(u8 endpoint, std::span<u8> data, u32 &count) {
     }
     return handshake::nak;
 }
+
+namespace DEVICE {
+void *create_memory_unit(void *, device_instance_id instance_id) {
+    return new memory_unit(static_cast<u32>(instance_id));
+}
+
+void release_memory_unit(void *, void *device) {
+    delete static_cast<memory_unit *>(device);
+}
+
+void power_on_memory_unit(void *device) {
+    auto &unit = *static_cast<memory_unit *>(device);
+    unit.storage.enabled = unit.storage.connected;
+}
+
+void power_off_memory_unit(void *device) {
+    auto &unit = *static_cast<memory_unit *>(device);
+    unit.bus_reset();
+    unit.storage.enabled = false;
+}
+
+attachment_endpoint_binding bind_memory_unit_endpoint(void *device) {
+    return {.object = device, .operations = &memory_unit_operations};
+}
+
+void *bind_memory_unit_storage(void *device) {
+    return &static_cast<memory_unit *>(device)->storage;
+}
+}
 }

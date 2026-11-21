@@ -47,11 +47,5 @@ void power_off_controller(void *device);
 attachment_endpoint_binding bind_controller_endpoint(void *device);
 attachment_port_binding bind_controller_slot(void *device, catalog_id port_id);
 void *bind_controller_hid(void *device);
-void *create_memory_unit(void *context, device_instance_id instance_id);
-void release_memory_unit(void *context, void *device);
-void power_on_memory_unit(void *device);
-void power_off_memory_unit(void *device);
-attachment_endpoint_binding bind_memory_unit_endpoint(void *device);
-void *bind_memory_unit_storage(void *device);
 }
 }

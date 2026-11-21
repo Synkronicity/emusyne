@@ -1,5 +1,6 @@
 #pragma once
 #include "component/usb/device.h"
+#include "helpers/hardware_catalog.h"
 #include "helpers/physical_io.h"
 #include <array>
 #include <vector>
@@ -46,4 +47,14 @@ private:
     u32 write_bytes{};
     struct { u8 key{}, code{}, qualifier{}; } sense{};
 };
+struct endpoint_operations {};
+inline constexpr endpoint_operations memory_unit_operations{};
+namespace DEVICE {
+void *create_memory_unit(void *context, device_instance_id instance_id);
+void release_memory_unit(void *context, void *device);
+void power_on_memory_unit(void *device);
+void power_off_memory_unit(void *device);
+attachment_endpoint_binding bind_memory_unit_endpoint(void *device);
+void *bind_memory_unit_storage(void *device);
+}
 }

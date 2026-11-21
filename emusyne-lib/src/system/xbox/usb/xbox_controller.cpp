@@ -61,7 +61,6 @@ void controller::name_slots() {
 }
 
 namespace {
-struct endpoint_operations {};
 constexpr endpoint_operations usb_operations{};
 bool attach(void *object, const attachment_endpoint_binding &endpoint) {
     auto *port = static_cast<controller_port *>(object);
@@ -89,11 +88,10 @@ void detach(void *object, const attachment_endpoint_binding &endpoint) {
     port->plugged = nullptr;
 }
 
-constexpr endpoint_operations unit_operations{};
 bool attach_unit(void *object, const attachment_endpoint_binding &endpoint) {
     auto *slot = static_cast<expansion_slot *>(object);
     auto *unit = static_cast<memory_unit *>(endpoint.object);
-    if (!slot || !slot->owner || !unit || endpoint.operations != &unit_operations || slot->owner->slots[slot->index]) return false;
+    if (!slot || !slot->owner || !unit || endpoint.operations != &memory_unit_operations || slot->owner->slots[slot->index]) return false;
     slot->owner->slots[slot->index] = unit;
     unit->storage.connected = unit->storage.enabled = true;
     slot->owner->name_slots();
@@ -152,33 +150,6 @@ attachment_port_binding bind_controller_slot(void *device, catalog_id port_id) {
 
 void *bind_controller_hid(void *device) {
     return &static_cast<controller *>(device)->hid;
-}
-
-void *create_memory_unit(void *, device_instance_id instance_id) {
-    return new memory_unit(static_cast<u32>(instance_id));
-}
-
-void release_memory_unit(void *, void *device) {
-    delete static_cast<memory_unit *>(device);
-}
-
-void power_on_memory_unit(void *device) {
-    auto &unit = *static_cast<memory_unit *>(device);
-    unit.storage.enabled = unit.storage.connected;
-}
-
-void power_off_memory_unit(void *device) {
-    auto &unit = *static_cast<memory_unit *>(device);
-    unit.bus_reset();
-    unit.storage.enabled = false;
-}
-
-attachment_endpoint_binding bind_memory_unit_endpoint(void *device) {
-    return {.object = device, .operations = &unit_operations};
-}
-
-void *bind_memory_unit_storage(void *device) {
-    return &static_cast<memory_unit *>(device)->storage;
 }
 }
 }
