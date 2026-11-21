@@ -95,7 +95,7 @@ u64 core::gpu_deadline() const {
 }
 
 bool core::recompute_pending_cpu() {
-    const auto &h = gpu.host;
+    const auto &host = gpu.host;
     u64 begin = ~static_cast<u64>(0), end = 0;
     const auto span = [&](u64 from, u64 to) {
         if (from < to) {
@@ -103,10 +103,10 @@ bool core::recompute_pending_cpu() {
             end = std::max(end, to);
         }
     };
-    span(h.store_begin, h.store_end);
-    span(h.recorded_writes.begin, h.recorded_writes.end);
-    span(h.recorded_reads.begin, h.recorded_reads.end);
-    span(h.report_pages.begin, h.report_pages.end);
+    span(host.store_begin, host.store_end);
+    span(host.recorded_writes.begin, host.recorded_writes.end);
+    span(host.recorded_reads.begin, host.recorded_reads.end);
+    span(host.report_pages.begin, host.report_pages.end);
     const size_t words = static_cast<size_t>((static_cast<u64>(gpu.memory_size) + (static_cast<u64>(64) << 12) - 1) >> 18);
     pending_cpu_previous = pending_cpu_pages;
     if (pending_cpu_previous.size() != words) pending_cpu_previous.assign(words, 0);
@@ -126,27 +126,27 @@ bool core::recompute_pending_cpu() {
         }
         for (size_t n = 0; n < std::min(words, bits.size()); ++n) pending_cpu_pages[n] |= bits[n];
     };
-    merge(h.store_pages, h.store_begin, h.store_end);
-    merge(h.recorded_writes.bits, h.recorded_writes.begin, h.recorded_writes.end);
-    merge(h.report_pages.bits, h.report_pages.begin, h.report_pages.end);
+    merge(host.store_pages, host.store_begin, host.store_end);
+    merge(host.recorded_writes.bits, host.recorded_writes.begin, host.recorded_writes.end);
+    merge(host.report_pages.bits, host.report_pages.begin, host.report_pages.end);
     pending_read_previous.swap(pending_read_pages);
     if (pending_read_previous.size() != words) pending_read_previous.assign(words, 0);
     pending_read_pages = pending_cpu_pages;
     {
-        u64 rb = ~static_cast<u64>(0), re = 0;
+        u64 read_begin = ~static_cast<u64>(0), read_end = 0;
         const auto read_span = [&](u64 from, u64 to) {
             if (from < to) {
-                rb = std::min(rb, from);
-                re = std::max(re, to);
+                read_begin = std::min(read_begin, from);
+                read_end = std::max(read_end, to);
             }
         };
-        read_span(h.store_begin, h.store_end);
-        read_span(h.recorded_writes.begin, h.recorded_writes.end);
-        read_span(h.report_pages.begin, h.report_pages.end);
-        pending_read_begin = rb < re ? static_cast<u32>(std::min<u64>(rb, 0xffffffffu)) : 0;
-        pending_read_end = rb < re ? static_cast<u32>(std::min<u64>(re, 0xffffffffu)) : 0;
+        read_span(host.store_begin, host.store_end);
+        read_span(host.recorded_writes.begin, host.recorded_writes.end);
+        read_span(host.report_pages.begin, host.report_pages.end);
+        pending_read_begin = read_begin < read_end ? static_cast<u32>(std::min<u64>(read_begin, 0xffffffffu)) : 0;
+        pending_read_end = read_begin < read_end ? static_cast<u32>(std::min<u64>(read_end, 0xffffffffu)) : 0;
     }
-    merge(h.recorded_reads.bits, h.recorded_reads.begin, h.recorded_reads.end);
+    merge(host.recorded_reads.bits, host.recorded_reads.begin, host.recorded_reads.end);
     pending_cpu_begin = static_cast<u32>(std::min<u64>(begin, 0xffffffffu));
     pending_cpu_end = static_cast<u32>(std::min<u64>(end, 0xffffffffu));
     pending_cpu_joined.assign(words, 0);

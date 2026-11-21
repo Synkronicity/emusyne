@@ -183,12 +183,12 @@ lfo_bend step_lfos(const std::array<u32, 32> &r, voice_state &state) {
 // full, and the LFOs.
 struct voice_controls { f64 ea{}, ef{}; lfo_bend lfo{}; f64 pitch{}; };
 voice_controls step_controls(std::array<u32, 32> &record, voice_state &state) {
-    voice_controls c;
-    c.ef = step_envelope(record, false);
-    c.ea = step_envelope(record, true);
-    c.lfo = step_lfos(record, state);
-    c.pitch = static_cast<f64>(static_cast<i16>(record[0x7c / 4] >> 16)) + static_cast<f64>(static_cast<i8>(record[2] >> 24)) * 32.0 * c.ef + static_cast<f64>(c.lfo.pitch);
-    return c;
+    voice_controls controls;
+    controls.ef = step_envelope(record, false);
+    controls.ea = step_envelope(record, true);
+    controls.lfo = step_lfos(record, state);
+    controls.pitch = static_cast<f64>(static_cast<i16>(record[0x7c / 4] >> 16)) + static_cast<f64>(static_cast<i8>(record[2] >> 24)) * 32.0 * controls.ef + static_cast<f64>(controls.lfo.pitch);
+    return controls;
 }
 
 // A filter coefficient's exponential, 2^(x/4096) in 65536ths, as the hardware takes it: to a 1024th

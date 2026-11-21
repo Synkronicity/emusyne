@@ -360,21 +360,21 @@ void core::advance_apu_work(u64 now) {
         // stays in its own memories.
         const auto stop = [&](const DSP56300::core &dsp) {
             const bool gp = &dsp == &apu.gp;
-            const auto &c = dsp.cpu;
+            const auto &cpu = dsp.cpu;
             // The program's PC is not the faulting instruction's inside a fast interrupt's vector
             // words or a REP.
             static constexpr const char *why[]{"none", "undefined opcode", "program address", "data address",
                                                "stack", "forbidden use", "bootstrap", "DMA"};
             std::fprintf(stderr, "[xbox-apu] the %s stopped: %s, word %06x, PC %04x", gp ? "GP" : "EP",
-                         why[std::min<u32>(static_cast<u32>(c.stopped), 7)], c.fault_word, c.pc);
-            if (c.vector_left) std::fprintf(stderr, ", in the vector at P:%04x", c.vector_pc);
-            else if (c.repeat_left) std::fprintf(stderr, ", repeating the word at P:%04x", c.repeat_pc);
-            std::fprintf(stderr, " (SR %06x SP %x)\n", c.sr, c.sp);
+                         why[std::min<u32>(static_cast<u32>(cpu.stopped), 7)], cpu.fault_word, cpu.pc);
+            if (cpu.vector_left) std::fprintf(stderr, ", in the vector at P:%04x", cpu.vector_pc);
+            else if (cpu.repeat_left) std::fprintf(stderr, ", repeating the word at P:%04x", cpu.repeat_pc);
+            std::fprintf(stderr, " (SR %06x SP %x)\n", cpu.sr, cpu.sp);
             for (u32 k = 0; k < 8; ++k) {
-                std::fprintf(stderr, "%sR%u %06x N%u %06x M%u %06x", k % 4 ? "  " : "[xbox-apu]   ", k, c.r[k], k, c.n[k], k, c.m[k]);
+                std::fprintf(stderr, "%sR%u %06x N%u %06x M%u %06x", k % 4 ? "  " : "[xbox-apu]   ", k, cpu.r[k], k, cpu.n[k], k, cpu.m[k]);
                 if (k % 4 == 3) std::fputc('\n', stderr);
             }
-            apu_fail(access_kind::dsp_execution, apu_pci.memory_bar + (gp ? 0x3a000 : 0x5a000) + c.pc * 4, c.fault_word, 4);
+            apu_fail(access_kind::dsp_execution, apu_pci.memory_bar + (gp ? 0x3a000 : 0x5a000) + cpu.pc * 4, cpu.fault_word, 4);
         };
         const auto run = [&](std::array<slice, 2> &parts) {
             std::array<bool, 2> chain{};
@@ -630,12 +630,12 @@ void core::report_dsp_census() const {
         }
 #if defined(XBOX_DIAG)
         {
-            const auto &h = dsp->host_accesses;
+            const auto &accesses = dsp->host_accesses;
             std::fprintf(stderr, "[dsp-census] %s CPU accesses through the APU's window (reads/writes): X %llu/%llu, MIXBUF %llu/%llu, "
                                 "Y %llu/%llu, P %llu/%llu (%.0f a second)\n", dsp == &apu.gp ? "GP" : "EP",
-                         static_cast<unsigned long long>(h[0]), static_cast<unsigned long long>(h[4]), static_cast<unsigned long long>(h[1]), static_cast<unsigned long long>(h[5]),
-                         static_cast<unsigned long long>(h[2]), static_cast<unsigned long long>(h[6]), static_cast<unsigned long long>(h[3]), static_cast<unsigned long long>(h[7]),
-                         static_cast<f64>(h[0] + h[1] + h[2] + h[3] + h[4] + h[5] + h[6] + h[7]) / seconds);
+                         static_cast<unsigned long long>(accesses[0]), static_cast<unsigned long long>(accesses[4]), static_cast<unsigned long long>(accesses[1]), static_cast<unsigned long long>(accesses[5]),
+                         static_cast<unsigned long long>(accesses[2]), static_cast<unsigned long long>(accesses[6]), static_cast<unsigned long long>(accesses[3]), static_cast<unsigned long long>(accesses[7]),
+                         static_cast<f64>(accesses[0] + accesses[1] + accesses[2] + accesses[3] + accesses[4] + accesses[5] + accesses[6] + accesses[7]) / seconds);
         }
         {
             std::string calls;
@@ -678,10 +678,10 @@ void core::report_dsp_census() const {
         std::string changes;
         u32 shown = 0;
         for (u32 s = 0; s < dsp->program_changes.size() && shown < 80; ++s) {
-            const auto &c = dsp->program_changes[s];
-            if (!c[0] && !c[1]) continue;
+            const auto &change = dsp->program_changes[s];
+            if (!change[0] && !change[1]) continue;
             char t[40];
-            std::snprintf(t, sizeof t, " %u:%u/%u", s, c[0], c[1]);
+            std::snprintf(t, sizeof t, " %u:%u/%u", s, change[0], change[1]);
             changes += t;
             ++shown;
         }

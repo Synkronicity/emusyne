@@ -9,23 +9,23 @@
 
 namespace XBOX {
 void DIAGNOSTICS::say_guest_exceptions(bool kernel_restarted) {
-    auto &g = guest_exceptions;
+    auto &exceptions = guest_exceptions;
     static constexpr const char *names[20]{"#DE", "#DB", "NMI", "#BP", "#OF", "#BR", "#UD", "#NM", "#DF", "",
                                            "#TS", "#NP", "#SS", "#GP", "#PF", "", "#MF", "#AC", "#MC", "#XM"};
-    const u32 kept = std::min<u32>(g.count, g.notes.size());
-    for (; g.said < kept; ++g.said) {
-        const auto &n = g.notes[g.said];
+    const u32 kept = std::min<u32>(exceptions.count, exceptions.notes.size());
+    for (; exceptions.said < kept; ++exceptions.said) {
+        const auto &note = exceptions.notes[exceptions.said];
         char detail[48]{};
-        if (n.vector == 14) std::snprintf(detail, sizeof detail, " (error %x, address %08x)", n.err, n.cr2);
-        else if (n.err >= 0) std::snprintf(detail, sizeof detail, " (error %x)", n.err);
-        fprintf(stderr, "[xbox-cpu] frame %llu: exception %u %s at %08x%s\n", static_cast<unsigned long long>(n.frame),
-                n.vector, n.vector < 20 ? names[n.vector] : "", n.eip, detail);
+        if (note.vector == 14) std::snprintf(detail, sizeof detail, " (error %x, address %08x)", note.err, note.cr2);
+        else if (note.err >= 0) std::snprintf(detail, sizeof detail, " (error %x)", note.err);
+        fprintf(stderr, "[xbox-cpu] frame %llu: exception %u %s at %08x%s\n", static_cast<unsigned long long>(note.frame),
+                note.vector, note.vector < 20 ? names[note.vector] : "", note.eip, detail);
     }
     if (!kernel_restarted) return;
-    if (g.count > kept || g.lazy_x87)
+    if (exceptions.count > kept || exceptions.lazy_x87)
         fprintf(stderr, "[xbox-cpu] that kernel load took %u exceptions (%u more not shown) and %u #NM\n",
-                g.count, g.count - kept, g.lazy_x87);
-    g.count = g.said = g.lazy_x87 = 0;
+                exceptions.count, exceptions.count - kept, exceptions.lazy_x87);
+    exceptions.count = exceptions.said = exceptions.lazy_x87 = 0;
 }
 
 // The kernel sits at physical 10000h (virtual 80010000h); its export table names each variable by
@@ -149,11 +149,11 @@ void DIAGNOSTICS::watch_kernel_launches() {
 
 void DIAGNOSTICS::watch_stuck_guest() {
     auto &w = stuck_watch;
-    framevars f;
-    bus->get_framevars(f);
-    const u64 ran = f.cpu_cycle - w.cpu, idled = f.cpu_idle_cycle - w.idle;
-    w.cpu = f.cpu_cycle;
-    w.idle = f.cpu_idle_cycle;
+    framevars vars;
+    bus->get_framevars(vars);
+    const u64 ran = vars.cpu_cycle - w.cpu, idled = vars.cpu_idle_cycle - w.idle;
+    w.cpu = vars.cpu_cycle;
+    w.idle = vars.cpu_idle_cycle;
     if (!ran || (ran - std::min(ran, idled)) * 100 >= ran) {
         w.idle_frames = 0;
         w.reported = false;
@@ -204,15 +204,15 @@ void DIAGNOSTICS::report_stuck_guest() {
             "SMBus status %02x pending %u\n", bus->apu.interrupt_status, bus->apu.interrupt_enable, bus->apu.se_control,
             bus->apu.front_end.control, bus->apu.sample_counter, bus->smbus.io.status, static_cast<u32>(bus->smbus.io.pending));
     for (const auto *dsp : {&bus->apu.gp, &bus->apu.ep}) {
-        const auto &c = dsp->cpu;
+        const auto &cpu = dsp->cpu;
         fprintf(stderr, "[xbox-stuck]   %s: reset %x, %s, pc %06x sr %06x sp %x, %s%s, stopped %u (word %06x), "
                 "instructions %llu, runs %llu, booted %.3f s ago, "
                 "observed %.3f s behind, bootstrap pending %u\n", dsp == &bus->apu.gp ? "GP" : "EP", dsp->reset_control,
-                c.booted ? "booted" : "not booted", c.pc, c.sr, c.sp, c.halted ? "halted" : "running",
-                c.frame_wait ? " (frame wait)" : "", static_cast<u32>(c.stopped), c.fault_word,
-                static_cast<unsigned long long>(c.instructions), static_cast<unsigned long long>(dsp->run_calls),
-                static_cast<f64>(static_cast<i64>(bus->now() - c.booted_at)) / static_cast<f64>(core::timing_hz),
-                static_cast<f64>(static_cast<i64>(bus->now() - c.observed_ticks)) / static_cast<f64>(core::timing_hz), static_cast<u32>(c.bootstrap_pending));
+                cpu.booted ? "booted" : "not booted", cpu.pc, cpu.sr, cpu.sp, cpu.halted ? "halted" : "running",
+                cpu.frame_wait ? " (frame wait)" : "", static_cast<u32>(cpu.stopped), cpu.fault_word,
+                static_cast<unsigned long long>(cpu.instructions), static_cast<unsigned long long>(dsp->run_calls),
+                static_cast<f64>(static_cast<i64>(bus->now() - cpu.booted_at)) / static_cast<f64>(core::timing_hz),
+                static_cast<f64>(static_cast<i64>(bus->now() - cpu.observed_ticks)) / static_cast<f64>(core::timing_hz), static_cast<u32>(cpu.bootstrap_pending));
     }
     for (u32 n = 0; n < bus->usb.size(); ++n)
         fprintf(stderr, "[xbox-stuck]   USB%u: control %08x status %08x enable %08x\n", n, bus->usb[n].control,

@@ -147,14 +147,14 @@ struct DIAGNOSTICS {
         void note(u32 eip) {
             const size_t mask = table.size() - 1;
             for (size_t i = 0, h = (static_cast<u64>(eip) * 0x9e3779b97f4a7c15ull) >> 48; i <= mask; ++i) {
-                auto &e = table[(h + i) & mask];
-                if (!e.second) {
-                    e.first = eip;
-                    e.second = 1;
+                auto &entry = table[(h + i) & mask];
+                if (!entry.second) {
+                    entry.first = eip;
+                    entry.second = 1;
                     return;
                 }
-                if (e.first == eip) {
-                    ++e.second;
+                if (entry.first == eip) {
+                    ++entry.second;
                     return;
                 }
             }

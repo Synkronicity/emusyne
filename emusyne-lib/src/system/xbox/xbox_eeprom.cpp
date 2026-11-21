@@ -57,84 +57,84 @@ const std::array<sha1::hmac_key, 3> &eeprom_keys() {
 // The protected section, 14h-2Fh in the clear (14h confounder, 1Ch HDD key, 2Ch region). 00h holds
 // the HMAC of the plain section, which is sealed with RC4 under HMAC(key, that HMAC).
 using protected_section = std::array<u8, 0x30 - 0x14>;
-void seal_protected(std::array<u8, 256> &e, const protected_section &plain, const sha1::hmac_key &key) {
+void seal_protected(std::array<u8, 256> &eeprom, const protected_section &plain, const sha1::hmac_key &key) {
     const auto mac = key.sign(plain);
-    std::copy(mac.begin(), mac.end(), e.begin());
-    std::copy(plain.begin(), plain.end(), e.begin() + 0x14);
+    std::copy(mac.begin(), mac.end(), eeprom.begin());
+    std::copy(plain.begin(), plain.end(), eeprom.begin() + 0x14);
     const auto rc4_key = key.sign(mac);
-    rc4(rc4_key.data(), rc4_key.size(), &e[0x14], plain.size());
+    rc4(rc4_key.data(), rc4_key.size(), &eeprom[0x14], plain.size());
 }
 
-const sha1::hmac_key *open_protected(const std::array<u8, 256> &e, protected_section &plain) {
+const sha1::hmac_key *open_protected(const std::array<u8, 256> &eeprom, protected_section &plain) {
     for (const sha1::hmac_key &key : eeprom_keys()) {
-        std::copy(e.begin() + 0x14, e.begin() + 0x30, plain.begin());
-        const auto rc4_key = key.sign({e.data(), 20});
+        std::copy(eeprom.begin() + 0x14, eeprom.begin() + 0x30, plain.begin());
+        const auto rc4_key = key.sign({eeprom.data(), 20});
         rc4(rc4_key.data(), rc4_key.size(), plain.data(), plain.size());
         const auto mac = key.sign(plain);
-        if (std::equal(mac.begin(), mac.end(), e.begin())) return &key;
+        if (std::equal(mac.begin(), mac.end(), eeprom.begin())) return &key;
     }
     return nullptr;
 }
 }
 
 std::array<u8, 256> default_eeprom() {
-    std::array<u8, 256> e{};
+    std::array<u8, 256> eeprom{};
     // The region North America.
     protected_section plain{};
     put32(&plain[0x2c - 0x14], 1);
-    seal_protected(e, plain, eeprom_keys()[0]);
+    seal_protected(eeprom, plain, eeprom_keys()[0]);
     // The factory section (its checksum at 30h covers 34h-5Fh).
-    for (u32 n = 0; n < 12; ++n) e[0x34 + n] = '0'; // serial number
+    for (u32 n = 0; n < 12; ++n) eeprom[0x34 + n] = '0'; // serial number
     static constexpr u8 mac_address[6]{0x00, 0x50, 0xf2, 0x00, 0x00, 0x01};
-    std::copy(std::begin(mac_address), std::end(mac_address), e.begin() + 0x40);
-    put32(&e[0x58], 0x00400100); // video standard: NTSC-M
-    put32(&e[0x30], eeprom_checksum(&e[0x34], 0x60 - 0x34));
+    std::copy(std::begin(mac_address), std::end(mac_address), eeprom.begin() + 0x40);
+    put32(&eeprom[0x58], 0x00400100); // video standard: NTSC-M
+    put32(&eeprom[0x30], eeprom_checksum(&eeprom[0x34], 0x60 - 0x34));
     // The user section (its checksum at 60h covers 64h-BFh): English; the dashboard asks the rest.
-    put32(&e[0x90], 1);
-    put32(&e[0x60], eeprom_checksum(&e[0x64], 0xc0 - 0x64));
-    return e;
+    put32(&eeprom[0x90], 1);
+    put32(&eeprom[0x60], eeprom_checksum(&eeprom[0x64], 0xc0 - 0x64));
+    return eeprom;
 }
 
-bool eeprom_region(const std::array<u8, 256> &e, u32 &region) {
+bool eeprom_region(const std::array<u8, 256> &eeprom, u32 &region) {
     protected_section plain;
-    if (!open_protected(e, plain)) return false;
+    if (!open_protected(eeprom, plain)) return false;
     region = le32(&plain[0x2c - 0x14]);
     return true;
 }
 
-bool eeprom_hdd_key(const std::array<u8, 256> &e, std::array<u8, 16> &key) {
+bool eeprom_hdd_key(const std::array<u8, 256> &eeprom, std::array<u8, 16> &key) {
     protected_section plain;
-    if (!open_protected(e, plain)) return false;
+    if (!open_protected(eeprom, plain)) return false;
     std::copy_n(plain.begin() + (0x1c - 0x14), key.size(), key.begin());
     return true;
 }
 
-bool set_eeprom_hdd_key(std::array<u8, 256> &e, const std::array<u8, 16> &key) {
+bool set_eeprom_hdd_key(std::array<u8, 256> &eeprom, const std::array<u8, 16> &key) {
     protected_section plain;
-    const sha1::hmac_key *sealed_with = open_protected(e, plain);
+    const sha1::hmac_key *sealed_with = open_protected(eeprom, plain);
     if (!sealed_with) return false;
     std::copy(key.begin(), key.end(), plain.begin() + (0x1c - 0x14));
-    seal_protected(e, plain, *sealed_with);
+    seal_protected(eeprom, plain, *sealed_with);
     return true;
 }
 
-bool apply_console_settings(std::array<u8, 256> &e, const console_settings &settings, const host_time_zone *zone) {
-    const auto before = e;
-    const auto get32 = [&](u32 at) { return le32(&e[at]); };
+bool apply_console_settings(std::array<u8, 256> &eeprom, const console_settings &settings, const host_time_zone *zone) {
+    const auto before = eeprom;
+    const auto get32 = [&](u32 at) { return le32(&eeprom[at]); };
     u32 video = get32(0x94), audio = get32(0x98), other = get32(0xb8);
     // Europe also allows 60 Hz: the dashboard's PAL60 switch.
     protected_section plain;
-    const sha1::hmac_key *sealed_with = settings.region >= 1 && settings.region <= 3 ? open_protected(e, plain) : nullptr;
+    const sha1::hmac_key *sealed_with = settings.region >= 1 && settings.region <= 3 ? open_protected(eeprom, plain) : nullptr;
     if (sealed_with) {
         static constexpr u32 regions[3]{1, 2, 4}, standards[3]{0x00400100, 0x00400200, 0x00800300};
         const u32 region = regions[settings.region - 1], standard = standards[settings.region - 1];
         if (le32(&plain[0x2c - 0x14]) != region) {
             put32(&plain[0x2c - 0x14], region);
-            seal_protected(e, plain, *sealed_with);
+            seal_protected(eeprom, plain, *sealed_with);
         }
         if (get32(0x58) != standard) {
-            put32(&e[0x58], standard);
-            put32(&e[0x30], eeprom_checksum(&e[0x34], 0x60 - 0x34));
+            put32(&eeprom[0x58], standard);
+            put32(&eeprom[0x30], eeprom_checksum(&eeprom[0x34], 0x60 - 0x34));
         }
         if (settings.region == 3) video |= 0x00400000;
     }
@@ -147,28 +147,28 @@ bool apply_console_settings(std::array<u8, 256> &e, const console_settings &sett
     if (settings.audio_mode >= 1 && settings.audio_mode <= 3) audio = (audio & ~0xffu) | static_cast<u32>(settings.audio_mode == 2 ? 1 : settings.audio_mode == 3 ? 2 : 0);
     if (settings.digital_audio >= 1 && settings.digital_audio <= 3)
         audio = (audio & ~0x00030000u) | (settings.digital_audio == 2 ? 0x00010000u : settings.digital_audio == 3 ? 0x00030000u : 0u);
-    put32(&e[0x94], video);
-    put32(&e[0x98], audio);
+    put32(&eeprom[0x94], video);
+    put32(&eeprom[0x98], audio);
     if (settings.time_zone == 1 && zone) {
-        for (u32 at = 0x64; at < 0x90; ++at) e[at] = 0;
-        put32(&e[0x64], static_cast<u32>(zone->bias));
-        std::copy_n(zone->standard_name, 4, &e[0x68]);
-        std::copy_n(zone->daylight_name, 4, &e[0x6c]);
+        for (u32 at = 0x64; at < 0x90; ++at) eeprom[at] = 0;
+        put32(&eeprom[0x64], static_cast<u32>(zone->bias));
+        std::copy_n(zone->standard_name, 4, &eeprom[0x68]);
+        std::copy_n(zone->daylight_name, 4, &eeprom[0x6c]);
         const auto put_rule = [&](u32 at, const host_time_zone::rule &r) {
-            e[at] = r.month;
-            e[at + 1] = r.week;
-            e[at + 2] = r.weekday;
-            e[at + 3] = r.hour;
+            eeprom[at] = r.month;
+            eeprom[at + 1] = r.week;
+            eeprom[at + 2] = r.weekday;
+            eeprom[at + 3] = r.hour;
         };
         put_rule(0x78, zone->standard_date);
         put_rule(0x7c, zone->daylight_date);
-        put32(&e[0x88], static_cast<u32>(zone->standard_bias));
-        put32(&e[0x8c], static_cast<u32>(zone->daylight_bias));
+        put32(&eeprom[0x88], static_cast<u32>(zone->standard_bias));
+        put32(&eeprom[0x8c], static_cast<u32>(zone->daylight_bias));
         other = zone->daylight() ? other & ~2u : other | 2u;
-        put32(&e[0xb8], other);
+        put32(&eeprom[0xb8], other);
     }
-    if (e == before) return false;
-    put32(&e[0x60], eeprom_checksum(&e[0x64], 0xc0 - 0x64));
+    if (eeprom == before) return false;
+    put32(&eeprom[0x60], eeprom_checksum(&eeprom[0x64], 0xc0 - 0x64));
     return true;
 }
 }

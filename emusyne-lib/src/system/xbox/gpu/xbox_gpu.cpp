@@ -119,7 +119,7 @@ void GPU_PORT::bind() {
     p.fence_work_end = [](void *b, u64 began) { static_cast<core *>(b)->dynamic_charge(began); };
 #if XBOX_BOOT_DIAG
     p.method_observed = [](void *b, u32 subchannel, u32 method, u32 parameter, bool implemented) {
-        const auto &sf = static_cast<core *>(b)->gpu.pgraph.surface;
+        const auto &surface = static_cast<core *>(b)->gpu.pgraph.surface;
         if (method == 0x0214) {
             static std::array<u32, 32> seen_zeta{};
             bool seen = false;
@@ -129,7 +129,7 @@ void GPU_PORT::bind() {
             }
             if (!seen) for (u32 &value : seen_zeta) if (!value) {
                 value = parameter;
-                std::printf("PG_ZETA_BIND off=%08x color=%08x fmt=%08x pitch=%u/%u clip=%ux%u\n", parameter, sf.color_offset, sf.format, sf.pitch, sf.zeta_pitch, sf.clip_w, sf.clip_h);
+                std::printf("PG_ZETA_BIND off=%08x color=%08x fmt=%08x pitch=%u/%u clip=%ux%u\n", parameter, surface.color_offset, surface.format, surface.pitch, surface.zeta_pitch, surface.clip_w, surface.clip_h);
                 break;
             }
         }

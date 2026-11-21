@@ -25,13 +25,13 @@ work_counts FRAME_STATS::take_work_counts() const {
         for (u64 n : dsp->host_accesses) w.apu_accesses += n;
 #endif
         if (!dsp->jit) continue;
-        const auto &j = dsp->jit->stats;
-        w.dsp_compile_ns += j.compile_ns - j.background_ns;
-        w.dsp_background_ns += j.background_ns;
-        w.dsp_regions += j.regions;
-        w.dsp_aside += j.invalidations;
-        w.dsp_revived += j.revived;
-        w.dsp_misses += j.misses;
+        const auto &stats = dsp->jit->stats;
+        w.dsp_compile_ns += stats.compile_ns - stats.background_ns;
+        w.dsp_background_ns += stats.background_ns;
+        w.dsp_regions += stats.regions;
+        w.dsp_aside += stats.invalidations;
+        w.dsp_revived += stats.revived;
+        w.dsp_misses += stats.misses;
     }
     w.para_compiles = bus->cpu.native_debug().para_compiles;
     const auto &r = jsm::render_census;
@@ -159,7 +159,7 @@ void FRAME_STATS::write_csv() {
     const f64 ticks_ms = ns > first_ns && ticks > first_ticks ? static_cast<f64>(ticks - first_ticks) / (static_cast<f64>(ns - first_ns) / 1e6) : 0.0;
     for (; written < published; ++written) {
         const auto &r = ring[written % ring_size];
-        const f64 c = r.cycles ? static_cast<f64>(r.cycles) : 1.0;
+        const f64 cycles = r.cycles ? static_cast<f64>(r.cycles) : 1.0;
         const auto &w = r.work;
         // The APU window's accesses, the GPU's register time and the texture decodes are counted with
         // EMUSYNE_XBOX_DIAG only.
@@ -174,7 +174,7 @@ void FRAME_STATS::write_csv() {
         std::fprintf(csv, "%llu,%s,%llu,%llu,%llu,%.1f,%.1f,%.1f,%.1f,%llu,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,%llu,%s,%llu,%llu,%.2f,%llu,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%llu,%llu,%llu,%s,%s,%s,%.2f,%.2f,%s,%.2f,%.2f,%llu\n",
                      static_cast<unsigned long long>(r.frame),
                      modes[r.mode], static_cast<unsigned long long>(r.board_ns), static_cast<unsigned long long>(r.run_ns),
-                     static_cast<unsigned long long>(r.cycles), r.mhz(), 100.0 * r.idle / c, 100.0 * r.wait / c, 100.0 * r.fence / c,
+                     static_cast<unsigned long long>(r.cycles), r.mhz(), 100.0 * r.idle / cycles, 100.0 * r.wait / cycles, 100.0 * r.fence / cycles,
                      static_cast<unsigned long long>(r.flips), ticks_ms ? static_cast<f64>(w.dsp_ticks) / ticks_ms : 0.0, w.dsp_compile_ns / 1e6,
                      w.dsp_background_ns / 1e6,
                      static_cast<unsigned long long>(w.dsp_regions), static_cast<unsigned long long>(w.dsp_aside), static_cast<unsigned long long>(w.dsp_revived),

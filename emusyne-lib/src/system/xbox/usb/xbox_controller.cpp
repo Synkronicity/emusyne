@@ -7,33 +7,33 @@ controller::controller(u32 instance) {
     hid.init(HID_CONTROLLER, false, false, true, true);
     std::snprintf(hid.controller.name, sizeof hid.controller.name, "Xbox Controller");
     hid.id = instance;
-    auto *c = &hid.controller;
-    pio_new_button(c, "up", DBCID_co_up);
-    pio_new_button(c, "down", DBCID_co_down);
-    pio_new_button(c, "left", DBCID_co_left);
-    pio_new_button(c, "right", DBCID_co_right);
-    pio_new_button(c, "start", DBCID_co_start);
-    pio_new_button(c, "back", DBCID_co_select);
-    pio_new_button(c, "left_stick", DBCID_co_stick_left);
-    pio_new_button(c, "right_stick", DBCID_co_stick_right);
-    pio_new_button(c, "a", DBCID_co_face_south);
-    pio_new_button(c, "b", DBCID_co_face_east);
-    pio_new_button(c, "x", DBCID_co_face_west);
-    pio_new_button(c, "y", DBCID_co_face_north);
-    pio_new_button(c, "black", DBCID_co_fire6);
-    pio_new_button(c, "white", DBCID_co_fire5);
+    auto *controls = &hid.controller;
+    pio_new_button(controls, "up", DBCID_co_up);
+    pio_new_button(controls, "down", DBCID_co_down);
+    pio_new_button(controls, "left", DBCID_co_left);
+    pio_new_button(controls, "right", DBCID_co_right);
+    pio_new_button(controls, "start", DBCID_co_start);
+    pio_new_button(controls, "back", DBCID_co_select);
+    pio_new_button(controls, "left_stick", DBCID_co_stick_left);
+    pio_new_button(controls, "right_stick", DBCID_co_stick_right);
+    pio_new_button(controls, "a", DBCID_co_face_south);
+    pio_new_button(controls, "b", DBCID_co_face_east);
+    pio_new_button(controls, "x", DBCID_co_face_west);
+    pio_new_button(controls, "y", DBCID_co_face_north);
+    pio_new_button(controls, "black", DBCID_co_fire6);
+    pio_new_button(controls, "white", DBCID_co_fire5);
     for (const char *name : {"left_stick_x", "left_stick_y", "right_stick_x", "right_stick_y", "left_trigger", "right_trigger"}) {
-        auto &axis = c->analog_axes.emplace_back();
+        auto &axis = controls->analog_axes.emplace_back();
         std::snprintf(axis.name, sizeof axis.name, "%s", name);
-        axis.id = static_cast<u32>(c->analog_axes.size() - 1);
+        axis.id = static_cast<u32>(controls->analog_axes.size() - 1);
         axis.max = 65535;
         axis.neutral = axis.id < 4 ? 32768 : 0;
         axis.value = axis.physical_value = axis.virtual_value = axis.neutral;
     }
-    pio_bind_buttons(*c, pad.buttons, {"up", "down", "left", "right", "start", "back", "left_stick", "right_stick",
+    pio_bind_buttons(*controls, pad.buttons, {"up", "down", "left", "right", "start", "back", "left_stick", "right_stick",
                                      "a", "b", "x", "y", "black", "white"});
-    for (auto &axis : c->analog_axes) pad.axes.push_back(&axis);
-    pad.host = c;
+    for (auto &axis : controls->analog_axes) pad.axes.push_back(&axis);
+    pad.host = controls;
     hub.owner = this;
     hub.attach(1, &pad);
     slot_ports = {expansion_slot{this, 0}, expansion_slot{this, 1}};
@@ -127,14 +127,14 @@ void release_controller(void *, void *device) {
 }
 
 void power_on_controller(void *device) {
-    auto &c = *static_cast<controller *>(device);
-    c.hid.enabled = c.hid.connected;
+    auto &pad_device = *static_cast<controller *>(device);
+    pad_device.hid.enabled = pad_device.hid.connected;
 }
 
 void power_off_controller(void *device) {
-    auto &c = *static_cast<controller *>(device);
-    c.hub.bus_reset();
-    c.hid.enabled = false;
+    auto &pad_device = *static_cast<controller *>(device);
+    pad_device.hub.bus_reset();
+    pad_device.hid.enabled = false;
 }
 
 attachment_endpoint_binding bind_controller_endpoint(void *device) {
@@ -143,8 +143,8 @@ attachment_endpoint_binding bind_controller_endpoint(void *device) {
 
 attachment_port_binding bind_controller_slot(void *device, catalog_id port_id) {
     static constexpr attachment_port_operations operations{.attach = attach_unit, .detach = detach_unit};
-    auto &c = *static_cast<controller *>(device);
-    expansion_slot *slot = port_id == catalog_id{"slot.1"} ? &c.slot_ports[0] : port_id == catalog_id{"slot.2"} ? &c.slot_ports[1] : nullptr;
+    auto &pad_device = *static_cast<controller *>(device);
+    expansion_slot *slot = port_id == catalog_id{"slot.1"} ? &pad_device.slot_ports[0] : port_id == catalog_id{"slot.2"} ? &pad_device.slot_ports[1] : nullptr;
     return {.object = slot, .operations = slot ? &operations : nullptr};
 }
 

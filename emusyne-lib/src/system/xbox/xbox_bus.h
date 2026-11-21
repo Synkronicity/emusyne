@@ -549,11 +549,11 @@ struct core final : jsm_system {
     std::vector<u64> pending_cpu_pages;
     u32 pending_read_begin{}, pending_read_end{};
     std::vector<u64> pending_read_pages, pending_read_previous;
-    [[nodiscard]] bool pending_read(u32 p, u32 n) const {
-        if (p >= pending_read_end || p + n <= pending_read_begin) return false;
-        const u32 last = std::min<u32>((std::min(p + n, pending_read_end) - 1) >> 12,
+    [[nodiscard]] bool pending_read(u32 physical, u32 bytes) const {
+        if (physical >= pending_read_end || physical + bytes <= pending_read_begin) return false;
+        const u32 last = std::min<u32>((std::min(physical + bytes, pending_read_end) - 1) >> 12,
                                        static_cast<u32>(pending_read_pages.size() * 64 - 1));
-        for (u32 page = std::max(p, pending_read_begin) >> 12; page <= last; ++page)
+        for (u32 page = std::max(physical, pending_read_begin) >> 12; page <= last; ++page)
             if ((pending_read_pages[page >> 6] >> (page & 63)) & 1) return true;
         return false;
     }

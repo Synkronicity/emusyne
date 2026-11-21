@@ -89,22 +89,22 @@ bool core::write_reset(u32 value) {
 
 bool core::read_fifo(u32 offset, u32 &value) const {
     if ((offset & 3) || offset >= 0x60) return false;
-    const auto &f = fifos[offset / 16];
+    const auto &fifo = fifos[offset / 16];
     switch (offset & 15) {
-        case 0: value = f.base; return true;
-        case 4: value = f.end; return true;
-        case 8: value = f.current; return true;
+        case 0: value = fifo.base; return true;
+        case 4: value = fifo.end; return true;
+        case 8: value = fifo.current; return true;
         default: return false;
     }
 }
 
 bool core::write_fifo(u32 offset, u32 value) {
     if ((offset & 3) || offset >= 0x60) return false;
-    auto &f = fifos[offset / 16];
+    auto &fifo = fifos[offset / 16];
     switch (offset & 15) {
-        case 0: f.base = value & 0xffff00; return true;
-        case 4: f.end = value & 0xffff00; return true;
-        case 8: f.current = value & 0xfffffc; return true;
+        case 0: fifo.base = value & 0xffff00; return true;
+        case 4: fifo.end = value & 0xffff00; return true;
+        case 8: fifo.current = value & 0xfffffc; return true;
         default: return false;
     }
 }

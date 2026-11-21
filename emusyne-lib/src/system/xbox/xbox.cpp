@@ -74,13 +74,13 @@ core::core(const system_config &config) : ram(ram_size),
     };
     if (console_diagnostics)
         cpu.guest_exception = [](void *p, u8 vector, i32 err, u32 eip, u32 cr2) {
-            auto &g = static_cast<core *>(p)->diagnostics.guest_exceptions;
+            auto &exceptions = static_cast<core *>(p)->diagnostics.guest_exceptions;
             if (vector == 7) {
-                ++g.lazy_x87;
+                ++exceptions.lazy_x87;
                 return;
             }
-            if (g.count < g.notes.size()) g.notes[g.count] = {static_cast<core *>(p)->frames, eip, cr2, err, vector};
-            ++g.count;
+            if (exceptions.count < exceptions.notes.size()) exceptions.notes[exceptions.count] = {static_cast<core *>(p)->frames, eip, cr2, err, vector};
+            ++exceptions.count;
         };
     if (!cpu.configure_cached_block_clock(cpu_tick_hz)) std::abort();
     // Its kernel boots on a limited CS.
