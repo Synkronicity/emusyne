@@ -1,6 +1,6 @@
 #pragma once
 #include "helpers/int.h"
-#include "voice_methods.h"
+#include "voice/voice_methods.h"
 #include <array>
 
 namespace XBOX::APU::FE {

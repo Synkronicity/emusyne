@@ -1,4 +1,4 @@
-#include "../xbox_bus.h"
+#include "../../xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
 #include <algorithm>
 #include <cstdio>
