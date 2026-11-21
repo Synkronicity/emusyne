@@ -40,6 +40,7 @@ struct gensched_item {
 
 struct core : jsm_system {
     explicit core(jsm::systems in_kind);
+    ~core() override;
     Z80::core z80{false};
 M68x::core<M68K_M68000> m68k{true};
     CLOCK clock;

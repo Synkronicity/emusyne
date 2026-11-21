@@ -8,4 +8,3 @@ namespace genesis {
 }
 
 jsm_system *genesis_new(jsm::systems kind);
-void genesis_delete(jsm_system* system);

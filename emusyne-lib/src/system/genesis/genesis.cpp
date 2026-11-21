@@ -25,13 +25,6 @@ jsm_system *genesis_new(jsm::systems kind)
     return new genesis::core(kind);
 }
 
-void genesis_delete(jsm_system *sys) {
-    auto *th = dynamic_cast<genesis::core *>(sys);
-    if (th->pios.cartridge.cartridge_port.unload_cart)
-        th->pios.cartridge.cartridge_port.unload_cart(sys);
-    delete th->mars;
-}
-
 namespace genesis {
 u32 read_trace_z80(void *ptr, u32 addr) {
     auto *th = static_cast<core *>(ptr);
@@ -395,6 +388,11 @@ core::core(jsm::systems in_kind) :
     }
 
     register_scheduler_callbacks();
+}
+
+core::~core()
+{
+    delete mars;
 }
 
 void core::load_symbols() {
