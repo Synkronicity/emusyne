@@ -47,9 +47,9 @@ void core::disable_tracing()
 void core::play()
 {
     holly.cur_output = static_cast<u32 *>(holly.display->output[0]);
-    ensure_flash_bound();
+    flash.ensure_bound();
     sync_rtc();
-    fixup_flash();
+    flash.fixup();
 }
 
 void core::pause()
@@ -89,9 +89,9 @@ void core::reset()
     scheduler.clear();
     master_cycles = 0;
 
-    ensure_flash_bound();
+    flash.ensure_bound();
     sync_rtc();
-    fixup_flash();
+    flash.fixup();
 
     schedule_frame(0, true);
 
@@ -174,7 +174,7 @@ u32 core::finish_frame()
     u64 dbg_sh4_before = master_cycles;
     u64 dbg_arm_before = AICA::g_aica_arm_ins;
 #endif
-    ensure_flash_bound();
+    flash.ensure_bound();
     sync_rtc();
     aica.compile_dsp_if_pending();
     // MoltenVK/Metal flips FTZ.

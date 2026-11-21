@@ -16,6 +16,7 @@
 #include "holly/dc_system_bus.h"
 #include "helpers/better_irq_multiplexer.h"
 #include "dc_gdrom.h"
+#include "dc_flash.h"
 #include "dc_g1.h"
 #include "dc_g2.h"
 #include "aica/dc_aica.h"
@@ -114,22 +115,13 @@ struct core : jsm_system {
     struct {
         u64 frame_start_cycle{};
     } clock{};
-    struct {
-        simplebuf8 buf{};
-        u32 state{}; // AMD/JEDEC write command FSM
-    } flash{};
-    u8 *flash_mem{};
-    void write_flash(u32 addr, u8 val);
-    void ensure_flash_bound();
+    FLASH flash{this};
 
     bool rtc_seeded{};
     u32 rtc_base{};
     void sync_rtc();
     rtc_datetime rtc_seed_datetime();
     void sync_aica_rtc();
-
-    bool flash_fixed{};
-    void fixup_flash();
 
     void set_audio_ring(audio_output_ring *ring) final;
     void audio_rings_ready() final;
@@ -186,7 +178,6 @@ private:
 
 
 public:
-    u64 read_flash(u32 addr, u8 sz);
     DBG_START
         cvec_ptr<debugger_view> console_view{};
         DBG_LOG_VIEW_SIMPLE
@@ -234,7 +225,7 @@ public:
     bool get_current_rtc_epoch(i64 &epoch_out) final;
     bool set_current_rtc_epoch(i64 epoch) final;
     bool set_current_rtc_local(i64 local_seconds) final;
-    void persistent_stores_bound() final { ensure_flash_bound(); fixup_flash(); }
+    void persistent_stores_bound() final { flash.ensure_bound(); flash.fixup(); }
     void setup_debugger_interface(debugger_interface &intf) final;
     void sideload(multi_file_set& mfs) final;
 

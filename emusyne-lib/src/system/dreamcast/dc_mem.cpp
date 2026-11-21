@@ -84,12 +84,12 @@ WFUNC(bios) {} // BIOS is read-only; guest writes are dropped
 
 RFUNC(flash) {
     auto *th = static_cast<core *>(ptr);
-    return th->read_flash(addr, sz);
+    return th->flash.read(addr, sz);
 }
 
 WFUNC(flash) {
     *s = true;
-    static_cast<core *>(ptr)->write_flash(addr, static_cast<u8>(val));
+    static_cast<core *>(ptr)->flash.write(addr, static_cast<u8>(val));
 }
 
 RFUNC(io) {
