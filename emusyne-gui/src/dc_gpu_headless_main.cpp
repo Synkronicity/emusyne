@@ -66,7 +66,8 @@ bool ends_with_ci(const std::string &s, const char *suf) {
 void mfs_add_gdi(multi_file_set *mfs, const std::string &path) {
     namespace fs = std::filesystem;
     fs::path fp = path;
-    std::string dir = fp.parent_path().string(); if (dir.empty()) dir = ".";
+    std::string dir = fp.parent_path().string();
+    if (dir.empty()) dir = ".";
     mfs->clear();
     mfs->add(fp.filename().string().c_str(), dir.c_str());
     if (mfs->files.empty() || mfs->files[0].buf.size == 0) return;
@@ -77,12 +78,18 @@ void mfs_add_gdi(multi_file_set *mfs, const std::string &path) {
         while (p < end && (*p == '\n' || *p == '\r')) p++;
         if (p >= end) return false;
         size_t i = 0;
-        while (p < end && *p != '\n' && *p != '\r') { if (i + 1 < sizeof line) line[i++] = *p; p++; }
-        line[i] = 0; return true;
+        while (p < end && *p != '\n' && *p != '\r') {
+            if (i + 1 < sizeof line) line[i++] = *p;
+            p++;
+        }
+        line[i] = 0;
+        return true;
     };
     while (next()) {
         if (!line[0]) continue;
-        char fn[256] = {0}; i32 a, b, c; u32 u;
+        char fn[256] = {0};
+        i32 a, b, c;
+        u32 u;
         if (sscanf(line, "%d %u %d %d %255s %u", &a, &u, &b, &c, fn, &u) == 6) mfs->add(fn, dir.c_str());
     }
 }
@@ -91,7 +98,8 @@ void mfs_add_gdi(multi_file_set *mfs, const std::string &path) {
 void mfs_add_cue(multi_file_set *mfs, const std::string &path) {
     namespace fs = std::filesystem;
     fs::path fp = path;
-    std::string dir = fp.parent_path().string(); if (dir.empty()) dir = ".";
+    std::string dir = fp.parent_path().string();
+    if (dir.empty()) dir = ".";
     mfs->clear();
     mfs->add(fp.filename().string().c_str(), dir.c_str());
     if (mfs->files.empty() || mfs->files[0].buf.size == 0) return;
@@ -103,8 +111,12 @@ void mfs_add_cue(multi_file_set *mfs, const std::string &path) {
         if (p >= end) return false;
         while (p < end && (*p == ' ' || *p == '\t')) p++;
         size_t i = 0;
-        while (p < end && *p != '\n' && *p != '\r') { if (i + 1 < sizeof line) line[i++] = *p; p++; }
-        line[i] = 0; return true;
+        while (p < end && *p != '\n' && *p != '\r') {
+            if (i + 1 < sizeof line) line[i++] = *p;
+            p++;
+        }
+        line[i] = 0;
+        return true;
     };
     while (next()) {
         if (!line[0]) continue;
@@ -130,8 +142,10 @@ persistent_store *pio_store(physical_io_device &pio) {
 void ready_store(persistent_store &ps, const std::string &path) {
     if (!ps.requested_size || ps.ready_to_use) return;
     ps.data = malloc(ps.requested_size);
-    if (FILE *f = fopen(path.c_str(), "rb")) { [[maybe_unused]] size_t n = fread(ps.data, 1, ps.requested_size, f); fclose(f); }
-    else {
+    if (FILE *f = fopen(path.c_str(), "rb")) {
+        [[maybe_unused]] size_t n = fread(ps.data, 1, ps.requested_size, f);
+        fclose(f);
+    } else {
         memset(ps.data, ps.fill_value, ps.requested_size);
         if (ps.init_data && ps.init_data_size)
             memcpy(ps.data, ps.init_data, ps.init_data_size < ps.requested_size ? ps.init_data_size : ps.requested_size);
@@ -152,7 +166,10 @@ void present_dims(physical_io_device *disp, u32 &w, u32 &h) {
             h = p.rows.visible ? p.rows.visible : p.rows.max_visible;
         }
     }
-    if (!w || !h) { w = 640; h = 480; }
+    if (!w || !h) {
+        w = 640;
+        h = 480;
+    }
     if (w > 640) w = 640;
     if (h > 480) h = 480;
 }
@@ -205,32 +222,56 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
     std::vector<input_window> inputs;
     std::vector<std::pair<std::string, i32>> options;
     bool hw_every = false;
-    std::string replay_file; i64 rtc_epoch = -1;
+    std::string replay_file;
+    i64 rtc_epoch = -1;
     std::vector<std::pair<u64, i64>> rtc_sched;
     for (i32 i = 1; i < argc; i++) {
         std::string a = argv[i];
-        auto next = [&](const char *w) { if (i + 1 >= argc) { printf("missing value for %s\n", w); exit(1); } return std::string(argv[++i]); };
+        auto next = [&](const char *w) {
+            if (i + 1 >= argc) {
+                printf("missing value for %s\n", w);
+                exit(1);
+            }
+            return std::string(argv[++i]);
+        };
         if (a == "--bios") bios = next("--bios");
-        else if (a == "--bench-from") { gpu_bench_from = strtoull(next("--bench-from").c_str(), nullptr, 10); benchmark = true; }
-        else if (a == "--vk-validation") vk_validation = true;
+        else if (a == "--bench-from") {
+            gpu_bench_from = strtoull(next("--bench-from").c_str(), nullptr, 10);
+            benchmark = true;
+        } else if (a == "--vk-validation") vk_validation = true;
         else if (a == "--frames") frames = strtoull(next("--frames").c_str(), nullptr, 10);
         else if (a == "--out") outp = next("--out");
         else if (a == "--shot") shots.push_back(strtoull(next("--shot").c_str(), nullptr, 10));
-        else if (a == "--press") { std::string s = next("--press"); size_t c1 = s.find(':'), c2 = s.find(':', c1 + 1);
-            if (c1 != std::string::npos && c2 != std::string::npos) { input_window w; w.button = s.substr(0, c1);
+        else if (a == "--press") {
+            std::string s = next("--press");
+            size_t c1 = s.find(':'), c2 = s.find(':', c1 + 1);
+            if (c1 != std::string::npos && c2 != std::string::npos) {
+                input_window w;
+                w.button = s.substr(0, c1);
                 w.start = strtoull(s.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 10);
-                w.end = strtoull(s.substr(c2 + 1).c_str(), nullptr, 10); inputs.push_back(w); } }
+                w.end = strtoull(s.substr(c2 + 1).c_str(), nullptr, 10);
+                inputs.push_back(w);
+            }
+        }
         else if (a == "--clock") clock_pct = atof(next("--clock").c_str());
         else if (a == "--saves") saves_base = next("--saves");
-        else if (a == "--option") { std::string kv = next("--option"); size_t eq = kv.find('=');
+        else if (a == "--option") {
+            std::string kv = next("--option");
+            size_t eq = kv.find('=');
             if (eq != std::string::npos) options.emplace_back(kv.substr(0, eq), atoi(kv.substr(eq + 1).c_str()));
-            else printf("bad --option (want key=value)\n"); }
+            else printf("bad --option (want key=value)\n");
+        }
         else if (a == "--hw-every" || a == "--hw-render") hw_every = true;
-        else if (a == "--chd-mode") { std::string m = next("--chd-mode");
+        else if (a == "--chd-mode") {
+            std::string m = next("--chd-mode");
             const i32 mode = m == "ram" ? CHD_TO_RAM : m == "disc" ? CHD_TO_DISC : m == "async"                                     ? CHD_ASYNC
                            : m == "stream"                                    ? CHD_STREAM : -1;
-            if (mode < 0) { printf("--chd-mode expects ram|disc|async|stream\n"); return 1; }
-            options.emplace_back("chd_mode", mode); }
+            if (mode < 0) {
+                printf("--chd-mode expects ram|disc|async|stream\n");
+                return 1;
+            }
+            options.emplace_back("chd_mode", mode);
+        }
         else if (a == "--replay") replay_file = next("--replay");
         else if (a == "--rtc") rtc_epoch = strtoll(next("--rtc").c_str(), nullptr, 10);
         else if (a == "dreamcast.retail")
@@ -266,29 +307,42 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         }
         if (rtc_epoch < 0 && replay_header.rtc_epoch >= 0)
             rtc_epoch = replay_header.rtc_epoch;
-        u64 fr = 0; i64 last_rtc = -2;
+        u64 fr = 0;
+        i64 last_rtc = -2;
         for (auto &ln : body) {
             if (ln.kind != IRLK_input) {
                 topology_events.emplace_back(fr, ln);
                 continue;
             }
-            u64 a0 = fr, b0 = fr + (ln.nframes ? ln.nframes : 1) - 1; fr = b0 + 1;
-            if (ln.rtc_epoch >= 0 && ln.rtc_epoch != last_rtc) { rtc_sched.emplace_back(a0, ln.rtc_epoch); last_rtc = ln.rtc_epoch; }
+            u64 a0 = fr, b0 = fr + (ln.nframes ? ln.nframes : 1) - 1;
+            fr = b0 + 1;
+            if (ln.rtc_epoch >= 0 && ln.rtc_epoch != last_rtc) {
+                rtc_sched.emplace_back(a0, ln.rtc_epoch);
+                last_rtc = ln.rtc_epoch;
+            }
             if (ln.spec == "-" || ln.spec.empty()) continue;
             if (ln.spec.find('|') != std::string::npos || ln.spec.rfind("touch", 0) == 0) continue;
-            std::string tok; std::stringstream ss(ln.spec);
+            std::string tok;
+            std::stringstream ss(ln.spec);
             while (std::getline(ss, tok, ',')) {
-                input_window w; w.start = a0; w.end = b0;
+                input_window w;
+                w.start = a0;
+                w.end = b0;
                 size_t eq = tok.find('=');
-                if (eq != std::string::npos) { w.button = tok.substr(0, eq); w.analog_raw = static_cast<i32>(strtol(tok.c_str() + eq + 1, nullptr, 0)); }
-                else w.button = tok;
+                if (eq != std::string::npos) {
+                    w.button = tok.substr(0, eq);
+                    w.analog_raw = static_cast<i32>(strtol(tok.c_str() + eq + 1, nullptr, 0));
+                } else w.button = tok;
                 inputs.push_back(w);
             }
         }
         if (frames == 200) frames = fr;
         printf("--replay: %s -> %zu windows, %llu frames, rtc %lld\n", replay_file.c_str(), inputs.size(), static_cast<unsigned long long>(fr), static_cast<long long>(rtc_epoch));
     }
-    if (rom.empty()) { printf("usage: emusyne-gpu-headless <disc.gdi|.chd> [--bios dir] [--frames N] [--shot F]... [--replay f.einp] [--rtc epoch] [--hw-every] [--bench-from F] [--vk-validation] [--option key=value]\n"); return 1; }
+    if (rom.empty()) {
+        printf("usage: emusyne-gpu-headless <disc.gdi|.chd> [--bios dir] [--frames N] [--shot F]... [--replay f.einp] [--rtc epoch] [--hw-every] [--bench-from F] [--vk-validation] [--option key=value]\n");
+        return 1;
+    }
     if (shots.empty()) shots.push_back(frames - 1);
 
     if (!has_replay) {
@@ -321,14 +375,21 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         }
     }
 
-    audio_output_ring ring; ring.init(1 << 15);
+    audio_output_ring ring;
+    ring.init(1 << 15);
     if (physical_io_device *achan = find_io(*machine->devices, HID_AUDIO_CHANNEL))
         achan->audio_channel.ring = &ring;
     if (sys->has.set_audio_ring) sys->set_audio_ring(&ring);
     sys->audio_rings_ready();
-    debugger_interface dbgr; sys->setup_debugger_interface(dbgr);
+    debugger_interface dbgr;
+    sys->setup_debugger_interface(dbgr);
 
-    { multi_file_set b; b.add("dc_boot.bin", bios.c_str()); b.add("dc_flash.bin", bios.c_str()); sys->load_BIOS(b); }
+    {
+        multi_file_set b;
+        b.add("dc_boot.bin", bios.c_str());
+        b.add("dc_flash.bin", bios.c_str());
+        sys->load_BIOS(b);
+    }
 
     multi_file_set mfs;
     mfs.chd_mode = static_cast<CHD_LOAD_MODE>(dreamcast_option_value(options, "chd_mode"));
@@ -339,9 +400,17 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
     else if (ends_with_ci(rom, ".cue")) mfs_add_cue(&mfs, rom);
     else if (ends_with_ci(rom, ".chd"))
         chd_loaded = mfs_add_chd_path(&mfs, rom.c_str(), mfs.chd_mode == CHD_ASYNC ? &disc_async : nullptr);
-    else { std::filesystem::path fp = rom; std::string dir = fp.parent_path().string(); if (dir.empty()) dir = ".";
-           mfs.clear(); mfs.add(fp.filename().string().c_str(), dir.c_str()); }
-    if (!chd_loaded && mfs.files.empty() && !mfs.has_disc_image) { printf("failed to load disc %s\n", rom.c_str()); return 1; }
+    else {
+        std::filesystem::path fp = rom;
+        std::string dir = fp.parent_path().string();
+        if (dir.empty()) dir = ".";
+        mfs.clear();
+        mfs.add(fp.filename().string().c_str(), dir.c_str());
+    }
+    if (!chd_loaded && mfs.files.empty() && !mfs.has_disc_image) {
+        printf("failed to load disc %s\n", rom.c_str());
+        return 1;
+    }
 
     if (physical_io_device *disc = find_io(*machine->devices, HID_DISC_DRIVE)) {
         if (disc->disc_drive.open_drive) disc->disc_drive.open_drive(sys);
@@ -358,7 +427,8 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
             std::string path;
             if (!saves_base.empty() && jsm_memcard::core_dir(sys->kind)) {
                 std::string dir = saves_base + "/" + jsm_memcard::core_dir(sys->kind);
-                std::error_code ec; std::filesystem::create_directories(dir, ec);
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
                 bool per_game = pio->removable_storage.per_game_capable
                     && dreamcast_option_value(options, "vmu_a1_per_game") != 0;
                 std::string game = std::filesystem::path(rom).stem().string();
@@ -412,24 +482,39 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         config.full_fb = dreamcast_option_value(options, "full_fb") != 0;
         if (const char *size = test_env("DC_RENDER_SIZE")) {
             u32 w = 0, h = 0;
-            if (sscanf(size, "%ux%u", &w, &h) == 2 && w && h) { config.width = w; config.height = h; }
+            if (sscanf(size, "%ux%u", &w, &h) == 2 && w && h) {
+                config.width = w;
+                config.height = h;
+            }
         }
         host.configure(config);
-        if (!host.attach(dc->holly)) { printf("no host renderer\n"); return 1; }
+        if (!host.attach(dc->holly)) {
+            printf("no host renderer\n");
+            return 1;
+        }
     }
 
     physical_io_device *pad = find_io(*machine->devices, HID_CONTROLLER);
     physical_io_device *disp = find_io(*machine->devices, HID_DISPLAY);
-    if (!disp) { printf("no display device\n"); return 1; }
+    if (!disp) {
+        printf("no display device\n");
+        return 1;
+    }
 
     std::vector<u8> sw(static_cast<size_t>(640) * 480 * 4);
     std::vector<u32> hwpx(static_cast<size_t>(640) * 480);
 
-    auto want_shot = [&](u64 f) { for (u64 s : shots) if (s == f) return true; return false; };
+    auto want_shot = [&](u64 f) {
+        for (u64 s : shots) if (s == f) return true;
+        return false;
+    };
 
     i64 rtc_asserted = -2;
-    std::chrono::steady_clock::time_point gb_t0; u64 gb_mc0 = 0; bool gb_started = false;
-    dc_host_renderer::totals gb_counts{}; u64 gb_busy0 = 0;
+    std::chrono::steady_clock::time_point gb_t0;
+    u64 gb_mc0 = 0;
+    bool gb_started = false;
+    dc_host_renderer::totals gb_counts{};
+    u64 gb_busy0 = 0;
 
     bool failed = false;
     for (u64 f = 0; f < frames; f++) {
@@ -447,12 +532,24 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         }
         apply_inputs(pad, inputs, f);
         if (!rtc_sched.empty()) {
-            i64 e = -1; for (auto &cp : rtc_sched) { if (cp.first <= f) e = cp.second; else break; }
-            if (e >= 0) { dc->set_current_rtc_epoch(e); rtc_asserted = e; }
+            i64 e = -1;
+            for (auto &cp : rtc_sched) {
+                if (cp.first <= f) e = cp.second;
+                else break;
+            }
+            if (e >= 0) {
+                dc->set_current_rtc_epoch(e);
+                rtc_asserted = e;
+            }
         }
         if (benchmark && f == gpu_bench_from) {
-            gb_t0 = std::chrono::steady_clock::now(); gb_mc0 = dc->master_cycles; gb_started = true;
-            if (hw) { gb_counts = host.counts(); gb_busy0 = host.render_busy_ns(); }
+            gb_t0 = std::chrono::steady_clock::now();
+            gb_mc0 = dc->master_cycles;
+            gb_started = true;
+            if (hw) {
+                gb_counts = host.counts();
+                gb_busy0 = host.render_busy_ns();
+            }
         }
         const bool shot = want_shot(f);
         if (hw) host.want_scanout.store(shot, std::memory_order_relaxed);
@@ -482,8 +579,10 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
                    static_cast<unsigned long long>(c.dropped), static_cast<unsigned long long>(c.views), static_cast<unsigned long long>(c.pages));
         }
 
-        u32 w = 0, h = 0; present_dims(disp, w, h);
-        u32 oc = 0, orr = 0; bool uv = false;
+        u32 w = 0, h = 0;
+        present_dims(disp, w, h);
+        u32 oc = 0, orr = 0;
+        bool uv = false;
         jsm_present(sys, jsm::systems::DREAMCAST, *disp, sw.data(), 0, 0, w, h, nullptr, oc, orr, uv);
         snprintf(path, sizeof(path), "%s_sw_f%05llu.png", outp.c_str(), static_cast<unsigned long long>(f));
         stbi_write_png(path, static_cast<i32>(w), static_cast<i32>(h), 4, sw.data(), static_cast<i32>(w * 4));
@@ -491,7 +590,8 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
     }
 
     if (hw) host.settle();
-    if (gb_started) { f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - gb_t0).count();
+    if (gb_started) {
+        f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - gb_t0).count();
         f64 eq = ms > 0 ? static_cast<f64>(dc->master_cycles - gb_mc0) / (ms / 1000.0) / 1e6 : 0.0;
         printf("[gpu-bench] frames %llu..%llu  eq %.1f MHz  (wall %.1f ms, %llu cyc)\n",
                static_cast<unsigned long long>(gpu_bench_from), static_cast<unsigned long long>(frames), eq, ms, static_cast<unsigned long long>(dc->master_cycles - gb_mc0));
@@ -506,7 +606,8 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
                    static_cast<unsigned long long>(c.stores - gb_counts.stores), static_cast<unsigned long long>(c.touches - gb_counts.touches),
                    static_cast<unsigned long long>(c.dropped - gb_counts.dropped), static_cast<unsigned long long>(c.views - gb_counts.views),
                    static_cast<unsigned long long>(c.pages - gb_counts.pages));
-        } }
+        }
+    }
     if (hw) host.detach();
     if (el1) {
         if (!el1::shutdown()) failed = true;

@@ -153,7 +153,10 @@ bool prepare_dc_memory() {
     if (!state.mmu_pool) {
         const size_t pool_bytes = el1_mmu_slots * el1_mmu_slot_bytes;
         void *pool = ::mmap(nullptr, pool_bytes, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        if (pool == MAP_FAILED) { std::perror("[el1-dc] reserve MMU window pool"); return false; }
+        if (pool == MAP_FAILED) {
+            std::perror("[el1-dc] reserve MMU window pool");
+            return false;
+        }
         if (!add_resident_memory_window(pool, pool_bytes)) {
             std::fprintf(stderr, "[el1-dc] cannot register MMU window pool %p\n", pool);
             ::munmap(pool, pool_bytes);
