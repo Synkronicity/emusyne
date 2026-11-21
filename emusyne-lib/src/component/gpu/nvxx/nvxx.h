@@ -114,11 +114,11 @@ struct core {
 
     [[nodiscard]] bool pull_job_fence_out_of_reach(const pull_job_fence_t &fence, u32 put, u32 step) const {
         if (!port.lapped_fences_release || !fence.any) return true;
-        const auto &r = push_ring;
-        if (fence.epoch != r.epoch) return false;
-        const u64 lap = r.laps + (put < push_ring_position() ? 1u : 0u);
-        const i64 size = static_cast<i64>(std::max(r.end, put)) - static_cast<i64>(r.start);
-        const i64 reach = std::max(static_cast<i64>(0x20000), 2 * static_cast<i64>(std::max(r.step, step)));
+        const auto &ring = push_ring;
+        if (fence.epoch != ring.epoch) return false;
+        const u64 lap = ring.laps + (put < push_ring_position() ? 1u : 0u);
+        const i64 size = static_cast<i64>(std::max(ring.end, put)) - static_cast<i64>(ring.start);
+        const i64 reach = std::max(static_cast<i64>(0x20000), 2 * static_cast<i64>(std::max(ring.step, step)));
         return (static_cast<i64>(fence.lap) + 1 - static_cast<i64>(lap)) * size + static_cast<i64>(fence.at) - static_cast<i64>(put) >= reach;
     }
 
@@ -459,7 +459,7 @@ private:
     void notify_interrupt(u32 subchannel, u32 method, u32 parameter);
     bool ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine);
     template<bool observed> void puller_method(u32 subchannel, u32 method, u32 parameter);
-    u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n);
+    u32 puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count);
     void software_method(u32 subchannel, u32 method, u32 parameter);
     bool flip_stall_holds(u32 subchannel); // FLIP_STALL on a 3D object with READ == WRITE
     bool renderer_holds(u32 subchannel, u32 method);

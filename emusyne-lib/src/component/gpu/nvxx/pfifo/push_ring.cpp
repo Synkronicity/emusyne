@@ -23,12 +23,12 @@ void core::new_push_ring(u32 get) {
 u32 core::told_get() const {
     const auto &cache = pfifo.cache;
     if (!host.renderer.finished) return cache.dma_get;
-    const auto &r = push_ring;
+    const auto &ring = push_ring;
     for (;;) {
-        const bool left = __atomic_load_n(&r.outside, __ATOMIC_ACQUIRE);
+        const bool left = __atomic_load_n(&ring.outside, __ATOMIC_ACQUIRE);
         const u32 get = __atomic_load_n(&cache.dma_get, __ATOMIC_ACQUIRE);
-        if (left == __atomic_load_n(&r.outside, __ATOMIC_ACQUIRE))
-            return left ? __atomic_load_n(&r.outside_at, __ATOMIC_ACQUIRE) : get;
+        if (left == __atomic_load_n(&ring.outside, __ATOMIC_ACQUIRE))
+            return left ? __atomic_load_n(&ring.outside_at, __ATOMIC_ACQUIRE) : get;
     }
 }
 
@@ -45,38 +45,38 @@ void core::push_ring_back(u32 at) {
 
 u32 core::push_ring_position() const {
     const auto &cache = pfifo.cache;
-    const auto &r = push_ring;
+    const auto &ring = push_ring;
     if (cache.subroutine & 1) return cache.subroutine & ~3u;
-    return r.wrapped && (cache.dma_get < r.start || cache.dma_get > r.end) ? r.left_at : cache.dma_get;
+    return ring.wrapped && (cache.dma_get < ring.start || cache.dma_get > ring.end) ? ring.left_at : cache.dma_get;
 }
 
 void core::note_push_jump(u32 from, u32 to) {
     // A buffer called from the ring may end in a JUMP back, no RETURN, the game clearing SUBROUTINE
     // itself before its next CALL.
-    auto &r = push_ring;
-    const auto bring_back = [&] { if (to>=r.start && to<=std::max(r.end,r.outside_at+4))push_ring_back(to); };
-    if ((pfifo.cache.subroutine & 1) && r.outside) {
+    auto &ring = push_ring;
+    const auto bring_back = [&] { if (to>=ring.start && to<=std::max(ring.end,ring.outside_at+4))push_ring_back(to); };
+    if ((pfifo.cache.subroutine & 1) && ring.outside) {
         bring_back();
         return;
     }
-    if (!r.wrapped) {
+    if (!ring.wrapped) {
         // TEMP atomics: a job's pusher against the CPU's PUT (pull_job_note_put).
-        const bool put_wrapped = __atomic_load_n(&r.put_wrapped, __ATOMIC_ACQUIRE);
-        const u32 wrap_put = __atomic_load_n(&r.wrap_put, __ATOMIC_ACQUIRE);
+        const bool put_wrapped = __atomic_load_n(&ring.put_wrapped, __ATOMIC_ACQUIRE);
+        const u32 wrap_put = __atomic_load_n(&ring.wrap_put, __ATOMIC_ACQUIRE);
         if (to < from && put_wrapped && wrap_put >= to && wrap_put < from && wrap_put - to < 0x20000u) {
-            r.start = to;
-            r.end = std::max(r.end, from + 4);
-            r.wrapped = true;
-            ++r.laps;
+            ring.start = to;
+            ring.end = std::max(ring.end, from + 4);
+            ring.wrapped = true;
+            ++ring.laps;
         }
-    } else if (to == r.start && to < from) {
-        r.end = std::max(r.end, from + 4);
-        ++r.laps;
-    } else if (from >= r.start && from < r.end && (to < r.start || to > r.end)) {
-        r.left_at = from + 4;
+    } else if (to == ring.start && to < from) {
+        ring.end = std::max(ring.end, from + 4);
+        ++ring.laps;
+    } else if (from >= ring.start && from < ring.end && (to < ring.start || to > ring.end)) {
+        ring.left_at = from + 4;
     }
-    if (r.outside) bring_back();
-    else if (to < r.start || to > std::max(r.end, from)) push_ring_left(from);
+    if (ring.outside) bring_back();
+    else if (to < ring.start || to > std::max(ring.end, from)) push_ring_left(from);
 }
 
 void core::guard_ring_lap(u32 put, bool written) {
@@ -85,21 +85,21 @@ void core::guard_ring_lap(u32 put, bool written) {
 
 void core::guard_ring_lap(u32 put, bool written, u32 last) {
     if (!port.lapped_fences_release) return;
-    auto &r = push_ring;
+    auto &ring = push_ring;
     if (written && put < last) {
-        r.wrap_put = put;
-        r.put_wrapped = true;
+        ring.wrap_put = put;
+        ring.put_wrapped = true;
     }
-    if (r.wrapped && put > last && last >= r.start) r.step = std::max(r.step, put - last);
-    r.end = std::max(r.end, put);
+    if (ring.wrapped && put > last && last >= ring.start) ring.step = std::max(ring.step, put - last);
+    ring.end = std::max(ring.end, put);
     if (completions.empty()) return;
-    const u64 lap = r.laps + (put < push_ring_position() ? 1u : 0u);
-    const i64 size = static_cast<i64>(r.end) - static_cast<i64>(r.start);
-    const i64 reach = std::max(static_cast<i64>(0x20000), 2 * static_cast<i64>(r.step));
+    const u64 lap = ring.laps + (put < push_ring_position() ? 1u : 0u);
+    const i64 size = static_cast<i64>(ring.end) - static_cast<i64>(ring.start);
+    const i64 reach = std::max(static_cast<i64>(0x20000), 2 * static_cast<i64>(ring.step));
     size_t count = 0;
     for (size_t n = 0; n < completions.size(); ++n) {
         const auto &completion = completions[n];
-        if (completion.ring_epoch == r.epoch &&
+        if (completion.ring_epoch == ring.epoch &&
            (static_cast<i64>(completion.ring_lap) + 1 - static_cast<i64>(lap)) * size + static_cast<i64>(completion.ring_at) - static_cast<i64>(put) >= reach) break;
         count = n + 1;
     }

@@ -9,9 +9,9 @@ void core::pgraph_method_as(u32 subchannel, u32 method, u32 parameter) {
     // Each method runs with its subchannel's object as the current one, as a trap's handler reads
     // it back.
     pgraph.load_object(subchannel);
-    const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
-    const bool two_d = method && is_2d_class(cls);
-    const bool implemented = two_d ? pgraph_2d_method(subchannel, cls, method, parameter)
+    const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
+    const bool two_d = method && is_2d_class(object_class);
+    const bool implemented = two_d ? pgraph_2d_method(subchannel, object_class, method, parameter)
                                  : pgraph_apply(subchannel, method, parameter);
     if (two_d || !vertex_method(method)) ++draw_state_serial;
     if (!method) pgraph.load_object(subchannel);
@@ -34,7 +34,7 @@ void core::pgraph_method_as(u32 subchannel, u32 method, u32 parameter) {
             pgraph.notify = 0;
         }
     }
-    if (!implemented) report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)", static_cast<u64>(cls) << 16 | method);
+    if (!implemented) report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)", static_cast<u64>(object_class) << 16 | method);
     if constexpr (observed) {
         if (port.method_observed) port.method_observed(port.context, subchannel, method, parameter, implemented);
     }

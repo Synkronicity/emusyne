@@ -11,10 +11,10 @@ using vec = std::array<f32, 4>;
 // numbers produce infinity, and normalizes infinities to the largest representable magnitude.
 f32 fix_inf_mult(f32 a, f32 b) {
     if (a == 0.0f || b == 0.0f) return 0.0f;
-    const f32 o = a * b;
-    if (!std::isinf(o) || std::isinf(a) || std::isinf(b)) return o;
+    const f32 product = a * b;
+    if (!std::isinf(product) || std::isinf(a) || std::isinf(b)) return product;
     u32 bits;
-    std::memcpy(&bits, &o, 4);
+    std::memcpy(&bits, &product, 4);
     bits = (bits & 0xFF000000u) + 0x7FFFFF;
     f32 r;
     std::memcpy(&r, &bits, 4);
@@ -31,7 +31,7 @@ f32 fix_inf(f32 in) {
     return r;
 }
 
-vec swz(const vec &s, u32 m) { return {s[(m >> 6) & 3], s[(m >> 4) & 3], s[(m >> 2) & 3], s[m & 3]}; }
+vec swizzle(const vec &source, u32 selectors) { return {source[(selectors >> 6) & 3], source[(selectors >> 4) & 3], source[(selectors >> 2) & 3], source[selectors & 3]}; }
 f32 dot3(const vec &a, const vec &b) { return fix_inf_mult(a[0], b[0]) + fix_inf_mult(a[1], b[1]) + fix_inf_mult(a[2], b[2]); }
 f32 dot4(const vec &a, const vec &b) { return fix_inf_mult(a[0], b[0]) + fix_inf_mult(a[1], b[1]) + fix_inf_mult(a[2], b[2]) + fix_inf_mult(a[3], b[3]); }
 }
@@ -61,7 +61,7 @@ u32 core::run(const program_words &program, u32 start) {
                 case 3: s = c[std::min<u32>(static_cast<u32>(a0x ? static_cast<i32>(creg) + a0i : creg), 191)]; break; // CONTEXT
                 default: break; // NONE
             }
-            s = swz(s, swz_bits);
+            s = swizzle(s, swz_bits);
             if (neg) for (auto &x : s) x = -x;
             return s;
         };

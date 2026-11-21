@@ -86,13 +86,13 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
 
 // Methods that only accumulate: ARRAY_ELEMENT16/32, an indexed draw's index list, Xbox Direct3D
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
-u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n) {
+u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 word_count) {
     if (pgraph.notify_pending || g2d.pending) return 0;
     const auto &cache = pfifo.cache;
-    const u32 shift = (subchannel & 7) * 4;
-    if ((cache.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf))) return 0;
-    const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
-    if (!cls || is_2d_class(cls)) return 0;
+    const u32 engine_shift = (subchannel & 7) * 4;
+    if ((cache.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((cache.engine >> engine_shift) & 0xf))) return 0;
+    const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
+    if (!object_class || is_2d_class(object_class)) return 0;
     const auto word = [bytes](u32 i) {
         u32 w;
         std::memcpy(&w, bytes + static_cast<size_t>(i) * 4, 4);
@@ -105,7 +105,7 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
         const bool pairs = method == 0x1800;
         const size_t size = elements.size();
         const size_t room = size < inline_cap ? (pairs ? (inline_cap - size + 1) / 2 : inline_cap - size) : 0;
-        const u32 fit = static_cast<u32>(std::min<size_t>(n, room));
+        const u32 fit = static_cast<u32>(std::min<size_t>(word_count, room));
         elements.resize(size + static_cast<size_t>(fit) * (pairs ? 2 : 1));
         u32 *out = elements.data() + size;
         if (pairs) for (u32 i = 0; i < fit; ++i) {
@@ -113,20 +113,20 @@ u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *by
             out[2 * i] = w & 0xffff;
             out[2 * i + 1] = w >> 16;
         } else std::memcpy(out, bytes, static_cast<size_t>(fit) * 4);
-        taken = n;
+        taken = word_count;
     } else if (!increments && method == 0x1818) {
         auto &array = pgraph.inline_array;
         const size_t size = array.size();
-        const u32 fit = static_cast<u32>(std::min<size_t>(n, size < inline_cap ? inline_cap - size : 0));
+        const u32 fit = static_cast<u32>(std::min<size_t>(word_count, size < inline_cap ? inline_cap - size : 0));
         array.resize(size + fit);
         std::memcpy(array.data() + size, bytes, static_cast<size_t>(fit) * 4);
-        taken = n;
+        taken = word_count;
     } else if (!increments && method == 0x100) {
-        while (taken < n && !word(taken)) ++taken;
+        while (taken < word_count && !word(taken)) ++taken;
     } else if (increments && method >= 0x0b80 && method <= 0x0bfc) {
         // SET_TRANSFORM_CONSTANT: four words a row, the load row advancing after each fourth.
         const u32 first = (method - 0x0b80) / 4;
-        taken = std::min(n, 32 - first);
+        taken = std::min(word_count, 32 - first);
         auto &constants = pgraph.transform_constants;
         for (u32 i = 0; i < taken; ++i) {
             const u32 slot = first + i, at = pgraph.transform_constant_load * 4 + (slot % 4);
@@ -211,8 +211,8 @@ bool core::present_holds(u32 subchannel, u32 method, u32 word) {
     // 1: Direct3D's Present. 2: Direct3D's InsertCallback: NOP 6 read, 7 write.
     const u8 kind = method == 0x12c ? 1 : method == 0x100 && (word == 6 || word == 7) ? 2 : 0;
     if (!kind) return false;
-    const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
-    if (!cls || is_2d_class(cls)) return false;
+    const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
+    if (!object_class || is_2d_class(object_class)) return false;
     if (present_passed) return false;
     const bool limited = present_interval && present_vblank && (kind == 1 || (!title_paces_flips && self_flipped && callback_streak >= 4));
     const u64 due = present_waiting ? present_due : present_vblank + present_interval;
@@ -235,8 +235,8 @@ bool core::flip_stall_holds(u32 subchannel) {
     if (!pgraph.flip_modulo || !pgraph.flip_stalled()) return false;
     const u32 chid = pfifo.cache.push1 & 0x1f;
     if (chid != graphics_channel) switch_graphics_channel(chid);
-    const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
-    return cls && !is_2d_class(cls);
+    const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
+    return object_class && !is_2d_class(object_class);
 }
 
 // A NOTIFY that interrupts: PGRAPH stops for the driver's handler. A double-buffering driver
@@ -248,8 +248,8 @@ bool core::renderer_holds(u32 subchannel, u32 method) {
         const u32 chid = cache.push1 & 0x1f, shift = (subchannel & 7) * 4;
         if (chid != graphics_channel) switch_graphics_channel(chid);
         if ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) return false;
-        const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
-        if (is_2d_class(cls) ? !waits_for_renderer_2d(subchannel, cls, method)
+        const u32 object_class = pgraph.context_cache[subchannel & 7][0] & 0xfff;
+        if (is_2d_class(object_class) ? !waits_for_renderer_2d(subchannel, object_class, method)
                             : !(method == 0x110 && port.wait_for_idle_holds) &&
                               !(pgraph.notify_pending && pgraph.notify_type == 1 && method != 0x104))
             return false;
@@ -385,47 +385,47 @@ void core::pfifo_pull_with() {
         }
         const u32 limit = view.object.limit;
         u32 word;
-        dma_address at;
+        dma_address word_address;
         const u8 *bytes = nullptr;
-        const u32 position = view.object.adjust + get;
+        const u32 object_offset = view.object.adjust + get;
         bool translated = get <= limit && put <= limit;
-        bool in_page = false;
-        if (translated && (position >> 12) == view.page && (position & 0xfffu) <= 0xffcu && limit - get >= 3) {
-            at = {view.page_target, view.page_base + (position & 0xfffu)};
-            in_page = true;
-        } else if (translated && (translated = dma_translate(view.object, get, 4, at)) && (position & 0xfffu) <= 0xffcu) {
-            view.page = position >> 12;
-            view.page_target = at.target;
-            view.page_base = at.address - (position & 0xfffu);
+        bool in_cached_page = false;
+        if (translated && (object_offset >> 12) == view.page && (object_offset & 0xfffu) <= 0xffcu && limit - get >= 3) {
+            word_address = {view.page_target, view.page_base + (object_offset & 0xfffu)};
+            in_cached_page = true;
+        } else if (translated && (translated = dma_translate(view.object, get, 4, word_address)) && (object_offset & 0xfffu) <= 0xffcu) {
+            view.page = object_offset >> 12;
+            view.page_target = word_address.target;
+            view.page_base = word_address.address - (object_offset & 0xfffu);
             view.page_bytes = nullptr;
             view.clean_generation = ~0ull;
-            if ((at.target == dma_target::local || at.target == dma_target::local_tiled) && port.memory &&
+            if ((word_address.target == dma_target::local || word_address.target == dma_target::local_tiled) && port.memory &&
                static_cast<u64>(view.page_base) + 4096 <= memory_size &&
                (!port.backing_address || port.backing_address(port.context, view.page_base) == view.page_base))
                 view.page_bytes = port.memory(port.context) + view.page_base;
-            in_page = true;
+            in_cached_page = true;
         }
-        bool clean_page = false;
-        if (in_page && view.page_bytes) {
+        bool page_readable = false;
+        if (in_cached_page && view.page_bytes) {
             if (view.clean_generation != host.pending_generation) {
                 view.clean = push_page_clean(view.page_base);
                 view.clean_generation = host.pending_generation;
             }
-            clean_page = view.clean;
+            page_readable = view.clean;
         }
-        if (clean_page) bytes = view.page_bytes + (position & 0xfffu);
-        else if (!translated || !(bytes = dma_bytes(at, 4))) {
+        if (page_readable) bytes = view.page_bytes + (object_offset & 0xfffu);
+        else if (!translated || !(bytes = dma_bytes(word_address, 4))) {
             stall_pusher(6u << 29, get, 0);
             return;
         }
         std::memcpy(&word, bytes, 4);
-        const u32 advance = (get + 4 > limit) ? 0 : get + 4;
-        const u32 count = (cache.dma_state >> 18) & 0x7ff;
-        if (count) {
+        const u32 next_get = (get + 4 > limit) ? 0 : get + 4;
+        const u32 open_words = (cache.dma_state >> 18) & 0x7ff;
+        if (open_words) {
             // Data words of an open method passage. The 3D object's FLIP_STALL holds here, the word
             // unread, until the vblank handler's INCREMENT moves READ past WRITE.
             u32 subchannel = (cache.dma_state >> 13) & 7;
-            u32 offset = position & 0xfffu;
+            u32 page_offset = object_offset & 0xfffu;
             for (;;) {
                 const u32 left = (cache.dma_state >> 18) & 0x7ff;
                 const bool increments = (cache.dma_state & 1) == 0;
@@ -449,11 +449,11 @@ void core::pfifo_pull_with() {
                 }
                 u32 taken = 0;
                 if (cache.dcount && left > 1) {
-                    u32 n = std::min(left, (0x1000u - offset) / 4);
-                    n = std::min<u32>(n, static_cast<u32>((static_cast<u64>(limit) + 1 - get) / 4));
-                    if (put > get) n = std::min(n, (put - get) / 4);
-                    const u8 *span = n <= 1 ? nullptr : clean_page ? view.page_bytes + offset : dma_bytes(at, n * 4);
-                    if ((taken = !observed && span ? puller_burst(subchannel, method, increments, span, n) : 0)) {
+                    u32 burst_words = std::min(left, (0x1000u - page_offset) / 4);
+                    burst_words = std::min<u32>(burst_words, static_cast<u32>((static_cast<u64>(limit) + 1 - get) / 4));
+                    if (put > get) burst_words = std::min(burst_words, (put - get) / 4);
+                    const u8 *burst_bytes = burst_words <= 1 ? nullptr : page_readable ? view.page_bytes + page_offset : dma_bytes(word_address, burst_words * 4);
+                    if ((taken = !observed && burst_bytes ? puller_burst(subchannel, method, increments, burst_bytes, burst_words) : 0)) {
                         if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken); // TEMP
                         get += taken * 4;
                         if (get > limit) get = 0;
@@ -462,7 +462,7 @@ void core::pfifo_pull_with() {
                         cache.dma_state = (cache.dma_state & ~0x1ffc0000u) | ((left - taken) << 18);
                         cache.dma_get = get;
                         cache.status &= ~0x10u;
-                        offset += taken * 4;
+                        page_offset += taken * 4;
                     }
                 }
                 if (!taken) {
@@ -471,12 +471,12 @@ void core::pfifo_pull_with() {
                     if ((method == 0x17fc || method == 0x1800 || method == 0x1808) && !observed &&
                        !pgraph.notify_pending && !g2d.pending && (cache.push1 & 0x1f) == graphics_channel &&
                        !(software_bound & (1u << subchannel))) {
-                        const u32 cls = pgraph.context_cache[subchannel][0] & 0xfff;
-                        if (cls && !is_2d_class(cls)) {
+                        const u32 object_class = pgraph.context_cache[subchannel][0] & 0xfff;
+                        if (object_class && !is_2d_class(object_class)) {
                             ++pgraph.evidence.methods;
                             pgraph.load_object(subchannel);
                             if (draw_method(method, word) == method_outcome::applied) goto consumed;
-                            report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)", static_cast<u64>(cls) << 16 | method);
+                            report_unmodelled(model.name, "PGRAPH method or its parameter not modelled (class << 16 | method)", static_cast<u64>(object_class) << 16 | method);
                             goto consumed;
                         }
                     }
@@ -487,17 +487,17 @@ void core::pfifo_pull_with() {
                     cache.dma_state = (cache.dma_state & ~0x1ffc0000u) | ((left - 1) << 18);
                     cache.dma_get = get;
                     cache.status &= ~0x10u;
-                    offset += 4;
+                    page_offset += 4;
                 }
                 put = cache.dma_put;
-                if (!clean_page || !get || offset > 0xffcu || get == put || put > limit ||
+                if (!page_readable || !get || page_offset > 0xffcu || get == put || put > limit ||
                    !pull_continues(instance) || view.clean_generation != host.pending_generation) break;
-                std::memcpy(&word, view.page_bytes + offset, 4);
+                std::memcpy(&word, view.page_bytes + page_offset, 4);
                 if ((cache.dma_state >> 18) & 0x7ff) continue;
                 const u32 kind = word & 0xe0030003u, words = (word >> 18) & 0x7ff;
                 const u32 first = (get + 4 > limit) ? 0 : get + 4;
                 if ((kind != 0 && kind != 0x40000000u) || !words || !first || first == put || limit - first < 3 ||
-                   offset + 4 > 0xffcu) break;
+                   page_offset + 4 > 0xffcu) break;
                 get = first;
                 cache.dma_state = (cache.dma_state & ~0x1ffcffffu) | (kind ? 1u : 0u)
                           | ((word & 0x1fff) & ~3u) | (((word >> 13) & 7) << 13) | (words << 18);
@@ -505,8 +505,8 @@ void core::pfifo_pull_with() {
                 cache.dma_get = get;
                 cache.status &= ~0x10u;
                 subchannel = (cache.dma_state >> 13) & 7;
-                offset += 4;
-                std::memcpy(&word, view.page_bytes + offset, 4);
+                page_offset += 4;
+                std::memcpy(&word, view.page_bytes + page_offset, 4);
             }
             continue;
         } else if ((word & 0xe0000003u) == 0x20000000u) {
@@ -539,19 +539,19 @@ void core::pfifo_pull_with() {
             cache.subroutine = 0;
             if (push_ring.call_left) push_ring_back(get);
         } else if ((word & 0xe0030003u) == 0) {
-            get = advance;
+            get = next_get;
             cache.dma_state = (cache.dma_state & ~0x1ffcffffu)
                       | ((word & 0x1fff) & ~3u) | (((word >> 13) & 7) << 13) | (((word >> 18) & 0x7ff) << 18);
             cache.dcount = 0;
         } else if ((word & 0xe0030003u) == 0x40000000u) {
-            get = advance;
+            get = next_get;
             cache.dma_state = (cache.dma_state & ~0x1ffcffffu) | 1u
                       | ((word & 0x1fff) & ~3u) | (((word >> 13) & 7) << 13) | (((word >> 18) & 0x7ff) << 18);
             cache.dcount = 0;
         } else {
             if (port.command_fault)
                 port.command_fault(port.context, {instance, instance_dword(instance), limit, instance_dword(instance + 8),
-                                                 at.address, get, put, word});
+                                                 word_address.address, get, put, word});
             stall_pusher(4u << 29, get, word);
             return;
         }

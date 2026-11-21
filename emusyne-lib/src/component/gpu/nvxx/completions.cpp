@@ -5,13 +5,13 @@ namespace NVxx {
 bool core::defer_completion(const deferred_completion &completion) {
     if (completion.what == deferred_completion::kind::report && !host.renderer.finished && host.renderer.drawn &&
        port.fenced_reports) {
-        deferred_completion kept = completion;
-        if (fence_report(kept)) {
+        deferred_completion queued = completion;
+        if (fence_report(queued)) {
             if (!host.render_commands.empty() && hand_over_by_progress &&
                host.renderer.drawn->load(std::memory_order_acquire) >= host.renderer.handed)
                 flush_render_commands();
-            kept.job = host.render_commands.empty() ? host.renderer.handed : 0;
-            if (push_completion(kept) && host.report_pages.add(kept.memory, static_cast<u64>(kept.memory) + 16, memory_size)) {
+            queued.job = host.render_commands.empty() ? host.renderer.handed : 0;
+            if (push_completion(queued) && host.report_pages.add(queued.memory, static_cast<u64>(queued.memory) + 16, memory_size)) {
                 ++host.pending_generation;
                 publish_pending();
             }
@@ -26,10 +26,10 @@ bool core::defer_completion(const deferred_completion &completion) {
                        completion.what == deferred_completion::kind::semaphore)) { // TEMP: pull_job_takes
         if (!host.render_commands.empty() && finished->load(std::memory_order_acquire) >= host.renderer.handed)
             flush_render_commands();
-        deferred_completion kept = completion;
-        kept.job = host.render_commands.empty() ? host.renderer.handed : 0;
+        deferred_completion queued = completion;
+        queued.job = host.render_commands.empty() ? host.renderer.handed : 0;
         completions_due = completions_retired + completions.size();
-        push_completion(kept);
+        push_completion(queued);
         pull_job_asks_look = true;
         return true;
     }
@@ -40,10 +40,10 @@ bool core::defer_completion(const deferred_completion &completion) {
         return false;
     }
     if (recorded && finished->load(std::memory_order_acquire) >= host.renderer.handed) flush_render_commands();
-    deferred_completion kept = completion;
-    kept.job = host.render_commands.empty() ? host.renderer.handed : 0;
+    deferred_completion queued = completion;
+    queued.job = host.render_commands.empty() ? host.renderer.handed : 0;
     completions_due = completions_retired + completions.size();
-    push_completion(kept);
+    push_completion(queued);
     if (port.renderer_wait) { // TEMP timing
         const u64 t0 = on_pull_job ? job_wait_now() : 0;
         port.renderer_wait(port.context);
