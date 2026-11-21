@@ -817,7 +817,7 @@ static void setup_sh4_disassembly(debugger_interface *dbgr, core *th)
     dasm->gdb_feature = "org.gnu.gdb.sh.core";
 
     create_and_bind_registers_sh4(th, dasm);
-    dasm->breakpoints.bind(&th->cpu.bp);
+    dasm->breakpoints.bind(&th->cpu.breakpoints);
     dasm->print_addr.ptr = static_cast<void *>(th);
     dasm->print_addr.func = &print_addr_sh4;
     dasm->fill_view.ptr = static_cast<void *>(th);

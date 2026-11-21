@@ -49,7 +49,7 @@ struct VMU {
     u8 lcd_fb[192]{};
 
     bool waiting_for_device_info{true};
-    MAPLE::FRAME_WORD fw{};
+    MAPLE::FRAME_WORD frame_word{};
     u32 tx_len{};
     MAPLE::CSTATE state{};
     char buf[2048];

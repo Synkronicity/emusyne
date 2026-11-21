@@ -76,12 +76,12 @@ void VMU::setup_pio(physical_io_device *device, u32 num, const char *name, u32 c
 void VMU::write(u32 val) {
     switch (state) {
         case MAPLE::cstate_wait:
-            fw.u = val;
-            if (fw.receiver_addr != my_address) {
-                printf("\nVMU: BAD ADDRESS %02x", fw.receiver_addr);
+            frame_word.u = val;
+            if (frame_word.receiver_addr != my_address) {
+                printf("\nVMU: BAD ADDRESS %02x", frame_word.receiver_addr);
                 return;
             }
-            tx_len = fw.num_words;
+            tx_len = frame_word.num_words;
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
@@ -102,11 +102,11 @@ void VMU::write(u32 val) {
 void VMU::cmd() {
     state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
+        if (frame_word.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
         else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
-    switch (fw.cmd) {
+    switch (frame_word.cmd) {
         case MAPLE::CMD_host_device_info_request: cmd_device_info(); return;
         case MAPLE::CMD_host_get_merory_info: cmd_get_media_info(); return;
         case MAPLE::CMD_host_block_read: cmd_block_read(); return;
@@ -115,12 +115,12 @@ void VMU::cmd() {
         case MAPLE::CMD_host_reset: if (aica) aica->set_vmu_beep(0, 0); reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         case MAPLE::CMD_host_shutdown: if (aica) aica->set_vmu_beep(0, 0); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         case MAPLE::CMD_host_set_condition: { // VMU timer function drives the buzzer: T1LR/T1LC in the condition word
-            u32 function = fw.num_words >= 1 ? bswap_32(static_cast<u32>(cR32(buf, 4))) : 0;
+            u32 function = frame_word.num_words >= 1 ? bswap_32(static_cast<u32>(cR32(buf, 4))) : 0;
             if (function != MAPLE::FC_timer) {
                 send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
                 return;
             }
-            if (aica && fw.num_words >= 2) {
+            if (aica && frame_word.num_words >= 2) {
                 u8 alw = static_cast<u8>(buf[8]); // T1LR: low bytes of the condition word
                 u8 ald = static_cast<u8>(buf[9]); // T1LC
                 aica->set_vmu_beep(alw, ald);
@@ -140,8 +140,8 @@ void VMU::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     tx_len = num_words + 2;
     MAPLE::FRAME_WORD header{};
     // A reply is FROM this device TO the host that queried it, i.e. swap the command's addresses.
-    header.receiver_addr = fw.sender_addr;
-    header.sender_addr = fw.receiver_addr;
+    header.receiver_addr = frame_word.sender_addr;
+    header.sender_addr = frame_word.receiver_addr;
     header.num_words = num_words;
     header.cmd = cmd;
     CRC = 0;
@@ -256,7 +256,7 @@ void VMU::cmd_block_write() {
         return;
     }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
-    u32 write_len = (fw.num_words >= 2 ? fw.num_words - 2 : 0) * 4;
+    u32 write_len = (frame_word.num_words >= 2 ? frame_word.num_words - 2 : 0) * 4;
 
     if (function == MAPLE::FC_screen) {
         // LCD icon update: the game pushes a 48x32 mono framebuffer (192 bytes) to the VMU screen and

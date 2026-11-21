@@ -11,13 +11,13 @@ namespace SH4 {
                 if (::dbg.do_break) {
                     break;
                 }
-                if (bp && bp->hit(regs.PC)) {
+                if (breakpoints && breakpoints->hit(regs.PC)) {
                     ::dbg.do_break = 1;
                     break;
                 }
             }
             fetch_and_exec<do_debug>(false);
-            if constexpr (do_debug) if (bp && bp->step_fire()) {
+            if constexpr (do_debug) if (breakpoints && breakpoints->step_fire()) {
                     ::dbg.do_break = 1;
                     break;
                 }

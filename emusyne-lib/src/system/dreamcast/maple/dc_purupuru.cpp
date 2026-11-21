@@ -15,12 +15,12 @@ void PURUPURU::setup(physical_io_device *controller_pio, u32 slot_index, bool is
 void PURUPURU::write(u32 val) {
     switch (state) {
         case MAPLE::cstate_wait:
-            fw.u = val;
-            if (fw.receiver_addr != my_address) {
-                printf("\nPURUPURU: BAD ADDRESS %02x", fw.receiver_addr);
+            frame_word.u = val;
+            if (frame_word.receiver_addr != my_address) {
+                printf("\nPURUPURU: BAD ADDRESS %02x", frame_word.receiver_addr);
                 return;
             }
-            tx_len = fw.num_words;
+            tx_len = frame_word.num_words;
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
@@ -41,11 +41,11 @@ void PURUPURU::write(u32 val) {
 void PURUPURU::cmd() {
     state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info(false);
+        if (frame_word.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info(false);
         else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
-    switch (fw.cmd) {
+    switch (frame_word.cmd) {
         case MAPLE::CMD_host_device_info_request: cmd_device_info(false); return;
         case MAPLE::CMD_host_extended_device_info_request: cmd_device_info(true); return;
         case MAPLE::CMD_host_get_condition: cmd_get_condition(); return;
@@ -67,8 +67,8 @@ void PURUPURU::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     buf_index = 0;
     tx_len = num_words + 2;
     MAPLE::FRAME_WORD header{};
-    header.receiver_addr = fw.sender_addr;
-    header.sender_addr = fw.receiver_addr;
+    header.receiver_addr = frame_word.sender_addr;
+    header.sender_addr = frame_word.receiver_addr;
     header.num_words = num_words;
     header.cmd = cmd;
     CRC = 0;

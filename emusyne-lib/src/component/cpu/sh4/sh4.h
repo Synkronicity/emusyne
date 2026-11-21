@@ -778,7 +778,7 @@ struct core {
     jsm_string console{5000};
 
     scheduler_t *scheduler{};
-    breakpoints_t *bp{};
+    breakpoints_t *breakpoints{};
     template<bool do_debug>
     void run_cycles(i32);
 

@@ -84,12 +84,12 @@ void CONTROLLER::write(u32 val) {
     }
     switch (state) {
         case MAPLE::cstate_wait:
-            fw.u = val;
-            if (fw.receiver_addr != my_address) {
-                printf("\nCONTROLLER: BAD ADDRES %02x", fw.receiver_addr);
+            frame_word.u = val;
+            if (frame_word.receiver_addr != my_address) {
+                printf("\nCONTROLLER: BAD ADDRES %02x", frame_word.receiver_addr);
                 return;
             }
-            tx_len = fw.num_words;
+            tx_len = frame_word.num_words;
             cW32(buf, 0, val);
             buf_index = 4;
             if (tx_len == 0) cmd();
@@ -117,11 +117,11 @@ void CONTROLLER::cmd() {
     CRC = 0xFF;
     state = MAPLE::cstate_transmit;
     if (waiting_for_device_info) {
-        if (fw.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
+        if (frame_word.cmd == MAPLE::CMD_host_device_info_request) cmd_device_info();
         else send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
         return;
     }
-    switch (fw.cmd) {
+    switch (frame_word.cmd) {
         case MAPLE::CMD_host_device_info_request:
             cmd_device_info();
             return;
@@ -133,7 +133,7 @@ void CONTROLLER::cmd() {
             return;
         default: break;
     }
-    printf("\nUNKNOWN CMD %02x", fw.cmd);
+    printf("\nUNKNOWN CMD %02x", frame_word.cmd);
 }
 
 void CONTROLLER::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {

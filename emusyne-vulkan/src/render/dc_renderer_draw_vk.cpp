@@ -266,7 +266,7 @@ bool dc_renderer::render_pass_internal(const snapshot &pass, bool to_vram, const
     vkResetDescriptorPool(ctx->device, desc_pool, 0);
     frame_desc.clear();
 
-    u32 target_w = width, target_h = height, target_ss = ss;
+    u32 target_w = width, target_h = height, target_ss = ssaa;
     if (to_vram) {
         target_w = static_cast<u32>(fb_w);
         target_h = static_cast<u32>(fb_h);
@@ -526,9 +526,9 @@ bool dc_renderer::render_pass_internal(const snapshot &pass, bool to_vram, const
         vkCmdSetScissor(cmd, 0, 1, &resolve_scissor);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_resolve);
         struct { f32 tx, ty; i32 n, fb_depth, fb_dither, fb_concat; } resolve_push = {
-            1.0f / static_cast<f32>(width * ss),
-            1.0f / static_cast<f32>(height * ss),
-            static_cast<i32>(ss),
+            1.0f / static_cast<f32>(width * ssaa),
+            1.0f / static_cast<f32>(height * ssaa),
+            static_cast<i32>(ssaa),
             force_32bit ? 3 : static_cast<i32>(pass.fb_read_depth),
             force_32bit ? 0 : static_cast<i32>(pass.fb_dither),
             static_cast<i32>(pass.fb_concat)

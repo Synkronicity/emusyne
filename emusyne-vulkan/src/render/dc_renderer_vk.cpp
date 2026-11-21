@@ -168,7 +168,7 @@ VkImageView dc_renderer::make_view(VkImage img, VkFormat fmt, VkImageAspectFlags
 
 bool dc_renderer::alloc_targets() {
     free_targets();
-    const u32 scaled_w = width * ss, scaled_h = height * ss;
+    const u32 scaled_w = width * ssaa, scaled_h = height * ssaa;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
 
@@ -196,7 +196,7 @@ bool dc_renderer::alloc_targets() {
     depth_view = make_view(depth_img, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     depth_sample_view = make_view(depth_img, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
 
-    if (ss > 1 || !force_32bit) {
+    if (ssaa > 1 || !force_32bit) {
         image_info.format = color_format;
         image_info.extent = {width, height, 1};
         image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -255,7 +255,7 @@ void dc_renderer::free_oit_targets() {
 }
 
 bool dc_renderer::ensure_oit_targets() {
-    const u32 scaled_w = width * ss, scaled_h = height * ss;
+    const u32 scaled_w = width * ssaa, scaled_h = height * ssaa;
     if (node_buf && oit_w == scaled_w && oit_h == scaled_h) return true;
     free_oit_targets();
     oit_w = scaled_w;
@@ -355,21 +355,21 @@ void dc_renderer::recompute_effective_ss() {
         }
     }
     ss_downgraded_oit = (eff < ss_requested);
-    ss = eff;
+    ssaa = eff;
 }
 
 void dc_renderer::reconfigure() {
     if (!initialized) return;
     recompute_effective_ss();
-    u32 want_w = width * ss, want_h = height * ss;
-    const bool want_resolve = ss > 1 || !force_32bit;
+    u32 want_w = width * ssaa, want_h = height * ssaa;
+    const bool want_resolve = ssaa > 1 || !force_32bit;
     if (want_w == alloc_w && want_h == alloc_h && want_resolve == (resolve_img != VK_NULL_HANDLE)) return;
     vkDeviceWaitIdle(ctx->device);
     if (alloc_targets()) {
         alloc_w = want_w;
         alloc_h = want_h;
     } else {
-        ss = 1;
+        ssaa = 1;
         if (alloc_targets()) {
             alloc_w = width;
             alloc_h = height;
@@ -503,8 +503,8 @@ bool dc_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
     vaci.vulkanApiVersion = VK_API_VERSION_1_2;
     if (vmaCreateAllocator(&vaci, &allocator) != VK_SUCCESS) return false;
     if (!alloc_targets()) return false;
-    alloc_w = width * ss;
-    alloc_h = height * ss;
+    alloc_w = width * ssaa;
+    alloc_h = height * ssaa;
 
     u32 white = 0xFFFFFFFFu;
     white_tex = make_texture(1, 1, &white);

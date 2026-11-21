@@ -44,7 +44,7 @@ struct dc_renderer {
     void set_ssaa(u32 factor);
     void set_render_size(u32 w, u32 h);
     [[nodiscard]] u32 requested_ssaa() const { return ss_requested; }
-    [[nodiscard]] u32 effective_ssaa() const { return ss; }
+    [[nodiscard]] u32 effective_ssaa() const { return ssaa; }
     [[nodiscard]] bool ssaa_downgraded_for_oit() const { return ss_downgraded_oit; }
     [[nodiscard]] bool ready() const { return initialized; }
     [[nodiscard]] VkImageView output_view() const { return resolve_view ? resolve_view : color_view; }
@@ -171,7 +171,7 @@ private:
     vk_context *ctx{};
     VkCommandPool cmd_pool{};
     VmaAllocator allocator{};
-    u32 ss{1};
+    u32 ssaa{1};
     u32 ss_requested{1};
     bool ss_downgraded_oit{false};
     u32 alloc_w{}, alloc_h{};
