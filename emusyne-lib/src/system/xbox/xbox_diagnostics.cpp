@@ -278,7 +278,10 @@ void boot_capture::append(boot_event event) {
             return;
         }
     }
-    if (size == capacity) { events[dropped++ % capacity] = event; return; }
+    if (size == capacity) {
+        events[dropped++ % capacity] = event;
+        return;
+    }
     events[size++] = event;
 }
 

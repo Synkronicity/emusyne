@@ -26,9 +26,12 @@ work_counts FRAME_STATS::take_work_counts() const {
 #endif
         if (!dsp->jit) continue;
         const auto &j = dsp->jit->stats;
-        w.dsp_compile_ns += j.compile_ns - j.background_ns; w.dsp_background_ns += j.background_ns;
-        w.dsp_regions += j.regions; w.dsp_aside += j.invalidations;
-        w.dsp_revived += j.revived; w.dsp_misses += j.misses;
+        w.dsp_compile_ns += j.compile_ns - j.background_ns;
+        w.dsp_background_ns += j.background_ns;
+        w.dsp_regions += j.regions;
+        w.dsp_aside += j.invalidations;
+        w.dsp_revived += j.revived;
+        w.dsp_misses += j.misses;
     }
     w.para_compiles = bus->cpu.native_debug().para_compiles;
     const auto &r = jsm::render_census;
@@ -57,7 +60,10 @@ work_counts FRAME_STATS::take_work_counts() const {
 void FRAME_STATS::note_frame() {
     const u64 now = host_ns();
     const work_counts work = take_work_counts();
-    if (!first_ns) { first_ns = now; first_ticks = DSP56300::census_ticks(); }
+    if (!first_ns) {
+        first_ns = now;
+        first_ticks = DSP56300::census_ticks();
+    }
     const u64 cycles = (bus->dynamic.enabled ? bus->dynamic.cpu_cycles : bus->cpu.cpu_clock()) / 100;
     const u64 wait = bus->cpu.wait_idle_ticks / 100;
     const u64 idle = bus->dynamic.enabled ? bus->dynamic.idle_cycles / 100 : (bus->cpu.idle_ticks + bus->cpu.wait_idle_ticks) / 100;
@@ -191,7 +197,10 @@ void FRAME_STATS::print() const {
         std::fprintf(stderr, "[deferred-pull] at idle %llu, at due time %llu, at once %llu\n", static_cast<unsigned long long>(bus->deferred_at_idle),
                      static_cast<unsigned long long>(bus->deferred_at_due), static_cast<unsigned long long>(bus->deferred_now));
     if (const char *v = std::getenv("XBOX_RAM_DUMP"); v && *v) { // TEMP: the guest's RAM at the end, for a look at its threads
-        if (FILE *f = std::fopen(v, "wb")) { std::fwrite(bus->ram_data(), 1, core::ram_size, f); std::fclose(f); }
+        if (FILE *f = std::fopen(v, "wb")) {
+            std::fwrite(bus->ram_data(), 1, core::ram_size, f);
+            std::fclose(f);
+        }
         std::fprintf(stderr, "[ram-dump] %s cr3=%08x fs=%08x eip=%08x esp=%08x\n", v, bus->cpu.regs.CR3, bus->cpu.segd[X86::SEG_FS].base, bus->cpu.regs.EIP, bus->cpu.regs.ESP);
     }
     if (!console_diagnostics) return;

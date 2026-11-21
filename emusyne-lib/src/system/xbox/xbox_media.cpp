@@ -129,7 +129,10 @@ void core::setup_media() {
     disk.disc_drive.insert_disc = [](jsm_system *system, physical_io_device &device, multi_file_set &files) {
         auto &board = *static_cast<core *>(system);
         device.disc_drive.media_present = false;
-        if (files.files.size() != 1) { std::fprintf(stderr, "Xbox hard disk: expected one machine\n"); return; }
+        if (files.files.size() != 1) {
+            std::fprintf(stderr, "Xbox hard disk: expected one machine\n");
+            return;
+        }
         const auto &file = files.files[0];
         std::string error;
         if (!file.reference_only || !files.disc_rd.read_bytes || !files.disc_rd.write_bytes) {
@@ -157,12 +160,14 @@ void core::setup_media() {
 }
 
 void core::raise_smc_interrupt(u8 reasons) {
-    smbus.smc.interrupt_reasons |= reasons; acpi.latch_event(0x0002);
+    smbus.smc.interrupt_reasons |= reasons;
+    acpi.latch_event(0x0002);
 }
 
 void core::move_tray(bool open) {
     if (smbus.smc.tray_open == open) return;
-    smbus.smc.tray_open = open; ata.optical.tray_open = open;
+    smbus.smc.tray_open = open;
+    ata.optical.tray_open = open;
     pios.optical_drive.disc_drive.door_open = open;
     if (!open) ata.optical.media_changed = true;
     if (!master_cycles) return;

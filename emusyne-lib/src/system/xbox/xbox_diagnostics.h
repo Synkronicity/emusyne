@@ -47,6 +47,7 @@ struct DIAGNOSTICS {
     void get_watch_record(u32 value, u32 eip) {
         if (get_watch_count < 64) get_watch[get_watch_count++] = {value, eip};
     }
+
     void access_trace(u32 address, u32 value, u8 width, bool write, u32 eip) {
         recent_access[recent_access_count++ & 255] = {address, value, eip, width, write};
         if (address >= 0x03fb3000 && address < 0x03fb3040 && wait_watch_count < 64) {
@@ -56,6 +57,7 @@ struct DIAGNOSTICS {
             get_watch[get_watch_count++] = {value, eip};
         }
     }
+
     void count_irq(u8 line) {
         if (line == 3) ++irq3_count;
         if (line == 6) ++irq6_count;
@@ -93,9 +95,12 @@ struct DIAGNOSTICS {
 #if XBOX_BOOT_DIAG
     // What the boot's wait loops poll: the notifier at 3FB3000h, PFIFO GET at FD0032A4h
     // and FD800044h.
-    struct { u32 address{}, value{}, eip{}; u8 width{}; bool write{}; } recent_access[256]; u32 recent_access_count{};
-    struct { u32 value{}, eip{}; u64 cycle{}; } wait_watch[64]; u32 wait_watch_count{};
-    struct { u32 value{}, eip{}; } get_watch[64]; u32 get_watch_count{};
+    struct { u32 address{}, value{}, eip{}; u8 width{}; bool write{}; } recent_access[256];
+    u32 recent_access_count{};
+    struct { u32 value{}, eip{}; u64 cycle{}; } wait_watch[64];
+    u32 wait_watch_count{};
+    struct { u32 value{}, eip{}; } get_watch[64];
+    u32 get_watch_count{};
     u32 irq3_count{}, irq6_count{};
     boot_capture capture;
     struct gpu_write_sample { u32 offset{}, value{}, get{}, put{}, state{}; };
@@ -143,8 +148,15 @@ struct DIAGNOSTICS {
             const size_t mask = table.size() - 1;
             for (size_t i = 0, h = (static_cast<u64>(eip) * 0x9e3779b97f4a7c15ull) >> 48; i <= mask; ++i) {
                 auto &e = table[(h + i) & mask];
-                if (!e.second) { e.first = eip; e.second = 1; return; }
-                if (e.first == eip) { ++e.second; return; }
+                if (!e.second) {
+                    e.first = eip;
+                    e.second = 1;
+                    return;
+                }
+                if (e.first == eip) {
+                    ++e.second;
+                    return;
+                }
             }
         }
     } eip_census;

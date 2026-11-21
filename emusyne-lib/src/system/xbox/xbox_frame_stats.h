@@ -42,6 +42,7 @@ struct frame_record {
         if (!mode) return run_ns > board_ns;
         return counted ? mhz() < 733.0 * 0.995 : idle_share() < 0.005;
     }
+
     [[nodiscard]] bool worse_than(const frame_record &o) const {
         if (!mode) return run_ns * o.board_ns > o.run_ns * board_ns;
         if (counted) return mhz() < o.mhz();
