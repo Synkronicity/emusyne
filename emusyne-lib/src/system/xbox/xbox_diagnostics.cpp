@@ -28,62 +28,64 @@ void DIAGNOSTICS::say_guest_exceptions(bool kernel_restarted) {
     exceptions.count = exceptions.said = exceptions.lazy_x87 = 0;
 }
 
+u32 DIAGNOSTICS::ram_dword(u32 at) const {
+    if (static_cast<u64>(at) + 4 > core::ram_size) return 0;
+    u32 value;
+    std::memcpy(&value, bus->ram_data() + at, 4);
+    return value;
+}
+
 // The kernel sits at physical 10000h (virtual 80010000h); its export table names each variable by
 // ordinal. Kernel memory is mapped at 80000000h plus its physical address.
-void DIAGNOSTICS::watch_kernel_launches() {
-    auto &w = kernel_watch;
-    const u8 *memory = bus->ram_data();
-    const auto dword = [&](u32 at) -> u32 {
-        if (static_cast<u64>(at) + 4 > core::ram_size) return 0;
-        u32 v;
-        std::memcpy(&v, memory + at, 4);
-        return v;
+void DIAGNOSTICS::resolve_kernel_watch() {
+    auto &watch = kernel_watch;
+    constexpr u32 kernel = 0x10000;
+    if ((ram_dword(kernel) & 0xffff) != 0x5a4d) return; // MZ
+    const u32 pe = kernel + ram_dword(kernel + 0x3c);
+    if (pe >= kernel + 0x1000 || ram_dword(pe) != 0x4550) return; // PE
+    const u32 optional = pe + 24, size = ram_dword(optional + 56), exports = ram_dword(optional + 96);
+    if (!exports || static_cast<u64>(exports) + 40 > size) return;
+    const u32 directory = kernel + exports, first = ram_dword(directory + 16), count = ram_dword(directory + 20);
+    const u32 functions = kernel + ram_dword(directory + 28);
+    const auto variable = [&](u32 ordinal) -> u32 {
+        if (ordinal < first || ordinal - first >= count) return 0;
+        const u32 rva = ram_dword(functions + (ordinal - first) * 4);
+        return rva && rva < size ? kernel + rva : 0;
     };
-    if (!w.resolved) {
-        constexpr u32 kernel = 0x10000;
-        if ((dword(kernel) & 0xffff) != 0x5a4d) return; // MZ
-        const u32 pe = kernel + dword(kernel + 0x3c);
-        if (pe >= kernel + 0x1000 || dword(pe) != 0x4550) return; // PE
-        const u32 optional = pe + 24, size = dword(optional + 56), exports = dword(optional + 96);
-        if (!exports || static_cast<u64>(exports) + 40 > size) return;
-        const u32 directory = kernel + exports, first = dword(directory + 16), count = dword(directory + 20);
-        const u32 functions = kernel + dword(directory + 28);
-        const auto variable = [&](u32 ordinal) -> u32 {
-            if (ordinal < first || ordinal - first >= count) return 0;
-            const u32 rva = dword(functions + (ordinal - first) * 4);
-            return rva && rva < size ? kernel + rva : 0;
-        };
-        w.tick_at = variable(156);
-        w.launch_at = variable(164);
-        if (!w.tick_at || !w.launch_at) return;
-        w.resolved = true;
-        u32 region = 0;
-        const bool sealed = bus->smbus.eeprom.loaded && eeprom_region(bus->smbus.eeprom.bytes, region);
-        u32 standard;
-        std::memcpy(&standard, &bus->smbus.eeprom.bytes[0x58], 4);
-        const char *place = !sealed ? "unknown (another key seals it)" : region == 1 ? "North America" :
-                            region == 2 ? "Japan" : region == 4 ? "Europe" : "unknown";
-        const char *tv = standard == 0x00400100 ? "NTSC-M" : standard == 0x00400200 ? "NTSC-J" :
-                         standard == 0x00800300 ? "PAL-I" : standard == 0x00400400 ? "PAL-M" : "unknown";
-        // A PAL console's dashboard switch for 60 Hz (PAL60): a title that offers 60 Hz reads it.
-        u32 video;
-        std::memcpy(&video, &bus->smbus.eeprom.bytes[0x94], 4);
-        const char *pal60 = standard != 0x00800300 ? "" : (video & 0x00400000) ? ", 60 Hz allowed (PAL60)" : ", 50 Hz only";
-        fprintf(stderr, "[xbox-kernel] frame %llu: the console's region is %s, its video %s (%08x)%s\n",
-                static_cast<unsigned long long>(bus->frames), place, tv, standard, pal60);
-        w.last_tick = dword(w.tick_at);
-        w.last_launch = dword(w.launch_at);
-    }
-    // The display mode the kernel set for the title, AvSetDisplayMode: the TV encoder's active
-    // lines a field, register 84h with 86h bit 7 above it: 288 for PAL's 625-line 50 Hz frame,
-    // 240-242 for the 525-line 60 Hz frame of NTSC and PAL60. The refresh is the encoder's: its
-    // clock drives the CRTC, which keeps 525 lines a frame for a 640x480 picture the encoder
-    // scales to PAL's 576.
+    watch.tick_at = variable(156);
+    watch.launch_at = variable(164);
+    if (!watch.tick_at || !watch.launch_at) return;
+    watch.resolved = true;
+    u32 region = 0;
+    const bool sealed = bus->smbus.eeprom.loaded && eeprom_region(bus->smbus.eeprom.bytes, region);
+    u32 standard;
+    std::memcpy(&standard, &bus->smbus.eeprom.bytes[0x58], 4);
+    const char *place = !sealed ? "unknown (another key seals it)" : region == 1 ? "North America" :
+                        region == 2 ? "Japan" : region == 4 ? "Europe" : "unknown";
+    const char *tv = standard == 0x00400100 ? "NTSC-M" : standard == 0x00400200 ? "NTSC-J" :
+                     standard == 0x00800300 ? "PAL-I" : standard == 0x00400400 ? "PAL-M" : "unknown";
+    // A PAL console's dashboard switch for 60 Hz (PAL60): a title that offers 60 Hz reads it.
+    u32 video;
+    std::memcpy(&video, &bus->smbus.eeprom.bytes[0x94], 4);
+    const char *pal60 = standard != 0x00800300 ? "" : (video & 0x00400000) ? ", 60 Hz allowed (PAL60)" : ", 50 Hz only";
+    fprintf(stderr, "[xbox-kernel] frame %llu: the console's region is %s, its video %s (%08x)%s\n",
+            static_cast<unsigned long long>(bus->frames), place, tv, standard, pal60);
+    watch.last_tick = ram_dword(watch.tick_at);
+    watch.last_launch = ram_dword(watch.launch_at);
+}
+
+// The display mode the kernel set for the title, AvSetDisplayMode: the TV encoder's active
+// lines a field, register 84h with 86h bit 7 above it: 288 for PAL's 625-line 50 Hz frame,
+// 240-242 for the 525-line 60 Hz frame of NTSC and PAL60. The refresh is the encoder's: its
+// clock drives the CRTC, which keeps 525 lines a frame for a 640x480 picture the encoder
+// scales to PAL's 576.
+void DIAGNOSTICS::report_display_mode() {
+    auto &watch = kernel_watch;
     if (const auto &fp = bus->gpu.fp; fp.vdisplay_end && fp.vtotal > fp.vdisplay_end) {
         const u32 field = bus->smbus.encoder.registers[0x84] | static_cast<u32>(bus->smbus.encoder.registers[0x86] >> 7) << 8;
         const u64 mode = static_cast<u64>(fp.hdisplay_end) | static_cast<u64>(fp.vdisplay_end) << 16 | static_cast<u64>(fp.vtotal) << 32 | static_cast<u64>(field) << 48;
-        if (mode != w.mode_said) {
-            w.mode_said = mode;
+        if (mode != watch.mode_said) {
+            watch.mode_said = mode;
             u32 standard;
             std::memcpy(&standard, &bus->smbus.eeprom.bytes[0x58], 4);
             const char *rate = field >= 280 && field <= 290 ? "625 lines at 50 Hz (PAL50)"
@@ -94,57 +96,66 @@ void DIAGNOSTICS::watch_kernel_launches() {
                     static_cast<unsigned long long>(bus->frames), fp.hdisplay_end + 1, fp.vdisplay_end + 1, field, rate);
         }
     }
-    const u32 tick = dword(w.tick_at), launch = dword(w.launch_at);
-    say_guest_exceptions(tick < w.last_tick);
-    if (tick < w.last_tick)
-        fprintf(stderr, "[xbox-kernel] frame %llu: the kernel restarted (KeTickCount %u, was %u)\n",
-                static_cast<unsigned long long>(bus->frames), tick, w.last_tick);
-    if (launch != w.last_launch && launch) {
-        // LAUNCH_DATA_HEADER: the launch type, the launching title, and the image's path.
-        const u32 page = launch - 0x80000000u;
-        if (launch >= 0x80000000u && static_cast<u64>(page) + 4096 <= core::ram_size) {
-            char path[121]{};
-            std::memcpy(path, memory + page + 8, sizeof(path) - 1);
-            for (char &c : path) if (c && (c < 32 || c > 126)) c = '?';
-            u64 contents = 1469598103934665603ull;
-            for (u32 n = 0; n < 8 + sizeof(path); ++n) contents = (contents ^ memory[page + n]) * 1099511628211ull;
-            if (contents == w.said && bus->frames - w.said_frame < 60) {
-                w.last_tick = tick;
-                w.last_launch = launch;
-                return;
-            }
-            w.said = contents;
-            w.said_frame = bus->frames;
-            fprintf(stderr, "[xbox-kernel] frame %llu: a title launches an image (launch data at %08x: type %u, "
-                    "title %08x, path \"%s\")\n", static_cast<unsigned long long>(bus->frames), launch, dword(page),
-                    dword(page + 4), path);
-            // Type 1 asks the dashboard for a screen: the page's data at 400h is the reason, a context, and two
-            // parameters (for an error, which one; for settings, which page).
-            if (dword(page) == 1) {
-                const u32 reason = dword(page + 0x400), first = dword(page + 0x408);
-                static constexpr const char *reasons[]{"its main menu", "an error", "its memory area", "its settings",
-                                                       "its music", "its network settings", "an Xbox Live sign-up"};
-                static constexpr const char *errors[]{"", ": the title's image is invalid", ": the hard disk is invalid",
-                                                      ": the title is for another region",
-                                                      ": parental controls block the title",
-                                                      ": the title may not run from this media"};
-                static constexpr const char *settings[]{": the clock", ": the time zone", ": the language", ": video",
-                                                        ": audio"};
-                const char *detail = reason == 1 && first < std::size(errors) ? errors[first]
-                                   : reason == 3 && first >= 0x40 && first < 0x40 + std::size(settings) ? settings[first - 0x40]
-                                   : "";
-                fprintf(stderr, "[xbox-kernel] frame %llu: the title asks the dashboard for %s%s (reason %u, context "
-                                "%08x, parameters %08x %08x)\n", static_cast<unsigned long long>(bus->frames),
-                        reason < std::size(reasons) ? reasons[reason] : "an unknown screen", detail, reason,
-                        dword(page + 0x404), first, dword(page + 0x40c));
-            }
-        } else {
-            fprintf(stderr, "[xbox-kernel] frame %llu: a title launches an image (launch data at %08x)\n",
-                    static_cast<unsigned long long>(bus->frames), launch);
+}
+
+void DIAGNOSTICS::report_launch(u32 launch) {
+    auto &watch = kernel_watch;
+    const u8 *memory = bus->ram_data();
+    // LAUNCH_DATA_HEADER: the launch type, the launching title, and the image's path.
+    const u32 page = launch - 0x80000000u;
+    if (launch >= 0x80000000u && static_cast<u64>(page) + 4096 <= core::ram_size) {
+        char path[121]{};
+        std::memcpy(path, memory + page + 8, sizeof(path) - 1);
+        for (char &c : path) if (c && (c < 32 || c > 126)) c = '?';
+        u64 contents = 1469598103934665603ull;
+        for (u32 n = 0; n < 8 + sizeof(path); ++n) contents = (contents ^ memory[page + n]) * 1099511628211ull;
+        if (contents == watch.said && bus->frames - watch.said_frame < 60) return;
+        watch.said = contents;
+        watch.said_frame = bus->frames;
+        fprintf(stderr, "[xbox-kernel] frame %llu: a title launches an image (launch data at %08x: type %u, "
+                "title %08x, path \"%s\")\n", static_cast<unsigned long long>(bus->frames), launch, ram_dword(page),
+                ram_dword(page + 4), path);
+        // Type 1 asks the dashboard for a screen: the page's data at 400h is the reason, a context, and two
+        // parameters (for an error, which one; for settings, which page).
+        if (ram_dword(page) == 1) {
+            const u32 reason = ram_dword(page + 0x400), first = ram_dword(page + 0x408);
+            static constexpr const char *reasons[]{"its main menu", "an error", "its memory area", "its settings",
+                                                   "its music", "its network settings", "an Xbox Live sign-up"};
+            static constexpr const char *errors[]{"", ": the title's image is invalid", ": the hard disk is invalid",
+                                                  ": the title is for another region",
+                                                  ": parental controls block the title",
+                                                  ": the title may not run from this media"};
+            static constexpr const char *settings[]{": the clock", ": the time zone", ": the language", ": video",
+                                                    ": audio"};
+            const char *detail = reason == 1 && first < std::size(errors) ? errors[first]
+                               : reason == 3 && first >= 0x40 && first < 0x40 + std::size(settings) ? settings[first - 0x40]
+                               : "";
+            fprintf(stderr, "[xbox-kernel] frame %llu: the title asks the dashboard for %s%s (reason %u, context "
+                            "%08x, parameters %08x %08x)\n", static_cast<unsigned long long>(bus->frames),
+                    reason < std::size(reasons) ? reasons[reason] : "an unknown screen", detail, reason,
+                    ram_dword(page + 0x404), first, ram_dword(page + 0x40c));
         }
+    } else {
+        fprintf(stderr, "[xbox-kernel] frame %llu: a title launches an image (launch data at %08x)\n",
+                static_cast<unsigned long long>(bus->frames), launch);
     }
-    w.last_tick = tick;
-    w.last_launch = launch;
+}
+
+void DIAGNOSTICS::watch_kernel_launches() {
+    auto &watch = kernel_watch;
+    if (!watch.resolved) {
+        resolve_kernel_watch();
+        if (!watch.resolved) return;
+    }
+    report_display_mode();
+    const u32 tick = ram_dword(watch.tick_at), launch = ram_dword(watch.launch_at);
+    say_guest_exceptions(tick < watch.last_tick);
+    if (tick < watch.last_tick)
+        fprintf(stderr, "[xbox-kernel] frame %llu: the kernel restarted (KeTickCount %u, was %u)\n",
+                static_cast<unsigned long long>(bus->frames), tick, watch.last_tick);
+    if (launch != watch.last_launch && launch) report_launch(launch);
+    watch.last_tick = tick;
+    watch.last_launch = launch;
 }
 
 void DIAGNOSTICS::watch_stuck_guest() {

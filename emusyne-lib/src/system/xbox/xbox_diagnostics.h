@@ -70,6 +70,10 @@ struct DIAGNOSTICS {
     void count_irq(u8) {}
 #endif
     void watch_kernel_launches();
+    void resolve_kernel_watch();
+    void report_display_mode();
+    void report_launch(u32 launch);
+    [[nodiscard]] u32 ram_dword(u32 at) const;
     void say_guest_exceptions(bool kernel_restarted);
     void watch_stuck_guest();
     void report_stuck_guest();
