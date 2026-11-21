@@ -171,6 +171,7 @@ set(SOURCE_LIST
         "src/component/gpu/nvxx/pfifo/cache.h"
         "src/component/gpu/nvxx/pfifo/cache.cpp"
         "src/component/gpu/nvxx/pfifo/pusher.cpp"
+        "src/component/gpu/nvxx/completions.cpp"
         "src/component/gpu/nvxx/pfifo/puller.cpp"
         "src/component/gpu/nvxx/pgraph/pgraph.h"
         "src/component/gpu/nvxx/pgraph/pgraph.cpp"
