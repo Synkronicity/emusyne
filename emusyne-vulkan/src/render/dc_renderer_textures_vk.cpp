@@ -364,25 +364,7 @@ bool dc_renderer::make_view_pipeline() {
 }
 
 void dc_renderer::make_views() {
-    std::vector<const rtt_view *> wanted;
-    for (const rtt_view &v : views) {
-        const auto it = texcache.find(v.texture);
-        if (it != texcache.end() && it->second.view == v) {
-            it->second.last_frame = frame_counter;
-            continue;
-        }
-        const guest_copy *c = copy_of(v.copy);
-        const u64 last = static_cast<u64>(v.first) + static_cast<u64>(v.height - 1) * v.row_stride + v.width;
-        if (!c || c->drawing != v.drawing || !v.width || !v.height || last * 4 > c->bytes || v.format > 2 ||
-            v.packmode > 3) {
-            static bool told;
-            if (!told) std::fprintf(stderr, "[dc] a texture's view of render %llu is not in its copy; it decodes VRAM\n",
-                                    static_cast<unsigned long long>(v.drawing));
-            told = true;
-            continue;
-        }
-        wanted.push_back(&v);
-    }
+    std::vector<const rtt_view *> wanted = collect_wanted_views();
     if (wanted.empty() || !make_view_pipeline()) return;
     const VkBuffer table = view_table();
     if (!table) return;
@@ -437,44 +419,75 @@ void dc_renderer::make_views() {
         VkDescriptorSet set{};
         vkAllocateDescriptorSets(ctx->device, &ai, &set);
         ++sets;
-        const VkDescriptorBufferInfo infos[3] = {{c.buffer, 0, VK_WHOLE_SIZE}, {table, 0, VK_WHOLE_SIZE}, {texels, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet writes[3]{};
-        for (u32 i = 0; i < 3; ++i) {
-            writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[i].dstSet = set;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &infos[i];
-        }
-        vkUpdateDescriptorSets(ctx->device, 3, writes, 0, nullptr);
+        write_view_descriptors(set, c, table, texels);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_view, 0, 1, &set, 0, nullptr);
         const u32 push[7] = {v->first, v->row_stride, v->width, v->height, v->format, v->packmode, v->kval};
         vkCmdPushConstants(cb, pl_view, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
         vkCmdDispatch(cb, (v->width * v->height + 63) / 64, 1, 1);
-        VkBufferMemoryBarrier made{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        made.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        made.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        made.srcQueueFamilyIndex = made.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        made.buffer = texels;
-        made.size = VK_WHOLE_SIZE;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &made,
-                             0, nullptr);
-        img_barrier(cb, t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkBufferImageCopy region = {};
-        region.bufferRowLength = v->width;
-        region.bufferImageHeight = v->height;
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {v->width, v->height, 1};
-        vkCmdCopyBufferToImage(cb, texels, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        img_barrier(cb, t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        record_view_copy(cb, v, texels, t);
         auto it = texcache.find(v->texture);
         if (it != texcache.end() && it->second.t.img != white_tex.img) destroy_tex(it->second.t);
         texcache[v->texture] = {t, 0, frame_counter, {}, *v};
     }
     flush();
+}
+
+std::vector<const dc_renderer::rtt_view *> dc_renderer::collect_wanted_views() {
+    std::vector<const rtt_view *> wanted;
+    for (const rtt_view &v : views) {
+        const auto it = texcache.find(v.texture);
+        if (it != texcache.end() && it->second.view == v) {
+            it->second.last_frame = frame_counter;
+            continue;
+        }
+        const guest_copy *c = copy_of(v.copy);
+        const u64 last = static_cast<u64>(v.first) + static_cast<u64>(v.height - 1) * v.row_stride + v.width;
+        if (!c || c->drawing != v.drawing || !v.width || !v.height || last * 4 > c->bytes || v.format > 2 ||
+            v.packmode > 3) {
+            static bool told;
+            if (!told) std::fprintf(stderr, "[dc] a texture's view of render %llu is not in its copy; it decodes VRAM\n",
+                                    static_cast<unsigned long long>(v.drawing));
+            told = true;
+            continue;
+        }
+        wanted.push_back(&v);
+    }
+    return wanted;
+}
+
+void dc_renderer::write_view_descriptors(VkDescriptorSet set, const guest_copy &c, VkBuffer table, VkBuffer texels) {
+    const VkDescriptorBufferInfo infos[3] = {{c.buffer, 0, VK_WHOLE_SIZE}, {table, 0, VK_WHOLE_SIZE}, {texels, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet writes[3]{};
+    for (u32 i = 0; i < 3; ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(ctx->device, 3, writes, 0, nullptr);
+}
+
+void dc_renderer::record_view_copy(VkCommandBuffer cb, const rtt_view *v, VkBuffer texels, const vtex &t) {
+    VkBufferMemoryBarrier made{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    made.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    made.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    made.srcQueueFamilyIndex = made.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    made.buffer = texels;
+    made.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &made,
+                         0, nullptr);
+    img_barrier(cb, t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy region = {};
+    region.bufferRowLength = v->width;
+    region.bufferImageHeight = v->height;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {v->width, v->height, 1};
+    vkCmdCopyBufferToImage(cb, texels, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    img_barrier(cb, t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
 
 #endif

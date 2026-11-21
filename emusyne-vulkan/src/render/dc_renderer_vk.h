@@ -101,6 +101,9 @@ private:
     bool render_pass_internal(const snapshot &s, bool to_vram, const u32 *seed, const guest_copy *copy = nullptr,
                               u32 *out = nullptr);
     void make_views();
+    std::vector<const rtt_view *> collect_wanted_views();
+    void write_view_descriptors(VkDescriptorSet set, const guest_copy &c, VkBuffer table, VkBuffer texels);
+    void record_view_copy(VkCommandBuffer cb, const rtt_view *v, VkBuffer texels, const vtex &t);
     bool make_view_pipeline();
     VkBuffer view_table();
     VkBuffer view_table_buf{};
