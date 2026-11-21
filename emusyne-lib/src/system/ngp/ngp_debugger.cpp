@@ -51,6 +51,12 @@ static void sample_audio_debug_min(void *ptr, u64 key, u64 clock_val, u32 jitter
     th->scheduler.only_add_abs(static_cast<i64>(th->audio.next_sample_cycle_min), key, th, &sample_audio_debug_min, nullptr);
 }
 
+void core::register_debug_scheduler_callbacks()
+{
+    scheduler.register_callback(this, &sample_audio_debug_max, &sample_audio_debug_max, nullptr);
+    scheduler.register_callback(this, &sample_audio_debug_min, &sample_audio_debug_min, nullptr);
+}
+
 u32 core::finish_frame()
 {
     ensure_work_ram_bound();

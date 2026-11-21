@@ -21,6 +21,7 @@ void core::register_scheduler_callbacks()
     kxge.register_scheduler_callbacks(scheduler);
     apu.register_scheduler_callbacks(scheduler);
     register_z80_scheduler_callback();
+    register_debug_scheduler_callbacks();
 }
 
 void core::save_state(serialized_state &state)

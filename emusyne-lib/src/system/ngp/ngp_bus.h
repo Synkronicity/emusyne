@@ -145,6 +145,7 @@ public:
     void load_state(serialized_state &state, deserialize_ret &ret) final;
     void register_scheduler_callbacks();
     void register_z80_scheduler_callback();
+    void register_debug_scheduler_callbacks();
     bool have_sched_section{};
 };
 }
