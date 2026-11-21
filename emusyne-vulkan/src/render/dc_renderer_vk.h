@@ -17,7 +17,7 @@ struct vk_context;
 struct VmaAllocator_T;
 using VmaAllocator = VmaAllocator_T *;
 
-struct dc_gpu_renderer {
+struct dc_renderer {
     using snapshot = DREAMCAST::HOLLY::core::render_snapshot_t;
     bool setup(vk_context *ctx, u32 width, u32 height);
     void teardown();
@@ -95,7 +95,7 @@ private:
         u64 drawing{};
     };
     std::vector<guest_copy> copies;
-    dc_gpu_renderer *owner{};
+    dc_renderer *owner{};
     guest_copy *copy_for(u32 copy, u64 bytes);
     [[nodiscard]] const guest_copy *copy_of(u32 copy) const;
     void record_guest_copy(VkCommandBuffer cb, VkBuffer buffer);
@@ -213,7 +213,7 @@ private:
     };
     DecodeResult decode_cpu(const DREAMCAST::HOLLY::texture_source &source, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp);
     void prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &s);
-    std::unique_ptr<dc_gpu_renderer> rtt_renderer;
+    std::unique_ptr<dc_renderer> rtt_renderer;
     std::shared_ptr<std::vector<u8>> vram_store;
     std::shared_ptr<std::vector<u64>> version_store;
     const u8 *vram{};

@@ -7,7 +7,7 @@
 #include <cstring>
 #include "render/vk_context.h"
 
-template struct render_worker<dc_gpu_renderer>;
+template struct render_worker<dc_renderer>;
 
 namespace {
 u64 now_ns() {
@@ -137,13 +137,13 @@ dc_host_renderer::job &dc_host_renderer::new_job(job::kind what) {
 
 u64 dc_host_renderer::run(job &j) {
     job *const handed_job = &j;
-    j.number = worker.run([this, handed_job](dc_gpu_renderer &r) {
+    j.number = worker.run([this, handed_job](dc_renderer &r) {
         job &w = *handed_job;
         if (w.forget) r.forget_textures();
         if (!w.pages.empty()) r.apply_pages(w.pages.data(), w.pages.size(), w.bytes.data(), w.versions.data());
         const auto configure = [&] {
             r.force_32bit = w.config.force_32bit;
-            r.oit_mode = w.config.oit ? dc_gpu_renderer::oit_t::abuffer : dc_gpu_renderer::oit_t::sorted;
+            r.oit_mode = w.config.oit ? dc_renderer::oit_t::abuffer : dc_renderer::oit_t::sorted;
             r.set_ssaa(w.config.ssaa);
             r.set_render_size(w.config.width, w.config.height);
         };
@@ -242,7 +242,7 @@ void dc_host_renderer::release(target_record &record) {
 }
 
 bool dc_host_renderer::view_of(const job &j, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp,
-                               u32 base, u32 size, dc_gpu_renderer::rtt_view &view) {
+                               u32 base, u32 size, dc_renderer::rtt_view &view) {
     // Non-twiddled 16-bit texels.
     if (tcw.normal.pixel_format > 2 || tcw.normal.vq_compressed || tcw.normal.mipmapped || !tcw.normal.scan_order ||
         !size || targets.pending.empty())
@@ -339,10 +339,10 @@ void dc_host_renderer::collect_pages(job &j) {
                     for (u32 page = from >> 12; page <= (to - 1) >> 12 && !pending; ++page)
                         pending = holly->area32_page_pending(page << 12);
                 });
-                dc_gpu_renderer::rtt_view view;
+                dc_renderer::rtt_view view;
                 if (pending && !view_of(j, p.tcw, p.tsp_word, base, size, view)) {
                     holly->touch_linear(base, base + size);
-                } else if (pending && std::none_of(j.views.begin(), j.views.end(), [&](const dc_gpu_renderer::rtt_view &v) {
+                } else if (pending && std::none_of(j.views.begin(), j.views.end(), [&](const dc_renderer::rtt_view &v) {
                                return v.texture == view.texture;
                            })) {
                     j.views.push_back(view);
@@ -494,7 +494,7 @@ i32 dc_host_renderer::claim_display() {
     return chosen;
 }
 
-void dc_host_renderer::publish_display(u32 slot, u64 sequence, const dc_gpu_renderer::display_image &image) {
+void dc_host_renderer::publish_display(u32 slot, u64 sequence, const dc_renderer::display_image &image) {
     {
         std::lock_guard guard(display_lock);
         auto &d = displays[slot];

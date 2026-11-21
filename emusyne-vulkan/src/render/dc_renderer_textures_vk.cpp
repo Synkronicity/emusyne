@@ -8,7 +8,7 @@ const u32 rtt_view_cs_spv[] = {
 constexpr size_t rtt_view_cs_bytes = sizeof(rtt_view_cs_spv);
 }
 
-void dc_gpu_renderer::upload_level(VkImage img, u32 level, u32 lw, u32 lh, const u32 *px) {
+void dc_renderer::upload_level(VkImage img, u32 level, u32 lw, u32 lh, const u32 *px) {
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(lw) * lh * 4;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -38,14 +38,14 @@ void dc_gpu_renderer::upload_level(VkImage img, u32 level, u32 lw, u32 lh, const
     vmaDestroyBuffer(allocator, staging, salloc);
 }
 
-void dc_gpu_renderer::begin_upload_batch()
+void dc_renderer::begin_upload_batch()
 {
     if (batch_cb) return;
     batch_cb = begin_cmd();
     batch_bytes = 0;
 }
 
-void dc_gpu_renderer::end_upload_batch()
+void dc_renderer::end_upload_batch()
 {
     if (!batch_cb) return;
     VkCommandBuffer cb = batch_cb;
@@ -56,7 +56,7 @@ void dc_gpu_renderer::end_upload_batch()
     batch_bytes = 0;
 }
 
-dc_gpu_renderer::vtex dc_gpu_renderer::make_texture(u32 w, u32 h, const u32 *px, u32 levels) {
+dc_renderer::vtex dc_renderer::make_texture(u32 w, u32 h, const u32 *px, u32 levels) {
     vtex t{};
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D; ii.format = color_format; ii.extent = {w, h, 1};
@@ -75,12 +75,12 @@ dc_gpu_renderer::vtex dc_gpu_renderer::make_texture(u32 w, u32 h, const u32 *px,
     return t;
 }
 
-void dc_gpu_renderer::destroy_tex(vtex &t) {
+void dc_renderer::destroy_tex(vtex &t) {
     if (t.view) { vkDestroyImageView(ctx->device, t.view, nullptr); t.view = nullptr; }
     if (t.img) { vmaDestroyImage(allocator, t.img, static_cast<VmaAllocation>(t.alloc)); t.img = nullptr; t.alloc = nullptr; }
 }
 
-VkImage dc_gpu_renderer::get_texture(const DREAMCAST::HOLLY::texture_source &source, const TCW &tcw, const TSP_WORD &tsp, VkImageView &out_view) {
+VkImage dc_renderer::get_texture(const DREAMCAST::HOLLY::texture_source &source, const TCW &tcw, const TSP_WORD &tsp, VkImageView &out_view) {
     u64 key = (static_cast<u64>(tcw.normal.u) << 6) | (tsp.u & 0x3F);
     auto it = texcache.find(key);
     if (it != texcache.end() && it->second.last_frame == frame_counter) { out_view = it->second.t.view; return it->second.t.img; }
@@ -113,7 +113,7 @@ VkImage dc_gpu_renderer::get_texture(const DREAMCAST::HOLLY::texture_source &sou
             upload_level(t.img, L, lw, lw, lpx.data());
         }
     } else {
-        printf("dc_gpu_renderer_vk: texture create failed -> white fallback\n");
+        printf("dc_renderer_vk: texture create failed -> white fallback\n");
         t = white_tex;
     }
     texcache[key] = {t, hash, frame_counter, dep};
@@ -125,7 +125,7 @@ VkImage dc_gpu_renderer::get_texture(const DREAMCAST::HOLLY::texture_source &sou
     return t.img;
 }
 
-dc_gpu_renderer::DecodeResult dc_gpu_renderer::decode_cpu(const DREAMCAST::HOLLY::texture_source &source, const TCW &tcw, const TSP_WORD &tsp) {
+dc_renderer::DecodeResult dc_renderer::decode_cpu(const DREAMCAST::HOLLY::texture_source &source, const TCW &tcw, const TSP_WORD &tsp) {
     DecodeResult r;
     r.key = (static_cast<u64>(tcw.normal.u) << 6) | (tsp.u & 0x3F);
     r.hash = DREAMCAST::HOLLY::texture_source_hash(source, tcw, tsp);
@@ -145,7 +145,7 @@ dc_gpu_renderer::DecodeResult dc_gpu_renderer::decode_cpu(const DREAMCAST::HOLLY
     return r;
 }
 
-void dc_gpu_renderer::prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &s) {
+void dc_renderer::prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &s) {
     if (!g_work_pool.active()) { g_work_pool.start_default(); if (!g_work_pool.active()) return; }
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     auto _p0 = std::chrono::steady_clock::now();
@@ -187,7 +187,7 @@ void dc_gpu_renderer::prewarm_textures(const DREAMCAST::HOLLY::texture_source &s
 #endif
 }
 
-VkSampler dc_gpu_renderer::get_sampler(const TSP_WORD &tsp, bool mipmapped) {
+VkSampler dc_renderer::get_sampler(const TSP_WORD &tsp, bool mipmapped) {
     u32 cu = (tsp.clamp_uv >> 1) & 1, cv = tsp.clamp_uv & 1;
     u32 fu = (tsp.flip_uv >> 1) & 1, fv = tsp.flip_uv & 1;
     u32 lin = tsp.filter_mode != 0 ? 1 : 0, mm = mipmapped ? 1 : 0;
@@ -209,7 +209,7 @@ VkSampler dc_gpu_renderer::get_sampler(const TSP_WORD &tsp, bool mipmapped) {
     return samplers[key];
 }
 
-VkDescriptorSet dc_gpu_renderer::tex_descriptor(VkImageView view, VkSampler smp) {
+VkDescriptorSet dc_renderer::tex_descriptor(VkImageView view, VkSampler smp) {
     auto key = std::make_pair(view, smp);
     auto it = frame_desc.find(key); if (it != frame_desc.end()) return it->second;
     VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -231,7 +231,7 @@ VkDescriptorSet dc_gpu_renderer::tex_descriptor(VkImageView view, VkSampler smp)
 }
 
 
-VkBuffer dc_gpu_renderer::view_table() {
+VkBuffer dc_renderer::view_table() {
     if (owner) return owner->view_table();
     if (view_table_buf) return view_table_buf;
     std::vector<u8> memory(static_cast<size_t>(8) << 20);
@@ -268,7 +268,7 @@ VkBuffer dc_gpu_renderer::view_table() {
     return view_table_buf;
 }
 
-bool dc_gpu_renderer::make_view_pipeline() {
+bool dc_renderer::make_view_pipeline() {
     if (pipe_view) return true;
     if (view_pipeline_failed) return false;
     view_pipeline_failed = true;
@@ -307,7 +307,7 @@ bool dc_gpu_renderer::make_view_pipeline() {
     return true;
 }
 
-void dc_gpu_renderer::make_views() {
+void dc_renderer::make_views() {
     std::vector<const rtt_view *> wanted;
     for (const rtt_view &v : views) {
         const auto it = texcache.find(v.texture);

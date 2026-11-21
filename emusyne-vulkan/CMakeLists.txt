@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/modules)
 
 # Vulkan renderer module: the shared vk_context plus one concrete renderer class per system
-# (dc_gpu_renderer, pc_glide_renderer). No abstraction layer -- consumers construct the renderer
+# (dc_renderer, pc_glide_renderer). No abstraction layer -- consumers construct the renderer
 # they need with the shared vk_context. emusyne-lib stays Vulkan-free; only this module (and the
 # GUI/headless executables that link it) see Vulkan.
 

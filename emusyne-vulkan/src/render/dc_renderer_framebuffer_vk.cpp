@@ -1,7 +1,7 @@
 #include "render/dc_renderer_vk_internal.h"
 
 #ifdef JSM_VULKAN
-void dc_gpu_renderer::read_color_rect(u32 w, u32 h, u32 *out) {
+void dc_renderer::read_color_rect(u32 w, u32 h, u32 *out) {
     if (!initialized || !color_img || !w || !h) return;
     wait_frame();
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
@@ -35,7 +35,7 @@ void dc_gpu_renderer::read_color_rect(u32 w, u32 h, u32 *out) {
     vmaDestroyBuffer(allocator, dl, dalloc);
 }
 
-void dc_gpu_renderer::blit_scanout(const u32 *src, u32 fw, u32 fh) {
+void dc_renderer::blit_scanout(const u32 *src, u32 fw, u32 fh) {
     if (!initialized) return;
     wait_frame();
     reconfigure();
@@ -74,7 +74,7 @@ void dc_gpu_renderer::blit_scanout(const u32 *src, u32 fw, u32 fh) {
 }
 
 // When FB_X/Y_CLIP is a partial window, real HW leaves FB content outside the window untouched.
-void dc_gpu_renderer::seed_target(const snapshot &s, const u32 *seed, u32 tw, u32 th) {
+void dc_renderer::seed_target(const snapshot &s, const u32 *seed, u32 tw, u32 th) {
     const u32 fw = s.fb_w ? s.fb_w : 640, fh = s.fb_h ? s.fb_h : 480;
     fb_pixels.assign(static_cast<size_t>(tw) * th, 0);
     if (seed)
@@ -104,7 +104,7 @@ void dc_gpu_renderer::seed_target(const snapshot &s, const u32 *seed, u32 tw, u3
     vmaDestroyBuffer(allocator, staging, salloc);
 }
 
-bool dc_gpu_renderer::read_rgba(u32 *out) {
+bool dc_renderer::read_rgba(u32 *out) {
     if (!initialized) return false;
     wait_frame();
     VkImage src = output_image();

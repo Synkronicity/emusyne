@@ -33,7 +33,7 @@ void fill16(core &h, u32 base, u32 bytes, u16 value) {
 
 // A render handed to a renderer as the machine hands it over: the registers as they are, and the VRAM
 // pages whose versions changed since that renderer last had them.
-void hand_over(core &h, dc_gpu_renderer &renderer, std::vector<u64> &handed, core::render_snapshot_t &pass) {
+void hand_over(core &h, dc_renderer &renderer, std::vector<u64> &handed, core::render_snapshot_t &pass) {
     h.capture_registers(pass.regs);
     std::vector<u16> pages;
     std::vector<u8> bytes;
@@ -162,7 +162,7 @@ int main() {
         info.pfnUserCallback = validation; info.pUserData = &errors;
         check(create(context.instance, &info, nullptr, &messenger) == VK_SUCCESS, "validation listener");
     }
-    dc_gpu_renderer renderer;
+    dc_renderer renderer;
     check(renderer.setup(&context, 64, 64), "renderer setup");
     core::render_snapshot_t s{};
     s.fb_w = s.fb_h = 64; s.clip_x1 = s.clip_y1 = 63;
@@ -282,12 +282,12 @@ int main() {
     s.lists[0].clear();
     auto &tp = s.lists[2].push(); tp = translucent;
     tp.tsp_word.SRC_alpha_instr = 1; tp.tsp_word.DST_alpha_instr = 0;
-    renderer.oit_mode = dc_gpu_renderer::oit_t::abuffer;
+    renderer.oit_mode = dc_renderer::oit_t::abuffer;
     render_color(0xff0000ff, "A-buffer shading");
     context.frag_shader_interlock = false;
-    dc_gpu_renderer atomic_renderer;
+    dc_renderer atomic_renderer;
     check(atomic_renderer.setup(&context, 64, 64), "atomic A-buffer setup");
-    atomic_renderer.oit_mode = dc_gpu_renderer::oit_t::abuffer;
+    atomic_renderer.oit_mode = dc_renderer::oit_t::abuffer;
     std::vector<u64> atomic_handed(core::VRAM_NPAGES, ~0ull);
     hand_over(*h, atomic_renderer, atomic_handed, s);
     atomic_renderer.render_display(s, nullptr);
@@ -296,7 +296,7 @@ int main() {
     atomic_renderer.teardown();
     context.frag_shader_interlock = interlock;
     s.lists[2].clear(); s.lists[0].push() = translucent;
-    renderer.oit_mode = dc_gpu_renderer::oit_t::sorted;
+    renderer.oit_mode = dc_renderer::oit_t::sorted;
     // 24-bit writeback used to return before dirty tracking, and interleaved
     // scanout used to mark the CPU address instead of the texture address.
     const u32 one = 0xff123456;

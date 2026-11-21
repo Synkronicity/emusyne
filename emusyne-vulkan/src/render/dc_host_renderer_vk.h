@@ -15,12 +15,12 @@
 
 struct vk_context;
 
-struct dc_render_worker : render_worker<dc_gpu_renderer> {
+struct dc_render_worker : render_worker<dc_renderer> {
     dc_render_worker() : render_worker(4) {}
     bool start(vk_context *context);
     ~dc_render_worker() { stop(); }
 };
-extern template struct render_worker<dc_gpu_renderer>;
+extern template struct render_worker<dc_renderer>;
 
 struct dc_host_renderer {
     ~dc_host_renderer();
@@ -75,7 +75,7 @@ private:
         std::vector<u64> versions;
         std::vector<u32> seed;
         std::vector<u32> pixels;
-        std::vector<dc_gpu_renderer::rtt_view> views;
+        std::vector<dc_renderer::rtt_view> views;
         u32 width{}, height{};
         u32 store_x{}, store_y{};
         bool store{};
@@ -124,7 +124,7 @@ private:
     static bool store_rect(const snapshot &s, u32 &x, u32 &y, u32 &w, u32 &h);
     void pend(const target_key &key, job &j, u32 kval);
     bool view_of(const job &j, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp, u32 base,
-                 u32 size, dc_gpu_renderer::rtt_view &view);
+                 u32 size, dc_renderer::rtt_view &view);
     void touch(u32 begin, u32 end);
     void release(target_record &record);
     void publish_pending();
@@ -132,10 +132,10 @@ private:
         u64 sequence{};
         bool presenting{};
         u32 held{};
-        dc_gpu_renderer::display_image image{};
+        dc_renderer::display_image image{};
     };
     i32 claim_display();
-    void publish_display(u32 slot, u64 sequence, const dc_gpu_renderer::display_image &image);
+    void publish_display(u32 slot, u64 sequence, const dc_renderer::display_image &image);
 
     DREAMCAST::HOLLY::core *holly{};
     vk_context *vk{};
@@ -158,7 +158,7 @@ private:
     u64 last_present_job{};
     std::mutex display_lock;
     std::condition_variable display_published;
-    std::array<display_record, dc_gpu_renderer::display_slots> displays{};
+    std::array<display_record, dc_renderer::display_slots> displays{};
     i32 newest_display{-1};
     std::atomic<u64> newest_sequence{};
     totals stats;

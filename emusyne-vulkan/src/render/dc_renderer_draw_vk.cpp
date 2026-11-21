@@ -2,7 +2,7 @@
 #include "helpers/test_env.h"
 
 #ifdef JSM_VULKAN
-dc_gpu_renderer::guest_copy *dc_gpu_renderer::copy_for(u32 copy, u64 bytes) {
+dc_renderer::guest_copy *dc_renderer::copy_for(u32 copy, u64 bytes) {
     if (copy == no_copy || owner) return nullptr;
     if (copy >= copies.size()) copies.resize(static_cast<size_t>(copy) + 1);
     guest_copy &c = copies[copy];
@@ -30,19 +30,19 @@ dc_gpu_renderer::guest_copy *dc_gpu_renderer::copy_for(u32 copy, u64 bytes) {
     return &c;
 }
 
-const dc_gpu_renderer::guest_copy *dc_gpu_renderer::copy_of(u32 copy) const {
+const dc_renderer::guest_copy *dc_renderer::copy_of(u32 copy) const {
     const std::vector<guest_copy> &all = owner ? owner->copies : copies;
     return copy < all.size() && all[copy].buffer ? &all[copy] : nullptr;
 }
 
-void dc_gpu_renderer::render_display(const snapshot &pass, const u32 *seed, u32 *out, u32 copy, u64 drawing) {
+void dc_renderer::render_display(const snapshot &pass, const u32 *seed, u32 *out, u32 copy, u64 drawing) {
     guest_copy *c = out ? copy_for(copy, static_cast<u64>(640) * 480 * 4) : nullptr;
     if (c) c->drawing = drawing;
     if (!render_pass_internal(pass, false, seed, c, out) || (out && !c))
         if (out && !read_guest_rgba(out)) std::memset(out, 0, static_cast<size_t>(640) * 480 * 4);
 }
 
-void dc_gpu_renderer::render_rtt(const snapshot &pass, u32 *out, u32 copy, u64 drawing) {
+void dc_renderer::render_rtt(const snapshot &pass, u32 *out, u32 copy, u64 drawing) {
     const u32 w = std::clamp(pass.fb_w, 1u, 2048u);
     const u32 h = std::clamp(pass.fb_h, 1u, 2048u);
     guest_copy *c = copy_for(copy, static_cast<u64>(w) * h * 4);
@@ -53,7 +53,7 @@ void dc_gpu_renderer::render_rtt(const snapshot &pass, u32 *out, u32 copy, u64 d
         c->drawing = drawing;
     };
     if (!rtt_renderer) {
-        auto renderer = std::make_unique<dc_gpu_renderer>();
+        auto renderer = std::make_unique<dc_renderer>();
         renderer->vram_store = vram_store;
         renderer->version_store = version_store;
         renderer->owner = this;
@@ -90,7 +90,7 @@ void dc_gpu_renderer::render_rtt(const snapshot &pass, u32 *out, u32 copy, u64 d
 #endif
 }
 
-bool dc_gpu_renderer::render_pass_internal(const snapshot &s, bool to_vram, const u32 *seed, const guest_copy *copy,
+bool dc_renderer::render_pass_internal(const snapshot &s, bool to_vram, const u32 *seed, const guest_copy *copy,
                                            u32 *out) {
     if (!initialized) return false;
     wait_frame();
@@ -253,7 +253,7 @@ bool dc_gpu_renderer::render_pass_internal(const snapshot &s, bool to_vram, cons
     u32 rw = width, rh = height, rss = ss;
     if (to_vram) {
         rw = static_cast<u32>(fb_w); rh = static_cast<u32>(fb_h); rss = 1;
-        if (rw > width) { printf("dc_gpu_renderer: RTT %ux%u exceeds %ux%u target; clamping\n", rw, rh, width, height); rw = width; }
+        if (rw > width) { printf("dc_renderer: RTT %ux%u exceeds %ux%u target; clamping\n", rw, rh, width, height); rw = width; }
         if (rh > height) rh = height;
     }
     const i32 tw = static_cast<i32>(rw * rss), th = static_cast<i32>(rh * rss);

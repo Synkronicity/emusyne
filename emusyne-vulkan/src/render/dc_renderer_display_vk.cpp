@@ -12,7 +12,7 @@ constexpr VkImageUsageFlags display_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT 
 constexpr u32 pixels_w = 640, pixels_h = 480;
 }
 
-void dc_gpu_renderer::release_display_image(display_slot &slot) {
+void dc_renderer::release_display_image(display_slot &slot) {
     vk_external_memory::close(slot.memory_fd);
     if (slot.shared_memory) {
         if (slot.image) vkDestroyImage(ctx->device, slot.image, nullptr);
@@ -26,13 +26,13 @@ void dc_gpu_renderer::release_display_image(display_slot &slot) {
     slot.layout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
-void dc_gpu_renderer::destroy_display(display_slot &slot) {
+void dc_renderer::destroy_display(display_slot &slot) {
     release_display_image(slot);
     if (slot.pixels) vmaDestroyBuffer(allocator, slot.pixels, static_cast<VmaAllocation>(slot.pixels_allocation));
     slot = {};
 }
 
-bool dc_gpu_renderer::make_shared_display_image(display_slot &slot, const VkImageCreateInfo &create) {
+bool dc_renderer::make_shared_display_image(display_slot &slot, const VkImageCreateInfo &create) {
     if (!ctx->external_memory_fd) return false;
     VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
     external.handleTypes = vk_external_memory::handle_type();
@@ -76,7 +76,7 @@ bool dc_gpu_renderer::make_shared_display_image(display_slot &slot, const VkImag
     return true;
 }
 
-bool dc_gpu_renderer::make_display_image(display_slot &slot, u32 w, u32 h, bool share) {
+bool dc_renderer::make_display_image(display_slot &slot, u32 w, u32 h, bool share) {
     release_display_image(slot);
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image.imageType = VK_IMAGE_TYPE_2D;
@@ -125,14 +125,14 @@ bool dc_gpu_renderer::make_display_image(display_slot &slot, u32 w, u32 h, bool 
     return true;
 }
 
-dc_gpu_renderer::display_image dc_gpu_renderer::display_info(u32 slot) const {
+dc_renderer::display_image dc_renderer::display_info(u32 slot) const {
     if (slot >= display_slots) return {};
     const display_slot &d = displays[slot];
     return {d.width, d.height, d.generation, d.texture, d.memory_fd, d.shared_size, d.shared_type, ctx->device_uuid,
             static_cast<const u32 *>(d.pixels_map)};
 }
 
-bool dc_gpu_renderer::make_small_image() {
+bool dc_renderer::make_small_image() {
     if (small_img) return true;
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
@@ -153,7 +153,7 @@ bool dc_gpu_renderer::make_small_image() {
     return true;
 }
 
-void dc_gpu_renderer::record_reduce(VkCommandBuffer cb) {
+void dc_renderer::record_reduce(VkCommandBuffer cb) {
     img_barrier(cb, small_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -168,7 +168,7 @@ void dc_gpu_renderer::record_reduce(VkCommandBuffer cb) {
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 }
 
-void dc_gpu_renderer::record_guest_copy(VkCommandBuffer cb, VkBuffer buffer) {
+void dc_renderer::record_guest_copy(VkCommandBuffer cb, VkBuffer buffer) {
     VkImage src = output_image();
     const bool reduce = width != pixels_w || height != pixels_h;
     if (!src || (reduce && !make_small_image())) return;
@@ -195,7 +195,7 @@ void dc_gpu_renderer::record_guest_copy(VkCommandBuffer cb, VkBuffer buffer) {
     layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
-bool dc_gpu_renderer::read_guest_rgba(u32 *out) {
+bool dc_renderer::read_guest_rgba(u32 *out) {
     if (!initialized) return false;
     if (width == pixels_w && height == pixels_h) return read_rgba(out);
     wait_frame();
@@ -241,7 +241,7 @@ bool dc_gpu_renderer::read_guest_rgba(u32 *out) {
     return true;
 }
 
-bool dc_gpu_renderer::present(u32 slot, bool share, std::function<void()> ready) {
+bool dc_renderer::present(u32 slot, bool share, std::function<void()> ready) {
     if (!initialized || slot >= display_slots) return false;
     wait_frame();
     display_slot &d = displays[slot];

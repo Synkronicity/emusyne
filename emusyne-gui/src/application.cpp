@@ -2027,7 +2027,7 @@ void imgui_emusyne_app::show_host_display()
     static_assert(std::tuple_size_v<decltype(host_display_imports)> == NVxx_renderer::display_slots);
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
-    static_assert(std::tuple_size_v<decltype(host_display_imports)> == dc_gpu_renderer::display_slots);
+    static_assert(std::tuple_size_v<decltype(host_display_imports)> == dc_renderer::display_slots);
 #endif
     int &held = host_display_held[host_display_frames++ % host_display_held.size()];
     if (held >= 0) release_host_display_slot(u32(held));

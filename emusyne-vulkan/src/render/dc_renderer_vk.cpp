@@ -34,7 +34,7 @@ const u32 oit_resolve_fs_spv[] = {
 } // namespace
 
 
-VkCommandBuffer dc_gpu_renderer::begin_cmd() {
+VkCommandBuffer dc_renderer::begin_cmd() {
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
     VkCommandBuffer cb{}; vkAllocateCommandBuffers(ctx->device, &ai, &cb);
@@ -44,7 +44,7 @@ VkCommandBuffer dc_gpu_renderer::begin_cmd() {
     return cb;
 }
 
-void dc_gpu_renderer::submit_wait(VkCommandBuffer cb) {
+void dc_renderer::submit_wait(VkCommandBuffer cb) {
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     dbg_submits++;
 #endif
@@ -70,7 +70,7 @@ void dc_gpu_renderer::submit_wait(VkCommandBuffer cb) {
     completed_count = ++submitted_count;
 }
 
-void dc_gpu_renderer::submit_frame(VkCommandBuffer cb, std::function<void()> done) {
+void dc_renderer::submit_frame(VkCommandBuffer cb, std::function<void()> done) {
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     dbg_submits++;
 #endif
@@ -88,7 +88,7 @@ void dc_gpu_renderer::submit_frame(VkCommandBuffer cb, std::function<void()> don
     ++submitted_count;
 }
 
-void dc_gpu_renderer::wait_frame() {
+void dc_renderer::wait_frame() {
     if (!frame_pending) return;
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     auto _g0 = std::chrono::steady_clock::now();
@@ -109,17 +109,17 @@ void dc_gpu_renderer::wait_frame() {
     }
 }
 
-void dc_gpu_renderer::complete(bool wait) {
+void dc_renderer::complete(bool wait) {
     if (!frame_pending) return;
     if (wait || vkGetFenceStatus(ctx->device, frame_fence) == VK_SUCCESS) wait_frame();
 }
 
-void dc_gpu_renderer::complete_within(u64 timeout_ns) {
+void dc_renderer::complete_within(u64 timeout_ns) {
     if (frame_pending) vkWaitForFences(ctx->device, 1, &frame_fence, VK_TRUE, timeout_ns);
     complete(false);
 }
 
-void dc_gpu_renderer::apply_pages(const u16 *pages, size_t count, const u8 *bytes, const u64 *versions) {
+void dc_renderer::apply_pages(const u16 *pages, size_t count, const u8 *bytes, const u64 *versions) {
     if (!vram_store) return;
     u8 *memory = vram_store->data();
     u64 *page_versions = version_store->data();
@@ -130,23 +130,23 @@ void dc_gpu_renderer::apply_pages(const u16 *pages, size_t count, const u8 *byte
     }
 }
 
-void dc_gpu_renderer::forget_textures() {
+void dc_renderer::forget_textures() {
     wait_frame();
     for (auto &kv : texcache) if (kv.second.t.img != white_tex.img) destroy_tex(kv.second.t);
     texcache.clear();
     if (rtt_renderer) rtt_renderer->forget_textures();
 }
 
-VkShaderModule dc_gpu_renderer::load_spv(const u32 *code, size_t bytes) {
+VkShaderModule dc_renderer::load_spv(const u32 *code, size_t bytes) {
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = bytes; ci.pCode = code;
     VkShaderModule m{};
     if (vkCreateShaderModule(ctx->device, &ci, nullptr, &m) != VK_SUCCESS)
-        printf("dc_gpu_renderer_vk: shader module create failed\n");
+        printf("dc_renderer_vk: shader module create failed\n");
     return m;
 }
 
-VkImageView dc_gpu_renderer::make_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, u32 levels) {
+VkImageView dc_renderer::make_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, u32 levels) {
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
     vi.subresourceRange = {aspect, 0, levels, 0, 1};
@@ -155,7 +155,7 @@ VkImageView dc_gpu_renderer::make_view(VkImage img, VkFormat fmt, VkImageAspectF
     return v;
 }
 
-bool dc_gpu_renderer::alloc_targets() {
+bool dc_renderer::alloc_targets() {
     free_targets();
     const u32 sw = width * ss, sh = height * ss;
     VmaAllocationCreateInfo aci = {}; aci.usage = VMA_MEMORY_USAGE_AUTO;
@@ -187,7 +187,7 @@ bool dc_gpu_renderer::alloc_targets() {
     return true;
 }
 
-void dc_gpu_renderer::free_targets() {
+void dc_renderer::free_targets() {
     auto kill_img = [&](VkImage &im, VkImageView &v, void *&al) {
         if (v) { vkDestroyImageView(ctx->device, v, nullptr); v = nullptr; }
         if (im) { vmaDestroyImage(allocator, im, static_cast<VmaAllocation>(al)); im = nullptr; al = nullptr; }
@@ -199,7 +199,7 @@ void dc_gpu_renderer::free_targets() {
     free_oit_targets();
 }
 
-void dc_gpu_renderer::free_oit_targets() {
+void dc_renderer::free_oit_targets() {
     auto kb = [&](VkBuffer &b, void *&al) { if (b) { vmaDestroyBuffer(allocator, b, static_cast<VmaAllocation>(al)); b = nullptr; al = nullptr; } };
     if (oit_view) { vkDestroyImageView(ctx->device, oit_view, nullptr); oit_view = nullptr; }
     if (oit_image) { vmaDestroyImage(allocator, oit_image, static_cast<VmaAllocation>(oit_alloc)); oit_image = nullptr; oit_alloc = nullptr; }
@@ -208,7 +208,7 @@ void dc_gpu_renderer::free_oit_targets() {
     oit_append_set = oit_resolve_set = VK_NULL_HANDLE;
 }
 
-bool dc_gpu_renderer::ensure_oit_targets() {
+bool dc_renderer::ensure_oit_targets() {
     const u32 sw = width * ss, sh = height * ss;
     if (node_buf && oit_w == sw && oit_h == sh) return true;
     free_oit_targets();
@@ -268,7 +268,7 @@ bool dc_gpu_renderer::ensure_oit_targets() {
     return true;
 }
 
-void dc_gpu_renderer::recompute_effective_ss() {
+void dc_renderer::recompute_effective_ss() {
     u32 eff = ss_requested ? ss_requested : 1;
     if (oit_mode == oit_t::abuffer) {
         while (eff > 1) {
@@ -281,7 +281,7 @@ void dc_gpu_renderer::recompute_effective_ss() {
     ss = eff;
 }
 
-void dc_gpu_renderer::reconfigure() {
+void dc_renderer::reconfigure() {
     if (!initialized) return;
     recompute_effective_ss();
     u32 want_w = width * ss, want_h = height * ss;
@@ -292,18 +292,18 @@ void dc_gpu_renderer::reconfigure() {
     else { ss = 1; if (alloc_targets()) { alloc_w = width; alloc_h = height; } }
 }
 
-void dc_gpu_renderer::set_ssaa(u32 factor) {
+void dc_renderer::set_ssaa(u32 factor) {
     if (factor != 1 && factor != 2 && factor != 4) factor = 1;
     ss_requested = factor;
 }
 
-void dc_gpu_renderer::set_render_size(u32 w, u32 h) {
+void dc_renderer::set_render_size(u32 w, u32 h) {
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     width = w; height = h;
 }
 
-VkPipeline dc_gpu_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout layout, bool has_vtx_input,
+VkPipeline dc_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout layout, bool has_vtx_input,
                                            const VkPipelineColorBlendAttachmentState &blend,
                                            const VkPipelineDepthStencilStateCreateInfo &ds) {
     VkPipelineShaderStageCreateInfo stages[2] = {};
@@ -353,7 +353,7 @@ VkPipeline dc_gpu_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout l
     auto _pp0 = std::chrono::steady_clock::now();
 #endif
     if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &p) != VK_SUCCESS)
-        printf("dc_gpu_renderer_vk: graphics pipeline create failed\n");
+        printf("dc_renderer_vk: graphics pipeline create failed\n");
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     dbg_pipe_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - _pp0).count());
     dbg_pipes++;
@@ -367,7 +367,7 @@ static VkPipelineColorBlendAttachmentState blend_none(VkColorComponentFlags mask
     return b;
 }
 
-bool dc_gpu_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
+bool dc_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
     ctx = in_ctx; width = in_width; height = in_height;
     if (!ctx) return false;
     if (!vram_store) {
@@ -529,7 +529,7 @@ bool dc_gpu_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
         pi.pRasterizationState = &rs; pi.pMultisampleState = &ms; pi.pColorBlendState = &cb; pi.pDynamicState = &dy;
         pi.layout = pl_resolve;
         if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe_resolve) != VK_SUCCESS)
-            printf("dc_gpu_renderer_vk: resolve pipeline failed\n");
+            printf("dc_renderer_vk: resolve pipeline failed\n");
     }
 
     {
@@ -556,7 +556,7 @@ bool dc_gpu_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
             st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = snap_vs; st[0].pName = "main";
             st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             st[1].module = ctx->frag_shader_interlock ? snap_oit_fs : snap_oit_nolock_fs; st[1].pName = "main";
-            printf("dc_gpu_renderer_vk: %s OIT (fragment shader interlock %s)\n",
+            printf("dc_renderer_vk: %s OIT (fragment shader interlock %s)\n",
                    ctx->frag_shader_interlock ? "tail-blend" : "drop-past-K", ctx->frag_shader_interlock ? "available" : "unavailable");
             VkVertexInputBindingDescription bind = {0, static_cast<u32>(sizeof(snap_vtx)), VK_VERTEX_INPUT_RATE_VERTEX};
             VkVertexInputAttributeDescription at[4] = {
@@ -580,7 +580,7 @@ bool dc_gpu_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
             pi.stageCount = 2; pi.pStages = st; pi.pVertexInputState = &vin; pi.pInputAssemblyState = &ia; pi.pViewportState = &vp;
             pi.pRasterizationState = &rs; pi.pMultisampleState = &ms; pi.pDepthStencilState = &ds; pi.pColorBlendState = &cb; pi.pDynamicState = &dy; pi.layout = pl_oit_append;
             if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe_oit_append) != VK_SUCCESS)
-                printf("dc_gpu_renderer_vk: oit append pipeline failed\n");
+                printf("dc_renderer_vk: oit append pipeline failed\n");
         }
         {
             VkPipelineShaderStageCreateInfo st[2] = {};
@@ -600,7 +600,7 @@ bool dc_gpu_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
             pi.stageCount = 2; pi.pStages = st; pi.pVertexInputState = &vin; pi.pInputAssemblyState = &ia; pi.pViewportState = &vp;
             pi.pRasterizationState = &rs; pi.pMultisampleState = &ms; pi.pColorBlendState = &cb; pi.pDynamicState = &dy; pi.layout = pl_oit_resolve;
             if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe_oit_resolve) != VK_SUCCESS)
-                printf("dc_gpu_renderer_vk: oit resolve pipeline failed\n");
+                printf("dc_renderer_vk: oit resolve pipeline failed\n");
         }
         VkDescriptorPoolSize ops[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
         VkDescriptorPoolCreateInfo opi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -620,7 +620,7 @@ bool dc_gpu_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
     return true;
 }
 
-void dc_gpu_renderer::ensure_vbuf(u32 bytes) {
+void dc_renderer::ensure_vbuf(u32 bytes) {
     if (vbuf && vbuf_cap >= bytes) return;
     if (vbuf) { vmaDestroyBuffer(allocator, vbuf, static_cast<VmaAllocation>(vbuf_alloc)); vbuf = nullptr; }
     u32 cap = 1u << 16; while (cap < bytes) cap <<= 1;
@@ -633,7 +633,7 @@ void dc_gpu_renderer::ensure_vbuf(u32 bytes) {
     vbuf_alloc = a; vbuf_map = info.pMappedData; vbuf_cap = cap;
 }
 
-VkPipeline dc_gpu_renderer::get_translu_pipeline(u32 src_instr, u32 dst_instr) {
+VkPipeline dc_renderer::get_translu_pipeline(u32 src_instr, u32 dst_instr) {
     u32 key = ((src_instr & 7) << 3) | (dst_instr & 7);
     auto it = translu_pipes.find(key); if (it != translu_pipes.end()) return it->second;
     static const VkBlendFactor srcmap[8] = {
@@ -654,7 +654,7 @@ VkPipeline dc_gpu_renderer::get_translu_pipeline(u32 src_instr, u32 dst_instr) {
     translu_pipes[key] = p; return p;
 }
 
-VkPipeline dc_gpu_renderer::get_opaque_pipeline(u32 depth_cmp, bool depth_write) {
+VkPipeline dc_renderer::get_opaque_pipeline(u32 depth_cmp, bool depth_write) {
     u32 key = ((depth_cmp & 7) << 1) | (depth_write ? 1 : 0);
     auto it = opaque_pipes.find(key); if (it != opaque_pipes.end()) return it->second;
     VkPipelineColorBlendAttachmentState b = {};
@@ -667,7 +667,7 @@ VkPipeline dc_gpu_renderer::get_opaque_pipeline(u32 depth_cmp, bool depth_write)
     opaque_pipes[key] = p; return p;
 }
 
-void dc_gpu_renderer::teardown() {
+void dc_renderer::teardown() {
     if (!ctx) return;
     vkDeviceWaitIdle(ctx->device);
     wait_frame();
