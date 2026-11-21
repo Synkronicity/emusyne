@@ -72,7 +72,7 @@ void core::apply_console_options() {
     // The first the disc's title allows: North America, Japan, then Europe.
     if (settings.region == 4) {
         const u32 allowed = disc_regions.load(std::memory_order_relaxed);
-        settings.region = allowed & 1 ? 1 : allowed & 2 ? 2 : allowed & 4 ? 3 : 0;
+        settings.region = allowed & 1 ? 1 : allowed & 2 ? 2 : allowed & 4                               ? 3 : 0;
     }
     if (!smbus.eeprom.loaded || !apply_console_settings(smbus.eeprom.bytes, settings, host_zone_known ? &host_zone : nullptr))
         return;

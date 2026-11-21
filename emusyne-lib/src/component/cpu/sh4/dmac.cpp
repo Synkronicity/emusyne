@@ -12,7 +12,7 @@
 namespace SH4 {
 DMAC::DMAC(core *parent) : cpu(parent) {
     for (u32 i = 0; i < 4; i++) {
-        auto & channel = channels[i];
+        auto &channel = channels[i];
         channel.dmac = this;
         channel.num = i;
     }

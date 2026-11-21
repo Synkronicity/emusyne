@@ -89,7 +89,7 @@ static bool decode_access(fault_context *context, bool &is_write, u8 &sz, u64 &s
     else if ((group_op == 0xF7) && (reg == 0 || reg == 1)) ip += (operand_size_override ? 2 : 4); // grp3 test imm16/32
     else if (is_write && !group_op) {
         u64 value = get_reg(context, reg_operand);
-        store_value = sz == 1 ? (value & 0xFF) : sz == 2 ? (value & 0xFFFF) : sz == 4 ? (value & 0xFFFF'FFFFull) : value;
+        store_value = sz == 1 ? (value & 0xFF) : sz == 2 ? (value & 0xFFFF) : sz == 4                                    ? (value & 0xFFFF'FFFFull) : value;
     }
     load_reg = reg_operand;
     insn_length = static_cast<u32>(ip - insn_start);

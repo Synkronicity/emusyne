@@ -27,7 +27,7 @@ u16 timer::read(u8 byte_index) {
     return regs.CTL;
 }
 
-static constexpr u32 mszmask[9] = { 0, 0xF'FFFF, 0xF'FFFE, 0, 0xF'FFFC, 0, 0, 0, 0xF'FFF8 };
+static constexpr u32 mszmask[9] = {0, 0xF'FFFF, 0xF'FFFE, 0, 0xF'FFFC, 0, 0, 0, 0xF'FFF8};
 
 #define DSPA(a,b) if ((addr >= (a)) && (addr <= (b))) { u32 n = (addr - (a)) >> 2;
 u64 core::read_reg8(u32 addr, bool *success) {
@@ -258,7 +258,7 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
         case 0x0080'2810: setbyte<0>(channels[regs.MSLC].regs.EGC, val); return;
         case 0x0080'2811: {
             auto &channel = channels[regs.MSLC];
-            setbits<8, 12>(channel.regs.EGC, getbits<0,4>(val));
+            setbits<8, 12>(channel.regs.EGC, getbits<0, 4>(val));
             channel.regs.SGC = getbits<5, 6>(val);
             channel.regs.LP = getbit<7>(val);
             return;
@@ -311,7 +311,7 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
         case 0x0080'28AD: setbits<8, 10>(regs.SCILV1, getbits<0, 2>(val)); recalc_interrupts_arm(); return;
         case 0x0080'28B0: setbyte<0>(regs.SCILV2, val); recalc_interrupts_arm(); return;
         case 0x0080'28B1: setbits<8, 10>(regs.SCILV2, getbits<0, 2>(val)); recalc_interrupts_arm(); return;
-        case 0x0080'28B4: setbyte<0>(regs.MC_IE, val);recalc_interrupts_sh4(); return;
+        case 0x0080'28B4: setbyte<0>(regs.MC_IE, val); recalc_interrupts_sh4(); return;
         case 0x0080'28B5: setbits<8, 10>(regs.MC_IE, getbits<0, 2>(val)); recalc_interrupts_sh4(); return;
         case 0x0080'28B8: regs.MC_IF |= val & 0b100000; recalc_interrupts_sh4(); return;
         case 0x0080'28B9: return;
@@ -493,8 +493,8 @@ u16 audio_channel::read_reg8(u32 addr, bool *success) {
             setbits<5, 7>(result, regs.PLFOS);
             return result;
         case 0x1D:
-            setbits<0,1>(result, regs.PLFOWS);
-            setbits<2,6>(result, regs.LFOF);
+            setbits<0, 1>(result, regs.PLFOWS);
+            setbits<2, 6>(result, regs.LFOF);
             setbit<7>(result, regs.LFORE);
             return result;
         case 0x20:
@@ -576,13 +576,13 @@ void audio_channel::write_reg8(u32 addr, u16 val, bool *success) {
             regs.OCT = getbits<3, 6>(val);
             return;
         case 0x1C:
-            regs.ALFOS = getbits<0,2>(val);
-            regs.ALFOWS = getbits<3,4>(val);
-            regs.PLFOS = getbits<5,7>(val);
+            regs.ALFOS = getbits<0, 2>(val);
+            regs.ALFOWS = getbits<3, 4>(val);
+            regs.PLFOS = getbits<5, 7>(val);
             return;
         case 0x1D:
-            regs.PLFOWS = getbits<0,1>(val);
-            regs.LFOF = getbits<2,6>(val);
+            regs.PLFOWS = getbits<0, 1>(val);
+            regs.LFOF = getbits<2, 6>(val);
             regs.LFORE = getbit<7>(val);
             return;
         case 0x20: // +20: ISEL[3:0] + IMXL[7:4]
@@ -590,7 +590,7 @@ void audio_channel::write_reg8(u32 addr, u16 val, bool *success) {
             regs.IMXL = getbits<4, 7>(val);
             return;
         case 0x21: return;
-        case 0x24: regs.DIPAN = getbits<0,4>(val); return;
+        case 0x24: regs.DIPAN = getbits<0, 4>(val); return;
         case 0x25: regs.DISDL = getbits<0, 3>(val); return; // +24 high byte: DISDL[3:0]
         case 0x28: regs.Q = getbits<0, 4>(val); return;
         case 0x29: regs.TL = getbits<0, 7>(val); return;

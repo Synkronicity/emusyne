@@ -130,7 +130,7 @@ void MEM::sys_map_lo()
 {
     for (u32 bank = 0; bank < 0xFF; bank += 0x80) {
         map_loram(bank+0x00, bank+0x3F, 0x0000, 0x1FFF, 0);
-        map_generic(bank+0x00, bank+0x3F, 0x2000, 0x3FFF, 0x2000, memmap_block::PPU, &MEM::read_PPU,
+        map_generic(bank + 0x00, bank + 0x3F, 0x2000, 0x3FFF, 0x2000, memmap_block::PPU, &MEM::read_PPU,
                     debug_handlers ? &MEM::write_PPU<true> : &MEM::write_PPU<false>);
         map_generic(bank+0x00, bank+0x3F, 0x4000, 0x5FFF, 0x4000, memmap_block::CPU, &MEM::read_R5A22, &MEM::write_R5A22);
     }

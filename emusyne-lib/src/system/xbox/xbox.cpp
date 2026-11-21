@@ -175,7 +175,7 @@ void core::configure_cpu(const system_config &config) {
         if (const size_t colon = list.find(':'); colon != std::string::npos) {
             const std::string detail = list.substr(colon + 1);
             diagnostics.output = detail == "machine" ? X86::cfg_diagnostic::detail::machine
-                : detail == "mir" ? X86::cfg_diagnostic::detail::mir : X86::cfg_diagnostic::detail::cells;
+                : detail == "mir"                    ? X86::cfg_diagnostic::detail::mir : X86::cfg_diagnostic::detail::cells;
             list.resize(colon);
         }
         for (size_t at = 0; at < list.size();) {

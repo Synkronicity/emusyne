@@ -58,7 +58,7 @@ u32 core::translate_slow(u32 va, u32 faulting_pc) {
         static const u32 ITLB_LRU_OR[4] = {0x00, 0x20, 0x14, 0x0B};
         static const u32 ITLB_LRU_AND[4] = {0x07, 0x39, 0x3E, 0x3F};
         static const auto ITLB_LRU_USE = [] {
-            std::array<u8,64> victim_for_lrui{};
+            std::array<u8, 64> victim_for_lrui{};
             for (auto &x : victim_for_lrui) x = 0xFF;
             for (u32 e = 0; e < 4; e++) {
                 u32 key = (~ITLB_LRU_AND[e]) & 0x3F, mask = key | ITLB_LRU_OR[e];

@@ -451,7 +451,7 @@ static void crash_report(const char *where, u8 *addr, bool is_write, CONTEXT *co
     else if (g_base && addr >= g_base && addr < g_base + FASTMEM_SIZE) region = "nonmmu-fastmem";
     MEMORY_BASIC_INFORMATION addr_info{};
     SIZE_T query_bytes = VirtualQuery(addr, &addr_info, sizeof addr_info);
-    const char *state = !query_bytes ? "query-fail" : addr_info.State == MEM_COMMIT ? "COMMIT" : addr_info.State == MEM_RESERVE ? "RESERVE" : "FREE";
+    const char *state = !query_bytes ? "query-fail" : addr_info.State == MEM_COMMIT ? "COMMIT" : addr_info.State == MEM_RESERVE                                            ? "RESERVE" : "FREE";
     MEMORY_BASIC_INFORMATION shm_info{};
     VirtualQuery(g_ram_shm, &shm_info, sizeof shm_info);
     const char *shm_state = shm_info.State == MEM_COMMIT ? "COMMIT" : shm_info.State == MEM_RESERVE ? "RESERVE" : "FREE";

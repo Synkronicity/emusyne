@@ -284,16 +284,16 @@ struct core {
         addr &= mszmask[sz];
         addr |= 0x80'0000;
         u64 value = read_reg8(addr, success);
-        if constexpr (sz >= 2) value |= read_reg8(addr+1, success) << 8;
+        if constexpr (sz >= 2) value |= read_reg8(addr + 1, success) << 8;
         if constexpr (sz >= 4) {
-            value |= read_reg8(addr+2, success) << 16;
-            value |= read_reg8(addr+3, success) << 24;
+            value |= read_reg8(addr + 2, success) << 16;
+            value |= read_reg8(addr + 3, success) << 24;
         }
         if constexpr (sz == 8) {
-            value |= read_reg8(addr+4, success) << 32;
-            value |= read_reg8(addr+5, success) << 40;
-            value |= read_reg8(addr+6, success) << 48;
-            value |= read_reg8(addr+7, success) << 56;
+            value |= read_reg8(addr + 4, success) << 32;
+            value |= read_reg8(addr + 5, success) << 40;
+            value |= read_reg8(addr + 6, success) << 48;
+            value |= read_reg8(addr + 7, success) << 56;
         }
         if (!*success) {
             static u32 last_warned = 0xFFFFFFFF;

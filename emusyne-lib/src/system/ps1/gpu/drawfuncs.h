@@ -175,7 +175,7 @@ void draw_line(RT_POINT2D *v0, RT_POINT2D *v1, u32 first_color) {
     }
 }
 
-template<bool semi_transparent,  bool goraud, bool textured, bool dither, bool inspect>
+template<bool semi_transparent, bool goraud, bool textured, bool dither, bool inspect>
 void draw_tri(RT_POINT2D *v0, RT_POINT2D *v1, RT_POINT2D *v2, u32 first_color) {
     i32 minX = MIN3(v0->x, v1->x, v2->x);
     i32 minY = MIN3(v0->y, v1->y, v2->y);

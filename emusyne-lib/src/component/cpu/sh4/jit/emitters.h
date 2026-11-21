@@ -905,17 +905,17 @@ static void emit_ORB_GBR(sh4_emit_ctx &e) {
 }
 
 static void emit_STS(sh4_emit_ctx &e) {
-    i64 sysreg_off = (e.op_without_n() == 0x000A) ? e.layout->mach : (e.op_without_n() == 0x001A) ? e.layout->macl : (e.op_without_n() == 0x002A) ? e.layout->pr : e.layout->fpul;
+    i64 sysreg_off = (e.op_without_n() == 0x000A) ? e.layout->mach : (e.op_without_n() == 0x001A) ? e.layout->macl : (e.op_without_n() == 0x002A)                                                            ? e.layout->pr : e.layout->fpul;
     e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
 }
 
 static void emit_LDS(sh4_emit_ctx &e) {
-    i64 sysreg_off = (e.op_without_n() == 0x400A) ? e.layout->mach : (e.op_without_n() == 0x401A) ? e.layout->macl : (e.op_without_n() == 0x402A) ? e.layout->pr : e.layout->fpul;
+    i64 sysreg_off = (e.op_without_n() == 0x400A) ? e.layout->mach : (e.op_without_n() == 0x401A) ? e.layout->macl : (e.op_without_n() == 0x402A)                                                            ? e.layout->pr : e.layout->fpul;
     e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.gpr(e.n_field()));
 }
 
 static void emit_STSL(sh4_emit_ctx &e) {
-    i64 sysreg_off = (e.op_without_n() == 0x4002) ? e.layout->mach : (e.op_without_n() == 0x4012) ? e.layout->macl : (e.op_without_n() == 0x4022) ? e.layout->pr : e.layout->fpul;
+    i64 sysreg_off = (e.op_without_n() == 0x4002) ? e.layout->mach : (e.op_without_n() == 0x4012) ? e.layout->macl : (e.op_without_n() == 0x4022)                                                            ? e.layout->pr : e.layout->fpul;
     e.emit3(MIR_SUBS, e.reg_op(e.taddr), e.gpr(e.n_field()), e.int_op(4));
     e.emit2(MIR_MOV, e.reg_op(e.tmp0), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
     e.emit_store(e.taddr, 4, e.tmp0);
@@ -923,7 +923,7 @@ static void emit_STSL(sh4_emit_ctx &e) {
 }
 
 static void emit_LDSL(sh4_emit_ctx &e) {
-    i64 sysreg_off = (e.op_without_n() == 0x4006) ? e.layout->mach : (e.op_without_n() == 0x4016) ? e.layout->macl : (e.op_without_n() == 0x4026) ? e.layout->pr : e.layout->fpul;
+    i64 sysreg_off = (e.op_without_n() == 0x4006) ? e.layout->mach : (e.op_without_n() == 0x4016) ? e.layout->macl : (e.op_without_n() == 0x4026)                                                            ? e.layout->pr : e.layout->fpul;
     e.emit_load(e.gpr_reg[e.n_field()], 4, e.tmp0);
     e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.reg_op(e.tmp0));
     e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));
@@ -938,23 +938,23 @@ static void emit_LDSMSGR(sh4_emit_ctx &e) {
 
 static void emit_STC(sh4_emit_ctx &e) {
     if (e.op_without_n() == 0x0002) e.flush_tbit();
-    i64 sysreg_off = (e.op_without_n() == 0x0012) ? e.layout->gbr : (e.op_without_n() == 0x0002) ? e.layout->sr : (e.op_without_n() == 0x0022) ? e.layout->vbr :
-             (e.op_without_n() == 0x0032) ? e.layout->ssr : (e.op_without_n() == 0x003A) ? e.layout->sgr : (e.op_without_n() == 0x0042) ? e.layout->spc :
-             (e.op_without_n() == 0x00FA) ? e.layout->dbr : e.layout->fpscr; // 0x006A = STS FPSCR,Rn
+    i64 sysreg_off = (e.op_without_n() == 0x0012) ? e.layout->gbr : (e.op_without_n() == 0x0002) ? e.layout->sr : (e.op_without_n() == 0x0022)                                                           ? e.layout->vbr :
+             (e.op_without_n() == 0x0032)                                                           ? e.layout->ssr : (e.op_without_n() == 0x003A)                                                           ? e.layout->sgr : (e.op_without_n() == 0x0042)                                                           ? e.layout->spc :
+             (e.op_without_n() == 0x00FA)                                                           ? e.layout->dbr : e.layout->fpscr; // 0x006A = STS FPSCR,Rn
     e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
 }
 
 static void emit_LDC(sh4_emit_ctx &e) { // LDC Rm,{GBR,VBR,SSR,SPC,DBR}
-    i64 sysreg_off = (e.op_without_n() == 0x401E) ? e.layout->gbr : (e.op_without_n() == 0x402E) ? e.layout->vbr : (e.op_without_n() == 0x403E) ? e.layout->ssr :
-             (e.op_without_n() == 0x404E) ? e.layout->spc : e.layout->dbr;
+    i64 sysreg_off = (e.op_without_n() == 0x401E) ? e.layout->gbr : (e.op_without_n() == 0x402E) ? e.layout->vbr : (e.op_without_n() == 0x403E)                                                           ? e.layout->ssr :
+             (e.op_without_n() == 0x404E)                                                           ? e.layout->spc : e.layout->dbr;
     e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.gpr(e.n_field()));
 }
 
 static void emit_STCL(sh4_emit_ctx &e) { // STC.L {GBR,SR,VBR,SSR,SGR,SPC,DBR},@-Rn + STS.L FPSCR,@-Rn
     if (e.op_without_n() == 0x4003) e.flush_tbit();
-    i64 sysreg_off = (e.op_without_n() == 0x4013) ? e.layout->gbr : (e.op_without_n() == 0x4003) ? e.layout->sr : (e.op_without_n() == 0x4023) ? e.layout->vbr :
-             (e.op_without_n() == 0x4033) ? e.layout->ssr : (e.op_without_n() == 0x4032) ? e.layout->sgr : (e.op_without_n() == 0x4043) ? e.layout->spc :
-             (e.op_without_n() == 0x40F2) ? e.layout->dbr : e.layout->fpscr;
+    i64 sysreg_off = (e.op_without_n() == 0x4013) ? e.layout->gbr : (e.op_without_n() == 0x4003) ? e.layout->sr : (e.op_without_n() == 0x4023)                                                           ? e.layout->vbr :
+             (e.op_without_n() == 0x4033)                                                           ? e.layout->ssr : (e.op_without_n() == 0x4032)                                                           ? e.layout->sgr : (e.op_without_n() == 0x4043)                                                           ? e.layout->spc :
+             (e.op_without_n() == 0x40F2)                                                           ? e.layout->dbr : e.layout->fpscr;
     e.emit3(MIR_SUBS, e.reg_op(e.taddr), e.gpr(e.n_field()), e.int_op(4));
     e.emit2(MIR_MOV, e.reg_op(e.tmp0), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
     e.emit_store(e.taddr, 4, e.tmp0);
@@ -962,8 +962,8 @@ static void emit_STCL(sh4_emit_ctx &e) { // STC.L {GBR,SR,VBR,SSR,SGR,SPC,DBR},@
 }
 
 static void emit_LDCL(sh4_emit_ctx &e) {
-    i64 sysreg_off = (e.op_without_n() == 0x4017) ? e.layout->gbr : (e.op_without_n() == 0x4027) ? e.layout->vbr : (e.op_without_n() == 0x4037) ? e.layout->ssr :
-             (e.op_without_n() == 0x4047) ? e.layout->spc : e.layout->dbr; // 0x40F6 = DBR
+    i64 sysreg_off = (e.op_without_n() == 0x4017) ? e.layout->gbr : (e.op_without_n() == 0x4027) ? e.layout->vbr : (e.op_without_n() == 0x4037)                                                           ? e.layout->ssr :
+             (e.op_without_n() == 0x4047)                                                           ? e.layout->spc : e.layout->dbr; // 0x40F6 = DBR
     e.emit_load(e.gpr_reg[e.n_field()], 4, e.tmp0);
     e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.reg_op(e.tmp0));
     e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));

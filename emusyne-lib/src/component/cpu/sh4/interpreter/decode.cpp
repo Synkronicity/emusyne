@@ -83,7 +83,7 @@ ins_t decoded_chain_mmu[4][65536];
 char disassembled[4][65536][30];
 char mnemonic[4][65536][30];
 
-void process_instruct(sh4_str_ret *fields, const char* pattern)
+void process_instruct(sh4_str_ret *fields, const char *pattern)
 {
     *fields = {};
 
@@ -137,7 +137,7 @@ void process_instruct(sh4_str_ret *fields, const char* pattern)
             field_mask = &fields->i_mask;
             new_doing = in_i;
         }
-        else {//if (pattern_char == 'd') {
+        else { //if (pattern_char == 'd') {
             field_max = &fields->d_max;
             field_mask = &fields->d_mask;
             new_doing = in_d;
@@ -173,10 +173,10 @@ static void emplace_mnemonic(u32 opcode, const char *mnemonic_template, u32 n, u
     *copy_to = 0;
 
     u32 written = 0;
-    for (const char *mn = const_cast<char *>(mnemonic_template); *mn!=0; mn++) {
+    for (const char *mn = const_cast<char *>(mnemonic_template); *mn != 0; mn++) {
         if ((*mn == 'R') && ((*(mn+1) == 'n') || (*(mn+1) == 'm'))) {
             // Rm or Rn
-            u32 printed = snprintf(copy_to, 30, "R%d", *(mn+1) == 'n' ? n : m);
+            u32 printed = snprintf(copy_to, 30, "R%d", *(mn + 1) == 'n' ? n : m);
             copy_to += printed;
             written += printed;
             mn++;

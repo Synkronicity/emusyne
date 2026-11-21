@@ -24,7 +24,7 @@ struct memmap {
     void write(u32 write_addr, u32 val);
 };
 
-void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simplebuf8* buf, u32 offset, u32 is_readonly, persistent_store *SRAM);
+void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simplebuf8 *buf, u32 offset, u32 is_readonly, persistent_store *SRAM);
 void memmap_init_empty(memmap *map, u32 addr_start, u32 addr_end, u32 shift);
 
 }

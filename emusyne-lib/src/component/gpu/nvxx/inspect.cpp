@@ -76,7 +76,7 @@ const char *blend_equation(u32 equation) {
 }
 
 const char *polygon_mode(u32 mode) { return mode == 0x1b00 ? "point" : mode == 0x1b01 ? "line" : "fill"; }
-const char *cull_face(u32 face) { return face == 0x0404 ? "front" : face == 0x0405 ? "back" : face == 0x0408 ? "both" : "?"; }
+const char *cull_face(u32 face) { return face == 0x0404 ? "front" : face == 0x0405 ? "back" : face == 0x0408                                                           ? "both" : "?"; }
 
 // SET_SURFACE_FORMAT's color (bits 3:0) and zeta (bits 7:4) formats.
 const char *color_format(u32 format) {

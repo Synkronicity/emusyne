@@ -223,7 +223,7 @@ void core::sample_audio()
 u32 core::step_master(u32 howmany) {
     if (::dbg.do_debug) run_master<true>(howmany);
     else run_master<false>(howmany);
-	return ppu.last_used_buffer ^ 1;
+    return ppu.last_used_buffer ^ 1;
 }
 
 template<bool do_debug>
@@ -242,7 +242,7 @@ void core::run_master(u32 howmany) {
         if ((clock.master_clock & 3) == 0)
             apu.cycle();
 		clock.master_clock++;
-		ppu.run_cycles<do_debug>(1);
+        ppu.run_cycles<do_debug>(1);
         sample_audio<do_debug>();
 		clock.ppu_master_clock += 1;
 		cycles_left--;

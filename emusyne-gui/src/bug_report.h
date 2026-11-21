@@ -35,7 +35,7 @@ public:
 private:
     std::thread worker;
     std::atomic<bool> done{};
-    std::string outcome, last;  // outcome: the worker's, taken by poll()
+    std::string outcome, last; // outcome: the worker's, taken by poll()
     bool outcome_failed{}, last_failed{}, open_when_done{};
-    std::string folder;         // the zip's folder (UTF-8)
+    std::string folder; // the zip's folder (UTF-8)
 };

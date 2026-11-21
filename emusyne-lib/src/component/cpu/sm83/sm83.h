@@ -76,7 +76,7 @@ struct core {
 	REGS regs{};
 	PINS pins{};
 
-	template<bool do_debug> void cycle();
+    template<bool do_debug> void cycle();
 	void reset();
 	void ins_cycles();
 	void enable_tracing(jsm_debug_read_trace *dbg_read_trace);

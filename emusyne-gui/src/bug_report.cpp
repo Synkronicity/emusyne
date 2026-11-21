@@ -29,7 +29,7 @@ constexpr u64 text_limit = 32ull << 20;
 
 // The user's home folder as text spells it, and the user's name, for scrub().
 struct user_spellings {
-    std::vector<std::string> homes;  // longest first
+    std::vector<std::string> homes; // longest first
     std::vector<std::string> names;
 };
 
@@ -42,7 +42,7 @@ struct report_plan {
     bug_report::capture capture;
     bool capture_asked{};
     bool xbox{};
-    std::vector<std::string> summary;  // before its list of the files
+    std::vector<std::string> summary; // before its list of the files
     user_spellings user;
 };
 

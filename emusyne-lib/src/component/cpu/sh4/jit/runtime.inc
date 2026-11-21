@@ -101,8 +101,8 @@ static struct sh4prof_init_t {
             unsigned long long wall_ticks = emu_rdtsc() - g_sh4p_t0;
             if (!wall_ticks) return;
             fprintf(stderr, "[sh4-prof] of wall: ICI-walk %.2f%% (%llu ICIs) SQ-flush %.2f%% (%llu flushes) TLB-refill %.2f%% (%llu walks)\n",
-                    100.0*(f64)g_sh4p_ici/(f64)wall_ticks, g_sh4p_ici_n, 100.0*(f64)g_sh4p_sq/(f64)wall_ticks, g_sh4p_sq_n,
-                    100.0*(f64)g_sh4p_refill/(f64)wall_ticks, g_sh4p_refill_n);
+                    100.0 * (f64)g_sh4p_ici / (f64)wall_ticks, g_sh4p_ici_n, 100.0 * (f64)g_sh4p_sq / (f64)wall_ticks, g_sh4p_sq_n,
+                    100.0 * (f64)g_sh4p_refill / (f64)wall_ticks, g_sh4p_refill_n);
         });
     }
 } g_sh4prof_init;

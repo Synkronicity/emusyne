@@ -61,7 +61,7 @@ static void scheduler_call(void *ptr, u64 key, u64 current_clock, u32 jitter)
     th->bus->sio0.update_ACKs<do_debug>(p, key);
 
     if (key) { // Also schedule to de-assert
-        th->schedule_ack<do_debug>(current_clock-jitter, 96, 0);
+        th->schedule_ack<do_debug>(current_clock - jitter, 96, 0);
     }
     else th->sch_id = 0;
 }

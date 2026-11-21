@@ -326,7 +326,7 @@ void core::gen_one_sample(u64 schedule_target) {
     for (auto &t : timers) t.tick();
 
     for (auto &m : dsp.MIXS) m = 0;
-    for (auto &c: channels) {
+    for (auto &c : channels) {
         c.tick();
         out_l += c.out_l;
         out_r += c.out_r;
@@ -461,7 +461,7 @@ void core::setRTC_now() {
 
 void core::kyonex() {
     // KYONEX latches every channel to its KYONB at once.
-    for (auto & c : channels) {
+    for (auto &c : channels) {
         if (c.regs.KYONB) c.keyon();
         else c.keyoff();
     }

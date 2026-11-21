@@ -154,7 +154,7 @@ void G2_DMA_channel::write_suspend(u32 val) {
 }
 
 void G2::dma_irq_trigger() {
-    for (auto & c : channel) c.irq_trigger();
+    for (auto &c : channel) c.irq_trigger();
 }
 
 u32 G2_DMA_channel::read_suspend() {

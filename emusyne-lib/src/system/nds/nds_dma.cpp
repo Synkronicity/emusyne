@@ -124,7 +124,7 @@ template <bool do_debug>
 void core::dma7_start(DMA_ch &ch, u32 i)
 {
     if (ch.active) return;
-    if constexpr(do_debug) dbgloglog7(NDS_CAT_DMA_START, DBGLS_INFO, "DMA7 %d start", i);
+    if constexpr (do_debug) dbgloglog7(NDS_CAT_DMA_START, DBGLS_INFO, "DMA7 %d start", i);
     ch.op.started = 1;
     u32 mask = ch.io.transfer_size ? ~3 : ~1;
     mask &= 0x0FFFFFFF;

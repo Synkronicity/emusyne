@@ -183,8 +183,8 @@ void core::compile_dsp() {
         oEXTS = field_off(&dsp.EXTS[0]), oCOEF = field_off(&dsp.COEF[0]), oMADRS = field_off(&dsp.MADRS[0]), oMDEC = field_off(&dsp.MDEC_CT),
         oRBP = field_off(&regs.RBP), oRBL = field_off(&regs.RBL), oRAM = field_off(&RAM);
     auto sign_extend24 = [&](MIR_reg_t reg) {
-        emit3(MIR_LSHS,reg_op(reg),reg_op(reg),int_op(8));
-        emit3(MIR_RSHS,reg_op(reg),reg_op(reg),int_op(8));
+        emit3(MIR_LSHS, reg_op(reg), reg_op(reg), int_op(8));
+        emit3(MIR_RSHS, reg_op(reg), reg_op(reg), int_op(8));
     };
 
     emit2(MIR_MOV, reg_op(RAMr), mem_disp(MIR_T_P, oRAM, cpu));

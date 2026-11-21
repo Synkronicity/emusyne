@@ -221,7 +221,7 @@ px *pixel_slice_fetcher::get_px_if_available() {
         if (ppu->io.obj_enable && (sp_color != -1)) has_sp = true;
         if constexpr (do_debug) {
             if ((has_sp || (sp_color != -1)) && clock->lx >= 8) {
-                bus->dbg_data.row->sprite_pixels[clock->lx-8] = 1;
+                bus->dbg_data.row->sprite_pixels[clock->lx - 8] = 1;
             }
         }
 
@@ -823,7 +823,7 @@ void core::advance_line() {
             rw->io.wx = io.wx;
             rw->io.wy = io.wy;
             rw->io.bg_window_tile_data_base = io.bg_window_tile_data_base;
-            memset(&rw->sprite_pixels, 0xFF, 160*2);
+            memset(&rw->sprite_pixels, 0xFF, 160 * 2);
         }
     }
     if (enabled) {
@@ -924,7 +924,7 @@ void core::pixel_transfer()
         slice_fetcher.trigger_window();
         window_triggered_on_line = true;
     }
-    auto* p = slice_fetcher.cycle<do_debug>();
+    auto *p = slice_fetcher.cycle<do_debug>();
 
     if (p->had_pixel) {
         if (clock->lx > 7) {

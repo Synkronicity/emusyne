@@ -22,7 +22,7 @@ static void disassembleCB(char *w, u32 opcode, size_t sz);
 
 static u32 instruction_length(u32 opcode)
 {
-    switch(opcode) {
+    switch (opcode) {
         case 0x01: case 0x08: case 0x11: case 0x21: case 0x31:
         case 0xc2: case 0xc3: case 0xc4: case 0xca: case 0xcc: case 0xcd:
         case 0xd2: case 0xd4: case 0xda: case 0xdc: case 0xea: case 0xfa:

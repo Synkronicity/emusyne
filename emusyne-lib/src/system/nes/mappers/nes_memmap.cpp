@@ -12,7 +12,7 @@
 
 namespace NES {
 
-void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simplebuf8* buf, u32 offset, u32 is_readonly, persistent_store *SRAM)
+void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simplebuf8 *buf, u32 offset, u32 is_readonly, persistent_store *SRAM)
 {
     //printf("\nMemmap! Start:%04x End:%04x shift:%d", range_start, range_end, shift);
     u32 range_size = 1 << shift;

@@ -16,7 +16,7 @@ void generate_fsca_table()
             sin_table[i] = *source;
             source++;
         }
-        else if (i==0x8000) sin_table[i]=0;
+        else if (i == 0x8000) sin_table[i] = 0;
         else// if (i > 0x8000)
             sin_table[i]=-sin_table[i-0x8000];
     }

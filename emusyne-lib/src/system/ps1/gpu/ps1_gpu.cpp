@@ -137,7 +137,7 @@ void core::cmd02_quick_rect()
                 //if ((x >= draw_area_left) && (x < draw_area_right) && (y >= draw_area_top) && (y < draw_area_bottom)) {
                     u32 ax = x & 1023;
                     u32 ay = y & 511;
-                    u32 addr = (2048*ay)+(ax*2);
+                    u32 addr = (2048 * ay) + (ax * 2);
                     cW16(VRAM, addr & 0xFFFFF, BGR);
                     if constexpr (inspect) set_cmd_px(y, x);
                 //}

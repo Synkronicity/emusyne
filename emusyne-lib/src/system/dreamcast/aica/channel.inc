@@ -1,10 +1,10 @@
 static inline int16_t ymz_step(u8 step, i16 &history, i16 &step_size)
 {
-    static const int step_table[8] = { 230, 230, 230, 230, 307, 409, 512, 614 };
+    static const int step_table[8] = {230, 230, 230, 230, 307, 409, 512, 614};
 
     i32 sign = step & 8;
     i32 delta = step & 7;
-    int diff = ((1+(delta<<1)) * step_size) >> 3;
+    int diff = ((1 + (delta << 1)) * step_size) >> 3;
     int newval = history;
     int nstep = (step_table[delta] * step_size) >> 8;
     diff = CLAMP(diff, 0, 32767);

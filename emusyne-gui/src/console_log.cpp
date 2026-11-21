@@ -38,10 +38,10 @@ constexpr size_t early_limit = 4u << 20;
 constexpr size_t chunk_bytes = 64u << 10;
 
 struct stream_pipe {
-    int console{-1};            // what the copier writes to: the stream's file before start()
+    int console{-1}; // what the copier writes to: the stream's file before start()
     int read_end{-1}, write_end{-1};
-    std::atomic<bool> busy{};   // a chunk taken from the pipe is being written out
-    std::atomic<bool> ended{};  // every writing end closed and the pipe read out
+    std::atomic<bool> busy{}; // a chunk taken from the pipe is being written out
+    std::atomic<bool> ended{}; // every writing end closed and the pipe read out
     std::thread copier;
     char chunk[chunk_bytes]{};
 };
@@ -49,12 +49,12 @@ struct stream_pipe {
 struct log_state {
     bool started{};
     std::atomic<bool> stopped{};
-    int consoles[2]{-1, -1};    // stdout's and stderr's files before start()
+    int consoles[2]{-1, -1}; // stdout's and stderr's files before start()
     stream_pipe pipes[2];
     i32 pipe_count{};
-    std::mutex lock;            // the file and the early output, shared by the copiers, open() and contents()
+    std::mutex lock; // the file and the early output, shared by the copiers, open() and contents()
     std::FILE *file{};
-    bool full{};                // the file could not be cut back: it takes no more
+    bool full{}; // the file could not be cut back: it takes no more
     std::string file_path, old_file_path;
     u64 file_bytes{}, dropped{};
     std::string early;
@@ -73,7 +73,7 @@ log_state &state() {
 #if defined(_WIN32)
 int stream_console(int fd) {
     const intptr_t handle = _get_osfhandle(fd);
-    if (handle == -1 || handle == -2) return -1;  // started without a console
+    if (handle == -1 || handle == -2) return -1; // started without a console
     const int copy = _dup(fd);
     // The stream's own text mode turns its "\n" into "\r\n" before the pipe: the copy passes bytes as they are.
     if (copy >= 0) _setmode(copy, _O_BINARY);

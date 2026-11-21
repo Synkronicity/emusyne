@@ -783,7 +783,7 @@ void core::buswr7_io8(u32 addr, u8 access, u32 val)
                     printf("\nWARNING GBA MODE ATTEMPT");
                     return;
                 case 2:
-                    if constexpr(do_debug) dbgloglog7(NDS_CAT_ARM7_HALT, DBGLS_INFO, "HALT ARM7 cyc:%lld", clock.current7());
+                    if constexpr (do_debug) dbgloglog7(NDS_CAT_ARM7_HALT, DBGLS_INFO, "HALT ARM7 cyc:%lld", clock.current7());
                     arm7.halted = true;
                     if (arm7.cached_mode)
                         arm7.set_current_cached_ins_ends_block();
