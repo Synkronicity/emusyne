@@ -486,7 +486,7 @@ void count_helper(core *, u32) {}
 }
 
 extern "C" {
-u64 xbox_dsp_jit_read_peripheral(core *dsp, u64 address, u64 instructions) {
+u64 dsp56300_jit_read_peripheral(core *dsp, u64 address, u64 instructions) {
     count_helper(dsp, 0);
     dsp->cpu.instructions = instructions; dsp->retire_dma();
     u32 value;
@@ -494,7 +494,7 @@ u64 xbox_dsp_jit_read_peripheral(core *dsp, u64 address, u64 instructions) {
     return value;
 }
 
-u64 xbox_dsp_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instructions, u64 word) {
+u64 dsp56300_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instructions, u64 word) {
     count_helper(dsp, 1);
     dsp->cpu.instructions = instructions; dsp->retire_dma();
     const u64 starts = dsp->dma.starts;
@@ -505,7 +505,7 @@ u64 xbox_dsp_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instruc
     return dsp->dma.starts != starts || dsp->cpu.frame_wait ? helper_exit_after : helper_ok;
 }
 
-u64 xbox_dsp_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word) {
+u64 dsp56300_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word) {
     count_helper(dsp, 2);
     core::fault why = core::fault::none;
     if (!dsp->push_entry(static_cast<u32>(ssh), static_cast<u32>(ssl), why)) {
@@ -515,7 +515,7 @@ u64 xbox_dsp_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word) {
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
 
-u64 xbox_dsp_jit_read_register(core *dsp, u64 code, u64 word) {
+u64 dsp56300_jit_read_register(core *dsp, u64 code, u64 word) {
     count_helper(dsp, 3);
     core::fault why = core::fault::none;
     u32 value = 0;
@@ -526,7 +526,7 @@ u64 xbox_dsp_jit_read_register(core *dsp, u64 code, u64 word) {
     return (static_cast<u64>(dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok) << 32) | (value & 0xffffff);
 }
 
-u64 xbox_dsp_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
+u64 dsp56300_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
     count_helper(dsp, 4);
 #if defined(XBOX_DIAG)
     ++dsp->jit->stats.register_writes[code & 63];
@@ -545,7 +545,7 @@ u64 xbox_dsp_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
 
-u64 xbox_dsp_jit_loop_step(core *dsp, u64 ft, u64 word) {
+u64 dsp56300_jit_loop_step(core *dsp, u64 ft, u64 word) {
     count_helper(dsp, 5);
     auto &c = dsp->cpu;
     u32 next = static_cast<u32>(ft) & 0xffffff;
@@ -563,12 +563,12 @@ u64 xbox_dsp_jit_loop_step(core *dsp, u64 ft, u64 word) {
     return next & 0xffffff;
 }
 
-u64 xbox_dsp_jit_return_step(core *dsp, u64 next, u64 word) {
+u64 dsp56300_jit_return_step(core *dsp, u64 next, u64 word) {
     note_call_at_loop_end();
-    return xbox_dsp_jit_loop_step(dsp, next, word);
+    return dsp56300_jit_loop_step(dsp, next, word);
 }
 
-u64 xbox_dsp_jit_pull(core *dsp, u64 word) {
+u64 dsp56300_jit_pull(core *dsp, u64 word) {
     count_helper(dsp, 6);
     core::fault why = core::fault::none;
     u32 ssh = 0, ssl = 0;
@@ -579,7 +579,7 @@ u64 xbox_dsp_jit_pull(core *dsp, u64 word) {
     return (static_cast<u64>(dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok) << 32) | (ssh & 0xffffff);
 }
 
-u64 xbox_dsp_jit_rti(core *dsp, u64 word) {
+u64 dsp56300_jit_rti(core *dsp, u64 word) {
     count_helper(dsp, 7);
     core::fault why = core::fault::none;
     u32 next = 0;
@@ -590,7 +590,7 @@ u64 xbox_dsp_jit_rti(core *dsp, u64 word) {
     return (static_cast<u64>(dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok) << 32) | next;
 }
 
-u64 xbox_dsp_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 word) {
+u64 dsp56300_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 word) {
     count_helper(dsp, 8);
 #if defined(XBOX_DIAG)
     ++dsp->jit->stats.data_words[static_cast<u32>(address & 0xffffff) | (y ? 1u << 24 : 0u)];
@@ -604,7 +604,7 @@ u64 xbox_dsp_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 
     return value & 0xffffff;
 }
 
-u64 xbox_dsp_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instructions, u64 word) {
+u64 dsp56300_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instructions, u64 word) {
     count_helper(dsp, 9);
 #if defined(XBOX_DIAG)
     ++dsp->jit->stats.data_words[static_cast<u32>(address & 0xffffff) | (y ? 1u << 24 : 0u)];
@@ -618,7 +618,7 @@ u64 xbox_dsp_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instru
     return dsp->dma.starts != starts || dsp->cpu.frame_wait ? helper_exit_after : helper_ok;
 }
 
-u64 xbox_dsp_jit_read_program(core *dsp, u64 address, u64 word) {
+u64 dsp56300_jit_read_program(core *dsp, u64 address, u64 word) {
     count_helper(dsp, 10);
     u32 value = 0;
     if (!dsp->read_program(static_cast<u32>(address), value)) {
@@ -628,7 +628,7 @@ u64 xbox_dsp_jit_read_program(core *dsp, u64 address, u64 word) {
     return value & 0xffffff;
 }
 
-u64 xbox_dsp_jit_write_program(core *dsp, u64 address, u64 value, u64 word) {
+u64 dsp56300_jit_write_program(core *dsp, u64 address, u64 value, u64 word) {
     count_helper(dsp, 11);
     auto &j = *dsp->jit;
     j.program_changed = false;
@@ -639,8 +639,8 @@ u64 xbox_dsp_jit_write_program(core *dsp, u64 address, u64 value, u64 word) {
     return j.program_changed ? helper_exit_after : helper_ok;
 }
 
-__attribute__((noinline)) void xbox_dsp_jit_driver_frame() { asm volatile("" ::: "memory"); }
-u64 xbox_dsp_jit_reset_peripherals(core *dsp, u64 instructions) {
+__attribute__((noinline)) void dsp56300_jit_driver_frame() { asm volatile("" ::: "memory"); }
+u64 dsp56300_jit_reset_peripherals(core *dsp, u64 instructions) {
     count_helper(dsp, 12);
     dsp->cpu.instructions = instructions; dsp->retire_dma();
     dsp->dma = core::dma_state{};
@@ -648,7 +648,7 @@ u64 xbox_dsp_jit_reset_peripherals(core *dsp, u64 instructions) {
 }
 
 // The hardware loop's end: its count run out, ENDDO, BRK.
-u64 xbox_dsp_jit_end_loop(core *dsp, u64 word) {
+u64 dsp56300_jit_end_loop(core *dsp, u64 word) {
     count_helper(dsp, 13);
     core::fault why = core::fault::none;
     if (!dsp->end_loop(why)) {
@@ -658,7 +658,7 @@ u64 xbox_dsp_jit_end_loop(core *dsp, u64 word) {
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
 
-u64 xbox_dsp_jit_spin(core *dsp, u64 instructions, i64 left, u64 period) {
+u64 dsp56300_jit_spin(core *dsp, u64 instructions, i64 left, u64 period) {
     count_helper(dsp, 14);
     const auto &d = dsp->dma;
     if (left <= 0) return 0;

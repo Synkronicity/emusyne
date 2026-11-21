@@ -168,26 +168,26 @@ void submit(core &dsp, state &jit, const request &q);
 std::vector<finished> take_finished(state &jit);
 u64 hash_words(const core &dsp, const std::vector<u32> &words);
 extern "C" {
-u64 xbox_dsp_jit_read_peripheral(core *dsp, u64 address, u64 instructions);
-u64 xbox_dsp_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instructions, u64 word);
-u64 xbox_dsp_jit_end_loop(core *dsp, u64 word);
-u64 xbox_dsp_jit_spin(core *dsp, u64 instructions, i64 left, u64 period);
-u64 xbox_dsp_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word);
-u64 xbox_dsp_jit_read_register(core *dsp, u64 code, u64 word);
-u64 xbox_dsp_jit_write_register(core *dsp, u64 code, u64 value, u64 word);
-u64 xbox_dsp_jit_loop_step(core *dsp, u64 ft, u64 word);
-u64 xbox_dsp_jit_return_step(core *dsp, u64 next, u64 word);
-u64 xbox_dsp_jit_pull(core *dsp, u64 word);
+u64 dsp56300_jit_read_peripheral(core *dsp, u64 address, u64 instructions);
+u64 dsp56300_jit_write_peripheral(core *dsp, u64 address, u64 value, u64 instructions, u64 word);
+u64 dsp56300_jit_end_loop(core *dsp, u64 word);
+u64 dsp56300_jit_spin(core *dsp, u64 instructions, i64 left, u64 period);
+u64 dsp56300_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word);
+u64 dsp56300_jit_read_register(core *dsp, u64 code, u64 word);
+u64 dsp56300_jit_write_register(core *dsp, u64 code, u64 value, u64 word);
+u64 dsp56300_jit_loop_step(core *dsp, u64 ft, u64 word);
+u64 dsp56300_jit_return_step(core *dsp, u64 next, u64 word);
+u64 dsp56300_jit_pull(core *dsp, u64 word);
 // RTI: PC and SR come back from the stack
-u64 xbox_dsp_jit_rti(core *dsp, u64 word);
+u64 dsp56300_jit_rti(core *dsp, u64 word);
 // P memory for MOVE(M)
-u64 xbox_dsp_jit_read_program(core *dsp, u64 address, u64 word);
-u64 xbox_dsp_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 word);
-u64 xbox_dsp_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instructions, u64 word);
-u64 xbox_dsp_jit_write_program(core *dsp, u64 address, u64 value, u64 word);
+u64 dsp56300_jit_read_program(core *dsp, u64 address, u64 word);
+u64 dsp56300_jit_read_data(core *dsp, u64 y, u64 address, u64 instructions, u64 word);
+u64 dsp56300_jit_write_data(core *dsp, u64 y, u64 address, u64 value, u64 instructions, u64 word);
+u64 dsp56300_jit_write_program(core *dsp, u64 address, u64 value, u64 word);
 // RESET: the DMA controller returns to its reset state
-u64 xbox_dsp_jit_reset_peripherals(core *dsp, u64 instructions);
-void xbox_dsp_jit_driver_frame();
+u64 dsp56300_jit_reset_peripherals(core *dsp, u64 instructions);
+void dsp56300_jit_driver_frame();
 }
 
 enum : u64 { helper_ok = 0, helper_exit_after = 1, helper_stopped = 2, helper_failed = ~0ull };
