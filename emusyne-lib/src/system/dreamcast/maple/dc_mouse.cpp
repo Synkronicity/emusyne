@@ -16,8 +16,8 @@ void MOUSE::setup_pio(physical_io_device *d, u32 num, const char *name, u32 conn
     pio = d;
 }
 
-static u32 rdme(void *ptr, bool &more) { return static_cast<MOUSE *>(ptr)->read(more); }
-static void wrme(void *ptr, u32 val) { static_cast<MOUSE *>(ptr)->write(val); }
+static u32 device_read(void *ptr, bool &more) { return static_cast<MOUSE *>(ptr)->read(more); }
+static void device_write(void *ptr, u32 val) { static_cast<MOUSE *>(ptr)->write(val); }
 
 void MOUSE::write(u32 val) {
     switch (state) {
@@ -158,8 +158,8 @@ void MOUSE::connect_to_port(MAPLE::PORT *p) {
     waiting_for_device_info = false;
     p->device_ptr = this;
     p->device_kind = MAPLE::DK_MOUSE;
-    p->read_device = &rdme;
-    p->write_device = &wrme;
+    p->read_device = &device_read;
+    p->write_device = &device_write;
     my_address = static_cast<u8>(0x20 | (p->num << 6)); // main device on this maple port (A/B/C/D)
 }
 

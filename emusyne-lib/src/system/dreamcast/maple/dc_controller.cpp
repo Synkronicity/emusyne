@@ -53,12 +53,12 @@ void CONTROLLER::setup_pio(physical_io_device *d, u32 num, const char *name, u32
     }
 }
 
-static u32 rdme(void *ptr, bool &more) {
+static u32 device_read(void *ptr, bool &more) {
     auto *th = static_cast<CONTROLLER *>(ptr);
     return th->read(more);
 }
 
-static void wrme(void *ptr, u32 val) {
+static void device_write(void *ptr, u32 val) {
     auto *th = static_cast<CONTROLLER *>(ptr);
     return th->write(val);
 }
@@ -259,8 +259,8 @@ bool CONTROLLER::connect_to_port(MAPLE::PORT *p) {
     waiting_for_device_info = false;
     p->device_ptr = this;
     p->device_kind = MAPLE::DK_CONTROLLER;
-    p->read_device = &rdme;
-    p->write_device = &wrme;
+    p->read_device = &device_read;
+    p->write_device = &device_write;
     // Maple peripheral address is port-relative: bits [7:6] = port A/B/C/D, bit 5 = main device.
     port_base = static_cast<u8>(p->num << 6);
     my_address = static_cast<u8>(port_base | 0x20);

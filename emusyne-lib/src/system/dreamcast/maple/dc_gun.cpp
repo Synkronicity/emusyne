@@ -22,8 +22,8 @@ void GUN::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connec
     pio = d;
 }
 
-static u32 rdme(void *ptr, bool &more) { return static_cast<GUN *>(ptr)->read(more); }
-static void wrme(void *ptr, u32 val) { static_cast<GUN *>(ptr)->write(val); }
+static u32 device_read(void *ptr, bool &more) { return static_cast<GUN *>(ptr)->read(more); }
+static void device_write(void *ptr, u32 val) { static_cast<GUN *>(ptr)->write(val); }
 
 void GUN::write(u32 val) {
     if (host_ctl) {
@@ -196,8 +196,8 @@ bool GUN::connect_to_port(MAPLE::PORT *p) {
     waiting_for_device_info = false;
     p->device_ptr = this;
     p->device_kind = MAPLE::DK_GUN;
-    p->read_device = &rdme;
-    p->write_device = &wrme;
+    p->read_device = &device_read;
+    p->write_device = &device_write;
     bus = p->bus;
     port_base = static_cast<u8>(p->num << 6);
     my_address = static_cast<u8>(port_base | 0x20); // main device on this maple port (A/B/C/D)
