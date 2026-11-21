@@ -211,8 +211,8 @@
         if (is_signed) {
             const i64 sd = is_64_dividend ? static_cast<i64>(dividend) : static_cast<i64>(static_cast<i32>(dividend));
             const i64 sv = static_cast<i64>(static_cast<i32>(src));
-            const i64 q = sd / sv;
-            const i64 r = sd % sv;
+            const i64 q = sv == -1 ? static_cast<i64>(0ull - static_cast<u64>(sd)) : sd / sv;
+            const i64 r = sv == -1 ? 0 : sd % sv;
             overflow = (q > 0x7FFFFFFFLL) || (q < -0x80000000LL);
             quot = static_cast<u32>(q);
             rem = static_cast<u32>(r);

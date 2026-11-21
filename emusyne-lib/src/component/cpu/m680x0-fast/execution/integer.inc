@@ -321,7 +321,6 @@
             exc_policy::enter_zero_divide(*this);
             break;
         }
-        i32 result = dividend / divisor, quotient = dividend % divisor;
         // Overflow: real 68000 silicon sets N and clears Z/C on overflow.
         u32 ticks = 8;
         if (dividend < 0) ticks += 2;
@@ -333,6 +332,7 @@
             else { regs.SR.V = 1; regs.SR.C = 0; } // DIV always clears C
             state.instruction.result = static_cast<u32>(dividend); break;
         }
+        i32 result = dividend / divisor, quotient = dividend % divisor;
         if (divisor < 0) ticks += 2;
         else if (dividend < 0) ticks += 4;
         const u32 r = static_cast<u32>(result < 0 ? -result : result) | 1u;
