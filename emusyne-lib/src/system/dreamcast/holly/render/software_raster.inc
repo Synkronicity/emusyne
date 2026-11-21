@@ -62,11 +62,20 @@ static f32 fog_coef(f32 invw, u32 fog_density, const u32 *table) {
     f32 density = (mant / 128.0f) * powf(2.0f, static_cast<f32>(e_idx));
     if (density <= 0.0f || invw <= 0.0f) return 0.0f;
     f32 fw = invw * density;
-    if (fw < 1.0f) fw = 1.0f; else if (fw > 255.9999f) fw = 255.9999f;
-    i32 e = 0; f32 t = fw; while (t >= 2.0f && e < 7) { t *= 0.5f; e++; }
+    if (fw < 1.0f) fw = 1.0f;
+    else if (fw > 255.9999f) fw = 255.9999f;
+    i32 e = 0;
+    f32 t = fw;
+    while (t >= 2.0f && e < 7) {
+        t *= 0.5f;
+        e++;
+    }
     f32 m = t - 1.0f;
-    f32 mi = m * 16.0f; i32 top4 = static_cast<i32>(mi); if (top4 > 15) top4 = 15;
-    i32 addr = (e << 4) | top4; if (addr > 127) addr = 127;
+    f32 mi = m * 16.0f;
+    i32 top4 = static_cast<i32>(mi);
+    if (top4 > 15) top4 = 15;
+    i32 addr = (e << 4) | top4;
+    if (addr > 127) addr = 127;
     f32 frac = mi - static_cast<f32>(top4);
     f32 c0 = ((table[addr] >> 8) & 0xFF) / 255.0f;
     f32 c1 = (table[addr] & 0xFF) / 255.0f;
@@ -76,7 +85,17 @@ static f32 fog_coef(f32 invw, u32 fog_density, const u32 *table) {
 template<bool do_debug>
 void core::draw_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2) {
     VERTEX c0, c1, c2;
-    if (hscale_xmul != 1.0f) { c0 = *v0; c1 = *v1; c2 = *v2; c0.x *= hscale_xmul; c1.x *= hscale_xmul; c2.x *= hscale_xmul; v0 = &c0; v1 = &c1; v2 = &c2; }
+    if (hscale_xmul != 1.0f) {
+        c0 = *v0;
+        c1 = *v1;
+        c2 = *v2;
+        c0.x *= hscale_xmul;
+        c1.x *= hscale_xmul;
+        c2.x *= hscale_xmul;
+        v0 = &c0;
+        v1 = &c1;
+        v2 = &c2;
+    }
     f32 minX = MIN3(v0->x, v1->x, v2->x);
     f32 minY = MIN3(v0->y, v1->y, v2->y);
     f32 maxX = MAX3(v0->x, v1->x, v2->x);
@@ -182,7 +201,8 @@ void core::draw_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2) {
                         case 1: mr = tr * mr; mg = tg * mg; mb = tb * mb; ma = t_a; break; // modulate
                         case 2: mr = tr * t_a + mr * (1.0f - t_a); // decal alpha
                                 mg = tg * t_a + mg * (1.0f - t_a);
-                                mb = tb * t_a + mb * (1.0f - t_a); break;
+                                mb = tb * t_a + mb * (1.0f - t_a);
+                                break;
                         default: mr = tr * mr; mg = tg * mg; mb = tb * mb; ma = t_a * ma; break; // modulate alpha
                     }
                 }
@@ -199,7 +219,9 @@ void core::draw_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2) {
                         ma = COL01(foga);
                     } else if (foga > 0.0f) {
                         f32 fr = ((fog_col >> 16) & 0xFF) / 255.0f, fg = ((fog_col >> 8) & 0xFF) / 255.0f, fb = (fog_col & 0xFF) / 255.0f;
-                        mr += (fr - mr) * foga; mg += (fg - mg) * foga; mb += (fb - mb) * foga;
+                        mr += (fr - mr) * foga;
+                        mg += (fg - mg) * foga;
+                        mb += (fb - mb) * foga;
                     }
                 }
                 if (alpha_test && ma < alpha_ref) continue;
@@ -283,7 +305,10 @@ void core::scanout_geometry(u32 &width_px, u32 &height, u32 &line_gap) const {
     // every other RAM line per field.
     line_gap = (FB_R_SIZE.fb_modulus - 1) * 4;
     height = FB_R_SIZE.fb_y_size + 1;
-    if (SPG_CONTROL.interlace) { line_gap = 0; height *= 2; }
+    if (SPG_CONTROL.interlace) {
+        line_gap = 0;
+        height *= 2;
+    }
     if (height > 480) height = 480;
     if (width_px > 640) width_px = 640;
 }
@@ -399,7 +424,10 @@ void core::setpix_rgb565(i32 x, i32 y, f32 r, f32 g, f32 b) {
     cW16(RAM, fb_map(FB_W_SOF1.u, base), pack565_dithered(x, y, r, g, b));
 }
 
-static inline u32 fb_bpp(u32 pm) { static const u8 t[8] = {2, 2, 2, 2, 3, 4, 4, 2}; return t[pm & 7]; }
+static inline u32 fb_bpp(u32 pm) {
+    static const u8 t[8] = {2, 2, 2, 2, 3, 4, 4, 2};
+    return t[pm & 7];
+}
 
 // Write one framebuffer pixel in the live FB_W_CTRL.fb_packmode. 16-bit modes are R-high/B-low (like
 // copy_fb/setpix_rgb565, matches HW + texture decode); 24/32-bit are B-low-byte/G/R/(K|A)-high. VRAM is
@@ -409,15 +437,24 @@ void core::fb_write_pixel(i32 x, i32 y, f32 a, f32 r, f32 g, f32 b) {
     if (x < 0 || x >= 640 || y < 0 || y >= 480) return;
     if constexpr (do_debug) {
         if (sw_inspect_out) {
-            auto q = [](f32 v) { i32 i = static_cast<i32>(v * 255.0f + 0.5f); return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i); };
+            auto q = [](f32 v) {
+                i32 i = static_cast<i32>(v * 255.0f + 0.5f);
+                return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i);
+            };
             sw_inspect_out[y * 640 + x] = 0xFF000000u | (q(b) << 16) | (q(g) << 8) | q(r);
             return;
         }
     }
     const u32 pm = FB_W_CTRL.fb_packmode & 7;
     const u32 base = FB_W_SOF1.u + static_cast<u32>(y) * (FB_W_LINESTRIDE.u * 8) + static_cast<u32>(x) * fb_bpp(pm);
-    auto c8 = [](f32 v) { i32 i = static_cast<i32>(v * 255.0f + 0.5f); return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i); };
-    if (pm == 1 && FB_W_CTRL.fb_dither) { cW16(RAM, fb_map(FB_W_SOF1.u, base), pack565_dithered(x, y, r, g, b)); return; }
+    auto c8 = [](f32 v) {
+        i32 i = static_cast<i32>(v * 255.0f + 0.5f);
+        return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i);
+    };
+    if (pm == 1 && FB_W_CTRL.fb_dither) {
+        cW16(RAM, fb_map(FB_W_SOF1.u, base), pack565_dithered(x, y, r, g, b));
+        return;
+    }
     if (pm <= 3) {
         const u32 R = c8(r), G = c8(g), B = c8(b), A = c8(a);
         u16 c;
@@ -447,7 +484,10 @@ void core::fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b) {
     if constexpr (do_debug) {
         if (sw_inspect_out) {
             u32 p = (x >= 0 && x < 640 && y >= 0 && y < 480) ? sw_inspect_out[y * 640 + x] : 0;
-            a = 1.0f; r = (p & 0xFF) / 255.f; g = ((p >> 8) & 0xFF) / 255.f; b = ((p >> 16) & 0xFF) / 255.f;
+            a = 1.0f;
+            r = (p & 0xFF) / 255.f;
+            g = ((p >> 8) & 0xFF) / 255.f;
+            b = ((p >> 16) & 0xFF) / 255.f;
             return;
         }
     }
@@ -467,10 +507,14 @@ void core::fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b) {
         const u64 pair = static_cast<u64>(cR32(RAM, fb_map(FB_W_SOF1.u, a0)))
                        | (static_cast<u64>(cR32(RAM, fb_map(FB_W_SOF1.u, a0 + 4))) << 32);
         const u32 v24 = static_cast<u32>(pair >> sh);
-        b = (v24 & 0xFF) / 255.f; g = ((v24 >> 8) & 0xFF) / 255.f; r = ((v24 >> 16) & 0xFF) / 255.f;
+        b = (v24 & 0xFF) / 255.f;
+        g = ((v24 >> 8) & 0xFF) / 255.f;
+        r = ((v24 >> 16) & 0xFF) / 255.f;
     } else {
         u32 d = cR32(RAM, fb_map(FB_W_SOF1.u, base));
-        b = (d & 0xFF) / 255.f; g = ((d >> 8) & 0xFF) / 255.f; r = ((d >> 16) & 0xFF) / 255.f;
+        b = (d & 0xFF) / 255.f;
+        g = ((d >> 8) & 0xFF) / 255.f;
+        r = ((d >> 16) & 0xFF) / 255.f;
         if (pm == 6) a = ((d >> 24) & 0xFF) / 255.f;
     }
 }
@@ -480,7 +524,9 @@ template<bool do_debug>
 void core::blend_pixel(i32 x, i32 y, f32 sr, f32 sg, f32 sb, f32 sa) {
     if ((x < x_min) || (x > x_max) || (y < y_min) || (y > y_max)) return;
     if (modvol_t_active && (modvol_t_buf[y * 640 + x] & 1)) {
-        sr *= modvol_t_scale; sg *= modvol_t_scale; sb *= modvol_t_scale;
+        sr *= modvol_t_scale;
+        sg *= modvol_t_scale;
+        sb *= modvol_t_scale;
     }
     f32 da, dr, dg, db;
     fb_read_pixel<do_debug>(x, y, da, dr, dg, db);
@@ -498,12 +544,19 @@ void core::rasterize_modvol(VERTEX *v0, VERTEX *v1, VERTEX *v2, bool or_mode) {
     f32 maxY = MIN(MAX3(v0->y, v1->y, v2->y), y_max);
     if (minX > maxX || minY > maxY) return;
     f32 cp = cpz(v0, v1, v2);
-    if (cp < 0) { VERTEX *t = v0; v0 = v1; v1 = t; cp = cpz(v0, v1, v2); }
-    VERTEX p; f32 lam[3];
+    if (cp < 0) {
+        VERTEX *t = v0;
+        v0 = v1;
+        v1 = t;
+        cp = cpz(v0, v1, v2);
+    }
+    VERTEX p;
+    f32 lam[3];
     for (i32 y = static_cast<i32>(floor(minY)); y < static_cast<i32>(ceil(maxY)); y++) {
         for (i32 x = static_cast<i32>(floor(minX)); x < static_cast<i32>(ceil(maxX)); x++) {
             if (x < 0 || x >= 640 || y < 0 || y >= 480) continue;
-            p.x = x + 0.5f; p.y = y + 0.5f;
+            p.x = x + 0.5f;
+            p.y = y + 0.5f;
             if (!is_inside_triangle(&p, v0, v1, v2)) continue;
             compute_barycentric(cp, &p, v0, v1, v2, lam);
             f32 z = lam[0] * v0->z + lam[1] * v1->z + lam[2] * v2->z;
@@ -585,7 +638,10 @@ void core::set_mip_level(u32 level) {
 static inline i32 tex_wrap(i32 t, u32 dim, bool clamp, bool flip) {
     if (clamp) return t < 0 ? 0 : t >= static_cast<i32>(dim) ? static_cast<i32>(dim) - 1 : t;
     const u32 m = dim - 1;
-    if (flip) { u32 u = static_cast<u32>(t) & ((dim << 1) - 1); return (u & dim) ? static_cast<i32>(m - (u & m)) : static_cast<i32>(u & m); }
+    if (flip) {
+        u32 u = static_cast<u32>(t) & ((dim << 1) - 1);
+        return (u & dim) ? static_cast<i32>(m - (u & m)) : static_cast<i32>(u & m);
+    }
     return static_cast<i32>(static_cast<u32>(t) & m); // repeat
 }
 
@@ -622,11 +678,15 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
             i32 xe = tx & ~1, xo = tx | 1;
             u32 oe = tex_twiddled ? twiddle(xe, ty, tex_w, tex_h) : static_cast<u32>(ty) * tex_row_stride + xe;
             u32 oo = tex_twiddled ? twiddle(xo, ty, tex_w, tex_h) : static_cast<u32>(ty) * tex_row_stride + xo;
-            he = tex_R16<do_debug>(tex_base + oe * 2); ho = tex_R16<do_debug>(tex_base + oo * 2);
+            he = tex_R16<do_debug>(tex_base + oe * 2);
+            ho = tex_R16<do_debug>(tex_base + oo * 2);
         }
         f32 Y = (tx & 1) ? (ho >> 8) : (he >> 8), r, g, b;
         yuv_to_rgb(Y, he & 0xFF, ho & 0xFF, r, g, b);
-        out_argb[0] = 1.0f; out_argb[1] = r / 255.0f; out_argb[2] = g / 255.0f; out_argb[3] = b / 255.0f;
+        out_argb[0] = 1.0f;
+        out_argb[1] = r / 255.0f;
+        out_argb[2] = g / 255.0f;
+        out_argb[3] = b / 255.0f;
         return;
     }
     u32 d;
@@ -664,8 +724,12 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
 
 template<bool do_debug>
 void core::sample_texture_f(f32 fx, f32 fy, f32 *out_argb) {
-    if (!tex_filter) { sample_texture<do_debug>(static_cast<i32>(fx), static_cast<i32>(fy), out_argb); return; }
-    fx -= 0.5f; fy -= 0.5f;
+    if (!tex_filter) {
+        sample_texture<do_debug>(static_cast<i32>(fx), static_cast<i32>(fy), out_argb);
+        return;
+    }
+    fx -= 0.5f;
+    fy -= 0.5f;
     i32 x0 = static_cast<i32>(floorf(fx)), y0 = static_cast<i32>(floorf(fy));
     f32 dx = fx - static_cast<f32>(x0), dy = fy - static_cast<f32>(y0);
     f32 c00[4], c10[4], c01[4], c11[4];
@@ -679,12 +743,16 @@ void core::sample_texture_f(f32 fx, f32 fy, f32 *out_argb) {
 }
 
 void core::mark_framebuffer_written(u32 addr, u32 bytes) {
-    if (addr & 0x01000000u) { mark_vram_written(addr, bytes); return; }
+    if (addr & 0x01000000u) {
+        mark_vram_written(addr, bytes);
+        return;
+    }
     // Each 4 MiB CPU bank interleaves four-byte words into the same 8 MiB RAM.
     while (bytes) {
         const u32 count = std::min(bytes, 0x400000u - (addr & 0x3fffffu));
         mark_vram_written(pvr_map32(addr & ~3u), ((count + (addr & 3) + 3) & ~3u) * 2);
-        addr += count; bytes -= count;
+        addr += count;
+        bytes -= count;
     }
 }
 
@@ -790,10 +858,14 @@ void core::read_framebuffer_rgba(u32 *rgba, u32 w, u32 h, u32 fb_addr, u32 fb_st
                 const u64 pair = static_cast<u64>(cR32(RAM, fb_map(fb_addr, a0)))
                                | (static_cast<u64>(cR32(RAM, fb_map(fb_addr, a0 + 4))) << 32);
                 const u32 v = static_cast<u32>(pair >> sh);
-                B = v & 0xFF; G = (v >> 8) & 0xFF; R = (v >> 16) & 0xFF;
+                B = v & 0xFF;
+                G = (v >> 8) & 0xFF;
+                R = (v >> 16) & 0xFF;
             } else {
                 const u32 d = cR32(RAM, fb_map(fb_addr, base));
-                B = d & 0xFF; G = (d >> 8) & 0xFF; R = (d >> 16) & 0xFF;
+                B = d & 0xFF;
+                G = (d >> 8) & 0xFF;
+                R = (d >> 16) & 0xFF;
                 if (pm == 6) A = (d >> 24) & 0xFF;
             }
             rgba[y * w + x] = R | (G << 8) | (B << 16) | (A << 24);

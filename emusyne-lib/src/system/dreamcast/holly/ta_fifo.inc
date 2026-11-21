@@ -18,14 +18,18 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
 #if DC_TA_PROF || DC_RENDLOG
     u64 _p0 = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
     u64 _t0 = emu_rdtsc();
-    { dbg_ta_dmas++; dbg_ta_bursts += tx_len >> 5; }
+    {
+        dbg_ta_dmas++;
+        dbg_ta_bursts += tx_len >> 5;
+    }
 #endif
     u32 bytes_tx = 0;
     auto *src_u8 = static_cast<u8 *>(src);
     for (u32 i = 0; i < tx_len; i += 32) {
         ta_bytes += 32; // render-done cost model
         if (ta_async_on) {
-            ta_async_submit(src_u8 + (src_addr + i)); bytes_tx += 32;
+            ta_async_submit(src_u8 + (src_addr + i));
+            bytes_tx += 32;
             if ((i & 0x1FFFu) == 0x1FE0u) ta_q.publish(); // publish every 256 bursts -> worker starts on big
             continue; // DMAs before they're fully submitted (shrinks drain)
         }
@@ -48,8 +52,10 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
         printf("\nREVISIT THIS FOOL");
     }
 #if DC_TA_PROF || DC_RENDLOG
-    { dbg_ta_fifo_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - _p0;
-                dbg_ta_tsc += emu_rdtsc() - _t0; }
+    {
+        dbg_ta_fifo_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - _p0;
+        dbg_ta_tsc += emu_rdtsc() - _t0;
+    }
 #endif
 }
 
@@ -67,7 +73,9 @@ void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
 #if DC_TA_PROF || DC_RENDLOG
                 dbg_ta_wr_bursts++;
 #endif
-                ta_async_submit(ta_stage); ta_q.publish(); ta_stage_idx = 0;
+                ta_async_submit(ta_stage);
+                ta_q.publish();
+                ta_stage_idx = 0;
             }
             return;
         }
@@ -101,11 +109,18 @@ void core::ta_fifo_burst32(const u8 *data) {
     u64 t0 = emu_rdtsc();
 #endif
 #if DC_RENDLOG
-    for (u32 i = 0; i < 32; i += 4) { u32 v; memcpy(&v, data + i, 4); ta_hash32(v); }
+    for (u32 i = 0; i < 32; i += 4) {
+        u32 v;
+        memcpy(&v, data + i, 4);
+        ta_hash32(v);
+    }
 #endif
     ta_bytes += 32; // render-done cost model
     if (ta_async_on) { ta_async_submit(data);
-        if (++ta_sq_pub_ctr >= 32) { ta_q.publish(); ta_sq_pub_ctr = 0; } // batch: one head store per 32 SQ bursts
+        if (++ta_sq_pub_ctr >= 32) { // batch: one head store per 32 SQ bursts
+            ta_q.publish();
+            ta_sq_pub_ctr = 0;
+        }
 #if DC_TA_PROF || DC_RENDLOG
         dbg_ta_tsc += emu_rdtsc() - t0;
 #endif
@@ -162,18 +177,26 @@ void core::ta_prod_reset() {
 // IRQ the instant an END_OF_LIST parameter lands. Mirrors exactly the state TA_cmd/TA_cmd_len consult
 // (first_gp/list_type/sprite/global low byte), so it agrees bit-for-bit with the worker's own parse.
 void core::ta_producer_step(const u8 *burst32) {
-    if (ta_prod.bursts_left) { ta_prod.bursts_left--; return; } // mid-parameter continuation chunk
+    if (ta_prod.bursts_left) { // mid-parameter continuation chunk
+        ta_prod.bursts_left--;
+        return;
+    }
 
-    PCW cmd; memcpy(&cmd.u, burst32, 4); // at a boundary: this burst's first word is a real PCW
+    PCW cmd;
+    memcpy(&cmd.u, burst32, 4); // at a boundary: this burst's first word is a real PCW
     const u32 pt = cmd.para_type;
 
     if (pt < 6 && ta_prod.first_gp) { // TA_cmd: first global param of a list establishes list_type
         ta_prod.first_gp = false;
         if (cmd.list_type <= HPL_punchthru) ta_prod.list_type = cmd.list_type;
     }
-    if (pt == 4) { ta_prod.sprite = false; ta_prod.glob_lo8 = cmd.u & 0xFF; } // poly/MV header
-    else if (pt == 5) { ta_prod.sprite = true; ta_prod.glob_lo8 = cmd.u & 0xFF; } // sprite header
-    else if (pt == 6) { ta_prod.glob_lo8 = cmd.u & 0xFF; } // reserved global
+    if (pt == 4) { // poly/MV header
+        ta_prod.sprite = false;
+        ta_prod.glob_lo8 = cmd.u & 0xFF;
+    } else if (pt == 5) { // sprite header
+        ta_prod.sprite = true;
+        ta_prod.glob_lo8 = cmd.u & 0xFF;
+    } else if (pt == 6) { ta_prod.glob_lo8 = cmd.u & 0xFF; } // reserved global
 
     if (pt == 0) { // END_OF_LIST -- raise here, on the thread that owns the scheduler
         interruptmasks irqn = ta_list_irq(ta_prod.list_type);
@@ -194,7 +217,10 @@ void core::set_ta_async(bool on) {
     if (on == ta_async_on) return;
     if (on) {
         ta_prod_reset();
-        ta_q.start([this](const u8 *d) { t_ta_worker = true; ta_process_burst(d); });
+        ta_q.start([this](const u8 *d) {
+            t_ta_worker = true;
+            ta_process_burst(d);
+        });
         ta_async_on = true;
     } else {
         ta_q.drain();

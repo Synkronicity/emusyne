@@ -5,7 +5,10 @@ void core::yuv_dma(u32 src_addr, u32 len) {
     const u32 mb_bytes = ((TA_YUV_TEX_CTRL >> 24) & 1) ? 512u : 384u; // 420 = 384, 422 = 512
     for (u32 i = 0; i < len; i++) {
         yuv_buf[yuv_buf_len++] = src[((src_addr + i) & 0xFFFFFF)];
-        if (yuv_buf_len >= mb_bytes) { yuv_emit_macroblock(); yuv_buf_len = 0; }
+        if (yuv_buf_len >= mb_bytes) {
+            yuv_emit_macroblock();
+            yuv_buf_len = 0;
+        }
     }
 }
 
@@ -16,7 +19,10 @@ void core::yuv_fifo_write(u64 val, u8 sz) {
     const u32 mb_bytes = ((TA_YUV_TEX_CTRL >> 24) & 1) ? 512u : 384u;
     for (u32 b = 0; b < sz; b++) {
         yuv_buf[yuv_buf_len++] = static_cast<u8>(val >> (b * 8));
-        if (yuv_buf_len >= mb_bytes) { yuv_emit_macroblock(); yuv_buf_len = 0; }
+        if (yuv_buf_len >= mb_bytes) {
+            yuv_emit_macroblock();
+            yuv_buf_len = 0;
+        }
     }
 }
 
@@ -36,10 +42,14 @@ void core::yuv_emit_macroblock() {
             if (form == 0) { // YUV420: U[8x8] V[8x8] then Y as four 8x8 blocks Y0/Y1/Y2/Y3 (sec. 3.8.1)
                 u32 ui = (py >> 1) * 8 + (px >> 1);
                 u32 yblk = ((py >> 3) * 2 + (px >> 3)) * 64; // Y0=TL, Y1=TR, Y2=BL, Y3=BR
-                U = yuv_buf[ui]; V = yuv_buf[64 + ui]; Y = yuv_buf[128 + yblk + (py & 7) * 8 + (px & 7)];
+                U = yuv_buf[ui];
+                V = yuv_buf[64 + ui];
+                Y = yuv_buf[128 + yblk + (py & 7) * 8 + (px & 7)];
             } else { // YUV422: U0 V0 Y0 Y1 U1 V1 Y2 Y3, each 8x8 (sec. 3.8.1)
                 u32 h = (py >> 3) * 256, ly = py & 7, ui = ly * 8 + (px >> 1);
-                U = yuv_buf[h + ui]; V = yuv_buf[h + 64 + ui]; Y = yuv_buf[h + 128 + (px >> 3) * 64 + ly * 8 + (px & 7)];
+                U = yuv_buf[h + ui];
+                V = yuv_buf[h + 64 + ui];
+                Y = yuv_buf[h + 128 + (px >> 3) * 64 + ly * 8 + (px & 7)];
             }
             u16 texel = static_cast<u16>((Y << 8) | ((px & 1) ? V : U));
             u32 off = ((my * 16 + py) * tex_w + (mx * 16 + px)) * 2;

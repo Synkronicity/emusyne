@@ -349,8 +349,14 @@ void core::TA_cmd() {
             return;
         case 7:
             printf_TA_parse("\nctrl. vertex");
-            if (ta.cur_poly.sprite) { parse_sprite_vertex(); return; }
-            if (ta.list_type == 1 || ta.list_type == 3) { parse_modvol_tri(); return; }
+            if (ta.cur_poly.sprite) {
+                parse_sprite_vertex();
+                return;
+            }
+            if (ta.list_type == 1 || ta.list_type == 3) {
+                parse_modvol_tri();
+                return;
+            }
             parse_vertex(cmd);
             if (cmd.end_of_strip) {
                 end_parse();
@@ -367,8 +373,10 @@ void core::TA_cmd() {
 void core::set_poly_tex(POLY &p) {
     poly_offset = p.pcw.offset;
     uclip_mode = p.user_clip_mode;
-    uclip_x0 = static_cast<i32>(p.clip_x0 * hscale_xmul); uclip_y0 = p.clip_y0;
-    uclip_x1 = static_cast<i32>(p.clip_x1 * hscale_xmul); uclip_y1 = p.clip_y1;
+    uclip_x0 = static_cast<i32>(p.clip_x0 * hscale_xmul);
+    uclip_y0 = p.clip_y0;
+    uclip_x1 = static_cast<i32>(p.clip_x1 * hscale_xmul);
+    uclip_y1 = p.clip_y1;
     fog_ctrl = p.tsp_word.fog_ctrl;
     fog_col = (fog_ctrl == 1) ? FOG_COL_VERT.u : FOG_COL_RAM;
     cull_mode = p.isp_tsp_word.culling_mode;
@@ -442,7 +450,10 @@ static void render_event(void *ptr, u64 key, u64 clock, u32 jitter) {
     bool cap = c->bus->dbg.image_views.render_debug.get().image.is_visible;
     if (do_debug || cap) c->start_render<true>();
     else c->start_render<false>();
-    if (::dbg.break_on_render) { ::dbg.break_on_render = false; ::dbg.do_break = true; }
+    if (::dbg.break_on_render) {
+        ::dbg.break_on_render = false;
+        ::dbg.do_break = true;
+    }
 }
 
 // TA parameter double-buffering. A game ping-pongs the TA's write base against the base CORE renders
@@ -486,7 +497,10 @@ void core::ta_region_tile_addr_and_size(u32 &addr, u32 &size) const
     touch_area32(addr & 0x7FFFFC, (addr & 0x7FFFFC) + 2 * 6 * 4);
     bool empty_first = true; // a leading all-empty region entry is skipped
     for (i32 i = type1 ? 4 : 5; i > 0; i--)
-        if ((static_cast<u32>(cR32(RAM, pvr_map32((addr + i * 4) & 0x7FFFFC))) & 0x8000'0000u) == 0) { empty_first = false; break; }
+        if ((static_cast<u32>(cR32(RAM, pvr_map32((addr + i * 4) & 0x7FFFFC))) & 0x8000'0000u) == 0) {
+            empty_first = false;
+            break;
+        }
     if (empty_first) addr += size;
     const u32 tile = static_cast<u32>(cR32(RAM, pvr_map32(addr & 0x7FFFFC)));
     if ((tile >> 29) & 1) size = 6 * 4; // PreSort set: type-2 sized entries (WinCE)
@@ -585,7 +599,11 @@ void core::ta_bind_render_buffer(u32)
     // is never bound, never cleared, and SA's list grows without bound (4051 -> 39050, black screen).
     bool parked_empty = true;
     for (i32 i = 0; i < 6 && parked_empty; i++) parked_empty = ta_parked_lists[i].empty();
-    if (parked_empty) { ta_parked_base = 0xFFFF'FFFFu; ta_parked_bytes = 0; return; }
+    if (parked_empty) {
+        ta_parked_base = 0xFFFF'FFFFu;
+        ta_parked_bytes = 0;
+        return;
+    }
     for (i32 i = 0; i < 6; i++) {
         ta_parked_lists[i].swap(ta.poly_lists[i]);
         ta_parked_mv[i].swap(ta.modvol_groups[i]);
@@ -697,7 +715,9 @@ void core::write_io(u32 addr, u8 sz, u64 val, bool *success) {
                 fprintf(stderr, "[flip vbl%llu] FB_R %08x -> %08x\n", (unsigned long long)g_vbl_count,
                         FB_R_SOF1.u, val & 0x00FFFFFC);
 #endif
-            FB_R_SOF1.u = val & 0x00FFFFFC; return; }
+            FB_R_SOF1.u = val & 0x00FFFFFC;
+            return;
+        }
         case 0x005F8054: { FB_R_SOF2.u = val & 0x00FFFFFC; return; }
         case 0x005F805C: { FB_R_SIZE.u = val & 0x3FFFFFFF; return; }
         case 0x005F8060: { FB_W_SOF1.u = val & 0x01FFFFFC; return; }

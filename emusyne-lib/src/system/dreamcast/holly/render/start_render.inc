@@ -2,7 +2,10 @@
 template<bool do_debug>
 void core::start_render() {
     if (ta_async_on) {
-        if (ta_stage_idx) { ta_async_submit(ta_stage); ta_stage_idx = 0; }
+        if (ta_stage_idx) {
+            ta_async_submit(ta_stage);
+            ta_stage_idx = 0;
+        }
 #if DC_TA_PROF
         u64 _d0 = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
 #endif
@@ -91,7 +94,8 @@ void core::start_render() {
         if (size > 0x8'0000u) size = 0x8'0000u;
         rtt_tex_snap_buf.assign(RAM + base, RAM + base + size);
         rtt_tex_snap = rtt_tex_snap_buf.data();
-        rtt_tex_lo = base; rtt_tex_hi = base + size;
+        rtt_tex_lo = base;
+        rtt_tex_hi = base + size;
     }
 
     // ISP_BACKGND_T points to an ISP/TSP/TCW + 3 vertices in the param area, addressed through
@@ -108,14 +112,20 @@ void core::start_render() {
         u32 col = static_cast<u32>(cR32(RAM, pvr_map32(vbase + coff)));
         u32 r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
         if (capture_hw_snap) {
-            hw_snap.bg_r = r / 255.0f; hw_snap.bg_g = g / 255.0f; hw_snap.bg_b = b / 255.0f;
-            hw_snap.fb_addr = FB_W_SOF1.u; hw_snap.fb_stride = FB_W_LINESTRIDE.u * 8; hw_snap.fb_packmode = FB_W_CTRL.fb_packmode;
+            hw_snap.bg_r = r / 255.0f;
+            hw_snap.bg_g = g / 255.0f;
+            hw_snap.bg_b = b / 255.0f;
+            hw_snap.fb_addr = FB_W_SOF1.u;
+            hw_snap.fb_stride = FB_W_LINESTRIDE.u * 8;
+            hw_snap.fb_packmode = FB_W_CTRL.fb_packmode;
             hw_snap.fb_read_depth = FB_R_CTRL.fb_depth;
             hw_snap.fb_concat = FB_R_CTRL.fb_concat;
             hw_snap.fb_dither = FB_W_CTRL.fb_dither;
             capture_registers(hw_snap.regs);
-            hw_snap.clip_x0 = static_cast<u16>(FB_X_CLIP.min); hw_snap.clip_x1 = static_cast<u16>(FB_X_CLIP.max);
-            hw_snap.clip_y0 = static_cast<u16>(FB_Y_CLIP.min); hw_snap.clip_y1 = static_cast<u16>(FB_Y_CLIP.max);
+            hw_snap.clip_x0 = static_cast<u16>(FB_X_CLIP.min);
+            hw_snap.clip_x1 = static_cast<u16>(FB_X_CLIP.max);
+            hw_snap.clip_y0 = static_cast<u16>(FB_Y_CLIP.min);
+            hw_snap.clip_y1 = static_cast<u16>(FB_Y_CLIP.max);
             hw_snap.hscale = (SCALER_CTL.u >> 16) & 1; // hscale=1: geometry is in 2x-horizontal space
             // RTT target (bit 24): the render size is the texture buffer's, not the screen:
             // width from the line stride / bytes-per-pixel, height from the pixel clip.
@@ -124,7 +134,8 @@ void core::start_render() {
                 hw_snap.fb_w = bpp ? (FB_W_LINESTRIDE.u * 8) / bpp : 640;
                 hw_snap.fb_h = FB_Y_CLIP.max + 1;
             } else {
-                hw_snap.fb_w = 640; hw_snap.fb_h = 480;
+                hw_snap.fb_w = 640;
+                hw_snap.fb_h = 480;
             }
             region_extent(hw_snap.region_w, hw_snap.region_h);
         }
@@ -145,9 +156,12 @@ void core::start_render() {
         bool cap = bus->dbg.image_views.render_debug.get().image.is_visible;
         if (cap) {
             auto &b = render_dbg.buf[render_dbg.wbuf];
-            b.snap.clear(); b.snap_list.clear();
+            b.snap.clear();
+            b.snap_list.clear();
             b.pixel.assign(640 * 480, -1);
-            b.fb_addr = FB_W_SOF1.u; b.fb_stride = FB_W_LINESTRIDE.u * 8; b.fb_packmode = FB_W_CTRL.fb_packmode;
+            b.fb_addr = FB_W_SOF1.u;
+            b.fb_stride = FB_W_LINESTRIDE.u * 8;
+            b.fb_packmode = FB_W_CTRL.fb_packmode;
             render_dbg.cur_pixel = b.pixel.data();
         } else {
             render_dbg.cur_pixel = nullptr;
@@ -159,7 +173,12 @@ void core::start_render() {
         set_poly_tex(p);
         depth_cmp = p.isp_tsp_word.depth_compare_mode;
         depth_write = !p.isp_tsp_word.z_write_disable;
-        if constexpr (do_debug) if (render_dbg.cur_pixel) { auto &b = render_dbg.buf[render_dbg.wbuf]; b.snap.push_back(p); b.snap_list.push_back(0); render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1; }
+        if constexpr (do_debug) if (render_dbg.cur_pixel) {
+            auto &b = render_dbg.buf[render_dbg.wbuf];
+            b.snap.push_back(p);
+            b.snap_list.push_back(0);
+            render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1;
+        }
         draw_tri<do_debug>(&p.vtx[0], &p.vtx[1], &p.vtx[2]);
     }
 
@@ -169,7 +188,12 @@ void core::start_render() {
         set_poly_tex(p);
         depth_cmp = p.isp_tsp_word.depth_compare_mode;
         depth_write = !p.isp_tsp_word.z_write_disable;
-        if constexpr (do_debug) if (render_dbg.cur_pixel) { auto &b = render_dbg.buf[render_dbg.wbuf]; b.snap.push_back(p); b.snap_list.push_back(4); render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1; }
+        if constexpr (do_debug) if (render_dbg.cur_pixel) {
+            auto &b = render_dbg.buf[render_dbg.wbuf];
+            b.snap.push_back(p);
+            b.snap_list.push_back(4);
+            render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1;
+        }
         draw_tri<do_debug>(&p.vtx[0], &p.vtx[1], &p.vtx[2]);
     }
     alpha_test = false;
@@ -194,7 +218,12 @@ void core::start_render() {
         set_poly_tex(p);
         blend_src = p.tsp_word.SRC_alpha_instr;
         blend_dst = p.tsp_word.DST_alpha_instr;
-        if constexpr (do_debug) if (render_dbg.cur_pixel) { auto &b = render_dbg.buf[render_dbg.wbuf]; b.snap.push_back(p); b.snap_list.push_back(2); render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1; }
+        if constexpr (do_debug) if (render_dbg.cur_pixel) {
+            auto &b = render_dbg.buf[render_dbg.wbuf];
+            b.snap.push_back(p);
+            b.snap_list.push_back(2);
+            render_dbg.cur_idx = static_cast<i32>(b.snap.size()) - 1;
+        }
         draw_tri<do_debug>(&p.vtx[0], &p.vtx[1], &p.vtx[2]);
     }
     blend_on = false;
@@ -205,7 +234,10 @@ void core::start_render() {
     if constexpr (do_debug) if (render_dbg.cur_pixel) {
         auto &b = render_dbg.buf[render_dbg.wbuf];
         for (i32 li : {1, 3, 5})
-            for (auto &p : ta.poly_lists[li]) { b.snap.push_back(p); b.snap_list.push_back(static_cast<u8>(li)); }
+            for (auto &p : ta.poly_lists[li]) {
+                b.snap.push_back(p);
+                b.snap_list.push_back(static_cast<u8>(li));
+            }
     }
 
     if constexpr (do_debug) if (render_dbg.cur_pixel) std::swap(render_dbg.wbuf, render_dbg.rbuf);
@@ -215,7 +247,8 @@ void core::start_render() {
     {
         u64 geo_hash = 0xcbf29ce484222325ull;
         for (auto &l : ta.poly_lists) for (auto &p : l) for (u32 vi = 0; vi < p.num_vtx; vi++) {
-            u32 bits[3]; memcpy(bits, &p.vtx[vi].x, 12);
+            u32 bits[3];
+            memcpy(bits, &p.vtx[vi].x, 12);
             for (u32 b : bits) geo_hash = (geo_hash ^ b) * 0x100000001b3ull;
         }
         fprintf(stderr, "[rend vbl%llu] geohash=%016llx hash=%016llx dmas=%llu sqb=%llu wrb=%llu bytes=%llu FB_W=%08x FB_R=%08x PARAM=%08x TAISP=%08x OL=%08x live=%08x park=%08x  O=%zu OMV=%zu T=%zu TMV=%zu PT=%zu Spr=%zu%s\n",
@@ -235,7 +268,10 @@ void core::start_render() {
         }
         hw_snap.fb_direct = false;
         hw_snap.seq++;
-        if (first_render_of_frame) { render_passes.clear(); render_frame_seq++; }
+        if (first_render_of_frame) {
+            render_passes.clear();
+            render_frame_seq++;
+        }
         if (render_passes.size() < 64) render_passes.push_back(hw_snap);
         const u64 seen = inspect_seen_seq.load(std::memory_order_relaxed);
         if (seen && render_frame_seq >= seen && render_frame_seq - seen <= 4) {
@@ -252,16 +288,27 @@ void core::start_render() {
                     f.tex_map.emplace(key, hash);
                     auto pit = inspect_tex_pool.find(hash);
                     if (pit == inspect_tex_pool.end()) {
-                        u32 vbase, vsize; texture_vram_range(p.tcw, p.tsp_word, vbase, vsize);
-                        TexEntry e; e.vbase = vbase; e.vsize = vsize; e.refs = 0;
+                        u32 vbase, vsize;
+                        texture_vram_range(p.tcw, p.tsp_word, vbase, vsize);
+                        TexEntry e;
+                        e.vbase = vbase;
+                        e.vsize = vsize;
+                        e.refs = 0;
                         e.bytes.resize(vsize);
                         const u32 first = std::min(vsize, 0x800000u - vbase);
                         memcpy(e.bytes.data(), RAM + vbase, first);
                         if (first < vsize) memcpy(e.bytes.data() + first, RAM, vsize - first);
                         pit = inspect_tex_pool.emplace(hash, std::move(e)).first;
                     }
-                    bool dup = false; for (u64 h : f.tex_hashes) if (h == hash) { dup = true; break; }
-                    if (!dup) { f.tex_hashes.push_back(hash); pit->second.refs++; }
+                    bool dup = false;
+                    for (u64 h : f.tex_hashes) if (h == hash) {
+                        dup = true;
+                        break;
+                    }
+                    if (!dup) {
+                        f.tex_hashes.push_back(hash);
+                        pit->second.refs++;
+                    }
                 }
             }
             f.clut.assign(PALETTE_RAM, PALETTE_RAM + 1024);

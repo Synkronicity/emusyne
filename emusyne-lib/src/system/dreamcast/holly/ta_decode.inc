@@ -11,8 +11,10 @@ void core::process_global_pcw(PCW cmd) {
 // User Tile Clip mode: user_clip 0=off, 2=inside-enable, 3=outside-enable.
 void core::capture_user_clip() {
     ta.cur_poly.user_clip_mode = static_cast<u8>(ta.global_params.user_clip);
-    ta.cur_poly.clip_x0 = ta.uclip_x0; ta.cur_poly.clip_y0 = ta.uclip_y0;
-    ta.cur_poly.clip_x1 = ta.uclip_x1; ta.cur_poly.clip_y1 = ta.uclip_y1;
+    ta.cur_poly.clip_x0 = ta.uclip_x0;
+    ta.cur_poly.clip_y0 = ta.uclip_y0;
+    ta.cur_poly.clip_x1 = ta.uclip_x1;
+    ta.cur_poly.clip_y1 = ta.uclip_y1;
 }
 
 u32 core::get_polygon_typenum(u8 wrd) {
@@ -255,7 +257,10 @@ void core::parse_vertex(PCW cmd) {
             v.z = *p++;
             f32 bi = COL01(*reinterpret_cast<f32 *>(&ta.cmd_buffer[24])); // BaseInt
             auto &f = ta.cur_poly.face;
-            v.a = f.a; v.r = f.r * bi; v.g = f.g * bi; v.b = f.b * bi;
+            v.a = f.a;
+            v.r = f.r * bi;
+            v.g = f.g * bi;
+            v.b = f.b * bi;
             return; }
         case 11: // Textured, Packed Color, Two Volumes: volume-0 layout == VT 3
         case 3: {
@@ -309,9 +314,16 @@ void core::parse_vertex(PCW cmd) {
             v.u = *p++;
             v.v = *p++;
             f32 bi = COL01(*p++), oi = COL01(*p++);
-            auto &f = ta.cur_poly.face; auto &fo = ta.face_offset;
-            v.a = f.a; v.r = f.r * bi; v.g = f.g * bi; v.b = f.b * bi;
-            v.offset.a = fo.a; v.offset.r = fo.r * oi; v.offset.g = fo.g * oi; v.offset.b = fo.b * oi;
+            auto &f = ta.cur_poly.face;
+            auto &fo = ta.face_offset;
+            v.a = f.a;
+            v.r = f.r * bi;
+            v.g = f.g * bi;
+            v.b = f.b * bi;
+            v.offset.a = fo.a;
+            v.offset.r = fo.r * oi;
+            v.offset.g = fo.g * oi;
+            v.offset.b = fo.b * oi;
             return;
         }
         case 14: // Textured, Intensity, 16-bit UV, Two Volumes: volume-0 layout == VT 8
@@ -326,9 +338,16 @@ void core::parse_vertex(PCW cmd) {
             v.v = *reinterpret_cast<f32 *>(&vb);
             f32 bi = COL01(*reinterpret_cast<f32 *>(&ta.cmd_buffer[24]));
             f32 oi = COL01(*reinterpret_cast<f32 *>(&ta.cmd_buffer[28]));
-            auto &f = ta.cur_poly.face; auto &fo = ta.face_offset;
-            v.a = f.a; v.r = f.r * bi; v.g = f.g * bi; v.b = f.b * bi;
-            v.offset.a = fo.a; v.offset.r = fo.r * oi; v.offset.g = fo.g * oi; v.offset.b = fo.b * oi;
+            auto &f = ta.cur_poly.face;
+            auto &fo = ta.face_offset;
+            v.a = f.a;
+            v.r = f.r * bi;
+            v.g = f.g * bi;
+            v.b = f.b * bi;
+            v.offset.a = fo.a;
+            v.offset.r = fo.r * oi;
+            v.offset.g = fo.g * oi;
+            v.offset.b = fo.b * oi;
             return;
         }
         case 5: { // Textured, Floating Color: base at 0x20-0x2C, offset at 0x30-0x3C
@@ -339,8 +358,14 @@ void core::parse_vertex(PCW cmd) {
             v.u = *p++; // 0x10
             v.v = *p++; // 0x14 (0x18/0x1C ignored)
             f32 *b = reinterpret_cast<f32 *>(&ta.cmd_buffer[0x20]);
-            v.a = COL01(*b++); v.r = COL01(*b++); v.g = COL01(*b++); v.b = COL01(*b++);
-            v.offset.a = COL01(*b++); v.offset.r = COL01(*b++); v.offset.g = COL01(*b++); v.offset.b = COL01(*b++);
+            v.a = COL01(*b++);
+            v.r = COL01(*b++);
+            v.g = COL01(*b++);
+            v.b = COL01(*b++);
+            v.offset.a = COL01(*b++);
+            v.offset.r = COL01(*b++);
+            v.offset.g = COL01(*b++);
+            v.offset.b = COL01(*b++);
             return;
         }
         case 6: { // Textured, Floating Color, 16-bit UV
@@ -353,8 +378,14 @@ void core::parse_vertex(PCW cmd) {
             v.u = *reinterpret_cast<f32 *>(&ub);
             v.v = *reinterpret_cast<f32 *>(&vb);
             f32 *b = reinterpret_cast<f32 *>(&ta.cmd_buffer[0x20]);
-            v.a = COL01(*b++); v.r = COL01(*b++); v.g = COL01(*b++); v.b = COL01(*b++);
-            v.offset.a = COL01(*b++); v.offset.r = COL01(*b++); v.offset.g = COL01(*b++); v.offset.b = COL01(*b++);
+            v.a = COL01(*b++);
+            v.r = COL01(*b++);
+            v.g = COL01(*b++);
+            v.b = COL01(*b++);
+            v.offset.a = COL01(*b++);
+            v.offset.r = COL01(*b++);
+            v.offset.g = COL01(*b++);
+            v.offset.b = COL01(*b++);
             return;
         }
         case 9: { // Non-Textured, Packed Color, Two Volumes: Base Color 0 at 0x10
@@ -376,7 +407,10 @@ void core::parse_vertex(PCW cmd) {
             v.z = *p++;
             f32 bi = COL01(*reinterpret_cast<f32 *>(&ta.cmd_buffer[16])); // 0x10 Base Intensity 0
             auto &f = ta.cur_poly.face;
-            v.a = f.a; v.r = f.r * bi; v.g = f.g * bi; v.b = f.b * bi;
+            v.a = f.a;
+            v.r = f.r * bi;
+            v.g = f.g * bi;
+            v.b = f.b * bi;
             return;
         }
     }
@@ -399,28 +433,40 @@ void core::parse_polygon() {
         case 3: break; // packed / intensity-Mode-2 two-volume: no face colour in header
         case 1: { // Type 1 intensity header: face colour at 0x10
             f32 *p = reinterpret_cast<f32 *>(&ta.cmd_buffer[0x10]);
-            ta.face_base.a = COL01(*p++); ta.face_base.r = COL01(*p++);
-            ta.face_base.g = COL01(*p++); ta.face_base.b = COL01(*p++);
+            ta.face_base.a = COL01(*p++);
+            ta.face_base.r = COL01(*p++);
+            ta.face_base.g = COL01(*p++);
+            ta.face_base.b = COL01(*p++);
             break; }
         case 2: { // Type 2 intensity+offset header: face colour at 0x20, offset at 0x30
             f32 *p = reinterpret_cast<f32 *>(&ta.cmd_buffer[0x20]);
-            ta.face_base.a = COL01(*p++); ta.face_base.r = COL01(*p++);
-            ta.face_base.g = COL01(*p++); ta.face_base.b = COL01(*p++);
-            ta.face_offset.a = COL01(*p++); ta.face_offset.r = COL01(*p++); // 0x30: Face Offset Color
-            ta.face_offset.g = COL01(*p++); ta.face_offset.b = COL01(*p++);
+            ta.face_base.a = COL01(*p++);
+            ta.face_base.r = COL01(*p++);
+            ta.face_base.g = COL01(*p++);
+            ta.face_base.b = COL01(*p++);
+            ta.face_offset.a = COL01(*p++); // 0x30: Face Offset Color
+            ta.face_offset.r = COL01(*p++);
+            ta.face_offset.g = COL01(*p++);
+            ta.face_offset.b = COL01(*p++);
             break; }
         case 4: { // Intensity, two volumes: Face Color 0 at 0x20
                          // volume-1 colour at 0x30
             f32 *p = reinterpret_cast<f32 *>(&ta.cmd_buffer[0x20]);
-            ta.face_base.a = COL01(*p++); ta.face_base.r = COL01(*p++);
-            ta.face_base.g = COL01(*p++); ta.face_base.b = COL01(*p++);
-            ta.face_offset.a = ta.face_base.a; ta.face_offset.r = ta.face_base.r;
-            ta.face_offset.g = ta.face_base.g; ta.face_offset.b = ta.face_base.b;
+            ta.face_base.a = COL01(*p++);
+            ta.face_base.r = COL01(*p++);
+            ta.face_base.g = COL01(*p++);
+            ta.face_base.b = COL01(*p++);
+            ta.face_offset.a = ta.face_base.a;
+            ta.face_offset.r = ta.face_base.r;
+            ta.face_offset.g = ta.face_base.g;
+            ta.face_offset.b = ta.face_base.b;
             break; }
         default: printf("\nMISSING POLY PARSE %d!", ta.poly_kind); break;
     }
-    cp.face.a = ta.face_base.a; cp.face.r = ta.face_base.r;
-    cp.face.g = ta.face_base.g; cp.face.b = ta.face_base.b;
+    cp.face.a = ta.face_base.a;
+    cp.face.r = ta.face_base.r;
+    cp.face.g = ta.face_base.g;
+    cp.face.b = ta.face_base.b;
 }
 
 void core::finish_modvol_group() {
@@ -460,9 +506,15 @@ void core::parse_mv() {
 void core::parse_modvol_tri() {
     const f32 *p = reinterpret_cast<const f32 *>(&ta.cmd_buffer[4]);
     VERTEX a{}, b{}, c{};
-    a.x = p[0]; a.y = p[1]; a.z = p[2];
-    b.x = p[3]; b.y = p[4]; b.z = p[5];
-    c.x = p[6]; c.y = p[7]; c.z = p[8];
+    a.x = p[0];
+    a.y = p[1];
+    a.z = p[2];
+    b.x = p[3];
+    b.y = p[4];
+    b.z = p[5];
+    c.x = p[6];
+    c.y = p[7];
+    c.z = p[8];
     ingest_tri(&a, &b, &c);
 }
 
@@ -487,21 +539,42 @@ void core::parse_sprite() {
 void core::parse_sprite_vertex() {
     f32 *f = reinterpret_cast<f32 *>(ta.cmd_buffer);
     VERTEX a{}, b{}, c{}, d{};
-    a.x = f[1]; a.y = f[2]; a.z = f[3];
-    b.x = f[4]; b.y = f[5]; b.z = f[6];
-    c.x = f[7]; c.y = f[8]; c.z = f[9];
-    d.x = f[10]; d.y = f[11];
+    a.x = f[1];
+    a.y = f[2];
+    a.z = f[3];
+    b.x = f[4];
+    b.y = f[5];
+    b.z = f[6];
+    c.x = f[7];
+    c.y = f[8];
+    c.z = f[9];
+    d.x = f[10];
+    d.y = f[11];
     d.z = a.z + (c.z - b.z);
     if (ta.cur_poly.pcw.texture) {
-        auto U = [&](u32 o) { u32 h = static_cast<u32>(cR32(ta.cmd_buffer, o)) & 0xFFFF0000; return *reinterpret_cast<f32 *>(&h); };
-        auto V = [&](u32 o) { u32 h = static_cast<u32>(cR32(ta.cmd_buffer, o)) << 16; return *reinterpret_cast<f32 *>(&h); };
-        a.u = U(0x34); a.v = V(0x34); // AU/AV at byte 0x34, BU/BV 0x38, CU/CV 0x3C
-        b.u = U(0x38); b.v = V(0x38);
-        c.u = U(0x3C); c.v = V(0x3C);
+        auto U = [&](u32 o) {
+            u32 h = static_cast<u32>(cR32(ta.cmd_buffer, o)) & 0xFFFF0000;
+            return *reinterpret_cast<f32 *>(&h);
+        };
+        auto V = [&](u32 o) {
+            u32 h = static_cast<u32>(cR32(ta.cmd_buffer, o)) << 16;
+            return *reinterpret_cast<f32 *>(&h);
+        };
+        a.u = U(0x34); // AU/AV at byte 0x34, BU/BV 0x38, CU/CV 0x3C
+        a.v = V(0x34);
+        b.u = U(0x38);
+        b.v = V(0x38);
+        c.u = U(0x3C);
+        c.v = V(0x3C);
         d.u = a.u + (c.u - b.u);
         d.v = a.v + (c.v - b.v);
     }
     auto &fc = ta.cur_poly.face;
-    for (VERTEX *v : {&a, &b, &c, &d}) { v->r = fc.r; v->g = fc.g; v->b = fc.b; v->a = fc.a; }
+    for (VERTEX *v : {&a, &b, &c, &d}) {
+        v->r = fc.r;
+        v->g = fc.g;
+        v->b = fc.b;
+        v->a = fc.a;
+    }
     ingest_quad(&a, &b, &c, &d);
 }

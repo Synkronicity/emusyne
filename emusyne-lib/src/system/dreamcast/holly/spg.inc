@@ -4,7 +4,8 @@ void core::vblank_in()
 #if DC_RENDLOG
     g_vbl_count++;
 #endif
-    if (SPG_CONTROL.interlace) spg_field ^= 1; else spg_field = 0;
+    if (SPG_CONTROL.interlace) spg_field ^= 1;
+    else spg_field = 0;
     {
         u32 fb_size = (FB_R_SIZE.fb_y_size + 1) * (FB_R_SIZE.fb_x_size + FB_R_SIZE.fb_modulus) * 4;
         u32 sof = (SPG_CONTROL.interlace ? FB_R_SOF2.field : FB_R_SOF1.field) << 2;
@@ -31,7 +32,8 @@ void core::vblank_in()
     if (++vb % 60 == 0) {
         static const char *tn[3] = {"NRM", "EXT", "ERR"};
         printf("\n[HOLLY @vb%u] interlace=%u renders/60=%llu ta_inits/60=%llu |", vb, SPG_CONTROL.interlace, g_render_starts, g_ta_inits);
-        g_render_starts = 0; g_ta_inits = 0;
+        g_render_starts = 0;
+        g_ta_inits = 0;
         for (u32 t = 0; t < 3; t++)
             for (u32 b = 0; b < 32; b++)
                 if (g_holly_irq_cnt[t][b]) printf(" %s%u=%llu", tn[t], b, g_holly_irq_cnt[t][b]);
@@ -102,7 +104,10 @@ static void hblank_event(void *ptr, u64 key, u64 clock, u32 jitter) {
 // SPG_HBLANK_INT raises the HBLANK-in interrupt (SB_ISTNRM bit 5) at a programmed
 // scanline. mode 0 = once per frame at line_comp_val; mode 2 = every line.
 void core::schedule_hblank(u64 frame_start_clock, bool from_write) {
-    if (!from_write) { hblank_frame_start = frame_start_clock; hblank_line = 0; }
+    if (!from_write) {
+        hblank_frame_start = frame_start_clock;
+        hblank_line = 0;
+    }
     u32 mode = SPG_HBLANK_INT.hblank_int_mode;
     if ((mode != 0 && mode != 2) || !timing.cycles_per_line) return;
     u32 line = (mode == 0) ? SPG_HBLANK_INT.line_comp_val : 0;

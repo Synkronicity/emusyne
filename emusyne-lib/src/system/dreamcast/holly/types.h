@@ -239,8 +239,10 @@ struct POLY {
         tsp_word = other.tsp_word;
         tcw = other.tcw;
         user_clip_mode = other.user_clip_mode;
-        clip_x0 = other.clip_x0; clip_y0 = other.clip_y0;
-        clip_x1 = other.clip_x1; clip_y1 = other.clip_y1;
+        clip_x0 = other.clip_x0;
+        clip_y0 = other.clip_y0;
+        clip_x1 = other.clip_x1;
+        clip_y1 = other.clip_y1;
     }
 
     void clear() {
@@ -282,7 +284,11 @@ struct poly_arena {
     void clear() { n = 0; }
     [[nodiscard]] size_t size() const { return n; }
     [[nodiscard]] bool empty() const { return n == 0; }
-    void swap(poly_arena &o) { buf.swap(o.buf); std::swap(n, o.n); }
+    void swap(poly_arena &o) {
+        buf.swap(o.buf);
+        std::swap(n, o.n);
+    }
+
     POLY *data() { return buf.data(); }
     const POLY *data() const { return buf.data(); }
     POLY *begin() { return buf.data(); }

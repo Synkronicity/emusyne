@@ -29,7 +29,8 @@ struct ta_async {
         if (started) return;
         process = std::move(fn);
         ring.resize(CAP);
-        prod_head = 0; cached_tail = 0;
+        prod_head = 0;
+        cached_tail = 0;
         head.store(0, std::memory_order_relaxed);
         tail.store(0, std::memory_order_relaxed);
         parked.store(false, std::memory_order_relaxed);
@@ -93,7 +94,10 @@ private:
                 }
             }
             if (stop_flag.load(std::memory_order_acquire)) return;
-            while (t < h) { process(ring[t & MASK].b); t++; }
+            while (t < h) {
+                process(ring[t & MASK].b);
+                t++;
+            }
             tail.store(t, std::memory_order_release);
         }
     }

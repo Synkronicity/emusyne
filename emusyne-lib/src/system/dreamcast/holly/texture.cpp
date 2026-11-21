@@ -30,7 +30,10 @@ void decode_texture_to_rgba(const texture_source &source, const TCW &tcw, const 
         else data_base = cb_base + OtherMipPoint[idx] * bpp / 8;
     }
     const u32 pal = tcw.palette.pal_select;
-    auto q = [](f32 v) -> u32 { i32 i = static_cast<i32>(v * 255.0f + 0.5f); return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i); };
+    auto q = [](f32 v) -> u32 {
+        i32 i = static_cast<i32>(v * 255.0f + 0.5f);
+        return static_cast<u32>(i < 0 ? 0 : i > 255 ? 255 : i);
+    };
     auto pack = [&](f32 a, f32 r, f32 g, f32 b) -> u32 { return (q(a) << 24) | (q(b) << 16) | (q(g) << 8) | q(r); };
 
     for (u32 y = 0; y < h; y++) {
@@ -39,7 +42,10 @@ void decode_texture_to_rgba(const texture_source &source, const TCW &tcw, const 
             if (paletted) {
                 u32 off = twiddle(x, y, w, h), pidx;
                 if (fmt == 6) pidx = (((pal & 0x30) << 4) | static_cast<u32>(read8(data_base + off))) & 0x3FF;
-                else { u32 byte = static_cast<u32>(read8(data_base + (off >> 1))); pidx = ((pal << 4) | ((byte >> ((off & 1) * 4)) & 0xF)) & 0x3FF; }
+                else {
+                    u32 byte = static_cast<u32>(read8(data_base + (off >> 1)));
+                    pidx = ((pal << 4) | ((byte >> ((off & 1) * 4)) & 0xF)) & 0x3FF;
+                }
                 u32 c = source.palette[pidx];
                 switch (source.pal_ctrl & 3) {
                     case 0: a = (c & 0x8000) ? 1.f : 0.f; r = ((c >> 10) & 0x1F) / 31.f; g = ((c >> 5) & 0x1F) / 31.f; b = (c & 0x1F) / 31.f; break;
@@ -58,11 +64,15 @@ void decode_texture_to_rgba(const texture_source &source, const TCW &tcw, const 
                     u32 xe = x & ~1u, xo = x | 1u;
                     u32 oe = twiddled ? twiddle(xe, y, w, h) : y * row_stride + xe;
                     u32 oo = twiddled ? twiddle(xo, y, w, h) : y * row_stride + xo;
-                    he = read16(data_base + oe * 2); ho = read16(data_base + oo * 2);
+                    he = read16(data_base + oe * 2);
+                    ho = read16(data_base + oo * 2);
                 }
                 f32 Y = (x & 1) ? (ho >> 8) : (he >> 8), rr, gg, bb;
                 yuv_to_rgb(Y, he & 0xFF, ho & 0xFF, rr, gg, bb);
-                a = 1.f; r = rr / 255.f; g = gg / 255.f; b = bb / 255.f;
+                a = 1.f;
+                r = rr / 255.f;
+                g = gg / 255.f;
+                b = bb / 255.f;
             } else {
                 u32 d;
                 if (vq) {
@@ -133,12 +143,17 @@ u64 texture_source_hash(const texture_source &source, const TCW &tcw, const TSP_
     const auto dep = texture_version(source, tcw, tsp);
     u64 hash = 1469598103934665603ull;
     auto fold = [&](u64 value) { hash = (hash ^ value) * 1099511628211ull; };
-    fold(dep.palette); fold(dep.stride);
+    fold(dep.palette);
+    fold(dep.stride);
     for (u32 done = 0; done < size;) {
         const u32 off = (base + done) & 0x7fffffu;
         const u32 bytes = std::min(size - done, 0x800000u - off);
         u32 i = 0;
-        for (; i + 8 <= bytes; i += 8) { u64 word; memcpy(&word, source.vram + off + i, 8); fold(word); }
+        for (; i + 8 <= bytes; i += 8) {
+            u64 word;
+            memcpy(&word, source.vram + off + i, 8);
+            fold(word);
+        }
         for (; i < bytes; ++i) fold(source.vram[off + i]);
         done += bytes;
     }
