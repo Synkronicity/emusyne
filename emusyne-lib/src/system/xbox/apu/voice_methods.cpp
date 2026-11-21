@@ -1,4 +1,4 @@
-#include "voice_context.h"
+#include "voice_methods.h"
 
 namespace XBOX::APU::VOICE {
 namespace {
