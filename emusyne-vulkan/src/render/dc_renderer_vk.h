@@ -38,7 +38,7 @@ struct dc_renderer {
         bool operator==(const rtt_view &) const = default;
     };
     std::vector<rtt_view> views;
-    void blit_scanout(const u32 *pixels, u32 fw, u32 fh);
+    void blit_scanout(const u32 *pixels, u32 src_w, u32 src_h);
     bool read_rgba(u32 *out);
     bool read_guest_rgba(u32 *out);
     void set_ssaa(u32 factor);
@@ -97,13 +97,13 @@ private:
     dc_renderer *owner{};
     guest_copy *copy_for(u32 copy, u64 bytes);
     [[nodiscard]] const guest_copy *copy_of(u32 copy) const;
-    void record_guest_copy(VkCommandBuffer cb, VkBuffer buffer);
-    bool render_pass_internal(const snapshot &s, bool to_vram, const u32 *seed, const guest_copy *copy = nullptr,
+    void record_guest_copy(VkCommandBuffer cmd, VkBuffer buffer);
+    bool render_pass_internal(const snapshot &pass, bool to_vram, const u32 *seed, const guest_copy *copy = nullptr,
                               u32 *out = nullptr);
     void make_views();
     std::vector<const rtt_view *> collect_wanted_views();
-    void write_view_descriptors(VkDescriptorSet set, const guest_copy &c, VkBuffer table, VkBuffer texels);
-    void record_view_copy(VkCommandBuffer cb, const rtt_view *v, VkBuffer texels, const vtex &t);
+    void write_view_descriptors(VkDescriptorSet set, const guest_copy &source_copy, VkBuffer table, VkBuffer texels);
+    void record_view_copy(VkCommandBuffer cmd, const rtt_view *view, VkBuffer texels, const vtex &tex);
     bool make_view_pipeline();
     VkBuffer view_table();
     VkBuffer view_table_buf{};
@@ -115,8 +115,8 @@ private:
     VkDescriptorPool view_pool{};
     static constexpr u32 view_sets = 32;
     bool view_pipeline_failed{};
-    [[nodiscard]] DREAMCAST::HOLLY::texture_source textures_for(const snapshot &s) const {
-        return {vram, nullptr, vram_versions, s.regs.palette, s.regs.pal_ctrl, s.regs.text_control};
+    [[nodiscard]] DREAMCAST::HOLLY::texture_source textures_for(const snapshot &pass) const {
+        return {vram, nullptr, vram_versions, pass.regs.palette, pass.regs.pal_ctrl, pass.regs.text_control};
     }
     void read_color_rect(u32 w, u32 h, u32 *out);
     bool alloc_targets();
@@ -130,10 +130,10 @@ private:
     void destroy_pipelines();
     void free_targets();
     void ensure_vbuf(u32 bytes);
-    void seed_target(const snapshot &s, const u32 *seed, u32 tw, u32 th);
+    void seed_target(const snapshot &pass, const u32 *seed, u32 target_w, u32 target_h);
     VkCommandBuffer begin_cmd();
-    void submit_wait(VkCommandBuffer cb);
-    void submit_frame(VkCommandBuffer cb, std::function<void()> done = {});
+    void submit_wait(VkCommandBuffer cmd);
+    void submit_frame(VkCommandBuffer cmd, std::function<void()> done = {});
     void wait_frame();
     VkFence frame_fence{};
     VkCommandBuffer frame_cb{};
@@ -142,17 +142,17 @@ private:
     u64 submitted_count{}, completed_count{};
     VkShaderModule load_spv(const u32 *code, size_t bytes);
     VkImageView make_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, u32 levels = 1);
-    vtex make_texture(u32 w, u32 h, const u32 *px, u32 levels = 1);
-    void upload_level(VkImage img, u32 level, u32 lw, u32 lh, const u32 *px);
+    vtex make_texture(u32 w, u32 h, const u32 *pixels, u32 levels = 1);
+    void upload_level(VkImage img, u32 level, u32 level_w, u32 level_h, const u32 *pixels);
     void begin_upload_batch();
     void end_upload_batch();
     VkCommandBuffer batch_cb{};
     std::vector<std::pair<VkBuffer, void *>> batch_staging;
     u64 batch_bytes{};
-    void destroy_tex(vtex &t);
-    VkPipeline build_pipeline(VkShaderModule fs, VkPipelineLayout layout, bool has_vtx_input,
+    void destroy_tex(vtex &tex);
+    VkPipeline build_pipeline(VkShaderModule fragment_shader, VkPipelineLayout layout, bool has_vtx_input,
                               const VkPipelineColorBlendAttachmentState &blend,
-                              const VkPipelineDepthStencilStateCreateInfo &ds);
+                              const VkPipelineDepthStencilStateCreateInfo &depth_stencil);
     VkImage get_texture(const DREAMCAST::HOLLY::texture_source &source,
                         const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp,
                         VkImageView &out_view);
@@ -233,7 +233,7 @@ private:
         bool ok = false;
     };
     DecodeResult decode_cpu(const DREAMCAST::HOLLY::texture_source &source, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp);
-    void prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &s);
+    void prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &pass);
     std::unique_ptr<dc_renderer> rtt_renderer;
     std::shared_ptr<std::vector<u8>> vram_store;
     std::shared_ptr<std::vector<u64>> version_store;
@@ -260,7 +260,7 @@ private:
     VkImage small_img{};
     void *small_alloc{};
     bool make_small_image();
-    void record_reduce(VkCommandBuffer cb);
+    void record_reduce(VkCommandBuffer cmd);
     bool make_display_image(display_slot &slot, u32 w, u32 h, bool share);
     bool make_shared_display_image(display_slot &slot, const VkImageCreateInfo &create);
     void release_display_image(display_slot &slot);

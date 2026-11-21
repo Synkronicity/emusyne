@@ -50,9 +50,9 @@ struct dc_host_renderer {
         u64 wait_ns{};
     };
     [[nodiscard]] totals counts() const {
-        totals t = stats;
-        t.wait_ns = worker.waited_ns();
-        return t;
+        totals result = stats;
+        result.wait_ns = worker.waited_ns();
+        return result;
     }
 
     [[nodiscard]] u64 render_busy_ns() const { return worker.busy_ns(); }
@@ -90,9 +90,9 @@ private:
     void vblank();
     void frame_end();
     job &new_job(job::kind what);
-    u64 run(job &j);
+    u64 run(job &work);
     void recycle();
-    void collect_pages(job &j);
+    void collect_pages(job &work);
 
     // A render's result in VRAM: bit 24 set: a texture, in 64-bit order; clear: the 32-bit area.
     struct target_key {
@@ -102,8 +102,8 @@ private:
         bool operator==(const target_key &) const = default;
     };
     struct target_key_hash {
-        size_t operator()(const target_key &k) const {
-            return std::hash<u64>{}((static_cast<u64>(k.fb_addr) << 32 | k.stride) ^ (static_cast<u64>(k.width) << 40 | static_cast<u64>(k.height) << 16 | k.packmode));
+        size_t operator()(const target_key &key) const {
+            return std::hash<u64>{}((static_cast<u64>(key.fb_addr) << 32 | key.stride) ^ (static_cast<u64>(key.width) << 40 | static_cast<u64>(key.height) << 16 | key.packmode));
         }
     };
     struct target_record : coherence::host_copy {
@@ -114,9 +114,9 @@ private:
     struct no_stores {};
     using target_copies = coherence::host_copies<target_key, target_record, target_key_hash, no_stores>;
     template<typename Add> static void spans_of(const target_key &key, Add add);
-    static bool store_rect(const snapshot &s, u32 &x, u32 &y, u32 &w, u32 &h);
-    void pend(const target_key &key, job &j, u32 kval);
-    bool view_of(const job &j, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp, u32 base,
+    static bool store_rect(const snapshot &pass, u32 &x, u32 &y, u32 &w, u32 &h);
+    void pend(const target_key &key, job &work, u32 kval);
+    bool view_of(const job &work, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp, u32 base,
                  u32 size, dc_renderer::rtt_view &view);
     void touch(u32 begin, u32 end);
     void release(target_record &record);

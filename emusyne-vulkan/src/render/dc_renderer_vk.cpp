@@ -35,61 +35,61 @@ const u32 oit_resolve_fs_spv[] = {
 
 
 VkCommandBuffer dc_renderer::begin_cmd() {
-    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ai.commandPool = cmd_pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    VkCommandBuffer cb{};
-    vkAllocateCommandBuffers(ctx->device, &ai, &cb);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &bi);
-    return cb;
+    VkCommandBufferAllocateInfo alloc_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc_info.commandPool = cmd_pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = 1;
+    VkCommandBuffer cmd{};
+    vkAllocateCommandBuffers(ctx->device, &alloc_info, &cmd);
+    VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin_info);
+    return cmd;
 }
 
-void dc_renderer::submit_wait(VkCommandBuffer cb) {
+void dc_renderer::submit_wait(VkCommandBuffer cmd) {
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     dbg_submits++;
 #endif
     wait_frame();
-    vkEndCommandBuffer(cb);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cb;
-    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &cmd;
+    VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence{};
-    vkCreateFence(ctx->device, &fi, nullptr, &fence);
-    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkCreateFence(ctx->device, &fence_info, nullptr, &fence);
+    vkQueueSubmit(ctx->queue, 1, &submit_info, fence);
     {
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
-        auto _g0 = std::chrono::steady_clock::now();
+        auto wait_start = std::chrono::steady_clock::now();
 #endif
         vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX);
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
         dbg_gpuexec_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - _g0) .count());
+            std::chrono::steady_clock::now() - wait_start) .count());
 #endif
     }
     vkDestroyFence(ctx->device, fence, nullptr);
-    vkFreeCommandBuffers(ctx->device, cmd_pool, 1, &cb);
+    vkFreeCommandBuffers(ctx->device, cmd_pool, 1, &cmd);
     completed_count = ++submitted_count;
 }
 
-void dc_renderer::submit_frame(VkCommandBuffer cb, std::function<void()> done) {
+void dc_renderer::submit_frame(VkCommandBuffer cmd, std::function<void()> done) {
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     dbg_submits++;
 #endif
     wait_frame();
-    vkEndCommandBuffer(cb);
+    vkEndCommandBuffer(cmd);
     if (!frame_fence) {
-        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        vkCreateFence(ctx->device, &fi, nullptr, &frame_fence);
+        VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        vkCreateFence(ctx->device, &fence_info, nullptr, &frame_fence);
     }
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cb;
-    vkQueueSubmit(ctx->queue, 1, &si, frame_fence);
-    frame_cb = cb;
+    VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &submit_info, frame_fence);
+    frame_cb = cmd;
     frame_pending = true;
     frame_done = std::move(done);
     ++submitted_count;
@@ -98,12 +98,12 @@ void dc_renderer::submit_frame(VkCommandBuffer cb, std::function<void()> done) {
 void dc_renderer::wait_frame() {
     if (!frame_pending) return;
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
-    auto _g0 = std::chrono::steady_clock::now();
+    auto wait_start = std::chrono::steady_clock::now();
 #endif
     vkWaitForFences(ctx->device, 1, &frame_fence, VK_TRUE, UINT64_MAX);
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     dbg_gpuexec_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - _g0) .count());
+        std::chrono::steady_clock::now() - wait_start) .count());
 #endif
     vkResetFences(ctx->device, 1, &frame_fence);
     vkFreeCommandBuffers(ctx->device, cmd_pool, 1, &frame_cb);
@@ -146,62 +146,62 @@ void dc_renderer::forget_textures() {
 }
 
 VkShaderModule dc_renderer::load_spv(const u32 *code, size_t bytes) {
-    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    ci.codeSize = bytes;
-    ci.pCode = code;
-    VkShaderModule m{};
-    if (vkCreateShaderModule(ctx->device, &ci, nullptr, &m) != VK_SUCCESS)
+    VkShaderModuleCreateInfo module_info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module_info.codeSize = bytes;
+    module_info.pCode = code;
+    VkShaderModule shader{};
+    if (vkCreateShaderModule(ctx->device, &module_info, nullptr, &shader) != VK_SUCCESS)
         printf("dc_renderer_vk: shader module create failed\n");
-    return m;
+    return shader;
 }
 
 VkImageView dc_renderer::make_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect, u32 levels) {
-    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = img;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = fmt;
-    vi.subresourceRange = {aspect, 0, levels, 0, 1};
-    VkImageView v{};
-    vkCreateImageView(ctx->device, &vi, nullptr, &v);
-    return v;
+    VkImageViewCreateInfo view_info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = img;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = fmt;
+    view_info.subresourceRange = {aspect, 0, levels, 0, 1};
+    VkImageView view{};
+    vkCreateImageView(ctx->device, &view_info, nullptr, &view);
+    return view;
 }
 
 bool dc_renderer::alloc_targets() {
     free_targets();
-    const u32 sw = width * ss, sh = height * ss;
+    const u32 scaled_w = width * ss, scaled_h = height * ss;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
 
-    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.extent = {sw, sh, 1};
-    ii.mipLevels = 1;
-    ii.arrayLayers = 1;
-    ii.samples = VK_SAMPLE_COUNT_1_BIT;
-    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCreateInfo image_info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.extent = {scaled_w, scaled_h, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    ii.format = color_format;
-    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    VmaAllocation a{};
-    if (vmaCreateImage(allocator, &ii, &aci, &color_img, &a, nullptr) != VK_SUCCESS) return false;
-    color_alloc = a;
+    image_info.format = color_format;
+    image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VmaAllocation allocation{};
+    if (vmaCreateImage(allocator, &image_info, &aci, &color_img, &allocation, nullptr) != VK_SUCCESS) return false;
+    color_alloc = allocation;
     color_view = make_view(color_img, color_format, VK_IMAGE_ASPECT_COLOR_BIT);
     color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    ii.format = depth_format;
-    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (vmaCreateImage(allocator, &ii, &aci, &depth_img, &a, nullptr) != VK_SUCCESS) return false;
-    depth_alloc = a;
+    image_info.format = depth_format;
+    image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (vmaCreateImage(allocator, &image_info, &aci, &depth_img, &allocation, nullptr) != VK_SUCCESS) return false;
+    depth_alloc = allocation;
     depth_view = make_view(depth_img, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     depth_sample_view = make_view(depth_img, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT);
 
     if (ss > 1 || !force_32bit) {
-        ii.format = color_format;
-        ii.extent = {width, height, 1};
-        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (vmaCreateImage(allocator, &ii, &aci, &resolve_img, &a, nullptr) != VK_SUCCESS) return false;
-        resolve_alloc = a;
+        image_info.format = color_format;
+        image_info.extent = {width, height, 1};
+        image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (vmaCreateImage(allocator, &image_info, &aci, &resolve_img, &allocation, nullptr) != VK_SUCCESS) return false;
+        resolve_alloc = allocation;
         resolve_view = make_view(resolve_img, color_format, VK_IMAGE_ASPECT_COLOR_BIT);
         resolve_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
@@ -209,15 +209,15 @@ bool dc_renderer::alloc_targets() {
 }
 
 void dc_renderer::free_targets() {
-    auto kill_img = [&](VkImage &im, VkImageView &v, void *&al) {
-        if (v) {
-            vkDestroyImageView(ctx->device, v, nullptr);
-            v = nullptr;
+    auto kill_img = [&](VkImage &image, VkImageView &view, void *&allocation) {
+        if (view) {
+            vkDestroyImageView(ctx->device, view, nullptr);
+            view = nullptr;
         }
-        if (im) {
-            vmaDestroyImage(allocator, im, static_cast<VmaAllocation>(al));
-            im = nullptr;
-            al = nullptr;
+        if (image) {
+            vmaDestroyImage(allocator, image, static_cast<VmaAllocation>(allocation));
+            image = nullptr;
+            allocation = nullptr;
         }
     };
     kill_img(resolve_img, resolve_view, resolve_alloc);
@@ -231,11 +231,11 @@ void dc_renderer::free_targets() {
 }
 
 void dc_renderer::free_oit_targets() {
-    auto kb = [&](VkBuffer &b, void *&al) {
-        if (b) {
-            vmaDestroyBuffer(allocator, b, static_cast<VmaAllocation>(al));
-            b = nullptr;
-            al = nullptr;
+    auto kill_buffer = [&](VkBuffer &buffer, void *&allocation) {
+        if (buffer) {
+            vmaDestroyBuffer(allocator, buffer, static_cast<VmaAllocation>(allocation));
+            buffer = nullptr;
+            allocation = nullptr;
         }
     };
     if (oit_view) {
@@ -247,101 +247,101 @@ void dc_renderer::free_oit_targets() {
         oit_image = nullptr;
         oit_alloc = nullptr;
     }
-    kb(params_buf, params_alloc);
-    kb(node_buf, node_alloc);
-    kb(pcount_buf, pcount_alloc);
+    kill_buffer(params_buf, params_alloc);
+    kill_buffer(node_buf, node_alloc);
+    kill_buffer(pcount_buf, pcount_alloc);
     oit_w = oit_h = oit_nodes = 0;
     oit_append_set = oit_resolve_set = VK_NULL_HANDLE;
 }
 
 bool dc_renderer::ensure_oit_targets() {
-    const u32 sw = width * ss, sh = height * ss;
-    if (node_buf && oit_w == sw && oit_h == sh) return true;
+    const u32 scaled_w = width * ss, scaled_h = height * ss;
+    if (node_buf && oit_w == scaled_w && oit_h == scaled_h) return true;
     free_oit_targets();
-    oit_w = sw;
-    oit_h = sh;
+    oit_w = scaled_w;
+    oit_h = scaled_h;
     u32 K = static_cast<u32>(OIT_FRAGS_PER_PX);
     const u64 cap_slots = oit_max_node_bytes / 16;
-    if (static_cast<u64>(sw) * sh * K > cap_slots) {
-        K = static_cast<u32>(cap_slots / (static_cast<u64>(sw) * sh));
+    if (static_cast<u64>(scaled_w) * scaled_h * K > cap_slots) {
+        K = static_cast<u32>(cap_slots / (static_cast<u64>(scaled_w) * scaled_h));
         if (K < 1) K = 1;
     }
-    oit_nodes = static_cast<u32>(static_cast<u64>(sw) * sh * K);
-    printf("[oit] slab: %ux%u px * K=%u = %u slots (%u MB)%s\n", sw, sh, K, oit_nodes,
+    oit_nodes = static_cast<u32>(static_cast<u64>(scaled_w) * scaled_h * K);
+    printf("[oit] slab: %ux%u px * K=%u = %u slots (%u MB)%s\n", scaled_w, scaled_h, K, oit_nodes,
            static_cast<u32>((static_cast<u64>(oit_nodes) * 16) >> 20), K < static_cast<u32>(OIT_FRAGS_PER_PX) ? " [K-REDUCED]" : "");
 
-    auto mkbuf = [&](VkDeviceSize size, VkBufferUsageFlags usage, bool host, VkBuffer *buf, void **al, VmaAllocationInfo *out) -> bool {
-        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = size;
-        bi.usage = usage;
+    auto mkbuf = [&](VkDeviceSize size, VkBufferUsageFlags usage, bool host, VkBuffer *buf, void **out_allocation, VmaAllocationInfo *out) -> bool {
+        VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer_info.size = size;
+        buffer_info.usage = usage;
         VmaAllocationCreateInfo aci = {};
         aci.usage = VMA_MEMORY_USAGE_AUTO;
         if (host) aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocation a{};
+        VmaAllocation allocation{};
         VmaAllocationInfo info{};
-        if (vmaCreateBuffer(allocator, &bi, &aci, buf, &a, &info) != VK_SUCCESS) return false;
-        *al = a;
+        if (vmaCreateBuffer(allocator, &buffer_info, &aci, buf, &allocation, &info) != VK_SUCCESS) return false;
+        *out_allocation = allocation;
         if (out) *out = info;
         return true;
     };
     const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    if (!mkbuf(static_cast<VkDeviceSize>(sw) * sh * 4, SB | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, &pcount_buf, &pcount_alloc, nullptr)) return false;
+    if (!mkbuf(static_cast<VkDeviceSize>(scaled_w) * scaled_h * 4, SB | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, &pcount_buf, &pcount_alloc, nullptr)) return false;
     if (!mkbuf(static_cast<VkDeviceSize>(oit_nodes) * 16, SB, false, &node_buf, &node_alloc, nullptr)) return false;
     VmaAllocationInfo pinfo{};
     if (!mkbuf(8, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true, &params_buf, &params_alloc, &pinfo)) return false;
-    u32 params[2] = {sw, K};
+    u32 params[2] = {scaled_w, K};
     memcpy(pinfo.pMappedData, params, sizeof(params));
     vmaFlushAllocation(allocator, static_cast<VmaAllocation>(params_alloc), 0, sizeof(params));
 
-    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = color_format;
-    ii.extent = {sw, sh, 1};
-    ii.mipLevels = 1;
-    ii.arrayLayers = 1;
-    ii.samples = VK_SAMPLE_COUNT_1_BIT;
-    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageCreateInfo image_info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = color_format;
+    image_info.extent = {scaled_w, scaled_h, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VmaAllocationCreateInfo iaci = {};
     iaci.usage = VMA_MEMORY_USAGE_AUTO;
-    VmaAllocation ia{};
-    if (vmaCreateImage(allocator, &ii, &iaci, &oit_image, &ia, nullptr) != VK_SUCCESS) return false;
-    oit_alloc = ia;
+    VmaAllocation image_allocation{};
+    if (vmaCreateImage(allocator, &image_info, &iaci, &oit_image, &image_allocation, nullptr) != VK_SUCCESS) return false;
+    oit_alloc = image_allocation;
     oit_view = make_view(oit_image, color_format, VK_IMAGE_ASPECT_COLOR_BIT);
     oit_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     vkResetDescriptorPool(ctx->device, oit_pool, 0);
-    VkDescriptorSetAllocateInfo sa = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    sa.descriptorPool = oit_pool;
-    sa.descriptorSetCount = 1;
-    sa.pSetLayouts = &dsl_oit;
-    vkAllocateDescriptorSets(ctx->device, &sa, &oit_append_set);
-    sa.pSetLayouts = &dsl_oit_resolve;
-    vkAllocateDescriptorSets(ctx->device, &sa, &oit_resolve_set);
+    VkDescriptorSetAllocateInfo set_alloc_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    set_alloc_info.descriptorPool = oit_pool;
+    set_alloc_info.descriptorSetCount = 1;
+    set_alloc_info.pSetLayouts = &dsl_oit;
+    vkAllocateDescriptorSets(ctx->device, &set_alloc_info, &oit_append_set);
+    set_alloc_info.pSetLayouts = &dsl_oit_resolve;
+    vkAllocateDescriptorSets(ctx->device, &set_alloc_info, &oit_resolve_set);
 
-    VkDescriptorBufferInfo nbi = {node_buf, 0, VK_WHOLE_SIZE}, pbi = {params_buf, 0, VK_WHOLE_SIZE}, pcbi = {pcount_buf, 0, VK_WHOLE_SIZE};
-    VkDescriptorImageInfo oii = {ctx->sampler_nearest, color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo odi = {ctx->sampler_nearest, depth_sample_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet w[8] = {};
-    auto wb = [&](i32 i, VkDescriptorSet set, u32 bind, VkDescriptorType t, VkDescriptorBufferInfo *b, VkDescriptorImageInfo *im) {
-        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[i].dstSet = set;
-        w[i].dstBinding = bind;
-        w[i].descriptorCount = 1;
-        w[i].descriptorType = t;
-        w[i].pBufferInfo = b;
-        w[i].pImageInfo = im;
+    VkDescriptorBufferInfo node_desc = {node_buf, 0, VK_WHOLE_SIZE}, params_desc = {params_buf, 0, VK_WHOLE_SIZE}, pcount_desc = {pcount_buf, 0, VK_WHOLE_SIZE};
+    VkDescriptorImageInfo color_desc = {ctx->sampler_nearest, color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo depth_desc = {ctx->sampler_nearest, depth_sample_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[8] = {};
+    auto fill_write = [&](i32 slot, VkDescriptorSet set, u32 bind, VkDescriptorType type, VkDescriptorBufferInfo *buffer_desc, VkDescriptorImageInfo *image_desc) {
+        writes[slot] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[slot].dstSet = set;
+        writes[slot].dstBinding = bind;
+        writes[slot].descriptorCount = 1;
+        writes[slot].descriptorType = type;
+        writes[slot].pBufferInfo = buffer_desc;
+        writes[slot].pImageInfo = image_desc;
     };
-    wb(0, oit_append_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &nbi, nullptr);
-    wb(1, oit_append_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pcbi, nullptr);
-    wb(2, oit_append_set, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &pbi, nullptr);
-    wb(3, oit_resolve_set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nullptr, &oii);
-    wb(4, oit_resolve_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pcbi, nullptr);
-    wb(5, oit_resolve_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &nbi, nullptr);
-    wb(6, oit_resolve_set, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &pbi, nullptr);
-    wb(7, oit_resolve_set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nullptr, &odi);
-    vkUpdateDescriptorSets(ctx->device, 8, w, 0, nullptr);
+    fill_write(0, oit_append_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &node_desc, nullptr);
+    fill_write(1, oit_append_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pcount_desc, nullptr);
+    fill_write(2, oit_append_set, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &params_desc, nullptr);
+    fill_write(3, oit_resolve_set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nullptr, &color_desc);
+    fill_write(4, oit_resolve_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pcount_desc, nullptr);
+    fill_write(5, oit_resolve_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &node_desc, nullptr);
+    fill_write(6, oit_resolve_set, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &params_desc, nullptr);
+    fill_write(7, oit_resolve_set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nullptr, &depth_desc);
+    vkUpdateDescriptorSets(ctx->device, 8, writes, 0, nullptr);
     return true;
 }
 
@@ -349,8 +349,8 @@ void dc_renderer::recompute_effective_ss() {
     u32 eff = ss_requested ? ss_requested : 1;
     if (oit_mode == oit_t::abuffer) {
         while (eff > 1) {
-            unsigned long long px = static_cast<unsigned long long>(width) * eff * static_cast<unsigned long long>(height) * eff;
-            if (px * OIT_FRAGS_PER_PX * 16ull <= oit_max_node_bytes) break;
+            unsigned long long pixels = static_cast<unsigned long long>(width) * eff * static_cast<unsigned long long>(height) * eff;
+            if (pixels * OIT_FRAGS_PER_PX * 16ull <= oit_max_node_bytes) break;
             eff >>= 1;
         }
     }
@@ -389,9 +389,9 @@ void dc_renderer::set_render_size(u32 w, u32 h) {
     height = h;
 }
 
-VkPipeline dc_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout layout, bool has_vtx_input,
+VkPipeline dc_renderer::build_pipeline(VkShaderModule fragment_shader, VkPipelineLayout layout, bool has_vtx_input,
                                            const VkPipelineColorBlendAttachmentState &blend,
-                                           const VkPipelineDepthStencilStateCreateInfo &ds) {
+                                           const VkPipelineDepthStencilStateCreateInfo &depth_stencil) {
     VkPipelineShaderStageCreateInfo stages[2] = {};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -399,7 +399,7 @@ VkPipeline dc_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout layou
     stages[0].pName = "main";
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fs;
+    stages[1].module = fragment_shader;
     stages[1].pName = "main";
 
     VkVertexInputBindingDescription bind = {0, static_cast<u32>(sizeof(snap_vtx)), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -417,25 +417,25 @@ VkPipeline dc_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout layou
         vin.pVertexAttributeDescriptions = attrs;
     }
 
-    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vp.viewportCount = 1;
-    vp.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = VK_CULL_MODE_NONE;
-    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    rs.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cb.attachmentCount = 1;
-    cb.pAttachments = &blend;
+    VkPipelineInputAssemblyStateCreateInfo input_assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport_state = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport_state.viewportCount = 1;
+    viewport_state.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster_state = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster_state.polygonMode = VK_POLYGON_MODE_FILL;
+    raster_state.cullMode = VK_CULL_MODE_NONE;
+    raster_state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster_state.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendStateCreateInfo blend_state = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend_state.attachmentCount = 1;
+    blend_state.pAttachments = &blend;
     VkDynamicState dyns[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = 3;
-    dy.pDynamicStates = dyns;
+    VkPipelineDynamicStateCreateInfo dynamic_state = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic_state.dynamicStateCount = 3;
+    dynamic_state.pDynamicStates = dyns;
 
     VkPipelineRenderingCreateInfoKHR rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
     rci.colorAttachmentCount = 1;
@@ -443,37 +443,37 @@ VkPipeline dc_renderer::build_pipeline(VkShaderModule fs, VkPipelineLayout layou
     rci.depthAttachmentFormat = depth_format;
     rci.stencilAttachmentFormat = depth_format;
 
-    VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    pi.pNext = &rci;
-    pi.stageCount = 2;
-    pi.pStages = stages;
-    pi.pVertexInputState = &vin;
-    pi.pInputAssemblyState = &ia;
-    pi.pViewportState = &vp;
-    pi.pRasterizationState = &rs;
-    pi.pMultisampleState = &ms;
-    pi.pColorBlendState = &cb;
-    pi.pDepthStencilState = &ds;
-    pi.pDynamicState = &dy;
-    pi.layout = layout;
-    VkPipeline p{};
+    VkGraphicsPipelineCreateInfo pipeline_info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipeline_info.pNext = &rci;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vin;
+    pipeline_info.pInputAssemblyState = &input_assembly;
+    pipeline_info.pViewportState = &viewport_state;
+    pipeline_info.pRasterizationState = &raster_state;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pColorBlendState = &blend_state;
+    pipeline_info.pDepthStencilState = &depth_stencil;
+    pipeline_info.pDynamicState = &dynamic_state;
+    pipeline_info.layout = layout;
+    VkPipeline pipeline{};
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
-    auto _pp0 = std::chrono::steady_clock::now();
+    auto create_start = std::chrono::steady_clock::now();
 #endif
-    if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &p) != VK_SUCCESS)
+    if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipeline) != VK_SUCCESS)
         printf("dc_renderer_vk: graphics pipeline create failed\n");
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
-    dbg_pipe_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - _pp0).count());
+    dbg_pipe_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - create_start).count());
     dbg_pipes++;
 #endif
-    return p;
+    return pipeline;
 }
 
 static VkPipelineColorBlendAttachmentState blend_none(VkColorComponentFlags mask) {
-    VkPipelineColorBlendAttachmentState b = {};
-    b.blendEnable = VK_FALSE;
-    b.colorWriteMask = mask;
-    return b;
+    VkPipelineColorBlendAttachmentState attachment = {};
+    attachment.blendEnable = VK_FALSE;
+    attachment.colorWriteMask = mask;
+    return attachment;
 }
 
 const VkColorComponentFlags RGB = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
@@ -511,43 +511,43 @@ bool dc_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
 
     load_shaders();
 
-    VkDescriptorSetLayoutBinding tb[2] = {
+    VkDescriptorSetLayoutBinding tex_bindings[2] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dlci.bindingCount = 2;
-    dlci.pBindings = tb;
+    dlci.pBindings = tex_bindings;
     vkCreateDescriptorSetLayout(ctx->device, &dlci, nullptr, &dsl_tex);
 
     if (!create_fog_table_buffer()) return false;
 
     auto make_layout = [&](bool has_set, u32 push_size) {
         VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size};
-        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkPipelineLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         if (has_set) {
-            li.setLayoutCount = 1;
-            li.pSetLayouts = &dsl_tex;
+            layout_info.setLayoutCount = 1;
+            layout_info.pSetLayouts = &dsl_tex;
         }
         if (push_size) {
-            li.pushConstantRangeCount = 1;
-            li.pPushConstantRanges = &pcr;
+            layout_info.pushConstantRangeCount = 1;
+            layout_info.pPushConstantRanges = &pcr;
         }
-        VkPipelineLayout l{};
-        vkCreatePipelineLayout(ctx->device, &li, nullptr, &l);
-        return l;
+        VkPipelineLayout layout{};
+        vkCreatePipelineLayout(ctx->device, &layout_info, nullptr, &layout);
+        return layout;
     };
     pl_snap = make_layout(true, sizeof(FSU));
     pl_modvol = make_layout(false, 0);
     pl_modshadow = make_layout(false, sizeof(f32) * 4);
     pl_resolve = make_layout(true, sizeof(f32) * 6);
 
-    auto ds_opaque = [&](VkCompareOp cmp, bool write) {
-        VkPipelineDepthStencilStateCreateInfo d = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        d.depthTestEnable = VK_TRUE;
-        d.depthWriteEnable = write ? VK_TRUE : VK_FALSE;
-        d.depthCompareOp = cmp;
-        return d;
+    auto ds_opaque = [&](VkCompareOp compare_op, bool write) {
+        VkPipelineDepthStencilStateCreateInfo depth_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        depth_state.depthTestEnable = VK_TRUE;
+        depth_state.depthWriteEnable = write ? VK_TRUE : VK_FALSE;
+        depth_state.depthCompareOp = compare_op;
+        return depth_state;
     };
 
     pipe_opaque = build_pipeline(snap_fs, pl_snap, true, blend_none(RGB),
@@ -559,14 +559,14 @@ bool dc_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
 
     build_oit_pipelines();
 
-    VkDescriptorPoolSize ps[2] = {
+    VkDescriptorPoolSize pool_sizes[2] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096}
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 4096;
     dpi.poolSizeCount = 2;
-    dpi.pPoolSizes = ps;
+    dpi.pPoolSizes = pool_sizes;
     vkCreateDescriptorPool(ctx->device, &dpi, nullptr, &desc_pool);
 
     initialized = true;
@@ -574,18 +574,18 @@ bool dc_renderer::setup(vk_context *in_ctx, u32 in_width, u32 in_height) {
 }
 
 void dc_renderer::size_oit_node_budget() {
-    VkPhysicalDeviceMemoryProperties mp{};
-    vkGetPhysicalDeviceMemoryProperties(ctx->phys, &mp);
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    vkGetPhysicalDeviceMemoryProperties(ctx->phys, &mem_props);
     unsigned long long device_local = 0;
-    for (u32 i = 0; i < mp.memoryHeapCount; i++)
-        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-            device_local += mp.memoryHeaps[i].size;
-    unsigned long long c = device_local / 4;
-    const unsigned long long MIN_C = 256ull * 1024 * 1024, MAX_C = 2048ull * 1024 * 1024;
-    if (c < MIN_C) c = MIN_C;
-    else if (c > MAX_C) c = MAX_C;
-    oit_max_node_bytes = c;
-    printf("[oit] node-budget ceiling = %llu MB (device-local VRAM %llu MB)\n", c >> 20, device_local >> 20);
+    for (u32 i = 0; i < mem_props.memoryHeapCount; i++)
+        if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            device_local += mem_props.memoryHeaps[i].size;
+    unsigned long long budget = device_local / 4;
+    const unsigned long long MIN_BUDGET = 256ull * 1024 * 1024, MAX_BUDGET = 2048ull * 1024 * 1024;
+    if (budget < MIN_BUDGET) budget = MIN_BUDGET;
+    else if (budget > MAX_BUDGET) budget = MAX_BUDGET;
+    oit_max_node_bytes = budget;
+    printf("[oit] node-budget ceiling = %llu MB (device-local VRAM %llu MB)\n", budget >> 20, device_local >> 20);
 }
 
 void dc_renderer::load_shaders() {
@@ -601,105 +601,105 @@ void dc_renderer::load_shaders() {
 }
 
 bool dc_renderer::create_fog_table_buffer() {
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = sizeof(u32) * 128;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = sizeof(u32) * 128;
+    buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VmaAllocation a{};
+    VmaAllocation allocation{};
     VmaAllocationInfo info{};
-    if (vmaCreateBuffer(allocator, &bi, &aci, &fog_table_buf, &a, &info) != VK_SUCCESS) return false;
-    fog_table_alloc = a;
+    if (vmaCreateBuffer(allocator, &buffer_info, &aci, &fog_table_buf, &allocation, &info) != VK_SUCCESS) return false;
+    fog_table_alloc = allocation;
     fog_table_map = info.pMappedData;
     return true;
 }
 
 void dc_renderer::build_modifier_volume_pipelines() {
-    VkPipelineDepthStencilStateCreateInfo d = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    d.depthTestEnable = VK_TRUE;
-    d.depthWriteEnable = VK_FALSE;
-    d.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
-    d.stencilTestEnable = VK_TRUE;
-    VkStencilOpState op = {};
-    op.failOp = VK_STENCIL_OP_KEEP;
-    op.depthFailOp = VK_STENCIL_OP_KEEP;
-    op.passOp = VK_STENCIL_OP_INVERT;
-    op.compareOp = VK_COMPARE_OP_ALWAYS;
-    op.compareMask = 0xFF;
-    op.writeMask = 0x02;
-    op.reference = 0;
-    d.front = op;
-    d.back = op;
-    pipe_modvol = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), d);
-    op.passOp = VK_STENCIL_OP_REPLACE;
-    op.compareMask = 0x02;
-    op.writeMask = 0x02;
-    op.reference = 2;
-    d.front = op;
-    d.back = op;
-    pipe_modvol_or = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), d);
+    VkPipelineDepthStencilStateCreateInfo volume_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    volume_state.depthTestEnable = VK_TRUE;
+    volume_state.depthWriteEnable = VK_FALSE;
+    volume_state.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    volume_state.stencilTestEnable = VK_TRUE;
+    VkStencilOpState volume_op = {};
+    volume_op.failOp = VK_STENCIL_OP_KEEP;
+    volume_op.depthFailOp = VK_STENCIL_OP_KEEP;
+    volume_op.passOp = VK_STENCIL_OP_INVERT;
+    volume_op.compareOp = VK_COMPARE_OP_ALWAYS;
+    volume_op.compareMask = 0xFF;
+    volume_op.writeMask = 0x02;
+    volume_op.reference = 0;
+    volume_state.front = volume_op;
+    volume_state.back = volume_op;
+    pipe_modvol = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), volume_state);
+    volume_op.passOp = VK_STENCIL_OP_REPLACE;
+    volume_op.compareMask = 0x02;
+    volume_op.writeMask = 0x02;
+    volume_op.reference = 2;
+    volume_state.front = volume_op;
+    volume_state.back = volume_op;
+    pipe_modvol_or = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), volume_state);
 
-    VkPipelineDepthStencilStateCreateInfo dm = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    dm.depthTestEnable = VK_FALSE;
-    dm.depthWriteEnable = VK_FALSE;
-    dm.stencilTestEnable = VK_TRUE;
-    VkStencilOpState mg = {};
-    mg.failOp = VK_STENCIL_OP_ZERO;
-    mg.depthFailOp = VK_STENCIL_OP_ZERO;
-    mg.passOp = VK_STENCIL_OP_REPLACE;
-    mg.compareMask = 0x03;
-    mg.writeMask = 0x03;
-    mg.reference = 1;
-    mg.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    dm.front = mg;
-    dm.back = mg;
-    pipe_mv_incl = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), dm);
-    mg.compareOp = VK_COMPARE_OP_EQUAL;
-    dm.front = mg;
-    dm.back = mg;
-    pipe_mv_excl = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), dm);
+    VkPipelineDepthStencilStateCreateInfo merge_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    merge_state.depthTestEnable = VK_FALSE;
+    merge_state.depthWriteEnable = VK_FALSE;
+    merge_state.stencilTestEnable = VK_TRUE;
+    VkStencilOpState merge_op = {};
+    merge_op.failOp = VK_STENCIL_OP_ZERO;
+    merge_op.depthFailOp = VK_STENCIL_OP_ZERO;
+    merge_op.passOp = VK_STENCIL_OP_REPLACE;
+    merge_op.compareMask = 0x03;
+    merge_op.writeMask = 0x03;
+    merge_op.reference = 1;
+    merge_op.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    merge_state.front = merge_op;
+    merge_state.back = merge_op;
+    pipe_mv_incl = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), merge_state);
+    merge_op.compareOp = VK_COMPARE_OP_EQUAL;
+    merge_state.front = merge_op;
+    merge_state.back = merge_op;
+    pipe_mv_excl = build_pipeline(modvol_fs, pl_modvol, true, blend_none(0), merge_state);
 
-    VkPipelineColorBlendAttachmentState sb = {};
-    sb.blendEnable = VK_TRUE;
-    sb.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
-    sb.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-    sb.colorBlendOp = VK_BLEND_OP_ADD;
-    sb.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    sb.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    sb.alphaBlendOp = VK_BLEND_OP_ADD;
-    sb.colorWriteMask = RGBA;
-    VkPipelineDepthStencilStateCreateInfo dsh = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    dsh.depthTestEnable = VK_FALSE;
-    dsh.depthWriteEnable = VK_FALSE;
-    dsh.stencilTestEnable = VK_TRUE;
-    VkStencilOpState so = {};
-    so.compareOp = VK_COMPARE_OP_EQUAL;
-    so.failOp = VK_STENCIL_OP_KEEP;
-    so.passOp = VK_STENCIL_OP_ZERO;
-    so.depthFailOp = VK_STENCIL_OP_KEEP;
-    so.compareMask = 0x01;
-    so.writeMask = 0x01;
-    so.reference = 1;
-    dsh.front = so;
-    dsh.back = so;
-    pipe_modshadow = build_pipeline(modshadow_fs, pl_modshadow, true, sb, dsh);
+    VkPipelineColorBlendAttachmentState shadow_blend = {};
+    shadow_blend.blendEnable = VK_TRUE;
+    shadow_blend.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+    shadow_blend.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    shadow_blend.colorBlendOp = VK_BLEND_OP_ADD;
+    shadow_blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    shadow_blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    shadow_blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    shadow_blend.colorWriteMask = RGBA;
+    VkPipelineDepthStencilStateCreateInfo shadow_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    shadow_state.depthTestEnable = VK_FALSE;
+    shadow_state.depthWriteEnable = VK_FALSE;
+    shadow_state.stencilTestEnable = VK_TRUE;
+    VkStencilOpState shadow_op = {};
+    shadow_op.compareOp = VK_COMPARE_OP_EQUAL;
+    shadow_op.failOp = VK_STENCIL_OP_KEEP;
+    shadow_op.passOp = VK_STENCIL_OP_ZERO;
+    shadow_op.depthFailOp = VK_STENCIL_OP_KEEP;
+    shadow_op.compareMask = 0x01;
+    shadow_op.writeMask = 0x01;
+    shadow_op.reference = 1;
+    shadow_state.front = shadow_op;
+    shadow_state.back = shadow_op;
+    pipe_modshadow = build_pipeline(modshadow_fs, pl_modshadow, true, shadow_blend, shadow_state);
 
-    VkPipelineDepthStencilStateCreateInfo dbg = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    dbg.depthTestEnable = VK_TRUE;
-    dbg.depthWriteEnable = VK_TRUE;
-    dbg.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-    dbg.stencilTestEnable = VK_TRUE;
-    VkStencilOpState bo = {};
-    bo.compareOp = VK_COMPARE_OP_ALWAYS;
-    bo.failOp = VK_STENCIL_OP_REPLACE;
-    bo.passOp = VK_STENCIL_OP_REPLACE;
-    bo.depthFailOp = VK_STENCIL_OP_REPLACE;
-    bo.compareMask = 0xFF;
-    bo.writeMask = 0xFF;
-    dbg.front = bo;
-    dbg.back = bo;
-    pipe_bgfill = build_pipeline(modshadow_fs, pl_modshadow, true, blend_none(RGBA), dbg);
+    VkPipelineDepthStencilStateCreateInfo bgfill_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    bgfill_state.depthTestEnable = VK_TRUE;
+    bgfill_state.depthWriteEnable = VK_TRUE;
+    bgfill_state.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    bgfill_state.stencilTestEnable = VK_TRUE;
+    VkStencilOpState bgfill_op = {};
+    bgfill_op.compareOp = VK_COMPARE_OP_ALWAYS;
+    bgfill_op.failOp = VK_STENCIL_OP_REPLACE;
+    bgfill_op.passOp = VK_STENCIL_OP_REPLACE;
+    bgfill_op.depthFailOp = VK_STENCIL_OP_REPLACE;
+    bgfill_op.compareMask = 0xFF;
+    bgfill_op.writeMask = 0xFF;
+    bgfill_state.front = bgfill_op;
+    bgfill_state.back = bgfill_op;
+    pipe_bgfill = build_pipeline(modshadow_fs, pl_modshadow, true, blend_none(RGBA), bgfill_state);
 }
 
 void dc_renderer::build_resolve_pipeline() {
@@ -713,191 +713,191 @@ void dc_renderer::build_resolve_pipeline() {
     stages[1].module = resolve_fs;
     stages[1].pName = "main";
     VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vp.viewportCount = 1;
-    vp.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = VK_CULL_MODE_NONE;
-    rs.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineColorBlendAttachmentState ba = blend_none(RGBA);
-    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cb.attachmentCount = 1;
-    cb.pAttachments = &ba;
+    VkPipelineInputAssemblyStateCreateInfo input_assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport_state = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport_state.viewportCount = 1;
+    viewport_state.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster_state = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster_state.polygonMode = VK_POLYGON_MODE_FILL;
+    raster_state.cullMode = VK_CULL_MODE_NONE;
+    raster_state.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend_attachment = blend_none(RGBA);
+    VkPipelineColorBlendStateCreateInfo blend_state = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend_state.attachmentCount = 1;
+    blend_state.pAttachments = &blend_attachment;
     VkDynamicState dyns[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = 2;
-    dy.pDynamicStates = dyns;
+    VkPipelineDynamicStateCreateInfo dynamic_state = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic_state.dynamicStateCount = 2;
+    dynamic_state.pDynamicStates = dyns;
     VkPipelineRenderingCreateInfoKHR rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
     rci.colorAttachmentCount = 1;
     rci.pColorAttachmentFormats = &color_format;
-    VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    pi.pNext = &rci;
-    pi.stageCount = 2;
-    pi.pStages = stages;
-    pi.pVertexInputState = &vin;
-    pi.pInputAssemblyState = &ia;
-    pi.pViewportState = &vp;
-    pi.pRasterizationState = &rs;
-    pi.pMultisampleState = &ms;
-    pi.pColorBlendState = &cb;
-    pi.pDynamicState = &dy;
-    pi.layout = pl_resolve;
-    if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe_resolve) != VK_SUCCESS)
+    VkGraphicsPipelineCreateInfo pipeline_info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipeline_info.pNext = &rci;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vin;
+    pipeline_info.pInputAssemblyState = &input_assembly;
+    pipeline_info.pViewportState = &viewport_state;
+    pipeline_info.pRasterizationState = &raster_state;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pColorBlendState = &blend_state;
+    pipeline_info.pDynamicState = &dynamic_state;
+    pipeline_info.layout = pl_resolve;
+    if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipe_resolve) != VK_SUCCESS)
         printf("dc_renderer_vk: resolve pipeline failed\n");
 }
 
 void dc_renderer::build_oit_pipelines() {
     const VkShaderStageFlags FS = VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, CIS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    VkDescriptorSetLayoutBinding ab[3] = {{0, SB, 1, FS, nullptr}, {1, SB, 1, FS, nullptr}, {2, UB, 1, FS, nullptr}};
-    VkDescriptorSetLayoutCreateInfo abi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    abi.bindingCount = 3;
-    abi.pBindings = ab;
-    vkCreateDescriptorSetLayout(ctx->device, &abi, nullptr, &dsl_oit);
-    VkDescriptorSetLayoutBinding rb[5] = {{0, CIS, 1, FS, nullptr}, {1, SB, 1, FS, nullptr}, {2, SB, 1, FS, nullptr}, {3, UB, 1, FS, nullptr}, {4, CIS, 1, FS, nullptr}};
-    VkDescriptorSetLayoutCreateInfo rbi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    rbi.bindingCount = 5;
-    rbi.pBindings = rb;
-    vkCreateDescriptorSetLayout(ctx->device, &rbi, nullptr, &dsl_oit_resolve);
+    VkDescriptorSetLayoutBinding append_bindings[3] = {{0, SB, 1, FS, nullptr}, {1, SB, 1, FS, nullptr}, {2, UB, 1, FS, nullptr}};
+    VkDescriptorSetLayoutCreateInfo append_set_layout_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    append_set_layout_info.bindingCount = 3;
+    append_set_layout_info.pBindings = append_bindings;
+    vkCreateDescriptorSetLayout(ctx->device, &append_set_layout_info, nullptr, &dsl_oit);
+    VkDescriptorSetLayoutBinding resolve_bindings[5] = {{0, CIS, 1, FS, nullptr}, {1, SB, 1, FS, nullptr}, {2, SB, 1, FS, nullptr}, {3, UB, 1, FS, nullptr}, {4, CIS, 1, FS, nullptr}};
+    VkDescriptorSetLayoutCreateInfo resolve_set_layout_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    resolve_set_layout_info.bindingCount = 5;
+    resolve_set_layout_info.pBindings = resolve_bindings;
+    vkCreateDescriptorSetLayout(ctx->device, &resolve_set_layout_info, nullptr, &dsl_oit_resolve);
 
-    VkDescriptorSetLayout asets[2] = {dsl_tex, dsl_oit};
-    VkPushConstantRange apc = {FS, 0, sizeof(FSU)};
-    VkPipelineLayoutCreateInfo ali = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    ali.setLayoutCount = 2;
-    ali.pSetLayouts = asets;
-    ali.pushConstantRangeCount = 1;
-    ali.pPushConstantRanges = &apc;
-    vkCreatePipelineLayout(ctx->device, &ali, nullptr, &pl_oit_append);
-    VkPipelineLayoutCreateInfo rli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    rli.setLayoutCount = 1;
-    rli.pSetLayouts = &dsl_oit_resolve;
-    vkCreatePipelineLayout(ctx->device, &rli, nullptr, &pl_oit_resolve);
+    VkDescriptorSetLayout append_set_layouts[2] = {dsl_tex, dsl_oit};
+    VkPushConstantRange append_push_range = {FS, 0, sizeof(FSU)};
+    VkPipelineLayoutCreateInfo append_layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    append_layout_info.setLayoutCount = 2;
+    append_layout_info.pSetLayouts = append_set_layouts;
+    append_layout_info.pushConstantRangeCount = 1;
+    append_layout_info.pPushConstantRanges = &append_push_range;
+    vkCreatePipelineLayout(ctx->device, &append_layout_info, nullptr, &pl_oit_append);
+    VkPipelineLayoutCreateInfo resolve_layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    resolve_layout_info.setLayoutCount = 1;
+    resolve_layout_info.pSetLayouts = &dsl_oit_resolve;
+    vkCreatePipelineLayout(ctx->device, &resolve_layout_info, nullptr, &pl_oit_resolve);
 
     {
-        VkPipelineShaderStageCreateInfo st[2] = {};
-        st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        st[0].module = snap_vs;
-        st[0].pName = "main";
-        st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        st[1].module = ctx->frag_shader_interlock ? snap_oit_fs : snap_oit_nolock_fs;
-        st[1].pName = "main";
+        VkPipelineShaderStageCreateInfo stages[2] = {};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = snap_vs;
+        stages[0].pName = "main";
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = ctx->frag_shader_interlock ? snap_oit_fs : snap_oit_nolock_fs;
+        stages[1].pName = "main";
         printf("dc_renderer_vk: %s OIT (fragment shader interlock %s)\n",
                ctx->frag_shader_interlock ? "tail-blend" : "drop-past-K", ctx->frag_shader_interlock ? "available" : "unavailable");
         VkVertexInputBindingDescription bind = {0, static_cast<u32>(sizeof(snap_vtx)), VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription at[4] = {
+        VkVertexInputAttributeDescription attrs[4] = {
             {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}, {2, 0, VK_FORMAT_R32G32B32_SFLOAT, 32}, {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 44}};
         VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         vin.vertexBindingDescriptionCount = 1;
         vin.pVertexBindingDescriptions = &bind;
         vin.vertexAttributeDescriptionCount = 4;
-        vin.pVertexAttributeDescriptions = at;
-        VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-        VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-        vp.viewportCount = 1;
-        vp.scissorCount = 1;
-        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        rs.polygonMode = VK_POLYGON_MODE_FILL;
-        rs.cullMode = VK_CULL_MODE_NONE;
-        rs.lineWidth = 1.0f;
-        VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        ds.depthTestEnable = VK_FALSE;
-        ds.depthWriteEnable = VK_FALSE;
-        ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
-        VkPipelineColorBlendAttachmentState cba = {};
-        cba.blendEnable = VK_FALSE;
-        cba.colorWriteMask = 0;
-        VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1;
-        cb.pAttachments = &cba;
+        vin.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo input_assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewport_state = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewport_state.viewportCount = 1;
+        viewport_state.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo raster_state = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster_state.polygonMode = VK_POLYGON_MODE_FILL;
+        raster_state.cullMode = VK_CULL_MODE_NONE;
+        raster_state.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo depth_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        depth_state.depthTestEnable = VK_FALSE;
+        depth_state.depthWriteEnable = VK_FALSE;
+        depth_state.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+        VkPipelineColorBlendAttachmentState blend_attachment = {};
+        blend_attachment.blendEnable = VK_FALSE;
+        blend_attachment.colorWriteMask = 0;
+        VkPipelineColorBlendStateCreateInfo blend_state = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend_state.attachmentCount = 1;
+        blend_state.pAttachments = &blend_attachment;
         VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = 2;
-        dy.pDynamicStates = dyn;
+        VkPipelineDynamicStateCreateInfo dynamic_state = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic_state.dynamicStateCount = 2;
+        dynamic_state.pDynamicStates = dyn;
         VkPipelineRenderingCreateInfoKHR rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
         rci.colorAttachmentCount = 1;
         rci.pColorAttachmentFormats = &color_format;
         rci.depthAttachmentFormat = depth_format;
         rci.stencilAttachmentFormat = depth_format;
-        VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        pi.pNext = &rci;
-        pi.stageCount = 2;
-        pi.pStages = st;
-        pi.pVertexInputState = &vin;
-        pi.pInputAssemblyState = &ia;
-        pi.pViewportState = &vp;
-        pi.pRasterizationState = &rs;
-        pi.pMultisampleState = &ms;
-        pi.pDepthStencilState = &ds;
-        pi.pColorBlendState = &cb;
-        pi.pDynamicState = &dy;
-        pi.layout = pl_oit_append;
-        if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe_oit_append) != VK_SUCCESS)
+        VkGraphicsPipelineCreateInfo pipeline_info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pipeline_info.pNext = &rci;
+        pipeline_info.stageCount = 2;
+        pipeline_info.pStages = stages;
+        pipeline_info.pVertexInputState = &vin;
+        pipeline_info.pInputAssemblyState = &input_assembly;
+        pipeline_info.pViewportState = &viewport_state;
+        pipeline_info.pRasterizationState = &raster_state;
+        pipeline_info.pMultisampleState = &multisample;
+        pipeline_info.pDepthStencilState = &depth_state;
+        pipeline_info.pColorBlendState = &blend_state;
+        pipeline_info.pDynamicState = &dynamic_state;
+        pipeline_info.layout = pl_oit_append;
+        if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipe_oit_append) != VK_SUCCESS)
             printf("dc_renderer_vk: oit append pipeline failed\n");
     }
     {
-        VkPipelineShaderStageCreateInfo st[2] = {};
-        st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        st[0].module = resolve_vs;
-        st[0].pName = "main";
-        st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        st[1].module = oit_resolve_fs;
-        st[1].pName = "main";
+        VkPipelineShaderStageCreateInfo stages[2] = {};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = resolve_vs;
+        stages[0].pName = "main";
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = oit_resolve_fs;
+        stages[1].pName = "main";
         VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-        VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-        vp.viewportCount = 1;
-        vp.scissorCount = 1;
-        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        rs.polygonMode = VK_POLYGON_MODE_FILL;
-        rs.cullMode = VK_CULL_MODE_NONE;
-        rs.lineWidth = 1.0f;
-        VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        VkPipelineColorBlendAttachmentState ba = blend_none(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
-        VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1;
-        cb.pAttachments = &ba;
+        VkPipelineInputAssemblyStateCreateInfo input_assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewport_state = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewport_state.viewportCount = 1;
+        viewport_state.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo raster_state = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster_state.polygonMode = VK_POLYGON_MODE_FILL;
+        raster_state.cullMode = VK_CULL_MODE_NONE;
+        raster_state.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState blend_attachment = blend_none(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+        VkPipelineColorBlendStateCreateInfo blend_state = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend_state.attachmentCount = 1;
+        blend_state.pAttachments = &blend_attachment;
         VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = 2;
-        dy.pDynamicStates = dyn;
+        VkPipelineDynamicStateCreateInfo dynamic_state = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic_state.dynamicStateCount = 2;
+        dynamic_state.pDynamicStates = dyn;
         VkPipelineRenderingCreateInfoKHR rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
         rci.colorAttachmentCount = 1;
         rci.pColorAttachmentFormats = &color_format;
-        VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-        pi.pNext = &rci;
-        pi.stageCount = 2;
-        pi.pStages = st;
-        pi.pVertexInputState = &vin;
-        pi.pInputAssemblyState = &ia;
-        pi.pViewportState = &vp;
-        pi.pRasterizationState = &rs;
-        pi.pMultisampleState = &ms;
-        pi.pColorBlendState = &cb;
-        pi.pDynamicState = &dy;
-        pi.layout = pl_oit_resolve;
-        if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipe_oit_resolve) != VK_SUCCESS)
+        VkGraphicsPipelineCreateInfo pipeline_info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pipeline_info.pNext = &rci;
+        pipeline_info.stageCount = 2;
+        pipeline_info.pStages = stages;
+        pipeline_info.pVertexInputState = &vin;
+        pipeline_info.pInputAssemblyState = &input_assembly;
+        pipeline_info.pViewportState = &viewport_state;
+        pipeline_info.pRasterizationState = &raster_state;
+        pipeline_info.pMultisampleState = &multisample;
+        pipeline_info.pColorBlendState = &blend_state;
+        pipeline_info.pDynamicState = &dynamic_state;
+        pipeline_info.layout = pl_oit_resolve;
+        if (vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipe_oit_resolve) != VK_SUCCESS)
             printf("dc_renderer_vk: oit resolve pipeline failed\n");
     }
-    VkDescriptorPoolSize ops[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
-    VkDescriptorPoolCreateInfo opi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    opi.maxSets = 4;
-    opi.poolSizeCount = 3;
-    opi.pPoolSizes = ops;
-    vkCreateDescriptorPool(ctx->device, &opi, nullptr, &oit_pool);
+    VkDescriptorPoolSize oit_pool_sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
+    VkDescriptorPoolCreateInfo oit_pool_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    oit_pool_info.maxSets = 4;
+    oit_pool_info.poolSizeCount = 3;
+    oit_pool_info.pPoolSizes = oit_pool_sizes;
+    vkCreateDescriptorPool(ctx->device, &oit_pool_info, nullptr, &oit_pool);
 }
 
 void dc_renderer::ensure_vbuf(u32 bytes) {
@@ -908,19 +908,19 @@ void dc_renderer::ensure_vbuf(u32 bytes) {
     }
     u32 cap = 1u << 16;
     while (cap < bytes) cap <<= 1;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = cap;
-    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = cap;
+    buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VmaAllocation a{};
+    VmaAllocation allocation{};
     VmaAllocationInfo info{};
-    if (vmaCreateBuffer(allocator, &bi, &aci, &vbuf, &a, &info) != VK_SUCCESS) {
+    if (vmaCreateBuffer(allocator, &buffer_info, &aci, &vbuf, &allocation, &info) != VK_SUCCESS) {
         vbuf = nullptr;
         return;
     }
-    vbuf_alloc = a;
+    vbuf_alloc = allocation;
     vbuf_map = info.pMappedData;
     vbuf_cap = cap;
 }
@@ -935,40 +935,40 @@ VkPipeline dc_renderer::get_translu_pipeline(u32 src_instr, u32 dst_instr) {
     static const VkBlendFactor dstmap[8] = {
         VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
         VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA};
-    VkPipelineColorBlendAttachmentState b = {};
-    b.blendEnable = VK_TRUE;
-    b.srcColorBlendFactor = srcmap[src_instr & 7];
-    b.dstColorBlendFactor = dstmap[dst_instr & 7];
-    b.colorBlendOp = VK_BLEND_OP_ADD;
-    b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    b.alphaBlendOp = VK_BLEND_OP_ADD;
-    b.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    VkPipelineDepthStencilStateCreateInfo d = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    d.depthTestEnable = VK_TRUE;
-    d.depthWriteEnable = VK_FALSE;
-    d.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
-    VkPipeline p = build_pipeline(snap_fs, pl_snap, true, b, d);
-    if (!p) p = pipe_opaque;
-    translu_pipes[key] = p;
-    return p;
+    VkPipelineColorBlendAttachmentState blend = {};
+    blend.blendEnable = VK_TRUE;
+    blend.srcColorBlendFactor = srcmap[src_instr & 7];
+    blend.dstColorBlendFactor = dstmap[dst_instr & 7];
+    blend.colorBlendOp = VK_BLEND_OP_ADD;
+    blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth_state.depthTestEnable = VK_TRUE;
+    depth_state.depthWriteEnable = VK_FALSE;
+    depth_state.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    VkPipeline pipeline = build_pipeline(snap_fs, pl_snap, true, blend, depth_state);
+    if (!pipeline) pipeline = pipe_opaque;
+    translu_pipes[key] = pipeline;
+    return pipeline;
 }
 
 VkPipeline dc_renderer::get_opaque_pipeline(u32 depth_cmp, bool depth_write) {
     u32 key = ((depth_cmp & 7) << 1) | (depth_write ? 1 : 0);
     auto it = opaque_pipes.find(key);
     if (it != opaque_pipes.end()) return it->second;
-    VkPipelineColorBlendAttachmentState b = {};
-    b.blendEnable = VK_FALSE;
-    b.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
-    VkPipelineDepthStencilStateCreateInfo d = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    d.depthTestEnable = VK_TRUE;
-    d.depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE;
-    d.depthCompareOp = static_cast<VkCompareOp>(depth_cmp & 7);
-    VkPipeline p = build_pipeline(snap_fs, pl_snap, true, b, d);
-    if (!p) p = pipe_opaque;
-    opaque_pipes[key] = p;
-    return p;
+    VkPipelineColorBlendAttachmentState blend = {};
+    blend.blendEnable = VK_FALSE;
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth_state = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth_state.depthTestEnable = VK_TRUE;
+    depth_state.depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE;
+    depth_state.depthCompareOp = static_cast<VkCompareOp>(depth_cmp & 7);
+    VkPipeline pipeline = build_pipeline(snap_fs, pl_snap, true, blend, depth_state);
+    if (!pipeline) pipeline = pipe_opaque;
+    opaque_pipes[key] = pipeline;
+    return pipeline;
 }
 
 void dc_renderer::teardown() {
@@ -983,7 +983,7 @@ void dc_renderer::teardown() {
         rtt_renderer->teardown();
         rtt_renderer.reset();
     }
-    for (auto &c : copies) if (c.buffer) vmaDestroyBuffer(allocator, c.buffer, static_cast<VmaAllocation>(c.allocation));
+    for (auto &copy : copies) if (copy.buffer) vmaDestroyBuffer(allocator, copy.buffer, static_cast<VmaAllocation>(copy.allocation));
     copies.clear();
     destroy_view_decoder();
     for (auto &slot : displays) destroy_display(slot);
@@ -1049,10 +1049,10 @@ void dc_renderer::destroy_view_decoder() {
 }
 
 void dc_renderer::destroy_pipelines() {
-    auto kill_pipe = [&](VkPipeline &p) {
-        if (p) {
-            vkDestroyPipeline(ctx->device, p, nullptr);
-            p = nullptr;
+    auto kill_pipe = [&](VkPipeline &pipeline) {
+        if (pipeline) {
+            vkDestroyPipeline(ctx->device, pipeline, nullptr);
+            pipeline = nullptr;
         }
     };
     for (auto &kv : translu_pipes) if (kv.second != pipe_opaque) vkDestroyPipeline(ctx->device, kv.second, nullptr);
@@ -1077,19 +1077,19 @@ void dc_renderer::destroy_pipelines() {
         vkDestroyDescriptorPool(ctx->device, oit_pool, nullptr);
         oit_pool = nullptr;
     }
-    auto kill_dsl = [&](VkDescriptorSetLayout &l) {
-        if (l) {
-            vkDestroyDescriptorSetLayout(ctx->device, l, nullptr);
-            l = nullptr;
+    auto kill_dsl = [&](VkDescriptorSetLayout &layout) {
+        if (layout) {
+            vkDestroyDescriptorSetLayout(ctx->device, layout, nullptr);
+            layout = nullptr;
         }
     };
     kill_dsl(dsl_tex);
     kill_dsl(dsl_oit);
     kill_dsl(dsl_oit_resolve);
-    auto kill_pl = [&](VkPipelineLayout &l) {
-        if (l) {
-            vkDestroyPipelineLayout(ctx->device, l, nullptr);
-            l = nullptr;
+    auto kill_pl = [&](VkPipelineLayout &layout) {
+        if (layout) {
+            vkDestroyPipelineLayout(ctx->device, layout, nullptr);
+            layout = nullptr;
         }
     };
     kill_pl(pl_snap);
@@ -1098,20 +1098,20 @@ void dc_renderer::destroy_pipelines() {
     kill_pl(pl_resolve);
     kill_pl(pl_oit_append);
     kill_pl(pl_oit_resolve);
-    auto kill_sh = [&](VkShaderModule &m) {
-        if (m) {
-            vkDestroyShaderModule(ctx->device, m, nullptr);
-            m = nullptr;
+    auto kill_shader = [&](VkShaderModule &shader) {
+        if (shader) {
+            vkDestroyShaderModule(ctx->device, shader, nullptr);
+            shader = nullptr;
         }
     };
-    kill_sh(snap_vs);
-    kill_sh(snap_fs);
-    kill_sh(modvol_fs);
-    kill_sh(modshadow_fs);
-    kill_sh(resolve_vs);
-    kill_sh(resolve_fs);
-    kill_sh(snap_oit_fs);
-    kill_sh(snap_oit_nolock_fs);
-    kill_sh(oit_resolve_fs);
+    kill_shader(snap_vs);
+    kill_shader(snap_fs);
+    kill_shader(modvol_fs);
+    kill_shader(modshadow_fs);
+    kill_shader(resolve_vs);
+    kill_shader(resolve_fs);
+    kill_shader(snap_oit_fs);
+    kill_shader(snap_oit_nolock_fs);
+    kill_shader(oit_resolve_fs);
 }
 #endif

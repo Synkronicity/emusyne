@@ -127,69 +127,69 @@ bool dc_renderer::make_display_image(display_slot &slot, u32 w, u32 h, bool shar
 
 dc_renderer::display_image dc_renderer::display_info(u32 slot) const {
     if (slot >= display_slots) return {};
-    const display_slot &d = displays[slot];
-    return {d.width, d.height, d.generation, d.texture, d.memory_fd, d.shared_size, d.shared_type, ctx->device_uuid,
-            static_cast<const u32 *>(d.pixels_map)};
+    const display_slot &display = displays[slot];
+    return {display.width, display.height, display.generation, display.texture, display.memory_fd, display.shared_size, display.shared_type, ctx->device_uuid,
+            static_cast<const u32 *>(display.pixels_map)};
 }
 
 bool dc_renderer::make_small_image() {
     if (small_img) return true;
-    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = color_format;
-    ii.extent = {pixels_w, pixels_h, 1};
-    ii.mipLevels = ii.arrayLayers = 1;
-    ii.samples = VK_SAMPLE_COUNT_1_BIT;
-    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageCreateInfo image_info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = color_format;
+    image_info.extent = {pixels_w, pixels_h, 1};
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
-    VmaAllocation a{};
-    if (vmaCreateImage(allocator, &ii, &aci, &small_img, &a, nullptr) != VK_SUCCESS) {
+    VmaAllocation allocation{};
+    if (vmaCreateImage(allocator, &image_info, &aci, &small_img, &allocation, nullptr) != VK_SUCCESS) {
         small_img = VK_NULL_HANDLE;
         return false;
     }
-    small_alloc = a;
+    small_alloc = allocation;
     return true;
 }
 
-void dc_renderer::record_reduce(VkCommandBuffer cb) {
-    img_barrier(cb, small_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+void dc_renderer::record_reduce(VkCommandBuffer cmd) {
+    img_barrier(cmd, small_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT);
     VkImageBlit down{};
     down.srcSubresource = down.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     down.srcOffsets[1] = {static_cast<i32>(width), static_cast<i32>(height), 1};
     down.dstOffsets[1] = {static_cast<i32>(pixels_w), static_cast<i32>(pixels_h), 1};
-    vkCmdBlitImage(cb, output_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, small_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    vkCmdBlitImage(cmd, output_image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, small_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &down, VK_FILTER_LINEAR);
-    img_barrier(cb, small_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    img_barrier(cmd, small_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 }
 
-void dc_renderer::record_guest_copy(VkCommandBuffer cb, VkBuffer buffer) {
+void dc_renderer::record_guest_copy(VkCommandBuffer cmd, VkBuffer buffer) {
     VkImage src = output_image();
     const bool reduce = width != pixels_w || height != pixels_h;
     if (!src || (reduce && !make_small_image())) return;
     VkImageLayout &layout = resolve_img ? resolve_layout : color_layout;
-    img_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    img_barrier(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 ALL_GFX | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    if (reduce) record_reduce(cb);
+    if (reduce) record_reduce(cmd);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {pixels_w, pixels_h, 1};
-    vkCmdCopyImageToBuffer(cb, reduce ? small_img : src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+    vkCmdCopyImageToBuffer(cmd, reduce ? small_img : src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
     VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     host.buffer = buffer;
     host.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0,
                          nullptr);
-    img_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    img_barrier(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
     layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -202,38 +202,38 @@ bool dc_renderer::read_guest_rgba(u32 *out) {
     VkImage src = output_image();
     if (!src || !make_small_image()) return false;
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(pixels_w) * pixels_h * 4;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = bytes;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer_info.size = bytes;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_AUTO;
     aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VkBuffer staging{};
     VmaAllocation staging_alloc{};
     VmaAllocationInfo info{};
-    if (vmaCreateBuffer(allocator, &bi, &aci, &staging, &staging_alloc, &info) != VK_SUCCESS) return false;
+    if (vmaCreateBuffer(allocator, &buffer_info, &aci, &staging, &staging_alloc, &info) != VK_SUCCESS) return false;
     VkImageLayout &layout = resolve_img ? resolve_layout : color_layout;
-    VkCommandBuffer cb = begin_cmd();
-    img_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VkCommandBuffer cmd = begin_cmd();
+    img_barrier(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 ALL_GFX | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    record_reduce(cb);
+    record_reduce(cmd);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {pixels_w, pixels_h, 1};
-    vkCmdCopyImageToBuffer(cb, small_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &region);
+    vkCmdCopyImageToBuffer(cmd, small_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &region);
     VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     host.buffer = staging;
     host.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0,
                          nullptr);
-    img_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    img_barrier(cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
-    submit_wait(cb);
+    submit_wait(cmd);
     layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vmaInvalidateAllocation(allocator, staging_alloc, 0, bytes);
     std::memcpy(out, info.pMappedData, static_cast<size_t>(bytes));
@@ -244,85 +244,85 @@ bool dc_renderer::read_guest_rgba(u32 *out) {
 bool dc_renderer::present(u32 slot, bool share, std::function<void()> ready) {
     if (!initialized || slot >= display_slots) return false;
     wait_frame();
-    display_slot &d = displays[slot];
+    display_slot &display = displays[slot];
     VkImage out = output_image();
     if (!out) return false;
     const u32 w = width, h = height;
-    if ((!d.image || d.width != w || d.height != h || (share && ctx->metal_objects && !d.texture) ||
-         (share && ctx->external_memory_fd && d.memory_fd < 0)) &&
-        !make_display_image(d, w, h, share))
+    if ((!display.image || display.width != w || display.height != h || (share && ctx->metal_objects && !display.texture) ||
+         (share && ctx->external_memory_fd && display.memory_fd < 0)) &&
+        !make_display_image(display, w, h, share))
         return false;
-    if (!d.pixels) {
-        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = static_cast<VkDeviceSize>(pixels_w) * pixels_h * 4;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!display.pixels) {
+        VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer_info.size = static_cast<VkDeviceSize>(pixels_w) * pixels_h * 4;
+        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         VmaAllocationCreateInfo aci = {};
         aci.usage = VMA_MEMORY_USAGE_AUTO;
         aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocation a{};
+        VmaAllocation allocation{};
         VmaAllocationInfo info{};
-        if (vmaCreateBuffer(allocator, &bi, &aci, &d.pixels, &a, &info) != VK_SUCCESS) {
-            d.pixels = VK_NULL_HANDLE;
+        if (vmaCreateBuffer(allocator, &buffer_info, &aci, &display.pixels, &allocation, &info) != VK_SUCCESS) {
+            display.pixels = VK_NULL_HANDLE;
             return false;
         }
-        d.pixels_allocation = a;
-        d.pixels_map = info.pMappedData;
+        display.pixels_allocation = allocation;
+        display.pixels_map = info.pMappedData;
     }
     const bool reduce = w != pixels_w || h != pixels_h;
     if (reduce && !make_small_image()) return false;
     VkImageLayout &out_layout = resolve_img ? resolve_layout : color_layout;
-    VkCommandBuffer cb = begin_cmd();
-    img_barrier(cb, out, VK_IMAGE_ASPECT_COLOR_BIT, out_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VkCommandBuffer cmd = begin_cmd();
+    img_barrier(cmd, out, VK_IMAGE_ASPECT_COLOR_BIT, out_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 ALL_GFX | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    img_barrier(cb, d.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    img_barrier(cmd, display.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
     VkImageBlit whole{};
     whole.srcSubresource = whole.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     whole.srcOffsets[1] = whole.dstOffsets[1] = {static_cast<i32>(w), static_cast<i32>(h), 1};
-    vkCmdBlitImage(cb, out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole,
+    vkCmdBlitImage(cmd, out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, display.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole,
                    VK_FILTER_NEAREST);
     VkImage pixels_from = out;
     if (reduce) {
-        record_reduce(cb);
+        record_reduce(cmd);
         pixels_from = small_img;
     }
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {pixels_w, pixels_h, 1};
-    vkCmdCopyImageToBuffer(cb, pixels_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.pixels, 1, &region);
+    vkCmdCopyImageToBuffer(cmd, pixels_from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, display.pixels, 1, &region);
     VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    host.buffer = d.pixels;
+    host.buffer = display.pixels;
     host.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0,
                          nullptr);
-    img_barrier(cb, out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    img_barrier(cmd, out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
     out_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (d.memory_fd >= 0) {
+    if (display.memory_fd >= 0) {
         VkImageMemoryBarrier release{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         release.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         release.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         release.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         release.srcQueueFamilyIndex = ctx->queue_family;
         release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-        release.image = d.image;
+        release.image = display.image;
         release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
                              nullptr, 1, &release);
-        d.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        display.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     } else {
-        img_barrier(cb, d.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        img_barrier(cmd, display.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        d.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        display.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
-    VmaAllocation pixels = static_cast<VmaAllocation>(d.pixels_allocation);
-    submit_frame(cb, [this, pixels, ready = std::move(ready)] {
+    VmaAllocation pixels = static_cast<VmaAllocation>(display.pixels_allocation);
+    submit_frame(cmd, [this, pixels, ready = std::move(ready)] {
         vmaInvalidateAllocation(allocator, pixels, 0, VK_WHOLE_SIZE);
         if (ready) ready();
     });
