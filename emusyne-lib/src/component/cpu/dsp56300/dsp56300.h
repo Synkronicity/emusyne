@@ -19,7 +19,9 @@ inline u64 census_ticks() {
 #if defined(__x86_64__) || defined(_M_X64)
     return __rdtsc();
 #elif defined(__aarch64__)
-    u64 v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return v;
+    u64 v;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
 #else
     return 0;
 #endif
@@ -239,6 +241,7 @@ struct core {
         if (y_space) return address & 0xfffu;
         return address < 0xffff80u ? address & 0x3fffu : address;
     }
+
     // The GP's data addresses below its peripherals that no memory answers: a read there is zero
     // and a write changes nothing.
     static bool past_gp_memory(bool y_space, u32 address) {
@@ -301,9 +304,12 @@ struct core {
     void note_host_access(u32 offset, bool write, u32 value) const {
         if (!host_logging()) return;
         auto &w = host_words[offset];
-        if (write) ++w.writes; else ++w.reads;
-        if (!w.seen) { w.first = value; w.seen = true; }
-        else if (value != w.last) ++w.changes;
+        if (write) ++w.writes;
+        else ++w.reads;
+        if (!w.seen) {
+            w.first = value;
+            w.seen = true;
+        } else if (value != w.last) ++w.changes;
         w.last = value;
         if (host_order.size() < 4096) host_order.push_back({offset | (write ? 0x80000000u : 0), value, static_cast<u32>(host_count)});
         ++host_count;
@@ -312,7 +318,8 @@ struct core {
     std::vector<std::array<u32, 2>> program_changes;
     void note_program_change(u32 words, u32 regions) {
         if (program_changes.size() <= census_second) program_changes.resize(census_second + 1);
-        program_changes[census_second][0] += words; program_changes[census_second][1] += regions;
+        program_changes[census_second][0] += words;
+        program_changes[census_second][1] += regions;
     }
 private:
     struct decode_cache_entry {

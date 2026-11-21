@@ -4,7 +4,12 @@
 namespace DSP56300 {
 namespace {
 using op = instruction::op;
-std::string hex(u32 v) { char t[16]; std::snprintf(t, sizeof t, "$%x", v); return t; }
+std::string hex(u32 v) {
+    char t[16];
+    std::snprintf(t, sizeof t, "$%x", v);
+    return t;
+}
+
 std::string register_name(u32 code) {
     static const char *const data[] = {"x0", "x1", "y0", "y1", "a0", "b0", "a2", "b2", "a1", "b1", "a", "b"};
     if (code >= 4 && code < 16) return data[code - 4];
@@ -12,9 +17,18 @@ std::string register_name(u32 code) {
     if (code >= 24 && code < 32) return "n" + std::to_string(code - 24);
     if (code >= 32 && code < 40) return "m" + std::to_string(code - 32);
     switch (code) {
-        case 42: return "ep"; case 48: return "vba"; case 49: return "sc"; case 56: return "sz"; case 57: return "sr";
-        case 58: return "omr"; case 59: return "sp"; case 60: return "ssh"; case 61: return "ssl"; case 62: return "la";
-        case 63: return "lc"; default: return "?" + std::to_string(code);
+        case 42: return "ep";
+        case 48: return "vba";
+        case 49: return "sc";
+        case 56: return "sz";
+        case 57: return "sr";
+        case 58: return "omr";
+        case 59: return "sp";
+        case 60: return "ssh";
+        case 61: return "ssl";
+        case 62: return "la";
+        case 63: return "lc";
+        default: return "?" + std::to_string(code);
     }
 }
 
@@ -24,11 +38,17 @@ const char *condition_name(u32 cccc) {
 }
 
 const char *space_name(u32 space) { return space == 0 ? "x:" : space == 1 ? "y:" : space == 2                                                      ? "p:" : ""; }
+
 std::string operand_text(const operand &o) {
     const std::string r = "r" + std::to_string(o.rn & 7), n = "n" + std::to_string(o.rn & 7);
     switch (o.mode) {
-        case 0: return "(" + r + ")-" + n; case 1: return "(" + r + ")+" + n; case 2: return "(" + r + ")-"; case 3: return "(" + r + ")+";
-        case 4: return "(" + r + ")"; case 5: return "(" + r + "+" + n + ")"; case 7: return "-(" + r + ")";
+        case 0: return "(" + r + ")-" + n;
+        case 1: return "(" + r + ")+" + n;
+        case 2: return "(" + r + ")-";
+        case 3: return "(" + r + ")+";
+        case 4: return "(" + r + ")";
+        case 5: return "(" + r + "+" + n + ")";
+        case 7: return "-(" + r + ")";
         case operand::absolute: return hex(o.value);
         case operand::immediate: return "#" + hex(o.value);
         case operand::reg: return register_name(o.value);
@@ -49,14 +69,18 @@ const char *jjj_name(u32 jjj, u32 d) {
     return jjj < 2 ? (d ? "a" : "b") : names[jjj];
 }
 
-const char *data_name(u32 index) { static const char *const n[] = {"x0", "x1", "y0", "y1"}; return n[index & 3]; }
+const char *data_name(u32 index) {
+    static const char *const n[] = {"x0", "x1", "y0", "y1"};
+    return n[index & 3];
+}
 constexpr u8 pairs[16][2]{{0, 0}, {2, 2}, {1, 0}, {3, 2}, {0, 3}, {2, 0}, {1, 2}, {3, 1},
                           {1, 1}, {3, 3}, {0, 1}, {2, 3}, {3, 0}, {0, 2}, {2, 1}, {1, 3}};
 std::string alu_text(const alu_operation &alu) {
     const char *d = alu.d ? "b" : "a";
     if (alu.kind == alu_operation::form::multiply) {
         const auto &p = pairs[alu.source & 7];
-        std::string name = (alu.flags & 2) ? "mac" : "mpy"; if (alu.flags & 1) name += "r";
+        std::string name = (alu.flags & 2) ? "mac" : "mpy";
+        if (alu.flags & 1) name += "r";
         return name + " " + ((alu.flags & 4) ? "-" : "") + data_name(p[0]) + "," + data_name(p[1]) + "," + d;
     }
     static const char *const names[] = {"add", "sub", "tfr", "cmp", "neg", "abs", "not", "clr", "tst", "addr", "addl", "asr", "asl",

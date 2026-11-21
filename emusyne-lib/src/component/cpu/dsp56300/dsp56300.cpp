@@ -10,10 +10,18 @@ void core::reset() {
     const u64 revision = program_revision;
     u8 *const kept_window = window, *const kept_unmapped = window_unmapped;
     const bool tried = window_tried;
-    *this = core{model}; encoder_rom = image; observer = watching; skip_ac3_encoder = skipping; restore_encoder_rom();
-    y_rom_image = y_image; if (y_rom_image) y_rom = *y_rom_image;
+    *this = core{model};
+    encoder_rom = image;
+    observer = watching;
+    skip_ac3_encoder = skipping;
+    restore_encoder_rom();
+    y_rom_image = y_image;
+    if (y_rom_image) y_rom = *y_rom_image;
     program_revision = image ? revision + 1 : 0;
-    window = kept_window; window_unmapped = kept_unmapped; window_tried = tried;
-    jit = compiled; if (jit) jit_program_changed(~0u);
+    window = kept_window;
+    window_unmapped = kept_unmapped;
+    window_tried = tried;
+    jit = compiled;
+    if (jit) jit_program_changed(~0u);
 }
 }
