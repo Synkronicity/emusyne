@@ -91,7 +91,7 @@ struct core : jsm_system {
         i32 shift_count{};
     } crt{};
 
-    bool described_inputs;
+    bool described_inputs{};
 
     DBG_START
         DBG_EVENT_VIEW
