@@ -15,7 +15,7 @@
 #include "system/atari2600/atari2600_catalog.h"
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
-#include "system/dreamcast/dreamcast_catalog.h"
+#include "system/dreamcast/dc_catalog.h"
 #endif
 #if EMUSYNE_HAS_CORE(nes)
 #include "system/nes/nes_catalog.h"

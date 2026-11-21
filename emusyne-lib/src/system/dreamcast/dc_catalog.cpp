@@ -1,4 +1,4 @@
-#include "system/dreamcast/dreamcast_catalog.h"
+#include "system/dreamcast/dc_catalog.h"
 
 #include "helpers/catalog_hid_common.h"
 #include "system/dreamcast/dc_bus.h"
