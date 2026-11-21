@@ -44,31 +44,31 @@ void core::dsp_decode() {
         u64 ins = dsp.MPRO[s];
         if (ins) dsp.stopped = false;
         u32 w0 = (ins >> 48) & 0xFFFF, w1 = (ins >> 32) & 0xFFFF, w2 = (ins >> 16) & 0xFFFF, w3 = ins & 0xFFFF;
-        auto &o = dsp.op[s];
-        o.TRA = (w0 >> 9) & 0x7F;
-        o.TWT = (w0 >> 8) & 1;
-        o.TWA = (w0 >> 1) & 0x7F;
-        o.XSEL = (w1 >> 15) & 1;
-        o.YSEL = (w1 >> 13) & 3;
-        o.IRA = (w1 >> 7) & 0x3F;
-        o.IWT = (w1 >> 6) & 1;
-        o.IWA = (w1 >> 1) & 0x1F;
-        o.TABLE = (w2 >> 15) & 1;
-        o.MWT = (w2 >> 14) & 1;
-        o.MRD = (w2 >> 13) & 1;
-        o.EWT = (w2 >> 12) & 1;
-        o.EWA = (w2 >> 8) & 0xF;
-        o.ADRL = (w2 >> 7) & 1;
-        o.FRCL = (w2 >> 6) & 1;
-        o.SHFT = (w2 >> 4) & 3;
-        o.YRL = (w2 >> 3) & 1;
-        o.NEGB = (w2 >> 2) & 1;
-        o.ZERO = (w2 >> 1) & 1;
-        o.BSEL = w2 & 1;
-        o.NOFL = (w3 >> 15) & 1;
-        o.MASA = (w3 >> 9) & 0x3F;
-        o.ADREB = (w3 >> 8) & 1;
-        o.NXADR = (w3 >> 7) & 1;
+        auto &inst = dsp.op[s];
+        inst.TRA = (w0 >> 9) & 0x7F;
+        inst.TWT = (w0 >> 8) & 1;
+        inst.TWA = (w0 >> 1) & 0x7F;
+        inst.XSEL = (w1 >> 15) & 1;
+        inst.YSEL = (w1 >> 13) & 3;
+        inst.IRA = (w1 >> 7) & 0x3F;
+        inst.IWT = (w1 >> 6) & 1;
+        inst.IWA = (w1 >> 1) & 0x1F;
+        inst.TABLE = (w2 >> 15) & 1;
+        inst.MWT = (w2 >> 14) & 1;
+        inst.MRD = (w2 >> 13) & 1;
+        inst.EWT = (w2 >> 12) & 1;
+        inst.EWA = (w2 >> 8) & 0xF;
+        inst.ADRL = (w2 >> 7) & 1;
+        inst.FRCL = (w2 >> 6) & 1;
+        inst.SHFT = (w2 >> 4) & 3;
+        inst.YRL = (w2 >> 3) & 1;
+        inst.NEGB = (w2 >> 2) & 1;
+        inst.ZERO = (w2 >> 1) & 1;
+        inst.BSEL = w2 & 1;
+        inst.NOFL = (w3 >> 15) & 1;
+        inst.MASA = (w3 >> 9) & 0x3F;
+        inst.ADREB = (w3 >> 8) & 1;
+        inst.NXADR = (w3 >> 7) & 1;
     }
 }
 
@@ -81,70 +81,70 @@ void core::run_dsp() {
     u8 *ram = static_cast<u8 *>(RAM);
 
     for (u32 step = 0; step < 128; step++) {
-        const auto &o = dsp.op[step];
+        const auto &inst = dsp.op[step];
 
         // INPUTS read, promoted to 24-bit: MEMS(24) / MIXS(20)<<4 / EXTS(16)<<8
-        if (o.IRA < 0x20) INPUTS = sign_extend<24>(dsp.MEMS[o.IRA]);
-        else if (o.IRA < 0x30) INPUTS = sign_extend<24>(static_cast<i32>(dsp.MIXS[o.IRA - 0x20]) << 4);
-        else if (o.IRA < 0x32) INPUTS = static_cast<i32>(static_cast<i16>(dsp.EXTS[o.IRA - 0x30])) << 8;
+        if (inst.IRA < 0x20) INPUTS = sign_extend<24>(dsp.MEMS[inst.IRA]);
+        else if (inst.IRA < 0x30) INPUTS = sign_extend<24>(static_cast<i32>(dsp.MIXS[inst.IRA - 0x20]) << 4);
+        else if (inst.IRA < 0x32) INPUTS = static_cast<i32>(static_cast<i16>(dsp.EXTS[inst.IRA - 0x30])) << 8;
         else INPUTS = 0;
 
-        if (o.IWT) dsp.MEMS[o.IWA] = MEMVAL[step & 3] & 0xFFFFFF; // result of a MRD 2-3 steps back
+        if (inst.IWT) dsp.MEMS[inst.IWA] = MEMVAL[step & 3] & 0xFFFFFF; // result of a MRD 2-3 steps back
 
-        if (o.ZERO) B = 0;
+        if (inst.ZERO) B = 0;
         else {
-            B = o.BSEL ? ACC : sign_extend<24>(dsp.TEMP[(o.TRA + dsp.MDEC_CT) & 0x7F]);
-            if (o.NEGB) B = -B;
+            B = inst.BSEL ? ACC : sign_extend<24>(dsp.TEMP[(inst.TRA + dsp.MDEC_CT) & 0x7F]);
+            if (inst.NEGB) B = -B;
         }
-        X = o.XSEL ? INPUTS : sign_extend<24>(dsp.TEMP[(o.TRA + dsp.MDEC_CT) & 0x7F]);
-        switch (o.YSEL) {
+        X = inst.XSEL ? INPUTS : sign_extend<24>(dsp.TEMP[(inst.TRA + dsp.MDEC_CT) & 0x7F]);
+        switch (inst.YSEL) {
             case 0: Y = FRC_REG; break;
             case 1: Y = static_cast<i32>(static_cast<i16>(dsp.COEF[step])) >> 3; break; // 16-bit reg -> 13-bit signed
             case 2: Y = Y_REG >> 11; break; // bits 23:11
             case 3: Y = (Y_REG >> 4) & 0x0FFF; break; // bits 15:4
         }
-        if (o.YRL) Y_REG = INPUTS;
+        if (inst.YRL) Y_REG = INPUTS;
 
         // shift the PREVIOUS step's accumulator
-        SHIFTED = (o.SHFT == 1 || o.SHFT == 2) ? (ACC << 1) : ACC;
-        if (o.SHFT < 2) SHIFTED = CLAMP(SHIFTED, -0x800000, 0x7FFFFF); // SHFT 0/1: saturate
+        SHIFTED = (inst.SHFT == 1 || inst.SHFT == 2) ? (ACC << 1) : ACC;
+        if (inst.SHFT < 2) SHIFTED = CLAMP(SHIFTED, -0x800000, 0x7FFFFF); // SHFT 0/1: saturate
         else SHIFTED = sign_extend<24>(SHIFTED); // SHFT 2/3: truncate to 24-bit
 
         ACC = static_cast<i32>((static_cast<i64>(X) * static_cast<i64>(Y)) >> 12) + B;
 
-        if (o.TWT) dsp.TEMP[(o.TWA + dsp.MDEC_CT) & 0x7F] = SHIFTED & 0xFFFFFF;
+        if (inst.TWT) dsp.TEMP[(inst.TWA + dsp.MDEC_CT) & 0x7F] = SHIFTED & 0xFFFFFF;
 
-        if (o.FRCL) FRC_REG = (o.SHFT == 3) ? (SHIFTED & 0xFFF) : ((SHIFTED >> 11) & 0x1FFF);
+        if (inst.FRCL) FRC_REG = (inst.SHFT == 3) ? (SHIFTED & 0xFFF) : ((SHIFTED >> 11) & 0x1FFF);
 
-        if (o.MRD || o.MWT) {
-            u32 addr = dsp.MADRS[o.MASA];
-            if (!o.TABLE) addr += dsp.MDEC_CT;
-            if (o.ADREB) addr += ADRS_REG & 0xFFF;
-            if (o.NXADR) addr += 1;
-            addr &= o.TABLE ? 0xFFFFu : ringmask;
+        if (inst.MRD || inst.MWT) {
+            u32 addr = dsp.MADRS[inst.MASA];
+            if (!inst.TABLE) addr += dsp.MDEC_CT;
+            if (inst.ADREB) addr += ADRS_REG & 0xFFF;
+            if (inst.NXADR) addr += 1;
+            addr &= inst.TABLE ? 0xFFFFu : ringmask;
             // word->byte via <<1, wrap to the 2 MB wave RAM.
             addr = ((addr << 1) + regs.RBP) & 0x1FFFFF;
-            if (o.MRD) {
+            if (inst.MRD) {
                 u16 raw = *reinterpret_cast<u16 *>(ram + addr);
-                MEMVAL[(step + 2) & 3] = o.NOFL ? (static_cast<i32>(static_cast<i16>(raw)) << 8) : dsp_fp_to_int(raw);
+                MEMVAL[(step + 2) & 3] = inst.NOFL ? (static_cast<i32>(static_cast<i16>(raw)) << 8) : dsp_fp_to_int(raw);
             }
-            if (o.MWT) *reinterpret_cast<u16 *>(ram + addr) = o.NOFL ? static_cast<u16>(SHIFTED >> 8) : dsp_int_to_fp(SHIFTED);
+            if (inst.MWT) *reinterpret_cast<u16 *>(ram + addr) = inst.NOFL ? static_cast<u16>(SHIFTED >> 8) : dsp_int_to_fp(SHIFTED);
         }
 
-        if (o.ADRL) ADRS_REG = (o.SHFT == 3) ? ((SHIFTED >> 12) & 0xFFF) : (static_cast<u32>(INPUTS >> 16) & 0xFFF);
+        if (inst.ADRL) ADRS_REG = (inst.SHFT == 3) ? ((SHIFTED >> 12) & 0xFFF) : (static_cast<u32>(INPUTS >> 16) & 0xFFF);
 
-        if (o.EWT) dsp.EFREG[o.EWA] = (SHIFTED >> 8) & 0xFFFF;
+        if (inst.EWT) dsp.EFREG[inst.EWA] = (SHIFTED >> 8) & 0xFFFF;
     }
     if (--dsp.MDEC_CT == 0) dsp.MDEC_CT = ringmask + 1;
 }
 
 u64 core::dsp_mpro_hash() const {
-    u64 h = 1469598103934665603ull;
+    u64 hash = 1469598103934665603ull;
     for (u32 i = 0; i < 128; i++) {
-        h ^= dsp.MPRO[i];
-        h *= 1099511628211ull;
+        hash ^= dsp.MPRO[i];
+        hash *= 1099511628211ull;
     }
-    return h;
+    return hash;
 }
 
 void core::compile_dsp() {
@@ -163,179 +163,179 @@ void core::compile_dsp() {
     MIR_type_t i32t = MIR_T_I32;
     MIR_item_t proto_fp2i = MIR_new_proto(ctx, "fp2i", 1, &i32t, 1, MIR_T_I32, "v");
     MIR_item_t proto_i2fp = MIR_new_proto(ctx, "i2fp", 1, &i32t, 1, MIR_T_I32, "v");
-    MIR_item_t fi = MIR_new_func(ctx, "dspjit", 0, nullptr, 1, MIR_T_P, "cpu");
-    MIR_func_t fn = fi->u.func;
-    MIR_reg_t cpu = MIR_reg(ctx, "cpu", fn);
-    auto NR = [&](const char *nm) { return MIR_new_func_reg(ctx, fn, MIR_T_I64, nm); };
-    MIR_reg_t ACC = NR("ACC"), SHF = NR("SHF"), X = NR("X"), Y = NR("Y"), B = NR("B"), IN = NR("IN");
-    MIR_reg_t MV[4] = {NR("MV0"), NR("MV1"), NR("MV2"), NR("MV3")}, FRC = NR("FRC"), YRG = NR("YRG"), ADR = NR("ADR");
-    MIR_reg_t MDEC = NR("MDEC"), RMASK = NR("RMASK"), RBPr = NR("RBPr"), RAMr = NR("RAMr");
-    MIR_reg_t t0 = NR("t0"), t1 = NR("t1"), t2 = NR("t2"), ad = NR("ad"), fnr = NR("fnr"), tem = NR("tem");
-    auto AP = [&](MIR_insn_t i) { MIR_append_insn(ctx, fi, i); };
-    auto R = [&](MIR_reg_t r) { return MIR_new_reg_op(ctx, r); };
-    auto I = [&](int64_t v) { return MIR_new_int_op(ctx, v); };
-    auto MB = [&](MIR_type_t ty, int64_t d, MIR_reg_t b) { return MIR_new_mem_op(ctx, ty, d, b, 0, 1); };
-    auto MI = [&](MIR_type_t ty, MIR_reg_t b, MIR_reg_t idx) { return MIR_new_mem_op(ctx, ty, 0, b, idx, 1); };
-    auto e2 = [&](MIR_insn_code_t c, MIR_op_t a, MIR_op_t b) { AP(MIR_new_insn(ctx, c, a, b)); };
-    auto e3 = [&](MIR_insn_code_t c, MIR_op_t a, MIR_op_t b, MIR_op_t d) { AP(MIR_new_insn(ctx, c, a, b, d)); };
-    auto OFF = [&](const void *p) { return static_cast<int64_t>(static_cast<const char *>(p) - reinterpret_cast<const char *>(this)); };
-    const int64_t oMEMS = OFF(&dsp.MEMS[0]), oTEMP = OFF(&dsp.TEMP[0]), oEFR = OFF(&dsp.EFREG[0]), oMIXS = OFF(&dsp.MIXS[0]),
-        oEXTS = OFF(&dsp.EXTS[0]), oCOEF = OFF(&dsp.COEF[0]), oMADRS = OFF(&dsp.MADRS[0]), oMDEC = OFF(&dsp.MDEC_CT),
-        oRBP = OFF(&regs.RBP), oRBL = OFF(&regs.RBL), oRAM = OFF(&RAM);
-    auto se24 = [&](MIR_reg_t r) {
-        e3(MIR_LSHS,R(r),R(r),I(8));
-        e3(MIR_RSHS,R(r),R(r),I(8));
+    MIR_item_t func_item = MIR_new_func(ctx, "dspjit", 0, nullptr, 1, MIR_T_P, "cpu");
+    MIR_func_t func = func_item->u.func;
+    MIR_reg_t cpu = MIR_reg(ctx, "cpu", func);
+    auto new_reg = [&](const char *name) { return MIR_new_func_reg(ctx, func, MIR_T_I64, name); };
+    MIR_reg_t ACC = new_reg("ACC"), SHF = new_reg("SHF"), X = new_reg("X"), Y = new_reg("Y"), B = new_reg("B"), IN = new_reg("IN");
+    MIR_reg_t MV[4] = {new_reg("MV0"), new_reg("MV1"), new_reg("MV2"), new_reg("MV3")}, FRC = new_reg("FRC"), YRG = new_reg("YRG"), ADR = new_reg("ADR");
+    MIR_reg_t MDEC = new_reg("MDEC"), RMASK = new_reg("RMASK"), RBPr = new_reg("RBPr"), RAMr = new_reg("RAMr");
+    MIR_reg_t tmp0 = new_reg("t0"), tmp1 = new_reg("t1"), tmp2 = new_reg("t2"), mem_addr = new_reg("ad"), call_target = new_reg("fnr"), temp_value = new_reg("tem");
+    auto append = [&](MIR_insn_t i) { MIR_append_insn(ctx, func_item, i); };
+    auto reg_op = [&](MIR_reg_t r) { return MIR_new_reg_op(ctx, r); };
+    auto int_op = [&](int64_t v) { return MIR_new_int_op(ctx, v); };
+    auto mem_disp = [&](MIR_type_t ty, int64_t d, MIR_reg_t b) { return MIR_new_mem_op(ctx, ty, d, b, 0, 1); };
+    auto mem_index = [&](MIR_type_t ty, MIR_reg_t b, MIR_reg_t idx) { return MIR_new_mem_op(ctx, ty, 0, b, idx, 1); };
+    auto emit2 = [&](MIR_insn_code_t c, MIR_op_t a, MIR_op_t b) { append(MIR_new_insn(ctx, c, a, b)); };
+    auto emit3 = [&](MIR_insn_code_t c, MIR_op_t a, MIR_op_t b, MIR_op_t d) { append(MIR_new_insn(ctx, c, a, b, d)); };
+    auto field_off = [&](const void *p) { return static_cast<int64_t>(static_cast<const char *>(p) - reinterpret_cast<const char *>(this)); };
+    const int64_t oMEMS = field_off(&dsp.MEMS[0]), oTEMP = field_off(&dsp.TEMP[0]), oEFR = field_off(&dsp.EFREG[0]), oMIXS = field_off(&dsp.MIXS[0]),
+        oEXTS = field_off(&dsp.EXTS[0]), oCOEF = field_off(&dsp.COEF[0]), oMADRS = field_off(&dsp.MADRS[0]), oMDEC = field_off(&dsp.MDEC_CT),
+        oRBP = field_off(&regs.RBP), oRBL = field_off(&regs.RBL), oRAM = field_off(&RAM);
+    auto sign_extend24 = [&](MIR_reg_t r) {
+        emit3(MIR_LSHS,reg_op(r),reg_op(r),int_op(8));
+        emit3(MIR_RSHS,reg_op(r),reg_op(r),int_op(8));
     };
 
-    e2(MIR_MOV, R(RAMr), MB(MIR_T_P, oRAM, cpu));
-    e2(MIR_MOV, R(MDEC), MB(MIR_T_U32, oMDEC, cpu));
-    e2(MIR_MOV, R(t0), MB(MIR_T_U32, oRBL, cpu));
-    e3(MIR_ANDS, R(t0), R(t0), I(3));
-    e2(MIR_MOV, R(RMASK), I(0x2000));
-    e3(MIR_LSHS, R(RMASK), R(RMASK), R(t0));
-    e3(MIR_SUBS, R(RMASK), R(RMASK), I(1));
-    e2(MIR_MOV, R(RBPr), MB(MIR_T_U32, oRBP, cpu));
-    for (MIR_reg_t r : {ACC, SHF, X, Y, B, IN, MV[0], MV[1], MV[2], MV[3], FRC, YRG, ADR}) e2(MIR_MOV, R(r), I(0));
+    emit2(MIR_MOV, reg_op(RAMr), mem_disp(MIR_T_P, oRAM, cpu));
+    emit2(MIR_MOV, reg_op(MDEC), mem_disp(MIR_T_U32, oMDEC, cpu));
+    emit2(MIR_MOV, reg_op(tmp0), mem_disp(MIR_T_U32, oRBL, cpu));
+    emit3(MIR_ANDS, reg_op(tmp0), reg_op(tmp0), int_op(3));
+    emit2(MIR_MOV, reg_op(RMASK), int_op(0x2000));
+    emit3(MIR_LSHS, reg_op(RMASK), reg_op(RMASK), reg_op(tmp0));
+    emit3(MIR_SUBS, reg_op(RMASK), reg_op(RMASK), int_op(1));
+    emit2(MIR_MOV, reg_op(RBPr), mem_disp(MIR_T_U32, oRBP, cpu));
+    for (MIR_reg_t r : {ACC, SHF, X, Y, B, IN, MV[0], MV[1], MV[2], MV[3], FRC, YRG, ADR}) emit2(MIR_MOV, reg_op(r), int_op(0));
 
     for (u32 k = 0; k < 128; k++) {
-        const auto &o = dsp.op[k];
-        bool need_temp = (!o.ZERO && !o.BSEL) || !o.XSEL;
+        const auto &inst = dsp.op[k];
+        bool need_temp = (!inst.ZERO && !inst.BSEL) || !inst.XSEL;
         if (need_temp) {
-            e3(MIR_ADDS, R(ad), R(MDEC), I(o.TRA));
-            e3(MIR_ANDS, R(ad), R(ad), I(0x7F));
-            e3(MIR_LSHS, R(ad), R(ad), I(2));
-            e3(MIR_ADD, R(ad), R(ad), I(oTEMP));
-            e2(MIR_MOV, R(tem), MI(MIR_T_U32, cpu, ad));
-            se24(tem);
+            emit3(MIR_ADDS, reg_op(mem_addr), reg_op(MDEC), int_op(inst.TRA));
+            emit3(MIR_ANDS, reg_op(mem_addr), reg_op(mem_addr), int_op(0x7F));
+            emit3(MIR_LSHS, reg_op(mem_addr), reg_op(mem_addr), int_op(2));
+            emit3(MIR_ADD, reg_op(mem_addr), reg_op(mem_addr), int_op(oTEMP));
+            emit2(MIR_MOV, reg_op(temp_value), mem_index(MIR_T_U32, cpu, mem_addr));
+            sign_extend24(temp_value);
         }
 
-        if (o.IRA < 0x20) {
-            e2(MIR_MOV, R(IN), MB(MIR_T_U32, oMEMS + o.IRA * 4, cpu));
-            se24(IN);
-        } else if (o.IRA < 0x30) {
-            e2(MIR_MOV, R(IN), MB(MIR_T_U32, oMIXS + (o.IRA - 0x20) * 4, cpu));
-            e3(MIR_LSHS, R(IN), R(IN), I(4));
-            se24(IN);
-        } else if (o.IRA < 0x32) {
-            e2(MIR_MOV, R(IN), MB(MIR_T_I16, oEXTS + (o.IRA - 0x30) * 4, cpu));
-            e3(MIR_LSHS, R(IN), R(IN), I(8));
-        } else e2(MIR_MOV, R(IN), I(0));
-        if (o.IWT) {
-            e3(MIR_ANDS, R(t0), R(MV[k & 3]), I(0xFFFFFF));
-            e2(MIR_MOV, MB(MIR_T_U32, oMEMS + o.IWA * 4, cpu), R(t0));
+        if (inst.IRA < 0x20) {
+            emit2(MIR_MOV, reg_op(IN), mem_disp(MIR_T_U32, oMEMS + inst.IRA * 4, cpu));
+            sign_extend24(IN);
+        } else if (inst.IRA < 0x30) {
+            emit2(MIR_MOV, reg_op(IN), mem_disp(MIR_T_U32, oMIXS + (inst.IRA - 0x20) * 4, cpu));
+            emit3(MIR_LSHS, reg_op(IN), reg_op(IN), int_op(4));
+            sign_extend24(IN);
+        } else if (inst.IRA < 0x32) {
+            emit2(MIR_MOV, reg_op(IN), mem_disp(MIR_T_I16, oEXTS + (inst.IRA - 0x30) * 4, cpu));
+            emit3(MIR_LSHS, reg_op(IN), reg_op(IN), int_op(8));
+        } else emit2(MIR_MOV, reg_op(IN), int_op(0));
+        if (inst.IWT) {
+            emit3(MIR_ANDS, reg_op(tmp0), reg_op(MV[k & 3]), int_op(0xFFFFFF));
+            emit2(MIR_MOV, mem_disp(MIR_T_U32, oMEMS + inst.IWA * 4, cpu), reg_op(tmp0));
         }
-        if (o.ZERO) e2(MIR_MOV, R(B), I(0));
+        if (inst.ZERO) emit2(MIR_MOV, reg_op(B), int_op(0));
         else {
-            if (o.BSEL) e2(MIR_MOV, R(B), R(ACC));
-            else e2(MIR_MOV, R(B), R(tem));
-            if (o.NEGB) e2(MIR_NEGS, R(B), R(B));
+            if (inst.BSEL) emit2(MIR_MOV, reg_op(B), reg_op(ACC));
+            else emit2(MIR_MOV, reg_op(B), reg_op(temp_value));
+            if (inst.NEGB) emit2(MIR_NEGS, reg_op(B), reg_op(B));
         }
-        if (o.XSEL) e2(MIR_MOV, R(X), R(IN));
-        else e2(MIR_MOV, R(X), R(tem));
-        switch (o.YSEL) {
-            case 0: e2(MIR_MOV, R(Y), R(FRC)); break;
-            case 1: e2(MIR_MOV, R(Y), MB(MIR_T_I16, oCOEF + k * 2, cpu)); e3(MIR_RSHS, R(Y), R(Y), I(3)); break;
-            case 2: e3(MIR_RSHS, R(Y), R(YRG), I(11)); break;
-            case 3: e3(MIR_RSHS, R(Y), R(YRG), I(4)); e3(MIR_ANDS, R(Y), R(Y), I(0xFFF)); break;
+        if (inst.XSEL) emit2(MIR_MOV, reg_op(X), reg_op(IN));
+        else emit2(MIR_MOV, reg_op(X), reg_op(temp_value));
+        switch (inst.YSEL) {
+            case 0: emit2(MIR_MOV, reg_op(Y), reg_op(FRC)); break;
+            case 1: emit2(MIR_MOV, reg_op(Y), mem_disp(MIR_T_I16, oCOEF + k * 2, cpu)); emit3(MIR_RSHS, reg_op(Y), reg_op(Y), int_op(3)); break;
+            case 2: emit3(MIR_RSHS, reg_op(Y), reg_op(YRG), int_op(11)); break;
+            case 3: emit3(MIR_RSHS, reg_op(Y), reg_op(YRG), int_op(4)); emit3(MIR_ANDS, reg_op(Y), reg_op(Y), int_op(0xFFF)); break;
         }
-        if (o.YRL) e2(MIR_MOV, R(YRG), R(IN));
+        if (inst.YRL) emit2(MIR_MOV, reg_op(YRG), reg_op(IN));
         // SHIFTED from the OLD ACC, before ACC updates
-        if (o.SHFT == 1 || o.SHFT == 2) e3(MIR_LSHS, R(SHF), R(ACC), I(1));
-        else e2(MIR_MOV, R(SHF), R(ACC));
-        if (o.SHFT < 2) {
+        if (inst.SHFT == 1 || inst.SHFT == 2) emit3(MIR_LSHS, reg_op(SHF), reg_op(ACC), int_op(1));
+        else emit2(MIR_MOV, reg_op(SHF), reg_op(ACC));
+        if (inst.SHFT < 2) {
             MIR_label_t Lhi = MIR_new_label(ctx), Llo = MIR_new_label(ctx);
-            AP(MIR_new_insn(ctx, MIR_BLES, MIR_new_label_op(ctx, Lhi), R(SHF), I(0x7FFFFF)));
-            e2(MIR_MOV, R(SHF), I(0x7FFFFF));
-            AP(Lhi);
-            AP(MIR_new_insn(ctx, MIR_BGES, MIR_new_label_op(ctx, Llo), R(SHF), I(-0x800000)));
-            e2(MIR_MOV, R(SHF), I(-0x800000));
-            AP(Llo);
-        } else se24(SHF);
-        e2(MIR_EXT32, R(t0), R(X));
-        e2(MIR_EXT32, R(t1), R(Y));
-        e3(MIR_MUL, R(t0), R(t0), R(t1));
-        e3(MIR_RSH, R(t0), R(t0), I(12));
-        e3(MIR_ADDS, R(ACC), R(t0), R(B));
-        if (o.TWT) {
-            e3(MIR_ADDS, R(ad), R(MDEC), I(o.TWA));
-            e3(MIR_ANDS, R(ad), R(ad), I(0x7F));
-            e3(MIR_LSHS, R(ad), R(ad), I(2));
-            e3(MIR_ADD, R(ad), R(ad), I(oTEMP));
-            e3(MIR_ANDS, R(t0), R(SHF), I(0xFFFFFF));
-            e2(MIR_MOV, MI(MIR_T_U32, cpu, ad), R(t0));
+            append(MIR_new_insn(ctx, MIR_BLES, MIR_new_label_op(ctx, Lhi), reg_op(SHF), int_op(0x7FFFFF)));
+            emit2(MIR_MOV, reg_op(SHF), int_op(0x7FFFFF));
+            append(Lhi);
+            append(MIR_new_insn(ctx, MIR_BGES, MIR_new_label_op(ctx, Llo), reg_op(SHF), int_op(-0x800000)));
+            emit2(MIR_MOV, reg_op(SHF), int_op(-0x800000));
+            append(Llo);
+        } else sign_extend24(SHF);
+        emit2(MIR_EXT32, reg_op(tmp0), reg_op(X));
+        emit2(MIR_EXT32, reg_op(tmp1), reg_op(Y));
+        emit3(MIR_MUL, reg_op(tmp0), reg_op(tmp0), reg_op(tmp1));
+        emit3(MIR_RSH, reg_op(tmp0), reg_op(tmp0), int_op(12));
+        emit3(MIR_ADDS, reg_op(ACC), reg_op(tmp0), reg_op(B));
+        if (inst.TWT) {
+            emit3(MIR_ADDS, reg_op(mem_addr), reg_op(MDEC), int_op(inst.TWA));
+            emit3(MIR_ANDS, reg_op(mem_addr), reg_op(mem_addr), int_op(0x7F));
+            emit3(MIR_LSHS, reg_op(mem_addr), reg_op(mem_addr), int_op(2));
+            emit3(MIR_ADD, reg_op(mem_addr), reg_op(mem_addr), int_op(oTEMP));
+            emit3(MIR_ANDS, reg_op(tmp0), reg_op(SHF), int_op(0xFFFFFF));
+            emit2(MIR_MOV, mem_index(MIR_T_U32, cpu, mem_addr), reg_op(tmp0));
         }
-        if (o.FRCL) {
-            if (o.SHFT == 3) {
-                e3(MIR_ANDS, R(FRC), R(SHF), I(0xFFF));
+        if (inst.FRCL) {
+            if (inst.SHFT == 3) {
+                emit3(MIR_ANDS, reg_op(FRC), reg_op(SHF), int_op(0xFFF));
             } else {
-                e3(MIR_RSHS, R(FRC), R(SHF), I(11));
-                e3(MIR_ANDS, R(FRC), R(FRC), I(0x1FFF));
+                emit3(MIR_RSHS, reg_op(FRC), reg_op(SHF), int_op(11));
+                emit3(MIR_ANDS, reg_op(FRC), reg_op(FRC), int_op(0x1FFF));
             }
         }
-        if (o.MRD || o.MWT) {
-            e2(MIR_MOV, R(ad), MB(MIR_T_U32, oMADRS + o.MASA * 4, cpu));
-            if (!o.TABLE) e3(MIR_ADDS, R(ad), R(ad), R(MDEC));
-            if (o.ADREB) {
-                e3(MIR_ANDS, R(t0), R(ADR), I(0xFFF));
-                e3(MIR_ADDS, R(ad), R(ad), R(t0));
+        if (inst.MRD || inst.MWT) {
+            emit2(MIR_MOV, reg_op(mem_addr), mem_disp(MIR_T_U32, oMADRS + inst.MASA * 4, cpu));
+            if (!inst.TABLE) emit3(MIR_ADDS, reg_op(mem_addr), reg_op(mem_addr), reg_op(MDEC));
+            if (inst.ADREB) {
+                emit3(MIR_ANDS, reg_op(tmp0), reg_op(ADR), int_op(0xFFF));
+                emit3(MIR_ADDS, reg_op(mem_addr), reg_op(mem_addr), reg_op(tmp0));
             }
-            if (o.NXADR) e3(MIR_ADDS, R(ad), R(ad), I(1));
-            e3(MIR_ANDS, R(ad), R(ad), I(o.TABLE ? 0xFFFF : 0)); // TABLE: &0xFFFF else &ringmask
-            if (!o.TABLE) e3(MIR_ANDS, R(ad), R(ad), R(RMASK));
-            e3(MIR_LSHS, R(ad), R(ad), I(1));
-            e3(MIR_ADDS, R(ad), R(ad), R(RBPr));
-            e3(MIR_ANDS, R(ad), R(ad), I(0x1FFFFF));
-            if (o.MRD) {
-                e2(MIR_MOV, R(t1), MI(MIR_T_U16, RAMr, ad));
-                if (o.NOFL) {
-                    e3(MIR_LSHS, R(t1), R(t1), I(16));
-                    e3(MIR_RSHS, R(t1), R(t1), I(16));
-                    e3(MIR_LSHS, R(t1), R(t1), I(8));
-                    e2(MIR_MOV, R(MV[(k + 2) & 3]), R(t1));
+            if (inst.NXADR) emit3(MIR_ADDS, reg_op(mem_addr), reg_op(mem_addr), int_op(1));
+            emit3(MIR_ANDS, reg_op(mem_addr), reg_op(mem_addr), int_op(inst.TABLE ? 0xFFFF : 0)); // TABLE: &0xFFFF else &ringmask
+            if (!inst.TABLE) emit3(MIR_ANDS, reg_op(mem_addr), reg_op(mem_addr), reg_op(RMASK));
+            emit3(MIR_LSHS, reg_op(mem_addr), reg_op(mem_addr), int_op(1));
+            emit3(MIR_ADDS, reg_op(mem_addr), reg_op(mem_addr), reg_op(RBPr));
+            emit3(MIR_ANDS, reg_op(mem_addr), reg_op(mem_addr), int_op(0x1FFFFF));
+            if (inst.MRD) {
+                emit2(MIR_MOV, reg_op(tmp1), mem_index(MIR_T_U16, RAMr, mem_addr));
+                if (inst.NOFL) {
+                    emit3(MIR_LSHS, reg_op(tmp1), reg_op(tmp1), int_op(16));
+                    emit3(MIR_RSHS, reg_op(tmp1), reg_op(tmp1), int_op(16));
+                    emit3(MIR_LSHS, reg_op(tmp1), reg_op(tmp1), int_op(8));
+                    emit2(MIR_MOV, reg_op(MV[(k + 2) & 3]), reg_op(tmp1));
                 } else {
-                    e2(MIR_MOV, R(fnr), I(static_cast<int64_t>(reinterpret_cast<intptr_t>(&dsp_fp_to_int))));
-                    AP(MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_fp2i), R(fnr), R(t0), R(t1)));
-                    e2(MIR_MOV, R(MV[(k + 2) & 3]), R(t0));
+                    emit2(MIR_MOV, reg_op(call_target), int_op(static_cast<int64_t>(reinterpret_cast<intptr_t>(&dsp_fp_to_int))));
+                    append(MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_fp2i), reg_op(call_target), reg_op(tmp0), reg_op(tmp1)));
+                    emit2(MIR_MOV, reg_op(MV[(k + 2) & 3]), reg_op(tmp0));
                 }
             }
-            if (o.MWT) {
-                if (o.NOFL) { e3(MIR_RSHS, R(t0), R(SHF), I(8)); }
+            if (inst.MWT) {
+                if (inst.NOFL) { emit3(MIR_RSHS, reg_op(tmp0), reg_op(SHF), int_op(8)); }
                 else {
-                    e2(MIR_MOV, R(fnr), I(static_cast<int64_t>(reinterpret_cast<intptr_t>(&dsp_int_to_fp))));
-                    AP(MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_i2fp), R(fnr), R(t0), R(SHF)));
+                    emit2(MIR_MOV, reg_op(call_target), int_op(static_cast<int64_t>(reinterpret_cast<intptr_t>(&dsp_int_to_fp))));
+                    append(MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_i2fp), reg_op(call_target), reg_op(tmp0), reg_op(SHF)));
                 }
-                e2(MIR_MOV, MI(MIR_T_U16, RAMr, ad), R(t0)); }
+                emit2(MIR_MOV, mem_index(MIR_T_U16, RAMr, mem_addr), reg_op(tmp0)); }
         }
-        if (o.ADRL) {
-            if (o.SHFT == 3) {
-                e3(MIR_RSHS, R(ADR), R(SHF), I(12));
-                e3(MIR_ANDS, R(ADR), R(ADR), I(0xFFF));
+        if (inst.ADRL) {
+            if (inst.SHFT == 3) {
+                emit3(MIR_RSHS, reg_op(ADR), reg_op(SHF), int_op(12));
+                emit3(MIR_ANDS, reg_op(ADR), reg_op(ADR), int_op(0xFFF));
             } else {
-                e3(MIR_URSHS, R(ADR), R(IN), I(16));
-                e3(MIR_ANDS, R(ADR), R(ADR), I(0xFFF));
+                emit3(MIR_URSHS, reg_op(ADR), reg_op(IN), int_op(16));
+                emit3(MIR_ANDS, reg_op(ADR), reg_op(ADR), int_op(0xFFF));
             }
         }
-        if (o.EWT) {
-            e3(MIR_RSHS, R(t0), R(SHF), I(8));
-            e3(MIR_ANDS, R(t0), R(t0), I(0xFFFF));
-            e2(MIR_MOV, MB(MIR_T_U32, oEFR + o.EWA * 4, cpu), R(t0));
+        if (inst.EWT) {
+            emit3(MIR_RSHS, reg_op(tmp0), reg_op(SHF), int_op(8));
+            emit3(MIR_ANDS, reg_op(tmp0), reg_op(tmp0), int_op(0xFFFF));
+            emit2(MIR_MOV, mem_disp(MIR_T_U32, oEFR + inst.EWA * 4, cpu), reg_op(tmp0));
         }
     }
-    e3(MIR_SUBS, R(MDEC), R(MDEC), I(1));
+    emit3(MIR_SUBS, reg_op(MDEC), reg_op(MDEC), int_op(1));
     {
         MIR_label_t Lnz = MIR_new_label(ctx);
-        AP(MIR_new_insn(ctx, MIR_BNES, MIR_new_label_op(ctx, Lnz), R(MDEC), I(0)));
-        e3(MIR_ADDS, R(MDEC), R(RMASK), I(1));
-        AP(Lnz);
+        append(MIR_new_insn(ctx, MIR_BNES, MIR_new_label_op(ctx, Lnz), reg_op(MDEC), int_op(0)));
+        emit3(MIR_ADDS, reg_op(MDEC), reg_op(RMASK), int_op(1));
+        append(Lnz);
     }
-    e2(MIR_MOV, MB(MIR_T_U32, oMDEC, cpu), R(MDEC));
-    AP(MIR_new_ret_insn(ctx, 0));
+    emit2(MIR_MOV, mem_disp(MIR_T_U32, oMDEC, cpu), reg_op(MDEC));
+    append(MIR_new_ret_insn(ctx, 0));
 
     MIR_finish_func(ctx);
     MIR_finish_module(ctx);
     MIR_load_module(ctx, mod);
     MIR_link(ctx, MIR_set_gen_interface, nullptr);
-    dsp.jit = reinterpret_cast<void (*)(core *)>(MIR_gen(ctx, fi));
+    dsp.jit = reinterpret_cast<void (*)(core *)>(MIR_gen(ctx, func_item));
 #endif
 }
 
