@@ -485,6 +485,9 @@ struct core final : jsm_system {
     void get_framevars(framevars &out) override;
     u32 finish_frame() override;
     void end_frame();
+    u64 frame_end_scanout_starts{};
+    void break_on_flip();
+    void setup_debugger_interface(debugger_interface &dbgr) override;
     std::mutex *frame_input_mutex{};
     std::function<void(bool latched)> input_latched;
     void latch_input();

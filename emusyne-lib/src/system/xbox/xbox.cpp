@@ -3,6 +3,7 @@
 #include "component/cpu/dsp56300/jit.h"
 #include "component/cpu/x86/host_mmu/cpu.h"
 #include "component/cpu/x86/native/para/para_execution.h"
+#include "helpers/debug.h"
 #include "helpers/ram_write_log.h"
 #include "helpers/stall_watch.h"
 #include "helpers/work_pool.h"
@@ -612,7 +613,21 @@ void core::end_frame() {
         diagnostics.watch_kernel_launches();
         diagnostics.watch_stuck_guest();
     }
+    break_on_flip();
     jsm::stall::left_frame();
+}
+
+void core::break_on_flip() {
+    const bool flipped = gpu.scanout_starts != frame_end_scanout_starts;
+    frame_end_scanout_starts = gpu.scanout_starts;
+    if (flipped && ::dbg.break_on_render) {
+        ::dbg.break_on_render = false;
+        ::dbg.do_break = true;
+    }
+}
+
+void core::setup_debugger_interface(debugger_interface &dbgr) {
+    dbgr.supports_step_render = true;
 }
 
 void core::latch_input() {
