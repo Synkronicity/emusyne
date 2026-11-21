@@ -101,14 +101,14 @@ bool SMBUS::write(u16 port, u8 width, u32 value) {
 
 void SMBUS::complete(u64 now) {
     if (!io.pending || now < io.due) return;
-    const auto &r = io.request;
-    const u8 slave = r.address >> 1;
-    if (slave == 0x10 && r.type == 2) {
-        u8 data = r.data;
+    const auto &request = io.request;
+    const u8 slave = request.address >> 1;
+    if (slave == smc_address && request.type == 2) {
+        u8 data = request.data;
         smc.tray_state = smc.tray_open ? SMC::core::tray_opened :
             bus->ata.optical.present() ? SMC::core::tray_loaded : SMC::core::tray_empty;
-        if (smc.transfer(r.address & 1, r.command, data)) {
-            if (r.address & 1) io.data = (io.data & 0xff00) | data;
+        if (smc.transfer(request.address & 1, request.command, data)) {
+            if (request.address & 1) io.data = (io.data & 0xff00) | data;
             io.pending = false;
             io.status = (io.status & ~8u) | 0x10;
             io.completed_at = now;
@@ -121,9 +121,9 @@ void SMBUS::complete(u64 now) {
             return;
         }
     }
-    if (slave == 0x45 && r.type == 2) {
-        if (r.address & 1) io.data = (io.data & 0xff00) | encoder.registers[r.command];
-        else encoder.registers[r.command] = r.data;
+    if (slave == encoder_address && request.type == 2) {
+        if (request.address & 1) io.data = (io.data & 0xff00) | encoder.registers[request.command];
+        else encoder.registers[request.command] = request.data;
         io.pending = false;
         io.status = (io.status & ~8u) | 0x10;
         io.completed_at = now;
@@ -131,12 +131,12 @@ void SMBUS::complete(u64 now) {
         update_interrupt();
         return;
     }
-    if (slave == 0x54) {
-        u16 data = r.data;
-        const auto result = eeprom.transfer(r.address & 1, r.type, r.command, data, io.address_at, io.due);
+    if (slave == eeprom_address) {
+        u16 data = request.data;
+        const auto result = eeprom.transfer(request.address & 1, request.type, request.command, data, io.address_at, io.due);
         bus->publish_eeprom();
         if (result != eeprom_device::result::unavailable) {
-            if ((r.address & 1) && result == eeprom_device::result::ack) io.data = data;
+            if ((request.address & 1) && result == eeprom_device::result::ack) io.data = data;
             io.pending = false;
             io.status = (io.status & ~8u) | (result == eeprom_device::result::ack ? 0x10 : 4);
             io.completed_at = now;
@@ -146,9 +146,9 @@ void SMBUS::complete(u64 now) {
         }
     }
     // These components exist on this board.
-    if (slave == 0x10 || slave == 0x4c || slave == 0x54) {
-        std::printf("SMC-DIAG slave=%02x type=%u rw=%u cmd=%02x data=%02x port=%04x\n", slave, r.type, r.address & 1, r.command, r.data, r.port);
-        bus->fail(access_kind::device_transfer, r.port, 8 | r.type, 1);
+    if (slave == smc_address || slave == thermal_address || slave == eeprom_address) {
+        std::printf("SMC-DIAG slave=%02x type=%u rw=%u cmd=%02x data=%02x port=%04x\n", slave, request.type, request.address & 1, request.command, request.data, request.port);
+        bus->fail(access_kind::device_transfer, request.port, 8 | request.type, 1);
         return;
     }
     io.pending = false;

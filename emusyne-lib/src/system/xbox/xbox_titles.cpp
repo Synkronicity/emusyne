@@ -434,7 +434,7 @@ void core::set_disc_title(const title_info &title) {
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "");
-    if (!frames && !cpu_ticks) apply_console_options();
+    if (before_first_frame()) apply_console_options();
 }
 
 // A title that paces its own flips: its vblank handler reads its variable before each vblank. Left alone unless it

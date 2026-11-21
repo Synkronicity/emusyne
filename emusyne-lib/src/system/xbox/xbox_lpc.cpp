@@ -12,9 +12,9 @@ LPC::LPC(core *parent) : bus(parent) {
 
 void LPC::update_intr() {
     pic[0].raise(2, pic[1].pending() != 0);
-    const bool was = bus->cpu.pin_INTR;
+    const bool intr_was_high = bus->cpu.pin_INTR;
     bus->cpu.pin_INTR = pic[0].pending() != 0;
-    if (!was && bus->cpu.pin_INTR) bus->cpu.request_pending_interrupt_boundary();
+    if (!intr_was_high && bus->cpu.pin_INTR) bus->cpu.request_pending_interrupt_boundary();
 }
 
 void LPC::set_irq(u8 irq, bool asserted) {

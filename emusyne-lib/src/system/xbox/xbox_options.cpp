@@ -19,7 +19,7 @@ void core::option_changed(const char *key, i32 value) {
         cpu_cycles_request.store(value, std::memory_order_release);
     if (!std::strcmp(key, "xbox_dsp_emulation") && value >= 0 && value <= 1) {
         dsp_off_request.store(value == 0, std::memory_order_relaxed);
-        if (!frames && !cpu_ticks) dsps_off = value == 0;
+        if (before_first_frame()) dsps_off = value == 0;
     }
     if (!std::strcmp(key, "xbox_network") && value >= 0 && value <= 2)
         network_request.store(value, std::memory_order_release);
@@ -27,7 +27,7 @@ void core::option_changed(const char *key, i32 value) {
         drive_timing_option = static_cast<drive_timing>(value);
         drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     }
-    if (!std::strcmp(key, "xbox_cpu") && value >= 0 && value <= 1 && !frames && !cpu_ticks) {
+    if (!std::strcmp(key, "xbox_cpu") && value >= 0 && value <= 1 && before_first_frame()) {
         auto execution = cpu.execution_configuration();
         if (execution.native != (value == 0)) {
             execution.native = value == 0;
@@ -52,7 +52,7 @@ void core::option_changed(const char *key, i32 value) {
         av_pack = packs[value];
         console_setting = true;
     }
-    if (console_setting && !frames && !cpu_ticks) {
+    if (console_setting && before_first_frame()) {
         smbus.smc.av_pins = av_pack;
         apply_console_options();
     }

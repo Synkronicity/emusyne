@@ -80,8 +80,8 @@ void core::update_usb_irq(u8 unit) {
 static u32 io_access_ns(u16 port, u8 width, bool write) {
     const u32 end = u32{port} + width;
     const auto overlap = [&](u32 first, u32 last) {
-        const u32 a = std::max<u32>(port, first), b = std::min(end, last);
-        return b > a ? b - a : 0u;
+        const u32 from = std::max<u32>(port, first), to = std::min(end, last);
+        return to > from ? to - from : 0u;
     };
     const u32 legacy = overlap(0x40, 0x44) + overlap(0x61, 0x62) + overlap(0x70, 0x72);
     if (legacy) return 960 * legacy;
@@ -180,16 +180,16 @@ u32 core::read_memory(u32 address, u8 width) {
         }
     }
     {
-        const u32 a = ram_backing_address(address);
-        if (a < ram_size) settle_pending_ram(a, width, false);
+        const u32 backing = ram_backing_address(address);
+        if (backing < ram_size) settle_pending_ram(backing, width, false);
     }
     for (u32 i = 0; i < width; ++i) {
-        const u32 a = ram_backing_address(address + i);
+        const u32 backing = ram_backing_address(address + i);
         u8 byte;
-        if (a < ram_size) byte = ram_data()[a];
-        else if (a < dram_window_size) byte = absent_ram_byte;
-        else if (firmware_ready && mcpx_visible && a >= 0xfffffe00) byte = mcpx[a - 0xfffffe00];
-        else if (firmware_ready && a >= 0xff000000) byte = flash[a & (flash.size() - 1)];
+        if (backing < ram_size) byte = ram_data()[backing];
+        else if (backing < dram_window_size) byte = absent_ram_byte;
+        else if (firmware_ready && mcpx_visible && backing >= 0xfffffe00) byte = mcpx[backing - 0xfffffe00];
+        else if (firmware_ready && backing >= 0xff000000) byte = flash[backing & (flash.size() - 1)];
         else {
             fail(access_kind::memory_read, address, 0, width);
             byte = 0xff;
@@ -270,17 +270,17 @@ void core::write_memory(u32 address, u32 value, u8 width) {
         }
     }
     {
-        const u32 a = ram_backing_address(address);
-        if (a < ram_size) settle_pending_ram(a, width, true);
+        const u32 backing = ram_backing_address(address);
+        if (backing < ram_size) settle_pending_ram(backing, width, true);
     }
     for (u32 i = 0; i < width; ++i) {
-        const u32 a = ram_backing_address(address + i);
-        if (a < ram_size) {
+        const u32 backing = ram_backing_address(address + i);
+        if (backing < ram_size) {
             const u8 byte = static_cast<u8>(value >> (i * 8));
-            if (a != address + i) device_write(a, &byte, 1);
-            else ram_data()[a] = byte;
+            if (backing != address + i) device_write(backing, &byte, 1);
+            else ram_data()[backing] = byte;
         }
-        else if (a < dram_window_size) continue; // no chip owns this bank
+        else if (backing < dram_window_size) continue; // no chip owns this bank
         else {
             fail(access_kind::memory_write, address, value, width);
             return;

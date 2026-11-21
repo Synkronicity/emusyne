@@ -120,10 +120,10 @@ void core::configure_cpu(const system_config &config) {
     cpu.set_fast_ram_hole(0, 0);
     cpu.apic_present = true;
     cpu.apic_base_changed = [](void *p, u32) {
-        auto &b = *static_cast<core *>(p);
+        auto &board = *static_cast<core *>(p);
         // The reset APIC page is outside RAM.
-        if (b.cpu.apic_base.enabled() && (b.cpu.apic_base.value & 0xfffff000) != 0xfee00000)
-            b.fail(access_kind::cpu_config, 0x1b, b.cpu.apic_base.value, 8);
+        if (board.cpu.apic_base.enabled() && (board.cpu.apic_base.value & 0xfffff000) != 0xfee00000)
+            board.fail(access_kind::cpu_config, 0x1b, board.cpu.apic_base.value, 8);
     };
     if (console_diagnostics)
         cpu.guest_exception = [](void *p, u8 vector, i32 err, u32 eip, u32 cr2) {
@@ -226,15 +226,15 @@ core::~core() {
 #endif
 }
 
-static X86::host_mmu::memory_layout alias_layout(core &b) {
-    X86::host_mmu::memory_layout layout{static_cast<u32>(b.ram_size)};
-    layout.settle_context = &b;
+static X86::host_mmu::memory_layout alias_layout(core &board) {
+    X86::host_mmu::memory_layout layout{static_cast<u32>(board.ram_size)};
+    layout.settle_context = &board;
     layout.settle_pending = [](void *context, u32 physical, u32 bytes, bool write) {
         return static_cast<core *>(context)->settle_pending_ram(physical, bytes, write);
     };
     layout.pending = [](void *context, u32 physical, bool write) {
-        const auto &b = *static_cast<core *>(context);
-        return write ? b.cpu.pending_ram(physical & ~0xFFFu, 0x1000u) : b.pending_read(physical & ~0xFFFu, 0x1000u);
+        const auto &board = *static_cast<core *>(context);
+        return write ? board.cpu.pending_ram(physical & ~0xFFFu, 0x1000u) : board.pending_read(physical & ~0xFFFu, 0x1000u);
     };
     return layout;
 }
@@ -248,8 +248,8 @@ bool core::install_aperture() {
     client.fault = [](void *p, u32 linear, bool write, const u64 *gprs, u64 pc,
                       const u64 *simd, u64 *resume, bool overrun,
                       const u64 *host_flags, const void *host_fxsave) {
-        auto &b = *static_cast<core *>(p);
-        return fm::repair_fault(b.cpu, alias_layout(b), linear, write,
+        auto &board = *static_cast<core *>(p);
+        return fm::repair_fault(board.cpu, alias_layout(board), linear, write,
                                 gprs, pc, simd, resume, overrun, host_flags, host_fxsave);
     };
     u8 *read{}, *write{};
@@ -284,8 +284,8 @@ bool core::install_aperture() {
     cpu.host_mmu_code_page = [](void *, u32 physical) { fm::protect_code_page(physical); };
     cpu.host_mmu_track_page_table = [](void *, u32 physical, u32 code) { return fm::watch_fetch_a_page(physical, code); };
     cpu.host_mmu_map = [](void *p, u32 linear, u32 physical, bool write) {
-        auto &b = *static_cast<core *>(p);
-        return fm::prepare_alias(b.cpu, alias_layout(b), linear, physical, write);
+        auto &board = *static_cast<core *>(p);
+        return fm::prepare_alias(board.cpu, alias_layout(board), linear, physical, write);
     };
 #if defined(PC_CI_NATIVE_HOST_DISPATCH)
     cpu.host_dispatch_publish = [](void *, u8 bank, u32 linear, u32 physical,

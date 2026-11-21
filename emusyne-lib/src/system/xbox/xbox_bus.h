@@ -411,6 +411,7 @@ struct core final : jsm_system {
     i32 (*host_call)(i32 (*fn)(void *context), void *context){};
     std::atomic<u32> timing_generation{};
     void option_changed(const char *key, i32 value) override;
+    [[nodiscard]] bool before_first_frame() const { return !frames && !cpu_ticks; }
     void apply_timing_request();
     // The SMC's power command, 02h: a reset or power cycle restarts the machine.
     void apply_power_request();

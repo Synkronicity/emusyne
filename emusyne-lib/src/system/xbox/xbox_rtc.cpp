@@ -101,19 +101,26 @@ namespace {
 i64 days_from_civil(i64 year, u32 month, u32 day) {
     year -= month <= 2;
     const i64 era = (year >= 0 ? year : year - 399) / 400;
-    const i64 m = month, yoe = year - era * 400, doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + day - 1;
-    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    const i64 month_number = month;
+    const i64 year_of_era = year - era * 400;
+    const i64 day_of_year = (153 * (month_number > 2 ? month_number - 3 : month_number + 9) + 2) / 5 + day - 1;
+    return era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468;
 }
 
 rtc_datetime civil_from_seconds(i64 seconds) {
-    const i64 days = (seconds >= 0 ? seconds : seconds - 86399) / 86400, of_day = seconds - days * 86400;
-    const i64 z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
-    const i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
-    const i64 month = mp < 10 ? mp + 3 : mp - 9;
+    const i64 days = (seconds >= 0 ? seconds : seconds - 86399) / 86400;
+    const i64 of_day = seconds - days * 86400;
+    const i64 days_from_march_0000 = days + 719468;
+    const i64 era = (days_from_march_0000 >= 0 ? days_from_march_0000 : days_from_march_0000 - 146096) / 146097;
+    const i64 day_of_era = days_from_march_0000 - era * 146097;
+    const i64 year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    const i64 day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    const i64 month_from_march = (5 * day_of_year + 2) / 153;
+    const i64 month = month_from_march < 10 ? month_from_march + 3 : month_from_march - 9;
     rtc_datetime out{};
-    out.year = static_cast<u16>(yoe + era * 400 + (month <= 2));
+    out.year = static_cast<u16>(year_of_era + era * 400 + (month <= 2));
     out.month = static_cast<u8>(month);
-    out.day = static_cast<u8>(doy - (153 * mp + 2) / 5 + 1);
+    out.day = static_cast<u8>(day_of_year - (153 * month_from_march + 2) / 5 + 1);
     out.hour = static_cast<u8>(of_day / 3600);
     out.minute = static_cast<u8>(of_day / 60 % 60);
     out.second = static_cast<u8>(of_day % 60);

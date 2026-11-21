@@ -9,6 +9,7 @@ namespace XBOX {
 struct core;
 
 struct SMBUS {
+    static constexpr u8 smc_address = 0x10, encoder_address = 0x45, thermal_address = 0x4c, eeprom_address = 0x54;
     explicit SMBUS(core *parent) : bus(parent) {}
     i32 decoded_bar(u16 port, u8 width) const;
     bool read(u16 port, u8 width, u32 &value) const;

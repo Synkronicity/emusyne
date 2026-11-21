@@ -45,8 +45,8 @@ void core::load_BIOS(multi_file_set &files) {
         return;
     }
     if (!console_supplied) {
-        const auto made = default_eeprom();
-        smbus.eeprom.load(made);
+        const auto generated_eeprom = default_eeprom();
+        smbus.eeprom.load(generated_eeprom);
     }
     bind_machine_nvram();
     if (encoder_supplied && !apu.ep.load_encoder_rom(encoder)) {
@@ -59,22 +59,22 @@ void core::load_BIOS(multi_file_set &files) {
 }
 
 void core::bind_machine_nvram() {
-    u8 *record = nvram_record;
-    if (!record) return;
-    u8 *slot = machine_nvram::bytes(record);
-    const u64 stored = machine_nvram::stored(record);
-    if (stored >= nvram_cmos) smbus.eeprom.load({slot + nvram_eeprom, smbus.eeprom.bytes.size()});
+    u8 *nvram = nvram_record;
+    if (!nvram) return;
+    u8 *stored_bytes = machine_nvram::bytes(nvram);
+    const u64 stored = machine_nvram::stored(nvram);
+    if (stored >= nvram_cmos) smbus.eeprom.load({stored_bytes + nvram_eeprom, smbus.eeprom.bytes.size()});
     else if (!smbus.eeprom.loaded) return;
     if (stored < nvram_bytes) {
         std::array<u8, nvram_bytes> bytes{};
         std::copy(smbus.eeprom.bytes.begin(), smbus.eeprom.bytes.end(), bytes.begin() + nvram_eeprom);
         std::copy(rtc.chip.ram, rtc.chip.ram + sizeof rtc.chip.ram_internal, bytes.begin() + nvram_cmos);
-        machine_nvram::store(record, bytes);
+        machine_nvram::store(nvram, bytes);
         std::fprintf(stderr, "Xbox machine: its EEPROM and CMOS are kept beside its disk from now on, starting from %s\n",
                      stored ? "the EEPROM it kept" : eeprom_from_file ? "the firmware folder's eeprom.bin"
                                                                      : "a generated EEPROM (no eeprom.bin)");
     }
-    rtc.chip.ram = slot + nvram_cmos;
+    rtc.chip.ram = stored_bytes + nvram_cmos;
     rtc.chip.ram_size = sizeof rtc.chip.ram_internal;
 }
 

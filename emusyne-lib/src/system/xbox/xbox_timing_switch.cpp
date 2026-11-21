@@ -30,10 +30,10 @@ void core::set_dynamic_pacing(bool paced) {
     apu_set_async(!paced && !(test_env("XBOX_APU_ASYNC") && !std::strcmp(test_env("XBOX_APU_ASYNC"), "0")));
     // TEMP: the pull job is uncapped's (start_pull_job).
     if (host_call && apu_host.thread.enabled)
-        host_call([](void *board) {
-            auto &b = *static_cast<core *>(board);
-            if (b.dynamic.paced) b.stop_pull_job();
-            else b.start_pull_job();
+        host_call([](void *opaque) {
+            auto &board = *static_cast<core *>(opaque);
+            if (board.dynamic.paced) board.stop_pull_job();
+            else board.start_pull_job();
             return 0;
         }, this);
     std::fprintf(stderr, "[xbox-clock] timing now HLE/%s (frame %llu)\n", paced ? "paced" : "uncapped",
@@ -54,10 +54,10 @@ bool core::enter_dynamic_timing(bool paced) {
     gpu.hand_over_by_progress = true;
     apply_fence_policy();
     if (host_call)
-        host_call([](void *board) {
-            auto &b = *static_cast<core *>(board);
-            b.reset_dsp_code();
-            b.start_apu_thread();
+        host_call([](void *opaque) {
+            auto &board = *static_cast<core *>(opaque);
+            board.reset_dsp_code();
+            board.start_apu_thread();
             return 0;
         }, this);
     timing_generation.fetch_add(1, std::memory_order_release);
@@ -71,10 +71,10 @@ void core::leave_dynamic_timing() {
     if (apu_host.thread.worker.joinable()) {
         finish_apu_thread_work();
         if (host_call)
-            host_call([](void *board) {
-                auto &b = *static_cast<core *>(board);
-                b.stop_apu_thread();
-                b.reset_dsp_code();
+            host_call([](void *opaque) {
+                auto &board = *static_cast<core *>(opaque);
+                board.stop_apu_thread();
+                board.reset_dsp_code();
                 return 0;
             }, this);
     }
