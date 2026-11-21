@@ -24,8 +24,16 @@ struct VMU {
 
     void write(u32 val);
     u32 read(bool &more);
-    void reset() { waiting_for_device_info = true; state = MAPLE::cstate_wait; }
-    void wire_reset() { state = MAPLE::cstate_wait; buf_index = 0; tx_len = 0; }
+    void reset() {
+        waiting_for_device_info = true;
+        state = MAPLE::cstate_wait;
+    }
+
+    void wire_reset() {
+        state = MAPLE::cstate_wait;
+        buf_index = 0;
+        tx_len = 0;
+    }
     void reconcile();
     void *last_store{};
     bool was_mounted{};

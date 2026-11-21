@@ -27,12 +27,18 @@ static void wrme(void *ptr, u32 val) { static_cast<GUN *>(ptr)->write(val); }
 
 void GUN::write(u32 val) {
     if (host_ctl) {
-        if (relay_slot >= 0) { host_ctl->slot_write(relay_slot, val); return; }
+        if (relay_slot >= 0) {
+            host_ctl->slot_write(relay_slot, val);
+            return;
+        }
         if (state == MAPLE::cstate_wait) {
-            MAPLE::FRAME_WORD probe; probe.u = val;
+            MAPLE::FRAME_WORD probe;
+            probe.u = val;
             for (i32 i = 0; i < 2; i++) {
                 if (host_ctl->slot_mounted(i) && probe.receiver_addr == host_ctl->slot_addr(i)) {
-                    relay_slot = i; host_ctl->slot_write(i, val); return;
+                    relay_slot = i;
+                    host_ctl->slot_write(i, val);
+                    return;
                 }
             }
         }
@@ -143,7 +149,10 @@ void GUN::cmd_get_condition() {
         if (lg.aim.down) kcode &= ~(1u << 5);
         if (lg.aim.left) kcode &= ~(1u << 6);
         if (lg.aim.right) kcode &= ~(1u << 7);
-        if (lg.aim.onscreen) { gx = lg.aim.x; gy = lg.aim.y; }
+        if (lg.aim.onscreen) {
+            gx = lg.aim.x;
+            gy = lg.aim.y;
+        }
     }
     if (bus) bus->holly.arm_lightgun(gx, gy);
 
@@ -166,8 +175,10 @@ u32 GUN::read(bool &more) {
         v = cR32(buf, buf_index);
         buf_index += 4;
         tx_len--;
-        if (tx_len == 0) { more = false; state = MAPLE::cstate_wait; }
-        else more = true;
+        if (tx_len == 0) {
+            more = false;
+            state = MAPLE::cstate_wait;
+        } else more = true;
     } else {
         more = false;
     }

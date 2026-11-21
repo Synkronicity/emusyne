@@ -131,7 +131,10 @@ void KEYBOARD::cmd_get_condition() {
     for (u32 i = 0; i < kbd.num_keys && i < DC_KEY_COUNT; i++) {
         if (!kbd.key_states[i]) continue;
         const dc_key &k = dc_keys[i];
-        if (k.mod) { shift |= k.mod; continue; }
+        if (k.mod) {
+            shift |= k.mod;
+            continue;
+        }
         if (nkeys < 6) keys[nkeys++] = k.hid;
     }
     // function code, then [modifier|led|key0|key1], [key2|key3|key4|key5].
@@ -149,8 +152,10 @@ u32 KEYBOARD::read(bool &more) {
         v = cR32(buf, buf_index);
         buf_index += 4;
         tx_len--;
-        if (tx_len == 0) { more = false; state = MAPLE::cstate_wait; }
-        else more = true;
+        if (tx_len == 0) {
+            more = false;
+            state = MAPLE::cstate_wait;
+        } else more = true;
     } else {
         more = false;
     }

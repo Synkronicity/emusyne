@@ -20,8 +20,12 @@ static const u8 *formatted_vmu() {
     u8 *root = img + 0xFF * 512;
     memset(root, 0x55, 16); // format check magic
     root[0x30] = 0x19; root[0x31] = 0x99; // BCD timestamp: 1999/01/01 00:00:00 Fri
-    root[0x32] = 0x01; root[0x33] = 0x01;
-    auto rw16 = [&](u32 off, u16 v) { root[off] = v & 0xFF; root[off + 1] = v >> 8; };
+    root[0x32] = 0x01;
+    root[0x33] = 0x01;
+    auto rw16 = [&](u32 off, u16 v) {
+        root[off] = v & 0xFF;
+        root[off + 1] = v >> 8;
+    };
     rw16(0x40, 0x00FF); // total size
     rw16(0x42, 0x0000); // partition number
     rw16(0x44, 0x00FF); // system area block
@@ -33,7 +37,10 @@ static const u8 *formatted_vmu() {
     rw16(0x52, 0x001F); // number of save blocks
 
     u8 *fat = img + 0xFE * 512;
-    auto fatset = [&](u32 blk, u16 v) { fat[blk * 2] = v & 0xFF; fat[blk * 2 + 1] = v >> 8; };
+    auto fatset = [&](u32 blk, u16 v) {
+        fat[blk * 2] = v & 0xFF;
+        fat[blk * 2 + 1] = v >> 8;
+    };
     for (u32 b = 0; b < 256; b++) fatset(b, 0xFFFC); // 0xFFFC = unallocated
     fatset(0xFF, 0xFFFA); // system block: last of its chain
     fatset(0xFE, 0xFFFA); // fat block: last
@@ -109,7 +116,10 @@ void VMU::cmd() {
         case MAPLE::CMD_host_shutdown:            if (aica) aica->set_vmu_beep(0, 0); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         case MAPLE::CMD_host_set_condition: { // VMU timer function drives the buzzer: T1LR/T1LC in the condition word
             u32 function = fw.num_words >= 1 ? bswap_32(static_cast<u32>(cR32(buf, 4))) : 0;
-            if (function != MAPLE::FC_timer) { send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0); return; }
+            if (function != MAPLE::FC_timer) {
+                send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
+                return;
+            }
             if (aica && fw.num_words >= 2) {
                 u8 alw = static_cast<u8>(buf[8]); // T1LR: low bytes of the condition word
                 u8 ald = static_cast<u8>(buf[9]); // T1LC
@@ -157,7 +167,10 @@ void VMU::cmd_device_info() {
 }
 
 void VMU::cmd_get_media_info() {
-    if (!mounted()) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
+    if (!mounted()) {
+        send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0);
+        return;
+    }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
     if (function == MAPLE::FC_storage) {
         // function code word + 24-byte storage media info; matches the root block's 0x40 area
@@ -181,7 +194,10 @@ void VMU::cmd_get_media_info() {
 }
 
 void VMU::cmd_block_read() {
-    if (!mounted()) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
+    if (!mounted()) {
+        send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0);
+        return;
+    }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
     u32 loc = cR32(buf, 8);
     if (function == MAPLE::FC_storage) {
@@ -209,14 +225,25 @@ void VMU::cmd_block_read() {
             dt = (r.source == RTC_SOURCE_USER) ? r.user : r.wall;
         }
         if (dt.year < 1900) {
-            time_t now = time(nullptr); struct tm lt = *localtime(&now);
-            dt.year = static_cast<u16>(lt.tm_year + 1900); dt.month = static_cast<u8>(lt.tm_mon + 1); dt.day = static_cast<u8>(lt.tm_mday);
-            dt.hour = static_cast<u8>(lt.tm_hour); dt.minute = static_cast<u8>(lt.tm_min); dt.second = static_cast<u8>(lt.tm_sec);
+            time_t now = time(nullptr);
+            struct tm lt = *localtime(&now);
+            dt.year = static_cast<u16>(lt.tm_year + 1900);
+            dt.month = static_cast<u8>(lt.tm_mon + 1);
+            dt.day = static_cast<u8>(lt.tm_mday);
+            dt.hour = static_cast<u8>(lt.tm_hour);
+            dt.minute = static_cast<u8>(lt.tm_min);
+            dt.second = static_cast<u8>(lt.tm_sec);
         }
         u8 resp[12] = {};
         cW32(resp, 0, bswap_32(MAPLE::FC_timer));
-        resp[4] = dt.year & 0xFF; resp[5] = (dt.year >> 8) & 0xFF; resp[6] = dt.month; resp[7] = dt.day;
-        resp[8] = dt.hour; resp[9] = dt.minute; resp[10] = dt.second; resp[11] = 0;
+        resp[4] = dt.year & 0xFF;
+        resp[5] = (dt.year >> 8) & 0xFF;
+        resp[6] = dt.month;
+        resp[7] = dt.day;
+        resp[8] = dt.hour;
+        resp[9] = dt.minute;
+        resp[10] = dt.second;
+        resp[11] = 0;
         send_buffer(MAPLE::CMD_guest_data_transfer, resp, 3);
         return;
     }
@@ -224,7 +251,10 @@ void VMU::cmd_block_read() {
 }
 
 void VMU::cmd_block_write() {
-    if (!mounted()) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
+    if (!mounted()) {
+        send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0);
+        return;
+    }
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
     u32 write_len = (fw.num_words >= 2 ? fw.num_words - 2 : 0) * 4;
 
@@ -241,14 +271,20 @@ void VMU::cmd_block_write() {
         send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
         return;
     }
-    if (function != MAPLE::FC_storage) { send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0); return; }
+    if (function != MAPLE::FC_storage) {
+        send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
+        return;
+    }
 
     u32 loc = cR32(buf, 8);
     u32 swapped = bswap_32(loc);
     u32 block = swapped & 0xFFFF;
     u32 phase = (swapped >> 16) & 0xFF;
     u32 write_adr = block * 512 + phase * (512 / 4);
-    if (write_adr + write_len > 128 * 1024) { send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0); return; }
+    if (write_adr + write_len > 128 * 1024) {
+        send_buffer(MAPLE::CMD_guest_file_error, nullptr, 0);
+        return;
+    }
     memcpy(flash() + write_adr, buf + 12, write_len);
     pio->removable_storage.store.dirty = true;
     send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
@@ -280,7 +316,8 @@ void VMU::reconcile() {
     bool swapped = m && data != last_store;
     if (ejected || swapped) {
         reset();
-        tx_len = 0; buf_index = 0;
+        tx_len = 0;
+        buf_index = 0;
         memset(lcd_fb, 0, sizeof(lcd_fb));
         if (lcd) {
             physical_io_device &ld = *lcd;

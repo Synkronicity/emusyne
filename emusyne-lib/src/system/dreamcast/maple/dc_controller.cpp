@@ -67,12 +67,18 @@ static void wrme(void *ptr, u32 val) {
 void CONTROLLER::write(u32 val) {
     // The expansion-slot devices share this controller's maple port: the first word of a frame
     // selects the target slot by receiver address.
-    if (relay_slot >= 0) { slot_write(relay_slot, val); return; }
+    if (relay_slot >= 0) {
+        slot_write(relay_slot, val);
+        return;
+    }
     if (state == MAPLE::cstate_wait) {
-        MAPLE::FRAME_WORD probe; probe.u = val;
+        MAPLE::FRAME_WORD probe;
+        probe.u = val;
         for (i32 i = 0; i < 2; i++) {
             if (slot_mounted(i) && probe.receiver_addr == slot_addr(i)) {
-                relay_slot = i; slot_write(i, val); return;
+                relay_slot = i;
+                slot_write(i, val);
+                return;
             }
         }
     }

@@ -101,11 +101,17 @@ void MOUSE::cmd_get_condition() {
     if (m.poll) {
         m.poll(m.poll_ctx, dx, dy, dw, btn);
     } else {
-        dx = m.new_x; dy = m.new_y; dw = m.new_wheel; btn = m.buttons;
+        dx = m.new_x;
+        dy = m.new_y;
+        dw = m.new_wheel;
+        btn = m.buttons;
         m.new_x = m.new_y = m.new_wheel = 0;
     }
 
-    auto cvt = [](i32 d) -> u16 { i32 v = d + 0x200; return static_cast<u16>(v < 0 ? 0 : v > 0x3FF ? 0x3FF : v); };
+    auto cvt = [](i32 d) -> u16 {
+        i32 v = d + 0x200;
+        return static_cast<u16>(v < 0 ? 0 : v > 0x3FF ? 0x3FF : v);
+    };
     u16 ax = cvt(dx), ay = cvt(dy), aw = cvt(dw);
 
     // Buttons byte (active-low, 1 = released): bit2 = left (A), bit1 = right (B), bit3 = middle (S).
@@ -134,8 +140,10 @@ u32 MOUSE::read(bool &more) {
         v = cR32(buf, buf_index);
         buf_index += 4;
         tx_len--;
-        if (tx_len == 0) { more = false; state = MAPLE::cstate_wait; }
-        else more = true;
+        if (tx_len == 0) {
+            more = false;
+            state = MAPLE::cstate_wait;
+        } else more = true;
     } else {
         more = false;
     }

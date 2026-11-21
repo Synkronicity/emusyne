@@ -16,7 +16,10 @@ void PURUPURU::write(u32 val) {
     switch (state) {
         case MAPLE::cstate_wait:
             fw.u = val;
-            if (fw.receiver_addr != my_address) { printf("\nPURUPURU: BAD ADDRESS %02x", fw.receiver_addr); return; }
+            if (fw.receiver_addr != my_address) {
+                printf("\nPURUPURU: BAD ADDRESS %02x", fw.receiver_addr);
+                return;
+            }
             tx_len = fw.num_words;
             cW32(buf, 0, val);
             buf_index = 4;
@@ -120,7 +123,10 @@ void PURUPURU::cmd_block_write() {
 
 void PURUPURU::cmd_set_condition() {
     u32 function = bswap_32(static_cast<u32>(cR32(buf, 4)));
-    if (function != MAPLE::FC_vibration) { send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0); return; }
+    if (function != MAPLE::FC_vibration) {
+        send_buffer(MAPLE::CMD_guest_function_code_not_supported, nullptr, 0);
+        return;
+    }
     VIBSET = cR32(buf, 8);
 
     u8 POW_POS = (VIBSET >> 8) & 0x7;
