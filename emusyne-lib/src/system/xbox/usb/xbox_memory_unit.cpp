@@ -29,8 +29,20 @@ constexpr u8 invalid_opcode = 0x20, lba_out_of_range = 0x21, invalid_field = 0x2
 u32 le32(const u8 *p) { return static_cast<u32>(p[0]) | static_cast<u32>(p[1]) << 8 | static_cast<u32>(p[2]) << 16 | static_cast<u32>(p[3]) << 24; }
 u32 be32(const u8 *p) { return static_cast<u32>(p[0]) << 24 | static_cast<u32>(p[1]) << 16 | static_cast<u32>(p[2]) << 8 | p[3]; }
 u16 be16(const u8 *p) { return static_cast<u16>(p[0] << 8 | p[1]); }
-void put_le32(u8 *p, u32 v) { p[0] = static_cast<u8>(v); p[1] = static_cast<u8>(v >> 8); p[2] = static_cast<u8>(v >> 16); p[3] = static_cast<u8>(v >> 24); }
-void put_be32(u8 *p, u32 v) { p[0] = static_cast<u8>(v >> 24); p[1] = static_cast<u8>(v >> 16); p[2] = static_cast<u8>(v >> 8); p[3] = static_cast<u8>(v); }
+
+void put_le32(u8 *p, u32 v) {
+    p[0] = static_cast<u8>(v);
+    p[1] = static_cast<u8>(v >> 8);
+    p[2] = static_cast<u8>(v >> 16);
+    p[3] = static_cast<u8>(v >> 24);
+}
+
+void put_be32(u8 *p, u32 v) {
+    p[0] = static_cast<u8>(v >> 24);
+    p[1] = static_cast<u8>(v >> 16);
+    p[2] = static_cast<u8>(v >> 8);
+    p[3] = static_cast<u8>(v);
+}
 }
 
 memory_unit::memory_unit(u32 instance) {
@@ -130,7 +142,10 @@ void memory_unit::execute(bool to_host) {
             reply.resize(std::min<size_t>(reply.size(), block[4]));
             break;
         case 0x12: { // INQUIRY: a removable direct-access device; no vital product data pages
-            if (block[1] & 1) { fail(illegal_request, invalid_field); break; }
+            if (block[1] & 1) {
+                fail(illegal_request, invalid_field);
+                break;
+            }
             static constexpr char identity[] = "Emusyne Memory Unit     1.00"; // vendor 8, product 16, revision 4
             reply.assign(36, 0);
             reply[1] = 0x80;
@@ -150,7 +165,10 @@ void memory_unit::execute(bool to_host) {
             reply.resize(std::min<size_t>(reply.size(), be16(&block[7])));
             break;
         case 0x23: // READ FORMAT CAPACITIES: the formatted capacity
-            if (!ready) { fail(not_ready, medium_not_present); break; }
+            if (!ready) {
+                fail(not_ready, medium_not_present);
+                break;
+            }
             reply.assign(12, 0);
             reply[3] = 8;
             put_be32(&reply[4], static_cast<u32>(sectors()));
@@ -160,7 +178,10 @@ void memory_unit::execute(bool to_host) {
             reply.resize(std::min<size_t>(reply.size(), be16(&block[7])));
             break;
         case 0x25: // READ CAPACITY(10): the last sector and the sector size
-            if (!ready) { fail(not_ready, medium_not_present); break; }
+            if (!ready) {
+                fail(not_ready, medium_not_present);
+                break;
+            }
             reply.assign(8, 0);
             put_be32(&reply[0], static_cast<u32>(sectors() - 1));
             put_be32(&reply[4], sector_size);

@@ -123,8 +123,15 @@ void GPU_PORT::bind() {
         if (method == 0x0214) {
             static std::array<u32, 32> seen_zeta{};
             bool seen = false;
-            for (u32 value : seen_zeta) if (value == parameter) { seen = true; break; }
-            if (!seen) for (u32 &value : seen_zeta) if (!value) { value = parameter; std::printf("PG_ZETA_BIND off=%08x color=%08x fmt=%08x pitch=%u/%u clip=%ux%u\n", parameter, sf.color_offset, sf.format, sf.pitch, sf.zeta_pitch, sf.clip_w, sf.clip_h); break; }
+            for (u32 value : seen_zeta) if (value == parameter) {
+                seen = true;
+                break;
+            }
+            if (!seen) for (u32 &value : seen_zeta) if (!value) {
+                value = parameter;
+                std::printf("PG_ZETA_BIND off=%08x color=%08x fmt=%08x pitch=%u/%u clip=%ux%u\n", parameter, sf.color_offset, sf.format, sf.pitch, sf.zeta_pitch, sf.clip_w, sf.clip_h);
+                break;
+            }
         }
         if (implemented) return;
         static std::array<bool, 0x2000> method_seen{};
@@ -203,8 +210,10 @@ bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
         if (!wrote) return false;
         if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post(); // TEMP
         else if (!pull_job.on && gpu.pull_deferred && !gpu_pull_due) { // TEMP
-            if (deferred_missed >= 2 && (++deferred_skipped & 7)) { deferred_now++; gpu.take_deferred_pull(); }
-            else gpu_pull_due = now + deferred_pull_ns;
+            if (deferred_missed >= 2 && (++deferred_skipped & 7)) {
+                deferred_now++;
+                gpu.take_deferred_pull();
+            } else gpu_pull_due = now + deferred_pull_ns;
         }
         if (protection != gpu.pfb.protection) cpu.physical_decode_changed();
         advance_gpu(now);

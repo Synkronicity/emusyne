@@ -7,7 +7,10 @@ void core::advance_gpu(u64 now) {
     note_pull_stall(now); // TEMP
     if (pull_job_busy()) { // TEMP
         pull_job_serve();
-        { const jsm::stall::scope timed("the pull job's end, the CPU's pull after it"); pull_job_finish(); }
+        {
+            const jsm::stall::scope timed("the pull job's end, the CPU's pull after it");
+            pull_job_finish();
+        }
         if (pull_job_busy()) {
             const jsm::stall::scope timed("waiting for the pull job");
             if (!gpu_vblank_at || gpu_vblank_at <= now) pull_job_wait(~1u);
@@ -30,7 +33,12 @@ void core::advance_gpu(u64 now) {
         vblanked = true;
         gpu_vblank_at += timing_hz / 60;
     }
-    if (gpu_pull_due && gpu_pull_due <= now) { gpu_pull_due = 0; deferred_at_due++; deferred_missed++; gpu.take_deferred_pull(); } // TEMP
+    if (gpu_pull_due && gpu_pull_due <= now) { // TEMP
+        gpu_pull_due = 0;
+        deferred_at_due++;
+        deferred_missed++;
+        gpu.take_deferred_pull();
+    }
     if (gpu.present_waiting && !gpu.present_go) {
         if (!gpu.present_interval) gpu_present_at = now;
         else if (!gpu_present_at && gpu.vblank_count() >= gpu.present_due) gpu_present_at = now + timing_hz / 960;
@@ -43,13 +51,25 @@ void core::advance_gpu(u64 now) {
             pull_for_cpu_then_job();
         }
     }
-    if (sealed && (vblanked || gpu.display_due())) { const jsm::stall::scope timed("display seal"); gpu.seal_display(scanned_geometry()); }
+    if (sealed && (vblanked || gpu.display_due())) {
+        const jsm::stall::scope timed("display seal");
+        gpu.seal_display(scanned_geometry());
+    }
     if (gpu_renderer_poll_at && (gpu_renderer_poll_at <= now || gpu.renderer_wake_due())) {
         gpu_renderer_poll_at = 0;
         gpu.renderer_wake_job = 0;
-        { const jsm::stall::scope timed("renderer completions"); gpu.advance_renderer(); }
-        { const jsm::stall::scope timed("the CPU's pull after a renderer look"); pull_for_cpu_then_job(); } // TEMP: gpu.pfifo_pull() without a job
-        if (gpu.renderer_waiting()) { const jsm::stall::scope timed("waiting for the renderer"); gpu.port.renderer_wait(this); }
+        {
+            const jsm::stall::scope timed("renderer completions");
+            gpu.advance_renderer();
+        }
+        {
+            const jsm::stall::scope timed("the CPU's pull after a renderer look");
+            pull_for_cpu_then_job(); // TEMP: gpu.pfifo_pull() without a job
+        }
+        if (gpu.renderer_waiting()) {
+            const jsm::stall::scope timed("waiting for the renderer");
+            gpu.port.renderer_wait(this);
+        }
     }
     if (pull_job.resume && !pull_job_busy()) { // TEMP
         pull_job.resume = false;
@@ -77,7 +97,12 @@ u64 core::gpu_deadline() const {
 bool core::recompute_pending_cpu() {
     const auto &h = gpu.host;
     u64 begin = ~static_cast<u64>(0), end = 0;
-    const auto span = [&](u64 from, u64 to) { if (from<to){begin=std::min(begin,from);end=std::max(end,to);} };
+    const auto span = [&](u64 from, u64 to) {
+        if (from < to) {
+            begin = std::min(begin, from);
+            end = std::max(end, to);
+        }
+    };
     span(h.store_begin, h.store_end);
     span(h.recorded_writes.begin, h.recorded_writes.end);
     span(h.recorded_reads.begin, h.recorded_reads.end);
@@ -109,7 +134,12 @@ bool core::recompute_pending_cpu() {
     pending_read_pages = pending_cpu_pages;
     {
         u64 rb = ~static_cast<u64>(0), re = 0;
-        const auto read_span = [&](u64 from, u64 to) { if (from<to){rb=std::min(rb,from);re=std::max(re,to);} };
+        const auto read_span = [&](u64 from, u64 to) {
+            if (from < to) {
+                rb = std::min(rb, from);
+                re = std::max(re, to);
+            }
+        };
         read_span(h.store_begin, h.store_end);
         read_span(h.recorded_writes.begin, h.recorded_writes.end);
         read_span(h.report_pages.begin, h.report_pages.end);

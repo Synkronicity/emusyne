@@ -29,13 +29,15 @@ struct pci_config {
             default: value = 0; return true;
         }
     }
+
     bool write(u8 offset, u32 value, u32 mask, u32 framebuffer_size) {
         const auto merge = [&](u32 old) { return (old & ~mask) | (value & mask); };
         switch (offset) {
             case 0x00: case 0x08: case 0x2c: case 0x34: case 0x60: return true;
             case 0x04:
                 if (value & mask & 0xfff8) return false;
-                command = merge(command) & 7; return true;
+                command = merge(command) & 7;
+                return true;
             case 0x0c: cache_latency = merge(cache_latency); return true;
             case 0x10: mmio_bar = merge(mmio_bar) & 0xff000000; return true;
             case 0x14: ram_bar = (merge(ram_bar) & ~(framebuffer_size - 1)) | 8; return true;
@@ -45,9 +47,11 @@ struct pci_config {
             case 0x40: subsystem = merge(subsystem); return true;
             case 0x54:
                 if (merge(legacy_decode) & ~1u) return false;
-                legacy_decode = merge(legacy_decode); return true;
+                legacy_decode = merge(legacy_decode);
+                return true;
             default: {
-                u32 previous; read(offset, previous);
+                u32 previous;
+                read(offset, previous);
                 return (value & mask) == (previous & mask);
             }
         }

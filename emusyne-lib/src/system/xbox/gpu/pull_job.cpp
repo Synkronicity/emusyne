@@ -30,7 +30,8 @@ void core::start_pull_job() {
 void core::stop_pull_job() {
     { // TEMP
         static const char *const names[13]{"job running", "job done, not taken", "CPU pulling", "no work", "stopped job to resume", "held: flip", "held: renderer", "PGRAPH interrupt pending", "PGRAPH FIFO off", "software method", "driver stall", "DMA error", "work, nothing pulling"};
-        u64 all = 0; for (u64 t : pull_stall.ticks) all += t;
+        u64 all = 0;
+        for (u64 t : pull_stall.ticks) all += t;
         if (all) for (u32 n = 0; n < 13; ++n) if (pull_stall.ticks[n]) std::fprintf(stderr, "[pull-stall] %-26s %5.1f%% %.0f ms\n", names[n], 100.0 * static_cast<f64>(pull_stall.ticks[n]) / static_cast<f64>(all), static_cast<f64>(pull_stall.ticks[n]) * 1e3 / static_cast<f64>(timing_hz));
     }
 
@@ -90,15 +91,22 @@ void core::pull_job_main() {
         j.state.store(2, std::memory_order_release);
         const u64 began = dynamic.host.counter ? dynamic.host.counter() : 0;
         // TEMP XBOX_LONG_JOB_MS: a job over that long, said with what it did (words, hand-overs, renderer services, where it stopped).
-        static const f64 long_job_ms = [] {const char *v=std::getenv("XBOX_LONG_JOB_MS");return v?std::strtod(v,nullptr):0.0; }();
+        static const f64 long_job_ms = [] {
+            const char *v = std::getenv("XBOX_LONG_JOB_MS");
+            return v ? std::strtod(v, nullptr) : 0.0;
+        }();
         const u32 get0 = gpu.pfifo.cache.dma_get;
         const u64 mono0 = long_job_ms > 0 ? NVxx::job_wait_now() : 0; // TEMP: CLOCK_MONOTONIC, for perf -k mono
         const u64 hand0 = gpu.flush_calls[1], hand_ticks0 = gpu.flush_ticks[1];
-        u64 svc0[8]{}; for (u32 k = 0; k < 8; ++k) svc0[k] = jsm::render_census.service_by_ns[1][k].load(std::memory_order_relaxed);
+        u64 svc0[8]{};
+        for (u32 k = 0; k < 8; ++k) svc0[k] = jsm::render_census.service_by_ns[1][k].load(std::memory_order_relaxed);
         const auto stops0 = gpu.pull_job_stops;
         const auto waits0 = std::to_array(NVxx::job_waits); // TEMP
         static const bool job_methods = std::getenv("XBOX_JOB_METHODS") != nullptr; // TEMP: its hash costs the job
-        if (long_job_ms > 0 && job_methods) { NVxx::job_methods_on = true; for (auto &r : NVxx::job_methods) r = {}; }
+        if (long_job_ms > 0 && job_methods) {
+            NVxx::job_methods_on = true;
+            for (auto &r : NVxx::job_methods) r = {};
+        }
         gpu.pull_job_running.store(true, std::memory_order_release);
         gpu.pfifo_pull();
         gpu.pull_job_running.store(false, std::memory_order_release);
@@ -106,9 +114,14 @@ void core::pull_job_main() {
         if (began && long_job_ms > 0) {
             const f64 ms = static_cast<f64>(dynamic.host.counter() - began) * 1e3 / static_cast<f64>(dynamic.host.counter_hz);
             if (ms >= long_job_ms) {
-                char svc[160] = ""; size_t at = 0;
-                for (u32 k = 0; k < 8; ++k) { const u64 d = jsm::render_census.service_by_ns[1][k].load(std::memory_order_relaxed) - svc0[k]; if (d > 100000) at += static_cast<size_t>(std::snprintf(svc + at, sizeof svc - at, " k%u %.1f", k, d / 1e6)); }
-                char stops[160] = ""; size_t st = 0;
+                char svc[160] = "";
+                size_t at = 0;
+                for (u32 k = 0; k < 8; ++k) {
+                    const u64 d = jsm::render_census.service_by_ns[1][k].load(std::memory_order_relaxed) - svc0[k];
+                    if (d > 100000) at += static_cast<size_t>(std::snprintf(svc + at, sizeof svc - at, " k%u %.1f", k, d / 1e6));
+                }
+                char stops[160] = "";
+                size_t st = 0;
                 for (u32 k = 0; k < 16; ++k) if (gpu.pull_job_stops[k] != stops0[k]) st += static_cast<size_t>(std::snprintf(stops + st, sizeof stops - st, " s%u+%llu", k, static_cast<unsigned long long>(gpu.pull_job_stops[k] - stops0[k])));
                 std::fprintf(stderr, "[long-job-span] %llu %llu\n", static_cast<unsigned long long>(mono0), static_cast<unsigned long long>(NVxx::job_wait_now()));
                 std::fprintf(stderr, "[long-job] f%llu %.1f ms: words %u, hand-overs %llu %.1f ms, services ms:%s; stops:%s; get %08x put %08x\n",
@@ -121,7 +134,8 @@ void core::pull_job_main() {
                 std::vector<NVxx::job_method_row> rows;
                 for (const auto &r : NVxx::job_methods) if (r.words) rows.push_back(r);
                 std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.words > b.words; });
-                u64 all = 0; for (const auto &r : rows) all += r.words;
+                u64 all = 0;
+                for (const auto &r : rows) all += r.words;
                 std::fprintf(stderr, "[long-job]   %llu words:", static_cast<unsigned long long>(all));
                 for (size_t i = 0; i < rows.size() && i < 8; ++i) std::fprintf(stderr, " %03x:%04x %llu (%llu)", rows[i].key >> 16, rows[i].key & 0xffff, static_cast<unsigned long long>(rows[i].words), static_cast<unsigned long long>(rows[i].runs));
                 std::fprintf(stderr, "\n");
@@ -155,11 +169,17 @@ void core::pull_job_set_stop() {
 void core::pull_job_clear_stop() {
     if (!gpu.pull_stop_for_job) return;
     gpu.pull_stop_for_job = false;
-    if (gpu.pull_wants_job) { gpu.pull_wants_job = false; gpu.pull_deferred = true; }
+    if (gpu.pull_wants_job) {
+        gpu.pull_wants_job = false;
+        gpu.pull_deferred = true;
+    }
 }
 
 void core::pull_for_cpu_then_job(bool job_moved) {
-    if (!pull_job.on) { gpu.pfifo_pull(); return; }
+    if (!pull_job.on) {
+        gpu.pfifo_pull();
+        return;
+    }
     const u32 before = gpu.pfifo.cache.dma_get;
     gpu.pull_stop_for_job = true;
     gpu.pull_wants_job = false;
@@ -204,8 +224,13 @@ void core::pull_job_finish(bool go_on) {
         if (pull_began) { // TEMP
             const u64 ticks = dynamic.host.counter() - pull_began;
             auto &row = j.finish_pulls[job_moved];
-            row.count++; row.ticks += ticks; row.longest = std::max(row.longest, ticks);
-            if (ticks > dynamic.host.counter_hz / 500) { row.over2ms++; row.over2ms_ticks += ticks; }
+            row.count++;
+            row.ticks += ticks;
+            row.longest = std::max(row.longest, ticks);
+            if (ticks > dynamic.host.counter_hz / 500) {
+                row.over2ms++;
+                row.over2ms_ticks += ticks;
+            }
         }
     }
     const u64 due = gpu_deadline();
@@ -279,7 +304,10 @@ void core::note_pull_stall(u64 now) { // TEMP: where the pull stood since the la
     auto &c = pull_stall;
     const u64 dt = now > c.last ? now - c.last : 0;
     c.last = now;
-    if (!c.from) { const char *v = std::getenv("XBOX_PULL_STALL_FROM"); c.from = v ? std::strtoull(v, nullptr, 10) : ~static_cast<u64>(0); }
+    if (!c.from) {
+        const char *v = std::getenv("XBOX_PULL_STALL_FROM");
+        c.from = v ? std::strtoull(v, nullptr, 10) : ~static_cast<u64>(0);
+    }
     if (frames < c.from) return;
     const auto &f = gpu.pfifo.cache;
     u32 why;

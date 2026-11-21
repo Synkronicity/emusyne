@@ -37,10 +37,13 @@ std::array<u8, gamepad::report_size> gamepad::controls() const {
     r[11] = static_cast<u8>(std::min<u32>(axis(5, 0), 65535) >> 8);
     const auto put = [&](u32 at, i32 value) {
         value = std::clamp(value, -32768, 32767);
-        r[at] = static_cast<u8>(value); r[at + 1] = static_cast<u8>(static_cast<u32>(value) >> 8);
+        r[at] = static_cast<u8>(value);
+        r[at + 1] = static_cast<u8>(static_cast<u32>(value) >> 8);
     };
-    put(12, static_cast<i32>(axis(0, 32768)) - 32768); put(14, 32768 - static_cast<i32>(axis(1, 32768)));
-    put(16, static_cast<i32>(axis(2, 32768)) - 32768); put(18, 32768 - static_cast<i32>(axis(3, 32768)));
+    put(12, static_cast<i32>(axis(0, 32768)) - 32768);
+    put(14, 32768 - static_cast<i32>(axis(1, 32768)));
+    put(16, static_cast<i32>(axis(2, 32768)) - 32768);
+    put(18, 32768 - static_cast<i32>(axis(3, 32768)));
     return r;
 }
 
@@ -80,7 +83,10 @@ void gamepad::play_rumble(std::array<u16, 2> strengths) {
 }
 
 bool gamepad::request(const setup_packet &s, std::span<const u8> data, std::vector<u8> &reply) {
-    const auto give = [&](std::span<const u8> bytes) {reply.assign(bytes.begin(),bytes.end());return true; };
+    const auto give = [&](std::span<const u8> bytes) {
+        reply.assign(bytes.begin(), bytes.end());
+        return true;
+    };
     // XID vendor requests to the interface: the XID descriptor and the report capabilities.
     if (s.request_type == 0xc1 && s.request == 0x06 && s.value == 0x4200) return give(xid_descriptor);
     if (s.request_type == 0xc1 && s.request == 0x01 && s.value == 0x0100) return give(input_capabilities);
@@ -90,7 +96,10 @@ bool gamepad::request(const setup_packet &s, std::span<const u8> data, std::vect
         const auto now = report();
         return give(now);
     }
-    if (s.request_type == 0x21 && s.request == 0x09 && s.value == 0x0200) { set_rumble(data); return true; }
+    if (s.request_type == 0x21 && s.request == 0x09 && s.value == 0x0200) {
+        set_rumble(data);
+        return true;
+    }
     return false;
 }
 
@@ -100,7 +109,8 @@ handshake gamepad::data_in(u8 endpoint, std::span<u8> data, u32 &count) {
     if (endpoint != 2) return handshake::stall;
     const auto now = report();
     if (reported && now == last) return handshake::nak;
-    last = now; reported = true;
+    last = now;
+    reported = true;
     count = static_cast<u32>(std::min<size_t>(data.size(), report_size));
     std::copy_n(now.begin(), count, data.begin());
     return handshake::ack;

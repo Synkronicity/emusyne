@@ -19,7 +19,11 @@ struct gamepad final : device {
 
     std::array<u8, report_size> report() const { return latched_valid ? latched : controls(); }
     std::array<u8, report_size> controls() const;
-    void latch() { latched = controls(); latched_valid = true; }
+    void latch() {
+        latched = controls();
+        latched_valid = true;
+    }
+
     void unlatch() { latched_valid = false; }
     void bus_reset() override;
 protected:

@@ -80,7 +80,12 @@ void core::scan_ram(const NVxx::scanout_geometry &s, u32 *out, u32 stride, u32 w
         const u8 *src = ram_data() + row;
         u32 *dst = out + static_cast<size_t>(y) * stride;
         for (u32 x = 0; x < width; ++x) {
-            if (s.bpp == 32) { u32 v; std::memcpy(&v, src + x * 4, 4); dst[x] = 0xff000000u | v; continue; }
+            if (s.bpp == 32) {
+                u32 v;
+                std::memcpy(&v, src + x * 4, 4);
+                dst[x] = 0xff000000u | v;
+                continue;
+            }
             const u32 v = static_cast<u32>(src[x * 2]) | static_cast<u32>(src[x * 2 + 1]) << 8;
             const auto wide = [](u32 c, u32 bits) { return (c << (8 - bits)) | (c >> (2 * bits - 8)); };
             const u32 r = s.rgb565 ? wide(v >> 11, 5) : wide((v >> 10) & 31, 5), g = s.rgb565 ? wide((v >> 5) & 63, 6) : wide((v >> 5) & 31, 5), b = wide(v & 31, 5);

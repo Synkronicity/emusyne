@@ -13,7 +13,9 @@ bool core::bus_master_read(void *opaque, u32 address, void *data, u32 size) {
         const u32 run = std::min(size, 0x1000 - (address & 0xfff)), physical = b.ram_backing_address(address);
         if (static_cast<u64>(physical) + run > core::ram_size) return false;
         b.device_read(physical, out, run);
-        address += run; out += run; size -= run;
+        address += run;
+        out += run;
+        size -= run;
     }
     return true;
 }
@@ -25,12 +27,15 @@ bool core::bus_master_write(void *opaque, u32 address, const void *data, u32 siz
         const u32 run = std::min(size, 0x1000 - (address & 0xfff)), physical = b.ram_backing_address(address);
         if (static_cast<u64>(physical) + run > core::ram_size) return false;
         b.device_write(physical, in, run);
-        address += run; in += run; size -= run;
+        address += run;
+        in += run;
+        size -= run;
     }
     return true;
 }
 
 ::USB::OHCI::memory core::usb_memory() { return {this, bus_master_read, bus_master_write}; }
+
 u64 core::usb_deadline() const {
     u64 due = std::numeric_limits<i64>::max();
     for (const auto &host : usb) if (host.next_frame) due = std::min(due, host.next_frame);
@@ -55,7 +60,10 @@ void core::advance_usb(u64 now) {
 void core::usb_state_changed(u8 unit, bool was_operational) {
     auto &host = usb[unit];
     if (host.operational() == was_operational) return;
-    if (!host.operational()) { host.next_frame = 0; return; }
+    if (!host.operational()) {
+        host.next_frame = 0;
+        return;
+    }
     // A controller's frame phase is its own on hardware: its first frame comes within a frame of
     // its going operational. The kernel's PIT ticks every millisecond, exactly, 1125 of its
     // 1.125 MHz clocks.
