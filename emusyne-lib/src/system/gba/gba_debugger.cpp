@@ -195,7 +195,7 @@ static void get_obj_tile_size(u8 sz, u32 shape, u32 *htiles, u32 *vtiles)
         T(3, 0, 8, 8)
         T(3, 1, 8, 4)
         T(3, 2, 4, 8)
-        default: NOGOHERE;
+        default: break;
     }
     printf("\nHEY! INVALID SHAPE %d", shape);
     *htiles = 1;
