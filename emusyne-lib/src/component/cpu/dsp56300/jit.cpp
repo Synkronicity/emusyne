@@ -32,28 +32,28 @@ const environment_settings &environment() {
 }
 
 mode current_mode(const core &dsp) {
-    const auto &c = dsp.cpu;
+    const auto &cpu = dsp.cpu;
     mode m;
-    m.sr_high = c.sr & 0xffff00;
-    m.omr_bits = c.omr & (omr_sen | omr_xys);
-    m.la = (c.sr & sr_lf) ? c.la : 0;
-    m.m = c.m;
+    m.sr_high = cpu.sr & 0xffff00;
+    m.omr_bits = cpu.omr & (omr_sen | omr_xys);
+    m.la = (cpu.sr & sr_lf) ? cpu.la : 0;
+    m.m = cpu.m;
     return m;
 }
 
-bool matches(const core &dsp, const entry &e) {
-    const auto &c = dsp.cpu;
-    if (e.rep_resume != (c.repeat_left != 0) || (e.rep_resume && e.rep_word != c.repeat_opcode)) return false;
-    if (e.vector != c.vector_left) return false;
-    if ((c.sr & 0xffff00) != e.key.sr_high || (c.omr & (omr_sen | omr_xys)) != e.key.omr_bits) return false;
-    if ((c.sr & sr_lf) && c.la != e.key.la) return false;
+bool matches(const core &dsp, const entry &candidate) {
+    const auto &cpu = dsp.cpu;
+    if (candidate.rep_resume != (cpu.repeat_left != 0) || (candidate.rep_resume && candidate.rep_word != cpu.repeat_opcode)) return false;
+    if (candidate.vector != cpu.vector_left) return false;
+    if ((cpu.sr & 0xffff00) != candidate.key.sr_high || (cpu.omr & (omr_sen | omr_xys)) != candidate.key.omr_bits) return false;
+    if ((cpu.sr & sr_lf) && cpu.la != candidate.key.la) return false;
     for (u32 k = 0; k < 8; k += 2)
-        if ((static_cast<u64>(c.m[k]) | static_cast<u64>(c.m[k + 1]) << 32) != (static_cast<u64>(e.key.m[k]) | static_cast<u64>(e.key.m[k + 1]) << 32)) return false;
-    if (e.stack.empty()) return true;
-    if (c.omr & omr_sen) { if (c.sc < e.on_chip) return false; }
-    else if ((c.sp & 15) < e.on_chip) return false;
-    for (const auto &check : e.stack) {
-        const auto &slot = c.stack[(c.sp - check.depth) & 15];
+        if ((static_cast<u64>(cpu.m[k]) | static_cast<u64>(cpu.m[k + 1]) << 32) != (static_cast<u64>(candidate.key.m[k]) | static_cast<u64>(candidate.key.m[k + 1]) << 32)) return false;
+    if (candidate.stack.empty()) return true;
+    if (cpu.omr & omr_sen) { if (cpu.sc < candidate.on_chip) return false; }
+    else if ((cpu.sp & 15) < candidate.on_chip) return false;
+    for (const auto &check : candidate.stack) {
+        const auto &slot = cpu.stack[(cpu.sp - check.depth) & 15];
         if (check.check_ssh && slot.ssh != check.ssh) return false;
         if ((slot.ssl & check.ssl_mask) != check.ssl) return false;
     }
@@ -65,7 +65,7 @@ void rebuild_code_words(core &dsp, state &jit) {
     for (const auto &r : jit.regions) if (r->valid) for (u32 w : r->words) if (w < 0x1000) dsp.jit_code.set(w);
 }
 
-bool table_entry(const entry &e) { return e.stack.empty() && !e.rep_resume && !e.vector && e.pc < 0x2000; }
+bool table_entry(const entry &candidate) { return candidate.stack.empty() && !candidate.rep_resume && !candidate.vector && candidate.pc < 0x2000; }
 
 bool same_request(const request &a, const request &b) {
     return a.pc == b.pc && a.key == b.key && a.loop_top == b.loop_top && a.rep_resume == b.rep_resume && a.rep_word == b.rep_word &&
@@ -338,53 +338,53 @@ void enable(core &dsp, bool check, bool abort_on_mismatch) {
 
 template<bool check, bool census>
 bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
-    auto &j = *jit;
+    auto &jit_state = *jit;
     // A fast interrupt fetches its vector words with PC frozen.
     const u32 pc = cpu.vector_left ? cpu.vector_pc : cpu.pc;
     if (pc >= 0x2000) return false;
-    entry *e = j.last[pc];
-    if (!e || !matches(*this, *e)) {
-        e = nullptr;
-        for (entry *candidate : j.at[pc]) if (matches(*this, *candidate)) {
-            e = candidate;
+    entry *last = jit_state.last[pc];
+    if (!last || !matches(*this, *last)) {
+        last = nullptr;
+        for (entry *candidate : jit_state.at[pc]) if (matches(*this, *candidate)) {
+            last = candidate;
             break;
         }
-        if (!e) {
-            ++j.stats.misses;
+        if (!last) {
+            ++jit_state.stats.misses;
             return false;
         }
-        j.last[pc] = e;
+        jit_state.last[pc] = last;
     }
     {
         if constexpr (check) {
-            if (!j.shadow) {
-                j.shadow = std::make_unique<core>(model);
-                j.shadow->encoder_rom = encoder_rom;
+            if (!jit_state.shadow) {
+                jit_state.shadow = std::make_unique<core>(model);
+                jit_state.shadow->encoder_rom = encoder_rom;
             }
-            load_shadow(*j.shadow, *this);
+            load_shadow(*jit_state.shadow, *this);
         }
         jit_exit = 0;
         const u64 began = census ? census_ticks() : 0;
-        executed = j.drive(this, std::min<u64>(budget, static_cast<u64>(1) << 40), e->owner->code, e->index);
+        executed = jit_state.drive(this, std::min<u64>(budget, static_cast<u64>(1) << 40), last->owner->code, last->index);
         if constexpr (census) {
             code_tsc += census_ticks() - began;
-            ++j.stats.exit_whys[std::min<u32>(jit_why, 7)];
+            ++jit_state.stats.exit_whys[std::min<u32>(jit_why, 7)];
             if (jit_why == static_cast<u8>(exit_why::chainable)) {
-                const auto &slot = j.table_for(current_mode(*this)).slots[cpu.pc & 0x1fff];
-                ++(slot.code == j.return_stub ? j.stats.chain_stub : j.stats.chain_held);
+                const auto &slot = jit_state.table_for(current_mode(*this)).slots[cpu.pc & 0x1fff];
+                ++(slot.code == jit_state.return_stub ? jit_state.stats.chain_stub : jit_state.stats.chain_held);
             }
             jit_why = 0;
         }
         reason = jit_exit;
-        ++j.stats.entries_run;
-        ++j.stats.exits[std::min<u32>(reason, 2)];
-        ++e->owner->runs;
-        e->owner->ran += executed;
+        ++jit_state.stats.entries_run;
+        ++jit_state.stats.exits[std::min<u32>(reason, 2)];
+        ++last->owner->runs;
+        last->owner->ran += executed;
         retire_dma();
         if (reason != static_cast<u32>(exit::stopped) && cpu.pending_exceptions && !cpu.repeat_left && !cpu.vector_left && !cpu.halted)
             take_exception();
         if constexpr (check) {
-            auto &shadow = *j.shadow;
+            auto &shadow = *jit_state.shadow;
             const core::execution before = shadow.cpu;
             bool replay = true;
             std::array<u32, 16> trail{};
@@ -406,7 +406,7 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
             report += compare(*this, shadow);
             if (!report.empty()) {
                 std::fprintf(stderr, "[dsp-jit] MISMATCH %s region %04x entry %u (pc %04x) ran %llu, exit %u, budget %llu\n%s",
-                    model == kind::general ? "GP" : "EP", e->owner->pc, e->index, pc, static_cast<unsigned long long>(executed), reason,
+                    model == kind::general ? "GP" : "EP", last->owner->pc, last->index, pc, static_cast<unsigned long long>(executed), reason,
                     static_cast<unsigned long long>(budget), report.c_str());
                 std::fprintf(stderr, "  entry state: pc %04x sr %06x omr %06x sp %x lc %x la %x a %014llx b %014llx x %06x:%06x y %06x:%06x\n",
                     before.pc, before.sr, before.omr, before.sp, before.lc, before.la, static_cast<unsigned long long>(before.accumulator[0]),
@@ -415,8 +415,8 @@ bool core::jit_run(u64 budget, u64 &executed, u32 &reason) {
                 for (u32 k = trail_n > 16 ? trail_n - 16 : 0; k < trail_n; ++k) std::fprintf(stderr, " %04x", trail[k % 16]);
                 std::fprintf(stderr, "\n  code from the entry:\n");
                 listing(*this, pc, 24);
-                if (j.abort_on_mismatch) std::abort();
-                ++j.mismatches;
+                if (jit_state.abort_on_mismatch) std::abort();
+                ++jit_state.mismatches;
                 cpu = shadow.cpu;
                 x = shadow.x;
                 y = shadow.y;
@@ -435,157 +435,157 @@ template bool core::jit_run<false, true>(u64, u64 &, u32 &);
 template bool core::jit_run<true, false>(u64, u64 &, u32 &);
 template bool core::jit_run<true, true>(u64, u64 &, u32 &);
 bool core::jit_compile_now(u32 pc) {
-    auto &j = *jit;
+    auto &jit_state = *jit;
     const u32 vector = cpu.vector_left;
     if (vector) pc = cpu.vector_pc;
     if (pc >= 0x2000) return false;
     const mode key = current_mode(*this);
     const bool resume = cpu.repeat_left != 0;
     const u32 word = resume ? cpu.repeat_opcode : 0;
-    for (const auto &q : j.failed[pc & 0x1fff])
+    for (const auto &q : jit_state.failed[pc & 0x1fff])
         if (q.key == key && q.rep_resume == resume && q.rep_word == word && q.vector == vector) return false;
     const request q{pc, key, (cpu.sr & sr_lf) ? cpu.stack[cpu.sp & 15].ssh : 0, resume, word, vector};
-    if (j.async) {
+    if (jit_state.async) {
         jit_frame_start();
-        if (j.pending.empty()) {
-            j.queue.push_back(q);
+        if (jit_state.pending.empty()) {
+            jit_state.queue.push_back(q);
             jit_frame_start();
         }
-        return !j.pending.empty();
+        return !jit_state.pending.empty();
     }
-    j.queue.push_back(q);
+    jit_state.queue.push_back(q);
     jit_frame_start();
     return false;
 }
 
 void core::jit_frame_start() {
-    auto &j = *jit;
-    flush_if_full(*this, j);
+    auto &jit_state = *jit;
+    flush_if_full(*this, jit_state);
     bool changed = false;
-    if (j.checked_revision != program_revision) {
-        j.checked_revision = program_revision;
-        for (auto &r : j.regions) if (!r->valid && !r->retired && hash_words(*this, r->words) == r->hash) {
+    if (jit_state.checked_revision != program_revision) {
+        jit_state.checked_revision = program_revision;
+        for (auto &r : jit_state.regions) if (!r->valid && !r->retired && hash_words(*this, r->words) == r->hash) {
             r->valid = true;
-            add_entries(j, *r);
+            add_entries(jit_state, *r);
             changed = true;
-            ++j.stats.revived;
+            ++jit_state.stats.revived;
         }
     }
     const auto install = [&](std::unique_ptr<region> r) {
-        ++j.stats.regions;
+        ++jit_state.stats.regions;
         add_window_code(*r);
-        add_entries(j, *r);
-        j.regions.push_back(std::move(r));
+        add_entries(jit_state, *r);
+        jit_state.regions.push_back(std::move(r));
         changed = true;
     };
-    if (j.async) {
-        for (auto &result : take_finished(j)) {
-            j.pending.erase(std::remove_if(j.pending.begin(), j.pending.end(),
-                                           [&](const request &p) { return same_request(p, result.wanted); }), j.pending.end());
-            j.stats.compile_ns += result.ns;
-            j.stats.background_ns += result.ns;
+    if (jit_state.async) {
+        for (auto &result : take_finished(jit_state)) {
+            jit_state.pending.erase(std::remove_if(jit_state.pending.begin(), jit_state.pending.end(),
+                                           [&](const request &p) { return same_request(p, result.wanted); }), jit_state.pending.end());
+            jit_state.stats.compile_ns += result.ns;
+            jit_state.stats.background_ns += result.ns;
             if (!result.compiled) {
                 if (result.revision == program_revision) {
-                    ++j.stats.failed;
-                    j.failed[result.wanted.pc & 0x1fff].push_back(result.wanted);
+                    ++jit_state.stats.failed;
+                    jit_state.failed[result.wanted.pc & 0x1fff].push_back(result.wanted);
                 }
                 continue;
             }
-            if (result.fell_back) ++j.stats.window_fallbacks;
+            if (result.fell_back) ++jit_state.stats.window_fallbacks;
             if (hash_words(*this, result.compiled->words) != result.compiled->hash) {
-                ++j.stats.stale;
-                ++j.stats.regions;
+                ++jit_state.stats.stale;
+                ++jit_state.stats.regions;
                 add_window_code(*result.compiled);
                 result.compiled->valid = false;
-                j.regions.push_back(std::move(result.compiled));
-                j.checked_revision = ~0ull;
+                jit_state.regions.push_back(std::move(result.compiled));
+                jit_state.checked_revision = ~0ull;
                 continue;
             }
             install(std::move(result.compiled));
         }
     }
-    for (const auto &q : j.queue) {
+    for (const auto &q : jit_state.queue) {
         bool covered = false;
-        for (entry *e : j.at[q.pc & 0x1fff])
+        for (entry *e : jit_state.at[q.pc & 0x1fff])
             if (e->key == q.key && e->stack.empty() && e->rep_resume == q.rep_resume && e->rep_word == q.rep_word && e->vector == q.vector)
                 covered = true;
         if (covered) continue;
-        if (j.async) {
-            j.pending.push_back(q);
-            submit(*this, j, q);
+        if (jit_state.async) {
+            jit_state.pending.push_back(q);
+            submit(*this, jit_state, q);
             continue;
         }
-        prepare_context(*this, j);
+        prepare_context(*this, jit_state);
         const auto start = std::chrono::steady_clock::now();
         bool fell_back = false;
-        auto r = JIT::compile(*this, j, q, {j.ctx, &j.names}, window_ready(*this), fell_back);
-        j.stats.compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-        if (fell_back) ++j.stats.window_fallbacks;
+        auto r = JIT::compile(*this, jit_state, q, {jit_state.ctx, &jit_state.names}, window_ready(*this), fell_back);
+        jit_state.stats.compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        if (fell_back) ++jit_state.stats.window_fallbacks;
         if (!r) {
-            ++j.stats.failed;
-            j.failed[q.pc & 0x1fff].push_back(q);
+            ++jit_state.stats.failed;
+            jit_state.failed[q.pc & 0x1fff].push_back(q);
             continue;
         }
         install(std::move(r));
     }
-    j.queue.clear();
-    if (changed) rebuild_code_words(*this, j);
+    jit_state.queue.clear();
+    if (changed) rebuild_code_words(*this, jit_state);
 }
 
 void core::jit_program_words_changed() {
-    auto &j = *jit;
-    j.checked_revision = ~0ull;
+    auto &jit_state = *jit;
+    jit_state.checked_revision = ~0ull;
     bool any = false;
-    for (auto &r : j.regions) {
+    for (auto &r : jit_state.regions) {
         if (!r->valid || std::none_of(r->words.begin(), r->words.end(), [&](u32 w) { return w < 0x1000 && jit_changed.test(w); })) continue;
         r->valid = false;
-        remove_entries(j, *r);
+        remove_entries(jit_state, *r);
         any = true;
-        ++j.stats.invalidations;
+        ++jit_state.stats.invalidations;
     }
     jit_changed.reset();
-    if (any) rebuild_code_words(*this, j);
-    j.program_changed = true;
+    if (any) rebuild_code_words(*this, jit_state);
+    jit_state.program_changed = true;
 }
 
 void core::jit_mark_checked(u32 pc) {
-    auto &j = *jit;
-    j.checked_sites[pc & 0x1fff].store(true, std::memory_order_relaxed);
+    auto &jit_state = *jit;
+    jit_state.checked_sites[pc & 0x1fff].store(true, std::memory_order_relaxed);
     bool any = false;
-    for (auto &r : j.regions) {
+    for (auto &r : jit_state.regions) {
         if (r->retired || std::find(r->words.begin(), r->words.end(), pc) == r->words.end()) continue;
         if (r->valid) {
             r->valid = false;
-            remove_entries(j, *r);
+            remove_entries(jit_state, *r);
             any = true;
         }
         r->retired = true;
-        ++j.stats.invalidations;
+        ++jit_state.stats.invalidations;
     }
-    if (any) rebuild_code_words(*this, j);
+    if (any) rebuild_code_words(*this, jit_state);
 }
 
 void core::jit_program_changed(u32 address) {
-    auto &j = *jit;
-    j.checked_revision = ~0ull;
+    auto &jit_state = *jit;
+    jit_state.checked_revision = ~0ull;
     bool any = false;
     u32 set_aside = 0;
-    for (auto &r : j.regions) {
+    for (auto &r : jit_state.regions) {
         if (!r->valid) continue;
         if (address < 0x1000 && std::find(r->words.begin(), r->words.end(), address) == r->words.end()) continue;
         r->valid = false;
-        remove_entries(j, *r);
+        remove_entries(jit_state, *r);
         any = true;
-        ++j.stats.invalidations;
+        ++jit_state.stats.invalidations;
         ++set_aside;
     }
     if (set_aside) note_program_change(0, set_aside);
     if (address >= 0x1000) {
-        j.queue.clear();
-        for (auto &list : j.failed) list.clear();
+        jit_state.queue.clear();
+        for (auto &list : jit_state.failed) list.clear();
     }
-    if (any) rebuild_code_words(*this, j);
-    j.program_changed = true;
+    if (any) rebuild_code_words(*this, jit_state);
+    jit_state.program_changed = true;
 }
 }
 
@@ -667,25 +667,25 @@ u64 dsp56300_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
     return dsp->cpu.pending_exceptions ? helper_exit_after : helper_ok;
 }
 
-u64 dsp56300_jit_loop_step(core *dsp, u64 ft, u64 word) {
+u64 dsp56300_jit_loop_step(core *dsp, u64 fall_through, u64 word) {
     count_helper(dsp, 5);
-    auto &c = dsp->cpu;
-    u32 next = static_cast<u32>(ft) & 0xffffff;
-    if ((c.sr & sr_lf) && !c.repeat_left && next == ((c.la + 1) & 0xffffff)) {
-        const u32 lc_mask = (c.sr & (1u << 13)) ? 0xffff : 0xffffff; // SC: 16-bit LC
-        if (c.sr & sr_fv) {
-            c.lc = (c.lc - 1) & lc_mask;
-            next = c.stack[c.sp & 15].ssh;
-        } else if ((c.lc & lc_mask) == 1) {
+    auto &cpu = dsp->cpu;
+    u32 next = static_cast<u32>(fall_through) & 0xffffff;
+    if ((cpu.sr & sr_lf) && !cpu.repeat_left && next == ((cpu.la + 1) & 0xffffff)) {
+        const u32 lc_mask = (cpu.sr & (1u << 13)) ? 0xffff : 0xffffff; // SC: 16-bit LC
+        if (cpu.sr & sr_fv) {
+            cpu.lc = (cpu.lc - 1) & lc_mask;
+            next = cpu.stack[cpu.sp & 15].ssh;
+        } else if ((cpu.lc & lc_mask) == 1) {
             core::fault why = core::fault::none;
             if (!dsp->end_loop(why)) {
-                c.stopped = why;
-                c.fault_word = static_cast<u32>(word) & 0xffffff;
+                cpu.stopped = why;
+                cpu.fault_word = static_cast<u32>(word) & 0xffffff;
                 return helper_stopped << 32;
             }
         } else {
-            c.lc = (c.lc - 1) & lc_mask;
-            next = c.stack[c.sp & 15].ssh;
+            cpu.lc = (cpu.lc - 1) & lc_mask;
+            next = cpu.stack[cpu.sp & 15].ssh;
         }
     }
     return next & 0xffffff;
@@ -765,14 +765,14 @@ u64 dsp56300_jit_read_program(core *dsp, u64 address, u64 word) {
 
 u64 dsp56300_jit_write_program(core *dsp, u64 address, u64 value, u64 word) {
     count_helper(dsp, 11);
-    auto &j = *dsp->jit;
-    j.program_changed = false;
+    auto &jit_state = *dsp->jit;
+    jit_state.program_changed = false;
     if (!dsp->write_program(static_cast<u32>(address), static_cast<u32>(value))) {
         dsp->cpu.stopped = core::fault::program_address;
         dsp->cpu.fault_word = static_cast<u32>(word) & 0xffffff;
         return helper_stopped;
     }
-    return j.program_changed ? helper_exit_after : helper_ok;
+    return jit_state.program_changed ? helper_exit_after : helper_ok;
 }
 
 __attribute__((noinline)) void dsp56300_jit_driver_frame() { asm volatile("" ::: "memory"); }
@@ -799,13 +799,13 @@ u64 dsp56300_jit_end_loop(core *dsp, u64 word) {
 
 u64 dsp56300_jit_spin(core *dsp, u64 instructions, i64 left, u64 period) {
     count_helper(dsp, 14);
-    const auto &d = dsp->dma;
+    const auto &dma = dsp->dma;
     if (left <= 0) return 0;
     u64 passes = static_cast<u64>(left) / period;
-    if (d.in_flight && !(d.control & 8)) {
-        if (instructions >= d.done_at) return 0;
-        passes = std::min(passes, (d.done_at - instructions) / period);
-    } else if (!d.in_flight && d.done_at + period > instructions) return 0;
+    if (dma.in_flight && !(dma.control & 8)) {
+        if (instructions >= dma.done_at) return 0;
+        passes = std::min(passes, (dma.done_at - instructions) / period);
+    } else if (!dma.in_flight && dma.done_at + period > instructions) return 0;
     return passes * period;
 }
 }

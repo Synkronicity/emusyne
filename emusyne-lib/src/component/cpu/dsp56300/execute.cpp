@@ -55,8 +55,8 @@ struct engine {
     bool vector_mode;
     fault why{fault::none};
     engine(core &owner, core::execution &state) : dsp(owner), cpu(state), vector_mode(state.vector_left != 0) {}
-    bool fail(fault f) {
-        if (why == fault::none) why = f;
+    bool fail(fault reason) {
+        if (why == fault::none) why = reason;
         return false;
     }
 
@@ -184,14 +184,14 @@ struct engine {
 
     // V: L latches it.
     void standard_flags(i64 v, bool overflow, i32 carry = -1) {
-        u32 f = 0;
-        if (extension_in_use(v)) f |= sr_e;
-        if (unnormalized(v)) f |= sr_u;
-        if (bit(v, width() - 1)) f |= sr_n;
-        if (!(static_cast<u64>(v) & width_mask())) f |= sr_z;
-        if (overflow) f |= sr_v | sr_l;
+        u32 flags = 0;
+        if (extension_in_use(v)) flags |= sr_e;
+        if (unnormalized(v)) flags |= sr_u;
+        if (bit(v, width() - 1)) flags |= sr_n;
+        if (!(static_cast<u64>(v) & width_mask())) flags |= sr_z;
+        if (overflow) flags |= sr_v | sr_l;
         const u32 cleared = sr_e | sr_u | sr_n | sr_z | sr_v | (carry >= 0 ? sr_c : 0);
-        cpu.sr = (cpu.sr & ~cleared) | f | (carry > 0 ? sr_c : 0);
+        cpu.sr = (cpu.sr & ~cleared) | flags | (carry > 0 ? sr_c : 0);
     }
 
     // Arithmetic Saturation mode (3.2.3, SR.SM) limits an arithmetic result to 48 bits, 32 in SA
@@ -271,9 +271,9 @@ struct engine {
         return fail(fault::mode);
     }
     struct address_update { bool active{}; u32 rn{}, value{}; };
-    bool effective(const operand &o, u32 &address, address_update &update) {
+    bool effective(const operand &target, u32 &address, address_update &update) {
         update = {};
-        const u32 rn = o.rn & 7, r = cpu.r[rn] & address_mask();
+        const u32 rn = target.rn & 7, r = cpu.r[rn] & address_mask();
         u32 value = 0;
         const auto post = [&](i64 offset) {
             if (!modify(rn, offset, value)) return false;
@@ -281,7 +281,7 @@ struct engine {
             update = {true, rn, value};
             return true;
         };
-        switch (o.mode) {
+        switch (target.mode) {
             case 0: return post(-offset_register(rn));
             case 1: return post(offset_register(rn));
             case 2: return post(-1);
@@ -289,8 +289,8 @@ struct engine {
             case 4: address = r; return true;
             case 5: return modify(rn, offset_register(rn), address);
             case 7: if (!modify(rn, -1, value)) return false; address = value; update = {true, rn, value}; return true;
-            case operand::absolute: address = o.value & address_mask(); return true;
-            case operand::displacement: return modify(rn, sext(o.value, 24), address);
+            case operand::absolute: address = target.value & address_mask(); return true;
+            case operand::displacement: return modify(rn, sext(target.value, 24), address);
             default: return fail(fault::mode);
         }
     }
@@ -621,25 +621,25 @@ struct engine {
         return dsp.write_data(space == 1, address, value & 0xffffff) || fail(fault::data_address);
     }
 
-    bool read_operand(const operand &o, u32 space, u32 &value) {
-        if (o.mode == operand::immediate) {
-            value = o.value & 0xffffff;
+    bool read_operand(const operand &source, u32 space, u32 &value) {
+        if (source.mode == operand::immediate) {
+            value = source.value & 0xffffff;
             return true;
         }
-        if (o.mode == operand::reg) return read_register(o.value, value);
+        if (source.mode == operand::reg) return read_register(source.value, value);
         u32 address;
         address_update update;
-        if (!effective(o, address, update) || !read_memory(space, address, value)) return false;
+        if (!effective(source, address, update) || !read_memory(space, address, value)) return false;
         apply(update);
         return true;
     }
 
-    bool write_operand(const operand &o, u32 space, u32 value) {
-        if (o.mode == operand::reg) return write_register(o.value, value);
-        if (o.mode == operand::immediate) return fail(fault::mode);
+    bool write_operand(const operand &destination, u32 space, u32 value) {
+        if (destination.mode == operand::reg) return write_register(destination.value, value);
+        if (destination.mode == operand::immediate) return fail(fault::mode);
         u32 address;
         address_update update;
-        if (!effective(o, address, update) || !write_memory(space, address, value)) return false;
+        if (!effective(destination, address, update) || !write_memory(space, address, value)) return false;
         apply(update);
         return true;
     }
@@ -864,10 +864,10 @@ struct engine {
 }
 
 bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
-    engine e{*this, cpu};
+    engine executor{*this, cpu};
     const auto finish = [&](bool ok) {
-        if (ok && e.why == fault::none) return true;
-        why = e.why != fault::none ? e.why : fault::mode;
+        if (ok && executor.why == fault::none) return true;
+        why = executor.why != fault::none ? executor.why : fault::mode;
         return false;
     };
     switch (ins.kind) {
@@ -876,21 +876,21 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // The cache instructions trap as illegal with the cache disabled.
         if (!(cpu.sr & sr_ce)) {
             cpu.illegal_pc = pc;
-            e.raise(exc_illegal);
+            executor.raise(exc_illegal);
             return true;
         }
         if (ins.a) {
             u32 address;
             engine::address_update update;
-            if (!e.effective(ins.at, address, update)) return finish(false);
-            e.apply(update);
+            if (!executor.effective(ins.at, address, update)) return finish(false);
+            executor.apply(update);
         }
         return true;
-    case op::illegal: cpu.illegal_pc = pc; e.raise(exc_illegal); return true;
-    case op::trap: if (e.condition_holds(ins.condition)) e.raise(exc_trap); return true;
+    case op::illegal: cpu.illegal_pc = pc; executor.raise(exc_illegal); return true;
+    case op::trap: if (executor.condition_holds(ins.condition)) executor.raise(exc_trap); return true;
     case op::debug:
         // DEBUG waits for OnCE commands.
-        if (e.condition_holds(ins.condition)) cpu.halted = true;
+        if (executor.condition_holds(ins.condition)) cpu.halted = true;
         return true;
     case op::halt: cpu.halted = true; return true;
     case op::dsp_reset:
@@ -899,22 +899,22 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         return true;
     case op::rts: {
         u32 ssh, ssl;
-        if (!e.pull_entry(ssh, ssl)) return finish(false);
+        if (!executor.pull_entry(ssh, ssl)) return finish(false);
         next = ssh & 0xffffff;
         return finish(true);
     }
     case op::rti: {
         u32 ssh, ssl;
-        if (!e.pull_entry(ssh, ssl)) return finish(false);
+        if (!executor.pull_entry(ssh, ssl)) return finish(false);
         next = ssh & 0xffffff;
         cpu.sr = ssl & sr_writable;
         return finish(true);
     }
-    case op::enddo: return finish(e.end_loop());
+    case op::enddo: return finish(executor.end_loop());
     case op::brk: {
-        if (!e.condition_holds(ins.condition)) return true;
+        if (!executor.condition_holds(ins.condition)) return true;
         const u32 last = cpu.la;
-        if (!e.end_loop()) return finish(false);
+        if (!executor.end_loop()) return finish(false);
         next = (last + 1) & 0xffffff;
         return finish(true);
     }
@@ -923,27 +923,27 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         if (ins.a) {
             // The address register update happens whether or not the jump is taken.
             engine::address_update update;
-            if (!e.effective(ins.at, target, update)) return finish(false);
-            e.apply(update);
+            if (!executor.effective(ins.at, target, update)) return finish(false);
+            executor.apply(update);
         }
-        if (!e.condition_holds(ins.condition)) return finish(true);
-        if (ins.flags & 1) return finish(e.call(next, target, next));
+        if (!executor.condition_holds(ins.condition)) return finish(true);
+        if (ins.flags & 1) return finish(executor.call(next, target, next));
         next = target & 0xffffff;
         return finish(true);
     }
     case op::branch: {
-        if (!e.condition_holds(ins.condition)) return true;
+        if (!executor.condition_holds(ins.condition)) return true;
         const u32 target = (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff;
-        if (ins.flags & 1) return finish(e.call(next, target, next));
+        if (ins.flags & 1) return finish(executor.call(next, target, next));
         next = target;
         return true;
     }
     case op::bit_branch: {
         u32 value;
-        if (!e.read_operand(ins.at, ins.c, value)) return finish(false);
+        if (!executor.read_operand(ins.at, ins.c, value)) return finish(false);
         if (static_cast<bool>((value >> ins.b) & 1) != static_cast<bool>(ins.flags & 1)) return finish(true);
         const u32 target = ((ins.flags & 4) ? pc + ins.target : ins.target) & 0xffffff;
-        if (ins.flags & 2) return finish(e.call(next, target, next));
+        if (ins.flags & 2) return finish(executor.call(next, target, next));
         next = target;
         return finish(true);
     }
@@ -955,17 +955,17 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         u32 value, address = 0;
         engine::address_update update;
         if (in_memory) {
-            if (!e.effective(ins.at, address, update) || !e.read_memory(ins.c, address, value)) return finish(false);
-        } else if (!e.read_register(ins.at.value, value)) return finish(false);
+            if (!executor.effective(ins.at, address, update) || !executor.read_memory(ins.c, address, value)) return finish(false);
+        } else if (!executor.read_register(ins.at.value, value)) return finish(false);
         const u32 mask = 1u << ins.b;
         const bool tested = value & mask;
         if (ins.a != 3) {
             const u32 changed = ins.a == 0 ? value & ~mask : ins.a == 1 ? value | mask : value ^ mask;
-            if (in_memory) { if (!e.write_memory(ins.c, address, changed)) return finish(false); }
-            else if (!e.write_register(ins.at.value, changed)) return finish(false);
+            if (in_memory) { if (!executor.write_memory(ins.c, address, changed)) return finish(false); }
+            else if (!executor.write_register(ins.at.value, changed)) return finish(false);
         }
         if (!(sr && ins.a != 3)) cpu.sr = (cpu.sr & ~sr_c) | (tested ? sr_c : 0);
-        e.apply(update);
+        executor.apply(update);
         return finish(true);
     }
     case op::do_loop: {
@@ -974,17 +974,17 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // FV and leaves LC; a counted DO clears FV, or a loop nested in a DO FOREVER would inherit
         // it. A zero count skips the body unless SC is set, where it means 65536.
         const u32 loop_end = ((ins.flags & 1) ? pc + ins.target : ins.target) & 0xffffff;
-        if (!e.push_entry(cpu.la, cpu.lc)) return finish(false);
+        if (!executor.push_entry(cpu.la, cpu.lc)) return finish(false);
         if (!ins.a) {
             u32 count;
-            if (!e.read_operand(ins.at, ins.c, count)) return finish(false);
-            cpu.lc = count & e.address_mask();
+            if (!executor.read_operand(ins.at, ins.c, count)) return finish(false);
+            cpu.lc = count & executor.address_mask();
         }
-        if (!e.push_entry(next, cpu.sr)) return finish(false);
+        if (!executor.push_entry(next, cpu.sr)) return finish(false);
         cpu.la = loop_end;
         cpu.sr = (cpu.sr & ~sr_fv) | sr_lf | (ins.a ? sr_fv : 0);
-        if (!ins.a && !cpu.lc && !e.compat()) {
-            if (!e.end_loop()) return finish(false);
+        if (!ins.a && !cpu.lc && !executor.compat()) {
+            if (!executor.end_loop()) return finish(false);
             next = (loop_end + 1) & 0xffffff;
         }
         return finish(true);
@@ -993,8 +993,8 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // LC is saved, loaded with the count (zero repeating 65536 times), and the next word is
         // latched to run count times before LC comes back.
         u32 count;
-        if (!e.read_operand(ins.at, ins.c, count)) return finish(false);
-        count &= e.address_mask();
+        if (!executor.read_operand(ins.at, ins.c, count)) return finish(false);
+        count &= executor.address_mask();
         u32 word;
         if (!read_program(next, word)) {
             why = fault::program_address;
@@ -1018,29 +1018,29 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
                 case transfer::form::none: case transfer::form::immediate: case transfer::form::short_immediate: break;
                 case transfer::form::update: {
                     u32 unused;
-                    if (!e.effective(t.at, unused, updates[n])) return finish(false);
+                    if (!executor.effective(t.at, unused, updates[n])) return finish(false);
                     break;
                 }
                 case transfer::form::reg:
-                    if (!e.read_register(t.source, values[n][0])) return finish(false);
+                    if (!executor.read_register(t.source, values[n][0])) return finish(false);
                     break;
                 case transfer::form::memory:
-                    if (!e.effective(t.at, addresses[n], updates[n])) return finish(false);
-                    if (t.load) { if (!e.read_memory(t.y, addresses[n], values[n][0])) return finish(false); }
-                    else if (!e.read_register(t.reg, values[n][0])) return finish(false);
+                    if (!executor.effective(t.at, addresses[n], updates[n])) return finish(false);
+                    if (t.load) { if (!executor.read_memory(t.y, addresses[n], values[n][0])) return finish(false); }
+                    else if (!executor.read_register(t.reg, values[n][0])) return finish(false);
                     break;
                 case transfer::form::long_memory:
-                    if (!e.effective(t.at, addresses[n], updates[n])) return finish(false);
+                    if (!executor.effective(t.at, addresses[n], updates[n])) return finish(false);
                     if (t.load) {
-                        if (!e.read_memory(0, addresses[n], values[n][0]) || !e.read_memory(1, addresses[n], values[n][1]))
+                        if (!executor.read_memory(0, addresses[n], values[n][0]) || !executor.read_memory(1, addresses[n], values[n][1]))
                             return finish(false);
-                    } else if (!e.read_long(t.reg, values[n][0], values[n][1])) return finish(false);
+                    } else if (!executor.read_long(t.reg, values[n][0], values[n][1])) return finish(false);
                     break;
             }
         }
-        if (ins.alu.kind != alu_operation::form::none && e.condition_holds(ins.condition)) {
+        if (ins.alu.kind != alu_operation::form::none && executor.condition_holds(ins.condition)) {
             const u32 ccr = cpu.sr & 0xff;
-            e.run_alu(ins.alu);
+            executor.run_alu(ins.alu);
             if (ins.condition_keeps_ccr) cpu.sr = (cpu.sr & ~0xffu) | ccr;
         }
         for (u32 n = 0; n < 2; ++n) {
@@ -1048,15 +1048,15 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             bool ok = true;
             switch (t.kind) {
                 case transfer::form::none: case transfer::form::update: break;
-                case transfer::form::reg: ok = e.write_register(t.reg, values[n][0]); break;
-                case transfer::form::immediate: ok = e.write_register(t.reg, t.at.value); break;
-                case transfer::form::short_immediate: ok = e.write_short_immediate(t.reg, t.at.value); break;
+                case transfer::form::reg: ok = executor.write_register(t.reg, values[n][0]); break;
+                case transfer::form::immediate: ok = executor.write_register(t.reg, t.at.value); break;
+                case transfer::form::short_immediate: ok = executor.write_short_immediate(t.reg, t.at.value); break;
                 case transfer::form::memory:
-                    ok = t.load ? e.write_register(t.reg, values[n][0]) : e.write_memory(t.y, addresses[n], values[n][0]);
+                    ok = t.load ? executor.write_register(t.reg, values[n][0]) : executor.write_memory(t.y, addresses[n], values[n][0]);
                     break;
                 case transfer::form::long_memory:
-                    ok = t.load ? e.write_long(t.reg, values[n][0], values[n][1]) :
-                        (e.write_memory(0, addresses[n], values[n][0]) && e.write_memory(1, addresses[n], values[n][1]));
+                    ok = t.load ? executor.write_long(t.reg, values[n][0], values[n][1]) :
+                        (executor.write_memory(0, addresses[n], values[n][0]) && executor.write_memory(1, addresses[n], values[n][1]));
                     break;
             }
             if (!ok) return finish(false);
@@ -1069,73 +1069,73 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
                                   t.kind == transfer::form::short_immediate || (t.kind == transfer::form::memory && t.load);
                 moved = moved || (writes && t.reg == r_r0 + update.rn);
             }
-            if (!moved) e.apply(update);
+            if (!moved) executor.apply(update);
         }
         return finish(true);
     }
     case op::move_disp: {
         u32 address, value;
         engine::address_update unused;
-        if (!e.effective(ins.at, address, unused)) return finish(false);
-        if (ins.flags & 1) return finish(e.read_memory(ins.c, address, value) && e.write_register(ins.a, value));
-        return finish(e.read_register(ins.a, value) && e.write_memory(ins.c, address, value));
+        if (!executor.effective(ins.at, address, unused)) return finish(false);
+        if (ins.flags & 1) return finish(executor.read_memory(ins.c, address, value) && executor.write_register(ins.a, value));
+        return finish(executor.read_register(ins.a, value) && executor.write_memory(ins.c, address, value));
     }
     case op::movec: {
         u32 value;
         const u32 control = 32 + ins.a;
-        if (ins.flags & 1) return finish(e.read_operand(ins.at, ins.c, value) && e.write_register(control, value));
-        return finish(e.read_register(control, value) && e.write_operand(ins.at, ins.c, value));
+        if (ins.flags & 1) return finish(executor.read_operand(ins.at, ins.c, value) && executor.write_register(control, value));
+        return finish(executor.read_register(control, value) && executor.write_operand(ins.at, ins.c, value));
     }
     case op::movem: {
         u32 value;
-        if (ins.flags & 1) return finish(e.read_operand(ins.at, 2, value) && e.write_register(ins.a, value));
-        return finish(e.read_register(ins.a, value) && e.write_operand(ins.at, 2, value));
+        if (ins.flags & 1) return finish(executor.read_operand(ins.at, 2, value) && executor.write_register(ins.a, value));
+        return finish(executor.read_register(ins.a, value) && executor.write_operand(ins.at, 2, value));
     }
     case op::movep: {
         u32 value;
-        if (ins.flags & 1) return finish(e.read_operand(ins.second, ins.b, value) && e.write_operand(ins.at, ins.c, value));
-        return finish(e.read_operand(ins.at, ins.c, value) && e.write_operand(ins.second, ins.b, value));
+        if (ins.flags & 1) return finish(executor.read_operand(ins.second, ins.b, value) && executor.write_operand(ins.at, ins.c, value));
+        return finish(executor.read_operand(ins.at, ins.c, value) && executor.write_operand(ins.second, ins.b, value));
     }
     case op::lua: {
         // The address the mode would leave in Rn (or Rn plus a displacement); Rn is unchanged.
         u32 value;
         if (ins.at.mode == operand::displacement) {
-            if (!e.modify(ins.at.rn & 7, sext(ins.at.value, 24), value)) return finish(false);
+            if (!executor.modify(ins.at.rn & 7, sext(ins.at.value, 24), value)) return finish(false);
         } else {
             u32 address;
             engine::address_update update;
-            if (!e.effective(ins.at, address, update)) return finish(false);
+            if (!executor.effective(ins.at, address, update)) return finish(false);
             value = update.active ? update.value : address;
         }
-        return finish(e.write_register(ins.a, value));
+        return finish(executor.write_register(ins.a, value));
     }
     case op::lra:
-        return finish(e.write_register(ins.c, (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff));
+        return finish(executor.write_register(ins.c, (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff));
     case op::vsl: {
         // X:ea = S[47:24]; Y:ea = S[22:0] shifted left with bit i entering the LSB.
         u32 address;
         engine::address_update update;
-        if (!e.effective(ins.at, address, update)) return finish(false);
+        if (!executor.effective(ins.at, address, update)) return finish(false);
         const u64 a = cpu.accumulator[ins.a & 1];
-        if (!e.write_memory(0, address, static_cast<u32>(a >> 24) & 0xffffff) ||
-           !e.write_memory(1, address, ((static_cast<u32>(a) << 1) | ins.b) & 0xffffff)) return finish(false);
-        e.apply(update);
+        if (!executor.write_memory(0, address, static_cast<u32>(a >> 24) & 0xffffff) ||
+           !executor.write_memory(1, address, ((static_cast<u32>(a) << 1) | ins.b) & 0xffffff)) return finish(false);
+        executor.apply(update);
         return finish(true);
     }
     case op::alu_imm: {
         // A six-bit immediate is an unsigned integer right-aligned in a 24-bit word; either width
         // then enters the data ALU as a word.
-        const u32 d = ins.b, imm = (ins.flags & 1) ? ins.imm & 0xffffff : ins.imm & 63;
+        const u32 accumulator = ins.b, imm = (ins.flags & 1) ? ins.imm & 0xffffff : ins.imm & 63;
         if (ins.a == 0 || ins.a == 4 || ins.a == 5) {
-            const i64 s = e.bus_word(imm), dv = e.acc_value(d);
-            const engine::sum r = ins.a == 0 ? e.add(dv, s, 0) : e.subtract(dv, s, 0);
-            e.finish(d, r.value, r.overflow, r.carry, ins.a != 5, true);
+            const i64 s = executor.bus_word(imm), dv = executor.acc_value(accumulator);
+            const engine::sum r = ins.a == 0 ? executor.add(dv, s, 0) : executor.subtract(dv, s, 0);
+            executor.finish(accumulator, r.value, r.overflow, r.carry, ins.a != 5, true);
             return true;
         }
-        const u32 s = e.sixteen() ? imm & 0xffff : imm, v = e.msp(d);
+        const u32 s = executor.sixteen() ? imm & 0xffff : imm, v = executor.msp(accumulator);
         const u32 result = ins.a == 6 ? v & s : ins.a == 2 ? v | s : v ^ s;
-        e.set_msp(d, result);
-        e.logic_flags(result);
+        executor.set_msp(accumulator, result);
+        executor.logic_flags(result);
         return true;
     }
     case op::logic_control: {
@@ -1148,30 +1148,30 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         return true;
     }
     case op::shift: {
-        const u32 count = (ins.flags & 2) ? e.control_field(e.sss_register(ins.imm), 0) : ins.imm;
+        const u32 count = (ins.flags & 2) ? executor.control_field(executor.sss_register(ins.imm), 0) : ins.imm;
         switch (ins.a) {
-            case 0: e.shift_left(ins.b, e.acc_value(ins.c), count); break;
-            case 1: e.shift_right(ins.b, e.acc_value(ins.c), count); break;
-            default: e.logical_shift(ins.b, ins.a == 2, count); break;
+            case 0: executor.shift_left(ins.b, executor.acc_value(ins.c), count); break;
+            case 1: executor.shift_right(ins.b, executor.acc_value(ins.c), count); break;
+            default: executor.logical_shift(ins.b, ins.a == 2, count); break;
         }
         return true;
     }
     case op::inc_dec: {
-        const i64 dv = e.acc_value(ins.b);
-        const engine::sum r = ins.a ? e.subtract(dv, 1, 0) : e.add(dv, 1, 0);
-        e.finish(ins.b, r.value, r.overflow, r.carry, true, true);
+        const i64 dv = executor.acc_value(ins.b);
+        const engine::sum r = ins.a ? executor.subtract(dv, 1, 0) : executor.add(dv, 1, 0);
+        executor.finish(ins.b, r.value, r.overflow, r.carry, true, true);
         return true;
     }
     case op::div: {
         // One nonrestoring division step: D shifts left taking C into its LSB, then the divisor
         // is added when the signs of D and S differ and subtracted when they match. C = NOT the
         // result's sign (the quotient bit); V (and L) when the shift changed the sign.
-        const u32 w = e.width();
-        const i64 dv = e.acc_value(ins.b), s = e.register_word(cpu.data[jj_index[ins.a & 3]]);
+        const u32 w = executor.width();
+        const i64 dv = executor.acc_value(ins.b), s = executor.register_word(cpu.data[jj_index[ins.a & 3]]);
         const bool differ = (dv < 0) != (s < 0), overflow = engine::bit(dv, w - 1) != engine::bit(dv, w - 2);
         const i64 shifted = sext((static_cast<u64>(dv) << 1) | ((cpu.sr & sr_c) ? 1 : 0), w);
-        const engine::sum r = differ ? e.add(shifted, s, 0) : e.subtract(shifted, s, 0);
-        e.set_acc(ins.b, r.value);
+        const engine::sum r = differ ? executor.add(shifted, s, 0) : executor.subtract(shifted, s, 0);
+        executor.set_acc(ins.b, r.value);
         cpu.sr = (cpu.sr & ~(sr_c | sr_v)) | (engine::bit(r.value, w - 1) ? 0 : sr_c) | (overflow ? sr_v | sr_l : 0);
         return true;
     }
@@ -1182,13 +1182,13 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         const bool E = cpu.sr & sr_e, U = cpu.sr & sr_u, Z = cpu.sr & sr_z;
         if (!E && U && !Z) {
             u32 value;
-            if (!e.modify(ins.a & 7, -1, value)) return finish(false);
-            e.shift_left(ins.b, e.acc_value(ins.b), 1, false);
+            if (!executor.modify(ins.a & 7, -1, value)) return finish(false);
+            executor.shift_left(ins.b, executor.acc_value(ins.b), 1, false);
             cpu.r[ins.a & 7] = value;
         } else if (E) {
             u32 value;
-            if (!e.modify(ins.a & 7, 1, value)) return finish(false);
-            e.shift_right(ins.b, e.acc_value(ins.b), 1, false);
+            if (!executor.modify(ins.a & 7, 1, value)) return finish(false);
+            executor.shift_right(ins.b, executor.acc_value(ins.b), 1, false);
             cpu.r[ins.a & 7] = value;
         }
         return finish(true);
@@ -1196,18 +1196,18 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
     case op::normf: {
         // Shift by the signed count in S (the 16-bit datum in SA mode): right when positive, left
         // when negative. C is unaffected.
-        const u32 raw = e.sss_register(ins.a);
-        const i64 count = e.sixteen() ? sext((raw >> 8) & 0xffff, 16) : sext(raw, 24);
-        const i64 dv = e.acc_value(ins.b);
-        if (count >= 0) e.shift_right(ins.b, dv, static_cast<u32>(std::min<i64>(count, 63)), false);
-        else e.shift_left(ins.b, dv, static_cast<u32>(std::min<i64>(-count, 63)), false);
+        const u32 raw = executor.sss_register(ins.a);
+        const i64 count = executor.sixteen() ? sext((raw >> 8) & 0xffff, 16) : sext(raw, 24);
+        const i64 dv = executor.acc_value(ins.b);
+        if (count >= 0) executor.shift_right(ins.b, dv, static_cast<u32>(std::min<i64>(count, 63)), false);
+        else executor.shift_left(ins.b, dv, static_cast<u32>(std::min<i64>(-count, 63)), false);
         return true;
     }
     case op::clb: {
         // Nine minus the run of leading bits equal to the MSB, as a signed integer in D's MSP (the
         // LSP cleared, the extension sign-extended); zero for a zero source.
-        const u32 w = e.width();
-        const i64 sv = e.acc_value(ins.a);
+        const u32 w = executor.width();
+        const i64 sv = executor.acc_value(ins.a);
         i64 result = 0;
         if (sv) {
             const bool sign = engine::bit(sv, w - 1);
@@ -1215,16 +1215,16 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             while (run < w && engine::bit(sv, w - 1 - run) == sign) ++run;
             result = 9 - static_cast<i64>(run);
         }
-        e.set_acc(ins.b, result * (static_cast<i64>(1) << e.part()));
-        e.logic_flags(static_cast<u32>(result) & e.part_mask());
+        executor.set_acc(ins.b, result * (static_cast<i64>(1) << executor.part()));
+        executor.logic_flags(static_cast<u32>(result) & executor.part_mask());
         return true;
     }
     case op::merge: {
         // {S[11:0], D[35:24]} into D[47:24]; in SA mode {S[15:8], D[39:32]} into D[47:32].
-        const u32 s = e.sss_register(ins.a), v = e.msp(ins.b);
-        const u32 result = e.sixteen() ? (((s >> 8) & 0xff) << 8) | (v & 0xff) : ((s & 0xfff) << 12) | (v & 0xfff);
-        e.set_msp(ins.b, result);
-        e.logic_flags(result);
+        const u32 s = executor.sss_register(ins.a), v = executor.msp(ins.b);
+        const u32 result = executor.sixteen() ? (((s >> 8) & 0xff) << 8) | (v & 0xff) : ((s & 0xfff) << 12) | (v & 0xfff);
+        executor.set_msp(ins.b, result);
+        executor.logic_flags(result);
         return true;
     }
     case op::extract: case op::insert: {
@@ -1232,55 +1232,55 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // and 13-8 in SA mode). EXTRACT(U) right-aligns the field of S2 in D, sign- or
         // zero-extended; INSERT places S2's low bits at the offset, leaving D's other bits. In SA
         // mode the INSERT offset carries a bias of 16 (3.4.2).
-        const u32 control = (ins.flags & 2) ? ins.imm : e.sss_register(ins.a);
-        const u32 w = e.width(), field_width = e.control_field(control, 12), offset = e.control_field(control, 0);
+        const u32 control = (ins.flags & 2) ? ins.imm : executor.sss_register(ins.a);
+        const u32 w = executor.width(), field_width = executor.control_field(control, 12), offset = executor.control_field(control, 0);
         const u64 field_mask = (1ull << field_width) - 1;
         i64 result;
         if (ins.kind == op::extract) {
-            const u64 source = static_cast<u64>(e.acc_value(ins.c)) & e.width_mask();
+            const u64 source = static_cast<u64>(executor.acc_value(ins.c)) & executor.width_mask();
             u64 field = (source >> offset) & field_mask;
             if (!(ins.flags & 1) && field_width) field = static_cast<u64>(sext(field, field_width));
             result = sext(field, w);
         } else {
-            const u64 source = e.logic_source(e.qqq_register(ins.c)) & field_mask;
-            const i32 place = static_cast<i32>(offset) - (e.sixteen() ? 16 : 0);
+            const u64 source = executor.logic_source(executor.qqq_register(ins.c)) & field_mask;
+            const i32 place = static_cast<i32>(offset) - (executor.sixteen() ? 16 : 0);
             const u64 placed = place >= 0 ? source << place : source >> -place;
-            const u64 placed_mask = (place >= 0 ? field_mask << place : field_mask >> -place) & e.width_mask();
-            const u64 dv = static_cast<u64>(e.acc_value(ins.b)) & e.width_mask();
+            const u64 placed_mask = (place >= 0 ? field_mask << place : field_mask >> -place) & executor.width_mask();
+            const u64 dv = static_cast<u64>(executor.acc_value(ins.b)) & executor.width_mask();
             result = sext((dv & ~placed_mask) | (placed & placed_mask), w);
         }
-        e.set_acc(ins.b, result);
-        e.standard_flags(result, false, 0);
+        executor.set_acc(ins.b, result);
+        executor.standard_flags(result, false, 0);
         return true;
     }
     case op::cmpu: {
         // S2 - S1 as unsigned 48-bit values (32 in SA mode), the extension ignored; a word S1 is
         // left-aligned and zero-filled. V is cleared.
-        const u32 bits = e.width() - 8;
+        const u32 bits = executor.width() - 8;
         const u64 mask = (1ull << bits) - 1;
-        const u64 s2 = static_cast<u64>(e.acc_value(ins.b)) & mask;
-        const u64 s1 = ins.a ? static_cast<u64>(e.register_word(cpu.data[jj_index[(ins.a - 4) & 3]])) & mask : static_cast<u64>(e.acc_value(ins.b ^ 1)) & mask;
+        const u64 s2 = static_cast<u64>(executor.acc_value(ins.b)) & mask;
+        const u64 s1 = ins.a ? static_cast<u64>(executor.register_word(cpu.data[jj_index[(ins.a - 4) & 3]])) & mask : static_cast<u64>(executor.acc_value(ins.b ^ 1)) & mask;
         const u64 result = (s2 - s1) & mask;
         cpu.sr = (cpu.sr & ~(sr_c | sr_v | sr_z | sr_n)) | (s1 > s2 ? sr_c : 0) | (result ? 0 : sr_z) | (((result >> (bits - 1)) & 1) ? sr_n : 0);
         return true;
     }
     case op::multiply_n: {
         // S times 2^-n.
-        const i64 s = e.multiplicand(cpu.data[qq_n_index[ins.a & 3]], false);
-        const u32 n = ins.imm & 31, p = e.part();
-        e.multiply(ins.b, n <= p ? s * (static_cast<i64>(1) << (p - n)) : s >> (n - p), ins.flags, true);
+        const i64 s = executor.multiplicand(cpu.data[qq_n_index[ins.a & 3]], false);
+        const u32 n = ins.imm & 31, p = executor.part();
+        executor.multiply(ins.b, n <= p ? s * (static_cast<i64>(1) << (p - n)) : s >> (n - p), ins.flags, true);
         return true;
     }
     case op::multiply_imm: {
-        const i64 imm = e.sixteen() ? sext(ins.imm & 0xffff, 16) : sext(ins.imm, 24);
-        e.multiply(ins.b, imm * e.multiplicand(cpu.data[jj_index[ins.a & 3]], false) * 2, ins.flags, true);
+        const i64 imm = executor.sixteen() ? sext(ins.imm & 0xffff, 16) : sext(ins.imm, 24);
+        executor.multiply(ins.b, imm * executor.multiplicand(cpu.data[jj_index[ins.a & 3]], false) * 2, ins.flags, true);
         return true;
     }
     case op::multiply_su: {
         // Signed times unsigned, or unsigned times unsigned; never saturated.
         const auto &pair = qqqq_pairs[ins.a & 15];
-        const i64 prod = e.product(cpu.data[pair[0]], cpu.data[pair[1]], ins.flags & 4, true);
-        e.multiply(ins.b, prod, ((ins.flags & 1) ? 4u : 0u) | ((ins.flags & 2) ? 2u : 0u), false);
+        const i64 prod = executor.product(cpu.data[pair[0]], cpu.data[pair[1]], ins.flags & 4, true);
+        executor.multiply(ins.b, prod, ((ins.flags & 1) ? 4u : 0u) | ((ins.flags & 2) ? 2u : 0u), false);
         return true;
     }
     case op::dmac: {
@@ -1288,13 +1288,13 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         // added; only the signed form saturates.
         const auto &pair = qqqq_pairs[ins.a & 15];
         const u32 mode = (ins.flags >> 1) & 3; // 0 ss, 2 su, 3 uu
-        const i64 prod = e.product(cpu.data[pair[0]], cpu.data[pair[1]], mode == 3, mode >= 2);
-        e.multiply(ins.b, prod, ((ins.flags & 1) ? 4u : 0u) | 2u, mode == 0, e.part());
+        const i64 prod = executor.product(cpu.data[pair[0]], cpu.data[pair[1]], mode == 3, mode >= 2);
+        executor.multiply(ins.b, prod, ((ins.flags & 1) ? 4u : 0u) | 2u, mode == 0, executor.part());
         return true;
     }
     case op::tcc:
-        if (!e.condition_holds(ins.condition)) return true;
-        if (ins.flags & 1) e.transfer_source(ins.a, ins.b);
+        if (!executor.condition_holds(ins.condition)) return true;
+        if (ins.flags & 1) executor.transfer_source(ins.a, ins.b);
         if (ins.flags & 2) cpu.r[ins.imm & 7] = cpu.r[ins.c & 7];
         return true;
     }
@@ -1424,8 +1424,8 @@ bool core::execute_one() {
         retire_dma();
         return true;
     }
-    const auto stop = [&](fault f, u32 word) {
-        cpu.stopped = f;
+    const auto stop = [&](fault reason, u32 word) {
+        cpu.stopped = reason;
         cpu.fault_word = word;
         return false;
     };
@@ -1489,8 +1489,8 @@ bool core::execute_one() {
                 cpu.lc = (cpu.lc - 1) & lc_mask;
                 next = cpu.stack[cpu.sp & 15].ssh;
             } else if ((cpu.lc & lc_mask) == 1) {
-                engine e{*this, cpu};
-                if (!e.end_loop()) return stop(e.why != fault::none ? e.why : fault::stack, word);
+                engine executor{*this, cpu};
+                if (!executor.end_loop()) return stop(executor.why != fault::none ? executor.why : fault::stack, word);
             } else {
                 cpu.lc = (cpu.lc - 1) & lc_mask;
                 next = cpu.stack[cpu.sp & 15].ssh;
@@ -1538,38 +1538,38 @@ void core::report_illegal() const {
 }
 
 bool core::end_loop(fault &why) {
-    engine e{*this, cpu};
-    if (e.end_loop()) return true;
-    why = e.why != fault::none ? e.why : fault::stack;
+    engine executor{*this, cpu};
+    if (executor.end_loop()) return true;
+    why = executor.why != fault::none ? executor.why : fault::stack;
     return false;
 }
 
 bool core::jit_read_register(u32 code, u32 &value, fault &why) {
-    engine e{*this, cpu};
-    if (e.read_register(code, value)) return true;
-    why = e.why != fault::none ? e.why : fault::mode;
+    engine executor{*this, cpu};
+    if (executor.read_register(code, value)) return true;
+    why = executor.why != fault::none ? executor.why : fault::mode;
     return false;
 }
 
 bool core::jit_write_register(u32 code, u32 value, fault &why) {
-    engine e{*this, cpu};
-    if (e.write_register(code, value)) return true;
-    why = e.why != fault::none ? e.why : fault::mode;
+    engine executor{*this, cpu};
+    if (executor.write_register(code, value)) return true;
+    why = executor.why != fault::none ? executor.why : fault::mode;
     return false;
 }
 
 bool core::push_entry(u32 ssh, u32 ssl, fault &why) {
-    engine e{*this, cpu};
-    if (e.push_entry(ssh, ssl)) return true;
-    why = e.why != fault::none ? e.why : fault::stack;
+    engine executor{*this, cpu};
+    if (executor.push_entry(ssh, ssl)) return true;
+    why = executor.why != fault::none ? executor.why : fault::stack;
     return false;
 }
 
 bool core::return_from_interrupt(u32 &next, fault &why) {
-    engine e{*this, cpu};
+    engine executor{*this, cpu};
     u32 ssh, ssl;
-    if (!e.pull_entry(ssh, ssl)) {
-        why = e.why != fault::none ? e.why : fault::stack;
+    if (!executor.pull_entry(ssh, ssl)) {
+        why = executor.why != fault::none ? executor.why : fault::stack;
         return false;
     }
     next = ssh & 0xffffff;
@@ -1578,9 +1578,9 @@ bool core::return_from_interrupt(u32 &next, fault &why) {
 }
 
 bool core::pull_entry(u32 &ssh, u32 &ssl, fault &why) {
-    engine e{*this, cpu};
-    if (e.pull_entry(ssh, ssl)) return true;
-    why = e.why != fault::none ? e.why : fault::stack;
+    engine executor{*this, cpu};
+    if (executor.pull_entry(ssh, ssl)) return true;
+    why = executor.why != fault::none ? executor.why : fault::stack;
     return false;
 }
 }

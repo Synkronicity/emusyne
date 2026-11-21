@@ -28,20 +28,20 @@ constexpr u32 ssh6 = 60;
 bool decode_alu(u32 low, alu_operation &alu) {
     alu = {};
     if (!low) return true; // MOVE
-    const u8 d = static_cast<u8>((low >> 3) & 1);
+    const u8 accumulator = static_cast<u8>((low >> 3) & 1);
     if (low & 0x80) {
         alu.kind = alu_operation::form::multiply;
-        alu.accumulator = d;
+        alu.accumulator = accumulator;
         alu.source = static_cast<u8>((low >> 4) & 7);
         alu.flags = static_cast<u8>(low & 7);
         return true;
     }
     const u32 jjj = (low >> 4) & 7, kkk = low & 7;
     alu.kind = alu_operation::form::alu;
-    alu.accumulator = d;
+    alu.accumulator = accumulator;
     alu.source = static_cast<u8>(jjj);
-    const auto set = [&](alu_op o) {
-        alu.op = o;
+    const auto set = [&](alu_op operation) {
+        alu.op = operation;
         return true;
     };
     if (jjj == 0) {
@@ -62,7 +62,7 @@ bool decode_alu(u32 low, alu_operation &alu) {
             case 2: return set(alu_op::addl);
             case 3: return set(alu_op::clr);
             case 4: return set(alu_op::sub);
-            case 5: return set(d ? alu_op::max : alu_op::maxm);
+            case 5: return set(accumulator ? alu_op::max : alu_op::maxm);
             case 6: return set(alu_op::subl);
             default: return set(alu_op::not_);
         }
@@ -158,12 +158,12 @@ bool core::decode_parallel(u32 pc, u32 word, bool repeated, instruction &ins, fa
     const u32 move = word >> 8;
     // MMMRRR: mode 6 is the extension word, as an absolute address (RRR 000) or immediate data
     // (RRR 100, loads only).
-    const auto effective = [&](operand &o, u32 mmmrrr, bool absolute_ok, bool immediate_ok) -> bool {
-        o.mode = static_cast<u8>(mmmrrr >> 3);
-        o.rn = static_cast<u8>(mmmrrr & 7);
-        if (o.mode != 6) return true;
-        const bool immediate = o.rn == 4;
-        if (!(o.rn == 0 && absolute_ok) && !(immediate && immediate_ok)) {
+    const auto effective = [&](operand &target, u32 mmmrrr, bool absolute_ok, bool immediate_ok) -> bool {
+        target.mode = static_cast<u8>(mmmrrr >> 3);
+        target.rn = static_cast<u8>(mmmrrr & 7);
+        if (target.mode != 6) return true;
+        const bool immediate = target.rn == 4;
+        if (!(target.rn == 0 && absolute_ok) && !(immediate && immediate_ok)) {
             why = fault::opcode;
             return false;
         }
@@ -171,13 +171,13 @@ bool core::decode_parallel(u32 pc, u32 word, bool repeated, instruction &ins, fa
             why = fault::mode;
             return false;
         }
-        if (!read_program((pc + 1) & 0xffffff, o.value)) {
+        if (!read_program((pc + 1) & 0xffffff, target.value)) {
             why = fault::program_address;
             return false;
         }
-        o.value &= 0xffffff;
+        target.value &= 0xffffff;
         ins.words = 2;
-        o.mode = immediate ? operand::immediate : operand::absolute;
+        target.mode = immediate ? operand::immediate : operand::absolute;
         return true;
     };
     const auto memory = [&](transfer &t, bool y, bool load, u32 reg, u32 mmmrrr, bool long_forms) -> bool {
@@ -315,29 +315,29 @@ bool core::decode(u32 pc, u32 word, bool repeated, instruction &ins, fault &why)
     };
     // MMMRRR effective address: modes 0-5 and 7 on Rn; mode 6 is the extension word, RRR 000 an
     // absolute address and RRR 100 immediate data where the instruction may read one.
-    const auto effective = [&](operand &o, u32 mmmrrr, bool absolute_ok, bool immediate_ok) -> bool {
-        o.mode = static_cast<u8>(mmmrrr >> 3);
-        o.rn = static_cast<u8>(mmmrrr & 7);
-        if (o.mode != 6) return true;
-        if (o.rn == 0 && absolute_ok) {
-            if (!extension(o.value)) return false;
-            o.mode = operand::absolute;
+    const auto effective = [&](operand &target, u32 mmmrrr, bool absolute_ok, bool immediate_ok) -> bool {
+        target.mode = static_cast<u8>(mmmrrr >> 3);
+        target.rn = static_cast<u8>(mmmrrr & 7);
+        if (target.mode != 6) return true;
+        if (target.rn == 0 && absolute_ok) {
+            if (!extension(target.value)) return false;
+            target.mode = operand::absolute;
             return true;
         }
-        if (o.rn == 4 && immediate_ok) {
-            if (!extension(o.value)) return false;
-            o.mode = operand::immediate;
+        if (target.rn == 4 && immediate_ok) {
+            if (!extension(target.value)) return false;
+            target.mode = operand::immediate;
             return true;
         }
         return bad();
     };
-    const auto absolute = [](operand &o, u32 address) {
-        o.mode = operand::absolute;
-        o.value = address & 0xffffff;
+    const auto absolute = [](operand &target, u32 address) {
+        target.mode = operand::absolute;
+        target.value = address & 0xffffff;
     };
-    const auto reg = [](operand &o, u32 code) {
-        o.mode = operand::reg;
-        o.value = code;
+    const auto reg = [](operand &target, u32 code) {
+        target.mode = operand::reg;
+        target.value = code;
     };
     // Bit numbers are five bits (0-23) in every form. The manual's 4-bit `bbbb` rows are typos: its
     // own BCHG D row, its 0-23 range, and the Dolby EP's `bset #20,omr` (0AFA74) use bit 4.
