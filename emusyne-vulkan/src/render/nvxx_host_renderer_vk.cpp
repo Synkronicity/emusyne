@@ -20,7 +20,7 @@
 #include "helpers/work_pool.h"
 #include "helpers/ram_write_log.h"
 #include "component/gpu/nvxx/texture/swizzle.h"
-#include "component/gpu/nvxx/texture/texture_format.h"
+#include "component/gpu/nvxx/texture/format.h"
 
 namespace {
 struct write_log_session {

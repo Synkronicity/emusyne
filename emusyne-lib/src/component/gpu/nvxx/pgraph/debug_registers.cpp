@@ -1,4 +1,4 @@
-#include "control.h"
+#include "debug_registers.h"
 
 namespace NVxx {
 const std::array<u32 graphics_control::*, 10> graphics_control::fields{

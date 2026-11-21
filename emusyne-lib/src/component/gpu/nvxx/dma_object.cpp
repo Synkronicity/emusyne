@@ -1,4 +1,4 @@
-#include "../nvxx.h"
+#include "nvxx.h"
 
 #include <cstring>
 #include <iterator>

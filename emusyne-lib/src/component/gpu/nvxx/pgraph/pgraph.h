@@ -1,8 +1,8 @@
 #pragma once
 #include "helpers/int.h"
 #include "fixed_function.h"
-#include "context.h"
-#include "control.h"
+#include "context_switch.h"
+#include "debug_registers.h"
 #include "rdi.h"
 #include "vsh.h"
 #include <algorithm>

@@ -1,6 +1,6 @@
 #include "render_batch.h"
 #include "nvxx.h"
-#include "texture/texture_format.h"
+#include "texture/format.h"
 #include "helpers/work_pool.h"
 #include "helpers/ram_write_log.h"
 #include <algorithm>

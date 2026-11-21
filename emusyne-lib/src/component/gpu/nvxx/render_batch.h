@@ -3,7 +3,7 @@
 #include "pgraph/pgraph.h"
 #include "display/scanout.h"
 #include "display/pvideo.h"
-#include "texture/texture_format.h"
+#include "texture/format.h"
 #include "component/gpu/coherence/source_check.h"
 #include <array>
 #include <memory>

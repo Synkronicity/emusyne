@@ -25,7 +25,7 @@
 #include "component/gpu/nvxx/nvxx.h"
 #include "component/gpu/nvxx/render_batch.h"
 #include "component/gpu/nvxx/pgraph/target_blend.h"
-#include "component/gpu/nvxx/texture/texture_format.h"
+#include "component/gpu/nvxx/texture/format.h"
 
 struct vk_context;
 struct VmaAllocator_T;

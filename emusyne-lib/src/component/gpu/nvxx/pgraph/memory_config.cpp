@@ -1,4 +1,4 @@
-#include "memory.h"
+#include "memory_config.h"
 
 namespace NVxx {
 bool graphics_memory::read(u32 offset, u32 &value) const {

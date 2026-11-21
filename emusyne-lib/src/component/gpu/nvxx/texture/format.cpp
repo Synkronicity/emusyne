@@ -1,4 +1,4 @@
-#include "texture_format.h"
+#include "format.h"
 #include "swizzle.h"
 
 #include <algorithm>

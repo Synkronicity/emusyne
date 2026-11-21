@@ -1,4 +1,4 @@
-#include "tiles.h"
+#include "tile_bank.h"
 
 namespace NVxx {
 bool tile_bank::read(u32 offset, u32 &value) const {

@@ -15,7 +15,7 @@
 #include "imgui.h"
 #include "my_texture.h"
 #include "component/gpu/nvxx/inspect.h"
-#include "component/gpu/nvxx/texture/texture_format.h"
+#include "component/gpu/nvxx/texture/format.h"
 #include "render/nvxx_host_renderer_vk.h"
 #include "render/nvxx_inspect_vk.h"
 #include "render/vk_context.h"

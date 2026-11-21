@@ -13,7 +13,7 @@
 #include <cstring>
 
 #include "component/gpu/nvxx/texture/swizzle.h"
-#include "component/gpu/nvxx/texture/texture_format.h"
+#include "component/gpu/nvxx/texture/format.h"
 #include "helpers/work_pool.h"
 #include "helpers/render_census.h"
 #include "render/vk_context.h"

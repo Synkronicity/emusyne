@@ -14,10 +14,10 @@
 #include "display/pvideo.h"
 #include "pgraph/pgraph.h"
 #include "pgraph/2d.h"
-#include "texture/tiles.h"
+#include "tile_bank.h"
 #include "regs.h"
 #include "chip.h"
-#include "pfifo/dma.h"
+#include "dma_object.h"
 #include "component/gpu/coherence/board.h"
 #include "component/gpu/coherence/page_set.h"
 

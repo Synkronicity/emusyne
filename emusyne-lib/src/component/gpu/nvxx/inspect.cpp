@@ -1,6 +1,6 @@
 #include "inspect.h"
 #include "render_batch.h"
-#include "texture/texture_format.h"
+#include "texture/format.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
