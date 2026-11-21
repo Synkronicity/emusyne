@@ -130,6 +130,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_smc.cpp"
         "src/system/xbox/xbox_smc.h"
         "src/system/xbox/xbox_eeprom.h"
+        "src/system/xbox/xbox_eeprom.cpp"
         "src/component/gpu/coherence/board.h"
         "src/component/gpu/coherence/host_copies.h"
         "src/component/gpu/coherence/page_set.h"

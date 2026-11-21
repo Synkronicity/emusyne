@@ -83,6 +83,42 @@ void core::advance_devices_to(u64 now) {
     failed();
 }
 
+void core::hold_ide_for_cpu() {
+    if (!ide_done_at || !ide_done_cpu) return;
+    const u64 had = cpu_time_now();
+    if (had >= ide_done_cpu) return;
+    const u64 board = std::max(master_cycles, board_at(dynamic.host.counter()));
+    const u64 look = board + std::max<u64>(ide_done_cpu - had, ide_cpu_wait_ticks);
+    if (look > ide_done_at) {
+        ide_done_at = look;
+        schedule_deadline(ide_done_at);
+    }
+}
+
+void core::hold_smc_for_cpu() {
+    if (smc.boot != SMC::core::boot_state::challenge || !smc_challenge_cpu) return;
+    const u64 had = cpu_time_now();
+    if (had >= smc_challenge_cpu) return;
+    const u64 board = std::max(master_cycles, board_at(dynamic.host.counter()));
+    const u64 look = board + std::max<u64>(smc_challenge_cpu - had, ide_cpu_wait_ticks);
+    if (look > smc.challenge_due) {
+        smc.challenge_due = look;
+        schedule_deadline(smc.challenge_due);
+    }
+}
+
+void core::advance_smc(u64 now) {
+    const bool waiting = smc.boot == SMC::core::boot_state::waiting_ram;
+    if (dynamic.enabled && smc.boot == SMC::core::boot_state::challenge && now >= smc.challenge_due) {
+        const u64 had = cpu_time_now();
+        if (had < smc_challenge_cpu)
+            smc.challenge_due = now + std::max<u64>(smc_challenge_cpu - had, timing_hz / 1'000'000);
+    }
+    smc.advance(now);
+    if (waiting && smc.boot == SMC::core::boot_state::challenge)
+        smc_challenge_cpu = dynamic.enabled ? cpu_time_now() + SMC::core::challenge_ticks * 40 : 0;
+}
+
 void core::begin_dynamic_slice(u64 event_board) {
     dynamic_resume();
     const u64 counter = dynamic.host.counter();
