@@ -392,6 +392,7 @@ core::core(jsm::systems in_kind) :
 
 core::~core()
 {
+    scheduler.clear();
     delete mars;
 }
 
