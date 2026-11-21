@@ -125,7 +125,7 @@ struct sh4_mir {
     void *build_epi_handler(const sh4_mir_layout &L, const sh4_mir_dispatch &D);
 #endif
 
-    mir_block_fn compile_block(const u16 *opcodes, u32 nops, const sh4_mir_layout &L, u32 end_pc, u8 entry_slice = 0, sh4_mir_link *lk = nullptr, bool mmu = false, bool nofast = false,
+    mir_block_fn compile_block(const u16 *opcodes, u32 nops, const sh4_mir_layout &layout, u32 end_pc, u8 entry_slice = 0, sh4_mir_link *lk = nullptr, bool mmu = false, bool nofast = false,
                                const sh4_mir_seg *xseg = nullptr, u32 nxseg = 0) {
         if (mmu && nofast) nxseg = 0;
         last_div_idioms = 0;
@@ -334,67 +334,67 @@ struct sh4_mir {
         snprintf(prasn, sizeof prasn, "sh4ras_%d", s);
         MIR_item_t proto_ras = MIR_new_proto(ctx, prasn, 0, nullptr, 2, MIR_T_U32, "kind", MIR_T_U32, "value");
 #endif
-        MIR_item_t fi = MIR_new_func(ctx, nm, 0, nullptr, 0);
-        MIR_func_t fn = fi->u.func;
-        MIR_reg_t cpu = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
-        MIR_reg_t gret = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, "gret", SH4_JIT_HR_RET);
-        MIR_reg_t gnext = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, "gnext", SH4_JIT_HR_NEXT);
-        MIR_reg_t t0 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "t0");
-        MIR_reg_t t1 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "t1");
-        MIR_reg_t t2 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "t2");
-        MIR_reg_t t3 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "t3");
-        MIR_reg_t taddr = MIR_new_func_reg(ctx, fn, MIR_T_I64, "taddr");
-        MIR_reg_t tval = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tval");
-        MIR_reg_t tpa = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tpa");
-        MIR_reg_t txa = MIR_new_func_reg(ctx, fn, MIR_T_I64, "txa");
-        MIR_reg_t tptr = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tptr");
-        MIR_reg_t tc = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tc");
-        MIR_reg_t tfn = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tfn");
-        MIR_reg_t tbr = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tbr");
-        MIR_reg_t tmc = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tmc");
-        MIR_reg_t tcka = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tcka");
-        MIR_reg_t tcko = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tcko");
-        MIR_reg_t tbit = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tbit");
-        MIR_reg_t ft0 = MIR_new_func_reg(ctx, fn, MIR_T_F, "ft0");
-        MIR_reg_t ft1 = MIR_new_func_reg(ctx, fn, MIR_T_F, "ft1");
-        MIR_reg_t ft2 = MIR_new_func_reg(ctx, fn, MIR_T_F, "ft2");
+        MIR_item_t func_item = MIR_new_func(ctx, nm, 0, nullptr, 0);
+        MIR_func_t func = func_item->u.func;
+        MIR_reg_t cpu = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
+        MIR_reg_t gret = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gret", SH4_JIT_HR_RET);
+        MIR_reg_t gnext = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gnext", SH4_JIT_HR_NEXT);
+        MIR_reg_t tmp0 = MIR_new_func_reg(ctx, func, MIR_T_I64, "t0");
+        MIR_reg_t tmp1 = MIR_new_func_reg(ctx, func, MIR_T_I64, "t1");
+        MIR_reg_t tmp2 = MIR_new_func_reg(ctx, func, MIR_T_I64, "t2");
+        MIR_reg_t tmp3 = MIR_new_func_reg(ctx, func, MIR_T_I64, "t3");
+        MIR_reg_t taddr = MIR_new_func_reg(ctx, func, MIR_T_I64, "taddr");
+        MIR_reg_t tval = MIR_new_func_reg(ctx, func, MIR_T_I64, "tval");
+        MIR_reg_t tpa = MIR_new_func_reg(ctx, func, MIR_T_I64, "tpa");
+        MIR_reg_t txa = MIR_new_func_reg(ctx, func, MIR_T_I64, "txa");
+        MIR_reg_t tptr = MIR_new_func_reg(ctx, func, MIR_T_I64, "tptr");
+        MIR_reg_t tmp_const = MIR_new_func_reg(ctx, func, MIR_T_I64, "tc");
+        MIR_reg_t tfn = MIR_new_func_reg(ctx, func, MIR_T_I64, "tfn");
+        MIR_reg_t tbr = MIR_new_func_reg(ctx, func, MIR_T_I64, "tbr");
+        MIR_reg_t tmc = MIR_new_func_reg(ctx, func, MIR_T_I64, "tmc");
+        MIR_reg_t tcka = MIR_new_func_reg(ctx, func, MIR_T_I64, "tcka");
+        MIR_reg_t tcko = MIR_new_func_reg(ctx, func, MIR_T_I64, "tcko");
+        MIR_reg_t tbit = MIR_new_func_reg(ctx, func, MIR_T_I64, "tbit");
+        MIR_reg_t ft0 = MIR_new_func_reg(ctx, func, MIR_T_F, "ft0");
+        MIR_reg_t ft1 = MIR_new_func_reg(ctx, func, MIR_T_F, "ft1");
+        MIR_reg_t ft2 = MIR_new_func_reg(ctx, func, MIR_T_F, "ft2");
         MIR_reg_t fv[4];
         for (i32 i = 0; i < 4; i++) {
             char vn[8];
             snprintf(vn, sizeof vn, "fv%d", i);
-            fv[i] = MIR_new_func_reg(ctx, fn, MIR_T_F, vn);
+            fv[i] = MIR_new_func_reg(ctx, func, MIR_T_F, vn);
         }
-        MIR_reg_t dt0 = MIR_new_func_reg(ctx, fn, MIR_T_D, "dt0");
-        MIR_reg_t dt1 = MIR_new_func_reg(ctx, fn, MIR_T_D, "dt1");
-        MIR_reg_t dt2 = MIR_new_func_reg(ctx, fn, MIR_T_D, "dt2");
+        MIR_reg_t dt0 = MIR_new_func_reg(ctx, func, MIR_T_D, "dt0");
+        MIR_reg_t dt1 = MIR_new_func_reg(ctx, func, MIR_T_D, "dt1");
+        MIR_reg_t dt2 = MIR_new_func_reg(ctx, func, MIR_T_D, "dt2");
 
-        MIR_reg_t r[16];
+        MIR_reg_t gpr_reg[16];
         u32 npin = regpin < sh4_rpin_max ? regpin : sh4_rpin_max;
         for (i32 i = 0; i < 16; i++) {
             char rn[8];
             if (sh4_rpinned(static_cast<u32>(i), npin)) {
                 snprintf(rn, sizeof rn, "gR%d", i);
-                r[i] = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, rn, sh4_rpin_hr[static_cast<u32>(i) - sh4_rpin_base]);
+                gpr_reg[i] = MIR_new_global_func_reg(ctx, func, MIR_T_I64, rn, sh4_rpin_hr[static_cast<u32>(i) - sh4_rpin_base]);
             } else {
                 snprintf(rn, sizeof rn, "r%d", i);
-                r[i] = MIR_new_func_reg(ctx, fn, MIR_T_I64, rn);
+                gpr_reg[i] = MIR_new_func_reg(ctx, func, MIR_T_I64, rn);
             }
         }
 
-        auto MEM = [&](i64 off) { return MIR_new_mem_op(ctx, MIR_T_I32, off, cpu, 0, 1); };
-        auto reg = [&](MIR_reg_t x) { return MIR_new_reg_op(ctx, x); };
-        auto imm = [&](i64 v) { return MIR_new_int_op(ctx, v); };
-        auto e3 = [&](MIR_insn_code_t c, MIR_op_t d, MIR_op_t a, MIR_op_t b) { MIR_append_insn(ctx, fi, MIR_new_insn(ctx, c, d, a, b)); };
-        auto e2 = [&](MIR_insn_code_t c, MIR_op_t d, MIR_op_t a) { MIR_append_insn(ctx, fi, MIR_new_insn(ctx, c, d, a)); };
+        auto cpu_field = [&](i64 off) { return MIR_new_mem_op(ctx, MIR_T_I32, off, cpu, 0, 1); };
+        auto reg_op = [&](MIR_reg_t x) { return MIR_new_reg_op(ctx, x); };
+        auto int_op = [&](i64 v) { return MIR_new_int_op(ctx, v); };
+        auto emit3 = [&](MIR_insn_code_t c, MIR_op_t d, MIR_op_t a, MIR_op_t b) { MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, c, d, a, b)); };
+        auto emit2 = [&](MIR_insn_code_t c, MIR_op_t d, MIR_op_t a) { MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, c, d, a)); };
 #if SH4_REFINE_STATS
-        MIR_reg_t rst0 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "rst0"), rst1 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "rst1"),
-                  rst2 = MIR_new_func_reg(ctx, fn, MIR_T_I64, "rst2");
+        MIR_reg_t rst0 = MIR_new_func_reg(ctx, func, MIR_T_I64, "rst0"), rst1 = MIR_new_func_reg(ctx, func, MIR_T_I64, "rst1"),
+                  rst2 = MIR_new_func_reg(ctx, func, MIR_T_I64, "rst2");
         auto stat = [&](u64 *counter, i64 n = 1) {
             if (!n) return;
-            e2(MIR_MOV, reg(rst0), imm(reinterpret_cast<i64>(counter)));
-            e2(MIR_MOV, reg(rst1), MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1));
-            e3(MIR_ADD, reg(rst1), reg(rst1), imm(n));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1), reg(rst1));
+            emit2(MIR_MOV, reg_op(rst0), int_op(reinterpret_cast<i64>(counter)));
+            emit2(MIR_MOV, reg_op(rst1), MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1));
+            emit3(MIR_ADD, reg_op(rst1), reg_op(rst1), int_op(n));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1), reg_op(rst1));
         };
         g_refine.compiled.fetch_add(1, std::memory_order_relaxed);
         if (cur_no_fastmem) g_refine.compiled_demoted.fetch_add(1, std::memory_order_relaxed);
@@ -403,61 +403,61 @@ struct sh4_mir {
 #else
 #define SH4_STAT(...) ((void)0)
 #endif
-        auto Rr = [&](u32 i) { return reg(r[i]); };
+        auto gpr = [&](u32 i) { return reg_op(gpr_reg[i]); };
         auto pin_csync_pre = [&] {
             for (u32 p2 = SH4_JIT_RPIN_NCALLEE; p2 < npin; p2++) {
                 u32 gi = sh4_rpin_base + p2;
-                e2(MIR_MOV, MEM(L.r + static_cast<i64>(gi) * 4), Rr(gi));
+                emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(gi) * 4), gpr(gi));
             }
         };
         auto pin_csync_post = [&] {
             for (u32 p2 = SH4_JIT_RPIN_NCALLEE; p2 < npin; p2++) {
                 u32 gi = sh4_rpin_base + p2;
-                e2(MIR_MOV, Rr(gi), MEM(L.r + static_cast<i64>(gi) * 4));
+                emit2(MIR_MOV, gpr(gi), cpu_field(layout.r + static_cast<i64>(gi) * 4));
             }
         };
         auto log_imm = [&](MIR_insn_code_t c, MIR_op_t d, MIR_op_t a, i64 v) {
-            e2(MIR_MOV, reg(t3), imm(v));
-            e3(c, d, a, reg(t3));
+            emit2(MIR_MOV, reg_op(tmp3), int_op(v));
+            emit3(c, d, a, reg_op(tmp3));
         };
-        auto setT = [&](MIR_reg_t tv) {
-            e2(MIR_MOV, reg(t2), MEM(L.sr));
-            e3(MIR_ANDS, reg(t2), reg(t2), imm(-2));
-            e3(MIR_ORS, reg(t2), reg(t2), reg(tv));
-            e2(MIR_MOV, MEM(L.sr), reg(t2));
+        auto store_sr_t = [&](MIR_reg_t tv) {
+            emit2(MIR_MOV, reg_op(tmp2), cpu_field(layout.sr));
+            emit3(MIR_ANDS, reg_op(tmp2), reg_op(tmp2), int_op(-2));
+            emit3(MIR_ORS, reg_op(tmp2), reg_op(tmp2), reg_op(tv));
+            emit2(MIR_MOV, cpu_field(layout.sr), reg_op(tmp2));
         };
-        auto FRf = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_F, L.fb0 + static_cast<i64>((i ^ 1) * 4), cpu, 0, 1); };
-        auto FRu = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_U32, L.fb0 + static_cast<i64>((i ^ 1) * 4), cpu, 0, 1); };
-        auto XFf = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_F, L.fb1 + static_cast<i64>((i ^ 1) * 4), cpu, 0, 1); };
-        auto DRX = [&](u32 field) { return MIR_new_mem_op(ctx, MIR_T_I64, ((field & 1) ? L.fb1 : L.fb0) + static_cast<i64>(field >> 1) * 8, cpu, 0, 1); };
-        auto DRf = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_D, L.fb0 + static_cast<i64>(i) * 8, cpu, 0, 1); };
-        auto DRu = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_I64, L.fb0 + static_cast<i64>(i) * 8, cpu, 0, 1); };
+        auto FRf = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_F, layout.fb0 + static_cast<i64>((i ^ 1) * 4), cpu, 0, 1); };
+        auto FRu = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_U32, layout.fb0 + static_cast<i64>((i ^ 1) * 4), cpu, 0, 1); };
+        auto XFf = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_F, layout.fb1 + static_cast<i64>((i ^ 1) * 4), cpu, 0, 1); };
+        auto DRX = [&](u32 field) { return MIR_new_mem_op(ctx, MIR_T_I64, ((field & 1) ? layout.fb1 : layout.fb0) + static_cast<i64>(field >> 1) * 8, cpu, 0, 1); };
+        auto DRf = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_D, layout.fb0 + static_cast<i64>(i) * 8, cpu, 0, 1); };
+        auto DRu = [&](u32 i) { return MIR_new_mem_op(ctx, MIR_T_I64, layout.fb0 + static_cast<i64>(i) * 8, cpu, 0, 1); };
 
         const bool blk_fastmem = hw_fastmem && !cur_no_fastmem;
         const bool blk_hostmem = mmu_hostmem && !cur_no_fastmem;
-        MIR_reg_t tbase = blk_fastmem ? MIR_new_func_reg(ctx, fn, MIR_T_I64, "tbase") : 0;
+        MIR_reg_t tbase = blk_fastmem ? MIR_new_func_reg(ctx, func, MIR_T_I64, "tbase") : 0;
         bool base_done = false;
         auto host_base = [&](void *v) {
             if (!base_done) {
-                e2(MIR_MOV, reg(tbase), imm(reinterpret_cast<i64>(v)));
+                emit2(MIR_MOV, reg_op(tbase), int_op(reinterpret_cast<i64>(v)));
                 base_done = true;
             }
             return tbase;
         };
         auto mem_ty = [&](i32 sz) { return sz == 1 ? MIR_T_U8 : sz == 2 ? MIR_T_U16 : MIR_T_U32; };
         auto ram_chk = [&](MIR_reg_t addr, MIR_label_t Lram) {
-            e2(MIR_MOV, reg(tc), imm(0x1FFF'FFFF));
-            e3(MIR_AND, reg(tpa), reg(addr), reg(tc));
-            e2(MIR_MOV, reg(tc), imm(0x0C00'0000));
-            e3(MIR_SUB, reg(tptr), reg(tpa), reg(tc));
-            e2(MIR_MOV, reg(tc), imm(0x0200'0000));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_UBLT, MIR_new_label_op(ctx, Lram), reg(tptr), reg(tc)));
+            emit2(MIR_MOV, reg_op(tmp_const), int_op(0x1FFF'FFFF));
+            emit3(MIR_AND, reg_op(tpa), reg_op(addr), reg_op(tmp_const));
+            emit2(MIR_MOV, reg_op(tmp_const), int_op(0x0C00'0000));
+            emit3(MIR_SUB, reg_op(tptr), reg_op(tpa), reg_op(tmp_const));
+            emit2(MIR_MOV, reg_op(tmp_const), int_op(0x0200'0000));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_UBLT, MIR_new_label_op(ctx, Lram), reg_op(tptr), reg_op(tmp_const)));
         };
         auto ram_host_ptr = [&] {
-            e2(MIR_MOV, reg(tc), imm(0x00FF'FFFF));
-            e3(MIR_AND, reg(tpa), reg(tpa), reg(tc));
-            e2(MIR_MOV, reg(tptr), MIR_new_mem_op(ctx, MIR_T_I64, L.ram_base, cpu, 0, 1));
-            e3(MIR_ADD, reg(tptr), reg(tptr), reg(tpa));
+            emit2(MIR_MOV, reg_op(tmp_const), int_op(0x00FF'FFFF));
+            emit3(MIR_AND, reg_op(tpa), reg_op(tpa), reg_op(tmp_const));
+            emit2(MIR_MOV, reg_op(tptr), MIR_new_mem_op(ctx, MIR_T_I64, layout.ram_base, cpu, 0, 1));
+            emit3(MIR_ADD, reg_op(tptr), reg_op(tptr), reg_op(tpa));
         };
         u32 cur_cell = 0;
         u32 blk_start = lk ? lk->start_pc : 0;
@@ -570,11 +570,11 @@ struct sh4_mir {
                 }
             }
         };
-        MIR_reg_t tbaseh = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tbaseh");
+        MIR_reg_t tbaseh = MIR_new_func_reg(ctx, func, MIR_T_I64, "tbaseh");
         bool baseh_done = false;
         auto host_base_hi = [&]() {
             if (!baseh_done) {
-                e2(MIR_MOV, reg(tbaseh), imm(reinterpret_cast<i64>(fm_base_v) + 0x1'0000'0000ll));
+                emit2(MIR_MOV, reg_op(tbaseh), int_op(reinterpret_cast<i64>(fm_base_v) + 0x1'0000'0000ll));
                 baseh_done = true;
             }
             return tbaseh;
@@ -587,7 +587,7 @@ struct sh4_mir {
         auto flush_dirty_regs = [&] {
             [[maybe_unused]] i64 spilled = 0;
             for (i32 i = 0; i < 16; i++) if (dirty_r[i]) {
-                e2(MIR_MOV, MEM(L.r + static_cast<i64>(i) * 4), Rr(i));
+                emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
                 dirty_r[i] = false;
                 spilled++;
             }
@@ -596,10 +596,10 @@ struct sh4_mir {
         auto flush_dirty_t = [&] {
             if (!dirty_t) return;
             SH4_STAT(&g_refine.spill_t);
-            e2(MIR_MOV, reg(t2), MEM(L.sr));
-            e3(MIR_ANDS, reg(t2), reg(t2), imm(-2));
-            e3(MIR_ORS, reg(t2), reg(t2), reg(tbit));
-            e2(MIR_MOV, MEM(L.sr), reg(t2));
+            emit2(MIR_MOV, reg_op(tmp2), cpu_field(layout.sr));
+            emit3(MIR_ANDS, reg_op(tmp2), reg_op(tmp2), int_op(-2));
+            emit3(MIR_ORS, reg_op(tmp2), reg_op(tmp2), reg_op(tbit));
+            emit2(MIR_MOV, cpu_field(layout.sr), reg_op(tmp2));
             dirty_t = false;
         };
         auto is_delayed_branch = [](u16 o) {
@@ -618,8 +618,8 @@ struct sh4_mir {
             u32 fpc = fault_pc_for_cell();
             if (staged_fault_pc == fpc) return;
             SH4_STAT(&g_refine.fault_pc);
-            e2(MIR_MOV, reg(tc), imm(static_cast<i64>(fpc)));
-            e2(MIR_MOV, MEM(L.mmu_fault_pc), reg(tc));
+            emit2(MIR_MOV, reg_op(tmp_const), int_op(static_cast<i64>(fpc)));
+            emit2(MIR_MOV, cpu_field(layout.mmu_fault_pc), reg_op(tmp_const));
             staged_fault_pc = fpc;
         };
         auto emit_xlate = [&](MIR_reg_t addr, bool is_write) {
@@ -630,68 +630,68 @@ struct sh4_mir {
             SH4_STAT(&g_refine.acc_xlate);
             if (dxl_on) {
                 va_r = txa;
-                e2(MIR_MOV, reg(txa), reg(addr));
-                i64 dxl = is_write ? L.dxl_w : L.dxl_r;
-                e3(MIR_URSH, reg(tc), reg(txa), imm(10));
-                e3(MIR_AND, reg(tc), reg(tc), imm(255));
-                e3(MIR_LSH, reg(tc), reg(tc), imm(4));
-                e2(MIR_MOV, reg(tpa), MIR_new_mem_op(ctx, MIR_T_U32, dxl + 0, cpu, tc, 1));
-                e3(MIR_URSH, reg(tptr), reg(txa), imm(10));
-                e3(MIR_AND, reg(tptr), reg(tptr), imm(0x3F'FFFF));
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, MIR_T_U32, L.pteh, cpu, 0, 1));
-                e3(MIR_AND, reg(tval), reg(tval), imm(0xFF));
-                e3(MIR_LSH, reg(tval), reg(tval), imm(22));
-                e3(MIR_OR, reg(tptr), reg(tptr), reg(tval));
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, MIR_T_U32, L.sr, cpu, 0, 1));
-                e3(MIR_AND, reg(tval), reg(tval), imm(0x4000'0000));
-                e3(MIR_OR, reg(tptr), reg(tptr), reg(tval)); // SR.MD (bit 30)
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lxc), reg(tpa), reg(tptr)));
-                e2(MIR_MOV, reg(tpa), MIR_new_mem_op(ctx, MIR_T_U32, dxl + 4, cpu, tc, 1));
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, MIR_T_U32, L.tlb_epoch, cpu, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lxc), reg(tpa), reg(tval)));
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, MIR_T_I32, dxl + 8, cpu, tc, 1));
-                e3(MIR_ADD, reg(txa), reg(txa), reg(tval));
-                e2(MIR_UEXT32, reg(txa), reg(txa));
+                emit2(MIR_MOV, reg_op(txa), reg_op(addr));
+                i64 dxl = is_write ? layout.dxl_w : layout.dxl_r;
+                emit3(MIR_URSH, reg_op(tmp_const), reg_op(txa), int_op(10));
+                emit3(MIR_AND, reg_op(tmp_const), reg_op(tmp_const), int_op(255));
+                emit3(MIR_LSH, reg_op(tmp_const), reg_op(tmp_const), int_op(4));
+                emit2(MIR_MOV, reg_op(tpa), MIR_new_mem_op(ctx, MIR_T_U32, dxl + 0, cpu, tmp_const, 1));
+                emit3(MIR_URSH, reg_op(tptr), reg_op(txa), int_op(10));
+                emit3(MIR_AND, reg_op(tptr), reg_op(tptr), int_op(0x3F'FFFF));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, MIR_T_U32, layout.pteh, cpu, 0, 1));
+                emit3(MIR_AND, reg_op(tval), reg_op(tval), int_op(0xFF));
+                emit3(MIR_LSH, reg_op(tval), reg_op(tval), int_op(22));
+                emit3(MIR_OR, reg_op(tptr), reg_op(tptr), reg_op(tval));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, MIR_T_U32, layout.sr, cpu, 0, 1));
+                emit3(MIR_AND, reg_op(tval), reg_op(tval), int_op(0x4000'0000));
+                emit3(MIR_OR, reg_op(tptr), reg_op(tptr), reg_op(tval)); // SR.MD (bit 30)
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lxc), reg_op(tpa), reg_op(tptr)));
+                emit2(MIR_MOV, reg_op(tpa), MIR_new_mem_op(ctx, MIR_T_U32, dxl + 4, cpu, tmp_const, 1));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, MIR_T_U32, layout.tlb_epoch, cpu, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lxc), reg_op(tpa), reg_op(tval)));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, MIR_T_I32, dxl + 8, cpu, tmp_const, 1));
+                emit3(MIR_ADD, reg_op(txa), reg_op(txa), reg_op(tval));
+                emit2(MIR_UEXT32, reg_op(txa), reg_op(txa));
                 SH4_STAT(&g_refine.acc_xlate_hit);
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lxd)));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lxd)));
             }
-            MIR_append_insn(ctx, fi, Lxc);
-            e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(is_write ? xlate_wr : xlate_rd)));
+            MIR_append_insn(ctx, func_item, Lxc);
+            emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(is_write ? xlate_wr : xlate_rd)));
             u32 fpc = fault_pc_for_cell();
             pin_csync_pre();
-            MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 7, MIR_new_ref_op(ctx, proto_x), reg(tfn), reg(txa), reg(cpu), reg(va_r), imm(static_cast<i64>(fpc)), imm(static_cast<i64>(cur_cell))));
+            MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 7, MIR_new_ref_op(ctx, proto_x), reg_op(tfn), reg_op(txa), reg_op(cpu), reg_op(va_r), int_op(static_cast<i64>(fpc)), int_op(static_cast<i64>(cur_cell))));
             pin_csync_post();
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lfault), reg(txa), imm(0)));
-            MIR_append_insn(ctx, fi, Lxd);
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lfault), reg_op(txa), int_op(0)));
+            MIR_append_insn(ctx, func_item, Lxd);
         };
         auto win_ptr = [&](MIR_reg_t addr) {
             flush_dirty_regs();
             flush_dirty_t();
             stage_fault_pc();
             SH4_STAT(&g_refine.acc_window);
-            e2(MIR_UEXT32, reg(tpa), reg(addr));
-            e2(MIR_MOV, reg(tptr), MIR_new_mem_op(ctx, MIR_T_I64, L.mmu_win_base, cpu, 0, 1));
-            e3(MIR_ADD, reg(tptr), reg(tptr), reg(tpa));
+            emit2(MIR_UEXT32, reg_op(tpa), reg_op(addr));
+            emit2(MIR_MOV, reg_op(tptr), MIR_new_mem_op(ctx, MIR_T_I64, layout.mmu_win_base, cpu, 0, 1));
+            emit3(MIR_ADD, reg_op(tptr), reg_op(tptr), reg_op(tpa));
         };
         // 0x7C000000-0x7FFFFFFF is the operand cache in RAM mode: OIX=0 -> ((a&0x2000)>>1)|(a&0xFFF),
         // OIX=1 -> ((a&0x02000000)>>13)|(a&0xFFF).
         auto emit_oc_idx = [&](MIR_reg_t a, MIR_label_t Lmiss) {
-            e3(MIR_AND, reg(tc), reg(a), imm(0xFC00'0000));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lmiss), reg(tc), imm(0x7C00'0000)));
+            emit3(MIR_AND, reg_op(tmp_const), reg_op(a), int_op(0xFC00'0000));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lmiss), reg_op(tmp_const), int_op(0x7C00'0000)));
             MIR_label_t Loix1 = MIR_new_label(ctx), Lidx = MIR_new_label(ctx);
-            e2(MIR_MOV, reg(tc), MIR_new_mem_op(ctx, MIR_T_U32, L.ccr, cpu, 0, 1));
-            e3(MIR_ANDS, reg(tc), reg(tc), imm(0x80)); // CCR.OIX
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Loix1), reg(tc), imm(0)));
-            e3(MIR_AND, reg(tc), reg(a), imm(0x2000));
-            e3(MIR_URSH, reg(tc), reg(tc), imm(1));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lidx)));
-            MIR_append_insn(ctx, fi, Loix1);
-            e3(MIR_AND, reg(tc), reg(a), imm(0x0200'0000));
-            e3(MIR_URSH, reg(tc), reg(tc), imm(13));
-            MIR_append_insn(ctx, fi, Lidx);
-            e3(MIR_AND, reg(tpa), reg(a), imm(0xFFF));
-            e3(MIR_OR, reg(tc), reg(tc), reg(tpa));
-            e3(MIR_ADD, reg(tc), reg(tc), reg(cpu));
+            emit2(MIR_MOV, reg_op(tmp_const), MIR_new_mem_op(ctx, MIR_T_U32, layout.ccr, cpu, 0, 1));
+            emit3(MIR_ANDS, reg_op(tmp_const), reg_op(tmp_const), int_op(0x80)); // CCR.OIX
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Loix1), reg_op(tmp_const), int_op(0)));
+            emit3(MIR_AND, reg_op(tmp_const), reg_op(a), int_op(0x2000));
+            emit3(MIR_URSH, reg_op(tmp_const), reg_op(tmp_const), int_op(1));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lidx)));
+            MIR_append_insn(ctx, func_item, Loix1);
+            emit3(MIR_AND, reg_op(tmp_const), reg_op(a), int_op(0x0200'0000));
+            emit3(MIR_URSH, reg_op(tmp_const), reg_op(tmp_const), int_op(13));
+            MIR_append_insn(ctx, func_item, Lidx);
+            emit3(MIR_AND, reg_op(tpa), reg_op(a), int_op(0xFFF));
+            emit3(MIR_OR, reg_op(tmp_const), reg_op(tmp_const), reg_op(tpa));
+            emit3(MIR_ADD, reg_op(tmp_const), reg_op(tmp_const), reg_op(cpu));
         };
         auto emit_load = [&](MIR_reg_t addr, i32 sz, MIR_reg_t dst) {
             if (blk_hostmem) {
@@ -702,19 +702,19 @@ struct sh4_mir {
                         flush_dirty_t();
                         stage_fault_pc();
                         SH4_STAT(&g_refine.acc_window_cf);
-                        e2(MIR_MOV, reg(tptr), MIR_new_mem_op(ctx, MIR_T_I64, L.mmu_win_base, cpu, 0, 1));
-                        e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, mem_ty(sz), static_cast<i64>(xo), tptr, 0, 1));
-                        if (sz == 1) e2(MIR_EXT8, reg(dst), reg(tval));
-                        else if (sz == 2) e2(MIR_EXT16, reg(dst), reg(tval));
-                        else e2(MIR_MOV, reg(dst), reg(tval));
+                        emit2(MIR_MOV, reg_op(tptr), MIR_new_mem_op(ctx, MIR_T_I64, layout.mmu_win_base, cpu, 0, 1));
+                        emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, mem_ty(sz), static_cast<i64>(xo), tptr, 0, 1));
+                        if (sz == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
+                        else if (sz == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
+                        else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
                         return;
                     }
                 }
                 win_ptr(addr);
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1));
-                if (sz == 1) e2(MIR_EXT8, reg(dst), reg(tval));
-                else if (sz == 2) e2(MIR_EXT16, reg(dst), reg(tval));
-                else e2(MIR_MOV, reg(dst), reg(tval));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1));
+                if (sz == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
+                else if (sz == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
+                else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
                 return;
             }
             MIR_reg_t a = addr;
@@ -723,13 +723,13 @@ struct sh4_mir {
                 a = txa;
             }
             if (nofast) {
-                e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(bus_read)));
+                emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_read)));
                 pin_csync_pre();
-                MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_r), reg(tfn), reg(tval), reg(cpu), reg(a), imm(sz)));
+                MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_r), reg_op(tfn), reg_op(tval), reg_op(cpu), reg_op(a), int_op(sz)));
                 pin_csync_post();
-                if (sz == 1) e2(MIR_EXT8, reg(dst), reg(tval));
-                else if (sz == 2) e2(MIR_EXT16, reg(dst), reg(tval));
-                else e2(MIR_MOV, reg(dst), reg(tval));
+                if (sz == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
+                else if (sz == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
+                else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
                 return;
             }
             if (blk_fastmem) {
@@ -737,19 +737,19 @@ struct sh4_mir {
                     MIR_reg_t bb = (cp_addr < 0x8000'0000u) ? host_base(fm_base_v) : host_base_hi();
                     i64 dsp = (cp_addr < 0x8000'0000u) ? static_cast<i64>(cp_addr) : static_cast<i64>(cp_addr) - 0x1'0000'0000ll;
                     SH4_STAT(&g_refine.acc_fastmem_cf);
-                    e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, mem_ty(sz), dsp, bb, 0, 1));
-                    if (sz == 1) e2(MIR_EXT8, reg(dst), reg(tval));
-                    else if (sz == 2) e2(MIR_EXT16, reg(dst), reg(tval));
-                    else e2(MIR_MOV, reg(dst), reg(tval));
+                    emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, mem_ty(sz), dsp, bb, 0, 1));
+                    if (sz == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
+                    else if (sz == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
+                    else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
                     return;
                 }
                 SH4_STAT(&g_refine.acc_fastmem);
-                e2(MIR_UEXT32, reg(tpa), reg(a));
-                e3(MIR_ADD, reg(tptr), reg(host_base(fm_base_v)), reg(tpa));
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1));
-                if (sz == 1) e2(MIR_EXT8, reg(dst), reg(tval));
-                else if (sz == 2) e2(MIR_EXT16, reg(dst), reg(tval));
-                else e2(MIR_MOV, reg(dst), reg(tval));
+                emit2(MIR_UEXT32, reg_op(tpa), reg_op(a));
+                emit3(MIR_ADD, reg_op(tptr), reg_op(host_base(fm_base_v)), reg_op(tpa));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1));
+                if (sz == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
+                else if (sz == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
+                else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
                 return;
             }
             MIR_label_t Lram = MIR_new_label(ctx), Ldone = MIR_new_label(ctx);
@@ -757,24 +757,24 @@ struct sh4_mir {
             if (!mmu) {
                 MIR_label_t Lcall = MIR_new_label(ctx);
                 emit_oc_idx(a, Lcall);
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, mem_ty(sz), L.oc, tc, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
-                MIR_append_insn(ctx, fi, Lcall);
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, mem_ty(sz), layout.oc, tmp_const, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
+                MIR_append_insn(ctx, func_item, Lcall);
             }
             SH4_STAT(&g_refine.acc_dem_bus);
-            e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(bus_read)));
+            emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_read)));
             pin_csync_pre();
-            MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_r), reg(tfn), reg(tval), reg(cpu), reg(a), imm(sz)));
+            MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_r), reg_op(tfn), reg_op(tval), reg_op(cpu), reg_op(a), int_op(sz)));
             pin_csync_post();
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
-            MIR_append_insn(ctx, fi, Lram);
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
+            MIR_append_insn(ctx, func_item, Lram);
             SH4_STAT(&g_refine.acc_dem_ram);
             ram_host_ptr();
-            e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1));
-            MIR_append_insn(ctx, fi, Ldone);
-            if (sz == 1) e2(MIR_EXT8, reg(dst), reg(tval));
-            else if (sz == 2) e2(MIR_EXT16, reg(dst), reg(tval));
-            else e2(MIR_MOV, reg(dst), reg(tval));
+            emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1));
+            MIR_append_insn(ctx, func_item, Ldone);
+            if (sz == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
+            else if (sz == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
+            else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
         };
         auto emit_store = [&](MIR_reg_t addr, i32 sz, MIR_reg_t val) {
             if (blk_hostmem) {
@@ -785,8 +785,8 @@ struct sh4_mir {
                         flush_dirty_t();
                         stage_fault_pc();
                         SH4_STAT(&g_refine.acc_window_cf);
-                        e2(MIR_MOV, reg(tptr), MIR_new_mem_op(ctx, MIR_T_I64, L.mmu_win_base, cpu, 0, 1));
-                        e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), static_cast<i64>(xo), tptr, 0, 1), reg(val));
+                        emit2(MIR_MOV, reg_op(tptr), MIR_new_mem_op(ctx, MIR_T_I64, layout.mmu_win_base, cpu, 0, 1));
+                        emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), static_cast<i64>(xo), tptr, 0, 1), reg_op(val));
                         return;
                     }
                 }
@@ -798,15 +798,15 @@ struct sh4_mir {
                         flush_dirty_regs();
                         flush_dirty_t();
                     }
-                    e3(MIR_AND, reg(tc), reg(addr), imm(0xFC00'0000));
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lsq), reg(tc), imm(0xE000'0000)));
+                    emit3(MIR_AND, reg_op(tmp_const), reg_op(addr), int_op(0xFC00'0000));
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lsq), reg_op(tmp_const), int_op(0xE000'0000)));
                     staged_fault_pc = no_staged_fault_pc;
                 }
                 win_ptr(addr);
-                e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg(val));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg_op(val));
                 if (sz == 4) {
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lsd)));
-                    MIR_append_insn(ctx, fi, Lsq);
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lsd)));
+                    MIR_append_insn(ctx, func_item, Lsq);
                     // With the MMU on, an SQ store is TLB-checked like any data write: protection, initial page
                     // write, miss.
                     MIR_reg_t sqa = addr;
@@ -814,11 +814,11 @@ struct sh4_mir {
                         emit_xlate(addr, true);
                         sqa = txa;
                     }
-                    e3(MIR_AND, reg(tpa), reg(sqa), imm(0x20));
-                    e3(MIR_ADD, reg(tpa), reg(tpa), reg(cpu));
-                    e3(MIR_AND, reg(tc), reg(sqa), imm(0x1F));
-                    e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, L.sq, tpa, tc, 1), reg(val));
-                    MIR_append_insn(ctx, fi, Lsd);
+                    emit3(MIR_AND, reg_op(tpa), reg_op(sqa), int_op(0x20));
+                    emit3(MIR_ADD, reg_op(tpa), reg_op(tpa), reg_op(cpu));
+                    emit3(MIR_AND, reg_op(tmp_const), reg_op(sqa), int_op(0x1F));
+                    emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, layout.sq, tpa, tmp_const, 1), reg_op(val));
+                    MIR_append_insn(ctx, func_item, Lsd);
                     staged_fault_pc = no_staged_fault_pc;
                 }
                 return;
@@ -829,9 +829,9 @@ struct sh4_mir {
                 a = txa;
             }
             if (nofast) {
-                e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(bus_write)));
+                emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_write)));
                 pin_csync_pre();
-                MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_w), reg(tfn), reg(cpu), reg(a), imm(sz), reg(val)));
+                MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_w), reg_op(tfn), reg_op(cpu), reg_op(a), int_op(sz), reg_op(val)));
                 pin_csync_post();
                 return;
             }
@@ -841,33 +841,33 @@ struct sh4_mir {
                     i64 dsp = (cp_addr < 0x8000'0000u) ? static_cast<i64>(cp_addr) : static_cast<i64>(cp_addr) - 0x1'0000'0000ll;
 #if DC_CF_VERIFY
                     {
-                        e2(MIR_UEXT32, reg(tpa), reg(addr));
-                        e3(MIR_ADD, reg(tptr), reg(host_base(fm_base_v)), reg(tpa));
-                        e3(MIR_ADD, reg(t3), reg(bb), imm(dsp));
+                        emit2(MIR_UEXT32, reg_op(tpa), reg_op(addr));
+                        emit3(MIR_ADD, reg_op(tptr), reg_op(host_base(fm_base_v)), reg_op(tpa));
+                        emit3(MIR_ADD, reg_op(tmp3), reg_op(bb), int_op(dsp));
                         MIR_label_t Lok = MIR_new_label(ctx);
-                        MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lok), reg(tptr), reg(t3)));
-                        e2(MIR_MOV, reg(tc), imm(reinterpret_cast<i64>(&g_cf_mismatch)));
-                        e2(MIR_MOV, reg(t3), MIR_new_mem_op(ctx, MIR_T_I64, 0, tc, 0, 1));
-                        e3(MIR_ADD, reg(t3), reg(t3), imm(1));
-                        e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tc, 0, 1), reg(t3));
-                        e2(MIR_MOV, reg(tc), imm(reinterpret_cast<i64>(&g_cf_mm_op)));
-                        e2(MIR_MOV, reg(t3), imm(static_cast<i64>(opcodes[cur_cell])));
-                        e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, 0, tc, 0, 1), reg(t3));
-                        e2(MIR_MOV, reg(tc), imm(reinterpret_cast<i64>(&g_cf_mm_blk)));
-                        e2(MIR_MOV, reg(t3), imm(static_cast<i64>(blk_start)));
-                        e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, 0, tc, 0, 1), reg(t3));
-                        MIR_append_insn(ctx, fi, Lok);
-                        e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg(val));
+                        MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lok), reg_op(tptr), reg_op(tmp3)));
+                        emit2(MIR_MOV, reg_op(tmp_const), int_op(reinterpret_cast<i64>(&g_cf_mismatch)));
+                        emit2(MIR_MOV, reg_op(tmp3), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmp_const, 0, 1));
+                        emit3(MIR_ADD, reg_op(tmp3), reg_op(tmp3), int_op(1));
+                        emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmp_const, 0, 1), reg_op(tmp3));
+                        emit2(MIR_MOV, reg_op(tmp_const), int_op(reinterpret_cast<i64>(&g_cf_mm_op)));
+                        emit2(MIR_MOV, reg_op(tmp3), int_op(static_cast<i64>(opcodes[cur_cell])));
+                        emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, 0, tmp_const, 0, 1), reg_op(tmp3));
+                        emit2(MIR_MOV, reg_op(tmp_const), int_op(reinterpret_cast<i64>(&g_cf_mm_blk)));
+                        emit2(MIR_MOV, reg_op(tmp3), int_op(static_cast<i64>(blk_start)));
+                        emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, 0, tmp_const, 0, 1), reg_op(tmp3));
+                        MIR_append_insn(ctx, func_item, Lok);
+                        emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg_op(val));
                         return;
                     }
 #endif
-                    e3(MIR_ADD, reg(tptr), reg(bb), imm(dsp));
-                    e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg(val));
+                    emit3(MIR_ADD, reg_op(tptr), reg_op(bb), int_op(dsp));
+                    emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg_op(val));
                     return;
                 }
-                e2(MIR_UEXT32, reg(tpa), reg(a));
-                e3(MIR_ADD, reg(tptr), reg(host_base(fm_base_v)), reg(tpa));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg(val));
+                emit2(MIR_UEXT32, reg_op(tpa), reg_op(a));
+                emit3(MIR_ADD, reg_op(tptr), reg_op(host_base(fm_base_v)), reg_op(tpa));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg_op(val));
                 return;
             }
             MIR_label_t Lram = MIR_new_label(ctx), Ldone = MIR_new_label(ctx);
@@ -876,71 +876,71 @@ struct sh4_mir {
             if (!mmu) {
                 MIR_label_t Lcall = MIR_new_label(ctx);
                 emit_oc_idx(a, Lcall);
-                e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), L.oc, tc, 0, 1), reg(val));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
-                MIR_append_insn(ctx, fi, Lcall);
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), layout.oc, tmp_const, 0, 1), reg_op(val));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
+                MIR_append_insn(ctx, func_item, Lcall);
             }
             if (sz == 4) {
-                e3(MIR_AND, reg(tc), reg(a), imm(0xFC00'0000));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lsq), reg(tc), imm(0xE000'0000)));
+                emit3(MIR_AND, reg_op(tmp_const), reg_op(a), int_op(0xFC00'0000));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lsq), reg_op(tmp_const), int_op(0xE000'0000)));
             }
-            e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(bus_write)));
+            emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_write)));
             pin_csync_pre();
-            MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_w), reg(tfn), reg(cpu), reg(a), imm(sz), reg(val)));
+            MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_w), reg_op(tfn), reg_op(cpu), reg_op(a), int_op(sz), reg_op(val)));
             pin_csync_post();
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
-            MIR_append_insn(ctx, fi, Lram);
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
+            MIR_append_insn(ctx, func_item, Lram);
             ram_host_ptr();
-            e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg(val));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(sz), 0, tptr, 0, 1), reg_op(val));
             if (mark_dirty) {
-                e3(MIR_URSH, reg(tc), reg(tpa), imm(12));
-                e2(MIR_MOV, reg(tval), MIR_new_mem_op(ctx, MIR_T_U32, L.page_ver, cpu, tc, 4));
-                e3(MIR_ADD, reg(tval), reg(tval), imm(1));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, L.page_ver, cpu, tc, 4), reg(tval));
+                emit3(MIR_URSH, reg_op(tmp_const), reg_op(tpa), int_op(12));
+                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, MIR_T_U32, layout.page_ver, cpu, tmp_const, 4));
+                emit3(MIR_ADD, reg_op(tval), reg_op(tval), int_op(1));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, layout.page_ver, cpu, tmp_const, 4), reg_op(tval));
             }
             if (sz == 4) {
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
-                MIR_append_insn(ctx, fi, Lsq);
-                e3(MIR_AND, reg(tpa), reg(a), imm(0x20));
-                e3(MIR_ADD, reg(tpa), reg(tpa), reg(cpu));
-                e3(MIR_AND, reg(tc), reg(a), imm(0x1F));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, L.sq, tpa, tc, 1), reg(val));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
+                MIR_append_insn(ctx, func_item, Lsq);
+                emit3(MIR_AND, reg_op(tpa), reg_op(a), int_op(0x20));
+                emit3(MIR_ADD, reg_op(tpa), reg_op(tpa), reg_op(cpu));
+                emit3(MIR_AND, reg_op(tmp_const), reg_op(a), int_op(0x1F));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, layout.sq, tpa, tmp_const, 1), reg_op(val));
             }
-            MIR_append_insn(ctx, fi, Ldone);
+            MIR_append_insn(ctx, func_item, Ldone);
         };
         auto emit_load_pair32 = [&](MIR_reg_t addr, MIR_reg_t dst_lo, MIR_reg_t dst_hi) {
             if (blk_fastmem) {
-                e2(MIR_UEXT32, reg(tpa), reg(addr));
-                e3(MIR_ADD, reg(tptr), reg(host_base(fm_base_v)), reg(tpa));
-                e2(MIR_MOV, reg(dst_lo), MIR_new_mem_op(ctx, mem_ty(4), 0, tptr, 0, 1));
-                e2(MIR_MOV, reg(dst_hi), MIR_new_mem_op(ctx, mem_ty(4), 4, tptr, 0, 1));
+                emit2(MIR_UEXT32, reg_op(tpa), reg_op(addr));
+                emit3(MIR_ADD, reg_op(tptr), reg_op(host_base(fm_base_v)), reg_op(tpa));
+                emit2(MIR_MOV, reg_op(dst_lo), MIR_new_mem_op(ctx, mem_ty(4), 0, tptr, 0, 1));
+                emit2(MIR_MOV, reg_op(dst_hi), MIR_new_mem_op(ctx, mem_ty(4), 4, tptr, 0, 1));
                 return;
             }
             if (!blk_hostmem) {
                 emit_load(addr, 4, dst_lo);
-                e3(MIR_ADDS, reg(addr), reg(addr), imm(4));
+                emit3(MIR_ADDS, reg_op(addr), reg_op(addr), int_op(4));
                 emit_load(addr, 4, dst_hi);
                 return;
             }
             win_ptr(addr);
-            e2(MIR_MOV, reg(dst_lo), MIR_new_mem_op(ctx, mem_ty(4), 0, tptr, 0, 1));
+            emit2(MIR_MOV, reg_op(dst_lo), MIR_new_mem_op(ctx, mem_ty(4), 0, tptr, 0, 1));
             // Legal quadword FMOV is 8-byte aligned: its upper word cannot wrap or cross a page.
-            e2(MIR_MOV, reg(dst_hi), MIR_new_mem_op(ctx, mem_ty(4), 4, tptr, 0, 1));
+            emit2(MIR_MOV, reg_op(dst_hi), MIR_new_mem_op(ctx, mem_ty(4), 4, tptr, 0, 1));
         };
         auto emit_store_pair32 = [&](MIR_reg_t addr, MIR_reg_t val_lo, MIR_reg_t val_hi) {
             if (blk_fastmem) {
-                e2(MIR_UEXT32, reg(tpa), reg(addr));
-                e3(MIR_ADD, reg(tptr), reg(host_base(fm_base_v)), reg(tpa));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(4), 0, tptr, 0, 1), reg(val_lo));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(4), 4, tptr, 0, 1), reg(val_hi));
+                emit2(MIR_UEXT32, reg_op(tpa), reg_op(addr));
+                emit3(MIR_ADD, reg_op(tptr), reg_op(host_base(fm_base_v)), reg_op(tpa));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(4), 0, tptr, 0, 1), reg_op(val_lo));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(4), 4, tptr, 0, 1), reg_op(val_hi));
                 return;
             }
             emit_store(addr, 4, val_lo);
-            e3(MIR_ADDS, reg(addr), reg(addr), imm(4));
+            emit3(MIR_ADDS, reg_op(addr), reg_op(addr), int_op(4));
             emit_store(addr, 4, val_hi);
         };
 
-        for (i32 i = 0; i < 16; i++) if (!sh4_rpinned(static_cast<u32>(i), npin) && (rd[i] || ((mmu || nxseg) && wr[i]))) e2(MIR_MOV, Rr(i), MEM(L.r + static_cast<i64>(i) * 4));
+        for (i32 i = 0; i < 16; i++) if (!sh4_rpinned(static_cast<u32>(i), npin) && (rd[i] || ((mmu || nxseg) && wr[i]))) emit2(MIR_MOV, gpr(i), cpu_field(layout.r + static_cast<i64>(i) * 4));
 #if SH4_RPIN_AUDIT
         {
             i64 k = 0;
@@ -948,37 +948,37 @@ struct sh4_mir {
                 if (rd[i] || (mmu && wr[i])) k++;
                 if (wr[i]) k++;
             }
-            e2(MIR_MOV, reg(tc), imm(reinterpret_cast<i64>(&g_rpin_audit[0])));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tc, 0, 1));
-            e3(MIR_ADD, reg(t1), reg(t1), imm(k));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tc, 0, 1), reg(t1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, 8, tc, 0, 1));
-            e3(MIR_ADD, reg(t1), reg(t1), imm(1));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 8, tc, 0, 1), reg(t1));
+            emit2(MIR_MOV, reg_op(tmp_const), int_op(reinterpret_cast<i64>(&g_rpin_audit[0])));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmp_const, 0, 1));
+            emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(k));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmp_const, 0, 1), reg_op(tmp1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 8, tmp_const, 0, 1));
+            emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(1));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 8, tmp_const, 0, 1), reg_op(tmp1));
         }
 #endif
-        e2(MIR_MOV, reg(tbit), MEM(L.sr));
-        e3(MIR_ANDS, reg(tbit), reg(tbit), imm(1));
+        emit2(MIR_MOV, reg_op(tbit), cpu_field(layout.sr));
+        emit3(MIR_ANDS, reg_op(tbit), reg_op(tbit), int_op(1));
         if (blk_hostmem) {
-            e2(MIR_LADDR, reg(tc), MIR_new_label_op(ctx, Lfault));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, L.mmu_bail_target, cpu, 0, 1), reg(tc));
+            emit2(MIR_LADDR, reg_op(tmp_const), MIR_new_label_op(ctx, Lfault));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, layout.mmu_bail_target, cpu, 0, 1), reg_op(tmp_const));
         }
 
         auto charge_cycles = [&](i64 amt) {
             if (clk_inv_q16 != 65536u) {
-                e2(MIR_MOV, reg(tcka), MIR_new_mem_op(ctx, MIR_T_I64, L.clk_acc, cpu, 0, 1));
-                e3(MIR_ADD, reg(tcka), reg(tcka), imm(amt * static_cast<i64>(clk_inv_q16)));
-                e3(MIR_URSH, reg(tcko), reg(tcka), imm(16));
-                e3(MIR_AND, reg(tcka), reg(tcka), imm(0xFFFF));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, L.clk_acc, cpu, 0, 1), reg(tcka));
-                e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-                e3(MIR_ADD, reg(t1), reg(t1), reg(tcko));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1), reg(t1));
+                emit2(MIR_MOV, reg_op(tcka), MIR_new_mem_op(ctx, MIR_T_I64, layout.clk_acc, cpu, 0, 1));
+                emit3(MIR_ADD, reg_op(tcka), reg_op(tcka), int_op(amt * static_cast<i64>(clk_inv_q16)));
+                emit3(MIR_URSH, reg_op(tcko), reg_op(tcka), int_op(16));
+                emit3(MIR_AND, reg_op(tcka), reg_op(tcka), int_op(0xFFFF));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, layout.clk_acc, cpu, 0, 1), reg_op(tcka));
+                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+                emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), reg_op(tcko));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1), reg_op(tmp1));
                 return;
             }
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-            e3(MIR_ADD, reg(t1), reg(t1), imm(amt));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1), reg(t1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+            emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(amt));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1), reg_op(tmp1));
         };
         auto touches_mem = [](u16 o) {
             u16 f9 = o & 0xF00F, fh = o & 0xFF00, fb = o & 0xF0FF;
@@ -1001,121 +1001,121 @@ struct sh4_mir {
         bool ends_in_branch = false;
         bool have_delayed = false;
         bool is_rte = false;
-        sh4_emit_ctx ec{};
-        ec.ctx = ctx;
-        ec.fi = fi;
-        ec.cpu = cpu;
-        ec.t0 = t0;
-        ec.t1 = t1;
-        ec.t2 = t2;
-        ec.t3 = t3;
-        ec.taddr = taddr;
-        ec.tval = tval;
-        ec.tpa = tpa;
-        ec.txa = txa;
-        ec.tptr = tptr;
-        ec.tc = tc;
-        ec.tfn = tfn;
-        ec.tbr = tbr;
-        ec.tmc = tmc;
-        ec.tbit = tbit;
-        ec.ft0 = ft0;
-        ec.ft1 = ft1;
-        ec.ft2 = ft2;
-        for (i32 i = 0; i < 4; i++) ec.fv[i] = fv[i];
-        ec.dt0 = dt0;
-        ec.dt1 = dt1;
-        ec.dt2 = dt2;
-        for (i32 i = 0; i < 16; i++) ec.r[i] = r[i];
-        ec.n_pinned = static_cast<u8>(npin);
-        ec.L = &L;
-        ec.blk_start = blk_start;
-        ec.blk_off = lk ? lk->blk_off : 0;
-        ec.end_pc = end_pc;
-        ec.nops = nops;
-        ec.cur_pr = cur_pr;
-        ec.cur_sz = cur_sz;
-        ec.mmu = mmu;
-        ec.nofast = nofast;
-        ec.lit_pg_mask = lk ? lk->lit_pg_mask : 0;
-        ec.emit_load = emit_load;
-        ec.emit_store = emit_store;
-        ec.emit_load_pair32 = emit_load_pair32;
-        ec.emit_store_pair32 = emit_store_pair32;
-        ec.ram_ptr = ram_ptr;
-        ec.bake_state = bake_state;
-        ec.fsqrt_f = fsqrt_f;
-        ec.fsqrt_d = fsqrt_d;
-        ec.proto_sqrt = proto_sqrt;
-        ec.proto_sqrt_d = proto_sqrt_d;
-        ec.ldtlb = ldtlb;
-        ec.fschg = fschg;
-        ec.frchg = frchg;
-        ec.ldsfpscr = ldsfpscr;
-        ec.ldcsr = ldcsr;
-        ec.pref = pref;
-        ec.ftrv = ftrv;
-        ec.proto_ldtlb = proto_ldtlb;
-        ec.proto_fschg = proto_fschg;
-        ec.proto_frchg = proto_frchg;
-        ec.proto_pref = proto_pref;
-        ec.proto_ftrv = proto_ftrv;
-        ec.proto_ldsf = proto_ldsf;
-        ec.proto_ldcsr = proto_ldcsr;
-        ec.rd = rd;
-        ec.wr = wr;
-        ec.fsca_table = fsca_table;
-        ec.have_delayed = &have_delayed;
-        ec.ends_in_branch = &ends_in_branch;
-        ec.is_rte = &is_rte;
-        ec.wrote_t = &wrote_t;
-        ec.dirty_t = &dirty_t;
-        e2(MIR_MOV, reg(tmc), MIR_new_mem_op(ctx, MIR_T_I64, L.mc_ptr, cpu, 0, 1));
+        sh4_emit_ctx emit_context{};
+        emit_context.ctx = ctx;
+        emit_context.func_item = func_item;
+        emit_context.cpu = cpu;
+        emit_context.tmp0 = tmp0;
+        emit_context.tmp1 = tmp1;
+        emit_context.tmp2 = tmp2;
+        emit_context.tmp3 = tmp3;
+        emit_context.taddr = taddr;
+        emit_context.tval = tval;
+        emit_context.tpa = tpa;
+        emit_context.txa = txa;
+        emit_context.tptr = tptr;
+        emit_context.tmp_const = tmp_const;
+        emit_context.tfn = tfn;
+        emit_context.tbr = tbr;
+        emit_context.tmc = tmc;
+        emit_context.tbit = tbit;
+        emit_context.ft0 = ft0;
+        emit_context.ft1 = ft1;
+        emit_context.ft2 = ft2;
+        for (i32 i = 0; i < 4; i++) emit_context.fv[i] = fv[i];
+        emit_context.dt0 = dt0;
+        emit_context.dt1 = dt1;
+        emit_context.dt2 = dt2;
+        for (i32 i = 0; i < 16; i++) emit_context.gpr_reg[i] = gpr_reg[i];
+        emit_context.n_pinned = static_cast<u8>(npin);
+        emit_context.layout = &layout;
+        emit_context.blk_start = blk_start;
+        emit_context.blk_off = lk ? lk->blk_off : 0;
+        emit_context.end_pc = end_pc;
+        emit_context.nops = nops;
+        emit_context.cur_pr = cur_pr;
+        emit_context.cur_sz = cur_sz;
+        emit_context.mmu = mmu;
+        emit_context.nofast = nofast;
+        emit_context.lit_pg_mask = lk ? lk->lit_pg_mask : 0;
+        emit_context.emit_load = emit_load;
+        emit_context.emit_store = emit_store;
+        emit_context.emit_load_pair32 = emit_load_pair32;
+        emit_context.emit_store_pair32 = emit_store_pair32;
+        emit_context.ram_ptr = ram_ptr;
+        emit_context.bake_state = bake_state;
+        emit_context.fsqrt_f = fsqrt_f;
+        emit_context.fsqrt_d = fsqrt_d;
+        emit_context.proto_sqrt = proto_sqrt;
+        emit_context.proto_sqrt_d = proto_sqrt_d;
+        emit_context.ldtlb = ldtlb;
+        emit_context.fschg = fschg;
+        emit_context.frchg = frchg;
+        emit_context.ldsfpscr = ldsfpscr;
+        emit_context.ldcsr = ldcsr;
+        emit_context.pref = pref;
+        emit_context.ftrv = ftrv;
+        emit_context.proto_ldtlb = proto_ldtlb;
+        emit_context.proto_fschg = proto_fschg;
+        emit_context.proto_frchg = proto_frchg;
+        emit_context.proto_pref = proto_pref;
+        emit_context.proto_ftrv = proto_ftrv;
+        emit_context.proto_ldsf = proto_ldsf;
+        emit_context.proto_ldcsr = proto_ldcsr;
+        emit_context.regs_read = rd;
+        emit_context.regs_written = wr;
+        emit_context.fsca_table = fsca_table;
+        emit_context.have_delayed = &have_delayed;
+        emit_context.ends_in_branch = &ends_in_branch;
+        emit_context.is_rte = &is_rte;
+        emit_context.wrote_t = &wrote_t;
+        emit_context.dirty_t = &dirty_t;
+        emit2(MIR_MOV, reg_op(tmc), MIR_new_mem_op(ctx, MIR_T_I64, layout.mc_ptr, cpu, 0, 1));
         bool use_gnext = hardlink && lk && lk->edge_slot;
-        if (use_gnext) e2(MIR_MOV, reg(gnext), reg(gret));
+        if (use_gnext) emit2(MIR_MOV, reg_op(gnext), reg_op(gret));
 
         auto absload = [&](MIR_reg_t dst, i64 addr, MIR_type_t ty) {
             if (addr == static_cast<i64>(static_cast<i32>(addr))) {
-                e2(MIR_MOV, reg(dst), MIR_new_mem_op(ctx, ty, addr, 0, 0, 1));
+                emit2(MIR_MOV, reg_op(dst), MIR_new_mem_op(ctx, ty, addr, 0, 0, 1));
             } else {
-                e2(MIR_MOV, reg(dst), imm(addr));
-                e2(MIR_MOV, reg(dst), MIR_new_mem_op(ctx, ty, 0, dst, 0, 1));
+                emit2(MIR_MOV, reg_op(dst), int_op(addr));
+                emit2(MIR_MOV, reg_op(dst), MIR_new_mem_op(ctx, ty, 0, dst, 0, 1));
             }
         };
         auto edge_tail_to = [&](u32 i, u32 va, MIR_label_t Lhl) {
             if (lk->bake_fi[i] && lk->bake_va[i] == va) {
                 if (lk->bake_unguarded && !mmu) {
-                    e2(MIR_MOV, reg(t1), imm(reinterpret_cast<i64>(lk->bake_block[i])));
-                    e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg(t1));
-                    e2(MIR_MOV, reg(gnext), imm(reinterpret_cast<i64>(lk->bake_fi[i])));
+                    emit2(MIR_MOV, reg_op(tmp1), int_op(reinterpret_cast<i64>(lk->bake_block[i])));
+                    emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg_op(tmp1));
+                    emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(lk->bake_fi[i])));
                     lk->out_baked_mask |= static_cast<u8>(1u << i);
                     return;
                 }
                 MIR_label_t Lslot = MIR_new_label(ctx);
-                absload(t1, reinterpret_cast<i64>(reinterpret_cast<char *>(lk->bake_block[i]) + lk->native_gen_off), MIR_T_U32);
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lslot), reg(t1), imm(static_cast<i64>(lk->bake_gen[i]))));
-                e2(MIR_MOV, reg(t1), imm(reinterpret_cast<i64>(lk->bake_block[i])));
-                e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg(t1));
-                e2(MIR_MOV, reg(gnext), imm(reinterpret_cast<i64>(lk->bake_fi[i])));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhl)));
-                MIR_append_insn(ctx, fi, Lslot);
+                absload(tmp1, reinterpret_cast<i64>(reinterpret_cast<char *>(lk->bake_block[i]) + lk->native_gen_off), MIR_T_U32);
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lslot), reg_op(tmp1), int_op(static_cast<i64>(lk->bake_gen[i]))));
+                emit2(MIR_MOV, reg_op(tmp1), int_op(reinterpret_cast<i64>(lk->bake_block[i])));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg_op(tmp1));
+                emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(lk->bake_fi[i])));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhl)));
+                MIR_append_insn(ctx, func_item, Lslot);
                 lk->out_baked_mask |= static_cast<u8>(1u << i);
             }
-            absload(t1, reinterpret_cast<i64>(lk->edge_slot + i), MIR_T_I64);
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lhl), reg(t1), imm(0)));
+            absload(tmp1, reinterpret_cast<i64>(lk->edge_slot + i), MIR_T_I64);
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lhl), reg_op(tmp1), int_op(0)));
             if (lk->sens_off) {
                 MIR_label_t Lslok = MIR_new_label(ctx);
-                e2(MIR_MOV, reg(t2), MIR_new_mem_op(ctx, MIR_T_U8, lk->sens_off, t1, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lslok), reg(t2), imm(0)));
-                e2(MIR_MOV, reg(t2), MIR_new_mem_op(ctx, MIR_T_U32, L.fpscr, cpu, 0, 1));
-                e3(MIR_URSH, reg(t2), reg(t2), imm(19));
-                e3(MIR_AND, reg(t2), reg(t2), imm(3));
-                e2(MIR_MOV, reg(t3), MIR_new_mem_op(ctx, MIR_T_U8, lk->slice_off, t1, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg(t3), reg(t2)));
-                MIR_append_insn(ctx, fi, Lslok);
+                emit2(MIR_MOV, reg_op(tmp2), MIR_new_mem_op(ctx, MIR_T_U8, lk->sens_off, tmp1, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lslok), reg_op(tmp2), int_op(0)));
+                emit2(MIR_MOV, reg_op(tmp2), MIR_new_mem_op(ctx, MIR_T_U32, layout.fpscr, cpu, 0, 1));
+                emit3(MIR_URSH, reg_op(tmp2), reg_op(tmp2), int_op(19));
+                emit3(MIR_AND, reg_op(tmp2), reg_op(tmp2), int_op(3));
+                emit2(MIR_MOV, reg_op(tmp3), MIR_new_mem_op(ctx, MIR_T_U8, lk->slice_off, tmp1, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg_op(tmp3), reg_op(tmp2)));
+                MIR_append_insn(ctx, func_item, Lslok);
             }
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg(t1));
-            e2(MIR_MOV, reg(gnext), MIR_new_mem_op(ctx, MIR_T_I64, lk->native_fi_off, t1, 0, 1));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg_op(tmp1));
+            emit2(MIR_MOV, reg_op(gnext), MIR_new_mem_op(ctx, MIR_T_I64, lk->native_fi_off, tmp1, 0, 1));
         };
         const u32 nseg = 1 + nxseg;
         const u16 *const ops0 = opcodes;
@@ -1166,51 +1166,51 @@ struct sh4_mir {
         }
         auto leave_as_segment = [&] {
             if (!cur_seg || !lk || !xseg[cur_seg - 1].blk) return;
-            e2(MIR_MOV, reg(t1), imm(reinterpret_cast<i64>(xseg[cur_seg - 1].blk)));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg(t1));
+            emit2(MIR_MOV, reg_op(tmp1), int_op(reinterpret_cast<i64>(xseg[cur_seg - 1].blk)));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, lk->cur_block_off, cpu, 0, 1), reg_op(tmp1));
         };
         auto region_edge = [&](u32 va) {
             const i32 q = seg_index(va);
             MIR_label_t Lout = MIR_new_label(ctx);
             auto deadline = [&] {
-                e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-                e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.sched_ptr, cpu, 0, 1));
-                e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.net_off, t1, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lout), reg(t0), reg(t1)));
+                emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.sched_ptr, cpu, 0, 1));
+                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.net_off, tmp1, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lout), reg_op(tmp0), reg_op(tmp1)));
             };
             if (q >= 0) {
                 deadline();
                 if (seg_fpu[q]) { // FPU code entered with SR.FD set must fault
-                    e2(MIR_MOV, reg(t0), MEM(L.sr));
-                    e3(MIR_ANDS, reg(t0), reg(t0), imm(0x8000));
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lout), reg(t0), imm(0)));
+                    emit2(MIR_MOV, reg_op(tmp0), cpu_field(layout.sr));
+                    emit3(MIR_ANDS, reg_op(tmp0), reg_op(tmp0), int_op(0x8000));
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lout), reg_op(tmp0), int_op(0)));
                 }
                 SH4_STAT(&g_refine.rgn_internal);
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lseg[q])));
-                MIR_append_insn(ctx, fi, Lout);
-                e2(MIR_MOV, reg(t0), imm(static_cast<i64>(va)));
-                e2(MIR_MOV, MEM(L.pc), reg(t0));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lexit)));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lseg[q])));
+                MIR_append_insn(ctx, func_item, Lout);
+                emit2(MIR_MOV, reg_op(tmp0), int_op(static_cast<i64>(va)));
+                emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tmp0));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lexit)));
                 return;
             }
-            e2(MIR_MOV, reg(t0), imm(static_cast<i64>(va)));
-            e2(MIR_MOV, MEM(L.pc), reg(t0));
+            emit2(MIR_MOV, reg_op(tmp0), int_op(static_cast<i64>(va)));
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tmp0));
             SH4_STAT(&g_refine.rgn_external);
             const i32 i = (nrext > 0 && rext[0] == va) ? 0 : (nrext > 1 && rext[1] == va) ? 1 : -1;
             if (i >= 0 && hardlink && lk && lk->edge_slot) {
-                if (SH4_EPI_SHARE == 2 || (SH4_EPI_SHARE >= 1 && mmu)) e2(MIR_MOV, reg(gnext), imm(reinterpret_cast<i64>(epi_native)));
+                if (SH4_EPI_SHARE == 2 || (SH4_EPI_SHARE >= 1 && mmu)) emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(epi_native)));
                 else {
                     deadline();
                     if (mmu && !lk->fd_omit) {
-                        e2(MIR_MOV, reg(t0), MEM(L.sr));
-                        e3(MIR_ANDS, reg(t0), reg(t0), imm(0x8000));
-                        MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lout), reg(t0), imm(0)));
+                        emit2(MIR_MOV, reg_op(tmp0), cpu_field(layout.sr));
+                        emit3(MIR_ANDS, reg_op(tmp0), reg_op(tmp0), int_op(0x8000));
+                        MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lout), reg_op(tmp0), int_op(0)));
                     }
                     edge_tail_to(static_cast<u32>(i), va, Lout);
-                    MIR_append_insn(ctx, fi, Lout);
+                    MIR_append_insn(ctx, func_item, Lout);
                 }
             } else leave_as_segment();
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lexit)));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lexit)));
         };
         auto region_terminal = [&] {
             if (mmu) {
@@ -1242,7 +1242,7 @@ struct sh4_mir {
             if (!kind) {
                 SH4_STAT(&g_refine.rgn_external);
                 leave_as_segment();
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lexit)));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lexit)));
                 return;
             }
             if (kind == 1) {
@@ -1251,12 +1251,12 @@ struct sh4_mir {
             }
             MIR_label_t Ltk = MIR_new_label(ctx);
             if (kind == 2) { // BT/S, BF/S: the delay slot may have changed T
-                e2(MIR_UEXT32, reg(t0), reg(tbr));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Ltk), reg(t0), imm(static_cast<i64>(tk))));
+                emit2(MIR_UEXT32, reg_op(tmp0), reg_op(tbr));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Ltk), reg_op(tmp0), int_op(static_cast<i64>(tk))));
             } else
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, bf ? MIR_BEQ : MIR_BNE, MIR_new_label_op(ctx, Ltk), reg(tbit), imm(0)));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, bf ? MIR_BEQ : MIR_BNE, MIR_new_label_op(ctx, Ltk), reg_op(tbit), int_op(0)));
             region_edge(nt);
-            MIR_append_insn(ctx, fi, Ltk);
+            MIR_append_insn(ctx, func_item, Ltk);
             region_edge(tk);
         };
         if (nxseg) {
@@ -1273,12 +1273,12 @@ struct sh4_mir {
             nops = xs.nops;
             blk_start = xs.pc;
             end_pc = xs.pc + xs.nops * 2;
-            ec.blk_start = blk_start;
-            ec.end_pc = end_pc;
-            ec.nops = nops;
-            ec.blk_off = xs.off;
-            ec.cur_pr = cur_pr;
-            ec.cur_sz = cur_sz;
+            emit_context.blk_start = blk_start;
+            emit_context.end_pc = end_pc;
+            emit_context.nops = nops;
+            emit_context.blk_off = xs.off;
+            emit_context.cur_pr = cur_pr;
+            emit_context.cur_sz = cur_sz;
             cp_kmask = 0;
             cp_avalid = false;
             staged_fault_pc = no_staged_fault_pc;
@@ -1302,7 +1302,7 @@ struct sh4_mir {
             dvg = 1;
             u32 want = (opcodes[nops - 2] >> 8) & 0xF;
             i32 indir = 0;
-            i64 L = -1;
+            i64 layout = -1;
             auto is_ram = [](u32 va) { return static_cast<u32>((va & 0x1FFFFFFFu) - 0x0C000000u) < 0x02000000u; };
             for (i32 k = static_cast<i32>(nops) - 3; k >= 0; k--) {
                 u16 o = opcodes[k];
@@ -1310,7 +1310,7 @@ struct sh4_mir {
                 if ((o & 0xF000) == 0xD000) {
                     u32 cur_pc = static_cast<u32>(end_pc - (nops - static_cast<u32>(k)) * 2);
                     u32 pa = ((cur_pc & ~3u) + static_cast<u32>(o & 0xFF) * 4 + 4) & 0x1FFFFFFFu;
-                    if (is_ram(pa)) L = static_cast<i64>(*reinterpret_cast<u32 *>(static_cast<u8 *>(ram_ptr) + (pa & 0x00FFFFFFu)));
+                    if (is_ram(pa)) layout = static_cast<i64>(*reinterpret_cast<u32 *>(static_cast<u8 *>(ram_ptr) + (pa & 0x00FFFFFFu)));
                     break;
                 }
                 if ((o & 0xF00F) == 0x6003) {
@@ -1324,9 +1324,9 @@ struct sh4_mir {
                 }
                 break;
             }
-            if (L >= 0) {
+            if (layout >= 0) {
                 dvg = 2;
-                i64 E = (indir == 0) ? L : (is_ram(static_cast<u32>(L)) ? static_cast<i64>(*reinterpret_cast<u32 *>(static_cast<u8 *>(ram_ptr) + (static_cast<u32>(L) & 0x00FFFFFFu))) : -1);
+                i64 E = (indir == 0) ? layout : (is_ram(static_cast<u32>(layout)) ? static_cast<i64>(*reinterpret_cast<u32 *>(static_cast<u8 *>(ram_ptr) + (static_cast<u32>(layout) & 0x00FFFFFFu))) : -1);
                 if (E >= 0 && is_ram(static_cast<u32>(E))) {
                     dvg = 3;
                     u32 eo = static_cast<u32>(E) & 0x00FFFFFFu;
@@ -1358,15 +1358,15 @@ struct sh4_mir {
         }
 
         MIR_label_t Lhead = Lseg[sg];
-        MIR_append_insn(ctx, fi, Lhead);
+        MIR_append_insn(ctx, func_item, Lhead);
         i64 blk_charge = timing ? static_cast<i64>(sh4_timing_block_cycles(opcodes, nops, entry_slice, mmu))
                                 : static_cast<i64>(nops);
         charge_cycles(blk_charge - ((delayed_blk && !merge_charge) ? 1 : 0));
 
         if (icount) {
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.retired_instr, cpu, 0, 1));
-            e3(MIR_ADD, reg(t1), reg(t1), imm(static_cast<i64>(nops)));
-            e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, L.retired_instr, cpu, 0, 1), reg(t1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.retired_instr, cpu, 0, 1));
+            emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(static_cast<i64>(nops)));
+            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, layout.retired_instr, cpu, 0, 1), reg_op(tmp1));
         }
 
         for (u32 k = 0; k < nops; k++) {
@@ -1384,13 +1384,13 @@ struct sh4_mir {
                             for (u32 i = 0; i < 16; i++) if (kw[i]) dirty_r[i] = true;
                         }
                         if (j < div.prefix) {
-                            ec.op = o;
-                            ec.cur_cell = k + j;
-                            mir_emit[o](ec);
+                            emit_context.op = o;
+                            emit_context.cur_cell = k + j;
+                            mir_emit[o](emit_context);
                         }
                     }
-                    ec.cur_cell = k + div.prefix;
-                    emit_div32(ec, div);
+                    emit_context.cur_cell = k + div.prefix;
+                    emit_div32(emit_context, div);
                     last_div_idioms++;
                     k += div.count - 1;
                     continue;
@@ -1401,9 +1401,9 @@ struct sh4_mir {
             cp_step(op, (nops >= 2 && k == nops - 1 && is_delayed_branch(opcodes[nops - 2]))
                             ? blk_start + (nops - 2) * 2 : blk_start + k * 2);
             if (mir_emit[op]) {
-                ec.op = op;
-                ec.cur_cell = k;
-                mir_emit[op](ec);
+                emit_context.op = op;
+                emit_context.cur_cell = k;
+                mir_emit[op](emit_context);
                 if (mmu) {
                     bool kr[16] = {}, kw[16] = {};
                     scan_regs(op, kr, kw);
@@ -1416,46 +1416,46 @@ struct sh4_mir {
             last_devirt = true;
             last_devirt_stub = static_cast<u32>(devirt_E) & 0x00FF'FFFFu;
             MIR_label_t Lmiss = MIR_new_label(ctx), Lgd = MIR_new_label(ctx);
-            e2(MIR_UEXT32, reg(t0), reg(tbr));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lmiss), reg(t0), imm(static_cast<i64>(static_cast<u32>(devirt_E)))));
-            e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.sched_ptr, cpu, 0, 1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.net_off, t1, 0, 1));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lmiss), reg(t0), reg(t1)));
+            emit2(MIR_UEXT32, reg_op(tmp0), reg_op(tbr));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lmiss), reg_op(tmp0), int_op(static_cast<i64>(static_cast<u32>(devirt_E)))));
+            emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.sched_ptr, cpu, 0, 1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.net_off, tmp1, 0, 1));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lmiss), reg_op(tmp0), reg_op(tmp1)));
             charge_cycles(2);
-            e2(MIR_MOV, reg(t0), imm(static_cast<i64>(end_pc)));
-            e2(MIR_MOV, MEM(L.pc), reg(t0));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lgd)));
-            MIR_append_insn(ctx, fi, Lmiss);
-            e2(MIR_MOV, MEM(L.pc), reg(tbr));
-            MIR_append_insn(ctx, fi, Lgd);
+            emit2(MIR_MOV, reg_op(tmp0), int_op(static_cast<i64>(end_pc)));
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tmp0));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lgd)));
+            MIR_append_insn(ctx, func_item, Lmiss);
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tbr));
+            MIR_append_insn(ctx, func_item, Lgd);
         }
         else if (have_delayed && devirt_runtime) {
             MIR_label_t Lmiss = MIR_new_label(ctx), Lgd = MIR_new_label(ctx);
-            e2(MIR_UEXT32, reg(t0), reg(tbr));
-            e2(MIR_MOV, reg(t1), imm(0x1FFF'FFFF));
-            e3(MIR_AND, reg(t1), reg(t0), reg(t1));
-            e2(MIR_MOV, reg(t2), imm(0x0C00'0000));
-            e3(MIR_SUB, reg(t2), reg(t1), reg(t2));
-            e2(MIR_MOV, reg(t3), imm(0x0200'0000));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_UBGE, MIR_new_label_op(ctx, Lmiss), reg(t2), reg(t3)));
-            e2(MIR_MOV, reg(t2), imm(0x00FF'FFFF));
-            e3(MIR_AND, reg(t1), reg(t1), reg(t2));
-            e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_I64, L.ram_base, cpu, 0, 1));
-            e3(MIR_ADD, reg(t0), reg(t0), reg(t1));
-            e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_U32, 0, t0, 0, 1));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lmiss), reg(t0), imm(static_cast<i64>(0x0009000B))));
-            e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.sched_ptr, cpu, 0, 1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.net_off, t1, 0, 1));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lmiss), reg(t0), reg(t1)));
+            emit2(MIR_UEXT32, reg_op(tmp0), reg_op(tbr));
+            emit2(MIR_MOV, reg_op(tmp1), int_op(0x1FFF'FFFF));
+            emit3(MIR_AND, reg_op(tmp1), reg_op(tmp0), reg_op(tmp1));
+            emit2(MIR_MOV, reg_op(tmp2), int_op(0x0C00'0000));
+            emit3(MIR_SUB, reg_op(tmp2), reg_op(tmp1), reg_op(tmp2));
+            emit2(MIR_MOV, reg_op(tmp3), int_op(0x0200'0000));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_UBGE, MIR_new_label_op(ctx, Lmiss), reg_op(tmp2), reg_op(tmp3)));
+            emit2(MIR_MOV, reg_op(tmp2), int_op(0x00FF'FFFF));
+            emit3(MIR_AND, reg_op(tmp1), reg_op(tmp1), reg_op(tmp2));
+            emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_I64, layout.ram_base, cpu, 0, 1));
+            emit3(MIR_ADD, reg_op(tmp0), reg_op(tmp0), reg_op(tmp1));
+            emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_U32, 0, tmp0, 0, 1));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lmiss), reg_op(tmp0), int_op(static_cast<i64>(0x0009000B))));
+            emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.sched_ptr, cpu, 0, 1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.net_off, tmp1, 0, 1));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lmiss), reg_op(tmp0), reg_op(tmp1)));
             charge_cycles(2);
-            e2(MIR_MOV, reg(t0), imm(static_cast<i64>(end_pc)));
-            e2(MIR_MOV, MEM(L.pc), reg(t0));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lgd)));
-            MIR_append_insn(ctx, fi, Lmiss);
-            e2(MIR_MOV, MEM(L.pc), reg(tbr));
-            MIR_append_insn(ctx, fi, Lgd);
+            emit2(MIR_MOV, reg_op(tmp0), int_op(static_cast<i64>(end_pc)));
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tmp0));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lgd)));
+            MIR_append_insn(ctx, func_item, Lmiss);
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tbr));
+            MIR_append_insn(ctx, func_item, Lgd);
 #ifdef DC_DIAG_JIT
             {
                 static u64 rt = 0;
@@ -1465,20 +1465,20 @@ struct sh4_mir {
         }
         else if (have_delayed) {
             if (is_rte) {
-                for (i32 i = 0; i < 8; i++) if (rd[i] || wr[i] || sh4_rpinned(static_cast<u32>(i), npin)) e2(MIR_MOV, MEM(L.r + static_cast<i64>(i) * 4), Rr(i));
-                e2(MIR_MOV, reg(tfn), imm(reinterpret_cast<i64>(rte)));
+                for (i32 i = 0; i < 8; i++) if (rd[i] || wr[i] || sh4_rpinned(static_cast<u32>(i), npin)) emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
+                emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(rte)));
                 pin_csync_pre();
-                MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 3, MIR_new_ref_op(ctx, proto_rte), reg(tfn), reg(cpu)));
+                MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 3, MIR_new_ref_op(ctx, proto_rte), reg_op(tfn), reg_op(cpu)));
                 pin_csync_post();
-                for (i32 i = 0; i < 8; i++) if (rd[i] || wr[i] || sh4_rpinned(static_cast<u32>(i), npin)) e2(MIR_MOV, Rr(i), MEM(L.r + static_cast<i64>(i) * 4));
-                e2(MIR_MOV, reg(tbit), MEM(L.sr));
-                e3(MIR_ANDS, reg(tbit), reg(tbit), imm(1));
+                for (i32 i = 0; i < 8; i++) if (rd[i] || wr[i] || sh4_rpinned(static_cast<u32>(i), npin)) emit2(MIR_MOV, gpr(i), cpu_field(layout.r + static_cast<i64>(i) * 4));
+                emit2(MIR_MOV, reg_op(tbit), cpu_field(layout.sr));
+                emit3(MIR_ANDS, reg_op(tbit), reg_op(tbit), int_op(1));
             }
-            e2(MIR_MOV, MEM(L.pc), reg(tbr));
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tbr));
         }
         else if (!ends_in_branch) {
-            e2(MIR_MOV, reg(t0), imm(static_cast<i64>(end_pc)));
-            e2(MIR_MOV, MEM(L.pc), reg(t0));
+            emit2(MIR_MOV, reg_op(tmp0), int_op(static_cast<i64>(end_pc)));
+            emit2(MIR_MOV, cpu_field(layout.pc), reg_op(tmp0));
         }
         if (nxseg) {
             region_terminal();
@@ -1495,30 +1495,30 @@ struct sh4_mir {
                     stat(&g_refine.exit_static);
                     if (in_page(target)) stat(&g_refine.exit_static_page);
                     if ((bo & 0xF000) == 0xB000) {
-                        MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_ras),
-                            MIR_new_int_op(ctx, reinterpret_cast<i64>(&sh4_refine_ras)), imm(0), imm(static_cast<i64>(end_pc))));
+                        MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_ras),
+                            MIR_new_int_op(ctx, reinterpret_cast<i64>(&sh4_refine_ras)), int_op(0), int_op(static_cast<i64>(end_pc))));
                     }
                 } else if ((bo & 0xFD00) == 0x8D00) { // BT/S, BF/S
                     const u32 target = end_pc + static_cast<u32>(sign_extend<8>(bo & 0xFF) << 1);
                     stat(&g_refine.exit_cond);
                     if (in_page(target) && in_page(end_pc)) stat(&g_refine.exit_cond_page);
                     stat(&g_refine.exit_cond_delayed);
-                    e2(MIR_MOV, reg(rst0), imm(reinterpret_cast<i64>(&g_refine.exit_cond_delayed_taken)));
-                    e2(MIR_MOV, reg(rst1), imm(static_cast<i64>(end_pc)));
-                    e3(MIR_NES, reg(rst1), reg(tbr), reg(rst1));
-                    e2(MIR_MOV, reg(rst2), MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1));
-                    e3(MIR_ADD, reg(rst1), reg(rst1), reg(rst2));
-                    e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1), reg(rst1));
+                    emit2(MIR_MOV, reg_op(rst0), int_op(reinterpret_cast<i64>(&g_refine.exit_cond_delayed_taken)));
+                    emit2(MIR_MOV, reg_op(rst1), int_op(static_cast<i64>(end_pc)));
+                    emit3(MIR_NES, reg_op(rst1), reg_op(tbr), reg_op(rst1));
+                    emit2(MIR_MOV, reg_op(rst2), MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1));
+                    emit3(MIR_ADD, reg_op(rst1), reg_op(rst1), reg_op(rst2));
+                    emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1), reg_op(rst1));
                 } else if (bo == 0x000B) {
                     stat(&g_refine.exit_rts);
-                    MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_ras),
-                        MIR_new_int_op(ctx, reinterpret_cast<i64>(&sh4_refine_ras)), imm(1), reg(tbr)));
+                    MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_ras),
+                        MIR_new_int_op(ctx, reinterpret_cast<i64>(&sh4_refine_ras)), int_op(1), reg_op(tbr)));
                 } else if (bo == 0x002B) stat(&g_refine.exit_rte);
                 else {
                     stat(&g_refine.exit_indirect);
                     if ((bo & 0xF0FF) == 0x400B || (bo & 0xF0FF) == 0x0003) // JSR, BSRF
-                        MIR_append_insn(ctx, fi, MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_ras),
-                            MIR_new_int_op(ctx, reinterpret_cast<i64>(&sh4_refine_ras)), imm(0), imm(static_cast<i64>(end_pc))));
+                        MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_ras),
+                            MIR_new_int_op(ctx, reinterpret_cast<i64>(&sh4_refine_ras)), int_op(0), int_op(static_cast<i64>(end_pc))));
                 }
             } else if (ends_in_branch && nops >= 1 && ((opcodes[nops - 1] & 0xFD00) == 0x8900)) { // BT, BF
                 const u16 bo = opcodes[nops - 1];
@@ -1527,14 +1527,14 @@ struct sh4_mir {
                 if (in_page(target) && in_page(end_pc)) stat(&g_refine.exit_cond_page);
                 if (target <= blk_start && target >= blk_start - 0x1000u) stat(&g_refine.exit_cond_back);
                 // taken: BT when T is set, BF when it is clear
-                e2(MIR_MOV, reg(rst0), imm(reinterpret_cast<i64>(&g_refine.exit_cond_taken)));
-                e2(MIR_MOV, reg(rst1), MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1));
-                if ((bo & 0xFF00) == 0x8900) e3(MIR_ADD, reg(rst1), reg(rst1), reg(tbit));
+                emit2(MIR_MOV, reg_op(rst0), int_op(reinterpret_cast<i64>(&g_refine.exit_cond_taken)));
+                emit2(MIR_MOV, reg_op(rst1), MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1));
+                if ((bo & 0xFF00) == 0x8900) emit3(MIR_ADD, reg_op(rst1), reg_op(rst1), reg_op(tbit));
                 else {
-                    e3(MIR_ADD, reg(rst1), reg(rst1), imm(1));
-                    e3(MIR_SUB, reg(rst1), reg(rst1), reg(tbit));
+                    emit3(MIR_ADD, reg_op(rst1), reg_op(rst1), int_op(1));
+                    emit3(MIR_SUB, reg_op(rst1), reg_op(rst1), reg_op(tbit));
                 }
-                e2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1), reg(rst1));
+                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, rst0, 0, 1), reg_op(rst1));
             } else if (!ends_in_branch) {
                 if (mmu && !(end_pc & 0x3FFu)) stat(&g_refine.exit_cut1k);
                 else if (nops >= SH4_CACHED_CAP) stat(&g_refine.exit_cap);
@@ -1573,20 +1573,20 @@ struct sh4_mir {
         // and an in-page loop cannot outlive its own mapping.
         if (self_targets && mmu && nofast) self_targets = false;
         if (self_targets) {
-            e2(MIR_MOV, reg(t0), MEM(L.pc));
+            emit2(MIR_MOV, reg_op(tmp0), cpu_field(layout.pc));
             // PC has bit 31 set in P1/P2
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lexit), reg(t0), imm(static_cast<i64>(static_cast<i32>(lk->start_pc)))));
-            e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.sched_ptr, cpu, 0, 1));
-            e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.net_off, t1, 0, 1));
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lexit), reg(t0), reg(t1)));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lexit), reg_op(tmp0), int_op(static_cast<i64>(static_cast<i32>(lk->start_pc)))));
+            emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.sched_ptr, cpu, 0, 1));
+            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.net_off, tmp1, 0, 1));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lexit), reg_op(tmp0), reg_op(tmp1)));
             for (u32 i = 0; i < lk->npages; i++) {
-                e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_U32, L.page_ver + (static_cast<i64>(lk->blk_off >> 12) + i) * 4, cpu, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lexit), reg(t1), imm(static_cast<i64>(lk->ver[i]))));
+                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_U32, layout.page_ver + (static_cast<i64>(lk->blk_off >> 12) + i) * 4, cpu, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lexit), reg_op(tmp1), int_op(static_cast<i64>(lk->ver[i]))));
             }
             flush_dirty_regs();
             flush_dirty_t();
-            MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhead)));
+            MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhead)));
         }
         if (hardlink && lk && lk->edge_slot && !self_targets) {
             u8 kind = 0;
@@ -1624,34 +1624,34 @@ struct sh4_mir {
             }
             if (kind && tk != lk->start_pc && (kind == 1 || nt != lk->start_pc)) {
                 if (SH4_EPI_SHARE == 2 || (SH4_EPI_SHARE >= 1 && mmu)) {
-                    e2(MIR_MOV, reg(gnext), imm(reinterpret_cast<i64>(epi_native)));
+                    emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(epi_native)));
                 } else {
                 MIR_label_t Lhl = MIR_new_label(ctx);
-                e2(MIR_MOV, reg(t0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
-                e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.sched_ptr, cpu, 0, 1));
-                e2(MIR_MOV, reg(t1), MIR_new_mem_op(ctx, MIR_T_I64, L.net_off, t1, 0, 1));
-                MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lhl), reg(t0), reg(t1)));
+                emit2(MIR_MOV, reg_op(tmp0), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
+                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.sched_ptr, cpu, 0, 1));
+                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.net_off, tmp1, 0, 1));
+                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lhl), reg_op(tmp0), reg_op(tmp1)));
                 if (mmu && !lk->fd_omit) {
-                    e2(MIR_MOV, reg(t0), MEM(L.sr));
-                    e3(MIR_ANDS, reg(t0), reg(t0), imm(0x8000));
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg(t0), imm(0)));
+                    emit2(MIR_MOV, reg_op(tmp0), cpu_field(layout.sr));
+                    emit3(MIR_ANDS, reg_op(tmp0), reg_op(tmp0), int_op(0x8000));
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg_op(tmp0), int_op(0)));
                 }
                 auto edge_tail = [&](u32 i, u32 va) { edge_tail_to(i, va, Lhl); };
                 // P1/P2 PCs have bit 31 set
-                e2(MIR_MOV, reg(t0), MEM(L.pc));
+                emit2(MIR_MOV, reg_op(tmp0), cpu_field(layout.pc));
                 if (kind == 1) {
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg(t0), imm(static_cast<i64>(static_cast<i32>(tk)))));
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg_op(tmp0), int_op(static_cast<i64>(static_cast<i32>(tk)))));
                     edge_tail(0, tk);
                 } else {
                     MIR_label_t Le0 = MIR_new_label(ctx);
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Le0), reg(t0), imm(static_cast<i64>(static_cast<i32>(tk)))));
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg(t0), imm(static_cast<i64>(static_cast<i32>(nt)))));
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Le0), reg_op(tmp0), int_op(static_cast<i64>(static_cast<i32>(tk)))));
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lhl), reg_op(tmp0), int_op(static_cast<i64>(static_cast<i32>(nt)))));
                     edge_tail(1, nt);
-                    MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhl)));
-                    MIR_append_insn(ctx, fi, Le0);
+                    MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhl)));
+                    MIR_append_insn(ctx, func_item, Le0);
                     edge_tail(0, tk);
                 }
-                MIR_append_insn(ctx, fi, Lhl);
+                MIR_append_insn(ctx, func_item, Lhl);
                 }
                 lk->out_edge_kind = kind;
                 lk->out_edge_va[0] = tk;
@@ -1668,37 +1668,37 @@ struct sh4_mir {
             lk->out_edge_va[0] = rext[0];
             lk->out_edge_va[1] = rext[1];
         }
-        MIR_append_insn(ctx, fi, Lexit);
-        for (i32 i = 0; i < 16; i++) if (!sh4_rpinned(static_cast<u32>(i), npin) && wr[i]) e2(MIR_MOV, MEM(L.r + static_cast<i64>(i) * 4), Rr(i));
+        MIR_append_insn(ctx, func_item, Lexit);
+        for (i32 i = 0; i < 16; i++) if (!sh4_rpinned(static_cast<u32>(i), npin) && wr[i]) emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
         if (wrote_t) {
-            e2(MIR_MOV, reg(t2), MEM(L.sr));
-            e3(MIR_ANDS, reg(t2), reg(t2), imm(-2));
-            e3(MIR_ORS, reg(t2), reg(t2), reg(tbit));
-            e2(MIR_MOV, MEM(L.sr), reg(t2));
+            emit2(MIR_MOV, reg_op(tmp2), cpu_field(layout.sr));
+            emit3(MIR_ANDS, reg_op(tmp2), reg_op(tmp2), int_op(-2));
+            emit3(MIR_ORS, reg_op(tmp2), reg_op(tmp2), reg_op(tbit));
+            emit2(MIR_MOV, cpu_field(layout.sr), reg_op(tmp2));
         }
         MIR_label_t Ltail = MIR_new_label(ctx);
-        MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ltail)));
-        MIR_append_insn(ctx, fi, Lfault);
-        if (use_gnext) e2(MIR_MOV, reg(gnext), reg(gret));
-        MIR_append_insn(ctx, fi, Ltail);
-        MIR_append_insn(ctx, fi, MIR_new_insn(ctx, MIR_JRET, MIR_new_reg_op(ctx, use_gnext ? gnext : gret)));
+        MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ltail)));
+        MIR_append_insn(ctx, func_item, Lfault);
+        if (use_gnext) emit2(MIR_MOV, reg_op(gnext), reg_op(gret));
+        MIR_append_insn(ctx, func_item, Ltail);
+        MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JRET, MIR_new_reg_op(ctx, use_gnext ? gnext : gret)));
         MIR_finish_func(ctx);
 
         char enm[32];
         snprintf(enm, sizeof enm, "sh4ent_%d", s);
-        MIR_item_t ei = MIR_new_func(ctx, enm, 0, nullptr, 1, MIR_T_I64, "cpu");
-        MIR_func_t efn = ei->u.func;
-        MIR_reg_t e_arg = MIR_reg(ctx, "cpu", efn);
-        MIR_reg_t e_cpu = MIR_new_global_func_reg(ctx, efn, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
-        MIR_reg_t e_ret = MIR_new_global_func_reg(ctx, efn, MIR_T_I64, "gret", SH4_JIT_HR_RET);
-        MIR_reg_t e_t = MIR_new_func_reg(ctx, efn, MIR_T_I64, "t");
+        MIR_item_t entry_item = MIR_new_func(ctx, enm, 0, nullptr, 1, MIR_T_I64, "cpu");
+        MIR_func_t entry_func = entry_item->u.func;
+        MIR_reg_t e_arg = MIR_reg(ctx, "cpu", entry_func);
+        MIR_reg_t e_cpu = MIR_new_global_func_reg(ctx, entry_func, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
+        MIR_reg_t e_ret = MIR_new_global_func_reg(ctx, entry_func, MIR_T_I64, "gret", SH4_JIT_HR_RET);
+        MIR_reg_t e_t = MIR_new_func_reg(ctx, entry_func, MIR_T_I64, "t");
         MIR_label_t Lret = MIR_new_label(ctx);
-        MIR_append_insn(ctx, ei, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, e_cpu), MIR_new_reg_op(ctx, e_arg)));
-        MIR_append_insn(ctx, ei, MIR_new_insn(ctx, MIR_LADDR, MIR_new_reg_op(ctx, e_t), MIR_new_label_op(ctx, Lret)));
-        MIR_append_insn(ctx, ei, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, e_ret), MIR_new_reg_op(ctx, e_t)));
-        MIR_append_insn(ctx, ei, MIR_new_jcall_insn(ctx, 2, MIR_new_ref_op(ctx, blk_proto), MIR_new_ref_op(ctx, fi)));
-        MIR_append_insn(ctx, ei, Lret);
-        MIR_append_insn(ctx, ei, MIR_new_ret_insn(ctx, 0));
+        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, e_cpu), MIR_new_reg_op(ctx, e_arg)));
+        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_LADDR, MIR_new_reg_op(ctx, e_t), MIR_new_label_op(ctx, Lret)));
+        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, e_ret), MIR_new_reg_op(ctx, e_t)));
+        MIR_append_insn(ctx, entry_item, MIR_new_jcall_insn(ctx, 2, MIR_new_ref_op(ctx, blk_proto), MIR_new_ref_op(ctx, func_item)));
+        MIR_append_insn(ctx, entry_item, Lret);
+        MIR_append_insn(ctx, entry_item, MIR_new_ret_insn(ctx, 0));
         MIR_finish_func(ctx);
 
         MIR_finish_module(ctx);
@@ -1727,11 +1727,11 @@ struct sh4_mir {
         }
 #endif
         MIR_link(ctx, MIR_set_gen_interface, nullptr);
-        compiled_fi = MIR_gen(ctx, fi);
+        compiled_fi = MIR_gen(ctx, func_item);
 #if DC_JIT_PROFILE
         sh4_jitprof::register_block(compiled_fi, blk_start, static_cast<uint16_t>(nops));
 #endif
-        mir_block_fn rfn = reinterpret_cast<mir_block_fn>(MIR_gen(ctx, ei));
+        mir_block_fn rfn = reinterpret_cast<mir_block_fn>(MIR_gen(ctx, entry_item));
 #if DC_JIT_PROFILE
         if (d) {
             MIR_gen_set_debug_level(ctx, 0);
