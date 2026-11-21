@@ -47,7 +47,7 @@ inline void core::build_end_class_table() {
     }
 }
 
-inline void core::compile_block(sh4_block_t *bl, u32 off, u8 slice) {
+inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
     if (!bl->valid) {
         dbg_c_first++;
 #if DC_PRPIN_STATS
@@ -288,7 +288,7 @@ inline void core::run_cycles_cached_as(i32) {
 #endif
             if (bl->valid && bl->slice == slice) dbg_recompiles++;
             dbg_compiles++;
-            compile_block(bl, off, slice);
+            build_block(bl, off, slice);
             bl->native = nullptr; bl->native_fi = nullptr; bl->jit_state = 0; bl->jit_hot = 0; bl->jit_va = 0;
             unlink_in_edges(bl);
             bl->native_gen++;

@@ -744,7 +744,7 @@ void *core::jit_link() {
         || block_smc_dirty(bl, off)
 #endif
        ) {
-        compile_block(bl, off, slice);
+        build_block(bl, off, slice);
         bl->native = nullptr; bl->native_fi = nullptr; bl->jit_state = 0; bl->jit_hot = 0; bl->jit_va = 0;
         unlink_in_edges(bl);
         bl->native_gen++;

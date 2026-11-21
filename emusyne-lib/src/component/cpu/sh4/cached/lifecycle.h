@@ -323,7 +323,7 @@ namespace SH4 {
             || block_smc_dirty(s, off)
 #endif
            ) {
-            compile_block(s, off, slice);
+            build_block(s, off, slice);
             s->native = nullptr; s->native_fi = nullptr; s->jit_state = 0; s->jit_hot = 0; s->jit_va = 0;
             unlink_in_edges(s);
             s->native_gen++;

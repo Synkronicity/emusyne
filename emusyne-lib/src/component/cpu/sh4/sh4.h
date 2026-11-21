@@ -952,7 +952,7 @@ public:
 private:
     void ensure_mmu_decode();
     void set_FRQCR(u32 val);
-    void compile_block(sh4_block_t *bl, u32 off, u8 slice);
+    void build_block(sh4_block_t *bl, u32 off, u8 slice);
     template<bool icount> void execute_block(sh4_block_t *bl);
     SH4_PRESERVE_NONE static void ins_BLOCKEND(core *cpu, ins_t *ins);
 
