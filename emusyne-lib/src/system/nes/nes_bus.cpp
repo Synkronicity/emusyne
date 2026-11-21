@@ -44,6 +44,8 @@ core::core() : cpu(this), ppu(this), cart(this) {
 
 core::~core()
 {
+    fake_PRG_RAM.ptr = nullptr;
+    fake_PRG_RAM.sz = 0;
     delete mapper;
     memmap_init_empty(CPU_map, 0x0000, 0xFFFF, 13);
     memmap_init_empty(PPU_map, 0x0000, 0x3FFF, 10);
