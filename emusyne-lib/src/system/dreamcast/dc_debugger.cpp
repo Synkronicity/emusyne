@@ -262,6 +262,139 @@ enum render_debug_option : size_t {
     RD_OPTION_COUNT
 };
 
+static void render_debug_pass_buttons(core *th, debugger_view *dview, HOLLY::core::render_debug_t &rd) {
+    u32 npass = static_cast<u32>(th->holly.render_passes.size());
+    bool changed = false;
+    if (dview->options.size() > RD_PREV_PASS && dview->options[RD_PREV_PASS].button.value) {
+        if (th->holly.inspect_pass_sel > 0) th->holly.inspect_pass_sel--;
+        dview->options[RD_PREV_PASS].button.value = 0;
+        changed = true;
+    }
+    if (dview->options.size() > RD_NEXT_PASS && dview->options[RD_NEXT_PASS].button.value) {
+        if (npass && th->holly.inspect_pass_sel + 1 < npass) th->holly.inspect_pass_sel++;
+        dview->options[RD_NEXT_PASS].button.value = 0;
+        changed = true;
+    }
+    if (changed) {
+        th->holly.inspect_gen++;
+        rd.sel_snap = -1;
+        rd.has_sel = false;
+    }
+}
+
+static void render_debug_history_buttons(core *th, debugger_view *dview, HOLLY::core::render_debug_t &rd) {
+    std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
+    const u32 n = static_cast<u32>(th->holly.inspect_history.size());
+    u32 off = th->holly.inspect_history_offset, was = off;
+    auto pressed = [&](size_t idx) {
+        if (dview->options.size() > idx && dview->options[idx].button.value) {
+            dview->options[idx].button.value = 0;
+            return true;
+        }
+        return false;
+    };
+    if (n) {
+        if (pressed(RD_OLDEST)) off = n - 1;
+        if (pressed(RD_OLDER10)) off = (off + 10 < n) ? off + 10 : n - 1;
+        if (pressed(RD_OLDER)) off = (off + 1 < n) ? off + 1 : n - 1;
+        if (pressed(RD_NEWER)) off = off > 1 ? off - 1 : 0;
+        if (pressed(RD_NEWER10)) off = off > 10 ? off - 10 : 0;
+        if (off > n - 1) off = n - 1;
+    }
+    if (pressed(RD_LIVE)) {
+        off = 0;
+        th->holly.inspect_hold = false;
+    }
+    th->holly.inspect_history_offset = off;
+    if (off != was) {
+        th->holly.inspect_gen++;
+        rd.sel_snap = -1;
+        rd.has_sel = false;
+    }
+}
+
+static void render_debug_info_text(core *th, debugger_view *dview, HOLLY::core::render_debug_t &rd, HOLLY::core::render_debug_t::cap_t &cap, i32 mx, i32 my) {
+    debugger_widget_textbox *tb = &dview->options[RD_INFO].textbox;
+    tb->clear();
+    {
+        u32 npass = static_cast<u32>(th->holly.render_passes.size()), sel = th->holly.inspect_pass_sel;
+        if (npass) {
+            u32 fa = sel < npass ? th->holly.render_passes[sel].fb_addr : 0;
+            tb->sprintf("pass   : %u/%u   target=%08x%s\n", sel + 1, npass, fa, (fa & 0x0100'0000u) ? " [RTT]" : "");
+        }
+    }
+    {
+        u32 hn, hoff;
+        bool hold;
+        {
+            std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
+            hn = static_cast<u32>(th->holly.inspect_history.size());
+            hoff = th->holly.inspect_history_offset;
+            hold = th->holly.inspect_hold;
+        }
+        if (hn) {
+            if (hoff) tb->sprintf("history: -%u frame%s of %u  (held; Live to resume)\n", hoff, hoff == 1 ? "" : "s", hn);
+            else if (hold) tb->sprintf("history: newest of %u  (held; Live to resume)\n", hn);
+            else tb->sprintf("history: live  (%u buffered; a pick holds the frame)\n", hn);
+        }
+    }
+    {
+        static constexpr const char *write_names[8] = {
+            "0555", "565", "4444", "1555", "RGB888", "0888", "ARGB8888", "reserved"
+        };
+        static constexpr const char *read_names[4] = {"0555", "565", "RGB888", "0888"};
+        u32 wp = th->holly.FB_W_CTRL.fb_packmode & 7;
+        u32 rp = th->holly.FB_R_CTRL.fb_depth & 3;
+        tb->sprintf("framebuffer: write %s  dither %s | scanout %s  concat %u\n",
+            write_names[wp], th->holly.FB_W_CTRL.fb_dither ? "ON" : "off",
+            read_names[rp], th->holly.FB_R_CTRL.fb_concat & 7);
+    }
+    if (rd.sel_snap >= 0 && rd.sel_snap < static_cast<i32>(cap.snap.size())) {
+        auto &p = cap.snap[rd.sel_snap];
+        u8 li = rd.sel_snap < static_cast<i32>(cap.snap_list.size()) ? cap.snap_list[rd.sel_snap] : 0;
+        tb->sprintf("%-7s: %s(%u)   (cursor %d,%d)", "list", li < 6 ? wf_list_name[li] : "?", li, mx, my);
+        tb->sprintf("\n%-7s: %s(%u)", "color", rd_col_names[p.pcw.col_type & 3], p.pcw.col_type);
+        if (p.pcw.texture) {
+            tb->sprintf("\n%-7s: %s  %ux%u  %s  @%06x", "texture", rd_fmt_names[p.tcw.normal.pixel_format & 7],
+                8u << p.tsp_word.tex_u_size, 8u << p.tsp_word.tex_v_size,
+                p.tcw.normal.scan_order ? "non-twid" : "twiddled", p.tcw.normal.tex_addr << 3);
+            tb->sprintf("\n%-7s: mip %s  vq %s", "flags", p.tcw.normal.mipmapped ? "ON" : "off", p.tcw.normal.vq_compressed ? "ON" : "off");
+            tb->sprintf("\n%-7s: %s(%u)", "shading", rd_shade_names[p.tsp_word.tex_shading_instruction & 3], p.tsp_word.tex_shading_instruction);
+        } else {
+            tb->sprintf("\n%-7s: none", "texture");
+        }
+        tb->sprintf("\n%-7s: %s / %s   fog %u  clamp %u  ualpha %u  ign_a %u", "blend",
+            rd_blend_names[p.tsp_word.SRC_alpha_instr & 7], rd_blend_names[p.tsp_word.DST_alpha_instr & 7],
+            p.tsp_word.fog_ctrl, p.tsp_word.color_clamp, p.tsp_word.use_alpha, p.tsp_word.ignore_tex_alpha);
+        if (li == 1 || li == 3) {
+            u32 instr = p.isp_tsp_word.depth_compare_mode & 7;
+            tb->sprintf("\n%-7s: %s(%u)  pcw.vol %u  pcw.shad %u  cull %s", "mv",
+                rd_mv_instr_names[instr], instr, p.pcw.volume, p.pcw.shadow,
+                rd_cull_names[p.isp_tsp_word.culling_mode & 3]);
+            tb->sprintf("\n%-7s: scale %u/256  bit8 %u  raw pcw=%08x isp=%08x", "shadreg",
+                th->holly.FPU_SHAD_SCALE.scale & 0xFF, th->holly.FPU_SHAD_SCALE.intensity_shadow_enable,
+                p.pcw.u, p.isp_tsp_word.u);
+        } else {
+            tb->sprintf("\n%-7s: %s(%u)  cull %s  zwr %u  gour %u  off %u", "depth",
+                rd_depth_names[p.isp_tsp_word.depth_compare_mode & 7], p.isp_tsp_word.depth_compare_mode,
+                rd_cull_names[p.isp_tsp_word.culling_mode & 3], p.isp_tsp_word.z_write_disable ? 0 : 1, p.pcw.gouraud, p.pcw.offset);
+        }
+        tb->sprintf("\n%-7s: %s  (translucent uses %s)", "sort",
+            th->holly.ISP_FEED_CFG.pre_sort_mode ? "PRE-SORT" : "auto-sort",
+            th->holly.ISP_FEED_CFG.pre_sort_mode ? "per-poly depth" : "forced GEQUAL");
+        tb->sprintf("\n%-7s: %u", "verts", p.num_vtx);
+        for (u32 i = 0; i < p.num_vtx; i++) {
+            tb->sprintf("\n  v%u  xy(%6.1f,%6.1f)  z%.4f  rgba(%.2f,%.2f,%.2f,%.2f)", i,
+                p.vtx[i].x, p.vtx[i].y, p.vtx[i].z, p.vtx[i].r, p.vtx[i].g, p.vtx[i].b, p.vtx[i].a);
+            tb->sprintf("  offset(%.2f,%.2f,%.2f,%.2f)",
+                p.vtx[i].offset.r, p.vtx[i].offset.g, p.vtx[i].offset.b, p.vtx[i].offset.a);
+            if (p.pcw.texture) tb->sprintf("  uv(%.3f,%.3f)", p.vtx[i].u, p.vtx[i].v);
+        }
+    } else {
+        tb->sprintf("click a poly to inspect  (cursor %d,%d)", mx, my);
+    }
+}
+
 static void render_image_view_render_debug(debugger_interface *dbgr, debugger_view *dview, void *ptr, u32 out_width) {
     auto *th = static_cast<core *>(ptr);
     th->holly.inspect_seen_seq.store(th->holly.render_frame_seq, std::memory_order_relaxed);
@@ -277,56 +410,9 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
     }
 #endif
 
-    {
-        u32 npass = static_cast<u32>(th->holly.render_passes.size());
-        bool changed = false;
-        if (dview->options.size() > RD_PREV_PASS && dview->options[RD_PREV_PASS].button.value) {
-            if (th->holly.inspect_pass_sel > 0) th->holly.inspect_pass_sel--;
-            dview->options[RD_PREV_PASS].button.value = 0;
-            changed = true;
-        }
-        if (dview->options.size() > RD_NEXT_PASS && dview->options[RD_NEXT_PASS].button.value) {
-            if (npass && th->holly.inspect_pass_sel + 1 < npass) th->holly.inspect_pass_sel++;
-            dview->options[RD_NEXT_PASS].button.value = 0;
-            changed = true;
-        }
-        if (changed) {
-            th->holly.inspect_gen++;
-            rd.sel_snap = -1;
-            rd.has_sel = false;
-        }
-    }
+    render_debug_pass_buttons(th, dview, rd);
 
-    {
-        std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
-        const u32 n = static_cast<u32>(th->holly.inspect_history.size());
-        u32 off = th->holly.inspect_history_offset, was = off;
-        auto pressed = [&](size_t idx) {
-            if (dview->options.size() > idx && dview->options[idx].button.value) {
-                dview->options[idx].button.value = 0;
-                return true;
-            }
-            return false;
-        };
-        if (n) {
-            if (pressed(RD_OLDEST)) off = n - 1;
-            if (pressed(RD_OLDER10)) off = (off + 10 < n) ? off + 10 : n - 1;
-            if (pressed(RD_OLDER)) off = (off + 1 < n) ? off + 1 : n - 1;
-            if (pressed(RD_NEWER)) off = off > 1 ? off - 1 : 0;
-            if (pressed(RD_NEWER10)) off = off > 10 ? off - 10 : 0;
-            if (off > n - 1) off = n - 1;
-        }
-        if (pressed(RD_LIVE)) {
-            off = 0;
-            th->holly.inspect_hold = false;
-        }
-        th->holly.inspect_history_offset = off;
-        if (off != was) {
-            th->holly.inspect_gen++;
-            rd.sel_snap = -1;
-            rd.has_sel = false;
-        }
-    }
+    render_debug_history_buttons(th, dview, rd);
 
     static std::vector<u32> sw_scratch(640 * 480);
     static u64 last_seq = ~1ull, last_gen = ~1ull;
@@ -487,85 +573,7 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         }
     }
 
-    debugger_widget_textbox *tb = &dview->options[RD_INFO].textbox;
-    tb->clear();
-    {
-        u32 npass = static_cast<u32>(th->holly.render_passes.size()), sel = th->holly.inspect_pass_sel;
-        if (npass) {
-            u32 fa = sel < npass ? th->holly.render_passes[sel].fb_addr : 0;
-            tb->sprintf("pass   : %u/%u   target=%08x%s\n", sel + 1, npass, fa, (fa & 0x0100'0000u) ? " [RTT]" : "");
-        }
-    }
-    {
-        u32 hn, hoff;
-        bool hold;
-        {
-            std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
-            hn = static_cast<u32>(th->holly.inspect_history.size());
-            hoff = th->holly.inspect_history_offset;
-            hold = th->holly.inspect_hold;
-        }
-        if (hn) {
-            if (hoff) tb->sprintf("history: -%u frame%s of %u  (held; Live to resume)\n", hoff, hoff == 1 ? "" : "s", hn);
-            else if (hold) tb->sprintf("history: newest of %u  (held; Live to resume)\n", hn);
-            else tb->sprintf("history: live  (%u buffered; a pick holds the frame)\n", hn);
-        }
-    }
-    {
-        static constexpr const char *write_names[8] = {
-            "0555", "565", "4444", "1555", "RGB888", "0888", "ARGB8888", "reserved"
-        };
-        static constexpr const char *read_names[4] = {"0555", "565", "RGB888", "0888"};
-        u32 wp = th->holly.FB_W_CTRL.fb_packmode & 7;
-        u32 rp = th->holly.FB_R_CTRL.fb_depth & 3;
-        tb->sprintf("framebuffer: write %s  dither %s | scanout %s  concat %u\n",
-            write_names[wp], th->holly.FB_W_CTRL.fb_dither ? "ON" : "off",
-            read_names[rp], th->holly.FB_R_CTRL.fb_concat & 7);
-    }
-    if (rd.sel_snap >= 0 && rd.sel_snap < static_cast<i32>(cap.snap.size())) {
-        auto &p = cap.snap[rd.sel_snap];
-        u8 li = rd.sel_snap < static_cast<i32>(cap.snap_list.size()) ? cap.snap_list[rd.sel_snap] : 0;
-        tb->sprintf("%-7s: %s(%u)   (cursor %d,%d)", "list", li < 6 ? wf_list_name[li] : "?", li, mx, my);
-        tb->sprintf("\n%-7s: %s(%u)", "color", rd_col_names[p.pcw.col_type & 3], p.pcw.col_type);
-        if (p.pcw.texture) {
-            tb->sprintf("\n%-7s: %s  %ux%u  %s  @%06x", "texture", rd_fmt_names[p.tcw.normal.pixel_format & 7],
-                8u << p.tsp_word.tex_u_size, 8u << p.tsp_word.tex_v_size,
-                p.tcw.normal.scan_order ? "non-twid" : "twiddled", p.tcw.normal.tex_addr << 3);
-            tb->sprintf("\n%-7s: mip %s  vq %s", "flags", p.tcw.normal.mipmapped ? "ON" : "off", p.tcw.normal.vq_compressed ? "ON" : "off");
-            tb->sprintf("\n%-7s: %s(%u)", "shading", rd_shade_names[p.tsp_word.tex_shading_instruction & 3], p.tsp_word.tex_shading_instruction);
-        } else {
-            tb->sprintf("\n%-7s: none", "texture");
-        }
-        tb->sprintf("\n%-7s: %s / %s   fog %u  clamp %u  ualpha %u  ign_a %u", "blend",
-            rd_blend_names[p.tsp_word.SRC_alpha_instr & 7], rd_blend_names[p.tsp_word.DST_alpha_instr & 7],
-            p.tsp_word.fog_ctrl, p.tsp_word.color_clamp, p.tsp_word.use_alpha, p.tsp_word.ignore_tex_alpha);
-        if (li == 1 || li == 3) {
-            u32 instr = p.isp_tsp_word.depth_compare_mode & 7;
-            tb->sprintf("\n%-7s: %s(%u)  pcw.vol %u  pcw.shad %u  cull %s", "mv",
-                rd_mv_instr_names[instr], instr, p.pcw.volume, p.pcw.shadow,
-                rd_cull_names[p.isp_tsp_word.culling_mode & 3]);
-            tb->sprintf("\n%-7s: scale %u/256  bit8 %u  raw pcw=%08x isp=%08x", "shadreg",
-                th->holly.FPU_SHAD_SCALE.scale & 0xFF, th->holly.FPU_SHAD_SCALE.intensity_shadow_enable,
-                p.pcw.u, p.isp_tsp_word.u);
-        } else {
-            tb->sprintf("\n%-7s: %s(%u)  cull %s  zwr %u  gour %u  off %u", "depth",
-                rd_depth_names[p.isp_tsp_word.depth_compare_mode & 7], p.isp_tsp_word.depth_compare_mode,
-                rd_cull_names[p.isp_tsp_word.culling_mode & 3], p.isp_tsp_word.z_write_disable ? 0 : 1, p.pcw.gouraud, p.pcw.offset);
-        }
-        tb->sprintf("\n%-7s: %s  (translucent uses %s)", "sort",
-            th->holly.ISP_FEED_CFG.pre_sort_mode ? "PRE-SORT" : "auto-sort",
-            th->holly.ISP_FEED_CFG.pre_sort_mode ? "per-poly depth" : "forced GEQUAL");
-        tb->sprintf("\n%-7s: %u", "verts", p.num_vtx);
-        for (u32 i = 0; i < p.num_vtx; i++) {
-            tb->sprintf("\n  v%u  xy(%6.1f,%6.1f)  z%.4f  rgba(%.2f,%.2f,%.2f,%.2f)", i,
-                p.vtx[i].x, p.vtx[i].y, p.vtx[i].z, p.vtx[i].r, p.vtx[i].g, p.vtx[i].b, p.vtx[i].a);
-            tb->sprintf("  offset(%.2f,%.2f,%.2f,%.2f)",
-                p.vtx[i].offset.r, p.vtx[i].offset.g, p.vtx[i].offset.b, p.vtx[i].offset.a);
-            if (p.pcw.texture) tb->sprintf("  uv(%.3f,%.3f)", p.vtx[i].u, p.vtx[i].v);
-        }
-    } else {
-        tb->sprintf("click a poly to inspect  (cursor %d,%d)", mx, my);
-    }
+    render_debug_info_text(th, dview, rd, cap, mx, my);
 
     if (rd.sel_snap >= 0 && rd.sel_snap < static_cast<i32>(cap.snap.size())) {
         auto &p = cap.snap[rd.sel_snap];
