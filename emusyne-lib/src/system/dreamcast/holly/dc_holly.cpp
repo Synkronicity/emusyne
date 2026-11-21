@@ -10,7 +10,7 @@
 #include <bit>
 #include <cstdio>
 #include "../dc_bus.h"
-#include "holly_texture_math.h"
+#include "texture_math.h"
 
 #if DC_DIAG
 // The debugger "Dump TA" button calls request_ta_dump with the file to write; TA_cmd then writes

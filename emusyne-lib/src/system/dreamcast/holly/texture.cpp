@@ -1,5 +1,5 @@
 #include "dc_holly.h"
-#include "holly_texture_math.h"
+#include "texture_math.h"
 #include <algorithm>
 #include <cstring>
 

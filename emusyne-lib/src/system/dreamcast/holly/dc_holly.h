@@ -12,7 +12,7 @@
 #include "helpers/int.h"
 #include "helpers/dc_diag.h"
 #include "helpers/scheduler.h"
-#include "holly_ta_async.h"
+#include "ta_async.h"
 
 #include "../dreamcast.h"
 
