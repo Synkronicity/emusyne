@@ -19,7 +19,7 @@ struct GUN {
     CONTROLLER *host_ctl{};
     i32 relay_slot{-1};
 
-    void setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected);
+    void setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected);
     bool connect_to_port(MAPLE::PORT *p);
     void disconnect();
 

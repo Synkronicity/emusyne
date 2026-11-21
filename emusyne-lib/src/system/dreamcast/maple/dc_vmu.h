@@ -15,7 +15,7 @@ struct VMU {
     void update_lcd();
     AICA::core *aica{}; // buzzer: FC_timer SetCondition
 
-    void setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected,
+    void setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected,
                    u32 slot_index, const char *slot_id, bool per_game_capable);
 
     bool mounted() const {

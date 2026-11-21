@@ -9,17 +9,17 @@
 
 namespace DREAMCAST::PERIPHERAL {
 
-void GUN::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected) {
-    d->init(HID_LIGHTGUN, 0, 0, 1, 0);
-    d->id = num;
-    d->kind = HID_LIGHTGUN;
-    d->connected = connected;
-    d->enabled = connected;
-    d->lightgun.params.width = 640;
-    d->lightgun.params.height = 480;
-    d->lightgun.params.x_offset = 0;
-    d->lightgun.params.y_offset = 0;
-    pio = d;
+void GUN::setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected) {
+    device->init(HID_LIGHTGUN, 0, 0, 1, 0);
+    device->id = num;
+    device->kind = HID_LIGHTGUN;
+    device->connected = connected;
+    device->enabled = connected;
+    device->lightgun.params.width = 640;
+    device->lightgun.params.height = 480;
+    device->lightgun.params.x_offset = 0;
+    device->lightgun.params.y_offset = 0;
+    pio = device;
 }
 
 static u32 device_read(void *ptr, bool &more) { return static_cast<GUN *>(ptr)->read(more); }
@@ -90,13 +90,13 @@ void GUN::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    MAPLE::FRAME_WORD f{};
-    f.receiver_addr = 0;
-    f.sender_addr = my_address | (host_ctl ? host_ctl->expansion_bits() : 0);
-    f.num_words = num_words;
-    f.cmd = cmd;
+    MAPLE::FRAME_WORD header{};
+    header.receiver_addr = 0;
+    header.sender_addr = my_address | (host_ctl ? host_ctl->expansion_bits() : 0);
+    header.num_words = num_words;
+    header.cmd = cmd;
     CRC = 0;
-    cW32(buf, 0, f.u);
+    cW32(buf, 0, header.u);
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
@@ -127,8 +127,8 @@ void GUN::cmd_get_condition() {
     // DC kcode is active-low.
     u16 kcode = 0xFFFF;
     if (!buttons.empty()) {
-        auto pressed = [&](u32 i) -> bool {
-            return i < buttons.size() && buttons[i]->state;
+        auto pressed = [&](u32 button) -> bool {
+            return button < buttons.size() && buttons[button]->state;
         };
         if (pressed(0)) kcode &= ~(1u << 4); // up
         if (pressed(1)) kcode &= ~(1u << 5); // down
@@ -139,22 +139,22 @@ void GUN::cmd_get_condition() {
         if (pressed(8)) kcode &= ~(1u << 3); // start
     }
 
-    i32 gx = -1, gy = -1;
+    i32 gun_x = -1, gun_y = -1;
     if (pio) {
-        auto &lg = pio->lightgun;
-        if (lg.aim.trigger) kcode &= ~(1u << 2); // trigger pull == button A
-        if (lg.aim.start) kcode &= ~(1u << 3); // gun Start button
-        if (lg.aim.b) kcode &= ~(1u << 1); // gun B button
-        if (lg.aim.up) kcode &= ~(1u << 4); // gun D-pad
-        if (lg.aim.down) kcode &= ~(1u << 5);
-        if (lg.aim.left) kcode &= ~(1u << 6);
-        if (lg.aim.right) kcode &= ~(1u << 7);
-        if (lg.aim.onscreen) {
-            gx = lg.aim.x;
-            gy = lg.aim.y;
+        auto &lightgun = pio->lightgun;
+        if (lightgun.aim.trigger) kcode &= ~(1u << 2); // trigger pull == button A
+        if (lightgun.aim.start) kcode &= ~(1u << 3); // gun Start button
+        if (lightgun.aim.b) kcode &= ~(1u << 1); // gun B button
+        if (lightgun.aim.up) kcode &= ~(1u << 4); // gun D-pad
+        if (lightgun.aim.down) kcode &= ~(1u << 5);
+        if (lightgun.aim.left) kcode &= ~(1u << 6);
+        if (lightgun.aim.right) kcode &= ~(1u << 7);
+        if (lightgun.aim.onscreen) {
+            gun_x = lightgun.aim.x;
+            gun_y = lightgun.aim.y;
         }
     }
-    if (bus) bus->holly.arm_lightgun(gx, gy);
+    if (bus) bus->holly.arm_lightgun(gun_x, gun_y);
 
     u32 b32[3];
     b32[0] = bswap_32(MAPLE::FC_controller);

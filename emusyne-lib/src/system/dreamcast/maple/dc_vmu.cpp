@@ -51,26 +51,26 @@ static const u8 *formatted_vmu() {
     return img;
 }
 
-void VMU::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected,
+void VMU::setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected,
                     u32 slot_index, const char *slot_id, bool per_game_capable) {
-    d->init(HID_REMOVABLE_STORAGE, connected, connected, true, true);
-    snprintf(d->removable_storage.name, sizeof(d->removable_storage.name), "%s", name);
-    snprintf(d->removable_storage.slot_id, sizeof(d->removable_storage.slot_id), "%s", slot_id ? slot_id : "");
-    d->removable_storage.per_game_capable = per_game_capable;
-    d->id = num;
-    d->kind = HID_REMOVABLE_STORAGE;
-    d->connected = connected;
-    d->enabled = connected;
+    device->init(HID_REMOVABLE_STORAGE, connected, connected, true, true);
+    snprintf(device->removable_storage.name, sizeof(device->removable_storage.name), "%s", name);
+    snprintf(device->removable_storage.slot_id, sizeof(device->removable_storage.slot_id), "%s", slot_id ? slot_id : "");
+    device->removable_storage.per_game_capable = per_game_capable;
+    device->id = num;
+    device->kind = HID_REMOVABLE_STORAGE;
+    device->connected = connected;
+    device->enabled = connected;
     my_address = static_cast<u8>(1u << slot_index);
 
-    persistent_store &ps = d->removable_storage.store;
-    ps.persistent = true;
-    ps.requested_size = 128 * 1024;
-    ps.fill_value = 0;
-    ps.init_data = formatted_vmu();
-    ps.init_data_size = 128 * 1024;
-    snprintf(ps.ext, sizeof(ps.ext), "vmu");
-    pio = d;
+    persistent_store &store = device->removable_storage.store;
+    store.persistent = true;
+    store.requested_size = 128 * 1024;
+    store.fill_value = 0;
+    store.init_data = formatted_vmu();
+    store.init_data_size = 128 * 1024;
+    snprintf(store.ext, sizeof(store.ext), "vmu");
+    pio = device;
 }
 
 void VMU::write(u32 val) {
@@ -138,14 +138,14 @@ void VMU::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    MAPLE::FRAME_WORD f{};
+    MAPLE::FRAME_WORD header{};
     // A reply is FROM this device TO the host that queried it, i.e. swap the command's addresses.
-    f.receiver_addr = fw.sender_addr;
-    f.sender_addr = fw.receiver_addr;
-    f.num_words = num_words;
-    f.cmd = cmd;
+    header.receiver_addr = fw.sender_addr;
+    header.sender_addr = fw.receiver_addr;
+    header.num_words = num_words;
+    header.cmd = cmd;
     CRC = 0;
-    cW32(buf, 0, f.u);
+    cW32(buf, 0, header.u);
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
@@ -219,30 +219,30 @@ void VMU::cmd_block_read() {
         return;
     }
     if (function == MAPLE::FC_timer) { // VMU RTC read: func + 8-byte datetime: y_lo,y_hi,mon,day,h,m,s,0
-        rtc_datetime dt{};
+        rtc_datetime datetime{};
         if (rtc) {
-            JSM_RTC &r = rtc->rtc;
-            dt = (r.source == RTC_SOURCE_USER) ? r.user : r.wall;
+            JSM_RTC &host_rtc = rtc->rtc;
+            datetime = (host_rtc.source == RTC_SOURCE_USER) ? host_rtc.user : host_rtc.wall;
         }
-        if (dt.year < 1900) {
+        if (datetime.year < 1900) {
             time_t now = time(nullptr);
-            struct tm lt = *localtime(&now);
-            dt.year = static_cast<u16>(lt.tm_year + 1900);
-            dt.month = static_cast<u8>(lt.tm_mon + 1);
-            dt.day = static_cast<u8>(lt.tm_mday);
-            dt.hour = static_cast<u8>(lt.tm_hour);
-            dt.minute = static_cast<u8>(lt.tm_min);
-            dt.second = static_cast<u8>(lt.tm_sec);
+            struct tm local = *localtime(&now);
+            datetime.year = static_cast<u16>(local.tm_year + 1900);
+            datetime.month = static_cast<u8>(local.tm_mon + 1);
+            datetime.day = static_cast<u8>(local.tm_mday);
+            datetime.hour = static_cast<u8>(local.tm_hour);
+            datetime.minute = static_cast<u8>(local.tm_min);
+            datetime.second = static_cast<u8>(local.tm_sec);
         }
         u8 resp[12] = {};
         cW32(resp, 0, bswap_32(MAPLE::FC_timer));
-        resp[4] = dt.year & 0xFF;
-        resp[5] = (dt.year >> 8) & 0xFF;
-        resp[6] = dt.month;
-        resp[7] = dt.day;
-        resp[8] = dt.hour;
-        resp[9] = dt.minute;
-        resp[10] = dt.second;
+        resp[4] = datetime.year & 0xFF;
+        resp[5] = (datetime.year >> 8) & 0xFF;
+        resp[6] = datetime.month;
+        resp[7] = datetime.day;
+        resp[8] = datetime.hour;
+        resp[9] = datetime.minute;
+        resp[10] = datetime.second;
         resp[11] = 0;
         send_buffer(MAPLE::CMD_guest_data_transfer, resp, 3);
         return;
@@ -261,8 +261,8 @@ void VMU::cmd_block_write() {
     if (function == MAPLE::FC_screen) {
         // LCD icon update: the game pushes a 48x32 mono framebuffer (192 bytes) to the VMU screen and
         // waits for the device to acknowledge.
-        u32 n = write_len < sizeof(lcd_fb) ? write_len : static_cast<u32>(sizeof(lcd_fb));
-        memcpy(lcd_fb, buf + 12, n); // data follows header + func + location
+        u32 length = write_len < sizeof(lcd_fb) ? write_len : static_cast<u32>(sizeof(lcd_fb));
+        memcpy(lcd_fb, buf + 12, length); // data follows header + func + location
         update_lcd();
         send_buffer(MAPLE::CMD_guest_ack, nullptr, 0);
         return;
@@ -293,8 +293,8 @@ void VMU::cmd_block_write() {
 // 48x32 1bpp LCD framebuffer. Row = 6 bytes; LSB = leftmost pixel; a set bit is a lit LCD pixel.
 void VMU::update_lcd() {
     if (!lcd) return;
-    physical_io_device &ld = *lcd;
-    auto *out = static_cast<u32 *>(ld.display.output[0]);
+    physical_io_device &lcd_device = *lcd;
+    auto *out = static_cast<u32 *>(lcd_device.display.output[0]);
     if (!out) return;
     const u32 ON = 0xFF101510;
     const u32 OFF = 0xFFC8E0C8;
@@ -303,29 +303,29 @@ void VMU::update_lcd() {
             u8 byte = static_cast<u8>(lcd_fb[y * 6 + (5 - (x >> 3))]);
             out[(31 - y) * 48 + x] = ((byte >> (x & 7)) & 1) ? ON : OFF; // row 0 is the bottom scanline
         }
-    ld.display.cur_output_width = 48;
-    ld.display.cur_output_height = 32;
-    ld.connected = true;
-    ld.enabled = true;
+    lcd_device.display.cur_output_width = 48;
+    lcd_device.display.cur_output_height = 32;
+    lcd_device.connected = true;
+    lcd_device.enabled = true;
 }
 
 void VMU::reconcile() {
-    bool m = mounted();
+    bool mounted_now = mounted();
     void *data = pio ? pio->removable_storage.store.data : nullptr;
-    bool ejected = was_mounted && !m;
-    bool swapped = m && data != last_store;
+    bool ejected = was_mounted && !mounted_now;
+    bool swapped = mounted_now && data != last_store;
     if (ejected || swapped) {
         reset();
         tx_len = 0;
         buf_index = 0;
         memset(lcd_fb, 0, sizeof(lcd_fb));
         if (lcd) {
-            physical_io_device &ld = *lcd;
-            ld.display.clear_output(0);
-            ld.connected = false;
+            physical_io_device &lcd_device = *lcd;
+            lcd_device.display.clear_output(0);
+            lcd_device.connected = false;
         }
     }
-    was_mounted = m;
+    was_mounted = mounted_now;
     last_store = data;
 }
 

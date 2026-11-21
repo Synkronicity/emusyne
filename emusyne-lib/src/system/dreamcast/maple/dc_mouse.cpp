@@ -7,13 +7,13 @@
 
 namespace DREAMCAST::PERIPHERAL {
 
-void MOUSE::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected) {
-    d->init(HID_MOUSE, 0, 0, 1, 0);
-    d->id = num;
-    d->kind = HID_MOUSE;
-    d->connected = connected;
-    d->enabled = connected;
-    pio = d;
+void MOUSE::setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected) {
+    device->init(HID_MOUSE, 0, 0, 1, 0);
+    device->id = num;
+    device->kind = HID_MOUSE;
+    device->connected = connected;
+    device->enabled = connected;
+    pio = device;
 }
 
 static u32 device_read(void *ptr, bool &more) { return static_cast<MOUSE *>(ptr)->read(more); }
@@ -67,13 +67,13 @@ void MOUSE::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    MAPLE::FRAME_WORD f{};
-    f.receiver_addr = 0;
-    f.sender_addr = my_address;
-    f.num_words = num_words;
-    f.cmd = cmd;
+    MAPLE::FRAME_WORD header{};
+    header.receiver_addr = 0;
+    header.sender_addr = my_address;
+    header.num_words = num_words;
+    header.cmd = cmd;
     CRC = 0;
-    cW32(buf, 0, f.u);
+    cW32(buf, 0, header.u);
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
@@ -97,39 +97,39 @@ void MOUSE::cmd_device_info() {
 void MOUSE::cmd_get_condition() {
     i32 dx = 0, dy = 0, dw = 0;
     u32 btn = 0;
-    auto &m = pio->mouse;
-    if (m.poll) {
-        m.poll(m.poll_ctx, dx, dy, dw, btn);
+    auto &mouse = pio->mouse;
+    if (mouse.poll) {
+        mouse.poll(mouse.poll_ctx, dx, dy, dw, btn);
     } else {
-        dx = m.new_x;
-        dy = m.new_y;
-        dw = m.new_wheel;
-        btn = m.buttons;
-        m.new_x = m.new_y = m.new_wheel = 0;
+        dx = mouse.new_x;
+        dy = mouse.new_y;
+        dw = mouse.new_wheel;
+        btn = mouse.buttons;
+        mouse.new_x = mouse.new_y = mouse.new_wheel = 0;
     }
 
-    auto cvt = [](i32 d) -> u16 {
-        i32 v = d + 0x200;
-        return static_cast<u16>(v < 0 ? 0 : v > 0x3FF ? 0x3FF : v);
+    auto to_axis = [](i32 delta) -> u16 {
+        i32 centered = delta + 0x200;
+        return static_cast<u16>(centered < 0 ? 0 : centered > 0x3FF ? 0x3FF : centered);
     };
-    u16 ax = cvt(dx), ay = cvt(dy), aw = cvt(dw);
+    u16 axis_x = to_axis(dx), axis_y = to_axis(dy), axis_wheel = to_axis(dw);
 
     // Buttons byte (active-low, 1 = released): bit2 = left (A), bit1 = right (B), bit3 = middle (S).
-    u8 b = 0xFF;
-    if (btn & 1) b &= ~(1u << 2);
-    if (btn & 2) b &= ~(1u << 1);
-    if (btn & 4) b &= ~(1u << 3);
+    u8 buttons = 0xFF;
+    if (btn & 1) buttons &= ~(1u << 2);
+    if (btn & 2) buttons &= ~(1u << 1);
+    if (btn & 4) buttons &= ~(1u << 3);
 
     // function code, [buttons|options|overflow|reserved], then 8 little-endian u16 axes: X, Y,
     // wheel, then axis4..8 unused. Unused axes report CENTER 0x200, not 0.
-    const u16 ctr = 0x200;
+    const u16 center = 0x200;
     u32 b32[6] = {};
     b32[0] = bswap_32(MAPLE::FC_mouse);
-    b32[1] = static_cast<u32>(b);
-    b32[2] = static_cast<u32>(ax) | (static_cast<u32>(ay) << 16); // axis1 X, axis2 Y
-    b32[3] = static_cast<u32>(aw) | (static_cast<u32>(ctr) << 16); // axis3 wheel, axis4
-    b32[4] = static_cast<u32>(ctr) | (static_cast<u32>(ctr) << 16);
-    b32[5] = static_cast<u32>(ctr) | (static_cast<u32>(ctr) << 16);
+    b32[1] = static_cast<u32>(buttons);
+    b32[2] = static_cast<u32>(axis_x) | (static_cast<u32>(axis_y) << 16); // axis1 X, axis2 Y
+    b32[3] = static_cast<u32>(axis_wheel) | (static_cast<u32>(center) << 16); // axis3 wheel, axis4
+    b32[4] = static_cast<u32>(center) | (static_cast<u32>(center) << 16);
+    b32[5] = static_cast<u32>(center) | (static_cast<u32>(center) << 16);
     send_buffer(MAPLE::CMD_guest_data_transfer, b32, 6);
 }
 

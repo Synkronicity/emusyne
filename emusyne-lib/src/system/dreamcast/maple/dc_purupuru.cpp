@@ -66,13 +66,13 @@ void PURUPURU::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    MAPLE::FRAME_WORD f{};
-    f.receiver_addr = fw.sender_addr;
-    f.sender_addr = fw.receiver_addr;
-    f.num_words = num_words;
-    f.cmd = cmd;
+    MAPLE::FRAME_WORD header{};
+    header.receiver_addr = fw.sender_addr;
+    header.sender_addr = fw.receiver_addr;
+    header.num_words = num_words;
+    header.cmd = cmd;
     CRC = 0;
-    cW32(buf, 0, f.u);
+    cW32(buf, 0, header.u);
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
@@ -144,8 +144,8 @@ void PURUPURU::cmd_set_condition() {
     u32 duration_ms;
     if (FREQ > 0 && (!CNT || INC)) {
         i32 absinc = INC < 0 ? -INC : INC;
-        i32 d = static_cast<i32>(1000 * (INC ? absinc * pmax : 1) / FREQ);
-        duration_ms = static_cast<u32>(d < static_cast<i32>(AST_ms) ? d : static_cast<i32>(AST_ms));
+        i32 ramp_ms = static_cast<i32>(1000 * (INC ? absinc * pmax : 1) / FREQ);
+        duration_ms = static_cast<u32>(ramp_ms < static_cast<i32>(AST_ms) ? ramp_ms : static_cast<i32>(AST_ms));
     } else {
         duration_ms = AST_ms;
     }

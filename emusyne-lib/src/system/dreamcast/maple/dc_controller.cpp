@@ -7,46 +7,46 @@
 #include "../dc_bus.h"
 
 namespace DREAMCAST::PERIPHERAL {
-void CONTROLLER::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected)
+void CONTROLLER::setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected)
 {
-    d->init(HID_CONTROLLER, 0, 0, 1, 1);
+    device->init(HID_CONTROLLER, 0, 0, 1, 1);
 
-    snprintf(d->controller.name, sizeof(d->controller.name), "%s", name);
-    d->id = num;
-    d->kind = HID_CONTROLLER;
-    d->connected = connected;
-    d->enabled = connected;
+    snprintf(device->controller.name, sizeof(device->controller.name), "%s", name);
+    device->id = num;
+    device->kind = HID_CONTROLLER;
+    device->connected = connected;
+    device->enabled = connected;
 
-    JSM_CONTROLLER *cnt = &d->controller;
+    JSM_CONTROLLER *controller = &device->controller;
 
-    pio_new_button(cnt, "up", DBCID_co_up);
-    pio_new_button(cnt, "down", DBCID_co_down);
-    pio_new_button(cnt, "left", DBCID_co_left);
-    pio_new_button(cnt, "right", DBCID_co_right);
-    pio_new_button(cnt, "a", DBCID_co_fire1);
-    pio_new_button(cnt, "b", DBCID_co_fire2);
-    pio_new_button(cnt, "x", DBCID_co_fire4);
-    pio_new_button(cnt, "y", DBCID_co_fire5);
-    pio_new_button(cnt, "start", DBCID_co_start);
+    pio_new_button(controller, "up", DBCID_co_up);
+    pio_new_button(controller, "down", DBCID_co_down);
+    pio_new_button(controller, "left", DBCID_co_left);
+    pio_new_button(controller, "right", DBCID_co_right);
+    pio_new_button(controller, "a", DBCID_co_fire1);
+    pio_new_button(controller, "b", DBCID_co_fire2);
+    pio_new_button(controller, "x", DBCID_co_fire4);
+    pio_new_button(controller, "y", DBCID_co_fire5);
+    pio_new_button(controller, "start", DBCID_co_start);
 
     // Analog axes: stick X/Y then L/R triggers. value is 0..65535 and
     // get_condition takes the high byte, so 0x8000 -> 0x80 and 0 -> released
     // trigger. Sticks start centred. GUI host-axis mapping is still TODO.
-    auto add_axis = [&](const char *nm, u32 id, u32 val) {
-        auto &a = cnt->analog_axes.emplace_back();
-        snprintf(a.name, sizeof(a.name), "%s", nm);
-        a.id = id;
-        a.min = 0;
-        a.max = 65535;
-        a.neutral = val;
-        a.physical_value = val;
-        a.value = val;
+    auto add_axis = [&](const char *axis_name, u32 id, u32 val) {
+        auto &axis = controller->analog_axes.emplace_back();
+        snprintf(axis.name, sizeof(axis.name), "%s", axis_name);
+        axis.id = id;
+        axis.min = 0;
+        axis.max = 65535;
+        axis.neutral = val;
+        axis.physical_value = val;
+        axis.value = val;
     };
     add_axis("stick_x", 0, 0x8000);
     add_axis("stick_y", 1, 0x8000);
     add_axis("trigger_left", 2, 0);
     add_axis("trigger_right", 3, 0);
-    pio = d;
+    pio = device;
     for (u32 index = 0; index < 2; index++) {
         expansion_ports[index].owner = this;
         expansion_ports[index].index = index;
@@ -141,13 +141,13 @@ void CONTROLLER::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    MAPLE::FRAME_WORD f{};
-    f.receiver_addr = 0;
-    f.sender_addr = my_address | expansion_bits();
-    f.num_words = num_words;
-    f.cmd = cmd;
+    MAPLE::FRAME_WORD header{};
+    header.receiver_addr = 0;
+    header.sender_addr = my_address | expansion_bits();
+    header.num_words = num_words;
+    header.cmd = cmd;
     CRC = 0;
-    cW32(buf, 0, f.u);
+    cW32(buf, 0, header.u);
     if (num_words > 0) {
         for (u32 i = 0; i < num_words; i++) {
             cW32(buf, 4 + (i * 4), b32[i]);
@@ -166,8 +166,8 @@ void CONTROLLER::cmd_reset() {
 }
 
 void CONTROLLER::cmd_get_condition() {
-    auto pressed = [&](u32 i) -> bool {
-        return i < buttons.size() && buttons[i]->state;
+    auto pressed = [&](u32 button) -> bool {
+        return button < buttons.size() && buttons[button]->state;
     };
     // DC kcode is ACTIVE-LOW, bit==0 => pressed.
     u16 kcode = 0xFFFF;
@@ -181,12 +181,12 @@ void CONTROLLER::cmd_get_condition() {
     if (pressed(7)) kcode &= ~(1u << 9); // y
     if (pressed(8)) kcode &= ~(1u << 3); // start
 
-    auto &ax = pio->controller.analog_axes;
-    auto axb = [&](u32 i, u8 def) -> u8 { return i < ax.size() ? static_cast<u8>(ax[i].value >> 8) : def; };
-    u8 joyx = axb(0, 0x80);
-    u8 joyy = axb(1, 0x80);
-    u8 ltrig = axb(2, 0x00);
-    u8 rtrig = axb(3, 0x00);
+    auto &axes = pio->controller.analog_axes;
+    auto axis_byte = [&](u32 axis, u8 fallback) -> u8 { return axis < axes.size() ? static_cast<u8>(axes[axis].value >> 8) : fallback; };
+    u8 joyx = axis_byte(0, 0x80);
+    u8 joyy = axis_byte(1, 0x80);
+    u8 ltrig = axis_byte(2, 0x00);
+    u8 rtrig = axis_byte(3, 0x00);
 
     // Response: function code, then kcode+rtrig+ltrig, then the four analog bytes.
     u32 b32[3];

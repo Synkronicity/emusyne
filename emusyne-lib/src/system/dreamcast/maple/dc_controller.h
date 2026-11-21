@@ -21,39 +21,39 @@ struct CONTROLLER {
     i32 relay_slot{-1};
     DREAMCAST::core *bus{};
 
-    void setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected);
+    void setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected);
     bool connect_to_port(MAPLE::PORT *p);
     void disconnect();
     void setup_slots();
 
     u8 port_base{0}; // maple port bits [7:6]: A=0x00 B=0x40 C=0x80 D=0xC0.
-    u8 slot_addr(i32 i) const { return static_cast<u8>(port_base | (1u << i)); }
-    VMU *slot_vmu(i32 i) {
-        if (slot_dev[i] != SLOT_VMU || !slot_object[i]) return nullptr;
-        return static_cast<VMU *>(slot_object[i]);
+    u8 slot_addr(i32 slot) const { return static_cast<u8>(port_base | (1u << slot)); }
+    VMU *slot_vmu(i32 slot) {
+        if (slot_dev[slot] != SLOT_VMU || !slot_object[slot]) return nullptr;
+        return static_cast<VMU *>(slot_object[slot]);
     }
 
-    PURUPURU *slot_puru(i32 i) {
-        if (slot_dev[i] != SLOT_PURU || !slot_object[i]) return nullptr;
-        return static_cast<PURUPURU *>(slot_object[i]);
+    PURUPURU *slot_puru(i32 slot) {
+        if (slot_dev[slot] != SLOT_PURU || !slot_object[slot]) return nullptr;
+        return static_cast<PURUPURU *>(slot_object[slot]);
     }
 
-    bool slot_mounted(i32 i) const {
+    bool slot_mounted(i32 slot) const {
         auto *self = const_cast<CONTROLLER *>(this);
-        VMU *active_vmu = self->slot_vmu(i);
-        PURUPURU *active_puru = self->slot_puru(i);
+        VMU *active_vmu = self->slot_vmu(slot);
+        PURUPURU *active_puru = self->slot_puru(slot);
         return active_vmu ? active_vmu->mounted() : active_puru && active_puru->mounted();
     }
 
-    void slot_write(i32 i, u32 v) {
-        if (PURUPURU *active = slot_puru(i)) active->write(v);
-        else if (VMU *active = slot_vmu(i)) active->write(v);
+    void slot_write(i32 slot, u32 word) {
+        if (PURUPURU *active = slot_puru(slot)) active->write(word);
+        else if (VMU *active = slot_vmu(slot)) active->write(word);
     }
 
-    u32 slot_read(i32 i, bool &m) {
-        if (PURUPURU *active = slot_puru(i)) return active->read(m);
-        if (VMU *active = slot_vmu(i)) return active->read(m);
-        m = false;
+    u32 slot_read(i32 slot, bool &more) {
+        if (PURUPURU *active = slot_puru(slot)) return active->read(more);
+        if (VMU *active = slot_vmu(slot)) return active->read(more);
+        more = false;
         return 0xFFFFFFFF;
     }
 
@@ -65,10 +65,10 @@ struct CONTROLLER {
     }
 
     u8 expansion_bits() const {
-        u8 m = 0;
+        u8 mask = 0;
         for (i32 i = 0; i < 2; i++)
-            if (slot_mounted(i)) m |= slot_addr(i);
-        return m;
+            if (slot_mounted(i)) mask |= slot_addr(i);
+        return mask;
     }
 
     void write(u32 val);

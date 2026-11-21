@@ -31,17 +31,17 @@ static const dc_key dc_keys[] = {
 };
 static constexpr u32 DC_KEY_COUNT = sizeof(dc_keys) / sizeof(dc_keys[0]);
 
-void KEYBOARD::setup_pio(physical_io_device *d, u32 num, const char *name, u32 connected) {
-    d->init(HID_KEYBOARD, 0, 0, 1, 0);
-    d->id = num;
-    d->kind = HID_KEYBOARD;
-    d->connected = connected;
-    d->enabled = connected;
+void KEYBOARD::setup_pio(physical_io_device *device, u32 num, const char *name, u32 connected) {
+    device->init(HID_KEYBOARD, 0, 0, 1, 0);
+    device->id = num;
+    device->kind = HID_KEYBOARD;
+    device->connected = connected;
+    device->enabled = connected;
 
-    JSM_KEYBOARD &kbd = d->keyboard;
+    JSM_KEYBOARD &kbd = device->keyboard;
     kbd.num_keys = DC_KEY_COUNT;
     for (u32 i = 0; i < DC_KEY_COUNT; i++) kbd.key_defs[i] = dc_keys[i].jk;
-    pio = d;
+    pio = device;
 }
 
 static u32 device_read(void *ptr, bool &more) { return static_cast<KEYBOARD *>(ptr)->read(more); }
@@ -95,13 +95,13 @@ void KEYBOARD::send_buffer(MAPLE::COMMANDS cmd, void *ptr, u32 num_words) {
     memset(buf, 0, sizeof(buf));
     buf_index = 0;
     tx_len = num_words + 2;
-    MAPLE::FRAME_WORD f{};
-    f.receiver_addr = 0;
-    f.sender_addr = my_address;
-    f.num_words = num_words;
-    f.cmd = cmd;
+    MAPLE::FRAME_WORD header{};
+    header.receiver_addr = 0;
+    header.sender_addr = my_address;
+    header.num_words = num_words;
+    header.cmd = cmd;
     CRC = 0;
-    cW32(buf, 0, f.u);
+    cW32(buf, 0, header.u);
     for (u32 i = 0; i < num_words; i++) cW32(buf, 4 + (i * 4), b32[i]);
     for (u32 i = 0; i < (num_words * 4) + 4; i++) CRC ^= (buf[i] >> (i * 8)) & 0xFF;
     cW8(buf, 7 + (num_words * 4), CRC);
@@ -130,12 +130,12 @@ void KEYBOARD::cmd_get_condition() {
     u32 nkeys = 0;
     for (u32 i = 0; i < kbd.num_keys && i < DC_KEY_COUNT; i++) {
         if (!kbd.key_states[i]) continue;
-        const dc_key &k = dc_keys[i];
-        if (k.mod) {
-            shift |= k.mod;
+        const dc_key &key = dc_keys[i];
+        if (key.mod) {
+            shift |= key.mod;
             continue;
         }
-        if (nkeys < 6) keys[nkeys++] = k.hid;
+        if (nkeys < 6) keys[nkeys++] = key.hid;
     }
     // function code, then [modifier|led|key0|key1], [key2|key3|key4|key5].
     u32 b32[3] = {};
