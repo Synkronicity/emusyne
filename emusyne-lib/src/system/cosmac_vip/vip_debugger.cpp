@@ -17,7 +17,7 @@ static void render_image_view_video(debugger_interface *dbgr, debugger_view *dvi
     image_view *iv = &dview->image;
     iv->draw_which_buf ^= 1;
     auto *outbuf = static_cast<u32 *>(iv->img_buf[iv->draw_which_buf].ptr);
-    memset(outbuf, 0, out_width * 256 * 4); // Clear out at least 4 rows worth
+    memset(outbuf, 0, out_width * iv->height * 4);
     u16 addr = 0xf00;
 
     for (u32 y = 0; y < 128; y++) {
