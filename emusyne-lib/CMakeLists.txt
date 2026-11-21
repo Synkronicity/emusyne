@@ -54,7 +54,7 @@ set(SOURCE_LIST
         "src/component/cpu/dsp56300/execute.cpp"
         "src/component/cpu/dsp56300/disassemble.cpp"
         "src/system/xbox/apu/dsp_memory_map.cpp"
-        "src/component/cpu/dsp56300/fastmem.cpp"
+        "src/component/cpu/dsp56300/jit_window.cpp"
         "src/component/cpu/dsp56300/jit.h"
         "src/component/cpu/dsp56300/jit.cpp"
         "src/component/cpu/dsp56300/jit_compile.cpp"
