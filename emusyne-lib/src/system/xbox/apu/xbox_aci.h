@@ -1,6 +1,6 @@
 #pragma once
 #include "component/audio/ac97/ich.h"
-#include "xbox_boot_diag.h"
+#include "../xbox_boot_diag.h"
 #include <array>
 
 namespace XBOX::ACI {

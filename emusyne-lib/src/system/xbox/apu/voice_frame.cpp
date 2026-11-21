@@ -1,5 +1,5 @@
-#include "xbox.h"
-#include "apu/voice_pcm.h"
+#include "../xbox.h"
+#include "voice_pcm.h"
 #include <algorithm>
 #include <bitset>
 #include <cstdio>
