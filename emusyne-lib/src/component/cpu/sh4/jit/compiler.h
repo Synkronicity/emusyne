@@ -125,6 +125,190 @@ struct sh4_mir {
     void *build_epi_handler(const sh4_mir_layout &layout, const sh4_mir_dispatch &dispatch);
 #endif
 
+    static void scan_regs(u16 op, bool *regs_read, bool *regs_written) {
+        u32 n = (op >> 8) & 0xF, m = (op >> 4) & 0xF;
+        u16 op_without_nm = op & 0xF00F, op_without_n = op & 0xF0FF, op_high_byte = op & 0xFF00;
+        if (op == 0x0000 || op == 0x0009 || op == 0x0008 || op == 0x0018 || op == 0x0028 || op == 0x0019 ||
+            op == 0x0048 || op == 0x0058 || op_without_n == 0x0093 || op_without_n == 0x00A3 || op_without_n == 0x00B3 ||
+            op == 0x001B || (op & 0xFF00) == 0xC300 || op == 0xF3FD || op == 0xFBFD || op == 0x0038) { }
+        else if (op_high_byte == 0xCC00 || op_high_byte == 0xCD00 || op_high_byte == 0xCE00 || op_high_byte == 0xCF00) { regs_read[0] = 1; }
+        else if (op_without_n == 0x406A) { regs_read[n] = 1; }
+        else if (op_without_n == 0x4066) { regs_read[n] = regs_written[n] = 1; }
+        else if (op_without_n == 0x00C3) {
+            regs_read[0] = 1;
+            regs_read[n] = 1;
+        } else if (op_without_n == 0x401B) { regs_read[n] = 1; }
+        else if ((op & 0xF000) == 0xE000) { regs_written[n] = 1; }
+        else if ((op & 0xF000) == 0xD000 || (op & 0xF000) == 0x9000) { regs_written[n] = 1; }
+        else if ((op & 0xFF00) == 0xC700) { regs_written[0] = 1; }
+        else if ((op & 0xF000) == 0x7000) { regs_read[n] = regs_written[n] = 1; }
+        else if ((op & 0xF000) == 0x5000) {
+            regs_read[m] = 1;
+            regs_written[n] = 1;
+        } else if ((op & 0xF000) == 0x1000) { regs_read[n] = regs_read[m] = 1; }
+        else if (op_high_byte == 0x8800 || op_high_byte == 0xC800) { regs_read[0] = 1; }
+        else if (op_high_byte == 0xC900 || op_high_byte == 0xCA00 || op_high_byte == 0xCB00) { regs_read[0] = regs_written[0] = 1; }
+        else if (op_high_byte == 0x8400 || op_high_byte == 0x8500) {
+            regs_read[m] = 1;
+            regs_written[0] = 1;
+        } else if (op_high_byte == 0x8000 || op_high_byte == 0x8100) {
+            regs_read[m] = 1;
+            regs_read[0] = 1;
+        } else if (op_without_nm == 0x6000 || op_without_nm == 0x6001 || op_without_nm == 0x6002) {
+            regs_read[m] = 1;
+            regs_written[n] = 1;
+        } else if (op_without_nm == 0x6004 || op_without_nm == 0x6005 || op_without_nm == 0x6006) {
+            regs_read[m] = 1;
+            regs_written[n] = 1;
+            if (n != m) regs_written[m] = 1;
+        } else if (op_without_nm == 0x2000 || op_without_nm == 0x2001 || op_without_nm == 0x2002) { regs_read[n] = regs_read[m] = 1; }
+        else if (op_without_nm == 0x2004 || op_without_nm == 0x2005 || op_without_nm == 0x2006) {
+            regs_read[n] = regs_read[m] = 1;
+            regs_written[n] = 1;
+        } else if (op_without_nm == 0x000C || op_without_nm == 0x000D || op_without_nm == 0x000E) {
+            regs_read[0] = regs_read[m] = 1;
+            regs_written[n] = 1;
+        } else if (op_without_nm == 0x0004 || op_without_nm == 0x0005 || op_without_nm == 0x0006) { regs_read[0] = regs_read[n] = regs_read[m] = 1; }
+        else if (op_without_nm == 0x6003) {
+            regs_read[m] = 1;
+            regs_written[n] = 1;
+        } else if (op_without_nm == 0x300C || op_without_nm == 0x3008 || op_without_nm == 0x2009 || op_without_nm == 0x200B || op_without_nm == 0x200A ||
+                 op_without_nm == 0x300E || op_without_nm == 0x300F || op_without_nm == 0x300A || op_without_nm == 0x300B ||
+                 op_without_nm == 0x400C || op_without_nm == 0x400D || op_without_nm == 0x3004) { regs_read[m] = regs_read[n] = regs_written[n] = 1; }
+        else if (op_without_nm == 0x2007) { regs_read[m] = regs_read[n] = 1; }
+        else if (op_without_nm == 0x2008) { regs_read[m] = regs_read[n] = 1; }
+        else if (op_without_nm == 0x6007 || op_without_nm == 0x600B || op_without_nm == 0x600A || op_without_nm == 0x600C || op_without_nm == 0x600D || op_without_nm == 0x600E || op_without_nm == 0x600F || op_without_nm == 0x6008 || op_without_nm == 0x6009) {
+            regs_read[m] = 1;
+            regs_written[n] = 1;
+        } else if (op_without_nm == 0x3000 || op_without_nm == 0x3002 || op_without_nm == 0x3003 || op_without_nm == 0x3006 || op_without_nm == 0x3007 || op_without_nm == 0x200C) { regs_read[m] = regs_read[n] = 1; }
+        else if (op_without_nm == 0x0007 || op_without_nm == 0x200F || op_without_nm == 0x200E || op_without_nm == 0x300D || op_without_nm == 0x3005) { regs_read[m] = regs_read[n] = 1; }
+        else if (op_without_nm == 0x200D) {
+            regs_read[m] = regs_read[n] = 1;
+            regs_written[n] = 1;
+        } else if (op_without_nm == 0x000F || op_without_nm == 0x400F) { regs_read[m] = regs_read[n] = regs_written[m] = regs_written[n] = 1; }
+        else if (op_without_n == 0x4011 || op_without_n == 0x4015) { regs_read[n] = 1; }
+        else if (op_without_n == 0x0029) { regs_written[n] = 1; }
+        else if (op_without_n == 0x000A || op_without_n == 0x001A || op_without_n == 0x002A || op_without_n == 0x005A) { regs_written[n] = 1; }
+        else if (op_without_n == 0x400A || op_without_n == 0x401A || op_without_n == 0x402A || op_without_n == 0x405A) { regs_read[n] = 1; }
+        else if (op_without_n == 0x4002 || op_without_n == 0x4012 || op_without_n == 0x4022 || op_without_n == 0x4052 ||
+                 op_without_n == 0x4006 || op_without_n == 0x4016 || op_without_n == 0x4026 || op_without_n == 0x4056) { regs_read[n] = regs_written[n] = 1; }
+        else if (op_without_n == 0x0012) { regs_written[n] = 1; }
+        else if (op_without_n == 0x401E) { regs_read[n] = 1; }
+        else if (op_without_n == 0x4013 || op_without_n == 0x4017) { regs_read[n] = regs_written[n] = 1; }
+        else if (op_without_n == 0x0002 || op_without_n == 0x0022 || op_without_n == 0x0032 || op_without_n == 0x003A || op_without_n == 0x0042 ||
+                 op_without_n == 0x00FA || op_without_n == 0x006A) { regs_written[n] = 1; }
+        else if (op_without_n == 0x402E || op_without_n == 0x403E || op_without_n == 0x404E || op_without_n == 0x40FA) { regs_read[n] = 1; }
+        else if (op_without_n == 0x4003 || op_without_n == 0x4023 || op_without_n == 0x4033 || op_without_n == 0x4032 || op_without_n == 0x4043 ||
+                 op_without_n == 0x40F2 || op_without_n == 0x4062 ||
+                 op_without_n == 0x4027 || op_without_n == 0x4037 || op_without_n == 0x4047 || op_without_n == 0x40F6) { regs_read[n] = regs_written[n] = 1; }
+        else if ((op & 0xF08F) == 0x408E) { regs_read[n] = 1; }
+        else if ((op & 0xF08F) == 0x0082) { regs_written[n] = 1; }
+        else if ((op & 0xF08F) == 0x4087 || (op & 0xF08F) == 0x4083) { regs_read[n] = regs_written[n] = 1; }
+        else if (op_without_n == 0x400E) { regs_read[n] = 1; }
+        else if (op_without_n == 0x4007) { regs_read[n] = regs_written[n] = 1; }
+        else if (op_high_byte == 0xC400 || op_high_byte == 0xC500 || op_high_byte == 0xC600) { regs_written[0] = 1; }
+        else if (op_high_byte == 0xC000 || op_high_byte == 0xC100 || op_high_byte == 0xC200) { regs_read[0] = 1; }
+        else if (op_high_byte == 0x8900 || op_high_byte == 0x8B00) { }
+        else if ((op & 0xF000) == 0xA000 || (op & 0xF000) == 0xB000 || op_high_byte == 0x8D00 || op_high_byte == 0x8F00) { }
+        else if (op_without_n == 0x402B || op_without_n == 0x400B || op_without_n == 0x0023 || op_without_n == 0x0003) { regs_read[n] = 1; }
+        else if (op_without_n == 0x0083) { regs_read[n] = 1; }
+        else if (op == 0x000B) { }
+        else if (op == 0x002B) { }
+        else if (op_without_nm == 0xF000 || op_without_nm == 0xF001 || op_without_nm == 0xF002 || op_without_nm == 0xF003 || op_without_nm == 0xF004 ||
+                 op_without_nm == 0xF005 || op_without_nm == 0xF00C || op_without_nm == 0xF00E) { }
+        else if (op_without_n == 0xF04D || op_without_n == 0xF05D || op_without_n == 0xF08D || op_without_n == 0xF09D ||
+                 op_without_n == 0xF00D || op_without_n == 0xF01D || op_without_n == 0xF02D || op_without_n == 0xF03D || op_without_n == 0xF06D ||
+                 op_without_n == 0xF0AD || op_without_n == 0xF0BD ||
+                 op_without_n == 0xF07D || op_without_n == 0xF0ED || op_without_n == 0xF0FD) { }
+        else if (op_without_nm == 0xF008) { regs_read[m] = 1; }
+        else if (op_without_nm == 0xF00A) { regs_read[n] = 1; }
+        else if (op_without_nm == 0xF009) { regs_read[m] = regs_written[m] = 1; }
+        else if (op_without_nm == 0xF00B) { regs_read[n] = regs_written[n] = 1; }
+        else if (op_without_nm == 0xF006) { regs_read[0] = regs_read[m] = 1; }
+        else if (op_without_nm == 0xF007) { regs_read[0] = regs_read[n] = 1; }
+        else { regs_read[n] = regs_written[n] = 1; }
+    }
+
+    static bool cp_is_ram(u32 addr) {
+        return (addr >> 29) != 7u && ((addr & 0x1FFF'FFFFu) - 0x0C00'0000u) < 0x0200'0000u;
+    }
+
+    static bool is_delayed_branch(u16 op) {
+        return (op & 0xF000) == 0xA000 || (op & 0xF000) == 0xB000 ||
+               (op & 0xFF00) == 0x8D00 || (op & 0xFF00) == 0x8F00 ||
+               (op & 0xF0FF) == 0x402B || (op & 0xF0FF) == 0x400B ||
+               (op & 0xF0FF) == 0x0023 || (op & 0xF0FF) == 0x0003 || op == 0x000B;
+    }
+
+    static bool touches_mem(u16 op) {
+        u16 op_without_nm = op & 0xF00F, op_high_byte = op & 0xFF00, op_without_n = op & 0xF0FF;
+        return op_without_nm == 0x6000 || op_without_nm == 0x6001 || op_without_nm == 0x6002 || op_without_nm == 0x6004 || op_without_nm == 0x6005 || op_without_nm == 0x6006
+            || op_without_nm == 0x2000 || op_without_nm == 0x2001 || op_without_nm == 0x2002 || op_without_nm == 0x2004 || op_without_nm == 0x2005 || op_without_nm == 0x2006
+            || op_without_nm == 0x000C || op_without_nm == 0x000D || op_without_nm == 0x000E || op_without_nm == 0x0004 || op_without_nm == 0x0005 || op_without_nm == 0x0006
+            || (op & 0xF000) == 0x5000 || (op & 0xF000) == 0x1000
+            || op_high_byte == 0x8400 || op_high_byte == 0x8500 || op_high_byte == 0x8000 || op_high_byte == 0x8100
+            || op_high_byte == 0xC000 || op_high_byte == 0xC100 || op_high_byte == 0xC200 || op_high_byte == 0xC400 || op_high_byte == 0xC500 || op_high_byte == 0xC600
+            || op_without_nm == 0xF006 || op_without_nm == 0xF007 || op_without_nm == 0xF008 || op_without_nm == 0xF009 || op_without_nm == 0xF00A || op_without_nm == 0xF00B
+            || op_without_nm == 0x000F || op_without_nm == 0x400F
+            || op_without_n == 0x4002 || op_without_n == 0x4012 || op_without_n == 0x4022 || op_without_n == 0x4052
+            || op_without_n == 0x4006 || op_without_n == 0x4016 || op_without_n == 0x4026 || op_without_n == 0x4056 || op_without_n == 0x4013 || op_without_n == 0x4017
+            || op_without_n == 0x4003 || op_without_n == 0x4023 || op_without_n == 0x4033 || op_without_n == 0x4032 || op_without_n == 0x4043 || op_without_n == 0x40F2 || op_without_n == 0x4062
+            || op_without_n == 0x4027 || op_without_n == 0x4037 || op_without_n == 0x4047 || op_without_n == 0x40F6
+            || (op & 0xF08F) == 0x4087 || (op & 0xF08F) == 0x4083
+            || op_without_n == 0x4066 || op_without_n == 0x4007
+            || op_high_byte == 0xCC00 || op_high_byte == 0xCD00 || op_high_byte == 0xCE00 || op_high_byte == 0xCF00;
+    }
+
+    MIR_item_t build_entry_func(i32 block_seq, MIR_item_t blk_proto, MIR_item_t func_item) {
+        char entry_name[32];
+        snprintf(entry_name, sizeof entry_name, "sh4ent_%d", block_seq);
+        MIR_item_t entry_item = MIR_new_func(ctx, entry_name, 0, nullptr, 1, MIR_T_I64, "cpu");
+        MIR_func_t entry_func = entry_item->u.func;
+        MIR_reg_t entry_arg = MIR_reg(ctx, "cpu", entry_func);
+        MIR_reg_t entry_cpu = MIR_new_global_func_reg(ctx, entry_func, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
+        MIR_reg_t entry_ret = MIR_new_global_func_reg(ctx, entry_func, MIR_T_I64, "gret", SH4_JIT_HR_RET);
+        MIR_reg_t ret_addr = MIR_new_func_reg(ctx, entry_func, MIR_T_I64, "t");
+        MIR_label_t Lret = MIR_new_label(ctx);
+        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, entry_cpu), MIR_new_reg_op(ctx, entry_arg)));
+        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_LADDR, MIR_new_reg_op(ctx, ret_addr), MIR_new_label_op(ctx, Lret)));
+        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, entry_ret), MIR_new_reg_op(ctx, ret_addr)));
+        MIR_append_insn(ctx, entry_item, MIR_new_jcall_insn(ctx, 2, MIR_new_ref_op(ctx, blk_proto), MIR_new_ref_op(ctx, func_item)));
+        MIR_append_insn(ctx, entry_item, Lret);
+        MIR_append_insn(ctx, entry_item, MIR_new_ret_insn(ctx, 0));
+        MIR_finish_func(ctx);
+        return entry_item;
+    }
+
+#if DC_JIT_PROFILE
+    void dump_block_ir(MIR_module_t mod, u32 blk_start, const u16 *opcodes, u32 nops) {
+        if (sh4_jitprof::want_ir_dump(blk_start)) {
+            extern char mnemonic[4][65536][30];
+            char ir_path[64];
+            snprintf(ir_path, sizeof ir_path, "jitir_%08x.mir", blk_start);
+            if (FILE *ir_file = fopen(ir_path, "wb")) {
+                fprintf(ir_file, "# ==== SH4 block @ 0x%08x : %u opcodes ====\n", blk_start, static_cast<u32>(nops));
+                for (u32 k = 0; k < nops; k++)
+                    fprintf(ir_file, "#   [%2u] 0x%08x  %04x  %s\n", k, blk_start + k * 2, opcodes[k], mnemonic[0][opcodes[k]]);
+                fprintf(ir_file, "# ================================================\n");
+                MIR_output_module(ctx, ir_file, mod);
+                fclose(ir_file);
+            }
+        }
+    }
+#endif
+
+    static bool module_owns_runtime_data(MIR_module_t mod) {
+        bool owns_runtime_data = false;
+        for (MIR_item_t item = DLIST_HEAD(MIR_item_t, mod->items); item; item = DLIST_NEXT(MIR_item_t, item)) {
+            if (item->item_type == MIR_data_item || item->item_type == MIR_bss_item ||
+                item->item_type == MIR_ref_data_item || item->item_type == MIR_lref_data_item ||
+                item->item_type == MIR_expr_data_item) {
+                owns_runtime_data = true;
+            }
+        }
+        return owns_runtime_data;
+    }
+
     mir_block_fn compile_block(const u16 *opcodes, u32 nops, const sh4_mir_layout &layout, u32 end_pc, u8 entry_slice = 0, sh4_mir_link *link = nullptr, bool mmu = false, bool nofast = false,
                                const sh4_mir_seg *xseg = nullptr, u32 nxseg = 0) {
         if (mmu && nofast) nxseg = 0;
@@ -159,109 +343,6 @@ struct sh4_mir {
         bool cur_sz = (entry_slice >> 1) & 1;
         bool cur_pr = entry_slice & 1;
 
-        auto scan_regs = [](u16 op, bool *regs_read, bool *regs_written) {
-            u32 n = (op >> 8) & 0xF, m = (op >> 4) & 0xF;
-            u16 op_without_nm = op & 0xF00F, op_without_n = op & 0xF0FF, op_high_byte = op & 0xFF00;
-            if (op == 0x0000 || op == 0x0009 || op == 0x0008 || op == 0x0018 || op == 0x0028 || op == 0x0019 ||
-                op == 0x0048 || op == 0x0058 || op_without_n == 0x0093 || op_without_n == 0x00A3 || op_without_n == 0x00B3 ||
-                op == 0x001B || (op & 0xFF00) == 0xC300 || op == 0xF3FD || op == 0xFBFD || op == 0x0038) { }
-            else if (op_high_byte == 0xCC00 || op_high_byte == 0xCD00 || op_high_byte == 0xCE00 || op_high_byte == 0xCF00) { regs_read[0] = 1; }
-            else if (op_without_n == 0x406A) { regs_read[n] = 1; }
-            else if (op_without_n == 0x4066) { regs_read[n] = regs_written[n] = 1; }
-            else if (op_without_n == 0x00C3) {
-                regs_read[0] = 1;
-                regs_read[n] = 1;
-            } else if (op_without_n == 0x401B) { regs_read[n] = 1; }
-            else if ((op & 0xF000) == 0xE000) { regs_written[n] = 1; }
-            else if ((op & 0xF000) == 0xD000 || (op & 0xF000) == 0x9000) { regs_written[n] = 1; }
-            else if ((op & 0xFF00) == 0xC700) { regs_written[0] = 1; }
-            else if ((op & 0xF000) == 0x7000) { regs_read[n] = regs_written[n] = 1; }
-            else if ((op & 0xF000) == 0x5000) {
-                regs_read[m] = 1;
-                regs_written[n] = 1;
-            } else if ((op & 0xF000) == 0x1000) { regs_read[n] = regs_read[m] = 1; }
-            else if (op_high_byte == 0x8800 || op_high_byte == 0xC800) { regs_read[0] = 1; }
-            else if (op_high_byte == 0xC900 || op_high_byte == 0xCA00 || op_high_byte == 0xCB00) { regs_read[0] = regs_written[0] = 1; }
-            else if (op_high_byte == 0x8400 || op_high_byte == 0x8500) {
-                regs_read[m] = 1;
-                regs_written[0] = 1;
-            } else if (op_high_byte == 0x8000 || op_high_byte == 0x8100) {
-                regs_read[m] = 1;
-                regs_read[0] = 1;
-            } else if (op_without_nm == 0x6000 || op_without_nm == 0x6001 || op_without_nm == 0x6002) {
-                regs_read[m] = 1;
-                regs_written[n] = 1;
-            } else if (op_without_nm == 0x6004 || op_without_nm == 0x6005 || op_without_nm == 0x6006) {
-                regs_read[m] = 1;
-                regs_written[n] = 1;
-                if (n != m) regs_written[m] = 1;
-            } else if (op_without_nm == 0x2000 || op_without_nm == 0x2001 || op_without_nm == 0x2002) { regs_read[n] = regs_read[m] = 1; }
-            else if (op_without_nm == 0x2004 || op_without_nm == 0x2005 || op_without_nm == 0x2006) {
-                regs_read[n] = regs_read[m] = 1;
-                regs_written[n] = 1;
-            } else if (op_without_nm == 0x000C || op_without_nm == 0x000D || op_without_nm == 0x000E) {
-                regs_read[0] = regs_read[m] = 1;
-                regs_written[n] = 1;
-            } else if (op_without_nm == 0x0004 || op_without_nm == 0x0005 || op_without_nm == 0x0006) { regs_read[0] = regs_read[n] = regs_read[m] = 1; }
-            else if (op_without_nm == 0x6003) {
-                regs_read[m] = 1;
-                regs_written[n] = 1;
-            } else if (op_without_nm == 0x300C || op_without_nm == 0x3008 || op_without_nm == 0x2009 || op_without_nm == 0x200B || op_without_nm == 0x200A ||
-                     op_without_nm == 0x300E || op_without_nm == 0x300F || op_without_nm == 0x300A || op_without_nm == 0x300B ||
-                     op_without_nm == 0x400C || op_without_nm == 0x400D || op_without_nm == 0x3004) { regs_read[m] = regs_read[n] = regs_written[n] = 1; }
-            else if (op_without_nm == 0x2007) { regs_read[m] = regs_read[n] = 1; }
-            else if (op_without_nm == 0x2008) { regs_read[m] = regs_read[n] = 1; }
-            else if (op_without_nm == 0x6007 || op_without_nm == 0x600B || op_without_nm == 0x600A || op_without_nm == 0x600C || op_without_nm == 0x600D || op_without_nm == 0x600E || op_without_nm == 0x600F || op_without_nm == 0x6008 || op_without_nm == 0x6009) {
-                regs_read[m] = 1;
-                regs_written[n] = 1;
-            } else if (op_without_nm == 0x3000 || op_without_nm == 0x3002 || op_without_nm == 0x3003 || op_without_nm == 0x3006 || op_without_nm == 0x3007 || op_without_nm == 0x200C) { regs_read[m] = regs_read[n] = 1; }
-            else if (op_without_nm == 0x0007 || op_without_nm == 0x200F || op_without_nm == 0x200E || op_without_nm == 0x300D || op_without_nm == 0x3005) { regs_read[m] = regs_read[n] = 1; }
-            else if (op_without_nm == 0x200D) {
-                regs_read[m] = regs_read[n] = 1;
-                regs_written[n] = 1;
-            } else if (op_without_nm == 0x000F || op_without_nm == 0x400F) { regs_read[m] = regs_read[n] = regs_written[m] = regs_written[n] = 1; }
-            else if (op_without_n == 0x4011 || op_without_n == 0x4015) { regs_read[n] = 1; }
-            else if (op_without_n == 0x0029) { regs_written[n] = 1; }
-            else if (op_without_n == 0x000A || op_without_n == 0x001A || op_without_n == 0x002A || op_without_n == 0x005A) { regs_written[n] = 1; }
-            else if (op_without_n == 0x400A || op_without_n == 0x401A || op_without_n == 0x402A || op_without_n == 0x405A) { regs_read[n] = 1; }
-            else if (op_without_n == 0x4002 || op_without_n == 0x4012 || op_without_n == 0x4022 || op_without_n == 0x4052 ||
-                     op_without_n == 0x4006 || op_without_n == 0x4016 || op_without_n == 0x4026 || op_without_n == 0x4056) { regs_read[n] = regs_written[n] = 1; }
-            else if (op_without_n == 0x0012) { regs_written[n] = 1; }
-            else if (op_without_n == 0x401E) { regs_read[n] = 1; }
-            else if (op_without_n == 0x4013 || op_without_n == 0x4017) { regs_read[n] = regs_written[n] = 1; }
-            else if (op_without_n == 0x0002 || op_without_n == 0x0022 || op_without_n == 0x0032 || op_without_n == 0x003A || op_without_n == 0x0042 ||
-                     op_without_n == 0x00FA || op_without_n == 0x006A) { regs_written[n] = 1; }
-            else if (op_without_n == 0x402E || op_without_n == 0x403E || op_without_n == 0x404E || op_without_n == 0x40FA) { regs_read[n] = 1; }
-            else if (op_without_n == 0x4003 || op_without_n == 0x4023 || op_without_n == 0x4033 || op_without_n == 0x4032 || op_without_n == 0x4043 ||
-                     op_without_n == 0x40F2 || op_without_n == 0x4062 ||
-                     op_without_n == 0x4027 || op_without_n == 0x4037 || op_without_n == 0x4047 || op_without_n == 0x40F6) { regs_read[n] = regs_written[n] = 1; }
-            else if ((op & 0xF08F) == 0x408E) { regs_read[n] = 1; }
-            else if ((op & 0xF08F) == 0x0082) { regs_written[n] = 1; }
-            else if ((op & 0xF08F) == 0x4087 || (op & 0xF08F) == 0x4083) { regs_read[n] = regs_written[n] = 1; }
-            else if (op_without_n == 0x400E) { regs_read[n] = 1; }
-            else if (op_without_n == 0x4007) { regs_read[n] = regs_written[n] = 1; }
-            else if (op_high_byte == 0xC400 || op_high_byte == 0xC500 || op_high_byte == 0xC600) { regs_written[0] = 1; }
-            else if (op_high_byte == 0xC000 || op_high_byte == 0xC100 || op_high_byte == 0xC200) { regs_read[0] = 1; }
-            else if (op_high_byte == 0x8900 || op_high_byte == 0x8B00) { }
-            else if ((op & 0xF000) == 0xA000 || (op & 0xF000) == 0xB000 || op_high_byte == 0x8D00 || op_high_byte == 0x8F00) { }
-            else if (op_without_n == 0x402B || op_without_n == 0x400B || op_without_n == 0x0023 || op_without_n == 0x0003) { regs_read[n] = 1; }
-            else if (op_without_n == 0x0083) { regs_read[n] = 1; }
-            else if (op == 0x000B) { }
-            else if (op == 0x002B) { }
-            else if (op_without_nm == 0xF000 || op_without_nm == 0xF001 || op_without_nm == 0xF002 || op_without_nm == 0xF003 || op_without_nm == 0xF004 ||
-                     op_without_nm == 0xF005 || op_without_nm == 0xF00C || op_without_nm == 0xF00E) { }
-            else if (op_without_n == 0xF04D || op_without_n == 0xF05D || op_without_n == 0xF08D || op_without_n == 0xF09D ||
-                     op_without_n == 0xF00D || op_without_n == 0xF01D || op_without_n == 0xF02D || op_without_n == 0xF03D || op_without_n == 0xF06D ||
-                     op_without_n == 0xF0AD || op_without_n == 0xF0BD ||
-                     op_without_n == 0xF07D || op_without_n == 0xF0ED || op_without_n == 0xF0FD) { }
-            else if (op_without_nm == 0xF008) { regs_read[m] = 1; }
-            else if (op_without_nm == 0xF00A) { regs_read[n] = 1; }
-            else if (op_without_nm == 0xF009) { regs_read[m] = regs_written[m] = 1; }
-            else if (op_without_nm == 0xF00B) { regs_read[n] = regs_written[n] = 1; }
-            else if (op_without_nm == 0xF006) { regs_read[0] = regs_read[m] = 1; }
-            else if (op_without_nm == 0xF007) { regs_read[0] = regs_read[n] = 1; }
-            else { regs_read[n] = regs_written[n] = 1; }
-        };
         bool regs_read[16] = {}, regs_written[16] = {};
         for (u32 q = 0; q <= nxseg; q++) {
             const u16 *seg_ops = q ? xseg[q - 1].ops : opcodes;
@@ -465,9 +546,6 @@ struct sh4_mir {
         u32 cp_kval[16] = {};
         bool cp_avalid = false;
         u32 cp_addr = 0;
-        auto cp_is_ram = [](u32 addr) {
-            return (addr >> 29) != 7u && ((addr & 0x1FFF'FFFFu) - 0x0C00'0000u) < 0x0200'0000u;
-        };
         auto cp_lit_read = [&](u32 addr, i32 size, u32 &out) -> bool {
             if (mmu || !ram_ptr || !bake_state) return false;
             u32 pa = addr & 0x1FFF'FFFFu;
@@ -601,12 +679,6 @@ struct sh4_mir {
             emit3(MIR_ORS, reg_op(tmp2), reg_op(tmp2), reg_op(tbit));
             emit2(MIR_MOV, cpu_field(layout.sr), reg_op(tmp2));
             dirty_t = false;
-        };
-        auto is_delayed_branch = [](u16 op) {
-            return (op & 0xF000) == 0xA000 || (op & 0xF000) == 0xB000 ||
-                   (op & 0xFF00) == 0x8D00 || (op & 0xFF00) == 0x8F00 ||
-                   (op & 0xF0FF) == 0x402B || (op & 0xF0FF) == 0x400B ||
-                   (op & 0xF0FF) == 0x0023 || (op & 0xF0FF) == 0x0003 || op == 0x000B;
         };
         constexpr u32 no_staged_fault_pc = 0xFFFF'FFFFu;
         u32 staged_fault_pc = no_staged_fault_pc;
@@ -979,24 +1051,6 @@ struct sh4_mir {
             emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1));
             emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(amt));
             emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmc, 0, 1), reg_op(tmp1));
-        };
-        auto touches_mem = [](u16 op) {
-            u16 op_without_nm = op & 0xF00F, op_high_byte = op & 0xFF00, op_without_n = op & 0xF0FF;
-            return op_without_nm == 0x6000 || op_without_nm == 0x6001 || op_without_nm == 0x6002 || op_without_nm == 0x6004 || op_without_nm == 0x6005 || op_without_nm == 0x6006
-                || op_without_nm == 0x2000 || op_without_nm == 0x2001 || op_without_nm == 0x2002 || op_without_nm == 0x2004 || op_without_nm == 0x2005 || op_without_nm == 0x2006
-                || op_without_nm == 0x000C || op_without_nm == 0x000D || op_without_nm == 0x000E || op_without_nm == 0x0004 || op_without_nm == 0x0005 || op_without_nm == 0x0006
-                || (op & 0xF000) == 0x5000 || (op & 0xF000) == 0x1000
-                || op_high_byte == 0x8400 || op_high_byte == 0x8500 || op_high_byte == 0x8000 || op_high_byte == 0x8100
-                || op_high_byte == 0xC000 || op_high_byte == 0xC100 || op_high_byte == 0xC200 || op_high_byte == 0xC400 || op_high_byte == 0xC500 || op_high_byte == 0xC600
-                || op_without_nm == 0xF006 || op_without_nm == 0xF007 || op_without_nm == 0xF008 || op_without_nm == 0xF009 || op_without_nm == 0xF00A || op_without_nm == 0xF00B
-                || op_without_nm == 0x000F || op_without_nm == 0x400F
-                || op_without_n == 0x4002 || op_without_n == 0x4012 || op_without_n == 0x4022 || op_without_n == 0x4052
-                || op_without_n == 0x4006 || op_without_n == 0x4016 || op_without_n == 0x4026 || op_without_n == 0x4056 || op_without_n == 0x4013 || op_without_n == 0x4017
-                || op_without_n == 0x4003 || op_without_n == 0x4023 || op_without_n == 0x4033 || op_without_n == 0x4032 || op_without_n == 0x4043 || op_without_n == 0x40F2 || op_without_n == 0x4062
-                || op_without_n == 0x4027 || op_without_n == 0x4037 || op_without_n == 0x4047 || op_without_n == 0x40F6
-                || (op & 0xF08F) == 0x4087 || (op & 0xF08F) == 0x4083
-                || op_without_n == 0x4066 || op_without_n == 0x4007
-                || op_high_byte == 0xCC00 || op_high_byte == 0xCD00 || op_high_byte == 0xCE00 || op_high_byte == 0xCF00;
         };
         bool ends_in_branch = false;
         bool have_delayed = false;
@@ -1684,39 +1738,12 @@ struct sh4_mir {
         MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JRET, MIR_new_reg_op(ctx, use_gnext ? gnext : gret)));
         MIR_finish_func(ctx);
 
-        char entry_name[32];
-        snprintf(entry_name, sizeof entry_name, "sh4ent_%d", block_seq);
-        MIR_item_t entry_item = MIR_new_func(ctx, entry_name, 0, nullptr, 1, MIR_T_I64, "cpu");
-        MIR_func_t entry_func = entry_item->u.func;
-        MIR_reg_t entry_arg = MIR_reg(ctx, "cpu", entry_func);
-        MIR_reg_t entry_cpu = MIR_new_global_func_reg(ctx, entry_func, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
-        MIR_reg_t entry_ret = MIR_new_global_func_reg(ctx, entry_func, MIR_T_I64, "gret", SH4_JIT_HR_RET);
-        MIR_reg_t ret_addr = MIR_new_func_reg(ctx, entry_func, MIR_T_I64, "t");
-        MIR_label_t Lret = MIR_new_label(ctx);
-        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, entry_cpu), MIR_new_reg_op(ctx, entry_arg)));
-        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_LADDR, MIR_new_reg_op(ctx, ret_addr), MIR_new_label_op(ctx, Lret)));
-        MIR_append_insn(ctx, entry_item, MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, entry_ret), MIR_new_reg_op(ctx, ret_addr)));
-        MIR_append_insn(ctx, entry_item, MIR_new_jcall_insn(ctx, 2, MIR_new_ref_op(ctx, blk_proto), MIR_new_ref_op(ctx, func_item)));
-        MIR_append_insn(ctx, entry_item, Lret);
-        MIR_append_insn(ctx, entry_item, MIR_new_ret_insn(ctx, 0));
-        MIR_finish_func(ctx);
+        MIR_item_t entry_item = build_entry_func(block_seq, blk_proto, func_item);
 
         MIR_finish_module(ctx);
         MIR_load_module(ctx, mod);
 #if DC_JIT_PROFILE
-        if (sh4_jitprof::want_ir_dump(blk_start)) {
-            extern char mnemonic[4][65536][30];
-            char ir_path[64];
-            snprintf(ir_path, sizeof ir_path, "jitir_%08x.mir", blk_start);
-            if (FILE *ir_file = fopen(ir_path, "wb")) {
-                fprintf(ir_file, "# ==== SH4 block @ 0x%08x : %u opcodes ====\n", blk_start, static_cast<u32>(nops));
-                for (u32 k = 0; k < nops; k++)
-                    fprintf(ir_file, "#   [%2u] 0x%08x  %04x  %s\n", k, blk_start + k * 2, opcodes[k], mnemonic[0][opcodes[k]]);
-                fprintf(ir_file, "# ================================================\n");
-                MIR_output_module(ctx, ir_file, mod);
-                fclose(ir_file);
-            }
-        }
+        dump_block_ir(mod, blk_start, opcodes, nops);
 #endif
 #if DC_JIT_PROFILE
         bool debug_dump = dbg > 0;
@@ -1738,15 +1765,7 @@ struct sh4_mir {
             MIR_gen_set_debug_file(ctx, nullptr);
         }
 #endif
-        bool owns_runtime_data = false;
-        for (MIR_item_t item = DLIST_HEAD(MIR_item_t, mod->items); item; item = DLIST_NEXT(MIR_item_t, item)) {
-            if (item->item_type == MIR_data_item || item->item_type == MIR_bss_item ||
-                item->item_type == MIR_ref_data_item || item->item_type == MIR_lref_data_item ||
-                item->item_type == MIR_expr_data_item) {
-                owns_runtime_data = true;
-            }
-        }
-        if (!owns_runtime_data) MIR_remove_module(ctx, mod);
+        if (!module_owns_runtime_data(mod)) MIR_remove_module(ctx, mod);
         return entry_fn;
     }
 };
