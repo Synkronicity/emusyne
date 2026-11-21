@@ -9,8 +9,8 @@ void core::TA_FIFO_DMA(u32 src_addr, u32 tx_len, void *src, u32 src_len)
     bus->cpu.dmac.channels[2].CHCR.u &= 0xFFFFFFFE;
     bus->cpu.dmac.channels[2].DMATCR = 0x00000000;
 
-    bus->io.SB_C2DST = 0x00000000;
-    bus->io.SB_C2DLEN = 0x00000000;
+    bus->sb.io.SB_C2DST = 0x00000000;
+    bus->sb.io.SB_C2DLEN = 0x00000000;
 }
 
 void core::TA_FIFO_load(u32 src_addr, u32 tx_len, void *src)
@@ -177,7 +177,7 @@ void core::ta_producer_step(const u8 *burst32) {
 
     if (pt == 0) { // END_OF_LIST -- raise here, on the thread that owns the scheduler
         interruptmasks irqn = ta_list_irq(ta_prod.list_type);
-        if (irqn != hirq_render_done_video) raise_interrupt(irqn, 200);
+        if (irqn != hirq_render_done_video) bus->sb.raise_interrupt(irqn, 200);
         ta_prod.list_type = HPL_none;
         ta_prod.first_gp = true;
         return; // control param is 32B -> bursts_left stays 0 (next burst is a boundary)

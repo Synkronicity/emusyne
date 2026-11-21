@@ -150,9 +150,9 @@ static void aica_irq(void *ptr, bool is_true) {
     // keeps the recalc cost to actual edges, while still lowering on MCIPD-clear so the
     // SCPU doorbell no longer storms the SH4. hirq_aica = holly_ext|1 -> SB_ISTEXT bit 1.
     auto *th = static_cast<core *>(ptr);
-    bool cur = (th->io.SB_ISTEXT.u >> 1) & 1;
-    if (is_true) { if (!cur) th->holly.raise_interrupt(HOLLY::hirq_aica, -1); }
-    else { if (cur) th->holly.lower_interrupt(HOLLY::hirq_aica); }
+    bool cur = (th->sb.io.SB_ISTEXT.u >> 1) & 1;
+    if (is_true) { if (!cur) th->sb.raise_interrupt(HOLLY::hirq_aica, -1); }
+    else { if (cur) th->sb.lower_interrupt(HOLLY::hirq_aica); }
 }
     
 core::core() :

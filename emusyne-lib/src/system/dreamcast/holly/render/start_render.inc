@@ -20,9 +20,9 @@ void core::start_render() {
         for (auto &l : ta.poly_lists) l.clear();
         for (auto &g : ta.modvol_groups) g.clear();
         ta.modvol_group_active = false;
-        raise_interrupt(hirq_render_done_isp, RENDER_DONE_BASE_CYC);
-        raise_interrupt(hirq_render_done_tsp, RENDER_DONE_BASE_CYC + RENDER_DONE_BASE_CYC / 16);
-        raise_interrupt(hirq_render_done_video, RENDER_DONE_BASE_CYC + RENDER_DONE_BASE_CYC / 8);
+        bus->sb.raise_interrupt(hirq_render_done_isp, RENDER_DONE_BASE_CYC);
+        bus->sb.raise_interrupt(hirq_render_done_tsp, RENDER_DONE_BASE_CYC + RENDER_DONE_BASE_CYC / 16);
+        bus->sb.raise_interrupt(hirq_render_done_video, RENDER_DONE_BASE_CYC + RENDER_DONE_BASE_CYC / 8);
         return;
     }
 #if DC_SUBSYS_TIMING
@@ -300,9 +300,9 @@ void core::start_render() {
     ta_unbind_render_buffer();
     i64 rdone = static_cast<i64>(RENDER_DONE_BASE_CYC + render_bytes * RENDER_DONE_CYC_PER_BYTE);
     if (rdone > RENDER_DONE_MAX_CYC) rdone = RENDER_DONE_MAX_CYC;
-    raise_interrupt(hirq_render_done_isp, rdone);
-    raise_interrupt(hirq_render_done_tsp, rdone + rdone / 16);
-    raise_interrupt(hirq_render_done_video, rdone + rdone / 8);
+    bus->sb.raise_interrupt(hirq_render_done_isp, rdone);
+    bus->sb.raise_interrupt(hirq_render_done_tsp, rdone + rdone / 16);
+    bus->sb.raise_interrupt(hirq_render_done_video, rdone + rdone / 8);
 #if DC_SUBSYS_TIMING
     dbg_t_render += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()) .count()) - _hr0;

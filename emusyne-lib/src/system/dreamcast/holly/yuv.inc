@@ -53,6 +53,6 @@ void core::yuv_emit_macroblock() {
     mark_vram_written((base + first) & 0x7FFFFF, last - first + 1);
     if (++yuv_mb >= u_mbs * v_mbs) { // sec. 3.8: full grid output -> reset to base + interrupt
         yuv_mb = 0;
-        raise_interrupt(hirq_YUV_DMA, 200);
+        bus->sb.raise_interrupt(hirq_YUV_DMA, 200);
     }
 }

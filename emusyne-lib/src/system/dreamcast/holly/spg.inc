@@ -24,7 +24,7 @@ void core::vblank_in()
             else copy_fb();
         }
     }
-    raise_interrupt(hirq_vblank_in, -1);
+    bus->sb.raise_interrupt(hirq_vblank_in, -1);
 #if DC_DIAG
     // The raised-interrupt histogram and the render/frame rate, every 60 vblanks.
     static u32 vb = 0;
@@ -71,7 +71,7 @@ void core::arm_lightgun(i32 x, i32 y) {
 
 void core::vblank_out() {
     in_vblank = 0;
-    raise_interrupt(hirq_vblank_out, -1);
+    bus->sb.raise_interrupt(hirq_vblank_out, -1);
     // TODO for TA
     //ta.list_type = HPL_none;
 
@@ -115,7 +115,7 @@ void core::schedule_hblank(u64 frame_start_clock, bool from_write) {
 }
 
 void core::hblank_fire() {
-    raise_interrupt(hirq_hblank_in, -1);
+    bus->sb.raise_interrupt(hirq_hblank_in, -1);
     if (SPG_HBLANK_INT.hblank_int_mode == 2 && (hblank_line + 1) < SPG_LOAD.vcount) {
         hblank_line++;
         i64 target = static_cast<i64>(hblank_frame_start) + hblank_line * timing.cycles_per_line;

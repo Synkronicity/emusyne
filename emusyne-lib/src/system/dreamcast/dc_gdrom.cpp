@@ -256,7 +256,7 @@ void DRIVE::do_dma_done() {
     auto &g1 = bus->g1;
     g1.SB_GDLEND = dma_done.transferred;
     g1.SB_GDST = 0;
-    bus->holly.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
+    bus->sb.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
     if (read_params.remaining_sectors == 0)
         setstate(gds_procpacketdone);
 }
@@ -265,14 +265,14 @@ void DRIVE::do_dma_burst_done() {
     auto &g1 = bus->g1;
     g1.SB_GDLEND = dma_done.transferred;
     g1.SB_GDST = 0;
-    bus->holly.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
+    bus->sb.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
     if (!stream.active)
         setstate(gds_procpacketdone);
 }
 
 void DRIVE::clear_interrupt()
 {
-    bus->holly.lower_interrupt(HOLLY::hirq_gdrom_cmd);
+    bus->sb.lower_interrupt(HOLLY::hirq_gdrom_cmd);
 }
 
 enum GDstatus {
@@ -632,7 +632,7 @@ void DRIVE::setstate(gd_states instate)
             device_status.DRQ = 0;
             device_status.BSY = 0;
 
-            bus->holly.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+            bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
 
             setstate(gds_waitcmd);
             break;
@@ -646,7 +646,7 @@ void DRIVE::setstate(gd_states instate)
             interrupt_reason.CoD = 0;
             device_status.DRQ = 1;
             device_status.BSY = 0;
-            bus->holly.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+            bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
             break;
         case gds_pio_end:
             dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: PIO end");
@@ -736,7 +736,7 @@ void DRIVE::ATA_command()
             device_status.BSY = 0;
             device_status.CHECK = 1;
             device_status.DRQ = 0;
-            bus->holly.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+            bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
             setstate(gds_waitcmd);
             return;
         case 0x08:
@@ -755,7 +755,7 @@ void DRIVE::ATA_command()
             device_status.DF = 0;
 
             error.ABORT = 0;
-            bus->holly.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+            bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
             setstate(gds_waitcmd);
             return;
     }

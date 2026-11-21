@@ -111,7 +111,7 @@ void G2_DMA_channel::schedule_transfer_32() {
 void G2_DMA_channel::do_complete() {
     io.EN = io.LEN.disable_on_end ? 0 : 1;
     dbgloglog_bus(DCD_G2_DMA_END, DBGLS_TRACE, "G2: DMA%d transfer end", num);
-    bus->holly.raise_interrupt(static_cast<HOLLY::interruptmasks>(HOLLY::hirq_SPU_DMA + num), -1);
+    bus->sb.raise_interrupt(static_cast<HOLLY::interruptmasks>(HOLLY::hirq_SPU_DMA + num), -1);
 }
 
 #if DC_ARM_INS
@@ -172,7 +172,7 @@ u64 G2_DMA_channel::read_reg(u32 addr, u8 sz, bool *success)
         case 0x14: return io.EN;
         case 0x18:
             if (num == 0) {
-                bool irq_pending = (bus->io.SB_ISTNRM.u >> 15) & 1;
+                bool irq_pending = (bus->sb.io.SB_ISTNRM.u >> 15) & 1;
                 if (irq_pending && !adst_irq_latch) { adst_irq_latch = true; return 1; }
                 adst_irq_latch = false;
             }

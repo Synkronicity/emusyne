@@ -238,7 +238,7 @@ RFUNC(PVR_area4) {
         return 0;
     }
 
-    bool access32 = ((addr & 0x0200'0000) ? th->io.SB_LMMODE1 : th->io.SB_LMMODE0) == 1;
+    bool access32 = ((addr & 0x0200'0000) ? th->sb.io.SB_LMMODE1 : th->sb.io.SB_LMMODE0) == 1;
     if (access32) return read_VRAM32<sz, do_debug>(th->holly.RAM, addr, s);
     return read_VRAM<sz, do_debug>(th->holly.RAM, addr, s);
 }
@@ -258,7 +258,7 @@ WFUNC(PVR_area4) {
     }
 
     // Store queues, channel-2 DMA: the direct texture path writes VRAM as the 0x04-0x07 windows do.
-    bool access32 = ((addr & 0x0200'0000) ? th->io.SB_LMMODE1 : th->io.SB_LMMODE0) == 1;
+    bool access32 = ((addr & 0x0200'0000) ? th->sb.io.SB_LMMODE1 : th->sb.io.SB_LMMODE0) == 1;
     if (access32) {
         th->holly.note_fb_write32(addr & 0x7FFFFF);
         th->holly.mark_framebuffer_written(addr & 0x7fffffu, sz);
@@ -285,7 +285,7 @@ template<u8 sz> static void touch_vram64(core *th, u32 addr) {
 // The direct texture path, area 4 above the FIFOs, in the width SB_LMMODE picks.
 template<u8 sz> static void touch_texture_path(core *th, u32 addr) {
     if ((addr & 0x01FF'FFE0) < 0x0100'0000) return;
-    if (((addr & 0x0200'0000) ? th->io.SB_LMMODE1 : th->io.SB_LMMODE0) == 1) touch_vram32<sz>(th, addr);
+    if (((addr & 0x0200'0000) ? th->sb.io.SB_LMMODE1 : th->sb.io.SB_LMMODE0) == 1) touch_vram32<sz>(th, addr);
     else touch_vram64<sz>(th, addr);
 }
 
@@ -367,7 +367,7 @@ WFUNC(RAM) {
 RFUNC(io_sys) {
     CHECK_SZ("sysr");
     auto *th = static_cast<core *>(ptr);
-    u64 v = th->read_io(addr, sz, s);
+    u64 v = th->sb.read(addr, sz, s);
     note_io_rd(addr, th->cpu.regs.PC, v);
     return v;
 }
@@ -375,7 +375,7 @@ RFUNC(io_sys) {
 WFUNC(io_sys) {
     CHECK_SZ("sysw");
     auto *th = static_cast<core *>(ptr);
-    th->write_io(addr, sz, val, s);
+    th->sb.write(addr, sz, val, s);
 }
 
 RFUNC(io_maple) {

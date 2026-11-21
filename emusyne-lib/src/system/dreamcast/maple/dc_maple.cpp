@@ -189,7 +189,7 @@ void core::dma_init()
 }
 
 void core::do_dma_done() {
-    bus->holly.raise_interrupt(HOLLY::hirq_maple_dma, -1);
+    bus->sb.raise_interrupt(HOLLY::hirq_maple_dma, -1);
     SB_MDST = 0;
 }
 

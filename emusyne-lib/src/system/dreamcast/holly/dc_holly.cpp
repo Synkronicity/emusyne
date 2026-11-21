@@ -94,70 +94,10 @@ void core::new_frame() {
     frame_start_cycle = bus->master_cycles;
 }
 
-static void delayed_raise_interrupt(void *ptr, u64 key, u64 clock, u32 jitter)
-{
-    auto *th = static_cast<core *>(ptr);
-    th->raise_interrupt(static_cast<interruptmasks>(key), 0);
-}
-
-
 // True only on the async-TA worker thread. The worker owns the ta parse but must NOT raise interrupts
 // (it can't touch the scheduler); the SH4-thread producer raises list-complete IRQs instead, so TA_cmd's
 // END_OF_LIST raise is suppressed when this is set. Thread-local -> zero cost on SH4.
 static thread_local bool t_ta_worker = false;
-
-void core::raise_interrupt(interruptmasks irq_num, i64 delay)
-{
-    if (delay > 0) {
-        i64 tcode = static_cast<i64>(bus->master_cycles) + delay;
-        u64 key = irq_num;
-
-        bus->scheduler.add_or_run_abs(tcode, key, this, &delayed_raise_interrupt, nullptr);
-        return;
-    }
-#if DC_DIAG
-    extern u64 g_holly_irq_cnt[3][32];
-    g_holly_irq_cnt[(irq_num >> 8) & 3][irq_num & 0x1F]++;
-#endif
-    u32 imask = 1 << (irq_num & 0xFF);
-    ///G2DTNRM
-    if (irq_num & 0x100) {
-        if (bus->io.SB_G2DTEXT & imask) bus->g2.dma_irq_trigger();
-        if (bus->io.SB_PDTEXT & imask) pvr_dma_irq_trigger();
-        bus->io.SB_ISTEXT.u |= imask;
-    }
-    else if (irq_num & 0x200) {
-        bus->io.SB_ISTERR.u |= imask;
-    }
-    else {
-        if (bus->io.SB_G2DTNRM & imask) bus->g2.dma_irq_trigger();
-        if (bus->io.SB_PDTNRM & imask) pvr_dma_irq_trigger();
-        bus->io.SB_ISTNRM.u |= imask;
-    }
-#ifdef SH4_IRQ_DBG
-    printf(DBGC_BLUE "\nHOLLY RAISE INTTERUPT %s val:%08x SB_ISTNRM:%08x SB_ISTEXT:%08x cyc:%llu" DBGC_RST, irq_strings[irq_num & 0xFF], imask, bus->io.SB_ISTNRM.u, bus->io.SB_ISTEXT.u, sh4.clock.trace_cycles);
-#endif
-    recalc_interrupts();
-}
-
-
-void core::eval_interrupt(interruptmasks irq_num, bool is_true)
-{
-    if (is_true) raise_interrupt(irq_num, -1);
-    else lower_interrupt(irq_num);
-}
-
-void core::lower_interrupt(interruptmasks irq_num)
-{
-    u32 imask = (1 << (irq_num & 0xFF)) ^ 0xFFFFFFFF;
-    if (irq_num & 0x100)
-        bus->io.SB_ISTEXT.u &= imask;
-    else if (irq_num & 0x200)
-        bus->io.SB_ISTERR.u &= imask;
-    else
-        bus->io.SB_ISTNRM.u &= imask;
-    recalc_interrupts();
-}
 
 #if DC_DIAG
 u64 g_holly_irq_cnt[3][32]{};
@@ -167,19 +107,6 @@ u64 g_render_starts = 0, g_ta_inits = 0;
 static u64 g_vbl_count = 0;
 #endif
 #include "spg.inc"
-
-#define NI 0b1111
-    static constexpr u32 IRQ_outputs[7] = {
-    NI, // no interrupt
-    NI, // no interrupt
-    0b1101, // level 2
-    NI, // no intterupt
-    0b1011, // level 4
-    NI, // no interrupt
-    0b1001 // level 6
-};
-#undef NI
-
 u64 core::read_io(u32 addr, u8 sz, bool *success) {
     addr = (addr & 0x0000FFFF) | 0x005F0000;
     // TA/PVR core registers (0x005F8000-0x005F9FFF) are 32-bit-access-only: sub-32-bit reads return 0 on
@@ -266,31 +193,6 @@ u64 core::read_io(u32 addr, u8 sz, bool *success) {
     *success = false;
     printf("\nHOLLY read bad reg %08x(%d)", addr, sz);
     return 0;
-}
-
-    void core::recalc_interrupts() {
-    u32 level2 = (bus->io.SB_IML2NRM & bus->io.SB_ISTNRM.u) & 0x3FFFFF;
-    level2 |= (bus->io.SB_IML2EXT.u & bus->io.SB_ISTEXT.u);
-    level2 |= (bus->io.SB_IML2ERR.u & bus->io.SB_ISTERR.u);
-
-    u32 level4 = (bus->io.SB_IML4NRM & bus->io.SB_ISTNRM.u);
-    level4 |= (bus->io.SB_IML4EXT.u & bus->io.SB_ISTEXT.u);
-    level4 |= (bus->io.SB_IML4ERR.u & bus->io.SB_ISTERR.u);
-
-    u32 level6 = (bus->io.SB_IML6NRM & bus->io.SB_ISTNRM.u);
-    level6 |= (bus->io.SB_IML6EXT.u & bus->io.SB_ISTEXT.u);
-    level6 |= (bus->io.SB_IML6ERR.u & bus->io.SB_ISTERR.u);
-
-    u32 highest_level = 0;
-    if (level2) highest_level = 2;
-    if (level4) highest_level = 4;
-    if (level6) highest_level = 6;
-
-    u32 lv = IRQ_outputs[highest_level];
-#ifdef DCDBG_HOLLY_IRQ
-    printf("\nSET HOLLY IRQ OUT LEVEL TO %d", lv);
-#endif
-    bus->cpu.set_IRL(lv);
 }
 
 void core::soft_reset()
@@ -398,7 +300,7 @@ void core::TA_cmd() {
             // worker must not (t_ta_worker). In sync mode TA_cmd runs on the SH4 thread and raises here.
             interruptmasks irqn = ta_list_irq(ta.list_type);
             if (!t_ta_worker && irqn != hirq_render_done_video)
-                raise_interrupt(irqn, 200);
+                bus->sb.raise_interrupt(irqn, 200);
             ta.list_type = HPL_none;
             return; }
         case 1: { // ctrl. user_tile_clip -- set the current User Tile Clip area

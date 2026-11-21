@@ -52,7 +52,6 @@ struct core {
     void vblank_in();
     void vblank_out();
     void new_frame();
-    void recalc_interrupts();
     void process_global_pcw(PCW cmd);
     void capture_user_clip();
     u64 read_io(u32 addr, u8 sz, bool *success);
@@ -157,9 +156,6 @@ struct core {
         u64 cl_gen{};
         i32 cl_sel{-2};
     } render_dbg;
-    void eval_interrupt(interruptmasks irq_num, bool is_true);
-    void lower_interrupt(interruptmasks irq_num);
-    void raise_interrupt(interruptmasks irq_num, i64 delay);
     void recalc_frame_timing();
     u64 schedule_frame(scheduler_callback vblankfunc, u64 cur_clock);
     u32 get_polygon_typenum(u8 wrd);

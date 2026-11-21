@@ -23,26 +23,26 @@ static void render_image_view_sysinfo(debugger_interface *dbgr, debugger_view *d
     tb->sprintf("\n\n---HOLLY IRQs");
     for (u32 i = 0; i < 22; i++) {
         u32 bit = 1 << i;
-        if ((th->io.SB_IML2NRM | th->io.SB_IML4NRM | th->io.SB_IML6NRM) & bit) {
+        if ((th->sb.io.SB_IML2NRM | th->sb.io.SB_IML4NRM | th->sb.io.SB_IML6NRM) & bit) {
             tb->sprintf("\n NRM %s ", HOLLY::HIRQ_NRM_NAMES[i]);
-            if (th->io.SB_IML2NRM & bit)
+            if (th->sb.io.SB_IML2NRM & bit)
                 tb->sprintf("2");
-            if (th->io.SB_IML4NRM & bit)
+            if (th->sb.io.SB_IML4NRM & bit)
                 tb->sprintf("4");
-            if (th->io.SB_IML6NRM & bit)
+            if (th->sb.io.SB_IML6NRM & bit)
                 tb->sprintf("6");
         }
     }
 
     for (u32 i = 0; i < 22; i++) {
         u32 bit = 1 << i;
-        if ((th->io.SB_IML2EXT.u | th->io.SB_IML4EXT.u | th->io.SB_IML6EXT.u) & bit) {
+        if ((th->sb.io.SB_IML2EXT.u | th->sb.io.SB_IML4EXT.u | th->sb.io.SB_IML6EXT.u) & bit) {
             tb->sprintf("\n NRM %s ", HOLLY::HIRQ_EXT_NAMES[i]);
-            if (th->io.SB_IML2EXT.u & bit)
+            if (th->sb.io.SB_IML2EXT.u & bit)
                 tb->sprintf("2");
-            if (th->io.SB_IML4EXT.u & bit)
+            if (th->sb.io.SB_IML4EXT.u & bit)
                 tb->sprintf("4");
-            if (th->io.SB_IML6EXT.u & bit)
+            if (th->sb.io.SB_IML6EXT.u & bit)
                 tb->sprintf("6");
         }
     }
