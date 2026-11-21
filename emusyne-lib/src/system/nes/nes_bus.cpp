@@ -20,7 +20,14 @@
 
 namespace NES {
 
+static void apu_irq_line(void *ptr, u32 level)
+{
+    static_cast<core *>(ptr)->cpu.notify_IRQ(level, 0);
+}
+
 core::core() : cpu(this), ppu(this), cart(this) {
+    apu.IRQ_pin.func = &apu_irq_line;
+    apu.IRQ_pin.ptr = this;
     has.save_state = true;
     has.load_BIOS = false;
     has.set_audio_ring = true;

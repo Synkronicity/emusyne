@@ -203,7 +203,7 @@ void NES_APU::write_IO(u32 addr, u8 val)
             write_length_counter_enable(TRIANGLE, (val >> 2) & 1);
             write_length_counter_enable(NOISE, (val >> 3) & 1);
             this->dmc.enabled = (val >> 4) & 1;
-            this->frame_counter.new_IF = 0;
+            this->dmc.new_IF = 0;
             update_IF();
             break; }
         case 0x4017: {
@@ -216,7 +216,7 @@ void NES_APU::write_IO(u32 addr, u8 val)
             }
             this->frame_counter.interrupt_inhibit = (val >> 6) & 1;
             if (this->frame_counter.interrupt_inhibit) {
-                this->frame_counter.IF = 0;
+                this->frame_counter.new_IF = 0;
                 update_IF();
             }
             break; }
@@ -277,7 +277,7 @@ u8 NES_APU::read_IO(u32 addr, u8 old_val, u32 has_effect)
             r |= (this->frame_counter.IF << 6);
             r |= (old_val & 0x20); // bit 5 is open bus
             if (!this->IRQ_pin.just_set) {
-                this->frame_counter.IF = 0;
+                this->frame_counter.new_IF = 0;
                 update_IF();
             }
             //printf("\nREAD 2015 val:%02x cyc:%lld", r, *this->master_cycles);
