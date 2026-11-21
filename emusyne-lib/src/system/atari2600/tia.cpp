@@ -396,6 +396,7 @@ void TIA::write(u16 addr, u8 *data)
             return;
         case 0x0A: // CTRLPF control playfield ball size & collissions
             io.CTRLPF.u = val & 0b110111;
+            ball.size = io.CTRLPF.ball_size;
             return;
         case 0x10: // RESP0 reset player 0 <strobe>
             P[0].counter = -4;
