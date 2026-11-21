@@ -75,7 +75,6 @@ set(SOURCE_LIST
         "src/system/xbox/apu/xbox_aci.cpp"
         "src/system/xbox/apu/aci_dma.cpp"
         "src/system/xbox/apu/xbox_apu.cpp"
-        "src/system/xbox/xbox_apu_front_end.cpp"
         "src/system/xbox/apu/voice_frame.cpp"
         "src/system/xbox/apu/dma.cpp"
         "src/system/xbox/apu/thread.cpp"
