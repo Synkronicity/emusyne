@@ -21,7 +21,7 @@
 #include "component/cpu/x86/diagnostics/state_trace.h"
 #include "component/cpu/x86/diagnostics/native_selection.h"
 #include "system/pc/pc_diagnostics.h"
-#include "system/xbox/xbox_auto_scale.h"
+#include "system/xbox/gpu/auto_scale.h"
 #include "app_settings.h"
 #include "benchmark.h"
 #include "bios_service.h"

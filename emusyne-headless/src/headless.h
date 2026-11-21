@@ -12,7 +12,7 @@
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox.h"
-#include "system/xbox/xbox_auto_scale.h"
+#include "system/xbox/gpu/auto_scale.h"
 #endif
 #ifdef JSM_VULKAN
 #include "render/vk_context.h"
