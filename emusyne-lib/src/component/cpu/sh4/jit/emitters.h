@@ -39,15 +39,15 @@ struct sh4_emit_ctx {
     MIR_op_t gpr(u32 i) { return reg_op(gpr_reg[i]); }
     void pin_csync_pre() {
         for (u32 p = SH4_JIT_RPIN_NCALLEE; p < n_pinned; p++) {
-            u32 gi = sh4_rpin_base + p;
-            emit2(MIR_MOV, cpu_field(layout->r + static_cast<i64>(gi) * 4), gpr(gi));
+            u32 gpr_index = sh4_rpin_base + p;
+            emit2(MIR_MOV, cpu_field(layout->r + static_cast<i64>(gpr_index) * 4), gpr(gpr_index));
         }
     }
 
     void pin_csync_post() {
         for (u32 p = SH4_JIT_RPIN_NCALLEE; p < n_pinned; p++) {
-            u32 gi = sh4_rpin_base + p;
-            emit2(MIR_MOV, gpr(gi), cpu_field(layout->r + static_cast<i64>(gi) * 4));
+            u32 gpr_index = sh4_rpin_base + p;
+            emit2(MIR_MOV, gpr(gpr_index), cpu_field(layout->r + static_cast<i64>(gpr_index) * 4));
         }
     }
 
@@ -139,18 +139,18 @@ static void OE_EMIT(const char *pat, void (*fn)(sh4_emit_ctx &)) {
     u32 mask = 0;
     for (u32 k = 0; k < 16; k++) {
         u32 bitpos = 15 - k;
-        char c = pat[k];
-        if (c == '0' || c == '1') {
-            if (c == '1') mask |= (1u << bitpos);
+        char pattern_char = pat[k];
+        if (pattern_char == '0' || pattern_char == '1') {
+            if (pattern_char == '1') mask |= (1u << bitpos);
             continue;
         }
-        if (c == 'n') {
+        if (pattern_char == 'n') {
             n_w = (n_w << 1) | 1;
             n_sh = bitpos;
-        } else if (c == 'm') {
+        } else if (pattern_char == 'm') {
             m_w = (m_w << 1) | 1;
             m_sh = bitpos;
-        } else if (c == 'i') {
+        } else if (pattern_char == 'i') {
             i_w = (i_w << 1) | 1;
             i_sh = bitpos;
         } else {
@@ -511,8 +511,8 @@ struct sh4_div32_idiom {
 static sh4_div32_idiom match_div32(const u16 *ops, u32 size, u32 known, const u32 *values) {
     sh4_div32_idiom out{};
     if (size < 65) return out;
-    auto zero = [&](u32 r) { return (known & (1u << r)) && values[r] == 0; };
-    u32 p = 0;
+    auto zero = [&](u32 reg) { return (known & (1u << reg)) && values[reg] == 0; };
+    u32 pos = 0;
     if (ops[0] == 0x0019) { // DIV0U; (ROTCL lo; DIV1 divisor,hi) x32
         out.lo = (ops[1] >> 8) & 15;
         out.hi = (ops[2] >> 8) & 15;
@@ -522,111 +522,111 @@ static sh4_div32_idiom match_div32(const u16 *ops, u32 size, u32 known, const u3
         // DIV0S zero,lo; [MOVT sign]; SUBC hi,hi; SUBC zero,lo; DIV0S divisor,hi.
         out.is_signed = true;
         out.lo = (ops[0] >> 8) & 15;
-        const u32 z = (ops[0] >> 4) & 15;
-        if (!zero(z)) return {};
-        p = 1;
-        const bool saves_sign = (ops[p] & 0xf0ff) == 0x0029;
-        const u32 sign_reg = (ops[p] >> 8) & 15;
-        if (saves_sign) p++;
-        out.hi = (ops[p] >> 8) & 15;
-        if (ops[p++] != (0x300a | (out.hi << 8) | (out.hi << 4)) ||
-            ops[p++] != (0x300a | (out.lo << 8) | (z << 4))) return {};
-        out.divisor = (ops[p] >> 4) & 15;
-        if (ops[p] != (0x2007 | (out.hi << 8) | (out.divisor << 4)) ||
-            z == out.lo || z == out.hi || z == out.divisor) return {};
-        if (saves_sign && (sign_reg == z || sign_reg == out.lo ||
+        const u32 zero_reg = (ops[0] >> 4) & 15;
+        if (!zero(zero_reg)) return {};
+        pos = 1;
+        const bool saves_sign = (ops[pos] & 0xf0ff) == 0x0029;
+        const u32 sign_reg = (ops[pos] >> 8) & 15;
+        if (saves_sign) pos++;
+        out.hi = (ops[pos] >> 8) & 15;
+        if (ops[pos++] != (0x300a | (out.hi << 8) | (out.hi << 4)) ||
+            ops[pos++] != (0x300a | (out.lo << 8) | (zero_reg << 4))) return {};
+        out.divisor = (ops[pos] >> 4) & 15;
+        if (ops[pos] != (0x2007 | (out.hi << 8) | (out.divisor << 4)) ||
+            zero_reg == out.lo || zero_reg == out.hi || zero_reg == out.divisor) return {};
+        if (saves_sign && (sign_reg == zero_reg || sign_reg == out.lo ||
                            sign_reg == out.hi || sign_reg == out.divisor)) return {};
-        out.prefix = p;
+        out.prefix = pos;
     } else return {};
-    if (out.lo == out.hi || out.lo == out.divisor || out.hi == out.divisor || size < p + 65) return {};
+    if (out.lo == out.hi || out.lo == out.divisor || out.hi == out.divisor || size < pos + 65) return {};
     for (u32 i = 0; i < 32; i++) {
-        if (ops[p + 1 + i * 2] != (0x4024 | (out.lo << 8)) ||
-            ops[p + 2 + i * 2] != (0x3004 | (out.hi << 8) | (out.divisor << 4))) return {};
+        if (ops[pos + 1 + i * 2] != (0x4024 | (out.lo << 8)) ||
+            ops[pos + 2 + i * 2] != (0x3004 | (out.hi << 8) | (out.divisor << 4))) return {};
     }
-    out.count = p + 65;
+    out.count = pos + 65;
     return out;
 }
 
 static void emit_div32(sh4_emit_ctx &e, const sh4_div32_idiom &d) {
-    auto nr = [&](const char *name) {
+    auto new_reg = [&](const char *name) {
         char buf[48];
         snprintf(buf, sizeof(buf), "div%08x_%u_%s", e.blk_start, e.cur_cell, name);
         return MIR_new_func_reg(e.ctx, e.func_item->u.func, MIR_T_I64, buf);
     };
-    const auto a = nr("a"), an = nr("an"), m = nr("m"), sign = nr("sign"),
-               amag = nr("amag"), dmag = nr("dmag"), q = nr("q"), rem = nr("rem"),
-               qt = nr("qt"), t = nr("t"), Q = nr("Q"), tmp = nr("tmp"), sr = nr("sr");
-    auto r = [&](MIR_reg_t v) { return e.reg_op(v); };
+    const auto a = new_reg("a"), an = new_reg("an"), m = new_reg("m"), sign = new_reg("sign"),
+               amag = new_reg("amag"), dmag = new_reg("dmag"), q = new_reg("q"), rem = new_reg("rem"),
+               qt = new_reg("qt"), t = new_reg("t"), Q = new_reg("Q"), tmp = new_reg("tmp"), sr = new_reg("sr");
+    auto reg_op = [&](MIR_reg_t reg) { return e.reg_op(reg); };
     if (d.is_signed) {
         // Prepared hi is 0/-1 and lo is original dividend - sign(dividend).
-        e.emit3(MIR_ANDS, r(an), e.gpr(d.hi), e.int_op(1));
-        e.emit3(MIR_ADDS, r(a), e.gpr(d.lo), r(an));
-        e.emit3(MIR_URSHS, r(m), e.gpr(d.divisor), e.int_op(31));
-        e.emit3(MIR_XORS, r(sign), r(an), r(m));
-        e.emit2(MIR_NEGS, r(tmp), r(an));
-        e.emit3(MIR_XORS, r(amag), r(a), r(tmp));
-        e.emit3(MIR_ADDS, r(amag), r(amag), r(an));
-        e.emit2(MIR_NEGS, r(tmp), r(m));
-        e.emit3(MIR_XORS, r(dmag), e.gpr(d.divisor), r(tmp));
-        e.emit3(MIR_ADDS, r(dmag), r(dmag), r(m));
+        e.emit3(MIR_ANDS, reg_op(an), e.gpr(d.hi), e.int_op(1));
+        e.emit3(MIR_ADDS, reg_op(a), e.gpr(d.lo), reg_op(an));
+        e.emit3(MIR_URSHS, reg_op(m), e.gpr(d.divisor), e.int_op(31));
+        e.emit3(MIR_XORS, reg_op(sign), reg_op(an), reg_op(m));
+        e.emit2(MIR_NEGS, reg_op(tmp), reg_op(an));
+        e.emit3(MIR_XORS, reg_op(amag), reg_op(a), reg_op(tmp));
+        e.emit3(MIR_ADDS, reg_op(amag), reg_op(amag), reg_op(an));
+        e.emit2(MIR_NEGS, reg_op(tmp), reg_op(m));
+        e.emit3(MIR_XORS, reg_op(dmag), e.gpr(d.divisor), reg_op(tmp));
+        e.emit3(MIR_ADDS, reg_op(dmag), reg_op(dmag), reg_op(m));
     } else {
-        e.emit2(MIR_MOV, r(an), e.int_op(0));
-        e.emit2(MIR_MOV, r(m), e.int_op(0));
-        e.emit2(MIR_MOV, r(sign), e.int_op(0));
-        e.emit2(MIR_MOV, r(a), e.gpr(d.lo));
-        e.emit2(MIR_MOV, r(amag), r(a));
-        e.emit2(MIR_MOV, r(dmag), e.gpr(d.divisor));
+        e.emit2(MIR_MOV, reg_op(an), e.int_op(0));
+        e.emit2(MIR_MOV, reg_op(m), e.int_op(0));
+        e.emit2(MIR_MOV, reg_op(sign), e.int_op(0));
+        e.emit2(MIR_MOV, reg_op(a), e.gpr(d.lo));
+        e.emit2(MIR_MOV, reg_op(amag), reg_op(a));
+        e.emit2(MIR_MOV, reg_op(dmag), e.gpr(d.divisor));
     }
     // A zero divisor is not an SH4 exception: this idiom produces the all-one magnitude quotient.
     // x86 DIV traps; ARM UDIV returns a different value.
     MIR_label_t divided = MIR_new_label(e.ctx);
-    e.emit2(MIR_MOV, r(q), e.int_op(-1));
-    MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BEQS, MIR_new_label_op(e.ctx, divided), r(dmag), e.int_op(0)));
-    e.emit3(MIR_UDIVS, r(q), r(amag), r(dmag));
+    e.emit2(MIR_MOV, reg_op(q), e.int_op(-1));
+    MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BEQS, MIR_new_label_op(e.ctx, divided), reg_op(dmag), e.int_op(0)));
+    e.emit3(MIR_UDIVS, reg_op(q), reg_op(amag), reg_op(dmag));
     MIR_append_insn(e.ctx, e.func_item, divided);
-    e.emit2(MIR_NEGS, r(tmp), r(sign));
-    e.emit3(MIR_XORS, r(q), r(q), r(tmp));
-    e.emit3(MIR_ADDS, r(q), r(q), r(sign));
-    e.emit3(MIR_MULS, r(tmp), r(q), e.gpr(d.divisor));
-    e.emit3(MIR_SUBS, r(rem), r(a), r(tmp));
+    e.emit2(MIR_NEGS, reg_op(tmp), reg_op(sign));
+    e.emit3(MIR_XORS, reg_op(q), reg_op(q), reg_op(tmp));
+    e.emit3(MIR_ADDS, reg_op(q), reg_op(q), reg_op(sign));
+    e.emit3(MIR_MULS, reg_op(tmp), reg_op(q), e.gpr(d.divisor));
+    e.emit3(MIR_SUBS, reg_op(rem), reg_op(a), reg_op(tmp));
 
     // The exact *intermediate* state after the 32nd DIV1. All arithmetic is modulo 2^32:
     // qt=q-sign; T=qt&1; Q=M xor !T;
     // lo=(qt>>1)|(sign<<31); hi=rem-an+(an-Q)*abs(divisor).
-    e.emit3(MIR_SUBS, r(qt), r(q), r(sign));
-    e.emit3(MIR_ANDS, r(t), r(qt), e.int_op(1));
-    e.emit3(MIR_XORS, r(Q), r(m), r(t));
-    e.emit3(MIR_XORS, r(Q), r(Q), e.int_op(1));
-    e.emit3(MIR_SUBS, r(tmp), r(an), r(Q));
-    e.emit3(MIR_MULS, r(tmp), r(tmp), r(dmag));
-    e.emit3(MIR_SUBS, e.gpr(d.hi), r(rem), r(an));
-    e.emit3(MIR_ADDS, e.gpr(d.hi), e.gpr(d.hi), r(tmp));
-    e.emit3(MIR_URSHS, e.gpr(d.lo), r(qt), e.int_op(1));
-    e.emit3(MIR_LSHS, r(tmp), r(sign), e.int_op(31));
-    e.emit3(MIR_ORS, e.gpr(d.lo), e.gpr(d.lo), r(tmp));
-    e.emit2(MIR_MOV, r(sr), e.cpu_field(e.layout->sr));
-    e.emit3(MIR_ANDS, r(sr), r(sr), e.int_op(~0x301));
-    e.emit3(MIR_LSHS, r(tmp), r(Q), e.int_op(8));
-    e.emit3(MIR_ORS, r(sr), r(sr), r(tmp));
-    e.emit3(MIR_LSHS, r(tmp), r(m), e.int_op(9));
-    e.emit3(MIR_ORS, r(sr), r(sr), r(tmp));
-    e.emit3(MIR_ORS, r(sr), r(sr), r(t));
-    e.emit2(MIR_MOV, e.cpu_field(e.layout->sr), r(sr));
+    e.emit3(MIR_SUBS, reg_op(qt), reg_op(q), reg_op(sign));
+    e.emit3(MIR_ANDS, reg_op(t), reg_op(qt), e.int_op(1));
+    e.emit3(MIR_XORS, reg_op(Q), reg_op(m), reg_op(t));
+    e.emit3(MIR_XORS, reg_op(Q), reg_op(Q), e.int_op(1));
+    e.emit3(MIR_SUBS, reg_op(tmp), reg_op(an), reg_op(Q));
+    e.emit3(MIR_MULS, reg_op(tmp), reg_op(tmp), reg_op(dmag));
+    e.emit3(MIR_SUBS, e.gpr(d.hi), reg_op(rem), reg_op(an));
+    e.emit3(MIR_ADDS, e.gpr(d.hi), e.gpr(d.hi), reg_op(tmp));
+    e.emit3(MIR_URSHS, e.gpr(d.lo), reg_op(qt), e.int_op(1));
+    e.emit3(MIR_LSHS, reg_op(tmp), reg_op(sign), e.int_op(31));
+    e.emit3(MIR_ORS, e.gpr(d.lo), e.gpr(d.lo), reg_op(tmp));
+    e.emit2(MIR_MOV, reg_op(sr), e.cpu_field(e.layout->sr));
+    e.emit3(MIR_ANDS, reg_op(sr), reg_op(sr), e.int_op(~0x301));
+    e.emit3(MIR_LSHS, reg_op(tmp), reg_op(Q), e.int_op(8));
+    e.emit3(MIR_ORS, reg_op(sr), reg_op(sr), reg_op(tmp));
+    e.emit3(MIR_LSHS, reg_op(tmp), reg_op(m), e.int_op(9));
+    e.emit3(MIR_ORS, reg_op(sr), reg_op(sr), reg_op(tmp));
+    e.emit3(MIR_ORS, reg_op(sr), reg_op(sr), reg_op(t));
+    e.emit2(MIR_MOV, e.cpu_field(e.layout->sr), reg_op(sr));
     e.set_tbit(t);
 }
 
 static void emit_SHLD(sh4_emit_ctx &e) {
-    MIR_label_t Lneg = MIR_new_label(e.ctx), Lz = MIR_new_label(e.ctx), Lend = MIR_new_label(e.ctx);
+    MIR_label_t Lneg = MIR_new_label(e.ctx), Lshift_right = MIR_new_label(e.ctx), Lend = MIR_new_label(e.ctx);
     e.emit3(MIR_ANDS, e.reg_op(e.tmp0), e.gpr(e.m_field()), e.int_op(0x1F));
     e.log_imm(MIR_ANDS, e.reg_op(e.tmp1), e.gpr(e.m_field()), 0x80000000);
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lneg), e.reg_op(e.tmp1), e.int_op(0)));
     e.emit3(MIR_LSHS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.reg_op(e.tmp0));
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_JMP, MIR_new_label_op(e.ctx, Lend)));
     MIR_append_insn(e.ctx, e.func_item, Lneg);
-    MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lz), e.reg_op(e.tmp0), e.int_op(0)));
+    MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lshift_right), e.reg_op(e.tmp0), e.int_op(0)));
     e.emit2(MIR_MOV, e.gpr(e.n_field()), e.int_op(0));
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_JMP, MIR_new_label_op(e.ctx, Lend)));
-    MIR_append_insn(e.ctx, e.func_item, Lz);
+    MIR_append_insn(e.ctx, e.func_item, Lshift_right);
     e.emit2(MIR_MOV, e.reg_op(e.tmp1), e.int_op(32));
     e.emit3(MIR_SUBS, e.reg_op(e.tmp1), e.reg_op(e.tmp1), e.reg_op(e.tmp0));
     e.emit3(MIR_URSHS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.reg_op(e.tmp1));
@@ -634,17 +634,17 @@ static void emit_SHLD(sh4_emit_ctx &e) {
 }
 
 static void emit_SHAD(sh4_emit_ctx &e) {
-    MIR_label_t Lneg = MIR_new_label(e.ctx), Lz = MIR_new_label(e.ctx), Lend = MIR_new_label(e.ctx);
+    MIR_label_t Lneg = MIR_new_label(e.ctx), Lshift_right = MIR_new_label(e.ctx), Lend = MIR_new_label(e.ctx);
     e.emit3(MIR_ANDS, e.reg_op(e.tmp0), e.gpr(e.m_field()), e.int_op(0x1F));
     e.log_imm(MIR_ANDS, e.reg_op(e.tmp1), e.gpr(e.m_field()), 0x80000000);
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lneg), e.reg_op(e.tmp1), e.int_op(0)));
     e.emit3(MIR_LSHS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.reg_op(e.tmp0));
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_JMP, MIR_new_label_op(e.ctx, Lend)));
     MIR_append_insn(e.ctx, e.func_item, Lneg);
-    MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lz), e.reg_op(e.tmp0), e.int_op(0)));
+    MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lshift_right), e.reg_op(e.tmp0), e.int_op(0)));
     e.emit3(MIR_RSHS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(31));
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_JMP, MIR_new_label_op(e.ctx, Lend)));
-    MIR_append_insn(e.ctx, e.func_item, Lz);
+    MIR_append_insn(e.ctx, e.func_item, Lshift_right);
     e.emit2(MIR_MOV, e.reg_op(e.tmp1), e.int_op(32));
     e.emit3(MIR_SUBS, e.reg_op(e.tmp1), e.reg_op(e.tmp1), e.reg_op(e.tmp0));
     e.emit3(MIR_RSHS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.reg_op(e.tmp1));
@@ -679,13 +679,13 @@ static void emit_TASB(sh4_emit_ctx &e) {
 }
 
 static void emit_MACX(sh4_emit_ctx &e) {
-    i32 sz = ((e.op & 0xF00F) == 0x000F) ? 4 : 2;
-    e.emit_load(e.gpr_reg[e.n_field()], sz, e.tmp0);
-    if (sz == 4) e.emit2(MIR_EXT32, e.reg_op(e.tmp0), e.reg_op(e.tmp0));
-    e.emit_load(e.gpr_reg[e.m_field()], sz, e.tmp1);
-    if (sz == 4) e.emit2(MIR_EXT32, e.reg_op(e.tmp1), e.reg_op(e.tmp1));
-    e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(sz));
-    e.emit3(MIR_ADDS, e.gpr(e.m_field()), e.gpr(e.m_field()), e.int_op(sz));
+    i32 size = ((e.op & 0xF00F) == 0x000F) ? 4 : 2;
+    e.emit_load(e.gpr_reg[e.n_field()], size, e.tmp0);
+    if (size == 4) e.emit2(MIR_EXT32, e.reg_op(e.tmp0), e.reg_op(e.tmp0));
+    e.emit_load(e.gpr_reg[e.m_field()], size, e.tmp1);
+    if (size == 4) e.emit2(MIR_EXT32, e.reg_op(e.tmp1), e.reg_op(e.tmp1));
+    e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(size));
+    e.emit3(MIR_ADDS, e.gpr(e.m_field()), e.gpr(e.m_field()), e.int_op(size));
     e.emit3(MIR_MUL, e.reg_op(e.tmp0), e.reg_op(e.tmp0), e.reg_op(e.tmp1));
     e.emit2(MIR_MOV, e.reg_op(e.tmp1), MIR_new_mem_op(e.ctx, MIR_T_U32, e.layout->mach, e.cpu, 0, 1));
     e.emit3(MIR_LSH, e.reg_op(e.tmp1), e.reg_op(e.tmp1), e.int_op(32));
@@ -700,37 +700,37 @@ static constexpr u32 no_lit_off = 0xFFFF'FFFFu;
 // Within one TLB page, PA is contiguous.
 static inline u32 mmu_lit_off(const sh4_emit_ctx &e, u32 addr) {
     if (e.nofast && !e.lit_pg_mask) return no_lit_off;
-    u32 ofm = e.lit_pg_mask ? e.lit_pg_mask : 0x3FFu;
-    if ((addr & ~ofm) != (e.blk_start & ~ofm)) return no_lit_off;
-    return ((e.blk_off & ~ofm) | (addr & ofm)) & 0x00FF'FFFFu;
+    u32 page_mask = e.lit_pg_mask ? e.lit_pg_mask : 0x3FFu;
+    if ((addr & ~page_mask) != (e.blk_start & ~page_mask)) return no_lit_off;
+    return ((e.blk_off & ~page_mask) | (addr & page_mask)) & 0x00FF'FFFFu;
 }
 
 static void emit_MOVx_RAMG(sh4_emit_ctx &e) {
-    bool isL = (e.op & 0xF000) == 0xD000;
+    bool is_long = (e.op & 0xF000) == 0xD000;
     u32 pc = e.cur_pc();
-    u32 addr = isL ? (((pc & 0xFFFFFFFCu) + static_cast<u32>(e.op & 0xFF) * 4) + 4) : (pc + static_cast<u32>(e.op & 0xFF) * 2 + 4);
+    u32 addr = is_long ? (((pc & 0xFFFFFFFCu) + static_cast<u32>(e.op & 0xFF) * 4) + 4) : (pc + static_cast<u32>(e.op & 0xFF) * 2 + 4);
     u32 pa = addr & 0x1FFFFFFFu;
     if (!e.mmu && e.ram_ptr && static_cast<u32>(pa - 0x0C000000u) < 0x02000000u) {
-        u8 *p = static_cast<u8 *>(e.ram_ptr) + (pa & 0x00FFFFFFu);
+        u8 *lit_ptr = static_cast<u8 *>(e.ram_ptr) + (pa & 0x00FFFFFFu);
         if (e.bake_state && e.bake_state(pa & 0x00FFFFFFu) == 1) {
-            i64 v = isL ? static_cast<i64>(*reinterpret_cast<const u32 *>(p))
-                        : static_cast<i64>(sign_extend<16>(*reinterpret_cast<const u16 *>(p)));
-            e.emit2(MIR_MOV, e.gpr(e.n_field()), e.int_op(v));
+            i64 literal = is_long ? static_cast<i64>(*reinterpret_cast<const u32 *>(lit_ptr))
+                        : static_cast<i64>(sign_extend<16>(*reinterpret_cast<const u16 *>(lit_ptr)));
+            e.emit2(MIR_MOV, e.gpr(e.n_field()), e.int_op(literal));
             return;
         }
-        e.emit2(MIR_MOV, e.reg_op(e.tptr), e.int_op(reinterpret_cast<i64>(p)));
-        if (isL) e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_U32, 0, e.tptr, 0, 1));
+        e.emit2(MIR_MOV, e.reg_op(e.tptr), e.int_op(reinterpret_cast<i64>(lit_ptr)));
+        if (is_long) e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_U32, 0, e.tptr, 0, 1));
         else e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I16, 0, e.tptr, 0, 1));
     } else if (e.mmu && e.ram_ptr && mmu_lit_off(e, addr) != no_lit_off) {
         // A literal in the same TLB PAGE as the code shares the code's mapping.
         u32 lit_off = mmu_lit_off(e, addr);
-        u8 *p = static_cast<u8 *>(e.ram_ptr) + (lit_off);
-        e.emit2(MIR_MOV, e.reg_op(e.tptr), e.int_op(reinterpret_cast<i64>(p)));
-        if (isL) e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_U32, 0, e.tptr, 0, 1));
+        u8 *lit_ptr = static_cast<u8 *>(e.ram_ptr) + (lit_off);
+        e.emit2(MIR_MOV, e.reg_op(e.tptr), e.int_op(reinterpret_cast<i64>(lit_ptr)));
+        if (is_long) e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_U32, 0, e.tptr, 0, 1));
         else e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I16, 0, e.tptr, 0, 1));
     } else {
         e.emit2(MIR_MOV, e.reg_op(e.taddr), e.int_op(static_cast<i64>(addr)));
-        e.emit_load(e.taddr, isL ? 4 : 2, e.gpr_reg[e.n_field()]);
+        e.emit_load(e.taddr, is_long ? 4 : 2, e.gpr_reg[e.n_field()]);
     }
 }
 
@@ -905,27 +905,27 @@ static void emit_ORB_GBR(sh4_emit_ctx &e) {
 }
 
 static void emit_STS(sh4_emit_ctx &e) {
-    i64 so = (e.op_without_n() == 0x000A) ? e.layout->mach : (e.op_without_n() == 0x001A) ? e.layout->macl : (e.op_without_n() == 0x002A) ? e.layout->pr : e.layout->fpul;
-    e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
+    i64 sysreg_off = (e.op_without_n() == 0x000A) ? e.layout->mach : (e.op_without_n() == 0x001A) ? e.layout->macl : (e.op_without_n() == 0x002A) ? e.layout->pr : e.layout->fpul;
+    e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
 }
 
 static void emit_LDS(sh4_emit_ctx &e) {
-    i64 so = (e.op_without_n() == 0x400A) ? e.layout->mach : (e.op_without_n() == 0x401A) ? e.layout->macl : (e.op_without_n() == 0x402A) ? e.layout->pr : e.layout->fpul;
-    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.gpr(e.n_field()));
+    i64 sysreg_off = (e.op_without_n() == 0x400A) ? e.layout->mach : (e.op_without_n() == 0x401A) ? e.layout->macl : (e.op_without_n() == 0x402A) ? e.layout->pr : e.layout->fpul;
+    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.gpr(e.n_field()));
 }
 
 static void emit_STSL(sh4_emit_ctx &e) {
-    i64 so = (e.op_without_n() == 0x4002) ? e.layout->mach : (e.op_without_n() == 0x4012) ? e.layout->macl : (e.op_without_n() == 0x4022) ? e.layout->pr : e.layout->fpul;
+    i64 sysreg_off = (e.op_without_n() == 0x4002) ? e.layout->mach : (e.op_without_n() == 0x4012) ? e.layout->macl : (e.op_without_n() == 0x4022) ? e.layout->pr : e.layout->fpul;
     e.emit3(MIR_SUBS, e.reg_op(e.taddr), e.gpr(e.n_field()), e.int_op(4));
-    e.emit2(MIR_MOV, e.reg_op(e.tmp0), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
+    e.emit2(MIR_MOV, e.reg_op(e.tmp0), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
     e.emit_store(e.taddr, 4, e.tmp0);
     e.emit3(MIR_SUBS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));
 }
 
 static void emit_LDSL(sh4_emit_ctx &e) {
-    i64 so = (e.op_without_n() == 0x4006) ? e.layout->mach : (e.op_without_n() == 0x4016) ? e.layout->macl : (e.op_without_n() == 0x4026) ? e.layout->pr : e.layout->fpul;
+    i64 sysreg_off = (e.op_without_n() == 0x4006) ? e.layout->mach : (e.op_without_n() == 0x4016) ? e.layout->macl : (e.op_without_n() == 0x4026) ? e.layout->pr : e.layout->fpul;
     e.emit_load(e.gpr_reg[e.n_field()], 4, e.tmp0);
-    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.reg_op(e.tmp0));
+    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.reg_op(e.tmp0));
     e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));
 }
 
@@ -938,34 +938,34 @@ static void emit_LDSMSGR(sh4_emit_ctx &e) {
 
 static void emit_STC(sh4_emit_ctx &e) {
     if (e.op_without_n() == 0x0002) e.flush_tbit();
-    i64 so = (e.op_without_n() == 0x0012) ? e.layout->gbr : (e.op_without_n() == 0x0002) ? e.layout->sr : (e.op_without_n() == 0x0022) ? e.layout->vbr :
+    i64 sysreg_off = (e.op_without_n() == 0x0012) ? e.layout->gbr : (e.op_without_n() == 0x0002) ? e.layout->sr : (e.op_without_n() == 0x0022) ? e.layout->vbr :
              (e.op_without_n() == 0x0032) ? e.layout->ssr : (e.op_without_n() == 0x003A) ? e.layout->sgr : (e.op_without_n() == 0x0042) ? e.layout->spc :
              (e.op_without_n() == 0x00FA) ? e.layout->dbr : e.layout->fpscr; // 0x006A = STS FPSCR,Rn
-    e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
+    e.emit2(MIR_MOV, e.gpr(e.n_field()), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
 }
 
 static void emit_LDC(sh4_emit_ctx &e) { // LDC Rm,{GBR,VBR,SSR,SPC,DBR}
-    i64 so = (e.op_without_n() == 0x401E) ? e.layout->gbr : (e.op_without_n() == 0x402E) ? e.layout->vbr : (e.op_without_n() == 0x403E) ? e.layout->ssr :
+    i64 sysreg_off = (e.op_without_n() == 0x401E) ? e.layout->gbr : (e.op_without_n() == 0x402E) ? e.layout->vbr : (e.op_without_n() == 0x403E) ? e.layout->ssr :
              (e.op_without_n() == 0x404E) ? e.layout->spc : e.layout->dbr;
-    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.gpr(e.n_field()));
+    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.gpr(e.n_field()));
 }
 
 static void emit_STCL(sh4_emit_ctx &e) { // STC.L {GBR,SR,VBR,SSR,SGR,SPC,DBR},@-Rn + STS.L FPSCR,@-Rn
     if (e.op_without_n() == 0x4003) e.flush_tbit();
-    i64 so = (e.op_without_n() == 0x4013) ? e.layout->gbr : (e.op_without_n() == 0x4003) ? e.layout->sr : (e.op_without_n() == 0x4023) ? e.layout->vbr :
+    i64 sysreg_off = (e.op_without_n() == 0x4013) ? e.layout->gbr : (e.op_without_n() == 0x4003) ? e.layout->sr : (e.op_without_n() == 0x4023) ? e.layout->vbr :
              (e.op_without_n() == 0x4033) ? e.layout->ssr : (e.op_without_n() == 0x4032) ? e.layout->sgr : (e.op_without_n() == 0x4043) ? e.layout->spc :
              (e.op_without_n() == 0x40F2) ? e.layout->dbr : e.layout->fpscr;
     e.emit3(MIR_SUBS, e.reg_op(e.taddr), e.gpr(e.n_field()), e.int_op(4));
-    e.emit2(MIR_MOV, e.reg_op(e.tmp0), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
+    e.emit2(MIR_MOV, e.reg_op(e.tmp0), MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1));
     e.emit_store(e.taddr, 4, e.tmp0);
     e.emit3(MIR_SUBS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));
 }
 
 static void emit_LDCL(sh4_emit_ctx &e) {
-    i64 so = (e.op_without_n() == 0x4017) ? e.layout->gbr : (e.op_without_n() == 0x4027) ? e.layout->vbr : (e.op_without_n() == 0x4037) ? e.layout->ssr :
+    i64 sysreg_off = (e.op_without_n() == 0x4017) ? e.layout->gbr : (e.op_without_n() == 0x4027) ? e.layout->vbr : (e.op_without_n() == 0x4037) ? e.layout->ssr :
              (e.op_without_n() == 0x4047) ? e.layout->spc : e.layout->dbr; // 0x40F6 = DBR
     e.emit_load(e.gpr_reg[e.n_field()], 4, e.tmp0);
-    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.reg_op(e.tmp0));
+    e.emit2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, sysreg_off, e.cpu, 0, 1), e.reg_op(e.tmp0));
     e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));
 }
 
@@ -1419,49 +1419,49 @@ static void emit_FSRRA(sh4_emit_ctx &e) {
 }
 
 static void emit_FIPR(sh4_emit_ctx &e) {
-    u32 fn = (static_cast<u32>(e.op >> 10) & 3) << 2, fm = (static_cast<u32>(e.op >> 8) & 3) << 2;
-    e.emit2(MIR_F2D, e.reg_op(e.dt0), e.FRf(fn + 0));
-    e.emit2(MIR_F2D, e.reg_op(e.dt1), e.FRf(fm + 0));
+    u32 fv_n_first = (static_cast<u32>(e.op >> 10) & 3) << 2, fv_m_first = (static_cast<u32>(e.op >> 8) & 3) << 2;
+    e.emit2(MIR_F2D, e.reg_op(e.dt0), e.FRf(fv_n_first + 0));
+    e.emit2(MIR_F2D, e.reg_op(e.dt1), e.FRf(fv_m_first + 0));
     e.emit3(MIR_DMUL, e.reg_op(e.dt0), e.reg_op(e.dt0), e.reg_op(e.dt1));
     e.emit2(MIR_D2F, e.reg_op(e.ft0), e.reg_op(e.dt0));
     for (u32 k = 1; k < 4; k++) {
         e.emit2(MIR_F2D, e.reg_op(e.dt0), e.reg_op(e.ft0));
-        e.emit2(MIR_F2D, e.reg_op(e.dt1), e.FRf(fn + k));
-        e.emit2(MIR_F2D, e.reg_op(e.dt2), e.FRf(fm + k));
+        e.emit2(MIR_F2D, e.reg_op(e.dt1), e.FRf(fv_n_first + k));
+        e.emit2(MIR_F2D, e.reg_op(e.dt2), e.FRf(fv_m_first + k));
         e.emit3(MIR_DMUL, e.reg_op(e.dt1), e.reg_op(e.dt1), e.reg_op(e.dt2));
         e.emit3(MIR_DADD, e.reg_op(e.dt0), e.reg_op(e.dt0), e.reg_op(e.dt1));
         e.emit2(MIR_D2F, e.reg_op(e.ft0), e.reg_op(e.dt0));
     }
-    e.emit2(MIR_FMOV, e.FRf(fn + 3), e.reg_op(e.ft0));
+    e.emit2(MIR_FMOV, e.FRf(fv_n_first + 3), e.reg_op(e.ft0));
 }
 
 static void emit_FTRV(sh4_emit_ctx &e) {
-    u32 fn = (static_cast<u32>(e.op >> 10) & 3) << 2;
+    u32 fv_n_first = (static_cast<u32>(e.op >> 10) & 3) << 2;
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.ftrv)));
-    e.emit2(MIR_MOV, e.reg_op(e.taddr), e.int_op(static_cast<i64>(fn)));
+    e.emit2(MIR_MOV, e.reg_op(e.taddr), e.int_op(static_cast<i64>(fv_n_first)));
     e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_ftrv), e.reg_op(e.tfn), e.reg_op(e.cpu), e.reg_op(e.taddr)));
     e.pin_csync_post();
 }
 
 static void emit_FSCA(sh4_emit_ctx &e) {
-    u32 fn = (static_cast<u32>(e.op >> 9) & 7) << 1;
+    u32 fr_n = (static_cast<u32>(e.op >> 9) & 7) << 1;
     e.emit2(MIR_MOV, e.reg_op(e.tmp0), e.cpu_field(e.layout->fpul));
     e.emit3(MIR_ANDS, e.reg_op(e.tmp0), e.reg_op(e.tmp0), e.int_op(0xFFFF));
     e.emit2(MIR_MOV, e.reg_op(e.tmp1), e.int_op(reinterpret_cast<i64>(e.fsca_table)));
     e.emit3(MIR_LSH, e.reg_op(e.tmp0), e.reg_op(e.tmp0), e.int_op(2));
     e.emit3(MIR_ADD, e.reg_op(e.tmp0), e.reg_op(e.tmp1), e.reg_op(e.tmp0));
     e.emit2(MIR_FMOV, e.reg_op(e.ft0), MIR_new_mem_op(e.ctx, MIR_T_F, 0, e.tmp0, 0, 1));
-    e.emit2(MIR_FMOV, e.FRf(fn), e.reg_op(e.ft0));
+    e.emit2(MIR_FMOV, e.FRf(fr_n), e.reg_op(e.ft0));
     e.emit3(MIR_ADD, e.reg_op(e.tmp0), e.reg_op(e.tmp0), e.int_op(0x10000));
     e.emit2(MIR_FMOV, e.reg_op(e.ft0), MIR_new_mem_op(e.ctx, MIR_T_F, 0, e.tmp0, 0, 1));
-    e.emit2(MIR_FMOV, e.FRf(fn | 1), e.reg_op(e.ft0));
+    e.emit2(MIR_FMOV, e.FRf(fr_n | 1), e.reg_op(e.ft0));
 }
 
 static void emit_BT_BF(sh4_emit_ctx &e) {
     i32 d = sign_extend<8>(e.op & 0xFF);
-    u32 bpc = e.end_pc - 2;
-    u32 not_taken = bpc + 2, taken = bpc + 4 + static_cast<u32>(d << 1);
+    u32 branch_pc = e.end_pc - 2;
+    u32 not_taken = branch_pc + 2, taken = branch_pc + 4 + static_cast<u32>(d << 1);
     i32 delta = static_cast<i32>(taken - not_taken);
     e.emit2(MIR_MOV, e.reg_op(e.tmp1), e.tbit_op());
     if (e.op_high_byte() == 0x8B00) e.emit3(MIR_XORS, e.reg_op(e.tmp1), e.reg_op(e.tmp1), e.int_op(1));
