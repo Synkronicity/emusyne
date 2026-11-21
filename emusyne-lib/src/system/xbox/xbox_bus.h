@@ -24,6 +24,7 @@
 #include "component/timing/split_clock.h"
 #include "component/usb/ohci.h"
 #include "xbox_boot_diag.h"
+#include "xbox_acpi.h"
 #include "xbox_ata.h"
 #include "xbox_eeprom.h"
 #include "xbox_ht.h"
@@ -112,14 +113,10 @@ struct core final : jsm_system {
     u8 acknowledge_irq();
     enum class irq_source : u8 { gpu, usb0, usb1, nic, apu, aci, ide, sci, smbus, count };
     void set_device_irq(irq_source source, bool asserted);
-    void latch_pm_event(u16 events);
-    void latch_pm_fixed_event(u16 events);
     // The SMC's interrupt: its reasons latch and EXTSMI# (GPE0 status bit 1) raises SCI.
     void raise_smc_interrupt(u8 reasons);
     void move_tray(bool open);
-    static constexpr u64 pm_timer_hz = 3'375'000;
-    void advance_pm_timer(u64 now);
-    u64 pm_deadline() const;
+    ACPI acpi{this};
     struct { u32 external{}, internal{}, system{}; } irq_routes;
     IRQ_multiplexer_b device_irqs{static_cast<u8>(irq_source::count)};
     u64 irq_source_asserts[static_cast<u8>(irq_source::count)]{};
@@ -840,38 +837,16 @@ struct core final : jsm_system {
 #endif
 
     void write_io(u16 port, u32 value, u8 width);
-    void set_gpio_input(u8 pin, bool high);
-    bool gpio_input_active(u8 pin, bool &active) const;
-    i32 gpio_output(u8 pin) const;
-    u8 gpio_control(u8 pin) const;
     bool gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offset) const;
     u32 ram_backing_address(u32 address) const;
 private:
     bool io_described{};
     u8 *shared_ram{};
     u8 *host_ram{};
-    u16 tco_control{};
     // Port CF9, the PCI reset control register: RST_CPU (bit 2) starts a reset, SYS_RST (bit 1) and
     // FULL_RST (bit 3) choose its kind. The kernel's reboot writes 0Eh after its SMC reset request.
     u8 reset_control{};
     bool reset_control_request{};
-    struct pm_events { u16 status{}, enable{}; } pm_fixed, pm_gpe; // PM20 W1C / PM22 enable
-    u64 pm_timer_observed{};
-    void update_pm_interrupt();
-    void pm_schedule();
-    bool acpi_read(u8 offset, u8 width, u32 &value);
-    bool acpi_write(u8 offset, u8 width, u32 value);
-    u16 pm1_control{}; // PM04: SCI mode, bus-master reload, sleep selection
-    u16 resume_enable{0x2200};
-    struct gpio_pin {
-        u8 control{};
-        bool input_known{}, input{}, active{}, latched{};
-    };
-    std::array<gpio_pin, 26> gpio{};
-    // GPIO0: the TV-encoder field pin (bit5).
-    bool gpio_field{};
-    bool gpio_level(u8 pin, bool &high) const;
-    void update_gpio(u8 pin);
     // Development UART: retail boards do not decode these ports.
     bool sio_config{};
     u8 sio_index{}, sio_ldn{};
@@ -924,8 +899,6 @@ private:
     bool pic_read(u16 port, u8 width, u32 &value);
     bool legacy_control_write(u16 port, u8 width, u32 value);
     bool pm_decodes(u16 port, u8 width) const;
-    bool pm_read(u8 offset, u8 width, u32 &value);
-    bool pm_write(u8 offset, u8 width, u32 value);
 #if XBOX_BOOT_DIAG
     void record(event_kind kind, u32 address = 0, u32 value = 0, u8 width = 0);
 #endif

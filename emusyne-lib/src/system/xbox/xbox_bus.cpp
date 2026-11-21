@@ -284,6 +284,11 @@ void core::device_read(u32 physical, void *data, u32 bytes) {
     }
 }
 
+bool core::pm_decodes(u16 port, u8 width) const {
+    const u32 base = lpc_bar & 0xffffff00;
+    return (lpc_command & 1) && width && port >= base && static_cast<u32>(port) + width <= base + 256ull;
+}
+
 bool core::uart_decodes(u16 port) const {
     const auto &r = sio_regs[4];
     const u16 base = static_cast<u16>(r[0x60]) << 8 | r[0x61];
@@ -356,7 +361,7 @@ u32 core::read_io(u16 port, u8 width) {
         if (!rtc.read(port, width, value)) fail(access_kind::io_read, port, 0, width);
     }
     else if (pm_decodes(port, width)) {
-        if (!pm_read(port & 0xff, width, value)) fail(access_kind::io_read, port, 0, width);
+        if (!acpi.read(port & 0xff, width, value)) fail(access_kind::io_read, port, 0, width);
     }
     else if (smbus.decoded_bar(port, width) >= 0) {
         if (!smbus.read(port, width, value)) fail(access_kind::io_read, port, 0, width);
@@ -429,7 +434,7 @@ void core::write_io(u16 port, u32 value, u8 width) {
         return;
     }
     if (pm_decodes(port, width)) {
-        if (!pm_write(port & 0xff, width, value)) fail(access_kind::io_write, port, value, width);
+        if (!acpi.write(port & 0xff, width, value)) fail(access_kind::io_write, port, value, width);
         return;
     }
     if (port == 0x80 && width == 1) {

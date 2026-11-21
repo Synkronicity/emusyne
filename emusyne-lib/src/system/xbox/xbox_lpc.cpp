@@ -24,7 +24,7 @@ void core::set_irq(u8 irq, bool asserted) {
     auto &mux = irq_pins[irq].mux;
     const bool rising = asserted && !(mux.IF & 1);
     mux.set_level(0, asserted);
-    if (irq == 8 && rising) latch_pm_fixed_event(0x0400);
+    if (irq == 8 && rising) acpi.latch_fixed_event(0x0400);
     pic[irq >> 3].raise(irq & 7, mux.IF != 0);
     update_intr();
 }
@@ -140,112 +140,6 @@ bool core::legacy_control_write(u16 port, u8 width, u32 value) {
     legacy_nmi.disable = value & 0x0c;
     if (value & 4) legacy_nmi.status &= ~0x80;
     if (value & 8) legacy_nmi.status &= ~0x40;
-    return true;
-}
-
-bool core::pm_decodes(u16 port, u8 width) const {
-    const u32 base = lpc_bar & 0xffffff00;
-    return (lpc_command & 1) && width && port >= base && static_cast<u32>(port) + width <= base + 256ull;
-}
-
-bool core::pm_read(u8 offset, u8 width, u32 &value) {
-    if (offset < 0x24 || (offset >= 0x28 && offset < 0x2a)) return acpi_read(offset, width, value);
-    if ((offset == 0x26 && (width == 1 || width == 2)) || (offset == 0x27 && width == 1)) {
-        value = (resume_enable >> ((offset - 0x26) * 8)) & (width == 1 ? 0xff : 0xffff);
-        return true;
-    }
-    if (offset >= 0xc0 && offset <= 0xd9 && width == 1) {
-        const u8 pin = offset - 0xc0;
-        if (pin == 0 && !gpio[0].input_known) {
-            // TV-encoder field pin.
-            gpio_field = !gpio_field;
-            value = gpio[0].control | (gpio_field ? 0x20 : 0) | (gpio[0].latched ? 0x40 : 0);
-            return true;
-        }
-        bool high;
-        if (!gpio_level(pin, high)) return false;
-        value = gpio[pin].control | (high ? 0x20 : 0) | (gpio[pin].latched ? 0x40 : 0);
-        return true;
-    }
-    if ((offset == 0x48 && (width == 1 || width == 2)) || (offset == 0x49 && width == 1)) {
-        value = (tco_control >> ((offset - 0x48) * 8)) & (width == 1 ? 0xff : 0xffff);
-        return true;
-    }
-    return false;
-}
-
-bool core::pm_write(u8 offset, u8 width, u32 value) {
-    if (offset < 0x24 || (offset >= 0x28 && offset < 0x2a)) return acpi_write(offset, width, value);
-    if ((offset == 0x26 && (width == 1 || width == 2)) || (offset == 0x27 && width == 1)) {
-        const u32 shift = (offset - 0x26) * 8;
-        const u32 mask = (width == 1 ? 0xffu : 0xffffu) << shift;
-        const u32 next = (resume_enable & ~mask) | ((value << shift) & mask);
-        if (next & ~0x7f0fu) return false;
-        // Wake configuration has no effect in S0.
-        resume_enable = next;
-        return true;
-    }
-    if (offset >= 0xc0 && offset <= 0xd9 && width == 1) {
-        const u8 byte = value;
-        const u8 control = byte & 0x1f;
-        // Common AMD-family GPIO encoding inferred for MCPX.
-        // An alternate mux releases the GPIO driver.
-        if ((byte & 0x90) || control == 6 || control == 7) return false;
-        const u8 pin = offset - 0xc0;
-        gpio[pin].control = control;
-        update_gpio(pin);
-        if (byte & 0x40) gpio[pin].latched = false;
-        return true;
-    }
-    if ((offset != 0x48 || (width != 1 && width != 2)) && (offset != 0x49 || width != 1)) return false;
-    const u32 shift = (offset - 0x48) * 8;
-    const u32 mask = (width == 1 ? 0xffu : 0xffffu) << shift;
-    const u32 next = (tco_control & ~mask) | ((value << shift) & mask);
-    // Inferred MCPX compatibility with AMD-766 PM48 TCOHALT (bit 11).
-    if (next != 0x0800) return false;
-    tco_control = next;
-    return true;
-}
-
-i32 core::gpio_output(u8 pin) const {
-    return pin < gpio.size() && (gpio[pin].control & 0x0c) == 4 ? gpio[pin].control & 1 : -1;
-}
-
-u8 core::gpio_control(u8 pin) const {
-    return pin < gpio.size() ? gpio[pin].control : 0xff;
-}
-
-bool core::gpio_level(u8 pin, bool &high) const {
-    if (pin >= gpio.size()) return false;
-    // Alternate functions can drive the pad themselves.
-    if (gpio[pin].control & 8) return false;
-    const i32 drive = gpio_output(pin);
-    if (drive >= 0) { high = drive; return true; }
-    if (!gpio[pin].input_known) return false;
-    high = gpio[pin].input;
-    return true;
-}
-
-void core::update_gpio(u8 pin) {
-    bool high;
-    if (!gpio_level(pin, high)) return;
-    auto &p = gpio[pin];
-    const bool active = high == static_cast<bool>(p.control & 1);
-    if (active && !p.active) p.latched = true;
-    p.active = active;
-}
-
-void core::set_gpio_input(u8 pin, bool high) {
-    if (pin >= gpio.size()) return;
-    gpio[pin].input_known = true;
-    gpio[pin].input = high;
-    update_gpio(pin);
-}
-
-bool core::gpio_input_active(u8 pin, bool &active) const {
-    bool high;
-    if (!gpio_level(pin, high)) return false;
-    active = (gpio[pin].control & 2) ? gpio[pin].latched : high == static_cast<bool>(gpio[pin].control & 1);
     return true;
 }
 }

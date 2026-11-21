@@ -585,14 +585,9 @@ void core::reset() {
     if (shared_ram) cpu.physical_decode_changed();
     host_dram_84 = 0;
     provisional_pci = 0;
-    tco_control = 0;
     reset_control = 0;
     reset_control_request = false;
-    pm_fixed = {}; pm_gpe = {}; pm_timer_observed = 0;
-    pm1_control = 0;
-    resume_enable = 0x2200;
-    gpio = {};
-    gpio_field = false;
+    acpi.reset();
 #if XBOX_BOOT_DIAG
     capture = {};
     record(event_kind::reset, 0xfffffff0);

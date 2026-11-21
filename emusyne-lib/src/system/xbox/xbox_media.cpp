@@ -155,4 +155,19 @@ void core::setup_media() {
         board.pios.hard_disk.disc_drive.media_present = false;
     };
 }
+
+void core::raise_smc_interrupt(u8 reasons) {
+    smbus.smc.interrupt_reasons |= reasons; acpi.latch_event(0x0002);
+}
+
+void core::move_tray(bool open) {
+    if (smbus.smc.tray_open == open) return;
+    smbus.smc.tray_open = open; ata.optical.tray_open = open;
+    pios.optical_drive.disc_drive.door_open = open;
+    if (!open) ata.optical.media_changed = true;
+    if (!master_cycles) return;
+    if (!open) optical_ready_at = now() + optical_spin_up_ticks;
+    smbus.smc.tray_moved(open);
+    raise_smc_interrupt(open ? SMC::core::reason_tray_opening : SMC::core::reason_tray_closed);
+}
 } // namespace XBOX

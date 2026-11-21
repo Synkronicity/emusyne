@@ -213,7 +213,7 @@ int pic_payload(void *ptr) {
         std::memcpy(b.ram_data()+0x5000+0x3c*8,&gate,8);
     };
     setup(0x1a500);configure_pm();cpu.regs.F.IF=1;
-    b.latch_pm_fixed_event(1);b.run_cycles(100'000);
+    b.acpi.latch_fixed_event(1);b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a511 && get(0x0c)==0xdeadbeef &&
         get(0x18)==0xdeadbeef && !(b.pic[1].level&0x10) && !b.stopped.valid,
         "PM timer unmask interrupts at the block end and guest W1C clears SCI"))return 1;
@@ -222,15 +222,15 @@ int pic_payload(void *ptr) {
     // seconds of guest busy work merely to reach a timer boundary.
     b.write_io(0x70,10,1);b.write_io(0x71,0x60,1); // stop unrelated RTC divider
     const u64 due=u64(((static_cast<unsigned __int128>(1)<<31)*XBOX::core::timing_hz+
-                       XBOX::core::pm_timer_hz-1)/XBOX::core::pm_timer_hz);
-    b.skip_board_time(due-100'000);b.advance_pm_timer(b.master_cycles);
+                       XBOX::ACPI::pm_timer_hz-1)/XBOX::ACPI::pm_timer_hz);
+    b.skip_board_time(due-100'000);b.acpi.advance(b.master_cycles);
     b.write_io(0x8002,1,2);cpu.native_mask_refresh();b.run_cycles(50'000);
-    if(!check(cpu.halted && get(0)==0 && b.pm_deadline()==due,
+    if(!check(cpu.halted && get(0)==0 && b.acpi.deadline()==due,
         "HLT stays asleep before PM timer deadline"))return 1;
     b.run_cycles(100'000);
     if(!check(get(0)==1 && get(4)==0x1a302 && get(0x10)==1 && cpu.halted &&
         cpu.regs.EIP==0x1a309 && !b.stopped.valid && !(b.read_io(0x8000,2)&1) &&
-        b.pm_deadline()>b.master_cycles,
+        b.acpi.deadline()>b.master_cycles,
         "PM deadline wakes HLT once, guest acks event, IRET resumes after HLT"))return 1;
     const auto configure_smbus=[&] {
         b.smbus.io={};

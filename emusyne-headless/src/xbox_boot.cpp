@@ -375,7 +375,7 @@ void dump(const XBOX::core &b) {
     if (b.apu.boot_control_read) std::puts("PROVISIONAL APU1510: bit0 control retained; producer/reset unmeasured");
     u32 alternate_gpio = 0;
     for (u8 pin = 0; pin < 26; ++pin)
-        if (b.gpio_control(pin) & 8) alternate_gpio |= 1u << pin;
+        if (b.acpi.gpio_control(pin) & 8) alternate_gpio |= 1u << pin;
     if (alternate_gpio) std::printf("GPIO alternate mux mask=%08x (pad producers/wiring pending; level reads unsupported)\n", alternate_gpio);
     if (b.agp.profile_read) std::puts("PROVISIONAL AGP vendor config profile: post-boot constants; reset and undriven header fields unmeasured");
     std::printf("AGP commands host=%08x GPU=%08x (link controls; request engine pending)\n", b.host_agp.command, b.gpu_agp.command);
@@ -1729,7 +1729,7 @@ i32 smbus_test() {
         data = 0; if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
         data = 0; if (!check(smc.transfer(true, 0x1b, data) && data == value)) return 1;
     }
-    irq_setup(); b.smbus.smc.interrupt_reasons = 0x28; b.latch_pm_event(2);
+    irq_setup(); b.smbus.smc.interrupt_reasons = 0x28; b.acpi.latch_event(2);
     b.write_io(0xc004, 0x21, 1); b.write_io(0xc008, 0x11, 1); b.write_io(0xc002, 0x1a, 1);
     b.advance_devices(b.smbus.io.due - 1);
     if (!check(b.smbus.smc.interrupt_reasons == 0x28 && !irq())) return 1;
@@ -1915,43 +1915,43 @@ i32 pm_test() {
     if (!check(!b.stopped.valid && b.read_io(0x8026, 2) == 0)) return 1;
     for (u8 pin = 0; pin < 26; ++pin) {
         configure(); const u16 port = 0x80c0 + pin; bool active;
-        b.set_gpio_input(pin, true); b.write_io(port, 0, 1);
-        if (!check(b.read_io(port, 1) == 0x20 && b.gpio_output(pin) == -1 &&
-                   b.gpio_input_active(pin, active) && !active && !b.stopped.valid)) return 1;
-        b.set_gpio_input(pin, false);
-        if (!check(b.read_io(port, 1) == 0x40 && b.gpio_input_active(pin, active) && active)) return 1;
+        b.acpi.set_gpio_input(pin, true); b.write_io(port, 0, 1);
+        if (!check(b.read_io(port, 1) == 0x20 && b.acpi.gpio_output(pin) == -1 &&
+                   b.acpi.gpio_input_active(pin, active) && !active && !b.stopped.valid)) return 1;
+        b.acpi.set_gpio_input(pin, false);
+        if (!check(b.read_io(port, 1) == 0x40 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
         b.write_io(port, 0x42, 1); // select latch, W1C while level remains active
-        if (!check(b.read_io(port, 1) == 2 && b.gpio_input_active(pin, active) && !active)) return 1;
-        b.set_gpio_input(pin, true); b.set_gpio_input(pin, false); b.set_gpio_input(pin, true);
-        if (!check(b.read_io(port, 1) == 0x62 && b.gpio_input_active(pin, active) && active)) return 1;
+        if (!check(b.read_io(port, 1) == 2 && b.acpi.gpio_input_active(pin, active) && !active)) return 1;
+        b.acpi.set_gpio_input(pin, true); b.acpi.set_gpio_input(pin, false); b.acpi.set_gpio_input(pin, true);
+        if (!check(b.read_io(port, 1) == 0x62 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
         b.write_io(port, 0x41, 1); // active high, clear latch
-        if (!check(b.read_io(port, 1) == 0x21 && b.gpio_input_active(pin, active) && active)) return 1;
+        if (!check(b.read_io(port, 1) == 0x21 && b.acpi.gpio_input_active(pin, active) && active)) return 1;
         b.write_io(port, 0x44, 1);
-        if (!check(b.read_io(port, 1) == 4 && b.gpio_output(pin) == 0)) return 1;
+        if (!check(b.read_io(port, 1) == 4 && b.acpi.gpio_output(pin) == 0)) return 1;
         b.write_io(port, 0x45, 1);
-        if (!check(b.read_io(port, 1) == 0x25 && b.gpio_output(pin) == 1 && !b.stopped.valid)) return 1;
-        b.set_gpio_input(pin, false); b.write_io(port, 0x41, 1); // release output
-        if (!check(b.read_io(port, 1) == 1 && b.gpio_output(pin) == -1 && !b.stopped.valid)) return 1;
+        if (!check(b.read_io(port, 1) == 0x25 && b.acpi.gpio_output(pin) == 1 && !b.stopped.valid)) return 1;
+        b.acpi.set_gpio_input(pin, false); b.write_io(port, 0x41, 1); // release output
+        if (!check(b.read_io(port, 1) == 1 && b.acpi.gpio_output(pin) == -1 && !b.stopped.valid)) return 1;
     }
     // Alternate selection releases the GPIO driver.
     for (u8 pin = 0; pin < 26; ++pin) for (u8 mode = 8; mode < 16; ++mode) {
         configure(); const u16 port = 0x80c0 + pin; bool active;
-        b.set_gpio_input(pin, false); b.write_io(port, 0x45, 1);
+        b.acpi.set_gpio_input(pin, false); b.write_io(port, 0x45, 1);
         const auto deadline = b.next_deadline;
         b.write_io(port, mode | 0x40, 1);
-        if (!check(!b.stopped.valid && b.gpio_control(pin) == mode &&
-                  b.gpio_output(pin) == -1 &&
-                  b.next_deadline == deadline && !b.gpio_input_active(pin, active))) return 1;
-        b.set_gpio_input(pin, true); b.set_gpio_input(pin, false);
+        if (!check(!b.stopped.valid && b.acpi.gpio_control(pin) == mode &&
+                  b.acpi.gpio_output(pin) == -1 &&
+                  b.next_deadline == deadline && !b.acpi.gpio_input_active(pin, active))) return 1;
+        b.acpi.set_gpio_input(pin, true); b.acpi.set_gpio_input(pin, false);
         (void)b.read_io(port, 1);
         if (!check(b.stopped.valid && b.stopped.kind == XBOX::access_kind::io_read)) return 1;
         b.stopped = {}; b.write_io(port, 1, 1); // preserve latch
-        if (!check(b.read_io(port, 1) == 1 && !b.stopped.valid && b.gpio_output(pin) == -1 &&
-                  b.gpio_input_active(pin, active) && !active)) return 1;
+        if (!check(b.read_io(port, 1) == 1 && !b.stopped.valid && b.acpi.gpio_output(pin) == -1 &&
+                  b.acpi.gpio_input_active(pin, active) && !active)) return 1;
     }
     for (u8 value : {6, 7, 16, 24, 128, 136}) {
-        configure(); b.set_gpio_input(25, true); b.write_io(0x80d9, value, 1);
-        if (!check(b.stopped.valid && b.read_io(0x80d9, 1) == 0x20 && b.gpio_output(25) == -1)) return 1;
+        configure(); b.acpi.set_gpio_input(25, true); b.write_io(0x80d9, value, 1);
+        if (!check(b.stopped.valid && b.read_io(0x80d9, 1) == 0x20 && b.acpi.gpio_output(25) == -1)) return 1;
     }
     configure(); (void)b.read_io(0x80d9, 1);
     if (!check(b.stopped.valid)) return 1;
@@ -1960,7 +1960,7 @@ i32 pm_test() {
     configure(0x9201); b.write_io(0x92d9, 5, 1); b.write_io(0x9226, 1, 1);
     if (!check(!b.stopped.valid && (b.read_io(0x92d9, 1) & 0x3f) == 0x25 && b.read_io(0x9226, 2) == 0x2201)) return 1;
     configure();
-    if (!check(b.read_io(0x8026, 2) == 0x2200 && b.gpio_output(25) == -1)) return 1;
+    if (!check(b.read_io(0x8026, 2) == 0x2200 && b.acpi.gpio_output(25) == -1)) return 1;
     std::printf("Xbox PM/GPIO checks=%u PASS\n", checks);
     return 0;
 }
