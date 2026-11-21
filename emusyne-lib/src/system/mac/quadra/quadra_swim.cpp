@@ -29,7 +29,7 @@ bool core::swim_mount_floppy(const char *path)
     const bool rd = fread(b.ptr, 1, static_cast<size_t>(sz), f) == static_cast<size_t>(sz);
     fclose(f);
     if (!rd) return false;
-    floppy::mac::DISC &d = iwm.my_disks.emplace_back();
+    floppy::mac::DISC &d = iwm.add_disc();
     if (!d.load(path, b)) { iwm.my_disks.pop_back(); return false; }
     iwm.drive[0].disc = &d;
     return true;

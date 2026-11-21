@@ -76,7 +76,7 @@ static void apple2_IO_insert_disk(jsm_system *jsm, physical_io_device& pio, mult
         for (u32 di = 0; di < 2; di++) {
             if (!d2->iwm.drive[di].connected) continue;
             if (&d2->iwm.drive[di].pio != &pio) continue;
-            floppy::apple2::DISC &aflpy = d2->iwm.my_disks.emplace_back();
+            floppy::apple2::DISC &aflpy = d2->iwm.add_disc();
             if (!aflpy.load(mfs.files[0].name, mfs.files[0].buf)) {
                 printf("\nFailed to load disk: %s", mfs.files[0].name);
                 d2->iwm.my_disks.pop_back();

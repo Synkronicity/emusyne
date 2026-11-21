@@ -136,6 +136,7 @@ template<kind model, typename Bus, typename Disc> struct IWM {
 
     [[nodiscard]] bool floppy_write_protected() const;
     [[nodiscard]] bool floppy_inserted() const;
+    Disc &add_disc();
     Bus *bus;
     FDD<model, Bus, Disc> drive[2];
     std::vector<Disc> my_disks{};
@@ -649,6 +650,20 @@ IWM<model, Bus, Disc>::IWM(Bus *parent, u32 num_drives_in) :
     // are really there. Drive 0 is always the internal mechanism.
     drive[0].installed = true;
     drive[1].installed = num_drives > 1;
+}
+
+template<kind model, typename Bus, typename Disc>
+Disc &IWM<model, Bus, Disc>::add_disc()
+{
+    i64 index[2];
+    for (u32 i = 0; i < 2; i++)
+        index[i] = drive[i].disc ? drive[i].disc - my_disks.data() : -1;
+    Disc &added = my_disks.emplace_back();
+    for (u32 i = 0; i < 2; i++) {
+        if (index[i] >= 0)
+            drive[i].disc = &my_disks[static_cast<size_t>(index[i])];
+    }
+    return added;
 }
 
 template<kind model, typename Bus, typename Disc>

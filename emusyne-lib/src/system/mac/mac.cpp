@@ -47,7 +47,7 @@ void macJ_IO_insert_disk(jsm_system *jsm, physical_io_device& pio, multi_file_se
 {
     printf("\nINSERT DISC");
     auto *th = static_cast<core *>(jsm);
-    floppy::mac::DISC &mflpy = th->iwm.my_disks.emplace_back();
+    floppy::mac::DISC &mflpy = th->iwm.add_disc();
     mflpy.load(mfs.files[0].name, mfs.files[0].buf);
     th->iwm.drive[0].disc = &mflpy;
 }

@@ -41,7 +41,7 @@ static void quadra_cd_eject(jsm_system *jsm) { static_cast<core *>(jsm)->scsi.ta
 static void quadra_floppy_insert(jsm_system *jsm, physical_io_device &, multi_file_set &mfs)
 {
     auto *c = static_cast<core *>(jsm);
-    floppy::mac::DISC &d = c->iwm.my_disks.emplace_back();
+    floppy::mac::DISC &d = c->iwm.add_disc();
     if (!d.load(mfs.files[0].name, mfs.files[0].buf)) {
         c->iwm.my_disks.pop_back();
         printf("quadra: floppy %s -> unrecognized image\n", mfs.files[0].name);
