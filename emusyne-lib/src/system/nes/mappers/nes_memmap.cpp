@@ -25,7 +25,7 @@ void memmap_map(memmap *mmap, u32 shift, u32 range_start, u32 range_end, simpleb
         //printf("\n#%d set to%04x", addr >> shift, addr);
         m->offset = offset;
         m->buf = buf;
-        m->empty = buf == nullptr;
+        m->empty = buf == nullptr || buf->sz == 0;
         m->read_only = is_readonly;
         m->addr = addr;
         m->is_SRAM = is_SRAM;
@@ -53,7 +53,11 @@ void memmap_init_empty(memmap *map, u32 addr_start, u32 addr_end, u32 shift)
 u32 memmap::read(u32 read_addr, u32 old_val)
 {
     if (empty) {
-        printf("\nREAD EMPTY ADDR %04x", read_addr);
+        static bool reported_empty_read = false;
+        if (!reported_empty_read) {
+            printf("\nREAD EMPTY ADDR %04x", read_addr);
+            reported_empty_read = true;
+        }
         return old_val;
     }
     assert(buf);

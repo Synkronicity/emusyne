@@ -40,7 +40,7 @@ public:
     MAPPER *mapper{};
 
     void set_cart(physical_io_device &pio);
-    void set_which_mapper(u32 wh);
+    bool set_which_mapper(u32 wh);
     u32 CPU_read(u32 addr, u32 old_val, u32 has_effect);
     template<bool do_debug> void CPU_write(u32 addr, u32 val);
 

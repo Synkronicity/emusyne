@@ -73,8 +73,14 @@ void NES_delete(JSM)
 static void NESIO_load_cart(JSM, multi_file_set &mfs, physical_io_device &pio) {
     auto *nes = dynamic_cast<core *>(jsm);
     BUF* b = &mfs.files[0].buf;
-    nes->cart.load_ROM_from_RAM(static_cast<char *>(b->ptr), b->size);
-    nes->set_which_mapper(nes->cart.header.mapper_number);
+    if (!nes->cart.load_ROM_from_RAM(static_cast<char *>(b->ptr), b->size)) {
+        printf("\nNES: the cartridge image was not loaded");
+        return;
+    }
+    if (!nes->set_which_mapper(nes->cart.header.mapper_number)) {
+        printf("\nNES: iNES mapper %u is not supported; the cartridge was not loaded", nes->cart.header.mapper_number);
+        return;
+    }
     nes->set_cart(pio);
 }
 

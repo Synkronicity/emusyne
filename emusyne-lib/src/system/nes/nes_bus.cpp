@@ -100,15 +100,14 @@ static mappers iNES_mapper_to_my_mappers(u32 wh)
     return which;
 }
 
-void core::set_which_mapper(u32 wh)
+bool core::set_which_mapper(u32 wh)
 {
+    const mappers kind = iNES_mapper_to_my_mappers(wh);
+    if (kind == NESM_UNKNOWN) return false;
     delete mapper;
     mapper = nullptr;
-    which = iNES_mapper_to_my_mappers(wh);
+    which = kind;
     switch (which) {
-        case NESM_UNKNOWN:
-            printf("\nERROR UNKNOWN VALUE...");
-            return;
         case NESM_NROM: // No mapper!
             mapper = static_cast<MAPPER *>(new NROM(this));
             printf("\nNO MAPPER!");
@@ -155,6 +154,7 @@ void core::set_which_mapper(u32 wh)
             printf("\nNO SUPPORTED MAPPER! %d", which);
             break;
     }
+    return true;
 }
 
 u32 core::CPU_read(u32 addr, u32 old_val, u32 has_effect)
