@@ -371,6 +371,7 @@ void core::reset()
 }
 
 #include "memory/onchip_io.inc"
+#include "memory/wince_tlb.inc"
 void core::setup_tracing(jsm_debug_read_trace &rt, u64 *trace_cycles_in)
 {
     trace.ok = true;
