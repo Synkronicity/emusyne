@@ -82,6 +82,8 @@ SH4ins(MOVWL)
 SH4ins(MOVLL)
 {
     RN = READ32(RM);
+    /*R[n] = Read_32 (R[m]);
+    PC += 2;*/
     PCinc;
     DISPATCH_NEXT;
 }

@@ -6,6 +6,7 @@
 namespace DREAMCAST {
 
 u64 FLASH::read(u32 addr, u8 sz) {
+    //*success = true;
     u32 full_addr = addr;
     addr &= 0x1FFFF;
     u8 *flash_mem = mem ? mem : buf.ptr;

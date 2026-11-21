@@ -13,7 +13,7 @@ u64 G1::read(u32 addr, u8 sz, bool *success) {
         case 0x005F7418: { return io.SB_GDST; }
         case 0x005F74F8: { return io.SB_GDLEND; } // GD-DMA transferred byte count
         case 0x005F74F4: { return io.SB_GDSTAR + io.SB_GDLEND; } // SB_GDSTARD: GD-DMA address count; boot ROM checks it after the disc-validation read
-        case 0x005F74EC: return 3; // Part of GDROM unlock, 3 means success
+        case 0x005F74EC: return 3; // Part of GDROM unlock voodoo magic, 3 means success
         case 0x005f74b0: return (0x0 << 4) | (0x1);
 
     }
@@ -43,7 +43,7 @@ void G1::write(u32 addr, u8 sz, u64 val, bool *success) {
         case 0x005F74A4: { io.SB_G1GDWC = val; return; }
         case 0x005F74B4: { io.SB_G1CRDYC = val; return; }
         case 0x005F74B8: { if ((val >> 16) == 0x8843) { io.SB_GDAPRO.u = val & 0x00007FFF; } return; }
-        case 0x005F74E4: // GDROM unlock register
+        case 0x005F74E4: // Secret GDROM unlock register!
             return;
     }
     *success = false;

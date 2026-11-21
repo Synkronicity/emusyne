@@ -166,6 +166,9 @@ u64 core::read_reg8(u32 addr, bool *success) {
         return getbyte(dsp.MADRS[n], addr & 1);
     }
     DSPA(0x0080'3400, 0x0080'3BFF)
+    // n = addr >> 2
+    // n & 3 is MPRO portion
+    // n >> 2 is MPRO num
         u64 mpro_word = dsp.MPRO[n >> 2];
         switch (n & 3) {
             case 0: return getbyte(mpro_word >> 48, addr & 1);
@@ -211,7 +214,9 @@ u64 core::read_reg8(u32 addr, bool *success) {
 }
 
 void core::write_reg8(u32 addr, u16 val, bool *success) {
-    // Eachc hannel is 0x80 long so bits 0-6 are the reg #
+    // Eachc hannel is 0x80 long
+    // so bits 00..7F are the reg # so bits 0-6
+    //
     if ((addr & 3) > 1) return;
     if (addr < 0x80'2000) {
         channels[getbits<7, 12>(addr)].write_reg8(addr & 0x7F, val, success);
@@ -241,7 +246,7 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
             regs.RBL = getbits<5, 6>(val);
             regs.TSTB0 = getbit<7>(val);
             return;
-        case 0x0080'2808: return;
+        case 0x0080'2808: return; //regs.MIBUF = val & 0xFF; return;
         case 0x0080'2809:
             return;
         case 0x0080'280C:

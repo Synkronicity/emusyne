@@ -10,11 +10,11 @@ void core::CPU_state_after_boot_rom()
     cpu.regs.SR_set(0x600000f0);
     cpu.regs.FPSCR_set(0x00040001);
 
-    cpu.regs.R[0] = 0x8c010000;
-    cpu.regs.R[1] = 0x00000808;
-    cpu.regs.R[2] = 0x8c00e070;
-    cpu.regs.R[3] = 0x8c010000;
-    cpu.regs.R[4] = 0x8c010000;
+    cpu.regs.R[0] = 0x8c010000; //0xAC0005D8;
+    cpu.regs.R[1] = 0x00000808; // 0x00000009;
+    cpu.regs.R[2] = 0x8c00e070; // 0xAC00940C;
+    cpu.regs.R[3] = 0x8c010000; // 0;
+    cpu.regs.R[4] = 0x8c010000; //0xAC008300;
     cpu.regs.R[5] = 0xF4000000;
     cpu.regs.R[6] = 0xF4002000;
     cpu.regs.R[7] = 0x00000044;
@@ -28,8 +28,8 @@ void core::CPU_state_after_boot_rom()
     cpu.regs.R[15] = 0x8c00f400;
 
     cpu.regs.R_[0] = 0x600000F0;
-    cpu.regs.R_[1] = 0x00000808;
-    cpu.regs.R_[2] = 0x8c00e070;
+    cpu.regs.R_[1] = 0x00000808; // 0x500000F1;
+    cpu.regs.R_[2] = 0x8c00e070; // 0;
     cpu.regs.R_[3] = 0;
     cpu.regs.R_[4] = 0;
     cpu.regs.R_[5] = 0;
@@ -49,8 +49,8 @@ void core::CPU_state_after_boot_rom()
     cpu.regs.SPC = 0x8C000776;
     cpu.regs.SGR = 0x8D000000;
     cpu.regs.DBR = 0x8C000010;
-    cpu.regs.VBR = 0x8c000000;
-    cpu.regs.PR = 0x8c00e09c;
+    cpu.regs.VBR = 0x8c000000; //0x8C000000;
+    cpu.regs.PR = 0x8c00e09c; //0x0C00043C;
     cpu.regs.FPUL.u = 0;
 
     cpu.regs.PC = 0xAC008300;
@@ -111,6 +111,7 @@ void core::RAM_state_after_boot_rom()
     mainbus_write<4, false>(0x005F8050, 0x00200000); // FB_R_SOF1
     mainbus_write<4, false>(0x005F8054, 0x00200000); // FB_R_SOF2
     mainbus_write<4, false>(0x005F8054, 0x00200000); // FB_R_SIZE
+    //mainbus_write<4, false>(0x005F805C, 319 | (239 << 10) | (1 << 20));
     mainbus_write<4, false>(0x005F805C, 639 | (479 << 10) | (1 << 20));
     maple.SB_MDST = 0;
     g2.channel[3].io.ST = 0; // SB_DDST
@@ -130,6 +131,7 @@ void core::do_sideload() {
 
     SH4::sh4_ram_wr(RAM, 0x10000, sideloaded.exec.ptr, sideloaded.exec.size);
     cpu.regs.PC = 0xAC010000;
+    //cpu.regs.PC = 0xAC008300; // for IP.BIN
 }
 
 }

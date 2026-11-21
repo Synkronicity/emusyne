@@ -27,7 +27,7 @@ struct G1 {
         u32 SB_G1GDRC{}; // 0x005F74A0
         u32 SB_G1GDWC{}; // 0x005F74A4
         u32 SB_G1CRDYC{}; // 0x005F74B4
-        union {
+        union { // SB_GDAPRO
             struct {
                 u32 bottom_address : 8;
                 u32 top_address : 7;
