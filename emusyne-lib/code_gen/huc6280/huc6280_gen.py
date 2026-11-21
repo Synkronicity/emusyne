@@ -5,7 +5,7 @@ import glob
 import json
 from typing import Optional
 
-FPATH = os.path.join(os.path.expanduser('~'), 'dev/emusyne-emu/emusyne-lib/src/component/cpu/huc6280')
+FPATH = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src', 'component', 'cpu', 'huc6280'))
 
 
 class huc6280_switchgen:
