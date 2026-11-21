@@ -20,7 +20,7 @@ extern u64 g_ev_total, g_sh4_segments;
 namespace DREAMCAST { extern u64 g_aica_dma_runs; }
 #endif
 
-namespace AICA {
+namespace DREAMCAST::AICA {
 #if DC_LOCKSTEP_DIAG
 std::deque<u32> g_rtc_fifo;
 i32 g_rtc_replay = 0;

@@ -4,7 +4,7 @@
 #include "dc_bus.h"
 
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS
-namespace AICA { extern u64 g_aica_arm_ins; }
+namespace DREAMCAST::AICA { extern u64 g_aica_arm_ins; }
 #endif
 
 namespace DREAMCAST {

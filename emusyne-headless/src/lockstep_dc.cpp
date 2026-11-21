@@ -206,8 +206,8 @@ i32 dc_lockstep(const run_config &cfg) {
     for (u64 f = 0; f < cfg.lockstep_start; f++) {
         apply_inputs(padsA, cfg, f); apply_inputs(padsB, cfg, f);
         dcB->rtc.base = dcA->rtc.base; dcB->rtc.seeded = dcA->rtc.seeded;
-        AICA::rtc_fifo_record(); dcA->cpu.regs.FPSCR_set(dcA->cpu.regs.FPSCR_get()); A->finish_frame();
-        AICA::rtc_fifo_replay(); dcB->cpu.regs.FPSCR_set(dcB->cpu.regs.FPSCR_get()); B->finish_frame();
+        DREAMCAST::AICA::rtc_fifo_record(); dcA->cpu.regs.FPSCR_set(dcA->cpu.regs.FPSCR_get()); A->finish_frame();
+        DREAMCAST::AICA::rtc_fifo_replay(); dcB->cpu.regs.FPSCR_set(dcB->cpu.regs.FPSCR_get()); B->finish_frame();
     }
     if (cfg.lockstep_start && !agree()) {
         printf("[lockstep] state ALREADY differs after unchecked fast-forward; rerun from frame 0 to find the first observed divergence\n");
@@ -228,8 +228,8 @@ i32 dc_lockstep(const run_config &cfg) {
         wA.clear(); wB.clear(); rA.clear(); rB.clear();
         dcA->cpu.jit_wcap = &wA; dcB->cpu.jit_wcap = &wB;
         dcA->cpu.jit_rcap = &rA; dcB->cpu.jit_rcap = &rB;
-        AICA::rtc_fifo_record(); dcA->cpu.regs.FPSCR_set(dcA->cpu.regs.FPSCR_get()); A->finish_frame();
-        AICA::rtc_fifo_replay(); dcB->cpu.regs.FPSCR_set(dcB->cpu.regs.FPSCR_get()); B->finish_frame();
+        DREAMCAST::AICA::rtc_fifo_record(); dcA->cpu.regs.FPSCR_set(dcA->cpu.regs.FPSCR_get()); A->finish_frame();
+        DREAMCAST::AICA::rtc_fifo_replay(); dcB->cpu.regs.FPSCR_set(dcB->cpu.regs.FPSCR_get()); B->finish_frame();
         dcA->cpu.jit_wcap = nullptr; dcB->cpu.jit_wcap = nullptr;
         dcA->cpu.jit_rcap = nullptr; dcB->cpu.jit_rcap = nullptr;
         {

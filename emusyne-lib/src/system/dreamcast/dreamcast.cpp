@@ -26,7 +26,7 @@ void DC_delete(jsm_system *sys) {
 }
 
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
-namespace AICA { extern u64 g_aica_arm_ins; }
+namespace DREAMCAST::AICA { extern u64 g_aica_arm_ins; }
 #endif
 
 extern u32 (*gdb_va_translate)(void *ctx, u32 va);

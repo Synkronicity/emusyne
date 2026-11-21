@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <bit>
 
-namespace AICA {
+namespace DREAMCAST::AICA {
 
 #if DC_DIAG || DC_BRANCH_STATS || DC_PRPIN_STATS || DC_JIT_STATS || DC_ARM_INS
 extern u64 g_aica_arm_ins;
@@ -287,4 +287,4 @@ template void core::cpu_tick<true>();
 template void core::run_arm_block<false>(u64 block_end);
 template void core::run_arm_block<true>(u64 block_end);
 
-} // namespace AICA
+} // namespace DREAMCAST::AICA

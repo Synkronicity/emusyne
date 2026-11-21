@@ -6,7 +6,7 @@
 #include "../dc_bus.h"
 #include "../dc_debugger.h"
 
-namespace AICA {
+namespace DREAMCAST::AICA {
 
 void timer::write(u16 val, u8 bnum) {
     if (!bnum) {

@@ -6,7 +6,7 @@
 #include "mir.h"
 #include "mir-gen.h"
 
-namespace AICA {
+namespace DREAMCAST::AICA {
 
 // AICA DSP.
 // Emusyne implementation written from Neill Corlett's notes and the AICA manual.
@@ -222,4 +222,4 @@ void core::compile_dsp_if_pending() {
     else dsp.jit_pending = false;
 }
 
-} // namespace AICA
+} // namespace DREAMCAST::AICA

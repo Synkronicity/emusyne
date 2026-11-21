@@ -10,7 +10,7 @@ namespace DREAMCAST {
     struct core;
 }
 
-namespace AICA {
+namespace DREAMCAST::AICA {
 
 // 200MHz master / 22.5792MHz ARM = 15625/1764; one 16-bit wave-RAM access, 4 cpu cycles.
 static constexpr u64 ARM_TSCALE = 1764;

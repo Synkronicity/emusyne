@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace AICA {
+namespace DREAMCAST::AICA {
 
 #if ARM32_LOCKSTEP
 static void arm_ls_fail(core *th, const char *why, u32 addr, u32 want, u32 got) {
@@ -116,4 +116,4 @@ void core::arm_lockstep_step_shadow(u64 n, u32 block_pc, u64 primary_delta) {
 }
 #endif // ARM32_LOCKSTEP
 
-} // namespace AICA
+} // namespace DREAMCAST::AICA

@@ -4,7 +4,7 @@
 #include "helpers/int.h"
 #include "dc_maple.h"
 
-namespace AICA { struct core; }
+namespace DREAMCAST::AICA { struct core; }
 
 namespace DREAMCAST::PERIPHERAL {
 
