@@ -23,7 +23,7 @@
 #include "component/usb/ohci.h"
 #include "xbox_boot_diag.h"
 #include "xbox_acpi.h"
-#include "xbox_ata.h"
+#include "xbox_ide.h"
 #include "xbox_diagnostics.h"
 #include "xbox_eeprom.h"
 #include "xbox_frame_stats.h"
