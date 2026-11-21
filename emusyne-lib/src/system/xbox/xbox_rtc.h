@@ -13,6 +13,8 @@ struct RTC {
     bool read(u16 port, u8 width, u32 &value);
     bool write(u16 port, u8 width, u8 value);
     void reset();
+    [[nodiscard]] i64 utc() const;
+    void set_utc(i64 seconds);
 
     core *bus;
     MC146818::core chip;

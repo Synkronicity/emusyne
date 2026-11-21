@@ -465,8 +465,6 @@ struct core final : jsm_system {
     void publish_eeprom();
     // The MCPX calendar keeps UTC, the kernel applying the EEPROM's time zone.
     void sync_rtc_pio();
-    [[nodiscard]] i64 rtc_utc() const;
-    void set_rtc_utc(i64 seconds);
     bool get_current_rtc_epoch(i64 &epoch_out) override;
     bool set_current_rtc_epoch(i64 epoch) override;
     void describe_io() override;

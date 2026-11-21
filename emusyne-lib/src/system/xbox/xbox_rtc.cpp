@@ -88,4 +88,74 @@ void RTC::reset() {
     chip.uip = false;
     clock = {};
 }
+
+namespace {
+i64 days_from_civil(i64 year, u32 month, u32 day) {
+    year -= month <= 2;
+    const i64 era = (year >= 0 ? year : year - 399) / 400;
+    const i64 m = month, yoe = year - era * 400, doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + day - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+rtc_datetime civil_from_seconds(i64 seconds) {
+    const i64 days = (seconds >= 0 ? seconds : seconds - 86399) / 86400, of_day = seconds - days * 86400;
+    const i64 z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+    const i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    const i64 month = mp < 10 ? mp + 3 : mp - 9;
+    rtc_datetime out{};
+    out.year = static_cast<u16>(yoe + era * 400 + (month <= 2)); out.month = static_cast<u8>(month);
+    out.day = static_cast<u8>(doy - (153 * mp + 2) / 5 + 1);
+    out.hour = static_cast<u8>(of_day / 3600); out.minute = static_cast<u8>(of_day / 60 % 60); out.second = static_cast<u8>(of_day % 60);
+    out.weekday = static_cast<u8>(((days % 7) + 11) % 7); // 1970-01-01 was a Thursday (4)
+    return out;
+}
+
+i64 seconds_from_civil(const rtc_datetime &t) {
+    return days_from_civil(t.year, t.month, t.day) * 86400 + t.hour * 3600 + t.minute * 60 + t.second;
+}
+}
+
+i64 RTC::utc() const {
+    // The kernel keeps 2000-2099 in the two-digit year.
+    rtc_datetime t{};
+    t.year = static_cast<u16>(2000 + chip.decode(chip.ram[9])); t.month = chip.decode(chip.ram[8]); t.day = chip.decode(chip.ram[7]);
+    t.hour = chip.hour(); t.minute = chip.decode(chip.ram[2]); t.second = chip.decode(chip.ram[0]);
+    if (t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 || t.hour > 23 || t.minute > 59 || t.second > 59) return -1;
+    return seconds_from_civil(t);
+}
+
+void RTC::set_utc(i64 seconds) {
+    const rtc_datetime t = civil_from_seconds(seconds);
+    if (t.year < 2000 || t.year > 2099) return;
+    chip.ram[0] = chip.encode(t.second); chip.ram[2] = chip.encode(t.minute); chip.set_hour(t.hour);
+    chip.ram[6] = chip.encode(t.weekday); // 0 is Sunday: what the kernel itself writes
+    chip.ram[7] = chip.encode(t.day); chip.ram[8] = chip.encode(t.month); chip.ram[9] = chip.encode(t.year % 100);
+    // The century in 7Fh, where the kernel reads it with the year and writes it when it sets the clock.
+    chip.ram[0x7f] = chip.encode(t.year / 100);
+}
+
+void core::sync_rtc_pio() {
+    JSM_RTC &pio = pios.rtc.rtc;
+    if (pio.reseed) {
+        const rtc_datetime &source = pio.source == RTC_SOURCE_USER ? pio.user : pio.wall;
+        if (pio.source == RTC_SOURCE_USER || pio.wall_valid) rtc.set_utc(seconds_from_civil(source) - pio.utc_offset);
+        pio.reseed = false;
+    }
+    const i64 utc = rtc.utc();
+    if (utc >= 0) pio.game = civil_from_seconds(utc + pio.utc_offset);
+}
+
+bool core::get_current_rtc_epoch(i64 &epoch_out) {
+    epoch_out = rtc.utc();
+    return epoch_out >= 0;
+}
+
+bool core::set_current_rtc_epoch(i64 epoch) {
+    if (epoch < 0) return false;
+    rtc.set_utc(epoch);
+    JSM_RTC &pio = pios.rtc.rtc;
+    pio.user = civil_from_seconds(epoch + pio.utc_offset); pio.source = RTC_SOURCE_USER; pio.reseed = false;
+    sync_rtc_pio();
+    return rtc.utc() == epoch;
+}
 }
