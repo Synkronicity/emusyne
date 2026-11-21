@@ -227,15 +227,15 @@ struct former {
 
     bool in_loop(u32 context_index) const { return loop_of(context_index) || ext_lf; }
     u32 la_of(u32 context_index) const {
-        const frame *l = loop_of(context_index);
-        return l ? l->last : ext_la;
+        const frame *loop = loop_of(context_index);
+        return loop ? loop->last : ext_la;
     }
 
     u32 sr_high(u32 context_index) const {
         const u32 mode = contexts[context_index].mode;
-        const frame *l = loop_of(context_index);
-        if (!l) return mode | (req.key.sr_high & (sr_lf | sr_fv));
-        return mode | sr_lf | (l->forever ? sr_fv : 0);
+        const frame *loop = loop_of(context_index);
+        if (!loop) return mode | (req.key.sr_high & (sr_lf | sr_fv));
+        return mode | sr_lf | (loop->forever ? sr_fv : 0);
     }
 
     u32 pop(u32 context_index) {
@@ -266,22 +266,22 @@ struct former {
     void fall_through(u32 index) {
         node &n = nodes[index];
         if (n.ctx_after == dynamic_context) return;
-        const u32 ft = (n.pc + n.ins.words) & 0xffffff, c = n.ctx_after;
-        if (in_loop(c) && ft == ((la_of(c) + 1) & 0xffffff)) {
+        const u32 next_pc = (n.pc + n.ins.words) & 0xffffff, c = n.ctx_after;
+        if (in_loop(c) && next_pc == ((la_of(c) + 1) & 0xffffff)) {
             if (top_call(c)) return;
             if (contexts[c].frames.empty()) {
                 if (ext_top) edge(nodes[index], find(ext_top, c));
                 return;
             }
-            const frame l = contexts[c].frames.back();
-            edge(nodes[index], find(l.top, c));
-            if (!l.forever) {
+            const frame loop = contexts[c].frames.back();
+            edge(nodes[index], find(loop.top, c));
+            if (!loop.forever) {
                 const u32 p = pop(c);
-                edge(nodes[index], find(l.last + 1, p));
+                edge(nodes[index], find(loop.last + 1, p));
             }
             return;
         }
-        edge(nodes[index], find(ft, c));
+        edge(nodes[index], find(next_pc, c));
         nodes[index].sequential = nodes[index].succ.size() == 1;
     }
 
@@ -376,19 +376,19 @@ struct former {
         }
         n.ins = ins;
         n.ctx_after = n.ctx;
-        const u32 pc = n.pc, ft = (pc + ins.words) & 0xffffff;
+        const u32 pc = n.pc, next_pc = (pc + ins.words) & 0xffffff;
         const auto target = [&](bool relative) { return (relative ? pc + ins.target : ins.target) & 0xffffff; };
         switch (ins.kind) {
             case op::do_loop: {
                 const u32 last = target(ins.flags & 1);
                 // DO SSH: the count's read pulls the entry the DO just pushed.
                 const bool from_ssh = ins.at.mode == operand::reg && ins.at.value == r_ssh;
-                if (last < ft || count(n.ctx, false) >= max_depth || from_ssh) {
+                if (last < next_pc || count(n.ctx, false) >= max_depth || from_ssh) {
                     n.leaves_after = true;
                     return;
                 }
                 context body = contexts[n.ctx];
-                body.frames.push_back({ft, last, static_cast<bool>(ins.a), false});
+                body.frames.push_back({next_pc, last, static_cast<bool>(ins.a), false});
                 const u32 inside = intern(body);
                 nodes[index].ctx_after = inside;
                 // A zero count skips the body, but in SC mode: 65536 passes, as LC counts in 16 bits.
@@ -396,7 +396,7 @@ struct former {
                 const bool immediate = ins.at.mode == operand::immediate;
                 const bool may_skip = zero_skips && !(immediate && (ins.at.value & 0xffffff));
                 const bool may_run = !zero_skips || !(immediate && !(ins.at.value & 0xffffff));
-                if (may_run) edge(nodes[index], find(ft, inside));
+                if (may_run) edge(nodes[index], find(next_pc, inside));
                 if (may_skip) edge(nodes[index], find(last + 1, nodes[index].ctx));
                 return;
             }
@@ -415,14 +415,14 @@ struct former {
                     nodes[index].sequential = false;
                     return;
                 }
-                const frame l = contexts[n.ctx].frames.back();
-                if (ft != ((l.last + 1) & 0xffffff)) edge(nodes[index], find(l.last + 1, pop(n.ctx)));
+                const frame loop = contexts[n.ctx].frames.back();
+                if (next_pc != ((loop.last + 1) & 0xffffff)) edge(nodes[index], find(loop.last + 1, pop(n.ctx)));
                 fall_through(index);
                 nodes[index].sequential = false;
                 return;
             }
             case op::rts:
-                if (top_call(n.ctx) && contexts[n.ctx].frames.back().top != ft &&
+                if (top_call(n.ctx) && contexts[n.ctx].frames.back().top != next_pc &&
                    !(in_loop(n.ctx) && contexts[n.ctx].frames.back().top == ((la_of(n.ctx) + 1) & 0xffffff))) {
                     const u32 back = contexts[n.ctx].frames.back().top, outer = pop(n.ctx);
                     nodes[index].return_pc = back;
@@ -434,9 +434,9 @@ struct former {
                 return;
             case op::jump: case op::branch:
                 if (is_call(ins) && !ins.a && follow_calls() && !req.vector && !(req.key.omr_bits & (1u << 20)) &&
-                   count(n.ctx, true) < max_calls && target(ins.kind == op::branch) != ft) {
+                   count(n.ctx, true) < max_calls && target(ins.kind == op::branch) != next_pc) {
                     context callee = contexts[n.ctx];
-                    callee.frames.push_back({ft, 0, false, true});
+                    callee.frames.push_back({next_pc, 0, false, true});
                     const u32 inside = intern(callee);
                     nodes[index].callee_ctx = inside;
                     if (ins.condition < 16) fall_through(index);
@@ -454,9 +454,9 @@ struct former {
                 }
                 {
                     const u32 to = target(ins.kind == op::branch);
-                    if (to != ft) edge(nodes[index], find(to, n.ctx));
-                    if (ins.condition < 16 || to == ft) { fall_through(index); }
-                    nodes[index].sequential = nodes[index].succ.size() == 1 && to == ft && nodes[index].sequential;
+                    if (to != next_pc) edge(nodes[index], find(to, n.ctx));
+                    if (ins.condition < 16 || to == next_pc) { fall_through(index); }
+                    nodes[index].sequential = nodes[index].succ.size() == 1 && to == next_pc && nodes[index].sequential;
                 }
                 return;
             case op::bit_branch: {
@@ -466,9 +466,9 @@ struct former {
                     return;
                 }
                 const u32 to = target(ins.flags & 4);
-                if (to != ft) edge(nodes[index], find(to, n.ctx));
+                if (to != next_pc) edge(nodes[index], find(to, n.ctx));
                 fall_through(index);
-                nodes[index].sequential = nodes[index].succ.size() == 1 && to == ft && nodes[index].sequential;
+                nodes[index].sequential = nodes[index].succ.size() == 1 && to == next_pc && nodes[index].sequential;
                 return;
             }
             case op::illegal: case op::halt:
@@ -577,14 +577,14 @@ struct emitter {
     struct loop_exit_point { MIR_insn_t after{}; u32 stored{}; };
     std::vector<loop_exit_point> loop_exits;
     void loop_exit_stores() {
-        const u32 m = held_mask();
-        emit_stores(m, held);
-        if (loop_active && !loop_broken) loop_exits.push_back({DLIST_TAIL(MIR_insn_t, func->insns), m});
+        const u32 held_items = held_mask();
+        emit_stores(held_items, held);
+        if (loop_active && !loop_broken) loop_exits.push_back({DLIST_TAIL(MIR_insn_t, func->insns), held_items});
     }
 
-    void patch_loop_exits(u32 m) {
+    void patch_loop_exits(u32 held_items) {
         for (const auto &p : loop_exits) {
-            const u32 extra = m & ~p.stored;
+            const u32 extra = held_items & ~p.stored;
             if (!extra) continue;
             MIR_insn_t at = p.after;
             for (MIR_insn_t i : store_insns(extra, held)) {
@@ -699,21 +699,21 @@ struct emitter {
     void branch(MIR_insn_code_t c, MIR_label_t l, MIR_op_t a, MIR_op_t b) { append(MIR_new_insn(ctx, c, label_op(l), a, b)); }
     void branch_if_zero(MIR_label_t l, MIR_op_t a) { append(MIR_new_insn(ctx, MIR_BF, label_op(l), a)); }
     MIR_reg_t compute(MIR_insn_code_t c, MIR_op_t a, MIR_op_t b) {
-        const MIR_reg_t d = temp();
-        emit(c, reg_op(d), a, b);
-        return d;
+        const MIR_reg_t result = temp();
+        emit(c, reg_op(result), a, b);
+        return result;
     }
 
     MIR_reg_t mov(MIR_op_t a) {
-        const MIR_reg_t d = temp();
-        emit(MIR_MOV, reg_op(d), a);
-        return d;
+        const MIR_reg_t result = temp();
+        emit(MIR_MOV, reg_op(result), a);
+        return result;
     }
 
     MIR_reg_t sext(MIR_op_t v, u32 width) {
-        const MIR_reg_t d = compute(MIR_LSH, v, int_op(64 - width));
-        emit(MIR_RSH, reg_op(d), reg_op(d), int_op(64 - width));
-        return d;
+        const MIR_reg_t result = compute(MIR_LSH, v, int_op(64 - width));
+        emit(MIR_RSH, reg_op(result), reg_op(result), int_op(64 - width));
+        return result;
     }
 
     const mode &key() const { return compiled.key; }
@@ -1125,22 +1125,22 @@ struct emitter {
 
     // X0-Y1 as an operand: sign-extended with a zero LSP (in SA mode the datum).
     MIR_reg_t register_word(MIR_op_t v) {
-        const MIR_reg_t d = compute(MIR_LSH, v, int_op(40));
+        const MIR_reg_t result = compute(MIR_LSH, v, int_op(40));
         if (!sixteen()) {
-            emit(MIR_RSH, reg_op(d), reg_op(d), int_op(16));
-            return d;
+            emit(MIR_RSH, reg_op(result), reg_op(result), int_op(16));
+            return result;
         }
-        emit(MIR_RSH, reg_op(d), reg_op(d), int_op(48));
-        emit(MIR_LSH, reg_op(d), reg_op(d), int_op(16));
-        return d;
+        emit(MIR_RSH, reg_op(result), reg_op(result), int_op(48));
+        emit(MIR_LSH, reg_op(result), reg_op(result), int_op(16));
+        return result;
     }
 
     // A bus word into the data ALU (immediate data, a move into A or B): sign-extended into the MSP;
     // in SA mode the 16-bit datum is right-aligned on the bus.
     MIR_reg_t bus_word(MIR_reg_t v) {
-        const MIR_reg_t d = compute(MIR_LSH, reg_op(v), int_op(sixteen() ? 48 : 40));
-        emit(MIR_RSH, reg_op(d), reg_op(d), int_op(sixteen() ? 32 : 16));
-        return d;
+        const MIR_reg_t result = compute(MIR_LSH, reg_op(v), int_op(sixteen() ? 48 : 40));
+        emit(MIR_RSH, reg_op(result), reg_op(result), int_op(sixteen() ? 32 : 16));
+        return result;
     }
 
     i64 bus_constant(u32 v) const { return sixteen() ? static_cast<i64>(static_cast<i16>(v & 0xffff)) * 65536 : static_cast<i64>(static_cast<i32>(v << 8)) * 65536; }
@@ -1153,11 +1153,11 @@ struct emitter {
             emit(MIR_OR, reg_op(h), reg_op(h), reg_op(datum(low)));
             return h;
         }
-        const MIR_reg_t d = compute(MIR_LSH, reg_op(high), int_op(24));
-        emit(MIR_OR, reg_op(d), reg_op(d), reg_op(low));
-        emit(MIR_LSH, reg_op(d), reg_op(d), int_op(16));
-        emit(MIR_RSH, reg_op(d), reg_op(d), int_op(16));
-        return d;
+        const MIR_reg_t result = compute(MIR_LSH, reg_op(high), int_op(24));
+        emit(MIR_OR, reg_op(result), reg_op(result), reg_op(low));
+        emit(MIR_LSH, reg_op(result), reg_op(result), int_op(16));
+        emit(MIR_RSH, reg_op(result), reg_op(result), int_op(16));
+        return result;
     }
 
     MIR_reg_t jjj_source(u32 jjj, u32 accumulator) {
@@ -2321,14 +2321,14 @@ struct emitter {
     // NORMF S,D: right by the signed count in S (its datum in SA mode), left when it is negative (C
     // unaffected).
     void emit_normf(const instruction &ins) {
-        const u32 d = ins.b & 1;
+        const u32 accumulator = ins.b & 1;
         const MIR_reg_t raw = sss_register(ins.a);
         MIR_reg_t count;
         if (sixteen()) {
             count = compute(MIR_LSH, reg_op(raw), int_op(40));
             emit(MIR_RSH, reg_op(count), reg_op(count), int_op(48));
         } else count = sext(reg_op(raw), 24);
-        const MIR_reg_t source = acc(d);
+        const MIR_reg_t source = acc(accumulator);
         const MIR_label_t left_ = label(), done = label();
         branch(MIR_BLT, left_, reg_op(count), int_op(0));
         {
@@ -2337,7 +2337,7 @@ struct emitter {
             branch(MIR_BLE, fits, reg_op(n), int_op(63));
             emit(MIR_MOV, reg_op(n), int_op(63));
             place(fits);
-            shift_right_by(d, source, n, false);
+            shift_right_by(accumulator, source, n, false);
         }
         jmp(done);
         place(left_);
@@ -2348,7 +2348,7 @@ struct emitter {
             branch(MIR_BLE, fits, reg_op(n), int_op(63));
             emit(MIR_MOV, reg_op(n), int_op(63));
             place(fits);
-            shift_left_by(d, source, n, false);
+            shift_left_by(accumulator, source, n, false);
         }
         place(done);
     }
@@ -2390,15 +2390,15 @@ struct emitter {
     // MERGE S,D: {S[11:0], D[35:24]} into D's MSP ({S[15:8], D[39:32]} in SA mode); N and Z from it,
     // V cleared.
     void emit_merge(const instruction &ins) {
-        const u32 d = ins.b & 1, half = part_width() / 2;
+        const u32 accumulator = ins.b & 1, half = part_width() / 2;
         const MIR_reg_t raw = sss_register(ins.a);
         const MIR_reg_t s = sixteen() ? compute(MIR_URSH, reg_op(raw), int_op(8)) : mov(reg_op(raw));
         emit(MIR_AND, reg_op(s), reg_op(s), int_op((static_cast<i64>(1) << half) - 1));
         emit(MIR_LSH, reg_op(s), reg_op(s), int_op(half));
-        const MIR_reg_t v = msp(d);
+        const MIR_reg_t v = msp(accumulator);
         emit(MIR_AND, reg_op(v), reg_op(v), int_op((static_cast<i64>(1) << half) - 1));
         emit(MIR_OR, reg_op(s), reg_op(s), reg_op(v));
-        set_msp(d, s);
+        set_msp(accumulator, s);
         logic_flags(s);
     }
     // EXTRACT(U)/INSERT: the control word (#CO, or a register) holds the field width in bits 17-12
@@ -2702,8 +2702,8 @@ struct emitter {
                 for (u32 k = 0; k < 8; ++k) if (k != flag_u) get_flag(k);
                 if (ins.condition_keeps_ccr) for (u32 k = 0; k < 8; ++k) if (k != flag_u) saved[k] = mov(reg_op(get_flag(k)));
                 skip = label();
-                const MIR_reg_t c = condition(ins.condition);
-                branch_if_zero(skip, reg_op(c));
+                const MIR_reg_t holds = condition(ins.condition);
+                branch_if_zero(skip, reg_op(holds));
             }
             alu(ins.alu);
             if (ins.condition < 16 && ins.condition_keeps_ccr)
@@ -2825,17 +2825,17 @@ struct emitter {
     // ADD/SUB/CMP/AND/OR/EOR #xx or #xxxx: an unsigned six-bit or a 24-bit immediate, entering the
     // data ALU as a bus word (16 bits in SA mode).
     void emit_alu_imm(const instruction &ins) {
-        const u32 d = ins.b, imm = (ins.flags & 1) ? ins.imm & 0xffffff : ins.imm & 63;
+        const u32 accumulator = ins.b, imm = (ins.flags & 1) ? ins.imm & 0xffffff : ins.imm & 63;
         if (ins.a == 0 || ins.a == 4 || ins.a == 5) {
             const i64 s = bus_constant(imm);
-            const sum res = ins.a == 0 ? addw(reg_op(acc(d)), int_op(s), int_op(0), false) : subw(reg_op(acc(d)), int_op(s), int_op(0), false);
-            finish(d, res.value, reg_op(res.overflow), true, reg_op(res.carry), ins.a != 5, true, false);
+            const sum res = ins.a == 0 ? addw(reg_op(acc(accumulator)), int_op(s), int_op(0), false) : subw(reg_op(acc(accumulator)), int_op(s), int_op(0), false);
+            finish(accumulator, res.value, reg_op(res.overflow), true, reg_op(res.carry), ins.a != 5, true, false);
             return;
         }
         // AND (6), OR (2), EOR (3) on the MSP.
-        const MIR_reg_t v = msp(d);
+        const MIR_reg_t v = msp(accumulator);
         const MIR_reg_t result = compute(ins.a == 6 ? MIR_AND : ins.a == 2 ? MIR_OR : MIR_XOR, reg_op(v), int_op(sixteen() ? imm & 0xffff : imm));
-        set_msp(d, result);
+        set_msp(accumulator, result);
         logic_flags(result);
     }
 
@@ -2850,8 +2850,8 @@ struct emitter {
             rd = put_r(ins.imm & 7);
         }
         const MIR_label_t skip = label();
-        const MIR_reg_t c = condition(ins.condition & 15);
-        branch_if_zero(skip, reg_op(c));
+        const MIR_reg_t holds = condition(ins.condition & 15);
+        branch_if_zero(skip, reg_op(holds));
         if (ins.flags & 1) emit(MIR_MOV, reg_op(dest), reg_op(source));
         if (ins.flags & 2) emit(MIR_MOV, reg_op(rd), reg_op(rs));
         place(skip);
@@ -2885,8 +2885,8 @@ struct emitter {
     // register word) is added when the signs of D and S differ and subtracted when they match.
     // C = NOT the result's sign; V (and L) when the shift changed D's sign.
     void emit_div(const instruction &ins) {
-        const u32 d = ins.b & 1, w = alu_width();
-        const MIR_reg_t dv = acc(d);
+        const u32 accumulator = ins.b & 1, w = alu_width();
+        const MIR_reg_t dv = acc(accumulator);
         const MIR_reg_t s = register_word(reg_op(get_data(jj_index[ins.a & 3])));
         const MIR_reg_t differ = compute(MIR_XOR, reg_op(dv), reg_op(s));
         emit(MIR_LT, reg_op(differ), reg_op(differ), int_op(0));
@@ -2910,7 +2910,7 @@ struct emitter {
             emit(MIR_MOV, reg_op(value), reg_op(v));
         }
         place(done);
-        set_acc(d, value);
+        set_acc(accumulator, value);
         const MIR_reg_t sign = compute(MIR_URSH, reg_op(value), int_op(w - 1));
         emit(MIR_AND, reg_op(sign), reg_op(sign), int_op(1));
         emit(MIR_XOR, reg_op(put_flag(flag_c)), reg_op(sign), int_op(1));
@@ -3081,7 +3081,7 @@ struct emitter {
     // otherwise BRK falls through.
     void emit_brk(const node &n) {
         const instruction &ins = n.ins;
-        const u32 ft = (n.pc + ins.words) & 0xffffff;
+        const u32 next_pc = (n.pc + ins.words) & 0xffffff;
         if (loop_active) loop_broken = true;
         flush();
         const MIR_label_t stay = label();
@@ -3089,7 +3089,7 @@ struct emitter {
         if (flow.top_loop(n.ctx)) {
             const u32 next = (flow.contexts[n.ctx].frames.back().last + 1) & 0xffffff;
             const MIR_reg_t raised = end_loop_status(true);
-            if (next == ft) leave_after_instruction(n);
+            if (next == next_pc) leave_after_instruction(n);
             else {
                 const MIR_label_t go_on = label();
                 branch_if_zero(go_on, reg_op(raised));
@@ -3163,14 +3163,14 @@ struct emitter {
             vector_continue(n);
             return;
         }
-        const u32 ft = (n.pc + n.ins.words) & 0xffffff;
+        const u32 next_pc = (n.pc + n.ins.words) & 0xffffff;
         if (n.ctx_after == dynamic_context) {
-            jmp(exit_to(ft, after_adjust(), exit::next));
+            jmp(exit_to(next_pc, after_adjust(), exit::next));
             return;
         }
         const u32 c = n.ctx_after;
-        if (!(flow.in_loop(c) && ft == ((flow.la_of(c) + 1) & 0xffffff))) {
-            go(ft, c, leave);
+        if (!(flow.in_loop(c) && next_pc == ((flow.la_of(c) + 1) & 0xffffff))) {
+            go(next_pc, c, leave);
             return;
         }
         if (flow.top_call(c)) {
@@ -3486,7 +3486,7 @@ struct emitter {
 
     void emit_do(const node &n) {
         const instruction &ins = n.ins;
-        const u32 ft = (n.pc + ins.words) & 0xffffff;
+        const u32 next_pc = (n.pc + ins.words) & 0xffffff;
         const u32 last_address = ((ins.flags & 1) ? n.pc + ins.target : ins.target) & 0xffffff;
         const bool forever = ins.a;
         if (loop_active) loop_broken = true;
@@ -3502,7 +3502,7 @@ struct emitter {
             flush();
         }
         const MIR_reg_t sr = current_sr();
-        emit(MIR_OR, reg_op(leave), reg_op(leave), reg_op(push_call(int_op(ft), reg_op(sr), checked)));
+        emit(MIR_OR, reg_op(leave), reg_op(leave), reg_op(push_call(int_op(next_pc), reg_op(sr), checked)));
         emit(MIR_MOV, mem32(o_la), int_op(last_address));
         const MIR_reg_t sr2 = current_sr();
         emit(MIR_AND, reg_op(sr2), reg_op(sr2), int_op(~static_cast<i64>(sr_fv)));
@@ -3529,7 +3529,7 @@ struct emitter {
         leave_after_instruction(n);
         place(stay);
         if (n.leaves_after) leave_after_instruction(n);
-        else go(ft, n.ctx_after, false);
+        else go(next_pc, n.ctx_after, false);
     }
 
     // An SSH read pulls, a write pushes, SR and OMR keep their writable bits.
@@ -3680,10 +3680,10 @@ struct emitter {
             vector_continue(n);
             return;
         }
-        const u32 ft = (n.pc + n.ins.words) & 0xffffff;
+        const u32 next_pc = (n.pc + n.ins.words) & 0xffffff;
         flush();
         const MIR_reg_t res = temp();
-        append(MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_step), MIR_new_ref_op(ctx, imp_step), reg_op(res), reg_op(p_dsp), int_op(ft), int_op(current_word())));
+        append(MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_step), MIR_new_ref_op(ctx, imp_step), reg_op(res), reg_op(p_dsp), int_op(next_pc), int_op(current_word())));
         const MIR_reg_t status = compute(MIR_URSH, reg_op(res), int_op(32));
         branch(MIR_BEQ, exit_to(n.pc, static_cast<i64>(cur_len - cur_index), exit::stopped), reg_op(status), int_op(static_cast<i64>(helper_stopped)));
         const MIR_reg_t next = compute(MIR_AND, reg_op(res), int_op(0xffffff));
@@ -3792,7 +3792,7 @@ struct emitter {
             return;
         }
         const instruction &ins = n.ins;
-        const u32 ft = (n.pc + ins.words) & 0xffffff;
+        const u32 next_pc = (n.pc + ins.words) & 0xffffff;
         u32 target_pc = 0;
         MIR_reg_t taken{}, target_reg{};
         switch (ins.kind) {
@@ -3921,7 +3921,7 @@ struct emitter {
             return;
         }
         if (ins.kind == op::jump || ins.kind == op::branch || ins.kind == op::bit_branch) {
-            if (target_pc != ft) {
+            if (target_pc != next_pc) {
                 if (taken) {
                     const MIR_label_t not_taken = label();
                     branch_if_zero(not_taken, reg_op(taken));
@@ -4368,16 +4368,16 @@ struct emitter {
                 }
             }
             if (loop_active && !loop_broken) {
-                const u32 m = held_mask();
-                patch_loop_exits(m);
+                const u32 held_items = held_mask();
+                patch_loop_exits(held_items);
                 for (size_t k : patch) {
                     auto &x = deferred[k];
-                    x.dirty = m | x.overlay;
+                    x.dirty = held_items | x.overlay;
                     x.held = held;
                     for (u32 i = 0; i < items; ++i) if (x.overlay & (1u << i)) x.held[i] = x.over[i];
                 }
                 for (size_t k : site_patch) {
-                    sites[k].mask = m;
+                    sites[k].mask = held_items;
                     sites[k].held = held;
                 }
             }
