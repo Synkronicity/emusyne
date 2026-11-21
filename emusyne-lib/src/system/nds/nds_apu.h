@@ -167,7 +167,7 @@ struct core {
     // instead of buffering in apu.buffer.  Set once by NDS::core::set_audio_ring().
     audio_output_ring* output_ring{nullptr};
 
-    long double sample_cycles{}, next_sample{}, total_samples{};
+    double sample_cycles{}, next_sample{}, total_samples{};
 };
 
 }

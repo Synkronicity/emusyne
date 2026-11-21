@@ -528,7 +528,7 @@ core::core(NDS::core *parent, scheduler_t *scheduler_in) : scheduler(scheduler_i
         }
     }
 
-    sample_cycles = (static_cast<long double>(bus->clock.timing.arm7.hz) / 32768.0f);
+    sample_cycles = (static_cast<double>(bus->clock.timing.arm7.hz) / 32768.0f);
     next_sample = sample_cycles;
 }
 
