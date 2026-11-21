@@ -17,11 +17,11 @@ void core::fail(access_kind kind, u32 address, u32 value, u8 width) {
     cpu.virtual_end() = true;
 #if XBOX_BOOT_DIAG
     if (kind == access_kind::device_transfer || kind == access_kind::smc_boot || kind == access_kind::dsp_execution) {
-        capture.append({.cycle = master_cycles, .eip = cpu.regs.EIP, .address = address,
+        diagnostics.capture.append({.cycle = master_cycles, .eip = cpu.regs.EIP, .address = address,
             .value = value, .cs = cpu.regs.CS, .width = width, .kind = event_kind::unsupported});
     } else {
         stopped.eip = cpu.diagnostic_instruction_eip();
-        record(event_kind::unsupported, address, value, width);
+        diagnostics.record(event_kind::unsupported, address, value, width);
     }
 #endif
 }
@@ -93,7 +93,7 @@ static constexpr u32 register_read_ns = 300;
 u32 core::read_memory(u32 address, u8 width) {
     const jsm::stall::scope timed("memory read (device)", address);
     u32 value = 0;
-    if (address >= ram_size) access_trace(address, 0, width, false);
+    if (address >= ram_size) diagnostics.access_trace(address, 0, width, false, cpu.regs.EIP);
     if (address >= ram_size) {
         u32 offset; u8 usb_unit;
         if (usb_memory_offset(address, width, usb_unit, offset)) {
@@ -181,7 +181,7 @@ u32 core::read_memory(u32 address, u8 width) {
 
 void core::write_memory(u32 address, u32 value, u8 width) {
     const jsm::stall::scope timed("memory write (device)", address);
-    access_trace(address, value, width, true);
+    diagnostics.access_trace(address, value, width, true, cpu.regs.EIP);
     if (address >= ram_size) {
         u32 offset; u8 usb_unit;
         if (usb_memory_offset(address, width, usb_unit, offset)) {
@@ -319,7 +319,7 @@ u32 core::read_io(u16 port, u8 width) {
     const jsm::stall::scope timed("io read", port);
     access_wait(io_access_ns(port, width, false));
     u32 value = 0xffffffff, aci_offset;
-    access_trace(0x20000000 | port, 0, width, false);
+    diagnostics.access_trace(0x20000000 | port, 0, width, false, cpu.regs.EIP);
     if (port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1) {
         if (!lpc.pic_read(port, width, value)) fail(access_kind::io_read, port, 0, width);
     }
@@ -376,7 +376,7 @@ u32 core::read_io(u16 port, u8 width) {
         value = sio_index == 7 ? sio_ldn : sio_ldn < sio_regs.size() ? sio_regs[sio_ldn][sio_index] : 0xff;
     } else fail(access_kind::io_read, port, 0, width);
 #if XBOX_BOOT_DIAG
-    record(event_kind::io_read, port, value, width);
+    diagnostics.record(event_kind::io_read, port, value, width);
 #endif
     return value;
 }
@@ -384,9 +384,9 @@ u32 core::read_io(u16 port, u8 width) {
 void core::write_io(u16 port, u32 value, u8 width) {
     const jsm::stall::scope timed("io write (port, value)", static_cast<u64>(port) << 32 | value);
     access_wait(io_access_ns(port, width, true));
-    access_trace(0x20000000 | port, value, width, true);
+    diagnostics.access_trace(0x20000000 | port, value, width, true, cpu.regs.EIP);
 #if XBOX_BOOT_DIAG
-    record(event_kind::io_write, port, value, width);
+    diagnostics.record(event_kind::io_write, port, value, width);
 #endif
     if (port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1) {
         if (!lpc.pic_write(port, width, value)) fail(access_kind::io_write, port, value, width);
@@ -439,7 +439,7 @@ void core::write_io(u16 port, u32 value, u8 width) {
     }
     if (port == 0x80 && width == 1) {
 #if XBOX_BOOT_DIAG
-        record(event_kind::post, port, value, width);
+        diagnostics.record(event_kind::post, port, value, width);
 #endif
         return;
     }

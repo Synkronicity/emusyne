@@ -24,6 +24,7 @@
 #include "xbox_boot_diag.h"
 #include "xbox_acpi.h"
 #include "xbox_ata.h"
+#include "xbox_diagnostics.h"
 #include "xbox_eeprom.h"
 #include "xbox_frame_stats.h"
 #include "xbox_ht.h"
@@ -43,37 +44,6 @@
 #include "usb/xbox_usb.h"
 
 namespace XBOX {
-enum class access_kind : u8 { memory_read, memory_write, io_read, io_write, device_transfer, smc_boot, cpu_config, pm_event, dsp_execution, voice_execution };
-struct stop_record {
-    bool valid{};
-    access_kind kind{};
-    u32 address{}, value{}, eip{}, cr0{}, cr3{}, cr4{};
-    u16 cs{};
-    u8 width{};
-};
-#if XBOX_BOOT_DIAG
-enum class event_kind : u8 { reset, io_read, io_write, post, serial, unsupported, checkpoint, fault };
-struct boot_event {
-    u64 cycle{}, repeats{1};
-    u32 eip{}, address{}, value{};
-    u16 cs{};
-    u8 width{};
-    event_kind kind{};
-};
-struct boot_capture {
-    static constexpr size_t capacity = 2048;
-    std::array<boot_event, capacity> events{};
-    size_t size{};
-    u64 dropped{};
-    std::array<u8, 16384> serial{};
-    size_t serial_size{};
-    u64 serial_dropped{};
-    const boot_event &at(size_t index) const { return events[(dropped + index) % capacity]; }
-    void append(boot_event event);
-    void transmit(u8 byte);
-};
-#endif
-
 struct core final : jsm_system {
     explicit core(const system_config &config);
     ~core() override;
@@ -298,34 +268,7 @@ struct core final : jsm_system {
     void advance_apu_work(u64 now);
     bool net_memory_offset(u32 address, u32 width, u32 &offset) const;
     SMBUS smbus{this};
-#if XBOX_BOOT_DIAG
-    // What the boot's wait loops poll: the notifier at 3FB3000h, PFIFO GET at FD0032A4h
-    // and FD800044h.
-    struct { u32 address{}, value{}, eip{}; u8 width{}; bool write{}; } recent_access[256]; u32 recent_access_count{};
-    struct { u32 value{}, eip{}; u64 cycle{}; } wait_watch[64]; u32 wait_watch_count{};
-    struct { u32 value{}, eip{}; } get_watch[64]; u32 get_watch_count{};
-    u32 irq3_count{}, irq6_count{};
-    void get_watch_record(u32 value) {
-        if (get_watch_count < 64) get_watch[get_watch_count++] = {value, cpu.regs.EIP};
-    }
-    void access_trace(u32 address, u32 value, u8 width, bool write) {
-        recent_access[recent_access_count++ & 255] = {address, value, cpu.regs.EIP, width, write};
-        if (address >= 0x03fb3000 && address < 0x03fb3040 && wait_watch_count < 64) {
-            wait_watch[wait_watch_count++] = {value, cpu.regs.EIP, 0};
-        }
-        if ((address == 0xfd0032a4 || address == 0xfd800044) && !write && get_watch_count < 64) {
-            get_watch[get_watch_count++] = {value, cpu.regs.EIP};
-        }
-    }
-    void count_irq(u8 line) {
-        if (line == 3) ++irq3_count;
-        if (line == 6) ++irq6_count;
-    }
-#else
-    void get_watch_record(u32) {}
-    void access_trace(u32, u32, u8, bool) {}
-    void count_irq(u8) {}
-#endif
+    DIAGNOSTICS diagnostics{this};
     void advance_devices(u64 now);
     void advance_devices_to(u64 now);
     [[nodiscard]] u64 device_deadline() const;
@@ -415,8 +358,8 @@ struct core final : jsm_system {
         dynamic.timer_stop = false;
         dynamic.woken = true;
 #if defined(XBOX_DIAG)
-        if (eip_census.enabled && frames >= eip_census.from_frame) [[unlikely]]
-            eip_census.note(guest_code ? cpu.native_block_eip(host_pc) : generated_code ? 1u : 0u);
+        if (diagnostics.eip_census.enabled && frames >= diagnostics.eip_census.from_frame) [[unlikely]]
+            diagnostics.eip_census.note(guest_code ? cpu.native_block_eip(host_pc) : generated_code ? 1u : 0u);
 #endif
         if (!dynamic.slice_active || dynamic.pacing_wait) return 0;
         dynamic.interrupts++;
@@ -490,13 +433,7 @@ struct core final : jsm_system {
     void fail(access_kind kind, u32 address, u32 value, u8 width);
     struct { physical_io_device chassis{}, display{}, audio{}, optical_drive{}, hard_disk{}, rtc{}; } pios;
 #if XBOX_BOOT_DIAG
-    boot_capture capture;
-    struct gpu_write_sample { u32 offset{}, value{}, get{}, put{}, state{}; };
-    std::array<gpu_write_sample, 128> gpu_writes{};
-    u32 gpu_write_count{};
-    struct { u32 instance{}, object{}, limit{}, frame{}, address{}, get{}, put{}, word{}; bool valid{}; } gpu_command_fault;
     u32 diagnostic_step();
-    void checkpoint(u32 id);
 #endif
     bool load_firmware(std::span<const u8> bios, std::span<const u8> boot);
     void load_BIOS(multi_file_set &files) override;
@@ -605,33 +542,6 @@ struct core final : jsm_system {
     std::mutex *frame_input_mutex{};
     std::function<void(bool latched)> input_latched;
     void latch_input();
-    // XLaunchNewImage leaves its LAUNCH_DATA_PAGE at LaunchDataPage, ordinal 164, and quick-reboots
-    // through HalReturnToFirmware, ordinal 49, and the kernel it restarts counts KeTickCount,
-    // ordinal 156, up from zero again.
-    struct kernel_watch_state {
-        bool resolved{};
-        u32 tick_at{}, launch_at{};
-        u32 last_tick{}, last_launch{};
-        // The restarted kernel copies the page to its own within frames.
-        u64 said{}, said_frame{};
-        u64 mode_said{};
-    } kernel_watch;
-    void watch_kernel_launches();
-    // #NM, the kernel's lazy x87 switch.
-    struct guest_exception_note { u64 frame{}; u32 eip{}, cr2{}; i32 err{}; u8 vector{}; };
-    struct {
-        std::array<guest_exception_note, 16> notes{};
-        u32 count{}, said{}, lazy_x87{};
-    } guest_exceptions;
-    void say_guest_exceptions(bool kernel_restarted);
-    static constexpr u32 idle_report_frames = 300;
-    struct stuck_watch_state {
-        u64 cpu{}, idle{};
-        u32 idle_frames{};
-        bool reported{};
-    } stuck_watch;
-    void watch_stuck_guest();
-    void report_stuck_guest();
     FRAME_STATS frame_stats{this};
     // TEMP: XBOX_DEFER_FLIP_PULL=<us>: the flip's pull at the CPU's next idle, or that long after.
     u64 gpu_pull_due{}, deferred_pull_ns{}, deferred_at_due{}, deferred_at_idle{}, deferred_now{};
@@ -721,46 +631,10 @@ struct core final : jsm_system {
     void report_dsp_census() const;
     bool dsp_frame_start{};
     static bool choose_dsp_frame_start();
-#if defined(XBOX_DIAG)
-    struct eip_census_t {
-        bool enabled{};
-        u64 from_frame{};
-        std::vector<std::pair<u32, u64>> table;
-        bool started{};
-        X86::core<X86::v80686_p3>::native_debug_counts start{};
-        u64 start_ns{};
-        void note(u32 eip) {
-            const size_t mask = table.size() - 1;
-            for (size_t i = 0, h = (static_cast<u64>(eip) * 0x9e3779b97f4a7c15ull) >> 48; i <= mask; ++i) {
-                auto &e = table[(h + i) & mask];
-                if (!e.second) { e.first = eip; e.second = 1; return; }
-                if (e.first == eip) { ++e.second; return; }
-            }
-        }
-    } eip_census;
-    void start_eip_census();
-    void report_eip_census() const;
-#else
-    void start_eip_census() {}
-    void report_eip_census() const {}
-#endif
 
     void write_io(u16 port, u32 value, u8 width);
     bool gpu_memory_offset(u32 address, u32 width, bool framebuffer, u32 &offset) const;
     u32 ram_backing_address(u32 address) const;
-#if defined(XBOX_DIAG)
-    u64 gpu_access_ticks{};
-    struct gpu_access_timer {
-        core &board;
-        const u64 began;
-        explicit gpu_access_timer(core &b) : board(b), began(b.dynamic.host.counter ? b.dynamic.host.counter() : 0) {}
-        ~gpu_access_timer() { if (began) board.gpu_access_ticks += board.dynamic.host.counter() - began; }
-    };
-#else
-    struct gpu_access_timer {
-        explicit gpu_access_timer(core &) {}
-    };
-#endif
 private:
     bool io_described{};
     u8 *shared_ram{};
@@ -801,8 +675,5 @@ private:
     bool pci_write(u8 offset, u32 value, u32 mask);
     void interrupt_boundary();
     bool pm_decodes(u16 port, u8 width) const;
-#if XBOX_BOOT_DIAG
-    void record(event_kind kind, u32 address = 0, u32 value = 0, u8 width = 0);
-#endif
 };
 }

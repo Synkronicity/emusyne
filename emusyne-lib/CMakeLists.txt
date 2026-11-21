@@ -112,6 +112,7 @@ set(SOURCE_LIST
         "src/system/xbox/xbox_timing.cpp"
         "src/system/xbox/xbox_frame_stats.h"
         "src/system/xbox/xbox_frame_stats.cpp"
+        "src/system/xbox/xbox_diagnostics.h"
         "src/system/xbox/xbox_diagnostics.cpp"
         "src/system/xbox/xbox.h"
         "src/system/xbox/xbox_bus.h"

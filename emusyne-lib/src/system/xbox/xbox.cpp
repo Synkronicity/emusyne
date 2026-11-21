@@ -17,37 +17,6 @@
 #include <cstring>
 
 namespace XBOX {
-#if XBOX_BOOT_DIAG
-void boot_capture::append(boot_event event) {
-    if (size) {
-        auto &last = events[(dropped + size - 1) % capacity];
-        if (event.kind == event_kind::io_read && last.kind == event.kind &&
-            last.cs == event.cs && last.eip == event.eip &&
-            last.address == event.address && last.width == event.width && last.value == event.value) {
-            ++last.repeats;
-            return;
-        }
-    }
-    if (size == capacity) { events[dropped++ % capacity] = event; return; }
-    events[size++] = event;
-}
-
-void boot_capture::transmit(u8 byte) {
-    if (serial_size == serial.size()) ++serial_dropped;
-    else serial[serial_size++] = byte;
-}
-
-void core::record(event_kind kind, u32 address, u32 value, u8 width) {
-    capture.append({.cycle = cpu.diagnostic_instruction_ticks(), .eip = kind == event_kind::reset ? cpu.regs.EIP : cpu.diagnostic_instruction_eip(),
-        .address = address, .value = value, .cs = cpu.regs.CS, .width = width, .kind = kind});
-}
-
-void core::checkpoint(u32 id) {
-    capture.append({.cycle = cpu.cpu_clock(), .eip = cpu.regs.EIP,
-        .address = id, .cs = cpu.regs.CS, .kind = event_kind::checkpoint});
-}
-#endif
-
 core::core(const system_config &config) : ram(ram_size),
     serial_enabled(config.xbox_debug_serial) {
     kind = jsm::systems::XBOX;
@@ -107,7 +76,7 @@ core::core(const system_config &config) : ram(ram_size),
     };
     if (console_diagnostics)
         cpu.guest_exception = [](void *p, u8 vector, i32 err, u32 eip, u32 cr2) {
-            auto &g = static_cast<core *>(p)->guest_exceptions;
+            auto &g = static_cast<core *>(p)->diagnostics.guest_exceptions;
             if (vector == 7) { ++g.lazy_x87; return; }
             if (g.count < g.notes.size()) g.notes[g.count] = {static_cast<core *>(p)->frames, eip, cr2, err, vector};
             ++g.count;
@@ -175,9 +144,9 @@ core::core(const system_config &config) : ram(ram_size),
     cpu.set_pending_ram(&pending_cpu_begin, &pending_cpu_end, &pending_cpu_pages);
 #if defined(XBOX_DIAG)
     if (const char *v = test_env("XBOX_EIP_CENSUS"); v && std::strcmp(v, "0") != 0) {
-        eip_census.enabled = true;
-        eip_census.from_frame = std::strtoull(v, nullptr, 10);
-        eip_census.table.assign(static_cast<size_t>(1) << 16, {0, 0});
+        diagnostics.eip_census.enabled = true;
+        diagnostics.eip_census.from_frame = std::strtoull(v, nullptr, 10);
+        diagnostics.eip_census.table.assign(static_cast<size_t>(1) << 16, {0, 0});
     }
 #endif
     cpu.resolve_physical_context = this;
@@ -205,8 +174,8 @@ core::core(const system_config &config) : ram(ram_size),
     uart.tx_ctx = this;
     uart.tx_byte = [](void *p, u8 value) {
         auto &board = *static_cast<core *>(p);
-        board.capture.transmit(value);
-        board.record(event_kind::serial, 0, value, 1);
+        board.diagnostics.capture.transmit(value);
+        board.diagnostics.record(event_kind::serial, 0, value, 1);
     };
 #endif
     bind_gpu_port();
@@ -217,7 +186,7 @@ core::~core() {
     if (dynamic.host.release) dynamic.host.release(this);
     stop_apu_thread();
     release_machine_nvram();
-    report_eip_census();
+    diagnostics.report_eip_census();
     report_dsp_census();
     cpu.print_code_write_census(0);
     if (console_diagnostics) print_dynamic_census();
@@ -545,9 +514,9 @@ void core::reset() {
     usb_pci = {};
     for (auto &controller : usb) controller.reset();
     smbus.pci = {};
-    kernel_watch = {};
-    guest_exceptions = {};
-    stuck_watch = {};
+    diagnostics.kernel_watch = {};
+    diagnostics.guest_exceptions = {};
+    diagnostics.stuck_watch = {};
     ide_pci = {}; ata.reset(); ide_done_at = ide_done_cpu = 0; hdd_timing.reset(0); dvd_timing.reset(0);
     net_pci = {}; net.reset();
     pull_job_wait(~0u); // TEMP
@@ -579,8 +548,8 @@ void core::reset() {
     reset_control_request = false;
     acpi.reset();
 #if XBOX_BOOT_DIAG
-    capture = {};
-    record(event_kind::reset, 0xfffffff0);
+    diagnostics.capture = {};
+    diagnostics.record(event_kind::reset, 0xfffffff0);
 #endif
 }
 
@@ -610,7 +579,7 @@ void core::run_cycles(u64 count) {
         if (!(reason == 3 && cpu.has_native_code_write_ci_resume())) cpu.end_virtual_block();
         if (dynamic.slice_active) end_dynamic_slice(false);
 #if XBOX_BOOT_DIAG
-        record(event_kind::fault, reason);
+        diagnostics.record(event_kind::fault, reason);
 #endif
     }
     while (!stopped.valid && master_cycles < target) {
@@ -663,7 +632,7 @@ u32 core::diagnostic_step() {
     u32 cost;
     if (reason) {
         cost = reason == 1 ? cpu.finish_fault_step() : cpu.interrupted_step_cycles();
-        record(event_kind::fault, reason);
+        diagnostics.record(event_kind::fault, reason);
     } else cost = cpu.step();
     cpu_ticks += cost;
     master_cycles = std::max(master_cycles, cpu_clock.board_at(cpu_ticks));
@@ -916,7 +885,7 @@ u32 core::finish_frame() {
     if (dynamic.enabled) {
         run_cycles(frame_cycles);
         if (!stopped.valid) ++frames;
-        start_eip_census();
+        diagnostics.start_eip_census();
         if (!skip_frame_output && frontend_shows_renderer_display.load(std::memory_order_relaxed)) {
             picture_for(scanned_geometry());
         } else if (!skip_frame_output) {
@@ -928,8 +897,8 @@ u32 core::finish_frame() {
             const jsm::stall::scope timed("frame end (suspend, frame stats, watches)");
             dynamic_suspend();
             frame_stats.note_frame();
-            watch_kernel_launches();
-            watch_stuck_guest();
+            diagnostics.watch_kernel_launches();
+            diagnostics.watch_stuck_guest();
         }
         jsm::stall::left_frame();
         return display.active_draw_buffer;
@@ -938,7 +907,7 @@ u32 core::finish_frame() {
     run_cycles(frame_event_at - master_cycles);
     frame_event_at += frame_cycles;
     if (!stopped.valid) ++frames;
-    start_eip_census();
+    diagnostics.start_eip_census();
     if (!skip_frame_output) {
         const jsm::stall::scope timed("scan out");
         scan_out();
@@ -948,8 +917,8 @@ u32 core::finish_frame() {
         const jsm::stall::scope timed("frame end (suspend, frame stats, watches)");
         dynamic_suspend();
         frame_stats.note_frame();
-        watch_kernel_launches();
-        watch_stuck_guest();
+        diagnostics.watch_kernel_launches();
+        diagnostics.watch_stuck_guest();
     }
     jsm::stall::left_frame();
     return display.active_draw_buffer;

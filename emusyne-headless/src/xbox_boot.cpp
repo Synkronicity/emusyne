@@ -137,7 +137,7 @@ i32 payload(void *ptr) {
     if (c.steps) {
         for (u64 n = 0; n < c.budget && !c.board->stopped.valid && !c.board->cpu.halted; ++n) {
             if (n == 0 || c.board->cpu.regs.EIP == 0x9024c || c.board->cpu.regs.EIP == 0x40061d)
-                c.board->checkpoint(c.board->cpu.regs.EIP);
+                c.board->diagnostics.checkpoint(c.board->cpu.regs.EIP);
             c.board->diagnostic_step();
         }
     } else
@@ -179,12 +179,12 @@ void dump(const XBOX::core &b) {
         }
 #if XBOX_BOOT_DIAG
         std::printf("WAIT watch:");
-        for (u32 i = 0; i < b.wait_watch_count; ++i) std::printf(" v=%08x eip=%08x", b.wait_watch[i].value, b.wait_watch[i].eip);
+        for (u32 i = 0; i < b.diagnostics.wait_watch_count; ++i) std::printf(" v=%08x eip=%08x", b.diagnostics.wait_watch[i].value, b.diagnostics.wait_watch[i].eip);
         std::puts("");
         std::printf("GET watch:");
-        for (u32 i = 0; i < b.get_watch_count; ++i) std::printf(" v=%08x eip=%08x", b.get_watch[i].value, b.get_watch[i].eip);
+        for (u32 i = 0; i < b.diagnostics.get_watch_count; ++i) std::printf(" v=%08x eip=%08x", b.diagnostics.get_watch[i].value, b.diagnostics.get_watch[i].eip);
         std::puts("");
-        std::printf("IRQ counts: irq3=%u irq6=%u\n", b.irq3_count, b.irq6_count);
+        std::printf("IRQ counts: irq3=%u irq6=%u\n", b.diagnostics.irq3_count, b.diagnostics.irq6_count);
 #endif
     }
     {
@@ -220,12 +220,12 @@ void dump(const XBOX::core &b) {
         }
     }
 #if XBOX_BOOT_DIAG
-    for (u32 i = 0; i < b.gpu_write_count; ++i) {
-        const auto &w = b.gpu_writes[i];
+    for (u32 i = 0; i < b.diagnostics.gpu_write_count; ++i) {
+        const auto &w = b.diagnostics.gpu_writes[i];
         std::printf("GPU write offset=%06x value=%08x before-get/put=%08x/%08x state=%08x\n", w.offset, w.value, w.get, w.put, w.state);
     }
-    if (b.gpu_command_fault.valid) {
-        const auto &f = b.gpu_command_fault;
+    if (b.diagnostics.gpu_command_fault.valid) {
+        const auto &f = b.diagnostics.gpu_command_fault;
         std::printf("GPU command fault instance=%08x object=%08x limit=%08x frame=%08x address=%08x get/put=%08x/%08x word=%08x\n", f.instance, f.object, f.limit, f.frame, f.address, f.get, f.put, f.word);
     }
 #endif
@@ -416,9 +416,9 @@ void dump(const XBOX::core &b) {
         b.pit.chip.ch[0].out, b.pit.chip.ch[0].configured, b.cpu.apic_base.value, static_cast<unsigned long long>(b.pit.observed[0]));
 #if XBOX_BOOT_DIAG
     {
-        const u32 begin = b.recent_access_count > 256 ? b.recent_access_count - 256 : 0;
-        for (u32 i = begin; i < b.recent_access_count; ++i) {
-            const auto &a = b.recent_access[i & 255];
+        const u32 begin = b.diagnostics.recent_access_count > 256 ? b.diagnostics.recent_access_count - 256 : 0;
+        for (u32 i = begin; i < b.diagnostics.recent_access_count; ++i) {
+            const auto &a = b.diagnostics.recent_access[i & 255];
             const char kind = a.address >> 28 == 1 ? 'R' : a.address >> 28 == 2 ? 'I' : 'M';
             if (kind == 'R') std::printf("  IRQ%u vec=%02x eip=%08x\n", a.address & 15, a.value, a.eip);
             else std::printf("  %c %s %08x w=%u v=%08x eip=%08x\n", kind, a.write ? "W" : "R", a.address, a.width, a.value, a.eip);
@@ -611,7 +611,7 @@ if (b.smbus.encoder.registers != decltype(b.smbus.encoder.registers){}) {
     };
     context("current", b.cpu.segd[X86::SEG_CS].base + r.EIP - 64, 192);
     context("stack", b.cpu.segd[X86::SEG_SS].base + r.ESP, 64);
-    const auto &log = b.capture;
+    const auto &log = b.diagnostics.capture;
     for (size_t i = 0; i < log.size; ++i) {
         const auto &e = log.at(i);
         if (e.kind == XBOX::event_kind::fault && e.cs == r.CS)
@@ -2560,9 +2560,9 @@ i32 io_stop_payload(void *p) {
             b.master_cycles == b.cpu_clock.board_at(b.cpu_ticks) &&
             ((op & 2) ? b.stopped.value == (0x12345678 & mask) : cpu.regs.EAX == eax)
 #if XBOX_BOOT_DIAG
-            && b.stopped.eip == instruction && b.capture.size >= 2 &&
-            b.capture.at(b.capture.size - 1).eip == instruction &&
-            b.capture.at(b.capture.size - 1).cycle == before + 210
+            && b.stopped.eip == instruction && b.diagnostics.capture.size >= 2 &&
+            b.diagnostics.capture.at(b.diagnostics.capture.size - 1).eip == instruction &&
+            b.diagnostics.capture.at(b.diagnostics.capture.size - 1).cycle == before + 210
 #endif
             ;
         ++t.checks;
@@ -2633,8 +2633,8 @@ i32 self_test(bool chain, bool native) {
             for (u32 i = 0; i < 100; ++i) good &= b->ram_data()[0x2000 + i] == 0xa5;
             good &= b->ram_data()[0x2064] == 0;
 #if XBOX_BOOT_DIAG
-            good &= b->capture.serial_size == 3 && b->capture.serial[0] == 0x30 &&
-                b->capture.serial[1] == 0x30 && b->capture.serial[2] == 0;
+            good &= b->diagnostics.capture.serial_size == 3 && b->diagnostics.capture.serial[0] == 0x30 &&
+                b->diagnostics.capture.serial[1] == 0x30 && b->diagnostics.capture.serial[2] == 0;
 #endif
             good &= tsc == 183 * (100 + percent) / 100 && tsc_after == 396 * (100 + percent) / 100 &&
                 b->master_cycles == 438 * (100 + percent) && b->cpu.cpu_clock() == b->master_cycles &&

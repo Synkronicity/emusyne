@@ -83,7 +83,7 @@ bool LPC::irq_route_write(u8 offset, u32 value, u32 mask) {
 
 u8 LPC::acknowledge_irq() {
     const u8 line = pic[0].highest();
-    bus->count_irq(line);
+    bus->diagnostics.count_irq(line);
     if (line != 0xff) bus->dynamic.interrupt_taken(bus->dynamic.cpu_cycles, core::cpu_tick_hz);
     u8 vector = pic[0].ack();
     if (line == 2) {
@@ -91,7 +91,7 @@ u8 LPC::acknowledge_irq() {
         // Slave INT drops during acknowledge, then may reassert for a higher request or AEOI.
         pic[0].raise(2, false);
     }
-    bus->access_trace(0x10000000 | static_cast<u32>(line), vector, 1, false);
+    bus->diagnostics.access_trace(0x10000000 | static_cast<u32>(line), vector, 1, false, bus->cpu.regs.EIP);
     update_intr();
     return vector;
 }

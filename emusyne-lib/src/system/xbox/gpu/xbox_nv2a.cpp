@@ -145,7 +145,7 @@ void core::bind_gpu_port() {
         }
     };
     p.command_fault = [](void *b, const NVxx::pusher_fault &f) {
-        auto &fault = static_cast<core *>(b)->gpu_command_fault;
+        auto &fault = static_cast<core *>(b)->diagnostics.gpu_command_fault;
         if (!fault.valid) fault = {f.instance, f.object, f.limit, f.frame, f.address, f.get, f.put, f.word, true};
     };
 #endif
@@ -590,54 +590,6 @@ bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::cor
     gpu.settle_reports(physical, static_cast<u64>(physical) + bytes, reports);
     return true;
 }
-#if defined(XBOX_DIAG)
-void core::start_eip_census() {
-    if (eip_census.enabled && !eip_census.started && frames >= eip_census.from_frame) [[unlikely]] {
-        eip_census.started = true;
-        eip_census.start = cpu.native_debug();
-        eip_census.start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()) .count();
-    }
-}
-
-void core::report_eip_census() const {
-    if (eip_census.enabled) {
-        auto rows = eip_census.table;
-        std::erase_if(rows, [](const auto &e) { return !e.second; });
-        std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-        u64 total = 0;
-        for (const auto &e : rows) total += e.second;
-        fprintf(stderr, "[xbox-eip] %llu samples, %zu blocks (0: board C, 1: other generated code)\n", static_cast<unsigned long long>(total), rows.size());
-        size_t top = 40;
-        if (const char *v = test_env("XBOX_EIP_CENSUS_TOP")) top = std::strtoull(v, nullptr, 10);
-        if (!top) top = rows.size();
-        for (size_t n = 0; n < rows.size() && n < top; ++n)
-            fprintf(stderr, "[xbox-eip]   %08x %6.2f%% %llu\n", rows[n].first, 100.0 * rows[n].second / total, static_cast<unsigned long long>(rows[n].second));
-        if (eip_census.started) {
-            const auto now = cpu.native_debug(), &was = eip_census.start;
-            const f64 s = (std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()) .count() - eip_census.start_ns) / 1e9;
-            const auto rate = [&](u64 a, u64 b) { return s > 0 ? static_cast<f64>(a - b) / s : 0.0; };
-            fprintf(stderr, "[xbox-eip] x86 tier over %.1f s: entries native %.0f/s ci %.0f/s, compiles %.0f/s, "
-                "ci-resumes %.0f/s, guard->sibling %.0f/s, guard->rebound %.0f/s, guard->copied %.0f/s, boundary calls %.0f/s, "
-                "service calls %.0f/s, yield exits %.0f/s, fpu demotions %.0f/s\n", s,
-                rate(now.entries_native, was.entries_native), rate(now.entries_ci, was.entries_ci),
-                rate(now.compiles, was.compiles), rate(now.indexed_ci_resumes, was.indexed_ci_resumes),
-                rate(now.guard_sibling_jumps, was.guard_sibling_jumps),
-                rate(now.guard_rebound_resumes, was.guard_rebound_resumes),
-                rate(now.guard_copied_resumes, was.guard_copied_resumes),
-                rate(now.boundary_calls, was.boundary_calls), rate(now.service_calls, was.service_calls),
-                rate(now.resolver_yield_exits, was.resolver_yield_exits),
-                rate(now.fpu_demotions, was.fpu_demotions));
-            fprintf(stderr, "[xbox-eip] sse over %.1f s: v128 cells compiled %llu, runs compiled %llu (%llu cells), "
-                "run fallbacks %.0f/s, exact promotions %llu\n", s, static_cast<unsigned long long>(now.v128_cells - was.v128_cells),
-                static_cast<unsigned long long>(now.sse_runs - was.sse_runs), static_cast<unsigned long long>(now.sse_run_cells - was.sse_run_cells),
-                rate(now.sse_run_fallbacks, was.sse_run_fallbacks),
-                static_cast<unsigned long long>(now.sse_exact_promotions - was.sse_exact_promotions));
-        }
-    }
-}
-#endif
 void core::scan_out() {
     const auto s = scanned_geometry();
     auto &display = pios.display.display;
@@ -724,7 +676,7 @@ void core::scan_ram(const NVxx::scanout_geometry &s, u32 *out, u32 stride, u32 w
 }
 
 bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
-    gpu_access_timer timer{*this};
+    DIAGNOSTICS::gpu_access_timer timer{diagnostics, dynamic.host.counter};
     advance_gpu(now());
     if (pull_job_busy()) { // TEMP
         if (offset == 0x800044 && width == 4 && pull_job_free_get(value)) return true;
@@ -738,7 +690,7 @@ bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
         pull_job_set_stop(); // TEMP
         const bool ok = gpu.read(offset, width, value);
         pull_job_clear_stop(); // TEMP
-        if (ok && offset == 0x800044) get_watch_record(value);
+        if (ok && offset == 0x800044) diagnostics.get_watch_record(value, cpu.regs.EIP);
         if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post(); // TEMP
         return ok;
     }
@@ -749,7 +701,7 @@ bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
 }
 
 bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
-    gpu_access_timer timer{*this};
+    DIAGNOSTICS::gpu_access_timer timer{diagnostics, dynamic.host.counter};
     const u64 now = this->now();
     advance_gpu(now);
     if (pull_job_busy()) { // TEMP
@@ -761,8 +713,8 @@ bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
         return gpu_instance_write(offset - NVxx::regs::PRAMIN, width, value);
     if (!config_window(offset)) {
 #if XBOX_BOOT_DIAG
-        if (((offset >= 0x3200 && offset < 0x3300) || offset >= NVxx::regs::NV_USER) && gpu_write_count < gpu_writes.size())
-            gpu_writes[gpu_write_count++] = {offset, value, gpu.pfifo.cache.dma_get, gpu.pfifo.cache.dma_put, gpu.pfifo.cache.dma_state};
+        if (((offset >= 0x3200 && offset < 0x3300) || offset >= NVxx::regs::NV_USER) && diagnostics.gpu_write_count < diagnostics.gpu_writes.size())
+            diagnostics.gpu_writes[diagnostics.gpu_write_count++] = {offset, value, gpu.pfifo.cache.dma_get, gpu.pfifo.cache.dma_put, gpu.pfifo.cache.dma_state};
 #endif
         const u32 protection = gpu.pfb.protection;
         pull_job_set_stop(); // TEMP

@@ -47,7 +47,7 @@ work_counts FRAME_STATS::take_work_counts() const {
     w.render_busy_ns = r.render_busy_ns.load(std::memory_order_relaxed);
     w.queue_wait_ns = r.queue_wait_ns.load(std::memory_order_relaxed);
 #if defined(XBOX_DIAG)
-    w.gpu_access_ticks = bus->gpu_access_ticks;
+    w.gpu_access_ticks = bus->diagnostics.gpu_access_ticks;
 #endif
     w.apu_wait_ticks = bus->apu_thread.lock_ticks + bus->apu_thread.sync_ticks;
     w.serve_ns = bus->dynamic.serve_total;
