@@ -5,7 +5,7 @@
 #include <functional>
 #include <memory>
 #include <vector>
-#include "render/dc_gpu_renderer_vk.h"
+#include "render/dc_renderer_vk.h"
 #include "render/vk_context.h"
 #include "system/dreamcast/holly/dc_holly.h"
 

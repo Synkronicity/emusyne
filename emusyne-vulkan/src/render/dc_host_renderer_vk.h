@@ -9,7 +9,7 @@
 #include <mutex>
 #include <vector>
 #include "component/gpu/coherence/host_copies.h"
-#include "render/dc_gpu_renderer_vk.h"
+#include "render/dc_renderer_vk.h"
 #include "render/host_display.h"
 #include "render/render_worker.h"
 

@@ -170,12 +170,12 @@ set(EMUSYNE_VULKAN_SOURCES
 emusyne_core_selected(_dreamcast_renderer dreamcast)
 if(_dreamcast_renderer)
     list(APPEND EMUSYNE_VULKAN_SOURCES
-        src/render/dc_gpu_renderer_vk.cpp
-        src/render/dc_gpu_textures_vk.cpp
-        src/render/dc_gpu_draw_vk.cpp
-        src/render/dc_gpu_framebuffer_vk.cpp
-        src/render/dc_gpu_display_vk.cpp
-        src/render/dc_gpu_renderer_vk.h
+        src/render/dc_renderer_vk.cpp
+        src/render/dc_renderer_textures_vk.cpp
+        src/render/dc_renderer_draw_vk.cpp
+        src/render/dc_renderer_framebuffer_vk.cpp
+        src/render/dc_renderer_display_vk.cpp
+        src/render/dc_renderer_vk.h
         src/render/dc_host_renderer_vk.cpp
         src/render/dc_host_renderer_vk.h)
 endif()

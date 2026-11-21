@@ -49,12 +49,12 @@ SCOPES = {
         "emusyne-lib/src/helpers/sys_interface.h",
     ],
     "dc-renderer": [
-        "emusyne-vulkan/src/render/dc_gpu_renderer_vk.cpp",
-        "emusyne-vulkan/src/render/dc_gpu_renderer_vk.h",
-        "emusyne-vulkan/src/render/dc_gpu_renderer_vk_internal.h",
-        "emusyne-vulkan/src/render/dc_gpu_textures_vk.cpp",
-        "emusyne-vulkan/src/render/dc_gpu_draw_vk.cpp",
-        "emusyne-vulkan/src/render/dc_gpu_framebuffer_vk.cpp",
+        "emusyne-vulkan/src/render/dc_renderer_vk.cpp",
+        "emusyne-vulkan/src/render/dc_renderer_vk.h",
+        "emusyne-vulkan/src/render/dc_renderer_vk_internal.h",
+        "emusyne-vulkan/src/render/dc_renderer_textures_vk.cpp",
+        "emusyne-vulkan/src/render/dc_renderer_draw_vk.cpp",
+        "emusyne-vulkan/src/render/dc_renderer_framebuffer_vk.cpp",
         "emusyne-vulkan/src/render/shaders/dc_shading.glsl",
         "emusyne-vulkan/src/render/shaders/dc_fragment_state.inc",
         *["emusyne-vulkan/src/render/shaders/" + name for name in (

@@ -1,4 +1,4 @@
-#include "render/dc_gpu_renderer_vk_internal.h"
+#include "render/dc_renderer_vk_internal.h"
 #include "helpers/test_env.h"
 
 #ifdef JSM_VULKAN

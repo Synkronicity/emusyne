@@ -1,4 +1,4 @@
-#include "render/dc_gpu_renderer_vk_internal.h"
+#include "render/dc_renderer_vk_internal.h"
 
 #ifdef JSM_VULKAN
 void dc_gpu_renderer::read_color_rect(u32 w, u32 h, u32 *out) {

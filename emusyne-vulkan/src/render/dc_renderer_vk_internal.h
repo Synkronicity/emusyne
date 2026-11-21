@@ -1,5 +1,5 @@
 #pragma once
-#include "render/dc_gpu_renderer_vk.h"
+#include "render/dc_renderer_vk.h"
 
 #ifdef JSM_VULKAN
 #include <cstdio>
