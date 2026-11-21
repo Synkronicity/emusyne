@@ -141,7 +141,8 @@ void G2_DMA_channel::write_reg(u32 addr, u8 sz, u64 val, bool *success) {
         case 0x10: io.TSEL.u = val & 7; try_run(); return;
         case 0x14:
             io.EN = val & 1;
-            try_run(); return;
+            try_run();
+            return;
         case 0x18: io.ST = val & 1; try_run(); return;
         case 0x1C: write_suspend(val); return;
     }
@@ -173,7 +174,10 @@ u64 G2_DMA_channel::read_reg(u32 addr, u8 sz, bool *success)
         case 0x18:
             if (num == 0) {
                 bool irq_pending = (bus->sb.io.SB_ISTNRM.u >> 15) & 1;
-                if (irq_pending && !adst_irq_latch) { adst_irq_latch = true; return 1; }
+                if (irq_pending && !adst_irq_latch) {
+                    adst_irq_latch = true;
+                    return 1;
+                }
                 adst_irq_latch = false;
             }
             return transfer_32.still_sch;

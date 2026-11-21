@@ -141,7 +141,7 @@ u64 core::read_io_g2(u32 addr, u8 sz, bool *success) {
 }
 
 void core::write_io_g2(u32 addr, u8 sz, u64 val, bool *success) {
-    g2.write_io(addr, sz, val, success); ;
+    g2.write_io(addr, sz, val, success);
 }
 
 static void aica_irq(void *ptr, bool is_true) {

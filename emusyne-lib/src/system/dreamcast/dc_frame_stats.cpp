@@ -17,29 +17,46 @@ void core::log_frame_ram()
         static u64 fr = 0;
         if (fr == static_cast<u64>(DC_DUMPRAM)) {
             FILE *f = fopen("dc_ramdump.bin", "wb");
-            if (f) { const u8 *rb = static_cast<const u8 *>(cpu.ram_base);
+            if (f) {
+                const u8 *rb = static_cast<const u8 *>(cpu.ram_base);
                 fwrite(rb, 1, 0x1000000u, f);
-                fclose(f); fprintf(stderr, "[dumpram] wrote 16MB logical RAM at frame %llu\n", (unsigned long long)fr); }
+                fclose(f);
+                fprintf(stderr, "[dumpram] wrote 16MB logical RAM at frame %llu\n", (unsigned long long)fr);
+            }
         }
         fr++;
     }
 #endif
 #if DC_HASHLOG || DC_HASHCHK
     {
-        static FILE *hf = nullptr; static bool done = false; static u64 frame = 0;
-        if (!hf && !done) { hf = fopen("dc_hashlog.bin", DC_HASHLOG ? "wb" : "rb"); if (!hf) done = true; }
+        static FILE *hf = nullptr;
+        static bool done = false;
+        static u64 frame = 0;
+        if (!hf && !done) {
+            hf = fopen("dc_hashlog.bin", DC_HASHLOG ? "wb" : "rb");
+            if (!hf) done = true;
+        }
         if (hf) {
             const u8 *rb = static_cast<const u8 *>(cpu.ram_base);
             u64 h = 1469598103934665603ull;
-            for (u32 i = 0; i < 0x1000000u; i++) { h ^= rb[i]; h *= 1099511628211ull; }
+            for (u32 i = 0; i < 0x1000000u; i++) {
+                h ^= rb[i];
+                h *= 1099511628211ull;
+            }
 #if DC_HASHLOG
             fwrite(&h, 8, 1, hf);
 #else
-            u64 ref = 0; if (fread(&ref, 8, 1, hf) != 1) { done = true; fclose(hf); hf = nullptr; }
-            else if (ref != h) {
+            u64 ref = 0;
+            if (fread(&ref, 8, 1, hf) != 1) {
+                done = true;
+                fclose(hf);
+                hf = nullptr;
+            } else if (ref != h) {
                 fprintf(stderr, "[hashchk] *** DIVERGENCE at frame %llu: ref=%016llx got=%016llx\n",
                         (unsigned long long)frame, (unsigned long long)ref, (unsigned long long)h);
-                done = true; fclose(hf); hf = nullptr;
+                done = true;
+                fclose(hf);
+                hf = nullptr;
             }
 #endif
             frame++;
@@ -58,7 +75,10 @@ void core::frame_stats(u64 dbg_sh4_before, u64 dbg_arm_before)
     static u64 acc_sh4 = 0, acc_arm = 0, acc_bud = 0;
     static u32 fcnt = 0;
     static auto t0 = std::chrono::steady_clock::now();
-    acc_sh4 += sh4_exec; acc_arm += arm_exec; acc_bud += sh4_budget; fcnt++;
+    acc_sh4 += sh4_exec;
+    acc_arm += arm_exec;
+    acc_bud += sh4_budget;
+    fcnt++;
     auto now = std::chrono::steady_clock::now();
     f64 el = std::chrono::duration<f64>(now - t0).count();
     if (el >= 1.0) {
@@ -115,30 +135,45 @@ void core::frame_stats(u64 dbg_sh4_before, u64 dbg_arm_before)
 #if DC_JIT_STATS
         {
             static FILE *sf = nullptr;
-            if (!sf) { sf = fopen("emusyne_jit_stats.txt", "w");
-                if (sf) { fprintf(sf, "# emusyne async-JIT compile-backlog stats -- one line/sec.\n"
+            if (!sf) {
+                sf = fopen("emusyne_jit_stats.txt", "w");
+                if (sf) {
+                    fprintf(sf, "# emusyne async-JIT compile-backlog stats -- one line/sec.\n"
                                       "# nat%%=native-dispatch share; disp/s=nat+cached; enq/s,comp/s=jobs queued/compiled;\n"
                                       "# ranpend/s=ran-cached-because-compile-in-flight; qdepth=cur/peak; ctime=worker compile ms avg/max\n");
-                          fflush(sf); } }
+                    fflush(sf);
+                }
+            }
             u64 nd = cpu.st_native_disp, cd = cpu.st_cached_disp, tot = nd + cd;
             f64 natpct = tot ? 100.0 * static_cast<f64>(nd) / static_cast<f64>(tot) : 0.0;
             static u64 comp_prev = 0, cns_prev = 0;
-            u64 comp_now = cpu.async_jit.compiled(); u64 comp_win = comp_now - comp_prev; comp_prev = comp_now;
-            u64 cns_now = cpu.async_jit.compile_ns_total(); u64 cns_win = cns_now - cns_prev; cns_prev = cns_now;
-            size_t qcur = cpu.async_jit.depth(); size_t qpk = cpu.async_jit.take_peak();
+            u64 comp_now = cpu.async_jit.compiled();
+            u64 comp_win = comp_now - comp_prev;
+            comp_prev = comp_now;
+            u64 cns_now = cpu.async_jit.compile_ns_total();
+            u64 cns_win = cns_now - cns_prev;
+            cns_prev = cns_now;
+            size_t qcur = cpu.async_jit.depth();
+            size_t qpk = cpu.async_jit.take_peak();
             f64 cavg = comp_win ? static_cast<f64>(cns_win) / static_cast<f64>(comp_win) / 1e6 : 0.0;
             f64 cmax = static_cast<f64>(cpu.async_jit.take_compile_ns_max()) / 1e6;
-            static f64 t_acc = 0.0; t_acc += el;
+            static f64 t_acc = 0.0;
+            t_acc += el;
             char line[256];
             snprintf(line, sizeof line, "%5.0f  nat=%5.1f%%  disp/s=%.0f(%.0f+%.0f)  enq/s=%.0f  comp/s=%.0f  ranpend/s=%.0f  qdepth=%zu/%zu  ctime=%.2f/%.2fms\n",
                      t_acc, natpct, static_cast<f64>(tot) / el, static_cast<f64>(nd) / el, static_cast<f64>(cd) / el,
                      static_cast<f64>(cpu.st_enq) / el, static_cast<f64>(comp_win) / el, static_cast<f64>(cpu.st_ran_pending) / el, qcur, qpk, cavg, cmax);
             printf("[jitstats] %s", line);
-            if (sf) { fputs(line, sf); fflush(sf); }
+            if (sf) {
+                fputs(line, sf);
+                fflush(sf);
+            }
             cpu.st_native_disp = cpu.st_cached_disp = cpu.st_enq = cpu.st_ran_pending = 0;
         }
 #endif
-        acc_sh4 = acc_arm = acc_bud = 0; fcnt = 0; t0 = now;
+        acc_sh4 = acc_arm = acc_bud = 0;
+        fcnt = 0;
+        t0 = now;
     }
 }
 #endif

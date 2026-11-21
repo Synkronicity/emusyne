@@ -79,12 +79,28 @@ static void wf_draw_line(u32 *outbuf, i32 out_width, i32 out_height, i32 x0, i32
         if (c0 & c1) return;
         i32 c = c0 ? c0 : c1, x = 0, y = 0;
         i64 X0 = x0, Y0 = y0, X1 = x1, Y1 = y1;
-        if (c & 8) { x = static_cast<i32>(X0 + (X1 - X0) * (ymax - Y0) / (Y1 - Y0)); y = ymax; }
-        else if (c & 4) { x = static_cast<i32>(X0 - (X1 - X0) * Y0 / (Y1 - Y0)); y = 0; }
-        else if (c & 2) { y = static_cast<i32>(Y0 + (Y1 - Y0) * (xmax - X0) / (X1 - X0)); x = xmax; }
-        else { y = static_cast<i32>(Y0 - (Y1 - Y0) * X0 / (X1 - X0)); x = 0; }
-        if (c == c0) { x0 = x; y0 = y; c0 = code(x0, y0); }
-        else { x1 = x; y1 = y; c1 = code(x1, y1); }
+        if (c & 8) {
+            x = static_cast<i32>(X0 + (X1 - X0) * (ymax - Y0) / (Y1 - Y0));
+            y = ymax;
+        } else if (c & 4) {
+            x = static_cast<i32>(X0 - (X1 - X0) * Y0 / (Y1 - Y0));
+            y = 0;
+        } else if (c & 2) {
+            y = static_cast<i32>(Y0 + (Y1 - Y0) * (xmax - X0) / (X1 - X0));
+            x = xmax;
+        } else {
+            y = static_cast<i32>(Y0 - (Y1 - Y0) * X0 / (X1 - X0));
+            x = 0;
+        }
+        if (c == c0) {
+            x0 = x;
+            y0 = y;
+            c0 = code(x0, y0);
+        } else {
+            x1 = x;
+            y1 = y;
+            c1 = code(x1, y1);
+        }
     }
     i32 dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     i32 dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
@@ -93,8 +109,14 @@ static void wf_draw_line(u32 *outbuf, i32 out_width, i32 out_height, i32 x0, i32
         if ((x0 >= 0) && (y0 >= 0) && (x0 < out_width) && (y0 < out_height)) outbuf[(out_width * y0) + x0] = color;
         if (x0 == x1 && y0 == y1) break;
         e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
     }
 }
 
@@ -120,10 +142,12 @@ static void render_image_view_texture(debugger_interface *dbgr, debugger_view *d
         auto &rd = th->holly.render_dbg;
         if (rd.has_sel && rd.sel_poly.pcw.texture) {
             auto &p = rd.sel_poly;
-            dview->options[0].textbox.clear(); dview->options[0].textbox.sprintf("%x", p.tcw.normal.tex_addr << 3);
+            dview->options[0].textbox.clear();
+            dview->options[0].textbox.sprintf("%x", p.tcw.normal.tex_addr << 3);
             dview->options[1].combobox.value = 8u << p.tsp_word.tex_u_size;
             dview->options[2].combobox.value = 8u << p.tsp_word.tex_v_size;
-            u32 pf = p.tcw.normal.pixel_format; bool pal = (pf == 5 || pf == 6);
+            u32 pf = p.tcw.normal.pixel_format;
+            bool pal = (pf == 5 || pf == 6);
             dview->options[3].radiogroup.value = pf;
             dview->options[4].checkbox.value = pal ? 1 : (p.tcw.normal.scan_order == 0);
             if (dview->options.size() > 7) dview->options[7].checkbox.value = p.tcw.normal.vq_compressed;
@@ -138,22 +162,41 @@ static void render_image_view_texture(debugger_interface *dbgr, debugger_view *d
     bool twid = dview->options[4].checkbox.value != 0;
     bool show_a = dview->options[5].checkbox.value != 0;
     bool vq = dview->options.size() > 7 && dview->options[7].checkbox.value != 0;
-    if (w < 8) w = 8; if (w > iv->width) w = iv->width;
-    if (h < 8) h = 8; if (h > iv->height) h = iv->height;
+    if (w < 8) w = 8;
+    if (w > iv->width) w = iv->width;
+    if (h < 8) h = 8;
+    if (h > iv->height) h = iv->height;
 
     u32 pal = dview->options.size() > 8 ? dview->options[8].combobox.value : 0;
     auto &H = th->holly;
-    u32 s_base = H.tex_base, s_w = H.tex_w, s_h = H.tex_h, s_fmt = H.tex_fmt, s_pal = H.tex_pal; bool s_tw = H.tex_twiddled, s_vq = H.tex_vq;
-    H.tex_base = addr; H.tex_w = w; H.tex_h = h; H.tex_fmt = fmt; H.tex_twiddled = twid; H.tex_vq = vq; H.tex_pal = pal;
-    auto q = [](f32 f) { i32 v = static_cast<i32>(f * 255.0f + 0.5f); return static_cast<u32>(v < 0 ? 0 : v > 255 ? 255 : v); };
+    u32 s_base = H.tex_base, s_w = H.tex_w, s_h = H.tex_h, s_fmt = H.tex_fmt, s_pal = H.tex_pal;
+    bool s_tw = H.tex_twiddled, s_vq = H.tex_vq;
+    H.tex_base = addr;
+    H.tex_w = w;
+    H.tex_h = h;
+    H.tex_fmt = fmt;
+    H.tex_twiddled = twid;
+    H.tex_vq = vq;
+    H.tex_pal = pal;
+    auto q = [](f32 f) {
+        i32 v = static_cast<i32>(f * 255.0f + 0.5f);
+        return static_cast<u32>(v < 0 ? 0 : v > 255 ? 255 : v);
+    };
     for (u32 y = 0; y < h; y++)
         for (u32 x = 0; x < w; x++) {
-            f32 c[4]; H.sample_texture<false>(static_cast<i32>(x), static_cast<i32>(y), c);
+            f32 c[4];
+            H.sample_texture<false>(static_cast<i32>(x), static_cast<i32>(y), c);
             u32 A = q(c[0]), R = q(c[1]), G = q(c[2]), B = q(c[3]);
             outbuf[y * out_width + x] = show_a ? (0xFF000000u | (A << 16) | (A << 8) | A)
                                               : (0xFF000000u | (B << 16) | (G << 8) | R);
         }
-    H.tex_base = s_base; H.tex_w = s_w; H.tex_h = s_h; H.tex_fmt = s_fmt; H.tex_twiddled = s_tw; H.tex_vq = s_vq; H.tex_pal = s_pal;
+    H.tex_base = s_base;
+    H.tex_w = s_w;
+    H.tex_h = s_h;
+    H.tex_fmt = s_fmt;
+    H.tex_twiddled = s_tw;
+    H.tex_vq = s_vq;
+    H.tex_pal = s_pal;
 }
 
 static void setup_image_view_texture(core *th, debugger_interface *dbgr) {
@@ -179,20 +222,32 @@ static void setup_image_view_texture(core *th, debugger_interface *dbgr) {
 
     char buf[8];
     auto &wcb = debugger_widgets_add_combobox(dview->options, "W", 256, 0).combobox;
-    for (u32 s = 8; s <= 1024; s <<= 1) { snprintf(buf, sizeof(buf), "%u", s); wcb.add_item(buf, s); }
+    for (u32 s = 8; s <= 1024; s <<= 1) {
+        snprintf(buf, sizeof(buf), "%u", s);
+        wcb.add_item(buf, s);
+    }
     auto &hcb = debugger_widgets_add_combobox(dview->options, "H", 512, 1).combobox;
-    for (u32 s = 8; s <= 1024; s <<= 1) { snprintf(buf, sizeof(buf), "%u", s); hcb.add_item(buf, s); }
+    for (u32 s = 8; s <= 1024; s <<= 1) {
+        snprintf(buf, sizeof(buf), "%u", s);
+        hcb.add_item(buf, s);
+    }
 
     auto &frg = debugger_widgets_add_radiogroup(dview->options, "Format", 1, 2, 0).radiogroup;
-    frg.add_button("1555", 0, 1); frg.add_button("565", 1, 1); frg.add_button("4444", 2, 1);
-    frg.add_button("Pal4", 5, 1); frg.add_button("Pal8", 6, 1);
+    frg.add_button("1555", 0, 1);
+    frg.add_button("565", 1, 1);
+    frg.add_button("4444", 2, 1);
+    frg.add_button("Pal4", 5, 1);
+    frg.add_button("Pal8", 6, 1);
 
     debugger_widgets_add_checkbox(dview->options, "Twiddled", 1, 0, 0);
     debugger_widgets_add_checkbox(dview->options, "Alpha", 1, 0, 0);
     debugger_widgets_add_checkbox(dview->options, "Link to Render Inspector", 1, 1, 0);
     debugger_widgets_add_checkbox(dview->options, "VQ", 1, 0, 0);
     auto &pcb = debugger_widgets_add_combobox(dview->options, "Pal", 0, 1).combobox;
-    for (u32 s = 0; s < 64; s++) { snprintf(buf, sizeof(buf), "%u", s); pcb.add_item(buf, s); }
+    for (u32 s = 0; s < 64; s++) {
+        snprintf(buf, sizeof(buf), "%u", s);
+        pcb.add_item(buf, s);
+    }
 }
 
 static const char *rd_col_names[4] = {"Packed", "Floating", "Intensity1", "Intensity2"};
@@ -233,13 +288,19 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         bool changed = false;
         if (dview->options.size() > RD_PREV_PASS && dview->options[RD_PREV_PASS].button.value) {
             if (th->holly.inspect_pass_sel > 0) th->holly.inspect_pass_sel--;
-            dview->options[RD_PREV_PASS].button.value = 0; changed = true;
+            dview->options[RD_PREV_PASS].button.value = 0;
+            changed = true;
         }
         if (dview->options.size() > RD_NEXT_PASS && dview->options[RD_NEXT_PASS].button.value) {
             if (npass && th->holly.inspect_pass_sel + 1 < npass) th->holly.inspect_pass_sel++;
-            dview->options[RD_NEXT_PASS].button.value = 0; changed = true;
+            dview->options[RD_NEXT_PASS].button.value = 0;
+            changed = true;
         }
-        if (changed) { th->holly.inspect_gen++; rd.sel_snap = -1; rd.has_sel = false; }
+        if (changed) {
+            th->holly.inspect_gen++;
+            rd.sel_snap = -1;
+            rd.has_sel = false;
+        }
     }
 
     {
@@ -247,7 +308,10 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         const u32 n = static_cast<u32>(th->holly.inspect_history.size());
         u32 off = th->holly.inspect_history_offset, was = off;
         auto pressed = [&](size_t idx) {
-            if (dview->options.size() > idx && dview->options[idx].button.value) { dview->options[idx].button.value = 0; return true; }
+            if (dview->options.size() > idx && dview->options[idx].button.value) {
+                dview->options[idx].button.value = 0;
+                return true;
+            }
             return false;
         };
         if (n) {
@@ -258,16 +322,24 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
             if (pressed(RD_NEWER10)) off = off > 10 ? off - 10 : 0;
             if (off > n - 1) off = n - 1;
         }
-        if (pressed(RD_LIVE)) { off = 0; th->holly.inspect_hold = false; }
+        if (pressed(RD_LIVE)) {
+            off = 0;
+            th->holly.inspect_hold = false;
+        }
         th->holly.inspect_history_offset = off;
-        if (off != was) { th->holly.inspect_gen++; rd.sel_snap = -1; rd.has_sel = false; }
+        if (off != was) {
+            th->holly.inspect_gen++;
+            rd.sel_snap = -1;
+            rd.has_sel = false;
+        }
     }
 
     static std::vector<u32> sw_scratch(640 * 480);
     static u64 last_seq = ~1ull, last_gen = ~1ull;
     if (th->holly.hw_snap.seq != last_seq || th->holly.inspect_gen != last_gen) {
         th->holly.render_inspect(sw_scratch.data());
-        last_seq = th->holly.hw_snap.seq; last_gen = th->holly.inspect_gen;
+        last_seq = th->holly.hw_snap.seq;
+        last_gen = th->holly.inspect_gen;
     }
     auto &cap = rd.buf[rd.rbuf];
 
@@ -287,8 +359,10 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
     i32 vox = 0, voy = 0;
     if (zoom) {
         i32 winW = 640 / Z, winH = 480 / Z, cx = over ? mx : 320, cy = over ? my : 240;
-        vox = cx * (Z - 1) / Z; vox = vox < 0 ? 0 : (vox > 640 - winW ? 640 - winW : vox);
-        voy = cy * (Z - 1) / Z; voy = voy < 0 ? 0 : (voy > 480 - winH ? 480 - winH : voy);
+        vox = cx * (Z - 1) / Z;
+        vox = vox < 0 ? 0 : (vox > 640 - winW ? 640 - winW : vox);
+        voy = cy * (Z - 1) / Z;
+        voy = voy < 0 ? 0 : (voy > 480 - winH ? 480 - winH : voy);
     }
     auto WL = [&](f32 ax, f32 ay, f32 bx, f32 by, u32 col) {
         wf_draw_line(outbuf, out_width, 480, static_cast<i32>(lroundf((ax - vox) * Z)), static_cast<i32>(lroundf((ay - voy) * Z)),
@@ -301,7 +375,8 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         f32 inv = 255.0f / mxv;
         for (i32 oy = 0; oy < 480; oy++) for (i32 ox = 0; ox < 640; ox++) {
             i32 sx = vox + ox / Z, sy = voy + oy / Z;
-            i32 g = static_cast<i32>(th->holly.depth_buf[sy * 640 + sx] * inv); g = g < 0 ? 0 : g > 255 ? 255 : g;
+            i32 g = static_cast<i32>(th->holly.depth_buf[sy * 640 + sx] * inv);
+            g = g < 0 ? 0 : g > 255 ? 255 : g;
             outbuf[oy * out_width + ox] = 0xFF000000u | (static_cast<u32>(g) << 16) | (static_cast<u32>(g) << 8) | static_cast<u32>(g);
         }
     } else if (sw_on) {
@@ -318,13 +393,15 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
             if (k < cap.snap_list.size() && cap.snap_list[k] < 6 && !show_list[cap.snap_list[k]]) continue;
             auto &p = cap.snap[k];
             for (u32 i = 0; i < p.num_vtx; i++) {
-                auto &a = p.vtx[i]; auto &b = p.vtx[(i + 1) % p.num_vtx];
+                auto &a = p.vtx[i];
+                auto &b = p.vtx[(i + 1) % p.num_vtx];
                 WL(a.x, a.y, b.x, b.y, wfcol);
             }
         }
     }
 
-    rd.hover_x = mx; rd.hover_y = my;
+    rd.hover_x = mx;
+    rd.hover_y = my;
     if (over) {
         i32 cox = (mx - vox) * Z, coy = (my - voy) * Z;
         for (i32 dy = 0; dy < Z; dy++) for (i32 dx = 0; dx < Z; dx++) {
@@ -333,28 +410,42 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         }
     }
 
-    HOLLY::POLY *hover = nullptr; u8 hover_list = 0; i32 hover_idx = -1;
+    HOLLY::POLY *hover = nullptr;
+    u8 hover_list = 0;
+    i32 hover_idx = -1;
     if (over) {
         if (pick == 0) {
             i32 idx = (cap.pixel.size() == 640u * 480u) ? cap.pixel[my * 640 + mx] : -1;
-            if (idx >= 0 && idx < static_cast<i32>(cap.snap.size()) && (cap.snap_list[idx] >= 6 || show_list[cap.snap_list[idx]]))
-                { hover = &cap.snap[idx]; hover_list = cap.snap_list[idx]; hover_idx = idx; }
+            if (idx >= 0 && idx < static_cast<i32>(cap.snap.size()) && (cap.snap_list[idx] >= 6 || show_list[cap.snap_list[idx]])) {
+                hover = &cap.snap[idx];
+                hover_list = cap.snap_list[idx];
+                hover_idx = idx;
+            }
         } else {
             f32 best = 1e30f;
             for (size_t k = 0; k < cap.snap.size(); k++) {
                 if (k < cap.snap_list.size() && cap.snap_list[k] < 6 && !show_list[cap.snap_list[k]]) continue;
                 auto &p = cap.snap[k];
                 for (u32 i = 0; i < p.num_vtx; i++) {
-                    auto &a = p.vtx[i]; auto &b = p.vtx[(i + 1) % p.num_vtx];
+                    auto &a = p.vtx[i];
+                    auto &b = p.vtx[(i + 1) % p.num_vtx];
                     f32 d = wf_dist2_pt_seg(static_cast<f32>(mx), static_cast<f32>(my), a.x, a.y, b.x, b.y);
-                    if (d < best) { best = d; hover = &cap.snap[k]; hover_list = cap.snap_list[k]; hover_idx = static_cast<i32>(k); }
+                    if (d < best) {
+                        best = d;
+                        hover = &cap.snap[k];
+                        hover_list = cap.snap_list[k];
+                        hover_idx = static_cast<i32>(k);
+                    }
                 }
             }
         }
     }
     if (hover)
-        for (u32 i = 0; i < hover->num_vtx; i++) { auto &a = hover->vtx[i]; auto &b = hover->vtx[(i + 1) % hover->num_vtx];
-            WL(a.x, a.y, b.x, b.y, 0xFFFFFF00); }
+        for (u32 i = 0; i < hover->num_vtx; i++) {
+            auto &a = hover->vtx[i];
+            auto &b = hover->vtx[(i + 1) % hover->num_vtx];
+            WL(a.x, a.y, b.x, b.y, 0xFFFFFF00);
+        }
     auto hold_shown = [&] {
         std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
         auto &h = th->holly.inspect_history;
@@ -363,11 +454,21 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         const u64 newest = h.back().id, shown = th->holly.inspect_shown_id;
         if (shown >= h.front().id && shown <= newest) th->holly.inspect_history_offset = static_cast<u32>(newest - shown);
     };
-    if (over && iv->mouse_clicked && hover) { rd.sel_poly = *hover; rd.sel_list = hover_list; rd.has_sel = true; rd.sel_snap = hover_idx; hold_shown(); }
+    if (over && iv->mouse_clicked && hover) {
+        rd.sel_poly = *hover;
+        rd.sel_list = hover_list;
+        rd.has_sel = true;
+        rd.sel_snap = hover_idx;
+        hold_shown();
+    }
 
     {
         static i32 stk_mx = -2, stk_my = -2, depth_idx = 0;
-        if (mx != stk_mx || my != stk_my) { stk_mx = mx; stk_my = my; depth_idx = 0; }
+        if (mx != stk_mx || my != stk_my) {
+            stk_mx = mx;
+            stk_my = my;
+            depth_idx = 0;
+        }
         if (over && iv->mouse_wheel != 0.0f) {
             auto in_tri = [](i32 px, i32 py, const HOLLY::VERTEX &a, const HOLLY::VERTEX &b, const HOLLY::VERTEX &c) {
                 f32 d1 = (px - b.x) * (a.y - b.y) - (a.x - b.x) * (py - b.y);
@@ -402,10 +503,14 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
         }
     }
     {
-        u32 hn, hoff; bool hold;
-        { std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
-          hn = static_cast<u32>(th->holly.inspect_history.size()); hoff = th->holly.inspect_history_offset;
-          hold = th->holly.inspect_hold; }
+        u32 hn, hoff;
+        bool hold;
+        {
+            std::lock_guard<std::mutex> lk(th->holly.render_passes_mtx);
+            hn = static_cast<u32>(th->holly.inspect_history.size());
+            hoff = th->holly.inspect_history_offset;
+            hold = th->holly.inspect_hold;
+        }
         if (hn) {
             if (hoff) tb->sprintf("history: -%u frame%s of %u  (held; Live to resume)\n", hoff, hoff == 1 ? "" : "s", hn);
             else if (hold) tb->sprintf("history: newest of %u  (held; Live to resume)\n", hn);
@@ -471,7 +576,8 @@ static void render_image_view_render_debug(debugger_interface *dbgr, debugger_vi
     if (rd.sel_snap >= 0 && rd.sel_snap < static_cast<i32>(cap.snap.size())) {
         auto &p = cap.snap[rd.sel_snap];
         for (u32 i = 0; i < p.num_vtx; i++) {
-            auto &a = p.vtx[i]; auto &b = p.vtx[(i + 1) % p.num_vtx];
+            auto &a = p.vtx[i];
+            auto &b = p.vtx[(i + 1) % p.num_vtx];
             WL(a.x, a.y, b.x, b.y, 0xFF00FFFF);
         }
     }
@@ -498,9 +604,12 @@ static void setup_image_view_render_debug(core *th, debugger_interface *dbgr) {
     debugger_widgets_add_textbox(dview->options, "info", 0);
     dview->options.back().post = true;
     auto &pk = debugger_widgets_add_radiogroup(dview->options, "Pick by", 1, 0, 0).radiogroup;
-    pk.add_button("Pixel", 0, 1); pk.add_button("Polygon", 1, 1);
+    pk.add_button("Pixel", 0, 1);
+    pk.add_button("Polygon", 1, 1);
     auto &ds = debugger_widgets_add_radiogroup(dview->options, "Display", 1, 0, 0).radiogroup;
-    ds.add_button("Front buffer", 0, 1); ds.add_button("Depth buffer", 1, 1); ds.add_button("None", 2, 1);
+    ds.add_button("Front buffer", 0, 1);
+    ds.add_button("Depth buffer", 1, 1);
+    ds.add_button("None", 2, 1);
     debugger_widgets_add_checkbox(dview->options, "Wireframe", 1, 1, 0);
     for (i32 li = 0; li < 6; li++)
         debugger_widgets_add_checkbox(dview->options, wf_list_name[li], 1, 1, li != 0);
@@ -631,9 +740,17 @@ static void create_and_bind_registers_sh4(core *th, disassembly_view *dv)
     }
 #define BIND(dn, index) th->dbg.dasm_sh4. dn = &dv->cpu.regs.at(index)
     for (u32 i = 0; i < 16; i++) BIND(R[i], i);
-    BIND(PC, 16); BIND(PR, 17); BIND(GBR, 18); BIND(VBR, 19);
-    BIND(MACH, 20); BIND(MACL, 21); BIND(SR, 22); BIND(FPUL, 23); BIND(FPSCR, 24);
-    BIND(SSR, 25); BIND(SPC, 26);
+    BIND(PC, 16);
+    BIND(PR, 17);
+    BIND(GBR, 18);
+    BIND(VBR, 19);
+    BIND(MACH, 20);
+    BIND(MACL, 21);
+    BIND(SR, 22);
+    BIND(FPUL, 23);
+    BIND(FPSCR, 24);
+    BIND(SSR, 25);
+    BIND(SPC, 26);
 #undef BIND
 }
 
@@ -727,7 +844,8 @@ static void populate_command_list_dc(debugger_interface *, debugger_view *dview,
 
     if (cl.generation != rd.cl_gen) {
         for (u32 k = 0; k < n; k++) {
-            u8 L = k < cap.snap_list.size() ? cap.snap_list[k] : 0; if (L >= 6) L = 0;
+            u8 L = k < cap.snap_list.size() ? cap.snap_list[k] : 0;
+            if (L >= 6) L = 0;
             u32 j = k < cap.snap_idx.size() ? cap.snap_idx[k] : 0;
             auto &dis = th->holly.inspect_disabled[L];
             if (dis.size() <= j) dis.resize(j + 1, 0);
@@ -737,7 +855,8 @@ static void populate_command_list_dc(debugger_interface *, debugger_view *dview,
         rd.cl_gen = cl.generation;
     } else {
         for (u32 k = 0; k < n; k++) {
-            u8 L = k < cap.snap_list.size() ? cap.snap_list[k] : 0; if (L >= 6) L = 0;
+            u8 L = k < cap.snap_list.size() ? cap.snap_list[k] : 0;
+            if (L >= 6) L = 0;
             u32 j = k < cap.snap_idx.size() ? cap.snap_idx[k] : 0;
             auto &dis = th->holly.inspect_disabled[L];
             cl.disabled[k] = (j < dis.size() && dis[j]) ? 1 : 0;

@@ -9,13 +9,19 @@ void core::option_changed(const char *key, i32 value)
     if (strcmp(key, "sh4_clock_pct") == 0) {
         i32 pct = value > 0 ? value : 100;
         u32 inv = static_cast<u32>((6553600u + static_cast<u32>(pct) / 2u) / static_cast<u32>(pct));
-        if (cpu.clk_inv_q16 != inv) { cpu.drop_block_cache(); cpu.clk_inv_q16 = inv; cpu.clk_acc = 0; }
+        if (cpu.clk_inv_q16 != inv) {
+            cpu.drop_block_cache();
+            cpu.clk_inv_q16 = inv;
+            cpu.clk_acc = 0;
+        }
     }
     else if (strcmp(key, "sh4_interp_mode") == 0 || strcmp(key, "sh4_cached_interp") == 0) {
         bool want_cached = (value >= 1);
         bool want_jit = (value == 2);
         if (cpu.cached_mode != want_cached || cpu.jit_enable != want_jit) {
-            cpu.cached_mode = want_cached; cpu.jit_enable = want_jit; cpu.drop_block_cache();
+            cpu.cached_mode = want_cached;
+            cpu.jit_enable = want_jit;
+            cpu.drop_block_cache();
         }
         if (want_jit) {
             host_memory.bring_up_fastmem();
@@ -30,17 +36,24 @@ void core::option_changed(const char *key, i32 value)
             if (cpu.mmu_on && !cpu.mmu_win_base) cpu.mmu_reset_pending = true;
             else if (cpu.mmu_hostmem) {
                 bool want = cpu.jit_enable && host_memory.want_hostmem;
-                if (cpu.jit_mmu != want) { cpu.jit_mmu = want; cpu.drop_block_cache(); }
+                if (cpu.jit_mmu != want) {
+                    cpu.jit_mmu = want;
+                    cpu.drop_block_cache();
+                }
             }
         } else {
             host_memory.want_hostmem = false;
-            if (cpu.jit_mmu) { cpu.jit_mmu = false; cpu.drop_block_cache(); }
+            if (cpu.jit_mmu) {
+                cpu.jit_mmu = false;
+                cpu.drop_block_cache();
+            }
         }
     }
     else if (strcmp(key, "sh4_jit_async") == 0) {
         bool want = (value == 1);
         if (cpu.jit_async != want) {
-            cpu.drop_block_cache(); cpu.jit_async = want;
+            cpu.drop_block_cache();
+            cpu.jit_async = want;
             fprintf(stderr, "[jit-async] async compile %s (sh4_jit_async)\n", want ? "on" : "off");
         }
     }
@@ -49,19 +62,31 @@ void core::option_changed(const char *key, i32 value)
     }
     else if (strcmp(key, "sh4_timing") == 0) {
         u8 want = (value != 0) ? 1u : 0u;
-        if (cpu.timing_model != want) { cpu.drop_block_cache(); cpu.timing_model = want; }
+        if (cpu.timing_model != want) {
+            cpu.drop_block_cache();
+            cpu.timing_model = want;
+        }
     }
     else if (strcmp(key, "sh4_icount") == 0) {
         bool want = (value != 0);
-        if (cpu.jit_icount != want) { cpu.drop_block_cache(); cpu.jit_icount = want; }
+        if (cpu.jit_icount != want) {
+            cpu.drop_block_cache();
+            cpu.jit_icount = want;
+        }
     }
     else if (strcmp(key, "sh4_jit_regpin") == 0) {
         u8 want = static_cast<u8>(value);
-        if (cpu.jit_regpin != want) { cpu.drop_block_cache(); cpu.jit_regpin = want; }
+        if (cpu.jit_regpin != want) {
+            cpu.drop_block_cache();
+            cpu.jit_regpin = want;
+        }
     }
     else if (strcmp(key, "sh4_jit_regpin_base") == 0) { // 0 = R0.., banked
         u8 want = static_cast<u8>(value > 8 ? 8 : value); // 8 = R8.., SH4-ABI callee-saved, unbanked
-        if (cpu.jit_rpin_base != want) { cpu.drop_block_cache(); cpu.jit_rpin_base = want; }
+        if (cpu.jit_rpin_base != want) {
+            cpu.drop_block_cache();
+            cpu.jit_rpin_base = want;
+        }
     }
     else if (strcmp(key, "aica_arm_jit") == 0) {
         aica.arm_jit_on = (value != 0);
@@ -69,7 +94,10 @@ void core::option_changed(const char *key, i32 value)
     }
 #if ARM32_LOCKSTEP
     else if (strcmp(key, "aica_arm_lockstep") == 0) {
-        if (value != 0) { aica.arm_jit_on = true; aica.arm_lockstep_enable(); }
+        if (value != 0) {
+            aica.arm_jit_on = true;
+            aica.arm_lockstep_enable();
+        }
     }
 #endif
     else if (strcmp(key, "aica_arm_hardlink") == 0) {
@@ -114,7 +142,10 @@ void core::option_changed(const char *key, i32 value)
     else if (strcmp(key, "sh4_hw_fastmem") == 0) {
         bool want = (value == 1);
         if (want) host_memory.bring_up_fastmem();
-        else if (cpu.hw_fastmem) { cpu.hw_fastmem = false; cpu.drop_block_cache(); }
+        else if (cpu.hw_fastmem) {
+            cpu.hw_fastmem = false;
+            cpu.drop_block_cache();
+        }
     }
     else if (strcmp(key, "sh4_jit_bake") == 0) {
         dc_fastmem::bake_set_enabled(value != 0);
@@ -125,7 +156,10 @@ void core::option_changed(const char *key, i32 value)
         host_memory.want_hostmem = want;
         if (cpu.mmu_win_base) {
             bool new_jit_mmu = cpu.jit_enable && cpu.mmu_hostmem && host_memory.want_hostmem;
-            if (cpu.jit_mmu != new_jit_mmu) { cpu.jit_mmu = new_jit_mmu; cpu.drop_block_cache(); }
+            if (cpu.jit_mmu != new_jit_mmu) {
+                cpu.jit_mmu = new_jit_mmu;
+                cpu.drop_block_cache();
+            }
         } else if (want && cpu.mmu_on) {
             cpu.mmu_reset_pending = true;
         } else if (!want && cpu.jit_mmu) {

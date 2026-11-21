@@ -22,9 +22,18 @@ u64 FLASH::read(u32 addr, u8 sz) {
             v = (v & ~(static_cast<u64>(0xFF) << shift)) | (static_cast<u64>(byte) << shift);
         }
     };
-    if (bus->settings.region <= 2) { patch(0x1A002, '0' + bus->settings.region); patch(0x1A0A2, '0' + bus->settings.region); }
-    if (bus->settings.language <= 5) { patch(0x1A003, '0' + bus->settings.language); patch(0x1A0A3, '0' + bus->settings.language); }
-    if (bus->settings.broadcast <= 3) { patch(0x1A004, '0' + bus->settings.broadcast); patch(0x1A0A4, '0' + bus->settings.broadcast); }
+    if (bus->settings.region <= 2) {
+        patch(0x1A002, '0' + bus->settings.region);
+        patch(0x1A0A2, '0' + bus->settings.region);
+    }
+    if (bus->settings.language <= 5) {
+        patch(0x1A003, '0' + bus->settings.language);
+        patch(0x1A0A3, '0' + bus->settings.language);
+    }
+    if (bus->settings.broadcast <= 3) {
+        patch(0x1A004, '0' + bus->settings.broadcast);
+        patch(0x1A0A4, '0' + bus->settings.broadcast);
+    }
     return v;
 }
 
@@ -73,7 +82,8 @@ void FLASH::fixup() {
                 // this block is rewritten every boot, so 0 here forced every syscfg-honoring game to mono.
     blk[9] = 1; // autostart -> BIOS boots the disc without the menu
     u16 crc = dc_flash_crc(blk);
-    blk[62] = crc & 0xFF; blk[63] = (crc >> 8) & 0xFF;
+    blk[62] = crc & 0xFF;
+    blk[63] = (crc >> 8) & 0xFF;
     memcpy(m + OFF + 1 * BLK, blk, BLK); // data block 1 = syscfg
 
     u8 *bm = m + OFF + BITMAP * BLK; // block 255: allocation bitmap
@@ -120,8 +130,13 @@ void FLASH::write(u32 addr, u8 val) {
             else state = 0;
             break;
         case 6: // erase command
-            if (v == 0x10) { memset(m, 0xFF, buf.sz); set_dirty(); } // chip erase
-            else if (v == 0x30) { memset(&m[addr & ~0x3FFFu], 0xFF, 0x4000); set_dirty(); } // sector erase
+            if (v == 0x10) { // chip erase
+                memset(m, 0xFF, buf.sz);
+                set_dirty();
+            } else if (v == 0x30) { // sector erase
+                memset(&m[addr & ~0x3FFFu], 0xFF, 0x4000);
+                set_dirty();
+            }
             state = 0;
             break;
         default: state = 0; break;

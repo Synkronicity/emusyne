@@ -211,7 +211,10 @@ public:
     bool get_current_rtc_epoch(i64 &epoch_out) final;
     bool set_current_rtc_epoch(i64 epoch) final;
     bool set_current_rtc_local(i64 local_seconds) final;
-    void persistent_stores_bound() final { flash.ensure_bound(); flash.fixup(); }
+    void persistent_stores_bound() final {
+        flash.ensure_bound();
+        flash.fixup();
+    }
     void setup_debugger_interface(debugger_interface &intf) final;
     void sideload(multi_file_set& mfs) final;
 

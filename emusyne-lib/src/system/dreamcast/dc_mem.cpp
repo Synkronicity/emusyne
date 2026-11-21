@@ -59,7 +59,10 @@ static void note_io_rd(u32 addr, u32 pc, u64 val) {
         printf("\n=== top polling PCs ===");
         for (u32 i = 0; i < pcs.size() && i < 14; i++)
             printf("\n  pc %08x  x%llu", pcs[i].first, pcs[i].second);
-        g_iord_addr.clear(); g_iord_pc.clear(); g_iord_lastval.clear(); g_iord_total = 0;
+        g_iord_addr.clear();
+        g_iord_pc.clear();
+        g_iord_lastval.clear();
+        g_iord_total = 0;
     }
 }
 #endif
@@ -234,7 +237,10 @@ RFUNC(PVR_area4) {
 
     if (area_addr < 0x0100'0000) {
         static u32 last_warned = 0xFFFFFFFF;
-        if (addr != last_warned) { printf("\nWARN read TA/YUV FIFO!? %08x(%d)", addr, sz); last_warned = addr; }
+        if (addr != last_warned) {
+            printf("\nWARN read TA/YUV FIFO!? %08x(%d)", addr, sz);
+            last_warned = addr;
+        }
         return 0;
     }
 
@@ -343,7 +349,8 @@ WFUNC(nothing) {
 }
 
 RFUNC(RAM) {
-    u8 *p = static_cast<u8 *>(ptr); u32 a = addr & 0xFF'FFFF;
+    u8 *p = static_cast<u8 *>(ptr);
+    u32 a = addr & 0xFF'FFFF;
     if constexpr (sz == 1) return p[(a)];
     if constexpr (sz == 2) return *reinterpret_cast<u16 *>(p + (a & ~1u));
     if constexpr (sz == 4) return *reinterpret_cast<u32 *>(p + (a & ~3u));
@@ -354,7 +361,8 @@ RFUNC(RAM) {
     static const u32 maskalign[9] = { 0, 0xFFFFFFFF, 0xFFFFFFFE, 0, 0xFFFFFFFC, 0, 0, 0, 0xFFFFFFF8 };
 
 WFUNC(RAM) {
-    u8 *p = static_cast<u8 *>(ptr); u32 a = addr & 0xFF'FFFF;
+    u8 *p = static_cast<u8 *>(ptr);
+    u32 a = addr & 0xFF'FFFF;
     if constexpr (sz == 1) p[(a)] = val;
     else if constexpr (sz == 2) *reinterpret_cast<u16 *>(p + (a & ~1u)) = val;
     else if constexpr (sz == 4) *reinterpret_cast<u32 *>(p + (a & ~3u)) = val;

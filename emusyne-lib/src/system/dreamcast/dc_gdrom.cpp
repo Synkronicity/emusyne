@@ -394,11 +394,13 @@ void DRIVE::process_spi_cmd() {
             break;
         case 0x14: {
             gd_printf("\nSPI GET TOC");
-            { u32 *t0 = reinterpret_cast<u32 *>(disc.gdrom_toc[0].data);
-              u32 *t1 = reinterpret_cast<u32 *>(disc.gdrom_toc[1].data);
-              printf("\n[GET_TOC pkt %02x %02x %02x %02x %02x] LOW trk0=%08x first=%08x last=%08x leadout=%08x | HIGH trk2=%08x first=%08x last=%08x leadout=%08x",
+            {
+                u32 *t0 = reinterpret_cast<u32 *>(disc.gdrom_toc[0].data);
+                u32 *t1 = reinterpret_cast<u32 *>(disc.gdrom_toc[1].data);
+                printf("\n[GET_TOC pkt %02x %02x %02x %02x %02x] LOW trk0=%08x first=%08x last=%08x leadout=%08x | HIGH trk2=%08x first=%08x last=%08x leadout=%08x",
                      packet_cmd.data_8[0], packet_cmd.data_8[1], packet_cmd.data_8[2], packet_cmd.data_8[3], packet_cmd.data_8[4],
-                     t0[0], t0[99], t0[100], t0[101], t1[2], t1[99], t1[100], t1[101]); }
+                     t0[0], t0[99], t0[100], t0[101], t1[2], t1[99], t1[100], t1[101]);
+            }
             dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI GET TOC");
 
             spi_pio_end(static_cast<u8 *>(disc.gdrom_toc[packet_cmd.data_8[1] & 1].data), (packet_cmd.data_8[4]) | (packet_cmd.data_8[3] << 8), gds_pio_end);
@@ -462,12 +464,17 @@ void DRIVE::process_spi_cmd() {
             if (session == 0) {
                 si[2] = nsessions;
                 u32 endfad = disc.end_of_last_track;
-                si[3] = endfad >> 16; si[4] = endfad >> 8; si[5] = endfad;
+                si[3] = endfad >> 16;
+                si[4] = endfad >> 8;
+                si[5] = endfad;
             } else if (session <= nsessions) {
-                i32 first_no = 1; u32 start_fad = 150;
+                i32 first_no = 1;
+                u32 start_fad = 150;
                 disc.session_info(session, first_no, start_fad);
                 si[2] = first_no <= 0 ? 1 : first_no;
-                si[3] = start_fad >> 16; si[4] = start_fad >> 8; si[5] = start_fad;
+                si[3] = start_fad >> 16;
+                si[4] = start_fad >> 8;
+                si[5] = start_fad;
             }
             dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_SES session %d", session);
             spi_pio_end(si, packet_cmd.data_8[4], gds_pio_end);
@@ -485,7 +492,9 @@ void DRIVE::process_spi_cmd() {
             stat[2] = (ctrl << 4) | adr;
             stat[3] = idx + 1;
             stat[4] = 1;
-            stat[5] = fad >> 16; stat[6] = fad >> 8; stat[7] = fad;
+            stat[5] = fad >> 16;
+            stat[6] = fad >> 8;
+            stat[7] = fad;
             dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_STAT status %d fad %d", sector_number.status, fad);
             spi_pio_end(&stat[packet_cmd.data_8[2]], packet_cmd.data_8[4], gds_pio_end);
             break;
@@ -527,9 +536,14 @@ void DRIVE::process_spi_cmd() {
                 size = 0xE;
                 sc[3] = 0xE;
                 sc[4] = (4 << 4) | 1;
-                sc[5] = tracknum + 1; sc[6] = index;
-                sc[7] = elapsed >> 16; sc[8] = elapsed >> 8; sc[9] = elapsed;
-                sc[11] = fad >> 16; sc[12] = fad >> 8; sc[13] = fad;
+                sc[5] = tracknum + 1;
+                sc[6] = index;
+                sc[7] = elapsed >> 16;
+                sc[8] = elapsed >> 8;
+                sc[9] = elapsed;
+                sc[11] = fad >> 16;
+                sc[12] = fad >> 8;
+                sc[13] = fad;
             }
             else sc[3] = 4;
             dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_GET_SCD fmt %d fad %d", format, fad);
@@ -575,15 +589,23 @@ void DRIVE::mix_cdda(i32 &out_l, i32 &out_r) {
 
     auto *smp = reinterpret_cast<const i16 *>(cdda.buf);
     i32 l = smp[cdda.sample_in_sector * 2], r = smp[cdda.sample_in_sector * 2 + 1];
-    if (disc.cdda_bigendian) { l = static_cast<i16>(__builtin_bswap16(static_cast<u16>(l))); r = static_cast<i16>(__builtin_bswap16(static_cast<u16>(r))); }
+    if (disc.cdda_bigendian) {
+        l = static_cast<i16>(__builtin_bswap16(static_cast<u16>(l)));
+        r = static_cast<i16>(__builtin_bswap16(static_cast<u16>(r)));
+    }
     out_l += l;
     out_r += r;
     if (++cdda.sample_in_sector >= 588) {
         cdda.sample_in_sector = 0;
         cdda.buf_valid = false;
         if (++cdda.current_fad > cdda.end_fad) {
-            if (cdda.repeats == 0) { cdda.playing = 0; sector_number.status = GD_STANDBY; }
-            else { cdda.current_fad = cdda.start_fad; if (cdda.repeats != 0xF) cdda.repeats--; }
+            if (cdda.repeats == 0) {
+                cdda.playing = 0;
+                sector_number.status = GD_STANDBY;
+            } else {
+                cdda.current_fad = cdda.start_fad;
+                if (cdda.repeats != 0xF) cdda.repeats--;
+            }
         }
     }
 }
@@ -673,7 +695,10 @@ void DRIVE::setstate(gd_states instate)
             u32 max_sectors = ((sizeof(pio_buff.data) - 1) / ssz);
             u32 n = read_params.remaining_sectors;
             gd_states next = gds_pio_end;
-            if (n > max_sectors) { n = max_sectors; next = gds_readsector_pio; }
+            if (n > max_sectors) {
+                n = max_sectors;
+                next = gds_readsector_pio;
+            }
 
             u8 *dst = reinterpret_cast<u8 *>(pio_buff.data);
             disc.prefetch(read_params.start_sector, n);
@@ -950,9 +975,14 @@ void DRIVE::insert_disc(multi_file_set &mfs) {
             if (!ip) break;
             // IP.BIN user data starts after the sector preamble: MODE1-raw = 16, MODE2 Form1 = 24,
             // and a COOKED sector stores the user data at the slot start = 0.
-            u32 udoff = 0; bool found = false;
+            u32 udoff = 0;
+            bool found = false;
             for (u32 cand : {read_user_offset(2048, t.idx1_lba), 16u, 24u, 0u})
-                if (!memcmp(ip + cand, "SEGA SEGAKATANA", 15)) { udoff = cand; found = true; break; }
+                if (!memcmp(ip + cand, "SEGA SEGAKATANA", 15)) {
+                    udoff = cand;
+                    found = true;
+                    break;
+                }
             if (found) {
                 // IP.BIN byte 0x3D = peripheral/VGA flag: '1' if the game supports the VGA box.
                 bus->cpu.disc_supports_vga = (ip[udoff + 0x3D] == '1');
@@ -1000,7 +1030,9 @@ void DRIVE::close_drive() {
         sector_number.status = GD_STANDBY;
     } else {
         sector_number.status = GD_NODISC;
-        sns_key = 2; sns_asc = 0x3A; sns_ascq = 0;
+        sns_key = 2;
+        sns_asc = 0x3A;
+        sns_ascq = 0;
     }
 }
 

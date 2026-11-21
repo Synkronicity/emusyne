@@ -37,8 +37,13 @@ rtc_datetime RTC::seed_datetime() {
     rtc_datetime dt;
     time_t now = time(nullptr);
     struct tm lt = *localtime(&now);
-    dt.year = static_cast<u16>(lt.tm_year + 1900); dt.month = static_cast<u8>(lt.tm_mon + 1); dt.day = static_cast<u8>(lt.tm_mday);
-    dt.hour = static_cast<u8>(lt.tm_hour); dt.minute = static_cast<u8>(lt.tm_min); dt.second = static_cast<u8>(lt.tm_sec); dt.weekday = static_cast<u8>(lt.tm_wday);
+    dt.year = static_cast<u16>(lt.tm_year + 1900);
+    dt.month = static_cast<u8>(lt.tm_mon + 1);
+    dt.day = static_cast<u8>(lt.tm_mday);
+    dt.hour = static_cast<u8>(lt.tm_hour);
+    dt.minute = static_cast<u8>(lt.tm_min);
+    dt.second = static_cast<u8>(lt.tm_sec);
+    dt.weekday = static_cast<u8>(lt.tm_wday);
     return dt;
 }
 
@@ -51,12 +56,20 @@ bool core::get_current_rtc_epoch(i64 &epoch_out) {
     i64 secs_since_1970_local = static_cast<i64>(aica.rtc.counter) - static_cast<i64>(20 * 365 + 5) * 86400;
     i64 days = secs_since_1970_local / 86400;
     i64 sod = secs_since_1970_local % 86400;
-    if (sod < 0) { sod += 86400; days -= 1; }
-    i32 y; u32 mo, d;
+    if (sod < 0) {
+        sod += 86400;
+        days -= 1;
+    }
+    i32 y;
+    u32 mo, d;
     dc_civil_from_days(days, y, mo, d);
     struct tm lt{};
-    lt.tm_year = y - 1900; lt.tm_mon = static_cast<i32>(mo) - 1; lt.tm_mday = static_cast<i32>(d);
-    lt.tm_hour = static_cast<i32>(sod / 3600); lt.tm_min = static_cast<i32>((sod % 3600) / 60); lt.tm_sec = static_cast<i32>(sod % 60);
+    lt.tm_year = y - 1900;
+    lt.tm_mon = static_cast<i32>(mo) - 1;
+    lt.tm_mday = static_cast<i32>(d);
+    lt.tm_hour = static_cast<i32>(sod / 3600);
+    lt.tm_min = static_cast<i32>((sod % 3600) / 60);
+    lt.tm_sec = static_cast<i32>(sod % 60);
     lt.tm_isdst = -1;
     epoch_out = static_cast<i64>(mktime(&lt));
     return true;
@@ -66,12 +79,17 @@ bool core::set_current_rtc_local(i64 local_seconds) {
     if (local_seconds < 0) return false;
     i64 days = local_seconds / 86400;
     const i64 sod = local_seconds % 86400;
-    i32 y; u32 mo, d;
+    i32 y;
+    u32 mo, d;
     dc_civil_from_days(days, y, mo, d);
     JSM_RTC &p = pios.rtc.rtc;
     rtc_datetime &dt = p.user;
-    dt.year = static_cast<u16>(y); dt.month = static_cast<u8>(mo); dt.day = static_cast<u8>(d);
-    dt.hour = static_cast<u8>(sod / 3600); dt.minute = static_cast<u8>(sod / 60 % 60); dt.second = static_cast<u8>(sod % 60);
+    dt.year = static_cast<u16>(y);
+    dt.month = static_cast<u8>(mo);
+    dt.day = static_cast<u8>(d);
+    dt.hour = static_cast<u8>(sod / 3600);
+    dt.minute = static_cast<u8>(sod / 60 % 60);
+    dt.second = static_cast<u8>(sod % 60);
     dt.weekday = static_cast<u8>((days + 4) % 7); // 1970-01-01 was a Thursday
     p.source = RTC_SOURCE_USER;
     p.wall_valid = true;
@@ -85,8 +103,12 @@ bool core::set_current_rtc_epoch(i64 epoch) {
     struct tm lt = *localtime(&t);
     JSM_RTC &p = pios.rtc.rtc;
     rtc_datetime &dt = p.user;
-    dt.year = static_cast<u16>(lt.tm_year + 1900); dt.month = static_cast<u8>(lt.tm_mon + 1); dt.day = static_cast<u8>(lt.tm_mday);
-    dt.hour = static_cast<u8>(lt.tm_hour); dt.minute = static_cast<u8>(lt.tm_min); dt.second = static_cast<u8>(lt.tm_sec);
+    dt.year = static_cast<u16>(lt.tm_year + 1900);
+    dt.month = static_cast<u8>(lt.tm_mon + 1);
+    dt.day = static_cast<u8>(lt.tm_mday);
+    dt.hour = static_cast<u8>(lt.tm_hour);
+    dt.minute = static_cast<u8>(lt.tm_min);
+    dt.second = static_cast<u8>(lt.tm_sec);
     dt.weekday = static_cast<u8>(lt.tm_wday);
     p.source = RTC_SOURCE_USER;
     p.wall_valid = true;
@@ -100,10 +122,12 @@ void RTC::sync() {
     rtc_datetime dt;
     if (!seeded) {
         dt = seed_datetime();
-        seed = true; seeded = true;
+        seed = true;
+        seeded = true;
     } else if (p.reseed) {
         dt = (p.source == RTC_SOURCE_USER) ? p.user : p.wall;
-        seed = true; p.reseed = false;
+        seed = true;
+        p.reseed = false;
     }
     if (seed) base = dc_seconds_since_1950(dt);
 }
