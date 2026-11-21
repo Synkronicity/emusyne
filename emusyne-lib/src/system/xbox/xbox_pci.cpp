@@ -1,14 +1,20 @@
 #include "xbox_bus.h"
 
 namespace XBOX {
+namespace {
+constexpr u32 host_bridge_function = 0x0000, dram_function = 0x0300, lpc_function = 0x0800, smbus_function = 0x0900;
+constexpr u32 usb0_function = 0x1000, usb1_function = 0x1800, nic_function = 0x2000, apu_function = 0x2800;
+constexpr u32 aci_function = 0x3000, ide_function = 0x4800, agp_function = 0xf000;
+}
+
 // Configuration mechanism #1.
 bool core::pci_read(u8 offset, u32 &value, u32 mask) {
     const u32 function = pci_address & 0x00ffff00;
-    if (function == 0x4800) return ide_pci.read(offset, value);
-    if (function == 0x2000) return net_pci.read(offset, value);
-    if (function == 0x3000) return aci_pci.read(offset, value);
-    if (function == 0x2800) return apu_pci.read(offset, value);
-    if (function == 0x300) {
+    if (function == ide_function) return ide_pci.read(offset, value);
+    if (function == nic_function) return net_pci.read(offset, value);
+    if (function == aci_function) return aci_pci.read(offset, value);
+    if (function == apu_function) return apu_pci.read(offset, value);
+    if (function == dram_function) {
         for (u32 n = 0; n < dram_boot_offsets.size(); ++n) if (offset == dram_boot_offsets[n]) {
             if (!(dram_pci.written & (1u << n))) return false;
             value = dram_pci.controls[n];
@@ -21,11 +27,11 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
             default: return false;
         }
     }
-    if (function == 0x1000 || function == 0x1800) {
-        const u8 unit = function == 0x1800;
+    if (function == usb0_function || function == usb1_function) {
+        const u8 unit = function == usb1_function;
         return usb_pci[unit].read(unit, offset, value);
     }
-    if (function == 0x900) {
+    if (function == smbus_function) {
         if (offset >= 0x10 && offset <= 0x18) {
             value = smbus.pci.bars[(offset - 0x10) / 4];
             return true;
@@ -39,7 +45,7 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
             default: return false;
         }
     }
-    if (function == 0) {
+    if (function == host_bridge_function) {
         switch (offset) {
             case 0x40: value = 0x00206002; return true;
             case 0x44: value = AGP::port::status(false); return true;
@@ -57,7 +63,7 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
             default: return false;
         }
     }
-    if (function == 0xf000) return agp.read(offset, value);
+    if (function == agp_function) return agp.read(offset, value);
     if (function >> 16) {
         const u32 bus = function >> 16, secondary = (agp.buses >> 8) & 255;
         if (!secondary || bus != secondary || bus > ((agp.buses >> 16) & 255) || (agp.buses & 255) ||
@@ -67,7 +73,7 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
         }
         return gpu_port.config_read(offset, value);
     }
-    if ((pci_address & 0x00ffff00) != 0x00000800) return false;
+    if (function != lpc_function) return false;
     for (u32 n = 0; n < lpc_boot_offsets.size(); ++n) if (offset == lpc_boot_offsets[n]) {
         if (!(lpc_boot.written & (1u << n)) && offset != 0x60 && offset != 0xb4) return false;
         value = lpc_boot.controls[n];
@@ -99,14 +105,14 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
 bool core::pci_write(u8 offset, u32 value, u32 mask) {
     const u32 function = pci_address & 0x00ffff00;
     const auto merge = [&](u32 previous) { return (previous & ~mask) | (value & mask); };
-    if (function == 0x4800) {
+    if (function == ide_function) {
         if (!ide_pci.write(offset, value, mask)) return false;
         ide_transfer();
         update_ide_irq();
         return true;
     }
-    if (function == 0x2000) return net_pci.write(offset, value, mask);
-    if (function == 0x3000) {
+    if (function == nic_function) return net_pci.write(offset, value, mask);
+    if (function == aci_function) {
         advance_devices(now());
         if (stopped.valid) return false;
         const u32 old_command = aci_pci.command, old_bar = aci_pci.bars[2];
@@ -116,13 +122,13 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         update_aci_irq();
         return true;
     }
-    if (function == 0x2800) {
+    if (function == apu_function) {
         const u32 old_command = apu_pci.command, old_bar = apu_pci.memory_bar;
         if (!apu_pci.write(offset, value, mask)) return false;
         if (((old_command ^ apu_pci.command) & 2) || old_bar != apu_pci.memory_bar) cpu.physical_decode_changed();
         return service_apu();
     }
-    if (function == 0x300) {
+    if (function == dram_function) {
         if (offset == 0x00 || offset == 0x08 || offset == 0x0c) return true;
         for (u32 n = 0; n < dram_boot_offsets.size(); ++n) if (offset == dram_boot_offsets[n]) {
             if (mask != 0xffffffff && !(dram_pci.written & (1u << n))) return false;
@@ -132,15 +138,15 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         }
         return false;
     }
-    if (function == 0x1000 || function == 0x1800) {
-        const u8 unit = function == 0x1800;
+    if (function == usb0_function || function == usb1_function) {
+        const u8 unit = function == usb1_function;
         const u32 old_command = usb_pci[unit].command, old_bar = usb_pci[unit].memory_bar;
         if (!usb_pci[unit].write(unit, offset, value, mask)) return false;
         if (((old_command ^ usb_pci[unit].command) & 2) || old_bar != usb_pci[unit].memory_bar)
             cpu.physical_decode_changed();
         return true;
     }
-    if (function == 0x900) {
+    if (function == smbus_function) {
         if (offset >= 0x10 && offset <= 0x18) {
             const u32 n = (offset - 0x10) / 4;
             smbus.pci.bars[n] = (merge(smbus.pci.bars[n]) & (n == 2 ? 0xffffffe0 : 0xfffffff0)) | 1;
@@ -156,7 +162,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
             default: return false;
         }
     }
-    if (function == 0) {
+    if (function == host_bridge_function) {
         if (offset == 0x40 || offset == 0x44) return true;
         if (offset == 0x48) return host_agp.write(false, value, mask);
         if (offset == 0x64) return host_link.write(value, mask);
@@ -182,7 +188,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         provisional_pci |= 2;
         return true;
     }
-    if (function == 0xf000) {
+    if (function == agp_function) {
         const u32 old_command = agp.command, old_memory = agp.memory, old_prefetch = agp.prefetch;
         if (!agp.write(offset, value, mask)) return false;
         if (((old_command ^ agp.command) & 2) || old_memory != agp.memory || old_prefetch != agp.prefetch)
@@ -196,7 +202,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
             (function & 0xffff)) return true;
         return gpu_port.config_write(offset, value, mask);
     }
-    if ((pci_address & 0x00ffff00) != 0x00000800) return false;
+    if (function != lpc_function) return false;
     for (u32 n = 0; n < lpc_boot_offsets.size(); ++n) if (offset == lpc_boot_offsets[n]) {
         if (mask != 0xffffffff && !(lpc_boot.written & (1u << n)) && offset != 0x60 && offset != 0xb4) return false;
         lpc_boot.controls[n] = merge(lpc_boot.controls[n]);
