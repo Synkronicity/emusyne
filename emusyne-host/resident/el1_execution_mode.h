@@ -21,9 +21,22 @@ inline constexpr const char *unavailable_reason =
     "Enable virtualization (AMD-V/SVM or Intel VT-x) in the PC's firmware settings, make sure the kvm_amd "
     "or kvm_intel module is loaded, and give this user read and write access to /dev/kvm (usually through "
     "the kvm group). The resident host also needs Linux 5.9 or later (user-space FSGSBASE).";
+#elif defined(_WIN32)
+    "This build of emusyne was made without Windows Hypervisor Platform support, so it cannot run the PC or "
+    "the Xbox.\n\n"
+    "Build it again with llvm-mingw, as the Building on Windows page of the emusyne wiki describes. CMake's "
+    "configure step says whether it found the Windows Hypervisor Platform.";
 #else
     "EL1 execution is required but unavailable in this build. "
     "Legacy process execution requires an explicit --legacy override.";
+#endif
+
+// On Windows the PC and Xbox run only in the Windows Hypervisor Platform's VM.
+inline constexpr bool x86_machines_unavailable =
+#if defined(_WIN32) && !defined(EMUSYNE_HAS_WHP)
+    true;
+#else
+    false;
 #endif
 
 inline constexpr bool dc_resident_ready =

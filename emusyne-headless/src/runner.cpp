@@ -262,6 +262,10 @@ i32 run_game(const run_config &input_config)
 {
     run_config cfg = input_config;
     if (!el1::allow_execution_mode(!cfg.el1)) return 1;
+    if (el1::x86_machines_unavailable && (jsm::pc_system(cfg.kind) || cfg.kind == jsm::systems::XBOX)) {
+        std::fprintf(stderr, "%s\n", el1::unavailable_reason);
+        return 1;
+    }
     if (cfg.el1 && cfg.jit_lockstep) {
         std::fprintf(stderr, "This execution path is not ported to EL1. Use an explicit "
                              "--legacy override; no legacy fallback was run.\n");
