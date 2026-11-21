@@ -364,7 +364,8 @@ void core::ins_DIVS(const operand &dst, const operand &src) {
     i32 dividend = sgn(load<do_debug>(wide), sz * 2);
     i32 divisor = sgn(load<do_debug>(src), sz);
     u32 quotient, remainder;
-    if (divisor) { quotient = static_cast<u32>((dividend / divisor)); remainder = static_cast<u32>((dividend % divisor)); }
+    if (divisor == -1) { quotient = 0u - static_cast<u32>(dividend); remainder = 0; }
+    else if (divisor) { quotient = static_cast<u32>((dividend / divisor)); remainder = static_cast<u32>((dividend % divisor)); }
     else { quotient = (~(static_cast<u32>((dividend >> bits)))) & tmask; remainder = static_cast<u32>(dividend) & tmask; }
     store<do_debug>(wide, ((remainder & tmask) << bits) | (quotient & tmask));
     regs.SR.V = (!divisor || ((remainder & emask) >> bits)) ? 1 : 0;
