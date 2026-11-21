@@ -355,50 +355,15 @@ void DRIVE::process_spi_cmd() {
             dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_MODE");
             spi_pio_end(reinterpret_cast<const u8 *>(&reply_11[packet_cmd.data_8[2] >> 1]), packet_cmd.data_8[4], gds_pio_end);
             break;
-        case 0x12: {
-            dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_SET_MODE");
-            set_mode_word_ofs = packet_cmd.data_8[2] >> 1;
-            u32 len = packet_cmd.data_8[4];
-            pio_buff.index = 0;
-            pio_buff.size = len >> 1;
-            pio_buff.next_state = gds_process_set_mode;
-            if (len == 0) setstate(gds_procpacketdone);
-            else setstate(gds_pio_get_data);
+        case 0x12:
+            spi_set_mode();
             break;
-        }
         case 0x13:
-            gd_printf("SPI_REQ_ERR cyc:%llu\n", sh4.clock.trace_cycles);
-            u8 resp[10];
-            resp[0] = 0xF0;
-            resp[1] = 0;
-            resp[2] = sns_key;
-            resp[3] = 0;
-            resp[4] = resp[5] = resp[6] = resp[7] = 0;
-            resp[8] = sns_asc;
-            resp[9] = sns_ascq;
-
-            spi_pio_end(resp, packet_cmd.data_8[4], gds_pio_end);
-            dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_ERR");
-
-            sns_key = 0;
-            sns_asc = 0;
-            sns_ascq = 0;
-            device_status.CHECK = 0;
+            spi_request_error();
             break;
-        case 0x14: {
-            gd_printf("\nSPI GET TOC");
-            {
-                u32 *t0 = reinterpret_cast<u32 *>(disc.gdrom_toc[0].data);
-                u32 *t1 = reinterpret_cast<u32 *>(disc.gdrom_toc[1].data);
-                printf("\n[GET_TOC pkt %02x %02x %02x %02x %02x] LOW trk0=%08x first=%08x last=%08x leadout=%08x | HIGH trk2=%08x first=%08x last=%08x leadout=%08x",
-                     packet_cmd.data_8[0], packet_cmd.data_8[1], packet_cmd.data_8[2], packet_cmd.data_8[3], packet_cmd.data_8[4],
-                     t0[0], t0[99], t0[100], t0[101], t1[2], t1[99], t1[100], t1[101]);
-            }
-            dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI GET TOC");
-
-            spi_pio_end(static_cast<u8 *>(disc.gdrom_toc[packet_cmd.data_8[1] & 1].data), (packet_cmd.data_8[4]) | (packet_cmd.data_8[3] << 8), gds_pio_end);
+        case 0x14:
+            spi_get_toc();
             break;
-        }
         case 0x70:
             dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI CMD 70");
 
@@ -415,153 +380,216 @@ void DRIVE::process_spi_cmd() {
             sector_number.status = GD_PAUSE;
             break;
         case 0x30:
-        case 0x31: {
-            // A data read stops any CDDA playback and takes the drive out of the PLAY state;
-            // real HW seeks to the data track. A loader that starts BGM then reads level data only
-            // clears its load-wait flag once the drive reports it left PLAY.
-            if (sector_number.status == GD_PLAY) sector_number.status = GD_PAUSE;
-            cdda.playing = 0;
-            cdda.buf_valid = false;
-            auto &rc = packet_cmd.GDReadBlock;
-            u32 sector_size = 2048;
-            if (rc.head && rc.subh && rc.data && rc.expdtype == 3 && rc.other == 0) sector_size = 2340;
-            else if (rc.other == 1 || rc.expdtype == 1) sector_size = 2352;
+        case 0x31:
+            spi_cd_read();
+            break;
 
-            read_params.start_sector = rc.prmtype
-                ? (rc.b[2] * 60 * 75 + rc.b[3] * 75 + rc.b[4])
-                : ((rc.b[2] << 16) | (rc.b[3] << 8) | rc.b[4]);
-            read_params.remaining_sectors = (packet_cmd.data_8[0] == 0x30)
-                ? ((rc.b[8] << 16) | (rc.b[9] << 8) | rc.b[10])
-                : ((rc.b[6] << 8) | rc.b[7]);
-            read_params.sector_size = sector_size;
-
-            dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_READ fad %d count %d size %d dma %d",
-                          read_params.start_sector, read_params.remaining_sectors, sector_size, features & 1);
-            if (features & 1) {
-                setstate(gds_readsector_dma);
-                if (!gdrom_fast_read) stream_start();
-            } else {
-                setstate(gds_readsector_pio);
-            }
+        case 0x15:
+            spi_request_session();
             break;
-        }
-
-        case 0x15: {
-            u32 session = packet_cmd.data_8[2];
-            u8 si[6]{};
-            si[0] = sector_number.status;
-            u32 nsessions = disc.valid ? disc.num_sessions() : 1;
-            if (session == 0) {
-                si[2] = nsessions;
-                u32 endfad = disc.end_of_last_track;
-                si[3] = endfad >> 16;
-                si[4] = endfad >> 8;
-                si[5] = endfad;
-            } else if (session <= nsessions) {
-                i32 first_no = 1;
-                u32 start_fad = 150;
-                disc.session_info(session, first_no, start_fad);
-                si[2] = first_no <= 0 ? 1 : first_no;
-                si[3] = start_fad >> 16;
-                si[4] = start_fad >> 8;
-                si[5] = start_fad;
-            }
-            dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_SES session %d", session);
-            spi_pio_end(si, packet_cmd.data_8[4], gds_pio_end);
+        case 0x10:
+            spi_request_status();
             break;
-        }
-        case 0x10: {
-            u32 fad = cdda.playing ? cdda.current_fad : (read_params.start_sector ? read_params.start_sector - 1 : 0);
-            u32 idx = disc.valid ? disc.get_track_from_LBA(fad) : 0;
-            u8 ctrl = 4, adr = 1;
-            if (disc.valid && idx < disc.num_tracks && disc.tracks[idx].mode == CDMODE_AUDIO) ctrl = 0;
-            u8 stat[10]{};
-            stat[0] = sector_number.status;
-            stat[1] = (sector_number.disc_format << 4) | (cdda.repeats & 0xF);
-            stat[2] = (ctrl << 4) | adr;
-            stat[3] = idx + 1;
-            stat[4] = 1;
-            stat[5] = fad >> 16;
-            stat[6] = fad >> 8;
-            stat[7] = fad;
-            dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_STAT status %d fad %d", sector_number.status, fad);
-            spi_pio_end(&stat[packet_cmd.data_8[2]], packet_cmd.data_8[4], gds_pio_end);
+        case 0x20:
+            spi_cd_play();
             break;
-        }
-        case 0x20: {
-            stream_cancel();
-            u32 param_type = packet_cmd.data_8[1] & 7;
-            auto &b = packet_cmd.data_8;
-            if (param_type == 1 || param_type == 2) {
-                bool msf = param_type == 2;
-                cdda.start_fad = cdda.current_fad = msf ? (b[2] * 60 * 75 + b[3] * 75 + b[4]) : ((b[2] << 16) | (b[3] << 8) | b[4]);
-                cdda.end_fad = msf ? (b[8] * 60 * 75 + b[9] * 75 + b[10]) : ((b[8] << 16) | (b[9] << 8) | b[10]);
-                cdda.repeats = b[6] & 0xF;
-                cdda.playing = 1;
-                cdda.buf_valid = false;
-                cdda_prefetch();
-                sector_number.status = GD_PLAY;
-                device_status.DSC = 1;
-            }
-            else if (param_type == 7 && sector_number.status == GD_PAUSE) {
-                cdda.playing = 1;
-                sector_number.status = GD_PLAY;
-            }
-            dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_PLAY ptype %d start %d end %d", param_type, cdda.start_fad, cdda.end_fad);
-            setstate(gds_procpacketdone);
+        case 0x40:
+            spi_get_subcode();
             break;
-        }
-        case 0x40: {
-            u32 format = packet_cmd.data_8[1] & 0xF;
-            u32 alloc_len = (packet_cmd.data_8[3] << 8) | packet_cmd.data_8[4];
-            u32 fad = cdda.playing ? cdda.current_fad : read_params.start_sector;
-            u8 sc[100]{};
-            sc[1] = sector_number.status == GD_PLAY ? 0x11 : (sector_number.status == GD_PAUSE ? 0x12 : 0x15);
-            u32 tracknum = 0, index = 0, mm = 0, ss = 0, ff = 0;
-            if (disc.valid) disc.track_CD_time(fad, tracknum, index, mm, ss, ff);
-            u32 elapsed = CD::msf_to_lba(mm, ss, ff);
-            u32 size = 4;
-            if (format == 1) {
-                size = 0xE;
-                sc[3] = 0xE;
-                sc[4] = (4 << 4) | 1;
-                sc[5] = tracknum + 1;
-                sc[6] = index;
-                sc[7] = elapsed >> 16;
-                sc[8] = elapsed >> 8;
-                sc[9] = elapsed;
-                sc[11] = fad >> 16;
-                sc[12] = fad >> 8;
-                sc[13] = fad;
-            }
-            else sc[3] = 4;
-            dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_GET_SCD fmt %d fad %d", format, fad);
-            u32 n = size < alloc_len ? size : alloc_len;
-            spi_pio_end(sc, n < sizeof(sc) ? n : sizeof(sc), gds_pio_end);
+        case 0x21:
+            spi_cd_seek();
             break;
-        }
-        case 0x21: {
-            stream_cancel();
-            u32 param_type = packet_cmd.data_8[1] & 7;
-            auto &b = packet_cmd.data_8;
-            dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_SEEK ptype %d", param_type);
-            switch (param_type) {
-                case 1: read_params.start_sector = (b[2] << 16) | (b[3] << 8) | b[4]; sector_number.status = GD_PAUSE; break;
-                case 2: read_params.start_sector = b[2] * 60 * 75 + b[3] * 75 + b[4]; sector_number.status = GD_PAUSE; break;
-                case 3: read_params.start_sector = 150; sector_number.status = GD_STANDBY; cdda.playing = 0; break;
-                case 4: sector_number.status = GD_PAUSE; cdda.playing = 0; break;
-                default: break;
-            }
-            device_status.DSC = 1;
-            setstate(gds_procpacketdone);
-            break;
-        }
         default:
             dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI CMD UNKNOWN!");
             printf("\nUNKNOWN SPI COMMAND %02x", static_cast<u32>(packet_cmd.data_8[0]));
             dbg_break("UNKNOWN SPI COMMAND", bus->master_cycles);
             break;
     }
+}
+
+void DRIVE::spi_set_mode() {
+    dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_SET_MODE");
+    set_mode_word_ofs = packet_cmd.data_8[2] >> 1;
+    u32 len = packet_cmd.data_8[4];
+    pio_buff.index = 0;
+    pio_buff.size = len >> 1;
+    pio_buff.next_state = gds_process_set_mode;
+    if (len == 0) setstate(gds_procpacketdone);
+    else setstate(gds_pio_get_data);
+}
+
+void DRIVE::spi_request_error() {
+    gd_printf("SPI_REQ_ERR cyc:%llu\n", sh4.clock.trace_cycles);
+    u8 resp[10];
+    resp[0] = 0xF0;
+    resp[1] = 0;
+    resp[2] = sns_key;
+    resp[3] = 0;
+    resp[4] = resp[5] = resp[6] = resp[7] = 0;
+    resp[8] = sns_asc;
+    resp[9] = sns_ascq;
+
+    spi_pio_end(resp, packet_cmd.data_8[4], gds_pio_end);
+    dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_ERR");
+
+    sns_key = 0;
+    sns_asc = 0;
+    sns_ascq = 0;
+    device_status.CHECK = 0;
+}
+
+void DRIVE::spi_get_toc() {
+    gd_printf("\nSPI GET TOC");
+    {
+        u32 *t0 = reinterpret_cast<u32 *>(disc.gdrom_toc[0].data);
+        u32 *t1 = reinterpret_cast<u32 *>(disc.gdrom_toc[1].data);
+        printf("\n[GET_TOC pkt %02x %02x %02x %02x %02x] LOW trk0=%08x first=%08x last=%08x leadout=%08x | HIGH trk2=%08x first=%08x last=%08x leadout=%08x",
+             packet_cmd.data_8[0], packet_cmd.data_8[1], packet_cmd.data_8[2], packet_cmd.data_8[3], packet_cmd.data_8[4],
+             t0[0], t0[99], t0[100], t0[101], t1[2], t1[99], t1[100], t1[101]);
+    }
+    dbgloglog_busn(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI GET TOC");
+
+    spi_pio_end(static_cast<u8 *>(disc.gdrom_toc[packet_cmd.data_8[1] & 1].data), (packet_cmd.data_8[4]) | (packet_cmd.data_8[3] << 8), gds_pio_end);
+}
+
+void DRIVE::spi_cd_read() {
+    // A data read stops any CDDA playback and takes the drive out of the PLAY state;
+    // real HW seeks to the data track. A loader that starts BGM then reads level data only
+    // clears its load-wait flag once the drive reports it left PLAY.
+    if (sector_number.status == GD_PLAY) sector_number.status = GD_PAUSE;
+    cdda.playing = 0;
+    cdda.buf_valid = false;
+    auto &rc = packet_cmd.GDReadBlock;
+    u32 sector_size = 2048;
+    if (rc.head && rc.subh && rc.data && rc.expdtype == 3 && rc.other == 0) sector_size = 2340;
+    else if (rc.other == 1 || rc.expdtype == 1) sector_size = 2352;
+
+    read_params.start_sector = rc.prmtype
+        ? (rc.b[2] * 60 * 75 + rc.b[3] * 75 + rc.b[4])
+        : ((rc.b[2] << 16) | (rc.b[3] << 8) | rc.b[4]);
+    read_params.remaining_sectors = (packet_cmd.data_8[0] == 0x30)
+        ? ((rc.b[8] << 16) | (rc.b[9] << 8) | rc.b[10])
+        : ((rc.b[6] << 8) | rc.b[7]);
+    read_params.sector_size = sector_size;
+
+    dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_READ fad %d count %d size %d dma %d",
+                  read_params.start_sector, read_params.remaining_sectors, sector_size, features & 1);
+    if (features & 1) {
+        setstate(gds_readsector_dma);
+        if (!gdrom_fast_read) stream_start();
+    } else {
+        setstate(gds_readsector_pio);
+    }
+}
+
+void DRIVE::spi_request_session() {
+    u32 session = packet_cmd.data_8[2];
+    u8 si[6]{};
+    si[0] = sector_number.status;
+    u32 nsessions = disc.valid ? disc.num_sessions() : 1;
+    if (session == 0) {
+        si[2] = nsessions;
+        u32 endfad = disc.end_of_last_track;
+        si[3] = endfad >> 16;
+        si[4] = endfad >> 8;
+        si[5] = endfad;
+    } else if (session <= nsessions) {
+        i32 first_no = 1;
+        u32 start_fad = 150;
+        disc.session_info(session, first_no, start_fad);
+        si[2] = first_no <= 0 ? 1 : first_no;
+        si[3] = start_fad >> 16;
+        si[4] = start_fad >> 8;
+        si[5] = start_fad;
+    }
+    dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_SES session %d", session);
+    spi_pio_end(si, packet_cmd.data_8[4], gds_pio_end);
+}
+
+void DRIVE::spi_request_status() {
+    u32 fad = cdda.playing ? cdda.current_fad : (read_params.start_sector ? read_params.start_sector - 1 : 0);
+    u32 idx = disc.valid ? disc.get_track_from_LBA(fad) : 0;
+    u8 ctrl = 4, adr = 1;
+    if (disc.valid && idx < disc.num_tracks && disc.tracks[idx].mode == CDMODE_AUDIO) ctrl = 0;
+    u8 stat[10]{};
+    stat[0] = sector_number.status;
+    stat[1] = (sector_number.disc_format << 4) | (cdda.repeats & 0xF);
+    stat[2] = (ctrl << 4) | adr;
+    stat[3] = idx + 1;
+    stat[4] = 1;
+    stat[5] = fad >> 16;
+    stat[6] = fad >> 8;
+    stat[7] = fad;
+    dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_REQ_STAT status %d fad %d", sector_number.status, fad);
+    spi_pio_end(&stat[packet_cmd.data_8[2]], packet_cmd.data_8[4], gds_pio_end);
+}
+
+void DRIVE::spi_cd_play() {
+    stream_cancel();
+    u32 param_type = packet_cmd.data_8[1] & 7;
+    auto &b = packet_cmd.data_8;
+    if (param_type == 1 || param_type == 2) {
+        bool msf = param_type == 2;
+        cdda.start_fad = cdda.current_fad = msf ? (b[2] * 60 * 75 + b[3] * 75 + b[4]) : ((b[2] << 16) | (b[3] << 8) | b[4]);
+        cdda.end_fad = msf ? (b[8] * 60 * 75 + b[9] * 75 + b[10]) : ((b[8] << 16) | (b[9] << 8) | b[10]);
+        cdda.repeats = b[6] & 0xF;
+        cdda.playing = 1;
+        cdda.buf_valid = false;
+        cdda_prefetch();
+        sector_number.status = GD_PLAY;
+        device_status.DSC = 1;
+    }
+    else if (param_type == 7 && sector_number.status == GD_PAUSE) {
+        cdda.playing = 1;
+        sector_number.status = GD_PLAY;
+    }
+    dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_PLAY ptype %d start %d end %d", param_type, cdda.start_fad, cdda.end_fad);
+    setstate(gds_procpacketdone);
+}
+
+void DRIVE::spi_get_subcode() {
+    u32 format = packet_cmd.data_8[1] & 0xF;
+    u32 alloc_len = (packet_cmd.data_8[3] << 8) | packet_cmd.data_8[4];
+    u32 fad = cdda.playing ? cdda.current_fad : read_params.start_sector;
+    u8 sc[100]{};
+    sc[1] = sector_number.status == GD_PLAY ? 0x11 : (sector_number.status == GD_PAUSE ? 0x12 : 0x15);
+    u32 tracknum = 0, index = 0, mm = 0, ss = 0, ff = 0;
+    if (disc.valid) disc.track_CD_time(fad, tracknum, index, mm, ss, ff);
+    u32 elapsed = CD::msf_to_lba(mm, ss, ff);
+    u32 size = 4;
+    if (format == 1) {
+        size = 0xE;
+        sc[3] = 0xE;
+        sc[4] = (4 << 4) | 1;
+        sc[5] = tracknum + 1;
+        sc[6] = index;
+        sc[7] = elapsed >> 16;
+        sc[8] = elapsed >> 8;
+        sc[9] = elapsed;
+        sc[11] = fad >> 16;
+        sc[12] = fad >> 8;
+        sc[13] = fad;
+    }
+    else sc[3] = 4;
+    dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_GET_SCD fmt %d fad %d", format, fad);
+    u32 n = size < alloc_len ? size : alloc_len;
+    spi_pio_end(sc, n < sizeof(sc) ? n : sizeof(sc), gds_pio_end);
+}
+
+void DRIVE::spi_cd_seek() {
+    stream_cancel();
+    u32 param_type = packet_cmd.data_8[1] & 7;
+    auto &b = packet_cmd.data_8;
+    dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI_CD_SEEK ptype %d", param_type);
+    switch (param_type) {
+        case 1: read_params.start_sector = (b[2] << 16) | (b[3] << 8) | b[4]; sector_number.status = GD_PAUSE; break;
+        case 2: read_params.start_sector = b[2] * 60 * 75 + b[3] * 75 + b[4]; sector_number.status = GD_PAUSE; break;
+        case 3: read_params.start_sector = 150; sector_number.status = GD_STANDBY; cdda.playing = 0; break;
+        case 4: sector_number.status = GD_PAUSE; cdda.playing = 0; break;
+        default: break;
+    }
+    device_status.DSC = 1;
+    setstate(gds_procpacketdone);
 }
 
 void DRIVE::mix_cdda(i32 &out_l, i32 &out_r) {
@@ -616,16 +644,7 @@ void DRIVE::setstate(gd_states instate)
             ATA_command();
             break;
         case gds_waitpacket:
-            dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: Wait for SPI Packet");
-
-            packet_cmd.index = 0;
-
-            interrupt_reason.CoD = 1;
-            device_status.BSY = 0;
-            interrupt_reason.IO = 0;
-
-            device_status.DRQ = 1;
-
+            enter_wait_packet();
             break;
         case gds_procpacket:
             dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: Process SPI Packet");
@@ -634,30 +653,11 @@ void DRIVE::setstate(gd_states instate)
             process_spi_cmd();
             break;
         case gds_procpacketdone:
-            dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: Process Packet Done");
-
-            device_status.DRDY = 1;
-            interrupt_reason.CoD = 1;
-            interrupt_reason.IO = 1;
-
-            device_status.DRQ = 0;
-            device_status.BSY = 0;
-
-            bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
-
-            setstate(gds_waitcmd);
+            enter_packet_done();
             break;
         case gds_pio_send_data:
         case gds_pio_get_data:
-            dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: PIO get/send");
-
-            gd_printf("\nPIO_SEND_DATA");
-            byte_count.u = static_cast<u16>(pio_buff.size << 1);
-            interrupt_reason.IO = (state == gds_pio_send_data) ? 1 : 0;
-            interrupt_reason.CoD = 0;
-            device_status.DRQ = 1;
-            device_status.BSY = 0;
-            bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+            enter_pio_transfer();
             break;
         case gds_pio_end:
             dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: PIO end");
@@ -668,40 +668,12 @@ void DRIVE::setstate(gd_states instate)
             break;
 
         case gds_process_set_mode:
-            dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: SET_MODE store");
-            device_status.DRQ = 0;
-            for (u32 i = 0; i < pio_buff.size && (set_mode_word_ofs + i) < reply_11_words; i++)
-                reply_11[set_mode_word_ofs + i] = pio_buff.data[i];
-            setstate(gds_procpacketdone);
+            enter_set_mode_store();
             break;
 
-        case gds_readsector_pio: {
-            device_status.BSY = 1;
-            u32 ssz = read_params.sector_size;
-            u32 off = read_user_offset(ssz, read_params.start_sector);
-            // byte_count is a 16-bit register: a full 32-sector (65536-byte) block would wrap it to 0,
-            // leaving the gdc driver to drain "0 bytes" and the command to never complete.
-            u32 max_sectors = ((sizeof(pio_buff.data) - 1) / ssz);
-            u32 n = read_params.remaining_sectors;
-            gd_states next = gds_pio_end;
-            if (n > max_sectors) {
-                n = max_sectors;
-                next = gds_readsector_pio;
-            }
-
-            u8 *dst = reinterpret_cast<u8 *>(pio_buff.data);
-            disc.prefetch(read_params.start_sector, n);
-            for (u32 i = 0; i < n; i++) {
-                u8 *src = disc.ptr_to_data_abs(read_params.start_sector + i);
-                if (src) memcpy(dst, src + off, ssz);
-                else memset(dst, 0, ssz);
-                dst += ssz;
-            }
-            read_params.start_sector += n;
-            read_params.remaining_sectors -= n;
-            spi_pio_end(nullptr, n * ssz, next);
+        case gds_readsector_pio:
+            enter_read_sector_pio();
             break;
-        }
 
         case gds_readsector_dma:
             dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: read sector (DMA)");
@@ -713,6 +685,80 @@ void DRIVE::setstate(gd_states instate)
             printf("\nGDROM UNIMPLEMENTED STATE %d", state);
             return;
     }
+}
+
+void DRIVE::enter_wait_packet() {
+    dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: Wait for SPI Packet");
+
+    packet_cmd.index = 0;
+
+    interrupt_reason.CoD = 1;
+    device_status.BSY = 0;
+    interrupt_reason.IO = 0;
+
+    device_status.DRQ = 1;
+}
+
+void DRIVE::enter_packet_done() {
+    dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: Process Packet Done");
+
+    device_status.DRDY = 1;
+    interrupt_reason.CoD = 1;
+    interrupt_reason.IO = 1;
+
+    device_status.DRQ = 0;
+    device_status.BSY = 0;
+
+    bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+
+    setstate(gds_waitcmd);
+}
+
+void DRIVE::enter_pio_transfer() {
+    dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: PIO get/send");
+
+    gd_printf("\nPIO_SEND_DATA");
+    byte_count.u = static_cast<u16>(pio_buff.size << 1);
+    interrupt_reason.IO = (state == gds_pio_send_data) ? 1 : 0;
+    interrupt_reason.CoD = 0;
+    device_status.DRQ = 1;
+    device_status.BSY = 0;
+    bus->sb.raise_interrupt(HOLLY::hirq_gdrom_cmd, -1);
+}
+
+void DRIVE::enter_set_mode_store() {
+    dbgloglog_busn(DCD_GDROM_STATE_CHANGE, DBGLS_TRACE, "GDROM: State: SET_MODE store");
+    device_status.DRQ = 0;
+    for (u32 i = 0; i < pio_buff.size && (set_mode_word_ofs + i) < reply_11_words; i++)
+        reply_11[set_mode_word_ofs + i] = pio_buff.data[i];
+    setstate(gds_procpacketdone);
+}
+
+void DRIVE::enter_read_sector_pio() {
+    device_status.BSY = 1;
+    u32 ssz = read_params.sector_size;
+    u32 off = read_user_offset(ssz, read_params.start_sector);
+    // byte_count is a 16-bit register: a full 32-sector (65536-byte) block would wrap it to 0,
+    // leaving the gdc driver to drain "0 bytes" and the command to never complete.
+    u32 max_sectors = ((sizeof(pio_buff.data) - 1) / ssz);
+    u32 n = read_params.remaining_sectors;
+    gd_states next = gds_pio_end;
+    if (n > max_sectors) {
+        n = max_sectors;
+        next = gds_readsector_pio;
+    }
+
+    u8 *dst = reinterpret_cast<u8 *>(pio_buff.data);
+    disc.prefetch(read_params.start_sector, n);
+    for (u32 i = 0; i < n; i++) {
+        u8 *src = disc.ptr_to_data_abs(read_params.start_sector + i);
+        if (src) memcpy(dst, src + off, ssz);
+        else memset(dst, 0, ssz);
+        dst += ssz;
+    }
+    read_params.start_sector += n;
+    read_params.remaining_sectors -= n;
+    spi_pio_end(nullptr, n * ssz, next);
 }
 
 void DRIVE::reset() {

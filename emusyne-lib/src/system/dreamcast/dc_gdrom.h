@@ -69,6 +69,11 @@ struct DRIVE {
     void clear_interrupt();
     void setdisc();
     void setstate(gd_states state);
+    void enter_wait_packet();
+    void enter_packet_done();
+    void enter_pio_transfer();
+    void enter_set_mode_store();
+    void enter_read_sector_pio();
     void dma_start();
     void dma_complete_now();
     void do_dma_done();
@@ -215,6 +220,15 @@ struct DRIVE {
 private:
     void spi_pio_end(const u8* buffer, u32 len, gd_states next_state);
     void process_spi_cmd();
+    void spi_set_mode();
+    void spi_request_error();
+    void spi_get_toc();
+    void spi_cd_read();
+    void spi_request_session();
+    void spi_request_status();
+    void spi_cd_play();
+    void spi_get_subcode();
+    void spi_cd_seek();
     void ATA_command();
 };
 }
