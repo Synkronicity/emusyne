@@ -17,8 +17,6 @@ static inline int16_t ymz_step(u8 step, i16 &history, i16 &step_size)
 
 void audio_channel::get_next_sample() {
     sample.history = sample.current;
-    // ADPCM loop seam: save the decoder state the first time we reach the loop-start sample, and
-    // restore it on every later loop.
     if ((regs.PCMS == 2 || regs.PCMS == 3) && regs.LPCTL && adpcm.sample_num == regs.LSA) {
         if (!adpcm.in_loop) {
             adpcm.in_loop = true;
@@ -289,8 +287,8 @@ void audio_channel::disable() {
 }
 
 void audio_channel::end_processing() {
-    // Park a finished channel: EG_Release, full attenuation, current-addr 0. A sound driver polls
-    // the channel monitor to decide when a voice is free to reuse.
+    // A finished channel: EG_Release, full attenuation, current-addr 0. A sound driver polls the
+    // channel monitor to decide when a voice is free to reuse.
     keyed_on = false;
     regs.SGC = 3;
     eg_val = 0x3FFu << EG_SHIFT;

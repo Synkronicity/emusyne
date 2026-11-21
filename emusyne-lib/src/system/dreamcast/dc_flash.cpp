@@ -6,7 +6,6 @@
 namespace DREAMCAST {
 
 u64 FLASH::read(u32 addr, u8 sz) {
-    //*success = true;
     u32 full_addr = addr;
     addr &= 0x1FFFF;
     u8 *flash_mem = mem ? mem : buf.ptr;
@@ -72,19 +71,18 @@ void FLASH::fixup() {
 
     u8 block[BLK];
     memset(block, 0xFF, sizeof(block));
-    u32 now = bus->rtc.base; // absolute wall-clock base
+    u32 now = bus->rtc.base;
     block[0] = 0x05; block[1] = 0x00; // block_id = SYSCFG
     block[2] = now & 0xFF; block[3] = (now >> 8) & 0xFF; // time_lo
     block[4] = (now >> 16) & 0xFF; block[5] = (now >> 24) & 0xFF; // time_hi
     block[6] = 0; // time_zone
     block[7] = (bus->settings.language <= 5) ? static_cast<u8>(bus->settings.language) : 1; // BIOS UI language
-    block[8] = 1; // audio: 0 = mono, 1 = stereo (KOS flashrom syscfg). Hardware default is stereo;
-                // this block is rewritten every boot, so 0 here forced every syscfg-honoring game to mono.
+    block[8] = 1; // audio: 0 = mono, 1 = stereo. Hardware default is stereo.
     block[9] = 1; // autostart -> BIOS boots the disc without the menu
     u16 crc = dc_flash_crc(block);
     block[62] = crc & 0xFF;
     block[63] = (crc >> 8) & 0xFF;
-    memcpy(flash_mem + OFF + 1 * BLK, block, BLK); // data block 1 = syscfg
+    memcpy(flash_mem + OFF + 1 * BLK, block, BLK);
 
     u8 *bitmap = flash_mem + OFF + BITMAP * BLK; // block 255: allocation bitmap
     memset(bitmap, 0xFF, BLK);

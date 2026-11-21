@@ -121,8 +121,7 @@ void core::load_dma_cache() {
 // placed RAMFC, and only while CACHE1 is free to change channels. The outgoing channel's context
 // goes back to its entry. The switch also opens DMA_PUSH access for the incoming channel. Drivers
 // retire a channel by loading the null context with access closed and start the next one with
-// nothing but its PUT, so the hardware must reopen it: nouveau's channel stop, and the 45.23
-// driver's channel 0.
+// nothing but its PUT, so the hardware must reopen it.
 bool core::switch_channel(u32 channel) {
     auto &cache = pfifo.cache;
     if (!(cache.caches & 1) || !(pfifo.configured & 2) || !(cache.channel_mode & (1u << channel))) return false;

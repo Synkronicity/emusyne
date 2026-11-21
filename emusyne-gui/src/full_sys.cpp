@@ -4406,7 +4406,6 @@ static std::string screenshot_folder_piece(std::string_view in)
     return out;
 }
 
-// root/<system>/<game>, a piece left out where nothing of it is left for a folder's name.
 static std::filesystem::path game_folder_under(std::filesystem::path dir, std::string_view system, std::string_view game)
 {
     for (const std::string_view piece : {system, game}) {

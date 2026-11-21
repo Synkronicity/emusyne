@@ -214,8 +214,7 @@ core::core(scheduler_t *scheduler_in, u64 *master_clock_in) :
     timing.ram_16bit_divisor = timing.master_clock_speed / 5644800.0;
     init_arm();
 
-    // G2 bus is 16-bit @ 25 MHz => 16 transfers per 32 bytes;
-    // at 200 MHz master that is 128 cyc/32B.
+    // G2 bus is 16-bit @ 25 MHz => 16 transfers per 32 bytes.
     timing.transfer_32_bytes = timing.master_clock_speed / 25000000.0 * 16.0;
 
     for (u32 i = 0; i < 3; i++) {

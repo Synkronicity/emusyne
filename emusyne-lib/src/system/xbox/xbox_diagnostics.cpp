@@ -74,11 +74,10 @@ void DIAGNOSTICS::resolve_kernel_watch() {
     watch.last_launch = ram_dword(watch.launch_at);
 }
 
-// The display mode the kernel set for the title, AvSetDisplayMode: the TV encoder's active
-// lines a field, register 84h with 86h bit 7 above it: 288 for PAL's 625-line 50 Hz frame,
-// 240-242 for the 525-line 60 Hz frame of NTSC and PAL60. The refresh is the encoder's: its
-// clock drives the CRTC, which keeps 525 lines a frame for a 640x480 picture the encoder
-// scales to PAL's 576.
+// The TV encoder's active lines a field, register 84h with 86h bit 7 above it: 288 for PAL's
+// 625-line 50 Hz frame, 240-242 for the 525-line 60 Hz frame of NTSC and PAL60. The refresh is
+// the encoder's: its clock drives the CRTC, which keeps 525 lines a frame for a 640x480 picture
+// the encoder scales to PAL's 576.
 void DIAGNOSTICS::report_display_mode() {
     auto &watch = kernel_watch;
     if (const auto &fp = bus->gpu.fp; fp.vdisplay_end && fp.vtotal > fp.vdisplay_end) {

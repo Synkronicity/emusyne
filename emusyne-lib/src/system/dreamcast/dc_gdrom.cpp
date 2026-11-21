@@ -454,8 +454,7 @@ void DRIVE::spi_get_toc() {
 
 void DRIVE::spi_cd_read() {
     // A data read stops any CDDA playback and takes the drive out of the PLAY state;
-    // real HW seeks to the data track. A loader that starts BGM then reads level data only
-    // clears its load-wait flag once the drive reports it left PLAY.
+    // real HW seeks to the data track.
     if (sector_number.status == GD_PLAY) sector_number.status = GD_PAUSE;
     cdda.playing = 0;
     cdda.buf_valid = false;
@@ -738,8 +737,7 @@ void DRIVE::enter_read_sector_pio() {
     device_status.BSY = 1;
     u32 ssz = read_params.sector_size;
     u32 off = read_user_offset(ssz, read_params.start_sector);
-    // byte_count is a 16-bit register: a full 32-sector (65536-byte) block would wrap it to 0,
-    // leaving the gdc driver to drain "0 bytes" and the command to never complete.
+    // byte_count is a 16-bit register: a full 32-sector (65536-byte) block would wrap it to 0.
     u32 max_sectors = ((sizeof(pio_buff.data) - 1) / ssz);
     u32 sectors = read_params.remaining_sectors;
     gd_states next = gds_pio_end;

@@ -24,12 +24,10 @@
 namespace fs = std::filesystem;
 
 namespace {
-// The most a text file brings: its newest part.
 constexpr u64 text_limit = 32ull << 20;
 
-// The user's home folder as text spells it, and the user's name, for scrub().
 struct user_spellings {
-    std::vector<std::string> homes; // longest first
+    std::vector<std::string> homes;
     std::vector<std::string> names;
 };
 
@@ -42,14 +40,13 @@ struct report_plan {
     bug_report::capture capture;
     bool capture_asked{};
     bool xbox{};
-    std::vector<std::string> summary; // before its list of the files
+    std::vector<std::string> summary;
     user_spellings user;
 };
 
 bool separator(char c) { return c == '/' || c == '\\'; }
 char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
 bool ascii_alnum(char c) { return (c >= '0' && c <= '9') || (ascii_lower(c) >= 'a' && ascii_lower(c) <= 'z'); }
-// A character a name goes on with: a name's end is any other.
 bool name_char(char c) { return ascii_alnum(c) || c == '_' || c == '-' || static_cast<u8>(c) >= 0x80; }
 
 bool same_text(std::string_view a, std::string_view b) {
@@ -62,8 +59,6 @@ std::string utf8(const fs::path &path) {
     return std::string(text.begin(), text.end());
 }
 
-// The length of `text` from `at` that spells `needle`: its letters in either case, and each run of separators
-// one or more of either slash ("\\" as escaped text writes one too); 0 where it does not.
 size_t spelled(std::string_view text, size_t at, std::string_view needle) {
     size_t t = at, n = 0;
     while (n < needle.size()) {
@@ -81,7 +76,6 @@ size_t spelled(std::string_view text, size_t at, std::string_view needle) {
     return t - at;
 }
 
-// The home folder as <home>, then the user's name where a path has it as a folder or file's name as <user>.
 std::string scrub(std::string_view text, const user_spellings &user) {
     std::string out;
     out.reserve(text.size());
@@ -135,14 +129,13 @@ void add_spelling(std::vector<std::string> &to, std::string text) {
     to.push_back(std::move(text));
 }
 
-// A name of one character (Android's home, /storage/emulated/0) would be too many paths' folders.
+// A name of one character: Android's home, /storage/emulated/0.
 void add_name(user_spellings &user, std::string name) {
     if (name.size() >= 2) add_spelling(user.names, std::move(name));
 }
 
 void add_home(user_spellings &user, std::string home) {
     while (!home.empty() && separator(home.back())) home.pop_back();
-    // A home of a drive or the root alone would be every path.
     if (home.find_first_of("/\\") == std::string::npos || last_component(home).empty()) return;
     add_name(user, last_component(home));
     add_spelling(user.homes, std::move(home));
@@ -208,7 +201,6 @@ std::string local_time(const char *format) {
     return std::strftime(text, sizeof text, format, &local) ? std::string(text) : std::string();
 }
 
-// A piece of the zip's name: letters and digits, each run of anything else one '-'.
 std::string name_piece(std::string_view text) {
     std::string out;
     for (const char c : text) {
@@ -234,7 +226,6 @@ std::string row(const char *label, const std::string &value) {
     return text + value;
 }
 
-// The newest file in `dir` with that extension, or an empty path.
 fs::path newest_file(const fs::path &dir, std::string_view extension) {
     fs::path newest;
     fs::file_time_type newest_time{};
@@ -252,7 +243,6 @@ fs::path newest_file(const fs::path &dir, std::string_view extension) {
     return newest;
 }
 
-// A file's bytes, its last `limit` of them where it is longer (`left_out`: the rest).
 bool read_file(const fs::path &path, u64 limit, std::string &out, u64 &left_out) {
     left_out = 0;
     std::ifstream file(path, std::ios::binary);
@@ -279,7 +269,6 @@ std::FILE *open_file(const fs::path &path, const char *mode) {
 #endif
 }
 
-// The summary's lines before its list of files: the build, this computer, and the game.
 std::vector<std::string> summary_lines(imgui_emusyne_app &app, full_system *f) {
     std::vector<std::string> lines;
     lines.push_back("Bug report, saved " + local_time("%Y-%m-%d %H:%M:%S"));
@@ -322,7 +311,6 @@ bool write_report(const report_plan &p, std::string &outcome) {
         ok = mz_zip_writer_add_mem(&zip, entry, data.data(), data.size(), level);
         listed.push_back(std::string(entry) + ": " + what + ", " + size_text(data.size()));
     };
-    // A text file, scrubbed, its newest part where it is long.
     const auto add_text = [&](const char *entry, const fs::path &path, const std::string &what) {
         std::string text;
         u64 cut = 0;

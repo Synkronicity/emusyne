@@ -35,7 +35,7 @@ u64 core::read_reg8(u32 addr, bool *success) {
     if (addr < 0x80'2000) {
         return channels[getbits<7, 12>(addr)].read_reg8(addr & 0x7F, success);
     }
-    if (addr < 0x80'2048) { // DSP-out mixer block: EFREG0-15 + EXTS0/1, TWO bytes each -- 0x2044's
+    if (addr < 0x80'2048) { // DSP-out mixer block: EFREG0-15 + EXTS0/1, TWO bytes each
         return addr & 1 ? regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFSDL : regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFPAN;
     }
     u32 result = 0;
@@ -166,9 +166,6 @@ u64 core::read_reg8(u32 addr, bool *success) {
         return getbyte(dsp.MADRS[n], addr & 1);
     }
     DSPA(0x0080'3400, 0x0080'3BFF)
-    // n = addr >> 2
-    // n & 3 is MPRO portion
-    // n >> 2 is MPRO num
         u64 mpro_word = dsp.MPRO[n >> 2];
         switch (n & 3) {
             case 0: return getbyte(mpro_word >> 48, addr & 1);
@@ -214,9 +211,7 @@ u64 core::read_reg8(u32 addr, bool *success) {
 }
 
 void core::write_reg8(u32 addr, u16 val, bool *success) {
-    // Eachc hannel is 0x80 long
-    // so bits 00..7F are the reg # so bits 0-6
-    //
+    // Eachc hannel is 0x80 long so bits 0-6 are the reg #
     if ((addr & 3) > 1) return;
     if (addr < 0x80'2000) {
         channels[getbits<7, 12>(addr)].write_reg8(addr & 0x7F, val, success);
@@ -246,7 +241,7 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
             regs.RBL = getbits<5, 6>(val);
             regs.TSTB0 = getbit<7>(val);
             return;
-        case 0x0080'2808: return; //regs.MIBUF = val & 0xFF; return;
+        case 0x0080'2808: return;
         case 0x0080'2809:
             return;
         case 0x0080'280C:
@@ -320,7 +315,6 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
 
         case 0x0080'2C00: {
             // Level-gated ARM reset: the ARM runs iff ARMRST==0.
-            // Reset the ARM on the held->released edge.
             bool releasing = (regs.ARMRST & 1) && !(val & 1);
             regs.ARMRST = val & 1;
             printf("\nAICA: ARMRST=%d (arm %s)%s", regs.ARMRST, regs.ARMRST ? "HELD" : "ENABLED", releasing ? " <reset>" : "");

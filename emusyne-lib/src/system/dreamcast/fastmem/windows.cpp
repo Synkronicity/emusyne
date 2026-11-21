@@ -680,7 +680,7 @@ void mmu_flush() {
             for (auto &kv : views) {
                 u32 idx = kv.first, count = view_len(kv.second), pa0 = view_pa0(kv.second);
                 u32 va0 = idx << 12;
-                if (va0 & 0x8000'0000u) continue; // P1/P2 identity view: translation cannot change
+                if (va0 & 0x8000'0000u) continue; // P1/P2 identity: translation cannot change
 #if DC_HOSTMMU_DIAG
                 checked++;
 #endif

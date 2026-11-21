@@ -38,8 +38,7 @@ struct host_thread {
     u64 service_at{};
     std::atomic<u64> urgent{}, signal{};
     std::atomic<u64> epoch{};
-    // Forza's DirectSound tests EP P:0006 for its sentinel on each call, about 85 times
-    // a second.
+    // Forza's DirectSound tests EP P:0006 for its sentinel on each call.
     struct { u32 offset{~0u}, value{}; u64 at{}; } recent[4];
     u32 recent_next{};
     bool poll_detected{};

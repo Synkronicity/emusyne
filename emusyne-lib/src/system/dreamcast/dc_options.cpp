@@ -52,7 +52,7 @@ bool core::sh4_execution_option_changed(const char *key, i32 value) {
         }
     }
     else if (strcmp(key, "sh4_hw_undefined_map") == 0) {
-        cpu.set_hw_undef_map(value != 0); // undefined->NOP + 273 structured illegals + rts/rte aliases
+        cpu.set_hw_undef_map(value != 0);
     }
     else if (strcmp(key, "sh4_fp_pr_pin") == 0) {
         cpu.fp_pr_pin = (value != 0);

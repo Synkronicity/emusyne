@@ -105,7 +105,7 @@ void core::start_render() {
         touch_area32(bg_param_addr & 0x7FFFFC, (bg_param_addr & 0x7FFFFC) + 4);
         u32 isp = static_cast<u32>(cR32(RAM, pvr_map32(bg_param_addr)));
         bool tex = (isp >> 25) & 1, uv16 = (isp >> 22) & 1;
-        u32 vstride = (3 + ISP_BACKGND_T.skip * (ISP_BACKGND_T.shadow + 1)) * 4; // bytes per vertex
+        u32 vstride = (3 + ISP_BACKGND_T.skip * (ISP_BACKGND_T.shadow + 1)) * 4;
         u32 vbase = bg_param_addr + 12 + (ISP_BACKGND_T.shadow ? 8 : 0) + ISP_BACKGND_T.tag_offset * vstride;
         u32 color_offset = 12 + (tex ? (uv16 ? 4 : 8) : 0); // x,y,z, optional UV, then packed base colour
         touch_area32((vbase + color_offset) & 0x7FFFFC, ((vbase + color_offset) & 0x7FFFFC) + 4);
@@ -127,8 +127,6 @@ void core::start_render() {
             hw_snap.clip_y0 = static_cast<u16>(FB_Y_CLIP.min);
             hw_snap.clip_y1 = static_cast<u16>(FB_Y_CLIP.max);
             hw_snap.hscale = (SCALER_CTL.u >> 16) & 1; // hscale=1: geometry is in 2x-horizontal space
-            // RTT target (bit 24): the render size is the texture buffer's, not the screen:
-            // width from the line stride / bytes-per-pixel, height from the pixel clip.
             if (FB_W_SOF1.u & 0x0100'0000u) {
                 u32 bpp = fb_bpp(FB_W_CTRL.fb_packmode);
                 hw_snap.fb_w = bpp ? (FB_W_LINESTRIDE.u * 8) / bpp : 640;

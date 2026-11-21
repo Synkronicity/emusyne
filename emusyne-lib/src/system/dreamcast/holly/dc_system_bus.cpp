@@ -27,7 +27,6 @@ void SYSTEM_BUS::raise_interrupt(HOLLY::interruptmasks irq_num, i64 delay)
     HOLLY::g_holly_irq_cnt[(irq_num >> 8) & 3][irq_num & 0x1F]++;
 #endif
     u32 imask = 1 << (irq_num & 0xFF);
-    ///G2DTNRM
     if (irq_num & 0x100) {
         if (io.SB_G2DTEXT & imask) bus->g2.dma_irq_trigger();
         if (io.SB_PDTEXT & imask) bus->holly.pvr_dma_irq_trigger();
@@ -157,7 +156,7 @@ void SYSTEM_BUS::write_C2DST(u32 val)
                 bus->holly.TA_FIFO_DMA(bus->cpu.dmac.channels[2].SAR, len, bus->holly.RAM, (8 * 1024 * 1024));
             }
             else {
-                bus->holly.yuv_dma(bus->cpu.dmac.channels[2].SAR, len); // sec. 3.8 YUV-data converter
+                bus->holly.yuv_dma(bus->cpu.dmac.channels[2].SAR, len); // YUV-data converter
                 bus->cpu.dmac.channels[2].SAR += len;
             }
         }
@@ -180,12 +179,12 @@ void SYSTEM_BUS::write_C2DST(u32 val)
 
 void SYSTEM_BUS::write_SDST(u32 val)
 {
-    // PVR Sort-DMA (pre-sorted translucent path; sec. 3.7). Walks a link-address table at SB_SDSTAW and feeds
-    // each referenced Global-Parameter block into the TA. Each block carries its own transfer size at
-    // +0x18 ("Data Size for Sort DMA", in 32-byte units) and the next link at +0x1C ("Next Address for
-    // Sort DMA"); a link of 1 fetches the next table entry, 2 ends the transfer. SB_SDBAAW is the block
-    // base; SB_SDWLT picks 16/32-bit table entries; SB_SDLAS picks 32-byte-unit vs byte link addressing.
-    // HL submits its frame geometry through this and waits on the completion IRQ (SB_ISTNRM bit 20).
+    // PVR Sort-DMA, the pre-sorted translucent path: walks a link-address table at SB_SDSTAW and
+    // feeds each referenced Global-Parameter block into the TA. Each block carries its own transfer
+    // size at +0x18, "Data Size for Sort DMA" in 32-byte units, and the next link at +0x1C, "Next
+    // Address for Sort DMA"; a link of 1 fetches the next table entry, 2 ends the transfer.
+    // SB_SDBAAW is the block base; SB_SDWLT picks 16/32-bit table entries; SB_SDLAS picks
+    // 32-byte-unit vs byte link addressing. Completion IRQ: SB_ISTNRM bit 20.
     if (!(val & 1)) return;
     auto *ram = static_cast<u8 *>(bus->RAM);
     u32 sddiv = 0;
@@ -212,7 +211,7 @@ void SYSTEM_BUS::write_SDST(u32 val)
 
 void SYSTEM_BUS::write(u32 addr, u8 size, u64 val, bool *success) {
     switch (addr) {
-        case 0x005F6800: { io.SB_C2DSTAT = (val & 0x03FFFFE0); /*printf("\nSB-C2DSTAT WRITE %08llx cyc:%llu", val, sh4.trace_cycles)*/ (void)0; return; }
+        case 0x005F6800: { io.SB_C2DSTAT = (val & 0x03FFFFE0); (void)0; return; }
         case 0x005F6804: { io.SB_C2DLEN = (val & 0x00FFFFE0); return; }
         case 0x005F6808: { io.SB_C2DST = (val & 1); write_C2DST(val); return; }
         case 0x005F6810: { io.SB_SDSTAW = (val & 0x07FFFFE0); return; }
@@ -229,18 +228,18 @@ void SYSTEM_BUS::write(u32 addr, u8 size, u64 val, bool *success) {
         case 0x005F68A0: { io.SB_RBSPLT = (val & 0x80000000); return; }
         case 0x005F68A4: { io.SB_UKN5F68A4 = val; return; }
         case 0x005F68AC: { io.SB_UKN5F68AC = val; return; }
-        case 0x005F6900: { io.SB_ISTNRM.u &= ~val; recalc_interrupts() /*; printf("\nSB_ISTNRM wrote: %08llx cyc:%llu", val, sh4.trace_cycles);*/; return; }
+        case 0x005F6900: { io.SB_ISTNRM.u &= ~val; recalc_interrupts(); return; }
         case 0x005F6904: { warn_printf("\nWarning, writes to SB_ISTEXT at 0x005F6904 are not allowed!"); return; }
-        case 0x005F6908: { io.SB_ISTERR.u &= ~val; recalc_interrupts() /*; printf("\nSB_ISTERR write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
-        case 0x005F6910: { io.SB_IML2NRM = val; recalc_interrupts(); /*printf("\nSB_IML2NRM wrote: %08llu cyc: %llx", val, sh4.trace_cycles)*/ ; return; }
-        case 0x005F6914: { io.SB_IML2EXT.u = val & 0x0000000F; recalc_interrupts() /*; printf("\nSB_IML2EXT write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
-        case 0x005F6918: { io.SB_IML2ERR.u = val & 0x9FFFFFFF; recalc_interrupts() /*; printf("\nSB_IML2ERR write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
-        case 0x005F6920: { io.SB_IML4NRM = val; recalc_interrupts(); /*printf("\nSB_IML4NRM wrote: %08llx cyc: %llu", val, sh4.trace_cycles)*/ ; return; }
-        case 0x005F6924: { io.SB_IML4EXT.u = val & 0x0000000F; recalc_interrupts() /*; printf("\nSB_IML4EXT write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
-        case 0x005F6928: { io.SB_IML4ERR.u = val & 0x9FFFFFFF; recalc_interrupts() /*; printf("\nSB_IML4ERR write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
-        case 0x005F6930: { io.SB_IML6NRM = val; recalc_interrupts(); /*printf("\nSB_IML6NRM wrote: %08llx cyc: %llu", val, sh4.trace_cycles)*/ ; return; }
-        case 0x005F6934: { io.SB_IML6EXT.u = val & 0x0000000F; recalc_interrupts() /*; printf("\nSB_IML6EXT write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
-        case 0x005F6938: { io.SB_IML6ERR.u = val & 0x9FFFFFFF; recalc_interrupts() /*; printf("\nSB_IML6ERR write: %08llx cyc:%llu", val, sh4.trace_cycles)*/; return; }
+        case 0x005F6908: { io.SB_ISTERR.u &= ~val; recalc_interrupts(); return; }
+        case 0x005F6910: { io.SB_IML2NRM = val; recalc_interrupts(); ; return; }
+        case 0x005F6914: { io.SB_IML2EXT.u = val & 0x0000000F; recalc_interrupts(); return; }
+        case 0x005F6918: { io.SB_IML2ERR.u = val & 0x9FFFFFFF; recalc_interrupts(); return; }
+        case 0x005F6920: { io.SB_IML4NRM = val; recalc_interrupts(); ; return; }
+        case 0x005F6924: { io.SB_IML4EXT.u = val & 0x0000000F; recalc_interrupts(); return; }
+        case 0x005F6928: { io.SB_IML4ERR.u = val & 0x9FFFFFFF; recalc_interrupts(); return; }
+        case 0x005F6930: { io.SB_IML6NRM = val; recalc_interrupts(); ; return; }
+        case 0x005F6934: { io.SB_IML6EXT.u = val & 0x0000000F; recalc_interrupts(); return; }
+        case 0x005F6938: { io.SB_IML6ERR.u = val & 0x9FFFFFFF; recalc_interrupts(); return; }
         case 0x005F6940: { io.SB_PDTNRM = val & 0b111111'11111111'11111111; return; }
         case 0x005F6944: { io.SB_PDTEXT = val & 0b1111; return; }
         case 0x005F6950: { io.SB_G2DTNRM = val & 0b111111'11111111'11111111; return; }

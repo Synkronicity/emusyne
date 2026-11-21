@@ -12,7 +12,7 @@
 namespace {
 
 constexpr f32 two_pi = 6.28318530718f;
-constexpr f32 max_pitch = 0.2475f; // turns, just short of straight up or down
+constexpr f32 max_pitch = 0.2475f;
 constexpr f32 max_dt = 0.1f;
 constexpr f32 mouse_radians_per_point = 0.0025f;
 constexpr f32 pad_look_radians_per_second = 3.0f;
@@ -28,7 +28,6 @@ constexpr f32 max_move_speed = 1000.0f;
 constexpr f32 min_look_sensitivity = 0.1f;
 constexpr f32 max_look_sensitivity = 5.0f;
 constexpr f32 max_pad_dead_zone = 0.5f;
-// A right press that captured the mouse and is held longer than this frees it on release.
 constexpr f64 hold_to_look_seconds = 0.3;
 
 constexpr const char *look_sensitivity_key = "fps_camera_look_sensitivity";
@@ -39,15 +38,13 @@ constexpr const char *pad_dead_zone_key = "fps_camera_pad_dead_zone";
 struct options {
     f32 look_sensitivity{1.0f};
     bool invert_y{};
-    f32 move_speed{3.0f}; // scene units a second
+    f32 move_speed{3.0f};
     f32 pad_dead_zone{0.15f};
 };
 
 struct controls_state {
-    // The window whose camera was clicked into: one focused some other way (when the window above it closes)
-    // leaves the keyboard and pads to the game.
     ImGuiID engaged{};
-    bool claimed{}; // a camera window had focus this frame
+    bool claimed{};
     bool owns{};
     bool captured{};
     bool capture_press_held{};
@@ -93,8 +90,6 @@ void release_mouse()
     cam.mouse_dx = cam.mouse_dy = 0.0f;
 }
 
-// Nothing on the keyboard or a pad is held: what was held for the camera can no longer reach the
-// machine.
 bool host_input_idle()
 {
     for (i32 key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_GamepadStart; ++key)
@@ -112,7 +107,6 @@ bool host_input_idle()
     return true;
 }
 
-// A radial dead zone, the rest of the throw rescaled to 0..1 and raised to curve.
 void shape_stick(f32 &x, f32 &y, f32 dead_zone, f32 curve)
 {
     const f32 length = std::sqrt(x * x + y * y);
@@ -132,8 +126,6 @@ f32 shape_trigger(f32 value)
     return std::min((value - trigger_dead_zone) / (1.0f - trigger_dead_zone), 1.0f);
 }
 
-// Turns by yaw and pitch (radians), then moves distance along the new view: forward follows the pitch,
-// right stays level and up is the world's.
 void move_pose(f32 (&pos)[3], f32 (&rot)[2], f32 forward, f32 right, f32 up, f32 distance, f32 yaw, f32 pitch)
 {
     rot[0] = std::clamp(rot[0] + pitch / two_pi, -max_pitch, max_pitch);

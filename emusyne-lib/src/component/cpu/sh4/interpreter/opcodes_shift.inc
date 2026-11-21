@@ -37,7 +37,6 @@ SH4ins(SHAD) {
     if (sign == 0) RN <<= RM & 0x1F;
     else if ((RM & 0x1F) == 0)
     {
-        //RN=(u32)(((i32)RN)>>31);
         if ((RN & 0x80000000) == 0) RN = 0;
         else RN = 0xFFFFFFFF;
     }

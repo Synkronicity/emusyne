@@ -77,7 +77,7 @@ struct core final : jsm_system {
     LPC lpc{this};
     PIT pit{this};
     RTC rtc{this};
-    // The CPU counts its own ticks, hundredths of a 733 MHz cycle.
+    // CPU ticks, hundredths of a 733 MHz cycle.
     static constexpr u64 timing_hz = TIMING::split_clock::board_hz;
     static constexpr u64 cpu_tick_hz = 73'300'000'000ull;
     void advance_gpu(u64 now);
@@ -339,11 +339,7 @@ struct core final : jsm_system {
     i64 next_deadline{};
     // Free-running scanout; PCRTC delivers the vblank interrupt.
     u64 gpu_vblank_at{};
-    // When a bus-master transfer's interrupt comes. Instant: inside the store that started it,
-    // where the thread that started a read finds it finished before it waits and never gives way:
-    // Morrowind draws nothing through a load. 10 us alone was sooner than True Crime: New York
-    // City's loader allowed, which never issued its next read. The hard disk a 5400 rpm IDE disk,
-    // the DVD a 5x CAV drive that spins up before it reads a disc.
+    // The hard disk a 5400 rpm IDE disk, the DVD a 5x CAV drive that spins up before it reads a disc.
     enum class drive_timing : u8 { instant, fast, realistic };
     drive_timing drive_timing_mode{drive_timing::fast};
     drive_timing drive_timing_option{drive_timing::fast};
@@ -423,8 +419,7 @@ struct core final : jsm_system {
     bool host_zone_known{};
     u8 av_pack{6};
     void apply_console_options();
-    // The game disc in the drive, default.xbe's certificate, and the x87 precision its title asks
-    // for: FP32, the Xbox's own.
+    // The game disc in the drive, default.xbe's certificate, and the x87 precision: FP32, the Xbox's own.
     u32 disc_title{};
     char disc_title_name[96]{};
     std::atomic<u32> disc_title_serial{};

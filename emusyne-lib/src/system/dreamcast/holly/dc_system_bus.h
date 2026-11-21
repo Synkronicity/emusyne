@@ -34,7 +34,7 @@ struct SYSTEM_BUS {
         u32 SB_RBSPLT{}; // 0x005F68A0
         u32 SB_UKN5F68A4{}; // 0x005F68A4
         u32 SB_UKN5F68AC{}; // 0x005F68AC
-        union { // SB_ISTNRM
+        union {
             struct {
                 u32 render_end_video : 1; //1
                 u32 render_end_isp : 1; // 2
@@ -61,7 +61,7 @@ struct SYSTEM_BUS {
             };
             u32 u{};
         } SB_ISTNRM; // 0x005F6900
-        union { // SB_ISTEXT
+        union {
             struct {
                 u32 gdrom : 1;
                 u32 aica : 1;
@@ -70,7 +70,7 @@ struct SYSTEM_BUS {
             };
             u32 u{};
         } SB_ISTEXT; // 0x005F6904
-        union { // SB_ISTERR
+        union {
             struct {
                 u32 render_isp_out_of_cache : 1;
                 u32 render_hazard_processing_strip_buffer : 1;
@@ -107,7 +107,7 @@ struct SYSTEM_BUS {
             u32 u{};
         } SB_ISTERR; // 0x005F6908
         u32 SB_IML2NRM{}; // 0x005F6910
-        union { // SB_IML2EXT
+        union {
             struct {
                 u32 gdrom : 1;
                 u32 aica : 1;
@@ -116,7 +116,7 @@ struct SYSTEM_BUS {
             };
             u32 u{};
         } SB_IML2EXT; // 0x005F6914
-        union { // SB_IML2ERR
+        union {
             struct {
                 u32 render_isp_out_of_cache : 1;
                 u32 render_hazard_processing_strip_buffer : 1;
@@ -153,7 +153,7 @@ struct SYSTEM_BUS {
             u32 u{};
         } SB_IML2ERR; // 0x005F6918
         u32 SB_IML4NRM{}; // 0x005F6920
-        union { // SB_IML4EXT
+        union {
             struct {
                 u32 gdrom : 1;
                 u32 aica : 1;
@@ -162,7 +162,7 @@ struct SYSTEM_BUS {
             };
             u32 u{};
         } SB_IML4EXT; // 0x005F6924
-        union { // SB_IML4ERR
+        union {
             struct {
                 u32 render_isp_out_of_cache : 1;
                 u32 render_hazard_processing_strip_buffer : 1;
@@ -199,7 +199,7 @@ struct SYSTEM_BUS {
             u32 u{};
         } SB_IML4ERR; // 0x005F6928
         u32 SB_IML6NRM{}; // 0x005F6930
-        union { // SB_IML6EXT
+        union {
             struct {
                 u32 gdrom : 1;
                 u32 aica : 1;
@@ -208,7 +208,7 @@ struct SYSTEM_BUS {
             };
             u32 u{};
         } SB_IML6EXT; // 0x005F6934
-        union { // SB_IML6ERR
+        union {
             struct {
                 u32 render_isp_out_of_cache : 1;
                 u32 render_hazard_processing_strip_buffer : 1;

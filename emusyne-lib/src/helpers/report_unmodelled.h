@@ -26,7 +26,6 @@ inline u32 said_slot(const char *area, const char *what, u64 value) {
 }
 }
 
-// area and what must be program-lifetime strings: a repeat is found by their addresses.
 inline void report_unmodelled(const char *area, const char *what, u64 value = ~u64{0}) {
     using namespace unmodelled_detail;
     const u32 home = said_slot(area, what, value);

@@ -615,8 +615,6 @@ public:
     void take_screenshot(void *where, u32 buf_width, u32 buf_height, bool whole_picture = false);
     std::string screenshot_game();
     std::string numbered_dump_base(const std::string &root, std::initializer_list<const char *> extensions);
-    // root/<system>/<game>, where numbered_dump_base files this game's saves; the folder of its screenshots.
-    // Neither is made here.
     std::filesystem::path game_folder(const std::filesystem::path &root);
     std::filesystem::path screenshot_folder();
     void events_view_present();

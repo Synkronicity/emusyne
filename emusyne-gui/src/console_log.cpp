@@ -29,19 +29,16 @@
 namespace fs = std::filesystem;
 
 namespace {
-// The most the log holds: past it the log keeps its first megabyte and goes on after that, so a long session
-// keeps how it began and its newest output.
 constexpr u64 log_limit = 32ull << 20;
 constexpr u64 log_head = 1ull << 20;
-// What is kept of the output written before open() names the folder.
 constexpr size_t early_limit = 4u << 20;
 constexpr size_t chunk_bytes = 64u << 10;
 
 struct stream_pipe {
-    i32 console{-1}; // what the copier writes to: the stream's file before start()
+    i32 console{-1};
     i32 read_end{-1}, write_end{-1};
-    std::atomic<bool> busy{}; // a chunk taken from the pipe is being written out
-    std::atomic<bool> ended{}; // every writing end closed and the pipe read out
+    std::atomic<bool> busy{};
+    std::atomic<bool> ended{};
     std::thread copier;
     char chunk[chunk_bytes]{};
 };
@@ -49,12 +46,12 @@ struct stream_pipe {
 struct log_state {
     bool started{};
     std::atomic<bool> stopped{};
-    i32 consoles[2]{-1, -1}; // stdout's and stderr's files before start()
+    i32 consoles[2]{-1, -1};
     stream_pipe pipes[2];
     i32 pipe_count{};
-    std::mutex lock; // the file and the early output, shared by the copiers, open() and contents()
+    std::mutex lock;
     std::FILE *file{};
-    bool full{}; // the file could not be cut back: it takes no more
+    bool full{};
     std::string file_path, old_file_path;
     u64 file_bytes{}, dropped{};
     std::string early;
@@ -64,7 +61,6 @@ struct log_state {
 #endif
 };
 
-// Never destroyed: a copier can still run while exit destroys statics.
 log_state &state() {
     static log_state *const s = new log_state;
     return *s;
@@ -75,7 +71,7 @@ i32 stream_console(i32 fd) {
     const intptr_t handle = _get_osfhandle(fd);
     if (handle == -1 || handle == -2) return -1; // started without a console
     const i32 copy = _dup(fd);
-    // The stream's own text mode turns its "\n" into "\r\n" before the pipe: the copy passes bytes as they are.
+    // The stream's own text mode turns its "\n" into "\r\n" before the pipe.
     if (copy >= 0) _setmode(copy, _O_BINARY);
     return copy;
 }
@@ -104,7 +100,6 @@ bool write_all(i32 fd, const char *from, size_t size) {
 void put_stream(i32 from, i32 stream) { _dup2(from, stream); }
 void close_fd(i32 fd) { _close(fd); }
 void nap_ms(u32 ms) { Sleep(ms); }
-// Another run's log open for writing refuses this one's.
 std::FILE *open_log_file(const fs::path &path) { return _wfsopen(path.c_str(), L"w+b", _SH_DENYWR); }
 bool cut_file(std::FILE *file, u64 size) { return _chsize(_fileno(file), static_cast<long>(size)) == 0; }
 #else
@@ -158,7 +153,6 @@ std::FILE *open_log_file(const fs::path &path) {
 bool cut_file(std::FILE *file, u64 size) { return ftruncate(fileno(file), static_cast<off_t>(size)) == 0; }
 #endif
 
-// Under s.lock.
 void write_file(log_state &s, const char *data, size_t size) {
     if (!s.file || s.full || !size) return;
     if (s.file_bytes + size > log_limit) {
@@ -192,7 +186,6 @@ void keep(log_state &s, const char *data, size_t size) {
     s.early_dropped += size - taken;
 }
 
-// The copiers allocate nothing: a thread that allocates before the WHP heap is registered unsettles its spans.
 void copy_pipe(log_state &s, stream_pipe &p) {
     char *const chunk = p.chunk;
     i32 console = p.console;
@@ -201,7 +194,6 @@ void copy_pipe(log_state &s, stream_pipe &p) {
         if (got <= 0) break;
         p.busy.store(true);
         const size_t size = static_cast<size_t>(got);
-        // A console that takes no more (its terminal closed) is left; the log goes on.
         if (console >= 0 && !write_all(console, chunk, size)) console = -1;
         keep(s, chunk, size);
         p.busy.store(false);
@@ -211,7 +203,7 @@ void copy_pipe(log_state &s, stream_pipe &p) {
 
 void start_copiers(log_state &s) {
 #if !defined(_WIN32)
-    // The copiers take no signals: one sent to the process goes to a thread that handles it.
+    // Signals: one sent to the process goes to a thread that handles it.
     sigset_t all, before;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &before);
@@ -222,7 +214,6 @@ void start_copiers(log_state &s) {
 #endif
 }
 
-// Async-signal-safe (on_abort).
 void restore_streams(log_state &s) {
     for (i32 stream = 0; stream < 2; ++stream) {
         if (s.consoles[stream] >= 0) put_stream(s.consoles[stream], stream + 1);
@@ -237,12 +228,11 @@ bool copied_out(const log_state &s) {
     return true;
 }
 
-// A program this one started can hold a pipe open past this one's end: at most a second.
+// A program this one started can hold a pipe open past this one's end.
 void wait_copied(const log_state &s) {
     for (i32 waited = 0; waited < 200 && !copied_out(s); ++waited) nap_ms(5);
 }
 
-// At exit: the streams back on their consoles, with what the pipes still held.
 void stop() {
     log_state &s = state();
     std::fflush(stdout);
@@ -266,7 +256,6 @@ void stop() {
     s.file = nullptr;
 }
 
-// abort() (an assert, std::terminate) ends the process before the copiers wrote out what it said last.
 void on_abort(i32) {
     log_state &s = state();
     if (s.stopped.exchange(true)) return;
@@ -275,7 +264,6 @@ void on_abort(i32) {
 }
 
 #if !defined(_WIN32)
-// A program this one starts writes to the console: a pipe it kept would go unread once this one ends.
 void in_child() {
     log_state &s = state();
     if (s.stopped.load()) return;
@@ -284,9 +272,6 @@ void in_child() {
 }
 #endif
 
-// What the streams wrote until now, out of the pipes: both empty and idle twice, a moment apart (a copier
-// between taking a chunk and marking itself busy is that moment). Output that never stops leaves them empty
-// at no time: at most about a fifth of a second.
 void settle(const log_state &s) {
     std::fflush(stdout);
     std::fflush(stderr);
@@ -294,7 +279,7 @@ void settle(const log_state &s) {
         for (i32 i = 0; i < s.pipe_count; ++i) {
             const stream_pipe &p = s.pipes[i];
 #if defined(_WIN32)
-            // A peek at the pipe waits behind the copier's read of it: Windows serializes a handle's I/O.
+            // A peek at the pipe waits behind the read of it: Windows serializes a handle's I/O.
             if (!p.ended.load() && p.busy.load()) return false;
 #else
             if (!p.ended.load() && (p.busy.load() || pending(p.read_end))) return false;
@@ -341,7 +326,7 @@ bool console_log::start() {
     for (i32 stream = 0; stream < 2; ++stream) {
         const i32 write_end = s.pipes[s.pipe_count == 1 ? 0 : stream].write_end;
 #if defined(_WIN32)
-        // The stream keeps its mode (text: "\n" written as "\r\n"); the pipe's end it writes to now is binary.
+        // Text mode: "\n" written as "\r\n".
         const i32 mode = _setmode(stream + 1, _O_BINARY);
         put_stream(write_end, stream + 1);
         if (mode != -1) _setmode(stream + 1, mode);
@@ -352,8 +337,7 @@ bool console_log::start() {
     s.early.reserve(early_limit);
     start_copiers(s);
 #if defined(_WIN32)
-    // Windows has no line buffering, and an unbuffered stream writes a pipe one character at a time: each
-    // stream is buffered whole and written out every few milliseconds, so a line is never split.
+    // Windows has no line buffering, and an unbuffered stream writes a pipe one character at a time.
     static char stdout_buffer[16384], stderr_buffer[16384];
     std::setvbuf(stdout, stdout_buffer, _IOFBF, sizeof stdout_buffer);
     std::setvbuf(stderr, stderr_buffer, _IOFBF, sizeof stderr_buffer);
@@ -365,7 +349,6 @@ bool console_log::start() {
         }
     });
 #else
-    // Each line out as it ends, as a console's stdout is.
     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
 #endif
     s.started = true;
@@ -381,7 +364,6 @@ void console_log::open(const std::string &folder) {
     log_state &s = state();
     std::string message;
     {
-        // Nothing written to the streams under the lock: a full pipe waits for a copier, which waits for it.
         std::lock_guard guard(s.lock);
         if (!s.started || s.file || folder.empty()) return;
         std::error_code error;

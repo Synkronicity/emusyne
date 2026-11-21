@@ -573,7 +573,7 @@ bool core::apu_store_async(u32 offset, u8 width, u32 value) {
         lpc.set_device_irq(irq_source::apu, apu.irq());
         return true;
     }
-    // Only the CPU reads this one back, nothing runs on it, and a driver read-modifies-writes it about 300 times a second.
+    // Only the CPU reads this one back, nothing runs on it, and a driver read-modifies-writes it.
     if (offset == APU::reg::boot_control_1510) return apu.write(offset, width, value);
     if (offset >= 0x20000 && offset < 0x22000) {
         if (apu_stores_with_effects_pending()) apu_sync_stores();

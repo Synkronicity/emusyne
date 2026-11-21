@@ -187,7 +187,6 @@ SH4ins(NOP) {
 }
 
 SH4ins(OCBI) {
-    // We don't emulate operand cache except on-chip RAM mode. Writes will have already just happened as they were done
     PCinc;
     DISPATCH_NEXT;
 }

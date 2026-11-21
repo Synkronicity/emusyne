@@ -400,8 +400,7 @@ void core::update_debug_cam_matrix() {
 
     float m[16];
 
-    // The view matrix in the geometry engine's layout: it multiplies row vectors, so the rotation is transposed
-    // and the translation is the bottom row.
+    // The geometry engine's layout: it multiplies row vectors; the translation is the bottom row.
     m[0] = rx; m[1] = ux; m[2] = -fx; m[3] = 0.0f;
     m[4] = ry; m[5] = uy; m[6] = -fy; m[7] = 0.0f;
     m[8] = rz; m[9] = uz; m[10] = -fz; m[11] = 0.0f;

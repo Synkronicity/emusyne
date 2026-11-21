@@ -11,22 +11,18 @@ void core::vblank_in()
         u32 sof = (SPG_CONTROL.interlace ? FB_R_SOF2.field : FB_R_SOF1.field) << 2;
         fb_watch_lo = sof & 0x7FFFFF;
         fb_watch_hi = fb_watch_lo + fb_size;
-        // No render this frame, and the CPU/DMA wrote the buffer now scanned out -- this frame, or before it was
-        // flipped to (cpu_fb_pages: since the last render) -- so the display shows that VRAM directly.
         if (render_happened) hw_snap.fb_direct = false;
         else if ((fb_dirty || cpu_wrote_range(fb_watch_lo, fb_watch_hi)) && FB_R_CTRL.fb_enable)
             hw_snap.fb_direct = true;
         render_happened = false;
         fb_dirty = false;
         if (!render_skip) {
-            // A host renderer scans VRAM out (copy_fb) for the frames that show it.
             if (host_renderer.vblank) host_renderer.vblank(host_renderer.context);
             else copy_fb();
         }
     }
     bus->sb.raise_interrupt(hirq_vblank_in, -1);
 #if DC_DIAG
-    // The raised-interrupt histogram and the render/frame rate, every 60 vblanks.
     static u32 vblank_count = 0;
     if (++vblank_count % 60 == 0) {
         static const char *bank_names[3] = {"NRM", "EXT", "ERR"};
@@ -49,14 +45,10 @@ u32 core::get_frame_cycle() {
     return static_cast<u32>(bus->master_cycles - frame_start_cycle);
 }
 
-// Bake a light-gun aim into SPG_TRIGGER_POS. The DC's external-trigger input latches the raster H/V
-// counters when the gun's photodiode sees the beam; we synthesise the same latch from the host cursor's
-// guest-screen coords. H = x + active-start offset, V = y
-// per field in interlace) + the display's first active line. The low bit of each is dithered every poll
-// because a byte-identical re-read reads as no-signal on real HW / games. Called from the
-// maple gun's GET_CONDITION, so the value is ready by the time the game reads it after the poll completes.
+// The DC's external-trigger input latches the raster H/V counters when the gun's photodiode sees
+// the beam; a byte-identical re-read reads as no-signal on real HW / games.
 void core::arm_lightgun(i32 x, i32 y) {
-    if (x < 0 || y < 0 || x >= 640 || y >= 480) { // off-screen: the gun sees no beam
+    if (x < 0 || y < 0 || x >= 640 || y >= 480) {
         SPG_TRIGGER_POS = 0; // V=H=0 reads as off-screen
         return;
     }

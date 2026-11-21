@@ -13,8 +13,6 @@
 #include "texture_math.h"
 
 #if DC_DIAG
-// The debugger "Dump TA" button calls request_ta_dump with the file to write; TA_cmd then writes
-// one frame's TA parse stream there, and start_render closes it.
 static std::atomic<bool> g_dump_req{false};
 static std::string g_dump_path;
 static FILE *g_dump_f = nullptr;
@@ -407,7 +405,7 @@ void core::set_poly_tex(POLY &poly) {
     tex_mipmapped = poly.tcw.normal.mipmapped;
     if (tex_mipmapped) { // mipmapped: square, twiddled pyramid
         tex_cb_base = tex_base; // pyramid base; codebook for VQ
-        tex_mi = poly.tsp_word.tex_u_size + 3; // log2 = idx into the mip-point tables
+        tex_mi = poly.tsp_word.tex_u_size + 3; // log2
         tex_bpp = (tex_fmt == 5) ? 4 : (tex_fmt == 6) ? 8 : 16;
         set_mip_level(0);
     } else if (tex_vq) {
@@ -472,7 +470,7 @@ void core::ta_select_param_buffer(u32 base)
         ta_parked_bytes = ta_bytes;
     }
     ta_bytes = 0;
-    for (auto &list : ta.poly_lists) list.clear(); // fresh set for the new buffer
+    for (auto &list : ta.poly_lists) list.clear();
     for (auto &groups : ta.modvol_groups) groups.clear();
     ta_live_base = base;
 }
@@ -539,7 +537,7 @@ void core::ta_mark_object_list_blocks(u32 render_pass)
         if (block_size == 0) {
             addr += ta_opb_size((TA_ALLOC_CTRL.u >> 12) & 3) * tiles; // skip translucent modvols
             block_size = ta_opb_size((TA_ALLOC_CTRL.u >> 16) & 3); // punch-through
-            if (block_size == 0) return; // every list empty
+            if (block_size == 0) return;
         }
     }
     touch_area32(addr & 0x7FFFFC, std::min((addr & 0x7FFFFC) + tiles * block_size, 0x80'0000u));

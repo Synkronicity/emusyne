@@ -259,8 +259,7 @@ struct POLY {
     TSP_WORD tsp_word{};
     TCW tcw{};
     bool sprite{};
-    // User Tile Clip: 0=off, 2=inside-enable, 3=outside-enable. The rect is in pixels, inclusive:
-    // tile units * 32, max tile +1.
+    // User Tile Clip: 0=off, 2=inside-enable, 3=outside-enable.
     u8 user_clip_mode{};
     u16 clip_x0{}, clip_y0{}, clip_x1{}, clip_y1{};
 };

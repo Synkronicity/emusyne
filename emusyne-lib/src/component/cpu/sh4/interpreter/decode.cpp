@@ -137,7 +137,7 @@ void process_instruct(sh4_str_ret *fields, const char *pattern)
             field_mask = &fields->i_mask;
             new_doing = in_i;
         }
-        else { //if (pattern_char == 'd') {
+        else {
             field_max = &fields->d_max;
             field_mask = &fields->d_mask;
             new_doing = in_d;

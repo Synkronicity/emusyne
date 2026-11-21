@@ -623,9 +623,7 @@ struct memory_policy<M68K_M68040> : memory_policy<M68K_M68020> {
         if (cpu.mmu_enabled() && cpu.pins.FC != 7) {
             u32 pa = 0;
             if (!cpu.mmu_translate(cpu.pins.Addr, cpu.pins.FC, cpu.pins.RW != 0, pa)) {
-                // Access fault: abandon this bus cycle entirely (deassert, no DTACK --
-                // the redirected uop stream never runs the spin uop that would wait on
-                // it) and enter the format-$7 frame sequence.
+                // Access fault: abandon this bus cycle entirely and enter the format-$7 frame sequence.
                 const u32 size = (cpu.pins.UDS && cpu.pins.LDS) ? 2u : 1u;
                 cpu.pins.D = 0;
                 cpu.pins.DTACK = 0;

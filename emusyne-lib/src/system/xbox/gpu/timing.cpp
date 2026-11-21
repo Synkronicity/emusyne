@@ -23,7 +23,7 @@ void core::advance_gpu(u64 now) {
         }
     }
     gpu.ptimer.advance(now, gpu.timer_clock_hz(), timing_hz);
-    // Free-running 60 Hz scanout: latch the vblank source every frame. Masking does not stop the latch.
+    // Masking does not stop the vblank latch.
     if (!gpu_vblank_at) gpu_vblank_at = timing_hz / 60;
     const bool sealed = dynamic.enabled && gpu.renderer_displays();
     bool vblanked = false;

@@ -161,8 +161,6 @@ void FRAME_STATS::write_csv() {
         const auto &r = ring[written % ring_size];
         const f64 cycles = r.cycles ? static_cast<f64>(r.cycles) : 1.0;
         const auto &w = r.work;
-        // The APU window's accesses, the GPU's register time and the texture decodes are counted with
-        // EMUSYNE_XBOX_DIAG only.
         char apu_accesses[24]{}, gpu_access[24]{}, textures[24]{}, texture_ms[24]{}, texture_kb[24]{};
 #if defined(XBOX_DIAG)
         std::snprintf(apu_accesses, sizeof apu_accesses, "%llu", static_cast<unsigned long long>(w.apu_accesses));

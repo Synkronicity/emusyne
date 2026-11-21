@@ -960,9 +960,6 @@ struct emitter {
     MIR_reg_t put_n(u32 i) { return put(item_n + (i & 7)); }
     MIR_reg_t get_flag(u32 k) { return get(item_flags + k); }
     MIR_reg_t put_flag(u32 k) { return put(item_flags + k); }
-    // s, a result shifted right by the integer part's low bit less one, so that s's bit 0 is the
-    // bit below the integer part, bit 1 its low bit, and the bits above that its integer part and
-    // extension, sign-extended. E: s>>1 neither all zeros nor all ones; U: bits 0 and 1 alike.
     MIR_reg_t flag_E(MIR_reg_t s) {
         const MIR_reg_t e = compute(MIR_RSH, reg_op(s), int_op(1));
         emit(MIR_ADD, reg_op(e), reg_op(e), int_op(1));
@@ -1232,7 +1229,7 @@ struct emitter {
 
     // E U N Z from a result; L latches V.
     void standard_flags(MIR_reg_t v, MIR_op_t overflow, bool has_carry, MIR_op_t carry) {
-        emit(MIR_RSH, reg_op(put_flag(flag_e)), reg_op(v), int_op(integer_low() - 1)); // E and U
+        emit(MIR_RSH, reg_op(put_flag(flag_e)), reg_op(v), int_op(integer_low() - 1));
         emit(MIR_URSH, reg_op(put_flag(flag_n)), reg_op(v), int_op(63));
         emit(MIR_EQ, reg_op(put_flag(flag_z)), reg_op(v), int_op(0));
         emit(MIR_MOV, reg_op(put_flag(flag_v)), overflow);
@@ -1765,8 +1762,7 @@ struct emitter {
         }
     }
 
-    // DMA in flight that has finished retires: RUN clears, EOL latches in the status, whenever it
-    // is not frozen.
+    // DMA that has finished: RUN clears, EOL latches in the status, whenever it is not frozen.
     void retire_dma_at(MIR_reg_t at, bool force) {
         const MIR_label_t done = label();
         branch(MIR_BEQ, done, reg_op(mov(mem8(o_dma_in_flight))), int_op(0));
@@ -3716,7 +3712,7 @@ struct emitter {
         switch (ins.kind) {
             case op::illegal: case op::cache: raise_illegal(n.pc); break;
             case op::trap: raise(exc_trap); break;
-            default: emit(MIR_MOV, mem8(o_halted), int_op(1)); break; // debug, halt
+            default: emit(MIR_MOV, mem8(o_halted), int_op(1)); break;
         }
         leave_after_instruction(n);
         if (skip) {

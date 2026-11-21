@@ -249,7 +249,6 @@ static void setup_crt(JSM_DISPLAY *display)
     display->enabled = true;
 
     display->fps = 59.94;
-    // removed: display->fps_override_hint = 60;
 
     display->pixelometry.cols.left_hblank = 0;
     display->pixelometry.cols.right_hblank = 168;

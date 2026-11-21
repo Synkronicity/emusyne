@@ -1,5 +1,5 @@
-// YUV-data converter (sec. 3.8): stream YUV420/422 macroblocks from system RAM, output YUV422 texels into
-// VRAM at TA_YUV_TEX_BASE (the pixel_format 3 layout sample_texture reads: even px [Y|U], odd [Y|V]).
+// YUV-data converter, sec. 3.8: YUV420/422 macroblocks from system RAM, output YUV422 texels into VRAM
+// at TA_YUV_TEX_BASE, the pixel_format 3 layout: even px [Y|U], odd [Y|V].
 void core::yuv_dma(u32 src_addr, u32 len) {
     const u8 *src = static_cast<u8 *>(bus->RAM);
     const u32 mb_bytes = ((TA_YUV_TEX_CTRL >> 24) & 1) ? 512u : 384u; // 420 = 384, 422 = 512
@@ -12,9 +12,8 @@ void core::yuv_dma(u32 src_addr, u32 len) {
     }
 }
 
-// CPU/SQ path: the guest writes YUV macroblock data directly into the input FIFO (0x10800000-0x10FFFFFF)
-// instead of DMAing it. Stream the written bytes (LE) through the same accumulator as yuv_dma. Rune Jade's
-// Sofdec FMV feeds the converter this way; without it the writes were dropped -> no YUV_DMA irq -> hang.
+// CPU/SQ: the guest writes YUV macroblock data directly into the input FIFO (0x10800000-0x10FFFFFF)
+// instead of DMAing it.
 void core::yuv_fifo_write(u64 val, u8 size) {
     const u32 mb_bytes = ((TA_YUV_TEX_CTRL >> 24) & 1) ? 512u : 384u;
     for (u32 b = 0; b < size; b++) {
@@ -56,10 +55,6 @@ void core::yuv_emit_macroblock() {
             cW16(RAM, (base + off) & 0x7FFFFF, texel);
         }
     }
-    // Invalidate the texcache over this macroblock. The converter writes VRAM behind the CPU's back, so
-    // without this the renderer keeps serving the texture it decoded before any video arrived -- an FMV
-    // shows as a solid black quad on the HW renderer while the SW rasterizer (which samples VRAM live)
-    // plays it fine. Bounding-box, and page granularity is 4KB anyway, so over-marking costs nothing.
     mark_vram_written((base + first) & 0x7FFFFF, last - first + 1);
     if (++yuv_mb >= u_mbs * v_mbs) { // sec. 3.8: full grid output -> reset to base + interrupt
         yuv_mb = 0;

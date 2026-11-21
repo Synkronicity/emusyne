@@ -87,59 +87,59 @@ u32 core::get_vertex_typenum(u8 obj_control) {
         case 0b0000000:
         case 0b0000100:
         case 0b0000001:
-        case 0b0000101: return 0; // PT 0
+        case 0b0000101: return 0;
         case 0b0010000:
         case 0b0010100:
         case 0b0010001:
-        case 0b0010101: return 1; // VT 1
+        case 0b0010101: return 1;
         case 0b0100000:
         case 0b0100100:
         case 0b0100001:
-        case 0b0100101: return 2; // VT 2
+        case 0b0100101: return 2;
         case 0b0110000:
         case 0b0110100:
         case 0b0110001:
-        case 0b0110101: return 2; // VT 2
+        case 0b0110101: return 2;
         case 0b1000000:
         case 0b1000100:
         case 0b1000001:
-        case 0b1000101: return 9; // VT 9
+        case 0b1000101: return 9;
         case 0b1100000:
         case 0b1100100:
         case 0b1100001:
-        case 0b1100101: return 10; // VT 10
+        case 0b1100101: return 10;
         case 0b1110000:
         case 0b1110100:
         case 0b1110001:
-        case 0b1110101: return 10; // VT 10
+        case 0b1110101: return 10;
         case 0b0001000:
-        case 0b0001100: return 3; // VT 3
+        case 0b0001100: return 3;
         case 0b0001001:
-        case 0b0001101: return 4; // VT 4
+        case 0b0001101: return 4;
         case 0b0011000:
-        case 0b0011100: return 5; // VT 5
+        case 0b0011100: return 5;
         case 0b0011001:
-        case 0b0011101: return 6; // VT 6
-        case 0b0101000: return 7; // VT 7
-        case 0b0101100: return 7; // VT 7
-        case 0b0101001: return 8; // VT 8
-        case 0b0101101: return 8; // VT 8
+        case 0b0011101: return 6;
+        case 0b0101000: return 7;
+        case 0b0101100: return 7;
+        case 0b0101001: return 8;
+        case 0b0101101: return 8;
         case 0b0111000:
-        case 0b0111100: return 7; // VT 7
+        case 0b0111100: return 7;
         case 0b0111001:
-        case 0b0111101: return 8; // VT 8
+        case 0b0111101: return 8;
         case 0b1001000:
-        case 0b1001100: return 11; // VT 11
+        case 0b1001100: return 11;
         case 0b1001001:
-        case 0b1001101: return 12; // VT 12
+        case 0b1001101: return 12;
         case 0b1101000:
-        case 0b1101100: return 13; // VT 13
+        case 0b1101100: return 13;
         case 0b1101001:
-        case 0b1101101: return 14; // VT 14
+        case 0b1101101: return 14;
         case 0b1111000:
-        case 0b1111100: return 13; // VT 13
+        case 0b1111100: return 13;
         case 0b1111001:
-        case 0b1111101: return 14; // VT 14
+        case 0b1111101: return 14;
     }
     printf("\nBad vertex type!?!?!?");
     return 0;
@@ -224,7 +224,6 @@ void core::parse_vertex(PCW cmd) {
     auto &vertex = ta.vtx_list.emplace_back();
     ta.end_of_strip = cmd.end_of_strip;
     switch (ta.vertex_kind) {
-//#define VERTSCALE * .5f
 #define VERTSCALE
         case 0: {
             f32 *field = reinterpret_cast<f32 *>(&ta.cmd_buffer[4]);
@@ -243,8 +242,6 @@ void core::parse_vertex(PCW cmd) {
             vertex.x = (*field++)VERTSCALE;
             vertex.y = (*field++)VERTSCALE;
             vertex.z = *field++;
-            //vertex.x /= 10;
-            //vertex.y /= 10;
             vertex.a = COL01(*field++);
             vertex.r = COL01(*field++);
             vertex.g = COL01(*field++);
@@ -534,8 +531,7 @@ void core::parse_sprite() {
     poly.face.b = (base & 0xFF) / 255.0f;
 }
 
-// Sprite quad vertex: 4 corners A,B,C,D, 16-bit UVs.
-// Each sprite command is one complete quad -> ingest two triangles immediately.
+// Sprite quad vertex: 4 corners A,B,C,D, 16-bit UVs. Each sprite command is one complete quad.
 void core::parse_sprite_vertex() {
     f32 *words = reinterpret_cast<f32 *>(ta.cmd_buffer);
     VERTEX a{}, b{}, c{}, d{};
