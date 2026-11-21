@@ -15,7 +15,7 @@
 #include <set>
 #include "helpers/test_env.h"
 
-namespace XBOX::APU::DSP::JIT {
+namespace DSP56300::JIT {
 namespace {
 using op = instruction::op;
 constexpr u32 sr_s0 = 1u << 10, sr_s1 = 1u << 11, sr_sc = 1u << 13, sr_dm = 1u << 14, sr_lf = 1u << 15, sr_fv = 1u << 16, sr_sa = 1u << 17,

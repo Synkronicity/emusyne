@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 // GP X:C00..FFF is a second view of MIXBUF (X:1400..17FF), not RAM of its own. The retail GP
 // programs depend on it: the boot sound's adds its effect returns into X:C00/C20 and sends

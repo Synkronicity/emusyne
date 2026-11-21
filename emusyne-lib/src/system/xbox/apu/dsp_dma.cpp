@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <bitset>
 
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 constexpr u32 frozen = 8, running = 16, stopped = 32, eol = 0x4000;
 }

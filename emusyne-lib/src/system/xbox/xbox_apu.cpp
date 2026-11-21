@@ -30,7 +30,7 @@ u64 dsp_setup_ticks() {
     return ticks;
 }
 
-struct scratch_reader { core &board; APU::DSP::core &dsp; };
+struct scratch_reader { core &board; DSP56300::core &dsp; };
 // DirectSound's mailbox, six words at scratch byte 800h that the GP reads every frame: the driver
 // writes a command into word 4: load so many words, word 3, from the scratch offset in word 2; and
 // waits for the GP to write the block back with word 4 cleared.
@@ -83,8 +83,8 @@ bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
 }
 
 void core::switch_dsps(u64 now) {
-    const std::array<APU::DSP::core *, 2> dsps{&apu.gp, &apu.ep};
-    const auto running = [](const APU::DSP::core &dsp) { return dsp.reset_control == 3 && dsp.cpu.booted; };
+    const std::array<DSP56300::core *, 2> dsps{&apu.gp, &apu.ep};
+    const auto running = [](const DSP56300::core &dsp) { return dsp.reset_control == 3 && dsp.cpu.booted; };
     for (u32 n = 0; n < 2; ++n)
         if (dsp_held[n] && (dsps[n]->reset_control != 3 || dsps[n]->cpu.booted || dsps[n]->cpu.bootstrap_pending ||
                            dsps[n]->cpu.booted_at != dsp_held_boot[n])) dsp_held[n] = false;
@@ -114,13 +114,13 @@ void core::switch_dsps(u64 now) {
 void report_voice_census();
 void core::report_dsp_census() const {
     const f64 seconds = static_cast<f64>(master_cycles) / static_cast<f64>(timing_hz);
-    if (seconds <= 0 || !(console_diagnostics || APU::DSP::core::host_logging())) return;
+    if (seconds <= 0 || !(console_diagnostics || DSP56300::core::host_logging())) return;
     report_voice_census();
     if (gp_mailbox_answers)
         std::fprintf(stderr, "[dsp-census] GP held: %llu DirectSound mailbox commands answered for it\n",
                      static_cast<unsigned long long>(gp_mailbox_answers));
     for (const auto *dsp : {&apu.gp, &apu.ep}) {
-        if (APU::DSP::core::host_logging()) {
+        if (DSP56300::core::host_logging()) {
             const char *name = dsp == &apu.gp ? "GP" : "EP";
             const auto where = [&](u32 offset) {
                 char t[32];
@@ -149,7 +149,7 @@ void core::report_dsp_census() const {
         if (!dsp->ran_instructions) continue;
         u64 hash = 1469598103934665603ull;
         for (u32 word : dsp->program) { hash ^= word; hash *= 1099511628211ull; }
-        const APU::DSP::JIT::statistics none{}, &s = dsp->jit ? dsp->jit->stats : none;
+        const DSP56300::JIT::statistics none{}, &s = dsp->jit ? dsp->jit->stats : none;
         std::fprintf(stderr, "[dsp-census] %s: %llu instructions in %.1f guest s (%.2f M a second, %.2f ticks each, %.2f in compiled code), %llu runs, "
                             "%llu compiled (%.1f instructions each, %.0f a second), %llu misses, %llu regions (%llu invalidated, "
                             "%.1f ms compiling), program %016llx revision %llu\n",
@@ -161,8 +161,8 @@ void core::report_dsp_census() const {
                      static_cast<f64>(s.entries_run) / seconds, static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.regions),
                      static_cast<unsigned long long>(s.invalidations), static_cast<f64>(s.compile_ns) / 1e6, static_cast<unsigned long long>(hash),
                      static_cast<unsigned long long>(dsp->program_revision));
-        APU::DSP::JIT::report_regions(*dsp, dsp == &apu.gp ? "GP" : "EP", 12);
-        APU::DSP::JIT::report_profile(*dsp, dsp == &apu.gp ? "GP" : "EP", 30);
+        DSP56300::JIT::report_regions(*dsp, dsp == &apu.gp ? "GP" : "EP", 12);
+        DSP56300::JIT::report_profile(*dsp, dsp == &apu.gp ? "GP" : "EP", 30);
         if (dsp->window)
             std::fprintf(stderr, "[dsp-census] %s window: %llu unchecked accesses faulted, %llu regions compiled without them\n",
                          dsp == &apu.gp ? "GP" : "EP", static_cast<unsigned long long>(s.window_faults), static_cast<unsigned long long>(s.window_fallbacks));
@@ -176,7 +176,7 @@ void core::report_dsp_census() const {
         if (s.exit_whys[1] + s.exit_whys[2] + s.exit_whys[3] + s.exit_whys[4]) {
             std::fprintf(stderr, "[dsp-census] %s runs back in C by the last exit (a second):", dsp == &apu.gp ? "GP" : "EP");
             for (u32 k = 0; k < s.exit_whys.size(); ++k)
-                std::fprintf(stderr, " %s %.0f", APU::DSP::JIT::exit_why_names[k], static_cast<f64>(s.exit_whys[k]) / seconds);
+                std::fprintf(stderr, " %s %.0f", DSP56300::JIT::exit_why_names[k], static_cast<f64>(s.exit_whys[k]) / seconds);
             std::fprintf(stderr, " (chainable: empty slot %.0f, held %.0f)\n", static_cast<f64>(s.chain_stub) / seconds, static_cast<f64>(s.chain_held) / seconds);
         }
 #if defined(XBOX_DIAG)
@@ -191,7 +191,7 @@ void core::report_dsp_census() const {
         {
             std::string calls;
             for (u32 k = 0; k < s.helpers.size(); ++k) if (s.helpers[k]) {
-                char t[64]; std::snprintf(t, sizeof t, " %s %.0f/s", APU::DSP::JIT::helper_names[k], static_cast<f64>(s.helpers[k]) / seconds); calls += t;
+                char t[64]; std::snprintf(t, sizeof t, " %s %.0f/s", DSP56300::JIT::helper_names[k], static_cast<f64>(s.helpers[k]) / seconds); calls += t;
             }
             std::vector<std::pair<u32, u64>> words(s.data_words.begin(), s.data_words.end());
             std::sort(words.begin(), words.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
@@ -252,7 +252,7 @@ bool core::bootstrap_apu() {
 u64 core::apu_event() const {
     u64 due = std::numeric_limits<i64>::max();
     for (const auto *dsp : {&apu.gp, &apu.ep})
-        if (dsp->reset_control == 3 && dsp->cpu.booted && !dsp->cpu.frame_wait && dsp->cpu.stopped == APU::DSP::core::fault::none)
+        if (dsp->reset_control == 3 && dsp->cpu.booted && !dsp->cpu.frame_wait && dsp->cpu.stopped == DSP56300::core::fault::none)
             due = std::min(due, dsp->cpu.observed_ticks + quantum);
     return std::min(due, frame_deadline(apu));
 }
@@ -287,7 +287,7 @@ void core::advance_apu_work(u64 now) {
     if (apu_stopped()) return;
     do {
         const u64 end = std::min(now, frame_deadline(apu));
-        struct slice { APU::DSP::core *dsp; u64 begin, remainder, total, done{}; bool live{}, at_start{}; };
+        struct slice { DSP56300::core *dsp; u64 begin, remainder, total, done{}; bool live{}, at_start{}; };
         std::array<slice, 2> slices{};
         constexpr u64 denominator = timing_hz * clocks_per_instruction;
         const auto deadline = [&](const slice &part, u64 n) {
@@ -298,7 +298,7 @@ void core::advance_apu_work(u64 now) {
         for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
             auto &state = dsp->cpu; auto &part = slices[index++]; part.dsp = dsp;
             if (dsp->reset_control != 3 || !state.booted || end <= state.observed_ticks) continue;
-            if (state.stopped != APU::DSP::core::fault::none) return;
+            if (state.stopped != DSP56300::core::fault::none) return;
             if (state.anchor_pending) { state.anchor_pending = false; state.observed_ticks = end; }
             part.begin = state.observed_ticks; part.remainder = state.clock_remainder;
             const unsigned __int128 scaled = static_cast<unsigned __int128>(end - part.begin) * dsp_rate + part.remainder;
@@ -310,7 +310,7 @@ void core::advance_apu_work(u64 now) {
         }
         // The DMA chains are all the two cores see of each other: everything else a core does
         // stays in its own memories.
-        const auto stop = [&](const APU::DSP::core &dsp) {
+        const auto stop = [&](const DSP56300::core &dsp) {
             const bool gp = &dsp == &apu.gp;
             const auto &c = dsp.cpu;
             // The program's PC is not the faulting instruction's inside a fast interrupt's vector
@@ -337,13 +337,13 @@ void core::advance_apu_work(u64 now) {
                     if (!part.live || chain[index] || part.done >= part.total) continue;
                     u64 ran = 0;
                     const u64 starts = part.dsp->dma.starts;
-                    const u64 began = APU::DSP::census_ticks();
+                    const u64 began = DSP56300::census_ticks();
                     bool ok;
                     {
                         const jsm::stall::scope timed("DSP run (1 GP, 2 EP)", part.dsp == &apu.gp ? 1 : 2);
                         ok = part.dsp->run(part.total - part.done, ran);
                     }
-                    part.dsp->run_tsc += APU::DSP::census_ticks() - began;
+                    part.dsp->run_tsc += DSP56300::census_ticks() - began;
                     part.done += ran;
                     if (!ok) { stop(*part.dsp); return false; }
                     if (part.dsp->cpu.frame_wait) part.total = part.done;
@@ -416,7 +416,7 @@ void core::advance_apu_work(u64 now) {
                         const jsm::stall::scope timed("DSP frame start (regions in, compiles)");
                         dsp->jit_frame_start();
                     }
-                    if (dsp_frame_start && dsp->cpu.booted && dsp->cpu.stopped == APU::DSP::core::fault::none) {
+                    if (dsp_frame_start && dsp->cpu.booted && dsp->cpu.stopped == DSP56300::core::fault::none) {
                         part.begin = end; part.at_start = true; part.live = true;
                         part.total = dsp_rate / clocks_per_instruction * (dsp == &apu.gp ? 32 : 256) / 48'000;
                     }

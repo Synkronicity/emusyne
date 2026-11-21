@@ -1,7 +1,7 @@
 // Synthetic programs derived from the manufacturer instruction formats.
 // No firmware bytes and no external emulator implementation serve as an oracle.
 template<class Check> void dsp_execution_tests(Check check) {
-    using DSP=XBOX::APU::DSP::core;
+    using DSP=DSP56300::core;
     auto d=std::make_unique<DSP>();auto &c=d->cpu;
     std::array<u32,0x800> image;image.fill(0xff000000);
     image[0]=0xff200000;image[0x7ff]=0xaa123456;
@@ -288,7 +288,7 @@ template<class Check> void dsp_execution_tests(Check check) {
     check(d->execute_one() && c.pc==4 && c.data[0]==0x123456,"MOVE loads a register through absolute extended X addressing");
     d->reset();d->program[0]=0x447100;d->program[1]=0x321;
     check(d->execute_one() && c.vector_pc==4 && c.resume_pc==1 && !d->x[0x321],"MOVE with a reserved mode-six address is an illegal instruction");
-    auto ep_control=std::make_unique<DSP>(XBOX::APU::DSP::kind::encoder);
+    auto ep_control=std::make_unique<DSP>(DSP56300::kind::encoder);
     ep_control->program[0]=0x07f432;ep_control->program[1]=0xffffff;
     ep_control->program[2]=0x07f430;ep_control->program[3]=1;
     ep_control->program[4]=0x07f431;ep_control->program[5]=2;ep_control->cpu.booted=true;
@@ -314,18 +314,18 @@ template<class Check> void dsp_execution_tests(Check check) {
     // The EP's Y: RAM Y:0-FF and the ROM Y:800-FFF (computed_y_rom), both repeating every 2000h words (a
     // 13-bit decode); the ROM ignores writes; the rest stops. The GP's Y is RAM Y:0-7FF.
     {
-        auto e=std::make_unique<DSP>(XBOX::APU::DSP::kind::encoder);
+        auto e=std::make_unique<DSP>(DSP56300::kind::encoder);
         // The machine loads the ROM computed from ATSC A/52 (computed_y_rom). Its words are pinned here
         // by a hash, so a change to the generator or a platform's maths shows; and spot checks name
         // tables the standard gives exactly.
         {
-            auto c=std::make_unique<DSP>(XBOX::APU::DSP::kind::encoder);
+            auto c=std::make_unique<DSP>(DSP56300::kind::encoder);
             c->load_computed_y_rom();
             u64 hash=14695981039346656037ull;
             for(u32 w:c->y_rom)for(u32 j=0;j<4;++j)hash=(hash^((w>>(j*8))&0xff))*1099511628211ull;
             const auto &r=c->y_rom;
             c->reset();
-            const bool kept=c->has_y_rom() && c->y_rom==*XBOX::APU::DSP::computed_y_rom();
+            const bool kept=c->has_y_rom() && c->y_rom==*DSP56300::computed_y_rom();
             check(hash==0x7ba9155e9a040beaull && r[0x513]==0x8005 && r[0x74c]==1280 && r[0x74d]==1280 &&
                   r[0x7c9]==5 && r[0x74b]==253 && r[0x1b1]==0x7fffff && kept,
                   "the computed Y ROM: the generator's words (CRC-16 table, 640 kbps frame sizes, nfchans, band edges, KBD "
@@ -365,8 +365,8 @@ template<class Check> void dsp_execution_tests(Check check) {
             0x0c000e,          // jmp $e
         };
         for(const bool compiled:{false,true}) {
-            auto k=std::make_unique<DSP>(XBOX::APU::DSP::kind::encoder);
-            if(compiled)XBOX::APU::DSP::JIT::enable(*k,true,false);
+            auto k=std::make_unique<DSP>(DSP56300::kind::encoder);
+            if(compiled)DSP56300::JIT::enable(*k,true,false);
             k->y_rom=e->y_rom;k->y[5]=0x333333;
             for(u32 at=0;u32 w:rom_program)k->program[at++]=w;
             k->cpu.booted=true;
@@ -395,7 +395,7 @@ template<class Check> void dsp_execution_tests(Check check) {
         };
         for(const bool compiled:{false,true}) {
             auto k=std::make_unique<DSP>();
-            if(compiled)XBOX::APU::DSP::JIT::enable(*k,true,false);
+            if(compiled)DSP56300::JIT::enable(*k,true,false);
             k->x.fill(0x3c3c3c);k->y.fill(0x5a5a5a);k->mix.fill(0x969696);
             k->cpu.data[0]=0xabcdef;k->cpu.data[1]=0x123456;k->cpu.accumulator[0]=0x00111111000000ull;
             for(u32 at=0;u32 w:past_program)k->program[at++]=w;
@@ -434,7 +434,7 @@ template<class Check> void dsp_execution_tests(Check check) {
         };
         for(const bool compiled:{false,true}) {
             auto k=std::make_unique<DSP>();
-            if(compiled)XBOX::APU::DSP::JIT::enable(*k,true,false);
+            if(compiled)DSP56300::JIT::enable(*k,true,false);
             k->y[0x123]=0x5a0123;k->y[0x456]=0x5a0456;
             for(u32 at=0;u32 w:repeat_program)k->program[at++]=w;
             k->cpu.booted=true;
@@ -463,7 +463,7 @@ template<class Check> void dsp_execution_tests(Check check) {
         };
         for(const bool compiled:{false,true}) {
             auto k=std::make_unique<DSP>();
-            if(compiled)XBOX::APU::DSP::JIT::enable(*k,true,false);
+            if(compiled)DSP56300::JIT::enable(*k,true,false);
             k->y[0x123]=0x5a0123;k->x[0x124]=0x3c0124;k->mix[5]=0x123456;
             k->cpu.data[2]=0x777777;k->cpu.data[3]=0x777777;
             for(u32 at=0;u32 w:x_repeat_program)k->program[at++]=w;
@@ -480,7 +480,7 @@ template<class Check> void dsp_execution_tests(Check check) {
         // undefined word, a cache instruction with the cache disabled, and ILLEGAL repeated.
         for(const bool compiled:{false,true}) {
             auto k=std::make_unique<DSP>();
-            if(compiled)XBOX::APU::DSP::JIT::enable(*k,true,false);
+            if(compiled)DSP56300::JIT::enable(*k,true,false);
             for(u32 at=0x40;u32 w:{0x000005u,0x000007u,0x000003u,0x0602a0u,0x000005u,0x0c0045u})k->program[at++]=w;
             k->program[0]=0x0c0040; // jmp $40; the vector words at P:4-5 are NOPs
             k->cpu.booted=true;
@@ -504,7 +504,7 @@ template<class Check> void dsp_execution_tests(Check check) {
         u32 interpreted_r7=0;
         for(const bool compiled:{false,true}) {
             auto k=std::make_unique<DSP>();
-            if(compiled)XBOX::APU::DSP::JIT::enable(*k,true,false);
+            if(compiled)DSP56300::JIT::enable(*k,true,false);
             for(u32 at=0;u32 w:loop_program)k->program[at++]=w;
             auto &s=k->cpu;
             s.stack[1]={0,0};s.stack[2]={2,s.sr}; // the DO's two entries: {LA, LC}, then {the loop's top, SR}
@@ -533,7 +533,7 @@ template<class Check> void dsp_execution_tests(Check check) {
           "CMPU with a reserved ggg source is an illegal instruction");
     d->reset();d->program[0]=0x60f400;d->program[1]=0xffffff;d->execute_one();
     d->write_reset(1);check(!c.booted && !c.instructions && c.m[0]==0xffffff && d->program[1]==0xffffff,"processor reset restores execution state and preserves SRAM");
-    auto ep=std::make_unique<DSP>(XBOX::APU::DSP::kind::encoder);
+    auto ep=std::make_unique<DSP>(DSP56300::kind::encoder);
     std::array<u8,29057> encoder{};
     const auto blob=std::span<const u8>(encoder.data(),29056);
     const auto word=[&](u32 index,u32 value) {
@@ -584,7 +584,7 @@ template<class Check> void dsp_execution_tests(Check check) {
     check(ep->write_reset(3) && ep->cpu.pc==0x1000 && ep->cpu.sr==0 && ep->cpu.omr==1,"repeated reset release does not reboot loaded EP");
     ep->write_memory(0xa000,0x200000);
     check(ep->write_reset(1) && !ep->cpu.booted && ep->program[0]==0x200000 && ep->write_reset(3) && ep->cpu.booted && ep->cpu.pc==0 && ep->cpu.sr==0x300 && !ep->cpu.omr,"processor reset preserves writable P RAM and restores encoder execution profile");
-    auto absent=std::make_unique<DSP>(XBOX::APU::DSP::kind::encoder);
+    auto absent=std::make_unique<DSP>(DSP56300::kind::encoder);
     check(absent->write_reset(3) && absent->cpu.bootstrap_pending && !absent->cpu.booted && absent->bootstrap(image.data(),reader) && absent->cpu.booted && !absent->cpu.bootstrap_pending && absent->program[0]==0x200000 && absent->cpu.sr==0xc00300,"EP without optional image retains guest scratch bootstrap");
     ep->write_reset(1);ep->scratch_table=0x1000;
     check(ep->write_reset(3) && ep->cpu.bootstrap_pending && !ep->cpu.booted && ep->bootstrap(image.data(),reader) && ep->program[0]==0x200000 && ep->read_program(0x1d18,fetched) && fetched==0x123400+7263,"a loaded EP bootstraps the program the guest supplies in scratch; the image still backs ROM addresses");
@@ -677,7 +677,7 @@ template<class Check> void dsp_execution_tests(Check check) {
     k->reset();load(call_at_end);
     check(run(13) && s.pc==4 && s.r[0]==4 && !(s.sr&0x8000) && !s.sp,"a call at the end of a DO loop returns into the loop");
     {
-        auto jd=std::make_unique<DSP>();XBOX::APU::DSP::JIT::enable(*jd,true,false);
+        auto jd=std::make_unique<DSP>();DSP56300::JIT::enable(*jd,true,false);
         for(u32 at=0;u32 w:call_at_end)jd->program[at++]=w;
         u64 executed=0;bool ran=true;
         for(u32 pass=0;pass<8 && ran;++pass)ran=jd->run(64,executed);
@@ -799,6 +799,6 @@ template<class Check> void dsp_board_tests(XBOX::core &b,Check check) {
     check(!d.cpu.instructions && !d.cpu.booted && d.program[0]==0x0c0000,"processor hold stops execution without erasing bootstrap");
     // An invalid second SGE must not partially overwrite program memory.
     b.write_memory(0x7008,0x04000000,4);write(0x3fffc,3);
-    check(b.stopped.valid && d.cpu.stopped==XBOX::APU::DSP::core::fault::bootstrap && d.program[0]==0x0c0000 && d.program[0x400]==0x123456,"invalid bootstrap page preserves full program bank");
+    check(b.stopped.valid && d.cpu.stopped==DSP56300::core::fault::bootstrap && d.program[0]==0x0c0000 && d.program[0x400]==0x123456,"invalid bootstrap page preserves full program bank");
     b.reset();
 }

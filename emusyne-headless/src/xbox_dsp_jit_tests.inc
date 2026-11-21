@@ -5,14 +5,14 @@
 namespace {
 struct dsp_program_builder {
     std::mt19937_64 &rng;
-    XBOX::APU::DSP::core &d;
+    DSP56300::core &d;
     u32 length;
     u32 pick(u32 n){return u32(rng()%n);}
     u32 target(){return pick(length);}
     // An address an extension word or register holds: mostly small; on the EP now and then in Y's far
     // reaches (the ROM, the mirrors of RAM and ROM every 2000h words, the unmodelled gaps).
     u32 address(u32 small) {
-        if(d.model!=XBOX::APU::DSP::kind::encoder || pick(4))return pick(small);
+        if(d.model!=DSP56300::kind::encoder || pick(4))return pick(small);
         static const u32 bases[]={0x800,0x800,0x2000,0x2800,0x100,0x1000,0xffe800};
         const u32 base=bases[pick(std::size(bases))];
         return base+pick(base==0x2000?0x100:0x800);
@@ -28,7 +28,7 @@ struct dsp_program_builder {
             // encoding has one, is mostly a small address or immediate.
             for(u32 attempt=0;attempt<16;++attempt) {
                 const u32 w=(0x100000|u32(rng()&0xfffff)|(pick(16)<<20))&0xffffff;
-                XBOX::APU::DSP::instruction ins;XBOX::APU::DSP::core::fault why{};
+                DSP56300::instruction ins;DSP56300::core::fault why{};
                 p[pc]=w;p[(pc+1)&0xfff]=0;
                 if(!d.decode(pc,w,false,ins,why))continue;
                 if(ins.words==2)return two(w,pick(4)?address(0x400):(pick(2)?0xffffc5u:u32(rng()&0xffffff)));
@@ -80,7 +80,7 @@ struct dsp_program_builder {
                 default:
                     for(u32 attempt=0;attempt<16;++attempt) {
                         const u32 w=(0x100000|u32(rng()&0xfffff)|(pick(16)<<20))&0xffffff;
-                        XBOX::APU::DSP::instruction ins;XBOX::APU::DSP::core::fault why{};
+                        DSP56300::instruction ins;DSP56300::core::fault why{};
                         p[body]=w;
                         if(!d.decode(body,w,true,ins,why) || ins.words!=1)continue;
                         return len+1;
@@ -223,7 +223,7 @@ struct dsp_program_builder {
 }
 
 int dsp_jit_fuzz(u64 programs,u64 seed) {
-    using namespace XBOX::APU::DSP;
+    using namespace DSP56300;
     std::mt19937_64 rng(seed);
     u64 mismatches=0,runs=0,faults=0,regions=0,region_runs=0;
     std::array<u64,8> fault_kinds{};

@@ -11,7 +11,7 @@
 
 // Every data-ALU operation runs on the 56-bit accumulator, or in Sixteen-bit Arithmetic mode
 // (SR.SA) the 40-bit concatenation EXT:MSP[47:32]:LSP[23:8] (3.4.2).
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 using op = instruction::op;
 using fault = core::fault;

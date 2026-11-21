@@ -204,7 +204,7 @@ struct core final : jsm_system {
     bool walk_idle_voices(bool fresh);
     bool bootstrap_apu();
     void advance_apu(u64 now);
-    bool service_apu_dma(APU::DSP::core &dsp, u64 now);
+    bool service_apu_dma(DSP56300::core &dsp, u64 now);
     u64 apu_deadline() const;
     bool apu_memory_offset(u32 address, u32 width, u32 &offset) const;
     struct apu_thread_t {

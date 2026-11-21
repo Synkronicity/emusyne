@@ -1,7 +1,7 @@
 #include "dsp56300.h"
 
 // A word the architecture does not define takes the illegal-instruction exception.
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 using op = instruction::op;
 constexpr u32 bits(u32 word, u32 high, u32 low) { return (word >> low) & ((1u << (high - low + 1)) - 1); }

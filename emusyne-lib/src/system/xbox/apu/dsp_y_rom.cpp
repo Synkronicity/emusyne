@@ -12,7 +12,7 @@
 // Q23: two's complement, value * 2^23 rounded to nearest, ties up, saturated at 7FFFFFh. The
 // console's word at Y:91D, the KBD window, is one LSB below the correctly rounded value.
 
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 using cplx = std::complex<f64>;
 constexpr f64 kPi = std::numbers::pi;

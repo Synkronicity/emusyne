@@ -1,6 +1,6 @@
 #include "dsp56300.h"
 
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 i32 host_index(u32 offset) {
     switch (offset) {

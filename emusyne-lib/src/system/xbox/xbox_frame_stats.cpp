@@ -58,7 +58,7 @@ void core::note_frame_stats() {
     auto &s = frame_stats;
     const u64 now = frame_stats_ns();
     const work_counts work = take_work_counts();
-    if (!s.first_ns) { s.first_ns = now; s.first_ticks = APU::DSP::census_ticks(); }
+    if (!s.first_ns) { s.first_ns = now; s.first_ticks = DSP56300::census_ticks(); }
     const u64 cycles = (dynamic.enabled ? dynamic.cpu_cycles : cpu.cpu_clock()) / 100;
     const u64 wait = cpu.wait_idle_ticks / 100;
     const u64 idle = dynamic.enabled ? dynamic.idle_cycles / 100 : (cpu.idle_ticks + cpu.wait_idle_ticks) / 100;
@@ -152,7 +152,7 @@ void core::write_frame_stats() {
     if (recorded - s.written > frame_stats_state::ring_size) s.written = recorded - frame_stats_state::ring_size;
     static constexpr const char *modes[] = {"fixed", "paced", "uncapped"};
     const f64 ticks_to_ms = dynamic.host.counter_hz ? 1e3 / static_cast<f64>(dynamic.host.counter_hz) : 0.0;
-    const u64 ns = frame_stats_ns(), ticks = APU::DSP::census_ticks();
+    const u64 ns = frame_stats_ns(), ticks = DSP56300::census_ticks();
     const f64 ticks_ms = ns > s.first_ns && ticks > s.first_ticks ? static_cast<f64>(ticks - s.first_ticks) / (static_cast<f64>(ns - s.first_ns) / 1e6) : 0.0;
     for (; s.written < recorded; ++s.written) {
         const auto &r = s.ring[s.written % frame_stats_state::ring_size];

@@ -170,7 +170,7 @@ void *map(void *opaque, void *pointer, size_t bytes, int prot, int flags,
     uint64_t xmm_low[16];
     for (size_t n = 0; n < 16; ++n)
         std::memcpy(&xmm_low[n], saved.fxsave.data() + 160 + 16 * n, sizeof(uint64_t));
-    if (saved.error < 0x10000 && XBOX::APU::DSP::JIT::handle_window_fault(address, saved.gpr.data(), saved.pc))
+    if (saved.error < 0x10000 && DSP56300::JIT::handle_window_fault(address, saved.gpr.data(), saved.pc))
         whp_resume_fault_context(&saved);
     // #NM, real CR0.TS.
     if (saved.error == fault_context::device_not_available) {
@@ -324,7 +324,7 @@ bool install_pc_memory() {
     for (size_t n = 0; n < alias_capacity; n++) state.free_slots[n] = static_cast<uint16_t>(n);
     state.free_count = alias_capacity;
     if (!set_fault_handler(&state, &fault)) return false;
-    XBOX::APU::DSP::JIT::install_window_backend({
+    DSP56300::JIT::install_window_backend({
         [] { return resident(); },
         [](size_t bytes, void *at) -> void * {
             void *reserved = reserve_window_at(bytes, at);

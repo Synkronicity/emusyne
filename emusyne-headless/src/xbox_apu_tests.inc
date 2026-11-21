@@ -56,7 +56,7 @@ int apu_test() {
     b.write_memory(0xfe83fffc,0,4);b.write_memory(0xfe85fffc,1,4);
     check(!b.stopped.valid && b.read_memory(0xfe83fffc,4)==0 && b.read_memory(0xfe85fffc,4)==1,"independent DSP block/reset holds");
     b.write_memory(0xfe85fffc,3,4);check(!b.stopped.valid && b.apu.ep.cpu.bootstrap_pending && !b.apu.ep.cpu.booted,"bus-master disable holds DSP bootstrap");
-    pci(4,6);check(b.stopped.valid && b.apu.ep.cpu.stopped==XBOX::APU::DSP::core::fault::bootstrap,"DSP release without a scratch table stops bootstrap");clear_stop();
+    pci(4,6);check(b.stopped.valid && b.apu.ep.cpu.stopped==DSP56300::core::fault::bootstrap,"DSP release without a scratch table stops bootstrap");clear_stop();
     b.write_memory(0xfe85fffc,1,4);pci(4,2);
     const u32 old=b.apu.interrupt_enable;b.write_memory(0xfe801004,0x80000000,4);
     check(b.stopped.valid && b.apu.interrupt_enable==old,"unsupported enables reject without mutation");clear_stop();
@@ -143,7 +143,7 @@ int apu_test() {
     check(b.stopped.valid && b.read_memory(0xfe802008,4)==0x800,
           "running setup rewrite cannot change an unidentified field");clear_stop();
     b.reset();check(!b.apu.front_end.control && !b.apu.se_control && !b.apu.interrupt_enable && !b.apu.interrupt_status && !b.apu_pci.command,"reset clears device and config state");
-    check(b.apu.gp.model==XBOX::APU::DSP::kind::general && b.apu.ep.model==XBOX::APU::DSP::kind::encoder,"cold reset retains DSP identity");
+    check(b.apu.gp.model==DSP56300::kind::general && b.apu.ep.model==DSP56300::kind::encoder,"cold reset retains DSP identity");
     check(!b.apu.setup_written && !b.apu.gp.program_revision && !b.apu.ep.program_revision && !b.apu.gp.program[0] && !b.apu.mix()[0] && !b.apu.voice_tables[0] && !b.apu.gp.scratch_table && !b.apu.ep.fifo_table && !b.apu.gp.fifos[0].current && !b.apu.ep.fifos[5].end,"board reset clears upload/setup state");
     pci(0x10,0xfe800000);pci(4,2);
     auto &fe=b.apu.front_end;

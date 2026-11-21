@@ -1,6 +1,6 @@
 // Synthetic DMA fixtures: expected byte sequences come from DSP sample formats.
 template<class Check> void dsp_dma_tests(Check check) {
-    using DSP=XBOX::APU::DSP::core;
+    using DSP=DSP56300::core;
     auto d=std::make_unique<DSP>();
     struct memory {std::array<u8,8192> scratch{},fifo{};u32 calls{};bool reject{};} m;
     const auto transfer=[](void *p,bool fifo,u32 at,u8 *bytes,u32 count,bool write) {
@@ -47,7 +47,7 @@ template<class Check> void dsp_dma_tests(Check check) {
     // A chain's program writes drop the compiled code over them once, when it ends (the Dolby EP loads
     // its overlays over the same words every block).
     {
-        auto k=std::make_unique<DSP>();XBOX::APU::DSP::JIT::enable(*k,true,false);
+        auto k=std::make_unique<DSP>();DSP56300::JIT::enable(*k,true,false);
         k->program[0]=0x60f400;k->program[1]=0x000111;k->program[2]=0x0c0002; // move #$111,r0; jmp *
         u64 executed=0;
         bool ran=k->run(8,executed);
@@ -179,7 +179,7 @@ template<class Check> void dsp_dma_tests(Check check) {
     // The Dolby Digital encoder not run: DirectSound's parameter block, landing at X:BC0 through the
     // EP's DMA (LSB24 words; word 0 = 18h, its length), has its encoder word X:BC2 cleared.
     {
-        const auto run_block=[&](XBOX::APU::DSP::kind model,std::array<u32,4> head,bool split,bool skip=true) {
+        const auto run_block=[&](DSP56300::kind model,std::array<u32,4> head,bool split,bool skip=true) {
             auto e=std::make_unique<DSP>(model);
             e->skip_ac3_encoder=skip;
             memory m{};
@@ -198,7 +198,7 @@ template<class Check> void dsp_dma_tests(Check check) {
             const bool ran=e->run_dma(&m,transfer);
             return std::tuple{ran,e->x[0xbc1],e->x[0xbc2],e->x[0xbc3],e->ac3_encoder_skips,std::move(e)};
         };
-        using kind=XBOX::APU::DSP::kind;
+        using kind=DSP56300::kind;
         auto [ran,bc1,bc2,bc3,skips,e]=run_block(kind::encoder,{0x18,1,1,0},false);
         check(ran && bc1==1 && bc2==0 && bc3==0 && skips==1,"the EP's AC-3 encoder word is cleared as its parameter block lands");
         e->reset();
@@ -222,7 +222,7 @@ template<class Check> void dsp_dma_board_tests(XBOX::core &b,Check check) {
     // xbox_dolby_encoder option set to 0 (LLE) changes nothing.
     b.option_changed("xbox_dolby_encoder",0);
     check(ep.skip_ac3_encoder && !gp.skip_ac3_encoder,"the board's EP skips the AC-3 encoder, and only the EP");
-    const auto setup=[&](XBOX::APU::DSP::core &d,bool outward) {
+    const auto setup=[&](DSP56300::core &d,bool outward) {
         d.reset_control=3;d.cpu.booted=true;
         d.scratch_table=0x7000;d.scratch_max_sge=1;
         d.x[0]=0x4000;d.x[1]=(1u<<14)|(6u<<10)|(15u<<5)|(outward?2:0);
@@ -249,7 +249,7 @@ template<class Check> void dsp_dma_board_tests(XBOX::core &b,Check check) {
     // had nothing to move, so the catch-up never ended. A block starts while budget is left and runs
     // whole: the last pass goes past the budget and the next slice gives the overshoot back.
     b.reset();gp.reset_control=3;gp.cpu.booted=true;
-    XBOX::APU::DSP::JIT::enable(gp,false,false);
+    DSP56300::JIT::enable(gp,false,false);
     gp.program[0]=0x08f496;gp.program[1]=3;gp.program[2]=0x08f496;gp.program[3]=2; // FREEZE, STOP
     gp.program[4]=0x08f494;gp.program[5]=0x25;                                     // NEXT
     for(u32 pc=6;pc<13;++pc)gp.program[pc]=0;gp.program[13]=0x0c0006;            // an 8-instruction loop

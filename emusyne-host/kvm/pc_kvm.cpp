@@ -187,7 +187,7 @@ static void real_ts_debug_thread() {
     for (size_t n = 0; n < 16; ++n)
         std::memcpy(&xmm_low[n], saved.fxsave.data() + 160 + 16 * n, sizeof(uint64_t));
 #if EMUSYNE_HAS_CORE(xbox)
-    if (saved.error < 0x10000 && XBOX::APU::DSP::JIT::handle_window_fault(address, saved.gpr.data(), saved.pc))
+    if (saved.error < 0x10000 && DSP56300::JIT::handle_window_fault(address, saved.gpr.data(), saved.pc))
         kvm_resume_fault_context(&saved);
 #endif
     if (saved.error == fault_context::device_not_available) {
@@ -282,7 +282,7 @@ bool install_pc_memory() {
     state.free_count = alias_capacity;
     if (!set_fault_handler(&state, &fault)) return false;
 #if EMUSYNE_HAS_CORE(xbox)
-    XBOX::APU::DSP::JIT::install_window_backend({
+    DSP56300::JIT::install_window_backend({
         [] { return resident(); },
         [](size_t bytes, void *at) -> void * {
             void *reserved = reserve_window_at(bytes, at);

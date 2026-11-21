@@ -14,7 +14,7 @@
 #endif
 
 // The GP and EP audio DSPs: DSP56300-family cores.
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace JIT { struct state; }
 inline u64 census_ticks() {
 #if defined(__x86_64__) || defined(_M_X64)

@@ -83,8 +83,8 @@ core::core(const system_config &config) : ram(ram_size),
     honest_fences = forced_fences == 1 ||
                     (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
     gpu.hand_over_by_progress = dynamic.enabled;
-    APU::DSP::JIT::configure(apu.gp, "GP");
-    APU::DSP::JIT::configure(apu.ep, "EP");
+    DSP56300::JIT::configure(apu.gp, "GP");
+    DSP56300::JIT::configure(apu.ep, "EP");
     apu.ep.skip_ac3_encoder = true;
     cpu.instruction_tick_scale = 100 + std::clamp(config.xbox_memory_overhead_percent, 0, 100);
     cpu.timestamp_tick_divisor = 100;

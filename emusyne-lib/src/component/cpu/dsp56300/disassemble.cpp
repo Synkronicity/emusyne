@@ -1,7 +1,7 @@
 #include "dsp56300.h"
 #include <cstdio>
 
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 using op = instruction::op;
 std::string hex(u32 v) { char t[16]; std::snprintf(t, sizeof t, "$%x", v); return t; }

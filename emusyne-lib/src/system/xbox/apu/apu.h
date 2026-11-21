@@ -33,7 +33,7 @@ struct core {
     u32 femem_address{}, femem_data{};
     bool femem_write_pending{};
     u64 fe_deadline{};
-    DSP::core gp{DSP::kind::general}, ep{DSP::kind::encoder};
+    DSP56300::core gp{DSP56300::kind::general}, ep{DSP56300::kind::encoder};
 #if XBOX_BOOT_DIAG
     struct voice_statistics {
         u64 frames{}, nonzero_frames{}, nonzero_words{};

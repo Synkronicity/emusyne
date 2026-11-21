@@ -97,7 +97,7 @@ void core::start_apu_thread() {
     const i32 cores = WorkPool::performance_cores();
     {
         const char *v = test_env("XBOX_APU_ASYNC");
-        apu_thread.async.store(!(v && !std::strcmp(v, "0")) && !dynamic.paced && !APU::DSP::core::host_logging(), std::memory_order_relaxed);
+        apu_thread.async.store(!(v && !std::strcmp(v, "0")) && !dynamic.paced && !DSP56300::core::host_logging(), std::memory_order_relaxed);
         apu.front_end.roomy = apu_thread.async.load(std::memory_order_relaxed);
     }
     if (const char *v = test_env("XBOX_APU_HOLD_MS"); v && *v) apu_thread.hold.limit_ms = std::strtoull(v, nullptr, 10); // TEMP
@@ -155,8 +155,8 @@ void core::stop_apu_thread() {
 }
 
 void core::reset_dsp_code() {
-    APU::DSP::JIT::reset(apu.gp);
-    APU::DSP::JIT::reset(apu.ep);
+    DSP56300::JIT::reset(apu.gp);
+    DSP56300::JIT::reset(apu.ep);
 }
 
 void core::finish_apu_thread_work() {
@@ -372,7 +372,7 @@ void core::unlock_apu_state() {
 
 // A DSP's data words are single aligned words a running DSP changes under the CPU, as on hardware.
 bool core::apu_access_free(u32 offset, bool write) const {
-    if (!apu_thread.enabled || apu_thread.lock_mode < 2 || APU::DSP::core::host_logging()) return false; // TEMP XBOX_APU_LOCK=0/1
+    if (!apu_thread.enabled || apu_thread.lock_mode < 2 || DSP56300::core::host_logging()) return false; // TEMP XBOX_APU_LOCK=0/1
     if (apu.gp.cpu.bootstrap_pending || apu.ep.cpu.bootstrap_pending) return false;
     if (offset >= 0x20000 && offset < 0x22000) return true;
     const bool dsp_window = (offset >= 0x30000 && offset < 0x40000) || (offset >= 0x50000 && offset < 0x60000);

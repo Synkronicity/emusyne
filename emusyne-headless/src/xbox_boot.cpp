@@ -2039,12 +2039,12 @@ i32 imul_payload(void *p) {
 #include "xbox_bar1_tests.inc"
 #include "xbox_cpl0_tests.inc"
 i32 dsp_rom_probe(std::span<const u8> image) {
-    XBOX::APU::DSP::core dsp{XBOX::APU::DSP::kind::encoder};
+    DSP56300::core dsp{DSP56300::kind::encoder};
     if (!dsp.load_encoder_rom(image) || !dsp.write_reset(3)) return 2;
     constexpr u64 limit = 10'000'000;
     bool injected_frame = false;
     while (dsp.cpu.instructions < limit && !dsp.dma.pending &&
-          dsp.cpu.stopped == XBOX::APU::DSP::core::fault::none) {
+          dsp.cpu.stopped == DSP56300::core::fault::none) {
         if (dsp.cpu.frame_wait) {
             if (injected_frame) break;
             dsp.cpu.peripheral_status |= 2; dsp.cpu.frame_wait = false; injected_frame = true;
@@ -2055,7 +2055,7 @@ i32 dsp_rom_probe(std::span<const u8> image) {
     std::printf("EP ROM probe instructions=%llu PC=%06x opcode=%06x fault=%u word=%06x frame-wait=%u injected-frame=%u dma-pending=%u\n",
         static_cast<unsigned long long>(dsp.cpu.instructions), dsp.cpu.pc, opcode,
         static_cast<u32>(dsp.cpu.stopped), dsp.cpu.fault_word, dsp.cpu.frame_wait, injected_frame, dsp.dma.pending);
-    return dsp.cpu.stopped == XBOX::APU::DSP::core::fault::none ? 0 : 1;
+    return dsp.cpu.stopped == DSP56300::core::fault::none ? 0 : 1;
 }
 
 constexpr u64 tsc_test_loop_cycles = 3186;

@@ -7,7 +7,7 @@
 #include <cstring>
 #include "helpers/test_env.h"
 
-namespace XBOX::APU::DSP {
+namespace DSP56300 {
 namespace {
 using namespace JIT;
 constexpr u32 sr_lf = 1u << 15, sr_fv = 1u << 16, omr_sen = 1u << 20, omr_xys = 1u << 16;
@@ -473,7 +473,7 @@ void core::jit_program_changed(u32 address) {
 }
 }
 
-namespace XBOX::APU::DSP::JIT {
+namespace DSP56300::JIT {
 #if defined(XBOX_DIAG)
 const char *const helper_names[15]{"read_peripheral", "write_peripheral", "push", "read_register", "write_register", "loop_step", "pull", "rti", "read_data", "write_data", "read_program", "write_program", "reset_peripherals", "end_loop", "spin"};
 #endif

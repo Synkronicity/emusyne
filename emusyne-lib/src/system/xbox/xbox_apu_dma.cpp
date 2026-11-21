@@ -5,7 +5,7 @@
 
 namespace XBOX {
 namespace {
-struct transfer { core &board; APU::DSP::core &dsp; u64 ticks; };
+struct transfer { core &board; DSP56300::core &dsp; u64 ticks; };
 bool transfer_memory(void *opaque, bool fifo, u32 offset, u8 *bytes, u32 length, bool write) {
     auto &t = *static_cast<transfer *>(opaque); auto &b = t.board;
     const u32 table = fifo ? t.dsp.fifo_table : t.dsp.scratch_table;
@@ -111,11 +111,11 @@ void core::attach_surround_tap() {
     else apu.gp.observer = {};
 }
 
-bool core::service_apu_dma(APU::DSP::core &dsp, u64 now) {
+bool core::service_apu_dma(DSP56300::core &dsp, u64 now) {
     if (!(apu_pci.command & 4)) return true;
     transfer context{*this, dsp, now};
     if (dsp.run_dma(&context, transfer_memory)) return true;
-    dsp.cpu.stopped = APU::DSP::core::fault::dma; dsp.cpu.fault_word = dsp.dma.next;
+    dsp.cpu.stopped = DSP56300::core::fault::dma; dsp.cpu.fault_word = dsp.dma.next;
     return false;
 }
 }

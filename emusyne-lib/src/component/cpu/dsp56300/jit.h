@@ -10,7 +10,7 @@
 #include <vector>
 
 struct MIR_context;
-namespace XBOX::APU::DSP::JIT {
+namespace DSP56300::JIT {
 enum class exit : u32 {
     next,
     stopped,

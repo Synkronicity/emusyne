@@ -9,7 +9,7 @@
 
 // X's three pages (0-0xbff), the GP's MIXBUF at 0xc00 and again at 0x1400; Y's: the GP's two, the
 // EP's one, of which its 256 words are the start.
-namespace XBOX::APU::DSP::JIT {
+namespace DSP56300::JIT {
 namespace {
 window_backend backend;
 std::vector<region *> code;

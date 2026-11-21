@@ -133,8 +133,8 @@ bool core::walk_idle_voices(bool fresh) {
 
 bool core::process_voice_frame() {
     struct timed {
-        u64 t0 = APU::DSP::census_ticks();
-        ~timed() { voice_census.ticks += APU::DSP::census_ticks() - t0; ++voice_census.frames; }
+        u64 t0 = DSP56300::census_ticks();
+        ~timed() { voice_census.ticks += DSP56300::census_ticks() - t0; ++voice_census.frames; }
     } timing;
     auto &voices = apu.front_end.voices;
     if (!apu.voice_tables[0]) return true;
