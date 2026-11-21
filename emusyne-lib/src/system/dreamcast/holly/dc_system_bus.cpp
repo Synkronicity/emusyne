@@ -57,12 +57,9 @@ void SYSTEM_BUS::eval_interrupt(HOLLY::interruptmasks irq_num, bool is_true)
 void SYSTEM_BUS::lower_interrupt(HOLLY::interruptmasks irq_num)
 {
     u32 imask = (1 << (irq_num & 0xFF)) ^ 0xFFFFFFFF;
-    if (irq_num & 0x100)
-        io.SB_ISTEXT.u &= imask;
-    else if (irq_num & 0x200)
-        io.SB_ISTERR.u &= imask;
-    else
-        io.SB_ISTNRM.u &= imask;
+    if (irq_num & 0x100) io.SB_ISTEXT.u &= imask;
+    else if (irq_num & 0x200) io.SB_ISTERR.u &= imask;
+    else io.SB_ISTNRM.u &= imask;
     recalc_interrupts();
 }
 
@@ -195,8 +192,7 @@ void SYSTEM_BUS::write_SDST(u32 val)
     auto next_table_link = [&]() -> u32 {
         u32 base = io.SB_SDSTAW & 0xFFFFFF;
         u32 boff = base + sddiv * (io.SB_SDWLT == 0 ? 2u : 4u);
-        u32 v = (io.SB_SDWLT == 0) ? *reinterpret_cast<u16 *>(ram + (boff))
-                                   : *reinterpret_cast<u32 *>(ram + (boff));
+        u32 v = (io.SB_SDWLT == 0) ? *reinterpret_cast<u16 *>(ram + (boff)) : *reinterpret_cast<u32 *>(ram + (boff));
         sddiv++;
         return v;
     };

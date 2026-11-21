@@ -17,8 +17,7 @@ namespace SH4 {
                 }
             }
             fetch_and_exec<do_debug>(false);
-            if constexpr (do_debug)
-                if (bp && bp->step_fire()) {
+            if constexpr (do_debug) if (bp && bp->step_fire()) {
                     ::dbg.do_break = 1;
                     break;
                 }
@@ -122,8 +121,7 @@ namespace SH4 {
         }
         ins_t *ins = &decoded_slice[cached_mode][do_debug][opcode];
 
-        if constexpr (do_debug)
-            trace_format(ins);
+        if constexpr (do_debug) trace_format(ins);
         ins->exec(this, ins);
     }
 

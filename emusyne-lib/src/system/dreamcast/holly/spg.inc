@@ -13,8 +13,7 @@ void core::vblank_in()
         fb_watch_hi = fb_watch_lo + fb_size;
         // No render this frame, and the CPU/DMA wrote the buffer now scanned out -- this frame, or before it was
         // flipped to (cpu_fb_pages: since the last render) -- so the display shows that VRAM directly.
-        if (render_happened)
-            hw_snap.fb_direct = false;
+        if (render_happened) hw_snap.fb_direct = false;
         else if ((fb_dirty || cpu_wrote_range(fb_watch_lo, fb_watch_hi)) && FB_R_CTRL.fb_enable)
             hw_snap.fb_direct = true;
         render_happened = false;
@@ -136,12 +135,10 @@ void core::recalc_frame_timing() {
     // instead of assuming a fixed 59.94 Hz frame -- so the scanline counter (get_SPG_line) and the
     // hblank/vblank schedule stay correct in either mode. Re-run on any SPG_LOAD / SPG_VBLANK_INT /
     // SPG_CONTROL / FB_R_CTRL write that can change these inputs.
-    if (!SPG_LOAD.hcount || !SPG_LOAD.vcount)
-        return;
+    if (!SPG_LOAD.hcount || !SPG_LOAD.vcount) return;
     u32 pixel_clock = 27'000'000u / (FB_R_CTRL.vclk_div ? 1u : 2u);
     u64 line_cycles = static_cast<u64>(CYCLES_PER_SEC) * (SPG_LOAD.hcount + 1) / pixel_clock;
-    if (SPG_CONTROL.interlace)
-        line_cycles /= 2;
+    if (SPG_CONTROL.interlace) line_cycles /= 2;
     timing.cycles_per_line = line_cycles;
     timing.cycles_per_frame = static_cast<u64>(SPG_LOAD.vcount + 1) * line_cycles;
     timing.interrupt.vblank_in_start = SPG_VBLANK_INT.vblank_in_line * line_cycles;

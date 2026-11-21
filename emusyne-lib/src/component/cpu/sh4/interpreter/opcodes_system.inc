@@ -231,9 +231,7 @@ SH4ins(PREF) {
 #endif
             if (cpu->sq_flush[sq])
                 cpu->sq_flush[sq](cpu->mptr, naddr, cpu->SQ[sq]);
-            else
-                for (u32 i = 0; i < 8; i++)
-                    WRITE32(naddr + (i << 2), *reinterpret_cast<u32 *>(&cpu->SQ[sq][i << 2]));
+            else for (u32 i = 0; i < 8; i++) WRITE32(naddr + (i << 2), *reinterpret_cast<u32 *>(&cpu->SQ[sq][i << 2]));
         }
         cpu->mmio_probe = mp;
     }

@@ -225,10 +225,8 @@ void core::draw_tri(VERTEX *v0, VERTEX *v1, VERTEX *v2) {
                     }
                 }
                 if (alpha_test && ma < alpha_ref) continue;
-                if (blend_on)
-                    blend_pixel<do_debug>(px, py, mr, mg, mb, ma);
-                else
-                    fb_write_pixel<do_debug>(px, py, ma, mr, mg, mb);
+                if (blend_on) blend_pixel<do_debug>(px, py, mr, mg, mb, ma);
+                else fb_write_pixel<do_debug>(px, py, ma, mr, mg, mb);
                 if constexpr (do_debug) if (render_dbg.cur_pixel) render_dbg.cur_pixel[py * 640 + px] = render_dbg.cur_idx;
                 if (depth_write) dz = z_mul;
             }

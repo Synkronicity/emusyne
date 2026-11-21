@@ -149,10 +149,8 @@ namespace SH4 {
                 return v;
             }
             if ((addr >= 0x7C000000) && (addr <= 0x7FFFFFFF)) {
-                if (regs.CCR.OIX == 0)
-                    addr = ((addr & 0x2000) >> 1) | (addr & 0xFFF);
-                else
-                    addr = ((addr & 0x02000000) >> 13) | (addr & 0xFFF);
+                if (regs.CCR.OIX == 0) addr = ((addr & 0x2000) >> 1) | (addr & 0xFFF);
+                else addr = ((addr & 0x02000000) >> 13) | (addr & 0xFFF);
                 if constexpr (sz == 1) return static_cast<u8 *>(OC)[addr];
                 if constexpr (sz == 2) return reinterpret_cast<u16 *>(OC)[addr >> 1];
                 if constexpr (sz == 4) return reinterpret_cast<u32 *>(OC)[addr >> 2];
@@ -225,10 +223,8 @@ namespace SH4 {
                 return;
             }
             if ((addr >= 0x7C000000) && (addr <= 0x7FFFFFFF)) {
-                if (regs.CCR.OIX == 0)
-                    addr = ((addr & 0x2000) >> 1) | (addr & 0xFFF);
-                else
-                    addr = ((addr & 0x02000000) >> 13) | (addr & 0xFFF);
+                if (regs.CCR.OIX == 0) addr = ((addr & 0x2000) >> 1) | (addr & 0xFFF);
+                else addr = ((addr & 0x02000000) >> 13) | (addr & 0xFFF);
                 if constexpr (sz == 1) static_cast<u8 *>(OC)[addr] = val;
                 if constexpr (sz == 2) reinterpret_cast<u16 *>(OC)[addr >> 1] = val;
                 if constexpr (sz == 4) reinterpret_cast<u32 *>(OC)[addr >> 2] = val;

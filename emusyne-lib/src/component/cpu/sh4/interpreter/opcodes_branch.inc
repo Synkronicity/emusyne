@@ -4,10 +4,8 @@ SH4ins(BF) {
     i32 disp = static_cast<i32>(sign_extend<8>(DISP));
 
     u32 cur = CUR_PC;
-    if (cpu->regs.SR.T == 0)
-        rPC = cur + 4 + (disp << 1);
-    else
-        rPC = cur + 2;
+    if (cpu->regs.SR.T == 0) rPC = cur + 4 + (disp << 1);
+    else rPC = cur + 2;
     BST_COND(cpu->regs.SR.T == 0);
     DISPATCH_LINK;
 }
@@ -15,10 +13,8 @@ SH4ins(BF) {
 SH4ins(BFS) {
     i32 disp = static_cast<i32>(sign_extend<8>(DISP));
     u32 temp = CUR_PC;
-    if (fT == 0)
-        temp += 4 + (disp << 1);
-    else
-        temp += 4;
+    if (fT == 0) temp += 4 + (disp << 1);
+    else temp += 4;
 
     DELAY_SLOT;
 
@@ -31,10 +27,8 @@ SH4ins(BT) {
     i32 disp = static_cast<i32>(sign_extend<8>(DISP));
 
     u32 cur = CUR_PC;
-    if (fT == 1)
-        rPC = cur + 4 + (disp << 1);
-    else
-        rPC = cur + 2;
+    if (fT == 1) rPC = cur + 4 + (disp << 1);
+    else rPC = cur + 2;
     BST_COND(cpu->regs.SR.T == 1);
     DISPATCH_LINK;
 }
@@ -43,10 +37,8 @@ SH4ins(BTS) {
     i32 disp = static_cast<i32>(sign_extend<8>(DISP));
     u32 temp = CUR_PC;
 
-    if (fT == 1)
-        temp += 4 + (disp << 1);
-    else
-        temp += 4;
+    if (fT == 1) temp += 4 + (disp << 1);
+    else temp += 4;
 
     DELAY_SLOT;
     rPC = temp;

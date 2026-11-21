@@ -102,11 +102,9 @@ void texture_vram_range(u32 text_control, const TCW &tcw, const TSP_WORD &tsp, u
     const u32 h = mip ? w : (8u << tsp.tex_v_size);
     const u32 bpp = fmt == 5 ? 4 : fmt == 6 ? 8 : 16;
     base = (tcw.normal.tex_addr << 3) & 0x7fffffu;
-    if (tcw.normal.vq_compressed)
-        size = (mip ? VQMipPoint[tsp.tex_u_size + 3] : VQ_CODEBOOK_SIZE) + w * h / 4;
+    if (tcw.normal.vq_compressed) size = (mip ? VQMipPoint[tsp.tex_u_size + 3] : VQ_CODEBOOK_SIZE) + w * h / 4;
     else {
-        const u32 stride = !pal && tcw.normal.stride_select && tcw.normal.scan_order
-            ? (text_control & 31) * 32 : w;
+        const u32 stride = !pal && tcw.normal.stride_select && tcw.normal.scan_order ? (text_control & 31) * 32 : w;
         size = ((h - 1) * stride + w) * bpp / 8;
         if (mip) size += OtherMipPoint[tsp.tex_u_size + 3] * bpp / 8;
     }
@@ -130,8 +128,7 @@ texture_dependency texture_version(const texture_source &source, const TCW &tcw,
         const u32 count = fmt == 5 ? 16 : 256;
         const u32 bank = fmt == 5 ? tcw.palette.pal_select << 4 : (tcw.palette.pal_select & 0x30) << 4;
         dep.palette = source.pal_ctrl & 3;
-        for (u32 i = 0; i < count; ++i)
-            dep.palette = (dep.palette ^ source.palette[bank + i]) * 1099511628211ull;
+        for (u32 i = 0; i < count; ++i) dep.palette = (dep.palette ^ source.palette[bank + i]) * 1099511628211ull;
     } else if (tcw.normal.stride_select && tcw.normal.scan_order)
         dep.stride = source.text_control & 0x1F;
     return dep;

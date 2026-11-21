@@ -87,14 +87,12 @@ bool validate_leaf(void *opaque, uint32_t va, uint32_t pa, bool writable, uint32
 bool common_ready = false;
 bool ensure_common() {
     if (common_ready) return true;
-    if (!identity_memory::capture_startup() || !heap_memory::initialize() ||
-        !code_memory::initialize()) return false;
+    if (!identity_memory::capture_startup() || !heap_memory::initialize() || !code_memory::initialize()) return false;
     common_ready = true;
     return true;
 }
 
-bool map_alias(void *opaque, uint64_t window_offset, uint64_t backing_offset,
-               uint64_t bytes, bool writable) {
+bool map_alias(void *opaque, uint64_t window_offset, uint64_t backing_offset, uint64_t bytes, bool writable) {
     auto &s = *static_cast<adapter *>(opaque);
     return map_resident_memory(reinterpret_cast<uint64_t>(s.window) + window_offset,
                                s.ram + backing_offset, bytes, writable);
@@ -134,8 +132,7 @@ bool prepare_dc_memory() {
     if (!ensure_common()) return false;
     jsm::mir_code::select_sh4_allocator(code_memory::allocator());
     if (!state.window) {
-        void *w = ::mmap(nullptr, dc_fastmem::EL1_FASTMEM_SIZE, PROT_NONE,
-                         MAP_ANON | MAP_PRIVATE, -1, 0);
+        void *w = ::mmap(nullptr, dc_fastmem::EL1_FASTMEM_SIZE, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (w == MAP_FAILED) {
             std::perror("[el1-dc] reserve guest window");
             return false;

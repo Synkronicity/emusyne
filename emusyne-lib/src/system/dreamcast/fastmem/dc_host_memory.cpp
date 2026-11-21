@@ -80,8 +80,7 @@ void HOST_MEMORY::relayout_mmu() {
         bus->cpu.mmu_hostmem = true;
         bus->cpu.mmu_premap = want_premap;
         bus->cpu.sq_flush_phys_enable = want_sq_burst;
-        bus->cpu.wince_tlb_hack = (wince_tlb_mode == 1) ? 2u
-                           : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
+        bus->cpu.wince_tlb_hack = (wince_tlb_mode == 1) ? 2u : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
         bus->cpu.ci_win = bus->cpu.ci_hostmem;
         bus->cpu.mmu_map = &dc_fastmem::mmu_map_page;
         bus->cpu.mmu_flush_cb = &dc_fastmem::mmu_flush;
@@ -129,8 +128,7 @@ void HOST_MEMORY::relayout_mmu() {
     bus->cpu.mmu_hostmem = true;
     bus->cpu.mmu_premap = want_premap;
     bus->cpu.sq_flush_phys_enable = want_sq_burst;
-    bus->cpu.wince_tlb_hack = (wince_tlb_mode == 1) ? 2u
-                       : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
+    bus->cpu.wince_tlb_hack = (wince_tlb_mode == 1) ? 2u : (wince_tlb_mode == 2 && disc_wince_approved) ? 2u : 0u;
     dc_fastmem::set_ti_lazy(ti_lazy_mode == 1 || (ti_lazy_mode == 2 && disc_wince_approved));
     bus->cpu.ci_win = bus->cpu.ci_hostmem;
     bus->cpu.mmu_map = &dc_fastmem::mmu_map_page;

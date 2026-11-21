@@ -1739,8 +1739,7 @@ struct sh4_mir {
         }
 #endif
         bool owns_runtime_data = false;
-        for (MIR_item_t item = DLIST_HEAD(MIR_item_t, mod->items); item;
-             item = DLIST_NEXT(MIR_item_t, item)) {
+        for (MIR_item_t item = DLIST_HEAD(MIR_item_t, mod->items); item; item = DLIST_NEXT(MIR_item_t, item)) {
             if (item->item_type == MIR_data_item || item->item_type == MIR_bss_item ||
                 item->item_type == MIR_ref_data_item || item->item_type == MIR_lref_data_item ||
                 item->item_type == MIR_expr_data_item) {

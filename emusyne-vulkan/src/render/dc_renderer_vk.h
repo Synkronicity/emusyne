@@ -25,8 +25,7 @@ struct dc_renderer {
     void forget_textures();
     static constexpr u32 no_copy = ~0u;
     // A partial FB_X/Y_CLIP window leaves the framebuffer at the write address as it is.
-    void render_display(const snapshot &pass, const u32 *seed, u32 *out = nullptr, u32 copy = no_copy,
-                        u64 drawing = 0);
+    void render_display(const snapshot &pass, const u32 *seed, u32 *out = nullptr, u32 copy = no_copy, u64 drawing = 0);
     void render_rtt(const snapshot &pass, u32 *out, u32 copy = no_copy, u64 drawing = 0);
     struct rtt_view {
         u64 texture{};

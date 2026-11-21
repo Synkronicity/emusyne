@@ -200,8 +200,7 @@ bool attach_expansion(void *port_object, const attachment_endpoint_binding &endp
     if (!port || !port->owner || !operations || port->owner->slot_object[port->index]) return false;
 
     port->owner->slot_object[port->index] = endpoint.object;
-    port->owner->slot_dev[port->index] =
-        operations->kind == EK_vmu ? CONTROLLER::SLOT_VMU : CONTROLLER::SLOT_PURU;
+    port->owner->slot_dev[port->index] = operations->kind == EK_vmu ? CONTROLLER::SLOT_VMU : CONTROLLER::SLOT_PURU;
     port->owner->setup_slots();
     return true;
 }

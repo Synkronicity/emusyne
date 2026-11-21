@@ -468,8 +468,7 @@ public:
         }
         off &= 0x7fffffu;
         const u32 count = ((off & 4095) + size + 4095) >> VRAM_PAGE_SHIFT;
-        for (u32 i = 0, p = off >> VRAM_PAGE_SHIFT; i < count; ++i)
-            fn((p + i) & (VRAM_NPAGES - 1));
+        for (u32 i = 0, p = off >> VRAM_PAGE_SHIFT; i < count; ++i) fn((p + i) & (VRAM_NPAGES - 1));
     }
 
     void mark_vram_written(u32 off, u32 size) {
@@ -503,8 +502,7 @@ public:
         a &= 0x7fffffu;
         if constexpr (do_debug) {
             const u32 historical = (a - inspect_tex_lo) & 0x7fffffu;
-            if (inspect_tex_ptr && historical < inspect_tex_hi - inspect_tex_lo)
-                return inspect_tex_ptr[historical];
+            if (inspect_tex_ptr && historical < inspect_tex_hi - inspect_tex_lo) return inspect_tex_ptr[historical];
         }
         return (rtt_tex_snap && a >= rtt_tex_lo && a < rtt_tex_hi) ? rtt_tex_snap[a - rtt_tex_lo] : RAM[a];
     }

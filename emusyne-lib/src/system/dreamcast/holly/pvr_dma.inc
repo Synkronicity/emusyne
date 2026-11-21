@@ -1,7 +1,6 @@
 void core::pvr_dma_init(u64 val)
 {
-    if (val & 1 & SB_PDEN)
-        printf("\nPVR PALETTE DMA!?!?!?");
+    if (val & 1 & SB_PDEN) printf("\nPVR PALETTE DMA!?!?!?");
 }
 
 void core::pvr_dma_irq_trigger() {

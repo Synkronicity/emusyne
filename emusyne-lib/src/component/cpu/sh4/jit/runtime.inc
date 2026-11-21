@@ -133,8 +133,7 @@ static void jit_tramp_pref(void *cpu, u32 addr) {
         if (c->regs.MMUCR.urb == c->regs.MMUCR.urc) c->regs.MMUCR.urc = 0;
         u32 naddr = c->sq_remap[(addr >> 20) & 0x3F] | (addr & 0x000FFFE0);
         if (c->sq_flush_phys_enable && c->sq_flush_phys && c->sq_flush_phys(c->mptr, naddr, c->SQ[sq])) return;
-        for (u32 i = 0; i < 8; i++)
-            c->jit_bus_write(naddr + (i << 2), 4, *reinterpret_cast<u32 *>(&c->SQ[sq][i << 2]));
+        for (u32 i = 0; i < 8; i++) c->jit_bus_write(naddr + (i << 2), 4, *reinterpret_cast<u32 *>(&c->SQ[sq][i << 2]));
     } else {
         u32 naddr = (addr & 0x03FFFFE0) | ((c->regs.QACR[sq] & 0x1C) << 24);
         if (c->sq_flush[sq])
@@ -598,8 +597,7 @@ void core::plan_region(sh4_block_t *bl, u32 pc, u8 slice, sh4_region_plan &rp) {
 }
 
 bool core::enqueue_compile(sh4_block_t *bl, u8 slice) {
-    sh4_compile_job j{bl, regs.PC, bl->start_off, bl->byte_span, slice, mmu_on, jit_no_fastmem,
-                       bl->no_fastmem != 0, 0};
+    sh4_compile_job j{bl, regs.PC, bl->start_off, bl->byte_span, slice, mmu_on, jit_no_fastmem, bl->no_fastmem != 0, 0};
     j.lit_pg_mask = (mmu_on && jit_lit_fullpage) ? bl->lit_page_ofm : 0;
     plan_region(bl, regs.PC, slice, j.rgn);
     j.fd_omit = j.rgn.n > 1 ? 0 : fd_guard_omit(bl, regs.PC);
@@ -709,8 +707,7 @@ bool core::jit_ensure(sh4_block_t *bl, u8 slice) {
         jit->regpin = static_cast<u8>(jit_regpin > 16u - jit_rpin_base ? 16u - jit_rpin_base : jit_regpin);
         u32 nj = bl->byte_span >> 1;
         u16 ops[SH4_CACHED_CAP + 2];
-        for (u32 i = 0; i < nj; i++)
-            ops[i] = *reinterpret_cast<u16 *>(ram_at(bl->start_off + i * 2));
+        for (u32 i = 0; i < nj; i++) ops[i] = *reinterpret_cast<u16 *>(ram_at(bl->start_off + i * 2));
         sh4_mir_link lk;
         lk.start_pc = regs.PC;
         lk.page_ver = &block_store.page_ver[bl->start_off >> 12];

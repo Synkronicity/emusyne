@@ -49,8 +49,7 @@ void timer::tick() {
     if (--c_step == 0) {
         c_step = m_step;
         regs.TIM++;
-        if (regs.TIM == 0)
-            bus->raise_interrupt(6 + num);
+        if (regs.TIM == 0) bus->raise_interrupt(6 + num);
     }
 }
 

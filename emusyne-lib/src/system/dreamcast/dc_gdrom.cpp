@@ -215,10 +215,8 @@ u32 DRIVE::read_user_offset(u32 ssz, u32 fad) {
 
 void DRIVE::dma_start() {
     auto &g1 = bus->g1.io;
-    if (!(g1.SB_GDST & 1) || !(g1.SB_GDEN & 1) || state != gds_readsector_dma)
-        return;
-    if (dma_done.still_sch)
-        return;
+    if (!(g1.SB_GDST & 1) || !(g1.SB_GDEN & 1) || state != gds_readsector_dma) return;
+    if (dma_done.still_sch) return;
 
     if (!gdrom_fast_read && stream.active) {
         stream.dma_dst = g1.SB_GDSTAR;
@@ -257,8 +255,7 @@ void DRIVE::do_dma_done() {
     g1.SB_GDLEND = dma_done.transferred;
     g1.SB_GDST = 0;
     bus->sb.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
-    if (read_params.remaining_sectors == 0)
-        setstate(gds_procpacketdone);
+    if (read_params.remaining_sectors == 0) setstate(gds_procpacketdone);
 }
 
 void DRIVE::do_dma_burst_done() {
@@ -266,8 +263,7 @@ void DRIVE::do_dma_burst_done() {
     g1.SB_GDLEND = dma_done.transferred;
     g1.SB_GDST = 0;
     bus->sb.raise_interrupt(HOLLY::hirq_gdrom_dma, -1);
-    if (!stream.active)
-        setstate(gds_procpacketdone);
+    if (!stream.active) setstate(gds_procpacketdone);
 }
 
 void DRIVE::clear_interrupt()
@@ -300,10 +296,8 @@ void DRIVE::spi_pio_end(const u8 *buffer, u32 len, gd_states next_state)
         memcpy(pio_buff.data, buffer, len);
     }
 
-    if (len == 0)
-        setstate(next_state);
-    else
-        setstate(gds_pio_send_data);
+    if (len == 0) setstate(next_state);
+    else setstate(gds_pio_send_data);
 }
 
 DRIVE::DRIVE(core *parent) : bus(parent) {
@@ -340,8 +334,7 @@ void DRIVE::process_spi_cmd() {
 
     dbgloglog_bus(DCD_GDROM_SPI_PACKET, DBGLS_TRACE, "GDROM: SPI cmd %02x (%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x)", packet_cmd.data_8[0], packet_cmd.data_8[1], packet_cmd.data_8[2], packet_cmd.data_8[3], packet_cmd.data_8[4], packet_cmd.data_8[5], packet_cmd.data_8[6], packet_cmd.data_8[7], packet_cmd.data_8[8], packet_cmd.data_8[9], packet_cmd.data_8[10], packet_cmd.data_8[11]);
 
-    if (sns_key == 0x0 || sns_key == 0xB)
-        device_status.CHECK = 0;
+    if (sns_key == 0x0 || sns_key == 0xB) device_status.CHECK = 0;
     else {
         device_status.CHECK = 1;
     }
@@ -431,10 +424,8 @@ void DRIVE::process_spi_cmd() {
             cdda.buf_valid = false;
             auto &rc = packet_cmd.GDReadBlock;
             u32 sector_size = 2048;
-            if (rc.head && rc.subh && rc.data && rc.expdtype == 3 && rc.other == 0)
-                sector_size = 2340;
-            else if (rc.other == 1 || rc.expdtype == 1)
-                sector_size = 2352;
+            if (rc.head && rc.subh && rc.data && rc.expdtype == 3 && rc.other == 0) sector_size = 2340;
+            else if (rc.other == 1 || rc.expdtype == 1) sector_size = 2352;
 
             read_params.start_sector = rc.prmtype
                 ? (rc.b[2] * 60 * 75 + rc.b[3] * 75 + rc.b[4])
@@ -448,8 +439,7 @@ void DRIVE::process_spi_cmd() {
                           read_params.start_sector, read_params.remaining_sectors, sector_size, features & 1);
             if (features & 1) {
                 setstate(gds_readsector_dma);
-                if (!gdrom_fast_read)
-                    stream_start();
+                if (!gdrom_fast_read) stream_start();
             } else {
                 setstate(gds_readsector_pio);
             }
@@ -481,8 +471,7 @@ void DRIVE::process_spi_cmd() {
             break;
         }
         case 0x10: {
-            u32 fad = cdda.playing ? cdda.current_fad
-                                   : (read_params.start_sector ? read_params.start_sector - 1 : 0);
+            u32 fad = cdda.playing ? cdda.current_fad : (read_params.start_sector ? read_params.start_sector - 1 : 0);
             u32 idx = disc.valid ? disc.get_track_from_LBA(fad) : 0;
             u8 ctrl = 4, adr = 1;
             if (disc.valid && idx < disc.num_tracks && disc.tracks[idx].mode == CDMODE_AUDIO) ctrl = 0;
@@ -747,8 +736,7 @@ void DRIVE::ATA_command()
 {
     error.ABORT = 0;
 
-    if (sns_key == 0x0 || sns_key == 0xB)
-        device_status.CHECK = 0;
+    if (sns_key == 0x0 || sns_key == 0xB) device_status.CHECK = 0;
     else {
         gd_printf("\nCHECK 1 %02x", sns_key);
         device_status.CHECK = 1;
@@ -855,8 +843,7 @@ void DRIVE::write_io8(u32 addr, u64 val, bool *success)
                 gd_printf("\nGD CMD WRITE AT %llu: %04llx %d", sh4.clock.trace_cycles, val, pio_buff.index);
                 packet_cmd.data_16[packet_cmd.index] = static_cast<u16>(val);
                 packet_cmd.index += 1;
-                if (packet_cmd.index == 6)
-                    setstate(gds_procpacket);
+                if (packet_cmd.index == 6) setstate(gds_procpacket);
             }
             else if (state == gds_pio_get_data) {
                 gd_printf("\nGD PIO GETDATA AT %llu: %04llx %d", sh4.clock.trace_cycles, val, pio_buff.index);
@@ -957,12 +944,9 @@ void DRIVE::insert_disc(multi_file_set &mfs) {
     }
     disc.data.prefer_file_backed = mfs.prefer_mmap;
     disc.reader = mfs.disc_rd;
-    if (is_cdi)
-        disc.parse_cdi(mfs);
-    else if (is_gdi)
-        disc.parse_gdi(mfs);
-    else
-        disc.parse_cue(mfs);
+    if (is_cdi) disc.parse_cdi(mfs);
+    else if (is_gdi) disc.parse_gdi(mfs);
+    else disc.parse_cue(mfs);
 
     disc.cdda_bigendian = mfs.cdda_bigendian;
 

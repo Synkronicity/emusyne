@@ -126,8 +126,7 @@ void REGS::SR_set(u32 val) {
         {
             SR.RB = 0;
         }
-        if (old_RB)
-            swap_register_banks();
+        if (old_RB) swap_register_banks();
     }
 
 }
@@ -141,15 +140,12 @@ void REGS::FPSCR_update(u32 old_RM, u32 old_DN)
     // 0=nearest, 1=zero, 2 & 3 = reserved
 
 #if BUILD_COMPILER == COMPILER_VC
-        if (FPSCR.RM == 1)
-            _controlfp(_RC_CHOP, _MCW_RC);
-        else
-            _controlfp(_RC_NEAR, _MCW_RC);
+        if (FPSCR.RM == 1) _controlfp(_RC_CHOP, _MCW_RC);
+        else _controlfp(_RC_NEAR, _MCW_RC);
 
         if (FPSCR.DN) //denormals are considered 0
             _controlfp(_DN_FLUSH, _MCW_DN);
-        else
-            _controlfp(_DN_SAVE, _MCW_DN);
+        else _controlfp(_DN_SAVE, _MCW_DN);
 #else
 
         #if HOST_CPU==CPU_X86 || HOST_CPU==CPU_X64
@@ -168,8 +164,7 @@ void REGS::FPSCR_update(u32 old_RM, u32 old_DN)
         if (FPSCR.RM == 1) //if round to 0 , set the flag
             y |= 3 << 22;
 
-        if (FPSCR.DN)
-            y |= 1 << 24;
+        if (FPSCR.DN) y |= 1 << 24;
 
 
         i32 raa;

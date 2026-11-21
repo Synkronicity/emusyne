@@ -151,8 +151,7 @@ bool dc_renderer::render_pass_internal(const snapshot &s, bool to_vram, const u3
         VkImageView view = white_tex.view;
         VkSampler smp = ctx->sampler_nearest;
         i32 fog_exp = static_cast<i32>(static_cast<i8>(s.regs.fog_density & 0xFF));
-        f32 fog_density = (((s.regs.fog_density >> 8) & 0xFF) / 128.0f) *
-                            powf(2.0f, static_cast<f32>(fog_exp));
+        f32 fog_density = (((s.regs.fog_density >> 8) & 0xFF) / 128.0f) * powf(2.0f, static_cast<f32>(fog_exp));
         FSU u = {0, 0, atest ? 1 : 0, s.regs.pt_alpha_ref / 255.0f, static_cast<i32>(p.pcw.offset),
                   ((fcol >> 16) & 0xFF) / 255.0f, ((fcol >> 8) & 0xFF) / 255.0f, (fcol & 0xFF) / 255.0f,
                   0, 0, 0, 0, 0,

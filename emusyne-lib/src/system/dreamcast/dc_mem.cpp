@@ -57,8 +57,7 @@ static void note_io_rd(u32 addr, u32 pc, u64 val) {
         for (u32 i = 0; i < ad.size() && i < 14; i++)
             printf("\n  addr %08x  x%-8llu  lastval=%08x", ad[i].first, ad[i].second, g_iord_lastval[ad[i].first]);
         printf("\n=== top polling PCs ===");
-        for (u32 i = 0; i < pcs.size() && i < 14; i++)
-            printf("\n  pc %08x  x%llu", pcs[i].first, pcs[i].second);
+        for (u32 i = 0; i < pcs.size() && i < 14; i++) printf("\n  pc %08x  x%llu", pcs[i].first, pcs[i].second);
         g_iord_addr.clear();
         g_iord_pc.clear();
         g_iord_lastval.clear();

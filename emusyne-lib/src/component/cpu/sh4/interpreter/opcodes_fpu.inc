@@ -268,8 +268,7 @@ SH4ins(FTRC_single) {
         if (cpu->regs.FPUL.u == 0x80000000)
         {
             i32 bits = std::bit_cast<i32>(fpFRm);
-            if (bits > 0)
-                cpu->regs.FPUL.u--;
+            if (bits > 0) cpu->regs.FPUL.u--;
         }
     }
     PCinc;
@@ -306,25 +305,13 @@ SH4ins(FTRV) {
     if (cpu->regs.FPSCR.PR == 0)
     {
 
-        f32 v1 = fpXF(0) * fpFR(n + 0) +
-             fpXF(4) * fpFR(n + 1) +
-             fpXF(8) * fpFR(n + 2) +
-             fpXF(12) * fpFR(n + 3);
+        f32 v1 = fpXF(0) * fpFR(n + 0) + fpXF(4) * fpFR(n + 1) + fpXF(8) * fpFR(n + 2) + fpXF(12) * fpFR(n + 3);
 
-        f32 v2 = fpXF(1) * fpFR(n + 0) +
-             fpXF(5) * fpFR(n + 1) +
-             fpXF(9) * fpFR(n + 2) +
-             fpXF(13) * fpFR(n + 3);
+        f32 v2 = fpXF(1) * fpFR(n + 0) + fpXF(5) * fpFR(n + 1) + fpXF(9) * fpFR(n + 2) + fpXF(13) * fpFR(n + 3);
 
-        f32 v3 = fpXF(2) * fpFR(n + 0) +
-             fpXF(6) * fpFR(n + 1) +
-             fpXF(10) * fpFR(n + 2) +
-             fpXF(14) * fpFR(n + 3);
+        f32 v3 = fpXF(2) * fpFR(n + 0) + fpXF(6) * fpFR(n + 1) + fpXF(10) * fpFR(n + 2) + fpXF(14) * fpFR(n + 3);
 
-        f32 v4 = fpXF(3) * fpFR(n + 0) +
-             fpXF(7) * fpFR(n + 1) +
-             fpXF(11) * fpFR(n + 2) +
-             fpXF(15) * fpFR(n + 3);
+        f32 v4 = fpXF(3) * fpFR(n + 0) + fpXF(7) * fpFR(n + 1) + fpXF(11) * fpFR(n + 2) + fpXF(15) * fpFR(n + 3);
 
         /*CHECK_FPU_32(v1);
         CHECK_FPU_32(v2);
@@ -423,10 +410,8 @@ SH4ins(FCNVDS) {
 }
 
 SH4ins(FCNVSD) {
-    if (cpu->regs.FPSCR.PR == 1)
-        fpDR(ins->Rn) = static_cast<f64>(cpu->regs.FPUL.f);
-    else
-        printf("\nInvalid FCNVSD when PR=0");
+    if (cpu->regs.FPSCR.PR == 1) fpDR(ins->Rn) = static_cast<f64>(cpu->regs.FPUL.f);
+    else printf("\nInvalid FCNVSD when PR=0");
     PCinc;
     DISPATCH_NEXT;
 }
@@ -519,8 +504,7 @@ SH4ins(FSCHG) {
 SH4ins(FSRRA) {
     // PR=1: FSRRA has no double-precision form. Real SH7091 leaves the FR bank untouched, a silent
     // NOP, not an exception.
-    if (cpu->regs.FPSCR.PR == 0)
-         fpFRn = static_cast<f32>(1 / sh4_sqrtf(fpFRn));
+    if (cpu->regs.FPSCR.PR == 0) fpFRn = static_cast<f32>(1 / sh4_sqrtf(fpFRn));
     PCinc;
     DISPATCH_NEXT;
 }

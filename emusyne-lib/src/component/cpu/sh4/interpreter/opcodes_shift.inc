@@ -34,18 +34,14 @@ SH4ins(ROTR) {
 SH4ins(SHAD) {
     u32 s = RM & 0x80000000;
 
-    if (s == 0)
-        RN <<= RM & 0x1F;
+    if (s == 0) RN <<= RM & 0x1F;
     else if ((RM & 0x1F) == 0)
     {
         //RN=(u32)(((i32)RN)>>31);
-        if ((RN & 0x80000000) == 0)
-            RN = 0;
-        else
-            RN = 0xFFFFFFFF;
+        if ((RN & 0x80000000) == 0) RN = 0;
+        else RN = 0xFFFFFFFF;
     }
-    else
-        RN = static_cast<u32>(static_cast<i32>(RN) >> ((~RM & 0x1F) + 1));
+    else RN = static_cast<u32>(static_cast<i32>(RN) >> ((~RM & 0x1F) + 1));
 
     PCinc;
     DISPATCH_NEXT;
@@ -68,12 +64,9 @@ SH4ins(SHAR) {
 SH4ins(SHLD) {
     u32 sgn = RM & 0x80000000;
 
-    if (sgn == 0)
-        RN <<= (RM & 0x1F);
-    else if ((RM & 0x1F) == 0)
-        RN = 0;
-    else
-        RN = static_cast<u32>(RN) >> ((~RM & 0x1F) + 1);
+    if (sgn == 0) RN <<= (RM & 0x1F);
+    else if ((RM & 0x1F) == 0) RN = 0;
+    else RN = static_cast<u32>(RN) >> ((~RM & 0x1F) + 1);
 
     PCinc;
     DISPATCH_NEXT;

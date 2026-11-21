@@ -25,12 +25,9 @@ static void render_image_view_sysinfo(debugger_interface *dbgr, debugger_view *d
         u32 bit = 1 << i;
         if ((th->sb.io.SB_IML2NRM | th->sb.io.SB_IML4NRM | th->sb.io.SB_IML6NRM) & bit) {
             tb->sprintf("\n NRM %s ", HOLLY::HIRQ_NRM_NAMES[i]);
-            if (th->sb.io.SB_IML2NRM & bit)
-                tb->sprintf("2");
-            if (th->sb.io.SB_IML4NRM & bit)
-                tb->sprintf("4");
-            if (th->sb.io.SB_IML6NRM & bit)
-                tb->sprintf("6");
+            if (th->sb.io.SB_IML2NRM & bit) tb->sprintf("2");
+            if (th->sb.io.SB_IML4NRM & bit) tb->sprintf("4");
+            if (th->sb.io.SB_IML6NRM & bit) tb->sprintf("6");
         }
     }
 
@@ -38,12 +35,9 @@ static void render_image_view_sysinfo(debugger_interface *dbgr, debugger_view *d
         u32 bit = 1 << i;
         if ((th->sb.io.SB_IML2EXT.u | th->sb.io.SB_IML4EXT.u | th->sb.io.SB_IML6EXT.u) & bit) {
             tb->sprintf("\n NRM %s ", HOLLY::HIRQ_EXT_NAMES[i]);
-            if (th->sb.io.SB_IML2EXT.u & bit)
-                tb->sprintf("2");
-            if (th->sb.io.SB_IML4EXT.u & bit)
-                tb->sprintf("4");
-            if (th->sb.io.SB_IML6EXT.u & bit)
-                tb->sprintf("6");
+            if (th->sb.io.SB_IML2EXT.u & bit) tb->sprintf("2");
+            if (th->sb.io.SB_IML4EXT.u & bit) tb->sprintf("4");
+            if (th->sb.io.SB_IML6EXT.u & bit) tb->sprintf("6");
         }
     }
     tb->sprintf("\n\nAICA still sch: %d  next cycle:%lld  CPU paused:%d  @%lld", th->aica.timing.cpu_still_sched, static_cast<u64>(th->aica.timing.next_block_cycle), th->aica.cpu_paused, th->master_cycles);
@@ -611,8 +605,7 @@ static void setup_image_view_render_debug(core *th, debugger_interface *dbgr) {
     ds.add_button("Depth buffer", 1, 1);
     ds.add_button("None", 2, 1);
     debugger_widgets_add_checkbox(dview->options, "Wireframe", 1, 1, 0);
-    for (i32 li = 0; li < 6; li++)
-        debugger_widgets_add_checkbox(dview->options, wf_list_name[li], 1, 1, li != 0);
+    for (i32 li = 0; li < 6; li++) debugger_widgets_add_checkbox(dview->options, wf_list_name[li], 1, 1, li != 0);
     debugger_widgets_add_button(dview->options, "< Prev pass", 1, 0);
     debugger_widgets_add_button(dview->options, "Next pass >", 1, 1);
     debugger_widgets_add_checkbox(dview->options, "Zoom 4x", 1, 0, 0);

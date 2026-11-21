@@ -585,8 +585,7 @@ static bool handle_mmu(siginfo_t *si, void *ctx) {
         return true;
     }
 #if SH4_CI_WIN_OK
-    if (!g_core->in_native)
-        siglongjmp(g_core->ci_jmp, 1);
+    if (!g_core->in_native) siglongjmp(g_core->ci_jmp, 1);
 #endif
     set_pc(uc, reinterpret_cast<u64>(g_core->mmu_bail_target));
     return true;
@@ -745,8 +744,7 @@ void mmu_map_page(u32 va, u32 pa, u8 pr, u32 pgbytes) {
         return;
     }
     if (!g_cur_win) return;
-    if (!pgbytes || ((va | pa | pgbytes) & 0xFFFu) ||
-        static_cast<u64>(va) + pgbytes > g_winsz) std::abort();
+    if (!pgbytes || ((va | pa | pgbytes) & 0xFFFu) || static_cast<u64>(va) + pgbytes > g_winsz) std::abort();
     i32 prot = PROT_READ | ((pr & 2) ? PROT_WRITE : 0);
     u8 *dst0 = g_cur_win + va;
     for (u32 off = 0; off < pgbytes;) {

@@ -47,8 +47,7 @@ struct CONTROLLER {
 
     void slot_write(i32 i, u32 v) {
         if (PURUPURU *active = slot_puru(i)) active->write(v);
-        else if (VMU *active = slot_vmu(i))
-            active->write(v);
+        else if (VMU *active = slot_vmu(i)) active->write(v);
     }
 
     u32 slot_read(i32 i, bool &m) {

@@ -262,8 +262,7 @@ void core::irq_recheck()
 void core::sch_check_irq(void *bound_ptr, u64 key, u64 current_clock, u32 jitter)
 {
     auto *th = static_cast<core *>(bound_ptr);
-    if ((th->regs.SR.BL == 0) && (th->interrupt_highest_priority > th->regs.SR.IMASK))
-        (th->*th->interrupt_handler)();
+    if ((th->regs.SR.BL == 0) && (th->interrupt_highest_priority > th->regs.SR.IMASK)) (th->*th->interrupt_handler)();
 }
 
 }

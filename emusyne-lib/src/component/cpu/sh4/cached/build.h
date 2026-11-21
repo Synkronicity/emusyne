@@ -76,8 +76,7 @@ inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
         sz_only |= sz_sens[opcode];
         pr_pin |= sh4_is_pr_pin_op(opcode);
         bl->ins.push_back(tbl[opcode]);
-        if (needs_pc[opcode])
-            bl->ins.back().imm = static_cast<u16>(a - off);
+        if (needs_pc[opcode]) bl->ins.back().imm = static_cast<u16>(a - off);
         u8 c = end_class[opcode];
         a += 2;
         if (c) {
@@ -179,13 +178,11 @@ inline void core::build_block(sh4_block_t *bl, u32 off, u8 slice) {
                              : static_cast<u32>(*reinterpret_cast<const u16 *>(ram_at(lit_off)));
                 c.imm = static_cast<u16>(v & 0xFFFF);
                 c.disp = static_cast<i16>(static_cast<u16>(v >> 16));
-                c.exec = is_l ? &core::ins_MOVLI_CONST<true, false, true>
-                              : &core::ins_MOVWI_CONST<true, false, true>;
+                c.exec = is_l ? &core::ins_MOVLI_CONST<true, false, true> : &core::ins_MOVWI_CONST<true, false, true>;
             } else {
                 c.imm = static_cast<u16>(lit_off & 0xFFFF);
                 c.disp = static_cast<i16>(static_cast<u16>(lit_off >> 16));
-                c.exec = is_l ? &core::ins_MOVLI_RAM<true, false, true>
-                              : &core::ins_MOVWI_RAM<true, false, true>;
+                c.exec = is_l ? &core::ins_MOVLI_RAM<true, false, true> : &core::ins_MOVWI_RAM<true, false, true>;
             }
         }
     } else {

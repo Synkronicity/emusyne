@@ -46,32 +46,28 @@ void DMAC::write(u32 addr, u8 sz, u64 val, bool *success)
         case 0xFFA00004: { channels[0].DAR = val; return; }
         case 0xFFA00008: { channels[0].DMATCR = val; return; }
         case 0xFFA0000C: { channels[0].CHCR.u = (val & 0x0000FF77) | 0x00000000;
-            if ((!DMAOR.DDT) && (val & 1))
-                printf("\nWARN CHCHR0 POTENTIAL TRIGGER!?");
+            if ((!DMAOR.DDT) && (val & 1)) printf("\nWARN CHCHR0 POTENTIAL TRIGGER!?");
             channels[0].update_IRQs();
             return; }
         case 0xFFA00010: { channels[1].SAR = val; return; }
         case 0xFFA00014: { channels[1].DAR = val; return; }
         case 0xFFA00018: { channels[1].DMATCR = val; return; }
         case 0xFFA0001C: { channels[1].CHCR.u = (val & 0x0000FF77) | 0x00000000;
-            if ((!DMAOR.DDT) && (val & 1))
-                printf("\nWARN CHCHR1 POTENTIAL TRIGGER!?");
+            if ((!DMAOR.DDT) && (val & 1)) printf("\nWARN CHCHR1 POTENTIAL TRIGGER!?");
             channels[1].update_IRQs();
             return; }
         case 0xFFA00020: { channels[2].SAR = val; return; }
         case 0xFFA00024: { channels[2].DAR = val; return; }
         case 0xFFA00028: { channels[2].DMATCR = val; return; }
         case 0xFFA0002C: { channels[2].CHCR.u = (val & 0x00003007) | 0x000042C0;
-            if ((!DMAOR.DDT) && (val & 1))
-                printf("\nWARN CHCHR2 POTENTIAL TRIGGER!?");
+            if ((!DMAOR.DDT) && (val & 1)) printf("\nWARN CHCHR2 POTENTIAL TRIGGER!?");
             channels[2].update_IRQs();
             return; }
         case 0xFFA00030: { channels[3].SAR = val; return; }
         case 0xFFA00034: { channels[3].DAR = val; return; }
         case 0xFFA00038: { channels[3].DMATCR = val; return; }
         case 0xFFA0003C: { channels[3].CHCR.u = (val & 0x0000FF77) | 0x00000000;
-            if ((!DMAOR.DDT) && (val & 1))
-                printf("\nWARN CHCHR3 POTENTIAL TRIGGER!?");
+            if ((!DMAOR.DDT) && (val & 1)) printf("\nWARN CHCHR3 POTENTIAL TRIGGER!?");
             channels[3].update_IRQs();
             return; }
         case 0xFFA00040: { DMAOR.u = (val & 0x00000006) | 0x00008201; return; }

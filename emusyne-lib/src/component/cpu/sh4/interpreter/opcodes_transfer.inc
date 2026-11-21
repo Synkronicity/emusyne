@@ -113,8 +113,7 @@ SH4ins(MOVBP)
 {
     u32 val = READ8(RM);
     RN = sign_extend<8>(val);
-    if (ins->Rn != ins->Rm)
-        RM += 1;
+    if (ins->Rn != ins->Rm) RM += 1;
     PCinc;
     DISPATCH_NEXT;
 }
@@ -123,8 +122,7 @@ SH4ins(MOVWP)
 {
     u32 val = READ16(RM);
     RN = sign_extend<16>(val);
-    if (ins->Rn != ins->Rm)
-        RM += 2;
+    if (ins->Rn != ins->Rm) RM += 2;
     PCinc;
     DISPATCH_NEXT;
 }
@@ -132,8 +130,7 @@ SH4ins(MOVWP)
 SH4ins(MOVLP)
 {
     RN = READ32(RM);
-    if (ins->Rn != ins->Rm)
-        RM += 4;
+    if (ins->Rn != ins->Rm) RM += 4;
     PCinc;
     DISPATCH_NEXT;
 }

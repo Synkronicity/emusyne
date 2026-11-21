@@ -1,8 +1,6 @@
 static inline int16_t ymz_step(u8 step, i16 &history, i16 &step_size)
 {
-    static const int step_table[8] = {
-        230, 230, 230, 230, 307, 409, 512, 614
-    };
+    static const int step_table[8] = { 230, 230, 230, 230, 307, 409, 512, 614 };
 
     i32 sign = step & 8;
     i32 delta = step & 7;
@@ -10,10 +8,8 @@ static inline int16_t ymz_step(u8 step, i16 &history, i16 &step_size)
     int newval = history;
     int nstep = (step_table[delta] * step_size) >> 8;
     diff = CLAMP(diff, 0, 32767);
-    if (sign > 0)
-        newval -= diff;
-    else
-        newval += diff;
+    if (sign > 0) newval -= diff;
+    else newval += diff;
     step_size = CLAMP(nstep, 127, 24576);
     history = newval = CLAMP(newval, -32768, 32767);
     return newval;
@@ -57,8 +53,7 @@ void audio_channel::get_next_sample() {
     adpcm.sample_num++;
     // LPSLNK: when set, attack->decay1 happens when playback reaches the loop start, not when the
     // attack envelope completes; independent of LPCTL.
-    if (regs.LPSLNK && regs.SGC == 0 && adpcm.sample_num >= regs.LSA)
-        regs.SGC = 1;
+    if (regs.LPSLNK && regs.SGC == 0 && adpcm.sample_num >= regs.LSA) regs.SGC = 1;
     if (adpcm.sample_num >= regs.LEA) {
         regs.LP = 1;
         if (!regs.LPCTL) { // Processing ends at LEA...

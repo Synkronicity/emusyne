@@ -299,8 +299,7 @@ void core::TA_cmd() {
             // In async mode the SH4-thread producer already raised this IRQ (ta_producer_step); the
             // worker must not (t_ta_worker). In sync mode TA_cmd runs on the SH4 thread and raises here.
             interruptmasks irqn = ta_list_irq(ta.list_type);
-            if (!t_ta_worker && irqn != hirq_render_done_video)
-                bus->sb.raise_interrupt(irqn, 200);
+            if (!t_ta_worker && irqn != hirq_render_done_video) bus->sb.raise_interrupt(irqn, 200);
             ta.list_type = HPL_none;
             return; }
         case 1: { // ctrl. user_tile_clip -- set the current User Tile Clip area
@@ -328,10 +327,8 @@ void core::TA_cmd() {
             ta.cur_poly.sprite = false;
             ta.cur_poly.pcw = cmd;
             capture_user_clip();
-            if (ta.list_type == 1 || ta.list_type == 3)
-                parse_mv();
-            else
-                parse_polygon();
+            if (ta.list_type == 1 || ta.list_type == 3) parse_mv();
+            else parse_polygon();
             return;
         case 5:
             if (ta.vtx_list.size() > 0) end_parse();

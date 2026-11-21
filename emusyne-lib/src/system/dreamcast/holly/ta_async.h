@@ -87,8 +87,7 @@ private:
                 if (t == h) {
                     if (stop_flag.load(std::memory_order_acquire)) return;
                     parked.store(true, std::memory_order_seq_cst);
-                    if (head.load(std::memory_order_seq_cst) == t)
-                        head.wait(t, std::memory_order_acquire);
+                    if (head.load(std::memory_order_seq_cst) == t) head.wait(t, std::memory_order_acquire);
                     parked.store(false, std::memory_order_seq_cst);
                     continue;
                 }

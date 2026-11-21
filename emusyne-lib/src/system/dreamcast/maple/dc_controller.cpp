@@ -92,10 +92,8 @@ void CONTROLLER::write(u32 val) {
             tx_len = fw.num_words;
             cW32(buf, 0, val);
             buf_index = 4;
-            if (tx_len == 0)
-                cmd();
-            else
-                state = MAPLE::cstate_recv_cmd;
+            if (tx_len == 0) cmd();
+            else state = MAPLE::cstate_recv_cmd;
             return;
         case MAPLE::cstate_recv_cmd:
             if (tx_len < 1) {
@@ -105,8 +103,7 @@ void CONTROLLER::write(u32 val) {
             cW32(buf, buf_index, val);
             buf_index += 4;
             tx_len--;
-            if (tx_len == 0)
-                cmd();
+            if (tx_len == 0) cmd();
             return;
         case MAPLE::cstate_transmit:
             printf("\nUH OH WRITE DURING TRANSMIT!?");
@@ -235,11 +232,9 @@ u32 CONTROLLER::read(bool &more) {
             more = false;
             state = MAPLE::cstate_wait;
         }
-        else
-            more = true;
+        else more = true;
     }
-    else
-        more = false;
+    else more = false;
     for (u32 i = 0; i < 4; i++) {
         CRC ^= (v >> (i * 8)) & 0xFF;
     }

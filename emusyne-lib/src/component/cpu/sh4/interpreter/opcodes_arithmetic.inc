@@ -18,8 +18,7 @@ SH4ins(ADDC) {
 
     cpu->regs.SR.T = tmp0 > tmp1;
 
-    if (tmp1 > RN)
-        cpu->regs.SR.T = 1;
+    if (tmp1 > RN) cpu->regs.SR.T = 1;
 
     PCinc;
     DISPATCH_NEXT;
@@ -124,19 +123,15 @@ SH4ins(DIV1) {
             RN -= tmp2;
             tmp1 = RN > tmp0;
 
-            if (fQ == 0)
-                fQ = tmp1;
-            else if (fQ == 1)
-                fQ = tmp1 == 0;
+            if (fQ == 0) fQ = tmp1;
+            else if (fQ == 1) fQ = tmp1 == 0;
         } else if (fM == 1) {
             tmp0 = RN;
             RN += tmp2;
             tmp1 = RN < tmp0;
 
-            if (fQ == 0)
-                fQ = tmp1 == 0;
-            else if (fQ == 1)
-                fQ = tmp1;
+            if (fQ == 0) fQ = tmp1 == 0;
+            else if (fQ == 1) fQ = tmp1;
         }
     } else if (old_q == 1) {
         if (fM == 0) {
@@ -144,19 +139,15 @@ SH4ins(DIV1) {
             RN += tmp2;
             tmp1 = RN < tmp0;
 
-            if (fQ == 0)
-                fQ = tmp1;
-            else if (fQ == 1)
-                fQ = tmp1 == 0;
+            if (fQ == 0) fQ = tmp1;
+            else if (fQ == 1) fQ = tmp1 == 0;
         } else if (fM == 1) {
             tmp0 = RN;
             RN -= tmp2;
             tmp1 = RN > tmp0;
 
-            if (fQ == 0)
-                fQ = tmp1 == 0;
-            else if (fQ == 1)
-                fQ = tmp1;
+            if (fQ == 0) fQ = tmp1 == 0;
+            else if (fQ == 1) fQ = tmp1;
         }
     }
 
@@ -273,13 +264,10 @@ SH4ins(NEGC) {
     u32 temp = 0 - RM;
     RN = temp - cpu->regs.SR.T;
 
-    if (0 < temp)
-        cpu->regs.SR.T = 1;
-    else
-        cpu->regs.SR.T = 0;
+    if (0 < temp) cpu->regs.SR.T = 1;
+    else cpu->regs.SR.T = 0;
 
-    if (temp < RN)
-        cpu->regs.SR.T = 1;
+    if (temp < RN) cpu->regs.SR.T = 1;
     PCinc;
     DISPATCH_NEXT;
 }
@@ -296,8 +284,7 @@ SH4ins(SUBC) {
     RN = tmp1 - cpu->regs.SR.T;
 
     cpu->regs.SR.T = tmp0 < tmp1;
-    if (tmp1 < RN)
-        cpu->regs.SR.T = 1;
+    if (tmp1 < RN) cpu->regs.SR.T = 1;
 
     PCinc;
     DISPATCH_NEXT;

@@ -47,8 +47,7 @@ static i32 dreamcast_option_value(
     const std::vector<std::pair<std::string, i32>> &options, std::string_view id)
 {
     i32 value = 0;
-    if (const core_option_description *option = dreamcast_option(id))
-        value = static_cast<i32>(option->default_integer);
+    if (const core_option_description *option = dreamcast_option(id)) value = static_cast<i32>(option->default_integer);
     for (const auto &entry : options)
         if (entry.first == id) value = entry.second;
     return value;
@@ -274,8 +273,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         }
         else if (a == "--replay") replay_file = next("--replay");
         else if (a == "--rtc") rtc_epoch = strtoll(next("--rtc").c_str(), nullptr, 10);
-        else if (a == "dreamcast.retail")
-            continue;
+        else if (a == "dreamcast.retail") continue;
         else if (a[0] != '-') rom = a;
         else continue;
     }
@@ -295,8 +293,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
                     replay_header, construction_request, construction_error)
             || !construction_request.mode
             || construction_request.mode->id != catalog_id{"dreamcast.retail"}) {
-            printf("--replay: invalid Dreamcast construction: %s\n",
-                   construction_error.message.c_str());
+            printf("--replay: invalid Dreamcast construction: %s\n", construction_error.message.c_str());
             return 1;
         }
         has_replay = true;
@@ -305,8 +302,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
             for (auto &c : options) if (c.first == o.first) have = true;
             if (!have) options.emplace_back(o.first, o.second);
         }
-        if (rtc_epoch < 0 && replay_header.rtc_epoch >= 0)
-            rtc_epoch = replay_header.rtc_epoch;
+        if (rtc_epoch < 0 && replay_header.rtc_epoch >= 0) rtc_epoch = replay_header.rtc_epoch;
         u64 fr = 0;
         i64 last_rtc = -2;
         for (auto &ln : body) {
@@ -349,8 +345,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         if (!make_machine_construction_request(
                     get_hardware_catalog(), {"dreamcast"}, {"dreamcast.retail"},
                     {}, construction_request, construction_error)) {
-            printf("cannot resolve Dreamcast construction: %s\n",
-                   construction_error.message.c_str());
+            printf("cannot resolve Dreamcast construction: %s\n", construction_error.message.c_str());
             return 1;
         }
     }
@@ -377,8 +372,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
 
     audio_output_ring ring;
     ring.init(1 << 15);
-    if (physical_io_device *achan = find_io(*machine->devices, HID_AUDIO_CHANNEL))
-        achan->audio_channel.ring = &ring;
+    if (physical_io_device *achan = find_io(*machine->devices, HID_AUDIO_CHANNEL)) achan->audio_channel.ring = &ring;
     if (sys->has.set_audio_ring) sys->set_audio_ring(&ring);
     sys->audio_rings_ready();
     debugger_interface dbgr;
@@ -432,8 +426,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
                 bool per_game = pio->removable_storage.per_game_capable
                     && dreamcast_option_value(options, "vmu_a1_per_game") != 0;
                 std::string game = std::filesystem::path(rom).stem().string();
-                path = dir + "/" + jsm_memcard::basename(sys->kind, slot,
-                    per_game ? game.c_str() : "System");
+                path = dir + "/" + jsm_memcard::basename(sys->kind, slot, per_game ? game.c_str() : "System");
             } else {
                 path = outp + " - " + slot + ".vmu";
             }
@@ -453,8 +446,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
             dc->option_changed(option.key, option.value);
     }
     for (auto &entry : options) {
-        if (!dreamcast_option(entry.first))
-            dc->option_changed(entry.first.c_str(), entry.second);
+        if (!dreamcast_option(entry.first)) dc->option_changed(entry.first.c_str(), entry.second);
         printf("option %s = %d\n", entry.first.c_str(), entry.second);
     }
     dc->option_changed("sh4_clock_pct", static_cast<i32>(clock_pct));
@@ -518,8 +510,7 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
 
     bool failed = false;
     for (u64 f = 0; f < frames; f++) {
-        while (topology_event_index < topology_events.size()
-               && topology_events[topology_event_index].first == f) {
+        while (topology_event_index < topology_events.size() && topology_events[topology_event_index].first == f) {
             session_error topology_error;
             if (!machine->devices ||
                 !input_record_apply_hardware_event(*machine->devices, topology_events[topology_event_index].second,

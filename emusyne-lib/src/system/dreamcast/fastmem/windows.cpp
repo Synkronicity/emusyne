@@ -599,8 +599,7 @@ void teardown(u8 *base) {
 void mmu_map_page(u32 va, u32 pa, u8 pr, u32 pgbytes) {
     if (!g_pool) return;
     const DWORD base_prot = (pr & 2) ? PAGE_READWRITE : PAGE_READONLY;
-    if (!pgbytes || ((va | pa | pgbytes) & 0xFFFu) ||
-        static_cast<u64>(va) + pgbytes > g_winsz) std::abort();
+    if (!pgbytes || ((va | pa | pgbytes) & 0xFFFu) || static_cast<u64>(va) + pgbytes > g_winsz) std::abort();
     for (u32 off = 0; off < pgbytes;) {
         u32 p = (pa + off) & 0x00FF'FFFFu;
         u32 len = std::min(pgbytes - off, static_cast<u32>(RAM_SIZE) - p);

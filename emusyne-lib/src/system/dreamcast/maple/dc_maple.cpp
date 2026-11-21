@@ -13,8 +13,7 @@ namespace
 bool attach(void *port_object, const attachment_endpoint_binding &endpoint) {
     auto *port = static_cast<PORT *>(port_object);
     auto *operations = static_cast<const endpoint_operations *>(endpoint.operations);
-    if (!port || !operations || (port->device_kind != DK_NONE && port->device_ptr != endpoint.object))
-        return false;
+    if (!port || !operations || (port->device_kind != DK_NONE && port->device_ptr != endpoint.object)) return false;
 
     if (!operations->connect(endpoint.object, *port)) return false;
     port->per_frame_device = operations->per_frame;
