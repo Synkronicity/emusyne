@@ -26,6 +26,7 @@ u16 timer::read(u8 bnum) {
 
 static constexpr u32 mszmask[9] = { 0, 0xF'FFFF, 0xF'FFFE, 0, 0xF'FFFC, 0, 0, 0, 0xF'FFF8 };
 
+#define DSPA(a,b) if ((addr >= (a)) && (addr <= (b))) { u32 n = (addr - (a)) >> 2;
 u64 core::read_reg8(u32 addr, bool *success) {
     if ((addr & 3) > 1) return 0;
     if (addr < 0x80'2000) {
@@ -155,7 +156,6 @@ u64 core::read_reg8(u32 addr, bool *success) {
         case 0x0081'0008: return rtc.enable_write;
         case 0x0081'0009: return 0;
     }
-#define DSPA(a,b) if ((addr >= (a)) && (addr <= (b))) { u32 n = (addr - (a)) >> 2;
     DSPA(0x0080'3000, 0x0080'31FF)
         return getbyte(dsp.COEF[n], addr & 1); // DSP uses COEF>>3
     }
@@ -206,7 +206,6 @@ u64 core::read_reg8(u32 addr, bool *success) {
     DSPA(0x0080'45C0, 0x0080'45C7)
         return getbyte(dsp.EXTS[n], addr & 1);
     }
-#undef DSPA
     *success = false;
     return 0;
 }
@@ -369,7 +368,6 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
         case 0x0081'0008: rtc.enable_write = val & 1; return;
         case 0x0081'0009: return;
     }
-#define DSPA(a,b) if ((addr >= (a)) && (addr <= (b))) { u32 n = (addr - (a)) >> 2;
     DSPA(0x0080'3000, 0x0080'31FF)
         setbyte(dsp.COEF[n], addr & 1, val); // 16-bit reg, low 3 bits unused
         return;
@@ -428,12 +426,12 @@ void core::write_reg8(u32 addr, u16 val, bool *success) {
         setbyte(dsp.EXTS[n], addr & 1, val);
         return;
     }
-#undef DSPA
 
     if (addr >= 0x0080'3000 && addr <= 0x0080'45FF) return;
 
     *success = false;
 }
+#undef DSPA
 
 u16 audio_channel::read_LPSGCEGC() const {
     u16 v = regs.EGC;
