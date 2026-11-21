@@ -202,6 +202,7 @@ set(SOURCE_LIST
         "src/component/gpu/nvxx/texture/format.cpp"
         "src/component/gpu/nvxx/render_batch.h"
         "src/component/gpu/nvxx/render_batch.cpp"
+        "src/component/gpu/nvxx/render_record.cpp"
         "src/component/gpu/nvxx/inspect.h"
         "src/component/gpu/nvxx/inspect.cpp"
         "src/component/gpu/nvxx/pgraph/target_blend.h"
