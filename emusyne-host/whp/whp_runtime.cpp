@@ -2,7 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
-#include <WinHvPlatform.h>
+#include <winhvplatform.h>
 #include "whp_runtime.h"
 #include "whp_code_memory.h"
 #include "whp_stage1.h"

@@ -153,19 +153,67 @@ function(emusyne_enable_el1 target)
     endif()
 endfunction()
 
-# Use official WHP ABI declarations after the MinGW system headers.
+# The Windows Hypervisor Platform: winhvplatform.h and the import library of WinHvPlatform.dll. mingw-w64 ships
+# both; a Windows SDK has them as Include/<version>/um/WinHvPlatform.h and Lib/<version>/um/x64/WinHvPlatform.lib.
+# Taken from the SDK version named here when it has them, else from the toolchain, else from the newest SDK.
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(EMUSYNE_WHP_SDK_VERSION "10.0.22621.0" CACHE STRING "Installed Windows SDK version for WHP")
-    set(EMUSYNE_WHP_SDK_ROOT "C:/Program Files (x86)/Windows Kits/10" CACHE PATH "Windows SDK root for WHP")
-    set(_whp_include "${EMUSYNE_WHP_SDK_ROOT}/Include/${EMUSYNE_WHP_SDK_VERSION}/um")
-    set(_whp_library "${EMUSYNE_WHP_SDK_ROOT}/Lib/${EMUSYNE_WHP_SDK_VERSION}/um/x64/WinHvPlatform.lib")
-    if(EXISTS "${_whp_include}/WinHvPlatform.h" AND EXISTS "${_whp_library}")
+    set(EMUSYNE_WHP_SDK_ROOT "C:/Program Files (x86)/Windows Kits/10" CACHE PATH "Windows SDK root searched for WHP")
+    set(EMUSYNE_WHP_SDK_VERSION "" CACHE STRING "Windows SDK version to take WHP from (empty: the toolchain's, else the newest SDK's)")
+    set(_whp_include)
+    set(_whp_library)
+    set(_whp_source)
+    macro(_emusyne_whp_try_sdk version)
+        if(NOT _whp_library AND EXISTS "${EMUSYNE_WHP_SDK_ROOT}/Include/${version}/um/WinHvPlatform.h" AND
+           EXISTS "${EMUSYNE_WHP_SDK_ROOT}/Lib/${version}/um/x64/WinHvPlatform.lib")
+            set(_whp_include "${EMUSYNE_WHP_SDK_ROOT}/Include/${version}/um")
+            set(_whp_library "${EMUSYNE_WHP_SDK_ROOT}/Lib/${version}/um/x64/WinHvPlatform.lib")
+            set(_whp_source "Windows SDK ${version} in ${EMUSYNE_WHP_SDK_ROOT}")
+        endif()
+    endmacro()
+    if(EMUSYNE_WHP_SDK_VERSION)
+        _emusyne_whp_try_sdk("${EMUSYNE_WHP_SDK_VERSION}")
+    endif()
+    if(NOT _whp_library)
+        include(CheckCXXSourceCompiles)
+        set(CMAKE_REQUIRED_LIBRARIES winhvplatform)
+        set(CMAKE_REQUIRED_QUIET ON)
+        check_cxx_source_compiles([[
+#include <windows.h>
+#include <winhvplatform.h>
+int main() {
+    WHV_CAPABILITY capability;
+    UINT32 written;
+    return WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &capability, sizeof(capability), &written) != S_OK;
+}]] EMUSYNE_WHP_IN_TOOLCHAIN)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        unset(CMAKE_REQUIRED_QUIET)
+        if(EMUSYNE_WHP_IN_TOOLCHAIN)
+            set(_whp_library winhvplatform)
+            set(_whp_source "the toolchain's winhvplatform.h and libwinhvplatform.a")
+        else()
+            unset(EMUSYNE_WHP_IN_TOOLCHAIN CACHE)
+        endif()
+    endif()
+    file(GLOB _whp_sdk_headers "${EMUSYNE_WHP_SDK_ROOT}/Include/*/um/WinHvPlatform.h")
+    set(_whp_sdk_versions)
+    foreach(_whp_header IN LISTS _whp_sdk_headers)
+        string(REGEX REPLACE "^.*/Include/([^/]+)/um/WinHvPlatform\\.h$" "\\1" _whp_version "${_whp_header}")
+        list(APPEND _whp_sdk_versions "${_whp_version}")
+    endforeach()
+    list(SORT _whp_sdk_versions COMPARE NATURAL ORDER DESCENDING)
+    foreach(_whp_version IN LISTS _whp_sdk_versions)
+        _emusyne_whp_try_sdk("${_whp_version}")
+    endforeach()
+    if(_whp_library)
+        message(STATUS "Windows Hypervisor Platform: ${_whp_source}")
         add_library(emusyne-whp-runtime STATIC
             whp/whp_runtime.cpp whp/whp_profile_stack.cpp whp/whp_stage1.cpp whp/whp_entry.S whp/whp_environment.cpp whp/whp_crt_thread.cpp whp/whp_stdio.cpp whp/whp_time.cpp whp/whp_sync.cpp whp/whp_crt_lifetime.cpp)
         target_compile_features(emusyne-whp-runtime PUBLIC cxx_std_23)
         target_include_directories(emusyne-whp-runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/whp")
         target_include_directories(emusyne-whp-runtime PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
-        target_compile_options(emusyne-whp-runtime PRIVATE "SHELL:-idirafter \"${_whp_include}\"")
+        if(_whp_include)
+            target_compile_options(emusyne-whp-runtime PRIVATE "SHELL:-idirafter \"${_whp_include}\"")
+        endif()
         target_link_libraries(emusyne-whp-runtime PUBLIC "${_whp_library}" advapi32)
         # The runtime owns libc++ system_clock even for standalone WHP probes.
         target_link_options(emusyne-whp-runtime INTERFACE "-Wl,--wrap=_ZNSt3__16chrono12system_clock3nowEv")
@@ -236,6 +284,21 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MINGW AND CMAKE_CXX_COMPILER_ID MAT
         add_executable(whp-heap-smoke EXCLUDE_FROM_ALL whp/whp_heap_smoke.cpp)
         target_link_libraries(whp-heap-smoke PRIVATE emusyne-whp-runtime emusyne-whp-allocator)
         target_link_options(whp-heap-smoke PRIVATE "-Wl,-Map,whp-heap-smoke.map")
-
+    elseif(EMUSYNE_X86_MACHINES)
+        if(NOT _whp_sdk_versions)
+            set(_whp_sdk_versions "none")
+        endif()
+        string(REPLACE ";" ", " _whp_sdk_versions "${_whp_sdk_versions}")
+        message(WARNING
+            "No Windows Hypervisor Platform (WHP) found: the PC and Xbox will not run in this build.\n"
+            "Looked for winhvplatform.h and libwinhvplatform.a in the toolchain (${CMAKE_CXX_COMPILER}), and for "
+            "Include/<version>/um/WinHvPlatform.h with Lib/<version>/um/x64/WinHvPlatform.lib in the Windows SDK "
+            "under EMUSYNE_WHP_SDK_ROOT (${EMUSYNE_WHP_SDK_ROOT}; versions with the header: ${_whp_sdk_versions}).\n"
+            "llvm-mingw has both files. With another toolchain, install the Windows SDK "
+            "(winget install -e --id Microsoft.WindowsSDK.10.0.26100) and configure again.")
     endif()
+elseif(WIN32 AND EMUSYNE_X86_MACHINES)
+    message(WARNING
+        "No Windows Hypervisor Platform (WHP) in this build: it is built only with the 64-bit clang-mingw toolchain "
+        "(llvm-mingw), so the PC and Xbox will not run.")
 endif()
