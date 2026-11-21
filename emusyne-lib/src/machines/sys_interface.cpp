@@ -59,7 +59,7 @@
 #include "system/pc/pc.h"
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
-#include "system/xbox/xbox_bus.h"
+#include "system/xbox/xbox.h"
 #endif
 #if EMUSYNE_HAS_CORE(mac)
 #include "system/mac/quadra/quadra.h"

@@ -1,46 +1,45 @@
 #pragma once
-#include <functional>
 #include <array>
-#include <cstdio>
-#include <condition_variable>
-#include <mutex>
 #include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <functional>
+#include <mutex>
+#include <span>
 #include <string_view>
 #include <thread>
+#include <vector>
+#include "helpers/better_irq_multiplexer.h"
 #include "helpers/console_diagnostics.h"
-#include "xbox_ht.h"
-#include "xbox_ide.h"
-#include "xbox_ata.h"
-#include "component/misc/ata/optical_timing.h"
-#include "xbox_net.h"
-#include "component/net/link.h"
-#include "usb/xbox_usb.h"
-#include "component/usb/ohci.h"
-#include "usb/xbox_controller.h"
-#include "apu/audio_pci.h"
-#include "apu/xbox_apu.h"
-#include "apu/xbox_aci.h"
-#include "gpu/xbox_agp.h"
 #include "helpers/sys_interface.h"
+#include "component/cpu/x86/x86.h"
 #include "component/gpu/nvxx/nvxx.h"
+#include "component/misc/ata/optical_timing.h"
+#include "component/misc/mc146818/mc146818.h"
+#include "component/misc/pic8259/pic8259.h"
+#include "component/misc/pit8254/pit8254.h"
+#include "component/misc/uart8250/uart8250.h"
+#include "component/net/link.h"
 #include "component/timing/dynamic_clock.h"
 #include "component/timing/dynamic_host.h"
 #include "component/timing/dynamic_service.h"
 #include "component/timing/split_clock.h"
-#include "gpu/nv2a_pci.h"
-#include "xbox_smc.h"
-#include "xbox_eeprom.h"
-#include "xbox_titles.h"
-#include "component/cpu/x86/x86.h"
-#include "component/misc/uart8250/uart8250.h"
-#include "component/misc/pic8259/pic8259.h"
-#include "component/misc/mc146818/mc146818.h"
-#include "component/misc/pit8254/pit8254.h"
-#include "helpers/better_irq_multiplexer.h"
-#include <array>
-#include <span>
-#include <vector>
+#include "component/usb/ohci.h"
 #include "xbox_boot_diag.h"
+#include "xbox_ata.h"
+#include "xbox_eeprom.h"
+#include "xbox_ht.h"
+#include "xbox_ide.h"
+#include "xbox_net.h"
+#include "xbox_smc.h"
+#include "xbox_titles.h"
+#include "apu/audio_pci.h"
+#include "apu/xbox_aci.h"
+#include "apu/xbox_apu.h"
+#include "gpu/nv2a_pci.h"
+#include "gpu/xbox_agp.h"
+#include "usb/xbox_controller.h"
+#include "usb/xbox_usb.h"
 
 namespace XBOX {
 enum class access_kind : u8 { memory_read, memory_write, io_read, io_write, device_transfer, smc_boot, cpu_config, pm_event, dsp_execution, voice_execution };
@@ -963,5 +962,3 @@ private:
 #endif
 };
 }
-
-jsm_system *xbox_new(const system_config &config);
