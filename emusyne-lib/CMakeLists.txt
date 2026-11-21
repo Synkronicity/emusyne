@@ -80,6 +80,7 @@ set(SOURCE_LIST
         "src/system/xbox/apu/host.h"
         "src/system/xbox/apu/thread.cpp"
         "src/system/xbox/apu/xbox_apu.h"
+        "src/system/xbox/apu/dsp_host.cpp"
         "src/system/xbox/apu/dsp_dma.cpp"
         "src/system/xbox/apu/dsp_y_rom.cpp"
         "src/system/xbox/apu/voice_context.h"
