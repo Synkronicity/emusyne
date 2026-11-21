@@ -14,8 +14,7 @@
 #include <cstring>
 
 namespace XBOX {
-core::core(const system_config &config) : ram(ram_size),
-    serial_enabled(config.xbox_debug_serial) {
+core::core(const system_config &config) : ram(ram_size), serial_enabled(config.xbox_debug_serial) {
     kind = jsm::systems::XBOX;
     std::snprintf(label, sizeof label, "Xbox");
     has.load_BIOS = true;
@@ -92,8 +91,7 @@ core::core(const system_config &config) : ram(ram_size),
 
 void core::configure_timing(const system_config &config) {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-    if (const char *text = test_env("XBOX_LOCKSTEP"); text && *text && std::strcmp(text, "0"))
-        lockstep = 1;
+    if (const char *text = test_env("XBOX_LOCKSTEP"); text && *text && std::strcmp(text, "0")) lockstep = 1;
 #endif
     cpu.dynamic_count_cycles = dynamic.count_cycles;
     if (config.xbox_dynamic && !lockstep) {
@@ -107,8 +105,7 @@ void core::configure_timing(const system_config &config) {
                          dynamic.paced ? "paced" : "uncapped");
     }
     forced_fences = config.xbox_honest_fences ? 1 : config.xbox_run_ahead_fences ? 2 : 0;
-    honest_fences = forced_fences == 1 ||
-                    (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
+    honest_fences = forced_fences == 1 || (forced_fences == 0 && config.xbox_dynamic && !config.xbox_dynamic_paced);
     gpu.hand_over_by_progress = dynamic.enabled;
 }
 
@@ -156,8 +153,7 @@ void core::configure_cpu(const system_config &config) {
     }
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
-    if (const char *map = std::getenv("XBOX_NATIVE_MAP"); map && *map)
-        execution.profiles.native_map_path = map;
+    if (const char *map = std::getenv("XBOX_NATIVE_MAP"); map && *map) execution.profiles.native_map_path = map;
 #endif
 #if defined(__aarch64__)
     if (execution.native && execution.asynchronous && !execution.para &&

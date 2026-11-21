@@ -200,8 +200,7 @@ void render_source::read_textures(core &gpu, render_batch &batch) {
     for (const texture_read &read : reads) total += read.bytes;
     if (reads.size() > 1 && total >= parallel_read_bytes && g_work_pool.active())
         g_work_pool.parallel_for(static_cast<i32>(reads.size()), [&](i32 n) { hash(static_cast<size_t>(n)); });
-    else
-        for (size_t n = 0; n < reads.size(); ++n) hash(n);
+    else for (size_t n = 0; n < reads.size(); ++n) hash(n);
     for (const texture_read &read : reads) {
         auto [record, added] = textures.try_emplace(read.key);
         record->second.used = generation;

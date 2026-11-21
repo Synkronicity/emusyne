@@ -13,8 +13,7 @@ void core::advance(u64 now) {
     }
     if (!response_submitted) return;
     // P01 PIC 0BF6..0C32. Each addition wraps to a byte. The second mix uses challenge[2], not [3].
-    const u8 first_mix = (challenge[0] << 2) ^ (challenge[1] + 0x39) ^
-                       (challenge[2] >> 2) ^ (challenge[3] + 0x63);
+    const u8 first_mix = (challenge[0] << 2) ^ (challenge[1] + 0x39) ^ (challenge[2] >> 2) ^ (challenge[3] + 0x63);
     const u8 second_mix = (challenge[0] + 0x0b) ^ (challenge[1] >> 2) ^ (challenge[2] + 0x1b);
     std::array<u8, 2> expected{0x33, 0xed};
     for (u32 round = 0; round < 4; ++round) {

@@ -916,8 +916,7 @@ bool m2mf_copy(core &gpu, const object_2d &object) {
     const u32 in = object.method[M2MF_DMA_BUFFER_IN >> 2], out = object.method[M2MF_DMA_BUFFER_OUT >> 2];
     const u32 length = object.method[M2MF_LINE_LENGTH_IN >> 2], lines = object.method[M2MF_LINE_COUNT >> 2];
     // The plain byte-for-byte format: both multipliers 1.
-    if (!in || !out || (object.method[M2MF_FORMAT >> 2] & 0x707) != 0x101)
-        return false;
+    if (!in || !out || (object.method[M2MF_FORMAT >> 2] & 0x707) != 0x101) return false;
     const dma_object source = gpu.dma_decode(in), destination = gpu.dma_decode(out);
     for (u32 line = 0; line < lines; ++line) {
         const u32 from = object.method[M2MF_OFFSET_IN >> 2] + line * object.method[M2MF_PITCH_IN >> 2];

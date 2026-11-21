@@ -415,8 +415,7 @@ void core::set_disc_title(const title_info &title) {
     std::snprintf(disc_title_name, sizeof disc_title_name, "%s", title.id ? title.name.c_str() : "");
     disc_title_serial.fetch_add(1, std::memory_order_release);
     const bool follows = quirks_of(title.id).x87_follows_control_word;
-    x87_precision_request.store(follows ? X87::core::NATIVE_MIXED : X87::core::NATIVE_FP32,
-                                std::memory_order_release);
+    x87_precision_request.store(follows ? X87::core::NATIVE_MIXED : X87::core::NATIVE_FP32, std::memory_order_release);
     disc_widescreen.store(!title.id || title.widescreen, std::memory_order_relaxed);
     disc_regions.store(title.id ? title.regions : 0, std::memory_order_relaxed);
     title_fixes_request.store(title.id, std::memory_order_release);

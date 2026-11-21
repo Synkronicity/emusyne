@@ -3996,8 +3996,7 @@ struct emitter {
             if (nodes[i].sequential) ++nodes[s].seq_preds;
         }
         std::vector<bool> leader(nodes.size());
-        for (u32 i = 0; i < nodes.size(); ++i)
-            leader[i] = i == 0 || nodes[i].preds != 1 || nodes[i].seq_preds != 1;
+        for (u32 i = 0; i < nodes.size(); ++i) leader[i] = i == 0 || nodes[i].preds != 1 || nodes[i].seq_preds != 1;
         for (u32 i = 0; i < nodes.size(); ++i) {
             if (!leader[i]) continue;
             block b;

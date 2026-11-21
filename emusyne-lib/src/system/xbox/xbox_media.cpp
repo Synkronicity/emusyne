@@ -37,8 +37,7 @@ bool disk_call(core &board, disk_request &r) {
         auto &q = *static_cast<disk_request *>(context);
         const disc_reader &d = *q.reader;
         q.ok = q.out ? d.read_bytes(d.ctx, q.offset, q.out, q.bytes) :
-             q.in ? d.write_bytes(d.ctx, q.offset, q.in, q.bytes) :
-             !d.flush || d.flush(d.ctx);
+             q.in ? d.write_bytes(d.ctx, q.offset, q.in, q.bytes) : !d.flush || d.flush(d.ctx);
         return 0;
     };
     if (board.host_call) board.host_call(run, &r);

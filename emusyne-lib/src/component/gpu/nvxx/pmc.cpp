@@ -38,8 +38,7 @@ void core::set_engines(u32 value) {
 }
 
 bool core::engine_registers_enabled(u32 offset) const {
-    if (offset >= regs::NV_USER && offset < regs::NV_USER + regs::user_bytes)
-        return engine_enabled(regs::engine_fifo);
+    if (offset >= regs::NV_USER && offset < regs::NV_USER + regs::user_bytes) return engine_enabled(regs::engine_fifo);
     if (offset >= regs::PGRAPH && offset < regs::PGRAPH + regs::pgraph_bytes) return engine_enabled(regs::engine_graph);
     switch (offset & regs::block_mask) {
         case regs::PFIFO: case regs::PFIFO + 0x1000: return engine_enabled(regs::engine_fifo);

@@ -18,8 +18,7 @@ struct core {
     u64 writes{};
     static bool accepts(u32 method, u32 value);
     static bool needs_memory(u32 method) { return method != 0x120 && method != 0x2f8 && method != 0x2fc; }
-    bool start(u32 value, u32 table, void *context,
-               bool (*read)(void *, u64, u32 &), bool (*write)(void *, u64, u32));
+    bool start(u32 value, u32 table, void *context, bool (*read)(void *, u64, u32 &), bool (*write)(void *, u64, u32));
     bool command(u32 method, u32 value, u32 table, void *context,
                  bool (*read)(void *, u64, u32 &), bool (*write)(void *, u64, u32));
 };

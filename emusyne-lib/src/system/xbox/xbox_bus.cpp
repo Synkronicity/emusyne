@@ -101,8 +101,7 @@ u32 core::read_memory(u32 address, u8 width) {
         u8 usb_unit;
         if (usb_memory_offset(address, width, usb_unit, offset)) {
             access_wait(register_read_ns);
-            if (!usb[usb_unit].read(offset, width, value, now()))
-                fail(access_kind::memory_read, address, 0, width);
+            if (!usb[usb_unit].read(offset, width, value, now())) fail(access_kind::memory_read, address, 0, width);
             return value;
         }
         if (aci_memory_offset(address, width, offset)) {

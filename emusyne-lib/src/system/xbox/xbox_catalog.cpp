@@ -49,8 +49,7 @@ CT_DEVICE_TYPE(xbox_controller, "xbox.controller", "Xbox Controller",
 // A memory unit: an 8 MB card.
 CT_ENDPOINTS(memory_unit_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_memory_unit_endpoint));
 CT_EXTENSIONS(memory_unit_extensions, ".bin");
-CT_RESOURCES(memory_unit_resources,
-    CT_RUNTIME_BUFFERED_RESOURCE("flash", "Memory unit card", memory_unit_extensions));
+CT_RESOURCES(memory_unit_resources, CT_RUNTIME_BUFFERED_RESOURCE("flash", "Memory unit card", memory_unit_extensions));
 CT_INTERFACES(memory_unit_interfaces,
     CT_RESOURCE_INTERFACE("storage", "Memory unit storage", HID_REMOVABLE_STORAGE,
         XBOX::USB::DEVICE::bind_memory_unit_storage, "flash"));
@@ -169,9 +168,7 @@ CT_OPTION_CHOICES(digital_audio_choices,
     CT_CHOICE("off", "Off", 1),
     CT_CHOICE("dolby_digital", "Dolby Digital", 2),
     CT_CHOICE("dolby_digital_dts", "Dolby Digital and DTS", 3));
-CT_OPTION_CHOICES(time_zone_choices,
-    CT_CHOICE("dashboard", "Dashboard", 0),
-    CT_CHOICE("host", "This computer's", 1));
+CT_OPTION_CHOICES(time_zone_choices, CT_CHOICE("dashboard", "Dashboard", 0), CT_CHOICE("host", "This computer's", 1));
 CT_OPTION_CHOICES(cpu_choices,
     CT_CHOICE("recompiler", "Recompiler", 0),
     CT_CHOICE("interpreter", "Interpreter (slow, for troubleshooting)", 1));

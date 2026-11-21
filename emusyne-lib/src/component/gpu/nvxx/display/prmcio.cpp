@@ -22,8 +22,7 @@ bool crtc_registers::write_index(u8 selected, u8 value) {
         unlocked = value == 0x57;
         return true;
     }
-    if (!unlocked)
-        return selected == 0x1b || selected == 0x20 || selected == 0x52 || selected >= 0x19;
+    if (!unlocked) return selected == 0x1b || selected == 0x20 || selected == 0x52 || selected >= 0x19;
     switch (selected) {
         case 0x1b: fifo_control = value; fifo_control_written = true; return true;
         case 0x20: fifo_low_water = value; fifo_low_water_written = true; return true;

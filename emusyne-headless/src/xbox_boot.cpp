@@ -534,8 +534,7 @@ void dump(const XBOX::core &b) {
         for (u32 n = 0; n < b.dram_boot_offsets.size(); ++n) if (b.dram_pci.written & (1u << n))
             std::printf("  DRAM %02x=%08x\n", b.dram_boot_offsets[n], b.dram_pci.controls[n]);
     }
-    std::printf("USB PCI interrupt-line bytes=%02x,%02x\n",
-        b.usb_pci[0].interrupt_line, b.usb_pci[1].interrupt_line);
+    std::printf("USB PCI interrupt-line bytes=%02x,%02x\n", b.usb_pci[0].interrupt_line, b.usb_pci[1].interrupt_line);
     for (u8 unit = 0; unit < 2; ++unit) {
         const auto &config = b.usb_pci[unit];
         const auto &usb = b.usb[unit];
@@ -604,8 +603,7 @@ void dump(const XBOX::core &b) {
         }
     }
     const u32 pe_offset = dword(kernel_physical + 0x3c);
-    if (word(kernel_physical) == 0x5a4d && pe_offset < 0x1000 &&
-       dword(kernel_physical + pe_offset) == 0x4550) {
+    if (word(kernel_physical) == 0x5a4d && pe_offset < 0x1000 && dword(kernel_physical + pe_offset) == 0x4550) {
         const u32 pe = kernel_physical + pe_offset, opt = pe + 24;
         const u32 image_base = dword(opt + 28), image_size = dword(opt + 56);
         const u32 sections = word(pe + 6), table = opt + word(pe + 20);
@@ -991,8 +989,7 @@ bool pci_test(XBOX::core &b) {
            b.read_memory(base + 0x54, 4) != (unit ? 0x100u : 0x10101u) || b.stopped.valid) return false;
         b.write_memory(base + 0x18, 0x12345678, 4);
         b.write_memory(base + 0x20, 0x0012345f, 4);
-        if (b.read_memory(base + 0x18, 4) != 0x12345600 ||
-           b.read_memory(base + 0x20, 4) != 0x00123450) return false;
+        if (b.read_memory(base + 0x18, 4) != 0x12345600 || b.read_memory(base + 0x20, 4) != 0x00123450) return false;
         b.write_memory(base + 0x08, 1, 4);
         if (b.read_memory(base + 0x18, 4) || b.read_memory(base + 0x20, 4) ||
            b.read_memory(base + 0x34, 4) != 0x27782edf) return false;
@@ -1169,8 +1166,7 @@ i32 northbridge_test() {
         b.write_io(0x2e, 0x55, 1);
         b.write_io(0x2e, index, 1);
         b.write_io(0x2f, 0x42, 1);
-        if (!check(b.read_io(0x2e, 1) == 0xff && b.read_io(0x2f, 1) == 0xff &&
-                  !b.stopped.valid)) return 1;
+        if (!check(b.read_io(0x2e, 1) == 0xff && b.read_io(0x2f, 1) == 0xff && !b.stopped.valid)) return 1;
         b.write_io(0x2e, 0xaa, 1);
     }
     b.write_io(0x2e, 0x55, 2);
@@ -2573,8 +2569,7 @@ i32 dsp_rom_probe(std::span<const u8> image) {
     if (!dsp.load_encoder_rom(image) || !dsp.write_reset(3)) return 2;
     constexpr u64 limit = 10'000'000;
     bool injected_frame = false;
-    while (dsp.cpu.instructions < limit && !dsp.dma.pending &&
-          dsp.cpu.stopped == DSP56300::core::fault::none) {
+    while (dsp.cpu.instructions < limit && !dsp.dma.pending && dsp.cpu.stopped == DSP56300::core::fault::none) {
         if (dsp.cpu.frame_wait) {
             if (injected_frame) break;
             dsp.cpu.peripheral_status |= 2;

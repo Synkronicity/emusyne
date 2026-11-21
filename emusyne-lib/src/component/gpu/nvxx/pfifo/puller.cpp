@@ -413,8 +413,7 @@ void core::pfifo_pull_with() {
             }
             clean_page = view.clean;
         }
-        if (clean_page)
-            bytes = view.page_bytes + (position & 0xfffu);
+        if (clean_page) bytes = view.page_bytes + (position & 0xfffu);
         else if (!translated || !(bytes = dma_bytes(at, 4))) {
             stall_pusher(6u << 29, get, 0);
             return;

@@ -35,13 +35,11 @@ bool core::defer_completion(const deferred_completion &completion) {
     }
     fence_work work(*this);
     const bool recorded = !host.render_commands.empty();
-    if (!recorded && completions.empty() &&
-       finished->load(std::memory_order_acquire) >= host.renderer.handed) {
+    if (!recorded && completions.empty() && finished->load(std::memory_order_acquire) >= host.renderer.handed) {
         store_drawn_through(host.renderer.handed);
         return false;
     }
-    if (recorded && finished->load(std::memory_order_acquire) >= host.renderer.handed)
-        flush_render_commands();
+    if (recorded && finished->load(std::memory_order_acquire) >= host.renderer.handed) flush_render_commands();
     deferred_completion kept = completion;
     kept.job = host.render_commands.empty() ? host.renderer.handed : 0;
     completions_due = completions_retired + completions.size();

@@ -158,8 +158,7 @@ Zpk elliptic_prototype(i32 n, f64 rp, f64 rs) {
         const Jacobi js = ellip_j(j * capk / n, m);
         const f64 zim = 1.0 / (std::sqrt(m) * js.sn);
         out.z.push_back(cplx(0.0, zim));
-        const cplx p = -cplx(js.cn * js.dn * jv.sn * jv.cn, js.sn * jv.dn) /
-                       (1.0 - (js.dn * jv.sn) * (js.dn * jv.sn));
+        const cplx p = -cplx(js.cn * js.dn * jv.sn * jv.cn, js.sn * jv.dn) / (1.0 - (js.dn * jv.sn) * (js.dn * jv.sn));
         out.p.push_back(std::conj(p));
         prod_p *= std::norm(p);
         prod_z *= zim * zim;
@@ -218,10 +217,8 @@ f64 cascade_peak(std::span<const Biquad> qs) {
     const f64 g = (std::sqrt(5.0) - 1.0) / 2.0;
     f64 c = b - g * (b - a), d = a + g * (b - a);
     for (i32 i = 0; i < 200; ++i) {
-        if (mag(c) > mag(d))
-            b = d;
-        else
-            a = c;
+        if (mag(c) > mag(d)) b = d;
+        else a = c;
         c = b - g * (b - a);
         d = a + g * (b - a);
     }
@@ -345,8 +342,7 @@ Zpk elliptic_prototype_exact(i32 n, f64 m, f64 rp) {
     for (i32 j = 1; j < n; j += 2) {
         const Jacobi js = ellip_j(j * capk / n, m);
         out.z.push_back(cplx(0.0, 1.0 / (std::sqrt(m) * js.sn)));
-        const cplx p = -cplx(js.cn * js.dn * jv.sn * jv.cn, js.sn * jv.dn) /
-                       (1.0 - (js.dn * jv.sn) * (js.dn * jv.sn));
+        const cplx p = -cplx(js.cn * js.dn * jv.sn * jv.cn, js.sn * jv.dn) / (1.0 - (js.dn * jv.sn) * (js.dn * jv.sn));
         out.p.push_back(std::conj(p));
     }
     out.k = 1.0 / std::sqrt(1.0 + eps * eps);

@@ -647,8 +647,9 @@ void core::report_dsp_census() const {
             std::vector<std::pair<u32, u64>> words(s.data_words.begin(), s.data_words.end());
             std::sort(words.begin(), words.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
             for (size_t n = 0; n < words.size() && n < 8; ++n) {
-                char t[64]; std::snprintf(t, sizeof t, " %c:%06x %.0f/s", words[n].first >> 24 ? 'Y' : 'X', words[n].first & 0xffffff,
-                                         static_cast<f64>(words[n].second) / seconds);
+                char t[64];
+                std::snprintf(t, sizeof t, " %c:%06x %.0f/s", words[n].first >> 24 ? 'Y' : 'X', words[n].first & 0xffffff,
+                              static_cast<f64>(words[n].second) / seconds);
                 calls += n ? t : std::string(", data words") + t;
             }
             if (!calls.empty()) std::fprintf(stderr, "[dsp-census] %s helper calls:%s\n", dsp == &apu.gp ? "GP" : "EP", calls.c_str());
