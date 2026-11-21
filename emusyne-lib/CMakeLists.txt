@@ -85,7 +85,7 @@ set(SOURCE_LIST
         "src/system/xbox/apu/xbox_apu.h"
         "src/system/xbox/apu/dsp/dsp_host.cpp"
         "src/system/xbox/apu/dsp/dsp_dma.cpp"
-        "src/system/xbox/apu/ep_y_rom.cpp"
+        "src/system/xbox/apu/dsp/dsp_ep_y_rom.cpp"
         "src/system/xbox/apu/voice/voice_methods.h"
         "src/system/xbox/apu/voice/voice_methods.cpp"
         "src/system/xbox/apu/voice/voice_on.cpp"
