@@ -6,7 +6,7 @@
 
 #include "component/usb/hub.h"
 #include "component/usb/ohci.h"
-#include "system/xbox/usb/controller.h"
+#include "system/xbox/usb/xbox_controller.h"
 
 // The shared OHCI controller driven the way a host driver drives it, with EDs and TDs in flat
 // memory, and the launch Xbox's wiring: its internal hub on root port 1, an Xbox controller (a

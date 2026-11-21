@@ -6,7 +6,7 @@
 
 #include "helpers/fatx/fatx.h"
 
-#include "memory_unit.h"
+#include "xbox_memory_unit.h"
 
 namespace XBOX::USB {
 using ::USB::handshake;

@@ -1,4 +1,4 @@
-#include "xid.h"
+#include "xbox_xid.h"
 #include <algorithm>
 
 namespace XBOX::USB {

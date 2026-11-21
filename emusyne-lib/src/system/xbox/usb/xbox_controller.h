@@ -2,8 +2,8 @@
 #include "helpers/hardware_catalog.h"
 #include "helpers/physical_io.h"
 #include "component/usb/hub.h"
-#include "memory_unit.h"
-#include "xid.h"
+#include "xbox_memory_unit.h"
+#include "xbox_xid.h"
 
 namespace XBOX { struct core; }
 namespace XBOX::USB {
