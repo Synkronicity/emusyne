@@ -249,6 +249,7 @@ void PPU::deserialize(serialized_state &state) {
 void deserialize_cart(core &nes, serialized_state &state) {
 #define L(x) Sload(state, &nes. x, sizeof(nes. x))
     L(ppu_mirror_mode);
+    nes.PPU_mirror_set();
 
     Sload(state, nes.CIRAM.ptr, nes.CIRAM.sz);
     Sload(state, nes.CPU_RAM.ptr, nes.CPU_RAM.sz);
