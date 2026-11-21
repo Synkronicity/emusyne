@@ -89,7 +89,7 @@ static bool decode_access(fault_context *uc, bool &is_write, u8 &sz, u64 &sval, 
     else if ((g1 == 0xF7) && (reg == 0 || reg == 1)) ip += (osz ? 2 : 4); // grp3 test imm16/32
     else if (is_write && !g1) {
         u64 v = get_reg(uc, dreg);
-        sval = sz == 1 ? (v & 0xFF) : sz == 2 ? (v & 0xFFFF) : sz == 4                         ? (v & 0xFFFF'FFFFull) : v;
+        sval = sz == 1 ? (v & 0xFF) : sz == 2 ? (v & 0xFFFF) : sz == 4 ? (v & 0xFFFF'FFFFull) : v;
     }
     lreg = dreg;
     ilen = static_cast<u32>(ip - p0);

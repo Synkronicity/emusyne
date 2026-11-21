@@ -328,10 +328,22 @@ static inline void set_pc(CONTEXT *c, u64 v) { c->Rip = v; }
 
 static inline DWORD64 *reg_slot(CONTEXT *c, u32 n) {
     switch (n & 15) {
-        case 0: return &c->Rax; case 1: return &c->Rcx; case 2: return &c->Rdx;  case 3: return &c->Rbx;
-        case 4: return &c->Rsp; case 5: return &c->Rbp; case 6: return &c->Rsi;  case 7: return &c->Rdi;
-        case 8: return &c->R8;  case 9: return &c->R9;  case 10: return &c->R10; case 11: return &c->R11;
-        case 12: return &c->R12; case 13: return &c->R13; case 14: return &c->R14; default: return &c->R15;
+        case 0: return &c->Rax;
+        case 1: return &c->Rcx;
+        case 2: return &c->Rdx;
+        case 3: return &c->Rbx;
+        case 4: return &c->Rsp;
+        case 5: return &c->Rbp;
+        case 6: return &c->Rsi;
+        case 7: return &c->Rdi;
+        case 8: return &c->R8;
+        case 9: return &c->R9;
+        case 10: return &c->R10;
+        case 11: return &c->R11;
+        case 12: return &c->R12;
+        case 13: return &c->R13;
+        case 14: return &c->R14;
+        default: return &c->R15;
     }
 }
 
@@ -439,7 +451,7 @@ static void crash_report(const char *where, u8 *addr, bool is_write, CONTEXT *uc
     else if (g_base && addr >= g_base && addr < g_base + FASTMEM_SIZE) reg = "nonmmu-fastmem";
     MEMORY_BASIC_INFORMATION mbi{};
     SIZE_T q = VirtualQuery(addr, &mbi, sizeof mbi);
-    const char *st = !q ? "query-fail" : mbi.State == MEM_COMMIT ? "COMMIT" : mbi.State == MEM_RESERVE                               ? "RESERVE" : "FREE";
+    const char *st = !q ? "query-fail" : mbi.State == MEM_COMMIT ? "COMMIT" : mbi.State == MEM_RESERVE ? "RESERVE" : "FREE";
     MEMORY_BASIC_INFORMATION sb{};
     VirtualQuery(g_ram_shm, &sb, sizeof sb);
     const char *sst = sb.State == MEM_COMMIT ? "COMMIT" : sb.State == MEM_RESERVE ? "RESERVE" : "FREE";

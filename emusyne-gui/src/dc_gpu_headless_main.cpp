@@ -264,8 +264,8 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
         else if (a == "--hw-every" || a == "--hw-render") hw_every = true;
         else if (a == "--chd-mode") {
             std::string m = next("--chd-mode");
-            const i32 mode = m == "ram" ? CHD_TO_RAM : m == "disc" ? CHD_TO_DISC : m == "async"                                     ? CHD_ASYNC
-                           : m == "stream"                                    ? CHD_STREAM : -1;
+            const i32 mode = m == "ram" ? CHD_TO_RAM : m == "disc" ? CHD_TO_DISC : m == "async" ? CHD_ASYNC
+                           : m == "stream" ? CHD_STREAM : -1;
             if (mode < 0) {
                 printf("--chd-mode expects ram|disc|async|stream\n");
                 return 1;

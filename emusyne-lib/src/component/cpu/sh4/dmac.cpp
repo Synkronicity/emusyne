@@ -83,23 +83,23 @@ u64 DMAC::read(u32 addr, u8 sz, bool *success)
 {
     addr |= 0xF0000000;
     switch (addr) {
-        case 0xFFA00000:  { return channels[0].SAR; }
-        case 0xFFA00004:  { return channels[0].DAR; }
-        case 0xFFA00008:  { return channels[0].DMATCR; }
-        case 0xFFA0000C:  { return channels[0].CHCR.u | 0x00000000; }
-        case 0xFFA00010:  { return channels[1].SAR; }
-        case 0xFFA00014:  { return channels[1].DAR; }
-        case 0xFFA00018:  { return channels[1].DMATCR; }
-        case 0xFFA0001C:  { return channels[1].CHCR.u | 0x00000000; }
-        case 0xFFA00020:  { return channels[2].SAR; }
-        case 0xFFA00024:  { return channels[2].DAR; }
-        case 0xFFA00028:  { return channels[2].DMATCR; }
-        case 0xFFA0002C:  { return channels[2].CHCR.u | 0x000042C0; }
-        case 0xFFA00030:  { return channels[3].SAR; }
-        case 0xFFA00034:  { return channels[3].DAR; }
-        case 0xFFA00038:  { return channels[3].DMATCR; }
-        case 0xFFA0003C:  { return channels[3].CHCR.u | 0x00000000; }
-        case 0xFFA00040:  { return DMAOR.u; }
+        case 0xFFA00000: { return channels[0].SAR; }
+        case 0xFFA00004: { return channels[0].DAR; }
+        case 0xFFA00008: { return channels[0].DMATCR; }
+        case 0xFFA0000C: { return channels[0].CHCR.u | 0x00000000; }
+        case 0xFFA00010: { return channels[1].SAR; }
+        case 0xFFA00014: { return channels[1].DAR; }
+        case 0xFFA00018: { return channels[1].DMATCR; }
+        case 0xFFA0001C: { return channels[1].CHCR.u | 0x00000000; }
+        case 0xFFA00020: { return channels[2].SAR; }
+        case 0xFFA00024: { return channels[2].DAR; }
+        case 0xFFA00028: { return channels[2].DMATCR; }
+        case 0xFFA0002C: { return channels[2].CHCR.u | 0x000042C0; }
+        case 0xFFA00030: { return channels[3].SAR; }
+        case 0xFFA00034: { return channels[3].DAR; }
+        case 0xFFA00038: { return channels[3].DMATCR; }
+        case 0xFFA0003C: { return channels[3].CHCR.u | 0x00000000; }
+        case 0xFFA00040: { return DMAOR.u; }
     }
     *success = false;
     return 0;

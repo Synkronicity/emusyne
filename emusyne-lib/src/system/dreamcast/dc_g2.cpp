@@ -234,18 +234,18 @@ u64 G2::read_io(u32 addr, u8 sz, bool *success) {
         return channel[cnum].read_counter(addr & 0x0F, sz, success);
     }
     switch (addr) {
-        case 0x005F7890:  { return SB_G2DSTO; }
-        case 0x005F7894:  { return SB_G2TRTO; }
-        case 0x005F7898:  { return SB_G2MDMTO; }
-        case 0x005F789C:  { return SB_G2MDMW; }
-        case 0x005F78A0:  { return UKN005F78A0; }
-        case 0x005F78A4:  { return UKN005F78A4; }
-        case 0x005F78A8:  { return UKN005F78A8; }
-        case 0x005F78AC:  { return UKN005F78AC; }
-        case 0x005F78B0:  { return UKN005F78B0; }
-        case 0x005F78B4:  { return UKN005F78B4; }
-        case 0x005F78B8:  { return UKN005F78B8; }
-        case 0x005F78BC:  { return SB_G2APRO.u; }
+        case 0x005F7890: { return SB_G2DSTO; }
+        case 0x005F7894: { return SB_G2TRTO; }
+        case 0x005F7898: { return SB_G2MDMTO; }
+        case 0x005F789C: { return SB_G2MDMW; }
+        case 0x005F78A0: { return UKN005F78A0; }
+        case 0x005F78A4: { return UKN005F78A4; }
+        case 0x005F78A8: { return UKN005F78A8; }
+        case 0x005F78AC: { return UKN005F78AC; }
+        case 0x005F78B0: { return UKN005F78B0; }
+        case 0x005F78B4: { return UKN005F78B4; }
+        case 0x005F78B8: { return UKN005F78B8; }
+        case 0x005F78BC: { return SB_G2APRO.u; }
         default: break;
     }
     *success = false;

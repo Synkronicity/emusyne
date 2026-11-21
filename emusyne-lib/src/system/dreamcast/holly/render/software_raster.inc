@@ -497,9 +497,9 @@ void core::fb_read_pixel(i32 x, i32 y, f32 &a, f32 &r, f32 &g, f32 &b) {
     if (pm <= 3) {
         u32 d = cR16(RAM, fb_map(FB_W_SOF1.u, base));
         switch (pm) {
-            case 0:  r = ((d >> 10) & 0x1F) / 31.f; g = ((d >> 5) & 0x1F) / 31.f; b = (d & 0x1F) / 31.f; break;
-            case 1:  r = ((d >> 11) & 0x1F) / 31.f; g = ((d >> 5) & 0x3F) / 63.f; b = (d & 0x1F) / 31.f; break;
-            case 2:  a = ((d >> 12) & 0xF) / 15.f; r = ((d >> 8) & 0xF) / 15.f; g = ((d >> 4) & 0xF) / 15.f; b = (d & 0xF) / 15.f; break;
+            case 0: r = ((d >> 10) & 0x1F) / 31.f; g = ((d >> 5) & 0x1F) / 31.f; b = (d & 0x1F) / 31.f; break;
+            case 1: r = ((d >> 11) & 0x1F) / 31.f; g = ((d >> 5) & 0x3F) / 63.f; b = (d & 0x1F) / 31.f; break;
+            case 2: a = ((d >> 12) & 0xF) / 15.f; r = ((d >> 8) & 0xF) / 15.f; g = ((d >> 4) & 0xF) / 15.f; b = (d & 0xF) / 15.f; break;
             default: a = (d & 0x8000) ? 1.f : 0.f; r = ((d >> 10) & 0x1F) / 31.f; g = ((d >> 5) & 0x1F) / 31.f; b = (d & 0x1F) / 31.f; break;
         }
     } else if (pm == 4) { // 888 24-bit packed
@@ -660,9 +660,9 @@ void core::sample_texture(i32 tx, i32 ty, f32 *out_argb) {
         }
         u32 c = pal_entry<do_debug>(pidx);
         switch (pal_ctrl_reg<do_debug>() & 3) { // CLUT entry format
-            case 0:  out_argb[0] = (c & 0x8000) ? 1.f : 0.f; out_argb[1] = ((c >> 10) & 0x1F) / 31.f; out_argb[2] = ((c >> 5) & 0x1F) / 31.f; out_argb[3] = (c & 0x1F) / 31.f; break; // 1555
-            case 1:  out_argb[0] = 1.f; out_argb[1] = ((c >> 11) & 0x1F) / 31.f; out_argb[2] = ((c >> 5) & 0x3F) / 63.f; out_argb[3] = (c & 0x1F) / 31.f; break; // 565
-            case 2:  out_argb[0] = ((c >> 12) & 0xF) / 15.f; out_argb[1] = ((c >> 8) & 0xF) / 15.f; out_argb[2] = ((c >> 4) & 0xF) / 15.f; out_argb[3] = (c & 0xF) / 15.f; break; // 4444
+            case 0: out_argb[0] = (c & 0x8000) ? 1.f : 0.f; out_argb[1] = ((c >> 10) & 0x1F) / 31.f; out_argb[2] = ((c >> 5) & 0x1F) / 31.f; out_argb[3] = (c & 0x1F) / 31.f; break; // 1555
+            case 1: out_argb[0] = 1.f; out_argb[1] = ((c >> 11) & 0x1F) / 31.f; out_argb[2] = ((c >> 5) & 0x3F) / 63.f; out_argb[3] = (c & 0x1F) / 31.f; break; // 565
+            case 2: out_argb[0] = ((c >> 12) & 0xF) / 15.f; out_argb[1] = ((c >> 8) & 0xF) / 15.f; out_argb[2] = ((c >> 4) & 0xF) / 15.f; out_argb[3] = (c & 0xF) / 15.f; break; // 4444
             default: out_argb[0] = ((c >> 24) & 0xFF) / 255.f; out_argb[1] = ((c >> 16) & 0xFF) / 255.f; out_argb[2] = ((c >> 8) & 0xFF) / 255.f; out_argb[3] = (c & 0xFF) / 255.f; break; // 8888
         }
         return;
@@ -848,9 +848,9 @@ void core::read_framebuffer_rgba(u32 *rgba, u32 w, u32 h, u32 fb_addr, u32 fb_st
             if (pm <= 3) {
                 const u32 d = cR16(RAM, fb_map(fb_addr, base));
                 switch (pm) {
-                    case 0:  R = ((d >> 10) & 0x1F) << 3; G = ((d >> 5) & 0x1F) << 3; B = (d & 0x1F) << 3; break; // 0555
-                    case 1:  R = ((d >> 11) & 0x1F) << 3; G = ((d >> 5) & 0x3F) << 2; B = (d & 0x1F) << 3; break; // 565
-                    case 2:  A = ((d >> 12) & 0xF) << 4; R = ((d >> 8) & 0xF) << 4; G = ((d >> 4) & 0xF) << 4; B = (d & 0xF) << 4; break; // 4444
+                    case 0: R = ((d >> 10) & 0x1F) << 3; G = ((d >> 5) & 0x1F) << 3; B = (d & 0x1F) << 3; break; // 0555
+                    case 1: R = ((d >> 11) & 0x1F) << 3; G = ((d >> 5) & 0x3F) << 2; B = (d & 0x1F) << 3; break; // 565
+                    case 2: A = ((d >> 12) & 0xF) << 4; R = ((d >> 8) & 0xF) << 4; G = ((d >> 4) & 0xF) << 4; B = (d & 0xF) << 4; break; // 4444
                     default: A = (d & 0x8000) ? 0xFF : 0; R = ((d >> 10) & 0x1F) << 3; G = ((d >> 5) & 0x1F) << 3; B = (d & 0x1F) << 3; break; // 1555
                 }
             } else if (pm == 4) { // 888 24-bit packed

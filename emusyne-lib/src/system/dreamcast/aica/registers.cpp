@@ -36,7 +36,7 @@ u64 core::read_reg8(u32 addr, bool *success) {
         return channels[getbits<7, 12>(addr)].read_reg8(addr & 0x7F, success);
     }
     if (addr < 0x80'2048) { // DSP-out mixer block: EFREG0-15 + EXTS0/1, TWO bytes each -- 0x2044's
-        return addr & 1 ? regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFSDL :  regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFPAN;
+        return addr & 1 ? regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFSDL : regs.DSP_OUT_1[(addr >> 2) & 0x1F].EFPAN;
     }
     u32 v = 0;
     switch (addr) {

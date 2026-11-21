@@ -218,7 +218,7 @@ void SYSTEM_BUS::write(u32 addr, u8 sz, u64 val, bool *success) {
     switch (addr) {
         case 0x005F6800: { io.SB_C2DSTAT = (val & 0x03FFFFE0); /*printf("\nSB-C2DSTAT WRITE %08llx cyc:%llu", val, sh4.trace_cycles)*/ (void)0; return; }
         case 0x005F6804: { io.SB_C2DLEN = (val & 0x00FFFFE0); return; }
-        case 0x005F6808: { io.SB_C2DST = (val & 1);  write_C2DST(val); return; }
+        case 0x005F6808: { io.SB_C2DST = (val & 1); write_C2DST(val); return; }
         case 0x005F6810: { io.SB_SDSTAW = (val & 0x07FFFFE0); return; }
         case 0x005F6814: { io.SB_SDBAAW = (val & 0x07FFFFE0); return; }
         case 0x005F6818: { io.SB_SDWLT = (val & 1); return; }

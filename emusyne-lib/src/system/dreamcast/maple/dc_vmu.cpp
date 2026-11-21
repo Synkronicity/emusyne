@@ -112,8 +112,8 @@ void VMU::cmd() {
         case MAPLE::CMD_host_block_read: cmd_block_read(); return;
         case MAPLE::CMD_host_block_write: cmd_block_write(); return;
         case MAPLE::CMD_host_get_last_error: send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
-        case MAPLE::CMD_host_reset:               if (aica) aica->set_vmu_beep(0, 0); reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
-        case MAPLE::CMD_host_shutdown:            if (aica) aica->set_vmu_beep(0, 0); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_reset: if (aica) aica->set_vmu_beep(0, 0); reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_shutdown: if (aica) aica->set_vmu_beep(0, 0); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         case MAPLE::CMD_host_set_condition: { // VMU timer function drives the buzzer: T1LR/T1LC in the condition word
             u32 function = fw.num_words >= 1 ? bswap_32(static_cast<u32>(cR32(buf, 4))) : 0;
             if (function != MAPLE::FC_timer) {

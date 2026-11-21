@@ -79,7 +79,7 @@ void GUN::cmd() {
     switch (fw.cmd) {
         case MAPLE::CMD_host_device_info_request: cmd_device_info(); return;
         case MAPLE::CMD_host_get_condition: cmd_get_condition(); return;
-        case MAPLE::CMD_host_reset:               reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_reset: reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         default: break;
     }
     printf("\nGUN: unknown cmd %02x", fw.cmd);

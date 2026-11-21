@@ -905,17 +905,17 @@ static void emit_ORB_GBR(sh4_emit_ctx &e) {
 }
 
 static void emit_STS(sh4_emit_ctx &e) {
-    i64 so = (e.fb() == 0x000A) ? e.L->mach : (e.fb() == 0x001A) ? e.L->macl : (e.fb() == 0x002A)                                     ? e.L->pr : e.L->fpul;
+    i64 so = (e.fb() == 0x000A) ? e.L->mach : (e.fb() == 0x001A) ? e.L->macl : (e.fb() == 0x002A) ? e.L->pr : e.L->fpul;
     e.e2(MIR_MOV, e.Rr(e.n()), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
 }
 
 static void emit_LDS(sh4_emit_ctx &e) {
-    i64 so = (e.fb() == 0x400A) ? e.L->mach : (e.fb() == 0x401A) ? e.L->macl : (e.fb() == 0x402A)                                     ? e.L->pr : e.L->fpul;
+    i64 so = (e.fb() == 0x400A) ? e.L->mach : (e.fb() == 0x401A) ? e.L->macl : (e.fb() == 0x402A) ? e.L->pr : e.L->fpul;
     e.e2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.Rr(e.n()));
 }
 
 static void emit_STSL(sh4_emit_ctx &e) {
-    i64 so = (e.fb() == 0x4002) ? e.L->mach : (e.fb() == 0x4012) ? e.L->macl : (e.fb() == 0x4022)                                     ? e.L->pr : e.L->fpul;
+    i64 so = (e.fb() == 0x4002) ? e.L->mach : (e.fb() == 0x4012) ? e.L->macl : (e.fb() == 0x4022) ? e.L->pr : e.L->fpul;
     e.e3(MIR_SUBS, e.reg(e.taddr), e.Rr(e.n()), e.imm(4));
     e.e2(MIR_MOV, e.reg(e.t0), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
     e.emit_store(e.taddr, 4, e.t0);
@@ -923,7 +923,7 @@ static void emit_STSL(sh4_emit_ctx &e) {
 }
 
 static void emit_LDSL(sh4_emit_ctx &e) {
-    i64 so = (e.fb() == 0x4006) ? e.L->mach : (e.fb() == 0x4016) ? e.L->macl : (e.fb() == 0x4026)                                     ? e.L->pr : e.L->fpul;
+    i64 so = (e.fb() == 0x4006) ? e.L->mach : (e.fb() == 0x4016) ? e.L->macl : (e.fb() == 0x4026) ? e.L->pr : e.L->fpul;
     e.emit_load(e.r[e.n()], 4, e.t0);
     e.e2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.reg(e.t0));
     e.e3(MIR_ADDS, e.Rr(e.n()), e.Rr(e.n()), e.imm(4));
@@ -938,23 +938,23 @@ static void emit_LDSMSGR(sh4_emit_ctx &e) {
 
 static void emit_STC(sh4_emit_ctx &e) {
     if (e.fb() == 0x0002) e.flushT();
-    i64 so = (e.fb() == 0x0012) ? e.L->gbr : (e.fb() == 0x0002) ? e.L->sr : (e.fb() == 0x0022)                                    ? e.L->vbr :
-             (e.fb() == 0x0032)                                    ? e.L->ssr : (e.fb() == 0x003A)                                    ? e.L->sgr : (e.fb() == 0x0042)                                    ? e.L->spc :
-             (e.fb() == 0x00FA)                                    ? e.L->dbr : e.L->fpscr; // 0x006A = STS FPSCR,Rn
+    i64 so = (e.fb() == 0x0012) ? e.L->gbr : (e.fb() == 0x0002) ? e.L->sr : (e.fb() == 0x0022) ? e.L->vbr :
+             (e.fb() == 0x0032) ? e.L->ssr : (e.fb() == 0x003A) ? e.L->sgr : (e.fb() == 0x0042) ? e.L->spc :
+             (e.fb() == 0x00FA) ? e.L->dbr : e.L->fpscr; // 0x006A = STS FPSCR,Rn
     e.e2(MIR_MOV, e.Rr(e.n()), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
 }
 
 static void emit_LDC(sh4_emit_ctx &e) { // LDC Rm,{GBR,VBR,SSR,SPC,DBR}
-    i64 so = (e.fb() == 0x401E) ? e.L->gbr : (e.fb() == 0x402E) ? e.L->vbr : (e.fb() == 0x403E)                                    ? e.L->ssr :
-             (e.fb() == 0x404E)                                    ? e.L->spc : e.L->dbr;
+    i64 so = (e.fb() == 0x401E) ? e.L->gbr : (e.fb() == 0x402E) ? e.L->vbr : (e.fb() == 0x403E) ? e.L->ssr :
+             (e.fb() == 0x404E) ? e.L->spc : e.L->dbr;
     e.e2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.Rr(e.n()));
 }
 
 static void emit_STCL(sh4_emit_ctx &e) { // STC.L {GBR,SR,VBR,SSR,SGR,SPC,DBR},@-Rn + STS.L FPSCR,@-Rn
     if (e.fb() == 0x4003) e.flushT();
-    i64 so = (e.fb() == 0x4013) ? e.L->gbr : (e.fb() == 0x4003) ? e.L->sr : (e.fb() == 0x4023)                                    ? e.L->vbr :
-             (e.fb() == 0x4033)                                    ? e.L->ssr : (e.fb() == 0x4032)                                    ? e.L->sgr : (e.fb() == 0x4043)                                    ? e.L->spc :
-             (e.fb() == 0x40F2)                                    ? e.L->dbr : e.L->fpscr;
+    i64 so = (e.fb() == 0x4013) ? e.L->gbr : (e.fb() == 0x4003) ? e.L->sr : (e.fb() == 0x4023) ? e.L->vbr :
+             (e.fb() == 0x4033) ? e.L->ssr : (e.fb() == 0x4032) ? e.L->sgr : (e.fb() == 0x4043) ? e.L->spc :
+             (e.fb() == 0x40F2) ? e.L->dbr : e.L->fpscr;
     e.e3(MIR_SUBS, e.reg(e.taddr), e.Rr(e.n()), e.imm(4));
     e.e2(MIR_MOV, e.reg(e.t0), MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1));
     e.emit_store(e.taddr, 4, e.t0);
@@ -962,8 +962,8 @@ static void emit_STCL(sh4_emit_ctx &e) { // STC.L {GBR,SR,VBR,SSR,SGR,SPC,DBR},@
 }
 
 static void emit_LDCL(sh4_emit_ctx &e) {
-    i64 so = (e.fb() == 0x4017) ? e.L->gbr : (e.fb() == 0x4027) ? e.L->vbr : (e.fb() == 0x4037)                                    ? e.L->ssr :
-             (e.fb() == 0x4047)                                    ? e.L->spc : e.L->dbr; // 0x40F6 = DBR
+    i64 so = (e.fb() == 0x4017) ? e.L->gbr : (e.fb() == 0x4027) ? e.L->vbr : (e.fb() == 0x4037) ? e.L->ssr :
+             (e.fb() == 0x4047) ? e.L->spc : e.L->dbr; // 0x40F6 = DBR
     e.emit_load(e.r[e.n()], 4, e.t0);
     e.e2(MIR_MOV, MIR_new_mem_op(e.ctx, MIR_T_I32, so, e.cpu, 0, 1), e.reg(e.t0));
     e.e3(MIR_ADDS, e.Rr(e.n()), e.Rr(e.n()), e.imm(4));

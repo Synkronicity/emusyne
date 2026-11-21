@@ -238,7 +238,7 @@ VkSampler dc_renderer::get_sampler(const TSP_WORD &tsp, bool mipmapped) {
     if (it != samplers.end()) return it->second;
     auto mode = [](u32 clamp, u32 flip) {
         return clamp ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-             : flip   ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+             : flip ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT : VK_SAMPLER_ADDRESS_MODE_REPEAT;
     };
     VkFilter f = lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};

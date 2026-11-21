@@ -54,7 +54,7 @@ void PURUPURU::cmd() {
         case MAPLE::CMD_host_block_write: cmd_block_write(); return;
         case MAPLE::CMD_host_set_condition: cmd_set_condition(); return;
         case MAPLE::CMD_host_get_last_error: send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
-        case MAPLE::CMD_host_reset:                        reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
+        case MAPLE::CMD_host_reset: reset(); send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         case MAPLE::CMD_host_shutdown: send_buffer(MAPLE::CMD_guest_ack, nullptr, 0); return;
         default: break;
     }

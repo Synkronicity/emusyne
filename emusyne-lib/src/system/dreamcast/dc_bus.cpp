@@ -74,7 +74,7 @@ static void dc_sq_select(void *ptr, u8 sq, u32 qacr) {
     auto *th = static_cast<core *>(ptr);
     u32 area = qacr >> 2; // naddr[28:26]: 3 = RAM, 4 = PVR; else generic
     th->cpu.sq_flush[sq] = area == 3 ? &dc_sq_flush_ram
-                         : area == 4                  ? &dc_sq_flush_pvr
+                         : area == 4 ? &dc_sq_flush_pvr
                                      : nullptr;
 }
 

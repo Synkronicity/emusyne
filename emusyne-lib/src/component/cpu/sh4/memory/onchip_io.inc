@@ -95,8 +95,9 @@ u64 core::ma_read(u32 addr, u8 sz, bool *success) {
         case 0xFFE80018: { return regs.SCIF_SCFCR2; }
         case 0xFFE8001C: { return regs.SCIF_SCFDR2; }
         case 0xFFE80020: { return regs.SCIF_SCSPTR2; }
-        case 0xFFE80024: { return regs.SCIF_SCLSR2; }        case 0xFF000030: // Undocumented CPU_VERSION
-        return 0x040205c1;
+        case 0xFFE80024: { return regs.SCIF_SCLSR2; }
+        case 0xFF000030: // Undocumented CPU_VERSION
+            return 0x040205c1;
         case 0xFF800030: {
             assert(sz == 2);
             // PDTRA from Bus Control
