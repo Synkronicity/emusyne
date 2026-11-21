@@ -9,18 +9,11 @@
 #include <mutex>
 #include <vector>
 #include "component/gpu/coherence/host_copies.h"
+#include "render/dc_render_worker_vk.h"
 #include "render/dc_renderer_vk.h"
 #include "render/host_display.h"
-#include "render/render_worker.h"
 
 struct vk_context;
-
-struct dc_render_worker : render_worker<dc_renderer> {
-    dc_render_worker() : render_worker(4) {}
-    bool start(vk_context *context);
-    ~dc_render_worker() { stop(); }
-};
-extern template struct render_worker<dc_renderer>;
 
 struct dc_host_renderer {
     ~dc_host_renderer();

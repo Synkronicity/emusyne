@@ -7,8 +7,6 @@
 #include <cstring>
 #include "render/vk_context.h"
 
-template struct render_worker<dc_renderer>;
-
 namespace {
 u64 now_ns() {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -19,13 +17,6 @@ constexpr u32 display_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USA
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 constexpr u32 rtt_max = 2048;
 constexpr u32 vram_size = 0x80'0000;
-}
-
-bool dc_render_worker::start(vk_context *context) {
-    if (running()) return true;
-    if (!renderer.setup(context, 640, 480)) return false;
-    launch("dc-render");
-    return true;
 }
 
 dc_host_renderer::~dc_host_renderer() {

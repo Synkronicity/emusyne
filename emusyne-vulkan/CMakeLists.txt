@@ -177,6 +177,8 @@ if(_dreamcast_renderer)
         src/render/dc_renderer_display_vk.cpp
         src/render/dc_renderer_vk.h
         src/render/dc_host_renderer_vk.cpp
+        src/render/dc_render_worker_vk.cpp
+        src/render/dc_render_worker_vk.h
         src/render/dc_host_renderer_vk.h)
 endif()
 emusyne_core_selected(_glide_renderer pc)
