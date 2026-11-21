@@ -164,7 +164,7 @@ core::core(const system_config &config) : ram(ram_size),
     }
 #endif
     cpu.configure_execution(execution);
-    rtc.reset(); rtc.ram[6] = 7; rtc.ram[7] = rtc.ram[8] = 1; // 2000-01-01, Saturday
+    rtc.chip.reset(); rtc.chip.ram[6] = 7; rtc.chip.ram[7] = rtc.chip.ram[8] = 1; // 2000-01-01, Saturday
     // USB0 has four root ports and USB1 two; a frame is a millisecond.
     usb[1].port_count = 2;
     for (auto &host : usb) host.frame_ticks = timing_hz / 1000;
@@ -408,20 +408,20 @@ void core::bind_machine_nvram() {
     if (stored < nvram_bytes) {
         std::array<u8, nvram_bytes> bytes{};
         std::copy(eeprom.bytes.begin(), eeprom.bytes.end(), bytes.begin() + nvram_eeprom);
-        std::copy(rtc.ram, rtc.ram + sizeof rtc.ram_internal, bytes.begin() + nvram_cmos);
+        std::copy(rtc.chip.ram, rtc.chip.ram + sizeof rtc.chip.ram_internal, bytes.begin() + nvram_cmos);
         machine_nvram::store(record, bytes);
         std::fprintf(stderr, "Xbox machine: its EEPROM and CMOS are kept beside its disk from now on, starting from %s\n",
                      stored ? "the EEPROM it kept" : eeprom_from_file ? "the firmware folder's eeprom.bin"
                                                                      : "a generated EEPROM (no eeprom.bin)");
     }
-    rtc.ram = slot + nvram_cmos; rtc.ram_size = sizeof rtc.ram_internal;
+    rtc.chip.ram = slot + nvram_cmos; rtc.chip.ram_size = sizeof rtc.chip.ram_internal;
 }
 
 void core::release_machine_nvram() {
     publish_eeprom();
-    if (rtc.ram != rtc.ram_internal) {
-        std::memcpy(rtc.ram_internal, rtc.ram, sizeof rtc.ram_internal);
-        rtc.ram = rtc.ram_internal;
+    if (rtc.chip.ram != rtc.chip.ram_internal) {
+        std::memcpy(rtc.chip.ram_internal, rtc.chip.ram, sizeof rtc.chip.ram_internal);
+        rtc.chip.ram = rtc.chip.ram_internal;
     }
     nvram_record = nullptr;
 }
@@ -462,8 +462,8 @@ i64 seconds_from_civil(const rtc_datetime &t) {
 i64 core::rtc_utc() const {
     // The kernel keeps 2000-2099 in the two-digit year.
     rtc_datetime t{};
-    t.year = static_cast<u16>(2000 + rtc.decode(rtc.ram[9])); t.month = rtc.decode(rtc.ram[8]); t.day = rtc.decode(rtc.ram[7]);
-    t.hour = rtc.hour(); t.minute = rtc.decode(rtc.ram[2]); t.second = rtc.decode(rtc.ram[0]);
+    t.year = static_cast<u16>(2000 + rtc.chip.decode(rtc.chip.ram[9])); t.month = rtc.chip.decode(rtc.chip.ram[8]); t.day = rtc.chip.decode(rtc.chip.ram[7]);
+    t.hour = rtc.chip.hour(); t.minute = rtc.chip.decode(rtc.chip.ram[2]); t.second = rtc.chip.decode(rtc.chip.ram[0]);
     if (t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 || t.hour > 23 || t.minute > 59 || t.second > 59) return -1;
     return seconds_from_civil(t);
 }
@@ -471,11 +471,11 @@ i64 core::rtc_utc() const {
 void core::set_rtc_utc(i64 seconds) {
     const rtc_datetime t = civil_from_seconds(seconds);
     if (t.year < 2000 || t.year > 2099) return;
-    rtc.ram[0] = rtc.encode(t.second); rtc.ram[2] = rtc.encode(t.minute); rtc.set_hour(t.hour);
-    rtc.ram[6] = rtc.encode(t.weekday); // 0 is Sunday: what the kernel itself writes
-    rtc.ram[7] = rtc.encode(t.day); rtc.ram[8] = rtc.encode(t.month); rtc.ram[9] = rtc.encode(t.year % 100);
+    rtc.chip.ram[0] = rtc.chip.encode(t.second); rtc.chip.ram[2] = rtc.chip.encode(t.minute); rtc.chip.set_hour(t.hour);
+    rtc.chip.ram[6] = rtc.chip.encode(t.weekday); // 0 is Sunday: what the kernel itself writes
+    rtc.chip.ram[7] = rtc.chip.encode(t.day); rtc.chip.ram[8] = rtc.chip.encode(t.month); rtc.chip.ram[9] = rtc.chip.encode(t.year % 100);
     // The century in 7Fh, where the kernel reads it with the year and writes it when it sets the clock.
-    rtc.ram[0x7f] = rtc.encode(t.year / 100);
+    rtc.chip.ram[0x7f] = rtc.chip.encode(t.year / 100);
 }
 
 void core::sync_rtc_pio() {
@@ -535,7 +535,7 @@ void core::reset() {
     sio_regs = {};
     uart.reset();
     for (auto &controller : pic) controller.reset();
-    rtc.reset_control(); rtc.uip = false; rtc_clock = {};
+    rtc.reset();
     pit.reset(); pit_observed = {};
     irq_routes = {}; device_irqs.reset();
     for (auto &pin : irq_pins) pin.mux.reset();
@@ -741,10 +741,10 @@ void core::apply_console_options() {
     // The kernel's clock-valid pattern, 55h AAh over CMOS 10h-6Fh and 80h-FFh as the kernel writes it
     // when the dashboard sets the clock; without it the dashboard asks for the time. The century
     // (7Fh), which the kernel reads with the year.
-    if (console_options.time_zone == 1 && rtc.ram && rtc.ram_size >= 256) {
+    if (console_options.time_zone == 1 && rtc.chip.ram && rtc.chip.ram_size >= 256) {
         for (u32 at = 0x10; at < 0x100; ++at)
-            if (at < 0x70 || at >= 0x80) rtc.ram[at] = at & 1 ? 0xaa : 0x55;
-        if (!rtc.ram[0x7f]) rtc.ram[0x7f] = rtc.encode(20);
+            if (at < 0x70 || at >= 0x80) rtc.chip.ram[at] = at & 1 ? 0xaa : 0x55;
+        if (!rtc.chip.ram[0x7f]) rtc.chip.ram[0x7f] = rtc.chip.encode(20);
     }
     console_settings settings = console_options;
     if (settings.video_mode == 4) settings.video_mode = disc_widescreen.load(std::memory_order_relaxed) ? 3 : 1;

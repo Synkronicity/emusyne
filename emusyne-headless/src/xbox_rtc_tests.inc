@@ -53,10 +53,10 @@ int rtc_test() {
     auto b=std::make_unique<XBOX::core>(system_config{});
     const auto bw=[&](u8 index,u8 value){b->write_io(0x70,index,1);b->write_io(0x71,value,1);};
     const auto br=[&](u8 index){b->write_io(0x70,index,1);return b->read_io(0x71,1);};
-    const auto at=[&](u64 ticks){b->master_cycles=ticks;b->cpu.cycles=ticks;b->advance_rtc(ticks);};
+    const auto at=[&](u64 ticks){b->master_cycles=ticks;b->cpu.cycles=ticks;b->rtc.advance(ticks);};
     const auto fresh=[&] {
-        b->reset();b->rtc.reset();b->rtc.ram[6]=7;b->rtc.ram[7]=b->rtc.ram[8]=1;
-        b->rtc.ram[0]=b->rtc.ram[2]=b->rtc.ram[4]=b->rtc.ram[9]=0;
+        b->reset();b->rtc.chip.reset();b->rtc.chip.ram[6]=7;b->rtc.chip.ram[7]=b->rtc.chip.ram[8]=1;
+        b->rtc.chip.ram[0]=b->rtc.chip.ram[2]=b->rtc.chip.ram[4]=b->rtc.chip.ram[9]=0;
         for(u16 port:{0x20,0xa0}) {
             b->write_io(port,0x11,1);b->write_io(port+1,port==0x20?0x30:0x38,1);
             b->write_io(port+1,port==0x20?4:2,1);b->write_io(port+1,1,1);
@@ -69,46 +69,46 @@ int rtc_test() {
         const u32 clocks=rate==1?128:rate==2?256:1u<<(rate-1);
         for(u32 n=1;n<=17;++n) {
             const u64 due=ceil_tick(u64(clocks)*n);
-            check(b->rtc_deadline()==std::min(due,hz*((due-1)/hz+1)),"periodic deadline keeps exact fractional phase");
-            at(due-1);check(!(b->rtc.ram[12]&0x40),"periodic flag not early");
-            at(due);check((b->rtc.ram[12]&0x40) && b->cpu.pin_INTR,"periodic deadline asserts cascade");
+            check(b->rtc.deadline()==std::min(due,hz*((due-1)/hz+1)),"periodic deadline keeps exact fractional phase");
+            at(due-1);check(!(b->rtc.chip.ram[12]&0x40),"periodic flag not early");
+            at(due);check((b->rtc.chip.ram[12]&0x40) && b->cpu.pin_INTR,"periodic deadline asserts cascade");
             check(b->acknowledge_irq()==0x38,"IRQ8 vector");
-            const auto flags=br(12);check((flags&0xc0)==0xc0 && !b->rtc.irq_active(),"guest C read deasserts RTC");
+            const auto flags=br(12);check((flags&0xc0)==0xc0 && !b->rtc.chip.irq_active(),"guest C read deasserts RTC");
             b->write_io(0xa0,0x20,1);b->write_io(0x20,0x20,1);
             check(!b->cpu.pin_INTR,"EOIs do not retrigger cleared RTC");
         }
     }
     fresh();at(ceil_tick(32760)-1);check(!(br(10)&0x80),"UIP before warning window");
-    at(ceil_tick(32760));check((br(10)&0x80) && !b->rtc.ram[0],"UIP warns before calendar transfer");
-    at(hz);check(!(br(10)&0x80) && b->rtc.ram[0]==1 && (br(12)&0x10),"one-second update");
-    fresh();at(ceil_tick(32));check((b->rtc.ram[12]&0x40) && !b->cpu.pin_INTR,"masked PF still latches");
+    at(ceil_tick(32760));check((br(10)&0x80) && !b->rtc.chip.ram[0],"UIP warns before calendar transfer");
+    at(hz);check(!(br(10)&0x80) && b->rtc.chip.ram[0]==1 && (br(12)&0x10),"one-second update");
+    fresh();at(ceil_tick(32));check((b->rtc.chip.ram[12]&0x40) && !b->cpu.pin_INTR,"masked PF still latches");
     bw(11,0x42);check(b->cpu.pin_INTR,"enabling latched PF asserts immediately");
-    bw(11,2);check(!b->rtc.irq_active(),"interrupt disable drops RTC output");
-    fresh();bw(10,0x60);at(2*hz);check(!b->rtc.ram[0] && !(br(10)&0x80),"divider reset stops updates");
-    bw(10,0x20);at(2*hz+hz/2-1);check(!b->rtc.ram[0],"divider release first update not early");
-    at(2*hz+hz/2);check(b->rtc.ram[0]==1,"divider release half-second update");
-    bw(11,0x82);at(6*hz);check(b->rtc.ram[0]==1 && !(br(10)&0x80),"SET suspends calendar across time");
-    bw(11,2);at(6*hz+hz/2);check(b->rtc.ram[0]==2,"SET release resumes existing divider phase");
-    fresh();b->write_io(0x70,0x8b,1);check(b->rtc.index==11 && b->rtc_clock.nmi_disabled,"NMI mask is separate from index");
+    bw(11,2);check(!b->rtc.chip.irq_active(),"interrupt disable drops RTC output");
+    fresh();bw(10,0x60);at(2*hz);check(!b->rtc.chip.ram[0] && !(br(10)&0x80),"divider reset stops updates");
+    bw(10,0x20);at(2*hz+hz/2-1);check(!b->rtc.chip.ram[0],"divider release first update not early");
+    at(2*hz+hz/2);check(b->rtc.chip.ram[0]==1,"divider release half-second update");
+    bw(11,0x82);at(6*hz);check(b->rtc.chip.ram[0]==1 && !(br(10)&0x80),"SET suspends calendar across time");
+    bw(11,2);at(6*hz+hz/2);check(b->rtc.chip.ram[0]==2,"SET release resumes existing divider phase");
+    fresh();b->write_io(0x70,0x8b,1);check(b->rtc.chip.index==11 && b->rtc.clock.nmi_disabled,"NMI mask is separate from index");
     bw(0x40,0xa5);b->reset();check(br(0x40)==0xa5,"board reset retains CMOS bytes");
     for(u8 value:{0x03,0x0a}) {
-        fresh();bw(11,value);check(b->stopped.valid && b->rtc.ram[11]==2,"unsupported DSE/SQWE stops before mutation");
+        fresh();bw(11,value);check(b->stopped.valid && b->rtc.chip.ram[11]==2,"unsupported DSE/SQWE stops before mutation");
     }
-    fresh();b->write_io(0x70,10,2);check(b->stopped.valid && b->rtc.index==0,"unsupported wide index write");
+    fresh();b->write_io(0x70,10,2);check(b->stopped.valid && b->rtc.chip.index==0,"unsupported wide index write");
     fresh();b->read_io(0x70,1);check(b->stopped.valid,"unverified chipset index read stops");
     fresh();b->write_io(0x72,0x10,1);b->write_io(0x73,0xa5,1);
-    check(!b->stopped.valid && b->rtc.index==0x10 && br(0x10)==0xa5,"72/73 pair aliases the CMOS index/data registers");
+    check(!b->stopped.valid && b->rtc.chip.index==0x10 && br(0x10)==0xa5,"72/73 pair aliases the CMOS index/data registers");
     b->write_io(0x70,0x10,1);check(b->read_io(0x73,1)==0xa5,"reads through either data port share CMOS bytes");
     // The kernel writes and checks its clock-valid pattern (55h/AAh over 10h-6Fh and 80h-FFh) by
     // index through 72h, all eight bits, and data through 71h: 8Bh is a CMOS byte, not register B.
     fresh();b->write_io(0x70,0x0b,1);b->write_io(0x72,0x8b,1);b->write_io(0x71,0x55,1);
-    check(!b->stopped.valid && b->rtc.index==0x8b && b->rtc.ram[0x8b]==0x55 && b->rtc.ram[11]==2,"72h selects any of the 256 bytes");
-    check(b->read_io(0x71,1)==0x55 && !b->rtc_clock.nmi_disabled,"71h reads it back; 72h leaves the NMI mask");
+    check(!b->stopped.valid && b->rtc.chip.index==0x8b && b->rtc.chip.ram[0x8b]==0x55 && b->rtc.chip.ram[11]==2,"72h selects any of the 256 bytes");
+    check(b->read_io(0x71,1)==0x55 && !b->rtc.clock.nmi_disabled,"71h reads it back; 72h leaves the NMI mask");
     b->write_io(0x72,0x0b,1);check(b->read_io(0x71,1)==2,"72h below 80h reaches the registers");
     // Setting the clock sets the century in 7Fh too, BCD like the rest: 2026-10-10 14:25:40 UTC.
-    fresh();b->rtc.ram[0x7f]=0;
-    check(b->set_current_rtc_epoch(1791642340) && b->rtc.ram[9]==0x26 && b->rtc.ram[8]==0x10 &&
-          b->rtc.ram[7]==0x10 && b->rtc.ram[4]==0x14 && b->rtc.ram[0x7f]==0x20,"setting the clock writes the century");
+    fresh();b->rtc.chip.ram[0x7f]=0;
+    check(b->set_current_rtc_epoch(1791642340) && b->rtc.chip.ram[9]==0x26 && b->rtc.chip.ram[8]==0x10 &&
+          b->rtc.chip.ram[7]==0x10 && b->rtc.chip.ram[4]==0x14 && b->rtc.chip.ram[0x7f]==0x20,"setting the clock writes the century");
     std::printf("Xbox/shared RTC checks=%u failures=%u\n",checks,failures);
     return failures?1:0;
 }
@@ -133,7 +133,7 @@ int rtc_payload(void *ptr) {
     const auto initial=cpu.regs;const auto segments=std::to_array(cpu.segd);
     const auto check=[&](bool ok,const char *label) {
         ++t.checks;if(!ok){++t.failures;std::printf("RTC CPU FAIL: %s eip=%x clock=%llu due=%llu\n",
-            label,cpu.regs.EIP,(unsigned long long)b.master_cycles,(unsigned long long)b.rtc_deadline());}return ok;
+            label,cpu.regs.EIP,(unsigned long long)b.master_cycles,(unsigned long long)b.rtc.deadline());}return ok;
     };
     for(bool halted:{false,true}) {
         cpu.regs=initial;std::copy(segments.begin(),segments.end(),cpu.segd);
@@ -160,7 +160,7 @@ int rtc_payload(void *ptr) {
         if(t.native && !halted && !check(cpu.native_debug().entries_native>before,"native work before IRQ"))return 1;
         b.write_io(0x70,12,1);b.read_io(0x71,1);
         bw(10,0x23);bw(11,0x42);cpu.regs.F.IF=1;
-        const u64 start=b.rtc_clock.epoch;
+        const u64 start=b.rtc.clock.epoch;
         const auto due=[&](u32 n){return start+u64((static_cast<unsigned __int128>(4*n)*XBOX::core::timing_hz+32767)/32768);};
         const u64 target=due(4)+1'400; // the fourth handler's run, under one period
         b.run_cycles(target-b.master_cycles);

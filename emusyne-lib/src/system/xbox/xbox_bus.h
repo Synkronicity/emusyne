@@ -15,7 +15,6 @@
 #include "component/cpu/x86/x86.h"
 #include "component/gpu/nvxx/nvxx.h"
 #include "component/misc/ata/optical_timing.h"
-#include "component/misc/mc146818/mc146818.h"
 #include "component/misc/pic8259/pic8259.h"
 #include "component/misc/pit8254/pit8254.h"
 #include "component/misc/uart8250/uart8250.h"
@@ -31,6 +30,7 @@
 #include "xbox_ht.h"
 #include "xbox_ide.h"
 #include "xbox_net.h"
+#include "xbox_rtc.h"
 #include "xbox_smc.h"
 #include "xbox_titles.h"
 #include "apu/audio_pci.h"
@@ -106,15 +106,12 @@ struct core final : jsm_system {
     static constexpr u64 pit_hz = 1'125'000;
     void advance_pit(u64 now);
     u64 pit_deadline() const;
-    MC146818::core rtc;
-    struct { u64 epoch{}, observed{}, update_due{32768}; bool nmi_disabled{}; } rtc_clock;
+    RTC rtc{this};
     // The CPU counts its own ticks, hundredths of a 733 MHz cycle.
     static constexpr u64 timing_hz = TIMING::split_clock::board_hz;
     static constexpr u64 cpu_tick_hz = 73'300'000'000ull;
     void advance_gpu(u64 now);
     u64 gpu_deadline() const;
-    void advance_rtc(u64 now);
-    u64 rtc_deadline() const;
     void set_irq(u8 irq, bool asserted); // IRQ2 is internal cascade
     u8 acknowledge_irq();
     enum class irq_source : u8 { gpu, usb0, usb1, nic, apu, aci, ide, sci, smbus, count };
@@ -943,9 +940,6 @@ private:
     bool pit_read(u16 port, u8 width, u32 &value);
     bool pit_write(u16 port, u8 width, u8 value);
     void pit_schedule();
-    bool rtc_read(u16 port, u8 width, u32 &value);
-    bool rtc_write(u16 port, u8 width, u8 value);
-    void rtc_schedule();
     bool pic_write(u16 port, u8 width, u8 value);
     bool pic_read(u16 port, u8 width, u32 &value);
     bool legacy_control_write(u16 port, u8 width, u32 value);

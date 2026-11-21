@@ -122,6 +122,7 @@ set(SOURCE_LIST
         "src/system/xbox/gpu/nv2a_memory.cpp"
         "src/system/xbox/xbox_lpc.cpp"
         "src/system/xbox/xbox_acpi.cpp"
+        "src/system/xbox/xbox_rtc.h"
         "src/system/xbox/xbox_rtc.cpp"
         "src/system/xbox/xbox_pit.cpp"
         "src/system/xbox/xbox_smbus.cpp"

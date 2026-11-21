@@ -353,7 +353,7 @@ u32 core::read_io(u16 port, u8 width) {
         if (!pit_read(port, width, value)) fail(access_kind::io_read, port, 0, width);
     }
     else if (port == 0x70 || port == 0x71 || port == 0x72 || port == 0x73) {
-        if (!rtc_read(port, width, value)) fail(access_kind::io_read, port, 0, width);
+        if (!rtc.read(port, width, value)) fail(access_kind::io_read, port, 0, width);
     }
     else if (pm_decodes(port, width)) {
         if (!pm_read(port & 0xff, width, value)) fail(access_kind::io_read, port, 0, width);
@@ -421,7 +421,7 @@ void core::write_io(u16 port, u32 value, u8 width) {
         return;
     }
     if (port == 0x70 || port == 0x71 || port == 0x72 || port == 0x73) {
-        if (!rtc_write(port, width, value)) fail(access_kind::io_write, port, value, width);
+        if (!rtc.write(port, width, value)) fail(access_kind::io_write, port, value, width);
         return;
     }
     if (port == 0x61) {

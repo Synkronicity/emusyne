@@ -231,31 +231,31 @@ int eeprom_test() {
         auto first=std::make_unique<XBOX::core>(system_config{});
         first->eeprom.load(image);
         std::array<u8,256> cmos{};
-        std::copy(first->rtc.ram,first->rtc.ram+256,cmos.begin());
+        std::copy(first->rtc.chip.ram,first->rtc.chip.ram+256,cmos.begin());
         first->nvram_record=record.data();first->bind_machine_nvram();
         check(machine_nvram::stored(record.data())==512 &&
               std::equal(image.begin(),image.end(),machine_nvram::bytes(record.data())) &&
               std::equal(cmos.begin(),cmos.end(),machine_nvram::bytes(record.data())+256),
               "a new NVRAM record takes the loaded EEPROM and the board's CMOS");
-        check(first->rtc.ram==machine_nvram::bytes(record.data())+256,"the CMOS is the record's own bytes");
-        first->rtc.ram[0x20]=0x5a;
+        check(first->rtc.chip.ram==machine_nvram::bytes(record.data())+256,"the CMOS is the record's own bytes");
+        first->rtc.chip.ram[0x20]=0x5a;
         first->eeprom.bytes[0x70]^=0xff;first->eeprom.dirty=true;first->publish_eeprom();
         check(machine_nvram::bytes(record.data())[0x70]==u8(image[0x70]^0xff) &&
               machine_nvram::bytes(record.data())[256+0x20]==0x5a,"EEPROM and CMOS writes reach the record");
         first->release_machine_nvram();
-        check(!first->nvram_record && first->rtc.ram==first->rtc.ram_internal && first->rtc.ram_internal[0x20]==0x5a,
+        check(!first->nvram_record && first->rtc.chip.ram==first->rtc.chip.ram_internal && first->rtc.chip.ram_internal[0x20]==0x5a,
               "released, the board keeps the CMOS it had");
         first.reset();
         auto second=std::make_unique<XBOX::core>(system_config{});
         second->eeprom.load(XBOX::default_eeprom());
         second->nvram_record=record.data();second->bind_machine_nvram();
         check(second->eeprom.bytes[0x70]==u8(image[0x70]^0xff) && std::equal(image.begin()+0x71,image.end(),second->eeprom.bytes.begin()+0x71) &&
-              second->rtc.ram[0x20]==0x5a,"a kept record's EEPROM and CMOS win over the firmware folder's");
+              second->rtc.chip.ram[0x20]==0x5a,"a kept record's EEPROM and CMOS win over the firmware folder's");
         second->release_machine_nvram();
         std::array<u8,machine_nvram::file_bytes> unloaded{};
         auto none=std::make_unique<XBOX::core>(system_config{});
         none->nvram_record=unloaded.data();none->bind_machine_nvram();
-        check(!machine_nvram::stored(unloaded.data()) && none->rtc.ram==none->rtc.ram_internal,
+        check(!machine_nvram::stored(unloaded.data()) && none->rtc.chip.ram==none->rtc.chip.ram_internal,
               "with no EEPROM loaded, a new record stays empty");
         none->release_machine_nvram();
     }
