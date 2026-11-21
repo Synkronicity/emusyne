@@ -186,19 +186,27 @@ private:
     VkDescriptorSet oit_append_set{}, oit_resolve_set{};
     VkBuffer node_buf{}, params_buf{}, pcount_buf{};
     void *node_alloc{}, *params_alloc{}, *pcount_alloc{};
-    VkImage oit_image{}; VkImageView oit_view{}; void *oit_alloc{};
+    VkImage oit_image{};
+    VkImageView oit_view{};
+    void *oit_alloc{};
     VkImageLayout oit_layout{VK_IMAGE_LAYOUT_UNDEFINED};
-    u32 oit_w{}, oit_h{}; u32 oit_nodes{};
+    u32 oit_w{}, oit_h{};
+    u32 oit_nodes{};
     std::unordered_map<u32, VkPipeline> translu_pipes;
     std::unordered_map<u32, VkPipeline> opaque_pipes;
     std::unordered_map<u32, VkSampler> samplers;
 
     VkDescriptorPool desc_pool{};
     std::map<std::pair<VkImageView, VkSampler>, VkDescriptorSet> frame_desc;
-    VkBuffer fog_table_buf{}; void *fog_table_alloc{}; void *fog_table_map{};
+    VkBuffer fog_table_buf{};
+    void *fog_table_alloc{};
+    void *fog_table_map{};
 
     vtex white_tex{};
-    VkBuffer vbuf{}; void *vbuf_alloc{}; void *vbuf_map{}; u32 vbuf_cap{};
+    VkBuffer vbuf{};
+    void *vbuf_alloc{};
+    void *vbuf_map{};
+    u32 vbuf_cap{};
     std::vector<u32> fb_pixels;
 
     struct TexEntry { vtex t; u64 hash; u32 last_frame; DREAMCAST::HOLLY::core::texture_dependency dependency; rtt_view view{}; };
@@ -206,10 +214,13 @@ private:
     u32 frame_counter{};
 
     struct DecodeResult {
-        u64 key = 0; u32 w = 0, h = 0, levels = 0;
+        u64 key = 0;
+        u32 w = 0, h = 0, levels = 0;
         std::vector<u32> px;
         std::vector<std::vector<u32>> mips;
-        u64 hash = 0; DREAMCAST::HOLLY::core::texture_dependency dependency{}; bool ok = false;
+        u64 hash = 0;
+        DREAMCAST::HOLLY::core::texture_dependency dependency{};
+        bool ok = false;
     };
     DecodeResult decode_cpu(const DREAMCAST::HOLLY::texture_source &source, const DREAMCAST::HOLLY::TCW &tcw, const DREAMCAST::HOLLY::TSP_WORD &tsp);
     void prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &s);

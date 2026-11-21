@@ -11,10 +11,14 @@ constexpr size_t rtt_view_cs_bytes = sizeof(rtt_view_cs_spv);
 void dc_renderer::upload_level(VkImage img, u32 level, u32 lw, u32 lh, const u32 *px) {
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(lw) * lh * 4;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    VmaAllocationCreateInfo baci = {}; baci.usage = VMA_MEMORY_USAGE_AUTO;
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo baci = {};
+    baci.usage = VMA_MEMORY_USAGE_AUTO;
     baci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VkBuffer staging{}; VmaAllocation salloc{}; VmaAllocationInfo sinfo{};
+    VkBuffer staging{};
+    VmaAllocation salloc{};
+    VmaAllocationInfo sinfo{};
     if (vmaCreateBuffer(allocator, &bi, &baci, &staging, &salloc, &sinfo) != VK_SUCCESS) return;
     memcpy(sinfo.pMappedData, px, static_cast<size_t>(bytes));
     vmaFlushAllocation(allocator, salloc, 0, bytes);
@@ -23,7 +27,8 @@ void dc_renderer::upload_level(VkImage img, u32 level, u32 lw, u32 lh, const u32
     img_barrier(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT, level);
     VkBufferImageCopy reg = {};
-    reg.bufferRowLength = lw; reg.bufferImageHeight = lh;
+    reg.bufferRowLength = lw;
+    reg.bufferImageHeight = lh;
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
     reg.imageExtent = {lw, lh, 1};
     vkCmdCopyBufferToImage(cb, staging, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
@@ -59,11 +64,17 @@ void dc_renderer::end_upload_batch()
 dc_renderer::vtex dc_renderer::make_texture(u32 w, u32 h, const u32 *px, u32 levels) {
     vtex t{};
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = color_format; ii.extent = {w, h, 1};
-    ii.mipLevels = levels; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
-    ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = color_format;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = levels;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    VmaAllocationCreateInfo aci = {}; aci.usage = VMA_MEMORY_USAGE_AUTO;
+    VmaAllocationCreateInfo aci = {};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
     VmaAllocation a{};
     if (vmaCreateImage(allocator, &ii, &aci, &t.img, &a, nullptr) != VK_SUCCESS) {
         printf("[tex] make_texture vmaCreateImage FAILED w=%u h=%u levels=%u\n", w, h, levels);
@@ -76,23 +87,39 @@ dc_renderer::vtex dc_renderer::make_texture(u32 w, u32 h, const u32 *px, u32 lev
 }
 
 void dc_renderer::destroy_tex(vtex &t) {
-    if (t.view) { vkDestroyImageView(ctx->device, t.view, nullptr); t.view = nullptr; }
-    if (t.img) { vmaDestroyImage(allocator, t.img, static_cast<VmaAllocation>(t.alloc)); t.img = nullptr; t.alloc = nullptr; }
+    if (t.view) {
+        vkDestroyImageView(ctx->device, t.view, nullptr);
+        t.view = nullptr;
+    }
+    if (t.img) {
+        vmaDestroyImage(allocator, t.img, static_cast<VmaAllocation>(t.alloc));
+        t.img = nullptr;
+        t.alloc = nullptr;
+    }
 }
 
 VkImage dc_renderer::get_texture(const DREAMCAST::HOLLY::texture_source &source, const TCW &tcw, const TSP_WORD &tsp, VkImageView &out_view) {
     u64 key = (static_cast<u64>(tcw.normal.u) << 6) | (tsp.u & 0x3F);
     auto it = texcache.find(key);
-    if (it != texcache.end() && it->second.last_frame == frame_counter) { out_view = it->second.t.view; return it->second.t.img; }
+    if (it != texcache.end() && it->second.last_frame == frame_counter) {
+        out_view = it->second.t.view;
+        return it->second.t.img;
+    }
     const bool decoded = it != texcache.end() && !it->second.view.drawing;
     if (decoded && DREAMCAST::HOLLY::texture_version(source, tcw, tsp) == it->second.dependency) {
-        it->second.last_frame = frame_counter; out_view = it->second.t.view; return it->second.t.img;
+        it->second.last_frame = frame_counter;
+        out_view = it->second.t.view;
+        return it->second.t.img;
     }
     u64 hash = DREAMCAST::HOLLY::texture_source_hash(source, tcw, tsp);
     const auto dep = DREAMCAST::HOLLY::texture_version(source, tcw, tsp);
     if (it != texcache.end()) {
-        if (decoded && it->second.hash == hash) { it->second.last_frame = frame_counter; it->second.dependency = dep;
-            out_view = it->second.t.view; return it->second.t.img; }
+        if (decoded && it->second.hash == hash) {
+            it->second.last_frame = frame_counter;
+            it->second.dependency = dep;
+            out_view = it->second.t.view;
+            return it->second.t.img;
+        }
         if (it->second.t.img != white_tex.img) destroy_tex(it->second.t);
     }
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
@@ -146,7 +173,10 @@ dc_renderer::DecodeResult dc_renderer::decode_cpu(const DREAMCAST::HOLLY::textur
 }
 
 void dc_renderer::prewarm_textures(const DREAMCAST::HOLLY::texture_source &source, const snapshot &s) {
-    if (!g_work_pool.active()) { g_work_pool.start_default(); if (!g_work_pool.active()) return; }
+    if (!g_work_pool.active()) {
+        g_work_pool.start_default();
+        if (!g_work_pool.active()) return;
+    }
 #if DC_SUBSYS_TIMING || DC_RENDER_DIAG
     auto _p0 = std::chrono::steady_clock::now();
 #endif
@@ -169,16 +199,27 @@ void dc_renderer::prewarm_textures(const DREAMCAST::HOLLY::texture_source &sourc
     constexpr u64 STAGING_CAP = 64ull << 20;
     begin_upload_batch();
     for (auto &r : results) {
-        if (batch_bytes >= STAGING_CAP) { end_upload_batch(); begin_upload_batch(); }
+        if (batch_bytes >= STAGING_CAP) {
+            end_upload_batch();
+            begin_upload_batch();
+        }
         if (!r.ok) continue;
         auto it = texcache.find(r.key);
         if (it != texcache.end()) {
-            if (!it->second.view.drawing && it->second.hash == r.hash) { it->second.last_frame = frame_counter; it->second.dependency = r.dependency; continue; }
+            if (!it->second.view.drawing && it->second.hash == r.hash) {
+                it->second.last_frame = frame_counter;
+                it->second.dependency = r.dependency;
+                continue;
+            }
             if (it->second.t.img != white_tex.img) destroy_tex(it->second.t);
         }
         vtex t = make_texture(r.w, r.h, r.px.data(), r.levels);
-        if (t.img) { for (u32 L = 1; L < r.levels && (L - 1) < r.mips.size(); L++) { u32 lw = r.w >> L; upload_level(t.img, L, lw, lw, r.mips[L - 1].data()); } }
-        else t = white_tex;
+        if (t.img) {
+            for (u32 L = 1; L < r.levels && (L - 1) < r.mips.size(); L++) {
+                u32 lw = r.w >> L;
+                upload_level(t.img, L, lw, lw, r.mips[L - 1].data());
+            }
+        } else t = white_tex;
         texcache[r.key] = {t, r.hash, frame_counter, r.dependency};
     }
     end_upload_batch();
@@ -193,38 +234,53 @@ VkSampler dc_renderer::get_sampler(const TSP_WORD &tsp, bool mipmapped) {
     u32 lin = tsp.filter_mode != 0 ? 1 : 0, mm = mipmapped ? 1 : 0;
     u32 tri = tsp.filter_mode >= 2 ? 1 : 0;
     u32 key = (tri << 6) | (mm << 5) | (lin << 4) | (cu << 3) | (cv << 2) | (fu << 1) | fv;
-    auto it = samplers.find(key); if (it != samplers.end()) return it->second;
+    auto it = samplers.find(key);
+    if (it != samplers.end()) return it->second;
     auto mode = [](u32 clamp, u32 flip) {
         return clamp ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
              : flip   ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT : VK_SAMPLER_ADDRESS_MODE_REPEAT;
     };
     VkFilter f = lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    si.minFilter = f; si.magFilter = f;
+    si.minFilter = f;
+    si.magFilter = f;
     si.mipmapMode = (tri && mm) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    si.addressModeU = mode(cu, fu); si.addressModeV = mode(cv, fv); si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    si.minLod = 0.0f; si.maxLod = mipmapped ? 1000.0f : 0.0f;
-    VkSampler s{}; vkCreateSampler(ctx->device, &si, nullptr, &s);
+    si.addressModeU = mode(cu, fu);
+    si.addressModeV = mode(cv, fv);
+    si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.minLod = 0.0f;
+    si.maxLod = mipmapped ? 1000.0f : 0.0f;
+    VkSampler s{};
+    vkCreateSampler(ctx->device, &si, nullptr, &s);
     samplers[key] = s ? s : ctx->sampler_nearest;
     return samplers[key];
 }
 
 VkDescriptorSet dc_renderer::tex_descriptor(VkImageView view, VkSampler smp) {
     auto key = std::make_pair(view, smp);
-    auto it = frame_desc.find(key); if (it != frame_desc.end()) return it->second;
+    auto it = frame_desc.find(key);
+    if (it != frame_desc.end()) return it->second;
     VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = desc_pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &dsl_tex;
+    ai.descriptorPool = desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl_tex;
     VkDescriptorSet set{};
     if (vkAllocateDescriptorSets(ctx->device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkDescriptorImageInfo di = {smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorBufferInfo fi = {fog_table_buf, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet w[2] = {};
     w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[0].dstSet = set; w[0].dstBinding = 0; w[0].descriptorCount = 1;
-    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[0].pImageInfo = &di;
+    w[0].dstSet = set;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &di;
     w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w[1].dstSet = set; w[1].dstBinding = 1; w[1].descriptorCount = 1;
-    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[1].pBufferInfo = &fi;
+    w[1].dstSet = set;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[1].pBufferInfo = &fi;
     vkUpdateDescriptorSets(ctx->device, 2, w, 0, nullptr);
     frame_desc[key] = set;
     return set;
@@ -359,9 +415,14 @@ void dc_renderer::make_views() {
         if (vmaCreateBuffer(allocator, &bi, &aci, &texels, &texels_alloc, nullptr) != VK_SUCCESS) continue;
         scratch.emplace_back(texels, texels_alloc);
         VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = color_format; ii.extent = {v->width, v->height, 1};
-        ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
-        ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = color_format;
+        ii.extent = {v->width, v->height, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         vtex t{};
         VmaAllocation image_alloc{};
@@ -370,7 +431,9 @@ void dc_renderer::make_views() {
         t.view = make_view(t.img, color_format, VK_IMAGE_ASPECT_COLOR_BIT);
 
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = view_pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &dsl_view;
+        ai.descriptorPool = view_pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &dsl_view;
         VkDescriptorSet set{};
         vkAllocateDescriptorSets(ctx->device, &ai, &set);
         ++sets;
@@ -378,8 +441,11 @@ void dc_renderer::make_views() {
         VkWriteDescriptorSet writes[3]{};
         for (u32 i = 0; i < 3; ++i) {
             writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[i].dstSet = set; writes[i].dstBinding = i; writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[i].pBufferInfo = &infos[i];
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
         }
         vkUpdateDescriptorSets(ctx->device, 3, writes, 0, nullptr);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_view, 0, 1, &set, 0, nullptr);
@@ -397,7 +463,8 @@ void dc_renderer::make_views() {
         img_barrier(cb, t.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         VkBufferImageCopy region = {};
-        region.bufferRowLength = v->width; region.bufferImageHeight = v->height;
+        region.bufferRowLength = v->width;
+        region.bufferImageHeight = v->height;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {v->width, v->height, 1};
         vkCmdCopyBufferToImage(cb, texels, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);

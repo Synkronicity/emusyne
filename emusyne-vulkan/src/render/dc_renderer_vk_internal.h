@@ -35,10 +35,13 @@ inline void img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspe
                  VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
                  VkAccessFlags src_access, VkAccessFlags dst_access, u32 base_level = 0, u32 levels = 1) {
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.oldLayout = from; b.newLayout = to;
+    b.oldLayout = from;
+    b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = img; b.subresourceRange = {aspect, base_level, levels, 0, 1};
-    b.srcAccessMask = src_access; b.dstAccessMask = dst_access;
+    b.image = img;
+    b.subresourceRange = {aspect, base_level, levels, 0, 1};
+    b.srcAccessMask = src_access;
+    b.dstAccessMask = dst_access;
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
