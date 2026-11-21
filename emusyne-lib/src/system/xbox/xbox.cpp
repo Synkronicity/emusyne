@@ -522,8 +522,8 @@ void core::reset() {
     pull_job_wait(~0u); // TEMP
     {
         apu_lock held(*this);
-        aci_pci = {}; aci.reset(); aci_apu_fed = false; aci_tap_pair = {};
-        surround.age = ~0u; surround.nodes = 0;
+        aci_pci = {}; aci.reset(); apu_host.aci_apu_fed = false; apu_host.aci_tap_pair = {};
+        apu_host.surround.age = ~0u; apu_host.surround.nodes = 0;
         apu_pci = {}; apu.reset();
         rebase_apu_thread();
     }
@@ -600,7 +600,7 @@ void core::run_cycles(u64 count) {
             const bool idle = cpu.halted && !(cpu.pin_INTR && cpu.regs.F.IF) && !cpu.pin_NMI &&
                               !cpu.virtual_block_is_active();
             if (idle) {
-                if (apu_thread.enabled) apu_publish_horizon(dynamic.event_board);
+                if (apu_host.thread.enabled) apu_publish_horizon(dynamic.event_board);
                 const u64 asleep = dynamic.host.counter();
                 dynamic.pacing_wait = true;
                 const jsm::stall::scope timed("halted (the CPU's HLT, the host waits for the event)");
@@ -737,7 +737,7 @@ void core::set_dynamic_pacing(bool paced) {
     apply_fence_policy();
     apu_set_async(!paced && !(test_env("XBOX_APU_ASYNC") && !std::strcmp(test_env("XBOX_APU_ASYNC"), "0")));
     // TEMP: the pull job is uncapped's (start_pull_job).
-    if (host_call && apu_thread.enabled)
+    if (host_call && apu_host.thread.enabled)
         host_call([](void *board) {
             auto &b = *static_cast<core *>(board);
             if (b.dynamic.paced) b.stop_pull_job(); else b.start_pull_job();
@@ -775,7 +775,7 @@ bool core::enter_dynamic_timing(bool paced) {
 }
 
 void core::leave_dynamic_timing() {
-    if (apu_thread.worker.joinable()) {
+    if (apu_host.thread.worker.joinable()) {
         finish_apu_thread_work();
         if (host_call)
             host_call([](void *board) {

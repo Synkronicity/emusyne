@@ -19,7 +19,7 @@ u64 core::device_deadline() const {
 }
 
 void core::advance_devices(u64 now) {
-    if (apu_thread.enabled) serve_apu_thread();
+    if (apu_host.thread.enabled) serve_apu_thread();
     u64 reached = 0;
     while (!stopped.valid) {
         u64 step = std::min(now, device_deadline());
@@ -28,12 +28,12 @@ void core::advance_devices(u64 now) {
         reached = step;
         if (step >= now) break;
     }
-    if (apu_thread.enabled) apu_publish_horizon(now);
+    if (apu_host.thread.enabled) apu_publish_horizon(now);
 }
 
 void core::advance_devices_to(u64 now) {
     if (stopped.valid) return;
-    if (apu_thread.enabled) {
+    if (apu_host.thread.enabled) {
         if (apu.fe_deadline && now >= apu.fe_deadline) {
             apu_state_lock held(*this);
             service_front_end(now);
@@ -198,7 +198,7 @@ bool core::park_wait_loop() {
     dynamic.park_board = board;
     dynamic.last_park_eip = cpu.regs.EIP;
     if (gpu.pull_deferred && !pull_job.on) take_deferred_pull_idle(); // TEMP: credited with the wait, the CPU idle through it
-    if (apu_thread.enabled) apu_publish_horizon(dynamic.event_board);
+    if (apu_host.thread.enabled) apu_publish_horizon(dynamic.event_board);
     const u64 until = counter_at(dynamic.event_board);
     dynamic.pacing_wait = true;
     const volatile bool &woken = dynamic.woken;

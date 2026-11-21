@@ -42,7 +42,7 @@ bool transfer_memory(void *opaque, bool fifo, u32 offset, u8 *bytes, u32 length,
 
 namespace {
 void surround_node(void *opaque, u32 control, u32 base, u32 size, u32 count, u32 offset, const u32 *words, u32 n) {
-    auto &tap = static_cast<core *>(opaque)->surround;
+    auto &tap = static_cast<core *>(opaque)->apu_host.surround;
     const u32 format = (control >> 10) & 7, buffer = (control >> 5) & 15;
     const bool channel = (control & 2) && !(control & 1) && buffer == 14 && format == 6 && size == 0x7ff && count == 32 &&
                        offset == 0 && n == 32;
@@ -66,7 +66,7 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
         for (u32 s = 0; s < sections; ++s) {
             const auto q = [&](u32 n) { return static_cast<f64>(static_cast<i32>(ep.y_rom[rom - 0x800 + s * 5 + n] << 8) >> 8) * (1.0 / 8388608.0); };
             const f64 a1 = 2 * q(0), a2 = q(1), b0 = q(2), b1 = 2 * q(3), b2 = q(4);
-            auto &[x1, x2, y1, y2] = board.surround.filter[channel][s];
+            auto &[x1, x2, y1, y2] = board.apu_host.surround.filter[channel][s];
             for (f64 &x : v) {
                 const f64 y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
                 x2 = x1; x1 = x; y2 = y1; y1 = y; x = y;
@@ -85,7 +85,7 @@ void encoder_input_filters(core &board, std::array<f32, 32 * 6> &frames) {
 // six rings, bases b to b+2800h, make a 5.1 frame set.
 void surround_chain_end(void *opaque) {
     auto &board = *static_cast<core *>(opaque);
-    auto &tap = board.surround;
+    auto &tap = board.apu_host.surround;
     const u32 nodes = tap.nodes; tap.nodes = 0;
     if (nodes != 6) return;
     const u32 first = *std::min_element(tap.base.begin(), tap.base.end());
@@ -106,7 +106,7 @@ void surround_chain_end(void *opaque) {
 }
 
 void core::attach_surround_tap() {
-    surround = {};
+    apu_host.surround = {};
     if (audio_ring && audio_ring->channels == 6) apu.gp.observer = {this, surround_node, surround_chain_end};
     else apu.gp.observer = {};
 }

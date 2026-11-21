@@ -125,7 +125,7 @@ u32 core::read_memory(u32 address, u8 width) {
                 if (stopped.valid) return 0xffffffff;
             }
             if (apu_async()) {
-                if (offset == 0x20010 && width == 4 && apu_thread.native_getter)
+                if (offset == 0x20010 && width == 4 && apu_host.thread.native_getter)
                     cpu.native_device_getter(address, &apu.front_end.count, APU::FE::core::capacity * 4, (APU::FE::core::capacity - 1) * 4);
                 if (apu_read_queued(offset, width, value)) return value;
                 if (!apu_read_needs_no_sync(offset) && apu_stores_with_effects_pending()) apu_sync_stores();
@@ -136,7 +136,7 @@ u32 core::read_memory(u32 address, u8 width) {
             if (!front_end) apu_poll_sync();
             bool known;
             if (apu_access_free(offset, false)) known = apu.read(offset, width, value);
-            else if (apu_thread.lock_mode >= 3 && offset >= 0x30000) { // TEMP XBOX_APU_LOCK=3-5
+            else if (apu_host.thread.lock_mode >= 3 && offset >= 0x30000) { // TEMP XBOX_APU_LOCK=3-5
                 apu_lock held(*this);
                 known = apu.read(offset, width, value);
             } else {

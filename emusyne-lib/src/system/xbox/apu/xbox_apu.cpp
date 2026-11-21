@@ -258,7 +258,7 @@ u64 core::apu_event() const {
 
 u64 core::apu_frame_deadline() const { return frame_deadline(apu); }
 u64 core::apu_deadline() const {
-    u64 due = apu_thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : apu_event();
+    u64 due = apu_host.thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : apu_event();
     if (apu.fe_deadline) due = std::min(due, apu.fe_deadline);
     return due;
 }
@@ -367,7 +367,7 @@ void core::advance_apu_work(u64 now) {
                 apu.sample_counter += static_cast<u32>(samples);
                 // The voices render while the front end runs free or waits on a trap for the
                 // driver; a front end the driver halted, to edit the lists, holds them.
-                if (frame && surround.age < ~0u) ++surround.age;
+                if (frame && apu_host.surround.age < ~0u) ++apu_host.surround.age;
                 bool rendering;
                 {
                     apu_state_lock state(*this);
@@ -375,7 +375,7 @@ void core::advance_apu_work(u64 now) {
                         std::atomic<bool> &on;
                         explicit walk_mark(std::atomic<bool> &w) : on(w) { on.store(true, std::memory_order_seq_cst); }
                         ~walk_mark() { on.store(false, std::memory_order_release); }
-                    } walking(apu_thread.walking);
+                    } walking(apu_host.thread.walking);
                     const u32 method_mode = __atomic_load_n(&apu.front_end.control, __ATOMIC_SEQ_CST) & APU::reg::fe_method_mode;
                     rendering = frame && (method_mode == 0 || method_mode == APU::reg::fe_trapped);
                     if (rendering) {
@@ -430,7 +430,7 @@ bool core::choose_dsp_frame_start() {
 
 bool core::bootstrap_apu() {
     if (!(apu_pci.command & 4)) return true;
-    const u64 now = on_apu_thread() ? apu_thread.service_at : this->now();
+    const u64 now = on_apu_thread() ? apu_host.thread.service_at : this->now();
     for (auto *dsp : {&apu.gp, &apu.ep}) {
         if (!dsp->cpu.bootstrap_pending) continue;
         scratch_reader reader{*this, *dsp};

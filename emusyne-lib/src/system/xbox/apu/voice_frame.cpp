@@ -157,7 +157,7 @@ bool core::process_voice_frame() {
         while (handle != 0xffff) {
             const u32 address = static_cast<u32>(static_cast<u64>(apu.voice_tables[0]) + static_cast<u64>(handle) * 128);
             if (handle >= 256 || seen[handle]) {
-                if (apu_thread.async.load(std::memory_order_relaxed)) { apu_thread.broken_lists++; break; }
+                if (apu_host.thread.async.load(std::memory_order_relaxed)) { apu_host.thread.broken_lists++; break; }
                 apu_fail(access_kind::voice_execution, address, handle, 4); return false;
             }
             seen.set(handle);

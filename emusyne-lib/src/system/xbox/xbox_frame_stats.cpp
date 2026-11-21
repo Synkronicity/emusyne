@@ -49,7 +49,7 @@ work_counts FRAME_STATS::take_work_counts() const {
 #if defined(XBOX_DIAG)
     w.gpu_access_ticks = bus->diagnostics.gpu_access_ticks;
 #endif
-    w.apu_wait_ticks = bus->apu_thread.lock_ticks + bus->apu_thread.sync_ticks;
+    w.apu_wait_ticks = bus->apu_host.thread.lock_ticks + bus->apu_host.thread.sync_ticks;
     w.serve_ns = bus->dynamic.serve_total;
     return w;
 }

@@ -1,0 +1,85 @@
+#pragma once
+#include <array>
+#include <atomic>
+#include <thread>
+#include <vector>
+#include "helpers/int.h"
+#include "../xbox_diagnostics.h"
+
+namespace XBOX::APU {
+struct host_thread {
+    std::atomic<bool> async{};
+    std::atomic<bool> walking{};
+    u64 halt_waits{}, halt_wait_ticks{}, broken_lists{}, fe_syncs{}, fe_sync_ticks{}, fe_sync_gave_up{};
+    u32 fe_deepest{};
+    bool async_at_stop{};
+    bool native_getter{true};
+    struct queued_store { u32 offset{}, value{}; u8 width{}, kind{}; };
+    std::array<queued_store, 256> stores{};
+    u32 store_head{};
+    std::atomic<u32> store_published{}, store_tail{};
+    u32 store_effect_head{};
+    u64 queued_stores{}, store_syncs{}, store_sync_ticks{}, reads_from_queue{};
+    struct hold_t {
+        u64 limit_ms{50}, began{};
+        bool spent{};
+        std::atomic<bool> holding{};
+    } hold;
+    bool enabled{};
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    std::atomic_flag state_lock = ATOMIC_FLAG_INIT;
+    std::atomic<bool> cpu_wants_lock{};
+    // 2: both locks, the CPU's claim on `lock` (cpu_wants_lock) and the poll window. TEMP XBOX_APU_LOCK's other
+    // modes: 0 one unfair lock; 1 that lock made fair, with the poll window; 3, 4, 5 DSP memory under the whole lock
+    // (apu_access_free): all of its accesses, its stores only, its reads only.
+    u32 lock_mode{2};
+    std::atomic<u64> horizon{};
+    std::atomic<u64> done{};
+    u64 service_at{};
+    std::atomic<u64> urgent{}, signal{};
+    std::atomic<u64> epoch{};
+    // Forza's DirectSound tests EP P:0006 for its sentinel on each call, about 85 times
+    // a second.
+    struct { u32 offset{~0u}, value{}; u64 at{}; } recent[4];
+    u32 recent_next{};
+    bool poll_detected{};
+    u64 syncs{}, sync_ticks{}, lock_ticks{}, contended_dsps{};
+    std::atomic<bool> quit{};
+    std::atomic<bool> apu_line{}, aci_line{}, irq_dirty{};
+    struct request_t { u32 physical{}, bytes{}; const void *data{}; bool write{}; };
+    std::atomic<request_t *> request{};
+    request_t request_slot{};
+    std::vector<u8> request_bytes;
+    struct code_store { u32 physical, bytes; };
+    std::array<code_store, 256> code_stores{};
+    std::atomic<u32> code_store_head{}, code_store_tail{};
+    struct { access_kind kind{}; u32 address{}, value{}; u8 width{}; } failure;
+    std::atomic<bool> failed{};
+    void (*wait)(const volatile u64 *word, u64 seen, u32 us){};
+    void (*setup)(){};
+    std::atomic<bool> ready{};
+    bool (*nap)(u64 ticks){};
+    u32 nap_after_us{1000};
+    std::thread worker;
+    u64 steps{}, requests{}, contended{}, naps{};
+    u64 request_kinds[4]{};
+    u64 lost_stores{};
+};
+
+// The 5.1 DirectSound's GP mixes for the encoder DSP: each APU frame the GP sends 32 words of
+// each channel to a ring of its own in scratch memory, one DMA node each, buffer 14, format 6,
+// ring size 7FFh, bases 800h apart, in AC-3 order L C R Ls Rs LFE; the EP reads them back.
+struct surround_tap {
+    std::array<std::array<f32, 32>, 6> words{};
+    std::array<u32, 6> base{};
+    u32 nodes{}, age{~0u};
+    std::array<std::array<std::array<f64, 4>, 4>, 6> filter{};
+};
+
+struct host {
+    host_thread thread;
+    surround_tap surround;
+    bool aci_apu_fed{};
+    struct { i16 left{}; bool have_left{}; } aci_tap_pair;
+};
+}

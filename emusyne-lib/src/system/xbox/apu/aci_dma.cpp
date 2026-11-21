@@ -33,7 +33,7 @@ void output_words(void *opaque, const i16 *samples, u32 count) {
 #endif
         if (!out.have_left) { out.left = samples[n]; out.have_left = true; }
         else {
-            if (t.stream == ACI::core::pcm_out && b.audio_ring && !b.aci_apu_fed && !b.dsps_off)
+            if (t.stream == ACI::core::pcm_out && b.audio_ring && !b.apu_host.aci_apu_fed && !b.dsps_off)
                 b.push_audio(static_cast<f32>(out.left) / 32768.0f, static_cast<f32>(samples[n]) / 32768.0f);
             out.have_left = false;
         }
@@ -59,18 +59,18 @@ bool core::aci_pcm_ring_contains(u32 physical, u32 bytes) const {
 
 void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
     if (!aci_pcm_ring_contains(physical, count)) return;
-    aci_apu_fed = true;
+    apu_host.aci_apu_fed = true;
     if (!audio_ring || dsps_off) return;
     for (u32 n = 0; n + 1 < count; n += 2) {
         const i16 sample = static_cast<i16>(static_cast<u16>(bytes[n]) | static_cast<u16>(bytes[n + 1]) << 8);
-        if (!aci_tap_pair.have_left) { aci_tap_pair.left = sample; aci_tap_pair.have_left = true; continue; }
-        push_audio(static_cast<f32>(aci_tap_pair.left) / 32768.0f, static_cast<f32>(sample) / 32768.0f);
-        aci_tap_pair.have_left = false;
+        if (!apu_host.aci_tap_pair.have_left) { apu_host.aci_tap_pair.left = sample; apu_host.aci_tap_pair.have_left = true; continue; }
+        push_audio(static_cast<f32>(apu_host.aci_tap_pair.left) / 32768.0f, static_cast<f32>(sample) / 32768.0f);
+        apu_host.aci_tap_pair.have_left = false;
     }
 }
 
 bool core::service_aci() {
-    if (!(aci.streams[ACI::core::pcm_out].control & 1)) { aci_apu_fed = false; aci_tap_pair = {}; }
+    if (!(aci.streams[ACI::core::pcm_out].control & 1)) { apu_host.aci_apu_fed = false; apu_host.aci_tap_pair = {}; }
     if ((aci_pci.command & 4) && aci.link.ready()) {
         for (u8 n : {static_cast<u8>(ACI::core::pcm_out), static_cast<u8>(ACI::core::spdif_out)}) {
             transfer context{*this, n};
@@ -85,7 +85,7 @@ bool core::service_aci() {
 }
 
 u64 core::aci_deadline() const {
-    return apu_thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : aci_event();
+    return apu_host.thread.enabled ? static_cast<u64>(std::numeric_limits<i64>::max()) : aci_event();
 }
 
 u64 core::aci_event() const {
