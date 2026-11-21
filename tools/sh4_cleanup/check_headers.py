@@ -17,7 +17,7 @@ PREFIX = 'component/cpu/sh4/'
 HEADERS = (
     'sh4.h', 'registers.h', 'interpreter/decode.h', 'interpreter/opcodes.h',
     'interpreter/run.h', 'cached/block.h', 'cached/lifecycle.h',
-    'cached/build.h', 'memory/access.h', 'memory/mmu.h', 'jit/abi.h',
+    'cached/build.h', 'cached/run.h', 'memory/access.h', 'memory/mmu.h', 'jit/abi.h',
     'jit/emitters.h', 'jit/compiler.h', 'jit/supported.h', 'jit/driver.h', 'jit/async.h', 'diagnostics/profiler.h', 'diagnostics/audits.h',
 )
 

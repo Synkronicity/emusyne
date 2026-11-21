@@ -771,4 +771,5 @@ private:
 #ifndef SH4_NOIMPL
 #include "interpreter/opcodes.h"
 #include "cached/build.h"
+#include "cached/run.h"
 #endif
