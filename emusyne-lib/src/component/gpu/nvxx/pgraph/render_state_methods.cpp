@@ -29,14 +29,14 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         return method_outcome::applied;
     }
     if (method >= 0x0300 && method <= 0x03a0) {
-        auto &rs = pgraph.render_state;
+        auto &render_state = pgraph.render_state;
         switch (method) {
-            case 0x0300: rs.alpha_test_enable = parameter; return method_outcome::applied;
-            case 0x0304: rs.blend_enable = parameter; return method_outcome::applied;
-            case 0x0308: rs.cull_enable = parameter; return method_outcome::applied;
-            case 0x030c: rs.depth_test_enable = parameter; return method_outcome::applied;
-            case 0x0310: rs.dither_enable = parameter; return method_outcome::applied;
-            case 0x032c: rs.stencil_test_enable = parameter; return method_outcome::applied;
+            case 0x0300: render_state.alpha_test_enable = parameter; return method_outcome::applied;
+            case 0x0304: render_state.blend_enable = parameter; return method_outcome::applied;
+            case 0x0308: render_state.cull_enable = parameter; return method_outcome::applied;
+            case 0x030c: render_state.depth_test_enable = parameter; return method_outcome::applied;
+            case 0x0310: render_state.dither_enable = parameter; return method_outcome::applied;
+            case 0x032c: render_state.stencil_test_enable = parameter; return method_outcome::applied;
             case 0x0318: pgraph.raster.point_params_enable = parameter & 1; return method_outcome::applied;
             case 0x031c: pgraph.raster.point_sprite = parameter & 1; return method_outcome::applied;
             case 0x0320: pgraph.raster.line_smooth = parameter & 1; return method_outcome::applied;
@@ -46,26 +46,26 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 pgraph.raster.shade_mode = parameter;
                 return method_outcome::applied;
             case 0x0380: pgraph.raster.line_width = parameter & 0x1ff; return method_outcome::applied;
-            case 0x0330: rs.offset_point = parameter & 1; return method_outcome::applied;
-            case 0x0334: rs.offset_line = parameter & 1; return method_outcome::applied;
-            case 0x0338: rs.offset_fill = parameter & 1; return method_outcome::applied;
+            case 0x0330: render_state.offset_point = parameter & 1; return method_outcome::applied;
+            case 0x0334: render_state.offset_line = parameter & 1; return method_outcome::applied;
+            case 0x0338: render_state.offset_fill = parameter & 1; return method_outcome::applied;
             case 0x034c: pgraph.blend_color = parameter; return method_outcome::applied;
             case 0x0384: pgraph.polygon_offset_factor = parameter; return method_outcome::applied;
             case 0x0388: pgraph.polygon_offset_bias = parameter; return method_outcome::applied;
             case 0x0394: pgraph.clip_min = parameter; return method_outcome::applied;
             case 0x0398: pgraph.clip_max = parameter; return method_outcome::applied;
-            case 0x033c: rs.alpha_func = parameter; return method_outcome::applied;
-            case 0x0340: rs.alpha_ref = parameter; return method_outcome::applied;
-            case 0x0344: rs.blend_sfactor = parameter; return method_outcome::applied;
-            case 0x0348: rs.blend_dfactor = parameter; return method_outcome::applied;
-            case 0x0350: rs.blend_equation = parameter; return method_outcome::applied;
-            case 0x0354: rs.depth_func = parameter; return method_outcome::applied;
-            case 0x0358: rs.color_mask = parameter; return method_outcome::applied;
-            case 0x035c: rs.depth_mask = parameter; return method_outcome::applied;
-            case 0x0360: rs.stencil_write_mask = parameter & 0xff; return method_outcome::applied;
-            case 0x0364: rs.stencil_func = parameter & 7; return method_outcome::applied;
-            case 0x0368: rs.stencil_ref = parameter & 0xff; return method_outcome::applied;
-            case 0x036c: rs.stencil_read_mask = parameter & 0xff; return method_outcome::applied;
+            case 0x033c: render_state.alpha_func = parameter; return method_outcome::applied;
+            case 0x0340: render_state.alpha_ref = parameter; return method_outcome::applied;
+            case 0x0344: render_state.blend_sfactor = parameter; return method_outcome::applied;
+            case 0x0348: render_state.blend_dfactor = parameter; return method_outcome::applied;
+            case 0x0350: render_state.blend_equation = parameter; return method_outcome::applied;
+            case 0x0354: render_state.depth_func = parameter; return method_outcome::applied;
+            case 0x0358: render_state.color_mask = parameter; return method_outcome::applied;
+            case 0x035c: render_state.depth_mask = parameter; return method_outcome::applied;
+            case 0x0360: render_state.stencil_write_mask = parameter & 0xff; return method_outcome::applied;
+            case 0x0364: render_state.stencil_func = parameter & 7; return method_outcome::applied;
+            case 0x0368: render_state.stencil_ref = parameter & 0xff; return method_outcome::applied;
+            case 0x036c: render_state.stencil_read_mask = parameter & 0xff; return method_outcome::applied;
             case 0x0370:
             case 0x0374:
             case 0x0378: {
@@ -80,32 +80,32 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                     case 0x8508: op = 8; break; // DECR (wrap)
                     default: op = 1; break; // KEEP
                 }
-                if (method == 0x0370) rs.stencil_op_fail = op;
-                else if (method == 0x0374) rs.stencil_op_zfail = op;
-                else rs.stencil_op_zpass = op;
+                if (method == 0x0370) render_state.stencil_op_fail = op;
+                else if (method == 0x0374) render_state.stencil_op_zfail = op;
+                else render_state.stencil_op_zpass = op;
                 return method_outcome::applied;
             }
-            case 0x038c: rs.front_polygon_mode = parameter; return method_outcome::applied;
-            case 0x0390: rs.back_polygon_mode = parameter; return method_outcome::applied;
-            case 0x039c: rs.cull_face = parameter; return method_outcome::applied;
-            case 0x03a0: rs.front_face = parameter; return method_outcome::applied;
+            case 0x038c: render_state.front_polygon_mode = parameter; return method_outcome::applied;
+            case 0x0390: render_state.back_polygon_mode = parameter; return method_outcome::applied;
+            case 0x039c: render_state.cull_face = parameter; return method_outcome::applied;
+            case 0x03a0: render_state.front_face = parameter; return method_outcome::applied;
             default: break;
         }
         return method_outcome::not_mine;
     }
     if (method >= 0x0200 && method <= 0x0214) {
-        auto &sf = pgraph.surface;
+        auto &surface = pgraph.surface;
         switch (method) {
-            case 0x0200: sf.clip_x = parameter & 0xffff; sf.clip_w = parameter >> 16; break;
-            case 0x0204: sf.clip_y = parameter & 0xffff; sf.clip_h = parameter >> 16; break;
-            case 0x0208: sf.format = parameter; sf.type = (parameter >> 8) & 0xf; break;
+            case 0x0200: surface.clip_x = parameter & 0xffff; surface.clip_w = parameter >> 16; break;
+            case 0x0204: surface.clip_y = parameter & 0xffff; surface.clip_h = parameter >> 16; break;
+            case 0x0208: surface.format = parameter; surface.type = (parameter >> 8) & 0xf; break;
             case 0x020c:
-                sf.pitch = parameter & 0xffff;
-                sf.zeta_pitch = parameter >> 16;
+                surface.pitch = parameter & 0xffff;
+                surface.zeta_pitch = parameter >> 16;
                 break;
-            case 0x0210: sf.color_offset = parameter; break;
+            case 0x0210: surface.color_offset = parameter; break;
             case 0x0214:
-                sf.zeta_offset = parameter;
+                surface.zeta_offset = parameter;
                 break;
         }
         return method_outcome::applied;
@@ -194,15 +194,15 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         return method_outcome::applied;
     }
     if (method >= 0x1d8c && method <= 0x1d9c) {
-        auto &sf = pgraph.surface;
+        auto &surface = pgraph.surface;
         switch (method) {
-            case 0x1d8c: sf.clear_zstencil = parameter; break;
-            case 0x1d90: sf.clear_color = parameter; break;
+            case 0x1d8c: surface.clear_zstencil = parameter; break;
+            case 0x1d90: surface.clear_color = parameter; break;
             case 0x1d94:
                 // CLEAR_SURFACE executes against the currently bound surface.
-                sf.clear_flags = parameter;
+                surface.clear_flags = parameter;
                 if (host.capture_render_commands) {
-                    graphics::clear_capture_t clear{sf};
+                    graphics::clear_capture_t clear{surface};
                     resolve_surface_addresses(clear.surface_state);
                     note_recorded(clear.surface_state, (parameter & 0xf0) != 0, nullptr, 0, true);
                     host.render_commands.emplace_back(clear);
@@ -210,14 +210,14 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 break;
             case 0x1d98: {
                 const u32 first = parameter & 0xffff, last = parameter >> 16;
-                sf.clear_rect_x = first;
-                sf.clear_rect_w = last >= first ? last - first + 1 : 0;
+                surface.clear_rect_x = first;
+                surface.clear_rect_w = last >= first ? last - first + 1 : 0;
                 break;
             }
             case 0x1d9c: {
                 const u32 first = parameter & 0xffff, last = parameter >> 16;
-                sf.clear_rect_y = first;
-                sf.clear_rect_h = last >= first ? last - first + 1 : 0;
+                surface.clear_rect_y = first;
+                surface.clear_rect_h = last >= first ? last - first + 1 : 0;
                 break;
             }
         }

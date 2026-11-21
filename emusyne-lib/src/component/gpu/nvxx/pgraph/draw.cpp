@@ -33,14 +33,14 @@ u32 vertex_element_bytes(u32 type, u32 size) {
 }
 
 // An immediate vertex takes every attribute's current value as its position completes it.
-void imm_finish(graphics &pg) {
+void imm_finish(graphics &pgraph) {
     std::array<std::array<f32, 4>, 16> v{};
-    for (u32 a = 0; a < 16; ++a) v[a] = pg.imm_given[a] ? pg.imm_value[a] : std::array<f32, 4>{0, 0, 0, 1};
-    if (pg.imm_vertices.size() < (1u << 16)) pg.imm_vertices.push_back(v);
+    for (u32 a = 0; a < 16; ++a) v[a] = pgraph.imm_given[a] ? pgraph.imm_value[a] : std::array<f32, 4>{0, 0, 0, 1};
+    if (pgraph.imm_vertices.size() < (1u << 16)) pgraph.imm_vertices.push_back(v);
 }
 
-void imm_set(graphics &pg, u32 attribute) {
-    pg.imm_given[attribute] = pg.imm_populated[attribute] = true;
+void imm_set(graphics &pgraph, u32 attribute) {
+    pgraph.imm_given[attribute] = pgraph.imm_populated[attribute] = true;
 }
 
 // The NV10-style immediate attribute methods, nv20_3d VERTEX_POS/NOR/COL/COL2/TX0-3/FOG: each form
@@ -62,11 +62,11 @@ constexpr legacy_attribute legacy_attributes[] = {
     {0x1608, 2, 12, legacy_kind::floats}, {0x1610, 1, 12, legacy_kind::shorts}, {0x1620, 4, 12, legacy_kind::floats}, {0x1630, 2, 12, legacy_kind::shorts},
     {0x1698, 1, 5, legacy_kind::floats},
 };
-bool legacy_attribute_method(graphics &pg, u32 method, u32 parameter) {
+bool legacy_attribute_method(graphics &pgraph, u32 method, u32 parameter) {
     for (const auto &form : legacy_attributes) {
         if (method < form.first || method >= form.first + form.words * 4) continue;
         const u32 word = (method - form.first) / 4;
-        auto &value = pg.imm_value[form.attribute];
+        auto &value = pgraph.imm_value[form.attribute];
         if (word == 0) value = {0, 0, 0, 1};
         switch (form.kind) {
             case legacy_kind::floats: std::memcpy(&value[word], &parameter, 4); break;
@@ -82,8 +82,8 @@ bool legacy_attribute_method(graphics &pg, u32 method, u32 parameter) {
         }
         // The 3I position's second word carries z alone.
         if (form.attribute == 0 && form.kind == legacy_kind::shorts && word == 1) value[3] = 1;
-        imm_set(pg, form.attribute);
-        if (form.attribute == 0 && word + 1 == form.words) imm_finish(pg);
+        imm_set(pgraph, form.attribute);
+        if (form.attribute == 0 && word + 1 == form.words) imm_finish(pgraph);
         return true;
     }
     return false;
@@ -93,7 +93,7 @@ bool legacy_attribute_method(graphics &pg, u32 method, u32 parameter) {
 // source leaves out. The rest take one value for every vertex: the attribute's current value, if
 // one was ever given, else (0, 0, 0, 1); it outlasts BEGIN: the OpenGL driver sets the current
 // colour once for the draws after it.
-void lay_out_vertices(const graphics &pg, graphics::draw_capture_t &s, u32 records, const std::array<bool, 16> &supplied) {
+void lay_out_vertices(const graphics &pgraph, graphics::draw_capture_t &s, u32 records, const std::array<bool, 16> &supplied) {
     s.stride = 0;
     for (u32 a = 0; a < 16; ++a) {
         s.constant[a] = {0, 0, 0, 1};
@@ -102,9 +102,9 @@ void lay_out_vertices(const graphics &pg, graphics::draw_capture_t &s, u32 recor
             continue;
         }
         s.slot[a] = -1;
-        if (!pg.imm_given[a]) continue;
+        if (!pgraph.imm_given[a]) continue;
         s.vfmt[a] = (4u << 4) | 2u;
-        s.constant[a] = pg.imm_value[a];
+        s.constant[a] = pgraph.imm_value[a];
     }
     s.records = records;
     s.vertices.assign(static_cast<size_t>(records) * s.stride, {0, 0, 0, 1});
@@ -245,8 +245,8 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
         } else {
             u32 offset = 0, ao[16] = {0}, asz[16] = {0}, acnt[16] = {0};
             for (u32 a = 0; a < 16; ++a) {
-                const auto &va = pgraph.vertex_arrays[a];
-                const u32 type = va.format & 0xf, count = (va.format >> 4) & 0xf;
+                const auto &vertex_array = pgraph.vertex_arrays[a];
+                const u32 type = vertex_array.format & 0xf, count = (vertex_array.format >> 4) & 0xf;
                 if (!count) continue;
                 const u32 size = (type == 0 || type == 4) ? 1 : ((type == 1 || type == 5) ? 2 : 4);
                 offset = (offset + size - 1) & ~(size - 1);
@@ -360,13 +360,13 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
     draw_objects objects(*this);
     u32 nspans = 0;
     for (u32 a = 0; a < 16; ++a) {
-        const auto &va = pgraph.vertex_arrays[a];
-        const u32 type = va.format & 0xf, size = (va.format >> 4) & 0xf, stride = (va.format >> 8) & 0xffffff;
+        const auto &vertex_array = pgraph.vertex_arrays[a];
+        const u32 type = vertex_array.format & 0xf, size = (vertex_array.format >> 4) & 0xf, stride = (vertex_array.format >> 8) & 0xffffff;
         if (!size) continue;
         const u32 element = vertex_element_bytes(type, size);
         // Offset bit 31 picks the DMA object.
-        const u64 start = static_cast<u64>(va.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
-        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, va.offset + low * stride, static_cast<u32>(span)) : nullptr;
+        const u64 start = static_cast<u64>(vertex_array.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
+        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span)) : nullptr;
         if (!base) return false;
         spans[nspans++] = {base, span, a};
     }
@@ -540,15 +540,15 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &s, u32 count, u
     draw_objects objects(*this);
     for (u32 a = 0; a < 16; ++a) {
         if (!supplied[a]) continue;
-        const auto &va = pgraph.vertex_arrays[a];
-        const u32 type = va.format & 0xf, size = (va.format >> 4) & 0xf, stride = (va.format >> 8) & 0xffffff;
+        const auto &vertex_array = pgraph.vertex_arrays[a];
+        const u32 type = vertex_array.format & 0xf, size = (vertex_array.format >> 4) & 0xf, stride = (vertex_array.format >> 8) & 0xffffff;
         const u32 element = vertex_element_bytes(type, size), slot = static_cast<u32>(s.slot[a]);
         // Offset bit 31 picks the DMA object.
-        const u64 start = static_cast<u64>(va.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
-        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, va.offset + low * stride, static_cast<u32>(span)) : nullptr;
+        const u64 start = static_cast<u64>(vertex_array.offset & 0x7fffffffu) + static_cast<u64>(low) * stride, span = static_cast<u64>(high - low) * stride + element;
+        const u8 *base = start + span <= 0x80000000ull ? vertex_bytes(objects, vertex_array.offset + low * stride, static_cast<u32>(span)) : nullptr;
         decode_attribute(type, size, records, s.vertices.data() + slot, s.stride, [&](u32 r) -> const u8 * {
             const u32 index = elements ? distinct[r] : first + r;
-            return base ? base + static_cast<size_t>(index - low) * stride : vertex_bytes(objects, va.offset + index * stride, element);
+            return base ? base + static_cast<size_t>(index - low) * stride : vertex_bytes(objects, vertex_array.offset + index * stride, element);
         });
     }
 }

@@ -223,11 +223,11 @@ void render_source::read_textures(core &gpu, render_batch &batch) {
 }
 
 void render_source::add_display(core &gpu, render_batch &batch) {
-    auto &d = batch.display;
-    d.start = gpu.pcrtc.start & 0x07ffffff;
-    d.geometry = gpu.scanout();
-    d.surface = gpu.pgraph.surface;
-    const scanout_geometry &s = d.geometry;
+    auto &display = batch.display;
+    display.start = gpu.pcrtc.start & 0x07ffffff;
+    display.geometry = gpu.scanout();
+    display.surface = gpu.pgraph.surface;
+    const scanout_geometry &s = display.geometry;
     const u32 bytes = s.bpp / 8;
     if ((s.bpp != 16 && s.bpp != 32) || !s.width || !s.height || s.pitch < s.width * bytes) return;
     const u64 base = gpu.port.backing_address(gpu.port.context, s.start);
@@ -242,7 +242,7 @@ void render_source::add_display(core &gpu, render_batch &batch) {
     display_sent = true;
     display_content = content;
     display_geometry = s;
-    d.memory_changed = true;
-    d.memory.assign(memory + base, memory + base + length);
+    display.memory_changed = true;
+    display.memory.assign(memory + base, memory + base + length);
 }
 }

@@ -53,15 +53,15 @@ bool core::ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine) {
 // handler advances GET and turns PULL0 back on.
 template<bool observed>
 void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
-    auto &f = pfifo.cache;
-    const u32 chid = f.push1 & 0x1f, shift = (subchannel & 7) * 4;
+    auto &cache = pfifo.cache;
+    const u32 chid = cache.push1 & 0x1f, shift = (subchannel & 7) * 4;
     if (chid != graphics_channel) switch_graphics_channel(chid);
     if (method == 0) {
         u32 instance, engine;
         if (ramht_lookup(parameter, chid, instance, engine)) {
-            f.engine = (f.engine & ~(0xfu << shift)) | (engine << shift);
+            cache.engine = (cache.engine & ~(0xfu << shift)) | (engine << shift);
             software_bound = engine ? software_bound & ~(1u << subchannel) : software_bound | (1u << subchannel);
-            f.hash1 = instance >> 4;
+            cache.hash1 = instance >> 4;
             if (!engine) {
                 software_method(subchannel, method, parameter);
                 return;
@@ -72,12 +72,12 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
         return;
     }
     if (method == 0x50) {
-        f.ref = parameter;
+        cache.ref = parameter;
         return;
     }
-    if (method >= 0x100 && (software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf)) {
+    if (method >= 0x100 && (software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) {
         u32 instance, engine;
-        if (method >= 0x180 && method < 0x200 && ramht_lookup(parameter, chid, instance, engine)) f.hash1 = instance >> 4;
+        if (method >= 0x180 && method < 0x200 && ramht_lookup(parameter, chid, instance, engine)) cache.hash1 = instance >> 4;
         software_method(subchannel, method, parameter);
         return;
     }
@@ -88,9 +88,9 @@ void core::puller_method(u32 subchannel, u32 method, u32 parameter) {
 // pushes every index; INLINE_ARRAY, inline vertices; zero NOPs; transform constant uploads.
 u32 core::puller_burst(u32 subchannel, u32 method, bool increments, const u8 *bytes, u32 n) {
     if (pgraph.notify_pending || g2d.pending) return 0;
-    const auto &f = pfifo.cache;
+    const auto &cache = pfifo.cache;
     const u32 shift = (subchannel & 7) * 4;
-    if ((f.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf))) return 0;
+    if ((cache.push1 & 0x1f) != graphics_channel || ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf))) return 0;
     const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     if (!cls || is_2d_class(cls)) return 0;
     const auto word = [bytes](u32 i) {
@@ -183,11 +183,11 @@ struct stop2d_census_t {
 
 // TEMP: what a job off the CPU's thread may do. Stops are counted by reason.
 bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
-    const auto &f = pfifo.cache;
+    const auto &cache = pfifo.cache;
     const u32 shift = (subchannel & 7) * 4, cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
     u32 why = 0;
-    if ((f.push1 & 0x1f) != graphics_channel) why = 1;
-    else if ((software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf)) why = 2;
+    if ((cache.push1 & 0x1f) != graphics_channel) why = 1;
+    else if ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) why = 2;
     else if (pgraph.notify_pending || g2d.pending) why = 3;
     else if (!cls || is_2d_class(cls)) why = 4;
     else switch (method) {
@@ -242,12 +242,12 @@ bool core::flip_stall_holds(u32 subchannel) {
 // A NOTIFY that interrupts: PGRAPH stops for the driver's handler. A double-buffering driver
 // draws its next frame only once its flip has happened.
 bool core::renderer_holds(u32 subchannel, u32 method) {
-    auto &f = pfifo.cache;
+    auto &cache = pfifo.cache;
     if (method != 0x50) {
         if (method < 0x100) return false;
-        const u32 chid = f.push1 & 0x1f, shift = (subchannel & 7) * 4;
+        const u32 chid = cache.push1 & 0x1f, shift = (subchannel & 7) * 4;
         if (chid != graphics_channel) switch_graphics_channel(chid);
-        if ((software_bound & (1u << subchannel)) && !((f.engine >> shift) & 0xf)) return false;
+        if ((software_bound & (1u << subchannel)) && !((cache.engine >> shift) & 0xf)) return false;
         const u32 cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
         if (is_2d_class(cls) ? !waits_for_renderer_2d(subchannel, cls, method)
                             : !(method == 0x110 && port.wait_for_idle_holds) &&
@@ -275,21 +275,21 @@ bool core::renderer_holds(u32 subchannel, u32 method) {
 }
 
 void core::software_method(u32 subchannel, u32 method, u32 parameter) {
-    auto &f = pfifo.cache;
-    const u32 slot = (f.get & 0x3fc) >> 2;
-    f.cache_method[slot] = ((subchannel & 7) << 13) | (method & 0x1ffc);
-    f.cache_data[slot] = parameter;
-    f.put = (f.get + 4) & 0x3fc;
-    f.pull0 |= 0x100; // stopped on a software method
+    auto &cache = pfifo.cache;
+    const u32 slot = (cache.get & 0x3fc) >> 2;
+    cache.cache_method[slot] = ((subchannel & 7) << 13) | (method & 0x1ffc);
+    cache.cache_data[slot] = parameter;
+    cache.put = (cache.get + 4) & 0x3fc;
+    cache.pull0 |= 0x100; // stopped on a software method
     pfifo.pending |= 1; // CACHE_ERROR
 }
 
 bool core::pull_continues(u32 instance) const {
-    const auto &f = pfifo.cache;
-    return (f.caches & 1) && (f.push0 & 1) && (f.dma_push & 1) && !(f.dma_push & 0x1000) && !(f.dma_state & 0xe0000000u) &&
-           !(f.status & 0x10) && !(f.pull0 & 0x100) && pgraph.accepting() && !pfifo.requested &&
-           (f.dma_ctl & f.dma_ctl_valid) && ((f.dma_instance & 0xffffu) << 4) == instance && push_view.valid &&
-           push_view.instance == instance && push_view.ctl == f.dma_ctl;
+    const auto &cache = pfifo.cache;
+    return (cache.caches & 1) && (cache.push0 & 1) && (cache.dma_push & 1) && !(cache.dma_push & 0x1000) && !(cache.dma_state & 0xe0000000u) &&
+           !(cache.status & 0x10) && !(cache.pull0 & 0x100) && pgraph.accepting() && !pfifo.requested &&
+           (cache.dma_ctl & cache.dma_ctl_valid) && ((cache.dma_instance & 0xffffu) << 4) == instance && push_view.valid &&
+           push_view.instance == instance && push_view.ctl == cache.dma_ctl;
 }
 
 // TEMP XBOX_LONG_JOB_MS: words the pull job moved this run, by class and method, for a long job's report.
@@ -337,19 +337,19 @@ void core::pfifo_pull_with() {
         }
     } feed{*this};
     struct done_pulling { bool &flag; ~done_pulling() { flag = false; } } guard{pulling};
-    auto &f = pfifo.cache;
+    auto &cache = pfifo.cache;
     // The hardware puller runs continuously.
     for (u32 n = 0; n < 0x400000; ++n) {
         if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { // TEMP
             ++pull_job_stops[15];
             return;
         }
-        if (!(f.caches & 1)) return; // CACHE1 admitted
-        if (!(f.push0 & 1)) return;
-        if (!(f.dma_push & 1) || (f.dma_push & 0x1000)) return; // access and unread status
-        if (f.dma_state & 0xe0000000u) return; // latched error stops dispatch
-        if (f.status & 0x10) return; // driver commanded stall
-        if (f.pull0 & 0x100) return; // a software method awaits the driver
+        if (!(cache.caches & 1)) return; // CACHE1 admitted
+        if (!(cache.push0 & 1)) return;
+        if (!(cache.dma_push & 1) || (cache.dma_push & 0x1000)) return; // access and unread status
+        if (cache.dma_state & 0xe0000000u) return; // latched error stops dispatch
+        if (cache.status & 0x10) return; // driver commanded stall
+        if (cache.pull0 & 0x100) return; // a software method awaits the driver
         if (!pgraph.accepting()) { // PGRAPH holds for its driver (TEMP count)
             if (on_pull_job) ++pull_job_stops[0];
             return;
@@ -359,7 +359,7 @@ void core::pfifo_pull_with() {
             return;
         }
         if (!pfifo.held && pfifo.requested && switch_to_requested_channel()) continue;
-        u32 get = f.dma_get, put = f.dma_put;
+        u32 get = cache.dma_get, put = cache.dma_put;
         if (get == put) {
             pfifo.held = false;
             if (push_ring.outside) push_ring_back(get);
@@ -370,16 +370,16 @@ void core::pfifo_pull_with() {
             if (switch_to_requested_channel() || resume_unfinished_channel()) continue;
             return;
         }
-        const u32 instance = (f.dma_instance & 0xffffu) << 4;
+        const u32 instance = (cache.dma_instance & 0xffffu) << 4;
         load_dma_cache();
         // The pushbuffer lies wherever its DMA object says: local memory, or system memory the
         // board reaches over PCI or AGP. CACHE1 keeps the object until DMA_INSTANCE or DMA_CTL
         // changes, and the page a word lies in like its TLB.
         auto &view = push_view;
-        if (!view.valid || view.instance != instance || view.ctl != f.dma_ctl) {
+        if (!view.valid || view.instance != instance || view.ctl != cache.dma_ctl) {
             view.object = dma_decode(instance);
             view.instance = instance;
-            view.ctl = f.dma_ctl;
+            view.ctl = cache.dma_ctl;
             view.page = ~0u;
             view.valid = true;
         }
@@ -421,16 +421,16 @@ void core::pfifo_pull_with() {
         }
         std::memcpy(&word, bytes, 4);
         const u32 advance = (get + 4 > limit) ? 0 : get + 4;
-        const u32 count = (f.dma_state >> 18) & 0x7ff;
+        const u32 count = (cache.dma_state >> 18) & 0x7ff;
         if (count) {
             // Data words of an open method passage. The 3D object's FLIP_STALL holds here, the word
             // unread, until the vblank handler's INCREMENT moves READ past WRITE.
-            u32 subchannel = (f.dma_state >> 13) & 7;
+            u32 subchannel = (cache.dma_state >> 13) & 7;
             u32 offset = position & 0xfffu;
             for (;;) {
-                const u32 left = (f.dma_state >> 18) & 0x7ff;
-                const bool increments = (f.dma_state & 1) == 0;
-                const u32 method = f.dma_state & 0x1ffc;
+                const u32 left = (cache.dma_state >> 18) & 0x7ff;
+                const bool increments = (cache.dma_state & 1) == 0;
+                const u32 method = cache.dma_state & 0x1ffc;
                 if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { // TEMP
                     ++pull_job_stops[15];
                     return;
@@ -449,7 +449,7 @@ void core::pfifo_pull_with() {
                     return;
                 }
                 u32 taken = 0;
-                if (f.dcount && left > 1) {
+                if (cache.dcount && left > 1) {
                     u32 n = std::min(left, (0x1000u - offset) / 4);
                     n = std::min<u32>(n, static_cast<u32>((static_cast<u64>(limit) + 1 - get) / 4));
                     if (put > get) n = std::min(n, (put - get) / 4);
@@ -458,11 +458,11 @@ void core::pfifo_pull_with() {
                         if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken); // TEMP
                         get += taken * 4;
                         if (get > limit) get = 0;
-                        f.dcount += taken;
-                        if (increments) f.dma_state = (f.dma_state & ~0x1ffcu) | ((method + taken * 4) & 0x1ffcu);
-                        f.dma_state = (f.dma_state & ~0x1ffc0000u) | ((left - taken) << 18);
-                        f.dma_get = get;
-                        f.status &= ~0x10u;
+                        cache.dcount += taken;
+                        if (increments) cache.dma_state = (cache.dma_state & ~0x1ffcu) | ((method + taken * 4) & 0x1ffcu);
+                        cache.dma_state = (cache.dma_state & ~0x1ffc0000u) | ((left - taken) << 18);
+                        cache.dma_get = get;
+                        cache.status &= ~0x10u;
                         offset += taken * 4;
                     }
                 }
@@ -470,7 +470,7 @@ void core::pfifo_pull_with() {
                     if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, 1); // TEMP
                     get = (get + 4 > limit) ? 0 : get + 4;
                     if ((method == 0x17fc || method == 0x1800 || method == 0x1808) && !observed &&
-                       !pgraph.notify_pending && !g2d.pending && (f.push1 & 0x1f) == graphics_channel &&
+                       !pgraph.notify_pending && !g2d.pending && (cache.push1 & 0x1f) == graphics_channel &&
                        !(software_bound & (1u << subchannel))) {
                         const u32 cls = pgraph.context_cache[subchannel][0] & 0xfff;
                         if (cls && !is_2d_class(cls)) {
@@ -483,72 +483,72 @@ void core::pfifo_pull_with() {
                     }
                     puller_method<observed>(subchannel, method, word);
                     consumed:
-                    ++f.dcount;
-                    if (increments) f.dma_state = (f.dma_state & ~0x1ffcu) | ((method + 4) & 0x1ffcu);
-                    f.dma_state = (f.dma_state & ~0x1ffc0000u) | ((left - 1) << 18);
-                    f.dma_get = get;
-                    f.status &= ~0x10u;
+                    ++cache.dcount;
+                    if (increments) cache.dma_state = (cache.dma_state & ~0x1ffcu) | ((method + 4) & 0x1ffcu);
+                    cache.dma_state = (cache.dma_state & ~0x1ffc0000u) | ((left - 1) << 18);
+                    cache.dma_get = get;
+                    cache.status &= ~0x10u;
                     offset += 4;
                 }
-                put = f.dma_put;
+                put = cache.dma_put;
                 if (!clean_page || !get || offset > 0xffcu || get == put || put > limit ||
                    !pull_continues(instance) || view.clean_generation != host.pending_generation) break;
                 std::memcpy(&word, view.page_bytes + offset, 4);
-                if ((f.dma_state >> 18) & 0x7ff) continue;
+                if ((cache.dma_state >> 18) & 0x7ff) continue;
                 const u32 kind = word & 0xe0030003u, words = (word >> 18) & 0x7ff;
                 const u32 first = (get + 4 > limit) ? 0 : get + 4;
                 if ((kind != 0 && kind != 0x40000000u) || !words || !first || first == put || limit - first < 3 ||
                    offset + 4 > 0xffcu) break;
                 get = first;
-                f.dma_state = (f.dma_state & ~0x1ffcffffu) | (kind ? 1u : 0u)
+                cache.dma_state = (cache.dma_state & ~0x1ffcffffu) | (kind ? 1u : 0u)
                           | ((word & 0x1fff) & ~3u) | (((word >> 13) & 7) << 13) | (words << 18);
-                f.dcount = 0;
-                f.dma_get = get;
-                f.status &= ~0x10u;
-                subchannel = (f.dma_state >> 13) & 7;
+                cache.dcount = 0;
+                cache.dma_get = get;
+                cache.status &= ~0x10u;
+                subchannel = (cache.dma_state >> 13) & 7;
                 offset += 4;
                 std::memcpy(&word, view.page_bytes + offset, 4);
             }
             continue;
         } else if ((word & 0xe0000003u) == 0x20000000u) {
             // Old JUMP form.
-            f.jmp_shadow = get + 4;
+            cache.jmp_shadow = get + 4;
             get = word & 0x1fffffffu;
-            note_push_jump(f.jmp_shadow - 4, get);
+            note_push_jump(cache.jmp_shadow - 4, get);
         } else if ((word & 3u) == 1) {
-            f.jmp_shadow = get + 4;
+            cache.jmp_shadow = get + 4;
             get = word & ~3u;
-            note_push_jump(f.jmp_shadow - 4, get);
+            note_push_jump(cache.jmp_shadow - 4, get);
         } else if ((word & 3u) == 2) {
-            if (f.subroutine & 1) {
+            if (cache.subroutine & 1) {
                 stall_pusher(1u << 29, get, word);
                 return;
             }
-            f.subroutine = get + 4;
-            f.subroutine |= 1;
+            cache.subroutine = get + 4;
+            cache.subroutine |= 1;
             if (!push_ring.outside) {
                 push_ring.call_left = true;
                 push_ring_left(get);
             }
             get = word & ~3u;
         } else if (word == 0x00020000u) {
-            if (!(f.subroutine & 1)) {
+            if (!(cache.subroutine & 1)) {
                 stall_pusher(3u << 29, get, word);
                 return;
             }
-            get = f.subroutine & ~3u;
-            f.subroutine = 0;
+            get = cache.subroutine & ~3u;
+            cache.subroutine = 0;
             if (push_ring.call_left) push_ring_back(get);
         } else if ((word & 0xe0030003u) == 0) {
             get = advance;
-            f.dma_state = (f.dma_state & ~0x1ffcffffu)
+            cache.dma_state = (cache.dma_state & ~0x1ffcffffu)
                       | ((word & 0x1fff) & ~3u) | (((word >> 13) & 7) << 13) | (((word >> 18) & 0x7ff) << 18);
-            f.dcount = 0;
+            cache.dcount = 0;
         } else if ((word & 0xe0030003u) == 0x40000000u) {
             get = advance;
-            f.dma_state = (f.dma_state & ~0x1ffcffffu) | 1u
+            cache.dma_state = (cache.dma_state & ~0x1ffcffffu) | 1u
                       | ((word & 0x1fff) & ~3u) | (((word >> 13) & 7) << 13) | (((word >> 18) & 0x7ff) << 18);
-            f.dcount = 0;
+            cache.dcount = 0;
         } else {
             if (port.command_fault)
                 port.command_fault(port.context, {instance, instance_dword(instance), limit, instance_dword(instance + 8),
@@ -556,9 +556,9 @@ void core::pfifo_pull_with() {
             stall_pusher(4u << 29, get, word);
             return;
         }
-        f.dma_get = get;
+        cache.dma_get = get;
         // A consumed word clears the low-mark hold.
-        f.status &= ~0x10u;
+        cache.status &= ~0x10u;
     }
 }
 }

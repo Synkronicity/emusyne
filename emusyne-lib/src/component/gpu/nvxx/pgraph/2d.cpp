@@ -353,26 +353,26 @@ bool gdi_rectangle(core &gpu, const object_2d &gdi, s32 x, s32 y, s32 w, s32 h, 
 // rows not padded. It is drawn from (x, y), and anything beyond out_w x out_h is dropped.
 enum class stream : u32 { none, ifc, iifc, sifc, texup, gdi_c, gdi_e };
 struct upload { s32 x, y; u32 in_w, in_h, out_w, out_h; };
-upload geometry(const object_2d &o, stream kind) {
+upload geometry(const object_2d &object, stream kind) {
     u32 point, in, out;
     switch (kind) {
         case stream::ifc:
-            point = o.method[IFC_POINT >> 2], in = o.method[IFC_SIZE_IN >> 2], out = o.method[IFC_SIZE_OUT >> 2];
+            point = object.method[IFC_POINT >> 2], in = object.method[IFC_SIZE_IN >> 2], out = object.method[IFC_SIZE_OUT >> 2];
             break;
         case stream::iifc:
-            point = o.method[IIFC_POINT >> 2], in = o.method[IIFC_SIZE_IN >> 2], out = o.method[IIFC_SIZE_OUT >> 2];
+            point = object.method[IIFC_POINT >> 2], in = object.method[IIFC_SIZE_IN >> 2], out = object.method[IIFC_SIZE_OUT >> 2];
             break;
         case stream::texup:
-            point = o.method[TEXUP_POINT >> 2], in = out = o.method[TEXUP_SIZE >> 2];
+            point = object.method[TEXUP_POINT >> 2], in = out = object.method[TEXUP_SIZE >> 2];
             break;
         case stream::sifc:
-            point = 0, in = out = o.method[SIFC_SIZE_IN >> 2];
+            point = 0, in = out = object.method[SIFC_SIZE_IN >> 2];
             break;
         case stream::gdi_c:
-            point = o.method[GDI_POINT_C >> 2], in = out = o.method[GDI_SIZE_C >> 2];
+            point = object.method[GDI_POINT_C >> 2], in = out = object.method[GDI_SIZE_C >> 2];
             break;
         default:
-            point = o.method[GDI_POINT_E >> 2], in = o.method[GDI_SIZE_IN_E >> 2], out = o.method[GDI_SIZE_OUT_E >> 2];
+            point = object.method[GDI_POINT_E >> 2], in = object.method[GDI_SIZE_IN_E >> 2], out = object.method[GDI_SIZE_OUT_E >> 2];
             break;
     }
     return {static_cast<s16>(point), static_cast<s16>(point >> 16), in & 0xffff, in >> 16, out & 0xffff, out >> 16};
@@ -385,60 +385,60 @@ void read_row(core &gpu, const dma_object &dma, u32 offset, s32 pitch, u32 bytes
 
 // IIFC's colour table: 16 or 256 entries in COLOR_FORMAT, four bytes for the 32-bit formats, two
 // otherwise, from LUT_OFFSET of the DMA_LUT object.
-void load_palette(core &gpu, object_2d &o) {
-    const u32 entries = o.method[IIFC_INDEX_FORMAT >> 2] == 1 ? 16 : 256;
-    const u32 bytes = colour_bytes(ifc_colour(o.method[IIFC_COLOR_FORMAT >> 2]));
-    o.palette.assign(256, 0);
-    const u32 dma = o.method[IIFC_DMA_LUT >> 2];
+void load_palette(core &gpu, object_2d &object) {
+    const u32 entries = object.method[IIFC_INDEX_FORMAT >> 2] == 1 ? 16 : 256;
+    const u32 bytes = colour_bytes(ifc_colour(object.method[IIFC_COLOR_FORMAT >> 2]));
+    object.palette.assign(256, 0);
+    const u32 dma = object.method[IIFC_DMA_LUT >> 2];
     if (!dma) return;
     std::vector<u32> values(entries);
     std::vector<u8> readable(entries);
-    read_row(gpu, gpu.dma_decode(dma), o.method[IIFC_LUT_OFFSET >> 2], 0, bytes, 0, 0, entries, values.data(),
+    read_row(gpu, gpu.dma_decode(dma), object.method[IIFC_LUT_OFFSET >> 2], 0, bytes, 0, 0, entries, values.data(),
              readable.data());
     for (u32 i = 0; i < entries; ++i)
-        if (readable[i]) o.palette[i] = values[i];
+        if (readable[i]) object.palette[i] = values[i];
 }
 
-void begin_upload(core &gpu, object_2d &o, stream kind) {
-    const upload u = geometry(o, kind);
-    o.upload_kind = static_cast<u32>(kind);
-    o.taken = o.row_done = 0;
+void begin_upload(core &gpu, object_2d &object, stream kind) {
+    const upload u = geometry(object, kind);
+    object.upload_kind = static_cast<u32>(kind);
+    object.taken = object.row_done = 0;
     const u64 pixels = kind == stream::sifc ? static_cast<u64>(u.in_w) * u.in_h : u.in_w;
-    o.row.assign(pixels <= stretched_pixels ? pixels : 0, 0);
-    o.row_drawn.assign(kind == stream::sifc ? 0 : u.in_w, 0);
+    object.row.assign(pixels <= stretched_pixels ? pixels : 0, 0);
+    object.row_drawn.assign(kind == stream::sifc ? 0 : u.in_w, 0);
     if (kind == stream::iifc) {
-        load_palette(gpu, o);
+        load_palette(gpu, object);
         return;
     }
     if (kind != stream::ifc && kind != stream::sifc && kind != stream::texup) return;
     // Uploads to a Y8 surface carry a byte per pixel whatever COLOR_FORMAT says: the NVIDIA
     // driver's 8 bpp desktop sends X8R8G8B8 IFCs and SIFCs sized that way, and its OpenGL driver
     // 8-bit textures as R5G6B5 TEXUPs.
-    const object_2d *surface = surface_of(gpu, o);
-    o.pixel_bytes = surface && surface_format(*surface) == 1
-                        ? 1 : colour_bytes(ifc_colour(o.method[IFC_COLOR_FORMAT >> 2]));
+    const object_2d *surface = surface_of(gpu, object);
+    object.pixel_bytes = surface && surface_format(*surface) == 1
+                        ? 1 : colour_bytes(ifc_colour(object.method[IFC_COLOR_FORMAT >> 2]));
 }
 
 // SIFC: the uploaded image stretched by DX_DU and DY_DV from the corner at POINT12D4, inside the
 // object's own clip rectangle; each destination pixel takes the source pixel under its centre.
-void draw_stretched(core &gpu, const object_2d &o) {
+void draw_stretched(core &gpu, const object_2d &object) {
     target t{gpu};
-    if (!prepare(gpu, o, t)) return;
-    const u32 size = o.method[SIFC_SIZE_IN >> 2], w = size & 0xffff, h = size >> 16;
-    const s64 dxdu = static_cast<s32>(o.method[SIFC_DX_DU >> 2]), dydv = static_cast<s32>(o.method[SIFC_DY_DV >> 2]);
+    if (!prepare(gpu, object, t)) return;
+    const u32 size = object.method[SIFC_SIZE_IN >> 2], w = size & 0xffff, h = size >> 16;
+    const s64 dxdu = static_cast<s32>(object.method[SIFC_DX_DU >> 2]), dydv = static_cast<s32>(object.method[SIFC_DY_DV >> 2]);
     if (dxdu <= 0 || dydv <= 0) {
         report_unmodelled(gpu.model.name, "2D mirrored stretch (SIFC)");
         return;
     }
-    const u32 clip_point = o.method[SIFC_CLIP_POINT >> 2], clip_size = o.method[SIFC_CLIP_SIZE >> 2];
+    const u32 clip_point = object.method[SIFC_CLIP_POINT >> 2], clip_size = object.method[SIFC_CLIP_SIZE >> 2];
     const s32 cx = static_cast<s16>(clip_point), cy = static_cast<s16>(clip_point >> 16);
     t.clip(cx, cy, cx + static_cast<s32>(clip_size & 0xffff), cy + static_cast<s32>(clip_size >> 16));
-    const u32 point = o.method[SIFC_POINT >> 2];
+    const u32 point = object.method[SIFC_POINT >> 2];
     const s64 x0 = static_cast<s64>(static_cast<s16>(point)) << 16, y0 = static_cast<s64>(static_cast<s16>(point >> 16)) << 16; // 12.4 to 12.20
     const s32 left = static_cast<s32>(std::max<s64>(t.x0, x0 >> 20)), right = static_cast<s32>(std::min<s64>(t.x1, ((x0 + w * dxdu) >> 20) + 1));
     const s32 top = static_cast<s32>(std::max<s64>(t.y0, y0 >> 20)), bottom = static_cast<s32>(std::min<s64>(t.y1, ((y0 + h * dydv) >> 20) + 1));
     if (left >= right || top >= bottom) return;
-    const colour from = o.pixel_bytes == 1 ? colour::native : ifc_colour(o.method[SIFC_COLOR_FORMAT >> 2]);
+    const colour from = object.pixel_bytes == 1 ? colour::native : ifc_colour(object.method[SIFC_COLOR_FORMAT >> 2]);
     std::vector<u32> line(static_cast<size_t>(right - left));
     std::vector<u8> drawn(static_cast<size_t>(right - left));
     for (s32 y = top; y < bottom; ++y) {
@@ -449,101 +449,101 @@ void draw_stretched(core &gpu, const object_2d &o) {
             const s64 du = (static_cast<s64>(x) << 20) + (1 << 19) - x0;
             const bool inside = du >= 0 && du / dxdu < w;
             drawn[static_cast<size_t>(x - left)] = inside;
-            line[static_cast<size_t>(x - left)] = inside ? o.row[static_cast<size_t>(v) * w + static_cast<size_t>(du / dxdu)] : 0;
+            line[static_cast<size_t>(x - left)] = inside ? object.row[static_cast<size_t>(v) * w + static_cast<size_t>(du / dxdu)] : 0;
         }
         t.span(left, y, static_cast<u32>(right - left), line.data(), 1, drawn.data(), from);
     }
 }
 
-void draw_row(core &gpu, const object_2d &o, stream kind, const upload &u, u32 row, u32 first, u32 end) {
+void draw_row(core &gpu, const object_2d &object, stream kind, const upload &u, u32 row, u32 first, u32 end) {
     if (row >= u.out_h || first >= end) return;
     target t{gpu};
-    if (!prepare(gpu, o, t)) return;
+    if (!prepare(gpu, object, t)) return;
     colour from;
     if (kind == stream::ifc) {
-        from = o.pixel_bytes == 1 ? colour::native : ifc_colour(o.method[IFC_COLOR_FORMAT >> 2]);
+        from = object.pixel_bytes == 1 ? colour::native : ifc_colour(object.method[IFC_COLOR_FORMAT >> 2]);
     } else if (kind == stream::iifc) {
-        from = ifc_colour(o.method[IIFC_COLOR_FORMAT >> 2]);
+        from = ifc_colour(object.method[IIFC_COLOR_FORMAT >> 2]);
     } else if (kind == stream::texup) {
         // Texels are copied as they come when their size matches the surface's: a texture's own
         // format (A1R5G5B5, A4R4G4B4...) is Kelvin's to read, not the surface format's.
-        const u32 h = o.method[TEXUP_CLIP_HORIZONTAL >> 2], v = o.method[TEXUP_CLIP_VERTICAL >> 2];
+        const u32 h = object.method[TEXUP_CLIP_HORIZONTAL >> 2], v = object.method[TEXUP_CLIP_VERTICAL >> 2];
         t.clip(static_cast<s16>(h), static_cast<s16>(v), static_cast<s16>(h) + static_cast<s32>(h >> 16), static_cast<s16>(v) + static_cast<s32>(v >> 16));
-        from = o.pixel_bytes == t.bytes ? colour::native : ifc_colour(o.method[TEXUP_COLOR_FORMAT >> 2]);
+        from = object.pixel_bytes == t.bytes ? colour::native : ifc_colour(object.method[TEXUP_COLOR_FORMAT >> 2]);
     } else {
-        gdi_clip(o, t);
-        from = solid_colour(o.method[GDI_COLOR_FORMAT >> 2]);
+        gdi_clip(object, t);
+        from = solid_colour(object.method[GDI_COLOR_FORMAT >> 2]);
     }
-    t.span(u.x + static_cast<s32>(first), u.y + static_cast<s32>(row), end - first, o.row.data() + first, 1, o.row_drawn.data() + first, from);
+    t.span(u.x + static_cast<s32>(first), u.y + static_cast<s32>(row), end - first, object.row.data() + first, 1, object.row_drawn.data() + first, from);
 }
 
-u32 arrived(const object_2d &o, const upload &u) {
-    const stream kind = static_cast<stream>(o.upload_kind);
-    if (kind == stream::none || kind == stream::sifc || !u.in_w || o.row.size() != u.in_w) return 0;
-    if (o.taken >= static_cast<u64>(u.in_w) * u.in_h || o.taken / u.in_w >= u.out_h) return 0;
-    return std::min(o.taken % u.in_w, std::min(u.in_w, u.out_w));
+u32 arrived(const object_2d &object, const upload &u) {
+    const stream kind = static_cast<stream>(object.upload_kind);
+    if (kind == stream::none || kind == stream::sifc || !u.in_w || object.row.size() != u.in_w) return 0;
+    if (object.taken >= static_cast<u64>(u.in_w) * u.in_h || object.taken / u.in_w >= u.out_h) return 0;
+    return std::min(object.taken % u.in_w, std::min(u.in_w, u.out_w));
 }
 
-bool pixels_waiting(const object_2d &o) {
-    return arrived(o, geometry(o, static_cast<stream>(o.upload_kind))) > o.row_done;
+bool pixels_waiting(const object_2d &object) {
+    return arrived(object, geometry(object, static_cast<stream>(object.upload_kind))) > object.row_done;
 }
 
-void draw_waiting(core &gpu, object_2d &o) {
-    const stream kind = static_cast<stream>(o.upload_kind);
-    const upload u = geometry(o, kind);
-    const u32 end = arrived(o, u);
-    if (end <= o.row_done) return;
-    draw_row(gpu, o, kind, u, o.taken / u.in_w, o.row_done, end);
-    o.row_done = end;
+void draw_waiting(core &gpu, object_2d &object) {
+    const stream kind = static_cast<stream>(object.upload_kind);
+    const upload u = geometry(object, kind);
+    const u32 end = arrived(object, u);
+    if (end <= object.row_done) return;
+    draw_row(gpu, object, kind, u, object.taken / u.in_w, object.row_done, end);
+    object.row_done = end;
 }
 
-bool upload_word(core &gpu, object_2d &o, stream kind, u32 word) {
-    const upload u = geometry(o, kind);
+bool upload_word(core &gpu, object_2d &object, stream kind, u32 word) {
+    const upload u = geometry(object, kind);
     const u64 total = static_cast<u64>(u.in_w) * u.in_h;
-    if (!u.in_w || o.row.size() != (kind == stream::sifc ? total : u.in_w)) return false;
+    if (!u.in_w || object.row.size() != (kind == stream::sifc ? total : u.in_w)) return false;
     auto take = [&](u32 value, bool drawn) {
-        if (o.taken >= total) return;
+        if (object.taken >= total) return;
         if (kind == stream::sifc) {
-            o.row[o.taken] = value;
-            if (++o.taken == total) draw_stretched(gpu, o);
+            object.row[object.taken] = value;
+            if (++object.taken == total) draw_stretched(gpu, object);
             return;
         }
         // The row is drawn once its last pixel inside SIZE_OUT is in: drivers may send only those
         // (NVIDIA 45.23 uploads a 255-colour table as 510 of a 512-pixel row).
-        const u32 column = o.taken % u.in_w, visible = std::min(u.in_w, u.out_w);
-        o.row[column] = value;
-        o.row_drawn[column] = drawn;
+        const u32 column = object.taken % u.in_w, visible = std::min(u.in_w, u.out_w);
+        object.row[column] = value;
+        object.row_drawn[column] = drawn;
         if (column + 1 == visible) {
-            draw_row(gpu, o, kind, u, o.taken / u.in_w, o.row_done, visible);
-            o.row_done = visible;
+            draw_row(gpu, object, kind, u, object.taken / u.in_w, object.row_done, visible);
+            object.row_done = visible;
         }
-        if (column + 1 == u.in_w) o.row_done = 0;
-        ++o.taken;
+        if (column + 1 == u.in_w) object.row_done = 0;
+        ++object.taken;
     };
     if (kind == stream::iifc) {
         // Four-bit indices put the first pixel in each byte's high nibble, as Windows DIBs do;
         // eight-bit ones take a byte each, first in the low byte.
-        if (o.method[IIFC_INDEX_FORMAT >> 2] == 1) {
+        if (object.method[IIFC_INDEX_FORMAT >> 2] == 1) {
             for (u32 b = 0; b < 4; ++b) {
                 const u32 byte = word >> (b * 8) & 0xff;
-                take(o.palette[byte >> 4], true);
-                take(o.palette[byte & 15], true);
+                take(object.palette[byte >> 4], true);
+                take(object.palette[byte & 15], true);
             }
         } else {
-            for (u32 b = 0; b < 4; ++b) take(o.palette[word >> (b * 8) & 0xff], true);
+            for (u32 b = 0; b < 4; ++b) take(object.palette[word >> (b * 8) & 0xff], true);
         }
         return true;
     }
     if (kind == stream::ifc || kind == stream::sifc || kind == stream::texup) {
-        if (o.pixel_bytes == 4) take(word, true);
-        else if (o.pixel_bytes)
-            for (u32 shift = 0; shift < 32; shift += o.pixel_bytes * 8) take(word >> shift & ((1u << o.pixel_bytes * 8) - 1), true);
-        return o.pixel_bytes != 0;
+        if (object.pixel_bytes == 4) take(word, true);
+        else if (object.pixel_bytes)
+            for (u32 shift = 0; shift < 32; shift += object.pixel_bytes * 8) take(word >> shift & ((1u << object.pixel_bytes * 8) - 1), true);
+        return object.pixel_bytes != 0;
     }
     // MONOCHROME_FORMAT CGA6, the default, puts the first pixel in each byte's top bit; LE (2) in
     // its bottom bit.
-    const bool msb = o.method[GDI_MONO_FORMAT >> 2] != 2;
-    const u32 colour1 = o.method[GDI_COLOR1 >> 2], colour0 = o.method[GDI_COLOR0_E >> 2];
+    const bool msb = object.method[GDI_MONO_FORMAT >> 2] != 2;
+    const u32 colour1 = object.method[GDI_COLOR1 >> 2], colour0 = object.method[GDI_COLOR0_E >> 2];
     for (u32 b = 0; b < 32; ++b) {
         const bool set = (msb ? word >> ((b & ~7u) + 7 - (b & 7)) : word >> b) & 1;
         if (kind == stream::gdi_c) take(colour1, set);
@@ -700,31 +700,31 @@ bool sifm_colour(u32 format, colour &c, u32 &bytes) {
 // 2: the texel under it, or with FILTER 1 the four around it blended. Into swizzled surfaces, as
 // for TEXUP, texels the surface's size are copied as they are: the texture's own format is
 // Kelvin's to read. Positions outside the image clamp to its edge.
-bool draw_scaled_from_memory(core &gpu, const object_2d &o) {
+bool draw_scaled_from_memory(core &gpu, const object_2d &object) {
     target t{gpu};
-    if (!prepare(gpu, o, t)) return false;
+    if (!prepare(gpu, object, t)) return false;
     colour from;
     u32 bytes;
-    if (!sifm_colour(o.method[SIFM_COLOR_FORMAT >> 2], from, bytes) || (from == colour::native && t.bytes != 1)) {
-        report_unmodelled(gpu.model.name, "2D SIFM source format", o.method[SIFM_COLOR_FORMAT >> 2]);
+    if (!sifm_colour(object.method[SIFM_COLOR_FORMAT >> 2], from, bytes) || (from == colour::native && t.bytes != 1)) {
+        report_unmodelled(gpu.model.name, "2D SIFM source format", object.method[SIFM_COLOR_FORMAT >> 2]);
         return false;
     }
-    const u32 dma = o.method[SIFM_DMA_IMAGE >> 2], size = o.method[SIFM_SIZE >> 2], format = o.method[SIFM_FORMAT >> 2];
+    const u32 dma = object.method[SIFM_DMA_IMAGE >> 2], size = object.method[SIFM_SIZE >> 2], format = object.method[SIFM_FORMAT >> 2];
     const u32 w = size & 0xffff, h = size >> 16;
     if (!dma || !w || !h) return true;
     if (t.swizzle && bytes == t.bytes) from = colour::native;
     const bool centre = (format >> 16 & 0xff) != 2, bilinear = (format >> 24) == 1 && from != colour::native;
-    const u32 clip_point = o.method[SIFM_CLIP_POINT >> 2], clip_size = o.method[SIFM_CLIP_SIZE >> 2];
-    const u32 out_point = o.method[SIFM_OUT_POINT >> 2], out_size = o.method[SIFM_OUT_SIZE >> 2];
+    const u32 clip_point = object.method[SIFM_CLIP_POINT >> 2], clip_size = object.method[SIFM_CLIP_SIZE >> 2];
+    const u32 out_point = object.method[SIFM_OUT_POINT >> 2], out_size = object.method[SIFM_OUT_SIZE >> 2];
     const s32 cx = static_cast<s16>(clip_point), cy = static_cast<s16>(clip_point >> 16), ox = static_cast<s16>(out_point), oy = static_cast<s16>(out_point >> 16);
     t.clip(cx, cy, cx + static_cast<s32>(clip_size & 0xffff), cy + static_cast<s32>(clip_size >> 16));
     t.clip(ox, oy, ox + static_cast<s32>(out_size & 0xffff), oy + static_cast<s32>(out_size >> 16));
     if (t.x0 >= t.x1 || t.y0 >= t.y1) return true;
-    const s64 du = static_cast<s32>(o.method[SIFM_DU_DX >> 2]), dv = static_cast<s32>(o.method[SIFM_DV_DY >> 2]);
-    const u32 point = o.method[SIFM_POINT >> 2];
+    const s64 du = static_cast<s32>(object.method[SIFM_DU_DX >> 2]), dv = static_cast<s32>(object.method[SIFM_DV_DY >> 2]);
+    const u32 point = object.method[SIFM_POINT >> 2];
     const s64 u0 = static_cast<s64>(point & 0xffff) << 16, v0 = static_cast<s64>(point >> 16) << 16; // 12.4 to 12.20
     const dma_object source = gpu.dma_decode(dma);
-    const u32 offset = o.method[SIFM_OFFSET >> 2];
+    const u32 offset = object.method[SIFM_OFFSET >> 2];
     const s32 pitch = static_cast<s16>(format & 0xffff);
     std::vector<u32> rows[2]{std::vector<u32>(w), std::vector<u32>(w)};
     std::vector<u8> readable[2]{std::vector<u8>(w), std::vector<u8>(w)};
@@ -870,14 +870,14 @@ void discard_covered(core &gpu, const target &t, s32 out_x, s32 out_y, u32 w, u3
 }
 
 // BLIT: a rectangle from the surface's source to its destination, in the surface format.
-bool blit(core &gpu, const object_2d &o) {
+bool blit(core &gpu, const object_2d &object) {
     target t{gpu};
-    if (!prepare(gpu, o, t)) return false;
-    const object_2d &surface = *surface_of(gpu, o);
+    if (!prepare(gpu, object, t)) return false;
+    const object_2d &surface = *surface_of(gpu, object);
     const u32 dma = surface.method[SURF_DMA_SOURCE >> 2];
     if (!dma) return false;
     const dma_object source = gpu.dma_decode(dma);
-    const u32 in = o.method[BLIT_POINT_IN >> 2], out = o.method[BLIT_POINT_OUT >> 2], size = o.method[BLIT_SIZE >> 2];
+    const u32 in = object.method[BLIT_POINT_IN >> 2], out = object.method[BLIT_POINT_OUT >> 2], size = object.method[BLIT_SIZE >> 2];
     const u32 w = size & 0xffff, h = size >> 16;
     if (blit_on_renderer(gpu, t, surface, source, static_cast<s16>(in), static_cast<s16>(in >> 16), static_cast<s16>(out), static_cast<s16>(out >> 16), w, h)) return true;
     // Overlapping copies see the original pixels, as the hardware's direction-aware copy does.
@@ -892,10 +892,10 @@ bool blit(core &gpu, const object_2d &o) {
     return true;
 }
 
-bool blit_method(core &gpu, object_2d &o, u32 method) {
+bool blit_method(core &gpu, object_2d &object, u32 method) {
     switch (method) {
         case OPERATION: case BLIT_POINT_IN: case BLIT_POINT_OUT: return true;
-        case BLIT_SIZE: return blit(gpu, o);
+        case BLIT_SIZE: return blit(gpu, object);
         default: return false;
     }
 }
@@ -935,8 +935,8 @@ bool m2mf_copy(core &gpu, const object_2d &object) {
     return true;
 }
 
-bool continues_upload(const object_2d &o, u32 method) {
-    switch (static_cast<stream>(o.upload_kind)) {
+bool continues_upload(const object_2d &object, u32 method) {
+    switch (static_cast<stream>(object.upload_kind)) {
         case stream::ifc: case stream::iifc: case stream::sifc: case stream::texup: return method >= 0x400 && method < 0x2000;
         case stream::gdi_c: return method >= 0x800 && method < 0xa00;
         case stream::gdi_e: return method >= 0xc00 && method < 0xe00;

@@ -28,9 +28,9 @@ bool graphics_control::read(u32 offset, u32 &value) const {
         value = 0;
         return true;
     }
-    const i32 n = index(offset);
-    if (n < 0 || !(written & (1u << n))) return false;
-    value = this->*fields[n];
+    const i32 slot = index(offset);
+    if (slot < 0 || !(written & (1u << slot))) return false;
+    value = this->*fields[slot];
     return true;
 }
 
@@ -42,12 +42,12 @@ bool graphics_control::write(u32 offset, u32 value) {
         reset_released = true;
         return true;
     }
-    const i32 n = index(offset);
-    if (n < 0) return false;
+    const i32 slot = index(offset);
+    if (slot < 0) return false;
     // DEBUG_1 bit24 invalidates vertex caches.
     if (offset == 0x084 && (value & 0x01000000)) return false;
-    this->*fields[n] = value;
-    written |= 1u << n;
+    this->*fields[slot] = value;
+    written |= 1u << slot;
     return true;
 }
 }

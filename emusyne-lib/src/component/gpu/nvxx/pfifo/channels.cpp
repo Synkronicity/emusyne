@@ -10,9 +10,9 @@ namespace NVxx {
 bool core::user_read(u32 offset, u8 width, u32 &value) {
     if (width != 4 || (offset & 3)) return false;
     const u32 channel = offset >> 16;
-    const auto &f = pfifo.cache;
-    if (!(f.channel_mode & (1u << channel))) return false;
-    if (channel != (f.push1 & 0x1f)) {
+    const auto &cache = pfifo.cache;
+    if (!(cache.channel_mode & (1u << channel))) return false;
+    if (channel != (cache.push1 & 0x1f)) {
         if (!(pfifo.configured & 2)) return false;
         const u32 entry = ramfc_entry(channel);
         switch (offset & 0xffff) {
@@ -23,9 +23,9 @@ bool core::user_read(u32 offset, u8 width, u32 &value) {
         }
     }
     switch (offset & 0xffff) {
-        case regs::USER_DMA_PUT: value = f.dma_put; return true;
-        case regs::USER_DMA_GET: guard_ring_lap(f.dma_put, false); value = told_get(); return true;
-        case regs::USER_REF: value = f.ref; return true;
+        case regs::USER_DMA_PUT: value = cache.dma_put; return true;
+        case regs::USER_DMA_GET: guard_ring_lap(cache.dma_put, false); value = told_get(); return true;
+        case regs::USER_REF: value = cache.ref; return true;
         default: return false;
     }
 }
@@ -33,9 +33,9 @@ bool core::user_read(u32 offset, u8 width, u32 &value) {
 bool core::user_write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
     const u32 channel = offset >> 16;
-    auto &f = pfifo.cache;
-    if (!(f.channel_mode & (1u << channel))) return false;
-    if (channel != (f.push1 & 0x1f) && (cache1_busy() || !switch_channel(channel))) {
+    auto &cache = pfifo.cache;
+    if (!(cache.channel_mode & (1u << channel))) return false;
+    if (channel != (cache.push1 & 0x1f) && (cache1_busy() || !switch_channel(channel))) {
         if (!(pfifo.configured & 2)) return false;
         const u32 entry = ramfc_entry(channel);
         switch (offset & 0xffff) {
@@ -49,9 +49,9 @@ bool core::user_write(u32 offset, u8 width, u32 value) {
         }
     }
     switch (offset & 0xffff) {
-        case regs::USER_DMA_PUT: guard_ring_lap(value & 0x1ffffffcu, true); return f.write(0x1240, value);
-        case regs::USER_DMA_GET: new_push_ring(value & 0x1ffffffcu); return f.write(0x1244, value);
-        case regs::USER_REF: return f.write(0x1248, value);
+        case regs::USER_DMA_PUT: guard_ring_lap(value & 0x1ffffffcu, true); return cache.write(0x1240, value);
+        case regs::USER_DMA_GET: new_push_ring(value & 0x1ffffffcu); return cache.write(0x1244, value);
+        case regs::USER_REF: return cache.write(0x1248, value);
         default: return false;
     }
 }
@@ -64,57 +64,57 @@ u32 core::ramfc_entry(u32 channel) const {
 }
 
 void core::ramfc_save(u32 channel) {
-    const auto &f = pfifo.cache;
-    const u32 e = ramfc_entry(channel);
-    instance_write_dword(e + 0x00, f.dma_put);
-    instance_write_dword(e + 0x04, f.dma_get);
-    instance_write_dword(e + 0x08, f.ref);
-    instance_write_dword(e + 0x0c, (f.dma_instance & 0xffff) | (f.dcount << 16));
-    instance_write_dword(e + 0x10, f.dma_state);
-    instance_write_dword(e + 0x14, f.dma_fetch);
-    instance_write_dword(e + 0x18, f.engine);
-    instance_write_dword(e + 0x1c, f.pull1);
+    const auto &cache = pfifo.cache;
+    const u32 entry = ramfc_entry(channel);
+    instance_write_dword(entry + 0x00, cache.dma_put);
+    instance_write_dword(entry + 0x04, cache.dma_get);
+    instance_write_dword(entry + 0x08, cache.ref);
+    instance_write_dword(entry + 0x0c, (cache.dma_instance & 0xffff) | (cache.dcount << 16));
+    instance_write_dword(entry + 0x10, cache.dma_state);
+    instance_write_dword(entry + 0x14, cache.dma_fetch);
+    instance_write_dword(entry + 0x18, cache.engine);
+    instance_write_dword(entry + 0x1c, cache.pull1);
     if (!(pfifo.ramfc & 0x10000)) return;
-    instance_write_dword(e + 0x20, f.acquire0);
-    instance_write_dword(e + 0x24, f.acquire1);
-    instance_write_dword(e + 0x28, f.acquire2);
-    instance_write_dword(e + 0x2c, f.semaphore);
-    instance_write_dword(e + 0x30, f.subroutine);
+    instance_write_dword(entry + 0x20, cache.acquire0);
+    instance_write_dword(entry + 0x24, cache.acquire1);
+    instance_write_dword(entry + 0x28, cache.acquire2);
+    instance_write_dword(entry + 0x2c, cache.semaphore);
+    instance_write_dword(entry + 0x30, cache.subroutine);
 }
 
 void core::ramfc_load(u32 channel) {
-    auto &f = pfifo.cache;
-    const u32 e = ramfc_entry(channel);
-    f.dma_put = instance_dword(e + 0x00);
-    f.dma_get = instance_dword(e + 0x04);
-    new_push_ring(f.dma_get);
-    f.ref = instance_dword(e + 0x08);
-    const u32 instance = instance_dword(e + 0x0c);
-    f.dma_instance = instance & 0xffff;
-    f.dma_ctl &= ~f.dma_ctl_valid;
-    f.dcount = instance >> 16;
-    f.dma_state = instance_dword(e + 0x10);
-    f.dma_fetch = instance_dword(e + 0x14);
-    f.engine = instance_dword(e + 0x18);
-    f.pull1 = instance_dword(e + 0x1c);
+    auto &cache = pfifo.cache;
+    const u32 entry = ramfc_entry(channel);
+    cache.dma_put = instance_dword(entry + 0x00);
+    cache.dma_get = instance_dword(entry + 0x04);
+    new_push_ring(cache.dma_get);
+    cache.ref = instance_dword(entry + 0x08);
+    const u32 instance = instance_dword(entry + 0x0c);
+    cache.dma_instance = instance & 0xffff;
+    cache.dma_ctl &= ~cache.dma_ctl_valid;
+    cache.dcount = instance >> 16;
+    cache.dma_state = instance_dword(entry + 0x10);
+    cache.dma_fetch = instance_dword(entry + 0x14);
+    cache.engine = instance_dword(entry + 0x18);
+    cache.pull1 = instance_dword(entry + 0x1c);
     if (!(pfifo.ramfc & 0x10000)) return;
-    f.acquire0 = instance_dword(e + 0x20);
-    f.acquire1 = instance_dword(e + 0x24);
-    f.acquire2 = instance_dword(e + 0x28);
-    f.semaphore = instance_dword(e + 0x2c);
-    f.subroutine = instance_dword(e + 0x30);
+    cache.acquire0 = instance_dword(entry + 0x20);
+    cache.acquire1 = instance_dword(entry + 0x24);
+    cache.acquire2 = instance_dword(entry + 0x28);
+    cache.semaphore = instance_dword(entry + 0x2c);
+    cache.subroutine = instance_dword(entry + 0x30);
 }
 
 // CACHE1 caches the pushbuffer's DMA object, and the pusher refills the cache from DMA_INSTANCE
 // whenever it is invalid, whether or not the channel runs: the NV20 driver loads a channel (the
 // null channel 31 too), clears VALID and polls DMA_CTL for up to five seconds for it to return.
 void core::load_dma_cache() {
-    auto &f = pfifo.cache;
-    if (f.dma_ctl & f.dma_ctl_valid) return;
-    const dma_object object = dma_decode((f.dma_instance & 0xffffu) << 4);
-    f.dma_ctl = f.dma_ctl_valid | (object.adjust & 0xffcu) | static_cast<u32>(object.page_table) << 12 | static_cast<u32>(object.linear) << 13 |
+    auto &cache = pfifo.cache;
+    if (cache.dma_ctl & cache.dma_ctl_valid) return;
+    const dma_object object = dma_decode((cache.dma_instance & 0xffffu) << 4);
+    cache.dma_ctl = cache.dma_ctl_valid | (object.adjust & 0xffcu) | static_cast<u32>(object.page_table) << 12 | static_cast<u32>(object.linear) << 13 |
               static_cast<u32>(object.target) << 16;
-    f.dma_limit = object.limit;
+    cache.dma_limit = object.limit;
 }
 
 // PFIFO reassigns CACHE1 only while CACHES allows it, to a channel in DMA mode, once software has
@@ -124,17 +124,17 @@ void core::load_dma_cache() {
 // nothing but its PUT, so the hardware must reopen it: nouveau's channel stop, and the 45.23
 // driver's channel 0.
 bool core::switch_channel(u32 channel) {
-    auto &f = pfifo.cache;
-    if (!(f.caches & 1) || !(pfifo.configured & 2) || !(f.channel_mode & (1u << channel))) return false;
-    const u32 outgoing = f.push1 & 0x1f;
+    auto &cache = pfifo.cache;
+    if (!(cache.caches & 1) || !(pfifo.configured & 2) || !(cache.channel_mode & (1u << channel))) return false;
+    const u32 outgoing = cache.push1 & 0x1f;
     ramfc_save(outgoing);
-    if (f.dma_get != f.dma_put && (f.channel_mode & (1u << outgoing))) pfifo.unfinished |= 1u << outgoing;
+    if (cache.dma_get != cache.dma_put && (cache.channel_mode & (1u << outgoing))) pfifo.unfinished |= 1u << outgoing;
     ramfc_load(channel);
     pfifo.unfinished &= ~(1u << channel);
     pfifo.requested &= ~(1u << channel);
     pfifo.held = false;
-    f.push1 = 0x100 | channel;
-    f.dma_push |= 1;
+    cache.push1 = 0x100 | channel;
+    cache.dma_push |= 1;
     return true;
 }
 
@@ -142,8 +142,8 @@ bool core::switch_channel(u32 channel) {
 // empty. The NV20 RM's own channel waits at the NOP completing its NOTIFY: had the next PUT taken
 // CACHE1 there, the NOP would never run and the RM would reset the GPU as hung.
 bool core::cache1_busy() const {
-    const auto &f = pfifo.cache;
-    return pfifo.held || (f.pull0 & 0x100) || (f.dma_state & 0xe0000000u);
+    const auto &cache = pfifo.cache;
+    return pfifo.held || (cache.pull0 & 0x100) || (cache.dma_state & 0xe0000000u);
 }
 
 bool core::switch_to_requested_channel() {

@@ -182,32 +182,32 @@ target_blend target_blend_of(const graphics::draw_capture_t &draw, u32 stage) {
     for (u32 later = stage + 1; later < 4; ++later)
         if (((program >> (later * 5)) & 31) >= 6) return target_blend::none;
 
-    combiners c{draw};
-    c.regs[3] = both(0.f, 1.f); // fog
-    c.regs[4] = c.regs[5] = both(0.f, 1.f); // the vertex colours
+    combiners combiner{draw};
+    combiner.regs[3] = both(0.f, 1.f); // fog
+    combiner.regs[4] = combiner.regs[5] = both(0.f, 1.f); // the vertex colours
     for (u32 st = 0; st < 4; ++st) {
         const u32 mode = (program >> (st * 5)) & 31;
         const bool signed_channels = (draw.stages[st].filter >> 28) != 0;
-        if (st == stage) c.regs[8 + st] = {form{{}, {}, {1.f, 1.f}}, form{{}, {1.f, 1.f}, {}}};
-        else if (!mode) c.regs[8 + st] = {constant(0.f, 0.f), constant(1.f, 1.f)};
-        else c.regs[8 + st] = signed_channels ? both(-1.f, 1.f) : both(0.f, 1.f);
+        if (st == stage) combiner.regs[8 + st] = {form{{}, {}, {1.f, 1.f}}, form{{}, {1.f, 1.f}, {}}};
+        else if (!mode) combiner.regs[8 + st] = {constant(0.f, 0.f), constant(1.f, 1.f)};
+        else combiner.regs[8 + st] = signed_channels ? both(-1.f, 1.f) : both(0.f, 1.f);
     }
-    c.regs[12] = {constant(0.f, 0.f), (program & 31) ? c.regs[8].alpha : constant(1.f, 1.f)};
-    c.regs[13] = both(0.f, 0.f);
+    combiner.regs[12] = {constant(0.f, 0.f), (program & 31) ? combiner.regs[8].alpha : constant(1.f, 1.f)};
+    combiner.regs[13] = both(0.f, 0.f);
     const u32 stages = std::min<u32>(draw.combiner_control & 0xff, 8);
-    for (u32 n = 0; n < stages; ++n) c.stage(n);
-    value out = stages ? c.regs[12] : c.regs[8];
+    for (u32 n = 0; n < stages; ++n) combiner.stage(n);
+    value out = stages ? combiner.regs[12] : combiner.regs[8];
     if (draw.final0 || draw.final1) {
         const u32 f0 = draw.final0, f1 = draw.final1;
-        c.regs[14] = c.spare_sum(f1 & 0x40, f1 & 0x20, f1 & 0x80);
-        c.c0 = argb(draw.final_factor0);
-        c.c1 = argb(draw.final_factor1);
-        c.regs[15] = both(0.f, 0.f);
-        c.regs[15] = c.input(f1 >> 24, false) * c.input(f1 >> 16, false);
-        const value a = c.input(f0 >> 24, false), b = c.input(f0 >> 16, false);
-        const value cv = c.input(f0 >> 8, false), d = c.input(f0, false);
+        combiner.regs[14] = combiner.spare_sum(f1 & 0x40, f1 & 0x20, f1 & 0x80);
+        combiner.c0 = argb(draw.final_factor0);
+        combiner.c1 = argb(draw.final_factor1);
+        combiner.regs[15] = both(0.f, 0.f);
+        combiner.regs[15] = combiner.input(f1 >> 24, false) * combiner.input(f1 >> 16, false);
+        const value a = combiner.input(f0 >> 24, false), b = combiner.input(f0 >> 16, false);
+        const value cv = combiner.input(f0 >> 8, false), d = combiner.input(f0, false);
         out.rgb = (d.rgb + cv.rgb * affine(a.rgb, -1.f, 1.f)) + b.rgb * a.rgb;
-        out.alpha = c.input(f1 >> 8, true).alpha;
+        out.alpha = combiner.input(f1 >> 8, true).alpha;
     }
     const form &rgb = out.rgb, &alpha = out.alpha;
     if (rgb.bad || alpha.bad || !alpha.m.zero()) return target_blend::none;

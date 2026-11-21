@@ -16,11 +16,11 @@ i32 video_overlay::field(u32 offset) {
 
 bool video_overlay::read(u32 offset, u8 width, u32 &value) const {
     if (width != 4 || (offset & 3)) return false;
-    const i32 n = field(offset);
-    if (n >= 0) {
+    const i32 slot = field(offset);
+    if (slot >= 0) {
         const auto &b = buffers[(offset >> 2) & 1];
-        if (!(b.configured & (1u << n))) return false;
-        value = b.*fields[n];
+        if (!(b.configured & (1u << slot))) return false;
+        value = b.*fields[slot];
         return true;
     }
     switch (offset) {
@@ -180,11 +180,11 @@ void video_overlay::vblank() {
 
 bool video_overlay::write(u32 offset, u8 width, u32 value) {
     if (width != 4 || (offset & 3)) return false;
-    const i32 n = field(offset);
-    if (n >= 0) {
+    const i32 slot = field(offset);
+    if (slot >= 0) {
         auto &b = buffers[(offset >> 2) & 1];
-        b.*fields[n] = value;
-        b.configured |= 1u << n;
+        b.*fields[slot] = value;
+        b.configured |= 1u << slot;
         return true;
     }
     switch (offset) {
@@ -194,7 +194,7 @@ bool video_overlay::write(u32 offset, u8 width, u32 value) {
         case 0x140: enable = value & buffer_events; return true;
         case 0x700:
             if (value & ~buffer_events) return false;
-            for (i32 n = 0; n < 2; ++n) if ((value & (n ? 0x10 : 1)) && !displayable(buffers[n])) return false;
+            for (i32 slot = 0; slot < 2; ++slot) if ((value & (slot ? 0x10 : 1)) && !displayable(buffers[slot])) return false;
             if (value & (value ^ submitted) & 0x10) latest = 1;
             else if (value & (value ^ submitted) & 1) latest = 0;
             submitted = value;

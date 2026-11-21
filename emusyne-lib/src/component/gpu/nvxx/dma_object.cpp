@@ -45,16 +45,16 @@ bool core::draw_objects::translate(u32 handle, u32 offset, u32 size, dma_address
     while (i < count && objects.at[i].handle != handle) ++i;
     if (i == std::size(objects.at)) return gpu.dma_translate(gpu.dma_decode(memory, handle), offset, size, out);
     if (i == count) {
-        decoded &o = *new (&objects.at[count++]) decoded{handle, gpu.dma_decode(memory, handle)};
-        o.whole = (o.object.linear || !o.object.page_table) && o.object.instance + 12 <= regs::instance_bytes;
-        if (o.whole) o.frame = gpu.instance_dword(memory, o.object.instance + 8) & 0xfffff000u;
+        decoded &object = *new (&objects.at[count++]) decoded{handle, gpu.dma_decode(memory, handle)};
+        object.whole = (object.object.linear || !object.object.page_table) && object.object.instance + 12 <= regs::instance_bytes;
+        if (object.whole) object.frame = gpu.instance_dword(memory, object.object.instance + 8) & 0xfffff000u;
     }
-    const decoded &o = objects.at[i];
-    if (!o.whole) return gpu.dma_translate(o.object, offset, size, out);
-    if (!size || offset > o.object.limit || size - 1 > o.object.limit - offset) return false;
-    const u64 address = static_cast<u64>(o.frame) + o.object.adjust + offset;
+    const decoded &object = objects.at[i];
+    if (!object.whole) return gpu.dma_translate(object.object, offset, size, out);
+    if (!size || offset > object.object.limit || size - 1 > object.object.limit - offset) return false;
+    const u64 address = static_cast<u64>(object.frame) + object.object.adjust + offset;
     if (address + size - 1 > 0xffffffffu) return false;
-    out = {o.object.target, static_cast<u32>(address)};
+    out = {object.object.target, static_cast<u32>(address)};
     return true;
 }
 

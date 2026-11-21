@@ -21,12 +21,12 @@ void core::new_push_ring(u32 get) {
 // Direct3D takes GET for the pusher's place only inside its ring. Out in a recorded pushbuffer it
 // goes by the fence last released.
 u32 core::told_get() const {
-    const auto &f = pfifo.cache;
-    if (!host.renderer.finished) return f.dma_get;
+    const auto &cache = pfifo.cache;
+    if (!host.renderer.finished) return cache.dma_get;
     const auto &r = push_ring;
     for (;;) {
         const bool left = __atomic_load_n(&r.outside, __ATOMIC_ACQUIRE);
-        const u32 get = __atomic_load_n(&f.dma_get, __ATOMIC_ACQUIRE);
+        const u32 get = __atomic_load_n(&cache.dma_get, __ATOMIC_ACQUIRE);
         if (left == __atomic_load_n(&r.outside, __ATOMIC_ACQUIRE))
             return left ? __atomic_load_n(&r.outside_at, __ATOMIC_ACQUIRE) : get;
     }
@@ -44,10 +44,10 @@ void core::push_ring_back(u32 at) {
 }
 
 u32 core::push_ring_position() const {
-    const auto &f = pfifo.cache;
+    const auto &cache = pfifo.cache;
     const auto &r = push_ring;
-    if (f.subroutine & 1) return f.subroutine & ~3u;
-    return r.wrapped && (f.dma_get < r.start || f.dma_get > r.end) ? r.left_at : f.dma_get;
+    if (cache.subroutine & 1) return cache.subroutine & ~3u;
+    return r.wrapped && (cache.dma_get < r.start || cache.dma_get > r.end) ? r.left_at : cache.dma_get;
 }
 
 void core::note_push_jump(u32 from, u32 to) {
@@ -98,9 +98,9 @@ void core::guard_ring_lap(u32 put, bool written, u32 last) {
     const i64 reach = std::max(static_cast<i64>(0x20000), 2 * static_cast<i64>(r.step));
     size_t count = 0;
     for (size_t n = 0; n < completions.size(); ++n) {
-        const auto &c = completions[n];
-        if (c.ring_epoch == r.epoch &&
-           (static_cast<i64>(c.ring_lap) + 1 - static_cast<i64>(lap)) * size + static_cast<i64>(c.ring_at) - static_cast<i64>(put) >= reach) break;
+        const auto &completion = completions[n];
+        if (completion.ring_epoch == r.epoch &&
+           (static_cast<i64>(completion.ring_lap) + 1 - static_cast<i64>(lap)) * size + static_cast<i64>(completion.ring_at) - static_cast<i64>(put) >= reach) break;
         count = n + 1;
     }
     // TEMP pull_job_mode: a report waits for the renderer only ahead of a fence to be released now, which may not
@@ -135,9 +135,9 @@ void core::stall_pusher(u32 error_bits, u32 get, u32 word) {
     static bool said[8]{};
     if (const u32 cause = error_bits >> 29; !said[cause]) {
         said[cause] = true;
-        const auto &f = pfifo.cache;
+        const auto &cache = pfifo.cache;
         std::fprintf(stderr, "[nvxx] DMA pusher error, %s: GET %08x PUT %08x word %08x, channel instance %05x\n",
-                     causes[cause], get, f.dma_put, word, (f.dma_instance & 0xffffu) << 4);
+                     causes[cause], get, cache.dma_put, word, (cache.dma_instance & 0xffffu) << 4);
     }
     pfifo.cache.dma_state |= error_bits;
     pfifo.pending |= 0x1000; // DMA_PUSHER

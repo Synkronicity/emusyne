@@ -180,22 +180,22 @@ std::string surface_line(const graphics::surface_t &s) {
     return out;
 }
 
-void fragment(std::string &out, const graphics::draw_capture_t &d) {
+void fragment(std::string &out, const graphics::draw_capture_t &draw) {
     appendf(out, "texture shader:");
     bool any_stage = false;
     for (u32 stage = 0; stage < 4; ++stage) {
-        const u32 mode = (d.stage_program >> (stage * 5)) & 0x1f;
+        const u32 mode = (draw.stage_program >> (stage * 5)) & 0x1f;
         if (!mode) continue;
         appendf(out, " t%u=%s", stage, stage_mode(mode));
         any_stage = true;
     }
     if (!any_stage) appendf(out, " (all stages off)");
-    if (d.stage_input) appendf(out, "  input %08x", d.stage_input);
-    if (d.dot_rgbmapping) appendf(out, "  dot-mapping %03x", d.dot_rgbmapping);
-    if (d.shadow_func) appendf(out, "  shadow-compare %s", compare(d.shadow_func));
+    if (draw.stage_input) appendf(out, "  input %08x", draw.stage_input);
+    if (draw.dot_rgbmapping) appendf(out, "  dot-mapping %03x", draw.dot_rgbmapping);
+    if (draw.shadow_func) appendf(out, "  shadow-compare %s", compare(draw.shadow_func));
     appendf(out, "\n");
     for (u32 stage = 0; stage < 4; ++stage) {
-        const auto &t = d.stages[stage];
+        const auto &t = draw.stages[stage];
         if (!(t.control0 & (1u << 30))) continue;
         const texture_layout layout = layout_of(t);
         appendf(out, "  t%u %08x fmt %02x %ux%u", stage, t.offset, layout.color, layout.width, layout.height);
@@ -204,27 +204,27 @@ void fragment(std::string &out, const graphics::draw_capture_t &d) {
                 layout.cube ? " cube" : "", layout.levels, t.filter, t.address, t.control0, t.control1);
         if (layout.color == 0x0b) appendf(out, " palette %08x", t.palette);
         if (t.image_rect) appendf(out, " rect %ux%u", t.image_rect >> 16, t.image_rect & 0xffff);
-        if (d.raster.color_key[stage]) appendf(out, " color-key %08x", d.raster.color_key[stage]);
+        if (draw.raster.color_key[stage]) appendf(out, " color-key %08x", draw.raster.color_key[stage]);
         appendf(out, "\n");
     }
-    const u32 stages = std::min(d.combiner_control & 0xff, 8u);
-    appendf(out, "combiners: %u stage%s, control %08x\n", stages, stages == 1 ? "" : "s", d.combiner_control);
+    const u32 stages = std::min(draw.combiner_control & 0xff, 8u);
+    appendf(out, "combiners: %u stage%s, control %08x\n", stages, stages == 1 ? "" : "s", draw.combiner_control);
     for (u32 stage = 0; stage < stages; ++stage) {
-        combiner_portion(out, stage, false, d.color_icw[stage], d.color_ocw[stage]);
-        combiner_portion(out, stage, true, d.alpha_icw[stage], d.alpha_ocw[stage]);
-        if (d.factor0[stage] || d.factor1[stage])
-            appendf(out, "  stage%u    c0 = %08x  c1 = %08x\n", stage, d.factor0[stage], d.factor1[stage]);
+        combiner_portion(out, stage, false, draw.color_icw[stage], draw.color_ocw[stage]);
+        combiner_portion(out, stage, true, draw.alpha_icw[stage], draw.alpha_ocw[stage]);
+        if (draw.factor0[stage] || draw.factor1[stage])
+            appendf(out, "  stage%u    c0 = %08x  c1 = %08x\n", stage, draw.factor0[stage], draw.factor1[stage]);
     }
     // The final combiner: A*B + (1-A)*C + D for color, G for alpha; E*F and V1+R0 its extra inputs.
-    const u32 f0 = d.final0, f1 = d.final1;
+    const u32 f0 = draw.final0, f1 = draw.final1;
     appendf(out, "  final RGB = %s * %s + (1-%s) * %s + %s\n", combiner_input(f0 >> 24, false).c_str(),
             combiner_input((f0 >> 16) & 0xff, false).c_str(), combiner_input(f0 >> 24, false).c_str(),
             combiner_input((f0 >> 8) & 0xff, false).c_str(), combiner_input(f0 & 0xff, false).c_str());
     appendf(out, "  final A   = %s   (E = %s, F = %s)%s%s%s\n", combiner_input((f1 >> 8) & 0xff, true).c_str(),
             combiner_input(f1 >> 24, false).c_str(), combiner_input((f1 >> 16) & 0xff, false).c_str(),
             (f1 & 0x80) ? " clamp-sum" : "", (f1 & 0x40) ? " 1-v1" : "", (f1 & 0x20) ? " 1-r0" : "");
-    if (d.final_factor0 || d.final_factor1)
-        appendf(out, "  final c0 = %08x  c1 = %08x\n", d.final_factor0, d.final_factor1);
+    if (draw.final_factor0 || draw.final_factor1)
+        appendf(out, "  final c0 = %08x  c1 = %08x\n", draw.final_factor0, draw.final_factor1);
 }
 
 // The output registers' names (oPos 0, oD0 3, oD1 4, oFog 5, oPts 6, oB0 7, oB1 8, oT0-oT3 9-12).
@@ -300,9 +300,9 @@ std::string summary(const graphics::render_command &command) {
         appendf(out, report->serial ? "report %u" : "report clear", report->serial);
         return out;
     }
-    const auto &d = std::get<graphics::draw_capture_t>(command);
-    const auto &rs = d.rs;
-    appendf(out, "%s %u %s @%08x", primitive(d.prim), d.count, d.execution_mode ? "vp" : "ff", d.surface_state.color_offset);
+    const auto &draw = std::get<graphics::draw_capture_t>(command);
+    const auto &rs = draw.rs;
+    appendf(out, "%s %u %s @%08x", primitive(draw.prim), draw.count, draw.execution_mode ? "vp" : "ff", draw.surface_state.color_offset);
     if (rs.depth_test_enable) appendf(out, " Z%s%s", compare(rs.depth_func), rs.depth_mask ? "+w" : "");
     else if (rs.depth_mask) appendf(out, " Zw");
     if (rs.stencil_test_enable)
@@ -313,7 +313,7 @@ std::string summary(const graphics::render_command &command) {
     if (rs.color_mask != 0xffffffffu) appendf(out, " M%08x", rs.color_mask);
     if (rs.cull_enable) appendf(out, " cull-%s", cull_face(rs.cull_face));
     u32 textures = 0;
-    for (const auto &stage : d.stages) textures += (stage.control0 >> 30) & 1;
+    for (const auto &stage : draw.stages) textures += (stage.control0 >> 30) & 1;
     if (textures) appendf(out, " tex%u", textures);
     return out;
 }
@@ -339,26 +339,26 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
         appendf(out, "%s\n", surface_line(report->surface_state).c_str());
         return out;
     }
-    const auto &d = std::get<graphics::draw_capture_t>(command);
-    const auto &rs = d.rs;
-    appendf(out, "%s\n", surface_line(d.surface_state).c_str());
-    appendf(out, "vertices %u (%u records)", d.count, d.records);
-    if (!d.parts.empty()) {
-        appendf(out, ", %zu draws recorded as one", d.parts.size());
+    const auto &draw = std::get<graphics::draw_capture_t>(command);
+    const auto &rs = draw.rs;
+    appendf(out, "%s\n", surface_line(draw.surface_state).c_str());
+    appendf(out, "vertices %u (%u records)", draw.count, draw.records);
+    if (!draw.parts.empty()) {
+        appendf(out, ", %zu draws recorded as one", draw.parts.size());
         size_t other = 0;
-        for (const auto &part : d.parts) other += part.cull_face != rs.cull_face;
+        for (const auto &part : draw.parts) other += part.cull_face != rs.cull_face;
         if (other) appendf(out, " (%zu culling %s)", other, cull_face(rs.cull_face == 0x0404 ? 0x0405 : 0x0404));
     }
-    if (d.execution_mode) appendf(out, ", program at %u", d.prog_start);
+    if (draw.execution_mode) appendf(out, ", program at %u", draw.prog_start);
     else appendf(out, ", fixed function");
     if (program_id) appendf(out, " (program #%u)", program_id);
     if (constants_id) appendf(out, " constants #%u", constants_id);
     appendf(out, "\n");
     appendf(out, "depth: test %u %s write %u%s%s clip %.9g..%.9g", rs.depth_test_enable, compare(rs.depth_func), rs.depth_mask,
-            rs.w_buffer ? " w-buffer" : "", rs.depth_clamp ? " clamp" : "", as_float(d.clip_min), as_float(d.clip_max));
+            rs.w_buffer ? " w-buffer" : "", rs.depth_clamp ? " clamp" : "", as_float(draw.clip_min), as_float(draw.clip_max));
     if (rs.offset_fill || rs.offset_line || rs.offset_point)
-        appendf(out, " offset %g x slope + %g (fill %u line %u point %u)", as_float(d.offset_factor),
-                as_float(d.offset_bias), rs.offset_fill, rs.offset_line, rs.offset_point);
+        appendf(out, " offset %g x slope + %g (fill %u line %u point %u)", as_float(draw.offset_factor),
+                as_float(draw.offset_bias), rs.offset_fill, rs.offset_line, rs.offset_point);
     if (rs.depth_replace) appendf(out, " replaced (dot-zw)");
     appendf(out, "\n");
     appendf(out, "stencil: test %u write %u %s ref %02x read %02x write %02x fail %s zfail %s zpass %s\n",
@@ -367,33 +367,33 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
             stencil_op(rs.stencil_op_zpass));
     appendf(out, "color: mask %08x blend %u %s %s %s constant %08x alpha-test %u %s %02x dither %u\n", rs.color_mask,
             rs.blend_enable, blend_factor(rs.blend_sfactor), blend_factor(rs.blend_dfactor),
-            blend_equation(rs.blend_equation), d.blend_color, rs.alpha_test_enable, compare(rs.alpha_func), rs.alpha_ref,
+            blend_equation(rs.blend_equation), draw.blend_color, rs.alpha_test_enable, compare(rs.alpha_func), rs.alpha_ref,
             rs.dither_enable);
     appendf(out, "raster: cull %u %s front %s polygon %s/%s shade %s", rs.cull_enable, cull_face(rs.cull_face),
             rs.front_face == 0x0900 ? "cw" : "ccw", polygon_mode(rs.front_polygon_mode),
-            polygon_mode(rs.back_polygon_mode), d.raster.shade_mode == 0x1d00 ? "flat" : "smooth");
-    if (d.raster.window_clip_type || d.raster.window_clip_horizontal[0] != 0x0fff0000 ||
-        d.raster.window_clip_vertical[0] != 0x0fff0000)
-        appendf(out, " window-clip %s %08x/%08x", d.raster.window_clip_type ? "exclusive" : "inclusive",
-                d.raster.window_clip_horizontal[0], d.raster.window_clip_vertical[0]);
-    if (d.raster.stipple_enable) appendf(out, " stipple");
-    if (d.raster.logic_op_enable) appendf(out, " logic-op %04x", d.raster.logic_op);
-    if (d.raster.antialiasing_control) appendf(out, " aa %08x", d.raster.antialiasing_control);
-    if (d.prim == 1 || rs.front_polygon_mode == 0x1b00)
-        appendf(out, " point %g%s", static_cast<f32>(d.raster.point_size) / 8.f, d.raster.point_sprite ? " sprite" : "");
-    if (d.prim >= 2 && d.prim <= 4) appendf(out, " line %g", static_cast<f32>(d.raster.line_width) / 8.f);
-    if (d.count_zpass) appendf(out, " counts-zpass");
+            polygon_mode(rs.back_polygon_mode), draw.raster.shade_mode == 0x1d00 ? "flat" : "smooth");
+    if (draw.raster.window_clip_type || draw.raster.window_clip_horizontal[0] != 0x0fff0000 ||
+        draw.raster.window_clip_vertical[0] != 0x0fff0000)
+        appendf(out, " window-clip %s %08x/%08x", draw.raster.window_clip_type ? "exclusive" : "inclusive",
+                draw.raster.window_clip_horizontal[0], draw.raster.window_clip_vertical[0]);
+    if (draw.raster.stipple_enable) appendf(out, " stipple");
+    if (draw.raster.logic_op_enable) appendf(out, " logic-op %04x", draw.raster.logic_op);
+    if (draw.raster.antialiasing_control) appendf(out, " aa %08x", draw.raster.antialiasing_control);
+    if (draw.prim == 1 || rs.front_polygon_mode == 0x1b00)
+        appendf(out, " point %g%s", static_cast<f32>(draw.raster.point_size) / 8.f, draw.raster.point_sprite ? " sprite" : "");
+    if (draw.prim >= 2 && draw.prim <= 4) appendf(out, " line %g", static_cast<f32>(draw.raster.line_width) / 8.f);
+    if (draw.count_zpass) appendf(out, " counts-zpass");
     appendf(out, "\n");
     appendf(out, "attributes:");
     for (u32 a = 0; a < 16; ++a) {
-        const u32 format = d.vfmt[a], size = (format >> 4) & 0xf;
-        if (d.slot[a] >= 0)
+        const u32 format = draw.vfmt[a], size = (format >> 4) & 0xf;
+        if (draw.slot[a] >= 0)
             appendf(out, " v%u=%s x%u", a, vertex_type(format & 0xf), size);
-        else if (d.constant[a] != std::array<f32, 4>{0, 0, 0, 1})
-            appendf(out, " v%u=(%g %g %g %g)", a, d.constant[a][0], d.constant[a][1], d.constant[a][2], d.constant[a][3]);
+        else if (draw.constant[a] != std::array<f32, 4>{0, 0, 0, 1})
+            appendf(out, " v%u=(%g %g %g %g)", a, draw.constant[a][0], draw.constant[a][1], draw.constant[a][2], draw.constant[a][3]);
     }
     appendf(out, "\n");
-    fragment(out, d);
+    fragment(out, draw);
     return out;
 }
 
@@ -406,31 +406,31 @@ std::string fragment_program(const graphics::draw_capture_t &draw) {
 std::string fixed_function(const graphics::draw_capture_t &draw) {
     std::string out;
     if (!draw.fixed_function) return out;
-    const auto &ff = *draw.fixed_function;
+    const auto &fixed = *draw.fixed_function;
     appendf(out, "lighting %u lights %08x model %08x color-material %08x normalize %u separate-specular %u two-side %u\n",
-            ff.lighting, ff.enabled_lights, ff.light_model, ff.color_material, ff.normalize, ff.separate_specular,
-            ff.two_side);
-    appendf(out, "scene (%g %g %g) factor (%g %g %g) alpha %g skin %u\n", ff.scene[0], ff.scene[1], ff.scene[2],
-            ff.factor[0], ff.factor[1], ff.factor[2], ff.alpha, ff.skin_mode);
+            fixed.lighting, fixed.enabled_lights, fixed.light_model, fixed.color_material, fixed.normalize, fixed.separate_specular,
+            fixed.two_side);
+    appendf(out, "scene (%g %g %g) factor (%g %g %g) alpha %g skin %u\n", fixed.scene[0], fixed.scene[1], fixed.scene[2],
+            fixed.factor[0], fixed.factor[1], fixed.factor[2], fixed.alpha, fixed.skin_mode);
     for (u32 light = 0; light < 8; ++light) {
-        const u32 kind = (ff.enabled_lights >> (2 * light)) & 3;
+        const u32 kind = (fixed.enabled_lights >> (2 * light)) & 3;
         if (!kind) continue;
-        const auto &l = ff.lights[light];
+        const auto &light_state = fixed.lights[light];
         appendf(out, "light%u %s ambient (%g %g %g) diffuse (%g %g %g) specular (%g %g %g)", light,
-                kind == 1 ? "infinite" : kind == 2 ? "local" : "spot", l.ambient[0], l.ambient[1], l.ambient[2],
-                l.diffuse[0], l.diffuse[1], l.diffuse[2], l.specular[0], l.specular[1], l.specular[2]);
-        if (kind == 1) appendf(out, " direction (%g %g %g)\n", l.direction[0], l.direction[1], l.direction[2]);
-        else appendf(out, " position (%g %g %g) attenuation (%g %g %g) range %g\n", l.position[0], l.position[1],
-                     l.position[2], l.attenuation[0], l.attenuation[1], l.attenuation[2], l.range);
+                kind == 1 ? "infinite" : kind == 2 ? "local" : "spot", light_state.ambient[0], light_state.ambient[1], light_state.ambient[2],
+                light_state.diffuse[0], light_state.diffuse[1], light_state.diffuse[2], light_state.specular[0], light_state.specular[1], light_state.specular[2]);
+        if (kind == 1) appendf(out, " direction (%g %g %g)\n", light_state.direction[0], light_state.direction[1], light_state.direction[2]);
+        else appendf(out, " position (%g %g %g) attenuation (%g %g %g) range %g\n", light_state.position[0], light_state.position[1],
+                     light_state.position[2], light_state.attenuation[0], light_state.attenuation[1], light_state.attenuation[2], light_state.range);
     }
     for (u32 stage = 0; stage < 4; ++stage) {
-        const auto &gen = ff.texgen[stage];
-        if (gen[0] || gen[1] || gen[2] || gen[3] || ff.texture_matrix_enable[stage])
+        const auto &gen = fixed.texgen[stage];
+        if (gen[0] || gen[1] || gen[2] || gen[3] || fixed.texture_matrix_enable[stage])
             appendf(out, "texgen%u %04x %04x %04x %04x matrix %u\n", stage, gen[0], gen[1], gen[2], gen[3],
-                    ff.texture_matrix_enable[stage]);
+                    fixed.texture_matrix_enable[stage]);
     }
-    appendf(out, "fog enable %u mode %08x coord %08x color %08x coefficients (%g %g %g)\n", ff.fog_enable, ff.fog_mode,
-            ff.fog_coord, ff.fog_color, ff.fog_coefficients[0], ff.fog_coefficients[1], ff.fog_coefficients[2]);
+    appendf(out, "fog enable %u mode %08x coord %08x color %08x coefficients (%g %g %g)\n", fixed.fog_enable, fixed.fog_mode,
+            fixed.fog_coord, fixed.fog_color, fixed.fog_coefficients[0], fixed.fog_coefficients[1], fixed.fog_coefficients[2]);
     return out;
 }
 

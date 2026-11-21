@@ -4,9 +4,9 @@
 
 namespace NVxx {
 namespace {
-void store_constant(graphics &pg, u32 at, u32 parameter) {
-    if (at < pg.transform_constants.size()) pg.transform_constants[at] = parameter;
-    pg.constant_blocks.written = true;
+void store_constant(graphics &pgraph, u32 at, u32 parameter) {
+    if (at < pgraph.transform_constants.size()) pgraph.transform_constants[at] = parameter;
+    pgraph.constant_blocks.written = true;
 }
 }
 

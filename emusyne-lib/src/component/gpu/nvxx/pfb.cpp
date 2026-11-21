@@ -46,9 +46,9 @@ bool core::pfb_read(u32 offset, u8 width, u32 &value) const {
         value = 0;
         return true;
     }
-    const i32 n = pfb_index(offset);
-    if (n < 0 || !(pfb.written & (1u << n))) return false;
-    value = pfb.controls[n];
+    const i32 slot = pfb_index(offset);
+    if (slot < 0 || !(pfb.written & (1u << slot))) return false;
+    value = pfb.controls[slot];
     return true;
 }
 
@@ -63,10 +63,10 @@ bool core::pfb_write(u32 offset, u8 width, u32 value) {
         pfb.protection = value;
         return true;
     }
-    const i32 n = pfb_index(offset);
-    if (n < 0) return false;
-    pfb.controls[n] = value;
-    pfb.written |= 1u << n;
+    const i32 slot = pfb_index(offset);
+    if (slot < 0) return false;
+    pfb.controls[slot] = value;
+    pfb.written |= 1u << slot;
     return true;
 }
 

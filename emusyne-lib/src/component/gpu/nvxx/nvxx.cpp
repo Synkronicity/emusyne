@@ -76,9 +76,9 @@ bool core::read(u32 offset, u8 width, u32 &value) {
         if (pfifo_block(offset)) pfifo_pull();
         return true;
     }
-    const i32 n = width == 4 ? retained_index(offset) : -1;
-    if (n < 0) return false;
-    value = retained[n];
+    const i32 slot = width == 4 ? retained_index(offset) : -1;
+    if (slot < 0) return false;
+    value = retained[slot];
     return true;
 }
 
@@ -91,9 +91,9 @@ bool core::write(u32 offset, u8 width, u32 value) {
         else if (pfifo_block(offset) || user_space(offset)) pfifo_pull();
         return true;
     }
-    const i32 n = width == 4 ? retained_index(offset) : -1;
-    if (n < 0) return false;
-    retained[n] = value;
+    const i32 slot = width == 4 ? retained_index(offset) : -1;
+    if (slot < 0) return false;
+    retained[slot] = value;
     return true;
 }
 

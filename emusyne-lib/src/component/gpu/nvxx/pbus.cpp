@@ -55,17 +55,17 @@ bool core::pbus_read(u32 offset, u8 width, u32 &value) const {
         value = model.calibration_samples[pbus.controls[select] & 7];
         return true;
     }
-    const i32 n = pbus_index(offset);
-    if (width != 4 || n < 0 || !(pbus.written & (1u << n))) return false;
-    value = pbus.controls[n];
+    const i32 slot = pbus_index(offset);
+    if (width != 4 || slot < 0 || !(pbus.written & (1u << slot))) return false;
+    value = pbus.controls[slot];
     return true;
 }
 
 bool core::pbus_write(u32 offset, u8 width, u32 value) {
-    const i32 n = pbus_index(offset);
-    if (width != 4 || n < 0) return false;
-    pbus.controls[n] = value;
-    pbus.written |= 1u << n;
+    const i32 slot = pbus_index(offset);
+    if (width != 4 || slot < 0) return false;
+    pbus.controls[slot] = value;
+    pbus.written |= 1u << slot;
     return true;
 }
 

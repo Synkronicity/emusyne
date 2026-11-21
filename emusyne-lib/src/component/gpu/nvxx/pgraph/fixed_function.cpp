@@ -315,9 +315,9 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &state,
             }
         }
         if (state.texture_matrix_enable[stage]) {
-            const auto &m = state.texture_matrix[stage];
-            coordinate = transform({vec4{m[0], m[1], m[2], m[3]}, vec4{m[4], m[5], m[6], m[7]},
-                                    vec4{m[8], m[9], m[10], m[11]}, vec4{m[12], m[13], m[14], m[15]}}, coordinate);
+            const auto &matrix = state.texture_matrix[stage];
+            coordinate = transform({vec4{matrix[0], matrix[1], matrix[2], matrix[3]}, vec4{matrix[4], matrix[5], matrix[6], matrix[7]},
+                                    vec4{matrix[8], matrix[9], matrix[10], matrix[11]}, vec4{matrix[12], matrix[13], matrix[14], matrix[15]}}, coordinate);
         }
         out.tex[stage] = coordinate;
     }
