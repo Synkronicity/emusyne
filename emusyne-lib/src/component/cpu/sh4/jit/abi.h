@@ -121,22 +121,34 @@ struct sh4_mir_layout { i64 r, pc, sr, macl, mach, ram_base, pr, mc_ptr, fb0, fb
                             net_off,
                             pteh, tlb_epoch, dxl_r, dxl_w; };
 
-struct sh4_mir_link { u32 start_pc; const u32 *page_ver; u32 ver[3]; u32 npages;
+struct sh4_mir_link {
+    u32 start_pc;
+    const u32 *page_ver;
+    u32 ver[3];
+    u32 npages;
     u32 blk_off{};
     u32 lit_pg_mask{};
     void **edge_slot{};
-    i64 cur_block_off{}; i64 native_fi_off{};
-    i64 sens_off{}; i64 slice_off{};
-    void *bake_block[2]{}; void *bake_fi[2]{}; u32 bake_va[2]{}; u32 bake_gen[2]{};
+    i64 cur_block_off{};
+    i64 native_fi_off{};
+    i64 sens_off{};
+    i64 slice_off{};
+    void *bake_block[2]{};
+    void *bake_fi[2]{};
+    u32 bake_va[2]{};
+    u32 bake_gen[2]{};
     i64 native_gen_off{};
     u8 bake_unguarded{};
     u8 fd_omit{};
     u8 out_baked_mask{};
-    u8 out_edge_kind{}; u32 out_edge_va[2]{}; };
+    u8 out_edge_kind{};
+    u32 out_edge_va[2]{};
+};
 
 static const char *const sh4_rpin_hr[] = {SH4_JIT_HR_RPIN_LIST};
 #if DC_CF_VERIFY
-inline u64 g_cf_mismatch = 0; inline u32 g_cf_mm_op = 0, g_cf_mm_blk = 0;
+inline u64 g_cf_mismatch = 0;
+inline u32 g_cf_mm_op = 0, g_cf_mm_blk = 0;
 #endif
 static constexpr u32 sh4_rpin_max = SH4_JIT_REGPIN_MAX;
 inline u32 sh4_rpin_base = 0; // first pinned guest reg (option sh4_jit_regpin_base). base 0 pins R0..:

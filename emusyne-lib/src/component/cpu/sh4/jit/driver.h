@@ -16,7 +16,11 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &L, const sh4_mir_dispat
     MIR_reg_t gret = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, "gret", SH4_JIT_HR_RET);
     u32 npin = regpin < sh4_rpin_max ? regpin : sh4_rpin_max;
     MIR_reg_t grp[SH4_JIT_REGPIN_MAX + 1];
-    for (u32 i = 0; i < npin; i++) { char rn[8]; snprintf(rn, sizeof rn, "gR%u", sh4_rpin_base + i); grp[i] = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, rn, sh4_rpin_hr[i]); }
+    for (u32 i = 0; i < npin; i++) {
+        char rn[8];
+        snprintf(rn, sizeof rn, "gR%u", sh4_rpin_base + i);
+        grp[i] = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, rn, sh4_rpin_hr[i]);
+    }
     MIR_reg_t t = MIR_new_func_reg(ctx, fn, MIR_T_I64, "t"), tfn = MIR_new_func_reg(ctx, fn, MIR_T_I64, "tfn");
     auto NR = [&](const char *nm) { return MIR_new_func_reg(ctx, fn, MIR_T_I64, nm); };
     MIR_reg_t cb = NR("cb"), s = NR("s"), pc = NR("pc"), off = NR("off"), so = NR("so"), fpscr = NR("fpscr"),
@@ -200,7 +204,11 @@ inline void *sh4_mir::build_epi_handler(const sh4_mir_layout &L, const sh4_mir_d
     MIR_reg_t gret = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, "gret", SH4_JIT_HR_RET);
     MIR_reg_t gnext = MIR_new_global_func_reg(ctx, fn, MIR_T_I64, "gnext", SH4_JIT_HR_NEXT);
     u32 npin = regpin < sh4_rpin_max ? regpin : sh4_rpin_max;
-    for (u32 i = 0; i < npin; i++) { char rn[8]; snprintf(rn, sizeof rn, "gR%u", sh4_rpin_base + i); MIR_new_global_func_reg(ctx, fn, MIR_T_I64, rn, sh4_rpin_hr[i]); }
+    for (u32 i = 0; i < npin; i++) {
+        char rn[8];
+        snprintf(rn, sizeof rn, "gR%u", sh4_rpin_base + i);
+        MIR_new_global_func_reg(ctx, fn, MIR_T_I64, rn, sh4_rpin_hr[i]);
+    }
     auto NR = [&](const char *nm) { return MIR_new_func_reg(ctx, fn, MIR_T_I64, nm); };
     MIR_reg_t t0 = NR("t0"), t1 = NR("t1"), t2 = NR("t2"), pc = NR("pc"), cb = NR("cb");
     auto AP = [&](MIR_insn_t i) { MIR_append_insn(ctx, fi, i); };
