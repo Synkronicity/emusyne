@@ -6,7 +6,7 @@ template<class Check> bool gpu_graph_control_tests(Check check) {
     gpu.write(0x400780,4,0x110a);
     if(!check(gpu.write(0x400080,4,0) && gpu.read(0x400080,4,value) && value==0 && gpu.pgraph.table_offset()==0x110a0))return false;
     gpu.write(0x400084,4,0x00118700);gpu.write(0x40008c,4,0xf3de0479);
-    if(!check(!gpu.write(0x400080,4,0x10000) && !gpu.write(0x400080,4,0xffffffff) && gpu.pgraph.control.debug1==0x00118700 && gpu.pgraph.control.debug3==0xf3de0479 && gpu.pgraph.table_offset()==0x110a0))return false;
+    if(!check(!gpu.write(0x400080,4,0x10000) && !gpu.write(0x400080,4,0xffffffff) && gpu.pgraph.control.values[graphics_control::debug1]==0x00118700 && gpu.pgraph.control.values[graphics_control::debug3]==0xf3de0479 && gpu.pgraph.table_offset()==0x110a0))return false;
     if(!check(!gpu.write(0x400084,4,0x01118700) && gpu.read(0x400084,4,value) && value==0x00118700 && !gpu.write(0x40008c,2,0)))return false;
     gpu.write(0x400b80,4,0x45ead10e);gpu.write(0x400b84,4,0);gpu.write(0x400b88,4,0);
     if(!check(gpu.read(0x400b80,4,value) && value==0x45ead10e && gpu.read(0x400b84,4,value) && value==0 && gpu.read(0x400b8c,4,value) && value==0 && !gpu.read(0x400880,4,value))){std::printf("DBG gc11: %d %d %d\n",gpu.read(0x400b80,4,value),gpu.read(0x400b84,4,value),gpu.read(0x400b8c,4,value));return false;}
