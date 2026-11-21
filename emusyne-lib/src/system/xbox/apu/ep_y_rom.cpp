@@ -578,7 +578,10 @@ std::array<u32, 0x800> make_y_rom() {
         for (const auto &row : channel_slots) {
             i32 n = 0;
             for (i32 s : row)
-                if (s >= 0) r[at++] = i24(s), ++n;
+                if (s >= 0) {
+                    r[at++] = i24(s);
+                    ++n;
+                }
             r[at++] = i24(5);
             for (++n; n < 6; ++n) r[at++] = i24(-1);
         }

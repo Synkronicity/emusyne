@@ -357,22 +357,31 @@ upload geometry(const object_2d &object, stream kind) {
     u32 point, in, out;
     switch (kind) {
         case stream::ifc:
-            point = object.method[IFC_POINT >> 2], in = object.method[IFC_SIZE_IN >> 2], out = object.method[IFC_SIZE_OUT >> 2];
+            point = object.method[IFC_POINT >> 2];
+            in = object.method[IFC_SIZE_IN >> 2];
+            out = object.method[IFC_SIZE_OUT >> 2];
             break;
         case stream::iifc:
-            point = object.method[IIFC_POINT >> 2], in = object.method[IIFC_SIZE_IN >> 2], out = object.method[IIFC_SIZE_OUT >> 2];
+            point = object.method[IIFC_POINT >> 2];
+            in = object.method[IIFC_SIZE_IN >> 2];
+            out = object.method[IIFC_SIZE_OUT >> 2];
             break;
         case stream::texup:
-            point = object.method[TEXUP_POINT >> 2], in = out = object.method[TEXUP_SIZE >> 2];
+            point = object.method[TEXUP_POINT >> 2];
+            in = out = object.method[TEXUP_SIZE >> 2];
             break;
         case stream::sifc:
-            point = 0, in = out = object.method[SIFC_SIZE_IN >> 2];
+            point = 0;
+            in = out = object.method[SIFC_SIZE_IN >> 2];
             break;
         case stream::gdi_c:
-            point = object.method[GDI_POINT_C >> 2], in = out = object.method[GDI_SIZE_C >> 2];
+            point = object.method[GDI_POINT_C >> 2];
+            in = out = object.method[GDI_SIZE_C >> 2];
             break;
         default:
-            point = object.method[GDI_POINT_E >> 2], in = object.method[GDI_SIZE_IN_E >> 2], out = object.method[GDI_SIZE_OUT_E >> 2];
+            point = object.method[GDI_POINT_E >> 2];
+            in = object.method[GDI_SIZE_IN_E >> 2];
+            out = object.method[GDI_SIZE_OUT_E >> 2];
             break;
     }
     return {static_cast<s16>(point), static_cast<s16>(point >> 16), in & 0xffff, in >> 16, out & 0xffff, out >> 16};

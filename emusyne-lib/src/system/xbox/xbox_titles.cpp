@@ -559,13 +559,19 @@ void core::apply_title_fixes() {
                 u32 physical;
                 if (!linear_physical(linear, physical)) {
                     all_now = false;
-                    if (!mismatch) mismatch = "is not mapped", mismatch_at = linear;
+                    if (!mismatch) {
+                        mismatch = "is not mapped";
+                        mismatch_at = linear;
+                    }
                     break;
                 }
                 const u8 *held = ram_at(physical);
                 const bool now = !std::memcmp(held, site.now.data() + n, run);
                 if (!now) all_now = false;
-                if (!now && std::memcmp(held, site.was.data() + n, run) && !mismatch) mismatch = "holds other bytes", mismatch_at = linear;
+                if (!now && std::memcmp(held, site.was.data() + n, run) && !mismatch) {
+                    mismatch = "holds other bytes";
+                    mismatch_at = linear;
+                }
                 n += run;
             }
         }

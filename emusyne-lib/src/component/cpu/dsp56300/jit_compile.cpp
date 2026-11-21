@@ -4505,7 +4505,10 @@ struct emitter {
             MIR_gen_set_debug_level(ctx, 2);
         }
         marker_sink sink;
-        if (fast) sink.recipe.resize(sites.size()), sink.use_offset.assign(sites.size(), ~0u);
+        if (fast) {
+            sink.recipe.resize(sites.size());
+            sink.use_offset.assign(sites.size(), ~0u);
+        }
         if (fast || !compiled.profile.empty()) {
             func->machine_code_marker = &note_marker;
             func->machine_code_marker_data = &sink;

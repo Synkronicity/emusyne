@@ -13,8 +13,14 @@ struct swizzle_masks {
 constexpr swizzle_masks swizzle_for(u32 width, u32 height) {
     swizzle_masks masks{};
     for (u32 bit = 1, address = 1; bit < width || bit < height; bit <<= 1) {
-        if (bit < width) masks.x |= address, address <<= 1;
-        if (bit < height) masks.y |= address, address <<= 1;
+        if (bit < width) {
+            masks.x |= address;
+            address <<= 1;
+        }
+        if (bit < height) {
+            masks.y |= address;
+            address <<= 1;
+        }
     }
     return masks;
 }
@@ -48,9 +54,18 @@ inline void unswizzle(const u8 *source, u32 width, u32 height, u32 bpp, std::vec
 inline void unswizzle_volume(const u8 *source, u32 width, u32 height, u32 depth, u32 bpp, std::vector<u8> &out) {
     u32 mx = 0, my = 0, mz = 0;
     for (u32 bit = 1, address = 1; bit < width || bit < height || bit < depth; bit <<= 1) {
-        if (bit < width) mx |= address, address <<= 1;
-        if (bit < height) my |= address, address <<= 1;
-        if (bit < depth) mz |= address, address <<= 1;
+        if (bit < width) {
+            mx |= address;
+            address <<= 1;
+        }
+        if (bit < height) {
+            my |= address;
+            address <<= 1;
+        }
+        if (bit < depth) {
+            mz |= address;
+            address <<= 1;
+        }
     }
     out.resize(static_cast<size_t>(width) * height * depth * bpp);
     u8 *to = out.data();

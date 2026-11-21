@@ -116,7 +116,9 @@ render_batch render_source::take(core &gpu, bool display) {
     gpu.host.flipped_at = ~0u;
     gpu.host.merged_draws = 0;
     gpu.host.same_state_serial = 0;
-    draws = gpu.host.draws, same_state_joins = gpu.host.same_state_joins, compared_joins = gpu.host.compared_joins;
+    draws = gpu.host.draws;
+    same_state_joins = gpu.host.same_state_joins;
+    compared_joins = gpu.host.compared_joins;
     gpu.host.recorded_writes.clear();
     gpu.host.recorded_reads.clear();
     ++generation;
