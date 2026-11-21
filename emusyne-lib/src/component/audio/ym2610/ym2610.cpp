@@ -35,6 +35,11 @@ void core::deserialize(serialized_state &state)
     L(timer_a); L(timer_b); L(io); L(status);
     L(adpcm_b); L(adpcm_a); L(eos_status); L(eos_flag_mask);
 #undef L
+    for (CHANNEL_FM &ch : channel) {
+        ch.ym2610 = this;
+        for (OPERATOR &op : ch.op)
+            op.ch = &ch;
+    }
 }
 
 #define SIGNe14to32(x) (((((x) >> 13) & 1) * 0xFFFFC000) | ((x) & 0x3FFF))
