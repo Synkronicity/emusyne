@@ -5,7 +5,7 @@
 #include "dc_gun.h"
 #include "dc_controller.h"
 #include "../dc_bus.h"
-#include "../holly/holly.h"
+#include "../holly/dc_holly.h"
 
 namespace DREAMCAST::PERIPHERAL {
 

@@ -10,7 +10,7 @@
 #include <vector>
 #include <array>
 #include <functional>
-#include "system/dreamcast/holly/holly.h"
+#include "system/dreamcast/holly/dc_holly.h"
 #include "helpers/work_pool.h"
 
 struct vk_context;

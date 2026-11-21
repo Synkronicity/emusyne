@@ -6,7 +6,7 @@
 #include "helpers/multisize_memaccess.h"
 #include "helpers/setbits.h"
 
-#include "aica.h"
+#include "dc_aica.h"
 #include "../dc_bus.h"
 #include "system/dreamcast/dc_diag.h"
 #include "../dc_debugger.h"

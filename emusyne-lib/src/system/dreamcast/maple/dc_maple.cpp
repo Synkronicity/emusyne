@@ -3,7 +3,7 @@
 
 #include "../dc_bus.h"
 #include "dc_maple.h"
-#include "../holly/holly.h"
+#include "../holly/dc_holly.h"
 
 namespace DREAMCAST::MAPLE {
 

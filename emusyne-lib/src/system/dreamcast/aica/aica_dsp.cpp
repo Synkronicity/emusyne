@@ -1,4 +1,4 @@
-#include "aica.h"
+#include "dc_aica.h"
 #include "helpers/dc_diag.h"
 #include "helpers/setbits.h"
 #include "helpers/minmax.h"

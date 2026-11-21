@@ -7,7 +7,7 @@
 #include <vector>
 #include "render/dc_gpu_renderer_vk.h"
 #include "render/vk_context.h"
-#include "system/dreamcast/holly/holly.h"
+#include "system/dreamcast/holly/dc_holly.h"
 
 using namespace DREAMCAST::HOLLY;
 namespace {

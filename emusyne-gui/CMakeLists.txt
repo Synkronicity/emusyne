@@ -131,7 +131,7 @@ target_include_directories(
 )
 
 target_compile_definitions(emusyne-gui PRIVATE JSM_VULKAN)
-# MIR headers leak into aica.h consumers via the ARM7 JIT (arm32_mir.h); SYSTEM so MIR's warnings don't trip -Werror.
+# MIR headers leak into dc_aica.h consumers via the ARM7 JIT (arm32_mir.h); SYSTEM so MIR's warnings don't trip -Werror.
 target_include_directories(emusyne-gui SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
 target_link_libraries(emusyne-gui PRIVATE emusyne-vulkan emusyne-frontend emusyne-lib ${EMUSYNE_SDL3_LIBRARY} emusyne-pc-el1 emusyne-net)
 # A headset's view on Android (src/xr_quest.cpp, the GUI's --xr): the Khronos OpenXR loader's AAR, unpacked

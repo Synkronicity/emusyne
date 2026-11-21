@@ -12,11 +12,11 @@
 #include "maple/dc_mouse.h"
 #include "maple/dc_gun.h"
 #include "dc_mem.h"
-#include "holly/holly.h"
+#include "holly/dc_holly.h"
 #include "helpers/better_irq_multiplexer.h"
 #include "dc_gdrom.h"
 #include "dc_g2.h"
-#include "aica/aica.h"
+#include "aica/dc_aica.h"
 #include "component/cpu/sh4/sh4.h"
 
 namespace DREAMCAST {
