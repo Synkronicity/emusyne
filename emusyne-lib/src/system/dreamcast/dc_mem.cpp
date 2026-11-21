@@ -472,7 +472,7 @@ void core::setup_mmap() {
     bind(0x0070'0000, 0x007F'FFFF, this, read_aica_reg, write_aica_reg);
     bind(0x0080'0000, 0x00FF'FFFF, this, read_aica_mem, write_aica_mem); // AICA wave RAM: 2MB mirrored across the full 8MB G2 window
     bind(0x0100'0000, 0x01FF'FFFF, this, read_nothing, write_nothing); // G2 Ext. Device area
-    watch_vram(false);
+    watch_vram(holly.vram_pending);
     bind(0x0C00'0000, 0x0FFF'FFFF, RAM, read_RAM, write_RAM); // 16MB system RAM, mirrored across the full 64MB area
     bind(0x1400'0000, 0x1FFF'FFFF, this, read_nothing, write_nothing); // areas 5-7 unused. Some games zero-clear buffers through area-7 aliases.
 
