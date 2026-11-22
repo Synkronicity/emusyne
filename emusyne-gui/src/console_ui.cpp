@@ -577,11 +577,11 @@ void console_ui::stop_search() {
 
 std::vector<const core_mode_description *> console_ui::offered_modes(imgui_emusyne_app &app,
                                                                      const core_family_description &f) const {
+    // A launch for one system (--system) offers it whether or not it is among the chosen systems.
+    const bool launched_for = &f == scope && !scope_auto;
     std::vector<const core_mode_description *> modes;
-    for (const core_mode_description &mode : f.modes) {
-        const std::string id(mode.id.value);
-        if (gui_mode_offered(mode, app.settings.get_development_mode_enabled(id.c_str()))) modes.push_back(&mode);
-    }
+    for (const core_mode_description &mode : f.modes)
+        if (launched_for ? app.mode_available(mode) : app.mode_offered(mode)) modes.push_back(&mode);
     return modes;
 }
 
@@ -1552,6 +1552,8 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::other_settings, "Other settings"});
     } else if (page == settings_page::other) {
         rows.push_back({settings_row::heading, "Emulator"});
+        // The systems offered: a build of one has none to choose, and they wait while a game runs.
+        if (!settings_live && app.available_families().size() > 1) rows.push_back({settings_row::systems, "Systems"});
         rows.push_back({settings_row::fast_forward, "Fast-forward speed"});
         rows.push_back({settings_row::on_boot, "When a game starts"});
         rows.push_back({settings_row::perf_log, "Performance log"});
@@ -1565,6 +1567,29 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
     } else if (page == settings_page::hotkeys) {
         rows.push_back({settings_row::heading, "Hotkeys"});
         for (const hotkey_action &h : hotkey_actions) rows.push_back({settings_row::hotkey, h.label, h.key});
+    } else if (page == settings_page::systems) {
+        rows.push_back({settings_row::heading, "Every system"});
+        rows.push_back({settings_row::systems_all, "All"});
+        rows.push_back({settings_row::systems_none, "None"});
+        // Each maker's systems under its name, the makers and their systems in alphabetical order.
+        std::vector<const core_family_description *> families = app.available_families();
+        std::sort(families.begin(), families.end(), [](const core_family_description *left, const core_family_description *right) {
+            const std::string_view left_maker = core_family_maker(*left), right_maker = core_family_maker(*right);
+            const auto less = [](std::string_view a, std::string_view b) {
+                return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+                    return std::tolower(static_cast<unsigned char>(x)) < std::tolower(static_cast<unsigned char>(y));
+                });
+            };
+            return left_maker != right_maker ? less(left_maker, right_maker) : less(left->label, right->label);
+        });
+        std::string_view maker{"\x01"};
+        for (const core_family_description *f : families) {
+            if (core_family_maker(*f) != maker) {
+                maker = core_family_maker(*f);
+                rows.push_back({settings_row::heading, maker.empty() ? "Others" : std::string(maker)});
+            }
+            rows.push_back({settings_row::system, std::string(f->label), std::string(f->id.value)});
+        }
     } else {
         rows.push_back({settings_row::heading, "Controllers"});
         if (!gp::count()) rows.push_back({settings_row::note, "No controller connected"});
@@ -1768,6 +1793,24 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         app.xbox_saves.message.clear();
         app.xbox_saves.refresh(app);
         break;
+    case settings_row::systems:
+        if (step) return;
+        current = screen::systems;
+        settings_focus = 0;
+        list_scroll = 0;
+        break;
+    case settings_row::system:
+        app.settings.set_system_enabled(row.key, !app.settings.get_system_enabled(row.key));
+        break;
+    case settings_row::systems_all: case settings_row::systems_none: {
+        if (step) return;
+        std::vector<std::pair<std::string, bool>> all;
+        for (const core_family_description *f : app.available_families())
+            all.emplace_back(std::string(f->id.value), row.kind == settings_row::systems_all);
+        app.settings.set_systems_enabled(all);
+        show_toast(row.kind == settings_row::systems_all ? "Every system is on" : "Every system is off");
+        break;
+    }
     case settings_row::quit:
         if (!step) request_quit();
         break;
@@ -1818,6 +1861,11 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
     case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
+    case console_ui::settings_row::system: return app.settings.get_system_enabled(row.key) ? "On" : "Off";
+    case console_ui::settings_row::systems: {
+        const size_t on = app.offered_families().size(), all = app.available_families().size();
+        return on == all ? "All" : std::to_string(on) + " of " + std::to_string(all);
+    }
     default: return "";
     }
 }
@@ -1832,6 +1880,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
+    case row_t::system:
         return true;
     default: return false;
     }
@@ -1957,7 +2006,8 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const float w = std::min(text_size(22 * s, shown.c_str()).x, value_room);
             text_fit(dl, 22 * s, {b.x - 20 * s - w, text_y}, value_color, shown, value_room);
         } else if (row.kind == settings_row::other_settings || row.kind == settings_row::controllers ||
-                   row.kind == settings_row::hotkeys || row.kind == settings_row::xbox_saves) {
+                   row.kind == settings_row::hotkeys || row.kind == settings_row::xbox_saves ||
+                   row.kind == settings_row::systems) {
             text(dl, 22 * s, {b.x - 36 * s, text_y}, COL_DIM, "›");
         }
     }
@@ -2008,6 +2058,14 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                    "each one is.";
         } else if (row.kind == settings_row::window_mode) {
             help = "This interface fullscreen, or in a window.";
+        } else if (row.kind == settings_row::systems || row.kind == settings_row::system) {
+            help = "The systems this interface and the desktop's menus offer. With only one on, this is that "
+                   "system's emulator: it opens on its games.";
+        } else if (row.kind == settings_row::systems_all) {
+            help = "Turns every system on.";
+        } else if (row.kind == settings_row::systems_none) {
+            help = "Turns every system off, to turn on only the ones you want. With none on, the first screen "
+                   "offers to turn them all on again.";
         } else if (row.kind == settings_row::controllers) {
             help = "Which player each controller drives, the sticks and rumble.";
         } else if (row.kind == settings_row::pad_player || row.kind == settings_row::keyboard_player) {
@@ -2118,6 +2176,19 @@ void console_ui::render_home(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     // The product's name, or for the multi-system default product, the window's own "Emusyne Emulators".
     draw_header(dl, s, std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu") ? EMUSYNE_PRODUCT_NAME : "Emusyne Emulators",
                 "Choose a system", -1);
+    if (families.empty() && !app.available_families().empty()) {
+        // Every system turned off (Other settings > Systems): A turns them all on again.
+        if (active) draw_footer(dl, s, {{"B", "Quit"}, {"A", "Turn them all on"}});
+        else draw_footer(dl, s, {{"A", "Turn them all on"}});
+        text(dl, 24 * s, {vp->Pos.x + 40 * s, vp->Pos.y + 140 * s}, COL_DIM, "No system is on.");
+        if (nav.accept) {
+            std::vector<std::pair<std::string, bool>> all;
+            for (const core_family_description *f : app.available_families()) all.emplace_back(std::string(f->id.value), true);
+            app.settings.set_systems_enabled(all);
+            show_toast("Every system is on");
+        }
+        return;
+    }
     if (families.empty()) {
         if (active) draw_footer(dl, s, {{"B", "Quit"}, {"A", "Open"}});
         else draw_footer(dl, s, {{"A", "Open"}});
@@ -2633,14 +2704,28 @@ void console_ui::render(imgui_emusyne_app &app) {
     read_wheel();
     ImDrawList *dl = ImGui::GetWindowDrawList();
     settings_live = false;
-    // A build of one system (EMUSYNE_CORES=xbox) is that system's emulator: its games, no home screen.
-    if (!scope && !scope_checked) {
-        scope_checked = true;
-        if (const auto families = offered_families(app); families.size() == 1) {
+    // A build of one system (EMUSYNE_CORES=xbox) is that system's emulator: its games, no home screen. So is a
+    // build of more with one of them chosen (Settings > Systems), followed when the choice changes, back on the
+    // home or games screen.
+    if ((!scope || scope_auto) && systems_seen != app.settings.systems_revision() &&
+        (current == screen::home || current == screen::games)) {
+        systems_seen = app.settings.systems_revision();
+        const auto families = app.offered_families();
+        if (scope_auto && (families.size() != 1 || families.front() != scope)) {
+            scope = family = nullptr;
+            scope_auto = false;
+            current = screen::home;
+        }
+        if (!scope && families.size() == 1) {
             scope = family = families.front();
+            scope_auto = true;
             current = screen::games;
         }
     }
+    // A system turned off has no games or settings here.
+    if (family && family != scope && (current == screen::home || current == screen::games) &&
+        offered_modes(app, *family).empty())
+        family = nullptr;
     if (!family && current != screen::home) current = screen::home;
     if (current != screen::games) list_top_row = -1;
 
@@ -2678,6 +2763,13 @@ void console_ui::render(imgui_emusyne_app &app) {
         draw_header(dl, s, "Other settings", std::string(family->label).c_str(), -1);
         draw_footer(dl, s, {{"B", "Back"}, {"Y", "Quick menu"}, {"A", "Change"}});
         render_settings(app, dl, s, nav, settings_page::other, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
+                        vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
+        break;
+    case screen::systems:
+        if (nav.back) { current = screen::other_settings; settings_focus = 0; list_scroll = 0; break; }
+        draw_header(dl, s, "Systems", nullptr, -1);
+        draw_footer(dl, s, {{"B", "Back"}, {"A", "Change"}});
+        render_settings(app, dl, s, nav, settings_page::systems, vp->Pos.x + 16 * s, vp->Pos.y + 100 * s,
                         vp->Pos.x + vp->Size.x - 16 * s, vp->Pos.y + vp->Size.y - 64 * s);
         break;
     case screen::controllers:

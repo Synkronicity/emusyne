@@ -107,20 +107,20 @@ struct console_ui {
         enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, save_report, hotkeys, hotkey,
-                      xbox_saves, quit } kind{heading};
+                      xbox_saves, systems, system, systems_all, systems_none, quit } kind{heading};
         std::string label;
-        std::string key;         // the option's key; hotkey: its action ([hotkeys])
+        std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID
         int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
                                  // bios_file: the file's place in the model's BIOS check
     };
     // The settings lists: a system's, Other settings, Controllers, Hotkeys.
-    enum class settings_page { system, other, controllers, hotkeys };
+    enum class settings_page { system, other, controllers, hotkeys, systems };
     // The orders the home's systems and a games list are in: the most recently used first, then those never
     // used in alphabetical order; alphabetical; the favorites first, then the rest, each part as Last used.
     enum class sort_mode { last_used, alphabetical, favorites };
 
 private:
-    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves };
+    enum class screen { home, games, settings, other_settings, controllers, hotkeys, xbox_saves, systems };
     struct nav_input {
         bool up{}, down{}, left{}, right{}, accept{}, back{}, tab_prev{}, tab_next{}, alt{}, alt2{};
         bool letter_prev{}, letter_next{}; // the triggers: the games list's previous or next letter
@@ -171,7 +171,10 @@ private:
     double strip_until{};                     // menu_strip shows until then
     int menu_page{};                        // 0 the menu, 1 settings, 2 Other settings, 3 Controllers, 4 Hotkeys
     int controllers_back{};                   // the page Controllers goes back to
-    bool scope_checked{};                     // a build of one system is scoped to it (render)
+    // One offered system scopes the session to it (render), as a build of one system is; the chosen systems'
+    // revision (Settings > Systems) that was last looked at.
+    bool scope_auto{};
+    u32 systems_seen{~0u};
     int menu_focus{};
     bool resume_on_close{};
     bool resume_pending{};                    // play again once no button is held

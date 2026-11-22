@@ -115,12 +115,24 @@ struct imgui_emusyne_app {
     // The on-boot action a load takes: without the full GUI, a game always plays (no Play button to press).
     [[nodiscard]] AppSettings::OnBootAction on_boot_action() const;
     void render_first_run_screen(); // first-launch Installed/Portable profile picker (full-window mode)
+    // A machine mode this build offers, once opted in where it needs that (Settings > Experimental Cores).
+    [[nodiscard]] bool mode_available(const core_mode_description &mode) const;
+    // ...whose system is also among the chosen ones (Settings > Systems): what the menus and the console offer.
+    [[nodiscard]] bool mode_offered(const core_mode_description &mode) const;
+    // The systems with a mode available, and those with a mode offered. One offered system makes this that
+    // system's emulator, as a build of one system is: File > New and Load act on it, the console opens on its games.
+    [[nodiscard]] std::vector<const core_family_description *> available_families() const;
+    [[nodiscard]] std::vector<const core_family_description *> offered_families() const;
+    // The window's title with no machine open.
+    [[nodiscard]] std::string idle_window_title() const;
     void render_perf_advice_modal(); // "running below full speed" advisor (CPU/GPU-bound recommendations)
     void render_spatial_sound_hint(); // Windows: an Xbox game on headphones without spatial sound, once ever
     void render_cpu_profile_controls();
     std::string cpu_profile_error;
     void at_end();
     void load_path_for_system(jsm::systems system, const char *path, bool is_folder);
+    // A load whose system is turned off (Settings > Systems): says so, and opens that page in the desktop interface.
+    void refuse_system_off(jsm::systems system);
     // `media`: launch media to run in the machine instead of what it last had in that slot (an Xbox
     // game disc opened in the last Xbox machine).
     void load_machine_bundle(const char *path, const char *media = nullptr);
@@ -338,6 +350,8 @@ struct imgui_emusyne_app {
     bool done = false;
     bool needs_first_run = false; // no profile found at startup -> show the Installed/Portable picker
     bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
+    std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
+    int first_run_system_focus = 0; // the system a controller's D-pad is on
     int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
     bool startup_has_load = false;
     bool startup_boot_bios = false;
@@ -610,7 +624,7 @@ struct imgui_emusyne_app {
     int applied_ui_theme = -1;
     ImVec4 window_clear{0.03f, 0.03f, 0.035f, 1.0f};
     void apply_ui_theme();
-    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=In Development
+    int settings_nav = 0; // 0=General, 1=BIOS, 2=Hotkeys, 3=Input, 4=Options, 5=Compatibility, 6=Experimental Cores, 7=Systems
     std::string pending_development_mode_id;   // a mode ID, or a hardware ID when the flag below is set
     std::string pending_development_mode_label;
     bool pending_development_hardware = false;
@@ -690,6 +704,7 @@ struct imgui_emusyne_app {
     void render_settings_page_options();
     void render_settings_page_compatibility();
     void render_settings_page_dev();
+    void render_settings_page_systems();
     void render_save_manager();
     // The Xbox's game saves (xbox_saves_page): System > Xbox Saves.
     void render_xbox_saves_window();

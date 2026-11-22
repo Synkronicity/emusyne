@@ -343,6 +343,13 @@ public:
     // (INI: [development_hardware], "<mode>.<field>.<choice>" = 0/1).
     bool get_development_hardware_enabled(const char *hardware_id) const;
     void set_development_hardware_enabled(const char *hardware_id, bool enabled);
+    // The systems the interfaces offer, chosen at the first launch and in Settings > Systems (INI: [systems],
+    // family ID = 0/1). A system the section does not name is on.
+    bool get_system_enabled(std::string_view family_id) const;
+    void set_system_enabled(std::string_view family_id, bool enabled);
+    void set_systems_enabled(const std::vector<std::pair<std::string, bool>> &choices);
+    // Counts the changes to the chosen systems, for whoever keeps something that follows them.
+    u32 systems_revision() const { return m_systems_revision; }
 
     // Device -> player assignment (INI: [input.{core}.devices]).
     //  kbd_player: which player the keyboard drives (1..4, or 0 = none). Default 1.
@@ -370,6 +377,7 @@ private:
     std::vector<RecentMachineEntry> recent_machine_entries;
     std::vector<std::string> used_systems, used_games, favorite_systems, favorite_games;
     u32 m_usage_stamp{};
+    u32 m_systems_revision{};
     ProfileMode m_mode{ProfileMode::Installed};
 public:
     std::string ini_path() const; // installed_ini_path() or portable_ini_path() per m_mode

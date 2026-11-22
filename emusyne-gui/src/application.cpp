@@ -111,11 +111,6 @@ extern char **environ;
 #include "console_log.h"
 #include "helpers/test_env.h"
 
-// The window's title with no machine open: the product's name (cmake/EmusyneProduct.cmake), or for
-// the multi-system default product, "Emusyne Emulators".
-static const char *idle_window_title() {
-    return std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu") ? EMUSYNE_PRODUCT_NAME : "Emusyne Emulators";
-}
 #include "tinyfiledialogs.h"
 #include "bios_service.h"
 #include <cmath>
@@ -375,6 +370,7 @@ static u64 g_emu_exec_ns = 0; // real advance_time() wall (dbg_t_sh4 is 0 in rel
 #endif
 static void apply_replay_input(full_system *fsys, const std::string &spec); // fwd: used by the emu thread (defined later)
 static bool gui_core_mode_enabled(jsm::systems system, const AppSettings &settings);
+static bool gui_system_chosen(jsm::systems system, const AppSettings &settings);
 
 static u64 unix_wall_time_ns()
 {
@@ -7116,9 +7112,11 @@ struct core_axis_def {
 struct CoreEntry {
     const char* label; const char* key;
 };
-static const std::vector<CoreEntry> settings_cores = [] {
+// The modes of the chosen systems (Settings > Systems), as a build of those systems alone lists them.
+static std::vector<CoreEntry> chosen_settings_cores(const AppSettings &settings) {
     std::vector<CoreEntry> result;
     for (const core_family_description *family : get_hardware_catalog().core_families()) {
+        if (!settings.get_system_enabled(family->id.value)) continue;
         for (const core_mode_description &mode : family->modes) {
             result.push_back({
                 .label = mode.label.data(),
@@ -7130,8 +7128,7 @@ static const std::vector<CoreEntry> settings_cores = [] {
         return std::string_view(left.label) < std::string_view(right.label);
     });
     return result;
-}();
-static const int num_settings_cores = static_cast<int>(settings_cores.size());
+}
 
 struct catalog_core_input_description {
     int max_joypads{};
@@ -7558,8 +7555,14 @@ void imgui_emusyne_app::render_settings_page_bios()
     };
     static std::vector<SlugCache> cache;
     static bool cache_dirty = true;
+    static u32 cached_systems_revision = 0;
 
     auto invalidate = [&]() { cache_dirty = true; };
+    // The page lists the chosen systems' BIOS files (Settings > Systems).
+    if (cached_systems_revision != settings.systems_revision()) {
+        cached_systems_revision = settings.systems_revision();
+        invalidate();
+    }
 
     static BiosScan bios_scan;
     static std::string scan_summary;
@@ -7601,6 +7604,7 @@ void imgui_emusyne_app::render_settings_page_bios()
     if (cache_dirty) {
         cache.clear();
         for (const core_family_description *family : get_hardware_catalog().core_families()) {
+            if (!settings.get_system_enabled(family->id.value)) continue;
             for (const core_mode_description &mode : family->modes) {
                 if (!mode.firmware) continue;
                 std::string slug(mode.firmware->directory_id);
@@ -7944,6 +7948,12 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
 // ---------------------------------------------------------------------------
 void imgui_emusyne_app::render_settings_page_input()
 {
+    const std::vector<CoreEntry> settings_cores = chosen_settings_cores(settings);
+    const int num_settings_cores = static_cast<int>(settings_cores.size());
+    if (!num_settings_cores) {
+        ImGui::TextDisabled("No system is on (Settings > Systems).");
+        return;
+    }
     struct InputCapture {
         char core_key[64] = {};
         int  player = -1;
@@ -8353,6 +8363,12 @@ void imgui_emusyne_app::render_settings_page_input()
 // ---------------------------------------------------------------------------
 void imgui_emusyne_app::render_settings_page_options()
 {
+    const std::vector<CoreEntry> settings_cores = chosen_settings_cores(settings);
+    const int num_settings_cores = static_cast<int>(settings_cores.size());
+    if (!num_settings_cores) {
+        ImGui::TextDisabled("No system is on (Settings > Systems).");
+        return;
+    }
     static int selected_core = 0;
     // Default the core selection to the currently-open system (and re-sync whenever the loaded system
     // changes), so Settings > Options lands on the core you're actually running. Still freely navigable
@@ -8760,6 +8776,7 @@ void imgui_emusyne_app::render_settings_page_dev()
 
     const hardware_catalog &catalog = get_hardware_catalog();
     for (const core_family_description *family : catalog.core_families()) {
+        if (!settings.get_system_enabled(family->id.value)) continue; // a system turned off (Settings > Systems)
         bool family_shown = false;
         for (const core_mode_description &mode : family->modes) {
             if (!gui_mode_needs_opt_in(mode)) continue;
@@ -8802,7 +8819,7 @@ void imgui_emusyne_app::render_settings_page_dev()
         for (const core_mode_description &mode : family->modes)
             for (const config_field_description &field : mode.configuration)
                 for (const config_choice_description &choice : field.choices) {
-                    if (!choice.in_development) continue;
+                    if (!choice.in_development || !settings.get_system_enabled(family->id.value)) continue;
                     const std::string hardware_id = development_hardware_id(mode, field, choice);
                     bool enabled = settings.get_development_hardware_enabled(hardware_id.c_str());
                     const std::string label = std::string(mode.label) + ": " + std::string(choice.label);
@@ -8852,6 +8869,54 @@ void imgui_emusyne_app::render_settings_page_dev()
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
+    }
+}
+
+// Settings > Systems: the systems the menus and the console interface offer, chosen at the first launch.
+void imgui_emusyne_app::render_settings_page_systems()
+{
+    ImGui::Spacing();
+    ImGui::TextWrapped("The systems the menus and the console interface offer. With only one on, this is that "
+                       "system's emulator: File > New and Load act on it, and the console interface opens on its "
+                       "games.");
+    ImGui::Spacing();
+    std::vector<const core_family_description *> families = available_families();
+    std::vector<std::pair<std::string, bool>> all;
+    if (ImGui::Button("All")) {
+        for (const core_family_description *family : families) all.emplace_back(std::string(family->id.value), true);
+        settings.set_systems_enabled(all);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("None")) {
+        for (const core_family_description *family : families) all.emplace_back(std::string(family->id.value), false);
+        settings.set_systems_enabled(all);
+    }
+    const size_t on = offered_families().size();
+    if (on == 0) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "No system is on: the menus offer none.");
+    }
+    // Each maker's systems under its name, the makers and their systems in alphabetical order.
+    std::sort(families.begin(), families.end(), [](const core_family_description *left, const core_family_description *right) {
+        const std::string_view left_maker = core_family_maker(*left), right_maker = core_family_maker(*right);
+        const auto less = [](std::string_view a, std::string_view b) {
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+                return std::tolower(static_cast<unsigned char>(x)) < std::tolower(static_cast<unsigned char>(y));
+            });
+        };
+        return left_maker != right_maker ? less(left_maker, right_maker) : less(left->label, right->label);
+    });
+    std::string_view maker{"\x01"};
+    for (const core_family_description *family : families) {
+        if (core_family_maker(*family) != maker) {
+            maker = core_family_maker(*family);
+            ImGui::SeparatorText(std::string(maker.empty() ? "Others" : maker).c_str());
+        }
+        const std::string id(family->id.value), label(family->label);
+        bool enabled = settings.get_system_enabled(id);
+        ImGui::PushID(id.c_str());
+        if (ImGui::Checkbox(label.c_str(), &enabled)) settings.set_system_enabled(id, enabled);
+        ImGui::PopID();
     }
 }
 
@@ -9070,6 +9135,8 @@ void imgui_emusyne_app::render_settings_window()
     // Left nav panel
     ImGui::BeginChild("##nav", ImVec2(155, 0), true);
     if (ImGui::Selectable("General",        settings_nav == 0)) settings_nav = 0;
+    // A build of one system has none to choose.
+    if (available_families().size() > 1 && ImGui::Selectable("Systems", settings_nav == 7)) settings_nav = 7;
     if (ImGui::Selectable("BIOS",           settings_nav == 1)) settings_nav = 1;
     if (ImGui::Selectable("Hotkeys",        settings_nav == 2)) settings_nav = 2;
     if (ImGui::Selectable("Input",          settings_nav == 3)) settings_nav = 3;
@@ -9092,6 +9159,7 @@ void imgui_emusyne_app::render_settings_window()
         case 4: render_settings_page_options(); break;
         case 5: render_settings_page_compatibility(); break;
         case 6: render_settings_page_dev();     break;
+        case 7: render_settings_page_systems(); break;
     }
     ImGui::EndChild();
     ImGui::End();
@@ -9101,11 +9169,11 @@ void imgui_emusyne_app::render_main_menu_bar()
 {
     if (!ImGui::BeginMainMenuBar()) return;
 
+    // A system's modes are listed when offered: one offered family is listed directly, and one offered mode is
+    // what File > New and Load act on (render_groups, only_choice), as in a build of one system.
     auto sys_visible = [&](jsm::systems system) {
         const core_mode_description *mode = get_hardware_catalog().find_core_mode(system);
-        if (!mode) return false;
-        const std::string mode_id(mode->id.value);
-        return gui_mode_offered(*mode, settings.get_development_mode_enabled(mode_id.c_str()));
+        return mode && mode_offered(*mode);
     };
 
     if (ImGui::BeginMenu("File")) {
@@ -9469,6 +9537,7 @@ void imgui_emusyne_app::render_main_menu_bar()
             std::vector<const core_mode_description *> modes;
             for (const core_family_description *family : catalog.core_families()) {
                 for (const core_mode_description &mode : family->modes) {
+                    if (!mode_offered(mode)) continue;
                     bool has_blank_media = false;
                     for (const resource_reference_description &reference : mode.launch_resources) {
                         const resource_description *resource = catalog.find_resource(reference.device_type_id,
@@ -11260,8 +11329,9 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
         }
     }
     if (!gui_core_mode_enabled(spec.system, settings)) {
-        std::fprintf(stderr,
-                     "[benchmark] core mode is disabled in Settings > Experimental Cores\n");
+        std::fprintf(stderr, gui_system_chosen(spec.system, settings)
+                                 ? "[benchmark] core mode is disabled in Settings > Experimental Cores\n"
+                                 : "[benchmark] its system is turned off in Settings > Systems\n");
         benchmark_cleanup(spec);
         return;
     }
@@ -12278,7 +12348,30 @@ static bool gui_core_mode_enabled(
             get_hardware_catalog().find_core_mode(system);
     if (!mode) return false;
     const std::string mode_id(mode->id.value);
-    return gui_mode_offered(*mode, settings.get_development_mode_enabled(mode_id.c_str()));
+    return gui_mode_offered(*mode, settings.get_development_mode_enabled(mode_id.c_str())) &&
+           gui_system_chosen(system, settings);
+}
+
+// Whether a mode's system is among the chosen ones (Settings > Systems).
+static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
+{
+    const hardware_catalog &catalog = get_hardware_catalog();
+    const core_mode_description *mode = catalog.find_core_mode(system);
+    const core_family_description *family = mode ? catalog.find_core_family_for_mode(mode->id) : nullptr;
+    return !family || settings.get_system_enabled(family->id.value);
+}
+
+void imgui_emusyne_app::refuse_system_off(jsm::systems system)
+{
+    load_error_title = "That system is turned off.";
+    load_error_message = std::string(AppSettings::sys_to_label(system)) +
+        " is off in Settings > Systems (in the console interface, Other settings > Systems), so its games "
+        "cannot start.";
+    show_load_error = true;
+    if (!console.active) {
+        show_settings_window = true;
+        settings_nav = 7;
+    }
 }
 
 void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *path, bool is_folder)
@@ -12291,6 +12384,10 @@ void imgui_emusyne_app::load_path_for_system(jsm::systems system, const char *pa
 
     if (rec_file) record_finish();
 
+    if (!gui_system_chosen(system, settings)) {
+        refuse_system_off(system);
+        return;
+    }
     if (!gui_core_mode_enabled(system, settings)) {
         std::fprintf(stderr,
                      "Core mode is disabled; enable it in Settings > Experimental Cores\n");
@@ -12511,6 +12608,10 @@ void imgui_emusyne_app::finish_load_post_steps(jsm::systems system, const char *
 
 void imgui_emusyne_app::boot_bios_for_system(jsm::systems system)
 {
+    if (!gui_system_chosen(system, settings)) {
+        refuse_system_off(system);
+        return;
+    }
     if (!gui_core_mode_enabled(system, settings)) {
         show_settings_window = true;
         settings_nav = 6;
@@ -12559,6 +12660,10 @@ void imgui_emusyne_app::load_machine_bundle(const char *path, const char *media)
         load_error_message = std::string(path ? path : "(no path)") +
             "\n\nIt may be truncated, from a newer build, or not a machine bundle at all.";
         show_load_error = true;
+        return;
+    }
+    if (!gui_system_chosen(manifest.system, settings)) {
+        refuse_system_off(manifest.system);
         return;
     }
     if (!gui_core_mode_enabled(manifest.system, settings)) {
@@ -13555,6 +13660,10 @@ int imgui_emusyne_app::do_setup_before_mainloop()
     }
     if (startup_has_load) {
         which = startup_load_system;
+        if (!gui_system_chosen(which, settings)) {
+            refuse_system_off(which); // the GUI stays up to say how to turn it on
+            return 0;
+        }
         if (!gui_core_mode_enabled(which, settings)) {
             if (refuse_off_on_host(which)) return 0; // the GUI stays up to say how to turn it on
             std::fprintf(stderr,
@@ -14610,6 +14719,48 @@ void imgui_emusyne_app::do_pause()
     fsys->persist_machine_bundle();
 }
 
+bool imgui_emusyne_app::mode_available(const core_mode_description &mode) const
+{
+    const std::string mode_id(mode.id.value);
+    return gui_mode_offered(mode, settings.get_development_mode_enabled(mode_id.c_str()));
+}
+
+bool imgui_emusyne_app::mode_offered(const core_mode_description &mode) const
+{
+    if (!mode_available(mode)) return false;
+    const core_family_description *family = get_hardware_catalog().find_core_family_for_mode(mode.id);
+    return !family || settings.get_system_enabled(family->id.value);
+}
+
+std::vector<const core_family_description *> imgui_emusyne_app::available_families() const
+{
+    std::vector<const core_family_description *> families;
+    for (const core_family_description *family : get_hardware_catalog().core_families())
+        if (std::any_of(family->modes.begin(), family->modes.end(),
+                        [&](const core_mode_description &mode) { return mode_available(mode); }))
+            families.push_back(family);
+    return families;
+}
+
+std::vector<const core_family_description *> imgui_emusyne_app::offered_families() const
+{
+    std::vector<const core_family_description *> families;
+    for (const core_family_description *family : available_families())
+        if (settings.get_system_enabled(family->id.value)) families.push_back(family);
+    return families;
+}
+
+// The window's title with no machine open: the product's name (cmake/EmusyneProduct.cmake), or for
+// the multi-system default product, "Emusyne Emulators", or "Emusyne" and the system's name when only
+// one system is chosen (Settings > Systems), as a product of one system is named.
+std::string imgui_emusyne_app::idle_window_title() const
+{
+    if (std::strcmp(EMUSYNE_PRODUCT_ID, "emusyne-emu")) return EMUSYNE_PRODUCT_NAME;
+    if (const auto families = offered_families(); families.size() == 1)
+        return "Emusyne " + std::string(families.front()->label);
+    return "Emusyne Emulators";
+}
+
 void imgui_emusyne_app::render_first_run_screen()
 {
     // First launch with no profile on disk. This is a full-window MODE: the OS window is shrunk to a compact
@@ -14618,13 +14769,31 @@ void imgui_emusyne_app::render_first_run_screen()
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
+    // It scrolls when the screen is too short for the OS window to fit it (the auto-fit below).
     ImGui::Begin("##first_run", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+    // The systems to offer, by name, all on at first; a build of one system has nothing to choose.
+    std::vector<const core_family_description *> systems = available_families();
+    std::sort(systems.begin(), systems.end(), [](const core_family_description *left, const core_family_description *right) {
+        return std::lexicographical_compare(left->label.begin(), left->label.end(), right->label.begin(), right->label.end(),
+            [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) < std::tolower(static_cast<unsigned char>(b)); });
+    });
+    const bool choosing_systems = systems.size() > 1;
+    if (first_run_systems.size() != systems.size()) {
+        first_run_systems.clear();
+        for (const core_family_description *family : systems) first_run_systems.emplace_back(std::string(family->id.value), true);
+    }
+    const auto any_system_on = [&] {
+        return std::any_of(first_run_systems.begin(), first_run_systems.end(), [](const auto &system) { return system.second; });
+    };
+    bool any_system = any_system_on();
 
     auto choose = [&](AppSettings::ProfileMode m) {
         settings.set_profile_mode(m);
         settings.load(); // ensure_defaults() + save() writes the ini in the chosen location
+        if (choosing_systems) settings.set_systems_enabled(first_run_systems);
         apply_compatibility_settings(settings);
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
@@ -14635,7 +14804,7 @@ void imgui_emusyne_app::render_first_run_screen()
         }
         // leave first-run mode: restore the normal window title + size
         if (device && device->window) {
-            SDL_SetWindowTitle(device->window, idle_window_title());
+            SDL_SetWindowTitle(device->window, idle_window_title().c_str());
             if (default_win_w > 0 && default_win_h > 0) SDL_SetWindowSize(device->window, default_win_w, default_win_h);
             SDL_SetWindowPosition(device->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         }
@@ -14648,7 +14817,9 @@ void imgui_emusyne_app::render_first_run_screen()
         ImGui::TextDisabled("%s", path.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
+        ImGui::BeginDisabled(!any_system);
         if (ImGui::Button(button, ImVec2(ImGui::GetContentRegionAvail().x, 0))) choose(m);
+        ImGui::EndDisabled();
     };
 
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f); // larger heading
@@ -14663,6 +14834,35 @@ void imgui_emusyne_app::render_first_run_screen()
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
     }
+    if (choosing_systems) {
+        ImGui::SeparatorText("Systems");
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("The systems to offer. With one, this is that system's emulator: it opens on its "
+                            "games. Settings > Systems changes them later.");
+        ImGui::PopTextWrapPos();
+        if (ImGui::SmallButton("All")) for (auto &system : first_run_systems) system.second = true;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("None")) for (auto &system : first_run_systems) system.second = false;
+        first_run_system_focus = std::clamp(first_run_system_focus, 0, static_cast<int>(systems.size()) - 1);
+        if (ImGui::BeginTable("##first_run_systems", 3)) {
+            for (size_t i = 0; i < systems.size(); ++i) {
+                ImGui::TableNextColumn();
+                ImGui::PushID(static_cast<int>(i));
+                const std::string label(systems[i]->label);
+                bool on = first_run_systems[i].second;
+                if (ImGui::Checkbox(label.c_str(), &on)) first_run_systems[i].second = on;
+                // The controller's place in the list.
+                if (gp::any() && static_cast<int>(i) == first_run_system_focus)
+                    ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                                        ImGui::GetColorU32(ImGuiCol_CheckMark), 3.0f, 0, 2.0f);
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        any_system = any_system_on();
+        if (!any_system) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Choose at least one system.");
+        ImGui::Spacing();
+    }
     ImGui::TextWrapped("Choose where to keep your settings and data:");
     ImGui::Spacing(); ImGui::Spacing();
     section("Installed", "Per-user system directory.", settings.installed_ini_path(),
@@ -14675,16 +14875,34 @@ void imgui_emusyne_app::render_first_run_screen()
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     if (ImGui::Button("Cancel", ImVec2(120, 0))) done = true; // quit
     // A controller alone (a Steam Deck in its game mode): A keeps the settings installed, X next to the
-    // program, Y switches Full GUI, B quits.
+    // program, Y switches Full GUI, B quits. The D-pad moves among the systems, RB turns one on or off and LB
+    // all of them.
     if (gp::any()) {
         ImGui::SameLine();
         ImGui::TextDisabled(console.available ? "Controller: A Installed, X Portable, Y Full GUI, B Quit"
                                               : "Controller: A Installed, X Portable, B Quit");
+        if (choosing_systems) ImGui::TextDisabled("Systems: the D-pad moves, RB turns one on or off, LB all or none");
     }
     for (int p = 0; needs_first_run && !done && p < gp::count(); ++p) {
+        if (choosing_systems) {
+            const int count = static_cast<int>(systems.size());
+            int &focus = first_run_system_focus;
+            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_LEFT)) focus = std::max(focus - 1, 0);
+            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) focus = std::min(focus + 1, count - 1);
+            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_UP) && focus >= 3) focus -= 3;
+            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_DOWN) && focus + 3 < count) focus += 3;
+            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
+                first_run_systems[static_cast<size_t>(focus)].second = !first_run_systems[static_cast<size_t>(focus)].second;
+            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
+                const bool all_on = std::all_of(first_run_systems.begin(), first_run_systems.end(),
+                                                [](const auto &system) { return system.second; });
+                for (auto &system : first_run_systems) system.second = !all_on;
+            }
+            any_system = any_system_on();
+        }
         if (console.available && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_NORTH)) first_run_full_gui = !first_run_full_gui;
-        if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(AppSettings::ProfileMode::Installed);
-        else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) choose(AppSettings::ProfileMode::Portable);
+        if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_SOUTH)) choose(AppSettings::ProfileMode::Installed);
+        else if (any_system && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_WEST)) choose(AppSettings::ProfileMode::Portable);
         else if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_EAST)) done = true;
     }
 
@@ -16347,8 +16565,8 @@ static int vulkan_main(imgui_emusyne_app &app) {
     app.default_win_h = (int)(800 * main_scale);
     // First launch with no profile: open compact + titled as the welcome/profile-picker (restored on pick,
     // see render_first_run_screen). Otherwise the normal emulator window.
-    const char *win_title = app.needs_first_run ? "Welcome to " EMUSYNE_PRODUCT_NAME : idle_window_title();
-    int win_w = app.needs_first_run ? (int)(640 * main_scale) : app.default_win_w;
+    const std::string win_title = app.needs_first_run ? std::string("Welcome to " EMUSYNE_PRODUCT_NAME) : app.idle_window_title();
+    int win_w = app.needs_first_run ? (int)(800 * main_scale) : app.default_win_w; // room for three columns of systems
     int win_h = app.needs_first_run ? (int)(420 * main_scale) : app.default_win_h; // refined by the auto-fit in render_first_run_screen
     // Clamp to the display's usable area: on a low-res or heavily-scaled display (e.g. 1280x720 @ 150%),
     // 1280x800 * content-scale exceeds the screen and the title bar / menus land off-screen.
@@ -16359,7 +16577,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         if (app.default_win_w > usable.w) app.default_win_w = usable.w;
         if (app.default_win_h > usable.h) app.default_win_h = usable.h;
     }
-    SDL_Window *window = SDL_CreateWindow(win_title, win_w, win_h, wf);
+    SDL_Window *window = SDL_CreateWindow(win_title.c_str(), win_w, win_h, wf);
     g_main_window = window;
     if (!window) { printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError()); return 1; }
 #if EMUSYNE_WINDOW_ICON

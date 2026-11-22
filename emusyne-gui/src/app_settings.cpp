@@ -2491,6 +2491,27 @@ void AppSettings::set_development_mode_enabled(
     save();
 }
 
+bool AppSettings::get_system_enabled(std::string_view family_id) const
+{
+    if (family_id.empty() || !m_ini.has("systems")) return true;
+    const std::string key(family_id);
+    auto values = m_ini.get("systems");
+    return !values.has(key) || values.get(key) != "0";
+}
+
+void AppSettings::set_system_enabled(std::string_view family_id, bool enabled)
+{
+    set_systems_enabled({{std::string(family_id), enabled}});
+}
+
+void AppSettings::set_systems_enabled(const std::vector<std::pair<std::string, bool>> &choices)
+{
+    for (const auto &[family_id, enabled] : choices)
+        if (!family_id.empty()) m_ini["systems"][family_id] = enabled ? "1" : "0";
+    ++m_systems_revision;
+    save();
+}
+
 bool AppSettings::get_development_hardware_enabled(const char *hardware_id) const
 {
     if (!hardware_id || !hardware_id[0] || !m_ini.has("development_hardware"))
