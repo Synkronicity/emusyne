@@ -82,19 +82,17 @@ core::method_outcome core::transform_method(u32 method, u32 parameter) {
         return method_outcome::applied;
     }
     if (method == 0x1e90) {
-        // LAUNCH_TRANSFORM_PROGRAM: run the program as the vertex-state (XVSS)
-        // pass. Its outputs become the transform constants.
+        // LAUNCH_TRANSFORM_PROGRAM: run the program at the instruction the parameter names as the
+        // vertex-state (XVSS) pass. Its writes to the constants are its result; its output
+        // registers are not kept.
         auto &vsh = pgraph.vsh;
         for (u32 i = 0; i < 192; ++i) for (u32 j = 0; j < 4; ++j) std::memcpy(&vsh.c[i][j], &pgraph.transform_constants[i * 4 + j], 4);
         for (u32 i = 0; i < 16; ++i) vsh.v[i] = {0, 0, 0, 0};
         for (u32 i = 0; i < 4; ++i) std::memcpy(&vsh.v[0][i], &pgraph.vertex_state_v0[i], 4);
         vsh.a0 = {0, 0, 0, 0};
         for (u32 k = 0; k < 12; ++k) vsh.o[k] = {0, 0, 0, 0};
-        vsh.run(pgraph.transform_program, pgraph.transform_program_start);
-        // Outputs: o-registers and any writable-constant writes both become
-        // the constant block.
+        vsh.run(pgraph.transform_program, parameter);
         for (u32 i = 0; i < 192; ++i) for (u32 j = 0; j < 4; ++j) std::memcpy(&pgraph.transform_constants[i * 4 + j], &vsh.c[i][j], 4);
-        for (u32 i = 0; i < 12; ++i) for (u32 j = 0; j < 4; ++j) std::memcpy(&pgraph.transform_constants[i * 4 + j], &vsh.o[i][j], 4);
         pgraph.constant_blocks.written = true;
         return method_outcome::applied;
     }

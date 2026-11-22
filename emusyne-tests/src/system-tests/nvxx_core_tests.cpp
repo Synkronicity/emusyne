@@ -710,6 +710,36 @@ void legacy_attributes(const NVxx::chip &model) {
             b.gpu.pgraph.imm_vertices[0][3][1] == 1, model.name, "POS_3F completes a vertex with the current colour");
 }
 
+// LAUNCH_TRANSFORM_PROGRAM runs the vertex-state program at the instruction its parameter names, not
+// the draw program, with v0 from SET_TRANSFORM_DATA. Only the program's constant writes are kept, and
+// a write above c191 changes nothing.
+void vertex_state_program() {
+    board b(NVxx::nv2a, 0x800000);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    const auto bits = [](float value) { u32 raw; std::memcpy(&raw, &value, 4); return raw; };
+    // MOV to an output register (bank 1) or a constant (bank 0) from v0, the last instruction.
+    const auto load_mov = [&](u32 slot, u32 bank, u32 address) {
+        b.gpu.pgraph_method(0, 0x1e9c, slot);
+        const std::array<u32, 4> words{0, (1u << 21) | 0x1b, 2u << 26, (0xfu << 12) | (bank << 11) | (address << 3) | 1};
+        for (u32 i = 0; i < 4; ++i) b.gpu.pgraph_method(0, 0x0b00 + i * 4, words[i]);
+    };
+    load_mov(0, 1, 0);
+    load_mov(5, 0, 100);
+    load_mov(6, 0, 200);
+    b.gpu.pgraph_method(0, 0x1ea0, 0);
+    b.gpu.pgraph_method(0, 0x1ea4, 0);
+    for (u32 i = 0; i < 4; ++i) b.gpu.pgraph_method(0, 0x0b80 + i * 4, bits(9));
+    for (u32 i = 0; i < 4; ++i) b.gpu.pgraph_method(0, 0x1e80 + i * 4, bits(static_cast<float>(i + 1)));
+    b.gpu.pgraph_method(0, 0x1e90, 5);
+    const auto &constants = b.gpu.pgraph.transform_constants;
+    bool loaded = true;
+    for (u32 i = 0; i < 4; ++i) loaded = loaded && constants[100 * 4 + i] == bits(static_cast<float>(i + 1)) && constants[i] == bits(9);
+    require(loaded, "nv2a", "the launch runs the program its parameter names and writes c100 only");
+    const auto before = constants;
+    b.gpu.pgraph_method(0, 0x1e90, 6);
+    require(constants == before, "nv2a", "a write above c191 changes no constant");
+}
+
 // SEMAPHORE_RELEASE stores its value through the semaphore DMA object at the stored offset.
 void kelvin_semaphore(const NVxx::chip &model) {
     board b(model, 0x800000);
@@ -1515,6 +1545,7 @@ int main() {
     interrupt_hold(NVxx::nv2a);
     legacy_attributes(NVxx::nv2a);
     legacy_attributes(NVxx::nv20(0x00016183));
+    vertex_state_program();
     render_flush(NVxx::nv2a);
     render_flush(NVxx::nv20(0x00016183));
     identity_and_clocks();
