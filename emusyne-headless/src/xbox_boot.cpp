@@ -128,6 +128,13 @@ void dump_vk_surface(NVxx_renderer &renderer, const std::string &dir, u32 addres
     std::fclose(f);
 }
 #endif
+// The machine's host work, its disk reads and writes among them, leaves the VM: a disk's image
+// and the overlay a run-only disk writes into are host memory the VM does not map.
+i32 host_call(i32 (*fn)(void *), void *context) {
+    el1::host_call_request request{fn, context};
+    return el1::call_host_service(el1::host_service::host_call, &request);
+}
+
 i32 payload(void *ptr) {
     auto &c = *static_cast<context *>(ptr);
     if (c.native) c.board->cpu.set_native_enabled(true);
@@ -3644,6 +3651,16 @@ int main(int argc, char **argv) {
             result = 3;
             return;
         }
+        if (!el1::set_host_service(el1::host_service::host_call,
+                                   {nullptr, sizeof(el1::host_call_request), +[](void *, void *request) noexcept {
+                                       const auto &call = *static_cast<el1::host_call_request *>(request);
+                                       return call.fn(call.context);
+                                   }})) {
+            std::fprintf(stderr, "[el1] could not install the host-call service\n");
+            result = 3;
+            return;
+        }
+        b->host_call = &host_call;
         context c{b.get(), step ? 100000ull : boot_ticks, step, native, run_frames
 #ifdef JSM_VULKAN
                   , vk_shot, vk_frame_dir
