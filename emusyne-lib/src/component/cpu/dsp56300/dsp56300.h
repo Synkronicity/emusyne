@@ -198,6 +198,12 @@ struct core {
         void (*node)(void *opaque, u32 control, u32 base, u32 size, u32 count, u32 offset, const u32 *words, u32 n){};
         void (*chain_end)(void *opaque){};
     } observer;
+    // The words each DMA chunk moves for a buffer, in or out, and how many of them are nonzero,
+    // for an owner's diagnostics build to count.
+    struct dma_word_counter {
+        void *opaque{};
+        void (*moved)(void *opaque, bool outward, u32 buffer, u32 words, u32 nonzero){};
+    } dma_counter;
     // DirectSound's 24-word parameter block, which the EP's own DMA brings to X:BC0 at the start and
     // every 1536-sample AC-3 frame, says at X:BC2 whether the EP runs its AC-3 encoder overlays, on in
     // both Dolby Surround and Dolby Digital: the only code that reads the EP's Y ROM, Y:800-FC9.

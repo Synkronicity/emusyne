@@ -5,6 +5,7 @@ void core::reset() {
     const auto image = encoder_rom;
     const auto compiled = jit;
     const auto watching = observer;
+    const auto counting = dma_counter;
     const auto skipping = skip_ac3_encoder;
     const auto y_image = y_rom_image;
     const u64 revision = program_revision;
@@ -13,6 +14,7 @@ void core::reset() {
     *this = core{model};
     encoder_rom = image;
     observer = watching;
+    dma_counter = counting;
     skip_ac3_encoder = skipping;
     restore_encoder_rom();
     y_rom_image = y_image;

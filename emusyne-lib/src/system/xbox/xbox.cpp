@@ -15,6 +15,16 @@
 #include <cstring>
 
 namespace XBOX {
+#if XBOX_BOOT_DIAG
+namespace {
+void count_dsp_dma(void *opaque, bool outward, u32 buffer, u32 words, u32 nonzero) {
+    auto &stats = *static_cast<DIAGNOSTICS::dsp_dma_statistics *>(opaque);
+    stats.words[outward ? 1 : 0][buffer] += words;
+    stats.nonzero[outward ? 1 : 0][buffer] += nonzero;
+}
+}
+#endif
+
 core::core(const system_config &config) : ram(ram_size), serial_enabled(config.xbox_debug_serial) {
     kind = jsm::systems::XBOX;
     std::snprintf(label, sizeof label, "Xbox");
@@ -36,6 +46,10 @@ core::core(const system_config &config) : ram(ram_size), serial_enabled(config.x
     DSP56300::JIT::configure(apu.gp, "GP");
     DSP56300::JIT::configure(apu.ep, "EP");
     apu.ep.skip_ac3_encoder = true;
+#if XBOX_BOOT_DIAG
+    apu.gp.dma_counter = {&diagnostics.dsp_dma_stats[0], count_dsp_dma};
+    apu.ep.dma_counter = {&diagnostics.dsp_dma_stats[1], count_dsp_dma};
+#endif
     jsm::stall::configure();
     if (const char *path = std::getenv("XBOX_FRAME_STATS"); path && *path && !frame_stats.open_csv(path))
         std::fprintf(stderr, "[xbox-frames] cannot write %s\n", path);

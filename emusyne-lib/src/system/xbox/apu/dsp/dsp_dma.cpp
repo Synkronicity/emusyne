@@ -162,12 +162,14 @@ bool core::run_dma(void *context, dma_transfer transfer) {
                 parameter_block |= addresses[i] == 0xbc2;
             }
 #if XBOX_BOOT_DIAG
-            const u32 direction = outward ? 1 : 0;
-            dma_stats.words[direction][buffer] += chunk;
-            for (u32 i = 0; i < chunk; ++i) {
-                bool nonzero = false;
-                for (u32 j = 0; j < bytes_per_word; ++j) nonzero |= bytes[i * bytes_per_word + j] != 0;
-                if (nonzero) ++dma_stats.nonzero[direction][buffer];
+            if (dma_counter.moved) {
+                u32 nonzero_words = 0;
+                for (u32 i = 0; i < chunk; ++i) {
+                    bool nonzero = false;
+                    for (u32 j = 0; j < bytes_per_word; ++j) nonzero |= bytes[i * bytes_per_word + j] != 0;
+                    if (nonzero) ++nonzero_words;
+                }
+                dma_counter.moved(dma_counter.opaque, outward, buffer, chunk, nonzero_words);
             }
 #endif
             done += chunk;
