@@ -10,14 +10,20 @@
 
 spirv_execution_mode(capabilities = [4466], 4461, 32); // SignedZeroInfNanPreserve, 32-bit floats
 
-layout(location=0) out vec4 v_diffuse;
-layout(location=1) out vec4 v_specular;
-layout(location=2) out vec4 v_fog;
-layout(location=3) out vec4 v_tex0;
-layout(location=4) out vec4 v_tex1;
-layout(location=5) out vec4 v_tex2;
-layout(location=6) out vec4 v_tex3;
-layout(location=7) out float v_w;
+// The card rasterises the transform's positions as they are, x and y in pixels and z in depth units,
+// and takes w only to make what it interpolates perspective-correct. So the position goes to the host
+// as it is, w 1, or -1 behind the eye for the host to clip as before (a corner's scale moves no clip,
+// its sign does), and the values go divided by w with 1/w, across the screen, for the fragment stage
+// to divide back (nvxx.frag). Through w the host's divide put one depth an ulp apart at different w:
+// Battlefront II's water lost its reflection in blotches, Shenmue II's clouds triangles.
+layout(location=0) noperspective out vec4 v_diffuse;
+layout(location=1) noperspective out vec4 v_specular;
+layout(location=2) noperspective out vec4 v_fog;
+layout(location=3) noperspective out vec4 v_tex0;
+layout(location=4) noperspective out vec4 v_tex1;
+layout(location=5) noperspective out vec4 v_tex2;
+layout(location=6) noperspective out vec4 v_tex3;
+layout(location=7) noperspective out float v_q;
 // The colours a flat face takes, from its provoking vertex.
 layout(location=8) flat out vec4 v_diffuse_flat;
 layout(location=9) flat out vec4 v_specular_flat;
@@ -108,26 +114,24 @@ void main() {
     const float units = p.z + pc.depth_bias * depth_scale;
     if (units > depth_scale && units <= depth_scale + 1.0) z = 1.0;
     else if (units < 0.0 && units >= -1.0) z = 0.0;
-    // NVIDIA's rasterizers take a clip w near 1e-20 as a larger one, drawing the primitive shrunk about the
-    // center. Scaling the whole position by 2^40 keeps the same projection and interpolation, with w at
-    // least 1.1e-8.
-    const float host_w_scale = 1099511627776.0;
-    gl_Position = vec4(ndc, z, 1.0) * (w * host_w_scale);
+    const float side = w < 0.0 ? -1.0 : 1.0;
+    gl_Position = vec4(ndc, z, 1.0) * side;
 #ifdef NVXX_STEREO
     if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)
-        gl_Position.x += pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) * host_w_scale;
+        gl_Position.x += side * pc.eye_shift * (w > 0.0 ? max(w - pc.convergence, -w) : w - pc.convergence) / w;
 #endif
-    v_w = w;
+    const float q = 1.0 / w;
+    v_q = q;
     // Points take SET_POINT_SIZE, a POINT polygon mode's too, or with SET_POINT_PARAMS_ENABLE the
     // transform's size for the vertex.
     gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;
-    v_diffuse = transformed[at + 1u];
-    v_specular = transformed[at + 2u];
-    v_diffuse_flat = v_diffuse;
-    v_specular_flat = v_specular;
-    v_fog = transformed[at + 3u];
-    v_tex0 = transformed[at + 4u];
-    v_tex1 = transformed[at + 5u];
-    v_tex2 = transformed[at + 6u];
-    v_tex3 = transformed[at + 7u];
+    v_diffuse_flat = transformed[at + 1u];
+    v_specular_flat = transformed[at + 2u];
+    v_diffuse = transformed[at + 1u] * q;
+    v_specular = transformed[at + 2u] * q;
+    v_fog = transformed[at + 3u] * q;
+    v_tex0 = transformed[at + 4u] * q;
+    v_tex1 = transformed[at + 5u] * q;
+    v_tex2 = transformed[at + 6u] * q;
+    v_tex3 = transformed[at + 7u] * q;
 }

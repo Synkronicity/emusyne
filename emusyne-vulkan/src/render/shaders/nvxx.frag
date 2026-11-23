@@ -4,14 +4,24 @@
 #extension GL_EXT_fragment_shader_barycentric : require
 #endif
 
-layout(location=0) in vec4 v_diffuse;
-layout(location=1) in vec4 v_specular;
-layout(location=2) in vec4 v_fog;
-layout(location=3) in vec4 v_tex0;
-layout(location=4) in vec4 v_tex1;
-layout(location=5) in vec4 v_tex2;
-layout(location=6) in vec4 v_tex3;
-layout(location=7) in float v_w;
+// The values divided by w with 1/w, across the screen (nvxx.vert), each divided back where it is
+// read: perspective-correct, as the card makes them.
+layout(location=0) noperspective in vec4 q_diffuse;
+layout(location=1) noperspective in vec4 q_specular;
+layout(location=2) noperspective in vec4 q_fog;
+layout(location=3) noperspective in vec4 q_tex0;
+layout(location=4) noperspective in vec4 q_tex1;
+layout(location=5) noperspective in vec4 q_tex2;
+layout(location=6) noperspective in vec4 q_tex3;
+layout(location=7) noperspective in float v_q;
+float v_w;
+#define v_diffuse (q_diffuse*v_w)
+#define v_specular (q_specular*v_w)
+#define v_fog (q_fog*v_w)
+#define v_tex0 (q_tex0*v_w)
+#define v_tex1 (q_tex1*v_w)
+#define v_tex2 (q_tex2*v_w)
+#define v_tex3 (q_tex3*v_w)
 layout(location=8) flat in vec4 v_diffuse_flat;
 layout(location=9) flat in vec4 v_specular_flat;
 layout(location=10) noperspective in float v_line;
@@ -468,6 +478,7 @@ vec4 combine(){
 
 void main(){
     view_index=gl_ViewIndex;
+    v_w=1.0/v_q;
 #ifdef NVXX_READS_TARGET
     target_texel=subpassLoad(target_pixel);
 #endif
