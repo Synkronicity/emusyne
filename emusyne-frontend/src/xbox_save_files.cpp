@@ -359,6 +359,22 @@ std::string export_path(const std::string &folder, const xbox_saves::save_set &s
 bool export_zip(fatx::volume &e, const xbox_saves::gather_request &request, const std::string &zip_path,
                 const std::string &source, const std::string &console, std::time_t now, const signing *keys,
                 xbox_saves::save_set &out, std::string &error) {
+    std::vector<xbox_saves::save_set> sets;
+    if (!export_zip(e, std::vector<xbox_saves::gather_request>{request}, zip_path, source, console, now, keys, sets,
+                    error))
+        return false;
+    out = std::move(sets.front());
+    return true;
+}
+
+bool export_zip(fatx::volume &e, const std::vector<xbox_saves::gather_request> &requests, const std::string &zip_path,
+                const std::string &source, const std::string &console, std::time_t now, const signing *keys,
+                std::vector<xbox_saves::save_set> &out, std::string &error) {
+    out.clear();
+    if (requests.empty()) {
+        error = "no saves were chosen";
+        return false;
+    }
     mz_zip_archive zip{};
     if (!mz_zip_writer_init_heap(&zip, 0, 65536)) {
         error = "the zip could not be started";
@@ -374,26 +390,41 @@ bool export_zip(fatx::volume &e, const xbox_saves::gather_request &request, cons
         }
         return true;
     };
-    const xbox_saves::signing_keys found = keys_for(keys, request.title_id);
-    xbox_saves::save_set signed_files;
-    ok = xbox_saves::gather(e, request, out,
-                            [&](const xbox_saves::set_entry &entry, std::span<const u8> bytes) {
-                                xbox_saves::record_signatures(signed_files, entry, bytes, found);
-                                return add(entry.path, bytes, entry.stamps.written);
-                            },
-                            error);
-    for (size_t n = 0; ok && n < out.entries.size(); ++n)
-        if (out.entries[n].directory) ok = add(out.entries[n].path + "/", {}, out.entries[n].stamps.written);
-    out.signatures_title = found.title;
-    out.signatures_console = found.title && found.console;
-    out.signatures = std::move(signed_files.signatures);
-    out.source = source;
-    out.console = console;
-    out.captured = static_cast<i64>(now);
-    out.reason = "export";
-    const std::string text = out.text();
-    ok = ok && add(xbox_saves::manifest_name, {reinterpret_cast<const u8 *>(text.data()), text.size()},
-                   fatx_time_of(now));
+    for (size_t r = 0; ok && r < requests.size(); ++r) {
+        const xbox_saves::gather_request &request = requests[r];
+        const xbox_saves::signing_keys found = keys_for(keys, request.title_id);
+        xbox_saves::save_set set, signed_files;
+        // The game's folder is named for it, so its files wait until its name is read.
+        std::vector<std::pair<xbox_saves::set_entry, std::vector<u8>>> files;
+        ok = xbox_saves::gather(e, request, set,
+                                [&](const xbox_saves::set_entry &entry, std::span<const u8> bytes) {
+                                    xbox_saves::record_signatures(signed_files, entry, bytes, found);
+                                    files.emplace_back(entry, std::vector<u8>(bytes.begin(), bytes.end()));
+                                    return true;
+                                },
+                                error);
+        std::string folder;
+        if (requests.size() > 1) {
+            const std::string name = file_name_text(set.title_name);
+            folder = (name.empty() ? set.title_id : name + " (" + set.title_id + ")") + "/";
+        }
+        for (size_t n = 0; ok && n < files.size(); ++n)
+            ok = add(folder + files[n].first.path, files[n].second, files[n].first.stamps.written);
+        for (size_t n = 0; ok && n < set.entries.size(); ++n)
+            if (set.entries[n].directory)
+                ok = add(folder + set.entries[n].path + "/", {}, set.entries[n].stamps.written);
+        set.signatures_title = found.title;
+        set.signatures_console = found.title && found.console;
+        set.signatures = std::move(signed_files.signatures);
+        set.source = source;
+        set.console = console;
+        set.captured = static_cast<i64>(now);
+        set.reason = "export";
+        const std::string text = set.text();
+        ok = ok && add(folder + xbox_saves::manifest_name, {reinterpret_cast<const u8 *>(text.data()), text.size()},
+                       fatx_time_of(now));
+        out.push_back(std::move(set));
+    }
     void *archive = nullptr;
     size_t archive_bytes = 0;
     if (ok && !mz_zip_writer_finalize_heap_archive(&zip, &archive, &archive_bytes)) {
@@ -522,16 +553,23 @@ bool open_import(const std::string &path, std::time_t now, import_package &out, 
     }
     const xbox_saves::file_source source = [&out](const xbox_saves::set_entry &entry, std::vector<u8> &bytes,
                                                   std::string &why) { return out.read(entry, bytes, why); };
-    const xbox_saves::loose_file *manifest = nullptr;
+    // The manifests nearest the top: one game's export has one at its root, several games' one in each game's folder.
+    std::vector<const xbox_saves::loose_file *> manifests;
+    size_t manifest_depth = std::string::npos;
     for (const xbox_saves::loose_file &file : files) {
         const size_t slash = file.path.rfind('/');
         const std::string leaf = slash == std::string::npos ? file.path : file.path.substr(slash + 1);
         if (file.directory || leaf != xbox_saves::manifest_name) continue;
-        if (!manifest || std::count(file.path.begin(), file.path.end(), '/') <
-                             std::count(manifest->path.begin(), manifest->path.end(), '/'))
-            manifest = &file;
+        const size_t depth = static_cast<size_t>(std::count(file.path.begin(), file.path.end(), '/'));
+        if (depth < manifest_depth) {
+            manifest_depth = depth;
+            manifests.clear();
+        }
+        if (depth == manifest_depth) manifests.push_back(&file);
     }
-    if (manifest && manifest->size <= (static_cast<u64>(16) << 20)) {
+    std::vector<xbox_saves::save_set> described;
+    for (const xbox_saves::loose_file *manifest : manifests) {
+        if (manifest->size > (static_cast<u64>(16) << 20)) break;
         const std::string prefix = manifest->path.substr(0, manifest->path.size() - std::strlen(xbox_saves::manifest_name));
         xbox_saves::set_entry entry;
         entry.origin = manifest->path;
@@ -539,13 +577,16 @@ bool open_import(const std::string &path, std::time_t now, import_package &out, 
         std::vector<u8> text;
         xbox_saves::save_set set;
         std::string why;
-        if (out.read(entry, text, why) &&
-            xbox_saves::save_set::parse({reinterpret_cast<const char *>(text.data()), text.size()}, set, why)) {
-            for (xbox_saves::set_entry &e : set.entries) e.origin = prefix + e.path;
-            out.sets.push_back(std::move(set));
-            out.manifest = true;
-            return true;
-        }
+        if (!out.read(entry, text, why) ||
+            !xbox_saves::save_set::parse({reinterpret_cast<const char *>(text.data()), text.size()}, set, why))
+            break;
+        for (xbox_saves::set_entry &e : set.entries) e.origin = prefix + e.path;
+        described.push_back(std::move(set));
+    }
+    if (!manifests.empty() && described.size() == manifests.size()) {
+        out.sets = std::move(described);
+        out.manifest = true;
+        return true;
     }
     return xbox_saves::sets_from_files(files, source, fatx_time_of(now), out.sets, error);
 }

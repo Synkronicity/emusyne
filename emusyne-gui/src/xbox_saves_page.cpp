@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <optional>
+#include <set>
 
 #include "application.h"
 #include "helpers/machine_container.h"
@@ -93,6 +95,26 @@ std::string open_file_dialog(const char *title, const std::string &start, const 
     const char *picked = tinyfd_openFileDialog(title, start.c_str(), static_cast<i32>(patterns.size()),
                                                patterns.data(), what, 0);
     return picked ? picked : "";
+}
+
+// Any number of files: the dialog names them with '|' between them (as a script's answer does).
+std::vector<std::string> open_files_dialog(const char *title, const std::string &start,
+                                           const std::vector<const char *> &patterns, const char *what) {
+    std::string answer;
+    if (!ui_script_answer(answer)) {
+        const char *picked = tinyfd_openFileDialog(title, start.c_str(), static_cast<i32>(patterns.size()),
+                                                   patterns.data(), what, 1);
+        answer = picked ? picked : "";
+    }
+    std::vector<std::string> out;
+    size_t at = 0;
+    while (at < answer.size()) {
+        size_t end = answer.find('|', at);
+        if (end == std::string::npos) end = answer.size();
+        if (end > at) out.push_back(answer.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
 }
 
 std::string folder_dialog(const char *title, const std::string &start) {
@@ -271,6 +293,12 @@ void xbox_saves_page::refresh(imgui_emusyne_app &app) {
         console = xbox_save_files::console_of(eeprom);
     }
     listed = true;
+    // A selected save no longer on the disk is no longer selected.
+    std::set<std::pair<std::string, std::string>> kept;
+    for (const xbox_saves::title_info &title : titles)
+        for (const xbox_saves::save_info &save : title.saves)
+            if (selected.count({title.id, save.id})) kept.insert({title.id, save.id});
+    selected = std::move(kept);
 }
 
 void xbox_saves_page::open_disk_file(imgui_emusyne_app &app, const std::string &path) {
@@ -357,15 +385,27 @@ bool xbox_saves_page::export_saves(imgui_emusyne_app &app, const std::string &ti
 }
 
 void xbox_saves_page::import(imgui_emusyne_app &app, const std::string &path) {
-    pending.reset();
+    import(app, std::vector<std::string>{path});
+}
+
+void xbox_saves_page::import(imgui_emusyne_app &app, const std::vector<std::string> &paths) {
+    pending.clear();
     pending_manifest.clear();
     pending_names.clear();
     confirm_wanted = false;
-    auto package = std::make_unique<xbox_save_files::import_package>();
+    if (paths.empty()) return;
+    // Every file is read before any is written: one that cannot be read stops them all.
+    std::vector<std::unique_ptr<xbox_save_files::import_package>> packages;
     std::string error;
-    if (!xbox_save_files::open_import(path, std::time(nullptr), *package, error)) {
-        say(file_name(path) + " was not imported: " + error + ".", true);
-        return;
+    for (const std::string &path : paths) {
+        auto package = std::make_unique<xbox_save_files::import_package>();
+        if (!xbox_save_files::open_import(path, std::time(nullptr), *package, error)) {
+            say(file_name(path) + " was not imported: " + error + "." +
+                    (paths.size() > 1 ? " Nothing was imported." : ""),
+                true);
+            return;
+        }
+        packages.push_back(std::move(package));
     }
     std::shared_ptr<void> owner;
     disc_reader reader;
@@ -377,21 +417,22 @@ void xbox_saves_page::import(imgui_emusyne_app &app, const std::string &path) {
             say(blocked.empty() ? message : blocked, true);
             return;
         }
-        for (const xbox_saves::save_set &set : package->sets) {
-            std::vector<std::string> there;
-            if (!xbox_saves::existing_saves_of(opened->e, set, there, error)) {
-                say(file_name(path) + " was not imported: " + error + ".", true);
-                return;
+        for (const std::unique_ptr<xbox_save_files::import_package> &package : packages)
+            for (const xbox_saves::save_set &set : package->sets) {
+                std::vector<std::string> there;
+                if (!xbox_saves::existing_saves_of(opened->e, set, there, error)) {
+                    say(file_name(package->path) + " was not imported: " + error + ".", true);
+                    return;
+                }
+                for (const std::string &id : there) {
+                    std::string name = id;
+                    for (const xbox_saves::set_save &s : set.saves)
+                        if (fatx::same_name(s.id, id) && !s.name.empty()) name = s.name;
+                    pending_names.push_back((set.title_name.empty() ? set.title_id : set.title_name) + ": " + name);
+                }
             }
-            for (const std::string &id : there) {
-                std::string name = id;
-                for (const xbox_saves::set_save &s : set.saves)
-                    if (fatx::same_name(s.id, id) && !s.name.empty()) name = s.name;
-                pending_names.push_back((set.title_name.empty() ? set.title_id : set.title_name) + ": " + name);
-            }
-        }
     }
-    pending = std::move(package);
+    pending = std::move(packages);
     if (!pending_names.empty()) {
         confirm_wanted = true;
         return;
@@ -410,8 +451,9 @@ void xbox_saves_page::answer(imgui_emusyne_app &app, xbox_saves::existing_saves 
         else write_version(app, manifest, mode);
         return;
     }
-    if (!pending) return;
-    std::unique_ptr<xbox_save_files::import_package> package = std::move(pending);
+    if (pending.empty()) return;
+    std::vector<std::unique_ptr<xbox_save_files::import_package>> packages = std::move(pending);
+    pending.clear();
     const bool cancelled = mode == xbox_saves::ES_refuse && !pending_names.empty();
     pending_names.clear();
     if (cancelled) {
@@ -429,31 +471,57 @@ void xbox_saves_page::answer(imgui_emusyne_app &app, xbox_saves::existing_saves 
             if (!blocked.empty()) say(blocked, true);
             return;
         }
-        u32 saves = 0;
-        bool clean = true, whole = true;
-        std::string titles_done, signing_notes, error;
+        u32 saves = 0, resigned_games = 0, unsigned_games = 0;
+        bool clean = true;
+        std::vector<std::string> games, notes;
+        std::string error, failed_file;
+        size_t sets = 0;
+        for (const std::unique_ptr<xbox_save_files::import_package> &package : packages) sets += package->sets.size();
         const xbox_save_files::signing found = keys(app);
-        for (const xbox_saves::save_set &set : package->sets) {
-            xbox_saves::apply_result result;
-            xbox_save_files::resign_outcome outcome;
-            if (!xbox_save_files::import_set(opened->e, *package, set, mode, std::time(nullptr), console, &found, result,
-                                             outcome, error)) {
-                whole = false;
-                break;
+        for (size_t p = 0; p < packages.size() && failed_file.empty(); ++p) {
+            xbox_save_files::import_package &package = *packages[p];
+            for (const xbox_saves::save_set &set : package.sets) {
+                xbox_saves::apply_result result;
+                xbox_save_files::resign_outcome outcome;
+                if (!xbox_save_files::import_set(opened->e, package, set, mode, std::time(nullptr), console, &found,
+                                                 result, outcome, error)) {
+                    failed_file = package.path;
+                    break;
+                }
+                saves += static_cast<u32>(result.saves_written.size());
+                clean &= result.check.clean();
+                games.push_back(set.title_name.empty() ? set.title_id : set.title_name);
+                const std::string note = xbox_save_files::resign_text(outcome);
+                if (!note.empty()) notes.push_back((sets > 1 ? outcome.title + ": " : std::string()) + note);
+                // Re-signed whole, or not (or with files whose signature was not found).
+                if (outcome.state == xbox_save_files::RS_resigned && outcome.unmatched.empty()) ++resigned_games;
+                else if (!note.empty()) ++unsigned_games;
             }
-            saves += static_cast<u32>(result.saves_written.size());
-            clean &= result.check.clean();
-            if (!titles_done.empty()) titles_done += ", ";
-            titles_done += set.title_name.empty() ? set.title_id : set.title_name;
-            const std::string note = xbox_save_files::resign_text(outcome);
-            if (!note.empty())
-                signing_notes += " " + (package->sets.size() > 1 ? outcome.title + ": " : std::string()) + note;
         }
         const bool flushed = finish(*opened, reader);
-        if (!whole) say(file_name(package->path) + " was not imported whole: " + error + ".", true);
-        else if (flushed) {
-            std::string text = "Imported " + std::to_string(saves) + (saves == 1 ? " save" : " saves") + " for " +
-                               titles_done + "." + signing_notes;
+        // Every game's signing note goes to the log. One game's is said here; several games' are counted.
+        for (const std::string &note : notes) std::printf("Xbox saves import: %s\n", note.c_str());
+        std::string said_notes;
+        if (sets == 1 && !notes.empty()) {
+            said_notes = " " + notes.front();
+        } else {
+            const auto games_text = [](u32 n) { return std::to_string(n) + (n == 1 ? " game" : " games"); };
+            if (resigned_games) said_notes += " The saves of " + games_text(resigned_games) + " were re-signed for this console.";
+            if (unsigned_games)
+                said_notes += " The saves of " + games_text(unsigned_games) +
+                              " may not be signed for this console: if a game says a save is damaged, that is why. The "
+                              "log says why for each.";
+        }
+        std::string game_list;
+        for (const std::string &game : games) game_list += (game_list.empty() ? "" : ", ") + game;
+        if (games.size() > 4) game_list = std::to_string(games.size()) + " games";
+        const std::string imported = std::to_string(saves) + (saves == 1 ? " save" : " saves") + " for " + game_list;
+        if (!failed_file.empty()) {
+            std::string text = file_name(failed_file) + " was not imported whole: " + error + ".";
+            if (saves) text += " Before it, " + imported + (saves == 1 ? " was" : " were") + " imported." + said_notes;
+            say(text, true);
+        } else if (flushed) {
+            std::string text = "Imported " + imported + "." + said_notes;
             if (!clean) text += " The disk's check found problems; see the log.";
             say(text, !clean);
         }
@@ -465,6 +533,13 @@ void xbox_saves_page::answer(imgui_emusyne_app &app, xbox_saves::existing_saves 
 }
 
 bool xbox_saves_page::remove(imgui_emusyne_app &app, const std::string &title_id, const std::string &save_id) {
+    return remove(app, std::vector<std::pair<std::string, std::string>>{{title_id, save_id}});
+}
+
+bool xbox_saves_page::remove(imgui_emusyne_app &app, const std::vector<std::pair<std::string, std::string>> &saves) {
+    if (saves.empty()) return false;
+    size_t deleted = 0;
+    std::string failure;
     {
         std::shared_ptr<void> owner;
         disc_reader reader;
@@ -475,15 +550,119 @@ bool xbox_saves_page::remove(imgui_emusyne_app &app, const std::string &title_id
             if (!blocked.empty()) say(blocked, true);
             return false;
         }
-        const std::string path = "UDATA/" + title_id + "/" + save_id;
-        if (!opened->e.remove_tree(path)) {
-            say("The save could not be deleted: " + opened->e.error() + ".", true);
-            return false;
+        for (const auto &[title_id, save_id] : saves) {
+            if (!opened->e.remove_tree("UDATA/" + title_id + "/" + save_id)) {
+                failure = opened->e.error();
+                break;
+            }
+            ++deleted;
+            selected.erase({title_id, save_id});
         }
+        // Those deleted before a failure are written too.
         if (!finish(*opened, reader)) return false;
     }
     refresh(app);
-    say("The save was deleted.", false);
+    const std::string count = std::to_string(deleted) + (deleted == 1 ? " save was" : " saves were");
+    if (!failure.empty()) {
+        say((deleted ? count + " deleted, then a" : std::string("A")) + " save could not be deleted: " + failure + ".",
+            true);
+        return false;
+    }
+    say(saves.size() == 1 ? "The save was deleted." : count + " deleted.", false);
+    return true;
+}
+
+std::vector<std::pair<std::string, std::string>> xbox_saves_page::selected_saves() const {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const xbox_saves::title_info &title : titles)
+        for (const xbox_saves::save_info &save : title.saves)
+            if (selected.count({title.id, save.id})) out.emplace_back(title.id, save.id);
+    return out;
+}
+
+size_t xbox_saves_page::selected_games() const {
+    size_t games = 0;
+    for (const xbox_saves::title_info &title : titles)
+        games += std::any_of(title.saves.begin(), title.saves.end(),
+                             [&](const xbox_saves::save_info &save) { return selected.count({title.id, save.id}) > 0; });
+    return games;
+}
+
+bool xbox_saves_page::is_selected(const std::string &title_id, const std::string &save_id) const {
+    return selected.count({title_id, save_id}) > 0;
+}
+
+void xbox_saves_page::select(const std::string &title_id, const std::string &save_id, bool on) {
+    if (on) selected.insert({title_id, save_id});
+    else selected.erase({title_id, save_id});
+}
+
+void xbox_saves_page::select_all(bool on) {
+    selected.clear();
+    if (!on) return;
+    for (const xbox_saves::title_info &title : titles)
+        for (const xbox_saves::save_info &save : title.saves) selected.insert({title.id, save.id});
+}
+
+std::string xbox_saves_page::selected_export_path(imgui_emusyne_app &app) const {
+    const std::vector<std::pair<std::string, std::string>> saves = selected_saves();
+    if (selected_games() == 1) return export_path(app, saves.front().first, saves.size() == 1 ? saves.front().second : "");
+    // Several games' saves: named for the day.
+    char day[32] = "";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm *local = std::localtime(&now)) std::strftime(day, sizeof day, "%Y-%m-%d", local);
+    xbox_saves::save_set named;
+    named.title_name = std::string("Xbox saves ") + day;
+    return xbox_save_files::export_path(export_folder(app), named);
+}
+
+bool xbox_saves_page::export_selected(imgui_emusyne_app &app, bool title_data, const std::string &zip_path) {
+    const std::vector<std::pair<std::string, std::string>> saves = selected_saves();
+    if (saves.empty()) return false;
+    // One request per game, in the list's order.
+    std::vector<xbox_saves::gather_request> requests;
+    for (const auto &[title_id, save_id] : saves) {
+        if (requests.empty() || requests.back().title_id != title_id) {
+            requests.emplace_back();
+            requests.back().title_id = title_id;
+            requests.back().title_data = title_data;
+        }
+        requests.back().save_ids.push_back(save_id);
+    }
+    std::shared_ptr<void> owner;
+    disc_reader reader;
+    std::optional<EmuThread::Guard> guard;
+    if (!manager) guard.emplace(app.emu_thread);
+    std::unique_ptr<xbox_save_files::opened_disk> opened = open(app, false, owner, reader);
+    if (!opened) {
+        if (!blocked.empty()) say(blocked, true);
+        return false;
+    }
+    std::vector<xbox_saves::save_set> sets;
+    std::string error;
+    const xbox_save_files::signing found = keys(app);
+    if (!xbox_save_files::export_zip(opened->e, requests, zip_path, disk, console, std::time(nullptr), &found, sets,
+                                     error)) {
+        say("The saves could not be exported: " + error + ".", true);
+        return false;
+    }
+    size_t count = 0;
+    std::vector<std::string> unknown;
+    for (const xbox_saves::save_set &set : sets) {
+        count += set.saves.size();
+        if (!set.signatures_title) unknown.push_back(set.title_name.empty() ? set.title_id : set.title_name);
+    }
+    std::string text = "Exported " + std::to_string(count) + (count == 1 ? " save" : " saves") + " of " +
+                       std::to_string(sets.size()) + (sets.size() == 1 ? " game" : " games") + " to " + zip_path + ".";
+    if (!unknown.empty()) {
+        std::string list;
+        for (size_t n = 0; n < unknown.size() && n < 4; ++n) list += (n ? ", " : "") + unknown[n];
+        if (unknown.size() > 4) list += " and " + std::to_string(unknown.size() - 4) + " more";
+        text += " No disc of " + list + " was found among your Xbox games, so how " +
+                (unknown.size() == 1 ? "its" : "their") + " saves are signed is not recorded: another Xbox may call "
+                "them damaged.";
+    }
+    say(text, false);
     return true;
 }
 
@@ -530,7 +709,7 @@ bool xbox_saves_page::list_versions(imgui_emusyne_app &app) {
 }
 
 void xbox_saves_page::restore(imgui_emusyne_app &app, const xbox_save_files::archived_version &version) {
-    pending.reset();
+    pending.clear();
     pending_manifest.clear();
     pending_names.clear();
     confirm_wanted = false;
@@ -696,12 +875,14 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
     }
     const bool usable = page.listed && page.blocked.empty();
     if (!usable) ImGui::BeginDisabled();
-    if (ImGui::Button("Import a .zip...")) {
+    if (ImGui::Button("Import .zip files...")) {
         std::string start = settings.get_console_value("folder.xbox");
         if (start.empty()) start = page.export_folder(*this);
-        const std::string zip = open_file_dialog("Import Xbox saves", start + "/", {"*.zip"}, "Xbox saves (.zip)");
-        if (!zip.empty()) page.import(*this, zip);
+        const std::vector<std::string> zips =
+            open_files_dialog("Import Xbox saves", start + "/", {"*.zip"}, "Xbox saves (.zip)");
+        if (!zips.empty()) page.import(*this, zips);
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("One .zip of saves, or many at once.");
     ImGui::SameLine();
     if (ImGui::Button("Import a folder...")) {
         const std::string folder = folder_dialog("Import Xbox saves from a folder", page.export_folder(*this));
@@ -725,6 +906,26 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
     ImGui::Checkbox("Exports include title data", &xbox_saves_title_data);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("A game's own files in TDATA (caches, settings), apart from its saves.");
+    // Many saves at once: those checked in the list.
+    bool export_selected = false, delete_selected = false;
+    if (usable && !page.titles.empty()) {
+        const std::vector<std::pair<std::string, std::string>> chosen = page.selected_saves();
+        if (ImGui::Button("Select all")) page.select_all(true);
+        ImGui::SameLine();
+        if (ImGui::Button("Select none")) page.select_all(false);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(chosen.empty());
+        export_selected = ImGui::Button("Export selected...");
+        ImGui::SameLine();
+        delete_selected = ImGui::Button("Delete selected...");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const size_t games = page.selected_games();
+        if (chosen.empty()) ImGui::TextDisabled("No saves selected");
+        else
+            ImGui::TextDisabled("%zu %s of %zu %s selected", chosen.size(), chosen.size() == 1 ? "save" : "saves", games,
+                                games == 1 ? "game" : "games");
+    }
     ImGui::Separator();
 
     if (usable && page.titles.empty()) ImGui::TextDisabled("There are no saves on this disk.");
@@ -746,8 +947,15 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
                 if (!title.saves.empty()) {
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Export all...")) export_title = title.id;
+                    ImGui::SameLine();
+                    bool all = std::all_of(title.saves.begin(), title.saves.end(), [&](const xbox_saves::save_info &save) {
+                        return page.is_selected(title.id, save.id);
+                    });
+                    if (ImGui::Checkbox("Select the game's", &all))
+                        for (const xbox_saves::save_info &save : title.saves) page.select(title.id, save.id, all);
                 }
-                if (ImGui::BeginTable("##saves", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                if (ImGui::BeginTable("##saves", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
                     ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, icon_side);
                     ImGui::TableSetupColumn("Save", ImGuiTableColumnFlags_WidthStretch, 3.0f);
                     ImGui::TableSetupColumn("Last written", ImGuiTableColumnFlags_WidthStretch, 2.0f);
@@ -756,6 +964,9 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
                     for (const xbox_saves::save_info &save : title.saves) {
                         ImGui::PushID(save.id.c_str());
                         ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        bool on = page.is_selected(title.id, save.id);
+                        if (ImGui::Checkbox("##selected", &on)) page.select(title.id, save.id, on);
                         ImGui::TableNextColumn();
                         if (my_texture *icon = page.save_icon(*this, title, save))
                             ImGui::Image(icon->for_image(false), ImVec2(icon_side, icon_side));
@@ -803,15 +1014,52 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
                               std::string(reinterpret_cast<const char *>(text.data()), text.size()));
         }
     }
+    if (export_selected) {
+        std::error_code ignored;
+        std::filesystem::create_directories(native_path(page.export_folder(*this)), ignored);
+        const std::string picked =
+            save_file_dialog("Export Xbox saves", page.selected_export_path(*this), {"*.zip"}, "Xbox saves (.zip)");
+        if (!picked.empty()) {
+            std::filesystem::path chosen = native_path(picked);
+            if (chosen.extension() != ".zip") chosen += ".zip";
+            const std::u8string text = chosen.u8string();
+            page.export_selected(*this, xbox_saves_title_data,
+                                 std::string(reinterpret_cast<const char *>(text.data()), text.size()));
+        }
+    }
     if (!delete_save.empty()) {
-        xbox_saves_delete = {delete_title, delete_save, delete_name};
+        xbox_saves_delete = {delete_title, delete_save, delete_name, {}, {}};
         ImGui::OpenPopup("Delete this save?");
+    }
+    if (delete_selected) {
+        xbox_saves_delete = {};
+        xbox_saves_delete.saves = page.selected_saves();
+        for (const xbox_saves::title_info &title : page.titles)
+            for (const xbox_saves::save_info &save : title.saves)
+                if (page.is_selected(title.id, save.id))
+                    xbox_saves_delete.names.push_back(save_label(save) + " (" + title_label(title) + ")");
+        ImGui::OpenPopup("Delete these saves?");
     }
     if (ImGui::BeginPopupModal("Delete this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Delete %s from the Xbox hard disk?", xbox_saves_delete.name.c_str());
         ImGui::TextDisabled("It cannot be brought back. Export it first to keep a copy.");
         if (ImGui::Button("Delete")) {
             page.remove(*this, xbox_saves_delete.title, xbox_saves_delete.save);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (ImGui::BeginPopupModal("Delete these saves?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const size_t count = xbox_saves_delete.saves.size();
+        ImGui::Text("Delete %zu %s from the Xbox hard disk?", count, count == 1 ? "save" : "saves");
+        for (size_t n = 0; n < xbox_saves_delete.names.size() && n < 10; ++n)
+            ImGui::BulletText("%s", xbox_saves_delete.names[n].c_str());
+        if (xbox_saves_delete.names.size() > 10) ImGui::TextDisabled("and %zu more", xbox_saves_delete.names.size() - 10);
+        ImGui::TextDisabled("They cannot be brought back. Export them first to keep a copy.");
+        if (ImGui::Button(count == 1 ? "Delete it" : "Delete them")) {
+            page.remove(*this, xbox_saves_delete.saves);
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -872,7 +1120,9 @@ void imgui_emusyne_app::render_xbox_saves_page(xbox_saves_page &page) {
     if (ImGui::BeginPopupModal("Saves already on the disk", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         const char *which = page.pending_manifest.empty() ? "imported" : "restored";
         ImGui::TextUnformatted("The hard disk has these saves already:");
-        for (const std::string &name : page.pending_names) ImGui::BulletText("%s", name.c_str());
+        for (size_t n = 0; n < page.pending_names.size() && n < 12; ++n)
+            ImGui::BulletText("%s", page.pending_names[n].c_str());
+        if (page.pending_names.size() > 12) ImGui::TextDisabled("and %zu more", page.pending_names.size() - 12);
         ImGui::TextDisabled("Replace them with the %s ones, or keep both (the %s ones as new saves)?", which, which);
         bool closed = false;
         if (ImGui::Button("Replace")) {

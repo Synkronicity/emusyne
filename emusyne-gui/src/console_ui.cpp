@@ -1144,7 +1144,7 @@ void console_ui::render_xbox_disk_choice(imgui_emusyne_app &app) {
 namespace {
 
 struct SAVE_ROW {
-    enum kind_t { heading, note, save, import, file } kind{heading};
+    enum kind_t { heading, note, save, import, file, import_all, select_all, export_selected, delete_selected } kind{heading};
     std::string label, value;
     size_t title{}, save_index{};
     std::string path;
@@ -1193,6 +1193,8 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
             rows.push_back({SAVE_ROW::note, exports});
             rows.push_back({SAVE_ROW::note, "Put one there, or choose the Xbox games folder in the games list."});
         }
+        if (saves_files.size() > 1)
+            rows.push_back({SAVE_ROW::import_all, "Import all of them", std::to_string(saves_files.size()) + " files"});
         for (const std::string &path : saves_files) {
             namespace fs = std::filesystem;
             std::error_code ec;
@@ -1204,6 +1206,19 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
     } else {
         if (!page.blocked.empty()) rows.push_back({SAVE_ROW::note, page.blocked});
         if (page.listed && page.titles.empty()) rows.push_back({SAVE_ROW::note, "There are no saves on this disk."});
+        // Many saves at once: those X selected. The rows stay put as the selection changes, so the focus does too.
+        size_t all = 0;
+        for (const xbox_saves::title_info &title : page.titles) all += title.saves.size();
+        if (all) {
+            const size_t chosen = page.selected_saves().size(), games = page.selected_games();
+            const std::string what = chosen ? std::to_string(chosen) + (chosen == 1 ? " save of " : " saves of ") +
+                                                  std::to_string(games) + (games == 1 ? " game" : " games")
+                                            : std::string("None selected");
+            rows.push_back({SAVE_ROW::heading, "Many saves", {}, page.titles.size()});
+            rows.push_back({SAVE_ROW::select_all, chosen == all ? "Select none" : "Select every save"});
+            rows.push_back({SAVE_ROW::export_selected, "Export the selected", what});
+            rows.push_back({SAVE_ROW::delete_selected, "Delete the selected", what});
+        }
         for (size_t t = 0; t < page.titles.size(); ++t) {
             const xbox_saves::title_info &title = page.titles[t];
             if (title.saves.empty()) continue;
@@ -1289,8 +1304,23 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
         if (focused) dl->AddRectFilled(a, {a.x + 5 * s, b.y}, scaled(accent, 1.0f), 8 * s, ImDrawFlags_RoundCornersLeft);
         const float text_y = top + (row_h - 2 * s - 22 * s) * 0.5f;
         const float value_room = (b.x - a.x) * 0.42f;
-        // A save's icon at the row's start.
+        // A save's box (filled when it is selected) and its icon at the row's start.
         float label_x = a.x + 22 * s;
+        if (row.kind == SAVE_ROW::save && row.title < page.titles.size() &&
+            row.save_index < page.titles[row.title].saves.size()) {
+            const xbox_saves::title_info &title = page.titles[row.title];
+            const bool on = page.is_selected(title.id, title.saves[row.save_index].id);
+            const float box = 20 * s, box_y = (a.y + b.y - box) * 0.5f;
+            if (on) {
+                dl->AddRectFilled({label_x, box_y}, {label_x + box, box_y + box}, scaled(accent, 1.0f), 4 * s);
+                const ImVec2 tick[3]{{label_x + 4 * s, box_y + 10 * s}, {label_x + 8.5f * s, box_y + 15 * s},
+                                     {label_x + 16 * s, box_y + 5 * s}};
+                dl->AddPolyline(tick, 3, COL_TEXT, 0, 2.5f * s);
+            } else {
+                dl->AddRect({label_x, box_y}, {label_x + box, box_y + box}, COL_DIM, 4 * s, 0, 1.5f * s);
+            }
+            label_x += box + 14 * s;
+        }
         if (row.kind == SAVE_ROW::save && row.title < page.titles.size() &&
             row.save_index < page.titles[row.title].saves.size())
             if (my_texture *icon =
@@ -1314,11 +1344,19 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
              page.message.c_str(), x1 - x0 - 48 * s);
 
     const SAVE_ROW *focus = focusable(saves_focus) ? &rows[static_cast<size_t>(saves_focus)] : nullptr;
+    const xbox_saves::save_info *focus_save = focus && focus->kind == SAVE_ROW::save
+        ? &page.titles[focus->title].saves[focus->save_index] : nullptr;
+    const bool focus_selected = focus_save && page.is_selected(page.titles[focus->title].id, focus_save->id);
     if (saves_importing) draw_footer(dl, s, {{"B", "Back"}, {"A", "Import"}});
-    else if (focus && focus->kind == SAVE_ROW::save)
-        draw_footer(dl, s, {{"B", "Back"}, {"Y", "Export all of the game's"}, {"A", "Export"}});
+    else if (focus_save)
+        draw_footer(dl, s, {{"B", "Back"}, {"X", focus_selected ? "Unselect" : "Select"}, {"Y", "Export all of the game's"},
+                            {"A", "Export"}});
     else draw_footer(dl, s, {{"B", "Back"}, {"A", "Choose"}});
     if (!focus) return;
+    if (focus_save && nav.alt) {
+        page.select(page.titles[focus->title].id, focus_save->id, !focus_selected);
+        return;
+    }
     // An export goes to the exports folder, named for the game and the save.
     const auto export_now = [&](const std::string &save_id) {
         const xbox_saves::title_info &title = page.titles[focus->title];
@@ -1344,14 +1382,96 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
         saves_scroll = 0;
         break;
     case SAVE_ROW::file:
-        page.import(app, focus->path);
+    case SAVE_ROW::import_all:
+        if (focus->kind == SAVE_ROW::file) page.import(app, focus->path);
+        else page.import(app, saves_files);
         if (!page.confirm_wanted) {
             saves_importing = false;
             saves_focus = 0;
         }
         break;
+    case SAVE_ROW::select_all: {
+        size_t all = 0;
+        for (const xbox_saves::title_info &title : page.titles) all += title.saves.size();
+        page.select_all(page.selected_saves().size() != all);
+        break;
+    }
+    case SAVE_ROW::export_selected:
+    case SAVE_ROW::delete_selected:
+        if (page.selected_saves().empty()) {
+            show_toast("Select saves first: X selects one");
+        } else if (focus->kind == SAVE_ROW::delete_selected) {
+            saves_delete_asked = true;
+        } else {
+            const std::string path = page.selected_export_path(app);
+            if (page.export_selected(app, false, path))
+                show_toast("Exported to " + std::filesystem::path(path).filename().string());
+        }
+        break;
     case SAVE_ROW::heading: case SAVE_ROW::note: break;
     }
+}
+
+void console_ui::render_xbox_saves_delete(imgui_emusyne_app &app, const nav_input &nav) {
+    xbox_saves_page &page = app.xbox_saves;
+    static constexpr const char *labels[]{"Delete them", "Cancel"};
+    const bool first = !saves_delete_shown;
+    saves_delete_shown = true;
+    if (first) saves_delete_focus = 1; // Cancel first: a delete cannot be taken back
+    if (!first && (nav.up || nav.down)) saves_delete_focus ^= 1;
+
+    const std::vector<std::pair<std::string, std::string>> saves = page.selected_saves();
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const float s = std::max(0.5f, vp->Size.y / DESIGN_HEIGHT);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(vp->Pos, {vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y}, rgba(0, 0, 0, 170));
+    const float w = std::min(820 * s, vp->Size.x - 32 * s), h = std::min(520 * s, vp->Size.y - 32 * s);
+    const ImVec2 a{vp->Pos.x + (vp->Size.x - w) * 0.5f, vp->Pos.y + (vp->Size.y - h) * 0.5f}, b{a.x + w, a.y + h};
+    dl->AddRectFilled(a, b, rgba(14, 16, 20, 250), 14 * s);
+    const float x = a.x + 32 * s, wrap = w - 64 * s;
+    text(dl, 28 * s, {x, a.y + 28 * s}, COL_TEXT, saves.size() == 1 ? "Delete this save?" : "Delete these saves?");
+    float y = a.y + 78 * s;
+    const size_t games = page.selected_games();
+    std::string body = "Delete " + std::to_string(saves.size()) + (saves.size() == 1 ? " save of " : " saves of ") +
+                       std::to_string(games) + (games == 1 ? " game" : " games") + " from the Xbox hard disk:";
+    size_t listed = 0;
+    for (const xbox_saves::title_info &title : page.titles)
+        for (const xbox_saves::save_info &save : title.saves)
+            if (page.is_selected(title.id, save.id) && listed++ < 4)
+                body += "\n  " + (title.name.empty() ? title.id : title.name) + ": " +
+                        (save.name.empty() ? save.id : save.name);
+    if (listed > 4) body += "\n  and " + std::to_string(listed - 4) + " more";
+    body += "\nThey cannot be brought back. Export them first to keep a copy.";
+    text(dl, 19 * s, {x, y}, COL_DIM, body.c_str(), wrap);
+    y += text_size(19 * s, body.c_str(), wrap).y + 18 * s;
+    const ImU32 accent = scaled(family_color("xbox"), 1.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = !first && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    bool chosen = !first && nav.accept;
+    const float row_h = 50 * s;
+    for (int i = 0; i < 2; ++i, y += row_h) {
+        const ImVec2 ra{a.x + 16 * s, y}, rb{b.x - 16 * s, y + row_h - 6 * s};
+        if (click && mouse.x >= ra.x && mouse.x < rb.x && mouse.y >= ra.y && mouse.y < rb.y) {
+            chosen = true;
+            saves_delete_focus = i;
+        }
+        const bool focused = i == saves_delete_focus;
+        if (focused) {
+            dl->AddRectFilled(ra, rb, COL_PANEL_FOCUS, 8 * s);
+            dl->AddRectFilled(ra, {ra.x + 5 * s, rb.y}, accent, 8 * s, ImDrawFlags_RoundCornersLeft);
+        }
+        text(dl, 22 * s, {ra.x + 22 * s, ra.y + (rb.y - ra.y - 22 * s) * 0.5f}, focused ? COL_TEXT : COL_DIM,
+             i == 0 && saves.size() == 1 ? "Delete it" : labels[i]);
+    }
+    const int clicked = clickable_hints(dl, {x, b.y - 50 * s}, s, {{"A", "Choose"}, {"B", "Cancel"}}, !first);
+    if (first) return;
+    int answer = -1;
+    if (chosen || clicked == 0) answer = saves_delete_focus;
+    else if (nav.back || clicked == 1) answer = 1;
+    if (answer < 0) return;
+    saves_delete_asked = false;
+    saves_delete_shown = false;
+    if (answer == 0) page.remove(app, saves);
 }
 
 void console_ui::render_xbox_saves_answer(imgui_emusyne_app &app, const nav_input &nav) {
@@ -1790,6 +1910,7 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         saves_focus = 0;
         saves_scroll = 0;
         saves_importing = false;
+        saves_delete_asked = false;
         app.xbox_saves.message.clear();
         app.xbox_saves.refresh(app);
         break;
@@ -2704,7 +2825,7 @@ void console_ui::render(imgui_emusyne_app &app) {
     home_focused = !active && ImGui::IsWindowFocused();
     mouse_here = (active || ImGui::IsWindowHovered()) && !app.show_bios_warning && !app.show_load_error &&
                  !app.xbox_disk_choice.open && !quit_asked && !computer_asked && !full_gui_asked && !report_shown &&
-                 !(current == screen::xbox_saves && app.xbox_saves.confirm_wanted);
+                 !(current == screen::xbox_saves && (app.xbox_saves.confirm_wanted || saves_delete_asked));
     read_wheel();
     ImDrawList *dl = ImGui::GetWindowDrawList();
     settings_live = false;
@@ -2789,6 +2910,10 @@ void console_ui::render(imgui_emusyne_app &app) {
             nav = {};
         } else {
             saves_answer_shown = false;
+        }
+        if (saves_delete_asked && !app.xbox_saves.confirm_wanted) {
+            render_xbox_saves_delete(app, nav);
+            nav = {};
         }
         if (nav.back) {
             if (saves_importing) saves_importing = false;

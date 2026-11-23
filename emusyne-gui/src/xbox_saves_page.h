@@ -1,7 +1,9 @@
 #pragma once
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "helpers/fatx/xbox_saves.h"
@@ -28,11 +30,13 @@ struct xbox_saves_page {
     bool failed{}; // it failed
     bool listed{}; // titles is the disk's
     // An import waiting for an answer: the disk has some of its saves already.
-    std::unique_ptr<xbox_save_files::import_package> pending;
+    std::vector<std::unique_ptr<xbox_save_files::import_package>> pending;
     std::string pending_manifest;
     std::vector<std::string> pending_names; // those saves, by name
     bool confirm_wanted{};
     std::vector<xbox_save_files::archived_version> versions;
+    // The saves chosen for an export or a delete of many at once, as (title, save) IDs.
+    std::set<std::pair<std::string, std::string>> selected;
 
     // Lists the disk's saves again (or says why it cannot).
     void refresh(imgui_emusyne_app &app);
@@ -45,13 +49,27 @@ struct xbox_saves_page {
     // A save (or all of a title's, save_id empty) to a .zip at zip_path, with the title's data when asked.
     bool export_saves(imgui_emusyne_app &app, const std::string &title_id, const std::string &save_id,
                       bool title_data, const std::string &zip_path);
-    // A .zip or a folder of saves into the disk: at once when none of its saves are there, else
-    // confirm_wanted is set and answer() finishes it.
+    // The selected saves to one .zip, each game's in a folder of its own when there are several games.
+    bool export_selected(imgui_emusyne_app &app, bool title_data, const std::string &zip_path);
+    // Where an export of the selected saves goes by default.
+    [[nodiscard]] std::string selected_export_path(imgui_emusyne_app &app) const;
+    // .zip files or folders of saves into the disk: at once when none of their saves are there, else
+    // confirm_wanted is set and answer() finishes it (one answer for them all).
     void import(imgui_emusyne_app &app, const std::string &path);
+    void import(imgui_emusyne_app &app, const std::vector<std::string> &paths);
     // Replace or keep both; ES_refuse cancels the import.
     void answer(imgui_emusyne_app &app, xbox_saves::existing_saves mode);
     // A save deleted from the disk.
     bool remove(imgui_emusyne_app &app, const std::string &title_id, const std::string &save_id);
+    // Saves deleted from the disk, as (title, save) IDs.
+    bool remove(imgui_emusyne_app &app, const std::vector<std::pair<std::string, std::string>> &saves);
+    // The selected saves, in the list's order, and how many games they are of.
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> selected_saves() const;
+    [[nodiscard]] size_t selected_games() const;
+    [[nodiscard]] bool is_selected(const std::string &title_id, const std::string &save_id) const;
+    void select(const std::string &title_id, const std::string &save_id, bool on);
+    // Every save on the disk, or none.
+    void select_all(bool on);
     void back_up(imgui_emusyne_app &app);
     bool list_versions(imgui_emusyne_app &app);
     void restore(imgui_emusyne_app &app, const xbox_save_files::archived_version &version);

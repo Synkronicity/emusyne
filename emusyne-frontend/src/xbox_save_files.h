@@ -107,6 +107,11 @@ std::string export_path(const std::string &folder, const xbox_saves::save_set &s
 bool export_zip(fatx::volume &e, const xbox_saves::gather_request &request, const std::string &zip_path,
                 const std::string &source, const std::string &console, std::time_t now, const signing *keys,
                 xbox_saves::save_set &out, std::string &error);
+// Several games' saves in one .zip: each game's in a folder named for it, with its own manifest (one game's sit at
+// the root, as above). open_import reads every game's.
+bool export_zip(fatx::volume &e, const std::vector<xbox_saves::gather_request> &requests, const std::string &zip_path,
+                const std::string &source, const std::string &console, std::time_t now, const signing *keys,
+                std::vector<xbox_saves::save_set> &out, std::string &error);
 
 struct import_package {
     import_package();

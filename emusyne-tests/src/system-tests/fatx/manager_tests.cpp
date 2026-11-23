@@ -404,6 +404,103 @@ void imports_for_chosen_eeprom(const fs::path &work, const char *name, const std
           prefix + "no EEPROM, not re-signed, said so: " + note);
 }
 
+// Several games' saves in one .zip, each game's in its own folder with its manifest, come back whole.
+void exports_many_games(const fs::path &work) {
+    const fs::path folder = fresh(work, "many");
+    std::string error;
+    fatx::format_options options;
+    options.volume_id = 0x12345678;
+    options.sector_bytes = 512;
+    options.sectors_per_cluster = 32;
+    options.zeroed = true;
+    std::vector<u8> volume(u64(4) << 20);
+    fatx::memory_io io(volume);
+    fatx::volume source;
+    if (!check(fatx::format(io, 0, volume.size(), options, error) && source.open(io, 0, volume.size(), 512),
+               "many: a source volume: " + error))
+        return;
+    const fatx::times t{fatx::encode_time({2026, 11, 22, 10, 0, 0}), fatx::encode_time({2026, 11, 22, 10, 0, 2}),
+                        fatx::encode_time({2026, 11, 22, 10, 0, 4})};
+    struct game {
+        const char *id, *name;
+        std::vector<const char *> saves;
+    };
+    const std::vector<game> games{{"4e4e0001", "Test Game", {"0A0B0C0D0E0F", "0A0B0C0D0E10"}},
+                                  {"4e4e0002", "Other: Game", {"111111111111"}}};
+    u64 seed = 40;
+    for (const game &g : games) {
+        const std::string title = std::string("UDATA/") + g.id;
+        check(source.make_directories(title, t) &&
+                  source.write_file(title + "/TitleMeta.xbx", utf16(std::string("TitleName=") + g.name + "\r\n"), t),
+              std::string("many: ") + g.name + "'s title");
+        for (const char *save : g.saves)
+            check(source.make_directories(title + "/" + save, t) &&
+                      source.write_file(title + "/" + save + "/SaveMeta.xbx", utf16("Name=Slot\r\n"), t) &&
+                      source.write_file(title + "/" + save + "/game.sav", noise(3000, ++seed), t),
+                  std::string("many: save ") + save);
+    }
+    // Both of the first game's saves, and the second game's.
+    std::vector<xbox_saves::gather_request> requests(2);
+    requests[0].title_id = games[0].id;
+    requests[0].save_ids = {games[0].saves[0], games[0].saves[1]};
+    requests[1].title_id = games[1].id;
+    requests[1].save_ids = {games[1].saves[0]};
+    const std::string zip = text_of(folder / "many.zip");
+    std::vector<xbox_saves::save_set> exported;
+    check(xbox_save_files::export_zip(source, requests, zip, "/disks/source.qcow2", {}, 1795000000, nullptr, exported,
+                                      error) &&
+              exported.size() == 2,
+          "many: exported: " + error);
+
+    xbox_save_files::import_package package;
+    if (!check(xbox_save_files::open_import(zip, 1795000000, package, error) && package.manifest &&
+                   package.sets.size() == 2,
+               "many: the zip opens as two games: " + error))
+        return;
+    check(package.sets[0].title_id == games[0].id && package.sets[0].saves.size() == 2 &&
+              package.sets[1].title_id == games[1].id && package.sets[1].saves.size() == 1,
+          "many: each game's saves");
+    check(!package.sets[1].entries.empty() &&
+              package.sets[1].entries[0].origin.rfind("Other_ Game (4e4e0002)/UDATA/", 0) == 0,
+          "many: the second game's files sit in its folder: " +
+              (package.sets[1].entries.empty() ? std::string() : package.sets[1].entries[0].origin));
+
+    std::vector<u8> blank(u64(4) << 20);
+    fatx::memory_io blank_io(blank);
+    fatx::volume target;
+    if (!check(fatx::format(blank_io, 0, blank.size(), options, error) && target.open(blank_io, 0, blank.size(), 512),
+               "many: a blank volume: " + error))
+        return;
+    for (const xbox_saves::save_set &set : package.sets) {
+        xbox_saves::apply_result result;
+        xbox_save_files::resign_outcome outcome;
+        check(xbox_save_files::import_set(target, package, set, xbox_saves::ES_refuse, 1795000000, {}, nullptr, result,
+                                          outcome, error) &&
+                  result.check.clean(),
+              "many: imported " + set.title_id + ": " + error);
+    }
+    seed = 40;
+    for (const game &g : games)
+        for (const char *save : g.saves) {
+            std::vector<u8> bytes;
+            check(target.read(std::string("UDATA/") + g.id + "/" + save + "/game.sav", bytes) &&
+                      bytes == noise(3000, ++seed),
+                  std::string("many: save ") + save + " came back whole");
+        }
+
+    // One game's export keeps its files at the zip's root.
+    const std::string one = text_of(folder / "one.zip");
+    xbox_saves::save_set single;
+    check(xbox_save_files::export_zip(source, requests[1], one, "/disks/source.qcow2", {}, 1795000000, nullptr, single,
+                                      error),
+          "many: one game exported: " + error);
+    xbox_save_files::import_package one_package;
+    check(xbox_save_files::open_import(one, 1795000000, one_package, error) && one_package.manifest &&
+              one_package.sets.size() == 1 && !one_package.sets[0].entries.empty() &&
+              one_package.sets[0].entries[0].origin == one_package.sets[0].entries[0].path,
+          "many: one game's files at the root: " + error);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -418,6 +515,7 @@ int main(int argc, char **argv) {
     refuses_held_disks(work);
     imports_for_chosen_eeprom(work, "import", eeprom_with(key_of(5), '5'), key_of(5));
     imports_for_chosen_eeprom(work, "import-1.6", later_eeprom(sealed_1_6_key_7, '7'), key_of(7));
+    exports_many_games(work);
     std::printf("fatx manager: %llu checks, %llu failures\n", static_cast<unsigned long long>(checks),
                 static_cast<unsigned long long>(failures));
     return failures ? 1 : 0;

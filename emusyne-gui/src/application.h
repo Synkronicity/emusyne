@@ -722,7 +722,9 @@ struct imgui_emusyne_app {
     bool xbox_saves_title_data{}; // exports include the title's TDATA
     struct {
         std::string title, save, name;
-    } xbox_saves_delete; // the save the delete question is about
+        std::vector<std::pair<std::string, std::string>> saves; // or the selected saves, as (title, save) IDs
+        std::vector<std::string> names;
+    } xbox_saves_delete; // the save (or saves) the delete question is about
     void render_media_window();
     void render_peripheral_tree();
     void render_machine_configuration_window();

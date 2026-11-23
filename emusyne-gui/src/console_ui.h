@@ -332,16 +332,21 @@ private:
     void render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, settings_page page,
                          float x0, float y0, float x1, float y1);
     // Game saves (the Xbox's, app.xbox_saves): the disk's saves by game, each exported with A to the exports
-    // folder; Import lists the .zip files in the Xbox games folder and the exports folder, A importing one.
+    // folder; Import lists the .zip files in the Xbox games folder and the exports folder, A importing one (or
+    // all of them). X selects saves, which rows above the list export to one .zip or delete (asked first).
     // A save already on the disk asks Replace, Keep both or Cancel.
     void render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav, float x0, float y0,
                            float x1, float y1);
     void render_xbox_saves_answer(imgui_emusyne_app &app, const nav_input &nav);
+    void render_xbox_saves_delete(imgui_emusyne_app &app, const nav_input &nav);
     int saves_focus{};
     float saves_scroll{};
     bool saves_importing{};                   // the list is the .zip files to import from
     std::vector<std::string> saves_files;     // those files
     int saves_answer_focus{};
     bool saves_answer_shown{};
+    bool saves_delete_asked{};                // the selected saves' delete question is up
+    bool saves_delete_shown{};
+    int saves_delete_focus{};
     void render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, const nav_input &nav);
 };
