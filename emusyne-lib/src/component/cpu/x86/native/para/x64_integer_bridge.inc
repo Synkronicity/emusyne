@@ -199,7 +199,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
         bool has_host_x87 = false, read_base_in_gpr = false, has_saved_edi_recipe = false;
         constexpr u16 saved_edi_recipe = 3;
         const bool fp_errors = X86::host_fp_errors && st->fault_site_meta;
-        const u64 para_fpu_ok = fp_errors && st->real_ts ? 0 : C::NSM_FPU_OK;
+        const u64 para_fpu_ok = (fp_errors && st->real_ts) || st->fpu_guard ? 0 : C::NSM_FPU_OK;
         const u64 host_x87_mask = para_fpu_ok | C::NSM_PROT_NOT_V86 | (fp_errors ? 0 : C::NSM_FP_MASKED);
         const u64 host_x87_compile_mask = host_x87_mask & ~C::NSM_FPU_OK;
         const bool host_x87_candidate = st->x64_host_x87 &&
@@ -519,6 +519,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 body.bytes({0x4c, 0x89, 0xd1, 0xe9}); body_dues.push_back(body.code.size()); body.imm32(0);
             }
         };
+        bool fpu_guarded = false;
         for (u32 n = 0; n < nb->icount; ++n) {
             const auto &c = nb->cells[n];
             if (region) {
@@ -526,7 +527,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 next = site.guest_offset; prefix = site.local_cycles;
                 if (!site.local_retired) {
                     bb_label[site.block] = static_cast<i64>(body.code.size());
-                    raw_stack_cached = false; mmx_ready = false;
+                    raw_stack_cached = false; mmx_ready = false; fpu_guarded = false;
                     condition = -1; counted_edge = -1; relative = 0; dynamic_target = false; ip16 = false;
                     if (n) body.flags_written = body.df_written = true;
                 }
@@ -552,6 +553,21 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 body.bytes({0x9c, 0x50, 0x0f, 0x20, 0xc0, 0xc1, 0xe8, 3, 0x83, 0xe0, 1}); // pushfq; push rax; mov rax,cr0; shr eax,3; and eax,1
                 body.bytes({0x41, 0x3a, 0x87}); body.imm32(static_cast<u32>(l.guest_ts)); // cmp al,[r15+guest_ts]
                 body.bytes({0x74, 2, 0x0f, 0x0b, 0x58, 0x9d}); // je +2; ud2; pop rax; popfq
+            }
+            // CR0.TS or EM: #NM (#UD for SSE with EM) at x87, MMX, SSE and FXSAVE-family instructions.
+            const bool fpu_cell = check_op == 0x9b || (check_op >= 0xd8 && check_op <= 0xdf) ||
+                (check_op == 0x0f && ((check_two >= 0x10 && check_two <= 0x17) || (check_two >= 0x28 && check_two <= 0x2f) ||
+                 (check_two >= 0x50 && check_two <= 0x7f) || check_two == 0xc2 || (check_two >= 0xc4 && check_two <= 0xc6) ||
+                 check_two >= 0xd0 || (check_two == 0xae && !c.ea.is_reg && ((c.modrm >> 3) & 7) <= 3)));
+            bool cell_fpu_guard = false;
+            if (st->fpu_guard && fpu_cell && !fpu_guarded) {
+                fault_site site{next, prefix, C::decoded_prefix_cycles(c), nb->ci_cell(n), 0,
+                                static_cast<u8>(c.asize32), FSK_FP_EXCEPTION};
+                site.x64_native_flags = true;
+                markers.push_back({body.code.size(), static_cast<u32>(sites.size()), 8, 0});
+                sites.push_back(site);
+                body.mem(0x89, 13, 15, st->fpu_guard_offset, true); // mov [r15+guard],r13
+                cell_fpu_guard = fpu_guarded = true;
             }
             const bool native_cell = [&]() -> bool {
             nb->para_reject_opcode = c.opcode == 0x0f ? 256 + c.opcode2 : c.opcode;
@@ -1862,6 +1878,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 st->para_helper_cells.fetch_add(1, std::memory_order_relaxed);
                 body.rollback(cell_code); sites.resize(cell_sites); markers.resize(cell_markers);
                 ci_exits.resize(cell_ci); rep_exits.resize(cell_rep); device_accesses.resize(cell_device);
+                if (cell_fpu_guard) fpu_guarded = false;
                 required = cell_required;
                 body.flags_written = cell_flags; body.df_written = cell_df;
                 condition = cell_condition; counted_edge = cell_counted; relative = cell_relative;

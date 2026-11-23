@@ -648,6 +648,8 @@
 #if defined(EMUSYNE_X64_PARA)
         bool real_ts{};
         bool real_ts_check{}; // TEMP PARA_REAL_TS_CHECK: every cell checks real TS against the guest's
+        bool fpu_guard{};
+        i32 fpu_guard_offset{};
         bool x64_host_x87{};
         bool para_skip_x87{};
         bool para_deferred{};

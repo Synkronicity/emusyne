@@ -183,6 +183,15 @@ void *map(void *opaque, void *pointer, size_t bytes, int prot, int flags,
         saved.resume_ts(false);
         whp_resume_fault_context(&saved);
     }
+    if (saved.error == fault_context::fpu_guard) {
+        (void)X86::host_mmu::handle_resident_device_unavailable(saved.pc, saved.gpr.data(), xmm_low, &saved.flags,
+                                                                saved.fxsave.data());
+        std::fprintf(stderr, "[whp] FPU guard store at %llx: no guest FPU instruction claims it\n",
+                     static_cast<unsigned long long>(saved.pc));
+        std::fflush(stderr);
+        asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
+        __builtin_unreachable();
+    }
     // TF in the trapped flags is that step ending.
     const bool stepped = saved.error == fault_context::debug_trap && (saved.flags & 0x100);
     if (stepped) {
@@ -276,6 +285,15 @@ struct cpu_continuation {
         saved.flags |= 0x100;
         saved.resume_ts(false);
         whp_resume_fault_context(&saved);
+    }
+    if (saved.error == fault_context::fpu_guard) {
+        saved.error = fault_context::device_not_available;
+        (void)s->handler(s->opaque, 0, saved);
+        std::fprintf(stderr, "[whp] FPU guard store at %llx: no guest FPU instruction claims it\n",
+                     static_cast<unsigned long long>(saved.pc));
+        std::fflush(stderr);
+        asm volatile("outb %%al, $0xEA; ud2" ::: "memory");
+        __builtin_unreachable();
     }
     // TF in the trapped flags is that step ending.
     if (saved.error == fault_context::debug_trap && (saved.flags & 0x100)) {
@@ -480,6 +498,12 @@ bool xbox_dynamic_checkpoint(void *opaque, uint64_t address, fault_context &cont
 
 bool install_xbox_dynamic(XBOX::core *xbox) {
     if (!xbox) return false;
+    if (u8 *const guard = xbox->fpu_guard_page()) {
+        const bool guarded = set_fpu_guard_page(guard) && xbox->cpu.configure_fpu_guard(guard, &protect_fpu_guard);
+        if (console_diagnostics)
+            std::fprintf(stderr, guarded ? "[whp] FPU guard page: CR0.TS and EM by write protection\n"
+                                         : "[whp] no FPU guard page: para mirrors CR0.TS\n");
+    }
     u8 *const page = xbox->checkpoint_page();
     const char *failed = !page                                       ? "the CPU has no adjacent checkpoint page"
         : !set_checkpoint_page(page, &xbox_dynamic_checkpoint, xbox) ? "the checkpoint page is misaligned"
@@ -515,6 +539,13 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
 
 bool install_pc_dynamic(PC::core *pc) {
     if (!pc) return false;
+    if (u8 *const guard = pc->cpu.fpu_guard_page()) {
+        const bool guarded = set_fpu_guard_page(guard) &&
+            pc->cpu.visit([&](auto &cpu) { return cpu.configure_fpu_guard(guard, &protect_fpu_guard); });
+        if (console_diagnostics)
+            std::fprintf(stderr, guarded ? "[whp] FPU guard page: CR0.TS and EM by write protection\n"
+                                         : "[whp] no FPU guard page: para mirrors CR0.TS\n");
+    }
     u8 *const page = pc->cpu.checkpoint_page();
     const char *failed = !page                                ? "the selected core has no adjacent checkpoint page"
         : !set_checkpoint_page(page, &dynamic_checkpoint, pc) ? "the checkpoint page is misaligned"

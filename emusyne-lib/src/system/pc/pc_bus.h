@@ -84,10 +84,13 @@ struct cpu_dispatch {
 #endif
 #if PC_PENTIUM_CPUS
     struct pentium_cpus {
+        alignas(4096) u8 fpu_guard586[4096]{};
         alignas(4096) u8 checkpoint586[4096]{};
         X86::core<X86::v80586> cpu586{};
+        alignas(4096) u8 fpu_guard_p2[4096]{};
         alignas(4096) u8 checkpoint_p2[4096]{};
         X86::core<X86::v80686_p2> cpu_p2{};
+        alignas(4096) u8 fpu_guard_p3[4096]{};
         alignas(4096) u8 checkpoint_p3[4096]{};
         X86::core<X86::v80686_p3> cpu_p3{};
     };
@@ -175,6 +178,18 @@ struct cpu_dispatch {
         if (!page) return nullptr;
         const u8 *const core = visit([](auto &c) { return reinterpret_cast<const u8 *>(&c); });
         return page + 4096 == core ? page : nullptr;
+#else
+        return nullptr;
+#endif
+    }
+    [[nodiscard]] u8 *fpu_guard_page() {
+#if PC_PENTIUM_CPUS
+        u8 *const page = selected == cpu_kind::i80586 ? pentium.fpu_guard586
+                       : selected == cpu_kind::pentium2          ? pentium.fpu_guard_p2
+                       : selected == cpu_kind::pentium3          ? pentium.fpu_guard_p3 : nullptr;
+        if (!page) return nullptr;
+        const u8 *const core = visit([](auto &c) { return reinterpret_cast<const u8 *>(&c); });
+        return page + 2 * 4096 == core ? page : nullptr;
 #else
         return nullptr;
 #endif

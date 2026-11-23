@@ -18,6 +18,7 @@ struct alignas(16) fault_context {
     static constexpr uint64_t x87_error = ~uint64_t{5};
     static constexpr uint64_t simd_error = ~uint64_t{6};
     static constexpr uint64_t device_not_available = ~uint64_t{7};
+    static constexpr uint64_t fpu_guard = ~uint64_t{8};
     std::array<uint64_t, 16> gpr{};
     uint64_t pc{}, flags{}, error{}, address{};
     alignas(16) std::array<unsigned char, 512> fxsave{};
@@ -90,6 +91,10 @@ bool set_timer_handler(timer_handler handler, void *opaque);
 using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque);
 void unprotect_checkpoint();
+bool set_fpu_guard_page(void *page);
+void protect_fpu_guard(bool protect);
+struct fpu_guard_stats { uint64_t protects{}, hits{}, late_opens{}; };
+fpu_guard_stats get_fpu_guard_stats();
 uint64_t guest_counter();
 uint64_t guest_counter_frequency();
 void host_wait_for_change(const volatile uint64_t *word, uint64_t seen, uint32_t us);

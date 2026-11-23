@@ -55,10 +55,14 @@ struct core final : jsm_system {
     u8 *ram_data() { return shared_ram ? shared_ram : ram.data(); }
     const u8 *ram_data() const { return shared_ram ? shared_ram : ram.data(); }
     u8 *host_ram_data() { return host_ram ? host_ram : ram_data(); }
+    alignas(4096) u8 fpu_guard[4096]{};
     alignas(4096) u8 service_checkpoint[4096]{};
     X86::core<X86::v80686_p3> cpu;
     [[nodiscard]] u8 *checkpoint_page() {
         return service_checkpoint + sizeof service_checkpoint == reinterpret_cast<u8 *>(&cpu) ? service_checkpoint : nullptr;
+    }
+    [[nodiscard]] u8 *fpu_guard_page() {
+        return fpu_guard + sizeof fpu_guard == service_checkpoint ? fpu_guard : nullptr;
     }
     static constexpr u32 ram_size = 64 * 1024 * 1024;
     static constexpr u32 dram_window_size = 128 * 1024 * 1024;

@@ -150,6 +150,30 @@ void core<V>::set_native_el1_direct_read(bool want) {
 }
 
 template<variants V>
+bool core<V>::configure_fpu_guard([[maybe_unused]] u8 *page, [[maybe_unused]] void (*protect)(bool)) {
+#if defined(EMUSYNE_X64_PARA)
+    if constexpr (traits::timing_p5 || traits::timing_p6) {
+        i64 offset = 0;
+        if (page) {
+            offset = reinterpret_cast<i64>(page + 4096 - 8) - reinterpret_cast<i64>(this);
+            if (offset < INT32_MIN || offset > INT32_MAX) return false;
+        }
+        if (const char *off = test_env("PARA_FPU_GUARD"); off && !std::strcmp(off, "0")) protect = nullptr; // TEMP A/B
+        native_fpu_guard_protect = page ? protect : nullptr;
+        native_fpu_guard_offset = native_fpu_guard_protect ? static_cast<i32>(offset) : 0;
+        native_fpu_guard_applied = -1;
+        if (native_state) {
+            native_destroy();
+            native_bring_up();
+        }
+        native_mask_refresh();
+        return native_fpu_guard_protect != nullptr;
+    }
+#endif
+    return false;
+}
+
+template<variants V>
 void core<V>::set_x87_mode(u8 mode) {
     const u8 old_mode = fpu.mode;
     fpu.set_mode(mode);
@@ -322,6 +346,9 @@ void core<V>::native_bring_up() {
         const char *const fp_errors_off = test_env("PARA_FP_ERRORS");
         st->real_ts = st->para_enabled && !(fp_errors_off && !std::strcmp(fp_errors_off, "0"));
         if (const char *const off = test_env("PARA_REAL_TS"); off && !std::strcmp(off, "0")) st->real_ts = false; // TEMP A/B
+        st->fpu_guard = st->para_enabled && native_fpu_guard_protect;
+        st->fpu_guard_offset = native_fpu_guard_offset;
+        if (st->fpu_guard) st->real_ts = false;
         st->real_ts_check = st->real_ts && test_env("PARA_REAL_TS_CHECK");
         native_real_ts = st->real_ts;
         native_sync_ts();

@@ -279,6 +279,11 @@ struct checkpoint_state {
     volatile bool armed{};
     uint64_t arms{}, hits{};
 } checkpoint;
+struct fpu_guard_state {
+    uint64_t page{};
+    bool armed{}, wanted{};
+    fpu_guard_stats stats{};
+} fpu_guard;
 struct wait_request { uint64_t counter; uint64_t host; uint32_t calibrate; };
 uint64_t host_to_guest(uint64_t host) { return host + static_cast<uint64_t>(dynamic.offset); }
 
@@ -543,6 +548,33 @@ void unprotect_checkpoint() {
     if (!state.tables.protect(checkpoint.page, 4096, true, true, resident())) std::abort();
 }
 
+bool set_fpu_guard_page(void *page) {
+    const auto address = reinterpret_cast<uintptr_t>(page);
+    if ((address & 4095) || (address && address == checkpoint.page)) return false;
+    if (fpu_guard.page && fpu_guard.armed) {
+        const tables_guard busy;
+        if (!state.tables.protect(fpu_guard.page, 4096, true, true, resident())) return false;
+    }
+    fpu_guard.page = address;
+    fpu_guard.armed = fpu_guard.wanted = false;
+    return true;
+}
+
+void protect_fpu_guard(bool protect) {
+    fpu_guard.wanted = protect;
+    if (!fpu_guard.page || !protect || fpu_guard.armed || !find_span(fpu_guard.page, 4096)) return;
+    const tables_guard busy;
+    fpu_guard.armed = true;
+    ++fpu_guard.stats.protects;
+    if (!state.tables.protect(fpu_guard.page, 4096, true, false, resident())) {
+        std::fprintf(stderr, "[whp] cannot write-protect the FPU guard page %p\n",
+                     reinterpret_cast<void *>(fpu_guard.page));
+        std::abort();
+    }
+}
+
+fpu_guard_stats get_fpu_guard_stats() { return fpu_guard.stats; }
+
 uint64_t guest_counter() {
     if (!resident()) return host_to_guest(__rdtsc());
     if (!dynamic.guest_calibrated) calibrate_guest_counter();
@@ -783,6 +815,8 @@ int host_fill(void *, void *request) noexcept {
     const bool executable = p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
                             p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
     if (!add_memory(reinterpret_cast<void *>(begin), end - begin, writable, executable)) return -1;
+    if (fpu_guard.page && fpu_guard.wanted && !fpu_guard.armed && fpu_guard.page - begin < end - begin)
+        protect_fpu_guard(true);
     ++state.fills;
     state.fill_bytes += end - begin;
     return 0;
@@ -1209,6 +1243,7 @@ void forget_vm() {
     apic = {};
     dynamic = {};
     checkpoint = {};
+    fpu_guard = {};
     shared.out = shared.found = false;
     shared.pages = {};
     shared.page_count = shared.mapped = shared.module_count = 0;
@@ -1375,6 +1410,18 @@ extern "C" bool whp_resident_page_fault(fault_context *context) {
     if (context->error == fault_context::timer_interrupt) return resident_timer_interrupt(*context);
     if (context->error == fault_context::wake_interrupt) return resident_wake_interrupt(*context);
     if (shared.out && shared_page_event(*context)) return true;
+    if (fpu_guard.armed && context->error < 0x10000 && (context->error & 2) &&
+        context->address - fpu_guard.page < 4096) {
+        if (!fpu_guard.wanted) {
+            const tables_guard busy;
+            fpu_guard.armed = false;
+            ++fpu_guard.stats.late_opens;
+            if (!state.tables.protect(fpu_guard.page, 4096, true, true, true)) return false;
+            return true;
+        }
+        ++fpu_guard.stats.hits;
+        context->error = fault_context::fpu_guard;
+    }
     state.faults++;
     // a #PF write
     if (checkpoint.armed && checkpoint.handler && context->error < 0x10000 && (context->error & 2) &&
@@ -1412,6 +1459,7 @@ int enter(int (*fn)(void *), void *arg) {
     values[3].Reg64 = reinterpret_cast<uintptr_t>(fn);
     values[4].Reg64 = reinterpret_cast<uintptr_t>(arg);
     if (!ok(WHvSetVirtualProcessorRegisters(state.partition, 0, names, 5, values), "set payload entry")) return -1;
+    if (fpu_guard.page && fpu_guard.wanted && !fpu_guard.armed) protect_fpu_guard(true);
     state.tables.acknowledge_host_invalidation();
     profile.configure();
     const bool sampling = profile.enabled(state.entries);
@@ -1682,6 +1730,10 @@ bool shutdown() {
             report("halt", activity.HaltInstructions);
             report("other", activity.OtherIntercepts);
         }
+        if (fpu_guard.page)
+            std::fprintf(stderr, "[whp-fpu-guard] protects=%llu late-opens=%llu hits=%llu\n",
+                         (unsigned long long)fpu_guard.stats.protects, (unsigned long long)fpu_guard.stats.late_opens,
+                         (unsigned long long)fpu_guard.stats.hits);
     }
     const bool counted = state.partition && console_diagnostics;
     if (state.vp) good = ok(WHvDeleteVirtualProcessor(state.partition, 0), "delete VP") && good;

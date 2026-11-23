@@ -415,6 +415,14 @@ public:
 
     void native_sync_ts() {
 #if defined(EMUSYNE_X64_PARA)
+        if (native_fpu_guard_protect) {
+            const i8 unavailable = (regs.CR0 & 0x0Cu) != 0;
+            if (unavailable != native_fpu_guard_applied) {
+                native_fpu_guard_applied = unavailable;
+                native_fpu_guard_protect(unavailable);
+            }
+            return;
+        }
         if (!native_real_ts) return;
         const u8 stopped = (regs.CR0 & 0x0Cu) != 0;
         if (stopped == native_guest_ts) return;
@@ -3570,6 +3578,9 @@ private:
     u32 native_device_physical{};
     u8 native_guest_ts{};
     bool native_real_ts{};
+    void (*native_fpu_guard_protect)(bool){};
+    i32 native_fpu_guard_offset{};
+    i8 native_fpu_guard_applied{-1};
     u32 native_getter_linear{};
     u32 native_getter_zero{}, native_getter_nonzero{};
     const u32 *native_getter_word{};
@@ -3824,6 +3835,7 @@ public:
 #endif
     // macOS process: __PAGEZERO owns 0..4G.
     void set_native_el1_direct_read(bool want);
+    bool configure_fpu_guard(u8 *page, void (*protect)(bool));
     void host_mmu_fault_publish_ci(const u64 *host_gprs, u64 host_pc) {
         native_fault_guest_eip_valid = false;
         if (native_executing) return;
