@@ -351,7 +351,8 @@ struct imgui_emusyne_app {
     bool needs_first_run = false; // no profile found at startup -> show the Installed/Portable picker
     bool first_run_full_gui = false; // the picker's Full GUI: the desktop's menus and windows over the console
     std::vector<std::pair<std::string, bool>> first_run_systems; // the picker's systems (family ID, on), kept at the pick
-    int first_run_system_focus = 0; // the system a controller's D-pad is on
+    int first_run_system_focus = -1; // the system a controller's D-pad is on; -1: the choice above the list
+    int first_run_system_choice = 0; // 0 every system but the experimental ones, 1 the Xbox alone, 2 those chosen
     int default_win_w = 0, default_win_h = 0; // normal window size, to restore after the first-run screen
     bool startup_has_load = false;
     bool startup_boot_bios = false;

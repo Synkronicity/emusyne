@@ -14772,8 +14772,8 @@ void imgui_emusyne_app::render_first_run_screen()
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    // The systems to offer, by name, all on at first but the experimental ones; a build of one system has nothing
-    // to choose.
+    // The systems to offer, as an installer offers its parts: every system but the experimental ones, the Xbox
+    // alone, or those chosen from a list of them by name. A build of one system has nothing to choose.
     std::vector<const core_family_description *> systems = available_families();
     std::sort(systems.begin(), systems.end(), [](const core_family_description *left, const core_family_description *right) {
         return std::lexicographical_compare(left->label.begin(), left->label.end(), right->label.begin(), right->label.end(),
@@ -14785,15 +14785,40 @@ void imgui_emusyne_app::render_first_run_screen()
         for (const core_family_description *family : systems)
             first_run_systems.emplace_back(std::string(family->id.value), !gui_family_experimental(*family));
     }
+    const bool xbox_choice = std::any_of(systems.begin(), systems.end(),
+                                         [](const core_family_description *family) { return family->id.value == "xbox"; });
+    if (!xbox_choice && first_run_system_choice == 1) first_run_system_choice = 0;
+    std::string experimental_names;
+    for (const core_family_description *family : systems)
+        if (gui_family_experimental(*family))
+            experimental_names += (experimental_names.empty() ? "" : ", ") + std::string(family->label);
+    // The systems a choice turns on.
+    const auto choice_systems = [&](int choice) {
+        std::vector<std::pair<std::string, bool>> out;
+        for (size_t i = 0; i < systems.size(); ++i) {
+            const bool on = choice == 0 ? !gui_family_experimental(*systems[i])
+                          : choice == 1 ? systems[i]->id.value == "xbox"
+                                        : first_run_systems[i].second;
+            out.emplace_back(std::string(systems[i]->id.value), on);
+        }
+        return out;
+    };
+    // Choosing from the list starts from what the choice before it turned on.
+    const auto set_choice = [&](int choice) {
+        if (choice == first_run_system_choice) return;
+        if (choice == 2) first_run_systems = choice_systems(first_run_system_choice);
+        first_run_system_choice = choice;
+    };
     const auto any_system_on = [&] {
-        return std::any_of(first_run_systems.begin(), first_run_systems.end(), [](const auto &system) { return system.second; });
+        return first_run_system_choice != 2 ||
+               std::any_of(first_run_systems.begin(), first_run_systems.end(), [](const auto &system) { return system.second; });
     };
     bool any_system = any_system_on();
 
     auto choose = [&](AppSettings::ProfileMode m) {
         settings.set_profile_mode(m);
         settings.load(); // ensure_defaults() + save() writes the ini in the chosen location
-        if (choosing_systems) settings.set_systems_enabled(first_run_systems);
+        if (choosing_systems) settings.set_systems_enabled(choice_systems(first_run_system_choice));
         apply_compatibility_settings(settings);
         needs_first_run = false;
         console_log::open(settings.ini_folder_path());
@@ -14840,10 +14865,23 @@ void imgui_emusyne_app::render_first_run_screen()
         ImGui::TextDisabled("The systems to offer. With one, this is that system's emulator: it opens on its "
                             "games. Settings > Systems changes them later.");
         ImGui::PopTextWrapPos();
+        static const char *const choices[] = {"All systems", "Xbox only", "Choose systems"};
+        for (int choice = 0; choice < 3; ++choice) {
+            if (choice == 1 && !xbox_choice) continue;
+            if (choice) ImGui::SameLine(0.0f, 24.0f);
+            if (ImGui::RadioButton(choices[choice], first_run_system_choice == choice)) set_choice(choice);
+            if (gp::any() && first_run_system_focus < 0 && first_run_system_choice == choice)
+                ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                                    ImGui::GetColorU32(ImGuiCol_CheckMark), 3.0f, 0, 2.0f);
+        }
+        if (first_run_system_choice == 0 && !experimental_names.empty())
+            ImGui::TextDisabled("Leaves out the experimental: %s.", experimental_names.c_str());
+    }
+    if (choosing_systems && first_run_system_choice == 2) {
         if (ImGui::SmallButton("All")) for (auto &system : first_run_systems) system.second = true;
         ImGui::SameLine();
         if (ImGui::SmallButton("None")) for (auto &system : first_run_systems) system.second = false;
-        first_run_system_focus = std::clamp(first_run_system_focus, 0, static_cast<int>(systems.size()) - 1);
+        first_run_system_focus = std::clamp(first_run_system_focus, -1, static_cast<int>(systems.size()) - 1);
         if (ImGui::BeginTable("##first_run_systems", 3)) {
             for (size_t i = 0; i < systems.size(); ++i) {
                 ImGui::TableNextColumn();
@@ -14861,8 +14899,8 @@ void imgui_emusyne_app::render_first_run_screen()
         }
         any_system = any_system_on();
         if (!any_system) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Choose at least one system.");
-        ImGui::Spacing();
     }
+    if (choosing_systems) ImGui::Spacing();
     ImGui::TextWrapped("Choose where to keep your settings and data:");
     ImGui::Spacing(); ImGui::Spacing();
     section("Installed", "Per-user system directory.", settings.installed_ini_path(),
@@ -14875,25 +14913,41 @@ void imgui_emusyne_app::render_first_run_screen()
     ImGui::Dummy(ImVec2(0.0f, 10.0f));
     if (ImGui::Button("Cancel", ImVec2(120, 0))) done = true; // quit
     // A controller alone (a Steam Deck in its game mode): A keeps the settings installed, X next to the
-    // program, Y switches Full GUI, B quits. The D-pad moves among the systems, RB turns one on or off and LB
-    // all of them.
+    // program, Y switches Full GUI, B quits. Left and right pick among All systems, Xbox only and Choose systems;
+    // the D-pad moves down into the list chosen from, where RB turns one on or off and LB all of them.
     if (gp::any()) {
         ImGui::SameLine();
         ImGui::TextDisabled(console.available ? "Controller: A Installed, X Portable, Y Full GUI, B Quit"
                                               : "Controller: A Installed, X Portable, B Quit");
-        if (choosing_systems) ImGui::TextDisabled("Systems: the D-pad moves, RB turns one on or off, LB all or none");
+        if (choosing_systems)
+            ImGui::TextDisabled(first_run_system_choice == 2
+                                    ? "Systems: the D-pad moves and picks, RB turns one on or off, LB all or none"
+                                    : "Systems: left and right pick");
     }
     for (int p = 0; needs_first_run && !done && p < gp::count(); ++p) {
         if (choosing_systems) {
             const int count = static_cast<int>(systems.size());
             int &focus = first_run_system_focus;
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_LEFT)) focus = std::max(focus - 1, 0);
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) focus = std::min(focus + 1, count - 1);
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_UP) && focus >= 3) focus -= 3;
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_DOWN) && focus + 3 < count) focus += 3;
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-                first_run_systems[static_cast<size_t>(focus)].second = !first_run_systems[static_cast<size_t>(focus)].second;
-            if (gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
+            const bool left = gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+            const bool right = gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+            const bool up = gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_UP);
+            const bool down = gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+            if (first_run_system_choice != 2) focus = -1;
+            if (focus < 0) {
+                int choice = first_run_system_choice;
+                if (left) choice = choice == 2 && !xbox_choice ? 0 : std::max(choice - 1, 0);
+                if (right) choice = choice == 0 && !xbox_choice ? 2 : std::min(choice + 1, 2);
+                set_choice(choice);
+                if (down && first_run_system_choice == 2) focus = 0;
+            } else {
+                if (left) focus = std::max(focus - 1, 0);
+                if (right) focus = std::min(focus + 1, count - 1);
+                if (up) focus = focus >= 3 ? focus - 3 : -1;
+                if (down && focus + 3 < count) focus += 3;
+                if (focus >= 0 && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
+                    first_run_systems[static_cast<size_t>(focus)].second = !first_run_systems[static_cast<size_t>(focus)].second;
+            }
+            if (first_run_system_choice == 2 && gp::button_pressed_idx(p, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) {
                 const bool all_on = std::all_of(first_run_systems.begin(), first_run_systems.end(),
                                                 [](const auto &system) { return system.second; });
                 for (auto &system : first_run_systems) system.second = !all_on;
