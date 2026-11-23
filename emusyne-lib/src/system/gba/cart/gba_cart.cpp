@@ -557,7 +557,7 @@ static save_kinds search_strings(const BUF *f)
         if ((m == 0x52504545) || (m == 0x4D415253) || (m == 0x53414C46)) {
             // Do full string match
             if (cmpstr(f, i, "EEPROM_V")) return SK_EEPROM_Vnnn;
-            if (cmpstr(f, i, "SRAM_V")) return SK_SRAM_Vnnn;
+            if (cmpstr(f, i, "SRAM_V") || (cmpstr(f, i, "SRAM_F_V"))) return SK_SRAM_Vnnn;
             if (cmpstr(f, i, "FLASH_V")) return SK_FLASH_Vnnn;
             if (cmpstr(f, i, "FLASH512_V")) return SK_FLASH512_Vnnn;
             if (cmpstr(f, i, "FLASH1M_V")) return SK_FLASH1M_Vnnn;
