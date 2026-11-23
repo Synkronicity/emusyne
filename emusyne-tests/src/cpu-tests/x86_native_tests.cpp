@@ -6225,6 +6225,9 @@ struct simd_core_bench {
     // Keep the aperture alive until after core::~core() retracts its publications.
     hot_slow_test_aperture dispatch{};
 #endif
+#if defined(X86_TEST_WHP)
+    alignas(4096) u8 fpu_guard[4096]{};
+#endif
     core<V> cpu;
     u8 *mem{};
     std::array<u32, (0x0100'0000u >> 12)> host_physical{};

@@ -1439,6 +1439,12 @@ string_done:
 static void run_para_lazy_fpu_contract() {
 #if defined(EMUSYNE_X64_PARA)
     using CPU=core<v80686_p3>;
+#if defined(X86_TEST_WHP)
+    constexpr unsigned guard_modes=2;
+#else
+    constexpr unsigned guard_modes=1;
+#endif
+    for(unsigned guard=0;guard<guard_modes;++guard)
     for(unsigned operation=0;operation<4;++operation) {
         x86_test::execution.native=true;setenv("PC_CI_PARA","1",1);
         x86_test::execution.asynchronous=false;x86_test::execution.hot_threshold=0;
@@ -1451,6 +1457,14 @@ static void run_para_lazy_fpu_contract() {
         m.prime(program.data(),program.size());m.cpu.set_x87_mode(X87::core::DIRECT_HARDWARE);
         m.mem[0x80]=0xeb;m.mem[0x81]=0x7e; // native aperture edge into the guarded owner
         m.cpu.fpu.init();m.cpu.set_native_enabled(true);
+#if defined(X86_TEST_WHP)
+        if(guard) {
+            ++checks;
+            if(!whp::set_fpu_guard_page(m.fpu_guard) || !m.cpu.configure_fpu_guard(m.fpu_guard,&whp::protect_fpu_guard)) {
+                ++failures;printf("FAIL lazy FPU guard page install op=%u\n",operation);goto lazy_fpu_done;
+            }
+        }
+#endif
         auto &r=m.cpu.regs;r.CR4|=(1u<<9)|(1u<<10);m.cpu.mxcsr=0x1f80;
         r.EAX=9;r.EBX=21;r.ESI=0x3000;r.F.unpack(0x8d7);
         const float values[]{2.0f,-3.0f};std::memcpy(m.mem+0x3000,values,sizeof values);
@@ -1495,7 +1509,21 @@ static void run_para_lazy_fpu_contract() {
             if(phase==1)r.CR0&=~8u;else r.CR0|=8u;
             m.cpu.native_mask_refresh();
             const auto entry_count=m.cpu.native_debug().para_entries;
+#if defined(X86_TEST_WHP)
+            const auto phase_guard=whp::get_fpu_guard_stats();
+#endif
             const unsigned fault_count=execute();
+#if defined(X86_TEST_WHP)
+            if(guard && phase) {
+                const auto now=whp::get_fpu_guard_stats();
+                const u64 hits=now.hits-phase_guard.hits,late_opens=now.late_opens-phase_guard.late_opens;
+                ++checks;
+                if(hits!=(phase==2?1u:0u) || late_opens!=(phase==1?1u:0u)) {
+                    ++failures;printf("FAIL lazy FPU guard op=%u phase=%u hits=%llu late-opens=%llu\n",operation,phase,
+                        (unsigned long long)hits,(unsigned long long)late_opens);
+                }
+            }
+#endif
             bool ok=x86_region_test_access<v80686_p3>::para_owner_artifact(owner)==artifact &&
                 fault_count==(phase==1?0u:1u);
             if(phase!=1) {
@@ -1510,11 +1538,17 @@ static void run_para_lazy_fpu_contract() {
                 if(operation==3)ok &= m.cpu.xmm[0].lane[0]==0x41100000;
             }
             ++checks;
-            if(!ok) {++failures;printf("FAIL lazy FPU execution op=%u phase=%u eip=%x esp=%x ebp=%x ebx=%x\n",
-                operation,phase,r.EIP,r.ESP,r.EBP,r.EBX);goto lazy_fpu_done;}
+            if(!ok) {++failures;printf("FAIL lazy FPU execution op=%u phase=%u guard=%u eip=%x esp=%x ebp=%x ebx=%x\n",
+                operation,phase,guard,r.EIP,r.ESP,r.EBP,r.EBX);goto lazy_fpu_done;}
         }
+#if defined(X86_TEST_WHP)
+        if(guard) {m.cpu.configure_fpu_guard(nullptr,nullptr);whp::set_fpu_guard_page(nullptr);}
+#endif
     }
 lazy_fpu_done:
+#if defined(X86_TEST_WHP)
+    whp::set_fpu_guard_page(nullptr);
+#endif
     x86_test::execution={};unsetenv("PC_CI_PARA");
 #else
     ++skipped;
