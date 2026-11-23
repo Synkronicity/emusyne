@@ -1375,13 +1375,13 @@ void imgui_emusyne_app::update_perf_line()
         behind_late_ms = counted ? late * tick_ms / counted : 0.0;
         frames_seen = recorded;
     }
-    // One emulated frame's real-time budget. Speed: emulated time per real second, at a fixed clock;
+    // An emulated frame's length in real time. Speed: emulated time per real second, at a fixed clock;
     // under dynamic timing board time is the host's (always 100%), so what varies is the CPU's rate
     // against its 733 MHz (halts credited, as a real CPU spends them).
-    const double budget_ms = static_cast<double>(XBOX::core::frame_cycles) * 1e3 /
-                             static_cast<double>(XBOX::core::timing_hz);
+    const double frame_ms = static_cast<double>(XBOX::core::frame_cycles) * 1e3 /
+                            static_cast<double>(XBOX::core::timing_hz);
     const bool dynamic = xbox.dynamic.enabled;
-    const double speed = dynamic ? fsys->actual_guest_mhz / 7.33 : fsys->actual_fps * budget_ms / 10.0;
+    const double speed = dynamic ? fsys->actual_guest_mhz / 7.33 : fsys->actual_fps * frame_ms / 10.0;
     g_perf_guest_fps = guest_fps;
     g_perf_cpu_speed = speed;
     g_perf_late_ms = behind_late_ms;
@@ -1409,15 +1409,12 @@ void imgui_emusyne_app::update_perf_line()
     const int costs_size = int(sizeof g_perf_lines[1]);
     int costs_used;
     if (have_costs && dynamic && xbox.dynamic.paced)
-        costs_used = snprintf(costs, costs_size,
-                 "CPU %.1f ms (held %.1f)  |  GPU %.1f ms (wait %.1f)  |  budget %.1f ms a frame", cpu_ms, held_ms,
-                 gpu_ms, wait_ms, budget_ms);
+        costs_used = snprintf(costs, costs_size, "CPU %.1f ms (held %.1f)  |  GPU %.1f ms (wait %.1f)", cpu_ms,
+                              held_ms, gpu_ms, wait_ms);
     else if (have_costs)
-        costs_used = snprintf(costs, costs_size,
-                 "CPU %.1f ms  |  GPU %.1f ms (wait %.1f)  |  budget %.1f ms a frame", cpu_ms, gpu_ms, wait_ms,
-                 budget_ms);
+        costs_used = snprintf(costs, costs_size, "CPU %.1f ms  |  GPU %.1f ms (wait %.1f)", cpu_ms, gpu_ms, wait_ms);
     else
-        costs_used = snprintf(costs, costs_size, "CPU -  |  GPU -  |  budget %.1f ms a frame", budget_ms);
+        costs_used = snprintf(costs, costs_size, "CPU -  |  GPU -");
     if (gpu_load >= 0.0 && costs_used > 0 && costs_used < costs_size)
         costs_used += snprintf(costs + costs_used, costs_size - costs_used, "  |  GPU load %.0f%%", 100.0 * gpu_load);
     if (have_worst && costs_used > 0 && costs_used < costs_size) {
