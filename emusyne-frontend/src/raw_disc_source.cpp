@@ -388,6 +388,12 @@ struct qcow2_disk {
         waiting = false;
         return !in_place || image->flush() || fail("flush");
     }
+    // A disk not written in place keeps the bytes: its writes last only until the machine closes.
+    bool discard(u64 offset, u64 bytes) {
+        if (offset > size || bytes > size - offset) return false;
+        const std::lock_guard<std::mutex> hold(lock);
+        return !in_place || image->discard(offset, bytes) || fail("discard");
+    }
 };
 bool qcow2_read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
     return static_cast<qcow2_disk *>(ctx)->read(offset, out, bytes);
@@ -396,6 +402,7 @@ bool qcow2_write_bytes(void *ctx, u64 offset, const u8 *in, u64 bytes) {
     return static_cast<qcow2_disk *>(ctx)->write(offset, in, bytes);
 }
 bool qcow2_flush(void *ctx) { return static_cast<qcow2_disk *>(ctx)->flush(); }
+bool qcow2_discard(void *ctx, u64 offset, u64 bytes) { return static_cast<qcow2_disk *>(ctx)->discard(offset, bytes); }
 std::string size_text(u64 bytes) {
     char text[32];
     if (bytes >= (static_cast<u64>(1) << 30)) std::snprintf(text, sizeof text, "%.1f GB", static_cast<f64>(bytes) / (1 << 30));
@@ -479,6 +486,7 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
     mfs->disc_rd.read_bytes = &qcow2_read_bytes;
     mfs->disc_rd.write_bytes = &qcow2_write_bytes;
     mfs->disc_rd.flush = &qcow2_flush;
+    mfs->disc_rd.discard = &qcow2_discard;
     mfs->disc_rd.bytes = disk->size;
     mfs->disc_source = disk;
     mfs->nvram = disk->nvram ? disk->nvram->bytes : nullptr;

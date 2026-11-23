@@ -545,6 +545,81 @@ bool image::write(u64 offset, std::span<const u8> in) {
     return apply_frees();
 }
 
+// A discarded cluster reads as zeros: unallocated, or over a backing file the zero flag (in extended L2, every
+// subcluster's zero bit). Its host cluster's reference is dropped; one a snapshot still holds stays.
+bool image::discard_cluster(u64 cluster, bool backed) {
+    const u64 l1_index = cluster / geo.l2_entries;
+    const u64 l2_index = cluster % geo.l2_entries;
+    if (l1_index >= live.l1.size()) return write_failure("the disk passes its L1 table");
+    L2E want;
+    if (backed) {
+        if (geo.extended_l2) want.bitmap = subcluster_alloc_mask << 32;
+        else want.entry = oflag_zero;
+    }
+    const u64 old_table = live.l1[l1_index] & l1e_offset_mask;
+    if (!old_table && !backed) return true;
+    L2E e;
+    if (old_table) {
+        if (!read_l2(old_table, l2_index, e)) return write_failure(last_error);
+        // Already zeros with no host cluster: nothing to let go.
+        const bool hosted = (e.entry & (oflag_compressed | l2e_offset_mask)) != 0;
+        const bool zeros = geo.extended_l2
+            ? !(e.bitmap & subcluster_alloc_mask) && (!backed || (e.bitmap >> 32) == subcluster_alloc_mask)
+            : (e.entry & oflag_zero) || !backed;
+        if (!hosted && zeros) return true;
+    }
+    u64 table;
+    if (!ensure_l2(l1_index, table) || !read_l2(table, l2_index, e)) return write_failure(last_error);
+    if (!write_l2(table, l2_index, want)) return write_failure(last_error);
+    if (e.entry & (oflag_compressed | l2e_offset_mask)) queue_entry_free(e.entry);
+    return true;
+}
+
+bool image::discard(u64 offset, u64 bytes) {
+    if (!write_enabled) return fail("the image is open read-only");
+    if (write_broken) return fail("an earlier change failed: " + last_error);
+    if (offset > disk_bytes || bytes > disk_bytes - offset) return fail("discard past the end of the disk");
+    const u64 cluster = geo.cluster_size;
+    const u64 first = (offset + cluster - 1) / cluster;
+    // The disk's last cluster may be partly past its end: a range to the end of the disk takes it whole.
+    const u64 end = offset + bytes == disk_bytes ? (disk_bytes + cluster - 1) / cluster : (offset + bytes) / cluster;
+    const bool backed = backing_qcow2 || backing_raw;
+    // Version 2 has no zero flag to cover a backing file with, and an external data file keeps the disk's
+    // clusters where the disk has them: their clusters stay as they are.
+    if (first >= end || data_file || (backed && hdr.version < 3 && !geo.extended_l2)) return true;
+    if (!begin_change()) return false;
+    for (u64 c = first; c < end; ++c) {
+        if (!discard_cluster(c, backed)) {
+            write_broken = true;
+            return false;
+        }
+    }
+    return apply_frees();
+}
+
+// Free clusters at the file's end are cut off once nothing refers to them.
+bool image::trim_end() {
+    // Refcounts left stale by a dirty image (lazy refcounts) cannot say what is free.
+    if (!write_enabled || data_file || dirty()) return true;
+    const u64 cluster = geo.cluster_size;
+    const u64 count = (file_bytes + cluster - 1) / cluster;
+    u64 last = count;
+    while (last > 1) {
+        u64 value;
+        if (!refcount(last - 1, value)) return write_failure(last_error);
+        if (value || claimed_cluster(last - 1)) break;
+        --last;
+    }
+    if (last == count) return true;
+    cache.drop_range(last * cluster, (count - last) * cluster);
+    if (!file->set_size(last * cluster)) return write_failure("cannot shorten the image");
+    file_bytes = last * cluster;
+    alloc_high = std::min(alloc_high, last);
+    alloc_cursor = std::min(alloc_cursor, last);
+    undurable = true;
+    return true;
+}
+
 bool image::write_tables() {
     if (!write_enabled) return true;
     if (write_broken) return fail("an earlier change failed: " + last_error);
@@ -552,7 +627,7 @@ bool image::write_tables() {
 }
 
 bool image::flush() {
-    if (!write_tables()) return false;
+    if (!write_tables() || !trim_end()) return false;
     if (!write_enabled || !undurable) return true;
     if (!file->flush()) return write_failure("cannot flush the image");
     if (data_file && !data_file->flush()) return write_failure("cannot flush the data file");

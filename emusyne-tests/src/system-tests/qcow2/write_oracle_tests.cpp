@@ -351,6 +351,43 @@ void punching(const qemu_tools &q) {
 #endif
 }
 
+// Discarded clusters as qemu reads the image after: zeros, the snapshot sharing some of them unchanged, the
+// file shorter by those freed at its end, and qemu-img check clean.
+void discarding(const qemu_tools &q) {
+#if !defined(_WIN32)
+    const std::string path = q.path("w-discard.qcow2");
+    q.remove("w-discard.qcow2");
+    if (!check(q.img("create -f qcow2 " + quote(path) + " 64M"), "discard: create")) return;
+    std::string error;
+    auto img = open_writable(path, error);
+    if (!check(img != nullptr, "discard: opens (" + error + ")")) return;
+    const u64 mb = 1 << 20, cluster = 65536;
+    image_model model;
+    model.live.size = 64 * mb;
+    const std::vector<u8> first = pattern_bytes(1, 0, 16 * mb);
+    model.live.write(0, first);
+    check(img->write(0, first) && img->create_snapshot({"keep"}), "discard: written, then a snapshot");
+    model.snapshots["keep"] = model.live;
+    const std::vector<u8> later = pattern_bytes(2, 32 * mb, 8 * mb);
+    model.live.write(32 * mb, later);
+    check(img->write(32 * mb, later) && img->flush(), "discard: more written after it");
+    struct stat before{};
+    struct stat after{};
+    check(::stat(path.c_str(), &before) == 0, "discard: stat");
+    // 8 MiB the snapshot shares (a byte past a cluster's start: that cluster stays), and all of the later writes.
+    check(img->discard(4 * mb + 100, 8 * mb) && img->discard(32 * mb, 8 * mb) && img->close(), "discard: discarded");
+    img.reset();
+    model.live.fill(4 * mb + cluster, 8 * mb - cluster, 0);
+    model.live.fill(32 * mb, 8 * mb, 0);
+    check(::stat(path.c_str(), &after) == 0, "discard: stat again");
+    check(static_cast<u64>(before.st_size) >= static_cast<u64>(after.st_size) + 8 * mb,
+          "discard: the file ends 8 MiB sooner (" + number(static_cast<u64>(before.st_size)) + " -> " +
+              number(static_cast<u64>(after.st_size)) + ")");
+    compare_with_qemu(q, path, model, "discard", false);
+    q.remove("w-discard.qcow2");
+#endif
+}
+
 // qemu-img info's JSON for an image, without what differs between two files of the same image (their
 // names and the space the filesystem gave them).
 std::string info_text(const qemu_tools &q, const std::string &path) {
@@ -453,6 +490,7 @@ int run_write_oracle(const std::string &work, bool long_run) {
     locking(q);
     disk_only(q);
     punching(q);
+    discarding(q);
     std::printf("qcow2 write oracle checks=%" PRIu64 " failures=%" PRIu64 "\n", totals.checks, totals.failures);
     return totals.failures ? 1 : 0;
 }

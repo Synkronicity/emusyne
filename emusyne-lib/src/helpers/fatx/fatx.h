@@ -4,6 +4,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "helpers/disc_reader.h"
@@ -191,6 +192,8 @@ struct volume {
     [[nodiscard]] bool flush();
 
     [[nodiscard]] u32 free_clusters();
+    // The free clusters' bytes on the disk (the volume's offset included), as (offset, bytes), runs joined.
+    [[nodiscard]] bool free_ranges(std::vector<std::pair<u64, u64>> &out);
     [[nodiscard]] check_report check();
 
 private:

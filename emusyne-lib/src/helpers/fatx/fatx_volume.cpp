@@ -622,4 +622,18 @@ u32 volume::free_clusters() {
     return static_cast<u32>(free_count);
 }
 
+bool volume::free_ranges(std::vector<std::pair<u64, u64>> &out) {
+    out.clear();
+    if (!io) return fail("no volume is open");
+    for (u32 c = 1; c <= clusters; ++c) {
+        u32 value = 0;
+        if (!fat_get(c, value)) return false;
+        if (value) continue;
+        const u64 at = cluster_offset(c);
+        if (!out.empty() && out.back().first + out.back().second == at) out.back().second += cluster_size;
+        else out.emplace_back(at, cluster_size);
+    }
+    return true;
+}
+
 } // namespace fatx

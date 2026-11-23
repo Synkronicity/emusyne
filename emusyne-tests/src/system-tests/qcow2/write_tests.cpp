@@ -159,6 +159,7 @@ enum op_kinds_w {
     OW_goto,
     OW_strip,
     OW_reopen,
+    OW_discard,
 };
 
 struct OP {
@@ -201,7 +202,12 @@ std::vector<OP> random_ops(std::mt19937_64 &random, u64 size, u64 cluster, u32 c
         } else if (pick < 19) {
             op.kind = OW_reopen;
         } else {
-            op.kind = OW_flush;
+            // A discard of up to four clusters, now and then to the disk's end.
+            op.kind = OW_discard;
+            op.bytes = 1 + random() % std::min<u64>(4 * cluster, size);
+            op.offset = random() % (size - op.bytes + 1);
+            if (random() % 3 == 0) op.offset = op.offset / cluster * cluster;
+            if (random() % 5 == 0) op.bytes = size - op.offset;
         }
         ops.push_back(op);
     }
@@ -275,6 +281,16 @@ struct RUNNER {
                 model.flushed();
                 img.reset();
                 return open();
+            case OW_discard: {
+                // The whole clusters in the range read as zeros; version 2 over a backing file keeps them.
+                const u64 cluster = img->layout().cluster_size;
+                const u64 size = model.current.size;
+                const bool kept = img->info().version < 3 && !img->layout().extended_l2 && !img->backing_name().empty();
+                const u64 first = (op.offset + cluster - 1) / cluster * cluster;
+                const u64 end = op.offset + op.bytes == size ? size : (op.offset + op.bytes) / cluster * cluster;
+                if (!kept && end > first) model.write(first, std::vector<u8>(end - first, 0));
+                return img->discard(op.offset, op.bytes);
+            }
         }
         return false;
     }
@@ -611,6 +627,49 @@ void targeted() {
         check(std::equal(data.begin(), data.end(), files["data.raw"]->durable.begin() + 70000), "data at guest offsets");
         check(o.img && o.img->check().clean(), "data file image checks clean");
     }
+
+    // Discarded clusters read as zeros; those nothing else holds are freed, and the file ends at its last
+    // used cluster after the flush. A snapshot keeps its clusters (and its disk) until it is deleted.
+    synth_spec roomy = plain;
+    roomy.size = 8 << 20;
+    st = state_of(build_image(roomy).image);
+    img = open_state(st, writer_options(nullptr), error);
+    if (check(img != nullptr, "discard: opens writable (" + error + ")")) {
+        const u64 c = 65536;
+        const std::vector<u8> data = pattern_bytes(3, 0, 40 * c);
+        check(img->write(10 * c, data) && img->flush(), "discard: 40 clusters written");
+        const u64 grown = st->current.size();
+        check(img->discard(10 * c + 1, 40 * c - 1) && img->flush(), "discard: all but a byte of them discarded");
+        std::vector<u8> back(40 * c);
+        check(img->read(10 * c, back) && std::equal(back.begin(), back.begin() + c, data.begin()) &&
+                  std::all_of(back.begin() + c, back.end(), [](u8 v) { return v == 0; }),
+              "discard: the partly covered cluster kept, the rest read as zeros");
+        check(st->current.size() == grown - 39 * c, "discard: the file shrank by the 39 freed clusters (" +
+                                                        std::to_string(grown) + " -> " +
+                                                        std::to_string(st->current.size()) + ")");
+        check(img->check().clean(), "discard: clean (" + describe(img->check()) + ")");
+        const u64 before_reuse = st->current.size();
+        check(img->write(80 * c, pattern_bytes(5, 0, c)) && img->flush() && st->current.size() == before_reuse + c,
+              "discard: a write after it grows the file by its one cluster");
+        const std::vector<u8> kept = pattern_bytes(4, 0, 4 * c);
+        check(img->write(60 * c, kept) && img->create_snapshot({"keep"}), "discard: written, then a snapshot");
+        const u64 with_snapshot = st->current.size();
+        check(img->discard(60 * c, 4 * c) && img->flush(), "discard: the snapshot's clusters discarded");
+        std::vector<u8> live(4 * c), held(4 * c);
+        check(img->read(60 * c, live) && std::all_of(live.begin(), live.end(), [](u8 v) { return v == 0; }),
+              "discard: the live disk reads zeros");
+        check(img->read_snapshot(0, 60 * c, held) && held == kept, "discard: the snapshot reads what it held");
+        check(st->current.size() >= with_snapshot, "discard: the snapshot's clusters stay in the file");
+        check(img->check().clean(), "discard: clean with the snapshot (" + describe(img->check()) + ")");
+        check(img->delete_snapshot(0) && img->flush(), "discard: the snapshot deleted");
+        const u64 after_delete = st->current.size();
+        check(img->write(100 * c, pattern_bytes(6, 0, 4 * c)) && img->flush() && st->current.size() <= after_delete,
+              "discard: the snapshot's freed clusters take four new ones without the file growing");
+        check(img->close(), "discard: closes");
+        opened_image o = open_memory(st->durable, memory_options());
+        check(o.img && o.img->check().clean(), "discard: clean after reopening");
+    }
+    img.reset();
 }
 
 // New images (qcow2::create): empty disks of their sizes, written and checked; and what create refuses.

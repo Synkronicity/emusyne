@@ -12,6 +12,8 @@ struct disc_reader {
     bool (*write_bytes)(void *ctx, u64 offset, const u8 *in, u64 bytes){};
     // A written disk's FLUSH CACHE: what was written before it made durable.
     bool (*flush)(void *ctx){};
+    // Bytes no longer needed: a disk image may give their space back (and they read as zeros if it does).
+    bool (*discard)(void *ctx, u64 offset, u64 bytes){};
     u64 bytes{};
 
     bool active() const { return ctx != nullptr; }

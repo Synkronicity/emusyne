@@ -86,6 +86,10 @@ struct image {
     [[nodiscard]] bool writable() const { return write_enabled; }
     [[nodiscard]] bool write_failed() const { return write_broken; }
     [[nodiscard]] bool write(u64 offset, std::span<const u8> in);
+    // The whole clusters in the range read as zeros from then on and give back their space: a cluster no
+    // snapshot shares is freed (punched out of the file, and cut off at the next flush when it ends the
+    // file). As qemu's discard leaves an image, so xemu opens it as it opens its own.
+    [[nodiscard]] bool discard(u64 offset, u64 bytes);
     [[nodiscard]] bool write_tables();
     [[nodiscard]] bool flush();
     [[nodiscard]] bool close();
@@ -151,6 +155,8 @@ private:
     [[nodiscard]] bool write_failure(std::string why);
     [[nodiscard]] bool begin_change();
     [[nodiscard]] bool write_cluster(u64 cluster, u64 within, std::span<const u8> in);
+    [[nodiscard]] bool discard_cluster(u64 cluster, bool backed);
+    [[nodiscard]] bool trim_end();
     [[nodiscard]] bool write_subclusters(u64 cluster, u64 within, std::span<const u8> in, L2E &e, u64 host,
                                          bool mine, u64 &new_host);
     [[nodiscard]] bool merge_base(u64 cluster, u64 from, u64 bytes, std::span<u8> out);

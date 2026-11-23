@@ -292,9 +292,25 @@ std::unique_ptr<opened_disk> open_unheld_disk(const std::string &path, const std
 }
 
 bool close_disk(opened_disk &disk, const disc_reader *reader, std::string &error) {
-    if (disk.io && disk.io->writable() && !disk.e.flush()) {
-        error = disk.e.error();
-        return false;
+    if (disk.io && disk.io->writable()) {
+        if (!disk.e.flush()) {
+            error = disk.e.error();
+            return false;
+        }
+        // The disk image gives back the space of E:'s free clusters: what a deleted or replaced save left.
+        const bool direct = disk.image && disk.image->writable();
+        if (direct || (reader && reader->discard)) {
+            std::vector<std::pair<u64, u64>> ranges;
+            if (!disk.e.free_ranges(ranges)) {
+                error = disk.e.error();
+                return false;
+            }
+            for (const auto &[offset, bytes] : ranges) {
+                if (direct ? disk.image->discard(offset, bytes) : reader->discard(reader->ctx, offset, bytes)) continue;
+                error = direct ? disk.image->error() : std::string("the disk's free space could not be given back");
+                return false;
+            }
+        }
     }
     if (disk.image && disk.image->writable() && !disk.image->flush()) {
         error = disk.image->error();
