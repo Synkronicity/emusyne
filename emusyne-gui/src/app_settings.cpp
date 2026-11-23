@@ -2491,12 +2491,13 @@ void AppSettings::set_development_mode_enabled(
     save();
 }
 
-bool AppSettings::get_system_enabled(std::string_view family_id) const
+std::optional<bool> AppSettings::get_system_choice(std::string_view family_id) const
 {
-    if (family_id.empty() || !m_ini.has("systems")) return true;
+    if (family_id.empty() || !m_ini.has("systems")) return std::nullopt;
     const std::string key(family_id);
     auto values = m_ini.get("systems");
-    return !values.has(key) || values.get(key) != "0";
+    if (!values.has(key)) return std::nullopt;
+    return values.get(key) != "0";
 }
 
 void AppSettings::set_system_enabled(std::string_view family_id, bool enabled)

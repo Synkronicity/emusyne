@@ -344,8 +344,8 @@ public:
     bool get_development_hardware_enabled(const char *hardware_id) const;
     void set_development_hardware_enabled(const char *hardware_id, bool enabled);
     // The systems the interfaces offer, chosen at the first launch and in Settings > Systems (INI: [systems],
-    // family ID = 0/1). A system the section does not name is on.
-    bool get_system_enabled(std::string_view family_id) const;
+    // family ID = 0/1); nullopt for a system the section does not name (gui_family_chosen decides it).
+    std::optional<bool> get_system_choice(std::string_view family_id) const;
     void set_system_enabled(std::string_view family_id, bool enabled);
     void set_systems_enabled(const std::vector<std::pair<std::string, bool>> &choices);
     // Counts the changes to the chosen systems, for whoever keeps something that follows them.

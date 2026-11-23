@@ -7116,7 +7116,7 @@ struct CoreEntry {
 static std::vector<CoreEntry> chosen_settings_cores(const AppSettings &settings) {
     std::vector<CoreEntry> result;
     for (const core_family_description *family : get_hardware_catalog().core_families()) {
-        if (!settings.get_system_enabled(family->id.value)) continue;
+        if (!gui_family_chosen(settings, *family)) continue;
         for (const core_mode_description &mode : family->modes) {
             result.push_back({
                 .label = mode.label.data(),
@@ -7604,7 +7604,7 @@ void imgui_emusyne_app::render_settings_page_bios()
     if (cache_dirty) {
         cache.clear();
         for (const core_family_description *family : get_hardware_catalog().core_families()) {
-            if (!settings.get_system_enabled(family->id.value)) continue;
+            if (!gui_family_chosen(settings, *family)) continue;
             for (const core_mode_description &mode : family->modes) {
                 if (!mode.firmware) continue;
                 std::string slug(mode.firmware->directory_id);
@@ -8776,7 +8776,7 @@ void imgui_emusyne_app::render_settings_page_dev()
 
     const hardware_catalog &catalog = get_hardware_catalog();
     for (const core_family_description *family : catalog.core_families()) {
-        if (!settings.get_system_enabled(family->id.value)) continue; // a system turned off (Settings > Systems)
+        if (!gui_family_chosen(settings, *family)) continue; // a system turned off (Settings > Systems)
         bool family_shown = false;
         for (const core_mode_description &mode : family->modes) {
             if (!gui_mode_needs_opt_in(mode)) continue;
@@ -8819,7 +8819,7 @@ void imgui_emusyne_app::render_settings_page_dev()
         for (const core_mode_description &mode : family->modes)
             for (const config_field_description &field : mode.configuration)
                 for (const config_choice_description &choice : field.choices) {
-                    if (!choice.in_development || !settings.get_system_enabled(family->id.value)) continue;
+                    if (!choice.in_development || !gui_family_chosen(settings, *family)) continue;
                     const std::string hardware_id = development_hardware_id(mode, field, choice);
                     bool enabled = settings.get_development_hardware_enabled(hardware_id.c_str());
                     const std::string label = std::string(mode.label) + ": " + std::string(choice.label);
@@ -8912,8 +8912,8 @@ void imgui_emusyne_app::render_settings_page_systems()
             maker = core_family_maker(*family);
             ImGui::SeparatorText(std::string(maker.empty() ? "Others" : maker).c_str());
         }
-        const std::string id(family->id.value), label(family->label);
-        bool enabled = settings.get_system_enabled(id);
+        const std::string id(family->id.value), label = gui_family_list_label(*family);
+        bool enabled = gui_family_chosen(settings, *family);
         ImGui::PushID(id.c_str());
         if (ImGui::Checkbox(label.c_str(), &enabled)) settings.set_system_enabled(id, enabled);
         ImGui::PopID();
@@ -12346,10 +12346,7 @@ static bool gui_core_mode_enabled(
 {
     const core_mode_description *mode =
             get_hardware_catalog().find_core_mode(system);
-    if (!mode) return false;
-    const std::string mode_id(mode->id.value);
-    return gui_mode_offered(*mode, settings.get_development_mode_enabled(mode_id.c_str())) &&
-           gui_system_chosen(system, settings);
+    return mode && gui_mode_chosen(settings, *mode);
 }
 
 // Whether a mode's system is among the chosen ones (Settings > Systems).
@@ -12358,7 +12355,7 @@ static bool gui_system_chosen(jsm::systems system, const AppSettings &settings)
     const hardware_catalog &catalog = get_hardware_catalog();
     const core_mode_description *mode = catalog.find_core_mode(system);
     const core_family_description *family = mode ? catalog.find_core_family_for_mode(mode->id) : nullptr;
-    return !family || settings.get_system_enabled(family->id.value);
+    return !family || gui_family_chosen(settings, *family);
 }
 
 void imgui_emusyne_app::refuse_system_off(jsm::systems system)
@@ -14721,22 +14718,21 @@ void imgui_emusyne_app::do_pause()
 
 bool imgui_emusyne_app::mode_available(const core_mode_description &mode) const
 {
-    const std::string mode_id(mode.id.value);
-    return gui_mode_offered(mode, settings.get_development_mode_enabled(mode_id.c_str()));
+    return gui_mode_available(settings, mode);
 }
 
 bool imgui_emusyne_app::mode_offered(const core_mode_description &mode) const
 {
-    if (!mode_available(mode)) return false;
-    const core_family_description *family = get_hardware_catalog().find_core_family_for_mode(mode.id);
-    return !family || settings.get_system_enabled(family->id.value);
+    return gui_mode_chosen(settings, mode);
 }
 
+// The systems lists' systems: those with a mode available, and the experimental ones, which choosing makes so.
 std::vector<const core_family_description *> imgui_emusyne_app::available_families() const
 {
     std::vector<const core_family_description *> families;
     for (const core_family_description *family : get_hardware_catalog().core_families())
-        if (std::any_of(family->modes.begin(), family->modes.end(),
+        if (gui_family_experimental(*family) ||
+            std::any_of(family->modes.begin(), family->modes.end(),
                         [&](const core_mode_description &mode) { return mode_available(mode); }))
             families.push_back(family);
     return families;
@@ -14745,8 +14741,10 @@ std::vector<const core_family_description *> imgui_emusyne_app::available_famili
 std::vector<const core_family_description *> imgui_emusyne_app::offered_families() const
 {
     std::vector<const core_family_description *> families;
-    for (const core_family_description *family : available_families())
-        if (settings.get_system_enabled(family->id.value)) families.push_back(family);
+    for (const core_family_description *family : get_hardware_catalog().core_families())
+        if (std::any_of(family->modes.begin(), family->modes.end(),
+                        [&](const core_mode_description &mode) { return mode_offered(mode); }))
+            families.push_back(family);
     return families;
 }
 
@@ -14774,7 +14772,8 @@ void imgui_emusyne_app::render_first_run_screen()
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    // The systems to offer, by name, all on at first; a build of one system has nothing to choose.
+    // The systems to offer, by name, all on at first but the experimental ones; a build of one system has nothing
+    // to choose.
     std::vector<const core_family_description *> systems = available_families();
     std::sort(systems.begin(), systems.end(), [](const core_family_description *left, const core_family_description *right) {
         return std::lexicographical_compare(left->label.begin(), left->label.end(), right->label.begin(), right->label.end(),
@@ -14783,7 +14782,8 @@ void imgui_emusyne_app::render_first_run_screen()
     const bool choosing_systems = systems.size() > 1;
     if (first_run_systems.size() != systems.size()) {
         first_run_systems.clear();
-        for (const core_family_description *family : systems) first_run_systems.emplace_back(std::string(family->id.value), true);
+        for (const core_family_description *family : systems)
+            first_run_systems.emplace_back(std::string(family->id.value), !gui_family_experimental(*family));
     }
     const auto any_system_on = [&] {
         return std::any_of(first_run_systems.begin(), first_run_systems.end(), [](const auto &system) { return system.second; });
@@ -14848,7 +14848,7 @@ void imgui_emusyne_app::render_first_run_screen()
             for (size_t i = 0; i < systems.size(); ++i) {
                 ImGui::TableNextColumn();
                 ImGui::PushID(static_cast<int>(i));
-                const std::string label(systems[i]->label);
+                const std::string label = gui_family_list_label(*systems[i]);
                 bool on = first_run_systems[i].second;
                 if (ImGui::Checkbox(label.c_str(), &on)) first_run_systems[i].second = on;
                 // The controller's place in the list.

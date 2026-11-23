@@ -1588,7 +1588,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
                 maker = core_family_maker(*f);
                 rows.push_back({settings_row::heading, maker.empty() ? "Others" : std::string(maker)});
             }
-            rows.push_back({settings_row::system, std::string(f->label), std::string(f->id.value)});
+            rows.push_back({settings_row::system, gui_family_list_label(*f), std::string(f->id.value)});
         }
     } else {
         rows.push_back({settings_row::heading, "Controllers"});
@@ -1800,7 +1800,8 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         list_scroll = 0;
         break;
     case settings_row::system:
-        app.settings.set_system_enabled(row.key, !app.settings.get_system_enabled(row.key));
+        if (const core_family_description *f = get_hardware_catalog().find_core_family({row.key}))
+            app.settings.set_system_enabled(row.key, !gui_family_chosen(app.settings, *f));
         break;
     case settings_row::systems_all: case settings_row::systems_none: {
         if (step) return;
@@ -1861,7 +1862,10 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
     case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
-    case console_ui::settings_row::system: return app.settings.get_system_enabled(row.key) ? "On" : "Off";
+    case console_ui::settings_row::system: {
+        const core_family_description *f = get_hardware_catalog().find_core_family({row.key});
+        return f && gui_family_chosen(app.settings, *f) ? "On" : "Off";
+    }
     case console_ui::settings_row::systems: {
         const size_t on = app.offered_families().size(), all = app.available_families().size();
         return on == all ? "All" : std::to_string(on) + " of " + std::to_string(all);

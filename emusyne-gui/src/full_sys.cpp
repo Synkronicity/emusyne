@@ -1815,6 +1815,41 @@ bool gui_mode_offered(const core_mode_description &mode, bool opted_in)
     return core_mode_offered(mode, opted_in) && (opted_in || !core_mode_off_here(mode));
 }
 
+bool gui_family_experimental(const core_family_description &family)
+{
+    if (family.modes.empty()) return false;
+    for (const core_mode_description &mode : family.modes)
+        if (!mode.in_development && !mode.unavailable) return false;
+    return true;
+}
+
+bool gui_family_chosen(const AppSettings &settings, const core_family_description &family)
+{
+    if (get_hardware_catalog().core_families().size() == 1) return true;
+    const std::optional<bool> choice = settings.get_system_choice(family.id.value);
+    return choice ? *choice : !gui_family_experimental(family);
+}
+
+std::string gui_family_list_label(const core_family_description &family)
+{
+    return std::string(family.label) + (gui_family_experimental(family) ? " (experimental!)" : "");
+}
+
+bool gui_mode_available(const AppSettings &settings, const core_mode_description &mode)
+{
+    const std::string mode_id(mode.id.value);
+    if (gui_mode_offered(mode, settings.get_development_mode_enabled(mode_id.c_str()))) return true;
+    const core_family_description *family = get_hardware_catalog().find_core_family_for_mode(mode.id);
+    return family && gui_family_experimental(*family) && gui_family_chosen(settings, *family);
+}
+
+bool gui_mode_chosen(const AppSettings &settings, const core_mode_description &mode)
+{
+    if (!gui_mode_available(settings, mode)) return false;
+    const core_family_description *family = get_hardware_catalog().find_core_family_for_mode(mode.id);
+    return !family || gui_family_chosen(settings, *family);
+}
+
 bool five_one_output_supported()
 {
 #if defined(__APPLE__)

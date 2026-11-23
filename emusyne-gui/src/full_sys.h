@@ -214,9 +214,21 @@ bool host_is_steam_deck();
 enum class host_platform { windows, macos, gnu_linux, android, steam_deck };
 bool host_is(host_platform platform);
 struct core_mode_description;
+struct core_family_description;
 bool core_mode_off_here(const core_mode_description &mode);
 bool gui_mode_needs_opt_in(const core_mode_description &mode);
 bool gui_mode_offered(const core_mode_description &mode, bool opted_in);
+// A system whose every mode is experimental (in development, or held back from the release): the system
+// lists show it with "(experimental!)" after its name, it is off until chosen, and choosing it offers its modes.
+bool gui_family_experimental(const core_family_description &family);
+// Whether a system is among the chosen ones (Settings > Systems). One a build has alone is always chosen.
+bool gui_family_chosen(const AppSettings &settings, const core_family_description &family);
+// A system's name in the system lists.
+std::string gui_family_list_label(const core_family_description &family);
+// A mode the build offers: built, and opted in when in development (Settings > Experimental Cores), or of an
+// experimental system that is chosen. gui_mode_chosen: its system is chosen too, so the interfaces offer it.
+bool gui_mode_available(const AppSettings &settings, const core_mode_description &mode);
+bool gui_mode_chosen(const AppSettings &settings, const core_mode_description &mode);
 i32 implied_option_default(const AppSettings &settings, const char *core_key, jsm::systems kind,
                            const char *key, i32 fallback);
 bool five_one_output_supported();
