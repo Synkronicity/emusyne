@@ -63,7 +63,7 @@ void *core<V>::native_copied_continuation(decoded_block &owner, u32 cell, bool c
             target = copied->baseline_publication->entry(index);
         }
         if (!target) return nullptr;
-        // SSE: no #NM, OSFXSR.
+        // x87 and SSE: no #NM; SSE: OSFXSR.
         if (index < copied->landing_checks.size()) {
             using L = typename J::baseline_template_library;
             const u8 takes = copied->landing_checks[index];
@@ -73,6 +73,7 @@ void *core<V>::native_copied_continuation(decoded_block &owner, u32 cell, bool c
                 return nullptr;
             if ((takes & L::SIMD_PROVES_ROUNDING) && !fpu.apply_sse_rounding(mxcsr >> 13))
                 return nullptr;
+            if ((takes & L::X87_PROVES_GUARD) && (regs.CR0 & 0x0Cu)) return nullptr;
         }
         auto *&landing = copied->region ? st->region_continuation : st->copied_landing;
         if (!landing) {

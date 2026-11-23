@@ -16,10 +16,12 @@
                 const bool linear_notes = !key_pm || (key_mode & 4);
                 const u32 note = build_state->x87notemode == X87_NOTE_NONE ? 3u
                                : linear_notes                                         ? 2u : segmented_cell                                       ? 1u : 0u;
+                const bool fpu_tested = (sse_ready & L::X87_PROVES_GUARD) != 0;
                 const auto *composed = baseline_x87_compose(
                     library.x87_address[direct && !write][write][!cell.ea.address32][has_base]
                                        [has_index][cell.ea.scale][width],
-                    library.x87_body[form][bank][note], error);
+                    fpu_tested ? library.x87_body_warm[form][bank][note]
+                               : library.x87_body[form][bank][note], error);
                 if (composed && !x87_run_live)
                     composed = baseline_x87_compose(library.x87_run_prologue, *composed, error);
                 if (!composed) return false;
@@ -60,6 +62,7 @@
                     return !composed->has_parameter(bound.id);
                 });
                 appended = result.append(*composed, bindings, error);
+                sse_ready |= L::X87_PROVES_GUARD;
             } else if (layout && artifact.snap_x87mode == 2 &&
                        baseline_x87_register_kind(cell) < baseline_template_library::X87R_KINDS) {
                 using L = baseline_template_library;
@@ -78,8 +81,11 @@
                         library.x87_register[next_kind][bank][note].has_parameter(L::P_FNOTE_INS))
                         note = 2u;
                 }
-                const auto *form_body =
-                    &library.x87_register[baseline_x87_register_kind(cell)][bank][note];
+                const u32 register_kind = baseline_x87_register_kind(cell);
+                const bool fpu_tested = (sse_ready & L::X87_PROVES_GUARD) != 0;
+                const auto *form_body = fpu_tested
+                    ? &library.x87_register_warm[register_kind][bank][note]
+                    : &library.x87_register[register_kind][bank][note];
                 if (!x87_run_live)
                     form_body = baseline_x87_compose(library.x87_run_prologue, *form_body, error);
                 if (!form_body) return false;
@@ -118,6 +124,7 @@
                     return !body.has_parameter(bound.id);
                 });
                 appended = result.append(body, bindings, error);
+                sse_ready |= L::X87_PROVES_GUARD;
             } else if (layout && cell.opcode >= 0xd8 && cell.opcode <= 0xdf && !cell.has_lock) {
                 std::vector<native_ci::parameter> bindings;
                 if (!bind_x87_service(bindings)) return false;
@@ -195,6 +202,7 @@
                 sse_ready |= checks & (artifact.snap_x87mode >= 1
                                            ? L::SIMD_PROVES_GUARD | L::SIMD_PROVES_ROUNDING
                                            : L::SIMD_PROVES_GUARD);
+                if (checks & L::SIMD_PROVES_GUARD) sse_ready |= L::X87_PROVES_GUARD;
                 if (body->has_parameter(L::P_FTAG) || body->has_parameter(L::P_FTOP) ||
                     body->has_parameter(L::P_FWIDE) || body->has_parameter(L::P_FMMX_RAW) ||
                     body->has_parameter(L::P_FSW))

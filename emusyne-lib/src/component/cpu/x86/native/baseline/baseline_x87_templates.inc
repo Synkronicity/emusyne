@@ -1,13 +1,16 @@
+                // skip: bytes of the inline section left out from its start.
                 const auto define_fragment = [&](native_ci::instruction_template &out,
-                                                 const a64_fragment &fragment) {
+                                                 const a64_fragment &fragment, size_t skip = 0) {
                     const size_t split = fragment.split / sizeof(u32);
-                    std::vector<u32> words(fragment.words.begin(),
+                    std::vector<u32> words(fragment.words.begin() + skip / sizeof(u32),
                                            fragment.words.begin() + split);
                     std::vector<native_ci::patch> patches;
                     outlined_code cold;
                     cold.words.assign(fragment.words.begin() + split, fragment.words.end());
                     for (auto patch : fragment.patches) {
+                        if (patch.offset < skip) continue;
                         if (patch.offset < fragment.split) {
+                            patch.offset -= skip;
                             patches.push_back(patch);
                         } else {
                             patch.offset -= fragment.split;
@@ -15,9 +18,10 @@
                         }
                     }
                     const auto at = [&](size_t offset, bool outlined) {
-                        return (outlined ? offset - fragment.split : offset) / sizeof(u32);
+                        return (outlined ? offset - fragment.split : offset - skip) / sizeof(u32);
                     };
                     for (const auto &link : fragment.links) {
+                        if (link.source < skip) continue;
                         const bool from_cold = link.source >= fragment.split;
                         cold.links.push_back({at(link.source, from_cold), from_cold,
                                               at(link.target, link.target_cold),
@@ -27,7 +31,36 @@
                     words.push_back(0xd61f0000u | (ret << 5));
                     patches.push_back({.kind = native_ci::patch_kind::terminal,
                                        .offset = tail, .reg = ret});
-                    return define_outlined(out, words, patches, fragment.recovery, cold);
+                    std::vector<native_ci::recovery_site> recovery(fragment.recovery.begin(),
+                                                                   fragment.recovery.end());
+                    for (auto &site : recovery) {
+                        site.offset -= skip;
+                        site.first_visible_mutation -= skip;
+                    }
+                    return define_outlined(out, words, patches, recovery, cold);
+                };
+                // Every x87 form opens with its CR0.TS/EM test (x87.a64's x87_guard), a TBNZ on the
+                // mask register's NSM_FPU_OK bit. Its warm form, for a cell after one that made the
+                // test in the same basic block, starts after that instruction.
+                const auto define_x87 = [&](native_ci::instruction_template &out,
+                                            native_ci::instruction_template &warm,
+                                            const a64_fragment &fragment) {
+                    const auto at_start = [](const auto &item) { return item.offset == 0; };
+                    const bool opens_with_test = fragment.split >= sizeof(u32) &&
+                        (fragment.words[0] & 0xfff8001fu) == 0x37e00016u && // tbnz x22, #28, Lexact
+                        std::ranges::count_if(fragment.patches, at_start) == 1 &&
+                        std::ranges::find_if(fragment.patches, at_start)->parameter_id ==
+                            P_MASK_REG &&
+                        std::ranges::none_of(fragment.recovery, at_start) &&
+                        std::ranges::none_of(fragment.links, [](const a64_cross_link &link) {
+                            return !link.target_cold && link.target == 0;
+                        });
+                    if (!opens_with_test) {
+                        error = "x87 form does not open with its CR0.TS/EM test";
+                        return false;
+                    }
+                    return define_fragment(out, fragment) &&
+                           define_fragment(warm, fragment, sizeof(u32));
                 };
                 constexpr u32 widths[5]{2, 4, 8, 10, 16};
                 for (u32 direct = 0; direct < 2; ++direct)
@@ -90,7 +123,7 @@
                 for (u32 form = 0; form < X87_ARITH32; ++form)
                 for (u32 bank = 0; bank < 3; ++bank)
                 for (u32 note = 0; note < 4; ++note)
-                    if (!define_fragment(x87_body[form][bank][note], *bodies[form][bank][note]))
+                    if (!define_x87(x87_body[form][bank][note], x87_body_warm[form][bank][note], *bodies[form][bank][note]))
                         return;
 #define X87_ARITH_OPS(W, B, N, S) {&x87_arith##W##_##B##_##N##_add##S, \
     &x87_arith##W##_##B##_##N##_mul##S, &x87_arith##W##_##B##_##N##_sub##S, \
@@ -113,7 +146,7 @@
                 for (u32 bank = 0; bank < 3; ++bank)
                 for (u32 note = 0; note < 4; ++note)
                 for (u32 op = 0; op < 6; ++op)
-                    if (!define_fragment(x87_body[arith_form[width] + op][bank][note],
+                    if (!define_x87(x87_body[arith_form[width] + op][bank][note], x87_body_warm[arith_form[width] + op][bank][note],
                                          *arith[width][bank][note][op]))
                         return;
 #define X87_ARITHR_OPS(B, N, F) {&x87_arithr_##B##_##N##_add_##F, &x87_arithr_##B##_##N##_mul_##F, \
@@ -160,7 +193,7 @@
                 for (u32 form = 0; form < 6; ++form)
                 for (u32 bank = 0; bank < 3; ++bank)
                 for (u32 note = 0; note < 4; ++note)
-                    if (!define_fragment(x87_body[X87_FCOM32 + form][bank][note],
+                    if (!define_x87(x87_body[X87_FCOM32 + form][bank][note], x87_body_warm[X87_FCOM32 + form][bank][note],
                                          *more[form][bank][note]))
                         return;
                 // FICOM/FICOMP m32int, m16int, FILD m16.
@@ -178,7 +211,7 @@
                 for (u32 form = 0; form < 5; ++form)
                 for (u32 bank = 0; bank < 3; ++bank)
                 for (u32 note = 0; note < 4; ++note)
-                    if (!define_fragment(x87_body[X87_FICOM32 + form][bank][note],
+                    if (!define_x87(x87_body[X87_FICOM32 + form][bank][note], x87_body_warm[X87_FICOM32 + form][bank][note],
                                          *integer[form][bank][note]))
                         return;
 #undef X87_NOTES4V
@@ -197,16 +230,16 @@
                 for (u32 bank = 0; bank < 3; ++bank)
                 for (u32 note = 0; note < 4; ++note) {
                     for (u32 form = 0; form < 3; ++form)
-                        if (!define_fragment(x87_body[X87_FIST32 + form][bank][note],
+                        if (!define_x87(x87_body[X87_FIST32 + form][bank][note], x87_body_warm[X87_FIST32 + form][bank][note],
                                              *fist[bank][note][form]))
                             return;
-                    if (!define_fragment(x87_body[X87_FIST16][bank][note], *fist[bank][note][3]) ||
-                        !define_fragment(x87_body[X87_FISTP16][bank][note],
+                    if (!define_x87(x87_body[X87_FIST16][bank][note], x87_body_warm[X87_FIST16][bank][note], *fist[bank][note][3]) ||
+                        !define_x87(x87_body[X87_FISTP16][bank][note], x87_body_warm[X87_FISTP16][bank][note],
                                          *fist[bank][note][4]))
                         return;
-                    if (!define_fragment(x87_body[X87_FLDCW][bank][note], *fldcw[bank]) ||
-                        !define_fragment(x87_body[X87_FNSTCW][bank][note], x87_fnstcw) ||
-                        !define_fragment(x87_body[X87_FNSTSW][bank][note], x87_fnstsw_m16))
+                    if (!define_x87(x87_body[X87_FLDCW][bank][note], x87_body_warm[X87_FLDCW][bank][note], *fldcw[bank]) ||
+                        !define_x87(x87_body[X87_FNSTCW][bank][note], x87_body_warm[X87_FNSTCW][bank][note], x87_fnstcw) ||
+                        !define_x87(x87_body[X87_FNSTSW][bank][note], x87_body_warm[X87_FNSTSW][bank][note], x87_fnstsw_m16))
                         return;
                 }
 #define X87_UNARY(F, B, V) {&F##_##B##_pm##V, &F##_##B##_lin##V, &F##_##B##_none##V}
@@ -260,55 +293,55 @@
 #undef X87_FCOMR
                 for (u32 bank = 0; bank < 3; ++bank)
                 for (u32 note = 0; note < 3; ++note) {
-                    if (!define_fragment(x87_register[X87R_FFREE][bank][note],
+                    if (!define_x87(x87_register[X87R_FFREE][bank][note], x87_register_warm[X87R_FFREE][bank][note],
                                          *ffree[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FRNDINT][bank][note],
+                        !define_x87(x87_register[X87R_FRNDINT][bank][note], x87_register_warm[X87R_FRNDINT][bank][note],
                                          *frndint[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FTST][bank][note],
+                        !define_x87(x87_register[X87R_FTST][bank][note], x87_register_warm[X87R_FTST][bank][note],
                                          *ftst[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FXAM][bank][note],
+                        !define_x87(x87_register[X87R_FXAM][bank][note], x87_register_warm[X87R_FXAM][bank][note],
                                          *fxam[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FINCSTP][bank][note],
+                        !define_x87(x87_register[X87R_FINCSTP][bank][note], x87_register_warm[X87R_FINCSTP][bank][note],
                                          *stack_move[note][0]) ||
-                        !define_fragment(x87_register[X87R_FDECSTP][bank][note],
+                        !define_x87(x87_register[X87R_FDECSTP][bank][note], x87_register_warm[X87R_FDECSTP][bank][note],
                                          *stack_move[note][1]) ||
-                        !define_fragment(x87_register[X87R_FNOP][bank][note],
+                        !define_x87(x87_register[X87R_FNOP][bank][note], x87_register_warm[X87R_FNOP][bank][note],
                                          *stack_move[note][2]) ||
-                        !define_fragment(x87_register[X87R_FNCLEX][bank][note], x87_fnclex) ||
-                        !define_fragment(x87_register[X87R_FLDC][bank][note],
+                        !define_x87(x87_register[X87R_FNCLEX][bank][note], x87_register_warm[X87R_FNCLEX][bank][note], x87_fnclex) ||
+                        !define_x87(x87_register[X87R_FLDC][bank][note], x87_register_warm[X87R_FLDC][bank][note],
                                          *fldc[bank][note]))
                         return;
                     for (u32 form = 0; form < 6; ++form)
-                        if (!define_fragment(x87_register[X87R_FCOM + form][bank][note],
+                        if (!define_x87(x87_register[X87R_FCOM + form][bank][note], x87_register_warm[X87R_FCOM + form][bank][note],
                                              *fcomr[bank][note][form]))
                             return;
                     for (u32 form = 0; form < 4; ++form)
-                        if (!define_fragment(x87_register[X87R_FCOMI + form][bank][note],
+                        if (!define_x87(x87_register[X87R_FCOMI + form][bank][note], x87_register_warm[X87R_FCOMI + form][bank][note],
                                              *fcomi[bank][note][form]))
                             return;
                     for (u32 condition = 0; condition < 8; ++condition)
-                        if (!define_fragment(x87_register[X87R_FCMOV + condition][bank][note],
+                        if (!define_x87(x87_register[X87R_FCMOV + condition][bank][note], x87_register_warm[X87R_FCMOV + condition][bank][note],
                                              *fcmov[bank][note][condition]))
                             return;
-                    if (!define_fragment(x87_register[X87R_FNSTSW][bank][note], x87_fnstsw) ||
-                        !define_fragment(x87_register[X87R_FCHS][bank][note],
+                    if (!define_x87(x87_register[X87R_FNSTSW][bank][note], x87_register_warm[X87R_FNSTSW][bank][note], x87_fnstsw) ||
+                        !define_x87(x87_register[X87R_FCHS][bank][note], x87_register_warm[X87R_FCHS][bank][note],
                                          *fchs[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FABS][bank][note],
+                        !define_x87(x87_register[X87R_FABS][bank][note], x87_register_warm[X87R_FABS][bank][note],
                                          *fabs_[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FSQRT][bank][note],
+                        !define_x87(x87_register[X87R_FSQRT][bank][note], x87_register_warm[X87R_FSQRT][bank][note],
                                          *fsqrt[bank][note]))
                         return;
                     for (u32 form = 0; form < 3; ++form)
                     for (u32 op = 0; op < 6; ++op)
-                        if (!define_fragment(x87_register[X87R_ARITH + form * 6 + op][bank][note],
+                        if (!define_x87(x87_register[X87R_ARITH + form * 6 + op][bank][note], x87_register_warm[X87R_ARITH + form * 6 + op][bank][note],
                                              *arithr[bank][note][form][op]))
                             return;
-                    if (!define_fragment(x87_register[X87R_FXCH][bank][note], *fxch[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FLDST][bank][note],
+                    if (!define_x87(x87_register[X87R_FXCH][bank][note], x87_register_warm[X87R_FXCH][bank][note], *fxch[bank][note]) ||
+                        !define_x87(x87_register[X87R_FLDST][bank][note], x87_register_warm[X87R_FLDST][bank][note],
                                          *fldst[bank][note]) ||
-                        !define_fragment(x87_register[X87R_FSTST][bank][note],
+                        !define_x87(x87_register[X87R_FSTST][bank][note], x87_register_warm[X87R_FSTST][bank][note],
                                          *fstst[0][bank][note]) ||
-                        !define_fragment(x87_register[X87R_FSTPST][bank][note],
+                        !define_x87(x87_register[X87R_FSTPST][bank][note], x87_register_warm[X87R_FSTPST][bank][note],
                                          *fstst[1][bank][note]))
                         return;
                 }

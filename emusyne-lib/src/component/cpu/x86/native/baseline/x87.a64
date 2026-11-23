@@ -32,6 +32,7 @@
     strh  w30, [x19, #0]                  // @uimm P_FSW 1
 // @end
 
+// First in every x87 form: the copied tier's warm forms start after the CR0.TS/EM test.
 // @snippet x87_guard
     tbnz  x22, #28, Lexact                // @rd P_MASK_REG 22
     tbnz  x28, #39, Lexact                // FSW.ES

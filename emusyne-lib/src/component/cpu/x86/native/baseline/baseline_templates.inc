@@ -697,6 +697,8 @@
         };
         native_ci::instruction_template x87_address[2][2][2][2][2][4][5];
         native_ci::instruction_template x87_body[X87_FORMS][3][4];
+        // Each x87 form without its opening CR0.TS/EM test, for cells after X87_PROVES_GUARD.
+        native_ci::instruction_template x87_body_warm[X87_FORMS][3][4];
         // Register forms: arithmetic [form: st0 D8, sti DC, pop DE][op: add, mul, sub, subr,
         // div, divr], then FXCH, FLD ST(i), FST ST(i), FSTP ST(i). FFREE, the register compares
         // [FCOM, FCOMP, FCOMPP, FUCOM, FUCOMP, FUCOMPP] and the FLD constants follow.
@@ -710,6 +712,7 @@
             X87R_FINCSTP, X87R_FDECSTP, X87R_FNOP, X87R_FNCLEX, X87R_KINDS
         };
         native_ci::instruction_template x87_register[X87R_KINDS][3][3];
+        native_ci::instruction_template x87_register_warm[X87R_KINDS][3][3];
         native_ci::instruction_template x87_call;
         native_ci::instruction_template service_thunk;
 #if defined(__aarch64__) && defined(PC_CI_NATIVE_GPR_PIN_CALLER_COUNT) && \
@@ -750,6 +753,8 @@
         native_ci::instruction_template simd[SIMD_FORMS];
         static constexpr u8 SIMD_PROVES_GUARD = 1, SIMD_PROVES_ROUNDING = 2;
         static constexpr u8 LANDS_HOST_NZCV = 4;
+        // An earlier cell of the basic block, x87 or SSE, tested CR0.TS and EM: neither is set.
+        static constexpr u8 X87_PROVES_GUARD = 8;
         native_ci::instruction_template simd_warm[SIMD_FORMS], simd_hot[SIMD_FORMS];
         u8 simd_checks[SIMD_FORMS]{};
         native_ci::instruction_template suffix_sync[2], suffix_sync_dynamic[2];
@@ -2239,7 +2244,7 @@
     // A write of CR0, CR4 or MXCSR: MOV CR, CLTS, LMSW, RSM, FXRSTOR, LDMXCSR.
     static u8 baseline_sse_spoils(const cell_t &cell) {
         using L = baseline_template_library;
-        constexpr u8 both = L::SIMD_PROVES_GUARD | L::SIMD_PROVES_ROUNDING;
+        constexpr u8 every = L::SIMD_PROVES_GUARD | L::SIMD_PROVES_ROUNDING | L::X87_PROVES_GUARD;
         if ((cell.opcode >= 0xd8 && cell.opcode <= 0xdf) || cell.opcode == 0x9b)
             return L::SIMD_PROVES_ROUNDING;
         if (cell.opcode == 0x0f) {
@@ -2247,7 +2252,7 @@
                 case 0x00: case 0x01: case 0x05: case 0x06: case 0x07: case 0x20: case 0x21:
                 case 0x22: case 0x23: case 0x30: case 0x34: case 0x35: case 0xaa: case 0xae:
                 case 0xff:
-                    return both;
+                    return every;
                 default:
                     return 0;
             }
@@ -2255,10 +2260,10 @@
         switch (cell.opcode) {
             case 0x9a: case 0xca: case 0xcb: case 0xcc: case 0xcd: case 0xce: case 0xcf:
             case 0xea: case 0xf1: case 0xf4:
-                return both;
+                return every;
             case 0xff: {
                 const u32 reg = (cell.modrm >> 3) & 7u;
-                return cell.has_modrm && (reg == 3 || reg == 5) ? both : 0;
+                return cell.has_modrm && (reg == 3 || reg == 5) ? every : 0;
             }
             default:
                 return 0;
