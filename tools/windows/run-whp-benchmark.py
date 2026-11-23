@@ -62,11 +62,12 @@ def main():
     ini = run / "emusyne-emu.ini"
     config = configparser.ConfigParser(interpolation=None)
     config.read(ini, encoding="utf-8")
-    for section in ("bios.pc", "development_modes", "system.pc.lle", "core_opts.pc.lle"):
+    for section in ("bios.pc", "development_modes", "systems", "system.pc.lle", "core_opts.pc.lle"):
         if not config.has_section(section):
             config.add_section(section)
     config["bios.pc"]["dir"] = bios.as_posix()
     config["development_modes"]["pc.lle"] = "1"
+    config["systems"]["pc"] = "1"
     # A reused run directory can retain an 8x play window (over 5,000 pixels
     # wide). Keep automated replays at native size across guest mode changes.
     config["system.pc.lle"]["play_window_zoom"] = "1.000"
