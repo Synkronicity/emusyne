@@ -184,6 +184,13 @@ void NVxx_inspector::draw(const NVxx_inspect_frame &frame, const options *chosen
             batch.commands.push_back(command);
             if (sampled) batch.sampled_targets.push_back(work.sampled_targets[i]);
             auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&batch.commands.back());
+            // A draw with the same vertices as one before it in the kept batch reads them through that draw,
+            // whose input_record a renderer sets as it draws it. The copy takes the vertices itself, so no
+            // replay reads or writes the kept draws.
+            if (draw && draw->input_provider) {
+                draw->vertices = draw->input_provider->vertices;
+                draw->input_provider = nullptr;
+            }
             if (draw && !fog && draw->fixed_function && draw->fixed_function->fog_enable) {
                 auto &copy = fogless[draw->fixed_function.get()];
                 if (!copy) {
@@ -399,7 +406,8 @@ void write_command(capture_writer &out, const NVxx::graphics::render_command &co
 #define NVXX_WRITE(field) out.pod(draw->field);
         NVXX_DRAW_VALUES(NVXX_WRITE)
 #undef NVXX_WRITE
-        out.vec(draw->vertices);
+        // A draw that shares an earlier draw's vertices (input_provider) holds none of its own.
+        out.vec(draw->input_provider ? draw->input_provider->vertices : draw->vertices);
         out.vec(draw->elements);
         out.vec(draw->raw_pending ? draw->raw : std::vector<u8>{});
         out.vec(draw->raw_pending ? draw->raw_indices : std::vector<u32>{});
