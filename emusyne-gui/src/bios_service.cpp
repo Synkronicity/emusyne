@@ -340,6 +340,8 @@ struct firmware_reader {
                 out.push_back(std::move(f));
             }
             own_missing = out.empty();
+            // The file chosen for it (Settings > BIOS) is the one: no search of the folder.
+            if (!own_missing) return out;
         }
         if (is_dir) {
             firmware_found f{{}, {}, sources.dir, nullptr, false};
@@ -350,8 +352,11 @@ struct firmware_reader {
             else f.path = f.working;
             if (!f.path.empty()) out.push_back(std::move(f));
         }
-        if (const ZipEntry *z = find_zip_match(folder_zip_entries(), file))
-            out.push_back({z->archive, {}, {}, z, false});
+        // The folder's zips, last: reading them inflates and hashes every member, so only for a file
+        // not found as itself.
+        if (out.empty())
+            if (const ZipEntry *z = find_zip_match(folder_zip_entries(), file))
+                out.push_back({z->archive, {}, {}, z, false});
         return out;
     }
 };
@@ -461,8 +466,12 @@ bool bios_load(jsm::systems sys, const bios_sources &sources, multi_file_set &mf
             if (!canon) add_buf(z.name, own ? z.archive : sources.dir, z.data.data(), z.data.size());
         }
     };
-    add_extras(reader.folder_zip_entries(), false);
-    for (const auto &[path, entries] : reader.own_zips) add_extras(entries, true);
+    // Files the catalog doesn't name only for a system that takes them (allow_unknown: a Neo Geo's or a
+    // 32X's BIOS set); for the rest, a zip in the BIOS folder (an Xbox dashboard's files) isn't firmware.
+    if (mode->firmware->allow_unknown) {
+        add_extras(reader.folder_zip_entries(), false);
+        for (const auto &[path, entries] : reader.own_zips) add_extras(entries, true);
+    }
 
     return all_required_ok;
 }
