@@ -357,10 +357,11 @@ private:
     VkPipeline get_clear_pipeline(u32 channels);
     // A zeta buffer and the colour memory at its offset are the same words, Z24S8 as A8R8G8B8.
     // Mercenaries copies its multisampled depth into a 1x zeta buffer that way, drawn as colour.
-    VkShaderModule zeta_colour_fragment{}, colour_zeta_fragment{};
+    // A 2D blit that blends, or whose surface format fixes the alpha, is drawn the same way.
+    VkShaderModule blit_fragment{}, zeta_colour_fragment{}, colour_zeta_fragment{};
     VkDescriptorSetLayout zeta_set_layout{};
     VkPipelineLayout zeta_layout{};
-    VkPipeline zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}, colour_zeta_stencil_pipeline{};
+    VkPipeline blit_pipeline{}, zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}, colour_zeta_stencil_pipeline{};
     VkSampler zeta_sampler{};
     bool make_zeta_pipelines();
     VkDescriptorSet make_zeta_descriptor(VkImageView first, VkImageView second);
@@ -582,6 +583,8 @@ private:
     gpu_surface *latest_alias(gpu_surface *surface);
     void take_alias_colour(VkCommandBuffer command, gpu_surface *target);
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
+    bool draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
+                   const VkRect2D &to, u32 beta, u32 alpha);
     depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage);
     bool zeta_as_colour(VkCommandBuffer command, depth_target &depth);
     bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,

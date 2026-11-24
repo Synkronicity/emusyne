@@ -294,6 +294,7 @@ std::string summary(const graphics::render_command &command) {
     if (const auto *blit = std::get_if<graphics::blit_capture_t>(&command)) {
         appendf(out, "blit %ux%u %08x -> %08x", blit->width, blit->height, blit->source_offset,
                 blit->surface_state.color_offset);
+        if (blit->beta != 255) appendf(out, " B%u/255", blit->beta);
         return out;
     }
     if (const auto *report = std::get_if<graphics::report_capture_t>(&command)) {
@@ -330,9 +331,10 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
         return out;
     }
     if (const auto *blit = std::get_if<graphics::blit_capture_t>(&command)) {
-        appendf(out, "%s\nfrom %08x pitch %u at %u,%u to %u,%u, %ux%u\n", surface_line(blit->surface_state).c_str(),
-                blit->source_offset, blit->source_pitch, blit->source_x, blit->source_y, blit->x, blit->y, blit->width,
-                blit->height);
+        appendf(out, "%s\nfrom %08x pitch %u at %u,%u to %u,%u, %ux%u\nbeta %u/255, alpha %s\n",
+                surface_line(blit->surface_state).c_str(), blit->source_offset, blit->source_pitch, blit->source_x,
+                blit->source_y, blit->x, blit->y, blit->width, blit->height, blit->beta,
+                blit->alpha == blit->source ? "the source's" : blit->alpha == blit->zeros ? "0" : "FFh");
         return out;
     }
     if (const auto *report = std::get_if<graphics::report_capture_t>(&command)) {

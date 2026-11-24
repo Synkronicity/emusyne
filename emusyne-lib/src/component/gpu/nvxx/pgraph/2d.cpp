@@ -13,8 +13,8 @@ constexpr u32 NOP = 0x100, NOTIFY = 0x104, WAIT_FOR_IDLE = 0x108, DMA_NOTIFY = 0
 constexpr bool object_reference(u32 method) { return method >= 0x180 && method < 0x200; }
 
 // Classes (envytools rnndb fifo/nv_object.xml).
-constexpr u32 CLIP = 0x019, M2MF = 0x039, SURF2D_NV4 = 0x042, ROP = 0x043, PATTERN = 0x044, GDI = 0x04a,
-              SWZSURF_NV4 = 0x052, BLIT = 0x05f, IIFC_NV4 = 0x060, IFC = 0x061, SURF2D = 0x062, SIFM_NV5 = 0x063,
+constexpr u32 BETA = 0x012, COLOR_KEY_NV1 = 0x017, CLIP = 0x019, M2MF = 0x039, SURF2D_NV4 = 0x042, ROP = 0x043, PATTERN = 0x044, GDI = 0x04a,
+              SWZSURF_NV4 = 0x052, COLOR_KEY_NV4 = 0x057, BLIT = 0x05f, IIFC_NV4 = 0x060, IFC = 0x061, SURF2D = 0x062, SIFM_NV5 = 0x063,
               IIFC = 0x064, IFC_NV5 = 0x065, SIFC = 0x066, SIFC_NV4 = 0x076, SIFM_NV4 = 0x077, TEXUP = 0x07b,
               SIFM = 0x089, IFC_NV10 = 0x08a, SWZSURF = 0x09e, BLIT_NV15 = 0x09f;
 
@@ -36,6 +36,8 @@ constexpr u32 ROP_VALUE = 0x300;
 constexpr u32 PATT_COLOR_FORMAT = 0x300, PATT_BITMAP_FORMAT = 0x304, PATT_SHAPE = 0x308, PATT_SELECT = 0x30c,
               PATT_BITMAP_COLOR = 0x310, PATT_BITMAP = 0x318;
 constexpr u32 CLIP_POINT = 0x300, CLIP_SIZE = 0x304;
+// BETA1D31: a signed fraction of which blending uses bits 30:23, and zero when it is negative.
+constexpr u32 BETA_VALUE = 0x300;
 
 // Source objects share OPERATION: SRCCOPY_AND, ROP_AND, BLEND_AND, SRCCOPY, then the
 // premultiplied pair. The _AND operations discard source pixels whose alpha is zero.
@@ -70,15 +72,15 @@ constexpr u32 IIFC_DMA_LUT = 0x184, IIFC_OPERATION = 0x3e4, IIFC_COLOR_FORMAT = 
               IIFC_LUT_OFFSET = 0x3f0, IIFC_POINT = 0x3f4, IIFC_SIZE_OUT = 0x3f8, IIFC_SIZE_IN = 0x3fc;
 
 // Where a source class takes its context objects and its OPERATION from.
-struct context_slots { u32 color_key, clip, pattern, rop, surface, operation; };
+struct context_slots { u32 color_key, clip, pattern, rop, beta, surface, operation; };
 constexpr context_slots slots_of(u32 cls) {
     switch (cls) {
-        case GDI: return {0, 0, 0x188, 0x18c, 0x198, 0x2fc};
-        case IFC: case IFC_NV5: case IFC_NV10: case BLIT: case BLIT_NV15: return {0x184, 0x188, 0x18c, 0x190, 0x19c, 0x2fc};
-        case SIFC: case SIFC_NV4: return {0x184, 0, 0x188, 0x18c, 0x198, 0x2fc};
-        case IIFC: case IIFC_NV4: return {0x188, 0x18c, 0x190, 0x194, 0x1a0, 0x3e4};
-        case SIFM: case SIFM_NV4: case SIFM_NV5: return {0, 0, 0x188, 0x18c, 0x198, SIFM_OPERATION};
-        case TEXUP: return {0, 0, 0, 0, 0x184, 0};
+        case GDI: return {0, 0, 0x188, 0x18c, 0x190, 0x198, 0x2fc};
+        case IFC: case IFC_NV5: case IFC_NV10: case BLIT: case BLIT_NV15: return {0x184, 0x188, 0x18c, 0x190, 0x194, 0x19c, 0x2fc};
+        case SIFC: case SIFC_NV4: return {0x184, 0, 0x188, 0x18c, 0x190, 0x198, 0x2fc};
+        case IIFC: case IIFC_NV4: return {0x188, 0x18c, 0x190, 0x194, 0x198, 0x1a0, 0x3e4};
+        case SIFM: case SIFM_NV4: case SIFM_NV5: return {0, 0, 0x188, 0x18c, 0x190, 0x198, SIFM_OPERATION};
+        case TEXUP: return {0, 0, 0, 0, 0, 0x184, 0};
         default: return {};
     }
 }
@@ -124,8 +126,7 @@ u32 to_argb(colour from, u32 v) {
 }
 
 // SURF2D formats (nv4_surface2d_format): Y8 (1), X1R5G5B5 (2, 3), R5G6B5 (4), Y16 (5),
-// X8R8G8B8 (6, 7), X1A7R8G8B8 (8, 9), A8R8G8B8 (10) and Y32 (11). The unused high bits are
-// written as zero.
+// X8R8G8B8 (6, 7), X1A7R8G8B8 (8, 9), A8R8G8B8 (10) and Y32 (11).
 u32 surface_bytes(u32 format) {
     if (format == 1) return 1;
     if (format >= 2 && format <= 5) return 2;
@@ -141,6 +142,31 @@ u32 from_argb(u32 format, u32 argb) {
         case 8: case 9: return (argb >> 25) << 24 | (argb & 0xffffff);
         default: return argb;
     }
+}
+
+// The bits a surface format does not use are written as zeros in its first (Z) form and as ones in its
+// second (O), whatever the source's hold: on a console a SRCCOPY to format 6 leaves alpha 0 under a source
+// of alpha FFh, and a blend to format 7 leaves FFh over a destination of F0h.
+struct spare_bits { u32 mask, value; };
+constexpr spare_bits spare_of(u32 format) {
+    switch (format) {
+        case 2: return {0x8000, 0};
+        case 3: return {0x8000, 0x8000};
+        case 6: return {0xff000000, 0};
+        case 7: return {0xff000000, 0xff000000};
+        case 8: return {0x80000000, 0};
+        case 9: return {0x80000000, 0x80000000};
+        default: return {};
+    }
+}
+
+// BLEND_AND on the 8-bit channels: (source * beta + destination * (255 - beta)) / 255 to the nearest, the
+// console's result in all 884,736 channels of published captures at six betas.
+u32 blend_bytes(u32 s, u32 d, u32 beta) {
+    u32 out = 0;
+    for (u32 shift = 0; shift < 32; shift += 8)
+        out |= (((s >> shift & 0xff) * beta + (d >> shift & 0xff) * (255 - beta) + 127) / 255) << shift;
+    return out;
 }
 
 // Windows ternary raster operation: bit (P << 2 | S << 1 | D) of the code gives each result bit.
@@ -183,7 +209,8 @@ struct target {
     s32 x0{0}, y0{0}, x1{0x8000}, y1{0x8000};
     bool swizzle{};
     swizzle_masks masks{};
-    u32 operation{ROP_AND}, rop{0xcc};
+    u32 operation{ROP_AND}, rop{0xcc}, beta{};
+    spare_bits spare{};
     bool patterned{}, pattern_msb{true};
     u32 pattern_shape{}, pattern_colour[2]{}, pattern_bits[2]{};
 
@@ -215,15 +242,21 @@ struct target {
         return pattern_colour[set];
     }
 
+    // What a source pixel leaves over the destination's.
+    u32 over(const u8 *destination, u32 s, s32 px, s32 y) const {
+        if (operation == ROP_AND || operation == BLEND_AND) {
+            u32 d = 0;
+            std::memcpy(&d, destination, bytes);
+            s = operation == BLEND_AND ? blend_bytes(s, d, beta) : rop3(rop, patterned ? pattern_at(px, y) : 0, s, d);
+        }
+        return (s & ~spare.mask) | spare.value;
+    }
+
     void store_pixel(u32 at, s32 px, s32 y, u32 s) {
         dma_address address;
         const u8 *memory = nullptr;
         if (!gpu.dma_translate(dma, at, bytes, address) || !(memory = gpu.dma_bytes(address, bytes))) return;
-        if (operation == ROP_AND) {
-            u32 d = 0;
-            std::memcpy(&d, memory, bytes);
-            s = rop3(rop, patterned ? pattern_at(px, y) : 0, s, d);
-        }
+        s = over(memory, s, px, y);
         gpu.dma_store(address, &s, bytes);
     }
 
@@ -257,12 +290,7 @@ struct target {
             for (u32 i = 0; i < chunk; i += bytes, ++px) {
                 const u32 k = static_cast<u32>(px - x), value = source[k * step];
                 if ((drawn && !drawn[k]) || discarded(from, value)) continue;
-                u32 s = in_format(from, value);
-                if (operation == ROP_AND) {
-                    u32 d = 0;
-                    std::memcpy(&d, buffer + i, bytes);
-                    s = rop3(rop, patterned ? pattern_at(px, y) : 0, s, d);
-                }
+                const u32 s = over(buffer + i, in_format(from, value), px, y);
                 std::memcpy(buffer + i, &s, bytes);
             }
             gpu.dma_store(at, buffer, chunk);
@@ -295,17 +323,31 @@ bool prepare(core &gpu, const object_2d &object, target &t) {
     if (!t.bytes || !dma) return false;
     t.dma = gpu.dma_decode(dma);
     t.raw = t.format == 1 || t.format == 5 || t.format == 11;
+    // TEXUP's texels are a texture's own format, not the surface's.
+    if (object.cls != TEXUP) t.spare = spare_of(t.format);
     t.operation = slots.operation ? object.method[slots.operation >> 2] : SRCCOPY;
-    if (t.operation == BLEND_AND || t.operation > SRCCOPY) {
+    if (t.operation > SRCCOPY) {
         report_unmodelled(gpu.model.name, "2D blend operation", t.operation);
         return false;
     }
-    // A colour key object applies in the _AND operations' stage alone. SRCCOPY and the
-    // premultiplied operations copy whatever key is bound.
-    if (t.operation <= BLEND_AND && slots.color_key && object.method[slots.color_key >> 2]) {
-        report_unmodelled(gpu.model.name, "2D colour key");
-        return false;
+    if (t.operation == BLEND_AND) {
+        const object_2d *beta = find_object(gpu, object.method[slots.beta >> 2]);
+        if (!slots.beta || !beta || beta->cls != BETA || t.bytes != 4 || t.raw) {
+            report_unmodelled(gpu.model.name, "2D blend in a surface format (bits 7:0) or without a beta object (bit 8)",
+                              t.format | (beta && beta->cls == BETA ? 0 : 0x100));
+            return false;
+        }
+        const u32 value = beta->method[BETA_VALUE >> 2];
+        t.beta = value >> 31 ? 0 : value >> 23;
     }
+    // A colour key object applies in the _AND operations' stage alone. SRCCOPY and the
+    // premultiplied operations copy whatever key is bound. Xbox Direct3D binds the null object.
+    if (t.operation <= BLEND_AND && slots.color_key)
+        if (const object_2d *key = find_object(gpu, object.method[slots.color_key >> 2]);
+            key && (key->cls == COLOR_KEY_NV1 || key->cls == COLOR_KEY_NV4)) {
+            report_unmodelled(gpu.model.name, "2D colour key");
+            return false;
+        }
     if (slots.clip)
         if (const object_2d *clip = find_object(gpu, object.method[slots.clip >> 2])) {
             const u32 point = clip->method[CLIP_POINT >> 2], size = clip->method[CLIP_SIZE >> 2];
@@ -802,7 +844,7 @@ bool sifm_method(core &gpu, object_2d &sifm, u32 method, u32 parameter) {
 bool blit_on_renderer(core &gpu, const target &t, const object_2d &surface, const dma_object &source, s32 in_x,
                       s32 in_y, s32 out_x, s32 out_y, u32 w, u32 h) {
     if (!gpu.host.capture_render_commands || !gpu.host.renderer.blit_source || t.swizzle || t.patterned ||
-        (t.operation == ROP_AND && t.rop != 0xcc) || t.operation == BLEND_AND || (t.bytes != 2 && t.bytes != 4))
+        (t.operation == ROP_AND && t.rop != 0xcc) || (t.bytes != 2 && t.bytes != 4) || t.spare.mask == 0x80000000)
         return false;
     const s32 source_pitch = static_cast<s16>(surface.method[SURF_PITCH >> 2]);
     if (source_pitch <= 0 || t.pitch <= 0 || source_pitch % static_cast<s32>(t.bytes) || t.pitch % static_cast<s32>(t.bytes)) return false;
@@ -851,6 +893,8 @@ bool blit_on_renderer(core &gpu, const target &t, const object_2d &surface, cons
     blit.y = static_cast<u32>(y0);
     blit.width = width;
     blit.height = height;
+    if (t.operation == BLEND_AND) blit.beta = t.beta;
+    if (t.spare.mask) blit.alpha = t.spare.value ? blit.ones : blit.zeros;
     gpu.note_recorded(surface_state, true, nullptr, 0);
     if (gpu.host.recorded_reads.add(from.begin, from.end, gpu.memory_size)) gpu.publish_pending();
     gpu.host.render_commands.emplace_back(blit);
@@ -859,7 +903,7 @@ bool blit_on_renderer(core &gpu, const target &t, const object_2d &surface, cons
 
 void discard_covered(core &gpu, const target &t, s32 out_x, s32 out_y, u32 w, u32 h, const std::vector<u8> &readable) {
     if (!gpu.host.renderer.discard || !t.draws_all(colour::native) || t.swizzle || t.patterned ||
-        (t.operation == ROP_AND && t.rop != 0xcc) || t.pitch <= 0)
+        (t.operation == ROP_AND && t.rop != 0xcc) || t.operation == BLEND_AND || t.pitch <= 0)
         return;
     const s32 x0 = std::max({out_x, t.x0, 0}), y0 = std::max({out_y, t.y0, 0});
     const s32 x1 = static_cast<s32>(std::min<s64>(static_cast<s64>(out_x) + w, t.x1)), y1 = static_cast<s32>(std::min<s64>(static_cast<s64>(out_y) + h, t.y1));
@@ -912,6 +956,7 @@ bool blit_method(core &gpu, object_2d &object, u32 method) {
 // Context objects only hold state for the drawing that reads it.
 bool context_method(u32 cls, u32 method) {
     switch (cls) {
+        case BETA: return method == BETA_VALUE;
         case CLIP: return method == CLIP_POINT || method == CLIP_SIZE;
         case ROP: return method == ROP_VALUE;
         case PATTERN: return (method >= 0x300 && method <= 0x31c) || (method >= 0x400 && method < 0x800);

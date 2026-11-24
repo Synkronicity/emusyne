@@ -226,6 +226,10 @@ struct graphics {
         surface_t surface_state{};
         u32 source_offset{}, source_pitch{};
         u32 source_x{}, source_y{}, x{}, y{}, width{}, height{};
+        // Blended over the target by beta / 255; the target's alpha the source's, or what its surface
+        // format keeps its unused bits at.
+        static constexpr u32 source = 0, zeros = 1, ones = 2;
+        u32 beta{255}, alpha{source};
     };
     using render_command = std::variant<draw_capture_t, clear_capture_t, report_capture_t, blit_capture_t>;
     std::vector<u32> inline_array; // BEGIN -> INLINE_ARRAY -> END bytes

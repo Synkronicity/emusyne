@@ -369,6 +369,75 @@ void renderer_blits(const NVxx::chip &model) {
             "a copy over part of each row discards nothing");
 }
 
+// BLEND_AND takes the BETA object's bits 30:23, and the unused byte of the X8R8G8B8 formats is written as
+// the format says. The pixels are a console's, from published captures: 01FD00h over 440011h. Xbox Direct3D
+// binds the null object where a colour key goes (Blade II draws every frame this way).
+void blended_blits(const NVxx::chip &model) {
+    board b(model, 16u << 20);
+    open_channel(b, 0);
+    const char *chip = model.name;
+    constexpr u32 from = 0x100000, to = 0x300000, pitch = 0x100;
+    // 30h: a DMA object over all local memory. 31h-34h: SURF2D, BLIT, BETA and the null object.
+    b.instance32(0x600, 0x0000303d);
+    b.instance32(0x604, 0x00ffffff);
+    b.instance32(0x608, 0x00000003);
+    ramht_entry(b, 0x30, 0x30, 0, 0x600);
+    const u32 classes[] = {0x62, 0x9f, 0x12, 0x30};
+    for (u32 i = 0; i < 4; ++i) {
+        b.instance32(0x620 + i * 0x20, classes[i]);
+        ramht_entry(b, 0x31 + i, 0x31 + i, 0, 0x620 + i * 0x20);
+    }
+    submit(b, {{0x0000, 0x31}, {0x2000, 0x32}, {0x4000, 0x33}, {0x0184, 0x30}, {0x0188, 0x30},
+               {0x0304, pitch << 16 | pitch}, {0x0308, from}, {0x030c, to}, {0x2184, 0x34}, {0x2188, 0x34}, {0x218c, 0x34},
+               {0x2190, 0x34}, {0x2194, 0x33}, {0x219c, 0x31}, {0x2300, 0}, {0x2304, 0}});
+    const auto result = [&](u32 format, u32 operation, u32 beta, u32 source, u32 destination) {
+        b.ram32(from, source);
+        b.ram32(to, destination);
+        submit(b, {{0x0300, format}, {0x4300, beta}, {0x22fc, operation}, {0x2308, 1u << 16 | 1}});
+        u32 word;
+        std::memcpy(&word, b.memory.data() + to, 4);
+        return word;
+    };
+    constexpr u32 s = 0xff01fd00, d = 0xf0440011, srccopy = 3, blend = 2;
+    require(result(6, srccopy, 0, s, d) == 0x0001fd00 && result(7, srccopy, 0, s & 0xffffff, d) == 0xff01fd00 &&
+            result(10, srccopy, 0, s, d) == s, chip, "a copy's unused byte is the format's");
+    require(result(2, srccopy, 0, 0xffff, 0x1234) == 0x7fff && result(3, srccopy, 0, 0x0001, 0x1234) == 0x8001, chip,
+            "a copy's unused bit is the format's");
+    require(result(6, blend, 0x44400000, s, d) == 0x00208708 && result(7, blend, 0x444fffff, s, d) == 0xff208708 &&
+            result(6, blend, 0x66800000, s, d) == 0x000ecb03 && result(6, blend, 0x03300000, s, d) == 0x00420611 &&
+            result(6, blend, 0x00800000, s, d) == 0x00440111, chip, "a blit blended by the beta object");
+    require(result(6, blend, 0x7fffffff, s, d) == 0x0001fd00 && result(6, blend, 0x007fffff, s, d) == 0x00440011 &&
+            result(7, blend, 0x8fffffff, s, d) == 0xff440011, chip, "beta one, zero and below zero");
+    // A colour key object, unlike the null object, is not modelled: the blit does not draw.
+    b.instance32(0x6a0, 0x57);
+    ramht_entry(b, 0x35, 0x35, 0, 0x6a0);
+    submit(b, {{0x6000, 0x35}, {0x6304, 0}, {0x2184, 0x35}});
+    require(result(6, blend, 0x7f800000, s, d) == d, chip, "a blended blit through a colour key");
+    submit(b, {{0x2184, 0x34}});
+    // To a renderer that holds the source: the beta and what becomes of the alpha go with the blit.
+    b.gpu.host.capture_render_commands = true;
+    b.gpu.host.renderer.blit_source = [](void *, u32, u32, u32, u32, u32, u32 &format) {
+        format = 0x28;
+        return true;
+    };
+    NVxx::graphics::surface_t drawn{};
+    drawn.color_offset = from;
+    drawn.pitch = pitch;
+    drawn.format = 0x128;
+    drawn.type = 1;
+    drawn.clip_w = drawn.clip_h = 8;
+    drawn.clear_flags = 0xf0;
+    b.gpu.note_recorded(drawn, true, nullptr, 0);
+    b.gpu.host.render_commands.emplace_back(NVxx::graphics::clear_capture_t{drawn});
+    submit(b, {{0x0300, 6}, {0x4300, 0x5fe00000}, {0x22fc, blend}, {0x2308, 1u << 16 | 1}, {0x0300, 10}, {0x22fc, srccopy},
+               {0x030c, to + 0x10000}, {0x2308, 1u << 16 | 1}});
+    const auto &commands = b.gpu.host.render_commands;
+    const auto *blended = commands.size() == 3 ? std::get_if<NVxx::graphics::blit_capture_t>(&commands[1]) : nullptr;
+    const auto *copied = commands.size() == 3 ? std::get_if<NVxx::graphics::blit_capture_t>(&commands[2]) : nullptr;
+    require(blended && blended->beta == 191 && blended->alpha == blended->zeros && copied && copied->beta == 255 &&
+            copied->alpha == copied->source, chip, "the renderer's blit carries the beta and the alpha");
+}
+
 // The 2D engine as the NVIDIA desktop driver drives it on a Y8 surface: a GDI rectangle, a
 // transparent bitmap clipped through the F-variant methods, an 8 bpp IFC upload, an overlapping
 // blit and a pattern ROP; then colour conversion on an R5G6B5 surface.
@@ -1631,6 +1700,7 @@ int main() {
     dma_objects(NVxx::nv20(0x00016183));
     dma_cache(NVxx::nv2a);
     dma_cache(NVxx::nv20(0x00016183));
+    blended_blits(NVxx::nv2a);
     graphics_2d(NVxx::nv2a);
     graphics_2d(NVxx::nv20(0x00016183));
     renderer_blits(NVxx::nv2a);

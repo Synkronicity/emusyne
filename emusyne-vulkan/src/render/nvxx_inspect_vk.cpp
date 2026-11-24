@@ -334,7 +334,7 @@ void NVxx_inspector::stencil_image(const std::vector<u8> &stencil, std::vector<u
 }
 
 namespace {
-constexpr u32 capture_magic = 0x4658564e, capture_version = 6;
+constexpr u32 capture_magic = 0x4658564e, capture_version = 7;
 
 struct capture_writer {
     std::FILE *file{};
@@ -458,7 +458,13 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
         }
         case 1: { NVxx::graphics::clear_capture_t clear; in.pod(clear); command = clear; break; }
         case 2: { NVxx::graphics::report_capture_t report; in.pod(report); command = report; break; }
-        case 3: { NVxx::graphics::blit_capture_t blit; in.pod(blit); command = blit; break; }
+        case 3: {
+            NVxx::graphics::blit_capture_t blit;
+            if (version >= 7) in.pod(blit);
+            else in.bytes(&blit, offsetof(NVxx::graphics::blit_capture_t, beta));
+            command = blit;
+            break;
+        }
         default: in.ok = false;
     }
     return in.ok;

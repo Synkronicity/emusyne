@@ -226,15 +226,23 @@ void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, cons
         return;
     }
     take_alias_colour(command, &target);
+    const u32 sx0 = scaled(blit.source_x, source->sixths), sy0 = scaled(blit.source_y, source->sixths);
+    const u32 sx1 = scaled(blit.source_x + blit.width, source->sixths), sy1 = scaled(blit.source_y + blit.height, source->sixths);
+    const u32 dx0 = scaled(blit.x, target.sixths), dy0 = scaled(blit.y, target.sixths);
+    const u32 dx1 = scaled(blit.x + blit.width, target.sixths), dy1 = scaled(blit.y + blit.height, target.sixths);
+    if (blit.beta != 255 || blit.alpha != blit.source) {
+        if (!draw_blit(command, *source, target, {{static_cast<i32>(sx0), static_cast<i32>(sy0)}, {sx1 - sx0, sy1 - sy0}},
+                       {{static_cast<i32>(dx0), static_cast<i32>(dy0)}, {dx1 - dx0, dy1 - dy0}}, blit.beta, blit.alpha))
+            return;
+        target.drawn = ++draw_serial;
+        target.channels = 0xf;
+        return;
+    }
     image_barrier(command, source->color, VK_IMAGE_ASPECT_COLOR_BIT, source->color_layout,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     image_barrier(command, target.color, VK_IMAGE_ASPECT_COLOR_BIT, target.color_layout,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceLayers layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
-    const u32 sx0 = scaled(blit.source_x, source->sixths), sy0 = scaled(blit.source_y, source->sixths);
-    const u32 sx1 = scaled(blit.source_x + blit.width, source->sixths), sy1 = scaled(blit.source_y + blit.height, source->sixths);
-    const u32 dx0 = scaled(blit.x, target.sixths), dy0 = scaled(blit.y, target.sixths);
-    const u32 dx1 = scaled(blit.x + blit.width, target.sixths), dy1 = scaled(blit.y + blit.height, target.sixths);
     if (sx1 - sx0 == dx1 - dx0 && sy1 - sy0 == dy1 - dy0) {
         VkImageCopy region{};
         region.srcSubresource = region.dstSubresource = layers;
@@ -255,6 +263,48 @@ void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, cons
     }
     target.drawn = ++draw_serial;
     target.channels = 0xf;
+}
+
+bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
+                              const VkRect2D &to, u32 beta, u32 alpha) {
+    if (!from.extent.width || !from.extent.height || !to.extent.width || !to.extent.height || !make_zeta_pipelines()) return false;
+    const VkDescriptorSet set = make_zeta_descriptor(source.color_sample_view, VK_NULL_HANDLE);
+    if (!set) return false;
+    image_barrier(command, source.color, VK_IMAGE_ASPECT_COLOR_BIT, source.color_layout,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    image_barrier(command, target.color, VK_IMAGE_ASPECT_COLOR_BIT, target.color_layout,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    colour.imageView = stereo ? target.color_eyes_view : target.color_view;
+    colour.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea.extent = {scaled(target.width, target.sixths), scaled(target.height, target.sixths)};
+    rendering.layerCount = 1;
+    rendering.viewMask = stereo ? 3u : 0u;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &colour;
+    ctx->CmdBeginRendering(command, &rendering);
+    const VkViewport viewport{0, 0, static_cast<f32>(rendering.renderArea.extent.width),
+                              static_cast<f32>(rendering.renderArea.extent.height), 0, 1};
+    vkCmdSetViewport(command, 0, 1, &viewport);
+    vkCmdSetScissor(command, 0, 1, &to);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, blit_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, 0, 1, &set, 0, nullptr);
+    const f32 part = static_cast<f32>(beta) / 255.f;
+    const bool fixed = alpha != NVxx::graphics::blit_capture_t::source;
+    const f32 constants[4]{part, part, part, fixed ? 1.f : part};
+    vkCmdSetBlendConstants(command, constants);
+    const f32 scale_x = static_cast<f32>(from.extent.width) / static_cast<f32>(to.extent.width);
+    const f32 scale_y = static_cast<f32>(from.extent.height) / static_cast<f32>(to.extent.height);
+    const f32 push[5]{scale_x, scale_y, static_cast<f32>(from.offset.x) - static_cast<f32>(to.offset.x) * scale_x,
+                      static_cast<f32>(from.offset.y) - static_cast<f32>(to.offset.y) * scale_y,
+                      fixed ? static_cast<f32>(alpha == NVxx::graphics::blit_capture_t::ones) : -1.f};
+    vkCmdPushConstants(command, zeta_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
+    vkCmdDraw(command, 3, 1, 0, 0);
+    ctx->CmdEndRendering(command);
+    return true;
 }
 
 NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
