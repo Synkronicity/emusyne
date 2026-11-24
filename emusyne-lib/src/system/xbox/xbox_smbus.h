@@ -28,7 +28,10 @@ struct SMBUS {
         u64 due{}, transactions{}, completed_at{}, address_at{};
         struct { u8 address{}, command{}, type{}; u16 data{}, port{}; } request;
     } io;
-    // SMBus Xcalibur video encoder: a 256-byte register file.
+    // The Conexant CX25871 video encoder: a 256-byte register file. Register 06h counts the fields it has sent,
+    // 0 to 3. AvSendTVEncoderOption's "guess field" gives its bit 0, and Direct3D's reset adds one to its own
+    // count of vblanks where the two have the same parity: a flip waiting for the vblank passed over never ends.
+    static constexpr u8 encoder_field = 0x06;
     struct { std::array<u8, 256> registers{}; } encoder;
     SMC::core smc;
     eeprom_device eeprom;

@@ -122,7 +122,11 @@ void SMBUS::complete(u64 now) {
         }
     }
     if (slave == encoder_address && request.type == 2) {
-        if (request.address & 1) io.data = (io.data & 0xff00) | encoder.registers[request.command];
+        if (request.address & 1) {
+            u8 value = encoder.registers[request.command];
+            if (request.command == encoder_field) value = (value & ~3u) | (bus->gpu.vblank_count() & 3);
+            io.data = (io.data & 0xff00) | value;
+        }
         else encoder.registers[request.command] = request.data;
         io.pending = false;
         io.status = (io.status & ~8u) | 0x10;
