@@ -1002,11 +1002,14 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
                            ((raster.window_clip_horizontal[0] >> 16) & 0xfff) + 1 >= width &&
                            ((raster.window_clip_vertical[0] >> 16) & 0xfff) + 1 >= height;
     state.window[0] = raster.window_clip_type ? 2 : keeps_all ? 0 : 1;
-    // Colour keys and alpha kill (TEX_CONTROL0 bits 1:0 and 2) of the enabled stages.
+    // Colour keys and alpha kill (TEX_CONTROL0 bits 1:0 and 2) of the enabled stages that read a texture: a
+    // program of NONE, PASS_THROUGH, CLIP_PLANE, DOT_ZW or DOT_PRODUCT fetches no texel to test.
     for (u32 stage = 0; stage < 4; ++stage) {
         const auto &tex = draw.stages[stage];
         if (!(tex.control0 & (1u << 30))) continue;
-        state.window[17] |= (tex.control0 & 7) << (stage * 4);
+        const u32 program = draw.stage_program >> (stage * 5) & 31;
+        if (program != 0 && program != 4 && program != 5 && program != 10 && program != 17)
+            state.window[17] |= (tex.control0 & 7) << (stage * 4);
         if (!ctx->sampler_lod_bias)
             state.window[18 + stage / 2] |= (static_cast<u32>(NVxx::lod_bias_of(tex)) & 0xffff) << (stage % 2 * 16);
         const u32 color = (tex.format >> 8) & 0xff;
