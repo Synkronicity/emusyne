@@ -767,7 +767,9 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
             report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", stage.filter & 0x1fff);
     }
     info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
-    info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.0f;
+    // Without mipmaps the texture's first level, still with a level of detail over 0 for the host to take MIN's
+    // filter by: one clamped to 0 is magnified.
+    info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.25f;
     info.borderColor = border_color;
     VkSampler sampler{};
     if (vkCreateSampler(ctx->device, &info, nullptr, &sampler) != VK_SUCCESS) return ctx->sampler_linear;
