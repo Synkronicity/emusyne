@@ -537,6 +537,7 @@ private:
         VkDescriptorPool pixel_pool{};
         depth_target *depth{};
         u64 drawn{};
+        u32 channels{}; // written, a clear's 1 R, 2 G, 4 B, 8 A, since it last held a zeta buffer's words
         bool pixel_read{};
         VkImage resolve{};
         void *resolve_allocation{};
@@ -582,6 +583,9 @@ private:
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
     depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage);
     bool zeta_as_colour(VkCommandBuffer command, depth_target &depth);
+    bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
+                         VkImageView view, VkExtent2D extent, bool argb);
+    void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);
     VkImageView zeta_colour_view(depth_target &depth, u32 color);
     VkImageView surface_sample_view(gpu_surface &surface, u32 color);
     VkImageView sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color, bool signed_channels);

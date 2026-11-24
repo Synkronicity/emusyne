@@ -2503,6 +2503,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         take_alias_colour(command_buffer, target);
         if (gpu_surface *over = colour_over_zeta(*target->depth); over && over != target)
             colour_as_zeta(command_buffer, *target->depth, *over);
+        take_zeta_colour(command_buffer, *target);
         ++tmp_passes;
         image_barrier(command_buffer, target->color, VK_IMAGE_ASPECT_COLOR_BIT, target->color_layout, drawn_layout);
         image_barrier(command_buffer, target->depth->image,
@@ -2528,7 +2529,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         in_pass.known = false;
     };
     const auto drew = [&](const NVxx::graphics::draw_capture_t &command, gpu_surface *target, colour_write writing) {
-        if (command.rs.color_mask) target->drawn = ++draw_serial;
+        if (const u32 mask = command.rs.color_mask) {
+            target->drawn = ++draw_serial;
+            target->channels |= (mask >> 16 & 1) | (mask >> 7 & 2) | (mask << 2 & 4) | (mask >> 21 & 8);
+        }
         written_since_read |= writing != colour_write::none;
         if ((command.rs.depth_test_enable && command.rs.depth_mask) ||
             (command.rs.stencil_test_enable && command.rs.stencil_write_mask))
@@ -2664,7 +2668,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         written_since_read = true;
                         in_pass.known = false;
                     }
-                if (channels) target->drawn = ++draw_serial;
+                if (channels) target->drawn = ++draw_serial, target->channels |= channels;
                 if (flags & 3) target->depth->written = ++draw_serial;
             }
             continue;
