@@ -110,6 +110,7 @@ void GPU_PORT::bind() {
     // never the pusher's state.
     p.wait_for_idle_holds = false;
     p.fenced_reports = true;
+    p.now = [](void *b) -> u64 { return static_cast<const core *>(b)->now(); };
     // Its Direct3D patches fences it believes unmet.
     p.lapped_fences_release = true;
     p.fence_work_begin = [](void *b) -> u64 {

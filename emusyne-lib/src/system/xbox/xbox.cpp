@@ -245,7 +245,7 @@ static X86::host_mmu::memory_layout alias_layout(core &board) {
     X86::host_mmu::memory_layout layout{static_cast<u32>(board.ram_size)};
     layout.settle_context = &board;
     layout.settle_pending = [](void *context, u32 physical, u32 bytes, bool write) {
-        return static_cast<core *>(context)->settle_pending_ram(physical, bytes, write);
+        return static_cast<core *>(context)->settle_pending_ram_fault(physical, bytes, write);
     };
     layout.pending = [](void *context, u32 physical, bool write) {
         const auto &board = *static_cast<core *>(context);

@@ -862,6 +862,63 @@ void visibility_reports(const NVxx::chip &model) {
     finished = 2;
     b.gpu.advance_renderer();
     require(slot(0xa0, 2) == 99 && slot(0xa0, 3) == 0, model.name, "the report written once the renderer drew it");
+
+    // A board that fences the CPU's accesses to a pending report, on a fixed clock. A look at one just asked for finds
+    // it not ready and waits for nothing; the same look again, as a poll makes, waits; so does one half a field on.
+    using access = NVxx::core::report_access;
+    static u64 clock_ns;
+    static u32 waits;
+    clock_ns = 0;
+    waits = 0;
+    b.gpu.port.fenced_reports = true;
+    b.gpu.port.now = [](void *) { return clock_ns; };
+    b.gpu.host.renderer.flush = [](void *context) {
+        auto &gpu = *static_cast<NVxx::core *>(context);
+        gpu.host.render_commands.clear();
+        gpu.batch_handed(gpu.host.renderer.handed + 1);
+    };
+    b.gpu.host.renderer.wait_drawn = [](void *, u64 job) {
+        ++waits;
+        finished = std::max<u64>(finished, job);
+    };
+    u32 serial = 4;
+    const auto ask = [&](u32 offset) {
+        unwritten(offset);
+        b.gpu.pgraph_method(0, 0x17d0, 0x01000000 | offset);
+        reports.publish(++serial, 7);
+    };
+    const auto look = [&](u32 offset, access how = access::read) {
+        const u32 before = waits;
+        b.gpu.settle_reports(0x10000c + offset, 0x100010 + offset, how);
+        return waits - before;
+    };
+    ask(0xc0);
+    require(look(0xc0, access::fault) == 0 && look(0xc0) == 0 && slot(0xc0, 3) == 0xffffffffu, model.name,
+            "a look at a report just asked for finds it not ready, its page fault too, and does not wait");
+    require(look(0xc0) == 1 && slot(0xc0, 2) == 7 && slot(0xc0, 3) == 0, model.name, "the same look again waits for it");
+    ask(0xc0);
+    require(look(0xc0) == 0 && slot(0xc0, 3) == 0xffffffffu, model.name, "asked for again, it is not ready again");
+    clock_ns += 16'666'667;
+    require(look(0xc0, access::fault) == 1 && slot(0xc0, 3) == 0, model.name, "the next field's look finds it, at the page fault");
+    ask(0xc0);
+    clock_ns += 7'999'999;
+    require(look(0xc0) == 0 && slot(0xc0, 3) == 0xffffffffu, model.name, "not ready within half a field");
+    ask(0xd0);
+    clock_ns += 8'000'000;
+    require(look(0xd0) == 1 && slot(0xd0, 3) == 0 && slot(0xc0, 3) == 0, model.name,
+            "half a field on it is, with the reports before it");
+    ask(0xc0);
+    b.gpu.port.now = nullptr;
+    require(look(0xc0) == 1 && slot(0xc0, 3) == 0, model.name, "a board with no clock waits at the first look");
+    b.gpu.port.now = [](void *) { return clock_ns; };
+    // A program that overwrites its reports having looked at them once is given them as before.
+    for (u32 n = 0; n < 12; ++n) {
+        ask(0xe0);
+        (void)look(0xe0);
+        b.gpu.settle_reports(0x1000ec, 0x1000f0, access::write);
+    }
+    ask(0xe0);
+    require(look(0xe0) == 1 && slot(0xe0, 3) == 0, model.name, "reports overwritten unseen are waited for at the first look");
 }
 
 // The rasterisation state beyond the faces' tests reaches each draw as the methods set it: the depth

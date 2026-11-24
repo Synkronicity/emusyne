@@ -571,6 +571,12 @@ struct core final : jsm_system {
                settle_pending_ram_now(physical, bytes, write,
                                       write ? NVxx::core::report_access::write : NVxx::core::report_access::read);
     }
+    // The CPU's page fault: the bus access follows it while the page is still pending.
+    bool settle_pending_ram_fault(u32 physical, u32 bytes, bool write) {
+        return (write ? cpu.pending_ram(physical, bytes) : pending_read(physical, bytes)) &&
+               settle_pending_ram_now(physical, bytes, write,
+                                      write ? NVxx::core::report_access::write : NVxx::core::report_access::fault);
+    }
     bool settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports);
     [[nodiscard]] u8 ram_watchers(u32 physical, u32 bytes) const;
     void device_write(u32 physical, const void *data, u32 bytes);

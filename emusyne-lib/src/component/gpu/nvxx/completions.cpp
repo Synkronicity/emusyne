@@ -11,6 +11,7 @@ bool core::defer_completion(const deferred_completion &completion) {
                host.renderer.drawn->load(std::memory_order_acquire) >= host.renderer.handed)
                 flush_render_commands();
             queued.job = host.render_commands.empty() ? host.renderer.handed : 0;
+            if (port.now && !hand_over_by_progress) queued.asked = port.now(port.context);
             if (push_completion(queued) && host.report_pages.add(queued.memory, static_cast<u64>(queued.memory) + 16, memory_size)) {
                 ++host.pending_generation;
                 publish_pending();
@@ -104,16 +105,14 @@ void core::settle_reports(u64 begin, u64 end, report_access access) {
             report = at->first;
         }
     if (!count) return;
+    const u64 first = (std::max(begin, report) - report) / 4, last = (std::min(end, report + 16) - 1 - report) / 4;
+    const u8 dwords = static_cast<u8>((2u << last) - (1u << first));
     if (access != report_access::write && hand_over_by_progress) {
         const u64 number = completions_retired + count - 1;
-        const u64 first = (std::max(begin, report) - report) / 4, last = (std::min(end, report + 16) - 1 - report) / 4;
-        const u8 dwords = static_cast<u8>((2u << last) - (1u << first));
-        if (access == report_access::unknown || number != looked_report || !(looked_dwords & dwords)) {
-            if (access == report_access::read) {
-                if (number != looked_report) looked_dwords = 0;
-                looked_report = number;
-                looked_dwords |= dwords;
-            }
+        if (number != looked_report || !(looked_dwords & dwords)) {
+            if (number != looked_report) looked_dwords = 0;
+            looked_report = number;
+            looked_dwords |= dwords;
             fence_work work(*this);
             completions_due = std::max(completions_due, completions_retired + count);
             if (!completions[count - 1].job) flush_render_commands();
@@ -121,7 +120,34 @@ void core::settle_reports(u64 begin, u64 end, report_access access) {
             return;
         }
     }
+    if (!hand_over_by_progress && look_early(completions[count - 1], dwords, access)) return;
     complete_through(count);
+}
+
+// On a fixed clock the commands of a frame run at once, but a console's GPU has not drawn a frame it took up a moment
+// ago. Direct3D's GetVisibilityTestResult finds such a test incomplete, its report's status still the FFFFFFFFh it was
+// issued with: a title may ask once a frame and go on with the answer it had (Amped, some 70 tests a frame, looks less
+// than a millisecond after the vblank they ran at). So a look at a young report finds it as it is, without stopping
+// for the renderer, and one at the same dwords again, as a poll makes, waits. It goes by what the guest does, never by
+// how far the renderer is. A title that asks again whatever its look found would never have an answer: overwriting a
+// report it only looked at early counts against this, coming back to one counts for it.
+bool core::look_early(deferred_completion &report, u8 dwords, report_access access) {
+    if (!port.now) return false;
+    if (access == report_access::write) {
+        looks_dropped += report.looked != 0;
+        return false;
+    }
+    if (report.looked & dwords || port.now(port.context) - report.asked >= report_draw_ns ||
+        looks_dropped > 8 + looks_answered / 4) {
+        looks_answered += report.looked != 0;
+        return false;
+    }
+    if (access == report_access::read) report.looked |= dwords;
+    if (!report.job) {
+        fence_work work(*this);
+        flush_render_commands();
+    }
+    return true;
 }
 
 void core::complete_through(size_t count) {
@@ -148,7 +174,8 @@ void core::complete_reports_at_vblank() {
     size_t count = 0;
     for (size_t n = 0; n < completions.size(); ++n)
         if (completions[n].fenced) {
-            if (completions[n].frame + 2 > vblanks) break;
+            // One looked at early stays for the title to come back to, at 30 frames a second or fewer.
+            if (completions[n].frame + (completions[n].looked ? 8 : 2) > vblanks) break;
             count = n + 1;
         }
     complete_through(count);
@@ -231,6 +258,7 @@ void core::clear_completions() {
     unfenced_completions = 0;
     fenced_report_at.clear();
     looked_report = ~static_cast<u64>(0);
+    looks_answered = looks_dropped = 0;
     std::fill(report_page_refs.begin(), report_page_refs.end(), 0);
     report_page_emptied = false;
 }

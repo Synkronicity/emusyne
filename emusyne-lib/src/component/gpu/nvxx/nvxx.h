@@ -60,6 +60,8 @@ struct board_port : coherence::board {
     // NV20 RM judges the GPU idle from DMA_PUSH EMPTY, not BUSY; the Xbox's D3D reads nothing there.
     bool wait_for_idle_holds{true};
     bool fenced_reports{};
+    // The board's time in nanoseconds.
+    u64 (*now)(void *){};
     // The Xbox's Direct3D judges its free pushbuffer space by GET and its fences by the semaphores,
     // and patches a fence's commands it believes the pusher has not met.
     bool lapped_fences_release{};
@@ -289,7 +291,8 @@ struct core {
             }
         }
     }
-    enum class report_access : u8 { read, write, unknown };
+    // fault: the CPU's page fault on a read, which its bus access follows while the page is still pending.
+    enum class report_access : u8 { read, write, fault };
     void settle_reports(u64 begin, u64 end, report_access access = report_access::write);
     [[nodiscard]] bool stores_pending(u32 begin, u32 end) const {
         if (host.store_pages.empty()) return true;
@@ -473,6 +476,9 @@ private:
         bool fenced{};
         u32 time[2]{}, memory{};
         u64 frame{};
+        // On a fixed clock: the board's time it was asked for, and the dwords looked at before it was drawn.
+        u64 asked{};
+        u8 looked{};
         u32 ring_epoch{}, ring_at{};
         u64 ring_lap{};
         bool released{};
@@ -527,6 +533,11 @@ private:
     }
     std::deque<deferred_completion> completions;
     u64 completions_retired{}, completions_due{};
+    // A fixed clock does not time the card's drawing: a report counts as drawn half a field after it was asked for.
+    static constexpr u64 report_draw_ns = 8'000'000;
+    // Early looks the program came back to, and reports it overwrote having only looked early.
+    u64 looks_answered{}, looks_dropped{};
+    bool look_early(deferred_completion &report, u8 dwords, report_access access);
     u64 looked_report{~static_cast<u64>(0)};
     u8 looked_dwords{};
     size_t unfenced_completions{};
