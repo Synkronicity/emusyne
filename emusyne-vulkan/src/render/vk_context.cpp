@@ -385,6 +385,7 @@ bool vk_context::create_logical_device() {
             return false;
         }
         portability.imageViewFormatSwizzle = VK_TRUE;
+        sampler_lod_bias = portability.samplerMipLodBias = supported.samplerMipLodBias;
         portability.pNext = dr.pNext;
         dr.pNext = &portability;
     }

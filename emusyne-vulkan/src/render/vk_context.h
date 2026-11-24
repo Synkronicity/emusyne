@@ -64,6 +64,8 @@ struct vk_context {
     std::array<u8, 32> device_uuid{};
     PFN_vkCmdBeginRenderingKHR CmdBeginRendering{};
     PFN_vkCmdEndRenderingKHR CmdEndRendering{};
+    // VkSamplerCreateInfo::mipLodBias has an effect (VK_KHR_portability_subset's samplerMipLodBias).
+    bool sampler_lod_bias{true};
     // VK_EXT_extended_dynamic_state, _2 and _3's polygon mode and depth clamp: the rasteriser and
     // depth/stencil state set while drawing rather than baked into each pipeline.
     bool dynamic_raster{};

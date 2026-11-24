@@ -37,6 +37,10 @@ struct texture_layout {
     size_t level_bytes(u32 level) const;
 };
 texture_layout layout_of(const graphics::tex_stage_t &stage);
+// FILTER's LOD bias (bits 12:0), signed, in 1/256 level.
+inline i32 lod_bias_of(const graphics::tex_stage_t &stage) {
+    return static_cast<i32>((stage.filter & 0x1fff) ^ 0x1000) - 0x1000;
+}
 
 // An I8 texture 0Bh looks its indices up in palette, entries A8R8G8B8. The compressed formats
 // decode their 4x4 blocks as S3TC defines them.

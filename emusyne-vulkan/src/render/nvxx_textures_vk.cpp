@@ -752,8 +752,6 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     };
     const u32 minify = stage.filter >> 16 & 0x3f, magnify = stage.filter >> 24 & 0xf;
     const bool mipmapped = minify >= 3 && minify <= 6;
-    i32 bias = static_cast<i32>(stage.filter & 0x1fff);
-    if (bias & 0x1000) bias -= 0x2000;
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter = magnify == 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     info.minFilter = minify == 1 || minify == 3 || minify == 5 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
@@ -761,11 +759,13 @@ VkSampler NVxx_renderer::get_sampler(const NVxx::graphics::tex_stage_t &stage) {
     info.addressModeU = address(stage.address & 0xf);
     info.addressModeV = address(stage.address >> 8 & 0xf);
     info.addressModeW = address(stage.address >> 16 & 0xf);
-    // Metal has no sampler LOD bias, so MoltenVK may report none.
-    const f32 bias_limit = ctx->props.limits.maxSamplerLodBias;
-    info.mipLodBias = std::clamp(static_cast<f32>(bias) / 256.0f, -bias_limit, bias_limit);
-    if (info.mipLodBias != static_cast<f32>(bias) / 256.0f)
-        report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", static_cast<u32>(bias) & 0x1fff);
+    // Metal's samplers have an LOD bias on its newest GPUs only: nvxx.frag adds it on the others.
+    if (ctx->sampler_lod_bias) {
+        const f32 bias = static_cast<f32>(NVxx::lod_bias_of(stage)) / 256.0f, limit = ctx->props.limits.maxSamplerLodBias;
+        info.mipLodBias = std::clamp(bias, -limit, limit);
+        if (info.mipLodBias != bias)
+            report_unmodelled("NVxx renderer", "texture LOD bias past the device's limit (FILTER bits 12:0)", stage.filter & 0x1fff);
+    }
     info.minLod = mipmapped ? static_cast<f32>(stage.control0 >> 18 & 0xfff) / 256.0f : 0.0f;
     info.maxLod = mipmapped ? std::max(info.minLod, static_cast<f32>(stage.control0 >> 6 & 0xfff) / 256.0f) : 0.0f;
     info.borderColor = border_color;

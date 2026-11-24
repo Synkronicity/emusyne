@@ -90,35 +90,49 @@ vec4 add_border(uint s,vec4 c,vec3 uvw,float lod){
     return c+unpack_argb(sw(140u+(s)))*(1.0-w);
 }
 bvec4 channel_mask(uint m){return bvec4((m&1u)!=0u,(m&2u)!=0u,(m&4u)!=0u,(m&8u)!=0u);}
+// FILTER's LOD bias on a device whose samplers have none (get_sampler), in 1/256 level, two stages a word.
+bool biased();
+float lod_bias(uint s){return float(bitfieldExtract(int(sw(112u+(18u+(s>>1u)))),int((s&1u)*16u),16))/256.0;}
 vec4 fetch_tex(uint s,vec3 uv) {
     vec4 c;
     uv.z+=eye_layer(s);
-    if(s==0u)c=texture(image0,uv);else if(s==1u)c=texture(image1,uv);
+    if(biased()){
+        float b=lod_bias(s);
+        if(s==0u)c=texture(image0,uv,b);else if(s==1u)c=texture(image1,uv,b);
+        else if(s==2u)c=texture(image2,uv,b);else c=texture(image3,uv,b);
+    }
+    else if(s==0u)c=texture(image0,uv);else if(s==1u)c=texture(image1,uv);
     else if(s==2u)c=texture(image2,uv);else c=texture(image3,uv);
     uint m=signed_channels(s);
     if(m!=0u){
         vec4 sc;
-        if(s==0u)sc=texture(signed0,uv);else if(s==1u)sc=texture(signed1,uv);
-        else if(s==2u)sc=texture(signed2,uv);else sc=texture(signed3,uv);
+        float b=biased()?lod_bias(s):0.0;
+        if(s==0u)sc=texture(signed0,uv,b);else if(s==1u)sc=texture(signed1,uv,b);
+        else if(s==2u)sc=texture(signed2,uv,b);else sc=texture(signed3,uv,b);
         c=mix(c,sc,channel_mask(m));
     }
     if(sw(140u+(4u+s))!=0u){
         float lod;
         if(s==0u)lod=textureQueryLod(image0,uv.xy).x;else if(s==1u)lod=textureQueryLod(image1,uv.xy).x;
         else if(s==2u)lod=textureQueryLod(image2,uv.xy).x;else lod=textureQueryLod(image3,uv.xy).x;
-        c=add_border(s,c,vec3(uv.xy,0.5),lod);
+        c=add_border(s,c,vec3(uv.xy,0.5),biased()?max(lod+lod_bias(s),0.0):lod);
     }
     return c;
 }
 vec4 fetch_volume(uint s,vec3 c) {
     vec4 v;
-    if(s==0u)v=texture(volume0,c);else if(s==1u)v=texture(volume1,c);
+    if(biased()){
+        float b=lod_bias(s);
+        if(s==0u)v=texture(volume0,c,b);else if(s==1u)v=texture(volume1,c,b);
+        else if(s==2u)v=texture(volume2,c,b);else v=texture(volume3,c,b);
+    }
+    else if(s==0u)v=texture(volume0,c);else if(s==1u)v=texture(volume1,c);
     else if(s==2u)v=texture(volume2,c);else v=texture(volume3,c);
     if(sw(140u+(4u+s))!=0u){
         float lod;
         if(s==0u)lod=textureQueryLod(volume0,c).x;else if(s==1u)lod=textureQueryLod(volume1,c).x;
         else if(s==2u)lod=textureQueryLod(volume2,c).x;else lod=textureQueryLod(volume3,c).x;
-        v=add_border(s,v,c,lod);
+        v=add_border(s,v,c,biased()?max(lod+lod_bias(s),0.0):lod);
     }
     return v;
 }
@@ -134,6 +148,7 @@ vec4 sample_stage(uint s,vec2 uv,float layer) { return fetch_tex(s,vec3(uv,layer
 vec4 fetch_tex_grad(uint s,vec3 uv,vec2 dx,vec2 dy) {
     vec4 c;
     uv.z+=eye_layer(s);
+    if(biased()){float b=exp2(lod_bias(s));dx*=b;dy*=b;}
     if(s==0u)c=textureGrad(image0,uv,dx,dy);else if(s==1u)c=textureGrad(image1,uv,dx,dy);
     else if(s==2u)c=textureGrad(image2,uv,dx,dy);else c=textureGrad(image3,uv,dx,dy);
     uint m=signed_channels(s);
@@ -246,9 +261,11 @@ uint clip_plane_modes(){return SPECIALIZED!=0u?SPEC_CLIP_PLANES:sw(80u+(4));}
 uint key_modes(){return SPECIALIZED==1u?SPEC_KEY_MODES:sw(112u+(17));}
 // ALPHA_TEST_ENABLE and ALPHA_FUNC
 uint alpha_test(){
-    return SPECIALIZED!=0u?SPEC_ALPHA_TEST
+    return SPECIALIZED!=0u?SPEC_ALPHA_TEST&0x1ffu
                           :sw(48u+(8))!=0u?0x100u|(sw(48u+(9))&7u):0u;
 }
+// The generic pipelines bias by whatever the words hold, 0 where the samplers do it.
+bool biased(){return SPECIALIZED!=0u?(SPEC_ALPHA_TEST&0x200u)!=0u:true;}
 uint window_mode(){return SPECIALIZED!=0u?SPEC_WINDOW_MODE:sw(112u+(0));}
 float shader_float(uint i){return uintBitsToFloat(sw(80u+(i)));}
 // Each stage's input stage: stage 1 reads stage 0, stages 2 and 3 the stage

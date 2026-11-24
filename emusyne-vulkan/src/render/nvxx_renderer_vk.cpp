@@ -1007,6 +1007,8 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
         const auto &tex = draw.stages[stage];
         if (!(tex.control0 & (1u << 30))) continue;
         state.window[17] |= (tex.control0 & 7) << (stage * 4);
+        if (!ctx->sampler_lod_bias)
+            state.window[18 + stage / 2] |= (static_cast<u32>(NVxx::lod_bias_of(tex)) & 0xffff) << (stage % 2 * 16);
         const u32 color = (tex.format >> 8) & 0xff;
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
@@ -1072,7 +1074,7 @@ NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_
     w[38] = state.params[7] & 7;
     w[39] = state.shader[4];
     w[40] = state.window[17];
-    w[41] = state.params[8] ? 0x100 | (state.params[9] & 7) : 0;
+    w[41] = (state.params[8] ? 0x100 | (state.params[9] & 7) : 0) | (state.window[18] | state.window[19] ? 0x200 : 0);
     w[42] = state.window[0];
     return fragment;
 }
