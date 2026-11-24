@@ -138,7 +138,9 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     const bool local_viewer = fixed_states[f].eye.w != 0.0;
     const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : vec3(0.0, 0.0, 1.0);
 
-    const vec4 vertex_diffuse = v[3], vertex_specular = v[4];
+    const bool back = (control.w & 8u) != 0u;
+    const vec4 vertex_diffuse = back ? v[7] : v[3], vertex_specular = back ? v[8] : v[4];
+    const vec3 facing = back ? -normal : normal;
     if ((control.w & 1u) == 0u) {
         outs.diffuse = vertex_diffuse;
         outs.specular = vertex_specular;
@@ -175,8 +177,8 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
                     attenuation *= pow(min(ramp, 1.0), light.position.w);
                 }
             }
-            const float n_dot_l = max(0.0, dot(normal, to_light));
-            const float n_dot_h = max(0.0, dot(normal, half_));
+            const float n_dot_l = max(0.0, dot(facing, to_light));
+            const float n_dot_h = max(0.0, dot(facing, half_));
             const float power = n_dot_l > 0.0 && n_dot_h > 0.0 ? pow(n_dot_h, exponent) : 0.0;
             const vec3 light_ambient = (ambient == 1u || ambient == 2u) ? light.ambient.xyz * NVXX_TRACKED(ambient).xyz : light.ambient.xyz;
             const vec3 light_diffuse = (diffuse == 1u || diffuse == 2u) ? light.diffuse.xyz * NVXX_TRACKED(diffuse).xyz : light.diffuse.xyz;
@@ -228,7 +230,7 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
 
     float distance;
     switch (fixed_states[f].fog.y) {
-        case 0u: distance = vertex_specular.w; break;
+        case 0u: distance = v[4].w; break;
         case 1u: distance = sqrt(dot(eye3, eye3)); break;
         case 2u: distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w; break;
         case 3u: distance = abs(dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w); break;

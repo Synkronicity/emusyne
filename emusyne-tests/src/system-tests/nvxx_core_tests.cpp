@@ -583,6 +583,20 @@ void fixed_function() {
     attributes[2] = {0, 0, -1, 1};
     v = NVxx::run_fixed_function(state, constants, attributes);
     require(near(v.diffuse[0], 0.15f) && near(v.diffuse[1], 0.15f) && near(v.diffuse[2], 0.15f), "ff", "facing away: ambient only");
+    // The back side: lit along the turned normal with the back materials, or the vertex's back colours.
+    send(0x0c40, {0.1f, 0.2f, 0.3f, 0.25f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f});
+    send(0x17a0, {0.05f, 0.1f, 0.0f});
+    send(0x17ac, {0.75f});
+    send(0x1e28, {-0.7314f, -2.631f, 2.899f, -0.5364f, -2.117f, 2.581f});
+    v = NVxx::run_fixed_function(state, constants, attributes, true);
+    require(near(v.diffuse[0], 0.4f) && near(v.diffuse[1], 0.8f) && near(v.diffuse[2], 0.3f) && near(v.diffuse[3], 0.75f), "ff",
+            "facing away: its back side's scene + ambient + diffuse, back alpha");
+    send_word(0x0314, 0);
+    attributes[7] = {0.25f, 0.5f, 0.75f, 1};
+    attributes[8] = {0.5f, 0.25f, 0, 1};
+    v = NVxx::run_fixed_function(state, constants, attributes, true);
+    require(v.diffuse == attributes[7] && v.specular == attributes[8], "ff", "unlit: the vertex's back colours");
+    send_word(0x0314, 1);
 
     // Texgen on stage 0: S object-linear (x + 0.5), T eye-linear (y), then a matrix swapping them.
     send_word(0x03c0, 0x2401);

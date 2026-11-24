@@ -376,6 +376,7 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
         draw.raster.window_clip_vertical[0] != 0x0fff0000)
         appendf(out, " window-clip %s %08x/%08x", draw.raster.window_clip_type ? "exclusive" : "inclusive",
                 draw.raster.window_clip_horizontal[0], draw.raster.window_clip_vertical[0]);
+    if (draw.fixed_function && draw.fixed_function->two_side) appendf(out, " two-side");
     if (draw.raster.stipple_enable) appendf(out, " stipple");
     if (draw.raster.logic_op_enable) appendf(out, " logic-op %04x", draw.raster.logic_op);
     if (draw.raster.antialiasing_control) appendf(out, " aa %08x", draw.raster.antialiasing_control);

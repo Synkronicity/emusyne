@@ -55,7 +55,10 @@ struct fixed_function_vertex {
     std::array<f32, 4> position{}, diffuse{}, specular{}, fog{};
     std::array<std::array<f32, 4>, 4> tex{};
 };
-fixed_function_vertex run_fixed_function(const fixed_function_state &state,
+// With two_side, back faces take back colours: lit along the turned normal with the back materials,
+// scene and shininess, and the vertex's back diffuse and specular (attributes 7 and 8) for its colours.
+fixed_function_state back_side(const fixed_function_state &state);
+fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                                          const std::array<u32, 192 * 4> &constants,
-                                         const std::array<std::array<f32, 4>, 16> &attributes);
+                                         const std::array<std::array<f32, 4>, 16> &attributes, bool back = false);
 }

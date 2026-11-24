@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace NVxx {
 namespace {
@@ -181,9 +182,26 @@ std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance)
             static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, factor};
 }
 
-fixed_function_vertex run_fixed_function(const fixed_function_state &state,
+fixed_function_state back_side(const fixed_function_state &state) {
+    fixed_function_state back = state;
+    for (auto &light : back.lights) {
+        light.ambient = light.back_ambient;
+        light.diffuse = light.back_diffuse;
+        light.specular = light.back_specular;
+    }
+    back.scene = back.back_scene;
+    back.factor = back.back_factor;
+    back.alpha = back.back_alpha;
+    back.shininess = back.back_shininess;
+    back.color_material >>= 8;
+    return back;
+}
+
+fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                                          const std::array<u32, 192 * 4> &constants,
-                                         const std::array<std::array<f32, 4>, 16> &attributes) {
+                                         const std::array<std::array<f32, 4>, 16> &attributes, bool back) {
+    const std::optional<fixed_function_state> behind = back ? std::optional(back_side(front)) : std::nullopt;
+    const fixed_function_state &state = behind ? *behind : front;
     fixed_function_vertex out{};
     const auto rows = [&](u32 first) {
         return std::array<vec4, 4>{constant_row(constants, first), constant_row(constants, first + 1),
@@ -227,7 +245,8 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &state,
     const vec3 viewer = state.eye[3] != 0.0f ? scaled(xyz(state.eye), 1.0f / state.eye[3]) : vec3{};
     const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : vec3{0, 0, 1};
 
-    const vec4 &vertex_diffuse = attributes[3], &vertex_specular = attributes[4];
+    const vec4 &vertex_diffuse = attributes[back ? 7 : 3], &vertex_specular = attributes[back ? 8 : 4];
+    const vec3 facing = back ? scaled(normal, -1.0f) : normal;
     if (!state.lighting) {
         out.diffuse = vertex_diffuse;
         out.specular = vertex_specular;
@@ -275,8 +294,8 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &state,
                     attenuation *= std::pow(std::min(ramp, 1.0f), spot_exponent(light));
                 }
             }
-            const f32 n_dot_l = std::max(0.0f, dot3(normal, to_light));
-            const f32 n_dot_h = std::max(0.0f, dot3(normal, half));
+            const f32 n_dot_l = std::max(0.0f, dot3(facing, to_light));
+            const f32 n_dot_h = std::max(0.0f, dot3(facing, half));
             const f32 power = n_dot_l > 0.0f && n_dot_h > 0.0f ? std::pow(n_dot_h, exponent) : 0.0f;
             primary = add(primary, scaled(add(times(light.ambient, ambient),
                                               scaled(times(light.diffuse, diffuse), n_dot_l)), attenuation));
@@ -324,7 +343,7 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &state,
 
     f32 distance;
     switch (state.fog_coord) {
-        case 0: distance = vertex_specular[3]; break;
+        case 0: distance = attributes[4][3]; break;
         case 1: distance = std::sqrt(dot3(eye3, eye3)); break;
         case 2: case 3:
             // Planar: the distance is the fog plane's value at the eye-space position.

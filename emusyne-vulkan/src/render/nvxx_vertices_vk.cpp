@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 #include "component/gpu/nvxx/pgraph/fixed_function.h"
 #include "component/gpu/nvxx/pgraph/vsh.h"
@@ -15,13 +16,13 @@
 #include "vma/vk_mem_alloc.h"
 
 NVxx_renderer::vertex NVxx_renderer::transform_vertex(
-    const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog) {
+    const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog, bool back) {
     vertex output{};
     if (draw.execution_mode == 0) {
         std::array<std::array<f32, 4>, 16> attributes{};
         for (u32 attribute = 0; attribute < 16; ++attribute) attributes[attribute] = draw.attribute(attribute, record);
         const NVxx::fixed_function_vertex fixed =
-            NVxx::run_fixed_function(*draw.fixed_function, *draw.constants, attributes);
+            NVxx::run_fixed_function(*draw.fixed_function, *draw.constants, attributes, back);
         output.position = fixed.position;
         output.diffuse = fixed.diffuse;
         output.specular = fixed.specular;
@@ -38,8 +39,8 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     for (auto &value : vsh.o) value = {0, 0, 0, 1};
     vsh.o[5][0] = fog;
     vsh.run(*draw.program, draw.prog_start);
-    output.position = vsh.o[0]; output.diffuse = vsh.o[3];
-    output.specular = vsh.o[4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
+    output.position = vsh.o[0]; output.diffuse = vsh.o[back ? 7 : 3];
+    output.specular = vsh.o[back ? 8 : 4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
     for (auto *colour : {&output.diffuse, &output.specular})
         for (f32 &c : *colour) c = std::isnan(c) ? 1.f : std::clamp(c, 0.f, 1.f);
     for (u32 stage = 0; stage < 4; ++stage) output.tex[stage] = vsh.o[9 + stage];
@@ -54,7 +55,8 @@ void NVxx_renderer::vertex_batch::clear() {
     grouping.clear();
     indices.clear(); segments.clear(); element_records.clear(); parts.clear();
     vertices = 0;
-    program_at.clear(); constants_at.clear(); fixed_at.clear(); fixed_carrying.clear(); fog_programs.clear();
+    program_at.clear(); constants_at.clear(); fixed_at.clear(); fixed_back_at.clear(); fixed_carrying.clear();
+    fog_programs.clear();
 }
 
 // The fields the XF encoding spreads over an instruction's dwords 1-3.
@@ -113,7 +115,9 @@ namespace {
 std::array<f32, 4> row4(const std::array<f32, 3> &xyz, f32 w) { return {xyz[0], xyz[1], xyz[2], w}; }
 }
 
-NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_function_state &state) {
+NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_function_state &front, bool back) {
+    const std::optional<NVxx::fixed_function_state> behind = back ? std::optional(NVxx::back_side(front)) : std::nullopt;
+    const NVxx::fixed_function_state &state = behind ? *behind : front;
     fixed_state_gpu out{};
     for (u32 i = 0; i < 8; ++i) {
         const auto &light = state.lights[i];
@@ -129,7 +133,7 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     }
     out.control = {state.enabled_lights, state.light_model, state.color_material,
                    (state.lighting ? 1u : 0u) | (state.normalize ? 2u : 0u) | (state.separate_specular ? 4u : 0u) |
-                       (state.skin_mode << 8)};
+                       (back ? 8u : 0u) | (state.skin_mode << 8)};
     out.scene = row4(state.scene, state.alpha);
     out.factor = row4(state.factor, NVxx::shininess_exponent(state));
     const bool local_viewer = ((state.light_model >> 16) & 3) == 3;
@@ -150,6 +154,16 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     out.fog_coefficients = row4(state.fog_coefficients, 0);
     out.fog_plane = state.fog_plane;
     return out;
+}
+
+namespace {
+bool shows_back(const NVxx::graphics::draw_capture_t &draw) {
+    if (!draw.rs.cull_enable) return true;
+    const auto shows = [](u32 cull_face) { return cull_face != 0x0405 && cull_face != 0x0408; };
+    for (const auto &part : draw.parts)
+        if (shows(part.cull_face)) return true;
+    return shows(draw.rs.cull_face);
+}
 }
 
 template<bool debug, bool check>
@@ -378,11 +392,30 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         prepared.element_base = static_cast<u32>(batch.element_records.size());
         batch.element_records.insert(batch.element_records.end(), draw.elements.begin(), draw.elements.begin() + count);
     }
+    // The back faces' vertices, the draw's again with back colours, follow its own.
+    const bool two_side = draw.fixed_function->two_side && prepared.assembly == topology::triangles && shows_back(draw);
+    prepared.back_records = two_side ? records : 0;
+    u32 fixed_back = fixed;
+    if (two_side && draw.execution_mode == 0) {
+        const auto [found, added] = batch.fixed_back_at.try_emplace(draw.fixed_function.get(), static_cast<u32>(batch.fixed.size()));
+        if (added) batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function, true));
+        fixed_back = found->second;
+    }
+    const auto behind = [&](vertex_state_gpu back) {
+        back.record[2] = 1;
+        back.control[3] = fixed_back;
+        batch.states.push_back(back);
+        return static_cast<u32>(batch.states.size() - 1);
+    };
     auto &group = batch.grouping[draw.execution_mode != 0 ? program : std::pair<u32, u32>{~0u, 0}];
     if (!raw) {
         batch.states.push_back(state);
-        for (u32 first = 0; first < records; first += 64)
-            group.push_back({prepared.vertex_state, first, std::min(records - first, 64u), batch.vertices + first});
+        const u32 back_state = two_side ? behind(state) : 0;
+        for (u32 first = 0; first < records; first += 64) {
+            const u32 n = std::min(records - first, 64u);
+            group.push_back({prepared.vertex_state, first, n, batch.vertices + first});
+            if (two_side) group.push_back({back_state, first, n, batch.vertices + records + first});
+        }
     } else {
         for (u32 p = inputs.raw_portion; p < inputs.raw_portion + inputs.raw_portions; ++p) {
             const NVxx::raw_portion &portion = batch.raw.portions[p];
@@ -395,15 +428,18 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             }
             const u32 part_state = static_cast<u32>(batch.states.size() - 1);
             batch.raw_states.push_back(part_state);
+            const u32 back_state = two_side ? behind(part) : 0;
+            if (two_side) batch.raw_states.push_back(back_state);
             for (u32 first = 0; first < portion.records; first += 64) {
                 const u32 n = std::min(portion.records - first, 64u);
                 group.push_back({part_state, first, n, batch.vertices + portion.first_record + first});
+                if (two_side) group.push_back({back_state, first, n, batch.vertices + records + portion.first_record + first});
                 batch.decode_chunks.push_back({part_state, first, n, batch.raw_inputs + first * draw.stride});
             }
             batch.raw_inputs += portion.records * draw.stride;
         }
     }
-    batch.vertices += records;
+    batch.vertices += records + prepared.back_records;
     if (writes_fog) fog_writer = &draw;
     return true;
 }
@@ -637,8 +673,11 @@ void NVxx_renderer::compare_vertices(const std::vector<prepared_draw> &draws) {
     for (u32 d = 0; d < draws.size(); ++d) {
         const NVxx::graphics::draw_capture_t &command = *draws[d].command;
         programs += command.execution_mode != 0;
-        for (u32 i = 0, out = draws[d].vertex_base * vertex_outputs; i < command.records; ++i, out += vertex_outputs) {
-            const vertex cpu = transform_vertex(command, i, batch.fixed[batch.states[draws[d].vertex_state].control[3]].fog_coefficients[3]);
+        for (u32 i = 0, out = draws[d].vertex_base * vertex_outputs; i < command.records + draws[d].back_records;
+             ++i, out += vertex_outputs) {
+            const bool back = i >= command.records;
+            const vertex cpu = transform_vertex(command, back ? i - command.records : i,
+                                                batch.fixed[batch.states[draws[d].vertex_state].control[3]].fog_coefficients[3], back);
             const std::array<f32, 4> *expected[8] = {&cpu.position, &cpu.diffuse, &cpu.specular, &cpu.fog,
                                                        &cpu.tex[0], &cpu.tex[1], &cpu.tex[2], &cpu.tex[3]};
             ++vertices;

@@ -135,7 +135,7 @@ struct NVxx_renderer {
         std::array<std::array<f32, 4>, 4> tex{};
     };
     // fog: oFog of a program that does not write it.
-    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f);
+    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f, bool back = false);
     void set_fog_carry(f32 fog) { fog_carry = fog; }
 
     void publish_reports_to(NVxx::report_ring *ring) { reports = ring; }
@@ -201,6 +201,7 @@ private:
         const NVxx::graphics::draw_capture_t *command{};
         u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{}, element_base{0xffffffffu};
         u32 first_part{}, part_count{};
+        u32 back_records{}; // the back faces' vertices, that many after the front ones'
         topology assembly{};
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
@@ -460,14 +461,14 @@ private:
         std::vector<std::array<u32, 8>> index_records;
         std::vector<u32> index_elements, expected;
         u32 vertices{};
-        std::unordered_map<const void *, u32> constants_at, fixed_at;
+        std::unordered_map<const void *, u32> constants_at, fixed_at, fixed_back_at;
         std::map<std::pair<const void *, u32>, u32> fixed_carrying;
         std::map<std::pair<const void *, u32>, std::pair<u32, u32>> program_at;
         std::unordered_set<u32> fog_programs; // the first words of those that write oFog.x
         void clear();
     };
     std::pair<u32, u32> decode_program(const NVxx::VSH::program_words &words, u32 start);
-    static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &state);
+    static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &front, bool back = false);
     template<bool debug, bool check> bool prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     template<typename T>
     static u32 share(std::vector<T> &pool, std::unordered_map<const void *, u32> &at, const void *block, size_t count);

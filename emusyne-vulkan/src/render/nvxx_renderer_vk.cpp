@@ -2575,7 +2575,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             const size_t index = static_cast<size_t>(&recorded - commands.data());
             if (next && next_draw < draws.size() && draws[next_draw].command == next &&
                 draws[next_draw].first_index == run.first_index + run.index_count &&
-                draws[next_draw].element_base == ~0u && !work.sampled_targets.empty() &&
+                draws[next_draw].element_base == ~0u && !draws[next_draw].back_records && !work.sampled_targets.empty() &&
                 !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next)) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
@@ -2792,9 +2792,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         passes[0] = {command.rs, 0};
         if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
         u32 pass_count = 1;
-        // Kelvin rasterises each face in its own polygon mode and a pipeline has one.
+        // Kelvin rasterises each face in its own polygon mode, and with two-sided colours in its own, and a
+        // pipeline has one mode.
         const bool by_face = draw.assembly == topology::triangles && shows_both_faces(command.rs) &&
-                             command.rs.front_polygon_mode != command.rs.back_polygon_mode;
+                             (command.rs.front_polygon_mode != command.rs.back_polygon_mode || draw.back_records);
         if (by_face) {
             passes[1] = passes[0];
             passes[0].rs.cull_enable = passes[1].rs.cull_enable = 1;
@@ -2819,7 +2820,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             }
             pass_count *= 2;
         }
-        const bool alike = draw.assembly != topology::line_quads && pass_count == 1 && !command.count_zpass &&
+        const bool alike = draw.assembly != topology::line_quads && pass_count == 1 && !draw.back_records && !command.count_zpass &&
                            blend == NVxx::target_blend::none && draw.element_base == ~0u &&
                            !work.sampled_targets.empty() && !(sampled & 0xf) && !reads_depth_texture(command);
         const bool one_face = culls_one_face(command), joins = alike && one_face;
@@ -2868,9 +2869,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 const u32 state_offset = static_cast<u32>(draw.state_index * state_stride);
                 vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
+                const bool back = draw.back_records && passes[pass].rs.cull_enable && passes[pass].rs.cull_face == 0x0404;
                 draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
                                (command.surface_state.format >> 4) & 0xf,
-                               draw.assembly == topology::line_quads || draw.element_base != ~0u ? draw.vertex_base : 0,
+                               draw.assembly == topology::line_quads || draw.element_base != ~0u
+                                   ? draw.vertex_base + (back ? draw.back_records : 0) : 0,
                                draw.element_base};
                 set_depth(push, command, passes[pass].rs, command_buffer);
                 push.flags |= passes[pass].flags;
@@ -2922,7 +2925,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 else if (joins)
                     run = {&command, target, writing, first_index, index_count};
                 else
-                    vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, 0, 0);
+                    vkCmdDrawIndexed(command_buffer, index_count, 1, first_index,
+                                     back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0, 0);
                 drew(command, target, writing);
             }
             if (counting) {

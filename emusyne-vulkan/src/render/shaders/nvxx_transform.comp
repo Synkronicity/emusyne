@@ -29,11 +29,11 @@ vec4 nvxx_input(uint state, uint base, uint a) {
 float nvxx_component(vec4 s, uint i) { return i == 0u ? s.x : i == 1u ? s.y : i == 2u ? s.z : s.w; }
 
 // The program's outputs, reset to (0,0,0,1), but for oFog, which keeps what a program before left in it.
-vec4 o_pos, o_d0, o_d1, o_fog, o_pts, o_t0, o_t1, o_t2, o_t3;
+vec4 o_pos, o_d0, o_d1, o_b0, o_b1, o_fog, o_pts, o_t0, o_t1, o_t2, o_t3;
 float a0;
 void nvxx_reset(uint state) {
     o_pos = vec4(0.0, 0.0, 0.0, 1.0);
-    o_d0 = o_pos; o_d1 = o_pos; o_fog = o_pos; o_pts = o_pos; o_t0 = o_pos; o_t1 = o_pos; o_t2 = o_pos; o_t3 = o_pos;
+    o_d0 = o_pos; o_d1 = o_pos; o_b0 = o_pos; o_b1 = o_pos; o_fog = o_pos; o_pts = o_pos; o_t0 = o_pos; o_t1 = o_pos; o_t2 = o_pos; o_t3 = o_pos;
     o_fog.x = fixed_states[vertex_states[state].control.w].fog_coefficients.w;
     a0 = 0.0;
 }
@@ -126,6 +126,8 @@ void nvxx_execute(uvec4 op, uvec4 target, vec4 a, vec4 b, vec4 c, out vec4 mac_r
             case 4u: o_d1 = mix(o_d1, result, m); break;
             case 5u: o_fog = mix(o_fog, result, m); break;
             case 6u: o_pts = mix(o_pts, result, m); break;
+            case 7u: o_b0 = mix(o_b0, result, m); break;
+            case 8u: o_b1 = mix(o_b1, result, m); break;
             case 9u: o_t0 = mix(o_t0, result, m); break;
             case 10u: o_t1 = mix(o_t1, result, m); break;
             case 11u: o_t2 = mix(o_t2, result, m); break;
@@ -139,8 +141,10 @@ void nvxx_store(uint state, uint out_at) {
     transformed[out_at] = o_pos;
     // The colours leave the program saturated, as from the fixed pipeline: a program that writes more
     // than 1 (or less than 0) to oD0/oD1 gets exactly 1 (0) at the combiners, and a NaN 1.
-    transformed[out_at + 1u] = clamp(mix(o_d0, vec4(1.0), isnan(o_d0)), 0.0, 1.0);
-    transformed[out_at + 2u] = clamp(mix(o_d1, vec4(1.0), isnan(o_d1)), 0.0, 1.0);
+    const bool back = vertex_states[state].record.z != 0u;
+    const vec4 d0 = back ? o_b0 : o_d0, d1 = back ? o_b1 : o_d1;
+    transformed[out_at + 1u] = clamp(mix(d0, vec4(1.0), isnan(d0)), 0.0, 1.0);
+    transformed[out_at + 2u] = clamp(mix(d1, vec4(1.0), isnan(d1)), 0.0, 1.0);
     // The fog unit takes oFog.x as the distance.
     transformed[out_at + 3u] = nvxx_fog_register(vertex_states[state].control.w, o_fog.x);
     transformed[out_at + 4u] = o_t0;
