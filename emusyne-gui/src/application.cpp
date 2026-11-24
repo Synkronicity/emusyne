@@ -16808,6 +16808,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
                 continue;
             }
             ImGui_ImplSDL3_ProcessEvent(&event);
+            app.console.note_mouse(event);
             gp::handle_event(event); // open/close gamepads on hotplug
             if (event.type == SDL_EVENT_QUIT) quit = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) quit = true;
@@ -17230,6 +17231,7 @@ static int xr_vulkan_main(imgui_emusyne_app &app, float refresh_hz)
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
+            app.console.note_mouse(event);
             gp::handle_event(event);
             if (event.type == SDL_EVENT_QUIT) quit = true;
         }

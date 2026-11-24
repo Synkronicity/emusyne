@@ -1269,7 +1269,7 @@ void console_ui::render_xbox_saves(imgui_emusyne_app &app, ImDrawList *dl, float
     scroll_view(list_id, wheel, saves_scroll, follow, y - view, row_h);
 
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool click = left_click();
     bool chosen = nav.accept && focusable(saves_focus);
     dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -2076,7 +2076,7 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     scroll_view(list_id, wheel, list_scroll, follow, y - view, row_h);
 
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool click = left_click();
     dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
     for (size_t i = 0; i < rows.size(); ++i) {
         const settings_row &row = rows[i];
@@ -2246,7 +2246,7 @@ void console_ui::draw_header(ImDrawList *dl, float s, const char *title, const c
     if (tab >= 0) {
         static const char *const tabs[] = {"Games", "Settings"};
         const ImVec2 mouse = ImGui::GetIO().MousePos;
-        const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        const bool click = left_click();
         const auto over = [&](float xa, float xb) { return mouse_here && mouse.x >= xa && mouse.x < xb && mouse.y >= y0 + 20 * s && mouse.y < y0 + 72 * s; };
         const char *next = hint_key("R1"), *prev = hint_key("L1");
         float x = x0 + w - 40 * s;
@@ -2275,7 +2275,7 @@ void console_ui::draw_footer(ImDrawList *dl, float s, const std::vector<std::pai
     dl->AddRectFilled({vp->Pos.x, y - 12 * s}, {vp->Pos.x + vp->Size.x, y - 11 * s}, rgba(255, 255, 255, 18));
     // Each hint is a button for the mouse too, and names its key when the keyboard was used last.
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool click = left_click();
     float x = vp->Pos.x + vp->Size.x - 40 * s;
     for (auto it = std::rbegin(hints); it != std::rend(hints); ++it) {
         const char *key = hint_key(it->first, current == screen::games);
@@ -2361,7 +2361,7 @@ void console_ui::render_home(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     const float row_w = 80 * s + static_cast<float>(n) * (tile_w + gap) - gap;
     scroll_view(100, maker_open ? 0.0f : wheel + wheel_h, home_scroll, target, row_w - vp->Size.x, tile_w + gap, 12.0f);
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool click = left_click();
     const auto inside = [&](ImVec2 a, ImVec2 b) { return mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y; };
     const auto is_favorite = [&](const core_family_description &f) {
         const auto &favorites = app.settings.get_favorite_systems();
@@ -2649,7 +2649,7 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
 
     const ImVec4 accent = family_color(f.id.value);
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool click = left_click();
     const auto inside = [&](ImVec2 a, ImVec2 b) { return mouse_here && mouse.x >= a.x && mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y; };
 
     // The search's box, in the header between the title and the tabs.
@@ -2797,8 +2797,28 @@ void console_ui::render_games(imgui_emusyne_app &app, ImDrawList *dl, float s, c
     }
 }
 
+void console_ui::note_mouse(const SDL_Event &event) {
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) left_press_at = event.button.timestamp;
+}
+
+void console_ui::follow_page() {
+    const page_id now{current, family, maker_open, menu_open, menu_page};
+    if (now != page_shown) {
+        page_shown = now;
+        page_frames = 0;
+        page_opened_by = left_press_at;
+    } else if (++page_frames == 1) page_on_at = SDL_GetTicksNS();
+    constexpr u64 double_click = 500'000'000;
+    page_takes_clicks = page_frames > 0 && left_press_at >= page_on_at && left_press_at - page_opened_by >= double_click;
+}
+
+bool console_ui::left_click() const {
+    return mouse_here && page_takes_clicks && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+}
+
 void console_ui::render(imgui_emusyne_app &app) {
     poll_bios_scan(app);
+    follow_page();
     // Under the full GUI its windows are over these screens: the keys are the screens' while they have the focus
     // (or no window has it), and the mouse while it is over them.
     keys_ours = active || home_focused || !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow);
@@ -3095,7 +3115,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
         const ImVec2 m = ImGui::GetIO().MousePos;
         const bool over = mouse_here && m.x >= ha.x && m.x < hb.x && m.y >= ha.y && m.y < hb.y;
         if (over) dl->AddRectFilled(ha, hb, COL_PANEL_FOCUS, 8 * s);
-        if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) press_hint(button);
+        if (over && left_click()) press_hint(button);
         hx += draw_button_mark(dl, {hx, hint_y}, s, key) + 8 * s;
         text(dl, 18 * s, {hx, hint_y + 2 * s}, over ? COL_TEXT : COL_DIM, what);
         hx += text_size(18 * s, what).x + 24 * s;
@@ -3260,7 +3280,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
     }
 
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const bool click = mouse_here && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const bool click = left_click();
     bool chosen = nav.accept;
     const float rows_top = a.y + 110 * s;
     const float row_h = std::min(62 * s, (hint_y - 8 * s - rows_top) / static_cast<float>(count));
@@ -3493,6 +3513,7 @@ void console_ui::render_paused_notice(imgui_emusyne_app &app) {
 
 void console_ui::render_in_game(imgui_emusyne_app &app) {
     if (!app.fsys) return;
+    follow_page();
     gp::set_menu_chord(true);
     // A machine that starts (from this interface's lists, the desktop's recent list or a command line)
     // shows how to open the menu for its first seconds.

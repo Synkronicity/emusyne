@@ -139,6 +139,11 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         const i32 button = verb == "click" ? ImGuiMouseButton_Left : ImGuiMouseButton_Right;
         io.AddMouseButtonEvent(button, true);
         mouse_up = button + 1;
+        SDL_Event press{};
+        press.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        press.button.button = verb == "click" ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
+        press.button.timestamp = SDL_GetTicksNS();
+        console.note_mouse(press);
     } else if (verb == "motion") {
         SDL_Event event{};
         event.type = SDL_EVENT_MOUSE_MOTION;

@@ -21,6 +21,7 @@ struct core_family_description;
 struct core_mode_description;
 struct jsm_core_option;
 struct ImDrawList;
+union SDL_Event;
 
 struct console_ui {
     bool active{};        // this interface alone; false: the full GUI over it
@@ -92,6 +93,7 @@ struct console_ui {
     // A UI script's controller button (ui_script.h: a b x y l1 r1 lt rt view menu r3 up down left right), read
     // as a controller's at the next frame. False for a name that is none of them.
     bool script_pad(std::string_view button);
+    void note_mouse(const SDL_Event &event);
 
     struct game_entry {
         std::string label;
@@ -166,6 +168,21 @@ private:
     bool settings_live{};                     // the settings of the running game, over it
     bool home_focused{};                      // under the full GUI: the screens had the keyboard's focus
     bool mouse_here{true};                    // the mouse is the screens' (not a full GUI window's over them)
+    // A left click acts on the page it was pressed over, once that page is on the screen: not a press made while
+    // the page loaded, nor the second of the double click that opened it.
+    struct page_id {
+        screen at{};
+        const core_family_description *family{};
+        bool maker{}, in_menu{};
+        int menu{};
+        bool operator==(const page_id &) const = default;
+    };
+    page_id page_shown;
+    u32 page_frames{};
+    u64 left_press_at{}, page_opened_by{}, page_on_at{}; // SDL's times
+    bool page_takes_clicks{};
+    void follow_page();
+    bool left_click() const;
     bool menu_open{};
     bool menu_asked{};                        // open_menu
     double strip_until{};                     // menu_strip shows until then
