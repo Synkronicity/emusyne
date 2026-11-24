@@ -266,6 +266,7 @@ uint alpha_test(){
 }
 // The generic pipelines bias by whatever the words hold, 0 where the samplers do it.
 bool biased(){return SPECIALIZED!=0u?(SPEC_ALPHA_TEST&0x200u)!=0u:true;}
+bool signed_blend(){return SPECIALIZED!=0u?(SPEC_ALPHA_TEST&0x400u)!=0u:true;}
 uint window_mode(){return SPECIALIZED!=0u?SPEC_WINDOW_MODE:sw(112u+(0));}
 float shader_float(uint i){return uintBitsToFloat(sw(80u+(i)));}
 // Each stage's input stage: stage 1 reads stage 0, stages 2 and 3 the stage
@@ -368,6 +369,8 @@ void texture_stage(uint st){
 #endif
 }
 
+vec4 signed_bytes(vec4 s){vec4 n=floor(s*255.0+0.5);return n-256.0*step(128.0,n);}
+
 #ifdef NVXX_READS_TARGET
 // SET_BLEND_FUNC_SFACTOR and _DFACTOR with GL's values; a factor for alpha takes a colour
 // factor's alpha. k is SET_BLEND_COLOR.
@@ -384,7 +387,9 @@ vec4 blend_factor(uint f,vec4 s,vec4 d,vec4 k){
         default:return vec4(1);
     }
 }
-// SET_BLEND_EQUATION: GL's add, subtracts, min and max. SET_COLOR_MASK: blue bit 0, green 8,
+// SET_BLEND_EQUATION: GL's add, subtracts, min and max, and FUNC_ADD_SIGNED (F005h) and
+// FUNC_REVERSE_SUBTRACT_SIGNED (F006h), which take the source's bytes as two's complement and no factors.
+// SET_COLOR_MASK: blue bit 0, green 8,
 // red 16, alpha 24.
 vec4 blend_pixel(vec4 s,vec4 d){
     uint control=sw(48u+(12)),mask=sw(48u+(13));
@@ -394,6 +399,7 @@ vec4 blend_pixel(vec4 s,vec4 d){
         vec4 k=unpack_argb(sw(48u+(14)));
         if(equation==0x8007u)b=min(s,d);
         else if(equation==0x8008u)b=max(s,d);
+        else if(equation>=0xf005u)b=clamp(d+(equation==0xf005u?1.0:-1.0)*signed_bytes(s)/255.0,0.0,1.0);
         else {
             vec4 x=s*blend_factor(factors&0xffffu,s,d,k),y=d*blend_factor(factors>>16,s,d,k);
             b=clamp(equation==0x800au?x-y:equation==0x800bu?y-x:x+y,0.0,1.0);
@@ -578,5 +584,8 @@ void main(){
     out_color=blend_pixel(clamp(color,0.0,1.0),target_texel);
 #else
     out_color=clamp(color,0.0,1.0);
+    // The signed blend equations through a blender: the positive bytes, then the negative ones' magnitudes.
+    if(signed_blend()&&(pc.flags&0x18000u)!=0u)
+        out_color=max((pc.flags&0x8000u)!=0u?signed_bytes(out_color):-signed_bytes(out_color),0.0)/255.0;
 #endif
 }

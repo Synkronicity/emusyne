@@ -178,6 +178,8 @@ bool clip_past_buffer(const NVxx::graphics::draw_capture_t &draw) {
     return as_float(draw.clip_min) < 0.f || as_float(draw.clip_max) > scale;
 }
 
+bool signed_equation(u32 value) { return value == 0xf005 || value == 0xf006; }
+
 VkBlendOp blend_op(u32 value) {
     switch (value) {
         case 0x8006: return VK_BLEND_OP_ADD;
@@ -1077,7 +1079,8 @@ NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_
     w[38] = state.params[7] & 7;
     w[39] = state.shader[4];
     w[40] = state.window[17];
-    w[41] = (state.params[8] ? 0x100 | (state.params[9] & 7) : 0) | (state.window[18] | state.window[19] ? 0x200 : 0);
+    w[41] = (state.params[8] ? 0x100 | (state.params[9] & 7) : 0) | (state.window[18] | state.window[19] ? 0x200 : 0) |
+            (state.params[12] >> 31 && signed_equation(state.params[12] & 0xffff) ? 0x400 : 0);
     w[42] = state.window[0];
     return fragment;
 }
@@ -2550,6 +2553,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vkCmdDrawIndexed(command_buffer, run.index_count, 1, run.first_index, 0, 0);
         run.command = nullptr;
     };
+    struct draw_pass {
+        NVxx::graphics::render_state_t rs;
+        u32 flags{};
+    };
+    std::array<draw_pass, 4> passes;
     if (shader_blends())
         for (size_t index = 0; index < commands.size(); ++index) {
             const auto *command = std::get_if<NVxx::graphics::draw_capture_t>(&commands[index]);
@@ -2781,16 +2789,36 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
+        passes[0] = {command.rs, 0};
+        if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
+        u32 pass_count = 1;
         // Kelvin rasterises each face in its own polygon mode and a pipeline has one.
-        std::array<NVxx::graphics::render_state_t, 2> passes{command.rs, command.rs};
-        const u32 pass_count = draw.assembly == topology::triangles && shows_both_faces(command.rs) &&
-                                       command.rs.front_polygon_mode != command.rs.back_polygon_mode ? 2 : 1;
-        if (pass_count == 2) {
-            passes[0].cull_enable = passes[1].cull_enable = 1;
-            passes[0].cull_face = 0x0405;
-            passes[1].cull_face = 0x0404;
+        const bool by_face = draw.assembly == topology::triangles && shows_both_faces(command.rs) &&
+                             command.rs.front_polygon_mode != command.rs.back_polygon_mode;
+        if (by_face) {
+            passes[1] = passes[0];
+            passes[0].rs.cull_enable = passes[1].rs.cull_enable = 1;
+            passes[0].rs.cull_face = 0x0405;
+            passes[1].rs.cull_face = 0x0404;
+            pass_count = 2;
         }
-        if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].depth_clamp = passes[1].depth_clamp = 2;
+        // A blender has no signed equation.
+        const bool signed_blend = command.rs.blend_enable && signed_equation(command.rs.blend_equation);
+        const bool by_sign = signed_blend && !shader_blends();
+        if (by_sign) {
+            const bool subtracts = command.rs.blend_equation == 0xf006;
+            for (u32 pass = 0; pass < pass_count; ++pass) {
+                draw_pass &positive = passes[pass], &negative = passes[pass_count + pass];
+                positive.rs.blend_sfactor = positive.rs.blend_dfactor = 1;
+                negative = positive;
+                positive.rs.blend_equation = subtracts ? 0x800b : 0x8006;
+                negative.rs.blend_equation = subtracts ? 0x8006 : 0x800b;
+                positive.flags |= 0x8000;
+                negative.flags |= 0x10000;
+                positive.rs.depth_mask = positive.rs.stencil_write_mask = 0;
+            }
+            pass_count *= 2;
+        }
         const bool alike = draw.assembly != topology::line_quads && pass_count == 1 && !command.count_zpass &&
                            blend == NVxx::target_blend::none && draw.element_base == ~0u &&
                            !work.sampled_targets.empty() && !(sampled & 0xf) && !reads_depth_texture(command);
@@ -2798,19 +2826,20 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const u32 parts = joins ? 1 : std::max(draw.part_count, 1u);
         for (u32 part = 0, first_index = draw.first_index; part < parts; ++part) {
             u32 index_count = parts > 1 ? batch.parts[draw.first_part + part] : draw.index_count;
-            if (!one_face) {
-                passes[0].cull_face = command.parts[part].cull_face;
-                while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].cull_face)
+            if (!one_face && !by_face) {
+                for (u32 pass = 0; pass < pass_count; ++pass) passes[pass].rs.cull_face = command.parts[part].cull_face;
+                while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].rs.cull_face)
                     index_count += batch.parts[draw.first_part + ++part];
             }
             const bool counts = command.count_zpass && next_query + eye_layers() <= occlusion_capacity;
             bool counting = false;
             for (u32 pass = 0; pass < pass_count; ++pass) {
                 bool reads = false;
-                VkPipeline pipeline = get_pipeline(passes[pass], draw.assembly, &fragment, blend, &reads, !target->pixel_read);
+                VkPipeline pipeline = get_pipeline(passes[pass].rs, draw.assembly, &fragment, blend, &reads,
+                                                   !target->pixel_read && !signed_blend);
                 if (!pipeline || !descriptor) continue;
                 begin_pass(target);
-                if (counts && !counting) {
+                if (counts && !counting && !(passes[pass].flags & 0x8000)) {
                     vkCmdBeginQuery(command_buffer, occlusion_pool, next_query,
                                     ctx->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                     counting = true;
@@ -2827,8 +2856,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                     in_pass.pipeline = pipeline;
                 }
-                set_raster_state(command_buffer, passes[pass], draw.assembly, blend);
-                const colour_write writing = reads ? writing_of(passes[pass], blend) : colour_write::written;
+                set_raster_state(command_buffer, passes[pass].rs, draw.assembly, blend);
+                const colour_write writing = reads ? writing_of(passes[pass].rs, blend) : colour_write::written;
                 if (reads) {
                     const VkDescriptorSet pixel = pixel_set_of(*target);
                     if (!pixel) continue;
@@ -2843,7 +2872,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                                (command.surface_state.format >> 4) & 0xf,
                                draw.assembly == topology::line_quads || draw.element_base != ~0u ? draw.vertex_base : 0,
                                draw.element_base};
-                set_depth(push, command, passes[pass], command_buffer);
+                set_depth(push, command, passes[pass].rs, command_buffer);
+                push.flags |= passes[pass].flags;
                 // Points: SET_POINT_SIZE in eighths of a pixel; a point sprite's texture coordinate 3
                 // runs across it.
                 push.point_size = std::max(1.f, static_cast<f32>(command.raster.point_size) / 8.f * static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one));
