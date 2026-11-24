@@ -134,7 +134,9 @@ struct NVxx_renderer {
         std::array<f32, 4> position{}, diffuse{}, specular{}, fog{};
         std::array<std::array<f32, 4>, 4> tex{};
     };
-    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record);
+    // fog: oFog of a program that does not write it.
+    static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f);
+    void set_fog_carry(f32 fog) { fog_carry = fog; }
 
     void publish_reports_to(NVxx::report_ring *ring) { reports = ring; }
 
@@ -459,7 +461,9 @@ private:
         std::vector<u32> index_elements, expected;
         u32 vertices{};
         std::unordered_map<const void *, u32> constants_at, fixed_at;
+        std::map<std::pair<const void *, u32>, u32> fixed_carrying;
         std::map<std::pair<const void *, u32>, std::pair<u32, u32>> program_at;
+        std::unordered_set<u32> fog_programs; // the first words of those that write oFog.x
         void clear();
     };
     std::pair<u32, u32> decode_program(const NVxx::VSH::program_words &words, u32 start);
@@ -474,6 +478,12 @@ private:
     std::map<std::vector<u32>, VkPipeline> specialized_transforms{};
     void transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set);
     void compare_vertices(const std::vector<prepared_draw> &draws);
+    // The vertex unit's oFog, kept between vertices, draws and frames: a program that does not write it gives
+    // its vertices what the last one to write it did. fog_writer is the batch's last draw whose program does,
+    // its last vertex run only when a draw wants the value.
+    f32 carried_fog();
+    const NVxx::graphics::draw_capture_t *fog_writer{};
+    f32 fog_carry{};
     vertex_batch batch;
     host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
         transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,

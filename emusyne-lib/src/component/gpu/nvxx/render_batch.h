@@ -52,6 +52,7 @@ struct render_batch {
     void give_back_raw(std::vector<std::vector<u8>> &raw, std::vector<std::vector<u32>> &raw_indices, bool draws);
     std::vector<graphics::render_command> commands;
     bool debug{};
+    f32 fog_carry{}; // oFog as the batches before left it (NVxx_renderer::carried_fog)
     std::shared_ptr<command_spares> spares;
     struct overlay_source {
         graphics::surface_t state;

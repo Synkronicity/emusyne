@@ -165,6 +165,7 @@ void NVxx_inspector::draw(const NVxx_inspect_frame &frame, const options *chosen
     for (const auto &kept : frame.batches) {
         const NVxx::render_batch &work = *kept.work;
         NVxx::render_batch batch;
+        if (!kept.first) renderer.set_fog_carry(work.fog_carry);
         if (first)
             for (const auto &[key, bytes] : frame.textures)
                 if (bytes) batch.textures.push_back({key, *bytes});

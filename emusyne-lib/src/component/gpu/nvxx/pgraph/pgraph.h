@@ -335,6 +335,9 @@ struct raw_layout {
     std::vector<u32> vertex_of;
 };
 void lay_out_records(graphics::draw_capture_t &draw, raw_layout &layout);
+// The attributes a laid out draw's arrays supply for a record, decoded; the others as they are in `attributes`.
+void decode_record(const graphics::draw_capture_t &draw, const raw_layout &layout, u32 record,
+                   std::array<std::array<f32, 4>, 16> &attributes);
 inline const graphics::surface_t &command_surface(const graphics::render_command &command) {
     return std::visit([](const auto &c) -> const graphics::surface_t & { return c.surface_state; }, command);
 }

@@ -2364,6 +2364,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     const auto &commands = work.commands;
     if (commands.empty()) return;
     batch.clear();
+    work.fog_carry = fog_carry;
     for (const auto &command : commands)
         if (const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command))
             draw_command->input_record = draw_command->elements_at = ~0u;
@@ -2422,6 +2423,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (index_check) prepare_all.template operator()<false, true>();
         else prepare_all.template operator()<false, false>();
     }
+    carried_fog(); // the last writer's data goes with this batch
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
     if (raw_batch) work.give_back_raw();

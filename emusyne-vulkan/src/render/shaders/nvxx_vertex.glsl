@@ -42,7 +42,7 @@ struct FixedState {
     uvec4 texture_matrix_enable;
     vec4 texture_matrix[16];
     uvec4 fog;
-    vec4 fog_coefficients;
+    vec4 fog_coefficients; // w: oFog of a program that does not write it
     vec4 fog_plane;    // SET_FOG_PLANE: the planar fog's distance is its value at the eye-space position
 };
 layout(set=1,binding=4) readonly buffer FixedStates { FixedState fixed_states[]; };

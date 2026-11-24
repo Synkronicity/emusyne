@@ -28,12 +28,13 @@ vec4 nvxx_input(uint state, uint base, uint a) {
 // Indexing a vector by a variable can put it in the thread's slow private memory.
 float nvxx_component(vec4 s, uint i) { return i == 0u ? s.x : i == 1u ? s.y : i == 2u ? s.z : s.w; }
 
-// The program's outputs, reset to (0,0,0,1).
+// The program's outputs, reset to (0,0,0,1), but for oFog, which keeps what a program before left in it.
 vec4 o_pos, o_d0, o_d1, o_fog, o_pts, o_t0, o_t1, o_t2, o_t3;
 float a0;
-void nvxx_reset() {
+void nvxx_reset(uint state) {
     o_pos = vec4(0.0, 0.0, 0.0, 1.0);
     o_d0 = o_pos; o_d1 = o_pos; o_fog = o_pos; o_pts = o_pos; o_t0 = o_pos; o_t1 = o_pos; o_t2 = o_pos; o_t3 = o_pos;
+    o_fog.x = fixed_states[vertex_states[state].control.w].fog_coefficients.w;
     a0 = 0.0;
 }
 
@@ -158,7 +159,7 @@ void nvxx_program(uint state, uint base, uint lane, uint out_at) {
     const uint first = vertex_states[state].control.y, count = vertex_states[state].record.w;
     const uint constants = vertex_states[state].control.z;
     for (uint i = 0u; i < 16u; ++i) temps[i * lanes + lane] = vec4(0.0);
-    nvxx_reset();
+    nvxx_reset(state);
     for (uint at = first; at < first + count * 2u; at += 2u) {
         const uvec4 op = program_ops[at], target = program_ops[at + 1u];
         const vec4 a = nvxx_operand(op.y, op, target, state, base, constants, nvxx_temporary(op.y, lane));
@@ -244,7 +245,7 @@ void nvxx_slot(uvec4 op, uvec4 target, uint state, uint base, uint constants) {
 void nvxx_specialized(uint state, uint base, uint out_at) {
     const uint constants = vertex_states[state].control.z;
     for (uint i = 0u; i < 16u; ++i) spec_r[i] = vec4(0.0);
-    nvxx_reset();
+    nvxx_reset(state);
     SPEC_RUN(0) SPEC_RUN(1) SPEC_RUN(2) SPEC_RUN(3) SPEC_RUN(4) SPEC_RUN(5) SPEC_RUN(6) SPEC_RUN(7)
     SPEC_RUN(8) SPEC_RUN(9) SPEC_RUN(10) SPEC_RUN(11) SPEC_RUN(12) SPEC_RUN(13) SPEC_RUN(14) SPEC_RUN(15)
 #if NVXX_SPEC_SLOTS > 16

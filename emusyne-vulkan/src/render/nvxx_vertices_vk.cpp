@@ -15,7 +15,7 @@
 #include "vma/vk_mem_alloc.h"
 
 NVxx_renderer::vertex NVxx_renderer::transform_vertex(
-    const NVxx::graphics::draw_capture_t &draw, u32 record) {
+    const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog) {
     vertex output{};
     if (draw.execution_mode == 0) {
         std::array<std::array<f32, 4>, 16> attributes{};
@@ -36,6 +36,7 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     for (u32 attribute = 0; attribute < 16; ++attribute)
         vsh.v[attribute] = draw.attribute(attribute, record);
     for (auto &value : vsh.o) value = {0, 0, 0, 1};
+    vsh.o[5][0] = fog;
     vsh.run(*draw.program, draw.prog_start);
     output.position = vsh.o[0]; output.diffuse = vsh.o[3];
     output.specular = vsh.o[4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
@@ -53,7 +54,7 @@ void NVxx_renderer::vertex_batch::clear() {
     grouping.clear();
     indices.clear(); segments.clear(); element_records.clear(); parts.clear();
     vertices = 0;
-    program_at.clear(); constants_at.clear(); fixed_at.clear();
+    program_at.clear(); constants_at.clear(); fixed_at.clear(); fixed_carrying.clear(); fog_programs.clear();
 }
 
 // The fields the XF encoding spreads over an instruction's dwords 1-3.
@@ -82,6 +83,7 @@ std::pair<u32, u32> NVxx_renderer::decode_program(const NVxx::VSH::program_words
         batch.programs.push_back({constant | input << 8,
                                   out_mac | out_r << 4 | out_ilu << 8 | ilu_r << 12 | out_o << 16 | (out_address & 0xf) << 20,
                                   0, 0});
+        if ((d3 >> 11 & 1) && (out_o & 8) && (out_address & 0xf) == 5) batch.fog_programs.insert(first);
         if (final) break;
     }
     return {first, (static_cast<u32>(batch.programs.size()) - first) / 2};
@@ -349,8 +351,15 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         if (const auto found = batch.program_at.find(key); found != batch.program_at.end()) program = found->second;
         else batch.program_at.emplace(key, program = decode_program(*draw.program, draw.prog_start));
     }
+    const bool writes_fog = draw.execution_mode != 0 && batch.fog_programs.contains(program.first);
+    const f32 fog = draw.execution_mode != 0 && !writes_fog && draw.fixed_function->fog_enable ? carried_fog() : 0.f;
     // The fixed-function state: the whole stage without a program, and the fog unit with one.
-    if (const auto found = batch.fixed_at.find(draw.fixed_function.get()); found != batch.fixed_at.end()) {
+    if (fog != 0.f) {
+        const auto [found, added] = batch.fixed_carrying.try_emplace({draw.fixed_function.get(), std::bit_cast<u32>(fog)},
+                                                                     static_cast<u32>(batch.fixed.size()));
+        fixed = found->second;
+        if (added) batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function)), batch.fixed.back().fog_coefficients[3] = fog;
+    } else if (const auto found = batch.fixed_at.find(draw.fixed_function.get()); found != batch.fixed_at.end()) {
         fixed = found->second;
     } else {
         fixed = static_cast<u32>(batch.fixed.size());
@@ -395,7 +404,28 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         }
     }
     batch.vertices += records;
+    if (writes_fog) fog_writer = &draw;
     return true;
+}
+
+f32 NVxx_renderer::carried_fog() {
+    if (!fog_writer) return fog_carry;
+    const NVxx::graphics::draw_capture_t &draw = *std::exchange(fog_writer, nullptr);
+    const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
+    const u32 record = draw.record(draw.count - 1);
+    NVxx::VSH::core vsh{};
+    for (u32 i = 0; i < 192; ++i)
+        for (u32 component = 0; component < 4; ++component)
+            std::memcpy(&vsh.c[i][component], &(*draw.constants)[i * 4 + component], 4);
+    vsh.v = draw.constant;
+    if (inputs.raw_portion != ~0u) NVxx::decode_record(inputs, batch.raw, record, vsh.v);
+    else for (u32 a = 0; a < 16; ++a)
+        if (draw.slot[a] >= 0)
+            vsh.v[a] = batch.inputs[inputs.input_record + static_cast<size_t>(record) * draw.stride + static_cast<u32>(draw.slot[a])];
+    for (auto &value : vsh.o) value = {0, 0, 0, 1};
+    vsh.o[5][0] = fog_carry;
+    vsh.run(*draw.program, draw.prog_start);
+    return fog_carry = std::isfinite(vsh.o[5][0]) ? vsh.o[5][0] : 0.f;
 }
 
 template bool NVxx_renderer::prepare_vertices<false, false>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
@@ -608,7 +638,7 @@ void NVxx_renderer::compare_vertices(const std::vector<prepared_draw> &draws) {
         const NVxx::graphics::draw_capture_t &command = *draws[d].command;
         programs += command.execution_mode != 0;
         for (u32 i = 0, out = draws[d].vertex_base * vertex_outputs; i < command.records; ++i, out += vertex_outputs) {
-            const vertex cpu = transform_vertex(command, i);
+            const vertex cpu = transform_vertex(command, i, batch.fixed[batch.states[draws[d].vertex_state].control[3]].fog_coefficients[3]);
             const std::array<f32, 4> *expected[8] = {&cpu.position, &cpu.diffuse, &cpu.specular, &cpu.fog,
                                                        &cpu.tex[0], &cpu.tex[1], &cpu.tex[2], &cpu.tex[3]};
             ++vertices;

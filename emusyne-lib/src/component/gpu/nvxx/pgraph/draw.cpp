@@ -498,6 +498,24 @@ void lay_out_records(graphics::draw_capture_t &capture, raw_layout &layout) {
     capture.raw_portions = static_cast<u32>(layout.portions.size()) - capture.raw_portion;
 }
 
+void decode_record(const graphics::draw_capture_t &draw, const raw_layout &layout, u32 record,
+                   std::array<std::array<f32, 4>, 16> &attributes) {
+    for (u32 p = draw.raw_portion; p < draw.raw_portion + draw.raw_portions; ++p) {
+        const raw_portion &portion = layout.portions[p];
+        if (record < portion.first_record || record - portion.first_record >= portion.records) continue;
+        const u32 within = record - portion.first_record;
+        const size_t index = portion.map != ~0u ? layout.vertex_of[portion.map + within] : portion.vertex_first + within;
+        for (u32 a = 0; a < 16; ++a) {
+            if (draw.slot[a] < 0) continue;
+            const u32 format = draw.raw_format[a], type = format & 0xf, size = (format >> 4) & 0xf, stride = (format >> 8) & 0xffffff;
+            const u8 *const bytes = draw.raw.data() + portion.bytes_at + (*portion.at)[a] + index * stride;
+            attributes[a] = {0, 0, 0, 1};
+            decode_attribute(type, size, 1, &attributes[a], 1, [&](u32) { return bytes; });
+        }
+        return;
+    }
+}
+
 void core::gather_array_attributes_now(graphics::draw_capture_t &capture, u32 count, u32 first, const u32 *elements) {
     std::array<bool, 16> supplied{};
     for (u32 a = 0; a < 16; ++a) supplied[a] = ((pgraph.vertex_arrays[a].format >> 4) & 0xf) != 0;
