@@ -671,11 +671,18 @@ template<class Check> void dsp_execution_tests(Check check) {
     k->reset();load({0x060280,6,0x060380,5,0x000000,store_a,0x000000});
     check(run(17) && s.pc==7 && s.r[0]==6 && !(s.sr&0x8000) && !s.sp,"nested DO loops");
     // A call as a loop's last instruction (restricted; The Thing's effects image ends a DOR #4 with
-    // a BSR): the pass ends at the return to LA + 1, so the loop runs its count and leaves cleanly.
+    // a BSR): the loop steps before the return address is stacked, as on a console, where the four
+    // calls see LC 3, 2, 1 and the outer LC, and SP 3, 3, 3 and 1.
     // DO #4 with LA at the BSR's second word; the subroutine stores A through R0 and returns.
     const std::initializer_list<u32> call_at_end{0x060480,3,0x0d1080,3,0x0c0004,store_a,0x00000c};
-    k->reset();load(call_at_end);
-    check(run(13) && s.pc==4 && s.r[0]==4 && !(s.sr&0x8000) && !s.sp,"a call at the end of a DO loop returns into the loop");
+    k->reset();load(call_at_end);s.lc=0xab12;s.la=0xcd34;
+    bool calls_agree=run(1);
+    for(u32 pass=1;pass<=4 && calls_agree;++pass) {
+        calls_agree=run(1) && s.pc==5 && s.lc==(pass<4?4-pass:0xab12u) && s.la==(pass<4?3u:0xcd34u) && s.sp==(pass<4?3u:1u) &&
+                    bool(s.sr&0x8000)==(pass<4) && s.stack[s.sp].ssh==(pass<4?2u:4u);
+        calls_agree=calls_agree && run(2) && s.pc==(pass<4?2u:4u);
+    }
+    check(calls_agree && s.r[0]==4 && !s.sp,"a call at the end of a DO loop steps the loop, then stacks where it goes next");
     {
         auto jd=std::make_unique<DSP>();DSP56300::JIT::enable(*jd,true,false);
         for(u32 at=0;u32 w:call_at_end)jd->program[at++]=w;
@@ -683,6 +690,27 @@ template<class Check> void dsp_execution_tests(Check check) {
         for(u32 pass=0;pass<8 && ran;++pass)ran=jd->run(64,executed);
         check(ran && jd->cpu.pc==4 && jd->cpu.r[0]==4 && !(jd->cpu.sr&0x8000) && !jd->cpu.sp && !jd->jit->mismatches,
               "the recompiler agrees on a call at the end of a DO loop");
+        // The same with a one-word BSR at LA, with a JSSET whose bit is set, and with a BSR to the word
+        // after LA, which does not step the loop a second time (the subroutine is also where the loop
+        // ends, so it runs once more and returns to the caller's 8).
+        const auto agrees=[&](std::initializer_list<u32> program,u32 calls,u32 caller) {
+            auto a=std::make_unique<DSP>(),b=std::make_unique<DSP>();
+            DSP56300::JIT::enable(*a,true,false);
+            for(auto *d:{a.get(),b.get()}) {
+                u32 at=0;
+                for(u32 w:program)d->program[at++]=w;
+                d->x[0x20]=1;d->cpu.lc=0xab12;d->cpu.la=0xcd34;
+                if(caller){d->cpu.sp=d->cpu.sc=1;d->cpu.stack[1]={caller,d->cpu.sr};}
+            }
+            u64 ignored=0;
+            for(u32 pass=0;pass<8;++pass)if(!a->run(64,ignored))return false;
+            for(u32 i=0;i<400;++i)if(!b->execute_one())return false;
+            for(auto *d:{a.get(),b.get()})if(d->cpu.r[0]!=calls || d->cpu.lc!=0xab12 || d->cpu.la!=0xcd34 || d->cpu.sp || (d->cpu.sr&0x8000))return false;
+            return !a->jit->mismatches;
+        };
+        check(agrees({0x060480,2,0x050803,0x0c0003,0x000000,store_a,0x00000c},4,0),"a one-word BSR at LA");
+        check(agrees({0x060480,3,0x0b20a0,5,0x0c0004,store_a,0x00000c},4,0),"a JSSET at LA");
+        check(agrees({0x060480,3,0x0d1080,2,store_a,0x00000c,0x000000,0x000000,0x0c0008},5,8),"a BSR at LA to the word after it");
     }
     k->reset();load({0x000203,4,0x200040,0x200055,0x00021a});s.data[0]=1;s.data[2]=3;
     check(run(10) && s.pc==5 && s.accumulator[0]==0x03000000ull && !(s.sr&0x18000) && !s.sp && !s.lc,"DO FOREVER ends by BRKcc");

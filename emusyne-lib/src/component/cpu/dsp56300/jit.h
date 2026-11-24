@@ -177,7 +177,6 @@ u64 dsp56300_jit_push(core *dsp, u64 ssh, u64 ssl, u64 word);
 u64 dsp56300_jit_read_register(core *dsp, u64 code, u64 word);
 u64 dsp56300_jit_write_register(core *dsp, u64 code, u64 value, u64 word);
 u64 dsp56300_jit_loop_step(core *dsp, u64 fall_through, u64 word);
-u64 dsp56300_jit_return_step(core *dsp, u64 next, u64 word);
 u64 dsp56300_jit_pull(core *dsp, u64 word);
 // RTI: PC and SR come back from the stack
 u64 dsp56300_jit_rti(core *dsp, u64 word);

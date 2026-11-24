@@ -116,10 +116,6 @@ struct instruction {
     transfer moves[2]{};
 };
 std::string disassemble(const instruction &ins, u32 pc);
-// A subroutine call as a DO loop's last instruction is a restricted sequence, DSP56300 Family
-// Manual appendix A: no JSR, BSR or two-word instruction at LA; such a call "decrements LC twice".
-// Retail code has one: The Thing's effects image ends a DOR #4 with a BSR (P:769-76A).
-void note_call_at_loop_end();
 std::shared_ptr<const std::array<u32, 0x800>> computed_y_rom();
 struct core {
     explicit core(kind model = kind::general) : model(model) {}
@@ -224,6 +220,10 @@ struct core {
     void report_illegal() const;
     // Ends the innermost hardware loop: LF and FV, then LA and LC, come back from the stack.
     bool end_loop(fault &why);
+    // The hardware loop's step, when `next` is the word after the active loop's LA: DO FOREVER counts
+    // LC down untested and goes to the loop's top, LC = 1 ends the loop, and any other count goes to
+    // the top with LC one lower.
+    bool loop_step(u32 &next, fault &why);
     bool push_entry(u32 ssh, u32 ssl, fault &why);
     bool pull_entry(u32 &ssh, u32 &ssl, fault &why);
     // RTI: PC and SR from the stack.
@@ -237,7 +237,8 @@ struct core {
     bool decode(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
     bool decode_parallel(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
     static bool parallel_destinations_legal(const instruction &ins);
-    bool execute(const instruction &ins, u32 pc, u32 &next, fault &why);
+    // `stepped`: a call at the end of a loop took the loop's step.
+    bool execute(const instruction &ins, u32 pc, u32 &next, bool &stepped, fault &why);
     bool read_program(u32 address, u32 &value) const;
     static thread_local const std::array<u32, 0x1000> *program_view;
     bool read_data(bool y_space, u32 address, u32 &value) const;

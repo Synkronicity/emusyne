@@ -669,31 +669,14 @@ u64 dsp56300_jit_write_register(core *dsp, u64 code, u64 value, u64 word) {
 
 u64 dsp56300_jit_loop_step(core *dsp, u64 fall_through, u64 word) {
     count_helper(dsp, 5);
-    auto &cpu = dsp->cpu;
     u32 next = static_cast<u32>(fall_through) & 0xffffff;
-    if ((cpu.sr & sr_lf) && !cpu.repeat_left && next == ((cpu.la + 1) & 0xffffff)) {
-        const u32 lc_mask = (cpu.sr & (1u << 13)) ? 0xffff : 0xffffff; // SC: 16-bit LC
-        if (cpu.sr & sr_fv) {
-            cpu.lc = (cpu.lc - 1) & lc_mask;
-            next = cpu.stack[cpu.sp & 15].ssh;
-        } else if ((cpu.lc & lc_mask) == 1) {
-            core::fault why = core::fault::none;
-            if (!dsp->end_loop(why)) {
-                cpu.stopped = why;
-                cpu.fault_word = static_cast<u32>(word) & 0xffffff;
-                return helper_stopped << 32;
-            }
-        } else {
-            cpu.lc = (cpu.lc - 1) & lc_mask;
-            next = cpu.stack[cpu.sp & 15].ssh;
-        }
+    core::fault why = core::fault::none;
+    if (!dsp->cpu.repeat_left && !dsp->loop_step(next, why)) {
+        dsp->cpu.stopped = why;
+        dsp->cpu.fault_word = static_cast<u32>(word) & 0xffffff;
+        return helper_stopped << 32;
     }
     return next & 0xffffff;
-}
-
-u64 dsp56300_jit_return_step(core *dsp, u64 next, u64 word) {
-    note_call_at_loop_end();
-    return dsp56300_jit_loop_step(dsp, next, word);
 }
 
 u64 dsp56300_jit_pull(core *dsp, u64 word) {

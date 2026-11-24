@@ -231,6 +231,9 @@ struct former {
         return loop ? loop->last : ext_la;
     }
 
+    // `next_pc` is the word after the active loop's LA.
+    bool past_loop(u32 context_index, u32 next_pc) const { return in_loop(context_index) && next_pc == ((la_of(context_index) + 1) & 0xffffff); }
+
     u32 sr_high(u32 context_index) const {
         const u32 mode = contexts[context_index].mode;
         const frame *loop = loop_of(context_index);
@@ -267,7 +270,7 @@ struct former {
         node &n = nodes[index];
         if (n.ctx_after == dynamic_context) return;
         const u32 next_pc = (n.pc + n.ins.words) & 0xffffff, c = n.ctx_after;
-        if (in_loop(c) && next_pc == ((la_of(c) + 1) & 0xffffff)) {
+        if (past_loop(c, next_pc)) {
             if (top_call(c)) return;
             if (contexts[c].frames.empty()) {
                 if (ext_top) edge(nodes[index], find(ext_top, c));
@@ -422,8 +425,7 @@ struct former {
                 return;
             }
             case op::rts:
-                if (top_call(n.ctx) && contexts[n.ctx].frames.back().top != next_pc &&
-                   !(in_loop(n.ctx) && contexts[n.ctx].frames.back().top == ((la_of(n.ctx) + 1) & 0xffffff))) {
+                if (top_call(n.ctx) && contexts[n.ctx].frames.back().top != next_pc) {
                     const u32 back = contexts[n.ctx].frames.back().top, outer = pop(n.ctx);
                     nodes[index].return_pc = back;
                     nodes[index].return_ctx = outer;
@@ -433,7 +435,7 @@ struct former {
             case op::rti:
                 return;
             case op::jump: case op::branch:
-                if (is_call(ins) && !ins.a && follow_calls() && !req.vector && !(req.key.omr_bits & (1u << 20)) &&
+                if (is_call(ins) && !ins.a && follow_calls() && !req.vector && !(req.key.omr_bits & (1u << 20)) && !past_loop(n.ctx, next_pc) &&
                    count(n.ctx, true) < max_calls && target(ins.kind == op::branch) != next_pc) {
                     context callee = contexts[n.ctx];
                     callee.frames.push_back({next_pc, 0, false, true});
@@ -523,7 +525,7 @@ struct emitter {
     MIR_reg_t ex_pc{}, ex_left{}, ex_reason{}, ex_slot{};
     MIR_label_t exit_label{};
     u32 temps{};
-    MIR_item_t proto_read{}, proto_write{}, proto_end{}, proto_spin{}, proto_push{}, proto_rreg{}, proto_wreg{}, proto_step{}, imp_rstep{},
+    MIR_item_t proto_read{}, proto_write{}, proto_end{}, proto_spin{}, proto_push{}, proto_rreg{}, proto_wreg{}, proto_step{},
                proto_reset{}, proto_pull{}, proto_pread{}, proto_pwrite{}, proto_rti{}, proto_rdata{}, proto_wdata{};
     MIR_item_t imp_read{}, imp_write{}, imp_end{}, imp_spin{}, imp_push{}, imp_rreg{}, imp_wreg{}, imp_step{}, imp_reset{},
                imp_pull{}, imp_pread{}, imp_pwrite{}, imp_rti{}, imp_rdata{}, imp_wdata{};
@@ -3165,7 +3167,7 @@ struct emitter {
             return;
         }
         const u32 c = n.ctx_after;
-        if (!(flow.in_loop(c) && next_pc == ((flow.la_of(c) + 1) & 0xffffff))) {
+        if (!flow.past_loop(c, next_pc)) {
             go(next_pc, c, leave);
             return;
         }
@@ -3648,8 +3650,11 @@ struct emitter {
         const MIR_label_t not_taken = label();
         flush();
         branch_if_zero(not_taken, reg_op(bit));
-        if (ins.flags & 2) push_return_address(n);
-        leave_for(n, mov(int_op(target)));
+        if ((ins.flags & 2) && flow.past_loop(n.ctx, (n.pc + ins.words) & 0xffffff)) call_from_loop_end(n, mov(int_op(target)));
+        else {
+            if (ins.flags & 2) push_return_address(n);
+            leave_for(n, mov(int_op(target)));
+        }
         place(not_taken);
         leave_after_instruction(n);
     }
@@ -3684,6 +3689,20 @@ struct emitter {
         branch(MIR_BEQ, exit_to(n.pc, static_cast<i64>(cur_len - cur_index), exit::stopped), reg_op(status), int_op(static_cast<i64>(helper_stopped)));
         const MIR_reg_t next = compute(MIR_AND, reg_op(res), int_op(0xffffff));
         jmp(exit_to_reg(next, after_adjust(), exit::next));
+        deferred.back().why = exit_why::step;
+    }
+
+    // A call whose last word is at LA: the loop steps, then the call stacks where the loop goes next.
+    void call_from_loop_end(const node &n, MIR_reg_t target) {
+        if (loop_active) loop_broken = true;
+        flush();
+        const MIR_reg_t res = temp();
+        append(MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_step), MIR_new_ref_op(ctx, imp_step), reg_op(res), reg_op(p_dsp), int_op((n.pc + n.ins.words) & 0xffffff),
+                                 int_op(current_word())));
+        const MIR_reg_t status = compute(MIR_URSH, reg_op(res), int_op(32));
+        branch(MIR_BEQ, exit_to(n.pc, static_cast<i64>(cur_len - cur_index), exit::stopped), reg_op(status), int_op(static_cast<i64>(helper_stopped)));
+        push_call(reg_op(compute(MIR_AND, reg_op(res), int_op(0xffffff))), reg_op(current_sr()));
+        jmp(exit_to_reg(target, after_adjust(), exit::next));
         deferred.back().why = exit_why::step;
     }
 
@@ -3849,23 +3868,7 @@ struct emitter {
                 go(n.return_pc, n.return_ctx, false);
                 return;
             }
-            const MIR_reg_t next = pull_return();
-            // A return to LA + 1 while a loop runs ends that loop's pass.
-            flush();
-            const MIR_label_t plain = label();
-            const MIR_reg_t lf = compute(MIR_AND, reg_op(mov(mem32(o_sr))), int_op(sr_lf));
-            branch(MIR_BEQ, plain, reg_op(lf), int_op(0));
-            const MIR_reg_t end = mov(mem32(o_la));
-            emit(MIR_ADD, reg_op(end), reg_op(end), int_op(1));
-            emit(MIR_AND, reg_op(end), reg_op(end), int_op(0xffffff));
-            branch(MIR_BNE, plain, reg_op(next), reg_op(end));
-            const MIR_reg_t res = temp();
-            append(MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_step), MIR_new_ref_op(ctx, imp_rstep), reg_op(res), reg_op(p_dsp), reg_op(next), int_op(current_word())));
-            const MIR_reg_t status = compute(MIR_URSH, reg_op(res), int_op(32));
-            branch(MIR_BEQ, exit_to(n.pc, static_cast<i64>(cur_len - cur_index), exit::stopped), reg_op(status), int_op(static_cast<i64>(helper_stopped)));
-            jmp(exit_to_reg(compute(MIR_AND, reg_op(res), int_op(0xffffff)), after_adjust(), exit::next));
-            place(plain);
-            leave_for(n, next, true);
+            leave_for(n, pull_return(), true);
             return;
         }
         if (ins.kind == op::rti) {
@@ -3897,9 +3900,12 @@ struct emitter {
                 not_taken = label();
                 branch_if_zero(not_taken, reg_op(taken));
             }
-            push_return_address(n, ins.kind != op::bit_branch && !ins.a);
-            if (n.callee_ctx != ~0u) go(target_pc, n.callee_ctx, false);
-            else leave_for(n, target_reg ? target_reg : mov(int_op(target_pc)), true);
+            if (!vector_words && flow.past_loop(n.ctx, next_pc)) call_from_loop_end(n, target_reg ? target_reg : mov(int_op(target_pc)));
+            else {
+                push_return_address(n, ins.kind != op::bit_branch && !ins.a);
+                if (n.callee_ctx != ~0u) go(target_pc, n.callee_ctx, false);
+                else leave_for(n, target_reg ? target_reg : mov(int_op(target_pc)), true);
+            }
             if (not_taken) {
                 place(not_taken);
                 fall_through(false);
@@ -4048,7 +4054,7 @@ struct emitter {
             for (u32 i : b.nodes) {
                 const node &n = nodes[i];
                 const instruction &ins = n.ins;
-                if (flow.in_loop(n.ctx) && ((n.pc + ins.words) & 0xffffff) == ((flow.la_of(n.ctx) + 1) & 0xffffff)) return false;
+                if (flow.past_loop(n.ctx, (n.pc + ins.words) & 0xffffff)) return false;
                 if (ins.kind == op::nop) continue;
                 if (ins.kind != op::bit_branch || is_call(ins) || ins.at.mode != operand::absolute || ins.c != 0 ||
                    !is_peripheral(ins.at.value & 0xffffff) || !peripheral_readable(dsp.model, ins.at.value & 0xffffff)) return false;
@@ -4214,7 +4220,6 @@ struct emitter {
         imp_rreg = MIR_new_import(ctx, "dsp56300_jit_read_register");
         imp_wreg = MIR_new_import(ctx, "dsp56300_jit_write_register");
         imp_step = MIR_new_import(ctx, "dsp56300_jit_loop_step");
-        imp_rstep = MIR_new_import(ctx, "dsp56300_jit_return_step");
         imp_reset = MIR_new_import(ctx, "dsp56300_jit_reset_peripherals");
         imp_pull = MIR_new_import(ctx, "dsp56300_jit_pull");
         imp_rti = MIR_new_import(ctx, "dsp56300_jit_rti");
@@ -4486,7 +4491,6 @@ struct emitter {
         MIR_load_external(ctx, "dsp56300_jit_read_register", reinterpret_cast<void *>(&dsp56300_jit_read_register));
         MIR_load_external(ctx, "dsp56300_jit_write_register", reinterpret_cast<void *>(&dsp56300_jit_write_register));
         MIR_load_external(ctx, "dsp56300_jit_loop_step", reinterpret_cast<void *>(&dsp56300_jit_loop_step));
-        MIR_load_external(ctx, "dsp56300_jit_return_step", reinterpret_cast<void *>(&dsp56300_jit_return_step));
         MIR_load_external(ctx, "dsp56300_jit_reset_peripherals", reinterpret_cast<void *>(&dsp56300_jit_reset_peripherals));
         MIR_load_external(ctx, "dsp56300_jit_pull", reinterpret_cast<void *>(&dsp56300_jit_pull));
         MIR_load_external(ctx, "dsp56300_jit_rti", reinterpret_cast<void *>(&dsp56300_jit_rti));

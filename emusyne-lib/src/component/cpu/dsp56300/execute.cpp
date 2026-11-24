@@ -1,7 +1,5 @@
 #include "dsp56300.h"
 #include "jit.h"
-#include "helpers/report_unmodelled.h"
-#include <atomic>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -380,7 +378,17 @@ struct engine {
     // A subroutine call stacks its return address and SR. Among a fast interrupt's words it forms
     // the long interrupt (2.3.2.5): the interrupted program's PC and SR are stacked, LF, the
     // scaling bits and SA clear, and the mask rises to these exceptions' level 3.
-    bool call(u32 return_pc, u32 target, u32 &next) {
+    //
+    // A loop steps as its last word is fetched, so a call whose last word is at LA returns to where
+    // the loop goes next: the top, or after the last pass the word after LA, with the loop's entries
+    // off the stack before the return address goes on. Appendix A restricts the sequence and says it
+    // "decrements LC twice"; a console counts LC down once, for a BSR of one or two words and for a
+    // two-word JSR. The Thing's effects image ends a DOR #4 with such a BSR (P:769-76A).
+    bool call(u32 return_pc, u32 target, u32 &next, bool &stepped) {
+        if (!vector_mode && (cpu.sr & sr_lf) && return_pc == ((cpu.la + 1) & 0xffffff)) {
+            stepped = true;
+            if (!dsp.loop_step(return_pc, why)) return false;
+        }
         if (!push_entry(vector_mode ? cpu.resume_pc : return_pc, cpu.sr)) return false;
         if (vector_mode) cpu.sr = (cpu.sr & ~(sr_lf | sr_s0 | sr_s1 | sr_sa)) | sr_i;
         next = target & 0xffffff;
@@ -863,7 +871,7 @@ struct engine {
 };
 }
 
-bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
+bool core::execute(const instruction &ins, u32 pc, u32 &next, bool &stepped, fault &why) {
     engine executor{*this, cpu};
     const auto finish = [&](bool ok) {
         if (ok && executor.why == fault::none) return true;
@@ -927,14 +935,14 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             executor.apply(update);
         }
         if (!executor.condition_holds(ins.condition)) return finish(true);
-        if (ins.flags & 1) return finish(executor.call(next, target, next));
+        if (ins.flags & 1) return finish(executor.call(next, target, next, stepped));
         next = target & 0xffffff;
         return finish(true);
     }
     case op::branch: {
         if (!executor.condition_holds(ins.condition)) return true;
         const u32 target = (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff;
-        if (ins.flags & 1) return finish(executor.call(next, target, next));
+        if (ins.flags & 1) return finish(executor.call(next, target, next, stepped));
         next = target;
         return true;
     }
@@ -943,7 +951,7 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         if (!executor.read_operand(ins.at, ins.c, value)) return finish(false);
         if (static_cast<bool>((value >> ins.b) & 1) != static_cast<bool>(ins.flags & 1)) return finish(true);
         const u32 target = ((ins.flags & 4) ? pc + ins.target : ins.target) & 0xffffff;
-        if (ins.flags & 2) return finish(executor.call(next, target, next));
+        if (ins.flags & 2) return finish(executor.call(next, target, next, stepped));
         next = target;
         return finish(true);
     }
@@ -1336,12 +1344,6 @@ bool core::decode_cached(u32 pc, u32 op, bool repeated, instruction &ins, fault 
     return true;
 }
 
-void note_call_at_loop_end() {
-    static std::atomic<bool> noted;
-    if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true))
-        report_unmodelled("Xbox APU", "DSP call as a DO loop's last instruction (restricted): the pass ends at its return, assumed");
-}
-
 bool core::run(u64 limit, u64 &executed) {
     if (jit && jit->check) return jit->census ? run_loop<true, true>(limit, executed) : run_loop<true, false>(limit, executed);
     if (jit && jit->census) return run_loop<false, true>(limit, executed);
@@ -1456,7 +1458,8 @@ bool core::execute_one() {
     }
     const u32 fall_through = (pc + ins.words) & 0xffffff;
     u32 next = fall_through;
-    if (!execute(ins, pc, next, why)) return stop(why, word);
+    bool stepped = false;
+    if (!execute(ins, pc, next, stepped, why)) return stop(why, word);
     if (repeated) {
         if (cpu.repeat_left > 1) {
             --cpu.repeat_left;
@@ -1478,24 +1481,9 @@ bool core::execute_one() {
             cpu.vector_left = ins.words >= cpu.vector_left ? 0 : cpu.vector_left - ins.words;
         }
     } else {
-        // The hardware loop: when the instruction whose last word is LA falls through, a REP's
-        // latched instruction after its final pass, DO FOREVER returns to the loop top with LC
-        // counted down untested; otherwise LC = 1 ends the loop and any other count loops again.
-        const bool returned = ins.kind == op::rts && next != fall_through;
-        if ((cpu.sr & sr_lf) && !cpu.repeat_left && (next == fall_through || returned) && next == ((cpu.la + 1) & 0xffffff)) {
-            if (returned) note_call_at_loop_end();
-            const u32 lc_mask = cpu.sr & sr_sc ? 0xffff : 0xffffff;
-            if (cpu.sr & sr_fv) {
-                cpu.lc = (cpu.lc - 1) & lc_mask;
-                next = cpu.stack[cpu.sp & 15].ssh;
-            } else if ((cpu.lc & lc_mask) == 1) {
-                engine executor{*this, cpu};
-                if (!executor.end_loop()) return stop(executor.why != fault::none ? executor.why : fault::stack, word);
-            } else {
-                cpu.lc = (cpu.lc - 1) & lc_mask;
-                next = cpu.stack[cpu.sp & 15].ssh;
-            }
-        }
+        // The loop steps when the instruction whose last word is at LA falls through: a REP's latched
+        // instruction after its final pass.
+        if (!stepped && next == fall_through && !cpu.repeat_left && !loop_step(next, why)) return stop(why, word);
         cpu.pc = next;
     }
     // Exceptions the instruction raised are taken once it completes, except inside a REP or a
@@ -1535,6 +1523,15 @@ void core::report_illegal() const {
     const std::string text = !fetched ? "not fetched" : decode(pc, word, false, ins, why) ? disassemble(ins, pc) : "an undefined operation code";
     std::fprintf(stderr, "[xbox-apu] the %s ran an illegal instruction at P:%04x, word %06x: %s\n",
                  model == kind::general ? "GP" : "EP", pc, word, text.c_str());
+}
+
+bool core::loop_step(u32 &next, fault &why) {
+    if (!(cpu.sr & sr_lf) || next != ((cpu.la + 1) & 0xffffff)) return true;
+    const u32 lc_mask = cpu.sr & sr_sc ? 0xffff : 0xffffff;
+    if (!(cpu.sr & sr_fv) && (cpu.lc & lc_mask) == 1) return end_loop(why);
+    cpu.lc = (cpu.lc - 1) & lc_mask;
+    next = cpu.stack[cpu.sp & 15].ssh;
+    return true;
 }
 
 bool core::end_loop(fault &why) {
