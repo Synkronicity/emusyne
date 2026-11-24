@@ -79,9 +79,19 @@ template<class Check> void dsp_dma_tests(Check check) {
     d->reset();m={};node(0,0x4000,(1u<<14)|(2u<<10)|(14u<<5)|2|16,3,0x100,4,0x103,0xa);
     d->x[0x100]=0x111111;d->x[0x101]=0x222222;d->x[0x102]=0x333333;
     d->write_data(false,0xffffd6,1);d->run_dma(&m,transfer);
-    check(m.scratch[0x100]==0 && m.scratch[0x101]==0x22 && m.scratch[0x103]==0x22 && m.scratch[0x104]==0 &&
-          m.scratch[0x105]==0x33 && m.scratch[0x107]==0x33 && m.scratch[0x108]==0 && m.scratch[0x10a]==0 &&
-          d->x[4]==0,"a circular buffer of 4-byte items wraps at its size rounded down to whole items");
+    check(m.scratch[0x104]==0 && m.scratch[0x105]==0x11 && m.scratch[0x107]==0x11 && m.scratch[0x108]==0 &&
+          m.scratch[0x109]==0x22 && m.scratch[0x10b]==0x22 && m.scratch[0x100]==0 && m.scratch[0x101]==0x33 &&
+          m.scratch[0x103]==0x33 && m.scratch[0x10d]==0 && d->x[4]==4,"a circular buffer of 4-byte items wraps past the doubleword its last byte is in");
+    d->reset();m={};node(0,0x4000,(1u<<14)|(2u<<10)|(14u<<5)|2|16,3,0x100,0x10,0x100,0xf);
+    d->x[0x100]=0x111111;d->x[0x101]=0x222222;d->x[0x102]=0x333333;
+    d->write_data(false,0xffffd6,1);d->run_dma(&m,transfer);
+    check(m.scratch[0x101]==0 && m.scratch[0x111]==0x11 && m.scratch[0x115]==0x22 && m.scratch[0x119]==0x33 && d->x[4]==0x1c,
+          "a circular buffer's offset past its end runs straight on");
+    d->reset();m={};node(0,0x4000,(1u<<14)|(2u<<10)|(14u<<5)|2|16,3,0x100,0xfffff8,0x100,0xf);
+    d->x[0x100]=0x111111;d->x[0x101]=0x222222;d->x[0x102]=0x333333;
+    d->write_data(false,0xffffd6,1);d->run_dma(&m,transfer);
+    check(m.scratch[0xf9]==0x11 && m.scratch[0xfd]==0x22 && m.scratch[0x101]==0x33 && d->x[4]==4,
+          "a circular buffer's negative offset starts before it and runs on into it");
     d->reset();m={};node(0,0x4000,(1u<<14)|(1u<<10)|2,4,0x100,0);
     d->fifos[0]={0x100,0x108,0x106};for(u32 n=0;n<4;++n)d->x[0x100+n]=(n+1)<<8;
     d->write_data(false,0xffffd6,1);d->run_dma(&m,transfer);

@@ -105,32 +105,36 @@ bool core::run_dma(void *context, dma_transfer transfer) {
         if (format == 1 && (count & 1)) return false;
         fifo *buffer_fifo = fifo_buffer ? &fifos[buffer + (outward ? 0 : 4)] : nullptr;
         bool parameter_block = false;
-        // A circular buffer moves whole items: its base, offset and size drop the bits below the item
-        // size. DirectSound's I3DL2 reverb sets up its delay lines (4-byte items) with sizes 2 mod 4 and
-        // odd bases.
+        // A circular buffer is a ring of doublewords whatever the item: its base drops its low two bits, its
+        // last byte (word 6) raises them. The offset is signed, 24 bits, and goes back to 0 only by stepping
+        // past the ring's last doubleword: one that starts outside the ring runs straight on from there (the
+        // startup environment DirectSound's I3DL2 reverb sets up starts four of its taps far before their lines).
         const bool circular = buffer == 14;
-        const u32 whole = circular ? ~(bytes_per_word - 1) : ~0u;
-        const u64 size = static_cast<u64>((descriptor[6] + 1) & whole), base = descriptor[5] & whole;
-        u64 offset = descriptor[4] & whole;
+        const u64 size = static_cast<u64>(descriptor[6] | 3) + 1, base = circular ? descriptor[5] & ~3u : descriptor[5];
+        u64 offset = circular ? descriptor[4] & (0x1000000 - bytes_per_word) : descriptor[4];
         if (buffer_fifo) {
             if (buffer_fifo->end <= buffer_fifo->base || buffer_fifo->current >= buffer_fifo->end) return false;
             offset = std::max(buffer_fifo->current, buffer_fifo->base);
         }
-        // Circular offsets within the ring wrap; an out-of-range initial offset wraps to zero.
-        if (circular && offset >= size) offset = 0;
         const auto bus = [&](u8 *bytes, u32 length) {
             if (!transfer) return false;
             while (length) {
-                const u64 address = buffer_fifo ? offset : base + offset;
-                const u64 until = buffer_fifo ? static_cast<u64>(buffer_fifo->end) - offset : circular ? size - offset : length;
+                const bool before = circular && offset >= 0x800000;
+                const u64 address = buffer_fifo ? offset : before ? (base + offset) & 0xffffff : base + offset;
+                const u64 until = buffer_fifo ? static_cast<u64>(buffer_fifo->end) - offset
+                                  : !circular ? length : before ? 0x1000000 - offset : offset < size ? size - offset : length;
                 const u32 part = static_cast<u32>(std::min(static_cast<u64>(length), until));
-                if (!part || address + part > 0x100000000ull ||
-                    !transfer(context, fifo_buffer, static_cast<u32>(address), bytes, part, outward)) return false;
+                if (!part || address + part > 0x100000000ull) return false;
+                if (!transfer(context, fifo_buffer, static_cast<u32>(address), bytes, part, outward)) {
+                    if (!circular || offset < size) return false;
+                    report_unmodelled("Xbox APU", "a circular DMA buffer's offset outside it, past the scratch pages: zeros");
+                    if (!outward) std::fill_n(bytes, part, u8{0});
+                }
                 bytes += part;
                 length -= part;
                 offset += part;
                 if (buffer_fifo && offset == buffer_fifo->end) offset = buffer_fifo->base;
-                else if (circular && offset == size) offset = 0;
+                else if (circular && (offset == size || offset == 0x1000000)) offset = 0;
             }
             return true;
         };
