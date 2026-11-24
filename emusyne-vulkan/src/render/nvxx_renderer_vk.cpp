@@ -2002,6 +2002,8 @@ void NVxx_renderer::submit(VkCommandBuffer commands, VkCommandBuffer uploads, st
         busy_command = VK_NULL_HANDLE;
     }
     submissions.push_back(std::move(made));
+    for (auto &destroy : recorded_destroys) deferred_destroys.emplace_back(submitted_count, std::move(destroy));
+    recorded_destroys.clear();
 }
 
 bool NVxx_renderer::arm_busy_timing() {
@@ -2183,7 +2185,8 @@ void NVxx_renderer::wait_through(u64 through) {
 }
 
 void NVxx_renderer::defer_destroy(std::function<void()> destroy) {
-    if (submissions.empty()) destroy();
+    if (recording_render) recorded_destroys.push_back(std::move(destroy));
+    else if (submissions.empty()) destroy();
     else deferred_destroys.emplace_back(submitted_count, std::move(destroy));
 }
 

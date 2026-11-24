@@ -785,6 +785,8 @@ private:
     void destroy_frame_resources();
     void wait_through(u64 through);
     std::deque<std::pair<u64, std::function<void()>>> deferred_destroys;
+    // What a batch being recorded may use, until its submission.
+    std::vector<std::function<void()>> recorded_destroys;
     u64 retired_through{};
     void defer_destroy(std::function<void()> destroy);
     void collect_retired();
