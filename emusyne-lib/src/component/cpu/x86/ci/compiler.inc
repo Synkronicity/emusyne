@@ -34,13 +34,27 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
                     std::pair{physical, data->instructions[n].code_bytes[b]}) .second) return false;
         }
     }
-    if (source_pages.size() > decoded_block::max_source_pages) return false;
+    // What a wait's closing edge depends on follows the unit's own code.
+    std::map<u32, std::pair<u32, u8>> wait_bytes;
+    std::map<u32, u32> wait_pages;
+    for (const auto &byte : data->wait_bytes) {
+        const u32 linear = segd[SEG_CS].base + byte.pc;
+        if (source_bytes.contains(byte.pc)) continue;
+        if ((linear & 4095u) != (byte.physical & 4095u)) return false;
+        if (const auto own = source_pages.find(linear & ~4095u); own != source_pages.end()) {
+            if (own->second != byte.physical >> 12) return false;
+        } else if (!wait_pages.emplace(linear & ~4095u, byte.physical >> 12).second &&
+                   wait_pages[linear & ~4095u] != byte.physical >> 12) {
+            return false;
+        }
+        wait_bytes.emplace(byte.pc, std::pair{byte.physical, byte.value});
+    }
+    if (source_pages.size() + wait_pages.size() > decoded_block::max_source_pages) return false;
     data->sources.clear();
     data->page_offsets.clear();
     std::vector<u8> identity_bytes;
     identity_bytes.reserve(source_bytes.size());
-    for (const auto &[pc, byte] : source_bytes) {
-        const auto [physical, value] = byte;
+    const auto append_source = [&](u32 pc, u32 physical, u8 value) {
         const u32 offset = pc - entry_pc;
         auto *last = data->sources.empty() ? nullptr : &data->sources.back();
         if (last && last->offset + last->length == offset &&
@@ -48,7 +62,9 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
             (last->physical >> 12) == (physical >> 12)) ++last->length;
         else data->sources.push_back({offset, physical, 1});
         identity_bytes.push_back(value);
-    }
+    };
+    for (const auto &[pc, byte] : source_bytes) append_source(pc, byte.first, byte.second);
+    for (const auto &[pc, byte] : wait_bytes) append_source(pc, byte.first, byte.second);
     hash = code_hashing::append(hash, identity_bytes.data(), identity_bytes.size());
     const u32 terminal = static_cast<u32>(graph.nodes.size() + graph.blocks.size());
     block.cells.assign(terminal + 2, {});
@@ -118,10 +134,11 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
     block.ci_required_mask = 0;
     for (const auto &instruction : data->instructions)
         block.ci_required_mask |= instruction.cell.ci_required_mask;
-    for (const auto &[linear, page] : source_pages) {
-        data->page_offsets.push_back(linear - (block.start_linear & ~4095u));
-        block.append_source_page(page, code_page_version ? code_page_version[page] : 0);
-    }
+    for (const auto *pages : {&source_pages, &wait_pages})
+        for (const auto &[linear, page] : *pages) {
+            data->page_offsets.push_back(linear - (block.start_linear & ~4095u));
+            block.append_source_page(page, code_page_version ? code_page_version[page] : 0);
+        }
     data->validation = {data->sources.data(), data->page_offsets.data(),
                         static_cast<u32>(data->sources.size())};
     block.extra_sources->region = std::move(data);

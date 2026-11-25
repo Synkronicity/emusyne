@@ -73,6 +73,8 @@ struct block_edge {
     stop reason{stop::none};
     bool checkpoint{};
     uint8_t park{}, lap{};
+    // Closes a loop around a call that waits: the cycles of its lap, and the mark of the edge (decode/wait_calls.inc).
+    uint32_t wait_cost{}, wait_mark{};
 };
 struct basic_block {
     uint32_t pc{};

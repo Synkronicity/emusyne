@@ -15,6 +15,7 @@ struct native_region_layout {
         region::stop reason{};
         bool checkpoint{};
         uint8_t park{}, lap{};
+        uint32_t wait_cost{}, wait_mark{};
         bool operator==(const edge &) const = default;
     };
     struct block {
@@ -89,7 +90,7 @@ bool snapshot_native_region(const Owner &owner, std::vector<Cell> &cells,
             if (edge.park && (edge.lap >= data->graph.wait_laps.size() ||
                               edge.block != data->graph.wait_laps[edge.lap].front())) return false;
             block.successors.push_back({edge.pc - entry, edge.block, edge.reason, edge.checkpoint,
-                                        edge.park, edge.lap});
+                                        edge.park, edge.lap, edge.wait_cost, edge.wait_mark});
         }
         result.blocks.push_back(std::move(block));
     }

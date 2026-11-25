@@ -1,3 +1,38 @@
+    // The edge that closes a wait around a call: after two laps of its cycles, one after the other, the laps up to the
+    // next event are passed over, as a one-block wait's are.
+    static void emit_wait_call_edge(ectx &e, const native_region_layout::edge &edge) {
+        const x86_mir_layout &L = *e.L;
+        const MIR_label_t first = e.lab(), second = e.lab(), done = e.lab();
+        e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_cycle_budget, e.cpu));
+        e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_cycle_budget, e.cpu), e.r(e.gbudget));
+        e.e2(MIR_MOV, e.r(e.t1), e.m(MIR_T_U32, L.wait_cycle_from, e.cpu));
+        e.e3(MIR_SUB, e.r(e.t2), e.r(e.gbudget), e.r(e.t2));
+        e.br(MIR_BNE, first, e.r(e.t2), e.i(edge.wait_cost));
+        e.br(MIR_BEQ, second, e.r(e.t1), e.i(edge.wait_mark));
+        e.br(MIR_BNE, first, e.r(e.t1), e.i(wait_call_second_mark(edge.wait_mark)));
+        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(0));
+        e.br(MIR_BGE, done, e.r(e.gbudget), e.i(0));
+        e.e2(MIR_NEG, e.r(e.t0), e.r(e.gbudget));
+        e.e3(MIR_SUB, e.r(e.t0), e.r(e.t0), e.i(1));
+        e.e2(MIR_MOV, e.r(e.t2), e.i(edge.wait_cost));
+        e.e3(MIR_UDIV, e.r(e.t1), e.r(e.t0), e.r(e.t2));
+        e.e3(MIR_MUL, e.r(e.t0), e.r(e.t1), e.r(e.t2));
+        e.e3(MIR_ADD, e.r(e.gbudget), e.r(e.gbudget), e.r(e.t0));
+        e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_idle_ticks, e.cpu));
+        e.e3(MIR_ADD, e.r(e.t2), e.r(e.t2), e.r(e.t0));
+        e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_idle_ticks, e.cpu), e.r(e.t2));
+        e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_I64, L.wait_idles, e.cpu));
+        e.e3(MIR_ADD, e.r(e.t2), e.r(e.t2), e.i(1));
+        e.e2(MIR_MOV, e.m(MIR_T_I64, L.wait_idles, e.cpu), e.r(e.t2));
+        e.jmp(done);
+        e.place(second);
+        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(wait_call_second_mark(edge.wait_mark)));
+        e.jmp(done);
+        e.place(first);
+        e.e2(MIR_MOV, e.m(MIR_T_U32, L.wait_cycle_from, e.cpu), e.i(edge.wait_mark));
+        e.place(done);
+    }
+
     static void emit_indexed_ci_bail_tail(ectx &e, native_block *nb, u32 index) {
         const bool graph = bool(e.nb->region);
         const auto prefix = graph ? e.r(e.region_ci_exit->prefix) : e.i(e.prefix[index]);

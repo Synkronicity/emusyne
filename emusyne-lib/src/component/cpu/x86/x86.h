@@ -1557,6 +1557,8 @@ public:
     u8 wait_parked{};
     u32 wait_cycle_from{};
     i64 wait_cycle_budget{};
+    // The lap under way did something a later one might not: a wait's laps are not told alike by their cycles.
+    void clear_wait_mark() { wait_cycle_from = 0; }
     REGS regs{};
     X87::core fpu{};
     struct alignas(16) xmm_register { u32 lane[4]{}; };
@@ -2733,6 +2735,9 @@ private:
         std::vector<region_source_span> sources;
         std::vector<u32> page_offsets;
         region_source_table validation;
+        // Code outside the unit that an edge's wait_cost depends on.
+        struct wait_byte { u32 pc{}, physical{}; u8 value{}; };
+        std::vector<wait_byte> wait_bytes;
     };
     static constexpr u32 decoded_native_hypercall_interior = UINT32_C(1) << 31;
     // 0F FF is the architectural two-byte #UD.
@@ -4995,6 +5000,12 @@ private:
     [[nodiscard]] bool decode_region_instruction(
         u32 instruction_eip, decoded_cell_build &cell, const region::snapshot &source,
         std::array<u32, 15> &physical_bytes, std::array<u8, 15> &code_bytes);
+    struct wait_path;
+    using wait_code = std::map<u32, decoded_region_instruction>;
+    [[nodiscard]] bool follow_wait_instruction(const decoded_cell_build &cell, wait_path &path, u32 &taken, bool &forks);
+    [[nodiscard]] const decoded_region_instruction *wait_instruction(u32 pc, wait_code &code);
+    [[nodiscard]] u32 wait_call_cost(u32 head, u32 closing, wait_code &code);
+    void note_wait_calls(decoded_region &region);
     [[nodiscard]] decoded_region discover_cached_region(
         u32 start_eip, const region::snapshot &source, region::limits budget,
         const std::vector<u32> &excluded = {});

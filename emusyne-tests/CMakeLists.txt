@@ -30,6 +30,10 @@ if(_tests_x86_pentium)
     target_link_libraries(x86-region-decode-tests PRIVATE emusyne-lib)
     target_include_directories(x86-region-decode-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
     set_property(TARGET x86-region-decode-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    add_executable(x86-wait-call-tests src/cpu-tests/x86_wait_call_tests.cpp)
+    target_link_libraries(x86-wait-call-tests PRIVATE emusyne-lib)
+    target_include_directories(x86-wait-call-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET x86-wait-call-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
 endif()
 
 if(MINGW)
@@ -334,7 +338,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST}) # Requires C
 # Unit tests that run no guest code through the JIT: ordinary processes on every host.
 set(_process_unit_tests hardware-catalog-smoke hardware-session-smoke input-record-smoke catalog-overscan-smoke
     audio-ring-smoke head-pose-smoke ymf262-smoke pc-dynamic-clock-smoke dynamic-switch-smoke dynamic-grid-smoke dynamic-pacer-smoke pc-fastmem-runs-test x86-cold-exit-sharing-smoke net-router-smoke c64-vic2-smoke
-    x86-region-decode-tests x86-fastmem-tests x87-unit-tests)
+    x86-region-decode-tests x86-wait-call-tests x86-fastmem-tests x87-unit-tests)
 if(BUILD_TESTING)
     foreach(target IN LISTS _process_unit_tests)
         if(TARGET ${target})

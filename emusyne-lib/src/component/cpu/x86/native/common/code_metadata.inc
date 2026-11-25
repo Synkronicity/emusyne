@@ -899,6 +899,15 @@
                !any_checked_cell(nb.checked_write_cells);
     }
 
+    // An edge that closes a loop around a call that waits (decode/wait_calls.inc), on a fixed clock. A lap that reached
+    // a device or a page the GPU has work on lost its mark there.
+    static bool wait_call_idles(const state *st, const native_region_layout::edge &edge) {
+        return edge.wait_cost && st->wait_loops_idle && !st->dynamic_timing;
+    }
+    // The mark after one lap of the wait's cycles: inside the conditional jump that closes it, as the first mark is,
+    // which no block's start is.
+    static u32 wait_call_second_mark(u32 mark) { return mark ^ 0x8000'0000u; }
+
     static const native_block *find_code_range(const state *st, uintptr_t pc) {
         for (const auto &ranges : st->fault_ranges) {
             if (ranges.empty() || pc < ranges.front().lo || pc >= ranges.back().hi) continue;

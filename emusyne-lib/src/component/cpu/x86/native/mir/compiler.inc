@@ -1593,6 +1593,7 @@
                     e.e3(MIR_ADD, e.r(e.region_retired), e.r(e.region_retired), e.i(block.count));
 #endif
                     const auto edge = [&](const native_region_layout::edge &target) {
+                        if (wait_call_idles(st, target)) emit_wait_call_edge(e, target);
 #if defined(__aarch64__)
                         if (target.checkpoint && target.block != region::no_index && st->dynamic_timing) {
                             const MIR_label_t armed = e.lab();

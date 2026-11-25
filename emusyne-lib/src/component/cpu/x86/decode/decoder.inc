@@ -452,6 +452,7 @@ typename core<V>::decoded_region core<V>::discover_cached_region(
         }
         if (!kept.empty()) (void)native_region_wait_laps(result, kept, true);
     }
+    if (!para_owner) note_wait_calls(result); // para's edges do not know them yet
     return result;
 }
 

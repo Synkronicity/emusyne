@@ -1011,7 +1011,7 @@ typename core<V>::cached_block_current_result core<V>::cached_block_current(
     }
     for (u32 source = 1; source < block.page_count; ++source) {
         // The final page-straddling instruction also depends on the next linear page's current mapping.
-        const u32 second_linear = (block.start_linear & 0xfffff000u) + source * 0x1000u;
+        const u32 second_linear = (block.start_linear & 0xfffff000u) + block.source_linear_page_offset(source);
         u32 second_physical = 0;
         if (!probe_translate_fetch(second_linear, second_physical) ||
             (second_physical >> 12) != block.source_page(source))

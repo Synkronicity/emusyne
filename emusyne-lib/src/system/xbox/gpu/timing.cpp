@@ -169,6 +169,7 @@ bool core::recompute_pending_cpu() {
 
 bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports) {
     pull_job_wait(~3u); // TEMP
+    cpu.clear_wait_mark();
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);
     gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write);
     gpu.settle_memory(physical, physical + bytes);

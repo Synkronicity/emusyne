@@ -340,6 +340,8 @@ void core<V>::reset() {
 
 #include "decode/decoder.inc"
 
+#include "decode/wait_calls.inc"
+
 #include "ci/compiler.inc"
 
 #include "memory/access.inc"

@@ -22,6 +22,7 @@ CPU inventory with `python3 tools/audits/core_switch_inventory.py --scope x86`.
 | Architectural registers, generation traits, host policy | `registers.h`, `x86_traits.h`, `x86_backend_policy.h`; live core state/API in `x86.h` |
 | Host ABI and board callbacks | `x86_host_abi.h`: build identity, census and checkpoint constants, policy and profile snapshots, the 0F FF hypercall ABI, `X86_PRESERVE_NONE` and the fault-jump macros. `x86_bus.h`: the callbacks a board installs (memory and port I/O, interrupt acknowledge, host-MMU notifications, the host dispatch aperture and its validation records, FERR#). `x86.h` includes both ahead of `core<V>` |
 | Decode and shared graph discovery | `decode/decoder.inc`, `x86_region.h`; immutable native snapshot contract in `x86_native_region.h` |
+| Waits around a call, found when the CFG unit that closes the loop is built | `decode/wait_calls.inc`: every path around the loop is followed through its calls; the edge that closes it (`block_edge::wait_cost`) passes over laps on a fixed clock, in `native/mir/emit_boundary.inc` and the copied CFG controls |
 | CI construction and publication | `ci/compiler.inc`; includes clock-derived CFG budget policy |
 | CI execution and callable selection | `ci/execute.inc`: flat `resolve_cell_exec` owner chain, continuations, chain entry/terminal and generic fallback |
 | Direct CI operations | `ci/direct_memory.inc`, `direct_control.inc`, `direct_system.inc`, `direct_segment.inc`, `direct_far.inc`, `direct_string.inc`, `direct_simd.inc`, `direct_x87.inc`, `direct_scalar.inc` |

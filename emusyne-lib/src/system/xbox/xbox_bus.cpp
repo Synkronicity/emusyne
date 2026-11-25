@@ -94,6 +94,7 @@ static u32 io_access_ns(u16 port, u8 width, bool write) {
 static constexpr u32 register_read_ns = 300;
 u32 core::read_memory(u32 address, u8 width) {
     const jsm::stall::scope timed("memory read (device)", address);
+    cpu.clear_wait_mark();
     u32 value = 0;
     if (address >= ram_size) diagnostics.access_trace(address, 0, width, false, cpu.regs.EIP);
     if (address >= ram_size) {
