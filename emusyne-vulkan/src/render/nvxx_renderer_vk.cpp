@@ -184,7 +184,7 @@ bool clip_past_buffer(const NVxx::graphics::draw_capture_t &draw) {
     return as_float(draw.clip_min) < 0.f || as_float(draw.clip_max) > scale;
 }
 
-// FUNC_ADD_SIGNED (F005h) and FUNC_REVERSE_SUBTRACT_SIGNED (F006h); with a blender, the equation of each of
+// FUNC_REVERSE_SUBTRACT_SIGNED (F005h) and FUNC_ADD_SIGNED (F006h); with a blender, the equation of each of
 // their passes keeps the bit.
 constexpr u32 signed_equation = 0x4000;
 
@@ -2985,7 +2985,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             const bool signed_blend = odd && (command.rs.blend_equation & signed_equation);
             // A blender has no signed equation.
             if (signed_blend && command.rs.blend_enable && !shader_blends()) {
-                const bool subtracts = command.rs.blend_equation == 0xf006;
+                const bool subtracts = command.rs.blend_equation == 0xf005;
                 for (u32 pass = 0; pass < pass_count; ++pass) {
                     draw_pass &positive = passes[pass], &negative = passes[pass_count + pass];
                     positive.rs.blend_sfactor = positive.rs.blend_dfactor = 1;

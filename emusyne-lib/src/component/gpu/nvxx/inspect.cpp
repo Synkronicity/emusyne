@@ -69,8 +69,8 @@ const char *blend_equation(u32 equation) {
         case 0x8008: return "max";
         case 0x800a: return "sub";
         case 0x800b: return "rsub";
-        case 0xf005: return "add-signed";
-        case 0xf006: return "rsub-signed";
+        case 0xf005: return "rsub-signed";
+        case 0xf006: return "add-signed";
         default: return "?";
     }
 }

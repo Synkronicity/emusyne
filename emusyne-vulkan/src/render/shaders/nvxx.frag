@@ -391,8 +391,8 @@ vec4 blend_factor(uint f,vec4 s,vec4 d,vec4 k){
         default:return vec4(1);
     }
 }
-// SET_BLEND_EQUATION: GL's add, subtracts, min and max, and FUNC_ADD_SIGNED (F005h) and
-// FUNC_REVERSE_SUBTRACT_SIGNED (F006h), which take the source's bytes as two's complement and no factors.
+// SET_BLEND_EQUATION: GL's add, subtracts, min and max, and FUNC_REVERSE_SUBTRACT_SIGNED (F005h) and
+// FUNC_ADD_SIGNED (F006h), which take the source's bytes as two's complement and no factors.
 // SET_COLOR_MASK: blue bit 0, green 8,
 // red 16, alpha 24.
 vec4 blend_pixel(vec4 s,vec4 d){
@@ -403,7 +403,7 @@ vec4 blend_pixel(vec4 s,vec4 d){
         vec4 k=unpack_argb(sw(48u+(14)));
         if(equation==0x8007u)b=min(s,d);
         else if(equation==0x8008u)b=max(s,d);
-        else if(signed_blend()&&equation>=0xf005u)b=clamp(d+(equation==0xf005u?1.0:-1.0)*signed_bytes(s)/255.0,0.0,1.0);
+        else if(signed_blend()&&equation>=0xf005u)b=clamp(d+(equation==0xf006u?1.0:-1.0)*signed_bytes(s)/255.0,0.0,1.0);
         else {
             vec4 x=s*blend_factor(factors&0xffffu,s,d,k),y=d*blend_factor(factors>>16,s,d,k);
             b=clamp(equation==0x800au?x-y:equation==0x800bu?y-x:x+y,0.0,1.0);
