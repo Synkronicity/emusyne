@@ -40,6 +40,7 @@ void core::reset() {
     reinitialize(push_ring);
     host.report_pages.clear();
     vblanks = 0;
+    commands_done_at = 0;
     holding_for_renderer = false;
     video_subsystem = 0;
     misc_output = 0;

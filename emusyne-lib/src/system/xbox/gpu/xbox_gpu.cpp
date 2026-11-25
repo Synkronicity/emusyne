@@ -111,6 +111,13 @@ void GPU_PORT::bind() {
     p.wait_for_idle_holds = false;
     p.fenced_reports = true;
     p.now = [](void *b) -> u64 { return static_cast<const core *>(b)->now(); };
+    p.pull_later = [](void *b, u64 at) {
+        auto &board = *static_cast<core *>(b);
+        if (board.gpu_renderer_poll_at && board.gpu_renderer_poll_at <= at) return;
+        board.gpu_renderer_poll_at = at;
+        board.schedule_deadline(at);
+        board.cpu.refresh_scheduler_deadline();
+    };
     // Its Direct3D patches fences it believes unmet.
     p.lapped_fences_release = true;
     p.fence_work_begin = [](void *b) -> u64 {
@@ -141,6 +148,7 @@ void GPU_PORT::bind() {
             std::printf("PG_UNIMPL method=%04x param=%08x sub=%u\n", method, parameter, subchannel);
         }
     };
+    bus->gpu.observe_methods(p.method_observed);
     p.command_fault = [](void *b, const NVxx::pusher_fault &f) {
         auto &fault = static_cast<core *>(b)->diagnostics.gpu_command_fault;
         if (!fault.valid) fault = {f.instance, f.object, f.limit, f.frame, f.address, f.get, f.put, f.word, true};

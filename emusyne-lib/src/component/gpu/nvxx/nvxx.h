@@ -62,6 +62,8 @@ struct board_port : coherence::board {
     bool fenced_reports{};
     // The board's time in nanoseconds.
     u64 (*now)(void *){};
+    // Pull again at that time, for a GPU that takes time over its commands (core::take_time).
+    void (*pull_later)(void *, u64 at){};
     // The Xbox's Direct3D judges its free pushbuffer space by GET and its fences by the semaphores,
     // and patches a fence's commands it believes the pusher has not met.
     bool lapped_fences_release{};
@@ -84,9 +86,24 @@ struct core {
     const chip model;
     const u32 memory_size;
     board_port port;
+    u8 pull_kind{}; // bit 0: methods are observed, bit 1: the GPU takes time
     void reset();
     void pfifo_pull();
-    template<bool observed> void pfifo_pull_with();
+    void pfifo_pull_otherwise();
+    template<bool observed, bool paced> void pfifo_pull_with();
+    void observe_methods(void (*observed)(void *, u32 subchannel, u32 method, u32 parameter, bool implemented)) {
+        port.method_observed = observed;
+        pull_kind = (pull_kind & 2) | (observed != nullptr);
+    }
+    // The GPU takes a push buffer's words in time, a few at once, so that its GET and fences trail the CPU as a
+    // console's do: Direct3D sleeps on a fence whose commands lie far ahead of GET and spins on a near one. They go to
+    // the renderer as they are taken. What is left at a vblank is taken there, as it would have been without this, so
+    // no flip comes later for it. 0: all at once.
+    void take_time(u64 word_ns);
+    [[nodiscard]] u64 command_time() const { return command_word_ns; }
+    // 84 KB of a title's loading screen, most of it vertices, take a console 7.2 ms (a published measurement).
+    static constexpr u64 console_word_ns = 343;
+    static constexpr u32 words_at_once = 512;
     // TEMP: the pull a flip counter's advance releases waits for the CPU to go idle, or for its due time.
     bool defer_flip_pull{}, pull_deferred{};
     // TEMP XBOX_PULL_JOB: this thread runs the deferred pull as a job, with the CPU running: it takes the
@@ -581,6 +598,10 @@ private:
     };
     u32 fence_work_depth{};
     bool pulling{};
+    bool catching_up{};
+    u64 command_word_ns{}, commands_done_at{};
+    void commands_taken(u64 words);
+    void take_commands_left();
     bool publish_due{};
     void bind_notifier(u32 subchannel, u32 handle); // SET_CONTEXT_DMA_NOTIFY into the bound object
     u32 software_bound{};

@@ -47,6 +47,9 @@ struct title_quirks {
     // Samurai Shodown V needs the DVD's spin-up: its 33.5 MB image, loaded while the boot animation
     // still holds its memory, leaves the animation's last effect none.
     i8 drive_timing{-1};
+    // It loads while a busier thread waits for the GPU, which Direct3D does asleep or spinning by how far behind the
+    // GPU's GET is: 1, the GPU takes its commands in time.
+    i8 gpu_commands{-1};
     // The variable its own vblank handler paces its flips by, in vblanks a frame (1 or 2), where it flips by itself:
     // its own 30 a second. Held in the push buffer, the frame reads to the title as a GPU over its time and its
     // dynamic resolution falls to its floor.

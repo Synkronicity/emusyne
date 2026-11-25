@@ -77,6 +77,11 @@ struct core final : jsm_system {
     bool honest_fences{};
     u8 forced_fences{};
     void apply_fence_policy();
+    // The GPU takes its commands in time, as a console's: the title's own (-1 none) or the option's.
+    bool gpu_commands_slower{};
+    i8 title_gpu_commands{-1};
+    std::atomic<i32> gpu_commands_request{-1};
+    void apply_gpu_commands_request();
     UART8250::core uart;
     LPC lpc{this};
     PIT pit{this};

@@ -67,6 +67,7 @@ bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
 }
 
 void core::vblank(bool flush) {
+    take_commands_left();
     if (flush) flush_render_commands();
     ++vblanks;
     complete_reports_at_vblank();

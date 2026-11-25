@@ -1312,6 +1312,62 @@ void flip_counters(const NVxx::chip &model) {
     require(b.reg(PGRAPH + 0x71c) == 0, model.name, "INCREMENT reads 0");
 }
 
+// A GPU that takes time over its commands: 512 words at once, the rest when the time those take is up or at the vblank,
+// whichever comes first; what waits for a flip waits as before.
+void commands_in_time(const NVxx::chip &model) {
+    board b(model, 16u << 20);
+    static u64 now, later;
+    now = later = 0;
+    b.gpu.port.now = [](void *) { return now; };
+    b.gpu.port.pull_later = [](void *, u64 at) { later = at; };
+    open_channel(b, 0);
+    submit(b, {{0x0120, 0}});
+    b.gpu.pgraph.context_cache[0][0] = 0x97; // a 3D object on subchannel 0, once channel 0 is loaded
+    constexpr u64 word = NVxx::core::console_word_ns;
+    u32 put = b.gpu.pfifo.cache.dma_put;
+    const auto kick = [&](u32 methods) {
+        for (u32 n = 0; n < methods; ++n, put += 8) {
+            b.ram32(pushbuffer + put, (1u << 18) | 0x0304);
+            b.ram32(pushbuffer + put + 4, n & 1);
+        }
+        require(b.reg(PFIFO + 0x1240, put), model.name, "DMA_PUT accepted");
+        b.gpu.pfifo_pull();
+    };
+    const auto get = [&] { return b.gpu.pfifo.cache.dma_get; };
+    b.gpu.take_time(word);
+    kick(400);
+    require(get() == 2056 && later == 512 * word, model.name, "512 words are taken at once and the rest asked for later");
+    now = later - 1;
+    b.gpu.pfifo_pull();
+    require(get() == 2056 && later == 512 * word, model.name, "nothing is taken before its time");
+    now = later;
+    b.gpu.pfifo_pull();
+    require(get() == put, model.name, "the rest is taken in its time");
+    kick(4);
+    require(get() == put - 32 && later == 800 * word, model.name, "words just taken keep the GPU at them");
+    b.gpu.vblank(false);
+    require(get() == put, model.name, "a vblank finds the commands taken");
+    now += 1000 * word;
+    b.ram32(pushbuffer + put, (1u << 18) | 0x0120);
+    b.ram32(pushbuffer + put + 4, 0);
+    b.ram32(pushbuffer + put + 8, (1u << 18) | 0x0124);
+    b.ram32(pushbuffer + put + 12, 0);
+    b.ram32(pushbuffer + put + 16, (1u << 18) | 0x0128);
+    b.ram32(pushbuffer + put + 20, 2);
+    b.ram32(pushbuffer + put + 24, (1u << 18) | 0x0130);
+    b.ram32(pushbuffer + put + 28, 0);
+    later = 0;
+    require(b.reg(PFIFO + 0x1240, put + 32), model.name, "DMA_PUT accepted");
+    b.gpu.vblank(false);
+    require(get() == put + 28 && !later, model.name, "FLIP_STALL holds its word, with nothing asked for later");
+    put = get();
+    b.gpu.take_time(0);
+    require(b.reg(NVxx::regs::PGRAPH + 0x71c, 2) && get() == put + 4, model.name, "INCREMENT lets it through");
+    put += 4;
+    kick(64);
+    require(get() == put && !later, model.name, "without the time all is taken at once");
+}
+
 // A raised PGRAPH interrupt holds the pipeline, its trapped method and data intact, until the driver
 // acknowledges it, and PGRAPH takes no methods while its FIFO access is off. The Xbox kernel's NOP
 // traps each name the waiter to wake, so a second trap must not overwrite the first.
@@ -1739,6 +1795,8 @@ int main() {
     joined_draws(NVxx::nv20(0x00016183));
     flip_counters(NVxx::nv20(0x00016183));
     flip_counters(NVxx::nv2a);
+    commands_in_time(NVxx::nv20(0x00016183));
+    commands_in_time(NVxx::nv2a);
     interrupt_hold(NVxx::nv20(0x00016183));
     interrupt_hold(NVxx::nv2a);
     legacy_attributes(NVxx::nv2a);

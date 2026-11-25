@@ -312,13 +312,51 @@ static void note_job_words(u32 cls, u32 method, u32 n) {
 }
 
 void core::pfifo_pull() {
-    if (port.method_observed) pfifo_pull_with<true>();
-    else pfifo_pull_with<false>();
+    if (!pull_kind) pfifo_pull_with<false, false>();
+    else pfifo_pull_otherwise();
 }
 
-template<bool observed>
+[[gnu::noinline]] void core::pfifo_pull_otherwise() {
+    if (pull_kind == 1) pfifo_pull_with<true, false>();
+    else if (pull_kind == 2) pfifo_pull_with<false, true>();
+    else pfifo_pull_with<true, true>();
+}
+
+void core::take_time(u64 word_ns) {
+    command_word_ns = word_ns;
+    pull_kind = (pull_kind & 1) | (word_ns && port.now && port.pull_later ? 2 : 0);
+    commands_done_at = 0;
+    pfifo_pull();
+}
+
+void core::commands_taken(u64 words) {
+    if (catching_up) return;
+    commands_done_at = std::max(commands_done_at, port.now(port.context)) + words * command_word_ns;
+    if (pfifo.cache.dma_get != pfifo.cache.dma_put && !pfifo.held) port.pull_later(port.context, commands_done_at);
+}
+
+void core::take_commands_left() {
+    if (!(pull_kind & 2)) return;
+    catching_up = true;
+    pfifo_pull();
+    catching_up = false;
+    commands_done_at = 0;
+}
+
+template<bool observed, bool paced>
 void core::pfifo_pull_with() {
     if (pulling || (pull_deferred && !on_pull_job)) return; // TEMP pull_deferred
+    if constexpr (paced)
+        if (!catching_up && commands_done_at > port.now(port.context)) {
+            port.pull_later(port.context, commands_done_at);
+            return;
+        }
+    [[maybe_unused]] u64 words_taken = 0;
+    struct take_time_t {
+        core &gpu;
+        u64 &words;
+        ~take_time_t() { if constexpr (paced) if (words) gpu.commands_taken(words); }
+    } taking{*this, words_taken};
     pulling = true;
     // Direct3D's GetVisibilityTestResult polls a visibility test's report.
     struct feed_renderer {
@@ -347,6 +385,7 @@ void core::pfifo_pull_with() {
         if (!(cache.caches & 1)) return; // CACHE1 admitted
         if (!(cache.push0 & 1)) return;
         if (!(cache.dma_push & 1) || (cache.dma_push & 0x1000)) return; // access and unread status
+        if constexpr (paced) if (words_taken >= words_at_once && !catching_up) return;
         if (cache.dma_state & 0xe0000000u) return; // latched error stops dispatch
         if (cache.status & 0x10) return; // driver commanded stall
         if (cache.pull0 & 0x100) return; // a software method awaits the driver
@@ -452,6 +491,7 @@ void core::pfifo_pull_with() {
                     u32 burst_words = std::min(left, (0x1000u - page_offset) / 4);
                     burst_words = std::min<u32>(burst_words, static_cast<u32>((static_cast<u64>(limit) + 1 - get) / 4));
                     if (put > get) burst_words = std::min(burst_words, (put - get) / 4);
+                    if constexpr (paced) burst_words = std::min(burst_words, words_at_once);
                     const u8 *burst_bytes = burst_words <= 1 ? nullptr : page_readable ? view.page_bytes + page_offset : dma_bytes(word_address, burst_words * 4);
                     if ((taken = !observed && burst_bytes ? puller_burst(subchannel, method, increments, burst_bytes, burst_words) : 0)) {
                         if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken); // TEMP
@@ -465,6 +505,7 @@ void core::pfifo_pull_with() {
                         page_offset += taken * 4;
                     }
                 }
+                if constexpr (paced) words_taken += taken ? taken : 1;
                 if (!taken) {
                     if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, 1); // TEMP
                     get = (get + 4 > limit) ? 0 : get + 4;
@@ -490,6 +531,7 @@ void core::pfifo_pull_with() {
                     page_offset += 4;
                 }
                 put = cache.dma_put;
+                if constexpr (paced) if (words_taken >= words_at_once && !catching_up) return;
                 if (!page_readable || !get || page_offset > 0xffcu || get == put || put > limit ||
                    !pull_continues(instance) || view.clean_generation != host.pending_generation) break;
                 std::memcpy(&word, view.page_bytes + page_offset, 4);
@@ -506,6 +548,7 @@ void core::pfifo_pull_with() {
                 cache.status &= ~0x10u;
                 subchannel = (cache.dma_state >> 13) & 7;
                 page_offset += 4;
+                if constexpr (paced) ++words_taken;
                 std::memcpy(&word, view.page_bytes + page_offset, 4);
             }
             continue;
@@ -558,6 +601,7 @@ void core::pfifo_pull_with() {
         cache.dma_get = get;
         // A consumed word clears the low-mark hold.
         cache.status &= ~0x10u;
+        if constexpr (paced) ++words_taken;
     }
 }
 }

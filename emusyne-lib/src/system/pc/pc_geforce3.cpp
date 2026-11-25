@@ -40,11 +40,11 @@ void geforce3::set_trace(std::FILE *file) {
     mmio_read_handler = trace ? &geforce3::mmio_read_as<true> : &geforce3::mmio_read_as<false>;
     mmio_write_handler = trace ? &geforce3::mmio_write_as<true> : &geforce3::mmio_write_as<false>;
     vram_write_handler = trace ? &geforce3::vram_write_as<true> : &geforce3::vram_write_as<false>;
-    gpu.port.method_observed = !trace ? nullptr : +[](void *c, u32 subchannel, u32 method, u32 parameter, bool implemented) {
+    gpu.observe_methods(!trace ? nullptr : +[](void *c, u32 subchannel, u32 method, u32 parameter, bool implemented) {
         auto &card = *static_cast<geforce3 *>(c);
         const u32 channel = card.gpu.pfifo.cache.push1 & 0x1f;
         card.trace_access('M', (channel << 24) | (subchannel << 16) | method, 4, parameter, implemented);
-    };
+    });
 }
 
 void geforce3::trace_flush() {
