@@ -201,6 +201,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::latest_alias(gpu_surface *surface) {
 void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *target) {
     gpu_surface *source = latest_alias(target);
     if (source == target) return;
+    const VkImageLayout was = source->color_layout;
     image_barrier(command, source->color, VK_IMAGE_ASPECT_COLOR_BIT, source->color_layout,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     image_barrier(command, target->color, VK_IMAGE_ASPECT_COLOR_BIT, target->color_layout,
@@ -212,6 +213,9 @@ void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *targ
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     target->drawn = source->drawn;
     target->channels = source->channels;
+    // The draw this pass begins with may read it as a texture.
+    if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        image_barrier(command, source->color, VK_IMAGE_ASPECT_COLOR_BIT, source->color_layout, was);
 }
 
 void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit) {
@@ -525,6 +529,7 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
         found = &surface.regions.back();
     }
     if (found->copied != surface.drawn) {
+        const VkImageLayout was = surface.color_layout;
         image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         image_barrier(command, found->image, VK_IMAGE_ASPECT_COLOR_BIT, found->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -536,6 +541,9 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         image_barrier(command, found->image, VK_IMAGE_ASPECT_COLOR_BIT, found->layout,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        // Another stage of the same draw may read the whole.
+        if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, was);
         found->copied = surface.drawn;
     }
     u8 byte_of[4];
