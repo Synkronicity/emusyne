@@ -2008,7 +2008,47 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 const auto parks = [&](const native_region_layout::edge &e) {
                     return e.park && e.lap < lap_parks.size() && lap_parks[e.lap];
                 };
+                // As emit_wait_call_edge, the guest's RFLAGS kept: R less the budget at the last lap against the
+                // wait's cycles, and two marks before the laps to the deadline are passed over.
+                const auto wait_call = [&](const native_region_layout::edge &e) {
+                    const u32 cost = e.wait_cost, mark = e.wait_mark, again = wait_call_second_mark(mark);
+                    body.byte(0x9c); // pushfq
+                    body.mem(0x8b, 8, 15, l.wait_cycle_budget, true); // mov r8,[budget]
+                    body.mem(0x89, 13, 15, l.wait_cycle_budget, true); // mov [budget],r13
+                    body.bytes({0x4d, 0x89, 0xe9}); // mov r9,r13
+                    body.bytes({0x4d, 0x29, 0xc1}); // sub r9,r8
+                    body.bytes({0x49, 0x81, 0xf9}); body.imm32(cost); // cmp r9,cost
+                    const auto lap = body.branch(0x5); // jne
+                    body.mem(0x8b, 8, 15, l.wait_cycle_from); // mov r8d,[from]
+                    body.bytes({0x41, 0x81, 0xf8}); body.imm32(mark); // cmp r8d,mark
+                    const auto second = body.branch(0x4); // je
+                    body.bytes({0x41, 0x81, 0xf8}); body.imm32(again); // cmp r8d,again
+                    const auto other = body.branch(0x5); // jne
+                    body.mem(0xc7, 0, 15, l.wait_cycle_from); body.imm32(0);
+                    body.bytes({0x4d, 0x85, 0xed}); // test r13,r13
+                    const auto due = body.branch(0xd); // jge
+                    body.bytes({0x50, 0x52}); // push rax; push rdx
+                    body.bytes({0x4c, 0x89, 0xe8, 0x48, 0xf7, 0xd0}); // mov rax,r13; not rax
+                    if (cost > 1) body.udiv_rax(cost);
+                    body.mov64(2, cost);
+                    body.bytes({0xc4, 0x62, 0xbb, 0xf6, 0xc8}); // mulx r9,r8,rax
+                    body.bytes({0x4f, 0x8d, 0x2c, 0x28}); // lea r13,[r8+r13]
+                    body.mem(0x8b, 9, 15, l.wait_idle_ticks, true);
+                    body.bytes({0x4f, 0x8d, 0x0c, 0x08}); // lea r9,[r8+r9]
+                    body.mem(0x89, 9, 15, l.wait_idle_ticks, true);
+                    body.add_mem_neutral(15, l.wait_idles, 1);
+                    body.bytes({0x5a, 0x58}); // pop rdx; pop rax
+                    body.byte(0xe9); const auto passed = body.code.size(); body.imm32(0);
+                    body.bind(second);
+                    body.mem(0xc7, 0, 15, l.wait_cycle_from); body.imm32(again);
+                    body.byte(0xe9); const auto marked = body.code.size(); body.imm32(0);
+                    body.bind(lap); body.bind(other);
+                    body.mem(0xc7, 0, 15, l.wait_cycle_from); body.imm32(mark);
+                    body.bind(due); body.bind(passed); body.bind(marked);
+                    body.byte(0x9d); // popfq
+                };
                 const auto edge = [&](const native_region_layout::edge &e, bool last) {
+                    if (wait_call_idles(st, e)) wait_call(e);
                     if (e.block == region::no_index) {
                         body.mem(0x8d, 11, 11, e.guest_offset); region_dispatch(); return;
                     }
