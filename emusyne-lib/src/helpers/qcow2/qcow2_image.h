@@ -90,7 +90,10 @@ struct image {
     // snapshot shares is freed (punched out of the file, and cut off at the next flush when it ends the
     // file). As qemu's discard leaves an image, so xemu opens it as it opens its own.
     [[nodiscard]] bool discard(u64 offset, u64 bytes);
-    [[nodiscard]] bool write_tables();
+    // What is written so far goes to the drive. Another thread may read and write the image meanwhile; what this
+    // returns goes to write_tables, as an error is reported to one flush only.
+    [[nodiscard]] bool push_data();
+    [[nodiscard]] bool write_tables(bool pushed = true);
     [[nodiscard]] bool flush();
     [[nodiscard]] bool close();
     [[nodiscard]] bool create_snapshot(const snapshot_request &request);
