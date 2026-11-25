@@ -342,6 +342,8 @@ void core<V>::reset() {
 
 #include "ci/compiler.inc"
 
+#include "ci/wait_laps.inc"
+
 #include "memory/access.inc"
 
 template<variants V>
@@ -1844,6 +1846,7 @@ void core<V>::run(u64 *master_cycles, const i64 *next_event,
             end_scheduler_slice();
             return;
         }
+        if (wait_loops_idle && !virtual_block_active) skip_wait_laps(master_cycles);
         if (!virtual_block_active) begin_virtual_block();
         if (!active_cached_block && !pending_decode_block) {
             const u32 offset = traits::isa386 && segd[SEG_CS].db ? regs.EIP : regs.IP;

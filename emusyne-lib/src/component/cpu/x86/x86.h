@@ -4995,6 +4995,16 @@ private:
     [[nodiscard]] bool decode_region_instruction(
         u32 instruction_eip, decoded_cell_build &cell, const region::snapshot &source,
         std::array<u32, 15> &physical_bytes, std::array<u8, 15> &code_bytes);
+    // Waits found where run slices of a fixed clock start (ci/wait_laps.inc).
+    struct wait_lap;
+    struct wait_lap_start { u32 eip{}; u8 fails{}, rest{}; };
+    struct wait_lap_kept { u32 eip{}; std::array<u8, 15> bytes{}; decoded_cell_build cell; };
+    static constexpr u32 wait_lap_cell_count = 128;
+    std::array<wait_lap_start, 64> wait_lap_starts{};
+    std::vector<wait_lap_kept> wait_lap_cells;
+    [[nodiscard]] const decoded_cell_build *wait_lap_cell(u32 eip, decoded_cell_build &apart);
+    [[nodiscard]] bool run_wait_lap(wait_lap &state);
+    void skip_wait_laps(u64 *master_cycles);
     [[nodiscard]] decoded_region discover_cached_region(
         u32 start_eip, const region::snapshot &source, region::limits budget,
         const std::vector<u32> &excluded = {});

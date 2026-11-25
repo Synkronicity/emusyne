@@ -24,6 +24,7 @@ CPU inventory with `python3 tools/audits/core_switch_inventory.py --scope x86`.
 | Decode and shared graph discovery | `decode/decoder.inc`, `x86_region.h`; immutable native snapshot contract in `x86_native_region.h` |
 | CI construction and publication | `ci/compiler.inc`; includes clock-derived CFG budget policy |
 | CI execution and callable selection | `ci/execute.inc`: flat `resolve_cell_exec` owner chain, continuations, chain entry/terminal and generic fallback |
+| Waits passed over where a fixed clock's run slice starts | `ci/wait_laps.inc`: two laps simulated on a copy of the state, any loop the generators' wait detectors do not see (they follow no call) |
 | Direct CI operations | `ci/direct_memory.inc`, `direct_control.inc`, `direct_system.inc`, `direct_segment.inc`, `direct_far.inc`, `direct_string.inc`, `direct_simd.inc`, `direct_x87.inc`, `direct_scalar.inc` |
 | Architectural instruction bodies | `ci/opcodes.inc`, `opcodes_string.inc`, `opcodes_simd.inc`, `opcodes_x87.inc`; x87 values/precision/environment in `x87.h` |
 | Decoded owner lifecycle and invalidation | `ci/owner_lifecycle.inc`, `x86_dispatch_sources.h`; owner state remains in `x86.h` |
