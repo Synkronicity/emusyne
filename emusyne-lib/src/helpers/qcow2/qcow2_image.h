@@ -60,6 +60,8 @@ struct image {
 
     [[nodiscard]] u64 size() const { return disk_bytes; }
     [[nodiscard]] bool read(u64 offset, std::span<u8> out);
+    // The first byte from `offset` on that a read takes from a file, or `end`: what is before it reads as zeros.
+    [[nodiscard]] bool next_data(u64 offset, u64 end, u64 &first);
     [[nodiscard]] bool read_snapshot(u32 index, u64 offset, std::span<u8> out);
     [[nodiscard]] const std::vector<snapshot> &snapshots() const { return snaps; }
     [[nodiscard]] i64 find_snapshot(std::string_view id_or_name) const;

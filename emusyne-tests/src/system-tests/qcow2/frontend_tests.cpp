@@ -415,8 +415,291 @@ void held_by_qemu(const qemu_tools &q, const std::string &work) {
     check(ok, "qemu holds: the attach succeeds once qemu-io is done");
 }
 
-#if !defined(_WIN32) // a file another handle reads cannot be written there
 std::atomic<u64> spare{};
+
+// The queue of writes and the copy in memory, against a model: what the machine reads is always the newest, while
+// the image takes the writes slowly, the copy loads, runs out of room or goes back, and after a close the file has all.
+std::atomic<u32> slow_us{}, load_us{}, write_back_us{};
+std::atomic<u32> write_backs{};
+std::atomic<bool> refuse{};
+std::atomic<u64> image_writes{};
+bool before_disk(qcow2_disk_steps step) {
+    if (step != DS_write) {
+        write_backs += step == DS_write_back;
+        const u32 us = step == DS_load ? load_us.load() : write_back_us.load();
+        if (us) std::this_thread::sleep_for(std::chrono::microseconds(us));
+        return true;
+    }
+    if (const u32 us = slow_us.load()) std::this_thread::sleep_for(std::chrono::microseconds(us));
+    if (refuse.load()) return false;
+    image_writes.fetch_add(1);
+    return true;
+}
+
+struct disk_random {
+    u64 state;
+    u64 next() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    }
+    u64 below(u64 limit) { return next() % limit; }
+};
+
+synth_spec queue_spec() {
+    synth_spec spec;
+    spec.size = 320 * cluster - 1024;
+    for (u64 c = 0; c < 320; c += 1 + c % 3)
+        if (c % 16 != 9) spec.clusters.push_back({c, c % 11 == 4 ? SK_zero : c % 7 == 3 ? SK_compressed : SK_data, static_cast<u8>(c * 5 + 1)});
+    return spec;
+}
+
+void queued(const std::string &work) {
+    const synth_image source = build_image(queue_spec());
+    const std::string path = work + "/queued.qcow2";
+    const u64 size = source.expected.size();
+    qcow2_disk_before = &before_disk;
+    raw_disc_spare_memory = [] { return spare.load(); };
+    for (u64 seed = 1; seed <= 16; ++seed) {
+        const std::string name = "queued writes " + std::to_string(seed) + ": ";
+        if (!check(save_file(path, source.image), name + "saved")) break;
+        disk_random r{seed * 0x9e3779b97f4a7c15ull};
+        // Room for the whole disk, for a part of it, for none.
+        spare = host_memory_margin() + (seed % 4 == 3 ? 0 : seed % 4 == 2 ? 40 * cluster : 1ull << 30);
+        slow_us = seed % 3 == 0 ? 0 : seed % 3 == 1 ? 300 : 3000;
+        load_us = seed % 2 ? 0 : 3000;
+        std::vector<u8> model = source.expected;
+        attached disk(path, false);
+        if (!check(disk.ok, name + "attached (" + disk.error + ")")) break;
+        bool same = true, ok = true;
+        std::vector<bool> given(size / cluster + 1);
+        for (u32 step = 0; step < 900 && same && ok; ++step) {
+            const u64 kind = r.below(100);
+            const u64 whole = r.below(4) == 0;
+            u64 offset = whole ? r.below(size / cluster) * cluster : r.below(size / 512) * 512;
+            u64 bytes = whole ? cluster * (1 + r.below(2)) : 512 * (1 + r.below(r.below(5) ? 16 : 256));
+            bytes = std::min(bytes, size - offset);
+            if (kind < 45) {
+                std::vector<u8> data(bytes);
+                const u8 base = static_cast<u8>(r.next());
+                for (u64 n = 0; n < bytes; ++n) data[n] = static_cast<u8>(base + n * 7 + (n >> 9));
+                ok = disk.write(offset, data);
+                std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(offset));
+            } else if (kind < 95) {
+                std::vector<u8> got(bytes);
+                ok = disk.read(offset, got);
+                same = std::equal(got.begin(), got.end(), model.begin() + static_cast<std::ptrdiff_t>(offset));
+            } else if (kind < 97) {
+                ok = disk.flush();
+            } else if (kind < 99) {
+                // What a whole cluster given back reads as is the image's to say.
+                offset = offset / cluster * cluster;
+                bytes = std::min(cluster, size - offset);
+                std::vector<u8> got(bytes);
+                ok = disk.files.disc_rd.discard(disk.files.disc_rd.ctx, offset, bytes) && disk.read(offset, got);
+                same = std::all_of(got.begin(), got.end(), [](u8 v) { return !v; }) ||
+                       std::equal(got.begin(), got.end(), model.begin() + static_cast<std::ptrdiff_t>(offset));
+                std::copy(got.begin(), got.end(), model.begin() + static_cast<std::ptrdiff_t>(offset));
+            } else if (seed % 5 == 0) {
+                spare = 0; // short of memory: the copy goes back within a second or so
+            } else std::this_thread::sleep_for(std::chrono::microseconds(r.below(3000)));
+        }
+        check(ok, name + "every request is answered");
+        check(same, name + "every read is of the newest bytes");
+        if (seed % 5 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+        check(disk_matches(disk, model), name + "the whole disk reads as written");
+        disk.close();
+        opened_image reopened = open_path(path, host_options());
+        if (!check(reopened.img != nullptr, name + "reopened (" + reopened.error + ")")) break;
+        check(reads_match(*reopened.img, model, ~0u, name + "the file"), name + "closing left the file with every write");
+        check(reopened.img->check().clean(), name + "our check finds nothing");
+    }
+    slow_us = load_us = 0;
+    spare = host_memory_margin() + (1ull << 30);
+
+    // A write is taken at once however slow the image is; a flush waits for every write before it.
+    {
+        check(save_file(path, source.image), "queue: saved");
+        attached disk(path, false);
+        std::vector<u8> model = source.expected;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        slow_us = 20000;
+        image_writes = 0;
+        const auto began = std::chrono::steady_clock::now();
+        bool ok = disk.ok;
+        for (u32 n = 0; n < 20; ++n) {
+            const std::vector<u8> data(cluster, static_cast<u8>(n + 1));
+            ok &= disk.write(n * cluster, data);
+            std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(n * cluster));
+        }
+        const auto taken = std::chrono::steady_clock::now() - began;
+        check(ok && taken < std::chrono::milliseconds(150), "queue: twenty slow writes are taken at once");
+        check(disk_matches(disk, model), "queue: they read back while they wait");
+        check(disk.flush() && image_writes.load() == 20, "queue: a flush returns when the image has them all");
+        slow_us = 0;
+    }
+
+    // Past its limit a write waits for room; none is lost.
+    {
+        check(save_file(path, source.image), "queue limit: saved");
+        attached disk(path, false);
+        std::vector<u8> model = source.expected;
+        slow_us = 300;
+        bool ok = disk.ok;
+        for (u32 n = 0; n < 1400 && ok; ++n) {
+            const std::vector<u8> data(cluster, static_cast<u8>(n * 3 + 1));
+            const u64 at = (n % 300) * cluster;
+            ok = disk.write(at, data);
+            std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(at));
+        }
+        slow_us = 0;
+        check(ok && disk_matches(disk, model), "queue limit: every write is taken and reads back");
+    }
+
+    // An image that refuses: the next write and a flush say so, what was taken stays readable and goes in once it can.
+    {
+        check(save_file(path, source.image), "refused: saved");
+        attached disk(path, false);
+        std::vector<u8> model = source.expected;
+        refuse = true;
+        const std::vector<u8> first(cluster, 0x5a), second(cluster, 0xa5);
+        check(disk.write(3 * cluster, first), "refused: the first write is taken");
+        std::copy(first.begin(), first.end(), model.begin() + 3 * static_cast<std::ptrdiff_t>(cluster));
+        check(!disk.flush(), "refused: a flush fails");
+        check(!disk.write(4 * cluster, second), "refused: the next write fails");
+        check(disk_matches(disk, model), "refused: the write that was taken reads back, the other is not there");
+        refuse = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+        check(disk.flush() && disk.write(4 * cluster, second), "refused: once it can, it goes in and others are taken");
+        std::copy(second.begin(), second.end(), model.begin() + 4 * static_cast<std::ptrdiff_t>(cluster));
+        disk.close();
+        opened_image reopened = open_path(path, host_options());
+        check(reopened.img && reads_match(*reopened.img, model, ~0u, "refused: the file"), "refused: the file has both");
+    }
+
+    // Closed while it refuses, it ends; the image is whole without the write.
+    {
+        check(save_file(path, source.image), "refused at close: saved");
+        attached disk(path, false);
+        refuse = true;
+        check(disk.write(6 * cluster, std::vector<u8>(512, 0x11)), "refused at close: the write is taken");
+        disk.close();
+        refuse = false;
+        opened_image reopened = open_path(path, host_options());
+        check(reopened.img && reopened.img->check().clean(), "refused at close: our check finds nothing");
+        check(reopened.img && reads_match(*reopened.img, source.expected, ~0u, "refused at close: the file"),
+              "refused at close: the file is as it was");
+    }
+
+    // Small clusters, so that the refcount table grows as the machine writes, with write-backs that take long and
+    // flushes, reads and discards beside them: what waits for a write-back has the image to itself.
+    for (u64 seed = 1; seed <= 2; ++seed) {
+        synth_spec small;
+        small.cluster_bits = 9;
+        small.size = 24ull << 20;
+        const std::string name = "growing " + std::to_string(seed) + ": ";
+        check(save_file(path, build_image(small).image), name + "saved");
+        spare = seed == 1 ? 0 : host_memory_margin() + (1ull << 30);
+        write_back_us = 3000000;
+        write_backs = 0;
+        std::vector<u8> model(small.size);
+        attached disk(path, false);
+        disk_random r{seed * 977};
+        std::atomic<bool> stop{};
+        std::atomic<bool> fine{true};
+        // Its own part of the disk: the last 4 MB.
+        const u64 mine = small.size - (4ull << 20);
+        std::thread other([&] {
+            disk_random q{seed * 31};
+            std::vector<u8> got(4096), part(4ull << 20);
+            u32 flushed = 0;
+            while (!stop.load()) {
+                const u64 at = q.below((part.size() - 4096) / 512) * 512;
+                const u64 kind = q.below(20);
+                if (kind < 8) {
+                    const std::vector<u8> data(4096, static_cast<u8>(1 + q.below(255)));
+                    if (!disk.write(mine + at, data)) fine = false;
+                    std::copy(data.begin(), data.end(), part.begin() + static_cast<std::ptrdiff_t>(at));
+                } else if (kind < 18) {
+                    if (!disk.read(mine + at, got) || !std::equal(got.begin(), got.end(), part.begin() + static_cast<std::ptrdiff_t>(at))) fine = false;
+                } else if (kind == 18) {
+                    if (!disk.files.disc_rd.discard(disk.files.disc_rd.ctx, mine + at, 4096)) fine = false;
+                    std::fill_n(part.begin() + static_cast<std::ptrdiff_t>(at), 4096, static_cast<u8>(0));
+                } else if (seed == 2 && write_backs.load() != flushed) { // one is in flight
+                    flushed = write_backs.load();
+                    if (!disk.flush()) fine = false;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(q.below(400)));
+            }
+            std::copy(part.begin(), part.end(), model.begin() + static_cast<std::ptrdiff_t>(mine));
+        });
+        bool ok = disk.ok, same = true;
+        u32 n = 0;
+        const auto wait_for_write_back = [&] {
+            const u32 had = write_backs.load();
+            for (u32 ms = 0; ms < 8000 && write_backs.load() == had; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        for (u64 at = 0; at + 8192 <= mine && ok && same;) {
+            // The table grows at 8 and at 16 MB: a write-back is in flight then.
+            if (at == 7ull << 20 || at == 15ull << 20) wait_for_write_back();
+            {
+                std::vector<u8> data(8192);
+                for (u8 &v : data) v = static_cast<u8>(r.next());
+                ok = disk.write(at, data);
+                std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(at));
+                at += 8192;
+            }
+            std::vector<u8> got(2048);
+            const u64 from = std::min(r.below((at + 4096) / 512) * 512, mine - 2048);
+            ok &= disk.read(from, got);
+            same = std::equal(got.begin(), got.end(), model.begin() + static_cast<std::ptrdiff_t>(from));
+            if (n++ % 4 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        stop = true;
+        other.join();
+        write_back_us = 0;
+        check(ok && same && fine.load(), name + "every read is of the newest bytes");
+        check(write_backs.load() > 0, name + "a write-back was in flight");
+        check(disk_matches(disk, model), name + "the whole disk reads as written");
+        disk.close();
+        opened_image reopened = open_path(path, host_options());
+        if (!check(reopened.img != nullptr, name + "reopened (" + reopened.error + ")")) break;
+        check(reads_match(*reopened.img, model, ~0u, name + "the file"), name + "closing left the file with every write");
+        check(reopened.img->check().clean(), name + "our check finds nothing");
+    }
+    spare = host_memory_margin() + (1ull << 30);
+
+    // Reads on another thread, as the save tools', while the machine writes: each is of one write or another, whole.
+    {
+        check(save_file(path, source.image), "two readers: saved");
+        attached disk(path, false);
+        slow_us = 200;
+        bool ok = disk.ok;
+        for (u64 c = 0; c < 64; ++c) ok &= disk.write(c * cluster, std::vector<u8>(cluster, 1));
+        std::atomic<bool> stop{};
+        std::atomic<bool> whole{true};
+        std::thread other([&] {
+            disk_random r{77};
+            std::vector<u8> got(cluster);
+            while (!stop.load()) {
+                if (!disk.read(r.below(64) * cluster, got)) whole = false;
+                if (!got[0] || !std::all_of(got.begin(), got.end(), [&](u8 v) { return v == got[0]; })) whole = false;
+            }
+        });
+        disk_random r{78};
+        for (u32 n = 0; n < 1500 && ok; ++n) ok = disk.write(r.below(64) * cluster, std::vector<u8>(cluster, static_cast<u8>(1 + r.below(255))));
+        stop = true;
+        other.join();
+        slow_us = 0;
+        check(ok && whole.load(), "two readers: every read is of whole writes");
+    }
+    std::filesystem::remove(path);
+    qcow2_disk_before = nullptr;
+    raw_disc_spare_memory = nullptr;
+}
+
+#if !defined(_WIN32) // a file another handle reads cannot be written there
 
 // A disc's copy in memory, shown by what its file holds after the load: where the copy answers, a changed
 // file is not seen.
@@ -506,6 +789,7 @@ int run_frontend(const std::string &work) {
     imports(work);
     new_disks(q, work);
     nvram_files(work);
+    queued(work);
 #if !defined(_WIN32)
     disc_in_memory(work);
 #endif
