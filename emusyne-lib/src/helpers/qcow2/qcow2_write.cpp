@@ -620,9 +620,14 @@ bool image::trim_end() {
     return true;
 }
 
-bool image::write_tables() {
+bool image::push_data() {
+    return file->barrier() && (!data_file || data_file->barrier());
+}
+
+bool image::write_tables(bool pushed) {
     if (!write_enabled) return true;
     if (write_broken) return fail("an earlier change failed: " + last_error);
+    if (!pushed) return write_failure("cannot flush the image");
     return commit();
 }
 
