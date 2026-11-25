@@ -145,8 +145,10 @@ CT_OPTION_CHOICES(dsp_emulation_choices,
     CT_CHOICE("emulated", "On (accurate)", 1),
     CT_CHOICE("off", "Off (performance)", 0));
 CT_OPTION_CHOICES(disc_loading_choices,
+    CT_CHOICE("auto", "Automatic", 5),
     CT_CHOICE("async", "Into memory in the background", 0),
     CT_CHOICE("ram", "Into memory before it starts", 2),
+    CT_CHOICE("ahead", "Read ahead (system's file cache)", 4),
     CT_CHOICE("stream", "Read as needed (minimal memory)", 3));
 CT_OPTION_CHOICES(network_choices,
     CT_CHOICE("off", "No cable", 0),
@@ -219,11 +221,13 @@ CT_OPTIONS(options,
                        "slow as the console's drives, the DVD spinning up before it reads a disc "
                        "(after power-on and when its tray closes). Instant: inside the request "
                        "(breaks some loading screens).")),
-    CT_FRONTEND_OPTION_CHOICE("chd_mode", "Game disc loading", 0, disc_loading_choices, CT_OPTION_POWER_ON,
+    CT_FRONTEND_OPTION_CHOICE("chd_mode", "Game disc loading", 5, disc_loading_choices, CT_OPTION_POWER_ON,
         CT_OPTION_CATEGORY("Storage"),
-        CT_OPTION_HELP("How the game disc reaches memory. In the background: it loads while "
-                       "the game runs. Before it starts: the game waits for it. Read as needed: "
-                       "no memory used, but a slow drive can stutter.")),
+        CT_OPTION_HELP("How the game disc reaches memory. Automatic: in the background if the disc is under "
+                       "a quarter of this computer's memory, otherwise read ahead. In the background: it "
+                       "loads while the game runs. Before it starts: the game waits for it. Read ahead: "
+                       "the system's file cache holds what fits, and drops it when other programs need "
+                       "the memory. Read as needed: no memory used, but a slow drive can stutter.")),
     CT_FRONTEND_OPTION_CHOICE("render_scale", "Render scale", 0, render_scale_choices, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
         CT_OPTION_HELP("The 3D's size as a multiple of the Xbox's resolution. Auto (Performance): the "

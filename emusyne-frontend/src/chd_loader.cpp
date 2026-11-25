@@ -170,6 +170,8 @@ bool chd_load_begin(multi_file_set *ROMs, const char *path, chd_load_job &job, c
     if (!is_gdrom) job.segs.push_back({0u, 150u, total_sectors});
 
     CHD_LOAD_MODE mode = ROMs->chd_mode;
+    if (mode == CHD_AUTO) mode = CHD_ASYNC;
+    if (mode == CHD_READ_AHEAD) mode = CHD_STREAM;
     if ((mode == CHD_ASYNC || mode == CHD_TO_RAM) && too_large_to_load(fad_total)) {
         mode = CHD_STREAM;
         printf("[CHD] %.1f GB is more than half this computer's memory (%.1f GB): streamed\n",

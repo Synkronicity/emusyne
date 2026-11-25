@@ -74,6 +74,8 @@ enum CHD_LOAD_MODE {
     CHD_TO_DISC = 1,
     CHD_TO_RAM = 2,
     CHD_STREAM = 3,
+    CHD_READ_AHEAD = 4,
+    CHD_AUTO = 5,
 };
 
 struct multi_file_set {

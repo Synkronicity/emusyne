@@ -432,15 +432,17 @@ void disc_in_memory(const std::string &work) {
         std::vector<u8> out(bytes);
         return files.disc_rd.read_bytes(files.disc_rd.ctx, offset, out.data(), bytes) ? out : std::vector<u8>{};
     };
-    for (const CHD_LOAD_MODE mode : {CHD_TO_RAM, CHD_ASYNC}) {
-        const std::string name = mode == CHD_TO_RAM ? "disc before it starts: " : "disc in the background: ";
+    for (const CHD_LOAD_MODE mode : {CHD_TO_RAM, CHD_ASYNC, CHD_AUTO}) {
+        const std::string name = mode == CHD_TO_RAM  ? "disc before it starts: "
+                                 : mode == CHD_ASYNC ? "disc in the background: "
+                                                     : "small disc, automatic: ";
         if (!check(save_file(path, disc), name + "saved")) break;
         spare = host_memory_margin() + (1ull << 30);
         multi_file_set files;
         files.chd_mode = mode;
         if (!check(raw_disc_attach(&files, path.c_str(), 0, size, "test disc"), name + "attached")) break;
         check(reads(files, 0, size) == disc, name + "reads as the file");
-        std::this_thread::sleep_for(std::chrono::milliseconds(mode == CHD_ASYNC ? 1500 : 0));
+        std::this_thread::sleep_for(std::chrono::milliseconds(mode == CHD_TO_RAM ? 0 : 1500));
         check(save_file(path, other), name + "file changed");
         check(reads(files, 0, size) == disc, name + "reads from memory");
         // Short of memory, the copy goes back while the machine reads the disc: a read is of one or the other.
@@ -465,6 +467,29 @@ void disc_in_memory(const std::string &work) {
     files.chd_mode = CHD_TO_RAM;
     check(raw_disc_attach(&files, path.c_str(), 0, size, "test disc") && save_file(path, other) && reads(files, 0, size) == other,
           "disc without room: read from the file");
+    // Read ahead, the file answers each read.
+    check(save_file(path, disc), "disc read ahead: saved");
+    spare = host_memory_margin() + (1ull << 30);
+    files.chd_mode = CHD_READ_AHEAD;
+    if (check(raw_disc_attach(&files, path.c_str(), 0, size, "test disc"), "disc read ahead: attached")) {
+        check(reads(files, 0, size) == disc, "disc read ahead: reads as the file");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        check(save_file(path, other) && reads(files, 0, size) == other, "disc read ahead: read from the file");
+    }
+    // A disc in memory would answer the blocks it found empty with zeros.
+    const u64 large = (host_physical_memory() / 4 + 2047) / 2048 * 2048;
+    spare = host_memory_margin() + (64ull << 20);
+    files.chd_mode = CHD_AUTO;
+    check(save_file(path, {}), "large disc, automatic: saved");
+    std::filesystem::resize_file(path, large);
+    if (check(raw_disc_attach(&files, path.c_str(), 0, large, "test disc"), "large disc, automatic: attached")) {
+        check(reads(files, 0, 4096) == std::vector<u8>(4096), "large disc, automatic: reads as the file");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::fstream(path, std::ios::binary | std::ios::in | std::ios::out).write(reinterpret_cast<const char *>(other.data()), 4096);
+        check(reads(files, 0, 4096) == std::vector<u8>(4096, 0xee), "large disc, automatic: read from the file");
+    }
+    files.disc_source.reset();
+    std::filesystem::remove(path);
     raw_disc_spare_memory = nullptr;
 }
 #endif

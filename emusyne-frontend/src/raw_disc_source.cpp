@@ -149,6 +149,7 @@ struct raw_disc {
     std::string what;
     u64 base{}, size{};
     u8 *memory{};
+    bool ahead{};
     std::vector<std::atomic<u8>> state;
     std::vector<u8> done;
     const u64 margin{host_memory_margin()}; // left free
@@ -196,8 +197,21 @@ struct raw_disc {
                 return true;
             }
         }
-        if (memory) jump.store(offset / chunk, std::memory_order_relaxed);
+        if (memory || ahead) jump.store(offset / chunk, std::memory_order_relaxed);
         return file.read(base + offset, out, bytes);
+    }
+    // The next chunk to load, from where the game last read the file.
+    u64 next_chunk(u64 cursor) {
+        if (const u64 asked = jump.exchange(none, std::memory_order_relaxed); asked != none) cursor = asked;
+        const u64 chunks = done.size();
+        for (u64 n = 0; n < chunks && done[cursor]; ++n) cursor = (cursor + 1) % chunks;
+        return cursor;
+    }
+    bool load_chunk(u64 at, u8 *out, u64 bytes) const {
+        if (loading.read(base + at, out, bytes)) return true;
+        std::fprintf(stderr, "[disc] %s: a read of the load failed at %.1f GB: the rest is read as asked\n", what.c_str(),
+                     static_cast<f64>(at) / (1 << 30));
+        return false;
     }
     // `room`: what the loader may still take before it asks the system again.
     bool take(u64 b, u64 &room) {
@@ -252,16 +266,9 @@ struct raw_disc {
         u64 cursor = 0, left = chunks, room = 0;
         bool short_of_memory = false;
         while (left && !stop.load(std::memory_order_relaxed) && !short_of_memory) {
-            if (const u64 asked = jump.exchange(none, std::memory_order_relaxed); asked != none) cursor = asked;
-            u64 c = cursor;
-            for (u64 n = 0; n < chunks && done[c]; ++n) c = (c + 1) % chunks;
-            const u64 at = c * chunk, n = std::min(chunk, size - at), spare = spare_memory();
+            const u64 c = next_chunk(cursor), at = c * chunk, n = std::min(chunk, size - at), spare = spare_memory();
             room = spare > margin ? spare - margin : 0;
-            if (!loading.read(base + at, staging.data(), n)) {
-                std::fprintf(stderr, "[disc] %s: a read of the load failed at %.1f GB: the rest is read as asked\n",
-                             what.c_str(), static_cast<f64>(at) / (1 << 30));
-                return;
-            }
+            if (!load_chunk(at, staging.data(), n)) return;
             for (u64 off = 0; off < n && !short_of_memory; off += block) {
                 const u64 b = (at + off) / block, m = std::min(block, n - off);
                 if (state[b].load(std::memory_order_relaxed) != in_file) continue;
@@ -283,6 +290,26 @@ struct raw_disc {
         else if (!left)
             std::fprintf(stderr, "[disc] %s: in memory, %.1f s (%.0f MB of data, the rest empty)\n", what.c_str(), seconds, data);
     }
+    // The system's cache holds what this reads and counts it as free, so what is spare at the start bounds it
+    // and not what is spare as it goes.
+    void read_ahead() {
+        const auto started = std::chrono::steady_clock::now();
+        const u64 spare = spare_memory(), most = spare > margin ? spare - margin : 0;
+        std::vector<u8> staging(static_cast<size_t>(std::min(chunk, size)));
+        u64 cursor = 0, total = 0;
+        while (total < size) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            const u64 c = next_chunk(cursor), at = c * chunk, n = std::min(chunk, size - at);
+            if (n > most - total || spare_memory() < margin) break;
+            if (!load_chunk(at, staging.data(), n)) return;
+            done[c] = 1;
+            cursor = (c + 1) % done.size();
+            total += n;
+        }
+        const f64 seconds = std::chrono::duration<f64>(std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "[disc] %s: %.0f MB read ahead, %.1f s%s\n", what.c_str(), static_cast<f64>(total) / (1 << 20),
+                     seconds, total < size ? ": the rest is read as asked" : "");
+    }
 };
 bool read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
     return static_cast<raw_disc *>(ctx)->read(offset, out, bytes);
@@ -298,6 +325,7 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
         return false;
     }
     CHD_LOAD_MODE mode = mfs->chd_mode;
+    if (mode == CHD_AUTO) mode = size < host_physical_memory() / 4 ? CHD_ASYNC : CHD_READ_AHEAD;
 #if defined(__ANDROID__)
     // Android takes an app's anonymous memory back well before it runs out. The kernel's cache of
     // the file holds a disc as well and lets it go for free.
@@ -306,12 +334,22 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
         std::fprintf(stderr, "[disc] %s: read as asked (Android: the system's file cache holds it)\n", what);
     }
 #endif
-    if (mode != CHD_STREAM && too_large_to_load(size)) {
-        mode = CHD_STREAM;
-        std::fprintf(stderr, "[disc] %s: %.1f GB is more than half this computer's memory (%.1f GB): read as asked\n",
+    if (mode != CHD_STREAM && mode != CHD_READ_AHEAD && too_large_to_load(size)) {
+        mode = CHD_READ_AHEAD;
+        std::fprintf(stderr, "[disc] %s: %.1f GB is more than half this computer's memory (%.1f GB): not held in it\n",
                      what, static_cast<f64>(size) / (1 << 30), static_cast<f64>(host_physical_memory()) / (1 << 30));
     }
-    if (mode != CHD_STREAM) {
+    if (mode == CHD_READ_AHEAD) {
+        if (!disc->loading.open(path)) std::fprintf(stderr, "[disc] %s: read as asked\n", what);
+        else {
+            disc->ahead = true;
+            disc->done.assign((size + chunk - 1) / chunk, 0);
+            disc->loading.low_priority();
+            std::fprintf(stderr, "[disc] %s: %.1f GB, read ahead into the system's file cache\n", what,
+                         static_cast<f64>(size) / (1 << 30));
+            disc->loader = std::thread([raw = disc.get()] { raw->read_ahead(); });
+        }
+    } else if (mode != CHD_STREAM) {
         const u64 spare = spare_memory();
         if (spare < disc->margin)
             std::fprintf(stderr, "[disc] %s: this machine has no memory to spare (%.1f GB free): read as asked\n",

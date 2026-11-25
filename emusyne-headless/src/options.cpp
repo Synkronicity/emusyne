@@ -648,7 +648,9 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
             else if (m == "disc") cli.chd_mode = CHD_TO_DISC;
             else if (m == "async") cli.chd_mode = CHD_ASYNC;
             else if (m == "stream") cli.chd_mode = CHD_STREAM;
-            else { printf("--chd-mode expects ram|disc|async|stream\n"); return 1; }
+            else if (m == "ahead") cli.chd_mode = CHD_READ_AHEAD;
+            else if (m == "auto") cli.chd_mode = CHD_AUTO;
+            else { printf("--chd-mode expects ram|disc|async|stream|ahead|auto\n"); return 1; }
             cli.options.emplace_back("chd_mode", static_cast<i32>(cli.chd_mode));
         }
         else if (a == "--session-disk") cli.session_disk = true;
