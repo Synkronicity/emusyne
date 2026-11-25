@@ -829,9 +829,7 @@ void core<V>::native_promote_site(void *artifact, u32 cell, promoted_site kind) 
         if (st->lcache)
             for (u32 n = 0; n < st->lc_entries; n++)
                 if (old_code(st->lcache[n].entry)) st->lcache[n].entry = nullptr;
-        if (st->slcache)
-            for (u32 n = 0; n < st->sl_entries; n++)
-                if (old_code(st->slcache[n].entry)) st->slcache[n].entry = nullptr;
+        J::forget_slow_links(*st, old_artifact, J::FPV_COUNT);
 
         auto &promotions = demote ? st->checked_demotions
                          : reads               ? st->checked_memory_promotions
@@ -923,6 +921,7 @@ void core<V>::native_promote_checked_memory(void *artifact) {
         typename J::native_block *old_block_list[J::FPV_COUNT * 2]{};
 #endif
         void *old_entry[J::FPV_COUNT * 2]{};
+        typename J::native_block *old_artifact[J::FPV_COUNT * 2]{};
         u32 old_count = 0;
         for (u32 fp = 0; fp < J::FPV_COUNT; fp++) {
             for (u32 tier = 0; tier < 2; tier++) {
@@ -932,6 +931,7 @@ void core<V>::native_promote_checked_memory(void *artifact) {
                 old_block_list[old_count] = old;
 #endif
                 old_entry[old_count] = old->entry;
+                old_artifact[old_count] = old;
                 old_count++;
                 old->required_mask = ~0ull;
             }
@@ -1001,9 +1001,7 @@ void core<V>::native_promote_checked_memory(void *artifact) {
         if (st->lcache)
             for (u32 n = 0; n < st->lc_entries; n++)
                 if (old_code(st->lcache[n].entry)) st->lcache[n].entry = nullptr;
-        if (st->slcache)
-            for (u32 n = 0; n < st->sl_entries; n++)
-                if (old_code(st->slcache[n].entry)) st->slcache[n].entry = nullptr;
+        J::forget_slow_links(*st, old_artifact, old_count);
 
         st->checked_memory_promotions++;
 #if defined(PC_CI_RUNTIME_PROFILES)

@@ -281,6 +281,27 @@
     }
 
 #endif
+    static void forget_slow_links(state &st, native_block *const *blocks, u32 count) {
+        if (!st.slcache) return;
+        const auto old_code = [&](const void *entry) {
+            for (u32 n = 0; entry && n < count; ++n)
+                if (blocks[n] && entry == blocks[n]->entry) return true;
+            return false;
+        };
+        const auto forget = [&](u32 first, u32 number) {
+            for (u32 n = first; n < first + number; ++n)
+                if (old_code(st.slcache[n].entry)) st.slcache[n].entry = nullptr;
+        };
+        for (u32 n = 0; n < count; ++n)
+            if (blocks[n] && blocks[n]->slow_set_count > native_block::slow_sets_kept) {
+                forget(0, st.sl_entries);
+                return;
+            }
+        for (u32 n = 0; n < count; ++n)
+            for (u32 set = 0; blocks[n] && set < blocks[n]->slow_set_count; ++set)
+                forget(blocks[n]->slow_sets[set] * st.sl_assoc, st.sl_assoc);
+    }
+
     static u32 slow_link_set(u32 eip, u64 generation, u32 entries, u32 assoc) {
         const u32 mixed = (eip >> 2) ^ static_cast<u32>(generation) ^
                           static_cast<u32>(generation >> 32);

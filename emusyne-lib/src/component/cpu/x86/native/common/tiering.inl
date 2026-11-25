@@ -139,7 +139,14 @@ void core<V>::native_service_compilation() {
             if (st->lcache)
                 for (u32 n = 0; n < st->lc_entries; ++n) replace_entry(st->lcache[n]);
             if (st->slcache)
-                for (u32 n = 0; n < st->sl_entries; ++n) replace_entry(st->slcache[n]);
+                for (u32 n = 0; n < st->sl_entries; ++n) {
+                    auto &entry = st->slcache[n];
+                    auto *next = replacement(entry.entry);
+                    if (!next) continue;
+                    next->note_slow_set(n / st->sl_assoc);
+                    entry.req = next->required_mask;
+                    entry.entry = next->entry;
+                }
 #if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             for (auto &family : st->cache)
                 for (auto &precision : family.second->artifact)
