@@ -171,6 +171,15 @@ foreach(_slots 16 32 64 96)
             COMMENT "glslc nvxx_transform.comp (specialized, ${_slots} slots) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
+# The NVxx transform pass for nvxx_program_spirv.cpp: unoptimized, its functions kept and named.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_generated.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_TRANSFORM_GENERATED=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+        COMMENT "glslc nvxx_transform.comp (generated programs) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
 
 include_directories("${EMUSYNE_LOCAL_LIBS_DIR}/include")
@@ -209,6 +218,8 @@ if(_nvxx_renderer)
     list(APPEND EMUSYNE_VULKAN_SOURCES
         src/render/nvxx_renderer_vk.cpp
         src/render/nvxx_vertices_vk.cpp
+        src/render/nvxx_program_spirv.cpp
+        src/render/nvxx_program_spirv.h
         src/render/nvxx_textures_vk.cpp
         src/render/nvxx_surfaces_vk.cpp
         src/render/nvxx_display_vk.cpp

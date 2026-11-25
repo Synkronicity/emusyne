@@ -1,6 +1,7 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include "nvxx_program_spirv.h"
 #include "helpers/render_census.h"
 #include "helpers/render_scale.h"
 #include <algorithm>
@@ -536,8 +537,10 @@ private:
     VkDescriptorSet upload_vertices();
     std::vector<u32> transform_words(std::pair<u32, u32> program) const;
     VkPipeline specialized_transform(const std::vector<u32> &words);
-    VkPipeline build_transform(const std::vector<u32> *words, VkShaderModule module);
+    VkPipeline build_transform(const std::vector<u32> *words, VkShaderModule module, VkPipelineCache into = {});
+    VkPipeline build_program(const std::vector<u32> &words);
     std::map<std::vector<u32>, VkPipeline> specialized_transforms{};
+    i64 transform_words_most{-1};
     void transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set);
     void compare_vertices(const std::vector<prepared_draw> &draws);
     // The vertex unit's oFog, kept between vertices, draws and frames: a program that does not write it gives
@@ -570,6 +573,8 @@ private:
     // Qualcomm's Adreno: first builds of the 64- and 96-slot modules took the Quest 3 21 s and 47 s
     // and raised the process's peak memory by 0.6 and 1 GB.
     u32 transform_slots_max{96};
+    std::unique_ptr<nvxx_program_generator> transform_generator;
+    bool generate_transforms{};
     VkPipelineLayout transform_layout{};
     VkPipeline transform_pipeline{}, general_transform_pipeline{};
     VkPipeline general_transform();

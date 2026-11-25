@@ -88,6 +88,9 @@ const u32 nvxx_transform_specialized_64_spv[] = {
 const u32 nvxx_transform_specialized_96_spv[] = {
 #include "nvxx_transform_specialized_96.comp.spv.inc"
 };
+const u32 nvxx_transform_generated_spv[] = {
+#include "nvxx_transform_generated.comp.spv.inc"
+};
 const u32 nvxx_clear_vertex_spv[] = {
 #include "nvxx_clear.vert.spv.inc"
 };
@@ -463,6 +466,7 @@ u64 shader_hash() {
     add(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
     add(nvxx_transform_spv, sizeof nvxx_transform_spv);
     add(nvxx_transform_general_spv, sizeof nvxx_transform_general_spv);
+    add(nvxx_transform_generated_spv, sizeof nvxx_transform_generated_spv);
     add(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
     add(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
     add(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
@@ -876,6 +880,9 @@ bool NVxx_renderer::setup(vk_context *context) {
         return false;
 
     transform_shader = load_shader(nvxx_transform_spv, sizeof nvxx_transform_spv);
+    transform_generator = std::make_unique<nvxx_program_generator>(
+        std::span(nvxx_transform_generated_spv, sizeof nvxx_transform_generated_spv / sizeof(u32)));
+    if (!transform_generator->usable()) transform_generator.reset();
     transform_specialized_shaders[0] = load_shader(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
     transform_specialized_shaders[1] = load_shader(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
     transform_specialized_shaders[2] = load_shader(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
@@ -962,6 +969,14 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (const char *value = test_env("NVXX_SPECIALIZE")) specializing = std::atoi(value) != 0;
     fold_key_modes = ctx->props.vendorID != 0x5143; // Qualcomm
     if (ctx->props.vendorID == 0x5143) transform_slots_max = 32;
+    generate_transforms = ctx->props.vendorID != 0x5143;
+#if defined(__APPLE__)
+    generate_transforms = false;
+#endif
+    if (const char *value = test_env("NVXX_GENERATE")) generate_transforms = std::atoi(value) != 0;
+    if (!transform_generator) generate_transforms = false;
+    // The XF holds 136 instructions.
+    transform_words_most = generate_transforms ? 136 : transform_specialized_shaders[0] ? std::min<i64>(transform_slots_max, 96) : -1;
     if (vertex_check) std::fprintf(stderr, "\nNVxx_renderer: vertex check mode on");
     if (!(shader_blends() && ctx->dynamic_raster)) specialized_transform({0});
     if (shader_blends() && ctx->dynamic_raster) start_fixed();
@@ -1505,7 +1520,7 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
         compiler->jobs[kind].pop_front();
         lock.unlock();
         const VkPipeline pipeline = job.program.empty() ? build_pipeline(job.state, job.assembly, &job.key.fragment, job.blend, job.blender)
-                                                        : build_transform(&job.program, transform_specialized_shaders[transform_slots_class(job.program[0])]);
+                                                        : build_program(job.program);
         lock.lock();
 #if defined(__ANDROID__)
         compiler->unsaved[kind] = true;
@@ -1522,7 +1537,7 @@ VkPipeline NVxx_renderer::general_transform() {
     return general_transform_pipeline ? general_transform_pipeline : transform_pipeline;
 }
 
-VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module) {
+VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module, VkPipelineCache into) {
     VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1544,7 +1559,7 @@ VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShade
     VkPipeline pipeline{};
     const timed_ns creating{pipeline_ns};
     pipeline_count.add(1);
-    const VkPipelineCache cache = words ? compile_caches[pipeline_compiler::transforms] : pipeline_cache;
+    const VkPipelineCache cache = into ? into : words ? compile_caches[pipeline_compiler::transforms] : pipeline_cache;
     if (const VkResult result = vkCreateComputePipelines(ctx->device, cache, 1, &compute, nullptr, &pipeline);
         result != VK_SUCCESS) {
         compiler->failed.store(true, std::memory_order_relaxed);
@@ -1554,9 +1569,18 @@ VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShade
     return pipeline;
 }
 
+VkPipeline NVxx_renderer::build_program(const std::vector<u32> &words) {
+    if (!generate_transforms) return build_transform(&words, transform_specialized_shaders[transform_slots_class(words[0])]);
+    const std::vector<u32> code = transform_generator->module(words);
+    const VkShaderModule module = load_shader(code.data(), code.size() * sizeof(u32));
+    if (!module) return {};
+    const VkPipeline pipeline = build_transform(nullptr, module, compile_caches[pipeline_compiler::transforms]);
+    vkDestroyShaderModule(ctx->device, module, nullptr);
+    return pipeline;
+}
+
 VkPipeline NVxx_renderer::specialized_transform(const std::vector<u32> &words) {
-    if (!specializing || !transform_specialized_shaders[0] || transform_slots_class(words[0]) < 0 ||
-        words[0] > transform_slots_max) return {};
+    if (!specializing || static_cast<i64>(words[0]) > transform_words_most) return {};
     if (const auto found = specialized_transforms.find(words); found != specialized_transforms.end()) return found->second;
     std::lock_guard guard(compiler->lock);
     for (auto &[done, pipeline] : compiler->built_transforms) specialized_transforms.emplace(std::move(done), pipeline);
