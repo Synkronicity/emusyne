@@ -434,9 +434,9 @@ struct qcow2_disk {
                 }
                 waiting = false;
                 hold.unlock();
-                const bool pushed = image->push_data();
+                image->push_data();
                 hold.lock();
-                if (!image->write_tables(pushed)) fail("write-back");
+                if (!image->write_tables()) fail("write-back");
             }
         });
     }

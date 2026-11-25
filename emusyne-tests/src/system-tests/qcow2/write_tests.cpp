@@ -472,6 +472,32 @@ void crash_sequence(const BASE &b, u64 seed, u32 count, bool exhaustive, u32 los
     }
 }
 
+// A push to the drive that fails fails what comes after it, although the system has nothing more to report.
+void pushed_data() {
+    for (const bool before : {false, true}) {
+        const std::string name = before ? "push: " : "push after a write: ";
+        std::shared_ptr<fault_state> state = state_of({});
+        std::string error;
+        {
+            fault_file file(state);
+            check(qcow2::create(file, 64 << 20, error), name + "created");
+        }
+        qcow2::open_options options = memory_options();
+        options.writable = true;
+        auto img = open_state(state, options, error);
+        if (!check(img != nullptr, name + "opened: " + error)) return;
+        const std::vector<u8> data = pattern_bytes(1, 0, 65536);
+        check(img->write(0, data), name + "written");
+        img->push_data();
+        check(img->write_tables() && img->flush(), name + "a push that works leaves the rest as it is");
+        check(before || img->write(65536, data), name + "written again");
+        state->fail_flush = state->flushes + 1;
+        img->push_data();
+        check(!img->flush() && img->write_failed(), name + "the next flush fails");
+        check(!img->write(0, data) && !img->write_tables() && !img->flush(), name + "and so does all after it");
+    }
+}
+
 void targeted() {
     // A read-only image refuses writes; a corrupt one refuses to open writable.
     synth_spec plain;
@@ -763,6 +789,7 @@ int run_write(bool long_run) {
         return totals.failures ? 1 : 0;
     }
     targeted();
+    pushed_data();
     creating();
     const std::vector<BASE> all = bases();
     const u32 sequences = long_run ? 40 : 3;

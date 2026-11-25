@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -90,10 +91,11 @@ struct image {
     // snapshot shares is freed (punched out of the file, and cut off at the next flush when it ends the
     // file). As qemu's discard leaves an image, so xemu opens it as it opens its own.
     [[nodiscard]] bool discard(u64 offset, u64 bytes);
-    // What is written so far goes to the drive. Another thread may read and write the image meanwhile; what this
-    // returns goes to write_tables, as an error is reported to one flush only.
-    [[nodiscard]] bool push_data();
-    [[nodiscard]] bool write_tables(bool pushed = true);
+    // What is written so far goes to the drive. Another thread may read and write the image meanwhile. A failure
+    // fails the next write_tables, flush or sync, which wait for a push under way: the system reports an error to
+    // one flush only.
+    void push_data();
+    [[nodiscard]] bool write_tables();
     [[nodiscard]] bool flush();
     [[nodiscard]] bool close();
     [[nodiscard]] bool create_snapshot(const snapshot_request &request);
@@ -228,6 +230,8 @@ private:
     bool write_enabled{};
     bool changes_begun{};
     bool write_broken{};
+    std::mutex pushing; // held while the files are synced
+    bool push_failed{};
     bool unflushed{};
     bool undurable{};
     bool full_syncs{};

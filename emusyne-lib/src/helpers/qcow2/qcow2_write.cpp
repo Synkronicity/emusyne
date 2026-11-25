@@ -222,6 +222,8 @@ bool image::write_header(u64 offset, std::span<const u8> bytes) {
 }
 
 bool image::sync() {
+    const std::lock_guard<std::mutex> alone(pushing);
+    if (push_failed) return write_failure("cannot flush the image");
     if (!(full_syncs ? file->flush() : file->barrier())) return write_failure("cannot flush the image");
     if (data_file && !(full_syncs ? data_file->flush() : data_file->barrier()))
         return write_failure("cannot flush the data file");
@@ -620,21 +622,26 @@ bool image::trim_end() {
     return true;
 }
 
-bool image::push_data() {
-    return file->barrier() && (!data_file || data_file->barrier());
+void image::push_data() {
+    const std::lock_guard<std::mutex> alone(pushing);
+    if (!file->barrier() || (data_file && !data_file->barrier())) push_failed = true;
 }
 
-bool image::write_tables(bool pushed) {
+bool image::write_tables() {
     if (!write_enabled) return true;
     if (write_broken) return fail("an earlier change failed: " + last_error);
-    if (!pushed) return write_failure("cannot flush the image");
+    {
+        const std::lock_guard<std::mutex> alone(pushing);
+        if (push_failed) return write_failure("cannot flush the image");
+    }
     return commit();
 }
 
 bool image::flush() {
     if (!write_tables() || !trim_end()) return false;
     if (!write_enabled || !undurable) return true;
-    if (!file->flush()) return write_failure("cannot flush the image");
+    const std::lock_guard<std::mutex> alone(pushing);
+    if (push_failed || !file->flush()) return write_failure("cannot flush the image");
     if (data_file && !data_file->flush()) return write_failure("cannot flush the data file");
     undurable = false;
     return true;
