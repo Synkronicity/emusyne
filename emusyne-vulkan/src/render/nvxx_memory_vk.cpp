@@ -306,7 +306,7 @@ void NVxx_renderer::apply_overlays(NVxx::render_batch &batch) {
         }
     };
     for (const auto &memory : on_cpu) store_over(*memory.bytes, memory.at, *memory.overlays);
-    if (overlay_check && composing.buffer) check_composed(batch, cpu_targets, cpu_textures);
+    if (overlay_check && composing.made.buffer) check_composed(batch, cpu_targets, cpu_textures);
     for (size_t i = 0; i < batch.targets.size(); ++i) {
         auto &target = batch.targets[i];
         target.overlays.clear();
@@ -439,21 +439,13 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
         drop_textures();
         return false;
     }
-    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    create.size = static_cast<VkDeviceSize>(std::max<u64>(words, 1)) * 4;
-    create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    VmaAllocationCreateInfo host{};
-    host.usage = VMA_MEMORY_USAGE_AUTO;
-    host.flags = (overlay_check ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
-                                : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) |
-                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VkBuffer buffer{};
-    VmaAllocation allocation{};
-    VmaAllocationInfo info{};
-    if (vmaCreateBuffer(allocator, &create, &host, &buffer, &allocation, &info) != VK_SUCCESS) {
+    const VkDeviceSize size = static_cast<VkDeviceSize>(std::max<u64>(words, 1)) * 4;
+    compose_buffer made_buffer;
+    if (!take_compose_buffer(size, false, made_buffer)) {
         drop_textures();
         return false;
     }
+    const VkBuffer buffer = made_buffer.buffer;
     size_t targets = 0;
     for (const auto &c : consumers) targets += !c.texture;
     const std::vector<VkDescriptorSetLayout> set_layouts(1 + targets, overlay_set_layout);
@@ -466,12 +458,12 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
         static bool said = false;
         if (!std::exchange(said, true))
             std::fprintf(stderr, "\nNVxx_renderer: overlay descriptor pool used up, composing a batch's overlays on the CPU\n");
-        vmaDestroyBuffer(allocator, buffer, allocation);
+        keep_compose_buffer(made_buffer);
         drop_textures();
         return false;
     }
     const VkDescriptorSet set = sets[0];
-    const VkDescriptorBufferInfo whole{buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo whole{buffer, 0, size};
     std::array<VkWriteDescriptorSet, 2> writes{};
     for (u32 i = 0; i < writes.size(); ++i) {
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -482,13 +474,13 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
         writes[i].pBufferInfo = &whole;
     }
     vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
-    u8 *const mapped = static_cast<u8 *>(info.pMappedData);
+    u8 *const mapped = static_cast<u8 *>(made_buffer.mapped);
     for (const auto &c : consumers) {
         const size_t length = c.bytes->size();
         std::memcpy(mapped + static_cast<size_t>(c.memory_word) * 4, c.bytes->data(), length);
         std::memset(mapped + static_cast<size_t>(c.memory_word) * 4 + length, 0, ((length + 3) & ~static_cast<size_t>(3)) - length);
     }
-    vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+    vmaFlushAllocation(allocator, static_cast<VmaAllocation>(made_buffer.allocation), 0, size);
 
     VkCommandBuffer command = begin_command();
     std::vector<bool> copied(images.size());
@@ -594,9 +586,7 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
         }
     }
     submit_transfer(command);
-    composing.buffer = buffer;
-    composing.allocation = allocation;
-    composing.mapped = mapped;
+    composing.made = made_buffer;
     composing.set = set;
     size_t next_set = 1;
     for (auto &c : consumers) {
@@ -622,18 +612,12 @@ bool NVxx_renderer::load_composed_target(size_t index, const NVxx::render_batch:
     const u64 row = static_cast<u64>(surface.width) * bytes;
     const u32 rows = size < row ? 0 : static_cast<u32>(std::min<u64>(surface.height, (size - row) / pitch + 1));
     if (surface.sixths != scale_one && !make_resolve_image(surface)) return false;
-    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    create.size = static_cast<VkDeviceSize>(surface.width) * surface.height * 4;
-    create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    VmaAllocationCreateInfo where{};
-    where.usage = VMA_MEMORY_USAGE_AUTO;
-    if (overlay_check) where.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VkBuffer out{};
-    VmaAllocation allocation{};
-    VmaAllocationInfo info{};
-    if (vmaCreateBuffer(allocator, &create, &where, &out, &allocation, &info) != VK_SUCCESS) return false;
+    const VkDeviceSize out_bytes = static_cast<VkDeviceSize>(surface.width) * surface.height * 4;
+    compose_buffer made;
+    if (!take_compose_buffer(out_bytes, true, made)) return false;
+    const VkBuffer out = made.buffer;
     const VkDescriptorSet set = composed.set;
-    const std::array<VkDescriptorBufferInfo, 2> infos{{{composing.buffer, 0, VK_WHOLE_SIZE}, {out, 0, VK_WHOLE_SIZE}}};
+    const std::array<VkDescriptorBufferInfo, 2> infos{{{composing.made.buffer, 0, VK_WHOLE_SIZE}, {out, 0, out_bytes}}};
     std::array<VkWriteDescriptorSet, 2> writes{};
     for (u32 i = 0; i < writes.size(); ++i) {
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -698,25 +682,69 @@ bool NVxx_renderer::load_composed_target(size_t index, const NVxx::render_batch:
     } else {
         image_barrier(loads, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
-    composing.loads.push_back({index, out, allocation, info.pMappedData});
+    composing.loads.push_back({index, made});
     return true;
 }
 
+bool NVxx_renderer::take_compose_buffer(VkDeviceSize bytes, bool load, compose_buffer &made) {
+    auto best = spare_composes.end();
+    for (auto it = spare_composes.begin(); it != spare_composes.end(); ++it)
+        if (it->load == load && it->bytes >= bytes && it->bytes / 2 <= bytes &&
+            (best == spare_composes.end() || it->bytes < best->bytes)) best = it;
+    if (best != spare_composes.end()) {
+        made = *best;
+        spare_composes.erase(best);
+        return true;
+    }
+    VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    create.size = bytes;
+    create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo where{};
+    where.usage = VMA_MEMORY_USAGE_AUTO;
+    if (load) {
+        if (overlay_check) where.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    } else {
+        create.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        where.flags = (overlay_check ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                                     : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) |
+                      VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    }
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator, &create, &where, &made.buffer, &allocation, &info) != VK_SUCCESS) return false;
+    made.allocation = allocation;
+    made.mapped = info.pMappedData;
+    made.bytes = bytes;
+    made.load = load;
+    return true;
+}
+
+void NVxx_renderer::keep_compose_buffer(const compose_buffer &made) {
+    spare_composes.push_back(made);
+    VkDeviceSize kept = 0;
+    for (const auto &spare : spare_composes) kept += spare.bytes;
+    while (kept > spare_compose_bytes) {
+        kept -= spare_composes.front().bytes;
+        vmaDestroyBuffer(allocator, spare_composes.front().buffer, static_cast<VmaAllocation>(spare_composes.front().allocation));
+        spare_composes.erase(spare_composes.begin());
+    }
+}
+
 void NVxx_renderer::release_compose() {
-    const auto release_buffer = [&](VkBuffer buffer, void *allocation) {
-        if (!submissions.empty()) submissions.back().staging.emplace_back(buffer, allocation);
-        else vmaDestroyBuffer(allocator, buffer, static_cast<VmaAllocation>(allocation));
+    const auto release_buffer = [&](const compose_buffer &made) {
+        if (!submissions.empty()) submissions.back().composed.push_back(made);
+        else keep_compose_buffer(made);
     };
     const auto release_set = [&](VkDescriptorSet set) {
         if (!submissions.empty()) submissions.back().overlay_sets.push_back(set);
         else vkFreeDescriptorSets(ctx->device, overlay_pool, 1, &set);
     };
-    if (composing.buffer) {
-        release_buffer(composing.buffer, composing.allocation);
+    if (composing.made.buffer) {
+        release_buffer(composing.made);
         release_set(composing.set);
     }
     for (const auto &composed : composing.targets) release_set(composed.set);
-    for (const auto &load : composing.loads) release_buffer(load.buffer, load.allocation);
+    for (const auto &load : composing.loads) release_buffer(load.made);
     auto textures = std::move(composing.textures);
     composing = {};
     composing.textures = std::move(textures);
@@ -746,8 +774,8 @@ static void overlay_compare(const char *what, u32 address, const u8 *cpu, const 
 void NVxx_renderer::check_composed(NVxx::render_batch &batch, std::vector<std::vector<u8>> &cpu_targets,
                                    const std::vector<std::vector<u8>> &cpu_textures) {
     finish_render();
-    vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(composing.allocation), 0, VK_WHOLE_SIZE);
-    const u8 *const gpu = static_cast<const u8 *>(composing.mapped);
+    vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(composing.made.allocation), 0, VK_WHOLE_SIZE);
+    const u8 *const gpu = static_cast<const u8 *>(composing.made.mapped);
     for (auto &composed : composing.targets) {
         overlay_compare("target memory", batch.targets[composed.target].state.color_offset, cpu_targets[composed.target].data(),
                         gpu + static_cast<size_t>(composed.memory_word) * 4, composed.memory_bytes, overlay_checked, overlay_mismatches);
@@ -788,7 +816,7 @@ void NVxx_renderer::check_composed_loads(NVxx::render_batch &batch) {
                                            [&](const composed_target &t) { return t.target == load.target; });
         const auto &target = batch.targets[load.target];
         gpu_surface *surface = get_surface(target.state);
-        if (composed == composing.targets.end() || composed->checked.empty() || !surface || !load.mapped) continue;
+        if (composed == composing.targets.end() || composed->checked.empty() || !surface || !load.made.mapped) continue;
         std::vector<u8> rows = composed->checked;
         const u32 bytes = surface_pixel_bytes(surface->format);
         if (target.memory_type == 2) {
@@ -803,9 +831,9 @@ void NVxx_renderer::check_composed_loads(NVxx::render_batch &batch) {
             if (row + static_cast<size_t>(surface->width) * bytes > rows.size()) break;
             rgba_row_from_surface(surface->format, bytes, rows.data() + row, surface->width, pixels.data() + static_cast<size_t>(y) * surface->width);
         }
-        vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(load.allocation), 0, VK_WHOLE_SIZE);
+        vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(load.made.allocation), 0, VK_WHOLE_SIZE);
         overlay_compare("target pixels", target.state.color_offset, reinterpret_cast<const u8 *>(pixels.data()),
-                        static_cast<const u8 *>(load.mapped), pixels.size() * 4, overlay_checked, overlay_mismatches);
+                        static_cast<const u8 *>(load.made.mapped), pixels.size() * 4, overlay_checked, overlay_mismatches);
     }
 }
 

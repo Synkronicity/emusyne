@@ -2319,6 +2319,7 @@ void NVxx_renderer::retire(submission &done) {
     if (done.uploads) vkFreeCommandBuffers(ctx->device, command_pool, 1, &done.uploads);
     for (auto &[buffer, allocation] : done.staging)
         vmaDestroyBuffer(allocator, buffer, static_cast<VmaAllocation>(allocation));
+    for (const compose_buffer &made : done.composed) keep_compose_buffer(made);
     if (!done.overlay_sets.empty())
         vkFreeDescriptorSets(ctx->device, overlay_pool, static_cast<u32>(done.overlay_sets.size()), done.overlay_sets.data());
     vkResetFences(ctx->device, 1, &done.fence);
@@ -3207,6 +3208,8 @@ void NVxx_renderer::teardown() {
         std::fprintf(stderr, "\n[overlay-check] %llu compared, %llu differed\n", static_cast<unsigned long long>(overlay_checked),
                      static_cast<unsigned long long>(overlay_mismatches));
     collect_retired();
+    for (auto &made : spare_composes) vmaDestroyBuffer(allocator, made.buffer, static_cast<VmaAllocation>(made.allocation));
+    spare_composes.clear();
     destroy_frame_resources();
     for (auto &saved : frame_sets) {
         exchange_frame(saved);

@@ -827,6 +827,12 @@ private:
     u32 occlusion_capacity{};
     std::vector<report_step> report_steps;
     u64 zpass_count{};
+    struct compose_buffer {
+        VkBuffer buffer{};
+        void *allocation{}, *mapped{};
+        VkDeviceSize bytes{};
+        bool load{};
+    };
     struct submission {
         u64 number{};
         VkFence fence{};
@@ -834,6 +840,7 @@ private:
         std::vector<std::pair<VkBuffer, void *>> staging;
         size_t ring_end[2]{}, ring_bytes[2]{};
         std::vector<VkDescriptorSet> overlay_sets;
+        std::vector<compose_buffer> composed;
         bool timed{};
         std::vector<report_step> reports;
         std::function<void()> ready;
@@ -991,22 +998,25 @@ private:
     };
     struct composed_load {
         size_t target{};
-        VkBuffer buffer{};
-        void *allocation{}, *mapped{};
+        compose_buffer made;
     };
     struct composed_texture {
         size_t texture{};
         u32 memory_word{}, output_word{};
     };
     struct overlay_compose {
-        VkBuffer buffer{};
-        void *allocation{}, *mapped{};
+        compose_buffer made;
         VkDescriptorSet set{};
         std::vector<composed_target> targets;
         std::vector<composed_load> loads;
         std::vector<composed_texture> texture_words;
         std::vector<std::pair<NVxx::texture_key, gpu_texture>> textures;
     } composing;
+    // A driver allocates and frees a buffer this large in the kernel, a millisecond and more.
+    static constexpr VkDeviceSize spare_compose_bytes = static_cast<VkDeviceSize>(96) << 20;
+    std::vector<compose_buffer> spare_composes;
+    bool take_compose_buffer(VkDeviceSize bytes, bool load, compose_buffer &made);
+    void keep_compose_buffer(const compose_buffer &made);
     gpu_surface *find_surface(const NVxx::graphics::surface_t &state);
     bool compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu, std::vector<u8> &texture_on_gpu);
     bool load_composed_target(size_t index, const NVxx::render_batch::target &target, gpu_surface &surface,
