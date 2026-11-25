@@ -108,7 +108,7 @@ u32 core::read_memory(u32 address, u8 width) {
         if (aci_memory_offset(address, width, offset)) {
             access_wait(register_read_ns);
             if (!stopped.valid) {
-                advance_devices(now());
+                advance_for_audio_access(now());
                 if (stopped.valid) return 0xffffffff;
             }
             if (apu_async()) {
@@ -130,7 +130,7 @@ u32 core::read_memory(u32 address, u8 width) {
         if (apu_memory_offset(address, width, offset)) {
             access_wait(register_read_ns);
             if (!stopped.valid) {
-                advance_devices(now());
+                advance_for_audio_access(now());
                 if (stopped.valid) return 0xffffffff;
             }
             if (apu_async()) {
@@ -219,7 +219,7 @@ void core::write_memory(u32 address, u32 value, u8 width) {
             return;
         }
         if (aci_memory_offset(address, width, offset)) {
-            advance_devices(now());
+            advance_for_audio_access(now());
             if (stopped.valid) return;
             if (apu_async()) {
                 aci_store_async(offset, width, value);
@@ -231,7 +231,7 @@ void core::write_memory(u32 address, u32 value, u8 width) {
             return;
         }
         if (apu_memory_offset(address, width, offset)) {
-            advance_devices(now());
+            advance_for_audio_access(now());
             if (stopped.valid) return;
             if (apu_async()) {
                 if (!apu_store_async(offset, width, value)) fail(access_kind::memory_write, address, value, width);
@@ -356,7 +356,7 @@ u32 core::read_io(u16 port, u8 width) {
     }
     else if (aci_io_offset(port, width, aci_offset)) {
         if (!stopped.valid) {
-            advance_devices(now());
+            advance_for_audio_access(now());
             if (stopped.valid) return 0xffffffff;
         }
         if (apu_async()) {
@@ -425,7 +425,7 @@ void core::write_io(u16 port, u32 value, u8 width) {
     }
     u32 aci_offset;
     if (aci_io_offset(port, width, aci_offset)) {
-        advance_devices(now());
+        advance_for_audio_access(now());
         if (stopped.valid) return;
         if (apu_async()) {
             aci_store_async(aci_offset, width, value);

@@ -72,6 +72,7 @@ bool core::pramdac_write(u32 offset, u8 width, u32 value) {
             if (next & ~regs::nvpll_fields) return false;
             nvpll.coefficient = next;
             nvpll.coefficient_written = true;
+            nvpll.hz = pll_frequency(model, next);
             return true;
         case regs::PRAMDAC_PLL_COEFF_SELECT:
             if (next & ~model.pll_select_mask) return false;
@@ -101,7 +102,7 @@ bool core::pramdac_write(u32 offset, u8 width, u32 value) {
 
 u64 core::core_clock_hz() const {
     if (!nvpll.coefficient_written || !nvpll.select_written || !(nvpll.select & regs::core_programmable)) return 0;
-    return pll_frequency(model, nvpll.coefficient);
+    return nvpll.hz;
 }
 
 u64 core::memory_clock_hz() const {

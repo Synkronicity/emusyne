@@ -8,30 +8,42 @@
 #include "helpers/test_env.h"
 
 namespace XBOX {
-u64 core::device_deadline() const {
-    u64 due = std::numeric_limits<i64>::max();
-    if (smbus.io.pending) due = std::min(due, static_cast<u64>(smbus.io.due));
-    if (ide_done_at) due = std::min(due, ide_done_at);
-    if (smbus.smc.boot == SMC::core::boot_state::challenge) due = std::min(due, static_cast<u64>(smbus.smc.challenge_due));
-    for (const u64 device_due : {rtc.deadline(), pit.deadline(), acpi.deadline(), gpu_deadline(), apu_deadline(),
-                          aci_deadline(), usb_deadline()}) due = std::min(due, device_due);
+core::device_dues core::find_device_dues() const {
+    device_dues due{rtc.deadline(), pit.deadline(), acpi.deadline(), static_cast<u64>(std::numeric_limits<i64>::max())};
+    if (smbus.io.pending) due.first = std::min(due.first, static_cast<u64>(smbus.io.due));
+    if (ide_done_at) due.first = std::min(due.first, ide_done_at);
+    if (smbus.smc.boot == SMC::core::boot_state::challenge) due.first = std::min(due.first, static_cast<u64>(smbus.smc.challenge_due));
+    for (const u64 device_due : {due.rtc, due.pit, due.acpi, gpu_deadline(), apu_deadline(), aci_deadline(), usb_deadline()})
+        due.first = std::min(due.first, device_due);
     return due;
 }
+
+u64 core::device_deadline() const { return find_device_dues().first; }
 
 void core::advance_devices(u64 now) {
     if (apu_host.thread.enabled) serve_apu_thread();
     u64 advanced_to = 0;
     while (!stopped.valid) {
-        u64 until = std::min(now, device_deadline());
+        const device_dues due = find_device_dues();
+        u64 until = std::min(now, due.first);
         if (until <= advanced_to) until = now;
-        advance_devices_to(until);
+        advance_devices_to(until, due);
         advanced_to = until;
         if (until >= now) break;
     }
     if (apu_host.thread.enabled) apu_publish_horizon(now);
 }
 
-void core::advance_devices_to(u64 now) {
+void core::advance_for_audio_access(u64 now) {
+    if (dynamic.enabled || !cpu_slice.active || now >= cpu_slice.board_end) {
+        advance_devices(now);
+        return;
+    }
+    advance_apu(now);
+    if (!stopped.valid) advance_aci(now);
+}
+
+void core::advance_devices_to(u64 now, const device_dues &due) {
     if (stopped.valid) return;
     if (apu_host.thread.enabled) {
         if (apu.fe_deadline && now >= apu.fe_deadline) {
@@ -61,9 +73,9 @@ void core::advance_devices_to(u64 now) {
     }
     {
         const jsm::stall::scope timed("timers (RTC, PIT, PM)");
-        rtc.advance(now);
-        pit.advance(now);
-        acpi.advance(now);
+        if (due.rtc <= now) rtc.advance(now);
+        if (due.pit <= now) pit.advance(now);
+        if (due.acpi <= now) acpi.advance(now);
     }
     {
         const jsm::stall::scope timed("GPU catch-up");

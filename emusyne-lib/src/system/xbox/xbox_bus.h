@@ -226,7 +226,11 @@ struct core final : jsm_system {
     SMBUS smbus{this};
     DIAGNOSTICS diagnostics{this};
     void advance_devices(u64 now);
-    void advance_devices_to(u64 now);
+    // An access to the APU or the ACI.
+    void advance_for_audio_access(u64 now);
+    struct device_dues { u64 rtc, pit, acpi, first; };
+    [[nodiscard]] device_dues find_device_dues() const;
+    void advance_devices_to(u64 now, const device_dues &due);
     [[nodiscard]] u64 device_deadline() const;
     AGP::bridge agp;
     AGP::port host_agp;
