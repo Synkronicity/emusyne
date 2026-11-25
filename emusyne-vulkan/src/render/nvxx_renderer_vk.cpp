@@ -64,6 +64,9 @@ const u32 nvxx_reads_smooth_depth_fragment_spv[] = {
 const u32 nvxx_transform_spv[] = {
 #include "nvxx_transform.comp.spv.inc"
 };
+const u32 nvxx_transform_back_spv[] = {
+#include "nvxx_transform_back.comp.spv.inc"
+};
 const u32 nvxx_raw_spv[] = {
 #include "nvxx_raw.comp.spv.inc"
 };
@@ -181,13 +184,15 @@ bool clip_past_buffer(const NVxx::graphics::draw_capture_t &draw) {
     return as_float(draw.clip_min) < 0.f || as_float(draw.clip_max) > scale;
 }
 
-bool signed_equation(u32 value) { return value == 0xf005 || value == 0xf006; }
+// FUNC_ADD_SIGNED (F005h) and FUNC_REVERSE_SUBTRACT_SIGNED (F006h); with a blender, the equation of each of
+// their passes keeps the bit.
+constexpr u32 signed_equation = 0x4000;
 
 VkBlendOp blend_op(u32 value) {
     switch (value) {
-        case 0x8006: return VK_BLEND_OP_ADD;
+        case 0x8006: case 0x8006 | signed_equation: return VK_BLEND_OP_ADD;
         case 0x800a: return VK_BLEND_OP_SUBTRACT;
-        case 0x800b: return VK_BLEND_OP_REVERSE_SUBTRACT;
+        case 0x800b: case 0x800b | signed_equation: return VK_BLEND_OP_REVERSE_SUBTRACT;
         case 0x8007: return VK_BLEND_OP_MIN;
         case 0x8008: return VK_BLEND_OP_MAX;
         default: return VK_BLEND_OP_ADD;
@@ -457,6 +462,7 @@ u64 shader_hash() {
     add(nvxx_reads_smooth_fragment_spv, sizeof nvxx_reads_smooth_fragment_spv);
     add(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
     add(nvxx_transform_spv, sizeof nvxx_transform_spv);
+    add(nvxx_transform_back_spv, sizeof nvxx_transform_back_spv);
     add(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
     add(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
     add(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
@@ -879,7 +885,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     pli.pPushConstantRanges = &transform_range;
     if (!transform_shader || vkCreatePipelineLayout(ctx->device, &pli, nullptr, &transform_layout) != VK_SUCCESS)
         return false;
-    transform_pipeline = build_transform(nullptr);
+    transform_pipeline = build_transform(nullptr, transform_shader);
     {
         raw_shader = load_shader(nvxx_raw_spv, sizeof nvxx_raw_spv);
         VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -1045,6 +1051,10 @@ static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw, b
         report_unmodelled(area, "polygon smoothing (SET_POLY_SMOOTH_ENABLE): no fragment barycentrics on this device");
 }
 
+namespace {
+constexpr u32 biased_bit = 1u << 25; // in params[12], a stage has a LOD bias the shader adds
+}
+
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     const NVxx::graphics::draw_capture_t &draw) {
     report_unmodelled_draw(draw, smooth_fragment_shader != VK_NULL_HANDLE);
@@ -1091,11 +1101,11 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     for (u32 stage = 0; stage < 4; ++stage) {
         const auto &tex = draw.stages[stage];
         if (!(tex.control0 & (1u << 30))) continue;
-        const u32 program = draw.stage_program >> (stage * 5) & 31;
-        if (program != 0 && program != 4 && program != 5 && program != 10 && program != 17)
-            state.window[17] |= (tex.control0 & 7) << (stage * 4);
-        if (!ctx->sampler_lod_bias)
-            state.window[18 + stage / 2] |= (static_cast<u32>(NVxx::lod_bias_of(tex)) & 0xffff) << (stage % 2 * 16);
+        if (const u32 tests = tex.control0 & 7) {
+            const u32 program = draw.stage_program >> (stage * 5) & 31;
+            if (program != 0 && program != 4 && program != 5 && program != 10 && program != 17)
+                state.window[17] |= tests << (stage * 4);
+        }
         const u32 color = (tex.format >> 8) & 0xff;
         state.color_key[stage] = raster.color_key[stage];
         state.color_key[4 + stage] = color == 0x03 || color == 0x07 || color == 0x1c || color == 0x1e ? 0x00ffffffu : ~0u;
@@ -1109,7 +1119,18 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
         }
     }
+    if (!ctx->sampler_lod_bias) add_lod_biases(state, draw);
     return state;
+}
+
+void NVxx_renderer::add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw) {
+    const auto &stages = draw.stages;
+    if (!((stages[0].filter | stages[1].filter | stages[2].filter | stages[3].filter) & 0x1fff)) return;
+    for (u32 stage = 0; stage < 4; ++stage) {
+        if (!(stages[stage].control0 & (1u << 30))) continue;
+        state.window[18 + stage / 2] |= (static_cast<u32>(NVxx::lod_bias_of(stages[stage])) & 0xffff) << (stage % 2 * 16);
+    }
+    if (state.window[18] | state.window[19]) state.params[12] |= biased_bit;
 }
 
 void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
@@ -1161,8 +1182,8 @@ NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_
     w[38] = state.params[7] & 7;
     w[39] = state.shader[4];
     w[40] = state.window[17];
-    w[41] = (state.params[8] ? 0x100 | (state.params[9] & 7) : 0) | (state.window[18] | state.window[19] ? 0x200 : 0) |
-            (state.params[12] >> 31 && signed_equation(state.params[12] & 0xffff) ? 0x400 : 0);
+    w[41] = (state.params[8] ? 0x100 | (state.params[9] & 7) : 0) | (state.params[12] & biased_bit) >> 16 |
+            (state.params[12] & signed_equation) >> 4;
     w[42] = state.window[0];
     return fragment;
 }
@@ -1300,30 +1321,36 @@ void NVxx_renderer::adopt_prebuild() {
 VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                                        const fragment_words *fragment, NVxx::target_blend blend, bool *reads,
                                        bool blender) {
-    adopt_prebuild();
-    if (reads) *reads = blends_in_shader(blend);
-    const colour_write writing = writing_of(state, blend);
-    const u64 key = generic_key(state, assembly, blend);
-    VkPipeline generic{};
-    if (fixed) generic = fixed_pipeline(fixed_index(state, assembly, writing));
-    else if (auto found = pipelines.find(key); found != pipelines.end()) generic = found->second;
-    else {
-        const timed_ns building{generic_pipeline_ns};
-        generic_pipeline_count.add(1);
-        if ((generic = build_pipeline(state, assembly, nullptr, blend))) pipelines.emplace(key, generic);
+    if (fragment && specializing) {
+        const specialized_key wanted{generic_key(state, assembly, blend, blender), *fragment};
+        auto found = specialized.find(wanted);
+        if (found == specialized.end()) {
+            std::lock_guard guard(compiler->lock);
+            for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
+            compiler->built.clear();
+            found = specialized.find(wanted);
+            if (found == specialized.end() && compiler->asked.insert(wanted).second)
+                enqueue_compile({wanted, state, assembly, {}, blend, blender});
+        }
+        if (found != specialized.end() && found->second) {
+            if (reads) *reads = blends_in_shader(blend, blender);
+            return found->second;
+        }
     }
-    if (!fragment || !specializing || !generic) return generic;
-    const specialized_key wanted{generic_key(state, assembly, blend, blender), *fragment};
-    const auto take = [&](VkPipeline pipeline) {
-        if (pipeline && reads) *reads = blends_in_shader(blend, blender);
-        return pipeline ? pipeline : generic;
-    };
-    if (auto found = specialized.find(wanted); found != specialized.end()) return take(found->second);
-    std::lock_guard guard(compiler->lock);
-    for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
-    compiler->built.clear();
-    if (auto found = specialized.find(wanted); found != specialized.end()) return take(found->second);
-    if (compiler->asked.insert(wanted).second) enqueue_compile({wanted, state, assembly, {}, blend, blender});
+    if (reads) *reads = blends_in_shader(blend);
+    return get_generic_pipeline(state, assembly, blend);
+}
+
+VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
+                                               NVxx::target_blend blend) {
+    adopt_prebuild();
+    if (fixed) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend)));
+    const u64 key = generic_key(state, assembly, blend) ^ static_cast<u64>(state.blend_equation & signed_equation) << 16;
+    if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
+    const timed_ns building{generic_pipeline_ns};
+    generic_pipeline_count.add(1);
+    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend);
+    if (generic) pipelines.emplace(key, generic);
     return generic;
 }
 
@@ -1332,7 +1359,8 @@ u32 NVxx_renderer::fixed_index(const NVxx::graphics::render_state_t &state, topo
     const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
                         smooth_depth_fragment_shader;
     if (assembly == topology::line_quads) assembly = topology::triangles;
-    return ((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 + static_cast<u32>(smooth);
+    return (((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
+            static_cast<u32>(smooth)) * 2 + static_cast<u32>((state.blend_equation & signed_equation) != 0);
 }
 
 VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
@@ -1350,10 +1378,11 @@ VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
 void NVxx_renderer::build_fixed(u32 index) {
     fixed_set &set = *fixed;
     NVxx::graphics::render_state_t state{};
-    state.color_mask = (index >> 2) & 1 ? 0x01010101u : 0;
-    state.depth_replace = (index >> 1) & 1;
-    state.poly_smooth = index & 1;
-    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 8), nullptr, NVxx::target_blend::none);
+    state.color_mask = (index >> 3) & 1 ? 0x01010101u : 0;
+    state.depth_replace = (index >> 2) & 1;
+    state.poly_smooth = (index >> 1) & 1;
+    state.blend_equation = index & 1 ? 0xf005 : 0x8006;
+    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 16), nullptr, NVxx::target_blend::none);
     {
         std::lock_guard guard(set.lock);
         set.pipelines[index] = pipeline;
@@ -1384,7 +1413,7 @@ void NVxx_renderer::start_fixed() {
             for (u32 depth = 0; depth < 2; ++depth)
                 for (u32 smooth = 0; smooth < 2; ++smooth)
                     if (!smooth || (assembly == topology::triangles && smoothing))
-                        fixed->order.push_back(((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 2 + smooth);
+                        fixed->order.push_back((((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 2 + smooth) * 2);
     const u32 threads = std::clamp<u32>(static_cast<u32>(WorkPool::physical_cores()), 1, 4);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
@@ -1469,7 +1498,7 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
         compiler->jobs[kind].pop_front();
         lock.unlock();
         const VkPipeline pipeline = job.program.empty() ? build_pipeline(job.state, job.assembly, &job.key.fragment, job.blend, job.blender)
-                                                        : build_transform(&job.program);
+                                                        : build_transform(&job.program, transform_specialized_shaders[transform_slots_class(job.program[0])]);
         lock.lock();
 #if defined(__ANDROID__)
         compiler->unsaved[kind] = true;
@@ -1479,11 +1508,18 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
     }
 }
 
-VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words) {
+// The fixed function's vertices again for the back faces, whose draws are few.
+VkPipeline NVxx_renderer::back_transform() {
+    if (!back_transform_shader && (back_transform_shader = load_shader(nvxx_transform_back_spv, sizeof nvxx_transform_back_spv)))
+        back_transform_pipeline = build_transform(nullptr, back_transform_shader);
+    return back_transform_pipeline ? back_transform_pipeline : transform_pipeline;
+}
+
+VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module) {
     VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    compute.stage.module = words ? transform_specialized_shaders[transform_slots_class((*words)[0])] : transform_shader;
+    compute.stage.module = module;
     compute.stage.pName = "main";
     compute.layout = transform_layout;
     std::vector<u32> constants;
@@ -1583,6 +1619,16 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.mapEntryCount = static_cast<u32>(entries.size());
         specialization.pMapEntries = entries.data();
         specialization.dataSize = sizeof constants;
+        specialization.pData = constants.data();
+        shaders[1].pSpecializationInfo = &specialization;
+    } else if (const u32 features = (state.blend_equation & signed_equation) >> 4 |
+                                    (specializing || ctx->sampler_lod_bias ? 0 : biased_bit >> 16)) {
+        // A pipeline for any draw stands in for a draw's own until that is built, without the LOD bias.
+        constants[0] = features;
+        entries[0] = {42, 0, sizeof(u32)};
+        specialization.mapEntryCount = 1;
+        specialization.pMapEntries = entries.data();
+        specialization.dataSize = sizeof(u32);
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
     }
@@ -2461,13 +2507,15 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     const auto &commands = work.commands;
     if (commands.empty()) return;
     batch.clear();
-    work.fog_carry = fog_carry;
     for (const auto &command : commands)
         if (const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command))
             draw_command->input_record = draw_command->elements_at = ~0u;
     debug_batch = work.debug;
     raw_batch = !debug_batch && (raw_fetch == 2 || (raw_fetch == 1 && queued_behind > 0));
-    if (debug_batch) work.decode_draws();
+    if (debug_batch) {
+        work.fog_carry = carried_fog();
+        work.decode_draws();
+    }
     else work.decode_draws(vertex_check ? nullptr : &batch.inputs, raw_batch ? &batch.raw : nullptr, vertex_check);
     begin_frame();
     for (size_t pool = 0; pool <= descriptor_pool_in_use && pool < descriptor_pools.size(); ++pool)
@@ -2520,7 +2568,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (index_check) prepare_all.template operator()<false, true>();
         else prepare_all.template operator()<false, false>();
     }
-    carried_fog(); // the last writer's data goes with this batch
+    keep_fog_writer();
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
     if (raw_batch) work.give_back_raw();
@@ -2598,9 +2646,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         if (open_target == target) return;
         end_pass();
         take_alias_colour(command_buffer, target);
-        if (gpu_surface *over = colour_over_zeta(*target->depth); over && over != target)
-            colour_as_zeta(command_buffer, *target->depth, *over);
-        take_zeta_colour(command_buffer, *target);
+        if (target->depth->under_colour)
+            if (gpu_surface *over = colour_over_zeta(*target->depth); over && over != target)
+                colour_as_zeta(command_buffer, *target->depth, *over);
+        if (target->over_zeta) take_zeta_colour(command_buffer, *target);
         ++tmp_passes;
         image_barrier(command_buffer, target->color, VK_IMAGE_ASPECT_COLOR_BIT, target->color_layout, drawn_layout);
         image_barrier(command_buffer, target->depth->image,
@@ -2628,7 +2677,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     const auto drew = [&](const NVxx::graphics::draw_capture_t &command, gpu_surface *target, colour_write writing) {
         if (const u32 mask = command.rs.color_mask) {
             target->drawn = ++draw_serial;
-            target->channels |= (mask >> 16 & 1) | (mask >> 7 & 2) | (mask << 2 & 4) | (mask >> 21 & 8);
+            target->channels |= mask;
         }
         written_since_read |= writing != colour_write::none;
         if ((command.rs.depth_test_enable && command.rs.depth_mask) ||
@@ -2650,6 +2699,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     struct draw_pass {
         NVxx::graphics::render_state_t rs;
         u32 flags{};
+        u32 vertex_base{}; // past the draw's, for the back faces'
+        i32 first_vertex{};
     };
     std::array<draw_pass, 4> passes;
     if (shader_blends())
@@ -2669,7 +2720,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             const size_t index = static_cast<size_t>(&recorded - commands.data());
             if (next && next_draw < draws.size() && draws[next_draw].command == next &&
                 draws[next_draw].first_index == run.first_index + run.index_count &&
-                draws[next_draw].element_base == ~0u && !draws[next_draw].back_records && !work.sampled_targets.empty() &&
+                !draws[next_draw].alone && !work.sampled_targets.empty() &&
                 !(work.sampled_targets[index] & 0xf) && renders_alike(*run.command, *next) && culls_one_face(*next)) {
                 run.index_count += draws[next_draw++].index_count;
                 drew(*next, run.target, run.writing);
@@ -2770,7 +2821,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         written_since_read = true;
                         in_pass.known = false;
                     }
-                if (channels) target->drawn = ++draw_serial, target->channels |= channels;
+                if (channels) {
+                    target->drawn = ++draw_serial;
+                    target->channels |= (channels & 1) << 16 | (channels & 2) << 7 | (channels & 4) >> 2 | (channels & 8) << 21;
+                }
                 if (flags & 3) target->depth->written = ++draw_serial;
             }
             continue;
@@ -2883,7 +2937,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
-        passes[0] = {command.rs, 0};
+        passes[0] = {command.rs};
         if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
         u32 pass_count = 1;
         // Kelvin rasterises each face in its own polygon mode, and with two-sided colours in its own, and a
@@ -2897,32 +2951,40 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             passes[1].rs.cull_face = 0x0404;
             pass_count = 2;
         }
+        const auto back_vertices = [&](draw_pass &pass) {
+            const bool back = pass.rs.cull_face == 0x0404;
+            pass.vertex_base = back ? draw.back_records : 0;
+            pass.first_vertex = back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0;
+        };
+        if (draw.back_records) back_vertices(passes[pass_count - 1]);
+        const bool signed_blend = command.rs.blend_equation & signed_equation;
         // A blender has no signed equation.
-        const bool signed_blend = command.rs.blend_enable && signed_equation(command.rs.blend_equation);
-        const bool by_sign = signed_blend && !shader_blends();
-        if (by_sign) {
+        if (signed_blend && command.rs.blend_enable && !shader_blends()) {
             const bool subtracts = command.rs.blend_equation == 0xf006;
             for (u32 pass = 0; pass < pass_count; ++pass) {
                 draw_pass &positive = passes[pass], &negative = passes[pass_count + pass];
                 positive.rs.blend_sfactor = positive.rs.blend_dfactor = 1;
                 negative = positive;
-                positive.rs.blend_equation = subtracts ? 0x800b : 0x8006;
-                negative.rs.blend_equation = subtracts ? 0x8006 : 0x800b;
+                positive.rs.blend_equation = (subtracts ? 0x800b : 0x8006) | signed_equation;
+                negative.rs.blend_equation = (subtracts ? 0x8006 : 0x800b) | signed_equation;
                 positive.flags |= 0x8000;
                 negative.flags |= 0x10000;
                 positive.rs.depth_mask = positive.rs.stencil_write_mask = 0;
             }
             pass_count *= 2;
         }
-        const bool alike = draw.assembly != topology::line_quads && pass_count == 1 && !draw.back_records && !command.count_zpass &&
-                           blend == NVxx::target_blend::none && draw.element_base == ~0u &&
+        const bool alike = draw.assembly != topology::line_quads && pass_count == 1 && !command.count_zpass &&
+                           blend == NVxx::target_blend::none && !draw.alone &&
                            !work.sampled_targets.empty() && !(sampled & 0xf) && !reads_depth_texture(command);
         const bool one_face = culls_one_face(command), joins = alike && one_face;
         const u32 parts = joins ? 1 : std::max(draw.part_count, 1u);
         for (u32 part = 0, first_index = draw.first_index; part < parts; ++part) {
             u32 index_count = parts > 1 ? batch.parts[draw.first_part + part] : draw.index_count;
             if (!one_face && !by_face) {
-                for (u32 pass = 0; pass < pass_count; ++pass) passes[pass].rs.cull_face = command.parts[part].cull_face;
+                for (u32 pass = 0; pass < pass_count; ++pass) {
+                    passes[pass].rs.cull_face = command.parts[part].cull_face;
+                    if (draw.back_records) back_vertices(passes[pass]);
+                }
                 while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].rs.cull_face)
                     index_count += batch.parts[draw.first_part + ++part];
             }
@@ -2963,11 +3025,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 const u32 state_offset = static_cast<u32>(draw.state_index * state_stride);
                 vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
-                const bool back = draw.back_records && passes[pass].rs.cull_enable && passes[pass].rs.cull_face == 0x0404;
                 draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
                                (command.surface_state.format >> 4) & 0xf,
                                draw.assembly == topology::line_quads || draw.element_base != ~0u
-                                   ? draw.vertex_base + (back ? draw.back_records : 0) : 0,
+                                   ? draw.vertex_base + passes[pass].vertex_base : 0,
                                draw.element_base};
                 set_depth(push, command, passes[pass].rs, command_buffer);
                 push.flags |= passes[pass].flags;
@@ -3019,8 +3080,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 else if (joins)
                     run = {&command, target, writing, first_index, index_count};
                 else
-                    vkCmdDrawIndexed(command_buffer, index_count, 1, first_index,
-                                     back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0, 0);
+                    vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, passes[pass].first_vertex, 0);
                 drew(command, target, writing);
             }
             if (counting) {
@@ -3142,8 +3202,10 @@ void NVxx_renderer::teardown() {
     if (overlay_shader) vkDestroyShaderModule(ctx->device, overlay_shader, nullptr);
     if (overlay_pool) vkDestroyDescriptorPool(ctx->device, overlay_pool, nullptr);
     if (transform_pipeline) vkDestroyPipeline(ctx->device, transform_pipeline, nullptr);
+    if (back_transform_pipeline) vkDestroyPipeline(ctx->device, back_transform_pipeline, nullptr);
     if (transform_layout) vkDestroyPipelineLayout(ctx->device, transform_layout, nullptr);
     if (transform_shader) vkDestroyShaderModule(ctx->device, transform_shader, nullptr);
+    if (back_transform_shader) vkDestroyShaderModule(ctx->device, back_transform_shader, nullptr);
     for (const VkShaderModule module : transform_specialized_shaders)
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
     if (vertex_layout) vkDestroyDescriptorSetLayout(ctx->device, vertex_layout, nullptr);

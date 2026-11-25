@@ -50,6 +50,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
                          &black, 1, &color_range);
     submit_and_wait(initialize);
     auto [it, inserted] = surfaces.emplace(key, surface);
+    find_zeta_pairs();
     return inserted ? &it->second : nullptr;
 }
 
@@ -235,7 +236,7 @@ void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, cons
                        {{static_cast<i32>(dx0), static_cast<i32>(dy0)}, {dx1 - dx0, dy1 - dy0}}, blit.beta, blit.alpha))
             return;
         target.drawn = ++draw_serial;
-        target.channels = 0xf;
+        target.channels = gpu_surface::every_channel;
         return;
     }
     image_barrier(command, source->color, VK_IMAGE_ASPECT_COLOR_BIT, source->color_layout,
@@ -262,7 +263,7 @@ void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, cons
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
     }
     target.drawn = ++draw_serial;
-    target.channels = 0xf;
+    target.channels = gpu_surface::every_channel;
 }
 
 bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
@@ -277,10 +278,12 @@ bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_
     VkRenderingAttachmentInfo colour{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     colour.imageView = stereo ? target.color_eyes_view : target.color_view;
     colour.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    colour.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    const VkExtent2D whole{scaled(target.width, target.sixths), scaled(target.height, target.sixths)};
+    const bool covers = beta == 255 && !to.offset.x && !to.offset.y && to.extent.width >= whole.width && to.extent.height >= whole.height;
+    colour.loadOp = covers ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
     colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    rendering.renderArea.extent = {scaled(target.width, target.sixths), scaled(target.height, target.sixths)};
+    rendering.renderArea.extent = whole;
     rendering.layerCount = 1;
     rendering.viewMask = stereo ? 3u : 0u;
     rendering.colorAttachmentCount = 1;
@@ -323,7 +326,7 @@ void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &s
     for (auto &[key, other] : surfaces)
         if (other.color_offset == offset && other.drawn && (!last || other.drawn > last->drawn)) last = &other;
     surface.drawn = ++draw_serial;
-    surface.channels = 0xf;
+    surface.channels = gpu_surface::every_channel;
     if (!last || last == &surface || last->pitch == surface.pitch) return;
     for (const auto &[key, depth] : depth_targets)
         if (depth.image && depth.zeta_offset == offset && depth.written > last->drawn) return;
@@ -641,9 +644,16 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     return true;
 }
 
+void NVxx_renderer::find_zeta_pairs() {
+    for (auto &[depth_key, depth] : depth_targets)
+        for (auto &[key, surface] : surfaces)
+            if (depth.z24 && surface.type == 1 && surface_pixel_bytes(surface.format) == 4 &&
+                depth.zeta_offset == surface.color_offset && depth.zeta_pitch == surface.pitch)
+                depth.under_colour = surface.over_zeta = true;
+}
+
 // A target over a zeta buffer's memory holds the depth and stencil last drawn there.
 void NVxx_renderer::take_zeta_colour(VkCommandBuffer command, gpu_surface &target) {
-    if (target.type != 1 || surface_pixel_bytes(target.format) != 4) return;
     depth_target *latest = nullptr;
     for (auto &[key, depth] : depth_targets)
         if (depth.image && depth.z24 && depth.zeta_offset == target.color_offset && depth.zeta_pitch == target.pitch &&
@@ -699,12 +709,12 @@ void NVxx_renderer::colour_as_zeta(VkCommandBuffer command, depth_target &depth,
     vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, 0, 1, &set, 0, nullptr);
     u32 push[2]{0, 0};
-    if (colour.channels & ~4u) {
+    if (colour.channels & 0x01010100u) {
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, colour_zeta_depth_pipeline);
         vkCmdPushConstants(command, zeta_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
         vkCmdDraw(command, 3, 1, 0, 0);
     }
-    if (colour.channels & 4u) {
+    if (colour.channels & 1u) {
         VkClearAttachment clear{VK_IMAGE_ASPECT_STENCIL_BIT};
         const VkClearRect rect{rendering.renderArea, 0, 1};
         vkCmdClearAttachments(command, 1, &clear, 1, &rect);
@@ -846,6 +856,7 @@ void NVxx_renderer::render_scale_now() {
         depth.zeta_offset = was.zeta_offset;
         depth.zeta_pitch = was.zeta_pitch;
         depth.z24 = was.z24;
+        depth.under_colour = was.under_colour;
         depth.width = was.width;
         depth.height = was.height;
         depth.written = was.written;
@@ -1062,7 +1073,7 @@ bool NVxx_renderer::seed_target(const target_info &target, const std::vector<u32
     if (!surface || surface->width != target.width || surface->height != target.height) return false;
     if (!load_surface_rgba(*surface, pixels.data())) return false;
     surface->drawn = ++draw_serial;
-    surface->channels = 0xf;
+    surface->channels = gpu_surface::every_channel;
     return true;
 }
 

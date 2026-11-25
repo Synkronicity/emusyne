@@ -138,7 +138,7 @@ struct NVxx_renderer {
     };
     // fog: oFog of a program that does not write it.
     static vertex transform_vertex(const NVxx::graphics::draw_capture_t &draw, u32 record, f32 fog = 0.f, bool back = false);
-    void set_fog_carry(f32 fog) { fog_carry = fog; }
+    void set_fog_carry(f32 fog);
 
     void publish_reports_to(NVxx::report_ring *ring) { reports = ring; }
 
@@ -203,8 +203,9 @@ private:
         const NVxx::graphics::draw_capture_t *command{};
         u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{}, element_base{0xffffffffu};
         u32 first_part{}, part_count{};
-        u32 back_records{}; // the back faces' vertices, that many after the front ones'
         topology assembly{};
+        bool alone{}; // not for one draw with the next: element_base, or back faces' vertices
+        u32 back_records{}; // that many after the front ones'
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
     void draw(NVxx::render_batch &work, finish_step finish);
@@ -215,6 +216,8 @@ private:
         bool operator==(const fragment_words &) const = default;
     };
     static fragment_words fragment_words_of(const draw_state_gpu &state);
+    static void add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw);
+    VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend);
     VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                             const fragment_words *fragment = nullptr,
                             NVxx::target_blend blend = NVxx::target_blend::none, bool *reads = nullptr,
@@ -324,7 +327,7 @@ private:
     [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
                                           bool blender = false) const;
     struct fixed_set {
-        static constexpr u32 count = 4 * 2 * 2 * 2;
+        static constexpr u32 count = 4 * 2 * 2 * 2 * 2;
         enum : u8 { waiting, building, built };
         std::array<std::atomic<u8>, count> progress{};
         std::array<VkPipeline, count> pipelines{};
@@ -435,6 +438,14 @@ private:
         std::array<f32, 4> fog_plane{};
     };
     static_assert(sizeof(fixed_state_gpu) == 1728);
+    struct vertex_program {
+        u32 first{}, count{};
+        bool writes_fog{};
+    };
+    struct shared_fixed {
+        u32 at{};
+        bool fog{}, two_side{};
+    };
     struct vertex_batch {
         std::vector<std::array<f32, 4>> inputs;
         std::vector<vertex_state_gpu> states;
@@ -465,13 +476,21 @@ private:
         std::vector<std::array<u32, 8>> index_records;
         std::vector<u32> index_elements, expected;
         u32 vertices{};
-        std::unordered_map<const void *, u32> constants_at, fixed_at, fixed_back_at;
+        std::unordered_map<const void *, u32> constants_at;
+        std::unordered_map<const void *, shared_fixed> fixed_at;
+        std::map<std::pair<const void *, u32>, vertex_program> program_at;
+        std::unordered_map<u32, u32> back_programs;
+        std::unordered_map<const void *, u32> fixed_back_at;
+        std::vector<std::array<u32, 4>> back_chunks; // the fixed function's
         std::map<std::pair<const void *, u32>, u32> fixed_carrying;
-        std::map<std::pair<const void *, u32>, std::pair<u32, u32>> program_at;
-        std::unordered_set<u32> fog_programs; // the first words of those that write oFog.x
+        std::unordered_map<u32, f32> carried;
         void clear();
     };
-    std::pair<u32, u32> decode_program(const NVxx::VSH::program_words &words, u32 start);
+    vertex_program decode_program(const NVxx::VSH::program_words &words, u32 start);
+    std::pair<u32, u32> back_program(std::pair<u32, u32> front);
+    const shared_fixed &fixed_of(const NVxx::fixed_function_state &state);
+    u32 fixed_with_fog(const NVxx::fixed_function_state &state, u32 fixed);
+    void add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &front, bool back = false);
     template<bool debug, bool check> bool prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     template<typename T>
@@ -479,15 +498,22 @@ private:
     VkDescriptorSet upload_vertices();
     std::vector<u32> transform_words(std::pair<u32, u32> program) const;
     VkPipeline specialized_transform(const std::vector<u32> &words);
-    VkPipeline build_transform(const std::vector<u32> *words);
+    VkPipeline build_transform(const std::vector<u32> *words, VkShaderModule module);
     std::map<std::vector<u32>, VkPipeline> specialized_transforms{};
     void transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set);
     void compare_vertices(const std::vector<prepared_draw> &draws);
     // The vertex unit's oFog, kept between vertices, draws and frames: a program that does not write it gives
     // its vertices what the last one to write it did. fog_writer is the batch's last draw whose program does,
-    // its last vertex run only when a draw wants the value.
+    // pending_fog what a batch before's last vertex ran with: neither runs until a draw wants the value.
     f32 carried_fog();
+    void keep_fog_writer();
     const NVxx::graphics::draw_capture_t *fog_writer{};
+    struct {
+        std::shared_ptr<const NVxx::VSH::program_words> program;
+        std::shared_ptr<const NVxx::graphics::constant_block> constants;
+        std::array<std::array<f32, 4>, 16> attributes{};
+        u32 start{};
+    } pending_fog;
     f32 fog_carry{};
     vertex_batch batch;
     host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
@@ -495,7 +521,7 @@ private:
         index_element_buffer, decode_chunk_buffer;
     VkDescriptorSetLayout vertex_layout{};
     VkDescriptorPool vertex_pool{};
-    VkShaderModule transform_shader{};
+    VkShaderModule transform_shader{}, back_transform_shader{};
     static constexpr u32 transform_slots[4] = {16, 32, 64, 96};
     VkShaderModule transform_specialized_shaders[4]{};
     static i32 transform_slots_class(u32 length) {
@@ -507,7 +533,8 @@ private:
     // and raised the process's peak memory by 0.6 and 1 GB.
     u32 transform_slots_max{96};
     VkPipelineLayout transform_layout{};
-    VkPipeline transform_pipeline{};
+    VkPipeline transform_pipeline{}, back_transform_pipeline{};
+    VkPipeline back_transform();
     bool vertex_check{};
     u64 checked_renders{}, checked_vertices{}, check_mismatches{};
 
@@ -522,6 +549,7 @@ private:
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u32 zeta_offset{}, zeta_pitch{}, width{}, height{}, sixths{scale_one};
         bool z24{}; // Z24S8
+        bool under_colour{}; // a gpu_surface has its offset and pitch
         u64 written{};
         VkImage colour{};
         VkImageView colour_view{};
@@ -542,7 +570,9 @@ private:
         VkDescriptorPool pixel_pool{};
         depth_target *depth{};
         u64 drawn{};
-        u32 channels{}; // written, a clear's 1 R, 2 G, 4 B, 8 A, since it last held a zeta buffer's words
+        static constexpr u32 every_channel = 0x01010101;
+        u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
+        bool over_zeta{}; // a depth_target has its offset and pitch
         bool pixel_read{};
         VkImage resolve{};
         void *resolve_allocation{};
@@ -593,6 +623,7 @@ private:
     bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
                          VkImageView view, VkExtent2D extent, bool argb);
     void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);
+    void find_zeta_pairs();
     VkImageView zeta_colour_view(depth_target &depth, u32 color);
     VkImageView surface_sample_view(gpu_surface &surface, u32 color);
     VkImageView sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color, bool signed_channels);

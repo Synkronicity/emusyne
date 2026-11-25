@@ -55,13 +55,16 @@ void NVxx_renderer::vertex_batch::clear() {
     grouping.clear();
     indices.clear(); segments.clear(); element_records.clear(); parts.clear();
     vertices = 0;
-    program_at.clear(); constants_at.clear(); fixed_at.clear(); fixed_back_at.clear(); fixed_carrying.clear();
-    fog_programs.clear();
+    program_at.clear(); constants_at.clear(); fixed_at.clear();
+    back_programs.clear(); fixed_back_at.clear(); fixed_carrying.clear(); carried.clear();
+    back_chunks.clear();
 }
 
 // The fields the XF encoding spreads over an instruction's dwords 1-3.
-std::pair<u32, u32> NVxx_renderer::decode_program(const NVxx::VSH::program_words &words, u32 start) {
-    const u32 first = static_cast<u32>(batch.programs.size());
+NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::program_words &words, u32 start) {
+    std::array<std::array<u32, 4>, static_cast<size_t>(NVxx::VSH::program_slots) * 2> decoded;
+    auto *op = decoded.data();
+    u32 x_written = 0; // the output registers whose x it writes
     for (u32 at = start; at < NVxx::VSH::program_slots; ++at) {
         const u32 d1 = words[at * 4 + 1], d2 = words[at * 4 + 2], d3 = words[at * 4 + 3];
         const u32 ilu = (d1 >> 25) & 7, mac = (d1 >> 21) & 0xf, constant = (d1 >> 13) & 0xff, input = (d1 >> 9) & 0xf;
@@ -77,18 +80,34 @@ std::pair<u32, u32> NVxx_renderer::decode_program(const NVxx::VSH::program_words
         const u32 out_o = (d3 >> 12) & 0xf, out_address = (d3 >> 3) & 0xff;
         // With both units at work the ILU writes r1.
         const u32 ilu_r = mac != 0 ? 1 : out_r;
-        batch.programs.push_back({mac | ilu << 4 | ((d3 >> 1) & 1) << 7 | ((d3 >> 2) & 1) << 8 | ((d3 >> 11) & 1) << 9,
-                                  operand((d2 >> 26) & 3, (d2 >> 28) & 0xf, d1 & 0xff, (d1 >> 8) & 1),
-                                  operand((d2 >> 11) & 3, (d2 >> 13) & 0xf, (d2 >> 17) & 0xff, (d2 >> 25) & 1),
-                                  operand((d3 >> 28) & 3, ((d2 & 3) << 2) | ((d3 >> 30) & 3), (d2 >> 2) & 0xff,
-                                          (d2 >> 10) & 1)});
-        batch.programs.push_back({constant | input << 8,
-                                  out_mac | out_r << 4 | out_ilu << 8 | ilu_r << 12 | out_o << 16 | (out_address & 0xf) << 20,
-                                  0, 0});
-        if ((d3 >> 11 & 1) && (out_o & 8) && (out_address & 0xf) == 5) batch.fog_programs.insert(first);
+        op[0] = {mac | ilu << 4 | ((d3 >> 1) & 1) << 7 | ((d3 >> 2) & 1) << 8 | ((d3 >> 11) & 1) << 9,
+                 operand((d2 >> 26) & 3, (d2 >> 28) & 0xf, d1 & 0xff, (d1 >> 8) & 1),
+                 operand((d2 >> 11) & 3, (d2 >> 13) & 0xf, (d2 >> 17) & 0xff, (d2 >> 25) & 1),
+                 operand((d3 >> 28) & 3, ((d2 & 3) << 2) | ((d3 >> 30) & 3), (d2 >> 2) & 0xff, (d2 >> 10) & 1)};
+        op[1] = {constant | input << 8,
+                 out_mac | out_r << 4 | out_ilu << 8 | ilu_r << 12 | out_o << 16 | (out_address & 0xf) << 20, 0, 0};
+        op += 2;
+        x_written |= (d3 >> 11 & out_o >> 3 & 1) << (out_address & 0xf);
         if (final) break;
     }
-    return {first, (static_cast<u32>(batch.programs.size()) - first) / 2};
+    const vertex_program program{static_cast<u32>(batch.programs.size()), static_cast<u32>(op - decoded.data()) / 2, (x_written & 1u << 5) != 0};
+    batch.programs.insert(batch.programs.end(), decoded.data(), op);
+    return program;
+}
+
+// The program as the back faces' vertices run it, its back colours, oB0 and oB1, for oD0 and oD1.
+std::pair<u32, u32> NVxx_renderer::back_program(std::pair<u32, u32> front) {
+    const auto [found, added] = batch.back_programs.try_emplace(front.first, static_cast<u32>(batch.programs.size()));
+    if (!added) return {found->second, front.second};
+    for (u32 i = 0; i < front.second * 2; ++i) batch.programs.push_back(std::array(batch.programs[front.first + i]));
+    for (u32 i = 0; i < front.second; ++i) {
+        if (!(batch.programs[found->second + i * 2][0] & 0x200)) continue;
+        u32 &target = batch.programs[found->second + i * 2 + 1][1];
+        const u32 output = target >> 20;
+        if (output == 3 || output == 4) target &= ~(0xfu << 16);
+        else if (output == 7 || output == 8) target -= 4u << 20;
+    }
+    return {found->second, front.second};
 }
 
 std::vector<u32> NVxx_renderer::transform_words(std::pair<u32, u32> program) const {
@@ -133,7 +152,7 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
     }
     out.control = {state.enabled_lights, state.light_model, state.color_material,
                    (state.lighting ? 1u : 0u) | (state.normalize ? 2u : 0u) | (state.separate_specular ? 4u : 0u) |
-                       (back ? 8u : 0u) | (state.skin_mode << 8)};
+                       (state.skin_mode << 8)};
     out.scene = row4(state.scene, state.alpha);
     out.factor = row4(state.factor, NVxx::shininess_exponent(state));
     const bool local_viewer = ((state.light_model >> 16) & 3) == 3;
@@ -358,30 +377,19 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
 
     static_assert(sizeof(NVxx::graphics::constant_block) == 192 * sizeof(batch.constants[0]));
     const u32 constants = share(batch.constants, batch.constants_at, draw.constants.get(), 192);
-    std::pair<u32, u32> program{};
-    u32 fixed = 0;
+    const shared_fixed &shared = fixed_of(*draw.fixed_function);
+    vertex_program program{};
+    // The fixed-function state: the whole stage without a program, and the fog unit with one.
+    u32 fixed = shared.at;
     if (draw.execution_mode != 0) {
         const auto key = std::make_pair(static_cast<const void *>(draw.program.get()), draw.prog_start);
         if (const auto found = batch.program_at.find(key); found != batch.program_at.end()) program = found->second;
         else batch.program_at.emplace(key, program = decode_program(*draw.program, draw.prog_start));
-    }
-    const bool writes_fog = draw.execution_mode != 0 && batch.fog_programs.contains(program.first);
-    const f32 fog = draw.execution_mode != 0 && !writes_fog && draw.fixed_function->fog_enable ? carried_fog() : 0.f;
-    // The fixed-function state: the whole stage without a program, and the fog unit with one.
-    if (fog != 0.f) {
-        const auto [found, added] = batch.fixed_carrying.try_emplace({draw.fixed_function.get(), std::bit_cast<u32>(fog)},
-                                                                     static_cast<u32>(batch.fixed.size()));
-        fixed = found->second;
-        if (added) batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function)), batch.fixed.back().fog_coefficients[3] = fog;
-    } else if (const auto found = batch.fixed_at.find(draw.fixed_function.get()); found != batch.fixed_at.end()) {
-        fixed = found->second;
-    } else {
-        fixed = static_cast<u32>(batch.fixed.size());
-        batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function));
-        batch.fixed_at.emplace(draw.fixed_function.get(), fixed);
+        if (program.writes_fog) fog_writer = &draw;
+        else if (shared.fog) fixed = fixed_with_fog(*draw.fixed_function, fixed);
     }
     state.control = {draw.execution_mode != 0 ? 1u : 0u, program.first, constants, fixed};
-    state.record = {first_record, draw.stride, 0, program.second};
+    state.record = {first_record, draw.stride, 0, program.count};
     for (u32 i = 0; i < 8; ++i) state.point_params[i] = std::bit_cast<f32>(draw.raster.point_params[i]);
     state.point = {draw.raster.point_params_enable ? 1u : 0u, 0, 0, 0};
     prepared.first_index = quads ? static_cast<u32>(first_segment * 6) : static_cast<u32>(first_index);
@@ -389,33 +397,15 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     prepared.vertex_state = static_cast<u32>(batch.states.size());
     prepared.vertex_base = batch.vertices;
     if (per_element) {
+        prepared.alone = true;
         prepared.element_base = static_cast<u32>(batch.element_records.size());
         batch.element_records.insert(batch.element_records.end(), draw.elements.begin(), draw.elements.begin() + count);
     }
-    // The back faces' vertices, the draw's again with back colours, follow its own.
-    const bool two_side = draw.fixed_function->two_side && prepared.assembly == topology::triangles && shows_back(draw);
-    prepared.back_records = two_side ? records : 0;
-    u32 fixed_back = fixed;
-    if (two_side && draw.execution_mode == 0) {
-        const auto [found, added] = batch.fixed_back_at.try_emplace(draw.fixed_function.get(), static_cast<u32>(batch.fixed.size()));
-        if (added) batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function, true));
-        fixed_back = found->second;
-    }
-    const auto behind = [&](vertex_state_gpu back) {
-        back.record[2] = 1;
-        back.control[3] = fixed_back;
-        batch.states.push_back(back);
-        return static_cast<u32>(batch.states.size() - 1);
-    };
-    auto &group = batch.grouping[draw.execution_mode != 0 ? program : std::pair<u32, u32>{~0u, 0}];
+    auto &group = batch.grouping[draw.execution_mode != 0 ? std::pair(program.first, program.count) : std::pair<u32, u32>{~0u, 0}];
     if (!raw) {
         batch.states.push_back(state);
-        const u32 back_state = two_side ? behind(state) : 0;
-        for (u32 first = 0; first < records; first += 64) {
-            const u32 n = std::min(records - first, 64u);
-            group.push_back({prepared.vertex_state, first, n, batch.vertices + first});
-            if (two_side) group.push_back({back_state, first, n, batch.vertices + records + first});
-        }
+        for (u32 first = 0; first < records; first += 64)
+            group.push_back({prepared.vertex_state, first, std::min(records - first, 64u), batch.vertices + first});
     } else {
         for (u32 p = inputs.raw_portion; p < inputs.raw_portion + inputs.raw_portions; ++p) {
             const NVxx::raw_portion &portion = batch.raw.portions[p];
@@ -428,40 +418,111 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             }
             const u32 part_state = static_cast<u32>(batch.states.size() - 1);
             batch.raw_states.push_back(part_state);
-            const u32 back_state = two_side ? behind(part) : 0;
-            if (two_side) batch.raw_states.push_back(back_state);
             for (u32 first = 0; first < portion.records; first += 64) {
                 const u32 n = std::min(portion.records - first, 64u);
                 group.push_back({part_state, first, n, batch.vertices + portion.first_record + first});
-                if (two_side) group.push_back({back_state, first, n, batch.vertices + records + portion.first_record + first});
                 batch.decode_chunks.push_back({part_state, first, n, batch.raw_inputs + first * draw.stride});
             }
             batch.raw_inputs += portion.records * draw.stride;
         }
     }
-    batch.vertices += records + prepared.back_records;
-    if (writes_fog) fog_writer = &draw;
+    batch.vertices += records;
+    if (shared.two_side && prepared.assembly == topology::triangles && shows_back(draw)) add_back_faces(draw, prepared);
     return true;
 }
 
-f32 NVxx_renderer::carried_fog() {
-    if (!fog_writer) return fog_carry;
+const NVxx_renderer::shared_fixed &NVxx_renderer::fixed_of(const NVxx::fixed_function_state &state) {
+    const auto [found, added] = batch.fixed_at.try_emplace(&state);
+    if (added) {
+        found->second = {static_cast<u32>(batch.fixed.size()), state.fog_enable != 0, state.two_side};
+        batch.fixed.push_back(fixed_to_gpu(state));
+    }
+    return found->second;
+}
+
+// The draw's vertices again with back colours, after its own.
+void NVxx_renderer::add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared) {
+    const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
+    const vertex_state_gpu front = batch.states[prepared.vertex_state];
+    const bool raw = inputs.raw_portion != ~0u, runs_program = draw.execution_mode != 0;
+    std::pair<u32, u32> program{};
+    u32 fixed = front.control[3];
+    if (runs_program) {
+        program = back_program({front.control[1], front.record[3]});
+    } else {
+        const auto [found, added] = batch.fixed_back_at.try_emplace(draw.fixed_function.get(), static_cast<u32>(batch.fixed.size()));
+        if (added) batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function, true));
+        fixed = found->second;
+    }
+    auto &group = runs_program ? batch.grouping[program] : batch.back_chunks;
+    const auto add = [&](u32 of, u32 records, u32 to) {
+        vertex_state_gpu state = batch.states[of];
+        state.control[1] = program.first;
+        state.control[3] = fixed;
+        const u32 at = static_cast<u32>(batch.states.size());
+        batch.states.push_back(state);
+        if (raw) batch.raw_states.push_back(at);
+        for (u32 first = 0; first < records; first += 64) group.push_back({at, first, std::min(records - first, 64u), to + first});
+    };
+    if (!raw) add(prepared.vertex_state, draw.records, batch.vertices);
+    else
+        for (u32 p = 0; p < inputs.raw_portions; ++p) {
+            const NVxx::raw_portion &portion = batch.raw.portions[inputs.raw_portion + p];
+            add(prepared.vertex_state + p, portion.records, batch.vertices + portion.first_record);
+        }
+    prepared.alone = true;
+    prepared.back_records = draw.records;
+    batch.vertices += draw.records;
+}
+
+// The state with the fog factor that oFog, as the programs before left it, gives every vertex.
+u32 NVxx_renderer::fixed_with_fog(const NVxx::fixed_function_state &state, u32 fixed) {
+    const f32 fog = carried_fog();
+    if (fog == 0.f) return fixed;
+    const auto [found, added] = batch.fixed_carrying.try_emplace({&state, std::bit_cast<u32>(fog)}, static_cast<u32>(batch.fixed.size()));
+    if (added) {
+        batch.carried[found->second] = fog;
+        fixed_state_gpu &out = batch.fixed.emplace_back(fixed_to_gpu(state));
+        out.fog[0] = 0x2601; // linear: the factor is the first coefficient less 1
+        out.fog_coefficients = {NVxx::fog_register(state, fog)[3] + 1.f, 0, 0, 0};
+    }
+    return found->second;
+}
+
+void NVxx_renderer::keep_fog_writer() {
+    if (!fog_writer) return;
     const NVxx::graphics::draw_capture_t &draw = *std::exchange(fog_writer, nullptr);
     const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
     const u32 record = draw.record(draw.count - 1);
+    pending_fog.program = draw.program;
+    pending_fog.start = draw.prog_start;
+    pending_fog.constants = draw.constants;
+    pending_fog.attributes = draw.constant;
+    if (inputs.raw_portion != ~0u) NVxx::decode_record(inputs, batch.raw, record, pending_fog.attributes);
+    else for (u32 a = 0; a < 16; ++a)
+        if (draw.slot[a] >= 0)
+            pending_fog.attributes[a] = batch.inputs[inputs.input_record + static_cast<size_t>(record) * draw.stride + static_cast<u32>(draw.slot[a])];
+}
+
+f32 NVxx_renderer::carried_fog() {
+    keep_fog_writer();
+    if (!pending_fog.program) return fog_carry;
     NVxx::VSH::core vsh{};
     for (u32 i = 0; i < 192; ++i)
         for (u32 component = 0; component < 4; ++component)
-            std::memcpy(&vsh.c[i][component], &(*draw.constants)[i * 4 + component], 4);
-    vsh.v = draw.constant;
-    if (inputs.raw_portion != ~0u) NVxx::decode_record(inputs, batch.raw, record, vsh.v);
-    else for (u32 a = 0; a < 16; ++a)
-        if (draw.slot[a] >= 0)
-            vsh.v[a] = batch.inputs[inputs.input_record + static_cast<size_t>(record) * draw.stride + static_cast<u32>(draw.slot[a])];
+            std::memcpy(&vsh.c[i][component], &(*pending_fog.constants)[i * 4 + component], 4);
+    vsh.v = pending_fog.attributes;
     for (auto &value : vsh.o) value = {0, 0, 0, 1};
-    vsh.o[5][0] = fog_carry;
-    vsh.run(*draw.program, draw.prog_start);
-    return fog_carry = std::isfinite(vsh.o[5][0]) ? vsh.o[5][0] : 0.f;
+    vsh.run(*pending_fog.program, pending_fog.start);
+    set_fog_carry(std::isfinite(vsh.o[5][0]) ? vsh.o[5][0] : 0.f);
+    return fog_carry;
+}
+
+void NVxx_renderer::set_fog_carry(f32 fog) {
+    fog_carry = fog;
+    fog_writer = nullptr;
+    pending_fog.program.reset();
+    pending_fog.constants.reset();
 }
 
 template bool NVxx_renderer::prepare_vertices<false, false>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
@@ -530,6 +591,7 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
         pack(first, static_cast<u32>(chunks.size()));
     }
     if (!workgroups.empty()) batch.dispatches.push_back({transform_pipeline, 0, static_cast<u32>(workgroups.size())});
+    if (!batch.back_chunks.empty()) specialized_groups.emplace_back(back_transform(), &batch.back_chunks);
     for (const auto &[pipeline, chunks] : specialized_groups) {
         const u32 first = static_cast<u32>(batch.chunks.size()), before = static_cast<u32>(workgroups.size());
         batch.chunks.insert(batch.chunks.end(), chunks->begin(), chunks->end());
@@ -673,11 +735,12 @@ void NVxx_renderer::compare_vertices(const std::vector<prepared_draw> &draws) {
     for (u32 d = 0; d < draws.size(); ++d) {
         const NVxx::graphics::draw_capture_t &command = *draws[d].command;
         programs += command.execution_mode != 0;
+        const auto carried = batch.carried.find(batch.states[draws[d].vertex_state].control[3]);
+        const f32 fog = carried != batch.carried.end() ? carried->second : 0.f;
         for (u32 i = 0, out = draws[d].vertex_base * vertex_outputs; i < command.records + draws[d].back_records;
              ++i, out += vertex_outputs) {
             const bool back = i >= command.records;
-            const vertex cpu = transform_vertex(command, back ? i - command.records : i,
-                                                batch.fixed[batch.states[draws[d].vertex_state].control[3]].fog_coefficients[3], back);
+            const vertex cpu = transform_vertex(command, back ? i - command.records : i, fog, back);
             const std::array<f32, 4> *expected[8] = {&cpu.position, &cpu.diffuse, &cpu.specular, &cpu.fog,
                                                        &cpu.tex[0], &cpu.tex[1], &cpu.tex[2], &cpu.tex[3]};
             ++vertices;

@@ -42,7 +42,7 @@ struct FixedState {
     uvec4 texture_matrix_enable;
     vec4 texture_matrix[16];
     uvec4 fog;
-    vec4 fog_coefficients; // w: oFog of a program that does not write it
+    vec4 fog_coefficients;
     vec4 fog_plane;    // SET_FOG_PLANE: the planar fog's distance is its value at the eye-space position
 };
 layout(set=1,binding=4) readonly buffer FixedStates { FixedState fixed_states[]; };
@@ -138,9 +138,14 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     const bool local_viewer = fixed_states[f].eye.w != 0.0;
     const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : vec3(0.0, 0.0, 1.0);
 
-    const bool back = (control.w & 8u) != 0u;
-    const vec4 vertex_diffuse = back ? v[7] : v[3], vertex_specular = back ? v[8] : v[4];
-    const vec3 facing = back ? -normal : normal;
+    const vec4 front_specular = v[4];
+#ifdef NVXX_BACK_FACES
+    const vec4 vertex_diffuse = v[7], vertex_specular = v[8];
+    const vec3 facing = -normal;
+#else
+    const vec4 vertex_diffuse = v[3], vertex_specular = front_specular;
+    const vec3 facing = normal;
+#endif
     if ((control.w & 1u) == 0u) {
         outs.diffuse = vertex_diffuse;
         outs.specular = vertex_specular;
@@ -230,7 +235,7 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
 
     float distance;
     switch (fixed_states[f].fog.y) {
-        case 0u: distance = v[4].w; break;
+        case 0u: distance = front_specular.w; break;
         case 1u: distance = sqrt(dot(eye3, eye3)); break;
         case 2u: distance = dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w; break;
         case 3u: distance = abs(dot(fixed_states[f].fog_plane.xyz, eye3) + fixed_states[f].fog_plane.w); break;

@@ -106,9 +106,13 @@ vec4 fetch_tex(uint s,vec3 uv) {
     uint m=signed_channels(s);
     if(m!=0u){
         vec4 sc;
-        float b=biased()?lod_bias(s):0.0;
-        if(s==0u)sc=texture(signed0,uv,b);else if(s==1u)sc=texture(signed1,uv,b);
-        else if(s==2u)sc=texture(signed2,uv,b);else sc=texture(signed3,uv,b);
+        if(biased()){
+            float b=lod_bias(s);
+            if(s==0u)sc=texture(signed0,uv,b);else if(s==1u)sc=texture(signed1,uv,b);
+            else if(s==2u)sc=texture(signed2,uv,b);else sc=texture(signed3,uv,b);
+        }
+        else if(s==0u)sc=texture(signed0,uv);else if(s==1u)sc=texture(signed1,uv);
+        else if(s==2u)sc=texture(signed2,uv);else sc=texture(signed3,uv);
         c=mix(c,sc,channel_mask(m));
     }
     if(sw(140u+(4u+s))!=0u){
@@ -264,9 +268,9 @@ uint alpha_test(){
     return SPECIALIZED!=0u?SPEC_ALPHA_TEST&0x1ffu
                           :sw(48u+(8))!=0u?0x100u|(sw(48u+(9))&7u):0u;
 }
-// The generic pipelines bias by whatever the words hold, 0 where the samplers do it.
-bool biased(){return SPECIALIZED!=0u?(SPEC_ALPHA_TEST&0x200u)!=0u:true;}
-bool signed_blend(){return SPECIALIZED!=0u?(SPEC_ALPHA_TEST&0x400u)!=0u:true;}
+// Constants of every pipeline.
+bool biased(){return (SPEC_ALPHA_TEST&0x200u)!=0u;}
+bool signed_blend(){return (SPEC_ALPHA_TEST&0x400u)!=0u;}
 uint window_mode(){return SPECIALIZED!=0u?SPEC_WINDOW_MODE:sw(112u+(0));}
 float shader_float(uint i){return uintBitsToFloat(sw(80u+(i)));}
 // Each stage's input stage: stage 1 reads stage 0, stages 2 and 3 the stage
@@ -399,7 +403,7 @@ vec4 blend_pixel(vec4 s,vec4 d){
         vec4 k=unpack_argb(sw(48u+(14)));
         if(equation==0x8007u)b=min(s,d);
         else if(equation==0x8008u)b=max(s,d);
-        else if(equation>=0xf005u)b=clamp(d+(equation==0xf005u?1.0:-1.0)*signed_bytes(s)/255.0,0.0,1.0);
+        else if(signed_blend()&&equation>=0xf005u)b=clamp(d+(equation==0xf005u?1.0:-1.0)*signed_bytes(s)/255.0,0.0,1.0);
         else {
             vec4 x=s*blend_factor(factors&0xffffu,s,d,k),y=d*blend_factor(factors>>16,s,d,k);
             b=clamp(equation==0x800au?x-y:equation==0x800bu?y-x:x+y,0.0,1.0);
