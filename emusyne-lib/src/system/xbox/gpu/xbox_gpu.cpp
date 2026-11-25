@@ -100,11 +100,7 @@ void GPU_PORT::bind() {
         board.cpu.refresh_scheduler_deadline();
     };
     p.pending_published = [](void *b) {
-        auto &board = *static_cast<core *>(b);
-        if (!board.recompute_pending_cpu()) return;
-        board.cpu.pending_ram_changed();
-        X86::host_mmu::revoke_pending_ram(board.pending_joined_begin, board.pending_joined_end, board.pending_cpu_joined,
-                                        &board.pending_cpu_joined_writes);
+        static_cast<core *>(b)->publish_pending_pages();
     };
     // The Xbox's D3D waits for the GPU through fences: the reference count, semaphores, notifies;
     // never the pusher's state.

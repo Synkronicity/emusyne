@@ -3,6 +3,7 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include "component/gpu/coherence/page_set.h"
 #include "helpers/int.h"
 #include "../xbox_diagnostics.h"
 
@@ -75,8 +76,40 @@ struct surround_tap {
     std::array<std::array<std::array<f64, 4>, 4>, 6> filter{};
 };
 
+struct dsp_worker {
+    struct job {
+        u64 end{};
+        bool frame{}, ep_frame{}, mixed{};
+    };
+    static constexpr u32 queue = 256, mixes_kept = 4, longest_table = 1024;
+    std::array<job, queue> jobs{};
+    std::array<std::array<u32, 0x400>, mixes_kept> mixes{};
+    alignas(64) std::atomic<u64> posted{};
+    alignas(64) std::atomic<u64> done{};
+    std::atomic<u64> frames_done{};
+    std::atomic<bool> quit{};
+    u64 frames_posted{}, frames_run{}, posted_to{}, due{};
+    bool enabled{}, stale{true}, in_step{};
+    bool fed{};
+    u64 fed_at{};
+    std::thread thread;
+    // By DSP, GP and EP, and by table, scratch and FIFO.
+    std::array<std::array<std::vector<u32>, 2>, 2> pages;
+    coherence::page_set reached, trapped;
+    std::vector<u32> open;
+    struct table_copy {
+        u32 at{};
+        std::vector<u8> bytes;
+    };
+    std::array<table_copy, 4> tables;
+    std::array<std::pair<u64, u64>, 32> ring{};
+    u32 ring_spans{};
+    u64 waits{}, touches{}, refreshes{}, closes{};
+};
+
 struct host {
     host_thread thread;
+    dsp_worker dsps;
     surround_tap surround;
     bool aci_apu_fed{};
     struct { i16 left{}; bool have_left{}; } aci_tap_pair;

@@ -206,6 +206,7 @@ void core::configure_cpu(const system_config &config) {
 core::~core() {
     if (dynamic.host.release) dynamic.host.release(this);
     stop_apu_thread();
+    stop_dsp_worker();
     release_machine_nvram();
     diagnostics.report_eip_census();
     report_dsp_census();
@@ -347,6 +348,9 @@ bool core::install_aperture() {
 }
 
 void core::reset() {
+    dsp_join();
+    apu_host.dsps.stale = true;
+    apu_host.dsps.posted_to = apu_host.dsps.due = 0;
     dsps_off = dsp_off_request.load(std::memory_order_relaxed);
     dsp_held = {};
     smbus.eeprom.rebase_clock(master_cycles);
@@ -616,6 +620,7 @@ u32 core::finish_frame() {
     }
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
     run_cycles(frame_event_at - master_cycles);
+    dsp_join();
     frame_event_at += frame_cycles;
     if (!stopped.valid) ++frames;
     diagnostics.start_eip_census();

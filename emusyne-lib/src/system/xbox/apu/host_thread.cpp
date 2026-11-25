@@ -53,6 +53,7 @@ void request_and_wait(core &b, APU::host_thread::request_t &r) {
 }
 
 bool core::on_apu_thread() { return apu_thread_current; }
+void core::apu_thread_is_this() { apu_thread_current = true; }
 
 void core::set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)(),
                                bool (*nap)(u64 ticks)) {
@@ -92,6 +93,7 @@ bool core::apu_gets_thread(bool say) {
 }
 
 void core::start_apu_thread() {
+    if (!dynamic.enabled) start_dsp_worker();
     if (apu_host.thread.enabled || !dynamic.enabled || !apu_host.thread.wait) return;
     if (!apu_gets_thread(true)) return;
     const i32 cores = WorkPool::performance_cores();

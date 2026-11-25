@@ -133,6 +133,7 @@ u32 core::read_memory(u32 address, u8 width) {
                 advance_for_audio_access(now());
                 if (stopped.valid) return 0xffffffff;
             }
+            if (apu_offset_of_dsps(offset)) dsp_join();
             if (apu_async()) {
                 if (offset == 0x20010 && width == 4 && apu_host.thread.native_getter)
                     cpu.native_device_getter(address, &apu.front_end.count, APU::FE::core::capacity * 4, (APU::FE::core::capacity - 1) * 4);
@@ -233,6 +234,10 @@ void core::write_memory(u32 address, u32 value, u8 width) {
         if (apu_memory_offset(address, width, offset)) {
             advance_for_audio_access(now());
             if (stopped.valid) return;
+            if (apu_offset_of_dsps(offset)) {
+                dsp_join();
+                if (offset < 0x3000) apu_host.dsps.stale = true;
+            }
             if (apu_async()) {
                 if (!apu_store_async(offset, width, value)) fail(access_kind::memory_write, address, value, width);
                 return;
