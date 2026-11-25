@@ -2945,7 +2945,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 if (depth_target *source = find_depth_target(command.stages[stage].offset))
                     if (source->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                         end_pass();
-                        image_barrier(command_buffer, source->image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        image_barrier(command_buffer, source->image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                                       source->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     }
             } else if (gpu_surface *source = (sampled >> stage) & 1 ? sampled_surface(command.stages[stage]) : nullptr) {
