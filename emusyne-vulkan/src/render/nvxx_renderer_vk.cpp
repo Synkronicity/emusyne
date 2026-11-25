@@ -91,6 +91,18 @@ const u32 nvxx_transform_specialized_96_spv[] = {
 const u32 nvxx_transform_generated_spv[] = {
 #include "nvxx_transform_generated.comp.spv.inc"
 };
+const u32 nvxx_trimmed_plain_spv[] = {
+#include "nvxx_trimmed_plain.frag.spv.inc"
+};
+const u32 nvxx_trimmed_depth_spv[] = {
+#include "nvxx_trimmed_depth.frag.spv.inc"
+};
+const u32 nvxx_trimmed_blend_spv[] = {
+#include "nvxx_trimmed_blend.frag.spv.inc"
+};
+const u32 nvxx_trimmed_blend_depth_spv[] = {
+#include "nvxx_trimmed_blend_depth.frag.spv.inc"
+};
 const u32 nvxx_clear_vertex_spv[] = {
 #include "nvxx_clear.vert.spv.inc"
 };
@@ -977,6 +989,11 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (!transform_generator) generate_transforms = false;
     // The XF holds 136 instructions.
     transform_words_most = generate_transforms ? 136 : transform_specialized_shaders[0] ? std::min<i64>(transform_slots_max, 96) : -1;
+    trim_draws = ctx->props.vendorID != 0x5143;
+#if defined(__APPLE__)
+    trim_draws = false;
+#endif
+    if (const char *value = test_env("NVXX_TRIM")) trim_draws = std::atoi(value) != 0;
     if (vertex_check) std::fprintf(stderr, "\nNVxx_renderer: vertex check mode on");
     if (!(shader_blends() && ctx->dynamic_raster)) specialized_transform({0});
     if (shader_blends() && ctx->dynamic_raster) start_fixed();
@@ -1627,7 +1644,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     shaders[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkShaderModule modules[6]{fragment_shader, depth_fragment_shader, smooth_fragment_shader,
                                     smooth_depth_fragment_shader, blend_fragment_shader, blend_depth_fragment_shader};
-    shaders[1].module = modules[fragment_variant(state, assembly, target)];
+    const u32 variant = fragment_variant(state, assembly, target);
+    shaders[1].module = modules[variant];
     // Apple's GPUs drew a pass that went over a surface again, an EQUAL depth test, through the
     // reading shader short of the depth the pass before had left with the other one, at scattered
     // pixels along its triangles' edges, though both place every vertex alike.
@@ -1636,6 +1654,7 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
                         smooth_depth_fragment_shader;
     const bool reads_smooth = smooth && reads_smooth_fragment_shader && reads_smooth_depth_fragment_shader;
+    VkShaderModule trimmed{};
     if (shader_blending)
         shaders[1].module = writes_depth(state) ? (reads_smooth ? reads_smooth_depth_fragment_shader : reads_depth_fragment_shader)
                                                 : (reads_smooth ? reads_smooth_fragment_shader : reads_fragment_shader);
@@ -1652,6 +1671,14 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.dataSize = sizeof constants;
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
+        const std::span<const u32> trimmable[6]{nvxx_trimmed_plain_spv, nvxx_trimmed_depth_spv, {}, {},
+                                                nvxx_trimmed_blend_spv, nvxx_trimmed_blend_depth_spv};
+        if (trim_draws && !shader_blending && !trimmable[variant].empty())
+            if (const std::vector<u32> code = spirv_trim(trimmable[variant], constants); !code.empty())
+                if ((trimmed = load_shader(code.data(), code.size() * sizeof(u32)))) {
+                    shaders[1].module = trimmed;
+                    shaders[1].pSpecializationInfo = nullptr;
+                }
     } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
@@ -1755,8 +1782,9 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const timed_ns creating{pipeline_ns};
     pipeline_count.add(1);
     const VkPipelineCache cache = fragment ? compile_caches[pipeline_compiler::draws] : pipeline_cache;
-    if (const VkResult result = vkCreateGraphicsPipelines(ctx->device, cache, 1, &create,
-                                                          nullptr, &pipeline); result != VK_SUCCESS) {
+    const VkResult result = vkCreateGraphicsPipelines(ctx->device, cache, 1, &create, nullptr, &pipeline);
+    if (trimmed) vkDestroyShaderModule(ctx->device, trimmed, nullptr);
+    if (result != VK_SUCCESS) {
         compiler->failed.store(true, std::memory_order_relaxed);
         std::fprintf(stderr, "\nNVxx_renderer: pipeline creation failed (%d)", static_cast<i32>(result));
         return {};
