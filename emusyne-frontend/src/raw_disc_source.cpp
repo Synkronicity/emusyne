@@ -233,12 +233,13 @@ struct raw_disc {
     // are free, a share each second, as macOS takes a while to see it. What went back is not loaded again.
     void watch() {
         constexpr u32 share = 64;
-        bool said = false;
+        bool said = false, giving = false;
         std::unique_lock<std::mutex> hold(sleep);
         while (held.load(std::memory_order_relaxed)) {
             wake.wait_for(hold, watch_every);
             if (stop.load(std::memory_order_relaxed)) return;
-            if (spare_memory() >= margin / 2) continue;
+            giving = spare_memory() < (giving ? margin / 4 * 3 : margin / 2);
+            if (!giving) continue;
             for (u32 n = 0; n < share && spare_memory() < margin / 4 * 3 && give_back_one(); ++n) {}
             if (!said) std::fprintf(stderr, "[disc] %s: this machine is short of memory: its copy goes back, and is read as asked\n", what.c_str());
             said = true;
