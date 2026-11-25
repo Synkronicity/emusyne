@@ -156,6 +156,8 @@ struct core {
         std::array<stack_entry, 16> stack{};
         // REP: the repeated instruction, fetched once, and the LC it restores.
         u32 repeat_left{}, repeat_pc{}, repeat_opcode{}, saved_lc{};
+        // A call at the end of a loop, to the word after the one it ends now, took the loop's step.
+        bool stepped_call{};
         // Exceptions requested by the instruction that just ran, taken when it completes. A taken
         // exception runs its vector's two words in place of the next fetches, a fast interrupt; a JSR
         // among them makes a long interrupt.
@@ -223,7 +225,15 @@ struct core {
     // The hardware loop's step, when `next` is the word after the active loop's LA: DO FOREVER counts
     // LC down untested and goes to the loop's top, LC = 1 ends the loop, and any other count goes to
     // the top with LC one lower.
-    bool loop_step(u32 &next, fault &why);
+    bool loop_step(u32 &next, fault &why) {
+        constexpr u32 sr_sc = 1u << 13, sr_lf = 1u << 15, sr_fv = 1u << 16;
+        if (!(cpu.sr & sr_lf) || next != ((cpu.la + 1) & 0xffffff)) return true;
+        const u32 lc_mask = cpu.sr & sr_sc ? 0xffff : 0xffffff;
+        if (!(cpu.sr & sr_fv) && (cpu.lc & lc_mask) == 1) return end_loop(why);
+        cpu.lc = (cpu.lc - 1) & lc_mask;
+        next = cpu.stack[cpu.sp & 15].ssh;
+        return true;
+    }
     bool push_entry(u32 ssh, u32 ssl, fault &why);
     bool pull_entry(u32 &ssh, u32 &ssl, fault &why);
     // RTI: PC and SR from the stack.
@@ -237,8 +247,7 @@ struct core {
     bool decode(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
     bool decode_parallel(u32 pc, u32 op, bool repeated, instruction &ins, fault &why) const;
     static bool parallel_destinations_legal(const instruction &ins);
-    // `stepped`: a call at the end of a loop took the loop's step.
-    bool execute(const instruction &ins, u32 pc, u32 &next, bool &stepped, fault &why);
+    bool execute(const instruction &ins, u32 pc, u32 &next, fault &why);
     bool read_program(u32 address, u32 &value) const;
     static thread_local const std::array<u32, 0x1000> *program_view;
     bool read_data(bool y_space, u32 address, u32 &value) const;

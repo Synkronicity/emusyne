@@ -384,10 +384,11 @@ struct engine {
     // off the stack before the return address goes on. Appendix A restricts the sequence and says it
     // "decrements LC twice"; a console counts LC down once, for a BSR of one or two words and for a
     // two-word JSR. The Thing's effects image ends a DOR #4 with such a BSR (P:769-76A).
-    bool call(u32 return_pc, u32 target, u32 &next, bool &stepped) {
+    bool call(u32 return_pc, u32 target, u32 &next) {
         if (!vector_mode && (cpu.sr & sr_lf) && return_pc == ((cpu.la + 1) & 0xffffff)) {
-            stepped = true;
+            const u32 after = return_pc;
             if (!dsp.loop_step(return_pc, why)) return false;
+            cpu.stepped_call = target == after && (cpu.sr & sr_lf) && after == ((cpu.la + 1) & 0xffffff);
         }
         if (!push_entry(vector_mode ? cpu.resume_pc : return_pc, cpu.sr)) return false;
         if (vector_mode) cpu.sr = (cpu.sr & ~(sr_lf | sr_s0 | sr_s1 | sr_sa)) | sr_i;
@@ -871,7 +872,7 @@ struct engine {
 };
 }
 
-bool core::execute(const instruction &ins, u32 pc, u32 &next, bool &stepped, fault &why) {
+bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
     engine executor{*this, cpu};
     const auto finish = [&](bool ok) {
         if (ok && executor.why == fault::none) return true;
@@ -935,14 +936,14 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, bool &stepped, fau
             executor.apply(update);
         }
         if (!executor.condition_holds(ins.condition)) return finish(true);
-        if (ins.flags & 1) return finish(executor.call(next, target, next, stepped));
+        if (ins.flags & 1) return finish(executor.call(next, target, next));
         next = target & 0xffffff;
         return finish(true);
     }
     case op::branch: {
         if (!executor.condition_holds(ins.condition)) return true;
         const u32 target = (pc + (ins.a ? cpu.r[ins.b & 7] : ins.target)) & 0xffffff;
-        if (ins.flags & 1) return finish(executor.call(next, target, next, stepped));
+        if (ins.flags & 1) return finish(executor.call(next, target, next));
         next = target;
         return true;
     }
@@ -951,7 +952,7 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, bool &stepped, fau
         if (!executor.read_operand(ins.at, ins.c, value)) return finish(false);
         if (static_cast<bool>((value >> ins.b) & 1) != static_cast<bool>(ins.flags & 1)) return finish(true);
         const u32 target = ((ins.flags & 4) ? pc + ins.target : ins.target) & 0xffffff;
-        if (ins.flags & 2) return finish(executor.call(next, target, next, stepped));
+        if (ins.flags & 2) return finish(executor.call(next, target, next));
         next = target;
         return finish(true);
     }
@@ -1458,8 +1459,7 @@ bool core::execute_one() {
     }
     const u32 fall_through = (pc + ins.words) & 0xffffff;
     u32 next = fall_through;
-    bool stepped = false;
-    if (!execute(ins, pc, next, stepped, why)) return stop(why, word);
+    if (!execute(ins, pc, next, why)) return stop(why, word);
     if (repeated) {
         if (cpu.repeat_left > 1) {
             --cpu.repeat_left;
@@ -1483,7 +1483,9 @@ bool core::execute_one() {
     } else {
         // The loop steps when the instruction whose last word is at LA falls through: a REP's latched
         // instruction after its final pass.
-        if (!stepped && next == fall_through && !cpu.repeat_left && !loop_step(next, why)) return stop(why, word);
+        if ((cpu.sr & sr_lf) && next == fall_through && next == ((cpu.la + 1) & 0xffffff) && !cpu.repeat_left &&
+            !std::exchange(cpu.stepped_call, false) && !loop_step(next, why))
+            return stop(why, word);
         cpu.pc = next;
     }
     // Exceptions the instruction raised are taken once it completes, except inside a REP or a
@@ -1523,15 +1525,6 @@ void core::report_illegal() const {
     const std::string text = !fetched ? "not fetched" : decode(pc, word, false, ins, why) ? disassemble(ins, pc) : "an undefined operation code";
     std::fprintf(stderr, "[xbox-apu] the %s ran an illegal instruction at P:%04x, word %06x: %s\n",
                  model == kind::general ? "GP" : "EP", pc, word, text.c_str());
-}
-
-bool core::loop_step(u32 &next, fault &why) {
-    if (!(cpu.sr & sr_lf) || next != ((cpu.la + 1) & 0xffffff)) return true;
-    const u32 lc_mask = cpu.sr & sr_sc ? 0xffff : 0xffffff;
-    if (!(cpu.sr & sr_fv) && (cpu.lc & lc_mask) == 1) return end_loop(why);
-    cpu.lc = (cpu.lc - 1) & lc_mask;
-    next = cpu.stack[cpu.sp & 15].ssh;
-    return true;
 }
 
 bool core::end_loop(fault &why) {
