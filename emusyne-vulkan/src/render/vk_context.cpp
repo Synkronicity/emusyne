@@ -66,6 +66,9 @@ std::vector<const char *> vk_context::instance_extensions(bool validation) const
         exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     exts.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     if (validation) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+#if defined(__APPLE__)
+    if (instance_ext_available(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) exts.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
+#endif
     return exts;
 }
 
@@ -128,6 +131,17 @@ bool vk_context::init(SDL_Window *in_window, bool enable_validation) {
     if (instance_ext_available(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
         ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     if (validation) { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &VALIDATION_LAYER; }
+#if defined(__APPLE__)
+    // A Metal compile takes a few seconds at the most, but one whose compiler service died may never answer,
+    // and MoltenVK waits for it without end: then whoever wants its pipeline, or to close, waits too.
+    const u64 compile_limit_ns = 30ull * 1000 * 1000 * 1000;
+    const VkLayerSettingEXT compile_limit{"MoltenVK", "MVK_CONFIG_METAL_COMPILE_TIMEOUT", VK_LAYER_SETTING_TYPE_UINT64_EXT, 1,
+                                          &compile_limit_ns};
+    VkLayerSettingsCreateInfoEXT settings{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+    settings.settingCount = 1;
+    settings.pSettings = &compile_limit;
+    if (instance_ext_available(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) ici.pNext = &settings;
+#endif
     const VkResult instance_made = made_by ? made_by->create_instance(made_by->user, ici, instance)
                                            : vkCreateInstance(&ici, nullptr, &instance);
     if (instance_made != VK_SUCCESS) { printf("vk: instance create failed\n"); return false; }
