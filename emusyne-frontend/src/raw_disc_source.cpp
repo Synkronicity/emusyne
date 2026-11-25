@@ -23,6 +23,8 @@
 #include <unistd.h>
 #endif
 
+u64 (*raw_disc_spare_memory)(){};
+
 namespace {
 class positional_file {
 public:
@@ -93,16 +95,6 @@ private:
 #endif
 };
 
-u64 spare_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof status;
-    return GlobalMemoryStatusEx(&status) ? u64(status.ullAvailPhys) : 0;
-#else
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    return pages > 0 && page > 0 ? static_cast<u64>(pages) * static_cast<u64>(page) / 2 : 0;
-#endif
-}
 u8 *reserve(u64 bytes) {
 #if defined(_WIN32)
     return static_cast<u8 *>(VirtualAlloc(nullptr, SIZE_T(bytes), MEM_RESERVE, PAGE_NOACCESS));
@@ -119,6 +111,14 @@ bool commit(u8 *at, u64 bytes) {
     return true;
 #endif
 }
+// Their pages go back to the system and read as zero until they are committed again.
+void give_back(u8 *at, u64 bytes) {
+#if defined(_WIN32)
+    VirtualFree(at, SIZE_T(bytes), MEM_DECOMMIT);
+#else
+    mmap(at, static_cast<size_t>(bytes), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+#endif
+}
 void release(u8 *p, u64 bytes) {
     if (!p) return;
 #if defined(_WIN32)
@@ -133,11 +133,14 @@ bool all_zero(const u8 *p, u64 bytes) {
     for (; i < bytes; ++i) any |= p[i];
     return !any;
 }
-constexpr u64 margin = static_cast<u64>(2) << 30;
 std::atomic<u64> resident{};
+u64 spare_memory() {
+    return raw_disc_spare_memory ? raw_disc_spare_memory() : host_spare_memory(resident.load(std::memory_order_relaxed));
+}
 constexpr u64 chunk = static_cast<u64>(8) << 20;
 constexpr u64 block = static_cast<u64>(64) << 10;
 constexpr u64 none = ~static_cast<u64>(0);
+constexpr auto watch_every = std::chrono::seconds(1);
 enum : u8 { in_file = 0, in_memory = 1, empty = 2 };
 
 struct raw_disc {
@@ -148,12 +151,22 @@ struct raw_disc {
     u8 *memory{};
     std::vector<std::atomic<u8>> state;
     std::vector<u8> done;
+    const u64 margin{host_memory_margin()}; // left free
     std::atomic<u64> jump{none};
     std::atomic<u64> held{};
     std::atomic<bool> stop{};
     std::thread loader;
+    // A read out of memory and giving that memory back take turns.
+    std::mutex pages;
+    std::mutex sleep;
+    std::condition_variable wake;
+    u64 last_read{};
     ~raw_disc() {
-        stop.store(true, std::memory_order_relaxed);
+        {
+            const std::lock_guard<std::mutex> hold(sleep);
+            stop.store(true, std::memory_order_relaxed);
+        }
+        wake.notify_all();
         if (loader.joinable()) loader.join();
         resident.fetch_sub(held.load(std::memory_order_relaxed), std::memory_order_relaxed);
         release(memory, size);
@@ -175,35 +188,74 @@ struct raw_disc {
     bool read(u64 offset, u8 *out, u64 bytes) {
         if (offset > size || bytes > size - offset) return false;
         if (!bytes) return true;
-        if (known(offset, bytes)) {
-            copy_out(offset, out, bytes);
-            return true;
+        if (memory) {
+            const std::lock_guard<std::mutex> hold(pages);
+            last_read = offset / chunk;
+            if (known(offset, bytes)) {
+                copy_out(offset, out, bytes);
+                return true;
+            }
         }
         if (memory) jump.store(offset / chunk, std::memory_order_relaxed);
         return file.read(base + offset, out, bytes);
     }
-    bool take(u64 b) {
+    // `room`: what the loader may still take before it asks the system again.
+    bool take(u64 b, u64 &room) {
         const u64 at = b * block, n = std::min(block, size - at);
-#if defined(_WIN32)
-        if (spare_memory() < margin || !commit(memory + at, n)) return false;
-#else
-        if (resident.load(std::memory_order_relaxed) + n + margin > spare_memory()) return false;
-#endif
+        if (room < n || !commit(memory + at, n)) return false;
+        room -= n;
         resident.fetch_add(n, std::memory_order_relaxed);
         held.fetch_add(n, std::memory_order_relaxed);
         return true;
+    }
+    // The chunk of the copy farthest from where the game reads goes back to the system: its blocks are the
+    // file's again.
+    bool give_back_one() {
+        const std::lock_guard<std::mutex> hold(pages);
+        const u64 chunks = done.size();
+        for (u64 n = 0; n < chunks; ++n) {
+            const u64 c = (last_read + chunks / 2 + n) % chunks, at = c * chunk, end = std::min(size, at + chunk);
+            u64 freed = 0;
+            for (u64 b = at / block; b * block < end; ++b)
+                if (state[b].load(std::memory_order_relaxed) == in_memory) {
+                    state[b].store(in_file, std::memory_order_release);
+                    freed += std::min(block, size - b * block);
+                }
+            if (!freed) continue;
+            give_back(memory + at, end - at);
+            resident.fetch_sub(freed, std::memory_order_relaxed);
+            held.fetch_sub(freed, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    // For as long as the disc is in: short of half the margin, memory goes back until three quarters of it
+    // are free, a share each second, as macOS takes a while to see it. What went back is not loaded again.
+    void watch() {
+        constexpr u32 share = 64;
+        bool said = false;
+        std::unique_lock<std::mutex> hold(sleep);
+        while (held.load(std::memory_order_relaxed)) {
+            wake.wait_for(hold, watch_every);
+            if (stop.load(std::memory_order_relaxed)) return;
+            if (spare_memory() >= margin / 2) continue;
+            for (u32 n = 0; n < share && spare_memory() < margin / 4 * 3 && give_back_one(); ++n) {}
+            if (!said) std::fprintf(stderr, "[disc] %s: this machine is short of memory: its copy goes back, and is read as asked\n", what.c_str());
+            said = true;
+        }
     }
     void load() {
         const auto started = std::chrono::steady_clock::now();
         const u64 chunks = done.size();
         std::vector<u8> staging(static_cast<size_t>(std::min(chunk, size)));
-        u64 cursor = 0, left = chunks;
+        u64 cursor = 0, left = chunks, room = 0;
         bool short_of_memory = false;
         while (left && !stop.load(std::memory_order_relaxed) && !short_of_memory) {
             if (const u64 asked = jump.exchange(none, std::memory_order_relaxed); asked != none) cursor = asked;
             u64 c = cursor;
             for (u64 n = 0; n < chunks && done[c]; ++n) c = (c + 1) % chunks;
-            const u64 at = c * chunk, n = std::min(chunk, size - at);
+            const u64 at = c * chunk, n = std::min(chunk, size - at), spare = spare_memory();
+            room = spare > margin ? spare - margin : 0;
             if (!loading.read(base + at, staging.data(), n)) {
                 std::fprintf(stderr, "[disc] %s: a read of the load failed at %.1f GB: the rest is read as asked\n",
                              what.c_str(), static_cast<f64>(at) / (1 << 30));
@@ -213,7 +265,7 @@ struct raw_disc {
                 const u64 b = (at + off) / block, m = std::min(block, n - off);
                 if (state[b].load(std::memory_order_relaxed) != in_file) continue;
                 if (all_zero(staging.data() + off, m)) state[b].store(empty, std::memory_order_release);
-                else if (take(b)) {
+                else if (take(b, room)) {
                     std::memcpy(memory + at + off, staging.data() + off, m);
                     state[b].store(in_memory, std::memory_order_release);
                 } else short_of_memory = true;
@@ -260,7 +312,7 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
     }
     if (mode != CHD_STREAM) {
         const u64 spare = spare_memory();
-        if (spare < margin)
+        if (spare < disc->margin)
             std::fprintf(stderr, "[disc] %s: this machine has no memory to spare (%.1f GB free): read as asked\n",
                          what, static_cast<f64>(spare) / (1 << 30));
         else if (!disc->loading.open(path) || !(disc->memory = reserve(size)))
@@ -270,10 +322,15 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
             disc->done.assign((size + chunk - 1) / chunk, 0);
             std::fprintf(stderr, "[disc] %s: loading what %.1f GB hold into memory%s\n", what, static_cast<f64>(size) / (1 << 30),
                          mode == CHD_TO_RAM ? " before it starts" : "");
-            if (mode == CHD_TO_RAM) disc->load();
-            else {
+            if (mode == CHD_TO_RAM) {
+                disc->load();
+                disc->loader = std::thread([raw = disc.get()] { raw->watch(); });
+            } else {
                 disc->loading.low_priority();
-                disc->loader = std::thread([raw = disc.get()] { raw->load(); });
+                disc->loader = std::thread([raw = disc.get()] {
+                    raw->load();
+                    raw->watch();
+                });
             }
         }
     }

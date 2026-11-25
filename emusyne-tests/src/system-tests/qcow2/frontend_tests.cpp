@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include "helpers/machine_nvram.h"
 #include "helpers/machine_container.h"
 #include "helpers/qcow2/qcow2_image.h"
+#include "host_memory.h"
 #include "qcow2_host.h"
 #include "raw_disc_source.h"
 
@@ -413,6 +415,60 @@ void held_by_qemu(const qemu_tools &q, const std::string &work) {
     check(ok, "qemu holds: the attach succeeds once qemu-io is done");
 }
 
+#if !defined(_WIN32) // a file another handle reads cannot be written there
+std::atomic<u64> spare{};
+
+// A disc's copy in memory, shown by what its file holds after the load: where the copy answers, a changed
+// file is not seen.
+void disc_in_memory(const std::string &work) {
+    constexpr u64 block = 65536, size = 50ull * 1024 * 1024 + 2048;
+    const std::string path = work + "/disc.iso";
+    std::vector<u8> disc(size);
+    const auto empty = [](u64 at) { return (at / block) % 16 == 5; };
+    for (u64 at = 0; at < size; ++at) disc[at] = empty(at) ? 0 : static_cast<u8>(1 + (at * 31 + at / block) % 200);
+    const std::vector<u8> other(size, 0xee);
+    raw_disc_spare_memory = [] { return spare.load(); };
+    const auto reads = [](const multi_file_set &files, u64 offset, u64 bytes) {
+        std::vector<u8> out(bytes);
+        return files.disc_rd.read_bytes(files.disc_rd.ctx, offset, out.data(), bytes) ? out : std::vector<u8>{};
+    };
+    for (const CHD_LOAD_MODE mode : {CHD_TO_RAM, CHD_ASYNC}) {
+        const std::string name = mode == CHD_TO_RAM ? "disc before it starts: " : "disc in the background: ";
+        if (!check(save_file(path, disc), name + "saved")) break;
+        spare = host_memory_margin() + (1ull << 30);
+        multi_file_set files;
+        files.chd_mode = mode;
+        if (!check(raw_disc_attach(&files, path.c_str(), 0, size, "test disc"), name + "attached")) break;
+        check(reads(files, 0, size) == disc, name + "reads as the file");
+        std::this_thread::sleep_for(std::chrono::milliseconds(mode == CHD_ASYNC ? 1500 : 0));
+        check(save_file(path, other), name + "file changed");
+        check(reads(files, 0, size) == disc, name + "reads from memory");
+        // Short of memory, the copy goes back while the machine reads the disc: a read is of one or the other.
+        spare = 0;
+        bool whole = true;
+        for (const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500); std::chrono::steady_clock::now() < end;)
+            for (u64 at = 2048; at + 6000 < size && whole; at += 3 * 1024 * 1024 + 2048) {
+                const std::vector<u8> got = reads(files, at, 4096);
+                whole = got == std::vector<u8>(disc.begin() + static_cast<i64>(at), disc.begin() + static_cast<i64>(at) + 4096) ||
+                        got == std::vector<u8>(4096, 0xee);
+            }
+        check(whole, name + "reads stay whole while memory goes back");
+        const std::vector<u8> after = reads(files, 0, size);
+        bool from_file = after.size() == size;
+        for (u64 at = 0; at < size && from_file; at += 4096) from_file = after[at] == 0xee || (empty(at) && !after[at]);
+        check(from_file, name + "read from the file again");
+    }
+    // No more than what leaves the margin free: nothing is copied.
+    check(save_file(path, disc), "disc without room: saved");
+    spare = host_memory_margin() - 1;
+    multi_file_set files;
+    files.chd_mode = CHD_TO_RAM;
+    check(raw_disc_attach(&files, path.c_str(), 0, size, "test disc") && save_file(path, other) && reads(files, 0, size) == other,
+          "disc without room: read from the file");
+    raw_disc_spare_memory = nullptr;
+}
+#endif
+
 } // namespace
 
 int run_frontend(const std::string &work) {
@@ -425,6 +481,9 @@ int run_frontend(const std::string &work) {
     imports(work);
     new_disks(q, work);
     nvram_files(work);
+#if !defined(_WIN32)
+    disc_in_memory(work);
+#endif
     if (q.available) held_by_qemu(q, work);
     else std::printf("qemu-img and qemu-io not found: the qemu checks are skipped\n");
     std::printf("frontend: %llu checks, %llu failures\n", static_cast<unsigned long long>(totals.checks),
