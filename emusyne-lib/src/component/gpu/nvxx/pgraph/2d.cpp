@@ -243,24 +243,37 @@ struct target {
     }
 
     // What a source pixel leaves over the destination's.
+    template<u32 kind, bool spares>
     u32 over(const u8 *destination, u32 s, s32 px, s32 y) const {
-        if (operation == ROP_AND || operation == BLEND_AND) {
+        if constexpr (kind == ROP_AND || kind == BLEND_AND) {
             u32 d = 0;
             std::memcpy(&d, destination, bytes);
-            s = operation == BLEND_AND ? blend_bytes(s, d, beta) : rop3(rop, patterned ? pattern_at(px, y) : 0, s, d);
+            s = kind == BLEND_AND ? blend_bytes(s, d, beta) : rop3(rop, patterned ? pattern_at(px, y) : 0, s, d);
         }
-        return (s & ~spare.mask) | spare.value;
+        return spares ? (s & ~spare.mask) | spare.value : s;
     }
 
+    template<u32 kind, bool spares>
     void store_pixel(u32 at, s32 px, s32 y, u32 s) {
         dma_address address;
         const u8 *memory = nullptr;
         if (!gpu.dma_translate(dma, at, bytes, address) || !(memory = gpu.dma_bytes(address, bytes))) return;
-        s = over(memory, s, px, y);
+        s = over<kind, spares>(memory, s, px, y);
         gpu.dma_store(address, &s, bytes);
     }
 
     void span(s32 x, s32 y, u32 count, const u32 *source, u32 step, const u8 *drawn, colour from) {
+        const auto draw = [&]<bool spares>() {
+            if (operation == ROP_AND) span_of<ROP_AND, spares>(x, y, count, source, step, drawn, from);
+            else if (operation == BLEND_AND) span_of<BLEND_AND, spares>(x, y, count, source, step, drawn, from);
+            else span_of<SRCCOPY, spares>(x, y, count, source, step, drawn, from);
+        };
+        if (spare.mask) draw.template operator()<true>();
+        else draw.template operator()<false>();
+    }
+
+    template<u32 kind, bool spares>
+    void span_of(s32 x, s32 y, u32 count, const u32 *source, u32 step, const u8 *drawn, colour from) {
         if (y < y0 || y >= y1) return;
         const s32 first = std::max(x, x0);
         const s32 last = static_cast<s32>(std::min<s64>(static_cast<s64>(x) + count, x1));
@@ -270,7 +283,7 @@ struct target {
                 const u32 k = static_cast<u32>(px - x), value = source[k * step];
                 if ((drawn && !drawn[k]) || discarded(from, value)) continue;
                 const u32 at = offset + swizzled_index(masks, static_cast<u32>(px), static_cast<u32>(y)) * bytes;
-                store_pixel(at, px, y, in_format(from, value));
+                store_pixel<kind, spares>(at, px, y, in_format(from, value));
             }
             return;
         }
@@ -290,7 +303,7 @@ struct target {
             for (u32 i = 0; i < chunk; i += bytes, ++px) {
                 const u32 k = static_cast<u32>(px - x), value = source[k * step];
                 if ((drawn && !drawn[k]) || discarded(from, value)) continue;
-                const u32 s = over(buffer + i, in_format(from, value), px, y);
+                const u32 s = over<kind, spares>(buffer + i, in_format(from, value), px, y);
                 std::memcpy(buffer + i, &s, bytes);
             }
             gpu.dma_store(at, buffer, chunk);
