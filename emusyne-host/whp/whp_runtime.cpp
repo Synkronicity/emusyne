@@ -836,9 +836,12 @@ struct lazy_region {
     size_t bytes{};
     DWORD protect{};
     std::array<std::atomic<uint64_t>, (16ull << 30) / commit_chunk / 64> committed{};
+    std::atomic<size_t> used_chunks{};
+    std::atomic<uint64_t> physical{};
     bool chunk_committed(size_t c) const {
         return (committed[c / 64].load(std::memory_order_acquire) >> (c % 64)) & 1;
     }
+    void set_committed(size_t c) { committed[c / 64].fetch_or(uint64_t{1} << (c % 64), std::memory_order_release); }
 };
 std::array<lazy_region, 4> lazy_regions{};
 std::atomic<size_t> lazy_count{};
@@ -850,6 +853,85 @@ lazy_region *lazy_region_of(uintptr_t address, size_t bytes) {
     }
     return nullptr;
 }
+
+// The VP takes a nested page fault at each 4 KiB page it first touches; the hypervisor maps megabytes of them in
+// one call in less time than a few of those faults.
+void populate(uint64_t physical, size_t bytes) noexcept {
+    using advise_t = HRESULT(WINAPI *)(WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY *, UINT32,
+                                       WHV_ADVISE_GPA_RANGE_CODE, const void *, UINT32);
+    static const auto advise = reinterpret_cast<advise_t>(reinterpret_cast<void *>(
+        GetProcAddress(GetModuleHandleW(L"winhvplatform.dll"), "WHvAdviseGpaRange")));
+    if (!advise) return;
+    const WHV_MEMORY_RANGE_ENTRY entry{physical, bytes};
+    WHV_ADVISE_GPA_RANGE_POPULATE advice{};
+    advice.AccessType = WHvMemoryAccessWrite;
+    advise(state.partition, &entry, 1, WHvAdviseGpaRangeCodePopulate, &advice, sizeof(advice));
+}
+
+// Commits and maps what comes after the last of each region the VP asked for.
+struct memory_ahead {
+    HANDLE thread{}, wake{};
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::atomic<bool> quit{};
+    static constexpr size_t data_chunks = (64ull << 20) / commit_chunk, code_chunks = (4ull << 20) / commit_chunk;
+
+    void run() noexcept {
+        while (WaitForSingleObject(wake, INFINITE) == WAIT_OBJECT_0 && !quit.load(std::memory_order_acquire))
+            for (size_t i = 0, n = lazy_count.load(std::memory_order_acquire); i != n; ++i) prepare(lazy_regions[i]);
+    }
+    void prepare(lazy_region &r) noexcept {
+        const uint64_t physical = r.physical.load(std::memory_order_acquire);
+        const size_t used = r.used_chunks.load(std::memory_order_acquire), all = (r.bytes + commit_chunk - 1) / commit_chunk;
+        if (!physical || !used) return;
+        const size_t end = std::min(all, used + (r.protect == PAGE_EXECUTE_READWRITE ? code_chunks : data_chunks));
+        for (size_t c = used; c < end && !quit.load(std::memory_order_acquire); ++c) {
+            if (r.chunk_committed(c)) continue;
+            const size_t at = c * commit_chunk, bytes = std::min(commit_chunk, r.bytes - at);
+            if (!VirtualAlloc(reinterpret_cast<void *>(r.base + at), bytes, MEM_COMMIT, r.protect)) return;
+            populate(physical + at, bytes);
+            r.set_committed(c);
+        }
+    }
+    // The VP and the host's threads that commit (render, DSP) ask from their own threads.
+    struct held {
+        SRWLOCK &lock;
+        explicit held(SRWLOCK &l) : lock(l) { AcquireSRWLockExclusive(&lock); }
+        ~held() { ReleaseSRWLockExclusive(&lock); }
+    };
+    void want(lazy_region &r, size_t chunks) noexcept {
+        held hold{lock};
+        if (r.used_chunks.load(std::memory_order_relaxed) < chunks) r.used_chunks.store(chunks, std::memory_order_release);
+        if (!r.physical.load(std::memory_order_relaxed)) {
+            const auto *s = state.vp ? find_span(r.base, r.bytes) : nullptr;
+            if (!s) return;
+            r.physical.store(s->physical + r.base - s->address, std::memory_order_release);
+        }
+        if (!thread) {
+            wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            quit.store(false, std::memory_order_release);
+            thread = wake ? CreateThread(nullptr, 0, [](void *self) -> DWORD {
+                static_cast<memory_ahead *>(self)->run();
+                return 0;
+            }, this, 0, nullptr) : nullptr;
+        }
+        if (thread) SetEvent(wake);
+    }
+    void stop() noexcept {
+        held hold{lock};
+        if (thread) {
+            quit.store(true, std::memory_order_release);
+            SetEvent(wake);
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+        if (wake) CloseHandle(wake);
+        thread = wake = nullptr;
+        for (auto &r : lazy_regions) {
+            r.physical.store(0, std::memory_order_relaxed);
+            r.used_chunks.store(0, std::memory_order_relaxed);
+        }
+    }
+} ahead;
 
 uint32_t commit_chunks(lazy_region &r, uintptr_t address, size_t bytes) noexcept {
     const size_t last = (address + bytes - 1 - r.base) / commit_chunk;
@@ -866,8 +948,10 @@ uint32_t commit_chunks(lazy_region &r, uintptr_t address, size_t bytes) noexcept
                          error == ERROR_COMMITMENT_LIMIT ? ": the system's commit limit" : "");
             return error ? error : ERROR_NOT_ENOUGH_MEMORY;
         }
-        for (; c != end; ++c) r.committed[c / 64].fetch_or(uint64_t{1} << (c % 64), std::memory_order_release);
+        if (const uint64_t physical = r.physical.load(std::memory_order_relaxed)) populate(physical + c * commit_chunk, run);
+        for (; c != end; ++c) r.set_committed(c);
     }
+    ahead.want(r, last + 1);
     return 0;
 }
 
@@ -898,7 +982,7 @@ uint32_t commit_memory(void *address, size_t bytes) {
     const size_t last = (a + bytes - 1 - r->base) / commit_chunk;
     size_t c = (a - r->base) / commit_chunk;
     while (c <= last && r->chunk_committed(c)) ++c;
-    if (c > last) return 0;
+    if (c > last && last < r->used_chunks.load(std::memory_order_relaxed)) return 0;
     if (!resident()) return commit_chunks(*r, a, bytes);
     commit_request request{a, bytes, ERROR_NOT_ENOUGH_MEMORY};
     return whp_host_call(commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
@@ -1693,6 +1777,7 @@ bool shutdown() {
     if (state.running) return false;
     wakes_open = false;
     while (wakes_under_way.load()) SwitchToThread();
+    ahead.stop();
     bool good = true;
     if (dynamic.thread) {
         dynamic.stop = 1;
