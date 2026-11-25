@@ -132,7 +132,9 @@ struct graphics {
     // for the visibility tests' reports (GET_REPORT).
     u32 zpass_pixel_count_enable{};
     // Render target (SET_SURFACE_*): colour/zeta surface pointers, pitch,
-    // format and clip, and the last CLEAR_SURFACE's values, flags and rectangle.
+    // format and clip, and the last CLEAR_SURFACE's values, flags and rectangle. A zeta buffer's depths are
+    // floating point by CONTROL0's Z_FORMAT (bits 15:12); the format keeps that in a bit of its zeta field.
+    static constexpr u32 float_zeta = 0x40;
     struct surface_t {
         u32 color_offset{}, zeta_offset{}, pitch{}, zeta_pitch{}, format{};
         u32 type{}; // SET_SURFACE_FORMAT_TYPE: 1=PITCH, 2=SWIZZLE

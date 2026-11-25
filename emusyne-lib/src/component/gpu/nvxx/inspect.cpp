@@ -87,7 +87,7 @@ const char *color_format(u32 format) {
 
 const char *zeta_format(u32 format) {
     const u32 zeta = (format >> 4) & 0xf;
-    return zeta == 1 ? "Z16" : zeta == 2 ? "Z24S8" : "none";
+    return zeta == 1 ? "Z16" : zeta == 2 ? "Z24S8" : zeta == 5 ? "F16" : zeta == 6 ? "F24S8" : "none";
 }
 
 // The texture shader's stage programs (SET_SHADER_STAGE_PROGRAM, five bits a stage).

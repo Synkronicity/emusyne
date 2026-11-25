@@ -64,7 +64,8 @@ NVxx_renderer::depth_target *NVxx_renderer::get_depth(const NVxx::graphics::surf
     depth = {};
     depth.zeta_offset = state.zeta_offset;
     depth.zeta_pitch = state.zeta_pitch;
-    depth.z24 = ((state.format >> 4) & 0xf) == 2;
+    depth.z24 = ((state.format >> 4) & 3) == 2;
+    depth.floating = state.format & NVxx::graphics::float_zeta;
     depth.width = width;
     depth.height = height;
     return make_depth_image(depth) ? &depth : nullptr;
@@ -623,7 +624,7 @@ bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth)
 // The zeta buffer's words into an R8G8B8A8 image: their bytes as memory holds them, or as an A8R8G8B8 target does.
 bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
                                     VkImageView view, VkExtent2D extent, bool argb) {
-    if (!make_zeta_pipelines()) return false;
+    if (!make_zeta_pipelines(depth.floating)) return false;
     const VkDescriptorSet set = make_zeta_descriptor(depth.sample_view, depth.stencil_view);
     if (!set) return false;
     image_barrier(command, depth.image, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, depth.layout,
@@ -644,7 +645,7 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     const VkViewport viewport{0, 0, static_cast<f32>(extent.width), static_cast<f32>(extent.height), 0, 1};
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_colour_pipeline);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_colour_pipeline[depth.floating]);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
     const u32 push[2]{argb, 0};
     vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
@@ -692,7 +693,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::colour_over_zeta(depth_target &depth)
 // The zeta buffer: depth (Z, bits 31:8: alpha, red and green), stencil (bits 7:0: blue). What the target's channel
 // writes left alone is the buffer's already.
 void NVxx_renderer::colour_as_zeta(VkCommandBuffer command, depth_target &depth, gpu_surface &colour) {
-    if (!make_zeta_pipelines()) return;
+    if (!make_zeta_pipelines(depth.floating)) return;
     const VkDescriptorSet set = make_zeta_descriptor(colour.color_sample_view, VK_NULL_HANDLE);
     if (!set) return;
     image_barrier(command, colour.color, VK_IMAGE_ASPECT_COLOR_BIT, colour.color_layout,
@@ -719,7 +720,7 @@ void NVxx_renderer::colour_as_zeta(VkCommandBuffer command, depth_target &depth,
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
     u32 push[2]{0, 0};
     if (colour.channels & 0x01010100u) {
-        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, colour_zeta_depth_pipeline);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, colour_zeta_depth_pipeline[depth.floating]);
         vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
         vkCmdDraw(command, 3, 1, 0, 0);
     }
@@ -865,6 +866,7 @@ void NVxx_renderer::render_scale_now() {
         depth.zeta_offset = was.zeta_offset;
         depth.zeta_pitch = was.zeta_pitch;
         depth.z24 = was.z24;
+        depth.floating = was.floating;
         depth.under_colour = was.under_colour;
         depth.width = was.width;
         depth.height = was.height;

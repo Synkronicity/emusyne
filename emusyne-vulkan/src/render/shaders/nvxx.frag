@@ -63,7 +63,7 @@ layout(std430,set=0,binding=13) buffer FarReads { uint far_reads[]; };
 layout(push_constant) uniform Push {
     vec2 surface_size;
     uint state_index;
-    uint depth_format;
+    float depth_scale;
     uint vertex_base, element_base;
     float depth_bias, clip_min, clip_max, depth_factor;
     uint flags;
@@ -518,7 +518,7 @@ void main(){
     // w-buffer's depth, CONTROL0 Z_PERSPECTIVE: w interpolated with perspective, with the polygon
     // offset, which the rasteriser applies only to the depth it makes.
 #ifdef NVXX_WRITES_DEPTH
-    float depth=(pc.flags&4u)!=0u?v_w/(pc.depth_format==1u?65535.0:16777215.0)+pc.depth_bias
+    float depth=(pc.flags&4u)!=0u?v_w/pc.depth_scale+pc.depth_bias
                                        :gl_FragCoord.z;
     depth+=pc.depth_factor*max(abs(dFdx(depth)),abs(dFdy(depth)));
     if((pc.flags&2u)!=0u)depth=clamp(depth,pc.clip_min,pc.clip_max);

@@ -51,6 +51,17 @@ u32 depth_texture_bits(u32 color) {
     }
 }
 
+f32 clear_depth(u32 format, u32 zstencil) {
+    const u32 zeta = (format >> 4) & 0xf;
+    const bool z16 = (zeta & 3) == 1;
+    const u32 raw = z16 ? zstencil & 0xffff : zstencil >> 8;
+    const f32 most = zeta_most[zeta];
+    if (!(format & graphics::float_zeta)) return std::clamp(static_cast<f32>(raw) / most, 0.f, 1.f);
+    if (z16) return raw ? std::bit_cast<f32>((raw << 11) + 0x3c000000) / most : 0.f;
+    // 1e30 lies between two of Z24's floats. Depths drop to the one below, which is the buffer's greatest.
+    return raw >= std::bit_cast<u32>(most) >> 7 ? 1.f : std::bit_cast<f32>(raw << 7) / most;
+}
+
 size_t texture_layout::level_bytes(u32 level) const {
     if (linear) return static_cast<size_t>(pitch) * height;
     const size_t slices = std::max(depth >> level, 1u);

@@ -1504,6 +1504,34 @@ void volume_textures() {
             "textures", "a compressed volume keeps a block position's slices together");
 }
 
+// Floating-point depths: CONTROL0's Z_FORMAT, which the surface format keeps whichever is written last, and the
+// clears Direct3D makes. Antz Extreme Racing clears its F24S8 buffer to e293e5h, 1e30 without its last seven bits.
+void floating_depths(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    constexpr u32 fixed = 0x128, floating = fixed | NVxx::graphics::float_zeta;
+    b.gpu.pgraph_method(0, 0x0208, fixed);
+    b.gpu.pgraph_method(0, 0x0290, 0x00011001);
+    require(b.gpu.pgraph.surface.format == floating && b.gpu.pgraph.render_state.w_buffer &&
+                b.gpu.pgraph.render_state.stencil_write_enable, model.name, "CONTROL0 makes the zeta buffer's depths floats");
+    b.gpu.pgraph_method(0, 0x0208, fixed);
+    require(b.gpu.pgraph.surface.format == floating && b.gpu.pgraph.surface.type == 1, model.name,
+            "a surface format written after keeps them");
+    b.gpu.pgraph_method(0, 0x0290, 0x00010001);
+    require(b.gpu.pgraph.surface.format == fixed, model.name, "CONTROL0 makes them fixed point again");
+    const auto near = [](f32 a, f32 expected) { return std::abs(a - expected) <= expected * 1e-6f; };
+    require(NVxx::clear_depth(0x128, 0xffffff00) == 1.f && near(NVxx::clear_depth(0x128, 0x80000012), 8388608.f / 16777215.f) &&
+                NVxx::clear_depth(0x113, 0xffff) == 1.f && NVxx::clear_depth(0x128, 0xff) == 0.f,
+            model.name, "fixed-point clears");
+    require(NVxx::clear_depth(0x168, 0xe293e500) == 1.f && NVxx::clear_depth(0x168, 0xffffff00) == 1.f &&
+                NVxx::clear_depth(0x168, 0xe293e400) < 1.f && NVxx::clear_depth(0x168, 0xff) == 0.f &&
+                near(NVxx::clear_depth(0x168, 0x7f000000), 1e-30f),
+            model.name, "F24S8 clears: 1e30 and above, the float below it, 0 and 1");
+    require(NVxx::clear_depth(0x153, 0xffff) == 1.f && NVxx::clear_depth(0x153, 0) == 0.f &&
+                near(NVxx::clear_depth(0x153, 0x7000), 1.f / 511.9375f),
+            model.name, "F16 clears: 511.9375, 0 and 1");
+}
+
 // Shadow maps: the fixed-point depth formats (swizzled Y16 2Ch, linear X8_Y24 2Eh and Y16 30h), which a
 // stage compares against its R/Q in the format's units, 24 or 16 bits. Splinter Cell's shadow buffer is
 // a linear X8_Y24 texture, four bytes a texel at its pitch.
@@ -1694,6 +1722,8 @@ int main() {
     two_channel_textures();
     volume_textures();
     depth_textures();
+    floating_depths(NVxx::nv2a);
+    floating_depths(NVxx::nv20(0x00016183));
     clear_colours();
     xbox_present_rgba();
     object_context();

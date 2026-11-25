@@ -1,6 +1,7 @@
 #pragma once
 #include "helpers/int.h"
 #include "../pgraph/pgraph.h"
+#include <array>
 
 namespace NVxx {
 // Kelvin texture formats: TEX_FORMAT's COLOR, bits 15:8.
@@ -12,6 +13,20 @@ bool linear_format(u32 color);
 // A shadow map: the fixed-point depth formats, swizzled Y16 2Ch, linear X8_Y24 2Eh and Y16 30h,
 // whose texels a stage compares against its R/Q in the format's own units: SHADOW_DEPTH_FUNC.
 u32 depth_texture_bits(u32 color);
+
+// The greatest depth of a zeta format, the surface format's bits 7:4, in its units: Z16 and Z24S8, then as
+// floats (float_zeta), both without a sign: Z16's 4 bits of exponent start at 2^-7, and Z24's are 8 as a
+// single's, of which Direct3D uses up to 1e30.
+inline constexpr std::array<f32, 16> zeta_most = [] {
+    std::array<f32, 16> most{};
+    most.fill(16777215.f);
+    most[1] = 65535.f;
+    most[5] = 511.9375f;
+    most[6] = 1e30f;
+    return most;
+}();
+// A CLEAR_SURFACE's depth, of that greatest one.
+f32 clear_depth(u32 format, u32 zstencil);
 
 // The 32-bit colour formats, swizzled and linear: which byte of the little-endian texel word holds red,
 // green, blue and alpha. Their names give the channels from the most significant byte down, as

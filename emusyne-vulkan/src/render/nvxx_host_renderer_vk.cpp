@@ -563,7 +563,7 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
                                       : (state.clear_flags & 3) != 0;
         const auto zeta_update = std::tuple{state.zeta_offset, state.zeta_pitch, NVxx::surface_height(state), draw != nullptr,
                                             zeta_epoch};
-        if (writes_zeta && ((state.format >> 4) & 0xf) == 2 && zeta_last != zeta_update) {
+        if (writes_zeta && ((state.format >> 4) & 3) == 2 && zeta_last != zeta_update) {
             auto [at, added] = zeta_buffers.try_emplace(state.zeta_offset);
             zeta_buffer &zeta = at->second;
             const zeta_buffer before = zeta;

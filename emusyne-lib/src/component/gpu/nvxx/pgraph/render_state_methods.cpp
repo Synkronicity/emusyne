@@ -26,6 +26,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         // tests and colour/depth write masks are independent NV097 methods.
         pgraph.render_state.stencil_write_enable = parameter & 1;
         pgraph.render_state.w_buffer = (parameter >> 16) & 1;
+        pgraph.surface.format = (pgraph.surface.format & ~graphics::float_zeta) | (parameter >> 6 & graphics::float_zeta);
         return method_outcome::applied;
     }
     if (method >= 0x0300 && method <= 0x03a0) {
@@ -98,7 +99,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         switch (method) {
             case 0x0200: surface.clip_x = parameter & 0xffff; surface.clip_w = parameter >> 16; break;
             case 0x0204: surface.clip_y = parameter & 0xffff; surface.clip_h = parameter >> 16; break;
-            case 0x0208: surface.format = parameter; surface.type = (parameter >> 8) & 0xf; break;
+            case 0x0208: surface.format = (parameter & ~graphics::float_zeta) | (surface.format & graphics::float_zeta); surface.type = (parameter >> 8) & 0xf; break;
             case 0x020c:
                 surface.pitch = parameter & 0xffff;
                 surface.zeta_pitch = parameter >> 16;

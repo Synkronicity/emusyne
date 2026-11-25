@@ -372,13 +372,16 @@ private:
     static constexpr VkShaderStageFlags zeta_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayout zeta_set_layout{};
     VkPipelineLayout zeta_layout{};
-    VkPipeline blit_pipeline{}, zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}, colour_zeta_stencil_pipeline{};
+    VkPipeline blit_pipeline{}, colour_zeta_stencil_pipeline{};
+    std::array<VkPipeline, 2> zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}; // Z24S8, F24S8
     VkSampler zeta_sampler{};
-    bool make_zeta_pipelines();
+    bool make_zeta_pipelines(bool floating = false);
     VkDescriptorSet make_zeta_descriptor(VkImageView first, VkImageView second);
     struct draw_push {
         f32 size[2];
-        u32 state, depth_format, vertex_base, element_base;
+        u32 state;
+        f32 depth_scale;
+        u32 vertex_base, element_base;
         f32 depth_bias, clip_min, clip_max, depth_factor;
         u32 flags;
         f32 point_size;
@@ -583,7 +586,7 @@ private:
         void *allocation{};
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u32 zeta_offset{}, zeta_pitch{}, width{}, height{}, sixths{scale_one};
-        bool z24{}; // Z24S8
+        bool z24{}, floating{}; // Z24S8, F24S8
         bool under_colour{}; // a gpu_surface has its offset and pitch
         u64 written{};
         VkImage colour{};

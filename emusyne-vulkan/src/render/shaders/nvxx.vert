@@ -32,7 +32,7 @@ layout(location=10) noperspective out float v_line;
 layout(push_constant) uniform Push {
     vec2 surface_size;
     uint state_index;
-    uint depth_format;
+    float depth_scale;
     uint vertex_base;
     uint element_base; // TEMP experiment: the draw's first element record, or ~0
     float depth_bias, clip_min, clip_max, depth_factor;
@@ -107,13 +107,12 @@ void main() {
     // The rasteriser clips what lies in front of z = 0 or beyond the depth buffer's range, or, with
     // the clip range clamped, clamps it. A w-buffer's too: its depth is w, but z is still the near
     // and far planes.
-    float depth_scale = pc.depth_format == 1u ? 65535.0 : 16777215.0;
-    float z = p.z / depth_scale + pc.depth_bias;
+    float z = p.z / pc.depth_scale + pc.depth_bias;
     // The clip range culls give or take a unit, and over the buffer's whole range the rasteriser's
     // clip stands for it: a depth within a unit past either end of the buffer lies on that end,
     // counted in the buffer's units.
-    const float units = p.z + pc.depth_bias * depth_scale;
-    if (units > depth_scale && units <= depth_scale + 1.0) z = 1.0;
+    const float units = p.z + pc.depth_bias * pc.depth_scale;
+    if (units > pc.depth_scale && units <= pc.depth_scale + 1.0) z = 1.0;
     else if (units < 0.0 && units >= -1.0) z = 0.0;
     const float side = w < 0.0 ? -1.0 : 1.0;
     gl_Position = vec4(ndc, z, 1.0) * side;
