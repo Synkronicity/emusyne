@@ -1,11 +1,14 @@
 #include <algorithm>
+#include <condition_variable>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <random>
 #include <set>
+#include <thread>
 
 #include "helpers/qcow2/qcow2_format.h"
 #include "qcow2_host.h"
@@ -160,6 +163,7 @@ enum op_kinds_w {
     OW_strip,
     OW_reopen,
     OW_discard,
+    OW_epoch, // one step of a write-back with the lock let go: begin, the three writes, finish
 };
 
 struct OP {
@@ -171,12 +175,18 @@ struct OP {
 };
 
 // A random sequence of operations on a disk of this size.
-std::vector<OP> random_ops(std::mt19937_64 &random, u64 size, u64 cluster, u32 count, bool snapshots) {
+std::vector<OP> random_ops(std::mt19937_64 &random, u64 size, u64 cluster, u32 count, bool snapshots,
+                           bool epochs = false) {
     std::vector<OP> ops;
     u32 names = 0;
     std::vector<std::string> made;
     for (u32 n = 0; n < count; ++n) {
         OP op;
+        if (epochs && random() % 2) {
+            op.kind = OW_epoch;
+            ops.push_back(op);
+            continue;
+        }
         const u32 pick = static_cast<u32>(random() % 20);
         if (pick < 11) {
             op.kind = OW_write;
@@ -221,10 +231,47 @@ struct RUNNER {
     CRASH_MODEL model;
     u64 cache_bytes{1 << 20};
     std::string error;
+    qcow2::image::EPOCH epoch;
+    u32 epoch_step{};
+    bool epoch_open{};
+    bool epoch_failed{};
 
     bool open() {
         img = open_state(state, writer_options(&files, cache_bytes), error);
+        epoch_open = epoch_failed = false;
+        if (img) img->set_epoch_wait([this] { finish_open_epoch(); });
         return img != nullptr;
+    }
+
+    bool finish_epoch() {
+        epoch_open = false;
+        return img->finish_epoch(epoch, !epoch_failed);
+    }
+
+    void step_epoch() {
+        if (!img->write_epoch(epoch, epoch_step)) epoch_failed = true;
+        ++epoch_step;
+    }
+
+    // What the machine's thread waits for: the open epoch is written out by the other one.
+    void finish_open_epoch() {
+        while (epoch_open && epoch_step < qcow2::image::epoch_steps && !epoch_failed) step_epoch();
+        if (epoch_open) static_cast<void>(finish_epoch());
+    }
+
+    bool run_epoch() {
+        if (!epoch_open) {
+            epoch_failed = false;
+            epoch_step = 0;
+            const qcow2::image::epoch_starts begun = img->begin_epoch(epoch);
+            epoch_open = begun == qcow2::image::ES_begun;
+            return begun != qcow2::image::ES_failed;
+        }
+        if (epoch_step < qcow2::image::epoch_steps && !epoch_failed) {
+            step_epoch();
+            return !epoch_failed;
+        }
+        return finish_epoch() && img->settle_frees();
     }
 
     i64 index_of(const std::string &name) const {
@@ -281,6 +328,7 @@ struct RUNNER {
                 model.flushed();
                 img.reset();
                 return open();
+            case OW_epoch: return run_epoch();
             case OW_discard: {
                 // The whole clusters in the range read as zeros; version 2 over a backing file keeps them.
                 const u64 cluster = img->layout().cluster_size;
@@ -385,7 +433,7 @@ std::vector<u8> base_image(const BASE &b, shared_files &files, image_model *expe
 }
 
 // A sequence run whole, its model checked as it goes, the image consistent and leak-free at the end.
-void run_sequence(const BASE &b, u64 seed, u32 count, u64 cache_bytes) {
+void run_sequence(const BASE &b, u64 seed, u32 count, u64 cache_bytes, bool epochs = false) {
     RUNNER r;
     image_model start;
     r.state = state_of(base_image(b, r.files, &start));
@@ -395,7 +443,7 @@ void run_sequence(const BASE &b, u64 seed, u32 count, u64 cache_bytes) {
     if (!check(r.open(), label + ": opens writable (" + r.error + ")")) return;
     for (u32 n = 0; n < r.img->snapshots().size(); ++n) r.model.snapshots[r.img->snapshots()[n].name] = start.live;
     std::mt19937_64 random(seed);
-    const std::vector<OP> ops = random_ops(random, b.spec.size, 1ull << b.spec.cluster_bits, count, b.snapshots);
+    const std::vector<OP> ops = random_ops(random, b.spec.size, 1ull << b.spec.cluster_bits, count, b.snapshots, epochs);
     for (const OP &op : ops) {
         if (!r.run(op)) {
             check(false, label + ": operation " + std::to_string(op.kind) + " (" + r.img->error() + ")");
@@ -423,12 +471,12 @@ void run_sequence(const BASE &b, u64 seed, u32 count, u64 cache_bytes) {
 }
 
 // Power losses during a sequence: after every write (exhaustive) or at random writes.
-void crash_sequence(const BASE &b, u64 seed, u32 count, bool exhaustive, u32 losses) {
+void crash_sequence(const BASE &b, u64 seed, u32 count, bool exhaustive, u32 losses, bool epochs = false) {
     shared_files files;
     image_model start;
     const std::vector<u8> first = base_image(b, files, &start);
     std::mt19937_64 random(seed);
-    const std::vector<OP> ops = random_ops(random, b.spec.size, 1ull << b.spec.cluster_bits, count, b.snapshots);
+    const std::vector<OP> ops = random_ops(random, b.spec.size, 1ull << b.spec.cluster_bits, count, b.snapshots, epochs);
     u64 total = 0;
     {
         RUNNER r;
@@ -472,10 +520,11 @@ void crash_sequence(const BASE &b, u64 seed, u32 count, bool exhaustive, u32 los
     }
 }
 
-// A push to the drive that fails fails what comes after it, although the system has nothing more to report.
-void pushed_data() {
-    for (const bool before : {false, true}) {
-        const std::string name = before ? "push: " : "push after a write: ";
+// A write-back whose data does not reach the drive fails what comes after it, although the system has nothing
+// more to report, and the image says so once, whoever asks first.
+void failed_epoch() {
+    for (u32 step = 0; step < qcow2::image::epoch_steps; ++step) {
+        const std::string name = "a write-back failing at step " + std::to_string(step) + ": ";
         std::shared_ptr<fault_state> state = state_of({});
         std::string error;
         {
@@ -488,13 +537,189 @@ void pushed_data() {
         if (!check(img != nullptr, name + "opened: " + error)) return;
         const std::vector<u8> data = pattern_bytes(1, 0, 65536);
         check(img->write(0, data), name + "written");
-        img->push_data();
-        check(img->write_tables() && img->flush(), name + "a push that works leaves the rest as it is");
-        check(before || img->write(65536, data), name + "written again");
-        state->fail_flush = state->flushes + 1;
-        img->push_data();
+        qcow2::image::EPOCH epoch;
+        check(img->begin_epoch(epoch) == qcow2::image::ES_begun && img->epoch_in_flight(), name + "begun");
+        qcow2::image::EPOCH another;
+        check(img->begin_epoch(another) == qcow2::image::ES_nothing, name + "one at a time");
+        state->fail_flush = state->flushes + 1 + step;
+        bool written = true;
+        for (u32 n = 0; n < qcow2::image::epoch_steps && written; ++n) written = img->write_epoch(epoch, n);
+        check(!written, name + "it fails");
+        check(!img->finish_epoch(epoch, written) && !img->epoch_in_flight(), name + "and is finished as failed");
         check(!img->flush() && img->write_failed(), name + "the next flush fails");
         check(!img->write(0, data) && !img->write_tables() && !img->flush(), name + "and so does all after it");
+    }
+}
+
+// A cluster discarded while a write-back is under way is not used again before the tables without it are on the
+// drive: a power loss would leave the old guest cluster reading what replaced it.
+void reused_cluster() {
+    for (u32 steps = 0; steps <= qcow2::image::epoch_steps; ++steps) {
+        const std::string name = "a discard while a write-back has done " + std::to_string(steps) + " steps: ";
+        std::shared_ptr<fault_state> state = state_of({});
+        std::string error;
+        const u64 cluster = 65536;
+        {
+            fault_file file(state);
+            check(qcow2::create(file, 64 << 20, error), name + "created");
+        }
+        qcow2::open_options options = memory_options();
+        options.writable = true;
+        auto img = open_state(state, options, error);
+        if (!check(img != nullptr, name + "opened: " + error)) return;
+        const std::vector<u8> first = pattern_bytes(1, 0, cluster), other = pattern_bytes(2, 5 * cluster, cluster);
+        const std::vector<u8> later = pattern_bytes(3, 7 * cluster, cluster);
+        check(img->write(0, first) && img->flush(), name + "a cluster durably written");
+        check(img->write(5 * cluster, other), name + "another one");
+        qcow2::image::EPOCH epoch;
+        check(img->begin_epoch(epoch) == qcow2::image::ES_begun, name + "a write-back begins");
+        for (u32 n = 0; n < steps; ++n) check(img->write_epoch(epoch, n), name + "writes");
+        check(img->discard(0, cluster), name + "the first is discarded");
+        for (u32 n = steps; n < qcow2::image::epoch_steps; ++n) check(img->write_epoch(epoch, n), name + "writes on");
+        check(img->finish_epoch(epoch, true) && img->settle_frees(), name + "and finishes");
+        check(img->write(7 * cluster, later), name + "a third one written");
+        for (const bool all : {false, true}) {
+            const std::vector<u8> bytes = all ? state->power_loss_all() : state->power_loss_none();
+            opened_image o = open_memory(bytes, memory_options());
+            std::vector<u8> got(cluster), zero(cluster, 0);
+            check(o.img && o.img->read(0, got) && (got == first || got == zero),
+                  name + "after a power loss the first reads as it did or zeros, not what replaced it");
+        }
+        check(img->begin_epoch(epoch) == qcow2::image::ES_begun, name + "another write-back");
+        for (u32 n = 0; n < qcow2::image::epoch_steps; ++n) check(img->write_epoch(epoch, n), name + "writes");
+        check(img->finish_epoch(epoch, true) && img->settle_frees(), name + "finishes");
+        check(img->close(), name + "closes");
+        img.reset();
+        opened_image o = open_memory(state->durable, memory_options());
+        std::vector<u8> got(cluster), zero(cluster, 0);
+        check(o.img && o.img->read(0, got) && got == zero, name + "the first is gone");
+        check(o.img->read(7 * cluster, got) && got == later, name + "the third stays");
+        const qcow2::check_report report = o.img->check();
+        check(report.clean(), name + "clean, no leaks (" + describe(report) + ")");
+    }
+}
+
+// The front end's arrangement: one thread writes out epochs, another uses the disk, the lock in between.
+struct locked_file final : qcow2::file_io {
+    explicit locked_file(std::shared_ptr<fault_state> state) : inner(std::move(state)) {}
+    bool read_at(u64 offset, std::span<u8> out) override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.read_at(offset, out);
+    }
+    bool write_at(u64 offset, std::span<const u8> in) override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.write_at(offset, in);
+    }
+    bool flush() override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.flush();
+    }
+    bool barrier() override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.barrier();
+    }
+    [[nodiscard]] u64 size() const override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.size();
+    }
+    bool set_size(u64 bytes) override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.set_size(bytes);
+    }
+    bool punch_hole(u64 offset, u64 bytes) override {
+        const std::lock_guard<std::mutex> hold(lock);
+        return inner.punch_hole(offset, bytes);
+    }
+    mutable std::mutex lock;
+    fault_file inner;
+};
+
+void threaded_epochs() {
+    for (u64 seed = 1; seed <= 6; ++seed) {
+        const std::string name = "two threads, seed " + std::to_string(seed) + ": ";
+        std::shared_ptr<fault_state> state = state_of({});
+        std::string error;
+        const u64 size = 48 << 20;
+        {
+            fault_file file(state);
+            check(qcow2::create(file, size, error), name + "created");
+        }
+        auto img = std::make_unique<qcow2::image>();
+        qcow2::open_options options = memory_options(nullptr, seed % 2 ? 1 << 20 : 1 << 14);
+        options.writable = true;
+        check(img->open(std::make_unique<locked_file>(state), "memory.qcow2", options, error), name + "opened");
+        std::mutex lock;
+        std::condition_variable done;
+        u32 waiters = 0;
+        u32 epochs = 0;
+        bool stop = false, failed = false;
+        img->set_epoch_wait([&] {
+            std::unique_lock<std::mutex> again(lock, std::adopt_lock);
+            ++waiters;
+            done.wait(again, [&] { return !img->epoch_in_flight(); });
+            --waiters;
+            again.release();
+        });
+        std::thread writer([&] {
+            std::unique_lock<std::mutex> hold(lock);
+            while (!stop) {
+                qcow2::image::EPOCH epoch;
+                if (img->begin_epoch(epoch) != qcow2::image::ES_begun) {
+                    hold.unlock();
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    hold.lock();
+                    continue;
+                }
+                hold.unlock();
+                bool written = true;
+                for (u32 n = 0; n < qcow2::image::epoch_steps && written; ++n) written = img->write_epoch(epoch, n);
+                hold.lock();
+                failed |= !img->finish_epoch(epoch, written);
+                ++epochs;
+                done.notify_all();
+                if (!waiters && !img->settle_frees()) failed = true;
+            }
+        });
+        disk_model want;
+        want.size = size;
+        std::mt19937_64 random(seed);
+        for (u32 n = 0; n < 1500; ++n) {
+            if (n % 3 == 0) std::this_thread::sleep_for(std::chrono::microseconds(150));
+            const std::lock_guard<std::mutex> hold(lock);
+            const u64 bytes = 1 + random() % (random() % 4 ? 20000 : 200000);
+            const u64 offset = random() % (size - bytes);
+            const u32 pick = static_cast<u32>(random() % 30);
+            if (pick == 0) {
+                check(img->flush(), name + "flush (" + img->error() + ")");
+            } else if (pick < 4) {
+                const u64 cluster = 65536, first = (offset + cluster - 1) / cluster * cluster;
+                const u64 end = offset + bytes >= first ? (offset + bytes) / cluster * cluster : first;
+                if (end > first) want.write(first, std::vector<u8>(end - first, 0));
+                check(img->discard(offset, bytes), name + "discard (" + img->error() + ")");
+            } else {
+                const std::vector<u8> data = pattern_bytes(random(), offset, bytes);
+                want.write(offset, data);
+                check(img->write(offset, data), name + "write (" + img->error() + ")");
+            }
+            if (pick == 5) {
+                std::vector<u8> got(bytes);
+                check(img->read(offset, got) && got == want.bytes(offset, bytes), name + "a read while they go on");
+            }
+        }
+        {
+            const std::lock_guard<std::mutex> hold(lock);
+            stop = true;
+        }
+        writer.join();
+        check(!failed, name + "no write-back failed (" + img->error() + ")");
+        check(epochs > 5, name + "several were written out (" + std::to_string(epochs) + ")");
+        check(img->close(), name + "closes");
+        img.reset();
+        opened_image o = open_memory(state->durable, memory_options());
+        if (!check(o.img != nullptr, name + "reopens (" + o.error + ")")) return;
+        check(disk_is(*o.img, ~0u, want), name + "the disk");
+        const qcow2::check_report report = o.img->check();
+        check(report.clean(), name + "clean, no leaks (" + describe(report) + ")");
     }
 }
 
@@ -789,7 +1014,9 @@ int run_write(bool long_run) {
         return totals.failures ? 1 : 0;
     }
     targeted();
-    pushed_data();
+    failed_epoch();
+    reused_cluster();
+    threaded_epochs();
     creating();
     const std::vector<BASE> all = bases();
     const u32 sequences = long_run ? 40 : 3;
@@ -797,13 +1024,17 @@ int run_write(bool long_run) {
         for (u64 seed = 1; seed <= sequences; ++seed) {
             run_sequence(b, seed, long_run ? 80 : 40, 1 << 20);
             run_sequence(b, seed + 1000, long_run ? 60 : 25, 1);
+            run_sequence(b, seed + 2000, long_run ? 120 : 60, 1 << 20, true);
+            run_sequence(b, seed + 3000, long_run ? 90 : 40, 1, true);
         }
     }
     for (const BASE &b : all) {
         if (!b.crash) continue;
         crash_sequence(b, 7, long_run ? 14 : 6, true, 0);
+        crash_sequence(b, 9, long_run ? 20 : 12, true, 0, true);
         if (long_run) {
             for (u64 seed = 100; seed < 140; ++seed) crash_sequence(b, seed, 30, false, 20);
+            for (u64 seed = 200; seed < 240; ++seed) crash_sequence(b, seed, 40, false, 20, true);
             crash_sequence(b, 8, 12, true, 0);
         }
     }

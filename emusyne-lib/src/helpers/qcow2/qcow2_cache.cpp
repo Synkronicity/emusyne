@@ -88,6 +88,7 @@ void slice_cache::mark_dirty(u64 at, slice_kinds kind) {
     if (!s.dirty) ++dirty_slots;
     s.dirty = true;
     s.kind = kind;
+    s.stamp = ++clock;
 }
 
 std::vector<std::pair<u64, const u8 *>> slice_cache::dirty(slice_kinds kind) const {
@@ -104,6 +105,15 @@ std::vector<std::pair<u64, const u8 *>> slice_cache::dirty(slice_kinds kind) con
 void slice_cache::mark_clean(slice_kinds kind) {
     for (SLOT &s : slots) {
         if (s.dirty && s.kind == kind) {
+            s.dirty = false;
+            --dirty_slots;
+        }
+    }
+}
+
+void slice_cache::mark_clean(slice_kinds kind, u64 stamp) {
+    for (SLOT &s : slots) {
+        if (s.dirty && s.kind == kind && s.stamp <= stamp) {
             s.dirty = false;
             --dirty_slots;
         }

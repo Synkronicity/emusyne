@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -91,10 +92,31 @@ struct image {
     // snapshot shares is freed (punched out of the file, and cut off at the next flush when it ends the
     // file). As qemu's discard leaves an image, so xemu opens it as it opens its own.
     [[nodiscard]] bool discard(u64 offset, u64 bytes);
-    // What is written so far goes to the drive. Another thread may read and write the image meanwhile. A failure
-    // fails the next write_tables, flush or sync, which wait for a push under way: the system reports an error to
-    // one flush only.
-    void push_data();
+    // The tables as they are at one moment, written out while other threads use the image: begin_epoch and
+    // finish_epoch run with the caller's lock, write_epoch (steps 0 to epoch_steps - 1) without it.
+    struct EPOCH {
+        struct SLICE {
+            u64 at{};
+            std::vector<u8> bytes;
+        };
+        std::vector<SLICE> counts, tables;
+        std::vector<std::pair<u64, u64>> count_entries, l1_entries;
+        u64 count_table_offset{}, l1_offset{}, stamp{};
+        bool data{}, full{}, changes{};
+    };
+    enum epoch_starts {
+        ES_nothing,
+        ES_begun,
+        ES_failed,
+    };
+    static constexpr u32 epoch_steps = 3;
+    [[nodiscard]] epoch_starts begin_epoch(EPOCH &epoch);
+    [[nodiscard]] bool write_epoch(const EPOCH &epoch, u32 step);
+    [[nodiscard]] bool finish_epoch(EPOCH &epoch, bool written);
+    [[nodiscard]] bool epoch_in_flight() const { return epoch_running; }
+    // What waits, with the lock held, until no epoch is in flight; the lock may be let go meanwhile.
+    void set_epoch_wait(std::function<void()> wait) { epoch_wait = std::move(wait); }
+    [[nodiscard]] bool settle_frees() { return apply_frees(); }
     [[nodiscard]] bool write_tables();
     [[nodiscard]] bool flush();
     [[nodiscard]] bool close();
@@ -232,6 +254,11 @@ private:
     bool write_broken{};
     std::mutex pushing; // held while the files are synced
     bool push_failed{};
+    bool epoch_running{};
+    bool epoch_changes{};
+    std::function<void()> epoch_wait;
+    [[nodiscard]] bool settle_epoch();
+    [[nodiscard]] bool barrier_files(bool full);
     bool unflushed{};
     bool undurable{};
     bool full_syncs{};

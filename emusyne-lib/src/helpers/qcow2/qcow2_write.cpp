@@ -149,6 +149,7 @@ bool image::ensure_block(u64 table_index) {
 }
 
 bool image::grow_refcount_table(u64 need_index) {
+    if (!settle_epoch()) return false;
     const u64 cluster = geo.cluster_size;
     const u64 entries_per_block = geo.refcount_block_entries;
     const u64 old_entries = refcount_table.size();
@@ -232,7 +233,101 @@ bool image::sync() {
     return true;
 }
 
+bool image::settle_epoch() {
+    if (epoch_running && epoch_wait) epoch_wait();
+    return !epoch_running || fail("a write-back of the image is under way");
+}
+
+bool image::barrier_files(bool full) {
+    const std::lock_guard<std::mutex> alone(pushing);
+    if (push_failed) return false;
+    if ((full ? file->flush() : file->barrier()) && (!data_file || (full ? data_file->flush() : data_file->barrier())))
+        return true;
+    push_failed = true;
+    return false;
+}
+
+image::epoch_starts image::begin_epoch(EPOCH &epoch) {
+    if (!write_enabled || epoch_running) return ES_nothing;
+    epoch = {};
+    if (write_broken) return ES_failed;
+    {
+        const std::lock_guard<std::mutex> alone(pushing);
+        if (push_failed) {
+            static_cast<void>(write_failure("cannot flush the image"));
+            return ES_failed;
+        }
+    }
+    const auto copies = [&](slice_kinds kind, std::vector<EPOCH::SLICE> &out) {
+        const u32 slice = cache.slice_bytes();
+        for (const auto &[at, bytes] : cache.dirty(kind)) out.push_back({at, std::vector<u8>(bytes, bytes + slice)});
+    };
+    epoch.stamp = cache.newest_stamp();
+    copies(SLICE_refcount, epoch.counts);
+    copies(SLICE_table, epoch.tables);
+    for (u64 index : dirty_refcount_table) epoch.count_entries.emplace_back(index, refcount_table[index]);
+    for (u64 index : dirty_l1) epoch.l1_entries.emplace_back(index, live.l1[index]);
+    epoch.changes = !epoch.counts.empty() || !epoch.tables.empty() || !epoch.count_entries.empty() ||
+                    !epoch.l1_entries.empty();
+    epoch.data = unflushed;
+    if (!epoch.changes && !epoch.data) return ES_nothing;
+    epoch.full = full_syncs;
+    epoch.count_table_offset = hdr.refcount_table_offset;
+    epoch.l1_offset = hdr.l1_table_offset;
+    dirty_refcount_table.clear();
+    dirty_l1.clear();
+    unflushed = false;
+    epoch_running = true;
+    epoch_changes = epoch.changes;
+    return ES_begun;
+}
+
+bool image::write_epoch(const EPOCH &epoch, u32 step) {
+    const auto write_slices = [&](const std::vector<EPOCH::SLICE> &slices) {
+        for (const EPOCH::SLICE &s : slices) {
+            if (!file->write_at(s.at, s.bytes)) return false;
+        }
+        return true;
+    };
+    const auto write_entries = [&](const std::vector<std::pair<u64, u64>> &entries, u64 table) {
+        for (const auto &[index, value] : entries) {
+            u8 entry[8];
+            put_be(entry, value, 8);
+            if (!file->write_at(table + index * 8, entry)) return false;
+        }
+        return true;
+    };
+    switch (step) {
+        case 0:
+            return !epoch.data || barrier_files(epoch.full);
+        case 1:
+            if (epoch.counts.empty() && epoch.count_entries.empty()) return true;
+            return write_slices(epoch.counts) && write_entries(epoch.count_entries, epoch.count_table_offset) &&
+                   barrier_files(epoch.full);
+        default:
+            if (epoch.tables.empty() && epoch.l1_entries.empty()) return true;
+            return write_slices(epoch.tables) && write_entries(epoch.l1_entries, epoch.l1_offset) &&
+                   barrier_files(epoch.full);
+    }
+}
+
+bool image::finish_epoch(EPOCH &epoch, bool written) {
+    epoch_running = false;
+    epoch_changes = false;
+    if (!written) {
+        for (const auto &[index, value] : epoch.count_entries) dirty_refcount_table.insert(index);
+        for (const auto &[index, value] : epoch.l1_entries) dirty_l1.insert(index);
+        unflushed = true;
+        return write_failure("cannot write the image's tables");
+    }
+    cache.mark_clean(SLICE_refcount, epoch.stamp);
+    cache.mark_clean(SLICE_table, epoch.stamp);
+    if (epoch.changes) ++durable_epoch;
+    return true;
+}
+
 bool image::writeback() {
+    if (!settle_epoch()) return false;
     const std::vector<std::pair<u64, const u8 *>> counts = cache.dirty(SLICE_refcount);
     const std::vector<std::pair<u64, const u8 *>> tables = cache.dirty(SLICE_table);
     if (counts.empty() && tables.empty() && dirty_l1.empty() && dirty_refcount_table.empty()) {
@@ -276,7 +371,8 @@ bool image::writeback() {
 
 void image::queue_free(u64 offset, u64 bytes, bool unlinked) {
     if (!bytes) return;
-    frees.push_back(FREE{offset, bytes, unlinked ? durable_epoch - 1 : durable_epoch});
+    const u64 now = durable_epoch + (epoch_running && epoch_changes);
+    frees.push_back(FREE{offset, bytes, unlinked ? durable_epoch - 1 : now});
 }
 
 void image::queue_entry_free(u64 entry, bool unlinked) {
@@ -291,6 +387,7 @@ void image::queue_entry_free(u64 entry, bool unlinked) {
 }
 
 bool image::apply_frees() {
+    if (epoch_running) return true;
     std::vector<FREE> pending;
     pending.swap(frees);
     const u64 cluster = geo.cluster_size;
@@ -620,11 +717,6 @@ bool image::trim_end() {
     alloc_cursor = std::min(alloc_cursor, last);
     undurable = true;
     return true;
-}
-
-void image::push_data() {
-    const std::lock_guard<std::mutex> alone(pushing);
-    if (!file->barrier() || (data_file && !data_file->barrier())) push_failed = true;
 }
 
 bool image::write_tables() {

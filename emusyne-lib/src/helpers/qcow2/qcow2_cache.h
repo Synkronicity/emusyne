@@ -21,6 +21,8 @@ struct slice_cache {
     void mark_dirty(u64 at, slice_kinds kind);
     [[nodiscard]] std::vector<std::pair<u64, const u8 *>> dirty(slice_kinds kind) const;
     void mark_clean(slice_kinds kind);
+    void mark_clean(slice_kinds kind, u64 stamp);
+    [[nodiscard]] u64 newest_stamp() const { return clock; }
     [[nodiscard]] u64 dirty_count() const { return dirty_slots; }
     void drop_range(u64 at, u64 bytes);
     void drop(u64 at);
@@ -37,6 +39,7 @@ private:
         u32 next{none};
         bool dirty{};
         slice_kinds kind{};
+        u64 stamp{};
     };
     void unlink(u32 slot);
     void push_front(u32 slot);
@@ -48,6 +51,7 @@ private:
     u32 head{none};
     u32 tail{none};
     u64 dirty_slots{};
+    u64 clock{};
 };
 
 } // namespace qcow2
