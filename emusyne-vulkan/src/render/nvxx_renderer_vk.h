@@ -442,9 +442,26 @@ private:
         u32 first{}, count{};
         bool writes_fog{};
     };
-    struct shared_fixed {
-        u32 at{};
-        bool fog{}, two_side{};
+    // What a draw's vertices are transformed with, found once in a batch for a program, where it starts and the
+    // fixed-function state.
+    struct vertex_setup {
+        u32 program{}, instructions{}, fixed{};
+        std::vector<std::array<u32, 4>> *group{};
+    };
+    // Draws that want more of one than that are not in setups but in odd_setups.
+    struct odd_setup : vertex_setup {
+        bool carries_fog{}, two_side{};
+    };
+    struct setup_key {
+        const void *program{}, *fixed{}; // no program: the fixed function
+        u32 start{};
+        bool operator==(const setup_key &) const = default;
+    };
+    struct setup_key_hash {
+        size_t operator()(const setup_key &key) const {
+            const u64 h = (std::bit_cast<u64>(key.program) * 0x9e3779b97f4a7c15ull ^ std::bit_cast<u64>(key.fixed)) * 0x9e3779b97f4a7c15ull ^ key.start;
+            return static_cast<size_t>(h ^ h >> 29);
+        }
     };
     struct vertex_batch {
         std::vector<std::array<f32, 4>> inputs;
@@ -477,8 +494,12 @@ private:
         std::vector<u32> index_elements, expected;
         u32 vertices{};
         std::unordered_map<const void *, u32> constants_at;
-        std::unordered_map<const void *, shared_fixed> fixed_at;
+        std::unordered_map<setup_key, vertex_setup, setup_key_hash> setups;
+        std::unordered_map<setup_key, odd_setup, setup_key_hash> odd_setups;
+        std::unordered_map<const void *, u32> fixed_at;
         std::map<std::pair<const void *, u32>, vertex_program> program_at;
+        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog.x
+        u32 fog_seen{}; // the last of their states looked at, and one
         std::unordered_map<u32, u32> back_programs;
         std::unordered_map<const void *, u32> fixed_back_at;
         std::vector<std::array<u32, 4>> back_chunks; // the fixed function's
@@ -488,7 +509,11 @@ private:
     };
     vertex_program decode_program(const NVxx::VSH::program_words &words, u32 start);
     std::pair<u32, u32> back_program(std::pair<u32, u32> front);
-    const shared_fixed &fixed_of(const NVxx::fixed_function_state &state);
+    void add_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, vertex_state_gpu &state,
+                      const vertex_setup &setup);
+    void add_odd_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, vertex_state_gpu &state,
+                          const setup_key &key);
+    odd_setup make_setup(const NVxx::graphics::draw_capture_t &draw, const setup_key &key);
     u32 fixed_with_fog(const NVxx::fixed_function_state &state, u32 fixed);
     void add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &front, bool back = false);
@@ -503,11 +528,11 @@ private:
     void transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set);
     void compare_vertices(const std::vector<prepared_draw> &draws);
     // The vertex unit's oFog, kept between vertices, draws and frames: a program that does not write it gives
-    // its vertices what the last one to write it did. fog_writer is the batch's last draw whose program does,
-    // pending_fog what a batch before's last vertex ran with: neither runs until a draw wants the value.
+    // its vertices what the last one to write it did. pending_fog is what that one's last vertex ran with: it does
+    // not run until a draw wants the value.
     f32 carried_fog();
-    void keep_fog_writer();
-    const NVxx::graphics::draw_capture_t *fog_writer{};
+    void find_fog_writer();
+    std::vector<prepared_draw> prepared_draws;
     struct {
         std::shared_ptr<const NVxx::VSH::program_words> program;
         std::shared_ptr<const NVxx::graphics::constant_block> constants;

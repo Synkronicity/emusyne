@@ -55,8 +55,9 @@ void NVxx_renderer::vertex_batch::clear() {
     grouping.clear();
     indices.clear(); segments.clear(); element_records.clear(); parts.clear();
     vertices = 0;
-    program_at.clear(); constants_at.clear(); fixed_at.clear();
-    back_programs.clear(); fixed_back_at.clear(); fixed_carrying.clear(); carried.clear();
+    setups.clear(); odd_setups.clear(); program_at.clear(); constants_at.clear(); fixed_at.clear();
+    fog_groups.clear(); back_programs.clear(); fixed_back_at.clear(); fixed_carrying.clear(); carried.clear();
+    fog_seen = 0;
     back_chunks.clear();
 }
 
@@ -377,19 +378,9 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
 
     static_assert(sizeof(NVxx::graphics::constant_block) == 192 * sizeof(batch.constants[0]));
     const u32 constants = share(batch.constants, batch.constants_at, draw.constants.get(), 192);
-    const shared_fixed &shared = fixed_of(*draw.fixed_function);
-    vertex_program program{};
-    // The fixed-function state: the whole stage without a program, and the fog unit with one.
-    u32 fixed = shared.at;
-    if (draw.execution_mode != 0) {
-        const auto key = std::make_pair(static_cast<const void *>(draw.program.get()), draw.prog_start);
-        if (const auto found = batch.program_at.find(key); found != batch.program_at.end()) program = found->second;
-        else batch.program_at.emplace(key, program = decode_program(*draw.program, draw.prog_start));
-        if (program.writes_fog) fog_writer = &draw;
-        else if (shared.fog) fixed = fixed_with_fog(*draw.fixed_function, fixed);
-    }
-    state.control = {draw.execution_mode != 0 ? 1u : 0u, program.first, constants, fixed};
-    state.record = {first_record, draw.stride, 0, program.count};
+    const bool runs_program = draw.execution_mode != 0;
+    state.control = {runs_program ? 1u : 0u, 0, constants, 0};
+    state.record = {first_record, draw.stride, 0, 0};
     for (u32 i = 0; i < 8; ++i) state.point_params[i] = std::bit_cast<f32>(draw.raster.point_params[i]);
     state.point = {draw.raster.point_params_enable ? 1u : 0u, 0, 0, 0};
     prepared.first_index = quads ? static_cast<u32>(first_segment * 6) : static_cast<u32>(first_index);
@@ -401,11 +392,23 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         prepared.element_base = static_cast<u32>(batch.element_records.size());
         batch.element_records.insert(batch.element_records.end(), draw.elements.begin(), draw.elements.begin() + count);
     }
-    auto &group = batch.grouping[draw.execution_mode != 0 ? std::pair(program.first, program.count) : std::pair<u32, u32>{~0u, 0}];
-    if (!raw) {
+    const setup_key key{runs_program ? draw.program.get() : nullptr, draw.fixed_function.get(), runs_program ? draw.prog_start : 0};
+    if (const auto found = batch.setups.find(key); found != batch.setups.end()) add_vertices(draw, prepared, state, found->second);
+    else add_odd_vertices(draw, prepared, state, key);
+    return true;
+}
+
+inline void NVxx_renderer::add_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, vertex_state_gpu &state,
+                                        const vertex_setup &setup) {
+    const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
+    state.control[1] = setup.program;
+    state.control[3] = setup.fixed;
+    state.record[3] = setup.instructions;
+    auto &group = *setup.group;
+    if (inputs.raw_portion == ~0u) {
         batch.states.push_back(state);
-        for (u32 first = 0; first < records; first += 64)
-            group.push_back({prepared.vertex_state, first, std::min(records - first, 64u), batch.vertices + first});
+        for (u32 first = 0; first < draw.records; first += 64)
+            group.push_back({prepared.vertex_state, first, std::min(draw.records - first, 64u), batch.vertices + first});
     } else {
         for (u32 p = inputs.raw_portion; p < inputs.raw_portion + inputs.raw_portions; ++p) {
             const NVxx::raw_portion &portion = batch.raw.portions[p];
@@ -426,18 +429,46 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             batch.raw_inputs += portion.records * draw.stride;
         }
     }
-    batch.vertices += records;
-    if (shared.two_side && prepared.assembly == topology::triangles && shows_back(draw)) add_back_faces(draw, prepared);
-    return true;
+    batch.vertices += draw.records;
 }
 
-const NVxx_renderer::shared_fixed &NVxx_renderer::fixed_of(const NVxx::fixed_function_state &state) {
-    const auto [found, added] = batch.fixed_at.try_emplace(&state);
-    if (added) {
-        found->second = {static_cast<u32>(batch.fixed.size()), state.fog_enable != 0, state.two_side};
-        batch.fixed.push_back(fixed_to_gpu(state));
+// A draw with a setup new to the batch, or that wants more of it than its vertices.
+void NVxx_renderer::add_odd_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, vertex_state_gpu &state,
+                                     const setup_key &key) {
+    auto found = batch.odd_setups.find(key);
+    if (found == batch.odd_setups.end()) {
+        const odd_setup made = make_setup(draw, key);
+        if (!made.carries_fog && !made.two_side) return add_vertices(draw, prepared, state, batch.setups.emplace(key, made).first->second);
+        found = batch.odd_setups.emplace(key, made).first;
     }
-    return found->second;
+    const odd_setup &odd = found->second;
+    vertex_setup setup = odd;
+    if (odd.carries_fog) setup.fixed = fixed_with_fog(*draw.fixed_function, odd.fixed);
+    add_vertices(draw, prepared, state, setup);
+    if (odd.two_side && prepared.assembly == topology::triangles && shows_back(draw)) add_back_faces(draw, prepared);
+}
+
+NVxx_renderer::odd_setup NVxx_renderer::make_setup(const NVxx::graphics::draw_capture_t &draw, const setup_key &key) {
+    const NVxx::fixed_function_state &fixed = *draw.fixed_function;
+    odd_setup setup;
+    // The fixed-function state: the whole stage without a program, and the fog unit with one.
+    const auto [found, added] = batch.fixed_at.try_emplace(key.fixed, static_cast<u32>(batch.fixed.size()));
+    if (added) batch.fixed.push_back(fixed_to_gpu(fixed));
+    setup.fixed = found->second;
+    setup.two_side = fixed.two_side;
+    if (!key.program) {
+        setup.group = &batch.grouping[{~0u, 0}];
+        return setup;
+    }
+    auto [known, fresh] = batch.program_at.try_emplace({key.program, key.start});
+    if (fresh) known->second = decode_program(*draw.program, key.start);
+    const vertex_program &program = known->second;
+    setup.program = program.first;
+    setup.instructions = program.count;
+    setup.group = &batch.grouping[{program.first, program.count}];
+    if (fresh && program.writes_fog) batch.fog_groups.push_back(setup.group);
+    setup.carries_fog = fixed.fog_enable && !program.writes_fog;
+    return setup;
 }
 
 // The draw's vertices again with back colours, after its own.
@@ -489,9 +520,15 @@ u32 NVxx_renderer::fixed_with_fog(const NVxx::fixed_function_state &state, u32 f
     return found->second;
 }
 
-void NVxx_renderer::keep_fog_writer() {
-    if (!fog_writer) return;
-    const NVxx::graphics::draw_capture_t &draw = *std::exchange(fog_writer, nullptr);
+// The last draw so far whose program writes oFog.x, the last its groups' chunks are of.
+void NVxx_renderer::find_fog_writer() {
+    u32 state = 0;
+    for (const auto *group : batch.fog_groups)
+        if (!group->empty()) state = std::max(state, group->back()[0] + 1);
+    if (state <= batch.fog_seen) return;
+    batch.fog_seen = state;
+    const auto after = std::ranges::upper_bound(prepared_draws, state - 1, {}, &prepared_draw::vertex_state);
+    const NVxx::graphics::draw_capture_t &draw = *std::prev(after)->command;
     const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
     const u32 record = draw.record(draw.count - 1);
     pending_fog.program = draw.program;
@@ -505,7 +542,7 @@ void NVxx_renderer::keep_fog_writer() {
 }
 
 f32 NVxx_renderer::carried_fog() {
-    keep_fog_writer();
+    find_fog_writer();
     if (!pending_fog.program) return fog_carry;
     NVxx::VSH::core vsh{};
     for (u32 i = 0; i < 192; ++i)
@@ -520,7 +557,6 @@ f32 NVxx_renderer::carried_fog() {
 
 void NVxx_renderer::set_fog_carry(f32 fog) {
     fog_carry = fog;
-    fog_writer = nullptr;
     pending_fog.program.reset();
     pending_fog.constants.reset();
 }

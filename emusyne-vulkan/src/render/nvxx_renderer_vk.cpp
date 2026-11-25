@@ -1052,7 +1052,9 @@ static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw, b
 }
 
 namespace {
-constexpr u32 biased_bit = 1u << 25; // in params[12], a stage has a LOD bias the shader adds
+// SPEC_ALPHA_TEST, in params[15]: the alpha test (bits 8:0), and whether a stage has a LOD bias the shader adds and the
+// blend equation is a signed one.
+constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10;
 }
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
@@ -1073,6 +1075,8 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     state.params[12] = (draw.rs.blend_enable ? 1u << 31 : 0u) | (draw.rs.blend_equation & 0xffff);
     state.params[13] = draw.rs.color_mask;
     state.params[14] = draw.blend_color;
+    static_assert(signed_equation >> 4 == signed_bit);
+    state.params[15] = (draw.rs.alpha_test_enable ? 0x100 | (draw.rs.alpha_func & 7) : 0) | (draw.rs.blend_equation & signed_equation) >> 4;
     state.shader[0] = draw.dot_rgbmapping;
     for (u32 i = 0; i < 3; ++i) state.shader[1 + i] = draw.eye_vector[i];
     state.shader[4] = draw.clip_plane_mode;
@@ -1119,10 +1123,10 @@ NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
             state.border[4 + stage] = axes | ((tex.filter >> 24 & 0xf) != 1 ? 4u : 0u);
         }
     }
-    if (!ctx->sampler_lod_bias) add_lod_biases(state, draw);
     return state;
 }
 
+// FILTER's LOD bias on a device whose samplers have none.
 void NVxx_renderer::add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw) {
     const auto &stages = draw.stages;
     if (!((stages[0].filter | stages[1].filter | stages[2].filter | stages[3].filter) & 0x1fff)) return;
@@ -1130,7 +1134,7 @@ void NVxx_renderer::add_lod_biases(draw_state_gpu &state, const NVxx::graphics::
         if (!(stages[stage].control0 & (1u << 30))) continue;
         state.window[18 + stage / 2] |= (static_cast<u32>(NVxx::lod_bias_of(stages[stage])) & 0xffff) << (stage % 2 * 16);
     }
-    if (state.window[18] | state.window[19]) state.params[12] |= biased_bit;
+    if (state.window[18] | state.window[19]) state.params[15] |= biased_bit;
 }
 
 void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
@@ -1182,8 +1186,7 @@ NVxx_renderer::fragment_words NVxx_renderer::fragment_words_of(const draw_state_
     w[38] = state.params[7] & 7;
     w[39] = state.shader[4];
     w[40] = state.window[17];
-    w[41] = (state.params[8] ? 0x100 | (state.params[9] & 7) : 0) | (state.params[12] & biased_bit) >> 16 |
-            (state.params[12] & signed_equation) >> 4;
+    w[41] = state.params[15];
     w[42] = state.window[0];
     return fragment;
 }
@@ -1621,8 +1624,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.dataSize = sizeof constants;
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
-    } else if (const u32 features = (state.blend_equation & signed_equation) >> 4 |
-                                    (specializing || ctx->sampler_lod_bias ? 0 : biased_bit >> 16)) {
+    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) |
+                                    (specializing || ctx->sampler_lod_bias ? 0 : biased_bit)) {
         // A pipeline for any draw stands in for a draw's own until that is built, without the LOD bias.
         constants[0] = features;
         entries[0] = {42, 0, sizeof(u32)};
@@ -2548,9 +2551,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             get_surface(NVxx::command_surface(command));
 
     std::vector<draw_state_gpu> states;
-    std::vector<prepared_draw> draws;
+    std::vector<prepared_draw> &draws = prepared_draws;
+    draws.clear();
     states.reserve(commands.size()); draws.reserve(commands.size());
-    const auto prepare_all = [&]<bool debug, bool check>() {
+    const auto prepare_all = [&]<bool debug, bool check, bool lod_bias>() {
         for (const auto &command : commands) {
             const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command);
             if (!draw_command) continue;
@@ -2558,17 +2562,22 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             if (!prepare_vertices<debug, check>(*draw_command, prepared)) continue;
             prepared.state_index = static_cast<u32>(states.size());
             states.push_back(make_state(*draw_command));
+            if constexpr (lod_bias) add_lod_biases(states.back(), *draw_command);
             draws.push_back(prepared);
         }
     };
+    const auto prepare = [&]<bool debug, bool check>() {
+        if (ctx->sampler_lod_bias) prepare_all.template operator()<debug, check, false>();
+        else prepare_all.template operator()<debug, check, true>();
+    };
     if (debug_batch) {
-        if (index_check) prepare_all.template operator()<true, true>();
-        else prepare_all.template operator()<true, false>();
+        if (index_check) prepare.template operator()<true, true>();
+        else prepare.template operator()<true, false>();
     } else {
-        if (index_check) prepare_all.template operator()<false, true>();
-        else prepare_all.template operator()<false, false>();
+        if (index_check) prepare.template operator()<false, true>();
+        else prepare.template operator()<false, false>();
     }
-    keep_fog_writer();
+    find_fog_writer();
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
     if (raw_batch) work.give_back_raw();
@@ -2637,8 +2646,11 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    u32 pass_channels = 0;
     const auto end_pass = [&] {
         if (!open_target) return;
+        open_target->channels |= pass_channels;
+        pass_channels = 0;
         ctx->CmdEndRendering(command_buffer);
         open_target = nullptr;
     };
@@ -2675,10 +2687,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         in_pass.known = false;
     };
     const auto drew = [&](const NVxx::graphics::draw_capture_t &command, gpu_surface *target, colour_write writing) {
-        if (const u32 mask = command.rs.color_mask) {
-            target->drawn = ++draw_serial;
-            target->channels |= mask;
-        }
+        if (command.rs.color_mask) target->drawn = ++draw_serial;
+        pass_channels |= command.rs.color_mask;
         written_since_read |= writing != colour_write::none;
         if ((command.rs.depth_test_enable && command.rs.depth_mask) ||
             (command.rs.stencil_test_enable && command.rs.stencil_write_mask))
@@ -2937,160 +2947,167 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
-        passes[0] = {command.rs};
-        if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
-        u32 pass_count = 1;
-        // Kelvin rasterises each face in its own polygon mode, and with two-sided colours in its own, and a
-        // pipeline has one mode.
-        const bool by_face = draw.assembly == topology::triangles && shows_both_faces(command.rs) &&
-                             (command.rs.front_polygon_mode != command.rs.back_polygon_mode || draw.back_records);
-        if (by_face) {
-            passes[1] = passes[0];
-            passes[0].rs.cull_enable = passes[1].rs.cull_enable = 1;
-            passes[0].rs.cull_face = 0x0405;
-            passes[1].rs.cull_face = 0x0404;
-            pass_count = 2;
-        }
-        const auto back_vertices = [&](draw_pass &pass) {
-            const bool back = pass.rs.cull_face == 0x0404;
-            pass.vertex_base = back ? draw.back_records : 0;
-            pass.first_vertex = back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0;
-        };
-        if (draw.back_records) back_vertices(passes[pass_count - 1]);
-        const bool signed_blend = command.rs.blend_equation & signed_equation;
-        // A blender has no signed equation.
-        if (signed_blend && command.rs.blend_enable && !shader_blends()) {
-            const bool subtracts = command.rs.blend_equation == 0xf006;
-            for (u32 pass = 0; pass < pass_count; ++pass) {
-                draw_pass &positive = passes[pass], &negative = passes[pass_count + pass];
-                positive.rs.blend_sfactor = positive.rs.blend_dfactor = 1;
-                negative = positive;
-                positive.rs.blend_equation = (subtracts ? 0x800b : 0x8006) | signed_equation;
-                negative.rs.blend_equation = (subtracts ? 0x8006 : 0x800b) | signed_equation;
-                positive.flags |= 0x8000;
-                negative.flags |= 0x10000;
-                positive.rs.depth_mask = positive.rs.stencil_write_mask = 0;
+        const auto record_draw = [&]<bool odd>() {
+            passes[0].rs = command.rs;
+            if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
+            if (!command.rs.depth_clamp && clip_past_buffer(command)) passes[0].rs.depth_clamp = 2;
+            u32 pass_count = 1;
+            const bool two_sided = odd && draw.back_records;
+            // Kelvin rasterises each face in its own polygon mode, and with two-sided colours in its own, and a
+            // pipeline has one mode.
+            const bool by_face = draw.assembly == topology::triangles && shows_both_faces(command.rs) &&
+                                 (two_sided || command.rs.front_polygon_mode != command.rs.back_polygon_mode);
+            if (by_face) {
+                passes[1] = passes[0];
+                passes[0].rs.cull_enable = passes[1].rs.cull_enable = 1;
+                passes[0].rs.cull_face = 0x0405;
+                passes[1].rs.cull_face = 0x0404;
+                pass_count = 2;
             }
-            pass_count *= 2;
-        }
-        const bool alike = draw.assembly != topology::line_quads && pass_count == 1 && !command.count_zpass &&
-                           blend == NVxx::target_blend::none && !draw.alone &&
-                           !work.sampled_targets.empty() && !(sampled & 0xf) && !reads_depth_texture(command);
-        const bool one_face = culls_one_face(command), joins = alike && one_face;
-        const u32 parts = joins ? 1 : std::max(draw.part_count, 1u);
-        for (u32 part = 0, first_index = draw.first_index; part < parts; ++part) {
-            u32 index_count = parts > 1 ? batch.parts[draw.first_part + part] : draw.index_count;
-            if (!one_face && !by_face) {
+            const auto back_vertices = [&](draw_pass &pass) {
+                const bool back = pass.rs.cull_face == 0x0404;
+                pass.vertex_base = back ? draw.back_records : 0;
+                pass.first_vertex = back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0;
+            };
+            if (two_sided) back_vertices(passes[pass_count - 1]);
+            const bool signed_blend = odd && (command.rs.blend_equation & signed_equation);
+            // A blender has no signed equation.
+            if (signed_blend && command.rs.blend_enable && !shader_blends()) {
+                const bool subtracts = command.rs.blend_equation == 0xf006;
                 for (u32 pass = 0; pass < pass_count; ++pass) {
-                    passes[pass].rs.cull_face = command.parts[part].cull_face;
-                    if (draw.back_records) back_vertices(passes[pass]);
+                    draw_pass &positive = passes[pass], &negative = passes[pass_count + pass];
+                    positive.rs.blend_sfactor = positive.rs.blend_dfactor = 1;
+                    negative = positive;
+                    positive.rs.blend_equation = (subtracts ? 0x800b : 0x8006) | signed_equation;
+                    negative.rs.blend_equation = (subtracts ? 0x8006 : 0x800b) | signed_equation;
+                    positive.flags |= 0x8000;
+                    negative.flags |= 0x10000;
+                    positive.rs.depth_mask = positive.rs.stencil_write_mask = 0;
                 }
-                while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].rs.cull_face)
-                    index_count += batch.parts[draw.first_part + ++part];
+                pass_count *= 2;
             }
-            const bool counts = command.count_zpass && next_query + eye_layers() <= occlusion_capacity;
-            bool counting = false;
-            for (u32 pass = 0; pass < pass_count; ++pass) {
-                bool reads = false;
-                VkPipeline pipeline = get_pipeline(passes[pass].rs, draw.assembly, &fragment, blend, &reads,
-                                                   !target->pixel_read && !signed_blend);
-                if (!pipeline || !descriptor) continue;
-                begin_pass(target);
-                if (counts && !counting && !(passes[pass].flags & 0x8000)) {
-                    vkCmdBeginQuery(command_buffer, occlusion_pool, next_query,
-                                    ctx->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    counting = true;
+            const bool alike = !odd && draw.assembly != topology::line_quads && pass_count == 1 && !command.count_zpass &&
+                               blend == NVxx::target_blend::none &&
+                               !work.sampled_targets.empty() && !(sampled & 0xf) && !reads_depth_texture(command);
+            const bool one_face = culls_one_face(command), joins = alike && one_face;
+            const u32 parts = joins ? 1 : std::max(draw.part_count, 1u);
+            for (u32 part = 0, first_index = draw.first_index; part < parts; ++part) {
+                u32 index_count = parts > 1 ? batch.parts[draw.first_part + part] : draw.index_count;
+                if (!one_face && !by_face) {
+                    for (u32 pass = 0; pass < pass_count; ++pass) {
+                        passes[pass].rs.cull_face = command.parts[part].cull_face;
+                        if (two_sided) back_vertices(passes[pass]);
+                    }
+                    while (alike && part + 1 < parts && command.parts[part + 1].cull_face == passes[0].rs.cull_face)
+                        index_count += batch.parts[draw.first_part + ++part];
                 }
-                if (!in_pass.known || std::memcmp(&in_pass.viewport, &viewport, sizeof viewport)) {
-                    vkCmdSetViewport(command_buffer, 0, 1, &viewport);
-                    in_pass.viewport = viewport;
+                const bool counts = command.count_zpass && next_query + eye_layers() <= occlusion_capacity;
+                bool counting = false;
+                for (u32 pass = 0; pass < pass_count; ++pass) {
+                    bool reads = false;
+                    VkPipeline pipeline = get_pipeline(passes[pass].rs, draw.assembly, &fragment, blend, &reads,
+                                                       !target->pixel_read && !signed_blend);
+                    if (!pipeline || !descriptor) continue;
+                    begin_pass(target);
+                    if (counts && !counting && !(odd && passes[pass].flags & 0x8000)) {
+                        vkCmdBeginQuery(command_buffer, occlusion_pool, next_query,
+                                        ctx->occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+                        counting = true;
+                    }
+                    if (!in_pass.known || std::memcmp(&in_pass.viewport, &viewport, sizeof viewport)) {
+                        vkCmdSetViewport(command_buffer, 0, 1, &viewport);
+                        in_pass.viewport = viewport;
+                    }
+                    if (!in_pass.known || std::memcmp(&in_pass.scissor, &scissor, sizeof scissor)) {
+                        vkCmdSetScissor(command_buffer, 0, 1, &scissor);
+                        in_pass.scissor = scissor;
+                    }
+                    if (!in_pass.known || in_pass.pipeline != pipeline) {
+                        vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                        in_pass.pipeline = pipeline;
+                    }
+                    set_raster_state(command_buffer, passes[pass].rs, draw.assembly, blend);
+                    const colour_write writing = reads ? writing_of(passes[pass].rs, blend) : colour_write::written;
+                    if (reads) {
+                        const VkDescriptorSet pixel = pixel_set_of(*target);
+                        if (!pixel) continue;
+                        before_pixel_read();
+                        vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 2, 1, &pixel, 0,
+                                                nullptr);
+                    }
+                    const u32 state_offset = static_cast<u32>(draw.state_index * state_stride);
+                    vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
+                    draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
+                                   (command.surface_state.format >> 4) & 0xf,
+                                   draw.assembly == topology::line_quads || (odd && draw.element_base != ~0u)
+                                       ? draw.vertex_base + (odd ? passes[pass].vertex_base : 0) : 0,
+                                   draw.element_base};
+                    set_depth(push, command, passes[pass].rs, command_buffer);
+                    if constexpr (odd) push.flags |= passes[pass].flags;
+                    // Points: SET_POINT_SIZE in eighths of a pixel; a point sprite's texture coordinate 3
+                    // runs across it.
+                    push.point_size = std::max(1.f, static_cast<f32>(command.raster.point_size) / 8.f * static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one));
+                    // SET_POINT_PARAMS_ENABLE: each vertex's size from the transform, in surface pixels.
+                    if (draw.assembly == topology::points && command.raster.point_params_enable) {
+                        push.flags |= 128u;
+                        push.point_size = static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one);
+                    }
+                    if (target->sixths != scale_one) push.flags |= 32u;
+                    if (stereo) {
+                        const bool flat = flat_2d && !command.rs.depth_test_enable;
+                        push.eye_shift = !flat && shown_lately(target->color_offset) ? eye_separation : 0.f;
+                        push.convergence = eye_convergence;
+                    }
+                    // SQUARE_OFFSET_4 (SET_SURFACE_FORMAT bits 15:12 = 2) takes a pixel's samples at its
+                    // corner and half a pixel on, not a quarter in.
+                    if (((command.surface_state.format >> 12) & 0xf) == 2) push.flags |= 16384u;
+                    if (draw.assembly == topology::points && command.raster.point_sprite) push.flags |= 8u;
+                    // SET_LINE_WIDTH in eighths of a pixel, one at the least.
+                    if (draw.assembly == topology::line_quads) {
+                        push.flags |= 64u;
+                        push.line_width = std::max(1.f, static_cast<f32>(command.raster.line_width) / 8.f);
+                        if (command.raster.line_smooth) push.flags |= 256u;
+                    }
+                    if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
+                    if (blend != NVxx::target_blend::none) {
+                        push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
+                                      (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
+                        push.target_key = blend_kind;
+                    }
+                    // SET_BLEND_COLOR, A8R8G8B8, for the CONSTANT_COLOR and CONSTANT_ALPHA factors.
+                    const f32 blend_constants[4] = {static_cast<f32>((command.blend_color >> 16) & 0xff) / 255.f,
+                                                      static_cast<f32>((command.blend_color >> 8) & 0xff) / 255.f,
+                                                      static_cast<f32>(command.blend_color & 0xff) / 255.f,
+                                                      static_cast<f32>(command.blend_color >> 24) / 255.f};
+                    if (!in_pass.known || std::memcmp(in_pass.blend_constants.data(), blend_constants, sizeof blend_constants)) {
+                        vkCmdSetBlendConstants(command_buffer, blend_constants);
+                        std::memcpy(in_pass.blend_constants.data(), blend_constants, sizeof blend_constants);
+                    }
+                    in_pass.known = true;
+                    vkCmdPushConstants(command_buffer, pipeline_layout,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(push), &push);
+                    if (draw.assembly == topology::line_quads)
+                        vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
+                    else if (joins)
+                        run = {&command, target, writing, first_index, index_count};
+                    else
+                        vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, odd ? passes[pass].first_vertex : 0, 0);
+                    drew(command, target, writing);
                 }
-                if (!in_pass.known || std::memcmp(&in_pass.scissor, &scissor, sizeof scissor)) {
-                    vkCmdSetScissor(command_buffer, 0, 1, &scissor);
-                    in_pass.scissor = scissor;
+                if (counting) {
+                    vkCmdEndQuery(command_buffer, occlusion_pool, next_query);
+                    report_steps.push_back({report_step::kind::samples, next_query, target->sixths * target->sixths,
+                                            eye_layers()});
+                    next_query += eye_layers();
                 }
-                if (!in_pass.known || in_pass.pipeline != pipeline) {
-                    vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                    in_pass.pipeline = pipeline;
-                }
-                set_raster_state(command_buffer, passes[pass].rs, draw.assembly, blend);
-                const colour_write writing = reads ? writing_of(passes[pass].rs, blend) : colour_write::written;
-                if (reads) {
-                    const VkDescriptorSet pixel = pixel_set_of(*target);
-                    if (!pixel) continue;
-                    before_pixel_read();
-                    vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 2, 1, &pixel, 0,
-                                            nullptr);
-                }
-                const u32 state_offset = static_cast<u32>(draw.state_index * state_stride);
-                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
-                draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
-                               (command.surface_state.format >> 4) & 0xf,
-                               draw.assembly == topology::line_quads || draw.element_base != ~0u
-                                   ? draw.vertex_base + passes[pass].vertex_base : 0,
-                               draw.element_base};
-                set_depth(push, command, passes[pass].rs, command_buffer);
-                push.flags |= passes[pass].flags;
-                // Points: SET_POINT_SIZE in eighths of a pixel; a point sprite's texture coordinate 3
-                // runs across it.
-                push.point_size = std::max(1.f, static_cast<f32>(command.raster.point_size) / 8.f * static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one));
-                // SET_POINT_PARAMS_ENABLE: each vertex's size from the transform, in surface pixels.
-                if (draw.assembly == topology::points && command.raster.point_params_enable) {
-                    push.flags |= 128u;
-                    push.point_size = static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one);
-                }
-                if (target->sixths != scale_one) push.flags |= 32u;
-                if (stereo) {
-                    const bool flat = flat_2d && !command.rs.depth_test_enable;
-                    push.eye_shift = !flat && shown_lately(target->color_offset) ? eye_separation : 0.f;
-                    push.convergence = eye_convergence;
-                }
-                // SQUARE_OFFSET_4 (SET_SURFACE_FORMAT bits 15:12 = 2) takes a pixel's samples at its
-                // corner and half a pixel on, not a quarter in.
-                if (((command.surface_state.format >> 12) & 0xf) == 2) push.flags |= 16384u;
-                if (draw.assembly == topology::points && command.raster.point_sprite) push.flags |= 8u;
-                // SET_LINE_WIDTH in eighths of a pixel, one at the least.
-                if (draw.assembly == topology::line_quads) {
-                    push.flags |= 64u;
-                    push.line_width = std::max(1.f, static_cast<f32>(command.raster.line_width) / 8.f);
-                    if (command.raster.line_smooth) push.flags |= 256u;
-                }
-                if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
-                if (blend != NVxx::target_blend::none) {
-                    push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
-                                  (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
-                    push.target_key = blend_kind;
-                }
-                // SET_BLEND_COLOR, A8R8G8B8, for the CONSTANT_COLOR and CONSTANT_ALPHA factors.
-                const f32 blend_constants[4] = {static_cast<f32>((command.blend_color >> 16) & 0xff) / 255.f,
-                                                  static_cast<f32>((command.blend_color >> 8) & 0xff) / 255.f,
-                                                  static_cast<f32>(command.blend_color & 0xff) / 255.f,
-                                                  static_cast<f32>(command.blend_color >> 24) / 255.f};
-                if (!in_pass.known || std::memcmp(in_pass.blend_constants.data(), blend_constants, sizeof blend_constants)) {
-                    vkCmdSetBlendConstants(command_buffer, blend_constants);
-                    std::memcpy(in_pass.blend_constants.data(), blend_constants, sizeof blend_constants);
-                }
-                in_pass.known = true;
-                vkCmdPushConstants(command_buffer, pipeline_layout,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof(push), &push);
-                if (draw.assembly == topology::line_quads)
-                    vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
-                else if (joins)
-                    run = {&command, target, writing, first_index, index_count};
-                else
-                    vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, passes[pass].first_vertex, 0);
-                drew(command, target, writing);
+                first_index += index_count;
             }
-            if (counting) {
-                vkCmdEndQuery(command_buffer, occlusion_pool, next_query);
-                report_steps.push_back({report_step::kind::samples, next_query, target->sixths * target->sixths,
-                                        eye_layers()});
-                next_query += eye_layers();
-            }
-            first_index += index_count;
-        }
+        };
+        // Back faces' vertices, a signed blend or pulled elements: the rest are recorded with none of them in mind.
+        if (draw.alone | (fragment.words[41] & signed_bit)) record_draw.template operator()<true>();
+        else record_draw.template operator()<false>();
     }
     end_run();
     end_pass();
