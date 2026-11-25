@@ -323,6 +323,7 @@ bool image::finish_epoch(EPOCH &epoch, bool written) {
     cache.mark_clean(SLICE_refcount, epoch.stamp);
     cache.mark_clean(SLICE_table, epoch.stamp);
     if (epoch.changes) ++durable_epoch;
+    if (!epoch.full) undurable = true; // a barrier orders, a flush keeps
     return true;
 }
 

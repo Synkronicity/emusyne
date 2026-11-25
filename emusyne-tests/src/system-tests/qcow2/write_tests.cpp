@@ -599,6 +599,35 @@ void reused_cluster() {
     }
 }
 
+// A flush after a write-back is a flush of its tables too, although nothing was written since the flush before.
+void flushed_epoch() {
+    std::shared_ptr<fault_state> state = state_of({});
+    std::string error;
+    const u64 cluster = 65536;
+    {
+        fault_file file(state);
+        check(qcow2::create(file, 64 << 20, error), "flushed epoch: created");
+    }
+    qcow2::open_options options = memory_options();
+    options.writable = true;
+    auto img = open_state(state, options, error);
+    if (!check(img != nullptr, "flushed epoch: opened: " + error)) return;
+    // The one discarded is not the file's last, which a flush would cut off and make durable.
+    check(img->write(0, pattern_bytes(1, 0, cluster)) && img->write(cluster, pattern_bytes(2, cluster, cluster)) &&
+              img->flush(), "flushed epoch: two clusters durably written");
+    check(img->discard(0, cluster), "flushed epoch: the first discarded");
+    qcow2::image::EPOCH epoch;
+    for (u32 round = 0; round < 2; ++round) { // the tables without the cluster, then its count
+        check(img->begin_epoch(epoch) == qcow2::image::ES_begun, "flushed epoch: a write-back begins");
+        for (u32 n = 0; n < qcow2::image::epoch_steps; ++n) check(img->write_epoch(epoch, n), "flushed epoch: writes");
+        check(img->finish_epoch(epoch, true) && img->settle_frees(), "flushed epoch: finishes");
+    }
+    check(img->begin_epoch(epoch) == qcow2::image::ES_nothing && img->flush(), "flushed epoch: nothing left, flushed");
+    opened_image o = open_memory(state->power_loss_none(), memory_options());
+    std::vector<u8> got(cluster), zero(cluster, 0);
+    check(o.img && o.img->read(0, got) && got == zero, "flushed epoch: the discard is durable");
+}
+
 // The front end's arrangement: one thread writes out epochs, another uses the disk, the lock in between.
 struct locked_file final : qcow2::file_io {
     explicit locked_file(std::shared_ptr<fault_state> state) : inner(std::move(state)) {}
@@ -1016,6 +1045,7 @@ int run_write(bool long_run) {
     targeted();
     failed_epoch();
     reused_cluster();
+    flushed_epoch();
     threaded_epochs();
     creating();
     const std::vector<BASE> all = bases();
