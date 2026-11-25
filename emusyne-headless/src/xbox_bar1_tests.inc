@@ -144,7 +144,7 @@ int bar1_payload(void *ptr) {
     config(0x2810,0xf0300000);config(0x2804,2);
     check(!cpu.host_mmu_mapping_flags[0x40000] && b.ram_backing_address(0xf0301000)==0xf0301000,"APU excludes a warm RAM alias");
     run(0x19000,0x40001100);
-    check(cpu.regs.EBX==0 && !(cpu.host_mmu_mapping_flags[0x40001]&1),"APU read faults through to registers");
+    check(cpu.regs.EBX==0x70000 && !(cpu.host_mmu_mapping_flags[0x40001]&1),"APU read faults through to registers");
     config(0x2804,0);run(0x19000);
     check(cpu.regs.EBX==get(0x300000) && (cpu.host_mmu_mapping_flags[0x40000]&1),"APU disable restores RAM alias");
     // A front-end input-SGE update is device DMA. It must invalidate compiled

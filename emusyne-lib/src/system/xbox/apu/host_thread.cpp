@@ -591,6 +591,7 @@ bool core::apu_store_async(u32 offset, u8 width, u32 value) {
         apu_kick();
         return true;
     }
+    if (offset == APU::reg::fe_control) value |= APU::FE::control_ones;
     // A driver halts the front end to edit the voice lists in RAM.
     if (offset == APU::reg::fe_control && (value & APU::reg::fe_method_mode) == APU::reg::fe_halted) {
         apu_sync_stores();

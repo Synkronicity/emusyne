@@ -15,13 +15,13 @@ int apu_test() {
     const auto clear_stop=[&]{b.stopped={};};
     pci(0x10,0xfe800000);
     b.read_memory(0xfe801100,4);check(b.stopped.valid,"PCI memory enable gates APU");clear_stop();
-    pci(4,2);check(b.read_memory(0xfe801100,4)==0 && b.read_memory(0xfe802000,4)==0 && !b.stopped.valid,"cold controls disabled");
+    pci(4,2);check(b.read_memory(0xfe801100,4)==0x70000 && b.read_memory(0xfe802000,4)==0 && !b.stopped.valid,"cold controls disabled");
     check(b.read_memory(0xfe801510,4)==0 && b.apu.boot_control_read,"explicit inactive boot-control profile");
     b.write_memory(0xfe801510,0,4);check(!b.stopped.valid,"inactive control remains inactive");
     b.write_memory(0xfe801510,1,4);check(!b.stopped.valid && b.read_memory(0xfe801510,4)==1,"observed bit0 control retained");
     b.write_memory(0xfe801510,2,4);check(b.stopped.valid && b.apu.control_1510==1,"unknown control bits reject before mutation");clear_stop();
-    b.write_memory(0xfe801100,0x80,4);check(b.apu.front_end.control==0x80 && b.read_memory(0xfe801100,4)==0x80,"front end halt state");
-    b.write_memory(0xfe801100,0x88,4);check(!b.stopped.valid && b.read_memory(0xfe801100,4)==0x88,"retail halted bit3 control retained");
+    b.write_memory(0xfe801100,0x80,4);check(b.apu.front_end.control==0x70080 && b.read_memory(0xfe801100,4)==0x70080,"front end halt state");
+    b.write_memory(0xfe801100,0x70088,4);check(!b.stopped.valid && b.apu.front_end.control==0x70088 && b.read_memory(0xfe801100,4)==0x70088,"retail halted bit3 control retained");
     b.write_memory(0xfe801004,0xafa,4);check(!b.stopped.valid && b.read_memory(0xfe801004,4)==0xafa,"retail interrupt mask retained");
     for(u32 offset:{0x1500u,0x1504u}) {
         b.write_memory(0xfe800000+offset,0,4);check(!b.stopped.valid && b.read_memory(0xfe800000+offset,4)==0,"clear-only trap force controls");
@@ -29,10 +29,10 @@ int apu_test() {
     }
     b.write_memory(0xfe801504,0x8000,4);
     check(!b.stopped.valid && b.read_memory(0xfe801504,4)==0x8000 && !b.apu.irq(),"idle-voice trap selection has no event without voice execution");
-    b.write_memory(0xfe801100,0,4);check(!b.apu.front_end.control,"front end resumes idle");
+    b.write_memory(0xfe801100,0,4);check(b.apu.front_end.control==0x70000,"front end resumes idle");
     b.write_memory(0xfe802000,8,4);check(b.stopped.valid && !b.apu.se_control,"unimplemented voice start is visible");clear_stop();
-    b.write_memory(0xfe801100,0xe0,4);check(!b.stopped.valid && b.apu.front_end.control==0xe0,"trap request retained");clear_stop();
-    b.write_memory(0xfe801100,0,4);check(!b.apu.front_end.control,"front end resumes after trap");
+    b.write_memory(0xfe801100,0xe0,4);check(!b.stopped.valid && b.apu.front_end.control==0x700e0,"trap request retained");clear_stop();
+    b.write_memory(0xfe801100,0,4);check(b.apu.front_end.control==0x70000,"front end resumes after trap");
     b.write_io(0xcf8,0x8000086c,4);b.write_io(0xcfc,5u<<12,4);
     // Inject a device event to test the interrupt equation, independently of
     // unimplemented voice/DSP event producers.
@@ -68,7 +68,7 @@ int apu_test() {
     b.write_memory(0xfe801100,0,4);
     b.read_memory(0xfe801101,4);check(b.stopped.valid,"unaligned control stops");clear_stop();
     b.read_memory(0xfe801104,4);check(b.stopped.valid,"register hole stops");clear_stop();
-    pci(0x10,0xfe700000);check(b.read_memory(0xfe701100,4)==0 && !b.stopped.valid,"relocated register decode");
+    pci(0x10,0xfe700000);check(b.read_memory(0xfe701100,4)==0x70000 && !b.stopped.valid,"relocated register decode");
     b.read_memory(0xfe801100,4);check(b.stopped.valid,"old BAR no longer decodes");clear_stop();
     pci(0x10,0xfe800000);
     // SRAM windows contain 24-bit words in aligned host DWORD slots. Program
@@ -142,7 +142,7 @@ int apu_test() {
     b.write_memory(0xfe802008,0x801,4);
     check(b.stopped.valid && b.read_memory(0xfe802008,4)==0x800,
           "running setup rewrite cannot change an unidentified field");clear_stop();
-    b.reset();check(!b.apu.front_end.control && !b.apu.se_control && !b.apu.interrupt_enable && !b.apu.interrupt_status && !b.apu_pci.command,"reset clears device and config state");
+    b.reset();check(b.apu.front_end.control==0x70000 && !b.apu.se_control && !b.apu.interrupt_enable && !b.apu.interrupt_status && !b.apu_pci.command,"reset clears device and config state");
     check(b.apu.gp.model==DSP56300::kind::general && b.apu.ep.model==DSP56300::kind::encoder,"cold reset retains DSP identity");
     check(!b.apu.setup_written && !b.apu.gp.program_revision && !b.apu.ep.program_revision && !b.apu.gp.program[0] && !b.apu.mix()[0] && !b.apu.voice_tables[0] && !b.apu.gp.scratch_table && !b.apu.ep.fifo_table && !b.apu.gp.fifos[0].current && !b.apu.ep.fifos[5].end,"board reset clears upload/setup state");
     pci(0x10,0xfe800000);pci(4,2);
@@ -201,7 +201,7 @@ int apu_test() {
     b.apu.ep.reset_control=3;write(0x5ff5c,1);
     check(b.stopped.valid && read(0x5ff5c)==0,"running EP rejects host register mutation");clear_stop();
     b.apu.ep.reset_control=1;
-    b.reset();check(!b.apu.front_end.count && b.apu.front_end.free_bytes()==128 && !b.apu.front_end.control,"board reset cancels pending front-end work");
+    b.reset();check(!b.apu.front_end.count && b.apu.front_end.free_bytes()==128 && b.apu.front_end.control==0x70000,"board reset cancels pending front-end work");
     check(!b.apu.gp.host_setup_written && !b.apu.ep.host_setup_written &&
           !b.apu.ep.encoder_host_5c_written && !b.apu.front_end.output_pages_written &&
           !b.apu.front_end.setup_1148_written,"cold reset clears provisional host/output setup");

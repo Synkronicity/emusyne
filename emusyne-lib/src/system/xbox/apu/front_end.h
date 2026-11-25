@@ -4,8 +4,10 @@
 #include <array>
 
 namespace XBOX::APU::FE {
+// FECTL bits 18:16 read as ones on a console, whatever is written to them.
+inline constexpr u32 control_ones = 0x70000;
 struct core {
-    u32 control{}, notify_address{}, decoded_method{}, decoded_parameter{};
+    u32 control{control_ones}, notify_address{}, decoded_method{}, decoded_parameter{};
     // Front-end interrupt sources, MCPX interrupt status bits: the trap/halt latch, the frame-end
     // notify and the voice-end notify.
     static constexpr u32 trap_interrupt = 0x10, frame_end_interrupt = 0x20, voice_end_interrupt = 0x40;

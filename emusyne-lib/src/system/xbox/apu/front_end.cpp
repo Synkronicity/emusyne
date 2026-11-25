@@ -6,8 +6,8 @@ namespace XBOX::APU::FE {
 bool core::write_control(u32 value) {
     // Method-mode free/halted/trapped, the trap reason field, the low
     // enable/configuration bits and bit12 are the documented FECTL surface.
-    if (value & ~0x1fefu) return false;
-    __atomic_store_n(&control, value, __ATOMIC_RELEASE);
+    if (value & ~(0x1fefu | control_ones)) return false;
+    __atomic_store_n(&control, value | control_ones, __ATOMIC_RELEASE);
     return true;
 }
 
