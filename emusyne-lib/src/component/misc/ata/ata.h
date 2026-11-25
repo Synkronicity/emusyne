@@ -6,6 +6,7 @@
 #include <vector>
 #include "helpers/int.h"
 #include "component/scsi/scsi_device.h"
+#include "helpers/disc_reader.h"
 #include "helpers/resident_disk.h"
 #include "component/misc/ata/ata_timing.h"
 
@@ -28,6 +29,15 @@ struct core {
     std::vector<u8> dma_data;
     void finish_dma();
     storage::resident_disk *resident{};
+
+    // A read or a flush the host has not finished: the drive is busy until take_late finds it over.
+    enum class late_kinds : u8 { none, read, flush };
+    late_kinds late{late_kinds::none};
+    disc_answers (*start_at)(void *context, u64 offset, u8 *out, u64 bytes){};
+    disc_answers (*take_at)(void *context, u8 *out, u64 bytes){};
+    bool take_late();
+    void finish_read(disc_answers answer);
+    void finish_flush(disc_answers answer);
 
     u8 *image{};
     u64 image_size{};
@@ -73,7 +83,7 @@ struct core {
         writing = false; irq = false; irq_taken = false; pending_next = false;
         media_timing.reset((resident ? resident->size() : image_size) / 512);
         srst_held = post_reset = false;
-        dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0;
+        dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0; late = late_kinds::none;
         pkt_data.clear(); pkt_pos = pkt_chunk_end = 0; cdb_phase = false; cdb_pos = 0;
         if (cd_present()) atapi_signature(); // a reset leaves an ATAPI device showing its signature
     }

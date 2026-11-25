@@ -135,6 +135,22 @@ void core::ide_transfer() {
     update_ide_irq();
 }
 
+void core::watch_late_disk() {
+    late_disk_at = now() + late_disk_ticks;
+    schedule_deadline(late_disk_at);
+}
+
+void core::poll_late_disk() {
+    late_disk_at = 0;
+    if (ata.drives[0].late == ATA::core::late_kinds::none) return;
+    if (!ata.drives[0].take_late()) {
+        watch_late_disk();
+        return;
+    }
+    ide_transfer();
+    update_ide_irq();
+}
+
 u64 core::ide_service_ticks(const ATA::core &drive, size_t first, size_t bytes) {
     // No drive moves the data faster than the bus at its transfer mode.
     if (drive_timing_mode != drive_timing::realistic)

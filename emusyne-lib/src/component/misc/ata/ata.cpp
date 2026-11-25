@@ -59,7 +59,7 @@ void core::write_devctl(u8 val) {
     if (srst && !srst_held) {
         // Reset asserted: the drive goes busy and abandons whatever it was doing.
         srst_held = true;
-        dma_pending = false; dma_position = 0; dma_data.clear();
+        dma_pending = false; dma_position = 0; dma_data.clear(); late = late_kinds::none;
         status = 0x80; // BSY
         buf_pos = buf_len = xfer_left = xfer_total = xfer_index = 0;
         writing = false;
@@ -81,7 +81,7 @@ void core::soft_reset() {
 #if defined(PC_IRQ_CENSUS)
     ++stat_soft_resets;
 #endif
-    dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0;
+    dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0; late = late_kinds::none;
     status = 0x50; // DRDY | DSC
     error = 0x01; // "device passed"
     pkt_data.clear();
@@ -253,7 +253,7 @@ void core::write_reg(u8 idx, u8 val) {
         case 7: { // command
             post_reset = false;
             irq = irq_taken = false;
-            dma_pending = false; dma_position = 0; dma_data.clear();
+            dma_pending = false; dma_position = 0; dma_data.clear(); late = late_kinds::none;
             writing = pending_next = false; buf_pos = buf_len = xfer_left = xfer_total = xfer_index = 0;
             pkt_data.clear(); pkt_pos = pkt_chunk_end = cdb_pos = 0; cdb_phase = false;
             error = 0;
@@ -311,7 +311,9 @@ void core::write_reg(u8 idx, u8 val) {
                         if (resident) {
                             if (!resident->read(offset, dma_data)) { status = 0x51; error = 0x40; set_irq(); return; }
                         } else if (read_at) {
-                            if (!read_at(io_context, offset, dma_data.data(), dma_data.size())) { status = 0x51; error = 0x40; set_irq(); return; }
+                            finish_read(start_at ? start_at(io_context, offset, dma_data.data(), dma_data.size()) :
+                                        read_at(io_context, offset, dma_data.data(), dma_data.size()) ? DA_done : DA_failed);
+                            return;
                         } else std::memcpy(dma_data.data(), image + offset, dma_data.size());
                     }
                     dma_pending = true; status = 0x58; return;
@@ -357,8 +359,8 @@ void core::write_reg(u8 idx, u8 val) {
                     return;
                 }
                 case 0xE7: // FLUSH CACHE
-                    if (!flush_at || !flush_at(io_context)) { status = 0x51; error = 0x04; set_irq(); return; }
-                    status = 0x50; set_irq();
+                    if (!flush_at) { status = 0x51; error = 0x04; set_irq(); return; }
+                    finish_flush(start_at ? start_at(io_context, 0, nullptr, 0) : flush_at(io_context) ? DA_done : DA_failed);
                     return;
                 case 0x91: // INIT DEVICE PARAMETERS: heads (drvhead&0xF)+1, spt (sec_count)
                     heads = (drvhead & 0x0F) + 1;
@@ -377,6 +379,40 @@ void core::write_reg(u8 idx, u8 val) {
         }
         default: return;
     }
+}
+
+void core::finish_read(disc_answers answer) {
+    late = answer == DA_started ? late_kinds::read : late_kinds::none;
+    if (answer == DA_started) {
+        status = 0xD0; // BSY | DRDY | DSC
+        return;
+    }
+    if (answer == DA_failed) {
+        status = 0x51; error = 0x40; set_irq();
+        return;
+    }
+    dma_pending = true; status = 0x58;
+}
+
+void core::finish_flush(disc_answers answer) {
+    late = answer == DA_started ? late_kinds::flush : late_kinds::none;
+    if (answer == DA_started) {
+        status = 0xD0;
+        return;
+    }
+    status = answer == DA_failed ? 0x51 : 0x50;
+    if (answer == DA_failed) error = 0x04;
+    set_irq();
+}
+
+bool core::take_late() {
+    if (late == late_kinds::none) return false;
+    const bool read = late == late_kinds::read;
+    const disc_answers answer = take_at(io_context, read ? dma_data.data() : nullptr, read ? dma_data.size() : 0);
+    if (answer == DA_started) return false;
+    if (read) finish_read(answer);
+    else finish_flush(answer);
+    return true;
 }
 
 void core::finish_dma() {

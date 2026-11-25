@@ -360,6 +360,11 @@ struct core final : jsm_system {
     static constexpr u64 ide_done_ticks = timing_hz / 100'000;
     u64 ide_done_at{};
     u64 ide_done_cpu{};
+    // While the host has not finished a disk request.
+    static constexpr u64 late_disk_ticks = timing_hz / 10'000;
+    u64 late_disk_at{};
+    void watch_late_disk();
+    void poll_late_disk();
     ATA::disk_timing hdd_timing{0, ATA::disk_5400rpm};
     ATA::optical_timing dvd_timing;
     u64 ide_service_ticks(const ATA::core &drive, size_t first, size_t bytes);

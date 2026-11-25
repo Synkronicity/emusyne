@@ -389,6 +389,7 @@ constexpr auto write_back_longest = std::chrono::seconds(5);
 constexpr u64 queue_bytes_limit = static_cast<u64>(64) << 20;
 constexpr u64 queue_writes_limit = 4096;
 constexpr auto queue_retry = std::chrono::seconds(1);
+constexpr auto late_soon = std::chrono::microseconds(100);
 constexpr u64 copy_step = 4;      // blocks
 constexpr u64 copy_window = 128; // blocks
 // The load waits this long after the machine last used the image: on a slow drive it would slow the game.
@@ -440,7 +441,19 @@ struct qcow2_disk {
     std::thread loader;
     std::atomic<u32> machine_uses{};
     std::atomic<i64> machine_used_at{};
+    // The request the machine does not wait for, on a thread of its own.
+    struct LATE {
+        u64 offset{};
+        std::vector<u8> bytes;
+        bool asked{}, over{}, ok{};
+    };
+    LATE late;
+    bool late_stop{};
+    std::mutex late_lock;
+    std::condition_variable late_ask, late_over;
+    std::thread late_worker;
     ~qcow2_disk() {
+        stop_late();
         stop_copy();
         stop_pusher();
         if (writer.joinable()) {
@@ -819,6 +832,57 @@ struct qcow2_disk {
         }
         return true;
     }
+    void start_late() {
+        late_worker = std::thread([this] {
+            std::unique_lock<std::mutex> hold(late_lock);
+            while (true) {
+                late_ask.wait(hold, [this] { return late_stop || (late.asked && !late.over); });
+                if (late_stop) return;
+                hold.unlock();
+                const bool ok = late.bytes.empty() ? flush() : read(late.offset, late.bytes.data(), late.bytes.size());
+                hold.lock();
+                late.ok = ok;
+                late.over = true;
+                late_over.notify_all();
+            }
+        });
+    }
+    void stop_late() {
+        if (!late_worker.joinable()) return;
+        {
+            const std::lock_guard<std::mutex> hold(late_lock);
+            late_stop = true;
+        }
+        late_ask.notify_all();
+        late_worker.join();
+    }
+    // What is over in a moment is answered at once. One that was dropped ends first.
+    disc_answers start(u64 offset, u8 *out, u64 bytes) {
+        if (offset > size || bytes > size - offset) return DA_failed;
+        if (!late_worker.joinable()) return (bytes ? read(offset, out, bytes) : flush()) ? DA_done : DA_failed;
+        std::vector<queued_write> writes;
+        if (bytes && read_copy(offset, out, bytes, writes)) return DA_done;
+        std::unique_lock<std::mutex> hold(late_lock);
+        late_over.wait(hold, [this] { return !late.asked || late.over; });
+        late.offset = offset;
+        late.bytes.resize(static_cast<size_t>(bytes));
+        late.asked = true;
+        late.over = false;
+        late_ask.notify_all();
+        if (!late_over.wait_for(hold, late_soon, [this] { return late.over; })) return DA_started;
+        return late_answer(out, bytes);
+    }
+    disc_answers take(u8 *out, u64 bytes) {
+        const std::lock_guard<std::mutex> hold(late_lock);
+        return late.over ? late_answer(out, bytes) : DA_started;
+    }
+    // With `late_lock` held.
+    disc_answers late_answer(u8 *out, u64 bytes) {
+        late.asked = false;
+        if (!late.ok || bytes != late.bytes.size()) return DA_failed;
+        if (bytes) std::memcpy(out, late.bytes.data(), static_cast<size_t>(bytes));
+        return DA_done;
+    }
     bool flush() {
         if (!drain()) return false;
         begin_use();
@@ -857,6 +921,10 @@ bool qcow2_read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
 bool qcow2_write_bytes(void *ctx, u64 offset, const u8 *in, u64 bytes) {
     return static_cast<qcow2_disk *>(ctx)->write(offset, in, bytes);
 }
+disc_answers qcow2_start(void *ctx, u64 offset, u8 *out, u64 bytes) {
+    return static_cast<qcow2_disk *>(ctx)->start(offset, out, bytes);
+}
+disc_answers qcow2_take(void *ctx, u8 *out, u64 bytes) { return static_cast<qcow2_disk *>(ctx)->take(out, bytes); }
 bool qcow2_flush(void *ctx) { return static_cast<qcow2_disk *>(ctx)->flush(); }
 bool qcow2_discard(void *ctx, u64 offset, u64 bytes) { return static_cast<qcow2_disk *>(ctx)->discard(offset, bytes); }
 std::string size_text(u64 bytes) {
@@ -920,6 +988,7 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
         disk->start_writer();
         disk->start_pusher();
         disk->start_copy();
+        disk->start_late();
         bool created = false;
         std::string why;
         disk->nvram = qcow2_host::map_nvram(path, created, why);
@@ -944,6 +1013,8 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
     mfs->disc_rd.read_bytes = &qcow2_read_bytes;
     mfs->disc_rd.write_bytes = &qcow2_write_bytes;
     mfs->disc_rd.flush = &qcow2_flush;
+    mfs->disc_rd.start = &qcow2_start;
+    mfs->disc_rd.take = &qcow2_take;
     mfs->disc_rd.discard = &qcow2_discard;
     mfs->disc_rd.bytes = disk->size;
     mfs->disc_source = disk;

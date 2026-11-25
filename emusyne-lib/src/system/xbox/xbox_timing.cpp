@@ -12,6 +12,7 @@ u64 core::device_deadline() const {
     u64 due = std::numeric_limits<i64>::max();
     if (smbus.io.pending) due = std::min(due, static_cast<u64>(smbus.io.due));
     if (ide_done_at) due = std::min(due, ide_done_at);
+    if (late_disk_at) due = std::min(due, late_disk_at);
     if (smbus.smc.boot == SMC::core::boot_state::challenge) due = std::min(due, static_cast<u64>(smbus.smc.challenge_due));
     for (const u64 device_due : {rtc.deadline(), pit.deadline(), acpi.deadline(), gpu_deadline(), apu_deadline(),
                           aci_deadline(), usb_deadline()}) due = std::min(due, device_due);
@@ -50,6 +51,7 @@ void core::advance_devices_to(u64 now) {
         }
     }
     if (stopped.valid) return;
+    if (late_disk_at && now >= late_disk_at) poll_late_disk();
     if (ide_done_at && now >= ide_done_at) {
         const u64 had = dynamic.enabled ? cpu_time_now() : 0;
         if (dynamic.enabled && had < ide_done_cpu) {
