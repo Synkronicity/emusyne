@@ -291,7 +291,7 @@ void main() {
     nvxx_specialized(state, base, at);
     return;
 #endif
-#ifndef NVXX_BACK_FACES
+#ifndef NVXX_FIXED_GENERAL
     if (vertex_states[state].control.x != 0u) {
         nvxx_program(state, base, lane, at);
         return;

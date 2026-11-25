@@ -12,6 +12,7 @@
 
 #include "component/gpu/nvxx/pgraph/fixed_function.h"
 #include "component/gpu/nvxx/pgraph/vsh.h"
+#include "helpers/report_unmodelled.h"
 #include "render/vk_context.h"
 #include "vma/vk_mem_alloc.h"
 
@@ -43,6 +44,7 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
     output.specular = vsh.o[back ? 8 : 4]; output.fog = NVxx::fog_register(*draw.fixed_function, vsh.o[5][0]);
     for (auto *colour : {&output.diffuse, &output.specular})
         for (f32 &c : *colour) c = std::isnan(c) ? 1.f : std::clamp(c, 0.f, 1.f);
+    output.specular = NVxx::specular_register(*draw.fixed_function, output.specular);
     for (u32 stage = 0; stage < 4; ++stage) output.tex[stage] = vsh.o[9 + stage];
     return output;
 }
@@ -58,11 +60,20 @@ void NVxx_renderer::vertex_batch::clear() {
     setups.clear(); odd_setups.clear(); program_at.clear(); constants_at.clear(); fixed_at.clear();
     fog_groups.clear(); back_programs.clear(); fixed_back_at.clear(); fixed_carrying.clear(); carried.clear();
     fog_seen = 0;
-    back_chunks.clear();
+    general_chunks.clear();
 }
 
-// The fields the XF encoding spreads over an instruction's dwords 1-3.
-NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::program_words &words, u32 start) {
+// The fields the XF encoding spreads over an instruction's dwords 1-3. The components of oD1 (output 4, alpha in bit
+// 0) that the specular state leaves out of v1 are not written.
+NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::program_words &words, u32 start, specular_kind specular) {
+    static constexpr auto kept = [] {
+        std::array<std::array<u8, 16>, 3> masks{};
+        for (auto &outputs : masks) outputs.fill(0xf);
+        masks[static_cast<u32>(specular_kind::opaque)][4] = 0xe;
+        masks[static_cast<u32>(specular_kind::black)][4] = 0;
+        return masks;
+    }();
+    const auto &components = kept[static_cast<u32>(specular)];
     std::array<std::array<u32, 4>, static_cast<size_t>(NVxx::VSH::program_slots) * 2> decoded;
     auto *op = decoded.data();
     u32 x_written = 0; // the output registers whose x it writes
@@ -78,7 +89,7 @@ NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::pro
             return mux | reg << 2 | swizzle << 6 | negate << 14;
         };
         const u32 out_mac = (d3 >> 24) & 0xf, out_r = (d3 >> 20) & 0xf, out_ilu = (d3 >> 16) & 0xf;
-        const u32 out_o = (d3 >> 12) & 0xf, out_address = (d3 >> 3) & 0xff;
+        const u32 out_address = (d3 >> 3) & 0xff, out_o = (d3 >> 12) & components[out_address & 0xf];
         // With both units at work the ILU writes r1.
         const u32 ilu_r = mac != 0 ? 1 : out_r;
         op[0] = {mac | ilu << 4 | ((d3 >> 1) & 1) << 7 | ((d3 >> 2) & 1) << 8 | ((d3 >> 11) & 1) << 9,
@@ -97,16 +108,18 @@ NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::pro
 }
 
 // The program as the back faces' vertices run it, its back colours, oB0 and oB1, for oD0 and oD1.
-std::pair<u32, u32> NVxx_renderer::back_program(std::pair<u32, u32> front) {
+std::pair<u32, u32> NVxx_renderer::back_program(std::pair<u32, u32> front, specular_kind specular) {
     const auto [found, added] = batch.back_programs.try_emplace(front.first, static_cast<u32>(batch.programs.size()));
     if (!added) return {found->second, front.second};
     for (u32 i = 0; i < front.second * 2; ++i) batch.programs.push_back(std::array(batch.programs[front.first + i]));
     for (u32 i = 0; i < front.second; ++i) {
         if (!(batch.programs[found->second + i * 2][0] & 0x200)) continue;
         u32 &target = batch.programs[found->second + i * 2 + 1][1];
-        const u32 output = target >> 20;
-        if (output == 3 || output == 4) target &= ~(0xfu << 16);
-        else if (output == 7 || output == 8) target -= 4u << 20;
+        u32 output = target >> 20, components = target >> 16 & 0xf;
+        if (output == 3 || output == 4) components = 0;
+        else if (output == 7 || output == 8) output -= 4;
+        if (output == 4 && specular != specular_kind::kept) components &= specular == specular_kind::black ? 0u : 0xeu;
+        target = (target & 0xffff) | components << 16 | output << 20;
     }
     return {found->second, front.second};
 }
@@ -152,11 +165,12 @@ NVxx_renderer::fixed_state_gpu NVxx_renderer::fixed_to_gpu(const NVxx::fixed_fun
         rows[7] = row4(light.attenuation, 0);
     }
     out.control = {state.enabled_lights, state.light_model, state.color_material,
-                   (state.lighting ? 1u : 0u) | (state.normalize ? 2u : 0u) | (state.separate_specular ? 4u : 0u) |
-                       (state.skin_mode << 8)};
+                   (state.lighting ? 1u : 0u) | (state.normalize ? 2u : 0u) |
+                       (state.specular && (state.light_model & 1) ? 4u : 0u) | (back ? 8u : 0u) |
+                       (state.specular ? 16u : 0u) | (state.skin_mode << 8)};
     out.scene = row4(state.scene, state.alpha);
     out.factor = row4(state.factor, NVxx::shininess_exponent(state));
-    const bool local_viewer = ((state.light_model >> 16) & 3) == 3;
+    const bool local_viewer = state.light_model & 0x10000;
     const f32 eye_w = state.eye[3];
     out.eye = eye_w != 0.0f ? std::array<f32, 4>{state.eye[0] / eye_w, state.eye[1] / eye_w, state.eye[2] / eye_w, 0}
                             : std::array<f32, 4>{};
@@ -438,14 +452,18 @@ void NVxx_renderer::add_odd_vertices(const NVxx::graphics::draw_capture_t &draw,
     auto found = batch.odd_setups.find(key);
     if (found == batch.odd_setups.end()) {
         const odd_setup made = make_setup(draw, key);
-        if (!made.carries_fog && !made.two_side) return add_vertices(draw, prepared, state, batch.setups.emplace(key, made).first->second);
+        if (!made.odd()) return add_vertices(draw, prepared, state, batch.setups.emplace(key, made).first->second);
         found = batch.odd_setups.emplace(key, made).first;
     }
     const odd_setup &odd = found->second;
     vertex_setup setup = odd;
     if (odd.carries_fog) setup.fixed = fixed_with_fog(*draw.fixed_function, odd.fixed);
+    if (odd.hides_specular) {
+        state.slot[4] = -1;
+        state.constant_attribute[4] = {0, 0, 0, 1};
+    }
     add_vertices(draw, prepared, state, setup);
-    if (odd.two_side && prepared.assembly == topology::triangles && shows_back(draw)) add_back_faces(draw, prepared);
+    if (odd.two_side && prepared.assembly == topology::triangles && shows_back(draw)) add_back_faces(draw, prepared, odd.specular);
 }
 
 NVxx_renderer::odd_setup NVxx_renderer::make_setup(const NVxx::graphics::draw_capture_t &draw, const setup_key &key) {
@@ -456,12 +474,20 @@ NVxx_renderer::odd_setup NVxx_renderer::make_setup(const NVxx::graphics::draw_ca
     if (added) batch.fixed.push_back(fixed_to_gpu(fixed));
     setup.fixed = found->second;
     setup.two_side = fixed.two_side;
+    setup.specular = !fixed.specular ? specular_kind::black : fixed.light_model & 0x20000 ? specular_kind::kept : specular_kind::opaque;
     if (!key.program) {
-        setup.group = &batch.grouping[{~0u, 0}];
+        // Black: the fog or a tracked material may take the vertex's color still. Else it is all the specular color
+        // there is unlit, and lit gives it its alpha.
+        const bool reads = (fixed.fog_enable && fixed.fog_coord == 0) || (fixed.lighting && (fixed.color_material >> 1 & ~fixed.color_material & 0x55));
+        const bool general = setup.specular == specular_kind::black ? reads : (setup.specular == specular_kind::opaque) != fixed.lighting;
+        setup.hides_specular = setup.specular == specular_kind::black && !general;
+        setup.group = general ? &batch.general_chunks : &batch.grouping[{~0u, 0}];
         return setup;
     }
-    auto [known, fresh] = batch.program_at.try_emplace({key.program, key.start});
-    if (fresh) known->second = decode_program(*draw.program, key.start);
+    // On a console the colors that leave a program are then the lighting's, not oD0 and oD1.
+    if (fixed.lighting) report_unmodelled("NVxx renderer", "lighting of a vertex program's vertices (LIGHTING_ENABLE)");
+    auto [known, fresh] = batch.program_at.try_emplace({key.program, key.start | static_cast<u32>(setup.specular) << 8});
+    if (fresh) known->second = decode_program(*draw.program, key.start, setup.specular);
     const vertex_program &program = known->second;
     setup.program = program.first;
     setup.instructions = program.count;
@@ -472,20 +498,20 @@ NVxx_renderer::odd_setup NVxx_renderer::make_setup(const NVxx::graphics::draw_ca
 }
 
 // The draw's vertices again with back colours, after its own.
-void NVxx_renderer::add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared) {
+void NVxx_renderer::add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, specular_kind specular) {
     const auto &inputs = draw.input_provider ? *draw.input_provider : draw;
     const vertex_state_gpu front = batch.states[prepared.vertex_state];
     const bool raw = inputs.raw_portion != ~0u, runs_program = draw.execution_mode != 0;
     std::pair<u32, u32> program{};
     u32 fixed = front.control[3];
     if (runs_program) {
-        program = back_program({front.control[1], front.record[3]});
+        program = back_program({front.control[1], front.record[3]}, specular);
     } else {
         const auto [found, added] = batch.fixed_back_at.try_emplace(draw.fixed_function.get(), static_cast<u32>(batch.fixed.size()));
         if (added) batch.fixed.push_back(fixed_to_gpu(*draw.fixed_function, true));
         fixed = found->second;
     }
-    auto &group = runs_program ? batch.grouping[program] : batch.back_chunks;
+    auto &group = runs_program ? batch.grouping[program] : batch.general_chunks;
     const auto add = [&](u32 of, u32 records, u32 to) {
         vertex_state_gpu state = batch.states[of];
         state.control[1] = program.first;
@@ -627,7 +653,7 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
         pack(first, static_cast<u32>(chunks.size()));
     }
     if (!workgroups.empty()) batch.dispatches.push_back({transform_pipeline, 0, static_cast<u32>(workgroups.size())});
-    if (!batch.back_chunks.empty()) specialized_groups.emplace_back(back_transform(), &batch.back_chunks);
+    if (!batch.general_chunks.empty()) specialized_groups.emplace_back(general_transform(), &batch.general_chunks);
     for (const auto &[pipeline, chunks] : specialized_groups) {
         const u32 first = static_cast<u32>(batch.chunks.size()), before = static_cast<u32>(workgroups.size());
         batch.chunks.insert(batch.chunks.end(), chunks->begin(), chunks->end());

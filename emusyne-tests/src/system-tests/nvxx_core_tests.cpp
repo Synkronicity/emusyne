@@ -646,7 +646,35 @@ void fixed_function() {
             "ff", "composite, then the viewport offset in x, y and z");
     require(near(v.diffuse[0], 0.9f) && near(v.diffuse[1], 0.65f) && near(v.diffuse[2], 0.4f) && near(v.diffuse[3], 0.5f),
             "ff", "facing the light: scene + ambient + diffuse + highlight, material alpha");
-    require(v.specular[0] == 0 && v.specular[1] == 0 && v.specular[2] == 0, "ff", "no separate specular");
+    require(v.specular == std::array<float, 4>{0, 0, 0, 1}, "ff", "specular off: black, alpha 1");
+    // SPECULAR_ENABLE and LIGHT_CONTROL as a console answers them: enabled alone the highlight joins the
+    // diffuse colour and the specular one is the vertex's; separate too, it is the highlight; its alpha is the
+    // vertex's with bit 17, else 1.
+    attributes[4] = {0.5f, 0.25f, 0.125f, 0.2f};
+    send_word(0x03b8, 1);
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(near(v.diffuse[0], 0.9f) && v.specular == std::array<float, 4>{0.5f, 0.25f, 0.125f, 1}, "ff", "specular on, not separate");
+    send_word(0x0294, 0x20001);
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(near(v.diffuse[0], 0.65f) && near(v.specular[0], 0.25f) && near(v.specular[2], 0.25f) && v.specular[3] == 0.2f, "ff", "specular on and separate, with its alpha");
+    send_word(0x0314, 0);
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(v.diffuse == attributes[3] && v.specular == attributes[4], "ff", "unlit: the vertex's colours");
+    send_word(0x0294, 0);
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(v.specular == std::array<float, 4>{0.5f, 0.25f, 0.125f, 1}, "ff", "unlit, the specular alpha 1 without bit 17");
+    send_word(0x03b8, 0);
+    v = NVxx::run_fixed_function(state, constants, attributes);
+    require(v.specular == std::array<float, 4>{0, 0, 0, 1}, "ff", "unlit with specular off");
+    require(NVxx::specular_register(state, {1, 1, 1, 0.5f}) == std::array<float, 4>{0, 0, 0, 1}, "ff", "a program's specular off");
+    state.specular = true;
+    require(NVxx::specular_register(state, {1, 1, 1, 0.5f}) == std::array<float, 4>{1, 1, 1, 1}, "ff", "a program's specular alpha without bit 17");
+    state.light_model = 0x20000;
+    require(NVxx::specular_register(state, {1, 1, 1, 0.5f}) == std::array<float, 4>{1, 1, 1, 0.5f}, "ff", "a program's specular alpha with bit 17");
+    state.specular = false;
+    state.light_model = 0;
+    send_word(0x0314, 1);
+    attributes[4] = {0, 0, 0, 1};
     require(near(v.fog[0], 64 / 255.f) && near(v.fog[1], 128 / 255.f) && near(v.fog[2], 1) && v.fog[3] == 1,
             "ff", "fog off: the fog colour with factor 1");
     attributes[2] = {0, 0, -1, 1};
@@ -664,7 +692,7 @@ void fixed_function() {
     attributes[7] = {0.25f, 0.5f, 0.75f, 1};
     attributes[8] = {0.5f, 0.25f, 0, 1};
     v = NVxx::run_fixed_function(state, constants, attributes, true);
-    require(v.diffuse == attributes[7] && v.specular == attributes[8], "ff", "unlit: the vertex's back colours");
+    require(v.diffuse == std::array<float, 4>{0, 0, 0, 1} && v.specular == v.diffuse, "ff", "unlit back faces are black");
     send_word(0x0314, 1);
 
     // Texgen on stage 0: S object-linear (x + 0.5), T eye-linear (y), then a matrix swapping them.

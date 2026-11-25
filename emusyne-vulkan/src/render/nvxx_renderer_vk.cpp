@@ -64,8 +64,8 @@ const u32 nvxx_reads_smooth_depth_fragment_spv[] = {
 const u32 nvxx_transform_spv[] = {
 #include "nvxx_transform.comp.spv.inc"
 };
-const u32 nvxx_transform_back_spv[] = {
-#include "nvxx_transform_back.comp.spv.inc"
+const u32 nvxx_transform_general_spv[] = {
+#include "nvxx_transform_general.comp.spv.inc"
 };
 const u32 nvxx_raw_spv[] = {
 #include "nvxx_raw.comp.spv.inc"
@@ -462,7 +462,7 @@ u64 shader_hash() {
     add(nvxx_reads_smooth_fragment_spv, sizeof nvxx_reads_smooth_fragment_spv);
     add(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
     add(nvxx_transform_spv, sizeof nvxx_transform_spv);
-    add(nvxx_transform_back_spv, sizeof nvxx_transform_back_spv);
+    add(nvxx_transform_general_spv, sizeof nvxx_transform_general_spv);
     add(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
     add(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
     add(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
@@ -1511,11 +1511,11 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
     }
 }
 
-// The fixed function's vertices again for the back faces, whose draws are few.
-VkPipeline NVxx_renderer::back_transform() {
-    if (!back_transform_shader && (back_transform_shader = load_shader(nvxx_transform_back_spv, sizeof nvxx_transform_back_spv)))
-        back_transform_pipeline = build_transform(nullptr, back_transform_shader);
-    return back_transform_pipeline ? back_transform_pipeline : transform_pipeline;
+// The fixed function's back faces and rarer specular states, whose draws are few.
+VkPipeline NVxx_renderer::general_transform() {
+    if (!general_transform_shader && (general_transform_shader = load_shader(nvxx_transform_general_spv, sizeof nvxx_transform_general_spv)))
+        general_transform_pipeline = build_transform(nullptr, general_transform_shader);
+    return general_transform_pipeline ? general_transform_pipeline : transform_pipeline;
 }
 
 VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module) {
@@ -3219,10 +3219,10 @@ void NVxx_renderer::teardown() {
     if (overlay_shader) vkDestroyShaderModule(ctx->device, overlay_shader, nullptr);
     if (overlay_pool) vkDestroyDescriptorPool(ctx->device, overlay_pool, nullptr);
     if (transform_pipeline) vkDestroyPipeline(ctx->device, transform_pipeline, nullptr);
-    if (back_transform_pipeline) vkDestroyPipeline(ctx->device, back_transform_pipeline, nullptr);
+    if (general_transform_pipeline) vkDestroyPipeline(ctx->device, general_transform_pipeline, nullptr);
     if (transform_layout) vkDestroyPipelineLayout(ctx->device, transform_layout, nullptr);
     if (transform_shader) vkDestroyShaderModule(ctx->device, transform_shader, nullptr);
-    if (back_transform_shader) vkDestroyShaderModule(ctx->device, back_transform_shader, nullptr);
+    if (general_transform_shader) vkDestroyShaderModule(ctx->device, general_transform_shader, nullptr);
     for (const VkShaderModule module : transform_specialized_shaders)
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
     if (vertex_layout) vkDestroyDescriptorSetLayout(ctx->device, vertex_layout, nullptr);

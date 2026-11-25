@@ -143,14 +143,14 @@ foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_smooth;-DNV
             COMMENT "glslc nvxx.frag (${_name}) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
-# The NVxx transform pass again for the fixed function's back faces' vertices.
-set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_back.comp.spv.inc")
+# The NVxx transform pass again for the fixed function's back faces and rarer specular states.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_general.comp.spv.inc")
 add_custom_command(OUTPUT "${_out}"
-        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_BACK_FACES=1
+        COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_FIXED_GENERAL=1
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
-        COMMENT "glslc nvxx_transform.comp (back faces) -> SPIR-V" VERBATIM)
+        COMMENT "glslc nvxx_transform.comp (fixed function, general) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # The NVxx transform pass again specialized for one vertex program (its instructions as constants,
 # unrolled): modules of their own, so the interpreter's pipeline stays quick to build, one for each

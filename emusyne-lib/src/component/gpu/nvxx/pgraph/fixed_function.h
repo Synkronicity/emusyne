@@ -20,10 +20,10 @@ struct fixed_function_state {
     };
     std::array<light, 8> lights{};
     u32 enabled_lights{}; // 3BCh: two bits per light; 1 infinite, 2 local, 3 spot
-    u32 light_model{}; // 294h: bits 17:16 = 3 for a local viewer
+    u32 light_model{}; // 294h: bit 0 separate specular, 16 local viewer, 17 the specular colour's own alpha
     u32 color_material{}; // 298h: emission, ambient, diffuse, specular front then back, two
                            // bits each; 1 tracks the vertex diffuse colour, 2 its specular
-    bool lighting{}, normalize{}, separate_specular{}, two_side{};
+    bool lighting{}, normalize{}, specular{}, two_side{}; // 314h, 3A4h, 3B8h, 17C4h
     // Emission plus scene ambient times material ambient; what scales a tracked vertex colour
     // into it; and the lit alpha (the material's diffuse alpha).
     std::array<f32, 3> scene{}, back_scene{}; // A10h, 17A0h
@@ -49,6 +49,10 @@ f32 spot_exponent(const fixed_function_state::light &light);
 // a vertex program gives it in oFog.x.
 std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance);
 
+// The specular colour, v1, as it leaves either vertex pipeline: SPECULAR_ENABLE off makes it black with alpha 1,
+// whatever a program wrote to oD1, and on, its alpha is 1 too unless LIGHT_CONTROL keeps it.
+std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular);
+
 bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter);
 
 struct fixed_function_vertex {
@@ -56,7 +60,8 @@ struct fixed_function_vertex {
     std::array<std::array<f32, 4>, 4> tex{};
 };
 // With two_side, back faces take back colours: lit along the turned normal with the back materials,
-// scene and shininess, and the vertex's back diffuse and specular (attributes 7 and 8) for its colours.
+// scene and shininess, and the vertex's back diffuse and specular (attributes 7 and 8) for its colours;
+// unlit, black.
 fixed_function_state back_side(const fixed_function_state &state);
 fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                                          const std::array<u32, 192 * 4> &constants,

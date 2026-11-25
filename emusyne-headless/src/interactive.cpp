@@ -85,7 +85,7 @@ struct gf3_texture_census {
             printf("DESC   ff lighting=%u lights=%08x model=%08x colmat=%08x normalize=%u sep_spec=%u two_side=%u "
                    "scene=(%g %g %g) factor=(%g %g %g) alpha=%g shin=(%g %g %g %g %g %g)\n",
                    ff.lighting, ff.enabled_lights, ff.light_model, ff.color_material, ff.normalize,
-                   ff.separate_specular, ff.two_side, ff.scene[0], ff.scene[1], ff.scene[2], ff.factor[0],
+                   ff.specular, ff.two_side, ff.scene[0], ff.scene[1], ff.scene[2], ff.factor[0],
                    ff.factor[1], ff.factor[2], ff.alpha, ff.shininess[0], ff.shininess[1], ff.shininess[2],
                    ff.shininess[3], ff.shininess[4], ff.shininess[5]);
             printf("DESC   fog enable=%u mode=%08x coord=%08x color=%08x coefficients=(%g %g %g) plane=(%g %g %g %g)\n",

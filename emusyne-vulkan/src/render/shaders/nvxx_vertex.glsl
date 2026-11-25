@@ -138,10 +138,13 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     const bool local_viewer = fixed_states[f].eye.w != 0.0;
     const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : vec3(0.0, 0.0, 1.0);
 
+    // SPECULAR_ENABLE off, the specular colour is black with alpha 1: the CPU gives the common draws such a
+    // v[4]. The rest, with back faces and the states that tell the two apart, are NVXX_FIXED_GENERAL's.
     const vec4 front_specular = v[4];
-#ifdef NVXX_BACK_FACES
-    const vec4 vertex_diffuse = v[7], vertex_specular = v[8];
-    const vec3 facing = -normal;
+#ifdef NVXX_FIXED_GENERAL
+    const bool back = (control.w & 8u) != 0u;
+    const vec4 vertex_diffuse = back ? v[7] : v[3], vertex_specular = back ? v[8] : front_specular;
+    const vec3 facing = back ? -normal : normal;
 #else
     const vec4 vertex_diffuse = v[3], vertex_specular = front_specular;
     const vec3 facing = normal;
@@ -191,16 +194,27 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
             primary += (light_ambient + light_diffuse * n_dot_l) * attenuation;
             secondary += light_specular * (power * attenuation);
         }
-        // Without separate specular the highlight joins the primary colour.
-        if ((control.w & 4u) == 0u && (control.y & 1u) == 0u) {
+        // Unless it is both enabled and separate the highlight joins the primary colour, and the specular
+        // colour is the vertex's.
+        if ((control.w & 4u) == 0u) {
             primary += secondary;
-            secondary = vec3(0.0);
+            secondary = front_specular.rgb;
         }
         const float alpha = (diffuse == 1u || diffuse == 2u) ? NVXX_TRACKED(diffuse).w : fixed_states[f].scene.w;
         #undef NVXX_TRACKED
         outs.diffuse = clamp(vec4(primary, alpha), 0.0, 1.0);
+#ifdef NVXX_FIXED_GENERAL
+        outs.specular = clamp(vec4(secondary, front_specular.a), 0.0, 1.0);
+#else
         outs.specular = vec4(clamp(secondary, 0.0, 1.0), 1.0);
+#endif
     }
+#ifdef NVXX_FIXED_GENERAL
+    // Unlit back faces are black. specular_register() for the rest.
+    if ((control.w & 9u) == 8u) outs.diffuse = outs.specular = vec4(0.0, 0.0, 0.0, 1.0);
+    else if ((control.w & 16u) == 0u) outs.specular = vec4(0.0, 0.0, 0.0, 1.0);
+    else if ((control.y & 0x20000u) == 0u) outs.specular.a = 1.0;
+#endif
 
     // Texture coordinates: generated per component, then the texture matrix.
     const vec3 eye_direction = nvxx_normalized(eye3);

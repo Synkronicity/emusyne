@@ -154,7 +154,7 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
             return true;
         case 0x03a4: state.normalize = parameter != 0; return true;
         case 0x03b4: state.alpha = value; return true;
-        case 0x03b8: state.separate_specular = parameter != 0; return true;
+        case 0x03b8: state.specular = parameter != 0; return true;
         case 0x03bc: state.enabled_lights = parameter; return true;
         case 0x17ac: state.back_alpha = value; return true;
         case 0x17c4: state.two_side = parameter != 0; return true;
@@ -180,6 +180,11 @@ std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance)
     }
     return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
             static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, factor};
+}
+
+std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular) {
+    if (!state.specular) return {0, 0, 0, 1};
+    return {specular[0], specular[1], specular[2], state.light_model & 0x20000 ? specular[3] : 1.0f};
 }
 
 fixed_function_state back_side(const fixed_function_state &state) {
@@ -241,15 +246,16 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
     const vec4 offset = constant_row(constants, 59);
     const f32 w = std::fabs(clip[3]) > 1e-20f ? clip[3] : std::copysign(1e-20f, clip[3] == 0.0f ? 1.0f : clip[3]);
     out.position = {clip[0] / w + offset[0], clip[1] / w + offset[1], clip[2] / w + offset[2], w};
-    const bool local_viewer = ((state.light_model >> 16) & 3) == 3;
+    const bool local_viewer = state.light_model & 0x10000;
     const vec3 viewer = state.eye[3] != 0.0f ? scaled(xyz(state.eye), 1.0f / state.eye[3]) : vec3{};
     const vec3 to_viewer = local_viewer ? normalized(add(viewer, scaled(eye3, -1.0f))) : vec3{0, 0, 1};
 
     const vec4 &vertex_diffuse = attributes[back ? 7 : 3], &vertex_specular = attributes[back ? 8 : 4];
     const vec3 facing = back ? scaled(normal, -1.0f) : normal;
     if (!state.lighting) {
-        out.diffuse = vertex_diffuse;
-        out.specular = vertex_specular;
+        // Unlit back faces are black, whatever back colours the vertex has.
+        out.diffuse = back ? vec4{0, 0, 0, 1} : vertex_diffuse;
+        out.specular = back ? vec4{0, 0, 0, 1} : vertex_specular;
     } else {
         // COLOR_MATERIAL selects a vertex colour in place of each material colour; the driver
         // then leaves that material out of the products it loaded.
@@ -301,16 +307,19 @@ fixed_function_vertex run_fixed_function(const fixed_function_state &front,
                                               scaled(times(light.diffuse, diffuse), n_dot_l)), attenuation));
             secondary = add(secondary, scaled(times(light.specular, specular), power * attenuation));
         }
-        // Without separate specular the highlight joins the primary colour.
-        if (!state.separate_specular && !(state.light_model & 1)) {
+        // Unless it is both enabled and separate the highlight joins the primary colour, and the specular
+        // colour is the vertex's. Its alpha is the vertex's either way, the front one on back faces too.
+        const vec4 &passed = attributes[4];
+        if (!state.specular || !(state.light_model & 1)) {
             primary = add(primary, secondary);
-            secondary = {};
+            secondary = xyz(passed);
         }
         const f32 alpha = diffuse ? (*diffuse)[3] : state.alpha;
         const auto clamp01 = [](f32 v) { return std::clamp(v, 0.0f, 1.0f); };
         out.diffuse = {clamp01(primary[0]), clamp01(primary[1]), clamp01(primary[2]), clamp01(alpha)};
-        out.specular = {clamp01(secondary[0]), clamp01(secondary[1]), clamp01(secondary[2]), 1.0f};
+        out.specular = {clamp01(secondary[0]), clamp01(secondary[1]), clamp01(secondary[2]), clamp01(passed[3])};
     }
+    if (state.lighting || !back) out.specular = specular_register(state, out.specular);
 
     const vec3 eye_direction = normalized(eye3);
     const vec3 reflection = add(eye_direction, scaled(normal, -2.0f * dot3(normal, eye_direction)));

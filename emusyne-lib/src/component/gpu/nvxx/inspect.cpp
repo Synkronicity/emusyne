@@ -409,8 +409,8 @@ std::string fixed_function(const graphics::draw_capture_t &draw) {
     std::string out;
     if (!draw.fixed_function) return out;
     const auto &fixed = *draw.fixed_function;
-    appendf(out, "lighting %u lights %08x model %08x color-material %08x normalize %u separate-specular %u two-side %u\n",
-            fixed.lighting, fixed.enabled_lights, fixed.light_model, fixed.color_material, fixed.normalize, fixed.separate_specular,
+    appendf(out, "lighting %u lights %08x model %08x color-material %08x normalize %u specular %u two-side %u\n",
+            fixed.lighting, fixed.enabled_lights, fixed.light_model, fixed.color_material, fixed.normalize, fixed.specular,
             fixed.two_side);
     appendf(out, "scene (%g %g %g) factor (%g %g %g) alpha %g skin %u\n", fixed.scene[0], fixed.scene[1], fixed.scene[2],
             fixed.factor[0], fixed.factor[1], fixed.factor[2], fixed.alpha, fixed.skin_mode);

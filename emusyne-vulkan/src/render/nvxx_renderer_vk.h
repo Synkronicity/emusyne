@@ -449,8 +449,13 @@ private:
         std::vector<std::array<u32, 4>> *group{};
     };
     // Draws that want more of one than that are not in setups but in odd_setups.
+    // specular: what leaves in v1, what the pipeline makes (kept), that with alpha 1, or black with alpha 1, which
+    // the fixed function's draws have as their vertices' (hides_specular).
+    enum class specular_kind : u8 { kept, opaque, black };
     struct odd_setup : vertex_setup {
-        bool carries_fog{}, two_side{};
+        specular_kind specular{};
+        bool carries_fog{}, two_side{}, hides_specular{};
+        bool odd() const { return carries_fog || two_side || hides_specular; }
     };
     struct setup_key {
         const void *program{}, *fixed{}; // no program: the fixed function
@@ -502,20 +507,20 @@ private:
         u32 fog_seen{}; // the last of their states looked at, and one
         std::unordered_map<u32, u32> back_programs;
         std::unordered_map<const void *, u32> fixed_back_at;
-        std::vector<std::array<u32, 4>> back_chunks; // the fixed function's
+        std::vector<std::array<u32, 4>> general_chunks; // general_transform()'s
         std::map<std::pair<const void *, u32>, u32> fixed_carrying;
         std::unordered_map<u32, f32> carried;
         void clear();
     };
-    vertex_program decode_program(const NVxx::VSH::program_words &words, u32 start);
-    std::pair<u32, u32> back_program(std::pair<u32, u32> front);
+    vertex_program decode_program(const NVxx::VSH::program_words &words, u32 start, specular_kind specular);
+    std::pair<u32, u32> back_program(std::pair<u32, u32> front, specular_kind specular);
     void add_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, vertex_state_gpu &state,
                       const vertex_setup &setup);
     void add_odd_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, vertex_state_gpu &state,
                           const setup_key &key);
     odd_setup make_setup(const NVxx::graphics::draw_capture_t &draw, const setup_key &key);
     u32 fixed_with_fog(const NVxx::fixed_function_state &state, u32 fixed);
-    void add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
+    void add_back_faces(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared, specular_kind specular);
     static fixed_state_gpu fixed_to_gpu(const NVxx::fixed_function_state &front, bool back = false);
     template<bool debug, bool check> bool prepare_vertices(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
     template<typename T>
@@ -546,7 +551,7 @@ private:
         index_element_buffer, decode_chunk_buffer;
     VkDescriptorSetLayout vertex_layout{};
     VkDescriptorPool vertex_pool{};
-    VkShaderModule transform_shader{}, back_transform_shader{};
+    VkShaderModule transform_shader{}, general_transform_shader{};
     static constexpr u32 transform_slots[4] = {16, 32, 64, 96};
     VkShaderModule transform_specialized_shaders[4]{};
     static i32 transform_slots_class(u32 length) {
@@ -558,8 +563,8 @@ private:
     // and raised the process's peak memory by 0.6 and 1 GB.
     u32 transform_slots_max{96};
     VkPipelineLayout transform_layout{};
-    VkPipeline transform_pipeline{}, back_transform_pipeline{};
-    VkPipeline back_transform();
+    VkPipeline transform_pipeline{}, general_transform_pipeline{};
+    VkPipeline general_transform();
     bool vertex_check{};
     u64 checked_renders{}, checked_vertices{}, check_mismatches{};
 
