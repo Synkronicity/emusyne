@@ -36,7 +36,6 @@ bool core::host_logging() {
 }
 
 bool core::read_memory(u32 offset, u32 &value) const {
-    if (offset & 3) return false;
     if (in_mix_alias(model, offset / 4)) value = mix[offset / 4 - mix_alias];
     else if (offset < (model == kind::general ? 0x4000u : 0x3000u)) value = x[offset / 4];
     else if (model == kind::general && offset >= 0x5000 && offset < 0x6000) value = mix[(offset - 0x5000) / 4];
@@ -47,7 +46,6 @@ bool core::read_memory(u32 offset, u32 &value) const {
 }
 
 bool core::write_memory(u32 offset, u32 value) {
-    if (offset & 3) return false;
     value &= 0xffffff;
     if (in_mix_alias(model, offset / 4)) mix[offset / 4 - mix_alias] = value;
     else if (offset < (model == kind::general ? 0x4000u : 0x3000u)) x[offset / 4] = value;

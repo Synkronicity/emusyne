@@ -71,6 +71,17 @@ int apu_test() {
     pci(0x10,0xfe700000);check(b.read_memory(0xfe701100,4)==0x70000 && !b.stopped.valid,"relocated register decode");
     b.read_memory(0xfe801100,4);check(b.stopped.valid,"old BAR no longer decodes");clear_stop();
     pci(0x10,0xfe800000);
+    // With a DSP's reset control zero its X, Y and P read as zero and take no writes; at 1 they answer. The
+    // GP's mix bins answer either way.
+    b.write_memory(0xfe85fffc,0,4);
+    for(u32 offset:{0x30100u,0x36000u,0x3bfc0u,0x50100u,0x56000u,0x5bfc0u}) {
+        b.write_memory(0xfe800000+offset,0xaaaa00,4);
+        check(!b.stopped.valid && b.read_memory(0xfe800000+offset,4)==0,"a DSP in reset answers no memory");
+    }
+    b.write_memory(0xfe835000,0xaaaa00,4);
+    check(b.read_memory(0xfe835000,4)==0xaaaa00 && b.apu.gp.program[0x7f0]==0,"the mix bins answer with the GP in reset");
+    b.write_memory(0xfe83fffc,1,4);b.write_memory(0xfe85fffc,1,4);
+    check(b.read_memory(0xfe83bfc0,4)==0,"a write in reset is dropped");
     // SRAM windows contain 24-bit words in aligned host DWORD slots. Program
     // revisions will drive decode invalidation, not ordinary X/Y sample writes.
     for(u32 offset:{0x30000u,0x33ffcu,0x36000u,0x37ffcu,0x3a000u,0x3dffcu,
@@ -83,7 +94,9 @@ int apu_test() {
     check(b.apu.gp.program_revision==2,"padding-byte-only write does not invalidate program");
     b.write_memory(0xfe83a000,0xabcdef,4);
     check(b.apu.gp.program_revision==3 && b.read_memory(0xfe85a000,4)==0x123456,"GP/EP program banks independent");
-    b.write_memory(0xfe83fffc,1,4);b.write_memory(0xfe83fffc,0,4);
+    b.write_memory(0xfe83fffc,0,4);
+    check(b.read_memory(0xfe83a000,4)==0 && b.read_memory(0xfe830000,4)==0,"a DSP put back in reset answers no memory");
+    b.write_memory(0xfe83fffc,1,4);
     check(b.read_memory(0xfe83a000,4)==0xabcdef && b.read_memory(0xfe830000,4)==0x123456,"DSP reset controls preserve uploaded SRAM");
     for(u32 offset:{0x34000u,0x38000u,0x3e000u,0x53000u,0x54000u,0x55000u,0x56400u,0x58000u,0x5e000u}) {
         b.read_memory(0xfe800000+offset,4);check(b.stopped.valid,"DSP SRAM holes remain unsupported");clear_stop();

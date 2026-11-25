@@ -68,6 +68,7 @@ bool core::read(u32 offset, u8 width, u32 &value) {
         const u32 at = offset & 0xffff;
         dsp.count_host_access(at, false);
         if (!dsp.read_memory(at, value)) return false;
+        if (dsp.memory_in_reset(at)) value = 0;
         dsp.note_host_access(at, false, value);
         return true;
     }
@@ -145,7 +146,7 @@ bool core::write(u32 offset, u8 width, u32 value) {
         const u32 at = offset & 0xffff;
         dsp.count_host_access(at, true);
         dsp.note_host_access(at, true, value & 0xffffff);
-        return dsp.write_memory(at, value);
+        return dsp.memory_in_reset(at) || dsp.write_memory(at, value);
     }
     if (offset >= 0x202c && offset <= 0x203c) {
         voice_tables[(offset - 0x202c) / 4] = value;

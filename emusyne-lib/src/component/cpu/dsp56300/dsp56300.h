@@ -272,8 +272,11 @@ struct core {
     bool write_reset(u32 value);
     bool read_host_setup(u32 offset, u32 &value) const;
     bool write_host_setup(u32 offset, u32 value);
-    bool read_memory(u32 offset, u32 &value) const;
+    bool read_memory(u32 offset, u32 &value) const; // a multiple of 4
     bool write_memory(u32 offset, u32 value);
+    // With its reset control zero a DSP's X, Y and P read as zero to the host and take no writes
+    // (a console's GP); at 1 they answer. The GP's mix bins are not its memory.
+    bool memory_in_reset(u32 offset) const { return !reset_control && !(model == kind::general && offset >= 0x5000 && offset < 0x6000); }
     bool read_fifo(u32 offset, u32 &value) const;
     bool write_fifo(u32 offset, u32 value);
     std::shared_ptr<JIT::state> jit;
