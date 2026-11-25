@@ -704,7 +704,7 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
     const u8 op = FixedOpcode2 >= 0 ? static_cast<u8>(FixedOpcode2) : access.opcode2();
     if (!traits::isa_mmx) return false;
     if (op == 0x77) { // EMMS
-        if (access.rep() || access.osize32() != cpu->segd[SEG_CS].db) access.fault(6);
+        if (access.rep()) access.fault(6);
         if (cpu->regs.CR0 & 0x04) access.fault(6);
         if (cpu->regs.CR0 & 0x08) access.fault(7);
         access.x87_wait(); // EMMS, as every MMX instruction, waits
@@ -715,8 +715,8 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
 
     const bool mmx_opcode = original_mmx_modrm_0f(op);
     if (!mmx_opcode) return false;
-    // 66 is reserved on original MMX and becomes a mandatory-prefix opcode-map selector for SSE2.
-    if (access.rep() || access.osize32() != cpu->segd[SEG_CS].db) access.fault(6);
+    // 66, which selects SSE2 on later processors, does nothing here.
+    if (access.rep()) access.fault(6);
     if (cpu->regs.CR0 & 0x04) access.fault(6);
     if (cpu->regs.CR0 & 0x08) access.fault(7);
     access.x87_wait();

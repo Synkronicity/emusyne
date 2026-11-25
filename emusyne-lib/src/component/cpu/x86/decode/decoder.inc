@@ -238,6 +238,9 @@ bool core<V>::decode_cached_instruction_bytes(u32 instruction_linear, decoded_ce
             full_modrm |= (op2 >= 0x40 && op2 <= 0x4F) || p6_hint_nop_0f(op2);
         if constexpr (traits::isa_mmx) {
             full_modrm |= original_mmx_modrm_0f(op2);
+            // The P6 takes no notice of 66 before an MMX instruction: Dr. Muto adds colors with such a MOVD, PADDUSB
+            // and MOVD, then EMMS.
+            if (original_mmx_0f(op2)) cell.osize32 = cs32;
         }
         if constexpr (traits::isa_fxsr)
             full_modrm |= op2 == 0xAE;

@@ -185,6 +185,25 @@ int run(bool ci,bool special,std::string_view fault_case) {
         const u32 address=add_expected(op,u64(v[0])|(u64(v[1])<<32));
         add_expected(op,u64(v[2])|(u64(v[3])<<32));p.absolute(0x11,0x05,address);
     };
+    // 66 does nothing before an MMX instruction, as Dr. Muto adds colors: the MM registers, eight bytes at an
+    // address SSE2 would refuse, and no XMM register.
+    for(u32 seed=0;seed<seeds.size();++seed)for(bool memory:{false,true}) {
+        const u32 other=(seed+1)%seeds.size()|1;
+        u64 sum=0;
+        for(u32 n=0;n<8;++n) {
+            const u32 bytes=(n<4?u32(seeds[seed]>>(8*n))&0xff:0)+(u32(seeds[other]>>(8*n))&0xff);
+            sum|=u64(bytes>255?255:bytes)<<(8*n);
+        }
+        p.absolute(0x10,0x05,input+128);
+        p.emit({0x66});p.absolute(0x6e,0x05,input+seed*8); // MOVD mm0,m32
+        if(memory){p.emit({0x66});p.absolute(0xdc,0x05,input+other*8);} // PADDUSB mm0,m64
+        else {p.emit({0x66});p.absolute(0x6f,0x0d,input+other*8);p.emit({0x66,0x0f,0xdc,0xc1});}
+        p.emit({0x66});p.absolute(0x7e,0x05,add_expected(0xdc,0xa5a5a5a500000000ull|u32(sum),memory));
+        p.emit({0x66});p.absolute(0x7f,0x05,add_expected(0xdc,sum,memory));
+        save_xmm(0xdc,lhs);
+    }
+    p.emit({0x66,0x0f,0x77});save_top(0); // EMMS
+    p.emit({0x0f,0x6f,0xff});
     for(u8 op:{0x14,0x15,0x54,0x55,0x56,0x57})for(bool memory:{false,true}) {
         p.absolute(0x10,0x05,input+128);
         if(memory)p.absolute(op,0x05,input+144);
