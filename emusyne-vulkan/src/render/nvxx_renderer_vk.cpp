@@ -429,6 +429,43 @@ static std::string pipeline_cache_file(const VkPhysicalDeviceProperties &props) 
     return base + (base.back() == '/' || base.back() == '\\' ? "" : "/") + name;
 }
 
+#if defined(__APPLE__)
+// MoltenVK's cache holds the MSL of every shader it was asked for, and compiles all of it when it is loaded:
+// one whose compile failed, or that this build no longer has, costs its compile at every start. The file
+// says which shaders it is for, and has the three caches one after another.
+namespace {
+struct cache_header {
+    u64 magic{0x323043505858564eull}, shaders{}; // "NVXXPC02"
+    u64 bytes[3]{};
+};
+
+u64 shader_hash() {
+    u64 hash = 0xcbf29ce484222325ull;
+    const auto add = [&](const u32 *words, size_t bytes) {
+        for (size_t i = 0; i < bytes / sizeof(u32); ++i) hash = (hash ^ words[i]) * 0x100000001b3ull;
+    };
+    add(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
+    add(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv);
+    add(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
+    add(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
+    add(nvxx_smooth_fragment_spv, sizeof nvxx_smooth_fragment_spv);
+    add(nvxx_smooth_depth_fragment_spv, sizeof nvxx_smooth_depth_fragment_spv);
+    add(nvxx_blend_fragment_spv, sizeof nvxx_blend_fragment_spv);
+    add(nvxx_blend_depth_fragment_spv, sizeof nvxx_blend_depth_fragment_spv);
+    add(nvxx_reads_fragment_spv, sizeof nvxx_reads_fragment_spv);
+    add(nvxx_reads_depth_fragment_spv, sizeof nvxx_reads_depth_fragment_spv);
+    add(nvxx_reads_smooth_fragment_spv, sizeof nvxx_reads_smooth_fragment_spv);
+    add(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
+    add(nvxx_transform_spv, sizeof nvxx_transform_spv);
+    add(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
+    add(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
+    add(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
+    add(nvxx_transform_specialized_96_spv, sizeof nvxx_transform_specialized_96_spv);
+    return hash;
+}
+}
+#endif
+
 void NVxx_renderer::open_pipeline_cache() {
     pipeline_cache_path = pipeline_cache_file(ctx->props);
     std::vector<char> initial;
@@ -443,18 +480,37 @@ void NVxx_renderer::open_pipeline_cache() {
             }
             std::fclose(file);
         }
-    VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    create.initialDataSize = initial.size();
-    create.pInitialData = initial.empty() ? nullptr : initial.data();
-    if (vkCreatePipelineCache(ctx->device, &create, nullptr, &pipeline_cache) != VK_SUCCESS) {
-        pipeline_cache = VK_NULL_HANDLE;
-        if (!initial.empty()) {
-            create.initialDataSize = 0;
-            create.pInitialData = nullptr;
-            if (vkCreatePipelineCache(ctx->device, &create, nullptr, &pipeline_cache) != VK_SUCCESS)
-                pipeline_cache = VK_NULL_HANDLE;
-        }
+    const auto open = [&](const char *data, size_t bytes) {
+        VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        create.initialDataSize = bytes;
+        create.pInitialData = bytes ? data : nullptr;
+        VkPipelineCache cache{};
+        if (vkCreatePipelineCache(ctx->device, &create, nullptr, &cache) == VK_SUCCESS) return cache;
+        create.initialDataSize = 0;
+        create.pInitialData = nullptr;
+        if (bytes && vkCreatePipelineCache(ctx->device, &create, nullptr, &cache) == VK_SUCCESS) return cache;
+        return static_cast<VkPipelineCache>(VK_NULL_HANDLE);
+    };
+#if defined(__APPLE__)
+    cache_header header;
+    const u64 magic = header.magic;
+    size_t at = sizeof header;
+    bool ours = initial.size() >= sizeof header;
+    if (ours) {
+        std::memcpy(&header, initial.data(), sizeof header);
+        ours = header.magic == magic && header.shaders == shader_hash() &&
+               initial.size() - sizeof header == header.bytes[0] + header.bytes[1] + header.bytes[2];
     }
+    if (!ours) initial.clear();
+    for (u32 i = 0; i < 3; ++i) {
+        const size_t bytes = ours ? static_cast<size_t>(header.bytes[i]) : 0;
+        (i ? compile_caches[i - 1] : pipeline_cache) = open(initial.data() + (ours ? at : 0), bytes);
+        at += bytes;
+    }
+#else
+    pipeline_cache = open(initial.data(), initial.size());
+    compile_caches[pipeline_compiler::draws] = compile_caches[pipeline_compiler::transforms] = pipeline_cache;
+#endif
     if (std::getenv("NVXX_PIPELINE_CACHE_REPORT"))
         std::fprintf(stderr, "[nvxx] pipeline cache %s: %zu bytes loaded\n",
                      pipeline_cache_path.empty() ? "(none)" : pipeline_cache_path.c_str(), initial.size());
@@ -463,17 +519,35 @@ void NVxx_renderer::open_pipeline_cache() {
 void NVxx_renderer::save_pipeline_cache() {
     if (!pipeline_cache || pipeline_cache_path.empty()) return;
     const std::lock_guard saving(compiler->saving);
+    const auto contents = [&](VkPipelineCache cache, std::vector<char> &data) {
+        VkResult result = VK_INCOMPLETE;
+        for (i32 tries = 0; tries < 3 && result == VK_INCOMPLETE; ++tries) {
+            size_t size = 0;
+            if (vkGetPipelineCacheData(ctx->device, cache, &size, nullptr) != VK_SUCCESS || !size) return false;
+            data.resize(size + size / 8);
+            size = data.size();
+            result = vkGetPipelineCacheData(ctx->device, cache, &size, data.data());
+            data.resize(size);
+        }
+        return result == VK_SUCCESS;
+    };
     std::vector<char> data;
-    VkResult result = VK_INCOMPLETE;
-    for (i32 tries = 0; tries < 3 && result == VK_INCOMPLETE; ++tries) {
-        size_t size = 0;
-        if (vkGetPipelineCacheData(ctx->device, pipeline_cache, &size, nullptr) != VK_SUCCESS || !size) return;
-        data.resize(size + size / 8);
-        size = data.size();
-        result = vkGetPipelineCacheData(ctx->device, pipeline_cache, &size, data.data());
-        data.resize(size);
+#if defined(__APPLE__)
+    if (compiler->failed.load(std::memory_order_relaxed)) return;
+    cache_header header;
+    header.shaders = shader_hash();
+    data.resize(sizeof header);
+    const VkPipelineCache caches[3]{pipeline_cache, compile_caches[0], compile_caches[1]};
+    for (u32 i = 0; i < 3; ++i) {
+        std::vector<char> part;
+        if (!caches[i] || !contents(caches[i], part)) part.clear();
+        header.bytes[i] = part.size();
+        data.insert(data.end(), part.begin(), part.end());
     }
-    if (result != VK_SUCCESS) return;
+    std::memcpy(data.data(), &header, sizeof header);
+#else
+    if (!contents(pipeline_cache, data)) return;
+#endif
     std::error_code ignored;
     std::filesystem::create_directories(std::filesystem::path(pipeline_cache_path).parent_path(), ignored);
     const std::string partial = pipeline_cache_path + ".part";
@@ -488,6 +562,10 @@ void NVxx_renderer::save_pipeline_cache() {
 void NVxx_renderer::close_pipeline_cache() {
     if (!pipeline_cache) return;
     save_pipeline_cache();
+    for (VkPipelineCache &cache : compile_caches) {
+        if (cache && cache != pipeline_cache) vkDestroyPipelineCache(ctx->device, cache, nullptr);
+        cache = VK_NULL_HANDLE;
+    }
     vkDestroyPipelineCache(ctx->device, pipeline_cache, nullptr);
     pipeline_cache = VK_NULL_HANDLE;
 }
@@ -1423,8 +1501,10 @@ VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words) {
     VkPipeline pipeline{};
     const timed_ns creating{pipeline_ns};
     pipeline_count.add(1);
-    if (const VkResult result = vkCreateComputePipelines(ctx->device, pipeline_cache, 1, &compute, nullptr, &pipeline);
+    const VkPipelineCache cache = words ? compile_caches[pipeline_compiler::transforms] : pipeline_cache;
+    if (const VkResult result = vkCreateComputePipelines(ctx->device, cache, 1, &compute, nullptr, &pipeline);
         result != VK_SUCCESS) {
+        compiler->failed.store(true, std::memory_order_relaxed);
         std::fprintf(stderr, "\nNVxx_renderer: transform pipeline creation failed (%d)", static_cast<i32>(result));
         return {};
     }
@@ -1598,8 +1678,10 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     VkPipeline pipeline{};
     const timed_ns creating{pipeline_ns};
     pipeline_count.add(1);
-    if (const VkResult result = vkCreateGraphicsPipelines(ctx->device, pipeline_cache, 1, &create,
+    const VkPipelineCache cache = fragment ? compile_caches[pipeline_compiler::draws] : pipeline_cache;
+    if (const VkResult result = vkCreateGraphicsPipelines(ctx->device, cache, 1, &create,
                                                           nullptr, &pipeline); result != VK_SUCCESS) {
+        compiler->failed.store(true, std::memory_order_relaxed);
         std::fprintf(stderr, "\nNVxx_renderer: pipeline creation failed (%d)", static_cast<i32>(result));
         return {};
     }

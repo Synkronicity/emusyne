@@ -98,7 +98,9 @@ struct NVxx_renderer {
     counter gpu_busy_ns, gpu_timed_renders;
     counter generic_pipeline_ns{jsm::render_census.generic_pipeline_ns},
         generic_pipeline_count{jsm::render_census.generic_pipelines};
-    VkPipelineCache pipeline_cache{};
+    // MoltenVK compiles under its pipeline cache's lock, so the threads that build specialized pipelines
+    // have caches of their own there (pipeline_compiler::kind); elsewhere all three are the one.
+    VkPipelineCache pipeline_cache{}, compile_caches[2]{};
     std::string pipeline_cache_path;
     void open_pipeline_cache();
     void save_pipeline_cache();
@@ -279,6 +281,7 @@ private:
         std::vector<std::pair<specialized_key, VkPipeline>> built{};
         std::vector<std::pair<std::vector<u32>, VkPipeline>> built_transforms{};
         bool unsaved[2]{};
+        std::atomic<bool> failed{}; // a pipeline could not be made
         std::mutex saving{};
     };
     std::unique_ptr<pipeline_compiler> compiler{std::make_unique<pipeline_compiler>()};
