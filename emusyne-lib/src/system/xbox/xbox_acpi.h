@@ -26,6 +26,8 @@ struct ACPI {
     void update_gpio(u8 pin);
 
     static constexpr u64 pm_timer_hz = 3'375'000;
+    // Its counts in as many board ticks.
+    static constexpr u64 counts_per = 27, ticks_per = 8'000;
     core *bus;
     u16 tco_control{};
     struct pm_events { u16 status{}, enable{}; } pm_fixed, pm_gpe; // PM20 W1C / PM22 enable

@@ -236,7 +236,7 @@ struct core final : jsm_system {
     NVxx::core gpu{NVxx::nv2a, ram_size};
     u64 master_cycles{}, frames{};
     u64 cpu_ticks{};
-    TIMING::split_clock cpu_clock{.cpu_hz = cpu_tick_hz};
+    TIMING::split_clock cpu_clock{cpu_tick_hz};
     TIMING::cpu_slice cpu_slice;
     void skip_board_time(u64 board) {
         master_cycles = board;

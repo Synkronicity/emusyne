@@ -1,4 +1,5 @@
 #include "ptimer.h"
+#include "helpers/scaled.h"
 #include <limits>
 
 namespace NVxx {
@@ -13,9 +14,8 @@ void timer::advance(u64 now, u64 source_hz, u64 host_hz) {
     observed = now;
     if (!running() || !source_hz) return;
     const u64 denominator = host_hz * divisor;
-    const unsigned __int128 scaled = static_cast<unsigned __int128>(elapsed) * source_hz * multiplier + fraction;
-    const u64 ticks = static_cast<u64>(scaled / denominator);
-    fraction = static_cast<u64>(scaled % denominator);
+    const auto [ticks, rest] = scaled(elapsed, source_hz * multiplier, fraction, denominator);
+    fraction = rest;
     counter = (counter + ticks) & counter_mask;
     if (alarm_written) {
         if (ticks >= remaining) {
@@ -29,9 +29,8 @@ u64 timer::deadline(u64 source_hz, u64 host_hz) const {
     constexpr u64 never = std::numeric_limits<i64>::max();
     if (!alarm_written || pending || !running() || !source_hz) return never;
     if (!remaining) return observed;
-    const unsigned __int128 need = static_cast<unsigned __int128>(remaining) * host_hz * divisor - fraction;
-    const u64 rate = source_hz * multiplier;
-    const unsigned __int128 due = observed + (need + rate - 1) / rate;
+    const u64 rate = source_hz * multiplier, unit = host_hz * divisor;
+    const unsigned __int128 due = observed + scaled(remaining - 1, unit, unit - fraction + rate - 1, rate).quotient;
     return due < never ? static_cast<u64>(due) : never;
 }
 

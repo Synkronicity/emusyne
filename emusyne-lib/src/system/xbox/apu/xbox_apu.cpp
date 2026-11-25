@@ -1,6 +1,7 @@
 #include "xbox_apu.h"
 #include "../xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
+#include "helpers/scaled.h"
 #include "helpers/stall_watch.h"
 #include "helpers/test_env.h"
 #include "helpers/work_pool.h"
@@ -333,8 +334,9 @@ void core::advance_apu_work(u64 now) {
         constexpr u64 denominator = timing_hz * clocks_per_instruction;
         const auto deadline = [&](const slice &part, u64 n) {
             if (!n || part.at_start) return part.begin;
-            const unsigned __int128 scaled = static_cast<unsigned __int128>(n) * denominator - part.remainder;
-            return part.begin + static_cast<u64>((scaled + dsp_rate - 1) / dsp_rate);
+            const u64 up = dsp_rate - 1;
+            return part.begin + (part.remainder <= up ? scaled(n, denominator, up - part.remainder, dsp_rate).quotient
+                                                      : scaled(n - 1, denominator, denominator - part.remainder + up, dsp_rate).quotient);
         };
         for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
             auto &state = dsp->cpu;
@@ -348,9 +350,9 @@ void core::advance_apu_work(u64 now) {
             }
             part.begin = state.observed_ticks;
             part.remainder = state.clock_remainder;
-            const unsigned __int128 scaled = static_cast<unsigned __int128>(end - part.begin) * dsp_rate + part.remainder;
-            part.total = state.frame_wait ? 0 : static_cast<u64>(scaled / denominator);
-            state.clock_remainder = static_cast<u64>(scaled % denominator);
+            const auto run = scaled(end - part.begin, dsp_rate, part.remainder, denominator);
+            part.total = state.frame_wait ? 0 : run.quotient;
+            state.clock_remainder = run.remainder;
             state.observed_ticks = end;
             const u64 owed = std::min(part.total, dsp->budget_debt);
             part.total -= owed;
@@ -424,9 +426,8 @@ void core::advance_apu_work(u64 now) {
         for (auto &part : slices) if (part.live && part.done > part.total) part.dsp->budget_debt += part.done - part.total;
         if (end > apu.sample_ticks) {
             if (apu.se_control == 0x0f) {
-                const unsigned __int128 scaled = static_cast<unsigned __int128>(end - apu.sample_ticks) * 48'000 + apu.sample_remainder;
-                const u64 samples = static_cast<u64>(scaled / timing_hz);
-                apu.sample_remainder = static_cast<u64>(scaled % timing_hz);
+                const auto [samples, remainder] = scaled(end - apu.sample_ticks, 48'000, apu.sample_remainder, timing_hz);
+                apu.sample_remainder = remainder;
                 const bool frame = samples + (apu.sample_counter & 31) >= 32;
                 if (frame) switch_dsps(end);
                 // The EP's frame is an AC-3 block, 256 samples: its output FIFO takes a block at a

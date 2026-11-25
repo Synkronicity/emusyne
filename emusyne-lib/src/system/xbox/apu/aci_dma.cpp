@@ -1,4 +1,5 @@
 #include "../xbox_bus.h"
+#include "helpers/scaled.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -126,9 +127,8 @@ void core::advance_aci(u64 now) {
         const u64 elapsed = now - clock.ticks;
         clock.ticks = now;
         if (!(stream.control & 1) || !(aci_pci.command & 4) || !aci.link.ready()) continue;
-        const unsigned __int128 scaled = static_cast<unsigned __int128>(elapsed) * word_rate + clock.fraction;
-        u64 words = static_cast<u64>(scaled / timing_hz);
-        clock.fraction = static_cast<u64>(scaled % timing_hz);
+        auto [words, fraction] = scaled(elapsed, word_rate, clock.fraction, timing_hz);
+        clock.fraction = fraction;
         transfer context{*this, n};
         while (words) {
             const u32 count = static_cast<u32>(std::min(words, static_cast<u64>(0x10000)));

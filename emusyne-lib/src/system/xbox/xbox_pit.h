@@ -16,6 +16,8 @@ struct PIT {
     void reset();
 
     static constexpr u64 hz = 1'125'000;
+    // Its clocks in as many board ticks.
+    static constexpr u64 clocks_per = 9, ticks_per = 8'000;
     core *bus;
     PIT8254::core chip;
     std::array<u64, 3> observed{};

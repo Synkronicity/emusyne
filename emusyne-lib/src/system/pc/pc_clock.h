@@ -175,7 +175,7 @@ struct CLOCK {
         dynamic_max_hz = max_hz;
         nominal_cpu_hz = max_hz;
         dynamic_start_hz = std::clamp(start_hz, min_hz, max_hz);
-        cpu_hz = split.cpu_hz = dynamic_start_hz;
+        split.set_hz(cpu_hz = dynamic_start_hz);
         split.rebase(master_cycles, cpu_cycles);
         set_video_timing(fps, visible_lines, lines_per_frame);
     }
@@ -228,7 +228,7 @@ struct CLOCK {
     }
 
     void reset() {
-        if (dynamic_cpu) cpu_hz = split.cpu_hz = dynamic_start_hz;
+        if (dynamic_cpu) split.set_hz(cpu_hz = dynamic_start_hz);
         set_video_timing(DEFAULT_FPS, 400, 449);
         master_cycles = 0;
         cpu_cycles = 0;
