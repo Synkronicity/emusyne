@@ -395,6 +395,8 @@ struct qcow2_disk {
     bool failed{};
     std::mutex lock;
     std::condition_variable wake;
+    std::condition_variable epoch_done;
+    u32 epoch_waiters{};
     std::thread writer;
     bool waiting{};
     bool stopping{};
@@ -420,6 +422,14 @@ struct qcow2_disk {
         return false;
     }
     void start_writer() {
+        // Held by this thread, the lock is let go while the epoch in flight finishes.
+        image->set_epoch_wait([this] {
+            std::unique_lock<std::mutex> again(lock, std::adopt_lock);
+            ++epoch_waiters;
+            epoch_done.wait(again, [this] { return !image->epoch_in_flight(); });
+            --epoch_waiters;
+            again.release();
+        });
         writer = std::thread([this] {
             std::unique_lock<std::mutex> hold(lock);
             while (!stopping) {
@@ -433,12 +443,34 @@ struct qcow2_disk {
                     continue;
                 }
                 waiting = false;
-                hold.unlock();
-                image->push_data();
-                hold.lock();
-                if (!image->write_tables()) fail("write-back");
+                write_back(hold);
             }
         });
+    }
+    void write_back(std::unique_lock<std::mutex> &hold) {
+        for (u32 round = 0; round < 4 && !stopping; ++round) {
+            qcow2::image::EPOCH epoch;
+            const qcow2::image::epoch_starts begun = image->begin_epoch(epoch);
+            if (begun == qcow2::image::ES_nothing) return;
+            if (begun == qcow2::image::ES_failed) {
+                fail("write-back");
+                return;
+            }
+            hold.unlock();
+            bool written = true;
+            for (u32 step = 0; step < qcow2::image::epoch_steps && written; ++step) written = image->write_epoch(epoch, step);
+            hold.lock();
+            const bool finished = image->finish_epoch(epoch, written);
+            epoch_done.notify_all();
+            if (!finished || epoch_waiters) {
+                if (!finished) fail("write-back");
+                return;
+            }
+            if (!image->settle_frees()) {
+                fail("write-back");
+                return;
+            }
+        }
     }
     bool read(u64 offset, u8 *out, u64 bytes) {
         if (offset > size || bytes > size - offset) return false;
