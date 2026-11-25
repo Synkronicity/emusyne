@@ -145,11 +145,17 @@ foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_smooth;-DNV
 endforeach()
 # The NVxx transform pass again specialized for one vertex program (its instructions as constants,
 # unrolled): modules of their own, so the interpreter's pipeline stays quick to build, one for each
-# size of program (16, 32, 64 or 96 instructions: NVxx_renderer::transform_slots).
+# size of program (16, 32, 64 or 96 instructions: NVxx_renderer::transform_slots). For Metal they are
+# unoptimized: -O inlines the whole instruction into every slot, 185,000 lines of MSL for 96 of them, and
+# macOS 27's compiler aborts at about that size; as functions they are 3,300, which it inlines itself.
+set(NVXX_SPECIALIZED_OPT -O)
+if(APPLE)
+    set(NVXX_SPECIALIZED_OPT -O0)
+endif()
 foreach(_slots 16 32 64 96)
     set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_specialized_${_slots}.comp.spv.inc")
     add_custom_command(OUTPUT "${_out}"
-            COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_TRANSFORM_SPECIALIZED=1
+            COMMAND ${GLSLC_EXECUTABLE} ${NVXX_SPECIALIZED_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_TRANSFORM_SPECIALIZED=1
                     -DNVXX_SPEC_SLOTS=${_slots} "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp" -o "${_out}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
