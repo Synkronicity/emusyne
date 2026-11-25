@@ -1299,7 +1299,7 @@ u32 NVxx_renderer::prebuild_progress(u32 &total) const {
         built += prebuild->built.load(std::memory_order_acquire);
     }
     if (fixed) {
-        total += static_cast<u32>(fixed->order.size());
+        total += fixed->counted;
         built += fixed->finished.load(std::memory_order_relaxed);
     }
     return built;
@@ -1341,29 +1341,30 @@ VkPipeline NVxx_renderer::get_pipeline(const NVxx::graphics::render_state_t &sta
         }
     }
     if (reads) *reads = blends_in_shader(blend);
-    return get_generic_pipeline(state, assembly, blend);
+    return get_generic_pipeline(state, assembly, blend, fragment && fragment->words[41] & biased_bit);
 }
 
 VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
-                                               NVxx::target_blend blend) {
+                                               NVxx::target_blend blend, bool biased) {
     adopt_prebuild();
-    if (fixed) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend)));
-    const u64 key = generic_key(state, assembly, blend) ^ static_cast<u64>(state.blend_equation & signed_equation) << 16;
+    if (fixed) return fixed_pipeline(fixed_index(state, assembly, writing_of(state, blend), biased));
+    const u64 key = generic_key(state, assembly, blend) ^
+                    static_cast<u64>((state.blend_equation & signed_equation) | (biased ? biased_bit : 0)) << 16;
     if (const auto found = pipelines.find(key); found != pipelines.end()) return found->second;
     const timed_ns building{generic_pipeline_ns};
     generic_pipeline_count.add(1);
-    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend);
+    const VkPipeline generic = build_pipeline(state, assembly, nullptr, blend, false, biased);
     if (generic) pipelines.emplace(key, generic);
     return generic;
 }
 
 u32 NVxx_renderer::fixed_index(const NVxx::graphics::render_state_t &state, topology assembly,
-                               colour_write writing) const {
+                               colour_write writing, bool biased) const {
     const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
                         smooth_depth_fragment_shader;
     if (assembly == topology::line_quads) assembly = topology::triangles;
-    return (((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
-            static_cast<u32>(smooth)) * 2 + static_cast<u32>((state.blend_equation & signed_equation) != 0);
+    return ((((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
+             static_cast<u32>(smooth)) * 2 + static_cast<u32>((state.blend_equation & signed_equation) != 0)) * 2 + static_cast<u32>(biased);
 }
 
 VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
@@ -1381,19 +1382,20 @@ VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
 void NVxx_renderer::build_fixed(u32 index) {
     fixed_set &set = *fixed;
     NVxx::graphics::render_state_t state{};
-    state.color_mask = (index >> 3) & 1 ? 0x01010101u : 0;
-    state.depth_replace = (index >> 2) & 1;
-    state.poly_smooth = (index >> 1) & 1;
-    state.blend_equation = index & 1 ? 0xf005 : 0x8006;
-    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 16), nullptr, NVxx::target_blend::none);
+    state.color_mask = (index >> 4) & 1 ? 0x01010101u : 0;
+    state.depth_replace = (index >> 3) & 1;
+    state.poly_smooth = (index >> 2) & 1;
+    state.blend_equation = (index >> 1) & 1 ? 0xf005 : 0x8006;
+    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 32), nullptr, NVxx::target_blend::none, false,
+                                               index & 1);
     {
         std::lock_guard guard(set.lock);
         set.pipelines[index] = pipeline;
         set.progress[index].store(fixed_set::built, std::memory_order_release);
     }
     set.done.notify_all();
-    if (set.finished.fetch_add(1, std::memory_order_relaxed) + 1 == set.order.size()) {
-        std::fprintf(stderr, "\nNVxx_renderer: %zu fixed pipelines built in %.0f ms", set.order.size(),
+    if (!(index & 3) && set.finished.fetch_add(1, std::memory_order_relaxed) + 1 == set.counted) {
+        std::fprintf(stderr, "\nNVxx_renderer: %u fixed pipelines built in %.0f ms", set.counted,
                      std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - set.started).count());
         warm_transforms();
     }
@@ -1416,7 +1418,10 @@ void NVxx_renderer::start_fixed() {
             for (u32 depth = 0; depth < 2; ++depth)
                 for (u32 smooth = 0; smooth < 2; ++smooth)
                     if (!smooth || (assembly == topology::triangles && smoothing))
-                        fixed->order.push_back((((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 2 + smooth) * 2);
+                        fixed->order.push_back((((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 2 + smooth) * 4);
+    fixed->counted = static_cast<u32>(fixed->order.size());
+    if (!ctx->sampler_lod_bias)
+        for (u32 i = 0; i < fixed->counted; ++i) fixed->order.push_back(fixed->order[i] + 1);
     const u32 threads = std::clamp<u32>(static_cast<u32>(WorkPool::physical_cores()), 1, 4);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
@@ -1589,7 +1594,7 @@ void NVxx_renderer::stop_compiler() {
 }
 
 VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
-                                         const fragment_words *fragment, NVxx::target_blend target, bool blender) {
+                                         const fragment_words *fragment, NVxx::target_blend target, bool blender, bool biased) {
     VkPipelineShaderStageCreateInfo shaders[2]{};
     shaders[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -1624,9 +1629,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.dataSize = sizeof constants;
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
-    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) |
-                                    (specializing || ctx->sampler_lod_bias ? 0 : biased_bit)) {
-        // A pipeline for any draw stands in for a draw's own until that is built, without the LOD bias.
+    } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
+        // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
         entries[0] = {42, 0, sizeof(u32)};
         specialization.mapEntryCount = 1;

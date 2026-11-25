@@ -217,7 +217,8 @@ private:
     };
     static fragment_words fragment_words_of(const draw_state_gpu &state);
     static void add_lod_biases(draw_state_gpu &state, const NVxx::graphics::draw_capture_t &draw);
-    VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend);
+    VkPipeline get_generic_pipeline(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
+                                    bool biased);
     VkPipeline get_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
                             const fragment_words *fragment = nullptr,
                             NVxx::target_blend blend = NVxx::target_blend::none, bool *reads = nullptr,
@@ -249,7 +250,8 @@ private:
     std::unique_ptr<generic_prebuild> prebuild;
     void adopt_prebuild();
     VkPipeline build_pipeline(const NVxx::graphics::render_state_t &state, topology assembly,
-                              const fragment_words *fragment, NVxx::target_blend target, bool blender = false);
+                              const fragment_words *fragment, NVxx::target_blend target, bool blender = false,
+                              bool biased = false);
     struct specialized_key {
         u64 state{};
         fragment_words fragment{};
@@ -327,7 +329,7 @@ private:
     [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
                                           bool blender = false) const;
     struct fixed_set {
-        static constexpr u32 count = 4 * 2 * 2 * 2 * 2;
+        static constexpr u32 count = 4 * 2 * 2 * 2 * 2 * 2;
         enum : u8 { waiting, building, built };
         std::array<std::atomic<u8>, count> progress{};
         std::array<VkPipeline, count> pipelines{};
@@ -335,12 +337,13 @@ private:
         std::condition_variable done{};
         std::atomic<bool> stopping{};
         std::vector<u32> order{};
+        u32 counted{}; // of these, what a start waits for
         std::vector<pthread_t> threads{};
         std::chrono::steady_clock::time_point started{};
         std::atomic<u32> finished{};
     };
     std::unique_ptr<fixed_set> fixed{};
-    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing) const;
+    u32 fixed_index(const NVxx::graphics::render_state_t &state, topology assembly, colour_write writing, bool biased) const;
     VkPipeline fixed_pipeline(u32 index);
     void build_fixed(u32 index);
     void start_fixed();
