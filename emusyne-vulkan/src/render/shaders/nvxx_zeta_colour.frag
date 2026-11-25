@@ -1,8 +1,8 @@
 #version 450
 #extension GL_EXT_multiview : enable
 // A zeta buffer in memory holds the Z24S8 word (Z in bits 31:8, stencil in 7:0).
-layout(set = 0, binding = 0) uniform sampler2DArray depth_image;
-layout(set = 0, binding = 1) uniform usampler2DArray stencil_image;
+layout(set = 3, binding = 0) uniform sampler2DArray depth_image;
+layout(set = 3, binding = 1) uniform usampler2DArray stencil_image;
 layout(push_constant) uniform Zeta { uint argb; } pc;
 layout(location = 0) out vec4 out_color;
 void main() {

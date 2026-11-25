@@ -365,6 +365,8 @@ private:
     // Mercenaries copies its multisampled depth into a 1x zeta buffer that way, drawn as colour.
     // A 2D blit that blends, or whose surface format fixes the alpha, is drawn the same way.
     VkShaderModule blit_fragment{}, zeta_colour_fragment{}, colour_zeta_fragment{};
+    static constexpr u32 zeta_set = 3;
+    static constexpr VkShaderStageFlags zeta_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayout zeta_set_layout{};
     VkPipelineLayout zeta_layout{};
     VkPipeline blit_pipeline{}, zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}, colour_zeta_stencil_pipeline{};

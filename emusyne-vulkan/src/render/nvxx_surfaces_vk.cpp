@@ -294,7 +294,7 @@ bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &to);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, blit_pipeline);
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, 0, 1, &set, 0, nullptr);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
     const f32 part = static_cast<f32>(beta) / 255.f;
     const bool fixed = alpha != NVxx::graphics::blit_capture_t::source;
     const f32 constants[4]{part, part, part, fixed ? 1.f : part};
@@ -304,7 +304,7 @@ bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_
     const f32 push[5]{scale_x, scale_y, static_cast<f32>(from.offset.x) - static_cast<f32>(to.offset.x) * scale_x,
                       static_cast<f32>(from.offset.y) - static_cast<f32>(to.offset.y) * scale_y,
                       fixed ? static_cast<f32>(alpha == NVxx::graphics::blit_capture_t::ones) : -1.f};
-    vkCmdPushConstants(command, zeta_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
+    vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
     vkCmdDraw(command, 3, 1, 0, 0);
     ctx->CmdEndRendering(command);
     return true;
@@ -636,9 +636,9 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_colour_pipeline);
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, 0, 1, &set, 0, nullptr);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
     const u32 push[2]{argb, 0};
-    vkCmdPushConstants(command, zeta_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
+    vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
     vkCmdDraw(command, 3, 1, 0, 0);
     ctx->CmdEndRendering(command);
     return true;
@@ -707,11 +707,11 @@ void NVxx_renderer::colour_as_zeta(VkCommandBuffer command, depth_target &depth,
                               0, 1};
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, 0, 1, &set, 0, nullptr);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
     u32 push[2]{0, 0};
     if (colour.channels & 0x01010100u) {
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, colour_zeta_depth_pipeline);
-        vkCmdPushConstants(command, zeta_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
+        vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
         vkCmdDraw(command, 3, 1, 0, 0);
     }
     if (colour.channels & 1u) {
@@ -724,7 +724,7 @@ void NVxx_renderer::colour_as_zeta(VkCommandBuffer command, depth_target &depth,
         for (u32 bit = 0; bit < 8; ++bit) {
             push[1] = bit;
             vkCmdSetStencilWriteMask(command, VK_STENCIL_FACE_FRONT_AND_BACK, 1u << bit);
-            vkCmdPushConstants(command, zeta_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
+            vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
             vkCmdDraw(command, 3, 1, 0, 0);
         }
     }

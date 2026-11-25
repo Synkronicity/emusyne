@@ -1903,13 +1903,23 @@ bool NVxx_renderer::make_zeta_pipelines() {
         if (vkCreateDescriptorSetLayout(ctx->device, &create, nullptr, &zeta_set_layout) != VK_SUCCESS) return false;
     }
     if (!zeta_layout) {
-        const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 5 * sizeof(u32)};
+        // As the draws' layout below this set, so that a blit or a conversion among them leaves their sets bound.
+        const VkPushConstantRange range{zeta_stages, 0, sizeof(draw_push)};
+        std::array<VkDescriptorSetLayout, zeta_set + 1> sets{descriptor_layout, vertex_layout, pixel_layout, zeta_set_layout};
+        VkDescriptorSetLayout empty{};
+        if (!pixel_layout) {
+            const VkDescriptorSetLayoutCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            if (vkCreateDescriptorSetLayout(ctx->device, &create, nullptr, &empty) != VK_SUCCESS) return false;
+            sets[2] = empty;
+        }
         VkPipelineLayoutCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        create.setLayoutCount = 1;
-        create.pSetLayouts = &zeta_set_layout;
+        create.setLayoutCount = static_cast<u32>(sets.size());
+        create.pSetLayouts = sets.data();
         create.pushConstantRangeCount = 1;
         create.pPushConstantRanges = &range;
-        if (vkCreatePipelineLayout(ctx->device, &create, nullptr, &zeta_layout) != VK_SUCCESS) return false;
+        const VkResult made = vkCreatePipelineLayout(ctx->device, &create, nullptr, &zeta_layout);
+        if (empty) vkDestroyDescriptorSetLayout(ctx->device, empty, nullptr);
+        if (made != VK_SUCCESS) return false;
     }
     if (!zeta_sampler) {
         VkSamplerCreateInfo create{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
