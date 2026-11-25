@@ -101,9 +101,11 @@ CT_OPTION_CHOICES(timing_choices,
     CT_CHOICE("lle", "LLE", 0),
     CT_CHOICE("hle_uncapped", "HLE/uncapped", 2),
     CT_CHOICE("hle_paced", "HLE/paced", 1));
-CT_OPTION_CHOICES(gpu_commands_choices,
-    CT_CHOICE("instant", "Instant", 0),
-    CT_CHOICE("slower", "Slower", 1));
+CT_OPTION_CHOICES(gpu_timing_choices,
+    CT_CHOICE("auto", "Automatic", 0),
+    CT_CHOICE("instant", "Simulated (instant)", 1),
+    CT_CHOICE("slow", "Simulated (slow)", 2),
+    CT_CHOICE("host", "Your GPU", 3));
 CT_OPTION_CHOICES(drive_timing_choices,
     CT_CHOICE("instant", "Instant (buggy)", 0),
     CT_CHOICE("fast", "Fast", 1),
@@ -205,11 +207,11 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("For testing: the game sees the GPU's work done this many times faster "
                        "than this computer's GPU does it, in HLE timing. What the GPU really "
                        "takes beyond that falls behind. Applies at once.")),
-    CT_CORE_OPTION_CHOICE("xbox_gpu_commands", "GPU command submission", 0, gpu_commands_choices,
+    CT_CORE_OPTION_CHOICE("xbox_gpu_timing", "GPU timing", 0, gpu_timing_choices,
         CT_OPTION_CATEGORY("Timing"),
-        CT_OPTION_HELP("In LLE and HLE/paced: how fast the GPU takes a game's commands. Instant: a "
-                       "frame's at once. Slower: nearer a console, over some milliseconds, for "
-                       "games that wait on it. Some games choose it themselves. Applies at the next frame.")),
+        CT_OPTION_HELP("What a game sees its GPU take. Automatic: your GPU in HLE/uncapped, simulated (instant) "
+                       "in LLE and HLE/paced, unless a game needs another. Simulated (slow): nearer a console, "
+                       "for games that wait on it. Your GPU: as instant in LLE. Applies at the next frame.")),
     CT_CORE_OPTION_BOOL("xbox_cpu_cycles", "Count CPU cycles (uncapped)", 1,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Timing"),
         CT_OPTION_HELP("Uncapped HLE: count the CPU's modeled cycles, for measuring its speed (MHz, "

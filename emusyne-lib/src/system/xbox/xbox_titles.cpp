@@ -74,7 +74,7 @@ constexpr title_entry titles[] = {
     {0x49470079, {.widescreen = true}}, // Atari Anthology
     {0x4143000a, {.widescreen = true}}, // ATV Quad Power Racing 2
     {0x4d530007, {.widescreen = true}}, // Azurik: Rise of Perathia
-    {0x4950000a, {.gpu_commands = 1}}, // Baldur's Gate: Dark Alliance II
+    {0x4950000a, {.gpu_time = gpu_timing::slow}}, // Baldur's Gate: Dark Alliance II
     {0x45410389, {.widescreen = true}}, // Batman Begins
     {0x454d0002, {.fixes = bmt_fixes}}, // Big Mutha Truckers
     {0x45410083, {.widescreen = true}}, // Black
@@ -422,7 +422,8 @@ void core::set_disc_title(const title_info &title) {
     title_fixes_request.store(title.id, std::memory_order_release);
     title_drive_timing = quirks_of(title.id).drive_timing;
     title_flip_interval = quirks_of(title.id).flip_interval;
-    title_gpu_commands = quirks_of(title.id).gpu_commands;
+    title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
+    gpu_timing_changed.store(true, std::memory_order_release);
     drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     static const char *const timing_names[3] = {"Instant", "Fast", "Realistic"};
     std::string regions;
@@ -436,7 +437,7 @@ void core::set_disc_title(const title_info &title) {
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
-                     title_gpu_commands > 0 ? ", takes GPU commands in time" : "");
+                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "");
     if (before_first_frame()) apply_console_options();
 }
 

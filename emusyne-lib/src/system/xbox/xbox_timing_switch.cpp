@@ -90,8 +90,24 @@ void core::leave_dynamic_timing() {
                  static_cast<unsigned long long>(frames));
 }
 
+gpu_timing core::gpu_timing_now() const {
+    gpu_timing timing = gpu_timing_option.load(std::memory_order_relaxed);
+    if (timing == gpu_timing::automatic) timing = title_gpu_timing.load(std::memory_order_relaxed);
+    if (timing == gpu_timing::automatic) timing = dynamic.enabled && !dynamic.paced ? gpu_timing::host : gpu_timing::instant;
+    return timing == gpu_timing::host && !dynamic.enabled ? gpu_timing::instant : timing;
+}
+
 void core::apply_fence_policy() {
-    honest_fences = forced_fences == 1 || (forced_fences == 0 && dynamic.enabled && !dynamic.paced);
+    const gpu_timing timing = gpu_timing_now();
+    honest_fences = forced_fences ? forced_fences == 1 : timing == gpu_timing::host;
     if (gpu.host.renderer.drawn) gpu.host.renderer.finished = honest_fences ? gpu.host.renderer.drawn : nullptr;
+    const u64 word_ns = timing == gpu_timing::slow ? NVxx::core::console_word_ns : 0;
+    if (word_ns == gpu.command_time() && timing == gpu_timing_in_use) return;
+    if (word_ns != gpu.command_time()) gpu.take_time(word_ns);
+    gpu_timing_in_use = timing;
+    static constexpr const char *names[] = {"", "simulated, instant", "simulated, slow", "this computer's"};
+    if (frames || console_diagnostics)
+        std::fprintf(stderr, "[xbox] GPU timing: %s (frame %llu)\n", names[static_cast<u32>(timing)],
+                     static_cast<unsigned long long>(frames));
 }
 }

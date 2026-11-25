@@ -577,7 +577,7 @@ u32 core::finish_frame() {
     apply_x87_precision_request();
     apply_sse_exact_request();
     apply_cpu_cycles_request();
-    apply_gpu_commands_request();
+    apply_gpu_timing_change();
     apply_network_request();
     apply_title_fixes();
     gpu.present_interval = title_loaded() ? static_cast<u32>(std::max(0, frame_limit.load(std::memory_order_relaxed))) : 0;

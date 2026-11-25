@@ -77,11 +77,13 @@ struct core final : jsm_system {
     bool honest_fences{};
     u8 forced_fences{};
     void apply_fence_policy();
-    // The GPU takes its commands in time, as a console's: the title's own (-1 none) or the option's.
-    bool gpu_commands_slower{};
-    i8 title_gpu_commands{-1};
-    std::atomic<i32> gpu_commands_request{-1};
-    void apply_gpu_commands_request();
+    // What the game sees the GPU take: no time, a console's over its commands, or what this computer's GPU takes over
+    // its drawing (honest fences), which a fixed clock has no measure of. Automatic: the title's own, or by the timing.
+    std::atomic<gpu_timing> gpu_timing_option{gpu_timing::automatic}, title_gpu_timing{gpu_timing::automatic};
+    std::atomic<bool> gpu_timing_changed{};
+    gpu_timing gpu_timing_in_use{gpu_timing::automatic};
+    [[nodiscard]] gpu_timing gpu_timing_now() const;
+    void apply_gpu_timing_change();
     UART8250::core uart;
     LPC lpc{this};
     PIT pit{this};

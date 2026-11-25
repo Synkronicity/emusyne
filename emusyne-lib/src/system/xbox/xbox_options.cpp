@@ -15,8 +15,10 @@ void core::option_changed(const char *key, i32 value) {
     if (!std::strcmp(key, "xbox_fast_sse")) sse_exact_request.store(value == 0, std::memory_order_release);
     if (!std::strcmp(key, "xbox_gpu_speed") && value >= 1 && value <= 8)
         gpu_speed.store(static_cast<u32>(value), std::memory_order_relaxed);
-    if (!std::strcmp(key, "xbox_gpu_commands") && value >= 0 && value <= 1)
-        gpu_commands_request.store(value, std::memory_order_release);
+    if (!std::strcmp(key, "xbox_gpu_timing") && value >= 0 && value <= 3) {
+        gpu_timing_option.store(static_cast<gpu_timing>(value), std::memory_order_relaxed);
+        gpu_timing_changed.store(true, std::memory_order_release);
+    }
     if (!std::strcmp(key, "xbox_cpu_cycles") && value >= 0 && value <= 1)
         cpu_cycles_request.store(value, std::memory_order_release);
     if (!std::strcmp(key, "xbox_dsp_emulation") && value >= 0 && value <= 1) {
@@ -102,14 +104,8 @@ void core::apply_cpu_cycles_request() {
                      static_cast<unsigned long long>(frames));
 }
 
-void core::apply_gpu_commands_request() {
-    const i32 request = gpu_commands_request.exchange(-1, std::memory_order_acq_rel);
-    if (request >= 0) gpu_commands_slower = request != 0;
-    const bool slower = title_gpu_commands >= 0 ? title_gpu_commands != 0 : gpu_commands_slower;
-    if (slower == (gpu.command_time() != 0)) return;
-    gpu.take_time(slower ? NVxx::core::console_word_ns : 0);
-    std::fprintf(stderr, "[xbox] the GPU takes its commands %s (frame %llu)\n", slower ? "in time" : "at once",
-                 static_cast<unsigned long long>(frames));
+void core::apply_gpu_timing_change() {
+    if (gpu_timing_changed.exchange(false, std::memory_order_acq_rel)) apply_fence_policy();
 }
 
 void core::apply_sse_exact_request() {

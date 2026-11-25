@@ -37,6 +37,8 @@ struct title_fix {
     std::span<const code_site> sites;
 };
 
+enum class gpu_timing : u8 { automatic, instant, slow, host };
+
 struct title_quirks {
     // It draws anamorphic 16:9 when the dashboard's video setting is Widescreen.
     bool widescreen{};
@@ -48,8 +50,8 @@ struct title_quirks {
     // still holds its memory, leaves the animation's last effect none.
     i8 drive_timing{-1};
     // It loads while a busier thread waits for the GPU, which Direct3D does asleep or spinning by how far behind the
-    // GPU's GET is: 1, the GPU takes its commands in time.
-    i8 gpu_commands{-1};
+    // GPU's GET is: slow.
+    gpu_timing gpu_time{gpu_timing::automatic};
     // The variable its own vblank handler paces its flips by, in vblanks a frame (1 or 2), where it flips by itself:
     // its own 30 a second. Held in the push buffer, the frame reads to the title as a GPU over its time and its
     // dynamic resolution falls to its floor.
