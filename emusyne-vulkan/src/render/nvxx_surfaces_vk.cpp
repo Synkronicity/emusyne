@@ -143,6 +143,7 @@ bool NVxx_renderer::make_color_image(gpu_surface &surface, u32 width, u32 height
     image.format = VK_FORMAT_R8G8B8A8_UNORM;
     image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (shader_blends()) image.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     VmaAllocation ca{};
     if (vmaCreateImage(allocator, &image, &allocation, &surface.color, &ca, nullptr) != VK_SUCCESS) return false;
     surface.color_allocation = ca;
