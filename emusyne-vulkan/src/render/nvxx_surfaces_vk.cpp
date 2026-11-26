@@ -213,6 +213,7 @@ void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *targ
     vkCmdCopyImage(command, source->color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target->color,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     target->drawn = source->drawn;
+    ++target->other_writes;
     target->channels = source->channels;
     // The draw this pass begins with may read it as a texture.
     if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -242,6 +243,7 @@ void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, cons
                        {{static_cast<i32>(dx0), static_cast<i32>(dy0)}, {dx1 - dx0, dy1 - dy0}}, blit.beta, blit.alpha))
             return;
         target.drawn = ++draw_serial;
+        ++target.other_writes;
         target.channels = gpu_surface::every_channel;
         return;
     }
@@ -269,6 +271,7 @@ void NVxx_renderer::copy_blit(VkCommandBuffer command, gpu_surface &target, cons
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
     }
     target.drawn = ++draw_serial;
+    ++target.other_writes;
     target.channels = gpu_surface::every_channel;
 }
 
@@ -332,6 +335,7 @@ void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &s
     for (auto &[key, other] : surfaces)
         if (other.color_offset == offset && other.drawn && (!last || other.drawn > last->drawn)) last = &other;
     surface.drawn = ++draw_serial;
+    ++surface.other_writes;
     surface.channels = gpu_surface::every_channel;
     if (!last || last == &surface || last->pitch == surface.pitch) return;
     for (const auto &[key, depth] : depth_targets)
@@ -349,6 +353,7 @@ void NVxx_renderer::mark_brought(const NVxx::render_batch &batch, gpu_surface &s
                 if (layout.pitch == surface.pitch) return;
                 if (layout.pitch == last->pitch && NVxx::texture_reads_target(layout.color, last->format)) {
                     last->drawn = ++draw_serial;
+                    ++last->other_writes;
                     return;
                 }
             }
@@ -425,7 +430,7 @@ VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) 
 // MUTABLE_FORMAT, which may cost every target its compression. A draw reading the target it
 // draws into reads its contents before the draw, as the card's texture unit reads memory.
 VkImageView NVxx_renderer::sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color,
-                                            bool signed_channels) {
+                                            bool signed_channels, size_t through) {
     if (!surface.color || (signed_channels && NVxx::surface_bytes(surface.format) != 4)) return VK_NULL_HANDLE;
     u8 byte_of[4];
     const u32 order = NVxx::surface_bytes(surface.format) == 4 && NVxx::texel_byte_order(color, byte_of)
@@ -439,7 +444,8 @@ VkImageView NVxx_renderer::sample_copy_view(VkCommandBuffer command, gpu_surface
         image.mipLevels = image.arrayLayers = 1;
         image.samples = VK_SAMPLE_COUNT_1_BIT;
         image.tiling = VK_IMAGE_TILING_OPTIMAL;
-        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                      (copy_box_pipeline ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
         VmaAllocationCreateInfo allocation{};
         allocation.usage = VMA_MEMORY_USAGE_AUTO;
         VmaAllocation made{};
@@ -450,20 +456,29 @@ VkImageView NVxx_renderer::sample_copy_view(VkCommandBuffer command, gpu_surface
         surface.copy_allocation = made;
         surface.copy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         surface.copy_drawn = ~u64{0};
+        surface.copy_width = image.extent.width;
+        surface.copy_height = image.extent.height;
     }
     if (surface.copy_drawn != surface.drawn) {
-        image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
-                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        image_barrier(command, surface.copy, VK_IMAGE_ASPECT_COLOR_BIT, surface.copy_layout,
-                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageCopy region{};
-        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.extent = {scaled(surface.width, surface.sixths), scaled(surface.height, surface.sixths), 1};
-        vkCmdCopyImage(command, surface.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.copy,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        image_barrier(command, surface.copy, VK_IMAGE_ASPECT_COLOR_BIT, surface.copy_layout,
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (!copy_by_box(command, surface, through)) {
+            image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            image_barrier(command, surface.copy, VK_IMAGE_ASPECT_COLOR_BIT, surface.copy_layout,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageCopy region{};
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {scaled(surface.width, surface.sixths), scaled(surface.height, surface.sixths), 1};
+            vkCmdCopyImage(command, surface.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.copy,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            image_barrier(command, surface.copy, VK_IMAGE_ASPECT_COLOR_BIT, surface.copy_layout,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
         surface.copy_drawn = surface.drawn;
+        auto &box = surface.box;
+        box.open = copy_box_pipeline && !stereo;
+        box.batch = render_generation;
+        box.other = surface.other_writes;
+        box.first = through;
     }
     VkImageView &view = (signed_channels ? surface.copy_signed_views : surface.copy_views)[order];
     if (view) return view;
@@ -472,6 +487,182 @@ VkImageView NVxx_renderer::sample_copy_view(VkCommandBuffer command, gpu_surface
     view = make_swizzled_view(surface.copy, signed_channels ? VK_FORMAT_R8G8B8A8_SNORM : VK_FORMAT_R8G8B8A8_UNORM,
                               order ? byte_order_mapping(byte_of, argb_bytes) : VkComponentMapping{});
     return view;
+}
+
+bool NVxx_renderer::make_box_set(gpu_surface &surface) {
+    if (surface.box_set && surface.box_view == surface.color_view) return true;
+    if (surface.box_set) {
+        defer_destroy([this, old = surface.box_set]() mutable { vkFreeDescriptorSets(ctx->device, copy_box_pool, 1, &old); });
+        surface.box_set = VK_NULL_HANDLE;
+    }
+    if (!copy_box_pool || !surface.color_view || !surface.copy) return false;
+    if (!surface.copy_store_view)
+        surface.copy_store_view = make_view(surface.copy, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (copy_box_check && !surface.check) {
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R8G8B8A8_UNORM;
+        image.extent = {surface.copy_width, surface.copy_height, 1};
+        image.mipLevels = image.arrayLayers = 1;
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &surface.check, &made, nullptr) != VK_SUCCESS) {
+            surface.check = VK_NULL_HANDLE;
+            return false;
+        }
+        surface.check_allocation = made;
+        surface.check_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        surface.check_view = make_view(surface.check, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    if (!surface.copy_store_view || (copy_box_check && !surface.check_view)) return false;
+    VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    info.descriptorPool = copy_box_pool;
+    info.descriptorSetCount = 1;
+    info.pSetLayouts = &copy_box_set_layout;
+    if (vkAllocateDescriptorSets(ctx->device, &info, &surface.box_set) != VK_SUCCESS) {
+        surface.box_set = VK_NULL_HANDLE;
+        return false;
+    }
+    const VkDescriptorBufferInfo boxes{copy_boxes.buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorImageInfo target{VK_NULL_HANDLE, surface.color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo copy{VK_NULL_HANDLE, surface.copy_store_view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo check{VK_NULL_HANDLE, copy_box_check ? surface.check_view : surface.copy_store_view,
+                                      VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 4> writes{};
+    for (u32 i = 0; i < writes.size(); ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = surface.box_set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = &boxes;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[1].pImageInfo = &target;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &copy;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[3].pImageInfo = &check;
+    vkUpdateDescriptorSets(ctx->device, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    surface.box_view = surface.color_view;
+    return true;
+}
+
+bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, size_t through) {
+    auto &box = surface.box;
+    const u32 width = scaled(surface.width, surface.sixths), height = scaled(surface.height, surface.sixths);
+    u32 reason = !copy_box_pipeline || stereo || !batch_vertex_set ? 4u
+                 : !box.open ? 0u
+                 : surface.other_writes != box.other ? 2u
+                 : box.batch != render_generation || box.first > through || through > prepared_draws.size() ? 3u
+                 : surface.copy_width != width || surface.copy_height != height ? 4u
+                 : 5u;
+    if (reason == 5u) {
+        box_ranges.clear();
+        for (size_t d = box.first; d < through; ++d) {
+            const prepared_draw &draw = prepared_draws[d];
+            const NVxx::graphics::draw_capture_t &drawn = *draw.command;
+            if (!drawn.rs.color_mask) continue;
+            const auto &state = drawn.surface_state;
+            const surface_key key{state.color_offset, state.zeta_offset, 0, 0,
+                                  state.pitch, state.zeta_pitch, NVxx::target_format(state.format), 0};
+            if (const auto found = surfaces.find(key); found == surfaces.end() || &found->second != &surface) continue;
+            // Lines and points reach past their vertices by their width and size, and a face drawn as its edges or
+            // corners by those.
+            if (draw.assembly != topology::triangles || drawn.rs.front_polygon_mode != 0x1b02 ||
+                drawn.rs.back_polygon_mode != 0x1b02 || box_ranges.size() >= 48) {
+                reason = 1u;
+                break;
+            }
+            const std::pair<u32, u32> range{draw.vertex_base, drawn.records + draw.back_records};
+            if (box_ranges.empty() || box_ranges.back() != range) box_ranges.push_back(range);
+        }
+    }
+    if (reason != 5u || !make_box_set(surface)) {
+        ++whole_copies[std::min(reason, 4u)];
+        return false;
+    }
+    const u32 slot = copy_box_next++ % copy_box_slots;
+    vkCmdFillBuffer(command, copy_boxes.buffer, static_cast<VkDeviceSize>(slot) * 8 * sizeof(u32), 8 * sizeof(u32), 0x80000000u);
+    if (copy_box_check) {
+        image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        image_barrier(command, surface.check, VK_IMAGE_ASPECT_COLOR_BIT, surface.check_layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy region{};
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.extent = {width, height, 1};
+        vkCmdCopyImage(command, surface.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, surface.check,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        image_barrier(command, surface.check, VK_IMAGE_ASPECT_COLOR_BIT, surface.check_layout, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    image_barrier(command, surface.copy, VK_IMAGE_ASPECT_COLOR_BIT, surface.copy_layout, VK_IMAGE_LAYOUT_GENERAL);
+    const auto written = [&](VkPipelineStageFlags from, VkAccessFlags made) {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = made;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(command, from, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    };
+    written(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_pipeline);
+    const std::array<VkDescriptorSet, 2> sets{surface.box_set, batch_vertex_set};
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_layout, 0, static_cast<u32>(sets.size()),
+                            sets.data(), 0, nullptr);
+    const u32 across = NVxx::samples_across(surface.format) * surface.sixths;
+    const u32 down = NVxx::samples_down(surface.format) * surface.sixths;
+    const f32 size_x = static_cast<f32>(surface.width * surface.sixths / std::max(across, 1u));
+    const f32 size_y = static_cast<f32>(surface.height * surface.sixths / std::max(down, 1u));
+    const f32 view_x = static_cast<f32>(surface.width) * static_cast<f32>(surface.sixths) / static_cast<f32>(scale_one);
+    const f32 view_y = static_cast<f32>(surface.height) * static_cast<f32>(surface.sixths) / static_cast<f32>(scale_one);
+    box_push push{};
+    push.slot = slot;
+    push.total = copy_box_slots * 8;
+    push.width = width;
+    push.height = height;
+    push.scale_x = size_x > 0.f ? view_x / size_x : 1.f;
+    push.scale_y = size_y > 0.f ? view_y / size_y : 1.f;
+    push.margin = 2u + static_cast<u32>(std::ceil(std::max(push.scale_x, push.scale_y)));
+    for (size_t first = 0; first < box_ranges.size(); first += 12) {
+        const u32 count = static_cast<u32>(std::min<size_t>(12, box_ranges.size() - first));
+        for (u32 i = 0; i < count; ++i) {
+            push.range[i][0] = box_ranges[first + i].first;
+            push.range[i][1] = box_ranges[first + i].second;
+        }
+        push.mode = 0;
+        vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(command, count, 1, 1);
+    }
+    written(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    push.mode = 1;
+    vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+    vkCmdDispatch(command, (width + 7) / 8, (height + 7) / 8, 1);
+    if (copy_box_check) {
+        written(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        push.mode = 2;
+        vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(command, (width + 7) / 8, (height + 7) / 8, 1);
+        ++box_checks;
+    }
+    VkImageMemoryBarrier readable{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    readable.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    readable.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    readable.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    readable.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    readable.srcQueueFamilyIndex = readable.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readable.image = surface.copy;
+    readable.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &readable);
+    surface.copy_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ++box_copies;
+    return true;
 }
 
 NVxx_renderer::gpu_surface *NVxx_renderer::region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y) {
@@ -560,6 +751,18 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
 }
 
 void NVxx_renderer::destroy_sample_copy(gpu_surface &surface) {
+    if (surface.box_set) vkFreeDescriptorSets(ctx->device, copy_box_pool, 1, &surface.box_set);
+    surface.box_set = VK_NULL_HANDLE;
+    surface.box_view = VK_NULL_HANDLE;
+    if (surface.copy_store_view) vkDestroyImageView(ctx->device, surface.copy_store_view, nullptr);
+    surface.copy_store_view = VK_NULL_HANDLE;
+    if (surface.check_view) vkDestroyImageView(ctx->device, surface.check_view, nullptr);
+    surface.check_view = VK_NULL_HANDLE;
+    if (surface.check) vmaDestroyImage(allocator, surface.check, static_cast<VmaAllocation>(surface.check_allocation));
+    surface.check = VK_NULL_HANDLE;
+    surface.check_allocation = nullptr;
+    surface.check_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surface.box = {};
     for (auto *views : {&surface.copy_views, &surface.copy_signed_views})
         for (VkImageView &view : *views)
             if (view) vkDestroyImageView(ctx->device, view, nullptr), view = VK_NULL_HANDLE;
@@ -676,6 +879,7 @@ void NVxx_renderer::take_zeta_colour(VkCommandBuffer command, gpu_surface &targe
                          stereo ? target.color_eyes_view : target.color_view, extent, true))
         return;
     target.drawn = latest->written;
+    ++target.other_writes;
     target.channels = 0;
 }
 
@@ -1084,6 +1288,7 @@ bool NVxx_renderer::seed_target(const target_info &target, const std::vector<u32
     if (!surface || surface->width != target.width || surface->height != target.height) return false;
     if (!load_surface_rgba(*surface, pixels.data())) return false;
     surface->drawn = ++draw_serial;
+    ++surface->other_writes;
     surface->channels = gpu_surface::every_channel;
     return true;
 }

@@ -76,6 +76,9 @@ const u32 nvxx_indices_spv[] = {
 const u32 nvxx_overlay_spv[] = {
 #include "nvxx_overlay.comp.spv.inc"
 };
+const u32 nvxx_copy_box_spv[] = {
+#include "nvxx_copy_box.comp.spv.inc"
+};
 const u32 nvxx_transform_specialized_16_spv[] = {
 #include "nvxx_transform_specialized_16.comp.spv.inc"
 };
@@ -976,6 +979,7 @@ bool NVxx_renderer::setup(vk_context *context) {
         if (overlay_check) std::fprintf(stderr, "\nNVxx_renderer: overlay check mode on\n");
     }
     make_texture_decode();
+    make_copy_box();
     vertex_check = test_env("NVXX_VERTEX_CHECK") != nullptr;
 #if !defined(__APPLE__)
     // A draw's vertex arrays decoded on the GPU: the render thread is the busier one here.
@@ -1008,6 +1012,54 @@ bool NVxx_renderer::setup(vk_context *context) {
     white_volume = make_texture(1, 1, 1, white, 1, 1);
     initialized = white_texture.view != VK_NULL_HANDLE && white_volume.view != VK_NULL_HANDLE;
     return initialized;
+}
+
+void NVxx_renderer::make_copy_box() {
+    if (const char *value = test_env("NVXX_COPY_BOX"); value && std::atoi(value) == 0) return;
+    copy_box_check = test_env("NVXX_COPY_BOX_CHECK") != nullptr;
+    copy_box_shader = load_shader(nvxx_copy_box_spv, sizeof nvxx_copy_box_spv);
+    const std::array<VkDescriptorSetLayoutBinding, 4> bindings{{
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
+    VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    set_info.bindingCount = static_cast<u32>(bindings.size());
+    set_info.pBindings = bindings.data();
+    const std::array<VkDescriptorPoolSize, 3> sizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
+                                                     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},
+                                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512}}};
+    VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pool_info.maxSets = 256;
+    pool_info.poolSizeCount = static_cast<u32>(sizes.size());
+    pool_info.pPoolSizes = sizes.data();
+    if (!copy_box_shader || !vertex_layout ||
+        vkCreateDescriptorSetLayout(ctx->device, &set_info, nullptr, &copy_box_set_layout) != VK_SUCCESS ||
+        vkCreateDescriptorPool(ctx->device, &pool_info, nullptr, &copy_box_pool) != VK_SUCCESS)
+        return;
+    const std::array<VkDescriptorSetLayout, 2> sets{copy_box_set_layout, vertex_layout};
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(box_push)};
+    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout_info.setLayoutCount = static_cast<u32>(sets.size());
+    layout_info.pSetLayouts = sets.data();
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(ctx->device, &layout_info, nullptr, &copy_box_layout) != VK_SUCCESS) return;
+    VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    compute.stage.module = copy_box_shader;
+    compute.stage.pName = "main";
+    compute.layout = copy_box_layout;
+    if (!ensure_buffer(copy_boxes, (copy_box_slots + 1) * 8 * sizeof(u32),
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) ||
+        !copy_boxes.map)
+        return;
+    std::memset(copy_boxes.map, 0, copy_boxes.capacity);
+    if (vkCreateComputePipelines(ctx->device, pipeline_cache, 1, &compute, nullptr, &copy_box_pipeline) != VK_SUCCESS)
+        copy_box_pipeline = VK_NULL_HANDLE;
+    if (copy_box_check && copy_box_pipeline) std::fprintf(stderr, "\nNVxx_renderer: copy box check mode on\n");
 }
 
 bool NVxx_renderer::ensure_buffer(host_buffer &buffer, size_t bytes, VkBufferUsageFlags usage, bool readback,
@@ -2654,6 +2706,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     find_fog_writer();
     ensure_state_buffer(std::max<size_t>(states.size(), 1) * state_stride);
     const VkDescriptorSet vertex_set = upload_vertices();
+    batch_vertex_set = vertex_set;
     if (raw_batch) work.give_back_raw();
     if (!state_map || !vertex_set) {
         for (const auto &command : commands)
@@ -2902,6 +2955,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     }
                 if (channels) {
                     target->drawn = ++draw_serial;
+                    ++target->other_writes;
                     target->channels |= (channels & 1) << 16 | (channels & 2) << 7 | (channels & 4) >> 2 | (channels & 8) << 21;
                 }
                 if (flags & 3) target->depth->written = ++draw_serial;
@@ -2958,7 +3012,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                            texture && !texture->volume && source && texture->image == source->color) {
                     end_pass();
                     if (const VkImageView view = sample_copy_view(command_buffer, *source,
-                                                                  (command.stages[stage].format >> 8) & 0xff, true)) {
+                                                                  (command.stages[stage].format >> 8) & 0xff, true,
+                                                                  next_draw - 1)) {
                         signed_views[stage] = view;
                         const u32 rgba = (signed_bits >> 1 & 1) | (signed_bits >> 2 & 1) << 1 | (signed_bits >> 3 & 1) << 2 |
                                          (signed_bits & 1) << 3;
@@ -2981,7 +3036,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                 } else {
                     if (!source->copy || source->copy_drawn != source->drawn) end_pass();
                     if (const VkImageView view = sample_copy_view(command_buffer, *source,
-                                                                  (command.stages[stage].format >> 8) & 0xff, false))
+                                                                  (command.stages[stage].format >> 8) & 0xff, false,
+                                                                  next_draw - 1))
                         views[stage] = view;
                 }
             }
@@ -3180,6 +3236,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     }
     end_run();
     end_pass();
+    batch_vertex_set = VK_NULL_HANDLE;
 
     if (finish) (this->*finish)(work, command_buffer);
     recording_render = false;
@@ -3291,6 +3348,21 @@ void NVxx_renderer::teardown() {
     if (overlay_set_layout) vkDestroyDescriptorSetLayout(ctx->device, overlay_set_layout, nullptr);
     if (overlay_shader) vkDestroyShaderModule(ctx->device, overlay_shader, nullptr);
     if (overlay_pool) vkDestroyDescriptorPool(ctx->device, overlay_pool, nullptr);
+    if (copy_box_pipeline && (copy_box_check || test_env("NVXX_COPY_BOX_STATS"))) {
+        vmaInvalidateAllocation(allocator, static_cast<VmaAllocation>(copy_boxes.allocation), 0, VK_WHOLE_SIZE);
+        const u32 apart = static_cast<const u32 *>(copy_boxes.map)[copy_box_slots * 8];
+        std::fprintf(stderr, "\n[copy-box] %llu copies by box, whole: %llu first, %llu not bounded, %llu other writes, %llu across batches, %llu other; checked %llu, %u pixels apart\n",
+                     static_cast<unsigned long long>(box_copies), static_cast<unsigned long long>(whole_copies[0]),
+                     static_cast<unsigned long long>(whole_copies[1]), static_cast<unsigned long long>(whole_copies[2]),
+                     static_cast<unsigned long long>(whole_copies[3]), static_cast<unsigned long long>(whole_copies[4]),
+                     static_cast<unsigned long long>(box_checks), apart);
+    }
+    if (copy_box_pipeline) vkDestroyPipeline(ctx->device, copy_box_pipeline, nullptr);
+    if (copy_box_layout) vkDestroyPipelineLayout(ctx->device, copy_box_layout, nullptr);
+    if (copy_box_pool) vkDestroyDescriptorPool(ctx->device, copy_box_pool, nullptr);
+    if (copy_box_set_layout) vkDestroyDescriptorSetLayout(ctx->device, copy_box_set_layout, nullptr);
+    if (copy_box_shader) vkDestroyShaderModule(ctx->device, copy_box_shader, nullptr);
+    destroy_buffer(copy_boxes);
     if (transform_pipeline) vkDestroyPipeline(ctx->device, transform_pipeline, nullptr);
     if (general_transform_pipeline) vkDestroyPipeline(ctx->device, general_transform_pipeline, nullptr);
     if (transform_layout) vkDestroyPipelineLayout(ctx->device, transform_layout, nullptr);

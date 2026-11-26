@@ -1,0 +1,69 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=8, local_size_y=8) in;
+
+layout(set=0, binding=0) buffer Boxes { int boxes[]; };
+layout(set=0, binding=1) uniform texture2D target_image;
+layout(set=0, binding=2, rgba8) uniform image2D copy_image;
+layout(set=0, binding=3, rgba8) uniform image2D check_image;
+layout(set=1, binding=6) readonly buffer Transformed { vec4 transformed[]; };
+
+layout(push_constant) uniform Push {
+    uint mode, slot, margin, total;
+    uint width, height;
+    float scale_x, scale_y;
+    uvec2 range[12];
+} pc;
+
+const int lowest = -2147483648;
+shared int reach[5];
+
+void bound() {
+    const uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) { reach[0] = lowest; reach[1] = lowest; reach[2] = lowest; reach[3] = lowest; reach[4] = 0; }
+    barrier();
+    const uvec2 r = pc.range[gl_WorkGroupID.x];
+    const int m = int(pc.margin);
+    int a = lowest, b = lowest, c = lowest, d = lowest, whole = 0;
+    for (uint i = lane; i < r.y; i += 64u) {
+        const vec4 p = transformed[(r.x + i) * 9u];
+        if (!(p.w > 0.0) || any(isnan(p.xy)) || any(isinf(p.xy)) || any(greaterThan(abs(p.xy), vec2(16384.0)))) {
+            whole = 1;
+            continue;
+        }
+        // The rasteriser's 1/16-pixel grid, as nvxx.vert takes the position.
+        const vec2 xy = trunc(p.xy * 16.0) / 16.0 * vec2(pc.scale_x, pc.scale_y);
+        a = max(a, m - int(floor(xy.x)));
+        b = max(b, m - int(floor(xy.y)));
+        c = max(c, int(ceil(xy.x)) + m);
+        d = max(d, int(ceil(xy.y)) + m);
+    }
+    atomicMax(reach[0], a); atomicMax(reach[1], b); atomicMax(reach[2], c); atomicMax(reach[3], d); atomicMax(reach[4], whole);
+    barrier();
+    if (lane == 0u) {
+        const uint at = pc.slot * 8u;
+        atomicMax(boxes[at], reach[0]); atomicMax(boxes[at + 1u], reach[1]);
+        atomicMax(boxes[at + 2u], reach[2]); atomicMax(boxes[at + 3u], reach[3]);
+        atomicMax(boxes[at + 4u], reach[4]);
+    }
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        bound();
+        return;
+    }
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= int(pc.width) || texel.y >= int(pc.height)) return;
+    const uint at = pc.slot * 8u;
+    if (pc.mode == 1u) {
+        if (boxes[at + 4u] <= 0) {
+            if (boxes[at + 2u] == lowest || texel.x > boxes[at + 2u] || texel.y > boxes[at + 3u] ||
+                texel.x < -boxes[at] || texel.y < -boxes[at + 1u])
+                return;
+        }
+        imageStore(copy_image, texel, texelFetch(target_image, texel, 0));
+        return;
+    }
+    if (any(notEqual(imageLoad(copy_image, texel), imageLoad(check_image, texel)))) atomicAdd(boxes[pc.total], 1);
+}

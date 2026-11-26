@@ -627,6 +627,20 @@ private:
         VkImageLayout copy_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u64 copy_drawn{};
         std::array<VkImageView, 5> copy_views{}, copy_signed_views{};
+        u32 copy_width{}, copy_height{};
+        VkImageView copy_store_view{};
+        VkImage check{};
+        void *check_allocation{};
+        VkImageLayout check_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImageView check_view{};
+        VkDescriptorSet box_set{};
+        VkImageView box_view{};
+        u64 other_writes{};
+        struct written_box {
+            bool open{};
+            u64 batch{}, other{};
+            size_t first{};
+        } box;
         // Sub-rectangles of it pitch-linear textures read inside its memory, at its pitch:
         // Prince of Persia's glow chain draws each smaller image below the last in one target and
         // reads it back so.
@@ -670,12 +684,34 @@ private:
     void find_zeta_pairs();
     VkImageView zeta_colour_view(depth_target &depth, u32 color);
     VkImageView surface_sample_view(gpu_surface &surface, u32 color);
-    VkImageView sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color, bool signed_channels);
+    VkImageView sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color, bool signed_channels,
+                                 size_t through);
     gpu_surface *region_surface(const NVxx::graphics::tex_stage_t &stage, u32 &x, u32 &y);
     bool region_stale(const gpu_surface &surface, u32 x, u32 y, u32 width, u32 height) const;
     VkImageView region_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 x, u32 y, u32 width, u32 height,
                                  u32 color);
     void destroy_sample_copy(gpu_surface &surface);
+    static constexpr u32 copy_box_slots = 16384;
+    struct box_push {
+        u32 mode, slot, margin, total;
+        u32 width, height;
+        f32 scale_x, scale_y;
+        u32 range[12][2];
+    };
+    VkShaderModule copy_box_shader{};
+    VkDescriptorSetLayout copy_box_set_layout{};
+    VkPipelineLayout copy_box_layout{};
+    VkPipeline copy_box_pipeline{};
+    VkDescriptorPool copy_box_pool{};
+    host_buffer copy_boxes{};
+    u32 copy_box_next{};
+    VkDescriptorSet batch_vertex_set{};
+    bool copy_box_check{};
+    u64 box_copies{}, box_checks{}, whole_copies[5]{};
+    void make_copy_box();
+    bool make_box_set(gpu_surface &surface);
+    std::vector<std::pair<u32, u32>> box_ranges;
+    bool copy_by_box(VkCommandBuffer command, gpu_surface &surface, size_t through);
     VkImageView make_swizzled_view(VkImage image, VkFormat format, VkComponentMapping components, u32 layers = 1);
     gpu_surface *colour_over_zeta(depth_target &depth);
     void colour_as_zeta(VkCommandBuffer command, depth_target &depth, gpu_surface &colour);
