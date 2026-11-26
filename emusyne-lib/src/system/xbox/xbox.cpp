@@ -400,6 +400,7 @@ void core::reset() {
     ide_pci = {};
     ata.reset();
     ide_done_at = ide_done_cpu = 0;
+    late_disk = false;
     hdd_timing.reset(0);
     dvd_timing.reset(0);
     net_pci = {};

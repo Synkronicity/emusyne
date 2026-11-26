@@ -467,6 +467,18 @@ bool image::read(u64 offset, std::span<u8> out) {
     return read_view(live, offset, out);
 }
 
+bool image::next_data(u64 offset, u64 end, u64 &first) {
+    const bool backed = backing_qcow2 || backing_raw;
+    while (offset < end) {
+        RUN run;
+        if (!map(live, offset, end - offset, run)) return false;
+        if (run.kind != RK_zero && (run.kind != RK_unallocated || backed)) break;
+        offset += run.bytes;
+    }
+    first = offset;
+    return true;
+}
+
 bool image::read_snapshot(u32 index, u64 offset, std::span<u8> out) {
     if (index >= snaps.size()) return fail("no snapshot " + std::to_string(index));
     if (snapshot_view.snapshot != index) {

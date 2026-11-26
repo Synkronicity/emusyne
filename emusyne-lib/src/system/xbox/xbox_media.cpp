@@ -66,6 +66,72 @@ bool flush_hdd_image(void *opaque) {
     disk_request r{&board.ata.hdd_rd, 0, nullptr, nullptr, 0, false};
     return disk_call(board, r);
 }
+
+// On the dynamic clock a drive that is not instant answers when the host has: the machine runs on meanwhile.
+bool answers_late(const core &board, const disc_reader &reader) {
+    return reader.start && board.dynamic.enabled && board.drive_timing_mode != core::drive_timing::instant;
+}
+
+disc_answers late_call(core &board, const disc_reader &reader, u64 offset, u8 *out, u64 bytes, bool take) {
+    struct request { const disc_reader *reader; u64 offset; u8 *out; u64 bytes; bool take; disc_answers answer; };
+    request r{&reader, offset, out, bytes, take, DA_failed};
+    const auto run = [](void *context) {
+        auto &q = *static_cast<request *>(context);
+        q.answer = q.take ? q.reader->take(q.reader->ctx, q.out, q.bytes) : q.reader->start(q.reader->ctx, q.offset, q.out, q.bytes);
+        return 0;
+    };
+    if (board.host_call) board.host_call(run, &r);
+    else run(&r);
+    if (out && r.answer == DA_done) jsm::g_ram_write_log.note(out, bytes);
+    return r.answer;
+}
+
+disc_answers start_hdd_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    if (!answers_late(board, board.ata.hdd_rd))
+        return (bytes ? read_hdd_image(opaque, offset, out, bytes) : flush_hdd_image(opaque)) ? DA_done : DA_failed;
+    const jsm::stall::scope timed("hard disk start (lba, blocks)", (offset / 512) << 20 | ((bytes / 512) & 0xfffff));
+    const disc_answers answer = late_call(board, board.ata.hdd_rd, offset, out, bytes, false);
+    if (answer == DA_started) board.watch_late_disk();
+    return answer;
+}
+
+disc_answers take_hdd_image(void *opaque, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    return late_call(board, board.ata.hdd_rd, 0, out, bytes, true);
+}
+
+disc_answers start_hdd_write(void *opaque, u64 offset, const u8 *in, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    const disc_reader &reader = board.ata.hdd_rd;
+    if (!reader.start_write || !answers_late(board, reader)) return write_hdd_image(opaque, offset, in, bytes) ? DA_done : DA_failed;
+    const jsm::stall::scope timed("hard disk write start (lba, blocks)", (offset / 512) << 20 | ((bytes / 512) & 0xfffff));
+    struct request { const disc_reader *reader; u64 offset; const u8 *in; u64 bytes; disc_answers answer; };
+    request r{&reader, offset, in, bytes, DA_failed};
+    const auto run = [](void *context) {
+        auto &q = *static_cast<request *>(context);
+        q.answer = q.reader->start_write(q.reader->ctx, q.offset, q.in, q.bytes);
+        return 0;
+    };
+    if (board.host_call) board.host_call(run, &r);
+    else run(&r);
+    if (r.answer == DA_started) board.watch_late_disk();
+    return r.answer;
+}
+
+disc_answers start_disc_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    if (!answers_late(board, board.ata.disc_rd)) return read_disc_image(opaque, offset, out, bytes) ? DA_done : DA_failed;
+    const jsm::stall::scope timed("disc start (lba, blocks)", (offset / 2048) << 20 | ((bytes / 2048) & 0xfffff));
+    const disc_answers answer = late_call(board, board.ata.disc_rd, offset, out, bytes, false);
+    if (answer == DA_started) board.watch_late_disk();
+    return answer;
+}
+
+disc_answers take_disc_image(void *opaque, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    return late_call(board, board.ata.disc_rd, 0, out, bytes, true);
+}
 }
 
 void core::setup_media() {
@@ -90,7 +156,8 @@ void core::setup_media() {
                 return;
             }
             const disc_reader reader = files.disc_rd;
-            if (!board.ata.attach_disc(reader, files.disc_source, &read_disc_image, &board, error)) {
+            if (!board.ata.attach_disc(reader, files.disc_source, &read_disc_image, &start_disc_image, &take_disc_image,
+                                       &board, error)) {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;
             }
@@ -139,7 +206,8 @@ void core::setup_media() {
             return;
         }
         if (!board.ata.attach_hdd_reader(files.disc_rd, files.disc_source, &read_hdd_image, &write_hdd_image,
-                                        &flush_hdd_image, &board, error)) {
+                                        &flush_hdd_image, &start_hdd_image, &take_hdd_image, &start_hdd_write, &board,
+                                        error)) {
             std::fprintf(stderr, "Xbox hard disk: %s\n", error.c_str());
             return;
         }

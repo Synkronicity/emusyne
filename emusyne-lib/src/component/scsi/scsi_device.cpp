@@ -111,6 +111,28 @@ void device::attach_mapped(const u8 *bytes, u64 size, bool cdrom) {
     is_cdrom = cdrom; read_only = true; media_changed = true;
 }
 
+u8 device::read_command(u64 lba, u32 count, std::vector<u8> &out)
+{
+    const u64 len = static_cast<u64>(count) * block_size;
+    if (start_at && read_at && block_size && lba <= size_bytes / block_size && len <= size_bytes - lba * block_size) {
+        out.resize(static_cast<size_t>(len));
+        const disc_answers answer = start_at(read_context, lba * block_size, out.data(), len);
+        if (answer == DA_done) return STATUS_GOOD;
+        if (answer == DA_started) return status_late;
+    } else if (read_blocks(lba, count, out)) return STATUS_GOOD;
+    set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00); // LBA out of range
+    return STATUS_CHECK_CONDITION;
+}
+
+u8 device::take_read(std::vector<u8> &data_in)
+{
+    const disc_answers answer = take_at(read_context, data_in.data(), data_in.size());
+    if (answer == DA_started) return status_late;
+    if (answer == DA_done) return STATUS_GOOD;
+    set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
+    return STATUS_CHECK_CONDITION;
+}
+
 bool device::read_blocks(u64 lba, u32 count, std::vector<u8> &out)
 {
     const jsm::stall::scope timed("disc/disk read (lba, blocks)", lba << 20 | (count & 0xfffff));
@@ -288,11 +310,7 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
         case 0x08: { // READ(6)
             const u64 lba = ((static_cast<u64>(cdb[1]) & 0x1F) << 16) | (static_cast<u64>(cdb[2]) << 8) | cdb[3];
             const u32 count = cdb[4] ? cdb[4] : 256u; // a zero count means 256 blocks
-            if (!read_blocks(lba, count, data_in)) {
-                set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00); // LBA out of range
-                return STATUS_CHECK_CONDITION;
-            }
-            return STATUS_GOOD;
+            return read_command(lba, count, data_in);
         }
 
         case 0x28: { // READ(10)
@@ -301,11 +319,7 @@ u8 device::command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const s
                             (static_cast<u64>(cdb[4]) << 8) | cdb[5];
             const u32 count = (static_cast<u32>(cdb[7]) << 8) | cdb[8];
             if (!count) return STATUS_GOOD;
-            if (!read_blocks(lba, count, data_in)) {
-                set_sense(SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
-                return STATUS_CHECK_CONDITION;
-            }
-            return STATUS_GOOD;
+            return read_command(lba, count, data_in);
         }
 
         case 0x0A: { // WRITE(6)

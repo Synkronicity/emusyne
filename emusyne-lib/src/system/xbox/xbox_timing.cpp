@@ -56,6 +56,7 @@ void core::advance_devices_to(u64 now) {
             ide_done_at = now + std::max<u64>(ide_done_cpu - had, timing_hz / 1'000'000);
         } else {
             ide_done_at = ide_done_cpu = 0;
+            if (late_disk) poll_late_disk();
             update_ide_irq();
         }
     }

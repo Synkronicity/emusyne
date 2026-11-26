@@ -50,7 +50,11 @@ struct channel {
     bool attach_hdd_reader(const disc_reader &reader, std::shared_ptr<void> owner,
                            bool (*read)(void *context, u64 offset, u8 *out, u64 bytes),
                            bool (*write)(void *context, u64 offset, const u8 *in, u64 bytes),
-                           bool (*flush)(void *context), void *context, std::string &error) {
+                           bool (*flush)(void *context),
+                           disc_answers (*start)(void *context, u64 offset, u8 *out, u64 bytes),
+                           disc_answers (*take)(void *context, u8 *out, u64 bytes),
+                           disc_answers (*start_write)(void *context, u64 offset, const u8 *in, u64 bytes), void *context,
+                           std::string &error) {
         if (!reader.read_bytes || !reader.write_bytes || !reader.bytes || reader.bytes % 512) {
             error = "a hard disk must be readable, writable and whole 512-byte sectors";
             return false;
@@ -64,6 +68,9 @@ struct channel {
         d.read_at = read;
         d.write_at = write;
         d.flush_at = flush;
+        d.start_at = start;
+        d.take_at = take;
+        d.start_write_at = start_write;
         d.io_context = context;
         attach_hdd(reader.bytes);
         return true;
@@ -79,6 +86,9 @@ struct channel {
         d.read_at = nullptr;
         d.write_at = nullptr;
         d.flush_at = nullptr;
+        d.start_at = nullptr;
+        d.take_at = nullptr;
+        d.start_write_at = nullptr;
         d.io_context = nullptr;
         d.image_size = 0;
         d.soft_reset();
@@ -107,7 +117,9 @@ struct channel {
     // A disc changes in the open tray while the machine runs: the drive's interface
     // is not reset, and the medium change reaches the host as a unit attention.
     bool attach_disc(const disc_reader &reader, std::shared_ptr<void> owner,
-                     bool (*read)(void *context, u64 offset, u8 *out, u64 bytes), void *context, std::string &error) {
+                     bool (*read)(void *context, u64 offset, u8 *out, u64 bytes),
+                     disc_answers (*start)(void *context, u64 offset, u8 *out, u64 bytes),
+                     disc_answers (*take)(void *context, u8 *out, u64 bytes), void *context, std::string &error) {
         if (!reader.read_bytes || !reader.bytes || reader.bytes % 2048) {
             error = "a disc must hold whole 2048-byte sectors";
             return false;
@@ -116,6 +128,8 @@ struct channel {
         disc_rd = reader;
         disc_source = std::move(owner);
         optical.attach_reader(read, context, reader.bytes, true);
+        optical.start_at = start;
+        optical.take_at = take;
         return true;
     }
 
