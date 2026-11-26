@@ -1519,6 +1519,16 @@ void luminance_textures() {
     NVxx::graphics::tex_stage_t stage{};
     stage.format = 0x06611a29u; // SZ_A8Y8, 64x64, one level
     require(NVxx::layout_of(stage).level_bytes(0) == 64 * 64 * 2, "textures", "A8Y8 takes two bytes a texel");
+    const u8 wide[12]{0x00, 0x00, 0xff, 0xff, 0xee, 0xee, 0x80, 0x80, 0x7f, 0x00, 0xee, 0xee};
+    require(NVxx::decode_texels(0x35, true, 6, wide, 2, 2, nullptr, 0, out) && pixel(out, 0) == 0xff000000u &&
+                pixel(out, 1) == 0xffffffffu && pixel(out, 2) == 0xff808080u && pixel(out, 3) == 0xff000000u,
+            "textures", "linear Y16 is opaque luminance, its word scaled to a byte");
+    const u8 swizzled[8]{0x00, 0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40};
+    require(NVxx::decode_texels(0x32, false, 0, swizzled, 2, 2, nullptr, 0, out) && pixel(out, 0) == 0xff101010u &&
+                pixel(out, 3) == 0xff404040u,
+            "textures", "swizzled Y16 decodes as well");
+    stage.format = 0x06613229u; // SZ_Y16, 64x64, one level
+    require(NVxx::layout_of(stage).level_bytes(0) == 64 * 64 * 2, "textures", "Y16 takes two bytes a texel");
 }
 
 // The two-channel and bump formats: G8B8 (28h; Direct3D's V8U8) repeats blue in red and green in alpha,

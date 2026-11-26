@@ -51,6 +51,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     submit_and_wait(initialize);
     auto [it, inserted] = surfaces.emplace(key, surface);
     find_zeta_pairs();
+    note_alias_sizes(state.color_offset);
     return inserted ? &it->second : nullptr;
 }
 
@@ -125,6 +126,9 @@ void NVxx_renderer::destroy_depth(depth_target &depth) {
     for (VkImageView view : depth.colour_sample_views)
         if (view) vkDestroyImageView(ctx->device, view, nullptr);
     if (depth.colour) vmaDestroyImage(allocator, depth.colour, static_cast<VmaAllocation>(depth.colour_allocation));
+    if (depth.y16_view) vkDestroyImageView(ctx->device, depth.y16_view, nullptr);
+    if (depth.y16_sample_view) vkDestroyImageView(ctx->device, depth.y16_sample_view, nullptr);
+    if (depth.y16) vmaDestroyImage(allocator, depth.y16, static_cast<VmaAllocation>(depth.y16_allocation));
     if (depth.image) vmaDestroyImage(allocator, depth.image, static_cast<VmaAllocation>(depth.allocation));
     depth = {};
 }
@@ -186,15 +190,46 @@ NVxx_renderer::gpu_surface *NVxx_renderer::find_color_surface(
     return exact ? exact : best;
 }
 
+// Targets at one address, pitch and format are one set of pixels. Linear ones of other sizes share the
+// rows and columns they both cover: Driver: Parallel Lines draws its scene 640x672 with its zeta buffer
+// and adds its glow 640x588 with none.
 NVxx_renderer::gpu_surface *NVxx_renderer::latest_alias(gpu_surface *surface) {
     gpu_surface *latest = surface;
     for (auto &[key, other] : surfaces)
         if (other.color_offset == surface->color_offset && other.pitch == surface->pitch &&
             NVxx::target_format(other.format) == NVxx::target_format(surface->format) &&
-            other.width == surface->width && other.height == surface->height && other.color &&
-            other.drawn > latest->drawn)
+            other.sixths == surface->sixths &&
+            ((other.width == surface->width && other.height == surface->height) ||
+             (other.type == 1 && surface->type == 1)) &&
+            other.color && other.drawn > latest->drawn)
             latest = &other;
     return latest;
+}
+
+bool NVxx_renderer::linear_aliases(const gpu_surface &a, const gpu_surface &b) {
+    return a.color_offset == b.color_offset && a.pitch == b.pitch && a.type == 1 && b.type == 1 && a.sixths == b.sixths &&
+           NVxx::target_format(a.format) == NVxx::target_format(b.format);
+}
+
+void NVxx_renderer::note_alias_sizes(u32 offset) {
+    for (auto &[key, surface] : surfaces) {
+        if (surface.color_offset != offset) continue;
+        surface.smaller_alias = false;
+        for (const auto &[other_key, other] : surfaces)
+            if (&other != &surface && linear_aliases(surface, other) &&
+                (other.width > surface.width || other.height > surface.height))
+                surface.smaller_alias = true;
+    }
+}
+
+// A smaller target's pass hands its pixels to the larger ones at its address, which hold the rows and columns
+// beyond it: Driver: Parallel Lines composites its 640x588 glow target's memory as a 640x960 texture, the rows below
+// the glow its scene target's.
+void NVxx_renderer::give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn) {
+    for (auto &[key, other] : surfaces)
+        if (&other != &drawn && linear_aliases(drawn, other) && other.color &&
+            (other.width > drawn.width || other.height > drawn.height))
+            take_alias_colour(command, &other);
 }
 
 // Splinter Cell draws its scene with its zeta buffer bound and composites its bloom
@@ -209,7 +244,8 @@ void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *targ
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy region{};
     region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
-    region.extent = {scaled(target->width, target->sixths), scaled(target->height, target->sixths), 1};
+    region.extent = {scaled(std::min(target->width, source->width), target->sixths),
+                     scaled(std::min(target->height, source->height), target->sixths), 1};
     vkCmdCopyImage(command, source->color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target->color,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     target->drawn = source->drawn;
@@ -322,7 +358,10 @@ bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_
 NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
     gpu_surface *latest = nullptr;
     for (auto &[key, surface] : surfaces)
-        if (surface.color_offset == stage.offset && surface.drawn && (!latest || surface.drawn > latest->drawn))
+        if (surface.color_offset == stage.offset && surface.drawn &&
+            (!latest || surface.drawn > latest->drawn ||
+             (surface.drawn == latest->drawn && static_cast<u64>(surface.width) * surface.height >
+                                                    static_cast<u64>(latest->width) * latest->height)))
             latest = &surface;
     return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
 }
@@ -817,7 +856,8 @@ void NVxx_renderer::destroy_sample_copy(gpu_surface &surface) {
 
 NVxx_renderer::depth_target *NVxx_renderer::zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage) {
     const NVxx::texture_layout layout = NVxx::layout_of(stage);
-    if (!layout.linear || layout.cube || NVxx::depth_texture_bits(layout.color) || NVxx::texel_bytes(layout.color) != 4)
+    if (!layout.linear || layout.cube || NVxx::depth_texture_bits(layout.color) ||
+        (NVxx::texel_bytes(layout.color) != 4 && layout.color != 0x35))
         return nullptr;
     depth_target *latest = nullptr;
     for (auto &[key, depth] : depth_targets)
@@ -861,9 +901,51 @@ bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth)
     return true;
 }
 
+// Midtown Madness 3 reads its depth buffer as linear Y16 (35h) twice as wide, for its fog: each word's halves are
+// two texels, kept to their 16 bits.
+bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
+    if (depth.y16 && depth.y16_written == depth.written) return true;
+    if (!make_zeta_pipelines(depth.floating) || !zeta_y16_pipeline[depth.floating]) return false;
+    if (!depth.y16) {
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R16_UNORM;
+        image.extent = {depth.width * 2, depth.height, 1};
+        if (!fits_device(image.extent)) return false;
+        image.mipLevels = 1;
+        image.arrayLayers = eye_layers();
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &depth.y16, &made, nullptr) != VK_SUCCESS) {
+            depth.y16 = VK_NULL_HANDLE;
+            return false;
+        }
+        depth.y16_allocation = made;
+        depth.y16_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        depth.y16_view = stereo ? make_view(depth.y16, image.format, VK_IMAGE_ASPECT_COLOR_BIT,
+                                            VK_IMAGE_VIEW_TYPE_2D_ARRAY, 2)
+                                : make_view(depth.y16, image.format, VK_IMAGE_ASPECT_COLOR_BIT);
+        // Luminance in each color channel, opaque.
+        depth.y16_sample_view = make_swizzled_view(depth.y16, image.format,
+                                                   {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                                                    VK_COMPONENT_SWIZZLE_ONE},
+                                                   eye_layers());
+    }
+    if (!draw_zeta_words(command, depth, depth.y16, depth.y16_layout, depth.y16_view, {depth.width * 2, depth.height},
+                         false, true))
+        return false;
+    image_barrier(command, depth.y16, VK_IMAGE_ASPECT_COLOR_BIT, depth.y16_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    depth.y16_written = depth.written;
+    return true;
+}
+
 // The zeta buffer's words into an R8G8B8A8 image: their bytes as memory holds them, or as an A8R8G8B8 target does.
 bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
-                                    VkImageView view, VkExtent2D extent, bool argb) {
+                                    VkImageView view, VkExtent2D extent, bool argb, bool y16) {
     if (!make_zeta_pipelines(depth.floating)) return false;
     const VkDescriptorSet set = make_zeta_descriptor(depth.sample_view, depth.stencil_view);
     if (!set) return false;
@@ -885,9 +967,10 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     const VkViewport viewport{0, 0, static_cast<f32>(extent.width), static_cast<f32>(extent.height), 0, 1};
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_colour_pipeline[depth.floating]);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      y16 ? zeta_y16_pipeline[depth.floating] : zeta_colour_pipeline[depth.floating]);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
-    const u32 push[2]{argb, 0};
+    const u32 push[2]{argb, depth.sixths};
     vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
     vkCmdDraw(command, 3, 1, 0, 0);
     ctx->CmdEndRendering(command);

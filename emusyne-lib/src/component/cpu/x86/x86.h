@@ -1550,6 +1550,8 @@ public:
     }
 
     bool halted{};
+    // A board's hypercall asked that the next HLT wake after the scheduler's next event too, not only on an interrupt.
+    bool halt_wakes_at_event{};
     bool interrupt_inhibit{}; // STI and SS loads defer maskable IRQ recognition by one instruction
     bool pin_INTR{};
     bool pin_NMI{};

@@ -381,13 +381,15 @@ private:
     // A zeta buffer and the colour memory at its offset are the same words, Z24S8 as A8R8G8B8.
     // Mercenaries copies its multisampled depth into a 1x zeta buffer that way, drawn as colour.
     // A 2D blit that blends, or whose surface format fixes the alpha, is drawn the same way.
-    VkShaderModule blit_fragment{}, zeta_colour_fragment{}, colour_zeta_fragment{};
+    VkShaderModule blit_fragment{}, zeta_colour_fragment{}, colour_zeta_fragment{}, zeta_y16_fragment{};
     static constexpr u32 zeta_set = 3;
     static constexpr VkShaderStageFlags zeta_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayout zeta_set_layout{};
     VkPipelineLayout zeta_layout{};
     VkPipeline blit_pipeline{}, colour_zeta_stencil_pipeline{};
     std::array<VkPipeline, 2> zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}; // Z24S8, F24S8
+    std::array<VkPipeline, 2> zeta_y16_pipeline{}; // Z24S8, F24S8
+    std::array<bool, 2> zeta_y16_tried{};
     VkSampler zeta_sampler{};
     bool make_zeta_pipelines(bool floating = false);
     VkDescriptorSet make_zeta_descriptor(VkImageView first, VkImageView second);
@@ -613,6 +615,12 @@ private:
         void *colour_allocation{};
         VkImageLayout colour_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u64 colour_written{};
+        // Its words as a linear Y16 texture twice as wide, two 16-bit halves each.
+        VkImage y16{};
+        VkImageView y16_view{}, y16_sample_view{};
+        void *y16_allocation{};
+        VkImageLayout y16_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+        u64 y16_written{};
     };
     struct gpu_surface {
         u32 color_offset{}, zeta_offset{}, width{}, height{}, pitch{}, type{}, format{}, sixths{scale_one};
@@ -629,6 +637,7 @@ private:
         static constexpr u32 every_channel = 0x01010101;
         u32 channels{}; // written, as SET_COLOR_MASK has them, since it last held a zeta buffer's words
         bool over_zeta{}; // a depth_target has its offset and pitch
+        bool smaller_alias{}; // a larger linear target has its offset, pitch and format
         bool pixel_read{};
         VkImage resolve{};
         void *resolve_allocation{};
@@ -685,13 +694,17 @@ private:
     gpu_surface *get_surface(const NVxx::graphics::surface_t &state);
     gpu_surface *latest_alias(gpu_surface *surface);
     void take_alias_colour(VkCommandBuffer command, gpu_surface *target);
+    static bool linear_aliases(const gpu_surface &a, const gpu_surface &b);
+    void note_alias_sizes(u32 offset);
+    void give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn);
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
     bool draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
                    const VkRect2D &to, u32 beta, u32 alpha);
     depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage);
     bool zeta_as_colour(VkCommandBuffer command, depth_target &depth);
+    bool zeta_as_y16(VkCommandBuffer command, depth_target &depth);
     bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
-                         VkImageView view, VkExtent2D extent, bool argb);
+                         VkImageView view, VkExtent2D extent, bool argb, bool y16 = false);
     void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);
     void find_zeta_pairs();
     VkImageView zeta_colour_view(depth_target &depth, u32 color);

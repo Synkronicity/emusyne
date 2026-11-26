@@ -56,6 +56,20 @@ constexpr code_site bmt_sites[] = {
 constexpr title_fix bmt_fixes[] = {{"the archive queue issues slots before they are filled", bmt_sites}};
 static_assert(sizeof bmt_fill_was == sizeof bmt_fill_now && sizeof bmt_buffer_fill_was == sizeof bmt_buffer_fill_now);
 
+// Driver: Parallel Lines, USA and Europe; title 4947007F. Its main loop, 1DBBD0 to the back branch at 1DBD44, reads
+// the performance counter, advances its scheduler by the ticks since its last pass, calls its frame and goes round again
+// at once: it never waits, and takes all of the CPU's time. The back branch now goes through 0F FF 01 and a HLT in the
+// padding after the function, 1DBD51, a HLT that wakes after the next device event: the loop looks again after anything
+// that could change what it reads, its scheduler adding the same ticks in fewer passes.
+constexpr u8 driver_back_was[] = {0x0f, 0x84, 0x86, 0xfe, 0xff, 0xff}, driver_back_now[] = {0x0f, 0x84, 0x07, 0x00, 0x00, 0x00};
+constexpr u8 driver_park_was[] = {0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+             driver_park_now[] = {0x0f, 0xff, 0x01, 0xf4, 0xe9, 0x76, 0xfe, 0xff, 0xff};
+constexpr code_site driver_sites[] = {
+    {0x1dbd44, driver_back_was, driver_back_now},
+    {0x1dbd51, driver_park_was, driver_park_now},
+};
+constexpr title_fix driver_fixes[] = {{"its main loop waits for the next event", driver_sites}};
+
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
 struct title_entry { u32 id; title_quirks quirks; };
@@ -119,7 +133,7 @@ constexpr title_entry titles[] = {
     {0x42550004, {.widescreen = true}}, // Double-S.T.E.A.L. - The Second Clash
     {0x55530012, {.widescreen = true}}, // Dragon's Lair 3D: Return to the Lair
     {0x49470038, {.widescreen = true}}, // Driv3r
-    {0x4947007f, {.widescreen = true}}, // Driver: Parallel Lines
+    {0x4947007f, {.widescreen = true, .fixes = driver_fixes, .halt_call = 0x1dbd51}}, // Driver: Parallel Lines
     {0x53570001, {.widescreen = true}}, // Enclave
     {0x5655000e, {.widescreen = true}}, // Enclave
     {0x53450031, {.widescreen = true}}, // ESPN NBA 2K5
@@ -433,7 +447,7 @@ void core::set_disc_title(const title_info &title) {
         std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
-                     quirks_of(title.id).fixes.empty() ? "" : ", fixes for its own bugs",
+                     quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
@@ -512,6 +526,18 @@ void core::apply_title_fixes() {
             const char *v = test_env("XBOX_TITLE_FIXES");
             return !v || std::atoi(v) != 0;
         }();
+        // Only a fix's own 0F FF 01 is a call, a native host service; every other 0F FF stays #UD.
+        const u32 halt_call = title && own ? quirks_of(title).halt_call : 0;
+        X86::native_hypercall_header header{};
+        if (halt_call) {
+            header.image_base = halt_call;
+            header.image_size = 3;
+            header.registered = true;
+        }
+        std::memcpy(cpu.hypercall_acceleration.bytes.data(), &header, sizeof header);
+        cpu.hyper_ctx = this;
+        cpu.hypercall = halt_call ? &core::title_hypercall : nullptr;
+        cpu.set_native_hypercall_planner(halt_call ? &core::title_hypercall_plan : nullptr);
         if (title && own)
             for (const title_fix &fix : quirks_of(title).fixes) {
                 title_fix_state &state = title_fixes.emplace_back();
@@ -617,5 +643,20 @@ void core::apply_title_fixes() {
                      static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
         fix.applied = true;
     }
+}
+
+// 0F FF 01, ahead of a HLT a title's fix put in a loop that polls with nothing to wait on: the HLT wakes after the next
+// device event as well as on an interrupt. A native host service in every tier.
+bool core::title_hypercall(void *context, u8 fn) {
+    if (fn != 0x01) return false;
+    static_cast<core *>(context)->cpu.halt_wakes_at_event = true;
+    return true;
+}
+
+bool core::title_hypercall_plan(u8 fn, X86::native_hypercall_plan &plan) {
+    if (fn != 0x01) return false;
+    plan.host_service = true;
+    plan.cycles = 20;
+    return true;
 }
 }

@@ -489,6 +489,8 @@ struct core final : jsm_system {
     u32 title_eip_watch{};
     std::vector<title_fix_state> title_fixes;
     void apply_title_fixes();
+    static bool title_hypercall(void *context, u8 fn);
+    static bool title_hypercall_plan(u8 fn, X86::native_hypercall_plan &plan);
     bool title_runs(u32 title_id, bool watched);
     bool title_loaded();
     bool linear_physical(u32 linear, u32 &physical);

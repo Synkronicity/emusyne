@@ -222,6 +222,7 @@ void core<V>::reset() {
     regs.IDTR.base = 0;
     regs.IDTR.limit = traits::isa386 ? 0x03FF : 0x3FFF;
     halted = false;
+    halt_wakes_at_event = false;
     wait_parked = 0;
     wait_cycle_from = 0;
     interrupt_inhibit = false;
@@ -1651,7 +1652,7 @@ bool core<V>::service_pending_interrupt() {
                 irq_replay_mismatch++;
             }
         }
-        halted = false;
+        halted = halt_wakes_at_event = false;
         wait_cycle_from = 0;
         start_regs.CS = regs.CS;
         start_regs.EIP = regs.EIP;
@@ -1665,7 +1666,7 @@ bool core<V>::service_pending_interrupt() {
 #endif
     if (pin_NMI) {
         pin_NMI = false;
-        halted = false;
+        halted = halt_wakes_at_event = false;
         wait_cycle_from = 0;
         start_regs.CS = regs.CS;
         start_regs.EIP = regs.EIP;
@@ -1680,7 +1681,7 @@ bool core<V>::service_pending_interrupt() {
 #endif
         do_interrupt(2);
     } else if (pin_INTR && regs.F.IF && !interrupt_inhibit) {
-        halted = false;
+        halted = halt_wakes_at_event = false;
         wait_cycle_from = 0;
         start_regs.CS = regs.CS;
         start_regs.EIP = regs.EIP;
@@ -1843,6 +1844,7 @@ void core<V>::run(u64 *master_cycles, const i64 *next_event,
         }
         if (halted) {
             idle_until(master_cycles, cached_chain_deadline);
+            if (halt_wakes_at_event) halted = halt_wakes_at_event = false;
             end_scheduler_slice();
             return;
         }

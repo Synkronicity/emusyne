@@ -655,6 +655,18 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
         if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
         return &rendered;
     }
+    if (depth_target *zeta = sampled && color == 0x35 ? zeta_read_as_colour(stage) : nullptr;
+        zeta && zeta->y16 && zeta->y16_written == zeta->written) {
+        const gpu_surface *drawn = sampled_surface(stage);
+        if (!drawn || zeta->written > drawn->drawn) {
+            static gpu_texture rendered;
+            rendered = {zeta->y16, zeta->y16_sample_view, nullptr, zeta->width * 2, zeta->height, 1, zeta->y16_layout};
+            state.tex_info[slot][0] = zeta->width * 2;
+            state.tex_info[slot][1] = zeta->height;
+            if (stereo) state.tex_info[slot][2] |= stage_eye_layer;
+            return &rendered;
+        }
+    }
     if (depth_target *zeta = sampled ? zeta_read_as_colour(stage) : nullptr;
         zeta && zeta->colour && zeta->colour_written == zeta->written) {
         const gpu_surface *drawn = sampled_surface(stage);

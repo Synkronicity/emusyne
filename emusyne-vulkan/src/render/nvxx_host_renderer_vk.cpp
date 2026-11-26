@@ -509,7 +509,9 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
             zeta_current.insert(stage.offset);
         }
         const NVxx::texture_layout layout = NVxx::layout_of(stage);
-        return layout.linear && !layout.cube && NVxx::texel_bytes(color) == 4 && layout.pitch == zeta->second.pitch;
+        // A 32-bit color format reads its words; linear Y16 (35h) reads their halves.
+        return layout.linear && !layout.cube && (NVxx::texel_bytes(color) == 4 || color == 0x35) &&
+               layout.pitch == zeta->second.pitch;
     };
     struct stage_check {
         u32 offset, format, control0, control1, image_rect, drawn_epoch, zeta_epoch;

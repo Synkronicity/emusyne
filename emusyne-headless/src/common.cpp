@@ -120,7 +120,11 @@ namespace {
 
 static bool analog_pseudo(const std::string &name, std::string &axis, u32 &value)
 {
-    if (name == "trig_l" || name == "trig_r") { axis = name; value = 0xFFFF; return true; }
+    if (name == "trig_l" || name == "trig_r" || name == "left_trigger" || name == "right_trigger") {
+        axis = name;
+        value = 0xFFFF;
+        return true;
+    }
     static constexpr struct { const char *suffix, *axis; u32 value; } pushes[] = {
         {"_left", "_x", 0x0000}, {"_right", "_x", 0xFFFF}, {"_up", "_y", 0x0000}, {"_down", "_y", 0xFFFF}};
     for (const auto &push : pushes) {
