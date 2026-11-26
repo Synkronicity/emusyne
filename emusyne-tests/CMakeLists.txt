@@ -509,7 +509,9 @@ if(BUILD_TESTING)
     add_test(NAME qcow2-write-long COMMAND qcow2-tests write-long CONFIGURATIONS long)
     add_test(NAME qcow2-write-oracle-long COMMAND qcow2-tests write-oracle-long
         ${CMAKE_CURRENT_BINARY_DIR}/qcow2-write-oracle-long CONFIGURATIONS long)
-    set_tests_properties(qcow2-oracle-long qcow2-hostile-long qcow2-write-long qcow2-write-oracle-long PROPERTIES
+    add_test(NAME qcow2-frontend-long COMMAND qcow2-tests frontend-long ${CMAKE_CURRENT_BINARY_DIR}/qcow2-frontend-long
+        CONFIGURATIONS long)
+    set_tests_properties(qcow2-oracle-long qcow2-hostile-long qcow2-write-long qcow2-write-oracle-long qcow2-frontend-long PROPERTIES
         LABELS "qcow2-long" TIMEOUT 3600 SKIP_RETURN_CODE 77)
     set_tests_properties(qcow2-hostile-long PROPERTIES ENVIRONMENT "ASAN_OPTIONS=max_allocation_size_mb=64")
 endif()

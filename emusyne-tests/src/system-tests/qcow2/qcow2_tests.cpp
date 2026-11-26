@@ -30,8 +30,9 @@ int main(int argc, char **argv) {
     if (mode == "write-long") return qcow2_test::run_write(true);
     if (mode == "write-oracle") return qcow2_test::run_write_oracle(work, false);
     if (mode == "write-oracle-long") return qcow2_test::run_write_oracle(work, true);
-    if (mode == "frontend") return qcow2_test::run_frontend(work);
+    if (mode == "frontend") return qcow2_test::run_frontend(work, false);
+    if (mode == "frontend-long") return qcow2_test::run_frontend(work, true);
     if (mode == "bench") return qcow2_test::run_bench(work);
-    std::fprintf(stderr, "usage: %s fault-io | unit | write[-long] | oracle[-long] DIR | hostile[-long] DIR | write-oracle[-long] DIR | frontend DIR | bench DIR\n", argv[0]);
+    std::fprintf(stderr, "usage: %s fault-io | unit | write[-long] | oracle[-long] DIR | hostile[-long] DIR | write-oracle[-long] DIR | frontend[-long] DIR | bench DIR\n", argv[0]);
     return 2;
 }
