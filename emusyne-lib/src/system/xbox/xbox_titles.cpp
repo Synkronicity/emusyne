@@ -58,17 +58,17 @@ static_assert(sizeof bmt_fill_was == sizeof bmt_fill_now && sizeof bmt_buffer_fi
 
 // Driver: Parallel Lines, USA and Europe; title 4947007F. Its main loop, 1DBBD0 to the back branch at 1DBD44, reads
 // the performance counter, advances its scheduler by the ticks since its last pass, calls its frame and goes round again
-// at once: it never waits, and takes all of the CPU's time. The back branch now goes through a HLT in the padding after
-// the function, 1DBD51, which the board wakes after the next device event: the loop looks again after anything that
-// could change what it reads, its scheduler adding the same ticks in fewer passes.
+// at once: it never waits, and takes all of the CPU's time. The back branch now goes through 0F FF 01 and a HLT in the
+// padding after the function, 1DBD51, a HLT that wakes after the next device event: the loop looks again after anything
+// that could change what it reads, its scheduler adding the same ticks in fewer passes.
 constexpr u8 driver_back_was[] = {0x0f, 0x84, 0x86, 0xfe, 0xff, 0xff}, driver_back_now[] = {0x0f, 0x84, 0x07, 0x00, 0x00, 0x00};
-constexpr u8 driver_park_was[] = {0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc}, driver_park_now[] = {0xf4, 0xe9, 0x79, 0xfe, 0xff, 0xff};
+constexpr u8 driver_park_was[] = {0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+             driver_park_now[] = {0x0f, 0xff, 0x01, 0xf4, 0xe9, 0x76, 0xfe, 0xff, 0xff};
 constexpr code_site driver_sites[] = {
     {0x1dbd44, driver_back_was, driver_back_now},
     {0x1dbd51, driver_park_was, driver_park_now},
 };
 constexpr title_fix driver_fixes[] = {{"its main loop waits for the next event", driver_sites}};
-constexpr u32 driver_park_sites[] = {0x1dbd51};
 
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
@@ -133,7 +133,7 @@ constexpr title_entry titles[] = {
     {0x42550004, {.widescreen = true}}, // Double-S.T.E.A.L. - The Second Clash
     {0x55530012, {.widescreen = true}}, // Dragon's Lair 3D: Return to the Lair
     {0x49470038, {.widescreen = true}}, // Driv3r
-    {0x4947007f, {.widescreen = true, .fixes = driver_fixes, .park_sites = driver_park_sites}}, // Driver: Parallel Lines
+    {0x4947007f, {.widescreen = true, .fixes = driver_fixes, .halts_until_event = true}}, // Driver: Parallel Lines
     {0x53570001, {.widescreen = true}}, // Enclave
     {0x5655000e, {.widescreen = true}}, // Enclave
     {0x53450031, {.widescreen = true}}, // ESPN NBA 2K5
@@ -526,7 +526,8 @@ void core::apply_title_fixes() {
             const char *v = test_env("XBOX_TITLE_FIXES");
             return !v || std::atoi(v) != 0;
         }();
-        title_park_sites = title && own ? quirks_of(title).park_sites : std::span<const u32>{};
+        cpu.hyper_ctx = this;
+        cpu.hypercall = title && own && quirks_of(title).halts_until_event ? &core::title_hypercall : nullptr;
         if (title && own)
             for (const title_fix &fix : quirks_of(title).fixes) {
                 title_fix_state &state = title_fixes.emplace_back();
@@ -634,14 +635,11 @@ void core::apply_title_fixes() {
     }
 }
 
-// A HLT at a park site waits for the next device event, not only for an interrupt: the slice that reached the event
-// it was due at wakes it.
-void core::wake_park_site(u64 due) {
-    if (master_cycles < due) return;
-    for (const u32 site : title_park_sites)
-        if (cpu.regs.EIP - 1 == site) {
-            cpu.halted = false;
-            return;
-        }
+// 0F FF 01, ahead of a HLT a title's fix put in a loop that polls with nothing to wait on: the HLT wakes after the next
+// device event as well as on an interrupt. Another 0F FF stays #UD.
+bool core::title_hypercall(void *context, u8 fn) {
+    if (fn != 0x01) return false;
+    static_cast<core *>(context)->cpu.halt_wakes_at_event = true;
+    return true;
 }
 }

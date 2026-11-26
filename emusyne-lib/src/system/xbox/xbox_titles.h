@@ -56,9 +56,9 @@ struct title_quirks {
     // its own 30 a second. Held in the push buffer, the frame reads to the title as a GPU over its time and its
     // dynamic resolution falls to its floor.
     u32 flip_interval{};
-    // A HLT one of its fixes put in a loop that polls with nothing to wait on: parked there, the CPU wakes after the
-    // next device event, an interrupt or not, and the loop looks at its variables again.
-    std::span<const u32> park_sites;
+    // Its fixes put 0F FF 01 ahead of a HLT in a loop that polls with nothing to wait on: that HLT wakes after the next
+    // device event, an interrupt or not, and the loop looks at its variables again.
+    bool halts_until_event{};
 };
 title_quirks quirks_of(u32 title_id);
 }

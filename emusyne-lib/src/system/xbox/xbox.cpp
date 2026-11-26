@@ -510,6 +510,7 @@ void core::run_cycles(u64 count) {
                 dynamic.host.wait_until(counter_at(dynamic.event_board));
                 dynamic.pacing_wait = false;
                 dynamic.idle_wait_ticks += dynamic.host.counter() - asleep;
+                if (cpu.halt_wakes_at_event) cpu.halted = cpu.halt_wakes_at_event = false;
             }
             else if (!(dynamic.paced && next_deadline == dynamic_unbounded_deadline && pace_dynamic_slice())) {
                 const jsm::stall::scope timed("guest code (the CPU's slice)");
@@ -524,7 +525,6 @@ void core::run_cycles(u64 count) {
             master_cycles = cpu_slice.end(cpu_clock, cpu_ticks);
         }
         advance_devices(master_cycles);
-        if (cpu.halted && !title_park_sites.empty()) [[unlikely]] wake_park_site(due);
         advanced = !dynamic.enabled;
     }
 }
