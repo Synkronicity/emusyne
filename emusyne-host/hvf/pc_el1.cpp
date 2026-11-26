@@ -397,6 +397,18 @@ void apu_thread_wait(const volatile u64 *word, u64 seen, u32 us) {
     __asm__ __volatile__("clrex" ::: "memory");
 }
 
+// An SVC inside the VM is replayed on the host.
+extern "C" int __ulock_wait(uint32_t operation, void *address, uint64_t value, uint32_t timeout_us);
+extern "C" int __ulock_wake(uint32_t operation, void *address, uint64_t wake_value);
+// UL_COMPARE_AND_WAIT64 | ULF_NO_ERRNO
+constexpr uint32_t ulock_compare_and_wait64 = 5 | 0x01000000;
+
+void dsp_sleep(const volatile u64 *word, u64 seen, u32 us) {
+    __ulock_wait(ulock_compare_and_wait64, const_cast<u64 *>(word), seen, us);
+}
+
+void dsp_wake(const volatile u64 *word) { __ulock_wake(ulock_compare_and_wait64, const_cast<u64 *>(word), 0); }
+
 // Kept on the performance cores.
 void apu_thread_setup() {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -420,7 +432,7 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
     xbox->dynamic.host = el1_host_timer(hz);
     set_in_place_service(&xbox_in_place, xbox);
     set_timer_handler(&xbox_dynamic_timer, xbox);
-    xbox->set_apu_thread_host(&apu_thread_wait, &apu_thread_setup);
+    xbox->set_apu_thread_host(&apu_thread_wait, &apu_thread_setup, nullptr, &dsp_sleep, &dsp_wake);
     xbox->host_call = &xbox_host_call;
     xbox->dynamic_host_ready = true;
     xbox->start_apu_thread();

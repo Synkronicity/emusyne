@@ -170,6 +170,7 @@ struct core final : jsm_system {
     void start_dsp_worker();
     void stop_dsp_worker();
     void dsp_worker_main();
+    void dsp_worker_idle(u64 seen);
     void run_dsp_job(const APU::dsp_worker::job &job);
     void post_dsps(u64 end);
     void close_dsp_pages();
@@ -190,7 +191,9 @@ struct core final : jsm_system {
     bool apu_memory_offset(u32 address, u32 width, u32 &offset) const;
     APU::host apu_host;
     void set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)() = nullptr,
-                             bool (*nap)(u64 ticks) = nullptr);
+                             bool (*nap)(u64 ticks) = nullptr,
+                             void (*sleep)(const volatile u64 *word, u64 seen, u32 us) = nullptr,
+                             void (*wake)(const volatile u64 *word) = nullptr);
     static bool apu_gets_thread(bool say);
     void start_apu_thread();
     void stop_apu_thread();

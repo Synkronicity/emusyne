@@ -7,6 +7,7 @@
 #include "helpers/work_pool.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -14,6 +15,8 @@
 
 namespace XBOX {
 namespace {
+u32 dsp_worker_spin_us = 50; // TEMP XBOX_DSP_SPIN_US
+
 void relax() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
@@ -35,8 +38,11 @@ void core::start_dsp_worker() {
     if (w.enabled || dynamic.enabled || !apu_host.thread.wait || dsp_frame_start || DSP56300::core::host_logging()) return;
     const char *v = test_env("XBOX_DSP_WORKER");
     if (v && *v ? !std::strcmp(v, "0") : WorkPool::performance_cores() < 4) return;
+    if (const char *spin = test_env("XBOX_DSP_SPIN_US"); spin && *spin) dsp_worker_spin_us = static_cast<u32>(std::strtoul(spin, nullptr, 10)); // TEMP
     reset_dsp_code();
     w.quit.store(false, std::memory_order_relaxed);
+    w.sleeping.store(false, std::memory_order_relaxed);
+    w.sleeps = w.wakes = 0;
     w.posted.store(0, std::memory_order_relaxed);
     w.done.store(0, std::memory_order_relaxed);
     w.frames_done.store(0, std::memory_order_relaxed);
@@ -55,15 +61,17 @@ void core::stop_dsp_worker() {
     w.stale = true;
     if (!w.enabled) return;
     dsp_join();
-    w.quit.store(true, std::memory_order_release);
+    w.quit.store(true, std::memory_order_seq_cst);
+    if (w.sleeping.load(std::memory_order_seq_cst)) apu_host.thread.wake(reinterpret_cast<const volatile u64 *>(&w.posted));
     w.thread.join();
     w.enabled = false;
     w.reached.clear();
     w.trapped.clear();
     w.open.clear();
     if (console_diagnostics)
-        std::fprintf(stderr, "[xbox-apu] DSP thread: jobs %llu, waits for it %llu, its pages opened to the CPU %llu and closed %llu, tables read %llu\n",
-                     static_cast<unsigned long long>(w.posted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(w.waits),
+        std::fprintf(stderr, "[xbox-apu] DSP thread: jobs %llu, sleeps %llu, wakes %llu, waits for it %llu, its pages opened to the CPU %llu and closed %llu, tables read %llu\n",
+                     static_cast<unsigned long long>(w.posted.load(std::memory_order_relaxed)), static_cast<unsigned long long>(w.sleeps),
+                     static_cast<unsigned long long>(w.wakes), static_cast<unsigned long long>(w.waits),
                      static_cast<unsigned long long>(w.touches), static_cast<unsigned long long>(w.closes), static_cast<unsigned long long>(w.refreshes));
     reset_dsp_code();
 }
@@ -76,12 +84,30 @@ void core::dsp_worker_main() {
     while (!w.quit.load(std::memory_order_acquire)) {
         const u64 posted = w.posted.load(std::memory_order_acquire);
         if (done == posted) {
-            apu_host.thread.wait(reinterpret_cast<const volatile u64 *>(&w.posted), posted, 1000);
+            dsp_worker_idle(posted);
             continue;
         }
         run_dsp_job(w.jobs[done % w.queue]);
         w.done.store(++done, std::memory_order_release);
     }
+}
+
+void core::dsp_worker_idle(u64 seen) {
+    auto &w = apu_host.dsps;
+    auto &t = apu_host.thread;
+    const auto *word = reinterpret_cast<const volatile u64 *>(&w.posted);
+    if (!t.sleep) {
+        t.wait(word, seen, 1000);
+        return;
+    }
+    t.wait(word, seen, dsp_worker_spin_us);
+    if (w.posted.load(std::memory_order_acquire) != seen) return;
+    w.sleeping.store(true, std::memory_order_seq_cst);
+    if (w.posted.load(std::memory_order_seq_cst) == seen && !w.quit.load(std::memory_order_seq_cst)) {
+        ++w.sleeps;
+        t.sleep(word, seen, 4000);
+    }
+    w.sleeping.store(false, std::memory_order_relaxed);
 }
 
 void core::run_dsp_job(const APU::dsp_worker::job &job) {
@@ -104,7 +130,11 @@ void core::push_dsp_job(const APU::dsp_worker::job &job) {
     }
     w.jobs[at % w.queue] = job;
     w.posted_to = w.due = job.end;
-    w.posted.store(at + 1, std::memory_order_release);
+    w.posted.store(at + 1, std::memory_order_seq_cst);
+    if (w.sleeping.load(std::memory_order_seq_cst)) {
+        ++w.wakes;
+        apu_host.thread.wake(reinterpret_cast<const volatile u64 *>(&w.posted));
+    }
 }
 
 void core::post_dsps(u64 end) {

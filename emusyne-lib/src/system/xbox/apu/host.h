@@ -59,6 +59,8 @@ struct host_thread {
     void (*setup)(){};
     std::atomic<bool> ready{};
     bool (*nap)(u64 ticks){};
+    void (*sleep)(const volatile u64 *word, u64 seen, u32 us){};
+    void (*wake)(const volatile u64 *word){};
     u32 nap_after_us{1000};
     std::thread worker;
     u64 steps{}, requests{}, contended{}, naps{};
@@ -88,6 +90,8 @@ struct dsp_worker {
     alignas(64) std::atomic<u64> done{};
     std::atomic<u64> frames_done{};
     std::atomic<bool> quit{};
+    std::atomic<bool> sleeping{};
+    u64 sleeps{}, wakes{};
     u64 frames_posted{}, frames_run{}, posted_to{}, due{};
     bool enabled{}, stale{true}, in_step{};
     bool fed{};

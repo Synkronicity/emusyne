@@ -56,10 +56,13 @@ bool core::on_apu_thread() { return apu_thread_current; }
 void core::apu_thread_is_this() { apu_thread_current = true; }
 
 void core::set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)(),
-                               bool (*nap)(u64 ticks)) {
+                               bool (*nap)(u64 ticks), void (*sleep)(const volatile u64 *word, u64 seen, u32 us),
+                               void (*wake)(const volatile u64 *word)) {
     apu_host.thread.wait = wait;
     apu_host.thread.setup = setup;
     apu_host.thread.nap = nap;
+    apu_host.thread.sleep = sleep && wake ? sleep : nullptr;
+    apu_host.thread.wake = sleep && wake ? wake : nullptr;
 }
 
 namespace {
