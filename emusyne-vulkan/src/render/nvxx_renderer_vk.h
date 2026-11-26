@@ -698,14 +698,17 @@ private:
         f32 scale_x, scale_y;
         u32 range[12][2];
     };
-    VkShaderModule copy_box_shader{};
-    VkDescriptorSetLayout copy_box_set_layout{};
-    VkPipelineLayout copy_box_layout{};
-    VkPipeline copy_box_pipeline{};
+    VkShaderModule copy_box_shader{}, copy_bounds_shader{};
+    VkDescriptorSetLayout copy_box_set_layout{}, copy_bounds_set_layout{};
+    VkPipelineLayout copy_box_layout{}, copy_bounds_layout{};
+    VkPipeline copy_box_pipeline{}, copy_bounds_pipeline{};
     VkDescriptorPool copy_box_pool{};
+    VkDescriptorSet copy_bounds_set{};
     host_buffer copy_boxes{};
     u32 copy_box_next{};
     VkDescriptorSet batch_vertex_set{};
+    VkCommandBuffer bounds_command{};
+    bool bounds_recorded{};
     bool copy_box_check{};
     u64 box_copies{}, box_checks{}, whole_copies[5]{};
     void make_copy_box();
@@ -885,7 +888,7 @@ private:
     struct submission {
         u64 number{};
         VkFence fence{};
-        VkCommandBuffer commands{}, uploads{};
+        VkCommandBuffer commands{}, uploads{}, before{};
         std::vector<std::pair<VkBuffer, void *>> staging;
         size_t ring_end[2]{}, ring_bytes[2]{};
         std::vector<VkDescriptorSet> overlay_sets;
@@ -902,7 +905,8 @@ private:
     std::vector<VkFence> spare_fences;
     u64 submitted_count{}, completed_count{};
     std::function<void()> render_ready;
-    void submit(VkCommandBuffer commands, VkCommandBuffer uploads, std::function<void()> ready);
+    void submit(VkCommandBuffer commands, VkCommandBuffer uploads, std::function<void()> ready,
+                VkCommandBuffer before = VK_NULL_HANDLE);
     void submit_transfer(VkCommandBuffer command, VkBuffer staging = VK_NULL_HANDLE, void *allocation = nullptr);
     void retire(submission &done);
     void finish_render();

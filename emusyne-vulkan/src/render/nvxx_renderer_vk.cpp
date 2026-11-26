@@ -79,6 +79,9 @@ const u32 nvxx_overlay_spv[] = {
 const u32 nvxx_copy_box_spv[] = {
 #include "nvxx_copy_box.comp.spv.inc"
 };
+const u32 nvxx_copy_bounds_spv[] = {
+#include "nvxx_copy_bounds.comp.spv.inc"
+};
 const u32 nvxx_transform_specialized_16_spv[] = {
 #include "nvxx_transform_specialized_16.comp.spv.inc"
 };
@@ -1018,6 +1021,7 @@ void NVxx_renderer::make_copy_box() {
     if (const char *value = test_env("NVXX_COPY_BOX"); value && std::atoi(value) == 0) return;
     copy_box_check = test_env("NVXX_COPY_BOX_CHECK") != nullptr;
     copy_box_shader = load_shader(nvxx_copy_box_spv, sizeof nvxx_copy_box_spv);
+    copy_bounds_shader = load_shader(nvxx_copy_bounds_spv, sizeof nvxx_copy_bounds_spv);
     const std::array<VkDescriptorSetLayoutBinding, 4> bindings{{
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1034,31 +1038,64 @@ void NVxx_renderer::make_copy_box() {
     pool_info.maxSets = 256;
     pool_info.poolSizeCount = static_cast<u32>(sizes.size());
     pool_info.pPoolSizes = sizes.data();
-    if (!copy_box_shader || !vertex_layout ||
+    const VkDescriptorSetLayoutBinding bounds_binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                                                      nullptr};
+    VkDescriptorSetLayoutCreateInfo bounds_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    bounds_info.bindingCount = 1;
+    bounds_info.pBindings = &bounds_binding;
+    if (!copy_box_shader || !copy_bounds_shader || !vertex_layout ||
         vkCreateDescriptorSetLayout(ctx->device, &set_info, nullptr, &copy_box_set_layout) != VK_SUCCESS ||
+        vkCreateDescriptorSetLayout(ctx->device, &bounds_info, nullptr, &copy_bounds_set_layout) != VK_SUCCESS ||
         vkCreateDescriptorPool(ctx->device, &pool_info, nullptr, &copy_box_pool) != VK_SUCCESS)
         return;
-    const std::array<VkDescriptorSetLayout, 2> sets{copy_box_set_layout, vertex_layout};
     const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(box_push)};
-    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layout_info.setLayoutCount = static_cast<u32>(sets.size());
-    layout_info.pSetLayouts = sets.data();
-    layout_info.pushConstantRangeCount = 1;
-    layout_info.pPushConstantRanges = &range;
-    if (vkCreatePipelineLayout(ctx->device, &layout_info, nullptr, &copy_box_layout) != VK_SUCCESS) return;
-    VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    compute.stage.module = copy_box_shader;
-    compute.stage.pName = "main";
-    compute.layout = copy_box_layout;
+    const auto make_layout = [&](std::initializer_list<VkDescriptorSetLayout> sets, VkPipelineLayout &layout) {
+        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout_info.setLayoutCount = static_cast<u32>(sets.size());
+        layout_info.pSetLayouts = sets.begin();
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &range;
+        return vkCreatePipelineLayout(ctx->device, &layout_info, nullptr, &layout) == VK_SUCCESS;
+    };
+    if (!make_layout({copy_box_set_layout}, copy_box_layout) ||
+        !make_layout({copy_bounds_set_layout, vertex_layout}, copy_bounds_layout))
+        return;
     if (!ensure_buffer(copy_boxes, (copy_box_slots + 1) * 8 * sizeof(u32),
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) ||
         !copy_boxes.map)
         return;
     std::memset(copy_boxes.map, 0, copy_boxes.capacity);
-    if (vkCreateComputePipelines(ctx->device, pipeline_cache, 1, &compute, nullptr, &copy_box_pipeline) != VK_SUCCESS)
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = copy_box_pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts = &copy_bounds_set_layout;
+    if (vkAllocateDescriptorSets(ctx->device, &allocate, &copy_bounds_set) != VK_SUCCESS) {
+        copy_bounds_set = VK_NULL_HANDLE;
+        return;
+    }
+    const VkDescriptorBufferInfo boxes{copy_boxes.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = copy_bounds_set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &boxes;
+    vkUpdateDescriptorSets(ctx->device, 1, &write, 0, nullptr);
+    const auto make_pipeline = [&](VkShaderModule shader, VkPipelineLayout layout, VkPipeline &pipeline) {
+        VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        compute.stage.module = shader;
+        compute.stage.pName = "main";
+        compute.layout = layout;
+        if (vkCreateComputePipelines(ctx->device, pipeline_cache, 1, &compute, nullptr, &pipeline) != VK_SUCCESS)
+            pipeline = VK_NULL_HANDLE;
+        return pipeline != VK_NULL_HANDLE;
+    };
+    if (!make_pipeline(copy_bounds_shader, copy_bounds_layout, copy_bounds_pipeline) ||
+        !make_pipeline(copy_box_shader, copy_box_layout, copy_box_pipeline)) {
+        if (copy_box_pipeline) vkDestroyPipeline(ctx->device, copy_box_pipeline, nullptr);
         copy_box_pipeline = VK_NULL_HANDLE;
+    }
     if (copy_box_check && copy_box_pipeline) std::fprintf(stderr, "\nNVxx_renderer: copy box check mode on\n");
 }
 
@@ -2230,7 +2267,8 @@ void NVxx_renderer::submit_transfer(VkCommandBuffer command, VkBuffer staging, v
     submissions.push_back(std::move(made));
 }
 
-void NVxx_renderer::submit(VkCommandBuffer commands, VkCommandBuffer uploads, std::function<void()> ready) {
+void NVxx_renderer::submit(VkCommandBuffer commands, VkCommandBuffer uploads, std::function<void()> ready,
+                           VkCommandBuffer before) {
     const bool timed = busy_slot != ~0u && commands == busy_command;
     if (uploads) {
         if (timed && busy_uploads)
@@ -2241,6 +2279,7 @@ void NVxx_renderer::submit(VkCommandBuffer commands, VkCommandBuffer uploads, st
         submit.pCommandBuffers = &uploads;
         check(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
     }
+    if (before) vkEndCommandBuffer(before);
     vkEndCommandBuffer(commands);
     submission made{};
     made.number = ++submitted_count;
@@ -2251,12 +2290,14 @@ void NVxx_renderer::submit(VkCommandBuffer commands, VkCommandBuffer uploads, st
         VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         vkCreateFence(ctx->device, &fence, nullptr, &made.fence);
     }
+    const std::array<VkCommandBuffer, 2> both{before, commands};
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &commands;
+    submit.commandBufferCount = before ? 2 : 1;
+    submit.pCommandBuffers = before ? both.data() : &commands;
     check(vkQueueSubmit(ctx->queue, 1, &submit, made.fence), "vkQueueSubmit");
     made.commands = commands;
     made.uploads = uploads;
+    made.before = before;
     made.staging = std::move(upload_staging);
     upload_staging.clear();
     for (i32 which = 0; which < 2; ++which) {
@@ -2425,6 +2466,7 @@ void NVxx_renderer::retire(submission &done) {
     }
     vkFreeCommandBuffers(ctx->device, command_pool, 1, &done.commands);
     if (done.uploads) vkFreeCommandBuffers(ctx->device, command_pool, 1, &done.uploads);
+    if (done.before) vkFreeCommandBuffers(ctx->device, command_pool, 1, &done.before);
     for (auto &[buffer, allocation] : done.staging)
         vmaDestroyBuffer(allocator, buffer, static_cast<VmaAllocation>(allocation));
     for (const compose_buffer &made : done.composed) keep_compose_buffer(made);
@@ -2720,6 +2762,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     for (size_t i = 0; i < states.size(); ++i)
         std::memcpy(static_cast<u8 *>(state_map) + i * state_stride, &states[i], sizeof(draw_state_gpu));
 
+    VkCommandBuffer before = begin_command();
     VkCommandBuffer command_buffer = begin_command();
     recording_render = true;
     busy_slot = ~0u;
@@ -2727,27 +2770,29 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     if (busy_timing && submissions.size() < busy_slots && arm_busy_timing()) {
         busy_slot = busy_next++ % busy_slots;
         busy_command = command_buffer;
-        vkCmdResetQueryPool(command_buffer, busy_pool, busy_slot * 4 + 2, 2);
+        vkCmdResetQueryPool(before, busy_pool, busy_slot * 4 + 2, 2);
     }
     if (frames_in_flight > 1) {
         VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         all.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vkCmdPipelineBarrier(before, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 1, &all, 0, nullptr, 0, nullptr);
     }
-    if (busy_slot != ~0u) vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, busy_pool, busy_slot * 4 + 2);
+    if (busy_slot != ~0u) vkCmdWriteTimestamp(before, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, busy_pool, busy_slot * 4 + 2);
     if (timing_pool) {
-        vkCmdResetQueryPool(command_buffer, timing_pool, 0, 3);
-        vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timing_pool, 0);
+        vkCmdResetQueryPool(before, timing_pool, 0, 3);
+        vkCmdWriteTimestamp(before, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timing_pool, 0);
     }
     if (counted && occlusion_pool)
-        vkCmdResetQueryPool(command_buffer, occlusion_pool, 0, std::min(counted, occlusion_capacity));
+        vkCmdResetQueryPool(before, occlusion_pool, 0, std::min(counted, occlusion_capacity));
     u32 next_query = 0;
-    if (!batch.decode_chunks.empty()) decode_raw(command_buffer, vertex_set);
-    if (!batch.chunks.empty()) transform_vertices(command_buffer, vertex_set);
-    if (!batch.index_records.empty()) assemble_indices(command_buffer, vertex_set);
-    if (timing_pool) vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timing_pool, 2);
+    if (!batch.decode_chunks.empty()) decode_raw(before, vertex_set);
+    if (!batch.chunks.empty()) transform_vertices(before, vertex_set);
+    if (!batch.index_records.empty()) assemble_indices(before, vertex_set);
+    if (timing_pool) vkCmdWriteTimestamp(before, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timing_pool, 2);
+    bounds_command = before;
+    bounds_recorded = false;
     tmp_draws += draws.size(); tmp_vertices += batch.vertices;
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 1, 1, &vertex_set,
                             0, nullptr);
@@ -3237,6 +3282,14 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     end_run();
     end_pass();
     batch_vertex_set = VK_NULL_HANDLE;
+    bounds_command = VK_NULL_HANDLE;
+    if (bounds_recorded) {
+        VkMemoryBarrier bounded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        bounded.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        bounded.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(before, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &bounded, 0, nullptr, 0, nullptr);
+    }
 
     if (finish) (this->*finish)(work, command_buffer);
     recording_render = false;
@@ -3248,7 +3301,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     }
     if (busy_slot != ~0u)
         vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, busy_pool, busy_slot * 4 + 3);
-    submit(command_buffer, uploads, std::move(render_ready));
+    submit(command_buffer, uploads, std::move(render_ready), before);
     render_ready = nullptr;
     for (const auto &key : ring_staged)
         if (auto found = textures.find(key); found != textures.end()) found->second.staged_bytes = 0;
@@ -3358,10 +3411,14 @@ void NVxx_renderer::teardown() {
                      static_cast<unsigned long long>(box_checks), apart);
     }
     if (copy_box_pipeline) vkDestroyPipeline(ctx->device, copy_box_pipeline, nullptr);
+    if (copy_bounds_pipeline) vkDestroyPipeline(ctx->device, copy_bounds_pipeline, nullptr);
     if (copy_box_layout) vkDestroyPipelineLayout(ctx->device, copy_box_layout, nullptr);
+    if (copy_bounds_layout) vkDestroyPipelineLayout(ctx->device, copy_bounds_layout, nullptr);
     if (copy_box_pool) vkDestroyDescriptorPool(ctx->device, copy_box_pool, nullptr);
     if (copy_box_set_layout) vkDestroyDescriptorSetLayout(ctx->device, copy_box_set_layout, nullptr);
+    if (copy_bounds_set_layout) vkDestroyDescriptorSetLayout(ctx->device, copy_bounds_set_layout, nullptr);
     if (copy_box_shader) vkDestroyShaderModule(ctx->device, copy_box_shader, nullptr);
+    if (copy_bounds_shader) vkDestroyShaderModule(ctx->device, copy_bounds_shader, nullptr);
     destroy_buffer(copy_boxes);
     if (transform_pipeline) vkDestroyPipeline(ctx->device, transform_pipeline, nullptr);
     if (general_transform_pipeline) vkDestroyPipeline(ctx->device, general_transform_pipeline, nullptr);

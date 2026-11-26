@@ -555,7 +555,7 @@ bool NVxx_renderer::make_box_set(gpu_surface &surface) {
 bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, size_t through) {
     auto &box = surface.box;
     const u32 width = scaled(surface.width, surface.sixths), height = scaled(surface.height, surface.sixths);
-    u32 reason = !copy_box_pipeline || stereo || !batch_vertex_set ? 4u
+    u32 reason = !copy_box_pipeline || stereo || !batch_vertex_set || !bounds_command ? 4u
                  : !box.open ? 0u
                  : surface.other_writes != box.other ? 2u
                  : box.batch != render_generation || box.first > through || through > prepared_draws.size() ? 3u
@@ -638,10 +638,6 @@ bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, s
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(command, from, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     };
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_pipeline);
-    const std::array<VkDescriptorSet, 2> sets{surface.box_set, batch_vertex_set};
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_layout, 0, static_cast<u32>(sets.size()),
-                            sets.data(), 0, nullptr);
     const u32 across = NVxx::samples_across(surface.format) * surface.sixths;
     const u32 down = NVxx::samples_down(surface.format) * surface.sixths;
     const f32 size_x = static_cast<f32>(surface.width * surface.sixths / std::max(across, 1u));
@@ -656,17 +652,31 @@ bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, s
     push.scale_x = size_x > 0.f ? view_x / size_x : 1.f;
     push.scale_y = size_y > 0.f ? view_y / size_y : 1.f;
     push.margin = 2u + static_cast<u32>(std::ceil(std::max(push.scale_x, push.scale_y)));
+    if (!bounds_recorded) {
+        VkMemoryBarrier transformed{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        transformed.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        transformed.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(bounds_command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &transformed, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(bounds_command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_bounds_pipeline);
+        const std::array<VkDescriptorSet, 2> sets{copy_bounds_set, batch_vertex_set};
+        vkCmdBindDescriptorSets(bounds_command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_bounds_layout, 0,
+                                static_cast<u32>(sets.size()), sets.data(), 0, nullptr);
+        bounds_recorded = true;
+    }
     for (size_t first = 0; first < box_ranges.size(); first += 12) {
         const u32 count = static_cast<u32>(std::min<size_t>(12, box_ranges.size() - first));
+        u32 spans = 1;
         for (u32 i = 0; i < count; ++i) {
             push.range[i][0] = box_ranges[first + i].first;
             push.range[i][1] = box_ranges[first + i].second;
+            spans = std::max(spans, (box_ranges[first + i].second + 1023) / 1024);
         }
-        push.mode = 0;
-        vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-        vkCmdDispatch(command, count, 1, 1);
+        vkCmdPushConstants(bounds_command, copy_bounds_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+        vkCmdDispatch(bounds_command, count, spans, 1);
     }
-    written(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_layout, 0, 1, &surface.box_set, 0, nullptr);
     push.mode = 1;
     vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
     vkCmdDispatch(command, (width + 31) / 32, (height + 31) / 32, 1);
