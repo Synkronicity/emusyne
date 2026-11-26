@@ -475,6 +475,8 @@ add_executable(qcow2-tests
     ${_qcow2_dir}/qcow2_snapshot.cpp
     ${_qcow2_dir}/qcow2_write.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/misc/ata/ata.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/scsi/scsi_device.cpp
+    ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/cdrom_formats.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/resident_disk.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/buf.cpp
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/helpers/file_exists.cpp

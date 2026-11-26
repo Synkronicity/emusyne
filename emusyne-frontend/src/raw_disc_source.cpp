@@ -245,7 +245,9 @@ struct raw_disc {
     std::mutex sleep;
     std::condition_variable wake;
     u64 last_read{};
+    late_answers late;
     ~raw_disc() {
+        late.stop();
         {
             const std::lock_guard<std::mutex> hold(sleep);
             stop.store(true, std::memory_order_relaxed);
@@ -282,6 +284,19 @@ struct raw_disc {
         }
         if (memory || ahead) jump.store(offset / chunk, std::memory_order_relaxed);
         return file.read(base + offset, out, bytes);
+    }
+    disc_answers start(u64 offset, u8 *out, u64 bytes) {
+        if (offset > size || bytes > size - offset) return DA_failed;
+        if (memory) {
+            const std::lock_guard<std::mutex> hold(pages);
+            if (known(offset, bytes)) {
+                last_read = offset / chunk;
+                copy_out(offset, out, bytes);
+                return DA_done;
+            }
+        }
+        if (!late.running()) return read(offset, out, bytes) ? DA_done : DA_failed;
+        return late.begin(offset, out, bytes);
     }
     // The next chunk to load, from where the game last read the file.
     u64 next_chunk(u64 cursor) {
@@ -394,6 +409,10 @@ struct raw_disc {
                      seconds, total < size ? ": the rest is read as asked" : "");
     }
 };
+disc_answers start_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
+    return static_cast<raw_disc *>(ctx)->start(offset, out, bytes);
+}
+disc_answers take_bytes(void *ctx, u8 *out, u64 bytes) { return static_cast<raw_disc *>(ctx)->late.take(out, bytes); }
 bool read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
     return static_cast<raw_disc *>(ctx)->read(offset, out, bytes);
 }
@@ -459,7 +478,12 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
     mfs->disc_rd = {};
     mfs->disc_rd.ctx = disc.get();
     mfs->disc_rd.read_bytes = &read_bytes;
+    mfs->disc_rd.start = &start_bytes;
+    mfs->disc_rd.take = &take_bytes;
     mfs->disc_rd.bytes = size;
+    disc->late.start([raw = disc.get()](bool writing, u64 offset, u8 *out, u64 bytes) {
+        return !writing && raw->read(offset, out, bytes);
+    });
     mfs->disc_source = disc;
     return true;
 }

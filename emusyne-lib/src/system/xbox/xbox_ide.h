@@ -117,7 +117,9 @@ struct channel {
     // A disc changes in the open tray while the machine runs: the drive's interface
     // is not reset, and the medium change reaches the host as a unit attention.
     bool attach_disc(const disc_reader &reader, std::shared_ptr<void> owner,
-                     bool (*read)(void *context, u64 offset, u8 *out, u64 bytes), void *context, std::string &error) {
+                     bool (*read)(void *context, u64 offset, u8 *out, u64 bytes),
+                     disc_answers (*start)(void *context, u64 offset, u8 *out, u64 bytes),
+                     disc_answers (*take)(void *context, u8 *out, u64 bytes), void *context, std::string &error) {
         if (!reader.read_bytes || !reader.bytes || reader.bytes % 2048) {
             error = "a disc must hold whole 2048-byte sectors";
             return false;
@@ -126,6 +128,8 @@ struct channel {
         disc_rd = reader;
         disc_source = std::move(owner);
         optical.attach_reader(read, context, reader.bytes, true);
+        optical.start_at = start;
+        optical.take_at = take;
         return true;
     }
 

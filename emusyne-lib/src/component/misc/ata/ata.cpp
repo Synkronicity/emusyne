@@ -147,6 +147,11 @@ void core::atapi_run_cdb() {
     const std::vector<u8> data_out;
     std::vector<u8> &data_in = cdb_in;
     const u8 st = cd->command(cdb, static_cast<u32>(sizeof cdb), data_in, data_out);
+    if (st == SCSI::device::status_late) {
+        late = late_kinds::packet;
+        status = 0xD0; // BSY | DRDY | DSC
+        return;
+    }
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (getenv("PC_ATAPI_TRACE")) {
         fprintf(stderr, "[ATAPI] cdb");
@@ -156,6 +161,12 @@ void core::atapi_run_cdb() {
                 static_cast<u32>((lba2 << 8) | lba1));
     }
 #endif
+    finish_packet(st);
+}
+
+void core::finish_packet(u8 st) {
+    late = late_kinds::none;
+    std::vector<u8> &data_in = cdb_in;
     if (st != 0) { // CHECK CONDITION: the sense key rides in the top nibble of the error register
         error = static_cast<u8>((cd->sense_key << 4) | 0x04);
         status = 0x51; // DRDY | ERR
@@ -407,6 +418,12 @@ void core::finish_flush(disc_answers answer) {
 
 bool core::take_late() {
     if (late == late_kinds::none) return false;
+    if (late == late_kinds::packet) {
+        const u8 st = cd->take_read(cdb_in);
+        if (st == SCSI::device::status_late) return false;
+        finish_packet(st);
+        return true;
+    }
     const bool read = late == late_kinds::read;
     const disc_answers answer = take_at(io_context, read ? dma_data.data() : nullptr, read ? dma_data.size() : 0);
     if (answer == DA_started) return false;

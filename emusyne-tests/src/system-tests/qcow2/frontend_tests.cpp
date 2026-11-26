@@ -13,6 +13,7 @@
 #endif
 
 #include "component/misc/ata/ata.h"
+#include "component/scsi/scsi_device.h"
 #include "helpers/buf.h"
 #include "helpers/machine_nvram.h"
 #include "helpers/machine_container.h"
@@ -554,6 +555,48 @@ void late_drive() {
     d.reset();
     host.answer = DA_done;
     check(!d.take_late() && d.status == 0x50 && !d.dma_pending, "late drive: so does a power-on");
+
+    // The DVD: a READ(10) packet the disc has not read is busy until it has, then moves its blocks as ever.
+    late_host disc;
+    SCSI::device optical;
+    optical.attach_reader(&late_host::read, &disc, 64 * 2048, true);
+    optical.start_at = &late_host::start;
+    optical.take_at = &late_host::take;
+    optical.media_changed = false;
+    ATA::core dvd;
+    dvd.endpoint = ATA::core::endpoint_kind::packet;
+    dvd.dma_supported = true;
+    dvd.cd = &optical;
+    dvd.soft_reset();
+    const auto packet = [&](u32 lba, u16 blocks) {
+        dvd.write_reg(1, 1); // DMA
+        dvd.write_reg(7, 0xa0);
+        const u8 cdb[12] = {0x28, 0, static_cast<u8>(lba >> 24), static_cast<u8>(lba >> 16), static_cast<u8>(lba >> 8),
+                            static_cast<u8>(lba), 0, static_cast<u8>(blocks >> 8), static_cast<u8>(blocks)};
+        for (u32 n = 0; n < 12; n += 2) dvd.atapi_write16(static_cast<u16>(cdb[n] | (cdb[n + 1] << 8)));
+    };
+    disc.answer = DA_started;
+    packet(3, 2);
+    check(disc.offset == 3 * 2048 && disc.bytes == 4096, "late DVD: a read starts with its blocks");
+    check(dvd.status == 0xd0 && !dvd.irq && !dvd.dma_pending && dvd.late == ATA::core::late_kinds::packet,
+          "late DVD: it is busy and silent");
+    check(!dvd.take_late() && dvd.status == 0xd0, "late DVD: not over, it stays so");
+    disc.answer = DA_done;
+    check(dvd.take_late() && dvd.dma_pending && dvd.status == 0x58 && dvd.dma_data.size() == 4096 && dvd.dma_data[0] == 0x33,
+          "late DVD: over, the blocks are there to be moved");
+    dvd.dma_position = dvd.dma_data.size();
+    dvd.finish_dma();
+    check(dvd.irq && dvd.status == 0x50, "late DVD: the transfer ends with an interrupt");
+    packet(5, 1);
+    check(dvd.dma_pending && dvd.dma_data[0] == 0x22 && dvd.late == ATA::core::late_kinds::none,
+          "late DVD: a read that is done at once is not late");
+    disc.answer = DA_started;
+    packet(5, 1);
+    disc.answer = DA_failed;
+    check(dvd.take_late() && (dvd.status & 1) && optical.sense_key == 5 && dvd.irq, "late DVD: a read that fails says so");
+    disc.answer = DA_started;
+    packet(70, 1);
+    check(!(dvd.status & 0x80) && (dvd.status & 1), "late DVD: past the disc's end fails at once");
 }
 
 struct disk_random {
@@ -954,6 +997,32 @@ void disc_in_memory(const std::string &work) {
         bool from_file = after.size() == size;
         for (u64 at = 0; at < size && from_file; at += 4096) from_file = after[at] == 0xee || (empty(at) && !after[at]);
         check(from_file, name + "read from the file again");
+    }
+    // Reads the machine need not wait for: they answer as the file does, from memory or not.
+    for (const CHD_LOAD_MODE mode : {CHD_STREAM, CHD_ASYNC}) {
+        const std::string name = mode == CHD_STREAM ? "disc read as asked, late: " : "disc in the background, late: ";
+        if (!check(save_file(path, disc), name + "saved")) break;
+        spare = host_memory_margin() + (1ull << 30);
+        multi_file_set files;
+        files.chd_mode = mode;
+        if (!check(raw_disc_attach(&files, path.c_str(), 0, size, "test disc"), name + "attached")) break;
+        const auto &d = files.disc_rd;
+        bool same = true;
+        for (u64 at = 0; at + 65536 <= size && same; at += 65536 * 7 + 2048) {
+            std::vector<u8> got(65536);
+            disc_answers answer = d.start(d.ctx, at, got.data(), got.size());
+            while (answer == DA_started) answer = d.take(d.ctx, got.data(), got.size());
+            same = answer == DA_done && std::equal(got.begin(), got.end(), disc.begin() + static_cast<i64>(at));
+        }
+        check(same, name + "each read has the file's bytes");
+        std::vector<u8> got(2048);
+        check(d.start(d.ctx, size - 1024, got.data(), got.size()) == DA_failed, name + "past the end fails");
+        // One never taken: the next waits for it and is not mixed up with it.
+        check(d.start(d.ctx, 0, got.data(), got.size()) != DA_failed, name + "one is started and dropped");
+        disc_answers answer = d.start(d.ctx, 4096, got.data(), got.size());
+        while (answer == DA_started) answer = d.take(d.ctx, got.data(), got.size());
+        check(answer == DA_done && std::equal(got.begin(), got.end(), disc.begin() + 4096), name + "the next has its own bytes");
+        files.disc_source.reset();
     }
     // No more than what leaves the margin free: nothing is copied.
     check(save_file(path, disc), "disc without room: saved");

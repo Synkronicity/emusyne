@@ -118,6 +118,20 @@ disc_answers start_hdd_write(void *opaque, u64 offset, const u8 *in, u64 bytes) 
     if (r.answer == DA_started) board.watch_late_disk();
     return r.answer;
 }
+
+disc_answers start_disc_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    if (!answers_late(board, board.ata.disc_rd)) return read_disc_image(opaque, offset, out, bytes) ? DA_done : DA_failed;
+    const jsm::stall::scope timed("disc start (lba, blocks)", (offset / 2048) << 20 | ((bytes / 2048) & 0xfffff));
+    const disc_answers answer = late_call(board, board.ata.disc_rd, offset, out, bytes, false);
+    if (answer == DA_started) board.watch_late_disk();
+    return answer;
+}
+
+disc_answers take_disc_image(void *opaque, u8 *out, u64 bytes) {
+    auto &board = *static_cast<core *>(opaque);
+    return late_call(board, board.ata.disc_rd, 0, out, bytes, true);
+}
 }
 
 void core::setup_media() {
@@ -142,7 +156,8 @@ void core::setup_media() {
                 return;
             }
             const disc_reader reader = files.disc_rd;
-            if (!board.ata.attach_disc(reader, files.disc_source, &read_disc_image, &board, error)) {
+            if (!board.ata.attach_disc(reader, files.disc_source, &read_disc_image, &start_disc_image, &take_disc_image,
+                                       &board, error)) {
                 std::fprintf(stderr, "Xbox DVD: %s\n", error.c_str());
                 return;
             }

@@ -31,7 +31,7 @@ struct core {
     storage::resident_disk *resident{};
 
     // A read or a flush the host has not finished: the drive is busy until take_late finds it over.
-    enum class late_kinds : u8 { none, read, write, flush };
+    enum class late_kinds : u8 { none, read, write, flush, packet };
     late_kinds late{late_kinds::none};
     disc_answers (*start_at)(void *context, u64 offset, u8 *out, u64 bytes){};
     disc_answers (*take_at)(void *context, u8 *out, u64 bytes){};
@@ -40,6 +40,7 @@ struct core {
     void finish_read(disc_answers answer);
     void finish_flush(disc_answers answer);
     void finish_write(disc_answers answer);
+    void finish_packet(u8 st);
 
     u8 *image{};
     u64 image_size{};

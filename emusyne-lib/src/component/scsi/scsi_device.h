@@ -5,6 +5,7 @@
 
 #include "helpers/int.h"
 #include "helpers/cdrom_formats.h"
+#include "helpers/disc_reader.h"
 #include "helpers/resident_disk.h"
 
 namespace SCSI {
@@ -36,6 +37,7 @@ struct device {
     void close() {
         if (fp) { fclose(fp); fp = nullptr; }
         disc.valid = false; resident = nullptr; mapped = nullptr; read_at = nullptr; read_context = nullptr;
+        start_at = nullptr; take_at = nullptr;
         file_offset = 0;
         size_bytes = 0;
         media_changed = true;
@@ -49,12 +51,17 @@ struct device {
     // The Mac's boot path needs: TEST UNIT READY, INQUIRY, READ CAPACITY, READ(6), READ(10),
     // MODE SENSE, plus writes for a disk: the installer formats and copies onto it.
     u8 command(const u8 *cdb, u32 cdb_len, std::vector<u8> &data_in, const std::vector<u8> &data_out);
+    // A read the reader has not finished: command() returns this, and take_read the status once it has.
+    static constexpr u8 status_late = 0xff;
+    u8 take_read(std::vector<u8> &data_in);
 
     u32 expected_out_bytes(const u8 *cdb, u32 cdb_len) const;
 
     storage::resident_disk *resident{};
     const u8 *mapped{};
     bool (*read_at)(void *context, u64 offset, u8 *out, u64 bytes){};
+    disc_answers (*start_at)(void *context, u64 offset, u8 *out, u64 bytes){};
+    disc_answers (*take_at)(void *context, u8 *out, u64 bytes){};
     void *read_context{};
     FILE *fp{};
     CDROM_DISC disc{};
@@ -77,6 +84,7 @@ struct device {
 
 private:
     bool read_blocks(u64 lba, u32 count, std::vector<u8> &out);
+    u8 read_command(u64 lba, u32 count, std::vector<u8> &out);
     bool write_blocks(u64 lba, u32 count, const std::vector<u8> &in);
     void set_sense(u8 key, u8 asc, u8 ascq) { sense_key = key; sense_asc = asc; sense_ascq = ascq; }
 };
