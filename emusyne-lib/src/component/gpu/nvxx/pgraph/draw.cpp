@@ -214,13 +214,10 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     if (method != 0x17fc) return method_outcome::not_mine;
     // SET_BEGIN_END.
     if (parameter != 0) {
-        // BEGIN: latch the primitive op.
+        // BEGIN: latch the primitive op. A BEGIN inside a primitive keeps what it has gathered: Direct3D sends
+        // Jedi Academy's long index lists 1,022 indices at a time, each after another BEGIN of the same op. END
+        // empties the primitive.
         pgraph.primitive_mode = parameter & 0xf;
-        pgraph.inline_array.clear();
-        pgraph.inline_elements.clear();
-        pgraph.arrays_count = 0;
-        pgraph.imm_vertices.clear();
-        pgraph.imm_populated.fill(false);
         return method_outcome::applied;
     }
     // END.
@@ -279,6 +276,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     pgraph.inline_array.clear();
     pgraph.inline_elements.clear();
     pgraph.imm_vertices.clear();
+    pgraph.imm_populated.fill(false);
     pgraph.primitive_mode = 0;
     return method_outcome::applied;
 }
