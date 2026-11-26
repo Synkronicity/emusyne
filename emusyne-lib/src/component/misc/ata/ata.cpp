@@ -411,6 +411,7 @@ bool core::take_late() {
     const disc_answers answer = take_at(io_context, read ? dma_data.data() : nullptr, read ? dma_data.size() : 0);
     if (answer == DA_started) return false;
     if (read) finish_read(answer);
+    else if (late == late_kinds::write) finish_write(answer);
     else finish_flush(answer);
     return true;
 }
@@ -421,9 +422,12 @@ void core::finish_dma() {
     ++stat_dma_commands;
 #endif
     bool ok = true;
+    disc_answers answer = DA_done;
     if (!dma_to_host) {
         const u64 offset = static_cast<u64>(xfer_lba) * 512;
         if (resident) ok = resident->write(offset, dma_data);
+        else if (read_at && start_write_at)
+            ok = (answer = start_write_at(io_context, offset, dma_data.data(), dma_data.size())) != DA_failed;
         else if (read_at) ok = write_at && write_at(io_context, offset, dma_data.data(), dma_data.size());
         else if (image && offset <= image_size && dma_data.size() <= image_size - offset)
             std::memcpy(image + offset, dma_data.data(), dma_data.size());
@@ -431,7 +435,17 @@ void core::finish_dma() {
     }
     if (dev1()) sec_count = IR_CD | IR_IO;
     else { sec_count = 0; activity = true; xfer_left = 0; }
-    status = ok ? 0x50 : 0x51; error = ok ? 0 : 0x40; dma_pending = false; dma_data.clear(); dma_position = 0;
+    dma_pending = false; dma_data.clear(); dma_position = 0;
+    finish_write(ok ? answer : DA_failed);
+}
+
+void core::finish_write(disc_answers answer) {
+    late = answer == DA_started ? late_kinds::write : late_kinds::none;
+    if (answer == DA_started) {
+        status = 0xD0; // BSY | DRDY | DSC
+        return;
+    }
+    status = answer == DA_done ? 0x50 : 0x51; error = answer == DA_done ? 0 : 0x40;
     set_irq();
 }
 

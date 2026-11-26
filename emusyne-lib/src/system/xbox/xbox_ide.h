@@ -52,7 +52,9 @@ struct channel {
                            bool (*write)(void *context, u64 offset, const u8 *in, u64 bytes),
                            bool (*flush)(void *context),
                            disc_answers (*start)(void *context, u64 offset, u8 *out, u64 bytes),
-                           disc_answers (*take)(void *context, u8 *out, u64 bytes), void *context, std::string &error) {
+                           disc_answers (*take)(void *context, u8 *out, u64 bytes),
+                           disc_answers (*start_write)(void *context, u64 offset, const u8 *in, u64 bytes), void *context,
+                           std::string &error) {
         if (!reader.read_bytes || !reader.write_bytes || !reader.bytes || reader.bytes % 512) {
             error = "a hard disk must be readable, writable and whole 512-byte sectors";
             return false;
@@ -68,6 +70,7 @@ struct channel {
         d.flush_at = flush;
         d.start_at = start;
         d.take_at = take;
+        d.start_write_at = start_write;
         d.io_context = context;
         attach_hdd(reader.bytes);
         return true;
@@ -85,6 +88,7 @@ struct channel {
         d.flush_at = nullptr;
         d.start_at = nullptr;
         d.take_at = nullptr;
+        d.start_write_at = nullptr;
         d.io_context = nullptr;
         d.image_size = 0;
         d.soft_reset();

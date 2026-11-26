@@ -68,6 +68,7 @@ bool core::enter_dynamic_timing(bool paced) {
 }
 
 void core::leave_dynamic_timing() {
+    settle_late_disk();
     if (apu_host.thread.worker.joinable()) {
         finish_apu_thread_work();
         if (host_call)

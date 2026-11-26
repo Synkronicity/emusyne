@@ -1,7 +1,9 @@
 #include "xbox_bus.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace XBOX {
@@ -135,18 +137,36 @@ void core::ide_transfer() {
     update_ide_irq();
 }
 
+// An interrupt held until ide_done_at is let go no sooner.
 void core::watch_late_disk() {
-    late_disk_at = now() + late_disk_ticks;
-    schedule_deadline(late_disk_at);
+    late_disk = true;
+    if (ide_done_at) return;
+    ide_done_at = now() + late_disk_ticks;
+    ide_done_cpu = 0;
+    schedule_deadline(ide_done_at);
 }
 
 void core::poll_late_disk() {
-    late_disk_at = 0;
-    if (ata.drives[0].late == ATA::core::late_kinds::none) return;
-    if (!ata.drives[0].take_late()) {
-        watch_late_disk();
-        return;
+    late_disk = false;
+    bool waiting = false, over = false;
+    for (auto &drive : ata.drives) {
+        if (drive.late == ATA::core::late_kinds::none) continue;
+        if (drive.take_late()) over = true;
+        else waiting = true;
     }
+    if (waiting) watch_late_disk();
+    if (!over) return;
+    ide_transfer();
+    update_ide_irq();
+}
+
+// Leaving the dynamic clock: what the host has under way ends now, not at a time the host sets.
+void core::settle_late_disk() {
+    if (!late_disk) return;
+    late_disk = false;
+    for (auto &drive : ata.drives)
+        while (drive.late != ATA::core::late_kinds::none && !drive.take_late())
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
     ide_transfer();
     update_ide_irq();
 }

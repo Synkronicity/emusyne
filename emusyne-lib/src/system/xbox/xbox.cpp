@@ -399,7 +399,8 @@ void core::reset() {
     diagnostics.stuck_watch = {};
     ide_pci = {};
     ata.reset();
-    ide_done_at = ide_done_cpu = late_disk_at = 0;
+    ide_done_at = ide_done_cpu = 0;
+    late_disk = false;
     hdd_timing.reset(0);
     dvd_timing.reset(0);
     net_pci = {};

@@ -456,6 +456,13 @@ struct late_host {
         if (h.answer == DA_done && bytes) std::memset(out, 0x22, static_cast<size_t>(bytes));
         return h.answer;
     }
+    static disc_answers start_write(void *context, u64 offset, const u8 *, u64 bytes) {
+        auto &h = *static_cast<late_host *>(context);
+        ++h.starts;
+        h.offset = offset;
+        h.bytes = bytes;
+        return h.answer;
+    }
     static disc_answers take(void *context, u8 *out, u64 bytes) {
         auto &h = *static_cast<late_host *>(context);
         ++h.takes;
@@ -478,6 +485,7 @@ void late_drive() {
     d.flush_at = &late_host::flush;
     d.start_at = &late_host::start;
     d.take_at = &late_host::take;
+    d.start_write_at = &late_host::start_write;
     d.io_context = &host;
     d.soft_reset();
     const auto command = [&](u8 value) {
@@ -517,6 +525,23 @@ void late_drive() {
     command(0xe7);
     host.answer = DA_failed;
     check(d.take_late() && d.status == 0x51 && d.error == 0x04 && d.irq, "late drive: a flush that fails says so");
+
+    // A write the host cannot take yet: busy and silent once its data has moved, then as ever.
+    host.answer = DA_started;
+    command(0xca);
+    check(d.dma_pending && !d.dma_to_host && d.status == 0x58, "late drive: a write waits for its data");
+    d.dma_position = d.dma_data.size();
+    d.finish_dma();
+    check(host.offset == 5 * 512 && host.bytes == 1024 && d.status == 0xd0 && !d.irq && !d.dma_pending,
+          "late drive: with it, a write the host has not taken is busy and silent");
+    host.answer = DA_done;
+    check(d.take_late() && d.status == 0x50 && d.irq, "late drive: taken, it ends with an interrupt");
+    host.answer = DA_started;
+    command(0xca);
+    d.dma_position = d.dma_data.size();
+    d.finish_dma();
+    host.answer = DA_failed;
+    check(d.take_late() && d.status == 0x51 && d.error == 0x40 && d.irq, "late drive: a write that fails says so");
 
     host.answer = DA_started;
     command(0xc8);
@@ -661,13 +686,23 @@ void queued(const std::string &work) {
         const std::vector<u8> first(cluster, 0x5a), second(cluster, 0xa5);
         check(disk.write(3 * cluster, first), "refused: the first write is taken");
         std::copy(first.begin(), first.end(), model.begin() + 3 * static_cast<std::ptrdiff_t>(cluster));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(disk.write(4 * cluster, second), "refused: the next write is taken too: only a flush says");
+        std::copy(second.begin(), second.end(), model.begin() + 4 * static_cast<std::ptrdiff_t>(cluster));
         check(!disk.flush(), "refused: a flush fails");
-        check(!disk.write(4 * cluster, second), "refused: the next write fails");
-        check(disk_matches(disk, model), "refused: the write that was taken reads back, the other is not there");
+        check(disk_matches(disk, model), "refused: both read back");
         refuse = false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1400));
-        check(disk.flush() && disk.write(4 * cluster, second), "refused: once it can, it goes in and others are taken");
-        std::copy(second.begin(), second.end(), model.begin() + 4 * static_cast<std::ptrdiff_t>(cluster));
+        check(disk.flush(), "refused: once it can, they go in and the next flush succeeds");
+        // Refused and then taken before any flush: the flush still says so, once.
+        refuse = true;
+        check(disk.write(5 * cluster, first), "refused, then taken: the write is taken");
+        std::copy(first.begin(), first.end(), model.begin() + 5 * static_cast<std::ptrdiff_t>(cluster));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        refuse = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1400));
+        check(!disk.flush(), "refused, then taken: the flush says it was refused");
+        check(disk.flush(), "refused, then taken: once");
         disk.close();
         opened_image reopened = open_path(path, host_options());
         check(reopened.img && reads_match(*reopened.img, model, ~0u, "refused: the file"), "refused: the file has both");
@@ -710,11 +745,15 @@ void queued(const std::string &work) {
         while ((answer = d.take(d.ctx, nullptr, 0)) == DA_started) std::this_thread::sleep_for(std::chrono::microseconds(100));
         check(answer == DA_done && image_writes.load() == 5, "late: it is over when the image has all five");
         slow_us = 20000;
-        check(disk.write(9 * cluster, std::vector<u8>(512, 0x99)), "late: a write is taken");
-        std::fill_n(model.begin() + 9 * static_cast<std::ptrdiff_t>(cluster), 512, static_cast<u8>(0x99));
+        for (u32 n = 0; n < 6; ++n) check(disk.write((9 + n) * cluster, std::vector<u8>(512, 0x99)), "late: a write is taken");
+        for (u32 n = 0; n < 6; ++n) std::fill_n(model.begin() + (9 + n) * static_cast<std::ptrdiff_t>(cluster), 512, static_cast<u8>(0x99));
         check(d.start(d.ctx, 0, nullptr, 0) == DA_started, "late: a flush starts, to be dropped");
         std::vector<u8> got(cluster);
+        const auto asked = std::chrono::steady_clock::now();
         answer = d.start(d.ctx, 9 * cluster, got.data(), cluster);
+        check(answer == DA_started && std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(30),
+              "late: a read asked while the dropped flush runs does not wait for it");
+        check(d.take(d.ctx, got.data(), cluster) == DA_started, "late: the dropped flush's end is not its answer");
         while (answer == DA_started) answer = d.take(d.ctx, got.data(), cluster);
         check(answer == DA_done && std::equal(got.begin(), got.end(), model.begin() + 9 * static_cast<std::ptrdiff_t>(cluster)),
               "late: the read after it has the newest bytes");
@@ -734,6 +773,28 @@ void queued(const std::string &work) {
             same = ok && answer == DA_done && std::equal(got.begin(), got.end(), model.begin() + static_cast<std::ptrdiff_t>(from));
         }
         check(same, "late: reads among writes have the newest bytes");
+        // The queue full of slow writes: a write is not taken at once but answered late, after those before it.
+        check(disk.flush(), "late writes: flushed");
+        slow_us = 30000;
+        // Long enough for the queue to learn how slow the image is.
+        for (u32 n = 0; n < 24; ++n) disk.write(n * cluster, std::vector<u8>(4096, 0x10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));
+        bool late_seen = false, quick = true;
+        for (u32 n = 0; n < 40; ++n) {
+            const std::vector<u8> data(4096, static_cast<u8>(0x20 + n));
+            const auto asked = std::chrono::steady_clock::now();
+            answer = d.start_write(d.ctx, n * cluster, data.data(), data.size());
+            quick &= std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(15);
+            late_seen |= answer == DA_started;
+            while (answer == DA_started) answer = d.take(d.ctx, nullptr, 0);
+            check(answer == DA_done, "late writes: each is taken");
+            std::copy(data.begin(), data.end(), model.begin() + static_cast<std::ptrdiff_t>(n * cluster));
+        }
+        slow_us = 0;
+        check(late_seen, "late writes: some wait on the late thread");
+        check(quick, "late writes: none waits on the machine's");
+        check(disk_matches(disk, model), "late writes: the disk reads them in order");
+        check(disk.flush(), "late writes: flushed after");
         refuse = true;
         check(disk.write(0, std::vector<u8>(512, 1)), "late: a write is taken");
         answer = d.start(d.ctx, 0, nullptr, 0);
