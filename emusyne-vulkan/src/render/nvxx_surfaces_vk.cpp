@@ -51,6 +51,7 @@ NVxx_renderer::gpu_surface *NVxx_renderer::get_surface(
     submit_and_wait(initialize);
     auto [it, inserted] = surfaces.emplace(key, surface);
     find_zeta_pairs();
+    note_alias_sizes(state.color_offset);
     return inserted ? &it->second : nullptr;
 }
 
@@ -205,6 +206,32 @@ NVxx_renderer::gpu_surface *NVxx_renderer::latest_alias(gpu_surface *surface) {
     return latest;
 }
 
+bool NVxx_renderer::linear_aliases(const gpu_surface &a, const gpu_surface &b) {
+    return a.color_offset == b.color_offset && a.pitch == b.pitch && a.type == 1 && b.type == 1 && a.sixths == b.sixths &&
+           NVxx::target_format(a.format) == NVxx::target_format(b.format);
+}
+
+void NVxx_renderer::note_alias_sizes(u32 offset) {
+    for (auto &[key, surface] : surfaces) {
+        if (surface.color_offset != offset) continue;
+        surface.smaller_alias = false;
+        for (const auto &[other_key, other] : surfaces)
+            if (&other != &surface && linear_aliases(surface, other) &&
+                (other.width > surface.width || other.height > surface.height))
+                surface.smaller_alias = true;
+    }
+}
+
+// A smaller target's pass hands its pixels to the larger ones at its address, which hold the rows and columns
+// beyond it: Driver: Parallel Lines composites its 640x588 glow target's memory as a 640x960 texture, the rows below
+// the glow its scene target's.
+void NVxx_renderer::give_larger_aliases(VkCommandBuffer command, gpu_surface &drawn) {
+    for (auto &[key, other] : surfaces)
+        if (&other != &drawn && linear_aliases(drawn, other) && other.color &&
+            (other.width > drawn.width || other.height > drawn.height))
+            take_alias_colour(command, &other);
+}
+
 // Splinter Cell draws its scene with its zeta buffer bound and composites its bloom
 // over it with none.
 void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *target) {
@@ -328,7 +355,10 @@ bool NVxx_renderer::draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_
 NVxx_renderer::gpu_surface *NVxx_renderer::sampled_surface(const NVxx::graphics::tex_stage_t &stage) {
     gpu_surface *latest = nullptr;
     for (auto &[key, surface] : surfaces)
-        if (surface.color_offset == stage.offset && surface.drawn && (!latest || surface.drawn > latest->drawn))
+        if (surface.color_offset == stage.offset && surface.drawn &&
+            (!latest || surface.drawn > latest->drawn ||
+             (surface.drawn == latest->drawn && static_cast<u64>(surface.width) * surface.height >
+                                                    static_cast<u64>(latest->width) * latest->height)))
             latest = &surface;
     return latest && NVxx::texture_reads_target((stage.format >> 8) & 0xff, latest->format) ? latest : nullptr;
 }

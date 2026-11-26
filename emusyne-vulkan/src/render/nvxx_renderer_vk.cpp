@@ -2735,6 +2735,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         open_target->channels |= pass_channels;
         pass_channels = 0;
         ctx->CmdEndRendering(command_buffer);
+        if (open_target->smaller_alias) [[unlikely]] give_larger_aliases(command_buffer, *open_target);
         open_target = nullptr;
     };
     const auto begin_pass = [&](gpu_surface *target) {
