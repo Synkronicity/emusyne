@@ -15,7 +15,7 @@
 
 namespace XBOX {
 namespace {
-u32 dsp_worker_spin_us = 50; // TEMP XBOX_DSP_SPIN_US
+u32 dsp_worker_spin_us = 200;
 
 void relax() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -38,7 +38,7 @@ void core::start_dsp_worker() {
     if (w.enabled || dynamic.enabled || !apu_host.thread.wait || dsp_frame_start || DSP56300::core::host_logging()) return;
     const char *v = test_env("XBOX_DSP_WORKER");
     if (v && *v ? !std::strcmp(v, "0") : WorkPool::performance_cores() < 4) return;
-    if (const char *spin = test_env("XBOX_DSP_SPIN_US"); spin && *spin) dsp_worker_spin_us = static_cast<u32>(std::strtoul(spin, nullptr, 10)); // TEMP
+    if (const char *spin = test_env("XBOX_DSP_SPIN_US"); spin && *spin) dsp_worker_spin_us = static_cast<u32>(std::strtoul(spin, nullptr, 10));
     reset_dsp_code();
     w.quit.store(false, std::memory_order_relaxed);
     w.sleeping.store(false, std::memory_order_relaxed);
