@@ -104,10 +104,10 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 surface.pitch = parameter & 0xffff;
                 surface.zeta_pitch = parameter >> 16;
                 break;
-            case 0x0210: surface.color_offset = parameter; break;
-            case 0x0214:
-                surface.zeta_offset = parameter;
-                break;
+            // The offsets keep 27 bits, as the CRTC's start does: ESPN NFL Football sets its color offset to the
+            // address the CPU sees, 83BA0000h, and its pictures are scanned out at 03BA0000h.
+            case 0x0210: surface.color_offset = parameter & 0x07ffffff; break;
+            case 0x0214: surface.zeta_offset = parameter & 0x07ffffff; break;
         }
         return method_outcome::applied;
     }

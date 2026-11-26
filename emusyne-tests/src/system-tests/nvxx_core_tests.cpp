@@ -1036,6 +1036,19 @@ void visibility_reports(const NVxx::chip &model) {
 // clip range and what leaves it, a w-buffer, the polygon offset, the blend constant, window clipping,
 // points, shading, colour keys, stipple, the logic operation and multisampling; and SET_VERTEX_DATA2S
 // makes immediate vertices of signed shorts.
+// SET_SURFACE_COLOR_OFFSET and SET_SURFACE_ZETA_OFFSET keep 27 bits: an address with the CPU's 80000000h names the
+// same memory.
+void surface_offsets(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    b.gpu.pgraph_method(0, 0x0210, 0x83ba0000);
+    b.gpu.pgraph_method(0, 0x0214, 0xffe70000);
+    require(b.gpu.pgraph.surface.color_offset == 0x03ba0000 && b.gpu.pgraph.surface.zeta_offset == 0x07e70000, model.name,
+            "surface offsets keep 27 bits");
+    b.gpu.pgraph_method(0, 0x0210, 0x07fff000);
+    require(b.gpu.pgraph.surface.color_offset == 0x07fff000, model.name, "a 27-bit offset is kept whole");
+}
+
 void raster_state(const NVxx::chip &model) {
     board b(model, 0x800000);
     b.instance32(0x600, 0x0000303d);
@@ -1789,6 +1802,8 @@ int main() {
     visibility_reports(NVxx::nv20(0x00016183));
     raster_state(NVxx::nv2a);
     raster_state(NVxx::nv20(0x00016183));
+    surface_offsets(NVxx::nv2a);
+    surface_offsets(NVxx::nv20(0x00016183));
     indexed_records(NVxx::nv2a);
     indexed_records(NVxx::nv20(0x00016183));
     joined_draws(NVxx::nv2a);
