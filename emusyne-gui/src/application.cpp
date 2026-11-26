@@ -17046,6 +17046,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         g_present_ns += presented - _pr0;
         if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) { if (vk.recreate_swapchain()) make_render_done(); }
         else if (vk.apply_present()) make_render_done(); // a vsync change from this frame
+        else if (vk.follow_window_size()) make_render_done();
 
         frame = (frame + 1) % FIF;
     }

@@ -570,7 +570,15 @@ bool vk_context::recreate_swapchain() {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
     }
+    window_pixels_w = w;
+    window_pixels_h = h;
     return true;
+}
+
+bool vk_context::follow_window_size() {
+    i32 w = 0, h = 0;
+    if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
+    return w > 0 && h > 0 && (w != window_pixels_w || h != window_pixels_h) && recreate_swapchain();
 }
 
 void vk_context::destroy_swapchain() {

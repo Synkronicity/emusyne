@@ -99,6 +99,7 @@ struct vk_context {
     VkFormat swapchain_format{VK_FORMAT_UNDEFINED};
     VkColorSpaceKHR swapchain_colorspace{};
     VkExtent2D swapchain_extent{};
+    i32 window_pixels_w{}, window_pixels_h{};
     VkPresentModeKHR present_mode{VK_PRESENT_MODE_FIFO_KHR};
     // IMMEDIATE may be unavailable.
     i32 vsync_mode{0};
@@ -114,6 +115,9 @@ struct vk_context {
     u32 swapchain_min_images{};
     bool software_render{false};
     bool recreate_swapchain();
+    // Wayland never reports the swapchain out of date when the window's size or scale changes: it follows the
+    // window's pixel size itself.
+    bool follow_window_size();
 
     VkCommandBuffer begin_oneshot();
     void end_oneshot(VkCommandBuffer cb);
