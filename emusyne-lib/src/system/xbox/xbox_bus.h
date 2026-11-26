@@ -488,7 +488,9 @@ struct core final : jsm_system {
     void enter_title(bool watched);
     u32 title_eip_watch{};
     std::vector<title_fix_state> title_fixes;
+    std::span<const u32> title_park_sites;
     void apply_title_fixes();
+    void wake_park_site(u64 due);
     bool title_runs(u32 title_id, bool watched);
     bool title_loaded();
     bool linear_physical(u32 linear, u32 &physical);

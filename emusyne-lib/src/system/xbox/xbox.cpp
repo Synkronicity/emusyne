@@ -524,6 +524,7 @@ void core::run_cycles(u64 count) {
             master_cycles = cpu_slice.end(cpu_clock, cpu_ticks);
         }
         advance_devices(master_cycles);
+        if (cpu.halted && !title_park_sites.empty()) [[unlikely]] wake_park_site(due);
         advanced = !dynamic.enabled;
     }
 }

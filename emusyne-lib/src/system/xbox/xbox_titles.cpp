@@ -56,6 +56,20 @@ constexpr code_site bmt_sites[] = {
 constexpr title_fix bmt_fixes[] = {{"the archive queue issues slots before they are filled", bmt_sites}};
 static_assert(sizeof bmt_fill_was == sizeof bmt_fill_now && sizeof bmt_buffer_fill_was == sizeof bmt_buffer_fill_now);
 
+// Driver: Parallel Lines, USA and Europe; title 4947007F. Its main loop, 1DBBD0 to the back branch at 1DBD44, reads
+// the performance counter, advances its scheduler by the ticks since its last pass, calls its frame and goes round again
+// at once: it never waits, and takes all of the CPU's time. The back branch now goes through a HLT in the padding after
+// the function, 1DBD51, which the board wakes after the next device event: the loop looks again after anything that
+// could change what it reads, its scheduler adding the same ticks in fewer passes.
+constexpr u8 driver_back_was[] = {0x0f, 0x84, 0x86, 0xfe, 0xff, 0xff}, driver_back_now[] = {0x0f, 0x84, 0x07, 0x00, 0x00, 0x00};
+constexpr u8 driver_park_was[] = {0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc}, driver_park_now[] = {0xf4, 0xe9, 0x79, 0xfe, 0xff, 0xff};
+constexpr code_site driver_sites[] = {
+    {0x1dbd44, driver_back_was, driver_back_now},
+    {0x1dbd51, driver_park_was, driver_park_now},
+};
+constexpr title_fix driver_fixes[] = {{"its main loop waits for the next event", driver_sites}};
+constexpr u32 driver_park_sites[] = {0x1dbd51};
+
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
 struct title_entry { u32 id; title_quirks quirks; };
@@ -119,7 +133,7 @@ constexpr title_entry titles[] = {
     {0x42550004, {.widescreen = true}}, // Double-S.T.E.A.L. - The Second Clash
     {0x55530012, {.widescreen = true}}, // Dragon's Lair 3D: Return to the Lair
     {0x49470038, {.widescreen = true}}, // Driv3r
-    {0x4947007f, {.widescreen = true}}, // Driver: Parallel Lines
+    {0x4947007f, {.widescreen = true, .fixes = driver_fixes, .park_sites = driver_park_sites}}, // Driver: Parallel Lines
     {0x53570001, {.widescreen = true}}, // Enclave
     {0x5655000e, {.widescreen = true}}, // Enclave
     {0x53450031, {.widescreen = true}}, // ESPN NBA 2K5
@@ -433,7 +447,7 @@ void core::set_disc_title(const title_info &title) {
         std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
-                     quirks_of(title.id).fixes.empty() ? "" : ", fixes for its own bugs",
+                     quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
@@ -512,6 +526,7 @@ void core::apply_title_fixes() {
             const char *v = test_env("XBOX_TITLE_FIXES");
             return !v || std::atoi(v) != 0;
         }();
+        title_park_sites = title && own ? quirks_of(title).park_sites : std::span<const u32>{};
         if (title && own)
             for (const title_fix &fix : quirks_of(title).fixes) {
                 title_fix_state &state = title_fixes.emplace_back();
@@ -617,5 +632,16 @@ void core::apply_title_fixes() {
                      static_cast<unsigned long long>(frames), fix.applied ? ", again" : "");
         fix.applied = true;
     }
+}
+
+// A HLT at a park site waits for the next device event, not only for an interrupt: the slice that reached the event
+// it was due at wakes it.
+void core::wake_park_site(u64 due) {
+    if (master_cycles < due) return;
+    for (const u32 site : title_park_sites)
+        if (cpu.regs.EIP - 1 == site) {
+            cpu.halted = false;
+            return;
+        }
 }
 }
