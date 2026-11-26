@@ -125,6 +125,9 @@ void NVxx_renderer::destroy_depth(depth_target &depth) {
     for (VkImageView view : depth.colour_sample_views)
         if (view) vkDestroyImageView(ctx->device, view, nullptr);
     if (depth.colour) vmaDestroyImage(allocator, depth.colour, static_cast<VmaAllocation>(depth.colour_allocation));
+    if (depth.y16_view) vkDestroyImageView(ctx->device, depth.y16_view, nullptr);
+    if (depth.y16_sample_view) vkDestroyImageView(ctx->device, depth.y16_sample_view, nullptr);
+    if (depth.y16) vmaDestroyImage(allocator, depth.y16, static_cast<VmaAllocation>(depth.y16_allocation));
     if (depth.image) vmaDestroyImage(allocator, depth.image, static_cast<VmaAllocation>(depth.allocation));
     depth = {};
 }
@@ -583,7 +586,8 @@ void NVxx_renderer::destroy_sample_copy(gpu_surface &surface) {
 
 NVxx_renderer::depth_target *NVxx_renderer::zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage) {
     const NVxx::texture_layout layout = NVxx::layout_of(stage);
-    if (!layout.linear || layout.cube || NVxx::depth_texture_bits(layout.color) || NVxx::texel_bytes(layout.color) != 4)
+    if (!layout.linear || layout.cube || NVxx::depth_texture_bits(layout.color) ||
+        (NVxx::texel_bytes(layout.color) != 4 && layout.color != 0x35))
         return nullptr;
     depth_target *latest = nullptr;
     for (auto &[key, depth] : depth_targets)
@@ -627,9 +631,50 @@ bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth)
     return true;
 }
 
+// Midtown Madness 3 reads its depth buffer as linear Y16 (35h) twice as wide, for its fog: each word's halves are
+// two texels, kept to their 16 bits.
+bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
+    if (depth.y16 && depth.y16_written == depth.written) return true;
+    if (!depth.y16) {
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R16_UNORM;
+        image.extent = {depth.width * 2, depth.height, 1};
+        if (!fits_device(image.extent)) return false;
+        image.mipLevels = 1;
+        image.arrayLayers = eye_layers();
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VmaAllocationCreateInfo allocation{};
+        allocation.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation made{};
+        if (vmaCreateImage(allocator, &image, &allocation, &depth.y16, &made, nullptr) != VK_SUCCESS) {
+            depth.y16 = VK_NULL_HANDLE;
+            return false;
+        }
+        depth.y16_allocation = made;
+        depth.y16_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        depth.y16_view = stereo ? make_view(depth.y16, image.format, VK_IMAGE_ASPECT_COLOR_BIT,
+                                            VK_IMAGE_VIEW_TYPE_2D_ARRAY, 2)
+                                : make_view(depth.y16, image.format, VK_IMAGE_ASPECT_COLOR_BIT);
+        // Luminance in each color channel, opaque.
+        depth.y16_sample_view = make_swizzled_view(depth.y16, image.format,
+                                                   {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                                                    VK_COMPONENT_SWIZZLE_ONE},
+                                                   eye_layers());
+    }
+    if (!draw_zeta_words(command, depth, depth.y16, depth.y16_layout, depth.y16_view, {depth.width * 2, depth.height},
+                         false, true))
+        return false;
+    image_barrier(command, depth.y16, VK_IMAGE_ASPECT_COLOR_BIT, depth.y16_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    depth.y16_written = depth.written;
+    return true;
+}
+
 // The zeta buffer's words into an R8G8B8A8 image: their bytes as memory holds them, or as an A8R8G8B8 target does.
 bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
-                                    VkImageView view, VkExtent2D extent, bool argb) {
+                                    VkImageView view, VkExtent2D extent, bool argb, bool y16) {
     if (!make_zeta_pipelines(depth.floating)) return false;
     const VkDescriptorSet set = make_zeta_descriptor(depth.sample_view, depth.stencil_view);
     if (!set) return false;
@@ -651,9 +696,10 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     const VkViewport viewport{0, 0, static_cast<f32>(extent.width), static_cast<f32>(extent.height), 0, 1};
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &rendering.renderArea);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_colour_pipeline[depth.floating]);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      y16 ? zeta_y16_pipeline[depth.floating] : zeta_colour_pipeline[depth.floating]);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
-    const u32 push[2]{argb, 0};
+    const u32 push[2]{argb, depth.sixths};
     vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
     vkCmdDraw(command, 3, 1, 0, 0);
     ctx->CmdEndRendering(command);

@@ -53,6 +53,7 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_clear.frag
         src/render/shaders/nvxx_blit.frag
         src/render/shaders/nvxx_zeta_colour.frag
+        src/render/shaders/nvxx_zeta_y16.frag
         src/render/shaders/nvxx_colour_zeta.frag
         src/render/shaders/nvxx_probe.vert
         src/render/shaders/nvxx_probe.frag)

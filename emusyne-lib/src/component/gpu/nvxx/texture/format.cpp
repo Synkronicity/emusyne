@@ -14,6 +14,7 @@ u32 texel_bytes(u32 color) {
             return 4;
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11: case 0x1c: case 0x1d:
         case 0x2c: case 0x30: case 0x31: // depth Y16
+        case 0x32: case 0x35: // Y16
         case 0x1a: case 0x20: // A8Y8
         case 0x24: case 0x25: // 4:2:2, a pair of texels in four bytes
         case 0x17: case 0x28: case 0x29: // G8B8, R8B8
@@ -271,6 +272,17 @@ bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 w, u
                 u8 *pixel = out + i * 4;
                 pixel[0] = pixel[1] = pixel[2] = alpha_only ? 255 : low;
                 pixel[3] = bytes == 2 ? raw[i * 2 + 1] : alpha_only || both ? low : 255;
+            }
+            return true;
+        }
+        case 0x32: case 0x35: {
+            // Y16, swizzled (32h) and linear (35h): a 16-bit luminance in each color channel, opaque.
+            if (!rows(2)) return false;
+            for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+                const u32 luminance = static_cast<u32>(raw[i * 2]) | static_cast<u32>(raw[i * 2 + 1]) << 8;
+                u8 *pixel = out + i * 4;
+                pixel[0] = pixel[1] = pixel[2] = static_cast<u8>((luminance * 255 + 32767) / 65535);
+                pixel[3] = 255;
             }
             return true;
         }
