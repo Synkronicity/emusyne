@@ -1956,10 +1956,9 @@ VkPipeline NVxx_renderer::get_clear_pipeline(u32 channels) {
 
 // No stencil can be written from a shader here.
 bool NVxx_renderer::make_zeta_pipelines(bool floating) {
-    if (blit_pipeline && zeta_colour_pipeline[floating] && zeta_y16_pipeline[floating] && colour_zeta_depth_pipeline[floating] &&
-        colour_zeta_stencil_pipeline)
+    if (blit_pipeline && zeta_colour_pipeline[floating] && colour_zeta_depth_pipeline[floating] && colour_zeta_stencil_pipeline)
         return true;
-    if (!clear_vertex || !blit_fragment || !zeta_colour_fragment || !colour_zeta_fragment || !zeta_y16_fragment) return false;
+    if (!clear_vertex || !blit_fragment || !zeta_colour_fragment || !colour_zeta_fragment) return false;
     if (!zeta_set_layout) {
         std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
         for (u32 i = 0; i < 2; ++i)
@@ -2070,9 +2069,14 @@ bool NVxx_renderer::make_zeta_pipelines(bool floating) {
         out = VK_NULL_HANDLE;
         return false;
     };
+    // An R16_UNORM color attachment is not required of every device: without it a Y16 read of a zeta buffer goes on
+    // reading memory, and the blits and the other conversions are not held back.
+    if (zeta_y16_fragment && !zeta_y16_tried[floating]) {
+        zeta_y16_tried[floating] = true;
+        make(zeta_y16_fragment, true, false, false, zeta_y16_pipeline[floating], VK_FORMAT_R16_UNORM);
+    }
     return make(blit_fragment, true, false, false, blit_pipeline) &&
            make(zeta_colour_fragment, true, false, false, zeta_colour_pipeline[floating]) &&
-           make(zeta_y16_fragment, true, false, false, zeta_y16_pipeline[floating], VK_FORMAT_R16_UNORM) &&
            make(colour_zeta_fragment, false, true, false, colour_zeta_depth_pipeline[floating]) &&
            make(colour_zeta_fragment, false, false, true, colour_zeta_stencil_pipeline);
 }

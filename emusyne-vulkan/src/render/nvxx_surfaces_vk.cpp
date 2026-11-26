@@ -665,6 +665,7 @@ bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth)
 // two texels, kept to their 16 bits.
 bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
     if (depth.y16 && depth.y16_written == depth.written) return true;
+    if (!make_zeta_pipelines(depth.floating) || !zeta_y16_pipeline[depth.floating]) return false;
     if (!depth.y16) {
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.imageType = VK_IMAGE_TYPE_2D;

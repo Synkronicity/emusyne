@@ -377,6 +377,7 @@ private:
     VkPipeline blit_pipeline{}, colour_zeta_stencil_pipeline{};
     std::array<VkPipeline, 2> zeta_colour_pipeline{}, colour_zeta_depth_pipeline{}; // Z24S8, F24S8
     std::array<VkPipeline, 2> zeta_y16_pipeline{}; // Z24S8, F24S8
+    std::array<bool, 2> zeta_y16_tried{};
     VkSampler zeta_sampler{};
     bool make_zeta_pipelines(bool floating = false);
     VkDescriptorSet make_zeta_descriptor(VkImageView first, VkImageView second);
