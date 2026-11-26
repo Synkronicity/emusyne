@@ -59,7 +59,7 @@ void core::write_devctl(u8 val) {
     if (srst && !srst_held) {
         // Reset asserted: the drive goes busy and abandons whatever it was doing.
         srst_held = true;
-        dma_pending = false; dma_position = 0; dma_data.clear(); late = late_kinds::none;
+        dma_pending = false; dma_position = 0; dma_data.clear(); drop_late();
         status = 0x80; // BSY
         buf_pos = buf_len = xfer_left = xfer_total = xfer_index = 0;
         writing = false;
@@ -81,7 +81,7 @@ void core::soft_reset() {
 #if defined(PC_IRQ_CENSUS)
     ++stat_soft_resets;
 #endif
-    dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0; late = late_kinds::none;
+    dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0; drop_late();
     status = 0x50; // DRDY | DSC
     error = 0x01; // "device passed"
     pkt_data.clear();
@@ -264,7 +264,7 @@ void core::write_reg(u8 idx, u8 val) {
         case 7: { // command
             post_reset = false;
             irq = irq_taken = false;
-            dma_pending = false; dma_position = 0; dma_data.clear(); late = late_kinds::none;
+            dma_pending = false; dma_position = 0; dma_data.clear(); drop_late();
             writing = pending_next = false; buf_pos = buf_len = xfer_left = xfer_total = xfer_index = 0;
             pkt_data.clear(); pkt_pos = pkt_chunk_end = cdb_pos = 0; cdb_phase = false;
             error = 0;

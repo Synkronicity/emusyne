@@ -24,6 +24,8 @@ struct disc_reader {
     disc_answers (*take)(void *ctx, u8 *out, u64 bytes){};
     // A write that need not be taken when it returns: `take`, with no bytes to land, says when it is.
     disc_answers (*start_write)(void *ctx, u64 offset, const u8 *in, u64 bytes){};
+    // The machine no longer wants what it started: a write not yet taken is not done.
+    void (*drop)(void *ctx){};
     // Bytes no longer needed: a disk image may give their space back (and they read as zeros if it does).
     bool (*discard)(void *ctx, u64 offset, u64 bytes){};
     u64 bytes{};

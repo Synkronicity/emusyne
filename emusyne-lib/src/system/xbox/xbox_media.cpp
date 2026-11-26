@@ -119,6 +119,18 @@ disc_answers start_hdd_write(void *opaque, u64 offset, const u8 *in, u64 bytes) 
     return r.answer;
 }
 
+void drop_hdd_image(void *opaque) {
+    auto &board = *static_cast<core *>(opaque);
+    if (!board.ata.hdd_rd.drop) return;
+    const auto run = [](void *context) {
+        const disc_reader &reader = static_cast<core *>(context)->ata.hdd_rd;
+        reader.drop(reader.ctx);
+        return 0;
+    };
+    if (board.host_call) board.host_call(run, &board);
+    else run(&board);
+}
+
 disc_answers start_disc_image(void *opaque, u64 offset, u8 *out, u64 bytes) {
     auto &board = *static_cast<core *>(opaque);
     if (!answers_late(board, board.ata.disc_rd)) return read_disc_image(opaque, offset, out, bytes) ? DA_done : DA_failed;
@@ -206,8 +218,8 @@ void core::setup_media() {
             return;
         }
         if (!board.ata.attach_hdd_reader(files.disc_rd, files.disc_source, &read_hdd_image, &write_hdd_image,
-                                        &flush_hdd_image, &start_hdd_image, &take_hdd_image, &start_hdd_write, &board,
-                                        error)) {
+                                        &flush_hdd_image, &start_hdd_image, &take_hdd_image, &start_hdd_write,
+                                        &drop_hdd_image, &board, error)) {
             std::fprintf(stderr, "Xbox hard disk: %s\n", error.c_str());
             return;
         }

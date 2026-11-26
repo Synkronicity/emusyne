@@ -7,10 +7,12 @@
 bool raw_disc_attach(multi_file_set *mfs, const char *path, u64 offset, u64 size, const char *what);
 // For tests: in place of the machine's spare memory.
 extern u64 (*raw_disc_spare_memory)();
-// For tests: called before a step of the load, a write-back's writes, and a queued write's way into the image, which
-// fails if it returns false.
+// For tests: called before a step of the load (which waits for the machine to be quiet only if it returns true) and
+// after its read, before a write-back's writes, and before a queued write's way into the image (which fails if it
+// returns false).
 enum qcow2_disk_steps {
     DS_load,
+    DS_loaded,
     DS_write,
     DS_write_back,
 };

@@ -36,6 +36,11 @@ struct core {
     disc_answers (*start_at)(void *context, u64 offset, u8 *out, u64 bytes){};
     disc_answers (*take_at)(void *context, u8 *out, u64 bytes){};
     disc_answers (*start_write_at)(void *context, u64 offset, const u8 *in, u64 bytes){};
+    void (*drop_at)(void *context){};
+    void drop_late() {
+        if (late != late_kinds::none && drop_at) drop_at(io_context);
+        late = late_kinds::none;
+    }
     bool take_late();
     void finish_read(disc_answers answer);
     void finish_flush(disc_answers answer);
@@ -86,7 +91,7 @@ struct core {
         writing = false; irq = false; irq_taken = false; pending_next = false;
         media_timing.reset((resident ? resident->size() : image_size) / 512);
         srst_held = post_reset = false;
-        dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0; late = late_kinds::none;
+        dma_pending = false; dma_position = 0; dma_data.clear(); transfer_mode = 0; drop_late();
         pkt_data.clear(); pkt_pos = pkt_chunk_end = 0; cdb_phase = false; cdb_pos = 0;
         if (cd_present()) atapi_signature(); // a reset leaves an ATAPI device showing its signature
     }

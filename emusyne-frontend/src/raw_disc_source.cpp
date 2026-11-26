@@ -143,17 +143,20 @@ u64 spare_memory() {
 constexpr auto late_soon = std::chrono::microseconds(100);
 
 // A request the machine does not wait for, one at a time on a thread of its own: what is over in a moment is
-// answered at once. One asked while a dropped one runs waits behind it there; the dropped one's answer is not given.
+// answered at once. One asked while a dropped one runs waits behind it there; the dropped one's answer is not given,
+// and work that waits can see it was dropped and stop.
 class late_answers {
 public:
-    // A read into `data`, or with `writing` a write of it.
-    using work = std::function<bool(bool writing, u64 offset, u8 *data, u64 bytes)>;
+    // A read into `data`, or with `writing` a write of it. `id` names the request, for dropped().
+    using work = std::function<bool(u64 id, bool writing, u64 offset, u8 *data, u64 bytes)>;
     late_answers() = default;
     late_answers(const late_answers &) = delete;
     late_answers &operator=(const late_answers &) = delete;
     ~late_answers() { stop(); }
-    void start(work run) {
+    // `changed` is called when a request is asked or dropped, to wake work that waits.
+    void start(work run, std::function<void()> on_change = {}) {
         doing = std::move(run);
+        changed = std::move(on_change);
         worker = std::thread([this] {
             std::unique_lock<std::mutex> hold(lock);
             std::vector<u8> into;
@@ -165,7 +168,7 @@ public:
                 if (write) into.swap(given);
                 else into.resize(static_cast<size_t>(count));
                 hold.unlock();
-                const bool good = doing(write, at, into.data(), into.size());
+                const bool good = doing(id, write, at, into.data(), into.size());
                 hold.lock();
                 if (id != asked) continue;
                 if (write) into.clear(); // nothing to give back
@@ -176,8 +179,10 @@ public:
             }
         });
     }
+    // A write still waiting is dropped: the machine never heard it was taken.
     void stop() {
         if (!worker.joinable()) return;
+        drop();
         {
             const std::lock_guard<std::mutex> hold(lock);
             stopping = true;
@@ -186,17 +191,35 @@ public:
         worker.join();
     }
     [[nodiscard]] bool running() const { return worker.joinable(); }
+    [[nodiscard]] bool dropped(u64 id) const { return latest.load(std::memory_order_acquire) != id; }
     disc_answers begin(u64 at, u8 *out, u64 bytes_asked, const u8 *in = nullptr) {
         std::unique_lock<std::mutex> hold(lock);
         ++asked;
+        latest.store(asked, std::memory_order_release);
         offset = at;
         count = bytes_asked;
         writing = in != nullptr;
         if (in) given.assign(in, in + bytes_asked);
         taken = false;
         ask.notify_all();
+        hold.unlock();
+        if (changed) changed();
+        hold.lock();
         if (!answered.wait_for(hold, late_soon, [this] { return done == asked; })) return DA_started;
-        return answer(out, bytes_asked);
+        // A write gives nothing back.
+        return answer(out, in ? 0 : bytes_asked);
+    }
+    // What is under way is not wanted: a write it has not done is not done, and no answer is given.
+    void drop() {
+        {
+            const std::lock_guard<std::mutex> hold(lock);
+            if (done != asked) {
+                done = ++asked;
+                latest.store(asked, std::memory_order_release);
+            }
+            taken = true;
+        }
+        if (changed) changed();
     }
     disc_answers take(u8 *out, u64 bytes_asked) {
         const std::lock_guard<std::mutex> hold(lock);
@@ -212,6 +235,8 @@ private:
         return DA_done;
     }
     work doing;
+    std::function<void()> changed;
+    std::atomic<u64> latest{};
     u64 asked{}, done{}, offset{}, count{};
     std::vector<u8> bytes, given;
     bool writing{}, ok{}, taken{}, stopping{};
@@ -287,6 +312,7 @@ struct raw_disc {
     }
     disc_answers start(u64 offset, u8 *out, u64 bytes) {
         if (offset > size || bytes > size - offset) return DA_failed;
+        if (!bytes) return DA_done;
         if (memory) {
             const std::lock_guard<std::mutex> hold(pages);
             if (known(offset, bytes)) {
@@ -413,6 +439,7 @@ disc_answers start_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
     return static_cast<raw_disc *>(ctx)->start(offset, out, bytes);
 }
 disc_answers take_bytes(void *ctx, u8 *out, u64 bytes) { return static_cast<raw_disc *>(ctx)->late.take(out, bytes); }
+void drop_bytes(void *ctx) { static_cast<raw_disc *>(ctx)->late.drop(); }
 bool read_bytes(void *ctx, u64 offset, u8 *out, u64 bytes) {
     return static_cast<raw_disc *>(ctx)->read(offset, out, bytes);
 }
@@ -480,8 +507,9 @@ bool attach_disc(multi_file_set *mfs, const char *path, u64 offset, u64 size, co
     mfs->disc_rd.read_bytes = &read_bytes;
     mfs->disc_rd.start = &start_bytes;
     mfs->disc_rd.take = &take_bytes;
+    mfs->disc_rd.drop = &drop_bytes;
     mfs->disc_rd.bytes = size;
-    disc->late.start([raw = disc.get()](bool writing, u64 offset, u8 *out, u64 bytes) {
+    disc->late.start([raw = disc.get()](u64, bool writing, u64 offset, u8 *out, u64 bytes) {
         return !writing && raw->read(offset, out, bytes);
     });
     mfs->disc_source = disc;
@@ -497,6 +525,8 @@ constexpr u64 queue_bytes_limit = static_cast<u64>(64) << 20;
 constexpr u64 queue_writes_limit = 4096;
 constexpr u64 queue_writes_least = 16;
 constexpr f64 queue_seconds = 0.25;
+// Until it has seen writes go in, it takes the image for a slow one.
+constexpr f64 queue_first_write_seconds = queue_seconds / 256;
 constexpr auto queue_retry = std::chrono::seconds(1);
 constexpr u64 copy_step = 4;      // blocks
 constexpr u64 copy_window = 128; // blocks
@@ -536,7 +566,7 @@ struct qcow2_disk {
     std::condition_variable queue_ready, queue_moved;
     std::deque<queued_write> queue;
     u64 queued_bytes{}, queued_ever{}, pushed_ever{};
-    f64 write_seconds{}; // how long a write into the image takes, of late
+    f64 write_seconds{queue_first_write_seconds}; // how long a write into the image takes, of late
     bool stuck{};   // the oldest failed: it is tried again
     bool refused{}; // since the last flush said so
     bool closing{};
@@ -548,7 +578,7 @@ struct qcow2_disk {
     bool loading_crossed{};
     bool copy_stop{};
     std::condition_variable copy_wake;
-    std::thread loader;
+    std::thread loader, watcher;
     std::atomic<u32> machine_uses{};
     std::atomic<i64> machine_used_at{};
     late_answers late;
@@ -641,10 +671,14 @@ struct qcow2_disk {
         queue_ready.notify_all();
         pusher.join();
     }
-    bool write_image(const QUEUED_WRITE &w) {
-        if (qcow2_disk_before && !qcow2_disk_before(DS_write)) return false;
+    // `took`: the image's write alone, not the wait for it to be free.
+    bool write_image(const QUEUED_WRITE &w, f64 &took) {
         const std::scoped_lock hold(users, lock);
-        if (!image->write(w.offset, std::span<const u8>(w.bytes))) return fail("write");
+        const auto began = std::chrono::steady_clock::now();
+        if (qcow2_disk_before && !qcow2_disk_before(DS_write)) return false;
+        const bool written = image->write(w.offset, std::span<const u8>(w.bytes));
+        took = std::chrono::duration<f64>(std::chrono::steady_clock::now() - began).count();
+        if (!written) return fail("write");
         last_write = std::chrono::steady_clock::now();
         if (waiting) return true;
         waiting = true;
@@ -660,11 +694,10 @@ struct qcow2_disk {
             const queued_write oldest = queue.front();
             const bool last_try = closing;
             hold.unlock();
-            const auto began = std::chrono::steady_clock::now();
-            const bool written = write_image(*oldest);
-            const f64 took = std::chrono::duration<f64>(std::chrono::steady_clock::now() - began).count();
+            f64 took = 0;
+            const bool written = write_image(*oldest, took);
             hold.lock();
-            write_seconds += (took - write_seconds) / 16;
+            if (written) write_seconds += (took - write_seconds) / 8;
             stuck = !written;
             refused |= !written;
             if (written) {
@@ -686,13 +719,20 @@ struct qcow2_disk {
     // Until the image has what is queued now, or refuses it. Only a flush says that it refused, once: when the
     // pusher ran does not decide which request fails. This is also what keeps the image's writers apart: a flush or
     // a discard waits here for the pusher.
-    bool drain(bool flushing) {
+    // `said`: this flush is the one that said so.
+    bool drain(bool flushing, bool *said = nullptr) {
         std::unique_lock<std::mutex> hold(front);
         const u64 last = queued_ever;
         queue_moved.wait(hold, [&] { return pushed_ever >= last || stuck; });
         const bool ok = pushed_ever >= last && !(flushing && refused);
+        if (flushing && said) *said = refused;
         if (flushing) refused = false;
         return ok;
+    }
+    // A dropped flush told no one.
+    void unsay_refusal() {
+        const std::lock_guard<std::mutex> hold(front);
+        refused = true;
     }
     // With `front` held.
     void queued_over(u64 offset, u64 bytes, std::vector<queued_write> &out) const {
@@ -754,16 +794,15 @@ struct qcow2_disk {
         }
         return true;
     }
+    // The load and the watch each have a thread: a copy short of memory goes back while it still loads.
     void start_copy() {
 #if !defined(__ANDROID__)
         const u64 spare = spare_memory(), margin = host_memory_margin();
         copy_limit = std::min(host_physical_memory() / 4, spare > margin ? spare - margin : 0);
         if (copy_limit < block || !(copy = reserve(size))) return;
         state.assign((size + block - 1) / block, in_file);
-        loader = std::thread([this] {
-            load_copy();
-            watch_copy();
-        });
+        loader = std::thread([this] { load_copy(); });
+        watcher = std::thread([this] { watch_copy(); });
 #endif
     }
     [[nodiscard]] bool machine_using() const {
@@ -776,9 +815,10 @@ struct qcow2_disk {
         machine_used_at.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         machine_uses.fetch_sub(1, std::memory_order_relaxed);
     }
-    bool copy_stop_asked() {
+    // The load stops waiting for quiet once it is to stop, or the image refuses writes (they may never go in).
+    bool load_unblocked() {
         const std::lock_guard<std::mutex> hold(front);
-        return copy_stop;
+        return copy_stop || stuck;
     }
     void stop_copy() {
         if (!loader.joinable()) return;
@@ -788,6 +828,7 @@ struct qcow2_disk {
         }
         copy_wake.notify_all();
         loader.join();
+        watcher.join();
     }
     // Loads what the image holds from its start on, until the limit: an Xbox disk's first partitions are the
     // ones games keep their copies in. What a write crosses is loaded again.
@@ -810,8 +851,8 @@ struct qcow2_disk {
                 loading_crossed = false;
                 queued_over(b * block, window * block - b * block, writes);
             }
-            if (qcow2_disk_before) qcow2_disk_before(DS_load);
-            while (machine_using() && !copy_stop_asked()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            const bool quiet = !qcow2_disk_before || qcow2_disk_before(DS_load);
+            while (quiet && machine_using() && !load_unblocked()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
             u64 data = 0, end = 0;
             bool ok = true, committed = true;
             {
@@ -825,6 +866,7 @@ struct qcow2_disk {
                          image->read(b * block, std::span<u8>(copy + b * block, std::min(size, end * block) - b * block));
                 }
             }
+            if (qcow2_disk_before) qcow2_disk_before(DS_loaded);
             const std::lock_guard<std::mutex> hold(front);
             loading_first = loading_end = 0;
             const u64 first = b;
@@ -918,8 +960,9 @@ struct qcow2_disk {
         return true;
     }
     bool write(u64 offset, const u8 *in, u64 bytes) { return queue_write(offset, in, bytes, true) == DA_done; }
-    // Without `wait`, a write that finds the queue full is not taken: DA_started.
-    disc_answers queue_write(u64 offset, const u8 *in, u64 bytes, bool wait) {
+    // Without `wait`, a write that finds the queue full is not taken: DA_started. A late write (`late_id`) that is
+    // dropped while it waits is not taken.
+    disc_answers queue_write(u64 offset, const u8 *in, u64 bytes, bool wait, u64 late_id = 0) {
         if (offset > size || bytes > size - offset) return DA_failed;
         if (!bytes) return DA_done;
         if (pusher.joinable()) {
@@ -929,10 +972,11 @@ struct qcow2_disk {
                 const u64 most = std::clamp<u64>(static_cast<u64>(fits), queue_writes_least, queue_writes_limit);
                 return queue.empty() || (queued_bytes + bytes <= queue_bytes_limit && queue.size() < most);
             };
+            const auto dropped = [&] { return late_id && late.dropped(late_id); };
             if (!wait && !stuck && !room()) return DA_started;
-            queue_moved.wait(hold, [&] { return stuck || room(); });
+            queue_moved.wait(hold, [&] { return stuck || room() || dropped(); });
             // Full of writes the image refuses: no more is taken.
-            if (!room()) return DA_failed;
+            if (dropped() || !room()) return DA_failed;
             auto made = std::make_shared<QUEUED_WRITE>();
             made->offset = offset;
             made->bytes.assign(in, in + bytes);
@@ -973,8 +1017,8 @@ struct qcow2_disk {
         const disc_answers now = queue_write(offset, in, bytes, false);
         return now == DA_started ? late.begin(offset, nullptr, bytes, in) : now;
     }
-    bool flush() {
-        if (!drain(true)) return false;
+    bool flush(bool *said = nullptr) {
+        if (!drain(true, said)) return false;
         begin_use();
         bool ok;
         {
@@ -1018,6 +1062,7 @@ disc_answers qcow2_start_write(void *ctx, u64 offset, const u8 *in, u64 bytes) {
     return static_cast<qcow2_disk *>(ctx)->start_write(offset, in, bytes);
 }
 disc_answers qcow2_take(void *ctx, u8 *out, u64 bytes) { return static_cast<qcow2_disk *>(ctx)->late.take(out, bytes); }
+void qcow2_drop(void *ctx) { static_cast<qcow2_disk *>(ctx)->late.drop(); }
 bool qcow2_flush(void *ctx) { return static_cast<qcow2_disk *>(ctx)->flush(); }
 bool qcow2_discard(void *ctx, u64 offset, u64 bytes) { return static_cast<qcow2_disk *>(ctx)->discard(offset, bytes); }
 std::string size_text(u64 bytes) {
@@ -1099,10 +1144,21 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
         std::fprintf(stderr, "[disc] %s: the image holds %s; %s\n", what, snapshots.c_str(), kept);
     }
     if (disk->in_place) {
-            disk->start_pusher();
-            disk->start_copy();
-            disk->late.start([raw = disk.get()](bool writing, u64 offset, u8 *data, u64 bytes) {
-                return writing ? raw->write(offset, data, bytes) : bytes ? raw->read(offset, data, bytes) : raw->flush();
+        disk->start_pusher();
+        disk->start_copy();
+        qcow2_disk *raw = disk.get();
+        raw->late.start(
+            [raw](u64 id, bool writing, u64 offset, u8 *data, u64 bytes) {
+                if (writing) return raw->queue_write(offset, data, bytes, true, id) == DA_done;
+                if (bytes) return raw->read(offset, data, bytes);
+                bool said = false;
+                const bool ok = raw->flush(&said);
+                if (said && raw->late.dropped(id)) raw->unsay_refusal();
+                return ok;
+            },
+            [raw] {
+                const std::lock_guard<std::mutex> hold(raw->front);
+                raw->queue_moved.notify_all();
             });
     }
     mfs->disc_rd = {};
@@ -1113,6 +1169,7 @@ bool qcow2_disk_attach(multi_file_set *mfs, const char *path, const char *what, 
     mfs->disc_rd.start = &qcow2_start;
     mfs->disc_rd.start_write = &qcow2_start_write;
     mfs->disc_rd.take = &qcow2_take;
+    mfs->disc_rd.drop = &qcow2_drop;
     mfs->disc_rd.discard = &qcow2_discard;
     mfs->disc_rd.bytes = disk->size;
     mfs->disc_source = disk;
