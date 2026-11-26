@@ -47,7 +47,7 @@ void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layou
     std::vector<std::vector<u8>> raw;
     std::vector<std::vector<u32>> raw_indices;
     struct decoded_draws {
-        std::array<graphics::draw_capture_t *, 4> draws{};
+        std::array<graphics::draw_capture_t *, 8> draws{};
         u32 next{};
     };
     static thread_local std::unordered_map<u64, decoded_draws> decoded;
@@ -55,9 +55,21 @@ void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layou
     for (auto &command : commands) {
         auto *draw = std::get_if<graphics::draw_capture_t>(&command);
         if (!draw || !draw->raw_pending) continue;
-        const u64 key = (static_cast<u64>(draw->count) << 32 ^ draw->raw_low ^ static_cast<u64>(draw->raw.size()) << 40 ^
-                         static_cast<u64>(draw->raw_indices.size()) << 16 ^ draw->raw_first) * 0x9E3779B97F4A7C15ull ^
-                        (static_cast<u64>(draw->raw_high) << 32 | draw->raw_format[0]);
+        u64 key = (static_cast<u64>(draw->count) << 32 ^ draw->raw_low ^ static_cast<u64>(draw->raw.size()) << 40 ^
+                   static_cast<u64>(draw->raw_indices.size()) << 16 ^ draw->raw_first) * 0x9E3779B97F4A7C15ull ^
+                  (static_cast<u64>(draw->raw_high) << 32 | draw->raw_format[0]);
+        const auto sample = [&](const u8 *bytes, size_t size, size_t at) {
+            u64 words[2]{};
+            std::memcpy(words, bytes + at, std::min<size_t>(sizeof words, size - at));
+            key = ((key ^ words[0]) * 0x100000001b3ull ^ words[1]) * 0x9E3779B97F4A7C15ull;
+        };
+        if (const size_t size = draw->raw.size()) {
+            sample(draw->raw.data(), size, 0);
+            sample(draw->raw.data(), size, size / 2 & ~size_t{15});
+            sample(draw->raw.data(), size, size > 16 ? size - 16 : 0);
+        }
+        if (!draw->raw_indices.empty())
+            key = (key ^ (static_cast<u64>(draw->raw_indices.front()) << 32 | draw->raw_indices.back())) * 0x9E3779B97F4A7C15ull;
         decoded_draws &earlier = decoded[key];
         const graphics::draw_capture_t *same = nullptr;
         for (const graphics::draw_capture_t *candidate : earlier.draws)
