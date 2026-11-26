@@ -437,6 +437,7 @@ template<class Each> void walk_portions(graphics::draw_capture_t &capture, Each 
     capture.records = 0;
     capture.vertices.clear();
     capture.elements.clear();
+    if (indexed) capture.elements.reserve(capture.raw_indices.size());
     const auto portion = [&](u32 bytes_at, const std::array<u32, 16> &at, const u32 *elements, u32 low, u32 high, u32 first, u32 count) {
         const u32 base = capture.records;
         // Direct3D's indexed draws name a range of vertices and use nearly all of it.

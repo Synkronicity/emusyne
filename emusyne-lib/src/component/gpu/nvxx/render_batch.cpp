@@ -46,20 +46,30 @@ static bool same_inputs(const graphics::draw_capture_t &a, const graphics::draw_
 void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layout *raw_out, bool cpu_too) {
     std::vector<std::vector<u8>> raw;
     std::vector<std::vector<u32>> raw_indices;
-    static thread_local std::unordered_map<u64, graphics::draw_capture_t *> decoded;
+    struct decoded_draws {
+        std::array<graphics::draw_capture_t *, 4> draws{};
+        u32 next{};
+    };
+    static thread_local std::unordered_map<u64, decoded_draws> decoded;
     decoded.clear();
     for (auto &command : commands) {
         auto *draw = std::get_if<graphics::draw_capture_t>(&command);
         if (!draw || !draw->raw_pending) continue;
-        u64 key = hash_memory(draw->raw.data(), draw->raw.size(), 0, draw->raw.size(), 0x9E3779B97F4A7C15ull);
-        if (!draw->raw_indices.empty())
-            key ^= hash_memory(reinterpret_cast<const u8 *>(draw->raw_indices.data()), draw->raw_indices.size() * 4, 0,
-                               draw->raw_indices.size() * 4, 0x51ED270B27ull) * 31;
-        key ^= static_cast<u64>(draw->count) << 32 ^ draw->raw_low ^ static_cast<u64>(draw->raw.size()) << 48;
-        if (auto [it, fresh] = decoded.try_emplace(key, draw); !fresh && same_inputs(*it->second, *draw)) {
-            draw->input_provider = it->second;
-            draw->records = it->second->records;
-            draw->elements = it->second->elements;
+        const u64 key = (static_cast<u64>(draw->count) << 32 ^ draw->raw_low ^ static_cast<u64>(draw->raw.size()) << 40 ^
+                         static_cast<u64>(draw->raw_indices.size()) << 16 ^ draw->raw_first) * 0x9E3779B97F4A7C15ull ^
+                        (static_cast<u64>(draw->raw_high) << 32 | draw->raw_format[0]);
+        decoded_draws &earlier = decoded[key];
+        const graphics::draw_capture_t *same = nullptr;
+        for (const graphics::draw_capture_t *candidate : earlier.draws)
+            if (candidate && same_inputs(*candidate, *draw)) {
+                same = candidate;
+                break;
+            }
+        if (!same) earlier.draws[earlier.next++ % earlier.draws.size()] = draw;
+        if (same) {
+            draw->input_provider = same;
+            draw->records = same->records;
+            draw->elements = same->elements;
             draw->vertices.clear();
             draw->raw_pending = false;
             if (draw->raw.capacity()) raw.emplace_back().swap(draw->raw);
