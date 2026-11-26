@@ -186,13 +186,18 @@ NVxx_renderer::gpu_surface *NVxx_renderer::find_color_surface(
     return exact ? exact : best;
 }
 
+// Targets at one address, pitch and format are one set of pixels. Linear ones of other sizes share the
+// rows and columns they both cover: Driver: Parallel Lines draws its scene 640x672 with its zeta buffer
+// and adds its glow 640x588 with none.
 NVxx_renderer::gpu_surface *NVxx_renderer::latest_alias(gpu_surface *surface) {
     gpu_surface *latest = surface;
     for (auto &[key, other] : surfaces)
         if (other.color_offset == surface->color_offset && other.pitch == surface->pitch &&
             NVxx::target_format(other.format) == NVxx::target_format(surface->format) &&
-            other.width == surface->width && other.height == surface->height && other.color &&
-            other.drawn > latest->drawn)
+            other.sixths == surface->sixths &&
+            ((other.width == surface->width && other.height == surface->height) ||
+             (other.type == 1 && surface->type == 1)) &&
+            other.color && other.drawn > latest->drawn)
             latest = &other;
     return latest;
 }
@@ -209,7 +214,8 @@ void NVxx_renderer::take_alias_colour(VkCommandBuffer command, gpu_surface *targ
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy region{};
     region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, eye_layers()};
-    region.extent = {scaled(target->width, target->sixths), scaled(target->height, target->sixths), 1};
+    region.extent = {scaled(std::min(target->width, source->width), target->sixths),
+                     scaled(std::min(target->height, source->height), target->sixths), 1};
     vkCmdCopyImage(command, source->color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target->color,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     target->drawn = source->drawn;
