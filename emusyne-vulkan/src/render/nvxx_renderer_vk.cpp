@@ -977,6 +977,10 @@ bool NVxx_renderer::setup(vk_context *context) {
     }
     make_texture_decode();
     vertex_check = test_env("NVXX_VERTEX_CHECK") != nullptr;
+#if !defined(__APPLE__)
+    // A draw's vertex arrays decoded on the GPU: the render thread is the busier one here.
+    if (ctx->props.vendorID != 0x5143 && raw_pipeline) raw_fetch = 2;
+#endif
     if (const char *value = test_env("NVXX_RAW_FETCH")) raw_fetch = std::clamp(std::atoi(value), 0, 2);
     if (const char *value = test_env("NVXX_SPECIALIZE")) specializing = std::atoi(value) != 0;
     fold_key_modes = ctx->props.vendorID != 0x5143; // Qualcomm
