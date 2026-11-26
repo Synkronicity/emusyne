@@ -3260,6 +3260,7 @@ void NVxx_renderer::teardown() {
         std::fprintf(stderr, "\n[overlay-check] %llu compared, %llu differed\n", static_cast<unsigned long long>(overlay_checked),
                      static_cast<unsigned long long>(overlay_mismatches));
     collect_retired();
+    destroy_spare_images();
     for (auto &made : spare_composes) vmaDestroyBuffer(allocator, made.buffer, static_cast<VmaAllocation>(made.allocation));
     spare_composes.clear();
     destroy_frame_resources();

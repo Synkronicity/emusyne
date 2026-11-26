@@ -733,7 +733,8 @@ private:
         VkImage image{};
         VkImageView view{};
         void *allocation{};
-        u32 width{}, height{}, layers{};
+        u32 width{}, height{}, layers{}, levels{}, depth{};
+        VkFormat format{};
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
         bool volume{};
         bool own_image{};
@@ -755,6 +756,12 @@ private:
                              const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0);
     gpu_texture make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
                                    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
+    // Images of textures the GPU is done with, for the next of the same size and format: AMD's driver gives each its own
+    // memory, an allocation from the OS.
+    std::vector<gpu_texture> spare_images;
+    size_t spare_image_bytes{};
+    static size_t texture_image_bytes(const gpu_texture &texture);
+    void destroy_spare_images();
     gpu_texture make_block_texture(const NVxx::texture_layout &layout, const u8 *bytes);
     void upload_texture(gpu_texture &texture, const u8 *bytes, size_t size, const std::vector<VkBufferImageCopy> &copies);
     static std::vector<VkBufferImageCopy> texture_copies(u32 width, u32 height, u32 layers, u32 levels, u32 depth,

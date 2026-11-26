@@ -21,6 +21,14 @@
 
 NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
                                                              VkFormat format) {
+    for (auto it = spare_images.rbegin(); it != spare_images.rend(); ++it)
+        if (it->width == width && it->height == height && it->layers == layers && it->levels == levels && it->depth == depth &&
+            it->format == format) {
+            gpu_texture texture = std::move(*it);
+            spare_images.erase(std::next(it).base());
+            spare_image_bytes -= texture_image_bytes(texture);
+            return texture;
+        }
     gpu_texture texture{};
     const bool volume = depth != 0;
     VmaAllocationCreateInfo allocation{};
@@ -44,6 +52,9 @@ NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 heig
     texture.width = width;
     texture.height = height;
     texture.layers = layers;
+    texture.levels = levels;
+    texture.depth = depth;
+    texture.format = format;
     texture.volume = volume;
     texture.own_image = rgba;
     texture.view = make_view(texture.image, image.format, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -231,9 +242,59 @@ void NVxx_renderer::upload_texture(gpu_texture &texture, const u8 *bytes, size_t
     vmaDestroyBuffer(allocator, staging, staging_allocation);
 }
 
+size_t NVxx_renderer::texture_image_bytes(const gpu_texture &texture) {
+    // BC1 is 8 bytes and BC2/BC3 16 bytes a 4x4 block.
+    const size_t texels = static_cast<size_t>(texture.width) * texture.height * std::max(texture.layers, 1u) *
+                          std::max(texture.depth, 1u) * (texture.levels > 1 ? 2 : 1);
+    switch (texture.format) {
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return texels / 2;
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK: return texels;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_UNORM: return texels * 8;
+        case VK_FORMAT_R32G32B32A32_SFLOAT: return texels * 16;
+        default: return texels * 4;
+    }
+}
+
+void NVxx_renderer::destroy_spare_images() {
+    for (auto &spare : spare_images) {
+        spare.levels = 0;
+        destroy_texture(spare);
+    }
+    spare_images.clear();
+    spare_image_bytes = 0;
+}
+
 void NVxx_renderer::destroy_texture(gpu_texture &texture) {
-    if (texture.view) vkDestroyImageView(ctx->device, texture.view, nullptr);
     if (texture.signed_view) vkDestroyImageView(ctx->device, texture.signed_view, nullptr);
+    if (texture.image && texture.view && texture.levels) {
+        constexpr size_t most = static_cast<size_t>(96) << 20;
+        gpu_texture spare{};
+        spare.image = texture.image;
+        spare.view = texture.view;
+        spare.allocation = texture.allocation;
+        spare.width = texture.width;
+        spare.height = texture.height;
+        spare.layers = texture.layers;
+        spare.levels = texture.levels;
+        spare.depth = texture.depth;
+        spare.format = texture.format;
+        spare.volume = texture.volume;
+        spare.own_image = texture.own_image;
+        spare_image_bytes += texture_image_bytes(spare);
+        spare_images.push_back(std::move(spare));
+        while (spare_image_bytes > most || spare_images.size() > 64) {
+            gpu_texture &oldest = spare_images.front();
+            spare_image_bytes -= texture_image_bytes(oldest);
+            oldest.levels = 0;
+            destroy_texture(oldest);
+            spare_images.erase(spare_images.begin());
+        }
+        texture = {};
+        return;
+    }
+    if (texture.view) vkDestroyImageView(ctx->device, texture.view, nullptr);
     if (texture.image)
         vmaDestroyImage(allocator, texture.image,
                         static_cast<VmaAllocation>(texture.allocation));
