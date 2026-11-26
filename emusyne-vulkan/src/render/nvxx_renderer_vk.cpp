@@ -2392,7 +2392,28 @@ NVxx::target_blend NVxx_renderer::target_blend_for(const NVxx::graphics::draw_ca
     } else if (blend_fragment_shader && blend_depth_fragment_shader &&
                // Smoothing scales alpha after the combiners.
                !draw.rs.poly_smooth && !draw.raster.line_smooth) {
-        blend = NVxx::target_blend_of(draw, stage);
+        blend_inputs inputs;
+        auto *w = inputs.words.data();
+        *w++ = stage;
+        *w++ = draw.rs.blend_enable;
+        *w++ = draw.rs.alpha_test_enable;
+        *w++ = draw.surface_state.format;
+        *w++ = draw.stage_program;
+        for (const auto &read : draw.stages) {
+            *w++ = read.format;
+            *w++ = read.filter;
+            *w++ = read.control0;
+        }
+        for (const auto *words : {&draw.color_icw, &draw.color_ocw, &draw.alpha_icw, &draw.alpha_ocw, &draw.factor0, &draw.factor1})
+            w = std::copy(words->begin(), words->end(), w);
+        for (const u32 word : {draw.combiner_control, draw.final0, draw.final1, draw.final_factor0, draw.final_factor1}) *w++ = word;
+        if (const auto found = target_blends.find(inputs); found != target_blends.end()) {
+            blend = found->second;
+        } else {
+            blend = NVxx::target_blend_of(draw, stage);
+            if (target_blends.size() >= 4096) target_blends.clear();
+            target_blends.emplace(inputs, blend);
+        }
     }
     if (blend == NVxx::target_blend::none) return blend;
     u64 hash = (static_cast<u64>(draw.prog_start) << 8 | static_cast<u64>(draw.execution_mode) << 4 | stage) * 0x9e3779b97f4a7c15ull;

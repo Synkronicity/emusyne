@@ -359,6 +359,18 @@ private:
     host_buffer far_reads{};
     std::unordered_map<u64, u32> target_kinds{};
     std::vector<bool> far_kinds{};
+    struct blend_inputs {
+        std::array<u32, 70> words{};
+        bool operator==(const blend_inputs &) const = default;
+    };
+    struct blend_inputs_hash {
+        size_t operator()(const blend_inputs &inputs) const {
+            u64 hash = 0xcbf29ce484222325ull;
+            for (const u32 word : inputs.words) hash = (hash ^ word) * 0x100000001b3ull;
+            return static_cast<size_t>(hash ^ hash >> 29);
+        }
+    };
+    std::unordered_map<blend_inputs, NVxx::target_blend, blend_inputs_hash> target_blends{};
     void note_far_reads();
     // A clear of some colour channels only, CLEAR_SURFACE's R/G/B/A bits short of all four, which an
     // attachment clear cannot mask.
