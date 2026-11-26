@@ -506,6 +506,9 @@ bool vk_context::recreate_swapchain() {
     i32 w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (w <= 0 || h <= 0) return false;
+    // A size that fails is not tried again until the window's size changes.
+    window_pixels_w = w;
+    window_pixels_h = h;
 
     vkDeviceWaitIdle(device);
 
@@ -570,8 +573,6 @@ bool vk_context::recreate_swapchain() {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
     }
-    window_pixels_w = w;
-    window_pixels_h = h;
     return true;
 }
 
