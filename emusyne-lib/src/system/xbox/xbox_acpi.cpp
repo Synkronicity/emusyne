@@ -1,4 +1,5 @@
 #include "xbox_bus.h"
+#include "helpers/scaled.h"
 #include <algorithm>
 #include <limits>
 
@@ -34,7 +35,8 @@ void ACPI::latch_fixed_event(u16 events) {
 }
 
 void ACPI::advance(u64 now) {
-    const u64 ticks = static_cast<u64>(static_cast<unsigned __int128>(now) * pm_timer_hz / core::timing_hz);
+    static_assert(pm_timer_hz * ticks_per == core::timing_hz * counts_per);
+    const u64 ticks = scaled(now, counts_per, 0, ticks_per).quotient;
     if (ticks < pm_timer_observed) return;
     const bool crossed = ticks / half_period != pm_timer_observed / half_period;
     pm_timer_observed = ticks;
@@ -44,8 +46,7 @@ void ACPI::advance(u64 now) {
 u64 ACPI::deadline() const {
     if (!(pm_fixed.enable & 1) || (pm_fixed.status & 1)) return never;
     const u64 boundary = (pm_timer_observed / half_period + 1) * half_period;
-    const auto due = (static_cast<unsigned __int128>(boundary) * core::timing_hz + pm_timer_hz - 1) / pm_timer_hz;
-    return static_cast<u64>(std::min(due, static_cast<unsigned __int128>(never)));
+    return std::min<u64>(never, scaled(boundary, ticks_per, counts_per - 1, counts_per).quotient);
 }
 
 void ACPI::schedule() {

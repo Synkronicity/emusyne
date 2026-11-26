@@ -75,6 +75,7 @@ set(SOURCE_LIST
         "src/system/xbox/apu/xbox_aci.h"
         "src/system/xbox/apu/xbox_aci.cpp"
         "src/system/xbox/apu/aci_dma.cpp"
+        "src/system/xbox/apu/dsp_worker.cpp"
         "src/system/xbox/apu/xbox_apu.cpp"
         "src/system/xbox/apu/dsp/dsp_census.cpp"
         "src/system/xbox/apu/voice/voice_frame.cpp"

@@ -149,8 +149,10 @@ struct core final : jsm_system {
     void update_aci_irq();
     bool service_aci();
     void advance_aci(u64 now);
+    void advance_aci_streams(u64 now);
     u64 aci_deadline() const;
     void aci_tap(u32 physical, const u8 *bytes, u32 count);
+    void push_dsp_output(const u8 *bytes, u32 count);
     [[nodiscard]] bool aci_pcm_ring_contains(u32 physical, u32 bytes) const;
     bool service_apu();
     bool service_front_end(u64 now);
@@ -163,11 +165,35 @@ struct core final : jsm_system {
     bool bootstrap_apu();
     void advance_apu(u64 now);
     bool service_apu_dma(DSP56300::core &dsp, u64 now);
+    bool run_dsps(u64 end);
+    void start_dsp_frame(u64 end, bool ep_frame);
+    void start_dsp_worker();
+    void stop_dsp_worker();
+    void dsp_worker_main();
+    void dsp_worker_idle(u64 seen);
+    void run_dsp_job(const APU::dsp_worker::job &job);
+    void post_dsps(u64 end);
+    void close_dsp_pages();
+    void post_dsp_frame(u64 end, bool ep_frame, bool rendering);
+    void push_dsp_job(const APU::dsp_worker::job &job);
+    void dsp_join();
+    void dsp_joined();
+    void find_dsp_pages();
+    void find_dsp_ring();
+    bool dsp_page_touched(u32 physical, u32 bytes);
+    [[nodiscard]] bool dsp_tables_changed();
+    void check_dsp_tables();
+    [[nodiscard]] bool dsp_output_unread(u32 stream, u32 physical, u32 bytes) const;
+    bool dsp_worker_transfer(DSP56300::core &dsp, bool fifo, u32 offset, u8 *bytes, u32 length, bool write, u64 ticks);
+    [[nodiscard]] static bool apu_offset_of_dsps(u32 offset);
+    void publish_pending_pages();
     u64 apu_deadline() const;
     bool apu_memory_offset(u32 address, u32 width, u32 &offset) const;
     APU::host apu_host;
     void set_apu_thread_host(void (*wait)(const volatile u64 *word, u64 seen, u32 us), void (*setup)() = nullptr,
-                             bool (*nap)(u64 ticks) = nullptr);
+                             bool (*nap)(u64 ticks) = nullptr,
+                             void (*sleep)(const volatile u64 *word, u64 seen, u32 us) = nullptr,
+                             void (*wake)(const volatile u64 *word) = nullptr);
     static bool apu_gets_thread(bool say);
     void start_apu_thread();
     void stop_apu_thread();
@@ -176,6 +202,7 @@ struct core final : jsm_system {
     void reset_dsp_code();
     void apu_thread_main();
     [[nodiscard]] static bool on_apu_thread();
+    static void apu_thread_is_this();
     void serve_apu_thread();
     void lock_apu();
     void unlock_apu();
@@ -226,7 +253,11 @@ struct core final : jsm_system {
     SMBUS smbus{this};
     DIAGNOSTICS diagnostics{this};
     void advance_devices(u64 now);
-    void advance_devices_to(u64 now);
+    // An access to the APU or the ACI.
+    void advance_for_audio_access(u64 now);
+    struct device_dues { u64 rtc, pit, acpi, first; };
+    [[nodiscard]] device_dues find_device_dues() const;
+    void advance_devices_to(u64 now, const device_dues &due);
     [[nodiscard]] u64 device_deadline() const;
     AGP::bridge agp;
     AGP::port host_agp;
@@ -236,7 +267,7 @@ struct core final : jsm_system {
     NVxx::core gpu{NVxx::nv2a, ram_size};
     u64 master_cycles{}, frames{};
     u64 cpu_ticks{};
-    TIMING::split_clock cpu_clock{.cpu_hz = cpu_tick_hz};
+    TIMING::split_clock cpu_clock{cpu_tick_hz};
     TIMING::cpu_slice cpu_slice;
     void skip_board_time(u64 board) {
         master_cycles = board;

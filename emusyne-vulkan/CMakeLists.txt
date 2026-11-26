@@ -75,6 +75,8 @@ foreach(_sh ${DC_SHADER_SRCS})
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/dc_shading.glsl"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/dc_fragment_state.inc"
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
             COMMENT "glslc ${_name} -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
@@ -95,6 +97,8 @@ add_custom_command(OUTPUT "${_out}"
         COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_WRITES_DEPTH=1
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (writes depth) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # And for faces with SET_POLY_SMOOTH_ENABLE, each coverage-scaling its alpha (fragment barycentrics):
@@ -104,6 +108,8 @@ add_custom_command(OUTPUT "${_out}"
         COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_POLY_SMOOTH=1
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (smoothed faces) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 set(_out "${DC_SHADER_GEN_DIR}/nvxx_smooth_depth.frag.spv.inc")
@@ -111,6 +117,8 @@ add_custom_command(OUTPUT "${_out}"
         COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_POLY_SMOOTH=1
                 -DNVXX_WRITES_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (smoothed faces, writes depth) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # And for the draws that blend into the target the pixel they read from it (NVxx::target_blend_of): a
@@ -120,6 +128,8 @@ add_custom_command(OUTPUT "${_out}"
         COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_TARGET_BLEND=1
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (target blend) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 set(_out "${DC_SHADER_GEN_DIR}/nvxx_blend_depth.frag.spv.inc")
@@ -127,6 +137,8 @@ add_custom_command(OUTPUT "${_out}"
         COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_TARGET_BLEND=1
                 -DNVXX_WRITES_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (target blend, writes depth) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # And for the draws whose pixel the blender or the colour mask takes from the target (dynamic rendering
@@ -140,6 +152,10 @@ foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_smooth;-DNV
             COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_READS_TARGET=1
                     ${_defines} "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
             COMMENT "glslc nvxx.frag (${_name}) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
@@ -171,6 +187,34 @@ foreach(_slots 16 32 64 96)
             COMMENT "glslc nvxx_transform.comp (specialized, ${_slots} slots) -> SPIR-V" VERBATIM)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
+# The NVxx fragment shader for spirv_trim(): each texture and combiner stage a function of its own, decided by constants.
+foreach(_variant plain depth blend blend_depth)
+    set(_defines -DNVXX_TRIMMED=1)
+    if(_variant MATCHES "depth")
+        list(APPEND _defines -DNVXX_WRITES_DEPTH=1)
+    endif()
+    if(_variant MATCHES "blend")
+        list(APPEND _defines -DNVXX_TARGET_BLEND=1)
+    endif()
+    set(_out "${DC_SHADER_GEN_DIR}/nvxx_trimmed_${_variant}.frag.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag ${_defines}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
+            COMMENT "glslc nvxx.frag (trimmed, ${_variant}) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
+# The NVxx transform pass for nvxx_program_spirv.cpp: unoptimized, its functions kept and named.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_transform_generated.comp.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} -O0 --target-env=vulkan1.2 -mfmt=num -fshader-stage=comp -DNVXX_TRANSFORM_GENERATED=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_transform.comp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+        COMMENT "glslc nvxx_transform.comp (generated programs) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 add_custom_target(dc_vk_shaders DEPENDS ${DC_SHADER_OUTS})
 
 include_directories("${EMUSYNE_LOCAL_LIBS_DIR}/include")
@@ -209,6 +253,10 @@ if(_nvxx_renderer)
     list(APPEND EMUSYNE_VULKAN_SOURCES
         src/render/nvxx_renderer_vk.cpp
         src/render/nvxx_vertices_vk.cpp
+        src/render/nvxx_program_spirv.cpp
+        src/render/nvxx_program_spirv.h
+        src/render/spirv_trim.cpp
+        src/render/spirv_trim.h
         src/render/nvxx_textures_vk.cpp
         src/render/nvxx_surfaces_vk.cpp
         src/render/nvxx_display_vk.cpp

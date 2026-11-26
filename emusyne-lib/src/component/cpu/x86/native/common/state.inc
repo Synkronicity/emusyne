@@ -311,6 +311,17 @@
         bool lockstep_checked_once{};
 #endif
         u32 *owner_vp{};
+        // The slow link cache's sets that have held this code, while there are few of them.
+        static constexpr u32 slow_sets_kept = 14;
+        std::array<u16, slow_sets_kept> slow_sets{};
+        u8 slow_set_count{};
+        void note_slow_set(u32 set) {
+            if (slow_set_count > slow_sets_kept) return;
+            for (u32 n = 0; n < slow_set_count; ++n)
+                if (slow_sets[n] == set) return;
+            if (slow_set_count < slow_sets_kept) slow_sets[slow_set_count] = static_cast<u16>(set);
+            ++slow_set_count;
+        }
         u32 edge_eip[2]{};
         void *edge_entry[2]{};
         u64 edge_req[2]{};

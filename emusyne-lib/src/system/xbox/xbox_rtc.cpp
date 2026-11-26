@@ -1,4 +1,5 @@
 #include "xbox_bus.h"
+#include "helpers/scaled.h"
 #include <algorithm>
 #include <limits>
 
@@ -11,6 +12,10 @@ u32 period(u8 control) {
 }
 
 bool running(const MC146818::core &rtc) { return (rtc.ram[10] & 0x70) == 0x20; }
+
+// The 32768 Hz oscillator's ticks in as many board ticks.
+constexpr u64 oscillator_per = 64, ticks_per = 1'953'125;
+static_assert(32768 * ticks_per == core::timing_hz * oscillator_per);
 }
 
 u64 RTC::deadline() const {
@@ -22,8 +27,7 @@ u64 RTC::deadline() const {
     if (step && (chip.ram[11] & 0x40) && !(chip.ram[12] & 0x40))
         oscillator_due = std::min(oscillator_due, (clock.observed / step + 1) * step);
     if (oscillator_due == never) return never;
-    const auto cycles = (static_cast<unsigned __int128>(oscillator_due) * core::timing_hz + 32767) / 32768;
-    return static_cast<u64>(std::min(static_cast<unsigned __int128>(never), cycles + clock.epoch));
+    return std::min(never, scaled(oscillator_due, ticks_per, oscillator_per - 1, oscillator_per).quotient + clock.epoch);
 }
 
 void RTC::schedule() {
@@ -38,7 +42,7 @@ void RTC::advance(u64 now) {
         return;
     }
     if (now < clock.epoch) return;
-    const u64 ticks = static_cast<u64>(static_cast<unsigned __int128>(now - clock.epoch) * 32768 / core::timing_hz);
+    const u64 ticks = scaled(now - clock.epoch, oscillator_per, 0, ticks_per).quotient;
     if (ticks < clock.observed) return;
     const u32 step = period(chip.ram[10]);
     if (step && ticks / step > clock.observed / step) chip.periodic_tick();

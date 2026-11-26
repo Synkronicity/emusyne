@@ -123,6 +123,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
         return true;
     }
     if (function == apu_function) {
+        dsp_join();
         const u32 old_command = apu_pci.command, old_bar = apu_pci.memory_bar;
         if (!apu_pci.write(offset, value, mask)) return false;
         if (((old_command ^ apu_pci.command) & 2) || old_bar != apu_pci.memory_bar) cpu.physical_decode_changed();

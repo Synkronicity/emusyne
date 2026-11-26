@@ -20,8 +20,10 @@ void LPC::update_intr() {
 void LPC::set_irq(u8 irq, bool asserted) {
     if (irq >= 16 || irq == 2) return;
     auto &mux = irq_pins[irq].mux;
+    const u64 before = mux.IF;
     const bool rising = asserted && !(mux.IF & 1);
     mux.set_level(0, asserted);
+    if (mux.IF == before && static_cast<bool>(pic[irq >> 3].level >> (irq & 7) & 1) == (before != 0)) return;
     if (irq == 8 && rising) bus->acpi.latch_fixed_event(0x0400);
     pic[irq >> 3].raise(irq & 7, mux.IF != 0);
     update_intr();

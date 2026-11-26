@@ -107,6 +107,8 @@ bool core::recompute_pending_cpu() {
     span(host.recorded_writes.begin, host.recorded_writes.end);
     span(host.recorded_reads.begin, host.recorded_reads.end);
     span(host.report_pages.begin, host.report_pages.end);
+    const auto &dsps = apu_host.dsps;
+    span(dsps.trapped.begin, dsps.trapped.end);
     const size_t words = static_cast<size_t>((static_cast<u64>(gpu.memory_size) + (static_cast<u64>(64) << 12) - 1) >> 18);
     pending_cpu_previous = pending_cpu_pages;
     if (pending_cpu_previous.size() != words) pending_cpu_previous.assign(words, 0);
@@ -129,6 +131,7 @@ bool core::recompute_pending_cpu() {
     merge(host.store_pages, host.store_begin, host.store_end);
     merge(host.recorded_writes.bits, host.recorded_writes.begin, host.recorded_writes.end);
     merge(host.report_pages.bits, host.report_pages.begin, host.report_pages.end);
+    merge(dsps.trapped.bits, dsps.trapped.begin, dsps.trapped.end);
     pending_read_previous.swap(pending_read_pages);
     if (pending_read_previous.size() != words) pending_read_previous.assign(words, 0);
     pending_read_pages = pending_cpu_pages;
@@ -143,6 +146,7 @@ bool core::recompute_pending_cpu() {
         read_span(host.store_begin, host.store_end);
         read_span(host.recorded_writes.begin, host.recorded_writes.end);
         read_span(host.report_pages.begin, host.report_pages.end);
+        read_span(dsps.trapped.begin, dsps.trapped.end);
         pending_read_begin = read_begin < read_end ? static_cast<u32>(std::min<u64>(read_begin, 0xffffffffu)) : 0;
         pending_read_end = read_begin < read_end ? static_cast<u32>(std::min<u64>(read_end, 0xffffffffu)) : 0;
     }
@@ -168,6 +172,7 @@ bool core::recompute_pending_cpu() {
 }
 
 bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports) {
+    dsp_page_touched(physical, bytes);
     pull_job_wait(~3u); // TEMP
     cpu.clear_wait_mark();
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);

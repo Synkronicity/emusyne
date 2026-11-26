@@ -1,6 +1,8 @@
 #pragma once
 
 #ifdef JSM_VULKAN
+#include "nvxx_program_spirv.h"
+#include "spirv_trim.h"
 #include "helpers/render_census.h"
 #include "helpers/render_scale.h"
 #include <algorithm>
@@ -536,7 +538,8 @@ private:
     VkDescriptorSet upload_vertices();
     std::vector<u32> transform_words(std::pair<u32, u32> program) const;
     VkPipeline specialized_transform(const std::vector<u32> &words);
-    VkPipeline build_transform(const std::vector<u32> *words, VkShaderModule module);
+    VkPipeline build_transform(const std::vector<u32> *words, VkShaderModule module, VkPipelineCache into = {});
+    VkPipeline build_program(const std::vector<u32> &words);
     std::map<std::vector<u32>, VkPipeline> specialized_transforms{};
     void transform_vertices(VkCommandBuffer command, VkDescriptorSet vertex_set);
     void compare_vertices(const std::vector<prepared_draw> &draws);
@@ -570,6 +573,9 @@ private:
     // Qualcomm's Adreno: first builds of the 64- and 96-slot modules took the Quest 3 21 s and 47 s
     // and raised the process's peak memory by 0.6 and 1 GB.
     u32 transform_slots_max{96};
+    std::unique_ptr<nvxx_program_generator> transform_generator;
+    bool generate_transforms{}, trim_draws{};
+    i64 transform_words_most{-1};
     VkPipelineLayout transform_layout{};
     VkPipeline transform_pipeline{}, general_transform_pipeline{};
     VkPipeline general_transform();
@@ -727,7 +733,8 @@ private:
         VkImage image{};
         VkImageView view{};
         void *allocation{};
-        u32 width{}, height{}, layers{};
+        u32 width{}, height{}, layers{}, levels{}, depth{};
+        VkFormat format{};
         VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
         bool volume{};
         bool own_image{};
@@ -749,6 +756,12 @@ private:
                              const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0);
     gpu_texture make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
                                    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
+    // Images of textures the GPU is done with, for the next of the same size and format: AMD's driver gives each its own
+    // memory, an allocation from the OS.
+    std::vector<gpu_texture> spare_images;
+    size_t spare_image_bytes{};
+    static size_t texture_image_bytes(const gpu_texture &texture);
+    void destroy_spare_images();
     gpu_texture make_block_texture(const NVxx::texture_layout &layout, const u8 *bytes);
     void upload_texture(gpu_texture &texture, const u8 *bytes, size_t size, const std::vector<VkBufferImageCopy> &copies);
     static std::vector<VkBufferImageCopy> texture_copies(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
@@ -827,6 +840,12 @@ private:
     u32 occlusion_capacity{};
     std::vector<report_step> report_steps;
     u64 zpass_count{};
+    struct compose_buffer {
+        VkBuffer buffer{};
+        void *allocation{}, *mapped{};
+        VkDeviceSize bytes{};
+        bool load{};
+    };
     struct submission {
         u64 number{};
         VkFence fence{};
@@ -834,6 +853,7 @@ private:
         std::vector<std::pair<VkBuffer, void *>> staging;
         size_t ring_end[2]{}, ring_bytes[2]{};
         std::vector<VkDescriptorSet> overlay_sets;
+        std::vector<compose_buffer> composed;
         bool timed{};
         std::vector<report_step> reports;
         std::function<void()> ready;
@@ -991,22 +1011,25 @@ private:
     };
     struct composed_load {
         size_t target{};
-        VkBuffer buffer{};
-        void *allocation{}, *mapped{};
+        compose_buffer made;
     };
     struct composed_texture {
         size_t texture{};
         u32 memory_word{}, output_word{};
     };
     struct overlay_compose {
-        VkBuffer buffer{};
-        void *allocation{}, *mapped{};
+        compose_buffer made;
         VkDescriptorSet set{};
         std::vector<composed_target> targets;
         std::vector<composed_load> loads;
         std::vector<composed_texture> texture_words;
         std::vector<std::pair<NVxx::texture_key, gpu_texture>> textures;
     } composing;
+    // A driver allocates and frees a buffer this large in the kernel, a millisecond and more.
+    static constexpr VkDeviceSize spare_compose_bytes = static_cast<VkDeviceSize>(96) << 20;
+    std::vector<compose_buffer> spare_composes;
+    bool take_compose_buffer(VkDeviceSize bytes, bool load, compose_buffer &made);
+    void keep_compose_buffer(const compose_buffer &made);
     gpu_surface *find_surface(const NVxx::graphics::surface_t &state);
     bool compose_overlays(NVxx::render_batch &batch, std::vector<u8> &target_on_gpu, std::vector<u8> &texture_on_gpu);
     bool load_composed_target(size_t index, const NVxx::render_batch::target &target, gpu_surface &surface,

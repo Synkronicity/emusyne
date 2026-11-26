@@ -433,7 +433,7 @@ struct core {
     struct { u32 value{}; bool overridden{}; } straps;
     struct { u32 coefficient{}; bool written{}; } mpll;
     struct { u32 coefficient{0x0003c20d}; } vpll;
-    struct { u32 coefficient{}, select{}; bool coefficient_written{}, select_written{}; } nvpll;
+    struct { u32 coefficient{}, select{}; bool coefficient_written{}, select_written{}; u64 hz{}; } nvpll;
     u32 general_control{};
     // The flat-panel timing a mode set programs, the Xbox's encoder takes its output: each count
     // less one.

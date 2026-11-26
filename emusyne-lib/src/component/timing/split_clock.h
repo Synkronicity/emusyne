@@ -1,6 +1,8 @@
 #pragma once
 #include "helpers/int.h"
+#include "helpers/scaled.h"
 #include <algorithm>
+#include <numeric>
 
 namespace TIMING {
 struct split_clock {
@@ -8,26 +10,35 @@ struct split_clock {
     u64 cpu_hz{};
     u64 epoch_board{};
     u64 epoch_cpu{};
+    // cpu_hz / board_hz in lowest terms.
+    u64 cpu_term{}, board_term{1};
+
+    constexpr split_clock() = default;
+    constexpr explicit split_clock(u64 hz) { set_hz(hz); }
+
+    constexpr void set_hz(u64 hz) {
+        const u64 common = std::gcd(hz, board_hz);
+        cpu_hz = hz;
+        cpu_term = hz / common;
+        board_term = board_hz / common;
+    }
 
     [[nodiscard]] u64 cpu_at(u64 board) const {
         if (board <= epoch_board) return epoch_cpu;
-        return epoch_cpu + static_cast<u64>(static_cast<unsigned __int128>(board - epoch_board) * cpu_hz /
-                                            board_hz);
+        return epoch_cpu + cpu_duration(board - epoch_board);
     }
 
     [[nodiscard]] u64 board_at(u64 cpu) const {
         if (cpu <= epoch_cpu) return epoch_board;
-        return epoch_board + static_cast<u64>((static_cast<unsigned __int128>(cpu - epoch_cpu) * board_hz +
-                                               cpu_hz - 1) / cpu_hz);
+        return epoch_board + scaled(cpu - epoch_cpu, board_term, cpu_term - 1, cpu_term).quotient;
     }
 
     [[nodiscard]] u64 board_duration(u64 ticks) const {
-        return std::max<u64>(1, static_cast<u64>((static_cast<unsigned __int128>(ticks) * board_hz + cpu_hz - 1) /
-                                                  cpu_hz));
+        return std::max<u64>(1, scaled(ticks, board_term, cpu_term - 1, cpu_term).quotient);
     }
 
     [[nodiscard]] u64 cpu_duration(u64 board) const {
-        return static_cast<u64>(static_cast<unsigned __int128>(board) * cpu_hz / board_hz);
+        return scaled(board, cpu_term, 0, board_term).quotient;
     }
 
     void rebase(u64 board, u64 cpu) {
@@ -40,7 +51,7 @@ struct split_clock {
         const u64 ideal = cpu_at(board);
         if (cpu > ideal || epoch_board > board) rebase(board_at(cpu), cpu);
         else rebase(board, ideal);
-        cpu_hz = hz;
+        set_hz(hz);
     }
 };
 

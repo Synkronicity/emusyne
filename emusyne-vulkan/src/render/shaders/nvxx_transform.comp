@@ -14,8 +14,10 @@ layout(push_constant) uniform TransformPush { uint first_chunk; } transform_push
 layout(set=1,binding=5) readonly buffer Chunks { uvec4 chunks[]; };
 layout(set=1,binding=6) writeonly buffer Transformed { vec4 transformed[]; };
 
+#ifndef NVXX_TRANSFORM_GENERATED
 const uint lanes = 64u;
 shared vec4 temps[16u * lanes];
+#endif
 
 // Write masks name components in reverse bit order: W 1, Z 2, Y 4, X 8.
 bvec4 nvxx_mask(uint m) { return bvec4((m & 8u) != 0u, (m & 4u) != 0u, (m & 2u) != 0u, (m & 1u) != 0u); }
@@ -54,65 +56,79 @@ vec4 nvxx_operand(uint source, uvec4 op, uvec4 target, uint state, uint base, ui
     return (source & 0x4000u) != 0u ? -s : s;
 }
 
+vec4 nvxx_mac_mul(const vec4 a, const vec4 b) { return nvxx_mul(a, b); }
+vec4 nvxx_mac_add(const vec4 a, const vec4 c) { return a + c; }
+vec4 nvxx_mac_mad(const vec4 a, const vec4 b, const vec4 c) { return nvxx_mul(a, b) + c; }
+vec4 nvxx_mac_dp3(const vec4 a, const vec4 b) { return vec4(nvxx_fix_inf(nvxx_dot3(a, b))); }
+vec4 nvxx_mac_dph(const vec4 a, const vec4 b) { return vec4(nvxx_fix_inf(nvxx_dot3(a, b) + b.w)); }
+vec4 nvxx_mac_dp4(const vec4 a, const vec4 b) { return vec4(nvxx_fix_inf(nvxx_dot4(a, b))); }
+vec4 nvxx_mac_dst(const vec4 a, const vec4 b) {
+    const uint zero = uint(a.y == 0.0) | uint(b.y == 0.0);
+    return vec4(1.0, mix(a.y * b.y, 0.0, zero != 0u), a.z, b.w);
+}
+vec4 nvxx_mac_min(const vec4 a, const vec4 b) { return min(a, b); }
+vec4 nvxx_mac_max(const vec4 a, const vec4 b) { return max(a, b); }
+vec4 nvxx_mac_slt(const vec4 a, const vec4 b) { return vec4(lessThan(a, b)); }
+vec4 nvxx_mac_sge(const vec4 a, const vec4 b) { return vec4(greaterThanEqual(a, b)); }
+float nvxx_mac_arl(const vec4 a) { return floor(a.x + 0.001); }
+vec4 nvxx_ilu_rcp(const vec4 c) {
+    const float x = c.x;
+    const float infinity = uintBitsToFloat((floatBitsToUint(x) & 0x80000000u) | 0x7f800000u);
+    return vec4(mix(mix(1.0 / x, infinity, x == 0.0), 1.0, x == 1.0));
+}
+vec4 nvxx_ilu_rcc(const vec4 c) {
+    const float r = 1.0 / c.x;
+    const float rcc = mix(clamp(r, -1.884467e19, -5.42101e-20), clamp(r, 5.42101e-20, 1.884467e19), r > 0.0);
+    return vec4(mix(rcc, 1.0, c.x == 1.0));
+}
+vec4 nvxx_ilu_rsq(const vec4 c) {
+    const float m = abs(c.x);
+    return vec4(mix(mix(inversesqrt(m), uintBitsToFloat(0x7f800000u), m == 0.0), 1.0, m == 1.0));
+}
+vec4 nvxx_ilu_exp(const vec4 c) {
+    const float t = floor(c.x);
+    return vec4(exp2(t), c.x - t, exp2(c.x), 1.0);
+}
+vec4 nvxx_ilu_log(const vec4 c) {
+    const float t = abs(c.x);
+    const uint bits = floatBitsToUint(t);
+    const float lowest = uintBitsToFloat(0xff800000u);
+    const vec4 finite = vec4(float(int((bits >> 23) & 0xffu) - 127), uintBitsToFloat((bits & 0x7fffffu) | 0x3f800000u), log2(t), 1.0);
+    return mix(mix(finite, vec4(t, 1.0, t, 1.0), bvec4(nvxx_is_inf(t))), vec4(lowest, 1.0, lowest, 1.0), bvec4(t == 0.0));
+}
+vec4 nvxx_ilu_lit(const vec4 c) {
+    const float limit = 127.9961;
+    const uint lit = uint(c.x > 0.0) & uint(c.y > 0.0);
+    return vec4(1.0, mix(0.0, c.x, c.x > 0.0), mix(0.0, pow(c.y, clamp(c.w, -limit, limit)), lit != 0u), 1.0);
+}
 void nvxx_execute(uvec4 op, uvec4 target, vec4 a, vec4 b, vec4 c, out vec4 mac_result, out vec4 ilu_result) {
     const uint mac = op.x & 0xfu, ilu = (op.x >> 4) & 7u;
     mac_result = vec4(0.0);
     ilu_result = vec4(0.0);
     switch (mac) {
         case 1u: mac_result = a; break;                                                     // MOV
-        case 2u: mac_result = vec4(nvxx_mul(a.x, b.x), nvxx_mul(a.y, b.y), nvxx_mul(a.z, b.z), nvxx_mul(a.w, b.w)); break;
-        case 3u: mac_result = a + c; break;                                                 // ADD
-        case 4u: mac_result = vec4(nvxx_mul(a.x, b.x), nvxx_mul(a.y, b.y), nvxx_mul(a.z, b.z), nvxx_mul(a.w, b.w)) + c; break;
-        case 5u: mac_result = vec4(nvxx_fix_inf(nvxx_dot3(a, b))); break;                   // DP3
-        case 6u: mac_result = vec4(nvxx_fix_inf(nvxx_dot3(a, b) + b.w)); break;             // DPH
-        case 7u: mac_result = vec4(nvxx_fix_inf(nvxx_dot4(a, b))); break;                   // DP4
-        case 8u: mac_result = vec4(1.0, a.y == 0.0 || b.y == 0.0 ? 0.0 : a.y * b.y, a.z, b.w); break; // DST
-        case 9u: mac_result = min(a, b); break;                                             // MIN
-        case 10u: mac_result = max(a, b); break;                                            // MAX
-        case 11u: mac_result = vec4(lessThan(a, b)); break;                                 // SLT
-        case 12u: mac_result = vec4(greaterThanEqual(a, b)); break;                         // SGE
-        case 13u: a0 = floor(a.x + 0.001); mac_result = vec4(a0); break;                    // ARL
+        case 2u: mac_result = nvxx_mac_mul(a, b); break;
+        case 3u: mac_result = nvxx_mac_add(a, c); break;
+        case 4u: mac_result = nvxx_mac_mad(a, b, c); break;
+        case 5u: mac_result = nvxx_mac_dp3(a, b); break;
+        case 6u: mac_result = nvxx_mac_dph(a, b); break;
+        case 7u: mac_result = nvxx_mac_dp4(a, b); break;
+        case 8u: mac_result = nvxx_mac_dst(a, b); break;
+        case 9u: mac_result = nvxx_mac_min(a, b); break;
+        case 10u: mac_result = nvxx_mac_max(a, b); break;
+        case 11u: mac_result = nvxx_mac_slt(a, b); break;
+        case 12u: mac_result = nvxx_mac_sge(a, b); break;
+        case 13u: a0 = nvxx_mac_arl(a); mac_result = vec4(a0); break;
         default: break;
     }
-    const float x = c.x;
     switch (ilu) {
         case 1u: ilu_result = c; break;                                                     // MOV
-        case 2u: {                                                                          // RCP
-            float rcp = x == 1.0 ? 1.0 : x == 0.0 ? uintBitsToFloat((floatBitsToUint(x) & 0x80000000u) | 0x7f800000u) : 1.0 / x;
-            ilu_result = vec4(rcp);
-        } break;
-        case 3u: {                                                                          // RCC
-            float rcc = 1.0;
-            if (x != 1.0) {
-                rcc = 1.0 / x;
-                rcc = rcc > 0.0 ? clamp(rcc, 5.42101e-20, 1.884467e19) : clamp(rcc, -1.884467e19, -5.42101e-20);
-            }
-            ilu_result = vec4(rcc);
-        } break;
-        case 4u: {                                                                          // RSQ
-            const float m = abs(x);
-            ilu_result = vec4(m == 1.0 ? 1.0 : m == 0.0 ? uintBitsToFloat(0x7f800000u) : inversesqrt(m));
-        } break;
-        case 5u: {                                                                          // EXP
-            const float t = floor(x);
-            ilu_result = vec4(exp2(t), x - t, exp2(x), 1.0);
-        } break;
-        case 6u: {                                                                          // LOG
-            const float t = abs(x);
-            const uint bits = floatBitsToUint(t);
-            if (t == 0.0) ilu_result = vec4(uintBitsToFloat(0xff800000u), 1.0, uintBitsToFloat(0xff800000u), 1.0);
-            else if (nvxx_is_inf(t)) ilu_result = vec4(t, 1.0, t, 1.0);
-            else ilu_result = vec4(float(int((bits >> 23) & 0xffu) - 127),
-                                   uintBitsToFloat((bits & 0x7fffffu) | 0x3f800000u), log2(t), 1.0);
-        } break;
-        case 7u: {                                                                          // LIT
-            const float limit = 127.9961;
-            ilu_result = vec4(1.0, 0.0, 0.0, 1.0);
-            if (c.x > 0.0) {
-                ilu_result.y = c.x;
-                if (c.y > 0.0) ilu_result.z = pow(c.y, clamp(c.w, -limit, limit));
-            }
-        } break;
+        case 2u: ilu_result = nvxx_ilu_rcp(c); break;
+        case 3u: ilu_result = nvxx_ilu_rcc(c); break;
+        case 4u: ilu_result = nvxx_ilu_rsq(c); break;
+        case 5u: ilu_result = nvxx_ilu_exp(c); break;
+        case 6u: ilu_result = nvxx_ilu_log(c); break;
+        case 7u: ilu_result = nvxx_ilu_lit(c); break;
         default: break;
     }
     const uint out_o = (target.y >> 16) & 0xfu;
@@ -150,6 +166,7 @@ void nvxx_store(uint state, uint out_at) {
     transformed[out_at + 8u] = vec4(o_pts.x, 0.0, 0.0, 0.0);
 }
 
+#ifndef NVXX_TRANSFORM_GENERATED
 vec4 nvxx_temporary(uint source, uint lane) {
     const uint reg = (source >> 2) & 0xfu;
     return (source & 3u) != 1u ? vec4(0.0) : reg == 12u ? o_pos : temps[reg * lanes + lane];
@@ -178,6 +195,24 @@ void nvxx_program(uint state, uint base, uint lane, uint out_at) {
     }
     nvxx_store(state, out_at);
 }
+#endif
+
+#ifdef NVXX_TRANSFORM_GENERATED
+// nvxx_program_spirv.cpp puts a program in place of nvxx_generated()'s body; glslang drops a function nothing calls.
+vec4 nvxx_row(const uint constants, const uint index) { return constant_rows[constants + index]; }
+vec4 nvxx_row_by_a0(const uint constants, const uint index, const float a) {
+    return constant_rows[constants + min(uint(int(index) + int(a)), 191u)];
+}
+vec4 nvxx_attribute(const uint state, const uint base, const uint a) { return nvxx_input(state, base, a); }
+void nvxx_generated(const uint state, const uint base, const uint constants) {
+    const vec4 v = nvxx_attribute(state, base, 0u);
+    o_pos = nvxx_row(constants, 0u) + nvxx_row_by_a0(constants, 0u, nvxx_mac_arl(v)) +
+            nvxx_mac_mul(v, v) + nvxx_mac_add(v, v) + nvxx_mac_mad(v, v, v) + nvxx_mac_dp3(v, v) + nvxx_mac_dph(v, v) +
+            nvxx_mac_dp4(v, v) + nvxx_mac_dst(v, v) + nvxx_mac_min(v, v) + nvxx_mac_max(v, v) + nvxx_mac_slt(v, v) +
+            nvxx_mac_sge(v, v) + nvxx_ilu_rcp(v) + nvxx_ilu_rcc(v) + nvxx_ilu_rsq(v) + nvxx_ilu_exp(v) + nvxx_ilu_log(v) +
+            nvxx_ilu_lit(v);
+}
+#endif
 
 #ifdef NVXX_TRANSFORM_SPECIALIZED
 // On macOS 27 Metal's compiler aborts on the 136-slot module, 225,000 lines of MSL.
@@ -287,6 +322,12 @@ void main() {
     const uint state = chunk.x, vertex = chunk.y + in_chunk;
     const uint base = vertex_states[state].record.x + vertex * vertex_states[state].record.y;
     const uint at = (chunk.w + in_chunk) * 9u;
+#ifdef NVXX_TRANSFORM_GENERATED
+    nvxx_reset();
+    nvxx_generated(state, base, vertex_states[state].control.z);
+    nvxx_store(state, at);
+}
+#else
 #ifdef NVXX_TRANSFORM_SPECIALIZED
     nvxx_specialized(state, base, at);
     return;
@@ -307,3 +348,4 @@ void main() {
     for (uint s = 0u; s < 4u; ++s) transformed[at + 4u + s] = outs.tex[s];
     transformed[at + 8u] = vec4(outs.point_size, 0.0, 0.0, 0.0);
 }
+#endif

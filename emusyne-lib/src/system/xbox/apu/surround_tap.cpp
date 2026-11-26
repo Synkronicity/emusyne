@@ -78,6 +78,7 @@ void surround_chain_end(void *opaque) {
 }
 
 void core::attach_surround_tap() {
+    dsp_join();
     apu_host.surround = {};
     if (audio_ring && audio_ring->channels == 6) apu.gp.observer = {this, surround_node, surround_chain_end};
     else apu.gp.observer = {};

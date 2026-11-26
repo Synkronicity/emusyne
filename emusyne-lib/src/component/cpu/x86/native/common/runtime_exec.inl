@@ -919,8 +919,8 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
             const u32 sp0 = nb->key.physical_start >> 12;
             const u32 sp1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
             if (sp0 == sp1) {
-                auto *set = &st->slcache[J::slow_link_set(
-                    regs.EIP, fetch_a_link_epoch, st->sl_entries, st->sl_assoc) * st->sl_assoc];
+                const u32 set_index = J::slow_link_set(regs.EIP, fetch_a_link_epoch, st->sl_entries, st->sl_assoc);
+                auto *set = &st->slcache[set_index * st->sl_assoc];
                 u32 match = st->sl_assoc;
                 for (u32 way = 0; way < st->sl_assoc; way++)
                     if (set[way].entry && set[way].eip == regs.EIP &&
@@ -928,6 +928,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
                         match = way;
                         break;
                     }
+                if (match == st->sl_assoc || set[match].entry != nb->entry) nb->note_slow_set(set_index);
                 if (match < st->sl_assoc) {
                     for (u32 way = match; way; way--) set[way] = set[way - 1];
 #if defined(PC_CI_RUNTIME_PROFILES)

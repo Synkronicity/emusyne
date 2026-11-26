@@ -1,6 +1,7 @@
 #include "xbox_apu.h"
 #include "../xbox_bus.h"
 #include "component/cpu/dsp56300/jit.h"
+#include "helpers/scaled.h"
 #include "helpers/stall_watch.h"
 #include "helpers/test_env.h"
 #include "helpers/work_pool.h"
@@ -304,9 +305,10 @@ bool read_scratch(void *opaque, u32 offset, u8 *out, u32 size) {
 
 u64 core::apu_event() const {
     u64 due = std::numeric_limits<i64>::max();
-    for (const auto *dsp : {&apu.gp, &apu.ep})
-        if (dsp->reset_control == 3 && dsp->cpu.booted && !dsp->cpu.frame_wait && dsp->cpu.stopped == DSP56300::core::fault::none)
-            due = std::min(due, dsp->cpu.observed_ticks + quantum);
+    if (dynamic.enabled || apu.se_control != 0x0f)
+        for (const auto *dsp : {&apu.gp, &apu.ep})
+            if (dsp->reset_control == 3 && dsp->cpu.booted && !dsp->cpu.frame_wait && dsp->cpu.stopped == DSP56300::core::fault::none)
+                due = std::min(due, dsp->cpu.observed_ticks + quantum);
     return std::min(due, frame_deadline(apu));
 }
 
@@ -324,111 +326,143 @@ void core::advance_apu(u64 now) {
     advance_apu_work(now);
 }
 
+namespace {
+struct dsp_slice { DSP56300::core *dsp; u64 begin, remainder, total, done{}; bool live{}, at_start{}; };
+constexpr u64 dsp_denominator = core::timing_hz * clocks_per_instruction;
+
+u64 slice_deadline(const dsp_slice &part, u64 n) {
+    if (!n || part.at_start) return part.begin;
+    const u64 up = dsp_rate - 1;
+    return part.begin + (part.remainder <= up ? scaled(n, dsp_denominator, up - part.remainder, dsp_rate).quotient
+                                              : scaled(n - 1, dsp_denominator, dsp_denominator - part.remainder + up, dsp_rate).quotient);
+}
+
+// The DMA chains are all the two cores see of each other: everything else a core does
+// stays in its own memories.
+void report_dsp_stop(core &board, const DSP56300::core &dsp) {
+    const bool gp = &dsp == &board.apu.gp;
+    const auto &cpu = dsp.cpu;
+    // The program's PC is not the faulting instruction's inside a fast interrupt's vector
+    // words or a REP.
+    static constexpr const char *why[]{"none", "undefined opcode", "program address", "data address",
+                                       "stack", "forbidden use", "bootstrap", "DMA"};
+    std::fprintf(stderr, "[xbox-apu] the %s stopped: %s, word %06x, PC %04x", gp ? "GP" : "EP",
+                 why[std::min<u32>(static_cast<u32>(cpu.stopped), 7)], cpu.fault_word, cpu.pc);
+    if (cpu.vector_left) std::fprintf(stderr, ", in the vector at P:%04x", cpu.vector_pc);
+    else if (cpu.repeat_left) std::fprintf(stderr, ", repeating the word at P:%04x", cpu.repeat_pc);
+    std::fprintf(stderr, " (SR %06x SP %x)\n", cpu.sr, cpu.sp);
+    for (u32 k = 0; k < 8; ++k) {
+        std::fprintf(stderr, "%sR%u %06x N%u %06x M%u %06x", k % 4 ? "  " : "[xbox-apu]   ", k, cpu.r[k], k, cpu.n[k], k, cpu.m[k]);
+        if (k % 4 == 3) std::fputc('\n', stderr);
+    }
+    board.apu_fail(access_kind::dsp_execution, board.apu_pci.memory_bar + (gp ? 0x3a000 : 0x5a000) + cpu.pc * 4, cpu.fault_word, 4);
+}
+
+bool run_slices(core &board, std::array<dsp_slice, 2> &parts) {
+    std::array<bool, 2> chain{};
+    for (u32 index = 0; index < parts.size(); ++index) chain[index] = parts[index].live && parts[index].dsp->dma.pending;
+    for (;;) {
+        for (u32 index = 0; index < parts.size(); ++index) {
+            auto &part = parts[index];
+            if (!part.live || chain[index] || part.done >= part.total) continue;
+            u64 ran = 0;
+            const u64 starts = part.dsp->dma.starts;
+            const u64 began = DSP56300::census_ticks();
+            bool ok;
+            {
+                const jsm::stall::scope timed("DSP run (1 GP, 2 EP)", part.dsp == &board.apu.gp ? 1 : 2);
+                ok = part.dsp->run(part.total - part.done, ran);
+            }
+            part.dsp->run_tsc += DSP56300::census_ticks() - began;
+            part.done += ran;
+            if (!ok) {
+                report_dsp_stop(board, *part.dsp);
+                return false;
+            }
+            if (part.dsp->cpu.frame_wait) part.total = part.done;
+            chain[index] = part.dsp->dma.starts != starts;
+        }
+        i32 first = -1;
+        for (u32 index = 0; index < parts.size(); ++index)
+            if (chain[index] && (first < 0 || slice_deadline(parts[index], parts[index].done) <
+                                           slice_deadline(parts[first], parts[first].done))) first = static_cast<i32>(index);
+        if (first < 0) break;
+        auto &part = parts[first];
+        chain[first] = false;
+        bool moved;
+        {
+            const jsm::stall::scope timed("APU DMA (a DSP's chain)");
+            moved = board.service_apu_dma(*part.dsp, slice_deadline(part, part.done));
+        }
+        if (!moved) {
+            report_dsp_stop(board, *part.dsp);
+            return false;
+        }
+    }
+    return true;
+}
+}
+
+bool core::run_dsps(u64 end) {
+    std::array<dsp_slice, 2> slices{};
+    for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
+        auto &state = dsp->cpu;
+        auto &part = slices[index++];
+        part.dsp = dsp;
+        if (dsp->reset_control != 3 || !state.booted || end <= state.observed_ticks) continue;
+        if (state.stopped != DSP56300::core::fault::none) return false;
+        if (state.anchor_pending) {
+            state.anchor_pending = false;
+            state.observed_ticks = end;
+        }
+        part.begin = state.observed_ticks;
+        part.remainder = state.clock_remainder;
+        const auto run = scaled(end - part.begin, dsp_rate, part.remainder, dsp_denominator);
+        part.total = state.frame_wait ? 0 : run.quotient;
+        state.clock_remainder = run.remainder;
+        state.observed_ticks = end;
+        const u64 owed = std::min(part.total, dsp->budget_debt);
+        part.total -= owed;
+        dsp->budget_debt -= owed;
+        part.live = true;
+    }
+    if (!run_slices(*this, slices)) return false;
+    for (auto &part : slices) if (part.live && part.done > part.total) part.dsp->budget_debt += part.done - part.total;
+    return true;
+}
+
+// The GP's frame starts, and the EP's every eighth: the one whose frame it is sees FRAME and leaves its wait.
+void core::start_dsp_frame(u64 end, bool ep_frame) {
+    for (auto *dsp : {&apu.gp, &apu.ep}) {
+        if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
+        dsp->cpu.peripheral_status |= 2;
+        dsp->cpu.frame_wait = false;
+        dsp->census_second = static_cast<u32>(end / timing_hz);
+        if (!dsp->jit) continue;
+        const jsm::stall::scope timed("DSP frame start (regions in, compiles)");
+        dsp->jit_frame_start();
+    }
+}
+
 void core::advance_apu_work(u64 now) {
     if (apu_stopped()) return;
+    const bool worker = apu_host.dsps.enabled;
     do {
         const u64 end = std::min(now, frame_deadline(apu));
-        struct slice { DSP56300::core *dsp; u64 begin, remainder, total, done{}; bool live{}, at_start{}; };
-        std::array<slice, 2> slices{};
-        constexpr u64 denominator = timing_hz * clocks_per_instruction;
-        const auto deadline = [&](const slice &part, u64 n) {
-            if (!n || part.at_start) return part.begin;
-            const unsigned __int128 scaled = static_cast<unsigned __int128>(n) * denominator - part.remainder;
-            return part.begin + static_cast<u64>((scaled + dsp_rate - 1) / dsp_rate);
-        };
-        for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
-            auto &state = dsp->cpu;
-            auto &part = slices[index++];
-            part.dsp = dsp;
-            if (dsp->reset_control != 3 || !state.booted || end <= state.observed_ticks) continue;
-            if (state.stopped != DSP56300::core::fault::none) return;
-            if (state.anchor_pending) {
-                state.anchor_pending = false;
-                state.observed_ticks = end;
-            }
-            part.begin = state.observed_ticks;
-            part.remainder = state.clock_remainder;
-            const unsigned __int128 scaled = static_cast<unsigned __int128>(end - part.begin) * dsp_rate + part.remainder;
-            part.total = state.frame_wait ? 0 : static_cast<u64>(scaled / denominator);
-            state.clock_remainder = static_cast<u64>(scaled % denominator);
-            state.observed_ticks = end;
-            const u64 owed = std::min(part.total, dsp->budget_debt);
-            part.total -= owed;
-            dsp->budget_debt -= owed;
-            part.live = true;
-        }
-        // The DMA chains are all the two cores see of each other: everything else a core does
-        // stays in its own memories.
-        const auto stop = [&](const DSP56300::core &dsp) {
-            const bool gp = &dsp == &apu.gp;
-            const auto &cpu = dsp.cpu;
-            // The program's PC is not the faulting instruction's inside a fast interrupt's vector
-            // words or a REP.
-            static constexpr const char *why[]{"none", "undefined opcode", "program address", "data address",
-                                               "stack", "forbidden use", "bootstrap", "DMA"};
-            std::fprintf(stderr, "[xbox-apu] the %s stopped: %s, word %06x, PC %04x", gp ? "GP" : "EP",
-                         why[std::min<u32>(static_cast<u32>(cpu.stopped), 7)], cpu.fault_word, cpu.pc);
-            if (cpu.vector_left) std::fprintf(stderr, ", in the vector at P:%04x", cpu.vector_pc);
-            else if (cpu.repeat_left) std::fprintf(stderr, ", repeating the word at P:%04x", cpu.repeat_pc);
-            std::fprintf(stderr, " (SR %06x SP %x)\n", cpu.sr, cpu.sp);
-            for (u32 k = 0; k < 8; ++k) {
-                std::fprintf(stderr, "%sR%u %06x N%u %06x M%u %06x", k % 4 ? "  " : "[xbox-apu]   ", k, cpu.r[k], k, cpu.n[k], k, cpu.m[k]);
-                if (k % 4 == 3) std::fputc('\n', stderr);
-            }
-            apu_fail(access_kind::dsp_execution, apu_pci.memory_bar + (gp ? 0x3a000 : 0x5a000) + cpu.pc * 4, cpu.fault_word, 4);
-        };
-        const auto run = [&](std::array<slice, 2> &parts) {
-            std::array<bool, 2> chain{};
-            for (u32 index = 0; index < parts.size(); ++index) chain[index] = parts[index].live && parts[index].dsp->dma.pending;
-            for (;;) {
-                for (u32 index = 0; index < parts.size(); ++index) {
-                    auto &part = parts[index];
-                    if (!part.live || chain[index] || part.done >= part.total) continue;
-                    u64 ran = 0;
-                    const u64 starts = part.dsp->dma.starts;
-                    const u64 began = DSP56300::census_ticks();
-                    bool ok;
-                    {
-                        const jsm::stall::scope timed("DSP run (1 GP, 2 EP)", part.dsp == &apu.gp ? 1 : 2);
-                        ok = part.dsp->run(part.total - part.done, ran);
-                    }
-                    part.dsp->run_tsc += DSP56300::census_ticks() - began;
-                    part.done += ran;
-                    if (!ok) {
-                        stop(*part.dsp);
-                        return false;
-                    }
-                    if (part.dsp->cpu.frame_wait) part.total = part.done;
-                    chain[index] = part.dsp->dma.starts != starts;
-                }
-                i32 first = -1;
-                for (u32 index = 0; index < parts.size(); ++index)
-                    if (chain[index] && (first < 0 || deadline(parts[index], parts[index].done) <
-                                                   deadline(parts[first], parts[first].done))) first = static_cast<i32>(index);
-                if (first < 0) break;
-                auto &part = parts[first];
-                chain[first] = false;
-                bool moved;
-                {
-                    const jsm::stall::scope timed("APU DMA (a DSP's chain)");
-                    moved = service_apu_dma(*part.dsp, deadline(part, part.done));
-                }
-                if (!moved) {
-                    stop(*part.dsp);
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (!run(slices)) return;
-        for (auto &part : slices) if (part.live && part.done > part.total) part.dsp->budget_debt += part.done - part.total;
+        if (!worker && !run_dsps(end)) return;
+        bool posted = false;
         if (end > apu.sample_ticks) {
             if (apu.se_control == 0x0f) {
-                const unsigned __int128 scaled = static_cast<unsigned __int128>(end - apu.sample_ticks) * 48'000 + apu.sample_remainder;
-                const u64 samples = static_cast<u64>(scaled / timing_hz);
-                apu.sample_remainder = static_cast<u64>(scaled % timing_hz);
+                const auto [samples, remainder] = scaled(end - apu.sample_ticks, 48'000, apu.sample_remainder, timing_hz);
+                apu.sample_remainder = remainder;
                 const bool frame = samples + (apu.sample_counter & 31) >= 32;
-                if (frame) switch_dsps(end);
+                if (frame && worker) {
+                    if (dsp_off_request.load(std::memory_order_relaxed) || dsps_off || dsp_held[0] || dsp_held[1]) {
+                        post_dsps(end);
+                        dsp_join();
+                        switch_dsps(end);
+                    }
+                } else if (frame) switch_dsps(end);
                 // The EP's frame is an AC-3 block, 256 samples: its output FIFO takes a block at a
                 // time, 512 words, the rate the AC link drains. It starts every eighth APU frame
                 // counted from the EP's release, the first in the release frame, so at its second
@@ -439,7 +473,7 @@ void core::advance_apu_work(u64 now) {
                 apu.sample_counter += static_cast<u32>(samples);
                 // The voices render while the front end runs free or waits on a trap for the
                 // driver; a front end the driver halted, to edit the lists, holds them.
-                if (frame && apu_host.surround.age < ~0u) ++apu_host.surround.age;
+                if (frame && !worker && apu_host.surround.age < ~0u) ++apu_host.surround.age;
                 bool rendering;
                 {
                     apu_state_lock state(*this);
@@ -450,9 +484,13 @@ void core::advance_apu_work(u64 now) {
                     } walking(apu_host.thread.walking);
                     const u32 method_mode = __atomic_load_n(&apu.front_end.control, __ATOMIC_SEQ_CST) & APU::reg::fe_method_mode;
                     rendering = frame && (method_mode == 0 || method_mode == APU::reg::fe_trapped);
+                    if (frame && worker) {
+                        post_dsp_frame(end, ep_frame, rendering);
+                        posted = true;
+                    }
                     if (rendering) {
                         // The GP gets the frame the voices rendered the frame before, a frame behind.
-                        publish_voice_frame();
+                        if (!worker) publish_voice_frame();
                         bool rendered;
                         {
                             const jsm::stall::scope timed("voice frame");
@@ -467,29 +505,25 @@ void core::advance_apu_work(u64 now) {
                     mix_without_dsps(rendering);
                     if (apu.gp.reset_control == 3 && !apu.gp.cpu.booted) answer_gp_mailbox(*this);
                 }
-                std::array<slice, 2> starting{};
-                if (frame) for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
-                    auto &part = starting[index++];
-                    part.dsp = dsp;
-                    if (dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame)) continue;
-                    dsp->cpu.peripheral_status |= 2;
-                    dsp->cpu.frame_wait = false;
-                    dsp->census_second = static_cast<u32>(end / timing_hz);
-                    if (dsp->jit) {
-                        const jsm::stall::scope timed("DSP frame start (regions in, compiles)");
-                        dsp->jit_frame_start();
-                    }
-                    if (dsp_frame_start && dsp->cpu.booted && dsp->cpu.stopped == DSP56300::core::fault::none) {
+                if (frame && !worker) {
+                    start_dsp_frame(end, ep_frame);
+                    std::array<dsp_slice, 2> starting{};
+                    for (u32 index = 0; auto *dsp : {&apu.gp, &apu.ep}) {
+                        auto &part = starting[index++];
+                        part.dsp = dsp;
+                        if (!dsp_frame_start || dsp->reset_control != 3 || (dsp != &apu.gp && !ep_frame) || !dsp->cpu.booted ||
+                            dsp->cpu.stopped != DSP56300::core::fault::none) continue;
                         part.begin = end;
                         part.at_start = true;
                         part.live = true;
                         part.total = dsp_rate / clocks_per_instruction * (dsp == &apu.gp ? 32 : 256) / 48'000;
                     }
+                    if (!run_slices(*this, starting)) return;
                 }
-                if (!run(starting)) return;
             }
             apu.sample_ticks = end;
         }
+        if (worker && !posted) post_dsps(end);
         if (end == now) break;
     } while (!apu_stopped());
 }

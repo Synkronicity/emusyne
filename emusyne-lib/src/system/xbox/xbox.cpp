@@ -206,6 +206,7 @@ void core::configure_cpu(const system_config &config) {
 core::~core() {
     if (dynamic.host.release) dynamic.host.release(this);
     stop_apu_thread();
+    stop_dsp_worker();
     release_machine_nvram();
     diagnostics.report_eip_census();
     report_dsp_census();
@@ -347,6 +348,9 @@ bool core::install_aperture() {
 }
 
 void core::reset() {
+    dsp_join();
+    apu_host.dsps.stale = true;
+    apu_host.dsps.posted_to = apu_host.dsps.due = 0;
     dsps_off = dsp_off_request.load(std::memory_order_relaxed);
     dsp_held = {};
     smbus.eeprom.rebase_clock(master_cycles);
@@ -474,10 +478,16 @@ void core::run_cycles(u64 count) {
         diagnostics.record(event_kind::fault, reason);
 #endif
     }
+    // The devices stand at master_cycles.
+    bool advanced = false;
     while (!stopped.valid && master_cycles < target) {
         jsm::stall::step(frames, master_cycles);
-        advance_devices(master_cycles);
-        if (stopped.valid) break;
+        u64 due = advanced ? device_deadline() : 0;
+        if (due <= master_cycles) {
+            advance_devices(master_cycles);
+            if (stopped.valid) break;
+            due = device_deadline();
+        }
         if (title_eip_watch && cpu.regs.EIP - 0x10000u < title_eip_watch && title_runs(title_fixes_for, true))
             [[unlikely]] apply_title_fixes();
         if (dynamic.enabled) {
@@ -486,7 +496,8 @@ void core::run_cycles(u64 count) {
         }
         if (dynamic.enabled && gpu.pull_deferred && !pull_job.on && cpu.halted && !(cpu.pin_INTR && cpu.regs.F.IF) && !cpu.pin_NMI &&
             !cpu.virtual_block_is_active()) take_deferred_pull_idle(); // TEMP
-        next_deadline = static_cast<i64>(std::min(target, device_deadline()));
+        if (dynamic.enabled) due = device_deadline();
+        next_deadline = static_cast<i64>(std::min(target, due));
         if (dynamic.enabled) {
             begin_dynamic_slice(static_cast<u64>(next_deadline));
             const bool idle = cpu.halted && !(cpu.pin_INTR && cpu.regs.F.IF) && !cpu.pin_NMI &&
@@ -513,6 +524,7 @@ void core::run_cycles(u64 count) {
             master_cycles = cpu_slice.end(cpu_clock, cpu_ticks);
         }
         advance_devices(master_cycles);
+        advanced = !dynamic.enabled;
     }
 }
 
@@ -609,6 +621,7 @@ u32 core::finish_frame() {
     }
     if (frame_event_at <= master_cycles) frame_event_at = master_cycles + frame_cycles;
     run_cycles(frame_event_at - master_cycles);
+    dsp_join();
     frame_event_at += frame_cycles;
     if (!stopped.valid) ++frames;
     diagnostics.start_eip_census();

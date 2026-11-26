@@ -8,6 +8,7 @@ struct transfer { core &board; DSP56300::core &dsp; u64 ticks; };
 bool transfer_memory(void *opaque, bool fifo, u32 offset, u8 *bytes, u32 length, bool write) {
     auto &t = *static_cast<transfer *>(opaque);
     auto &b = t.board;
+    if (b.apu_host.dsps.enabled) return b.dsp_worker_transfer(t.dsp, fifo, offset, bytes, length, write, t.ticks);
     const u32 table = fifo ? t.dsp.fifo_table : t.dsp.scratch_table;
     const u32 max = fifo ? t.dsp.fifo_max_sge : t.dsp.scratch_max_sge;
     if (!table || !(b.apu_pci.command & 4)) return false;

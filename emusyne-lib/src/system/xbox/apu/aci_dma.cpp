@@ -1,4 +1,5 @@
 #include "../xbox_bus.h"
+#include "helpers/scaled.h"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -8,14 +9,19 @@ namespace {
 constexpr u64 word_rate = 96'000;
 struct transfer { core &board; u8 stream; };
 bool memory_read(void *opaque, u64 address, u8 *out, u32 size) {
-    auto &b = static_cast<transfer *>(opaque)->board;
+    auto &t = *static_cast<transfer *>(opaque);
+    auto &b = t.board;
     if (address + size > 0x100000000ull) return false;
+    const bool samples = address - b.aci.streams[t.stream].descriptor_base >= 32 * 8;
     while (size) {
         const u32 physical = b.ram_backing_address(static_cast<u32>(address));
         const u32 count = std::min(size, 4096 - (static_cast<u32>(address) & 4095));
         if (physical > core::ram_size - count) return false;
-        b.apu_settle(physical, count, false);
-        std::memcpy(out, b.ram_data() + physical, count);
+        if (samples && b.dsp_output_unread(t.stream, physical, count)) std::memset(out, 0, count);
+        else {
+            b.apu_settle(physical, count, false);
+            std::memcpy(out, b.ram_data() + physical, count);
+        }
         address += count;
         out += count;
         size -= count;
@@ -67,6 +73,10 @@ bool core::aci_pcm_ring_contains(u32 physical, u32 bytes) const {
 void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
     if (!aci_pcm_ring_contains(physical, count)) return;
     apu_host.aci_apu_fed = true;
+    push_dsp_output(bytes, count);
+}
+
+void core::push_dsp_output(const u8 *bytes, u32 count) {
     if (!audio_ring || dsps_off) return;
     for (u32 n = 0; n + 1 < count; n += 2) {
         const i16 sample = static_cast<i16>(static_cast<u16>(bytes[n]) | static_cast<u16>(bytes[n + 1]) << 8);
@@ -81,7 +91,9 @@ void core::aci_tap(u32 physical, const u8 *bytes, u32 count) {
 }
 
 bool core::service_aci() {
+    dsp_join();
     if (!(aci.streams[ACI::core::pcm_out].control & 1)) {
+        apu_host.dsps.fed = false;
         apu_host.aci_apu_fed = false;
         apu_host.aci_tap_pair = {};
     }
@@ -118,6 +130,18 @@ u64 core::aci_event() const {
 }
 
 void core::advance_aci(u64 now) {
+    if (auto &w = apu_host.dsps; w.enabled && !apu_host.aci_apu_fed) {
+        dsp_join();
+        if (w.fed) {
+            advance_aci_streams(std::min(now, w.fed_at));
+            w.fed = false;
+            apu_host.aci_apu_fed = true;
+        }
+    }
+    advance_aci_streams(now);
+}
+
+void core::advance_aci_streams(u64 now) {
     if (apu_stopped()) return;
     for (u8 n : {static_cast<u8>(ACI::core::pcm_out), static_cast<u8>(ACI::core::spdif_out)}) {
         auto &stream = aci.streams[n];
@@ -126,9 +150,8 @@ void core::advance_aci(u64 now) {
         const u64 elapsed = now - clock.ticks;
         clock.ticks = now;
         if (!(stream.control & 1) || !(aci_pci.command & 4) || !aci.link.ready()) continue;
-        const unsigned __int128 scaled = static_cast<unsigned __int128>(elapsed) * word_rate + clock.fraction;
-        u64 words = static_cast<u64>(scaled / timing_hz);
-        clock.fraction = static_cast<u64>(scaled % timing_hz);
+        auto [words, fraction] = scaled(elapsed, word_rate, clock.fraction, timing_hz);
+        clock.fraction = fraction;
         transfer context{*this, n};
         while (words) {
             const u32 count = static_cast<u32>(std::min(words, static_cast<u64>(0x10000)));

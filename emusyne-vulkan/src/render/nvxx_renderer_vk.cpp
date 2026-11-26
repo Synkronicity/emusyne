@@ -88,6 +88,21 @@ const u32 nvxx_transform_specialized_64_spv[] = {
 const u32 nvxx_transform_specialized_96_spv[] = {
 #include "nvxx_transform_specialized_96.comp.spv.inc"
 };
+const u32 nvxx_transform_generated_spv[] = {
+#include "nvxx_transform_generated.comp.spv.inc"
+};
+const u32 nvxx_trimmed_plain_spv[] = {
+#include "nvxx_trimmed_plain.frag.spv.inc"
+};
+const u32 nvxx_trimmed_depth_spv[] = {
+#include "nvxx_trimmed_depth.frag.spv.inc"
+};
+const u32 nvxx_trimmed_blend_spv[] = {
+#include "nvxx_trimmed_blend.frag.spv.inc"
+};
+const u32 nvxx_trimmed_blend_depth_spv[] = {
+#include "nvxx_trimmed_blend_depth.frag.spv.inc"
+};
 const u32 nvxx_clear_vertex_spv[] = {
 #include "nvxx_clear.vert.spv.inc"
 };
@@ -463,6 +478,7 @@ u64 shader_hash() {
     add(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
     add(nvxx_transform_spv, sizeof nvxx_transform_spv);
     add(nvxx_transform_general_spv, sizeof nvxx_transform_general_spv);
+    add(nvxx_transform_generated_spv, sizeof nvxx_transform_generated_spv);
     add(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
     add(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
     add(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
@@ -876,6 +892,9 @@ bool NVxx_renderer::setup(vk_context *context) {
         return false;
 
     transform_shader = load_shader(nvxx_transform_spv, sizeof nvxx_transform_spv);
+    transform_generator = std::make_unique<nvxx_program_generator>(
+        std::span(nvxx_transform_generated_spv, sizeof nvxx_transform_generated_spv / sizeof(u32)));
+    if (!transform_generator->usable()) transform_generator.reset();
     transform_specialized_shaders[0] = load_shader(nvxx_transform_specialized_16_spv, sizeof nvxx_transform_specialized_16_spv);
     transform_specialized_shaders[1] = load_shader(nvxx_transform_specialized_32_spv, sizeof nvxx_transform_specialized_32_spv);
     transform_specialized_shaders[2] = load_shader(nvxx_transform_specialized_64_spv, sizeof nvxx_transform_specialized_64_spv);
@@ -958,10 +977,27 @@ bool NVxx_renderer::setup(vk_context *context) {
     }
     make_texture_decode();
     vertex_check = test_env("NVXX_VERTEX_CHECK") != nullptr;
+#if !defined(__APPLE__)
+    // A draw's vertex arrays decoded on the GPU: the render thread is the busier one here.
+    if (ctx->props.vendorID != 0x5143 && raw_pipeline) raw_fetch = 2;
+#endif
     if (const char *value = test_env("NVXX_RAW_FETCH")) raw_fetch = std::clamp(std::atoi(value), 0, 2);
     if (const char *value = test_env("NVXX_SPECIALIZE")) specializing = std::atoi(value) != 0;
     fold_key_modes = ctx->props.vendorID != 0x5143; // Qualcomm
     if (ctx->props.vendorID == 0x5143) transform_slots_max = 32;
+    generate_transforms = ctx->props.vendorID != 0x5143;
+#if defined(__APPLE__)
+    generate_transforms = false;
+#endif
+    if (const char *value = test_env("NVXX_GENERATE")) generate_transforms = std::atoi(value) != 0;
+    if (!transform_generator) generate_transforms = false;
+    // The XF holds 136 instructions.
+    transform_words_most = generate_transforms ? 136 : transform_specialized_shaders[0] ? std::min<i64>(transform_slots_max, 96) : -1;
+    trim_draws = ctx->props.vendorID != 0x5143;
+#if defined(__APPLE__)
+    trim_draws = false;
+#endif
+    if (const char *value = test_env("NVXX_TRIM")) trim_draws = std::atoi(value) != 0;
     if (vertex_check) std::fprintf(stderr, "\nNVxx_renderer: vertex check mode on");
     if (!(shader_blends() && ctx->dynamic_raster)) specialized_transform({0});
     if (shader_blends() && ctx->dynamic_raster) start_fixed();
@@ -1505,7 +1541,7 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
         compiler->jobs[kind].pop_front();
         lock.unlock();
         const VkPipeline pipeline = job.program.empty() ? build_pipeline(job.state, job.assembly, &job.key.fragment, job.blend, job.blender)
-                                                        : build_transform(&job.program, transform_specialized_shaders[transform_slots_class(job.program[0])]);
+                                                        : build_program(job.program);
         lock.lock();
 #if defined(__ANDROID__)
         compiler->unsaved[kind] = true;
@@ -1522,7 +1558,7 @@ VkPipeline NVxx_renderer::general_transform() {
     return general_transform_pipeline ? general_transform_pipeline : transform_pipeline;
 }
 
-VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module) {
+VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module, VkPipelineCache into) {
     VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1544,7 +1580,7 @@ VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShade
     VkPipeline pipeline{};
     const timed_ns creating{pipeline_ns};
     pipeline_count.add(1);
-    const VkPipelineCache cache = words ? compile_caches[pipeline_compiler::transforms] : pipeline_cache;
+    const VkPipelineCache cache = into ? into : words ? compile_caches[pipeline_compiler::transforms] : pipeline_cache;
     if (const VkResult result = vkCreateComputePipelines(ctx->device, cache, 1, &compute, nullptr, &pipeline);
         result != VK_SUCCESS) {
         compiler->failed.store(true, std::memory_order_relaxed);
@@ -1554,9 +1590,18 @@ VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShade
     return pipeline;
 }
 
+VkPipeline NVxx_renderer::build_program(const std::vector<u32> &words) {
+    if (!generate_transforms) return build_transform(&words, transform_specialized_shaders[transform_slots_class(words[0])]);
+    const std::vector<u32> code = transform_generator->module(words);
+    const VkShaderModule module = load_shader(code.data(), code.size() * sizeof(u32));
+    if (!module) return {};
+    const VkPipeline pipeline = build_transform(nullptr, module, compile_caches[pipeline_compiler::transforms]);
+    vkDestroyShaderModule(ctx->device, module, nullptr);
+    return pipeline;
+}
+
 VkPipeline NVxx_renderer::specialized_transform(const std::vector<u32> &words) {
-    if (!specializing || !transform_specialized_shaders[0] || transform_slots_class(words[0]) < 0 ||
-        words[0] > transform_slots_max) return {};
+    if (!specializing || static_cast<i64>(words[0]) > transform_words_most) return {};
     if (const auto found = specialized_transforms.find(words); found != specialized_transforms.end()) return found->second;
     std::lock_guard guard(compiler->lock);
     for (auto &[done, pipeline] : compiler->built_transforms) specialized_transforms.emplace(std::move(done), pipeline);
@@ -1603,7 +1648,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     shaders[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     const VkShaderModule modules[6]{fragment_shader, depth_fragment_shader, smooth_fragment_shader,
                                     smooth_depth_fragment_shader, blend_fragment_shader, blend_depth_fragment_shader};
-    shaders[1].module = modules[fragment_variant(state, assembly, target)];
+    const u32 variant = fragment_variant(state, assembly, target);
+    shaders[1].module = modules[variant];
     // Apple's GPUs drew a pass that went over a surface again, an EQUAL depth test, through the
     // reading shader short of the depth the pass before had left with the other one, at scattered
     // pixels along its triangles' edges, though both place every vertex alike.
@@ -1612,6 +1658,7 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
                         smooth_depth_fragment_shader;
     const bool reads_smooth = smooth && reads_smooth_fragment_shader && reads_smooth_depth_fragment_shader;
+    VkShaderModule trimmed{};
     if (shader_blending)
         shaders[1].module = writes_depth(state) ? (reads_smooth ? reads_smooth_depth_fragment_shader : reads_depth_fragment_shader)
                                                 : (reads_smooth ? reads_smooth_fragment_shader : reads_fragment_shader);
@@ -1628,6 +1675,14 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.dataSize = sizeof constants;
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
+        const std::span<const u32> trimmable[6]{nvxx_trimmed_plain_spv, nvxx_trimmed_depth_spv, {}, {},
+                                                nvxx_trimmed_blend_spv, nvxx_trimmed_blend_depth_spv};
+        if (trim_draws && !shader_blending && !trimmable[variant].empty())
+            if (const std::vector<u32> code = spirv_trim(trimmable[variant], constants); !code.empty())
+                if ((trimmed = load_shader(code.data(), code.size() * sizeof(u32)))) {
+                    shaders[1].module = trimmed;
+                    shaders[1].pSpecializationInfo = nullptr;
+                }
     } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
@@ -1731,8 +1786,9 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const timed_ns creating{pipeline_ns};
     pipeline_count.add(1);
     const VkPipelineCache cache = fragment ? compile_caches[pipeline_compiler::draws] : pipeline_cache;
-    if (const VkResult result = vkCreateGraphicsPipelines(ctx->device, cache, 1, &create,
-                                                          nullptr, &pipeline); result != VK_SUCCESS) {
+    const VkResult result = vkCreateGraphicsPipelines(ctx->device, cache, 1, &create, nullptr, &pipeline);
+    if (trimmed) vkDestroyShaderModule(ctx->device, trimmed, nullptr);
+    if (result != VK_SUCCESS) {
         compiler->failed.store(true, std::memory_order_relaxed);
         std::fprintf(stderr, "\nNVxx_renderer: pipeline creation failed (%d)", static_cast<i32>(result));
         return {};
@@ -2319,6 +2375,7 @@ void NVxx_renderer::retire(submission &done) {
     if (done.uploads) vkFreeCommandBuffers(ctx->device, command_pool, 1, &done.uploads);
     for (auto &[buffer, allocation] : done.staging)
         vmaDestroyBuffer(allocator, buffer, static_cast<VmaAllocation>(allocation));
+    for (const compose_buffer &made : done.composed) keep_compose_buffer(made);
     if (!done.overlay_sets.empty())
         vkFreeDescriptorSets(ctx->device, overlay_pool, static_cast<u32>(done.overlay_sets.size()), done.overlay_sets.data());
     vkResetFences(ctx->device, 1, &done.fence);
@@ -3207,6 +3264,9 @@ void NVxx_renderer::teardown() {
         std::fprintf(stderr, "\n[overlay-check] %llu compared, %llu differed\n", static_cast<unsigned long long>(overlay_checked),
                      static_cast<unsigned long long>(overlay_mismatches));
     collect_retired();
+    destroy_spare_images();
+    for (auto &made : spare_composes) vmaDestroyBuffer(allocator, made.buffer, static_cast<VmaAllocation>(made.allocation));
+    spare_composes.clear();
     destroy_frame_resources();
     for (auto &saved : frame_sets) {
         exchange_frame(saved);

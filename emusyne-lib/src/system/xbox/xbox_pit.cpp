@@ -1,13 +1,16 @@
 #include "xbox_bus.h"
+#include "helpers/scaled.h"
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
 
 namespace XBOX {
+static_assert(PIT::hz * PIT::ticks_per == core::timing_hz * PIT::clocks_per);
+
 u64 PIT::deadline() const {
     const u32 clocks = chip.ch[0].next_transition();
     if (clocks == PIT8254::CHANNEL::never) return std::numeric_limits<i64>::max();
-    return static_cast<u64>((static_cast<unsigned __int128>(observed[0] + clocks) * core::timing_hz + hz - 1) / hz);
+    return scaled(observed[0] + clocks, ticks_per, clocks_per - 1, clocks_per).quotient;
 }
 
 void PIT::schedule() {
@@ -17,7 +20,7 @@ void PIT::schedule() {
 }
 
 void PIT::advance(u64 now) {
-    const u64 clocks = static_cast<u64>(static_cast<unsigned __int128>(now) * hz / core::timing_hz);
+    const u64 clocks = scaled(now, clocks_per, 0, ticks_per).quotient;
     for (u8 n = 0; n < 3; ++n) {
         if (clocks < observed[n]) continue;
         const u64 edges = chip.ch[n].tick(clocks - observed[n]);

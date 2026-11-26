@@ -56,20 +56,30 @@ struct VertexOut {
 
 // The NV2A does not let multiplication of finite numbers produce infinity, and normalizes
 // infinities to the largest representable magnitude.
-bool nvxx_is_inf(float x) { return (floatBitsToUint(x) & 0x7fffffffu) == 0x7f800000u; }
-float nvxx_largest(float x) { return uintBitsToFloat((floatBitsToUint(x) & 0xff000000u) + 0x7fffffu); }
-float nvxx_fix_inf(float x) { return nvxx_is_inf(x) ? nvxx_largest(x) : x; }
+bool nvxx_is_inf(const float x) { return (floatBitsToUint(x) & 0x7fffffffu) == 0x7f800000u; }
+uvec4 nvxx_infinite(const vec4 x) { return uvec4(equal(floatBitsToUint(x) & 0x7fffffffu, uvec4(0x7f800000u))); }
+float nvxx_fix_inf(const float x) {
+    return mix(x, uintBitsToFloat((floatBitsToUint(x) & 0xff000000u) + 0x7fffffu), nvxx_is_inf(x));
+}
 // The Kelvin's multiplier: 0.0 times anything, infinities and NaNs included, is +0.0, and a
 // product of finite numbers stops at the largest magnitude instead of reaching infinity.
 // NV_vertex_program 2.14.1.11: programs select by multiplying by 1.0 or 0.0, and a skinning
 // program's unweighted bone may hold garbage.
-float nvxx_mul(float a, float b) {
-    if (a == 0.0 || b == 0.0) return 0.0;
-    float o = a * b;
-    return nvxx_is_inf(o) && !nvxx_is_inf(a) && !nvxx_is_inf(b) ? nvxx_largest(o) : o;
+vec4 nvxx_mul(const vec4 a, const vec4 b) {
+    const vec4 o = a * b;
+    const uvec4 past = nvxx_infinite(o) & ~nvxx_infinite(a) & ~nvxx_infinite(b);
+    const uvec4 zero = uvec4(equal(a, vec4(0.0))) | uvec4(equal(b, vec4(0.0)));
+    const vec4 largest = uintBitsToFloat((floatBitsToUint(o) & 0xff000000u) + 0x7fffffu);
+    return mix(mix(o, largest, notEqual(past, uvec4(0u))), vec4(0.0), notEqual(zero, uvec4(0u)));
 }
-float nvxx_dot3(vec4 a, vec4 b) { return nvxx_mul(a.x, b.x) + nvxx_mul(a.y, b.y) + nvxx_mul(a.z, b.z); }
-float nvxx_dot4(vec4 a, vec4 b) { return nvxx_dot3(a, b) + nvxx_mul(a.w, b.w); }
+float nvxx_dot3(const vec4 a, const vec4 b) {
+    const vec4 m = nvxx_mul(a, b);
+    return m.x + m.y + m.z;
+}
+float nvxx_dot4(const vec4 a, const vec4 b) {
+    const vec4 m = nvxx_mul(a, b);
+    return m.x + m.y + m.z + m.w;
+}
 
 vec3 nvxx_normalized(vec3 v) {
     const float length = sqrt(dot(v, v));
