@@ -83,7 +83,7 @@ u32 core::run(const program_words &program, u32 start) {
                 case 10: for (u32 i = 0; i < 4; ++i) mac_result[i] = std::max(a[i], b[i]); break;
                 case 11: for (u32 i = 0; i < 4; ++i) mac_result[i] = a[i] < b[i] ? 1.0f : 0.0f; break;
                 case 12: for (u32 i = 0; i < 4; ++i) mac_result[i] = a[i] >= b[i] ? 1.0f : 0.0f; break;
-                case 13: { const f32 v = std::floor(a[0] + 0.001f); a0[0] = v; mac_result = {v, v, v, v}; } break; // ARL
+                case 13: { const f32 v = std::floor(a[0]); a0[0] = v; mac_result = {v, v, v, v}; } break; // ARL: the floor
                 default: break;
             }
         }

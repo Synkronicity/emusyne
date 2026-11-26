@@ -70,7 +70,8 @@ vec4 nvxx_mac_min(const vec4 a, const vec4 b) { return min(a, b); }
 vec4 nvxx_mac_max(const vec4 a, const vec4 b) { return max(a, b); }
 vec4 nvxx_mac_slt(const vec4 a, const vec4 b) { return vec4(lessThan(a, b)); }
 vec4 nvxx_mac_sge(const vec4 a, const vec4 b) { return vec4(greaterThanEqual(a, b)); }
-float nvxx_mac_arl(const vec4 a) { return floor(a.x + 0.001); }
+// ARL takes the floor of x, with no rounding up: an index computed as 58.999996 addresses constant 58.
+float nvxx_mac_arl(const vec4 a) { return floor(a.x); }
 vec4 nvxx_ilu_rcp(const vec4 c) {
     const float x = c.x;
     const float infinity = uintBitsToFloat((floatBitsToUint(x) & 0x80000000u) | 0x7f800000u);
