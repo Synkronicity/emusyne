@@ -53,17 +53,20 @@ void main() {
         bound();
         return;
     }
-    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
-    if (texel.x >= int(pc.width) || texel.y >= int(pc.height)) return;
     const uint at = pc.slot * 8u;
-    if (pc.mode == 1u) {
-        if (boxes[at + 4u] <= 0) {
-            if (boxes[at + 2u] == lowest || texel.x > boxes[at + 2u] || texel.y > boxes[at + 3u] ||
-                texel.x < -boxes[at] || texel.y < -boxes[at + 1u])
-                return;
-        }
-        imageStore(copy_image, texel, texelFetch(target_image, texel, 0));
-        return;
+    ivec2 low = ivec2(0), high = ivec2(int(pc.width) - 1, int(pc.height) - 1);
+    if (pc.mode == 1u && boxes[at + 4u] <= 0) {
+        if (boxes[at + 2u] == lowest) return;
+        low = max(low, ivec2(-boxes[at], -boxes[at + 1u]));
+        high = min(high, ivec2(boxes[at + 2u], boxes[at + 3u]));
     }
-    if (any(notEqual(imageLoad(copy_image, texel), imageLoad(check_image, texel)))) atomicAdd(boxes[pc.total], 1);
+    const ivec2 tile = ivec2(gl_WorkGroupID.xy) * 32;
+    if (any(greaterThan(tile, high)) || any(lessThan(tile + 31, low))) return;
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 texel = tile + ivec2(gl_LocalInvocationID.xy) + ivec2(i, j) * 8;
+            if (any(lessThan(texel, low)) || any(greaterThan(texel, high))) continue;
+            if (pc.mode == 1u) imageStore(copy_image, texel, texelFetch(target_image, texel, 0));
+            else if (any(notEqual(imageLoad(copy_image, texel), imageLoad(check_image, texel)))) atomicAdd(boxes[pc.total], 1);
+        }
 }

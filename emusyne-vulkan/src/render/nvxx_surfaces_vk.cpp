@@ -587,7 +587,12 @@ bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, s
         return false;
     }
     const u32 slot = copy_box_next++ % copy_box_slots;
-    vkCmdFillBuffer(command, copy_boxes.buffer, static_cast<VkDeviceSize>(slot) * 8 * sizeof(u32), 8 * sizeof(u32), 0x80000000u);
+    {
+        i32 *const words = static_cast<i32 *>(copy_boxes.map) + static_cast<size_t>(slot) * 8;
+        std::fill(words, words + 8, std::numeric_limits<i32>::min());
+        vmaFlushAllocation(allocator, static_cast<VmaAllocation>(copy_boxes.allocation),
+                           static_cast<VkDeviceSize>(slot) * 8 * sizeof(u32), 8 * sizeof(u32));
+    }
     if (copy_box_check) {
         image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -600,17 +605,39 @@ bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, s
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         image_barrier(command, surface.check, VK_IMAGE_ASPECT_COLOR_BIT, surface.check_layout, VK_IMAGE_LAYOUT_GENERAL);
     }
-    image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout,
-                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    image_barrier(command, surface.copy, VK_IMAGE_ASPECT_COLOR_BIT, surface.copy_layout, VK_IMAGE_LAYOUT_GENERAL);
+    {
+        std::array<VkImageMemoryBarrier, 2> images{};
+        u32 count = 0;
+        for (auto [image, layout, wanted, dst] : {std::tuple{surface.color, &surface.color_layout,
+                                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VkAccessFlags{VK_ACCESS_SHADER_READ_BIT}},
+                                                  std::tuple{surface.copy, &surface.copy_layout, VK_IMAGE_LAYOUT_GENERAL,
+                                                             VkAccessFlags{VK_ACCESS_SHADER_WRITE_BIT}}}) {
+            if (*layout == wanted) continue;
+            VkImageMemoryBarrier &barrier = images[count++];
+            barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.dstAccessMask = dst;
+            barrier.oldLayout = *layout;
+            barrier.newLayout = wanted;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+            *layout = wanted;
+        }
+        VkMemoryBarrier vertices{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        vertices.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vertices.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(command,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &vertices, 0, nullptr, count, images.data());
+    }
     const auto written = [&](VkPipelineStageFlags from, VkAccessFlags made) {
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = made;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(command, from, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     };
-    written(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_pipeline);
     const std::array<VkDescriptorSet, 2> sets{surface.box_set, batch_vertex_set};
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, copy_box_layout, 0, static_cast<u32>(sets.size()),
@@ -642,12 +669,12 @@ bool NVxx_renderer::copy_by_box(VkCommandBuffer command, gpu_surface &surface, s
     written(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     push.mode = 1;
     vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-    vkCmdDispatch(command, (width + 7) / 8, (height + 7) / 8, 1);
+    vkCmdDispatch(command, (width + 31) / 32, (height + 31) / 32, 1);
     if (copy_box_check) {
         written(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         push.mode = 2;
         vkCmdPushConstants(command, copy_box_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-        vkCmdDispatch(command, (width + 7) / 8, (height + 7) / 8, 1);
+        vkCmdDispatch(command, (width + 31) / 32, (height + 31) / 32, 1);
         ++box_checks;
     }
     VkImageMemoryBarrier readable{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
