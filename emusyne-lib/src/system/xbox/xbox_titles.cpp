@@ -441,16 +441,17 @@ void core::set_disc_title(const title_info &title) {
     if (before_first_frame()) apply_console_options();
 }
 
-// A title that paces its own flips: its vblank handler reads its variable before each vblank. Left alone unless it
-// holds an interval (1-4): another release.
+// A title that paces its own flips: its vblank handler reads its variable before each vblank. Under a limit it is held
+// at least at the limit's interval; at 60 a second at 1, so a title that drops itself to 30 when its frames run long
+// (Riddick) keeps flipping at every vblank it can. Left alone unless it holds an interval (1-4): another release.
 void core::keep_title_flip_interval() {
     u32 physical;
-    if (!title_flip_interval || gpu.present_interval < 2 || (title_flip_interval & 0xfffu) > 0xffcu ||
-        !linear_physical(title_flip_interval, physical))
+    const u32 limit = gpu.present_interval;
+    if (!title_flip_interval || !limit || (title_flip_interval & 0xfffu) > 0xffcu || !linear_physical(title_flip_interval, physical))
         return;
     u32 interval;
     std::memcpy(&interval, ram_at(physical), 4);
-    if (interval >= 1 && interval <= 4 && interval < gpu.present_interval) std::memcpy(ram_at(physical), &gpu.present_interval, 4);
+    if (interval >= 1 && interval <= 4 && (limit == 1 ? interval > 1 : interval < limit)) std::memcpy(ram_at(physical), &limit, 4);
 }
 
 bool core::linear_physical(u32 linear, u32 &physical) {
