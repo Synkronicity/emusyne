@@ -19,6 +19,7 @@
 #include "render/nvxx_host_renderer_vk.h"
 #include "render/nvxx_inspect_vk.h"
 #include "render/vk_context.h"
+#include "host_memory.h"
 
 // The Xbox's Render Inspector. While its window is open the host renderer keeps the frames it draws
 // (NVxx_host_renderer::inspecting); this draws a kept frame again on a renderer of its own (NVxx_inspector)
@@ -28,6 +29,9 @@
 namespace {
 using frame_ptr = std::shared_ptr<const NVxx_inspect_frame>;
 using clock_type = std::chrono::steady_clock;
+
+// A frame replayed without the targets of the one before.
+const std::vector<NVxx_inspect_seed> no_seeds;
 
 // A shown image: an RGBA texture remade when its size changes.
 struct shown_image {
@@ -251,7 +255,7 @@ void replay_frame(xbox_inspector_state &s, vk_context *device) {
             s.frames[index - 1]->end_state)
             plan.seeds = s.frames[index - 1]->end_state.get();
     }
-    s.replay.replay(*s.shown, plan.warm, chosen, plan.seeds ? *plan.seeds : std::vector<NVxx_inspect_seed>{});
+    s.replay.replay(*s.shown, plan.warm, chosen, plan.seeds ? *plan.seeds : no_seeds);
     s.targets = s.replay.targets();
     // The target chosen before, else the one the CRTC scans, else the largest.
     const auto same = [&](const NVxx_renderer::target_info &t) {
@@ -394,6 +398,8 @@ void imgui_emusyne_app::render_xbox_inspector() {
     managed_window *vertex_window = register_managed_window(0x5a02, mwk_debug_image, "Vertex Program", 0);
     managed_window *pixel_window = register_managed_window(0x5a03, mwk_debug_image, "Pixel Program", 0);
     const bool open = window->enabled;
+    if (open && !xbox_host_renderer->inspecting.load(std::memory_order_relaxed))
+        xbox_host_renderer->inspect_memory(host_physical_memory());
     xbox_host_renderer->inspecting.store(open, std::memory_order_relaxed);
     if (!open) {
         if (xbox_inspector && !xbox_inspector->frames.empty()) {
@@ -567,7 +573,7 @@ void imgui_emusyne_app::render_xbox_inspector() {
                 captured.push_back(s.shown.get());
                 std::string capture_error;
                 saved &= NVxx_inspector::save(captured, (base.string() + ".nvxf").c_str(), capture_error,
-                                              plan.seeds ? *plan.seeds : std::vector<NVxx_inspect_seed>{});
+                                              plan.seeds ? *plan.seeds : no_seeds);
                 s.dump_message = saved ? "Saved " + base.string() + ".txt and .nvxf"
                                        : "Could not save " + base.string() + (capture_error.empty() ? "" : ": " + capture_error);
                 std::fprintf(stderr, "[xbox-inspector] %s\n", s.dump_message.c_str());

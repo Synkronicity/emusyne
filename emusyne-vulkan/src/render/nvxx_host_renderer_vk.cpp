@@ -1553,21 +1553,43 @@ void NVxx_host_renderer::inspect_close(NVxx::core &gpu) {
     }
     if (!wanted.empty()) {
         frame->end_state = std::make_shared<std::vector<NVxx_inspect_seed>>();
-        frame->end_job = worker.run([state = frame->end_state, wanted](NVxx_renderer &renderer) {
+        frame->end_state_bytes = std::make_shared<std::atomic<u64>>(0);
+        frame->end_job = worker.run([state = frame->end_state, bytes = frame->end_state_bytes, wanted](NVxx_renderer &renderer) {
+            u64 read = 0;
             for (const u32 offset : wanted) {
                 NVxx_inspect_seed seed;
-                if (renderer.read_latest_target(offset, seed.target, seed.pixels)) state->push_back(std::move(seed));
+                if (!renderer.read_latest_target(offset, seed.target, seed.pixels)) continue;
+                read += sizeof seed + seed.pixels.size() * sizeof seed.pixels[0];
+                state->push_back(std::move(seed));
             }
+            bytes->store(read, std::memory_order_relaxed);
         });
     }
     std::lock_guard guard(inspect_lock);
     inspect_kept_bytes += frame->bytes;
     inspect_kept.push_back(std::move(frame));
-    while (inspect_kept.size() > 1 && (inspect_kept_bytes > inspect_ceiling ||
-                                       (inspect_kept.size() > inspect_frames_kept && inspect_kept_bytes > inspect_budget))) {
+    // The targets read for a replay count too, once the render thread has read them.
+    const auto snapshots = [](const NVxx_inspect_frame &kept) {
+        return kept.end_state_bytes ? kept.end_state_bytes->load(std::memory_order_relaxed) : 0;
+    };
+    u64 held = inspect_kept_bytes;
+    for (const auto &kept : inspect_kept) held += snapshots(*kept);
+    while (inspect_kept.size() > 1 &&
+           (held > inspect_ceiling || (inspect_kept.size() > inspect_frames_kept && held > inspect_budget))) {
+        held -= std::min(held, inspect_kept.front()->bytes + snapshots(*inspect_kept.front()));
         inspect_kept_bytes -= inspect_kept.front()->bytes;
         inspect_kept.pop_front();
     }
+}
+
+void NVxx_host_renderer::inspect_memory(u64 physical) {
+    // 4 GiB of history with 32 GB of memory, 1 GiB with 16 GB (or not told), 512 MiB with less; past
+    // inspect_frames_kept frames 1 GiB at most.
+    constexpr u64 gib = 1ull << 30;
+    const u64 ceiling = physical >= 30 * gib ? 4 * gib : physical >= 15 * gib || !physical ? gib : gib / 2;
+    std::lock_guard guard(inspect_lock);
+    inspect_ceiling = ceiling;
+    inspect_budget = std::min(gib, ceiling);
 }
 
 std::vector<std::shared_ptr<const NVxx_inspect_frame>> NVxx_host_renderer::inspect_frames() {

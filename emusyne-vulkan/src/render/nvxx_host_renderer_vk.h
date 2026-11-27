@@ -54,7 +54,10 @@ struct NVxx_host_renderer {
     void *observe_context{};
     std::atomic<bool> inspecting{false};
     static constexpr size_t inspect_frames_kept = 60;
-    static constexpr u64 inspect_budget = 1ull << 30, inspect_ceiling = 4ull << 30;
+    // Up to inspect_frames_kept frames within inspect_ceiling, older ones beyond that down to inspect_budget.
+    // inspect_memory sizes them by the machine's memory.
+    u64 inspect_budget{1ull << 30}, inspect_ceiling{1ull << 30};
+    void inspect_memory(u64 physical);
     static constexpr u64 inspect_unflipped = 30;
     static constexpr u64 inspect_end_frames = 8;
     std::vector<std::shared_ptr<const NVxx_inspect_frame>> inspect_frames();

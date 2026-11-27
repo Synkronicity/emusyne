@@ -2,6 +2,7 @@
 
 #ifdef JSM_VULKAN
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,6 +32,8 @@ struct NVxx_inspect_frame {
     NVxx::scanout_geometry scanned{};
     u64 bytes{};
     std::shared_ptr<std::vector<NVxx_inspect_seed>> end_state;
+    // The bytes of end_state, set by the render thread once it has read the targets.
+    std::shared_ptr<std::atomic<u64>> end_state_bytes;
     u64 end_job{};
     [[nodiscard]] u64 last_job() const {
         return std::max(end_job, batches.empty() ? static_cast<u64>(0) : batches.back().job);
