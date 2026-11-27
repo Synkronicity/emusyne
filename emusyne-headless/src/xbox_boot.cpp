@@ -749,6 +749,9 @@ bool pci_test(XBOX::core &b) {
     if (b.read_io(0xcfc, 4) != 0xffffffff || b.read_io(0xcff, 1) != 0xff || b.stopped.valid) return false;
     select(0x80000810);
     if (b.read_io(0xcfc, 4) != 0x9201) return false;
+    // 84h shows the power management base too, as a later console reads it.
+    select(0x80000884);
+    if (b.read_io(0xcfc, 4) != 0x9201 || b.stopped.valid) return false;
     b.reset();
     select(0x8000088c);
     (void)b.read_io(0xcfc, 4);

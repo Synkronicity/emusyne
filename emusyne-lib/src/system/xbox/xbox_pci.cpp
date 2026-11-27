@@ -92,7 +92,9 @@ bool core::pci_read(u8 offset, u32 &value, u32 mask) {
         case 0x04: value = lpc_command; return true;
         case 0x08: value = 0x060100b2; return true;
         case 0x0c: value = 0x00800000; return true;
-        case 0x10: value = lpc_bar; return true;
+        // The power management block's base, 8000h: BAR0, a 256-byte I/O BAR here, as the 1.0 MCPX's BIOS sets it. A
+        // later console (kernel 5838) reads the base at 84h and reads 10h as 0, so 84h shows it too.
+        case 0x10: case 0x84: value = lpc_bar; return true;
         // No other BAR or expansion ROM on this function.
         case 0x14: case 0x18: case 0x1c: case 0x20: case 0x24:
         case 0x28: case 0x2c: case 0x30: case 0x38: case 0x3c:
@@ -235,7 +237,7 @@ bool core::pci_write(u8 offset, u32 value, u32 mask) {
             if (value & mask & 0xffff0000) return false;
             lpc_command = (lpc_command & ~mask) | (value & mask & 0x000f);
             return true;
-        case 0x10:
+        case 0x10: case 0x84:
             lpc_bar = (((lpc_bar & ~mask) | (value & mask)) & 0xffffff00) | 1;
             return true;
         case 0x00: case 0x08: // read-only identity/class
