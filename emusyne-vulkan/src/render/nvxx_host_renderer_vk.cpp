@@ -915,9 +915,10 @@ bool NVxx_host_renderer::cleared_before_use(NVxx::core &gpu, const std::vector<N
 bool NVxx_host_renderer::blit_source(NVxx::core &gpu, u32 offset, u32 pitch, u32 bytes, u32 width, u32 height,
                                      u32 &format) {
     if (!ready || !width || !height) return false;
+    // A 2D surface's pixels are colors: a B8 or G8B8 target's bytes are blitted from memory.
     const auto fits = [&](const NVxx::graphics::surface_t &state, u32 image_width, u32 image_height) {
         return state.type == 1 && state.pitch == pitch && NVxx::surface_bytes(state.format) == bytes &&
-               image_width >= width && image_height >= height;
+               !NVxx::narrow_target(state.format) && image_width >= width && image_height >= height;
     };
     const u64 base = gpu.port.backing_address(gpu.port.context, offset);
     const u64 end = base + static_cast<u64>(height - 1) * pitch + static_cast<u64>(width) * bytes;
@@ -1083,10 +1084,12 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
     if (!scanned.width || !scanned.height || (bytes != 2 && bytes != 4) || scanned.pitch < scanned.width * bytes)
         return true;
     const u8 *const memory = gpu.port.memory(gpu.port.context);
+    // The CRTC scans out 16- and 32-bit colors: memory a B8 or G8B8 target drew into shows as those.
     const target_key *shown = nullptr;
     target_record *record = nullptr;
     for (auto &[key, candidate] : targets)
         if (key.color == scanned.start && key.pitch == scanned.pitch && NVxx::surface_bytes(key.format) == bytes &&
+            !NVxx::narrow_target(key.format) &&
             candidate.serial && candidate.width >= scanned.width && candidate.height >= scanned.height &&
             (!record || candidate.serial > record->serial)) {
             shown = &key;
@@ -1109,7 +1112,8 @@ bool NVxx_host_renderer::seal_frame(NVxx::core &gpu, const NVxx::scanout_geometr
             const i64 row = offset >= 0 ? offset / pitch : -((pitch - 1 - offset) / pitch);
             const i64 column = offset - row * pitch;
             if (candidate.state.type == 2 || key.pitch != scanned.pitch || NVxx::surface_bytes(key.format) != bytes ||
-                column % bytes || column + static_cast<i64>(candidate.width) * bytes > pitch ||
+                NVxx::narrow_target(key.format) || column % bytes ||
+                column + static_cast<i64>(candidate.width) * bytes > pitch ||
                 over.size() == NVxx::display_frame::max_layers ||
                 (!candidate.pending && !candidate.holds(memory, gpu.memory_size, "target over the scan"))) {
                 layered = false;

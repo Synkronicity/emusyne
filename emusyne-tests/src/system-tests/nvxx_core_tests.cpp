@@ -1654,6 +1654,97 @@ void clear_colours() {
             "clear", "X8R8G8B8 is opaque");
 }
 
+// B8 (9) and G8B8 (0Ah) targets: one byte a pixel, blue, and two, blue then green. The texture formats that read
+// those bytes as channels of their own read the target's image through a view taking what memory gives them; any
+// other format reads memory. A color mask or clear that writes none of the stored channels leaves the target alone.
+void narrow_targets(const NVxx::chip &model) {
+    require(NVxx::surface_bytes(9) == 1 && NVxx::surface_bytes(0x10a) == 2 && NVxx::surface_bytes(0x128) == 4 &&
+                NVxx::surface_bytes(0x103) == 2 && !NVxx::surface_bytes(11),
+            model.name, "B8 is one byte a pixel, G8B8 two");
+    require(NVxx::texture_reads_target(0x00, 9) && NVxx::texture_reads_target(0x13, 9) &&
+                !NVxx::texture_reads_target(0x06, 9) && !NVxx::texture_reads_target(0x0b, 9) &&
+                !NVxx::texture_reads_target(0x28, 9),
+            model.name, "Y8 reads a B8 target's image, other formats its memory");
+    require(NVxx::texture_reads_target(0x28, 10) && NVxx::texture_reads_target(0x17, 10) &&
+                !NVxx::texture_reads_target(0x05, 10) && !NVxx::texture_reads_target(0x02, 10) &&
+                !NVxx::texture_reads_target(0x32, 10),
+            model.name, "G8B8 reads a G8B8 target's image, the 16-bit color formats and Y16 its memory");
+    require(NVxx::texture_reads_target(0x05, 3) && NVxx::texture_reads_target(0x1c, 1) &&
+                !NVxx::texture_reads_target(0x28, 3) && NVxx::texture_reads_target(0x06, 8) &&
+                !NVxx::texture_reads_target(0x2e, 8) && !NVxx::texture_reads_target(0x00, 8),
+            model.name, "16- and 32-bit targets read as before");
+    // Each view takes from the image (red and alpha past what the target stores, then green, blue) what memory decodes.
+    for (const u32 surface : {9u, 10u})
+        for (u32 color = 0; color < 0x42; ++color) {
+            u8 channel_of[4];
+            if (!NVxx::narrow_target_view(color, surface, channel_of)) continue;
+            const u8 image[4]{0x11, static_cast<u8>(surface == 9 ? 0x99 : 0xc3), 0x5a, 0x77};
+            const u8 memory[2]{0x5a, 0xc3};
+            u8 out[4];
+            const bool linear = NVxx::linear_format(color);
+            require(NVxx::texel_bytes(color) == NVxx::surface_bytes(surface) &&
+                        NVxx::decode_texels(color, linear, linear ? 2 : 0, memory, 1, 1, nullptr, 0, out),
+                    model.name, "a format reading a B8 or G8B8 target's image takes its bytes");
+            for (u32 c = 0; c < 4; ++c)
+                require(out[c] == (channel_of[c] < 4 ? image[channel_of[c]] : 255), model.name,
+                        "the view of a B8 or G8B8 target reads what memory does");
+        }
+    float rgba[4];
+    NVxx::clear_color_rgba(9, 0x123456a5u, rgba);
+    require(rgba[2] == 165.f / 255.f, model.name, "B8 clears blue to COLOR_CLEAR_VALUE bits 7:0");
+    NVxx::clear_color_rgba(10, 0x1234c35au, rgba);
+    require(rgba[1] == 195.f / 255.f && rgba[2] == 90.f / 255.f, model.name, "G8B8 clears green to bits 15:8");
+
+    board b(model, 0x800000);
+    b.instance32(0x600, 0x0000303d);
+    b.instance32(0x604, 0x007fffff);
+    b.instance32(0x608, 0x00100003);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    b.gpu.pgraph.context_dma[7] = 0x600;
+    b.gpu.host.capture_render_commands = true;
+    // A 64x64 pitch-linear target at 100000h, rows 256 bytes apart.
+    const u64 begin = 0x100000, end = begin + 63 * 256 + 64;
+    for (auto [method, parameter] : std::initializer_list<std::pair<u32, u32>>{
+             {0x0210, 0x100000}, {0x020c, 256}, {0x0200, 64u << 16}, {0x0204, 64u << 16}, {0x0208, 0x109},
+             {0x1720, 0x1000}, {0x1760, 2 | 3 << 4 | 12 << 8}})
+        b.gpu.pgraph_method(0, method, parameter);
+    const auto draws = [&](u32 mask) {
+        b.gpu.host.render_commands.clear();
+        b.gpu.pgraph_method(0, 0x0358, mask);
+        b.gpu.pgraph_method(0, 0x17fc, 5);
+        for (u32 index : {0u, 1u, 2u}) b.gpu.pgraph_method(0, 0x1808, index);
+        b.gpu.pgraph_method(0, 0x17fc, 0);
+        const auto *d = b.gpu.host.render_commands.size() == 1
+                            ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0]) : nullptr;
+        require(d != nullptr, model.name, "a draw into a B8 target recorded");
+        return d && b.gpu.host.recorded_writes.touches(begin, end) && NVxx::writes_colour(b.gpu.host.render_commands[0]);
+    };
+    require(!draws(0x00010000) && b.gpu.pgraph.render_state.color_mask == 0, model.name,
+            "a red-only draw leaves a B8 target's bytes alone");
+    require(draws(0x01010101) && b.gpu.pgraph.render_state.color_mask == 0x01, model.name,
+            "a draw writing blue writes a B8 target's bytes, under the blue mask alone");
+    b.gpu.pgraph_method(0, 0x0208, 0x128);
+    require(b.gpu.pgraph.render_state.color_mask == 0x01010101 && b.gpu.pgraph.color_mask_written == 0x01010101,
+            model.name, "an A8R8G8B8 target takes the mask as written");
+    b.gpu.pgraph_method(0, 0x0208, 0x10a);
+    require(b.gpu.pgraph.render_state.color_mask == 0x0101, model.name, "G8B8 keeps blue and green");
+    const auto clears = [&](u32 format, u32 flags) {
+        b.gpu.host.render_commands.clear();
+        b.gpu.pgraph_method(0, 0x0208, format);
+        b.gpu.pgraph_method(0, 0x1d94, flags);
+        const auto *c = b.gpu.host.render_commands.size() == 1
+                            ? std::get_if<NVxx::graphics::clear_capture_t>(&b.gpu.host.render_commands[0]) : nullptr;
+        require(c != nullptr, model.name, "a clear recorded");
+        const u32 recorded = c ? c->surface_state.clear_flags : 0;
+        return b.gpu.host.recorded_writes.touches(begin, end) ? recorded : recorded | 0x100;
+    };
+    require(clears(0x109, 0x13) == 0x103 && clears(0x109, 0x41) == 0xf1, model.name,
+            "a B8 target's byte is cleared by blue alone, which clears it whole");
+    require(clears(0x10a, 0x20) == 0x20 && clears(0x10a, 0x70) == 0xf0 && clears(0x10a, 0x80) == 0x100, model.name,
+            "a G8B8 target's bytes are cleared by blue and green");
+    require(clears(0x108, 0x10) == 0x10, model.name, "an A8R8G8B8 target's clear is as written");
+}
+
 // The Xbox's display buffer holds X8R8G8B8 words; what jsm_present hands a frontend, and the GUI's
 // screenshot through scanout_rgba, is RGBA with red in the low byte, opaque, from the buffer the
 // machine finished last, and black past the scan's width. The frame is the scanout's size, its rows
@@ -1804,6 +1895,8 @@ int main() {
     floating_depths(NVxx::nv2a);
     floating_depths(NVxx::nv20(0x00016183));
     clear_colours();
+    narrow_targets(NVxx::nv2a);
+    narrow_targets(NVxx::nv20(0x00016183));
     xbox_present_rgba();
     object_context();
     fixed_function();

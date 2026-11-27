@@ -432,6 +432,30 @@ static VkComponentMapping byte_order_mapping(const u8 (&byte_of)[4], const VkCom
     return {take(byte_of[0]), take(byte_of[1]), take(byte_of[2]), take(byte_of[3])};
 }
 
+static constexpr VkComponentSwizzle image_channels[4]{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                                                      VK_COMPONENT_SWIZZLE_A};
+
+// Which of the views of a copy of a 32-bit, B8 or G8B8 target's image a texture format reads it through (0 the image
+// as it is), and with a mapping, the channels that view takes. A 16-bit target's copy is read as it is.
+static u32 copy_view_of(u32 surface_format, u32 color, VkComponentMapping *mapping = nullptr) {
+    static constexpr VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
+                                                      VK_COMPONENT_SWIZZLE_A};
+    u8 channel_of[4];
+    switch (surface_format & 0xf) {
+        case 4: case 5: case 6: case 7: case 8: {
+            if (!NVxx::texel_byte_order(color, channel_of)) return 0;
+            if (mapping) *mapping = byte_order_mapping(channel_of, argb_bytes);
+            return NVxx::texel_order_index(channel_of);
+        }
+        case 9: case 10: {
+            const u32 view = NVxx::narrow_target_view(color, surface_format, channel_of);
+            if (view && mapping) *mapping = byte_order_mapping(channel_of, image_channels);
+            return view;
+        }
+        default: return 0;
+    }
+}
+
 VkImageView NVxx_renderer::zeta_colour_view(depth_target &depth, u32 color) {
     u8 byte_of[4];
     if (!depth.colour || !NVxx::texel_byte_order(color, byte_of)) return VK_NULL_HANDLE;
@@ -447,17 +471,30 @@ VkImageView NVxx_renderer::zeta_colour_view(depth_target &depth, u32 color) {
 // A 32-bit target's pixels are A8R8G8B8 words in memory: blue in byte 0, green, red, then alpha.
 VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) {
     u8 byte_of[4];
-    if (NVxx::surface_bytes(surface.format) == 2) {
-        // A 16-bit target stores no alpha, its image the draw's: R5G6B5 and X1R5G5B5 read 1, A1R5G5B5 the bit the
-        // target writes in its place, 0 for X1R5G5B5_Z1R5G5B5 (1) and 1 for X1R5G5B5_O1R5G5B5 (2).
-        const bool zero = (color == 0x02 || color == 0x10) && (surface.format & 0xf) == 1;
-        VkImageView &view = surface.color_order_views[zero ? 2 : 1];
-        if (!view)
-            view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM,
-                                      {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
-                                       zero ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_ONE},
-                                      eye_layers());
-        return view;
+    switch (surface.format & 0xf) {
+        case 1: case 2: case 3: {
+            // A 16-bit target stores no alpha, its image the draw's: R5G6B5 and X1R5G5B5 read 1, A1R5G5B5 the bit the
+            // target writes in its place, 0 for X1R5G5B5_Z1R5G5B5 (1) and 1 for X1R5G5B5_O1R5G5B5 (2).
+            const bool zero = (color == 0x02 || color == 0x10) && (surface.format & 0xf) == 1;
+            VkImageView &view = surface.color_order_views[zero ? 2 : 1];
+            if (!view)
+                view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM,
+                                          {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                                           zero ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_ONE},
+                                          eye_layers());
+            return view;
+        }
+        case 9: case 10: {
+            // A B8 or G8B8 target's bytes are its image's blue and green: Y8 over B8 reads (B, B, B, 1).
+            const u32 slot = NVxx::narrow_target_view(color, surface.format, byte_of);
+            if (!slot) return surface.color_sample_view;
+            VkImageView &view = surface.color_order_views[slot];
+            if (!view)
+                view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM,
+                                          byte_order_mapping(byte_of, image_channels), eye_layers());
+            return view;
+        }
+        default: break;
     }
     if (NVxx::surface_bytes(surface.format) != 4 || !NVxx::texel_byte_order(color, byte_of)) return surface.color_sample_view;
     const u32 order = NVxx::texel_order_index(byte_of);
@@ -477,10 +514,11 @@ VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) 
 // draws into reads its contents before the draw, as the card's texture unit reads memory.
 VkImageView NVxx_renderer::sample_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 color,
                                             bool signed_channels) {
-    if (!surface.color || (signed_channels && NVxx::surface_bytes(surface.format) != 4)) return VK_NULL_HANDLE;
-    u8 byte_of[4];
-    const u32 order = NVxx::surface_bytes(surface.format) == 4 && NVxx::texel_byte_order(color, byte_of)
-                          ? NVxx::texel_order_index(byte_of) : 0;
+    // A 32-bit target's bytes, and a B8 or G8B8 target's, are its image's channels: read as signed they are memory's.
+    if (!surface.color ||
+        (signed_channels && NVxx::surface_bytes(surface.format) != 4 && !NVxx::narrow_target(surface.format)))
+        return VK_NULL_HANDLE;
+    const u32 order = copy_view_of(surface.format, color);
     if (!surface.copy) {
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -518,10 +556,10 @@ VkImageView NVxx_renderer::sample_copy_view(VkCommandBuffer command, gpu_surface
     }
     VkImageView &view = (signed_channels ? surface.copy_signed_views : surface.copy_views)[order];
     if (view) return view;
-    static constexpr VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
-                                                      VK_COMPONENT_SWIZZLE_A};
+    VkComponentMapping mapping{};
+    copy_view_of(surface.format, color, &mapping);
     view = make_swizzled_view(surface.copy, signed_channels ? VK_FORMAT_R8G8B8A8_SNORM : VK_FORMAT_R8G8B8A8_UNORM,
-                              order ? byte_order_mapping(byte_of, argb_bytes) : VkComponentMapping{});
+                              order ? mapping : VkComponentMapping{});
     return view;
 }
 
@@ -598,15 +636,12 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
             image_barrier(command, surface.color, VK_IMAGE_ASPECT_COLOR_BIT, surface.color_layout, was);
         found->copied = surface.drawn;
     }
-    u8 byte_of[4];
-    const u32 order = NVxx::surface_bytes(surface.format) == 4 && NVxx::texel_byte_order(color, byte_of)
-                          ? NVxx::texel_order_index(byte_of) : 0;
+    const u32 order = copy_view_of(surface.format, color);
     VkImageView &view = found->views[order];
     if (view) return view;
-    static constexpr VkComponentSwizzle argb_bytes[4]{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
-                                                      VK_COMPONENT_SWIZZLE_A};
-    view = make_swizzled_view(found->image, VK_FORMAT_R8G8B8A8_UNORM,
-                              order ? byte_order_mapping(byte_of, argb_bytes) : VkComponentMapping{});
+    VkComponentMapping mapping{};
+    copy_view_of(surface.format, color, &mapping);
+    view = make_swizzled_view(found->image, VK_FORMAT_R8G8B8A8_UNORM, order ? mapping : VkComponentMapping{});
     return view;
 }
 

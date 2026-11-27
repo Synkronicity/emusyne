@@ -120,15 +120,53 @@ inline u32 scanout_rgba(u32 x8r8g8b8) {
 }
 
 // Bytes per pixel of the colour surfaces by SET_SURFACE_FORMAT bits 3:0: X1R5G5B5 (1, 2),
-// R5G6B5 (3), the 8:8:8 formats with an X or X1A7 byte (4-7) and A8R8G8B8 (8).
+// R5G6B5 (3), the 8:8:8 formats with an X or X1A7 byte (4-7), A8R8G8B8 (8), B8 (9) and G8B8 (0Ah).
 inline u32 surface_bytes(u32 format) {
     const u32 color = format & 0xf;
-    return color >= 1 && color <= 3 ? 2 : color >= 4 && color <= 8 ? 4 : 0;
+    return color >= 1 && color <= 3 ? 2 : color >= 4 && color <= 8 ? 4 : color == 9 ? 1 : color == 10 ? 2 : 0;
+}
+
+// B8 (9) and G8B8 (0Ah) targets store some of the color channels: B8 its blue in its one byte, G8B8 blue in byte 0
+// and green in byte 1. Their images hold those channels where every target's does.
+inline bool narrow_target(u32 format) {
+    const u32 color = format & 0xf;
+    return color == 9 || color == 10;
+}
+
+// The texture formats that read a B8 or G8B8 target's bytes as channels of their own read its image: over B8, Y8
+// (00h, 13h) the byte as luminance, alpha 1, AY8 (01h, 1Bh) as luminance and alpha, A8 (19h, 1Fh) as alpha over
+// white; over G8B8, G8B8 (17h, 28h) blue in red and blue and green in green and alpha, R8B8 (29h, swizzled) green in
+// red and alpha and blue in green and blue, A8Y8 (1Ah, 20h) blue as luminance and green as alpha. channel_of names
+// the image channel each of the texel's red, green, blue and alpha takes (1 green, 2 blue, 4 one). The result is
+// which of the target's views that is, 1 to 3; 0 for any other format, which reads the target's memory.
+inline u32 narrow_target_view(u32 texture_color, u32 surface_format, u8 (&channel_of)[4]) {
+    const auto take = [&](u8 r, u8 g, u8 b, u8 a, u32 view) {
+        channel_of[0] = r;
+        channel_of[1] = g;
+        channel_of[2] = b;
+        channel_of[3] = a;
+        return view;
+    };
+    if ((surface_format & 0xf) == 9) switch (texture_color) {
+            case 0x00: case 0x13: return take(2, 2, 2, 4, 1);
+            case 0x01: case 0x1b: return take(2, 2, 2, 2, 2);
+            case 0x19: case 0x1f: return take(4, 4, 4, 2, 3);
+            default: return 0;
+        }
+    if ((surface_format & 0xf) == 10) switch (texture_color) {
+            case 0x17: case 0x28: return take(2, 1, 2, 1, 1);
+            case 0x29: return take(1, 2, 2, 1, 2);
+            case 0x1a: case 0x20: return take(2, 2, 2, 1, 3);
+            default: return 0;
+        }
+    return 0;
 }
 
 // COLOR_CLEAR_VALUE is a pixel in the surface's colour format: X1R5G5B5 (1, 2) and R5G6B5 (3)
 // in its low 16 bits, the 8:8:8 formats in its low 24 with seven bits of alpha above them for
-// X1A7R8G8B8 (6, 7) and eight for A8R8G8B8 (8). A format without alpha clears it opaque.
+// X1A7R8G8B8 (6, 7) and eight for A8R8G8B8 (8). A format without alpha clears it opaque. B8 (9)
+// takes its blue from bits 7:0 and G8B8 (0Ah) its green from bits 15:8 as well, where the 8:8:8
+// formats have them.
 inline void clear_color_rgba(u32 surface_format, u32 value, f32 rgba[4]) {
     const u32 color = surface_format & 0xf;
     if (color == 1 || color == 2 || color == 3) {
@@ -148,17 +186,21 @@ inline void clear_color_rgba(u32 surface_format, u32 value, f32 rgba[4]) {
 
 // texture colour format: TEX_FORMAT bits 15:8
 inline bool texture_reads_target(u32 texture_color, u32 surface_format) {
-    const u32 bytes = surface_bytes(surface_format);
-    if (!bytes || block_bytes(texture_color) || texture_color == 0x0b ||
-        (texture_color >= 0x2a && texture_color <= 0x31))
-        return false;
-    // A 16-bit target's image holds its colors, not its bits: only its own layout reads it, R5G6B5 (5, 11h) over
-    // R5G6B5 and A1R5G5B5 (2, 10h) or X1R5G5B5 (3, 1Ch) over X1R5G5B5. Another 16-bit format reads its memory.
-    if (bytes == 2)
-        return (surface_format & 0xf) == 3 ? texture_color == 0x05 || texture_color == 0x11
-                                           : texture_color == 0x02 || texture_color == 0x10 || texture_color == 0x03 ||
-                                                 texture_color == 0x1c;
-    return texel_bytes(texture_color) == bytes;
+    switch (surface_format & 0xf) {
+        // A 16-bit target's image holds its colors, not its bits: only its own layout reads it, R5G6B5 (5, 11h) over
+        // R5G6B5 and A1R5G5B5 (2, 10h) or X1R5G5B5 (3, 1Ch) over X1R5G5B5. Another 16-bit format reads its memory.
+        case 1: case 2:
+            return texture_color == 0x02 || texture_color == 0x10 || texture_color == 0x03 || texture_color == 0x1c;
+        case 3: return texture_color == 0x05 || texture_color == 0x11;
+        // A 32-bit target: any 32-bit color format, not the X8_Y24 depth ones (2Eh, 2Fh).
+        case 4: case 5: case 6: case 7: case 8:
+            return texel_bytes(texture_color) == 4 && texture_color != 0x2e && texture_color != 0x2f;
+        case 9: case 10: {
+            u8 channel_of[4];
+            return narrow_target_view(texture_color, surface_format, channel_of) != 0;
+        }
+        default: return false;
+    }
 }
 
 // SET_SURFACE_FORMAT bits 15:12 multisample a target: 1 (CENTER_CORNER_2) takes two samples a pixel

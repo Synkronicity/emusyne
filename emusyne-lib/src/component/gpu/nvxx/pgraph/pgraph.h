@@ -75,6 +75,9 @@ struct graphics {
         // SET_POLY_SMOOTH_ENABLE (324h): a face's coverage of each pixel scales its alpha.
         u32 poly_smooth{};
     } render_state;
+    // SET_COLOR_MASK (358h) as written. The render state's mask keeps the channels the target's format stores
+    // (stored_color_mask), set again with the format, so a draw writing none of them leaves the target alone.
+    u32 color_mask_written{0xffffffffu};
     // SET_BLEND_COLOR (34Ch): the constant the CONSTANT_COLOR and CONSTANT_ALPHA blend factors take,
     // A8R8G8B8. SET_POLYGON_OFFSET_SCALE_FACTOR and _BIAS (384h, 388h): the polygon offset, a factor of
     // the face's depth slope plus a bias in units of the depth buffer, as floats. SET_CLIP_MIN and
@@ -318,7 +321,7 @@ struct graphics {
     X(transform_program) X(transform_program_load) X(transform_constants) X(transform_constant_load) \
     X(transform_execution_mode) X(transform_program_start) X(vertex_state_v0) \
     X(vertex_arrays) X(primitive_mode) X(texture_stages) \
-    X(render_state) X(fixed_function) X(comb_color_icw) X(comb_color_ocw) X(comb_alpha_icw) \
+    X(render_state) X(color_mask_written) X(fixed_function) X(comb_color_icw) X(comb_color_ocw) X(comb_alpha_icw) \
     X(comb_alpha_ocw) X(comb_factor0) X(comb_factor1) X(comb_control) X(comb_spec_fog0) \
     X(comb_spec_fog1) X(comb_spec_fog_factor0) X(comb_spec_fog_factor1) X(shader_stage_program) \
     X(other_stage_input) X(shadow_depth_func) X(dot_rgbmapping) X(shader_clip_plane_mode) X(eye_vector) \
@@ -346,6 +349,23 @@ void decode_record(const graphics::draw_capture_t &draw, const raw_layout &layou
                    std::array<std::array<f32, 4>, 16> &attributes);
 inline const graphics::surface_t &command_surface(const graphics::render_command &command) {
     return std::visit([](const auto &c) -> const graphics::surface_t & { return c.surface_state; }, command);
+}
+
+// The color channels a target's format (SET_SURFACE_FORMAT bits 3:0) stores, as SET_COLOR_MASK has them (blue bit
+// 0, green 8, red 16, alpha 24): B8 (9) its blue alone, G8B8 (0Ah) blue and green, every other format all four.
+inline u32 stored_color_mask(u32 surface_format) {
+    const u32 color = surface_format & 0xf;
+    return color == 9 ? 0x000000ffu : color == 10 ? 0x0000ffffu : 0xffffffffu;
+}
+
+// CLEAR_SURFACE's color bits (red 4, green 5, blue 6, alpha 7) as they reach a target's bytes: B8 (9) clears its one
+// byte with blue and keeps it for the others, G8B8 (0Ah) its blue and green bytes. A clear of every channel a target
+// stores clears its whole pixel, as all four do any other target's.
+inline u32 stored_clear_flags(u32 surface_format, u32 flags) {
+    const u32 color = surface_format & 0xf;
+    if (color != 9 && color != 10) return flags;
+    const u32 stored = flags & (color == 9 ? 0x40u : 0x60u);
+    return (flags & ~0xf0u) | (stored == (color == 9 ? 0x40u : 0x60u) ? 0xf0u : stored);
 }
 
 inline bool writes_colour(const graphics::render_command &command) {

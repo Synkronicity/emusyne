@@ -61,7 +61,10 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
             case 0x0348: render_state.blend_dfactor = parameter; return method_outcome::applied;
             case 0x0350: render_state.blend_equation = parameter; return method_outcome::applied;
             case 0x0354: render_state.depth_func = parameter; return method_outcome::applied;
-            case 0x0358: render_state.color_mask = parameter; return method_outcome::applied;
+            case 0x0358:
+                pgraph.color_mask_written = parameter;
+                render_state.color_mask = parameter & stored_color_mask(pgraph.surface.format);
+                return method_outcome::applied;
             case 0x035c: render_state.depth_mask = parameter; return method_outcome::applied;
             case 0x0360: render_state.stencil_write_mask = parameter & 0xff; return method_outcome::applied;
             case 0x0364: render_state.stencil_func = parameter & 7; return method_outcome::applied;
@@ -99,7 +102,11 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
         switch (method) {
             case 0x0200: surface.clip_x = parameter & 0xffff; surface.clip_w = parameter >> 16; break;
             case 0x0204: surface.clip_y = parameter & 0xffff; surface.clip_h = parameter >> 16; break;
-            case 0x0208: surface.format = (parameter & ~graphics::float_zeta) | (surface.format & graphics::float_zeta); surface.type = (parameter >> 8) & 0xf; break;
+            case 0x0208:
+                surface.format = (parameter & ~graphics::float_zeta) | (surface.format & graphics::float_zeta);
+                surface.type = (parameter >> 8) & 0xf;
+                pgraph.render_state.color_mask = pgraph.color_mask_written & stored_color_mask(surface.format);
+                break;
             case 0x020c:
                 surface.pitch = parameter & 0xffff;
                 surface.zeta_pitch = parameter >> 16;
@@ -204,8 +211,9 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                 surface.clear_flags = parameter;
                 if (host.capture_render_commands) {
                     graphics::clear_capture_t clear{surface};
+                    clear.surface_state.clear_flags = stored_clear_flags(surface.format, parameter);
                     resolve_surface_addresses(clear.surface_state);
-                    note_recorded(clear.surface_state, (parameter & 0xf0) != 0, nullptr, 0, true);
+                    note_recorded(clear.surface_state, (clear.surface_state.clear_flags & 0xf0) != 0, nullptr, 0, true);
                     host.render_commands.emplace_back(clear);
                 }
                 break;

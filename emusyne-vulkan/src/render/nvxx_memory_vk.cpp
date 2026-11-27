@@ -70,8 +70,9 @@ void NVxx_renderer::record_readbacks(NVxx::render_batch &batch, VkCommandBuffer 
 }
 
 // Pitch-linear colour surfaces by SET_SURFACE_FORMAT bits 3:0: X1R5G5B5 (1, 2), R5G6B5 (3), the
-// 8:8:8 formats with an X or X1A7 byte (4-7) and A8R8G8B8 (8). Odd-numbered X formats keep the
-// spare bits at one, even ones at zero. Targets hold R in the low byte.
+// 8:8:8 formats with an X or X1A7 byte (4-7), A8R8G8B8 (8), B8 (9: blue) and G8B8 (0Ah: blue in the
+// low byte, green in the high). Odd-numbered X formats keep the spare bits at one, even ones at zero.
+// Targets hold R in the low byte.
 u32 NVxx_renderer::surface_pixel_bytes(u32 format) { return NVxx::surface_bytes(format); }
 namespace {
 u32 expand5(u32 v) { return (v << 3) | (v >> 2); }
@@ -353,8 +354,11 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
             const gpu_surface *held = find_surface(source.state);
             const gpu_surface *read = held ? latest_alias(const_cast<gpu_surface *>(held)) : nullptr;
             if (!read || !read->color) return false;
+            // B8 and G8B8 targets compose on the CPU.
             const u32 bytes = surface_pixel_bytes(held->format);
-            if ((bytes != 2 && bytes != 4) || NVxx::surface_bytes(source.state.format) != bytes) return false;
+            if ((bytes != 2 && bytes != 4) || NVxx::narrow_target(held->format) ||
+                NVxx::surface_bytes(source.state.format) != bytes)
+                return false;
             if (((source.base - at) & 3) != 0) return false;
             if (source.state.type == 2 ? bytes == 2 && read->width < 2 : (source.state.pitch & 3) != 0) return false;
         }
@@ -375,7 +379,7 @@ bool NVxx_renderer::compose_overlays(NVxx::render_batch &batch, std::vector<u8> 
         const auto &target = batch.targets[i];
         const u32 bytes = NVxx::surface_bytes(target.state.format);
         if (target.overlays.empty() || target.memory.empty() || (bytes != 2 && bytes != 4) ||
-            !storable(target.overlays, target.memory_base))
+            NVxx::narrow_target(target.state.format) || !storable(target.overlays, target.memory_base))
             continue;
         consumers.push_back({false, i, target.memory_base, &target.memory, &target.overlays});
     }
@@ -861,7 +865,18 @@ void NVxx_renderer::convert_readbacks(readback_set &set) {
         const u32 *const image = static_cast<const u32 *>(copy.mapped);
         NVxx::stored_target stored{copy.state, copy.width, copy.height, copy.bytes, {}, {}};
         stored.rows.resize(count * copy.bytes);
-        if (copy.bytes == 2) {
+        const bool narrow = NVxx::narrow_target(copy.state.format);
+        if (narrow) {
+            // B8 stores the image's blue; G8B8 blue in byte 0 and green in byte 1.
+            u8 *const out = stored.rows.data();
+            if (copy.bytes == 1)
+                for (size_t i = 0; i < count; ++i) out[i] = static_cast<u8>(image[i] >> 16);
+            else
+                for (size_t i = 0; i < count; ++i) {
+                    out[i * 2] = static_cast<u8>(image[i] >> 16);
+                    out[i * 2 + 1] = static_cast<u8>(image[i] >> 8);
+                }
+        } else if (copy.bytes == 2) {
             static const auto levels = [] {
                 std::array<std::array<std::array<u8, 256>, 17>, 2> table{};
                 for (u32 cell = 0; cell < 17; ++cell)
@@ -908,7 +923,8 @@ void NVxx_renderer::convert_readbacks(readback_set &set) {
                 default: convert([](u32 rgba) { return rgba & 0xff000000u; }); break;
             }
         }
-        if (set.full_precision) stored.rgba.assign(image, image + count);
+        // The CRTC scans out no B8 or G8B8 picture.
+        if (set.full_precision && !narrow) stored.rgba.assign(image, image + count);
         stores.push_back(std::move(stored));
         spare_readbacks.push_back(copy);
     }
