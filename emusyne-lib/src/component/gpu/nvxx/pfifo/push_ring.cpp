@@ -119,8 +119,9 @@ void core::guard_ring_lap(u32 put, bool written, u32 last) {
     count -= std::min<u64>(count, completions_retired - retired);
     const bool outer = writing_completions;
     writing_completions = true;
+    // A report not waited for above waits for the renderer: written now, before its count is published, it reads 0.
     for (size_t n = 0; n < count; ++n)
-        if (!completions[n].released) {
+        if (!completions[n].released && completions[n].what != deferred_completion::kind::report) {
             complete(completions[n]);
             completions[n].released = true;
         }
