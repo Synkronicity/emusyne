@@ -396,8 +396,14 @@ struct raw_disc {
             for (u64 off = 0; off < n && !short_of_memory; off += block) {
                 const u64 b = (at + off) / block, m = std::min(block, n - off);
                 if (state[b].load(std::memory_order_relaxed) != in_file) continue;
-                if (all_zero(staging.data() + off, m)) state[b].store(empty, std::memory_order_release);
-                else if (take(b, room)) {
+                if (all_zero(staging.data() + off, m)) {
+                    state[b].store(empty, std::memory_order_release);
+                    continue;
+                }
+                // Taken, filled and marked in one turn: give_back_one, between them, would hand back a block about
+                // to be marked as in memory.
+                const std::lock_guard<std::mutex> hold(pages);
+                if (take(b, room)) {
                     std::memcpy(memory + at + off, staging.data() + off, m);
                     state[b].store(in_memory, std::memory_order_release);
                 } else short_of_memory = true;
