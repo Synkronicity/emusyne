@@ -226,6 +226,35 @@ bool make_disk(const fs::path &path) {
                  "a new disk: " + error);
 }
 
+// A new disk's C: holds the stand-in dashboard as both dashboards a title looks at, each with a certificate
+// version above any dashboard update's, or an Xbox Live title would run its disc's update (Phantasy Star Online).
+void new_disk_dashboards() {
+    std::vector<disk_piece> pieces;
+    std::string error;
+    if (!check(XBOX::new_disk(XBOX::stamps_at(1795000000), pieces, error), "dashboards: a new disk: " + error)) return;
+    fatx::piece_io disk(XBOX::new_disk_bytes);
+    bool written = true;
+    for (const disk_piece &piece : pieces) written = written && disk.write(piece.offset, piece.bytes);
+    fatx::volume c;
+    if (!check(written && c.open_partition(disk, 'C'), "dashboards: C: opens")) return;
+    std::vector<u8> dashboard, online;
+    check(c.read("xboxdash.xbe", dashboard) && c.read("XODASH/xonlinedash.xbe", online) && dashboard == online,
+          "dashboards: xboxdash.xbe and XODASH/xonlinedash.xbe are the same stand-in");
+    const auto u32_at = [&](size_t at) {
+        return at + 4 <= dashboard.size() ? static_cast<u32>(dashboard[at]) | static_cast<u32>(dashboard[at + 1]) << 8 |
+                                                static_cast<u32>(dashboard[at + 2]) << 16 |
+                                                static_cast<u32>(dashboard[at + 3]) << 24
+                                          : 0u;
+    };
+    const u64 version_at = static_cast<u64>(u32_at(0x118)) - u32_at(0x104) + 0xac;
+    check(dashboard.size() == XBOX::stub_dashboard_bytes && u32_at(version_at) == 0x7fffffffu,
+          "dashboards: the certificate version is 7FFFFFFFh");
+    bool rest_same = dashboard.size() == XBOX::stub_dashboard_bytes;
+    for (size_t n = 0; rest_same && n < dashboard.size(); ++n)
+        rest_same = (n >= version_at && n < version_at + 4) || dashboard[n] == XBOX::stub_dashboard[n];
+    check(rest_same, "dashboards: the rest is the embedded stand-in, byte for byte");
+}
+
 void refuses_held_disks(const fs::path &work) {
     const fs::path folder = fresh(work, "held");
     const fs::path disk = folder / "held.qcow2";
@@ -512,6 +541,7 @@ int main(int argc, char **argv) {
     std::error_code ignored;
     fs::create_directories(work, ignored);
     finds_eeproms(work);
+    new_disk_dashboards();
     refuses_held_disks(work);
     imports_for_chosen_eeprom(work, "import", eeprom_with(key_of(5), '5'), key_of(5));
     imports_for_chosen_eeprom(work, "import-1.6", later_eeprom(sealed_1_6_key_7, '7'), key_of(7));

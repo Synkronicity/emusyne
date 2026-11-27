@@ -11,6 +11,27 @@
 namespace XBOX {
 namespace {
 constexpr u64 sector_bytes = 512;
+
+// The stand-in dashboard as the disk holds it: twice, as C:\xboxdash.xbe and as the Xbox Live dashboard
+// C:\XODASH\xonlinedash.xbe. A title's Xbox Live library runs its disc's dashboard update when either
+// one's certificate version is below the update's (Phantasy Star Online's dashupdate.xbe: 10027100h), and
+// the update draws with the console dashboard's fonts, which the stand-in does not have. So both copies
+// carry a version no update's is above, whether a title compares it signed or unsigned.
+std::vector<u8> stand_in_dashboard() {
+    std::vector<u8> image(stub_dashboard, stub_dashboard + stub_dashboard_bytes);
+    const auto u32_at = [&](size_t at) {
+        return static_cast<u32>(image[at]) | static_cast<u32>(image[at + 1]) << 8 |
+               static_cast<u32>(image[at + 2]) << 16 | static_cast<u32>(image[at + 3]) << 24;
+    };
+    // The XBE header: its base address at 104h, its certificate's address at 118h; the certificate's version
+    // at ACh.
+    constexpr u32 newest_version = 0x7fffffff;
+    const u32 base = u32_at(0x104), certificate = u32_at(0x118);
+    const u64 version_at = static_cast<u64>(certificate) - base + 0xac;
+    if (certificate >= base && version_at + 4 <= image.size())
+        for (u32 n = 0; n < 4; ++n) image[version_at + n] = static_cast<u8>(newest_version >> (8 * n));
+    return image;
+}
 }
 
 u32 fatx_time(std::time_t seconds) {
@@ -42,8 +63,11 @@ bool new_disk(const disk_stamps &stamps, std::vector<disk_piece> &pieces, std::s
         options.zeroed = true;
         fatx::volume v;
         ok = fatx::format(disk, p.offset, p.size, options, error) && v.open(disk, p.offset, p.size, fatx::hdd_sector_bytes);
-        if (ok && p.letter == 'C')
-            ok = v.write_file("xboxdash.xbe", {stub_dashboard, static_cast<size_t>(stub_dashboard_bytes)}, stamp);
+        if (ok && p.letter == 'C') {
+            const std::vector<u8> dashboard = stand_in_dashboard();
+            ok = v.write_file("xboxdash.xbe", dashboard, stamp) && v.make_directory("XODASH", stamp) &&
+                 v.write_file("XODASH/xonlinedash.xbe", dashboard, stamp);
+        }
         // Saves (UDATA) and title data (TDATA) live on E:, as a formatted drive has them.
         if (ok && p.letter == 'E') ok = v.make_directory("TDATA", stamp) && v.make_directory("UDATA", stamp);
         if (!ok && error.empty()) error = v.error();
