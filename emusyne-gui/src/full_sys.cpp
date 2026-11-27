@@ -1230,10 +1230,14 @@ void full_system::on_media_inserted(physical_io_device &pio, const char *path, b
 {
     pending_sram = {};
 
-    // Update ROMs to the new path so apply_core_options can derive the
-    // correct save-state/SRAM filenames from the media stem.
     ROMs.clear();
-    worked = mfs_add_path(&ROMs, path, is_folder, sys ? sys->kind : jsm::systems::DMG);
+    if (is_folder) worked = mfs_add_path(&ROMs, path, is_folder, sys ? sys->kind : jsm::systems::DMG);
+    else {
+        const std::filesystem::path file = path;
+        const std::string dir = file.has_parent_path() ? file.parent_path().string() : std::string(".");
+        ROMs.add_reference(file.filename().string().c_str(), dir.c_str());
+        worked = 1;
+    }
 
     if (!sys) return;
 
@@ -1355,6 +1359,10 @@ void full_system::load_current_ROMs()
         return;
     }
     if (pio->kind == HID_DISC_DRIVE) pio->disc_drive.media_present = true;
+    if (ROMs.disc_source) {
+        ROMs.disc_source.reset();
+        ROMs.disc_rd = {};
+    }
 
     if (!machine->devices->record_resource_binding(*construction_request.mode, selected->id, launch_path, phase,
             error)) {
