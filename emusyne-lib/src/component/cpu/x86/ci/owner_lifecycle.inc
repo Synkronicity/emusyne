@@ -137,7 +137,7 @@ bool core<V>::note_cached_block_entry(decoded_block &block) {
         const u32 fetch_linear = segd[SEG_CS].base + regs.EIP;
 #endif
         fetch_was_missing = note_fetch_page(fetch_linear);
-        for (u32 source = 1; source < block.page_count; ++source)
+        for (u32 source = 1; source < static_cast<u32>(block.page_count - block.wait_page_count); ++source)
             fetch_was_missing |= note_fetch_page(
                 (fetch_linear & 0xFFFFF000u) + block.source_linear_page_offset(source));
     }
@@ -514,6 +514,7 @@ void core<V>::begin_cached_block() {
     block.link_mapping_epoch = 0;
     block.code_hash = code_hashing::seed;
     block.page_count = 0;
+    block.wait_page_count = 0;
     block.byte_span = 0;
     block.hotness = 0;
     block.mode = mode;

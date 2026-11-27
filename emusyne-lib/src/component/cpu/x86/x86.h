@@ -2792,6 +2792,9 @@ private:
         u16 instruction_count{};
         u16 byte_span{};
         u8 page_count{};
+        // The last of the pages: code a wait's closing edge followed (decode/wait_calls.inc). The unit fetches no
+        // instruction there, so they set no Accessed bit at its entry; the calls' own blocks do.
+        u8 wait_page_count{};
         u8 mode{};
         bool direct_linkable{};
         bool valid{};
@@ -5041,7 +5044,7 @@ private:
 #endif
 
     [[nodiscard]] bool cached_block_fetch_proven(const decoded_block &block) const {
-        for (u32 source = 0; source < block.page_count; ++source) {
+        for (u32 source = 0; source < static_cast<u32>(block.page_count - block.wait_page_count); ++source) {
             const u32 linear = source
                 ? (block.start_linear & ~0xfffu) + block.source_linear_page_offset(source)
                 : block.start_linear;

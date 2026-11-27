@@ -139,6 +139,7 @@ bool core<V>::compile_cached_region_cells(decoded_block &block, decoded_region &
             data->page_offsets.push_back(linear - (block.start_linear & ~4095u));
             block.append_source_page(page, code_page_version ? code_page_version[page] : 0);
         }
+    block.wait_page_count = static_cast<u8>(wait_pages.size());
     data->validation = {data->sources.data(), data->page_offsets.data(),
                         static_cast<u32>(data->sources.size())};
     block.extra_sources->region = std::move(data);
