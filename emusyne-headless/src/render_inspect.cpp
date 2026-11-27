@@ -8,6 +8,34 @@
 
 namespace headless {
 #if defined(JSM_VULKAN) && EMUSYNE_HAS_CORE(xbox)
+// Files a command could not write: the first few are named, and the command reports their count.
+struct unwritten {
+    u32 count{};
+    bool operator()(bool written, const std::string &path) {
+        if (!written && count++ < 8) fprintf(stderr, "inspect: could not write %s\n", path.c_str());
+        return written;
+    }
+};
+
+static bool write_text(const std::string &path, const std::string &text, unwritten &check) {
+    FILE *file = std::fopen(path.c_str(), "w");
+    bool written = file && std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    if (file) written = std::fclose(file) == 0 && written;
+    return check(written, path);
+}
+
+static bool write_bytes(const std::string &path, const void *data, size_t size, unwritten &check) {
+    FILE *file = std::fopen(path.c_str(), "wb");
+    bool written = file && std::fwrite(data, 1, size, file) == size;
+    if (file) written = std::fclose(file) == 0 && written;
+    return check(written, path);
+}
+
+static bool write_png(const std::string &path, u32 w, u32 h, const u32 *rgba, unwritten &check) {
+    return check(stbi_write_png(path.c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba, static_cast<i32>(w * 4)) != 0,
+                 path);
+}
+
 std::string inspect_save(const char *dir, u32 count, long long last) {
     static vk_context *device = nullptr;
     static NVxx_inspector inspector;
@@ -28,22 +56,20 @@ std::string inspect_save(const char *dir, u32 count, long long last) {
     std::error_code error;
     std::filesystem::create_directories(dir, error);
     std::string written;
+    unwritten check;
     for (size_t i = frames.size() > count ? frames.size() - count : 0; i < frames.size(); ++i) {
         const auto &frame = *frames[i];
         const NVxx_inspector::plan plan = NVxx_inspector::plan_for(frames, i);
         const NVxx_inspect_frame *warm = plan.warm;
         const std::string base = std::string(dir) + "/frame-" + std::to_string(frame.number);
-        if (FILE *file = std::fopen((base + ".txt").c_str(), "w")) {
-            const std::string text = NVxx_inspector::dump(frame);
-            std::fwrite(text.data(), 1, text.size(), file);
-            std::fclose(file);
-        }
-        const std::vector<NVxx_inspect_seed> seeds = plan.seeds ? *plan.seeds : std::vector<NVxx_inspect_seed>{};
+        write_text(base + ".txt", NVxx_inspector::dump(frame), check);
+        static const std::vector<NVxx_inspect_seed> no_seeds;
+        const std::vector<NVxx_inspect_seed> &seeds = plan.seeds ? *plan.seeds : no_seeds;
         std::vector<const NVxx_inspect_frame *> captured;
         if (warm) captured.push_back(warm);
         captured.push_back(&frame);
         std::string capture_error;
-        if (!NVxx_inspector::save(captured, (base + ".nvxf").c_str(), capture_error, seeds))
+        if (!check(NVxx_inspector::save(captured, (base + ".nvxf").c_str(), capture_error, seeds), base + ".nvxf"))
             fprintf(stderr, "inspect save: %s\n", capture_error.c_str());
         NVxx_inspector::options chosen;
         chosen.last = last;
@@ -56,20 +82,20 @@ std::string inspect_save(const char *dir, u32 count, long long last) {
             std::snprintf(name, sizeof name, "-%08x-%08x", target.color_offset, target.zeta_offset);
             if (inspector.renderer.read_target_rgba(target, rgba)) {
                 for (u32 &pixel : rgba) pixel |= 0xff000000u;
-                stbi_write_png((base + name + "-color.png").c_str(), static_cast<i32>(target.width), static_cast<i32>(target.height), 4, rgba.data(),
-                               static_cast<i32>(target.width * 4));
+                write_png(base + name + "-color.png", target.width, target.height, rgba.data(), check);
             }
             u32 w = 0, h = 0;
             if (inspector.renderer.read_depth_stencil(target.zeta_offset, target.zeta_pitch, depth, stencil, w, h)) {
                 f32 low = 0, high = 1;
                 NVxx_inspector::depth_image(depth, rgba, low, high, true);
-                stbi_write_png((base + name + "-depth.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+                write_png(base + name + "-depth.png", w, h, rgba.data(), check);
                 NVxx_inspector::stencil_image(stencil, rgba);
-                stbi_write_png((base + name + "-stencil.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+                write_png(base + name + "-stencil.png", w, h, rgba.data(), check);
             }
         }
         written += (written.empty() ? "" : ", ") + std::to_string(frame.number);
     }
+    if (check.count) return "frames " + written + ", but " + std::to_string(check.count) + " files could not be written";
     return "frames " + written;
 }
 
@@ -280,12 +306,9 @@ i32 inspect_replay(i32 argc, char **argv) {
     std::error_code made;
     std::filesystem::create_directories(argv[3], made);
     const std::string base = std::string(argv[3]) + "/frame-" + std::to_string(frame.number);
+    unwritten check;
     for (const auto &each : frames)
-        if (FILE *file = std::fopen((std::string(argv[3]) + "/frame-" + std::to_string(each->number) + ".txt").c_str(), "w")) {
-            const std::string text = NVxx_inspector::dump(*each);
-            std::fwrite(text.data(), 1, text.size(), file);
-            std::fclose(file);
-        }
+        write_text(std::string(argv[3]) + "/frame-" + std::to_string(each->number) + ".txt", NVxx_inspector::dump(*each), check);
     for (long long step : steps) {
         NVxx_inspector::options chosen;
         chosen.last = step;
@@ -303,30 +326,27 @@ i32 inspect_replay(i32 argc, char **argv) {
             std::snprintf(name, sizeof name, "-%08x-%08x", target.color_offset, target.zeta_offset);
             if (inspector.renderer.read_target_rgba(target, rgba)) {
                 for (u32 &pixel : rgba) pixel |= 0xff000000u;
-                stbi_write_png((at + name + "-color.png").c_str(), static_cast<i32>(target.width), static_cast<i32>(target.height), 4, rgba.data(),
-                               static_cast<i32>(target.width * 4));
+                write_png(at + name + "-color.png", target.width, target.height, rgba.data(), check);
             }
             u32 w = 0, h = 0;
             if (inspector.renderer.read_depth_stencil(target.zeta_offset, target.zeta_pitch, depth, stencil, w, h)) {
                 f32 low = 0, high = 1;
                 NVxx_inspector::depth_image(depth, rgba, low, high, true);
-                stbi_write_png((at + name + "-depth.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
+                write_png(at + name + "-depth.png", w, h, rgba.data(), check);
                 NVxx_inspector::stencil_image(stencil, rgba);
-                stbi_write_png((at + name + "-stencil.png").c_str(), static_cast<i32>(w), static_cast<i32>(h), 4, rgba.data(), static_cast<i32>(w * 4));
-                if (FILE *file = std::fopen((at + name + "-depth.f32").c_str(), "wb")) {
-                    std::fwrite(depth.data(), sizeof(f32), depth.size(), file);
-                    std::fclose(file);
-                }
-                if (FILE *file = std::fopen((at + name + "-stencil.u8").c_str(), "wb")) {
-                    std::fwrite(stencil.data(), 1, stencil.size(), file);
-                    std::fclose(file);
-                }
+                write_png(at + name + "-stencil.png", w, h, rgba.data(), check);
+                write_bytes(at + name + "-depth.f32", depth.data(), depth.size() * sizeof(f32), check);
+                write_bytes(at + name + "-stencil.u8", stencil.data(), stencil.size(), check);
             }
         }
         printf("inspect-replay: frame %llu through %s -> %s-*\n", static_cast<unsigned long long>(frame.number),
                step < 0 ? "all commands" : std::to_string(step).c_str(), at.c_str());
     }
     inspector.teardown();
+    if (check.count) {
+        fprintf(stderr, "inspect-replay: %u files could not be written\n", check.count);
+        return 1;
+    }
     return 0;
 }
 #endif
