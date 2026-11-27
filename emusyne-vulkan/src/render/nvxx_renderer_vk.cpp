@@ -2405,6 +2405,13 @@ NVxx::target_blend NVxx_renderer::target_blend_for(const NVxx::graphics::draw_ca
     } else if (blend_fragment_shader && blend_depth_fragment_shader &&
                // Smoothing scales alpha after the combiners.
                !draw.rs.poly_smooth && !draw.raster.line_smooth) {
+        using capture = NVxx::graphics::draw_capture_t;
+        static_assert(std::tuple_size_v<decltype(blend_inputs::words)> ==
+                          5 + 3 * std::extent_v<decltype(capture::stages)> +
+                          std::tuple_size_v<decltype(capture::color_icw)> + std::tuple_size_v<decltype(capture::color_ocw)> +
+                          std::tuple_size_v<decltype(capture::alpha_icw)> + std::tuple_size_v<decltype(capture::alpha_ocw)> +
+                          std::tuple_size_v<decltype(capture::factor0)> + std::tuple_size_v<decltype(capture::factor1)> + 5,
+                      "blend_inputs::words holds exactly the words written below");
         blend_inputs inputs;
         auto *w = inputs.words.data();
         *w++ = stage;
