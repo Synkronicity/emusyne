@@ -76,6 +76,22 @@ struct pc_lockstep_temp {
     std::filesystem::path root{};
 
     bool create() {
+#ifdef _WIN32
+        // Windows has no mkdtemp, and no /tmp: the first name of the time and a count its temp folder does not have.
+        std::error_code error;
+        const std::filesystem::path temp = std::filesystem::temp_directory_path(error);
+        const std::string stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        for (u32 n = 0; !error && n < 100; ++n) {
+            const std::filesystem::path made = temp / ("emusyne-pc-lockstep-" + stamp + "-" + std::to_string(n));
+            if (std::filesystem::create_directory(made, error)) {
+                root = made;
+                return true;
+            }
+        }
+        printf("[pc-lockstep] cannot create private media directory in %s%s%s\n", temp.string().c_str(),
+               error ? ": " : "", error ? error.message().c_str() : "");
+        return false;
+#else
         char pattern[] = "/tmp/emusyne-pc-lockstep-XXXXXX";
         char *made = mkdtemp(pattern);
         if (!made) {
@@ -84,6 +100,7 @@ struct pc_lockstep_temp {
         }
         root = made;
         return true;
+#endif
     }
 
     std::string clone_media(const std::string &source_name, const char *side) const {
