@@ -49,6 +49,10 @@ f32 spot_exponent(const fixed_function_state::light &light);
 // a vertex program gives it in oFog.x.
 std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance);
 
+// The factor a distance that is no finite number (an infinity or a NaN, either sign) gives in a fog mode, whatever
+// the coefficients: no fog in linear, linear_abs and exp; all fog in exp2, exp_abs and exp2_abs.
+f32 nonfinite_fog_factor(u32 fog_mode);
+
 // The specular colour, v1, as it leaves either vertex pipeline: SPECULAR_ENABLE off makes it black with alpha 1,
 // whatever a program wrote to oD1, and on, its alpha is 1 too unless LIGHT_CONTROL keeps it.
 std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular);

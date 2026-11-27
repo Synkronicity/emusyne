@@ -166,7 +166,8 @@ bool apply_fixed_function(fixed_function_state &state, u32 method, u32 parameter
 // k0 + 2^(-32·(k1·d)²) - 1.5 (the drivers' k0 is 2 + start/(end - start) or 1.5).
 std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance) {
     f32 factor = 1.0f;
-    if (state.fog_enable) {
+    if (state.fog_enable && !std::isfinite(distance)) factor = nonfinite_fog_factor(state.fog_mode);
+    else if (state.fog_enable) {
         const f32 k0 = state.fog_coefficients[0], k1 = state.fog_coefficients[1];
         const bool absolute = state.fog_mode == fog_exp_abs || state.fog_mode == fog_exp2_abs ||
                               state.fog_mode == fog_linear_abs;
@@ -176,10 +177,15 @@ std::array<f32, 4> fog_register(const fixed_function_state &state, f32 distance)
             case fog_exp2: case fog_exp2_abs: factor = k0 + std::exp2(-32.0f * (k1 * distance) * (k1 * distance)) - 1.5f; break;
             default: factor = k0 + k1 * distance - 1.0f; break;
         }
-        factor = std::isnan(factor) ? 1.0f : std::clamp(factor, 0.0f, 1.0f);
+        // A finite distance with finite coefficients makes no NaN; a NaN coefficient's lands on 0.
+        factor = std::fmin(std::fmax(factor, 0.0f), 1.0f);
     }
     return {static_cast<f32>(state.fog_color & 0xff) / 255.0f, static_cast<f32>((state.fog_color >> 8) & 0xff) / 255.0f,
             static_cast<f32>((state.fog_color >> 16) & 0xff) / 255.0f, factor};
+}
+
+f32 nonfinite_fog_factor(u32 fog_mode) {
+    return fog_mode == fog_exp2 || fog_mode == fog_exp_abs || fog_mode == fog_exp2_abs ? 0.0f : 1.0f;
 }
 
 std::array<f32, 4> specular_register(const fixed_function_state &state, const std::array<f32, 4> &specular) {

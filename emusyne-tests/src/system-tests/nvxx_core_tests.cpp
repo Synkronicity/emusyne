@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "component/gpu/nvxx/nvxx.h"
@@ -671,6 +672,28 @@ void fixed_function() {
     require(NVxx::specular_register(state, {1, 1, 1, 0.5f}) == std::array<float, 4>{1, 1, 1, 1}, "ff", "a program's specular alpha without bit 17");
     state.light_model = 0x20000;
     require(NVxx::specular_register(state, {1, 1, 1, 0.5f}) == std::array<float, 4>{1, 1, 1, 0.5f}, "ff", "a program's specular alpha with bit 17");
+    {
+        // A fog distance that is no finite number gives a mode's own factor, whatever the coefficients: none in
+        // linear, linear_abs and exp, all in exp2, exp_abs and exp2_abs. Finite distances keep the curves.
+        NVxx::fixed_function_state fog{};
+        fog.fog_enable = true;
+        const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+        const struct { u32 mode; float k0, k1, none_or_all; } modes[] = {
+            {0x2601, 2.005f, -0.005025f, 1}, {0x804, 2.005f, -0.005025f, 1}, {0x800, 1.5f, -0.002254f, 1},
+            {0x801, 1.5f, -0.005309f, 0}, {0x802, 1.5f, -0.002254f, 0}, {0x803, 1.5f, -0.005309f, 0}};
+        for (const auto &m : modes) {
+            fog.fog_mode = m.mode;
+            fog.fog_coefficients = {m.k0, m.k1, 0};
+            for (float distance : {inf, -inf, nan, -nan})
+                require(NVxx::fog_register(fog, distance)[3] == m.none_or_all, "ff", "a fog distance that is no number");
+            require(NVxx::fog_register(fog, 0)[3] == 1, "ff", "fog distance 0 is clear");
+        }
+        fog.fog_mode = 0x2601;
+        fog.fog_coefficients = {2.005f, -0.005025f, 0};
+        require(near(NVxx::fog_register(fog, 100)[3], 0.5025f) && NVxx::fog_register(fog, 1000)[3] == 0, "ff", "linear fog at 100 and 1000");
+        fog.fog_coefficients = {1, 1, 0};
+        require(NVxx::fog_register(fog, -inf)[3] == 1, "ff", "a program's fog of minus infinity is clear (linear, k0 = k1 = 1)");
+    }
     state.specular = false;
     state.light_model = 0;
     send_word(0x0314, 1);

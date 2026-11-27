@@ -103,7 +103,8 @@ vec4 nvxx_fog_register(uint f, float distance) {
         if (fog.x == 0x800u || fog.x == 0x802u) factor = k0 + exp2(16.0 * k1 * distance) - 1.5;
         else if (fog.x == 0x801u || fog.x == 0x803u) factor = k0 + exp2(-32.0 * (k1 * distance) * (k1 * distance)) - 1.5;
         else factor = k0 + k1 * distance - 1.0;
-        factor = isnan(factor) ? 1.0 : clamp(factor, 0.0, 1.0);
+        // A distance that is no finite number gives its mode's factor, whatever the coefficients (w, from the CPU).
+        factor = abs(distance) <= 3.40282347e38 ? clamp(factor, 0.0, 1.0) : fixed_states[f].fog_coefficients.w;
     }
     return vec4(float(fog.w & 0xffu) / 255.0, float((fog.w >> 8) & 0xffu) / 255.0,
                 float((fog.w >> 16) & 0xffu) / 255.0, factor);
