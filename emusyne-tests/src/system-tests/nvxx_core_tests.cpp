@@ -1172,6 +1172,33 @@ void indexed_records(const NVxx::chip &model) {
     d = ranges({{0, 2}, {1, 2}});
     require(d && d->count == 4 && d->records == 3 && d->elements == std::vector<u32>{0, 1, 1, 2}, model.name,
             "a range that does not continue the last makes them elements");
+    // A BEGIN inside a primitive keeps the indices gathered: Direct3D sends a long index list in parts, each after
+    // another BEGIN of the same op, and the END draws it whole.
+    b.gpu.host.render_commands.clear();
+    b.gpu.pgraph_method(0, 0x17fc, 5);
+    for (u32 index : {0u, 1u}) b.gpu.pgraph_method(0, 0x1808, index);
+    b.gpu.pgraph_method(0, 0x17fc, 5);
+    b.gpu.pgraph_method(0, 0x1808, 2);
+    b.gpu.pgraph_method(0, 0x17fc, 0);
+    d = b.gpu.host.render_commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0])
+                                               : nullptr;
+    require(d && d->count == 3, model.name, "an index list sent across BEGINs of its op draws whole");
+    // A position written outside a primitive is no vertex of the next: a quad of four vertices sent as an inline
+    // array (positions as the arrays' three floats) draws four.
+    b.gpu.host.render_commands.clear();
+    b.gpu.pgraph_method(0, 0x1900, 0x00050007);
+    b.gpu.pgraph_method(0, 0x17fc, 8);
+    for (u32 n = 0; n < 4; ++n)
+        for (u32 c = 0; c < 3; ++c) {
+            const float value = float(n + c);
+            u32 word;
+            std::memcpy(&word, &value, 4);
+            b.gpu.pgraph_method(0, 0x1818, word);
+        }
+    b.gpu.pgraph_method(0, 0x17fc, 0);
+    d = b.gpu.host.render_commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&b.gpu.host.render_commands[0])
+                                               : nullptr;
+    require(d && d->count == 4, model.name, "a position written before the BEGIN leaves an inline-array quad its four vertices");
 }
 
 // Indexed draws of one state, one after another, are one command (merge_draw), a part each, each
