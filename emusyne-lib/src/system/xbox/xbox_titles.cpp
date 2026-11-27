@@ -70,6 +70,15 @@ constexpr code_site driver_sites[] = {
 };
 constexpr title_fix driver_fixes[] = {{"its main loop waits for the next event", driver_sites}};
 
+// DreamWorks Over the Hedge, USA and Europe; title 41560058. Direct3D's vblank handler, 214A20, shows a flip only in the
+// vblank its count (21E278) equals the flip's target, and Reset, 210C20, adds one to that count when its parity matches
+// the encoder's field. On the console the handler takes every vblank and the two never drift apart; a vblank the CPU
+// did not take leaves them apart, and a flip due as Reset adds its one is never shown: the GPU waits at FLIP_STALL and
+// the title on its semaphore for good. The compare, 214A62, now shows a flip whose vblank has come or passed.
+constexpr u8 hedge_flip_was[] = {0x3b, 0xfa, 0x75, 0x7f}, hedge_flip_now[] = {0x3b, 0xfa, 0x7c, 0x7f};
+constexpr code_site hedge_sites[] = {{0x214a62, hedge_flip_was, hedge_flip_now}};
+constexpr title_fix hedge_fixes[] = {{"a flip due as Reset moves the vblank count still shows", hedge_sites}};
+
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
 struct title_entry { u32 id; title_quirks quirks; };
@@ -132,6 +141,7 @@ constexpr title_entry titles[] = {
     {0x4156004e, {.widescreen = true}}, // Doom 3: Resurrection of Evil
     {0x42550004, {.widescreen = true}}, // Double-S.T.E.A.L. - The Second Clash
     {0x55530012, {.widescreen = true}}, // Dragon's Lair 3D: Return to the Lair
+    {0x41560058, {.fixes = hedge_fixes}}, // DreamWorks Over the Hedge
     {0x49470038, {.widescreen = true}}, // Driv3r
     {0x4947007f, {.widescreen = true, .fixes = driver_fixes, .halt_call = 0x1dbd51}}, // Driver: Parallel Lines
     {0x53570001, {.widescreen = true}}, // Enclave
