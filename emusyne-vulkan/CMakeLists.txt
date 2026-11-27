@@ -47,6 +47,8 @@ set(DC_SHADER_SRCS
         src/render/shaders/nvxx_texture.comp
         src/render/shaders/nvxx_indices.comp
         src/render/shaders/nvxx_raw.comp
+        src/render/shaders/nvxx_copy_box.comp
+        src/render/shaders/nvxx_copy_bounds.comp
         src/render/shaders/nvxx_display.vert
         src/render/shaders/nvxx_display.frag
         src/render/shaders/nvxx_clear.vert

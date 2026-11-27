@@ -1,0 +1,36 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=8, local_size_y=8) in;
+
+layout(set=0, binding=0) buffer Boxes { int boxes[]; };
+layout(set=0, binding=1) uniform texture2D target_image;
+layout(set=0, binding=2, rgba8) uniform image2D copy_image;
+layout(set=0, binding=3, rgba8) uniform image2D check_image;
+
+layout(push_constant) uniform Push {
+    uint mode, slot, margin, total;
+    uint width, height;
+    float scale_x, scale_y;
+    uvec2 range[12];
+} pc;
+
+const int lowest = -2147483648;
+
+void main() {
+    const uint at = pc.slot * 8u;
+    ivec2 low = ivec2(0), high = ivec2(int(pc.width) - 1, int(pc.height) - 1);
+    if (pc.mode == 1u && boxes[at + 4u] <= 0) {
+        if (boxes[at + 2u] == lowest) return;
+        low = max(low, ivec2(-boxes[at], -boxes[at + 1u]));
+        high = min(high, ivec2(boxes[at + 2u], boxes[at + 3u]));
+    }
+    const ivec2 tile = ivec2(gl_WorkGroupID.xy) * 32;
+    if (any(greaterThan(tile, high)) || any(lessThan(tile + 31, low))) return;
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i) {
+            const ivec2 texel = tile + ivec2(gl_LocalInvocationID.xy) + ivec2(i, j) * 8;
+            if (any(lessThan(texel, low)) || any(greaterThan(texel, high))) continue;
+            if (pc.mode == 1u) imageStore(copy_image, texel, texelFetch(target_image, texel, 0));
+            else if (any(notEqual(imageLoad(copy_image, texel), imageLoad(check_image, texel)))) atomicAdd(boxes[pc.total], 1);
+        }
+}
