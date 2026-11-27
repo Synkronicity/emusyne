@@ -447,6 +447,18 @@ VkImageView NVxx_renderer::zeta_colour_view(depth_target &depth, u32 color) {
 // A 32-bit target's pixels are A8R8G8B8 words in memory: blue in byte 0, green, red, then alpha.
 VkImageView NVxx_renderer::surface_sample_view(gpu_surface &surface, u32 color) {
     u8 byte_of[4];
+    if (NVxx::surface_bytes(surface.format) == 2) {
+        // A 16-bit target stores no alpha, its image the draw's: R5G6B5 and X1R5G5B5 read 1, A1R5G5B5 the bit the
+        // target writes in its place, 0 for X1R5G5B5_Z1R5G5B5 (1) and 1 for X1R5G5B5_O1R5G5B5 (2).
+        const bool zero = (color == 0x02 || color == 0x10) && (surface.format & 0xf) == 1;
+        VkImageView &view = surface.color_order_views[zero ? 2 : 1];
+        if (!view)
+            view = make_swizzled_view(surface.color, VK_FORMAT_R8G8B8A8_UNORM,
+                                      {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                                       zero ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_ONE},
+                                      eye_layers());
+        return view;
+    }
     if (NVxx::surface_bytes(surface.format) != 4 || !NVxx::texel_byte_order(color, byte_of)) return surface.color_sample_view;
     const u32 order = NVxx::texel_order_index(byte_of);
     if (order == 0) return surface.color_sample_view;

@@ -152,6 +152,12 @@ inline bool texture_reads_target(u32 texture_color, u32 surface_format) {
     if (!bytes || block_bytes(texture_color) || texture_color == 0x0b ||
         (texture_color >= 0x2a && texture_color <= 0x31))
         return false;
+    // A 16-bit target's image holds its colors, not its bits: only its own layout reads it, R5G6B5 (5, 11h) over
+    // R5G6B5 and A1R5G5B5 (2, 10h) or X1R5G5B5 (3, 1Ch) over X1R5G5B5. Another 16-bit format reads its memory.
+    if (bytes == 2)
+        return (surface_format & 0xf) == 3 ? texture_color == 0x05 || texture_color == 0x11
+                                           : texture_color == 0x02 || texture_color == 0x10 || texture_color == 0x03 ||
+                                                 texture_color == 0x1c;
     return texel_bytes(texture_color) == bytes;
 }
 
