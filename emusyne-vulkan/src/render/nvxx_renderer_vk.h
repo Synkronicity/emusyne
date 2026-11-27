@@ -766,7 +766,8 @@ private:
     void apply_textures(NVxx::render_batch &batch);
     void stage_textures(const NVxx::render_batch &batch);
     gpu_texture make_texture(u32 width, u32 height, u32 layers,
-                             const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0);
+                             const std::vector<u8> &rgba, u32 levels = 1, u32 depth = 0,
+                             VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     gpu_texture make_texture_image(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
                                    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM);
     // Images of textures the GPU is done with, for the next of the same size and format: AMD's driver gives each its own
@@ -778,7 +779,11 @@ private:
     gpu_texture make_block_texture(const NVxx::texture_layout &layout, const u8 *bytes);
     void upload_texture(gpu_texture &texture, const u8 *bytes, size_t size, const std::vector<VkBufferImageCopy> &copies);
     static std::vector<VkBufferImageCopy> texture_copies(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
-                                                         VkDeviceSize offset);
+                                                         VkDeviceSize offset, u32 texel = 4);
+    VkImageView texture_view(const gpu_texture &texture, bool signed_channels);
+    // Y16 (32h, 35h) as R16 images of its words, where the device has them (make_texture_decode).
+    bool y16_words{};
+    bool texel_words(u32 color) const { return y16_words && (color == 0x32 || color == 0x35); }
     // The sampler a texture stage's WRAP, FILTER and CONTROL0 LOD clamps describe.
     VkSampler get_sampler(const NVxx::graphics::tex_stage_t &stage);
     // A border colour the device's samplers cannot give: all but transparent black, opaque black

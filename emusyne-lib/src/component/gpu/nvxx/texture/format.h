@@ -61,6 +61,8 @@ inline i32 lod_bias_of(const graphics::tex_stage_t &stage) {
 // decode their 4x4 blocks as S3TC defines them.
 bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 width, u32 height, const u8 *palette,
                    u32 palette_entries, u8 *out);
+// A Y16 texture (32h swizzled, 35h linear) as its 16-bit luminance words, in rows: width * height words at out.
+bool decode_y16_words(bool linear, u32 pitch, const u8 *source, u32 width, u32 height, u8 *out);
 // A compressed volume keeps its 4x4 blocks four slices deep: for each group of four slices, each
 // block position's blocks of the group's slices in turn.
 bool decode_volume_texels(u32 color, const u8 *source, u32 width, u32 height, u32 depth, const u8 *palette,

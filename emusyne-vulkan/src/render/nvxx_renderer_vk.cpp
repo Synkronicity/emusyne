@@ -2963,9 +2963,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             if (const u32 signed_bits = command.stages[stage].filter >> 28;
                 signed_bits && (command.stages[stage].control0 & (1u << 30))) {
                 if (texture && texture->own_image && !texture->volume && texture->view) {
-                    if (!texture->signed_view)
-                        texture->signed_view = make_view(texture->image, VK_FORMAT_R8G8B8A8_SNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-                                                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, texture->layers, VK_REMAINING_MIP_LEVELS);
+                    if (!texture->signed_view) texture->signed_view = texture_view(*texture, true);
                     if (texture->signed_view) {
                         signed_views[stage] = texture->signed_view;
                         const u32 rgba = (signed_bits >> 1 & 1) | (signed_bits >> 2 & 1) << 1 | (signed_bits >> 3 & 1) << 2 |

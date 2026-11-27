@@ -1527,6 +1527,16 @@ void luminance_textures() {
     require(NVxx::decode_texels(0x32, false, 0, swizzled, 2, 2, nullptr, 0, out) && pixel(out, 0) == 0xff101010u &&
                 pixel(out, 3) == 0xff404040u,
             "textures", "swizzled Y16 decodes as well");
+    // Where the device samples 16-bit images, Y16 keeps its words: linear rows at their pitch, swizzled in rows.
+    u8 kept[32];
+    require(NVxx::decode_y16_words(true, 6, wide, 2, 2, kept) &&
+                std::memcmp(kept, "\x00\x00\xff\xff\x80\x80\x7f\x00", 8) == 0,
+            "textures", "linear Y16 keeps its words, rows at their pitch");
+    u8 order[32];
+    for (u32 m = 0; m < 16; ++m) order[m * 2] = static_cast<u8>(m), order[m * 2 + 1] = 0xa0;
+    require(NVxx::decode_y16_words(false, 0, order, 4, 4, kept) && kept[1 * 2] == 1 && kept[4 * 2] == 2 && kept[2 * 2] == 4 &&
+                kept[15 * 2] == 15 && kept[15 * 2 + 1] == 0xa0,
+            "textures", "swizzled Y16 keeps its words, in rows");
     stage.format = 0x06613229u; // SZ_Y16, 64x64, one level
     require(NVxx::layout_of(stage).level_bytes(0) == 64 * 64 * 2, "textures", "Y16 takes two bytes a texel");
 }

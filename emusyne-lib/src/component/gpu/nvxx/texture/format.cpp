@@ -221,6 +221,19 @@ bool decode_volume_texels(u32 color, const u8 *source, u32 w, u32 h, u32 d, cons
     return true;
 }
 
+bool decode_y16_words(bool linear, u32 pitch, const u8 *source, u32 w, u32 h, u8 *out) {
+    const size_t row = static_cast<size_t>(w) * 2;
+    if (!linear) {
+        std::vector<u8> raw;
+        unswizzle(source, w, h, 2, raw);
+        std::memcpy(out, raw.data(), row * h);
+        return true;
+    }
+    if (pitch < row) return false;
+    for (u32 y = 0; y < h; ++y) std::memcpy(out + y * row, source + static_cast<size_t>(y) * pitch, row);
+    return true;
+}
+
 bool decode_texels(u32 color, bool linear, u32 pitch, const u8 *source, u32 w, u32 h, const u8 *palette,
                    u32 palette_entries, u8 *out) {
     std::vector<u8> raw;

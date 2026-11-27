@@ -42,8 +42,8 @@ NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 heig
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     image.format = format;
-    const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM;
-    if (rgba) image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM, words = format == VK_FORMAT_R16_UNORM;
+    if (rgba || words) image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     VmaAllocation ia{};
     if (vmaCreateImage(allocator, &image, &allocation, &texture.image, &ia,
                        nullptr) != VK_SUCCESS)
@@ -56,14 +56,31 @@ NVxx_renderer::gpu_texture NVxx_renderer::make_texture_image(u32 width, u32 heig
     texture.depth = depth;
     texture.format = format;
     texture.volume = volume;
-    texture.own_image = rgba;
-    texture.view = make_view(texture.image, image.format, VK_IMAGE_ASPECT_COLOR_BIT,
-                             volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY, layers, levels);
+    texture.own_image = rgba || words;
+    texture.view = words ? texture_view(texture, false)
+                         : make_view(texture.image, image.format, VK_IMAGE_ASPECT_COLOR_BIT,
+                                     volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY, layers, levels);
     return texture;
 }
 
+// A view of an image of the renderer's own, unsigned or signed: Y16's words as luminance in each color channel, opaque.
+VkImageView NVxx_renderer::texture_view(const gpu_texture &texture, bool signed_channels) {
+    if (texture.format != VK_FORMAT_R16_UNORM)
+        return make_view(texture.image, signed_channels ? VK_FORMAT_R8G8B8A8_SNORM : texture.format, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, texture.layers, texture.levels);
+    VkImageViewCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    create.image = texture.image;
+    create.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    create.format = signed_channels ? VK_FORMAT_R16_SNORM : VK_FORMAT_R16_UNORM;
+    create.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+    create.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, texture.levels, 0, texture.layers};
+    VkImageView view{};
+    vkCreateImageView(ctx->device, &create, nullptr, &view);
+    return view;
+}
+
 std::vector<VkBufferImageCopy> NVxx_renderer::texture_copies(u32 width, u32 height, u32 layers, u32 levels, u32 depth,
-                                                             VkDeviceSize offset) {
+                                                             VkDeviceSize offset, u32 texel) {
     const auto slices = [&](u32 level) { return depth ? std::max(depth >> level, 1u) : 1u; };
     std::vector<VkBufferImageCopy> copies;
     for (u32 layer = 0; layer < layers; ++layer)
@@ -74,13 +91,14 @@ std::vector<VkBufferImageCopy> NVxx_renderer::texture_copies(u32 width, u32 heig
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
             copy.imageExtent = {w, h, d};
             copies.push_back(copy);
-            offset += static_cast<VkDeviceSize>(w) * h * d * 4;
+            offset += static_cast<VkDeviceSize>(w) * h * d * texel;
         }
     return copies;
 }
 
 NVxx_renderer::gpu_texture NVxx_renderer::make_texture(
-    u32 width, u32 height, u32 layers, const std::vector<u8> &rgba, u32 levels, u32 depth) {
+    u32 width, u32 height, u32 layers, const std::vector<u8> &rgba, u32 levels, u32 depth, VkFormat format) {
+    const u32 texel = format == VK_FORMAT_R16_UNORM ? 2 : 4;
     levels = std::max(levels, 1u);
     const bool volume = depth != 0;
     if (volume) layers = 1;
@@ -88,11 +106,11 @@ NVxx_renderer::gpu_texture NVxx_renderer::make_texture(
     size_t layer_texels = 0;
     for (u32 level = 0; level < levels; ++level)
         layer_texels += static_cast<size_t>(std::max(width >> level, 1u)) * std::max(height >> level, 1u) * slices(level);
-    if (!width || !height || !layers || rgba.size() < layer_texels * layers * 4)
+    if (!width || !height || !layers || rgba.size() < layer_texels * layers * texel)
         return {};
-    gpu_texture texture = make_texture_image(width, height, layers, levels, depth);
+    gpu_texture texture = make_texture_image(width, height, layers, levels, depth, format);
     if (!texture.image) return {};
-    upload_texture(texture, rgba.data(), rgba.size(), texture_copies(width, height, layers, levels, depth, 0));
+    upload_texture(texture, rgba.data(), rgba.size(), texture_copies(width, height, layers, levels, depth, 0, texel));
     return texture;
 }
 
@@ -253,6 +271,7 @@ size_t NVxx_renderer::texture_image_bytes(const gpu_texture &texture) {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
         case VK_FORMAT_R16G16B16A16_UNORM: return texels * 8;
         case VK_FORMAT_R32G32B32A32_SFLOAT: return texels * 16;
+        case VK_FORMAT_R16_UNORM: return texels * 2;
         default: return texels * 4;
     }
 }
@@ -302,14 +321,16 @@ void NVxx_renderer::destroy_texture(gpu_texture &texture) {
 }
 
 namespace {
-size_t decoded_bytes(const NVxx::texture_layout &layout) {
+// texel: 4 for A8R8G8B8 texels, 2 for Y16's words (texel_words).
+size_t decoded_bytes(const NVxx::texture_layout &layout, u32 texel = 4) {
     size_t layer_texels = 0;
     for (u32 level = 0; level < layout.levels; ++level)
         layer_texels += static_cast<size_t>(std::max(layout.width >> level, 1u)) * std::max(layout.height >> level, 1u);
-    return layer_texels * layout.faces * 4;
+    return layer_texels * layout.faces * texel;
 }
 
-bool decode_faces(const NVxx::texture_layout &layout, u32 palette_entries, const std::vector<u8> &source, u8 *pixels) {
+bool decode_faces(const NVxx::texture_layout &layout, u32 palette_entries, const std::vector<u8> &source, u8 *pixels,
+                  u32 texel = 4) {
     const u32 width = layout.width, height = layout.height, layers = layout.faces, levels = layout.levels;
     const bool indexed = layout.color == 0x0b;
     const size_t image_bytes = layout.face_bytes * layers;
@@ -319,11 +340,12 @@ bool decode_faces(const NVxx::texture_layout &layout, u32 palette_entries, const
         size_t read = layout.face_bytes * face;
         for (u32 level = 0; level < levels; ++level) {
             const u32 w = std::max(width >> level, 1u), h = std::max(height >> level, 1u);
-            if (!NVxx::decode_texels(layout.color, layout.linear, layout.pitch, bytes + read, w, h,
-                                     indexed ? bytes + image_bytes : nullptr, palette_entries, pixels + written))
+            if (texel == 2 ? !NVxx::decode_y16_words(layout.linear, layout.pitch, bytes + read, w, h, pixels + written)
+                           : !NVxx::decode_texels(layout.color, layout.linear, layout.pitch, bytes + read, w, h,
+                                                  indexed ? bytes + image_bytes : nullptr, palette_entries, pixels + written))
                 return false;
             read += layout.level_bytes(level);
-            written += static_cast<size_t>(w) * h * 4;
+            written += static_cast<size_t>(w) * h * texel;
         }
     }
     return true;
@@ -350,6 +372,16 @@ static bool gpu_decodes(const NVxx::texture_layout &layout) {
 }
 
 void NVxx_renderer::make_texture_decode() {
+    // Y16 keeps its 16 bits where the device samples and filters 16-bit images, unsigned and signed; else it is
+    // decoded to 8 bits a channel.
+    const auto samples = [&](VkFormat format) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(ctx->phys, format, &properties);
+        const VkFormatFeatureFlags wanted = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        return (properties.optimalTilingFeatures & wanted) == wanted;
+    };
+    y16_words = samples(VK_FORMAT_R16_UNORM) && samples(VK_FORMAT_R16_SNORM) && test_env("NVXX_Y16_BYTES") == nullptr;
     if (const char *value = test_env("NVXX_TEXTURE_GPU"); value && std::atoi(value) == 0) texture_gpu = false;
     if (!staging_ring.buffer || !decode_ring.buffer) return;
     decode_shader = load_shader(nvxx_texture_spv, sizeof nvxx_texture_spv);
@@ -539,7 +571,7 @@ void NVxx_renderer::check_texture_decode() {
 
 void NVxx_renderer::stage_textures(const NVxx::render_batch &batch) {
     if (!staging_ring.map || batch.textures.empty()) return;
-    struct work { gpu_texture *texture; NVxx::texture_layout layout; u32 palette_entries; u8 *to; };
+    struct work { gpu_texture *texture; NVxx::texture_layout layout; u32 palette_entries; u8 *to; u32 texel; };
     thread_local std::vector<work> todo;
     todo.clear();
     bool decoding = false;
@@ -560,7 +592,8 @@ void NVxx_renderer::stage_textures(const NVxx::render_batch &batch) {
             continue;
         const u32 palette_entries = 256u >> ((stage.palette >> 2) & 3);
         if (texture.source.size() < layout.face_bytes * layout.faces + (layout.color == 0x0b ? palette_entries * 4 : 0)) continue;
-        const size_t bytes = decoded_bytes(layout);
+        const u32 texel = texel_words(layout.color) ? 2 : 4;
+        const size_t bytes = decoded_bytes(layout, texel);
         if (texture_gpu && decode_pipeline && gpu_decodes(layout)) {
             VkDeviceSize source = 0, pixels = 0;
             u8 *const to = ring_take(texture.source.size(), source);
@@ -591,7 +624,7 @@ void NVxx_renderer::stage_textures(const NVxx::render_batch &batch) {
         texture.staged_bytes = bytes;
         texture.staged_on_gpu = false;
         ring_staged.push_back(image.key);
-        todo.push_back({&texture, layout, palette_entries, to});
+        todo.push_back({&texture, layout, palette_entries, to, texel});
     }
     if (decoding) {
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -604,7 +637,7 @@ void NVxx_renderer::stage_textures(const NVxx::render_batch &batch) {
     std::vector<work> &list = todo;
     const auto decode = [&list](i32 n) {
         auto &w = list[static_cast<size_t>(n)];
-        if (!decode_faces(w.layout, w.palette_entries, w.texture->source, w.to)) w.texture->staged_bytes = 0;
+        if (!decode_faces(w.layout, w.palette_entries, w.texture->source, w.to, w.texel)) w.texture->staged_bytes = 0;
     };
     if (list.size() > 1) g_work_pool.parallel_for(static_cast<i32>(list.size()), decode);
     else decode(0);
@@ -737,28 +770,30 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
         texture = std::move(made);
         return &texture;
     }
-    const size_t bytes_decoded = decoded_bytes(layout);
+    const u32 texel = texel_words(color) ? 2 : 4;
+    const VkFormat format = texel == 2 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    const size_t bytes_decoded = decoded_bytes(layout, texel);
     VkDeviceSize at = texture.staged_offset;
     u8 *ring_to = nullptr;
     if (!texture.staged_bytes && recording_render) ring_to = ring_take(bytes_decoded, at);
     gpu_texture made{};
     if (texture.staged_bytes || ring_to) {
-        if (ring_to && !decode_faces(layout, palette_entries, texture.source, ring_to)) {
+        if (ring_to && !decode_faces(layout, palette_entries, texture.source, ring_to, texel)) {
             report_unmodelled("NVxx renderer", "texture colour format not decoded (white)", color);
             return fail();
         }
-        made = make_texture_image(width, height, layers, levels, 0);
+        made = make_texture_image(width, height, layers, levels, 0, format);
         if (made.image)
             upload_from_ring(made, texture.staged_bytes && texture.staged_on_gpu ? decode_ring : staging_ring, at,
-                             bytes_decoded, texture_copies(width, height, layers, levels, 0, 0));
+                             bytes_decoded, texture_copies(width, height, layers, levels, 0, 0, texel));
         texture.staged_bytes = 0;
     } else {
         std::vector<u8> pixels(bytes_decoded);
-        if (!decode_faces(layout, palette_entries, texture.source, pixels.data())) {
+        if (!decode_faces(layout, palette_entries, texture.source, pixels.data(), texel)) {
             report_unmodelled("NVxx renderer", "texture colour format not decoded (white)", color);
             return fail();
         }
-        made = make_texture(width, height, layers, pixels, levels);
+        made = make_texture(width, height, layers, pixels, levels, 0, format);
     }
     if (!made.view) return fail();
     texture = std::move(made);
