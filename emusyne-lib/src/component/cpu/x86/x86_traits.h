@@ -194,11 +194,12 @@ struct cpu_traits<v80686_p3> : cpu_traits<v80686_p2> {
     static constexpr bool isa_sse = true;
 };
 
-// P3: desktop Coppermine cache geometry. PSN is disabled. Xbox: its 128 KiB L2.
+// P3: desktop Coppermine cache geometry. PSN is disabled, so leaf 0 names leaf 2 the highest (a console reads 2);
+// leaf 3 still reads 0. Xbox: its 128 KiB L2.
 struct cpuid_result { u32 eax, ebx, ecx, edx; };
 template<variants V> constexpr cpuid_result cpuid_leaf(u32 leaf, bool xbox = false) {
     using T = cpu_traits<V>;
-    if (leaf == 0) return {V == v80686_p3 ? 3u : 1u, 0x756e6547, 0x6c65746e, 0x49656e69};
+    if (leaf == 0) return {V == v80686_p3 ? 2u : 1u, 0x756e6547, 0x6c65746e, 0x49656e69};
     if constexpr (V == v80686_p3) {
         if (leaf == 2) return {0x03020101, 0, 0, xbox ? 0x0c040841u : 0x0c040882u};
         if (leaf != 1) return {0, 0, 0, 0};

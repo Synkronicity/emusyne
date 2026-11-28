@@ -429,7 +429,8 @@ int run(bool ci,bool special,std::string_view fault_case) {
     // CPUID destroys ECX, so check its leaves after the repeated SIMD loop.
     for(u32 leaf:{0u,1u,2u,3u,4u,0x80000000u}) {
         p.emit({0xb8});p.imm(leaf);p.emit({0x0f,0xa2});
-        const std::array<u32,4> v=leaf==0?std::array<u32,4>{3,0x756e6547,0x6c65746e,0x49656e69}:
+        // PSN off: leaf 0 names leaf 2 the highest, and leaves 3 and 4 read 0.
+        const std::array<u32,4> v=leaf==0?std::array<u32,4>{2,0x756e6547,0x6c65746e,0x49656e69}:
             leaf==1?std::array<u32,4>{0x680,2,0,0x03819939}:
             leaf==2?std::array<u32,4>{0x03020101,0,0,0x0c040882}:std::array<u32,4>{};
         for(u32 n=0;n<4;++n) {

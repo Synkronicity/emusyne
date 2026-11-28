@@ -173,6 +173,7 @@ int mtrr_payload(void *ptr) {
     for(u32 msr:{0xfeu,0x200u,0x201u,0x250u,0x2ffu,0x277u})
         if(!access(msr,0,false,false,true) || !access(msr,0,true,false,true))return 1;
     static_assert(!(X86::cpuid_leaf<X86::v80686_p2>(1).edx & (1u<<16)));
+    static_assert(X86::cpuid_leaf<X86::v80686_p3>(0, true).eax == 2); // PSN off: leaf 2 is the highest
     if(!read(0x277,0x0007040600070406ull))return 1;
     // Every encoding in each byte: illegal writes must preserve the entire PAT.
     for(u32 byte=0;byte<8;++byte)for(u32 type=0;type<256;++type) {
