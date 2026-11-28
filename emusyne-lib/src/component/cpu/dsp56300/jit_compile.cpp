@@ -425,7 +425,8 @@ struct former {
                 return;
             }
             case op::rts:
-                if (top_call(n.ctx) && contexts[n.ctx].frames.back().top != next_pc) {
+                // An RTS at LA steps the loop as it returns (leave_for): no in-line return.
+                if (top_call(n.ctx) && contexts[n.ctx].frames.back().top != next_pc && !past_loop(n.ctx, next_pc)) {
                     const u32 back = contexts[n.ctx].frames.back().top, outer = pop(n.ctx);
                     nodes[index].return_pc = back;
                     nodes[index].return_ctx = outer;
@@ -455,8 +456,9 @@ struct former {
                     return;
                 }
                 {
+                    // From LA the jump steps the loop first, which may end it: the target is reached through an exit.
                     const u32 to = target(ins.kind == op::branch);
-                    if (to != next_pc) edge(nodes[index], find(to, n.ctx));
+                    if (to != next_pc && !past_loop(n.ctx, next_pc)) edge(nodes[index], find(to, n.ctx));
                     if (ins.condition < 16 || to == next_pc) { fall_through(index); }
                     nodes[index].sequential = nodes[index].succ.size() == 1 && to == next_pc && nodes[index].sequential;
                 }
@@ -468,7 +470,7 @@ struct former {
                     return;
                 }
                 const u32 to = target(ins.flags & 4);
-                if (to != next_pc) edge(nodes[index], find(to, n.ctx));
+                if (to != next_pc && !past_loop(n.ctx, next_pc)) edge(nodes[index], find(to, n.ctx));
                 fall_through(index);
                 nodes[index].sequential = nodes[index].succ.size() == 1 && to == next_pc && nodes[index].sequential;
                 return;
@@ -3022,7 +3024,25 @@ struct emitter {
             leave_after_instruction(n);
             place(other);
         }
+        if (!vector_words && flow.past_loop(n.ctx, (n.pc + n.ins.words) & 0xffffff)) {
+            jump_from_loop_end(n, next);
+            return;
+        }
         jmp(same_mode ? chain_to_reg(next, n.ctx_after) : exit_to_reg(next, after_adjust(), exit::next));
+    }
+
+    // A taken jump, branch or RTS whose last word is at LA: the loop steps (LC down, or the loop ends at
+    // LC 1), and the flow goes on to its target.
+    void jump_from_loop_end(const node &n, MIR_reg_t target) {
+        if (loop_active) loop_broken = true;
+        flush();
+        const MIR_reg_t res = temp();
+        append(MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_step), MIR_new_ref_op(ctx, imp_step), reg_op(res), reg_op(p_dsp), int_op((n.pc + n.ins.words) & 0xffffff),
+                                 int_op(current_word())));
+        const MIR_reg_t status = compute(MIR_URSH, reg_op(res), int_op(32));
+        branch(MIR_BEQ, exit_to(n.pc, static_cast<i64>(cur_len - cur_index), exit::stopped), reg_op(status), int_op(static_cast<i64>(helper_stopped)));
+        jmp(exit_to_reg(target, after_adjust(), exit::next));
+        deferred.back().why = exit_why::step;
     }
 
     MIR_reg_t end_loop_status(bool checked = false) {
@@ -3945,13 +3965,18 @@ struct emitter {
         }
         if (ins.kind == op::jump || ins.kind == op::branch || ins.kind == op::bit_branch) {
             if (target_pc != next_pc) {
+                const bool loop_end = !vector_words && flow.past_loop(n.ctx, next_pc);
+                const auto to_target = [&] {
+                    if (loop_end) jump_from_loop_end(n, mov(int_op(target_pc)));
+                    else go(target_pc, n.ctx, false);
+                };
                 if (taken) {
                     const MIR_label_t not_taken = label();
                     branch_if_zero(not_taken, reg_op(taken));
-                    go(target_pc, n.ctx, false);
+                    to_target();
                     place(not_taken);
                 } else {
-                    go(target_pc, n.ctx, false);
+                    to_target();
                     return;
                 }
             }

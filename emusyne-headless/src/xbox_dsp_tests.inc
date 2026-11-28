@@ -719,6 +719,39 @@ template<class Check> void dsp_execution_tests(Check check) {
         check(agrees({0x060480,3,0x0b20a0,5,0x0c0004,store_a,0x00000c},4,0),"a JSSET at LA");
         check(agrees({0x060480,3,0x0d1080,2,store_a,0x00000c,0x000000,0x000000,0x0c0008},5,8),"a BSR at LA to the word after it");
     }
+    // A taken jump, branch, bit branch or RTS at LA still counts the loop down (a console, for Jcc, JMP
+    // of one and two words, JCLR, Bcc and RTS): LC 5 to 4 at a side target with the loop still stacked,
+    // and a JMP to the top at LA ends the loop at LC 1, then runs on outside it.
+    k->reset();load({0x060580,3,0x000000,0x0c0006,0x0c0004,0x000000,0x0c0006});
+    check(run(3) && s.pc==6 && s.lc==4 && s.la==3 && (s.sr&0x8000) && s.sp==2,"a jump at LA counts the loop down and keeps it");
+    k->reset();load({0x060580,3,0x000000,0x0c0002});s.lc=0xab12;s.la=0xcd34;
+    check(run(9) && s.pc==2 && s.lc==1 && (s.sr&0x8000),"a jump to the top at LA counts LC down to 1");
+    check(run(2) && s.pc==2 && s.lc==0xab12 && s.la==0xcd34 && !(s.sr&0x8000) && !s.sp,"then ends the loop and runs on");
+    {
+        // DEC A each pass from A = 3; the flow at LA is taken when A reaches 0, or every pass with a side
+        // target that loops back while A is not 0. Both tiers, the console's counts.
+        const auto jump_agrees=[&](std::initializer_list<u32> program,u32 end_pc,u32 lc,bool looping) {
+            auto a=std::make_unique<DSP>(),b=std::make_unique<DSP>();
+            DSP56300::JIT::enable(*a,true,false);
+            for(auto *d:{a.get(),b.get()}) {
+                u32 at=0;
+                for(u32 w:program)d->program[at++]=w;
+                d->x[0x20]=0;d->cpu.accumulator[0]=3;d->cpu.lc=0xab12;d->cpu.la=0xcd34;
+            }
+            u64 ignored=0;
+            for(u32 pass=0;pass<8;++pass)if(!a->run(64,ignored))return false;
+            for(u32 i=0;i<400;++i)if(!b->execute_one())return false;
+            for(auto *d:{a.get(),b.get()})
+                if(d->cpu.pc!=end_pc || d->cpu.lc!=lc || bool(d->cpu.sr&0x8000)!=looping || d->cpu.sp!=(looping?2u:0u) || d->cpu.accumulator[0])return false;
+            return !a->jit->mismatches;
+        };
+        check(jump_agrees({0x060a80,3,0x00000a,0x0ea005,0x0c0004,0x0c0005},5,7,true),"a Jcc taken at LA");
+        check(jump_agrees({0x060380,3,0x00000a,0x0ea005,0x0c0004,0x0c0005},5,0xab12,false),"a Jcc taken at LA on the last pass ends the loop");
+        check(jump_agrees({0x060a80,4,0x00000a,0x0af080,6,0x0c0005,0x0e2002,0x0c0007},7,7,true),"a two-word JMP ending at LA");
+        check(jump_agrees({0x060a80,4,0x00000a,0x0a2080,6,0x0c0005,0x0e2002,0x0c0007},7,7,true),"a JCLR taken ending at LA");
+        check(jump_agrees({0x060a80,4,0x00000a,0x0d104a,3,0x0c0005,0x0c0006},6,7,true),"a Bcc taken ending at LA");
+        check(jump_agrees({0x060a80,6,0x00000a,0x0d0006,0x0e2002,0x0c0005,0x00000c},5,7,true),"an RTS at LA");
+    }
     k->reset();load({0x000203,4,0x200040,0x200055,0x00021a});s.data[0]=1;s.data[2]=3;
     check(run(10) && s.pc==5 && s.accumulator[0]==0x03000000ull && !(s.sr&0x18000) && !s.sp && !s.lc,"DO FOREVER ends by BRKcc");
     k->reset();load({0x06c400,2,store_a});

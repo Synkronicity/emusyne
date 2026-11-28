@@ -388,7 +388,7 @@ struct engine {
         if (!vector_mode && (cpu.sr & sr_lf) && return_pc == ((cpu.la + 1) & 0xffffff)) {
             const u32 after = return_pc;
             if (!dsp.loop_step(return_pc, why)) return false;
-            cpu.stepped_call = target == after && (cpu.sr & sr_lf) && after == ((cpu.la + 1) & 0xffffff);
+            cpu.stepped_call = (cpu.sr & sr_lf) && after == ((cpu.la + 1) & 0xffffff);
         }
         if (!push_entry(vector_mode ? cpu.resume_pc : return_pc, cpu.sr)) return false;
         if (vector_mode) cpu.sr = (cpu.sr & ~(sr_lf | sr_s0 | sr_s1 | sr_sa)) | sr_i;
@@ -1492,11 +1492,20 @@ bool core::execute_one() {
             cpu.vector_left = ins.words >= cpu.vector_left ? 0 : cpu.vector_left - ins.words;
         }
     } else {
-        // The loop steps when the instruction whose last word is at LA falls through: a REP's latched
-        // instruction after its final pass.
-        if ((cpu.sr & sr_lf) && next == fall_through && next == ((cpu.la + 1) & 0xffffff) && !cpu.repeat_left &&
-            !std::exchange(cpu.stepped_call, false) && !loop_step(next, why))
-            return stop(why, word);
+        // The loop steps when the instruction whose last word is at LA completes (a REP's latched
+        // instruction after its final pass). Falling through goes to the loop's top. A taken jump,
+        // branch, bit branch or RTS still counts LC down, or ends the loop at LC 1, and goes on to its
+        // target: measured on a console for Jcc, JMP of one and two words, JCLR, Bcc and RTS. A call has
+        // stepped already (call). A taken jump to the word after LA reads as falling through.
+        if ((cpu.sr & sr_lf) && fall_through == ((cpu.la + 1) & 0xffffff) && !cpu.repeat_left &&
+            !std::exchange(cpu.stepped_call, false)) {
+            if (next == fall_through) {
+                if (!loop_step(next, why)) return stop(why, word);
+            } else if (ins.kind == op::jump || ins.kind == op::branch || ins.kind == op::bit_branch || ins.kind == op::rts) {
+                u32 past = fall_through;
+                if (!loop_step(past, why)) return stop(why, word);
+            }
+        }
         cpu.pc = next;
     }
     // Exceptions the instruction raised are taken once it completes, except inside a REP or a

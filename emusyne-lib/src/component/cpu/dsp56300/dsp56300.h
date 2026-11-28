@@ -156,7 +156,7 @@ struct core {
         std::array<stack_entry, 16> stack{};
         // REP: the repeated instruction, fetched once, and the LC it restores.
         u32 repeat_left{}, repeat_pc{}, repeat_opcode{}, saved_lc{};
-        // A call at the end of a loop, to the word after the one it ends now, took the loop's step.
+        // A call at a loop's end took the loop's step, and a loop still ends there: the call's own step is skipped.
         bool stepped_call{};
         // Exceptions requested by the instruction that just ran, taken when it completes. A taken
         // exception runs its vector's two words in place of the next fetches, a fast interrupt; a JSR
