@@ -411,7 +411,8 @@ vec4 combine(){
     }
     uint f0=SPECIALIZED!=0u?SPEC_FINAL0:sw(49u),f1=SPECIALIZED!=0u?SPEC_FINAL1:sw(50u);
 #endif
-    vec4 color=nstage>0u?reg_r0:reg_t0;
+    // Both words 0 make every input register 0: a console draws 0, alpha 0 too.
+    vec4 color=vec4(0);
     if(f0!=0u||f1!=0u){
         vec4 sum=((f1&0x40u)!=0u?vec4(1)-reg_v1:reg_v1)+((f1&0x20u)!=0u?vec4(1)-reg_r0:reg_r0);
         reg_sum=(f1&0x80u)!=0u?clamp(sum,0.0,1.0):sum;

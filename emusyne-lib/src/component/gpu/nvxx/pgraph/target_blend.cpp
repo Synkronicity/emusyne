@@ -197,7 +197,8 @@ target_blend target_blend_of(const graphics::draw_capture_t &draw, u32 stage) {
     combiner.regs[13] = both(0.f, 0.f);
     const u32 stages = std::min<u32>(draw.combiner_control & 0xff, 8);
     for (u32 n = 0; n < stages; ++n) combiner.stage(n);
-    value out = stages ? combiner.regs[12] : combiner.regs[8];
+    // Both final words 0 make every input register 0: a console draws 0, alpha 0 too.
+    value out = both(0.f, 0.f);
     if (draw.final0 || draw.final1) {
         const u32 f0 = draw.final0, f1 = draw.final1;
         combiner.regs[14] = combiner.spare_sum(f1 & 0x40, f1 & 0x20, f1 & 0x80);
