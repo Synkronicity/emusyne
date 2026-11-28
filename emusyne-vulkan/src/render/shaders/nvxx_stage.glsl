@@ -95,7 +95,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     vec4 in_texel=vec4(0);
     if(s>0u&&in_stage<s)in_texel=texel(in_stage);
     vec3 dot_in=vec3(0);
-    if(s>0u&&mode>=9u&&mode!=15u&&mode!=16u)dot_in=dot_input(in_texel,(dot_mappings()>>((s-1u)*4u))&15u);
+    if(s>0u&&mode>=9u&&mode!=15u&&mode!=16u)dot_in=dot_input(dot_texel(in_texel,in_stage),(dot_mappings()>>((s-1u)*4u))&15u);
     if(mode==0u)t[s]=vec4(0,0,0,1);
     else if(mode==1u||mode==2u){
         if((ti.z&4u)!=0u){
@@ -147,7 +147,7 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         dots[2]=dot(p.xyz,dot_in);
         STAGE_CONST uint in3=(stage_inputs()>>20u)&15u;
         vec3 in3_dot=vec3(0);
-        if(in3<2u)in3_dot=dot_input(texel(in3),(dot_mappings()>>8u)&15u);
+        if(in3<2u)in3_dot=dot_input(dot_texel(texel(in3),in3),(dot_mappings()>>8u)&15u);
         float dot3=dot(v_tex3.xyz,in3_dot);
         vec3 n=vec3(dots[1],dots[2],dot3);
         if(cube)t[s]=STAGE(fetch_cube)(PASS_AND n);else t[s]=STAGE(sample_stage)(PASS_AND cube_coord(n).xy,0.0);

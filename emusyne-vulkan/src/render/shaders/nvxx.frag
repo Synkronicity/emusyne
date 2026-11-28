@@ -161,6 +161,15 @@ float sign3(float x){x*=255.0;return x>=128.0?(x-256.0)/127.0:x/127.0;}
 // sqrt(1 - HI^2 - LO^2).
 float sign1(float x){x*=255.0;return (x-128.0)/127.0;}
 float sign2(float x){x*=255.0;return x>=128.0?(x-255.5)/127.5:(x+0.5)/127.5;}
+// A Y16 texel (32h swizzled, 35h linear: one 16-bit word, the zeta read as Y16 among them) enters a dot product as the
+// bytes A = R = FFh, G = the word's high byte and B its low one, so a constant x term carries an offset and the y and z
+// terms the depth (Midtown Madness 3's headlight cones, light offset x 1 + ray x depth, and its fog row).
+vec4 dot_texel(vec4 c,uint s){
+    uint f=tex_info(s).w;
+    if(f!=0x32u&&f!=0x35u)return c;
+    uint w=uint(round(clamp(c.r,0.0,1.0)*65535.0));
+    return vec4(1.0,float(w>>8u)/255.0,float(w&255u)/255.0,1.0);
+}
 vec3 dot_input(vec4 c,uint mapping){
     if(mapping==1u)return vec3(sign1(c.r),sign1(c.g),sign1(c.b));
     if(mapping==2u)return vec3(sign2(c.r),sign2(c.g),sign2(c.b));
