@@ -28,6 +28,10 @@ layout(location=7) noperspective out float v_q;
 layout(location=8) flat out vec4 v_diffuse_flat;
 layout(location=9) flat out vec4 v_specular_flat;
 layout(location=10) noperspective out float v_line;
+#ifdef NVXX_W_PLANE
+// The vertex's place on the screen (NDC) and 1/w, for the fragment stage's w-buffer depth (nvxx.frag pixel_w).
+layout(location=11) out vec3 v_plane;
+#endif
 
 layout(push_constant) uniform Push {
     vec2 surface_size;
@@ -122,6 +126,9 @@ void main() {
 #endif
     const float q = 1.0 / w;
     v_q = q;
+#ifdef NVXX_W_PLANE
+    v_plane = vec3(gl_Position.xy / gl_Position.w, q);
+#endif
     // Points take SET_POINT_SIZE, a POINT polygon mode's too, or with SET_POINT_PARAMS_ENABLE the
     // transform's size for the vertex.
     gl_PointSize = (pc.flags & 128u) != 0u ? max(1.0, transformed[at + 8u].x * pc.point_size) : pc.point_size;

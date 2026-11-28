@@ -309,6 +309,20 @@ bool vk_context::create_logical_device() {
         if (fsi.fragmentShaderPixelInterlock) { exts.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME); frag_shader_interlock = true; }
     }
     if (console_diagnostics && announcing == this) printf("vk: fragment_shader_interlock (pixel) = %s\n", frag_shader_interlock ? "yes" : "no");
+    // MoltenVK has it, but SPIRV-Cross takes no per-vertex inputs ("PerVertexKHR decoration is not supported
+    // in MSL"), so a pipeline reading them does not build.
+#if !defined(__APPLE__)
+    if (device_ext_available(phys, "VK_KHR_fragment_shader_barycentric")) {
+        VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.pNext = &barycentric;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        if (barycentric.fragmentShaderBarycentric) {
+            exts.push_back("VK_KHR_fragment_shader_barycentric");
+            fragment_barycentric = true;
+        }
+    }
+#endif
 
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
@@ -367,6 +381,13 @@ bool vk_context::create_logical_device() {
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fsi_en = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
     fsi_en.fragmentShaderPixelInterlock = VK_TRUE;
     if (frag_shader_interlock) dr.pNext = &fsi_en;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric_en = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    barycentric_en.fragmentShaderBarycentric = VK_TRUE;
+    if (fragment_barycentric) {
+        barycentric_en.pNext = dr.pNext;
+        dr.pNext = &barycentric_en;
+    }
 
     VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
