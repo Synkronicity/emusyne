@@ -71,6 +71,7 @@ value argb(u32 c) {
 }
 
 struct combiners {
+    static constexpr f32 half = 128.f / 255.f; // a console's half in the bias mappings
     const graphics::draw_capture_t &draw;
     value regs[16]{};
     value c0, c1;
@@ -92,8 +93,8 @@ struct combiners {
             case 0x20: return affine(clamped(x, 0.f, 1.f), -1.f, 1.f);
             case 0x40: return affine(clamped(x, 0.f, infinity), 2.f, -1.f);
             case 0x60: return affine(clamped(x, 0.f, infinity), -2.f, 1.f);
-            case 0x80: return affine(clamped(x, 0.f, infinity), 1.f, -.5f);
-            case 0xa0: return affine(clamped(x, 0.f, infinity), -1.f, .5f);
+            case 0x80: return affine(clamped(x, 0.f, infinity), 1.f, -half);
+            case 0xa0: return affine(clamped(x, 0.f, infinity), -1.f, half);
             case 0xe0: return affine(x, -1.f, 0.f);
             default: return x;
         }
@@ -101,9 +102,9 @@ struct combiners {
 
     static value mapped(const value &x, u32 m) {
         switch (m) {
-            case 0x08: return affine(x, 1.f, -.5f);
+            case 0x08: return affine(x, 1.f, -half);
             case 0x10: return affine(x, 2.f, 0.f);
-            case 0x18: return affine(x, 2.f, -1.f);
+            case 0x18: return affine(x, 2.f, -2.f * half);
             case 0x20: return affine(x, 4.f, 0.f);
             case 0x30: return affine(x, .5f, 0.f);
             default: return x;

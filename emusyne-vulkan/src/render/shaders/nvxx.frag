@@ -274,15 +274,15 @@ vec4 blend_pixel(vec4 s,vec4 d){
 // takes the same way), and mappings arithmetically, with no table (a constant array indexed at run time
 // is copied into each invocation): an input's (bits 7:5, m) is clamp(x, lo, hi) * scale + bias, with
 // lo 0 but for the signed mappings (6, 7), hi 1 for unsigned invert (1) alone, scale -1 for odd m and 2
-// for the expansions (2, 3), and bias -scale times 1 for invert and the expansions or 1/2 for the half
+// for the expansions (2, 3), and bias -scale times 1 for invert and the expansions or 128/255 for the half
 // biases; an output's (bits 5:3 of its word's top half) is a scale of 2 (2, 3), 4 (4) or 1/2 (6) and a
-// bias of -1/2 (1) or -1 (3).
+// bias of -128/255 (1) or -256/255 (3): a console's half is 128/255.
 vec4 input_mapping(uint m){
-    float sign=(m&1u)!=0u?-1.0:1.0,k=m==1u||m==2u||m==3u?1.0:m==4u||m==5u?0.5:0.0;
+    float sign=(m&1u)!=0u?-1.0:1.0,k=m==1u||m==2u||m==3u?1.0:m==4u||m==5u?128.0/255.0:0.0;
     return vec4(m>=6u?-3.0e38:0.0,m==1u?1.0:3.0e38,sign*((m>>1)==1u?2.0:1.0),-sign*k);
 }
 vec2 output_mapping(uint m){
-    return vec2(m==2u||m==3u?2.0:m==4u?4.0:m==6u?0.5:1.0,m==1u?-0.5:m==3u?-1.0:0.0);
+    return vec2(m==2u||m==3u?2.0:m==4u?4.0:m==6u?0.5:1.0,m==1u?-128.0/255.0:m==3u?-256.0/255.0:0.0);
 }
 // An input byte, bit 4: the colour portion reads the register's alpha in every channel, the alpha
 // portion its alpha, or else its blue.
