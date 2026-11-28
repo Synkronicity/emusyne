@@ -543,7 +543,7 @@ public:
         bool is_folder = false, bool remember = true);
     bool eject_launch_resource(std::string_view slot_id, config_apply_phase phase = CAP_runtime, bool remember = true);
     void set_resource_binding_overrides(const std::vector<std::pair<std::string, std::string>> &bindings);
-    bool apply_configured_resource_bindings(AppSettings *settings);
+    bool apply_configured_resource_bindings(AppSettings *settings, std::string_view launch_slot = {});
     const resource_reference_description *launch_resource_for_media(const physical_io_device &pio) const;
     const resource_reference_description *launch_resource_for_path(std::string_view path) const;
     std::string peripheral_profile_game_id() const;

@@ -1687,7 +1687,8 @@ u32 full_system::setup_system_from_path(
     setup_display2();
     setup_bios();
     setup_debugger_interface();
-    apply_configured_resource_bindings(settings);
+    const resource_reference_description *launch_slot = path && path[0] ? launch_resource_for_path(path) : nullptr;
+    apply_configured_resource_bindings(settings, launch_slot ? launch_slot->id.value : std::string_view{});
 
     ROMs.clear();
     launch_path = path ? path : "";
@@ -3500,13 +3501,14 @@ bool full_system::eject_launch_resource(std::string_view slot_id, config_apply_p
     return !machine->devices->find_resource_binding({slot_id});
 }
 
-bool full_system::apply_configured_resource_bindings(AppSettings *settings) {
+bool full_system::apply_configured_resource_bindings(AppSettings *settings, std::string_view launch_slot) {
     if (!construction_request.mode) return true;
     bool success = true;
     missing_resources.clear();
     const bool applying_overrides = use_resource_binding_overrides;
     for (const resource_reference_description &reference : construction_request.mode->launch_resources) {
         const std::string slot_id(reference.id.value);
+        if (slot_id == launch_slot) continue;
         std::string path;
         if (use_resource_binding_overrides) {
             auto binding = std::find_if(resource_binding_overrides.begin(), resource_binding_overrides.end(),
