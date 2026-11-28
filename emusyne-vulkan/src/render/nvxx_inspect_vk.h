@@ -54,8 +54,9 @@ struct NVxx_inspector {
         bool fog{true};
     };
     static u32 false_color(u32 coloring, u32 number, const NVxx::graphics::render_command &command);
+    // With frame_gpu_ms, and the renderer's gpu_timing, the GPU time of the frame's own renders.
     bool replay(const NVxx_inspect_frame &frame, const NVxx_inspect_frame *warm, const options &chosen,
-                const std::vector<NVxx_inspect_seed> &seeds = {});
+                const std::vector<NVxx_inspect_seed> &seeds = {}, f64 *frame_gpu_ms = nullptr);
     static std::vector<u32> unseeded(const NVxx_inspect_frame &frame, const NVxx_inspect_frame *warm);
     static std::vector<u32> sampled(const NVxx_inspect_frame &frame);
     struct plan {
