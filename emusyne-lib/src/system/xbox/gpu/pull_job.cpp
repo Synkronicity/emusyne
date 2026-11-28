@@ -14,13 +14,22 @@
 #endif
 
 namespace XBOX {
-// TEMP XBOX_PULL_JOB: a flip's pull off the CPU's thread (docs: the census found the CPU touches little
-// while one would run: PFB's write-back fence, PUT, GET, the vblank handler's registers).
+// The pull job: on the dynamic clock, uncapped, the GPU's command pull runs on its own host thread while the CPU
+// runs beside it (every PUT kick; mode 1, for tests, takes only a flip's pull). On by default on x86 hosts; on ARM
+// the resident runtime cannot run it beside the CPU (under EL1 its thread dies in the host-service call).
+// XBOX_PULL_JOB=0, 1 or 2 overrides it for tests.
+#if defined(__x86_64__) || defined(_M_X64)
+constexpr u32 default_pull_job = 2;
+#else
+constexpr u32 default_pull_job = 0;
+#endif
+
 void core::start_pull_job() {
     const char *v = test_env("XBOX_PULL_JOB");
-    if (!v || !*v || *v == '0' || !dynamic.enabled || dynamic.paced || pull_job.on) return;
+    const u32 mode = v && *v ? (*v == '0' ? 0u : *v == '1' ? 1u : 2u) : default_pull_job;
+    if (!mode || !dynamic.enabled || dynamic.paced || pull_job.on) return;
     pull_job.on = true;
-    gpu.pull_job_mode = *v == '1' ? 1 : 2;
+    gpu.pull_job_mode = mode;
     pull_job.resting = pull_job.trial = false;
     pull_job.vblanks = 0;
     pull_job.rest_span = pull_job.rest_first;
