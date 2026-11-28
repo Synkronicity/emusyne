@@ -313,6 +313,7 @@ constexpr title_entry titles[] = {
     {0x45410029, {.widescreen = true}}, // Ty the Tasmanian Tiger
     {0x45410063, {.widescreen = true}}, // Ty the Tasmanian Tiger 2: Bush Rescue
     {0x41560055, {.widescreen = true}}, // Ty the Tasmanian Tiger 3: Night of the Quinkan
+    {0x4d4a000c, {.drive_timing = 2}}, // Ultra Bust-a-Move
     {0x45410060, {.widescreen = true}}, // The Urbz: Sims In The City
     {0x49470034, {.widescreen = true}}, // V-Rally 3
     {0x54540016, {.widescreen = true}}, // Virtual Pool
