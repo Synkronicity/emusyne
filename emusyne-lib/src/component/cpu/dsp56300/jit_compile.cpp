@@ -576,6 +576,15 @@ struct emitter {
     struct rep_state { MIR_reg_t remaining{}, saved{}; u32 pc{}, word{}; };
     const rep_state *in_rep{};
     bool loop_active{}, loop_broken{}, patching{};
+    // DOs compiled where no interpreter exit may guard their pushes (inside a REP, a fast interrupt's words or
+    // checked code): theirs can carry P past 15, so their loop's end may not take P >= 2 for granted.
+    std::vector<std::pair<u32, u32>> unguarded_loops;
+    [[nodiscard]] bool loop_guarded(const frame &l) const {
+        return std::find(unguarded_loops.begin(), unguarded_loops.end(), std::pair<u32, u32>{l.top, l.last}) == unguarded_loops.end();
+    }
+    [[nodiscard]] bool top_loop_guarded(u32 context_index) const {
+        return flow.top_loop(context_index) && loop_guarded(flow.contexts[context_index].frames.back());
+    }
     struct loop_exit_point { MIR_insn_t after{}; u32 stored{}; };
     std::vector<loop_exit_point> loop_exits;
     void loop_exit_stores() {
@@ -3063,7 +3072,7 @@ struct emitter {
     void emit_enddo(const node &n) {
         if (loop_active) loop_broken = true;
         flush();
-        const MIR_reg_t raised = end_loop_status(flow.top_loop(n.ctx));
+        const MIR_reg_t raised = end_loop_status(top_loop_guarded(n.ctx));
         if (n.ctx_after == dynamic_context) {
             leave_after_instruction(n);
             return;
@@ -3086,7 +3095,7 @@ struct emitter {
         if (ins.condition < 16) branch_if_zero(stay, reg_op(condition(ins.condition)));
         if (flow.top_loop(n.ctx)) {
             const u32 next = (flow.contexts[n.ctx].frames.back().last + 1) & 0xffffff;
-            const MIR_reg_t raised = end_loop_status(true);
+            const MIR_reg_t raised = end_loop_status(top_loop_guarded(n.ctx));
             if (next == next_pc) leave_after_instruction(n);
             else {
                 const MIR_label_t go_on = label();
@@ -3261,7 +3270,7 @@ struct emitter {
             loop_exit_stores();
             const u32 carried = dirty;
             dirty = 0;
-            end_loop_call(n, true);
+            end_loop_call(n, loop_guarded(l));
             go(l.last + 1, flow.pop(c), leave);
             dirty = carried;
             patching = true;
@@ -3276,7 +3285,7 @@ struct emitter {
         }
         const MIR_label_t again = label();
         branch(MIR_BNE, again, loop_count(count), int_op(1));
-        end_loop_call(n, true);
+        end_loop_call(n, loop_guarded(l));
         go(l.last + 1, flow.pop(c), leave);
         place(again);
         step_back(count);
@@ -3491,6 +3500,7 @@ struct emitter {
         flush();
         const bool checked = may_interpret() && !(key().omr_bits & (1u << 20));
         if (checked) branch(MIR_UBGT, interpret_exit(), reg_op(compute(MIR_AND, reg_op(mov(mem32(o_sp))), int_op(15))), int_op(13));
+        else unguarded_loops.push_back({next_pc, last_address});
         const MIR_reg_t leave = push_call(reg_op(mov(mem32(o_la))), reg_op(resident ? get(item_lc) : mov(mem32(o_lc))), checked);
         MIR_reg_t count{};
         if (!forever) {
