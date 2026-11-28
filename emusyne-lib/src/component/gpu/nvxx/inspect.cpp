@@ -381,6 +381,8 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
     if (draw.fixed_function && draw.fixed_function->two_side) appendf(out, " two-side");
     if (draw.raster.stipple_enable) appendf(out, " stipple");
     if (draw.raster.logic_op_enable) appendf(out, " logic-op %04x", draw.raster.logic_op);
+    if (draw.raster.line_smooth) appendf(out, " line-smooth");
+    if (draw.raster.poly_smooth) appendf(out, " poly-smooth");
     if (draw.raster.antialiasing_control) appendf(out, " aa %08x", draw.raster.antialiasing_control);
     if (draw.prim == 1 || rs.front_polygon_mode == 0x1b00)
         appendf(out, " point %g%s", static_cast<f32>(draw.raster.point_size) / 8.f, draw.raster.point_sprite ? " sprite" : "");

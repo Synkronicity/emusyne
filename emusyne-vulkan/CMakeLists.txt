@@ -104,26 +104,6 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (writes depth) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
-# And for faces with SET_POLY_SMOOTH_ENABLE, each coverage-scaling its alpha (fragment barycentrics):
-# without and with its own depth.
-set(_out "${DC_SHADER_GEN_DIR}/nvxx_smooth.frag.spv.inc")
-add_custom_command(OUTPUT "${_out}"
-        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_POLY_SMOOTH=1
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
-        COMMENT "glslc nvxx.frag (smoothed faces) -> SPIR-V" VERBATIM)
-list(APPEND DC_SHADER_OUTS "${_out}")
-set(_out "${DC_SHADER_GEN_DIR}/nvxx_smooth_depth.frag.spv.inc")
-add_custom_command(OUTPUT "${_out}"
-        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_POLY_SMOOTH=1
-                -DNVXX_WRITES_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
-        COMMENT "glslc nvxx.frag (smoothed faces, writes depth) -> SPIR-V" VERBATIM)
-list(APPEND DC_SHADER_OUTS "${_out}")
 # And for the draws that blend into the target the pixel they read from it (NVxx::target_blend_of): a
 # dual-source blend's two outputs, without and with its own depth.
 set(_out "${DC_SHADER_GEN_DIR}/nvxx_blend.frag.spv.inc")
@@ -145,9 +125,8 @@ add_custom_command(OUTPUT "${_out}"
         COMMENT "glslc nvxx.frag (target blend, writes depth) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # And for the draws whose pixel the blender or the colour mask takes from the target (dynamic rendering
-# local read): plain, writing its own depth, smoothed, and both.
-foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_smooth;-DNVXX_POLY_SMOOTH=1"
-                 "reads_smooth_depth;-DNVXX_POLY_SMOOTH=1;-DNVXX_WRITES_DEPTH=1")
+# local read): plain and writing its own depth.
+foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1")
     list(GET _variant 0 _name)
     list(SUBLIST _variant 1 -1 _defines)
     set(_out "${DC_SHADER_GEN_DIR}/nvxx_${_name}.frag.spv.inc")

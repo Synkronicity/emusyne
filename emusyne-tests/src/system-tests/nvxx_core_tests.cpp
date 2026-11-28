@@ -1121,15 +1121,13 @@ void raster_state(const NVxx::chip &model) {
     require(b.gpu.pgraph.render_state.depth_clamp == 1, model.name, "no clip range control past clamping");
     b.gpu.pgraph_method(0, 0x037c, 0x1d02);
     require(b.gpu.pgraph.raster.shade_mode == 0x1d00, model.name, "only flat and smooth shading");
-    // A stage program running DOT_ZW (0Ah) in stage 2 replaces the fragment's depth; smoothed faces
-    // pick their pipeline by the render state too.
+    // A stage program running DOT_ZW (0Ah) in stage 2 replaces the fragment's depth.
     b.gpu.pgraph_method(0, 0x1e70, 0x11 << 5 | 0x0a << 10);
     require(b.gpu.pgraph.render_state.depth_replace == 1, model.name, "DOT_ZW replaces the depth");
     b.gpu.pgraph_method(0, 0x1e70, 0x11 << 5);
     require(b.gpu.pgraph.render_state.depth_replace == 0, model.name, "without DOT_ZW the depth stays");
     b.gpu.pgraph_method(0, 0x0324, 1);
-    require(b.gpu.pgraph.render_state.poly_smooth == 1 && b.gpu.pgraph.raster.poly_smooth == 1, model.name,
-            "SET_POLY_SMOOTH_ENABLE reaches the render state");
+    require(b.gpu.pgraph.raster.poly_smooth == 1, model.name, "SET_POLY_SMOOTH_ENABLE is kept");
     b.gpu.pgraph_method(0, 0x0324, 0);
     b.gpu.pgraph_method(0, 0x1720, 0x1000);
     b.gpu.pgraph_method(0, 0x1760, 2 | 3 << 4 | 12 << 8);

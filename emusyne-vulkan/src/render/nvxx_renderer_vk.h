@@ -246,7 +246,7 @@ private:
     } in_pass;
     u64 generic_key(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend,
                     bool blender = false) const;
-    u32 fragment_variant(const NVxx::graphics::render_state_t &state, topology assembly, NVxx::target_blend blend) const;
+    u32 fragment_variant(const NVxx::graphics::render_state_t &state, NVxx::target_blend blend) const;
     void prebuild_generic();
     struct generic_prebuild;
     std::unique_ptr<generic_prebuild> prebuild;
@@ -305,10 +305,8 @@ private:
         const std::array<VkImageView, 4> &signed_views, const std::array<VkSampler, 4> &samplers);
     bool add_descriptor_pool();
     VkShaderModule vertex_shader{}, fragment_shader{}, depth_fragment_shader{};
-    VkShaderModule smooth_fragment_shader{}, smooth_depth_fragment_shader{};
     VkShaderModule blend_fragment_shader{}, blend_depth_fragment_shader{};
-    VkShaderModule reads_fragment_shader{}, reads_depth_fragment_shader{}, reads_smooth_fragment_shader{},
-                   reads_smooth_depth_fragment_shader{};
+    VkShaderModule reads_fragment_shader{}, reads_depth_fragment_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
     bool stereo{};
@@ -331,7 +329,7 @@ private:
     [[nodiscard]] colour_write writing_of(const NVxx::graphics::render_state_t &state, NVxx::target_blend target,
                                           bool blender = false) const;
     struct fixed_set {
-        static constexpr u32 count = 4 * 2 * 2 * 2 * 2 * 2;
+        static constexpr u32 count = 4 * 2 * 2 * 2 * 2;
         enum : u8 { waiting, building, built };
         std::array<std::atomic<u8>, count> progress{};
         std::array<VkPipeline, count> pipelines{};

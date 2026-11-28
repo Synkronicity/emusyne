@@ -1,9 +1,6 @@
 #version 450
 #extension GL_EXT_multiview : enable
 #extension GL_GOOGLE_include_directive : require
-#ifdef NVXX_POLY_SMOOTH
-#extension GL_EXT_fragment_shader_barycentric : require
-#endif
 
 // The values divided by w with 1/w, across the screen (nvxx.vert), each divided back where it is
 // read: perspective-correct, as the card makes them.
@@ -448,11 +445,6 @@ void main(){
 #ifdef NVXX_READS_TARGET
     target_texel=subpassLoad(target_pixel);
 #endif
-#ifdef NVXX_POLY_SMOOTH
-    vec3 bary=gl_BaryCoordEXT,bary_dx=dFdx(bary),bary_dy=dFdy(bary);
-    vec3 edge=bary/max(sqrt(bary_dx*bary_dx+bary_dy*bary_dy),vec3(1e-6));
-    float coverage=clamp(min(edge.x,min(edge.y,edge.z))+0.5,0.0,1.0);
-#endif
     // The depth against the clip range, SET_CLIP_MIN/MAX: culled outside it or clamped into it. A
     // w-buffer's depth, CONTROL0 Z_PERSPECTIVE: w interpolated with perspective, with the polygon
     // offset, which the rasteriser applies only to the depth it makes.
@@ -520,9 +512,6 @@ void main(){
     out_factor=clamp(vec4(m.rgb,na.a),0.0,1.0);
 #else
     vec4 color=combine();
-#endif
-#ifdef NVXX_POLY_SMOOTH
-    color.a*=coverage;
 #endif
     if((pc.flags&256u)!=0u)color.a*=clamp(0.5*pc.line_width+0.5-abs(v_line),0.0,1.0);
     FRAG_CONST uint alpha_func=alpha_test();

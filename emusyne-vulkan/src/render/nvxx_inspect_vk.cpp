@@ -105,8 +105,6 @@ void show_as(NVxx::graphics::draw_capture_t &draw, u32 argb, bool on_top) {
     rs.alpha_test_enable = 0;
     rs.dither_enable = 0;
     rs.depth_replace = 0;
-    rs.poly_smooth = 0;
-    draw.raster.poly_smooth = 0;
     draw.raster.stipple_enable = 0;
     draw.raster.logic_op_enable = 0;
     draw.raster.window_clip_type = 0;
@@ -334,7 +332,7 @@ void NVxx_inspector::stencil_image(const std::vector<u8> &stencil, std::vector<u
 }
 
 namespace {
-constexpr u32 capture_magic = 0x4658564e, capture_version = 7;
+constexpr u32 capture_magic = 0x4658564e, capture_version = 8;
 
 struct capture_writer {
     std::FILE *file{};
@@ -431,7 +429,11 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
             in.shared(draw.program);
             in.shared(draw.constants);
             in.shared(draw.fixed_function);
-#define NVXX_READ(field) in.pod(draw.field);
+            // Before version 8 the render state ended with SET_POLY_SMOOTH_ENABLE's copy.
+#define NVXX_READ(field)                                                                 \
+            in.pod(draw.field);                                                          \
+            if constexpr (std::is_same_v<decltype(draw.field), decltype(draw.rs)>)       \
+                if (version < 8) { u32 poly_smooth = 0; in.pod(poly_smooth); }
             NVXX_DRAW_VALUES(NVXX_READ)
 #undef NVXX_READ
             in.vec(draw.vertices);

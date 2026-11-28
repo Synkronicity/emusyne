@@ -72,8 +72,6 @@ struct graphics {
         // SET_SHADER_STAGE_PROGRAM (1E70h) runs DOT_ZW (mode 0Ah) in a stage: the fragment's depth
         // is replaced, so a draw writes its own.
         u32 depth_replace{};
-        // SET_POLY_SMOOTH_ENABLE (324h): a face's coverage of each pixel scales its alpha.
-        u32 poly_smooth{};
     } render_state;
     // SET_COLOR_MASK (358h) as written. The render state's mask keeps the channels the target's format stores
     // (stored_color_mask), set again with the format, so a draw writing none of them leaves the target alone.
@@ -94,7 +92,9 @@ struct graphics {
         // Points: SET_POINT_SIZE (43Ch, eighths of a pixel), the size's attenuation with distance
         // (SET_POINT_PARAMS_ENABLE 318h, SET_POINT_PARAMS A30h: eight floats), and point sprites
         // (SET_POINT_SMOOTH_ENABLE 31Ch: texture coordinate 3 runs across each point). SET_LINE_WIDTH
-        // (380h, eighths of a pixel) and the smoothing of lines and faces (320h, 324h).
+        // (380h, eighths of a pixel) and the smoothing of lines and faces (320h, 324h). Faces smoothed show
+        // no seam where they meet on the console (2002 FIFA World Cup's pitch, Conker's text, ESPN Winter
+        // X-Games' snow), so the renderer draws them as it draws faces that are not.
         u32 point_size{8}, point_params_enable{}, point_sprite{}, line_width{8}, line_smooth{}, poly_smooth{};
         std::array<u32, 8> point_params{};
         // SET_SHADE_MODE (37Ch: 1D00h flat, 1D01h smooth) and SET_PROVOKING_VERTEX (9FCh): the vertex

@@ -41,7 +41,7 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
             case 0x0318: pgraph.raster.point_params_enable = parameter & 1; return method_outcome::applied;
             case 0x031c: pgraph.raster.point_sprite = parameter & 1; return method_outcome::applied;
             case 0x0320: pgraph.raster.line_smooth = parameter & 1; return method_outcome::applied;
-            case 0x0324: pgraph.raster.poly_smooth = pgraph.render_state.poly_smooth = parameter & 1; return method_outcome::applied;
+            case 0x0324: pgraph.raster.poly_smooth = parameter & 1; return method_outcome::applied;
             case 0x037c:
                 if (parameter != 0x1d00 && parameter != 0x1d01) return method_outcome::rejected;
                 pgraph.raster.shade_mode = parameter;

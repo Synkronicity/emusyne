@@ -36,8 +36,6 @@ struct vk_context {
     bool dual_source_blend{};
     bool texture_compression_bc{};
     bool frag_shader_interlock{};
-    // VK_KHR_fragment_shader_barycentric: a fragment's barycentric coordinates.
-    bool fragment_barycentric{};
     bool dynamic_rendering{};
     // VK_KHR_dynamic_rendering_local_read: a fragment reads the colour attachment's pixel it draws;
     // framebuffer fetch on Metal.

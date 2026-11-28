@@ -37,12 +37,6 @@ const u32 nvxx_fragment_spv[] = {
 const u32 nvxx_depth_fragment_spv[] = {
 #include "nvxx_depth.frag.spv.inc"
 };
-const u32 nvxx_smooth_fragment_spv[] = {
-#include "nvxx_smooth.frag.spv.inc"
-};
-const u32 nvxx_smooth_depth_fragment_spv[] = {
-#include "nvxx_smooth_depth.frag.spv.inc"
-};
 const u32 nvxx_blend_fragment_spv[] = {
 #include "nvxx_blend.frag.spv.inc"
 };
@@ -54,12 +48,6 @@ const u32 nvxx_reads_fragment_spv[] = {
 };
 const u32 nvxx_reads_depth_fragment_spv[] = {
 #include "nvxx_reads_depth.frag.spv.inc"
-};
-const u32 nvxx_reads_smooth_fragment_spv[] = {
-#include "nvxx_reads_smooth.frag.spv.inc"
-};
-const u32 nvxx_reads_smooth_depth_fragment_spv[] = {
-#include "nvxx_reads_smooth_depth.frag.spv.inc"
 };
 const u32 nvxx_transform_spv[] = {
 #include "nvxx_transform.comp.spv.inc"
@@ -231,7 +219,7 @@ u64 hash_render_state(const NVxx::graphics::render_state_t &state, bool dynamic,
     std::array<u32, 20> key{blend, blend ? state.blend_sfactor : 0, blend ? state.blend_dfactor : 0,
                             blend ? state.blend_equation : 0,
                             shader_blends ? 0x100u | static_cast<u32>(writing) : state.color_mask,
-                            writes_depth(state), state.poly_smooth != 0};
+                            writes_depth(state)};
     if (!dynamic) {
         const u32 face_mode = state.cull_enable && state.cull_face == 0x0404 ? state.back_polygon_mode
                                                                              : state.front_polygon_mode;
@@ -477,14 +465,10 @@ u64 shader_hash() {
     add(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv);
     add(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     add(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
-    add(nvxx_smooth_fragment_spv, sizeof nvxx_smooth_fragment_spv);
-    add(nvxx_smooth_depth_fragment_spv, sizeof nvxx_smooth_depth_fragment_spv);
     add(nvxx_blend_fragment_spv, sizeof nvxx_blend_fragment_spv);
     add(nvxx_blend_depth_fragment_spv, sizeof nvxx_blend_depth_fragment_spv);
     add(nvxx_reads_fragment_spv, sizeof nvxx_reads_fragment_spv);
     add(nvxx_reads_depth_fragment_spv, sizeof nvxx_reads_depth_fragment_spv);
-    add(nvxx_reads_smooth_fragment_spv, sizeof nvxx_reads_smooth_fragment_spv);
-    add(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
     add(nvxx_transform_spv, sizeof nvxx_transform_spv);
     add(nvxx_transform_general_spv, sizeof nvxx_transform_general_spv);
     add(nvxx_transform_generated_spv, sizeof nvxx_transform_generated_spv);
@@ -817,10 +801,6 @@ bool NVxx_renderer::setup(vk_context *context) {
                            : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
     fragment_shader = load_draw_shader(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     depth_fragment_shader = load_draw_shader(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
-    if (ctx->fragment_barycentric) {
-        smooth_fragment_shader = load_draw_shader(nvxx_smooth_fragment_spv, sizeof nvxx_smooth_fragment_spv);
-        smooth_depth_fragment_shader = load_draw_shader(nvxx_smooth_depth_fragment_spv, sizeof nvxx_smooth_depth_fragment_spv);
-    }
     if (ctx->frag_stores_atomics &&
         ensure_buffer(far_reads, target_kind_limit / 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false))
         std::memset(far_reads.map, 0, far_reads.capacity);
@@ -831,11 +811,6 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (!stereo && !ctx->dynamic_blend && ctx->local_read && far_reads.buffer && local_read_ordered()) {
         reads_fragment_shader = load_draw_shader(nvxx_reads_fragment_spv, sizeof nvxx_reads_fragment_spv);
         reads_depth_fragment_shader = load_draw_shader(nvxx_reads_depth_fragment_spv, sizeof nvxx_reads_depth_fragment_spv);
-        if (ctx->fragment_barycentric) {
-            reads_smooth_fragment_shader = load_draw_shader(nvxx_reads_smooth_fragment_spv, sizeof nvxx_reads_smooth_fragment_spv);
-            reads_smooth_depth_fragment_shader =
-                load_draw_shader(nvxx_reads_smooth_depth_fragment_spv, sizeof nvxx_reads_smooth_depth_fragment_spv);
-        }
     }
     if (!vertex_shader || !fragment_shader) return false;
     clear_vertex = load_shader(nvxx_clear_vertex_spv, sizeof nvxx_clear_vertex_spv);
@@ -1157,7 +1132,7 @@ void NVxx_renderer::ensure_state_buffer(size_t bytes) {
     state_map = info.pMappedData;
 }
 
-static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw, bool smoothing) {
+static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw) {
     constexpr const char *area = "NVxx renderer";
     for (u32 stage = 0; stage < 4; ++stage) {
         const u32 mode = (draw.stage_program >> (stage * 5)) & 31;
@@ -1178,8 +1153,6 @@ static void report_unmodelled_draw(const NVxx::graphics::draw_capture_t &draw, b
     if (!lines && draw.prim != 1 && draw.raster.line_smooth &&
         (draw.rs.front_polygon_mode == 0x1b01 || draw.rs.back_polygon_mode == 0x1b01))
         report_unmodelled(area, "line smoothing of a LINE polygon mode's edges");
-    if (!lines && draw.prim != 1 && draw.raster.poly_smooth && !smoothing)
-        report_unmodelled(area, "polygon smoothing (SET_POLY_SMOOTH_ENABLE): no fragment barycentrics on this device");
 }
 
 namespace {
@@ -1190,7 +1163,7 @@ constexpr u32 biased_bit = 1u << 9, signed_bit = 1u << 10;
 
 NVxx_renderer::draw_state_gpu NVxx_renderer::make_state(
     const NVxx::graphics::draw_capture_t &draw) {
-    report_unmodelled_draw(draw, smooth_fragment_shader != VK_NULL_HANDLE);
+    report_unmodelled_draw(draw);
     draw_state_gpu state{};
     state.color_icw = draw.color_icw; state.color_ocw = draw.color_ocw;
     state.alpha_icw = draw.alpha_icw; state.alpha_ocw = draw.alpha_ocw;
@@ -1333,20 +1306,15 @@ colour_write NVxx_renderer::writing_of(const NVxx::graphics::render_state_t &sta
     return state.color_mask & 0x01010101u ? colour_write::read : colour_write::none;
 }
 
-// SET_POLY_SMOOTH_ENABLE filled faces scale their alpha by their coverage.
-u32 NVxx_renderer::fragment_variant(const NVxx::graphics::render_state_t &state, topology assembly,
-                                    NVxx::target_blend blend) const {
-    const u32 depth = writes_depth(state) ? 1 : 0;
-    if (blend != NVxx::target_blend::none) return 4 + depth;
-    const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
-                        smooth_depth_fragment_shader;
-    return (smooth ? 2 : 0) + depth;
+// The fragment shader: plain or blending into the target, each without and with its own depth.
+u32 NVxx_renderer::fragment_variant(const NVxx::graphics::render_state_t &state, NVxx::target_blend blend) const {
+    return (blend != NVxx::target_blend::none ? 2 : 0) + (writes_depth(state) ? 1 : 0);
 }
 
 u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topology assembly,
                                NVxx::target_blend blend, bool blender) const {
     if (ctx->dynamic_raster && ctx->dynamic_blend)
-        return 0x6e767800000000ull | static_cast<u64>(fragment_variant(state, assembly, blend)) << 8 |
+        return 0x6e767800000000ull | static_cast<u64>(fragment_variant(state, blend)) << 8 |
                static_cast<u64>(assembly == topology::line_quads ? topology::triangles : assembly);
     const bool shader_blending = blends_in_shader(blend, blender);
     return hash_render_state(state, ctx->dynamic_raster, shader_blending, writing_of(state, blend, blender)) ^
@@ -1388,14 +1356,11 @@ void NVxx_renderer::prebuild_generic() {
     auto &work = *prebuild;
     work.self = this;
     for (topology assembly : {topology::triangles, topology::points, topology::lines})
-        for (u32 variant = 0; variant < 6; ++variant) {
-            const bool smooth = variant == 2 || variant == 3, blending = variant >= 4;
+        for (u32 variant = 0; variant < 4; ++variant) {
+            const bool blending = variant >= 2;
             if (blending && (!blend_fragment_shader || !blend_depth_fragment_shader)) continue;
-            if (smooth && (assembly != topology::triangles || !smooth_fragment_shader ||
-                           !smooth_depth_fragment_shader)) continue;
             NVxx::graphics::render_state_t state{};
             state.w_buffer = variant & 1;
-            state.poly_smooth = smooth;
             work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}});
         }
     work.started = std::chrono::steady_clock::now();
@@ -1490,11 +1455,9 @@ VkPipeline NVxx_renderer::get_generic_pipeline(const NVxx::graphics::render_stat
 
 u32 NVxx_renderer::fixed_index(const NVxx::graphics::render_state_t &state, topology assembly,
                                colour_write writing, bool biased) const {
-    const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
-                        smooth_depth_fragment_shader;
     if (assembly == topology::line_quads) assembly = topology::triangles;
-    return ((((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
-             static_cast<u32>(smooth)) * 2 + static_cast<u32>((state.blend_equation & signed_equation) != 0)) * 2 + static_cast<u32>(biased);
+    return (((static_cast<u32>(assembly) * 2 + static_cast<u32>(writing != colour_write::none)) * 2 + static_cast<u32>(writes_depth(state))) * 2 +
+            static_cast<u32>((state.blend_equation & signed_equation) != 0)) * 2 + static_cast<u32>(biased);
 }
 
 VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
@@ -1512,11 +1475,10 @@ VkPipeline NVxx_renderer::fixed_pipeline(u32 index) {
 void NVxx_renderer::build_fixed(u32 index) {
     fixed_set &set = *fixed;
     NVxx::graphics::render_state_t state{};
-    state.color_mask = (index >> 4) & 1 ? 0x01010101u : 0;
-    state.depth_replace = (index >> 3) & 1;
-    state.poly_smooth = (index >> 2) & 1;
+    state.color_mask = (index >> 3) & 1 ? 0x01010101u : 0;
+    state.depth_replace = (index >> 2) & 1;
     state.blend_equation = (index >> 1) & 1 ? 0xf005 : 0x8006;
-    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 32), nullptr, NVxx::target_blend::none, false,
+    const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 16), nullptr, NVxx::target_blend::none, false,
                                                index & 1);
     {
         std::lock_guard guard(set.lock);
@@ -1542,13 +1504,10 @@ void NVxx_renderer::warm_transforms() {
 void NVxx_renderer::start_fixed() {
     fixed = std::make_unique<fixed_set>();
     fixed->started = std::chrono::steady_clock::now();
-    const bool smoothing = smooth_fragment_shader && smooth_depth_fragment_shader;
     for (topology assembly : {topology::triangles, topology::lines, topology::points})
         for (u32 colour : {1u, 0u})
             for (u32 depth = 0; depth < 2; ++depth)
-                for (u32 smooth = 0; smooth < 2; ++smooth)
-                    if (!smooth || (assembly == topology::triangles && smoothing))
-                        fixed->order.push_back((((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 2 + smooth) * 4);
+                fixed->order.push_back(((static_cast<u32>(assembly) * 2 + colour) * 2 + depth) * 4);
     fixed->counted = static_cast<u32>(fixed->order.size());
     if (!ctx->sampler_lod_bias)
         for (u32 i = 0; i < fixed->counted; ++i) fixed->order.push_back(fixed->order[i] + 1);
@@ -1741,22 +1700,18 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     shaders[0].pName = "main";
     shaders[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    const VkShaderModule modules[6]{fragment_shader, depth_fragment_shader, smooth_fragment_shader,
-                                    smooth_depth_fragment_shader, blend_fragment_shader, blend_depth_fragment_shader};
-    const u32 variant = fragment_variant(state, assembly, target);
+    const VkShaderModule modules[4]{fragment_shader, depth_fragment_shader, blend_fragment_shader,
+                                    blend_depth_fragment_shader};
+    const u32 variant = fragment_variant(state, target);
     shaders[1].module = modules[variant];
     // Apple's GPUs drew a pass that went over a surface again, an EQUAL depth test, through the
     // reading shader short of the depth the pass before had left with the other one, at scattered
     // pixels along its triangles' edges, though both place every vertex alike.
     const bool shader_blending = blends_in_shader(target, fragment && blender);
     const colour_write writing = writing_of(state, target, fragment && blender);
-    const bool smooth = state.poly_smooth && assembly == topology::triangles && smooth_fragment_shader &&
-                        smooth_depth_fragment_shader;
-    const bool reads_smooth = smooth && reads_smooth_fragment_shader && reads_smooth_depth_fragment_shader;
     VkShaderModule trimmed{};
     if (shader_blending)
-        shaders[1].module = writes_depth(state) ? (reads_smooth ? reads_smooth_depth_fragment_shader : reads_depth_fragment_shader)
-                                                : (reads_smooth ? reads_smooth_fragment_shader : reads_fragment_shader);
+        shaders[1].module = writes_depth(state) ? reads_depth_fragment_shader : reads_fragment_shader;
     shaders[1].pName = "main";
     std::array<u32, 44> constants{};
     std::array<VkSpecializationMapEntry, 44> entries{};
@@ -1770,8 +1725,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.dataSize = sizeof constants;
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
-        const std::span<const u32> trimmable[6]{nvxx_trimmed_plain_spv, nvxx_trimmed_depth_spv, {}, {},
-                                                nvxx_trimmed_blend_spv, nvxx_trimmed_blend_depth_spv};
+        const std::span<const u32> trimmable[4]{nvxx_trimmed_plain_spv, nvxx_trimmed_depth_spv, nvxx_trimmed_blend_spv,
+                                                nvxx_trimmed_blend_depth_spv};
         if (trim_draws && !shader_blending && !trimmable[variant].empty())
             if (const std::vector<u32> code = spirv_trim(trimmable[variant], constants); !code.empty())
                 if ((trimmed = load_shader(code.data(), code.size() * sizeof(u32)))) {
@@ -2403,8 +2358,8 @@ NVxx::target_blend NVxx_renderer::target_blend_for(const NVxx::graphics::draw_ca
     if (shader_blends()) {
         if (NVxx::reads_target_pixel(draw, stage)) blend = NVxx::target_blend::pixel;
     } else if (blend_fragment_shader && blend_depth_fragment_shader &&
-               // Smoothing scales alpha after the combiners.
-               !draw.rs.poly_smooth && !draw.raster.line_smooth) {
+               // Line smoothing scales alpha after the combiners.
+               !draw.raster.line_smooth) {
         using capture = NVxx::graphics::draw_capture_t;
         static_assert(std::tuple_size_v<decltype(blend_inputs::words)> ==
                           5 + 3 * std::extent_v<decltype(capture::stages)> +
@@ -3483,14 +3438,11 @@ void NVxx_renderer::teardown() {
     if (vertex_shader) vkDestroyShaderModule(ctx->device, vertex_shader, nullptr);
     if (fragment_shader) vkDestroyShaderModule(ctx->device, fragment_shader, nullptr);
     if (depth_fragment_shader) vkDestroyShaderModule(ctx->device, depth_fragment_shader, nullptr);
-    if (smooth_fragment_shader) vkDestroyShaderModule(ctx->device, smooth_fragment_shader, nullptr);
-    if (smooth_depth_fragment_shader) vkDestroyShaderModule(ctx->device, smooth_depth_fragment_shader, nullptr);
     if (blend_fragment_shader) vkDestroyShaderModule(ctx->device, blend_fragment_shader, nullptr);
     if (blend_depth_fragment_shader) vkDestroyShaderModule(ctx->device, blend_depth_fragment_shader, nullptr);
-    for (VkShaderModule module : {reads_fragment_shader, reads_depth_fragment_shader, reads_smooth_fragment_shader,
-                                  reads_smooth_depth_fragment_shader})
+    for (VkShaderModule module : {reads_fragment_shader, reads_depth_fragment_shader})
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
-    reads_fragment_shader = reads_depth_fragment_shader = reads_smooth_fragment_shader = reads_smooth_depth_fragment_shader = {};
+    reads_fragment_shader = reads_depth_fragment_shader = {};
     destroy_buffer(far_reads);
     if (command_pool) vkDestroyCommandPool(ctx->device, command_pool, nullptr);
     if (allocator) vmaDestroyAllocator(allocator);
