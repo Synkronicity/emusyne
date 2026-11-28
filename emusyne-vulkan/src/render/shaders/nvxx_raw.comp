@@ -20,14 +20,16 @@ float nvxx_over(float value, float divisor, uint reciprocal_bits) {
     precise float quotient = fma(remainder, reciprocal, q);
     return quotient;
 }
-const uint nvxx_over_255 = 0x3b808081u, nvxx_over_32767 = 0x38000100u, nvxx_over_1023 = 0x3a802008u,
-           nvxx_over_511 = 0x3b004020u;
+const uint nvxx_over_255 = 0x3b808081u;
 uint nvxx_raw_byte(uint at) { return (vertex_raw[at >> 2] >> ((at & 3u) * 8u)) & 255u; }
 uint nvxx_raw_word(uint at) {
     if ((at & 3u) == 0u) return vertex_raw[at >> 2];
     return nvxx_raw_byte(at) | nvxx_raw_byte(at + 1u) << 8 | nvxx_raw_byte(at + 2u) << 16 | nvxx_raw_byte(at + 3u) << 24;
 }
 int nvxx_raw_short(uint at) { return (int(nvxx_raw_byte(at) | nvxx_raw_byte(at + 1u) << 8) << 16) >> 16; }
+// A normalised 16-bit value as the console decodes it, (2n + 1) / 65535: 0 is 1/65535, 7FFFh 1.0, 8000h -1.0. One
+// fma, within an ulp of the console's (which rounds toward zero).
+float nvxx_s16(int n) { return fma(float(n), uintBitsToFloat(0x38000080u), uintBitsToFloat(0x37800080u)); }
 // The components its format supplies, the rest 0, 0, 0, 1.
 vec4 nvxx_raw_input(uint state, uint r, uint a) {
     const uvec4 raw = vertex_states[state].raw;
@@ -49,14 +51,15 @@ vec4 nvxx_raw_input(uint state, uint r, uint a) {
     } else if (type == 1u || type == 5u) {  // S1 (normalised), S32K
         for (uint i = 0u; i < 4u; ++i)
             if (i < components) {
-                const float s = float(nvxx_raw_short(at + i * 2u));
-                c[i] = type == 1u ? nvxx_over(s, 32767.0, nvxx_over_32767) : s;
+                const int s = nvxx_raw_short(at + i * 2u);
+                c[i] = type == 1u ? nvxx_s16(s) : float(s);
             }
-    } else if (type == 6u) {  // CMP: 11:11:10 signed normalised, from the bottom
+    } else if (type == 6u) {  // CMP: 11:11:10 signed, from the bottom
+        // Each field widens to 16 bits, the bits below its sign repeated into the low bits, then decodes as S1.
         const uint word = nvxx_raw_word(at);
-        c[0] = max(nvxx_over(float(int(word << 21) >> 21), 1023.0, nvxx_over_1023), -1.0);
-        c[1] = max(nvxx_over(float(int(word << 10) >> 21), 1023.0, nvxx_over_1023), -1.0);
-        c[2] = max(nvxx_over(float(int(word) >> 22), 511.0, nvxx_over_511), -1.0);
+        c[0] = nvxx_s16(bitfieldInsert(int(word << 21) >> 16, int(word >> 5), 0, 5));
+        c[1] = nvxx_s16(bitfieldInsert(int(word << 10) >> 16, int(word >> 16), 0, 5));
+        c[2] = nvxx_s16(bitfieldInsert(int(word) >> 16, int(word >> 25), 0, 6));
     } else {
         for (uint i = 0u; i < 4u; ++i) if (i < components) c[i] = 0.0;
     }

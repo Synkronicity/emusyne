@@ -1,23 +1,35 @@
 #include "../nvxx.h"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace NVxx {
 namespace {
+// A normalised 16-bit value as the console decodes it, (2n + 1) / 65535: 0 is 1/65535, 7FFFh 1.0, 8000h -1.0. The
+// transform shader's fma (nvxx_s16): in doubles the product and the sum are exact, so one rounding, as there.
+f32 normalized_16(i32 n) {
+    return static_cast<f32>(static_cast<f64>(n) * std::bit_cast<f32>(0x38000080u) + std::bit_cast<f32>(0x37800080u));
+}
+
 f32 decode_component(const u8 *element, u32 type, u32 component) {
     switch (type) {
         case 2: { f32 f; std::memcpy(&f, element + component * 4, 4); return f; }
         case 0: { static const u32 bgra_order[4] = {2, 1, 0, 3}; return element[bgra_order[component & 3]] / 255.0f; } // UB_D3D (BGRA)
         case 4: return element[component & 3] / 255.0f; // UB_OGL (RGBA)
-        case 1: { i16 s; std::memcpy(&s, element + component * 2, 2); return s / 32767.0f; } // S1
+        case 1: { i16 s; std::memcpy(&s, element + component * 2, 2); return normalized_16(s); } // S1
         case 5: { i16 s; std::memcpy(&s, element + component * 2, 2); return static_cast<f32>(s); } // S32K
         case 6: { // CMP
-            // One word of three signed normalised fields from the bottom, 11:11:10 bits (Xbox
-            // Direct3D's NORMPACKED3, a packed normal): x and y over 1023, z over 511.
+            // One word of three signed fields from the bottom, 11:11:10 bits (Xbox Direct3D's NORMPACKED3, a
+            // packed normal). Each widens to 16 bits, the bits below its sign repeated into the low bits, then
+            // decodes as S1.
             u32 w;
             std::memcpy(&w, element, 4);
-            const i32 field = component == 0 ? static_cast<i32>(w << 21) >> 21 : component == 1 ? static_cast<i32>(w << 10) >> 21 : static_cast<i32>(w) >> 22;
-            return std::max(static_cast<f32>(field) / (component == 2 ? 511.0f : 1023.0f), -1.0f);
+            if (component == 2) {
+                const i32 z = static_cast<i32>(w) >> 22;
+                return normalized_16(static_cast<i32>(static_cast<u32>(z) << 6) | ((z & 0x1ff) >> 3));
+            }
+            const i32 field = component == 0 ? static_cast<i32>(w << 21) >> 21 : static_cast<i32>(w << 10) >> 21;
+            return normalized_16(static_cast<i32>(static_cast<u32>(field) << 5) | ((field & 0x3ff) >> 5));
         }
         default: return 0.0f;
     }
