@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -253,6 +254,51 @@ void new_disk_dashboards() {
     for (size_t n = 0; rest_same && n < dashboard.size(); ++n)
         rest_same = (n >= version_at && n < version_at + 4) || dashboard[n] == XBOX::stub_dashboard[n];
     check(rest_same, "dashboards: the rest is the embedded stand-in, byte for byte");
+}
+
+// A disk made before the Xbox Live dashboard (the stub alone as C:\xboxdash.xbe) gets the new layout when it is
+// bound; a new disk is left as it is, and so is a C: holding any other dashboard.
+void refreshes_old_dashboards() {
+    std::vector<disk_piece> pieces;
+    std::string error;
+    if (!check(XBOX::new_disk(XBOX::stamps_at(1795000000), pieces, error), "refresh: a new disk: " + error)) return;
+    const auto disk_with = [&](std::span<const u8> dashboard, bool online) {
+        auto disk = std::make_unique<fatx::piece_io>(XBOX::new_disk_bytes);
+        bool ok = true;
+        for (const disk_piece &piece : pieces) ok = ok && disk->write(piece.offset, piece.bytes);
+        fatx::volume c;
+        const fatx::times stamp{1, 1, 1};
+        ok = ok && c.open_partition(*disk, 'C') && c.write_file("xboxdash.xbe", dashboard, stamp);
+        if (ok && !online) ok = c.remove_tree("XODASH");
+        ok = ok && c.flush();
+        return ok ? std::move(disk) : nullptr;
+    };
+    const std::span<const u8> stub{XBOX::stub_dashboard, static_cast<size_t>(XBOX::stub_dashboard_bytes)};
+    std::vector<u8> stand_in;
+    {
+        fatx::piece_io fresh(XBOX::new_disk_bytes);
+        for (const disk_piece &piece : pieces) (void)fresh.write(piece.offset, piece.bytes);
+        fatx::volume c;
+        (void)(c.open_partition(fresh, 'C') && c.read("xboxdash.xbe", stand_in));
+    }
+    std::string note;
+    auto old = disk_with(stub, false);
+    std::vector<u8> dashboard, online;
+    fatx::volume c;
+    check(old && XBOX::refresh_stand_in_dashboard(*old, 1795000000, note) && !note.empty() && c.open_partition(*old, 'C') &&
+              c.read("xboxdash.xbe", dashboard) && c.read("XODASH/xonlinedash.xbe", online) && dashboard == stand_in &&
+              online == stand_in && !c.check().errors,
+          "refresh: an old disk gets both dashboards at the new version");
+    note = "unset";
+    check(old && XBOX::refresh_stand_in_dashboard(*old, 1795000000, note) && note.empty(), "refresh: a refreshed disk is left alone");
+    std::vector<u8> console(stub.begin(), stub.end());
+    console[0x200] ^= 0xff;
+    auto own = disk_with(console, false);
+    fatx::volume d;
+    fatx::entry folder;
+    check(own && XBOX::refresh_stand_in_dashboard(*own, 1795000000, note) && note.empty() && d.open_partition(*own, 'C') &&
+              d.read("xboxdash.xbe", dashboard) && dashboard == console && !d.stat("XODASH", folder),
+          "refresh: a console's own dashboard is left alone");
 }
 
 void refuses_held_disks(const fs::path &work) {
@@ -542,6 +588,7 @@ int main(int argc, char **argv) {
     fs::create_directories(work, ignored);
     finds_eeproms(work);
     new_disk_dashboards();
+    refreshes_old_dashboards();
     refuses_held_disks(work);
     imports_for_chosen_eeprom(work, "import", eeprom_with(key_of(5), '5'), key_of(5));
     imports_for_chosen_eeprom(work, "import-1.6", later_eeprom(sealed_1_6_key_7, '7'), key_of(7));

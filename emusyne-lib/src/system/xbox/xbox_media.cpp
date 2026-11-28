@@ -1,9 +1,12 @@
 #include "xbox_bus.h"
 #include "xbox_titles.h"
+#include "xbox_new_machine.h"
+#include "helpers/fatx/fatx.h"
 #include "helpers/stall_watch.h"
 #include "helpers/machine_nvram.h"
 #include "helpers/ram_write_log.h"
 #include <cstdio>
+#include <ctime>
 
 namespace XBOX {
 namespace {
@@ -216,6 +219,12 @@ void core::setup_media() {
         if (!file.reference_only || !files.disc_rd.read_bytes || !files.disc_rd.write_bytes) {
             std::fprintf(stderr, "Xbox hard disk: the frontend gave no reader for the machine's disk\n");
             return;
+        }
+        {
+            fatx::reader_io io(files.disc_rd);
+            std::string note;
+            refresh_stand_in_dashboard(io, std::time(nullptr), note);
+            if (!note.empty()) std::fprintf(stderr, "[xbox] hard disk: %s\n", note.c_str());
         }
         if (!board.ata.attach_hdd_reader(files.disc_rd, files.disc_source, &read_hdd_image, &write_hdd_image,
                                         &flush_hdd_image, &start_hdd_image, &take_hdd_image, &start_hdd_write,

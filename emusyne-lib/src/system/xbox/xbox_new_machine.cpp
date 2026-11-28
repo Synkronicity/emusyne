@@ -79,4 +79,25 @@ bool new_disk(const disk_stamps &stamps, std::vector<disk_piece> &pieces, std::s
     pieces = disk.pieces();
     return true;
 }
+
+bool refresh_stand_in_dashboard(fatx::block_io &io, std::time_t now, std::string &note) {
+    note.clear();
+    fatx::volume c;
+    if (!io.writable() || !c.open_partition(io, 'C')) return true;
+    std::vector<u8> dashboard, online;
+    if (!c.read("xboxdash.xbe", dashboard)) return true;
+    const std::vector<u8> stand_in = stand_in_dashboard();
+    const bool old_stub = dashboard.size() == stub_dashboard_bytes && std::equal(dashboard.begin(), dashboard.end(), stub_dashboard);
+    if (!old_stub && dashboard != stand_in) return true; // a console's own dashboard
+    if (!old_stub && c.read("XODASH/xonlinedash.xbe", online) && online == stand_in) return true;
+    const disk_stamps stamps = stamps_at(now);
+    const fatx::times stamp{stamps.stamp, stamps.stamp, stamps.stamp};
+    fatx::entry folder;
+    const bool ok = c.write_file("xboxdash.xbe", stand_in, stamp) &&
+                    (c.stat("XODASH", folder) || c.make_directory("XODASH", stamp)) &&
+                    c.write_file("XODASH/xonlinedash.xbe", stand_in, stamp) && c.flush();
+    note = ok ? "a disk made before the Xbox Live dashboard: its stand-in dashboard is now both dashboards"
+              : "a disk made before the Xbox Live dashboard could not take the new one: " + c.error();
+    return ok;
+}
 }

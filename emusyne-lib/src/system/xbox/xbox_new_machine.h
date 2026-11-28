@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+namespace fatx { struct block_io; }
+
 namespace XBOX {
 extern const u8 stub_dashboard[];
 extern const u64 stub_dashboard_bytes;
@@ -21,4 +23,9 @@ disk_stamps stamps_at(std::time_t seconds);
 constexpr u64 new_disk_bytes = static_cast<u64>(8) << 30;
 // C: holding the dashboard, xboxdash.xbe, and E: the TDATA and UDATA folders.
 bool new_disk(const disk_stamps &stamps, std::vector<disk_piece> &pieces, std::string &error);
+// A disk Emusyne made before 11-27 holds the stand-in dashboard only as C:\xboxdash.xbe, at the stub's own
+// certificate version: an Xbox Live title then runs its disc's dashboard update, which needs the console
+// dashboard's fonts (Phantasy Star Online bug-checks). Such a disk gets new_disk's layout; any other C: is
+// left alone. `note` says what was done, empty when nothing was.
+bool refresh_stand_in_dashboard(fatx::block_io &io, std::time_t now, std::string &note);
 }
