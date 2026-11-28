@@ -37,6 +37,7 @@ extern char **environ;
 #endif
 #include "dc_el1.h"
 #if defined(EMUSYNE_HAS_WHP)
+#include "whp_heap_memory.h"
 #if EMUSYNE_HAS_CORE(pc)
 #include "pc_whp.h"
 #endif
@@ -4335,6 +4336,9 @@ void imgui_emusyne_app::reap_fsys()
         delete f;
     }
     fsys_to_delete.clear();
+#if defined(EMUSYNE_HAS_WHP)
+    whp::heap_memory::release_free();
+#endif
 }
 
 bool imgui_emusyne_app::wait_for_teardown(std::function<void()> start)

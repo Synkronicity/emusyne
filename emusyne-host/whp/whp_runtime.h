@@ -58,6 +58,8 @@ bool fill_memory(uint64_t address);
 // committed stops the VM with a memory-access exit.
 bool add_lazy_region(void *address, size_t bytes, bool executable);
 uint32_t commit_memory(void *address, size_t bytes);
+// Decommits the whole commit chunks inside the range; only with no partition. Returns the bytes decommitted.
+size_t release_memory(void *address, size_t bytes);
 uint32_t commit_host_memory(void *address, size_t bytes);
 bool resident();
 bool set_environment(const char *name, const char *value);

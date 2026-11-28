@@ -842,6 +842,7 @@ struct lazy_region {
         return (committed[c / 64].load(std::memory_order_acquire) >> (c % 64)) & 1;
     }
     void set_committed(size_t c) { committed[c / 64].fetch_or(uint64_t{1} << (c % 64), std::memory_order_release); }
+    void clear_committed(size_t c) { committed[c / 64].fetch_and(~(uint64_t{1} << (c % 64)), std::memory_order_release); }
 };
 std::array<lazy_region, 4> lazy_regions{};
 std::atomic<size_t> lazy_count{};
@@ -988,7 +989,22 @@ uint32_t commit_memory(void *address, size_t bytes) {
     return whp_host_call(commit_service, &request) == 0 ? request.error : ERROR_NOT_ENOUGH_MEMORY;
 }
 
+size_t release_memory(void *address, size_t bytes) {
+    const auto a = reinterpret_cast<uintptr_t>(address);
+    auto *r = bytes && !state.partition ? lazy_region_of(a, bytes) : nullptr;
+    if (!r) return 0;
+    size_t released = 0;
+    for (size_t c = (a - r->base + commit_chunk - 1) / commit_chunk, end = (a + bytes - r->base) / commit_chunk; c < end; ++c) {
+        if (!r->chunk_committed(c) || (c + 1) * commit_chunk > r->bytes) continue;
+        if (!VirtualFree(reinterpret_cast<void *>(r->base + c * commit_chunk), commit_chunk, MEM_DECOMMIT)) continue;
+        r->clear_committed(c);
+        released += commit_chunk;
+    }
+    return released;
+}
+
 extern "C" uint32_t whp_commit_memory(void *address, size_t bytes) { return commit_memory(address, bytes); }
+extern "C" size_t whp_release_memory(void *address, size_t bytes) { return release_memory(address, bytes); }
 namespace {
 constexpr unsigned host_commit_service = 22;
 uint32_t commit_host(uintptr_t address, size_t bytes) noexcept {

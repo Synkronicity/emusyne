@@ -89,6 +89,41 @@ bool whp_manage_allocator_arena(void *start, size_t size) {
     return mi_manage_os_memory_ex2(start, size, false, -1, false, memid, NULL);
 }
 
+size_t whp_release_memory(void *pointer, size_t bytes);
+static bool whp_claim_block(mi_arena_t *arena, size_t block) {
+    return block < arena->block_count &&
+           _mi_bitmap_try_claim(arena->blocks_inuse, arena->field_count, 1, mi_bitmap_index_create_from_bit(block));
+}
+static void whp_return_block(mi_arena_t *arena, size_t block) {
+    const mi_bitmap_index_t index = mi_bitmap_index_create_from_bit(block);
+    _mi_bitmap_unclaim(arena->blocks_committed, arena->field_count, 1, index);
+    _mi_bitmap_unclaim(arena->blocks_purge, arena->field_count, 1, index);
+    _mi_bitmap_unclaim(arena->blocks_inuse, arena->field_count, 1, index);
+}
+size_t whp_release_allocator_arena(void) {
+    size_t released = 0;
+    for (size_t i = 0; i < mi_arena_get_count(); ++i) {
+        mi_arena_t *arena = mi_arena_from_index(i);
+        if (!arena || !arena->blocks_committed || !arena->blocks_purge || !whp_in_arena(arena->start, MI_ARENA_BLOCK_SIZE))
+            continue;
+        bool held = false;
+        for (size_t block = 0; block < arena->block_count; ++block) {
+            if (!whp_claim_block(arena, block)) {
+                if (held) whp_return_block(arena, block - 1);
+                held = false;
+                continue;
+            }
+            if (held) {
+                released += whp_release_memory(mi_arena_block_start(arena, block - 1), 2 * MI_ARENA_BLOCK_SIZE);
+                whp_return_block(arena, block - 1);
+            } else released += whp_release_memory(mi_arena_block_start(arena, block), MI_ARENA_BLOCK_SIZE);
+            held = true;
+        }
+        if (held) whp_return_block(arena, arena->block_count - 1);
+    }
+    return released;
+}
+
 typedef bool (*whp_memory_visitor)(void *, size_t);
 bool whp_visit_allocator_metadata(whp_memory_visitor visit) {
     for (size_t i = 0; i < mi_arena_get_count(); ++i) {

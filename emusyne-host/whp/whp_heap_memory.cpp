@@ -10,6 +10,7 @@
 
 extern "C" bool whp_visit_allocator_metadata(bool (*)(void *, size_t));
 extern "C" bool whp_manage_allocator_arena(void *, size_t);
+extern "C" size_t whp_release_allocator_arena(void);
 namespace whp::heap_memory {
 namespace {
 void *arena{};
@@ -46,6 +47,14 @@ bool initialize(size_t capacity) {
     return true;
 }
 
+size_t release_free() {
+    if (!arena || whp::initialized()) return 0;
+    mi_collect(true);
+    const size_t released = whp_release_allocator_arena();
+    if (console_diagnostics) std::fprintf(stderr, "[whp-heap] %zu MiB decommitted\n", released >> 20);
+    return released;
+}
+
 bool register_allocations() {
     if (!arena || !add_memory(arena, arena_bytes, true)) return false;
     uintptr_t current = 0;
@@ -54,7 +63,8 @@ bool register_allocations() {
     while (VirtualQuery(reinterpret_cast<void *>(current), &info, sizeof(info))) {
         const auto next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
         if (next <= current) return false;
-        if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE &&
+        const bool in_arena = current - reinterpret_cast<uintptr_t>(arena) < arena_bytes;
+        if (!in_arena && info.State == MEM_COMMIT && info.Type == MEM_PRIVATE &&
             !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
             mi_is_in_heap_region(reinterpret_cast<void *>(current + 1))) {
             auto *segment = reinterpret_cast<mi_segment_t *>(current & ~uintptr_t{MI_SEGMENT_SIZE - 1});
