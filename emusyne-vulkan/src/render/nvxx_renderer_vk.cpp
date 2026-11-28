@@ -826,7 +826,9 @@ bool NVxx_renderer::setup(vk_context *context) {
     }
     vertex_shader = stereo ? load_draw_shader(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv)
                            : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
-    w_plane = ctx->fragment_barycentric;
+    // AMD's rasterisers interpolate w wrongly across what clipping at the eye's plane leaves of a triangle
+    // (Riddick's shadow volumes); NVIDIA's and Apple's draw them right, and pay nothing for the plane.
+    w_plane = ctx->fragment_barycentric && ctx->props.vendorID == 0x1002; // AMD
     if (const char *value = test_env("NVXX_W_PLANE")) w_plane = ctx->fragment_barycentric && std::atoi(value) != 0;
     if (w_plane)
         plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
