@@ -307,8 +307,16 @@ private:
     VkShaderModule vertex_shader{}, fragment_shader{}, depth_fragment_shader{};
     VkShaderModule blend_fragment_shader{}, blend_depth_fragment_shader{};
     VkShaderModule reads_fragment_shader{}, reads_depth_fragment_shader{};
+    // Where w_plane, for the draws to a w-buffer: the vertex stage giving the fragment stage each vertex's place
+    // and 1/w, and the fragment variants taking w from them.
+    VkShaderModule plane_vertex_shader{}, depth_plane_fragment_shader{}, blend_depth_plane_fragment_shader{},
+                   reads_depth_plane_fragment_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
+    // A w-buffer's depth from the plane of each triangle's own vertices (nvxx.frag pixel_w), not the
+    // interpolated w.
+    bool w_plane{};
+    [[nodiscard]] bool plane_depth(const NVxx::graphics::render_state_t &state) const { return w_plane && state.w_buffer; }
     bool stereo{};
     bool flat_2d{true};
     f32 eye_separation{0.04f}, eye_convergence{1.f};
@@ -402,6 +410,7 @@ private:
         f32 line_width;
         u32 target_key;
         f32 eye_shift, convergence;
+        f32 viewport[2];
     };
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);

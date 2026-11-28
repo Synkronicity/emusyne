@@ -15,6 +15,7 @@
 #include <chrono>
 #include <thread>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,11 +32,20 @@ const u32 nvxx_vertex_spv[] = {
 const u32 nvxx_stereo_vertex_spv[] = {
 #include "nvxx_stereo.vert.spv.inc"
 };
+const u32 nvxx_plane_vertex_spv[] = {
+#include "nvxx_plane.vert.spv.inc"
+};
+const u32 nvxx_stereo_plane_vertex_spv[] = {
+#include "nvxx_stereo_plane.vert.spv.inc"
+};
 const u32 nvxx_fragment_spv[] = {
 #include "nvxx.frag.spv.inc"
 };
 const u32 nvxx_depth_fragment_spv[] = {
 #include "nvxx_depth.frag.spv.inc"
+};
+const u32 nvxx_depth_plane_fragment_spv[] = {
+#include "nvxx_depth_plane.frag.spv.inc"
 };
 const u32 nvxx_blend_fragment_spv[] = {
 #include "nvxx_blend.frag.spv.inc"
@@ -43,11 +53,17 @@ const u32 nvxx_blend_fragment_spv[] = {
 const u32 nvxx_blend_depth_fragment_spv[] = {
 #include "nvxx_blend_depth.frag.spv.inc"
 };
+const u32 nvxx_blend_depth_plane_fragment_spv[] = {
+#include "nvxx_blend_depth_plane.frag.spv.inc"
+};
 const u32 nvxx_reads_fragment_spv[] = {
 #include "nvxx_reads.frag.spv.inc"
 };
 const u32 nvxx_reads_depth_fragment_spv[] = {
 #include "nvxx_reads_depth.frag.spv.inc"
+};
+const u32 nvxx_reads_depth_plane_fragment_spv[] = {
+#include "nvxx_reads_depth_plane.frag.spv.inc"
 };
 const u32 nvxx_transform_spv[] = {
 #include "nvxx_transform.comp.spv.inc"
@@ -96,6 +112,12 @@ const u32 nvxx_trimmed_blend_spv[] = {
 };
 const u32 nvxx_trimmed_blend_depth_spv[] = {
 #include "nvxx_trimmed_blend_depth.frag.spv.inc"
+};
+const u32 nvxx_trimmed_depth_plane_spv[] = {
+#include "nvxx_trimmed_depth_plane.frag.spv.inc"
+};
+const u32 nvxx_trimmed_blend_depth_plane_spv[] = {
+#include "nvxx_trimmed_blend_depth_plane.frag.spv.inc"
 };
 const u32 nvxx_clear_vertex_spv[] = {
 #include "nvxx_clear.vert.spv.inc"
@@ -463,12 +485,17 @@ u64 shader_hash() {
     };
     add(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
     add(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv);
+    add(nvxx_plane_vertex_spv, sizeof nvxx_plane_vertex_spv);
+    add(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv);
     add(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     add(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
+    add(nvxx_depth_plane_fragment_spv, sizeof nvxx_depth_plane_fragment_spv);
     add(nvxx_blend_fragment_spv, sizeof nvxx_blend_fragment_spv);
     add(nvxx_blend_depth_fragment_spv, sizeof nvxx_blend_depth_fragment_spv);
+    add(nvxx_blend_depth_plane_fragment_spv, sizeof nvxx_blend_depth_plane_fragment_spv);
     add(nvxx_reads_fragment_spv, sizeof nvxx_reads_fragment_spv);
     add(nvxx_reads_depth_fragment_spv, sizeof nvxx_reads_depth_fragment_spv);
+    add(nvxx_reads_depth_plane_fragment_spv, sizeof nvxx_reads_depth_plane_fragment_spv);
     add(nvxx_transform_spv, sizeof nvxx_transform_spv);
     add(nvxx_transform_general_spv, sizeof nvxx_transform_general_spv);
     add(nvxx_transform_generated_spv, sizeof nvxx_transform_generated_spv);
@@ -799,18 +826,32 @@ bool NVxx_renderer::setup(vk_context *context) {
     }
     vertex_shader = stereo ? load_draw_shader(nvxx_stereo_vertex_spv, sizeof nvxx_stereo_vertex_spv)
                            : load_draw_shader(nvxx_vertex_spv, sizeof nvxx_vertex_spv);
+    w_plane = ctx->fragment_barycentric;
+    if (const char *value = test_env("NVXX_W_PLANE")) w_plane = ctx->fragment_barycentric && std::atoi(value) != 0;
+    if (w_plane)
+        plane_vertex_shader = stereo ? load_draw_shader(nvxx_stereo_plane_vertex_spv, sizeof nvxx_stereo_plane_vertex_spv)
+                                     : load_draw_shader(nvxx_plane_vertex_spv, sizeof nvxx_plane_vertex_spv);
+    w_plane = plane_vertex_shader != VK_NULL_HANDLE;
+    if (w_plane) std::fprintf(stderr, "\nNVxx_renderer: a w-buffer's depth from each triangle's own vertices");
     fragment_shader = load_draw_shader(nvxx_fragment_spv, sizeof nvxx_fragment_spv);
     depth_fragment_shader = load_draw_shader(nvxx_depth_fragment_spv, sizeof nvxx_depth_fragment_spv);
+    if (w_plane) depth_plane_fragment_shader = load_draw_shader(nvxx_depth_plane_fragment_spv, sizeof nvxx_depth_plane_fragment_spv);
     if (ctx->frag_stores_atomics &&
         ensure_buffer(far_reads, target_kind_limit / 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false))
         std::memset(far_reads.map, 0, far_reads.capacity);
     if (ctx->dual_source_blend && far_reads.buffer) {
         blend_fragment_shader = load_draw_shader(nvxx_blend_fragment_spv, sizeof nvxx_blend_fragment_spv);
         blend_depth_fragment_shader = load_draw_shader(nvxx_blend_depth_fragment_spv, sizeof nvxx_blend_depth_fragment_spv);
+        if (w_plane)
+            blend_depth_plane_fragment_shader =
+                load_draw_shader(nvxx_blend_depth_plane_fragment_spv, sizeof nvxx_blend_depth_plane_fragment_spv);
     }
     if (!stereo && !ctx->dynamic_blend && ctx->local_read && far_reads.buffer && local_read_ordered()) {
         reads_fragment_shader = load_draw_shader(nvxx_reads_fragment_spv, sizeof nvxx_reads_fragment_spv);
         reads_depth_fragment_shader = load_draw_shader(nvxx_reads_depth_fragment_spv, sizeof nvxx_reads_depth_fragment_spv);
+        if (w_plane)
+            reads_depth_plane_fragment_shader =
+                load_draw_shader(nvxx_reads_depth_plane_fragment_spv, sizeof nvxx_reads_depth_plane_fragment_spv);
     }
     if (!vertex_shader || !fragment_shader) return false;
     clear_vertex = load_shader(nvxx_clear_vertex_spv, sizeof nvxx_clear_vertex_spv);
@@ -1306,9 +1347,10 @@ colour_write NVxx_renderer::writing_of(const NVxx::graphics::render_state_t &sta
     return state.color_mask & 0x01010101u ? colour_write::read : colour_write::none;
 }
 
-// The fragment shader: plain or blending into the target, each without and with its own depth.
+// The fragment shader: plain or blending into the target, each without and with its own depth, and with a
+// w-buffer's from the triangle's plane (4 on) where w_plane.
 u32 NVxx_renderer::fragment_variant(const NVxx::graphics::render_state_t &state, NVxx::target_blend blend) const {
-    return (blend != NVxx::target_blend::none ? 2 : 0) + (writes_depth(state) ? 1 : 0);
+    return (blend != NVxx::target_blend::none ? 2 : 0) + (writes_depth(state) ? 1 : 0) + (plane_depth(state) ? 4 : 0);
 }
 
 u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topology assembly,
@@ -1318,7 +1360,8 @@ u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topo
                static_cast<u64>(assembly == topology::line_quads ? topology::triangles : assembly);
     const bool shader_blending = blends_in_shader(blend, blender);
     return hash_render_state(state, ctx->dynamic_raster, shader_blending, writing_of(state, blend, blender)) ^
-           (static_cast<u64>(assembly) * 0x9e3779b97f4a7c15ull) ^ (shader_blending ? 0 : static_cast<u64>(blend) * 0xc2b2ae3d27d4eb4full);
+           (static_cast<u64>(assembly) * 0x9e3779b97f4a7c15ull) ^ (shader_blending ? 0 : static_cast<u64>(blend) * 0xc2b2ae3d27d4eb4full) ^
+           (plane_depth(state) ? 0x5851f42d4c957f2dull : 0);
 }
 
 // Adreno has no dynamic rasteriser state, and the first build of each fragment variant and topology
@@ -1362,6 +1405,12 @@ void NVxx_renderer::prebuild_generic() {
             NVxx::graphics::render_state_t state{};
             state.w_buffer = variant & 1;
             work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}});
+            // With the plane a w-buffer's pipelines are their own, apart from the other draws writing their depth.
+            if (w_plane && (variant & 1)) {
+                state.w_buffer = 0;
+                state.depth_replace = 1;
+                work.jobs.push_back({state, assembly, blending ? NVxx::target_blend::one : NVxx::target_blend::none, {}});
+            }
         }
     work.started = std::chrono::steady_clock::now();
     const auto worker = [](void *opaque) -> void * {
@@ -1476,7 +1525,10 @@ void NVxx_renderer::build_fixed(u32 index) {
     fixed_set &set = *fixed;
     NVxx::graphics::render_state_t state{};
     state.color_mask = (index >> 3) & 1 ? 0x01010101u : 0;
-    state.depth_replace = (index >> 2) & 1;
+    // A pipeline writing its own depth serves every draw that does; with the plane, a w-buffer's, which
+    // the others' depth leaves alone (nvxx.frag pixel_w).
+    if (w_plane) state.w_buffer = (index >> 2) & 1;
+    else state.depth_replace = (index >> 2) & 1;
     state.blend_equation = (index >> 1) & 1 ? 0xf005 : 0x8006;
     const VkPipeline pipeline = build_pipeline(state, static_cast<topology>(index / 16), nullptr, NVxx::target_blend::none, false,
                                                index & 1);
@@ -1696,12 +1748,14 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     VkPipelineShaderStageCreateInfo shaders[2]{};
     shaders[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    shaders[0].module = vertex_shader;
+    // The plane's vertex values only for the fragment variants that read them.
+    shaders[0].module = plane_depth(state) ? plane_vertex_shader : vertex_shader;
     shaders[0].pName = "main";
     shaders[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     shaders[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    const VkShaderModule modules[4]{fragment_shader, depth_fragment_shader, blend_fragment_shader,
-                                    blend_depth_fragment_shader};
+    const VkShaderModule modules[8]{fragment_shader, depth_fragment_shader, blend_fragment_shader,
+                                    blend_depth_fragment_shader, {}, depth_plane_fragment_shader, {},
+                                    blend_depth_plane_fragment_shader};
     const u32 variant = fragment_variant(state, target);
     shaders[1].module = modules[variant];
     // Apple's GPUs drew a pass that went over a surface again, an EQUAL depth test, through the
@@ -1711,7 +1765,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     const colour_write writing = writing_of(state, target, fragment && blender);
     VkShaderModule trimmed{};
     if (shader_blending)
-        shaders[1].module = writes_depth(state) ? reads_depth_fragment_shader : reads_fragment_shader;
+        shaders[1].module = plane_depth(state)    ? reads_depth_plane_fragment_shader
+                            : writes_depth(state) ? reads_depth_fragment_shader : reads_fragment_shader;
     shaders[1].pName = "main";
     std::array<u32, 44> constants{};
     std::array<VkSpecializationMapEntry, 44> entries{};
@@ -1725,8 +1780,9 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
         specialization.dataSize = sizeof constants;
         specialization.pData = constants.data();
         shaders[1].pSpecializationInfo = &specialization;
-        const std::span<const u32> trimmable[4]{nvxx_trimmed_plain_spv, nvxx_trimmed_depth_spv, nvxx_trimmed_blend_spv,
-                                                nvxx_trimmed_blend_depth_spv};
+        const std::span<const u32> trimmable[8]{nvxx_trimmed_plain_spv, nvxx_trimmed_depth_spv, nvxx_trimmed_blend_spv,
+                                                nvxx_trimmed_blend_depth_spv, {}, nvxx_trimmed_depth_plane_spv, {},
+                                                nvxx_trimmed_blend_depth_plane_spv};
         if (trim_draws && !shader_blending && !trimmable[variant].empty())
             if (const std::vector<u32> code = spirv_trim(trimmable[variant], constants); !code.empty())
                 if ((trimmed = load_shader(code.data(), code.size() * sizeof(u32)))) {
@@ -3223,6 +3279,17 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         push.point_size = static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one);
                     }
                     if (target->sixths != scale_one) push.flags |= 32u;
+                    // For a w-buffer's depth from the triangle's plane (nvxx.frag pixel_w): the viewport, and
+                    // whether the primitive is a filled triangle to make one.
+                    if (w_plane) {
+                        const auto &rs = passes[pass].rs;
+                        const u32 mode = rs.cull_enable && rs.cull_face == 0x0404 ? rs.back_polygon_mode : rs.front_polygon_mode;
+                        push.viewport[0] = viewport.width;
+                        push.viewport[1] = viewport.height;
+                        if (draw.assembly == topology::line_quads ||
+                            (draw.assembly == topology::triangles && polygon_mode(mode) == VK_POLYGON_MODE_FILL))
+                            push.flags |= 512u;
+                    }
                     if (stereo) {
                         const bool flat = flat_2d && !command.rs.depth_test_enable;
                         push.eye_shift = !flat && shown_lately(target->color_offset) ? eye_separation : 0.f;
@@ -3256,7 +3323,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     in_pass.known = true;
                     vkCmdPushConstants(command_buffer, pipeline_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                       0, sizeof(push), &push);
+                                       0, w_plane ? sizeof(push) : static_cast<u32>(offsetof(draw_push, viewport)), &push);
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)
@@ -3436,6 +3503,10 @@ void NVxx_renderer::teardown() {
     if (pixel_layout) vkDestroyDescriptorSetLayout(ctx->device, pixel_layout, nullptr);
     pixel_layout = {};
     if (vertex_shader) vkDestroyShaderModule(ctx->device, vertex_shader, nullptr);
+    for (VkShaderModule module : {plane_vertex_shader, depth_plane_fragment_shader, blend_depth_plane_fragment_shader,
+                                  reads_depth_plane_fragment_shader})
+        if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
+    plane_vertex_shader = depth_plane_fragment_shader = blend_depth_plane_fragment_shader = reads_depth_plane_fragment_shader = {};
     if (fragment_shader) vkDestroyShaderModule(ctx->device, fragment_shader, nullptr);
     if (depth_fragment_shader) vkDestroyShaderModule(ctx->device, depth_fragment_shader, nullptr);
     if (blend_fragment_shader) vkDestroyShaderModule(ctx->device, blend_fragment_shader, nullptr);

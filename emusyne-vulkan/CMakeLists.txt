@@ -93,6 +93,20 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
         COMMENT "glslc nvxx.vert (stereo) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+# Both again giving each vertex's place and 1/w to the fragment stage, for a w-buffer's depth from the
+# triangle's plane (nvxx.frag pixel_w).
+foreach(_variant "plane;-DNVXX_W_PLANE=1" "stereo_plane;-DNVXX_STEREO=1;-DNVXX_W_PLANE=1")
+    list(GET _variant 0 _name)
+    list(SUBLIST _variant 1 -1 _defines)
+    set(_out "${DC_SHADER_GEN_DIR}/nvxx_${_name}.vert.spv.inc")
+    add_custom_command(OUTPUT "${_out}"
+            COMMAND ${GLSLC_EXECUTABLE} -O --target-env=vulkan1.2 -mfmt=num -fshader-stage=vert ${_defines}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.vert" -o "${_out}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.vert"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_vertex.glsl"
+            COMMENT "glslc nvxx.vert (${_name}) -> SPIR-V" VERBATIM)
+    list(APPEND DC_SHADER_OUTS "${_out}")
+endforeach()
 # The NVxx fragment ubershader again for the draws that write their own depth (a w-buffer, CONTROL0
 # Z_PERSPECTIVE, or a clip range that clamps): a variant of its own, so the rest keep early depth tests.
 set(_out "${DC_SHADER_GEN_DIR}/nvxx_depth.frag.spv.inc")
@@ -103,6 +117,17 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (writes depth) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
+# Each variant writing its own depth again with a w-buffer's 1/w from the plane of the triangle's own
+# vertices (fragment barycentrics' per-vertex inputs), for the devices that have them.
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_depth_plane.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_WRITES_DEPTH=1
+                -DNVXX_W_PLANE=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
+        COMMENT "glslc nvxx.frag (writes depth, w plane) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
 # And for the draws that blend into the target the pixel they read from it (NVxx::target_blend_of): a
 # dual-source blend's two outputs, without and with its own depth.
@@ -124,9 +149,18 @@ add_custom_command(OUTPUT "${_out}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
         COMMENT "glslc nvxx.frag (target blend, writes depth) -> SPIR-V" VERBATIM)
 list(APPEND DC_SHADER_OUTS "${_out}")
+set(_out "${DC_SHADER_GEN_DIR}/nvxx_blend_depth_plane.frag.spv.inc")
+add_custom_command(OUTPUT "${_out}"
+        COMMAND ${GLSLC_EXECUTABLE} ${NVXX_FRAG_OPT} --target-env=vulkan1.2 -mfmt=num -fshader-stage=frag -DNVXX_TARGET_BLEND=1
+                -DNVXX_WRITES_DEPTH=1 -DNVXX_W_PLANE=1 "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag" -o "${_out}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_stage.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/nvxx_combiner.glsl"
+        COMMENT "glslc nvxx.frag (target blend, writes depth, w plane) -> SPIR-V" VERBATIM)
+list(APPEND DC_SHADER_OUTS "${_out}")
 # And for the draws whose pixel the blender or the colour mask takes from the target (dynamic rendering
 # local read): plain and writing its own depth.
-foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1")
+foreach(_variant "reads;" "reads_depth;-DNVXX_WRITES_DEPTH=1" "reads_depth_plane;-DNVXX_WRITES_DEPTH=1;-DNVXX_W_PLANE=1")
     list(GET _variant 0 _name)
     list(SUBLIST _variant 1 -1 _defines)
     set(_out "${DC_SHADER_GEN_DIR}/nvxx_${_name}.frag.spv.inc")
@@ -170,10 +204,13 @@ foreach(_slots 16 32 64 96)
     list(APPEND DC_SHADER_OUTS "${_out}")
 endforeach()
 # The NVxx fragment shader for spirv_trim(): each texture and combiner stage a function of its own, decided by constants.
-foreach(_variant plain depth blend blend_depth)
+foreach(_variant plain depth blend blend_depth depth_plane blend_depth_plane)
     set(_defines -DNVXX_TRIMMED=1)
     if(_variant MATCHES "depth")
         list(APPEND _defines -DNVXX_WRITES_DEPTH=1)
+    endif()
+    if(_variant MATCHES "plane")
+        list(APPEND _defines -DNVXX_W_PLANE=1)
     endif()
     if(_variant MATCHES "blend")
         list(APPEND _defines -DNVXX_TARGET_BLEND=1)
