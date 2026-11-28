@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,9 @@
 // The shared Kelvin core on a minimal board: flat local memory and no
 // renderer. Every check runs against both chips unless it names one.
 namespace {
+
+// A byte attribute as the console decodes it: n / 255 rounded toward zero (255 is 1).
+f32 console_byte(u32 n) { return n == 255 ? 1.0f : static_cast<f32>(n) * std::bit_cast<f32>(0x3b808080u); }
 
 void require(bool condition, const char *chip, const char *message) {
     if (condition) return;
@@ -1295,7 +1299,7 @@ void joined_draws(const NVxx::chip &model) {
     require(d->records == 6 && d->elements == std::vector<u32>{0, 1, 2, 5, 3, 4}, model.name,
             "each portion's records after the last one's, its indices naming them");
     require(d->attribute(0, 0)[0] == 0 && d->attribute(0, 3)[0] == 7 && d->attribute(0, 5)[1] == 20 &&
-            d->attribute(3, 4)[0] == 3 / 255.0f && d->attribute(3, 5)[2] == 2 / 255.0f, model.name,
+            d->attribute(3, 4)[0] == console_byte(3) && d->attribute(3, 5)[2] == console_byte(2), model.name,
             "each part's vertices as memory held them at its draw");
     // An interleaved array: position and colour in one 16-byte vertex at 2000h.
     for (u32 n = 0; n < 4; ++n) put_vertex(0x2000 + n * 16, 0x2000 + n * 16 + 12, n);
@@ -1315,7 +1319,7 @@ void joined_draws(const NVxx::chip &model) {
     require(d->records == 6 && d->elements == std::vector<u32>{0, 1, 2, 5, 3, 4}, model.name,
             "the joining draw's indices moved to its records");
     require(d->attribute(0, 1)[0] == 1 && d->attribute(0, 3)[0] == 9 && d->attribute(0, 5)[0] == 3 &&
-            d->attribute(3, 5)[1] == 6 / 255.0f, model.name, "each part's vertices as memory held them at its draw");
+            d->attribute(3, 5)[1] == console_byte(6), model.name, "each part's vertices as memory held them at its draw");
     require(b.gpu.host.same_state_joins == 2 && b.gpu.host.compared_joins == 0, model.name,
             "nothing but vertices between the draws: each second draw joined without its state captured");
 
@@ -1368,8 +1372,8 @@ void joined_draws(const NVxx::chip &model) {
     NVxx::decode_vertices(*d);
     require(d->records == 7 && d->elements == std::vector<u32>{0, 1, 2, 4, 5, 6, 3, 4, 5}, model.name,
             "its records after the last draw's");
-    require(d->attribute(3, 2)[0] == 6 / 255.0f && d->attribute(0, 3)[0] == 7 && d->attribute(0, 6)[0] == 3 &&
-            d->attribute(3, 6)[0] == 9 / 255.0f, model.name, "each portion read through its own layout");
+    require(d->attribute(3, 2)[0] == console_byte(6) && d->attribute(0, 3)[0] == 7 && d->attribute(0, 6)[0] == 3 &&
+            d->attribute(3, 6)[0] == console_byte(9), model.name, "each portion read through its own layout");
 }
 
 // The 3D object's flip counters: FLIP_READ/WRITE/MODULO set them, FLIP_INCREMENT_WRITE moves WRITE

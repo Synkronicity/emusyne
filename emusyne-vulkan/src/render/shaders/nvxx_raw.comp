@@ -12,15 +12,10 @@ layout(push_constant) uniform DecodePush { uint first_chunk; } decode_push;
 
 layout(set=1,binding=14) readonly buffer DecodeChunks { uvec4 decode_chunks[]; };
 
-// value / divisor exactly rounded: the hardware's reciprocal is approximate.
-float nvxx_over(float value, float divisor, uint reciprocal_bits) {
-    const float reciprocal = uintBitsToFloat(reciprocal_bits);
-    precise float q = value * reciprocal;  // precise: each fma one rounding, as GLSL promises it only so
-    precise float remainder = fma(-q, divisor, value);
-    precise float quotient = fma(remainder, reciprocal, q);
-    return quotient;
-}
-const uint nvxx_over_255 = 0x3b808081u;
+// A byte as the console decodes it, n / 255 rounded toward zero: never above n / 255, so a program's index from a
+// negative scale (Azurik's bones, -765 x v2, then ARL's floor) lands on its whole number. A multiply by 1/255
+// rounded down gives exactly that for 0-254; 255 is 1.
+float nvxx_u8(uint n) { precise float q = float(n) * uintBitsToFloat(0x3b808080u); return n == 255u ? 1.0 : q; }
 uint nvxx_raw_byte(uint at) { return (vertex_raw[at >> 2] >> ((at & 3u) * 8u)) & 255u; }
 uint nvxx_raw_word(uint at) {
     if ((at & 3u) == 0u) return vertex_raw[at >> 2];
@@ -46,7 +41,7 @@ vec4 nvxx_raw_input(uint state, uint r, uint a) {
         for (uint i = 0u; i < 4u; ++i)
             if (i < components) {
                 const uint byte = type == 0u ? (i < 3u ? 2u - i : 3u) : i;
-                c[i] = nvxx_over(float((word >> (byte * 8u)) & 255u), 255.0, nvxx_over_255);
+                c[i] = nvxx_u8((word >> (byte * 8u)) & 255u);
             }
     } else if (type == 1u || type == 5u) {  // S1 (normalised), S32K
         for (uint i = 0u; i < 4u; ++i)

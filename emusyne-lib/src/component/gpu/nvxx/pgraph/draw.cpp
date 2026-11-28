@@ -7,6 +7,11 @@ namespace NVxx {
 namespace {
 // A normalised 16-bit value as the console decodes it, (2n + 1) / 65535: 0 is 1/65535, 7FFFh 1.0, 8000h -1.0. The
 // transform shader's fma (nvxx_s16): in doubles the product and the sum are exact, so one rounding, as there.
+// A byte as the console decodes it, n / 255 rounded toward zero (probe: 256 of 256): never above n / 255, so a
+// program's index from a negative scale (Azurik's bones, -765 x v2, then ARL's floor) lands on its whole number.
+// A multiply by 1/255 rounded down gives exactly that for 0-254; 255 is 1.
+inline f32 normalized_8(u32 n) { return n == 255 ? 1.0f : static_cast<f32>(n) * std::bit_cast<f32>(0x3b808080u); }
+
 f32 normalized_16(i32 n) {
     return static_cast<f32>(static_cast<f64>(n) * std::bit_cast<f32>(0x38000080u) + std::bit_cast<f32>(0x37800080u));
 }
@@ -14,8 +19,8 @@ f32 normalized_16(i32 n) {
 f32 decode_component(const u8 *element, u32 type, u32 component) {
     switch (type) {
         case 2: { f32 f; std::memcpy(&f, element + component * 4, 4); return f; }
-        case 0: { static const u32 bgra_order[4] = {2, 1, 0, 3}; return element[bgra_order[component & 3]] / 255.0f; } // UB_D3D (BGRA)
-        case 4: return element[component & 3] / 255.0f; // UB_OGL (RGBA)
+        case 0: { static const u32 bgra_order[4] = {2, 1, 0, 3}; return normalized_8(element[bgra_order[component & 3]]); } // UB_D3D (BGRA)
+        case 4: return normalized_8(element[component & 3]); // UB_OGL (RGBA)
         case 1: { i16 s; std::memcpy(&s, element + component * 2, 2); return normalized_16(s); } // S1
         case 5: { i16 s; std::memcpy(&s, element + component * 2, 2); return static_cast<f32>(s); } // S32K
         case 6: { // CMP
@@ -89,7 +94,7 @@ bool legacy_attribute_method(graphics &pgraph, u32 method, u32 parameter) {
                 }
                 break;
             case legacy_kind::bytes:
-                for (u32 c = 0; c < 4; ++c) value[c] = ((parameter >> (c * 8)) & 0xff) / 255.0f;
+                for (u32 c = 0; c < 4; ++c) value[c] = normalized_8((parameter >> (c * 8)) & 0xff);
                 break;
         }
         // The 3I position's second word carries z alone.
@@ -189,7 +194,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
     if (method >= 0x1940 && method < 0x1980) {
         const u32 attr = (method - 0x1940) / 4;
         if (attr < 16) {
-            for (u32 c = 0; c < 4; ++c) pgraph.imm_value[attr][c] = ((parameter >> (c * 8)) & 0xff) / 255.0f;
+            for (u32 c = 0; c < 4; ++c) pgraph.imm_value[attr][c] = normalized_8((parameter >> (c * 8)) & 0xff);
             imm_set(pgraph, attr);
             if (attr == 0) imm_finish(pgraph);
         }
@@ -352,7 +357,7 @@ inline void decode_attribute(u32 type, u32 size, u32 records, std::array<f32, 4>
     };
     if (type == 2) each([&](const u8 *p, std::array<f32, 4> &value) { std::memcpy(value.data(), p, static_cast<size_t>(components) * 4); });
     else if (type == 0) each([&](const u8 *p, std::array<f32, 4> &value) {
-        for (u32 c = 0; c < components; ++c) value[c] = p[(c < 3 ? 2 - c : 3)] / 255.0f;
+        for (u32 c = 0; c < components; ++c) value[c] = normalized_8(p[(c < 3 ? 2 - c : 3)]);
     });
     else each([&](const u8 *p, std::array<f32, 4> &value) {for (u32 c=0;c<components;++c)value[c]=decode_component(p,type,c); });
 }
