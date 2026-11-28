@@ -62,7 +62,7 @@ void main() {
     const vec4 p = transformed[at];
     // A w past the reciprocal's range keeps its sign at the range's end, where the hardware's
     // clamped reciprocal stops; an RHW of 0 makes it infinite.
-    float w = abs(p.w) > 1e-20 ? sign(p.w) * min(abs(p.w), 1.884467e19) : 1e-20;
+    float w = abs(p.w) > 1e-20 ? sign(p.w) * min(abs(p.w), uintBitsToFloat(0x5f800000u)) : 1e-20;
     // The rasteriser takes positions on a 1/16-pixel grid, dropping the rest, toward 0 either side of
     // it; pixel centres sit at the half. Xbox Direct3D's viewport offset is its integer pixel + 0.53125
     // (half a step over the centre) so the drop rounds: an edge at 0.53125 lands on pixel 0's centre

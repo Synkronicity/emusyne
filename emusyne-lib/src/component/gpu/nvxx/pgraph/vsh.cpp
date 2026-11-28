@@ -100,18 +100,10 @@ u32 core::run(const program_words &program, u32 start) {
                     ilu_result = {r, r, r, r};
                 } break;
                 case 3: { // RCC
-                    f32 in = cc[0], r;
-                    if (in == 1.0f) r = 1.0f;
-                    else {
-                        r = 1.0f / in;
-                        if (r > 0.0f) {
-                            if (r < 5.42101e-20f) r = 5.42101e-20f;
-                            else if (r > 1.884467e19f) r = 1.884467e19f;
-                        } else {
-                            if (r < -1.884467e19f) r = -1.884467e19f;
-                            else if (r > -5.42101e-20f) r = -5.42101e-20f;
-                        }
-                    }
+                    // The reciprocal's size held to [2^-64, 2^64], with the input's sign: a zero gives 2^64, an
+                    // infinity 2^-64, a NaN a NaN.
+                    const f32 in = cc[0];
+                    const f32 r = in == 1.0f ? 1.0f : std::copysign(std::clamp(1.0f / std::fabs(in), 0x1p-64f, 0x1p64f), in);
                     ilu_result = {r, r, r, r};
                 } break;
                 case 4: { // RSQ

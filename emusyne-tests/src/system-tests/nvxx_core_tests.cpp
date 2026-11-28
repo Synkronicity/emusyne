@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include "component/gpu/nvxx/nvxx.h"
 #include "component/gpu/nvxx/texture/format.h"
 #include "component/gpu/nvxx/render_batch.h"
+#include "component/gpu/nvxx/pgraph/vsh.h"
 #include "component/gpu/nvxx/pgraph/target_blend.h"
 #include "component/gpu/nvxx/display/pvideo.h"
 #include "helpers/present/sys_present.h"
@@ -872,6 +874,26 @@ void vertex_state_program() {
     const auto before = constants;
     b.gpu.pgraph_method(0, 0x1e90, 6);
     require(constants == before, "nv2a", "a write above c191 changes no constant");
+}
+
+// RCC, as a console measures it: the reciprocal's size held to [2^-64, 2^64], with the input's sign.
+void clamped_reciprocal() {
+    NVxx::VSH::program_words program{};
+    program[1] = 3u << 25; // RCC of v0.x
+    program[3] = (2u << 28) | (8u << 16) | 1; // C from an input; r0.x; the last instruction
+    const auto rcc = [&](f32 in) {
+        NVxx::VSH::core vsh;
+        vsh.v[0] = {in, in, in, in};
+        vsh.run(program, 0);
+        return vsh.r[0][0];
+    };
+    const f32 inf = std::numeric_limits<f32>::infinity(), high = 0x1p64f, low = 0x1p-64f;
+    require(rcc(0.0f) == high && rcc(-0.0f) == -high, "nv2a", "RCC of a zero is 2^64 with its sign");
+    require(rcc(inf) == low && rcc(-inf) == -low && rcc(std::numeric_limits<f32>::max()) == low, "nv2a",
+            "RCC of an infinity or the largest number is 2^-64 with its sign");
+    require(rcc(1e30f) == low && rcc(-1e-30f) == -high, "nv2a", "RCC holds both ends of its range");
+    require(rcc(1.0f) == 1.0f && rcc(-4.0f) == -0.25f, "nv2a", "RCC inside its range is the reciprocal");
+    require(std::isnan(rcc(std::numeric_limits<f32>::quiet_NaN())), "nv2a", "RCC of a NaN is a NaN");
 }
 
 // SEMAPHORE_RELEASE stores its value through the semaphore DMA object at the stored offset.
@@ -1980,6 +2002,7 @@ int main() {
     legacy_attributes(NVxx::nv2a);
     legacy_attributes(NVxx::nv20(0x00016183));
     vertex_state_program();
+    clamped_reciprocal();
     render_flush(NVxx::nv2a);
     render_flush(NVxx::nv20(0x00016183));
     identity_and_clocks();
