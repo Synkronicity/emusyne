@@ -329,6 +329,9 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND BUILD_TESTIN
             # Seed 3's first programs: a call whose push fills the stack, its callee compiled in line.
             add_test(NAME xbox-dsp-jit-fuzz-calls COMMAND xbox-boot --dsp-jit-fuzz 40 3)
             set_tests_properties(xbox-dsp-jit-fuzz-calls PROPERTIES LABELS "xbox;offline" TIMEOUT 60)
+            # Seed 12's first programs: the stack extension turned off with a 24-bit SP.
+            add_test(NAME xbox-dsp-jit-fuzz-sp COMMAND xbox-boot --dsp-jit-fuzz 140 12)
+            set_tests_properties(xbox-dsp-jit-fuzz-sp PROPERTIES LABELS "xbox;offline" TIMEOUT 60)
             add_test(NAME xbox-ata COMMAND xbox-boot --ata-test)
             set_tests_properties(xbox-ata PROPERTIES LABELS "xbox;offline" TIMEOUT 30)
             add_test(NAME xbox-eeprom COMMAND xbox-boot --eeprom-test)

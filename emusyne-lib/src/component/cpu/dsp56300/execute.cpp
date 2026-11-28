@@ -522,7 +522,11 @@ struct engine {
             case r_sz: cpu.sz = narrow; return true;
             // With SC set, SR and OMR writes leave their top byte.
             case r_sr: cpu.sr = (compat() ? (cpu.sr & 0xff0000) | (value & 0xffff) : value) & sr_writable; return true;
-            case r_omr: cpu.omr = (compat() ? (cpu.omr & 0xff0000) | (value & 0xffff) : value) & omr_writable; return true;
+            case r_omr:
+                cpu.omr = (compat() ? (cpu.omr & 0xff0000) | (value & 0xffff) : value) & omr_writable;
+                // Without the extension SP is UF, SE and P alone, as its write keeps it.
+                if (!extended()) cpu.sp &= 0x3f;
+                return true;
             case r_sp: cpu.sp = extended() ? narrow : narrow & 0x3f; return true;
             case r_ssh: return push_entry(narrow, 0, true);
             case r_ssl: cpu.stack[cpu.sp & 15].ssl = narrow; return true;
@@ -1160,6 +1164,7 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         const u32 result = (ins.flags & 1) ? (byte | ins.imm) : (byte & ins.imm);
         reg = (reg & ~(0xffu << shift)) | ((result & 0xff) << shift);
         reg &= ins.a < 2 ? sr_writable : omr_writable;
+        if (ins.a >= 2 && !(cpu.omr & omr_sen)) cpu.sp &= 0x3f; // without the extension, SP is UF, SE and P alone
         return true;
     }
     case op::shift: {
