@@ -3447,8 +3447,11 @@ struct emitter {
 
     // A call's push: its return address and SR, or among a fast interrupt's words the long
     // interrupt's: the interrupted PC; LF, S1:S0 and SA clear, the mask rises.
-    void push_return_address(const node &n, bool before = false) {
+    // raised_pc: for a call whose callee is compiled in line, where the code leaves to when the push raises the stack
+    // error (the slow path's helper says so); without one, the caller leaves the region after the call anyway.
+    void push_return_address(const node &n, bool before = false, u32 raised_pc = ~0u) {
         flush();
+        const MIR_label_t raised = raised_pc != ~0u ? exit_to(raised_pc, after_adjust(), exit::next) : nullptr;
         const bool checked = before && may_interpret() && !(key().omr_bits & (1u << 20));
         if (checked) branch(MIR_UBGE, interpret_exit(), reg_op(compute(MIR_AND, reg_op(mov(mem32(o_sp))), int_op(15))), int_op(15));
         const MIR_reg_t sr = current_sr();
@@ -3457,12 +3460,12 @@ struct emitter {
             const MIR_reg_t entered = compute(MIR_AND, reg_op(sr), int_op(~static_cast<i64>(sr_lf | sr_s0 | sr_s1 | sr_sa)));
             emit(MIR_OR, reg_op(entered), reg_op(entered), int_op(3 << 8));
             emit(MIR_MOV, mem32(o_sr), reg_op(entered));
-        } else push_call(int_op((n.pc + n.ins.words) & 0xffffff), reg_op(sr), checked);
+        } else push_call(int_op((n.pc + n.ins.words) & 0xffffff), reg_op(sr), checked, raised);
     }
 
     // DO: LA and LC stacked; the count read, DO SP and DO SSL see that push, into LC; PC and SR
     // stacked; LA set, LF set and FV as the form says; a zero count ends the loop at once.
-    MIR_reg_t push_call(MIR_op_t ssh, MIR_op_t ssl, bool checked = false) {
+    MIR_reg_t push_call(MIR_op_t ssh, MIR_op_t ssl, bool checked = false, MIR_label_t raised = nullptr) {
         const MIR_reg_t leave = temp();
         const bool sen = key().omr_bits & (1u << 20);
         checked = checked && !sen;
@@ -3488,6 +3491,7 @@ struct emitter {
         const MIR_reg_t res = temp();
         append(MIR_new_call_insn(ctx, 7, MIR_new_ref_op(ctx, proto_push), MIR_new_ref_op(ctx, imp_push), reg_op(res), reg_op(p_dsp), ssh, ssl, int_op(current_word())));
         branch(MIR_BEQ, stop_exit(), reg_op(res), int_op(static_cast<i64>(helper_stopped)));
+        if (raised) branch(MIR_BEQ, raised, reg_op(res), int_op(static_cast<i64>(helper_exit_after)));
         emit(MIR_EQ, reg_op(leave), reg_op(res), int_op(static_cast<i64>(helper_exit_after)));
         if (!sen) place(done);
         return leave;
@@ -3914,9 +3918,14 @@ struct emitter {
             }
             if (!vector_words && flow.past_loop(n.ctx, next_pc)) call_from_loop_end(n, target_reg ? target_reg : mov(int_op(target_pc)));
             else {
-                push_return_address(n, ins.kind != op::bit_branch && !ins.a);
-                if (n.callee_ctx != ~0u) go(target_pc, n.callee_ctx, false);
-                else leave_for(n, target_reg ? target_reg : mov(int_op(target_pc)), true);
+                // A callee compiled in line: a stack error the push raises is taken first, at the callee's entry.
+                if (n.callee_ctx != ~0u) {
+                    push_return_address(n, ins.kind != op::bit_branch && !ins.a, target_pc);
+                    go(target_pc, n.callee_ctx, false);
+                } else {
+                    push_return_address(n, ins.kind != op::bit_branch && !ins.a);
+                    leave_for(n, target_reg ? target_reg : mov(int_op(target_pc)), true);
+                }
             }
             if (not_taken) {
                 place(not_taken);
