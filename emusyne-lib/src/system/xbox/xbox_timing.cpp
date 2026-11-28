@@ -221,6 +221,7 @@ bool core::park_wait_loop() {
     }
     dynamic.park_board = board;
     dynamic.last_park_eip = cpu.regs.EIP;
+    const bool on_job = pull_job_busy(); // pull_job_judge's share
     if (gpu.pull_deferred && !pull_job.on) take_deferred_pull_idle(); // TEMP: credited with the wait, the CPU idle through it
     if (apu_host.thread.enabled) apu_publish_horizon(dynamic.event_board);
     const u64 until = counter_at(dynamic.event_board);
@@ -277,6 +278,7 @@ bool core::park_wait_loop() {
     dynamic.park_wait_ticks += slept;
     dynamic.idle_wait_ticks += slept;
     dynamic.parks++;
+    if (on_job) pull_job.parked_ticks += slept;
     return true;
 }
 

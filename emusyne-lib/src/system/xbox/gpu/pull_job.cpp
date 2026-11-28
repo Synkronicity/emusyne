@@ -21,6 +21,16 @@ void core::start_pull_job() {
     if (!v || !*v || *v == '0' || !dynamic.enabled || dynamic.paced || pull_job.on) return;
     pull_job.on = true;
     gpu.pull_job_mode = *v == '1' ? 1 : 2;
+    pull_job.resting = pull_job.trial = false;
+    pull_job.vblanks = 0;
+    pull_job.rest_span = pull_job.rest_first;
+    pull_job.judged_at = dynamic.host.counter ? dynamic.host.counter() : 0;
+    pull_job.judged_run = pull_job.run_ticks;
+    pull_job.judged_parked = pull_job.parked_ticks;
+    pull_job.judged_wait = pull_job.wait_ticks;
+    pull_job.over = 0;
+    if (const char *share = test_env("XBOX_PULL_JOB_REST_SHARE")) pull_job.rest_share = static_cast<u32>(std::strtoul(share, nullptr, 10)); // TEMP: 101 never rests
+    if (const char *ran = test_env("XBOX_PULL_JOB_REST_RAN")) pull_job.rest_ran = static_cast<u32>(std::strtoul(ran, nullptr, 10)); // TEMP
     pull_job.quit.store(false, std::memory_order_relaxed);
     pull_job.state.store(0, std::memory_order_relaxed);
     pull_job.worker = std::thread([this] { pull_job_main(); });
@@ -58,6 +68,10 @@ void core::stop_pull_job() {
         const auto &row = j.finish_pulls[n];
         std::fprintf(stderr, "[pull-job] pulls on the CPU's thread after a job that %s: %llu, %.1f ms, longest %.2f ms; over 2 ms %llu, %.1f ms\n", n ? "moved words" : "moved nothing", static_cast<unsigned long long>(row.count), static_cast<f64>(row.ticks) * ms, static_cast<f64>(row.longest) * ms, static_cast<unsigned long long>(row.over2ms), static_cast<f64>(row.over2ms_ticks) * ms);
     }
+    std::fprintf(stderr, "[pull-job] rests: %llu windows on, %llu resting; %llu rests, %llu trials; waited through by tenths:", static_cast<unsigned long long>(j.windows_on), static_cast<unsigned long long>(j.windows_resting),
+                 static_cast<unsigned long long>(j.rests), static_cast<unsigned long long>(j.trials));
+    for (u32 n = 0; n < 10; ++n) std::fprintf(stderr, " %llu", static_cast<unsigned long long>(j.shares[n]));
+    std::fprintf(stderr, "; barely ran %llu (rest at %u%% of a run over %u%% of the window)\n", static_cast<unsigned long long>(j.shares[10]), j.rest_share, j.rest_ran);
     std::fprintf(stderr, "[pull-job] fence in reach: GET %llu, PUT %llu\n", static_cast<unsigned long long>(j.get_near_fence), static_cast<unsigned long long>(j.put_near_fence));
     std::fprintf(stderr, "[pull-job] hand-overs: CPU's thread %llu, %.1f ms; job %llu, %.1f ms\n", static_cast<unsigned long long>(gpu.flush_calls[0]), static_cast<f64>(gpu.flush_ticks[0]) * ms, static_cast<unsigned long long>(gpu.flush_calls[1]), static_cast<f64>(gpu.flush_ticks[1]) * ms);
     std::fprintf(stderr, "[pull-job] stops: pgraph %llu no-progress %llu channel %llu software %llu notify %llu 2D %llu object %llu REF %llu trap %llu idle %llu flip %llu notifier %llu report %llu semaphore %llu request %llu dry %llu taken back %llu\n", static_cast<unsigned long long>(gpu.pull_job_stops[0]), static_cast<unsigned long long>(j.no_progress),
@@ -149,6 +163,11 @@ void core::pull_job_main() {
 
 void core::pull_job_post() {
     auto &j = pull_job;
+    if (j.resting) {
+        gpu.pull_deferred = false;
+        gpu.pfifo_pull();
+        return;
+    }
     j.put_count = 0;
     j.get_at_post = gpu.pfifo.cache.dma_get;
     j.fence_at_post = gpu.pull_job_oldest_fence();
@@ -161,7 +180,7 @@ void core::pull_job_post() {
 }
 
 void core::pull_job_set_stop() {
-    if (!pull_job.on || pull_job.state.load(std::memory_order_acquire) != 0 || gpu.pull_job_mode < 2) return;
+    if (!pull_job.on || pull_job.resting || pull_job.state.load(std::memory_order_acquire) != 0 || gpu.pull_job_mode < 2) return;
     gpu.pull_wants_job = false;
     gpu.pull_stop_for_job = true;
 }
@@ -176,7 +195,7 @@ void core::pull_job_clear_stop() {
 }
 
 void core::pull_for_cpu_then_job(bool job_moved) {
-    if (!pull_job.on) {
+    if (!pull_job.on || pull_job.resting) {
         gpu.pfifo_pull();
         return;
     }
@@ -258,6 +277,54 @@ void core::pull_job_wait(u32 offset) {
         if (began) j.wait_ticks += dynamic.host.counter() - began;
     }
     pull_job_finish(false);
+}
+
+// At a vblank. The job rests when, in rest_after windows in a row, it ran at least rest_ran percent of the window
+// and the CPU spent over rest_share percent of that running time parked in a wait loop or waiting for the job's
+// registers: the guest had nothing to run beside it (Tomb Raider Legend's static pushbuffers, 36% and 80%).
+// A job that runs little decides nothing: its share only grows as its running time shrinks, and it costs little.
+// A rest of rest_span windows ends in a trial window with the job; a failed trial doubles the next rest, up to
+// rest_most.
+void core::pull_job_judge() {
+    auto &j = pull_job;
+    if (++j.vblanks < j.judge_vblanks || j.state.load(std::memory_order_acquire) != 0 || !dynamic.host.counter) return;
+    j.vblanks = 0;
+    const u64 now = dynamic.host.counter(), window = now - j.judged_at;
+    const u64 ran = j.run_ticks - j.judged_run, waited = j.parked_ticks - j.judged_parked + j.wait_ticks - j.judged_wait;
+    j.judged_at = now;
+    j.judged_run = j.run_ticks;
+    j.judged_parked = j.parked_ticks;
+    j.judged_wait = j.wait_ticks;
+    if (j.resting) {
+        j.windows_resting++;
+        if (--j.rest_left) return;
+        j.resting = false;
+        j.trial = true;
+        j.trials++;
+        return;
+    }
+    j.windows_on++;
+    const bool trial = j.trial;
+    j.trial = false;
+    if (ran * 100 < window) {
+        j.shares[10]++;
+        j.over = 0;
+        if (trial) j.rest_span = j.rest_first;
+        return;
+    }
+    const u64 share = std::min<u64>(100, waited * 100 / ran);
+    j.shares[std::min<u64>(9, share / 10)]++;
+    if (ran * 100 < window * j.rest_ran || share <= j.rest_share) { // a job that runs little decides nothing
+        j.over = 0;
+        if (trial) j.rest_span = j.rest_first;
+        return;
+    }
+    if (!trial && ++j.over < j.rest_after) return;
+    j.over = 0;
+    if (trial) j.rest_span = std::min(j.rest_span * 2, j.rest_most);
+    j.rest_left = j.rest_span;
+    j.resting = true;
+    j.rests++;
 }
 
 bool core::pull_job_needs_quiet(u32 offset, bool write) const {

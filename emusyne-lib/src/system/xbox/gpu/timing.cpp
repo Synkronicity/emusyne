@@ -33,6 +33,7 @@ void core::advance_gpu(u64 now) {
         vblanked = true;
         gpu_vblank_at += timing_hz / 60;
     }
+    if (vblanked && pull_job.on) pull_job_judge();
     if (gpu_pull_due && gpu_pull_due <= now) { // TEMP
         gpu_pull_due = 0;
         deferred_at_due++;
