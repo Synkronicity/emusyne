@@ -1,5 +1,9 @@
 #include "headless.h"
 #include "stb_image_write.h"
+#include <algorithm>
+#include <chrono>
+#include <thread>
+#include "helpers/test_env.h"
 #ifdef JSM_VULKAN
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
 #include "component/gpu/nvxx/inspect.h"
@@ -302,7 +306,31 @@ i32 inspect_replay(i32 argc, char **argv) {
     vk_context device;
     if (!device.init(nullptr, false)) { fprintf(stderr, "inspect-replay: no Vulkan device\n"); return 1; }
     NVxx_inspector inspector;
+    // INSPECT_REPEAT=n (tests): the GPU time of the frame's renders over n replays, after replays enough to build
+    // and specialize its pipelines, for A/B comparisons of the renderer.
+    const char *repeat = test_env("INSPECT_REPEAT");
+    const u32 repeats = repeat ? static_cast<u32>(std::strtoul(repeat, nullptr, 10)) : 0;
+    inspector.renderer.gpu_timing = repeats > 0;
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
+    if (repeats) {
+        const NVxx_inspector::options everything;
+        for (u32 round = 0; round < 8; ++round) {
+            inspector.replay(frame, warm, everything, seeds);
+            if (!inspector.renderer.compiling()) break;
+            while (inspector.renderer.compiling()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::vector<f64> ms;
+        const u64 renders = inspector.renderer.timed_renders();
+        for (u32 i = 0; i < repeats; ++i) {
+            f64 each = 0;
+            inspector.replay(frame, warm, everything, seeds, &each);
+            ms.push_back(each);
+        }
+        std::sort(ms.begin(), ms.end());
+        printf("inspect-replay: frame %llu GPU ms over %u replays: median %.4f, p10 %.4f, p90 %.4f (%.1f renders timed a replay)\n",
+               static_cast<unsigned long long>(frame.number), repeats, ms[ms.size() / 2], ms[ms.size() / 10],
+               ms[ms.size() * 9 / 10], static_cast<f64>(inspector.renderer.timed_renders() - renders) / repeats);
+    }
     std::error_code made;
     std::filesystem::create_directories(argv[3], made);
     const std::string base = std::string(argv[3]) + "/frame-" + std::to_string(frame.number);

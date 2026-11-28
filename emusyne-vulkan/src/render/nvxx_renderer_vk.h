@@ -72,6 +72,12 @@ struct NVxx_renderer {
 
     void complete(bool wait);
     void complete_within(u64 timeout_ns);
+    // The GPU time of each render, timestamps around it, as NVXX_GPU_TIMING has; set before setup.
+    bool gpu_timing{};
+    [[nodiscard]] f64 timed_gpu_ms() const { return timed_ms_total; }
+    [[nodiscard]] u64 timed_renders() const { return timed_renders_total; }
+    // Pipelines asked for and not yet built.
+    [[nodiscard]] bool compiling() const;
     [[nodiscard]] u64 submissions_made() const { return submitted_count; }
     [[nodiscard]] u64 submissions_completed() const { return completed_count; }
     [[nodiscard]] bool busy() const { return !submissions.empty() || !ready_work.empty(); }
@@ -283,6 +289,7 @@ private:
         std::condition_variable wake[2]{};
         bool stopping{};
         std::deque<job> jobs[2]{};
+        u32 building{}; // jobs taken from the queues and not yet built
         std::unordered_set<specialized_key, specialized_key_hash> asked{};
         std::set<std::vector<u32>> asked_transforms{};
         std::vector<std::pair<specialized_key, VkPipeline>> built{};
@@ -975,6 +982,8 @@ private:
     VkQueryPool timing_pool{};
     bool timing_pending{};
     f64 timing_ms{};
+    f64 timed_ms_total{};
+    u64 timed_renders_total{};
     f64 tmp_transform_ms{}; u64 tmp_passes{}, tmp_draws{}, tmp_vertices{};
     u64 timing_renders{};
     static constexpr u32 busy_slots = 32;

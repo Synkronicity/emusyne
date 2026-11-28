@@ -24,13 +24,17 @@ bool NVxx_inspector::setup(vk_context *context) {
 void NVxx_inspector::teardown() { renderer.teardown(); }
 
 bool NVxx_inspector::replay(const NVxx_inspect_frame &frame, const NVxx_inspect_frame *warm, const options &chosen,
-                            const std::vector<NVxx_inspect_seed> &seeds) {
+                            const std::vector<NVxx_inspect_seed> &seeds, f64 *frame_gpu_ms) {
     if (!renderer.ready()) return false;
     renderer.forget_images();
     for (const auto &seed : seeds) renderer.seed_target(seed.target, seed.pixels);
     if (warm) draw(*warm, nullptr, chosen.fog);
+    // Timed, the frame alone: the warm frame's renders finish first.
+    if (frame_gpu_ms) renderer.complete(true);
+    const f64 before = renderer.timed_gpu_ms();
     draw(frame, &chosen, chosen.fog);
     renderer.complete(true);
+    if (frame_gpu_ms) *frame_gpu_ms = renderer.timed_gpu_ms() - before;
     return true;
 }
 

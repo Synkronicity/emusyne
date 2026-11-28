@@ -767,7 +767,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     pool.queueFamilyIndex = ctx->queue_family;
     if (vkCreateCommandPool(ctx->device, &pool, nullptr, &command_pool) != VK_SUCCESS)
         return false;
-    if (std::getenv("NVXX_GPU_TIMING") && ctx->props.limits.timestampPeriod > 0) {
+    if ((gpu_timing || std::getenv("NVXX_GPU_TIMING")) && ctx->props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo timing{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         timing.queryType = VK_QUERY_TYPE_TIMESTAMP;
         timing.queryCount = 3;
@@ -1593,6 +1593,7 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
         if (compiler->stopping) return;
         const pipeline_compiler::job job = compiler->jobs[kind].front();
         compiler->jobs[kind].pop_front();
+        ++compiler->building;
         lock.unlock();
         const VkPipeline pipeline = job.program.empty() ? build_pipeline(job.state, job.assembly, &job.key.fragment, job.blend, job.blender)
                                                         : build_program(job.program);
@@ -1602,7 +1603,14 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
 #endif
         if (job.program.empty()) compiler->built.emplace_back(job.key, pipeline);
         else compiler->built_transforms.emplace_back(std::move(job.program), pipeline);
+        --compiler->building;
     }
+}
+
+bool NVxx_renderer::compiling() const {
+    std::lock_guard guard(compiler->lock);
+    return compiler->building || !compiler->jobs[pipeline_compiler::draws].empty() ||
+           !compiler->jobs[pipeline_compiler::transforms].empty();
 }
 
 // The fixed function's back faces and rarer specular states, whose draws are few.
@@ -2426,7 +2434,10 @@ void NVxx_renderer::retire(submission &done) {
         u64 stamps[3]{};
         if (vkGetQueryPoolResults(ctx->device, timing_pool, 0, 3, sizeof stamps, stamps, sizeof stamps[0],
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && stamps[1] >= stamps[0]) {
-            timing_ms += static_cast<f64>(stamps[1] - stamps[0]) * ctx->props.limits.timestampPeriod / 1e6;
+            const f64 ms = static_cast<f64>(stamps[1] - stamps[0]) * ctx->props.limits.timestampPeriod / 1e6;
+            timing_ms += ms;
+            timed_ms_total += ms;
+            ++timed_renders_total;
             if (stamps[2] >= stamps[0]) tmp_transform_ms += static_cast<f64>(stamps[2] - stamps[0]) * ctx->props.limits.timestampPeriod / 1e6;
         }
         if (++timing_renders % 64 == 0) {
