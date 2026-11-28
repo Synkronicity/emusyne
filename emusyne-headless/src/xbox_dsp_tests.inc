@@ -53,10 +53,17 @@ template<class Check> void dsp_execution_tests(Check check) {
     check(d->execute_one() && !c.vector_left && c.pc==3 && c.r[0]==0xabc && c.stopped==DSP::fault::none,"the exception's fast interrupt returns to the instruction after ILLEGAL");
     c.pc=2;d->program[2]=0x000007;d->program[4]=0;d->program[5]=0;
     check(d->execute_one() && c.vector_pc==4 && c.exceptions_taken[1]==2 && d->execute_one() && d->execute_one() && c.pc==3,"an undefined word takes the illegal-instruction exception");
-    d->reset();d->program[0]=0x06c420;d->program[1]=0; c.lc=17;
+    // REP with a count of zero is annulled (a console runs its word no times): the word is passed over, LC kept.
+    d->reset();d->program[0]=0x06c420;d->program[1]=0x205800;d->program[2]=0; c.lc=17;c.r[0]=5;c.data[0]=0;
+    good=d->execute_one();
+    check(good && c.pc==2 && c.lc==17 && !c.repeat_left && c.r[0]==5 && c.instructions==1,"REP zero runs its word no times and keeps LC");
+    d->reset();d->program[0]=0x06c420;d->program[1]=0; c.lc=17;c.data[0]=3;
+    good=d->execute_one();for(u32 n=0;n<3;++n)good=good&&d->execute_one();
+    check(good && c.pc==2 && c.lc==17 && c.instructions==4,"REP three runs its word three times and restores prior LC");
+    check(d->decode_cache_stats.hits==2 && d->decode_cache_stats.misses==2,"DSP decode cache reuses the latched REP instruction");
+    d->reset();d->program[0]=0x06c420;d->program[1]=0; c.lc=17;c.data[0]=0;c.sr|=1u<<13;
     good=d->execute_one();for(u32 n=0;n<65536;++n)good=good&&d->execute_one();
-    check(good && c.pc==2 && c.lc==17 && c.instructions==65537,"REP zero means 65536 and restores prior LC");
-    check(d->decode_cache_stats.hits==65535 && d->decode_cache_stats.misses==2,"DSP decode cache reuses the latched REP instruction");
+    check(good && c.pc==2 && c.lc==17 && c.instructions==65537,"REP zero in Sixteen-bit Compatibility mode means 65536 and restores prior LC");
     d->reset();d->program[0]=0x5e5800;c.r[0]=0x7ff;c.accumulator[0]=0x00123456000000ull;
     check(d->execute_one() && d->y[0x7ff]==0x123456 && c.r[0]==0x800,"Y postincrement store reaches final valid word");
     c.pc=0;d->x[0]=0x111111;d->y[0]=0x222222;

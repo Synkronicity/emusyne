@@ -39,7 +39,7 @@ struct dsp_program_builder {
         }
         const u32 cc=pick(16),reg6=pick(2)?4+pick(12):16+pick(16),n=pick(24);
         if(kind>=94) {
-            // REP: #count (mostly small, now and then 0 = 65536), a register (LC, an address or data
+            // REP: #count (mostly small, now and then 0: annulled), a register (LC, an address or data
             // register) or memory, then the word it repeats: a random parallel instruction, or one
             // of the single-word forms filters repeat.
             u32 len;

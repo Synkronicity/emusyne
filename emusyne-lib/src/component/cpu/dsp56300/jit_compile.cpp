@@ -3353,6 +3353,7 @@ struct emitter {
         rep_state st;
         st.pc = n.body_pc;
         st.word = n.body_word;
+        const MIR_label_t head = label(), done = label();
         if (n.rep_resume) {
             if (loop_active) loop_broken = true;
             flush();
@@ -3373,14 +3374,15 @@ struct emitter {
             emit(MIR_MOV, mem32(o_repeat_pc), int_op(st.pc));
             emit(MIR_MOV, mem32(o_repeat_opcode), int_op(st.word));
             emit(MIR_MOV, mem32(o_saved_lc), reg_op(st.saved));
-            {
+            // A zero count is annulled: the word is passed over, LC restored; in SC mode, 65536 passes.
+            if (!compat()) branch(MIR_BEQ, done, reg_op(st.remaining), int_op(0));
+            else {
                 const MIR_label_t nonzero = label();
                 branch(MIR_BNE, nonzero, reg_op(st.remaining), int_op(0));
                 emit(MIR_MOV, reg_op(st.remaining), int_op(65536));
                 place(nonzero);
             }
         }
-        const MIR_label_t head = label(), done = label();
         place(head);
         begin(head);
         emit(MIR_SUB, reg_op(left), reg_op(left), int_op(1));

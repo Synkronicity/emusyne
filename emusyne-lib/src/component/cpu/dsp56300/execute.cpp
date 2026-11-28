@@ -999,8 +999,10 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
         return finish(true);
     }
     case op::rep: {
-        // LC is saved, loaded with the count (zero repeating 65536 times), and the next word is
-        // latched to run count times before LC comes back.
+        // LC is saved, loaded with the count, and the next word is latched to run count times before LC
+        // comes back. A zero count is annulled (A.2.6.6; a console runs the word no times, not the 65,536
+        // of REP's own page): the word is passed over and LC kept, and a word at LA steps the loop. In SC
+        // mode it means 65536, as DO's does.
         u32 count;
         if (!executor.read_operand(ins.at, ins.c, count)) return finish(false);
         count &= executor.address_mask();
@@ -1010,10 +1012,14 @@ bool core::execute(const instruction &ins, u32 pc, u32 &next, fault &why) {
             return false;
         }
         cpu.saved_lc = cpu.lc;
-        cpu.lc = count;
-        cpu.repeat_left = count ? count : 65536;
         cpu.repeat_pc = next;
         cpu.repeat_opcode = word & 0xffffff;
+        if (!count && !(cpu.sr & sr_sc)) {
+            next = (next + 1) & 0xffffff;
+            return loop_step(next, why) && finish(true);
+        }
+        cpu.lc = count;
+        cpu.repeat_left = count ? count : 65536;
         return finish(true);
     }
     case op::parallel: {
