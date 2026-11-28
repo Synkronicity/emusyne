@@ -86,6 +86,7 @@ constexpr title_entry titles[] = {
     {0x45410042, {.widescreen = true}}, // 007 Everything or Nothing
     {0x45410026, {.widescreen = true}}, // 007 Nightfire
     {0x55530036, {.widescreen = true}}, // 187 Ride or Die
+    {0x4541000b, {.drive_timing = 2}}, // 2002 FIFA World Cup
     {0x45530018, {.widescreen = true}}, // 25 to Life
     {0x56550042, {.widescreen = true}}, // 50 Cent: Bulletproof
     {0x4d4a0009, {.widescreen = true}}, // Advent Rising
