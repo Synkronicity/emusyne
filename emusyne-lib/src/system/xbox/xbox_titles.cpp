@@ -304,7 +304,7 @@ constexpr title_entry titles[] = {
     {0x55530038, {.widescreen = true}}, // Tom Clancy's Splinter Cell: Chaos Theory
     {0x55530041, {.widescreen = true}}, // Tom Clancy's Splinter Cell: Chaos Theory
     {0x5553005e, {.widescreen = true}}, // Tom Clancy's Splinter Cell: Double Agent
-    {0x534300fd, {.widescreen = true}}, // Tomb Raider: Legend
+    {0x534300fd, {.widescreen = true, .gpu_time = gpu_timing::instant}}, // Tomb Raider: Legend
     {0x41560049, {.widescreen = true}}, // Tony Hawk's American Wasteland
     {0x41560017, {.widescreen = true}}, // Tony Hawk's Pro Skater 4
     {0x4156005e, {.widescreen = true}}, // Tony Hawk's Project 8
