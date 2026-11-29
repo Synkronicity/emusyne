@@ -1,4 +1,7 @@
 #include "render/nvxx_renderer_vk.h"
+#if defined(NVXX_KEPT_VERTICES)
+#include "component/gpu/coherence/source_check.h"
+#endif
 #include "helpers/test_env.h"
 
 #ifdef JSM_VULKAN
@@ -52,6 +55,9 @@ NVxx_renderer::vertex NVxx_renderer::transform_vertex(
 void NVxx_renderer::vertex_batch::clear() {
     inputs.clear(); states.clear(); programs.clear(); constants.clear(); fixed.clear(); chunks.clear();
     raw.portions.clear(); raw.vertex_of.clear(); raw_copies.clear(); raw_bytes = 0;
+#if defined(NVXX_KEPT_VERTICES)
+    raw_regions.clear();
+#endif
     decode_chunks.clear(); raw_states.clear(); raw_inputs = 0;
     index_end = gpu_triangles = 0; index_runs.clear(); index_records.clear(); index_elements.clear(); expected.clear();
     grouping.clear();
@@ -382,7 +388,12 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     const bool raw = inputs.raw_portion != ~0u;
     if (raw && inputs.input_record == ~0u) {
         inputs.input_record = batch.raw_bytes;
+#if defined(NVXX_KEPT_VERTICES)
+        if (inputs.raw_span == ~0u) batch.raw_copies.emplace_back(inputs.raw.data(), static_cast<u32>(inputs.raw.size()), batch.raw_bytes);
+        else place_raw(inputs, batch.raw_bytes);
+#else
         batch.raw_copies.emplace_back(&inputs.raw, batch.raw_bytes);
+#endif
         batch.raw_bytes += static_cast<u32>((inputs.raw.size() + 3) & ~static_cast<size_t>(3));
     } else if (inputs.input_record == ~0u) {
         inputs.input_record = static_cast<u32>(batch.inputs.size());
@@ -592,6 +603,65 @@ template bool NVxx_renderer::prepare_vertices<false, true>(const NVxx::graphics:
 template bool NVxx_renderer::prepare_vertices<true, false>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
 template bool NVxx_renderer::prepare_vertices<true, true>(const NVxx::graphics::draw_capture_t &draw, prepared_draw &prepared);
 
+#if defined(NVXX_KEPT_VERTICES)
+void NVxx_renderer::place_raw(const NVxx::graphics::draw_capture_t &inputs, u32 at) {
+    const NVxx::graphics::raw_span span = raw_table->spans[inputs.raw_span];
+    const NVxx::graphics::raw_run *const runs = raw_table->runs.data() + span.first;
+    u32 covered = 0;
+    for (u32 r = 0; r < span.count; ++r) {
+        const auto &run = runs[r];
+        if (static_cast<size_t>(covered) + run.bytes > inputs.raw.size()) break;
+        const u8 *const bytes = inputs.raw.data() + covered;
+        u32 kept = 0;
+        if (run.block && keep_raw(run.block, bytes, run.bytes, kept)) batch.raw_regions.push_back({kept, at + covered, run.bytes});
+        else batch.raw_copies.emplace_back(bytes, run.bytes, at + covered);
+        covered += run.bytes;
+    }
+    if (covered < inputs.raw.size())
+        batch.raw_copies.emplace_back(inputs.raw.data() + covered, static_cast<u32>(inputs.raw.size() - covered), at + covered);
+}
+
+bool NVxx_renderer::keep_raw(u64 id, const u8 *bytes, u32 size, u32 &offset) {
+    const u64 behind = frames_in_flight <= 1 || timing_pool || vertex_check || index_check ? 1 : frames_in_flight;
+    const auto place = [&] {
+        const u32 placed = raw_ring.place(id, size, raw_serial, behind);
+        if (placed == NVxx::kept_ring::none) return false;
+        std::memcpy(static_cast<u8 *>(raw_arena.map) + placed, bytes, size);
+        vmaFlushAllocation(allocator, static_cast<VmaAllocation>(raw_arena.allocation), placed, size);
+        offset = placed;
+        return true;
+    };
+    if (const u32 kept = raw_ring.hit(id, raw_serial); kept != NVxx::kept_ring::none) {
+        if (!coherence::source_check::verify || !std::memcmp(static_cast<const u8 *>(raw_arena.map) + kept, bytes, size)) {
+            offset = kept;
+            if (raw_ring.overrun_soon(kept)) place();
+            return true;
+        }
+        ++coherence::source_check::count.missed;
+        std::fprintf(stderr, "[nvxx] write log missed a write: kept vertices, %u bytes\n", size);
+        raw_ring.forget(id);
+    }
+    if ((!raw_arena.buffer && !ensure_buffer(raw_arena, raw_ring.capacity(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) || !raw_arena.map)
+        return false;
+    return place();
+}
+
+void NVxx_renderer::copy_kept_raw(VkCommandBuffer command) {
+    if (batch.raw_regions.empty() || !raw_arena.buffer || !vertex_raw.buffer) return;
+    vkCmdCopyBuffer(command, raw_arena.buffer, vertex_raw.buffer, static_cast<u32>(batch.raw_regions.size()),
+                    batch.raw_regions.data());
+    VkBufferMemoryBarrier copied{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    copied.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    copied.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    copied.srcQueueFamilyIndex = copied.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    copied.buffer = vertex_raw.buffer;
+    copied.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 1, &copied,
+                         0, nullptr);
+}
+#endif
+
 VkDescriptorSet NVxx_renderer::upload_vertices() {
     const auto upload = [&](host_buffer &buffer, const void *data, size_t bytes, VkBufferUsageFlags usage) {
         if (!ensure_buffer(buffer, std::max<size_t>(bytes, 16), usage)) return false;
@@ -619,9 +689,14 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
         return true;
     };
     const auto upload_raw = [&] {
-        if (!ensure_buffer(vertex_raw, std::max<size_t>(batch.raw_bytes, 16), storage)) return false;
+        if (!ensure_buffer(vertex_raw, std::max<size_t>(batch.raw_bytes, 16), raw_usage))
+            return false;
+#if defined(NVXX_KEPT_VERTICES)
+        for (const auto &[bytes, size, at] : batch.raw_copies) std::memcpy(static_cast<u8 *>(vertex_raw.map) + at, bytes, size);
+#else
         for (const auto &[bytes, at] : batch.raw_copies)
             std::memcpy(static_cast<u8 *>(vertex_raw.map) + at, bytes->data(), bytes->size());
+#endif
         if (batch.raw_bytes)
             vmaFlushAllocation(allocator, static_cast<VmaAllocation>(vertex_raw.allocation), 0, batch.raw_bytes);
         return true;

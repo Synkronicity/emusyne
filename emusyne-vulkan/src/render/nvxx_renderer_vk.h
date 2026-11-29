@@ -5,6 +5,9 @@
 #include "spirv_trim.h"
 #include "helpers/render_census.h"
 #include "helpers/render_scale.h"
+#if defined(NVXX_KEPT_VERTICES)
+#include "component/gpu/nvxx/kept_ring.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -490,6 +493,15 @@ private:
     // binds its own as a dynamic offset.
     size_t state_stride{sizeof(draw_state_gpu)};
     u64 render_generation{};
+#if defined(NVXX_KEPT_VERTICES)
+    host_buffer raw_arena{};
+    NVxx::kept_ring raw_ring{u32{32} << 20};
+    const NVxx::graphics::raw_run_table *raw_table{};
+    u64 raw_serial{};
+    void place_raw(const NVxx::graphics::draw_capture_t &inputs, u32 at);
+    bool keep_raw(u64 id, const u8 *bytes, u32 size, u32 &offset);
+    void copy_kept_raw(VkCommandBuffer command);
+#endif
 
     struct alignas(16) vertex_state_gpu {
         std::array<u32, 4> control{}, record{};
@@ -565,7 +577,12 @@ private:
         std::vector<u32> element_records; // TEMP experiment
         std::vector<u32> parts;
         NVxx::raw_layout raw;
+#if defined(NVXX_KEPT_VERTICES)
+        std::vector<std::tuple<const u8 *, u32, u32>> raw_copies;
+        std::vector<VkBufferCopy> raw_regions;
+#else
         std::vector<std::pair<const std::vector<u8> *, u32>> raw_copies;
+#endif
         u32 raw_bytes{};
         std::vector<std::array<u32, 4>> decode_chunks;
         std::vector<u32> raw_states;
@@ -628,6 +645,11 @@ private:
     host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
         transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
         index_element_buffer, decode_chunk_buffer;
+#if defined(NVXX_KEPT_VERTICES)
+    static constexpr VkBufferUsageFlags raw_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+#else
+    static constexpr VkBufferUsageFlags raw_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+#endif
     VkDescriptorSetLayout vertex_layout{};
     VkDescriptorPool vertex_pool{};
     VkShaderModule transform_shader{}, general_transform_shader{};

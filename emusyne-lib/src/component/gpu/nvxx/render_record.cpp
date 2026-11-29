@@ -167,7 +167,29 @@ void join_vertices(core::host_interface &host, graphics::draw_capture_t &last, s
 }
 }
 
+#if defined(NVXX_KEPT_VERTICES)
+void core::extend_raw_span(graphics::draw_capture_t &last, size_t before, size_t bytes, const graphics::raw_run *runs,
+                           u32 nruns, u32 run_bytes) {
+    if (last.raw_span == ~0u) return;
+    auto &table = host.raw_table;
+    graphics::raw_span &span = table.spans[last.raw_span];
+    if (!nruns || span.first + span.count != table.runs.size() || span.bytes != before || run_bytes != bytes) {
+        last.raw_span = ~0u;
+        return;
+    }
+    if (const size_t pad = last.raw.size() - before - bytes) {
+        table.runs.push_back({graphics::raw_run::no_guest, static_cast<u32>(pad), 0});
+        ++span.count;
+    }
+    table.runs.insert(table.runs.end(), runs, runs + nruns);
+    span.count += nruns;
+    span.bytes = static_cast<u32>(last.raw.size());
+}
+
+bool core::merge_draw(graphics::draw_capture_t &s, const graphics::raw_run *runs, u32 nruns, u32 run_bytes) {
+#else
 bool core::merge_draw(graphics::draw_capture_t &s) {
+#endif
     if (!s.raw_pending || !s.count || host.render_commands.empty() || host.flipped_at == host.render_commands.size())
         return false;
     auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back());
@@ -175,8 +197,14 @@ bool core::merge_draw(graphics::draw_capture_t &s) {
     if (!last || !last->raw_pending || last->raw_indices.empty() == indexed ||
         static_cast<u64>(last->count) + s.count > merged_vertices || !same_but_vertices(*last, s) || samples_own_target(s))
         return false;
+#if defined(NVXX_KEPT_VERTICES)
+    const size_t before = last->raw.size();
+#endif
     join_vertices(host, *last, s.raw.size(), [&](std::vector<u8> &to) { to.insert(to.end(), s.raw.begin(), s.raw.end()); },
                   s.raw_at, indexed ? s.raw_indices.data() : nullptr, s.raw_low, s.raw_high, s.raw_first, s.count, s.rs.cull_face);
+#if defined(NVXX_KEPT_VERTICES)
+    extend_raw_span(*last, before, s.raw.size(), runs, nruns, run_bytes);
+#endif
     if (s.raw.capacity() && host.raw_spares.size() < command_spares::raw_kept) host.raw_spares.push_back(std::move(s.raw));
     if (s.raw_indices.capacity() && host.raw_index_spares.size() < command_spares::raw_kept)
         host.raw_index_spares.push_back(std::move(s.raw_indices));
@@ -196,8 +224,17 @@ bool core::join_same_state(const vertex_source &source, u32 count, u32 first, co
     // Instance memory is RAM, which the CPU may write other than through the PRAMIN window.
     std::array<u32, 12> objects;
     if (!draw_object_words(objects) || objects != host.same_state_objects) return false;
+#if defined(NVXX_KEPT_VERTICES)
+    graphics::raw_run runs[16];
+    u32 run_bytes = 0;
+    const u32 nruns = host.record_raw_runs && last->raw_span != ~0u ? raw_runs_of(source, runs, run_bytes) : 0;
+    const size_t before = last->raw.size();
+#endif
     join_vertices(host, *last, source.bytes, [&](std::vector<u8> &to) { source.append(to); }, source.raw_at, elements,
                   source.low, source.high, first, count, pgraph.render_state.cull_face);
+#if defined(NVXX_KEPT_VERTICES)
+    extend_raw_span(*last, before, source.bytes, runs, nruns, run_bytes);
+#endif
     ++host.draws;
     ++host.same_state_joins;
     return true;

@@ -8,6 +8,7 @@
 #ifdef JSM_VULKAN
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -262,7 +263,7 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     if (!ready) {
         gpu.host.renderer.finished = nullptr;
         gpu.host.renderer.drawn = nullptr;
-        gpu.host.render_commands.clear();
+        gpu.drop_render_commands();
         gpu.host.same_state_serial = 0;
         gpu.host.flipped_at = ~0u;
         gpu.host.recorded_writes.clear();
@@ -279,6 +280,9 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
         if (inspect_on && flipped_at != ~0u) inspect_flipped = true;
         return;
     }
+#if defined(NVXX_KEPT_VERTICES)
+    mark_raw_blocks(gpu, batch);
+#endif
     jsm::render_census.draws.fetch_add(batch.commands.size(), std::memory_order_relaxed);
     for (auto &image : batch.textures)
         if (overlay_textures.count(image.key)) {
@@ -444,6 +448,128 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     targets.hand_over(std::move(handed), lazy_stores);
     publish_pending(gpu);
 }
+
+#if defined(NVXX_KEPT_VERTICES)
+static u64 raw_hash(u64 key) { return key * 0x9E3779B97F4A7C15ull; }
+
+static void prefetch_line(const void *p) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char *>(p), _MM_HINT_T0);
+#else
+    (void)p;
+#endif
+}
+
+NVxx_host_renderer::raw_slot &NVxx_host_renderer::raw_slot_of(u64 key) {
+    const size_t mask = raw_slots.size() - 1;
+    for (size_t i = raw_hash(key) >> raw_shift;; i = (i + 1) & mask)
+        if (raw_slots[i].key == key || !raw_slots[i].key) return raw_slots[i];
+}
+
+void NVxx_host_renderer::raw_slots_rebuild(size_t slots, u64 flush, u64 oldest, size_t keep) {
+    std::vector<raw_slot> old(slots);
+    old.swap(raw_slots);
+    raw_shift = 64 - static_cast<u32>(std::countr_zero(slots));
+    raw_live = 0;
+    const auto put = [&](const raw_slot &slot) {
+        raw_slot_of(slot.key) = slot;
+        ++raw_live;
+    };
+    for (const raw_slot &slot : old)
+        if (slot.key && flush - slot.block.seen < oldest) put(slot);
+    for (const raw_slot &slot : old)
+        if (slot.key && flush - slot.block.seen == oldest && raw_live < keep) put(slot);
+}
+
+void NVxx_host_renderer::mark_raw_blocks(NVxx::core &gpu, NVxx::render_batch &batch) {
+    auto &log = jsm::g_ram_write_log;
+    const u8 *const memory = log.in_session() && gpu.port.memory ? gpu.port.memory(gpu.port.context) : nullptr;
+    gpu.host.record_raw_runs = memory && log.covers(memory, gpu.memory_size);
+    if (!gpu.host.record_raw_runs || batch.raw_table.spans.empty()) return;
+    const u64 flush = ++raw_flushes;
+    constexpr size_t most_blocks = size_t{1} << 16, kept_blocks = most_blocks / 2;
+    constexpr u32 rest_hits = 16, rest_after = 2, rest_doublings = 5;
+    constexpr u64 rest_flushes = 64;
+    constexpr size_t first_slots = 4096, ahead = 8;
+    if (raw_slots.empty()) raw_slots_rebuild(first_slots, flush, ~0ull, ~size_t{0});
+    if (raw_live > most_blocks) {
+        raw_block_ages.clear();
+        for (const raw_slot &slot : raw_slots)
+            if (slot.key) raw_block_ages.push_back(flush - slot.block.seen);
+        std::nth_element(raw_block_ages.begin(), raw_block_ages.begin() + kept_blocks, raw_block_ages.end());
+        raw_slots_rebuild(std::max(first_slots, std::bit_ceil(kept_blocks * 2)), flush, raw_block_ages[kept_blocks], kept_blocks);
+    }
+    const auto prefetch_run = [&](size_t i) {
+        if (i >= batch.raw_table.runs.size()) return;
+        const NVxx::graphics::raw_run &next = batch.raw_table.runs[i];
+        if (next.guest == NVxx::graphics::raw_run::no_guest || next.guest >= gpu.memory_size) return;
+        prefetch_line(&raw_slots[raw_hash(static_cast<u64>(next.guest) << 32 | next.bytes) >> raw_shift]);
+        log.prefetch(memory + next.guest);
+    };
+    for (size_t i = 0; i < ahead; ++i) prefetch_run(i);
+    auto &runs = batch.raw_table.runs;
+    for (auto &command : batch.commands) {
+        auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&command);
+        if (!draw || draw->raw_span == ~0u || !draw->raw_pending) continue;
+        const NVxx::graphics::raw_span span = batch.raw_table.spans[draw->raw_span];
+        size_t at = 0;
+        for (u32 r = span.first; r < span.first + span.count; at += runs[r++].bytes) {
+            prefetch_run(r + ahead);
+            auto &run = runs[r];
+            run.block = 0;
+            if (run.guest == NVxx::graphics::raw_run::no_guest) continue;
+            const u64 key = static_cast<u64>(run.guest) << 32 | run.bytes;
+            raw_slot *found = &raw_slot_of(key);
+            if (!found->key) {
+                seen_once &once = raw_seen_once[(key * 0x9E3779B97F4A7C15ull) >> 52];
+                if (once.key != key && once.flush != flush) {
+                    once = {key, flush};
+                    continue;
+                }
+                if ((raw_live + 1) * 2 > raw_slots.size()) {
+                    raw_slots_rebuild(raw_slots.size() * 2, flush, ~0ull, ~size_t{0});
+                    found = &raw_slot_of(key);
+                }
+                found->key = key;
+                found->block = raw_block{};
+                ++raw_live;
+                const u64 pages = ((static_cast<u64>(run.guest) + run.bytes - 1) >> 12) - (run.guest >> 12) + 1;
+                found->block.need = static_cast<u8>(
+                    std::min<u64>((rest_hits * pages * 4096 + run.bytes - 1) / std::max<u32>(run.bytes, 1), 255));
+            }
+            raw_block &block = found->block;
+            block.seen = flush;
+            if (block.flush == flush) continue;
+            if (block.id && log.unwritten(memory + run.guest, run.bytes, block.stamp)) {
+                if (!coherence::source_check::verify ||
+                    (at + run.bytes <= draw->raw.size() && !std::memcmp(draw->raw.data() + at, memory + run.guest, run.bytes))) {
+                    block.hits += block.hits < block.need;
+                    run.block = block.id;
+                    continue;
+                }
+                ++coherence::source_check::count.missed;
+                std::fprintf(stderr, "[nvxx] write log missed a write: vertices %08x + %u\n", run.guest, run.bytes);
+            }
+            if (block.id) {
+                block.rewrites = block.hits < block.need ? block.rewrites + 1 : 0;
+                if (block.rewrites >= rest_after)
+                    block.rest_until = flush + (rest_flushes << std::min(block.rewrites - rest_after, rest_doublings));
+            }
+            if (flush < block.rest_until) {
+                block.id = block.stamp = 0;
+                block.flush = flush;
+                continue;
+            }
+            block.hits = 0;
+            block.stamp = coherence::source_check::log_watch(memory, gpu.memory_size, run.guest, run.bytes);
+            block.id = block.stamp ? ++raw_block_ids : 0;
+            block.flush = flush;
+        }
+    }
+}
+#endif
 
 void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_batch &batch) {
     const u8 *const memory = gpu.port.memory(gpu.port.context);

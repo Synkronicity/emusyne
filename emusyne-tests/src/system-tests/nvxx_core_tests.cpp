@@ -10,6 +10,7 @@
 
 #include "component/gpu/nvxx/nvxx.h"
 #include "component/gpu/nvxx/texture/format.h"
+#include "component/gpu/nvxx/kept_ring.h"
 #include "component/gpu/nvxx/render_batch.h"
 #include "component/gpu/nvxx/pgraph/vsh.h"
 #include "component/gpu/nvxx/pgraph/target_blend.h"
@@ -1972,9 +1973,49 @@ void overlay_stop() {
             "STOP ends the display and drops the bank without an interrupt");
 }
 
+void kept_ring_paths() {
+    constexpr u32 none = NVxx::kept_ring::none;
+    {
+        NVxx::kept_ring ring(1024);
+        bool placed = true;
+        for (u64 id = 1; id <= 8; ++id) placed &= ring.place(id, 128, 1, 1) == (id - 1) * 128;
+        require(placed && ring.head_offset() == 1024, "kept ring", "eight 128-byte blocks fill a 1024-byte ring in order");
+        const u32 ninth = ring.place(9, 128, 2, 1), tenth = ring.place(10, 128, 2, 1);
+        require(ninth == 0 && tenth == 128 && !ring.holds(1) && !ring.holds(2) && !ring.holds(3) && ring.holds(4),
+                "kept ring", "a wrap evicts past the room it needs: the head never lands on the oldest kept block");
+        require(ring.hit(4, 2) == 384, "kept ring", "a block the wrap did not reach stays where it was");
+    }
+    {
+        NVxx::kept_ring ring(1024);
+        for (u64 id = 1; id <= 8; ++id) (void)ring.place(id, 128, 5, 6);
+        require(ring.place(9, 128, 5, 6) == none && ring.hit(1, 5) == 0, "kept ring",
+                "with every kept block still in use, a new block is refused and the kept ones stay");
+        require(ring.place(9, 128, 11, 6) == 0, "kept ring", "once the batches that used them are done, they make room");
+    }
+    {
+        NVxx::kept_ring ring(1024);
+        for (u64 id = 1; id <= 7; ++id) (void)ring.place(id, 128, 1, 1);
+        require(ring.hit(1, 2) == 0 && ring.overrun_soon(0) && !ring.overrun_soon(768), "kept ring",
+                "a hit still serves a block the head is about to overrun, and says so");
+        require(ring.place(1, 128, 2, 1) == 896 && ring.hit(1, 2) == 896, "kept ring", "placed again, it is found at the head");
+        require(ring.place(8, 128, 10, 1) == 0 && ring.hit(1, 10) == 896, "kept ring",
+                "evicting the block's old copy keeps its new place");
+    }
+    {
+        NVxx::kept_ring ring(1024);
+        (void)ring.place(1, 128, 1, 1);
+        (void)ring.place(2, 128, 1, 1);
+        bool stays = true;
+        for (u64 batch = 2; batch < 40; ++batch)
+            stays &= ring.hit(1, batch) == 0 && ring.hit(2, batch) == 128 && !ring.overrun_soon(0);
+        require(stays, "kept ring", "blocks far from the head are reused in place batch after batch");
+    }
+}
+
 } // namespace
 
 int main() {
+    kept_ring_paths();
     display_ramp();
     target_blends();
     zeta_compression();

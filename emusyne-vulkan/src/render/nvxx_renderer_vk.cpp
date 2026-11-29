@@ -2648,7 +2648,7 @@ void NVxx_renderer::preallocate_frame() {
         {&vertex_programs, static_cast<size_t>(1) << 20, storage}, {&vertex_constants, static_cast<size_t>(8) << 20, storage},
         {&fixed_states, static_cast<size_t>(2) << 20, storage}, {&vertex_chunks, static_cast<size_t>(2) << 20, storage},
         {&element_buffer, static_cast<size_t>(64) << 10, storage}, {&segment_buffer, static_cast<size_t>(1) << 20, storage},
-        {&index_buffer, static_cast<size_t>(8) << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | storage}, {&vertex_raw, static_cast<size_t>(8) << 20, storage},
+        {&index_buffer, static_cast<size_t>(8) << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | storage}, {&vertex_raw, static_cast<size_t>(8) << 20, raw_usage},
         {&vertex_of, static_cast<size_t>(1) << 20, storage}, {&index_record_buffer, static_cast<size_t>(1) << 20, storage},
         {&index_element_buffer, static_cast<size_t>(4) << 20, storage}, {&decode_chunk_buffer, static_cast<size_t>(1) << 20, storage}};
     for (const auto &each : sized)
@@ -2777,6 +2777,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     if (!initialized) return;
     const auto &commands = work.commands;
     if (commands.empty()) return;
+#if defined(NVXX_KEPT_VERTICES)
+    raw_table = &work.raw_table;
+#endif
     batch.clear();
     for (const auto &command : commands)
         if (const auto *draw_command = std::get_if<NVxx::graphics::draw_capture_t>(&command))
@@ -2789,6 +2792,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     }
     else work.decode_draws(vertex_check ? nullptr : &batch.inputs, raw_batch ? &batch.raw : nullptr, vertex_check);
     begin_frame();
+#if defined(NVXX_KEPT_VERTICES)
+    ++raw_serial;
+#endif
     for (size_t pool = 0; pool <= descriptor_pool_in_use && pool < descriptor_pools.size(); ++pool)
         vkResetDescriptorPool(ctx->device, descriptor_pools[pool], 0);
     descriptor_pool_in_use = 0;
@@ -2887,6 +2893,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     if (counted && occlusion_pool)
         vkCmdResetQueryPool(before, occlusion_pool, 0, std::min(counted, occlusion_capacity));
     u32 next_query = 0;
+#if defined(NVXX_KEPT_VERTICES)
+    copy_kept_raw(before);
+#endif
     if (!batch.decode_chunks.empty()) decode_raw(before, vertex_set);
     if (!batch.chunks.empty()) transform_vertices(before, vertex_set);
     if (!batch.index_records.empty()) assemble_indices(before, vertex_set);
@@ -3564,6 +3573,10 @@ void NVxx_renderer::teardown() {
         if (module) vkDestroyShaderModule(ctx->device, module, nullptr);
     reads_fragment_shader = reads_depth_fragment_shader = {};
     destroy_buffer(far_reads);
+#if defined(NVXX_KEPT_VERTICES)
+    destroy_buffer(raw_arena);
+    raw_ring.clear();
+#endif
     if (command_pool) vkDestroyCommandPool(ctx->device, command_pool, nullptr);
     if (allocator) vmaDestroyAllocator(allocator);
     *this = {};

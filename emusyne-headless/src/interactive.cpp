@@ -190,7 +190,7 @@ static bool pc_vk_shot(NVxx::core &gpu, const std::string &dir) {
     }
     renderer.teardown();
     vk.destroy();
-    gpu.host.render_commands.clear();
+    gpu.drop_render_commands();
     return true;
 }
 #endif

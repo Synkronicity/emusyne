@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 namespace jsm {
 class ram_write_log {
@@ -16,12 +19,25 @@ public:
     void attach(const uint8_t *base, size_t bytes, host_log log);
     void detach();
     [[nodiscard]] bool active() const { return host.fetch != nullptr; }
+    [[nodiscard]] bool covers(const uint8_t *p, size_t bytes) const {
+        size_t first, last;
+        return active() && range(p, bytes, first, last);
+    }
     void begin_session();
     void end_session();
     [[nodiscard]] bool in_session() const { return open; }
     void watch(const uint8_t *p, size_t bytes);
     [[nodiscard]] uint64_t stamp() { return clock.fetch_add(1, std::memory_order_acq_rel) + 1; }
     [[nodiscard]] bool unwritten(const uint8_t *p, size_t bytes, uint64_t since) const;
+    void prefetch(const uint8_t *p) const {
+        size_t first, last;
+        if (!range(p, 1, first, last)) return;
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&marks[first]);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(reinterpret_cast<const char *>(&marks[first]), _MM_HINT_T0);
+#endif
+    }
     void note(const uint8_t *p, size_t bytes);
     struct stats_t { uint64_t sessions, folded, cooled, watched_pages; };
     [[nodiscard]] stats_t stats() const;

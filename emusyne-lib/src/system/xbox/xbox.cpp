@@ -601,7 +601,7 @@ u32 core::finish_frame() {
     cpu.begin_ctrans_frame();
     sync_rtc_pio();
     if (gpu.host.capture_render_commands && !gpu.host.renderer.flush) {
-        gpu.host.render_commands.clear();
+        gpu.drop_render_commands();
         gpu.host.same_state_serial = 0;
     }
     dynamic_resume();

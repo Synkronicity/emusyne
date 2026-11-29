@@ -167,6 +167,22 @@ struct graphics {
     shared_blocks<VSH::program_words> program_blocks;
     shared_blocks<constant_block> constant_blocks;
     shared_blocks<fixed_function_state> fixed_blocks;
+#if defined(NVXX_KEPT_VERTICES)
+    struct raw_run {
+        static constexpr u32 no_guest = ~0u;
+        u32 guest, bytes;
+        u64 block;
+    };
+    struct raw_span { u32 first{}, count{}, bytes{}; };
+    struct raw_run_table {
+        std::vector<raw_run> runs;
+        std::vector<raw_span> spans;
+        void clear() {
+            runs.clear();
+            spans.clear();
+        }
+    };
+#endif
     struct draw_capture_t {
         std::shared_ptr<const VSH::program_words> program;
         std::shared_ptr<const constant_block> constants;
@@ -192,6 +208,9 @@ struct graphics {
         std::vector<u8> raw;
         std::array<u32, 16> raw_at{}, raw_format{};
         u32 raw_low{}, raw_high{}, raw_first{};
+#if defined(NVXX_KEPT_VERTICES)
+        u32 raw_span{~0u};
+#endif
         std::vector<u32> raw_indices;
         struct raw_part {
             u32 bytes_at{}, index_at{}, low{}, high{}, first{}, count{}, layout{};
