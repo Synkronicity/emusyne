@@ -949,7 +949,8 @@ bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth)
 }
 
 // Midtown Madness 3 reads its depth buffer as linear Y16 (35h) twice as wide, for its fog: each word's halves are
-// two texels, kept to their 16 bits.
+// two texels, kept to their 16 bits. At the render scale, as a target read as a texture is: left at the console's
+// size, its texels went two to a pixel only at 1x, and scaled pixels read both halves in turn (the fog striped).
 bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
     if (depth.y16 && depth.y16_written == depth.written) return true;
     if (!make_zeta_pipelines(depth.floating) || !zeta_y16_pipeline[depth.floating]) return false;
@@ -957,7 +958,7 @@ bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.imageType = VK_IMAGE_TYPE_2D;
         image.format = VK_FORMAT_R16_UNORM;
-        image.extent = {depth.width * 2, depth.height, 1};
+        image.extent = {scaled(depth.width, depth.sixths) * 2, scaled(depth.height, depth.sixths), 1};
         if (!fits_device(image.extent)) return false;
         image.mipLevels = 1;
         image.arrayLayers = eye_layers();
@@ -982,8 +983,8 @@ bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
                                                     VK_COMPONENT_SWIZZLE_ONE},
                                                    eye_layers());
     }
-    if (!draw_zeta_words(command, depth, depth.y16, depth.y16_layout, depth.y16_view, {depth.width * 2, depth.height},
-                         false, true))
+    if (!draw_zeta_words(command, depth, depth.y16, depth.y16_layout, depth.y16_view,
+                         {scaled(depth.width, depth.sixths) * 2, scaled(depth.height, depth.sixths)}, false, true))
         return false;
     image_barrier(command, depth.y16, VK_IMAGE_ASPECT_COLOR_BIT, depth.y16_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     depth.y16_written = depth.written;
@@ -1017,7 +1018,7 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
                       y16 ? zeta_y16_pipeline[depth.floating] : zeta_colour_pipeline[depth.floating]);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
-    const u32 push[2]{argb, depth.sixths};
+    const u32 push[2]{argb, depth.sixths != scale_one ? 1u : 0u};
     vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
     vkCmdDraw(command, 3, 1, 0, 0);
     ctx->CmdEndRendering(command);
