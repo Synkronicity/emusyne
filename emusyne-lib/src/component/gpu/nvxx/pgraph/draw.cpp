@@ -234,8 +234,15 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
         // BEGIN: latch the primitive op. A BEGIN inside a primitive keeps the indices and arrays it has gathered:
         // Direct3D sends Jedi Academy's long index lists 1,022 indices at a time, each after another BEGIN of the
         // same op. It empties the immediate vertices: a position written outside a primitive is no vertex of the
-        // next one (The Matrix: Path of Neo writes one before each of its movie quads, sent as inline arrays). END
-        // empties the primitive.
+        // next one (The Matrix: Path of Neo writes one before each of its movie quads, sent as inline arrays). Indices,
+        // arrays and inline vertices sent while no primitive is open belong to none: Dr. Muto sends the indices 0 to 3
+        // before each BEGIN of its lab's strips, and joined to the strip they stretch its first triangles across the
+        // room. END empties the primitive.
+        if (!pgraph.primitive_mode) {
+            pgraph.inline_array.clear();
+            pgraph.inline_elements.clear();
+            pgraph.arrays_count = 0;
+        }
         pgraph.primitive_mode = parameter & 0xf;
         pgraph.imm_vertices.clear();
         pgraph.imm_populated.fill(false);
