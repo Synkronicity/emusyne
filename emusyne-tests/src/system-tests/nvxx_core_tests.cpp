@@ -1695,14 +1695,22 @@ void floating_depths(const NVxx::chip &model) {
             model.name, "F16 clears: 511.9375, 0 and 1");
 }
 
-// Shadow maps: the fixed-point depth formats (swizzled Y16 2Ch, linear X8_Y24 2Eh and Y16 30h), which a
-// stage compares against its R/Q in the format's units, 24 or 16 bits. Splinter Cell's shadow buffer is
-// a linear X8_Y24 texture, four bytes a texel at its pitch.
+// Shadow maps: the depth formats (swizzled X8_Y24 2Ah and Y16 2Ch, linear X8_Y24 2Eh and Y16 30h, and
+// each one's float format after it), which a stage compares against its R/Q in the format's units, 24 or
+// 16 bits or float depths. Splinter Cell's shadow buffer is a linear X8_Y24 texture, four bytes a texel at
+// its pitch; Backyard Wrestling's a linear float Y16 one.
 void depth_textures() {
-    require(NVxx::depth_texture_bits(0x2e) == 24 && NVxx::depth_texture_bits(0x30) == 16 &&
-                NVxx::depth_texture_bits(0x2c) == 16 && !NVxx::depth_texture_bits(0x2f) &&
-                !NVxx::depth_texture_bits(0x31) && !NVxx::depth_texture_bits(0x06),
-            "textures", "the fixed-point depth formats are shadow maps of 24 or 16 bits");
+    require(NVxx::depth_texture_bits(0x2a) == 24 && NVxx::depth_texture_bits(0x2b) == 24 &&
+                NVxx::depth_texture_bits(0x2c) == 16 && NVxx::depth_texture_bits(0x2d) == 16 &&
+                NVxx::depth_texture_bits(0x2e) == 24 && NVxx::depth_texture_bits(0x2f) == 24 &&
+                NVxx::depth_texture_bits(0x30) == 16 && NVxx::depth_texture_bits(0x31) == 16 &&
+                !NVxx::depth_texture_bits(0x06),
+            "textures", "the depth formats are shadow maps of 24 or 16 bits");
+    require(NVxx::depth_texture_floating(0x2b) && NVxx::depth_texture_floating(0x2d) &&
+                NVxx::depth_texture_floating(0x2f) && NVxx::depth_texture_floating(0x31) &&
+                !NVxx::depth_texture_floating(0x2a) && !NVxx::depth_texture_floating(0x2e) &&
+                !NVxx::depth_texture_floating(0x30),
+            "textures", "the float depth formats are told from the fixed-point ones");
     NVxx::graphics::tex_stage_t stage{};
     stage.format = 0x00012e29u;     // LU_IMAGE_DEPTH_X8_Y24_FIXED
     stage.image_rect = 0x04000200u; // 1024x512

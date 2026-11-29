@@ -10,9 +10,11 @@ u32 texel_bytes(u32 color);
 // 4x4 block of the compressed formats: DXT1 0Ch, DXT2/3 0Eh, DXT4/5 0Fh.
 u32 block_bytes(u32 color);
 bool linear_format(u32 color);
-// A shadow map: the fixed-point depth formats, swizzled Y16 2Ch, linear X8_Y24 2Eh and Y16 30h,
-// whose texels a stage compares against its R/Q in the format's own units: SHADOW_DEPTH_FUNC.
+// A shadow map: the depth formats, swizzled X8_Y24 2Ah (2Bh float) and Y16 2Ch (2Dh float), linear
+// X8_Y24 2Eh (2Fh float) and Y16 30h (31h float), whose texels a stage compares against its R/Q in the
+// format's own units: SHADOW_DEPTH_FUNC. A float format's units are its float depths (zeta_most).
 u32 depth_texture_bits(u32 color);
+bool depth_texture_floating(u32 color);
 
 // The greatest depth of a zeta format, the surface format's bits 7:4, in its units: Z16 and Z24S8, then as
 // floats (float_zeta), both without a sign: Z16's 4 bits of exponent start at 2^-7, and Z24's are 8 as a

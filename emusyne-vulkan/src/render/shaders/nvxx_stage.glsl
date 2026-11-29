@@ -99,8 +99,10 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     if(mode==0u)t[s]=vec4(0,0,0,1);
     else if(mode==1u||mode==2u){
         if((ti.z&4u)!=0u){
-            // A shadow map's depth and R/Q compare in the format's units: 24 or 16 bits.
-            float depth_max=(ti.z&8u)!=0u?16777215.0:65535.0;
+            // A shadow map's depth and R/Q compare in the format's units: 24 or 16 bits, or a float
+            // format's float depths (the stored depth is a fraction of the format's greatest, zeta_most).
+            const float depth_most[4]=float[4](65535.0,16777215.0,511.9375,1e30);
+            float depth_max=depth_most[((ti.z>>3u)&1u)|((ti.z>>5u)&2u)];
             float sampled=STAGE(fetch_tex)(PASS_AND vec3(uv,0.0)).r*depth_max;
             float reference=mode==2u?clamp(p.z/(abs(p.w)>1e-30?p.w:1.0),0.0,depth_max):0.0;
             uint fn=shadow_function();

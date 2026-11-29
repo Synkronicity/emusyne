@@ -10,10 +10,10 @@ namespace NVxx {
 u32 texel_bytes(u32 color) {
     switch (color) {
         case 0x06: case 0x07: case 0x12: case 0x1e: case 0x3a: case 0x3b: case 0x3c: case 0x3f: case 0x40: case 0x41:
-        case 0x2e: case 0x2f: // depth X8_Y24
+        case 0x2a: case 0x2b: case 0x2e: case 0x2f: // depth X8_Y24
             return 4;
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11: case 0x1c: case 0x1d:
-        case 0x2c: case 0x30: case 0x31: // depth Y16
+        case 0x2c: case 0x2d: case 0x30: case 0x31: // depth Y16
         case 0x32: case 0x35: // Y16
         case 0x1a: case 0x20: // A8Y8
         case 0x24: case 0x25: // 4:2:2, a pair of texels in four bytes
@@ -46,10 +46,14 @@ bool linear_format(u32 color) {
 
 u32 depth_texture_bits(u32 color) {
     switch (color) {
-        case 0x2e: return 24;
-        case 0x2c: case 0x30: return 16;
+        case 0x2a: case 0x2b: case 0x2e: case 0x2f: return 24;
+        case 0x2c: case 0x2d: case 0x30: case 0x31: return 16;
         default: return 0;
     }
+}
+
+bool depth_texture_floating(u32 color) {
+    return color == 0x2b || color == 0x2d || color == 0x2f || color == 0x31;
 }
 
 f32 clear_depth(u32 format, u32 zstencil) {
