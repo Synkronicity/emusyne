@@ -312,6 +312,8 @@ i32 inspect_replay(i32 argc, char **argv) {
     const u32 repeats = repeat ? static_cast<u32>(std::strtoul(repeat, nullptr, 10)) : 0;
     inspector.renderer.gpu_timing = repeats > 0;
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
+    // INSPECT_SCALE=s (tests): the frame at a render scale, 2, 1.5 or 3/2 as the frontend takes it.
+    if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
     if (repeats) {
         const NVxx_inspector::options everything;
         for (u32 round = 0; round < 8; ++round) {
