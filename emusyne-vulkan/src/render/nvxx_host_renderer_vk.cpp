@@ -486,7 +486,8 @@ void NVxx_host_renderer::raw_slots_rebuild(size_t slots, u64 flush, u64 oldest, 
 void NVxx_host_renderer::mark_raw_blocks(NVxx::core &gpu, NVxx::render_batch &batch) {
     auto &log = jsm::g_ram_write_log;
     const u8 *const memory = log.in_session() && gpu.port.memory ? gpu.port.memory(gpu.port.context) : nullptr;
-    gpu.host.record_raw_runs = memory && log.covers(memory, gpu.memory_size);
+    gpu.host.record_raw_runs =
+        gpu_vertex_copies.load(std::memory_order_relaxed) && memory && log.covers(memory, gpu.memory_size);
     if (!gpu.host.record_raw_runs || batch.raw_table.spans.empty()) return;
     const u64 flush = ++raw_flushes;
     constexpr size_t most_blocks = size_t{1} << 16, kept_blocks = most_blocks / 2;
