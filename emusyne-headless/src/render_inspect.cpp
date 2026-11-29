@@ -314,13 +314,16 @@ i32 inspect_replay(i32 argc, char **argv) {
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
     // INSPECT_SCALE=s (tests): the frame at a render scale, 2, 1.5 or 3/2 as the frontend takes it.
     if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
+    // Replays until one leaves no pipeline to build, so every draw has its own pipeline: the images and timings
+    // are then the same run to run, not stand-ins for some draws in one run and not in the next. NVXX_SPECIALIZE=0
+    // gives the frame with no specialized pipelines at all.
+    const NVxx_inspector::options everything;
+    for (u32 round = 0; round < 8; ++round) {
+        inspector.replay(frame, warm, everything, seeds);
+        if (!inspector.renderer.compiling()) break;
+        while (inspector.renderer.compiling()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     if (repeats) {
-        const NVxx_inspector::options everything;
-        for (u32 round = 0; round < 8; ++round) {
-            inspector.replay(frame, warm, everything, seeds);
-            if (!inspector.renderer.compiling()) break;
-            while (inspector.renderer.compiling()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
         std::vector<f64> ms;
         const u64 renders = inspector.renderer.timed_renders();
         for (u32 i = 0; i < repeats; ++i) {
