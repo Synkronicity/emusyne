@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <pthread.h>
 
 #include "render/vk_context.h"
@@ -2775,6 +2776,8 @@ bool reads_depth_texture(const NVxx::graphics::draw_capture_t &draw) {
 
 void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
     if (!initialized) return;
+    std::optional<own_time_ns> timed;
+    if (cpu_timing) timed.emplace(draw_cpu_ns, gpu_wait_ns);
     const auto &commands = work.commands;
     if (commands.empty()) return;
     batch.clear();

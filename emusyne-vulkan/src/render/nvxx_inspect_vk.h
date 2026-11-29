@@ -54,9 +54,14 @@ struct NVxx_inspector {
         bool fog{true};
     };
     static u32 false_color(u32 coloring, u32 number, const NVxx::graphics::render_command &command);
-    // With frame_gpu_ms, and the renderer's gpu_timing, the GPU time of the frame's own renders.
+    // With frame_gpu_ms, and the renderer's gpu_timing, the GPU time of the frame's own renders; with
+    // frame_cpu_ms, the CPU time of its draw() calls, their waits on the GPU left out.
     bool replay(const NVxx_inspect_frame &frame, const NVxx_inspect_frame *warm, const options &chosen,
-                const std::vector<NVxx_inspect_seed> &seeds = {}, f64 *frame_gpu_ms = nullptr);
+                const std::vector<NVxx_inspect_seed> &seeds = {}, f64 *frame_gpu_ms = nullptr,
+                f64 *frame_cpu_ms = nullptr);
+    // Replays keep the textures and targets the one before left, as a running machine's frames do: a frame's
+    // textures as it starts are not given again, the ones it changes as it draws are.
+    bool keep_images{};
     static std::vector<u32> unseeded(const NVxx_inspect_frame &frame, const NVxx_inspect_frame *warm);
     static std::vector<u32> sampled(const NVxx_inspect_frame &frame);
     struct plan {
