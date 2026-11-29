@@ -265,6 +265,13 @@ CT_OPTIONS(options,
         CT_OPTION_HELP("Exact shader arithmetic, so effects drawn in several passes (glows, "
                        "blurs) keep their colours. About 10% more GPU time. Applies when "
                        "Emusyne next starts.")),
+    CT_FRONTEND_OPTION_BOOL("gpu_vertex_copies", "Vertex copies on the GPU", 1, CT_OPTION_NOT_RECORDED,
+        CT_OPTION_CATEGORY("Graphics"),
+        CT_OPTION_HELP("Vertices a game has not changed since an earlier frame stay on the GPU, which "
+                       "copies them where the draws need them, instead of the CPU copying them again: "
+                       "less CPU work in scenes with many draws, a little more GPU work. The picture is "
+                       "the same. Where the Xbox's CPU runs in a hypervisor (Windows, Linux). Applies "
+                       "when a game next starts.")),
     CT_FRONTEND_OPTION_CHOICE("spatial_audio", "Spatial audio (5.1)", 2, spatial_audio_choices,
         CT_OPTION_NOT_RECORDED, CT_OPTION_CATEGORY("Audio"),
         CT_OPTION_HELP("Play the console's 5.1 around you. Automatic: on when, as Emusyne starts, the sound "

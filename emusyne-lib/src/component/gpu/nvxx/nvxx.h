@@ -202,6 +202,10 @@ struct core {
     struct host_interface {
         bool capture_render_commands{};
         std::vector<graphics::render_command> render_commands;
+#if defined(NVXX_KEPT_VERTICES)
+        bool record_raw_runs{};
+        graphics::raw_run_table raw_table;
+#endif
         std::vector<std::vector<u8>> raw_spares;
         std::vector<std::vector<u32>> raw_index_spares;
         std::vector<std::vector<graphics::draw_capture_t::draw_part>> part_spares;
@@ -254,6 +258,12 @@ struct core {
     } host;
     static constexpr size_t feed_commands = 256;
     bool hand_over_by_progress{};
+    void drop_render_commands() {
+        host.render_commands.clear();
+#if defined(NVXX_KEPT_VERTICES)
+        host.raw_table.clear();
+#endif
+    }
     void flush_render_commands() {
         pull_job_tripwire("flush_render_commands");
         if (host.renderer.flush && !host.render_commands.empty()) {
@@ -662,8 +672,19 @@ private:
                                  const vertex_source *source);
     void gather_array_attributes_now(graphics::draw_capture_t &draw, u32 count, u32 first, const u32 *elements);
     std::vector<u32> distinct_elements, element_records;
+#if defined(NVXX_KEPT_VERTICES)
+    void submit_draw(graphics::draw_capture_t &&draw, const vertex_source *source = nullptr);
+    u32 raw_runs_of(const vertex_source &source, graphics::raw_run *out, u32 &bytes) const;
+    void extend_raw_span(graphics::draw_capture_t &last, size_t before, size_t bytes, const graphics::raw_run *runs, u32 nruns,
+                         u32 run_bytes);
+#else
     void submit_draw(graphics::draw_capture_t &&draw);
+#endif
+#if defined(NVXX_KEPT_VERTICES)
+    bool merge_draw(graphics::draw_capture_t &draw, const graphics::raw_run *runs, u32 nruns, u32 run_bytes);
+#else
     bool merge_draw(graphics::draw_capture_t &draw);
+#endif
     bool join_same_state(const vertex_source &source, u32 count, u32 first, const u32 *elements);
     bool draw_object_words(std::array<u32, 12> &words);
     class draw_objects {

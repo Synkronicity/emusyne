@@ -450,7 +450,11 @@ void core::draw_from_arrays(u32 count, u32 first, const u32 *elements) {
     graphics::draw_capture_t capture = begin_draw_capture();
     capture.count = count;
     gather_array_attributes(capture, count, first, elements, found ? &source : nullptr);
+#if defined(NVXX_KEPT_VERTICES)
+    submit_draw(std::move(capture), found ? &source : nullptr);
+#else
     submit_draw(std::move(capture));
+#endif
 }
 
 // The last vertex's bytes, for the attributes a later draw leaves out (pgraph.fetched_raw).
@@ -476,6 +480,20 @@ void core::keep_fetched(const vertex_source &source, u32 last) {
         pgraph.fetched_mask |= 1u << a;
     }
 }
+
+#if defined(NVXX_KEPT_VERTICES)
+u32 core::raw_runs_of(const vertex_source &source, graphics::raw_run *out, u32 &bytes) const {
+    const u8 *const memory = port.memory(port.context);
+    bytes = 0;
+    for (u32 n = 0; n < source.nruns; ++n) {
+        const auto &[p, size] = source.runs[n];
+        if (p < memory || static_cast<u64>(p - memory) + size > memory_size) return 0;
+        out[n] = {static_cast<u32>(p - memory), static_cast<u32>(size), 0};
+        bytes += static_cast<u32>(size);
+    }
+    return source.nruns;
+}
+#endif
 
 void core::gather_array_attributes(graphics::draw_capture_t &capture, u32 count, u32 first, const u32 *elements,
                                    const vertex_source *source) {
@@ -650,7 +668,11 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &capture, u32 co
     keep_last_decoded(pgraph, capture, elements ? capture.elements[count - 1] : count - 1);
 }
 
+#if defined(NVXX_KEPT_VERTICES)
+void core::submit_draw(graphics::draw_capture_t &&s, const vertex_source *source) {
+#else
 void core::submit_draw(graphics::draw_capture_t &&s) {
+#endif
     s.surface_state = pgraph.surface;
     resolve_draw_addresses(s);
     s.fixed_function = pgraph.fixed_blocks.share(pgraph.fixed_function);
@@ -673,7 +695,14 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
     s.eye_vector = pgraph.eye_vector;
     ++host.draws;
     host.same_state_serial = draw_object_words(host.same_state_objects) ? draw_state_serial : 0;
+#if defined(NVXX_KEPT_VERTICES)
+    graphics::raw_run runs[16];
+    u32 run_bytes = 0;
+    const u32 nruns = host.record_raw_runs && source && s.raw_pending ? raw_runs_of(*source, runs, run_bytes) : 0;
+    if (merge_draw(s, runs, nruns, run_bytes)) {
+#else
     if (merge_draw(s)) {
+#endif
         ++host.compared_joins;
         host.same_state_samples_own = 1;
         host.same_state_at = host.render_commands.size();
@@ -685,6 +714,14 @@ void core::submit_draw(graphics::draw_capture_t &&s) {
             s.alike_last = scan_alike(s, *last);
     if (!s.raw_pending) host.same_state_serial = 0;
     host.same_state_samples_own = 0;
+#if defined(NVXX_KEPT_VERTICES)
+    if (nruns) {
+        auto &table = host.raw_table;
+        s.raw_span = static_cast<u32>(table.spans.size());
+        table.spans.push_back({static_cast<u32>(table.runs.size()), nruns, run_bytes});
+        table.runs.insert(table.runs.end(), runs, runs + nruns);
+    }
+#endif
     host.render_commands.emplace_back(std::move(s));
     host.same_state_at = host.render_commands.size();
 }

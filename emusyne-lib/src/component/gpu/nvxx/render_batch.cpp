@@ -31,6 +31,12 @@ render_batch::~render_batch() {
     std::lock_guard hold(spares->lock);
     if (spares->lists.size() < command_spares::kept) spares->lists.push_back(std::move(commands));
     keep_storage(spares->parts, parts);
+#if defined(NVXX_KEPT_VERTICES)
+    if (raw_table.runs.capacity() && spares->raw_tables.size() < command_spares::kept) {
+        raw_table.clear();
+        spares->raw_tables.push_back(std::move(raw_table));
+    }
+#endif
 }
 
 static bool same_inputs(const graphics::draw_capture_t &a, const graphics::draw_capture_t &b) {
@@ -122,6 +128,10 @@ render_batch render_source::take(core &gpu, bool display) {
     batch.spares = spares;
     batch.commands = std::move(gpu.host.render_commands);
     gpu.host.render_commands.clear();
+#if defined(NVXX_KEPT_VERTICES)
+    batch.raw_table = std::move(gpu.host.raw_table);
+    gpu.host.raw_table.clear();
+#endif
     {
         std::lock_guard hold(spares->lock);
         auto &lists = spares->lists;
@@ -131,6 +141,12 @@ render_batch render_source::take(core &gpu, bool display) {
             gpu.host.render_commands.swap(*largest);
             lists.erase(largest);
         }
+#if defined(NVXX_KEPT_VERTICES)
+        if (!spares->raw_tables.empty()) {
+            gpu.host.raw_table = std::move(spares->raw_tables.back());
+            spares->raw_tables.pop_back();
+        }
+#endif
         keep_storage(gpu.host.raw_spares, spares->raw);
         keep_storage(gpu.host.raw_index_spares, spares->raw_indices);
         keep_storage(gpu.host.part_spares, spares->parts);

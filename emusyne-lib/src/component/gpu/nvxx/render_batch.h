@@ -40,6 +40,9 @@ struct command_spares {
     std::vector<std::vector<u8>> raw;
     std::vector<std::vector<u32>> raw_indices;
     std::vector<std::vector<graphics::draw_capture_t::draw_part>> parts;
+#if defined(NVXX_KEPT_VERTICES)
+    std::vector<graphics::raw_run_table> raw_tables;
+#endif
 };
 
 struct render_batch {
@@ -51,6 +54,9 @@ struct render_batch {
     void give_back_raw();
     void give_back_raw(std::vector<std::vector<u8>> &raw, std::vector<std::vector<u32>> &raw_indices, bool draws);
     std::vector<graphics::render_command> commands;
+#if defined(NVXX_KEPT_VERTICES)
+    graphics::raw_run_table raw_table;
+#endif
     bool debug{};
     f32 fog_carry{}; // oFog as the batches before left it (NVxx_renderer::carried_fog)
     std::shared_ptr<command_spares> spares;

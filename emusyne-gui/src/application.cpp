@@ -4152,9 +4152,11 @@ void imgui_emusyne_app::gui_mt_start()
         if (xbox_host_renderer && (xbox_host_renderer_core != fsys->sys || !draws)) retire_xbox_host_renderer();
         if (!xbox_host_renderer && draws) xbox_host_renderer = new NVxx_host_renderer();
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
-        // "Precise shader math", and the headset's two eyes, as the renderer is first set up.
+        // "Precise shader math", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first
+        // set up.
         if (draws) {
             xbox_host_renderer->precise_math = mode_option_value(settings, jsm::systems::XBOX, "precise_shader_math") != 0;
+            xbox_host_renderer->gpu_vertex_copies = mode_option_value(settings, jsm::systems::XBOX, "gpu_vertex_copies") != 0;
             xbox_host_renderer->stereo = g_xr_mode;
         }
         auto &xbox = *static_cast<XBOX::core *>(fsys->sys);

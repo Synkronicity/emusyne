@@ -43,11 +43,34 @@ struct NVxx_host_renderer {
     struct served_totals { u64 count{}, ns{}, max_ns{}; };
     std::array<served_totals, 8> served{};
     u64 flush_targets{}, flush_waiting{}, flush_not_newest{}, flush_overlaid_targets{}, flush_overlaid_textures{};
+#if defined(NVXX_KEPT_VERTICES)
+    struct raw_block {
+        u64 id{}, stamp{}, flush{}, seen{}, rest_until{};
+        u32 rewrites{};
+        u8 hits{}, need{};
+    };
+    struct seen_once { u64 key{}, flush{}; };
+    struct alignas(64) raw_slot {
+        u64 key{};
+        raw_block block;
+    };
+    std::vector<raw_slot> raw_slots;
+    size_t raw_live{};
+    u32 raw_shift{};
+    raw_slot &raw_slot_of(u64 key);
+    void raw_slots_rebuild(size_t slots, u64 flush, u64 oldest, size_t keep);
+    std::array<seen_once, 4096> raw_seen_once{};
+    std::vector<u64> raw_block_ages;
+    u64 raw_block_ids{}, raw_flushes{};
+    void mark_raw_blocks(NVxx::core &gpu, NVxx::render_batch &batch);
+#endif
     std::atomic<bool> full_precision{true};
     std::atomic<u32> render_sixths{NVxx_renderer::scale_one};
     std::atomic<bool> time_gpu{false};
     std::atomic<u64> vblanks{}, vblanks_behind{};
     bool precise_math{};
+    // "Vertex copies on the GPU": vertex runs the CPU leaves alone stay in the renderer's ring.
+    std::atomic<bool> gpu_vertex_copies{true};
     bool stereo{};
     std::atomic<f32> stereo_separation{0.04f}, stereo_convergence{1.f};
     bool show_right_eye{};
