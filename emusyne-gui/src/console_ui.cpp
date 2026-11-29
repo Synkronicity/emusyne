@@ -1,5 +1,6 @@
 #include "console_ui.h"
 
+#include "host_memory.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1681,6 +1682,7 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         rows.push_back({settings_row::fast_forward, "Fast-forward speed"});
         rows.push_back({settings_row::on_boot, "When a game starts"});
         rows.push_back({settings_row::perf_log, "Performance log"});
+        rows.push_back({settings_row::inspector_memory, "Render Inspector memory"});
         rows.push_back({settings_row::save_report, "Save bug report"});
         add_options(true);
         rows.push_back({settings_row::heading, "Interface"});
@@ -1884,6 +1886,11 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
     case settings_row::perf_log:
         app.settings.set_setting_int("perf_log", app.settings.get_setting_int("perf_log", 1) ? 0 : 1);
         break;
+    case settings_row::inspector_memory: {
+        const int quarters = std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3);
+        app.settings.set_setting_int("inspector_memory", ((quarters - 1 + (step ? step : 1)) % 3 + 3) % 3 + 1);
+        break;
+    }
     case settings_row::save_report:
         if (!step) save_bug_report(app);
         break;
@@ -1985,6 +1992,13 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::window_mode: return app.console.windowed ? "In a window" : "Fullscreen";
     case console_ui::settings_row::full_gui: return app.console.active ? "Off" : "On";
     case console_ui::settings_row::perf_log: return app.settings.get_setting_int("perf_log", 1) ? "On" : "Off";
+    case console_ui::settings_row::inspector_memory: {
+        static const char *const shares[3] = {"A quarter", "Half", "Three quarters"};
+        const u32 quarters = static_cast<u32>(std::clamp(app.settings.get_setting_int("inspector_memory", 1), 1, 3));
+        char text[48];
+        std::snprintf(text, sizeof text, "%s (%.0f GB)", shares[quarters - 1], double(host_memory_quarters(quarters)) / 1073741824.0);
+        return text;
+    }
     case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
     case console_ui::settings_row::system: {
@@ -2009,7 +2023,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
-    case row_t::system:
+    case row_t::inspector_memory: case row_t::system:
         return true;
     default: return false;
     }
@@ -2151,6 +2165,9 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             else if (opt->description) help = std::string(opt->description->help);
         } else if (row.kind == settings_row::model) {
             help = "The model a game runs on when its file does not decide: a 32X game always runs on a 32X.";
+        } else if (row.kind == settings_row::inspector_memory) {
+            help = "The share of this computer's memory the Render Inspector may keep an Xbox game's frames in, for its "
+                   "window and its capture hotkeys. More keeps more frames of a heavy game.";
         } else if (row.kind == settings_row::perf_log) {
             help = "How each game runs, with this computer's CPU, GPU and system, written to " + app.perf_log_file() +
                    ". Send that file with a report.";

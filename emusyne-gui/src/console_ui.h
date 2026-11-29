@@ -108,7 +108,7 @@ struct console_ui {
     struct settings_row {
         enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
-                      bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, save_report, hotkeys, hotkey,
+                      bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
                       xbox_saves, systems, system, systems_all, systems_none, quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID

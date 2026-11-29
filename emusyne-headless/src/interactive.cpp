@@ -563,7 +563,7 @@ i32 run_interactive(const run_config &cfg, machine_instance &machine, jsm_system
                 long long last = -1;
                 sscanf(line.c_str(), "%*s %15s %511s %u %lld", verb, dir, &count, &last);
                 if (!std::strcmp(verb, "on") || !std::strcmp(verb, "off")) {
-                    if (verb[1] == 'n') g_gf3_live.inspect_memory(host_physical_memory());
+                    if (verb[1] == 'n') g_gf3_live.inspect_memory(host_memory_quarters(1));
                     g_gf3_live.inspecting.store(verb[1] == 'n', std::memory_order_relaxed);
                     printf("interactive: inspect %s\n", verb);
                 } else if (!std::strcmp(verb, "save") && *dir) {

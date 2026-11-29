@@ -27,6 +27,11 @@ u64 host_physical_memory() {
 #endif
 }
 
+u64 host_memory_quarters(u32 quarters) {
+    const u64 physical = host_physical_memory();
+    return (physical ? physical / 4 : 1ull << 30) * quarters;
+}
+
 u64 host_spare_memory([[maybe_unused]] u64 held) {
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};

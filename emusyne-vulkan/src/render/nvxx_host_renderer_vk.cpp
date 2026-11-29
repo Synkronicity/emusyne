@@ -1587,11 +1587,10 @@ void NVxx_host_renderer::inspect_close(NVxx::core &gpu) {
     }
 }
 
-void NVxx_host_renderer::inspect_memory(u64 physical) {
-    // 4 GiB of history with 32 GB of memory, 1 GiB with 16 GB (or not told), 512 MiB with less; past
-    // inspect_frames_kept frames 1 GiB at most.
+void NVxx_host_renderer::inspect_memory(u64 limit) {
+    // Frames up to inspect_frames_kept within the limit (1 GiB when not told); past them 1 GiB at most.
     constexpr u64 gib = 1ull << 30;
-    const u64 ceiling = physical >= 30 * gib ? 4 * gib : physical >= 15 * gib || !physical ? gib : gib / 2;
+    const u64 ceiling = limit ? limit : gib;
     std::lock_guard guard(inspect_lock);
     inspect_ceiling = ceiling;
     inspect_budget = std::min(gib, ceiling);

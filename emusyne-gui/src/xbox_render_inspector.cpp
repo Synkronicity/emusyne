@@ -446,8 +446,10 @@ void imgui_emusyne_app::render_xbox_inspector() {
     managed_window *vertex_window = register_managed_window(0x5a02, mwk_debug_image, "Vertex Program", 0);
     managed_window *pixel_window = register_managed_window(0x5a03, mwk_debug_image, "Pixel Program", 0);
     const bool open = window->enabled, capturing = xbox_capture.wanted != 0;
+    // The memory it may keep frames in: quarters of this computer's (the inspector_memory setting, a quarter until chosen).
+    const u32 quarters = static_cast<u32>(std::clamp(settings.get_setting_int("inspector_memory", 1), 1, 3));
     if ((open || capturing) && !xbox_host_renderer->inspecting.load(std::memory_order_relaxed))
-        xbox_host_renderer->inspect_memory(host_physical_memory());
+        xbox_host_renderer->inspect_memory(host_memory_quarters(quarters));
     xbox_host_renderer->inspecting.store(open || capturing, std::memory_order_relaxed);
     if (capturing) take_xbox_capture(open);
     if (!open) {
@@ -503,6 +505,27 @@ void imgui_emusyne_app::render_xbox_inspector() {
     ImGui::SetNextWindowSize(ImVec2(1100, 760), ImGuiCond_FirstUseEver);
     if (begin_managed_window(window, "Render Inspector##xbox")) {
         if (s.replay_failed) ImGui::TextColored(ImVec4(1, .4f, .3f, 1), "The inspector's renderer could not start.");
+        {
+            static const char *const shares[3] = {"a quarter", "half", "three quarters"};
+            char label[80];
+            std::snprintf(label, sizeof label, "Keep frames in %s of memory (%.0f GB)", shares[quarters - 1],
+                          double(host_memory_quarters(quarters)) / 1073741824.0);
+            ImGui::SetNextItemWidth(320);
+            if (ImGui::BeginCombo("##keep", label)) {
+                for (u32 q = 1; q <= 3; ++q) {
+                    std::snprintf(label, sizeof label, "%s of memory (%.0f GB)", shares[q - 1],
+                                  double(host_memory_quarters(q)) / 1073741824.0);
+                    if (ImGui::Selectable(label, q == quarters)) {
+                        settings.set_setting_int("inspector_memory", static_cast<int>(q));
+                        xbox_host_renderer->inspect_memory(host_memory_quarters(q));
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The share of this computer's memory the inspector may keep frames in, its capture\n"
+                                  "hotkeys' too. More keeps more frames of a heavy game.");
+        }
         if (!s.shown) {
             ImGui::TextDisabled("Keeping frames from now on: the first appears once the game draws one.");
         } else {
