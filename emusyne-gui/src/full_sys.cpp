@@ -49,6 +49,10 @@
 #include "helpers/user.h"
 #include "miniz.h"
 #include "nanosha256.h"
+#include "emusyne_build_config.h"
+#if EMUSYNE_HAS_CORE(xbox)
+#include "system/xbox/xbox_bus.h"
+#endif
 
 static std::string xbox_disc_path(const jsm_system *sys, const machine_instance *machine,
                                   const machine_construction_request &request)
@@ -1731,6 +1735,14 @@ void full_system::finalize_system_load(AppSettings *settings)
         sys->dump_path = [this, root = (std::filesystem::path(settings->ini_folder_path()) / "inspector").string()](
                              const char *extension) { return numbered_dump_base(root, {extension}) + extension; };
     load_current_ROMs();
+#if EMUSYNE_HAS_CORE(xbox)
+    // The Xbox renderer's shader pack, in the game's folder as the inspector's captures are: the renderer
+    // builds the pipelines the game drew with before, and keeps the new ones.
+    if (sys && settings && sys->kind == jsm::systems::XBOX) {
+        const std::u8string folder = game_folder(std::filesystem::path(settings->ini_folder_path()) / "shaders").u8string();
+        static_cast<XBOX::core *>(sys)->gpu.host.shader_pack_folder.assign(folder.begin(), folder.end());
+    }
+#endif
     setup_audio(settings);
     if (pinned_rtc_epoch >= 0 && sys) {
         if (sys->set_current_rtc_epoch(pinned_rtc_epoch)) rtc_booted = true;

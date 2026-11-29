@@ -17,6 +17,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <set>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -74,6 +75,10 @@ struct NVxx_renderer {
     void complete_within(u64 timeout_ns);
     // The GPU time of each render, timestamps around it, as NVXX_GPU_TIMING has; set before setup.
     bool gpu_timing{};
+    // The folder of the game's shader pack: what made each specialized pipeline its draws asked for, in this
+    // run and the ones before, whose pipelines are built again at low priority as the machine starts; set
+    // before setup. Empty: none.
+    void set_shader_pack(std::string folder) { shader_pack_folder = std::move(folder); }
     [[nodiscard]] f64 timed_gpu_ms() const { return timed_ms_total; }
     [[nodiscard]] u64 timed_renders() const { return timed_renders_total; }
     // Pipelines asked for and not yet built.
@@ -113,6 +118,13 @@ struct NVxx_renderer {
     void open_pipeline_cache();
     void save_pipeline_cache();
     void close_pipeline_cache();
+    // The shader pack's file (set_shader_pack), read at setup and written at teardown, and by a compile thread
+    // that has had nothing to build for a while when draws asked for pipelines the file lacks.
+    std::string shader_pack_folder, shader_pack_path;
+    void open_shader_pack();
+    void queue_shader_pack();
+    void save_shader_pack();
+    void close_shader_pack();
     struct timed_ns {
         counter &total; std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
         ~timed_ns() {
@@ -297,6 +309,31 @@ private:
         bool unsaved[2]{};
         std::atomic<bool> failed{}; // a pipeline could not be made
         std::mutex saving{};
+        // A draw's pipeline as the shader pack's file holds it: what makes it on any device, which keys it
+        // with its own generic_key.
+        struct pack_draw {
+            NVxx::graphics::render_state_t state{};
+            u8 assembly{}, blend{}, blender{}, unused{}; // topology, target_blend, bool, 0
+            fragment_words fragment{};
+        };
+        // The pack's pipelines, taken only while no draw's own job waits, from when queue_shader_pack opens
+        // them. A draw asking for one first queues its own job, and the pack's is dropped as it comes up:
+        // whichever is taken first claims the key in asked (asked_transforms).
+        std::deque<job> preload[2]{};
+        bool preloading{};
+        size_t preload_left{};
+        std::chrono::steady_clock::time_point preload_started{};
+        // What the file holds (pack_draws, pack_transforms: under pack_saving), what draws asked for since
+        // (new_draws, new_transforms), the keys on this device of both (each held once), and how many of
+        // each the pack holds.
+        std::vector<pack_draw> pack_draws{}, new_draws{};
+        std::vector<std::vector<u32>> pack_transforms{}, new_transforms{};
+        std::unordered_set<specialized_key, specialized_key_hash> packed{};
+        std::set<std::vector<u32>> packed_transforms{};
+        size_t pack_entries[2]{};
+        std::mutex pack_saving{};
+        // Jobs queued for draws, those for pipelines the pack lacked, and the pack's jobs built and dropped.
+        u64 asked_count[2]{}, new_count[2]{}, preload_built[2]{}, preload_dropped[2]{};
     };
     std::unique_ptr<pipeline_compiler> compiler{std::make_unique<pipeline_compiler>()};
     std::unordered_map<specialized_key, VkPipeline, specialized_key_hash> specialized{};
@@ -304,7 +341,10 @@ private:
     // A specialized pipeline takes the color keys' modes as constants too, except on Adreno, whose
     // compiler, folding them, fails some pipelines and builds others wrong.
     bool fold_key_modes{true};
+    void start_compiling(pipeline_compiler::kind kind);
     void enqueue_compile(pipeline_compiler::job &&job);
+    void note_in_pack(const pipeline_compiler::job &job, pipeline_compiler::kind kind);
+    void preload_finished(pipeline_compiler::kind kind, bool built);
     void compile_specialized(pipeline_compiler::kind kind);
     void stop_compiler();
     VkDescriptorSet make_descriptor(

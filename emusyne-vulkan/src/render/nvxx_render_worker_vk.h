@@ -6,7 +6,7 @@
 
 struct NVxx_render_worker : render_worker<NVxx_renderer> {
     NVxx_render_worker();
-    bool start(vk_context *context, bool precise_math = false, bool stereo = false);
+    bool start(vk_context *context, bool precise_math = false, bool stereo = false, const std::string &shader_pack = {});
     ~NVxx_render_worker() { stop(); }
 
     [[nodiscard]] const NVxx::report_ring &report_results() const { return reports; }

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <string>
 #include <vector>
 #include "ptimer.h"
 #include "pfifo/pfifo.h"
@@ -247,6 +248,9 @@ struct core {
         std::vector<recorded_target> recorded_targets;
         page_set report_pages;
         u64 pending_generation{};
+        // The folder of the game's shader pack, which the frontend names and the host renderer reads and
+        // writes as it starts (empty: none); the library never opens it.
+        std::string shader_pack_folder;
     } host;
     static constexpr size_t feed_commands = 256;
     bool hand_over_by_progress{};

@@ -18,10 +18,11 @@ static size_t render_depth() {
 
 NVxx_render_worker::NVxx_render_worker() : render_worker(render_depth()) {}
 
-bool NVxx_render_worker::start(vk_context *context, bool precise_math, bool stereo) {
+bool NVxx_render_worker::start(vk_context *context, bool precise_math, bool stereo, const std::string &shader_pack) {
     if (running()) return true;
     renderer.set_precise_math(precise_math);
     renderer.set_stereo(stereo);
+    renderer.set_shader_pack(shader_pack);
     if (!renderer.setup(context)) return false;
     renderer.publish_reports_to(&reports);
     launch("nvxx-render");

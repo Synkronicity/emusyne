@@ -1028,6 +1028,8 @@ bool NVxx_renderer::setup(vk_context *context) {
 #endif
     if (const char *value = test_env("NVXX_TRIM")) trim_draws = std::atoi(value) != 0;
     if (vertex_check) std::fprintf(stderr, "\nNVxx_renderer: vertex check mode on");
+    // Before any draw asks for a pipeline, and the pack queued once the generic pipelines are built.
+    open_shader_pack();
     if (!(shader_blends() && ctx->dynamic_raster)) specialized_transform({0});
     if (shader_blends() && ctx->dynamic_raster) start_fixed();
     prebuild_generic();
@@ -1420,7 +1422,8 @@ void NVxx_renderer::prebuild_generic() {
         for (size_t n; (n = w.next.fetch_add(1)) < w.jobs.size();) {
             auto &j = w.jobs[n];
             j.pipeline = w.self->build_pipeline(j.state, j.assembly, nullptr, j.blend);
-            w.built.fetch_add(1, std::memory_order_release);
+            // The shader pack's pipelines once the machine can start.
+            if (w.built.fetch_add(1, std::memory_order_release) + 1 == w.jobs.size()) w.self->queue_shader_pack();
         }
         return nullptr;
     };
@@ -1544,6 +1547,7 @@ void NVxx_renderer::build_fixed(u32 index) {
         std::fprintf(stderr, "\nNVxx_renderer: %u fixed pipelines built in %.0f ms", set.counted,
                      std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - set.started).count());
         warm_transforms();
+        queue_shader_pack();
     }
 }
 
@@ -1601,28 +1605,34 @@ void NVxx_renderer::stop_fixed() {
     fixed.reset();
 }
 
+// The caller holds compiler->lock.
+void NVxx_renderer::start_compiling(pipeline_compiler::kind kind) {
+    if (compiler->started[kind]) return;
+    static void *(*const entries[2])(void *) = {
+        [](void *self) -> void * {
+            static_cast<NVxx_renderer *>(self)->compile_specialized(pipeline_compiler::draws);
+            return nullptr;
+        },
+        [](void *self) -> void * {
+            static_cast<NVxx_renderer *>(self)->compile_specialized(pipeline_compiler::transforms);
+            return nullptr;
+        }};
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, static_cast<size_t>(16) << 20);
+    compiler->started[kind] = pthread_create(&compiler->threads[kind], &attributes, entries[kind], this) == 0;
+    pthread_attr_destroy(&attributes);
+}
+
 void NVxx_renderer::enqueue_compile(pipeline_compiler::job &&job) {
     const auto kind = job.program.empty() ? pipeline_compiler::draws : pipeline_compiler::transforms;
+    if (!shader_pack_path.empty()) note_in_pack(job, kind);
     compiler->jobs[kind].push_back(std::move(job));
-    if (!compiler->started[kind]) {
-        static void *(*const entries[2])(void *) = {
-            [](void *self) -> void * {
-                static_cast<NVxx_renderer *>(self)->compile_specialized(pipeline_compiler::draws);
-                return nullptr;
-            },
-            [](void *self) -> void * {
-                static_cast<NVxx_renderer *>(self)->compile_specialized(pipeline_compiler::transforms);
-                return nullptr;
-            }};
-        pthread_attr_t attributes;
-        pthread_attr_init(&attributes);
-        pthread_attr_setstacksize(&attributes, static_cast<size_t>(16) << 20);
-        compiler->started[kind] = pthread_create(&compiler->threads[kind], &attributes, entries[kind], this) == 0;
-        pthread_attr_destroy(&attributes);
-    }
+    start_compiling(kind);
     compiler->wake[kind].notify_one();
 }
 
+// A draw's own job goes before the shader pack's.
 void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
 #if defined(__APPLE__)
     pthread_setname_np(kind == pipeline_compiler::draws ? "nvxx-pipelines" : "nvxx-transforms");
@@ -1630,7 +1640,10 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
     pthread_setname_np(pthread_self(), kind == pipeline_compiler::draws ? "nvxx-pipelines" : "nvxx-transforms");
 #endif
     std::unique_lock lock(compiler->lock);
-    const auto ready = [this, kind] { return compiler->stopping || !compiler->jobs[kind].empty(); };
+    const auto ready = [this, kind] {
+        return compiler->stopping || !compiler->jobs[kind].empty() ||
+               (compiler->preloading && !compiler->preload[kind].empty());
+    };
     for (;;) {
 #if defined(__ANDROID__)
         // Android ends an app without teardown. A pipeline built during a save waits for it:
@@ -1643,10 +1656,26 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
             continue;
         }
 #endif
+        // Pipelines the pack's file lacks are written once there has been nothing to build for two seconds:
+        // a run that never reaches teardown keeps them.
+        if ((!compiler->new_draws.empty() || !compiler->new_transforms.empty()) &&
+            !compiler->wake[kind].wait_for(lock, std::chrono::seconds(2), ready)) {
+            lock.unlock();
+            save_shader_pack();
+            lock.lock();
+            continue;
+        }
         compiler->wake[kind].wait(lock, ready);
         if (compiler->stopping) return;
-        const pipeline_compiler::job job = compiler->jobs[kind].front();
-        compiler->jobs[kind].pop_front();
+        const bool preloaded = compiler->jobs[kind].empty();
+        std::deque<pipeline_compiler::job> &queue = preloaded ? compiler->preload[kind] : compiler->jobs[kind];
+        pipeline_compiler::job job = std::move(queue.front());
+        queue.pop_front();
+        if (preloaded && !(job.program.empty() ? compiler->asked.insert(job.key).second
+                                               : compiler->asked_transforms.insert(job.program).second)) {
+            preload_finished(kind, false);
+            continue;
+        }
         ++compiler->building;
         lock.unlock();
         const VkPipeline pipeline = job.program.empty() ? build_pipeline(job.state, job.assembly, &job.key.fragment, job.blend, job.blender)
@@ -1658,6 +1687,7 @@ void NVxx_renderer::compile_specialized(pipeline_compiler::kind kind) {
         if (job.program.empty()) compiler->built.emplace_back(job.key, pipeline);
         else compiler->built_transforms.emplace_back(std::move(job.program), pipeline);
         --compiler->building;
+        if (preloaded) preload_finished(kind, true);
     }
 }
 
@@ -1675,6 +1705,7 @@ VkPipeline NVxx_renderer::general_transform() {
 }
 
 VkPipeline NVxx_renderer::build_transform(const std::vector<u32> *words, VkShaderModule module, VkPipelineCache into) {
+    if (!module) return {};
     VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1737,7 +1768,9 @@ void NVxx_renderer::stop_compiler() {
         if (compiler->started[kind]) pthread_join(compiler->threads[kind], nullptr);
         compiler->started[kind] = false;
         compiler->jobs[kind].clear();
+        compiler->preload[kind].clear();
     }
+    compiler->preloading = false;
     for (auto &[done, pipeline] : compiler->built) specialized.emplace(done, pipeline);
     for (auto &[done, pipeline] : compiler->built_transforms) specialized_transforms.emplace(done, pipeline);
     compiler->built.clear();
@@ -1777,6 +1810,8 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     if (shader_blending)
         shaders[1].module = plane_depth(state)    ? reads_depth_plane_fragment_shader
                             : writes_depth(state) ? reads_depth_fragment_shader : reads_fragment_shader;
+    // A shader pack made on another device may ask for a variant this one has no shader for.
+    if (!shaders[0].module || !shaders[1].module) return {};
     shaders[1].pName = "main";
     std::array<u32, 44> constants{};
     std::array<VkSpecializationMapEntry, 44> entries{};
@@ -3418,6 +3453,7 @@ void NVxx_renderer::teardown() {
     if (busy_pool) vkDestroyQueryPool(ctx->device, busy_pool, nullptr);
     stop_fixed();
     stop_compiler();
+    close_shader_pack();
     close_pipeline_cache();
     for (auto &[key, pipeline] : pipelines)
         vkDestroyPipeline(ctx->device, pipeline, nullptr);

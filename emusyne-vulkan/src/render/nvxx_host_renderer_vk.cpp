@@ -35,6 +35,7 @@ struct write_log_session {
 
 void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *request), bool honest_fences) {
     card = {this, &gpu};
+    shader_pack = gpu.host.shader_pack_folder;
     service = call_service;
     gpu.host.capture_render_commands = true;
     gpu.host.renderer.context = &card;
@@ -236,7 +237,7 @@ bool NVxx_host_renderer::start() {
         }
         vk = new vk_context();
         vk->want_multiview = stereo;
-        ready = vk->init(nullptr, false) && worker.start(vk, precise_math, stereo);
+        ready = vk->init(nullptr, false) && worker.start(vk, precise_math, stereo, shader_pack);
         if (ready && !g_work_pool.active()) g_work_pool.start_default();
         if (const u32 sixths = scales::sixths_of(test_env("NVXX_RENDER_SCALE")))
             render_sixths.store(sixths, std::memory_order_relaxed);

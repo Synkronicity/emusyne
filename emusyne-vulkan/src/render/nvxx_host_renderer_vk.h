@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -94,6 +95,7 @@ private:
     service_request card, settling;
     void (*service)(void *request){};
     vk_context *vk{};
+    std::string shader_pack; // the machine's (NVxx::core::host_interface::shader_pack_folder), as it attached
     NVxx_render_worker worker;
     NVxx::render_source source;
     bool tried{}, ready{};

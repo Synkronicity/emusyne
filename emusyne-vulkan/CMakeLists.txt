@@ -271,6 +271,7 @@ emusyne_core_selected(_nvxx_renderer pc xbox)
 if(_nvxx_renderer)
     list(APPEND EMUSYNE_VULKAN_SOURCES
         src/render/nvxx_renderer_vk.cpp
+        src/render/nvxx_shader_pack_vk.cpp
         src/render/nvxx_vertices_vk.cpp
         src/render/nvxx_program_spirv.cpp
         src/render/nvxx_program_spirv.h
