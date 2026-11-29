@@ -3448,6 +3448,39 @@ void console_ui::update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, d
     text(dl, 18 * s, at, COL_TEXT, line);
 }
 
+void console_ui::update_capture(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
+    if (!capture_tried) {
+        capture_tried = true;
+        if (const char *count = std::getenv("EMUSYNE_L4_CAPTURE"); count && *count)
+            capture_frames = static_cast<u32>(std::clamp(std::atoi(count), 1, 10));
+    }
+    if (!capture_frames || app.which != jsm::systems::XBOX || !app.fsys->sys) return;
+    auto &c = app.xbox_capture;
+    const bool held = gp::capture_button_held();
+    capture_chord |= held && gp::rear_buttons_held();
+    const bool key = !ImGui::GetIO().WantTextInput && !app.guest_has_keyboard() && ImGui::IsKeyPressed(ImGuiKey_F10, false);
+    if ((!held && capture_held) || key) {
+        if (!capture_chord && !c.wanted && !menu_open) {
+            c.wanted = capture_frames;
+            c.asked_at = now;
+        }
+        capture_chord = false;
+    }
+    capture_held = held;
+    if (c.finished_count != capture_seen) {
+        capture_seen = c.finished_count;
+        capture_note_until = now + 5.0;
+    }
+    if (!c.wanted && now >= capture_note_until) return;
+    const std::string line = c.wanted ? "Capturing " + std::to_string(c.wanted) + (c.wanted == 1 ? " frame" : " frames") : c.message;
+    const ImGuiViewport *vp = ImGui::GetMainViewport();
+    const ImVec2 size = text_size(18 * s, line.c_str());
+    const ImVec2 at{vp->Pos.x + 40 * s, vp->Pos.y + 88 * s};
+    dl->AddRectFilled({at.x - 16 * s, at.y - 10 * s}, {at.x + size.x + 16 * s, at.y + size.y + 10 * s},
+                      rgba(14, 16, 20, 200), 10 * s);
+    text(dl, 18 * s, at, COL_TEXT, line.c_str());
+}
+
 float console_ui::menu_strip_height() const {
     return !menu_open && ImGui::GetTime() < strip_until ? 48 * std::max(0.5f, ImGui::GetMainViewport()->Size.y / DESIGN_HEIGHT) : 0.0f;
 }
@@ -3543,6 +3576,7 @@ void console_ui::render_in_game(imgui_emusyne_app &app) {
         app.do_play();
     }
     update_marks(app, dl, s, now);
+    update_capture(app, dl, s, now);
     // L5 steps the performance overlay, as its hotkey does (application.cpp).
     const bool stats_held = gp::stats_button_held();
     if (stats_held && !stats_button_was) step_perf_overlay(app);

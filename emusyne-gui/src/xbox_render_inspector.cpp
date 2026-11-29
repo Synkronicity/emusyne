@@ -33,6 +33,29 @@ using clock_type = std::chrono::steady_clock;
 // A frame replayed without the targets of the one before.
 const std::vector<NVxx_inspect_seed> no_seeds;
 
+// A kept frame as text, and as a capture (with the frame before it, where kept) that headless's inspect-replay draws
+// again, at the next numbered name under folder: what was saved, or why not.
+std::string save_frame(full_system &fsys, const std::string &folder, const std::vector<frame_ptr> &frames, size_t index) {
+    namespace fs = std::filesystem;
+    const fs::path base = fsys.numbered_dump_base((fs::path(folder) / "inspector").string(), {".txt", ".nvxf"});
+    const NVxx_inspect_frame &frame = *frames[index];
+    const std::string text = NVxx_inspector::dump(frame);
+    bool saved = false;
+    if (FILE *file = std::fopen((base.string() + ".txt").c_str(), "w")) {
+        saved = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+        saved &= std::fclose(file) == 0;
+    }
+    // As the inspector draws it again: after the frame before, from the state it begins at.
+    const NVxx_inspector::plan plan = NVxx_inspector::plan_for(frames, index);
+    std::vector<const NVxx_inspect_frame *> captured;
+    if (plan.warm) captured.push_back(plan.warm);
+    captured.push_back(&frame);
+    std::string capture_error;
+    saved &= NVxx_inspector::save(captured, (base.string() + ".nvxf").c_str(), capture_error, plan.seeds ? *plan.seeds : no_seeds);
+    return saved ? "Saved " + base.string() + ".txt and .nvxf"
+                 : "Could not save " + base.string() + (capture_error.empty() ? "" : ": " + capture_error);
+}
+
 // A shown image: an RGBA texture remade when its size changes.
 struct shown_image {
     std::unique_ptr<my_texture> texture;
@@ -391,16 +414,42 @@ void imgui_emusyne_app::destroy_xbox_inspector() {
     xbox_inspector = nullptr;
 }
 
+// The frames L4 asked for, once the renderer has drawn them. The first kept frame only goes before the first saved, so
+// each saved frame is drawn again after its own. Ten seconds without them gives up.
+void imgui_emusyne_app::take_xbox_capture(bool window_open) {
+    auto &c = xbox_capture;
+    const u64 finished = xbox_host_renderer->finished_job();
+    std::vector<frame_ptr> frames;
+    for (auto &frame : xbox_host_renderer->inspect_frames())
+        if (frame->last_job() <= finished) frames.push_back(std::move(frame));
+    if (frames.size() < size_t(c.wanted) + 1 && ImGui::GetTime() - c.asked_at < 10.0) return;
+    u32 saved = 0;
+    std::string last;
+    for (size_t index = 1; index < frames.size() && saved < c.wanted; ++index, ++saved) {
+        last = save_frame(*fsys, settings.ini_folder_path(), frames, index);
+        std::fprintf(stderr, "[xbox-capture] %s\n", last.c_str());
+    }
+    if (!saved) c.message = "Capture: no frame drawn in 10 seconds";
+    else if (last.rfind("Saved ", 0) != 0) c.message = last;
+    else c.message = "Captured " + std::to_string(saved) + (saved == 1 ? " frame, " : " frames, through ") +
+                     std::filesystem::path(last.substr(6, last.find(".txt") - 6)).filename().string();
+    ++c.finished_count;
+    c.wanted = 0;
+    xbox_host_renderer->inspecting.store(window_open, std::memory_order_relaxed);
+    if (!window_open) xbox_host_renderer->inspect_clear();
+}
+
 void imgui_emusyne_app::render_xbox_inspector() {
     if (!device || !fsys || !fsys->sys || which != jsm::systems::XBOX || !xbox_host_renderer) return;
     managed_window *window = register_managed_window(0x5a00, mwk_debug_image, "Render Inspector", 0);
     managed_window *textures_window = register_managed_window(0x5a01, mwk_debug_image, "Texture Inspector", 0);
     managed_window *vertex_window = register_managed_window(0x5a02, mwk_debug_image, "Vertex Program", 0);
     managed_window *pixel_window = register_managed_window(0x5a03, mwk_debug_image, "Pixel Program", 0);
-    const bool open = window->enabled;
-    if (open && !xbox_host_renderer->inspecting.load(std::memory_order_relaxed))
+    const bool open = window->enabled, capturing = xbox_capture.wanted != 0;
+    if ((open || capturing) && !xbox_host_renderer->inspecting.load(std::memory_order_relaxed))
         xbox_host_renderer->inspect_memory(host_physical_memory());
-    xbox_host_renderer->inspecting.store(open, std::memory_order_relaxed);
+    xbox_host_renderer->inspecting.store(open || capturing, std::memory_order_relaxed);
+    if (capturing) take_xbox_capture(open);
     if (!open) {
         if (xbox_inspector && !xbox_inspector->frames.empty()) {
             xbox_host_renderer->inspect_clear();
@@ -553,29 +602,9 @@ void imgui_emusyne_app::render_xbox_inspector() {
             }
             ImGui::SameLine();
             if (ImGui::Button("Save frame")) {
-                // The frame as text, and as a capture (with the frame before it, where kept) that headless's
-                // inspect-replay draws again.
-                namespace fs = std::filesystem;
-                const fs::path base = fsys->numbered_dump_base((fs::path(settings.ini_folder_path()) / "inspector").string(),
-                                                               {".txt", ".nvxf"});
-                const std::string text = NVxx_inspector::dump(*s.shown);
-                bool saved = false;
-                if (FILE *file = std::fopen((base.string() + ".txt").c_str(), "w")) {
-                    saved = std::fwrite(text.data(), 1, text.size(), file) == text.size();
-                    saved &= std::fclose(file) == 0;
-                }
-                // As the inspector draws it again: after the frame before, from the state it begins at.
                 size_t index = 0;
                 while (index < s.frames.size() && s.frames[index] != s.shown) ++index;
-                const NVxx_inspector::plan plan = NVxx_inspector::plan_for(s.frames, index);
-                std::vector<const NVxx_inspect_frame *> captured;
-                if (plan.warm) captured.push_back(plan.warm);
-                captured.push_back(s.shown.get());
-                std::string capture_error;
-                saved &= NVxx_inspector::save(captured, (base.string() + ".nvxf").c_str(), capture_error,
-                                              plan.seeds ? *plan.seeds : no_seeds);
-                s.dump_message = saved ? "Saved " + base.string() + ".txt and .nvxf"
-                                       : "Could not save " + base.string() + (capture_error.empty() ? "" : ": " + capture_error);
+                if (index < s.frames.size()) s.dump_message = save_frame(*fsys, settings.ini_folder_path(), s.frames, index);
                 std::fprintf(stderr, "[xbox-inspector] %s\n", s.dump_message.c_str());
             }
             if (!s.dump_message.empty()) {
@@ -859,6 +888,7 @@ void imgui_emusyne_app::render_xbox_inspector() {
     }
 }
 #else
+void imgui_emusyne_app::take_xbox_capture(bool) {}
 void imgui_emusyne_app::render_xbox_inspector() {}
 void imgui_emusyne_app::destroy_xbox_inspector() {}
 void imgui_emusyne_app::forget_xbox_inspector_frames() {}

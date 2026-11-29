@@ -30,6 +30,7 @@ namespace gp {
     bool rear_buttons_held();
     bool mark_button_held();
     bool stats_button_held();
+    bool capture_button_held(); // L4
     f32 axis_idx(i32 pad, i32 sdl_axis);
 
     bool button_idx(i32 sdl_button);
