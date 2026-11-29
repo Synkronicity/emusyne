@@ -204,10 +204,7 @@ private:
     u32 mark_number{};
     double mark_note_until{};
     void update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, double now);
-    // EMUSYNE_L4_CAPTURE=<n>, an Xbox game: L4 let go without R4 (the pair opens the menu), or F10, captures the next n
-    // frames for the Render Inspector (imgui_emusyne_app::xbox_capture), with a note while it runs and after.
-    u32 capture_frames{};
-    bool capture_tried{}, capture_held{}, capture_chord{};
+    // A Render Inspector hotkey's capture (imgui_emusyne_app::xbox_capture): a note while it runs and after.
     u64 capture_seen{};
     double capture_note_until{};
     void update_capture(imgui_emusyne_app &app, ImDrawList *dl, float s, double now);

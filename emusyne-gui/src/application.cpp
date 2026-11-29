@@ -7797,6 +7797,10 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
         {"Performance Overlay", "perf_overlay",
          "Steps the performance overlay (the console menu's Performance overlay) through its views; nothing "
          "while that is Totally disabled."},
+        {"Render Inspector: 1 Frame", "inspector_capture_1",
+         "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
+         "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
+        {"Render Inspector: 3 Frames", "inspector_capture_3", "The same, for the next 3 frames."},
     };
     // The labels' column: past the widest label on the page (Fast Forward, Fullscreen and the rows below).
     float widest = 0.f;
@@ -15424,6 +15428,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (settings.get_hotkey("next_slot").was_pressed())
                 settings.set_state_slot(core_key, (slot + 1) % 10);
             if (settings.get_hotkey("perf_overlay").was_pressed()) console.step_perf_overlay(*this);
+            // An Xbox game: the next frames its renderer draws, saved for the Render Inspector (take_xbox_capture).
+            for (const auto &[action, frames] : {std::pair{"inspector_capture_1", 1u}, std::pair{"inspector_capture_3", 3u}})
+                if (settings.get_hotkey(action).was_pressed() && which == jsm::systems::XBOX && !xbox_capture.wanted) {
+                    xbox_capture.wanted = frames;
+                    xbox_capture.asked_at = ImGui::GetTime();
+                }
         }
 
         static u32  key_was_down = 0;

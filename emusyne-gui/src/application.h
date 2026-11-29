@@ -272,8 +272,8 @@ struct imgui_emusyne_app {
     // it is open, drawn again with chosen commands on a renderer of its own, its buffers and textures,
     // and the selected draw's programs.
     struct xbox_inspector_state *xbox_inspector{};
-    // EMUSYNE_L4_CAPTURE=<n>, console mode: L4 has the host renderer keep the next frames it draws and saves n of them,
-    // each as the Render Inspector's Save frame does, with no window (console_ui::update_capture asks for them).
+    // The Render Inspector hotkeys (1 frame, 3 frames): the host renderer keeps the next frames it draws and saves that
+    // many, each as the Render Inspector's Save frame does, with no window (console_ui::update_capture shows how it went).
     struct xbox_capture_state {
         u32 wanted{};
         double asked_at{};

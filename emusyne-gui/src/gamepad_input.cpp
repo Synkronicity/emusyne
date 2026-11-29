@@ -299,12 +299,6 @@ bool stats_button_held() {
     return deck_rear_buttons() & deck_l5;
 }
 
-bool capture_button_held() {
-    for (i32 p = 0; p < count(); ++p)
-        if (button_idx(p, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1)) return true;
-    return deck_rear_buttons() & deck_l4;
-}
-
 f32 axis_idx(i32 pad, i32 a) {
     SDL_Gamepad *h = pad_h(pad);
     if (!h || a < 0 || a >= NA) return 0.0f;

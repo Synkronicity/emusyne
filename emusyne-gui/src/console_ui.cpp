@@ -254,6 +254,10 @@ constexpr hotkey_action hotkey_actions[] = {
     {"perf_overlay", "Performance overlay",
      "Steps the performance overlay through its views, hidden to everything; nothing while the menu's Performance "
      "overlay is Totally disabled."},
+    {"inspector_capture_1", "Render Inspector: 1 frame",
+     "An Xbox game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
+     "what looks wrong."},
+    {"inspector_capture_3", "Render Inspector: 3 frames", "The same, for the next 3 frames."},
 };
 const hotkey_action *find_hotkey_action(std::string_view key) {
     for (const hotkey_action &h : hotkey_actions)
@@ -3449,24 +3453,7 @@ void console_ui::update_marks(imgui_emusyne_app &app, ImDrawList *dl, float s, d
 }
 
 void console_ui::update_capture(imgui_emusyne_app &app, ImDrawList *dl, float s, double now) {
-    if (!capture_tried) {
-        capture_tried = true;
-        if (const char *count = std::getenv("EMUSYNE_L4_CAPTURE"); count && *count)
-            capture_frames = static_cast<u32>(std::clamp(std::atoi(count), 1, 10));
-    }
-    if (!capture_frames || app.which != jsm::systems::XBOX || !app.fsys->sys) return;
     auto &c = app.xbox_capture;
-    const bool held = gp::capture_button_held();
-    capture_chord |= held && gp::rear_buttons_held();
-    const bool key = !ImGui::GetIO().WantTextInput && !app.guest_has_keyboard() && ImGui::IsKeyPressed(ImGuiKey_F10, false);
-    if ((!held && capture_held) || key) {
-        if (!capture_chord && !c.wanted && !menu_open) {
-            c.wanted = capture_frames;
-            c.asked_at = now;
-        }
-        capture_chord = false;
-    }
-    capture_held = held;
     if (c.finished_count != capture_seen) {
         capture_seen = c.finished_count;
         capture_note_until = now + 5.0;
