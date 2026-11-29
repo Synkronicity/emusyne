@@ -172,12 +172,13 @@ bool core::recompute_pending_cpu() {
     return true;
 }
 
-bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports) {
+bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports,
+                                  bool page_fault) {
     dsp_page_touched(physical, bytes);
     pull_job_wait(~3u); // TEMP
     cpu.clear_wait_mark();
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);
-    gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write);
+    gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write, page_fault);
     gpu.settle_memory(physical, physical + bytes);
     gpu.settle_reports(physical, static_cast<u64>(physical) + bytes, reports);
     return true;

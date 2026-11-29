@@ -289,10 +289,15 @@ struct core {
     }
     void note_recorded(const graphics::surface_t &surface, bool writes_colour,
                        const graphics::tex_stage_t *stages, u32 stage_count, bool clear = false);
-    void hand_over_for(u64 begin, u64 end, bool write) {
+    // The recorded commands go to the renderer before the CPU reaches memory they write, or writes memory
+    // they read: a bus access when its own bytes do; a page fault when anything on its page does, since the
+    // CPU then reaches the whole page directly.
+    void hand_over_for(u64 begin, u64 end, bool write, bool whole_page = false) {
         if (host.render_commands.empty()) return;
-        if (host.recorded_writes.touches(begin, end) || (write && host.recorded_reads.touches(begin, end)))
-            flush_render_commands();
+        const auto recorded = [&](const auto &set) {
+            return whole_page ? set.overlaps(begin, end) : set.touches(begin, end);
+        };
+        if (recorded(host.recorded_writes) || (write && recorded(host.recorded_reads))) flush_render_commands();
     }
     void advance_renderer();
     [[nodiscard]] bool renderer_waiting() const;
