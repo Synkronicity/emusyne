@@ -75,6 +75,8 @@ struct NVxx_renderer {
     void complete_within(u64 timeout_ns);
     // The GPU time of each render, timestamps around it, as NVXX_GPU_TIMING has; set before setup.
     bool gpu_timing{};
+    // draw()'s own time in draw_cpu_ns.
+    bool cpu_timing{};
     // The folder of the game's shader pack: what made each specialized pipeline its draws asked for, in this
     // run and the ones before, whose pipelines are built again at low priority as the machine starts; set
     // before setup. Empty: none.
@@ -109,6 +111,8 @@ struct NVxx_renderer {
         pipeline_count{jsm::render_census.pipelines};
     void set_gpu_timing(bool on) { busy_timing = on; }
     counter gpu_busy_ns, gpu_timed_renders;
+    // draw()'s own time while cpu_timing is set, its waits on the GPU left out.
+    counter draw_cpu_ns;
     counter generic_pipeline_ns{jsm::render_census.generic_pipeline_ns},
         generic_pipeline_count{jsm::render_census.generic_pipelines};
     // MoltenVK compiles under its pipeline cache's lock, so the threads that build specialized pipelines
@@ -130,6 +134,18 @@ struct NVxx_renderer {
         ~timed_ns() {
             total.add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - started) .count()));
+        }
+    };
+    struct own_time_ns {
+        counter &total, &waits;
+        u64 waited;
+        std::chrono::steady_clock::time_point started;
+        own_time_ns(counter &total, counter &waits)
+            : total(total), waits(waits), waited(waits.load()), started(std::chrono::steady_clock::now()) {}
+        ~own_time_ns() {
+            const u64 elapsed = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - started).count());
+            total.add(elapsed - std::min(elapsed, waits.load() - waited));
         }
     };
 

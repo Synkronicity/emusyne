@@ -311,6 +311,11 @@ i32 inspect_replay(i32 argc, char **argv) {
     const char *repeat = test_env("INSPECT_REPEAT");
     const u32 repeats = repeat ? static_cast<u32>(std::strtoul(repeat, nullptr, 10)) : 0;
     inspector.renderer.gpu_timing = repeats > 0;
+    // INSPECT_CPU_REPEAT=n (tests): the CPU time of the frame's NVxx_renderer::draw() calls over n replays, their
+    // waits on the GPU left out, each replay on the textures and targets of the one before, as in a running machine.
+    const char *cpu_repeat = test_env("INSPECT_CPU_REPEAT");
+    const u32 cpu_repeats = cpu_repeat ? static_cast<u32>(std::strtoul(cpu_repeat, nullptr, 10)) : 0;
+    inspector.renderer.cpu_timing = cpu_repeats > 0;
     if (!inspector.setup(&device)) { fprintf(stderr, "inspect-replay: the renderer could not start\n"); return 1; }
     // INSPECT_SCALE=s (tests): the frame at a render scale, 2, 1.5 or 3/2 as the frontend takes it.
     if (const u32 sixths = scales::sixths_of(test_env("INSPECT_SCALE"))) inspector.renderer.set_render_scale(sixths);
@@ -335,6 +340,25 @@ i32 inspect_replay(i32 argc, char **argv) {
         printf("inspect-replay: frame %llu GPU ms over %u replays: median %.4f, p10 %.4f, p90 %.4f (%.1f renders timed a replay)\n",
                static_cast<unsigned long long>(frame.number), repeats, ms[ms.size() / 2], ms[ms.size() / 10],
                ms[ms.size() * 9 / 10], static_cast<f64>(inspector.renderer.timed_renders() - renders) / repeats);
+    }
+    if (cpu_repeats) {
+        u64 draws = 0;
+        for (const auto &batch : frame.batches)
+            for (size_t c = batch.first; c < batch.end; ++c)
+                draws += std::holds_alternative<NVxx::graphics::draw_capture_t>(batch.work->commands[c]);
+        inspector.keep_images = true;
+        inspector.replay(frame, warm, everything, seeds);
+        std::vector<f64> ms;
+        for (u32 i = 0; i < cpu_repeats; ++i) {
+            f64 each = 0;
+            inspector.replay(frame, warm, everything, seeds, nullptr, &each);
+            ms.push_back(each);
+        }
+        inspector.keep_images = false;
+        std::sort(ms.begin(), ms.end());
+        printf("inspect-replay: frame %llu CPU ms over %u replays: median %.4f, p10 %.4f, p90 %.4f (%llu draws)\n",
+               static_cast<unsigned long long>(frame.number), cpu_repeats, ms[ms.size() / 2], ms[ms.size() / 10],
+               ms[ms.size() * 9 / 10], static_cast<unsigned long long>(draws));
     }
     std::error_code made;
     std::filesystem::create_directories(argv[3], made);
