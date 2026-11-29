@@ -70,7 +70,7 @@ struct NVxx_host_renderer {
     std::atomic<u64> vblanks{}, vblanks_behind{};
     bool precise_math{};
     // "Vertex copies on the GPU": vertex runs the CPU leaves alone stay in the renderer's ring.
-    std::atomic<bool> gpu_vertex_copies{true};
+    std::atomic<bool> gpu_vertex_copies{false};
     bool stereo{};
     std::atomic<f32> stereo_separation{0.04f}, stereo_convergence{1.f};
     bool show_right_eye{};

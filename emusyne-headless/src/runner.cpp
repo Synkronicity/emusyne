@@ -622,7 +622,7 @@ i32 run_game(const run_config &input_config)
         const i32 honest = run_option_value(cfg, "honest_fences", -1);
         if (honest >= 0) xbox.forced_fences = honest ? 1 : 2;
         g_gf3_live.precise_math = run_option_value(cfg, "precise_shader_math", 0) != 0;
-        g_gf3_live.gpu_vertex_copies = run_option_value(cfg, "gpu_vertex_copies", 1) != 0;
+        g_gf3_live.gpu_vertex_copies = run_option_value(cfg, "gpu_vertex_copies", 0) != 0;
         // The game's shader pack folder, which the GUI keeps under its settings folder.
         if (const char *pack = test_env("NVXX_SHADER_PACK"); pack && *pack) xbox.gpu.host.shader_pack_folder = pack;
         g_gf3_live.attach(xbox.gpu, !cfg.el1 ? nullptr : +[](void *request) {
