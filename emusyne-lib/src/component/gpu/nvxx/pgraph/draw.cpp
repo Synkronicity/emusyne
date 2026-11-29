@@ -58,6 +58,31 @@ void imm_finish(graphics &pgraph) {
 
 void imm_set(graphics &pgraph, u32 attribute) {
     pgraph.imm_given[attribute] = pgraph.imm_populated[attribute] = true;
+    pgraph.fetched_mask &= ~(1u << attribute);
+}
+
+// The values a draw's last fetched vertex left, for the attributes this draw leaves out.
+void take_fetched(graphics &pgraph, const std::array<bool, 16> &supplied) {
+    for (u32 a = 0; a < 16; ++a) {
+        if (!((pgraph.fetched_mask >> a) & 1) || supplied[a]) continue;
+        const u32 format = pgraph.fetched_format[a], type = format & 0xf;
+        std::array<f32, 4> value{0, 0, 0, 1};
+        for (u32 c = 0; c < vertex_components(type, (format >> 4) & 0xf); ++c)
+            value[c] = decode_component(pgraph.fetched_raw[a].data(), type, c);
+        pgraph.imm_value[a] = value;
+        pgraph.imm_given[a] = true;
+        pgraph.fetched_mask &= ~(1u << a);
+    }
+}
+
+// A draw that decoded its vertices leaves its last one's values current at once.
+void keep_last_decoded(graphics &pgraph, const graphics::draw_capture_t &capture, u32 last_record) {
+    for (u32 a = 0; a < 16; ++a) {
+        if (capture.slot[a] < 0) continue;
+        pgraph.imm_value[a] = capture.vertices[static_cast<size_t>(last_record) * capture.stride + static_cast<u32>(capture.slot[a])];
+        pgraph.imm_given[a] = true;
+        pgraph.fetched_mask &= ~(1u << a);
+    }
 }
 
 // The NV10-style immediate attribute methods, nv20_3d VERTEX_POS/NOR/COL/COL2/TX0-3/FOG: each form
@@ -110,7 +135,8 @@ bool legacy_attribute_method(graphics &pgraph, u32 method, u32 parameter) {
 // source leaves out. The rest take one value for every vertex: the attribute's current value, if
 // one was ever given, else (0, 0, 0, 1); it outlasts BEGIN: the OpenGL driver sets the current
 // colour once for the draws after it.
-void lay_out_vertices(const graphics &pgraph, graphics::draw_capture_t &capture, u32 records, const std::array<bool, 16> &supplied) {
+void lay_out_vertices(graphics &pgraph, graphics::draw_capture_t &capture, u32 records, const std::array<bool, 16> &supplied) {
+    if (pgraph.fetched_mask) take_fetched(pgraph, supplied);
     capture.stride = 0;
     for (u32 a = 0; a < 16; ++a) {
         capture.constant[a] = {0, 0, 0, 1};
@@ -297,6 +323,7 @@ core::method_outcome core::draw_method(u32 method, u32 parameter) {
                     for (u32 c = 0; c < vertex_components(type, attribute_count[a]); ++c) value[c] = decode_component(p, type, c);
                 }
             }
+            if (vertex_count) keep_last_decoded(pgraph, capture, vertex_count - 1);
         }
         capture.count = vertex_count;
         submit_draw(std::move(capture));
@@ -418,11 +445,36 @@ bool core::find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_
 void core::draw_from_arrays(u32 count, u32 first, const u32 *elements) {
     vertex_source source;
     const bool found = find_vertex_source(count, first, elements, source);
+    if (found && count) keep_fetched(source, elements ? elements[count - 1] : first + count - 1);
     if (found && join_same_state(source, count, first, elements)) return;
     graphics::draw_capture_t capture = begin_draw_capture();
     capture.count = count;
     gather_array_attributes(capture, count, first, elements, found ? &source : nullptr);
     submit_draw(std::move(capture));
+}
+
+// The last vertex's bytes, for the attributes a later draw leaves out (pgraph.fetched_raw).
+void core::keep_fetched(const vertex_source &source, u32 last) {
+    if (last < source.low || last > source.high || !source.nruns) return;
+    for (u32 a = 0; a < 16; ++a) {
+        const u32 format = pgraph.vertex_arrays[a].format, size = (format >> 4) & 0xf;
+        if (!size) continue;
+        size_t at = source.raw_at[a] + static_cast<size_t>(last - source.low) * ((format >> 8) & 0xffffff);
+        const u32 bytes = std::min(vertex_element_bytes(format & 0xf, size), 16u);
+        u8 *to = pgraph.fetched_raw[a].data();
+        u32 run = 0;
+        while (run + 1 < source.nruns && at >= source.runs[run].second) at -= source.runs[run++].second;
+        if (at + bytes <= source.runs[run].second) {
+            std::memcpy(to, source.runs[run].first + at, bytes);
+        } else { // the element crosses into the next run
+            for (u32 b = 0; b < bytes; ++b, ++at) {
+                while (run + 1 < source.nruns && at >= source.runs[run].second) at -= source.runs[run++].second;
+                to[b] = at < source.runs[run].second ? source.runs[run].first[at] : 0;
+            }
+        }
+        pgraph.fetched_format[a] = format;
+        pgraph.fetched_mask |= 1u << a;
+    }
 }
 
 void core::gather_array_attributes(graphics::draw_capture_t &capture, u32 count, u32 first, const u32 *elements,
@@ -595,6 +647,7 @@ void core::gather_array_attributes_now(graphics::draw_capture_t &capture, u32 co
             return base ? base + static_cast<size_t>(index - low) * stride : vertex_bytes(objects, vertex_array.offset + index * stride, element);
         });
     }
+    keep_last_decoded(pgraph, capture, elements ? capture.elements[count - 1] : count - 1);
 }
 
 void core::submit_draw(graphics::draw_capture_t &&s) {

@@ -650,6 +650,7 @@ private:
         }
     };
     bool find_vertex_source(u32 count, u32 first, const u32 *elements, vertex_source &source);
+    void keep_fetched(const vertex_source &source, u32 last);
     graphics::draw_capture_t begin_draw_capture();
     void draw_from_arrays(u32 count, u32 first, const u32 *elements);
     void gather_array_attributes(graphics::draw_capture_t &draw, u32 count, u32 first, const u32 *elements,
