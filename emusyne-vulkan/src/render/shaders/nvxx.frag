@@ -27,7 +27,7 @@ layout(location=8) flat in vec4 v_diffuse_flat;
 layout(location=9) flat in vec4 v_specular_flat;
 layout(location=10) noperspective in float v_line;
 #ifdef NVXX_W_PLANE
-// Each of the primitive's vertices' place on the screen (NDC) and 1/w, as the vertex stage made them.
+// Each of the primitive's vertices' place on the screen (NDC) times w, and w, as the vertex stage made them.
 layout(location=11) pervertexEXT in vec3 v_plane[3];
 #endif
 #ifdef NVXX_TARGET_BLEND
@@ -451,22 +451,21 @@ vec4 combine(){
 }
 
 #ifdef NVXX_W_PLANE
-// A triangle's w at the pixel from the plane its three vertices make in NDC and 1/w, exact (1/w is linear
-// across the screen) however the rasteriser clipped the triangle. Interpolated across what clipping at the
-// eye's plane left of a triangle, w came out wrong: Riddick's shadow volumes, lying on the floors they
-// shade, fell behind them in scattered triangles that moved with the camera. Points, lines, faces drawn as
-// lines or points, and triangles with no area take the interpolated one.
+// A triangle's w at the pixel: where the pixel's ray, (x w, y w, w) for its NDC x and y, meets the plane
+// through the triangle's three vertices in (NDC times w, w), exact however the rasteriser clipped the
+// triangle. Interpolated across what clipping at the eye's plane left of a triangle, w came out wrong on
+// AMD's rasterisers: Riddick's shadow volumes, lying on the floors they shade, fell behind them in
+// scattered triangles that moved with the camera. A vertex in (NDC times w, w) is the guest's clip-space
+// x, y and w up to a linear map, moderate where NDC and 1/w grow without bound near the eye's plane; a
+// plane solved in NDC and 1/w cancelled those and left a dotted patch on AMD's Windows driver. Points,
+// lines, faces drawn as lines or points, and triangles edge-on to the eye take the interpolated w.
 float pixel_w(){
     if((pc.flags&512u)==0u)return v_w;
-    vec3 a=v_plane[0],b=v_plane[1],c=v_plane[2];
-    vec2 e1=b.xy-a.xy,e2=c.xy-a.xy;
-    float d=e1.x*e2.y-e2.x*e1.y;
-    if(abs(d)<1e-12)return v_w;
-    vec2 p=gl_FragCoord.xy/pc.viewport_size*2.0-1.0-a.xy;
-    float dq1=b.z-a.z,dq2=c.z-a.z;
-    float ga=(dq1*e2.y-dq2*e1.y)/d,gb=(e1.x*dq2-e2.x*dq1)/d;
-    float q=a.z+ga*p.x+gb*p.y;
-    return q>0.0?1.0/q:v_w;
+    vec3 a=v_plane[0];
+    vec3 n=cross(v_plane[1]-a,v_plane[2]-a);
+    float across=dot(n,vec3(gl_FragCoord.xy/pc.viewport_size*2.0-1.0,1.0));
+    float w=across!=0.0?dot(n,a)/across:0.0;
+    return w>0.0?w:v_w;
 }
 #else
 #define pixel_w() v_w
