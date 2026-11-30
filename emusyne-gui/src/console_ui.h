@@ -109,7 +109,8 @@ struct console_ui {
         enum kind_t { heading, note, model, option, fast_forward, on_boot, stick_dpad, other_settings, controllers,
                       pad_player, keyboard_player, deck_rumble, invert_y, stick_dead_zone, trigger_dead_zone,
                       bios_folder, bios_file, bios_find, window_mode, full_gui, perf_log, inspector_memory, save_report, hotkeys, hotkey,
-                      xbox_saves, systems, system, systems_all, systems_none, quit } kind{heading};
+                      xbox_saves, xbox_disk, xbox_disk_new, xbox_disk_own, systems, system, systems_all, systems_none,
+                      quit } kind{heading};
         std::string label;
         std::string key;         // the option's key; hotkey: its action ([hotkeys]); system: its family's ID
         int index{};             // pad_player: the pad; invert_y and the dead zones: 0 the left, 1 the right;
