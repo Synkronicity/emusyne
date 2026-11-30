@@ -47,7 +47,6 @@ static window_context *allocate_context(u64 key) {
     if (g_contexts.size() >= 64) return nullptr;
     void *pool = reserve_window_pool();
     if (pool == MAP_FAILED) return nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     void *dispatch = nullptr;
     if (g_host_dispatch) {
         dispatch = map_memory(nullptr, HOST_DISPATCH_TOTAL_BYTES, PROT_NONE,
@@ -57,32 +56,22 @@ static window_context *allocate_context(u64 key) {
             return nullptr;
         }
     }
-#endif
     auto *context = new window_context();
     context->key = key;
     context->token = next_context_token();
     context->pool = static_cast<u8 *>(pool);
 #if defined(PC_PARA_VIEWS)
     context->read = context->write = context->pool + X86::host_mmu_para_view_offset(g_window_span, 0);
-#elif defined(PC_CI_ONE_WINDOW)
-    context->read = context->pool;
-    context->write = context->pool;
 #else
     context->read = context->pool;
-    context->write = context->pool + g_window_span;
+    context->write = context->pool;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     context->dispatch = g_host_dispatch ? static_cast<u8 *>(dispatch) : nullptr;
-#endif
     context->physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
     context->pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-#endif
     context->mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
     context->mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
     context->translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-#endif
     context->listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
     context->table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
     context->alias_head = static_cast<u32 *>(calloc(ram_page_count(), sizeof(u32)));
@@ -91,9 +80,7 @@ static window_context *allocate_context(u64 key) {
     context->alias_listed = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
     if (!context->physical_page || !context->mapped_linear_page || !context->mapping_flags ||
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         !context->pte_address || !context->translation_permissions ||
-#endif
         !context->listed_page || !context->table_page || !context->table_list ||
         !context->alias_head || !context->alias_next || !context->alias_prev || !context->alias_listed) {
         free(context->table_list);
@@ -109,9 +96,7 @@ static window_context *allocate_context(u64 key) {
         free(context->pte_address);
         free(context->physical_page);
         release_window_pool(context->pool);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
-#endif
         delete context;
         return nullptr;
     }
@@ -167,7 +152,6 @@ static void invalidate_context(window_context *context) {
             context->mapping_flags[watched_page], g_machine->ticks(g_machine->cpu),
             g_machine->eip(g_machine->cpu), false);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if (context->dispatch) {
         for (const auto &[key, physical_page] : context->dispatch_pages) {
             revoke(context->dispatch +
@@ -183,7 +167,6 @@ static void invalidate_context(window_context *context) {
         context->unknown_fetch_tables = false;
         context->fetch_regions.fill({});
     }
-#endif
     detail::protection_runs(context->mapped_linear_page, context->mapped_linear_pages,
                             context->mapping_flags,
         [&](u64 first, u64 count, u8 flags) {
@@ -239,7 +222,6 @@ static void retire_mutated_tables(window_context *context) {
         context->translation_permissions[linear_page] = 0;
         context->listed_page[linear_page] = 0;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if (context->dispatch) {
         const auto stale = [&](u32 linear_page) {
             if (context->translation_permissions[linear_page] & 0x80u) {
@@ -280,7 +262,6 @@ static void retire_mutated_tables(window_context *context) {
             }
         }
     }
-#endif
     for (const u32 table : context->mutated_tables)
         if (table < pages) written[table] = 0;
     context->mutated_tables.clear();
@@ -295,7 +276,6 @@ static bool invalidate_table_dependents(u32 page) {
         !g_cached_table_refs[page]) return false;
     for (window_context *context : g_contexts) {
         if (!context->table_page[page]) continue;
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         if (context == g_current_context) {
             // A guest PTE/PDE store does not evict real Pentium TLB entries.
             for (u32 region = 0; region < 1024; ++region) {
@@ -330,10 +310,6 @@ static bool invalidate_table_dependents(u32 page) {
         if (std::find(context->mutated_tables.begin(), context->mutated_tables.end(), page) ==
             context->mutated_tables.end())
             context->mutated_tables.push_back(page);
-#else
-        invalidate_context(context);
-        g_context_table_invalidations++;
-#endif
     }
     return true;
 }

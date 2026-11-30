@@ -17,13 +17,9 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     }
     if ((ram_size & (host_page_size - 1)) || (machine.lfb_bytes & (host_page_size - 1)))
         return false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_host_dispatch = machine.host_dispatch;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_dispatch_fallback_bytes = (4096 * HOST_DISPATCH_FALLBACK_PAGES + host_page_size - 1) &
                                 ~(static_cast<size_t>(host_page_size) - 1);
-#endif
     g_ram_bytes = ram_size;
     g_lfb_bytes = machine.lfb_bytes;
     g_lfb_file_offset = g_ram_bytes;
@@ -31,26 +27,20 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_window_span = g_window_bytes + host_page_size;
 #if defined(PC_PARA_VIEWS)
     g_window_pool_bytes = X86::host_mmu_pool_bytes(g_window_span);
-#elif defined(PC_CI_ONE_WINDOW)
-    g_window_pool_bytes = g_window_span;
 #else
-    g_window_pool_bytes = g_window_span * WINDOW_VIEWS;
+    g_window_pool_bytes = g_window_span;
 #endif
 #if defined(EMUSYNE_X64_PARA)
     g_window_leading_guard = host_page_size;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_dispatch_file_offset = g_ram_bytes + g_lfb_bytes;
     g_dispatch_bytes = static_cast<u64>(ram_size) * sizeof(void *);
     g_dispatch_fallback_file_offset = g_dispatch_file_offset +
         g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS;
-#endif
 
     const u64 backing_bytes = g_ram_bytes + g_lfb_bytes
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         + (g_host_dispatch ? g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS +
                                  g_dispatch_fallback_bytes : 0)
-#endif
         ;
 #if defined(_WIN32)
     const i32 fd = win32::create_backing(backing_bytes);
@@ -102,7 +92,6 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         close_backing(fd);
         return false;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     void *dispatch_aperture = nullptr;
     void *dispatch_slow_aperture = nullptr;
     void *dispatch_physical = nullptr;
@@ -110,10 +99,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     if (g_host_dispatch) {
         dispatch_aperture = map_memory(nullptr, HOST_DISPATCH_TOTAL_BYTES, PROT_NONE,
                                  MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         dispatch_slow_aperture = map_memory(nullptr, HOST_DISPATCH_APERTURE_BYTES, PROT_NONE,
                                       MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-#endif
 #if defined(_WIN32)
         constexpr i32 dispatch_physical_flags = MAP_SHARED | MAP_NORESERVE;
 #else
@@ -127,18 +114,14 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
                                       PROT_READ | PROT_WRITE, MAP_SHARED, fd,
                                       static_cast<u64>(g_dispatch_fallback_file_offset));
         if (dispatch_aperture == MAP_FAILED ||
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             dispatch_slow_aperture == MAP_FAILED ||
-#endif
             dispatch_physical == MAP_FAILED ||
             dispatch_fallback_page == MAP_FAILED) {
             perror("[pc-hostmmu] reserve/map host dispatch");
             if (dispatch_aperture && dispatch_aperture != MAP_FAILED)
                 unmap_memory(dispatch_aperture, HOST_DISPATCH_TOTAL_BYTES);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             if (dispatch_slow_aperture && dispatch_slow_aperture != MAP_FAILED)
                 unmap_memory(dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
-#endif
             if (dispatch_physical && dispatch_physical != MAP_FAILED)
                 unmap_memory(dispatch_physical,
                        g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
@@ -152,31 +135,18 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             return false;
         }
     }
-#endif
     auto *physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
     auto *pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
-#else
-    u32 *pte_address = nullptr;
-#endif
     auto *mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
     auto *mapping_flags = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
     auto *translation_permissions = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
-#else
-    u8 *translation_permissions = nullptr;
-#endif
     auto *listed_page = static_cast<u8 *>(calloc(1u << 20, sizeof(u8)));
     auto *context_table_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
     auto *context_table_list = static_cast<u32 *>(malloc(ram_page_count() * sizeof(u32)));
     auto *cached_table_refs = static_cast<u16 *>(calloc(ram_page_count(), sizeof(u16)));
     auto *fetch_a_page = static_cast<u8 *>(calloc(ram_page_count(), sizeof(u8)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
-#endif
     if (!physical_page || !mapped_linear_page || !mapping_flags || !listed_page ||
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         !pte_address || !translation_permissions ||
-#endif
         !context_table_page ||
         !context_table_list || !cached_table_refs || !fetch_a_page
         ) {
@@ -191,18 +161,14 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         free(pte_address);
         free(physical_page);
         release_window_pool(window_pool);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (g_host_dispatch) {
             unmap_memory(dispatch_aperture, HOST_DISPATCH_TOTAL_BYTES);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             unmap_memory(dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
-#endif
             unmap_memory(dispatch_physical,
                    g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
             unmap_memory(dispatch_fallback_page,
                    g_dispatch_fallback_bytes);
         }
-#endif
         if (lfb) unmap_memory(lfb, g_lfb_bytes);
         unmap_memory(ram, g_ram_bytes);
         close_backing(fd);
@@ -234,12 +200,9 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_window_pool = static_cast<u8 *>(window_pool);
 #if defined(PC_PARA_VIEWS)
     g_read_window = g_write_window = g_window_pool + X86::host_mmu_para_view_offset(g_window_span, 0);
-#elif defined(PC_CI_ONE_WINDOW)
-    g_read_window = g_window_pool;
-    g_write_window = g_window_pool;
 #else
     g_read_window = g_window_pool;
-    g_write_window = g_window_pool + g_window_span;
+    g_write_window = g_window_pool;
 #endif
     g_physical_page = physical_page;
     g_pte_address = pte_address;
@@ -249,10 +212,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_listed_page = listed_page;
     g_cached_table_refs = cached_table_refs;
     g_fetch_a_page = fetch_a_page;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_fetch_a_dependents.clear();
     g_fetch_a_dependents.resize(ram_size >> 12);
-#endif
     g_write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log_protected.assign(ram_size >> 12, 0);
     g_write_log_written.assign(((ram_size >> 12) + 63) / 64, 0);
@@ -264,14 +225,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_write_log_foreign_any.store(false);
     g_write_log_thread = 0;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_dispatch_physical = g_host_dispatch ? static_cast<u8 *>(dispatch_physical) : nullptr;
     g_dispatch_fallback_page =
         g_host_dispatch ? static_cast<u8 *>(dispatch_fallback_page) : nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     g_dispatch_slow_aperture =
         g_host_dispatch ? static_cast<u8 *>(dispatch_slow_aperture) : nullptr;
-#endif
     for (u8 bank = 0; bank < HOST_DISPATCH_BANKS; bank++)
         store_dispatch_fallback(bank, nullptr);
     g_dispatch_generation = 1;
@@ -300,7 +258,6 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     std::fill(std::begin(g_dispatch_code_invalidates), std::end(g_dispatch_code_invalidates), 0);
     g_dispatch_global_invalidates = g_dispatch_hard_resets = 0;
     g_dispatch_bank_invalidates = g_dispatch_bank_pages = g_dispatch_bank_slots = 0;
-#endif
     g_mapped_linear_pages = 0;
     g_contexts.clear();
     auto *initial_context = new window_context();
@@ -309,10 +266,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     initial_context->pool = g_window_pool;
     initial_context->read = g_read_window;
     initial_context->write = g_write_window;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     initial_context->dispatch =
         g_host_dispatch ? static_cast<u8 *>(dispatch_aperture) : nullptr;
-#endif
     initial_context->physical_page = g_physical_page;
     initial_context->pte_address = g_pte_address;
     initial_context->mapped_linear_page = g_mapped_linear_page;
@@ -358,17 +313,13 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             "[pc-hostmmu] read/write windows up: %p/%p (%llu GB each, contiguous 4 KiB pages), "
             "context cache, RAM backing %.0f MB, "
             "direct LFB backing %.0f MB"
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             ", host dispatch %s"
-#endif
             "\n",
             g_read_window, g_write_window,
             static_cast<unsigned long long>(g_window_bytes >> 30),
             static_cast<f64>(g_ram_bytes) / 1048576.0,
             static_cast<f64>(g_lfb_bytes) / 1048576.0
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             , g_host_dispatch ? "on" : "off"
-#endif
             );
     *ram_out = g_ram;
     *read_window_out = g_read_window;
@@ -418,7 +369,6 @@ void print_counters() {
             static_cast<unsigned long long>(g_context_mutation_invalidations),
             static_cast<unsigned long long>(g_context_mutation_pages),
             static_cast<unsigned long long>(g_context_suffix_invalidations));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if (g_host_dispatch)
         fprintf(stderr,
                 "[pc-host-dispatch] requests=%llu "
@@ -453,7 +403,6 @@ void print_counters() {
                 static_cast<unsigned long long>(g_dispatch_fetch_a_retires),
                 static_cast<unsigned long long>(g_dispatch_fetch_a_parks),
                 static_cast<unsigned long long>(g_dispatch_fetch_a_unparks));
-#endif
     fprintf(stderr,
             "[pc-hostmmu] bail-kind: translation=%llu physical-range=%llu legacy-hole=%llu "
             "code-page=%llu host-map=%llu segment-tail=%llu pending-ram=%llu\n",
@@ -568,10 +517,8 @@ void teardown() {
     }
 #endif
     publish_context_token(nullptr);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if (g_machine)
         g_machine->context(g_machine->cpu, 0, 0, nullptr, nullptr);
-#endif
 #if !defined(_WIN32)
     sigaction(SIGSEGV, &g_old_segv, nullptr);
     sigaction(SIGBUS, &g_old_bus, nullptr);
@@ -579,9 +526,7 @@ void teardown() {
     if (g_machine->attach_lfb) g_machine->attach_lfb(g_machine->board, nullptr);
     for (window_context *context : g_contexts) {
         release_window_pool(context->pool);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
-#endif
         free(context->physical_page);
         free(context->pte_address);
         free(context->mapped_linear_page);
@@ -600,17 +545,13 @@ void teardown() {
     if (g_lfb) unmap_memory(g_lfb, g_lfb_bytes);
     unmap_memory(g_ram, g_ram_bytes);
     if (g_host_ram) unmap_memory(g_host_ram, g_ram_bytes);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if (g_dispatch_physical)
         unmap_memory(g_dispatch_physical, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
     if (g_dispatch_fallback_page)
         unmap_memory(g_dispatch_fallback_page,
                g_dispatch_fallback_bytes);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if (g_dispatch_slow_aperture)
         unmap_memory(g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
-#endif
-#endif
     free(g_cached_table_refs);
     free(g_fetch_a_page);
     g_write_alias_possible.clear();
@@ -621,9 +562,7 @@ void teardown() {
     g_write_log_foreign_any.store(false);
     g_write_log_thread = 0;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_fetch_a_dependents.clear();
-#endif
     close_backing(g_ram_fd);
     g_machine = nullptr;
     g_ram = g_host_ram = g_lfb = g_read_window = g_write_window = g_window_pool = nullptr;
@@ -639,11 +578,8 @@ void teardown() {
     g_ram_bytes = g_lfb_bytes = g_lfb_file_offset = 0;
     g_window_bytes = g_window_span = g_window_pool_bytes = 0;
     g_window_leading_guard = 0;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     g_dispatch_physical = g_dispatch_fallback_page = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     g_dispatch_slow_aperture = nullptr;
-#endif
     for (u8 bank = 0; bank < HOST_DISPATCH_BANKS; bank++)
         store_dispatch_fallback(bank, nullptr);
     g_dispatch_file_offset = g_dispatch_bytes = g_dispatch_fallback_file_offset = 0;
@@ -666,6 +602,5 @@ void teardown() {
     g_dispatch_parked.clear();
     g_dispatch_fallback_bytes = 0;
     g_host_dispatch = false;
-#endif
     g_ram_fd = -1;
 }
