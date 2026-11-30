@@ -182,6 +182,7 @@ void core::configure_cpu(const system_config &config) {
 #endif
     cpu.set_x87_note_publication(X87::core::NOTE_NONE);
     cpu.set_x87_native_precision(X87::core::NATIVE_FP32);
+    gpu.tv_fields = true;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (const char *text = std::getenv("XBOX_COMPILE_DIAG")) {
         X86::cfg_diagnostic::config diagnostics;

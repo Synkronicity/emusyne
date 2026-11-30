@@ -410,7 +410,7 @@ struct core {
     bool read(u32 offset, u8 width, u32 &value);
     bool write(u32 offset, u8 width, u32 value);
     scanout_geometry scanout() const {
-        return crtc_scanout([this](u8 index) { return prmcio.extended[index]; }, pcrtc.start, general_control);
+        return crtc_scanout([this](u8 index) { return prmcio.extended[index]; }, pcrtc.start, general_control, tv_fields);
     }
     static constexpr size_t retained_capacity = 32;
     std::array<u32, retained_capacity> retained{};
@@ -454,6 +454,7 @@ struct core {
     struct { u32 coefficient{0x0003c20d}; } vpll;
     struct { u32 coefficient{}, select{}; bool coefficient_written{}, select_written{}; u64 hz{}; } nvpll;
     u32 general_control{};
+    bool tv_fields{}; // the Xbox's TV encoder: an interlaced mode's fields (crtc_scanout)
     // The flat-panel timing a mode set programs, the Xbox's encoder takes its output: each count
     // less one.
     struct { u32 vdisplay_end{}, vtotal{}, vcrtc{}, vsync_start{}, vsync_end{}, vvalid_start{}, vvalid_end{},
