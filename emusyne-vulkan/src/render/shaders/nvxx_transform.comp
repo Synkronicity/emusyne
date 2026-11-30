@@ -79,13 +79,7 @@ vec4 nvxx_ilu_rcp(const vec4 c) {
 }
 // The reciprocal's size held to [2^-64, 2^64], with the input's sign: a zero gives 2^64, an infinity 2^-64, a NaN
 // a NaN (the compares let it by, where clamp's min and max need not).
-vec4 nvxx_ilu_rcc(const vec4 c) {
-    const float low = uintBitsToFloat(0x1f800000u), high = uintBitsToFloat(0x5f800000u);
-    const float m = 1.0 / abs(c.x);
-    const float held = mix(mix(m, high, m > high), low, m < low);
-    const float rcc = uintBitsToFloat(floatBitsToUint(held) | (floatBitsToUint(c.x) & 0x80000000u));
-    return vec4(mix(rcc, 1.0, c.x == 1.0));
-}
+vec4 nvxx_ilu_rcc(const vec4 c) { return vec4(nvxx_rcc(c.x)); }
 vec4 nvxx_ilu_rsq(const vec4 c) {
     const float m = abs(c.x);
     return vec4(mix(mix(inversesqrt(m), uintBitsToFloat(0x7f800000u), m == 0.0), 1.0, m == 1.0));

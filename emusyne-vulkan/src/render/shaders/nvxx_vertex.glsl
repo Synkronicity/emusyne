@@ -80,6 +80,14 @@ float nvxx_dot4(const vec4 a, const vec4 b) {
     const vec4 m = nvxx_mul(a, b);
     return m.x + m.y + m.z + m.w;
 }
+// RCC: the reciprocal of |x| held to 2^-64..2^64, with x's sign; 1.0 gives exactly 1.0.
+float nvxx_rcc(const float x) {
+    const float low = uintBitsToFloat(0x1f800000u), high = uintBitsToFloat(0x5f800000u);
+    const float m = 1.0 / abs(x);
+    const float held = mix(mix(m, high, m > high), low, m < low);
+    const float rcc = uintBitsToFloat(floatBitsToUint(held) | (floatBitsToUint(x) & 0x80000000u));
+    return mix(rcc, 1.0, x == 1.0);
+}
 
 vec3 nvxx_normalized(vec3 v) {
     const float length = sqrt(dot(v, v));
@@ -141,11 +149,16 @@ VertexOut nvxx_fixed(uint state, vec4 v[16]) {
     if ((control.w & 2u) != 0u) normal = nvxx_normalized(normal);
 
     // The composite matrix (c0) carries the viewport scale; the offset (c59) follows the divide. A
-    // skinned vertex's composite takes the blended eye-space position.
-    const vec4 clip = nvxx_rows(constants, 0u, skin != 0u ? eye : position);
+    // skinned vertex's composite takes the blended eye-space position. The steps are a program's own
+    // (Direct3D's position epilogue): DP4 by each row, RCC of w, and a MAD of the offset, so a program
+    // pass over a fixed-function pass meets its positions exactly, as on the console: Jedi Academy
+    // draws its temple so, the program pass testing LEQUAL against the first pass's depth.
+    const vec4 source = skin != 0u ? eye : position;
+    const vec4 clip = vec4(nvxx_dot4(constant_rows[constants], source), nvxx_dot4(constant_rows[constants + 1u], source),
+                           nvxx_dot4(constant_rows[constants + 2u], source), nvxx_dot4(constant_rows[constants + 3u], source));
     const vec4 offset = constant_rows[constants + 59u];
     const float w = abs(clip.w) > 1e-20 ? clip.w : (clip.w < 0.0 ? -1e-20 : 1e-20);
-    outs.position = vec4(clip.xyz / w + offset.xyz, w);
+    outs.position = vec4((nvxx_mul(clip, vec4(nvxx_rcc(clip.w))) + offset).xyz, w);
     const bool local_viewer = fixed_states[f].eye.w != 0.0;
     const vec3 to_viewer = local_viewer ? nvxx_normalized(fixed_states[f].eye.xyz - eye3) : vec3(0.0, 0.0, 1.0);
 
