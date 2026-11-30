@@ -39,17 +39,46 @@ render_batch::~render_batch() {
 #endif
 }
 
-static bool same_inputs(const graphics::draw_capture_t &a, const graphics::draw_capture_t &b) {
+#if defined(NVXX_KEPT_VERTICES)
+static const graphics::raw_span *kept_raw(const render_batch &batch, const graphics::draw_capture_t &draw) {
+    if (draw.raw_span == ~0u || !draw.raw_parts.empty()) return nullptr;
+    const graphics::raw_span &span = batch.raw_table.spans[draw.raw_span];
+    for (u32 r = span.first; r < span.first + span.count; ++r)
+        if (!batch.raw_table.runs[r].block) return nullptr;
+    return &span;
+}
+#endif
+
+template<bool kept>
+static bool same_raw(const render_batch &batch, const graphics::draw_capture_t &a, const graphics::draw_capture_t &b) {
+#if defined(NVXX_KEPT_VERTICES)
+    if constexpr (kept)
+        if (const graphics::raw_span *const x = kept_raw(batch, a))
+            if (const graphics::raw_span *const y = kept_raw(batch, b); y && x->count == y->count) {
+                const auto *const runs = batch.raw_table.runs.data();
+                bool same = true;
+                for (u32 r = 0; r < x->count; ++r)
+                    same &= runs[x->first + r].block == runs[y->first + r].block && runs[x->first + r].bytes == runs[y->first + r].bytes;
+                if (same) return true;
+            }
+#endif
+    (void)batch;
+    return !std::memcmp(a.raw.data(), b.raw.data(), a.raw.size());
+}
+
+template<bool kept>
+static bool same_inputs(const render_batch &batch, const graphics::draw_capture_t &a, const graphics::draw_capture_t &b) {
     return a.raw_format == b.raw_format && a.raw_at == b.raw_at && a.raw_low == b.raw_low && a.raw_high == b.raw_high &&
            a.raw_first == b.raw_first && a.count == b.count && a.stride == b.stride && a.slot == b.slot &&
            a.raw.size() == b.raw.size() && a.raw_indices.size() == b.raw_indices.size() &&
            a.raw_parts.size() == b.raw_parts.size() && a.raw_layouts == b.raw_layouts &&
            !std::memcmp(a.raw_parts.data(), b.raw_parts.data(), a.raw_parts.size() * sizeof(a.raw_parts[0])) &&
-           !std::memcmp(a.raw.data(), b.raw.data(), a.raw.size()) &&
+           same_raw<kept>(batch, a, b) &&
            !std::memcmp(a.raw_indices.data(), b.raw_indices.data(), a.raw_indices.size() * sizeof(u32));
 }
 
-void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layout *raw_out, bool cpu_too) {
+template<bool kept>
+static void decode_draws_of(render_batch &batch, std::vector<std::array<f32, 4>> *into, raw_layout *raw_out, bool cpu_too) {
     std::vector<std::vector<u8>> raw;
     std::vector<std::vector<u32>> raw_indices;
     struct decoded_draws {
@@ -58,7 +87,7 @@ void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layou
     };
     static thread_local std::unordered_map<u64, decoded_draws> decoded;
     decoded.clear();
-    for (auto &command : commands) {
+    for (auto &command : batch.commands) {
         auto *draw = std::get_if<graphics::draw_capture_t>(&command);
         if (!draw || !draw->raw_pending) continue;
         u64 key = (static_cast<u64>(draw->count) << 32 ^ draw->raw_low ^ static_cast<u64>(draw->raw.size()) << 40 ^
@@ -69,6 +98,13 @@ void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layou
             std::memcpy(words, bytes + at, std::min<size_t>(sizeof words, size - at));
             key = ((key ^ words[0]) * 0x100000001b3ull ^ words[1]) * 0x9E3779B97F4A7C15ull;
         };
+#if defined(NVXX_KEPT_VERTICES)
+        if (const graphics::raw_span *const span = kept ? kept_raw(batch, *draw) : nullptr)
+            for (u32 r = span->first; r < span->first + span->count; ++r)
+                key = ((key ^ batch.raw_table.runs[r].block) * 0x100000001b3ull ^ batch.raw_table.runs[r].bytes) *
+                      0x9E3779B97F4A7C15ull;
+        else
+#endif
         if (const size_t size = draw->raw.size()) {
             sample(draw->raw.data(), size, 0);
             sample(draw->raw.data(), size, size / 2 & ~size_t{15});
@@ -79,7 +115,7 @@ void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layou
         decoded_draws &earlier = decoded[key];
         const graphics::draw_capture_t *same = nullptr;
         for (const graphics::draw_capture_t *candidate : earlier.draws)
-            if (candidate && same_inputs(*candidate, *draw)) {
+            if (candidate && same_inputs<kept>(batch, *candidate, *draw)) {
                 same = candidate;
                 break;
             }
@@ -102,7 +138,14 @@ void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layou
         if (cpu_too) decode_vertices(*draw);
         draw->raw_pending = false;
     }
-    give_back_raw(raw, raw_indices, !raw_out);
+    batch.give_back_raw(raw, raw_indices, !raw_out);
+}
+
+void render_batch::decode_draws(std::vector<std::array<f32, 4>> *into, raw_layout *raw_out, bool cpu_too) {
+#if defined(NVXX_KEPT_VERTICES)
+    if (!raw_table.runs.empty()) return decode_draws_of<true>(*this, into, raw_out, cpu_too);
+#endif
+    decode_draws_of<false>(*this, into, raw_out, cpu_too);
 }
 
 void render_batch::give_back_raw() {
