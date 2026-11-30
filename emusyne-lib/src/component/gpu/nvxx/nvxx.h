@@ -494,7 +494,7 @@ private:
     bool continues_waiting_upload(u32 subchannel, u32 method) const;
     void write_notifier(u32 dma, u32 slot);
     // GET_REPORT's write: the report at offset in the report DMA object, with PTIMER's time now.
-    void write_report(u32 dma, u32 offset, u32 serial, const u32 *time = nullptr);
+    void write_notifier_at(const dma_address &at);
     // A NOTIFY of type 1 interrupts as NOTIFICATION, trapping the method that completed it.
     void notify_interrupt(u32 subchannel, u32 method, u32 parameter);
     bool ramht_lookup(u32 handle, u32 chid, u32 &instance, u32 &engine);
@@ -519,7 +519,14 @@ private:
         u32 ring_epoch{}, ring_at{};
         u64 ring_lap{};
         bool released{};
+        // Where it writes, from its DMA object as the method ran: a later rewrite of the object moves no completion
+        // already issued. placed false: the object did not hold the bytes, and nothing is written.
+        dma_address at{};
+        bool placed{};
     };
+    // Resolves a completion's destination through its DMA object as the method runs.
+    void place(deferred_completion &completion, u32 bytes);
+    void write_report(const deferred_completion &report);
     // CACHE1 holds the page the last word lay in, where the object's adjust plus the offset puts
     // it, as the TLB keeps it.
     struct {

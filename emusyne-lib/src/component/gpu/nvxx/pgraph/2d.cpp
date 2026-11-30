@@ -1015,13 +1015,19 @@ bool continues_upload(const object_2d &object, u32 method) {
 // write, then two zero words; software waits for the last one to become zero. Ordinary
 // notifications use slot 0 and M2MF slot 10h (envytools graph/intro).
 void core::write_notifier(u32 dma, u32 slot) {
-    if (!dma) return;
+    dma_address at;
+    if (dma && dma_translate(dma_decode(dma), slot, 16, at)) write_notifier_at(at);
+}
+
+void core::write_notifier_at(const dma_address &at) {
     u32 words[4]{};
     if (!ptimer.read(0x400, words[0])) words[0] = 0;
     if (!ptimer.read(0x410, words[1])) words[1] = 0;
-    dma_address at;
-    if (!dma_translate(dma_decode(dma), slot, sizeof words, at)) return;
     dma_store(at, words, sizeof words);
+}
+
+void core::place(deferred_completion &completion, u32 bytes) {
+    completion.placed = completion.dma && dma_translate(dma_decode(completion.dma), completion.offset, bytes, completion.at);
 }
 
 void core::notify_interrupt(u32 subchannel, u32 method, u32 parameter) {

@@ -917,6 +917,52 @@ void kelvin_semaphore(const NVxx::chip &model) {
     require(value == 0x5ab, model.name, "semaphore release through its DMA object");
 }
 
+// A deferred report or semaphore release is written where its DMA object pointed as the method ran: rewriting the object
+// before the renderer finishes moves neither.
+void completions_keep_their_destination(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    b.instance32(0x600, 0x0000303d);
+    b.instance32(0x604, 0x007fffff);
+    b.instance32(0x608, 0x00100003); // A: 100000h into memory
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    b.gpu.pgraph.context_dma[10] = 0x600;
+    b.gpu.pgraph.dma_semaphore = 0x600;
+    const auto word = [&](u32 at) {
+        u32 value;
+        std::memcpy(&value, b.memory.data() + at, 4);
+        return value;
+    };
+    for (u32 base : {0x100000u, 0x200000u}) {
+        for (u32 n = 0; n < 4; ++n) b.ram32(base + 0x10 + n * 4, 0xffffffffu);
+        b.ram32(base + 0x40, 0);
+    }
+    static std::atomic<u64> finished;
+    finished = 0;
+    NVxx::report_ring reports;
+    b.gpu.host.renderer.context = &b.gpu;
+    b.gpu.host.renderer.finished = &finished;
+    b.gpu.host.renderer.reports = &reports;
+    b.gpu.host.renderer.flush = [](void *context) {
+        auto &gpu = *static_cast<NVxx::core *>(context);
+        ++gpu.host.renderer.handed;
+        gpu.host.render_commands.clear();
+    };
+    b.gpu.host.renderer.handed = 1; // a batch the renderer is still drawing
+    b.gpu.pgraph_method(0, 0x17d0, 0x01000010);
+    b.gpu.pgraph_method(0, 0x1d6c, 0x40);
+    b.gpu.pgraph_method(0, 0x1d70, 0x5ab);
+    require(word(0x100010 + 12) == 0xffffffffu && word(0x100040) == 0, model.name,
+            "the report and the release wait for the renderer");
+    b.instance32(0x608, 0x00200003); // the object now points at B, 200000h
+    reports.publish(b.gpu.host.report_serial, 1234);
+    finished = b.gpu.host.renderer.handed;
+    b.gpu.advance_renderer();
+    require(word(0x100010 + 8) == 1234 && word(0x100010 + 12) == 0 && word(0x100040) == 0x5ab, model.name,
+            "written where the DMA object pointed as GET_REPORT and the release ran");
+    require(word(0x200010 + 12) == 0xffffffffu && word(0x200040) == 0, model.name,
+            "nothing written where the object points now");
+}
+
 // Visibility tests: GET_REPORT writes the time, the z-pass pixel count and a zero status through the
 // report DMA object at the offset in its low 24 bits (Direct3D polls the status, which it set to
 // FFFFFFFFh). The draws made with SET_ZPASS_PIXEL_COUNT_ENABLE on count; CLEAR_REPORT_VALUE and
@@ -2118,6 +2164,7 @@ int main() {
     fixed_function();
     kelvin_semaphore(NVxx::nv20(0x00016183));
     visibility_reports(NVxx::nv2a);
+    completions_keep_their_destination(NVxx::nv2a);
     visibility_reports(NVxx::nv20(0x00016183));
     raster_state(NVxx::nv2a);
     raster_state(NVxx::nv20(0x00016183));

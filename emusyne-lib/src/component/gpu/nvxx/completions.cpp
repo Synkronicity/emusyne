@@ -65,10 +65,8 @@ bool core::backing_offset(const dma_address &at, u32 size, u32 &offset) {
 }
 
 bool core::fence_report(deferred_completion &report) {
-    dma_address at;
     u32 offset;
-    if (!report.dma || !dma_translate(dma_decode(report.dma), report.offset, 16, at) || !backing_offset(at, 16, offset))
-        return false;
+    if (!report.placed || !backing_offset(report.at, 16, offset)) return false;
     if (!ptimer.read(0x400, report.time[0])) report.time[0] = 0;
     if (!ptimer.read(0x410, report.time[1])) report.time[1] = 0;
     report.fenced = true;
@@ -183,16 +181,13 @@ void core::complete_reports_at_vblank() {
 
 void core::complete(const deferred_completion &completion) {
     switch (completion.what) {
-        case deferred_completion::kind::semaphore: {
-            dma_address at;
-            if (completion.dma && dma_translate(dma_decode(completion.dma), completion.offset, 4, at))
-                dma_store(at, &completion.value, 4);
+        case deferred_completion::kind::semaphore:
+            if (completion.placed) dma_store(completion.at, &completion.value, 4);
             break;
-        }
-        case deferred_completion::kind::notifier: write_notifier(completion.dma, completion.offset); break;
-        case deferred_completion::kind::report:
-            write_report(completion.dma, completion.offset, completion.value, completion.fenced ? completion.time : nullptr);
+        case deferred_completion::kind::notifier:
+            if (completion.placed) write_notifier_at(completion.at);
             break;
+        case deferred_completion::kind::report: write_report(completion); break;
         case deferred_completion::kind::pattern_colour: pgraph.regs[graphics::patt_color0 / 4] = completion.value; break;
     }
 }
