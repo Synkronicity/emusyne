@@ -63,7 +63,12 @@ static void vblank(void *bound_ptr, u64 key, u64 current_clock, u32 jitter)
         th->gpu_capture_on_new_frame();
         th->prepare_output_frame();
     }
-    else th->break_on_flip();
+    else {
+        // The picture is scanned out of VRAM during the displayed lines, which end here: what a game does to
+        // VRAM during vblank shows in the next frame, not this one.
+        th->present_screen();
+        th->break_on_flip();
+    }
     th->clock.in_vblank = key;
     th->timers[1].vblank(key);
     if (false) {
@@ -489,7 +494,7 @@ u32 core::finish_frame()
     u64 diff = clock.master_cycle_count - old_clock;
     clock.cycles_left_this_frame -= diff;
 
-    present_screen();
+    if (::dbg.do_break) present_screen(); // stopped mid-frame: show VRAM as it is now
     return 0;
 }
 

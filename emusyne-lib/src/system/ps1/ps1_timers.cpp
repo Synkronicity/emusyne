@@ -25,41 +25,35 @@ void TIMER::reset()
 }
 
 void TIMER::vblank(u64 key) {
-    if (key == 0) { // vblank off
-        if (mode.sync_enable) {
-            switch (mode.sync_mode) {
-                case 0: // 0 = Pause counter during Vblank(s)
-                    disable();
-                    break;
-                case 1: // 1 = Reset counter to 0000h at Hblank(s)
-                    write(0, 4);
-                    break;
-                case 2: // 2 = Reset counter to 0000h at Hblank(s) and pause outside of Hblank
-                    write(0, 4);
-                    enable();
-                    break;
-                case 3: // 3 = Pause until Hblank occurs once, then switch to Free Run
-                    break;
-            }
+    if (!mode.sync_enable) return;
+    if (key == 0) { // vblank ends
+        switch (mode.sync_mode) {
+            case 0: // 0 = Pause counter during Vblank(s)
+                enable();
+                break;
+            case 2: // 2 = Reset counter to 0000h at Vblank(s) and pause outside of Vblank
+                disable();
+                break;
+            default:
+                break;
         }
     }
-    else { // vblank on
-        if (mode.sync_enable) {
-            switch (mode.sync_mode) {
-                case 0: // 0 = Pause counter during Hblank(s)
-                    enable();
-                    break;
-                case 1: // 1 = Reset counter to 0000h at Hblank(s)
-                    break;
-                case 2: // 2 = Reset counter to 0000h at Hblank(s) and pause outside of Hblank
-                    write(0, 4);
-                    disable();
-                    break;
-                case 3: // 3 = Pause until vblank occurs once, then switch to Free Run
-                    enable();
-                    mode.sync_enable = 0;
-                    break;
-            }
+    else { // vblank begins
+        switch (mode.sync_mode) {
+            case 0: // 0 = Pause counter during Vblank(s)
+                disable();
+                break;
+            case 1: // 1 = Reset counter to 0000h at Vblank(s)
+                restart(0);
+                break;
+            case 2: // 2 = Reset counter to 0000h at Vblank(s) and pause outside of Vblank
+                restart(0);
+                enable();
+                break;
+            case 3: // 3 = Pause until Vblank occurs once, then switch to Free Run
+                enable();
+                mode.sync_enable = 0;
+                break;
         }
     }
 }
@@ -75,7 +69,6 @@ void TIMER::hblank(u64 key)
                 case 1: // 1 = Reset counter to 0000h at Hblank(s)
                     break;
                 case 2: // 2 = Reset counter to 0000h at Hblank(s) and pause outside of Hblank
-                    //write(0, 4);
                     disable();
                     break;
                 case 3: // 3 = Pause until Hblank occurs once, then switch to Free Run
@@ -89,10 +82,10 @@ void TIMER::hblank(u64 key)
                     disable();
                     break;
                 case 1: // 1 = Reset counter to 0000h at Hblank(s)
-                    write(0, 4);
+                    restart(0);
                     break;
                 case 2: // 2 = Reset counter to 0000h at Hblank(s) and pause outside of Hblank
-                    write(0, 4);
+                    restart(0);
                     enable();
                     break;
                 case 3: // 3 = Pause until Hblank occurs once, then switch to Free Run
@@ -110,18 +103,104 @@ u64 core::dotclock()
     return (u64)(static_cast<float>(clock.master_cycle_count) * clock.dot.ratio.cpu_to_dotclock);
 }
 
+// Ticks between two arrivals at the target with ZRET set. The counter reaches the target by counting into
+// it, and reaching it holds 0000h for two cycles on the system clock (a target of T repeats every T+2
+// cycles); Timer 2 on System Clock/8 repeats every T ticks. A target of 0000h is only reached by wrapping
+// from FFFFh, so the counter runs the full range.
+u64 TIMER::target_period() const
+{
+    if (target == 0) return on_system_clock ? 0x10001 : 0x10000;
+    if (on_system_clock) return static_cast<u64>(target) + 2;
+    if (num == 2) return target;
+    return static_cast<u64>(target) + 1;
+}
+
+// Ticks from counting up from s until it first reaches the target: a counter at or above the target
+// runs to FFFFh and wraps first.
+u64 TIMER::first_reach(u64 s) const
+{
+    return s < target ? target - s : 0x10000 - s + target;
+}
+
+// The counter e ticks after counting up from s, with ZRET.
+u32 TIMER::zret_value(u64 s, u64 e) const
+{
+    const u64 d = first_reach(s);
+    if (e <= d) return static_cast<u32>((s + e) & 0xFFFF);
+    const u64 p = (e - d - 1) % target_period();
+    if (on_system_clock) return p < 2 ? 0 : static_cast<u32>(p - 1);
+    return static_cast<u32>(p);
+}
+
+// The counter e ticks after it started counting from start.value.
+u32 TIMER::value_after(u64 e) const
+{
+    const u64 s = start.value & 0xFFFF;
+    if (!mode.reset_when) return static_cast<u32>((s + e) & 0xFFFF);
+    return zret_value(s, e);
+}
+
 u32 TIMER::read_clk(u64 clk) const
 {
-    u32 r = start.value;
-    if (running) r += clk - start.cycle;
-    //assert(r<0x10000);
-    return r & 0xFFFF;
+    if (!running || clk <= start.cycle) return static_cast<u32>(start.value & 0xFFFF);
+    return value_after(clk - start.cycle);
+}
+
+// Ticks after start.cycle at which the counter next reaches the target and FFFFh, later than e_after
+// (~0 when it never does).
+void TIMER::reach_times(u64 e_after, u64 &at_target, u64 &at_ffff) const
+{
+    const u64 s = start.value & 0xFFFF;
+    const u64 T = target;
+    if (mode.reset_when) {
+        const u64 first = first_reach(s);
+        const u64 P = target_period();
+        at_target = first;
+        if (at_target <= e_after) at_target = first + ((e_after - first) / P + 1) * P;
+        if (T == 0xFFFF) at_ffff = at_target;
+        else if (T == 0) at_ffff = at_target - 1 > e_after ? at_target - 1 : at_target - 1 + P; // just before each wrap
+        else if (s > T && 0xFFFF - s > e_after) at_ffff = 0xFFFF - s; // once, on the way to the first wrap
+        else at_ffff = ~0ull;
+    }
+    else {
+        at_ffff = 0xFFFF - s;
+        at_target = (T > s) ? (T - s) : (T + 0x10000 - s);
+        if (at_ffff <= e_after) at_ffff += ((e_after - at_ffff) / 0x10000 + 1) * 0x10000;
+        if (at_target <= e_after) at_target += ((e_after - at_target) / 0x10000 + 1) * 0x10000;
+    }
+}
+
+// Sets the reached-target and reached-FFFFh flags for every arrival since they were last brought up to date.
+void TIMER::update_flags()
+{
+    const u64 now = get_clock_source();
+    if (running && now > start.cycle) {
+        const u64 e_from = flags_clk > start.cycle ? flags_clk - start.cycle : 0;
+        const u64 e_now = now - start.cycle;
+        if (e_now > e_from) {
+            u64 at_target, at_ffff;
+            reach_times(e_from, at_target, at_ffff);
+            if (at_target <= e_now) mode.reached_target = 1;
+            if (at_ffff <= e_now) mode.reached_ffff = 1;
+        }
+    }
+    flags_clk = now;
+}
+
+// Reading the mode register returns the reached flags and clears them.
+u32 TIMER::read_mode()
+{
+    update_flags();
+    const u32 v = mode.u;
+    mode.reached_target = 0;
+    mode.reached_ffff = 0;
+    return v;
 }
 
 u64 TIMER::get_clock_source()
 {
     //if (num == 1) printf("\nTimer %d on system clock: %d. master count:%lld", num, on_system_clock, bus->clock.master_cycle_count);
-    if (on_system_clock) return bus->clock.master_cycle_count;
+    if (on_system_clock) return bus->clock_current();
     switch(num) {
         case 0:
             return bus->dotclock();
@@ -129,8 +208,7 @@ u64 TIMER::get_clock_source()
             return bus->clock.hblank_clock;
         case 2:
             //printf("\nRETURN BUS CLOCK/8 bus->clock.master_cycle_count >> 3 %d", static_cast<u32>(bus->clock.master_cycle_count >> 3));
-            return bus->clock.master_cycle_count >> 3;
-            //return (bus->clock.master_cycle_count * 5) / 64; // parasite eve 2
+            return bus->clock_current() >> 3;
         default:
             NOGOHERE;
     }
@@ -158,9 +236,10 @@ void timer_irq_down(void *ptr, u64 key, u64 clock, u32 jitter)
 // Schedule if it's not at the same time
 void TIMER::disable()
 {
+    update_flags();
     if (!running) return;
-    running = 0;
     start.value = read_clk(get_clock_source());
+    running = 0;
     if (overflow.still_sched) {
         bus->scheduler.delete_if_exist(overflow.sched_id);
     }
@@ -215,75 +294,51 @@ void TIMER::do_irq() {
 
 void timer_overflow(void *ptr, u64 timer_num, u64 current_clock, u32 jitter)
 {
-    u64 clk = current_clock - jitter;
     auto *th = static_cast<TIMER *>(ptr);
     auto *t = &th->bus->timers[timer_num];
-
-    u32 value = t->overflow.at & 0xFFFF;
-
-    if (value == 0xFFFF) {
-        t->mode.reached_ffff = 1;
-        if (t->mode.irq_on_ffff) t->do_irq();
-    }
-    else if (value == t->target) {
-        t->mode.reached_target = 1;
-        if (t->mode.irq_on_target) t->do_irq();
-    }
-    else {
-        printf("\nUHOH ERROR!");
-    }
-
-    // Now determine if we reset...
-    if ((value == 0xFFFF) || ((value == t->target) && t->mode.reset_when)) {
-        t->start.value = 0;
-    }
-    if (t->on_system_clock) t->start.cycle = th->bus->clock_current() + ADDBUS;
-    else t->start.cycle = t->get_clock_source();
-
-    // Schedule next overflow...
+    t->update_flags();
+    if ((t->overflow.at & 1) && t->mode.irq_on_target) t->do_irq();
+    if ((t->overflow.at & 2) && t->mode.irq_on_ffff) t->do_irq();
     t->reschedule();
 }
 
+// Schedules the next IRQ: the next time the counter reaches its target or FFFFh with that IRQ enabled. The
+// count is worked out from start, mode and target when read, and the reached flags when the mode is read.
 void TIMER::reschedule()
 {
-    if (!running) {
+    if (!running || !(mode.irq_on_target || mode.irq_on_ffff)) {
         deschedule();
         return;
     }
 
-    // TODO: calculate out complicated hblank/vblank stuff. it's doable.
-
-    // Overflow is either on 0xFFFF or target, whichever is next...
-    u32 overflow_at = 0xFFFF;
-    u64 clk = get_clock_source();
-    u32 current_value = read_clk(clk) & 0xFFFF;
-
-    if (current_value < target) overflow_at = target;
-    overflow.at = overflow_at;
-
-
-    if (current_value == overflow_at) overflow_at += target + 0x10000;
-
-    u32 diff = overflow_at - current_value;
+    const u64 clk = get_clock_source();
+    const u64 e_now = clk > start.cycle ? clk - start.cycle : 0;
+    u64 at_target, at_ffff;
+    reach_times(e_now, at_target, at_ffff);
+    if (!mode.irq_on_target) at_target = ~0ull;
+    if (!mode.irq_on_ffff) at_ffff = ~0ull;
+    const u64 reach = at_target < at_ffff ? at_target : at_ffff;
+    overflow.at = (at_target == reach ? 1u : 0u) | (at_ffff == reach ? 2u : 0u);
+    u64 diff = start.cycle + reach - clk;
 
     // Now convert to our clock cycles...
     if (!on_system_clock) {
         switch(num) {
-            case 0: // on the dot clock...
-                diff = static_cast<u64>((float) diff * bus->clock.dot.ratio.cpu_to_dotclock);
+            case 0: // dot clock ticks to CPU cycles (dotclock() is CPU cycles times cpu_to_dotclock)
+                diff = static_cast<u64>(static_cast<float>(diff) / bus->clock.dot.ratio.cpu_to_dotclock) + 1;
                 break;
-            case 1: // on hblank...we shouldn't be here.
-                diff = bus->calculate_timer1_hblank(diff);
+            case 1: // on hblank
+                diff = bus->calculate_timer1_hblank(static_cast<u32>(diff > 0xFFFFFFFF ? 0xFFFFFFFF : diff));
                 break;
-            case 2: // diff is currently in >>=3-ness.
-                diff <<= 3;
+            case 2: // System Clock/8: the tick boundary in CPU cycles
+                diff = ((clk + diff) << 3) - bus->clock_current();
                 break;
             default:
                 NOGOHERE;
         }
     }
 
-    u64 on_cycle = bus->clock_current() + diff;
+    u64 on_cycle = bus->clock_current() + (diff ? diff : 1);
 
     bool do_sched = true;
     if (overflow.still_sched) {
@@ -303,14 +358,26 @@ void TIMER::reschedule()
 
 void TIMER::enable()
 {
+    update_flags();
     if (running) return;
 
     running = 1;
 
-    u64 clk = get_clock_source();
-    if (on_system_clock) start.cycle = bus->clock_current() + ADDBUS;
-    else start.cycle = clk;
+    start.cycle = get_clock_source();
     reschedule();
+}
+
+// Whether a Timer 0 or 1 counts right after its mode is set, given whether its blank is active: mode 0
+// pauses during the blank, mode 2 counts only during it, mode 3 waits for the next one.
+bool TIMER::sync_running(u32 in_blank) const
+{
+    if (!mode.sync_enable) return true;
+    switch (mode.sync_mode) {
+        case 0: return !in_blank;
+        case 2: return in_blank != 0;
+        case 3: return false;
+        default: return true;
+    }
 }
 
 void TIMER::setup() {
@@ -319,10 +386,9 @@ void TIMER::setup() {
             // Need to determine if this timer is on sysclk or not,
             on_system_clock = (mode.clock_source & 1) ^ 1;
 
-            // If it is running or not currently,
-            running = !(mode.sync_enable && mode.sync_mode == 3); // if so, we pause until hblank occurs...
-            if (on_system_clock) start.cycle = bus->clock_current() + ADDBUS;
-            else start.cycle = bus->dotclock();
+            running = sync_running(bus->clock.in_hblank);
+            // A mode write holds the counter at 0000h for two system clock cycles.
+            start.cycle = get_clock_source() + (on_system_clock ? 1 : 0);
 
             // Determine overflow timing
             reschedule();
@@ -331,10 +397,9 @@ void TIMER::setup() {
             // Need to determine if this timer is on sysclk or not,
             on_system_clock = (mode.clock_source & 1) ^ 1;
 
-            // If it is running or not currently,
-            running = !(mode.sync_enable && mode.sync_mode == 3); // if so, we pause until vblank occurs...
-            if (on_system_clock) start.cycle = bus->clock_current() + ADDBUS;
-            else start.cycle = bus->clock.hblank_clock;
+            running = sync_running(bus->clock.in_vblank);
+            // A mode write holds the counter at 0000h for two system clock cycles.
+            start.cycle = get_clock_source() + (on_system_clock ? 1 : 0);
 
             // Determine overflow timing
             reschedule();
@@ -349,8 +414,8 @@ void TIMER::setup() {
             }
             else running = 1;
 
-            if (on_system_clock) start.cycle = bus->clock_current() + ADDBUS;
-            else start.cycle = bus->clock_current() >> 3;
+            // A mode write holds the counter at 0000h for two system clock cycles.
+            start.cycle = get_clock_source() + (on_system_clock ? 1 : 0);
 
             // Determine overflow timing
             reschedule();
@@ -366,17 +431,27 @@ void TIMER::reset(u32 reset_to)
     mode.irq_request = 1; // 1 = no!
 }
 
+// A sync event restarts the count from a value at once.
+void TIMER::restart(u32 val)
+{
+    update_flags();
+    start.value = val & 0xFFFF;
+    start.cycle = get_clock_source();
+    reschedule();
+}
+
+// A written value holds for two system clock cycles before counting on.
 void TIMER::write(u32 val, u8 sz)
 {
-    //printf("\nWR COUNT%d:%04x", num, val);
+    update_flags();
     start.value = val & 0xFFFF;
-    if (on_system_clock) start.cycle = bus->clock_current() + ADDBUS;
-    else start.cycle = get_clock_source();
+    start.cycle = get_clock_source() + (on_system_clock ? 1 : 0);
     reschedule();
 }
 
 void TIMER::write_target(u32 val, u8 sz)
 {
+    update_flags();
     //printf("\nWR TARGET%d:%04x", num, val);
     target = val & 0xFFFF;
     reschedule();
@@ -384,19 +459,18 @@ void TIMER::write_target(u32 val, u8 sz)
 
 void TIMER::write_mode(u32 val, u8 sz)
 {
+    update_flags();
     val &= 0b1111111111;
     u32 old_mode = mode.u;
     mode.u = (mode.u & 0b1111110000000000) | val;
     did_irq = false;
-    // Reset to 0
     start.value = 0;
-    if (on_system_clock) start.cycle = bus->clock_current() + ADDBUS;
-    else start.cycle = get_clock_source();
 
-    if (old_mode != mode.u)
-        setup();
-    else
+    if (old_mode != mode.u) setup();
+    else {
+        start.cycle = get_clock_source() + (on_system_clock ? 1 : 0);
         reschedule();
+    }
 
     mode.irq_request = 1;
     bus->set_irq(static_cast<IRQ>(IRQ_TMR0+num), 0);

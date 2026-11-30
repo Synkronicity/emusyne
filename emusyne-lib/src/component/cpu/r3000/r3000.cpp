@@ -18,7 +18,7 @@ void core::serialize(serialized_state &state)
     S(regs); S(multiplier); S(delay); S(pins);
     S(io.I_MASK);
     S(gte);
-    S(icache); S(biu); S(biu_cycles_cache);
+    S(icache); S(biu); S(biu_cycles_cache); S(load_absorb); S(issue_absorbed); S(wq);
     u32 ins_idx = cur_ins ? static_cast<u32>(cur_ins - decode_table) : 0xFFFFFFFFu;
     S(ins_idx);
 #undef S
@@ -30,7 +30,7 @@ void core::deserialize(serialized_state &state)
     L(regs); L(multiplier); L(delay); L(pins);
     L(io.I_MASK);
     L(gte);
-    L(icache); L(biu); L(biu_cycles_cache);
+    L(icache); L(biu); L(biu_cycles_cache); L(load_absorb); L(issue_absorbed); L(wq);
     u32 ins_idx = 0xFFFFFFFFu; L(ins_idx);
     cur_ins = (ins_idx == 0xFFFFFFFFu) ? nullptr : &decode_table[ins_idx];
 #undef L
@@ -45,8 +45,13 @@ static constexpr u32 FETCH_RAM_CYCLES = RAM_READ_TICKS;
 static constexpr u32 FETCH_OTHER_CYCLES = RAM_READ_TICKS;
 static constexpr u32 DATA_RAM_CYCLES = RAM_READ_TICKS;
 static constexpr u32 DATA_SCRATCHPAD_CYCLES = 0;
-static constexpr u32 DATA_IO_CYCLES = 2;
+// On-die I/O registers share one decoder: a load from any of them costs 5 cycles with its issue.
+static constexpr u32 DATA_IO_READ_CYCLES = 4;
+static constexpr u32 DATA_IO_WRITE_CYCLES = 2;
 static constexpr u32 DATA_OTHER_CYCLES = 4;
+static constexpr u32 BIU_READ_EXTRA_CYCLES = 3;
+// How long a queued store to main RAM holds the bus. Not measured; taken as the bus part of a RAM read.
+static constexpr u32 RAM_WRITE_CYCLES = DATA_RAM_CYCLES - BIU_READ_EXTRA_CYCLES;
 static constexpr char reg_alias_arr[33][12] = {
         "r0", "at", "v0", "v1",
         "a0", "a1", "a2", "a3",
@@ -307,6 +312,8 @@ void core::reset()
     icache.reset();
     biu.reset();
     recompute_biu_cycles();
+    load_absorb = issue_absorbed = 0;
+    wq = {};
 }
 
 void core::add_to_console(u32 ch)
@@ -569,7 +576,10 @@ template<bool do_debug> void core::after_ins() {
 }
 
 template<bool do_debug> void core::instruction() {
-    if (fetch_and_decode<do_debug>()) {
+    const bool fetched = fetch_and_decode<do_debug>();
+    if (load_absorb) { load_absorb--; issue_absorbed = BASE_CYCLES_PER_INSTRUCTION; }
+    else *waitstates += BASE_CYCLES_PER_INSTRUCTION;
+    if (fetched) {
         if constexpr (do_debug) {
             trace_format();
             (this->*cur_ins->func_debug)(regs.IR, cur_ins);
@@ -579,9 +589,8 @@ template<bool do_debug> void core::instruction() {
         }
     }
 
+    issue_absorbed = 0;
     after_ins<do_debug>();
-
-    *waitstates += BASE_CYCLES_PER_INSTRUCTION;
 }
 
 template<bool do_debug> void core::cycle(i32 howmany)
@@ -659,6 +668,7 @@ void core::idle(u32 howlong)
 
 u32 core::biu_access_cycles(u32 reg, u8 sz, bool is_write) const
 {
+    if (!is_write) return biu_read_cycles(reg, sz);
     const i32 COM0 = static_cast<i32>(biu.com_delay & 0xF);
     const i32 COM2 = static_cast<i32>((biu.com_delay >> 8) & 0xF);
     const i32 COM3 = static_cast<i32>((biu.com_delay >> 12) & 0xF);
@@ -680,6 +690,29 @@ u32 core::biu_access_cycles(u32 reg, u8 sz, bool is_write) const
     const bool bus16 = reg & (1u << 12);
     const u32 units = bus16 ? ((sz >= 4) ? 2u : 1u) : sz;
     return static_cast<u32>(first + static_cast<i32>(units - 1) * seq);
+}
+
+// A read from a delay/size port: /CS goes active one cycle before the first /RD, which lasts Read Delay+1
+// cycles. Pre-strobe delays each /RD by COM3 and shortens it by as much, down to 1 cycle. Between the units of
+// a wide access the gap is 1 cycle, or the floating period (COM2) plus one setup cycle, plus COM0 with
+// recovery; recovery alone with pre-strobe is COM0+1. The CPU has its data when the last /RD ends, so the
+// trailing floating period is not part of the load; the load costs that much plus three cycles.
+u32 core::biu_read_cycles(u32 reg, u8 sz) const
+{
+    const u32 COM0 = biu.com_delay & 0xF;
+    const u32 COM2 = (biu.com_delay >> 8) & 0xF;
+    const u32 COM3 = (biu.com_delay >> 12) & 0xF;
+    const u32 rd = ((reg >> 4) & 0xF) + 1;
+    const bool recovery = reg & (1u << 8);
+    const bool floating = reg & (1u << 10);
+    const bool prestrobe = reg & (1u << 11);
+    const u32 unit = prestrobe ? ((rd > COM3 + 1) ? rd : COM3 + 1) : rd;
+    u32 gap = 1;
+    if (floating) gap = COM2 + 1 + (recovery ? COM0 : 0);
+    else if (recovery) gap = COM0 + (prestrobe ? 1 : 0);
+    const bool bus16 = reg & (1u << 12);
+    const u32 units = bus16 ? ((sz >= 4) ? 2u : 1u) : sz;
+    return 1 + unit + (units - 1) * (gap + unit) + BIU_READ_EXTRA_CYCLES;
 }
 
 void core::recompute_biu_cycles()
@@ -705,6 +738,8 @@ template<bool do_debug> u32 core::fetch(u32 addr)
 {
     const u32 seg = addr >> 29;
     if (!icache.enabled || seg > 4) {
+        load_absorb = 0;
+        if (seg == 5) drain_write_queue();
         *waitstates += uncached_fetch_cycles(addr);
         return raw_fetch<do_debug>(addr);
     }
@@ -719,6 +754,7 @@ template<bool do_debug> u32 core::fetch(u32 addr)
         return L.data[word];
     }
 
+    load_absorb = 0;
     if (L.tag != tag) { L.tag = tag; L.valid = 0; }
     u32 last = word + icache.refill_words - 1;
     if (last > 3) last = 3;
@@ -736,7 +772,7 @@ u32 core::data_access_cycles(u32 addr, u8 sz, bool is_write) const
 {
     const u32 phys = addr & 0x1FFF'FFFF;
     const u32 si = sz >> 1;
-    if (phys < 0x0080'0000) return DATA_RAM_CYCLES;
+    if (phys < 0x0080'0000) return is_write ? RAM_WRITE_CYCLES : DATA_RAM_CYCLES;
     if (phys >= 0x1F80'0000 && phys < 0x1F80'0400) return DATA_SCRATCHPAD_CYCLES;
     if (phys >= 0x1FC0'0000 && phys < 0x1FC8'0000) return biu_cycles_cache[BIU_R_BIOS][is_write][si];
     if (phys >= 0x1F80'1C00 && phys < 0x1F80'2000) return biu_cycles_cache[BIU_R_SPU][is_write][si];
@@ -744,8 +780,58 @@ u32 core::data_access_cycles(u32 addr, u8 sz, bool is_write) const
     if (phys >= 0x1F00'0000 && phys < 0x1F80'0000) return biu_cycles_cache[BIU_R_EXP1][is_write][si];
     if (phys >= 0x1F80'2000 && phys < 0x1F80'4000) return biu_cycles_cache[BIU_R_EXP2][is_write][si];
     if (phys >= 0x1FA0'0000 && phys < 0x1FC0'0000) return biu_cycles_cache[BIU_R_EXP3][is_write][si];
-    if (phys >= 0x1F80'1000 && phys < 0x1F80'2000) return DATA_IO_CYCLES;
+    if (phys >= 0x1F80'1000 && phys < 0x1F80'2000) return is_write ? DATA_IO_WRITE_CYCLES : DATA_IO_READ_CYCLES;
+    if (addr >= 0xFFFE'0000) return sz == 1 ? 0 : 1; // the cache control register is inside the CPU
     return DATA_OTHER_CYCLES;
+}
+
+// A store to KUSEG/KSEG0 enters the write queue and the CPU goes on, unless all four entries are still
+// waiting. KSEG1 bypasses the queue, and any KSEG1 access first waits for the queue to empty. The scratchpad
+// and the cache control register are inside the CPU.
+void core::store_access(u32 addr, u8 sz)
+{
+    const u32 cycles = data_access_cycles(addr, sz, true);
+    const u32 seg = addr >> 29;
+    if (cycles == 0 || seg >= 6) { *waitstates += cycles; return; }
+    if (seg == 5) { drain_write_queue(); *waitstates += cycles; return; }
+    u64 now = current_clock();
+    const u64 oldest = wq.done[wq.head];
+    if (oldest > now) { *waitstates += oldest - now; now = oldest; }
+    const u64 start = wq.last > now ? wq.last : now;
+    const u32 phys = addr & 0x1FFF'FFFF;
+    wq.last = wq.done[wq.head] = start + cycles;
+    wq.block[wq.head] = phys < 0x0080'0000 ? phys >> 6 : NO_BLOCK;
+    wq.head = (wq.head + 1) & 3;
+}
+
+void core::drain_write_queue()
+{
+    const u64 now = current_clock();
+    if (wq.last > now) *waitstates += wq.last - now;
+}
+
+// A load goes ahead of queued stores, but not of the store already on the bus, nor of a store to the same
+// 64 bytes of RAM. The stores still queued behind it are held up while it uses the bus.
+void core::wait_for_queue(u32 addr, u32 load_cycles)
+{
+    if ((addr >> 29) == 5) { drain_write_queue(); return; }
+    const u64 now = current_clock();
+    const u32 phys = addr & 0x1FFF'FFFF;
+    const u32 block = phys < 0x0080'0000 ? phys >> 6 : NO_BLOCK - 1; // never matches a queued store
+    u64 until = 0;
+    bool on_bus = true;
+    for (u32 i = 0; i < 4; i++) {
+        const u32 slot = (wq.head + i) & 3;
+        if (wq.done[slot] <= now) continue;
+        if (on_bus || wq.block[slot] == block) until = wq.done[slot];
+        on_bus = false;
+    }
+    if (until > now) *waitstates += until - now;
+    const u64 resume = until > now ? until : now;
+    const u64 bus = load_cycles > BIU_READ_EXTRA_CYCLES ? load_cycles - BIU_READ_EXTRA_CYCLES : 1;
+    for (u32 i = 0; i < 4; i++)
+        if (wq.done[i] > resume) wq.done[i] += bus;
+    if (wq.last > resume) wq.last += bus;
 }
 
 void core::set_mem_delay(u32 addr, u32 val)
