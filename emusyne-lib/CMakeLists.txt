@@ -1356,6 +1356,47 @@ if(NOT (EMUSYNE_DREAMCAST OR CMAKE_SYSTEM_NAME STREQUAL "Dreamcast"))
     target_link_libraries(emusyne-lib PRIVATE emusyne-mir)
 endif()
 
+# --- Xemu Symphony MCPX APU (standalone pure-C11 static library: apu_symphony/) ------------------
+if(EMUSYNE_XBOX_SELECTED AND NOT (EMUSYNE_DREAMCAST OR CMAKE_SYSTEM_NAME STREQUAL "Dreamcast"))
+    add_library(emusyne-symphony-apu STATIC
+            src/system/xbox/apu_symphony/symphony_core_entry.c
+            src/system/xbox/apu_symphony/core/vp/vp.c
+            src/system/xbox/apu_symphony/core/dsp/dsp.c
+            src/system/xbox/apu_symphony/core/dsp/dsp_dma.c
+            src/system/xbox/apu_symphony/core/dsp/gp_ep.c
+            src/system/xbox/apu_symphony/core/dsp/interp/dsp_cpu.c)
+    set_target_properties(emusyne-symphony-apu PROPERTIES
+            C_STANDARD 11
+            C_STANDARD_REQUIRED ON
+            POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(emusyne-symphony-apu PRIVATE EMUSYNE_SYMPHONY_BUILD=1)
+    target_include_directories(emusyne-symphony-apu PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/system/xbox/apu_symphony
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/system/xbox/apu_symphony/core
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/system/xbox/apu_symphony/core/dsp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/system/xbox/apu_symphony/core/dsp/interp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/system/xbox/apu_symphony/core/vp)
+    if(MSVC)
+        target_compile_definitions(emusyne-symphony-apu PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(emusyne-symphony-apu PRIVATE
+                /W3 /we4013 /wd4018 /wd4100 /wd4244 /wd4267)
+    else()
+        target_compile_options(emusyne-symphony-apu PRIVATE
+                -Wall
+                -Wextra
+                -Werror=implicit-function-declaration
+                -Wno-sign-compare
+                -Wno-unused-parameter
+                -Wno-unused-function
+                -Wno-unused-but-set-variable
+                -Wno-missing-field-initializers)
+    endif()
+    if(UNIX)
+        target_link_libraries(emusyne-symphony-apu PRIVATE m)
+    endif()
+    target_link_libraries(emusyne-lib PRIVATE emusyne-symphony-apu)
+endif()
+
 if(EMUSYNE_DREAMCAST OR CMAKE_SYSTEM_NAME STREQUAL "Dreamcast")
     target_compile_definitions(emusyne-lib
             PUBLIC
