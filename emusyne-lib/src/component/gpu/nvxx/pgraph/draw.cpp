@@ -526,6 +526,13 @@ void core::gather_array_attributes(graphics::draw_capture_t &capture, u32 count,
     lay_out_vertices(pgraph, capture, 0, supplied);
 }
 
+template<class Make> void append_each(std::vector<u32> &to, u32 count, Make &&make) {
+    const size_t at = to.size();
+    to.resize(at + count);
+    u32 *const out = to.data() + at;
+    for (u32 i = 0; i < count; ++i) out[i] = make(i);
+}
+
 template<class Each> void walk_portions(graphics::draw_capture_t &capture, Each &&each) {
     thread_local std::vector<u32> distinct, table, records_of;
     const bool indexed = !capture.raw_indices.empty();
@@ -542,10 +549,12 @@ template<class Each> void walk_portions(graphics::draw_capture_t &capture, Each 
         if (span) {
             records = high - low + 1;
             from = low;
-            for (u32 i = 0; i < count; ++i) capture.elements.push_back(base + elements[i] - low);
+            const u32 shift = base - low;
+            append_each(capture.elements, count, [&](u32 i) { return elements[i] + shift; });
         } else if (elements) {
             distinct_records(elements, count, low, high, distinct, table, records_of);
-            for (u32 i = 0; i < count; ++i) capture.elements.push_back(base + records_of[i]);
+            const u32 *const of = records_of.data();
+            append_each(capture.elements, count, [&](u32 i) { return base + of[i]; });
             records = static_cast<u32>(distinct.size());
             named = distinct.data();
         }
@@ -587,7 +596,7 @@ void lay_out_records(graphics::draw_capture_t &capture, raw_layout &layout) {
         raw_portion portion{base, records, bytes_at, from - low, ~0u, &at};
         if (named) {
             portion.map = static_cast<u32>(layout.vertex_of.size());
-            for (u32 r = 0; r < records; ++r) layout.vertex_of.push_back(named[r] - low);
+            append_each(layout.vertex_of, records, [&](u32 r) { return named[r] - low; });
         }
         layout.portions.push_back(portion);
     });
