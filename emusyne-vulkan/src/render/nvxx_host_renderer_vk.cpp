@@ -704,9 +704,10 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
                                              zeta.base < gpu.memory_size ? gpu.memory_size - zeta.base : 0);
             const bool grew = length > zeta.length;
             zeta.length = std::max(zeta.length, length);
-            if ((zeta_current.insert(state.zeta_offset).second &&
-                 !logged_unchanged(memory, gpu.memory_size, zeta.base, zeta.length, zeta.stamp, zeta.hash, "zeta")) ||
-                grew) {
+            // A zeta that grew is stamped and hashed again whatever the log says: its old hash covers less memory.
+            const bool first = zeta_current.insert(state.zeta_offset).second;
+            if (grew ||
+                (first && !logged_unchanged(memory, gpu.memory_size, zeta.base, zeta.length, zeta.stamp, zeta.hash, "zeta"))) {
                 zeta.stamp = log_watch(memory, gpu.memory_size, zeta.base, zeta.length);
                 zeta.hash = zeta_hash(zeta);
             }
