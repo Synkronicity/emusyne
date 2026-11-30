@@ -79,6 +79,17 @@ constexpr u8 hedge_flip_was[] = {0x3b, 0xfa, 0x75, 0x7f}, hedge_flip_now[] = {0x
 constexpr code_site hedge_sites[] = {{0x214a62, hedge_flip_was, hedge_flip_now}};
 constexpr title_fix hedge_fixes[] = {{"a flip due as Reset moves the vblank count still shows", hedge_sites}};
 
+// Knight's Apprentice: Memorick's Adventures, USA and Europe; title 4D490004. As the Floating Isles load, it copies a sound
+// named o_portal_utilis + E9h + .wavxbox to the utility partition. Kernel 1.0.4627's FATX name check, 8002A8F0, reads
+// each character with MOVSX and tests bit (c & 31) of the bitmap dword at 800124B4 + 4 * (c >> 5), so 80h-FFh test the
+// four dwords before the bitmap, code addresses: E9h is refused (STATUS_OBJECT_NAME_INVALID), the copy and every open
+// fail, and the title shows its dirty-disc message and retries for good, as a console with this kernel does. With MOVZX
+// at 8002A92C the character is read unsigned: 80h-FFh test the four dwords after the bitmap, all zero, and are legal.
+// A kernel with other bytes there is left as it is.
+constexpr u8 knights_name_was[] = {0x0f, 0xbe, 0xd1}, knights_name_now[] = {0x0f, 0xb6, 0xd1};
+constexpr code_site knights_sites[] = {{0x8002a92c, knights_name_was, knights_name_now}};
+constexpr title_fix knights_fixes[] = {{"kernel 4627's FATX name check reads characters unsigned", knights_sites}};
+
 // Dead or Alive Ultimate's two discs share a title ID and default.xbe, a loader: the widescreen is
 // Dead or Alive 2 Ultimate's, the second disc's game, whose data is in DOA2/.
 struct title_entry { u32 id; title_quirks quirks; };
@@ -195,6 +206,7 @@ constexpr title_entry titles[] = {
     {0x534e0006, {.drive_timing = 2}}, // The King of Fighters 2002
     {0x534e0003, {.drive_timing = 2}}, // The King of Fighters 2003
     {0x504c0006, {.widescreen = true}}, // Kingdom Under Fire: Heroes
+    {0x4d490004, {.fixes = knights_fixes}}, // Knight's Apprentice: Memorick's Adventures
     {0x4553000f, {.widescreen = true}}, // Legacy of Kain: Defiance
     {0x4c41001f, {.widescreen = true}}, // Lego Star Wars II: The Original Trilogy
     {0x56550031, {.widescreen = true}}, // Leisure Suit Larry: Magna Cum Laude
