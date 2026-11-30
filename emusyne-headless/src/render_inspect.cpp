@@ -7,6 +7,7 @@
 #ifdef JSM_VULKAN
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
 #include "component/gpu/nvxx/inspect.h"
+#include "component/gpu/nvxx/primitive_faces.h"
 #endif
 #endif
 
@@ -130,10 +131,14 @@ i32 inspect_vertices(i32 argc, char **argv) {
                     printf(" t%u %g %g %g %g", stage, v.tex[stage][0], v.tex[stage][1], v.tex[stage][2], v.tex[stage][3]);
                 printf(" d %g %g %g %g\n", v.diffuse[0], v.diffuse[1], v.diffuse[2], v.diffuse[3]);
             }
-            // A triangle list's faces, as the records each takes.
-            if (draw->prim == 5)
-                for (u32 v = 0; v + 2 < draw->count; v += 3)
-                    printf("face %u %u %u\n", draw->record(v), draw->record(v + 1), draw->record(v + 2));
+            // The faces, as the records each takes, each part with its own primitive.
+            const auto faces = [&](u32 from, u32 n, u32 prim) {
+                NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+                    printf("face %u %u %u\n", draw->record(from + a), draw->record(from + b), draw->record(from + c));
+                });
+            };
+            if (draw->parts.empty()) faces(0, draw->count, draw->prim);
+            else for (u32 from = 0; const auto &part : draw->parts) faces(from, part.count, part.prim), from += part.count;
             f32 clip_min, clip_max;
             std::memcpy(&clip_min, &draw->clip_min, 4);
             std::memcpy(&clip_max, &draw->clip_max, 4);
@@ -233,19 +238,14 @@ i32 inspect_pick(i32 argc, char **argv) {
             std::vector<std::array<f32, 4>> at(draw->records);
             for (u32 r = 0; r < draw->records; ++r) at[r] = NVxx_renderer::transform_vertex(*draw, r).position;
             std::vector<u32> faces, part_of;
-            const auto assemble = [&](u32 from, u32 n) {
-                const auto face = [&](u32 a, u32 b, u32 c) { faces.insert(faces.end(), {from + a, from + b, from + c}); };
-                switch (draw->prim) {
-                    case 5: for (u32 i = 0; i + 2 < n; i += 3) face(i, i + 1, i + 2); break;
-                    case 6: for (u32 i = 0; i + 2 < n; ++i) face(i, i + 1, i + 2); break;
-                    case 7: case 10: for (u32 i = 1; i + 1 < n; ++i) face(0, i, i + 1); break;
-                    case 8: for (u32 i = 0; i + 3 < n; i += 4) face(i, i + 1, i + 2), face(i, i + 2, i + 3); break;
-                    default: break;
-                }
+            const auto assemble = [&](u32 from, u32 n, u32 prim) {
+                NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+                    faces.insert(faces.end(), {from + a, from + b, from + c});
+                });
             };
-            if (draw->parts.empty()) assemble(0, draw->count);
+            if (draw->parts.empty()) assemble(0, draw->count, draw->prim);
             else for (u32 part = 0, from = 0; part < draw->parts.size(); from += draw->parts[part++].count) {
-                assemble(from, draw->parts[part].count);
+                assemble(from, draw->parts[part].count, draw->parts[part].prim);
                 part_of.resize(faces.size() / 3, part);
             }
             const f64 depth_scale = ((draw->surface_state.format >> 4) & 0xf) == 1 ? 65535.0 : 16777215.0;
@@ -262,7 +262,9 @@ i32 inspect_pick(i32 argc, char **argv) {
                 const bool behind = a[3] <= 0 || b[3] <= 0 || d[3] <= 0;
                 if (!behind && (wa < 0 || wb < 0 || wd < 0)) continue;
                 const f64 z = (wa * a[2] + wb * b[2] + wd * d[2]) / depth_scale;
-                if (!part_of.empty()) printf("  part %u cull %04x", part_of[f / 3], draw->parts[part_of[f / 3]].cull_face);
+                if (!part_of.empty())
+                    printf("  part %u prim %u cull %04x", part_of[f / 3], static_cast<u32>(draw->parts[part_of[f / 3]].prim),
+                           draw->parts[part_of[f / 3]].cull_face);
                 printf("  face %zu %s area %+.1f weights %.3f %.3f %.3f depth %.7f%s\n", f / 3,
                        area < 0 ? "ccw" : "cw", area, wa, wb, wd, z, behind ? "  (a vertex behind the eye: screen weights do not hold)" : "");
                 for (const auto *v : {&a, &b, &d})

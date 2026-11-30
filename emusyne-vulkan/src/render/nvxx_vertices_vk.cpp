@@ -1,4 +1,5 @@
 #include "render/nvxx_renderer_vk.h"
+#include "component/gpu/nvxx/primitive_faces.h"
 #if defined(NVXX_KEPT_VERTICES)
 #include "component/gpu/coherence/source_check.h"
 #endif
@@ -248,7 +249,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     };
     prepared.assembly = draw.prim == 1 ? topology::points : quads ? topology::line_quads : lines                                                   ? topology::lines
                                                                                                 : topology::triangles;
-    const auto assemble = [&](u32 at, u32 count) {
+    const auto assemble = [&](u32 at, u32 count, u32 prim) {
         const auto point = [&](u32 a) { vertex(at + a); };
         const auto segment = [&](u32 a, u32 b) { line(at + a, at + b); };
         const auto face = [&](u32 a, u32 b, u32 c, u32 provoking) {
@@ -257,35 +258,19 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             else if (provoking == c) triangle(c, a, b);
             else triangle(a, b, c);
         };
-        switch (draw.prim) {
+        switch (prim) {
             case 1: for (u32 i = 0; i < count; ++i) point(i); break;
             case 2: for (u32 i = 0; i + 1 < count; i += 2) segment(i, i + 1); break;
             case 3: case 4:
                 // LINE_LOOP closes the strip.
                 for (u32 i = 0; i + 1 < count; ++i) segment(i, i + 1);
-                if (draw.prim == 3 && count > 2) segment(count - 1, 0);
+                if (prim == 3 && count > 2) segment(count - 1, 0);
                 break;
-            case 5: for (u32 i = 0; i + 2 < count; i += 3) face(i, i + 1, i + 2, first ? i : i + 2); break;
-            case 6: for (u32 i = 0; i + 2 < count; ++i)
-                        if (i & 1) face(i + 1, i, i + 2, first ? i : i + 2); else face(i, i + 1, i + 2, first ? i : i + 2);
-                    break;
-            case 7: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, first ? i : i + 1); break;
-            case 10: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, 0); break; // a polygon's first vertex
-            case 8: for (u32 i = 0; i + 3 < count; i += 4) {
-                        face(i, i + 1, i + 2, first ? i : i + 2);
-                        face(i, i + 2, i + 3, first ? i : i + 3);
-                    }
-                    break;
-            case 9: for (u32 i = 0; i + 3 < count; i += 2) {
-                        face(i, i + 1, i + 2, first ? i : i + 2);
-                        face(i + 1, i + 3, i + 2, first ? i + 1 : i + 3);
-                    }
-                    break;
-            default: break;
+            default: NVxx::primitive_faces(prim, count, first, face); break;
         }
     };
     const u32 *const elements = draw.elements.empty() ? nullptr : draw.elements.data();
-    const auto faces = [&](u32 at, u32 count) {
+    const auto faces = [&](u32 at, u32 count, u32 prim) {
         const size_t start = batch.indices.size();
         batch.indices.resize(start + static_cast<size_t>(count) * 3 + 6);
         u32 *out = batch.indices.data() + start;
@@ -302,40 +287,13 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             else if (provoking == c) tri(c, a, b);
             else tri(a, b, c);
         };
-        switch (draw.prim) {
-            case 5: for (u32 i = 0; i + 2 < count; i += 3) face(i, i + 1, i + 2, first ? i : i + 2); break;
-            case 6: for (u32 i = 0; i + 2 < count; ++i)
-                        if (i & 1) face(i + 1, i, i + 2, first ? i : i + 2); else face(i, i + 1, i + 2, first ? i : i + 2);
-                    break;
-            case 7: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, first ? i : i + 1); break;
-            case 10: for (u32 i = 1; i + 1 < count; ++i) face(0, i, i + 1, 0); break;
-            case 8: for (u32 i = 0; i + 3 < count; i += 4) {
-                        face(i, i + 1, i + 2, first ? i : i + 2);
-                        face(i, i + 2, i + 3, first ? i : i + 3);
-                    }
-                    break;
-            case 9: for (u32 i = 0; i + 3 < count; i += 2) {
-                        face(i, i + 1, i + 2, first ? i : i + 2);
-                        face(i + 1, i + 3, i + 2, first ? i + 1 : i + 3);
-                    }
-                    break;
-            default: break;
-        }
+        NVxx::primitive_faces(prim, count, first, face);
         batch.indices.resize(start + static_cast<size_t>(out - begin));
     };
     const bool triangles = !per_element && draw.prim >= 5 && draw.prim <= 10;
-    const auto triangles_of = [&](u32 n) -> u32 {
-        switch (draw.prim) {
-            case 5: return n / 3;
-            case 6: case 7: case 10: return n >= 2 ? n - 2 : 0;
-            case 8: return n / 4 * 2;
-            case 9: return n >= 4 ? ((n - 4) / 2 + 1) * 2 : 0;
-            default: return 0;
-        }
-    };
-    const auto emit = [&](u32 at, u32 n) {
+    const auto emit = [&](u32 at, u32 n, u32 prim) {
         if (triangles && gpu_indices && !debug) {
-            const u32 made = triangles_of(n);
+            const u32 made = NVxx::primitive_triangles(prim, n);
             if (!made) return;
             u32 from = ~0u;
             if (elements) {
@@ -345,11 +303,11 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
                 }
                 from = inputs.elements_at;
             }
-            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, draw.prim | (first ? 256u : 0u), n, at,
+            batch.index_records.push_back({batch.index_end, batch.gpu_triangles, prim | (first ? 256u : 0u), n, at,
                                            base, from, 0});
             if constexpr (check) {
                 const size_t src = batch.indices.size();
-                faces(at, n);
+                faces(at, n, prim);
                 batch.expected.resize(batch.index_end + static_cast<size_t>(made) * 3);
                 std::copy(batch.indices.begin() + src, batch.indices.end(), batch.expected.begin() + batch.index_end);
                 batch.indices.resize(src);
@@ -359,8 +317,8 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
             return;
         }
         const size_t src = batch.indices.size();
-        if (triangles) faces(at, n);
-        else assemble(at, n);
+        if (triangles) faces(at, n, prim);
+        else assemble(at, n, prim);
         if (const u32 written = static_cast<u32>(batch.indices.size() - src)) {
             batch.index_runs.push_back({batch.index_end, static_cast<u32>(src), written});
             if constexpr (check) {
@@ -372,10 +330,10 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     };
     prepared.first_part = static_cast<u32>(batch.parts.size());
     if (draw.parts.empty()) {
-        emit(0, count);
+        emit(0, count, draw.prim);
     } else for (u32 at = 0; const auto &part : draw.parts) {
         const size_t indices = batch.index_end, segments = batch.segments.size();
-        emit(at, part.count);
+        emit(at, part.count, part.prim);
         at += part.count;
         batch.parts.push_back(quads ? static_cast<u32>((batch.segments.size() - segments) * 6) : static_cast<u32>(batch.index_end - indices));
     }

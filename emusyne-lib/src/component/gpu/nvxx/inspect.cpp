@@ -348,8 +348,16 @@ std::string describe(const graphics::render_command &command, u32 program_id, u3
     if (!draw.parts.empty()) {
         appendf(out, ", %zu draws recorded as one", draw.parts.size());
         size_t other = 0;
-        for (const auto &part : draw.parts) other += part.cull_face != rs.cull_face;
+        bool mixed = false;
+        for (const auto &part : draw.parts) {
+            other += part.cull_face != rs.cull_face;
+            mixed |= part.prim != draw.prim;
+        }
         if (other) appendf(out, " (%zu culling %s)", other, cull_face(rs.cull_face == 0x0404 ? 0x0405 : 0x0404));
+        if (mixed) {
+            appendf(out, ":");
+            for (const auto &part : draw.parts) appendf(out, " %s %u", primitive(part.prim), static_cast<u32>(part.count));
+        }
     }
     if (draw.execution_mode) appendf(out, ", program at %u", draw.prog_start);
     else appendf(out, ", fixed function");

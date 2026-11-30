@@ -12,6 +12,7 @@
 #include "component/gpu/nvxx/texture/format.h"
 #include "component/gpu/nvxx/kept_ring.h"
 #include "component/gpu/nvxx/render_batch.h"
+#include "component/gpu/nvxx/primitive_faces.h"
 #include "component/gpu/nvxx/pgraph/vsh.h"
 #include "component/gpu/nvxx/pgraph/target_blend.h"
 #include "component/gpu/nvxx/display/pvideo.h"
@@ -1375,6 +1376,88 @@ void joined_draws(const NVxx::chip &model) {
             d->attribute(3, 6)[0] == console_byte(9), model.name, "each portion read through its own layout");
 }
 
+// Draws of the triangle primitives (TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN) join one another, each part keeping
+// its own: its triangles, and the vertex each takes its flat color from, are the ones it draws alone. QUADS join
+// none of them.
+void mixed_primitives(const NVxx::chip &model) {
+    board b(model, 0x800000);
+    b.instance32(0x600, 0x0000303d);
+    b.instance32(0x604, 0x007fffff);
+    b.instance32(0x608, 0x00100003);
+    b.gpu.pgraph.context_cache[0][0] = 0x97;
+    b.gpu.pgraph.context_dma[7] = 0x600;
+    b.gpu.host.capture_render_commands = true;
+    // Vertex n at 2000h + 16n: position (n, 10n, 100n), diffuse (3n, 2n, n, 255) as Direct3D's BGRA bytes.
+    for (u32 n = 0; n < 8; ++n) {
+        for (u32 c = 0; c < 3; ++c) {
+            const float value = float(n) * (c == 0 ? 1.0f : c == 1 ? 10.0f : 100.0f);
+            std::memcpy(b.memory.data() + 0x102000 + n * 16 + c * 4, &value, 4);
+        }
+        const u8 bgra[4] = {u8(n), u8(2 * n), u8(3 * n), 255};
+        std::memcpy(b.memory.data() + 0x102000 + n * 16 + 12, bgra, 4);
+    }
+    const auto arrays = [&] {
+        b.gpu.pgraph_method(0, 0x1720, 0x2000);
+        b.gpu.pgraph_method(0, 0x1760, 2 | 3 << 4 | 16 << 8);
+        b.gpu.pgraph_method(0, 0x1720 + 3 * 4, 0x200c);
+        b.gpu.pgraph_method(0, 0x1760 + 3 * 4, 0 | 4 << 4 | 16 << 8);
+    };
+    arrays();
+    const auto draw = [&](u32 prim, const std::vector<u32> &indices) {
+        b.gpu.pgraph_method(0, 0x17fc, prim);
+        for (u32 index : indices) b.gpu.pgraph_method(0, 0x1808, index);
+        b.gpu.pgraph_method(0, 0x17fc, 0);
+    };
+    // Each triangle as the renderer emits it: its provoking vertex first.
+    const auto emit = [](u32 prim, const std::vector<u32> &vertices, bool first, std::vector<u32> &out) {
+        NVxx::primitive_faces(prim, static_cast<u32>(vertices.size()), first, [&](u32 a, u32 c1, u32 c2, u32 provoking) {
+            if (provoking == c1) out.insert(out.end(), {vertices[c1], vertices[c2], vertices[a]});
+            else if (provoking == c2) out.insert(out.end(), {vertices[c2], vertices[a], vertices[c1]});
+            else out.insert(out.end(), {vertices[a], vertices[c1], vertices[c2]});
+        });
+    };
+    struct case_t { u32 prim0; std::vector<u32> first; u32 prim1; std::vector<u32> second; bool compared; };
+    const case_t cases[] = {
+        {5, {0, 1, 2}, 6, {1, 2, 3, 4, 5}, false},
+        {6, {0, 1, 2, 3}, 5, {4, 5, 6}, true},
+        {6, {2, 3, 4, 5}, 7, {0, 6, 7, 1}, false},
+    };
+    for (const auto &c : cases) {
+        b.gpu.host.render_commands.clear();
+        b.gpu.host.same_state_serial = 0;
+        draw(c.prim0, c.first);
+        if (c.compared) arrays(); // the state serial moves: the next draw is compared, and joins as the same state
+        draw(c.prim1, c.second);
+        auto &commands = b.gpu.host.render_commands;
+        auto *d = commands.size() == 1 ? std::get_if<NVxx::graphics::draw_capture_t>(&commands[0]) : nullptr;
+        require(d && d->parts.size() == 2 && d->parts[0].prim == c.prim0 && d->parts[1].prim == c.prim1 &&
+                    d->parts[0].count == c.first.size() && d->parts[1].count == c.second.size(),
+                model.name, c.compared ? "triangle primitives of one state, compared: one draw, a part each with its own"
+                                       : "triangle primitives of one state: one draw, a part each with its own");
+        if (!d) continue;
+        NVxx::decode_vertices(*d);
+        std::vector<u32> numbered;
+        for (const u32 record : d->elements) numbered.push_back(static_cast<u32>(d->attribute(0, record)[0]));
+        for (const bool first : {true, false}) {
+            std::vector<u32> joined, alone;
+            for (u32 at = 0; const auto &part : d->parts) {
+                emit(part.prim, std::vector<u32>(numbered.begin() + at, numbered.begin() + at + part.count), first, joined);
+                at += part.count;
+            }
+            emit(c.prim0, c.first, first, alone);
+            emit(c.prim1, c.second, first, alone);
+            require(joined == alone, model.name,
+                    first ? "the joined draw's triangles and flat-color vertices are its parts' own (provoking first)"
+                          : "the joined draw's triangles and flat-color vertices are its parts' own (provoking last)");
+        }
+    }
+    b.gpu.host.render_commands.clear();
+    b.gpu.host.same_state_serial = 0;
+    draw(5, {0, 1, 2});
+    draw(8, {0, 1, 2, 3});
+    require(b.gpu.host.render_commands.size() == 2, model.name, "QUADS after TRIANGLES: a draw of its own");
+}
+
 // The 3D object's flip counters: FLIP_READ/WRITE/MODULO set them, FLIP_INCREMENT_WRITE moves WRITE
 // on, and INCREMENT (40071Ch bit 1) moves READ on; SURFACE (400710h) shows them. FLIP_STALL holds
 // the pusher on its word while READ == WRITE, and INCREMENT lets it through.
@@ -2044,6 +2127,8 @@ int main() {
     indexed_records(NVxx::nv20(0x00016183));
     joined_draws(NVxx::nv2a);
     joined_draws(NVxx::nv20(0x00016183));
+    mixed_primitives(NVxx::nv2a);
+    mixed_primitives(NVxx::nv20(0x00016183));
     flip_counters(NVxx::nv20(0x00016183));
     flip_counters(NVxx::nv2a);
     commands_in_time(NVxx::nv20(0x00016183));
