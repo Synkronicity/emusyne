@@ -9,6 +9,7 @@
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
 #include "helpers/sys_interface.h"
+#include "xbox360_pci.h"
 #include "xbox360_soc.h"
 
 // The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
@@ -26,7 +27,13 @@ static constexpr u64 SRAM_SIZE = 0x10000;
 static constexpr u64 FUSE_BASE = 0x20000020000ull; // fuse line n at FUSE_BASE + n * 0x200
 static constexpr u32 FUSE_LINES = 12;
 static constexpr u64 POST_REG = 0x20000061010ull;  // the boot stages' progress codes, in the top byte
-static constexpr u64 NAND_BASE = 0x200c8000000ull; // the flash's logical bytes, read-only
+
+// The I/O window: physical 0xC0000000-0xFFFFFFFF, and the same at 0x200_C000_0000. CB's script
+// reaches PCI at 0xD0000000; the boot ROM the flash at 0x200C8000000 and libxenon the southbridge at
+// 0x200EA000000. That both name one window is inferred from those uses.
+static constexpr u64 IO_LOW = 0xc0000000ull, IO_HIGH = 0x100000000ull;
+static constexpr u64 IO_ALIAS = 0x20000000000ull;
+static constexpr u32 NAND_IO = 0xc8000000u; // the flash's logical bytes, read-only
 static constexpr u64 NAND_WINDOW = 64ull << 20;
 
 // The stand-in boot ROM maps its RAM at this effective address before it jumps to the second stage
@@ -51,6 +58,7 @@ struct core final : jsm_system {
     std::array<u8, 16> key_1bl{};
     bool firmware_ready{};
     SOC::core soc{};
+    PCI::core pci{};
 
     u8 post{};
     u64 frames{};
@@ -80,6 +88,8 @@ struct core final : jsm_system {
 private:
     bool translate(u64 ea, u64 &physical) const;
     u8 *bytes_at(u64 physical, u32 size, bool writing);
+    bool io_read(u32 io, u32 size, u64 &value);
+    bool io_write(u32 io, u32 size, u64 value);
     void run_cpu(u64 budget);
     void report_stop();
 };

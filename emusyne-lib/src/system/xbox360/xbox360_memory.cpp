@@ -1,8 +1,31 @@
+#include <bit>
 #include <cstdio>
 
 #include "xbox360_bus.h"
 
 namespace XBOX360 {
+namespace {
+
+// The I/O window's address for a physical one in either of its two places.
+bool io_window(u64 physical, u32 size, u32 &io) {
+    u64 low = physical;
+    if (physical >= IO_ALIAS + IO_LOW && physical < IO_ALIAS + IO_HIGH) low = physical - IO_ALIAS;
+    if (low < IO_LOW || low + size > IO_HIGH) return false;
+    io = static_cast<u32>(low);
+    return true;
+}
+
+// The CPU's view of a little-endian register: its bytes in the opposite order.
+u64 swap_lanes(u64 v, u32 size) {
+    switch (size) {
+        case 2: return std::byteswap(static_cast<u16>(v));
+        case 4: return std::byteswap(static_cast<u32>(v));
+        case 8: return std::byteswap(v);
+        default: return v;
+    }
+}
+
+} // namespace
 
 // Hypervisor real mode only; translation with MSR IR/DR set is not modelled yet. A top bit set
 // names the low 42 bits as the physical address. Otherwise the address is ORed with HRMOR (CB 8192
@@ -35,9 +58,50 @@ u8 *core::bytes_at(u64 physical, u32 size, bool writing) {
     }
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
     // The flash window reads the logical bytes; writes go through the controller's registers.
-    if (!writing && physical >= NAND_BASE && physical + size <= NAND_BASE + nand.size())
-        return nand.data() + (physical - NAND_BASE);
+    if (u32 io{}; !writing && io_window(physical, size, io) && io >= NAND_IO && io + size <= NAND_IO + nand.size())
+        return nand.data() + (io - NAND_IO);
     return nullptr;
+}
+
+// An I/O-window access the flash window did not take: PCI configuration space, or a device behind a
+// BAR. Anything not modelled stops the machine, naming the PCI function and BAR it falls in.
+bool core::io_read(u32 io, u32 size, u64 &value) {
+    char why[200];
+    if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
+        u32 le{};
+        if (size > 4 || !pci.config_read(io - PCI::CONFIG_BASE, size, le, why, sizeof why)) {
+            cpu.stop("%s", size > 4 ? "a configuration read wider than a dword" : why);
+            return false;
+        }
+        value = swap_lanes(le, size);
+        return true;
+    }
+    u32 bar{}, offset{};
+    if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
+        cpu.stop("read of %u bytes at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size, io, f->name, bar, offset);
+    else
+        cpu.stop("read of %u bytes at I/O %08x: no device there is modelled", size, io);
+    return false;
+}
+
+bool core::io_write(u32 io, u32 size, u64 value) {
+    char why[200];
+    if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
+        if (size > 4 ||
+            !pci.config_write(io - PCI::CONFIG_BASE, size, static_cast<u32>(swap_lanes(value, size)), why, sizeof why)) {
+            cpu.stop("%s", size > 4 ? "a configuration write wider than a dword" : why);
+            return false;
+        }
+        return true;
+    }
+    u32 bar{}, offset{};
+    if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
+        cpu.stop("write of %u bytes (%llx) at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size,
+                 static_cast<unsigned long long>(value), io, f->name, bar, offset);
+    else
+        cpu.stop("write of %u bytes (%llx) at I/O %08x: no device there is modelled", size,
+                 static_cast<unsigned long long>(value), io);
+    return false;
 }
 
 u64 core::read(u64 ea, u32 size) {
@@ -56,6 +120,11 @@ u64 core::read(u64 ea, u32 size) {
         ((physical - FUSE_BASE) & 0x1ff) == 0)
         return fuses[(physical - FUSE_BASE) / 0x200];
     if (u64 v{}; physical >= SOC::BASE && physical < SOC::END && soc.read(physical, size, v)) return v;
+    if (u32 io{}; io_window(physical, size, io)) {
+        u64 v{};
+        io_read(io, size, v);
+        return v;
+    }
     cpu.stop("read of %u bytes at %016llx (physical %011llx): unmodelled", size, static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));
     return 0;
@@ -78,6 +147,10 @@ void core::write(u64 ea, u32 size, u64 value) {
         return;
     }
     if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) return;
+    if (u32 io{}; io_window(physical, size, io)) {
+        io_write(io, size, value);
+        return;
+    }
     cpu.stop("write of %u bytes (%016llx) at %016llx (physical %011llx): unmodelled", size,
              static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));

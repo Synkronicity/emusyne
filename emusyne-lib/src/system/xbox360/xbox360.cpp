@@ -61,6 +61,7 @@ void core::describe_io() {
 void core::reset() {
     cpu.reset();
     soc.reset();
+    pci.reset();
     post = 0;
     stop_reported = false;
     sram.fill(0);
