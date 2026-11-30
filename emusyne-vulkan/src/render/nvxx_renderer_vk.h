@@ -518,7 +518,9 @@ private:
     u64 raw_serial{};
     void place_raw(const NVxx::graphics::draw_capture_t &inputs, u32 at);
     bool keep_raw(u64 id, const u8 *bytes, u32 size, u32 &offset);
-    void copy_kept_raw(VkCommandBuffer command);
+    void gather_kept_raw(VkCommandBuffer command, VkDescriptorSet vertex_set);
+    VkShaderModule gather_shader{};
+    VkPipeline gather_pipeline{};
 #endif
 
     struct alignas(16) vertex_state_gpu {
@@ -603,6 +605,10 @@ private:
 #endif
         u32 raw_bytes{};
         std::vector<std::array<u32, 4>> decode_chunks;
+        u32 decode_count{};
+#if defined(NVXX_KEPT_VERTICES)
+        u32 first_region{};
+#endif
         std::vector<u32> raw_states;
         u32 raw_inputs{};
         u32 index_end{}, gpu_triangles{};
@@ -663,10 +669,11 @@ private:
     host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
         transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
         index_element_buffer, decode_chunk_buffer;
-#if defined(NVXX_KEPT_VERTICES)
-    static constexpr VkBufferUsageFlags raw_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-#else
     static constexpr VkBufferUsageFlags raw_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+#if defined(NVXX_KEPT_VERTICES)
+    static constexpr size_t vertex_set_buffers = 16;
+#else
+    static constexpr size_t vertex_set_buffers = 15;
 #endif
     VkDescriptorSetLayout vertex_layout{};
     VkDescriptorPool vertex_pool{};

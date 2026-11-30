@@ -1,0 +1,30 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform GatherPush { uint first_region; } gather_push;
+layout(set=1,binding=9) buffer VertexRaw { uint vertex_raw[]; };
+layout(set=1,binding=14) readonly buffer Regions { uvec4 regions[]; };
+layout(set=1,binding=15) readonly buffer KeptRing { uint ring[]; };
+
+uint ring_byte(uint at) { return (ring[at >> 2] >> ((at & 3u) * 8u)) & 255u; }
+
+void main() {
+    const uvec4 region = regions[gather_push.first_region + gl_WorkGroupID.x];
+    const uint src = region.x, dst = region.y, end = region.y + region.z;
+    for (uint w = (dst >> 2) + gl_LocalInvocationID.x; w < (end + 3u) >> 2; w += 64u) {
+        const uint at = w * 4u;
+        if (at >= dst && at + 4u <= end) {
+            const uint s = src + (at - dst), shift = (s & 3u) * 8u;
+            vertex_raw[w] = shift == 0u ? ring[s >> 2] : (ring[s >> 2] >> shift) | (ring[(s >> 2) + 1u] << (32u - shift));
+        } else {
+            uint value = 0u, mask = 0u;
+            for (uint k = 0u; k < 4u; ++k)
+                if (at + k >= dst && at + k < end) {
+                    value |= ring_byte(src + (at + k - dst)) << (k * 8u);
+                    mask |= 255u << (k * 8u);
+                }
+            atomicAnd(vertex_raw[w], ~mask);
+            atomicOr(vertex_raw[w], value);
+        }
+    }
+}
