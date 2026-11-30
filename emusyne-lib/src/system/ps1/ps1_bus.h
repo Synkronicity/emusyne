@@ -84,6 +84,7 @@ enum scheduler_cancellation_ids : u32 {
     PSCP_cdrom_read,
     PSCP_cdrom_command,
     PSCP_sio,
+    PSCP_cdrom_pending,
 };
 
 struct core : jsm_system {
