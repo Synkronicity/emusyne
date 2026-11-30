@@ -77,7 +77,7 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 268: v = regs.tb; return true;
         case 269: v = regs.tb >> 32; return true;
         case 272: case 273: case 274: case 275: v = regs.sprg[spr - 272]; return true;
-        case 287: v = XENON_PVR; return true;
+        case 287: v = pvr; return true;
         case 304: case 305: v = regs.hsprg[spr - 304]; return true;
         case 310: v = regs.hdec; return true;
         case 313: v = regs.hrmor_staged ? regs.hrmor_next : regs.hrmor; return true;

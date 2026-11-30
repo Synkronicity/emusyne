@@ -97,9 +97,11 @@ static constexpr u32 XER_SO = 0x80000000u;
 static constexpr u32 XER_OV = 0x40000000u;
 static constexpr u32 XER_CA = 0x20000000u;
 
-// Xenia's default for a retail console: some boot code checks for a value below 0x710700. Not
-// checked against a Xenon (first-board) console.
-static constexpr u32 XENON_PVR = 0x00710700u;
+// The processor version register's value, which the machine sets for its CPU. libxenon tells the
+// boards apart by it: up to 0x710300 ("DD3 or older") is a Xenon or Zephyr, up to 0x710500 (Loki) a
+// Falcon or Jasper, up to 0x710800 (Vejle) a Trinity or Corona. 0x710700 is Xenia's default, a
+// slim's CPU.
+static constexpr u32 XENON_DD3_PVR = 0x00710300u;
 
 struct regs_t {
     u64 gpr[32]{};
@@ -133,6 +135,8 @@ struct regs_t {
 struct core {
     regs_t regs{};
     bus mem{};
+    // What mfspr of the PVR reads: the machine's CPU revision.
+    u32 pvr{XENON_DD3_PVR};
 
     // Instructions run since reset: one cycle each until there is a timing model.
     u64 cycles{};

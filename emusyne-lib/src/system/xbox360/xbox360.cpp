@@ -24,6 +24,9 @@ core::core() {
     cpu.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
     cpu.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
     soc.fuses = &fuses;
+    // A first-board Xenon's CPU: DD3 or older by libxenon's board table. Whether launch units read
+    // 0x710200 (DD2) instead is not settled; CB 8192 only asks whether it is below 0x710700.
+    cpu.pvr = PPC::XENON_DD3_PVR;
     cpu.stop("not powered on");
 }
 
