@@ -172,11 +172,9 @@
         }
         fprintf(f, "# x86-jit-native-profile-v2\n");
         fprintf(f, "# code-sidecar=%s.code\n", st->profile_map_path.c_str());
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         fprintf(f, "# cpu-layout raw_read=%lld raw_write=%lld aperture=%lld eip=%lld\n",
                 (long long)st->layout.hread, (long long)st->layout.hwrite,
                 (long long)st->layout.host_dispatch_aperture, (long long)st->layout.eip);
-#endif
         fprintf(f,
                 "# config shared-boundary=%u linkcache=%u slowlink=%u l2=%u "
                 "dispatch-aperture=%u host-dispatch=%u host-dispatch-only=%u "
@@ -186,12 +184,8 @@
                 static_cast<u32>(st->linkcache), static_cast<u32>(st->slowlink),
                 static_cast<u32>(static_cast<bool>(st->slcache)),
                 0u,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                 static_cast<u32>(st->host_dispatch),
                 static_cast<u32>(st->host_dispatch_only),
-#else
-                0u, 0u,
-#endif
                 1u, 1u,
                 static_cast<u32>(st->el1_direct_read));
         fprintf(f, "# R seq generation context type host_start host_end guest_eip physical "

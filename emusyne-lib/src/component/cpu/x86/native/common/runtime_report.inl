@@ -64,7 +64,6 @@ typename core<V>::native_debug_counts core<V>::native_debug() const {
 template<variants V>
 u64 core<V>::native_entry_layout_errors() const {
     u64 errors = 0;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         using J = x86_native_jit<V>;
         const auto *st = static_cast<const typename J::state *>(native_state);
@@ -89,7 +88,6 @@ u64 core<V>::native_entry_layout_errors() const {
                 }
         }
     }
-#endif
     return errors;
 }
 
@@ -213,7 +211,6 @@ native_policy_snapshot core<V>::native_policy_debug() const {
 #endif
     add("x87 note publication",
         x87_note_publication == X87::core::NOTE_NONE ? "none" : "packed");
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     add("kernel HOT view experiment", yesno(native_host_dispatch_kernel_hot));
     for (u8 bank = 0; bank < native_host_dispatch_seen_keys; ++bank) {
         char value[96];
@@ -222,7 +219,6 @@ native_policy_snapshot core<V>::native_policy_debug() const {
             static_cast<unsigned long long>(native_host_dispatch_seen_key[bank]));
         add("qualified HOT view", value);
     }
-#endif
     if (st) {
         add("compile pipeline", std::string(st->async ? "async" : "synchronous") +
             ", tiered=" + yesno(st->tiered_compilation) +
@@ -337,37 +333,23 @@ native_policy_snapshot core<V>::native_policy_debug() const {
                  static_cast<unsigned long long>(st->diagnostics.family_mask));
         add("diagnostic family mask", family_mask);
 #endif
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_GPR_PIN_CALLER)
+#if defined(__aarch64__)
         add("resident GPRs", std::to_string(PC_CI_NATIVE_GPR_PIN_CALLER_COUNT) +
                              " caller / " +
                              std::to_string(8 - PC_CI_NATIVE_GPR_PIN_CALLER_COUNT) + " callee");
 #endif
-#if   defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         const char *dispatch_shape = "hot/slow pointer aperture";
-#elif defined(PC_CI_NATIVE_HOST_DISPATCH)
-        const char *dispatch_shape = "host dispatch aperture";
-#else
-        const char *dispatch_shape = "legacy native links";
-#endif
         add("block dispatch", std::string(dispatch_shape) +
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             ", enabled=" + yesno(st->host_dispatch) +
             ", aperture-only=" + yesno(st->host_dispatch_only) +
-#endif
             ", retstack=" + yesno(st->retstack) +
             ", l1-linkcache=" + yesno(st->linkcache) +
             ", l2-linkcache=" + yesno(st->slowlink));
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && X86_JIT_GPR_PIN_CALLER
+#if defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER
         add("source boundary", "normalized deadline, direct aperture jump, separate cold epilogue");
 #endif
         add("memory path",
-#if defined(PC_CI_RAW_WINDOW) && defined(PC_CI_RAW_WINDOW_WRITES)
             "raw contiguous 4 KiB read/write apertures"
-#elif defined(PC_CI_RAW_WINDOW)
-            "raw contiguous 4 KiB read aperture, checked writes"
-#else
-            "checked memory"
-#endif
         );
         add("host acceleration",
             st->native_hypercall_plan
@@ -393,18 +375,10 @@ native_policy_snapshot core<V>::native_policy_debug() const {
             ", bank=" + bank);
         add("x87 note", note);
         add("x87 compare",
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
             "finite MIR inline; special/empty -> exact CI; expands resident-inline eligibility"
-#else
-            "exact fast helper; does not independently enable resident-inline eligibility"
-#endif
         );
         add("x87 FLDCW boundary",
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             "interior by default; relevant admission-class changes dispatch next EIP through aperture"
-#else
-            "interior cell; later x87 cells use live-control-word fallback"
-#endif
         );
         add("MMX bank",
             "block-local fixed-slot MIR cache; recovery-map publication"

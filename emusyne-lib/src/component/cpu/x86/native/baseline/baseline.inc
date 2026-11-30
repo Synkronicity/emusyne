@@ -260,7 +260,7 @@
         MIR_context_t context, state *st, size_t context_index,
         native_block &artifact, block_t &owner, const native_ci::sequence &image,
         std::string &error) {
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(__aarch64__)
         if (!context || artifact.machine_code || artifact.async_entry ||
             artifact.baseline_publication || image.bodies().empty()) {
             error = "Baseline artifact is not in a publishable state";

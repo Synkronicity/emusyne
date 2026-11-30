@@ -16,17 +16,11 @@ inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret
 
 #if defined(__aarch64__)
 #  define X86_JIT_HR_CPU "r19"
-#  if defined(PC_CI_NATIVE_GPR_PIN)
 #    define X86_JIT_HR_RET "r15"
 #    define X86_JIT_HR_PC "r20"
-#  else
-#    define X86_JIT_HR_RET "r20"
-#  endif
-#  if defined(PC_CI_NATIVE_GPR_PIN)
 #    define X86_JIT_GPR_PIN 1
 #    define X86_JIT_HR_NEXT "r15"
 #    define X86_JIT_REGPIN_COUNT 8
-#    if defined(PC_CI_NATIVE_GPR_PIN_CALLER)
 #      define X86_JIT_GPR_PIN_CALLER 1
 #      if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
 #      define X86_JIT_HR_G0 "r0"
@@ -38,7 +32,7 @@ inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret
 #      define X86_JIT_HR_G6 "r7"
 #      define X86_JIT_HR_G7 "r17"
 #      define X86_JIT_HR_FLAG5 "r21"
-#      elif PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 7
+#      else
 #      define X86_JIT_HR_G0 "r0"
 #      define X86_JIT_HR_G1 "r1"
 #      define X86_JIT_HR_G2 "r2"
@@ -48,33 +42,7 @@ inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret
 #      define X86_JIT_HR_G6 "r7"
 #      define X86_JIT_HR_G7 "r21"
 #      define X86_JIT_HR_FLAG5 "r17"
-#      elif PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 4
-#      define X86_JIT_HR_G0 "r0"
-#      define X86_JIT_HR_G1 "r1"
-#      define X86_JIT_HR_G2 "r2"
-#      define X86_JIT_HR_G3 "r3"
-#      define X86_JIT_HR_G4 "r25"
-#      define X86_JIT_HR_G5 "r26"
-#      define X86_JIT_HR_G6 "r27"
-#      define X86_JIT_HR_G7 "r28"
-#      define X86_JIT_HR_FLAG5 "r17"
-#      else
-#      error "Unsupported PC_CI_NATIVE_GPR_PIN_CALLER_COUNT"
 #      endif
-#    else
-#    define X86_JIT_HR_G0 "r21"
-#    define X86_JIT_HR_G1 "r22"
-#    define X86_JIT_HR_G2 "r23"
-#    define X86_JIT_HR_G3 "r24"
-#    define X86_JIT_HR_G4 "r25"
-#    define X86_JIT_HR_G5 "r26"
-#    define X86_JIT_HR_G6 "r27"
-#    define X86_JIT_HR_G7 "r28"
-#    endif
-#  else
-#    define X86_JIT_HR_NEXT "r21"
-#    define X86_JIT_HR_MASK "r22"
-#  endif
 #    define X86_JIT_SHARED_BOUNDARY 1
 #    if !X86_JIT_GPR_PIN
 #      define X86_JIT_HR_SOURCE "r23"
@@ -85,14 +53,10 @@ inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret
 #      define X86_JIT_HR_MASK "r22"
 #      define X86_JIT_HR_SOURCE "r23"
 #      define X86_JIT_HR_ENTRY "r24"
-#      if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 4
-#        define X86_JIT_HR_BUDGET "r21"
-#      else
 #        define X86_JIT_HR_BUDGET "r26"
-#      endif
 #    endif
 #  define X86_JIT_HAVE_NATIVE 1
-#elif defined(EMUSYNE_X64_PARA) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#else
 #  define X86_JIT_X64_PIN 1
 #  define X86_JIT_SHARED_BOUNDARY 1
 #  define X86_JIT_GPR_PIN 1
@@ -111,37 +75,16 @@ inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret
 #  define X86_JIT_HR_G7 "rdi"
 #  define X86_JIT_HR_FLAG5 "r8"
 #  define X86_JIT_HAVE_NATIVE 1
-#elif defined(__x86_64__)
-#  if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-#    define X86_JIT_SHARED_BOUNDARY 1
-#    define X86_JIT_HR_SOURCE "rsi"
-#    define X86_JIT_HR_ENTRY "rdi"
-#  else
-#    define X86_JIT_SHARED_BOUNDARY 0
-#  endif
-#  define X86_JIT_HR_CPU "rbx"
-#  define X86_JIT_HR_RET "r12"
-#  define X86_JIT_HR_NEXT "r13"
-#  define X86_JIT_HR_MASK "r14"
-#  define X86_JIT_HR_BUDGET "r15"
-#  define X86_JIT_HAVE_NATIVE 1
-#else
-#  define X86_JIT_SHARED_BOUNDARY 0
-#  define X86_JIT_HAVE_NATIVE 0
 #endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    !X86_JIT_SHARED_BOUNDARY
+#if !X86_JIT_SHARED_BOUNDARY
 #  error "HOT/SLOW shared-P dispatch requires a shared driver"
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && X86_JIT_GPR_PIN && \
-    !X86_JIT_GPR_PIN_CALLER
+#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
 #  error "HOT/SLOW shared-P dispatch requires the fixed shared-boundary entry carrier"
 #endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && X86_JIT_SHARED_BOUNDARY && \
-    ((defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER) || \
-     defined(EMUSYNE_X64_PARA))
+#if X86_JIT_SHARED_BOUNDARY && ((defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER) || defined(EMUSYNE_X64_PARA))
 #  define X86_JIT_SOURCE_BOUNDARY 1
 #else
 #  define X86_JIT_SOURCE_BOUNDARY 0
@@ -291,7 +234,7 @@ x86_jit_enter(x86_native_fn fn, void *cpu, void *entry) {
           "xmm12", "xmm13", "xmm14", "xmm15"
 #endif
           );
-#elif defined(EMUSYNE_X64_PARA)
+#else
     // SysV: every XMM and RSI/RDI are caller-saved, and nothing reserves shadow space.
     // The 128-byte red zone below RSP may hold the caller's locals.
     register u64 a0 asm("rdi") = reinterpret_cast<u64>(cpu);
@@ -341,31 +284,6 @@ x86_jit_enter(x86_native_fn fn, void *cpu, void *entry) {
         : "rax", "rcx", "rdx", "cc", "memory",
           "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
           "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
-#elif defined(__x86_64__)
-    register u64 a0 asm("rdi") = reinterpret_cast<u64>(cpu);
-    register u64 a1 asm("rsi") = reinterpret_cast<u64>(entry);
-    register x86_native_fn fr asm("r10") = fn;
-    asm volatile(
-        "push %%rbx\n\t"
-        "push %%r12\n\t"
-        "push %%r13\n\t"
-        "push %%r14\n\t"
-        "push %%r15\n\t"
-        "sub $8, %%rsp\n\t"
-        "call *%[fn]\n\t"
-        "add $8, %%rsp\n\t"
-        "pop %%r15\n\t"
-        "pop %%r14\n\t"
-        "pop %%r13\n\t"
-        "pop %%r12\n\t"
-        "pop %%rbx"
-        : "+r"(a0), "+r"(a1), [fn] "+r"(fr)
-        :
-        : "rax", "rcx", "rdx", "r8", "r9", "r11", "cc", "memory",
-          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
-          "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
-#else
-    fn(cpu, entry);
 #endif
 }
 
@@ -424,12 +342,10 @@ struct x86_mir_layout {
 #endif
     i64 rstack{}, rsp{}, rfill_rec{}, rfill_eip{};
     i64 lcache{}, slcache{}, fetchagen{}, cr3{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     i64 host_dispatch_aperture{}, host_dispatch_fallback{};
 #if defined(X86_SLOW_PROFILE)
     i64 slow_counts{};
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     i64 host_dispatch_resolver{};
     i64 host_dispatch_user_key_valid{};
     i64 dynamic_break_pending{};
@@ -442,8 +358,6 @@ struct x86_mir_layout {
     i64 host_dispatch_validation_region_handoff{};
     native_validator_layout validator;
     i64 validation_load_pc{}, validation_fault_handoff{};
-#endif
-#endif
     i64 hread{};
     i64 hwrite{};
     i64 hpara{};
@@ -454,9 +368,7 @@ struct x86_mir_layout {
     i64 boundary_source{}, boundary_entry{};
     i64 gpr_pins_live{};
 #endif
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     i64 fault_cycle_base{};
-#endif
     i64 nsm{};
     i64 ccne{}, ccfb{};
     i64 ccdl{};

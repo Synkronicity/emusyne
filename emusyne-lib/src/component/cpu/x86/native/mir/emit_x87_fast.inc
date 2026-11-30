@@ -112,28 +112,21 @@
             e.e3(MIR_OR, e.r(e.tcnt), e.r(e.tcnt), e.r(e.t2));
             if (!store) {
                 mem_read(e, seg, e.tea, size, e.oa, SK_CACHED);
-#if defined(PC_CI_NATIVE_X87_FLDCW_INLINE) && \
-    defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 if ((packed & 0xFF) == XK_FLDCW &&
                     e.st->x87precision == X87::core::NATIVE_FP32) {
                     emit_fldcw_inline(e, e.oa);
                 } else
-#endif
                 {
                     MIR_reg_t helper_result = e.t0;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                     if ((packed & 0xFF) == XK_FLDCW) helper_result = e.ores;
-#endif
                     e.call_rv3(mem_helper, e.p_x3, helper_result,
                                e.i(helper_packed), e.r(e.tcnt), e.r(e.oa));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                     if ((packed & 0xFF) == XK_FLDCW) {
                         MIR_label_t Lcontinue = e.lab();
                         e.br(MIR_BEQ, Lcontinue, e.r(helper_result), e.i(0));
                         emit_fldcw_conditional_boundary(e);
                         e.place(Lcontinue);
                     }
-#endif
                 }
                 if ((packed & 0xFF) == XK_FLDCW) {
                     e.x87_host_control_clean = false;

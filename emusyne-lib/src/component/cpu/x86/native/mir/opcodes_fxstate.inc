@@ -170,13 +170,11 @@
         } else {
             const auto cw = sse_reg(e, "fx_cw"), rc = sse_reg(e, "fx_rc"), ftw = sse_reg(e, "fx_ftw"),
                        rawmask = sse_reg(e, "fx_rawmask"), widemask = sse_reg(e, "fx_widemask");
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             const auto old_class = sse_reg(e, "fx_old_class");
             const u64 control_mask = C::NSM_FP_MASKED | (e.st->x87precision == X87::core::NATIVE_MIXED
                 ? C::NSM_FP32 | C::NSM_FP64 : 0);
             e.e2(MIR_MOV, e.r(old_class), e.m(MIR_T_U64, e.L->nsm, e.cpu));
             e.e3(MIR_AND, e.r(old_class), e.r(old_class), e.i(control_mask));
-#endif
             const auto no_validate = e.lab(); e.br(MIR_BEQ, no_validate, e.r(has_sse), e.i(0));
             e.e3(MIR_AND, e.r(e.t0), e.r(image[3]), e.i(0xffff0040u));
             e.br(MIR_BNE, rare, e.r(e.t0), e.i(0)); e.place(no_validate);
@@ -300,14 +298,10 @@
             e.e2(MIR_MOV, e.m(MIR_T_U8, e.L->fhost_control_pending, e.cpu), e.i(e.nb->snap_x87mode >= 1));
             fx_restore_mask(e, cw, widemask);
             e.x87_host_control_clean = false; e.x87_wide_compile_unknown = true; e.sse_forget();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             const auto same_class = e.lab();
             e.e3(MIR_AND, e.r(e.t0), e.r(e.gmask), e.i(control_mask));
             e.br(MIR_BEQ, same_class, e.r(old_class), e.r(e.t0));
             emit_fldcw_conditional_boundary(e); e.place(same_class);
-#else
-            e.x87_cw_dirty = true;
-#endif
         }
         e.jmp(done); e.place(rare); emit_indexed_ci_bail(e, e.nb, e.k); e.place(done);
     }

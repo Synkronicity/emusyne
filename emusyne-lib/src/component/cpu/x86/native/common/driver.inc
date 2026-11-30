@@ -51,7 +51,6 @@
         return next;
     }
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if X86_JIT_X64_PIN
     static i64 h_x64_validate_owner(void *opaque, void *, i64) {
         auto *cpu = static_cast<C *>(opaque);
@@ -77,7 +76,6 @@
         return static_cast<C *>(cpu)->rearm_cached_block_sources(
             *static_cast<typename C::decoded_block *>(owner));
     }
-#endif
     static void X86_PARA_C_ABI h_x64_x87_acquire(void *opaque) {
 #if X86_JIT_X64_PIN
         auto *cpu = static_cast<C *>(opaque);
@@ -107,8 +105,7 @@
     static void build_driver(C *c, state *st) {
         MIR_context_t mc = st->ctx;
         build_x64_flags_release(mc, st);
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    X86_JIT_GPR_PIN_CALLER && X86_JIT_FLAG_NZCV
+#if defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER && X86_JIT_FLAG_NZCV
         const auto validator_hash = make_native_span_hash(mc);
         size_t validator_bytes{};
         void *const validator = make_native_validator(mc, st->layout.validator, validator_hash,
@@ -144,7 +141,7 @@
         record_profile_driver(st, validator_region_hash.entry, validator_region_hash.bytes,
                               {{0, PM_DRIVER_HASH, 0}});
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && X86_JIT_SHARED_BOUNDARY
+#if X86_JIT_SHARED_BOUNDARY
         if (st->host_dispatch) {
             c->native_host_dispatch_validation_handoff = validator;
             c->native_host_dispatch_validation_many_handoff = validator_many;
@@ -281,7 +278,6 @@
 #if X86_JIT_SHARED_BOUNDARY
         MIR_label_t Lcall = MIR_new_label(mc), Lcall_published = MIR_new_label(mc);
         MIR_label_t Lscheduled_exit = MIR_new_label(mc);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         MIR_label_t Lhost_fallback = MIR_new_label(mc);
         MIR_label_t Lowner_ci = MIR_new_label(mc);
         MIR_label_t Lowner_validate = MIR_new_label(mc);
@@ -290,11 +286,8 @@
         MIR_label_t Lcall_reload = MIR_new_label(mc);
         MIR_label_t Lcompile_exit = MIR_new_label(mc);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         MIR_label_t Lfldcw_boundary = MIR_new_label(mc);
         MIR_label_t Lhost_dispatch = MIR_new_label(mc);
-#endif
-#endif
 #endif
         const auto AP = [&](MIR_insn_t in) {
 #if X86_JIT_X64_PIN
@@ -304,9 +297,6 @@
                     st->layout.host_dispatch_guard_handoff, st->layout.host_dispatch_validation_handoff,
                     st->layout.host_dispatch_validation_many_handoff, st->layout.host_dispatch_validation_region_handoff,
                     st->layout.host_dispatch_dynamic_boundary, st->layout.host_dispatch_forced_boundary
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_COMPANION)
-                    , st->layout.host_dispatch_ci_thunk
-#endif
                 };
                 for (u32 n = 0; n < std::size(offsets); ++n) if (in->ops[0].u.mem.disp == offsets[n]) {
                     auto *slot = &st->x64_driver_labels[n];
@@ -388,24 +378,15 @@
         PM(PM_DRIVER_ENTRY);
 #endif
         AP(MIR_new_insn(mc, MIR_MOV, R(gcpu), R(arg)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && X86_JIT_SHARED_BOUNDARY
+#if X86_JIT_SHARED_BOUNDARY
         if (st->host_dispatch) {
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                                                                   Lhost_fallback
-#else
-                                                                  Lcall
-#endif
                                                                   )));
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                                            st->layout.host_dispatch_resolver, gcpu, 0, 1),
-#else
-                                           st->layout.host_dispatch_fallback, gcpu, 0, 1),
-#endif
                             R(t)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc, Lowner_ci)));
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
@@ -439,7 +420,6 @@
                                            gcpu, 0, 1),
                             R(t)));
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc, Lfldcw_boundary)));
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
@@ -452,8 +432,6 @@
                                            st->layout.host_dispatch_forced_boundary,
                                            gcpu, 0, 1),
                             R(t)));
-#endif
-#endif
         }
 #endif
 #if X86_JIT_PC_RESIDENT
@@ -558,9 +536,7 @@
         AP(MIR_new_insn(mc, MIR_MOV, R(t4),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (!st->host_dispatch_only) {
-#endif
         native_block probe{};
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RETSTACK);
@@ -930,22 +906,15 @@
 #endif
             }
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         }
         if (st->host_dispatch) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(Lhost_dispatch);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
             PM(PM_DRIVER_HOST_DISPATCH);
 #endif
             AP(MIR_new_insn(mc, MIR_MOV, R(t2),
                             MIR_new_mem_op(mc, MIR_T_I64,
                                            st->layout.host_dispatch_aperture, gcpu, 0, 1)));
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lcall), R(t2),
-                            MIR_new_int_op(mc, 0)));
-#endif
 #if X86_JIT_PC_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV, R(t4), R(gpc)));
 #else
@@ -959,7 +928,6 @@
             AP(MIR_new_insn(mc, MIR_MOV, R(t5),
                             MIR_new_mem_op(mc, MIR_T_I64, 0, t2, t4, sizeof(void *))));
             AP(MIR_new_insn(mc, MIR_JMPI, R(t5)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(Lfldcw_boundary);
             AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
                             MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
@@ -967,10 +935,7 @@
             AP(MIR_new_insn(mc, MIR_BGE, MIR_new_label_op(mc, Lscheduled_exit), R(gbudget),
                             MIR_new_int_op(mc, 0)));
             AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lhost_dispatch)));
-#endif
         }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lcall)));
         AP(Lhost_fallback);
 #if X86_JIT_X64_PIN
@@ -1159,8 +1124,7 @@
 #endif
         publish_boundary_cycles();
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lret)));
-#endif
-#if X86_JIT_X64_PIN && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_JIT_X64_PIN
         AP(Lcompile_exit);
         AP(MIR_new_insn(mc, MIR_MOV, R(t),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
@@ -1236,7 +1200,7 @@
                         MIR_new_int_op(mc, reinterpret_cast<i64>(&h_burst_step))));
         AP(MIR_new_call_insn(mc, 4, MIR_new_ref_op(mc, pstep), R(tfn), R(t), R(gcpu)));
 #endif
-#if X86_JIT_X64_PIN && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_JIT_X64_PIN
         AP(Lcall_reload);
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)

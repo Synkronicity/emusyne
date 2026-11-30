@@ -329,7 +329,7 @@ class projected_memory {
         mapped_.push_back(address);
     }
 public:
-#if defined(PC_CI_ONE_WINDOW) && defined(PC_PARA_VIEWS)
+#if defined(PC_PARA_VIEWS)
     uint8_t *base() const { return slot_->base + X86::host_mmu_para_view_offset(bytes_, 0); }
 #else
     uint8_t *base() const { return slot_->base; }
@@ -353,7 +353,7 @@ public:
         if (!slot_) fail("projection pool exhausted");
         host_ = block(bytes);
         bytes_ = bytes;
-#if defined(PC_CI_ONE_WINDOW) && defined(PC_PARA_VIEWS)
+#if defined(PC_PARA_VIEWS)
         (void)views;
 #else
         for (unsigned v = 0; v < views; ++v) map(uint64_t{v} * bytes);

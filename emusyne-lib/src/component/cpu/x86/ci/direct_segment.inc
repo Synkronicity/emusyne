@@ -251,7 +251,6 @@ X86_PRESERVE_NONE void core<V>::cached_segment(core *cpu, decoded_cell *cell) {
 template<variants V>
 template<u16 Code, bool Osize32, bool Memory, u8 Subop>
 typename core<V>::cached_insfunc core<V>::select_direct_segment(decoded_cell_build &cell) {
-#if defined(PC_CI_RAW_ONLY)
     constexpr bool push = Code == 0x06 || Code == 0x0E || Code == 0x16 || Code == 0x1E ||
                           Code == 0x1A0 || Code == 0x1A8;
     constexpr bool pop = Code == 0x07 || Code == 0x17 || Code == 0x1F ||
@@ -264,7 +263,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_segment(decoded_cell_bui
                                       push || write ? 1u << seg : 0, push || pop ? NSM_SS32 : 0))
             return &core::template cached_segment<Code, Osize32, Memory, Subop, 1>;
     }
-#endif
     return &core::template cached_segment<Code, Osize32, Memory, Subop, 0>;
 }
 

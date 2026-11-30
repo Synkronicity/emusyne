@@ -364,23 +364,13 @@ struct core {
             profile_increment<&profile_state::host_control_updates>();
 #endif
         }
-#elif defined(__x86_64__) || defined(__i386__)
+#else
         u32 mxcsr;
         asm volatile("stmxcsr %0" : "=m"(mxcsr));
         const u32 desired = (mxcsr & ~((3u << 13) | (1u << 15) | (1u << 6))) |
                             (rounding << 13);
         if (mxcsr != desired) {
             asm volatile("ldmxcsr %0" : : "m"(desired));
-#if defined(PC_CI_RUNTIME_PROFILES)
-            profile_increment<&profile_state::host_control_updates>();
-#endif
-        }
-#else
-        static constexpr i32 native_rounding[4] = {
-            FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO,
-        };
-        if (std::fegetround() != native_rounding[rounding]) {
-            std::fesetround(native_rounding[rounding]);
 #if defined(PC_CI_RUNTIME_PROFILES)
             profile_increment<&profile_state::host_control_updates>();
 #endif
@@ -418,10 +408,8 @@ struct core {
         u8 applied;
 #if defined(__aarch64__)
         u64 ambient{};
-#elif defined(__x86_64__) || defined(__i386__)
-        u32 ambient{};
 #else
-        std::fenv_t ambient{};
+        u32 ambient{};
 #endif
         scoped_reconstruction_control(core &c, bool needed)
             : fpu(c), active(needed && c.host_fpu_enabled), valid(c.host_control_valid),
@@ -429,10 +417,8 @@ struct core {
             if (!active) return;
 #if defined(__aarch64__)
             asm volatile("mrs %0, fpcr" : "=r"(ambient) : : "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-            asm volatile("stmxcsr %0" : "=m"(ambient) : : "memory");
 #else
-            std::fegetenv(&ambient);
+            asm volatile("stmxcsr %0" : "=m"(ambient) : : "memory");
 #endif
             fpu.apply_host_control();
         }
@@ -444,10 +430,8 @@ struct core {
             fpu.host_rounding_applied = applied;
 #if defined(__aarch64__)
             asm volatile("msr fpcr, %0" : : "r"(ambient) : "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-            asm volatile("ldmxcsr %0" : : "m"(ambient) : "memory");
 #else
-            std::fesetenv(&ambient);
+            asm volatile("ldmxcsr %0" : : "m"(ambient) : "memory");
 #endif
         }
         scoped_reconstruction_control(const scoped_reconstruction_control &) = delete;

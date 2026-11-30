@@ -348,9 +348,7 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
         const bool restore_sse_state = traits::isa_sse && (cpu->regs.CR4 & (1u << 9));
         const u32 new_mxcsr = restore_sse_state ? get32(24) : cpu->mxcsr;
         if (restore_sse_state && (new_mxcsr & ~0x0000FFBFu)) access.fault(13);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         const u64 old_control_class = cpu->native_x87_control_admission_class(cpu->native_state_mask);
-#endif
         cpu->fpu.set_cw(get16(0)); cpu->fpu.set_status(get16(2)); cpu->fpu.opcode = get16(6);
         cpu->fpu.ins_off = get32(8); cpu->fpu.ins_sel = get16(12); cpu->fpu.data_off = get32(16); cpu->fpu.data_sel = get16(20);
         if (cpu->fpu.mode == 2) cpu->fpu.ensure_host_control();
@@ -373,12 +371,10 @@ template<variants V> template<i32 FixedOpcode2, typename core<V>::rm_form Form, 
             for (u32 i = 0; i < 8; i++) for (u32 n = 0; n < 4; n++) cpu->xmm[i].lane[n] = get32(160 + i * 16 + n * 4);
         }
         cpu->native_mask_refresh();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (old_control_class != cpu->native_x87_control_admission_class(cpu->native_state_mask)) {
             access.prepare();
             cpu->virtual_end() = true;
         }
-#endif
         access.charge(20);
         return true;
     }

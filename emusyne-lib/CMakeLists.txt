@@ -1159,35 +1159,17 @@ if(EMUSYNE_PC_FETCH_A_PROFILE)
     target_compile_definitions(emusyne-lib PUBLIC PC_FETCH_A_PROFILE=1)
 endif()
 
-if(EMUSYNE_PC_NATIVE_HOST_DISPATCH)
-    # Public because the PC host-MMU backend and the templated x86 core share the callback/base
-    # contract. The selected backend is active for machine lifetime; there is no environment toggle.
-    target_compile_definitions(emusyne-lib PUBLIC PC_CI_NATIVE_HOST_DISPATCH=1)
-endif()
-
-
-# Decoded CI blocks are owning execution objects, not replaceable lookup-cache entries. Native
-# artifacts borrow their cells and recovery maps, so every build keeps owners stable until
-# architectural invalidation. This is a lifecycle contract rather than an optional aperture arm.
-target_compile_definitions(emusyne-lib PUBLIC PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER=1)
-
-if(EMUSYNE_PC_NATIVE_HOST_DISPATCH_HOT_SLOW)
-    if(NOT EMUSYNE_PC_NATIVE_HOST_DISPATCH)
-        message(FATAL_ERROR
-                "EMUSYNE_PC_NATIVE_HOST_DISPATCH_HOT_SLOW requires host dispatch")
-    endif()
-    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND
-       NOT (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang") AND
-       NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
-            CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
-        message(FATAL_ERROR "HOT/SLOW needs the AArch64 or x86-64 (Windows/Linux) shared driver")
-    endif()
-    # Bank 0 is the only per-EIP populated target aperture. A process-wide bank-1 address range
-    # aliases one resolver page on demand and is never published or invalidated per target. It is
-    # the dispatch of the CPUs with a native tier (the Pentium and later); the PC backend treats
-    # both ranges as mandatory for such a machine's lifetime, and builds neither for an earlier
-    # CPU, whose cached-interpreter blocks link directly.
-    target_compile_definitions(emusyne-lib PUBLIC PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW=1)
+# The x86 core dispatches through host-MMU-mapped apertures (one hot target aperture and one shared
+# slow resolver aperture) and reads guest memory through host-MMU windows. Both need a host backend:
+# AArch64, or x86-64 Windows or Linux with the para recompiler.
+emusyne_core_selected(EMUSYNE_X86_CORES pc xbox)
+if(EMUSYNE_X86_CORES AND
+   NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND
+   NOT (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang") AND
+   NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+        CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+    message(FATAL_ERROR "The PC and Xbox cores need an AArch64 host, or an x86-64 Windows or Linux host built "
+                        "with Clang; leave pc and xbox out of EMUSYNE_CORES on this host")
 endif()
 
 if(EMUSYNE_PC_P5_P6_TIMING_EXPERIMENT)
@@ -1227,35 +1209,12 @@ if(EMUSYNE_PC_NATIVE_RAW_BLOCK_BASE)
                  COMPILE_DEFINITIONS PC_CI_NATIVE_RAW_BLOCK_BASE=1)
 endif()
 
-# The cached interpreter and native tier share one ordinary-memory backend: fault-driven contiguous
-# read/write apertures backed by the host MMU. The software-DTLB implementation remains only in
-# exact reflection/cold metadata code; it is no longer a selectable execution mode.
-target_compile_definitions(emusyne-lib PUBLIC
-    PC_CI_RAW_WINDOW=1
-    PC_CI_RAW_WINDOW_WRITES=1
-    PC_CI_RAW_ONLY=1
-    PC_CI_HOST_MMU_SOLE_TRANSLATION=1)
-
 if(EMUSYNE_PC_NATIVE_X87_D9_SIMPLE_CONST_INLINE)
     # True residency rung: exact 1.0/0.0 constants become typed MIR pushes and avoid both the
     # generic C bridge and its x87 spill/rebuild seam. Other RC-sensitive constants stay C.
     set_property(SOURCE src/component/cpu/x86/x86.cpp APPEND PROPERTY
                  COMPILE_DEFINITIONS PC_CI_NATIVE_X87_D9_SIMPLE_CONST_INLINE=1)
 endif()
-
-# Forced-FP32 FLDCW keeps the established interior/conditional-boundary shape while updating its
-# sole relevant admission bit directly in MIR.  The matched low-power sync pair was neutral
-# (232.118 vs 232.280 eq-MHz) and removes 2.20 million helper entries per gameplay window.
-# Mixed/FP64 policies retain the exact helper inside the emitter.
-set_property(SOURCE src/component/cpu/x86/x86.cpp APPEND PROPERTY
-             COMPILE_DEFINITIONS PC_CI_NATIVE_X87_FLDCW_INLINE=1)
-
-# The corrected helper census found 40.6 million FCOM/FCOMP helper entries in 1,200 settled
-# gameplay frames.  The exact sync A/B improved 406.403 -> 414.200 eq-MHz with matching guest,
-# VGA, and Glide fingerprints, so native finite compares are now part of the AArch64 JIT contract.
-# Exceptional/empty operands still branch to the exact CI before changing architectural state.
-set_property(SOURCE src/component/cpu/x86/x86.cpp APPEND PROPERTY
-             COMPILE_DEFINITIONS PC_CI_NATIVE_X87_COMPARE_INLINE=1)
 
 if(EMUSYNE_PC_CODE_WRITE_PROFILE)
     # Diagnostic-only and deliberately compile-time: this adds counters to every decoded-code-page

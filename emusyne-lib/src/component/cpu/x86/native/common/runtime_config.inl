@@ -1,4 +1,3 @@
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 void core<V>::native_host_dispatch_init() requires(hot_slow) {
 #if X86_JIT_HAVE_NATIVE
@@ -33,10 +32,8 @@ void core<V>::native_host_dispatch_destroy() requires(hot_slow) {
     auto mc = static_cast<MIR_context_t>(native_host_dispatch_landing_context);
     if (!mc) return;
     native_host_dispatch_aperture = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if defined(PC_CI_RUNTIME_PROFILES)
     note_aperture_profile();
-#endif
 #endif
     native_host_dispatch_context_aperture = nullptr;
     native_host_dispatch_slow_aperture = nullptr;
@@ -82,7 +79,6 @@ bool core<V>::native_host_dispatch_prefix_owner_is_direct(u32 eip, bool require_
 #endif
     }
 }
-#endif
 
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
 template<variants V>
@@ -342,7 +338,6 @@ void core<V>::native_bring_up() {
         st->para_enabled = execution_options.para;
         st->para_segmented = execution_options.para_segmented;
         if (const char *value = test_env("PC_CI_PARA")) st->para_enabled = std::strcmp(value, "1") == 0;
-#if defined(EMUSYNE_X64_PARA)
         const char *const fp_errors_off = test_env("PARA_FP_ERRORS");
         st->real_ts = st->para_enabled && !(fp_errors_off && !std::strcmp(fp_errors_off, "0"));
         if (const char *const off = test_env("PARA_REAL_TS"); off && !std::strcmp(off, "0")) st->real_ts = false; // TEMP A/B
@@ -352,7 +347,6 @@ void core<V>::native_bring_up() {
         st->real_ts_check = st->real_ts && test_env("PARA_REAL_TS_CHECK");
         native_real_ts = st->real_ts;
         native_sync_ts();
-#endif
         if (const char *value = test_env("PC_CI_PARA_DEVICE")) st->para_device = std::strcmp(value, "0") != 0;
         if (st->para_recipes.empty()) {
             typename J::reconstruction_recipe recipe{};
@@ -428,26 +422,17 @@ void core<V>::native_bring_up() {
 #endif
         st->el1_direct_read = native_el1_direct_read_want;
         native_fault_ucontext = st->fault_ucontext = true;
-#if defined(__aarch64__) || defined(EMUSYNE_X64_PARA)
         native_fault_site_meta = st->fault_site_meta = true;
         native_fault_flag_pin = st->fault_flag_pin = true;
-#else
-        native_fault_site_meta = st->fault_site_meta = false;
-        native_fault_flag_pin = st->fault_flag_pin = false;
-#endif
         native_fault_flag_nzcv = st->fault_flag_nzcv =
             X86_JIT_FLAG_NZCV && st->fault_flag_pin;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         st->host_dispatch = true;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         st->host_dispatch_only = true;
-#endif
         if (st->host_dispatch_only) {
             st->retstack = false;
             st->linkcache = false;
             st->sl_refill = false;
         }
-#endif
         if (st->linkcache && !st->lcache) {
             st->lcache = J::state::allocate_link_cache(st->lc_entries);
             native_link_cache = st->lcache.get();
@@ -455,10 +440,8 @@ void core<V>::native_bring_up() {
             native_link_cache = nullptr;
         }
         bool need_slow_directory = st->slowlink && st->linkcache;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         need_slow_directory = need_slow_directory ||
                               (st->slowlink && st->host_dispatch_only);
-#endif
         if (need_slow_directory)
             st->slcache = J::state::allocate_link_cache(st->sl_entries);
         native_slow_link_cache = st->slcache.get();
@@ -508,7 +491,6 @@ void core<V>::native_bring_up() {
     }
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 void core<V>::native_host_dispatch_backend_ready() requires(hot_slow) {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
@@ -526,7 +508,6 @@ void core<V>::native_host_dispatch_backend_ready() requires(hot_slow) {
 #endif
     }
 }
-#endif
 
 template<variants V>
 void core<V>::native_destroy() {
@@ -563,7 +544,6 @@ void core<V>::native_destroy() {
 #if defined(PC_CI_RUNTIME_PROFILES)
         J2::dump_profile_map(st);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (st->host_dispatch) {
 #if defined(PC_CI_RUNTIME_PROFILES)
             if (st->stats) {
@@ -581,21 +561,14 @@ void core<V>::native_destroy() {
                             static_cast<unsigned long long>(native_host_dispatch_seen_key[n]),
                             static_cast<unsigned long long>(native_host_dispatch_seen_count[n]));
                 fputc('\n', stderr);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 fprintf(stderr,
                         "[x86-host-dispatch-ci-owner] fills=%llu direct-handoffs=%llu\n",
                         static_cast<unsigned long long>(st->host_dispatch_ci_owner_fills),
                         static_cast<unsigned long long>(st->host_dispatch_ci_handoffs));
-#endif
             }
 #endif
             if (host_dispatch_reset) host_dispatch_reset(bus_ptr);
         }
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        native_host_dispatch_fallback = nullptr;
-        native_host_dispatch_aperture = nullptr;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         native_host_dispatch_resolver = nullptr;
         native_host_dispatch_dynamic_boundary = nullptr;
         native_host_dispatch_forced_boundary = nullptr;
@@ -607,8 +580,6 @@ void core<V>::native_destroy() {
         std::fill(std::begin(native_validation_load_pc), std::end(native_validation_load_pc), 0);
         native_validation_fault_handoff = nullptr;
         native_dispatch_validation_owner = nullptr;
-#endif
-#endif
         native_state = nullptr;
 #if defined(PC_CI_RUNTIME_PROFILES)
         native_stats_log = false;
@@ -649,11 +620,7 @@ void core<V>::native_destroy() {
                 (unsigned long long)st->para_device_promote_rejects,
                 (unsigned long long)st->para_cs_pinned, (unsigned long long)st->para_cs_pin_rejects,
                 (unsigned long long)st->para_cs_pin_retired, cs_pin, cs_pin_generation,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 static_cast<unsigned long long>(para_region_fallbacks));
-#else
-                0ull);
-#endif
             for (const auto &s : st->para_cs_shapes)
                 fprintf(stderr, "[x86-para]   CS %04x base=%08x limit=%08x mode=%02x: %llu compiles\n",
                     s.sel, s.base, s.limit, u32(s.mode), (unsigned long long)s.compiles);
@@ -755,13 +722,7 @@ void core<V>::native_reset() {
         native_code_write_ci_resume_pending = false;
         native_memory_reflect_ci_resume_pending = false;
         native_code_write_ci_resume_exit_after_retry = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (st->host_dispatch && host_dispatch_reset) host_dispatch_reset(bus_ptr);
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        native_host_dispatch_fallback = nullptr;
-        native_host_dispatch_aperture = nullptr;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         native_host_dispatch_resolver = nullptr;
         native_host_dispatch_dynamic_boundary = nullptr;
         native_host_dispatch_forced_boundary = nullptr;
@@ -773,16 +734,12 @@ void core<V>::native_reset() {
         std::fill(std::begin(native_validation_load_pc), std::end(native_validation_load_pc), 0);
         native_validation_fault_handoff = nullptr;
         native_dispatch_validation_owner = nullptr;
-#endif
         native_host_dispatch_state_key = ~0ull;
         native_host_dispatch_user_key_valid = false;
         native_cs_limit_pin = 0xFFFF'FFFFu;
         native_cs_pin_generation = 0;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if defined(PC_CI_RUNTIME_PROFILES)
         note_aperture_profile();
-#endif
-#endif
 #endif
         J::drain(st);
 #if defined(EMUSYNE_X64_PARA)
@@ -862,7 +819,6 @@ template<variants V>
 void core<V>::native_reattach_decoded() {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         if (!native_state) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         for (const auto &[key, block] : persistent_current) {
             if (!block || !block->valid) continue;
             if (!code_page_version) continue;
@@ -872,11 +828,6 @@ void core<V>::native_reattach_decoded() {
             if (!current) continue;
             native_attach(*block);
         }
-#else
-        for_each_retained_decoded([this](decoded_block &block) {
-            if (block.valid) native_attach(block);
-        });
-#endif
     }
 }
 
@@ -886,9 +837,7 @@ void core<V>::native_restart_catalog() {
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st || st->catalog_path.empty() || !code_page_version) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (!native_host_dispatch_backend_available()) return;
-#endif
         J::catalog_load(st);
         J::catalog_start(this, st);
     }
@@ -901,24 +850,12 @@ bool core<V>::native_prepare_compiler_layout() {
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st) return false;
         if (st->layout_ready) return true;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (st->host_dispatch && !native_host_dispatch_backend_available()) {
             fprintf(stderr,
                     "[x86-native] fatal: HOT/SLOW driver construction requires "
                     "the complete always-on host-MMU aperture backend\n");
             std::abort();
         }
-#else
-        if (st->host_dispatch &&
-            (!host_dispatch_publish || !native_host_dispatch_context_aperture)) {
-            fprintf(stderr,
-                    "[x86-native] fatal: PC_CI_NATIVE_HOST_DISPATCH requires "
-                    "the process host-MMU/context aperture\n");
-            std::abort();
-        }
-#endif
-#endif
         J::install_native_pointers(this);
         st->layout = J::make_layout(this);
         st->continuation_target_offset = static_cast<u64>(

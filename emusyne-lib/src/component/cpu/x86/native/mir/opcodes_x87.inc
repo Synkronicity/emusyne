@@ -24,12 +24,10 @@
         XI_FABS, // D9 E1
         XI_FSQRT, // D9 FA
         XI_FRNDINT, // D9 FC
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
         XI_CMP_M32, // D8 /2,/3 m32: FCOM/FCOMP
         XI_CMP_M64, // DC /2,/3 m64: FCOM/FCOMP
         XI_CMP_REG, // D8/DC /2,/3 ST(i): FCOM/FCOMP
         XI_FCOMPP, // DE D9: compare ST0/ST1 and pop twice
-#endif
 #ifdef PC_CI_NATIVE_X87_D9_SIMPLE_CONST_INLINE
         XI_FLD1, // D9 E8
         XI_FLDZ, // D9 EE
@@ -55,19 +53,15 @@
             if (op == 0xD8 && arith) return XI_ARITH_M32;
             if (op == 0xDC && arith) return XI_ARITH_M64;
             if (op == 0xDA && arith) return XI_ARITH_I32;
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
             if (op == 0xD8 && (rf == X87::OP_cmp || rf == X87::OP_cmpp)) return XI_CMP_M32;
             if (op == 0xDC && (rf == X87::OP_cmp || rf == X87::OP_cmpp)) return XI_CMP_M64;
-#endif
             return XI_NONE;
         }
         if (op == 0xD8 && arith) return XI_ARITH_REG;
         if ((op == 0xDC || op == 0xDE) && arith) return XI_ARITH_STI;
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
         if ((op == 0xD8 || op == 0xDC) &&
             (rf == X87::OP_cmp || rf == X87::OP_cmpp)) return XI_CMP_REG;
         if (op == 0xDE && m == 0xD9) return XI_FCOMPP;
-#endif
         if (op == 0xD9 && rf == 0) return XI_FLD_ST;
         if (op == 0xD9 && rf == 1) return XI_FXCH;
         if (op == 0xD9 && m == 0xE0) return XI_FCHS;
@@ -225,7 +219,6 @@
             e.x87_res_count++;
             return true;
         };
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
         const auto ensure_nonspecial = [&](u32 k) {
             MIR_label_t Lok = e.lab();
             tag_addr(k, e.t3);
@@ -235,7 +228,6 @@
             emit_x87_ci_bail(e, nb);
             e.place(Lok);
         };
-#endif
         const auto note = [&](bool mem) {
             e.x87_last_opc = static_cast<u16>(e.X87_NOTE_PRESENT | ((c.opcode & 7u) << 8) | m);
             e.x87_last_eip = e.offs[e.k];
@@ -303,9 +295,7 @@
 #endif
                 break;
             case XI_FXCH: case XI_ARITH_REG: case XI_ARITH_STI:
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
             case XI_CMP_REG: case XI_FCOMPP:
-#endif
                 if (!ensure_read(ki)) return false;
                 [[fallthrough]];
             default:
@@ -909,7 +899,6 @@
                 c1_clear();
                 return true;
             }
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
             case XI_CMP_M32: case XI_CMP_M64: case XI_CMP_REG: case XI_FCOMPP: {
                 // x87 condition codes are C3=equality, C0=less-than, C2=unordered, C1=0.
                 const bool mem32 = kind == XI_CMP_M32;
@@ -990,7 +979,6 @@
                 e.xu -= static_cast<i32>(pops);
                 return true;
             }
-#endif
             case XI_ARITH_M32: case XI_ARITH_M64: case XI_ARITH_I32:
             case XI_ARITH_REG: case XI_ARITH_STI: {
                 //   M32/REG: st0 <- arith(rf, a=st0, b=operand)

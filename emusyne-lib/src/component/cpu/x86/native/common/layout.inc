@@ -130,13 +130,11 @@
         L.lcache = off(&c->native_link_cache);
         L.slcache = off(&c->native_slow_link_cache);
         L.fetchagen = off(&c->fetch_a_link_epoch);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         L.host_dispatch_aperture = off(&c->native_host_dispatch_aperture);
 #if defined(X86_SLOW_PROFILE)
         L.slow_counts = off(&c->slow_counts);
 #endif
         L.host_dispatch_fallback = off(&c->native_host_dispatch_fallback);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         L.host_dispatch_resolver = off(&c->native_host_dispatch_resolver);
         L.host_dispatch_user_key_valid = off(&c->native_host_dispatch_user_key_valid);
         L.dynamic_break_pending = off(&c->dynamic_break_pending);
@@ -192,15 +190,9 @@
         vl.suffix_invalid = offsetof(VP, suffix_invalid);
         vl.record_rearm = offsetof(VP, rearm);
         vl.pc_resident = X86_JIT_PC_RESIDENT;
-#endif
-#endif
         L.cr3 = off(&c->regs.CR3);
         L.hread = off(&c->host_mmu_window);
-#if defined(PC_CI_ONE_WINDOW)
         L.hwrite = L.hread;
-#else
-        L.hwrite = off(&c->host_mmu_write_window);
-#endif
         L.hpara = off(&c->host_mmu_para_window);
         L.hflags = off(&c->host_mmu_mapping_flags);
         L.hperm = off(&c->host_mmu_permissions);
@@ -217,9 +209,7 @@
 #endif
         L.gpr_pins_live = off(&c->native_gpr_pins_live);
 #endif
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
         L.fault_cycle_base = off(&c->native_fault_cycle_base);
-#endif
         L.nsm = off(&c->native_state_mask);
         L.ccne = off(&c->cached_chain_next_event);
         L.ccfb = off(&c->cached_chain_fallback_deadline);

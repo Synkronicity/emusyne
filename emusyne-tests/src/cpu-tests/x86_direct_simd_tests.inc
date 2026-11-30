@@ -116,9 +116,7 @@
                     }
                 }
                 std::array<u8,sizeof(cpu.d)> saved{}; memcpy(saved.data(), &cpu.d, sizeof(cpu.d));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 const u64 old_control_class = cpu.native_x87_control_admission_class(cpu.native_state_mask);
-#endif
                 // direct_system_execute runs each owner on its own scheduler clock (seeded from
                 // cycles): what an owner charged is that clock's advance.
                 const u64 reference_before = reference.cycles, current_before = cpu.cycles;
@@ -144,7 +142,6 @@
                     ok &= unchanged;
                 }
                 bool control_exit = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 control_exit = !new_fault && !stepped && op == 0xAE && (shape & 7) == 1 &&
                     old_control_class != cpu.native_x87_control_admission_class(cpu.native_state_mask);
                 if (control_exit) {
@@ -154,7 +151,6 @@
                         (unsigned long long)reference_master, build.modeled_cycles);
                     ok &= boundary_ok;
                 }
-#endif
                 // FXRSTOR changing its admission class deliberately publishes an
                 // exact prefix and exits. Assert that boundary separately above.
                 // MASKMOVQ intentionally preflights selected bytes; it is not a

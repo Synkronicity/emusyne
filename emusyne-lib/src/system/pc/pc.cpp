@@ -610,7 +610,6 @@ void core::set_host_mmu(bool enabled, bool internal_teardown) {
                              return static_cast<core *>(ptr)->host_mmu_prepare_alias(
                                  linear, physical, write);
                          }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                          , [](void *, u8 bank, u32 linear, u32 physical,
                               void *entry, void *fallback, void *validation,
                               u32 byte_span, u32 *owner_version, u8 *owner_rearm,
@@ -633,7 +632,6 @@ void core::set_host_mmu(bool enabled, bool internal_teardown) {
                          },
                          [](void *) { X86::host_mmu::host_dispatch_invalidate_all(); },
                          [](void *) { X86::host_mmu::host_dispatch_reset(); }
-#endif
                          , [](void *) { X86::host_mmu::flush_all(); });
         cpu.visit([](auto &selected) {
             selected.host_mmu_table_refs = X86::host_mmu::page_table_refs();
@@ -650,9 +648,7 @@ void core::set_host_mmu(bool enabled, bool internal_teardown) {
     cpu.set_host_mmu(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                      nullptr, nullptr, nullptr,
                      nullptr, nullptr, nullptr
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                      , nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
-#endif
                      );
     cpu.visit([](auto &selected) {
         selected.host_mmu_table_refs = nullptr;
@@ -687,7 +683,7 @@ bool core::host_mmu_fault(u32 linear, bool write, const u64 *host_gprs, u64 host
 core::el1_read_page_result core::el1_native_read_fault(
     u32 linear, bool write, const u64 *host_gprs, u64 host_pc, const u64 *host_vregs) {
     el1_read_page_result out{};
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     cpu.visit([host_gprs, host_pc, linear, write, host_vregs](auto &selected_cpu) {
         selected_cpu.host_mmu_fault_publish_pins(host_gprs, host_pc, linear, write, host_vregs);
     });
@@ -714,7 +710,7 @@ core::el1_read_page_result core::el1_native_read_fault(
 }
 
 void core::el1_native_read_resume() {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     cpu.visit([](auto &selected_cpu) { selected_cpu.host_mmu_fault_resume_pins(); });
 #endif
 }

@@ -1,6 +1,5 @@
     template<typename F>
     static void for_each_decoded_owner(C &cpu, native_family &family, F &&fn) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         const u64 key = C::persistent_block_key(
             family.key.physical_start, family.compiled_linear, family.key.mode, 0);
         auto [first, last] = cpu.persistent_index.equal_range(key);
@@ -8,14 +7,8 @@
             block_t &decoded = *it->second;
             if (decoded.valid && decoded.native_family == &family) fn(decoded);
         }
-#else
-        cpu.for_each_retained_decoded([&](block_t &decoded) {
-            if (decoded.valid && decoded.native_family == &family) fn(decoded);
-        });
-#endif
     }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static constexpr u64 host_dispatch_volatile_mask = C::NSM_DISPATCH_VOLATILE;
     struct host_dispatch_prefix {
         typename C::decoded_block *owner{};
@@ -81,7 +74,7 @@
         };
         void *entry = _MIR_publish_thunk(
             mc, reinterpret_cast<const u8 *>(code), sizeof(code));
-#elif defined(__x86_64__)
+#else
         // jmp *disp32(%rbx)
 #if X86_JIT_X64_PIN
         u8 code[] = {0x41, 0xff, 0xa7, 0, 0, 0, 0};
@@ -93,15 +86,13 @@
         memcpy(code + 2, &off, sizeof(off));
 #endif
         void *entry = _MIR_publish_thunk(mc, code, sizeof(code));
-#else
-        return nullptr;
 #endif
         if (!entry) return nullptr;
         initialize_dispatch_prefix(mc, entry, owner, ci);
         return entry;
     }
 
-#if X86_JIT_X64_PIN && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_JIT_X64_PIN
     static void retarget_dispatch_entries(typename C::decoded_block &owner, void *entry,
                                          i32 bank = -1, void *expected_entry = nullptr) {
         for (auto *proof = owner.host_dispatch_validations.first; proof; proof = proof->next) {
@@ -153,7 +144,7 @@
         };
         void *entry = _MIR_publish_thunk(
             mc, reinterpret_cast<const u8 *>(code), sizeof(code));
-#elif defined(__x86_64__)
+#else
         // lea P(%rip),%rdi
 #if X86_JIT_X64_PIN
         u8 code[] = {0x4c, 0x8d, 0x35, 0xf9, 0xff, 0xff, 0xff,
@@ -167,8 +158,6 @@
         memcpy(code + 9, &off, sizeof(off));
 #endif
         void *entry = _MIR_publish_thunk(mc, code, sizeof(code));
-#else
-        return nullptr;
 #endif
         if (!entry) return nullptr;
         initialize_dispatch_prefix(mc, entry, owner, ci);
@@ -210,7 +199,7 @@
             0xd61f0120u,
         };
         void *entry = publish_or_update(reinterpret_cast<const u8 *>(code), sizeof(code));
-#elif defined(__x86_64__)
+#else
 #if X86_JIT_X64_PIN
         u8 code[] = {0x4c, 0x8d, 0x35, 0xf9, 0xff, 0xff, 0xff,
                      0x41, 0xff, 0xa7, 0, 0, 0, 0};
@@ -223,8 +212,6 @@
         memcpy(code + 9, &off, sizeof(off));
 #endif
         void *entry = publish_or_update(code, sizeof(code));
-#else
-        return nullptr;
 #endif
         if (!entry) return nullptr;
         if (!owner->host_dispatch_validation_landing)
@@ -232,7 +219,6 @@
         return entry;
     }
 
-#endif
 
     static u64 x87_precision_req(const state *st, u8 variant) {
         if (st->x87precision != X87::core::NATIVE_MIXED) return C::NSM_FP_MASKED;

@@ -593,13 +593,9 @@
         } else if (raw_access) {
             e.e2(MIR_MOV, e.r(e.raw_probe), e.r(dst));
             e.stage_raw_access();
-#if defined(PC_CI_ONE_WINDOW)
             MIR_op_t old_value = e.m(mt(size), 0, e.taddr);
             old_value.u.mem.alias = MIR_alias(e.mc, "old_value");
             e.e2(MIR_MOV, old_value, e.r(e.raw_probe));
-#else
-            e.e2(MIR_MOV, e.m(mt(size), 0, e.taddr), e.r(e.raw_probe));
-#endif
             e.clear_staged_adj();
         }
         e.e2(MIR_MOV, e.r(e.rmwa), e.r(e.taddr));
@@ -729,13 +725,9 @@
                 e.req |= C::NSM_WRITE_LOAD_PROVES_WRITE;
             } else {
                 e.stage_raw_access();
-#if defined(PC_CI_ONE_WINDOW)
                 MIR_op_t old_value = e.m(mt(size), 0, e.taddr);
                 old_value.u.mem.alias = MIR_alias(e.mc, "old_value");
                 e.e2(MIR_MOV, old_value, e.r(e.raw_probe));
-#else
-                e.e2(MIR_MOV, e.m(mt(size), 0, e.taddr), e.r(e.raw_probe));
-#endif
                 e.clear_staged_adj();
             }
         }

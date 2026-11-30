@@ -248,7 +248,6 @@ X86_PRESERVE_NONE void core<V>::cached_system(core *cpu, decoded_cell *cell) {
 template<variants V>
 template<u16 Code, bool Osize32, bool Memory, u8 Subop>
 typename core<V>::cached_insfunc core<V>::select_direct_system(decoded_cell_build &cell) {
-#if defined(PC_CI_RAW_ONLY)
     constexpr bool stores = Code == 0x63 || (Code == 0x101 && (Subop < 2 || Subop == 4));
     constexpr bool reads = Code != 0x101 || Subop == 2 || Subop == 3 || Subop == 6;
     if constexpr (ci_fault::raw_sites_available && (Memory || Code == 0xD7)) {
@@ -257,7 +256,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_system(decoded_cell_buil
         if (add_ci_flat_host_mmu_guard(cell, reads ? 1u << seg : 0, stores ? 1u << seg : 0))
             return &core::template cached_system<Code, Osize32, Memory, Subop, 1>;
     }
-#endif
     return &core::template cached_system<Code, Osize32, Memory, Subop, 0>;
 }
 

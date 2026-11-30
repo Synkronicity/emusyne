@@ -625,16 +625,12 @@
         u32 cold_limit{};
         u32 threshold{};
         bool linkcache{true};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         bool host_dispatch{};
         bool host_dispatch_only{};
         u64 host_dispatch_fills{}, host_dispatch_excluded{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         u64 host_dispatch_ci_owner_fills{};
 #if defined(PC_CI_RUNTIME_PROFILES)
         u64 host_dispatch_ci_handoffs{};
-#endif
-#endif
 #endif
         u32 lc_entries{LINK_CACHE_DEFAULT};
         u32 lc_assoc{1};

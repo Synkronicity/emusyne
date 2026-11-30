@@ -456,10 +456,6 @@ void core<V>::native_lockstep_page_write8(u32 physical, u8 value) {
     // compares them; subsequent architectural PTE reads observe the primary's real memory.
 }
 
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__) && \
-    !defined(PC_CI_NATIVE_GPR_PIN_CALLER)
-__attribute__((naked, noinline)) static void x86_gpr_pin_capture(u32 *);
-#endif
 
 template<variants V>
 void core<V>::native_lockstep_begin(u32 byte_span, bool single_artifact) {
@@ -482,11 +478,10 @@ void core<V>::native_lockstep_begin(u32 byte_span, bool single_artifact) {
     ls.write8 = write8; ls.write16 = write16; ls.write32 = write32;
     ls.in8 = in8; ls.in16 = in16; ls.in32 = in32;
     ls.out8 = out8; ls.out16 = out16; ls.out32 = out32;
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     // A filtered lockstep can arm from native_burst_step between hard-linked artifacts, while
     // x21-x28 are still authoritative and the memory REGS image is intentionally stale. Snapshot
     // a copy without clearing native_gpr_pins_live; the primary burst must continue unchanged.
-#if defined(PC_CI_NATIVE_GPR_PIN_CALLER)
     // Unlike the callee-saved bank, caller-saved pins cannot be captured by an ordinary C helper:
     // passing the destination pointer would itself overwrite pinned x0.  Every generated-to-C
     // seam must publish and relinquish this bank before C can arm lockstep, so fail immediately if
@@ -495,9 +490,6 @@ void core<V>::native_lockstep_begin(u32 byte_span, bool single_artifact) {
         fprintf(stderr, "x86 caller-saved GPR pins reached lockstep arm while still live\n");
         abort();
     }
-#else
-    if (native_gpr_pins_live) x86_gpr_pin_capture(&regs.EAX);
-#endif
 #endif
     native_lockstep_save(ls.before);
     ls.code_linear = segd[SEG_CS].base + regs.EIP;

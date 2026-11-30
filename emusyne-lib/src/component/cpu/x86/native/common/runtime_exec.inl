@@ -31,7 +31,6 @@ typename core<V>::decoded_block *core<V>::native_chain(decoded_block *block) {
     return target;
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 typename core<V>::decoded_block *core<V>::native_published_chain(void *entry) requires(hot_slow) {
     auto *owner = *reinterpret_cast<decoded_block **>(static_cast<u8 *>(entry) - 16);
@@ -48,7 +47,6 @@ typename core<V>::decoded_block *core<V>::native_published_chain(void *entry) re
     }
     return target;
 }
-#endif
 
 template<variants V>
 typename core<V>::decoded_block *core<V>::native_resume_chain(decoded_block *owner,
@@ -235,13 +233,10 @@ typename core<V>::decoded_block *core<V>::native_chain_impl(
             if (request & 2u) native_mask_refresh();
             if (request & 1u) request_pending_interrupt_boundary();
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (native_burst_ci && !native_burst_prev &&
             native_burst_ci_cell == UINT32_MAX) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
 #if defined(PC_CI_RUNTIME_PROFILES)
             if (st->stats) st->host_dispatch_ci_handoffs++;
-#endif
 #endif
             auto *target = static_cast<decoded_block *>(native_burst_ci);
             auto *handoff_nb = target
@@ -276,7 +271,6 @@ typename core<V>::decoded_block *core<V>::native_chain_impl(
                 cached_cell_index = 0;
                 cached_cell_offset = 0;
                 const bool fetch_a_was_missing = note_cached_block_entry(*target);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 const auto *handoff_live = target->native_live
                     ? static_cast<const typename J::native_block *>(target->native) : nullptr;
                 const bool raw_stale = handoff_live && handoff_live->state == 1 &&
@@ -288,8 +282,6 @@ typename core<V>::decoded_block *core<V>::native_chain_impl(
                     !(target->no_host_mmu && !handoff_live->checked_memory) &&
                     cached_block_fetch_proven(*target);
                 if (fetch_a_was_missing || raw_stale) native_publish_dispatch(*target);
-#else
-#endif
                 if (target == guarded && rejected_bits &&
                     !(rejected_bits & ~J::host_dispatch_volatile_mask)) {
                     if (rejected_bits == NSM_FPU_OK) native_publish_dispatch(*target);
@@ -328,7 +320,6 @@ typename core<V>::decoded_block *core<V>::native_chain_impl(
                 native_burst_ci = target;
             }
         }
-#endif
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (lockstep_this)
             native_lockstep_finish(cached_chain_retired - lockstep_retired0, lockstep_eip);
@@ -370,7 +361,6 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
             return 0;
         }
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (native_bail_once && native_burst_ci_cell != UINT32_MAX) {
             auto *target = static_cast<decoded_block *>(native_burst_ci);
             const u32 index = native_burst_ci_cell;
@@ -434,7 +424,6 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
 #endif
             abort();
         }
-#endif
         if (virtual_end()) {
             st->bs_side++;
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -579,7 +568,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
             return 0;
         }
         auto *source_nb = static_cast<typename J::native_block *>(source);
-#if defined(PC_CI_RUNTIME_PROFILES) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_RUNTIME_PROFILES)
         void *const census_slot_before = st->stats && native_host_dispatch_aperture &&
                 native_host_dispatch_user_key_valid
             ? __atomic_load_n(&static_cast<void **>(native_host_dispatch_aperture)
@@ -599,32 +588,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
 #endif
         decoded_block *target = nullptr;
         if (validation_owner) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             if (cached_dispatch_validate(*validation_owner)) target = validation_owner;
-#else
-            const u32 linear = segd[SEG_CS].base + regs.EIP;
-            u32 physical = 0;
-            const u8 mode = cached_block_mode();
-            bool identity = validation_owner->valid &&
-                !validation_owner->cells.empty() &&
-                validation_owner->start_linear == linear &&
-                validation_owner->mode == mode &&
-                (physical_block_cache_enabled ||
-                 validation_owner->mapping_epoch == mapping_epoch) &&
-                peek_translate(linear, physical) &&
-                physical == validation_owner->physical_start;
-            if (identity) {
-#if defined(PC_CI_RUNTIME_PROFILES)
-                if (block_current_profile) [[unlikely]]
-                    block_current_profile->calls[2]++;
-#endif
-
-                note_revalidate_path(5);
-                if (cached_block_current(*validation_owner, physical, mode) !=
-                    cached_block_stale)
-                    target = validation_owner;
-            }
-#endif
             if (!target) active_cached_block = nullptr;
         }
         if (!target) {
@@ -709,9 +673,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
                                     mask_miss ? native_state_mask & nb->required_mask : 0);
 #endif
             if (mask_miss) native_rebind_precision(*target, true);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             if (validation_owner) native_publish_dispatch(*target);
-#endif
             if (native_force_checked_ci_once) {
                 cached_chain_host_mmu = false;
                 cached_chain_force_checked = true;
@@ -762,78 +724,47 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
                 }
             }
         }
-#if defined(PC_CI_NATIVE_CCALL_PROFILE) && \
-    defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_NATIVE_CCALL_PROFILE)
         bool profile_host_publish_attempted = false;
         bool profile_host_publish_succeeded = false;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (st->host_dispatch && host_dispatch_publish && code_page_version) {
             const u32 hp0 = nb->key.physical_start >> 12;
             const u32 hp1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
             if (hp0 != hp1
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 || (native_host_dispatch_kernel_hot && ((nb->key.mode >> 3) & 3u) == 0)
-#endif
                 ) {
                 native_publish_dispatch(*target);
             } else {
             u64 volatile_req = 0;
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-            volatile_req |=
-                NSM_FPU_OK | NSM_FP32 | NSM_FP64 | NSM_FP_MASKED | NSM_IOPL_OK |
-                NSM_X87_NARROW | NSM_X87_WIDE;
-#endif
             const u8 block_cpl = static_cast<u8>((nb->key.mode >> 3) & 3u);
             const bool block_vm86 = (nb->key.mode & 4u) != 0;
             if (hp0 == hp1 && block_cpl == 3 && !block_vm86 &&
                 !(nb->required_mask & volatile_req) &&
                 native_host_dispatch_prepare_user_bank()) {
                 void *dispatch_payload = nb->entry;
-#if defined(PC_CI_NATIVE_CCALL_PROFILE) && \
-    defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_NATIVE_CCALL_PROFILE)
                 profile_host_publish_attempted = profile_aperture_resolver;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 __atomic_store_n(&nb->host_dispatch_owner_cell.owner, target,
                                  __ATOMIC_RELEASE);
-#endif
                 if (void *base = host_dispatch_publish(
                         bus_ptr,
                         native_host_dispatch_active_bank,
                         segd[SEG_CS].base + regs.EIP,
                         nb->key.physical_start, dispatch_payload,
                         native_host_dispatch_fallback,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                         target->host_dispatch_validation_landing,
-#else
-                        nullptr,
-#endif
                         target->byte_span, &target->page_version[0],
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                         &target->host_dispatch_rearm,
-#else
-                        nullptr,
-#endif
                         nullptr, 0
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                         , &target->host_dispatch_validations
-#else
-                        , nullptr
-#endif
                         )) {
-#if defined(PC_CI_NATIVE_CCALL_PROFILE) && \
-    defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_NATIVE_CCALL_PROFILE)
                     profile_host_publish_succeeded = profile_aperture_resolver;
 #endif
                     native_host_dispatch_context_aperture = base;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                     native_mask_refresh();
-#else
-                    native_host_dispatch_aperture = static_cast<u8 *>(base) +
-                        static_cast<u64>(native_host_dispatch_active_bank) *
-                            NATIVE_HOST_DISPATCH_BANK_BYTES;
-#endif
                     st->host_dispatch_fills++;
                 } else {
                     st->host_dispatch_excluded++;
@@ -843,9 +774,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
             }
             }
         }
-#endif
-#if defined(PC_CI_NATIVE_CCALL_PROFILE) && \
-    defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_NATIVE_CCALL_PROFILE)
         if (profile_aperture_resolver) {
             const u32 pp0 = nb->key.physical_start >> 12;
             const u32 pp1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
@@ -957,9 +886,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
                               : static_cast<typename J::native_block *>(native_burst_prev);
         const u32 pnb_eip = source_nb ? source_eip : native_burst_prev_eip;
         if (
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             !st->host_dispatch_only &&
-#endif
             pnb && code_page_version && (pnb_eip >> 12) == (regs.EIP >> 12)) {
             const u32 p0 = nb->key.physical_start >> 12;
             const u32 p1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
@@ -1010,7 +937,7 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
             if (!same_page) st->tc_xpage[k]++;
         }
 #endif
-#if defined(PC_CI_RUNTIME_PROFILES) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_RUNTIME_PROFILES)
         if (st->stats && pnb) {
             u32 kind = 6;
             if (native_host_dispatch_user_key_valid) {

@@ -1,5 +1,4 @@
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if defined(__aarch64__)
 template<variants V>
 bool core<V>::native_test_reconstruction_marker_clones() {
@@ -100,7 +99,6 @@ template<variants V>
 bool core<V>::native_test_baseline_owner_publication() {
     if constexpr (!(traits::timing_p5 || traits::timing_p6)) return false;
     else {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     using J = x86_native_jit<V>;
     MIR_context_t mc = J::create_mir_context();
     auto st = std::make_unique<typename J::state>();
@@ -344,9 +342,6 @@ bool core<V>::native_test_baseline_owner_publication() {
     MIR_gen_finish(mc);
     MIR_finish(mc);
     return ok;
-#else
-    return true;
-#endif
     }
 }
 
@@ -354,7 +349,6 @@ template<variants V>
 bool core<V>::native_test_baseline_register_templates() {
     if constexpr (!(traits::timing_p5 || traits::timing_p6)) return false;
     else {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     using J = x86_native_jit<V>;
     MIR_context_t mc = J::create_mir_context();
     auto st = std::make_unique<typename J::state>();
@@ -1688,9 +1682,6 @@ bool core<V>::native_test_baseline_register_templates() {
     MIR_gen_finish(mc);
     MIR_finish(mc);
     return ok;
-#else
-    return true;
-#endif
     }
 }
 
@@ -1737,12 +1728,10 @@ bool core<V>::native_test_validation_landing_growth() {
     }
 }
 #endif
-#endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
 template<variants V>
 bool core<V>::native_test_promotion_owner_index() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         using J = x86_native_jit<V>;
         typename J::native_family family{}, historical{};
@@ -1786,7 +1775,6 @@ bool core<V>::native_test_promotion_owner_index() {
         }
         return visits == std::array<u32, 5>{1, 1, 0, 0, 0};
     }
-#endif
     return true;
 }
 

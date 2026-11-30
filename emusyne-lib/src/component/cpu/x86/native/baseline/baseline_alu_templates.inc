@@ -945,25 +945,17 @@
                                 P_DESTINATION, 2, 32, false);
                             words.push_back(a64_bfi_x(10, 11, 32, 32));
                             words.push_back(0xeb0a013fu); // cmp x9,x10
-#if !defined(PC_CI_ONE_WINDOW)
-                            const size_t mismatch = words.size();
-                            words.push_back(0);
-#endif
                             append_scalar_parameter(words, patches, 10,
                                 P_SOURCE, 3, 32, false);
                             append_scalar_parameter(words, patches, 11,
                                 P_COUNT, 1, 32, false);
                             words.push_back(a64_bfi_x(10, 11, 32, 32));
-#if defined(PC_CI_ONE_WINDOW)
                             // A mismatch writes the old value back, as the hardware does.
                             words.push_back(0x9a89014au); // csel x10,x10,x9,eq
-#endif
                             const size_t store = words.size() * sizeof(u32);
                             words.push_back(0xf90003cau); // str x10,[x30]
-#if defined(PC_CI_ONE_WINDOW)
                             const size_t mismatch = words.size();
                             words.push_back(0);
-#endif
                             words.push_back(0x5280002au); // mov w10,#1
                             words.push_back(a64_bfi_x(6, 10, 30, 1));
                             const size_t done = words.size();

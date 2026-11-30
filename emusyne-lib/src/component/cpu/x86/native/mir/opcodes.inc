@@ -1805,13 +1805,8 @@
                 if ((op == 0xD9 && cmem && (crf == 4 || crf == 6)) ||
                     (op == 0xDD && cmem && (crf == 4 || crf == 6)) ||
                     (op == 0xDB && c.modrm == 0xE3)
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-                    || fldcw
-#endif
                     )
                     e.x87_cw_dirty = true;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-#endif
             }
             if (is_x87 && !e.x87_inline) {
                 // MMX and x87 alias the same physical payloads.

@@ -616,12 +616,10 @@
             case XI_ARITH_M64: f.set(0, true, true); break;
             case XI_FSQRT: case XI_FRNDINT: f.set(0, true, false); break;
             case XI_FSTP32: case XI_FSTP64: case XI_FISTP32: case XI_FISTP64: f.pop(); break;
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
             case XI_FCOMPP: f.pop(); f.pop(); break;
             case XI_CMP_REG: case XI_CMP_M32: case XI_CMP_M64:
                 if (((c.modrm >> 3) & 7) == X87::OP_cmpp) f.pop();
                 break;
-#endif
             case XI_FST32: case XI_FST64: case XI_FIST32: case XI_FCHS: case XI_FABS: break;
             default: return {};
         }
@@ -962,9 +960,7 @@
         }
 #endif
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         fn->machine_code_prefix_p = true;
-#endif
         machine_marker_sink marker_sink{nb
 #if defined(PC_CI_RUNTIME_PROFILES)
             , st->profile_map ? &nb->profile_markers : nullptr
@@ -1285,11 +1281,9 @@
         e.e2(MIR_MOV, e.r(e.gret), e.m(MIR_T_I64, 0, e.t0));
         e.e2(MIR_MOV, e.r(e.gmask), e.m(MIR_T_I64, L.nsm, e.cpu));
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         MIR_label_t Lvolatile_entry = e.lab();
         MIR_label_t Lvolatile_fail = e.lab();
         e.place(Lvolatile_entry);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         e.profile_mark(PM_BLOCK_ENTRY);
 #endif
@@ -1443,10 +1437,8 @@
                         kind == XI_ARITH_M32 || kind == XI_ARITH_M64 || kind == XI_ARITH_I32 ||
                         kind == XI_FST32 || kind == XI_FST64 || kind == XI_FIST32 ||
                         (kind == XI_ARITH_STI && cell.opcode == 0xDC);
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
                     preserves_top |= (kind == XI_CMP_REG || kind == XI_CMP_M32 || kind == XI_CMP_M64) &&
                         ((cell.modrm >> 3) & 7) == X87::OP_cmp;
-#endif
                     fixed_top &= preserves_top;
                     referenced |= static_cast<u8>(cell.ea.is_reg ? 1u | (1u << (cell.modrm & 7)) : 1u);
                 }
@@ -1995,7 +1987,6 @@
         e.flush_cfg_trampolines();
         if (e.cs_pin_bit) e.req = (e.req & ~(C::NSM_CS4G | (C::NSM_FLAT0 << SEG_CS))) | e.cs_pin_bit;
         nb->required_mask = e.req;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         const u64 volatile_required = nb->required_mask & host_dispatch_volatile_mask;
         if (volatile_required) {
             e.place(Lvolatile_fail);
@@ -2077,7 +2068,6 @@
                 MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lvolatile_fail),
                              e.r(e.t0), e.i(0)));
         }
-#endif
         native_ir::share_indexed_ci_exit_tails(mc, fi, e.Lexit, e.cpu, e.t0, L.bail1);
 #if defined(__aarch64__)
         native_ir::move_cold_arms_to_tail(mc, fi);
@@ -2136,7 +2126,6 @@
         }
 #endif
         MIR_link(mc, MIR_set_gen_interface, nullptr);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         auto *dispatch_owner = __atomic_load_n(
             &nb->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
         initialize_dispatch_prefix(
@@ -2150,9 +2139,6 @@
                 &C::cached_block_native_prefix_entry);
             nb->async_entry = nb->x64_flags_entry;
         }
-#endif
-#else
-        nb->async_entry = fi->addr;
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         const auto tc_mir = st->compile_stage_report ? std::chrono::steady_clock::now()

@@ -20,7 +20,7 @@ u64 core<V>::fpu_rd64(u32 seg, u32 off) {
 template<variants V>
 template<bool GuardedFlatHost>
 u64 core<V>::fpu_rd64_impl(u32 seg, u32 off) {
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     if constexpr (GuardedFlatHost)
         return cached_read<u64, true, false, true>(seg, off);
 #endif
@@ -39,7 +39,7 @@ void core<V>::fpu_wr64(u32 seg, u32 off, u64 val) {
 template<variants V>
 template<bool GuardedFlatHost>
 void core<V>::fpu_wr64_impl(u32 seg, u32 off, u64 val) {
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     if constexpr (GuardedFlatHost) {
         cached_write<u64, true, false, true>(seg, off, val);
         return;

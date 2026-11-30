@@ -14,18 +14,16 @@ void cpu_dispatch::set_host_mmu(u8 *read_window, u8 *write_window,
                                 X86::x86_host_mmu_code_page_t code_page,
                                 X86::x86_host_mmu_track_page_table_t track_page_table,
                                 X86::x86_host_mmu_map_t map
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                                 , X86::x86_host_dispatch_publish_t dispatch_publish,
                                 X86::x86_host_dispatch_invalidate_t dispatch_invalidate,
                                 X86::x86_host_dispatch_code_write_t dispatch_code_write,
                                 X86::x86_host_dispatch_invalidate_bank_t dispatch_invalidate_bank,
                                 X86::x86_host_dispatch_invalidate_all_t dispatch_invalidate_all,
                                 X86::x86_host_dispatch_reset_t dispatch_reset
-#endif
                                 , X86::x86_host_mmu_flush_t flush_all) {
     auto apply = [&](auto &cpu) {
         cpu.host_mmu_set_windows(read_window, write_window,
-#if defined(PC_CI_ONE_WINDOW) && defined(PC_CI_SUPERVISOR_WINDOWS)
+#if defined(PC_CI_SUPERVISOR_WINDOWS)
             read_window ? u64{1} << 32 : 0
 #elif defined(PC_CI_SUPERVISOR_WINDOWS)
             read_window && write_window ? static_cast<u64>(write_window - read_window) : 0
@@ -48,7 +46,6 @@ void cpu_dispatch::set_host_mmu(u8 *read_window, u8 *write_window,
 #if defined(PC_MEMORY_TIMING)
         cpu.memory_timing_projection = &X86::host_mmu::memory_timing_projection;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (std::remove_reference_t<decltype(cpu)>::host_dispatch) {
             cpu.host_dispatch_publish = dispatch_publish;
             cpu.host_dispatch_invalidate = dispatch_invalidate;
@@ -57,18 +54,15 @@ void cpu_dispatch::set_host_mmu(u8 *read_window, u8 *write_window,
             cpu.host_dispatch_invalidate_all = dispatch_invalidate_all;
             cpu.host_dispatch_reset = dispatch_reset;
         }
-#endif
         cpu.invalidate_stack_cache();
         cpu.native_mask_refresh();
     };
     visit_bank(apply);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if (dispatch_publish)
         visit([](auto &cpu) {
             if constexpr (std::remove_reference_t<decltype(cpu)>::hot_slow)
                 cpu.native_host_dispatch_backend_ready();
         });
-#endif
 }
 
 void cpu_dispatch::set_el1_mmu_callbacks(X86::x86_host_mmu_flush_t flush,

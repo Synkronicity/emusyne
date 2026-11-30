@@ -8,11 +8,7 @@ bool core<V>::native_region_supported(const decoded_region &region) const {
     const bool protected_notes = (cached_block_mode() & 6) == 2;
     const bool notes = x87_note_publication == X87::core::NOTE_NONE || protected_notes;
     const bool x87_enabled = fpu.mode == 2 && notes;
-#if defined(__aarch64__) || defined(EMUSYNE_X64_PARA)
     constexpr bool fault_site_meta = true;
-#else
-    constexpr bool fault_site_meta = false;
-#endif
 #if X86_JIT_X64_PIN
     if (const auto *st = static_cast<const typename J::state *>(native_state);
         st && st->para_enabled && st->para_regions) {
@@ -125,9 +121,7 @@ void core<V>::native_attach(decoded_block &block) {
                 block.instruction(block.instruction_count - 1).exec == &core::cached_deferred_fetch;
         }();
         if (deferred_fetch && (block.region_data() || !st->tiered_compilation)) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_publish_dispatch(block);
-#endif
             return;
         }
 #if defined(EMUSYNE_X64_PARA)
@@ -136,9 +130,7 @@ void core<V>::native_attach(decoded_block &block) {
             st->para_enabled && st->para_segmented && (block.mode & 0b110u) == 0b010u;
         if (!para_real && !para_seg &&
             ((block.mode & 0b111u) != 0b011u || segd[SEG_CS].base != 0)) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_publish_dispatch(block);
-#endif
             return;
         }
 #endif
@@ -163,9 +155,7 @@ void core<V>::native_attach(decoded_block &block) {
 #if defined(PC_CI_RUNTIME_PROFILES)
             st->mirror_va++;
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_publish_dispatch(block);
-#endif
             return;
         }
         if (!slot) {
@@ -230,11 +220,9 @@ void core<V>::native_attach(decoded_block &block) {
         void *const old_native = block.native;
         const bool old_native_live = block.native_live;
         native_rebind_precision(block, false);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (old_native_live == block.native_live &&
             (!block.native_live || old_native == block.native))
             native_publish_dispatch(block);
-#endif
     }
 }
 
@@ -270,16 +258,12 @@ void *core<V>::native_rebind_precision(decoded_block &block, bool hot_start) {
                 slot->hotness.store(native_threshold - 1, std::memory_order_relaxed);
         }
         block.native = slot->state == 1 ? slot.get() : nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         __atomic_store_n(&slot->host_dispatch_owner_cell.owner, &block,
                          __ATOMIC_RELEASE);
-#endif
         block.native_live = block.native != nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (old_native_live != block.native_live ||
             (block.native_live && old_native != block.native))
             native_publish_dispatch(block);
-#endif
         return slot.get();
     }
     return nullptr;
@@ -287,7 +271,6 @@ void *core<V>::native_rebind_precision(decoded_block &block, bool hot_start) {
 
 template<variants V>
 void core<V>::native_refresh_ci_callable(decoded_block &block) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         using J = x86_native_jit<V>;
         const auto context = static_cast<MIR_context_t>(native_host_dispatch_landing_context);
@@ -299,7 +282,6 @@ void core<V>::native_refresh_ci_callable(decoded_block &block) {
             J::update_dispatch_ci_callable(context, block.host_dispatch_guarded_landing,
                 select_ci_block_entry<true, true>(block));
     }
-#endif
 }
 
 template<variants V>
@@ -319,20 +301,15 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
         using J = x86_native_jit<V>;
         if (!block.valid || block.cells.empty()) return;
         if (pending_persistent_block == &block) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (block.native_live && block.native) {
             auto *live_nb = static_cast<typename J::native_block *>(block.native);
             __atomic_store_n(&live_nb->host_dispatch_owner_cell.owner, &block,
                              __ATOMIC_RELEASE);
         }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (!host_dispatch_publish || !native_host_dispatch_context_aperture) return;
         const u8 block_cpl = static_cast<u8>((block.mode >> 3) & 3u);
         const bool publish_cpl = block_cpl == 3
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             || (native_host_dispatch_kernel_hot && block_cpl == 0)
-#endif
             ;
         const bool real_mode_block = !(block.mode & 2u);
         const bool segmented_block = !real_mode_block && !segd[SEG_CS].flat && !native_cs_pinned_hot();
@@ -350,12 +327,10 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
             if (code_write_census) [[unlikely]] note_publish_refusal(3);
             return;
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (__atomic_load_n(&block.host_dispatch_rearm, __ATOMIC_ACQUIRE)) {
             if (code_write_census) [[unlikely]] note_publish_refusal(4);
             return;
         }
-#endif
         if (!code_page_version) return;
         for (u32 n = 0; n < block.page_count; n++)
             if (code_page_version[block.source_page(n)] != block.source_version(n)) {
@@ -392,16 +367,11 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
         }
 
         auto *st = static_cast<typename J::state *>(native_state);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         auto landing_context =
             static_cast<MIR_context_t>(native_host_dispatch_landing_context);
         if (!landing_context) return;
-#else
-        if (!st || !st->host_dispatch) return;
-#endif
 
         if (!native_host_dispatch_fallback) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (block_cpl == 0 && !native_host_dispatch_user_key_valid && !block.native_live) return;
         if (!native_host_dispatch_prepare_user_bank()) {
             if (code_write_census && segmented_block) [[unlikely]] note_publish_refusal(8);
@@ -422,50 +392,23 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
         } else
             J::update_dispatch_ci_callable(
                 landing_context, block.host_dispatch_ci_landing, ci_entry);
-#else
-        if (block.native_live) {
-            if (!native_host_dispatch_prepare_user_bank()) return;
-        } else if (!native_host_dispatch_aperture ||
-                   !native_host_dispatch_user_key_valid) {
-            return;
-        }
-#endif
         void *jit_target =
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             block.host_dispatch_ci_landing;
-#else
-            native_host_dispatch_fallback;
-#endif
         auto *nb = static_cast<typename J::native_block *>(block.native);
         bool raw_eligible = false;
         if (st && block.native_live && nb && nb->state == 1 && nb->entry
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-            && (native_state_mask & nb->required_mask) == 0
-#endif
             ) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             const bool stable_state_ok =
                 (native_state_mask &
                  (nb->required_mask & ~J::host_dispatch_volatile_mask)) == 0;
-#else
-            constexpr bool stable_state_ok = true;
-#endif
             u64 volatile_req = 0;
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-            volatile_req |=
-                NSM_FPU_OK | NSM_FP32 | NSM_FP64 | NSM_FP_MASKED | NSM_IOPL_OK |
-                NSM_X87_NARROW | NSM_X87_WIDE;
-#endif
             const bool raw_demote = block.no_host_mmu && !nb->checked_memory;
             raw_eligible = stable_state_ok && fetch_a_proven && !raw_demote &&
                            !(nb->required_mask & volatile_req);
             if (raw_eligible) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 __atomic_store_n(&nb->host_dispatch_owner_cell.owner, &block,
                                  __ATOMIC_RELEASE);
-#endif
                 jit_target = nb->entry;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 // The FPU unavailable: CR0.TS, set by a lazy-FPU kernel at every thread switch
                 // until the thread's first FPU instruction.
                 auto *copied = nb->upgrade_from;
@@ -480,10 +423,8 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
                         native_fpu_demoted.push_back(&block);
                     st->fpu_demotions++;
                 }
-#endif
             }
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (fetch_a_proven && st && block.native_live && !raw_eligible) {
             const auto guarded_ci_entry = select_ci_block_entry<true, true>(block);
             if (!block.host_dispatch_guarded_landing) {
@@ -496,7 +437,6 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
             if (!block.host_dispatch_guarded_landing) return;
             jit_target = block.host_dispatch_guarded_landing;
         }
-#endif
 #if X86_JIT_X64_PIN
         if (raw_eligible && block.host_dispatch_guarded_landing)
             J::retarget_dispatch_entries(block, jit_target, native_host_dispatch_active_bank,
@@ -507,36 +447,16 @@ void core<V>::native_publish_dispatch(decoded_block &block) {
                 native_host_dispatch_active_bank,
                 block.start_linear,
                 block.physical_start, jit_target, native_host_dispatch_fallback,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 block.host_dispatch_validation_landing,
-#else
-                nullptr,
-#endif
                 primary_bytes, &block.page_version[0],
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 &block.host_dispatch_rearm,
-#else
-                nullptr,
-#endif
                 sources, source_count
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 , &block.host_dispatch_validations
-#else
-                , nullptr
-#endif
                 )) {
             native_host_dispatch_context_aperture = base;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             native_mask_refresh();
-#else
-            native_host_dispatch_aperture = static_cast<u8 *>(base) +
-                static_cast<u64>(native_host_dispatch_active_bank) *
-                    NATIVE_HOST_DISPATCH_BANK_BYTES;
-#endif
             if (st) st->host_dispatch_ci_owner_fills++;
         }
-#else
-#endif
     } else {
     }
 }
@@ -554,7 +474,6 @@ bool core<V>::native_artifact_cell_is_string(void *artifact, u32 ci_cell) const 
     return false;
 }
 
-#if defined(PC_CI_ONE_WINDOW)
 template<variants V>
 bool core<V>::native_artifact_cell_writes(void *artifact, u32 ci_cell, u32 linear) const {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
@@ -567,7 +486,6 @@ bool core<V>::native_artifact_cell_writes(void *artifact, u32 ci_cell, u32 linea
     }
     return false;
 }
-#endif
 
 template<variants V>
 void core<V>::native_promote_checked_write(void *artifact, u32 cell) {
@@ -643,9 +561,7 @@ bool core<V>::host_mmu_device_promote(u64 host_pc, u64 &resume_pc) {
         auto *nb = slot.get();
         nb->hotness.store(native_threshold - 1, std::memory_order_relaxed);
         __atomic_store_n(&nb->host_dispatch_owner_cell.owner, owner, __ATOMIC_RELEASE);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (!J::try_bind_dispatch_body(st, nb, owner)) return false;
-#endif
         if (!J::publish_fault_sites(st, nb)) return false;
         nb->entry = nb->async_entry;
         nb->state = 1;
@@ -684,7 +600,7 @@ void core<V>::native_renote_wait_link(decoded_block &link, renote_role role) {
                 family->retired_artifacts.push_back(std::move(old));
             }
         family->retire_continuations();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && !X86_JIT_X64_PIN
+#if !X86_JIT_X64_PIN
         if (st->host_dispatch && host_dispatch_invalidate)
             host_dispatch_invalidate(bus_ptr, family->key.physical_start >> 12);
 #endif
@@ -739,7 +655,7 @@ void core<V>::native_promote_site(void *artifact, u32 cell, promoted_site kind) 
                 st->checked_repromotions++;
         }
         family->retire_continuations();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && !X86_JIT_X64_PIN
+#if !X86_JIT_X64_PIN
         if (st->host_dispatch && host_dispatch_invalidate)
             host_dispatch_invalidate(bus_ptr, family->key.physical_start >> 12);
 #endif
@@ -793,13 +709,6 @@ void core<V>::native_promote_site(void *artifact, u32 cell, promoted_site kind) 
             checked->hotness.store(native_threshold - 1, std::memory_order_relaxed);
         }
 
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        const auto old_block = [&](const typename J::native_block *candidate) {
-            for (const auto *old : old_artifact)
-                if (old && candidate == old) return true;
-            return false;
-        };
-#endif
         const auto old_code = [&](const void *entry) {
             if (!entry) return false;
             for (const void *old : old_entry)
@@ -807,25 +716,6 @@ void core<V>::native_promote_site(void *artifact, u32 cell, promoted_site kind) 
             return false;
         };
 
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        for (auto &family_slot : st->cache) {
-            auto *source_family = family_slot.second.get();
-            if (!source_family) continue;
-            for (auto &precision_slots : source_family->artifact)
-                for (auto &artifact_slot : precision_slots) {
-                    auto *source = artifact_slot.get();
-                    if (!source) continue;
-                    for (u32 edge = 0; edge < 2; edge++)
-                        if (old_block(source->edge_tgt[edge]) ||
-                            old_code(source->edge_entry[edge])) {
-                            source->edge_entry[edge] = nullptr;
-                            source->edge_tgt[edge] = nullptr;
-                        }
-                    if (old_code(source->redge_entry)) source->redge_entry = nullptr;
-                }
-        }
-#else
-#endif
         if (st->lcache)
             for (u32 n = 0; n < st->lc_entries; n++)
                 if (old_code(st->lcache[n].entry)) st->lcache[n].entry = nullptr;
@@ -912,14 +802,11 @@ void core<V>::native_promote_checked_memory(void *artifact) {
         auto *faulting = static_cast<typename J::native_block *>(artifact);
         auto *family = faulting ? faulting->family : nullptr;
         if (!st || !family || family->memory_tier >= 2) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && !X86_JIT_X64_PIN
+#if !X86_JIT_X64_PIN
         if (st->host_dispatch && host_dispatch_invalidate)
             host_dispatch_invalidate(bus_ptr, family->key.physical_start >> 12);
 #endif
 
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        typename J::native_block *old_block_list[J::FPV_COUNT * 2]{};
-#endif
         void *old_entry[J::FPV_COUNT * 2]{};
         typename J::native_block *old_artifact[J::FPV_COUNT * 2]{};
         u32 old_count = 0;
@@ -927,9 +814,6 @@ void core<V>::native_promote_checked_memory(void *artifact) {
             for (u32 tier = 0; tier < 2; tier++) {
                 auto *old = family->artifact[fp][tier].get();
                 if (!old) continue;
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-                old_block_list[old_count] = old;
-#endif
                 old_entry[old_count] = old->entry;
                 old_artifact[old_count] = old;
                 old_count++;
@@ -965,13 +849,6 @@ void core<V>::native_promote_checked_memory(void *artifact) {
             checked->hotness.store(native_threshold - 1, std::memory_order_relaxed);
         }
 
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        const auto old_block = [&](const typename J::native_block *candidate) {
-            for (u32 n = 0; n < old_count; n++)
-                if (candidate == old_block_list[n]) return true;
-            return false;
-        };
-#endif
         const auto old_code = [&](const void *entry) {
             if (!entry) return false;
             for (u32 n = 0; n < old_count; n++)
@@ -979,25 +856,6 @@ void core<V>::native_promote_checked_memory(void *artifact) {
             return false;
         };
 
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        for (auto &family_slot : st->cache) {
-            auto *source_family = family_slot.second.get();
-            if (!source_family) continue;
-            for (auto &precision_slots : source_family->artifact)
-                for (auto &artifact_slot : precision_slots) {
-                    auto *source = artifact_slot.get();
-                    if (!source) continue;
-                    for (u32 edge = 0; edge < 2; edge++)
-                        if (old_block(source->edge_tgt[edge]) ||
-                            old_code(source->edge_entry[edge])) {
-                            source->edge_entry[edge] = nullptr;
-                            source->edge_tgt[edge] = nullptr;
-                        }
-                    if (old_code(source->redge_entry)) source->redge_entry = nullptr;
-                }
-        }
-#else
-#endif
         if (st->lcache)
             for (u32 n = 0; n < st->lc_entries; n++)
                 if (old_code(st->lcache[n].entry)) st->lcache[n].entry = nullptr;
@@ -1024,7 +882,7 @@ bool core<V>::native_try_install_baseline(decoded_block &block, void *artifact, 
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         auto *base = static_cast<typename J::native_block *>(artifact);
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(__aarch64__)
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (st && st->diagnostics.replay.enabled) return false;
         if (st && st->diagnostics.denies(segd[SEG_CS].base + regs.EIP,
@@ -1076,9 +934,7 @@ bool core<V>::native_try_install_baseline(decoded_block &block, void *artifact, 
         st->baseline_compiles++;
         st->adopted++;
         if (!installed->upgrade_trigger) J::request_upgrade(st, installed);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         native_publish_dispatch(block);
-#endif
         return true;
 #else
         return false;
@@ -1091,7 +947,7 @@ template<variants V>
 void *core<V>::native_build_copied(decoded_block &block, void *like_artifact, u32 heat,
                                    u32 checked_write_cell) {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(__aarch64__)
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         auto *like = static_cast<typename J::native_block *>(like_artifact);
@@ -1195,9 +1051,7 @@ void *core<V>::native_build_copied(decoded_block &block, void *like_artifact, u3
             finish_attempt();
             return nullptr;
         }
-#if defined(__aarch64__)
         asm volatile("isb" ::: "memory");
-#endif
         candidate->entry = candidate->async_entry;
         candidate->state = 1;
         candidate->baseline_required_mask = candidate->required_mask;
@@ -1233,9 +1087,7 @@ void core<V>::native_note_entry(decoded_block &block) {
                     owner.native_live = false;
                     owner.native_attach_attempted = false;
                 });
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                 if (host_dispatch_invalidate) host_dispatch_invalidate(bus_ptr, family->key.physical_start >> 12);
-#endif
             }
             block.native = nullptr;
             block.native_live = false;
@@ -1296,17 +1148,13 @@ void core<V>::native_note_entry(decoded_block &block) {
                     nb->async_state.store(0, std::memory_order_relaxed);
                     native_promote_checked_memory(nb);
                     native_rebind_precision(block, true);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                     native_publish_dispatch(block);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
                     J::note_adopt_time(st, ta0);
 #endif
                     return;
                 }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 if (!J::try_bind_dispatch_body(st, nb, &block)) return;
-#endif
 #if defined(__aarch64__)
                 // The worker cleared the icache for the range it wrote, but this core's pipeline
                 // may hold stale instructions speculatively fetched from it.
@@ -1318,9 +1166,7 @@ void core<V>::native_note_entry(decoded_block &block) {
                     block.native = nullptr;
                     block.native_live = false;
                     nb->async_state.store(0, std::memory_order_relaxed);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                     native_publish_dispatch(block);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
                     J::note_adopt_time(st, ta0);
 #endif
@@ -1347,9 +1193,7 @@ void core<V>::native_note_entry(decoded_block &block) {
                 block.native_live = false;
             }
             nb->async_state.store(0, std::memory_order_relaxed);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_publish_dispatch(block);
-#endif
             return;
         }
         const u32 heat = bump_hotness();
@@ -1492,20 +1336,16 @@ void core<V>::native_note_entry(decoded_block &block) {
             nb->cells = {};
             block.native = nullptr;
             block.native_live = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             if (block.region_data()) {
                 para_region_refused.insert(persistent_block_key(block.physical_start, block.start_linear,
                     block.mode, physical_block_cache_enabled ? 0u : block.mapping_epoch));
                 supersede_refused_region();
                 para_region_superseded = &block;
                 ++para_region_fallbacks;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                 if (host_dispatch_invalidate) host_dispatch_invalidate(bus_ptr, block.physical_start >> 12);
-#endif
                 return;
             }
             native_publish_dispatch(block);
-#endif
             return;
         }
         if (!para_compiled && st->async) {
@@ -1526,9 +1366,7 @@ void core<V>::native_note_entry(decoded_block &block) {
             nb->cells = {};
             block.native = nullptr;
             block.native_live = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_publish_dispatch(block);
-#endif
             return;
         }
         if (!para_compiled) J::compile_in(st->ctx, st, nb, 0);
@@ -1541,9 +1379,7 @@ void core<V>::native_note_entry(decoded_block &block) {
             nb->state = 2;
             block.native = nullptr;
             block.native_live = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_publish_dispatch(block);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
             J::note_adopt_time(st, ta0);
 #endif
@@ -1557,9 +1393,7 @@ void core<V>::native_note_entry(decoded_block &block) {
         if (J::select_compile_diagnostic(st, nb, cfg_diagnostic::stage::installed))
             J::describe_native(nb, cfg_diagnostic::stage::installed);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         native_publish_dispatch(block);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         J::note_adopt_time(st, ta0);
 #endif
