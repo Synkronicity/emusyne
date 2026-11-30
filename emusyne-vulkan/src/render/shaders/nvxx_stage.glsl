@@ -82,6 +82,18 @@ vec4 STAGE(fetch_cube)(STAGE_AND vec3 p) {
     vec2 dy=0.5*(vec2(dot(axis_s,py),dot(axis_t,py))*ma-st*dot(axis_m,py))/(ma*ma);
     return STAGE(fetch_tex_grad)(PASS_AND c,dx,dy);
 }
+// The 2x2 depths a bilinear filter at uv weighs, gathered in the image's own grid (a depth rendered at
+// render scale has more texels than the console's), and the filter's fractions f between them.
+vec4 STAGE(shadow_texels)(STAGE_AND vec2 uv,out vec2 f) {
+    STAGE_DECLARE
+    ivec3 n=s==0u?textureSize(image0,0):s==1u?textureSize(image1,0):s==2u?textureSize(image2,0):textureSize(image3,0);
+    vec2 size=vec2(n.xy),at=uv*size-0.5,corner=floor(at);
+    f=at-corner;
+    // Gathered at the corner the four share, so the GPU picks these four whatever its sub-texel precision.
+    vec3 c=vec3((corner+1.0)/size,eye_layer(s));
+    if(s==0u)return textureGather(image0,c);else if(s==1u)return textureGather(image1,c);
+    else if(s==2u)return textureGather(image2,c);else return textureGather(image3,c);
+}
 void STAGE(texture_stage)(STAGE_ONLY) {
     STAGE_DECLARE
     STAGE_CONST uint mode=(stage_program()>>(s*5u))&31u;
@@ -117,15 +129,30 @@ void STAGE(texture_stage)(STAGE_ONLY) {
         if((ti.z&4u)!=0u){
             // A shadow map's depth and R/Q compare in the format's units: 24 or 16 bits, or a float
             // format's float depths (the stored depth is a fraction of the format's greatest, zeta_most).
+            // The console compares each of the 2x2 texels its MAG filter weighs (the one uv lies in, when
+            // nearest) and weights the passes bilinearly, 255 x the sum rounded half up. In the integer
+            // formats the depths are whole units and R is floor(R / |Q|).
             const float depth_most[4]=float[4](65535.0,16777215.0,511.9375,1e30);
             float depth_max=depth_most[((ti.z>>3u)&1u)|((ti.z>>5u)&2u)];
-            float sampled=STAGE(fetch_tex)(PASS_AND vec3(uv,0.0)).r*depth_max;
-            float reference=mode==2u?clamp(p.z/(abs(p.w)>1e-30?p.w:1.0),0.0,depth_max):0.0;
+            bool integer=(ti.z&64u)==0u;
+            float q=abs(p.w)>1e-30?p.w:1.0;
+            float reference=mode!=2u?0.0:integer?floor(clamp(p.z/abs(q),0.0,depth_max)):clamp(p.z/q,0.0,depth_max);
+            vec2 f;
+            vec4 sampled;
+            // A border color (add_border): one filtered fetch, compared once.
+            if(sw(140u+(4u+s))!=0u){sampled=vec4(STAGE(fetch_tex)(PASS_AND vec3(uv,0.0)).r);f=vec2(0.0);}
+            else sampled=STAGE(shadow_texels)(PASS_AND uv,f);
+            sampled*=depth_max;
+            if(integer)sampled=floor(sampled+0.5);
+            if((ti.z&128u)==0u)f=step(vec2(0.5),f);
             uint fn=shadow_function();
-            bool pass=fn==0u?false:fn==1u?sampled<reference:fn==2u?sampled==reference:
-                      fn==3u?sampled<=reference:fn==4u?sampled>reference:
-                      fn==5u?sampled!=reference:fn==6u?sampled>=reference:true;
-            t[s]=vec4(pass?1.0:0.0);
+            vec4 r=vec4(reference);
+            bvec4 pass=fn==1u?lessThan(sampled,r):fn==2u?equal(sampled,r):fn==3u?lessThanEqual(sampled,r):
+                       fn==4u?greaterThan(sampled,r):fn==5u?notEqual(sampled,r):fn==6u?greaterThanEqual(sampled,r):
+                       bvec4(fn==7u);
+            // textureGather's order: (0,1) (1,1) (1,0) (0,0) from the corner texel.
+            float lit=dot(vec4(pass),vec4((1.0-f.x)*f.y,f.x*f.y,f.x*(1.0-f.y),(1.0-f.x)*(1.0-f.y)));
+            t[s]=vec4(floor(lit*255.0+0.5)/255.0);
         }
         // A volume read as PROJECT2D or PROJECT3D: (s, t, r) / q.
         else if(volume)t[s]=STAGE(fetch_volume)(PASS_AND p.xyz/(abs(p.w)>1e-30?p.w:1.0));
