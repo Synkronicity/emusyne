@@ -626,9 +626,6 @@ void core::gp0_cmd_unhandled()
 
 void core::new_frame() {
     io.frame ^= 1;
-    // GPUSTAT bit 31 only alternates in interlace mode; held 0 otherwise.
-    if (io.GPUSTAT.interlacing) io.GPUSTAT.interlaced_odd_frame ^= 1;
-    else io.GPUSTAT.interlaced_odd_frame = 0;
 }
 
 void core::write_gp0(u32 cmd) {
@@ -1081,6 +1078,17 @@ u32 core::get_gpustat()
         default:
             NOGOHERE;
     }
+    // Bit 31 is the lowest bit of the VRAM row being displayed, counting from the display start Y (GP1(05h)).
+    // In 240-line modes that is Y plus the displayed line, so it changes per scanline, and Y alone in vblank.
+    // In 480-line interlace it is Y plus the field. Hardware reads Y alone in vblank there too, but this core
+    // starts the display on the line after vblank, with no top border, and does not skip the displayed field's
+    // rows when drawing; games that read the bit right after VSync (Ridge Racer Type 4) need the field kept.
+    const CLOCK &clock = bus->clock;
+    u32 row = display_vram_y_start;
+    if (io.GPUSTAT.interlacing && io.GPUSTAT.vres) row += io.frame;
+    else if (!clock.in_vblank)
+        row += static_cast<u32>((bus->clock_current() - clock.frame_cycle_start) / clock.timing.scanline.cycles);
+    io.GPUSTAT.interlaced_odd_frame = row & 1;
     return io.GPUSTAT.u;
 }
 
