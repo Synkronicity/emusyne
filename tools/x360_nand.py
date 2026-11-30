@@ -486,8 +486,10 @@ def kv_encrypt(plain, cpu_key):
 # ---------------------------------------------------------------- CPU key and fuses
 
 def cpu_key_ecd(key):
-    """The key with its last 22 bits recomputed from the first 106: J-Runner's
-    CalculateCPUKeyECD. Its VerifyKey also wants exactly 53 of those 106 bits set."""
+    """The key with its last 22 bits recomputed from the first 106. Follows CalculateCPUKeyECD in
+    J-Runner with Extras (MIT; copyright Nick Stefanou, Josh Davidson, Mena Azer and other J-Runner
+    developers; the notice is in NOTICES.md), whose VerifyKey also wants exactly 53 of those 106 bits
+    set: cpu_key_problems."""
     key = bytearray(key)
     acc1 = acc2 = 0
     for n in range(0x80):
