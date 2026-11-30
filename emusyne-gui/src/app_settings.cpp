@@ -427,10 +427,9 @@ void AppSettings::ensure_defaults()
         wrote_defaults = true;
     }
 
-    // FP32 is the fast, gameplay-oriented default. mixed and 64 remain available
-    // for software that needs the corresponding x87 precision behavior.
-    if (!m_ini.has("compatibility") || !m_ini["compatibility"].has("x87_native_precision")) {
-        m_ini["compatibility"]["x87_native_precision"] = "32";
+    // Native x87 precision is no setting any more: the PC keeps FP32 with wide sources.
+    if (m_ini.has("compatibility") && m_ini["compatibility"].has("x87_native_precision")) {
+        m_ini["compatibility"].remove("x87_native_precision");
         wrote_defaults = true;
     }
     if (!m_ini.has("compatibility") || !m_ini["compatibility"].has("x87_note_publication")) {
@@ -901,23 +900,6 @@ bool AppSettings::get_persistent_store_sync_on_pause() const {
 
 void AppSettings::set_persistent_store_sync_on_pause(bool v) {
     m_ini["settings"]["persistent_store_sync_on_pause"] = v ? "1" : "0";
-    save();
-}
-
-std::string AppSettings::get_x87_native_precision() const {
-    if (!m_ini.has("compatibility")) return "32";
-    const auto sec = m_ini.get("compatibility");
-    if (!sec.has("x87_native_precision")) return "32";
-    const std::string value = sec.get("x87_native_precision");
-    if (value == "mixed" || value == "64" || value == "32") return value;
-    return "32";
-}
-
-void AppSettings::set_x87_native_precision(const char* value) {
-    std::string canonical = value ? value : "";
-    if (canonical != "mixed" && canonical != "64" && canonical != "32")
-        canonical = "32";
-    m_ini["compatibility"]["x87_native_precision"] = canonical;
     save();
 }
 

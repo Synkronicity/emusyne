@@ -141,8 +141,6 @@ public:
     // PC compatibility policy (INI: [compatibility]). This is deliberately
     // construction-time state: the x87 bank representation cannot change under
     // already-compiled native blocks.
-    std::string get_x87_native_precision() const;
-    void set_x87_native_precision(const char* value);
     std::string get_x87_note_publication() const;
     void set_x87_note_publication(const char* value);
 

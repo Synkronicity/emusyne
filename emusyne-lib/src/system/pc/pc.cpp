@@ -766,11 +766,6 @@ void core::option_changed(const char *key, i32 value)
             selected_cpu.set_x87_mode(mode);
         });
     }
-    else if (strcmp(key, "x87_native_precision") == 0) {
-        cpu.visit([value](auto &selected_cpu) {
-            selected_cpu.set_x87_native_precision(static_cast<u8>(value));
-        });
-    }
     else if (strcmp(key, "x87_note_publication") == 0) {
         if (value != X87::core::NOTE_PACKED && value != X87::core::NOTE_NONE) {
             fprintf(stderr, "invalid x87_note_publication option value %d\n", value);

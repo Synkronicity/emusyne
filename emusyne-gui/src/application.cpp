@@ -482,8 +482,7 @@ static u64 benchmark_rgba_dhash(const u32 *pixels, u32 width, u32 height)
 static void apply_compatibility_settings([[maybe_unused]] const AppSettings &settings)
 {
 #if EMUSYNE_HAS_CORE(pc) || EMUSYNE_HAS_CORE(xbox)
-    // Seed the selected compatibility policies before any PC CPU object exists.
-    X87::core::set_default_native_precision(settings.get_x87_native_precision().c_str());
+    // Seed the x87 environment-pointer policy before any PC CPU object exists.
     X87::core::set_default_note_publication(settings.get_x87_note_publication().c_str());
 #endif
 }
@@ -8700,45 +8699,6 @@ void imgui_emusyne_app::render_settings_page_compatibility()
     ImGui::Spacing();
     ImGui::SeparatorText("IBM PC");
 
-    const std::string precision = settings.get_x87_native_precision();
-    int selected = precision == "mixed" ? 2 : (precision == "64" ? 1 : 0);
-
-    ImGui::AlignTextToFramePadding();
-    ImGui::Text("Native x87 precision");
-    ImGui::SameLine(190);
-    ImGui::SetNextItemWidth(250);
-    if (ImGui::Combo("##x87_native_precision", &selected,
-            "FP32 + wide sources (default)\0"
-            "FP64 (higher precision)\0"
-            "Mixed (follow x87 control word)\0")) {
-        static constexpr const char *values[] = {"32", "64", "mixed"};
-        settings.set_x87_native_precision(values[selected]);
-        // Seed subsequent PC constructions and switch a live PC at a clean frame edge. The core
-        // converts its eight-value bank once, drains old async jobs, and lazily recompiles the
-        // precision-specialized native cache under the new policy.
-        apply_compatibility_settings(settings);
-#if EMUSYNE_HAS_CORE(pc)
-        if (fsys && fsys->sys && jsm::pc_system(fsys->sys->kind)) {
-            EmuThread::Guard guard(emu_thread);
-            fsys->sys->option_changed(
-                "x87_native_precision",
-                X87::core::parse_native_precision(values[selected]));
-        }
-#endif
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(
-            "FP32 preserves and propagates wide sources, including 64-bit constants.\n"
-            "FP64 forces native arithmetic and the stack to double precision.\n"
-            "Mixed follows the guest x87 precision-control field and uses the FP64 bank.\n"
-            "The machine's x87 FPU Mode can instead select software extended precision (SoftFloat).\n"
-            "Applies live to a running IBM PC at the next frame boundary.");
-
-    ImGui::TextDisabled(fsys && fsys->sys && jsm::pc_system(fsys->sys->kind)
-                            ? "Applies live; native blocks are rebuilt lazily."
-                            : "Used when the next IBM PC machine is started.");
-
-    ImGui::Spacing();
     const std::string note_policy = settings.get_x87_note_publication();
     int note_selected = note_policy == "none" ? 1 : 0;
     ImGui::AlignTextToFramePadding();
