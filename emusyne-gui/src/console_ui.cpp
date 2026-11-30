@@ -1671,6 +1671,10 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
         if (family && std::string_view(family->id.value) == "xbox") {
             rows.push_back({settings_row::heading, "Saves"});
             rows.push_back({settings_row::xbox_saves, "Game saves"});
+            rows.push_back({settings_row::heading, "Hard disk"});
+            rows.push_back({settings_row::xbox_disk, "Hard disk"});
+            rows.push_back({settings_row::xbox_disk_new, "Make a new hard disk…"});
+            rows.push_back({settings_row::xbox_disk_own, "Use Emusyne's own"});
         }
         rows.push_back({settings_row::heading, ""});
         rows.push_back({settings_row::controllers, "Controllers"});
@@ -1910,6 +1914,20 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         binding_until = ImGui::GetTime() + 5.0;
         (void)Binding::capture_any();
         break;
+    case settings_row::xbox_disk: case settings_row::xbox_disk_new: case settings_row::xbox_disk_own: {
+        if (step) return;
+        std::string error;
+        bool changed = true;
+        if (row.kind == settings_row::xbox_disk) changed = app.choose_xbox_disk(error);
+        else if (row.kind == settings_row::xbox_disk_new) changed = app.make_new_xbox_disk(error);
+        else if (app.xbox_default_disk() == imgui_emusyne_app::own_xbox_machine_path(app.settings)) {
+            show_toast("The games play on Emusyne's own hard disk already");
+            changed = false;
+        } else app.use_own_xbox_disk();
+        if (!error.empty()) show_toast(error);
+        else if (changed && app.fsys) show_toast("The game playing now keeps its hard disk until it starts again");
+        break;
+    }
     case settings_row::xbox_saves:
         if (step) return;
         // A running Xbox keeps its disk's files in memory: its saves wait until the game is quit.
@@ -2001,6 +2019,11 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     }
     case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
+    case console_ui::settings_row::xbox_disk: {
+        const std::string disk = app.xbox_default_disk();
+        return disk == imgui_emusyne_app::own_xbox_machine_path(app.settings) ? "Emusyne's own"
+                                                                         : std::filesystem::path(disk).filename().string();
+    }
     case console_ui::settings_row::system: {
         const core_family_description *f = get_hardware_catalog().find_core_family({row.key});
         return f && gui_family_chosen(app.settings, *f) ? "On" : "Off";
@@ -2199,6 +2222,14 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                               "saves here."
                             : "The saves on the Xbox's hard disk, by game: export one to a .zip, or import a .zip of "
                               "saves from another Xbox, from xemu or from a save site.";
+        } else if (row.kind == settings_row::xbox_disk) {
+            help = "The Xbox's games play on " + app.xbox_default_disk() + ", from a game's next start. A chooses "
+                   "another: Emusyne's, or xemu's (.qcow2), played in place.";
+        } else if (row.kind == settings_row::xbox_disk_new) {
+            help = "A new hard disk with a small dashboard that starts your games, for the games from their next "
+                   "start. The one they play on now is kept.";
+        } else if (row.kind == settings_row::xbox_disk_own) {
+            help = "Back to Emusyne's own hard disk, " + imgui_emusyne_app::own_xbox_machine_path(app.settings) + ".";
         } else if (row.kind == settings_row::bios_find) {
             help = "Searches a folder and the folders in it for BIOS files (by their contents), and notes where "
                    "each one is.";

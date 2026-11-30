@@ -178,6 +178,14 @@ struct imgui_emusyne_app {
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
     [[nodiscard]] bool can_change_xbox_disk() const;
+    // The hard disk the Xbox's games play on from their next start, and its changes (Settings > Options > Xbox, and
+    // the console interface's Settings).
+    [[nodiscard]] std::string xbox_default_disk() const;
+    bool choose_xbox_disk(std::string &error);
+    bool make_new_xbox_disk(std::string &error);
+    void use_own_xbox_disk();
+    void render_xbox_disk_settings();
+    std::string xbox_disk_settings_error;
     void do_pause();
     // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
     [[nodiscard]] bool guest_has_keyboard() const;
