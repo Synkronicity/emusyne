@@ -1,0 +1,154 @@
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+
+#include "helpers/sha1.h"
+#include "xbox360_bus.h"
+
+namespace XBOX360 {
+namespace {
+
+u16 be16(const u8 *p) { return static_cast<u16>((p[0] << 8) | p[1]); }
+u32 be32(const u8 *p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]; }
+u64 be64(const u8 *p) { return (u64(be32(p)) << 32) | be32(p + 4); }
+
+void rc4(std::span<const u8> key, std::span<u8> data) {
+    std::array<u8, 256> s{};
+    for (u32 i = 0; i < 256; ++i) s[i] = static_cast<u8>(i);
+    for (u32 i = 0, j = 0; i < 256; ++i) {
+        j = (j + s[i] + key[i % key.size()]) & 0xff;
+        std::swap(s[i], s[j]);
+    }
+    for (u32 n = 0, i = 0, j = 0; n < data.size(); ++n) {
+        i = (i + 1) & 0xff;
+        j = (j + s[i]) & 0xff;
+        std::swap(s[i], s[j]);
+        data[n] ^= s[(s[i] + s[j]) & 0xff];
+    }
+}
+
+// The flash's page check (libxenon's sfcx_calcecc): 26 bits over the 512 data bytes, the first 12
+// spare bytes and the low six bits of the 13th, each byte inverted, least significant bit first.
+constexpr u32 ECC_POLY = 0x6954559;
+constexpr std::array<u32, 256> ecc_table = [] {
+    std::array<u32, 256> t{};
+    for (u32 v = 0; v < 256; ++v) {
+        u32 x = v;
+        for (u32 bit = 0; bit < 8; ++bit) x = (x & 1) ? ((x ^ ECC_POLY) >> 1) : (x >> 1);
+        t[v] = x;
+    }
+    return t;
+}();
+bool page_ecc_ok(const u8 *page) {
+    const u8 *spare = page + 0x200;
+    u32 crc = 0;
+    for (u32 i = 0; i < 0x200 + 12; ++i) crc = ecc_table[(crc ^ static_cast<u8>(~page[i])) & 0xff] ^ (crc >> 8);
+    u32 v = static_cast<u8>(~spare[12]);
+    for (u32 bit = 0; bit < 6; ++bit) {
+        crc ^= v & 1;
+        v >>= 1;
+        if (crc & 1) crc ^= ECC_POLY;
+        crc >>= 1;
+    }
+    const u32 value = ~crc & 0x3ffffff;
+    return ((spare[12] & 0xc0) == ((value << 6) & 0xc0)) && spare[13] == ((value >> 2) & 0xff) &&
+           spare[14] == ((value >> 10) & 0xff) && spare[15] == ((value >> 18) & 0xff);
+}
+
+} // namespace
+
+// A dump with its spare bytes (0x210 a page, the first page's check matching) or the logical bytes
+// alone. Remapped bad blocks are read in file order.
+bool core::load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key) {
+    firmware_ready = false;
+    if (key.size() != key_1bl.size()) {
+        std::fprintf(stderr, "[xbox360] key_1bl.bin is %zu bytes, not 16\n", key.size());
+        return false;
+    }
+    if (fuse_file.size() != FUSE_LINES * 8) {
+        std::fprintf(stderr, "[xbox360] fuses.bin is %zu bytes, not %u (twelve big-endian lines)\n",
+                     fuse_file.size(), FUSE_LINES * 8);
+        return false;
+    }
+    std::vector<u8> logical;
+    if (nand_file.size() >= 0x210 && nand_file.size() % 0x210 == 0 && page_ecc_ok(nand_file.data())) {
+        for (size_t at = 0; at < nand_file.size(); at += 0x210)
+            logical.insert(logical.end(), nand_file.begin() + at, nand_file.begin() + at + 0x200);
+    } else if (!nand_file.empty() && nand_file.size() % 0x200 == 0) {
+        logical.assign(nand_file.begin(), nand_file.end());
+    } else {
+        std::fprintf(stderr, "[xbox360] nand.bin (%zu bytes) is neither whole 0x210-byte pages with their "
+                     "spare bytes nor whole 0x200-byte pages\n", nand_file.size());
+        return false;
+    }
+    if (logical.size() > NAND_WINDOW) {
+        std::fprintf(stderr, "[xbox360] nand.bin holds %zu logical bytes; the window is %llu\n", logical.size(),
+                     static_cast<unsigned long long>(NAND_WINDOW));
+        return false;
+    }
+    if (be16(logical.data()) != 0xff4f) {
+        std::fprintf(stderr, "[xbox360] nand.bin has no flash header (0xFF4F at 0)\n");
+        return false;
+    }
+    // A 16 MB flash at least; an image that holds less (a boot image) is followed by erased bytes.
+    logical.resize(std::max<size_t>(logical.size(), 16u << 20), 0xff);
+    nand = std::move(logical);
+    for (u32 n = 0; n < FUSE_LINES; ++n) fuses[n] = be64(fuse_file.data() + n * 8);
+    std::copy(key.begin(), key.end(), key_1bl.begin());
+    firmware_ready = true;
+    reset();
+    return true;
+}
+
+void core::load_BIOS(multi_file_set &files) {
+    std::span<const u8> nand_file, fuse_file, key;
+    for (auto &file : files.files) {
+        const auto bytes = std::span(static_cast<const u8 *>(file.buf.ptr), file.buf.size);
+        if (!std::strcmp(file.name, "nand.bin")) nand_file = bytes;
+        else if (!std::strcmp(file.name, "fuses.bin")) fuse_file = bytes;
+        else if (!std::strcmp(file.name, "key_1bl.bin")) key = bytes;
+    }
+    load_firmware(nand_file, fuse_file, key);
+}
+
+// In place of the boot ROM, its steps after the CPU starts (Free60's 1BL pseudocode, version 0x583):
+// read the second stage's flash offset from the header, check the stage's header, copy it to the
+// ROM's RAM, decrypt it with a key made from the 1BL key and its salt, then jump to it with the
+// registers the ROM leaves. The RSA signature test is the step left out, so a stage is not refused
+// for its signature; the stand-in panics where the ROM's header tests do.
+bool core::boot_stand_in() {
+    auto panic = [&](u8 code, const char *why) {
+        cpu.stop("stand-in boot ROM: panic %02x: %s", code, why);
+        return false;
+    };
+    const u32 cb_offset = be32(nand.data() + 8);
+    if ((cb_offset & 0xf) || cb_offset + 0x20 > nand.size()) return panic(0x94, "the second stage's flash offset");
+    const u8 *header = nand.data() + cb_offset;
+    const u16 magic = be16(header);
+    const u32 entry = be32(header + 8), size = be32(header + 0xc);
+    if ((magic & 0xfff) != 0x342 || size < 0x264 || size - 0x264 > 0xbd9c || (entry & 3) || entry < 0x264 ||
+        entry >= (size & ~3u) || cb_offset + size > nand.size())
+        return panic(0x95, "the second stage's header");
+    const u32 padded = (size + 0xf) & ~0xfu;
+    if (padded >= SRAM_SIZE) return panic(0x98, "the second stage's size");
+
+    std::copy(header, header + padded, sram.begin());
+    const sha1::digest digest = sha1::hmac(key_1bl, std::span<const u8>(sram.data() + 0x10, 0x10));
+    std::copy(digest.begin(), digest.begin() + 0x10, sram.begin() + 0x10);
+    rc4(std::span<const u8>(sram.data() + 0x10, 0x10), std::span<u8>(sram.data() + 0x20, padded - 0x20));
+
+    // CB_Jump: r27-r30 from 0x20-0x3F, then 0x20-0x13F and everything after the stage cleared.
+    for (u32 i = 0; i < 4; ++i) cpu.regs.gpr[27 + i] = be64(sram.data() + 0x20 + i * 8);
+    std::fill(sram.begin() + 0x20, sram.begin() + 0x140, 0);
+    std::fill(sram.begin() + padded, sram.end(), 0);
+    for (u32 r = 0; r <= 26; ++r) cpu.regs.gpr[r] = 0;
+    // The flash offset of the next stage.
+    cpu.regs.gpr[31] = cb_offset + padded;
+    cpu.regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
+    std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x\n", header[0],
+                 header[1], be16(header + 2), cb_offset, entry);
+    return true;
+}
+
+} // namespace XBOX360

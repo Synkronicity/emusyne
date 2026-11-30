@@ -1,0 +1,85 @@
+#pragma once
+#include <array>
+#include <cstdlib>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "component/cpu/ppc/ppc.h"
+#include "helpers/int.h"
+#include "helpers/physical_io.h"
+#include "helpers/sys_interface.h"
+
+// The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
+// one hardware thread; the GPU, southbridge, SMC and the flash controller's registers are not
+// here yet. An access to anything unmodelled stops the machine with a record of it.
+//
+// Addresses are from Free60's boot ROM and NAND pages (notes_recipes: design-docs/X360_BRINGUP.md).
+namespace XBOX360 {
+
+// Physical addresses. A real-mode effective address with its top bit set names one directly by its
+// low 42 bits; 0x8000020000010000 is the boot ROM's RAM.
+static constexpr u64 RAM_SIZE = 512ull << 20;
+static constexpr u64 SRAM_BASE = 0x20000010000ull; // the boot ROM's 64 KiB of RAM
+static constexpr u64 SRAM_SIZE = 0x10000;
+static constexpr u64 FUSE_BASE = 0x20000020000ull; // fuse line n at FUSE_BASE + n * 0x200
+static constexpr u32 FUSE_LINES = 12;
+static constexpr u64 POST_REG = 0x20000061010ull;  // the boot stages' progress codes, in the top byte
+static constexpr u64 NAND_BASE = 0x200c8000000ull; // the flash's logical bytes, read-only
+static constexpr u64 NAND_WINDOW = 64ull << 20;
+
+// The stand-in boot ROM maps its RAM at this effective address before it jumps to the second stage
+// (Free60's 1BL pseudocode: "sets up tlb page", then a jump to 0x2000000 + the entry point).
+static constexpr u64 BOOT_PAGE_EA = 0x2000000;
+
+// 3.2 GHz at 60 frames a second, one instruction a cycle until there is a timing model.
+static constexpr u64 CYCLES_PER_FRAME = 3'200'000'000ull / 60;
+
+struct core final : jsm_system {
+    core();
+
+    PPC::core cpu{};
+
+    struct free_deleter { void operator()(u8 *p) const { std::free(p); } };
+    // Allocated at the first power-on: a machine that is only constructed holds none.
+    std::unique_ptr<u8[], free_deleter> ram{};
+    std::array<u8, SRAM_SIZE> sram{};
+    // The flash's logical bytes (its spare bytes removed), padded with erased 0xFF bytes.
+    std::vector<u8> nand{};
+    std::array<u64, FUSE_LINES> fuses{};
+    std::array<u8, 16> key_1bl{};
+    bool firmware_ready{};
+
+    u8 post{};
+    u64 frames{};
+    bool stop_reported{};
+    bool io_described{};
+
+    struct { physical_io_device chassis{}, display{}; } pios;
+
+    // jsm_system
+    u32 finish_frame() override;
+    u32 finish_scanline() override { return 0; }
+    u32 step_master(u32 cycles) override;
+    void reset() override;
+    void load_BIOS(multi_file_set &files) override;
+    void describe_io() override;
+    void get_framevars(framevars &out) override;
+
+    // xbox360_memory.cpp
+    u64 read(u64 ea, u32 size);
+    void write(u64 ea, u32 size, u64 value);
+    u32 fetch(u64 ea);
+
+    // xbox360_firmware.cpp
+    bool load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key);
+    bool boot_stand_in();
+
+private:
+    bool translate(u64 ea, u64 &physical) const;
+    u8 *bytes_at(u64 physical, u32 size, bool writing);
+    void run_cpu(u64 budget);
+    void report_stop();
+};
+
+} // namespace XBOX360

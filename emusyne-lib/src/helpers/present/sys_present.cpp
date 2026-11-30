@@ -1003,8 +1003,9 @@ void jsm_present(jsm_system *jsm, jsm::systems which, physical_io_device &displa
         case jsm::systems::CASIO_PV1000:
             CASIO_PV1000_present(display, out_buf, out_width, out_height, present_ctx);
             break;
+        case jsm::systems::XBOX360:
         case jsm::systems::XBOX: {
-            // The Xbox's TV surface holds X8R8G8B8 words.
+            // The Xbox's TV surface holds X8R8G8B8 words, as the Xbox 360's picture does.
             const u32 width = std::min(out_width, display.display.cur_output_width);
             const u32 height = std::min(out_height, display.display.cur_output_height);
             const u32 stride = display.display.pixelometry.cols.max_visible;

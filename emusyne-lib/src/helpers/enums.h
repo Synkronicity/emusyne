@@ -51,7 +51,8 @@ namespace jsm {
         POWERBOOK100,
         PC386,
         XBOX,
-        PC_EARLY
+        PC_EARLY,
+        XBOX360
 	};
 
     constexpr bool pc_system(systems s) {

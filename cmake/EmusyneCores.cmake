@@ -17,10 +17,10 @@
 
 set(EMUSYNE_KNOWN_CORES
     apple2 atari2600 commodore64 cosmac_vip dreamcast galaksija gb gba genesis mac nds neogeo nes ngp
-    pc ps1 pv1000 sms_gg snes tg16 xbox zxspectrum)
+    pc ps1 pv1000 sms_gg snes tg16 xbox xbox360 zxspectrum)
 
 set(EMUSYNE_CORES "all" CACHE STRING
-    "Cores to build: a ;-separated list of core ids, or all. Ids: apple2 atari2600 commodore64 cosmac_vip dreamcast galaksija gb gba genesis mac nds neogeo nes ngp pc ps1 pv1000 sms_gg snes tg16 xbox zxspectrum; the pc's modes alone: pc.lle (Pentium+), pc.early (8086-486)")
+    "Cores to build: a ;-separated list of core ids, or all. Ids: apple2 atari2600 commodore64 cosmac_vip dreamcast galaksija gb gba genesis mac nds neogeo nes ngp pc ps1 pv1000 sms_gg snes tg16 xbox xbox360 zxspectrum; the pc's modes alone: pc.lle (Pentium+), pc.early (8086-486)")
 
 # The cores a build may take one mode at a time, and their mode ids (the catalog's).
 set(EMUSYNE_CORES_WITH_MODES pc)
@@ -72,6 +72,7 @@ set(EMUSYNE_CORE_SOURCES_tg16 system/tg16/ component/audio/huc6280_psg/ componen
     component/cpu/huc6280/ component/gpu/huc6202/ component/gpu/huc6260/ component/gpu/huc6270/)
 set(EMUSYNE_CORE_SOURCES_xbox system/xbox/ component/audio/ac97/ component/cpu/dsp56300/ component/cpu/x86/
     component/gpu/nvxx/ component/misc/ata/ component/scsi/ component/usb/)
+set(EMUSYNE_CORE_SOURCES_xbox360 system/xbox360/ component/cpu/ppc/)
 set(EMUSYNE_CORE_SOURCES_zxspectrum system/zxspectrum/ component/cpu/z80/)
 
 # The x86 CPUs each core runs, or each mode of a core with modes: the supported CPUs. Tests don't widen

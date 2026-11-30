@@ -61,6 +61,9 @@
 #if EMUSYNE_HAS_CORE(xbox)
 #include "system/xbox/xbox.h"
 #endif
+#if EMUSYNE_HAS_CORE(xbox360)
+#include "system/xbox360/xbox360.h"
+#endif
 #if EMUSYNE_HAS_CORE(mac)
 #include "system/mac/quadra/quadra.h"
 #endif
@@ -146,6 +149,11 @@ jsm_system *new_system(jsm::systems which, const system_config &cfg)
 #if EMUSYNE_HAS_CORE(xbox)
         case jsm::systems::XBOX:
             out = xbox_new(cfg);
+            break;
+#endif
+#if EMUSYNE_HAS_CORE(xbox360)
+        case jsm::systems::XBOX360:
+            out = xbox360_new();
             break;
 #endif
 #if EMUSYNE_HAS_CORE(pc)

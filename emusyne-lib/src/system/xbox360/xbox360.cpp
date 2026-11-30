@@ -1,0 +1,126 @@
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+#include "helpers/test_env.h"
+#include "xbox360.h"
+#include "xbox360_bus.h"
+
+jsm_system *xbox360_new() {
+    return new XBOX360::core();
+}
+
+namespace XBOX360 {
+
+// The picture: 720p until the GPU sets its own mode.
+static constexpr u32 DISPLAY_WIDTH = 1280, DISPLAY_HEIGHT = 720;
+
+core::core() {
+    std::snprintf(label, sizeof label, "Xbox 360");
+    kind = jsm::systems::XBOX360;
+    has.load_BIOS = true;
+    cpu.mem.ctx = this;
+    cpu.mem.read = [](void *ctx, u64 ea, u32 size) { return static_cast<core *>(ctx)->read(ea, size); };
+    cpu.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
+    cpu.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
+    cpu.stop("not powered on");
+}
+
+void core::describe_io() {
+    if (io_described) return;
+    io_described = true;
+    pios.chassis.init(HID_CHASSIS, true, true, true, true);
+    auto &power = pios.chassis.chassis.digital_buttons.emplace_back();
+    std::snprintf(power.name, sizeof power.name, "Power");
+    power.common_id = DBCID_ch_power;
+    power.state = 1;
+    auto &reset_button = pios.chassis.chassis.digital_buttons.emplace_back();
+    std::snprintf(reset_button.name, sizeof reset_button.name, "Reset");
+    reset_button.common_id = DBCID_ch_reset;
+    pios.display.init(HID_DISPLAY, true, true, false, true);
+    auto &display = pios.display.display;
+    display.kind = jsm::CRT;
+    display.enabled = true;
+    display.fps = 60;
+    display.cur_output_width = display.pixelometry.cols.visible = display.pixelometry.cols.max_visible = DISPLAY_WIDTH;
+    display.cur_output_height = display.pixelometry.rows.visible = display.pixelometry.rows.max_visible = DISPLAY_HEIGHT;
+    display.pixelometry.outbuf_info = {DISPLAY_WIDTH, DISPLAY_HEIGHT};
+    display.geometry.physical_aspect_ratio = {16, 9};
+    display.cur_output_bpp = 32;
+    for (u32 i = 0; i < 2; ++i) {
+        display.allocate_output(i, static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT * 4);
+        std::fill_n(static_cast<u32 *>(display.output[i]), static_cast<size_t>(DISPLAY_WIDTH) * DISPLAY_HEIGHT,
+                    0xff000000u);
+    }
+}
+
+void core::reset() {
+    cpu.reset();
+    post = 0;
+    stop_reported = false;
+    sram.fill(0);
+    if (!firmware_ready) {
+        cpu.stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
+        return;
+    }
+    // Fresh zero pages each power-on, which the system maps as they are touched.
+    ram.reset(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
+    if (!ram) {
+        cpu.stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
+        return;
+    }
+    // XBOX360_TRACE=N prints the first N instructions as they run.
+    if (const char *trace = test_env("XBOX360_TRACE")) cpu.trace = std::strtoull(trace, nullptr, 0);
+    boot_stand_in();
+}
+
+void core::run_cpu(u64 budget) {
+    if (!cpu.stopped) cpu.run(budget);
+    if (cpu.stopped && !stop_reported) report_stop();
+}
+
+// Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
+void core::report_stop() {
+    stop_reported = true;
+    const auto &r = cpu.regs;
+    std::fprintf(stderr, "[xbox360] stopped after %llu instructions: %s\n",
+                 static_cast<unsigned long long>(cpu.cycles), cpu.stop_reason);
+    if (!firmware_ready) return;
+    std::fprintf(stderr, "[xbox360]   POST %02x  pc %016llx  lr %016llx  ctr %016llx\n", post,
+                 static_cast<unsigned long long>(r.pc), static_cast<unsigned long long>(r.lr),
+                 static_cast<unsigned long long>(r.ctr));
+    std::fprintf(stderr, "[xbox360]   msr %016llx  cr %08x  xer %08x\n", static_cast<unsigned long long>(r.msr),
+                 r.cr, r.xer);
+    for (u32 i = 0; i < 32; i += 4)
+        std::fprintf(stderr, "[xbox360]   r%-2u %016llx  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx\n", i,
+                     static_cast<unsigned long long>(r.gpr[i]), i + 1, static_cast<unsigned long long>(r.gpr[i + 1]),
+                     i + 2, static_cast<unsigned long long>(r.gpr[i + 2]), i + 3,
+                     static_cast<unsigned long long>(r.gpr[i + 3]));
+    u64 physical{};
+    if (translate(r.pc, physical))
+        if (const u8 *p = bytes_at(physical, 4, false)) {
+            const u32 op = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+            char text[80];
+            PPC::disassemble(op, r.pc, text, sizeof text);
+            std::fprintf(stderr, "[xbox360]   at pc: %08x  %s\n", op, text);
+        }
+}
+
+u32 core::finish_frame() {
+    run_cpu(CYCLES_PER_FRAME);
+    ++frames;
+    return 0;
+}
+
+u32 core::step_master(u32 cycles) {
+    run_cpu(cycles);
+    return 0;
+}
+
+void core::get_framevars(framevars &out) {
+    out = {};
+    out.master_frame = frames;
+    out.master_cycle = cpu.cycles;
+}
+
+} // namespace XBOX360

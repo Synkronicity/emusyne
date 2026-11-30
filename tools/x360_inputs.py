@@ -7,6 +7,7 @@ PACKAGE.zip is J-Runner-with-Extras.zip, release V3.4.0 r8, downloaded by hand (
 the address). Nothing in it is run. Into OUT go:
 
   package/...      the board's XeLL boot images, XeLL itself, its SMC image and SMC config
+  nand.bin         the board's zero-paired JTAG image: the emulator's first boot image
   key_1bl.bin      the 1BL key, read out of the package's xeBuild/options.ini
   cpu_key.txt      the fixed, well-formed CPU key every image built here shares
   fuses.txt/.bin   the twelve fuse lines for that key
@@ -93,6 +94,15 @@ def main(argv=None):
     run(['fuses', os.path.join(out, 'fuses.txt'), '--cpu-key', cpu_key, '--console', 'phat'
          if args.board in ('xenon', 'zephyr', 'falcon', 'jasper') else 'slim'])
     run(['kv', os.path.join(out, 'kv_blank.bin'), '--cpu-key', cpu_key, '--blank'])
+
+    # OUT doubles as the emulator's firmware folder (--bios): nand.bin, fuses.bin and key_1bl.bin.
+    # The JTAG image's chain is stock and zero-paired, so it boots as it is with the CPU key unused.
+    jtag = os.path.join(out, 'package', 'common', 'xell-images', 'jtag', args.board + '.bin')
+    if os.path.exists(jtag):
+        with open(jtag, 'rb') as src, open(os.path.join(out, 'nand.bin'), 'wb') as dst:
+            dst.write(src.read())
+    else:
+        print(f'the package has no JTAG image for {args.board}: no nand.bin')
 
     image = os.path.join(out, 'package', 'common', 'xell-images', 'glitch2', args.board.upper() + '.ecc')
     key = '@' + os.path.join(out, 'key_1bl.bin')

@@ -1,0 +1,130 @@
+#include <cstdarg>
+#include <cstdio>
+
+#include "ppc.h"
+
+namespace PPC {
+
+void core::reset() {
+    regs = {};
+    // Boot code runs 64-bit and in hypervisor state.
+    regs.msr = MSR_SF | MSR_HV;
+    cycles = 0;
+    cia = 0;
+    stopped = false;
+    stop_reason[0] = 0;
+}
+
+void core::stop(const char *fmt, ...) {
+    if (stopped) return; // the first reason is the one that matters
+    stopped = true;
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(stop_reason, sizeof stop_reason, fmt, args);
+    va_end(args);
+}
+
+u64 core::run(u64 budget) {
+    u64 done = 0;
+    while (done < budget && !stopped) {
+        cia = regs.pc;
+        const u32 op = mem.fetch(mem.ctx, cia);
+        if (stopped) break;
+        const op_entry *e = decode(op);
+        if (!e) {
+            stop("unknown instruction %08x at %016llx", op, static_cast<unsigned long long>(cia));
+            break;
+        }
+        if (trace) {
+            --trace;
+            char text[80];
+            disassemble(op, cia, text, sizeof text);
+            std::fprintf(stderr, "[ppc] %016llx  %08x  %s\n", static_cast<unsigned long long>(cia), op, text);
+        }
+        regs.pc = next_address(cia + 4);
+        e->exec(*this, op);
+        if (stopped) {
+            // The machine refused an access: the instruction did not complete.
+            regs.pc = cia;
+            break;
+        }
+        ++done;
+        ++cycles;
+        // The time base runs at 1/64 of the 3.2 GHz core clock (50 MHz); one cycle an instruction
+        // until there is a timing model. A decrementer reaching zero raises nothing yet.
+        if ((cycles & 63) == 0) {
+            ++regs.tb;
+            --regs.dec;
+            --regs.hdec;
+        }
+    }
+    return done;
+}
+
+// Book III's SPR numbers. Those the boot chain is not seen to use stop the CPU, so each new one is
+// added knowingly.
+bool core::read_spr(u32 spr, u64 &v) {
+    switch (spr) {
+        case 1: v = regs.xer; return true;
+        case 8: v = regs.lr; return true;
+        case 9: v = regs.ctr; return true;
+        case 18: v = regs.dsisr; return true;
+        case 19: v = regs.dar; return true;
+        case 22: v = regs.dec; return true;
+        case 26: v = regs.srr0; return true;
+        case 27: v = regs.srr1; return true;
+        case 136: v = regs.ctrl; return true;
+        case 268: v = regs.tb; return true;
+        case 269: v = regs.tb >> 32; return true;
+        case 272: case 273: case 274: case 275: v = regs.sprg[spr - 272]; return true;
+        case 287: v = XENON_PVR; return true;
+        case 304: case 305: v = regs.hsprg[spr - 304]; return true;
+        case 310: v = regs.hdec; return true;
+        case 313: v = regs.hrmor; return true;
+        case 314: v = regs.hsrr0; return true;
+        case 315: v = regs.hsrr1; return true;
+        case 318: v = regs.lpcr; return true;
+        case 319: v = regs.lpidr; return true;
+        case 1008: v = regs.hid[0]; return true;
+        case 1009: v = regs.hid[1]; return true;
+        case 1012: v = regs.hid[4]; return true;
+        case 1017: v = regs.hid[6]; return true;
+        case 1023: v = regs.pir; return true;
+        default:
+            stop("mfspr of SPR %u at %016llx", spr, static_cast<unsigned long long>(cia));
+            return false;
+    }
+}
+
+bool core::write_spr(u32 spr, u64 v) {
+    switch (spr) {
+        case 1: regs.xer = static_cast<u32>(v); return true;
+        case 8: regs.lr = v; return true;
+        case 9: regs.ctr = v; return true;
+        case 18: regs.dsisr = v; return true;
+        case 19: regs.dar = v; return true;
+        case 22: regs.dec = static_cast<u32>(v); return true;
+        case 26: regs.srr0 = v; return true;
+        case 27: regs.srr1 = v; return true;
+        case 152: regs.ctrl = v; return true;
+        case 272: case 273: case 274: case 275: regs.sprg[spr - 272] = v; return true;
+        case 284: regs.tb = (regs.tb & 0xffffffff00000000ull) | (v & 0xffffffffull); return true;
+        case 285: regs.tb = (regs.tb & 0xffffffffull) | (v << 32); return true;
+        case 304: case 305: regs.hsprg[spr - 304] = v; return true;
+        case 310: regs.hdec = static_cast<u32>(v); return true;
+        case 313: regs.hrmor = v; return true;
+        case 314: regs.hsrr0 = v; return true;
+        case 315: regs.hsrr1 = v; return true;
+        case 318: regs.lpcr = v; return true;
+        case 319: regs.lpidr = v; return true;
+        case 1008: regs.hid[0] = v; return true;
+        case 1009: regs.hid[1] = v; return true;
+        case 1012: regs.hid[4] = v; return true;
+        case 1017: regs.hid[6] = v; return true;
+        default:
+            stop("mtspr to SPR %u at %016llx", spr, static_cast<unsigned long long>(cia));
+            return false;
+    }
+}
+
+} // namespace PPC
