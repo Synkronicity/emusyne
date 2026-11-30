@@ -476,6 +476,8 @@ private:
         f32 line_width;
         u32 target_key;
         f32 eye_shift, convergence;
+        f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
+        f32 unused; // viewport is a vec2 in nvxx.frag, 8-byte aligned
         f32 viewport[2];
     };
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,

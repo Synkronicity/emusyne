@@ -76,7 +76,7 @@ layout(push_constant) uniform Push {
     uint target_key;
 #ifdef NVXX_W_PLANE
     float eye_shift, convergence; // the vertex stage's
-    vec2 viewport_size;
+    layout(offset = 72) vec2 viewport_size; // past the vertex stage's depth_rcp
 #endif
 } pc;
 

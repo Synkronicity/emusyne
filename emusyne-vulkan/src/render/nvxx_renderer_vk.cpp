@@ -1290,6 +1290,7 @@ void NVxx_renderer::add_lod_biases(draw_state_gpu &state, const NVxx::graphics::
 void NVxx_renderer::set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                               const NVxx::graphics::render_state_t &state, VkCommandBuffer command) {
     const f32 scale = push.depth_scale;
+    push.depth_rcp = 1.f / scale;
     const auto as_float = [](u32 bits) { f32 value; std::memcpy(&value, &bits, 4); return value; };
     // The polygon offset: a factor of the face's depth slope plus a bias in those units;
     // the slope is per pixel.

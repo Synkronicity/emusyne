@@ -46,6 +46,7 @@ layout(push_constant) uniform Push {
     uint target_key;
     float eye_shift, convergence;
 #endif
+    layout(offset = 64) float depth_rcp; // 1 / depth_scale, rounded once
 } pc;
 
 layout(set=1,binding=6) readonly buffer Transformed { vec4 transformed[]; };
@@ -111,7 +112,13 @@ void main() {
     // The rasteriser clips what lies in front of z = 0 or beyond the depth buffer's range, or, with
     // the clip range clamped, clamps it. A w-buffer's too: its depth is w, but z is still the near
     // and far planes.
-    float z = p.z / pc.depth_scale + pc.depth_bias;
+    // The depth in the buffer's units over its whole range, rounded once: Vulkan lets a driver divide
+    // to 2.5 ulps (a reciprocal times p.z), and in the top half of a 24-bit buffer one ulp is a whole
+    // unit. The product's remainder, exact with a fused fma, corrects the quotient to the rounded one.
+    precise float quotient = p.z * pc.depth_rcp;
+    precise float remainder = fma(-quotient, pc.depth_scale, p.z);
+    quotient = fma(remainder, pc.depth_rcp, quotient);
+    float z = quotient + pc.depth_bias;
     // The clip range culls give or take a unit, and over the buffer's whole range the rasteriser's
     // clip stands for it: a depth within a unit past either end of the buffer lies on that end,
     // counted in the buffer's units.
