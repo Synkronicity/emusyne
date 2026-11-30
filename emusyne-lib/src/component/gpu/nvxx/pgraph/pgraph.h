@@ -218,7 +218,8 @@ struct graphics {
         std::vector<raw_part> raw_parts;
         std::vector<std::array<u32, 16>> raw_layouts;
         u32 count{}, prim{};
-        struct draw_part { u32 count{}, cull_face{}; };
+        struct draw_part { u32 count : 24 {}, prim : 8 {}; u32 cull_face{}; };
+        static_assert(sizeof(draw_part) == 8);
         std::vector<draw_part> parts;
         u32 prog_start{}, execution_mode{};
         tex_stage_t stages[4]{};

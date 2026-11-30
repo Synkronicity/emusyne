@@ -1,6 +1,7 @@
 #include "render_batch.h"
 #include "nvxx.h"
 #include "texture/format.h"
+#include "primitive_faces.h"
 #include <algorithm>
 #include <cstring>
 
@@ -74,7 +75,8 @@ bool same_but_vertices(const graphics::draw_capture_t &a, const graphics::draw_c
                            static_cast<size_t>(to - from)) == 0;
     };
     const auto one_face = [](u32 face) { return face == 0x0404 || face == 0x0405; };
-    return a.prim == b.prim && a.program == b.program && a.constants == b.constants &&
+    return (a.prim == b.prim || (triangle_family(a.prim) && triangle_family(b.prim))) && a.program == b.program &&
+           a.constants == b.constants &&
            a.fixed_function == b.fixed_function && a.prog_start == b.prog_start &&
            a.execution_mode == b.execution_mode && a.count_zpass == b.count_zpass && a.vfmt == b.vfmt &&
            same(a.stages, a.rs.cull_enable) && same(a.rs.front_face, a.eye_vector) &&
@@ -101,6 +103,7 @@ bool samples_own_target(const graphics::draw_capture_t &draw) {
 }
 
 constexpr u32 merged_vertices = 1u << 16;
+static_assert(merged_vertices < (1u << 24), "a part's count fits draw_part::count");
 }
 
 namespace {
@@ -112,7 +115,7 @@ template<class T> void reserve_for(std::vector<T> &v, size_t need, size_t enough
 template<class Append>
 void join_vertices(core::host_interface &host, graphics::draw_capture_t &last, size_t bytes, const Append &append,
                    const std::array<u32, 16> &raw_at, const u32 *elements, u32 low, u32 high, u32 first, u32 count,
-                   u32 cull_face) {
+                   u32 cull_face, u32 prim) {
     const bool indexed = elements != nullptr;
     const bool same_layout = raw_at == last.raw_at;
     u32 stride = 0;
@@ -159,9 +162,9 @@ void join_vertices(core::host_interface &host, graphics::draw_capture_t &last, s
             host.part_spares.pop_back();
             last.parts.clear();
         }
-        last.parts.push_back({last.count, last.rs.cull_face});
+        last.parts.push_back({last.count, last.prim, last.rs.cull_face});
     }
-    last.parts.push_back({count, cull_face});
+    last.parts.push_back({count, prim, cull_face});
     ++host.merged_draws;
     last.count += count;
 }
@@ -201,7 +204,8 @@ bool core::merge_draw(graphics::draw_capture_t &s) {
     const size_t before = last->raw.size();
 #endif
     join_vertices(host, *last, s.raw.size(), [&](std::vector<u8> &to) { to.insert(to.end(), s.raw.begin(), s.raw.end()); },
-                  s.raw_at, indexed ? s.raw_indices.data() : nullptr, s.raw_low, s.raw_high, s.raw_first, s.count, s.rs.cull_face);
+                  s.raw_at, indexed ? s.raw_indices.data() : nullptr, s.raw_low, s.raw_high, s.raw_first, s.count, s.rs.cull_face,
+                  s.prim);
 #if defined(NVXX_KEPT_VERTICES)
     extend_raw_span(*last, before, s.raw.size(), runs, nruns, run_bytes);
 #endif
@@ -216,7 +220,9 @@ bool core::join_same_state(const vertex_source &source, u32 count, u32 first, co
         host.flipped_at == host.render_commands.size())
         return false;
     auto *last = std::get_if<graphics::draw_capture_t>(&host.render_commands.back());
-    if (!last || !last->raw_pending || last->prim != pgraph.primitive_mode || last->raw_indices.empty() != !elements ||
+    if (!last || !last->raw_pending ||
+        (last->prim != pgraph.primitive_mode && !(triangle_family(last->prim) && triangle_family(pgraph.primitive_mode))) ||
+        last->raw_indices.empty() != !elements ||
         static_cast<u64>(last->count) + count > merged_vertices)
         return false;
     if (!host.same_state_samples_own) host.same_state_samples_own = samples_own_target(*last) ? 2 : 1;
@@ -231,7 +237,7 @@ bool core::join_same_state(const vertex_source &source, u32 count, u32 first, co
     const size_t before = last->raw.size();
 #endif
     join_vertices(host, *last, source.bytes, [&](std::vector<u8> &to) { source.append(to); }, source.raw_at, elements,
-                  source.low, source.high, first, count, pgraph.render_state.cull_face);
+                  source.low, source.high, first, count, pgraph.render_state.cull_face, pgraph.primitive_mode);
 #if defined(NVXX_KEPT_VERTICES)
     extend_raw_span(*last, before, source.bytes, runs, nruns, run_bytes);
 #endif

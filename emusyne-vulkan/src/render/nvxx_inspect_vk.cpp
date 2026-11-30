@@ -341,7 +341,7 @@ void NVxx_inspector::stencil_image(const std::vector<u8> &stencil, std::vector<u
 }
 
 namespace {
-constexpr u32 capture_magic = 0x4658564e, capture_version = 8;
+constexpr u32 capture_magic = 0x4658564e, capture_version = 9;
 
 struct capture_writer {
     std::FILE *file{};
@@ -449,11 +449,16 @@ bool read_command(capture_reader &in, u32 version, NVxx::graphics::render_comman
             in.vec(draw.elements);
             in.vec(draw.raw);
             in.vec(draw.raw_indices);
-            if (version >= 4) in.vec(draw.parts);
-            else if (version == 3) {
+            if (version >= 9) in.vec(draw.parts);
+            else if (version >= 4) {
+                struct part7 { u32 count, cull_face; };
+                std::vector<part7> parts;
+                in.vec(parts);
+                for (const auto &p : parts) draw.parts.push_back({p.count, draw.prim, p.cull_face});
+            } else if (version == 3) {
                 std::vector<u32> counts;
                 in.vec(counts);
-                for (const u32 count : counts) draw.parts.push_back({count, draw.rs.cull_face});
+                for (const u32 count : counts) draw.parts.push_back({count, draw.prim, draw.rs.cull_face});
             }
             if (version >= 6) {
                 in.vec(draw.raw_parts);

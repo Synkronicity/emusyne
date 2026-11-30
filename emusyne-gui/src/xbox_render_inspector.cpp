@@ -15,6 +15,7 @@
 #include "imgui.h"
 #include "my_texture.h"
 #include "component/gpu/nvxx/inspect.h"
+#include "component/gpu/nvxx/primitive_faces.h"
 #include "component/gpu/nvxx/texture/format.h"
 #include "render/nvxx_host_renderer_vk.h"
 #include "render/nvxx_inspect_vk.h"
@@ -203,19 +204,13 @@ const std::vector<std::array<float, 4>> &positions_of(xbox_inspector_state &s, s
 // others as one (draw_capture_t::parts) its own primitives.
 std::vector<u32> faces_of(const NVxx::graphics::draw_capture_t &draw) {
     std::vector<u32> faces;
-    const auto assemble = [&](u32 from, u32 n) {
-        const auto face = [&](u32 a, u32 b, u32 c) { faces.insert(faces.end(), {from + a, from + b, from + c}); };
-        switch (draw.prim) {
-            case 5: for (u32 i = 0; i + 2 < n; i += 3) face(i, i + 1, i + 2); break;
-            case 6: for (u32 i = 0; i + 2 < n; ++i) face(i, i + 1, i + 2); break;
-            case 7: case 10: for (u32 i = 1; i + 1 < n; ++i) face(0, i, i + 1); break;
-            case 8: for (u32 i = 0; i + 3 < n; i += 4) face(i, i + 1, i + 2), face(i, i + 2, i + 3); break;
-            case 9: for (u32 i = 0; i + 3 < n; i += 2) face(i, i + 1, i + 3), face(i, i + 3, i + 2); break;
-            default: break;
-        }
+    const auto assemble = [&](u32 from, u32 n, u32 prim) {
+        NVxx::primitive_faces(prim, n, true, [&](u32 a, u32 b, u32 c, u32) {
+            faces.insert(faces.end(), {from + a, from + b, from + c});
+        });
     };
-    if (draw.parts.empty()) assemble(0, draw.count);
-    else for (u32 from = 0; const auto &part : draw.parts) assemble(from, part.count), from += part.count;
+    if (draw.parts.empty()) assemble(0, draw.count, draw.prim);
+    else for (u32 from = 0; const auto &part : draw.parts) assemble(from, part.count, part.prim), from += part.count;
     return faces;
 }
 
