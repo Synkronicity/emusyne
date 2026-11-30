@@ -16,7 +16,7 @@ enum : u32 {
     OpShiftRightLogical = 194, OpShiftLeftLogical = 196, OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199,
     OpNot = 200, OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249,
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpReturnValue = 254, OpUnreachable = 255,
-    OpNoLine = 317, OpModuleProcessed = 330, OpTerminateInvocation = 4416, DecorationSpecId = 1
+    OpNoLine = 317, OpModuleProcessed = 330, OpTerminateInvocation = 4416, DecorationSpecId = 1, DecorationNonWritable = 24
 };
 bool terminates(u32 op) {
     return (op >= OpBranch && op <= OpUnreachable) || op == OpTerminateInvocation;
@@ -281,7 +281,10 @@ struct trimmer {
                 case OpLine: case OpNoLine: case OpModuleProcessed: continue;
                 case OpDecorate:
                     if (w[2] == DecorationSpecId) continue;
-                    // A decoration of something in a function says it must not be changed.
+                    // NonWritable on a function's variable (glslang gives it to a constant array indexed at run time)
+                    // only says what the code already does: dropped, so the variable may go with its code.
+                    if (w[2] == DecorationNonWritable && !module_level[w[1]]) continue;
+                    // Any other decoration of something in a function says it must not be changed.
                     if (!module_level[w[1]]) return {};
                     break;
                 case OpConstantTrue: values[w[2]] = 1; break;

@@ -137,8 +137,10 @@ void STAGE(texture_stage)(STAGE_ONLY) {
             // The console compares each of the 2x2 texels its MAG filter weighs (the one uv lies in, when
             // nearest) and weights the passes bilinearly, 255 x the sum rounded half up. In the integer
             // formats the depths are whole units and R is floor(R / |Q|).
-            const float depth_most[4]=float[4](65535.0,16777215.0,511.9375,1e30);
-            float depth_max=depth_most[((ti.z>>3u)&1u)|((ti.z>>5u)&2u)];
+            // Chosen, not indexed: a constant array indexed at run time is a decorated variable of the function,
+            // which spirv_trim takes as a reason to leave the whole module alone.
+            const uint depth_kind=((ti.z>>3u)&1u)|((ti.z>>5u)&2u);
+            float depth_max=depth_kind==0u?65535.0:depth_kind==1u?16777215.0:depth_kind==2u?511.9375:1e30;
             bool integer=(ti.z&64u)==0u;
             float q=abs(p.w)>1e-30?p.w:1.0;
             float reference=mode!=2u?0.0:integer?floor(clamp(p.z/abs(q),0.0,depth_max)):clamp(p.z/q,0.0,depth_max);
