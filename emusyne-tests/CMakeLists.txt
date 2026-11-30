@@ -362,6 +362,21 @@ foreach(target IN LISTS _legacy_test_targets)
     endif()
 endforeach()
 
+# Xenia's PowerPC instruction tests on the Xbox 360's CPU core. That core has no EL1 backend:
+# its in-process interpreter is the backend, so it runs without --legacy. The vectors come from
+# tools/ppc_xenia_tests.py into ~/dev/ppc_xenia; without them the test skips.
+emusyne_core_selected(_tests_xbox360 xbox360)
+if(_tests_xbox360)
+    add_executable(ppc-xenia-tests "src/cpu-tests/ppc_xenia_tests.cpp")
+    target_link_libraries(ppc-xenia-tests PRIVATE emusyne-lib)
+    target_include_directories(ppc-xenia-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET ppc-xenia-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME ppc-xenia COMMAND ppc-xenia-tests)
+        set_tests_properties(ppc-xenia PROPERTIES LABELS "cpu;offline" TIMEOUT 300 SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
 # Instruction decoding for the debugger views; executes no guest code.
 add_executable(x86-disassembler-tests src/system-tests/x86_disassembler_tests.cpp
         ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/cpu/x86/x86_disassembler.cpp
