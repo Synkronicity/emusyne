@@ -23,6 +23,7 @@ core::core() {
     cpu.mem.read = [](void *ctx, u64 ea, u32 size) { return static_cast<core *>(ctx)->read(ea, size); };
     cpu.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
     cpu.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
+    soc.fuses = &fuses;
     cpu.stop("not powered on");
 }
 
@@ -56,6 +57,7 @@ void core::describe_io() {
 
 void core::reset() {
     cpu.reset();
+    soc.reset();
     post = 0;
     stop_reported = false;
     sram.fill(0);

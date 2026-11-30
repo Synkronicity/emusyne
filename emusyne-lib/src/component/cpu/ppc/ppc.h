@@ -108,6 +108,11 @@ struct regs_t {
     u64 srr0{}, srr1{}, hsrr0{}, hsrr1{};
     u64 sprg[4]{}, hsprg[2]{};
     u64 dar{}, dsisr{}, hrmor{}, lpcr{}, lpidr{};
+    // An HRMOR write waits for the next context-synchronizing instruction: Book III asks software to
+    // follow one with such an instruction, and CB 8192 sets it right before an rfid, which is
+    // fetched from where the code was.
+    u64 hrmor_next{};
+    bool hrmor_staged{};
     u64 hid[7]{};
     u64 ctrl{};
     u64 tb{};
@@ -120,6 +125,9 @@ struct regs_t {
     // when translation is modelled; nothing reads it for addressing yet.
     struct slb_entry { u64 esid{}, vsid{}; };
     slb_entry slb[64]{};
+    // SPRs 946-951, the Cell-family core's software TLB access (index hint, index, VPN, RPN, real
+    // mode type). Held as written: no TLB is built from them until translation is modelled.
+    u64 tlb_access[6]{};
 };
 
 struct core {
@@ -143,6 +151,13 @@ struct core {
     // Book III special-purpose registers. Unknown numbers stop the CPU.
     bool read_spr(u32 spr, u64 &value);
     bool write_spr(u32 spr, u64 value);
+    // isync, rfid and hrfid: staged register changes take effect.
+    void context_synchronize() {
+        if (regs.hrmor_staged) {
+            regs.hrmor = regs.hrmor_next;
+            regs.hrmor_staged = false;
+        }
+    }
 
     bool mode64() const { return (regs.msr & MSR_SF) != 0; }
     // The next instruction address in this mode: 32-bit mode keeps only the low word.

@@ -556,6 +556,7 @@ void op_dcbz(core &c, u32 op) {
 // ---- System ----
 
 void op_sync(core &, u32) {}
+void op_isync(core &c, u32) { c.context_synchronize(); }
 inline u32 spr_field(u32 op) { return ((op >> 16) & 31) | (((op >> 11) & 31) << 5); }
 void op_mfspr(core &c, u32 op) {
     u64 v = 0;
@@ -578,10 +579,12 @@ void op_mtmsrd(core &c, u32 op) {
 }
 void op_mtmsr(core &c, u32 op) { c.regs.msr = (c.regs.msr & 0xffffffff00000000ull) | zext32(gpr(c, rd(op))); }
 void op_rfid(core &c, u32) {
+    c.context_synchronize();
     c.regs.msr = c.regs.srr1;
     c.regs.pc = c.next_address(c.regs.srr0 & ~3ull);
 }
 void op_hrfid(core &c, u32) {
+    c.context_synchronize();
     c.regs.msr = c.regs.hsrr1;
     c.regs.pc = c.next_address(c.regs.hsrr0 & ~3ull);
 }
@@ -805,7 +808,7 @@ constexpr op_entry table[] = {
     // System.
     {M_X, X(31, 598), "sync", form::none, op_sync},
     {M_X, X(31, 854), "eieio", form::none, op_sync},
-    {M_X, X(19, 150), "isync", form::none, op_sync},
+    {M_X, X(19, 150), "isync", form::none, op_isync},
     {M_X, X(31, 339), "mfspr", form::spr_read, op_mfspr},
     {M_X, X(31, 467), "mtspr", form::spr_write, op_mtspr},
     {M_X, X(31, 371), "mftb", form::spr_read, op_mftb},

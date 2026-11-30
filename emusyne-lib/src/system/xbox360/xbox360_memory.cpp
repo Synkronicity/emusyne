@@ -4,28 +4,35 @@
 
 namespace XBOX360 {
 
-// Real mode only. A top bit set names the low 42 bits as the physical address; the boot ROM's page
-// maps BOOT_PAGE_EA to its RAM; any other address below 512 MB is RAM. HRMOR, and translation with
-// MSR IR/DR set, are not applied yet.
+// Hypervisor real mode only; translation with MSR IR/DR set is not modelled yet. A top bit set
+// names the low 42 bits as the physical address. Otherwise the address is ORed with HRMOR (CB 8192
+// sets HRMOR to 0x17A03000000 and rfids to 0x030036C0, where it has copied itself at +0x36C0).
+// While HRMOR is zero, the stand-in boot ROM's page maps BOOT_PAGE_EA to its RAM.
 bool core::translate(u64 ea, u64 &physical) const {
     if (ea >> 63) {
         physical = ea & 0x3ffffffffffull;
         return true;
     }
-    if (ea >= BOOT_PAGE_EA && ea < BOOT_PAGE_EA + SRAM_SIZE) {
+    const u64 hrmor = cpu.regs.hrmor;
+    if (!hrmor && ea >= BOOT_PAGE_EA && ea < BOOT_PAGE_EA + SRAM_SIZE) {
         physical = SRAM_BASE + (ea - BOOT_PAGE_EA);
         return true;
     }
-    if (ea < RAM_SIZE) {
-        physical = ea;
-        return true;
-    }
-    return false;
+    physical = (ea & 0x3ffffffffffull) | hrmor;
+    return true;
 }
 
 // The bytes of a plain-memory region, or nullptr for registers and unmapped space.
 u8 *core::bytes_at(u64 physical, u32 size, bool writing) {
     if (physical + size <= RAM_SIZE) return ram ? ram.get() + physical : nullptr;
+    // RAM's protected views: bit 40 marks one, bits 32-39 choose how it is encrypted or hashed and
+    // with which key, and the low word is the RAM address. CB 8192 clears and copies itself to
+    // 0x17A03000000 (RAM 0x03000000). The split is inferred from that use. Encryption and hashing are
+    // identity here, as software cannot see them, so every view is the RAM itself.
+    if ((physical >> 40) == 1) {
+        const u64 address = physical & 0xffffffffull;
+        if (address + size <= RAM_SIZE) return ram ? ram.get() + address : nullptr;
+    }
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
     // The flash window reads the logical bytes; writes go through the controller's registers.
     if (!writing && physical >= NAND_BASE && physical + size <= NAND_BASE + nand.size())
@@ -48,6 +55,7 @@ u64 core::read(u64 ea, u32 size) {
     if (physical >= FUSE_BASE && physical < FUSE_BASE + FUSE_LINES * 0x200 && size == 8 &&
         ((physical - FUSE_BASE) & 0x1ff) == 0)
         return fuses[(physical - FUSE_BASE) / 0x200];
+    if (u64 v{}; physical >= SOC::BASE && physical < SOC::END && soc.read(physical, size, v)) return v;
     cpu.stop("read of %u bytes at %016llx (physical %011llx): unmodelled", size, static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));
     return 0;
@@ -69,6 +77,7 @@ void core::write(u64 ea, u32 size, u64 value) {
         post = code;
         return;
     }
+    if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) return;
     cpu.stop("write of %u bytes (%016llx) at %016llx (physical %011llx): unmodelled", size,
              static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));

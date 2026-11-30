@@ -9,6 +9,7 @@
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
 #include "helpers/sys_interface.h"
+#include "xbox360_soc.h"
 
 // The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
 // one hardware thread; the GPU, southbridge, SMC and the flash controller's registers are not
@@ -49,6 +50,7 @@ struct core final : jsm_system {
     std::array<u64, FUSE_LINES> fuses{};
     std::array<u8, 16> key_1bl{};
     bool firmware_ready{};
+    SOC::core soc{};
 
     u8 post{};
     u64 frames{};

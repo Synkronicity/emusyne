@@ -80,11 +80,12 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 287: v = XENON_PVR; return true;
         case 304: case 305: v = regs.hsprg[spr - 304]; return true;
         case 310: v = regs.hdec; return true;
-        case 313: v = regs.hrmor; return true;
+        case 313: v = regs.hrmor_staged ? regs.hrmor_next : regs.hrmor; return true;
         case 314: v = regs.hsrr0; return true;
         case 315: v = regs.hsrr1; return true;
         case 318: v = regs.lpcr; return true;
         case 319: v = regs.lpidr; return true;
+        case 946: case 947: case 948: case 949: case 950: case 951: v = regs.tlb_access[spr - 946]; return true;
         case 1008: v = regs.hid[0]; return true;
         case 1009: v = regs.hid[1]; return true;
         case 1012: v = regs.hid[4]; return true;
@@ -112,11 +113,16 @@ bool core::write_spr(u32 spr, u64 v) {
         case 285: regs.tb = (regs.tb & 0xffffffffull) | (v << 32); return true;
         case 304: case 305: regs.hsprg[spr - 304] = v; return true;
         case 310: regs.hdec = static_cast<u32>(v); return true;
-        case 313: regs.hrmor = v; return true;
+        case 313:
+            regs.hrmor_next = v;
+            regs.hrmor_staged = true;
+            return true;
         case 314: regs.hsrr0 = v; return true;
         case 315: regs.hsrr1 = v; return true;
         case 318: regs.lpcr = v; return true;
         case 319: regs.lpidr = v; return true;
+        // CB 8192 loads one TLB entry through these (947, 949, then 948) before it moves itself.
+        case 946: case 947: case 948: case 949: case 950: case 951: regs.tlb_access[spr - 946] = v; return true;
         case 1008: regs.hid[0] = v; return true;
         case 1009: regs.hid[1] = v; return true;
         case 1012: regs.hid[4] = v; return true;
