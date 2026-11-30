@@ -1,0 +1,253 @@
+import contextlib
+import io
+import os
+import random
+import tempfile
+import unittest
+
+import x360_nand as nand
+
+
+def code_like(rng, size):
+    """Low-entropy filler, so a rightly decrypted stage reads as code and a wrong key as noise."""
+    return rng.randbytes(16) * (size // 16)
+
+
+def plain_stages(rng, split=False):
+    sizes = (('CB_A', 0x400, 9188), ('CB_B', 0x600, 9188)) if split else (('CB', 0x800, 6723),)
+    sizes += (('CD', 0x300, 6723), ('CE', 0x900, 1888), ('CF', 0x200, 17559), ('CG', 0x500, 17559))
+    return {name: nand.wrap_stage(code_like(rng, size), name, build) for name, size, build in sizes}
+
+
+def without_salt(blob, name):
+    at = nand.SALT_AT.get(name[:2], 0x10)
+    return blob[:at] + blob[at + 16:]
+
+
+def quiet(argv):
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        code = nand.main(argv)
+    return code, out.getvalue()
+
+
+class PrimitiveTests(unittest.TestCase):
+    def test_rc4_standard_vector(self):
+        # RFC 6229, 40-bit key, stream offset zero.
+        self.assertEqual(nand.rc4(bytes.fromhex('0102030405'), bytes(16)).hex(),
+                         'b2396305f03dc027ccc3524a0a1118a8')
+
+    def test_ecc_matches_libxenon(self):
+        # From libxenon's sfcx_calcecc_ex compiled natively (its word load written little-endian).
+        ramp = bytes(i & 0xFF for i in range(512))
+        first = bytearray(16)
+        first[0], first[5] = 5, 0xFF
+        second = bytearray(16)
+        second[1], second[2], second[5] = 0x34, 0x02, 0xFF
+        for data, spare, want in ((bytes(512), bytes(16), '80f86c77'),
+                                  (b'\xff' * 512, bytes(16), 'c076ee5f'),
+                                  (ramp, bytes(first), 'c0f3971b'),
+                                  (ramp, bytes(second), '4007332b')):
+            self.assertEqual(nand.ecc_bytes(nand.ecc_value(data, spare), 0).hex(), want)
+
+    def test_ecc_table_agrees_with_bit_loop(self):
+        rng = random.Random(7)
+        for _ in range(40):
+            data, spare = rng.randbytes(512), rng.randbytes(16)
+            self.assertEqual(nand.ecc_value(data, spare), nand.ecc_serial(data, spare))
+
+    def test_ecc_keeps_the_six_bits_it_shares_a_byte_with(self):
+        spare = bytearray(16)
+        spare[12] = 0x2C
+        stored = nand.ecc_bytes(nand.ecc_value(bytes(512), spare), spare[12])
+        self.assertEqual(stored[0] & 0x3F, 0x2C)
+        spare[12:16] = stored
+        self.assertTrue(nand.ecc_stored_ok(bytes(512), spare))
+        spare[3] ^= 1
+        self.assertFalse(nand.ecc_stored_ok(bytes(512), spare))
+
+    def test_spare_layouts_follow_libxenon(self):
+        # block number low byte, valid marker: sfcx_set_blocknumber and sfcx_set_pagevalid.
+        for meta, block_at, valid_at in ((0, 0, 5), (1, 1, 5), (2, 1, 0)):
+            spare = nand.make_spare(bytes(512), meta, 0x0234)
+            self.assertEqual((spare[block_at], spare[block_at + 1], spare[valid_at]), (0x34, 0x02, 0xFF))
+            self.assertEqual(nand.spare_block(spare, meta), 0x0234)
+            self.assertTrue(nand.spare_valid(spare, meta))
+            self.assertTrue(nand.ecc_stored_ok(bytes(512), spare))
+
+    def test_smc_scrambling(self):
+        # Worked by hand from imgbuild: key 42 75 4E 79, each cipher byte times 0xFB feeds the key.
+        self.assertEqual(nand.smc_crypt(bytes(2), False).hex(), '422b')
+        data = random.Random(3).randbytes(0x3000)
+        self.assertEqual(nand.smc_crypt(nand.smc_crypt(data, False), True), data)
+        self.assertNotEqual(nand.smc_crypt(data, False), nand.smc_crypt(data, True))
+
+
+class HashTests(unittest.TestCase):
+    def test_rotsum_sha_is_pinned(self):
+        # The routine was checked on stock CB_A/CB_B pairs, which cannot live in this tree; this
+        # pins its answer for made-up input so a later edit cannot change it unnoticed.
+        digest = nand.rotsum_sha(bytes(range(16)), bytes((i * 7 + 3) & 0xFF for i in range(0x200)))
+        self.assertEqual(digest.hex(), '1f52e82174f8ba3fe1e5e3948690794ec911b27f')
+
+
+class HeaderTests(unittest.TestCase):
+    def test_header_is_imgbuilds(self):
+        header = nand.make_header(cf1_offset=0x70000, patch_offset=0x70000, copyright=b'x')
+        self.assertEqual(len(header), 0x80)
+        self.assertEqual(header[:4].hex(), 'ff4f0760')
+        for offset, value in ((0x08, 0x8000), (0x0C, 0x70000), (0x60, 0x4000), (0x64, 0x70000),
+                              (0x68, 0x20712), (0x6C, 0x4000), (0x78, 0x3000), (0x7C, 0x1000)):
+            self.assertEqual(int.from_bytes(header[offset:offset + 4], 'big'), value, hex(offset))
+        parsed = nand.parse_header(header)
+        self.assertEqual((parsed['patch_slots'], parsed['kv_version']), (2, 0x0712))
+
+    def test_wrap_and_boot_rom_checks(self):
+        blob = nand.wrap_stage(bytes(0x100), 'CB', build=1921)
+        stage = nand.Stage('CB', 0x8000, blob)
+        self.assertEqual((stage.entry, stage.size, len(blob) % 16), (0x3C0, 0x4C0, 0))
+        self.assertEqual(nand.check_1bl_header(stage), [])
+        for bad in (nand.wrap_stage(bytes(0xC000), 'CB'), nand.wrap_stage(bytes(16), 'CD')):
+            self.assertTrue(nand.check_1bl_header(nand.Stage('CB', 0x8000, bad)))
+
+
+class ChainTests(unittest.TestCase):
+    def setUp(self):
+        self.rng = random.Random(360)
+        self.key_1bl = self.rng.randbytes(16)
+        self.cpu = nand.cpu_key_generate()
+
+    def decrypted(self, image, cpu_key=None):
+        _header, stages, updates = nand.find_stages(image)
+        return stages + updates, nand.decrypt_chain(stages + updates, self.key_1bl, cpu_key)
+
+    def test_zero_paired_image_needs_no_cpu_key(self):
+        plain = plain_stages(self.rng)
+        image = nand.build_image(self.key_1bl, None, plain)
+        stages, chain = self.decrypted(image)
+        self.assertEqual([s.name for s in stages], ['CB', 'CD', 'CE', 'CF', 'CG'])
+        self.assertEqual(stages[0].offset, 0x8000)
+        self.assertEqual(stages[3].offset % 0x4000, 0)
+        for name, blob in plain.items():
+            self.assertEqual(without_salt(chain[name][0], name), without_salt(blob, name), name)
+        # Each plain stage carries its own key where its salt was, as the boot ROM leaves it.
+        self.assertEqual(chain['CB'][0][0x10:0x20], nand.hkey(self.key_1bl, bytes(16)))
+
+    def test_paired_image_mixes_the_cpu_key_into_cd(self):
+        plain = plain_stages(self.rng)
+        image = nand.build_image(self.key_1bl, self.cpu, plain, zero_pair=False)
+        stages, chain = self.decrypted(image, self.cpu)
+        self.assertEqual(chain['CD'][2], 'CPU key mixed in')
+        for name in ('CD', 'CE'):
+            self.assertEqual(without_salt(chain[name][0], name), without_salt(plain[name], name))
+        stages, chain = self.decrypted(image)
+        self.assertIs(nand.looks_decrypted(stages[1], chain['CD'][0]), False)
+
+    def test_split_cb_mixes_the_cpu_key_into_cb_b(self):
+        plain = plain_stages(self.rng, split=True)
+        image = nand.build_image(self.key_1bl, self.cpu, plain, zero_pair=False)
+        stages, chain = self.decrypted(image, self.cpu)
+        self.assertEqual([s.name for s in stages][:3], ['CB_A', 'CB_B', 'CD'])
+        for name in ('CB_A', 'CB_B', 'CD', 'CE'):
+            self.assertEqual(without_salt(chain[name][0], name), without_salt(plain[name], name))
+        _stages, wrong = self.decrypted(image, bytes(16))
+        self.assertNotEqual(wrong['CB_B'][0], chain['CB_B'][0])
+
+    def test_unencrypted_stage_is_taken_as_it_is(self):
+        # J-Runner's glitch images store their patched CD plain.
+        plain = plain_stages(self.rng, split=True)
+        image = nand.build_image(self.key_1bl, None, plain)
+        _header, stages, _updates = nand.find_stages(image)
+        cd = next(s for s in stages if s.kind == 'CD')
+        image.data[cd.offset:cd.offset + len(plain['CD'])] = plain['CD']
+        stages, chain = self.decrypted(image)
+        self.assertEqual(chain['CD'], (plain['CD'], None, 'stored unencrypted'))
+        self.assertEqual(chain['CB_B'][2], 'CPU key taken as zero')
+
+    def test_rekey_moves_an_image_to_another_cpu_key(self):
+        other = nand.cpu_key_generate(seed=2)
+        self.assertNotEqual(other, self.cpu)
+        kv_plain = bytes(16) + self.rng.randbytes(nand.KV_BYTES - 16)
+        for split in (False, True):
+            plain = plain_stages(self.rng, split)
+            image = nand.build_image(self.key_1bl, self.cpu, plain, zero_pair=False,
+                                     kv=nand.kv_encrypt(kv_plain, self.cpu))
+            with tempfile.TemporaryDirectory() as folder:
+                source, target = os.path.join(folder, 'a.bin'), os.path.join(folder, 'b.bin')
+                image.save(source, 0)
+                code, _ = quiet(['rekey', source, target, '--key-1bl', self.key_1bl.hex(),
+                                 '--cpu-key', self.cpu.hex(), '--new-cpu-key', other.hex()])
+                self.assertEqual(code, 0)
+                moved = nand.Image.load(target)
+            self.assertEqual(moved.meta, 0)
+            self.assertEqual(nand.check_ecc(moved, True)[0], [])
+            _stages, chain = self.decrypted(moved, other)
+            for name in ('CD', 'CE') + (('CB_B',) if split else ()):
+                self.assertEqual(without_salt(chain[name][0], name), without_salt(plain[name], name))
+            got, good = nand.kv_decrypt(bytes(moved.data[0x4000:0x8000]), other)
+            self.assertTrue(good)
+            self.assertEqual(got[16:], kv_plain[16:])
+
+
+class FileTests(unittest.TestCase):
+    def test_raw_and_logical_files_round_trip(self):
+        rng = random.Random(5)
+        image = nand.build_image(rng.randbytes(16), None, plain_stages(rng),
+                                 payloads=[(0xC0000, rng.randbytes(0x1234), 'payload')])
+        with tempfile.TemporaryDirectory() as folder:
+            for meta, size in ((0, 0x1080000), (1, 0x1080000), (None, 0x1000000)):
+                path = os.path.join(folder, f'{meta}.bin')
+                image.save(path, meta)
+                self.assertEqual(os.path.getsize(path), size)
+                back = nand.Image.load(path)
+                self.assertEqual(back.data, image.data)
+                self.assertEqual(back.meta, meta)
+                if meta is not None:
+                    self.assertEqual(nand.check_ecc(back, True)[0], [])
+                    self.assertEqual(nand.spare_block(back.page_spare(33 * 32 + 7), meta), 33)
+            code, text = quiet(['inspect', os.path.join(folder, '0.bin')])
+        self.assertEqual(code, 0)
+        self.assertIn('CB    at 0x008000', text)
+        self.assertIn('1BL header checks on CB: pass', text)
+
+    def test_payloads_may_not_overlap(self):
+        with self.assertRaises(SystemExit):
+            nand.build_image(payloads=[(0x4000, bytes(16), 'on the keyvault')])
+
+
+class KeyTests(unittest.TestCase):
+    def test_cpu_key_rule_is_jrunners(self):
+        key = nand.cpu_key_generate()
+        self.assertEqual(nand.cpu_key_generate(), key)
+        self.assertEqual(nand.cpu_key_weight(key), 53)
+        self.assertEqual(nand.cpu_key_problems(key), [])
+        for bit in (0, 60, 105, 106, 126, 127):
+            damaged = bytearray(key)
+            damaged[bit >> 3] ^= 1 << (bit & 7)
+            self.assertTrue(nand.cpu_key_problems(damaged), bit)
+        self.assertTrue(nand.cpu_key_problems(bytes(16)))
+
+    def test_keyvault_wrapping(self):
+        cpu = nand.cpu_key_generate()
+        plain = bytes(16) + random.Random(9).randbytes(nand.KV_BYTES - 16)
+        wrapped = nand.kv_encrypt(plain, cpu)
+        # J-Runner: the stored 16 bytes are HMAC(CPU key, plain rest + 07 12), and key the RC4.
+        self.assertEqual(wrapped[:16], nand.hkey(cpu, plain[16:], b'\x07\x12'))
+        self.assertEqual(wrapped[16:], nand.rc4(nand.hkey(cpu, wrapped[:16]), plain[16:]))
+        got, good = nand.kv_decrypt(wrapped, cpu)
+        self.assertTrue(good)
+        self.assertEqual(got[16:], plain[16:])
+        self.assertFalse(nand.kv_decrypt(wrapped, nand.cpu_key_generate(seed=2))[1])
+
+    def test_fuse_lines(self):
+        cpu = bytes.fromhex('00112233445566778899AABBCCDDEEFF')
+        lines = nand.fuse_lines(cpu, 'phat', cb_ldv=2, update_ldv=18)
+        self.assertEqual(len(lines), 12)
+        self.assertEqual(lines[1], '0F0F0F0F0F0F0FF0')
+        self.assertEqual(lines[2], 'FF00000000000000')
+        self.assertEqual(lines[3:7], ['0011223344556677'] * 2 + ['8899AABBCCDDEEFF'] * 2)
+        self.assertEqual(lines[7:9], ['F' * 16, 'FF' + '0' * 14])
+        self.assertEqual(nand.fuse_lines(cpu, 'slim')[1], '0F0F0F0F0F0FF0F0')
+
+
+if __name__ == '__main__':
+    unittest.main()
