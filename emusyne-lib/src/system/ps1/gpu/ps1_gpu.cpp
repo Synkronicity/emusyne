@@ -242,11 +242,9 @@ void core::get_texture_sampler_from_texpage_and_palette(u32 texpage, u32 clut)
             gts.sample = &core::sample_tex_8bit<inspect>;
             break;
         case 2:
+        case 3: // reserved; the GPU samples it as 15-bit direct
             gts.sample = &core::sample_tex_15bit<inspect>;
             break;
-        case 3:
-            default:
-            NOGOHERE;
     }
 }
 
