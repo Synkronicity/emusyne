@@ -235,7 +235,6 @@ private:
     inspect_textures inspect_library, inspect_replaced;
     u64 inspect_began{};
     u64 inspect_number{};
-    bool inspect_flipped{};
     void inspect_follow();
     struct inspect_brought {
         std::vector<NVxx_inspect_frame::texture> textures;

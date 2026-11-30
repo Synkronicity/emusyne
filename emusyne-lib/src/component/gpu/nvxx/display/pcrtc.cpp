@@ -53,6 +53,10 @@ bool core::pcrtc_write(u32 offset, u8 width, u32 value) {
                 scanout_flips = guest_flips;
                 scanout_vblank = vblanks;
                 if (host.flipped_at == ~0u) host.flipped_at = static_cast<u32>(host.render_commands.size());
+                if (host.flushes_at_flip()) {
+                    if (!host.render_commands.empty()) flush_render_commands();
+                    else if (host.renderer.flush) host.renderer.flush(host.renderer.context); // ends the frame with nothing to draw
+                }
             }
             pcrtc.start = start;
             return true;

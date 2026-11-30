@@ -39,6 +39,7 @@ void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *requ
     shader_pack = gpu.host.shader_pack_folder;
     service = call_service;
     gpu.host.capture_render_commands = true;
+    gpu.host.flush_at_flip = &inspecting;
     gpu.host.renderer.context = &card;
     gpu.host.renderer.finished = honest_fences ? &worker.finished_jobs() : nullptr;
     static const bool eager = [] {
@@ -277,7 +278,8 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     for (const NVxx::texture_key &key : overlay_textures) source.resend_texture(key);
     NVxx::render_batch batch = source.take(gpu, false);
     if (batch.commands.empty()) {
-        if (inspect_on && flipped_at != ~0u) inspect_flipped = true;
+        // A flip with nothing drawn since the last batch: the frame ends here, its targets read before the next batch.
+        if (inspect_on && flipped_at != ~0u) inspect_close(gpu);
         return;
     }
 #if defined(NVXX_KEPT_VERTICES)
@@ -1622,10 +1624,6 @@ NVxx_host_renderer::inspect_brought NVxx_host_renderer::inspect_gather(const NVx
 
 void NVxx_host_renderer::inspect_keep(NVxx::core &gpu, std::shared_ptr<NVxx::render_batch> batch, u64 job,
                                       u32 flipped_at, inspect_brought &&brought) {
-    if (inspect_flipped) {
-        flipped_at = 0;
-        inspect_flipped = false;
-    }
     const auto replace = [&](const NVxx::texture_key &key) {
         if (inspect_replaced.count(key)) return;
         const auto held = inspect_library.find(key);

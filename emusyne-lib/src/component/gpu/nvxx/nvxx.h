@@ -216,6 +216,10 @@ struct core {
         std::array<u32, 12> same_state_objects{};
         u64 draws{}, same_state_joins{}, compared_joins{};
         u32 flipped_at{~0u};
+        // A renderer's Render Inspector switch: while it captures, a flip hands the batch over as it happens, so the
+        // targets read for the next frame's start hold what the flip showed, not draws made after it.
+        const std::atomic<bool> *flush_at_flip{};
+        bool flushes_at_flip() const { return flush_at_flip && flush_at_flip->load(std::memory_order_relaxed); }
         struct {
             void *context{};
             void (*flush)(void *){};
