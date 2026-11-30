@@ -75,6 +75,11 @@ const u32 nvxx_transform_general_spv[] = {
 const u32 nvxx_raw_spv[] = {
 #include "nvxx_raw.comp.spv.inc"
 };
+#if defined(NVXX_KEPT_VERTICES)
+const u32 nvxx_kept_gather_spv[] = {
+#include "nvxx_kept_gather.comp.spv.inc"
+};
+#endif
 const u32 nvxx_indices_spv[] = {
 #include "nvxx_indices.comp.spv.inc"
 };
@@ -882,7 +887,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (!add_descriptor_pool()) return false;
     const size_t alignment = std::max<size_t>(1, ctx->props.limits.minUniformBufferOffsetAlignment);
     state_stride = (sizeof(draw_state_gpu) + alignment - 1) / alignment * alignment;
-    std::array<VkDescriptorSetLayoutBinding, 15> vertex_bindings{};
+    std::array<VkDescriptorSetLayoutBinding, vertex_set_buffers> vertex_bindings{};
     for (u32 i = 0; i < vertex_bindings.size(); ++i)
         vertex_bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -945,6 +950,13 @@ bool NVxx_renderer::setup(vk_context *context) {
         if (!raw_shader || vkCreateComputePipelines(ctx->device, pipeline_cache, 1, &compute, nullptr, &raw_pipeline) != VK_SUCCESS)
             raw_pipeline = VK_NULL_HANDLE;
         if (!raw_pipeline) raw_fetch = 0;
+#if defined(NVXX_KEPT_VERTICES)
+        gather_shader = load_shader(nvxx_kept_gather_spv, sizeof nvxx_kept_gather_spv);
+        compute.stage.module = gather_shader;
+        if (!gather_shader ||
+            vkCreateComputePipelines(ctx->device, pipeline_cache, 1, &compute, nullptr, &gather_pipeline) != VK_SUCCESS)
+            gather_pipeline = VK_NULL_HANDLE;
+#endif
     }
     {
         index_shader = load_shader(nvxx_indices_spv, sizeof nvxx_indices_spv);
@@ -2897,9 +2909,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vkCmdResetQueryPool(before, occlusion_pool, 0, std::min(counted, occlusion_capacity));
     u32 next_query = 0;
 #if defined(NVXX_KEPT_VERTICES)
-    copy_kept_raw(before);
+    gather_kept_raw(before, vertex_set);
 #endif
-    if (!batch.decode_chunks.empty()) decode_raw(before, vertex_set);
+    if (batch.decode_count) decode_raw(before, vertex_set);
     if (!batch.chunks.empty()) transform_vertices(before, vertex_set);
     if (!batch.index_records.empty()) assemble_indices(before, vertex_set);
     if (timing_pool) vkCmdWriteTimestamp(before, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timing_pool, 2);
@@ -3517,6 +3529,10 @@ void NVxx_renderer::teardown() {
                      static_cast<unsigned long long>(index_mismatches));
     if (raw_pipeline) vkDestroyPipeline(ctx->device, raw_pipeline, nullptr);
     if (raw_shader) vkDestroyShaderModule(ctx->device, raw_shader, nullptr);
+#if defined(NVXX_KEPT_VERTICES)
+    if (gather_pipeline) vkDestroyPipeline(ctx->device, gather_pipeline, nullptr);
+    if (gather_shader) vkDestroyShaderModule(ctx->device, gather_shader, nullptr);
+#endif
     if (index_pipeline) vkDestroyPipeline(ctx->device, index_pipeline, nullptr);
     if (index_layout) vkDestroyPipelineLayout(ctx->device, index_layout, nullptr);
     if (index_shader) vkDestroyShaderModule(ctx->device, index_shader, nullptr);

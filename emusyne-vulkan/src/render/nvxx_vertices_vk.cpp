@@ -59,7 +59,7 @@ void NVxx_renderer::vertex_batch::clear() {
 #if defined(NVXX_KEPT_VERTICES)
     raw_regions.clear();
 #endif
-    decode_chunks.clear(); raw_states.clear(); raw_inputs = 0;
+    decode_chunks.clear(); decode_count = 0; raw_states.clear(); raw_inputs = 0;
     index_end = gpu_triangles = 0; index_runs.clear(); index_records.clear(); index_elements.clear(); expected.clear();
     grouping.clear();
     indices.clear(); segments.clear(); element_records.clear(); parts.clear();
@@ -599,24 +599,33 @@ bool NVxx_renderer::keep_raw(u64 id, const u8 *bytes, u32 size, u32 &offset) {
         std::fprintf(stderr, "[nvxx] write log missed a write: kept vertices, %u bytes\n", size);
         raw_ring.forget(id);
     }
-    if ((!raw_arena.buffer && !ensure_buffer(raw_arena, raw_ring.capacity(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) || !raw_arena.map)
+    if (!gather_pipeline ||
+        (!raw_arena.buffer && !ensure_buffer(raw_arena, raw_ring.capacity() + sizeof(u32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) ||
+        !raw_arena.map)
         return false;
     return place();
 }
 
-void NVxx_renderer::copy_kept_raw(VkCommandBuffer command) {
-    if (batch.raw_regions.empty() || !raw_arena.buffer || !vertex_raw.buffer) return;
-    vkCmdCopyBuffer(command, raw_arena.buffer, vertex_raw.buffer, static_cast<u32>(batch.raw_regions.size()),
-                    batch.raw_regions.data());
-    VkBufferMemoryBarrier copied{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-    copied.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    copied.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    copied.srcQueueFamilyIndex = copied.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    copied.buffer = vertex_raw.buffer;
-    copied.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 1, &copied,
-                         0, nullptr);
+void NVxx_renderer::gather_kept_raw(VkCommandBuffer command, VkDescriptorSet vertex_set) {
+    if (batch.raw_regions.empty()) return;
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, gather_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, transform_layout, 1, 1, &vertex_set, 0, nullptr);
+    constexpr u32 most = 65535; // a dispatch's workgroups
+    const u32 regions = static_cast<u32>(batch.raw_regions.size());
+    for (u32 done = 0; done < regions; done += most) {
+        const u32 first = batch.first_region + done;
+        vkCmdPushConstants(command, transform_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof first, &first);
+        vkCmdDispatch(command, std::min(regions - done, most), 1, 1);
+    }
+    VkBufferMemoryBarrier gathered{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    gathered.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    gathered.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    gathered.srcQueueFamilyIndex = gathered.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    gathered.buffer = vertex_raw.buffer;
+    gathered.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 1,
+                         &gathered, 0, nullptr);
 }
 #endif
 
@@ -698,6 +707,13 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
     const u32 cpu_records = static_cast<u32>(batch.inputs.size());
     for (const u32 index : batch.raw_states) batch.states[index].record[0] += cpu_records;
     for (auto &chunk : batch.decode_chunks) chunk[3] += cpu_records;
+    batch.decode_count = static_cast<u32>(batch.decode_chunks.size());
+#if defined(NVXX_KEPT_VERTICES)
+    batch.first_region = batch.decode_count;
+    for (const VkBufferCopy &region : batch.raw_regions)
+        batch.decode_chunks.push_back({static_cast<u32>(region.srcOffset), static_cast<u32>(region.dstOffset),
+                                       static_cast<u32>(region.size), 0u});
+#endif
     if (!ensure_buffer(vertex_inputs, std::max<size_t>((static_cast<size_t>(cpu_records) + batch.raw_inputs) * 16, 16), storage) ||
         !upload(vertex_inputs, batch.inputs.data(), batch.inputs.size() * sizeof(batch.inputs[0]), storage) ||
         !upload(decode_chunk_buffer, batch.decode_chunks.data(), batch.decode_chunks.size() * sizeof(batch.decode_chunks[0]),
@@ -725,13 +741,17 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
     allocation.pSetLayouts = &vertex_layout;
     VkDescriptorSet set{};
     if (vkAllocateDescriptorSets(ctx->device, &allocation, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
-    const std::array<VkBuffer, 15> buffers{vertex_inputs.buffer, vertex_states.buffer, vertex_programs.buffer,
+    const std::array<VkBuffer, vertex_set_buffers> buffers{vertex_inputs.buffer, vertex_states.buffer, vertex_programs.buffer,
                                            vertex_constants.buffer, fixed_states.buffer, vertex_chunks.buffer,
                                            transformed.buffer, element_buffer.buffer, segment_buffer.buffer,
                                            vertex_raw.buffer, vertex_of.buffer, index_record_buffer.buffer,
-                                           index_element_buffer.buffer, index_buffer.buffer, decode_chunk_buffer.buffer};
-    std::array<VkDescriptorBufferInfo, 15> infos{};
-    std::array<VkWriteDescriptorSet, 15> writes{};
+                                           index_element_buffer.buffer, index_buffer.buffer, decode_chunk_buffer.buffer
+#if defined(NVXX_KEPT_VERTICES)
+                                           , raw_arena.buffer ? raw_arena.buffer : vertex_raw.buffer
+#endif
+                                           };
+    std::array<VkDescriptorBufferInfo, vertex_set_buffers> infos{};
+    std::array<VkWriteDescriptorSet, vertex_set_buffers> writes{};
     for (u32 i = 0; i < buffers.size(); ++i) {
         infos[i] = {buffers[i], 0, VK_WHOLE_SIZE};
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -767,7 +787,7 @@ void NVxx_renderer::decode_raw(VkCommandBuffer command, VkDescriptorSet vertex_s
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, raw_pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, transform_layout, 1, 1, &vertex_set, 0, nullptr);
     constexpr u32 most = 65535; // a dispatch's workgroups
-    const u32 chunks = static_cast<u32>(batch.decode_chunks.size());
+    const u32 chunks = batch.decode_count;
     for (u32 first = 0; first < chunks; first += most) {
         vkCmdPushConstants(command, transform_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof first, &first);
         vkCmdDispatch(command, std::min(chunks - first, most), 1, 1);
