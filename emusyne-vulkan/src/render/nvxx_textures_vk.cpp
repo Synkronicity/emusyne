@@ -675,6 +675,7 @@ NVxx_renderer::gpu_texture *NVxx_renderer::get_texture(const NVxx::graphics::tex
     state.tex_info[slot] = {width, height,
         (layout.linear ? 1u : 0u) | (layout.cube ? 2u : 0u) | (depth_bits ? 4u : 0u) | (depth_bits == 24 ? 8u : 0u) |
             (NVxx::depth_texture_floating(color) ? 64u : 0u) |
+            (depth_bits && ((stage.filter >> 24) & 15) != 1 ? 128u : 0u) | // a shadow map's MAG filter is not nearest
             (layout.volume ? 16u | (stage.format >> 28) << 16 : 0u), // a volume's log2 depth
         color};
     if (!(stage.control0 & (1u << 30)) || !width || !height ||
