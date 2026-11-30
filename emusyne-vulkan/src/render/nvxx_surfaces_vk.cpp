@@ -875,26 +875,32 @@ VkImageView NVxx_renderer::region_copy_view(VkCommandBuffer command, gpu_surface
 
 void NVxx_renderer::destroy_sample_copy(gpu_surface &surface) {
     if (surface.box_set) vkFreeDescriptorSets(ctx->device, copy_box_pool, 1, &surface.box_set);
-    surface.box_set = VK_NULL_HANDLE;
-    surface.box_view = VK_NULL_HANDLE;
     if (surface.copy_store_view) vkDestroyImageView(ctx->device, surface.copy_store_view, nullptr);
-    surface.copy_store_view = VK_NULL_HANDLE;
     if (surface.check_view) vkDestroyImageView(ctx->device, surface.check_view, nullptr);
-    surface.check_view = VK_NULL_HANDLE;
     if (surface.check) vmaDestroyImage(allocator, surface.check, static_cast<VmaAllocation>(surface.check_allocation));
-    surface.check = VK_NULL_HANDLE;
-    surface.check_allocation = nullptr;
-    surface.check_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    surface.box = {};
     for (auto *views : {&surface.copy_views, &surface.copy_signed_views})
-        for (VkImageView &view : *views)
-            if (view) vkDestroyImageView(ctx->device, view, nullptr), view = VK_NULL_HANDLE;
+        for (VkImageView view : *views)
+            if (view) vkDestroyImageView(ctx->device, view, nullptr);
     if (surface.copy) vmaDestroyImage(allocator, surface.copy, static_cast<VmaAllocation>(surface.copy_allocation));
     for (auto &r : surface.regions) {
         for (VkImageView view : r.views)
             if (view) vkDestroyImageView(ctx->device, view, nullptr);
         if (r.image) vmaDestroyImage(allocator, r.image, static_cast<VmaAllocation>(r.allocation));
     }
+    forget_sample_copy(surface);
+}
+
+// Drops the sample copy's handles without destroying them: a surface whose old image another record now owns.
+void NVxx_renderer::forget_sample_copy(gpu_surface &surface) {
+    surface.box_set = VK_NULL_HANDLE;
+    surface.box_view = VK_NULL_HANDLE;
+    surface.copy_store_view = VK_NULL_HANDLE;
+    surface.check_view = VK_NULL_HANDLE;
+    surface.check = VK_NULL_HANDLE;
+    surface.check_allocation = nullptr;
+    surface.check_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    surface.box = {};
+    surface.copy_views = surface.copy_signed_views = {};
     surface.regions.clear();
     surface.copy = VK_NULL_HANDLE;
     surface.copy_allocation = nullptr;
@@ -1200,16 +1206,14 @@ void NVxx_renderer::render_scale_now() {
         gpu_surface was = surface;
         surface.color = VK_NULL_HANDLE;
         surface.color_view = surface.color_sample_view = VK_NULL_HANDLE;
+        surface.color_eyes_view = surface.color_right_view = VK_NULL_HANDLE;
         surface.color_order_views = {};
         surface.color_allocation = nullptr;
         surface.resolve = VK_NULL_HANDLE;
         surface.resolve_allocation = nullptr;
         surface.resolve_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        surface.copy = VK_NULL_HANDLE;
-        surface.copy_allocation = nullptr;
-        surface.copy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        surface.copy_views = surface.copy_signed_views = {};
-        surface.regions.clear();
+        // The old image's sample copy, its views, check image and box set go with it (destroy_sample_copy below).
+        forget_sample_copy(surface);
         surface.pixel_set = VK_NULL_HANDLE;
         surface.pixel_pool = VK_NULL_HANDLE;
         if (!make_color_image(surface, surface.width, surface.height, render_sixths)) {

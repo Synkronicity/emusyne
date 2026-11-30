@@ -817,6 +817,7 @@ private:
     VkImageView region_copy_view(VkCommandBuffer command, gpu_surface &surface, u32 x, u32 y, u32 width, u32 height,
                                  u32 color);
     void destroy_sample_copy(gpu_surface &surface);
+    static void forget_sample_copy(gpu_surface &surface);
     static constexpr u32 copy_box_slots = 16384;
     struct box_push {
         u32 mode, slot, margin, total;
