@@ -479,6 +479,9 @@ private:
         f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
         f32 unused; // viewport is a vec2 in nvxx.frag, 8-byte aligned
         f32 viewport[2];
+        // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
+        f32 edges[4];
+        f32 edge_half;
     };
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);

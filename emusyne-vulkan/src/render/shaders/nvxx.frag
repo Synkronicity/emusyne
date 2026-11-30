@@ -78,6 +78,8 @@ layout(push_constant) uniform Push {
     float eye_shift, convergence; // the vertex stage's
     layout(offset = 72) vec2 viewport_size; // past the vertex stage's depth_rcp
 #endif
+    layout(offset = 80) vec4 edges; // above 1x, the clip's edges (texture_stage)
+    float edge_half; // and half a sample at 1x
 } pc;
 
 layout(constant_id=0) const uint SPECIALIZED=0u;

@@ -90,6 +90,22 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     bool volume=(ti.z&16u)!=0u;
     vec2 size=vec2(max(ti.x,1u),max(ti.y,1u));
     vec2 uv=p.xy/(abs(p.w)>1e-30?p.w:1.0);
+    // Above 1x, between a clip edge sample's centre and the edge, a linear texture is sampled as at the centre, where
+    // the card takes its one sample, when the texel the filter reaches past it lies beyond what the draw maps at the
+    // edge and within the texture: memory the draw never shows. Blinx 2's movie, 640x480 of picture in a 1024x512
+    // buffer, bled a line in down the right and along the bottom. Past the texture's own edge its address mode stands
+    // in, as at 1x.
+    if(linear&&(pc.flags&32u)!=0u){
+        vec2 f=gl_FragCoord.xy,gx=dFdx(uv),gy=dFdy(uv);
+        vec2 e=clamp(f,pc.edges.xy+pc.edge_half,pc.edges.zw-pc.edge_half)-f;
+        vec2 c=uv+gx*e.x+gy*e.y,d=uv-c;
+        vec2 edge=mix(pc.edges.xy,pc.edges.zw,step(0.0,-e))-f;
+        vec2 mapped=uv+gx*edge.x+gy*edge.y;
+        vec2 past=mix(floor(uv-0.5),floor(uv+0.5),step(0.0,d));
+        bvec2 beyond=bvec2(d.x>0.0?past.x>=mapped.x:past.x+1.0<=mapped.x,d.y>0.0?past.y>=mapped.y:past.y+1.0<=mapped.y);
+        bvec2 own=bvec2(d.x!=0.0&&beyond.x&&past.x>=0.0&&past.x<size.x,d.y!=0.0&&beyond.y&&past.y>=0.0&&past.y<size.y);
+        uv=mix(uv,c,vec2(own));
+    }
     if(linear)uv/=size;
     STAGE_CONST uint in_stage=s<2u?0u:((stage_inputs()>>(16u+(s-2u)*4u))&15u);
     vec4 in_texel=vec4(0);

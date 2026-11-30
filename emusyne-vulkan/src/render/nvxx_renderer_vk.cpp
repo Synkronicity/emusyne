@@ -3351,7 +3351,18 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         push.flags |= 128u;
                         push.point_size = static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one);
                     }
-                    if (target->sixths != scale_one) push.flags |= 32u;
+                    if (target->sixths != scale_one) {
+                        push.flags |= 32u;
+                        // From the clip itself, not the scissor rounded to whole pixels at 5/3.
+                        const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
+                        const bool clipped = clip.clip_w && clip.clip_h;
+                        const f32 right = viewport.width, bottom = viewport.height;
+                        push.edges[0] = clipped ? static_cast<f32>(clip.clip_x * across) / one : 0.f;
+                        push.edges[1] = clipped ? static_cast<f32>(clip.clip_y * down) / one : 0.f;
+                        push.edges[2] = std::min(clipped ? static_cast<f32>((clip.clip_x + clip.clip_w) * across) / one : right, right);
+                        push.edges[3] = std::min(clipped ? static_cast<f32>((clip.clip_y + clip.clip_h) * down) / one : bottom, bottom);
+                        push.edge_half = half;
+                    }
                     // For a w-buffer's depth from the triangle's plane (nvxx.frag pixel_w): the viewport, and
                     // whether the primitive is a filled triangle to make one.
                     if (w_plane) {
@@ -3396,7 +3407,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     in_pass.known = true;
                     vkCmdPushConstants(command_buffer, pipeline_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                       0, w_plane ? sizeof(push) : static_cast<u32>(offsetof(draw_push, viewport)), &push);
+                                       0, sizeof(push), &push);
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)
