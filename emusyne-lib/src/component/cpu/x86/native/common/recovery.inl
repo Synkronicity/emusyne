@@ -279,14 +279,10 @@ template<variants V>
 bool core<V>::native_entry_fault_publish(void *ci_owner, bool asize32,
                                          const u64 *host_gprs, const u64 *host_vregs) {
     if (!host_gprs) return false;
-#if X86_JIT_GPR_PIN_CALLER
 #if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
     static constexpr u8 guest_host_reg[8] = {0, 1, 2, 3, 4, 5, 7, 17};
 #else
     static constexpr u8 guest_host_reg[8] = {0, 1, 2, 3, 4, 5, 7, 21};
-#endif
-#else
-    static constexpr u8 guest_host_reg[8] = {21, 22, 23, 24, 25, 26, 27, 28};
 #endif
     u32 *const guest[8] = {&regs.EAX, &regs.ECX, &regs.EDX, &regs.EBX,
                            &regs.ESP, &regs.EBP, &regs.ESI, &regs.EDI};
@@ -298,42 +294,17 @@ bool core<V>::native_entry_fault_publish(void *ci_owner, bool asize32,
         cached_chain_deadline + host_gprs[native_budget_hreg];
     cycles = *cached_chain_master_cycles + native_clock_bias;
     native_settle_dynamic = 0;
-#if X86_JIT_PC_RESIDENT
     const u32 guest_eip = static_cast<u32>(host_gprs[20]);
-#else
-    const u32 guest_eip = regs.EIP;
-#endif
     start_regs.EIP = guest_eip;
     d.start_IP = guest_eip;
     d.cyc = 0;
     d.asize32 = asize32;
     restart_eip_only = true;
     native_settle_prefix = 0;
-#if X86_JIT_FLAG_NZCV
     if (native_fault_flag_nzcv) {
         regs.F.NZCV = static_cast<u32>(host_gprs[6]);
         regs.F.PA = static_cast<u16>(host_gprs[12]);
     }
-#else
-    if (native_fault_flag_pin) {
-        static constexpr u8 flag_host_reg[6] = {
-            6, 12, 13, 14, 16,
-#if X86_JIT_GPR_PIN_CALLER
-#if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
-            21
-#else
-            17
-#endif
-#else
-            17
-#endif
-        };
-        u8 *const flags[6] = {&regs.F.CF, &regs.F.PF, &regs.F.AF,
-                              &regs.F.ZF, &regs.F.SF, &regs.F.OF};
-        for (u32 n = 0; n < 6; n++)
-            *flags[n] = static_cast<u8>(host_gprs[flag_host_reg[n]]);
-    }
-#endif
     native_fault_ci_owner = ci_owner;
     native_fault_ci_cell = 0;
     return true;
@@ -576,12 +547,6 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 u64 flag_value[6]{};
                 for (u32 n = 0; n < flag_count; n++)
                     if (!reconstructed_value(location + n, flag_value[n])) return false;
-#if X86_JIT_FLAG_NZCV
-                if (native_fault_flag_nzcv) {
-                    regs.F.NZCV = static_cast<u32>(flag_value[0]);
-                    regs.F.PA = static_cast<u16>(flag_value[1]);
-                } else
-#endif
                 {
                     regs.F.CF = static_cast<u8>(flag_value[0]);
                     regs.F.PF = static_cast<u8>(flag_value[1]);
@@ -877,12 +842,10 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 flag_value[0] = *host_flags & 0xF0000000u;
                 if (site.nzcv_carry_inverted) flag_value[0] ^= u64{1} << 29;
             }
-#if X86_JIT_FLAG_NZCV
             if (native_fault_flag_nzcv) {
                 regs.F.NZCV = static_cast<u32>(flag_value[0]);
                 regs.F.PA = static_cast<u16>(flag_value[1]);
             } else
-#endif
             {
                 regs.F.CF = static_cast<u8>(flag_value[0]);
                 regs.F.PF = static_cast<u8>(flag_value[1]);

@@ -76,15 +76,9 @@
             mc, reinterpret_cast<const u8 *>(code), sizeof(code));
 #else
         // jmp *disp32(%rbx)
-#if X86_JIT_X64_PIN
         u8 code[] = {0x41, 0xff, 0xa7, 0, 0, 0, 0};
         const u32 off = static_cast<u32>(resolver_offset);
         memcpy(code + 3, &off, sizeof(off));
-#else
-        u8 code[] = {0xff, 0xa3, 0, 0, 0, 0};
-        const u32 off = static_cast<u32>(resolver_offset);
-        memcpy(code + 2, &off, sizeof(off));
-#endif
         void *entry = _MIR_publish_thunk(mc, code, sizeof(code));
 #endif
         if (!entry) return nullptr;
@@ -146,17 +140,10 @@
             mc, reinterpret_cast<const u8 *>(code), sizeof(code));
 #else
         // lea P(%rip),%rdi
-#if X86_JIT_X64_PIN
         u8 code[] = {0x4c, 0x8d, 0x35, 0xf9, 0xff, 0xff, 0xff,
                      0x41, 0xff, 0xa7, 0, 0, 0, 0};
         const u32 off = static_cast<u32>(handoff_offset);
         memcpy(code + 10, &off, sizeof(off));
-#else
-        u8 code[] = {0x48, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff,
-                     0xff, 0xa3, 0, 0, 0, 0};
-        const u32 off = static_cast<u32>(handoff_offset);
-        memcpy(code + 9, &off, sizeof(off));
-#endif
         void *entry = _MIR_publish_thunk(mc, code, sizeof(code));
 #endif
         if (!entry) return nullptr;
@@ -200,17 +187,10 @@
         };
         void *entry = publish_or_update(reinterpret_cast<const u8 *>(code), sizeof(code));
 #else
-#if X86_JIT_X64_PIN
         u8 code[] = {0x4c, 0x8d, 0x35, 0xf9, 0xff, 0xff, 0xff,
                      0x41, 0xff, 0xa7, 0, 0, 0, 0};
         const u32 off = static_cast<u32>(handoff_offset);
         memcpy(code + 10, &off, sizeof(off));
-#else
-        u8 code[] = {0x48, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff,
-                     0xff, 0xa3, 0, 0, 0, 0};
-        const u32 off = static_cast<u32>(handoff_offset);
-        memcpy(code + 9, &off, sizeof(off));
-#endif
         void *entry = publish_or_update(code, sizeof(code));
 #endif
         if (!entry) return nullptr;

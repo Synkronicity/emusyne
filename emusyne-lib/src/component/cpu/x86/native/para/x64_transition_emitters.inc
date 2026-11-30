@@ -94,15 +94,12 @@ template<variants V>
 void x86_native_jit<V>::build_x64_flags_release(MIR_context_t mc, state *st) {
 #if X86_JIT_X64_PIN
         if (st->para_enabled) {
-#if defined(PC_PARA_VIEWS)
             if (console_diagnostics) fprintf(stderr, "[x86-para] guest memory operands: %s\n", X86::host_zero_base
                 ? "copied as they are (para's view at address 0)" : X86::host_fs_base
                 ? "copied as they are, FS-prefixed (the view's base in FS)" : "on [R14+base+disp]");
-#endif
             x64::pinned_integer_artifact release;
             if (st->real_ts) x64::ts_border_enter(release, st->layout.guest_ts);
             emit_x64_x87_ownership(release, st, false);
-#if defined(PC_PARA_VIEWS)
             release.mem(0x8b, 8, 15, st->layout.hpara, true);
             if (X86::host_fs_base) release.bytes({0xf3, 0x49, 0x0f, 0xae, 0xd0}); // wrfsbase r8
             release.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf0}); // movq xmm14,r8
@@ -111,12 +108,6 @@ void x86_native_jit<V>::build_x64_flags_release(MIR_context_t mc, state *st) {
                 const u32 r = release.pin(n);
                 release.byte(0x40 | ((r >> 3) << 2) | (r >> 3)); release.byte(0x89); release.byte(0xc0 | ((r & 7) << 3) | (r & 7));
             }
-#else
-            release.mem(0x8b, 8, 15, st->layout.hread, true);
-            release.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf0}); // movq xmm14,r8
-            release.mem(0x8b, 8, 15, st->layout.hwrite, true);
-            release.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf8}); // movq xmm15,r8
-#endif
             const auto &l = st->layout;
 #if defined(PC_CHURN_CENSUS)
             release.mem(0xff, 0, 15, l.churn_seam_release, true);

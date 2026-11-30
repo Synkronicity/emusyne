@@ -189,37 +189,24 @@ typename core<V>::decoded_block *core<V>::native_chain_impl(
 #endif
         wait_cycle_from = 0;
         native_executing = true;
-#if X86_JIT_GPR_PIN
         native_gpr_pins_live = true;
-#endif
 #if defined(EMUSYNE_X64_PARA)
         const bool host_x87_burst = st->x64_host_x87 && fpu.mode != 2;
         native_host_x87_enabled = host_x87_burst;
         native_host_x87_dirty = false;
         native_c_mxcsr = __builtin_ia32_stmxcsr();
 #endif
-#if   X86_JIT_GPR_PIN
         #if defined(EMUSYNE_X64_PARA)
         x86_jit_enter(reinterpret_cast<x86_native_fn>(st->driver), this, entry,
                       host_x87_burst, native_host_x87_guest, native_host_x87_ambient);
         #else
         x86_jit_enter(reinterpret_cast<x86_native_fn>(st->driver), this, entry);
         #endif
-#else
-        #if defined(EMUSYNE_X64_PARA)
-        x86_jit_enter(reinterpret_cast<x86_native_fn>(st->driver), this, entry,
-                      host_x87_burst, native_host_x87_guest, native_host_x87_ambient);
-        #else
-        x86_jit_enter(reinterpret_cast<x86_native_fn>(st->driver), this, entry);
-        #endif
-#endif
 #if defined(EMUSYNE_X64_PARA)
         if (native_host_x87_dirty) abort();
         native_host_x87_enabled = false;
 #endif
-#if X86_JIT_GPR_PIN
         native_gpr_pins_live = false;
-#endif
         native_executing = false;
         if (native_store_promotion_count) [[unlikely]] native_drain_store_promotions();
 #if defined(EMUSYNE_X64_PARA)
@@ -546,11 +533,9 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
         }
 #endif
         bool check_deadline = true;
-#if X86_JIT_SOURCE_BOUNDARY
         check_deadline = false;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         check_deadline = st->diagnostics.replay.enabled;
-#endif
 #endif
         const bool yield_for_deadline =
             (check_deadline && deadline_reached()) || dynamic_break_pending ||

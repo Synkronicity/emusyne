@@ -24,9 +24,6 @@
                 e.flag_census_bump(&e.st->sc_nzcv_pstate_bool);
 #endif
                 if (cc & 1) e.e3(MIR_XOR, e.r(e.t0), e.r(e.t0), e.i(1));
-#if !X86_JIT_NZCV_CFG
-                e.commit_deferred_nzcv(ectx::NZR_COND);
-#endif
                 return e.t0;
             }
         }

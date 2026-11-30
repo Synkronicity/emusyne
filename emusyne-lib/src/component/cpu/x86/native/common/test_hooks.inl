@@ -307,9 +307,7 @@ bool core<V>::native_test_baseline_owner_publication() {
                 for (u32 n = 0; n < 6; ++n)
                     gprs[native_fault_flag_hreg[n]] = n & 1u;
             }
-#if X86_JIT_PC_RESIDENT
             gprs[J::baseline_host_register(X86_JIT_HR_PC)] = memory_owner.start_linear;
-#endif
             const uintptr_t pc = reinterpret_cast<uintptr_t>(memory_artifact.machine_code) +
                                  memory_artifact.fault_markers.front().code_offset;
             memory_ok = native_fault_site_publish(pc, gprs, nullptr) &&
@@ -955,7 +953,6 @@ bool core<V>::native_test_baseline_register_templates() {
             register void *target asm("x8") = shell_artifact.machine_code;
             register core *fixed_cpu asm(X86_JIT_HR_CPU) = this;
             register void *continuation asm("x14");
-#if X86_JIT_PC_RESIDENT
             register u64 guest_pc asm(X86_JIT_HR_PC) = shell_owner.start_linear;
             asm volatile("adr x14,1f\n\tbr x8\n1:"
                          : "=r"(continuation), "+r"(target), "+r"(fixed_cpu),
@@ -965,16 +962,6 @@ bool core<V>::native_test_baseline_register_templates() {
                            "+r"(g4), "+r"(g5), "+r"(g6), "+r"(g7)
                          : : "x9", "x10", "x11", "x30", "cc", "memory");
             const bool pc_ok = guest_pc == next_eip;
-#else
-            asm volatile("adr x14,1f\n\tbr x8\n1:"
-                         : "=r"(continuation), "+r"(target), "+r"(fixed_cpu),
-                           "+r"(ret), "+r"(source), "+r"(aux),
-                           "+r"(nzcv), "+r"(budget),
-                           "+r"(g0), "+r"(g1), "+r"(g2), "+r"(g3),
-                           "+r"(g4), "+r"(g5), "+r"(g6), "+r"(g7)
-                         : : "x9", "x10", "x11", "x30", "cc", "memory");
-            const bool pc_ok = regs.EIP == next_eip;
-#endif
             budget_io = budget;
             return pc_ok && nzcv == 0x60000000u && aux == 0x100u &&
                 g0 == 0x89abcdf0u && g1 == 1 &&
@@ -1300,7 +1287,6 @@ bool core<V>::native_test_baseline_register_templates() {
         register void *target asm("x8") = raw_artifact.machine_code;
         register core *fixed_cpu asm(X86_JIT_HR_CPU) = this;
         register void *continuation asm("x14");
-#if X86_JIT_PC_RESIDENT
         register u64 guest_pc asm(X86_JIT_HR_PC) = raw_owner.start_linear;
         asm volatile("adr x14,1f\n\tbr x8\n1:"
                      : "=r"(continuation), "+r"(target), "+r"(fixed_cpu),
@@ -1310,16 +1296,6 @@ bool core<V>::native_test_baseline_register_templates() {
                        "+r"(g4), "+r"(g5), "+r"(g6), "+r"(g7)
                      : : "x9", "x10", "x11", "x30", "cc", "memory");
         const bool pc_ok = guest_pc == next_eip;
-#else
-        asm volatile("adr x14,1f\n\tbr x8\n1:"
-                     : "=r"(continuation), "+r"(target), "+r"(fixed_cpu),
-                       "+r"(ret), "+r"(source), "+r"(aux),
-                       "+r"(nzcv), "+r"(budget),
-                       "+r"(g0), "+r"(g1), "+r"(g2), "+r"(g3),
-                       "+r"(g4), "+r"(g5), "+r"(g6), "+r"(g7)
-                     : : "x9", "x10", "x11", "x30", "cc", "memory");
-        const bool pc_ok = regs.EIP == next_eip;
-#endif
         u32 stored_register{}, stored_immediate{};
         std::memcpy(&stored_register, memory.data() + 12, sizeof(stored_register));
         std::memcpy(&stored_immediate, memory.data() + 16, sizeof(stored_immediate));
@@ -1533,7 +1509,6 @@ bool core<V>::native_test_baseline_register_templates() {
         register void *target asm("x8") = entry;
         register core *fixed_cpu asm(X86_JIT_HR_CPU) = this;
         register void *continuation asm("x14");
-#if X86_JIT_PC_RESIDENT
         register u64 guest_pc asm(X86_JIT_HR_PC) = start;
         asm volatile("adr x14,1f\n\tbr x8\n1:"
                      : "=r"(continuation), "+r"(target), "+r"(fixed_cpu),
@@ -1543,16 +1518,6 @@ bool core<V>::native_test_baseline_register_templates() {
                        "+r"(g4), "+r"(g5), "+r"(g6), "+r"(g7)
                      : : "x9", "x10", "x11", "x30", "cc", "memory");
         const bool pc_ok = guest_pc == expected_eip;
-#else
-        asm volatile("adr x14,1f\n\tbr x8\n1:"
-                     : "=r"(continuation), "+r"(target), "+r"(fixed_cpu),
-                       "+r"(ret), "+r"(source), "+r"(resident_aux),
-                       "+r"(nzcv), "+r"(budget),
-                       "+r"(g0), "+r"(g1), "+r"(g2), "+r"(g3),
-                       "+r"(g4), "+r"(g5), "+r"(g6), "+r"(g7)
-                     : : "x9", "x10", "x11", "x30", "cc", "memory");
-        const bool pc_ok = regs.EIP == expected_eip;
-#endif
         return pc_ok && g0 == 0x11111111u && nzcv == packed &&
                resident_aux == aux && budget == 20 + 1 - 1000 &&
                cycles == 10 && branch_master == 20 && d.access_cpl == -1 &&

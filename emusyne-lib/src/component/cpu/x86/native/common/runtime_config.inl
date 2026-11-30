@@ -1,6 +1,5 @@
 template<variants V>
 void core<V>::native_host_dispatch_init() requires(hot_slow) {
-#if X86_JIT_HAVE_NATIVE
     if (native_host_dispatch_landing_context) return;
     using J = x86_native_jit<V>;
     MIR_context_t mc = J::create_mir_context();
@@ -19,16 +18,10 @@ void core<V>::native_host_dispatch_init() requires(hot_slow) {
     native_host_dispatch_landing_context = mc;
     native_host_dispatch_fallback = fallback;
     native_mask_refresh();
-#else
-    fprintf(stderr,
-            "[x86-host-dispatch] HOT/SLOW requires the native MIR backend\n");
-    std::abort();
-#endif
 }
 
 template<variants V>
 void core<V>::native_host_dispatch_destroy() requires(hot_slow) {
-#if X86_JIT_HAVE_NATIVE
     auto mc = static_cast<MIR_context_t>(native_host_dispatch_landing_context);
     if (!mc) return;
     native_host_dispatch_aperture = nullptr;
@@ -52,14 +45,12 @@ void core<V>::native_host_dispatch_destroy() requires(hot_slow) {
     native_host_dispatch_landing_context = nullptr;
     MIR_gen_finish(mc);
     MIR_finish(mc);
-#endif
 }
 
 template<variants V>
 bool core<V>::native_host_dispatch_prefix_owner_is_direct(u32 eip, bool require_native_body) const {
     if constexpr (!(traits::timing_p5 || traits::timing_p6)) return false;
     else {
-#if X86_JIT_HAVE_NATIVE
     if (!native_host_dispatch_user_key_valid || !native_host_dispatch_aperture) return false;
     auto **slots = static_cast<void **>(native_host_dispatch_aperture);
     const u32 linear = segd[SEG_CS].base + eip;
@@ -74,9 +65,6 @@ bool core<V>::native_host_dispatch_prefix_owner_is_direct(u32 eip, bool require_
     if (!qualified || !require_native_body) return qualified;
     auto *nb = static_cast<typename x86_native_jit<V>::native_block *>(owner->native);
     return owner->native_live && nb && nb->entry == entry;
-#else
-    return false;
-#endif
     }
 }
 
@@ -257,7 +245,6 @@ void core<V>::native_sample_sse_mode() {
 template<variants V>
 void core<V>::native_bring_up() {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         if (native_state) return;
         if (!cached_chain_enabled || !physical_block_cache_enabled ||
             !software_mmu_enabled || !stack_cache_enabled ||
@@ -479,22 +466,12 @@ void core<V>::native_bring_up() {
             st->tiered_compilation,
             "explicit JIT configuration");
         native_reattach_decoded();
-#else
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            fprintf(stderr, "[x86-native] JIT requested but this build has no native tier "
-                            "(unsupported host); using the cached "
-                            "interpreter\n");
-        }
-#endif
     }
 }
 
 template<variants V>
 void core<V>::native_host_dispatch_backend_ready() requires(hot_slow) {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st || !st->host_dispatch) return;
@@ -505,14 +482,12 @@ void core<V>::native_host_dispatch_backend_ready() requires(hot_slow) {
                     "aperture, a prefixed resolver, and complete backend callbacks\n");
             std::abort();
         }
-#endif
     }
 }
 
 template<variants V>
 void core<V>::native_destroy() {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st) return;
@@ -678,7 +653,6 @@ void core<V>::native_destroy() {
             }
         }
         delete st;
-#endif
     }
 }
 

@@ -345,7 +345,7 @@ native_policy_snapshot core<V>::native_policy_debug() const {
             ", retstack=" + yesno(st->retstack) +
             ", l1-linkcache=" + yesno(st->linkcache) +
             ", l2-linkcache=" + yesno(st->slowlink));
-#if defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER
+#if defined(__aarch64__)
         add("source boundary", "normalized deadline, direct aperture jump, separate cold epilogue");
 #endif
         add("memory path",

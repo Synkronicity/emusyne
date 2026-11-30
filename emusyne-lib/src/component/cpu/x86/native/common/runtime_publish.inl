@@ -1,6 +1,5 @@
 template<variants V>
 bool core<V>::native_region_supported(const decoded_region &region) const {
-#if X86_JIT_HAVE_NATIVE
     using J = x86_native_jit<V>;
     if (region.graph.entry_failure != region::stop::none || region.graph.blocks.empty() ||
         region.graph.nodes.empty() || region.instructions.size() != region.graph.nodes.size())
@@ -36,15 +35,11 @@ bool core<V>::native_region_supported(const decoded_region &region) const {
     return J::supported_cfg_cells(static_cast<u32>(region.instructions.size()),
         [&](u32 n) -> const typename J::cell_t & { return region.instructions[n].cell; },
         cached_block_mode(), fault_site_meta, x87_enabled, true, region_supervisor_memory) != 0;
-#else
-    return false;
-#endif
 }
 
 template<variants V>
 std::vector<u32> core<V>::native_region_wait_heads(const decoded_region &region, bool chains,
                                                   std::vector<region_wait_loop> *loops) {
-#if X86_JIT_HAVE_NATIVE
     if (!wait_loops_idle) return {};
     u32 physical = 0;
     if (chains && (region.graph.blocks.empty() ||
@@ -52,24 +47,17 @@ std::vector<u32> core<V>::native_region_wait_heads(const decoded_region &region,
         chains = false;
     return x86_native_jit<V>::region_wait_heads(region, chains ? this : nullptr, physical & ~0xfffu,
                                                 cached_block_mode(), loops);
-#else
-    return {};
-#endif
 }
 
 template<variants V>
 std::vector<typename core<V>::region_wait_loop> core<V>::native_region_wait_laps(
     decoded_region &region, const std::vector<region_wait_loop> &loops, bool mark) {
-#if X86_JIT_HAVE_NATIVE
     return x86_native_jit<V>::region_wait_laps(region.graph, loops, mark);
-#else
-    return {};
-#endif
 }
 
 template<variants V>
 bool core<V>::native_para_regions() const {
-#if X86_JIT_HAVE_NATIVE && X86_JIT_X64_PIN
+#if X86_JIT_X64_PIN
     using J = x86_native_jit<V>;
     const auto *st = static_cast<const typename J::state *>(native_state);
     const u8 mode = cached_block_mode();
@@ -83,7 +71,7 @@ bool core<V>::native_para_regions() const {
 
 template<variants V>
 bool core<V>::native_region_admits_cell(const decoded_cell &cell) const {
-#if X86_JIT_HAVE_NATIVE && X86_JIT_X64_PIN
+#if X86_JIT_X64_PIN
     using J = x86_native_jit<V>;
     if (native_para_regions())
         return J::para_region_cells(1, [&](u32) -> const typename J::cell_t & { return cell; });
@@ -579,7 +567,6 @@ bool core<V>::host_mmu_device_promote(u64 host_pc, u64 &resume_pc) {
 template<variants V>
 void core<V>::native_renote_wait_link(decoded_block &link, renote_role role) {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         auto *family = static_cast<typename J::native_family *>(link.native_family);
@@ -616,8 +603,6 @@ void core<V>::native_renote_wait_link(decoded_block &link, renote_role role) {
             fprintf(stderr, "[x86-wait-chain] %s %08x compiles again with its role\n",
                     role == renote_cycle_partner ? "cycle partner" : role == renote_chain_close ? "close" : "link",
                     link.start_linear);
-#else
-#endif
     }
 }
 

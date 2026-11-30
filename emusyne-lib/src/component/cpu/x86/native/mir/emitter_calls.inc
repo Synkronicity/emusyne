@@ -73,11 +73,7 @@
             census_bump(&st->sc_stage_fault, 1);
 #endif
             stage_fault_x87();
-#if X86_JIT_GPR_PIN
             if (publish_gregs) store_dirty_gregs();
-#else
-            store_dirty_gregs();
-#endif
             store_cycles(k);
             if (rep_cycle_live) {
                 rep_progress_cycles(t0);
@@ -139,10 +135,8 @@
             }
 #if X86_JIT_PC_RESIDENT
             ops[nops++] = r(nb->region ? veip : gpc);
-#elif defined(EMUSYNE_X64_PARA)
-            ops[nops++] = r(veip);
 #else
-            if (nb->region) ops[nops++] = r(veip);
+            ops[nops++] = r(veip);
 #endif
             if (x87_inline) {
                 site.x87_top_adjust = static_cast<i8>(-xu);
@@ -276,17 +270,13 @@
         }
 
         void gpr_call_save() {
-#if X86_JIT_GPR_PIN_CALLER
             store_dirty_gregs();
             gpr_pin_release();
-#endif
         }
 
         void gpr_call_restore() {
-#if X86_JIT_GPR_PIN_CALLER
             reload_after_exec_cell();
             gpr_pin_acquire();
-#endif
         }
         struct nzcv_call_state {
             bool restore{}, sub{}, current_cell{};

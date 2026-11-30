@@ -14,54 +14,42 @@ namespace X86 {
 template<typename R, typename... A>
 inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret_cast<const void *>(f); }
 
+// The registers generated code keeps live. Both hosts share one driver (the shared boundary), carry the
+// entry in a fixed register, and keep all eight guest registers resident.
+#define X86_JIT_SHARED_BOUNDARY 1
+#define X86_JIT_SOURCE_BOUNDARY 1
+#define X86_JIT_GPR_PIN 1
+#define X86_JIT_GPR_PIN_CALLER 1
+#define X86_JIT_REGPIN_COUNT 8
+#define X86_JIT_HAVE_NATIVE 1
 #if defined(__aarch64__)
+#  define X86_JIT_X64_PIN 0
+#  define X86_JIT_PC_RESIDENT 1
 #  define X86_JIT_HR_CPU "r19"
-#    define X86_JIT_HR_RET "r15"
-#    define X86_JIT_HR_PC "r20"
-#    define X86_JIT_GPR_PIN 1
-#    define X86_JIT_HR_NEXT "r15"
-#    define X86_JIT_REGPIN_COUNT 8
-#      define X86_JIT_GPR_PIN_CALLER 1
-#      if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
-#      define X86_JIT_HR_G0 "r0"
-#      define X86_JIT_HR_G1 "r1"
-#      define X86_JIT_HR_G2 "r2"
-#      define X86_JIT_HR_G3 "r3"
-#      define X86_JIT_HR_G4 "r4"
-#      define X86_JIT_HR_G5 "r5"
-#      define X86_JIT_HR_G6 "r7"
-#      define X86_JIT_HR_G7 "r17"
-#      define X86_JIT_HR_FLAG5 "r21"
-#      else
-#      define X86_JIT_HR_G0 "r0"
-#      define X86_JIT_HR_G1 "r1"
-#      define X86_JIT_HR_G2 "r2"
-#      define X86_JIT_HR_G3 "r3"
-#      define X86_JIT_HR_G4 "r4"
-#      define X86_JIT_HR_G5 "r5"
-#      define X86_JIT_HR_G6 "r7"
-#      define X86_JIT_HR_G7 "r21"
-#      define X86_JIT_HR_FLAG5 "r17"
-#      endif
-#    define X86_JIT_SHARED_BOUNDARY 1
-#    if !X86_JIT_GPR_PIN
-#      define X86_JIT_HR_SOURCE "r23"
-#      define X86_JIT_HR_ENTRY "r24"
-#      define X86_JIT_REGPIN_COUNT 1
-#      define X86_JIT_HR_G0 "r25"
-#    elif X86_JIT_GPR_PIN_CALLER
-#      define X86_JIT_HR_MASK "r22"
-#      define X86_JIT_HR_SOURCE "r23"
-#      define X86_JIT_HR_ENTRY "r24"
-#        define X86_JIT_HR_BUDGET "r26"
-#    endif
-#  define X86_JIT_HAVE_NATIVE 1
+#  define X86_JIT_HR_RET "r15"
+#  define X86_JIT_HR_PC "r20"
+#  define X86_JIT_HR_NEXT "r15"
+#  define X86_JIT_HR_G0 "r0"
+#  define X86_JIT_HR_G1 "r1"
+#  define X86_JIT_HR_G2 "r2"
+#  define X86_JIT_HR_G3 "r3"
+#  define X86_JIT_HR_G4 "r4"
+#  define X86_JIT_HR_G5 "r5"
+#  define X86_JIT_HR_G6 "r7"
+#  if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
+#    define X86_JIT_HR_G7 "r17"
+#    define X86_JIT_HR_FLAG5 "r21"
+#  else
+#    define X86_JIT_HR_G7 "r21"
+#    define X86_JIT_HR_FLAG5 "r17"
+#  endif
+#  define X86_JIT_HR_MASK "r22"
+#  define X86_JIT_HR_SOURCE "r23"
+#  define X86_JIT_HR_ENTRY "r24"
+#  define X86_JIT_HR_BUDGET "r26"
 #else
 #  define X86_JIT_X64_PIN 1
-#  define X86_JIT_SHARED_BOUNDARY 1
-#  define X86_JIT_GPR_PIN 1
-#  define X86_JIT_GPR_PIN_CALLER 1
-#  define X86_JIT_REGPIN_COUNT 8
+#  define X86_JIT_PC_RESIDENT 0
 #  define X86_JIT_HR_CPU "r15"
 #  define X86_JIT_HR_ENTRY "r14"
 #  define X86_JIT_HR_BUDGET "r13"
@@ -74,53 +62,15 @@ inline const void *para_c_entry(R(X86_PARA_C_ABI *f)(A...)) { return reinterpret
 #  define X86_JIT_HR_G6 "rsi"
 #  define X86_JIT_HR_G7 "rdi"
 #  define X86_JIT_HR_FLAG5 "r8"
-#  define X86_JIT_HAVE_NATIVE 1
 #endif
 
-#if !X86_JIT_SHARED_BOUNDARY
-#  error "HOT/SLOW shared-P dispatch requires a shared driver"
-#endif
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-#  error "HOT/SLOW shared-P dispatch requires the fixed shared-boundary entry carrier"
-#endif
-
-#if X86_JIT_SHARED_BOUNDARY && ((defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER) || defined(EMUSYNE_X64_PARA))
-#  define X86_JIT_SOURCE_BOUNDARY 1
-#else
-#  define X86_JIT_SOURCE_BOUNDARY 0
-#endif
-
-#ifndef X86_JIT_X64_PIN
-#  define X86_JIT_X64_PIN 0
-#endif
-
-#ifndef X86_JIT_REGPIN_COUNT
-#  define X86_JIT_REGPIN_COUNT 0
-#endif
-#ifndef X86_JIT_GPR_PIN
-#  define X86_JIT_GPR_PIN 0
-#endif
-#ifndef X86_JIT_GPR_PIN_CALLER
-#  define X86_JIT_GPR_PIN_CALLER 0
-#endif
-#if defined(__aarch64__) && X86_JIT_GPR_PIN && X86_JIT_SHARED_BOUNDARY
-#  define X86_JIT_PC_RESIDENT 1
-#else
-#  define X86_JIT_PC_RESIDENT 0
-#endif
 #if X86_FLAGS_NZCV
 #  define X86_JIT_FLAG_NZCV 1
-#else
-#  define X86_JIT_FLAG_NZCV 0
-#endif
-#if X86_JIT_FLAG_NZCV
 #  define X86_JIT_NZCV_AUX_RESIDENT 1
-#else
-#  define X86_JIT_NZCV_AUX_RESIDENT 0
-#endif
-#if X86_JIT_FLAG_NZCV
 #  define X86_JIT_NZCV_CFG 1
 #else
+#  define X86_JIT_FLAG_NZCV 0
+#  define X86_JIT_NZCV_AUX_RESIDENT 0
 #  define X86_JIT_NZCV_CFG 0
 #endif
 using x86_native_fn = void (*)(void *cpu, void *entry);
@@ -364,10 +314,8 @@ struct x86_mir_layout {
     i64 hflags{}, hperm{}, hphys{}, code_state{}, htable_refs{}, hfetch_a{};
     i64 ci_raw_access{};
     i64 hypercall_acceleration{};
-#if X86_JIT_GPR_PIN
     i64 boundary_source{}, boundary_entry{};
     i64 gpr_pins_live{};
-#endif
     i64 fault_cycle_base{};
     i64 nsm{};
     i64 ccne{}, ccfb{};

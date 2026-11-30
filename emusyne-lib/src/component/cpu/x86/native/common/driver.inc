@@ -16,7 +16,6 @@
 #endif
         return next;
     }
-#if X86_JIT_SHARED_BOUNDARY
     static i64
     h_burst_step_shared(void *cpu, void *source, i64 source_eip) {
         C *c = static_cast<C *>(cpu);
@@ -50,7 +49,6 @@
 #endif
         return next;
     }
-#endif
 #if X86_JIT_X64_PIN
     static i64 h_x64_validate_owner(void *opaque, void *, i64) {
         auto *cpu = static_cast<C *>(opaque);
@@ -105,7 +103,7 @@
     static void build_driver(C *c, state *st) {
         MIR_context_t mc = st->ctx;
         build_x64_flags_release(mc, st);
-#if defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER && X86_JIT_FLAG_NZCV
+#if defined(__aarch64__) && X86_JIT_FLAG_NZCV
         const auto validator_hash = make_native_span_hash(mc);
         size_t validator_bytes{};
         void *const validator = make_native_validator(mc, st->layout.validator, validator_hash,
@@ -141,7 +139,6 @@
         record_profile_driver(st, validator_region_hash.entry, validator_region_hash.bytes,
                               {{0, PM_DRIVER_HASH, 0}});
 #endif
-#if X86_JIT_SHARED_BOUNDARY
         if (st->host_dispatch) {
             c->native_host_dispatch_validation_handoff = validator;
             c->native_host_dispatch_validation_many_handoff = validator_many;
@@ -153,7 +150,6 @@
             for (u32 n = 0; n < 2; ++n)
                 c->native_validation_load_pc[8 + n] = validator_region_hash.load_pc[n];
         }
-#endif
 #endif
         if (install_shared_driver(st)) return;
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -181,13 +177,8 @@
         const std::string suffix = instance ? "_" + std::to_string(instance) : std::string();
         MIR_module_t mod = MIR_new_module(mc, ("x86drvmod" + suffix).c_str());
         MIR_type_t rt = MIR_T_I64;
-#if X86_JIT_SHARED_BOUNDARY
         MIR_item_t pstep = MIR_new_proto(mc, ("x86drvstep" + suffix).c_str(), 1, &rt, 3, MIR_T_P,
                                          "cpu", MIR_T_P, "source", MIR_T_I64, "source_eip");
-#else
-        MIR_item_t pstep = MIR_new_proto(mc, ("x86drvstep" + suffix).c_str(), 1, &rt, 1, MIR_T_P,
-                                         "cpu");
-#endif
         MIR_item_t fi = MIR_new_func(mc, ("x86driver" + suffix).c_str(), 0, nullptr, 2, MIR_T_P,
                                      "cpu", MIR_T_P, "entry");
         MIR_func_t fn = fi->u.func;
@@ -208,14 +199,13 @@
 #if X86_JIT_PC_RESIDENT
         MIR_reg_t gpc = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gpc", X86_JIT_HR_PC);
 #endif
-#if X86_JIT_X64_PIN || (X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER)
+#if X86_JIT_X64_PIN
         MIR_reg_t gmask = MIR_new_func_reg(mc, fn, MIR_T_I64, "gmask");
 #else
         MIR_reg_t gmask = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gmask", X86_JIT_HR_MASK);
 #endif
         MIR_reg_t gbudget =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gbudget", X86_JIT_HR_BUDGET);
-#if X86_JIT_GPR_PIN
         static constexpr const char *ghr[8] = {
             X86_JIT_HR_G0, X86_JIT_HR_G1, X86_JIT_HR_G2, X86_JIT_HR_G3,
             X86_JIT_HR_G4, X86_JIT_HR_G5, X86_JIT_HR_G6, X86_JIT_HR_G7
@@ -226,22 +216,12 @@
             snprintf(rn, sizeof rn, "gg%u", n);
             gg[n] = MIR_new_global_func_reg(mc, fn, MIR_T_I64, rn, ghr[n]);
         }
-#elif X86_JIT_REGPIN_COUNT
-        MIR_reg_t gg0 = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gg0", X86_JIT_HR_G0);
-#endif
 #if X86_JIT_FLAG_NZCV
         MIR_reg_t fnzcv =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "fnzcv", "r6");
-#if X86_JIT_NZCV_AUX_RESIDENT
         MIR_reg_t faux =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "faux", "r12");
 #endif
-#endif
-#if X86_JIT_SHARED_BOUNDARY
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        MIR_reg_t gsource = MIR_new_func_reg(mc, fn, MIR_T_I64, "gsource");
-        MIR_reg_t gentry = MIR_new_func_reg(mc, fn, MIR_T_I64, "gentry");
-#else
 #if X86_JIT_X64_PIN
         MIR_reg_t gsource = MIR_new_func_reg(mc, fn, MIR_T_I64, "gsource");
 #else
@@ -250,8 +230,6 @@
 #endif
         MIR_reg_t gentry =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gentry", X86_JIT_HR_ENTRY);
-#endif
-#endif
         MIR_reg_t t = MIR_new_func_reg(mc, fn, MIR_T_I64, "t");
 #if defined(__aarch64__)
         {
@@ -275,7 +253,6 @@
         MIR_reg_t t5 = MIR_new_func_reg(mc, fn, MIR_T_I64, "t5");
         MIR_reg_t tfn = MIR_new_func_reg(mc, fn, MIR_T_I64, "tfn");
         MIR_label_t Lloop = MIR_new_label(mc), Lret = MIR_new_label(mc);
-#if X86_JIT_SHARED_BOUNDARY
         MIR_label_t Lcall = MIR_new_label(mc), Lcall_published = MIR_new_label(mc);
         MIR_label_t Lscheduled_exit = MIR_new_label(mc);
         MIR_label_t Lhost_fallback = MIR_new_label(mc);
@@ -288,7 +265,6 @@
 #endif
         MIR_label_t Lfldcw_boundary = MIR_new_label(mc);
         MIR_label_t Lhost_dispatch = MIR_new_label(mc);
-#endif
         const auto AP = [&](MIR_insn_t in) {
 #if X86_JIT_X64_PIN
             if (st->x64_flags_release && in->code == MIR_MOV && in->ops[0].mode == MIR_OP_MEM &&
@@ -359,26 +335,21 @@
         const auto load_nzcv_bank = [&]() {
             AP(MIR_new_insn(mc, MIR_MOV, R(fnzcv),
                             MIR_new_mem_op(mc, MIR_T_U32, st->layout.f_nzcv, gcpu, 0, 1)));
-#if X86_JIT_NZCV_AUX_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV, R(faux),
                             MIR_new_mem_op(mc, MIR_T_U16, st->layout.f_pa, gcpu, 0, 1)));
-#endif
         };
         const auto store_nzcv_bank = [&]() {
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_U32, st->layout.f_nzcv, gcpu, 0, 1),
                             R(fnzcv)));
-#if X86_JIT_NZCV_AUX_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_U16, st->layout.f_pa, gcpu, 0, 1), R(faux)));
-#endif
         };
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_ENTRY);
 #endif
         AP(MIR_new_insn(mc, MIR_MOV, R(gcpu), R(arg)));
-#if X86_JIT_SHARED_BOUNDARY
         if (st->host_dispatch) {
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc,
                                                                   Lhost_fallback
@@ -405,7 +376,7 @@
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64, st->layout.validation_fault_handoff,
                                            gcpu, 0, 1), R(t)));
-#if !defined(__aarch64__) || !X86_JIT_GPR_PIN_CALLER || !X86_JIT_FLAG_NZCV
+#if !defined(__aarch64__) || !X86_JIT_FLAG_NZCV
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
                                            st->layout.host_dispatch_validation_many_handoff,
@@ -433,26 +404,18 @@
                                            gcpu, 0, 1),
                             R(t)));
         }
-#endif
 #if X86_JIT_PC_RESIDENT
         AP(MIR_new_insn(mc, MIR_MOV, R(gpc),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
 #endif
-#if X86_JIT_GPR_PIN
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV, R(gg[n]),
                             MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[n], gcpu, 0, 1)));
-#elif X86_JIT_REGPIN_COUNT
-        AP(MIR_new_insn(mc, MIR_MOV, R(gg0),
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1)));
-#endif
 #if X86_JIT_FLAG_NZCV
         load_nzcv_bank();
 #endif
-#if !X86_JIT_GPR_PIN || X86_JIT_GPR_PIN_CALLER
         AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
-#endif
         reload_budget();
         AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc, Lloop)));
         AP(MIR_new_insn(mc, MIR_MOV, R(gret), R(t)));
@@ -486,15 +449,6 @@
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESUME);
 #endif
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        AP(MIR_new_insn(mc, MIR_MOV, R(gsource),
-                        MIR_new_mem_op(mc, MIR_T_I64, st->layout.boundary_source, gcpu, 0, 1)));
-        AP(MIR_new_insn(mc, MIR_MOV, R(gentry),
-                        MIR_new_mem_op(mc, MIR_T_U32, st->layout.boundary_entry, gcpu, 0, 1)));
-        AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
-                        MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
-#endif
-#if X86_JIT_SHARED_BOUNDARY
         AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lcall_published), R(gsource),
                         MIR_new_int_op(mc, 0)));
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -1053,10 +1007,6 @@
 #if X86_JIT_X64_PIN
         AP(MIR_new_insn(mc, MIR_MOV, R(t),
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nbci, gcpu, 0, 1)));
-#elif X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                        MIR_new_mem_op(mc, MIR_T_I64,
-                                       st->layout.boundary_source, gcpu, 0, 1)));
 #else
         AP(MIR_new_insn(mc, MIR_MOV, R(t), R(gsource)));
 #endif
@@ -1071,11 +1021,6 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nbp, gcpu, 0, 1),
                         MIR_new_int_op(mc, 0)));
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV,
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1),
-                        R(gg0)));
-#endif
         publish_boundary_cycles();
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lret)));
         AP(Lowner_validate);
@@ -1117,11 +1062,6 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nbp, gcpu, 0, 1),
                         MIR_new_int_op(mc, 0)));
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV,
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1),
-                        R(gg0)));
-#endif
         publish_boundary_cycles();
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lret)));
 #if X86_JIT_X64_PIN
@@ -1155,7 +1095,6 @@
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESOLVER);
 #endif
-#if X86_JIT_SOURCE_BOUNDARY
         if (st->host_dispatch_only) {
             AP(MIR_new_insn(mc, MIR_MOV, R(gsource), MIR_new_int_op(mc, 0)));
 #if X86_JIT_PC_RESIDENT
@@ -1165,8 +1104,6 @@
                             MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
 #endif
         }
-#endif
-#if X86_JIT_GPR_PIN_CALLER
         // Ordinary AAPCS calls may overwrite x0-x5/x7/x8.
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV,
@@ -1175,17 +1112,12 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U8, st->layout.gpr_pins_live, gcpu, 0, 1),
                         MIR_new_int_op(mc, 0)));
-#endif
 #if X86_JIT_PC_RESIDENT
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1), R(gpc)));
 #endif
 #if X86_JIT_FLAG_NZCV
         store_nzcv_bank();
-#endif
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV,
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1), R(gg0)));
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESOLVER_CALL);
@@ -1194,12 +1126,6 @@
                         MIR_new_int_op(mc, reinterpret_cast<i64>(&h_burst_step_shared))));
         AP(MIR_new_call_insn(mc, 6, MIR_new_ref_op(mc, pstep), R(tfn), R(t), R(gcpu),
                              R(gsource), R(gentry)));
-#else
-        publish_master();
-        AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                        MIR_new_int_op(mc, reinterpret_cast<i64>(&h_burst_step))));
-        AP(MIR_new_call_insn(mc, 4, MIR_new_ref_op(mc, pstep), R(tfn), R(t), R(gcpu)));
-#endif
 #if X86_JIT_X64_PIN
         AP(Lcall_reload);
 #endif
@@ -1207,28 +1133,20 @@
         PM(PM_DRIVER_RESOLVER_RELOAD);
 #endif
         reload_budget();
-#if X86_JIT_GPR_PIN_CALLER
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV, R(gg[n]),
                             MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[n], gcpu, 0, 1)));
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U8, st->layout.gpr_pins_live, gcpu, 0, 1),
                         MIR_new_int_op(mc, 1)));
-#endif
-#if !X86_JIT_GPR_PIN || X86_JIT_GPR_PIN_CALLER
         // r22 survived the C call by ABI.
         AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
-#endif
 #if X86_JIT_PC_RESIDENT
         AP(MIR_new_insn(mc, MIR_MOV, R(gpc),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
         // The C call may clobber caller-saved x15.
         AP(MIR_new_insn(mc, MIR_LADDR, R(gret), MIR_new_label_op(mc, Lloop)));
-#endif
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV, R(gg0),
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1)));
 #endif
 #if X86_JIT_FLAG_NZCV
         // x6/x12 are caller-saved.
@@ -1248,12 +1166,10 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1), R(gpc)));
 #endif
-#if X86_JIT_GPR_PIN
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[n], gcpu, 0, 1),
                             R(gg[n])));
-#endif
 #if X86_JIT_FLAG_NZCV
         store_nzcv_bank();
 #endif

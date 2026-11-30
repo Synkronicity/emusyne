@@ -202,13 +202,11 @@
         L.hfetch_a = off(&c->host_mmu_fetch_a);
         L.ci_raw_access = off(&c->cached_chain_host_mmu);
         L.hypercall_acceleration = off(&c->hypercall_acceleration.bytes[0]);
-#if X86_JIT_GPR_PIN
 #if !X86_JIT_X64_PIN
         L.boundary_source = off(&c->native_boundary_source);
         L.boundary_entry = off(&c->native_boundary_entry_eip);
 #endif
         L.gpr_pins_live = off(&c->native_gpr_pins_live);
-#endif
         L.fault_cycle_base = off(&c->native_fault_cycle_base);
         L.nsm = off(&c->native_state_mask);
         L.ccne = off(&c->cached_chain_next_event);
