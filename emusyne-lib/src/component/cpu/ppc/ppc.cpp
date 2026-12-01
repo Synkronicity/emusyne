@@ -82,6 +82,8 @@ static const char *unmodelled_spr(u32 spr) {
         case 310: return "HDEC (no hypervisor decrementer exception)";
         case 318: return "LPCR";
         case 319: return "LPIDR";
+        case 921: return "TSCR (thread dispatch, wake-up and priority controls: one thread runs, alone)";
+        case 922: return "TTR (the forward-progress timeout between the two threads: one thread runs, alone)";
         case 946: return "TLB_Index_Hint (read-only; the write is kept, no TLB miss sets it)";
         case 950: return "SPR 950 (no PPE register is documented there)";
         case 951: return "TLB_RMT (replacement is not modelled: software loads every entry)";
@@ -117,6 +119,8 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 315: v = regs.hsrr1; return true;
         case 318: v = regs.lpcr; return true;
         case 319: v = regs.lpidr; return true;
+        case 921: v = regs.tscr; return true;
+        case 922: v = regs.ttr; return true;
         case 946: case 947: case 948: case 949: case 950: case 951: v = regs.tlb_access[spr - 946]; return true;
         case 1008: v = regs.hid[0]; return true;
         case 1009: v = regs.hid[1]; return true;
@@ -154,6 +158,9 @@ bool core::write_spr(u32 spr, u64 v) {
         case 315: regs.hsrr1 = v; return true;
         case 318: regs.lpcr = v; return true;
         case 319: regs.lpidr = v; return true;
+        // Unimplemented bits read back as zero.
+        case 921: regs.tscr = v & 0xfffff000ull; return true;
+        case 922: regs.ttr = v & 0xfffffull; return true;
         // The TLB: 947 (index), 949 (RPN), then 948 (VPN), whose write commits the entry.
         case 946: case 947: case 948: case 949: case 950: case 951:
             regs.tlb_access[spr - 946] = v;

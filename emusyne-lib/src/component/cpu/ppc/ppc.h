@@ -141,6 +141,9 @@ struct regs_t {
     bool hrmor_staged{};
     u64 hid[7]{};
     u64 ctrl{};
+    // Thread switch control (921, a 32-bit register: bits 0:19 kept) and timeout (922, TTIM in
+    // 44:63). Both are shared by the core's two threads (CBE Registers 12.1.8, 12.1.9).
+    u64 tscr{}, ttr{};
     u64 tb{};
     u32 dec{}, hdec{};
     u32 pir{};
