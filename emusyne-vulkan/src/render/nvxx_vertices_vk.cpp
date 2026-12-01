@@ -96,7 +96,11 @@ NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::pro
             return mux | reg << 2 | swizzle << 6 | negate << 14;
         };
         const u32 out_mac = (d3 >> 24) & 0xf, out_r = (d3 >> 20) & 0xf, out_ilu = (d3 >> 16) & 0xf;
-        const u32 out_address = (d3 >> 3) & 0xff, out_o = (d3 >> 12) & components[out_address & 0xf];
+        const u32 out_address = (d3 >> 3) & 0xff;
+        // Any write to oFog sets the fog distance, its x, from the result's x, whatever components the mask names
+        // (published hardware results, nxdk_pgraph_tests Fog_coord_vec4): Lego Star Wars writes oFog.w.
+        const bool fog = ((d3 >> 11) & 1) && (out_address & 0xf) == 5 && ((d3 >> 12) & 0xf);
+        const u32 out_o = (fog ? 8u : (d3 >> 12) & 0xf) & components[out_address & 0xf];
         // With both units at work the ILU writes r1.
         const u32 ilu_r = mac != 0 ? 1 : out_r;
         op[0] = {mac | ilu << 4 | ((d3 >> 1) & 1) << 7 | ((d3 >> 2) & 1) << 8 | ((d3 >> 11) & 1) << 9,
@@ -515,7 +519,7 @@ u32 NVxx_renderer::fixed_with_fog(const NVxx::fixed_function_state &state, u32 f
     return found->second;
 }
 
-// The last draw so far whose program writes oFog.x, the last its groups' chunks are of.
+// The last draw so far whose program writes oFog, the last its groups' chunks are of.
 void NVxx_renderer::find_fog_writer() {
     u32 state = 0;
     for (const auto *group : batch.fog_groups)
