@@ -905,8 +905,8 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (vkCreateDescriptorPool(ctx->device, &dpi, nullptr, &vertex_pool) != VK_SUCCESS)
         return false;
     vertex_binding_count = static_cast<u32>(vertex_bindings.size());
-    if (const char *v = std::getenv("NVXX_FRAMES_IN_FLIGHT")) frames_in_flight = std::clamp<size_t>(std::strtoul(v, nullptr, 10), 1, 8);
-    else frames_in_flight = 6;
+    if (const char *v = test_env("NVXX_RENDERS_IN_FLIGHT")) renders_in_flight = std::clamp<size_t>(std::strtoul(v, nullptr, 10), 1, 8);
+    else renders_in_flight = 6;
     std::vector<VkDescriptorSetLayout> set_layouts{descriptor_layout, vertex_layout};
     if (shader_blends()) {
         const VkDescriptorSetLayoutBinding pixel{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2694,18 +2694,18 @@ void NVxx_renderer::preallocate_frame() {
 }
 
 void NVxx_renderer::begin_frame() {
-    if (frames_in_flight <= 1 || timing_pool || vertex_check || index_check) {
+    if (renders_in_flight <= 1 || timing_pool || vertex_check || index_check) {
         finish_render();
         preallocate_frame();
         return;
     }
-    if (frame_sets.size() != frames_in_flight) {
-        frame_sets.resize(frames_in_flight);
-        frame_last.assign(frames_in_flight, 0);
+    if (frame_sets.size() != renders_in_flight) {
+        frame_sets.resize(renders_in_flight);
+        frame_last.assign(renders_in_flight, 0);
     }
     exchange_frame(frame_sets[frame_index]);
     frame_last[frame_index] = submitted_count;
-    frame_index = (frame_index + 1) % frames_in_flight;
+    frame_index = (frame_index + 1) % renders_in_flight;
     exchange_frame(frame_sets[frame_index]);
     wait_through(frame_last[frame_index]);
     preallocate_frame();
@@ -2914,7 +2914,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         busy_command = command_buffer;
         vkCmdResetQueryPool(before, busy_pool, busy_slot * 4 + 2, 2);
     }
-    if (frames_in_flight > 1) {
+    if (renders_in_flight > 1) {
         VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         all.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;

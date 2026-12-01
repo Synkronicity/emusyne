@@ -913,13 +913,6 @@ bool initialize() {
     state.vm = ioctl(state.kvm, KVM_CREATE_VM, 0);
     if (state.vm < 0) return fail("KVM_CREATE_VM");
     if (ioctl(state.vm, KVM_CREATE_IRQCHIP, 0) < 0) return fail("KVM_CREATE_IRQCHIP"); // the in-kernel local APIC
-    if (std::getenv("XBOX_KVM_HLT_IN_GUEST")) { // TEMP: HLT stays in guest mode, the core only clock-gated: no exit, no host C-state
-        kvm_enable_cap cap{};
-        cap.cap = KVM_CAP_X86_DISABLE_EXITS;
-        cap.args[0] = KVM_X86_DISABLE_EXITS_HLT;
-        const int ok = ioctl(state.vm, KVM_ENABLE_CAP, &cap);
-        std::fprintf(stderr, "[kvm] hlt in guest: %s (allowed mask %d)\n", ok < 0 ? "refused" : "on", ioctl(state.kvm, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS));
-    }
 
     state.pool = kept_pool ? kept_pool : static_cast<uint8_t *>(mmap(nullptr, pool_bytes, PROT_READ | PROT_WRITE,
                                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0));

@@ -7,7 +7,7 @@ import re
 import subprocess
 
 root = Path(__file__).resolve().parents[2]
-build = root / "cmake-build-windows-clang-mingw-release"
+build = root / "cmake-build-windows-whp-release"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, default=root / 'cmake-build-whp-benchmark/jit-machinery')
 parser.add_argument('--scenario', action='append', help='Run only these named contracts')

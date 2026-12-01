@@ -1067,7 +1067,7 @@ private:
         VkQueryPool occlusion_pool{};
         u32 occlusion_capacity{};
     };
-    size_t frames_in_flight{1};
+    size_t renders_in_flight{6};
     std::vector<frame_set> frame_sets;
     std::vector<u64> frame_last;
     size_t frame_index{};
