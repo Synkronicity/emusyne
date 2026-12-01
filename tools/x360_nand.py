@@ -85,6 +85,117 @@ def rotsum_sha(first, second):
     return h.digest()
 
 
+# ---------------------------------------------------------------- boot-ROM signatures
+#
+# How CD 8192 checks CF against the boot ROM's RSA key, read from its code (0x1988 the check,
+# 0x2760 the padded block, 0x1AD0 RotSumSha; notes_recipes design-docs/X360_BRINGUP.md):
+#   hash  = RotSumSha(CF[0:0x20], CF[0x330:size rounded to 16]), CF decrypted from 0x30 on
+#   block = 224 zero bytes, 0x01, a 10-byte salt ("XBOX_ROM_6" for CF), H, 0xBC, where
+#           H = SHA-1(8 zero bytes, hash, salt); the first 235 bytes RC4'd with H as the key,
+#           then the top bit cleared; read as one big-endian number
+#   check = s^e computed with Montgomery products and no conversion into Montgomery form, so the
+#           result is s^e * R^-(e-1) mod n, R = 2^2048, and that must equal the block.
+# The key and the signature are qword arrays, qword 0 the least significant, each big-endian.
+
+CF_SIG_SALT = b'XBOX_ROM_6'
+RSA_BITS = 2048
+
+
+def bnqw_to_int(raw):
+    return sum(int.from_bytes(raw[at:at + 8], 'big') << (64 * (at // 8)) for at in range(0, len(raw), 8))
+
+
+def int_to_bnqw(value, qwords):
+    return b''.join(((value >> (64 * i)) & ((1 << 64) - 1)).to_bytes(8, 'big') for i in range(qwords))
+
+
+def sig_block(digest, salt):
+    """The number a signature over digest must come to (XeCryptBnQwBeSigFormat, as CD builds it)."""
+    block = bytearray(256)
+    block[224] = 1
+    block[225:235] = salt[:10]
+    block[255] = 0xBC
+    h = hashlib.sha1(bytes(8) + digest + salt[:10]).digest()
+    block[235:255] = h
+    block[:235] = rc4(h, bytes(block[:235]))
+    block[0] &= 0x7F
+    return int.from_bytes(block, 'big')
+
+
+def sig_holds(sig, block, modulus, exponent):
+    r_inverse = pow(1 << RSA_BITS, -(exponent - 1), modulus)
+    return pow(sig, exponent, modulus) * r_inverse % modulus == block
+
+
+def cf_signature(cf, key_1bl):
+    """(signature, the block it must come to) for one CF as stored, or None if the key does not
+    decrypt it to code."""
+    size = struct.unpack_from('>L', cf, 12)[0]
+    padded = (size + 0xF) & ~0xF
+    if len(cf) < padded or padded < 0x340:
+        return None
+    key = hkey(key_1bl, cf[0x20:0x30])
+    plain = cf[:0x30] + rc4(key, cf[0x30:padded])
+    if entropy(plain[0x340:padded]) >= 7.5:
+        return None
+    return bnqw_to_int(plain[0x230:0x330]), sig_block(rotsum_sha(plain[:0x20], plain[0x330:padded]), CF_SIG_SALT)
+
+
+def _gmp():
+    """GMP through ctypes: an exponent of 65537 needs numbers of ~134 million bits."""
+    import ctypes
+    import ctypes.util
+    for name in (ctypes.util.find_library('gmp'), '/opt/homebrew/lib/libgmp.10.dylib',
+                 '/usr/local/lib/libgmp.10.dylib', 'libgmp.so.10'):
+        if not name:
+            continue
+        try:
+            return ctypes, ctypes.CDLL(name)
+        except OSError:
+            continue
+    raise SystemExit('GMP is needed to find the key (brew install gmp, or the libgmp10 package)')
+
+
+def rsa_modulus_from_signatures(pairs, exponent):
+    """The modulus every (signature, block) pair was made with: the gcd of s^e - block * R^(e-1)
+    over the pairs, small factors removed. Two or three pairs are enough."""
+    ctypes, gmp = _gmp()
+
+    class Mpz(ctypes.Structure):
+        _fields_ = [('alloc', ctypes.c_int), ('size', ctypes.c_int), ('limbs', ctypes.c_void_p)]
+
+    def make(value):
+        z = Mpz()
+        gmp.__gmpz_init_set_str(ctypes.byref(z), format(value, 'x').encode(), 16)
+        return z
+
+    def value(z):
+        buf = ctypes.create_string_buffer(gmp.__gmpz_sizeinbase(ctypes.byref(z), 16) + 2)
+        gmp.__gmpz_get_str(buf, 16, ctypes.byref(z))
+        return int(buf.value, 16)
+
+    acc = None
+    for sig, block in pairs:
+        t, u = make(sig), make(block)
+        gmp.__gmpz_pow_ui(ctypes.byref(t), ctypes.byref(t), ctypes.c_ulong(exponent))
+        gmp.__gmpz_mul_2exp(ctypes.byref(u), ctypes.byref(u), ctypes.c_ulong(RSA_BITS * (exponent - 1)))
+        gmp.__gmpz_sub(ctypes.byref(t), ctypes.byref(t), ctypes.byref(u))
+        if acc is None:
+            acc = t
+        else:
+            gmp.__gmpz_gcd(ctypes.byref(acc), ctypes.byref(acc), ctypes.byref(t))
+    n = value(acc)
+    for p in range(2, 1 << 16):
+        while n > 1 and n % p == 0:
+            n //= p
+    return n
+
+
+def rsa_public_key(modulus, exponent):
+    """XECRYPT_RSAPUB_2048 as CD reads it: qword count, exponent, a reserved qword, the modulus."""
+    return struct.pack('>LLQ', RSA_BITS // 64, exponent, 0) + int_to_bnqw(modulus, RSA_BITS // 64)
+
+
 def entropy(data):
     if not data:
         return 0.0

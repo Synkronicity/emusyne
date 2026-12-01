@@ -17,8 +17,11 @@ CT_FIRMWARE_FILES(firmware_files,
     // The boot ROM's key: the same in every retail console.
     CT_FIRMWARE_FILE("key_1bl.bin", "d59238767d1bde5b98c35c6bb48a4f5a48fc7e0d2d187a0715b897aa86af8bc1",
         "Boot ROM (1BL) key"),
-    // The boot ROM itself. The stand-in runs in its place, but CD reads the ROM's RSA public key
-    // and the 1BL key from it to check CF; without the image that read stops the machine.
+    // The boot ROM's RSA public key (XECRYPT_RSAPUB_2048), which CD reads from the ROM to check
+    // CF. tools/x360_inputs.py finds it from the signatures of J-Runner's CFs.
+    CT_OPTIONAL_FIRMWARE_FILE("pubkey_1bl.bin", "10d62017128adfa2dafc8b796dc5fded520480da53a55c11347af0e8dab9799a",
+        "Boot ROM (1BL) public key"),
+    // The boot ROM itself, if one is at hand: read in place of the stand-in's few known bytes.
     CT_OPTIONAL_FIRMWARE_FILE("1bl.bin", "", "Boot ROM (1BL) image"));
 CT_FIRMWARE(firmware, "xbox360", firmware_files);
 MODES(CT_CORE_MODE("xbox360.lle", "Xbox 360", jsm::systems::XBOX360, "xbox360.console",

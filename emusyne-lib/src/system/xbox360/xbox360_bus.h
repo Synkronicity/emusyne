@@ -27,6 +27,8 @@ namespace XBOX360 {
 static constexpr u64 RAM_SIZE = 512ull << 20;
 static constexpr u64 ROM_BASE = 0x20000000000ull;  // the boot ROM (1BL), read-only, below its RAM
 static constexpr u64 ROM_WINDOW = 0x10000;
+static constexpr u32 ROM_PUBKEY_BYTES = 0x110;  // XECRYPT_RSAPUB_2048
+static constexpr u32 ROM_STAND_IN_KEY = 0x200;  // where the stand-in ROM keeps it: a choice
 static constexpr u64 SRAM_BASE = 0x20000010000ull; // the boot ROM's 64 KiB of RAM
 static constexpr u64 SRAM_SIZE = 0x10000;
 static constexpr u64 FUSE_BASE = 0x20000020000ull; // fuse line n at FUSE_BASE + n * 0x200
@@ -76,8 +78,12 @@ struct core final : jsm_system {
     // Allocated at the first power-on: a machine that is only constructed holds none.
     std::unique_ptr<u8[], free_deleter> ram{};
     std::array<u8, SRAM_SIZE> sram{};
-    // The boot ROM's image (1bl.bin), when given: read at ROM_BASE.
+    // The boot ROM as far as it is known, read at ROM_BASE: a whole image (1bl.bin), or the
+    // stand-in's few bytes built from the keys. Only the known spans can be read.
     std::vector<u8> rom{};
+    struct span_t { u32 begin, end; };
+    std::vector<span_t> rom_known{};
+    std::vector<u8> rom_image{}, rom_pubkey{};
     // The flash's logical bytes (its spare bytes removed), padded with erased 0xFF bytes.
     std::vector<u8> nand{};
     std::array<u64, FUSE_LINES> fuses{};
@@ -114,6 +120,7 @@ struct core final : jsm_system {
     // xbox360_firmware.cpp
     bool load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key);
     bool boot_stand_in();
+    void build_rom();
 
     // Everything that changes translation without an explicit invalidate: IR, DR, HRMOR's used bits
     // and the LPID. A change of it is a different context, not an invalidation.

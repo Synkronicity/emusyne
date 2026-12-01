@@ -9,6 +9,7 @@ the address). Nothing in it is run. Into OUT go:
   package/...      the board's XeLL boot images, XeLL itself, its SMC image and SMC config
   nand.bin         the board's zero-paired JTAG image: the emulator's first boot image
   key_1bl.bin      the 1BL key, read out of the package's xeBuild/options.ini
+  pubkey_1bl.bin   the boot ROM's RSA public key, found from the signatures of the package's CFs
   cpu_key.txt      the fixed, well-formed CPU key every image built here shares
   fuses.txt/.bin   the twelve fuse lines for that key
   kv_blank.bin     an all-zero keyvault wrapped for that key
@@ -23,6 +24,7 @@ import hashlib
 import io
 import os
 import re
+import struct
 import sys
 import zipfile
 
@@ -57,6 +59,40 @@ def key_1bl(package):
     return bytes.fromhex(found.group(1))
 
 
+def package_cfs(package):
+    """Every distinct CF in the package: xeBuild's cf_*.bin and the ones inside its system updates."""
+    found = {}
+    for name in sorted(package.namelist()):
+        leaf = name.rsplit('/', 1)[-1]
+        if not (name.startswith('xeBuild/') and (leaf.startswith('cf_') or leaf == 'su20076000_00000000')):
+            continue
+        data = package.read(name)
+        for at in range(0, len(data) - 0x20, 0x10):
+            if data[at:at + 2] != b'CF':
+                continue
+            entry, size = struct.unpack_from('>LL', data, at + 8)
+            if 0x340 <= entry < size <= 0x10000 and at + size <= len(data):
+                found.setdefault(hashlib.sha256(data[at:at + size]).digest(), data[at:at + ((size + 0xF) & ~0xF)])
+    return list(found.values())
+
+
+def rom_public_key(package, key):
+    """CD checks CF with the boot ROM's RSA key (exponent 65537). Each CF's signature gives
+    s^e - block * R^(e-1), a multiple of the modulus; three of them have it as their gcd. Every
+    other CF must then check against it, or nothing is written."""
+    pairs = [p for p in (nand.cf_signature(cf, key) for cf in package_cfs(package)) if p]
+    if len(pairs) < 4:
+        print(f'only {len(pairs)} CFs decrypt with the 1BL key: no pubkey_1bl.bin')
+        return None
+    exponent = 65537
+    modulus = nand.rsa_modulus_from_signatures(pairs[:3], exponent)
+    if modulus.bit_length() != nand.RSA_BITS or not all(nand.sig_holds(s, b, modulus, exponent) for s, b in pairs):
+        print('the CFs do not share one 2048-bit key: no pubkey_1bl.bin')
+        return None
+    print(f'the boot ROM\'s public key from 3 CF signatures; all {len(pairs)} CFs check against it')
+    return nand.rsa_public_key(modulus, exponent)
+
+
 def run(argv):
     with contextlib.redirect_stdout(io.StringIO()) as out:
         code = nand.main(argv)
@@ -86,7 +122,11 @@ def main(argv=None):
             package.extract(name, os.path.join(out, 'package'))
         with open(os.path.join(out, 'key_1bl.bin'), 'wb') as f:
             f.write(key_1bl(package))
-    print(f'{len(files)} package files for {args.board}; the 1BL key from xeBuild/options.ini')
+        print(f'{len(files)} package files for {args.board}; the 1BL key from xeBuild/options.ini')
+        public = rom_public_key(package, key_1bl(package))
+        if public:
+            with open(os.path.join(out, 'pubkey_1bl.bin'), 'wb') as f:
+                f.write(public)
 
     cpu_key = nand.cpu_key_generate().hex().upper()
     with open(os.path.join(out, 'cpu_key.txt'), 'w') as f:
@@ -95,7 +135,8 @@ def main(argv=None):
          if args.board in ('xenon', 'zephyr', 'falcon', 'jasper') else 'slim'])
     run(['kv', os.path.join(out, 'kv_blank.bin'), '--cpu-key', cpu_key, '--blank'])
 
-    # OUT doubles as the emulator's firmware folder (--bios): nand.bin, fuses.bin and key_1bl.bin.
+    # OUT doubles as the emulator's firmware folder (--bios): nand.bin, fuses.bin, key_1bl.bin and
+    # pubkey_1bl.bin.
     # The JTAG image's chain is stock and zero-paired, so it boots as it is with the CPU key unused.
     jtag = os.path.join(out, 'package', 'common', 'xell-images', 'jtag', args.board + '.bin')
     if os.path.exists(jtag):

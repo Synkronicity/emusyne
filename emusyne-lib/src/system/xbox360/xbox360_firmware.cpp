@@ -113,10 +113,38 @@ void core::load_BIOS(multi_file_set &files) {
             if (bytes.size() > ROM_WINDOW)
                 std::fprintf(stderr, "[xbox360] 1bl.bin is %zu bytes, more than the boot ROM's %llu KB window: not used\n",
                              bytes.size(), static_cast<unsigned long long>(ROM_WINDOW >> 10));
-            else rom.assign(bytes.begin(), bytes.end());
+            else rom_image.assign(bytes.begin(), bytes.end());
+        } else if (!std::strcmp(file.name, "pubkey_1bl.bin")) {
+            if (bytes.size() != ROM_PUBKEY_BYTES)
+                std::fprintf(stderr, "[xbox360] pubkey_1bl.bin is %zu bytes, not %u: not used\n", bytes.size(),
+                             ROM_PUBKEY_BYTES);
+            else rom_pubkey.assign(bytes.begin(), bytes.end());
         }
     }
     load_firmware(nand_file, fuse_file, key);
+    build_rom();
+}
+
+// The boot ROM's bytes as far as they are known. With an image, all of it. Without one, only what
+// CD reads (Microsoft's CD 8192, to check CF): a 32-bit offset at 0xFC, the RSA public key there
+// (pubkey_1bl.bin) and the 1BL key 0x148 past it. Where the real ROM keeps them is not known, so
+// the stand-in's offset is a choice; every other byte is unknown and a read of it stops.
+void core::build_rom() {
+    rom.clear();
+    rom_known.clear();
+    if (!rom_image.empty()) {
+        rom = rom_image;
+        rom_known.push_back({0, static_cast<u32>(rom.size())});
+        return;
+    }
+    if (rom_pubkey.empty()) return;
+    rom.assign(ROM_STAND_IN_KEY + 0x148 + key_1bl.size(), 0);
+    for (u32 i = 0; i < 4; ++i) rom[0xfc + i] = static_cast<u8>(ROM_STAND_IN_KEY >> (24 - 8 * i));
+    std::copy(rom_pubkey.begin(), rom_pubkey.end(), rom.begin() + ROM_STAND_IN_KEY);
+    std::copy(key_1bl.begin(), key_1bl.end(), rom.begin() + ROM_STAND_IN_KEY + 0x148);
+    rom_known = {{0xfc, 0x100},
+                 {ROM_STAND_IN_KEY, ROM_STAND_IN_KEY + ROM_PUBKEY_BYTES},
+                 {ROM_STAND_IN_KEY + 0x148, ROM_STAND_IN_KEY + 0x148 + static_cast<u32>(key_1bl.size())}};
 }
 
 // In place of the boot ROM, its steps after the CPU starts (Free60's 1BL pseudocode, version 0x583):
@@ -169,6 +197,9 @@ bool core::boot_stand_in() {
     report_unmodelled("xbox360 stand-in boot ROM",
                       "SLB entry 0 (segment 0 to VSID 0, 64 KB pages), as inferred from CD: no code seen writes it");
     cpu.regs.slb[0] = {0x08000000ull, 0x100ull}; // ESID 0, V; VSID 0, L
+    if (rom_image.empty() && !rom.empty())
+        report_unmodelled("xbox360 stand-in boot ROM",
+                          "its contents: only the offset at 0xFC, the RSA public key and the 1BL key, at an offset chosen here");
     cpu.regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
     std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x (its RSA signature is not checked)\n", header[0],
                  header[1], be16(header + 2), cb_offset, entry);

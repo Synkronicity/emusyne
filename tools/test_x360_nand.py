@@ -1,5 +1,7 @@
 import contextlib
+import hashlib
 import io
+import math
 import os
 import random
 import tempfile
@@ -88,6 +90,50 @@ class HashTests(unittest.TestCase):
         # pins its answer for made-up input so a later edit cannot change it unnoticed.
         digest = nand.rotsum_sha(bytes(range(16)), bytes((i * 7 + 3) & 0xFF for i in range(0x200)))
         self.assertEqual(digest.hex(), '1f52e82174f8ba3fe1e5e3948690794ec911b27f')
+
+
+class RomSignatureTests(unittest.TestCase):
+    """The boot ROM's signature check as CD 8192 makes it, on a made-up 2048-bit key."""
+
+    @staticmethod
+    def prime(rng, bits, exponent):
+        while True:
+            p = rng.getrandbits(bits) | (1 << (bits - 1)) | 1
+            if (p - 1) % exponent and all(pow(a, p - 1, p) == 1 for a in (2, 3, 5, 7, 11, 13)):
+                return p
+
+    def test_modulus_from_signatures(self):
+        rng, e = random.Random(7), 3
+        while True:
+            p, q = self.prime(rng, 1024, e), self.prime(rng, 1024, e)
+            if (p * q).bit_length() == 2048:
+                break
+        n = p * q
+        d = pow(e, -1, (p - 1) * (q - 1) // math.gcd(p - 1, q - 1))
+        # Signed so that CD's check, s^e * R^-(e-1) mod n, comes to the block.
+        r_power = pow(1 << nand.RSA_BITS, e - 1, n)
+        pairs = []
+        for i in range(4):
+            block = nand.sig_block(hashlib.sha1(bytes([i])).digest(), nand.CF_SIG_SALT)
+            pairs.append((pow(block * r_power % n, d, n), block))
+        self.assertTrue(all(nand.sig_holds(sig, block, n, e) for sig, block in pairs))
+        self.assertFalse(nand.sig_holds(pairs[0][0], pairs[1][1], n, e))
+        try:
+            found = nand.rsa_modulus_from_signatures(pairs[:3], e)
+        except SystemExit:
+            self.skipTest('no GMP')
+        self.assertEqual(found, n)
+
+    def test_block_shape(self):
+        block = nand.sig_block(bytes(20), nand.CF_SIG_SALT).to_bytes(256, 'big')
+        self.assertEqual(block[-1], 0xBC)
+        self.assertLess(block[0], 0x80)
+
+    def test_bnqw_round_trip(self):
+        value = random.Random(3).getrandbits(2048)
+        raw = nand.int_to_bnqw(value, 32)
+        self.assertEqual(nand.bnqw_to_int(raw), value)
+        self.assertEqual(raw[:8], (value & ((1 << 64) - 1)).to_bytes(8, 'big'))  # qword 0 first
 
 
 class HeaderTests(unittest.TestCase):
