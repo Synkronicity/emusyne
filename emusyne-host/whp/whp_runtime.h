@@ -8,6 +8,16 @@
 namespace whp {
 using enum host_memory::x86_64_gpr;
 using fault_context = host_memory::x86_64_fault_context;
+// The faulting code continues in fn(argument) on its own stack, with C's floating point and
+// CR0.TS clear; room for a Win64 entry and its caller-owned shadow space.
+template<class T>
+inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+    context.use_c_floating_point();
+    context.gpr[rcx] = reinterpret_cast<uint64_t>(argument);
+    context.resume_ts(false);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.gpr[rsp] = ((context.gpr[rsp] - 48) & ~uint64_t{15}) - 8;
+}
 using fault_handler = bool (*)(void *, fault_context &);
 struct host_service_handler {
     void *opaque{};

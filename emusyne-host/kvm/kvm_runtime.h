@@ -10,6 +10,16 @@ using enum host_memory::x86_64_gpr;
 using fault_context = host_memory::x86_64_fault_context;
 // SysV keeps 128 bytes below RSP: the red zone.
 constexpr uint64_t red_zone_bytes = 128;
+// The faulting code continues in fn(argument) on its own stack, with C's floating point and
+// CR0.TS clear; SysV's red zone left whole.
+template<class T>
+inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+    context.use_c_floating_point();
+    context.gpr[rdi] = reinterpret_cast<uint64_t>(argument);
+    context.resume_ts(false);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.gpr[rsp] = ((context.gpr[rsp] - red_zone_bytes - 48) & ~uint64_t{15}) - 8;
+}
 
 using fault_handler = bool (*)(void *, fault_context &);
 struct host_service_handler {

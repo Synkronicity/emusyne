@@ -194,11 +194,7 @@ bool fault(void *opaque, fault_context &context) {
     s.pending_address = context.address;
     // C code: SysV DF clear, its argument in RDI, and a stack below the interrupted code's red zone.
     context.flags &= ~(uint64_t{1} << 10 | uint64_t{1} << 8); // DF, and TF
-    context.use_c_floating_point();
-    context.gpr[rdi] = reinterpret_cast<uint64_t>(&s);
-    context.resume_ts(false);
-    context.pc = reinterpret_cast<uint64_t>(&fault_continuation);
-    context.gpr[rsp] = ((context.gpr[rsp] - red_zone_bytes - 48) & ~uint64_t{15}) - 8;
+    resume_in_c(context, &s, &fault_continuation);
     return true;
 }
 
@@ -288,11 +284,7 @@ uint64_t xbox_dynamic_timer(void *opaque, uint64_t pc, uint64_t counter, const t
         fault_context &context = *registers.context;
         rep_stop_pending = context;
         context.flags &= ~(uint64_t{1} << 10);
-        context.use_c_floating_point();
-        context.gpr[rdi] = reinterpret_cast<uint64_t>(xbox);
-        context.resume_ts(false);
-        context.pc = reinterpret_cast<uint64_t>(&rep_stop_continuation);
-        context.gpr[rsp] = ((context.gpr[rsp] - red_zone_bytes - 48) & ~uint64_t{15}) - 8;
+        resume_in_c(context, xbox, &rep_stop_continuation);
         rep_stops++;
         return 0;
     }

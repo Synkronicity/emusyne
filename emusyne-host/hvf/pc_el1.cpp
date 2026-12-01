@@ -190,10 +190,7 @@ bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &con
     s.pending = context;
     s.pending_address = address;
     s.pending_syndrome = syndrome;
-    context.gpr[0] = reinterpret_cast<uint64_t>(&s);
-    context.pc = reinterpret_cast<uint64_t>(&fault_continuation);
-    // A normal C prologue must not overwrite the interrupted leaf's red zone.
-    context.sp -= 128;
+    resume_in_c(context, &s, &fault_continuation);
     return true;
 }
 

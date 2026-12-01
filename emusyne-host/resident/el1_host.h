@@ -61,6 +61,14 @@ struct resident_memory_backend {
 };
 bool set_resident_memory_backend(const resident_memory_backend *backend);
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *context);
+// The faulting code continues in fn(argument) on its own stack. A normal C prologue must not
+// overwrite the interrupted leaf's red zone.
+template<class T>
+inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+    context.gpr[0] = reinterpret_cast<uint64_t>(argument);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.sp -= 128;
+}
 // Both ends must be host-page aligned. Stage 2 maps whole host pages.
 bool add_resident_memory_backing(void *host, size_t bytes);
 bool add_resident_memory_window(void *address, size_t bytes);
