@@ -107,8 +107,8 @@ void STAGE(texture_stage)(STAGE_ONLY) {
     // edge and within the texture: memory the draw never shows. Blinx 2's movie, 640x480 of picture in a 1024x512
     // buffer, bled a line in down the right and along the bottom. Past the texture's own edge its address mode stands
     // in, as at 1x. Only the 2x2 quads that reach the edge pixels' outer halves do the rest, decided from the quad's
-    // place so all four of its invocations agree, as the derivatives need. Only where the renderer asks for it: "Precise
-    // shader math", or a title that needs it (XBOX::title_quirks::exact_edges).
+    // place so all four of its invocations agree, as the derivatives need. Only where the renderer asks for it: Accurate
+    // rendering, or a title that needs it (XBOX::title_quirks::exact_edges).
     vec2 quad=floor(gl_FragCoord.xy*0.5)*2.0;
     if(SPEC_EXACT_EDGES&&linear&&(pc.flags&32u)!=0u&&(any(lessThan(quad,pc.edges.xy+pc.edge_half))||
                                    any(greaterThan(quad+2.0,pc.edges.zw-pc.edge_half)))){

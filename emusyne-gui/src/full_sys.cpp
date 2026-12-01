@@ -1908,6 +1908,8 @@ i32 implied_option_default(const AppSettings &settings, const char *core_key, js
 {
     if (kind != jsm::systems::XBOX) return fallback;
     if (!strcmp(key, "xbox_dsp_emulation") && WorkPool::physical_cores() <= 2) return 0;
+    // "Precise shader math" on, before "Rendering" took its place, was Accurate.
+    if (!strcmp(key, "rendering") && settings.get_core_option(core_key, "precise_shader_math", 0)) return 1;
     const bool deck = host_is_steam_deck();
 #if defined(_WIN32)
     const bool few_cores = WorkPool::physical_cores() <= 2;

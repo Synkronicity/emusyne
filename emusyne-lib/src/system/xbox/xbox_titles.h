@@ -59,7 +59,7 @@ struct title_quirks {
     // Where its fixes put 0F FF 01 ahead of a HLT in a loop that polls with nothing to wait on: that HLT wakes after the
     // next device event, an interrupt or not, and the loop looks at its variables again.
     u32 halt_call{};
-    // Above 1x, a clip's edges sampled as at 1x, as with "Precise shader math": Blinx 2's movie, 640x480 of picture in
+    // Above 1x, a clip's edges sampled as at 1x, as under Accurate rendering: Blinx 2's movie, 640x480 of picture in
     // a 1024x512 buffer, otherwise bleeds a line in down the right and along the bottom from memory it never shows.
     bool exact_edges{};
 };
