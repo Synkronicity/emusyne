@@ -109,11 +109,11 @@ static u32 ram_page_count() {
 }
 
 static void untrack_context_tables(window_context *context) {
-    if (!context || !g_cached_table_refs) return;
+    if (!context || !g_tables.cached_table_refs) return;
     for (u32 n = 0; n < context->table_pages; n++) {
         const u32 page = context->table_list[n];
         context->table_page[page] = 0;
-        if (g_cached_table_refs[page] && --g_cached_table_refs[page] == 0 &&
+        if (g_tables.cached_table_refs[page] && --g_tables.cached_table_refs[page] == 0 &&
             (!g_fetch_a_page || !g_fetch_a_page[page]) && !write_log_protected_page(page))
             (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
@@ -123,7 +123,7 @@ static void untrack_context_tables(window_context *context) {
 }
 
 static void untrack_context_table(window_context *context, u32 page) {
-    if (!context || !g_cached_table_refs || page >= ram_page_count() ||
+    if (!context || !g_tables.cached_table_refs || page >= ram_page_count() ||
         !context->table_page[page])
         return;
     context->table_page[page] = 0;
@@ -132,8 +132,8 @@ static void untrack_context_table(window_context *context, u32 page) {
         context->table_list[n] = context->table_list[--context->table_pages];
         break;
     }
-    if (g_cached_table_refs[page]) --g_cached_table_refs[page];
-    if (!g_cached_table_refs[page] && (!g_fetch_a_page || !g_fetch_a_page[page]) &&
+    if (g_tables.cached_table_refs[page]) --g_tables.cached_table_refs[page];
+    if (!g_tables.cached_table_refs[page] && (!g_fetch_a_page || !g_fetch_a_page[page]) &&
         !write_log_protected_page(page))
         (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                        static_cast<size_t>(1) << 12,
@@ -272,8 +272,8 @@ static void retire_mutated_tables(window_context *context) {
 }
 
 static bool invalidate_table_dependents(u32 page) {
-    if (!g_cached_table_refs || page >= ram_page_count() ||
-        !g_cached_table_refs[page]) return false;
+    if (!g_tables.cached_table_refs || page >= ram_page_count() ||
+        !g_tables.cached_table_refs[page]) return false;
     for (window_context *context : g_context_set.all) {
         if (!context->table_page[page]) continue;
         if (context == g_context_set.current) {

@@ -210,7 +210,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_context_set.mapping_flags = mapping_flags;
     g_context_set.translation_permissions = translation_permissions;
     g_context_set.listed_page = listed_page;
-    g_cached_table_refs = cached_table_refs;
+    g_tables.cached_table_refs = cached_table_refs;
     g_fetch_a_page = fetch_a_page;
     g_fetch_a_dependents.clear();
     g_fetch_a_dependents.resize(ram_size >> 12);
@@ -552,7 +552,7 @@ void teardown() {
                g_dispatch_fallback_bytes);
     if (g_dispatch_slow_aperture)
         unmap_memory(g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
-    free(g_cached_table_refs);
+    free(g_tables.cached_table_refs);
     free(g_fetch_a_page);
     g_context_set.write_alias_possible.clear();
     g_write_log_protected.clear();
@@ -571,7 +571,7 @@ void teardown() {
     g_context_set.mapped_linear_page = nullptr;
     g_context_set.mapping_flags = g_context_set.listed_page = nullptr;
     g_context_set.translation_permissions = nullptr;
-    g_cached_table_refs = nullptr;
+    g_tables.cached_table_refs = nullptr;
     g_fetch_a_page = nullptr;
     g_context_set.current = nullptr;
     g_context_set.mapped_linear_pages = 0;
