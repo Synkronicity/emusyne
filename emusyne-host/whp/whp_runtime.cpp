@@ -1171,7 +1171,6 @@ bool initialize() {
     //   2: AVX2 state plus the XSAVEOPT, XSAVEC and XSAVES forms.
     //   3: the host's own XSAVE features.
     unsigned attempt = 0;
-    if (const char *value = std::getenv("WHP_SETUP")) attempt = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
     bool apic_emulated = false, set_up = false;
     for (; attempt < 4 && !set_up; ++attempt) {
         if (attempt == 1 && !host_cet) continue;

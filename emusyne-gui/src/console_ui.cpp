@@ -3657,7 +3657,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 }
 
 int console_ui::perf_overlay(imgui_emusyne_app &app) const {
-    return std::clamp(app.settings.get_setting_int("perf_overlay", std::getenv("EMUSYNE_PERF_STATS") ? 4 : 0), 0, 4);
+    return std::clamp(app.settings.get_setting_int("perf_overlay", 0), 0, 4);
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {
