@@ -215,6 +215,7 @@ constexpr title_entry titles[] = {
     {0x4253000a, {.widescreen = true}}, // Malice
     {0x584d0002, {.widescreen = true}}, // Malice
     {0x4156005c, {.widescreen = true}}, // Marvel: Ultimate Alliance
+    {0x4156000b, {.zeta_stores = true}}, // Mat Hoffman's Pro BMX 2
     {0x5454000c, {.widescreen = true}}, // Max Payne 2
     {0x4d53006b, {.widescreen = true}}, // MechAssault 2: Lone Wolf
     {0x4d5300ca, {.widescreen = true}}, // MechAssault 2: Lone Wolf
