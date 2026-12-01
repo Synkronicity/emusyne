@@ -572,7 +572,7 @@ void NVxx_renderer::place_raw(const NVxx::graphics::draw_capture_t &inputs, u32 
 }
 
 bool NVxx_renderer::keep_raw(u64 id, const u8 *bytes, u32 size, u32 &offset) {
-    const u64 behind = frames_in_flight <= 1 || timing_pool || vertex_check || index_check ? 1 : frames_in_flight;
+    const u64 behind = renders_in_flight <= 1 || timing_pool || vertex_check || index_check ? 1 : renders_in_flight;
     const auto place = [&] {
         const u32 placed = raw_ring.place(id, size, raw_serial, behind);
         if (placed == NVxx::kept_ring::none) return false;
