@@ -154,7 +154,7 @@ void GPU_PORT::bind() {
 
 // The kernel never points the GPU at paging structures.
 void GPU_PORT::coherent_write(u32 offset, const void *data, u32 size) {
-    if (NVxx::core::on_pull_job) { // TEMP: a settle on the job: the RAM's watchers are the CPU thread's
+    if (NVxx::core::on_pull_job) { // a settle on the job: the RAM's watchers are the CPU thread's
         auto &j = bus->pull_job;
         j.request_bytes.assign(static_cast<const u8 *>(data), static_cast<const u8 *>(data) + size);
         j.request_slot = {offset, size};
@@ -170,7 +170,7 @@ void GPU_PORT::coherent_write(u32 offset, const void *data, u32 size) {
 bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
     DIAGNOSTICS::gpu_access_timer timer{diagnostics, dynamic.host.counter};
     advance_gpu(now());
-    if (pull_job_busy()) { // TEMP
+    if (pull_job_busy()) {
         if (offset == 0x800044 && width == 4 && pull_job_free_get(value)) return true;
         if (pull_job_needs_quiet(offset, false)) pull_job_wait(offset);
         else pull_job.free_accesses++;
@@ -179,11 +179,11 @@ bool core::gpu_mmio_read(u32 offset, u8 width, u32 &value) {
     if (offset >= NVxx::regs::PRAMIN && offset < NVxx::regs::PRAMIN + NVxx::regs::instance_bytes)
         return gpu_instance_read(offset - NVxx::regs::PRAMIN, width, value);
     if (!config_window(offset)) {
-        pull_job_set_stop(); // TEMP
+        pull_job_set_stop();
         const bool ok = gpu.read(offset, width, value);
-        pull_job_clear_stop(); // TEMP
+        pull_job_clear_stop();
         if (ok && offset == 0x800044) diagnostics.get_watch_record(value, cpu.regs.EIP);
-        if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post(); // TEMP
+        if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post();
         return ok;
     }
     if (!config_lane(offset, width) || !gpu_port.config_read(static_cast<u8>(offset & 0xfc), value)) return false;
@@ -196,7 +196,7 @@ bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
     DIAGNOSTICS::gpu_access_timer timer{diagnostics, dynamic.host.counter};
     const u64 now = this->now();
     advance_gpu(now);
-    if (pull_job_busy()) { // TEMP
+    if (pull_job_busy()) {
         if (offset == 0x800040 && width == 4 && pull_job_free_put(value)) return true;
         if (pull_job_needs_quiet(offset, true)) pull_job_wait(offset);
         else pull_job.free_accesses++;
@@ -209,11 +209,11 @@ bool core::gpu_mmio_write(u32 offset, u8 width, u32 value) {
             diagnostics.gpu_writes[diagnostics.gpu_write_count++] = {offset, value, gpu.pfifo.cache.dma_get, gpu.pfifo.cache.dma_put, gpu.pfifo.cache.dma_state};
 #endif
         const u32 protection = gpu.pfb.protection;
-        pull_job_set_stop(); // TEMP
+        pull_job_set_stop();
         const bool wrote = gpu.write(offset, width, value);
-        pull_job_clear_stop(); // TEMP
+        pull_job_clear_stop();
         if (!wrote) return false;
-        if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post(); // TEMP
+        if (pull_job.on && gpu.pull_deferred && pull_job.state.load(std::memory_order_relaxed) == 0) pull_job_post();
         else if (!pull_job.on && gpu.pull_deferred && !gpu_pull_due) { // TEMP
             if (deferred_missed >= 2 && (++deferred_skipped & 7)) {
                 deferred_now++;

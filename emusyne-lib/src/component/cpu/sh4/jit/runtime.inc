@@ -12,7 +12,6 @@ static void jit_tramp_write(void *cpu, u32 addr, u32 size, u64 val) {
 #endif
     static_cast<core *>(cpu)->jit_bus_write(addr, static_cast<u8>(size), val); }
 
-static void jit_tramp_dirty(void *cpu, u32 ram_off) { static_cast<core *>(cpu)->block_store.mark_dirty(ram_off); }
 #ifdef DC_DIAG_JIT
 u64 g_dbg_sqrt_f, g_dbg_sqrt_d;
 #define TRAMP_CNT(c, k) (c)->dbg_tramp[core::k]++
@@ -195,7 +194,7 @@ static sh4_mir_layout make_layout(core *cpu_core) {
         core_off(cpu_core, &cpu_core->regs.PR),
         core_off(cpu_core, &cpu_core->tmu.master_cycles),
         core_off(cpu_core, &cpu_core->regs.fb[0]), core_off(cpu_core, &cpu_core->regs.fb[1]), core_off(cpu_core, &cpu_core->regs.FPUL),
-        core_off(cpu_core, &cpu_core->regs.GBR), core_off(cpu_core, &cpu_core->block_store.page_ver[0]),
+        core_off(cpu_core, &cpu_core->regs.GBR),
         core_off(cpu_core, &cpu_core->scheduler),
         core_off(cpu_core, &cpu_core->SQ[0][0]),
         core_off(cpu_core, &cpu_core->regs.VBR), core_off(cpu_core, &cpu_core->regs.SSR), core_off(cpu_core, &cpu_core->regs.SPC),
@@ -217,11 +216,6 @@ void wire_mir_trampolines(sh4_mir *jit) {
     jit->bus_read = &jit_tramp_read;
     jit->bus_write = &jit_tramp_write;
     jit->pref = &jit_tramp_pref;
-#if SH4_SMC_FLUSH_ONLY
-    jit->mark_dirty = nullptr;
-#else
-    jit->mark_dirty = &jit_tramp_dirty;
-#endif
     jit->fsqrt_f = &jit_tramp_sqrt;
     jit->fsqrt_d = &jit_tramp_sqrt_d;
     jit->fsca_table = sin_table;
@@ -258,7 +252,6 @@ void *core::ensure_jit() {
         wire_mir_ctx(jit, this);
         jit_ctx = jit;
     }
-#if SH4_VAMAP
     if (!vamap_checked) {
         vamap_checked = true;
 #if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
@@ -278,7 +271,6 @@ void *core::ensure_jit() {
     jit->vamap_mask = VAMAP_MASK;
     jit->vamap_on = vamap_on;
     jit->dxl_on = dxl_on;
-#endif
     if (!jit_regions_checked) {
         jit_regions_checked = true;
 #if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
@@ -316,12 +308,7 @@ void *core::ensure_jit() {
         worker_jit->icount = jit_icount;
         worker_jit->clk_inv_q16 = clk_inv_q16;
     }
-    sh4_rpin_base = jit_rpin_base;
-    jit->regpin = static_cast<u8>(jit_regpin > 16u - jit_rpin_base ? 16u - jit_rpin_base : jit_regpin);
-    if (!jit->driver_entry || jit->driver_regpin != jit->regpin || jit->driver_rpbase != jit_rpin_base
-        || jit->driver_vamap != jit->vamap_on) {
-        jit->driver_regpin = jit->regpin;
-        jit->driver_rpbase = jit_rpin_base;
+    if (!jit->driver_entry || jit->driver_vamap != jit->vamap_on) {
         jit->driver_vamap = jit->vamap_on;
         sh4_mir_layout layout = make_layout(this);
         sh4_block_t sample_block;
@@ -332,9 +319,8 @@ void *core::ensure_jit() {
             core_off(this, &cur_block),
             core_off(this, &regs.FPSCR.u),
             core_off(this, &regs.SR.u),
-            core_off(this, &block_store.page_ver[0]),
             block_field_off(&sample_block.start_off), block_field_off(&sample_block.byte_span),
-            block_field_off(&sample_block.ver[0]), block_field_off(&sample_block.slice),
+            block_field_off(&sample_block.slice),
             block_field_off(&sample_block.sens),
             block_field_off(&sample_block.jit_state), block_field_off(&sample_block.jit_va),
             block_field_off(&sample_block.native_fi), block_field_off(&sample_block.link_next),
@@ -347,20 +333,12 @@ void *core::ensure_jit() {
             block_field_off(&sample_block.valid), block_field_off(&sample_block.verified_gen),
             block_field_off(&sample_block.code_prot),
             core_off(this, &tlb_epoch), core_off(this, &regs.PTEH.u), core_off(this, &ici_gen),
-#if SH4_VAMAP
             core_off(this, &dbg_vamap_hit)
-#else
-            0
-#endif
         };
         jit->driver_entry = jit->build_driver(layout, dispatch);
-#if SH4_EPI_SHARE
         jit->epi_native = jit->build_epi_handler(layout, dispatch);
-#endif
     }
-#if SH4_EPI_SHARE
     for (void *w : async_ctxs) static_cast<sh4_mir *>(w)->epi_native = jit->epi_native;
-#endif
     if (jit_async && !async_jit.running()) {
         g_work_pool.start_default();
         i32 worker_count = g_work_pool.size();
@@ -373,9 +351,7 @@ void *core::ensure_jit() {
                 sh4_mir *worker_jit = new sh4_mir();
                 worker_jit->init();
                 wire_mir_ctx(worker_jit, this);
-#if SH4_EPI_SHARE
                 worker_jit->epi_native = jit->epi_native;
-#endif
                 async_ctxs.push_back(worker_jit);
             }
             n_async_workers = worker_count;
@@ -395,15 +371,11 @@ void core::async_compile(const sh4_compile_job &job, i32 worker_id) {
     jit->hardlink = main_jit->hardlink;
     jit->hw_fastmem = main_jit->hw_fastmem;
     jit->mmu_hostmem = main_jit->mmu_hostmem;
-#if SH4_EPI_SHARE
     jit->epi_native = main_jit->epi_native;
-#endif
     jit->fm_base_v = fastmem_base;
     sh4_block_t *block = job.bl;
     sh4_mir_layout layout = make_layout(this);
     jit->cur_no_fastmem = job.blk_no_fastmem;
-    sh4_rpin_base = jit_rpin_base;
-    jit->regpin = static_cast<u8>(jit_regpin > 16u - jit_rpin_base ? 16u - jit_rpin_base : jit_regpin);
 #if DC_JIT_STATS
     auto compile_start = std::chrono::steady_clock::now();
 #endif
@@ -424,8 +396,6 @@ void core::async_compile(const sh4_compile_job &job, i32 worker_id) {
         for (u32 i = 0; i < nops; i++) ops[i] = *reinterpret_cast<u16 *>(ram_at(job.start_off + i * 2));
         sh4_mir_link link;
         link.start_pc = job.pc;
-        link.page_ver = &block_store.page_ver[job.start_off >> 12];
-        link.npages = 0;
         link.edge_slot = &block->edge_block[0];
         link.blk_off = job.start_off;
         link.lit_pg_mask = job.lit_pg_mask;
@@ -440,7 +410,6 @@ void core::async_compile(const sh4_compile_job &job, i32 worker_id) {
             link.bake_gen[i] = job.bake_gen[i];
         }
         link.native_gen_off = static_cast<i64>(offsetof(sh4_block_t, native_gen));
-        link.bake_unguarded = job.bake_unguarded;
         link.fd_omit = job.fd_omit;
         u16 extra_seg_ops[SH4_RGN_MAX - 1][SH4_CACHED_CAP + 2];
         sh4_mir_seg extra_segs[SH4_RGN_MAX - 1];
@@ -509,7 +478,6 @@ void core::jit_full_flush() {
             block->in_edges.clear();
             block->native_gen++;
             block->bake_want = 0;
-            block->has_bakes = 0;
             if (block->jit_state == 1) block->jit_state = 0;
         }
     }
@@ -611,7 +579,6 @@ bool core::enqueue_compile(sh4_block_t *block, u8 slice) {
             job.bake_gen[i] = bake_req.gen[i];
         }
         job.bake_want = bake_req.want;
-        job.bake_unguarded = (jit_bakelink == 3);
     }
     std::atomic_ref<u8> async_state(block->async_state);
     u8 expected = 0;
@@ -657,7 +624,6 @@ bool core::jit_ensure(sh4_block_t *block, u8 slice) {
                 unlink_in_edges(block);
                 block->native_gen++;
                 block->bake_want = block->async_bake_want;
-                block->has_bakes = block->async_baked_mask ? 1 : 0;
 #if DC_JIT_STATS
                 for (u32 i = 0; i < 2; i++) if (block->async_baked_mask & (1u << i)) dbg_bake_baked++;
 #endif
@@ -703,20 +669,11 @@ bool core::jit_ensure(sh4_block_t *block, u8 slice) {
             return false;
         }
         sh4_mir_layout layout = make_layout(this);
-        sh4_rpin_base = jit_rpin_base;
-        jit->regpin = static_cast<u8>(jit_regpin > 16u - jit_rpin_base ? 16u - jit_rpin_base : jit_regpin);
         u32 nops = block->byte_span >> 1;
         u16 ops[SH4_CACHED_CAP + 2];
         for (u32 i = 0; i < nops; i++) ops[i] = *reinterpret_cast<u16 *>(ram_at(block->start_off + i * 2));
         sh4_mir_link link;
         link.start_pc = regs.PC;
-        link.page_ver = &block_store.page_ver[block->start_off >> 12];
-#if SH4_SMC_FLUSH_ONLY
-        link.npages = 0;
-#else
-        link.npages = block_store.span_pages(block);
-        for (u32 i = 0; i < link.npages && i < 3; i++) link.ver[i] = block->ver[i];
-#endif
         link.edge_slot = &block->edge_block[0];
         link.blk_off = block->start_off;
         link.lit_pg_mask = (mmu_on && jit_lit_fullpage) ? block->lit_page_ofm : 0;
@@ -735,7 +692,6 @@ bool core::jit_ensure(sh4_block_t *block, u8 slice) {
                 link.bake_gen[i] = bake_req.gen[i];
             }
             link.native_gen_off = static_cast<i64>(offsetof(sh4_block_t, native_gen));
-            link.bake_unguarded = (jit_bakelink == 3);
         }
         auto jit_t0 = std::chrono::steady_clock::now();
         jit->cur_no_fastmem = block->no_fastmem || jit_no_fastmem;
@@ -748,7 +704,6 @@ bool core::jit_ensure(sh4_block_t *block, u8 slice) {
         block->native_gen++;
         if (block->native) {
             block->bake_want = bake_req.want;
-            block->has_bakes = link.out_baked_mask ? 1 : 0;
 #if DC_JIT_STATS
             for (u32 i = 0; i < 2; i++) if (link.out_baked_mask & (1u << i)) dbg_bake_baked++;
 #endif
@@ -790,7 +745,6 @@ bool core::jit_ensure(sh4_block_t *block, u8 slice) {
     return true;
 }
 
-#if SH4_VAMAP
 void core::vamap_fill(u32 va, u8 slice, sh4_block_t *block) {
     vamap_slot &slot = vamap[(va >> 1) & VAMAP_MASK];
     slot.blk = block;
@@ -811,9 +765,6 @@ void *core::jit_link() {
 }
 
 void *core::jit_link_inner() {
-#else
-void *core::jit_link() {
-#endif
 #ifdef DC_DIAG_JIT
     dbg_link_calls++;
 #endif
@@ -826,9 +777,6 @@ void *core::jit_link() {
             if (next_block && next_block->jit_va == va && prev_block->link_epoch == tlb_epoch && prev_block->link_asid == static_cast<u8>(regs.PTEH.asid)
                 && next_block->jit_state == 1 && next_block->valid && (!next_block->sens || next_block->slice == slice)
                 && !(next_block->has_fpu && regs.SR.FD)
-#if !SH4_SMC_FLUSH_ONLY
-                && !block_store.stale(next_block)
-#endif
                ) {
                 fill_edge(prev_block, next_block, va);
 #ifdef DC_DIAG_JIT
@@ -866,9 +814,6 @@ void *core::jit_link() {
         sh4_block_t *next_block = prev_block->link_next;
         if (next_block && next_block->start_off == off && (!next_block->sens || next_block->slice == slice) && next_block->jit_state == 1 && next_block->jit_va == va && next_block->valid
             && !(next_block->has_fpu && regs.SR.FD)
-#if !SH4_SMC_FLUSH_ONLY
-            && !block_store.stale(next_block)
-#endif
            ) {
             fill_edge(prev_block, next_block, va);
 #ifdef DC_DIAG_JIT
@@ -881,9 +826,6 @@ void *core::jit_link() {
         next_block = prev_block->link_alt;
         if (next_block && next_block->start_off == off && (!next_block->sens || next_block->slice == slice) && next_block->jit_state == 1 && next_block->jit_va == va && next_block->valid
             && !(next_block->has_fpu && regs.SR.FD)
-#if !SH4_SMC_FLUSH_ONLY
-            && !block_store.stale(next_block)
-#endif
            ) {
             fill_edge(prev_block, next_block, va);
 #ifdef DC_DIAG_JIT
@@ -908,11 +850,7 @@ void *core::jit_link() {
         prev_block->link_asid = static_cast<u8>(regs.PTEH.asid);
     }
     if (!block->valid || (block->sens && block->slice != slice)
-#if SH4_SMC_FLUSH_ONLY
         || !verify_gen(block, off)
-#else
-        || block_smc_dirty(block, off)
-#endif
        ) {
         build_block(block, off, slice);
         block->native = nullptr;
@@ -922,10 +860,6 @@ void *core::jit_link() {
         block->jit_va = 0;
         unlink_in_edges(block);
         block->native_gen++;
-        if (block->has_bakes) {
-            block->has_bakes = 0;
-            bake_note_flush();
-        }
     }
     if (__builtin_expect(block->has_fpu && regs.SR.FD, 0)) {
 #ifdef DC_DIAG_JIT
@@ -948,9 +882,6 @@ void core::sch_ici_break(void *, u64, u64, u32) {}
 bool core::try_run_native(sh4_block_t *block, u8 slice) {
     if (__builtin_expect(block->has_fpu && regs.SR.FD, 0)) return false;
     if (!jit_ensure(block, slice)) return false;
-#if SH4_RPIN_AUDIT
-    g_rpin_audit[3]++;
-#endif
     cur_block = block;
     cur_base_pc = regs.PC;
 #if DC_PC_HEARTBEAT

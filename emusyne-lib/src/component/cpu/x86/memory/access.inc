@@ -101,22 +101,11 @@ u16 core<V>::rd16(u32 seg, u32 off) {
         if (native_lockstep && bus_ptr == this)
             return read_physical<u16>(xlate(lin, false));
 #endif
-#if !defined(PC_CI_RAW_ONLY)
-        if (software_mmu_active()) {
-            if (const u8 *r = software_mmu_at(lin, 2, false))
-                return static_cast<u16>(r[0] | (r[1] << 8));
-        } else if (const u8 *r = host_mmu_read_at(lin, 2)) {
-            return static_cast<u16>(r[0] | (r[1] << 8));
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(lin, 2, false);
         if (const u8 *r = prepared.host)
             return static_cast<u16>(r[0] | (r[1] << 8));
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(lin, false);
         if (const u8 *r = ram_at(p, 2)) return static_cast<u16>(r[0] | (r[1] << 8));
         return phys_r16(p);
@@ -151,26 +140,13 @@ void core<V>::wr16(u32 seg, u32 off, u16 val) {
             return;
         }
 #endif
-#if !defined(PC_CI_RAW_ONLY)
-        u32 direct_physical{};
-        if (software_mmu_active()) {
-            if (u8 *r = software_mmu_at(lin, 2, true, &direct_physical)) {
-                store_direct(r, val);
-                bump_code_page_span(direct_physical, 2);
-                return;
-            }
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(lin, 2, true);
         if (u8 *r = prepared.host) {
             store_direct(r, val);
             return;
         }
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(lin, true);
         note_code_write(p, 2);
         if (u8 *r = ram_at(p, 2)) {
@@ -207,25 +183,12 @@ u32 core<V>::rd32(u32 seg, u32 off) {
             return read_physical<u32>(xlate(lin, false));
         }
 #endif
-#if !defined(PC_CI_RAW_ONLY)
-        if (software_mmu_active()) {
-            if (const u8 *r = software_mmu_at(lin, 4, false))
-                return r[0] | (r[1] << 8) | (r[2] << 16) |
-                       (static_cast<u32>(r[3]) << 24);
-        } else if (const u8 *r = host_mmu_read_at(lin, 4)) {
-            return r[0] | (r[1] << 8) | (r[2] << 16) |
-                   (static_cast<u32>(r[3]) << 24);
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(lin, 4, false);
         if (const u8 *r = prepared.host)
             return r[0] | (r[1] << 8) | (r[2] << 16) |
                    (static_cast<u32>(r[3]) << 24);
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(lin, false);
         if (const u8 *r = ram_at(p, 4))
             return r[0] | (r[1] << 8) | (r[2] << 16) | (static_cast<u32>(r[3]) << 24);
@@ -255,26 +218,13 @@ void core<V>::wr32(u32 seg, u32 off, u32 val) {
             return;
         }
 #endif
-#if !defined(PC_CI_RAW_ONLY)
-        u32 direct_physical{};
-        if (software_mmu_active()) {
-            if (u8 *r = software_mmu_at(lin, 4, true, &direct_physical)) {
-                store_direct(r, val);
-                bump_code_page_span(direct_physical, 4);
-                return;
-            }
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(lin, 4, true);
         if (u8 *r = prepared.host) {
             store_direct(r, val);
             return;
         }
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(lin, true);
         note_code_write(p, 4);
         if (u8 *r = ram_at(p, 4)) {
@@ -537,22 +487,11 @@ u16 core<V>::read_rm16() {
     note_read_span(lin, 2);
 #endif
     if (one_page(lin, d.ea_off, 2)) {
-#if !defined(PC_CI_RAW_ONLY)
-        if (software_mmu_active()) {
-            if (const u8 *r = software_mmu_at(lin, 2, false))
-                return static_cast<u16>(r[0] | (r[1] << 8));
-        } else if (const u8 *r = host_mmu_read_at(lin, 2)) {
-            return static_cast<u16>(r[0] | (r[1] << 8));
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(lin, 2, false);
         if (const u8 *r = prepared.host)
             return static_cast<u16>(r[0] | (r[1] << 8));
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(lin, false);
         d.rm_phys_size = 2;
         d.rm_lin = lin;
@@ -576,18 +515,10 @@ u8 core<V>::read_rm8() {
     if (d.ea_is_reg) return *reg8[d.modrm & 7];
     span_chk(d.ea_seg, d.ea_off, 1);
     const u32 lin = phys(d.ea_seg, d.ea_off);
-#if !defined(PC_CI_RAW_ONLY)
-    if (software_mmu_active()) {
-        if (const u8 *r = software_mmu_at(lin, 1, false)) return *r;
-    } else if (const u8 *r = host_mmu_read_at(lin, 1)) return *r;
-#else
     const prepared_host_access prepared = prepare_host_access(lin, 1, false);
     if (prepared.host) return *prepared.host;
-#endif
     const u32 p =
-#if defined(PC_CI_RAW_ONLY)
         prepared.translated ? prepared.physical :
-#endif
         xlate(lin, false);
     d.rm_phys_size = 1;
     d.rm_lin = lin;
@@ -613,25 +544,12 @@ u32 core<V>::read_rm32() {
     note_read_span(lin, 4);
 #endif
     if (one_page(lin, d.ea_off, 4)) {
-#if !defined(PC_CI_RAW_ONLY)
-        if (software_mmu_active()) {
-            if (const u8 *r = software_mmu_at(lin, 4, false))
-                return r[0] | (r[1] << 8) | (r[2] << 16) |
-                       (static_cast<u32>(r[3]) << 24);
-        } else if (const u8 *r = host_mmu_read_at(lin, 4)) {
-            return r[0] | (r[1] << 8) | (r[2] << 16) |
-                   (static_cast<u32>(r[3]) << 24);
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(lin, 4, false);
         if (const u8 *r = prepared.host)
             return r[0] | (r[1] << 8) | (r[2] << 16) |
                    (static_cast<u32>(r[3]) << 24);
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(lin, false);
         d.rm_phys_size = 4;
         d.rm_lin = lin;

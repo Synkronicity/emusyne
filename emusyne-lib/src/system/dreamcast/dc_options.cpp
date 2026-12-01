@@ -82,26 +82,12 @@ bool core::sh4_jit_option_changed(const char *key, i32 value) {
     else if (strcmp(key, "sh4_jit_async_workers") == 0) {
         cpu.set_async_workers(static_cast<i32>(value));
     }
-    else if (strcmp(key, "sh4_jit_regpin") == 0) {
-        u8 want = static_cast<u8>(value);
-        if (cpu.jit_regpin != want) {
-            cpu.drop_block_cache();
-            cpu.jit_regpin = want;
-        }
-    }
-    else if (strcmp(key, "sh4_jit_regpin_base") == 0) { // 0 = R0.., banked
-        u8 want = static_cast<u8>(value > 8 ? 8 : value); // 8 = R8.., SH4-ABI callee-saved, unbanked
-        if (cpu.jit_rpin_base != want) {
-            cpu.drop_block_cache();
-            cpu.jit_rpin_base = want;
-        }
-    }
     else if (strcmp(key, "sh4_jit_hardlink") == 0) {
         cpu.jit_hardlink = (value != 0);
         cpu.drop_block_cache();
     }
     else if (strcmp(key, "sh4_jit_bakelink") == 0) {
-        cpu.jit_bakelink = static_cast<u8>(value);
+        cpu.jit_bakelink = (value != 0);
         cpu.drop_block_cache();
     }
     else if (strcmp(key, "sh4_jit_litpage") == 0) {
@@ -230,10 +216,7 @@ bool core::aica_option_changed(const char *key, i32 value) {
 }
 
 bool core::device_option_changed(const char *key, i32 value) {
-    if (strcmp(key, "dc_ta_async") == 0) {
-        holly.set_ta_async(value != 0);
-    }
-    else if (strcmp(key, "dc_cable") == 0) { // PDTRA cable bits[9:8]: 1=VGA, 2=RGB, 3=composite
+    if (strcmp(key, "dc_cable") == 0) { // PDTRA cable bits[9:8]: 1=VGA, 2=RGB, 3=composite
         cpu.cable_type = (value >= 1 && value <= 3) ? static_cast<u32>(value) : 1;
     }
     else if (strcmp(key, "gdrom_read_mode") == 0) {

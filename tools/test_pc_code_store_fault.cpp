@@ -1,9 +1,6 @@
 // Standalone: c++ -std=c++20 -O1 -Iemusyne-lib/src \
 //   tools/test_pc_code_store_fault.cpp -o /tmp/test_pc_code_store_fault
 // The x86 header's retained-owner fields are selected by this production mode.
-#ifndef PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER
-#define PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER 1
-#endif
 #include "../emusyne-lib/src/component/cpu/x86/host_mmu/cpu.h"
 #include "../emusyne-lib/src/component/cpu/x86/host_mmu/runs.h"
 

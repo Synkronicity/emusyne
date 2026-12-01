@@ -2,6 +2,7 @@
 #include "helpers/hardware_catalog.h"
 #include "helpers/physical_io.h"
 #include "component/usb/hub.h"
+#include "xbox_communicator.h"
 #include "xbox_memory_unit.h"
 #include "xbox_xid.h"
 
@@ -27,8 +28,11 @@ struct controller {
     std::array<expansion_slot, 2> slot_ports{};
     // The console port (1-4) names the memory units in the slots: port 1's are "1A" and "1B".
     std::array<memory_unit *, 2> slots{};
+    // A Communicator in a slot, instead of a memory unit (the voice driver uses the top slot's only).
+    std::array<communicator *, 2> voices{};
     u8 console_port{};
-    explicit controller(u32 instance);
+    // A light gun is built the same way: its gun function on the hub's port 1, one expansion slot.
+    explicit controller(u32 instance, bool light_gun = false);
     void refresh_slots();
     void name_slots();
 };
@@ -41,6 +45,7 @@ struct controller_port {
 attachment_port_binding bind_controller_port(void *console, catalog_id port_id);
 namespace DEVICE {
 void *create_controller(void *context, device_instance_id instance_id);
+void *create_light_gun(void *context, device_instance_id instance_id);
 void release_controller(void *context, void *device);
 void power_on_controller(void *device);
 void power_off_controller(void *device);

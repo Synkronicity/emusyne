@@ -18,9 +18,7 @@
 #if defined(PC_CI_RUNTIME_PROFILES) || (defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG)
         MIR_reg_t region_retired{};
 #endif
-#if X86_JIT_SHARED_BOUNDARY && (!X86_JIT_GPR_PIN || X86_JIT_GPR_PIN_CALLER)
         MIR_reg_t gsource{}, gentry{};
-#endif
         MIR_label_t Lexit{};
         struct ci_exit_state {
             MIR_label_t entry{};
@@ -71,14 +69,6 @@
         bool raw_write_active() const { return raw_write && !checked_write_active(); }
         void begin_self_write_watch() {
             if (self_write_check_pending) return;
-#if !(defined(__aarch64__) && X86_JIT_GPR_PIN) && !defined(EMUSYNE_X64_PARA)
-            for (u32 n = 0; n < 2; n++) {
-                e2(MIR_MOV, m(MIR_T_U32, L->checked_source_start[n], cpu),
-                   i(nb->source_span_start[n]));
-                e2(MIR_MOV, m(MIR_T_U32, L->checked_source_end[n], cpu),
-                   i(nb->source_span_end[n]));
-            }
-#endif
             e2(MIR_MOV, m(MIR_T_U8, L->checked_self_invalidated, cpu), i(0));
             self_write_check_pending = true;
         }
@@ -104,7 +94,7 @@
         bool pstate_sub{}; // ARM C is no-borrow and must invert for x86 CF
         u8 pstate_mask{};
         u32 pstate_cell{};
-        MIR_reg_t fpack_tmp{}, fparity_tmp{}, pstate_branch_tmp{}, pstate_compare_tmp{};
+        MIR_reg_t fpack_tmp{}, fparity_tmp{}, pstate_branch_tmp{};
         MIR_reg_t fcarry_tmp{};
         MIR_reg_t faux_tmp{};
         MIR_reg_t pstate_save_tmp{};
@@ -230,9 +220,8 @@
             }
             xmm_bank_written |= arm.xmm_bank_written;
         }
-        MIR_reg_t xbits[8]{};
         u32 fwritten{};
-        MIR_item_t p_r{}, p_w{}, p_c1{}, p_r0{}, p_x3{}, p_xspill{};
+        MIR_item_t p_r{}, p_w{}, p_c1{}, p_r0{}, p_x3{};
         std::vector<u32> prefix;
         std::vector<u32> offs;
         u32 k{};
@@ -243,7 +232,6 @@
         bool x87_inline{};
         bool x87_double{};
         bool x87_float_bank{};
-        bool x87_bulk_spill{};
         u8 x87_note_mode{};
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         bool lockstep_block{};
@@ -397,9 +385,7 @@
             MIR_op_t ops[X86_JIT_REGPIN_COUNT + 2];
             u32 nops = 0;
             if (observe_memory) ops[nops++] = MIR_new_int_op(mc, MIR_USE_ASYNC_MEMORY);
-#if X86_JIT_GPR_PIN
             for (u32 n = 0; n < X86_JIT_REGPIN_COUNT; n++) ops[nops++] = r(greg[n]);
-#endif
             // A guest read is architecturally observable even when its value and flags are
             // overwritten before use: the access can raise #PF/#GP or hit MMIO.
             if (observed_value != MIR_NON_VAR) ops[nops++] = r(observed_value);
@@ -636,13 +622,11 @@
             if (n < 0) { e2(MIR_MOV, r(dst), m(MIR_T_U8, off, cpu)); return; }
 #if X86_JIT_FLAG_NZCV
             MIR_reg_t live_snapshot{};
-#if X86_JIT_NZCV_CFG
             if (nzcv_pending && pstate_live) {
                 save_live_pstate(NZR_COND);
                 restore_live_pstate();
                 live_snapshot = pstate_save_tmp;
             } else
-#endif
             {
                 preserve_pstate(NZR_COND);
             }
@@ -773,7 +757,6 @@
                 gload[n] = gdirty[n] = false;
             sse_forget();
         }
-#if X86_JIT_GPR_PIN
         void gpr_pin_release() {
             e2(MIR_MOV, r(tfn), i(0));
             e2(MIR_MOV, m(MIR_T_U8, L->gpr_pins_live, cpu), r(tfn));
@@ -783,10 +766,6 @@
             e2(MIR_MOV, r(tfn), i(1));
             e2(MIR_MOV, m(MIR_T_U8, L->gpr_pins_live, cpu), r(tfn));
         }
-#else
-        void gpr_pin_release() {}
-        void gpr_pin_acquire() {}
-#endif
         void gpr_full_helper_release() { gpr_pin_release(); }
         void gpr_full_helper_acquire() { gpr_pin_acquire(); }
 #include "emitter_calls.inc"

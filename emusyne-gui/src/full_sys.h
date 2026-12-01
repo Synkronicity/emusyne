@@ -17,6 +17,7 @@
 #include "bios_service.h"
 
 class AppSettings; // forward declaration — full definition in app_settings.h
+class voice_audio;
 
 enum class DisplayLayout : u32 {
     TopBottom = 0,       // top screen above bottom screen
@@ -330,9 +331,14 @@ public:
         pio_ref audio_cassette{};
         pio_ref removable_storage{};
         pio_ref nvram{};
+        std::vector<physical_io_device *> voices{}; // HID_VOICE: headsets (voice_audio opens their host devices)
 
         fsio() = default;
     } io{};
+    // The app's host audio for voice devices; their host devices close (release_voices) before the device tree
+    // changes or the machine goes, since the devices' rings go with them.
+    voice_audio *voice{};
+    void release_voices();
 
     struct {
         float u_overscan, v_overscan;

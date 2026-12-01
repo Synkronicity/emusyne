@@ -1,13 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include "whp_runtime.h"
 #include "whp_imports.h"
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
 namespace {
-constexpr unsigned service = 14;
+constexpr unsigned service = host_memory::service_id::stdio;
 FILE *(*host_open)(const char *, const char *);
 int (*host_close)(FILE *);
 int (*host_flush)(FILE *);

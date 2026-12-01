@@ -124,7 +124,7 @@ void core<V>::simd_access<Direct, Guard>::probe(u32 seg, u32 off, u32 size, bool
         cpu->template direct_cell_probe<Guard>(*cell, seg, off, size, write, prepared);
         return;
     }
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     if constexpr (Guard != 0) {
         if (!ordered && size <= 8) return;
         cpu->template direct_cell_probe<1>(*const_cast<decoded_cell *>(cpu->executing_cell),

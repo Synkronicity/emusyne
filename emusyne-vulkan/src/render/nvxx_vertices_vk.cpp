@@ -3,7 +3,6 @@
 #if defined(NVXX_KEPT_VERTICES)
 #include "component/gpu/coherence/source_check.h"
 #endif
-#include "helpers/test_env.h"
 
 #ifdef JSM_VULKAN
 #include <algorithm>
@@ -62,7 +61,7 @@ void NVxx_renderer::vertex_batch::clear() {
     decode_chunks.clear(); decode_count = 0; raw_states.clear(); raw_inputs = 0;
     index_end = gpu_triangles = 0; index_runs.clear(); index_records.clear(); index_elements.clear(); expected.clear();
     grouping.clear();
-    indices.clear(); segments.clear(); element_records.clear(); parts.clear();
+    indices.clear(); segments.clear(); parts.clear();
     vertices = 0;
     setups.clear(); odd_setups.clear(); program_at.clear(); constants_at.clear(); fixed_at.clear();
     fog_groups.clear(); back_programs.clear(); fixed_back_at.clear(); fixed_carrying.clear(); carried.clear();
@@ -96,7 +95,11 @@ NVxx_renderer::vertex_program NVxx_renderer::decode_program(const NVxx::VSH::pro
             return mux | reg << 2 | swizzle << 6 | negate << 14;
         };
         const u32 out_mac = (d3 >> 24) & 0xf, out_r = (d3 >> 20) & 0xf, out_ilu = (d3 >> 16) & 0xf;
-        const u32 out_address = (d3 >> 3) & 0xff, out_o = (d3 >> 12) & components[out_address & 0xf];
+        const u32 out_address = (d3 >> 3) & 0xff;
+        // Any write to oFog sets the fog distance, its x, from the result's x, whatever components the mask names
+        // (published hardware results, nxdk_pgraph_tests Fog_coord_vec4): Lego Star Wars writes oFog.w.
+        const bool fog = ((d3 >> 11) & 1) && (out_address & 0xf) == 5 && ((d3 >> 12) & 0xf);
+        const u32 out_o = (fog ? 8u : (d3 >> 12) & 0xf) & components[out_address & 0xf];
         // With both units at work the ILU writes r1.
         const u32 ilu_r = mac != 0 ? 1 : out_r;
         op[0] = {mac | ilu << 4 | ((d3 >> 1) & 1) << 7 | ((d3 >> 2) & 1) << 8 | ((d3 >> 11) & 1) << 9,
@@ -222,16 +225,10 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     const bool quads = lines && (render_sixths != scale_one || draw.raster.line_width != 8 || draw.raster.line_smooth);
     const size_t first_segment = batch.segments.size();
     const size_t first_index = batch.index_end;
-#if defined(NVXX_ELEMENT_VS)
-    static const bool element_vs = test_env("NVXX_ELEMENT_VS") != nullptr; // TEMP experiment
-#else
-    constexpr bool element_vs = false;
-#endif
-    const bool per_element = element_vs && !draw.elements.empty();
-    const u32 base = per_element ? 0 : batch.vertices;
+    const u32 base = batch.vertices;
     if (const size_t most = first_index + static_cast<size_t>(count) * 3; batch.indices.capacity() < most)
         batch.indices.reserve(std::max(most, batch.indices.capacity() * 2));
-    const auto vertex = [&](u32 a) { batch.indices.push_back(per_element ? a : base + draw.record(a)); };
+    const auto vertex = [&](u32 a) { batch.indices.push_back(base + draw.record(a)); };
     const auto triangle = [&](u32 a, u32 b, u32 c) {
         vertex(a);
         vertex(b);
@@ -290,7 +287,7 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
         NVxx::primitive_faces(prim, count, first, face);
         batch.indices.resize(start + static_cast<size_t>(out - begin));
     };
-    const bool triangles = !per_element && draw.prim >= 5 && draw.prim <= 10;
+    const bool triangles = draw.prim >= 5 && draw.prim <= 10;
     const auto emit = [&](u32 at, u32 n, u32 prim) {
         if (triangles && gpu_indices && !debug) {
             const u32 made = NVxx::primitive_triangles(prim, n);
@@ -370,11 +367,6 @@ bool NVxx_renderer::prepare_vertices(const NVxx::graphics::draw_capture_t &draw,
     prepared.index_count = quads ? static_cast<u32>((batch.segments.size() - first_segment) * 6) : static_cast<u32>(batch.index_end - first_index);
     prepared.vertex_state = static_cast<u32>(batch.states.size());
     prepared.vertex_base = batch.vertices;
-    if (per_element) {
-        prepared.alone = true;
-        prepared.element_base = static_cast<u32>(batch.element_records.size());
-        batch.element_records.insert(batch.element_records.end(), draw.elements.begin(), draw.elements.begin() + count);
-    }
     const setup_key key{runs_program ? draw.program.get() : nullptr, draw.fixed_function.get(), runs_program ? draw.prog_start : 0};
     if (const auto found = batch.setups.find(key); found != batch.setups.end()) add_vertices(draw, prepared, state, found->second);
     else add_odd_vertices(draw, prepared, state, key);
@@ -515,7 +507,7 @@ u32 NVxx_renderer::fixed_with_fog(const NVxx::fixed_function_state &state, u32 f
     return found->second;
 }
 
-// The last draw so far whose program writes oFog.x, the last its groups' chunks are of.
+// The last draw so far whose program writes oFog, the last its groups' chunks are of.
 void NVxx_renderer::find_fog_writer() {
     u32 state = 0;
     for (const auto *group : batch.fog_groups)
@@ -580,7 +572,7 @@ void NVxx_renderer::place_raw(const NVxx::graphics::draw_capture_t &inputs, u32 
 }
 
 bool NVxx_renderer::keep_raw(u64 id, const u8 *bytes, u32 size, u32 &offset) {
-    const u64 behind = frames_in_flight <= 1 || timing_pool || vertex_check || index_check ? 1 : frames_in_flight;
+    const u64 behind = renders_in_flight <= 1 || timing_pool || vertex_check || index_check ? 1 : renders_in_flight;
     const auto place = [&] {
         const u32 placed = raw_ring.place(id, size, raw_serial, behind);
         if (placed == NVxx::kept_ring::none) return false;
@@ -723,7 +715,6 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
         !upload(vertex_constants, batch.constants.data(), batch.constants.size() * sizeof(batch.constants[0]), storage) ||
         !upload(fixed_states, batch.fixed.data(), batch.fixed.size() * sizeof(fixed_state_gpu), storage) ||
         !upload(vertex_chunks, batch.chunks.data(), batch.chunks.size() * sizeof(batch.chunks[0]), storage) ||
-        !upload(element_buffer, batch.element_records.data(), batch.element_records.size() * sizeof(u32), storage) ||
         !upload(segment_buffer, batch.segments.data(), batch.segments.size() * sizeof(batch.segments[0]), storage) ||
         !upload_indices() ||
         !upload(index_record_buffer, batch.index_records.data(), batch.index_records.size() * sizeof(batch.index_records[0]),
@@ -743,7 +734,7 @@ VkDescriptorSet NVxx_renderer::upload_vertices() {
     if (vkAllocateDescriptorSets(ctx->device, &allocation, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
     const std::array<VkBuffer, vertex_set_buffers> buffers{vertex_inputs.buffer, vertex_states.buffer, vertex_programs.buffer,
                                            vertex_constants.buffer, fixed_states.buffer, vertex_chunks.buffer,
-                                           transformed.buffer, element_buffer.buffer, segment_buffer.buffer,
+                                           transformed.buffer, segment_buffer.buffer,
                                            vertex_raw.buffer, vertex_of.buffer, index_record_buffer.buffer,
                                            index_element_buffer.buffer, index_buffer.buffer, decode_chunk_buffer.buffer
 #if defined(NVXX_KEPT_VERTICES)

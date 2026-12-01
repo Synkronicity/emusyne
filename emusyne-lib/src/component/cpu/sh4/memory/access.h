@@ -283,7 +283,6 @@ namespace SH4 {
 #if SH4_BAKE_AUDIT
             g_bake_audit.on_store(off);
 #endif
-            if constexpr (cached) block_store.mark_dirty(off);
             return;
         }
         if constexpr (sz >= 4) {

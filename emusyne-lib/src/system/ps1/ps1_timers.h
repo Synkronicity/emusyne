@@ -9,6 +9,15 @@ namespace PS1 {
 struct core;
 struct TIMER {
     u32 read_clk(u64 clk) const;
+    [[nodiscard]] u64 target_period() const;
+    [[nodiscard]] u64 first_reach(u64 s) const;
+    [[nodiscard]] u32 zret_value(u64 s, u64 e) const;
+    [[nodiscard]] u32 value_after(u64 e) const;
+    void reach_times(u64 e_after, u64 &at_target, u64 &at_ffff) const;
+    void update_flags();
+    u32 read_mode();
+    void restart(u32 val);
+    [[nodiscard]] bool sync_running(u32 in_blank) const;
     u64 get_clock_source();
     void setup();
     void reset(u32 reset_to);
@@ -39,6 +48,7 @@ struct TIMER {
     } start;
 
     u32 on_system_clock;
+    u64 flags_clk{}; // clock-source time the reached flags are up to date with
 
     u32 target;
     u32 running;

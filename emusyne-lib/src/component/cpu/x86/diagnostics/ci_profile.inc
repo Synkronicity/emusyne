@@ -20,10 +20,8 @@ void core<V>::configure_runtime_profiles(const runtime_profile_config &options) 
     flag_profile = options.flags ? std::make_unique<flag_profile_state>() : nullptr;
     fpu.enable_profile(options.x87);
     ci_division_census_enabled = options.division;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     aperture_state_profile = options.aperture_path.empty() ? nullptr
         : std::make_unique<aperture_profile>(options.aperture_path.c_str(), this);
-#endif
 #if defined(X86_SLOW_PROFILE)
     slow_census = options.slow_path.empty() ? nullptr
         : std::make_unique<slow_profile>(options.slow_path.c_str());
@@ -105,7 +103,6 @@ void core<V>::dump_block_current_profile() const {
             static_cast<unsigned long long>(current_accounted),
             static_cast<long long>(current_calls) -
                 static_cast<long long>(current_accounted));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     size_t occupied_front = 0;
     if (persistent_front_cache)
         for (u32 n = 0; n < persistent_front_cache_size; n++)
@@ -118,7 +115,6 @@ void core<V>::dump_block_current_profile() const {
                 ? persistent_block_count - persistent_current.size() : 0,
             persistent_slabs.size(), occupied_front, persistent_index.bucket_count(),
             static_cast<f64>(persistent_index.load_factor()));
-#endif
 }
 
 template<variants V>
@@ -185,7 +181,6 @@ void core<V>::dump_ci_profile() const {
                 ? 100.0 * static_cast<f64>(p.software_mmu_write_hits) /
                       p.software_mmu_write_lookups
                 : 0.0);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     size_t occupied_front = 0;
     if (persistent_front_cache)
         for (u32 n = 0; n < persistent_front_cache_size; n++)
@@ -198,7 +193,6 @@ void core<V>::dump_ci_profile() const {
                 ? persistent_block_count - persistent_current.size() : 0,
             persistent_slabs.size(), occupied_front, persistent_index.bucket_count(),
             static_cast<f64>(persistent_index.load_factor()));
-#endif
     fprintf(stderr, "compile-failure first-opcode page tail:");
     for (u32 distance = 0; distance < 15; distance++)
         if (p.pending_block_failure_page_tail[distance])

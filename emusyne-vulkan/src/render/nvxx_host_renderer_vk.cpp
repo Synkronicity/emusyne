@@ -39,6 +39,7 @@ void NVxx_host_renderer::attach(NVxx::core &gpu, void (*call_service)(void *requ
     shader_pack = gpu.host.shader_pack_folder;
     service = call_service;
     gpu.host.capture_render_commands = true;
+    gpu.host.flush_at_flip = &inspecting;
     gpu.host.renderer.context = &card;
     gpu.host.renderer.finished = honest_fences ? &worker.finished_jobs() : nullptr;
     static const bool eager = [] {
@@ -195,7 +196,6 @@ i32 NVxx_host_renderer::serve(void *, void *request) noexcept {
                 { // TEMP
                     const bool job = NVxx::core::on_pull_job;
                     jsm::render_census.service_by_ns[job][what & 7].fetch_add(ns, std::memory_order_relaxed);
-                    jsm::render_census.service_by_n[job][what & 7].fetch_add(1, std::memory_order_relaxed);
                     static const bool each = [] { const char *v = std::getenv("NVXX_LONG_SERVICE"); return v && *v && *v != '0'; }();
                     if (each && ns >= 5'000'000) std::fprintf(stderr, "[long-service] kind %u on %s %.1f ms\n", what, job ? "the job" : "the CPU's thread", static_cast<f64>(ns) / 1e6);
                 }
@@ -238,6 +238,7 @@ bool NVxx_host_renderer::start() {
         }
         vk = new vk_context();
         vk->want_multiview = stereo;
+        worker.set_exact_edges(exact_edges);
         ready = vk->init(nullptr, false) && worker.start(vk, precise_math, stereo, shader_pack);
         if (ready && !g_work_pool.active()) g_work_pool.start_default();
         if (const u32 sixths = scales::sixths_of(test_env("NVXX_RENDER_SCALE")))
@@ -277,7 +278,8 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     for (const NVxx::texture_key &key : overlay_textures) source.resend_texture(key);
     NVxx::render_batch batch = source.take(gpu, false);
     if (batch.commands.empty()) {
-        if (inspect_on && flipped_at != ~0u) inspect_flipped = true;
+        // A flip with nothing drawn since the last batch: the frame ends here, its targets read before the next batch.
+        if (inspect_on && flipped_at != ~0u) inspect_close(gpu);
         return;
     }
 #if defined(NVXX_KEPT_VERTICES)
@@ -315,10 +317,34 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
     // A command that writes no colour has no colour target, whatever its colour offset says: the Xbox
     // kernel's boot animation draws its shadow maps with the offset left at 0.
     std::vector<u32> first_layout;
+    // The zetas outside compressed tiles this batch writes (note_recorded): pending, for reads of their memory.
+    std::vector<std::pair<u32, pending_zeta>> written_zetas;
+    const auto note_zeta = [&](const NVxx::graphics::render_command &command, const NVxx::graphics::surface_t &state,
+                               const NVxx::graphics::draw_capture_t *draw) {
+        const bool writes = draw ? (draw->rs.depth_test_enable && draw->rs.depth_mask) ||
+                                       (draw->rs.stencil_test_enable && draw->rs.stencil_write_mask)
+                                 : std::holds_alternative<NVxx::graphics::clear_capture_t>(command) && (state.clear_flags & 3);
+        if (!writes || !gpu.zeta_stores.load(std::memory_order_relaxed) || !(state.format >> 4 & 3) || gpu.pfb.tiles.compressed_zeta(state.zeta_offset)) return;
+        if (state.type != 1) {
+            static bool reported = false;
+            if (!reported) std::fprintf(stderr, "[nvxx] a swizzled zeta's memory does not get its depths (unmodelled)\n");
+            reported = true;
+            return;
+        }
+        const u64 base = gpu.port.backing_address(gpu.port.context, state.zeta_offset);
+        const u64 length = static_cast<u64>(state.zeta_pitch) * NVxx::surface_height(state);
+        if (!length || base + length > gpu.memory_size) return;
+        const pending_zeta zeta{static_cast<u32>(base), static_cast<u32>(length), state.zeta_pitch, state.format};
+        const auto same = std::find_if(written_zetas.begin(), written_zetas.end(),
+                                       [&](const auto &written) { return written.first == state.zeta_offset; });
+        if (same == written_zetas.end()) written_zetas.emplace_back(state.zeta_offset, zeta);
+        else same->second = {zeta.base, std::max(zeta.length, same->second.length), zeta.pitch, zeta.format};
+    };
     for (const auto &command : batch.commands) {
         if (std::holds_alternative<NVxx::graphics::report_capture_t>(command) || NVxx::alike_last(command)) continue;
         const auto &state = NVxx::command_surface(command);
         const auto *draw = std::get_if<NVxx::graphics::draw_capture_t>(&command);
+        note_zeta(command, state, draw);
         if (!NVxx::writes_colour(command) || !state.clip_w || !state.clip_h || (state.type != 1 && state.type != 2) ||
             !NVxx::surface_bytes(state.format))
             continue;
@@ -443,6 +469,13 @@ void NVxx_host_renderer::flush(NVxx::core &gpu) {
         renderer.draw_to_memory(*shared, stores, full);
     });
     if (inspect_on) inspect_keep(gpu, shared, handed.job, flipped_at, std::move(brought));
+    for (auto &[offset, zeta] : written_zetas) {
+        const auto earlier = pending_zetas.find(offset);
+        if (earlier != pending_zetas.end() && earlier->second.pitch == zeta.pitch)
+            zeta.length = std::max(zeta.length, earlier->second.length);
+        zeta.job = handed.job;
+        pending_zetas[offset] = zeta;
+    }
     if (early) early_stores.add(handed.job, early);
     gpu.batch_handed(handed.job);
     targets.hand_over(std::move(handed), lazy_stores);
@@ -624,9 +657,23 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
             owner = last->second;
         if (owner && NVxx::texture_reads_target(color, owner->format)) return true;
         if (region_owner(stage)) return true;
-        const auto zeta = zeta_buffers.find(stage.offset);
+        const NVxx::texture_layout layout = NVxx::layout_of(stage);
+        // The zeta buffer the texture reads: from its start, or from a word of a row at its pitch, the texture's
+        // rows inside it (Breakdown's flares read the depths of the clip, 16 rows into the buffer).
+        auto zeta = zeta_buffers.find(stage.offset);
+        if (zeta == zeta_buffers.end())
+            for (auto at = zeta_buffers.begin(); at != zeta_buffers.end(); ++at) {
+                const zeta_buffer &z = at->second;
+                if (stage.offset <= at->first || !z.pitch || layout.pitch != z.pitch) continue;
+                const u32 within = stage.offset - at->first, column = within % z.pitch;
+                if (column % 4 == 0 && column + static_cast<u64>(layout.width) * NVxx::texel_bytes(color) <= z.pitch &&
+                    (static_cast<u64>(within / z.pitch) + layout.height) * z.pitch <= z.length) {
+                    zeta = at;
+                    break;
+                }
+            }
         if (zeta == zeta_buffers.end() || !zeta->second.drawn) return false;
-        if (!zeta_current.count(stage.offset)) {
+        if (!zeta_current.count(zeta->first)) {
             zeta_buffer &z = zeta->second;
             if (!coherence::source_check::unchanged(memory, gpu.memory_size, z.base, z.length, z.stamp, z.hash,
                                                     "zeta read")) {
@@ -634,9 +681,8 @@ void NVxx_host_renderer::resolve_sampled_targets(NVxx::core &gpu, NVxx::render_b
                 ++zeta_epoch;
                 return false;
             }
-            zeta_current.insert(stage.offset);
+            zeta_current.insert(zeta->first);
         }
-        const NVxx::texture_layout layout = NVxx::layout_of(stage);
         // A 32-bit color format reads its words; linear Y16 (35h) reads their halves.
         return layout.linear && !layout.cube && (NVxx::texel_bytes(color) == 4 || color == 0x35) &&
                layout.pitch == zeta->second.pitch;
@@ -1081,6 +1127,7 @@ std::pair<u64, u64> NVxx_host_renderer::span_of(NVxx::core &gpu, const target_ke
 }
 
 void NVxx_host_renderer::settle(NVxx::core &gpu, u32 begin, u32 end) {
+    store_zetas(gpu, begin, end);
     const size_t last = targets.last_over(begin, end);
     if (last == targets.pending.size()) return;
     if (lazy_stores) {
@@ -1142,6 +1189,54 @@ void NVxx_host_renderer::settle(NVxx::core &gpu, u32 begin, u32 end) {
         store(gpu, batch);
     }
     publish_pending(gpu);
+}
+
+// Each pixel's depth in its format's units (NVxx::stored_depth), with Z24S8's stencil byte below it.
+void NVxx_host_renderer::store_zetas(NVxx::core &gpu, u32 begin, u32 end) {
+    bool stored = false;
+    for (auto at = pending_zetas.begin(); at != pending_zetas.end();) {
+        const u32 offset = at->first;
+        const pending_zeta zeta = at->second;
+        if (zeta.base >= end || begin >= zeta.base + zeta.length) {
+            ++at;
+            continue;
+        }
+        at = pending_zetas.erase(at);
+        stored = true;
+        const auto began = std::chrono::steady_clock::now();
+        std::vector<f32> depth;
+        std::vector<u8> stencil;
+        u32 width = 0, height = 0;
+        bool read = false;
+        worker.wait_for(zeta.job);
+        worker.wait_for(worker.run([&](NVxx_renderer &renderer) {
+            read = renderer.read_depth_stencil(offset, zeta.pitch, depth, stencil, width, height);
+        }));
+        if (!read) continue;
+        u8 *const memory = gpu.port.memory(gpu.port.context);
+        u8 *const out = gpu.port.host_memory ? gpu.port.host_memory(gpu.port.context) : memory;
+        const u32 bytes = (zeta.format >> 4 & 3) == 1 ? 2 : 4;
+        const u32 rows = std::min(height, zeta.length / zeta.pitch), columns = std::min(width, zeta.pitch / bytes);
+        for (u32 y = 0; y < rows; ++y) {
+            u8 *row = out + zeta.base + static_cast<u64>(y) * zeta.pitch;
+            for (u32 x = 0; x < columns; ++x) {
+                const size_t at_pixel = static_cast<size_t>(y) * width + x;
+                const u32 value = NVxx::stored_depth(zeta.format, depth[at_pixel]);
+                const u32 word = bytes == 2 ? value : value << 8 | stencil[at_pixel];
+                std::memcpy(row + static_cast<size_t>(x) * bytes, &word, bytes);
+            }
+        }
+        jsm::g_ram_write_log.note(memory + zeta.base, zeta.length);
+        ++zeta_stores;
+        zeta_store_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - began).count());
+        for (auto &[sampled_at, sampled] : zeta_buffers)
+            if (sampled.base < zeta.base + zeta.length && zeta.base < sampled.base + sampled.length) {
+                sampled.stamp = log_watch(memory, gpu.memory_size, sampled.base, sampled.length);
+                sampled.hash = NVxx::hash_memory(memory, gpu.memory_size, sampled.base, sampled.length, 0);
+            }
+    }
+    if (stored) publish_pending(gpu);
 }
 
 bool NVxx_host_renderer::inside(NVxx::core &gpu, const target_key &key, u32 begin, u32 end) const {
@@ -1506,6 +1601,29 @@ void NVxx_host_renderer::publish_pending(NVxx::core &gpu) {
     ++gpu.host.pending_generation;
     targets.pending_memory(gpu.memory_size, gpu.host.store_pages, gpu.host.store_ranges, gpu.host.store_begin,
                            gpu.host.store_end);
+    if (!pending_zetas.empty()) {
+        auto &ranges = gpu.host.store_ranges;
+        auto &pages = gpu.host.store_pages;
+        u32 first = gpu.host.store_end ? gpu.host.store_begin : 0xffffffffu, last = gpu.host.store_end;
+        for (const auto &[offset, zeta] : pending_zetas) {
+            const u32 end = zeta.base + zeta.length;
+            ranges.emplace_back(zeta.base, end);
+            first = std::min(first, zeta.base);
+            last = std::max(last, end);
+            const u64 final_page = std::min<u64>((static_cast<u64>(end) - 1) >> 12, static_cast<u64>(pages.size()) * 64 - 1);
+            for (u64 page = zeta.base >> 12; page <= final_page; ++page) pages[page >> 6] |= static_cast<u64>(1) << (page & 63);
+        }
+        std::sort(ranges.begin(), ranges.end());
+        size_t joined = 0;
+        for (const auto &range : ranges) {
+            if (joined && range.first <= ranges[joined - 1].second)
+                ranges[joined - 1].second = std::max(ranges[joined - 1].second, range.second);
+            else ranges[joined++] = range;
+        }
+        ranges.resize(joined);
+        gpu.host.store_begin = first;
+        gpu.host.store_end = last;
+    }
     if (service) published_pending = true;
     else if (gpu.port.pending_published) gpu.port.pending_published(gpu.port.context);
 }
@@ -1558,6 +1676,9 @@ NVxx_host_renderer::~NVxx_host_renderer() {
                                  "overlaid=%llu targets/%llu textures\n",
                 static_cast<unsigned long long>(flush_targets), static_cast<unsigned long long>(flush_waiting), static_cast<unsigned long long>(flush_not_newest),
                 static_cast<unsigned long long>(flush_overlaid_targets), static_cast<unsigned long long>(flush_overlaid_textures));
+            if (zeta_stores)
+                std::fprintf(stderr, "[nvxx-host] zeta stores=%llu/%.1fms (depths a read of their memory waited for)\n",
+                    static_cast<unsigned long long>(zeta_stores), zeta_store_ns / 1e6);
             if (source.draws)
                 std::fprintf(stderr, "[nvxx-host] draws=%llu joined: same state=%llu, compared=%llu\n",
                     static_cast<unsigned long long>(source.draws), static_cast<unsigned long long>(source.same_state_joins),
@@ -1622,10 +1743,6 @@ NVxx_host_renderer::inspect_brought NVxx_host_renderer::inspect_gather(const NVx
 
 void NVxx_host_renderer::inspect_keep(NVxx::core &gpu, std::shared_ptr<NVxx::render_batch> batch, u64 job,
                                       u32 flipped_at, inspect_brought &&brought) {
-    if (inspect_flipped) {
-        flipped_at = 0;
-        inspect_flipped = false;
-    }
     const auto replace = [&](const NVxx::texture_key &key) {
         if (inspect_replaced.count(key)) return;
         const auto held = inspect_library.find(key);

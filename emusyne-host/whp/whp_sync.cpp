@@ -1,12 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <intrin.h>
 #include <cstdlib>
 #include "whp_runtime.h"
 #include "whp_imports.h"
 namespace {
-constexpr unsigned sync_service = 16;
+constexpr unsigned sync_service = host_memory::service_id::sync;
 enum class operation : unsigned { acquire, release, try_acquire, sleep, wake, wake_all };
 struct request {
     operation op;

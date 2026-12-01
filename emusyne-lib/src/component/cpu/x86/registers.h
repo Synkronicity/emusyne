@@ -4,7 +4,7 @@
 
 namespace X86 {
 
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_GPR_PIN)
+#if defined(__aarch64__)
 #define X86_FLAGS_NZCV 1
 #else
 #define X86_FLAGS_NZCV 0

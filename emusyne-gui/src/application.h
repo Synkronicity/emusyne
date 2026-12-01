@@ -29,6 +29,7 @@
 #include "console_ui.h"
 #include "xbox_saves_page.h"
 #include "bug_report.h"
+#include "voice_audio.h"
 
 bool system_accepts_filename(jsm::systems sys, const char *filename);
 // Whether this frontend has what an option needs (its required_capability_id).
@@ -178,6 +179,16 @@ struct imgui_emusyne_app {
     static std::string own_xbox_machine_path(const AppSettings &settings);
     void open_xbox_disk_change();
     [[nodiscard]] bool can_change_xbox_disk() const;
+    // The hard disk the Xbox's games play on from their next start, and its changes (Settings > Options > Xbox, and
+    // the console interface's Settings).
+    [[nodiscard]] std::string xbox_default_disk() const;
+    bool choose_xbox_disk(std::string &error);
+    bool make_new_xbox_disk(std::string &error);
+    void use_own_xbox_disk();
+    void render_xbox_disk_settings();
+    std::string xbox_disk_settings_error;
+    // The Xbox's machine configuration, which its games start with (Settings > Options > Xbox).
+    void render_xbox_hardware_settings();
     void do_pause();
     // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
     [[nodiscard]] bool guest_has_keyboard() const;
@@ -624,6 +635,8 @@ struct imgui_emusyne_app {
     bool show_window_manager = false;
     bool fullscreen_mode = false;
     console_ui console; // the controller interface: alone, or under the full GUI
+    voice_audio voice; // voice devices' host microphones and earpieces (the Audio settings' Microphone)
+    bool push_to_talk_held{}; // this frame's Push to talk hotkey, for every microphone
     bool show_media = true; // the consolidated Media window (all drives)
     bool share_folder_read_only = true; // shared folder: safe default, the guest cannot alter the host
     bool show_core_options = false;

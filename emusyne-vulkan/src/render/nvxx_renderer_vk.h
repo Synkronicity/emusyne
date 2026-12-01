@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <map>
@@ -187,6 +188,9 @@ struct NVxx_renderer {
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
     // in each pipeline it compiles.
     void set_precise_math(bool on) { precise_math = on; }
+    // Above 1x, a clip's edges sampled as at 1x (nvxx_stage.glsl texture_stage), in every pipeline: "Precise shader
+    // math", or a title that needs it. Before setup().
+    void set_exact_edges(bool on) { exact_edges = on; }
     void set_stereo(bool on) { stereo = on; }
     [[nodiscard]] bool stereo_on() const { return stereo; }
     void set_stereo_view(f32 separation, f32 convergence) {
@@ -240,10 +244,10 @@ private:
     enum class topology : u8 { triangles, points, lines, line_quads };
     struct prepared_draw {
         const NVxx::graphics::draw_capture_t *command{};
-        u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{}, element_base{0xffffffffu};
+        u32 first_index{}, index_count{}, state_index{}, vertex_state{}, vertex_base{};
         u32 first_part{}, part_count{};
         topology assembly{};
-        bool alone{}; // not for one draw with the next: element_base, or back faces' vertices
+        bool alone{}; // not for one draw with the next: back faces' vertices
         u32 back_records{}; // that many after the front ones'
     };
     using finish_step = void (NVxx_renderer::*)(NVxx::render_batch &batch, VkCommandBuffer command);
@@ -379,6 +383,7 @@ private:
                    reads_depth_plane_fragment_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
+    bool exact_edges{};
     // A w-buffer's depth from the plane of each triangle's own vertices (nvxx.frag pixel_w), not the
     // interpolated w.
     bool w_plane{};
@@ -469,7 +474,7 @@ private:
         f32 size[2];
         u32 state;
         f32 depth_scale;
-        u32 vertex_base, element_base;
+        u32 vertex_base;
         f32 depth_bias, clip_min, clip_max, depth_factor;
         u32 flags;
         f32 point_size;
@@ -477,9 +482,14 @@ private:
         u32 target_key;
         f32 eye_shift, convergence;
         f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
-        f32 unused; // viewport is a vec2 in nvxx.frag, 8-byte aligned
         f32 viewport[2];
+        f32 unused[2]; // edges is a vec4 in nvxx.frag, 16-byte aligned
+        // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
+        f32 edges[4];
+        f32 edge_half;
     };
+    // nvxx.vert's and nvxx.frag's explicit offsets.
+    static_assert(offsetof(draw_push, depth_rcp) == 60 && offsetof(draw_push, viewport) == 64 && offsetof(draw_push, edges) == 80);
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);
     VkDescriptorSetLayout descriptor_layout{};
@@ -594,7 +604,6 @@ private:
         std::map<std::pair<u32, u32>, std::vector<std::array<u32, 4>>> grouping;
         std::vector<u32> indices;
         std::vector<std::array<u32, 2>> segments;
-        std::vector<u32> element_records; // TEMP experiment
         std::vector<u32> parts;
         NVxx::raw_layout raw;
 #if defined(NVXX_KEPT_VERTICES)
@@ -622,7 +631,7 @@ private:
         std::unordered_map<setup_key, odd_setup, setup_key_hash> odd_setups;
         std::unordered_map<const void *, u32> fixed_at;
         std::map<std::pair<const void *, u32>, vertex_program> program_at;
-        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog.x
+        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog
         u32 fog_seen{}; // the last of their states looked at, and one
         std::unordered_map<u32, u32> back_programs;
         std::unordered_map<const void *, u32> fixed_back_at;
@@ -667,13 +676,13 @@ private:
     f32 fog_carry{};
     vertex_batch batch;
     host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
-        transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
+        transformed, index_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
         index_element_buffer, decode_chunk_buffer;
     static constexpr VkBufferUsageFlags raw_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 #if defined(NVXX_KEPT_VERTICES)
-    static constexpr size_t vertex_set_buffers = 16;
-#else
     static constexpr size_t vertex_set_buffers = 15;
+#else
+    static constexpr size_t vertex_set_buffers = 14;
 #endif
     VkDescriptorSetLayout vertex_layout{};
     VkDescriptorPool vertex_pool{};
@@ -716,6 +725,7 @@ private:
         void *colour_allocation{};
         VkImageLayout colour_layout{VK_IMAGE_LAYOUT_UNDEFINED};
         u64 colour_written{};
+        u32 colour_x{}, colour_y{}; // the colour image holds the words from there on: a texture inside the buffer
         // Its words as a linear Y16 texture twice as wide, two 16-bit halves each.
         VkImage y16{};
         VkImageView y16_view{}, y16_sample_view{};
@@ -801,11 +811,12 @@ private:
     void copy_blit(VkCommandBuffer command, gpu_surface &target, const NVxx::graphics::blit_capture_t &blit);
     bool draw_blit(VkCommandBuffer command, gpu_surface &source, gpu_surface &target, const VkRect2D &from,
                    const VkRect2D &to, u32 beta, u32 alpha);
-    depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage);
-    bool zeta_as_colour(VkCommandBuffer command, depth_target &depth);
+    // x, y: where in the zeta buffer the texture starts, in its pixels; left out, only a texture at its start.
+    depth_target *zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage, u32 *x = nullptr, u32 *y = nullptr);
+    bool zeta_as_colour(VkCommandBuffer command, depth_target &depth, u32 x = 0, u32 y = 0);
     bool zeta_as_y16(VkCommandBuffer command, depth_target &depth);
     bool draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
-                         VkImageView view, VkExtent2D extent, bool argb, bool y16 = false);
+                         VkImageView view, VkExtent2D extent, bool argb, bool y16 = false, u32 x = 0, u32 y = 0);
     void take_zeta_colour(VkCommandBuffer command, gpu_surface &target);
     void find_zeta_pairs();
     VkImageView zeta_colour_view(depth_target &depth, u32 color);
@@ -1044,7 +1055,7 @@ private:
     void finish_render();
     struct frame_set {
         host_buffer vertex_inputs, vertex_states, vertex_programs, vertex_constants, fixed_states, vertex_chunks,
-            transformed, index_buffer, element_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
+            transformed, index_buffer, segment_buffer, vertex_raw, vertex_of, index_record_buffer,
         index_element_buffer, decode_chunk_buffer;
         VkDescriptorPool vertex_pool{};
         std::vector<VkDescriptorPool> descriptor_pools;
@@ -1056,7 +1067,7 @@ private:
         VkQueryPool occlusion_pool{};
         u32 occlusion_capacity{};
     };
-    size_t frames_in_flight{1};
+    size_t renders_in_flight{6};
     std::vector<frame_set> frame_sets;
     std::vector<u64> frame_last;
     size_t frame_index{};

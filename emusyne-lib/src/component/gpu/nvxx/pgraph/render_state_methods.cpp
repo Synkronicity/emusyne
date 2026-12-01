@@ -213,7 +213,8 @@ core::method_outcome core::raster_method(u32 method, u32 parameter) {
                     graphics::clear_capture_t clear{surface};
                     clear.surface_state.clear_flags = stored_clear_flags(surface.format, parameter);
                     resolve_surface_addresses(clear.surface_state);
-                    note_recorded(clear.surface_state, (clear.surface_state.clear_flags & 0xf0) != 0, nullptr, 0, true);
+                    note_recorded(clear.surface_state, (clear.surface_state.clear_flags & 0xf0) != 0, nullptr, 0, true,
+                                  (clear.surface_state.clear_flags & 3) != 0);
                     host.render_commands.emplace_back(clear);
                 }
                 break;

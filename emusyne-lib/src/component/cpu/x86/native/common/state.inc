@@ -433,7 +433,6 @@
         uintptr_t lo{}, hi{};
         native_block *block{};
     };
-    static constexpr u32 LINK_CACHE_DEFAULT = 4096;
     static constexpr u32 SLOW_LINK_DEFAULT = 65536;
 
     struct native_family {
@@ -583,7 +582,7 @@
         CPH_BURST, CPH_READ_CACHED, CPH_WRITE_CACHED, CPH_READ_DIRECT, CPH_WRITE_DIRECT,
         CPH_RMW_RESOLVE, CPH_RMW_COMMIT, CPH_WRITE_RESOLVE,
         CPH_PUSH32, CPH_POP32, CPH_PUSH16, CPH_POP16, CPH_RET32,
-        CPH_EXEC_CELL, CPH_X87_REG, CPH_X87_MEM, CPH_X87_SPILL_ONE, CPH_X87_SPILL_ALL,
+        CPH_EXEC_CELL, CPH_X87_REG, CPH_X87_MEM,
         CPH_X87_NOTE,
         CPH_DIV_DE, CPH_GP13,
         CPH_MASK_REFRESH, CPH_IRQ_BOUNDARY, CPH_SEG_LOAD, CPH_HYPERCALL,
@@ -618,26 +617,16 @@
 #endif
         bool ccall{true};
         bool x87fast{true};
-        bool x87bulkspill{true};
-        bool retstack{true};
         bool spec{true};
         u32 cold_floor{4};
         u32 cold_limit{};
         u32 threshold{};
-        bool linkcache{true};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         bool host_dispatch{};
-        bool host_dispatch_only{};
         u64 host_dispatch_fills{}, host_dispatch_excluded{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         u64 host_dispatch_ci_owner_fills{};
 #if defined(PC_CI_RUNTIME_PROFILES)
         u64 host_dispatch_ci_handoffs{};
 #endif
-#endif
-#endif
-        u32 lc_entries{LINK_CACHE_DEFAULT};
-        u32 lc_assoc{1};
         struct link_cache_free {
             void operator()(link_cache_entry *p) const { std::free(p); }
         };
@@ -648,9 +637,7 @@
             return link_cache_table(
                 static_cast<link_cache_entry *>(std::calloc(entries, sizeof(link_cache_entry))));
         }
-        link_cache_table lcache;
         bool slowlink{true};
-        bool sl_refill{true};
         u32 sl_entries{SLOW_LINK_DEFAULT};
         u32 sl_assoc{4};
         link_cache_table slcache;
@@ -959,7 +946,6 @@
         u64 ccall_write_phys_page_overflow{};
         u64 ccall_write_phys_unresolved{};
         u64 ccall_write_phys_nonram{};
-        u64 x87_spill_slots{};
         u64 ccall_profile_frames{};
 #endif
         u64 bs_side{}, bs_deadline{};
@@ -1021,14 +1007,9 @@
         u64 sc_div[6]{}; // DIV8, IDIV8, DIV16, IDIV16, DIV32, IDIV32
         u64 gameplay_sc_div_base[6]{};
         u64 sc_code_offspan{};
-        u64 edge_fills{};
-        u64 edge_refreshes{};
         u64 rs_fills{};
         u64 mirror_va{};
-        u64 lc_fills{}, lc_conflicts{}, lc_refreshes{};
         u64 sl_fills{}, sl_conflicts{}, sl_refreshes{};
-        u64 sl_hits{}, sl_misses{}, sl_refills{};
-        u64 lc_m_cs{}, lc_m_walk{}, lc_m_remap{}, lc_m_mask{}, lc_m_version{}, lc_m_ghost{};
         u64 q4_recompiles{};
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)

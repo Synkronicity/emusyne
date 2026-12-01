@@ -42,10 +42,10 @@
 #endif
 #include "native/common/recovery_unwind.h"
 #include "mmu_watch.h"
-#if defined(PC_CI_RUNTIME_PROFILES) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_RUNTIME_PROFILES)
 #include "x86_aperture_profile.h"
 #endif
-#if defined(PC_CI_RUNTIME_PROFILES) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_RUNTIME_PROFILES)
 #define X86_SLOW_PROFILE 1
 #include "x86_slow_profile.h"
 #endif
@@ -137,16 +137,8 @@ template<variants V>
 struct alignas(4096) core {
     using traits = cpu_traits<V>;
     static constexpr variants variant = V;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     static constexpr bool host_dispatch = traits::native_tier;
-#else
-    static constexpr bool host_dispatch = false;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static constexpr bool hot_slow = traits::native_tier;
-#else
-    static constexpr bool hot_slow = false;
-#endif
     core();
     explicit core(const execution_config &options);
     void configure_execution(const execution_config &options);
@@ -249,12 +241,6 @@ public:
     }
 
     void host_mmu_refresh_windows() {
-#if defined(PC_CI_SUPERVISOR_WINDOWS) && !defined(PC_CI_ONE_WINDOW)
-        if (host_mmu_projection_span) {
-            host_mmu_window = host_mmu_user_window + host_mmu_projection(false) * host_mmu_projection_span;
-            host_mmu_write_window = host_mmu_user_window + host_mmu_projection(true) * host_mmu_projection_span;
-        }
-#endif
 #if defined(PC_PARA_VIEWS)
         if (host_mmu_projection_span) {
             const u32 view = !host_mmu_supervisor_windows() || cpl() == 3 ? 0 : (regs.CR0 & 0x10000u) ? 1 : 2;
@@ -284,7 +270,6 @@ public:
         if (ci_profile) [[unlikely]] ci_profile->note_xlate(linear, true);
 #endif
 
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         const u32 linear_page = linear >> 12;
         const u8 mapped = __atomic_load_n(&host_mmu_mapping_flags[linear_page],
                                            __ATOMIC_ACQUIRE);
@@ -313,9 +298,6 @@ public:
         const tlb_entry &entry = tlb[(linear >> 12) & 2047];
         host_mmu_pte_address[linear_page] = entry.pte_address;
         host_mmu_permissions[linear_page] = entry.permissions | 0x80u;
-#else
-        physical = xlate(linear, write);
-#endif
         return true;
     }
 
@@ -453,7 +435,6 @@ public:
         if (!cached_chain_active ||
             !(regs.CR0 & 0x80000000u) || access_cpl_active() || !host_mmu_cpl_admitted() || !tlb)
             return false;
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         const u32 linear_page = linear >> 12;
         const u8 mapped = __atomic_load_n(&host_mmu_mapping_flags[linear_page],
                                            __ATOMIC_ACQUIRE);
@@ -467,20 +448,9 @@ public:
                       (!(permissions & 2) && (user || (regs.CR0 & 0x10000u))))) return false;
         physical = host_mmu_mapped_physical(linear);
         return true;
-#else
-        const tlb_entry &entry = tlb[(linear >> 12) & 2047];
-        if (entry.tag != (linear >> 12) + 1) return false;
-        const bool user = cpl() == 3;
-        if (user && !(entry.permissions & 1)) return false;
-        if (write && (!(entry.permissions & 4) ||
-                      (!(entry.permissions & 2) && (user || (regs.CR0 & 0x10000u))))) return false;
-        physical = entry.physical_page | (linear & 0xFFFu);
-        return true;
-#endif
     }
 
     [[nodiscard]] bool host_mmu_window_maps(u32 linear, bool write, u32 &physical) const {
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         if (!cached_chain_active ||
             !(regs.CR0 & 0x80000000u) || access_cpl_active() || !host_mmu_cpl_admitted())
             return false;
@@ -494,9 +464,6 @@ public:
                       (!(permissions & 2) && (user || (regs.CR0 & 0x10000u))))) return false;
         physical = host_mmu_mapped_physical(linear);
         return true;
-#else
-        return host_mmu_cached_translate(linear, write, physical);
-#endif
     }
 
     void host_mmu_refresh_tlb_host_page(u32 linear, u32 physical) {
@@ -510,7 +477,6 @@ public:
 
     [[nodiscard]] bool host_mmu_code_page_store(u32 linear, u32 size, u32 &physical,
                                                 bool &decoded) const {
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         if (!cached_chain_active || !(regs.CR0 & 0x80000000u) ||
             access_cpl_active() || !host_mmu_cpl_admitted() || !host_mmu_table_refs ||
             !host_mmu_fetch_a || !code_page_spans || (linear & 0xFFFu) > 0x1000u - size)
@@ -531,9 +497,6 @@ public:
         for (u32 chunk = off >> 6; chunk <= (end >> 6); chunk++) mask |= 1ull << chunk;
         decoded = (code_page_spans[page] & mask) && code_bytes_overlap(physical, size);
         return true;
-#else
-        return false;
-#endif
     }
 
     // Win9x's actual switching convention: CR3 itself is normally unchanged, while the first
@@ -584,20 +547,12 @@ public:
 
     [[nodiscard]] bool host_mmu_translation_table(u32 linear, u32 &table_page) const {
         if (!(regs.CR0 & 0x80000000u)) return false;
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         const u32 linear_page = linear >> 12;
         if (!host_mmu_mapping_flags || !host_mmu_pte_address || !host_mmu_permissions ||
             !(host_mmu_permissions[linear_page] & 0x80u))
             return false;
         table_page = host_mmu_pte_address[linear_page] & 0xFFFFF000u;
         return true;
-#else
-        if (!tlb) return false;
-        const tlb_entry &entry = tlb[(linear >> 12) & 2047];
-        if (entry.tag != (linear >> 12) + 1) return false;
-        table_page = entry.pte_address & 0xFFFFF000u;
-        return true;
-#endif
     }
 
     [[nodiscard]] bool host_mmu_fetch_table(u32 linear, u32 &table_page) const {
@@ -683,7 +638,7 @@ public:
                                                     const u64 *host_vregs,
                                                     host_fault::access &out) const {
         out = {};
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
         if (native_fault_pins_published &&
             native_fault_memory_access(host_pc, host_gprs, host_vregs, out)) return true;
 #endif
@@ -736,12 +691,9 @@ public:
 #endif
     [[nodiscard]] bool host_mmu_active_source_page(u32 physical) const {
         const u32 page = physical >> 12;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || \
-    defined(EMUSYNE_X64_PARA)
         if (native_executing)
             return !native_fault_artifact ||
                 native_artifact_source_overlap(native_fault_artifact, page << 12, 4096);
-#endif
         if (!(cached_chain_active || virtual_block_active) || !active_cached_block) return false;
         for (u32 n = 0; n < active_cached_block->page_count; ++n)
             if (active_cached_block->source_page(n) == page) return true;
@@ -750,12 +702,9 @@ public:
 
     [[nodiscard]] bool host_mmu_active_source_overlap(u32 physical, u32 size) const {
         if (!size) return false;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || \
-    defined(EMUSYNE_X64_PARA)
         if (native_executing)
             return !native_fault_artifact ||
                 native_artifact_source_overlap(native_fault_artifact, physical, size);
-#endif
         return (cached_chain_active || virtual_block_active) && active_cached_block &&
                code_write_overlaps_owner_source(*active_cached_block, physical, size);
     }
@@ -825,10 +774,8 @@ public:
         }
         return true;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     [[gnu::noinline, nodiscard]] bool host_mmu_rearm_code_pages(
         u32 first, u32 second = UINT32_MAX) requires(hot_slow);
-#endif
 #if defined(EMUSYNE_X64_PARA)
     [[nodiscard]] bool host_mmu_fault_store_access(u64 host_pc, const u64 *host_gprs,
                                                    u64 host_flags, const void *host_fxsave,
@@ -934,7 +881,6 @@ public:
                    native_artifact_cell_is_string(native_fault_artifact, native_fault_ci_cell);
         return active_cached_block && executing_cell && string_opcode(executing_cell->opcode);
     }
-#if defined(PC_CI_ONE_WINDOW)
     [[nodiscard]] bool host_mmu_fault_cell_writes(u32 linear) const {
         if (native_executing)
             return native_fault_artifact && native_fault_ci_cell != UINT32_MAX &&
@@ -980,18 +926,12 @@ public:
             default: return cell.opcode < 0x38 && (cell.opcode & 7) < 2; // the ALU's r/m,r forms, not CMP
         }
     }
-#endif
     [[nodiscard]] bool host_mmu_physical_hits_code_chunk(u32 physical) const {
         return code_page_spans &&
                (code_page_spans[physical >> 12] & (1ull << ((physical & 0xFFFu) >> 6)));
     }
 #if !defined(__aarch64__)
     [[nodiscard]] bool host_mmu_begin_code_write(u32 physical) {
-#if defined(PC_CI_RAW_WINDOW_WRITES) || \
-    defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-#if !defined(PC_CI_RAW_WINDOW_WRITES)
-        if constexpr (!hot_slow) return false;
-#endif
         if (!code_page_state || !code_page_version) return false;
         const u32 page = physical >> 12;
         if (code_page_state[page] != 1 ||
@@ -1001,7 +941,6 @@ public:
         code_page_state[page] = 2;
         host_mmu_code_write_retry_page = page;
         host_mmu_code_write_dispatch_committed = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (host_dispatch) {
             if (host_dispatch_code_write)
                 host_dispatch_code_write(bus_ptr, page << 12, 0, code_page_version[page],
@@ -1009,18 +948,13 @@ public:
             else if (host_dispatch_invalidate)
                 host_dispatch_invalidate(bus_ptr, page);
         }
-#endif
         u32 &version = code_page_version[page];
         if (++version == 0) version = 1;
         return true;
-#else
-        return false;
-#endif
     }
 
     void host_mmu_finish_code_write(u32 physical_page) {
         if (!code_page_state || host_mmu_code_write_retry_page != physical_page) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (host_dispatch)
             if (!host_mmu_code_write_dispatch_committed && host_dispatch_code_write) {
                 u32 &version = code_page_version[physical_page];
@@ -1028,7 +962,6 @@ public:
                 host_dispatch_code_write(bus_ptr, physical_page << 12, 0, version,
                                          HOST_DISPATCH_CODE_WRITE_COMMIT);
             }
-#endif
         u8 &state = code_page_state[physical_page];
         host_mmu_code_write_retry_page = 0xFFFF'FFFFu;
         host_mmu_code_write_dispatch_committed = false;
@@ -1042,13 +975,11 @@ public:
 
     void host_mmu_cancel_code_write(u32 physical_page) {
         if (!code_page_state || host_mmu_code_write_retry_page != physical_page) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (host_dispatch)
             if (host_dispatch_code_write)
                 host_dispatch_code_write(bus_ptr, physical_page << 12, 0,
                                          code_page_version[physical_page],
                                          HOST_DISPATCH_CODE_WRITE_CANCEL);
-#endif
         code_page_state[physical_page] = 1;
         if (host_mmu_code_page) host_mmu_code_page(bus_ptr, physical_page);
         host_mmu_code_write_retry_page = 0xFFFF'FFFFu;
@@ -1056,12 +987,10 @@ public:
     }
 #endif
     [[noreturn]] void host_mmu_bail(bool demote_block = true) {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
         native_gpr_pins_live = false;
 #endif
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
         native_fault_pins_published = false;
-#endif
         apply_native_top_adjust();
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         const u8 bail_entry_mode = cached_block_mode();
@@ -1075,30 +1004,8 @@ public:
         if (native_interrupt_stop) {
         } else if (demote_block) {
             native_checked_memory_bails++;
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
-            if (native_fault_artifact) {
-                native_checked_memory_owner_exact++;
-                if (!active_cached_block || active_cached_block->native != native_fault_artifact)
-                    native_checked_memory_owner_hardlink++;
-                else
-                    mark_ci_checked_memory(*active_cached_block);
-                native_checked_memory_pending = native_fault_artifact;
-                native_bail_once = true;
-                native_force_checked_ci_once = true;
-            } else if (active_cached_block) {
-                native_checked_memory_owner_active++;
-                mark_ci_checked_memory(*active_cached_block);
-                if (active_cached_block->native_live && active_cached_block->native)
-                    native_checked_memory_pending = active_cached_block->native;
-            } else {
-                native_checked_memory_owner_missing++;
-            }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
             if (native_executing && !native_fault_ci_owner && native_fault_site_meta)
                 native_fault_helper_reconstruct_current();
-#endif
             const bool reconstructed_native = native_executing;
             auto *owner = reconstructed_native
                               ? static_cast<decoded_block *>(native_fault_ci_owner)
@@ -1168,7 +1075,6 @@ public:
                         static_cast<unsigned long long>(native_fault_helper_last_return_pc));
                 abort();
             }
-#endif
         } else {
             native_checked_write_bails++;
             void *writer_artifact = native_fault_artifact;
@@ -1188,14 +1094,8 @@ public:
                     break;
                 }
             }
-#if !defined(__aarch64__) && !defined(EMUSYNE_X64_PARA)
-            native_checked_write_pending = writer_artifact;
-            native_checked_write_site_owner = writer_owner;
-            native_checked_write_pending_cell = writer_cell;
-#endif
             native_code_write_land_pending = true;
             native_bail_once = native_executing;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             auto *const owner = writer_owner;
             u32 fault_cell = writer_cell;
             u32 byte_offset = 0;
@@ -1236,7 +1136,6 @@ public:
                 if (!owner) native_code_write_ci_resume_missing_owner++;
                 else native_code_write_ci_resume_bad_contract++;
             }
-#endif
         }
         native_fault_ci_owner = nullptr;
         native_fault_ci_cell = UINT32_MAX;
@@ -1421,14 +1320,12 @@ public:
         if (!target || dynamic_counter() < target) return;
         dynamic_break_pending = true;
         dynamic_poll_native_breaks++;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if constexpr (hot_slow)
             if (native_host_dispatch_slow_aperture && native_host_dispatch_fallback) {
                 native_host_dispatch_user_key_valid = false;
                 native_host_dispatch_active_bank = NATIVE_HOST_DISPATCH_SLOW_BANK;
                 native_host_dispatch_aperture = native_host_dispatch_slow_aperture;
             }
-#endif
     }
     u64 dynamic_poll_native_breaks{};
     void dynamic_request_break() {
@@ -1450,22 +1347,18 @@ public:
                                          const Registers &registers) {
         if (!rep_master_cycles) return forced_exit::retry;
         dynamic_break_pending = true;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if constexpr (hot_slow)
             if (native_host_dispatch_slow_aperture && native_host_dispatch_fallback) {
                 native_host_dispatch_user_key_valid = false;
                 native_host_dispatch_active_bank = NATIVE_HOST_DISPATCH_SLOW_BANK;
                 native_host_dispatch_aperture = native_host_dispatch_slow_aperture;
             }
-#endif
         rep_count = 0;
         if (!native_executing) {
             if (!cached_chain_deadline) return forced_exit::already;
             cached_chain_deadline = 0;
             return forced_exit::memory;
         }
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || \
-    defined(EMUSYNE_X64_PARA)
 #if defined(EMUSYNE_X64_PARA)
         if (!dynamic_checkpoint_deferred) {
             dynamic_checkpoint_deferred = true;
@@ -1481,15 +1374,11 @@ public:
         }
         return registers.protect_checkpoint() ? forced_exit::checkpoint : forced_exit::retry;
 #endif
-#else
-#endif
         return forced_exit::retry;
     }
 
     void dynamic_checkpoint(u32 page_offset, u64 host_pc, u64 *gprs) {
         dynamic_checkpoint_hits++;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || \
-    defined(EMUSYNE_X64_PARA)
         if (page_offset == 4096 - 24) {
             if (u64 *const left = native_rep_checkpoint_count(host_pc, gprs)) *left = 0;
             return;
@@ -1504,8 +1393,6 @@ public:
         if (budget >= 0) return;
         *count = 0;
         dynamic_forced_budget = budget;
-#else
-#endif
     }
     u64 dynamic_checkpoint_hits{};
     void dynamic_shift_cycles(u64 delta) { cycles += delta; }
@@ -1528,9 +1415,7 @@ public:
         end_cached_block();
         virtual_block_active = false;
         native_executing = false;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
         native_fault_pins_published = false;
-#endif
         native_settle_dynamic = 0;
         end_scheduler_slice();
     }
@@ -2167,11 +2052,9 @@ public:
     x86_host_mmu_code_page_t host_mmu_code_page{};
     x86_host_mmu_track_page_table_t host_mmu_track_page_table{};
     x86_host_mmu_map_t host_mmu_map{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     void *native_host_dispatch_aperture{};
     void *native_host_dispatch_context_aperture{};
     void *native_host_dispatch_fallback{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     void *native_host_dispatch_landing_context{};
     void *native_host_dispatch_resolver{};
     void *native_host_dispatch_dynamic_boundary{};
@@ -2200,7 +2083,6 @@ public:
     [[nodiscard]] bool native_test_reconstruction_marker_clones();
     [[nodiscard]] bool native_test_baseline_owner_publication();
     [[nodiscard]] bool native_test_baseline_register_templates();
-#endif
 #endif
     x86_host_dispatch_publish_t host_dispatch_publish{};
     x86_host_dispatch_invalidate_t host_dispatch_invalidate{};
@@ -2252,7 +2134,6 @@ public:
     u64 native_host_dispatch_bank_tick[NATIVE_HOST_DISPATCH_BANK_CAPACITY]{};
     u64 native_host_dispatch_tick_clock{};
     u64 native_host_dispatch_rekeys{};
-#endif
     x86_in8_t in8{};
     x86_out8_t out8{};
     x86_in16_t in16{};
@@ -2626,14 +2507,12 @@ private:
     template<bool UnifiedHostDispatch, bool CheckSynchronousExit, bool PublishEip = false>
     X86_PRESERVE_NONE static void cached_block_end(core *cpu,
                                                                         decoded_cell *cell);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     X86_PRESERVE_NONE static void cached_block_resolve_entry(
         core *cpu, decoded_cell *cell);
     template<bool PreferNative, bool CheckCiGuard, bool Region = false, bool Checked = false,
              bool LimitedCs = false>
     X86_PRESERVE_NONE static void cached_block_tier_entry(
         core *cpu, decoded_cell *cell);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     template<bool PreferNative, bool CheckCiGuard, bool Region = false, bool Checked = false,
              bool TrackNative = true, bool LimitedCs = false>
     X86_PRESERVE_NONE static void cached_block_prefix_entry(
@@ -2645,8 +2524,6 @@ private:
         core *cpu, decoded_cell *prefix_cell) requires(hot_slow);
     X86_PRESERVE_NONE static void cached_block_validate_prefix_entry(
         core *cpu, decoded_cell *prefix_cell) requires(hot_slow);
-#endif
-#endif
 
     struct decoded_ea {
         i32 displacement{};
@@ -2754,7 +2631,6 @@ private:
     };
 
     struct decoded_block;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     struct host_dispatch_owner {
         decoded_block *owner{};
     };
@@ -2765,7 +2641,6 @@ private:
     static_assert(offsetof(ci_dispatch_entry, exec) == 0);
     static_assert(sizeof(ci_dispatch_entry) == 2 * sizeof(void *));
     static_assert(alignof(ci_dispatch_entry) >= alignof(decoded_cell));
-#endif
 
     struct decoded_block {
         std::vector<decoded_cell> cells;
@@ -2799,17 +2674,13 @@ private:
         bool direct_linkable{};
         bool valid{};
         bool no_host_mmu{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         ci_dispatch_entry ci_dispatch{};
         ci_dispatch_entry jit_dispatch{};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         void *host_dispatch_ci_landing{};
         void *host_dispatch_guarded_landing{};
         void *host_dispatch_validation_landing{};
         u8 host_dispatch_rearm{};
         host_dispatch_validation_chain host_dispatch_validations;
-#endif
-#endif
         struct overflow_source {
             u32 physical{}, version{};
         };
@@ -2936,14 +2807,10 @@ private:
             return region ? region->sources.front().length : byte_span;
         }
     };
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     [[gnu::noinline, nodiscard]] bool rearm_cached_block_sources(const decoded_block &block)
         requires(hot_slow);
-#endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     std::unique_ptr<decoded_block> host_dispatch_resolver_block;
-#endif
 
 
     struct logical_block_key {
@@ -3000,7 +2867,6 @@ private:
         1, 2, 4, 8, 16, 32, 64, 128, 256, 1024,
     };
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     static constexpr size_t persistent_slab_shift = 8;
     static constexpr size_t persistent_slab_size = 1u << persistent_slab_shift;
     using persistent_slab = std::array<decoded_block, persistent_slab_size>;
@@ -3011,9 +2877,6 @@ private:
     std::unordered_map<u64, decoded_block *> persistent_current{};
     decoded_block *pending_persistent_block{};
     std::unordered_set<u64> para_region_refused{};
-    // TEMP diag (uncommitted): why each decoded entry did or did not become a region (PC_CI_REGION_WHY=path).
-    std::unordered_map<u32, u32> diag_region_why{};
-    mutable u8 diag_region_unsupported{};
     decoded_block *para_region_superseded{};
     u64 para_region_fallbacks{};
     void supersede_refused_region() {
@@ -3048,7 +2911,6 @@ private:
         *pending_persistent_block = decoded_block{};
         pending_persistent_block = nullptr;
     }
-#endif
     template<typename F>
     void for_each_retained_decoded(F &&fn) {
         for (size_t n = 0; n < persistent_block_count; n++)
@@ -3599,17 +3461,11 @@ private:
     u32 native_string_count_upper{};
     bool native_cap_reset_pending{};
     bool guest_reset_pending{}; // 8042/port-92 reset
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     bool native_gpr_pins_live{};
-#endif
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     bool native_fault_pins_published{};
     bool native_fault_generated{};
-#endif
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     u8 native_fault_resume_entry_top{};
     bool native_fault_resume_entry_top_valid{};
-#endif
     bool native_fault_ucontext{};
     bool native_fault_site_meta{};
     bool native_fault_flag_pin{};
@@ -3618,7 +3474,6 @@ private:
     u64 native_fault_helper_reconstruct_misses{};
     u64 native_fault_helper_last_return_pc{};
     u8 native_fault_helper_last_kind{};
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     u64 native_fault_cycle_base{};
     u32 native_service_fault_site{UINT32_MAX};
     u64 native_clock_bias{};
@@ -3649,32 +3504,19 @@ private:
                                    const u64 *host_vregs, const u64 *host_flags = nullptr);
     bool native_fault_site_may_contain(u64 host_pc, u32 following_bytes = 0) const;
     bool native_artifact_source_overlap(void *artifact, u32 physical, u32 size) const;
-#endif
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
-#if defined(PC_CI_NATIVE_GPR_PIN_CALLER) && PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
+#if defined(__aarch64__)
+#if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
     inline static constexpr u8 native_fault_flag_hreg[6] = {6, 12, 13, 14, 16, 21};
 #else
     inline static constexpr u8 native_fault_flag_hreg[6] = {6, 12, 13, 14, 16, 17};
 #endif
     inline static constexpr u8 native_fault_flag_pack_hreg[2] = {6, 12};
-#if defined(PC_CI_NATIVE_GPR_PIN_CALLER)
 #if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
     inline static constexpr u8 native_gpr_pin_hreg[8] = {0, 1, 2, 3, 4, 5, 7, 17};
-#elif PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 7
+#else
     inline static constexpr u8 native_gpr_pin_hreg[8] = {0, 1, 2, 3, 4, 5, 7, 21};
-#elif PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 4
-    inline static constexpr u8 native_gpr_pin_hreg[8] = {0, 1, 2, 3, 25, 26, 27, 28};
-#else
-#error "Unsupported PC_CI_NATIVE_GPR_PIN_CALLER_COUNT"
 #endif
-#else
-    inline static constexpr u8 native_gpr_pin_hreg[8] = {21, 22, 23, 24, 25, 26, 27, 28};
-#endif
-#if defined(PC_CI_NATIVE_GPR_PIN_CALLER) && PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 4
-    inline static constexpr u8 native_budget_hreg = 21;
-#else
     inline static constexpr u8 native_budget_hreg = 26;
-#endif
     bool native_fault_memory_access(u64 host_pc, const u64 *host_gprs,
                                     const u64 *host_vregs, host_fault::access &out) const;
     static constexpr u32 native_helper_return_depth = 64;
@@ -3778,7 +3620,7 @@ private:
     u32 native_burst_prev_eip{};
     u32 native_burst_exit_reason{};
     u32 native_burst_exit_eip{};
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     void *native_boundary_source{};
     u32 native_boundary_entry_eip{};
 #endif
@@ -3790,10 +3632,8 @@ private:
     bool native_async_want{true};
     u8 x87_note_publication{X87::core::default_note_publication};
     bool sse_exact_flags{true};
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     void native_host_dispatch_init() requires(hot_slow);
     void native_host_dispatch_destroy() requires(hot_slow);
-#endif
     void native_bring_up();
     void native_destroy();
     void native_reset();
@@ -3804,7 +3644,6 @@ private:
 public:
     void set_native_enabled(bool want);
     void set_native_async(bool want);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     [[nodiscard]] bool native_host_dispatch_backend_available() const requires(hot_slow) {
         return host_dispatch_publish && host_dispatch_invalidate && host_dispatch_code_write &&
             host_dispatch_invalidate_all && host_dispatch_reset &&
@@ -3814,7 +3653,6 @@ public:
             ;
     }
     void native_host_dispatch_backend_ready() requires(hot_slow);
-#endif
     void fetch_a_page_table_was_written() {
         invalidate_fetch_a_cache();
         native_ret_sp = 0;
@@ -3831,18 +3669,14 @@ public:
     void host_mmu_set_context_token(u32 token, u64 key = 0) {
         set_host_mmu_context_token(token);
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     void host_mmu_set_dispatch_aperture(void *base) requires(host_dispatch) {
         native_host_dispatch_context_aperture = base;
         native_mask_refresh();
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     void host_mmu_set_dispatch_slow_aperture(void *base) requires(hot_slow) {
         native_host_dispatch_slow_aperture = base;
         native_mask_refresh();
     }
-#endif
-#endif
     // macOS process: __PAGEZERO owns 0..4G.
     void set_native_el1_direct_read(bool want);
     bool configure_fpu_guard(u8 *page, void (*protect)(bool));
@@ -3972,10 +3806,9 @@ public:
     [[nodiscard]] bool native_guest_code(u64 host_pc) const;
     [[nodiscard]] u32 native_block_eip(u64 host_pc) const;
     [[nodiscard]] u64 native_checkpoint_exit(u64 host_pc) const;
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     void host_mmu_fault_publish_pins(const u64 *host_gprs, u64 host_pc, u32 linear, bool write,
                                      const u64 *host_vregs = nullptr, const u64 *host_flags = nullptr) {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
         ci_fault_rep_batch.abandon();
         native_fault_pins_published = false;
         native_fault_resume_entry_top_valid = false;
@@ -3993,7 +3826,6 @@ public:
             }
             return;
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if constexpr (hot_slow)
             if (!write && host_gprs && native_is_validation_load(host_pc)) {
                 auto *block = *reinterpret_cast<decoded_block **>(host_gprs[24] - 16);
@@ -4004,7 +3836,6 @@ public:
                 native_gpr_pins_live = false;
                 return;
             }
-#endif
         native_fault_site_info owner{};
         const bool native_site = native_fault_site_lookup(host_pc, owner);
         native_fault_artifact = native_site ? owner.artifact : nullptr;
@@ -4148,12 +3979,9 @@ public:
             abort();
         }
         native_gpr_pins_live = false;
-#else
-#endif
     }
 
     void host_mmu_fault_resume_pins() {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
         ci_fault_rep_batch.resume(regs.ECX, regs.ESI, regs.EDI);
         if (!native_fault_pins_published) return;
         native_fault_pins_published = false;
@@ -4166,9 +3994,7 @@ public:
         native_fault_guest_eip_valid = false;
         native_settle_dynamic = 0;
         native_gpr_pins_live = true;
-#endif
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     [[nodiscard]] bool host_mmu_validation_fault_redirect(
         u64 host_pc, u32 linear, bool write, u64 &resume_pc) requires(hot_slow) {
         if (write || !host_pc || !native_fault_pins_published ||
@@ -4181,7 +4007,6 @@ public:
         host_mmu_fault_resume_pins();
         return true;
     }
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
     [[nodiscard]] u32 native_test_validation_entry_fault(u32 linear, u32 load_index,
                                                         const u64 *registers)
         requires(hot_slow) {
@@ -4237,9 +4062,6 @@ public:
         native_executing = native_gpr_pins_live = false;
         return result;
     }
-#endif
-#endif
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
     [[nodiscard]] u32 native_test_demand_resume_cycle_settlement(
         u32 prefix, u32 dynamic, u32 current) {
         native_executing = true;
@@ -4249,7 +4071,6 @@ public:
         host_mmu_fault_resume_pins();
         return settle_virtual_block_escape(current, true);
     }
-#endif
 #endif
     [[nodiscard]] bool host_mmu_fault_needs_segment_check(u32 linear) const {
         // Validate segmentation before paging effects.
@@ -4392,7 +4213,7 @@ public:
     std::vector<decoded_block *> native_fpu_demoted{};
     void native_restore_fpu_demoted();
     u64 native_link_mode_key{};
-#if defined(PC_CI_RUNTIME_PROFILES) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(PC_CI_RUNTIME_PROFILES)
     std::unique_ptr<aperture_profile> aperture_state_profile;
     void note_aperture_profile() {
         if (aperture_state_profile)
@@ -4446,15 +4267,12 @@ public:
         fpu.opcode = static_cast<u16>(fop & 0x7ff);
         fpu.ins_sel = regs.CS;
         fpu.ins_off = site.guest_eip;
-#if defined(PC_PARA_VIEWS)
         if (site.x87_data_seg >= 0 && host_zero_base) {
             const u32 seg = static_cast<u32>(site.x87_data_seg);
             fpu.data_off = static_cast<u32>(fdp) - segd[seg].base;
             fpu.data_sel = seg == SEG_ES ? regs.ES : seg == SEG_CS ? regs.CS : seg == SEG_SS                                    ? regs.SS
                          : seg == SEG_DS                                    ? regs.DS : seg == SEG_FS                                    ? regs.FS : regs.GS;
         }
-#else
-#endif
     }
 
     [[gnu::cold]] void native_note_unmasked_fp() {
@@ -4556,11 +4374,7 @@ public:
         if (regs.CR0 & 0x80000000u) m |= NSM_PG;
         if (!(traits::isa486 && (regs.CR0 & 0x00040000u) && regs.F.AC && cpl() == 3))
             m |= NSM_AC_OFF;
-#if defined(PC_CI_RAW_ONLY)
         m |= NSM_HOST_MMU;
-#else
-        m |= NSM_HOST_MMU;
-#endif
 #if defined(PC_CI_SUPERVISOR_WINDOWS)
         if (access_cpl_active() || (cpl() != 3 && !host_mmu_supervisor_windows()))
             m &= ~NSM_HOST_MMU;
@@ -4606,7 +4420,6 @@ public:
             : NSM_FP_MASKED;
         return mask & relevant;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     static constexpr u64 NSM_DISPATCH_VOLATILE =
         NSM_FPU_OK | NSM_FP32 | NSM_FP64 | NSM_FP_MASKED | NSM_IOPL_OK |
         NSM_X87_NARROW | NSM_X87_WIDE
@@ -4619,7 +4432,6 @@ public:
     }
 
     [[nodiscard]] bool native_host_dispatch_prepare_user_bank() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         // RF must be retired by the first completed instruction.
         if (regs.F.RF) return false;
         if (native_host_dispatch_seen_keys) {
@@ -4723,44 +4535,7 @@ public:
         note_aperture_profile();
 #endif
         return true;
-#else
-        if (native_host_dispatch_aperture && native_host_dispatch_user_key_valid) {
-            native_host_dispatch_seen_count[native_host_dispatch_active_bank]++;
-            return true;
-        }
-        const u64 stable = native_host_dispatch_stable_key(native_mask_compute());
-        const u8 mode = cached_block_mode();
-        const bool user = (mode & 0x1Eu) == 0x1Au; // protected, !VM86, CPL3
-        if (!user || !native_host_dispatch_context_aperture) return false;
-        u8 seen = 0;
-        for (; seen < native_host_dispatch_seen_keys; seen++)
-            if (native_host_dispatch_seen_key[seen] == stable &&
-                native_host_dispatch_seen_mode[seen] == mode)
-                break;
-        if (seen < native_host_dispatch_seen_keys) {
-            native_host_dispatch_seen_count[seen]++;
-        } else if (seen < NATIVE_HOST_DISPATCH_BANKS) {
-            native_host_dispatch_seen_key[seen] = stable;
-            native_host_dispatch_seen_mode[seen] = mode;
-            native_host_dispatch_seen_count[seen] = 1;
-            native_host_dispatch_seen_keys++;
-            fprintf(stderr, "[x86-host-dispatch-key] bank=%u mode=%02x key=%016llx\n",
-                    static_cast<u32>(seen), static_cast<u32>(mode),
-                    static_cast<unsigned long long>(stable));
-        } else {
-            native_host_dispatch_aperture = nullptr;
-            return false;
-        }
-        native_host_dispatch_state_key = stable;
-        native_host_dispatch_mode = mode;
-        native_host_dispatch_active_bank = seen;
-        native_host_dispatch_user_key_valid = true;
-        native_host_dispatch_aperture = static_cast<u8 *>(native_host_dispatch_context_aperture) +
-            static_cast<u64>(seen) * NATIVE_HOST_DISPATCH_BANK_BYTES;
-        return true;
-#endif
     }
-#endif
     [[nodiscard]] u64 native_mask_expected(u64 raw) const {
         u64 next = raw;
         return next;
@@ -4798,15 +4573,9 @@ public:
             }
         }
         const u64 raw = native_mask_compute();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         const u64 next = native_mask_expected(raw);
-#else
-        const u64 next = raw;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (host_dispatch) {
             const u64 stable = native_host_dispatch_stable_key(raw);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             const bool available =
                 native_host_dispatch_slow_aperture && native_host_dispatch_fallback;
             u8 bank = 0;
@@ -4854,30 +4623,11 @@ public:
                     native_host_dispatch_seen_keys ? native_host_dispatch_seen_key[0] : 0, stable);
             }
 #endif
-#else
-            const bool user = (mode & 0x1Eu) == 0x1Au; // protected, !VM86, CPL3
-            u8 bank = 0;
-            if (user)
-                for (; bank < native_host_dispatch_seen_keys; bank++)
-                    if (native_host_dispatch_seen_key[bank] == stable &&
-                        native_host_dispatch_seen_mode[bank] == mode)
-                        break;
-            const bool match = user && native_host_dispatch_context_aperture &&
-                bank < native_host_dispatch_seen_keys;
-            native_host_dispatch_active_bank = match ? bank : 0;
-            native_host_dispatch_aperture = match
-                ? static_cast<u8 *>(native_host_dispatch_context_aperture) +
-                      static_cast<u64>(bank) * NATIVE_HOST_DISPATCH_BANK_BYTES
-                : nullptr;
-#endif
         }
-#endif
         native_state_mask = next;
         if (!native_fpu_demoted.empty() && !(next & NSM_FPU_OK)) native_restore_fpu_demoted();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if defined(PC_CI_RUNTIME_PROFILES)
         if constexpr (hot_slow) note_aperture_profile();
-#endif
 #endif
     }
     void native_finish_host_mmu_bail();
@@ -4908,9 +4658,7 @@ private:
                (op >= 0x6C && op <= 0x6F);
     }
     [[nodiscard]] bool native_artifact_cell_is_string(void *artifact, u32 ci_cell) const;
-#if defined(PC_CI_ONE_WINDOW)
     [[nodiscard]] bool native_artifact_cell_writes(void *artifact, u32 ci_cell, u32 linear) const;
-#endif
     enum class promoted_site : u8 { write, memory, sse_exact, raw };
     void native_promote_checked_site(void *artifact, u32 cell, bool reads) {
         native_promote_site(artifact, cell, reads ? promoted_site::memory : promoted_site::write);
@@ -4952,10 +4700,8 @@ private:
     template<bool Published>
     decoded_block *native_chain_impl(decoded_block *block,
                                                          void *entry);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     decoded_block *native_published_chain(void *entry) requires(hot_slow);
     decoded_block *native_resume_chain(decoded_block *owner, void *entry) requires(hot_slow);
-#endif
     u32 native_exec_cell(decoded_cell *cell, u32 index, bool para = false);
     u32 stack_cache_linear_page{0xFFFF'FFFFu};
     const u8 *stack_cache_read_page{};
@@ -5140,9 +4886,7 @@ private:
         decoded_block &block, u32 mismatched_pages);
     [[nodiscard]] cached_block_current_result cached_block_current(
         decoded_block &block, u32 physical, u8 mode);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     [[nodiscard]] bool cached_dispatch_validate(decoded_block &block) requires(hot_slow);
-#endif
     [[gnu::always_inline, nodiscard]]
     decoded_block *follow_cached_direct_link();
     [[nodiscard]] u32 cached_block_cycles_before(const decoded_cell *cell) const;
@@ -5158,9 +4902,7 @@ private:
                                                u64 fallback_deadline);
     __attribute__((noinline)) void run_cached_ci(decoded_block &block, u32 first_index = 0,
                                                bool fresh_entry = false, bool sensitive = false);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     __attribute__((noinline)) void run_cached_tier(ci_dispatch_entry &entry);
-#endif
     [[nodiscard]] bool begin_instruction(bool check_interrupts, instruction_context &context,
                                          bool account_flags = true);
     [[nodiscard]] u32 finish_instruction(const instruction_context &context, decoded_cell *cell);
@@ -5539,7 +5281,7 @@ private:
         if constexpr (size > 1) note_read_span(linear, size);
 #endif
         if constexpr (AssumeA32) __builtin_assume(d.asize32);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
         if constexpr (!ForceChecked && (GuardedFlatPaged || GuardedEdPaged || AssumeHostMmu))
             return ci_fault::load<T, DynamicFaultCycles>(
                 this, executing_cell, host_mmu_raw_read_at(linear), fault_cycles);
@@ -5552,7 +5294,6 @@ private:
             return cached_read_slow<T, LinearStack>(seg, off, linear, single_page);
 #endif
         if (single_page) {
-#if defined(PC_CI_RAW_WINDOW)
             if constexpr (!ForceChecked)
                 if (const u8 *host = host_mmu_read_at(linear, size)) {
                     if constexpr (DynamicFaultCycles && ci_fault::raw_sites_available)
@@ -5560,23 +5301,7 @@ private:
                             this, executing_cell, host, fault_cycles);
                     else return load_direct<T>(host);
                 }
-#endif
-#if defined(PC_CI_RAW_ONLY)
             return cached_read_slow<T, LinearStack>(seg, off, linear, true);
-#else
-            if constexpr (GuardedFlatPaged || GuardedEdPaged) {
-                if (const u8 *host = software_mmu_at<true, true>(linear, size, false))
-                    return load_direct<T>(host);
-                return cached_read_slow<T, LinearStack>(seg, off, linear, true);
-            } else if (software_mmu_active()) {
-                if (const u8 *host = software_mmu_at(linear, size, false))
-                    return load_direct<T>(host);
-                return cached_read_slow<T, LinearStack>(seg, off, linear, true);
-            }
-            if constexpr (!ForceChecked)
-                if (const u8 *host = host_mmu_read_at(linear, size))
-                    return load_direct<T>(host);
-#endif
         }
         return cached_read_slow<T, LinearStack>(seg, off, linear, single_page);
 
@@ -5610,7 +5335,7 @@ private:
         }
         const u32 linear = GuardedFlatPaged || GuardedEdPaged || flat ? off : phys(seg, off);
         if constexpr (AssumeA32) __builtin_assume(d.asize32);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
         if constexpr (!ForceChecked && (GuardedFlatPaged || GuardedEdPaged || AssumeHostMmu)) {
             ci_fault::store<T, DynamicFaultCycles>(
                 this, executing_cell, host_mmu_raw_write_at(linear), value, fault_cycles);
@@ -5627,7 +5352,6 @@ private:
         }
 #endif
         if (single_page) {
-#if defined(PC_CI_RAW_WINDOW_WRITES)
             if constexpr (!ForceChecked)
                 if (u8 *host = host_mmu_write_at(linear, size)) {
                     if constexpr (ci_fault::raw_sites_available)
@@ -5639,42 +5363,8 @@ private:
                     }
                     return;
                 }
-#endif
-#if defined(PC_CI_RAW_ONLY)
             cached_write_slow<T, LinearStack>(seg, off, linear, true, value);
             return;
-#else
-            if constexpr (GuardedFlatPaged || GuardedEdPaged) {
-                u32 physical{};
-                if (u8 *host = software_mmu_at<true, true>(linear, size, true, &physical)) {
-                    store_direct(host, value);
-                    bump_code_page_span(physical, size);
-                    return;
-                }
-                cached_write_slow<T, LinearStack>(seg, off, linear, true, value);
-                return;
-            } else if (software_mmu_active()) {
-                u32 physical{};
-                if (u8 *host = software_mmu_at(linear, size, true, &physical)) {
-                    store_direct(host, value);
-                    bump_code_page_span(physical, size);
-                    return;
-                }
-                cached_write_slow<T, LinearStack>(seg, off, linear, true, value);
-                return;
-            }
-            if constexpr (!ForceChecked)
-                if (u8 *host = host_mmu_write_at(linear, size)) {
-                    if constexpr (ci_fault::raw_sites_available)
-                        ci_fault::store<T, DynamicFaultCycles>(
-                            this, executing_cell, host, value, fault_cycles);
-                    else {
-                        store_direct(host, value);
-                        bump_code_page_span(host_mmu_mapped_physical(linear), size);
-                    }
-                    return;
-                }
-#endif
         }
         cached_write_slow<T, LinearStack>(seg, off, linear, single_page, value);
 
@@ -5763,7 +5453,7 @@ private:
         access.seg = seg;
         access.off = off;
         const u32 linear = GuardedFlatPaged ? off : phys(seg, off);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
         if constexpr (!ForceChecked && (GuardedFlatPaged || AssumeHostMmu)) {
             access.ram = host_mmu_raw_write_at(linear);
             access.value = ci_fault::load_rmw<T>(this, executing_cell, access.ram);
@@ -5773,7 +5463,6 @@ private:
 #endif
         const bool single_page = one_page(linear, off, size);
         if (single_page) {
-#if defined(PC_CI_RAW_WINDOW_WRITES)
             if constexpr (!ForceChecked)
                 if (u8 *host = host_mmu_write_at(linear, size)) {
                     access.ram = host;
@@ -5786,40 +5475,7 @@ private:
                     }
                     return access;
                 }
-#endif
-#if defined(PC_CI_RAW_ONLY)
             return resolve_rmw_slow<T>(seg, off, linear, true);
-#else
-            if constexpr (GuardedFlatPaged) {
-                if (u8 *host = software_mmu_at<true, true>(linear, size, true,
-                                                      &access.physical)) {
-                    access.ram = host;
-                    access.value = load_direct<T>(host);
-                    return access;
-                }
-                return resolve_rmw_slow<T>(seg, off, linear, true);
-            } else if (software_mmu_active()) {
-                if (u8 *host =
-                        software_mmu_at(linear, size, true, &access.physical)) {
-                    access.ram = host;
-                    access.value = load_direct<T>(host);
-                    return access;
-                }
-                return resolve_rmw_slow<T>(seg, off, linear, true);
-            }
-            if constexpr (!ForceChecked)
-                if (u8 *host = host_mmu_write_at(linear, size)) {
-                    access.ram = host;
-                    if constexpr (ci_fault::raw_sites_available) {
-                        access.value = ci_fault::load_rmw<T>(this, executing_cell, host);
-                        access.raw = true;
-                    } else {
-                        access.value = load_direct<T>(host);
-                        access.physical = host_mmu_mapped_physical(linear);
-                    }
-                    return access;
-                }
-#endif
         }
         return resolve_rmw_slow<T>(seg, off, linear, single_page);
 
@@ -5859,7 +5515,7 @@ private:
         access.seg = seg;
         access.off = off;
         const u32 linear = GuardedFlatPaged ? off : phys(seg, off);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
         if constexpr (!ForceChecked && (GuardedFlatPaged || AssumeHostMmu)) {
             access.ram = host_mmu_raw_write_at(linear);
             (void)ci_fault::load_for_write<T>(this, executing_cell, access.ram);
@@ -5869,7 +5525,6 @@ private:
 #endif
         const bool single_page = one_page(linear, off, size);
         if (single_page) {
-#if defined(PC_CI_RAW_WINDOW_WRITES)
             if constexpr (!ForceChecked)
                 if (u8 *host = host_mmu_write_at(linear, size)) {
                     access.ram = host;
@@ -5879,34 +5534,7 @@ private:
                     } else access.physical = host_mmu_mapped_physical(linear);
                     return access;
                 }
-#endif
-#if defined(PC_CI_RAW_ONLY)
             return resolve_write_slow<T>(seg, off, linear, true);
-#else
-            if constexpr (GuardedFlatPaged) {
-                if (u8 *host = software_mmu_at<true, true>(linear, size, true,
-                                                            &access.physical)) {
-                    access.ram = host;
-                    return access;
-                }
-                return resolve_write_slow<T>(seg, off, linear, true);
-            } else if (software_mmu_active()) {
-                if (u8 *host = software_mmu_at(linear, size, true, &access.physical)) {
-                    access.ram = host;
-                    return access;
-                }
-                return resolve_write_slow<T>(seg, off, linear, true);
-            }
-            if constexpr (!ForceChecked)
-                if (u8 *host = host_mmu_write_at(linear, size)) {
-                    access.ram = host;
-                    if constexpr (ci_fault::raw_sites_available) {
-                        (void)ci_fault::load_for_write<T>(this, executing_cell, host);
-                        access.raw = true;
-                    } else access.physical = host_mmu_mapped_physical(linear);
-                    return access;
-                }
-#endif
         }
         return resolve_write_slow<T>(seg, off, linear, single_page);
     }
@@ -5916,7 +5544,7 @@ private:
 #if defined(PC_MEMORY_TIMING)
         return memory_timing_call(phys(access.seg, access.off), sizeof(T), true, [&]() -> void {
 #endif
-#if defined(__aarch64__) || (defined(PC_CI_RAW_ONLY) && X86_CI_RAW_SITES)
+#if defined(__aarch64__) || X86_CI_RAW_SITES
         if (access.raw) {
             ci_fault::store<T>(this, executing_cell, access.ram, value);
             return;
@@ -6182,18 +5810,10 @@ private:
         if (native_lockstep && bus_ptr == this)
             return read_physical<u8>(xlate(linear, false));
 #endif
-#if !defined(PC_CI_RAW_ONLY)
-        if (software_mmu_active()) {
-            if (const u8 *r = software_mmu_at(linear, 1, false)) return *r;
-        } else if (const u8 *r = host_mmu_read_at(linear, 1)) return *r;
-#else
         const prepared_host_access prepared = prepare_host_access(linear, 1, false);
         if (prepared.host) return *prepared.host;
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(linear, false);
         if (const u8 *r = ram_at(p, 1)) return *r;
         return call_out(read8, p);
@@ -6217,26 +5837,13 @@ private:
             return;
         }
 #endif
-#if !defined(PC_CI_RAW_ONLY)
-        u32 direct_physical{};
-        if (software_mmu_active()) {
-            if (u8 *r = software_mmu_at(linear, 1, true, &direct_physical)) {
-                *r = val;
-                bump_code_page_span(direct_physical, 1);
-                return;
-            }
-        }
-#else
         const prepared_host_access prepared = prepare_host_access(linear, 1, true);
         if (prepared.host) {
             *prepared.host = val;
             return;
         }
-#endif
         const u32 p =
-#if defined(PC_CI_RAW_ONLY)
             prepared.translated ? prepared.physical :
-#endif
             xlate(linear, true);
         note_code_write(p, 1);
         if (u8 *r = ram_at(p, 1)) { *r = val; return; }
@@ -6570,18 +6177,8 @@ private:
         note_read_span(lin, 2);
 #endif
         if (one_linear_page(lin, off, 2)) {
-#if defined(PC_CI_RAW_WINDOW)
             if (const u8 *r = stack_host_read_at(lin, 2))
                 return static_cast<u16>(r[0] | (r[1] << 8));
-#endif
-#if !defined(PC_CI_RAW_ONLY)
-            if (software_mmu_active()) {
-                if (const u8 *r = software_mmu_at(lin, 2, false))
-                    return static_cast<u16>(r[0] | (r[1] << 8));
-            } else if (const u8 *r = stack_host_read_at(lin, 2)) {
-                return static_cast<u16>(r[0] | (r[1] << 8));
-            }
-#endif
             const u32 p = xlate(lin, false);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (native_lockstep && bus_ptr == this) return read_physical<u16>(p);
@@ -6611,31 +6208,13 @@ private:
             fault_err(13, 0);
         const u32 lin = flat ? off : phys(SEG_SS, off);
         if (one_linear_page(lin, off, 2)) {
-#if defined(PC_CI_RAW_ONLY)
             const auto prepared = prepare_host_access(lin, 2, true);
             if (prepared.host) {
                 store_direct(prepared.host, val);
                 return;
             }
-#endif
-#if !defined(PC_CI_RAW_ONLY)
-            u32 direct_physical{};
-            if (software_mmu_active()) {
-                if (u8 *r = software_mmu_at(lin, 2, true, &direct_physical)) {
-                    store_direct(r, val);
-                    bump_code_page_span(direct_physical, 2);
-                    return;
-                }
-            } else if (u8 *r = stack_host_write_at(lin, 2)) {
-                store_direct(r, val);
-                bump_code_page_span(host_mmu_mapped_physical(lin), 2);
-                return;
-            }
-#endif
             const u32 p =
-#if defined(PC_CI_RAW_ONLY)
                 prepared.translated ? prepared.physical :
-#endif
                 xlate(lin, true);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (native_lockstep && bus_ptr == this) {
@@ -6677,21 +6256,9 @@ private:
         note_read_span(lin, 4);
 #endif
         if (one_linear_page(lin, off, 4)) {
-#if defined(PC_CI_RAW_WINDOW)
             if (const u8 *r = stack_host_read_at(lin, 4))
                 return r[0] | (r[1] << 8) | (r[2] << 16) |
                        (static_cast<u32>(r[3]) << 24);
-#endif
-#if !defined(PC_CI_RAW_ONLY)
-            if (software_mmu_active()) {
-                if (const u8 *r = software_mmu_at(lin, 4, false))
-                    return r[0] | (r[1] << 8) | (r[2] << 16) |
-                           (static_cast<u32>(r[3]) << 24);
-            } else if (const u8 *r = stack_host_read_at(lin, 4)) {
-                return r[0] | (r[1] << 8) | (r[2] << 16) |
-                       (static_cast<u32>(r[3]) << 24);
-            }
-#endif
             const u32 p = xlate(lin, false);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (native_lockstep && bus_ptr == this) return read_physical<u32>(p);
@@ -6722,31 +6289,13 @@ private:
             fault_err(13, 0);
         const u32 lin = flat ? off : phys(SEG_SS, off);
         if (one_linear_page(lin, off, 4)) {
-#if defined(PC_CI_RAW_ONLY)
             const auto prepared = prepare_host_access(lin, 4, true);
             if (prepared.host) {
                 store_direct(prepared.host, val);
                 return;
             }
-#endif
-#if !defined(PC_CI_RAW_ONLY)
-            u32 direct_physical{};
-            if (software_mmu_active()) {
-                if (u8 *r = software_mmu_at(lin, 4, true, &direct_physical)) {
-                    store_direct(r, val);
-                    bump_code_page_span(direct_physical, 4);
-                    return;
-                }
-            } else if (u8 *r = stack_host_write_at(lin, 4)) {
-                store_direct(r, val);
-                bump_code_page_span(host_mmu_mapped_physical(lin), 4);
-                return;
-            }
-#endif
             const u32 p =
-#if defined(PC_CI_RAW_ONLY)
                 prepared.translated ? prepared.physical :
-#endif
                 xlate(lin, true);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (native_lockstep && bus_ptr == this) {

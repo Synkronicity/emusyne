@@ -1,10 +1,10 @@
-#ifndef EMUSYNE_X86_HOST_MMU_RUNS_H
-#define EMUSYNE_X86_HOST_MMU_RUNS_H
+#ifndef EMUSYNE_HOST_MEMORY_RUNS_H
+#define EMUSYNE_HOST_MEMORY_RUNS_H
 
 #include <cstddef>
 #include <cstdint>
 
-namespace X86::host_mmu::detail {
+namespace host_memory {
 
 template<class Sink>
 void protection_runs(const uint32_t *pages, size_t count, const uint8_t *flags, Sink sink,

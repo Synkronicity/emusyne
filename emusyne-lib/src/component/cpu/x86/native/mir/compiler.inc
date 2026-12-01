@@ -367,7 +367,6 @@
     static u8 supported_cfg_cells(u32 count, CellAt cell_at, u8 mode,
                                   bool fault_site_meta, bool x87_enabled, bool x87_fast,
                                   bool supervisor_memory) {
-#if (defined(__aarch64__) && X86_JIT_GPR_PIN_CALLER && X86_JIT_FLAG_NZCV) || defined(EMUSYNE_X64_PARA)
             u8 families = CFG_INTEGER;
             for (u32 n = 0; n < count; ++n) {
                 const auto &c = cell_at(n);
@@ -447,9 +446,6 @@
             }
             if ((families & (CFG_MMX | CFG_X87)) == (CFG_MMX | CFG_X87)) return 0;
             return families;
-#else
-            return 0;
-#endif
     }
 
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
@@ -616,12 +612,10 @@
             case XI_ARITH_M64: f.set(0, true, true); break;
             case XI_FSQRT: case XI_FRNDINT: f.set(0, true, false); break;
             case XI_FSTP32: case XI_FSTP64: case XI_FISTP32: case XI_FISTP64: f.pop(); break;
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
             case XI_FCOMPP: f.pop(); f.pop(); break;
             case XI_CMP_REG: case XI_CMP_M32: case XI_CMP_M64:
                 if (((c.modrm >> 3) & 7) == X87::OP_cmpp) f.pop();
                 break;
-#endif
             case XI_FST32: case XI_FST64: case XI_FIST32: case XI_FCHS: case XI_FABS: break;
             default: return {};
         }
@@ -938,11 +932,6 @@
         snprintf(pn, sizeof pn, "x86px3_%d", s);
         MIR_item_t p_x3 = MIR_new_proto(mc, pn, 1, &rt, 4, MIR_T_P, "c", MIR_T_I64, "a",
                                         MIR_T_I64, "b", MIR_T_I64, "v");
-        snprintf(pn, sizeof pn, "x86pxs_%d", s);
-        MIR_item_t p_xspill = MIR_new_proto(
-            mc, pn, 1, &rt, 10, MIR_T_P, "c", MIR_T_I64, "mask", MIR_T_I64, "b0",
-            MIR_T_I64, "b1", MIR_T_I64, "b2", MIR_T_I64, "b3", MIR_T_I64, "b4",
-            MIR_T_I64, "b5", MIR_T_I64, "b6", MIR_T_I64, "b7");
         MIR_item_t fi = MIR_new_func(mc, nm, 0, nullptr, 0);
         ectx::fresh_temps();
         MIR_func_t fn = fi->u.func;
@@ -962,9 +951,7 @@
         }
 #endif
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         fn->machine_code_prefix_p = true;
-#endif
         machine_marker_sink marker_sink{nb
 #if defined(PC_CI_RUNTIME_PROFILES)
             , st->profile_map ? &nb->profile_markers : nullptr
@@ -1022,7 +1009,6 @@
         e.x87_double = nb->fp_variant == FPV_64;
         e.x87_wide_compile_unknown = nb->fp_variant == FPV_32_WIDE;
         e.x87_float_bank = st->x87precision == X87::core::NATIVE_FP32;
-        e.x87_bulk_spill = st->x87bulkspill;
         e.x87_note_mode = st->x87notemode;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         e.lockstep_block = st->diagnostics.replay.enabled &&
@@ -1034,7 +1020,6 @@
         e.p_c1 = p_c1;
         e.p_r0 = p_r0;
         e.p_x3 = p_x3;
-        e.p_xspill = p_xspill;
         e.cpu = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gcpu", X86_JIT_HR_CPU);
 #if X86_JIT_X64_PIN
         e.gret = MIR_new_func_reg(mc, fn, MIR_T_I64, "gret");
@@ -1044,23 +1029,17 @@
 #if X86_JIT_PC_RESIDENT
         e.gpc = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gpc", X86_JIT_HR_PC);
 #endif
-#if X86_JIT_X64_PIN || (X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER)
+#if X86_JIT_X64_PIN
         e.gmask = MIR_new_func_reg(mc, fn, MIR_T_I64, "gmask");
 #else
         e.gmask = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gmask", X86_JIT_HR_MASK);
 #endif
-#if X86_JIT_SHARED_BOUNDARY
-#if !X86_JIT_GPR_PIN || X86_JIT_GPR_PIN_CALLER
 #if X86_JIT_X64_PIN
         e.gsource = MIR_new_func_reg(mc, fn, MIR_T_I64, "gsource");
 #else
         e.gsource = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gsource", X86_JIT_HR_SOURCE);
 #endif
         e.gentry = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gentry", X86_JIT_HR_ENTRY);
-#endif
-#else
-        e.gnext = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gnext", X86_JIT_HR_NEXT);
-#endif
         const auto NR = [&](const char *n2) { return MIR_new_func_reg(mc, fn, MIR_T_I64, n2); };
         e.veip = NR("veip");
         if (nb->region) {
@@ -1155,12 +1134,6 @@
         e.raw_read_base = NR("raw_read_base");
         e.raw_write_base = NR("raw_write_base");
 #endif
-        for (u32 n = 0; n < 8; n++) {
-            char rn[8];
-            snprintf(rn, sizeof rn, "xb%u", n);
-            e.xbits[n] = NR(rn);
-        }
-#if X86_JIT_GPR_PIN
         static constexpr const char *ghr[8] = {
             X86_JIT_HR_G0, X86_JIT_HR_G1, X86_JIT_HR_G2, X86_JIT_HR_G3,
             X86_JIT_HR_G4, X86_JIT_HR_G5, X86_JIT_HR_G6, X86_JIT_HR_G7
@@ -1171,10 +1144,6 @@
             e.greg[n] = MIR_new_global_func_reg(mc, fn, MIR_T_I64, rn, ghr[n]);
             e.gload[n] = true;
         }
-#elif X86_JIT_REGPIN_COUNT
-        e.greg[0] = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gg0", X86_JIT_HR_G0);
-        e.gload[0] = true;
-#endif
         for (u32 n = X86_JIT_REGPIN_COUNT; n < 8; n++) {
             char rn[8];
             snprintf(rn, sizeof rn, "g%u", n);
@@ -1184,11 +1153,7 @@
 #if defined(__aarch64__)
         static constexpr const char *flag_hr[6] = {
             "r6", "r12", "r13", "r14", "r16",
-#if X86_JIT_GPR_PIN_CALLER
             X86_JIT_HR_FLAG5
-#else
-            "r17"
-#endif
         };
 #endif
         for (u32 n = 0; n < 6; n++) {
@@ -1209,7 +1174,6 @@
         e.fpack_tmp = NR("fpacktmp");
         e.fparity_tmp = NR("fparitytmp");
         e.pstate_branch_tmp = NR("pstate_branch_tmp");
-        e.pstate_compare_tmp = NR("pstate_compare_tmp");
         e.pstate_save_tmp = NR("pstate_save_tmp");
         e.fcarry_tmp = NR("fcarry_tmp");
         e.faux_tmp = NR("faux_tmp");
@@ -1253,11 +1217,6 @@
         e.xmeta_other = NR("xmeta_other");
         e.xmeta_tmp = NR("xmeta_tmp");
         e.x87_compare_ah = NR("x87_compare_ah");
-        e.x87_spill_fn = e.x87_bulk_spill
-            ? (e.x87_double ? reinterpret_cast<const void *>(&h_x87_spill_all64)
-                            : reinterpret_cast<const void *>(&h_x87_spill_all32))
-            : (e.x87_double ? reinterpret_cast<const void *>(&h_x87_spill64)
-                            : reinterpret_cast<const void *>(&h_x87_spill32));
         const u64 fp_req = nb->fp_variant == FPV_ANY ? 0 : x87_precision_req(st, nb->fp_variant);
         if (st->x87fast && st->x87inline &&
             nb->snap_x87mode == 2 && fp_req &&
@@ -1285,11 +1244,9 @@
         e.e2(MIR_MOV, e.r(e.gret), e.m(MIR_T_I64, 0, e.t0));
         e.e2(MIR_MOV, e.r(e.gmask), e.m(MIR_T_I64, L.nsm, e.cpu));
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         MIR_label_t Lvolatile_entry = e.lab();
         MIR_label_t Lvolatile_fail = e.lab();
         e.place(Lvolatile_entry);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         e.profile_mark(PM_BLOCK_ENTRY);
 #endif
@@ -1315,9 +1272,6 @@
             e.e2(MIR_MOV, e.m(MIR_T_I64, family * sizeof(u64), e.t0), e.r(e.t1));
             e.place(skip);
         }
-#endif
-#if !X86_JIT_SHARED_BOUNDARY
-        e.e2(MIR_MOV, e.r(e.gnext), e.r(e.gret));
 #endif
 #if defined(PC_CI_NATIVE_RAW_BLOCK_BASE)
         if (e.raw_read)
@@ -1443,10 +1397,8 @@
                         kind == XI_ARITH_M32 || kind == XI_ARITH_M64 || kind == XI_ARITH_I32 ||
                         kind == XI_FST32 || kind == XI_FST64 || kind == XI_FIST32 ||
                         (kind == XI_ARITH_STI && cell.opcode == 0xDC);
-#if defined(PC_CI_NATIVE_X87_COMPARE_INLINE)
                     preserves_top |= (kind == XI_CMP_REG || kind == XI_CMP_M32 || kind == XI_CMP_M64) &&
                         ((cell.modrm >> 3) & 7) == X87::OP_cmp;
-#endif
                     fixed_top &= preserves_top;
                     referenced |= static_cast<u8>(cell.ea.is_reg ? 1u | (1u << (cell.modrm & 7)) : 1u);
                 }
@@ -1459,7 +1411,7 @@
                         mc, pn, 1, &rt, args.size(), args.data());
                     snprintf(pn, sizeof pn, "x86xpub_%d", s);
                     e.region_x87_publisher = MIR_new_forward(mc, pn);
-#if X86_JIT_GPR_PIN_CALLER && !X86_JIT_X64_PIN
+#if !X86_JIT_X64_PIN
                     for (u32 n = 0; n < 6 && n < PC_CI_NATIVE_GPR_PIN_CALLER_COUNT; ++n) {
                         snprintf(pn, sizeof pn, "xpub_g%u", n);
                         e.region_x87_call_gpr[n] = NR(pn);
@@ -1534,18 +1486,7 @@
             if (e.self_write_check_pending) {
                 e.e2(MIR_MOV, e.r(e.t0),
                      e.m(MIR_T_U8, e.L->checked_self_invalidated, e.cpu));
-#if !(defined(__aarch64__) && X86_JIT_GPR_PIN) && !defined(EMUSYNE_X64_PARA)
-                e.e2(MIR_MOV, e.r(e.t1), e.i(UINT32_MAX));
-                for (u32 n = 0; n < 2; n++)
-                    e.e2(MIR_MOV,
-                         e.m(MIR_T_U32, e.L->checked_source_start[n], e.cpu), e.r(e.t1));
                 e.e2(MIR_MOV, e.r(e.t1), e.i(0));
-                for (u32 n = 0; n < 2; n++)
-                    e.e2(MIR_MOV,
-                         e.m(MIR_T_U32, e.L->checked_source_end[n], e.cpu), e.r(e.t1));
-#else
-                e.e2(MIR_MOV, e.r(e.t1), e.i(0));
-#endif
                 e.e2(MIR_MOV,
                      e.m(MIR_T_U8, e.L->checked_self_invalidated, e.cpu), e.r(e.t1));
                 MIR_label_t Lchecked_continue = e.lab();
@@ -1690,19 +1631,14 @@
         }
         if (nb->mutates_mask)
             e.e2(MIR_MOV, e.r(e.gmask), e.m(MIR_T_I64, L.nsm, e.cpu));
-#if X86_JIT_SHARED_BOUNDARY
 #if defined(PC_CI_RUNTIME_PROFILES)
         e.profile_mark(PM_BLOCK_BOUNDARY);
 #endif
         MIR_label_t Lshared_return = e.lab();
-#if X86_JIT_SOURCE_BOUNDARY
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         const bool direct_source = !st->diagnostics.replay.enabled;
 #else
         constexpr bool direct_source = true;
-#endif
-#else
-        constexpr bool direct_source = false;
 #endif
         if (direct_source) {
             MIR_label_t Ldeadline_exit = e.lab(), Lcompleted_exit = e.lab();
@@ -1908,14 +1844,8 @@
                 e.place(Lnormal);
             }
         };
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        completed_source(e.t0);
-        e.e2(MIR_MOV, e.m(MIR_T_I64, L.boundary_source, e.cpu), e.r(e.t0));
-        e.e2(MIR_MOV, e.m(MIR_T_U32, L.boundary_entry, e.cpu), e.r(e.veip));
-#else
         completed_source(e.gsource);
         e.e2(MIR_MOV, e.r(e.gentry), e.r(e.veip));
-#endif
         e.jmp(Lshared_return);
         e.place(e.Lexit);
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -1924,62 +1854,13 @@
 #if X86_JIT_PC_RESIDENT
         e.e2(MIR_MOV, e.r(e.gpc), e.m(MIR_T_U32, L.eip, e.cpu));
 #endif
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        e.e2(MIR_MOV, e.r(e.t0), e.i(0));
-        e.e2(MIR_MOV, e.m(MIR_T_I64, L.boundary_source, e.cpu), e.r(e.t0));
-#else
         e.e2(MIR_MOV, e.r(e.gsource), e.i(0));
-#endif
         e.place(Lshared_return);
 #if X86_JIT_PC_RESIDENT
         { MIR_op_t op = e.r(e.gpc); e.put(MIR_new_insn_arr(e.mc, MIR_USE, 1, &op)); }
 #endif
         e.put(MIR_new_insn(mc, MIR_JRET, e.r(e.gret)));
         }
-#else
-#if defined(PC_CI_RUNTIME_PROFILES)
-        e.profile_mark(PM_BLOCK_BOUNDARY);
-#endif
-        {
-            e.store_boundary_cycles();
-            e.br(MIR_BGE, e.Lexit, e.r(e.gbudget), e.i(0));
-            e.e2(MIR_MOV, e.r(e.t4), e.m(MIR_T_U32, L.eip, e.cpu));
-            for (u32 slot = 0; slot < 2; slot++) {
-                MIR_label_t Ln = e.lab();
-                e.e2(MIR_MOV, e.r(e.t3),
-                     e.i(reinterpret_cast<i64>(&e.nb->edge_entry[slot])));
-                e.e2(MIR_MOV, e.r(e.t3), e.m(MIR_T_I64, 0, e.t3));
-                e.br(MIR_BEQ, Ln, e.r(e.t3), e.i(0));
-                e.e2(MIR_MOV, e.r(e.t2),
-                     e.i(reinterpret_cast<i64>(&e.nb->edge_eip[slot])));
-                e.e2(MIR_MOV, e.r(e.t2), e.m(MIR_T_U32, 0, e.t2));
-                e.e3(MIR_XOR, e.r(e.t2), e.r(e.t2), e.r(e.t4));
-                e.e2(MIR_MOV, e.r(e.t5), e.r(e.gmask));
-                e.e2(MIR_MOV, e.r(e.t0),
-                     e.i(reinterpret_cast<i64>(&e.nb->edge_req[slot])));
-                e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_I64, 0, e.t0));
-                e.e3(MIR_AND, e.r(e.t5), e.r(e.t5), e.r(e.t0));
-                e.e3(MIR_OR, e.r(e.t2), e.r(e.t2), e.r(e.t5));
-                e.e2(MIR_MOV, e.r(e.t5),
-                     e.i(reinterpret_cast<i64>(e.nb->owner_vp)));
-                e.e2(MIR_MOV, e.r(e.t5), e.m(MIR_T_U32, 0, e.t5));
-                e.e2(MIR_MOV, e.r(e.t0),
-                     e.i(reinterpret_cast<i64>(&e.nb->edge_vv[slot])));
-                e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_U32, 0, e.t0));
-                e.e3(MIR_XOR, e.r(e.t5), e.r(e.t5), e.r(e.t0));
-                e.e3(MIR_OR, e.r(e.t2), e.r(e.t2), e.r(e.t5));
-                e.br(MIR_BNE, Ln, e.r(e.t2), e.i(0));
-                e.e2(MIR_MOV, e.r(e.gnext), e.r(e.t3));
-                e.jmp(e.Lexit);
-                e.place(Ln);
-            }
-        }
-        e.place(e.Lexit);
-#if defined(PC_CI_RUNTIME_PROFILES)
-        e.profile_mark(PM_BLOCK_SIDE_EXIT);
-#endif
-        e.put(MIR_new_insn(mc, MIR_JRET, e.r(e.gnext)));
-#endif
         if (ci_exit.entry) {
             e.adopt_cfg_owner({});
             e.cfg_reachable = true;
@@ -1995,7 +1876,6 @@
         e.flush_cfg_trampolines();
         if (e.cs_pin_bit) e.req = (e.req & ~(C::NSM_CS4G | (C::NSM_FLAT0 << SEG_CS))) | e.cs_pin_bit;
         nb->required_mask = e.req;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         const u64 volatile_required = nb->required_mask & host_dispatch_volatile_mask;
         if (volatile_required) {
             e.place(Lvolatile_fail);
@@ -2051,22 +1931,13 @@
                  e.i(reinterpret_cast<i64>(&e.nb->host_dispatch_owner_cell.owner)));
             e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_I64, 0, e.t0));
             e.e2(MIR_MOV, e.m(MIR_T_I64, L.nbci, e.cpu), e.r(e.t0));
-#elif X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-            e.e2(MIR_MOV, e.r(e.t0),
-                 e.i(reinterpret_cast<i64>(&e.nb->host_dispatch_owner_cell)));
-            e.e2(MIR_MOV, e.m(MIR_T_I64, L.boundary_source, e.cpu), e.r(e.t0));
 #else
             e.e2(MIR_MOV, e.r(e.gsource),
                  e.i(reinterpret_cast<i64>(&e.nb->host_dispatch_owner_cell)));
 #endif
             e.e2(MIR_MOV, e.r(e.gret),
                  e.m(MIR_T_I64, L.host_dispatch_guard_handoff, e.cpu));
-#if X86_JIT_SHARED_BOUNDARY
             e.jmp(Lshared_return);
-#else
-            e.e2(MIR_MOV, e.r(e.gnext), e.r(e.gret));
-            e.jmp(e.Lexit);
-#endif
 
             MIR_insert_insn_before(
                 mc, fi, Lvolatile_entry,
@@ -2077,7 +1948,6 @@
                 MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lvolatile_fail),
                              e.r(e.t0), e.i(0)));
         }
-#endif
         native_ir::share_indexed_ci_exit_tails(mc, fi, e.Lexit, e.cpu, e.t0, L.bail1);
 #if defined(__aarch64__)
         native_ir::move_cold_arms_to_tail(mc, fi);
@@ -2136,7 +2006,6 @@
         }
 #endif
         MIR_link(mc, MIR_set_gen_interface, nullptr);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         auto *dispatch_owner = __atomic_load_n(
             &nb->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
         initialize_dispatch_prefix(
@@ -2150,9 +2019,6 @@
                 &C::cached_block_native_prefix_entry);
             nb->async_entry = nb->x64_flags_entry;
         }
-#endif
-#else
-        nb->async_entry = fi->addr;
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         const auto tc_mir = st->compile_stage_report ? std::chrono::steady_clock::now()

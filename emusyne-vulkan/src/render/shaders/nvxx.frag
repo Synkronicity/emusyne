@@ -69,15 +69,17 @@ layout(push_constant) uniform Push {
     vec2 surface_size;
     uint state_index;
     float depth_scale;
-    uint vertex_base, element_base;
+    uint vertex_base;
     float depth_bias, clip_min, clip_max, depth_factor;
     uint flags;
     float point_size, line_width;
     uint target_key;
 #ifdef NVXX_W_PLANE
     float eye_shift, convergence; // the vertex stage's
-    layout(offset = 72) vec2 viewport_size; // past the vertex stage's depth_rcp
+    layout(offset = 64) vec2 viewport_size; // past the vertex stage's depth_rcp
 #endif
+    layout(offset = 80) vec4 edges; // above 1x, the clip's edges (texture_stage)
+    float edge_half; // and half a sample at 1x
 } pc;
 
 layout(constant_id=0) const uint SPECIALIZED=0u;
@@ -103,6 +105,9 @@ layout(constant_id=36) const uint SPEC_STAGE_PROGRAM=0u;layout(constant_id=37) c
 layout(constant_id=38) const uint SPEC_DOT_MAPPING=0u;layout(constant_id=39) const uint SPEC_SHADOW_FUNC=0u;
 layout(constant_id=40) const uint SPEC_CLIP_PLANES=0u;layout(constant_id=41) const uint SPEC_KEY_MODES=0u;
 layout(constant_id=42) const uint SPEC_ALPHA_TEST=0u;layout(constant_id=43) const uint SPEC_WINDOW_MODE=0u;
+// Every pipeline's, for the renderer's life: above 1x, a clip's edges sampled as at 1x (texture_stage), where
+// NVxx_renderer::exact_edges asks for it. Left out, the code is not there to cost anything.
+layout(constant_id=44) const bool SPEC_EXACT_EDGES=false;
 #ifdef NVXX_TRIMMED
 #define FRAG_CONST const
 #define stage_program() SPEC_STAGE_PROGRAM

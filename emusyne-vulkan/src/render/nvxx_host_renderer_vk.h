@@ -43,6 +43,7 @@ struct NVxx_host_renderer {
     struct served_totals { u64 count{}, ns{}, max_ns{}; };
     std::array<served_totals, 8> served{};
     u64 flush_targets{}, flush_waiting{}, flush_not_newest{}, flush_overlaid_targets{}, flush_overlaid_textures{};
+    u64 zeta_stores{}, zeta_store_ns{};
 #if defined(NVXX_KEPT_VERTICES)
     struct raw_block {
         u64 id{}, stamp{}, flush{}, seen{}, rest_until{};
@@ -69,6 +70,8 @@ struct NVxx_host_renderer {
     std::atomic<bool> time_gpu{false};
     std::atomic<u64> vblanks{}, vblanks_behind{};
     bool precise_math{};
+    // Above 1x, a clip's edges sampled as at 1x (NVxx_renderer::set_exact_edges).
+    bool exact_edges{};
     // "Vertex copies on the GPU": vertex runs the CPU leaves alone stay in the renderer's ring.
     std::atomic<bool> gpu_vertex_copies{false};
     bool stereo{};
@@ -194,6 +197,14 @@ private:
         }
     };
     std::unordered_map<u32, zeta_buffer> zeta_buffers;
+    // Zetas outside compressed tiles that handed batches wrote, by zeta offset: their memory gets the NV2A's depths
+    // and stencils when the CPU or a GPU read reaches it (settle), as a target's gets its pixels.
+    struct pending_zeta {
+        u32 base{}, length{}, pitch{}, format{};
+        u64 job{};
+    };
+    std::unordered_map<u32, pending_zeta> pending_zetas;
+    void store_zetas(NVxx::core &gpu, u32 begin, u32 end);
     void resolve_sampled_targets(NVxx::core &gpu, NVxx::render_batch &batch);
     void settle_shared_memory(NVxx::core &gpu);
     bool settle_first_shared(NVxx::core &gpu, bool overlays);
@@ -235,7 +246,6 @@ private:
     inspect_textures inspect_library, inspect_replaced;
     u64 inspect_began{};
     u64 inspect_number{};
-    bool inspect_flipped{};
     void inspect_follow();
     struct inspect_brought {
         std::vector<NVxx_inspect_frame::texture> textures;

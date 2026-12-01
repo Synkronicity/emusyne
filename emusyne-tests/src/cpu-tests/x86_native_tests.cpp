@@ -43,8 +43,7 @@ static int unsetenv(const char *name) { return _putenv_s(name, ""); }
 #define X86_TEST_WINDOWS_PROCESS 0
 #endif
 
-#if (defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && !defined(_WIN32)) || \
-    (defined(__APPLE__) && defined(__aarch64__))
+#if !defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -71,7 +70,7 @@ static int unsetenv(const char *name) { return _putenv_s(name, ""); }
 #include "component/cpu/x86/x86_native_validator.h"
 #endif
 
-#if X86_TEST_WINDOWS_PROCESS && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_TEST_WINDOWS_PROCESS
 #include "windows_test_aperture.h"
 #endif
 
@@ -93,10 +92,10 @@ static int unsetenv(const char *name) { return _putenv_s(name, ""); }
 #else
 #define X86_TEST_EL1 0
 #endif
-#if X86_TEST_WINDOWS_PROCESS && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_TEST_WINDOWS_PROCESS
 using platform_test_aperture = windows_test_aperture;
 #define X86_TEST_PLATFORM_APERTURE 1
-#elif X86_TEST_EL1 && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#elif X86_TEST_EL1
 using platform_test_aperture = el1_test_memory::el1_test_aperture;
 #define X86_TEST_PLATFORM_APERTURE 1
 #else
@@ -393,7 +392,6 @@ template<variants V> struct x86_region_test_access {
         cpu.end_virtual_block();
         return ok;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     // The owner published at linear `eip` takes checked memory everywhere (a device or pending page's
     // bail promotes it so): its next body is built with every memory cell checked.
     static bool promote_published_owner(core<V> &cpu, u32 eip) {
@@ -406,7 +404,6 @@ template<variants V> struct x86_region_test_access {
         cpu.native_promote_checked_memory(owner->native);
         return true;
     }
-#endif
 #if defined(EMUSYNE_X64_PARA)
     static void *prepare_para_owner(core<V> &cpu) {
         cpu.begin_virtual_block();cpu.compile_pending_cached_block();
@@ -459,7 +456,6 @@ template<variants V> struct x86_region_test_access {
     }
 
     static bool promote_published_entry(core<V> &cpu, u32 eip, bool whole) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         auto **slots = static_cast<void **>(cpu.native_host_dispatch_aperture);
         void *entry = __atomic_load_n(&slots[eip], __ATOMIC_ACQUIRE);
         auto *owner = static_cast<typename core<V>::decoded_block *>(
@@ -468,9 +464,6 @@ template<variants V> struct x86_region_test_access {
         if (whole) cpu.native_promote_checked_memory(owner->native);
         else cpu.native_promote_checked_memory_site(*owner, 0);
         return true;
-#else
-        return false;
-#endif
     }
 
     static u32 source_version(core<V> &cpu, u32 physical) {
@@ -2116,7 +2109,7 @@ template<variants V> struct x86_region_test_access {
     }
 
     static bool signal_source_write(core<V> &cpu, u32 start) {
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
+#if defined(__aarch64__) || defined(EMUSYNE_X64_PARA)
         for (const auto &[key, owner] : cpu.persistent_current) {
             (void)key;
             if (owner->start_linear != start || !owner->native_live || !owner->native) continue;
@@ -2318,12 +2311,10 @@ template<variants V> struct x86_region_test_access {
             memory[address] ^= 0x3c;
             ok &= cpu.cached_block_revalidate_changed(block, 1) == core<V>::cached_block_hash_converged;
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         const u32 interior = block.source_page(1);
         cpu.code_page_state[interior] = 0;
         ok &= cpu.rearm_cached_block_sources(block);
         for (u32 n = 0; n < count; ++n) ok &= cpu.code_page_state[block.source_page(n)] == 1;
-#endif
         return ok;
     }
 
@@ -2433,7 +2424,6 @@ static constexpr u32 expected_retirement(u32 value) {
 
 static u32 skipped = 0;
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 // Standalone CPU tests deliberately do not construct a PC::core, but HOT/SLOW dispatch is a
 // machine-lifetime contract rather than a PC-device feature. Give every test CPU the same sparse
 // pointer-space shape as host_mmu: one physical-keyed HOT backing, one shared fallback page,
@@ -2980,7 +2970,6 @@ public:
         resets_++;
     }
 };
-#endif
 
 #if defined(__APPLE__) && defined(__aarch64__)
 static jmp_buf fault_anchor_jmp;
@@ -3113,7 +3102,6 @@ static void run_raw_fault_anchor_contract() {
 // F2IB must zero-extend, not sign-extend or numerically convert its single-precision argument.
 // JRET does not go through MIR's ordinary merged-return block. A validator/driver can have
 // independent successful and cold exits; every one must release its own frame before jumping.
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 struct validator_test_cpu {
     u8 *window{};
     u32 *physical{};
@@ -3449,9 +3437,6 @@ static void run_native_validator_contract() {
     }
     MIR_finish(mc);
 }
-#else
-static void run_native_validator_contract() { ++skipped; }
-#endif
 
 static void run_native_span_hash_contract() {
     const size_t page = static_cast<size_t>(getpagesize());
@@ -4189,7 +4174,7 @@ static void run_host_mmu_bail_rf_retry_contract() {
 // the abandoned landing; that transient must not survive the ucontext resume and contaminate an
 // unrelated later fault in the same linked burst.
 static void run_host_mmu_demand_resume_cycle_contract() {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     core<v80586> cpu{x86_test::execution};
     const u32 settled = cpu.native_test_demand_resume_cycle_settlement(1, 5, 71);
 
@@ -4220,11 +4205,9 @@ static X86::execution_config control_execution() {
 }
 
 struct machine {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     // Declared before cpu so it is destroyed after cpu. core::~core() resets every published
     // pointer while these reservations and callbacks are still alive.
     hot_slow_test_aperture dispatch{};
-#endif
     core<v80586> cpu;
     u8 *mem{};
     // RAM is known zero (a fresh block) and untouched since: reset_flat need not clear it again.
@@ -4361,7 +4344,6 @@ struct machine {
         plan.eax_value = 0x13579BDF;
         return true;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static void *publish_dispatch(void *ptr, u8 bank, u32 linear, u32 physical,
                                   void *entry, void *fallback, void *validation,
                                   u32 byte_span, u32 *owner_version, u8 *owner_rearm,
@@ -4393,7 +4375,6 @@ struct machine {
     static void reset_dispatch(void *ptr) {
         static_cast<machine *>(ptr)->dispatch.reset();
     }
-#endif
 
     static bool track_fetch_page(void *, u32, u32) { return true; }
 
@@ -4455,7 +4436,6 @@ struct machine {
         cpu.bus_access[0].in8 = &machine::in8;
         cpu.bus_access[0].out8 = &machine::out8;
         cpu.set_fast_ram(mem, MEM_SIZE);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         dispatch.attach(&cpu);
         cpu.host_dispatch_publish = &machine::publish_dispatch;
         cpu.host_dispatch_invalidate = &machine::invalidate_dispatch;
@@ -4466,7 +4446,6 @@ struct machine {
         cpu.host_mmu_set_dispatch_slow_aperture(dispatch.slow());
         cpu.host_mmu_set_dispatch_aperture(dispatch.hot());
         cpu.native_host_dispatch_backend_ready();
-#endif
     }
     ~machine() {
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -5091,7 +5070,7 @@ static void run_native_cfg_memory_contract(u32 memory_tier = 0) {
 // body whose writing cell is checked. Its service commits the store as the CI's retry does,
 // and the cell's self-write check leaves the owner right after it, like the CI.
 static void run_copied_code_write_contract() {
-#if defined(__APPLE__) && defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true;
     x86_test::execution.asynchronous = true;
@@ -5199,7 +5178,6 @@ static void run_copied_code_write_contract() {
 #endif
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 // Keys qualified into HOT banks. The first qualification gives every bank the sentinel key (~0,
 // which no capability word produces) and scans them all, so native_host_dispatch_seen_keys
 // counts banks, not keys.
@@ -5209,10 +5187,8 @@ template<class Cpu> static u32 claimed_hot_keys(const Cpu &cpu) {
         claimed += cpu.native_host_dispatch_seen_key[b] != ~0ull;
     return claimed;
 }
-#endif
 
 static void run_hot_slow_state_base_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     const bool saved_physical_blocks = x86_test::execution.physical_blocks;
     const auto restore_physical_blocks_config = [&] {
         x86_test::execution.physical_blocks = saved_physical_blocks;
@@ -5466,11 +5442,9 @@ static void run_hot_slow_state_base_contract() {
                static_cast<unsigned long long>(m.dispatch.invalidates()));
         failures++;
     }
-#endif
 }
 
 static void run_kernel_hot_state_base_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     for (u8 first_cpl : {u8{0}, u8{3}}) {
     const bool saved = x86_test::execution.physical_blocks;
     x86_test::execution.physical_blocks = true;
@@ -5528,7 +5502,6 @@ static void run_kernel_hot_state_base_contract() {
     checks++;
     if (!ok) { printf("FAIL exact kernel HOT view state selection first-CPL=%u\n",first_cpl); failures++; }
     }
-#endif
 }
 
 static bool run_to_sentinel(machine &m, u64 &master, u64 slice, machine &ref,
@@ -5539,14 +5512,9 @@ static bool run_to_sentinel(machine &m, u64 &master, u64 slice, machine &ref,
 // is invalidated before writes can proceed without further host faults, then validates its
 // own bytes and re-arms protection before its next published entry.
 static void run_fault_only_code_write_lifecycle_contract() {
-#if defined(PC_CI_RAW_WINDOW_WRITES) || defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     machine m;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     m.reset_flat(3, 1);
     m.enable_identity_host_mmu();
-#else
-    m.reset_flat(0, 1);
-#endif
     constexpr u32 physical = CODE;
     constexpr u32 physical_b = CODE + 0x80;
     constexpr u32 physical_c = CODE + 0x100;
@@ -5575,7 +5543,6 @@ static void run_fault_only_code_write_lifecycle_contract() {
     source_code_page(physical_b);
     source_code_page(physical_c);
     expect(m.cpu.host_mmu_physical_is_code(physical), "source page not protected");
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     auto **hot_slots = static_cast<void **>(m.dispatch.hot());
     void *const resolver = m.cpu.native_host_dispatch_fallback;
     void *const published_a = __atomic_load_n(&hot_slots[physical], __ATOMIC_ACQUIRE);
@@ -5596,7 +5563,6 @@ static void run_fault_only_code_write_lifecycle_contract() {
     source_code_page(physical);
     expect(__atomic_load_n(&hot_slots[physical], __ATOMIC_ACQUIRE) == published_a,
            "unchanged A did not validate to its retained entry");
-#endif
     // No owner is executing. Full release invalidates every retained publication
     // before a writable alias opens; a second release cannot repeat it.
     const u32 version_before_release =
@@ -5609,35 +5575,28 @@ static void run_fault_only_code_write_lifecycle_contract() {
            "release did not retire protection and generation");
     expect(!m.cpu.host_mmu_release_inactive_code_page(physical),
            "released page accepted a second release");
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     expect(__atomic_load_n(&hot_slots[physical], __ATOMIC_ACQUIRE) != published_a &&
            __atomic_load_n(&hot_slots[physical_b], __ATOMIC_ACQUIRE) != published_b &&
            __atomic_load_n(&hot_slots[physical_c], __ATOMIC_ACQUIRE) != published_c,
            "full release exposed a retained direct entry");
-#endif
     // A later untrapped write to C's bytes must not be accepted merely because B
     // re-arms the common page. Restore C before demanding its own validator.
     m.mem[physical_c] = 0x90;
     source_code_page(physical_b);
     expect(m.cpu.host_mmu_physical_is_code(physical), "B demand did not re-arm page");
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     expect(__atomic_load_n(&hot_slots[physical_b], __ATOMIC_ACQUIRE) == published_b,
            "unchanged B did not restore its retained entry");
     expect(__atomic_load_n(&hot_slots[physical_c], __ATOMIC_ACQUIRE) != published_c,
            "B demand exposed changed C bytes");
-#endif
     m.mem[physical_c] = 0xEB;
     source_code_page(physical_c);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     expect(__atomic_load_n(&hot_slots[physical_c], __ATOMIC_ACQUIRE) == published_c,
            "restored C did not validate to its retained entry");
-#endif
     const auto policy = X86::x86_region_test_access<v80586>::fault_only_code_commit_policy(
         m.cpu, m.mem, physical, physical_b);
     expect(policy[0], "active owner source/off-source classification");
     expect(policy[1], "off-source exact byte commit or protection");
     expect(policy[2], "source exact byte commit or protection");
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     expect(__atomic_load_n(&hot_slots[physical], __ATOMIC_ACQUIRE) != published_a &&
            __atomic_load_n(&hot_slots[physical_b], __ATOMIC_ACQUIRE) != published_b &&
            __atomic_load_n(&hot_slots[physical_c], __ATOMIC_ACQUIRE) == published_c,
@@ -5660,8 +5619,6 @@ static void run_fault_only_code_write_lifecycle_contract() {
     expect(!m.cpu.host_mmu_rearm_code_pages(UINT32_MAX), "invalid first page accepted");
     expect(!m.cpu.host_mmu_rearm_code_pages(page, 1u << 20),
            "invalid second page accepted");
-#endif
-#endif
 }
 
 // A guest callback may assert RESET from a generic C-call inside a native block. An immediate
@@ -6221,10 +6178,8 @@ static void arm_resident_exceptions() {
 
 template<variants V>
 struct simd_core_bench {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     // Keep the aperture alive until after core::~core() retracts its publications.
     hot_slow_test_aperture dispatch{};
-#endif
 #if defined(X86_TEST_WHP)
     alignas(4096) u8 fpu_guard[4096]{};
 #endif
@@ -6247,7 +6202,6 @@ struct simd_core_bench {
     static u8 in8(void *, u16) { return 0xFF; }
     static void out8(void *, u16, u8) {}
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static void *publish_dispatch(void *ptr, u8 bank, u32 linear, u32 physical,
                                   void *entry, void *fallback, void *validation,
                                   u32 byte_span, u32 *owner_version, u8 *owner_rearm,
@@ -6279,7 +6233,6 @@ struct simd_core_bench {
     static void reset_dispatch(void *ptr) {
         static_cast<simd_core_bench *>(ptr)->dispatch.reset();
     }
-#endif
     static bool track_fetch_page(void *, u32, u32) { return true; }
     // As machine::map_identity_host_page.
     static bool map_host_page(void *ptr, u32 linear, u32 physical, bool write) {
@@ -6312,7 +6265,6 @@ struct simd_core_bench {
         cpu.bus_access[0].in8 = &simd_core_bench::in8;
         cpu.bus_access[0].out8 = &simd_core_bench::out8;
         cpu.host_mmu_track_page_table = &simd_core_bench::track_fetch_page;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         // A CPU without a native tier links its blocks directly: it has no aperture to wire.
         if constexpr(core<V>::hot_slow) {
             dispatch.attach(&cpu);
@@ -6326,10 +6278,9 @@ struct simd_core_bench {
             cpu.host_mmu_set_dispatch_aperture(dispatch.hot());
             cpu.native_host_dispatch_backend_ready();
         }
-#endif
     }
     ~simd_core_bench() { if (!projected_mem) page_aligned_ram::release(mem); }
-#if defined(_WIN32) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && defined(PC_CI_SUPERVISOR_WINDOWS)
+#if defined(_WIN32) && defined(PC_CI_SUPERVISOR_WINDOWS)
     // CPL0 and real-mode code gets raw windows only through the host MMU's supervisor
     // projections. Call after prime(): guest RAM moves into a projected section.
 #if X86_TEST_EL1
@@ -7391,13 +7342,9 @@ static void run_native_cfg_x87_memory_contract() {
         ok &= gprs(jit.cpu.regs) == gprs(ci.cpu.regs);
         const bool native_memory = !(op.op == 0xD9 && (op.sub == 2 || op.sub == 3) &&
                                      precision == X87::core::NATIVE_FP64);
-#if defined(PC_CI_ONE_WINDOW)
         // A code page's off-source word takes the resolve's old-value store, then the commit. A narrow
         // value to m32 has no resolve: its one store is the commit.
         const u32 offsource_stores = native_memory && (wide || op.op != 0xD9) ? 2u : 1u;
-#else
-        const u32 offsource_stores = 1u;
-#endif
         if (fault && native_memory)
             ok &= native.faults == (mode == 13 ? offsource_stores : mode == 12 ? 2u : mode >= 9 ? 1u : mode == 3 ? 3u : 2u);
         if (mode >= 12) {
@@ -7771,7 +7718,7 @@ static void run_slow_mode_ci_contract() {
 }
 
 static void run_promotion_aperture_contract() {
-#if defined(EMUSYNE_X64_PARA) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(EMUSYNE_X64_PARA)
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true; x86_test::execution.hot_threshold = 0;
     x86_test::execution.asynchronous = false;
@@ -7910,7 +7857,6 @@ static void run_jump_deadline_contract() {
         }
         // Retract only the target page's aperture publication, retaining its decoded/native
         // owner. A missing publication must still honor the source deadline.
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         m.dispatch.invalidate(1);
         m.cpu.regs.EIP = 0x120;
         m.cpu.regs.EAX = 0;
@@ -7955,7 +7901,6 @@ static void run_jump_deadline_contract() {
         }
         m.cpu.segd[SEG_CS] = saved_cs;
         m.cpu.native_mask_refresh();
-#endif
         // Exact source displacement invalidation must never retain an old target.
         const u32 displacement = 0x120 - 0x100 - 5;
         memcpy(m.mem + 0x101, &displacement, 4);
@@ -7986,7 +7931,6 @@ static void run_jump_deadline_contract() {
 }
 
 static void run_rearm_byte_validation_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     for (bool native : {false, true}) {
         x86_test::execution.native = native;
         p2_mmx_bench m;
@@ -7999,9 +7943,6 @@ static void run_rearm_byte_validation_contract() {
             printf("FAIL rearm-byte-validation native=%u\n", native);
         }
     }
-#else
-    ++skipped;
-#endif
 }
 
 static void run_p2_rep_prefix_clock_contract() {
@@ -12388,7 +12329,6 @@ static void run_scenario(const scenario &sc, u8 pl) {
             }
         }
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     // This broad scenario can legitimately avoid the indexed guard seam: admission and the
     // native-wide artifact may consume the non-finite operation without a narrow-result bail.
     // If a resume does occur, however, losing its owner is always a lifecycle failure. Dedicated
@@ -12404,7 +12344,6 @@ static void run_scenario(const scenario &sc, u8 pl) {
             failures++;
         }
     }
-#endif
 }
 
 // End marker every scenario shares: mov byte [SENTINEL], 0xDE ; jmp $
@@ -14112,23 +14051,12 @@ static void run_x87_native_fp32_cached_leaf_case(x87_cached_leaf_mode mode) {
         failures++;
     }
     const u32 expected_guard = mode == x87_cached_leaf_mode::checked ? 0
-#if defined(PC_CI_RAW_ONLY)
                                : mode == x87_cached_leaf_mode::flat_guarded ? 1 : 2;
-#else
-                               // Without RAW_ONLY, flat accesses intentionally retain the
-                               // checked software-DTLB leaf; the ED specialization is shared by
-                               // both memory families and remains independently guarded.
-                               : mode == x87_cached_leaf_mode::flat_guarded ? 0 : 2;
-#endif
     checks++;
     // Observe both construction and the one-time HOT publication qualification.
     // The checked fixture cannot publish a raw HOT owner and has only the first.
     const u64 expected_selections = 5 *
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         (mode == x87_cached_leaf_mode::checked ? 1u : 2u);
-#else
-        1u;
-#endif
     if (guard_cells[expected_guard] != expected_selections ||
         guard_cells[(expected_guard + 1) % 3] || guard_cells[(expected_guard + 2) % 3]) {
         printf("x86-native: native-FP32 %s selected wrong x87 memory guards: %llu/%llu/%llu\n",
@@ -14175,7 +14103,6 @@ static void run_x87_native_fp32_cached_leaf_contract() {
 // that shape, but the lower limit remains an architectural runtime check on every push. Exercise
 // every first-rung PUSH/CALL writer family, including FF memory sources whose policy must remain
 // independent from SS, and make the first store straddle a page to retain the cold atomic path.
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES)
 static void configure_cached_ed_stack(machine &m, u32 limit) {
     auto &ss = m.cpu.segd[SEG_SS];
     ss.base = 0;
@@ -14340,11 +14267,7 @@ static void run_cached_ed_stack_semantics() {
     // CALL/PUSH [DS:...] also need a non-flat source, so their whole leaf is
     // checked. Each is selected at construction and again for HOT publication.
     constexpr u64 binding_passes =
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         2;
-#else
-        1;
-#endif
     const std::array<u64, 3> expected_guards{2 * binding_passes, 0, 6 * binding_passes};
     if (stack_guards != expected_guards) {
         printf("x86-native: cached ED stack selected wrong writer guards: %llu/%llu/%llu\n",
@@ -14434,11 +14357,7 @@ static void run_cached_ed_stack_lower_bound_fault() {
     }
     checks++;
     constexpr u64 expected_selections =
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         2; // construction plus one-time HOT qualification; no reselection on reuse
-#else
-        1;
-#endif
     if (stack_guards[0] || stack_guards[1] || stack_guards[2] != expected_selections) {
         printf("x86-native: cached ED stack fault selected wrong writer guards: %llu/%llu/%llu\n",
                static_cast<unsigned long long>(stack_guards[0]),
@@ -14532,11 +14451,7 @@ static void run_cached_ed_stack_order_and_straddle_faults() {
         }
         checks++;
         constexpr u64 expected_selections =
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             2; // construction plus one-time HOT qualification
-#else
-            1;
-#endif
         // A non-flat DS source selects the fully checked leaf; a register
         // PUSH can use the expand-down stack leaf.
         std::array<u64, 3> expected_guards{};
@@ -14557,9 +14472,6 @@ static void run_cached_ed_stack_contract() {
     run_cached_ed_stack_lower_bound_fault();
     run_cached_ed_stack_order_and_straddle_faults();
 }
-#else
-static void run_cached_ed_stack_contract() {}
-#endif
 
 // ---- live x87-mode transition -----------------------------------------------------------------
 // Inline artifacts bake pure-double (mode 2) semantics. A live option transition to guarded-host
@@ -15362,8 +15274,7 @@ static void run_baseline_data_movement_contract(const char *family_prefix = null
                                                 bool bus = false, bool resume = false,
                                                 bool reflect = false, u32 stride = 1,
                                                 bool guarded = false, bool pending = false) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     // Every case must install and execute a copied baseline. A MIR replacement
     // would make a CI/native comparison pass while leaving this tier uncovered.
     struct test_case {
@@ -17738,8 +17649,7 @@ static void run_baseline_data_movement_contract(const char *family_prefix = null
 // then leaves; the fixture publishes no other owner to continue into.
 // `checked` and `bus` as in run_baseline_data_movement_contract.
 static void run_baseline_string_contract(bool checked = false, bool bus = false) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct string_case {
         std::string name;
         std::vector<u8> code;
@@ -17987,8 +17897,7 @@ static void run_baseline_string_contract(bool checked = false, bool bus = false)
 // ends the owner right after it.
 // `checked` and `bus` as in run_baseline_data_movement_contract.
 static void run_baseline_io_contract(bool checked = false, bool bus = false) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct io_case {
         std::string name;
         std::vector<u8> code;
@@ -18215,8 +18124,7 @@ static void run_baseline_io_contract(bool checked = false, bool bus = false) {
 // (including an a16 offset whose base bytes wrap), LGDT/LIDT at CPL0 and their #GP at CPL3,
 // RDTSC with CR4.TSD clear and set, CLTS, and INVD/WBINVD/CLTS above CPL0.
 static void run_baseline_system0f_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct system_case {
         std::string name;
         std::vector<u8> code;
@@ -18546,8 +18454,7 @@ static void run_baseline_system0f_contract() {
 // at CPL0 (delivered through the fixture's DPL0 gates) and CPL3 (#GP from the gate DPL, INT1
 // switching to the ring-0 stack).
 static void run_baseline_far_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct far_case {
         std::string name;
         std::vector<u8> code;
@@ -18709,8 +18616,7 @@ static void run_baseline_far_contract() {
 // expand-down ES and a 32-bit expand-down FS with bases, and a 16-bit expand-down SS.
 // `checked` and `bus` as in run_baseline_data_movement_contract.
 static void run_baseline_segmented_contract(bool checked = false, bool bus = false) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct shape {
         const char *name;
         u32 segment;
@@ -19083,8 +18989,7 @@ static void run_baseline_segmented_contract(bool checked = false, bool bus = fal
 // decoded under, branch targets beyond it (#GP before anything commits) and a successor
 // starting beyond it (#GP after the instruction, which the CI takes only below 64 KiB).
 static void run_baseline_cs16_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct code_shape {
         const char *name;
         u32 base, limit, eip;
@@ -19304,8 +19209,7 @@ static void run_baseline_cs16_contract() {
 // access beyond the limit at cell 2 fails MIR's segment check; the copied body raises the #GP
 // itself. Compared with the CI throughout.
 static void run_copied_continuation_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true;
     x86_test::execution.asynchronous = true;
@@ -19421,8 +19325,7 @@ static void run_copied_continuation_contract() {
 // next page, the same after STI (the deferred cell is its shadow successor), and one
 // straddling the boundary. Every run against the CI: state, stack and clocks.
 static void run_copied_deferred_fetch_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     struct shape { const char *name; u32 incs; bool sti; };
     const shape shapes[]{{"next-page", 16, false}, {"shadow", 15, true}, {"straddle", 14, false}};
@@ -19509,8 +19412,7 @@ static void run_copied_deferred_fetch_contract() {
 // Each case leaves a MIR block for a target at or above 2 GiB, mapped back onto low RAM, and
 // must dispatch there, as the CI does; a sign-extended x20 indexes 32 GiB outside the aperture.
 static void run_high_eip_dispatch_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     constexpr u32 target_physical = 0x5000;
     constexpr u32 kernel = 0xC0000000u + target_physical;
@@ -19601,8 +19503,7 @@ static void run_high_eip_dispatch_contract() {
 // high through an ES based at 40000000, which wraps them onto low RAM this harness can reach
 // (DS stays flat for the sentinel and the harness's exception handler).
 static void run_limited_cs_override_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     constexpr u32 kernel = 0xC0000000u;
     constexpr u32 code_physical = 0x5000, pointer_physical = 0x13EEC, record_physical = 0x6000;
@@ -19712,8 +19613,7 @@ static void run_limited_cs_override_contract() {
 // status and control, every physical register's 80-bit value and the wide/MMX masks, the note
 // records, memory, GPRs, EIP and both clocks.
 static void run_baseline_x87_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80586>;
     struct x87_case {
         std::string name;
@@ -20377,8 +20277,7 @@ static void run_baseline_x87_contract() {
 // special-value arm and then its exact arm, reached through links relocated into an island, and
 // the shared thunk run. Raw and checked memory, against the CI.
 static void run_copied_cold_island_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80586>;
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true;
@@ -20461,8 +20360,7 @@ static void run_copied_cold_island_contract() {
 // reached both from a run and from after an MMX cell; a self-loop; and landings at an x87 cell
 // inside a run (native_copied_continuation).
 static void run_baseline_x87_run_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     constexpr u32 data = 0x4000;
     struct program {
@@ -20797,8 +20695,7 @@ static void run_baseline_x87_run_contract() {
 // stack, rounding and PC24. Every case runs its copied cell; the model says which take the
 // exact arm. FLD and FST ST(i) clear C1 as the SDM specifies, where the CI leaves it.
 static void run_baseline_x87_register_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80586>;
     enum kind_t : u8 { K_ARITH, K_FXCH, K_FLD, K_FST, K_FCHS, K_FABS, K_FSQRT, K_FFREE,
                        K_FCOM, K_FUCOM, K_FLDC, K_FRNDINT, K_FTST, K_FXAM, K_FSTACK,
@@ -21206,8 +21103,7 @@ static void run_baseline_x87_register_contract() {
 // (environments, FSAVE images, BCD, integers). Compared: the complete fpu image, notes, the
 // operand area, GPRs, EIP, stack, dispatch mask and clocks.
 static void run_baseline_x87_helper_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80586>;
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true;
@@ -21309,8 +21205,7 @@ static void run_baseline_x87_helper_contract() {
 // one; seeded MMX/XMM registers and a 512-byte aligned operand area. Compared: XMM, MXCSR,
 // the x87/MMX image, the operand area, GPRs, EFLAGS, EIP, dispatch mask and clocks.
 static void run_baseline_simd_helper_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true;
@@ -21436,8 +21331,7 @@ static void run_baseline_simd_helper_contract() {
 // holding MXCSR.RC, a NaN/infinity/denormal input, or a result not normal from 2^-125 up
 // (an exact zero aside); CVTPI2PS an inexact lane with PE unmasked.
 static void run_baseline_simd_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     x86_test::execution.native = true;
@@ -22136,8 +22030,7 @@ static void run_baseline_simd_contract() {
 // a run; a loop; and landings inside a run (native_copied_continuation installs MXCSR.RC for the
 // cells it enters, and refuses with CR0.TS set).
 static void run_baseline_simd_run_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     constexpr u32 data = 0x4000;
     // xmm1 = A, xmm2 = B = [esi] (inexact products and sums), xmm5 = 1.0, xmm6 exact values.
@@ -22380,8 +22273,7 @@ static void run_stencil_constant32_contract() {
 // follow; a CFG block whose layout predecessor left host NZCV but which is entered from a
 // block that did not; and a landing at a host-NZCV jcc, which is refused.
 static void run_baseline_host_flags_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     constexpr u32 data = 0x4000;
     // [esi + 8k] = pair k, as EAX and EBX.
@@ -22571,8 +22463,7 @@ static void run_baseline_host_flags_contract() {
 // over values (NaNs, signaling NaNs where the bank keeps them, infinities, signed zeros), empty
 // and MMX operands, wide slots and an unmasked IE. A model says which take the exact arm.
 static void run_baseline_x87_p6_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     const u8 saved_precision = X87::core::default_native_precision;
@@ -23691,8 +23582,7 @@ static void run_native_sse_v128_contract() {
 // copied tier and MIR; each data vector sits between distinctive neighbours so a lane read from
 // the wrong slot shows in the result.
 static void run_xbox_d3d_constant_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     access::cfg_force_linear = true;
@@ -23791,8 +23681,7 @@ static void run_xbox_d3d_constant_contract() {
 // run unchanged after an FLD of the input, as a linear block and as a CFG region, under the CI, the
 // copied tier and MIR, over integral, fractional, negative, 2^31-and-beyond and tiny inputs.
 static void run_xbox_ftol2_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     const auto saved_linear = access::cfg_force_linear;
@@ -23976,8 +23865,7 @@ static void run_xbox_ftol2_contract() {
 // and as a CFG region, for EBP zero and not, PE set and clear. Both depths must be the CI's: 32
 // when EBP is zero, else 2.
 static void run_xbox_quad_depth_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     const auto saved_linear = access::cfg_force_linear;
@@ -24081,8 +23969,7 @@ static void run_xbox_quad_depth_contract() {
 // is the reference: forced FP32 keeps a wide result unrounded until an m32 store narrows it (arith),
 // so at PC 24 a tie in the sum (2^24 + 1) is not the hardware's single rounding.
 static void run_xbox_u64_float_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     const auto saved_linear = access::cfg_force_linear;
@@ -24196,8 +24083,7 @@ static void run_xbox_u64_float_contract() {
 // scheduler under the CI, the copied tier and MIR; each pass's TSC, less the cycles before it, must
 // match the CI's.
 static void run_xbox_rdtsc_prologue_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     const u8 code[] = {
         0x83, 0xec, 0x1c, 0x53, 0x55, 0x56, 0x33, 0xed, 0x57, 0x89, 0x6c, 0x24, 0x10, 0x33, 0xdb, 0x33,
@@ -24256,8 +24142,7 @@ static void run_xbox_rdtsc_prologue_contract() {
 // head after one iteration, its state the CI's after one (wait_parked). Released, it falls through.
 // A byte poll is a wait loop too; an AH counter beside an AL poll carries its count and is not.
 static void run_wait_loop_idle_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     struct loop {
         const char *name;
@@ -24470,8 +24355,7 @@ static void run_wait_loop_idle_contract() {
 // deadline, at two instruction scales. Under dynamic timing it parks at A's head after a cycle, as a
 // cycle with a window (wait_parked 2). A queued DPC or a ready thread leaves it as before.
 static void run_wait_cycle_idle_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     // The exits count (inc ecx) until the deadline, so the time they began shows in ECX.
     const u8 code[] = {
@@ -24691,8 +24575,7 @@ static void run_wait_cycle_idle_contract() {
 // pass's result, registers, flags, stack and cycles must match the CI's, and the quotient the
 // arithmetic itself.
 static void run_xbox_tsc_time_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     const auto saved_execution = x86_test::execution;
     std::vector<u8> code(0x180 + 170, 0xcc);
     const u8 caller[] = {
@@ -24788,8 +24671,7 @@ static void run_xbox_tsc_time_contract() {
 // and MIR, as a linear block and a region; the saved EFLAGS and the flags after the POPFD must be the
 // entry's.
 static void run_xbox_lower_irql_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     const auto saved_linear = access::cfg_force_linear;
@@ -24891,8 +24773,7 @@ static void run_xbox_lower_irql_contract() {
 // compiles a region only when its x87 path models every form in it; one holding an FXAM, FLD m80,
 // FILD m16, FBLD, a constant, FINCSTP or FDECSTP stays in the CI, whose C1 is checked.
 static void run_x87_c1_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     const auto saved_execution = x86_test::execution;
     const auto saved_linear = access::cfg_force_linear;
@@ -25000,8 +24881,7 @@ static void run_x87_c1_contract() {
 // block (its spill), and the register file the block leaves. MIR declines a region whose x87
 // path does not model every form in it (an FNSAVE, FUCOM, FISTP or FFREE); the CI runs it.
 static void run_x87_pop_wide_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     using access = x86_region_test_access<v80686_p3>;
     using bench = simd_core_bench<v80686_p3>;
     const auto saved_execution = x86_test::execution;
@@ -25125,8 +25005,7 @@ static void run_x87_pop_wide_contract() {
 // SGDT/LGDT) near offset FFFFh: the address size truncates only the EA, so a later part
 // past the 64K limit is a limit fault, never a wrap to offset 0 (Intel SDM; 86Box).
 static void run_baseline_mode16_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct mode_shape {
         const char *name;
         bool v86;
@@ -25363,8 +25242,7 @@ static void run_baseline_mode16_contract() {
 // expand-down (ED0), and 32- and 16-bit SS with a base; like the handler, it reads its
 // arguments at SS.base + ESP + 4k.
 static void run_baseline_hypercall_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
     struct hyper_case {
         std::string name;
         u8 fn;
@@ -25504,8 +25382,7 @@ static void run_baseline_hypercall_contract() {
 }
 
 static void run_baseline_owner_publication_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     machine m;
     ++checks;
     if (!m.cpu.native_test_baseline_owner_publication()) {
@@ -25554,7 +25431,7 @@ static void run_baseline_owner_publication_contract() {
             ++failures;
         }
     }
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__)
     {
         static const u8 code[]{
             0xB8,0x07,0x00,0x00,0x00, // mov eax,7
@@ -25737,8 +25614,7 @@ static void run_baseline_owner_publication_contract() {
 // pending one, pending throughout. Its load site finds RAM at every visit, its store site never
 // does: the cell stays checked, with no demotion to undo at its next store.
 static void run_checked_demotion_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__APPLE__) && defined(__aarch64__) && X86_TEST_EL1
+#if defined(__APPLE__) && defined(__aarch64__) && X86_TEST_EL1
     const auto saved_execution = x86_test::execution;
     const size_t page = static_cast<size_t>(getpagesize());
     struct program {
@@ -25799,11 +25675,7 @@ static void run_checked_demotion_contract() {
         // production bridge does, and the bail promotes the cell (native_finish_host_mmu_bail).
         using access = X86::x86_region_test_access<v80586>;
         access::cfg_fault_cpu = &jit.cpu;
-#if defined(PC_CI_ONE_WINDOW)
         access::cfg_fault_window = read_view; // a store goes through it too
-#else
-        access::cfg_fault_window = prog.loop[0] == 0x8b ? read_view : write_view;
-#endif
         access::cfg_fault_page = DATA;
         access::cfg_fault_mode = 2;
         access::cfg_fault_write = prog.loop[0] != 0x8b;
@@ -25889,8 +25761,7 @@ static void run_checked_demotion_contract() {
 }
 
 static void run_shared_validation_fault_contract() {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     run_baseline_owner_publication_contract();
     run_baseline_data_movement_contract();
     run_baseline_data_movement_contract(nullptr, 1); // CPL 1 (CPL 2 takes the same path)
@@ -27420,7 +27291,7 @@ static void run_deferred_fetch_continuation_contract() {
 // instruction actually sources from page two. Relevant mutations must invalidate and progress;
 // changing the immediately following dead byte must not visit validation or republish.
 static void run_native_crosspage_landing_contract(bool ci_entry_probe = false) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && (defined(__aarch64__) || defined(EMUSYNE_X64_PARA))
+#if defined(__aarch64__) || defined(EMUSYNE_X64_PARA)
     x86_test::execution.native = false;
     x86_test::execution.hot_threshold = 256;
     x86_test::execution.asynchronous = true;
@@ -27670,7 +27541,7 @@ static void run_native_crosspage_landing_contract(bool ci_entry_probe = false) {
 // caught a production drift where native entry skipped recognition. Recognition belongs to
 // run()/the diagnostic adapter, not a flag tested by every entry.
 static void run_slice_entry_interrupt_contract(bool native, bool normal, bool irq, bool halted) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && (defined(__aarch64__) || defined(EMUSYNE_X64_PARA))
+#if defined(__aarch64__) || defined(EMUSYNE_X64_PARA)
     x86_test::execution.native = native;
     x86_test::execution.hot_threshold = 0u;
     x86_test::execution.asynchronous = false;
@@ -28157,12 +28028,10 @@ static void run_interrupt_shadow_fusion_contract() {
 // retain internal zero-cost cells and bake a zero-cost block's minimum into its final cell.
 template<variants V>
 struct legacy_cached_task_machine {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     // A Pentium-class CI uses the same nonnullable aperture contract as its JIT; earlier cores
     // link their blocks directly. Keep mappings alive until the core has retracted its
     // publications.
     hot_slow_test_aperture dispatch{};
-#endif
     core<V> cpu{x86_test::execution};
     u8 *mem{};
     u64 interrupt_boundaries{};
@@ -28188,7 +28057,6 @@ struct legacy_cached_task_machine {
         m->cpu.refresh_scheduler_deadline(); // mirror the production queue-head mutation hook
     }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static void *publish_dispatch(void *ptr, u8 bank, u32 linear, u32 physical,
                                   void *entry, void *fallback, void *validation,
                                   u32 byte_span, u32 *owner_version, u8 *owner_rearm,
@@ -28219,7 +28087,6 @@ struct legacy_cached_task_machine {
     static void reset_dispatch(void *ptr) {
         static_cast<legacy_cached_task_machine *>(ptr)->dispatch.reset();
     }
-#endif
 
     legacy_cached_task_machine() {
         mem = static_cast<u8 *>(page_aligned_ram::allocate(MEM_SIZE));
@@ -28233,7 +28100,6 @@ struct legacy_cached_task_machine {
         cpu.bus_access[0].in8 = &in8;
         cpu.bus_access[0].out8 = &out8;
         cpu.set_fast_ram(mem, MEM_SIZE);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if constexpr(core<V>::hot_slow) {
             dispatch.attach(&cpu);
             cpu.host_dispatch_publish = &publish_dispatch;
@@ -28246,7 +28112,6 @@ struct legacy_cached_task_machine {
             cpu.host_mmu_set_dispatch_aperture(dispatch.hot());
             cpu.native_host_dispatch_backend_ready();
         }
-#endif
     }
 
     ~legacy_cached_task_machine() { page_aligned_ram::release(mem); }
@@ -33552,14 +33417,10 @@ void run_all() {
 #if X86_TEST_EL1
 bool prepare_x86_native_el1() {
     using namespace x86testnative;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     return el1_test_memory::prepare() &&
         el1_test_memory::prepare_apertures(NATIVE_HOST_DISPATCH_BANK_BYTES,
                                            static_cast<size_t>(MEM_SIZE) * sizeof(void *),
                                            NATIVE_HOST_DISPATCH_BANKS);
-#else
-    return el1_test_memory::prepare();
-#endif
 }
 #endif
 

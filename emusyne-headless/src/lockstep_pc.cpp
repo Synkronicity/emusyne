@@ -517,11 +517,6 @@ static void pc_lockstep_report_accesses(const char *kind,
 } // namespace
 
 i32 pc_lockstep(const run_config &cfg) {
-#ifdef _WIN32
-    _putenv_s("PC_HOST_MMU", "");
-#else
-    unsetenv("PC_HOST_MMU");
-#endif
     if (::dbg.do_debug) {
         printf("[pc-lockstep] disabling emulator debugger dispatch for both sides\n");
         ::dbg.do_debug = false;

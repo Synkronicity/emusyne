@@ -45,7 +45,7 @@ int payload(void *arg) {
     const auto pushes = [&] { return pc.cpu.visit([](auto &cpu) {
         return cpu.native_compile_debug().upgrade_ring_pushes; }); };
     const auto frame = [&] { pc.cpu.visit([](auto &cpu) { cpu.begin_ctrans_frame(); }); };
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (!pc.cpu.visit([](auto &cpu) { return cpu.native_test_promotion_owner_index(); }))
         return 21;
 #endif
@@ -75,7 +75,7 @@ int payload(void *arg) {
         run_phase(pc);
     if (!upgrades() || installed() || pc.cpu.regs().EAX == start) return 12;
     if (pc.cpu.regs().EBX != 3 * pc.cpu.regs().EAX) return 13;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (state.scenario == "normal") {
         u32 binding = 0;
         for (unsigned n = 0; n < 5000 && !binding; ++n) {

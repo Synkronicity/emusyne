@@ -51,9 +51,7 @@ core<V>::core(const execution_config &options) {
     memcpy(sreg, sr, sizeof(sreg));
     build_opcode_table();
     if constexpr (traits::isa386) tlb = std::make_unique<tlb_entry[]>(2048);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (hot_slow) native_host_dispatch_init();
-#endif
     configure_execution(options);
 }
 
@@ -97,23 +95,9 @@ void core<V>::configure_execution(const execution_config &options) {
         fprintf(stderr, "[x86] interpreter/flag profiling requires explicit CI execution\n");
         std::abort();
     }
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-    if (!options.profiles.aperture_path.empty() || !options.profiles.slow_path.empty()) {
-        fprintf(stderr, "[x86] aperture profiling requires the HOT/SLOW backend\n");
-        std::abort();
-    }
-#endif
-#endif
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-    if (options.kernel_hot_view) {
-        std::fprintf(stderr, "[x86] kernel HOT view requires the multi-bank HOT/SLOW backend\n");
-        std::abort();
-    }
 #endif
     if (native_state) native_destroy();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (hot_slow) native_host_dispatch_kernel_hot = options.kernel_hot_view;
-#endif
     native_cs_limit_pin_enabled = native_cs_limit_pin_hot = options.cs_limit_pin;
     execution_options = options;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
@@ -146,14 +130,10 @@ core<V>::~core() {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     close_state_trace();
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if constexpr (host_dispatch)
         if (!native_state && host_dispatch_reset) host_dispatch_reset(bus_ptr);
-#endif
     native_destroy();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (hot_slow) native_host_dispatch_destroy();
-#endif
 }
 
 
@@ -263,12 +243,9 @@ void core<V>::reset() {
     mapping_epoch = 1;
     invalidate_fetch_a_cache();
     if (native_state) native_reset();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     else if constexpr (host_dispatch) {
         if (host_dispatch_reset) host_dispatch_reset(bus_ptr);
     }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     discard_pending_persistent_block();
     persistent_front_cache.reset();
     persistent_current.clear();
@@ -277,7 +254,6 @@ void core<V>::reset() {
     persistent_block_count = 0;
     para_region_superseded = nullptr;
     para_region_refused.clear();
-#endif
     native_fpu_demoted.clear();
     code_page_version.reset();
     code_page_state.reset();
@@ -297,9 +273,7 @@ void core<V>::reset() {
     native_checked_write_source_end[0] = 0;
     native_checked_write_source_end[1] = 0;
     native_checked_write_self_invalidated = false;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     native_fault_pins_published = false;
-#endif
     native_code_write_ci_resume_pending = false;
     native_memory_reflect_ci_resume_pending = false;
     native_code_write_ci_resume_exit_after_retry = false;
@@ -598,7 +572,7 @@ void core<V>::apply_native_top_adjust() {
     native_top_adjust = 0;
 }
 
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
 static_assert(offsetof(REGS, ECX) == offsetof(REGS, EAX) + 4);
 static_assert(offsetof(REGS, EDX) == offsetof(REGS, EAX) + 8);
 static_assert(offsetof(REGS, EBX) == offsetof(REGS, EAX) + 12);
@@ -607,37 +581,19 @@ static_assert(offsetof(REGS, EBP) == offsetof(REGS, EAX) + 20);
 static_assert(offsetof(REGS, ESI) == offsetof(REGS, EAX) + 24);
 static_assert(offsetof(REGS, EDI) == offsetof(REGS, EAX) + 28);
 
-#if !defined(PC_CI_NATIVE_GPR_PIN_CALLER)
-__attribute__((naked, noinline)) static void x86_gpr_pin_capture(u32 *) {
-    asm volatile(
-        "stp w21, w22, [x0, #0]\n\t"
-        "stp w23, w24, [x0, #8]\n\t"
-        "stp w25, w26, [x0, #16]\n\t"
-        "stp w27, w28, [x0, #24]\n\t"
-        "ret");
-}
-#endif
 
 template<variants V>
 void core<V>::native_gpr_pin_fault_publish(bool relinquish) {
-#if defined(PC_CI_NATIVE_GPR_PIN_CALLER)
     if (native_gpr_pins_live) {
         fprintf(stderr, "x86 caller-saved GPR pins reached C fault path while still live\n");
         abort();
     }
-#else
-    if (native_gpr_pins_live) {
-        x86_gpr_pin_capture(&regs.EAX);
-        if (relinquish) native_gpr_pins_live = false;
-    }
-    // siglongjmp restores the complete callee-saved bank.
-#endif
 }
 #endif
 
 template<variants V>
 void core<V>::fault(u8 vector) {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     native_gpr_pin_fault_publish();
 #endif
     apply_native_top_adjust();
@@ -666,7 +622,7 @@ void core<V>::fault(u8 vector) {
 
 template<variants V>
 void core<V>::fault_err(u8 vector, u16 err) {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     native_gpr_pin_fault_publish();
 #endif
     apply_native_top_adjust();
@@ -709,7 +665,7 @@ void core<V>::pf(u32 lin, bool write, bool user, u32 present) {
                 te.pte_address, te.user_tag, te.permissions, regs.ECX, regs.EDI);
     }
 #endif
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     native_gpr_pin_fault_publish();
 #endif
     apply_native_top_adjust();
@@ -747,7 +703,7 @@ void core<V>::pf(u32 lin, bool write, bool user, u32 present) {
 
 template<variants V>
 void core<V>::fault_keep_flags(u8 vector) {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     native_gpr_pin_fault_publish();
 #endif
     FLAGS_t f = regs.F;
@@ -1197,7 +1153,7 @@ u32 core<V>::step() {
 template<variants V>
 void core<V>::native_finish_host_mmu_bail() {
     restore_ci_source_store_successor();
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
     native_fault_resume_entry_top_valid = false;
 #endif
     if (native_store_promotion_count) native_drain_store_promotions();
@@ -1250,10 +1206,8 @@ void core<V>::native_finish_host_mmu_bail() {
     }
     if (!handled) {
         native_checked_memory_land_missing++;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (host_dispatch)
             if (host_dispatch_invalidate_all) host_dispatch_invalidate_all(bus_ptr);
-#endif
     }
     if (native_code_write_ci_resume_pending || native_memory_reflect_ci_resume_pending) {
 #if defined(PC_CI_RUNTIME_PROFILES) || (defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG)
@@ -1279,9 +1233,7 @@ void core<V>::native_finish_host_mmu_bail() {
     }
     executing_cell = nullptr;
     native_executing = false;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
     native_fault_pins_published = false;
-#endif
     native_settle_dynamic = 0;
     native_fault_artifact = nullptr;
 }

@@ -24,7 +24,7 @@ bool core::defer_completion(const deferred_completion &completion) {
         completion.what == deferred_completion::kind::report ? host.renderer.drawn : nullptr;
     if (!finished) return false;
     if (on_pull_job && (completion.what == deferred_completion::kind::report ||
-                       completion.what == deferred_completion::kind::semaphore)) { // TEMP: pull_job_takes
+                       completion.what == deferred_completion::kind::semaphore)) { // pull_job_takes
         if (!host.render_commands.empty() && finished->load(std::memory_order_acquire) >= host.renderer.handed)
             flush_render_commands();
         deferred_completion queued = completion;
@@ -45,13 +45,17 @@ bool core::defer_completion(const deferred_completion &completion) {
     queued.job = host.render_commands.empty() ? host.renderer.handed : 0;
     completions_due = completions_retired + completions.size();
     push_completion(queued);
-    if (port.renderer_wait) { // TEMP timing
+    if (port.renderer_wait) {
+#if defined(XBOX_DIAG)
         const u64 t0 = on_pull_job ? job_wait_now() : 0;
+#endif
         port.renderer_wait(port.context);
+#if defined(XBOX_DIAG)
         if (t0) {
             job_waits[2].ns += job_wait_now() - t0;
             job_waits[2].n++;
         }
+#endif
     }
     return true;
 }
@@ -65,10 +69,8 @@ bool core::backing_offset(const dma_address &at, u32 size, u32 &offset) {
 }
 
 bool core::fence_report(deferred_completion &report) {
-    dma_address at;
     u32 offset;
-    if (!report.dma || !dma_translate(dma_decode(report.dma), report.offset, 16, at) || !backing_offset(at, 16, offset))
-        return false;
+    if (!report.placed || !backing_offset(report.at, 16, offset)) return false;
     if (!ptimer.read(0x400, report.time[0])) report.time[0] = 0;
     if (!ptimer.read(0x410, report.time[1])) report.time[1] = 0;
     report.fenced = true;
@@ -160,12 +162,16 @@ void core::complete_through(size_t count) {
         job = host.renderer.handed;
     }
     if (job && host.renderer.wait_drawn) {
-        const u64 t0 = on_pull_job ? job_wait_now() : 0; // TEMP
+#if defined(XBOX_DIAG)
+        const u64 t0 = on_pull_job ? job_wait_now() : 0;
+#endif
         host.renderer.wait_drawn(host.renderer.context, job);
+#if defined(XBOX_DIAG)
         if (t0) {
             job_waits[0].ns += job_wait_now() - t0;
             job_waits[0].n++;
         }
+#endif
     }
     advance_renderer();
 }
@@ -183,16 +189,13 @@ void core::complete_reports_at_vblank() {
 
 void core::complete(const deferred_completion &completion) {
     switch (completion.what) {
-        case deferred_completion::kind::semaphore: {
-            dma_address at;
-            if (completion.dma && dma_translate(dma_decode(completion.dma), completion.offset, 4, at))
-                dma_store(at, &completion.value, 4);
+        case deferred_completion::kind::semaphore:
+            if (completion.placed) dma_store(completion.at, &completion.value, 4);
             break;
-        }
-        case deferred_completion::kind::notifier: write_notifier(completion.dma, completion.offset); break;
-        case deferred_completion::kind::report:
-            write_report(completion.dma, completion.offset, completion.value, completion.fenced ? completion.time : nullptr);
+        case deferred_completion::kind::notifier:
+            if (completion.placed) write_notifier_at(completion.at);
             break;
+        case deferred_completion::kind::report: write_report(completion); break;
         case deferred_completion::kind::pattern_colour: pgraph.regs[graphics::patt_color0 / 4] = completion.value; break;
     }
 }

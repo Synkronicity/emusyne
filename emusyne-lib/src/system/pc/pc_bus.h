@@ -203,14 +203,12 @@ struct cpu_dispatch {
                       X86::x86_host_mmu_code_page_t code_page,
                       X86::x86_host_mmu_track_page_table_t track_page_table,
                       X86::x86_host_mmu_map_t map
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
                       , X86::x86_host_dispatch_publish_t dispatch_publish,
                       X86::x86_host_dispatch_invalidate_t dispatch_invalidate,
                       X86::x86_host_dispatch_code_write_t dispatch_code_write,
                       X86::x86_host_dispatch_invalidate_bank_t dispatch_invalidate_bank,
                       X86::x86_host_dispatch_invalidate_all_t dispatch_invalidate_all,
                       X86::x86_host_dispatch_reset_t dispatch_reset
-#endif
                       , X86::x86_host_mmu_flush_t flush_all = nullptr);
     void set_el1_mmu_callbacks(X86::x86_host_mmu_flush_t flush,
                                X86::x86_host_mmu_invalidate_t invalidate);

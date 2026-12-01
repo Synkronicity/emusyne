@@ -1,19 +1,6 @@
 
 template<bool do_debug>
 void core::start_render() {
-    if (ta_async_on) {
-        if (ta_stage_idx) {
-            ta_async_submit(ta_stage);
-            ta_stage_idx = 0;
-        }
-#if DC_TA_PROF
-        u64 drain_start_ns = static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
-        ta_q.drain();
-#if DC_TA_PROF
-        dbg_ta_drain_ns += static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count()) - drain_start_ns;
-#endif
-    }
     ta_bind_render_buffer(0);
 #if DC_RENDLOG
     ta_hash_latch();

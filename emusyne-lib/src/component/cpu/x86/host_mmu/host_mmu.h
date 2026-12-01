@@ -54,7 +54,6 @@ bool write_log_fetch(u64 *bits, size_t pages);
 bool write_log_protected(u32 physical);
 u8 *host_view();
 bool write_log_take_foreign();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
 using dispatch_source_span = X86::host_dispatch_source_span;
 void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    void *entry, void *fallback, void *validation,
@@ -71,7 +70,6 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase);
 bool host_dispatch_invalidate_bank(u8 bank);
 void host_dispatch_invalidate_all();
 void host_dispatch_reset();
-#endif
 enum class bail_kind : u8 { translation, physical_range, legacy_hole, code_page, host_map, segment_tail, pending_ram };
 void note_bail(bail_kind kind);
 void note_device_bail(u32 physical, bool write);

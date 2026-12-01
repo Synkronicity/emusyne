@@ -93,29 +93,8 @@ foreach(retired_pc_option IN ITEMS
         message(FATAL_ERROR "${retired_pc_option} was retired; use the standard dispatch/invalidation policy")
     endif()
 endforeach()
-# The defaults are the fastest x86 build (the PC's and the Xbox's): HOT/SLOW dispatch for the Pentium
-# and later, whose native tier it serves. The 8086-486 have no native tier and link their
-# cached-interpreter blocks directly. The PC is unavailable in the frontend.
-option(EMUSYNE_PC_NATIVE_HOST_DISPATCH
-       "Build the host-MMU-mapped exact-EIP target aperture (mandatory on AArch64)" ON)
-option(EMUSYNE_PC_NATIVE_HOST_DISPATCH_HOT_SLOW
-       "Use one unified hot-target aperture plus one shared slow resolver aperture (host MMU and dispatch mandatory for machine lifetime)" ON)
-
-# HOT/SLOW is a complete dispatch topology, not a runtime arm of the older aperture experiment.
-# Force its two compile-time prerequisites so a configured HOT/SLOW binary cannot accidentally
-# retain a runtime-disabled aperture mode.
-if(EMUSYNE_PC_NATIVE_HOST_DISPATCH_HOT_SLOW)
-    set(EMUSYNE_PC_NATIVE_HOST_DISPATCH ON CACHE BOOL
-        "Build the host-MMU-mapped exact-EIP native target aperture" FORCE)
-endif()
-option(EMUSYNE_PC_P5_P6_TIMING_EXPERIMENT
-       "Keep the Pentium/P5 architectural profile but charge its instructions with P6 timing" OFF)
 option(EMUSYNE_YMF262_ACTIVE_SKIP
        "Skip silent YMF262 operators and use an all-idle timebase-only path" OFF)
-set(EMUSYNE_PC_AUDIO_EVENT_BATCH "1" CACHE STRING
-    "PC output samples generated per scheduler event (Phase 10 experiment)")
-option(EMUSYNE_PC_AUDIO_BULK_RING
-       "Publish each PC audio event's samples to the SPSC ring as one group" OFF)
 option(EMUSYNE_PC_AUDIO_PER_SAMPLE
        "Opt in to experimental PC per-sample audio scheduling instead of normal frame/I/O catch-up" OFF)
 mark_as_advanced(EMUSYNE_PC_AUDIO_PER_SAMPLE)

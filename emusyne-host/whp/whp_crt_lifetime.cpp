@@ -2,12 +2,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <corecrt_startup.h>
 #include <cstring>
 #include "whp_runtime.h"
 #include "whp_imports.h"
 namespace {
-constexpr unsigned lifetime_service = 11;
+constexpr unsigned lifetime_service = host_memory::service_id::crt_lifetime;
 using register_fn = decltype(&_crt_atexit);
 register_fn native_register() {
     static const auto fn = reinterpret_cast<register_fn>(GetProcAddress(

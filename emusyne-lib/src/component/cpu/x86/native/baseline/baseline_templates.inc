@@ -715,10 +715,6 @@
         native_ci::instruction_template x87_register_warm[X87R_KINDS][3][3];
         native_ci::instruction_template x87_call;
         native_ci::instruction_template service_thunk;
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_GPR_PIN_CALLER_COUNT) && \
-    PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 4
-#error "Copied x87 runs keep the fpu image's bookkeeping in x28, which the 4/4 split pins to EDI"
-#endif
         native_ci::instruction_template x87_run_prologue;
         static constexpr u32 SIMD_MMX_BIN_OPS = 52, SIMD_SSE_ARITH_OPS = 4,
                              SIMD_SSE_LANE_OPS = 7;

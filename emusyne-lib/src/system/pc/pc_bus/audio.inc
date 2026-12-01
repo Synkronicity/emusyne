@@ -102,39 +102,22 @@ void core::ev_sample(void *ptr, u64, u64, u32) {
     const auto profile_start = std::chrono::steady_clock::now();
     const u64 profile_sample_start = th->io.sample_no;
 #endif
-    const u64 batch = (th->io.port61 & 2) ? 1 : PC_AUDIO_EVENT_BATCH;
-#ifdef PC_AUDIO_BULK_RING
-    f32 output[PC_AUDIO_EVENT_BATCH * 2]{};
-    u32 output_count = 0;
-#endif
-    for (u64 sample = 0; sample < batch; sample++) {
-        if (th->io.port61 & 2) th->pit_catchup(1u << 2);
+    if (th->io.port61 & 2) th->pit_catchup(1u << 2);
 #if PC_AUDIO_STATE_PROFILE
-        if (th->audio_shadow) th->shadow_pred = audio_predict_completion(*th);
+    if (th->audio_shadow) th->shadow_pred = audio_predict_completion(*th);
 #endif
-        if (th->audio_ring) {
-            f32 left = 0.0f, right = 0.0f;
-            if (th->sound_type != sound_kind::none) th->opl3.generate(left, right);
-            if (th->sound_type == sound_kind::sb16) th->sb16_generate(left, right);
-            const f32 speaker = ((th->io.port61 & 2) && th->pit.ch[2].out) ? 0.20f : 0.0f;
+    if (th->audio_ring) {
+        f32 left = 0.0f, right = 0.0f;
+        if (th->sound_type != sound_kind::none) th->opl3.generate(left, right);
+        if (th->sound_type == sound_kind::sb16) th->sb16_generate(left, right);
+        const f32 speaker = ((th->io.port61 & 2) && th->pit.ch[2].out) ? 0.20f : 0.0f;
 #if PC_AUDIO_STATE_PROFILE
-            th->profile_audio_sample(left + speaker, right + speaker);
+        th->profile_audio_sample(left + speaker, right + speaker);
 #endif
-#ifdef PC_AUDIO_BULK_RING
-            output[output_count * 2] = left + speaker;
-            output[output_count * 2 + 1] = right + speaker;
-            output_count++;
-#else
-            th->audio_ring->push(left + speaker, right + speaker);
-#endif
-        }
-        th->io.sample_no++;
+        th->audio_ring->push(left + speaker, right + speaker);
     }
-#ifdef PC_AUDIO_BULK_RING
-    if (output_count) th->audio_ring->push_many(output, output_count);
-#endif
-    const u64 next_batch = (th->io.port61 & 2) ? 1 : PC_AUDIO_EVENT_BATCH;
-    const u64 next_sample = th->io.sample_no + next_batch;
+    th->io.sample_no++;
+    const u64 next_sample = th->io.sample_no + 1;
     th->scheduler.only_add_abs(static_cast<i64>(th->io.sample_base + next_sample * th->clock.timing_hz() / 44100),
                                0, th, &ev_sample, &th->ev_sample_live);
 #if PC_AUDIO_STATE_PROFILE

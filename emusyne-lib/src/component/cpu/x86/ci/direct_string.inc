@@ -337,7 +337,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_string(decoded_cell_buil
     constexpr bool source = kind == 0xA4 || kind == 0xA6 || kind == 0xAC || kind == 0x6E;
     constexpr bool read_dest = kind == 0xA6 || kind == 0xAE;
     constexpr bool write_dest = kind == 0xA4 || kind == 0xAA || kind == 0x6C;
-#if defined(PC_CI_RAW_ONLY)
     if constexpr (ci_fault::raw_sites_available) {
         const u32 seg = cell.seg_override < 0 ? static_cast<u32>(SEG_DS) : u32(cell.seg_override);
         if (add_ci_flat_host_mmu_guard(cell, (source ? 1u << seg : 0) | (read_dest ? 1u << SEG_ES : 0),
@@ -357,7 +356,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_string(decoded_cell_buil
             }
         }
     }
-#endif
     return &core::template cached_string<Code, Osize32, Asize32, Rep, 0>;
 }
 

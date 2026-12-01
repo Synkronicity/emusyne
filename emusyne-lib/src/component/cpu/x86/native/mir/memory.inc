@@ -205,9 +205,6 @@
         e.place(Lhit);
     }
 
-    static void emit_bump(ectx &e) {
-    }
-
     enum slow_kind : u32 { SK_CACHED, SK_RD };
 
     static const void *read_helper(u32 size, u32 kind, bool checked = false) {
@@ -438,15 +435,11 @@
         if (!raw_access && !e.nb->region) e.begin_self_write_watch();
         const MIR_reg_t raw_linear = raw_access
             ? lockstep_capture_raw_linear(e, seg, offr, true) : offr;
-        const bool code_offspan = true;
-        MIR_label_t Lcode = force_slow || raw_access
-                                ? nullptr
-                                : (code_offspan ? e.lab() : nullptr);
+        MIR_label_t Lcode = force_slow || raw_access ? nullptr : e.lab();
         bool preserve_nzcv = X86_JIT_NZCV_CFG && e.can_preserve_pstate_diamond();
         if (!X86_JIT_NZCV_CFG)
             preserve_nzcv = !raw_access && !Lcode && !e.x87_fault_opc;
-        const bool checked_graph_slow = e.nb->region && !raw_access && !code_offspan;
-        fast_addr(e, seg, offr, size, true, Lslow, Lcode, force_slow || checked_graph_slow, preserve_nzcv);
+        fast_addr(e, seg, offr, size, true, Lslow, Lcode, force_slow, preserve_nzcv);
         if (raw_access) e.stage_raw_access();
         else checked_access_site(e);
         e.e2(MIR_MOV, e.m(mt(size), 0, e.taddr), e.r(valr));
@@ -454,10 +447,7 @@
             e.clear_staged_adj();
             lockstep_raw_write(e, raw_linear, size, valr);
         }
-        else {
-            checked_access_done(e);
-            emit_bump(e);
-        }
+        else checked_access_done(e);
         e.jmp(Ldone);
         if (Lcode) {
             e.place(Lcode);
@@ -550,7 +540,6 @@
             }
 #endif
         }
-        else emit_bump(e);
         e.jmp(Ldone);
         e.place(Lslow);
         if (emit_memory_slow_exit(e, Ldone, raw_access)) return;
@@ -571,8 +560,7 @@
 #endif
             ;
         if (!raw_access && !e.nb->region) e.begin_self_write_watch();
-        const bool code_offspan = true;
-        MIR_label_t Lcode = !raw_access && code_offspan ? e.lab() : nullptr;
+        MIR_label_t Lcode = !raw_access ? e.lab() : nullptr;
         const MIR_reg_t raw_linear = raw_access
             ? lockstep_capture_raw_linear(e, seg, offr, true) : offr;
         const bool preserve_nzcv = X86_JIT_NZCV_CFG ? e.can_preserve_pstate_diamond()
@@ -593,13 +581,9 @@
         } else if (raw_access) {
             e.e2(MIR_MOV, e.r(e.raw_probe), e.r(dst));
             e.stage_raw_access();
-#if defined(PC_CI_ONE_WINDOW)
             MIR_op_t old_value = e.m(mt(size), 0, e.taddr);
             old_value.u.mem.alias = MIR_alias(e.mc, "old_value");
             e.e2(MIR_MOV, old_value, e.r(e.raw_probe));
-#else
-            e.e2(MIR_MOV, e.m(mt(size), 0, e.taddr), e.r(e.raw_probe));
-#endif
             e.clear_staged_adj();
         }
         e.e2(MIR_MOV, e.r(e.rmwa), e.r(e.taddr));
@@ -656,10 +640,7 @@
             lockstep_raw_write(e, linear, size, valr);
 #else
 #endif
-        } else {
-            if (window_target) e.clear_staged_adj();
-            emit_bump(e);
-        }
+        } else if (window_target) e.clear_staged_adj();
     }
 
     static bool resolve_retains(const ectx &e) {
@@ -681,7 +662,6 @@
         e.br(MIR_BNE, Lslow, e.r(e.rmwm), e.i(0));
         e.fault_anchor();
         e.e2(MIR_MOV, e.m(mt(size), 0, e.rmwa), e.r(valr));
-        emit_bump(e);
         e.jmp(Ldone);
         e.place(Lraw);
         if (e.raw_write_active()) e.stage_raw_access(1);
@@ -713,12 +693,10 @@
 #endif
             ;
         if (!raw_access && !e.nb->region) e.begin_self_write_watch();
-        const bool code_offspan = true;
-        MIR_label_t Lcode = !raw_access && code_offspan ? e.lab() : nullptr;
+        MIR_label_t Lcode = !raw_access ? e.lab() : nullptr;
         if (raw_access) (void)lockstep_capture_raw_linear(e, seg, offr, true);
         const bool preserve_nzcv = !raw_access && !e.x87_fault_opc;
-        const bool checked_graph_slow = e.nb->region && !raw_access && !code_offspan;
-        fast_addr(e, seg, offr, size, true, Lslow, Lcode, checked_graph_slow, preserve_nzcv);
+        fast_addr(e, seg, offr, size, true, Lslow, Lcode, false, preserve_nzcv);
         if (raw_access) {
             e.stage_raw_access();
             e.e2(MIR_MOV, e.r(e.raw_probe), e.m(mt(size), 0, e.taddr));
@@ -729,13 +707,9 @@
                 e.req |= C::NSM_WRITE_LOAD_PROVES_WRITE;
             } else {
                 e.stage_raw_access();
-#if defined(PC_CI_ONE_WINDOW)
                 MIR_op_t old_value = e.m(mt(size), 0, e.taddr);
                 old_value.u.mem.alias = MIR_alias(e.mc, "old_value");
                 e.e2(MIR_MOV, old_value, e.r(e.raw_probe));
-#else
-                e.e2(MIR_MOV, e.m(mt(size), 0, e.taddr), e.r(e.raw_probe));
-#endif
                 e.clear_staged_adj();
             }
         }

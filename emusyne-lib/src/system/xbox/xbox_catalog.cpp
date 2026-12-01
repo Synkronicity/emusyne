@@ -46,6 +46,43 @@ CT_DEVICE_TYPE(xbox_controller, "xbox.controller", "Xbox Controller",
     CT_FACTORY(XBOX::USB::DEVICE::create_controller, XBOX::USB::DEVICE::release_controller),
     CT_POWER(XBOX::USB::DEVICE::power_on_controller, XBOX::USB::DEVICE::power_off_controller),
     CT_ENDPOINT_LIST(controller_endpoints), CT_PORT_LIST(controller_slots), CT_INTERFACE_LIST(controller_interfaces));
+// A light gun (a Mad Catz Blaster's identity): aimed with the pointer over the picture; its trigger, B,
+// START and d-pad. One expansion slot, A, on top of the gun.
+CT_CONTROLS(light_gun_controls,
+    {.id = {"up"}, .label = "Up", .semantic_id = {"lightgun.up"}},
+    {.id = {"down"}, .label = "Down", .semantic_id = {"lightgun.down"}},
+    {.id = {"left"}, .label = "Left", .semantic_id = {"lightgun.left"}},
+    {.id = {"right"}, .label = "Right", .semantic_id = {"lightgun.right"}},
+    {.id = {"trigger"}, .label = "Trigger", .semantic_id = {"lightgun.trigger"}},
+    {.id = {"start"}, .label = "Start", .semantic_id = {"lightgun.start"}},
+    {.id = {"b"}, .label = "B", .semantic_id = {"lightgun.b"}},
+    {.id = {"reload"}, .label = "Reload", .semantic_id = {"lightgun.reload"}});
+CT_LAYOUT_DESCRIPTION(light_gun_layout, "Xbox Light Gun", 7, 3.5f,
+    {.control_id = {"up"}, .label = "Up", .x = 1, .y = 0},
+    {.control_id = {"left"}, .label = "Left", .x = 0, .y = 1},
+    {.control_id = {"right"}, .label = "Right", .x = 2, .y = 1},
+    {.control_id = {"down"}, .label = "Down", .x = 1, .y = 2},
+    {.control_id = {"start"}, .label = "Start", .x = 3.5f, .y = 1, .width = 1.5f},
+    {.control_id = {"b"}, .label = "B", .x = 5.5f, .y = 0.5f, .width = 1.2f, .height = 1.2f},
+    {.control_id = {"trigger"}, .label = "Trigger", .x = 5.5f, .y = 1.8f, .width = 1.2f, .height = 1.2f},
+    {.control_id = {"reload"}, .label = "Reload", .x = 3.5f, .y = 2.5f, .width = 2.0f});
+CT_INTERFACES(light_gun_interfaces,
+    CT_HID_INTERFACE("aim", "Xbox light gun", HID_LIGHTGUN,
+        XBOX::USB::DEVICE::bind_controller_hid, light_gun_controls, light_gun_layout));
+CT_PORTS(light_gun_slots,
+    CT_PORT("slot.1", "Expansion slot A", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_controller_slot));
+CT_DEVICE_TYPE(xbox_light_gun, "xbox.light_gun", "Xbox Light Gun",
+    CT_FACTORY(XBOX::USB::DEVICE::create_light_gun, XBOX::USB::DEVICE::release_controller),
+    CT_POWER(XBOX::USB::DEVICE::power_on_controller, XBOX::USB::DEVICE::power_off_controller),
+    CT_ENDPOINT_LIST(controller_endpoints), CT_PORT_LIST(light_gun_slots), CT_INTERFACE_LIST(light_gun_interfaces));
+// The Xbox Communicator: a headset and microphone, in the top expansion slot (the voice driver's only slot).
+CT_ENDPOINTS(communicator_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_communicator_endpoint));
+CT_INTERFACES(communicator_interfaces,
+    CT_INTERFACE("voice", "Headset and microphone", HID_VOICE, XBOX::USB::DEVICE::bind_communicator_voice));
+CT_DEVICE_TYPE(xbox_communicator, "xbox.communicator", "Xbox Communicator",
+    CT_FACTORY(XBOX::USB::DEVICE::create_communicator, XBOX::USB::DEVICE::release_communicator),
+    CT_POWER(XBOX::USB::DEVICE::power_on_communicator, XBOX::USB::DEVICE::power_off_communicator),
+    CT_ENDPOINT_LIST(communicator_endpoints), CT_INTERFACE_LIST(communicator_interfaces));
 // A memory unit: an 8 MB card.
 CT_ENDPOINTS(memory_unit_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_memory_unit_endpoint));
 CT_EXTENSIONS(memory_unit_extensions, ".bin");
@@ -90,10 +127,17 @@ CT_FIRMWARE_FILES(firmware_files,
     CT_OPTIONAL_FIRMWARE_FILE("eeprom.bin", "", "Console EEPROM image (new machines generate one without it)"),
     CT_OPTIONAL_FIRMWARE_FILE("dolby_ep.bin", "", "Dolby EP encoder ROM"));
 CT_FIRMWARE(firmware, "xbox", firmware_files);
+// Settings shows them with the Xbox's options. They are machine configuration: read when a game starts, and part
+// of the machine's hash, which input recordings check.
 CT_CONFIG_FIELDS(configuration,
     {.id = {"memory_overhead_percent"}, .label = "MMU/cache cycle overhead (%)", .kind = CVK_integer,
-        .default_integer = 5, .has_integer_range = true, .minimum_integer = 0, .maximum_integer = 100},
-    {.id = {"debug_serial"}, .label = "Development serial port", .kind = CVK_boolean, .default_integer = 0});
+        .default_integer = 5, .has_integer_range = true, .minimum_integer = 0, .maximum_integer = 100,
+        .help = "What the CPU's MMU and caches add to each instruction's cycles: how fast the game's CPU runs "
+                "against the rest of the console in LLE timing. Applies when a game next starts."},
+    {.id = {"debug_serial"}, .label = "Development serial port", .kind = CVK_boolean, .default_integer = 0,
+        .help = "A development kit's serial port, which debug kernels and test programs write to (a retail "
+                "console has none). Only a diagnostic build records what they write. Applies when a game next "
+                "starts."});
 CT_LAUNCH_RESOURCES(launch_resources,
     CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard disk", "xbox.console", "hard_disk"));
@@ -127,6 +171,9 @@ CT_OPTION_CHOICES(scaling_choices,
     CT_CHOICE("sharp_bilinear", "Sharp bilinear", 0),
     CT_CHOICE("bilinear", "Bilinear", 1),
     CT_CHOICE("nearest", "Nearest neighbour", 2));
+CT_OPTION_CHOICES(rendering_choices,
+    CT_CHOICE("fast", "Fast", 0),
+    CT_CHOICE("accurate", "Accurate", 1));
 CT_OPTION_CHOICES(ssaa_choices,
     CT_CHOICE("off", "Off", 1),
     CT_CHOICE("2x2", "4x (2x2)", 2),
@@ -260,11 +307,13 @@ CT_OPTIONS(options,
                        "16 times the GPU work. With the render scale, up to 16x the Xbox's resolution "
                        "across, as far as the GPU's largest image holds the game's targets: 8x with "
                        "16x supersampling draws as 8x with 4x.")),
-    CT_FRONTEND_OPTION_BOOL("precise_shader_math", "Precise shader math", 0, CT_OPTION_NOT_RECORDED,
+    CT_FRONTEND_OPTION_CHOICE("rendering", "Rendering", 0, rendering_choices, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
-        CT_OPTION_HELP("Exact shader arithmetic, so effects drawn in several passes (glows, "
-                       "blurs) keep their colours. About 10% more GPU time. Applies when "
-                       "Emusyne next starts.")),
+        CT_OPTION_HELP("Fast: the GPU's quicker arithmetic. Accurate: exact shader arithmetic, so "
+                       "effects drawn in several passes (glows, blurs) keep their colours, and above 1x "
+                       "the edges of what a game draws sampled as at 1x, so no line of stray colour "
+                       "along them. About 10% more GPU time. Blinx 2 gets the edges under Fast too. "
+                       "Applies when Emusyne next starts.")),
     CT_FRONTEND_OPTION_BOOL("gpu_vertex_copies", "Vertex copies on the GPU", 0, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
         CT_OPTION_HELP("Vertices a game has not changed since an earlier frame stay on the GPU, which "
@@ -348,7 +397,8 @@ MODES(CT_CORE_MODE("xbox.lle", "Xbox", jsm::systems::XBOX, "xbox.console",
 FAMILY("xbox", "Microsoft Xbox", "Microsoft");
 }
 
-REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_memory_unit);
+REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_light_gun,
+                  xbox_memory_unit, xbox_communicator);
 bool xbox_system_config_from_request(const machine_construction_request &request,
     system_config &config, configuration_error &error) {
     error.clear();

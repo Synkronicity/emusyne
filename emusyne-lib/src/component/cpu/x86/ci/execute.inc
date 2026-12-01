@@ -185,12 +185,10 @@ __attribute__((noinline)) void core<V>::run_cached_ci(decoded_block &block,
     else X86_CI_CELL_TARGET(this, first)(this, first);
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
 template<variants V>
 __attribute__((noinline)) void core<V>::run_cached_tier(ci_dispatch_entry &entry) {
     entry.exec(this, reinterpret_cast<decoded_cell *>(&entry));
 }
-#endif
 
 template<variants V>
 bool core<V>::run_cached_chain(decoded_block &block, u64 *master_cycles,
@@ -297,12 +295,8 @@ bool core<V>::run_cached_chain(decoded_block &block, u64 *master_cycles,
     } else if (regs.F.TF || regs.F.RF || interrupt_inhibit || rf_pending_clear) {
         run_cached_ci(block, 0, true, true);
     } else {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         ci_dispatch_entry &entry = block.native_live ? block.jit_dispatch : block.ci_dispatch;
         run_cached_tier(entry);
-#else
-        run_cached_ci(block, 0, true);
-#endif
     }
     restore_ci_source_store_successor();
     end_ci_clock();
@@ -466,7 +460,6 @@ X86_PRESERVE_NONE void core<V>::cached_dispatch(core *cpu, decoded_cell *cell) {
 #if defined(PC_CI_RUNTIME_PROFILES)
     cpu->note_ctrans_ci_cell(cell->opcode);
 #endif
-#if defined(PC_CI_RAW_ONLY)
     if constexpr (ForceChecked) {
         const bool raw = cpu->cached_chain_host_mmu;
         cpu->cached_chain_host_mmu = false;
@@ -476,7 +469,6 @@ X86_PRESERVE_NONE void core<V>::cached_dispatch(core *cpu, decoded_cell *cell) {
         __builtin_assume(cpu->cached_chain_host_mmu);
         [[clang::always_inline]] Handler(cpu);
     } else
-#endif
     {
         [[clang::always_inline]] Handler(cpu);
     }
@@ -573,7 +565,6 @@ void core<V>::ins_cached_generic(core *cpu) {
     [[clang::always_inline]] Handler(cpu);
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
 #if defined(X86_SLOW_PROFILE)
 template<variants V>
 void core<V>::note_slow_ci(const decoded_cell *cell) {
@@ -598,7 +589,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_resolve_entry(
     if (cpu->slow_counts) cpu->slow_counts[slow_profile::resolver]++;
 #endif
     decoded_block *target = nullptr;
-#if defined(EMUSYNE_X64_PARA) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(EMUSYNE_X64_PARA)
     const bool compile_requested = cpu->native_dispatch_validation_owner != nullptr ||
                                    cpu->native_burst_exit_reason == 4;
     cpu->native_dispatch_validation_owner = nullptr;
@@ -621,7 +612,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_resolve_entry(
         cpu->span_chk(SEG_CS, offset, 1);
         (void)cpu->xlate(cpu->phys(SEG_CS, offset), false);
         cpu->begin_cached_block();
-#if defined(EMUSYNE_X64_PARA) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(EMUSYNE_X64_PARA)
         const bool reused_owner = cpu->active_cached_block && !cpu->pending_decode_block;
 #endif
         cpu->compile_pending_cached_block();
@@ -631,7 +622,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_resolve_entry(
                     cpu->regs.CS, cpu->regs.EIP);
             abort();
         }
-#if defined(EMUSYNE_X64_PARA) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(EMUSYNE_X64_PARA)
         if (reused_owner) cpu->native_publish_dispatch(*target);
 #endif
     }
@@ -679,11 +670,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_tier_entry(
     cpu->cached_chain_host_mmu =
         !target->no_host_mmu &&
         (cpu->regs.CR0 & 0x80000000u) && !cpu->access_cpl_active() && cpu->host_mmu_cpl_admitted();
-#if defined(PC_CI_RAW_ONLY)
     cpu->cached_chain_force_checked = target->no_host_mmu;
-#else
-    cpu->cached_chain_force_checked = false;
-#endif
 
     u32 first_index = 0;
     bool indexed_resume = false;
@@ -714,11 +701,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_tier_entry(
         }
     } else if constexpr (CheckCiGuard) {
         if (!indexed_resume && (cpu->native_state_mask & target->ci_required_mask) != 0) {
-#if defined(PC_CI_RAW_ONLY)
             const bool ci_checked_memory = target->no_host_mmu;
-#else
-            constexpr bool ci_checked_memory = false;
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
             if (cpu->count_ctrans) [[unlikely]] {
                 if (ci_checked_memory) cpu->ctrans_chain_guard_no_host_mmu++;
@@ -758,7 +741,6 @@ X86_PRESERVE_NONE void core<V>::cached_block_tier_entry(
     [[clang::musttail]] return X86_CI_CELL_TARGET(cpu, first)(cpu, first);
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 template<bool PreferNative>
 X86_PRESERVE_NONE void core<V>::cached_block_fetch_prefix_entry(
@@ -801,11 +783,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_prefix_entry(
         cpu->cached_chain_host_mmu =
             !target->no_host_mmu &&
             (cpu->regs.CR0 & 0x80000000u) && !cpu->access_cpl_active() && cpu->host_mmu_cpl_admitted();
-#if defined(PC_CI_RAW_ONLY)
         cpu->cached_chain_force_checked = target->no_host_mmu;
-#else
-        cpu->cached_chain_force_checked = false;
-#endif
     } else {
 #if defined(PC_CI_RUNTIME_PROFILES)
         cpu->note_cached_entry_profile(*target);
@@ -850,11 +828,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_prefix_entry(
         }
     } else if constexpr (CheckCiGuard) {
         if (!indexed_resume && (cpu->native_state_mask & target->ci_required_mask) != 0) {
-#if defined(PC_CI_RAW_ONLY)
             const bool ci_checked_memory = target->no_host_mmu;
-#else
-            constexpr bool ci_checked_memory = false;
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
             if (cpu->count_ctrans) [[unlikely]] {
                 if (ci_checked_memory) cpu->ctrans_chain_guard_no_host_mmu++;
@@ -1002,8 +976,6 @@ X86_PRESERVE_NONE void core<V>::cached_block_validate_prefix_entry(
     [[clang::musttail]] return entry->exec(
         cpu, reinterpret_cast<decoded_cell *>(entry));
 }
-#endif
-#endif
 
 template<variants V>
 template<bool UnifiedHostDispatch, bool CheckSynchronousExit, bool PublishEip>
@@ -1106,7 +1078,6 @@ X86_PRESERVE_NONE void core<V>::cached_block_end(
             }
         }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if constexpr (UnifiedHostDispatch) {
             auto **slots = reinterpret_cast<void **>(cpu->native_host_dispatch_aperture);
             void *entry = __atomic_load_n(&slots[static_cast<u32>(cpu->segd[SEG_CS].base +
@@ -1118,13 +1089,10 @@ X86_PRESERVE_NONE void core<V>::cached_block_end(
             [[clang::musttail]] return callable(
                 cpu, reinterpret_cast<decoded_cell *>(entry));
         }
-#endif
         target = cpu->follow_cached_direct_link();
         if (!target) target = cpu->link_cached_block();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (!target) [[unlikely]]
             [[clang::musttail]] return cached_block_resolve_entry(cpu, terminal);
-#endif
     }
     if (!target || target->cells.empty()) {
         cpu->virtual_end() = true;
@@ -1144,11 +1112,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_end(
     cpu->cached_chain_host_mmu =
         !target->no_host_mmu &&
         (cpu->regs.CR0 & 0x80000000u) && !cpu->access_cpl_active() && cpu->host_mmu_cpl_admitted();
-#if defined(PC_CI_RAW_ONLY)
     cpu->cached_chain_force_checked = target->no_host_mmu;
-#else
-    cpu->cached_chain_force_checked = false;
-#endif
     if (target->native_live) [[unlikely]] {
         target = cpu->native_chain(target);
         if (!target) {
@@ -1164,11 +1128,7 @@ X86_PRESERVE_NONE void core<V>::cached_block_end(
         cpu->native_burst_ci_cell = UINT32_MAX;
         indexed_resume = true;
     }
-#if defined(PC_CI_RAW_ONLY)
     const bool ci_checked_memory = target->no_host_mmu;
-#else
-    constexpr bool ci_checked_memory = false;
-#endif
     if (!indexed_resume &&
         (ci_checked_memory ||
          (cpu->native_state_mask & target->ci_required_mask) != 0)) {
@@ -1260,15 +1220,11 @@ typename core<V>::cached_insfunc core<V>::resolve_esc_leaf(decoded_cell_build &c
 template<variants V>
 bool core<V>::add_ci_host_mmu_guard(decoded_cell_build &cell) {
     if (cell.force_checked || (cell.prefix_cycles & decoded_cell_checked_write)) return false;
-#if defined(PC_CI_RAW_ONLY)
     if (!extended_mode_key_enabled || !software_mmu_enabled || !host_mmu_cpl_admitted()) return false;
     constexpr u64 required = NSM_HOST_MMU | NSM_AC_OFF;
     if ((native_capability_compute() & required) != required) return false;
     cell.ci_required_mask |= required;
     return true;
-#else
-    return false;
-#endif
 }
 
 template<variants V>
@@ -1277,7 +1233,6 @@ bool core<V>::add_ci_flat_host_mmu_guard(decoded_cell_build &cell,
                                          u32 write_segments,
                                          u64 extra_required) {
     if (cell.force_checked || (cell.prefix_cycles & decoded_cell_checked_write)) return false;
-#if defined(PC_CI_RAW_ONLY)
     // MOVS reads DS and writes ES.
     if (!extended_mode_key_enabled || !software_mmu_enabled || !host_mmu_cpl_admitted()) return false;
     u64 required = NSM_PG | NSM_HOST_MMU | NSM_AC_OFF | extra_required;
@@ -1289,9 +1244,6 @@ bool core<V>::add_ci_flat_host_mmu_guard(decoded_cell_build &cell,
     if ((native_capability_compute() & required) != required) return false;
     cell.ci_required_mask |= required;
     return true;
-#else
-    return false;
-#endif
 }
 
 template<variants V>
@@ -1299,7 +1251,6 @@ bool core<V>::add_ci_ed_host_mmu_guard(decoded_cell_build &cell,
                                          u32 read_segments, u32 write_segments,
                                          u64 extra_required) {
     if (cell.force_checked || (cell.prefix_cycles & decoded_cell_checked_write)) return false;
-#if defined(PC_CI_RAW_ONLY)
     if (!extended_mode_key_enabled || !software_mmu_enabled || !host_mmu_cpl_admitted()) return false;
     u64 required = NSM_PG | NSM_HOST_MMU | NSM_AC_OFF | extra_required;
     for (u32 seg = 0; seg < 6; ++seg) {
@@ -1310,28 +1261,19 @@ bool core<V>::add_ci_ed_host_mmu_guard(decoded_cell_build &cell,
     if ((native_capability_compute() & required) != required) return false;
     cell.ci_required_mask |= required;
     return true;
-#else
-    return false;
-#endif
 }
 
 template<variants V>
 bool core<V>::add_ci_memory_guard(decoded_cell_build &cell, bool write) {
     if (cell.force_checked || (cell.prefix_cycles & decoded_cell_checked_write)) return false;
     if (!extended_mode_key_enabled) return false;
-#if defined(PC_CI_RAW_ONLY)
     if (!host_mmu_cpl_admitted()) return false;
-#else
-    if (cpl() != 3) return false;
-#endif
     const u32 seg = cell.seg_override < 0
                         ? static_cast<u32>(cell.ea.default_seg)
                         : static_cast<u32>(cell.seg_override);
     u64 required = NSM_PG | NSM_AC_OFF | (NSM_FLAT0 << seg);
     if (write) required |= NSM_FLATW0 << seg;
-#if defined(PC_CI_RAW_ONLY)
     required |= NSM_HOST_MMU;
-#endif
     if (!software_mmu_enabled ||
         (native_capability_compute() & required) != required)
         return false;
@@ -1343,19 +1285,13 @@ template<variants V>
 bool core<V>::add_ci_ed_memory_guard(decoded_cell_build &cell, bool write) {
     if (cell.force_checked || (cell.prefix_cycles & decoded_cell_checked_write)) return false;
     if (!extended_mode_key_enabled) return false;
-#if defined(PC_CI_RAW_ONLY)
     if (!host_mmu_cpl_admitted()) return false;
-#else
-    if (cpl() != 3) return false;
-#endif
     const u32 seg = cell.seg_override < 0
                         ? static_cast<u32>(cell.ea.default_seg)
                         : static_cast<u32>(cell.seg_override);
     u64 required = NSM_PG | NSM_AC_OFF | (NSM_ED0 << seg);
     if (write) required |= NSM_EDW0 << seg;
-#if defined(PC_CI_RAW_ONLY)
     required |= NSM_HOST_MMU;
-#endif
     if (!software_mmu_enabled ||
         (native_capability_compute() & required) != required)
         return false;

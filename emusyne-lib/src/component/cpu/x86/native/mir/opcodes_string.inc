@@ -307,10 +307,8 @@
         e.mmx_spill(true);
         e.xmm_spill(true);
         e.x87_spill(true, true);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         e.e2(MIR_MOV, e.r(e.gret),
              e.m(MIR_T_I64, e.L->host_dispatch_forced_boundary, e.cpu));
-#endif
         e.jmp(e.Lexit);
         e.place(Ldone);
         e.rep_cycle_live = false;

@@ -29,8 +29,9 @@ void core::pgraph_method_as(u32 subchannel, u32 method, u32 parameter) {
             write_notifier(pgraph.dma_notifies, 0);
             notify_interrupt(subchannel, method, parameter);
         } else {
-            if (!defer_completion({deferred_completion::kind::notifier, 0, pgraph.dma_notifies, 0, 0}))
-                write_notifier(pgraph.dma_notifies, 0);
+            deferred_completion notifier{deferred_completion::kind::notifier, 0, pgraph.dma_notifies, 0, 0};
+            place(notifier, 16);
+            if (!defer_completion(notifier)) complete(notifier);
             pgraph.notify = 0;
         }
     }
@@ -166,8 +167,8 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
         if (host.capture_render_commands)
             host.render_commands.emplace_back(graphics::report_capture_t{pgraph.surface, serial});
         if (!clear) {
-            const deferred_completion report{deferred_completion::kind::report, 0, pgraph.context_dma[10],
-                                             parameter & 0xffffff, serial};
+            deferred_completion report{deferred_completion::kind::report, 0, pgraph.context_dma[10], parameter & 0xffffff, serial};
+            place(report, 16);
             if (!defer_completion(report)) complete(report);
         }
         return method_outcome::applied;
@@ -181,8 +182,9 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
         // semaphore's DMA object once the draws before it are done. The desktop Direct3D driver's
         // semaphore is in system memory; it releases a rising count every few draws and throttles
         // on the value.
-        const deferred_completion release{deferred_completion::kind::semaphore, 0, pgraph.dma_semaphore,
-                                          pgraph.semaphore_offset, parameter};
+        deferred_completion release{deferred_completion::kind::semaphore, 0, pgraph.dma_semaphore, pgraph.semaphore_offset,
+                                    parameter};
+        place(release, 4);
         if (!defer_completion(release)) complete(release);
         return method_outcome::applied;
     }
@@ -191,19 +193,18 @@ core::method_outcome core::channel_method(u32 subchannel, u32 method, u32 parame
 
 // A report as a notifier is written: the PTIMER time, then the count, then a zero status, which
 // Direct3D polls for; it sets FFFFFFFFh there first.
-void core::write_report(u32 dma, u32 offset, u32 serial, const u32 *time) {
-    if (!dma) return;
+void core::write_report(const deferred_completion &report) {
+    if (!report.placed) return;
     u32 words[4]{};
-    if (time) {
-        words[0] = time[0];
-        words[1] = time[1];
+    if (report.fenced) {
+        words[0] = report.time[0];
+        words[1] = report.time[1];
     } else {
         if (!ptimer.read(0x400, words[0])) words[0] = 0;
         if (!ptimer.read(0x410, words[1])) words[1] = 0;
     }
-    if (!host.renderer.reports || !host.renderer.reports->read(serial, words[2])) words[2] = 0;
-    dma_address at;
-    if (!dma_translate(dma_decode(dma), offset, sizeof words, at)) return;
+    if (!host.renderer.reports || !host.renderer.reports->read(report.value, words[2])) words[2] = 0;
+    const dma_address &at = report.at;
     dma_store(at, words, sizeof words);
 }
 }

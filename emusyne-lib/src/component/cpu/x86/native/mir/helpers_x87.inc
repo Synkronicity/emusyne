@@ -214,82 +214,14 @@
             }
             case XK_FLDCW:
             {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 const u64 before = c->native_x87_control_admission_class(c->native_state_mask);
-#endif
                 fpu.set_cw(static_cast<u16>(val));
                 c->native_mask_refresh();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 const bool changed = before !=
                     c->native_x87_control_admission_class(c->native_state_mask);
                 return changed;
-#else
-                return 0;
-#endif
             }
             default: return 0;
-        }
-        return 0;
-    }
-
-    static u64 h_x87_spill32(C *c, u64 slot, u64 bits) {
-#if defined(PC_CI_NATIVE_CCALL_PROFILE)
-        cprof(c, CPH_X87_SPILL_ONE);
-#endif
-#ifdef PC_CI_NATIVE_CCALL_PROFILE
-        S(c)->x87_spill_slots++;
-#endif
-        const f32 value = X87::core::native_f32(static_cast<u32>(bits));
-        c->fpu.native_bank_set(slot & 7, static_cast<f64>(value));
-        return 0;
-    }
-
-    static u64 h_x87_spill64(C *c, u64 slot, u64 bits) {
-#if defined(PC_CI_NATIVE_CCALL_PROFILE)
-        cprof(c, CPH_X87_SPILL_ONE);
-#endif
-#ifdef PC_CI_NATIVE_CCALL_PROFILE
-        S(c)->x87_spill_slots++;
-#endif
-        f64 value;
-        memcpy(&value, &bits, sizeof(value));
-        c->fpu.native_bank_set(slot & 7, value);
-        return 0;
-    }
-
-    static u64 h_x87_spill_all32(C *c, u64 mask, u64 b0, u64 b1, u64 b2, u64 b3,
-                                  u64 b4, u64 b5, u64 b6, u64 b7) {
-#if defined(PC_CI_NATIVE_CCALL_PROFILE)
-        cprof(c, CPH_X87_SPILL_ALL);
-#endif
-#ifdef PC_CI_NATIVE_CCALL_PROFILE
-        S(c)->x87_spill_slots += static_cast<u64>(__builtin_popcount(static_cast<u32>(mask)));
-#endif
-        const u64 bits[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
-        const u32 top = c->fpu.top;
-        for (u32 k = 0; k < 8; k++)
-            if (mask & (1u << k)) {
-                const f32 value = X87::core::native_f32(static_cast<u32>(bits[k]));
-                c->fpu.native_bank_set((top + k) & 7, static_cast<f64>(value));
-            }
-        return 0;
-    }
-
-    static u64 h_x87_spill_all64(C *c, u64 mask, u64 b0, u64 b1, u64 b2, u64 b3,
-                                  u64 b4, u64 b5, u64 b6, u64 b7) {
-#if defined(PC_CI_NATIVE_CCALL_PROFILE)
-        cprof(c, CPH_X87_SPILL_ALL);
-#endif
-#ifdef PC_CI_NATIVE_CCALL_PROFILE
-        S(c)->x87_spill_slots += static_cast<u64>(__builtin_popcount(static_cast<u32>(mask)));
-#endif
-        const u64 bits[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
-        const u32 top = c->fpu.top;
-        for (u32 k = 0; k < 8; k++) {
-            if (!(mask & (1u << k))) continue;
-            f64 value;
-            memcpy(&value, &bits[k], sizeof(value));
-            c->fpu.native_bank_set((top + k) & 7, value);
         }
         return 0;
     }

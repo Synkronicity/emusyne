@@ -29,7 +29,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recording", type=Path, default=Path("C:/dev/deus-ex-intro.zip"))
     parser.add_argument("--kit", type=Path, default=Path("C:/dev/emusyne-notes/pc-host-kit"))
-    parser.add_argument("--exe", type=Path, default=root / "cmake-build-windows-clang-mingw-release/emusyne-gui/emusyne-gui.exe")
+    parser.add_argument("--exe", type=Path, default=root / "cmake-build-windows-whp-release/emusyne-gui/emusyne-gui.exe")
     parser.add_argument("--run-dir", type=Path, default=root / "cmake-build-whp-benchmark")
     parser.add_argument("--tier", choices=("ci", "native"), default="ci")
     parser.add_argument("--native-backend", choices=("mir", "hybrid"), default="mir")
@@ -79,7 +79,6 @@ def main():
         "C:/llvm-mingw/bin", "C:/llvm-mingw/x86_64-w64-mingw32/bin",
         "C:/dev/deps/SDL3-3.4.12/x86_64-w64-mingw32/bin", env["PATH"]])
     env["TEMP"] = env["TMP"] = str(scratch)
-    env["PC_HOST_MMU"] = "1"
     env.setdefault("PC_BENCH_PROGRESS_EVERY", "1000")
     env["PC_BENCH_CPU"] = args.cpu
     env["PC_BENCH_CPU_MHZ"] = str(args.cpu_mhz)

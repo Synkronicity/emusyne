@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../resident/host_service_ids.h"
 #include <psapi.h>
 #include <winhvplatform.h>
 #include "whp_runtime.h"
@@ -8,6 +9,7 @@
 #include "whp_stage1.h"
 #include "whp_profile_stack.h"
 #include "helpers/console_diagnostics.h"
+#include "helpers/test_env.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -235,7 +237,7 @@ void gate(unsigned vector, const void *handler, uint8_t ist = 1) {
 }
 
 // MONITORX/MWAITX: the store itself wakes the waiter, with no VM exit.
-constexpr unsigned dynamic_service = 18;
+constexpr unsigned dynamic_service = host_memory::service_id::dynamic;
 struct dynamic_timer_state {
     alignas(64) volatile uint64_t target{};
     alignas(64) volatile LONG fired{};
@@ -381,7 +383,7 @@ bool calibrate_counter() {
     const uint64_t after = __rdtsc();
     dynamic.offset = static_cast<int64_t>(value.Reg64 - (before / 2 + after / 2));
     uint64_t grace_us = 20;
-    if (const char *value = std::getenv("WHP_DYNAMIC_GRACE_US")) grace_us = std::strtoull(value, nullptr, 10);
+    if (const char *value = test_env("WHP_DYNAMIC_GRACE_US")) grace_us = std::strtoull(value, nullptr, 10);
     dynamic.grace = dynamic.hz * grace_us / 1'000'000;
     if (console_diagnostics)
         std::fprintf(stderr, "[whp-hybrid] counter=TSC %.6f MHz offset=%lld wait=%s grace=%llu us\n",
@@ -793,7 +795,7 @@ bool add_memory(void *pointer, size_t bytes, bool writable, bool executable) {
 }
 
 namespace {
-constexpr unsigned fill_service = 19;
+constexpr unsigned fill_service = host_memory::service_id::fill;
 struct fill_request { uint64_t address; };
 int host_fill(void *, void *request) noexcept {
     const uintptr_t address = static_cast<fill_request *>(request)->address & ~uintptr_t{4095};
@@ -830,7 +832,7 @@ bool fill_memory(uint64_t address) {
 
 namespace {
 constexpr size_t commit_chunk = 2ull << 20;
-constexpr unsigned commit_service = 20;
+constexpr unsigned commit_service = host_memory::service_id::commit;
 struct lazy_region {
     uintptr_t base{};
     size_t bytes{};
@@ -1006,7 +1008,7 @@ size_t release_memory(void *address, size_t bytes) {
 extern "C" uint32_t whp_commit_memory(void *address, size_t bytes) { return commit_memory(address, bytes); }
 extern "C" size_t whp_release_memory(void *address, size_t bytes) { return release_memory(address, bytes); }
 namespace {
-constexpr unsigned host_commit_service = 22;
+constexpr unsigned host_commit_service = host_memory::service_id::host_commit;
 uint32_t commit_host(uintptr_t address, size_t bytes) noexcept {
     if (VirtualAlloc(reinterpret_cast<void *>(address), bytes, MEM_COMMIT, PAGE_READWRITE)) return 0;
     const DWORD error = GetLastError();
@@ -1127,7 +1129,7 @@ bool attach_current_thread() {
 bool initialize() {
     if (state.initialized) return true;
     if (vm_generation) forget_vm();
-    if (const char *value = std::getenv("WHP_LARGE_BACKING")) state.large_backing = std::strcmp(value, "0") != 0;
+    if (const char *value = test_env("WHP_LARGE_BACKING")) state.large_backing = std::strcmp(value, "0") != 0;
     if (console_diagnostics)
         std::fprintf(stderr, "[whp] large stable-backing leaves=%s; guest aliases remain 4 KiB\n",
                      state.large_backing ? "on" : "off");
@@ -1171,7 +1173,6 @@ bool initialize() {
     //   2: AVX2 state plus the XSAVEOPT, XSAVEC and XSAVES forms.
     //   3: the host's own XSAVE features.
     unsigned attempt = 0;
-    if (const char *value = std::getenv("WHP_SETUP")) attempt = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
     bool apic_emulated = false, set_up = false;
     for (; attempt < 4 && !set_up; ++attempt) {
         if (attempt == 1 && !host_cet) continue;

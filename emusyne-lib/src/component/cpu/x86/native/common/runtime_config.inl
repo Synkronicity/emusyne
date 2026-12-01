@@ -1,7 +1,5 @@
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 void core<V>::native_host_dispatch_init() requires(hot_slow) {
-#if X86_JIT_HAVE_NATIVE
     if (native_host_dispatch_landing_context) return;
     using J = x86_native_jit<V>;
     MIR_context_t mc = J::create_mir_context();
@@ -20,23 +18,15 @@ void core<V>::native_host_dispatch_init() requires(hot_slow) {
     native_host_dispatch_landing_context = mc;
     native_host_dispatch_fallback = fallback;
     native_mask_refresh();
-#else
-    fprintf(stderr,
-            "[x86-host-dispatch] HOT/SLOW requires the native MIR backend\n");
-    std::abort();
-#endif
 }
 
 template<variants V>
 void core<V>::native_host_dispatch_destroy() requires(hot_slow) {
-#if X86_JIT_HAVE_NATIVE
     auto mc = static_cast<MIR_context_t>(native_host_dispatch_landing_context);
     if (!mc) return;
     native_host_dispatch_aperture = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if defined(PC_CI_RUNTIME_PROFILES)
     note_aperture_profile();
-#endif
 #endif
     native_host_dispatch_context_aperture = nullptr;
     native_host_dispatch_slow_aperture = nullptr;
@@ -55,14 +45,12 @@ void core<V>::native_host_dispatch_destroy() requires(hot_slow) {
     native_host_dispatch_landing_context = nullptr;
     MIR_gen_finish(mc);
     MIR_finish(mc);
-#endif
 }
 
 template<variants V>
 bool core<V>::native_host_dispatch_prefix_owner_is_direct(u32 eip, bool require_native_body) const {
     if constexpr (!(traits::timing_p5 || traits::timing_p6)) return false;
     else {
-#if X86_JIT_HAVE_NATIVE
     if (!native_host_dispatch_user_key_valid || !native_host_dispatch_aperture) return false;
     auto **slots = static_cast<void **>(native_host_dispatch_aperture);
     const u32 linear = segd[SEG_CS].base + eip;
@@ -77,12 +65,8 @@ bool core<V>::native_host_dispatch_prefix_owner_is_direct(u32 eip, bool require_
     if (!qualified || !require_native_body) return qualified;
     auto *nb = static_cast<typename x86_native_jit<V>::native_block *>(owner->native);
     return owner->native_live && nb && nb->entry == entry;
-#else
-    return false;
-#endif
     }
 }
-#endif
 
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
 template<variants V>
@@ -158,7 +142,6 @@ bool core<V>::configure_fpu_guard([[maybe_unused]] u8 *page, [[maybe_unused]] vo
             offset = reinterpret_cast<i64>(page + 4096 - 8) - reinterpret_cast<i64>(this);
             if (offset < INT32_MIN || offset > INT32_MAX) return false;
         }
-        if (const char *off = test_env("PARA_FPU_GUARD"); off && !std::strcmp(off, "0")) protect = nullptr; // TEMP A/B
         native_fpu_guard_protect = page ? protect : nullptr;
         native_fpu_guard_offset = native_fpu_guard_protect ? static_cast<i32>(offset) : 0;
         native_fpu_guard_applied = -1;
@@ -261,7 +244,6 @@ void core<V>::native_sample_sse_mode() {
 template<variants V>
 void core<V>::native_bring_up() {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         if (native_state) return;
         if (!cached_chain_enabled || !physical_block_cache_enabled ||
             !software_mmu_enabled || !stack_cache_enabled ||
@@ -327,12 +309,10 @@ void core<V>::native_bring_up() {
 #endif
         st->dynamic_timing = dynamic_timing;
         st->dynamic_charges = native_charges_cycles();
-        st->wait_loops_idle = wait_loops_idle && !(test_env("X86_WAIT_LOOPS_IDLE") && !std::strcmp(test_env("X86_WAIT_LOOPS_IDLE"), "0"));
+        st->wait_loops_idle = wait_loops_idle;
         st->region_supervisor_memory = region_supervisor_memory;
-        if (const char *value = test_env("PC_CI_SSE_V128")) st->sse_v128 = std::strcmp(value, "0") != 0;
         if (const char *value = test_env("PC_CI_SSE_RUNS")) st->sse_runs_enabled = std::strcmp(value, "0") != 0;
         if (const char *value = test_env("PC_CI_SSE_EXACT_ARMS")) st->sse_exact_arms = std::strcmp(value, "0") != 0;
-        if (const char *value = test_env("PC_CI_REP_BULK")) st->rep_bulk = std::strcmp(value, "0") != 0;
         if (const char *value = test_env("PC_CI_SSE_FAST")) {
             sse_exact_flags = std::strcmp(value, "0") == 0;
             st->sse_fast = !sse_exact_flags;
@@ -342,7 +322,6 @@ void core<V>::native_bring_up() {
         st->para_enabled = execution_options.para;
         st->para_segmented = execution_options.para_segmented;
         if (const char *value = test_env("PC_CI_PARA")) st->para_enabled = std::strcmp(value, "1") == 0;
-#if defined(EMUSYNE_X64_PARA)
         const char *const fp_errors_off = test_env("PARA_FP_ERRORS");
         st->real_ts = st->para_enabled && !(fp_errors_off && !std::strcmp(fp_errors_off, "0"));
         if (const char *const off = test_env("PARA_REAL_TS"); off && !std::strcmp(off, "0")) st->real_ts = false; // TEMP A/B
@@ -352,8 +331,6 @@ void core<V>::native_bring_up() {
         st->real_ts_check = st->real_ts && test_env("PARA_REAL_TS_CHECK");
         native_real_ts = st->real_ts;
         native_sync_ts();
-#endif
-        if (const char *value = test_env("PC_CI_PARA_DEVICE")) st->para_device = std::strcmp(value, "0") != 0;
         if (st->para_recipes.empty()) {
             typename J::reconstruction_recipe recipe{};
             recipe.count = 10;
@@ -383,11 +360,9 @@ void core<V>::native_bring_up() {
         {
             const char *mir = test_env("PC_CI_PARA_MIR");
             st->para_only = st->para_enabled && !(mir && std::strcmp(mir, "1") == 0);
-            if (const char *v = test_env("PC_CI_PARA_LOOP_FAST")) st->para_loop_fast_deadline = std::strcmp(v, "0") != 0;
             if (const char *v = test_env("PC_CI_PARA_REAL")) st->para_real_mode = std::strcmp(v, "0") != 0;
             if (const char *v = test_env("PC_CI_PARA_SEG")) st->para_segmented = std::strcmp(v, "1") == 0;
             if (const char *v = test_env("PC_CI_PARA_REGIONS")) st->para_regions = std::strcmp(v, "0") != 0;
-            if (const char *v = test_env("PC_CI_PARA_REGIONS_PINNED")) st->para_regions_pinned = std::strcmp(v, "0") != 0;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (execution_options.native_diagnostics.para_check) st->para_regions = false;
 #endif
@@ -396,10 +371,6 @@ void core<V>::native_bring_up() {
                 native_host_dispatch_segmented_hot &= std::strcmp(v, "0") != 0;
             native_cs_limit_pin_enabled = st->para_enabled && st->para_only;
             native_cs_limit_pin_hot = native_cs_limit_pin_enabled;
-            if (const char *v = test_env("PC_CI_PARA_CS_PIN")) {
-                native_cs_limit_pin_enabled &= std::strcmp(v, "0") != 0;
-                native_cs_limit_pin_hot = native_cs_limit_pin_enabled && std::strcmp(v, "1") != 0;
-            }
             st->para_cs_pin_hot = native_cs_limit_pin_hot;
             const char *helper = test_env("PC_CI_PARA_HELPER");
             st->para_helper = !(helper && std::strcmp(helper, "0") == 0);
@@ -428,39 +399,13 @@ void core<V>::native_bring_up() {
 #endif
         st->el1_direct_read = native_el1_direct_read_want;
         native_fault_ucontext = st->fault_ucontext = true;
-#if defined(__aarch64__) || defined(EMUSYNE_X64_PARA)
         native_fault_site_meta = st->fault_site_meta = true;
         native_fault_flag_pin = st->fault_flag_pin = true;
-#else
-        native_fault_site_meta = st->fault_site_meta = false;
-        native_fault_flag_pin = st->fault_flag_pin = false;
-#endif
         native_fault_flag_nzcv = st->fault_flag_nzcv =
             X86_JIT_FLAG_NZCV && st->fault_flag_pin;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         st->host_dispatch = true;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        st->host_dispatch_only = true;
-#endif
-        if (st->host_dispatch_only) {
-            st->retstack = false;
-            st->linkcache = false;
-            st->sl_refill = false;
-        }
-#endif
-        if (st->linkcache && !st->lcache) {
-            st->lcache = J::state::allocate_link_cache(st->lc_entries);
-            native_link_cache = st->lcache.get();
-        } else if (!st->linkcache) {
-            native_link_cache = nullptr;
-        }
-        bool need_slow_directory = st->slowlink && st->linkcache;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
-        need_slow_directory = need_slow_directory ||
-                              (st->slowlink && st->host_dispatch_only);
-#endif
-        if (need_slow_directory)
-            st->slcache = J::state::allocate_link_cache(st->sl_entries);
+        native_link_cache = nullptr;
+        if (st->slowlink) st->slcache = J::state::allocate_link_cache(st->sl_entries);
         native_slow_link_cache = st->slcache.get();
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         st->diagnostics = execution_options.native_diagnostics;
@@ -496,23 +441,12 @@ void core<V>::native_bring_up() {
             st->tiered_compilation,
             "explicit JIT configuration");
         native_reattach_decoded();
-#else
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            fprintf(stderr, "[x86-native] JIT requested but this build has no native tier "
-                            "(unsupported host); using the cached "
-                            "interpreter\n");
-        }
-#endif
     }
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 void core<V>::native_host_dispatch_backend_ready() requires(hot_slow) {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st || !st->host_dispatch) return;
@@ -523,15 +457,12 @@ void core<V>::native_host_dispatch_backend_ready() requires(hot_slow) {
                     "aperture, a prefixed resolver, and complete backend callbacks\n");
             std::abort();
         }
-#endif
     }
 }
-#endif
 
 template<variants V>
 void core<V>::native_destroy() {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if X86_JIT_HAVE_NATIVE
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st) return;
@@ -563,7 +494,6 @@ void core<V>::native_destroy() {
 #if defined(PC_CI_RUNTIME_PROFILES)
         J2::dump_profile_map(st);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (st->host_dispatch) {
 #if defined(PC_CI_RUNTIME_PROFILES)
             if (st->stats) {
@@ -581,21 +511,14 @@ void core<V>::native_destroy() {
                             static_cast<unsigned long long>(native_host_dispatch_seen_key[n]),
                             static_cast<unsigned long long>(native_host_dispatch_seen_count[n]));
                 fputc('\n', stderr);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 fprintf(stderr,
                         "[x86-host-dispatch-ci-owner] fills=%llu direct-handoffs=%llu\n",
                         static_cast<unsigned long long>(st->host_dispatch_ci_owner_fills),
                         static_cast<unsigned long long>(st->host_dispatch_ci_handoffs));
-#endif
             }
 #endif
             if (host_dispatch_reset) host_dispatch_reset(bus_ptr);
         }
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        native_host_dispatch_fallback = nullptr;
-        native_host_dispatch_aperture = nullptr;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         native_host_dispatch_resolver = nullptr;
         native_host_dispatch_dynamic_boundary = nullptr;
         native_host_dispatch_forced_boundary = nullptr;
@@ -607,8 +530,6 @@ void core<V>::native_destroy() {
         std::fill(std::begin(native_validation_load_pc), std::end(native_validation_load_pc), 0);
         native_validation_fault_handoff = nullptr;
         native_dispatch_validation_owner = nullptr;
-#endif
-#endif
         native_state = nullptr;
 #if defined(PC_CI_RUNTIME_PROFILES)
         native_stats_log = false;
@@ -649,11 +570,7 @@ void core<V>::native_destroy() {
                 (unsigned long long)st->para_device_promote_rejects,
                 (unsigned long long)st->para_cs_pinned, (unsigned long long)st->para_cs_pin_rejects,
                 (unsigned long long)st->para_cs_pin_retired, cs_pin, cs_pin_generation,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 static_cast<unsigned long long>(para_region_fallbacks));
-#else
-                0ull);
-#endif
             for (const auto &s : st->para_cs_shapes)
                 fprintf(stderr, "[x86-para]   CS %04x base=%08x limit=%08x mode=%02x: %llu compiles\n",
                     s.sel, s.base, s.limit, u32(s.mode), (unsigned long long)s.compiles);
@@ -683,12 +600,6 @@ void core<V>::native_destroy() {
                 std::fclose(map);
             }
         }
-        if (const char *why_path = getenv("PC_CI_REGION_WHY")) { // TEMP diag
-            if (FILE *wf = fopen(why_path, "w")) {
-                for (const auto &[eip, why] : diag_region_why) fprintf(wf, "%08x %u %u\n", eip, why & 0xff, why >> 8);
-                fclose(wf);
-            }
-        }
         if (st->para_report) {
             u64 mir_entries = 0;
             for (u32 n = 1; n < J::state::para_reason_count; ++n) mir_entries += st->para_reject_entries[n];
@@ -711,7 +622,6 @@ void core<V>::native_destroy() {
             }
         }
         delete st;
-#endif
     }
 }
 
@@ -733,7 +643,7 @@ void core<V>::native_board_policy_changed() {
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st) return;
-        st->wait_loops_idle = wait_loops_idle && !(test_env("X86_WAIT_LOOPS_IDLE") && !std::strcmp(test_env("X86_WAIT_LOOPS_IDLE"), "0"));
+        st->wait_loops_idle = wait_loops_idle;
         st->region_supervisor_memory = region_supervisor_memory;
         native_reset();
     }
@@ -755,13 +665,7 @@ void core<V>::native_reset() {
         native_code_write_ci_resume_pending = false;
         native_memory_reflect_ci_resume_pending = false;
         native_code_write_ci_resume_exit_after_retry = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if (st->host_dispatch && host_dispatch_reset) host_dispatch_reset(bus_ptr);
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-        native_host_dispatch_fallback = nullptr;
-        native_host_dispatch_aperture = nullptr;
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         native_host_dispatch_resolver = nullptr;
         native_host_dispatch_dynamic_boundary = nullptr;
         native_host_dispatch_forced_boundary = nullptr;
@@ -773,16 +677,12 @@ void core<V>::native_reset() {
         std::fill(std::begin(native_validation_load_pc), std::end(native_validation_load_pc), 0);
         native_validation_fault_handoff = nullptr;
         native_dispatch_validation_owner = nullptr;
-#endif
         native_host_dispatch_state_key = ~0ull;
         native_host_dispatch_user_key_valid = false;
         native_cs_limit_pin = 0xFFFF'FFFFu;
         native_cs_pin_generation = 0;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if defined(PC_CI_RUNTIME_PROFILES)
         note_aperture_profile();
-#endif
-#endif
 #endif
         J::drain(st);
 #if defined(EMUSYNE_X64_PARA)
@@ -811,9 +711,6 @@ void core<V>::native_reset() {
         st->checked_demotion_queue.clear();
         st->checked_ram_runs = {};
         st->cache.clear();
-        if (st->lcache)
-            memset(st->lcache.get(), 0,
-                   sizeof(typename J::link_cache_entry) * st->lc_entries);
         if (st->slcache)
             memset(st->slcache.get(), 0,
                    sizeof(typename J::link_cache_entry) * st->sl_entries);
@@ -862,7 +759,6 @@ template<variants V>
 void core<V>::native_reattach_decoded() {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
         if (!native_state) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         for (const auto &[key, block] : persistent_current) {
             if (!block || !block->valid) continue;
             if (!code_page_version) continue;
@@ -872,11 +768,6 @@ void core<V>::native_reattach_decoded() {
             if (!current) continue;
             native_attach(*block);
         }
-#else
-        for_each_retained_decoded([this](decoded_block &block) {
-            if (block.valid) native_attach(block);
-        });
-#endif
     }
 }
 
@@ -886,9 +777,7 @@ void core<V>::native_restart_catalog() {
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st || st->catalog_path.empty() || !code_page_version) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (!native_host_dispatch_backend_available()) return;
-#endif
         J::catalog_load(st);
         J::catalog_start(this, st);
     }
@@ -901,24 +790,12 @@ bool core<V>::native_prepare_compiler_layout() {
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st) return false;
         if (st->layout_ready) return true;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (st->host_dispatch && !native_host_dispatch_backend_available()) {
             fprintf(stderr,
                     "[x86-native] fatal: HOT/SLOW driver construction requires "
                     "the complete always-on host-MMU aperture backend\n");
             std::abort();
         }
-#else
-        if (st->host_dispatch &&
-            (!host_dispatch_publish || !native_host_dispatch_context_aperture)) {
-            fprintf(stderr,
-                    "[x86-native] fatal: PC_CI_NATIVE_HOST_DISPATCH requires "
-                    "the process host-MMU/context aperture\n");
-            std::abort();
-        }
-#endif
-#endif
         J::install_native_pointers(this);
         st->layout = J::make_layout(this);
         st->continuation_target_offset = static_cast<u64>(

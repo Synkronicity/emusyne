@@ -16,7 +16,6 @@
 #endif
         return next;
     }
-#if X86_JIT_SHARED_BOUNDARY
     static i64
     h_burst_step_shared(void *cpu, void *source, i64 source_eip) {
         C *c = static_cast<C *>(cpu);
@@ -50,8 +49,6 @@
 #endif
         return next;
     }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 #if X86_JIT_X64_PIN
     static i64 h_x64_validate_owner(void *opaque, void *, i64) {
         auto *cpu = static_cast<C *>(opaque);
@@ -77,7 +74,6 @@
         return static_cast<C *>(cpu)->rearm_cached_block_sources(
             *static_cast<typename C::decoded_block *>(owner));
     }
-#endif
     static void X86_PARA_C_ABI h_x64_x87_acquire(void *opaque) {
 #if X86_JIT_X64_PIN
         auto *cpu = static_cast<C *>(opaque);
@@ -107,8 +103,7 @@
     static void build_driver(C *c, state *st) {
         MIR_context_t mc = st->ctx;
         build_x64_flags_release(mc, st);
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) && \
-    X86_JIT_GPR_PIN_CALLER && X86_JIT_FLAG_NZCV
+#if defined(__aarch64__) && X86_JIT_FLAG_NZCV
         const auto validator_hash = make_native_span_hash(mc);
         size_t validator_bytes{};
         void *const validator = make_native_validator(mc, st->layout.validator, validator_hash,
@@ -144,7 +139,6 @@
         record_profile_driver(st, validator_region_hash.entry, validator_region_hash.bytes,
                               {{0, PM_DRIVER_HASH, 0}});
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && X86_JIT_SHARED_BOUNDARY
         if (st->host_dispatch) {
             c->native_host_dispatch_validation_handoff = validator;
             c->native_host_dispatch_validation_many_handoff = validator_many;
@@ -156,7 +150,6 @@
             for (u32 n = 0; n < 2; ++n)
                 c->native_validation_load_pc[8 + n] = validator_region_hash.load_pc[n];
         }
-#endif
 #endif
         if (install_shared_driver(st)) return;
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -184,13 +177,8 @@
         const std::string suffix = instance ? "_" + std::to_string(instance) : std::string();
         MIR_module_t mod = MIR_new_module(mc, ("x86drvmod" + suffix).c_str());
         MIR_type_t rt = MIR_T_I64;
-#if X86_JIT_SHARED_BOUNDARY
         MIR_item_t pstep = MIR_new_proto(mc, ("x86drvstep" + suffix).c_str(), 1, &rt, 3, MIR_T_P,
                                          "cpu", MIR_T_P, "source", MIR_T_I64, "source_eip");
-#else
-        MIR_item_t pstep = MIR_new_proto(mc, ("x86drvstep" + suffix).c_str(), 1, &rt, 1, MIR_T_P,
-                                         "cpu");
-#endif
         MIR_item_t fi = MIR_new_func(mc, ("x86driver" + suffix).c_str(), 0, nullptr, 2, MIR_T_P,
                                      "cpu", MIR_T_P, "entry");
         MIR_func_t fn = fi->u.func;
@@ -211,14 +199,13 @@
 #if X86_JIT_PC_RESIDENT
         MIR_reg_t gpc = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gpc", X86_JIT_HR_PC);
 #endif
-#if X86_JIT_X64_PIN || (X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER)
+#if X86_JIT_X64_PIN
         MIR_reg_t gmask = MIR_new_func_reg(mc, fn, MIR_T_I64, "gmask");
 #else
         MIR_reg_t gmask = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gmask", X86_JIT_HR_MASK);
 #endif
         MIR_reg_t gbudget =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gbudget", X86_JIT_HR_BUDGET);
-#if X86_JIT_GPR_PIN
         static constexpr const char *ghr[8] = {
             X86_JIT_HR_G0, X86_JIT_HR_G1, X86_JIT_HR_G2, X86_JIT_HR_G3,
             X86_JIT_HR_G4, X86_JIT_HR_G5, X86_JIT_HR_G6, X86_JIT_HR_G7
@@ -229,22 +216,12 @@
             snprintf(rn, sizeof rn, "gg%u", n);
             gg[n] = MIR_new_global_func_reg(mc, fn, MIR_T_I64, rn, ghr[n]);
         }
-#elif X86_JIT_REGPIN_COUNT
-        MIR_reg_t gg0 = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gg0", X86_JIT_HR_G0);
-#endif
 #if X86_JIT_FLAG_NZCV
         MIR_reg_t fnzcv =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "fnzcv", "r6");
-#if X86_JIT_NZCV_AUX_RESIDENT
         MIR_reg_t faux =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "faux", "r12");
 #endif
-#endif
-#if X86_JIT_SHARED_BOUNDARY
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        MIR_reg_t gsource = MIR_new_func_reg(mc, fn, MIR_T_I64, "gsource");
-        MIR_reg_t gentry = MIR_new_func_reg(mc, fn, MIR_T_I64, "gentry");
-#else
 #if X86_JIT_X64_PIN
         MIR_reg_t gsource = MIR_new_func_reg(mc, fn, MIR_T_I64, "gsource");
 #else
@@ -253,8 +230,6 @@
 #endif
         MIR_reg_t gentry =
             MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gentry", X86_JIT_HR_ENTRY);
-#endif
-#endif
         MIR_reg_t t = MIR_new_func_reg(mc, fn, MIR_T_I64, "t");
 #if defined(__aarch64__)
         {
@@ -278,10 +253,8 @@
         MIR_reg_t t5 = MIR_new_func_reg(mc, fn, MIR_T_I64, "t5");
         MIR_reg_t tfn = MIR_new_func_reg(mc, fn, MIR_T_I64, "tfn");
         MIR_label_t Lloop = MIR_new_label(mc), Lret = MIR_new_label(mc);
-#if X86_JIT_SHARED_BOUNDARY
         MIR_label_t Lcall = MIR_new_label(mc), Lcall_published = MIR_new_label(mc);
         MIR_label_t Lscheduled_exit = MIR_new_label(mc);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         MIR_label_t Lhost_fallback = MIR_new_label(mc);
         MIR_label_t Lowner_ci = MIR_new_label(mc);
         MIR_label_t Lowner_validate = MIR_new_label(mc);
@@ -290,12 +263,8 @@
         MIR_label_t Lcall_reload = MIR_new_label(mc);
         MIR_label_t Lcompile_exit = MIR_new_label(mc);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         MIR_label_t Lfldcw_boundary = MIR_new_label(mc);
         MIR_label_t Lhost_dispatch = MIR_new_label(mc);
-#endif
-#endif
-#endif
         const auto AP = [&](MIR_insn_t in) {
 #if X86_JIT_X64_PIN
             if (st->x64_flags_release && in->code == MIR_MOV && in->ops[0].mode == MIR_OP_MEM &&
@@ -304,9 +273,6 @@
                     st->layout.host_dispatch_guard_handoff, st->layout.host_dispatch_validation_handoff,
                     st->layout.host_dispatch_validation_many_handoff, st->layout.host_dispatch_validation_region_handoff,
                     st->layout.host_dispatch_dynamic_boundary, st->layout.host_dispatch_forced_boundary
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_COMPANION)
-                    , st->layout.host_dispatch_ci_thunk
-#endif
                 };
                 for (u32 n = 0; n < std::size(offsets); ++n) if (in->ops[0].u.mem.disp == offsets[n]) {
                     auto *slot = &st->x64_driver_labels[n];
@@ -369,43 +335,29 @@
         const auto load_nzcv_bank = [&]() {
             AP(MIR_new_insn(mc, MIR_MOV, R(fnzcv),
                             MIR_new_mem_op(mc, MIR_T_U32, st->layout.f_nzcv, gcpu, 0, 1)));
-#if X86_JIT_NZCV_AUX_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV, R(faux),
                             MIR_new_mem_op(mc, MIR_T_U16, st->layout.f_pa, gcpu, 0, 1)));
-#endif
         };
         const auto store_nzcv_bank = [&]() {
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_U32, st->layout.f_nzcv, gcpu, 0, 1),
                             R(fnzcv)));
-#if X86_JIT_NZCV_AUX_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_U16, st->layout.f_pa, gcpu, 0, 1), R(faux)));
-#endif
         };
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_ENTRY);
 #endif
         AP(MIR_new_insn(mc, MIR_MOV, R(gcpu), R(arg)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH) && X86_JIT_SHARED_BOUNDARY
         if (st->host_dispatch) {
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                                                                   Lhost_fallback
-#else
-                                                                  Lcall
-#endif
                                                                   )));
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                                            st->layout.host_dispatch_resolver, gcpu, 0, 1),
-#else
-                                           st->layout.host_dispatch_fallback, gcpu, 0, 1),
-#endif
                             R(t)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc, Lowner_ci)));
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
@@ -424,7 +376,7 @@
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64, st->layout.validation_fault_handoff,
                                            gcpu, 0, 1), R(t)));
-#if !defined(__aarch64__) || !X86_JIT_GPR_PIN_CALLER || !X86_JIT_FLAG_NZCV
+#if !defined(__aarch64__) || !X86_JIT_FLAG_NZCV
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
                                            st->layout.host_dispatch_validation_many_handoff,
@@ -439,7 +391,6 @@
                                            gcpu, 0, 1),
                             R(t)));
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc, Lfldcw_boundary)));
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I64,
@@ -452,29 +403,19 @@
                                            st->layout.host_dispatch_forced_boundary,
                                            gcpu, 0, 1),
                             R(t)));
-#endif
-#endif
         }
-#endif
 #if X86_JIT_PC_RESIDENT
         AP(MIR_new_insn(mc, MIR_MOV, R(gpc),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
 #endif
-#if X86_JIT_GPR_PIN
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV, R(gg[n]),
                             MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[n], gcpu, 0, 1)));
-#elif X86_JIT_REGPIN_COUNT
-        AP(MIR_new_insn(mc, MIR_MOV, R(gg0),
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1)));
-#endif
 #if X86_JIT_FLAG_NZCV
         load_nzcv_bank();
 #endif
-#if !X86_JIT_GPR_PIN || X86_JIT_GPR_PIN_CALLER
         AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
-#endif
         reload_budget();
         AP(MIR_new_insn(mc, MIR_LADDR, R(t), MIR_new_label_op(mc, Lloop)));
         AP(MIR_new_insn(mc, MIR_MOV, R(gret), R(t)));
@@ -508,15 +449,6 @@
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESUME);
 #endif
-#if X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        AP(MIR_new_insn(mc, MIR_MOV, R(gsource),
-                        MIR_new_mem_op(mc, MIR_T_I64, st->layout.boundary_source, gcpu, 0, 1)));
-        AP(MIR_new_insn(mc, MIR_MOV, R(gentry),
-                        MIR_new_mem_op(mc, MIR_T_U32, st->layout.boundary_entry, gcpu, 0, 1)));
-        AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
-                        MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
-#endif
-#if X86_JIT_SHARED_BOUNDARY
         AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lcall_published), R(gsource),
                         MIR_new_int_op(mc, 0)));
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -558,394 +490,14 @@
         AP(MIR_new_insn(mc, MIR_MOV, R(t4),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
-        if (!st->host_dispatch_only) {
-#endif
-        native_block probe{};
-#if defined(PC_CI_RUNTIME_PROFILES)
-        PM(PM_DRIVER_RETSTACK);
-#endif
-        {
-            MIR_label_t Lrs_notret = MIR_new_label(mc), Lrs_edges = MIR_new_label(mc);
-            MIR_label_t Lrs_fill = MIR_new_label(mc);
-            const i64 o_rsret = off2(&probe, &probe.rs_ret);
-            const i64 o_rscall = off2(&probe, &probe.rs_call);
-            const i64 o_rsft = off2(&probe, &probe.rs_fallthrough);
-            const i64 o_reip = off2(&probe, &probe.redge_eip);
-            const i64 o_rreq = off2(&probe, &probe.redge_req);
-            const i64 o_ragen = off2(&probe, &probe.redge_agen);
-            const i64 o_rvp = off2(&probe, &probe.owner_vp);
-            const i64 o_rvv = off2(&probe, &probe.redge_vv);
-            const i64 o_rent = off2(&probe, &probe.redge_entry);
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                            MIR_new_mem_op(mc, MIR_T_U8, o_rsret, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lrs_notret), R(t2),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_U32, st->layout.rsp, gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lrs_edges), R(t5),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_SUB, R(t5), R(t5), MIR_new_int_op(mc, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV,
-                            MIR_new_mem_op(mc, MIR_T_U32, st->layout.rsp, gcpu, 0, 1), R(t5)));
-            AP(MIR_new_insn(mc, MIR_AND, R(t3), R(t5),
-                            MIR_new_int_op(mc, C::NATIVE_RET_STACK - 1)));
-            AP(MIR_new_insn(mc, MIR_LSH, R(t3), R(t3), MIR_new_int_op(mc, 4)));
-            AP(MIR_new_insn(mc, MIR_ADD, R(t3), R(t3), R(gcpu)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.rstack, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lrs_edges), R(t5), R(t4)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t3),
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.rstack + 8, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_I64, o_rent, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lrs_fill), R(t5),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                            MIR_new_mem_op(mc, MIR_T_U32, o_reip, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_XOR, R(t2), R(t2), R(t4)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                            MIR_new_mem_op(mc, MIR_T_I64, o_rreq, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_AND, R(t), R(t), R(gmask)));
-            AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(t)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                            MIR_new_mem_op(mc, MIR_T_I64, o_ragen, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.fetchagen, gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_XOR, R(t), R(t), R(tfn)));
-            AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(t)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                            MIR_new_mem_op(mc, MIR_T_I64, o_rvp, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t), MIR_new_mem_op(mc, MIR_T_U32, 0, t, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                            MIR_new_mem_op(mc, MIR_T_U32, o_rvv, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_XOR, R(t), R(t), R(tfn)));
-            AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(t)));
-            AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lrs_edges), R(t2),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_JMPI, R(t5)));
-            AP(Lrs_fill);
-            AP(MIR_new_insn(mc, MIR_MOV,
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.rfill_rec, gcpu, 0, 1),
-                            R(t3)));
-            AP(MIR_new_insn(mc, MIR_MOV,
-                            MIR_new_mem_op(mc, MIR_T_U32, st->layout.rfill_eip, gcpu, 0, 1),
-                            R(t4)));
-            AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lrs_edges)));
-            AP(Lrs_notret);
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                            MIR_new_mem_op(mc, MIR_T_U8, o_rscall, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lrs_edges), R(t2),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_U32, st->layout.rsp, gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_AND, R(t3), R(t5),
-                            MIR_new_int_op(mc, C::NATIVE_RET_STACK - 1)));
-            AP(MIR_new_insn(mc, MIR_LSH, R(t3), R(t3), MIR_new_int_op(mc, 4)));
-            AP(MIR_new_insn(mc, MIR_ADD, R(t3), R(t3), R(gcpu)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                            MIR_new_mem_op(mc, MIR_T_U32, o_rsft, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV,
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.rstack, t3, 0, 1), R(t2)));
-            AP(MIR_new_insn(mc, MIR_MOV,
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.rstack + 8, t3, 0, 1),
-                            R(gsource)));
-            AP(MIR_new_insn(mc, MIR_ADD, R(t5), R(t5), MIR_new_int_op(mc, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV,
-                            MIR_new_mem_op(mc, MIR_T_U32, st->layout.rsp, gcpu, 0, 1), R(t5)));
-            AP(Lrs_edges);
-        }
-#if defined(PC_CI_RUNTIME_PROFILES)
-        PM(PM_DRIVER_EDGE);
-#endif
-        MIR_label_t Ledges_done = MIR_new_label(mc);
-        const i64 o_edge_agen = off2(&probe, &probe.edge_agen);
-        AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                        MIR_new_mem_op(mc, MIR_T_U64, o_edge_agen, gsource, 0, 1)));
-        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                        MIR_new_mem_op(mc, MIR_T_U64, st->layout.fetchagen, gcpu, 0, 1)));
-        AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Ledges_done), R(t2), R(t)));
-        for (u32 slot = 0; slot < 2; slot++) {
-            MIR_label_t Lnext = MIR_new_label(mc);
-            const i64 oe = off2(&probe, &probe.edge_entry[slot]);
-            const i64 oi = off2(&probe, &probe.edge_eip[slot]);
-            const i64 orq = off2(&probe, &probe.edge_req[slot]);
-            const i64 ovp = off2(&probe, &probe.owner_vp);
-            const i64 ovv = off2(&probe, &probe.edge_vv[slot]);
-            AP(MIR_new_insn(mc, MIR_MOV, R(t3),
-                            MIR_new_mem_op(mc, MIR_T_I64, oe, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lnext), R(t3),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                            MIR_new_mem_op(mc, MIR_T_U32, oi, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_XOR, R(t2), R(t2), R(t4)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_I64, orq, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_AND, R(t5), R(t5), R(gmask)));
-            AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(t5)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_I64, ovp, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5), MIR_new_mem_op(mc, MIR_T_U32, 0, t5, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                            MIR_new_mem_op(mc, MIR_T_U32, ovv, gsource, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_XOR, R(t5), R(t5), R(t)));
-            AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(t5)));
-            AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lnext), R(t2),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_JMPI, R(t3)));
-            AP(Lnext);
-        }
-        AP(Ledges_done);
-        if (st->linkcache) {
-#if defined(PC_CI_RUNTIME_PROFILES)
-            PM(PM_DRIVER_L1);
-#endif
-            MIR_label_t Llc_miss = MIR_new_label(mc);
-            link_cache_entry eprobe{};
-            const i64 o_eip = off2(&eprobe, &eprobe.eip);
-            const i64 o_mode_key = off2(&eprobe, &eprobe.mode_key);
-            const i64 o_tphys = off2(&eprobe, &eprobe.tphys);
-            const i64 o_req = off2(&eprobe, &eprobe.req);
-            const i64 o_vv = off2(&eprobe, &eprobe.vv);
-            const i64 o_agen = off2(&eprobe, &eprobe.agen);
-            const i64 o_entry = off2(&eprobe, &eprobe.entry);
-            AP(MIR_new_insn(mc, MIR_MOV, R(t3),
-                            MIR_new_mem_op(mc, MIR_T_I64, st->layout.lcache, gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Llc_miss), R(t3),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_URSH, R(t2), R(t4), MIR_new_int_op(mc, 2)));
-            AP(MIR_new_insn(mc, MIR_AND, R(t2), R(t2),
-                            MIR_new_int_op(mc, st->lc_entries / st->lc_assoc - 1)));
-            AP(MIR_new_insn(mc, MIR_MUL, R(t2), R(t2),
-                            MIR_new_int_op(mc, st->lc_assoc * sizeof(link_cache_entry))));
-            AP(MIR_new_insn(mc, MIR_ADD, R(t3), R(t3), R(t2)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2), MIR_new_mem_op(mc, MIR_T_U32, o_eip, t3, 0, 1)));
-            if (st->lc_assoc == 2) {
-                MIR_label_t Lway = MIR_new_label(mc);
-                AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lway), R(t2), R(t4)));
-                AP(MIR_new_insn(mc, MIR_ADD, R(t3), R(t3),
-                                MIR_new_int_op(mc, sizeof(link_cache_entry))));
-                AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                MIR_new_mem_op(mc, MIR_T_U32, o_eip, t3, 0, 1)));
-                AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Llc_miss), R(t2), R(t4)));
-                AP(Lway);
-            } else {
-                AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Llc_miss), R(t2), R(t4)));
-            }
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2), MIR_new_mem_op(mc, MIR_T_U64, o_mode_key, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                            MIR_new_mem_op(mc, MIR_T_U64, st->layout.link_mode_key, gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Llc_miss), R(t2), R(t5)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t5), MIR_new_mem_op(mc, MIR_T_I64, o_entry, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Llc_miss), R(t5),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                            MIR_new_mem_op(mc, MIR_T_U64, o_agen, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                            MIR_new_mem_op(mc, MIR_T_U64, st->layout.fetchagen, gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Llc_miss), R(t2), R(t)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t4),
-                            MIR_new_mem_op(mc, MIR_T_U32, o_tphys, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t2), MIR_new_mem_op(mc, MIR_T_I64, o_req, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_AND, R(t2), R(t2), R(gmask)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                            MIR_new_mem_op(mc, MIR_T_I64,
-                                           st->layout.native_pointer + NP_CPV * sizeof(void *),
-                                           gcpu, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(t), MIR_new_mem_op(mc, MIR_T_U32, 0, t, t4, 4)));
-            AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                            MIR_new_mem_op(mc, MIR_T_U32, o_vv, t3, 0, 1)));
-            AP(MIR_new_insn(mc, MIR_XOR, R(t), R(t), R(tfn)));
-            AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(t)));
-            AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Llc_miss), R(t2),
-                            MIR_new_int_op(mc, 0)));
-            AP(MIR_new_insn(mc, MIR_JMPI, R(t5)));
-            AP(Llc_miss);
-            if (st->slowlink && st->slcache) {
-#if defined(PC_CI_RUNTIME_PROFILES)
-                PM(PM_DRIVER_L2);
-#endif
-#if defined(PC_CI_RUNTIME_PROFILES)
-                const auto emit_counter = [&](u64 *counter) {
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                    MIR_new_int_op(mc, reinterpret_cast<i64>(counter))));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                    MIR_new_mem_op(mc, MIR_T_U64, 0, t2, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_ADD, R(t), R(t), MIR_new_int_op(mc, 1)));
-                    AP(MIR_new_insn(mc, MIR_MOV,
-                                    MIR_new_mem_op(mc, MIR_T_U64, 0, t2, 0, 1), R(t)));
-                };
-#endif
-                AP(MIR_new_insn(mc, MIR_MOV, R(t3),
-                                MIR_new_mem_op(mc, MIR_T_I64, st->layout.slcache, gcpu, 0, 1)));
-                AP(MIR_new_insn(mc, MIR_URSH, R(t2), R(t4), MIR_new_int_op(mc, 2)));
-                AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                MIR_new_mem_op(mc, MIR_T_U64, st->layout.fetchagen,
-                                               gcpu, 0, 1)));
-                AP(MIR_new_insn(mc, MIR_XOR, R(t2), R(t2), R(t)));
-                AP(MIR_new_insn(mc, MIR_URSH, R(tfn), R(t), MIR_new_int_op(mc, 32)));
-                AP(MIR_new_insn(mc, MIR_XOR, R(t2), R(t2), R(tfn)));
-                AP(MIR_new_insn(mc, MIR_AND, R(t2), R(t2),
-                                MIR_new_int_op(mc, st->sl_entries / st->sl_assoc - 1)));
-                AP(MIR_new_insn(mc, MIR_MUL, R(t2), R(t2),
-                                MIR_new_int_op(mc,
-                                               st->sl_assoc * sizeof(link_cache_entry))));
-                AP(MIR_new_insn(mc, MIR_ADD, R(t3), R(t3), R(t2)));
-                for (u32 way = 0; way < st->sl_assoc; way++) {
-#if defined(PC_CI_RUNTIME_PROFILES)
-                    PM(PM_DRIVER_L2_WAY, way);
-#endif
-                    MIR_label_t Lnext = MIR_new_label(mc);
-                    const i64 woff = static_cast<i64>(way * sizeof(link_cache_entry));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                    MIR_new_mem_op(mc, MIR_T_U32, woff + o_eip,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lnext), R(t2), R(t4)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                    MIR_new_mem_op(mc, MIR_T_U64, woff + o_mode_key,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                                    MIR_new_mem_op(mc, MIR_T_U64, st->layout.link_mode_key,
-                                                   gcpu, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lnext), R(t2), R(tfn)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                    MIR_new_mem_op(mc, MIR_T_U64, woff + o_agen,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                    MIR_new_mem_op(mc, MIR_T_U64, st->layout.fetchagen,
-                                                   gcpu, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lnext), R(t2), R(t)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t5),
-                                    MIR_new_mem_op(mc, MIR_T_I64, woff + o_entry,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lnext), R(t5),
-                                    MIR_new_int_op(mc, 0)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                    MIR_new_mem_op(mc, MIR_T_U64, woff + o_req,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_AND, R(t2), R(t2), R(gmask)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                                    MIR_new_mem_op(mc, MIR_T_I64,
-                                        st->layout.native_pointer + NP_CPV * sizeof(void *),
-                                        gcpu, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                    MIR_new_mem_op(mc, MIR_T_U32, woff + o_tphys,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                                    MIR_new_mem_op(mc, MIR_T_U32, 0, tfn, t, 4)));
-                    AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                    MIR_new_mem_op(mc, MIR_T_U32, woff + o_vv,
-                                                   t3, 0, 1)));
-                    AP(MIR_new_insn(mc, MIR_XOR, R(tfn), R(tfn), R(t)));
-                    AP(MIR_new_insn(mc, MIR_OR, R(t2), R(t2), R(tfn)));
-                    AP(MIR_new_insn(mc, MIR_BNE, MIR_new_label_op(mc, Lnext), R(t2),
-                                    MIR_new_int_op(mc, 0)));
-                    if (st->sl_refill) {
-#if defined(PC_CI_RUNTIME_PROFILES)
-                        PM(PM_DRIVER_L2_REFILL, way);
-#endif
-                        AP(MIR_new_insn(mc, MIR_MOV, R(t2),
-                                        MIR_new_mem_op(mc, MIR_T_I64, st->layout.lcache,
-                                                       gcpu, 0, 1)));
-                        AP(MIR_new_insn(mc, MIR_URSH, R(t), R(t4), MIR_new_int_op(mc, 2)));
-                        AP(MIR_new_insn(mc, MIR_AND, R(t), R(t),
-                                        MIR_new_int_op(mc,
-                                            st->lc_entries / st->lc_assoc - 1)));
-                        AP(MIR_new_insn(mc, MIR_MUL, R(t), R(t),
-                                        MIR_new_int_op(mc,
-                                            st->lc_assoc * sizeof(link_cache_entry))));
-                        AP(MIR_new_insn(mc, MIR_ADD, R(t2), R(t2), R(t)));
-                        if (st->lc_assoc == 2) {
-                            const i64 way1 = sizeof(link_cache_entry);
-                            AP(MIR_new_insn(mc, MIR_MOV,
-                                            MIR_new_mem_op(mc, MIR_T_I64,
-                                                way1 + o_entry, t2, 0, 1),
-                                            MIR_new_int_op(mc, 0)));
-                            for (const auto [type, off] : {
-                                     std::pair{MIR_T_U32, o_eip},
-                                     std::pair{MIR_T_U64, o_mode_key},
-                                     std::pair{MIR_T_U32, o_tphys},
-                                     std::pair{MIR_T_U64, o_req},
-                                     std::pair{MIR_T_U32, o_vv},
-                                     std::pair{MIR_T_U64, o_agen}}) {
-                                AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                                MIR_new_mem_op(mc, type, off, t2, 0, 1)));
-                                AP(MIR_new_insn(mc, MIR_MOV,
-                                                MIR_new_mem_op(mc, type, way1 + off,
-                                                               t2, 0, 1), R(t)));
-                            }
-                            AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                            MIR_new_mem_op(mc, MIR_T_I64,
-                                                o_entry, t2, 0, 1)));
-                            AP(MIR_new_insn(mc, MIR_MOV,
-                                            MIR_new_mem_op(mc, MIR_T_I64,
-                                                way1 + o_entry, t2, 0, 1), R(t)));
-                        }
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_I64, o_entry, t2, 0, 1),
-                                        MIR_new_int_op(mc, 0)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_U32, o_eip, t2, 0, 1),
-                                        R(t4)));
-                        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                        MIR_new_mem_op(mc, MIR_T_U64, woff + o_mode_key,
-                                                       t3, 0, 1)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_U64, o_mode_key, t2, 0, 1), R(t)));
-                        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                        MIR_new_mem_op(mc, MIR_T_U32, woff + o_tphys,
-                                                       t3, 0, 1)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_U32, o_tphys, t2, 0, 1), R(t)));
-                        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                        MIR_new_mem_op(mc, MIR_T_U64, woff + o_req,
-                                                       t3, 0, 1)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_U64, o_req, t2, 0, 1), R(t)));
-                        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                        MIR_new_mem_op(mc, MIR_T_U32, woff + o_vv,
-                                                       t3, 0, 1)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_U32, o_vv, t2, 0, 1), R(t)));
-                        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                                        MIR_new_mem_op(mc, MIR_T_U64, woff + o_agen,
-                                                       t3, 0, 1)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_U64, o_agen, t2, 0, 1), R(t)));
-                        AP(MIR_new_insn(mc, MIR_MOV,
-                                        MIR_new_mem_op(mc, MIR_T_I64, o_entry, t2, 0, 1), R(t5)));
-#if defined(PC_CI_RUNTIME_PROFILES)
-                        if (st->stats) emit_counter(&st->sl_refills);
-#endif
-                    }
-#if defined(PC_CI_RUNTIME_PROFILES)
-                    if (st->stats) emit_counter(&st->sl_hits);
-#endif
-                    AP(MIR_new_insn(mc, MIR_JMPI, R(t5)));
-                    AP(Lnext);
-                }
-#if defined(PC_CI_RUNTIME_PROFILES)
-                PM(PM_DRIVER_L2_MISS);
-                if (st->stats) emit_counter(&st->sl_misses);
-#endif
-            }
-        }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
-        }
         if (st->host_dispatch) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(Lhost_dispatch);
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
             PM(PM_DRIVER_HOST_DISPATCH);
 #endif
             AP(MIR_new_insn(mc, MIR_MOV, R(t2),
                             MIR_new_mem_op(mc, MIR_T_I64,
                                            st->layout.host_dispatch_aperture, gcpu, 0, 1)));
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-            AP(MIR_new_insn(mc, MIR_BEQ, MIR_new_label_op(mc, Lcall), R(t2),
-                            MIR_new_int_op(mc, 0)));
-#endif
 #if X86_JIT_PC_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV, R(t4), R(gpc)));
 #else
@@ -959,7 +511,6 @@
             AP(MIR_new_insn(mc, MIR_MOV, R(t5),
                             MIR_new_mem_op(mc, MIR_T_I64, 0, t2, t4, sizeof(void *))));
             AP(MIR_new_insn(mc, MIR_JMPI, R(t5)));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             AP(Lfldcw_boundary);
             AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
                             MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
@@ -967,10 +518,7 @@
             AP(MIR_new_insn(mc, MIR_BGE, MIR_new_label_op(mc, Lscheduled_exit), R(gbudget),
                             MIR_new_int_op(mc, 0)));
             AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lhost_dispatch)));
-#endif
         }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lcall)));
         AP(Lhost_fallback);
 #if X86_JIT_X64_PIN
@@ -1088,10 +636,6 @@
 #if X86_JIT_X64_PIN
         AP(MIR_new_insn(mc, MIR_MOV, R(t),
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nbci, gcpu, 0, 1)));
-#elif X86_JIT_GPR_PIN && !X86_JIT_GPR_PIN_CALLER
-        AP(MIR_new_insn(mc, MIR_MOV, R(t),
-                        MIR_new_mem_op(mc, MIR_T_I64,
-                                       st->layout.boundary_source, gcpu, 0, 1)));
 #else
         AP(MIR_new_insn(mc, MIR_MOV, R(t), R(gsource)));
 #endif
@@ -1106,11 +650,6 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nbp, gcpu, 0, 1),
                         MIR_new_int_op(mc, 0)));
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV,
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1),
-                        R(gg0)));
-#endif
         publish_boundary_cycles();
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lret)));
         AP(Lowner_validate);
@@ -1152,15 +691,9 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nbp, gcpu, 0, 1),
                         MIR_new_int_op(mc, 0)));
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV,
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1),
-                        R(gg0)));
-#endif
         publish_boundary_cycles();
         AP(MIR_new_insn(mc, MIR_JMP, MIR_new_label_op(mc, Lret)));
-#endif
-#if X86_JIT_X64_PIN && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_JIT_X64_PIN
         AP(Lcompile_exit);
         AP(MIR_new_insn(mc, MIR_MOV, R(t),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
@@ -1191,8 +724,7 @@
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESOLVER);
 #endif
-#if X86_JIT_SOURCE_BOUNDARY
-        if (st->host_dispatch_only) {
+        {
             AP(MIR_new_insn(mc, MIR_MOV, R(gsource), MIR_new_int_op(mc, 0)));
 #if X86_JIT_PC_RESIDENT
             AP(MIR_new_insn(mc, MIR_MOV, R(gentry), R(gpc)));
@@ -1201,8 +733,6 @@
                             MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
 #endif
         }
-#endif
-#if X86_JIT_GPR_PIN_CALLER
         // Ordinary AAPCS calls may overwrite x0-x5/x7/x8.
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV,
@@ -1211,17 +741,12 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U8, st->layout.gpr_pins_live, gcpu, 0, 1),
                         MIR_new_int_op(mc, 0)));
-#endif
 #if X86_JIT_PC_RESIDENT
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1), R(gpc)));
 #endif
 #if X86_JIT_FLAG_NZCV
         store_nzcv_bank();
-#endif
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV,
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1), R(gg0)));
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESOLVER_CALL);
@@ -1230,41 +755,27 @@
                         MIR_new_int_op(mc, reinterpret_cast<i64>(&h_burst_step_shared))));
         AP(MIR_new_call_insn(mc, 6, MIR_new_ref_op(mc, pstep), R(tfn), R(t), R(gcpu),
                              R(gsource), R(gentry)));
-#else
-        publish_master();
-        AP(MIR_new_insn(mc, MIR_MOV, R(tfn),
-                        MIR_new_int_op(mc, reinterpret_cast<i64>(&h_burst_step))));
-        AP(MIR_new_call_insn(mc, 4, MIR_new_ref_op(mc, pstep), R(tfn), R(t), R(gcpu)));
-#endif
-#if X86_JIT_X64_PIN && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if X86_JIT_X64_PIN
         AP(Lcall_reload);
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)
         PM(PM_DRIVER_RESOLVER_RELOAD);
 #endif
         reload_budget();
-#if X86_JIT_GPR_PIN_CALLER
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV, R(gg[n]),
                             MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[n], gcpu, 0, 1)));
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U8, st->layout.gpr_pins_live, gcpu, 0, 1),
                         MIR_new_int_op(mc, 1)));
-#endif
-#if !X86_JIT_GPR_PIN || X86_JIT_GPR_PIN_CALLER
         // r22 survived the C call by ABI.
         AP(MIR_new_insn(mc, MIR_MOV, R(gmask),
                         MIR_new_mem_op(mc, MIR_T_I64, st->layout.nsm, gcpu, 0, 1)));
-#endif
 #if X86_JIT_PC_RESIDENT
         AP(MIR_new_insn(mc, MIR_MOV, R(gpc),
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1)));
         // The C call may clobber caller-saved x15.
         AP(MIR_new_insn(mc, MIR_LADDR, R(gret), MIR_new_label_op(mc, Lloop)));
-#endif
-#if X86_JIT_REGPIN_COUNT && !X86_JIT_GPR_PIN
-        AP(MIR_new_insn(mc, MIR_MOV, R(gg0),
-                        MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[0], gcpu, 0, 1)));
 #endif
 #if X86_JIT_FLAG_NZCV
         // x6/x12 are caller-saved.
@@ -1284,12 +795,10 @@
         AP(MIR_new_insn(mc, MIR_MOV,
                         MIR_new_mem_op(mc, MIR_T_U32, st->layout.eip, gcpu, 0, 1), R(gpc)));
 #endif
-#if X86_JIT_GPR_PIN
         for (u32 n = 0; n < 8; n++)
             AP(MIR_new_insn(mc, MIR_MOV,
                             MIR_new_mem_op(mc, MIR_T_I32, st->layout.reg[n], gcpu, 0, 1),
                             R(gg[n])));
-#endif
 #if X86_JIT_FLAG_NZCV
         store_nzcv_bank();
 #endif

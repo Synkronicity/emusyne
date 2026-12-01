@@ -17,8 +17,8 @@ struct VertexState {
     uvec4 raw_format[4];
 };
 layout(set=1,binding=1) readonly buffer VertexStates { VertexState vertex_states[]; };
-layout(set=1,binding=9) readonly buffer VertexRaw { uint vertex_raw[]; };
-layout(set=1,binding=10) readonly buffer VertexOf { uint vertex_of[]; };
+layout(set=1,binding=8) readonly buffer VertexRaw { uint vertex_raw[]; };
+layout(set=1,binding=9) readonly buffer VertexOf { uint vertex_of[]; };
 layout(set=1,binding=2) readonly buffer Programs { uvec4 program_ops[]; };
 // Constant blocks of 192 rows (c0-c191).
 layout(set=1,binding=3) readonly buffer Constants { vec4 constant_rows[]; };

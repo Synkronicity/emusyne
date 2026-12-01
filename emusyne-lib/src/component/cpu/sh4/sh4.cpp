@@ -348,32 +348,16 @@ core::~core() {
     if (g_cf_mismatch) fprintf(stderr, "[cf-verify] const-fold address MISMATCHES=%llu last: op=%04x blk=%08x\n",
                                (unsigned long long)g_cf_mismatch, g_cf_mm_op, g_cf_mm_blk);
 #endif
-#if SH4_RPIN_AUDIT
-    {
-        u64 saved = g_rpin_audit[0], blocks = g_rpin_audit[1], native_exceptions = g_rpin_audit[2], entries = g_rpin_audit[3];
-        u64 xlate_calls = dbg_xl_r + dbg_xl_w;
-        long long net = static_cast<long long>(saved) - 14ll * static_cast<long long>(entries)
-                      - 7ll * static_cast<long long>(xlate_calls) - 14ll * static_cast<long long>(native_exceptions);
-        fprintf(stderr, "[rpin-audit] saved_ops=%llu native_blocks=%llu (%.2f/blk) | entries=%llu xl_calls=%llu exc_in_native=%llu\n",
-              (unsigned long long)saved, (unsigned long long)blocks, blocks ? (f64)saved / (f64)blocks : 0.0,
-              (unsigned long long)entries, (unsigned long long)xlate_calls, (unsigned long long)native_exceptions);
-        fprintf(stderr, "[rpin-audit] best-case net = saved - 14*entries - 7*xl - 14*exc = %lld mem-ops (positive = regpin would pay)\n", net);
-    }
-#endif
 #if DC_JIT_STATS
     if (jit_hardlink) fprintf(stderr, "[hardlink] detect=%llu fills=%llu TOTAL fast-path hits=%llu\n", (unsigned long long)dbg_hl_detect, (unsigned long long)dbg_hl_fill, (unsigned long long)dbg_hardlink_hits);
-    if (jit_bakelink) fprintf(stderr, "[bakelink] mode=%u baked=%llu requeues=%llu\n", jit_bakelink,
+    if (jit_bakelink) fprintf(stderr, "[bakelink] baked=%llu requeues=%llu\n",
         (unsigned long long)dbg_bake_baked, (unsigned long long)dbg_bake_requeue);
-#if SH4_VAMAP
     if (vamap_on)
         fprintf(stderr, "[vamap] driver-leg hits=%llu | residual C resolves=%llu\n",
                 (unsigned long long)dbg_vamap_hit, (unsigned long long)dbg_link_calls);
 #endif
-#endif
-#if SH4_VAMAP
     free(vamap);
     vamap = nullptr;
-#endif
     async_jit.stop();
     for (void *c : async_ctxs) {
         auto *mir_ctx = static_cast<sh4_mir *>(c);

@@ -431,6 +431,20 @@ struct JSM_CHASSIS {
     }
 };
 
+// A voice peripheral (the Xbox Communicator): a microphone and an earpiece, both one channel at sample_rate. The
+// core owns the rings: it reads `mic` and fills `headset`. While the device is connected and enabled the frontend
+// opens a host microphone and output for it (the ones its settings name for `label`), fills `mic` and drains
+// `headset`; the core never touches a host device.
+struct JSM_VOICE {
+    u32 sample_rate{};
+    audio_mono_ring *mic{};
+    audio_mono_ring *headset{};
+    char label[32]{}; // which one, as settings name it: "Xbox Communicator 1A"
+    // Counts of the game's microphone reads and earpiece writes (the core's thread writes them; the frontend
+    // reads them with atomic_ref): the host's devices open only while a game uses them.
+    u32 mic_reads{}, earpiece_writes{};
+};
+
 // 5.1 as AC-3 orders it.
 enum jsm_audio_layout : u32 { JSM_AUDIO_STEREO = 0, JSM_AUDIO_5_1 = 1 /* L C R Ls Rs LFE */ };
 
@@ -578,6 +592,7 @@ struct physical_io_device {
         JSM_HEX_KEYPAD hex_keypad;
         JSM_NVRAM nvram;
         JSM_RTC rtc;
+        JSM_VOICE voice;
     };
 
 private:

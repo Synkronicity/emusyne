@@ -1,87 +1,6 @@
 template<variants V>
 bool x86_native_jit<V>::emit_para_integer_block(ectx &e) {
-#if defined(EMUSYNE_X64_PARA) && !X86_JIT_X64_PIN
-        auto *nb = e.nb;
-        if (!e.st->para_enabled || nb->region || e.st->tiered_compilation || nb->synchronous_exit ||
-           nb->icount < 2 || !(nb->key.mode & 1u)) return false;
-#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-        if (e.lockstep_block) return false;
-#endif
-        x64::integer_body body;
-        uint32_t next = 0;
-        i32 condition = -1;
-        int32_t relative = 0;
-        for (u32 n = 0; n < nb->icount; ++n) {
-            const auto &c = nb->cells[n];
-            if (c.has_lock || c.rep || !c.osize32 ||
-               (c.prefix_cycles & C::decoded_cell_shadow_successor)) return false;
-            next += c.length;
-            const bool jcc = (c.opcode >= 0x70 && c.opcode <= 0x7f) ||
-                (c.opcode == 0x0f && c.opcode2 >= 0x80 && c.opcode2 <= 0x8f);
-            if (jcc || c.opcode == 0xe9 || c.opcode == 0xeb) {
-                if (n + 1 != nb->icount) return false;
-                condition = jcc ? ((c.opcode == 0x0f ? c.opcode2 : c.opcode) & 15) : -1;
-                relative = c.opcode == 0xeb || (c.opcode >= 0x70 && c.opcode <= 0x7f)
-                    ? static_cast<i8>(c.immediate0) : static_cast<i32>(c.immediate0);
-            } else if (!body.cell(c)) return false;
-        }
-        body.continuation(next, condition, relative);
-        body.charge(static_cast<uint32_t>(nb->modeled_sum));
-        void *code = _MIR_publish_code(e.mc, body.code.data(), body.code.size());
-        if (!code) abort();
-        nb->para_body = code;
-        nb->para_bytes = body.code.size();
-        e.st->para_compiles.fetch_add(1, std::memory_order_relaxed);
-        const auto bank = MIR_new_func_reg(e.mc, e.fi->u.func, MIR_T_I64, "para_bank");
-        e.put(MIR_new_insn(e.mc, MIR_ALLOCA, e.r(bank), e.i(sizeof(x64::integer_state))));
-        for (u32 n = 0; n < 8; ++n)
-            e.e2(MIR_MOV, e.m(MIR_T_U32, n * 4, bank), e.r(e.GR(n)));
-        e.e2(MIR_MOV, e.r(e.tval), e.i(2));
-        const i64 flags[]{e.L->f_cf, e.L->f_pf, e.L->f_af, e.L->f_zf, e.L->f_sf, e.L->f_df, e.L->f_of};
-        const u32 bits[]{0, 2, 4, 6, 7, 10, 11};
-        for (u32 n = 0; n < 7; ++n) {
-            e.ldf_bit(flags[n], e.t0);
-            if (bits[n]) e.e3(MIR_LSH, e.r(e.t0), e.r(e.t0), e.i(bits[n]));
-            e.e3(MIR_OR, e.r(e.tval), e.r(e.tval), e.r(e.t0));
-        }
-        e.e2(MIR_MOV, e.m(MIR_T_U32, 32, bank), e.r(e.tval));
-        e.e2(MIR_MOV, e.m(MIR_T_U32, 36, bank), e.r(e.veip));
-        e.e2(MIR_MOV, e.m(MIR_T_I64, 48, bank), e.r(e.cpu));
-        e.e2(MIR_MOV, e.r(e.t0), e.i(reinterpret_cast<i64>(&e.nb->machine_code)));
-        e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_I64, 0, e.t0));
-        e.e2(MIR_MOV, e.m(MIR_T_I64, 56, bank), e.r(e.t0));
-        e.e2(MIR_MOV, e.m(MIR_T_I64, 40, bank), e.r(e.gbudget));
-        const std::string pn = std::string(e.fi->u.func->name) + "_para";
-        const auto proto = MIR_new_proto(e.mc, pn.c_str(), 0, nullptr, 2, MIR_T_P, "state", MIR_T_P, "body");
-        e.e2(MIR_MOV, e.r(e.tfn), e.i(reinterpret_cast<i64>(&x64::emusyne_x64_enter_integer)));
-        e.e2(MIR_MOV, e.r(e.t0), e.i(reinterpret_cast<i64>(code)));
-        e.put(MIR_new_call_insn(e.mc, 4, MIR_new_ref_op(e.mc, proto), e.r(e.tfn), e.r(bank), e.r(e.t0)));
-        for (u32 n = 0; n < 8; ++n) {
-            e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_U32, n * 4, bank));
-            e.set32(n, e.t0);
-        }
-        e.e2(MIR_MOV, e.r(e.tval), e.m(MIR_T_U32, 32, bank));
-        for (u32 n = 0; n < 7; ++n) {
-            if (n == 5 ? !body.df_written : !body.flags_written) continue;
-            e.e3(MIR_URSH, e.r(e.t0), e.r(e.tval), e.i(bits[n]));
-            e.e3(MIR_AND, e.r(e.t0), e.r(e.t0), e.i(1));
-            if (n == 1) e.e3(MIR_XOR, e.r(e.t0), e.r(e.t0), e.i(1));
-            e.stf(flags[n], e.t0);
-        }
-        e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_U32, 36, bank));
-        e.e2(MIR_MOV, e.m(MIR_T_U32, e.L->eip, e.cpu), e.r(e.t0));
-        e.did_eip = true;
-        if (e.st->para_stats) for (auto [counter, increment] : {std::pair<u64 *, u64>{&e.st->para_entries, 1},
-                                      {&e.st->para_cells, nb->icount}}) {
-            e.e2(MIR_MOV, e.r(e.t1), e.i(reinterpret_cast<i64>(counter)));
-            e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_I64, 0, e.t1));
-            e.e3(MIR_ADD, e.r(e.t0), e.r(e.t0), e.i(increment));
-            e.e2(MIR_MOV, e.m(MIR_T_I64, 0, e.t1), e.r(e.t0));
-        }
-        return true;
-#else
         return false;
-#endif
     }
 
 
@@ -108,7 +27,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
         const bool real_mode = !(nb->key.mode & 2u);
         const bool segmented = st->para_segmented && (nb->key.mode & 6u) == 2u;
         const native_region_layout *region = nb->region.get();
-        if (!st->para_enabled || !st->host_dispatch || !st->host_dispatch_only ||
+        if (!st->para_enabled || !st->host_dispatch ||
            (region && !st->para_regions) || st->tiered_compilation || !nb->icount ||
            !((nb->key.mode & 1u) || (real_mode && st->para_real_mode) || segmented)) return false;
         // SS.B, not the code size, sizes the stack pointer: SP wraps at 64K on a 16-bit stack.
@@ -711,11 +630,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                 return st->para_device && !real_mode && (bytes == 1 || bytes == 2 || bytes == 4) &&
                        (nb->checked_memory || checked_write_cell(nb->checked_memory_cells, nb->ci_cell(n)));
             };
-#if defined(PC_PARA_VIEWS)
             constexpr bool para_view = true;
-#else
-            constexpr bool para_view = false;
-#endif
             const auto resolve = [&](bool write, u32 size = 4) {
                 if (device_site(size)) {
                     if (!write || para_view) {
@@ -1808,7 +1723,6 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     static_cast<i64>(prev.ea.displacement) + 4 == static_cast<i64>(c.ea.displacement) &&
                     !checked(true);
                 // The host sign-extends a displacement.
-#if defined(PC_PARA_VIEWS)
                 const bool moffs = op >= 0xa0 && op <= 0xa3;
                 const u32 fold_seg = c.seg_override >= 0 ? c.seg_override : moffs ? SEG_DS : c.ea.default_seg;
                 const u32 disp = moffs ? c.immediate0 : static_cast<u32>(c.ea.displacement);
@@ -1831,7 +1745,6 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     if (plain_dword_store(c)) last_dword_store = n;
                     return true;
                 }
-#endif
                 if (!address(write)) return false;
                 if (pair) {
                     const u32 low = body.pin((prev.modrm >> 3) & 7), high = body.pin(sub);
@@ -1924,14 +1837,9 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                     for (u32 x = 0; x < 6; ++x) { body.bytes({0xf3, 0x0f, 0x6f, 0x84 | (x << 3), 0x24}); body.imm32(x * 16); }
                     body.bytes({0x48, 0x83, 0xc4, 112}); // add rsp,112
                 }
-#if defined(PC_PARA_VIEWS)
                 body.mem(0x8b, 8, 15, l.hpara, true); body.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf0});
                 if (X86::host_fs_base) body.bytes({0xf3, 0x49, 0x0f, 0xae, 0xd0}); // wrfsbase r8
                 body.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf8});
-#else
-                body.mem(0x8b, 8, 15, l.hread, true); body.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf0});
-                body.mem(0x8b, 8, 15, l.hwrite, true); body.bytes({0x66, 0x4d, 0x0f, 0x6e, 0xf8});
-#endif
                 body.mem(0x8b, 8, 15, l.ccmc, true); body.mem(0x8b, 13, 8, 0, true);
                 body.mem(0x2b, 13, 15, l.ccdl, true);
                 body.bytes({0x45, 0x85, 0xf6}); helper_exits.push_back(body.branch(5)); // test r14d
@@ -2211,11 +2119,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
                                   {&st->para_cells, nb->icount}}) {
             a.mov64(8, reinterpret_cast<u64>(counter)); a.add_mem_neutral(8, 0, count);
         }
-#if defined(PC_PARA_VIEWS)
         if (read_base_in_gpr) a.mem(0x8b, 14, 15, l.hpara, true);
-#else
-        if (read_base_in_gpr) a.bytes({0x66, 0x4d, 0x0f, 0x7e, 0xf6}); // movq r14,xmm14
-#endif
         if (!sites.empty() || !ci_exits.empty() || has_host_x87) {
             nb->shared_recipes = &st->para_recipes;
             for (auto &marker : markers) marker.code_offset += a.code.size();

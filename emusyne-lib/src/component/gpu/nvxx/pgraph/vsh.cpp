@@ -148,7 +148,9 @@ u32 core::run(const program_words &program, u32 start) {
         // (W=1, Z=2, Y=4, X=8), so mask bit (3-c) selects component c.
         const auto writes = [&](u32 mask, u32 k) { return mask & (1u << (3 - k)); };
         if (out_orb == 1) {
-            for (u32 k = 0; k < 4; ++k) if (writes(out_o, k)) o[out_addr & 0xf][k] = result[k];
+            // Any write to oFog sets its x, the fog distance, from the result's x (the renderer's decode_program).
+            const u32 mask = (out_addr & 0xf) == 5 && out_o ? 8u : out_o;
+            for (u32 k = 0; k < 4; ++k) if (writes(mask, k)) o[out_addr & 0xf][k] = result[k];
         } else if (out_addr < c.size()) {
             for (u32 k = 0; k < 4; ++k) if (writes(out_o, k)) c[out_addr][k] = result[k];
         }

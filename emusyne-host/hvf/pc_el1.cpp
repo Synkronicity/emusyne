@@ -24,6 +24,7 @@
 #include "helpers/work_pool.h"
 #include <algorithm>
 #include <array>
+#include <span>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,9 +41,13 @@ using x86_resident::alias_bytes;
 using x86_resident::alias_capacity;
 using x86_resident::file_span;
 using x86_resident::alias_span;
-using x86_resident::release_aliases;
 struct adapter {
     std::vector<file_span> files;
+    bool add_file(const file_span &f) {
+        files.push_back(f);
+        return true;
+    }
+    std::span<const file_span> file_list() const { return files; }
     uint8_t *alias_pool{};
     std::array<alias_span, alias_capacity> aliases{};
     size_t aliases_used{};
@@ -111,81 +116,24 @@ void *reserve_window(size_t bytes) {
     return MAP_FAILED;
 }
 
-bool backing(void *opaque, int fd, uint64_t offset, void *address, size_t bytes) {
-    auto &s = *static_cast<adapter *>(opaque);
-    if (!add_resident_memory_backing(address, bytes)) {
-        std::fprintf(stderr, "[el1-pc] cannot register backing %p + %zu (fd=%d offset=%llu)\n",
-                     address, bytes, fd, static_cast<unsigned long long>(offset));
-        return false;
+struct hvf_verbs {
+    static constexpr const char *tag = "[el1-pc]";
+    static bool register_backing(void *address, size_t bytes) { return add_resident_memory_backing(address, bytes); }
+    static bool register_window(void *address, size_t bytes) { return add_resident_memory_window(address, bytes); }
+    static bool register_reserved(void *address, size_t bytes) {
+        return add_resident_memory_window(address, bytes) ||
+               unmap_resident_memory(reinterpret_cast<uint64_t>(address), bytes);
     }
-    s.files.push_back({fd, offset, static_cast<uint8_t *>(address), bytes});
-    return true;
-}
-
-bool window(void *, void *address, size_t bytes) {
-    if (add_resident_memory_window(address, bytes)) return true;
-    std::fprintf(stderr, "[el1-pc] cannot register window %p + %zu\n", address, bytes);
-    return false;
-}
-
-int unmap(void *opaque, void *pointer, size_t bytes) {
-    auto &s = *static_cast<adapter *>(opaque);
-    const auto address = reinterpret_cast<uint64_t>(pointer);
-    if (!unmap_resident_memory(address, bytes)) return -1;
-    release_aliases(s, address, bytes);
-    return 0;
-}
-
-int protect(void *, void *address, size_t bytes, int prot) {
-    return protect_resident_memory(reinterpret_cast<uint64_t>(address), bytes,
-                                    prot & PROT_READ, prot & PROT_WRITE) ? 0 : -1;
-}
-
-void *map(void *opaque, void *pointer, size_t bytes, int prot, int flags,
-           int fd, uint64_t offset) {
-    auto &s = *static_cast<adapter *>(opaque);
-    const auto address = reinterpret_cast<uint64_t>(pointer);
-    if (!(flags & MAP_FIXED)) {
-        if (pointer || fd >= 0 || prot != PROT_NONE) return MAP_FAILED;
-        void *reserved = reserve_window(bytes);
-        if (reserved == MAP_FAILED) return reserved;
-        if (!add_resident_memory_window(reserved, bytes) &&
-            !unmap_resident_memory(reinterpret_cast<uint64_t>(reserved), bytes)) {
-            std::fprintf(stderr, "[el1-pc] unsupported context VA reservation %p + %zu\n",
-                         reserved, bytes);
-            std::abort();
-        }
-        return reserved;
+    static void *reserve(size_t bytes) { return reserve_window(bytes); }
+    static bool map(uint64_t va, const void *host, size_t bytes, bool writable) {
+        return map_resident_memory(va, host, bytes, writable);
     }
-    if (prot == PROT_NONE) return unmap(opaque, pointer, bytes) ? MAP_FAILED : pointer;
-    if (fd >= 0) {
-        for (const auto &f : s.files) {
-            if (f.fd != fd || offset < f.offset || offset - f.offset >= f.bytes ||
-                bytes > f.bytes - (offset - f.offset)) continue;
-            if (!map_resident_memory(address, f.host + (offset - f.offset), bytes,
-                                      prot & PROT_WRITE)) return MAP_FAILED;
-            release_aliases(s, address, bytes);
-            return pointer;
-        }
-        return MAP_FAILED;
+    static bool protect(uint64_t va, size_t bytes, bool readable, bool writable) {
+        return protect_resident_memory(va, bytes, readable, writable);
     }
-    if (!(flags & MAP_ANON) || bytes != alias_bytes || prot != (PROT_READ | PROT_WRITE))
-        return MAP_FAILED;
-    if (unmap(opaque, pointer, bytes) || !s.free_count) return MAP_FAILED;
-    const auto slot = s.free_slots[--s.free_count];
-    if (!map_resident_memory(address, s.alias_pool + slot * alias_bytes, bytes, true)) {
-        s.free_slots[s.free_count++] = slot;
-        return MAP_FAILED;
-    }
-    auto where = std::lower_bound(s.aliases.begin(), s.aliases.begin() + s.aliases_used,
-        address, [](const alias_span &a, uint64_t va) { return a.address < va; });
-    const size_t index = static_cast<size_t>(where - s.aliases.begin());
-    std::memmove(s.aliases.data() + index + 1, s.aliases.data() + index,
-                 (s.aliases_used - index) * sizeof(alias_span));
-    s.aliases[index] = {address, slot, 0xff};
-    s.aliases_used++;
-    return pointer;
-}
+    static bool unmap(uint64_t va, size_t bytes) { return unmap_resident_memory(va, bytes); }
+};
+using mapper = x86_resident::mappings<hvf_verbs, adapter>;
 
 [[noreturn]] void fault_continuation(continuation *s) {
     fault_context saved = s->pending;
@@ -242,10 +190,7 @@ bool fault(void *opaque, uint64_t address, uint64_t syndrome, fault_context &con
     s.pending = context;
     s.pending_address = address;
     s.pending_syndrome = syndrome;
-    context.gpr[0] = reinterpret_cast<uint64_t>(&s);
-    context.pc = reinterpret_cast<uint64_t>(&fault_continuation);
-    // A normal C prologue must not overwrite the interrupted leaf's red zone.
-    context.sp -= 128;
+    resume_in_c(context, &s, &fault_continuation);
     return true;
 }
 
@@ -290,11 +235,10 @@ bool install_pc_memory() {
         PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
     if (state.alias_pool == MAP_FAILED ||
         !add_resident_memory_backing(state.alias_pool, alias_bytes * alias_capacity)) return false;
-    for (size_t n = 0; n < alias_capacity; n++) state.free_slots[n] = static_cast<uint16_t>(n);
-    state.free_count = alias_capacity;
+    x86_resident::free_every_alias_slot(state);
     if (!install_cpu_faults(&pc_fault, nullptr)) return false;
     const X86::host_mmu::mapping_backend mappings{
-        &state, &backing, &window, &map, &protect, &unmap};
+        &state, &mapper::backing, &mapper::window, &mapper::map, &mapper::protect, &mapper::unmap};
     return X86::host_mmu::install_mapping_backend(mappings);
 }
 

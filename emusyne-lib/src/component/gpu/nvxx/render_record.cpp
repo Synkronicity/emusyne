@@ -7,7 +7,7 @@
 
 namespace NVxx {
 void core::note_recorded(const graphics::surface_t &surface, bool writes_colour,
-                         const graphics::tex_stage_t *stages, u32 stage_count, bool clear) {
+                         const graphics::tex_stage_t *stages, u32 stage_count, bool clear, bool writes_zeta) {
     const auto backing = [&](u32 local) -> u64 {
         return port.backing_address ? port.backing_address(port.context, local) : local;
     };
@@ -48,6 +48,15 @@ void core::note_recorded(const graphics::surface_t &surface, bool writes_colour,
             host.recorded_targets.push_back({surface.color_offset, surface.pitch, format, base, base + span,
                                              host.render_commands.size()});
         if (host.recorded_writes.add(base, base + span, memory_size)) {
+            grew = true;
+            ++host.pending_generation;
+        }
+    }
+    // Zeta memory outside compressed tiles holds the depths and stencils as the CPU and the GPU's own reads see
+    // them (Splashdown's water reads its distances as vertices): those reads wait for the draws that write it.
+    if (writes_zeta && zeta_stores.load(std::memory_order_relaxed) && (surface.format >> 4 & 3) && !pfb.tiles.compressed_zeta(surface.zeta_offset)) {
+        const u64 zeta = backing(surface.zeta_offset);
+        if (host.recorded_writes.add(zeta, zeta + static_cast<u64>(surface.zeta_pitch) * surface_height(surface), memory_size)) {
             grew = true;
             ++host.pending_generation;
         }

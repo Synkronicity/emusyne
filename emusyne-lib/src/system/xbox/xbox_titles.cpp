@@ -113,6 +113,7 @@ constexpr title_entry titles[] = {
     {0x45410389, {.widescreen = true}}, // Batman Begins
     {0x454d0002, {.fixes = bmt_fixes}}, // Big Mutha Truckers
     {0x45410083, {.widescreen = true}}, // Black
+    {0x4d530065, {.exact_edges = true}}, // Blinx 2: Masters of Time & Space
     {0x5451001d, {.widescreen = true}}, // Broken Sword: The Sleeping Dragon
     {0x5553005a, {.widescreen = true}}, // Brothers in Arms: Earned in Blood
     {0x5553003c, {.widescreen = true}}, // Brothers in Arms: Road to Hill 30
@@ -214,6 +215,7 @@ constexpr title_entry titles[] = {
     {0x4253000a, {.widescreen = true}}, // Malice
     {0x584d0002, {.widescreen = true}}, // Malice
     {0x4156005c, {.widescreen = true}}, // Marvel: Ultimate Alliance
+    {0x4156000b, {.zeta_stores = true}}, // Mat Hoffman's Pro BMX 2
     {0x5454000c, {.widescreen = true}}, // Max Payne 2
     {0x4d53006b, {.widescreen = true}}, // MechAssault 2: Lone Wolf
     {0x4d5300ca, {.widescreen = true}}, // MechAssault 2: Lone Wolf
@@ -284,6 +286,7 @@ constexpr title_entry titles[] = {
     {0x4e4d0003, {.widescreen = true}}, // Soul Calibur II
     {0x4143000b, {.widescreen = true}}, // Speed Kings
     {0x54510023, {.widescreen = true}}, // Sphinx and the Cursed Mummy
+    {0x4947001b, {.zeta_stores = true}}, // Splashdown
     {0x54510027, {.widescreen = true}}, // The Spongebob Squarepants Movie
     {0x5454007c, {.widescreen = true}}, // Spy Vs. Spy
     {0x54540084, {.widescreen = true}}, // Spy Vs. Spy
@@ -467,33 +470,37 @@ void core::set_disc_title(const title_info &title) {
     title_flip_interval = quirks_of(title.id).flip_interval;
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
     gpu_timing_changed.store(true, std::memory_order_release);
+    gpu.zeta_stores.store(quirks_of(title.id).zeta_stores, std::memory_order_relaxed);
     drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     static const char *const timing_names[3] = {"Instant", "Fast", "Realistic"};
     std::string regions;
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
-                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "");
+                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
+                     quirks_of(title.id).zeta_stores ? ", depth buffers stored when read" : "",
+                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "");
     if (before_first_frame()) apply_console_options();
 }
 
-// A title that paces its own flips: its vblank handler reads its variable before each vblank. Left alone unless it
-// holds an interval (1-4): another release.
+// A title that paces its own flips: its vblank handler reads its variable before each vblank. Under a limit it is held
+// at least at the limit's interval; at 60 a second at 1, so a title that drops itself to 30 when its frames run long
+// (Riddick) keeps flipping at every vblank it can. Left alone unless it holds an interval (1-4): another release.
 void core::keep_title_flip_interval() {
     u32 physical;
-    if (!title_flip_interval || gpu.present_interval < 2 || (title_flip_interval & 0xfffu) > 0xffcu ||
-        !linear_physical(title_flip_interval, physical))
+    const u32 limit = gpu.present_interval;
+    if (!title_flip_interval || !limit || (title_flip_interval & 0xfffu) > 0xffcu || !linear_physical(title_flip_interval, physical))
         return;
     u32 interval;
     std::memcpy(&interval, ram_at(physical), 4);
-    if (interval >= 1 && interval <= 4 && interval < gpu.present_interval) std::memcpy(ram_at(physical), &gpu.present_interval, 4);
+    if (interval >= 1 && interval <= 4 && (limit == 1 ? interval > 1 : interval < limit)) std::memcpy(ram_at(physical), &limit, 4);
 }
 
 bool core::linear_physical(u32 linear, u32 &physical) {

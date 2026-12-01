@@ -232,7 +232,6 @@ int run() {
 int main() {
     _putenv_s("PC_CI_PARA", "1");
     _putenv_s("PC_CI_PARA_STATS", "1");
-    _putenv_s("PC_HOST_MMU", "1");
     if (!el1::prepare_pc_memory()) return 3;
     int result = 1;
     std::thread worker([&] { result = run(); });

@@ -499,7 +499,6 @@
             };
             for (u32 head = 0; head < graph.blocks.size(); ++head) step(step, head, head, 0, wait_shape{});
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (cpu && !graph.blocks.empty()) {
             const u32 entry = graph.blocks.front().pc;
             u32 head = 0;
@@ -565,8 +564,6 @@
                 if (ok && count >= 2 && shape.waits()) heads.insert(heads.end(), tail.begin(), tail.begin() + tails);
             }
         }
-#else
-#endif
         std::sort(heads.begin(), heads.end());
         heads.erase(std::unique(heads.begin(), heads.end()), heads.end());
         return heads;
@@ -650,7 +647,6 @@
         nb.wait_cycle_cost = 0;
         nb.wait_cycle_icount = 0;
         nb.wait_cycle_window = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (nb.region || !nb.icount || nb.icount > 16 || nb.cells.size() < nb.icount || !one_page) return;
         wait_shape probe;
         i64 taken = 0;
@@ -678,8 +674,6 @@
         nb.wait_cycle_icount = partner->instruction_count;
         nb.wait_cycle_window = window;
         if (partner_out) *partner_out = partner;
-#else
-#endif
     }
 
     static void note_wait_cycle(C *cpu, block_t &block, native_block &nb, block_t **partner_out = nullptr) {
@@ -703,7 +697,6 @@
         u32 count = 0, icount = 0;
         bool window = false;
     };
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     static block_t *wait_chain_owner(C *cpu, u32 linear, u32 physical_start, u8 mode) {
         const u32 physical = (physical_start & ~0xfffu) | (linear & 0xfffu);
         const auto found = cpu->persistent_current.find(C::persistent_block_key(physical, linear, mode, 0));
@@ -780,7 +773,6 @@
         chain.window = shape.window;
         return true;
     }
-#endif
     static void note_wait_chain(C *cpu, u32 start_linear, u32 physical_start, u8 mode, bool one_page,
                                 native_block &nb, wait_chain *found = nullptr) {
         nb.wait_chain_role = 0;
@@ -788,7 +780,6 @@
         nb.wait_chain_cost = 0;
         nb.wait_chain_icount = 0;
         nb.wait_chain_window = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (nb.region || !one_page || nb.wait_cycle_delta || !nb.icount || nb.icount > 16 ||
             nb.cells.size() < nb.icount) {
             if (wait_chain_report() && nb.icount && nb.icount <= 16 && nb.cells.size() >= nb.icount) {
@@ -851,8 +842,6 @@
             at += wait_chain_span(*owner);
             if ((at >> 12) != (start_linear >> 12)) return;
         }
-#else
-#endif
     }
 
     static void note_wait_chain(C *cpu, block_t &block, native_block &nb, wait_chain *found = nullptr) {
@@ -860,13 +849,10 @@
     }
 
     static void renote_wait_chain_links(C *cpu, const wait_chain &chain, u32 self) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         for (u32 i = 0; i < chain.count; ++i)
             if (chain.links[i]->start_linear != self)
                 cpu->native_renote_wait_link(*chain.links[i], i + 1 == chain.count ? C::renote_chain_close
                                                                                     : C::renote_chain_link);
-#else
-#endif
     }
 
     static void note_wait_roles(C *cpu, block_t &block, native_block &nb) {

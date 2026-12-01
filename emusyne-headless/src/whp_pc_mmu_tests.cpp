@@ -70,7 +70,6 @@ int main(int argc,char **argv) {
        (std::string_view(argv[2])!="ci" && std::string_view(argv[2])!="native"))return 2;
     const bool pse=std::string_view(argv[1])=="pse",native=std::string_view(argv[2])=="native";
     _putenv_s("PC_CI_PARA_STATS","1");
-    _putenv_s("PC_HOST_MMU","1");
     if(!el1::prepare_pc_memory())return 3;
     int result=1;std::thread worker([&]{result=run(pse,native);});worker.join();return result;
 }

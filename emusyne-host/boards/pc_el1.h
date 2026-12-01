@@ -19,15 +19,13 @@ bool register_xbox_media(XBOX::core &xbox);
 
 #include <cstddef>
 #include <cstdint>
-#if defined(_WIN32)
-namespace whp { struct fault_context; }
-#endif
+#include "../resident/fault_contexts.h"
 namespace el1 {
-struct fault_context;
-#if defined(_WIN32)
-using cpu_fault_context = whp::fault_context;
+// The host's own: x86-64 under WHP and KVM, AArch64 under HVF.
+#if defined(__x86_64__)
+using cpu_fault_context = host_memory::x86_64_fault_context;
 #else
-using cpu_fault_context = fault_context;
+using cpu_fault_context = host_memory::aarch64_fault_context;
 #endif
 bool prepare_cpu_memory();
 void *reserve_resident_window(size_t bytes);

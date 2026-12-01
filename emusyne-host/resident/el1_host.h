@@ -4,11 +4,22 @@
 #include <cstdint>
 #include <array>
 #include <cstddef>
+#include "fault_contexts.h"
+#include "host_service_ids.h"
+
+namespace host_memory { struct capabilities; }
 
 namespace el1 {
+const host_memory::capabilities &host_capabilities();
 // shot_png: writing a file allocates and frees through the host's malloc zones, whose free walks
 // every zone's own metadata.
-enum class host_service : uint32_t { glide_lfb, nvxx_flush, shot_png, host_call, count };
+enum class host_service : uint32_t {
+    glide_lfb = host_memory::service_id::glide_lfb,
+    nvxx_flush = host_memory::service_id::nvxx_flush,
+    shot_png = host_memory::service_id::shot_png,
+    host_call = host_memory::service_id::host_call,
+    count = host_memory::service_id::machine_count
+};
 struct host_call_request {
     int (*fn)(void *context){};
     void *context{};
@@ -24,13 +35,7 @@ unsigned stage1_va_bits();
 // ACTLR_EL1.EnTSO bit
 bool set_tso_memory_model(bool enabled);
 
-struct alignas(16) fault_context {
-    std::array<uint64_t, 31> gpr{};
-    uint64_t sp{}, pc{}, pstate{}, fpcr{}, fpsr{};
-    std::array<uint64_t, 32> simd_low{}, simd_high{};
-};
-static_assert(sizeof(fault_context) == 800);
-static_assert(offsetof(fault_context, simd_high) == offsetof(fault_context, simd_low) + 32 * 8);
+using fault_context = host_memory::aarch64_fault_context;
 
 enum class linear_fault_action : uint8_t {
     map_read,
@@ -63,6 +68,14 @@ struct resident_memory_backend {
 };
 bool set_resident_memory_backend(const resident_memory_backend *backend);
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *context);
+// The faulting code continues in fn(argument) on its own stack. A normal C prologue must not
+// overwrite the interrupted leaf's red zone.
+template<class T>
+inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+    context.gpr[0] = reinterpret_cast<uint64_t>(argument);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.sp -= 128;
+}
 // Both ends must be host-page aligned. Stage 2 maps whole host pages.
 bool add_resident_memory_backing(void *host, size_t bytes);
 bool add_resident_memory_window(void *address, size_t bytes);

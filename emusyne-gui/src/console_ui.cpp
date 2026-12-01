@@ -24,6 +24,7 @@
 #include "render/vk_context.h"
 #include "gamepad_input.h"
 #include "helpers/hardware_catalog.h"
+#include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
 
 namespace {
@@ -259,6 +260,10 @@ constexpr hotkey_action hotkey_actions[] = {
      "An Xbox game: saves the next frame it draws for the Render Inspector, in the inspector folder. For reports of "
      "what looks wrong."},
     {"inspector_capture_3", "Render Inspector: 3 frames", "The same, for the next 3 frames."},
+    {"mic_toggle", "Microphone on/off",
+     "Every microphone (a voice device's, such as the Xbox Communicator's) on or off."},
+    {"push_to_talk", "Push to talk",
+     "With the microphone in Push-to-talk mode, every microphone sends sound while this is held, silence otherwise."},
 };
 const hotkey_action *find_hotkey_action(std::string_view key) {
     for (const hotkey_action &h : hotkey_actions)
@@ -1635,6 +1640,44 @@ static int game_sticks(imgui_emusyne_app &app, const char *core_key) {
     return kind == jsm::systems::XBOX ? 2 : kind == jsm::systems::DREAMCAST ? 1 : 0;
 }
 
+// The microphones' rows, the same for every voice device (on or off, the mode, the recording dot, then the input
+// whose gain and level show), and each live voice device's own input and output: in the Audio section, after the
+// system's own audio options.
+static void add_voice_rows(imgui_emusyne_app &app, std::vector<console_ui::settings_row> &rows) {
+    using row_t = console_ui::settings_row;
+    std::vector<row_t> voice{
+        {row_t::mic_enabled, "Microphone"},
+        {row_t::mic_mode, "Microphone mode"},
+        {row_t::mic_indicator, "Recording indicator"},
+        {row_t::mic_input, "Input"},
+        {row_t::mic_gain, "Input gain"},
+        {row_t::mic_level, "Input level"},
+    };
+    for (const std::string &label : app.voice.live_labels()) {
+        voice.push_back({row_t::voice_input, label + ": microphone", label});
+        voice.push_back({row_t::voice_output, label + ": earpiece", label});
+    }
+    const auto heading = [](const row_t &r) { return r.kind == row_t::heading; };
+    auto at = std::find_if(rows.begin(), rows.end(),
+                           [](const row_t &r) { return r.kind == row_t::heading && r.label == "Audio"; });
+    if (at == rows.end()) {
+        rows.push_back({row_t::heading, "Audio"});
+        at = rows.end();
+    } else {
+        at = std::find_if(std::next(at), rows.end(), heading);
+    }
+    rows.insert(at, voice.begin(), voice.end());
+}
+
+// The device after `now` in "" (the system default) and `names`, `step` places on.
+static std::string next_device(const std::vector<std::string> &names, const std::string &now, int step) {
+    const int n = static_cast<int>(names.size()) + 1;
+    const auto found = std::find(names.begin(), names.end(), now);
+    const int at = now.empty() || found == names.end() ? 0 : static_cast<int>(found - names.begin()) + 1;
+    const int next = ((at + step) % n + n) % n;
+    return next ? names[static_cast<size_t>(next - 1)] : std::string();
+}
+
 std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_app &app, settings_page page,
                                                                 const std::vector<jsm_core_option> *options,
                                                                 const char *core_key) const {
@@ -1668,9 +1711,22 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             rows.push_back({settings_row::bios_find, "Find BIOS files…"});
         }
         add_options(false);
+        if (family && voice_audio::family_takes_voice(*family)) add_voice_rows(app, rows);
         if (family && std::string_view(family->id.value) == "xbox") {
             rows.push_back({settings_row::heading, "Saves"});
             rows.push_back({settings_row::xbox_saves, "Game saves"});
+            rows.push_back({settings_row::heading, "Hard disk"});
+            rows.push_back({settings_row::xbox_disk, "Hard disk"});
+            rows.push_back({settings_row::xbox_disk_new, "Make a new hard disk…"});
+            rows.push_back({settings_row::xbox_disk_own, "Use Emusyne's own"});
+            machine_construction_request request;
+            configuration_error error;
+            if (app.settings.get_machine_construction_request(jsm::systems::XBOX, request, error) && request.mode &&
+                !request.mode->configuration.empty()) {
+                rows.push_back({settings_row::heading, "Hardware"});
+                for (const config_field_description &field : request.mode->configuration)
+                    rows.push_back({settings_row::xbox_hardware, std::string(field.label), std::string(field.id.value)});
+            }
         }
         rows.push_back({settings_row::heading, ""});
         rows.push_back({settings_row::controllers, "Controllers"});
@@ -1776,6 +1832,25 @@ static bool game_inverted(imgui_emusyne_app &app, const console_ui::settings_row
                           const std::string &game_id) {
     return row.index ? app.settings.get_game_input_invert_right_y(core_key, game_id.c_str(), 1)
                      : app.settings.get_game_input_invert_y(core_key, game_id.c_str(), 1);
+}
+
+// An Xbox hardware row's field and its value, as Settings keeps the machine its games start with.
+struct xbox_hardware_field {
+    machine_construction_request request;
+    const config_field_description *field{};
+    const configuration_value *value{};
+};
+static xbox_hardware_field xbox_hardware(imgui_emusyne_app &app, const console_ui::settings_row &row) {
+    xbox_hardware_field found;
+    configuration_error error;
+    if (!app.settings.get_machine_construction_request(jsm::systems::XBOX, found.request, error) || !found.request.mode)
+        return found;
+    for (const config_field_description &field : found.request.mode->configuration)
+        if (field.id.value == row.key) found.field = &field;
+    if (const resolved_configuration_entry *entry = found.request.configuration.find(row.key))
+        found.value = &entry->value;
+    if (!found.value) found.field = nullptr;
+    return found;
 }
 
 void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row, int step,
@@ -1910,6 +1985,43 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         binding_until = ImGui::GetTime() + 5.0;
         (void)Binding::capture_any();
         break;
+    case settings_row::xbox_disk: case settings_row::xbox_disk_new: case settings_row::xbox_disk_own: {
+        if (step) return;
+        std::string error;
+        bool changed = true;
+        if (row.kind == settings_row::xbox_disk) changed = app.choose_xbox_disk(error);
+        else if (row.kind == settings_row::xbox_disk_new) changed = app.make_new_xbox_disk(error);
+        else if (app.xbox_default_disk() == imgui_emusyne_app::own_xbox_machine_path(app.settings)) {
+            show_toast("The games play on Emusyne's own hard disk already");
+            changed = false;
+        } else app.use_own_xbox_disk();
+        if (!error.empty()) show_toast(error);
+        else if (changed && app.fsys) show_toast("The game playing now keeps its hard disk until it starts again");
+        break;
+    }
+    case settings_row::xbox_hardware: {
+        const xbox_hardware_field hardware = xbox_hardware(app, row);
+        if (!hardware.field) return;
+        const config_field_description &field = *hardware.field;
+        std::string value;
+        if (field.kind == CVK_boolean) value = hardware.value->integer ? "false" : "true";
+        else if (field.kind == CVK_integer) {
+            i64 number = hardware.value->integer + (step ? step : 1);
+            if (field.has_integer_range) number = std::clamp(number, field.minimum_integer, field.maximum_integer);
+            value = std::to_string(number);
+        } else if (field.kind == CVK_choice && !field.choices.empty()) {
+            const config_choice_description *current = find_config_choice(field, {configuration_value_text(*hardware.value)});
+            const auto n = static_cast<std::ptrdiff_t>(field.choices.size());
+            const auto at = current ? current - field.choices.data() : 0;
+            value = field.choices[static_cast<size_t>(((at + (step ? step : 1)) % n + n) % n)].id.value;
+        }
+        configuration_error error;
+        if (value.empty() || !app.settings.set_machine_configuration_value(jsm::systems::XBOX, row.key.c_str(),
+                                                                           value.c_str(), error))
+            return;
+        if (app.fsys) show_toast("The game playing now keeps this until it starts again");
+        break;
+    }
     case settings_row::xbox_saves:
         if (step) return;
         // A running Xbox keeps its disk's files in memory: its saves wait until the game is quit.
@@ -1944,10 +2056,30 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         show_toast(row.kind == settings_row::systems_all ? "Every system is on" : "Every system is off");
         break;
     }
+    case settings_row::mic_enabled: app.settings.set_mic_enabled(!app.settings.get_mic_enabled()); break;
+    case settings_row::mic_mode: app.settings.set_mic_push_to_talk(!app.settings.get_mic_push_to_talk()); break;
+    case settings_row::mic_indicator: app.settings.set_mic_indicator(!app.settings.get_mic_indicator()); break;
+    case settings_row::mic_input:
+        app.voice.selected_input = next_device(app.voice.inputs(), app.voice.selected_input, step ? step : 1);
+        break;
+    case settings_row::mic_gain: {
+        const std::string input = app.voice.resolve_input(app.voice.selected_input);
+        if (input.empty()) return;
+        const f32 db = std::round(app.settings.get_mic_gain_db(input)) + static_cast<f32>(step ? step : 1);
+        app.settings.set_mic_gain_db(input, std::clamp(db, voice_audio::min_gain_db, voice_audio::max_gain_db));
+        break;
+    }
+    case settings_row::voice_input: case settings_row::voice_output: {
+        const bool output = row.kind == settings_row::voice_output;
+        const std::vector<std::string> &names = output ? app.voice.outputs() : app.voice.inputs();
+        const std::string now = app.settings.get_voice_device(row.key, output);
+        app.settings.set_voice_device(row.key, output, next_device(names, now, step ? step : 1));
+        break;
+    }
     case settings_row::quit:
         if (!step) request_quit();
         break;
-    case settings_row::heading: case settings_row::note: break;
+    case settings_row::mic_level: case settings_row::heading: case settings_row::note: break;
     }
 }
 
@@ -2001,6 +2133,21 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     }
     case console_ui::settings_row::hotkey: return hotkey_name(app.settings.get_hotkey(row.key.c_str()));
     case console_ui::settings_row::xbox_saves: return app.fsys ? "After the game" : "";
+    case console_ui::settings_row::xbox_disk: {
+        const std::string disk = app.xbox_default_disk();
+        return disk == imgui_emusyne_app::own_xbox_machine_path(app.settings) ? "Emusyne's own"
+                                                                         : std::filesystem::path(disk).filename().string();
+    }
+    case console_ui::settings_row::xbox_hardware: {
+        const xbox_hardware_field hardware = xbox_hardware(app, row);
+        if (!hardware.field) return "";
+        if (hardware.field->kind == CVK_boolean) return hardware.value->integer ? "On" : "Off";
+        if (hardware.field->kind == CVK_choice)
+            if (const config_choice_description *choice =
+                    find_config_choice(*hardware.field, {configuration_value_text(*hardware.value)}))
+                return std::string(choice->label);
+        return configuration_value_text(*hardware.value);
+    }
     case console_ui::settings_row::system: {
         const core_family_description *f = get_hardware_catalog().find_core_family({row.key});
         return f && gui_family_chosen(app.settings, *f) ? "On" : "Off";
@@ -2008,6 +2155,26 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
     case console_ui::settings_row::systems: {
         const size_t on = app.offered_families().size(), all = app.available_families().size();
         return on == all ? "All" : std::to_string(on) + " of " + std::to_string(all);
+    }
+    case console_ui::settings_row::mic_enabled: return app.settings.get_mic_enabled() ? "On" : "Off";
+    case console_ui::settings_row::mic_mode: return app.settings.get_mic_push_to_talk() ? "Push-to-talk" : "Hot mic";
+    case console_ui::settings_row::mic_indicator: return app.settings.get_mic_indicator() ? "Shown" : "Hidden";
+    case console_ui::settings_row::mic_input: {
+        if (!app.voice.selected_input.empty()) return app.voice.selected_input;
+        const std::string &now = app.voice.default_input();
+        return now.empty() ? "System default" : "System default (" + now + ")";
+    }
+    case console_ui::settings_row::mic_gain: {
+        const std::string input = app.voice.resolve_input(app.voice.selected_input);
+        if (input.empty()) return "No input";
+        char db[16];
+        std::snprintf(db, sizeof db, "%+.0f dB", static_cast<double>(app.settings.get_mic_gain_db(input)));
+        return db;
+    }
+    case console_ui::settings_row::voice_input: case console_ui::settings_row::voice_output: {
+        const bool output = row.kind == console_ui::settings_row::voice_output;
+        const std::string chosen = app.settings.get_voice_device(row.key, output);
+        return chosen.empty() ? "System default" : chosen;
     }
     default: return "";
     }
@@ -2023,7 +2190,9 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
-    case row_t::inspector_memory: case row_t::system:
+    case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware: case row_t::mic_enabled:
+    case row_t::mic_mode: case row_t::mic_indicator: case row_t::mic_input: case row_t::mic_gain:
+    case row_t::voice_input: case row_t::voice_output:
         return true;
     default: return false;
     }
@@ -2093,6 +2262,15 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
     scroll_bar(dl, s, list_id, x1 - 9 * s, y0, list_y1, y, list_scroll, scaled(accent, 1.0f));
     scroll_view(list_id, wheel, list_scroll, follow, y - view, row_h);
 
+    // The input level's meter opens its input only while the selection is on that input's rows (its choice, its
+    // gain or its level): the Audio section alone never opens a microphone.
+    float input_level = -2.0f; // -2: not listening, -1: the microphone is off
+    if (focusable(settings_focus)) {
+        const settings_row::kind_t on = rows[settings_focus].kind;
+        if (on == settings_row::mic_input || on == settings_row::mic_gain || on == settings_row::mic_level)
+            input_level = app.voice.meter(app.settings, app.voice.selected_input);
+    }
+
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const bool click = left_click();
     dl->PushClipRect({x0, y0}, {x1, list_y1}, true);
@@ -2143,6 +2321,25 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
             const int left = std::max(1, static_cast<int>(std::ceil(binding_until - ImGui::GetTime())));
             value = "Press a key or button…  " + std::to_string(left);
             value_color = scaled(accent, 1.0f);
+        }
+        if (row.kind == settings_row::mic_level) {
+            if (input_level >= 0.0f) {
+                // The peak on a 60 dB scale: green, yellow from -12 dB, red from -3 dB.
+                const float bx1 = b.x - 20 * s, bx0 = bx1 - value_room, by0 = text_y + 4 * s, by1 = text_y + 18 * s;
+                dl->AddRectFilled({bx0, by0}, {bx1, by1}, rgba(255, 255, 255, 24), 4 * s);
+                const float db = input_level > 0.0f ? 20.0f * std::log10(input_level) : -120.0f;
+                const float fill = std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
+                const ImU32 color = db >= -3.0f    ? rgba(230, 60, 50)
+                                    : db >= -12.0f ? rgba(230, 200, 60)
+                                                   : rgba(70, 200, 90);
+                if (fill > 0.0f) dl->AddRectFilled({bx0, by0}, {bx0 + (bx1 - bx0) * fill, by1}, color, 4 * s);
+                for (const float mark : {-12.0f, -3.0f}) {
+                    const float x = bx0 + (bx1 - bx0) * (mark + 60.0f) / 60.0f;
+                    dl->AddLine({x, by0}, {x, by1}, rgba(255, 255, 255, 60), 1.5f * s);
+                }
+            } else {
+                value = input_level < -1.5f ? "Select to test" : "Microphone off";
+            }
         }
         if (!value.empty()) {
             const std::string shown = focused && cycles(row, options) ? "‹  " + value + "  ›" : value;
@@ -2199,6 +2396,17 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
                               "saves here."
                             : "The saves on the Xbox's hard disk, by game: export one to a .zip, or import a .zip of "
                               "saves from another Xbox, from xemu or from a save site.";
+        } else if (row.kind == settings_row::xbox_disk) {
+            help = "The Xbox's games play on " + app.xbox_default_disk() + ", from a game's next start. A chooses "
+                   "another: Emusyne's, or xemu's (.qcow2), played in place.";
+        } else if (row.kind == settings_row::xbox_disk_new) {
+            help = "A new hard disk with a small dashboard that starts your games, for the games from their next "
+                   "start. The one they play on now is kept.";
+        } else if (row.kind == settings_row::xbox_hardware) {
+            if (const xbox_hardware_field hardware = xbox_hardware(app, row); hardware.field)
+                help = std::string(hardware.field->help);
+        } else if (row.kind == settings_row::xbox_disk_own) {
+            help = "Back to Emusyne's own hard disk, " + imgui_emusyne_app::own_xbox_machine_path(app.settings) + ".";
         } else if (row.kind == settings_row::bios_find) {
             help = "Searches a folder and the folders in it for BIOS files (by their contents), and notes where "
                    "each one is.";
@@ -2221,6 +2429,30 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::stick_dead_zone || row.kind == settings_row::trigger_dead_zone) {
             help = "The game's own dead zone, which the stick or trigger skips (anti-dead zone): this game's, for "
                    "the first controller.";
+        } else if (row.kind == settings_row::mic_enabled) {
+            help = "Every microphone a voice device uses (the Xbox Communicator's). Off: none is open. The Microphone "
+                   "on/off hotkey switches it too.";
+        } else if (row.kind == settings_row::mic_mode) {
+            const Binding ptt = app.settings.get_hotkey("push_to_talk");
+            help = "Hot mic: every sound goes to the game. Push-to-talk: only while the Push to talk hotkey is held (" +
+                   (ptt.is_none() ? std::string("none yet: set one in Other settings, Hotkeys") : ptt.display_name()) +
+                   "), silence otherwise.";
+        } else if (row.kind == settings_row::mic_indicator) {
+            help = "A red dot in the top right corner of the game while a microphone sends sound to it.";
+        } else if (row.kind == settings_row::mic_input) {
+            help = "The input whose gain and level show below. Each input keeps its own gain; System default's is that "
+                   "of the input the system uses now.";
+        } else if (row.kind == settings_row::mic_gain) {
+            help = "This input's own gain, from -20 to +30 dB.";
+        } else if (row.kind == settings_row::mic_level) {
+            help = "The input's level after its gain. Speak as you will in the game: loud words reach the yellow, "
+                   "never the red.";
+        } else if (row.kind == settings_row::voice_input) {
+            help = "The input this voice device hears. System default follows the system's choice as it changes "
+                   "(a headset plugged in, say).";
+        } else if (row.kind == settings_row::voice_output) {
+            help = "Where this voice device's earpiece plays. System default follows the system's choice as it "
+                   "changes.";
         } else if (row.kind == settings_row::hotkeys) {
             help = "The keys and buttons that act on a game whatever it is: the menu, fullscreen, save states and more.";
         } else if (binding) {
@@ -3425,7 +3657,7 @@ void console_ui::render_menu(imgui_emusyne_app &app, ImDrawList *dl, float s, co
 }
 
 int console_ui::perf_overlay(imgui_emusyne_app &app) const {
-    return std::clamp(app.settings.get_setting_int("perf_overlay", std::getenv("EMUSYNE_PERF_STATS") ? 4 : 0), 0, 4);
+    return std::clamp(app.settings.get_setting_int("perf_overlay", 0), 0, 4);
 }
 
 void console_ui::step_perf_overlay(imgui_emusyne_app &app) {

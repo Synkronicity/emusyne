@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 root = Path(__file__).resolve().parents[2]
-exe = root / 'cmake-build-windows-clang-mingw-release/emusyne-headless/whp-pc-span-smoke.exe'
+exe = root / 'cmake-build-windows-whp-release/emusyne-headless/whp-pc-span-smoke.exe'
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--exe', type=Path, default=exe)
 parser.add_argument('--tier', choices=['ci', 'native'], default='ci')

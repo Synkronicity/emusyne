@@ -120,10 +120,7 @@ bool fault(void *opaque, uint64_t address, uint64_t, fault_context &context) {
     auto &adapter_state = *static_cast<adapter *>(opaque);
     adapter_state.pending = context;
     adapter_state.pending_address = address;
-    context.gpr[0] = reinterpret_cast<uint64_t>(&adapter_state);
-    context.pc = reinterpret_cast<uint64_t>(&fault_continuation);
-    // the interrupted leaf's red zone
-    context.sp -= 128;
+    resume_in_c(context, &adapter_state, &fault_continuation);
     return true;
 }
 } // namespace

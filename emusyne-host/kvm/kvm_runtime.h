@@ -3,38 +3,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "../resident/fault_contexts.h"
 
 namespace kvm {
-// x86 encoding order.
-enum gpr_index : size_t { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 };
-struct alignas(16) fault_context {
-    static constexpr uint64_t divide_error = ~uint64_t{0};
-    static constexpr uint64_t general_protection = ~uint64_t{1};
-    static constexpr uint64_t debug_trap = ~uint64_t{2};
-    static constexpr uint64_t timer_interrupt = ~uint64_t{3};
-    static constexpr uint64_t wake_interrupt = ~uint64_t{4};
-    static constexpr uint64_t x87_error = ~uint64_t{5};
-    static constexpr uint64_t simd_error = ~uint64_t{6};
-    static constexpr uint64_t device_not_available = ~uint64_t{7};
-    std::array<uint64_t, 16> gpr{};
-    uint64_t pc{}, flags{}, error{}, address{};
-    alignas(16) std::array<unsigned char, 512> fxsave{};
-    std::array<unsigned char, 256> ymm_high{};
-    // CR0's low byte at fxsave[464], which FXSAVE and FXRSTOR leave alone.
-    void resume_ts(bool on) { fxsave[464] = on ? 8 : 0; }
-    // C's floating-point environment.
-    void use_c_floating_point() {
-        const uint16_t cw = 0x037F;
-        const uint32_t mxcsr = 0x1F80;
-        std::memcpy(fxsave.data(), &cw, sizeof cw);
-        std::memset(fxsave.data() + 2, 0, 4);
-        std::memcpy(fxsave.data() + 24, &mxcsr, sizeof mxcsr);
-    }
-};
-static_assert(sizeof(fault_context) == 928);
-static_assert(offsetof(fault_context, fxsave) == 160);
+using enum host_memory::x86_64_gpr;
+using fault_context = host_memory::x86_64_fault_context;
 // SysV keeps 128 bytes below RSP: the red zone.
 constexpr uint64_t red_zone_bytes = 128;
+// The faulting code continues in fn(argument) on its own stack, with C's floating point and
+// CR0.TS clear; SysV's red zone left whole.
+template<class T>
+inline void resume_in_c(fault_context &context, T *argument, void (*fn)(T *)) {
+    context.use_c_floating_point();
+    context.gpr[rdi] = reinterpret_cast<uint64_t>(argument);
+    context.resume_ts(false);
+    context.pc = reinterpret_cast<uint64_t>(fn);
+    context.gpr[rsp] = ((context.gpr[rsp] - red_zone_bytes - 48) & ~uint64_t{15}) - 8;
+}
 
 using fault_handler = bool (*)(void *, fault_context &);
 struct host_service_handler {

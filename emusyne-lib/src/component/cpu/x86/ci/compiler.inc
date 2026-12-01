@@ -203,15 +203,9 @@ bool core<V>::compile_cached_block(
     const bool cs32 = traits::isa386 && segd[SEG_CS].db;
     const u32 start_linear =
         segd[SEG_CS].base + (cs32 ? start_eip : static_cast<u16>(start_eip));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     const bool region_refused = !para_region_refused.empty() &&
         para_region_refused.count(persistent_block_key(block.physical_start, start_linear, block.mode,
                                                        physical_block_cache_enabled ? 0u : block.mapping_epoch));
-#else
-    constexpr bool region_refused = false;
-#endif
-    if (block.cells.empty() && !resolved_tail) // TEMP diag: overwritten below when attempted
-        diag_region_why[start_linear] = region_refused ? 6u : 7u;
     if (cfg_active && cached_decode_cfg_enabled && cs32 && !region_refused &&
         !resolved_tail && block.cells.empty()) {
         const auto pages = snapshot_cached_region(validated_linear_page, validated_physical_page);
@@ -223,15 +217,8 @@ bool core<V>::compile_cached_block(
         for (const auto &bb : graph.graph.blocks)
             for (const auto &edge : bb.successors)
                 deferred_source |= edge.reason == region::stop::unavailable;
-        diag_region_unsupported = 0;
         const bool covered = !deferred_source && graph.graph.blocks.size() > 1 &&
             native_region_supported(graph);
-        { // TEMP diag: reason | nodes << 8
-            const u32 why = graph.graph.entry_failure != region::stop::none ? 20u + u32(graph.graph.entry_failure)
-                : deferred_source                                           ? 2u : graph.graph.blocks.size() <= 1                            ? 3u
-                : !covered                                                  ? 10u + diag_region_unsupported : 1u;
-            diag_region_why[start_linear] = why | u32(graph.graph.nodes.size()) << 8;
-        }
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (compile_diagnostics && compile_diagnostics->matches(start_linear,
                 graph.graph.nodes.size(), [&](size_t n) {
@@ -667,23 +654,19 @@ void core<V>::set_ci_checked_policy(decoded_block &block, bool checked) {
 template<variants V>
 template<bool Prefix, bool PreferNative>
 typename core<V>::cached_insfunc core<V>::select_ci_block_entry(const decoded_block &block) const {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
 #if defined(EMUSYNE_X64_PARA)
     if constexpr (!PreferNative)
         if (native_para_first_execution && native_state && block.native_family &&
             !block.native_live)
             return select_ci_block_entry<Prefix, true>(block);
 #endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (Prefix)
         if (!cached_block_fetch_proven(block) ||
             (((block.mode >> 3) & 3u) != 3 &&
              !(host_mmu_supervisor_windows() && ((block.mode >> 3) & 3u) == 0)))
             return &core::template cached_block_fetch_prefix_entry<PreferNative>;
-#endif
     const auto select = [&]<bool LimitedCs, bool Checked, bool Guard,
                             bool Region>() -> cached_insfunc {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if constexpr (Prefix) {
             if (native_state && block.native_family && !block.native_live)
                 return &core::template cached_block_prefix_entry<PreferNative, Guard,
@@ -691,7 +674,6 @@ typename core<V>::cached_insfunc core<V>::select_ci_block_entry(const decoded_bl
             return &core::template cached_block_prefix_entry<PreferNative, Guard,
                 Region, Checked, false, LimitedCs>;
         }
-#endif
         return &core::template cached_block_tier_entry<PreferNative, Guard,
             Region, Checked, LimitedCs>;
     };
@@ -710,19 +692,14 @@ typename core<V>::cached_insfunc core<V>::select_ci_block_entry(const decoded_bl
     }
     return block.ci_checked_bound() ? policy.template operator()<false, true>()
                                     : policy.template operator()<false, false>();
-#else
-    return nullptr;
-#endif
 }
 
 template<variants V>
 void core<V>::refresh_ci_dispatch_entries(decoded_block &block) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     block.ci_dispatch.exec = select_ci_block_entry<false, false>(block);
     block.ci_dispatch.owner = &block;
     block.jit_dispatch.exec = select_ci_block_entry<false, true>(block);
     block.jit_dispatch.owner = &block;
-#endif
     native_refresh_ci_callable(block);
 }
 
@@ -752,9 +729,7 @@ void core<V>::compile_pending_cached_block() {
     if (!block) return;
     pending_decode_block = nullptr;
     const host_work_scope work(*this);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     const auto drop_pending = [this]() { discard_pending_persistent_block(); };
-#endif
 #if defined(PC_CI_RUNTIME_PROFILES)
     if (ci_profile) [[unlikely]] ci_profile->pending_block_builds++;
 #endif
@@ -775,9 +750,7 @@ void core<V>::compile_pending_cached_block() {
         if (ci_profile) [[unlikely]] ci_profile->pending_block_physical_misses++;
 #endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         drop_pending();
-#endif
         return;
     }
     if (compile_cached_block(
@@ -808,8 +781,6 @@ void core<V>::compile_pending_cached_block() {
         }
 #endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         drop_pending();
-#endif
     }
 }

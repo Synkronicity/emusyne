@@ -31,16 +31,6 @@ namespace SH4 {
         return false;
     }
 
-    inline bool core::block_smc_dirty(sh4_block_t *block, u32 off) {
-        if (!block_store.stale(block)) return false;
-        if (block_hash(off, block->byte_span) == block->hash) {
-            block_store.snapshot(block);
-            dbg_selfcheck++;
-            return false;
-        }
-        return true;
-    }
-
     inline void core::timed_drain() {
         if (!jit_async) return;
 #if DC_SUBSYS_TIMING
@@ -58,8 +48,6 @@ namespace SH4 {
         for (void **slot : block->in_edges) *slot = nullptr;
         block->in_edges.clear();
     }
-
-    [[gnu::cold]] inline void core::bake_note_flush() { if (jit_bakelink == 3 && !mmu_on) jit_flush_pending.store(true, std::memory_order_relaxed); }
 
     [[gnu::cold]] inline void core::bake_requeue(sh4_block_t *block) {
         block->bake_want = 0;
@@ -80,10 +68,6 @@ namespace SH4 {
         block->jit_hot = static_cast<u16>(jit_hot_n - 1);
         block->native_gen++;
         unlink_in_edges(block);
-        if (block->has_bakes) {
-            block->has_bakes = 0;
-            bake_note_flush();
-        }
     }
 
     [[gnu::cold]] inline void core::unlink_all_edges() {
@@ -170,11 +154,7 @@ namespace SH4 {
         if (!target->valid || target->jit_state != 1 || !target->native_fi || target->jit_va != va) return nullptr;
         if (target->sens) return nullptr;
         if (target->has_fpu && regs.SR.FD) return nullptr; // Instruction-precise FPU-disable exceptions.
-#if SH4_SMC_FLUSH_ONLY
         if (!verify_gen(target, target->start_off)) return nullptr;
-#else
-        if (block_store.stale(target)) return nullptr;
-#endif
         return target;
     }
 
@@ -205,17 +185,15 @@ namespace SH4 {
         if (!edge_count) return;
         for (u32 i = 0; i < edge_count; i++) if (edge_targets[i] == pc) return;
         for (u32 i = 0; i < edge_count; i++) {
-            if (jit_bakelink >= 2) {
-                u32 profiled = static_cast<u32>(block->prof_cnt[0]) + block->prof_cnt[1];
-                if (profiled < 2) {
-                    if (!mmu_on) request.want |= 1u << i;
-                    continue;
-                }
-                bool warm = false;
-                for (u32 j = 0; j < 2; j++)
-                    if (block->prof_va[j] == edge_targets[i] && block->prof_cnt[j] >= 2 && block->prof_cnt[j] * 4u >= profiled * 3u) warm = true;
-                if (!warm) continue;
+            u32 profiled = static_cast<u32>(block->prof_cnt[0]) + block->prof_cnt[1];
+            if (profiled < 2) {
+                if (!mmu_on) request.want |= 1u << i;
+                continue;
             }
+            bool warm = false;
+            for (u32 j = 0; j < 2; j++)
+                if (block->prof_va[j] == edge_targets[i] && block->prof_cnt[j] >= 2 && block->prof_cnt[j] * 4u >= profiled * 3u) warm = true;
+            if (!warm) continue;
             if (sh4_block_t *target = resolve_bake_target(edge_targets[i], slice, pc, block->start_off, offset_mask)) {
                 request.blk[i] = target;
                 request.fi[i] = target->native_fi;
@@ -315,10 +293,6 @@ namespace SH4 {
                     block->devirt = 0;
                     unlink_in_edges(block);
                     block->native_gen++;
-                    if (block->has_bakes) {
-                        block->has_bakes = 0;
-                        bake_note_flush();
-                    }
                     any = true;
                 } else if (block->valid && block->jit_state == 1 && block->rgn_n && region_overlaps(block, off, len)
                            && region_hash(block) != block->rgn_hash) {
@@ -339,11 +313,7 @@ namespace SH4 {
     }
 
     inline void core::dma_wrote_code(u32 off, u32 len) {
-#if SH4_SMC_FLUSH_ONLY
         invalidate_code_range(off, len);
-#else
-        block_store.mark_dirty_range(off, len);
-#endif
     }
 
     inline void core::note_fastmem_fault() {
@@ -387,11 +357,7 @@ namespace SH4 {
             prev_block->link_asid = static_cast<u8>(regs.PTEH.asid);
         }
         if (!block->valid || (block->sens && block->slice != slice)
-#if SH4_SMC_FLUSH_ONLY
             || !verify_gen(block, off)
-#else
-            || block_smc_dirty(block, off)
-#endif
            ) {
             build_block(block, off, slice);
             block->native = nullptr;
@@ -401,10 +367,6 @@ namespace SH4 {
             block->jit_va = 0;
             unlink_in_edges(block);
             block->native_gen++;
-            if (block->has_bakes) {
-                block->has_bakes = 0;
-                bake_note_flush();
-            }
         }
         cur_block = block;
         return block;
@@ -414,22 +376,14 @@ namespace SH4 {
         if (sh4_block_t *prev_block = cur_block) {
             sh4_block_t *candidate = prev_block->link_next;
             if (candidate && candidate->start_off == off && candidate->valid && (!candidate->sens || candidate->slice == slice)
-#if SH4_SMC_FLUSH_ONLY
                 && candidate->verified_gen == ici_gen
-#else
-                && !block_store.stale(candidate)
-#endif
                ) {
                 cur_block = candidate;
                 return candidate;
             }
             candidate = prev_block->link_alt;
             if (candidate && candidate->start_off == off && candidate->valid && (!candidate->sens || candidate->slice == slice)
-#if SH4_SMC_FLUSH_ONLY
                 && candidate->verified_gen == ici_gen
-#else
-                && !block_store.stale(candidate)
-#endif
                ) {
                 cur_block = candidate;
                 return candidate;

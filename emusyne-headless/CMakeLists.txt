@@ -52,8 +52,6 @@ if(BUILD_TESTING)
     if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND TARGET emusyne-mir AND EMUSYNE_HEADLESS_PC)
         add_executable(x86-native-ci-stencil-tests src/x86_native_ci_stencil_tests.cpp)
         target_link_libraries(x86-native-ci-stencil-tests PRIVATE emusyne-mir)
-        target_compile_definitions(x86-native-ci-stencil-tests PRIVATE
-            PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER=1)
         target_include_directories(x86-native-ci-stencil-tests PRIVATE
             ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
         target_include_directories(x86-native-ci-stencil-tests SYSTEM PRIVATE

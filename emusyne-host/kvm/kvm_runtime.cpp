@@ -1,4 +1,5 @@
 #include "kvm_runtime.h"
+#include "../resident/host_service_ids.h"
 #include "kvm_code_memory.h"
 #include "sysv_unwind.h"
 #include <algorithm>
@@ -65,7 +66,7 @@ constexpr size_t pool_bytes = 128ull << 20;
 constexpr uint64_t pool_physical = 0x100000;
 constexpr size_t arena_bytes = 2ull << 20;
 constexpr size_t stack_bytes = 8ull << 20;
-constexpr unsigned fill_service = 19, commit_service = 20;
+constexpr unsigned fill_service = host_memory::service_id::fill, commit_service = host_memory::service_id::commit;
 constexpr unsigned apic_timer_vector = 0xF0, apic_wake_vector = 0xF1, apic_spurious_vector = 0xFF;
 constexpr uint32_t msr_apic_base = 0x1B, msr_tsc_deadline = 0x6E0, msr_x2apic_eoi = 0x80B,
                    msr_x2apic_svr = 0x80F, msr_x2apic_lvt_timer = 0x832;
@@ -134,7 +135,7 @@ struct tables_guard {
     ~tables_guard() { asm volatile("" ::: "memory"); __atomic_sub_fetch(&tables_busy, 1, __ATOMIC_RELAXED); }
 };
 // KVM_RUN returns at once: immediate_exit, then a signal to the vCPU thread.
-constexpr unsigned dynamic_service = 18;
+constexpr unsigned dynamic_service = host_memory::service_id::dynamic;
 struct dynamic_timer_state {
     alignas(64) volatile uint64_t target{};
     alignas(64) volatile int fired{};
@@ -153,6 +154,7 @@ struct profiler_state {
     volatile int stop{};
     pthread_t thread{};
     bool running{};
+    bool tried{}; // a start was attempted: a failed one is not retried; shutdown of a running one clears it
     volatile int pending{};
     uint64_t samples{};
 } profiler;
@@ -913,13 +915,6 @@ bool initialize() {
     state.vm = ioctl(state.kvm, KVM_CREATE_VM, 0);
     if (state.vm < 0) return fail("KVM_CREATE_VM");
     if (ioctl(state.vm, KVM_CREATE_IRQCHIP, 0) < 0) return fail("KVM_CREATE_IRQCHIP"); // the in-kernel local APIC
-    if (std::getenv("XBOX_KVM_HLT_IN_GUEST")) { // TEMP: HLT stays in guest mode, the core only clock-gated: no exit, no host C-state
-        kvm_enable_cap cap{};
-        cap.cap = KVM_CAP_X86_DISABLE_EXITS;
-        cap.args[0] = KVM_X86_DISABLE_EXITS_HLT;
-        const int ok = ioctl(state.vm, KVM_ENABLE_CAP, &cap);
-        std::fprintf(stderr, "[kvm] hlt in guest: %s (allowed mask %d)\n", ok < 0 ? "refused" : "on", ioctl(state.kvm, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS));
-    }
 
     state.pool = kept_pool ? kept_pool : static_cast<uint8_t *>(mmap(nullptr, pool_bytes, PROT_READ | PROT_WRITE,
                                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0));
@@ -1040,7 +1035,10 @@ int enter(int (*fn)(void *), void *arg) {
     if (!state.initialized || state.running || !fn) return -1;
     if (!attach_current_thread()) return -1;
     dynamic.vcpu_thread = pthread_self();
-    if (!profiler.running) if (const char *path = std::getenv("KVM_PROFILE")) {
+    static const char *const profile_path = std::getenv("KVM_PROFILE"); // read once: enter runs every frame
+    if (!profiler.running && !profiler.tried && profile_path) {
+        profiler.tried = true;
+        const char *path = profile_path;
         profiler.file = std::fopen(path, "w");
         static char sample_buffer[1 << 16];
         if (profiler.file) std::setvbuf(profiler.file, sample_buffer, _IOFBF, sizeof sample_buffer);
@@ -1068,6 +1066,10 @@ int enter(int (*fn)(void *), void *arg) {
             if (in) std::fclose(in);
             if (out) std::fclose(out);
             std::fprintf(stderr, "[kvm-profile] sampling the vCPU at %llu Hz into %s\n", (unsigned long long)rate, path);
+        } else {
+            std::fprintf(stderr, "[kvm-profile] could not start the profiler into %s\n", path);
+            if (profiler.file) std::fclose(profiler.file);
+            profiler.file = nullptr;
         }
     }
     if (!state.scanned) {

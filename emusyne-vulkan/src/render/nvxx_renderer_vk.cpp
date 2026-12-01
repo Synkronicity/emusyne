@@ -800,7 +800,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     pool.queueFamilyIndex = ctx->queue_family;
     if (vkCreateCommandPool(ctx->device, &pool, nullptr, &command_pool) != VK_SUCCESS)
         return false;
-    if ((gpu_timing || std::getenv("NVXX_GPU_TIMING")) && ctx->props.limits.timestampPeriod > 0) {
+    if ((gpu_timing || test_env("NVXX_GPU_TIMING")) && ctx->props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo timing{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         timing.queryType = VK_QUERY_TYPE_TIMESTAMP;
         timing.queryCount = 3;
@@ -821,6 +821,8 @@ bool NVxx_renderer::setup(vk_context *context) {
     batch.indices.clear();
 
     if (precise_math) std::fprintf(stderr, "\nNVxx_renderer: precise shader math (IEEE, not fast math)");
+    if (const char *value = test_env("NVXX_EXACT_EDGES")) exact_edges = std::atoi(value) != 0;
+    if (exact_edges) std::fprintf(stderr, "\nNVxx_renderer: above 1x, a clip's edges sampled as at 1x");
     if (stereo && !ctx->multiview) {
         std::fprintf(stderr, "\nNVxx_renderer: no multiview on this device, so no stereo");
         stereo = false;
@@ -903,8 +905,8 @@ bool NVxx_renderer::setup(vk_context *context) {
     if (vkCreateDescriptorPool(ctx->device, &dpi, nullptr, &vertex_pool) != VK_SUCCESS)
         return false;
     vertex_binding_count = static_cast<u32>(vertex_bindings.size());
-    if (const char *v = std::getenv("NVXX_FRAMES_IN_FLIGHT")) frames_in_flight = std::clamp<size_t>(std::strtoul(v, nullptr, 10), 1, 8);
-    else frames_in_flight = 6;
+    if (const char *v = test_env("NVXX_RENDERS_IN_FLIGHT")) renders_in_flight = std::clamp<size_t>(std::strtoul(v, nullptr, 10), 1, 8);
+    else renders_in_flight = 6;
     std::vector<VkDescriptorSetLayout> set_layouts{descriptor_layout, vertex_layout};
     if (shader_blends()) {
         const VkDescriptorSetLayoutBinding pixel{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -1371,6 +1373,12 @@ u32 NVxx_renderer::fragment_variant(const NVxx::graphics::render_state_t &state,
     return (blend != NVxx::target_blend::none ? 2 : 0) + (writes_depth(state) ? 1 : 0) + (plane_depth(state) ? 4 : 0);
 }
 
+// A draw whose BEGINs are all triangle strips.
+static bool strips_only(const NVxx::graphics::draw_capture_t &command) {
+    if (command.parts.empty()) return command.prim == 6;
+    return std::all_of(command.parts.begin(), command.parts.end(), [](const auto &part) { return part.prim == 6; });
+}
+
 u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topology assembly,
                                NVxx::target_blend blend, bool blender) const {
     if (ctx->dynamic_raster && ctx->dynamic_blend)
@@ -1827,12 +1835,14 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     // A shader pack made on another device may ask for a variant this one has no shader for.
     if (!shaders[0].module || !shaders[1].module) return {};
     shaders[1].pName = "main";
-    std::array<u32, 44> constants{};
-    std::array<VkSpecializationMapEntry, 44> entries{};
+    // Constant 44, SPEC_EXACT_EDGES, is the renderer's for every pipeline.
+    std::array<u32, 45> constants{};
+    std::array<VkSpecializationMapEntry, 45> entries{};
     VkSpecializationInfo specialization{};
     if (fragment) {
         constants[0] = fold_key_modes ? 1u : 3u;
         std::copy(fragment->words.begin(), fragment->words.end(), constants.begin() + 1);
+        constants[44] = exact_edges;
         for (u32 i = 0; i < entries.size(); ++i) entries[i] = {i, static_cast<u32>(i * sizeof(u32)), sizeof(u32)};
         specialization.mapEntryCount = static_cast<u32>(entries.size());
         specialization.pMapEntries = entries.data();
@@ -1851,7 +1861,17 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
+        constants[1] = exact_edges;
         entries[0] = {42, 0, sizeof(u32)};
+        entries[1] = {44, sizeof(u32), sizeof(u32)};
+        specialization.mapEntryCount = 2;
+        specialization.pMapEntries = entries.data();
+        specialization.dataSize = 2 * sizeof(u32);
+        specialization.pData = constants.data();
+        shaders[1].pSpecializationInfo = &specialization;
+    } else if (exact_edges) {
+        constants[0] = 1u;
+        entries[0] = {44, 0, sizeof(u32)};
         specialization.mapEntryCount = 1;
         specialization.pMapEntries = entries.data();
         specialization.dataSize = sizeof(u32);
@@ -2637,7 +2657,7 @@ void NVxx_renderer::exchange_frame(frame_set &saved) {
              {&vertex_programs, &saved.vertex_programs}, {&vertex_constants, &saved.vertex_constants},
              {&fixed_states, &saved.fixed_states}, {&vertex_chunks, &saved.vertex_chunks},
              {&transformed, &saved.transformed}, {&index_buffer, &saved.index_buffer},
-             {&element_buffer, &saved.element_buffer}, {&segment_buffer, &saved.segment_buffer},
+             {&segment_buffer, &saved.segment_buffer},
              {&vertex_raw, &saved.vertex_raw}, {&vertex_of, &saved.vertex_of},
              {&index_record_buffer, &saved.index_record_buffer}, {&index_element_buffer, &saved.index_element_buffer},
              {&decode_chunk_buffer, &saved.decode_chunk_buffer}})
@@ -2661,7 +2681,7 @@ void NVxx_renderer::preallocate_frame() {
         {&vertex_inputs, static_cast<size_t>(16) << 20, storage}, {&vertex_states, static_cast<size_t>(2) << 20, storage},
         {&vertex_programs, static_cast<size_t>(1) << 20, storage}, {&vertex_constants, static_cast<size_t>(8) << 20, storage},
         {&fixed_states, static_cast<size_t>(2) << 20, storage}, {&vertex_chunks, static_cast<size_t>(2) << 20, storage},
-        {&element_buffer, static_cast<size_t>(64) << 10, storage}, {&segment_buffer, static_cast<size_t>(1) << 20, storage},
+        {&segment_buffer, static_cast<size_t>(1) << 20, storage},
         {&index_buffer, static_cast<size_t>(8) << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | storage}, {&vertex_raw, static_cast<size_t>(8) << 20, raw_usage},
         {&vertex_of, static_cast<size_t>(1) << 20, storage}, {&index_record_buffer, static_cast<size_t>(1) << 20, storage},
         {&index_element_buffer, static_cast<size_t>(4) << 20, storage}, {&decode_chunk_buffer, static_cast<size_t>(1) << 20, storage}};
@@ -2674,18 +2694,18 @@ void NVxx_renderer::preallocate_frame() {
 }
 
 void NVxx_renderer::begin_frame() {
-    if (frames_in_flight <= 1 || timing_pool || vertex_check || index_check) {
+    if (renders_in_flight <= 1 || timing_pool || vertex_check || index_check) {
         finish_render();
         preallocate_frame();
         return;
     }
-    if (frame_sets.size() != frames_in_flight) {
-        frame_sets.resize(frames_in_flight);
-        frame_last.assign(frames_in_flight, 0);
+    if (frame_sets.size() != renders_in_flight) {
+        frame_sets.resize(renders_in_flight);
+        frame_last.assign(renders_in_flight, 0);
     }
     exchange_frame(frame_sets[frame_index]);
     frame_last[frame_index] = submitted_count;
-    frame_index = (frame_index + 1) % frames_in_flight;
+    frame_index = (frame_index + 1) % renders_in_flight;
     exchange_frame(frame_sets[frame_index]);
     wait_through(frame_last[frame_index]);
     preallocate_frame();
@@ -2701,7 +2721,7 @@ void NVxx_renderer::begin_frame() {
 
 void NVxx_renderer::destroy_frame_resources() {
     for (host_buffer *buffer : {&vertex_inputs, &vertex_states, &vertex_programs, &vertex_constants, &fixed_states,
-                                &vertex_chunks, &transformed, &index_buffer, &element_buffer, &segment_buffer,
+                                &vertex_chunks, &transformed, &index_buffer, &segment_buffer,
                                 &vertex_raw, &vertex_of, &index_record_buffer, &index_element_buffer,
                                 &decode_chunk_buffer})
         destroy_buffer(*buffer);
@@ -2894,7 +2914,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         busy_command = command_buffer;
         vkCmdResetQueryPool(before, busy_pool, busy_slot * 4 + 2, 2);
     }
-    if (frames_in_flight > 1) {
+    if (renders_in_flight > 1) {
         VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         all.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -3048,8 +3068,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[index];
         const u32 sixths = target->sixths;
         const u32 image_w = scaled(target->width, sixths), image_h = scaled(target->height, sixths);
-        VkViewport viewport{0, 0, static_cast<f32>(target->width) * static_cast<f32>(sixths) / static_cast<f32>(scale_one),
-                            static_cast<f32>(target->height) * static_cast<f32>(sixths) / static_cast<f32>(scale_one), 0, 1};
+        // The viewport covers whole pixels: AMD's Windows driver draws nothing in the partly covered last column
+        // or row of a fractional one. The draws' surface size maps positions to the same place.
+        VkViewport viewport{0, 0, static_cast<f32>(image_w), static_cast<f32>(image_h), 0, 1};
         // A multisampled target holds each pixel's samples as its own pixels; the clip, the clear
         // rectangle and the positions draws produce are in pixels.
         const u32 across = NVxx::samples_across(surface.format) * sixths;
@@ -3139,16 +3160,18 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
 
         for (u32 stage = 0; stage < 4; ++stage) {
             if (!((sampled >> stage) & 1) || !(command.stages[stage].control0 & (1u << 30))) continue;
-            depth_target *zeta = zeta_read_as_colour(command.stages[stage]);
+            u32 x = 0, y = 0;
+            depth_target *zeta = zeta_read_as_colour(command.stages[stage], &x, &y);
             const bool y16 = ((command.stages[stage].format >> 8) & 0xff) == 0x35;
             if (!zeta || (y16 ? zeta->y16 && zeta->y16_written == zeta->written
-                              : zeta->colour && zeta->colour_written == zeta->written))
+                              : zeta->colour && zeta->colour_written == zeta->written && zeta->colour_x == x &&
+                                    zeta->colour_y == y))
                 continue;
             if (const gpu_surface *drawn = sampled_surface(command.stages[stage]); drawn && drawn->drawn > zeta->written)
                 continue;
             end_pass();
             if (y16) zeta_as_y16(command_buffer, *zeta);
-            else zeta_as_colour(command_buffer, *zeta);
+            else zeta_as_colour(command_buffer, *zeta, x, y);
         }
         std::array<VkImageView, 4> views{}, volumes{}, signed_views{};
         std::array<VkSampler, 4> samplers{};
@@ -3245,6 +3268,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
+        // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours'), found once a draw.
+        // An indexed draw's records are its distinct vertices, not the strip's: its neighbours are other triangles'.
+        const bool strip_records = draw.assembly == topology::triangles && command.elements.empty() &&
+                                   strips_only(command);
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
@@ -3265,7 +3292,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
             const auto back_vertices = [&](draw_pass &pass) {
                 const bool back = pass.rs.cull_face == 0x0404;
                 pass.vertex_base = back ? draw.back_records : 0;
-                pass.first_vertex = back && draw.element_base == ~0u ? static_cast<i32>(draw.back_records) : 0;
+                pass.first_vertex = back ? static_cast<i32>(draw.back_records) : 0;
             };
             if (two_sided) back_vertices(passes[pass_count - 1]);
             const bool signed_blend = odd && (command.rs.blend_equation & signed_equation);
@@ -3336,11 +3363,10 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     const u32 state_offset = static_cast<u32>(draw.state_index * state_stride);
                     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                             pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
-                    draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
+                    draw_push push{{static_cast<f32>(image_w * scale_one) / static_cast<f32>(across), static_cast<f32>(image_h * scale_one) / static_cast<f32>(down)}, draw.state_index,
                                    NVxx::zeta_most[(command.surface_state.format >> 4) & 0xf],
-                                   draw.assembly == topology::line_quads || (odd && draw.element_base != ~0u)
-                                       ? draw.vertex_base + (odd ? passes[pass].vertex_base : 0) : 0,
-                                   draw.element_base};
+                                   draw.assembly == topology::line_quads
+                                       ? draw.vertex_base + (odd ? passes[pass].vertex_base : 0) : 0};
                     set_depth(push, command, passes[pass].rs, command_buffer);
                     if constexpr (odd) push.flags |= passes[pass].flags;
                     // Points: SET_POINT_SIZE in eighths of a pixel; a point sprite's texture coordinate 3
@@ -3351,7 +3377,18 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         push.flags |= 128u;
                         push.point_size = static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one);
                     }
-                    if (target->sixths != scale_one) push.flags |= 32u;
+                    if (target->sixths != scale_one) {
+                        push.flags |= 32u;
+                        // From the clip itself, not the scissor rounded to whole pixels at 5/3.
+                        const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
+                        const bool clipped = clip.clip_w && clip.clip_h;
+                        const f32 right = viewport.width, bottom = viewport.height;
+                        push.edges[0] = clipped ? static_cast<f32>(clip.clip_x * across) / one : 0.f;
+                        push.edges[1] = clipped ? static_cast<f32>(clip.clip_y * down) / one : 0.f;
+                        push.edges[2] = std::min(clipped ? static_cast<f32>((clip.clip_x + clip.clip_w) * across) / one : right, right);
+                        push.edges[3] = std::min(clipped ? static_cast<f32>((clip.clip_y + clip.clip_h) * down) / one : bottom, bottom);
+                        push.edge_half = half;
+                    }
                     // For a w-buffer's depth from the triangle's plane (nvxx.frag pixel_w): the viewport, and
                     // whether the primitive is a filled triangle to make one.
                     if (w_plane) {
@@ -3379,6 +3416,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         if (command.raster.line_smooth) push.flags |= 256u;
                     }
                     if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
+                    if (strip_records) push.flags |= 131072u;
                     if (blend != NVxx::target_blend::none) {
                         push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
                                       (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
@@ -3396,7 +3434,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     in_pass.known = true;
                     vkCmdPushConstants(command_buffer, pipeline_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                       0, w_plane ? sizeof(push) : static_cast<u32>(offsetof(draw_push, viewport)), &push);
+                                       0, sizeof(push), &push);
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)

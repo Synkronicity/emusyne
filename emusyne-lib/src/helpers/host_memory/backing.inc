@@ -1,0 +1,168 @@
+bool prepare_resident_layout(void *(*reserve)(size_t)) {
+    if (g_backing.machine || !reserve) return false;
+    g_backing.window_reserver = reserve;
+    return true;
+}
+
+static void *map_memory(void *address, size_t bytes, i32 prot, i32 flags, i32 fd, u64 offset) {
+    if (g_backing.backend.map)
+        return g_backing.backend.map(g_backing.backend.opaque, address, bytes, prot, flags,
+                                      fd, static_cast<u64>(offset));
+    if (g_backing.window_reserver && !address && prot == PROT_NONE && fd == -1 &&
+        (flags & MAP_ANON) && !(flags & MAP_FIXED)) return g_backing.window_reserver(bytes);
+#if defined(_WIN32)
+    return win32::map(address, bytes, prot, flags, fd, offset);
+#else
+    return ::mmap(address, bytes, prot, flags, fd, static_cast<off_t>(offset));
+#endif
+}
+
+static i32 protect_memory(void *address, size_t bytes, i32 prot) {
+    if (g_backing.backend.protect)
+        return g_backing.backend.protect(g_backing.backend.opaque, address, bytes, prot);
+#if defined(_WIN32)
+    return win32::protect(address, bytes, prot);
+#else
+    return ::mprotect(address, bytes, prot);
+#endif
+}
+
+static i32 unmap_memory(void *address, size_t bytes) {
+    if (g_backing.backend.unmap)
+        return g_backing.backend.unmap(g_backing.backend.opaque, address, bytes);
+#if defined(_WIN32)
+    return win32::unmap(address, bytes);
+#else
+    return ::munmap(address, bytes);
+#endif
+}
+
+static void close_backing(i32 fd) {
+#if defined(_WIN32)
+    win32::close_backing(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+static void revoke(void *address, size_t length) {
+    if (g_backing.backend.unmap) {
+        if (g_backing.backend.unmap(g_backing.backend.opaque, address, length)) std::abort();
+        return;
+    }
+    if (protect_memory(address, length, PROT_NONE) == 0) return;
+    g_counters.mprotect_fallbacks++;
+    map_memory(address, length, PROT_NONE,
+         MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
+}
+
+static bool write_log_protected_page(u32 page) {
+    return page < g_write_log.protected_page.size() && g_write_log.protected_page[page];
+}
+#if !defined(_WIN32)
+static u64 this_thread_id() {
+    const pthread_t self = pthread_self();
+    u64 id{};
+    std::memcpy(&id, &self, std::min(sizeof id, sizeof self));
+    return id;
+}
+
+static bool foreign_protected_store(u32 page) {
+    if (!g_backing.host_ram || !g_write_log.thread || !g_write_log.foreign || page >= g_write_log.protected_page.size() ||
+        this_thread_id() == g_write_log.thread ||
+        g_backing.protection.held(page, host_memory::ram_protection::table | host_memory::ram_protection::fetch_a))
+        return false;
+    if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
+                       PROT_READ | PROT_WRITE) != 0)
+        return false;
+    g_write_log.foreign[page >> 6].fetch_or(u64{1} << (page & 63), std::memory_order_release);
+    g_write_log.foreign_any.store(true, std::memory_order_release);
+    static std::atomic<bool> said{};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "[pc-hostmmu] a store from another thread reached RAM page %05x, which the RAM write "
+                             "log armed: that writer must store through the host view (every watched range "
+                             "hashes again)\n", page);
+    return true;
+}
+#endif
+static void write_log_store(u32 page, bool open_primary) {
+    g_write_log.protected_page[page] = 0;
+    const bool last = g_backing.protection.release(page, host_memory::ram_protection::write_log);
+    g_write_log.written[page >> 6] |= u64{1} << (page & 63);
+    g_counters.write_log_stores++;
+    if (open_primary && last)
+        (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
+                             PROT_READ | PROT_WRITE);
+}
+
+bool page_table_write_fault(u32 physical) {
+    const u32 page = physical >> 12;
+    const bool logged = write_log_protected_page(page);
+    if (logged) write_log_store(page, true);
+    const bool handled = policy_ram_write_fault(page);
+    return handled || logged;
+}
+
+static void revoke_write_aliases(u32 page);
+
+bool write_log_reprotect(const u64 *bits, size_t pages) {
+    if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
+#if !defined(_WIN32)
+    g_write_log.thread = this_thread_id();
+#endif
+    // Neighbouring pages are protected with one call: each call over a lone page splits RAM's
+    // mapping in the kernel.
+    u32 run = 0, run_pages = 0;
+    const auto protect_run = [&] {
+        if (!run_pages) return true;
+        if (protect_memory(g_backing.ram + (static_cast<u64>(run) << 12), static_cast<size_t>(run_pages) << 12,
+                           PROT_READ) != 0)
+            return false;
+        for (u32 page = run; page < run + run_pages; ++page) {
+            g_write_log.protected_page[page] = 1;
+            g_backing.protection.hold(page, host_memory::ram_protection::write_log);
+            revoke_write_aliases(page);
+            g_counters.write_log_protections++;
+        }
+        run_pages = 0;
+        return true;
+    };
+    for (size_t w = 0; w < (pages + 63) / 64; ++w)
+        for (u64 left = bits[w]; left; left &= left - 1) {
+            const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
+            if (page >= pages) break;
+            if (!g_write_log.protected_page[page]) {
+                if (run_pages && run + run_pages != page && !protect_run()) return false;
+                if (!run_pages) run = page;
+                run_pages++;
+            }
+            g_write_log.written[page >> 6] &= ~(u64{1} << (page & 63));
+        }
+    return protect_run();
+}
+
+bool write_log_fetch(u64 *bits, size_t pages) {
+    if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
+    std::copy_n(g_write_log.written.begin(), (pages + 63) / 64, bits);
+    return true;
+}
+
+bool write_log_protected(u32 physical) { return write_log_protected_page(physical >> 12); }
+
+u8 *host_view() { return g_backing.host_ram; }
+
+bool write_log_take_foreign() {
+#if !defined(_WIN32)
+    if (!g_write_log.foreign || !g_write_log.foreign_any.exchange(false, std::memory_order_acq_rel)) return false;
+    for (size_t w = 0; w < g_write_log.written.size(); ++w)
+        for (u64 left = g_write_log.foreign[w].exchange(0, std::memory_order_acq_rel); left; left &= left - 1) {
+            const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
+            g_write_log.protected_page[page] = 0;
+            g_backing.protection.drop(page, host_memory::ram_protection::write_log);
+            g_write_log.written[w] |= u64{1} << (page & 63);
+        }
+    return true;
+#else
+    return false;
+#endif
+}

@@ -1,0 +1,61 @@
+#pragma once
+#include "component/usb/device.h"
+#include "helpers/audio_ring.h"
+#include "helpers/hardware_catalog.h"
+#include "helpers/physical_io.h"
+#include "xbox_memory_unit.h"
+#include <vector>
+
+namespace XBOX::USB {
+// The Xbox Communicator, 045E:0283: a headset's earpiece and microphone in a controller's top expansion slot
+// (the voice driver takes no other). Two interfaces of class 78h, each its own XAPI device: interface 0 the
+// headphone, isochronous OUT endpoint 4, interface 1 the microphone, isochronous IN endpoint 5, 48-byte packets
+// every frame. Both carry 16-bit mono PCM at one rate, 16 kHz from power-up; a title sets 8, 11.025, 16, 22.05
+// or 24 kHz with a vendor SET_FEATURE when it opens voice, and turns the microphone's AGC on after it.
+// The host's audio reaches the microphone through `mic` and leaves the earpiece through `headset` (the
+// frontend's side of `voice`). With fixed timing a frame's samples are taken at the frame's start, as the
+// frame's pad state is; with host timing each packet takes what the host has delivered.
+struct communicator final : ::USB::device {
+    static constexpr u32 ring_samples = 1u << 15; // 1.4 s at 24 kHz
+    physical_io_device voice{};
+    audio_mono_ring mic, headset;
+
+    explicit communicator(u32 instance);
+    void bus_reset() override;
+    void start_of_frame() override;
+    // The emulated frame starts (fixed timing: `frame_by_frame`): the microphone's samples for it are taken
+    // from the host, the earpiece's from the frame before go to the host.
+    void frame_boundary(bool frame_by_frame);
+    [[nodiscard]] u32 rate() const;
+protected:
+    u8 control_packet_size() const override { return 8; }
+    std::span<const u8> descriptor(u8 type, u8 index) const override;
+    bool request(const ::USB::setup_packet &setup, std::span<const u8> data, std::vector<u8> &reply) override;
+    ::USB::handshake data_in(u8 endpoint, std::span<u8> data, u32 &count) override;
+    ::USB::handshake data_out(u8 endpoint, std::span<const u8> data) override;
+    bool configure(u8 value) override;
+private:
+    void set_rate(u8 index);
+    [[nodiscard]] u32 packet_samples() const;
+    void take_from_host();
+    void catch_up(u32 keep, bool drop_voiced);
+    u8 rate_index{2};
+    bool agc{};
+    bool frame_by_frame{};
+    u32 frame_count{};
+    // The most the host delivered at once lately: host timing keeps twice that waiting (Windows' shared mode
+    // delivers 10 ms at a time, Core Audio a few).
+    u32 host_chunk{};
+    // Microphone samples taken from the host and not yet sent, and the earpiece's received this frame.
+    std::vector<f32> backlog, earpiece;
+};
+inline constexpr endpoint_operations communicator_operations{};
+namespace DEVICE {
+void *create_communicator(void *context, device_instance_id instance_id);
+void release_communicator(void *context, void *device);
+void power_on_communicator(void *device);
+void power_off_communicator(void *device);
+attachment_endpoint_binding bind_communicator_endpoint(void *device);
+void *bind_communicator_voice(void *device);
+}
+}

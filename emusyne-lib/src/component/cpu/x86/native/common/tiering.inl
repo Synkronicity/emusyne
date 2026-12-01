@@ -71,12 +71,10 @@ void core<V>::native_service_compilation() {
                 continue;
             }
             auto *owner = __atomic_load_n(&base->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             if (!J::try_bind_dispatch_body(st, next, owner)) {
                 J::publish_upgrade_ready(st, next);
                 continue;
             }
-#endif
             if (!J::publish_fault_sites(st, next)) {
                 next->state = 2;
                 next->async_state.store(0, std::memory_order_relaxed);
@@ -136,8 +134,6 @@ void core<V>::native_service_compilation() {
                 entry.req = next->required_mask;
                 entry.entry = next->entry;
             };
-            if (st->lcache)
-                for (u32 n = 0; n < st->lc_entries; ++n) replace_entry(st->lcache[n]);
             if (st->slcache)
                 for (u32 n = 0; n < st->sl_entries; ++n) {
                     auto &entry = st->slcache[n];
@@ -147,25 +143,6 @@ void core<V>::native_service_compilation() {
                     entry.req = next->required_mask;
                     entry.entry = next->entry;
                 }
-#if !defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-            for (auto &family : st->cache)
-                for (auto &precision : family.second->artifact)
-                    for (auto &artifact : precision) {
-                        if (!artifact) continue;
-                        for (u32 n = 0; n < 2; ++n) {
-                            auto *next = replacement(artifact->edge_entry[n]);
-                            if (!next) continue;
-                            artifact->edge_entry[n] = next->entry;
-                            artifact->edge_tgt[n] = next;
-                            artifact->edge_req[n] = next->required_mask;
-                        }
-                        if (auto *next = replacement(artifact->redge_entry)) {
-                            artifact->redge_entry = next->entry;
-                            artifact->redge_req = next->required_mask;
-                        }
-                    }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             if (st->host_dispatch && host_dispatch_invalidate)
                 for (u32 page : pages) {
                     host_dispatch_invalidate(bus_ptr, page);
@@ -173,7 +150,6 @@ void core<V>::native_service_compilation() {
                     churn.tier_retire++;
 #endif
                 }
-#endif
             for (auto *next : adopted) {
                 auto *owner = __atomic_load_n(&next->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
                 if (owner && owner->valid && owner->native == next)

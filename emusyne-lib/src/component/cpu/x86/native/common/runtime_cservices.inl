@@ -1,7 +1,7 @@
 template<variants V>
 void *core<V>::native_copied_continuation(decoded_block &owner, u32 cell, bool code_write) {
     if constexpr (traits::timing_p5 || traits::timing_p6) {
-#if defined(__aarch64__) && defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
+#if defined(__aarch64__)
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st || !st->tiered_compilation || !owner.valid ||

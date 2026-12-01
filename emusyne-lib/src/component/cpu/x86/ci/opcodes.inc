@@ -2148,10 +2148,7 @@ void core<V>::ins_grp2_impl(core *cpu) {
                 if constexpr (traits::isa686) {
                     auto access = cpu->template resolve_rmw<T, false, AssumeHostMmu, !AssumeHostMmu>(
                         cpu->d.ea_seg, cpu->d.ea_off);
-#if defined(PC_CI_ONE_WINDOW)
                     if (access.raw) cpu->commit_rmw(access, access.value);
-#else
-#endif
                     return;
                 }
 #endif
@@ -3491,10 +3488,7 @@ void core<V>::ins_grp2_imm_impl(core *cpu) {
                     // A zero count still probes permissions.
                     auto access = cpu->template resolve_rmw<T, false, AssumeHostMmu, !AssumeHostMmu>(
                         cpu->d.ea_seg, cpu->d.ea_off);
-#if defined(PC_CI_ONE_WINDOW)
                     if (access.raw) cpu->commit_rmw(access, access.value);
-#else
-#endif
                     return;
                 }
 #endif
@@ -4731,7 +4725,6 @@ void core<V>::shld() {
 #if defined(EMUSYNE_X64_PARA)
         if constexpr (traits::isa686) {
             if (memory) {
-#if defined(PC_CI_ONE_WINDOW)
                 if (osize32) {
                     auto access = resolve_rmw<u32, false, AssumeHostMmu, !AssumeHostMmu>(d.ea_seg, d.ea_off);
                     if (access.raw) commit_rmw(access, access.value);
@@ -4739,10 +4732,6 @@ void core<V>::shld() {
                     auto access = resolve_rmw<u16, false, AssumeHostMmu, !AssumeHostMmu>(d.ea_seg, d.ea_off);
                     if (access.raw) commit_rmw(access, access.value);
                 }
-#else
-                if (osize32) (void)resolve_rmw<u32, false, AssumeHostMmu, !AssumeHostMmu>(d.ea_seg, d.ea_off);
-                else (void)resolve_rmw<u16, false, AssumeHostMmu, !AssumeHostMmu>(d.ea_seg, d.ea_off);
-#endif
             }
         }
 #endif

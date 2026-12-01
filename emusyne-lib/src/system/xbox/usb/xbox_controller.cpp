@@ -3,7 +3,17 @@
 #include <cstdio>
 
 namespace XBOX::USB {
-controller::controller(u32 instance) {
+controller::controller(u32 instance, bool light_gun) {
+    if (light_gun) {
+        hid.init(HID_LIGHTGUN, false, false, true, false);
+        hid.id = instance;
+        pad.kind = gamepad::variant::light_gun;
+        pad.gun = &hid.lightgun;
+        hub.owner = this;
+        hub.attach(1, &pad);
+        slot_ports = {expansion_slot{this, 0}, expansion_slot{this, 1}};
+        return;
+    }
     hid.init(HID_CONTROLLER, false, false, true, true);
     std::snprintf(hid.controller.name, sizeof hid.controller.name, "Xbox Controller");
     hid.id = instance;
@@ -46,13 +56,17 @@ void controller::slot_hub::start_of_frame() {
 
 void controller::refresh_slots() {
     for (u8 n = 0; n < 2; ++n) {
-        ::USB::device *present = slots[n] && slots[n]->mounted() ? slots[n] : nullptr;
+        ::USB::device *present = slots[n] && slots[n]->mounted() ? static_cast<::USB::device *>(slots[n])
+                                 : voices[n] && voices[n]->voice.enabled ? voices[n] : nullptr;
         if (hub.ports[n + 1].attached != present) hub.attach(static_cast<u8>(n + 2), present);
     }
 }
 
 void controller::name_slots() {
     for (u8 n = 0; n < 2; ++n) {
+        if (voices[n])
+            std::snprintf(voices[n]->voice.voice.label, sizeof voices[n]->voice.voice.label, "Xbox Communicator %u%c",
+                          console_port ? console_port : 1u, n ? 'B' : 'A');
         if (!slots[n]) continue;
         auto &storage = slots[n]->storage.removable_storage;
         std::snprintf(storage.slot_id, sizeof storage.slot_id, "%u%c", console_port ? console_port : 1u, n ? 'B' : 'A');
@@ -90,8 +104,19 @@ void detach(void *object, const attachment_endpoint_binding &endpoint) {
 
 bool attach_unit(void *object, const attachment_endpoint_binding &endpoint) {
     auto *slot = static_cast<expansion_slot *>(object);
+    if (endpoint.operations == &communicator_operations) {
+        auto *voice = static_cast<communicator *>(endpoint.object);
+        if (!slot || !slot->owner || !voice || slot->owner->slots[slot->index] || slot->owner->voices[slot->index])
+            return false;
+        slot->owner->voices[slot->index] = voice;
+        voice->voice.connected = voice->voice.enabled = true;
+        slot->owner->name_slots();
+        slot->owner->refresh_slots();
+        return true;
+    }
     auto *unit = static_cast<memory_unit *>(endpoint.object);
-    if (!slot || !slot->owner || !unit || endpoint.operations != &memory_unit_operations || slot->owner->slots[slot->index]) return false;
+    if (!slot || !slot->owner || !unit || endpoint.operations != &memory_unit_operations || slot->owner->slots[slot->index] ||
+        slot->owner->voices[slot->index]) return false;
     slot->owner->slots[slot->index] = unit;
     unit->storage.connected = unit->storage.enabled = true;
     slot->owner->name_slots();
@@ -101,6 +126,14 @@ bool attach_unit(void *object, const attachment_endpoint_binding &endpoint) {
 
 void detach_unit(void *object, const attachment_endpoint_binding &endpoint) {
     auto *slot = static_cast<expansion_slot *>(object);
+    if (endpoint.operations == &communicator_operations) {
+        auto *voice = static_cast<communicator *>(endpoint.object);
+        if (!slot || !slot->owner || slot->owner->voices[slot->index] != voice) return;
+        slot->owner->voices[slot->index] = nullptr;
+        voice->voice.connected = voice->voice.enabled = false;
+        slot->owner->refresh_slots();
+        return;
+    }
     auto *unit = static_cast<memory_unit *>(endpoint.object);
     if (!slot || !slot->owner || slot->owner->slots[slot->index] != unit) return;
     slot->owner->slots[slot->index] = nullptr;
@@ -120,6 +153,10 @@ attachment_port_binding bind_controller_port(void *console, catalog_id port_id) 
 namespace DEVICE {
 void *create_controller(void *, device_instance_id instance_id) {
     return new controller(static_cast<u32>(instance_id));
+}
+
+void *create_light_gun(void *, device_instance_id instance_id) {
+    return new controller(static_cast<u32>(instance_id), true);
 }
 
 void release_controller(void *, void *device) {

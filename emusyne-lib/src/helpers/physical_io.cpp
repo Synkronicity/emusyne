@@ -193,6 +193,7 @@ void physical_io_device::move_from(physical_io_device &&other) noexcept {
         case HID_LIGHTGUN: new (&lightgun) JSM_LIGHTGUN(std::move(other.lightgun)); break;
         case HID_NVRAM: new (&nvram) JSM_NVRAM(std::move(other.nvram)); break;
         case HID_RTC: new (&rtc) JSM_RTC(std::move(other.rtc)); break;
+        case HID_VOICE: new (&voice) JSM_VOICE(std::move(other.voice)); break;
         default: break;
     }
 
@@ -253,6 +254,9 @@ void physical_io_device::init(IO_CLASSES inkind, bool inenabled, bool inconnecte
         case HID_RTC:
             new (&rtc) JSM_RTC();
             break;
+        case HID_VOICE:
+            new (&voice) JSM_VOICE();
+            break;
         case HID_NONE:
             break;
     }
@@ -304,6 +308,9 @@ void physical_io_device::destroy_active_member() noexcept
             break;
         case HID_RTC:
             rtc.~JSM_RTC();
+            break;
+        case HID_VOICE:
+            voice.~JSM_VOICE();
             break;
         case HID_NONE:
             break;

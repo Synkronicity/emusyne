@@ -134,9 +134,6 @@ struct ins_t;
 #endif
 
 
-#ifndef SH4_VAMAP
-#define SH4_VAMAP 1
-#endif
 
 struct core {
     explicit core(scheduler_t *scheduler_in, u64 *timer_cycles_in);
@@ -178,7 +175,6 @@ struct core {
         tlb_bump_epoch();
         update_decode_slice();
         mmu_reset_pending = true;
-        jit_regpin = 0;
     }
 
     [[gnu::always_inline]] bool mmu_needed_at_fetch(u32 va) const {
@@ -321,14 +317,12 @@ struct core {
         clk_acc &= 0xFFFFu;
         return out;
     }
-    u8 jit_rpin_base{}; // 8 = R8.., the unbanked callee-saved set
-    u8 jit_regpin{};
     bool jit_xpage_link{true};
     bool jit_hardlink{true};
 #if defined(__aarch64__)
-    u8 jit_bakelink{2};
+    bool jit_bakelink{true};
 #else
-    u8 jit_bakelink{};
+    bool jit_bakelink{};
 #endif
     bool jit_lit_fullpage{true};
     bool hw_fastmem{};
@@ -358,10 +352,8 @@ struct core {
     bool jit_ensure(sh4_block_t *block, u8 slice);
     bool enqueue_compile(sh4_block_t *block, u8 slice);
     void *jit_link();
-#if SH4_VAMAP
     void *jit_link_inner();
     bool vamap_checked{};
-#endif
     void *jit_link_slow(u32 off, u32 va, u8 slice);
     void *ensure_jit();
     void set_async_workers(i32 worker_count);
@@ -371,14 +363,12 @@ struct core {
         block_store.reset();
         susp_list.clear();
         cur_block = nullptr;
-#if SH4_VAMAP
         if (vamap) memset(vamap, 0, sizeof(vamap_slot) * VAMAP_N);
-#endif
     }
 
     void stop_async_jit() { if (async_jit.running()) async_jit.stop(); }
     ~core();
-    u64 dbg_compiles{}, dbg_recompiles{}, dbg_selfcheck{};
+    u64 dbg_compiles{}, dbg_recompiles{};
 #if DC_FD_COUNT
     u64 dbg_fd_windows{}, dbg_fd_traps{}, dbg_fd_interp_ins{};
     u64 dbg_fdg_omit{};
@@ -455,7 +445,6 @@ struct core {
     u64 dbg_cached_ins{}, dbg_native_dispatch{}, dbg_bus_r{}, dbg_bus_w{}, dbg_xl_r{}, dbg_xl_w{};
     u64 dbg_drv_fast{}, dbg_link_calls{}, dbg_link_fast{}, dbg_link_fd{};
 
-#if SH4_VAMAP
     struct vamap_slot { sh4_block_t *blk; u32 va; u32 epoch; u16 asid; u8 slice; u8 sens; };
     static constexpr u32 VAMAP_N = 1u << 20;
     static constexpr u32 VAMAP_MASK = VAMAP_N - 1;
@@ -472,7 +461,6 @@ struct core {
         table[(va >> 10) & 255] = {((va >> 10) & 0x3F'FFFFu) | (static_cast<u32>(regs.PTEH.asid) << 22)
                                   | (regs.SR.u & 0x4000'0000u), tlb_epoch, static_cast<i32>(pa - va), 0};
     }
-#endif
     enum { TRAMP_FRCHG, TRAMP_FSCHG, TRAMP_LDSFPSCR, TRAMP_LDCSR, TRAMP_LDTLB, TRAMP_PREF, TRAMP_SQRT_F, TRAMP_SQRT_D, TRAMP_RTE, TRAMP_N };
     u64 dbg_tramp[TRAMP_N]{};
     u64 dbg_link_nonram{}, dbg_link_notready{}, dbg_link_mmu{};
@@ -611,7 +599,6 @@ struct core {
     u64 st_ran_pending{};
 
     inline u32 block_hash(u32 off, u32 byte_span) const;
-    inline bool block_smc_dirty(sh4_block_t *block, u32 off);
     u64 dbg_ici_count{};
 #if DC_SUBSYS_TIMING
     u64 dbg_drain_calls{}, dbg_drain_ns{};
@@ -626,7 +613,6 @@ struct core {
 #if DC_JIT_STATS
     u64 dbg_bake_baked{}, dbg_bake_requeue{};
 #endif
-    [[gnu::cold]] void bake_note_flush();
     [[gnu::cold]] void bake_requeue(sh4_block_t *block);
     [[gnu::cold]] void unlink_all_edges();
     // every guest SR write that can set FD: LDC SR / LDC.L @Rm+,SR / RTE; exception entry only ORs
@@ -639,7 +625,6 @@ struct core {
 #endif
         if (__builtin_expect(!mmu_on && !old_fd && regs.SR.FD, 0)) {
             unlink_all_edges();
-            bake_note_flush();
         }
     }
     [[gnu::always_inline]] inline void fill_edge(sh4_block_t *prev_block, sh4_block_t *next_block, u32 va);
