@@ -34,6 +34,8 @@ int call_host_service(host_service service, void *request);
 unsigned stage1_va_bits();
 // ACTLR_EL1.EnTSO bit
 bool set_tso_memory_model(bool enabled);
+// Before the VM exists: how many threads will enter it, each on its own vCPU. One by default.
+bool set_vcpu_count(unsigned count);
 
 using fault_context = host_memory::aarch64_fault_context;
 

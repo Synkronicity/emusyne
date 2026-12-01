@@ -232,6 +232,22 @@ bool shared_identity_range(uint64_t address, size_t bytes, bool writable) {
     return true;
 }
 
+bool bound(uint64_t ipa, size_t bytes, hv_memory_flags_t needed) {
+    if (!bytes || ipa + bytes < ipa) return false;
+    const uint64_t end = ipa + bytes;
+    while (ipa < end) {
+        bool found = false;
+        for (const auto &b : bindings) {
+            if (ipa < b.ipa || ipa - b.ipa >= b.bytes || (b.flags & needed) != needed) continue;
+            ipa = std::min(end, b.ipa + b.bytes);
+            found = true;
+            break;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 hv_return_t map(void *pointer, uint64_t ipa, size_t bytes, hv_memory_flags_t flags,
                 const char *purpose, bool *policy_rejected) {
     const auto host = reinterpret_cast<uintptr_t>(pointer);

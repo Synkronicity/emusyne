@@ -40,6 +40,7 @@ const host_memory::capabilities &host_capabilities() {
     return capabilities;
 }
 bool set_tso_memory_model(bool enabled) { return enabled; }
+bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
@@ -114,6 +115,7 @@ const host_memory::capabilities &host_capabilities() {
     return capabilities;
 }
 bool set_tso_memory_model(bool enabled) { return enabled; } // x86 is TSO
+bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }
@@ -196,6 +198,7 @@ const host_memory::capabilities &host_capabilities() {
     return capabilities;
 }
 bool set_tso_memory_model(bool) { return false; }
+bool set_vcpu_count(unsigned count) { return count == 1; }
 extern "C" [[noreturn]] void el1_resume_fault_context(const fault_context *) { std::abort(); }
 bool set_linear_memory_backend(const linear_memory_backend *) { return false; }
 bool set_resident_memory_backend(const resident_memory_backend *) { return false; }

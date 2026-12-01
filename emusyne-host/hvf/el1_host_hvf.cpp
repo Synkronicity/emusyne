@@ -27,6 +27,8 @@
 #include <unistd.h>
 #include <thread>
 #include <atomic>
+#include <mutex>
+#include <optional>
 #include <pthread.h>
 #include "el1_pc_profile.h"
 #include "helpers/test_env.h"
@@ -46,7 +48,7 @@ static std::vector<resident_window> resident_windows;
 static uint64_t resident_backing_bytes{};
 static bool vm_ever_created{};
 static constexpr size_t stage1_root_bytes = 16384, stage1_pool_bytes = 32u << 20, guest_stack_bytes = 8 << 20;
-static void *stage1_root{}, *stage1_pool{}, *guest_stack{};
+static void *stage1_root{}, *stage1_pool{};
 struct identity_copy { void *address; size_t bytes; };
 static std::vector<identity_copy> identity_copies;
 static struct {
@@ -58,7 +60,7 @@ static struct {
 static int requested_tso{-1};
 static timer_handler service_timer_handler{};
 static void *service_timer_opaque{};
-static uint64_t timer_exits{}, timer_sleeps{};
+static std::atomic<uint64_t> timer_exits{}, timer_sleeps{};
 // Ordinary timed sleeps wake up to ~1.5 ms late: host timer slack, whatever the QoS. A
 // time-constraint policy wakes within microseconds; hold it only across the sleep itself, so a
 // continuously busy emulation thread never meets the real-time fail-safe.
@@ -168,21 +170,62 @@ bool set_tso_memory_model(bool enabled) {
     return true;
 }
 
-static bool vm_ready{}, vm_live{}, vcpu_live{};
-static hv_vcpu_t vcpu{};
-static hv_vcpu_exit_t *exit_info{};
-static pthread_t owner{};
+static std::atomic<bool> vm_ready{};
+static bool vm_live{};
+// One VM; each thread that enters it runs on a vCPU of its own, made on that thread.
+struct vcpu_record {
+    hv_vcpu_t vcpu{};
+    hv_vcpu_exit_t *exit_info{};
+    pthread_t owner{};
+    bool live{};
+    void *stack{};
+    uint64_t stack_top{};
+};
+static constexpr unsigned max_vcpus = 16;
+static unsigned vcpu_count = 1;
+static vcpu_record vcpu_records[max_vcpus];
+static std::atomic<unsigned> vcpus_created{};
+static thread_local vcpu_record *this_vcpu{};
+static std::mutex vm_mutex;
+// Above one vCPU: stage-1 edits and the run loop's shared state, one thread at a time.
+static std::recursive_mutex runtime_mutex;
+struct runtime_guard {
+    const bool held;
+    runtime_guard() : held(vcpu_count > 1) { if (held) runtime_mutex.lock(); }
+    ~runtime_guard() { if (held) runtime_mutex.unlock(); }
+    runtime_guard(const runtime_guard &) = delete;
+    runtime_guard &operator=(const runtime_guard &) = delete;
+};
+// A vCPU other than the first is destroyed on its own thread as the thread ends.
+struct vcpu_lease {
+    ~vcpu_lease() {
+        vcpu_record *const self = this_vcpu;
+        if (!self || self == &vcpu_records[0] || !self->live) return;
+        hv_vcpu_destroy(self->vcpu);
+        self->live = false;
+    }
+};
+static thread_local vcpu_lease lease;
+
+bool set_vcpu_count(unsigned count) {
+    if (vm_ever_created || !count || count > max_vcpus) return false;
+    vcpu_count = count;
+    stage1_tables::broadcast = count > 1;
+    return true;
+}
+
 void poll_profile() {
-    if (vcpu_live && pthread_equal(owner, pthread_self())) pc_profile::session.poll(vcpu);
+    const vcpu_record &first = vcpu_records[0];
+    if (first.live && pthread_equal(first.owner, pthread_self())) pc_profile::session.poll(first.vcpu);
 }
 
 static std::map<int64_t, uint64_t> svc_census;
 static std::map<uint64_t, uint64_t> sysreg_sites;
-static uint64_t demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
-static uint64_t payload_returns{}, host_service_calls{};
+static std::atomic<uint64_t> demand_maps{}, linear_fills{}, linear_reflects{}, sysreg_traps{}, forced_exits{};
+static std::atomic<uint64_t> payload_returns{}, host_service_calls{};
 struct deferred_identity_span { uint64_t address, bytes; };
 static std::vector<deferred_identity_span> deferred_identity_spans;
-static uint64_t deferred_identity_fills{}, identity_copied_bytes{};
+static uint64_t deferred_identity_fills{}, identity_copied_bytes{}, demand_races{};
 static std::array<host_service_handler, static_cast<size_t>(host_service::count)> host_services{};
 bool set_host_service(host_service service, host_service_handler handler) {
     const auto index = static_cast<size_t>(service);
@@ -211,7 +254,7 @@ const host_memory::capabilities &host_capabilities() {
         .remap = host_memory::remap_cost::page_table_edit,
         .ordering = host_memory::memory_ordering::tso_selectable,
         .host_page_bytes = static_cast<uint32_t>(getpagesize()), .granule_bytes = 4096,
-        .address_bits = static_cast<uint8_t>(stage1_va_bits()), .vcpus = 1,
+        .address_bits = static_cast<uint8_t>(stage1_va_bits()), .vcpus = max_vcpus,
         .process_mapping = true, .in_place_service = true};
     return capabilities;
 }
@@ -257,6 +300,7 @@ bool map_resident_memory(uint64_t address, const void *backing_page, size_t byte
                          bool writable) {
     const uintptr_t backing = reinterpret_cast<uintptr_t>(backing_page);
     if (!tables_ready || ((address | backing | bytes) & 4095) || !bytes) return false;
+    const runtime_guard held;
     for (const auto &span : resident_backings) {
         if (backing < span.host || backing - span.host >= span.bytes ||
             bytes > span.bytes - (backing - span.host)) continue;
@@ -273,10 +317,12 @@ bool map_resident_linear_page(uint32_t linear, const void *backing, bool writabl
 }
 
 bool protect_resident_memory(uint64_t address, size_t bytes, bool readable, bool writable) {
+    const runtime_guard held;
     return tables_ready && resident_tables.protect(address, bytes, readable, writable, true);
 }
 
 bool unmap_resident_memory(uint64_t address, size_t bytes) {
+    const runtime_guard held;
     return tables_ready && resident_tables.unmap(address, bytes, true);
 }
 
@@ -313,6 +359,7 @@ bool timer_registers::protect_checkpoint() const {
     uint64_t pc{}, pstate{};
     hv_vcpu_get_reg(cpu, HV_REG_PC, &pc);
     if (in_exception_stub(pc)) return false;
+    const runtime_guard held;
     if (!checkpoint.armed &&
         !resident_tables.protect(checkpoint.page, 4096, true, false, false))
         return false;
@@ -326,6 +373,7 @@ bool timer_registers::protect_checkpoint() const {
 
 void unprotect_checkpoint() {
     if (!checkpoint.armed) return;
+    const runtime_guard held;
     if (!resident_tables.protect(checkpoint.page, 4096, true, true, true)) __builtin_trap();
     checkpoint.armed = false;
 }
@@ -338,7 +386,7 @@ resident_memory_stats get_resident_memory_stats() {
 
 extern "C" bool el1_resident_data_abort(fault_context *context, uint64_t address,
                                        uint64_t syndrome) {
-    resident_stats.faults++;
+    __atomic_fetch_add(&resident_stats.faults, 1, __ATOMIC_RELAXED);
     if (checkpoint.handler && address - checkpoint.page < 4096)
         return checkpoint.handler(checkpoint.opaque, address, *context) &&
                context->sp && !(context->sp & 15);
@@ -348,10 +396,12 @@ extern "C" bool el1_resident_data_abort(fault_context *context, uint64_t address
 }
 
 void flush_linear_memory() {
+    const runtime_guard held;
     if (tables_ready && !resident_tables.unmap(0, 1ull << 32, true)) __builtin_trap();
 }
 
 void invalidate_linear_memory(uint32_t linear) {
+    const runtime_guard held;
     if (tables_ready && !resident_tables.unmap(linear & ~4095u, 4096, true)) __builtin_trap();
 }
 
@@ -374,9 +424,6 @@ static inline void commpage_refresh() {
     } while (0)
 
 extern "C" {
-int (*el1_payload)(void *);
-void *el1_payload_arg;
-uint64_t el1_guest_stack_top;
 uint64_t el1_ttbr0, el1_tcr, el1_mair;
 void el1_guest_entry();
 void el1_guest_vectors();
@@ -412,14 +459,9 @@ asm(".globl _el1_guest_entry, _el1_guest_vectors, _el1_do_svc\n"
     "  orr  x9, x9, #(1 << 12)\n"
     "  msr  SCTLR_EL1, x9\n"
     "  isb\n"
-    "  adrp x9, _el1_guest_stack_top@PAGE\n"
-    "  ldr  x9, [x9, _el1_guest_stack_top@PAGEOFF]\n"
-    "  mov  sp, x9\n"
-    "  adrp x0, _el1_payload_arg@PAGE\n"
-    "  ldr  x0, [x0, _el1_payload_arg@PAGEOFF]\n"
-    "  adrp x9, _el1_payload@PAGE\n"
-    "  ldr  x9, [x9, _el1_payload@PAGEOFF]\n"
-    "  blr  x9\n"
+    // The vCPU's own: x0 the argument, x1 the payload, x2 its stack's top.
+    "  mov  sp, x2\n"
+    "  blr  x1\n"
     "  hvc  #1\n"
     "  b    .\n"
     ".p2align 11\n"
@@ -620,9 +662,15 @@ static void release_session() {
     if (!process_layout.marked) return;
     if (stage1_root) munmap(stage1_root, stage1_root_bytes);
     if (stage1_pool) munmap(stage1_pool, stage1_pool_bytes);
-    if (guest_stack) munmap(guest_stack, guest_stack_bytes);
+    for (vcpu_record &record : vcpu_records)
+        if (record.stack) munmap(record.stack, guest_stack_bytes);
     if (commpage_copy) munmap(commpage_copy, 16384);
-    stage1_root = stage1_pool = guest_stack = commpage_copy = nullptr;
+    stage1_root = stage1_pool = commpage_copy = nullptr;
+    for (vcpu_record &record : vcpu_records) record = {};
+    vcpus_created = 0;
+    this_vcpu = nullptr;
+    vcpu_count = 1;
+    stage1_tables::broadcast = false;
     for (const auto &copy : identity_copies) munmap(copy.address, copy.bytes);
     identity_copies.clear();
     resident_tables = stage1_tables{};
@@ -652,18 +700,25 @@ bool shutdown() {
         if (!vm_ever_created) release_session();
         return true;
     }
-    if (!pthread_equal(owner, pthread_self())) {
+    vcpu_record &first = vcpu_records[0];
+    if (!pthread_equal(first.owner, pthread_self())) {
         std::fprintf(stderr, "[el1] shutdown must run on the vCPU owner thread\n");
         return false;
     }
-    if (vcpu_live) {
-        pc_profile::session.stop(vcpu);
-        const auto rc = hv_vcpu_destroy(vcpu);
+    for (unsigned n = 1; n < vcpus_created; n++)
+        if (vcpu_records[n].live) {
+            std::fprintf(stderr, "[el1] shutdown waits for every other vCPU's thread to end\n");
+            return false;
+        }
+    if (first.live) {
+        pc_profile::session.stop(first.vcpu);
+        const auto rc = hv_vcpu_destroy(first.vcpu);
         if (rc != HV_SUCCESS) {
             std::fprintf(stderr, "[el1] vCPU destroy failed: %#x\n", rc);
             return false;
         }
-        vcpu_live = vm_ready = false;
+        first.live = false;
+        vm_ready = false;
     }
     const auto rc = hv_vm_destroy();
     if (rc != HV_SUCCESS) {
@@ -683,6 +738,8 @@ bool shutdown() {
     for (auto &[nr, count] : svc_census)
         std::fprintf(stderr, " %lld:%llu", static_cast<long long>(nr), static_cast<unsigned long long>(count));
     std::fputc('\n', stderr);
+    if (demand_races)
+        std::fprintf(stderr, "[el1] vCPU demand races: %llu\n", static_cast<unsigned long long>(demand_races));
     if (timer_exits || timer_sleeps)
         std::fprintf(stderr, "[el1] service timer: exits=%llu sleeps=%llu\n",
                      static_cast<unsigned long long>(timer_exits), static_cast<unsigned long long>(timer_sleeps));
@@ -714,11 +771,13 @@ int enter(int (*fn)(void *), void *arg) {
         std::fprintf(stderr, "[el1] failed or closed session cannot be restarted\n");
         return -1;
     }
-    if (vm_ready && !pthread_equal(owner, pthread_self())) {
+    if (!this_vcpu && vm_ready && vcpus_created >= vcpu_count) {
         std::fprintf(stderr, "[el1] vCPU owner thread changed; refusing entry\n");
         return -1;
     }
     if (!vm_ready) {
+        const std::lock_guard creating(vm_mutex);
+        if (!vm_ready) {
         if (!identity_memory::capture_startup() || !heap_memory::initialize() ||
             !heap_memory::register_current_allocations() ||
             !identity_memory::capture_thread() || !identity_memory::capture_images_and_files() ||
@@ -766,7 +825,6 @@ int enter(int (*fn)(void *), void *arg) {
         vm_ever_created = true;
         EL1_CHECK(hv_vm_create(cfg));
         vm_live = true;
-        owner = pthread_self();
         os_release(cfg);
         for (const auto &span : resident_backings)
             EL1_CHECK(mapping_audit::map(reinterpret_cast<void *>(span.host), span.ipa, span.bytes,
@@ -844,35 +902,66 @@ int enter(int (*fn)(void *), void *arg) {
         el1_tcr = (64 - va_bits) | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) |
                   (2ull << 32);
         el1_mair = 0xFF;
+        fprintf(stderr, "[el1] identity inventory: %llu regions, %.2f GB mapped "
+                        "(%.2f GB copies), %.2f GB deferred\n",
+                static_cast<unsigned long long>(regions), mapped / 1073741824.0,
+                copied / 1073741824.0, deferred / 1073741824.0);
+        vm_ready = true;
+        }
+    }
+    if (!this_vcpu) {
+        const std::lock_guard creating(vm_mutex);
+        const unsigned index = vcpus_created;
+        if (index >= vcpu_count) {
+            std::fprintf(stderr, "[el1] vCPU owner thread changed; refusing entry\n");
+            return -1;
+        }
+        vcpu_record &self = vcpu_records[index];
+        // The VM's first thread was captured with the VM; a later one brings its own stack,
+        // pthread record and TLS, which the runtime touches inside the VM.
+        if (index) {
+            const runtime_guard held;
+            if (!identity_memory::capture_thread()) {
+                std::fprintf(stderr, "[el1] cannot capture the entering thread's memory\n");
+                return -1;
+            }
+        }
         void *stack_hint = nullptr;
         int stack_flags = MAP_ANON | MAP_PRIVATE;
-        if (const char *v = test_env("EL1_STACK_ADDR")) {
+        if (const char *v = test_env("EL1_STACK_ADDR"); v && index == 0) {
             stack_hint = reinterpret_cast<void *>(strtoull(v, nullptr, 16));
             stack_flags |= MAP_FIXED;
         }
         void *gstack =
             mmap(stack_hint, guest_stack_bytes, PROT_READ | PROT_WRITE, stack_flags, -1, 0);
         if (gstack == MAP_FAILED) { perror("[el1] stack"); return -1; }
-        guest_stack = gstack;
+        self.stack = gstack;
         if (!identity_memory::add(gstack, 8 << 20)) return -1;
         EL1_CHECK(mapping_audit::map(gstack, (uint64_t)gstack, 8 << 20,
                             HV_MEMORY_READ | HV_MEMORY_WRITE, "resident-stack"));
-        if (!resident_tables.prepare_identity(reinterpret_cast<uint64_t>(gstack), 8 << 20)) return -1;
-        el1_guest_stack_top = (reinterpret_cast<uint64_t>(gstack) + (8 << 20)) & ~15ull;
-        pc_profile::session.set_stack(reinterpret_cast<uint64_t>(gstack), 8 << 20);
-        EL1_CHECK(hv_vcpu_create(&vcpu, &exit_info, nullptr));
         {
+            const runtime_guard held;
+            if (!resident_tables.prepare_identity(reinterpret_cast<uint64_t>(gstack), 8 << 20)) return -1;
+        }
+        self.stack_top = (reinterpret_cast<uint64_t>(gstack) + (8 << 20)) & ~15ull;
+        if (index == 0) pc_profile::session.set_stack(reinterpret_cast<uint64_t>(gstack), 8 << 20);
+        EL1_CHECK(hv_vcpu_create(&self.vcpu, &self.exit_info, nullptr));
+        if (index == 0) {
             uint64_t offset{};
-            EL1_CHECK(hv_vcpu_get_vtimer_offset(vcpu, &offset));
+            EL1_CHECK(hv_vcpu_get_vtimer_offset(self.vcpu, &offset));
             vcpu_vtimer_offset.store(offset, std::memory_order_relaxed);
         }
-        vcpu_live = true;
+        self.owner = pthread_self();
+        self.live = true;
+        this_vcpu = &self;
+        vcpus_created = index + 1;
+        if (index) (void)&lease;
         if (requested_tso >= 0) {
             if (__builtin_available(macOS 15.0, *)) {
                 const uint64_t requested = static_cast<uint64_t>(requested_tso) << 1;
                 uint64_t actual{};
-                EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, requested));
-                EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actual));
+                EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_ACTLR_EL1, requested));
+                EL1_CHECK(hv_vcpu_get_sys_reg(self.vcpu, HV_SYS_REG_ACTLR_EL1, &actual));
                 std::fprintf(stderr, "[el1] TSO requested=%d ACTLR_EL1=%#llx\n",
                              requested_tso, static_cast<unsigned long long>(actual));
                 if ((actual & 2) != requested) return -1;
@@ -883,17 +972,15 @@ int enter(int (*fn)(void *), void *arg) {
         }
         uint64_t tpidrro;
         asm volatile("mrs %0, TPIDRRO_EL0" : "=r"(tpidrro));
-        EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDRRO_EL0, tpidrro));
-        EL1_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL0, tpidrro));
-
-        fprintf(stderr, "[el1] identity inventory: %llu regions, %.2f GB mapped "
-                        "(%.2f GB copies), %.2f GB deferred\n",
-                static_cast<unsigned long long>(regions), mapped / 1073741824.0,
-                copied / 1073741824.0, deferred / 1073741824.0);
-        vm_ready = true;
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TPIDRRO_EL0, tpidrro));
+        EL1_CHECK(hv_vcpu_set_sys_reg(self.vcpu, HV_SYS_REG_TPIDR_EL0, tpidrro));
     }
+    hv_vcpu_t &vcpu = this_vcpu->vcpu;
+    hv_vcpu_exit_t *&exit_info = this_vcpu->exit_info;
+    const bool first_vcpu = this_vcpu == &vcpu_records[0];
 
-    pc_profile::frame_scope profile_frame(vcpu, payload_returns);
+    std::optional<pc_profile::frame_scope> profile_frame;
+    if (first_vcpu) profile_frame.emplace(vcpu, payload_returns);
     static const uint64_t stress_us = [] {
         const char *v = test_env("EL1_EXIT_STRESS");
         return v ? strtoull(v, nullptr, 10) : 0ull;
@@ -918,8 +1005,9 @@ int enter(int (*fn)(void *), void *arg) {
         const char *v = test_env("EL1_RESTORE_SIMD");
         return v && strtoull(v, nullptr, 10) != 0;
     }();
-    el1_payload = fn;
-    el1_payload_arg = arg;
+    EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X0, reinterpret_cast<uint64_t>(arg)));
+    EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X1, reinterpret_cast<uint64_t>(fn)));
+    EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X2, this_vcpu->stack_top));
     EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_FPCR, fp.fpcr));
     EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_FPSR, fp.fpsr));
     EL1_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3C5));
@@ -928,9 +1016,9 @@ int enter(int (*fn)(void *), void *arg) {
     // The service timer's expiry must reach the handler; HVF leaves it masked after each exit.
     if (service_timer_handler) EL1_CHECK(hv_vcpu_set_vtimer_mask(vcpu, false));
     for (;;) {
-        pc_profile::session.before_run(vcpu);
+        if (first_vcpu) pc_profile::session.before_run(vcpu);
         EL1_CHECK(hv_vcpu_run(vcpu));
-        const bool profile_interrupt = pc_profile::session.after_run(vcpu, *exit_info);
+        const bool profile_interrupt = first_vcpu && pc_profile::session.after_run(vcpu, *exit_info);
         uint64_t g_fpcr, g_fpsr;
         EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FPCR, &g_fpcr));
         EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_FPSR, &g_fpsr));
@@ -986,7 +1074,19 @@ int enter(int (*fn)(void *), void *arg) {
             continue;
         }
         if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && (ec == 0x24 || ec == 0x20)) {
+            const runtime_guard held;
             const uint64_t fva = exit_info->exception.virtual_address;
+            // Another vCPU mapped this page between this one's fault and here: run it again.
+            if (vcpu_count > 1) {
+                const bool store = ec == 0x24 && (syn & (1u << 6));
+                const hv_memory_flags_t needed = HV_MEMORY_READ | (store ? HV_MEMORY_WRITE : 0) |
+                                                 (ec == 0x20 ? HV_MEMORY_EXEC : 0);
+                const uint64_t granule = getpagesize();
+                if (mapping_audit::bound(fva & ~(granule - 1), granule, needed)) {
+                    demand_races++;
+                    continue;
+                }
+            }
             uint32_t dep = 0;
             // The short flavour: the full one counts the region's resident pages.
             vm_region_submap_short_info_data_64_t info{};
@@ -1080,6 +1180,7 @@ int enter(int (*fn)(void *), void *arg) {
             return -1;
         }
         if (exit_info->reason == HV_EXIT_REASON_EXCEPTION && ec == 0x18) {
+            const runtime_guard held;
             const uint32_t iss = static_cast<uint32_t>(syn & 0x1FFFFFF);
             const bool read = (iss & 1) != 0;
             const uint32_t rt = (iss >> 5) & 0x1F;
@@ -1190,7 +1291,10 @@ int enter(int (*fn)(void *), void *arg) {
             for (int i = 0; i < 8; i++)
                 EL1_CHECK(hv_vcpu_get_reg(vcpu, (hv_reg_t)(HV_REG_X0 + i), &f.x[i]));
             EL1_CHECK(hv_vcpu_get_reg(vcpu, HV_REG_X16, &f.x16));
-            svc_census[static_cast<int64_t>(f.x16)]++;
+            {
+                const runtime_guard held;
+                svc_census[static_cast<int64_t>(f.x16)]++;
+            }
             static const int64_t trace_svc = [] {
                 const char *v = getenv("EL1_TRACE_SVC");
                 return v ? strtoll(v, nullptr, 10) : static_cast<int64_t>(INT64_MIN);
@@ -1229,6 +1333,7 @@ int enter(int (*fn)(void *), void *arg) {
             continue;
         }
         if (imm == 5) {
+            const runtime_guard held;
             uint64_t aesr = 0, aelr = 0, afar = 0;
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, &aesr));
             EL1_CHECK(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &aelr));

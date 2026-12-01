@@ -71,11 +71,15 @@ void stage1_tables::sync(uint64_t address, bool large, bool resident) {
     if (!resident) return;
     if (mapping_profile::active)
         ++(large ? mapping_profile::data.tlbi_all : mapping_profile::data.tlbi_page);
-    if (large)
-        asm volatile("dsb ishst\n tlbi vmalle1\n dsb ish\n isb" ::: "memory");
-    else
+    if (large) {
+        if (broadcast) asm volatile("dsb ishst\n tlbi vmalle1is\n dsb ish\n isb" ::: "memory");
+        else asm volatile("dsb ishst\n tlbi vmalle1\n dsb ish\n isb" ::: "memory");
+    } else if (broadcast) {
+        asm volatile("dsb ishst\n tlbi vae1is, %0\n dsb ish\n isb" ::"r"(address >> 12) : "memory");
+    } else {
         asm volatile("dsb ishst\n tlbi vae1, %0\n dsb ish\n isb"
                      ::"r"(address >> 12) : "memory");
+    }
 }
 
 void stage1_tables::sync_range(uint64_t address, size_t bytes, bool resident) {
@@ -86,8 +90,12 @@ void stage1_tables::sync_range(uint64_t address, size_t bytes, bool resident) {
     }
     if (mapping_profile::active) mapping_profile::data.tlbi_page += bytes / 4096;
     asm volatile("dsb ishst" ::: "memory");
-    for (size_t n = 0; n < bytes; n += 4096)
-        asm volatile("tlbi vae1, %0" ::"r"((address + n) >> 12) : "memory");
+    if (broadcast)
+        for (size_t n = 0; n < bytes; n += 4096)
+            asm volatile("tlbi vae1is, %0" ::"r"((address + n) >> 12) : "memory");
+    else
+        for (size_t n = 0; n < bytes; n += 4096)
+            asm volatile("tlbi vae1, %0" ::"r"((address + n) >> 12) : "memory");
     asm volatile("dsb ish\n isb" ::: "memory");
 }
 
