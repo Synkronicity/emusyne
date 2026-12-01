@@ -35,6 +35,7 @@
 #include "helpers/buf.h"
 #include "full_sys.h"
 #include "spatial_audio_mac.h"
+#include "voice_audio.h"
 #include "bios_service.h"
 #include "helpers/work_pool.h"
 #include "chd_loader.h"
@@ -585,6 +586,9 @@ void full_system::setup_ios()
                 break;
             case HID_NVRAM:
                 io.nvram.bind(&pio);
+                break;
+            case HID_VOICE:
+                io.voices.push_back(&pio);
                 break;
             default:
                 break;
@@ -1552,6 +1556,7 @@ bool full_system::set_port_device_type(device_instance_id parent_id, std::string
     std::string_view device_type_id) {
     if (!machine || !machine->devices) return false;
     close_persistent_storage();
+    release_voices();
     session_error error;
     if (!machine->devices->set_port_device_type(parent_id, {port_id}, {device_type_id}, error)) {
         refresh_live_hardware();
@@ -1559,6 +1564,10 @@ bool full_system::set_port_device_type(device_instance_id parent_id, std::string
     }
     refresh_live_hardware();
     return true;
+}
+
+void full_system::release_voices() {
+    if (voice && !io.voices.empty()) voice->release(io.voices);
 }
 
 void full_system::refresh_live_hardware(bool mount_unready) {
@@ -1571,6 +1580,7 @@ void full_system::refresh_live_hardware(bool mount_unready) {
 bool full_system::apply_peripheral_profile(const peripheral_profile &profile) {
     if (!machine || !machine->devices) return false;
     close_persistent_storage();
+    release_voices();
     session_error error;
     if (!machine->devices->apply_peripheral_profile(machine->root_device_id, profile, error)) {
         refresh_live_hardware();
@@ -1950,6 +1960,7 @@ void full_system::apply_core_options(AppSettings &settings, const char *core_key
     const std::string game_id = peripheral_profile_game_id();
     if (settings.get_peripheral_profile(sys->kind, game_id, profile)) {
         session_error profile_error;
+        release_voices();
         if (machine->devices->apply_peripheral_profile(machine->root_device_id, profile, profile_error)) {
             io = fsio{};
             inputs = system_io{};
@@ -2875,6 +2886,7 @@ bool full_system::setup_system_from_machine_bundle(const char *path, const machi
     machine_anchor_path = manifest.anchor_path;
 
     session_error error;
+    release_voices();
     if (!input_record_apply_hardware_topology(*machine->devices, manifest.topology, error)) {
         last_setup_error = "Could not restore the saved peripherals: " + error.message;
         std::fprintf(stderr, "Could not restore machine peripherals: %s\n", error.message.c_str());
@@ -3938,6 +3950,7 @@ void full_system::load_state_from_slot(i32 slot)
 
     input_record_header saved_topology;
     session_error topology_error;
+    release_voices();
     if (!jsst_hardware_topology_from_meta(meta, saved_topology) ||
         !input_record_apply_hardware_topology(*machine->devices, saved_topology, topology_error)) {
         mz_free(state_data);
@@ -4116,6 +4129,7 @@ void full_system::load_state_from_slot(i32 slot)
 
 void full_system::destroy_system()
 {
+    release_voices();
     if (sys == nullptr) return;
     sys = nullptr;
     network.reset();

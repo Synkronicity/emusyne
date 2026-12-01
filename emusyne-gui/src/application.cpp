@@ -524,6 +524,7 @@ static const char *device_interface_kind_label(IO_CLASSES kind) {
         case HID_REMOVABLE_STORAGE: return "removable storage";
         case HID_NVRAM: return "NVRAM";
         case HID_RTC: return "RTC";
+        case HID_VOICE: return "voice";
         case HID_NONE: return "interface";
     }
     return "interface";
@@ -585,6 +586,7 @@ static bool apply_recorded_hardware_topology(full_system *frontend, const input_
     if (!frontend || !frontend->sys) return false;
     if (!frontend->machine || !frontend->machine->devices) return false;
     session_error error;
+    frontend->release_voices();
     if (input_record_apply_hardware_topology(*frontend->machine->devices, header, error)) {
         frontend->refresh_live_hardware();
         return true;
@@ -748,6 +750,11 @@ bool imgui_emusyne_app::prepare_replay_frame()
             applied = fsys->eject_launch_resource(event.resource_slot_id, CAP_runtime, false);
         } else if (fsys && fsys->machine && fsys->machine->devices) {
             session_error error;
+            // A device the event removes or reconfigures takes its voice rings with it.
+            if (event.kind == IRLK_device_create || event.kind == IRLK_device_configure ||
+                event.kind == IRLK_device_remove || event.kind == IRLK_device_attach ||
+                event.kind == IRLK_device_detach)
+                fsys->release_voices();
             applied = input_record_apply_hardware_event(*fsys->machine->devices, event, error);
             if (!applied) std::fprintf(stderr, "\nEINP2: topology event failed: %s\n", error.message.c_str());
         }
@@ -5219,6 +5226,19 @@ static void draw_lightgun_crosshair(ImVec2 p)
     dl->AddCircleFilled(p, 1.5f, white);
 }
 
+// The recording dot: a microphone sending sound to the game (voice_audio::transmitting), in the top right corner of
+// the game's picture, while the Audio settings' Show recording indicator is on. Drawn in the picture's own window,
+// so the windows over it (menus, settings) cover it.
+static void draw_microphone_indicator(full_system *fsys, AppSettings &settings, ImVec2 min, ImVec2 size)
+{
+    if (!fsys->voice || !fsys->voice->transmitting() || !settings.get_mic_indicator()) return;
+    const float r = std::clamp(size.y * 0.012f, 4.0f, 9.0f);
+    const ImVec2 c{min.x + size.x - r * 2.5f, min.y + r * 2.5f};
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddCircleFilled(c, r + 1.5f, IM_COL32(0, 0, 0, 150));
+    dl->AddCircleFilled(c, r, IM_COL32(235, 35, 35, 240));
+}
+
 // Hardware (OS) crosshair cursor for light-gun aiming -- a real SDL cursor, so it tracks the mouse with
 // zero latency instead of lagging a frame behind like an ImGui-drawn overlay. Built once as a 32x32 RGBA
 // ringed crosshair (matching draw_lightgun_crosshair), hotspot at centre. Returns null if creation fails.
@@ -5516,6 +5536,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             DualScreenPlacement pl = compute_dual_layout(fsys->current_layout, avail, n1, n2);
             ImVec2 content_origin = ImGui::GetCursorScreenPos();
             render_dual_screens(fsys, io, nearest_sampler, content_origin, pl, btn_down);
+            draw_microphone_indicator(fsys, settings, content_origin, pl.total_size);
             // Advance cursor past the composite block so the status row renders below
             ImGui::SetCursorScreenPos({content_origin.x, content_origin.y + pl.total_size.y});
             if (native.x > 0 && native.y > 0)
@@ -5549,6 +5570,7 @@ static std::pair<ImVec2,ImVec2> render_emu_window(full_system *fsys, ImGuiIO& io
             native_x = pointer.x;
             native_y = pointer.y;
             update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, handle_touch);
+            draw_microphone_indicator(fsys, settings, img_min, img_size);
         }
 
         if (scale <= 0.0f) scale = 1.0f;
@@ -5817,6 +5839,7 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
         ImVec2 content_origin = {off_x, menu_h + off_y};
 
         render_dual_screens(fsys, io, nearest_sampler, content_origin, pl, btn_down);
+        draw_microphone_indicator(fsys, settings, content_origin, pl.total_size);
 
         // Status overlay — bottom-left of the composite area
         if (fsys->status_msg[0]) {
@@ -5858,10 +5881,12 @@ static void render_emu_fullscreen(full_system *fsys, ImGuiIO& io, void *nearest_
                          fsys->output_uv0(), fsys->output_uv1());
         end_perceptual_color(perceptual_color);
         if (fsys->output.nearest_neighbor) pop_sampler();
-        const display_pointer_position pointer = map_display_pointer(io.MousePos, ImGui::GetItemRectMin(),
-            ImGui::GetItemRectSize(), fsys->output_uv0(), fsys->output_uv1(),
+        const ImVec2 picture_min = ImGui::GetItemRectMin(), picture_size = ImGui::GetItemRectSize();
+        const display_pointer_position pointer = map_display_pointer(io.MousePos, picture_min, picture_size,
+            fsys->output_uv0(), fsys->output_uv1(),
             fsys->output.backbuffer_texture.width, fsys->output.backbuffer_texture.height);
         update_display_pointer_devices(fsys, settings, pointer, ImGui::IsItemHovered(), btn_down, true);
+        draw_microphone_indicator(fsys, settings, picture_min, picture_size);
 
         // Status message overlay (bottom-left of the image)
         if (fsys->status_msg[0]) {
@@ -7216,6 +7241,147 @@ static catalog_core_input_description catalog_core_input_data(const CoreEntry &e
     return result;
 }
 
+// A level meter: `level` a peak, 0..1, on a 60 dB scale; green, yellow from -12 dB, red from -3 dB.
+static void draw_level_meter(float level, ImVec2 size)
+{
+    const ImVec2 a = ImGui::GetCursorScreenPos(), b{a.x + size.x, a.y + size.y};
+    ImGui::Dummy(size);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(a, b, ImGui::GetColorU32(ImGuiCol_FrameBg), 2.0f);
+    const float db = level > 0.0f ? 20.0f * std::log10(level) : -120.0f;
+    const float fill = std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
+    const ImU32 color = db >= -3.0f ? IM_COL32(230, 60, 50, 255)
+                      : db >= -12.0f ? IM_COL32(230, 200, 60, 255) : IM_COL32(70, 200, 90, 255);
+    if (fill > 0.0f) dl->AddRectFilled(a, {a.x + size.x * fill, b.y}, color, 2.0f);
+    for (const float mark : {-12.0f, -3.0f}) {
+        const float x = a.x + size.x * (mark + 60.0f) / 60.0f;
+        dl->AddLine({x, a.y}, {x, b.y}, ImGui::GetColorU32(ImGuiCol_Border));
+    }
+}
+
+// Settings > Audio's microphones: the gate they all share (on or off, hot mic or push-to-talk, the recording dot),
+// one input's own gain and level (System default: the input the system uses now), and each live voice device's
+// input and output. Closed until opened: its level meter opens the input it measures.
+static void render_microphone_settings(AppSettings &settings, voice_audio &voice)
+{
+    ImGui::PushID("microphone");
+    if (!ImGui::TreeNode("Microphone and voice devices")) {
+        ImGui::PopID();
+        return;
+    }
+
+    bool on = settings.get_mic_enabled();
+    if (ImGui::Checkbox("Microphone on", &on)) settings.set_mic_enabled(on);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Every microphone a voice device uses (the Xbox Communicator's). Off: none is open.\n"
+                          "The Microphone On/Off hotkey switches it too.");
+    ImGui::SameLine();
+    bool dot = settings.get_mic_indicator();
+    if (ImGui::Checkbox("Show recording indicator", &dot)) settings.set_mic_indicator(dot);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("A red dot in the top right corner of the game's picture while a microphone sends\n"
+                          "sound to the game.");
+
+    int mode = settings.get_mic_push_to_talk() ? 1 : 0;
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Mode");
+    ImGui::SameLine(180);
+    ImGui::SetNextItemWidth(160);
+    if (ImGui::Combo("##mic_mode", &mode, "Hot mic\0Push-to-talk\0")) settings.set_mic_push_to_talk(mode == 1);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Hot mic: every sound goes to the game.\n"
+                          "Push-to-talk: only while the Push to Talk hotkey is held (silence otherwise).");
+    if (mode == 1) {
+        const Binding ptt = settings.get_hotkey("push_to_talk");
+        ImGui::SameLine();
+        if (ptt.is_none()) ImGui::TextDisabled("(set Push to Talk in Hotkeys)");
+        else ImGui::TextDisabled("(hold %s)", ptt.display_name().c_str());
+    }
+
+    // The input whose gain and level show.
+    const std::string now_in = voice.default_input(), now_out = voice.default_output();
+    const std::string input_default = now_in.empty() ? std::string("System default")
+                                                     : "System default (currently: " + now_in + ")";
+    const std::string output_default = now_out.empty() ? std::string("System default")
+                                                       : "System default (currently: " + now_out + ")";
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Input");
+    ImGui::SameLine(180);
+    ImGui::SetNextItemWidth(330);
+    if (ImGui::BeginCombo("##mic_input",
+                          voice.selected_input.empty() ? input_default.c_str() : voice.selected_input.c_str())) {
+        if (ImGui::Selectable(input_default.c_str(), voice.selected_input.empty())) voice.selected_input.clear();
+        for (const std::string &name : voice.inputs())
+            if (ImGui::Selectable(name.c_str(), name == voice.selected_input)) voice.selected_input = name;
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The input whose gain and level show here. Each input keeps its own gain;\n"
+                          "System default shows that of the input the system uses now.");
+
+    const std::string input = voice.resolve_input(voice.selected_input);
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Gain");
+    ImGui::SameLine(180);
+    if (input.empty()) {
+        ImGui::TextDisabled("No input found");
+    } else {
+        float db = settings.get_mic_gain_db(input);
+        ImGui::SetNextItemWidth(280);
+        if (ImGui::SliderFloat("##mic_gain", &db, voice_audio::min_gain_db, voice_audio::max_gain_db, "%+.0f dB"))
+            settings.set_mic_gain_db(input, std::round(db), false);
+        if (ImGui::IsItemDeactivatedAfterEdit()) settings.save();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s's own gain. Ctrl+click to type one.", input.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("0 dB")) settings.set_mic_gain_db(input, 0.0f);
+    }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("Level");
+    ImGui::SameLine(180);
+    const float level = voice.meter(settings, voice.selected_input);
+    if (level < 0.0f) ImGui::TextDisabled("Microphone off");
+    else draw_level_meter(level, ImVec2(330, ImGui::GetFrameHeight() * 0.6f));
+
+    // Each live voice device's own input and output.
+    ImGui::Spacing();
+    ImGui::Text("Voice devices");
+    const std::vector<std::string> labels = voice.live_labels();
+    if (labels.empty())
+        ImGui::TextDisabled("None plugged in: a Communicator goes in an Xbox controller's expansion slot.");
+    const auto choose = [&](const char *what, const std::string &label, bool output) {
+        const std::string chosen = settings.get_voice_device(label, output);
+        const std::string &fallback = output ? output_default : input_default;
+        const std::vector<std::string> &names = output ? voice.outputs() : voice.inputs();
+        const bool missing = !chosen.empty() && std::find(names.begin(), names.end(), chosen) == names.end();
+        const std::string shown = chosen.empty() ? fallback
+                                : missing        ? chosen + " (not found: system default)"
+                                                 : chosen;
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s", what);
+        ImGui::SameLine(180);
+        ImGui::SetNextItemWidth(330);
+        if (ImGui::BeginCombo(output ? "##output" : "##input", shown.c_str())) {
+            if (ImGui::Selectable(fallback.c_str(), chosen.empty())) settings.set_voice_device(label, output, "");
+            for (const std::string &name : names)
+                if (ImGui::Selectable(name.c_str(), name == chosen)) settings.set_voice_device(label, output, name);
+            ImGui::EndCombo();
+        }
+    };
+    for (const std::string &label : labels) {
+        ImGui::PushID(label.c_str());
+        ImGui::BulletText("%s", label.c_str());
+        ImGui::Indent(16.0f);
+        choose("Microphone", label, false);
+        choose("Earpiece", label, true);
+        ImGui::Unindent(16.0f);
+        ImGui::PopID();
+    }
+
+    ImGui::TreePop();
+    ImGui::PopID();
+}
+
 // ---------------------------------------------------------------------------
 // Settings page: General
 // ---------------------------------------------------------------------------
@@ -7500,6 +7666,8 @@ void imgui_emusyne_app::render_settings_page_general()
                               "Prevents a click if the audio device woke up\n"
                               "mid-frame. 1/4 frame is a good default.");
     }
+
+    render_microphone_settings(settings, voice);
 
     ImGui::Spacing();
     ImGui::SeparatorText("Virtual Input");
@@ -7813,6 +7981,12 @@ void imgui_emusyne_app::render_settings_page_hotkeys()
          "An Xbox game: saves the next frame it draws for the Render Inspector, as its Save frame does, with no "
          "window open (the .nvxf and .txt in the inspector folder). For reports of what looks wrong."},
         {"Render Inspector: 3 Frames", "inspector_capture_3", "The same, for the next 3 frames."},
+        {"Microphone On/Off", "mic_toggle",
+         "Every microphone (a voice device's, such as the Xbox Communicator's) on or off, as Settings > Audio's "
+         "Microphone on."},
+        {"Push to Talk", "push_to_talk",
+         "With the microphone in Push-to-talk mode (Settings > Audio), every microphone sends sound while this is "
+         "held, silence otherwise."},
     };
     // The labels' column: past the widest label on the page (Fast Forward, Fullscreen and the rows below).
     float widest = 0.f;
@@ -10754,6 +10928,7 @@ full_system* imgui_emusyne_app::create_fsys()
 {
     auto *f = new full_system();
     f->runtime_config = pc_runtime_override;
+    f->voice = &voice;
     f->platform_setup(device); // 'device' is the vk_context* here; propagates it to my_texture setup
     return f;
 }
@@ -15518,6 +15693,7 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             }
         }
 
+        push_to_talk_held = !suppress_kbd_hotkeys && settings.get_hotkey("push_to_talk").is_held();
         // Save-state slot hotkeys
         if (!suppress_kbd_hotkeys) {
             int slot = settings.get_state_slot(core_key);
@@ -15539,6 +15715,13 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
             if (settings.get_hotkey("next_slot").was_pressed())
                 settings.set_state_slot(core_key, (slot + 1) % 10);
             if (settings.get_hotkey("perf_overlay").was_pressed()) console.step_perf_overlay(*this);
+            // Every microphone on or off at once (voice_audio closes the host inputs while off).
+            if (settings.get_hotkey("mic_toggle").was_pressed()) {
+                const bool on = !settings.get_mic_enabled();
+                settings.set_mic_enabled(on);
+                snprintf(fsys->status_msg, sizeof(fsys->status_msg), "Microphone %s", on ? "on" : "off");
+                fsys->status_msg_time = ImGui::GetTime();
+            }
             // An Xbox game: the next frames its renderer draws, saved for the Render Inspector (take_xbox_capture).
             for (const auto &[action, frames] : {std::pair{"inspector_capture_1", 1u}, std::pair{"inspector_capture_3", 3u}})
                 if (settings.get_hotkey(action).was_pressed() && which == jsm::systems::XBOX && !xbox_capture.wanted) {
@@ -16444,6 +16627,12 @@ void imgui_emusyne_app::mainloop(ImGuiIO& io) {
 
 void imgui_emusyne_app::end_frame_ui()
 {
+    // The running machine's voice devices get their host microphones and earpieces (and the settings' meter its
+    // input), after this frame's settings and hotkeys.
+    {
+        static const std::vector<physical_io_device *> none;
+        voice.update(settings, fsys ? fsys->io.voices : none, fsys && push_to_talk_held);
+    }
     // The guest asked to switch off (APM). Do exactly what the user's own Power Off does, rather
     // than leaving the machine running behind "it is now safe to turn off".
     if (fsys && fsys->sys && fsys->machine && fsys->machine->devices &&

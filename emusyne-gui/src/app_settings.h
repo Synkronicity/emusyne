@@ -156,6 +156,23 @@ public:
     int  get_audio_prime_padding() const;
     void set_audio_prime_padding(int v);
 
+    // Audio input: the host microphones of voice devices (the Xbox Communicator), one gate for all of them.
+    // INI [audio_input]: enabled (default on), mode (hot: every sound passes; ptt: only while Push to talk is
+    // held), indicator (the recording dot, default shown). [audio_input.gain]: "<input's name> = <dB>", each
+    // host input's own. [audio_input.voice]: "<voice device's label>|input" and "|output", a host device's
+    // name; none for the system default.
+    bool get_mic_enabled() const;
+    void set_mic_enabled(bool on);
+    bool get_mic_push_to_talk() const;
+    void set_mic_push_to_talk(bool push_to_talk);
+    bool get_mic_indicator() const;
+    void set_mic_indicator(bool shown);
+    f32 get_mic_gain_db(std::string_view input) const; // 0 dB for an input never set
+    // save_now false: the ini is written by the next save() (a slider while it is dragged).
+    void set_mic_gain_db(std::string_view input, f32 db, bool save_now = true);
+    std::string get_voice_device(std::string_view label, bool output) const;
+    void set_voice_device(std::string_view label, bool output, const std::string &name);
+
     // Virtual input overlay visibility — global defaults + per-core overrides
     // Global defaults (true = show by default)
     bool get_show_virtual_controller_global() const;

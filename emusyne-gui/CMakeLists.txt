@@ -75,6 +75,8 @@ target_sources(
         src/head_tracking.cpp
         src/head_tracking.h
         src/audiowrap.h
+        src/voice_audio.cpp
+        src/voice_audio.h
         src/virtual_input.cpp
         src/xbox_render_inspector.cpp
         src/xbox_saves_page.cpp
@@ -152,6 +154,9 @@ if(ANDROID AND EMUSYNE_OPENXR_ANDROID_DIR)
 endif()
 emusyne_enable_el1(emusyne-gui)
 if(APPLE)
+    # EL1's hypervisor and the voice devices' microphone (voice_audio).
+    set_target_properties(emusyne-gui PROPERTIES
+            EMUSYNE_ENTITLEMENTS ${CMAKE_CURRENT_SOURCE_DIR}/res/macos/emusyne-gui.entitlements)
     # The host display's refresh (a display link), for machines whose vblanks follow it.
     target_link_libraries(emusyne-gui PRIVATE "-framework CoreVideo" "-framework CoreGraphics")
     # The spatial renderer (spatial_audio_mac): Apple's spatial mixer and the default output's kind.

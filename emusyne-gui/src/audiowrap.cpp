@@ -15,8 +15,8 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "../vendor/miniaudio/miniaudio.h"
 
+// The one implementation in the program: voice_audio.cpp's resamplers call it too.
 #define CLOWNRESAMPLER_IMPLEMENTATION
-#define CLOWNRESAMPLER_STATIC
 #include "../vendor/clownresampler/clownresampler.h"
 
 #include "helpers/int.h"
@@ -36,6 +36,12 @@ static void clown_ensure_init()
         ClownResampler_Precompute(&precomputed);
         clown_init_done = true;
     }
+}
+
+const ClownResampler_Precomputed &clown_resampler_table()
+{
+    clown_ensure_init();
+    return precomputed;
 }
 
 // ── Audio capture (EMUSYNE_AUDIO_CAPTURE=<dir>) ───────────────────────────────
