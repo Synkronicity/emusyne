@@ -14,6 +14,7 @@
 #include "whp_runtime.h"
 #include "whp_code_memory.h"
 #include "x86_resident.h"
+#include "x86_resident_timing.h"
 #include "component/cpu/x86/native/common/code_allocator.h"
 #include "component/cpu/x86/host_mmu/win32.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
@@ -95,6 +96,16 @@ int commit_backing(void *, void *address, size_t bytes) {
 
 struct whp_verbs {
     static constexpr const char *tag = "[whp-pc]";
+    static constexpr auto guest_counter = &whp::guest_counter;
+    static constexpr auto schedule_service_timer = &whp::schedule_service_timer;
+    static constexpr auto unschedule_service_timer = &whp::unschedule_service_timer;
+    static constexpr auto wait_until = &whp::wait_until;
+    static constexpr auto unprotect_checkpoint = &whp::unprotect_checkpoint;
+    static constexpr auto resident_schedule_service_timer = &whp::resident_schedule_service_timer;
+    static constexpr auto resident_unschedule_service_timer = &whp::resident_unschedule_service_timer;
+    static constexpr auto resident_wait_until = &whp::resident_wait_until;
+    static constexpr auto resident_halt_until_event = &whp::resident_halt_until_event;
+    static constexpr auto request_resident_wake = &whp::request_resident_wake;
     static bool resident() { return whp::resident(); }
     static bool register_backing(void *address, size_t bytes) { return add_memory(address, bytes, true); }
     static bool register_window(void *address, size_t bytes) {
@@ -447,18 +458,7 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
     }
     const uint64_t hz = guest_counter_frequency();
     auto &host = xbox->dynamic.host;
-    host.counter = &guest_counter;
-    host.counter_hz = hz;
-    host.arm = &resident_schedule_service_timer;
-    host.disarm = &resident_unschedule_service_timer;
-    host.wait_until = &resident_wait_until;
-    host.halt_until_event = &resident_halt_until_event;
-    host.unprotect_checkpoint = &unprotect_checkpoint;
-    host.watchdog_ticks = std::max<uint64_t>(1, hz / 50'000);
-    // The local APIC's one-shot floor: ~100 us.
-    host.hold_spin_ticks = hz * 150 / 1'000'000;
-    host.lazy_unschedule = true;
-    host.wake = &request_resident_wake;
+    el1::x86_resident::fill_resident_timer<whp_verbs>(host, hz);
     dynamic_xbox = xbox;
     xbox->set_apu_thread_host([](const volatile u64 *word, u64 seen, u32 us) { host_wait_for_change(word, seen, us); },
                               nullptr, &resident_nap);
@@ -488,14 +488,7 @@ bool install_pc_dynamic(PC::core *pc) {
     }
     const uint64_t hz = guest_counter_frequency();
     auto &host = pc->clock.host;
-    host.counter = &guest_counter;
-    host.counter_hz = hz;
-    host.arm = &schedule_service_timer;
-    host.disarm = &unschedule_service_timer;
-    host.wait_until = &wait_until;
-    host.unprotect_checkpoint = &unprotect_checkpoint;
-    host.watchdog_ticks = std::max<uint64_t>(1, hz / 50'000);
-    host.hold_spin_ticks = hz * 150 / 1'000'000;
+    el1::x86_resident::fill_dynamic_timer<whp_verbs>(host, hz);
     pc->cpu.visit([](auto &cpu) { cpu.dynamic_poll_target = service_timer_target(); });
     dynamic_pc = pc;
     pc->dynamic_host_ready = true;

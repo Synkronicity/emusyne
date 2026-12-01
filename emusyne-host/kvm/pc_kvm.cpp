@@ -13,6 +13,7 @@
 #include "kvm_runtime.h"
 #include "kvm_code_memory.h"
 #include "x86_resident.h"
+#include "x86_resident_timing.h"
 #include "helpers/ram_write_log.h"
 #include "sysv_unwind.h"
 #include "component/cpu/x86/native/common/code_allocator.h"
@@ -87,6 +88,16 @@ int commit_backing(void *, void *, size_t) { return 0; }
 
 struct kvm_verbs {
     static constexpr const char *tag = "[kvm-pc]";
+    static constexpr auto guest_counter = &kvm::guest_counter;
+    static constexpr auto schedule_service_timer = &kvm::schedule_service_timer;
+    static constexpr auto unschedule_service_timer = &kvm::unschedule_service_timer;
+    static constexpr auto wait_until = &kvm::wait_until;
+    static constexpr auto unprotect_checkpoint = &kvm::unprotect_checkpoint;
+    static constexpr auto resident_schedule_service_timer = &kvm::resident_schedule_service_timer;
+    static constexpr auto resident_unschedule_service_timer = &kvm::resident_unschedule_service_timer;
+    static constexpr auto resident_wait_until = &kvm::resident_wait_until;
+    static constexpr auto resident_halt_until_event = &kvm::resident_halt_until_event;
+    static constexpr auto request_resident_wake = &kvm::request_resident_wake;
     static bool resident() { return kvm::resident(); }
     static bool register_backing(void *address, size_t bytes) { return add_memory(address, bytes, true); }
     static bool register_window(void *address, size_t bytes) {
@@ -327,17 +338,7 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
     }
     const uint64_t hz = guest_counter_frequency();
     auto &host = xbox->dynamic.host;
-    host.counter = &guest_counter;
-    host.counter_hz = hz;
-    host.arm = &resident_schedule_service_timer;
-    host.disarm = &resident_unschedule_service_timer;
-    host.wait_until = &resident_wait_until;
-    host.halt_until_event = &resident_halt_until_event;
-    host.unprotect_checkpoint = &unprotect_checkpoint;
-    host.watchdog_ticks = std::max<uint64_t>(1, hz / 50'000);
-    host.hold_spin_ticks = hz * 150 / 1'000'000;
-    host.lazy_unschedule = true;
-    host.wake = &request_resident_wake;
+    el1::x86_resident::fill_resident_timer<kvm_verbs>(host, hz);
     dynamic_xbox = xbox;
     xbox->set_apu_thread_host([](const volatile u64 *word, u64 seen, u32 us) { host_wait_for_change(word, seen, us); },
                               nullptr, &resident_nap);
@@ -384,14 +385,7 @@ bool install_pc_dynamic(PC::core *pc) {
     }
     const uint64_t hz = guest_counter_frequency();
     auto &host = pc->clock.host;
-    host.counter = &guest_counter;
-    host.counter_hz = hz;
-    host.arm = &schedule_service_timer;
-    host.disarm = &unschedule_service_timer;
-    host.wait_until = &wait_until;
-    host.unprotect_checkpoint = &unprotect_checkpoint;
-    host.watchdog_ticks = std::max<uint64_t>(1, hz / 50'000);
-    host.hold_spin_ticks = hz * 150 / 1'000'000;
+    el1::x86_resident::fill_dynamic_timer<kvm_verbs>(host, hz);
     pc->cpu.visit([](auto &cpu) { cpu.dynamic_poll_target = service_timer_target(); });
     dynamic_pc = pc;
     pc->dynamic_host_ready = true;
