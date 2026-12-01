@@ -1176,6 +1176,56 @@ void AppSettings::set_virtual_scale(float s)
     save();
 }
 
+std::optional<bool> AppSettings::get_steel_battalion_panel_open() const
+{
+    if (!m_ini.has("steel_battalion_panel")) return std::nullopt;
+    auto sec = m_ini.get("steel_battalion_panel");
+    if (!sec.has("open")) return std::nullopt;
+    try { return std::stoi(sec.get("open")) != 0; } catch (...) { return std::nullopt; }
+}
+
+void AppSettings::set_steel_battalion_panel_open(bool open)
+{
+    m_ini["steel_battalion_panel"]["open"] = open ? "1" : "0";
+    save();
+}
+
+int AppSettings::get_steel_battalion_panel_lamps() const
+{
+    if (!m_ini.has("steel_battalion_panel")) return 0;
+    auto sec = m_ini.get("steel_battalion_panel");
+    if (!sec.has("lamps")) return 0;
+    try { return std::clamp(std::stoi(sec.get("lamps")), 0, 1); } catch (...) { return 0; }
+}
+
+void AppSettings::set_steel_battalion_panel_lamps(int color)
+{
+    m_ini["steel_battalion_panel"]["lamps"] = std::to_string(std::clamp(color, 0, 1));
+    save();
+}
+
+bool AppSettings::get_steel_battalion_panel_rect(int port, f32 rect[4]) const
+{
+    const std::string key = "port" + std::to_string(port);
+    if (!m_ini.has("steel_battalion_panel")) return false;
+    auto sec = m_ini.get("steel_battalion_panel");
+    if (!sec.has(key)) return false;
+    f32 read[4]{};
+    if (std::sscanf(sec.get(key).c_str(), "%f %f %f %f", &read[0], &read[1], &read[2], &read[3]) != 4) return false;
+    if (read[2] <= 0.0f || read[3] <= 0.0f) return false;
+    std::copy_n(read, 4, rect);
+    return true;
+}
+
+void AppSettings::set_steel_battalion_panel_rect(int port, const f32 rect[4])
+{
+    char text[96];
+    snprintf(text, sizeof(text), "%.0f %.0f %.0f %.0f", static_cast<f64>(rect[0]), static_cast<f64>(rect[1]),
+             static_cast<f64>(rect[2]), static_cast<f64>(rect[3]));
+    m_ini["steel_battalion_panel"]["port" + std::to_string(port)] = text;
+    save();
+}
+
 float AppSettings::get_play_window_zoom(jsm::systems sys) const
 {
     std::string sec = section_for(sys);
@@ -1832,6 +1882,46 @@ void AppSettings::clear_input_axis(const char* core_key, int player, int axis_id
     if (!core_key || !core_key[0] || player < 1 || player > 4) return;
     std::string sec = std::string("input.") + core_key + ".p" + std::to_string(player);
     if (m_ini.has(sec)) m_ini[sec].remove(axis_ini_key(axis_id, positive, pad));
+    save();
+}
+
+// A named control's binding slot: its section and key ("{device_type}.{control}_{kbd|pad}"), empty for none.
+static std::pair<std::string, std::string> control_ini_slot(const char* core_key, int player,
+    std::string_view device_type, std::string_view control, bool pad)
+{
+    if (!core_key || !core_key[0] || player < 1 || player > 4 || device_type.empty() || control.empty()) return {};
+    std::string key(device_type);
+    key += '.';
+    key += control;
+    key += pad ? "_pad" : "_kbd";
+    return {std::string("input.") + core_key + ".p" + std::to_string(player), std::move(key)};
+}
+
+Binding AppSettings::get_input_control(const char* core_key, int player, std::string_view device_type,
+    std::string_view control, bool pad) const
+{
+    const auto [sec, key] = control_ini_slot(core_key, player, device_type, control, pad);
+    if (sec.empty() || !m_ini.has(sec)) return Binding{};
+    auto s = m_ini.get(sec);
+    if (!s.has(key)) return Binding{};
+    return Binding::from_ini(s.get(key));
+}
+
+void AppSettings::set_input_control(const char* core_key, int player, std::string_view device_type,
+    std::string_view control, bool pad, const Binding& b)
+{
+    const auto [sec, key] = control_ini_slot(core_key, player, device_type, control, pad);
+    if (sec.empty()) return;
+    m_ini[sec][key] = b.to_ini();
+    save();
+}
+
+void AppSettings::clear_input_control(const char* core_key, int player, std::string_view device_type,
+    std::string_view control, bool pad)
+{
+    const auto [sec, key] = control_ini_slot(core_key, player, device_type, control, pad);
+    if (sec.empty() || !m_ini.has(sec)) return;
+    m_ini[sec].remove(key);
     save();
 }
 
