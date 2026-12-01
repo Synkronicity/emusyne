@@ -73,7 +73,6 @@ struct sh4_block_t {
     u8 bake_requeues{};
     u8 async_baked_mask{};
     u8 async_bake_want{};
-    u8 has_bakes{};
     u8 rgn_n{};
     u8 no_region{};
     u32 rgn_seg[SH4_RGN_MAX - 1]{};
@@ -161,7 +160,6 @@ struct sh4_block_store {
             block->in_edges.clear();
             block->bake_want = 0;
             block->bake_requeues = 0;
-            block->has_bakes = 0;
             block->rgn_n = 0;
             block->no_region = 0;
             block->prof_cnt[0] = block->prof_cnt[1] = 0;

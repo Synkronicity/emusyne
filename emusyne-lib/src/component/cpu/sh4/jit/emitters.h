@@ -25,7 +25,6 @@ struct sh4_emit_ctx {
     u32 cur_cell, blk_start, blk_off, end_pc, nops;
     bool cur_pr, cur_sz, mmu, nofast;
     u16 op;
-    u8 n_pinned;
     u32 lit_pg_mask;
     void *ram_ptr;
     u8 (*bake_state)(u32){};
@@ -37,20 +36,6 @@ struct sh4_emit_ctx {
     MIR_op_t reg_op(MIR_reg_t x) { return MIR_new_reg_op(ctx, x); }
     MIR_op_t int_op(i64 v) { return MIR_new_int_op(ctx, v); }
     MIR_op_t gpr(u32 i) { return reg_op(gpr_reg[i]); }
-    void pin_csync_pre() {
-        for (u32 p = SH4_JIT_RPIN_NCALLEE; p < n_pinned; p++) {
-            u32 gpr_index = sh4_rpin_base + p;
-            emit2(MIR_MOV, cpu_field(layout->r + static_cast<i64>(gpr_index) * 4), gpr(gpr_index));
-        }
-    }
-
-    void pin_csync_post() {
-        for (u32 p = SH4_JIT_RPIN_NCALLEE; p < n_pinned; p++) {
-            u32 gpr_index = sh4_rpin_base + p;
-            emit2(MIR_MOV, gpr(gpr_index), cpu_field(layout->r + static_cast<i64>(gpr_index) * 4));
-        }
-    }
-
     void emit3(MIR_insn_code_t c, MIR_op_t d, MIR_op_t a, MIR_op_t b) { MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, c, d, a, b)); }
     void emit2(MIR_insn_code_t c, MIR_op_t d, MIR_op_t a) { MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, c, d, a)); }
     void fp_const(MIR_reg_t dst, const f32 *value) {
@@ -1307,25 +1292,19 @@ static void emit_FSQRT(sh4_emit_ctx &e) {
     if (e.cur_pr) {
         e.emit2(MIR_DMOV, e.reg_op(e.dt1), e.DRf(e.dr_n_field()));
         e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.fsqrt_d)));
-        e.pin_csync_pre();
         MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_sqrt_d), e.reg_op(e.tfn), e.reg_op(e.dt0), e.reg_op(e.dt1)));
-        e.pin_csync_post();
         e.emit2(MIR_DMOV, e.DRf(e.dr_n_field()), e.reg_op(e.dt0));
         return;
     }
     e.emit2(MIR_FMOV, e.reg_op(e.ft1), e.FRf(e.n_field()));
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.fsqrt_f)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_sqrt), e.reg_op(e.tfn), e.reg_op(e.ft0), e.reg_op(e.ft1)));
-    e.pin_csync_post();
     e.emit2(MIR_FMOV, e.FRf(e.n_field()), e.reg_op(e.ft0));
 }
 
 static void emit_LDTLB(sh4_emit_ctx &e) {
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.ldtlb)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 3, MIR_new_ref_op(e.ctx, e.proto_ldtlb), e.reg_op(e.tfn), e.reg_op(e.cpu)));
-    e.pin_csync_post();
 }
 
 static void emit_PREF(sh4_emit_ctx &e) {
@@ -1334,9 +1313,7 @@ static void emit_PREF(sh4_emit_ctx &e) {
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_BNE, MIR_new_label_op(e.ctx, Lskip), e.reg_op(e.tmp_const), e.int_op(0xE0000000)));
     e.emit2(MIR_MOV, e.reg_op(e.taddr), e.gpr(e.n_field()));
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.pref)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_pref), e.reg_op(e.tfn), e.reg_op(e.cpu), e.reg_op(e.taddr)));
-    e.pin_csync_post();
     MIR_append_insn(e.ctx, e.func_item, Lskip);
 }
 
@@ -1358,24 +1335,18 @@ static void emit_FSCHG(sh4_emit_ctx &e) { // FSCHG: ~FPSCR.SZ
 
 static void emit_FRCHG(sh4_emit_ctx &e) {
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.frchg)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 3, MIR_new_ref_op(e.ctx, e.proto_frchg), e.reg_op(e.tfn), e.reg_op(e.cpu)));
-    e.pin_csync_post();
 }
 
 static void emit_LDSFPSCR(sh4_emit_ctx &e) {
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.ldsfpscr)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_ldsf), e.reg_op(e.tfn), e.reg_op(e.cpu), e.gpr(e.n_field())));
-    e.pin_csync_post();
 }
 
 static void emit_LDSMFPSCR(sh4_emit_ctx &e) {
     e.emit_load(e.gpr_reg[e.n_field()], 4, e.tmp0);
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.ldsfpscr)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_ldsf), e.reg_op(e.tfn), e.reg_op(e.cpu), e.reg_op(e.tmp0)));
-    e.pin_csync_post();
     e.emit3(MIR_ADDS, e.gpr(e.n_field()), e.gpr(e.n_field()), e.int_op(4));
 }
 
@@ -1396,12 +1367,10 @@ static void emit_LDCSR(sh4_emit_ctx &e) {
     e.emit2(MIR_MOV, e.cpu_field(e.layout->sr), e.reg_op(e.tmp1));
     MIR_append_insn(e.ctx, e.func_item, MIR_new_insn(e.ctx, MIR_JMP, MIR_new_label_op(e.ctx, Ldone)));
     MIR_append_insn(e.ctx, e.func_item, Lslow);
-    for (i32 i = 0; i < 8; i++) if (e.regs_read[i] || e.regs_written[i] || sh4_rpinned(static_cast<u32>(i), e.n_pinned)) e.emit2(MIR_MOV, e.cpu_field(e.layout->r + static_cast<i64>(i) * 4), e.gpr(i));
+    for (i32 i = 0; i < 8; i++) if (e.regs_read[i] || e.regs_written[i]) e.emit2(MIR_MOV, e.cpu_field(e.layout->r + static_cast<i64>(i) * 4), e.gpr(i));
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.ldcsr)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_ldcsr), e.reg_op(e.tfn), e.reg_op(e.cpu), e.reg_op(e.tmp0)));
-    e.pin_csync_post();
-    for (i32 i = 0; i < 8; i++) if (e.regs_read[i] || e.regs_written[i] || sh4_rpinned(static_cast<u32>(i), e.n_pinned)) e.emit2(MIR_MOV, e.gpr(i), e.cpu_field(e.layout->r + static_cast<i64>(i) * 4));
+    for (i32 i = 0; i < 8; i++) if (e.regs_read[i] || e.regs_written[i]) e.emit2(MIR_MOV, e.gpr(i), e.cpu_field(e.layout->r + static_cast<i64>(i) * 4));
     MIR_append_insn(e.ctx, e.func_item, Ldone);
     e.reload_tbit();
 }
@@ -1410,9 +1379,7 @@ static void emit_LDCSR(sh4_emit_ctx &e) {
 static void emit_FSRRA(sh4_emit_ctx &e) {
     e.emit2(MIR_FMOV, e.reg_op(e.ft1), e.FRf(e.n_field()));
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.fsqrt_f)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_sqrt), e.reg_op(e.tfn), e.reg_op(e.ft0), e.reg_op(e.ft1)));
-    e.pin_csync_post();
     e.fp_const(e.ft1, &jit_fp_one);
     e.emit3(MIR_FDIV, e.reg_op(e.ft0), e.reg_op(e.ft1), e.reg_op(e.ft0));
     e.emit2(MIR_FMOV, e.FRf(e.n_field()), e.reg_op(e.ft0));
@@ -1439,9 +1406,7 @@ static void emit_FTRV(sh4_emit_ctx &e) {
     u32 fv_n_first = (static_cast<u32>(e.op >> 10) & 3) << 2;
     e.emit2(MIR_MOV, e.reg_op(e.tfn), e.int_op(reinterpret_cast<i64>(e.ftrv)));
     e.emit2(MIR_MOV, e.reg_op(e.taddr), e.int_op(static_cast<i64>(fv_n_first)));
-    e.pin_csync_pre();
     MIR_append_insn(e.ctx, e.func_item, MIR_new_call_insn(e.ctx, 4, MIR_new_ref_op(e.ctx, e.proto_ftrv), e.reg_op(e.tfn), e.reg_op(e.cpu), e.reg_op(e.taddr)));
-    e.pin_csync_post();
 }
 
 static void emit_FSCA(sh4_emit_ctx &e) {

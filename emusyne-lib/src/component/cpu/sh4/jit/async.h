@@ -39,7 +39,6 @@ struct sh4_compile_job {
     u32 bake_va[2]{};
     u32 bake_gen[2]{};
     u8 bake_want{};
-    u8 bake_unguarded{};
     u8 fd_omit{};
     sh4_region_plan rgn{};
 };

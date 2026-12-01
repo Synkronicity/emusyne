@@ -55,7 +55,6 @@ struct sh4_mir {
     u32 last_div_idioms{};
     u32 clk_inv_q16{65536};
     bool cur_no_fastmem{};
-    u8 regpin{};
     bool last_devirt{};
     u32 last_devirt_stub{};
     bool mmu_hostmem{};
@@ -69,8 +68,6 @@ struct sh4_mir {
     void *(*link_resolve)(void *cpu){};
     void *epi_native{};
     void *driver_entry{};
-    u8 driver_regpin{255};
-    u8 driver_rpbase{255};
     uintptr_t code_lo{0}, code_hi{0};
 
     [[nodiscard]] bool ready() const { return ctx != nullptr; }
@@ -445,16 +442,10 @@ struct sh4_mir {
         MIR_reg_t dt2 = MIR_new_func_reg(ctx, func, MIR_T_D, "dt2");
 
         MIR_reg_t gpr_reg[16];
-        u32 npin = regpin < sh4_rpin_max ? regpin : sh4_rpin_max;
         for (i32 i = 0; i < 16; i++) {
             char reg_name[8];
-            if (sh4_rpinned(static_cast<u32>(i), npin)) {
-                snprintf(reg_name, sizeof reg_name, "gR%d", i);
-                gpr_reg[i] = MIR_new_global_func_reg(ctx, func, MIR_T_I64, reg_name, sh4_rpin_hr[static_cast<u32>(i) - sh4_rpin_base]);
-            } else {
-                snprintf(reg_name, sizeof reg_name, "r%d", i);
-                gpr_reg[i] = MIR_new_func_reg(ctx, func, MIR_T_I64, reg_name);
-            }
+            snprintf(reg_name, sizeof reg_name, "r%d", i);
+            gpr_reg[i] = MIR_new_func_reg(ctx, func, MIR_T_I64, reg_name);
         }
 
         auto cpu_field = [&](i64 off) { return MIR_new_mem_op(ctx, MIR_T_I32, off, cpu, 0, 1); };
@@ -480,18 +471,6 @@ struct sh4_mir {
 #define SH4_STAT(...) ((void)0)
 #endif
         auto gpr = [&](u32 i) { return reg_op(gpr_reg[i]); };
-        auto pin_csync_pre = [&] {
-            for (u32 p2 = SH4_JIT_RPIN_NCALLEE; p2 < npin; p2++) {
-                u32 gpr_index = sh4_rpin_base + p2;
-                emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(gpr_index) * 4), gpr(gpr_index));
-            }
-        };
-        auto pin_csync_post = [&] {
-            for (u32 p2 = SH4_JIT_RPIN_NCALLEE; p2 < npin; p2++) {
-                u32 gpr_index = sh4_rpin_base + p2;
-                emit2(MIR_MOV, gpr(gpr_index), cpu_field(layout.r + static_cast<i64>(gpr_index) * 4));
-            }
-        };
         auto log_imm = [&](MIR_insn_code_t insn_code, MIR_op_t dst, MIR_op_t src, i64 imm) {
             emit2(MIR_MOV, reg_op(tmp3), int_op(imm));
             emit3(insn_code, dst, src, reg_op(tmp3));
@@ -725,9 +704,7 @@ struct sh4_mir {
             MIR_append_insn(ctx, func_item, Lxlate_call);
             emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(is_write ? xlate_wr : xlate_rd)));
             u32 fpc = fault_pc_for_cell();
-            pin_csync_pre();
             MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 7, MIR_new_ref_op(ctx, proto_x), reg_op(tfn), reg_op(txa), reg_op(cpu), reg_op(va_r), int_op(static_cast<i64>(fpc)), int_op(static_cast<i64>(cur_cell))));
-            pin_csync_post();
             MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lfault), reg_op(txa), int_op(0)));
             MIR_append_insn(ctx, func_item, Lxlate_done);
         };
@@ -791,9 +768,7 @@ struct sh4_mir {
             }
             if (nofast) {
                 emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_read)));
-                pin_csync_pre();
                 MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_r), reg_op(tfn), reg_op(tval), reg_op(cpu), reg_op(bus_addr), int_op(size)));
-                pin_csync_post();
                 if (size == 1) emit2(MIR_EXT8, reg_op(dst), reg_op(tval));
                 else if (size == 2) emit2(MIR_EXT16, reg_op(dst), reg_op(tval));
                 else emit2(MIR_MOV, reg_op(dst), reg_op(tval));
@@ -830,9 +805,7 @@ struct sh4_mir {
             }
             SH4_STAT(&g_refine.acc_dem_bus);
             emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_read)));
-            pin_csync_pre();
             MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_r), reg_op(tfn), reg_op(tval), reg_op(cpu), reg_op(bus_addr), int_op(size)));
-            pin_csync_post();
             MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
             MIR_append_insn(ctx, func_item, Lram);
             SH4_STAT(&g_refine.acc_dem_ram);
@@ -897,9 +870,7 @@ struct sh4_mir {
             }
             if (nofast) {
                 emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_write)));
-                pin_csync_pre();
                 MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_w), reg_op(tfn), reg_op(cpu), reg_op(bus_addr), int_op(size), reg_op(val)));
-                pin_csync_post();
                 return;
             }
             if (blk_fastmem) {
@@ -952,9 +923,7 @@ struct sh4_mir {
                 MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BEQ, MIR_new_label_op(ctx, Lsq), reg_op(tmp_const), int_op(0xE000'0000)));
             }
             emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(bus_write)));
-            pin_csync_pre();
             MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 6, MIR_new_ref_op(ctx, proto_w), reg_op(tfn), reg_op(cpu), reg_op(bus_addr), int_op(size), reg_op(val)));
-            pin_csync_post();
             MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
             MIR_append_insn(ctx, func_item, Lram);
             ram_host_ptr();
@@ -1007,23 +976,7 @@ struct sh4_mir {
             emit_store(addr, 4, val_hi);
         };
 
-        for (i32 i = 0; i < 16; i++) if (!sh4_rpinned(static_cast<u32>(i), npin) && (regs_read[i] || ((mmu || nxseg) && regs_written[i]))) emit2(MIR_MOV, gpr(i), cpu_field(layout.r + static_cast<i64>(i) * 4));
-#if SH4_RPIN_AUDIT
-        {
-            i64 reg_moves = 0;
-            for (i32 i = 0; i < 7; i++) {
-                if (regs_read[i] || (mmu && regs_written[i])) reg_moves++;
-                if (regs_written[i]) reg_moves++;
-            }
-            emit2(MIR_MOV, reg_op(tmp_const), int_op(reinterpret_cast<i64>(&g_rpin_audit[0])));
-            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 0, tmp_const, 0, 1));
-            emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(reg_moves));
-            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 0, tmp_const, 0, 1), reg_op(tmp1));
-            emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, 8, tmp_const, 0, 1));
-            emit3(MIR_ADD, reg_op(tmp1), reg_op(tmp1), int_op(1));
-            emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, 8, tmp_const, 0, 1), reg_op(tmp1));
-        }
-#endif
+        for (i32 i = 0; i < 16; i++) if (regs_read[i] || ((mmu || nxseg) && regs_written[i])) emit2(MIR_MOV, gpr(i), cpu_field(layout.r + static_cast<i64>(i) * 4));
         emit2(MIR_MOV, reg_op(tbit), cpu_field(layout.sr));
         emit3(MIR_ANDS, reg_op(tbit), reg_op(tbit), int_op(1));
         if (blk_hostmem) {
@@ -1076,7 +1029,6 @@ struct sh4_mir {
         emit_context.dt1 = dt1;
         emit_context.dt2 = dt2;
         for (i32 i = 0; i < 16; i++) emit_context.gpr_reg[i] = gpr_reg[i];
-        emit_context.n_pinned = static_cast<u8>(npin);
         emit_context.layout = &layout;
         emit_context.blk_start = blk_start;
         emit_context.blk_off = link ? link->blk_off : 0;
@@ -1133,13 +1085,6 @@ struct sh4_mir {
         };
         auto edge_tail_to = [&](u32 edge_index, u32 va, MIR_label_t Lno_link) {
             if (link->bake_fi[edge_index] && link->bake_va[edge_index] == va) {
-                if (link->bake_unguarded && !mmu) {
-                    emit2(MIR_MOV, reg_op(tmp1), int_op(reinterpret_cast<i64>(link->bake_block[edge_index])));
-                    emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_I64, link->cur_block_off, cpu, 0, 1), reg_op(tmp1));
-                    emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(link->bake_fi[edge_index])));
-                    link->out_baked_mask |= static_cast<u8>(1u << edge_index);
-                    return;
-                }
                 MIR_label_t Lslot = MIR_new_label(ctx);
                 absload(tmp1, reinterpret_cast<i64>(reinterpret_cast<char *>(link->bake_block[edge_index]) + link->native_gen_off), MIR_T_U32);
                 MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lslot), reg_op(tmp1), int_op(static_cast<i64>(link->bake_gen[edge_index]))));
@@ -1514,12 +1459,10 @@ struct sh4_mir {
         }
         else if (have_delayed) {
             if (is_rte) {
-                for (i32 i = 0; i < 8; i++) if (regs_read[i] || regs_written[i] || sh4_rpinned(static_cast<u32>(i), npin)) emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
+                for (i32 i = 0; i < 8; i++) if (regs_read[i] || regs_written[i]) emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
                 emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(rte)));
-                pin_csync_pre();
                 MIR_append_insn(ctx, func_item, MIR_new_call_insn(ctx, 3, MIR_new_ref_op(ctx, proto_rte), reg_op(tfn), reg_op(cpu)));
-                pin_csync_post();
-                for (i32 i = 0; i < 8; i++) if (regs_read[i] || regs_written[i] || sh4_rpinned(static_cast<u32>(i), npin)) emit2(MIR_MOV, gpr(i), cpu_field(layout.r + static_cast<i64>(i) * 4));
+                for (i32 i = 0; i < 8; i++) if (regs_read[i] || regs_written[i]) emit2(MIR_MOV, gpr(i), cpu_field(layout.r + static_cast<i64>(i) * 4));
                 emit2(MIR_MOV, reg_op(tbit), cpu_field(layout.sr));
                 emit3(MIR_ANDS, reg_op(tbit), reg_op(tbit), int_op(1));
             }
@@ -1718,7 +1661,7 @@ struct sh4_mir {
             link->out_edge_va[1] = ext_targets[1];
         }
         MIR_append_insn(ctx, func_item, Lexit);
-        for (i32 i = 0; i < 16; i++) if (!sh4_rpinned(static_cast<u32>(i), npin) && regs_written[i]) emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
+        for (i32 i = 0; i < 16; i++) if (regs_written[i]) emit2(MIR_MOV, cpu_field(layout.r + static_cast<i64>(i) * 4), gpr(i));
         if (wrote_t) {
             emit2(MIR_MOV, reg_op(tmp2), cpu_field(layout.sr));
             emit3(MIR_ANDS, reg_op(tmp2), reg_op(tmp2), int_op(-2));

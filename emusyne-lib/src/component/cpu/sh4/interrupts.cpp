@@ -73,9 +73,6 @@ void core::raise_exception(u32 expevt, u32 vector_offset)
 #if DC_LOCKSTEP_DIAG
     if (tlb_diag) fprintf(tlb_diag, "E ev=%03x pc=%08x cyc=%llu\n", expevt, regs.PC, (unsigned long long)*tmu.master_cycles);
 #endif
-#if SH4_RPIN_AUDIT
-    if (in_native) g_rpin_audit[2]++;
-#endif
     regs.SPC = regs.PC;
     regs.SSR = regs.SR_get();
     regs.SGR = regs.R[15];

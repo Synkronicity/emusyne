@@ -14,13 +14,6 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &layout, const sh4_mir_d
     MIR_reg_t entry_arg = MIR_reg(ctx, "entry", func);
     MIR_reg_t gcpu = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
     MIR_reg_t gret = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gret", SH4_JIT_HR_RET);
-    u32 npin = regpin < sh4_rpin_max ? regpin : sh4_rpin_max;
-    MIR_reg_t pinned_regs[SH4_JIT_REGPIN_MAX + 1];
-    for (u32 i = 0; i < npin; i++) {
-        char reg_name[8];
-        snprintf(reg_name, sizeof reg_name, "gR%u", sh4_rpin_base + i);
-        pinned_regs[i] = MIR_new_global_func_reg(ctx, func, MIR_T_I64, reg_name, sh4_rpin_hr[i]);
-    }
     MIR_reg_t tmp = MIR_new_func_reg(ctx, func, MIR_T_I64, "t"), tfn = MIR_new_func_reg(ctx, func, MIR_T_I64, "tfn");
     auto new_reg = [&](const char *name) { return MIR_new_func_reg(ctx, func, MIR_T_I64, name); };
     MIR_reg_t prev_block = new_reg("cb"), next_block = new_reg("s"), pc = new_reg("pc"), off = new_reg("off"), start_off = new_reg("so"), fpscr = new_reg("fpscr"),
@@ -34,7 +27,6 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &layout, const sh4_mir_d
     auto emit3 = [&](MIR_insn_code_t insn_code, MIR_op_t dst, MIR_op_t src1, MIR_op_t src2) { append(MIR_new_insn(ctx, insn_code, dst, src1, src2)); };
     auto branch = [&](MIR_insn_code_t insn_code, MIR_label_t target, MIR_op_t lhs, MIR_op_t rhs) { append(MIR_new_insn(ctx, insn_code, MIR_new_label_op(ctx, target), lhs, rhs)); };
     emit2(MIR_MOV, reg_op(gcpu), reg_op(cpu_arg));
-    for (u32 i = 0; i < npin; i++) emit2(MIR_MOV, reg_op(pinned_regs[i]), mem_op(MIR_T_I32, layout.r + static_cast<i64>(sh4_rpin_base + i) * 4, gcpu, 0, 1));
     emit2(MIR_LADDR, reg_op(tmp), MIR_new_label_op(ctx, Lloop));
     emit2(MIR_MOV, reg_op(gret), reg_op(tmp));
     append(MIR_new_insn(ctx, MIR_JMPI, reg_op(entry_arg)));
@@ -159,13 +151,10 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &layout, const sh4_mir_d
     }
     append(Lslow);
     emit2(MIR_MOV, reg_op(tfn), int_op(reinterpret_cast<i64>(link_resolve)));
-    for (u32 i = SH4_JIT_RPIN_NCALLEE; i < npin; i++) emit2(MIR_MOV, mem_op(MIR_T_I32, layout.r + static_cast<i64>(sh4_rpin_base + i) * 4, gcpu, 0, 1), reg_op(pinned_regs[i]));
     append(MIR_new_call_insn(ctx, 4, MIR_new_ref_op(ctx, proto_link), reg_op(tfn), reg_op(tmp), reg_op(gcpu)));
-    for (u32 i = SH4_JIT_RPIN_NCALLEE; i < npin; i++) emit2(MIR_MOV, reg_op(pinned_regs[i]), mem_op(MIR_T_I32, layout.r + static_cast<i64>(sh4_rpin_base + i) * 4, gcpu, 0, 1));
     branch(MIR_BEQ, Lret, reg_op(tmp), int_op(0));
     append(MIR_new_insn(ctx, MIR_JMPI, reg_op(tmp)));
     append(Lret);
-    for (u32 i = 0; i < npin; i++) emit2(MIR_MOV, mem_op(MIR_T_I32, layout.r + static_cast<i64>(sh4_rpin_base + i) * 4, gcpu, 0, 1), reg_op(pinned_regs[i]));
     append(MIR_new_ret_insn(ctx, 0));
     MIR_finish_func(ctx);
     MIR_finish_module(ctx);
@@ -182,12 +171,6 @@ inline void *sh4_mir::build_epi_handler(const sh4_mir_layout &layout, const sh4_
     MIR_reg_t gcpu = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gcpu", SH4_JIT_HR_CPU);
     MIR_reg_t gret = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gret", SH4_JIT_HR_RET);
     MIR_reg_t gnext = MIR_new_global_func_reg(ctx, func, MIR_T_I64, "gnext", SH4_JIT_HR_NEXT);
-    u32 npin = regpin < sh4_rpin_max ? regpin : sh4_rpin_max;
-    for (u32 i = 0; i < npin; i++) {
-        char reg_name[8];
-        snprintf(reg_name, sizeof reg_name, "gR%u", sh4_rpin_base + i);
-        MIR_new_global_func_reg(ctx, func, MIR_T_I64, reg_name, sh4_rpin_hr[i]);
-    }
     auto new_reg = [&](const char *name) { return MIR_new_func_reg(ctx, func, MIR_T_I64, name); };
     MIR_reg_t tmp0 = new_reg("t0"), tmp1 = new_reg("t1"), tmp2 = new_reg("t2"), pc = new_reg("pc"), prev_block = new_reg("cb");
     auto append = [&](MIR_insn_t insn) { MIR_append_insn(ctx, func_item, insn); };

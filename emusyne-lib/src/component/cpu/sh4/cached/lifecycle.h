@@ -59,8 +59,6 @@ namespace SH4 {
         block->in_edges.clear();
     }
 
-    [[gnu::cold]] inline void core::bake_note_flush() { if (jit_bakelink == 3 && !mmu_on) jit_flush_pending.store(true, std::memory_order_relaxed); }
-
     [[gnu::cold]] inline void core::bake_requeue(sh4_block_t *block) {
         block->bake_want = 0;
         if (block->bake_requeues >= SH4_BAKE_CAP) return;
@@ -80,10 +78,6 @@ namespace SH4 {
         block->jit_hot = static_cast<u16>(jit_hot_n - 1);
         block->native_gen++;
         unlink_in_edges(block);
-        if (block->has_bakes) {
-            block->has_bakes = 0;
-            bake_note_flush();
-        }
     }
 
     [[gnu::cold]] inline void core::unlink_all_edges() {
@@ -201,17 +195,15 @@ namespace SH4 {
         if (!edge_count) return;
         for (u32 i = 0; i < edge_count; i++) if (edge_targets[i] == pc) return;
         for (u32 i = 0; i < edge_count; i++) {
-            if (jit_bakelink >= 2) {
-                u32 profiled = static_cast<u32>(block->prof_cnt[0]) + block->prof_cnt[1];
-                if (profiled < 2) {
-                    if (!mmu_on) request.want |= 1u << i;
-                    continue;
-                }
-                bool warm = false;
-                for (u32 j = 0; j < 2; j++)
-                    if (block->prof_va[j] == edge_targets[i] && block->prof_cnt[j] >= 2 && block->prof_cnt[j] * 4u >= profiled * 3u) warm = true;
-                if (!warm) continue;
+            u32 profiled = static_cast<u32>(block->prof_cnt[0]) + block->prof_cnt[1];
+            if (profiled < 2) {
+                if (!mmu_on) request.want |= 1u << i;
+                continue;
             }
+            bool warm = false;
+            for (u32 j = 0; j < 2; j++)
+                if (block->prof_va[j] == edge_targets[i] && block->prof_cnt[j] >= 2 && block->prof_cnt[j] * 4u >= profiled * 3u) warm = true;
+            if (!warm) continue;
             if (sh4_block_t *target = resolve_bake_target(edge_targets[i], slice, pc, block->start_off, offset_mask)) {
                 request.blk[i] = target;
                 request.fi[i] = target->native_fi;
@@ -311,10 +303,6 @@ namespace SH4 {
                     block->devirt = 0;
                     unlink_in_edges(block);
                     block->native_gen++;
-                    if (block->has_bakes) {
-                        block->has_bakes = 0;
-                        bake_note_flush();
-                    }
                     any = true;
                 } else if (block->valid && block->jit_state == 1 && block->rgn_n && region_overlaps(block, off, len)
                            && region_hash(block) != block->rgn_hash) {
@@ -389,10 +377,6 @@ namespace SH4 {
             block->jit_va = 0;
             unlink_in_edges(block);
             block->native_gen++;
-            if (block->has_bakes) {
-                block->has_bakes = 0;
-                bake_note_flush();
-            }
         }
         cur_block = block;
         return block;

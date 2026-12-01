@@ -108,13 +108,6 @@ struct sh4_hl_audit_t {
 inline sh4_hl_audit_t g_hl_audit;
 #endif
 
-#ifndef SH4_RPIN_AUDIT
-#define SH4_RPIN_AUDIT 0
-#endif
-#if SH4_RPIN_AUDIT
-inline u64 g_rpin_audit[4];
-#endif
-
 #ifndef SH4_REFINE_STATS
 #define SH4_REFINE_STATS 0
 #endif
