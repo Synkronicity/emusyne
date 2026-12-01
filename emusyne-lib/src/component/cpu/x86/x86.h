@@ -4228,6 +4228,10 @@ public:
     bool native_para_first_execution{}; // Both images are aligned for FXSAVE64/FXRSTOR64.
     alignas(16) u8 native_host_x87_guest[512]{};
     alignas(16) u8 native_host_x87_ambient[512]{};
+    u32 native_estimate_one[4]{0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u};
+    // Round to nearest, every exception masked, denormal inputs taken as zero, tiny results flushed to zero.
+    u32 native_estimate_mxcsr{0x9FC0};
+    u32 native_estimate_saved_mxcsr{};
     bool native_host_x87_enabled{};
     bool native_host_x87_dirty{};
     bool native_fault_x87_resume_live{};
