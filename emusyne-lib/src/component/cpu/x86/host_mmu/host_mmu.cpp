@@ -471,14 +471,21 @@ static void write_aliases_revoked(u32 page) {
     if (page < g_context_set.write_alias_possible.size()) g_context_set.write_alias_possible[page] = 0;
 }
 
-static std::vector<u8> g_write_log_protected;
-static std::vector<u64> g_write_log_written;
+struct write_log_state {
+    std::vector<u8> protected_page;
+    std::vector<u64> written;
+#if !defined(_WIN32)
+    u64 thread{};
+    std::unique_ptr<std::atomic<u64>[]> foreign;
+    std::atomic<bool> foreign_any{};
+#endif
+};
+static write_log_state g_write_log;
 static u64 g_write_log_protections{}, g_write_log_stores{};
 static bool write_log_protected_page(u32 page) {
-    return page < g_write_log_protected.size() && g_write_log_protected[page];
+    return page < g_write_log.protected_page.size() && g_write_log.protected_page[page];
 }
 #if !defined(_WIN32)
-static u64 g_write_log_thread{};
 static u64 this_thread_id() {
     const pthread_t self = pthread_self();
     u64 id{};
@@ -486,18 +493,16 @@ static u64 this_thread_id() {
     return id;
 }
 
-static std::unique_ptr<std::atomic<u64>[]> g_write_log_foreign;
-static std::atomic<bool> g_write_log_foreign_any{};
 static bool foreign_protected_store(u32 page) {
-    if (!g_backing.host_ram || !g_write_log_thread || !g_write_log_foreign || page >= g_write_log_protected.size() ||
-        this_thread_id() == g_write_log_thread || (g_tables.cached_table_refs && g_tables.cached_table_refs[page]) ||
+    if (!g_backing.host_ram || !g_write_log.thread || !g_write_log.foreign || page >= g_write_log.protected_page.size() ||
+        this_thread_id() == g_write_log.thread || (g_tables.cached_table_refs && g_tables.cached_table_refs[page]) ||
         (g_fetch_a.page && g_fetch_a.page[page]))
         return false;
     if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE) != 0)
         return false;
-    g_write_log_foreign[page >> 6].fetch_or(u64{1} << (page & 63), std::memory_order_release);
-    g_write_log_foreign_any.store(true, std::memory_order_release);
+    g_write_log.foreign[page >> 6].fetch_or(u64{1} << (page & 63), std::memory_order_release);
+    g_write_log.foreign_any.store(true, std::memory_order_release);
     static std::atomic<bool> said{};
     if (!said.exchange(true))
         std::fprintf(stderr, "[pc-hostmmu] a store from another thread reached RAM page %05x, which the RAM write "
@@ -507,8 +512,8 @@ static bool foreign_protected_store(u32 page) {
 }
 #endif
 static void write_log_store(u32 page, bool open_primary) {
-    g_write_log_protected[page] = 0;
-    g_write_log_written[page >> 6] |= u64{1} << (page & 63);
+    g_write_log.protected_page[page] = 0;
+    g_write_log.written[page >> 6] |= u64{1} << (page & 63);
     g_write_log_stores++;
     if (open_primary && !(g_tables.cached_table_refs && g_tables.cached_table_refs[page]) &&
         !(g_fetch_a.page && g_fetch_a.page[page]))
@@ -1208,9 +1213,9 @@ bool track_page_table(u32 physical_page) {
 }
 
 bool write_log_reprotect(const u64 *bits, size_t pages) {
-    if (!g_backing.ram || pages > g_write_log_protected.size()) return false;
+    if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
 #if !defined(_WIN32)
-    g_write_log_thread = this_thread_id();
+    g_write_log.thread = this_thread_id();
 #endif
     // Neighbouring pages are protected with one call: each call over a lone page splits RAM's
     // mapping in the kernel.
@@ -1221,7 +1226,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
                            PROT_READ) != 0)
             return false;
         for (u32 page = run; page < run + run_pages; ++page) {
-            g_write_log_protected[page] = 1;
+            g_write_log.protected_page[page] = 1;
             revoke_write_aliases(page);
             g_write_log_protections++;
         }
@@ -1232,19 +1237,19 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
         for (u64 left = bits[w]; left; left &= left - 1) {
             const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
             if (page >= pages) break;
-            if (!g_write_log_protected[page]) {
+            if (!g_write_log.protected_page[page]) {
                 if (run_pages && run + run_pages != page && !protect_run()) return false;
                 if (!run_pages) run = page;
                 run_pages++;
             }
-            g_write_log_written[page >> 6] &= ~(u64{1} << (page & 63));
+            g_write_log.written[page >> 6] &= ~(u64{1} << (page & 63));
         }
     return protect_run();
 }
 
 bool write_log_fetch(u64 *bits, size_t pages) {
-    if (!g_backing.ram || pages > g_write_log_protected.size()) return false;
-    std::copy_n(g_write_log_written.begin(), (pages + 63) / 64, bits);
+    if (!g_backing.ram || pages > g_write_log.protected_page.size()) return false;
+    std::copy_n(g_write_log.written.begin(), (pages + 63) / 64, bits);
     return true;
 }
 
@@ -1254,12 +1259,12 @@ u8 *host_view() { return g_backing.host_ram; }
 
 bool write_log_take_foreign() {
 #if !defined(_WIN32)
-    if (!g_write_log_foreign || !g_write_log_foreign_any.exchange(false, std::memory_order_acq_rel)) return false;
-    for (size_t w = 0; w < g_write_log_written.size(); ++w)
-        for (u64 left = g_write_log_foreign[w].exchange(0, std::memory_order_acq_rel); left; left &= left - 1) {
+    if (!g_write_log.foreign || !g_write_log.foreign_any.exchange(false, std::memory_order_acq_rel)) return false;
+    for (size_t w = 0; w < g_write_log.written.size(); ++w)
+        for (u64 left = g_write_log.foreign[w].exchange(0, std::memory_order_acq_rel); left; left &= left - 1) {
             const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
-            g_write_log_protected[page] = 0;
-            g_write_log_written[w] |= u64{1} << (page & 63);
+            g_write_log.protected_page[page] = 0;
+            g_write_log.written[w] |= u64{1} << (page & 63);
         }
     return true;
 #else

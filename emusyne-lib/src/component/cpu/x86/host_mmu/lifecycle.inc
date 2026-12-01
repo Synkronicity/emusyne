@@ -215,15 +215,15 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_fetch_a.dependents.clear();
     g_fetch_a.dependents.resize(ram_size >> 12);
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
-    g_write_log_protected.assign(ram_size >> 12, 0);
-    g_write_log_written.assign(((ram_size >> 12) + 63) / 64, 0);
+    g_write_log.protected_page.assign(ram_size >> 12, 0);
+    g_write_log.written.assign(((ram_size >> 12) + 63) / 64, 0);
 #if !defined(_WIN32)
     if (g_backing.host_ram) {
-        g_write_log_foreign = std::make_unique<std::atomic<u64>[]>(g_write_log_written.size());
-        for (size_t w = 0; w < g_write_log_written.size(); ++w) g_write_log_foreign[w].store(0, std::memory_order_relaxed);
+        g_write_log.foreign = std::make_unique<std::atomic<u64>[]>(g_write_log.written.size());
+        for (size_t w = 0; w < g_write_log.written.size(); ++w) g_write_log.foreign[w].store(0, std::memory_order_relaxed);
     }
-    g_write_log_foreign_any.store(false);
-    g_write_log_thread = 0;
+    g_write_log.foreign_any.store(false);
+    g_write_log.thread = 0;
 #endif
     g_dispatch_physical = g_host_dispatch ? static_cast<u8 *>(dispatch_physical) : nullptr;
     g_dispatch_fallback_page =
@@ -555,12 +555,12 @@ void teardown() {
     free(g_tables.cached_table_refs);
     free(g_fetch_a.page);
     g_context_set.write_alias_possible.clear();
-    g_write_log_protected.clear();
-    g_write_log_written.clear();
+    g_write_log.protected_page.clear();
+    g_write_log.written.clear();
 #if !defined(_WIN32)
-    g_write_log_foreign.reset();
-    g_write_log_foreign_any.store(false);
-    g_write_log_thread = 0;
+    g_write_log.foreign.reset();
+    g_write_log.foreign_any.store(false);
+    g_write_log.thread = 0;
 #endif
     g_fetch_a.dependents.clear();
     close_backing(g_backing.ram_fd);
