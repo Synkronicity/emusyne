@@ -63,6 +63,9 @@ struct title_quirks {
     // draws wrote when something reads it (NVxx core::zeta_stores). A CPU read of a zeta waits for the GPU, and some
     // titles make one a frame (ESPN NBA 2K5): only the titles that need it.
     bool zeta_stores{};
+    // Above 1x, a clip's edges sampled as at 1x, as under Accurate rendering: Blinx 2's movie, 640x480 of picture in
+    // a 1024x512 buffer, otherwise bleeds a line in down the right and along the bottom from memory it never shows.
+    bool exact_edges{};
 };
 title_quirks quirks_of(u32 title_id);
 }

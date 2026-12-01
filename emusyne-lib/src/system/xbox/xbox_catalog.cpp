@@ -134,6 +134,9 @@ CT_OPTION_CHOICES(scaling_choices,
     CT_CHOICE("sharp_bilinear", "Sharp bilinear", 0),
     CT_CHOICE("bilinear", "Bilinear", 1),
     CT_CHOICE("nearest", "Nearest neighbour", 2));
+CT_OPTION_CHOICES(rendering_choices,
+    CT_CHOICE("fast", "Fast", 0),
+    CT_CHOICE("accurate", "Accurate", 1));
 CT_OPTION_CHOICES(ssaa_choices,
     CT_CHOICE("off", "Off", 1),
     CT_CHOICE("2x2", "4x (2x2)", 2),
@@ -267,11 +270,13 @@ CT_OPTIONS(options,
                        "16 times the GPU work. With the render scale, up to 16x the Xbox's resolution "
                        "across, as far as the GPU's largest image holds the game's targets: 8x with "
                        "16x supersampling draws as 8x with 4x.")),
-    CT_FRONTEND_OPTION_BOOL("precise_shader_math", "Precise shader math", 0, CT_OPTION_NOT_RECORDED,
+    CT_FRONTEND_OPTION_CHOICE("rendering", "Rendering", 0, rendering_choices, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
-        CT_OPTION_HELP("Exact shader arithmetic, so effects drawn in several passes (glows, "
-                       "blurs) keep their colours. About 10% more GPU time. Applies when "
-                       "Emusyne next starts.")),
+        CT_OPTION_HELP("Fast: the GPU's quicker arithmetic. Accurate: exact shader arithmetic, so "
+                       "effects drawn in several passes (glows, blurs) keep their colours, and above 1x "
+                       "the edges of what a game draws sampled as at 1x, so no line of stray colour "
+                       "along them. About 10% more GPU time. Blinx 2 gets the edges under Fast too. "
+                       "Applies when Emusyne next starts.")),
     CT_FRONTEND_OPTION_BOOL("gpu_vertex_copies", "Vertex copies on the GPU", 0, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
         CT_OPTION_HELP("Vertices a game has not changed since an earlier frame stay on the GPU, which "

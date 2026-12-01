@@ -1004,6 +1004,15 @@ static i32 mode_option_value(AppSettings &settings, jsm::systems system, const c
     return XBOX::render_scale_option_known(chosen) ? chosen : 0;
 }
 
+// The Xbox's "Rendering" (xbox_catalog.cpp: 0 Fast, 1 Accurate), with what an earlier setting implies.
+[[maybe_unused]] static bool xbox_accurate_rendering(AppSettings &settings)
+{
+    const char *core_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
+    return settings.get_core_option(core_key, "rendering",
+        implied_option_default(settings, core_key, jsm::systems::XBOX, "rendering",
+                               core_option_default(jsm::systems::XBOX, "rendering"))) != 0;
+}
+
 // The Xbox's "Scaling" (xbox_catalog.cpp: 0 Sharp bilinear, 1 Bilinear, 2 Nearest neighbour). Before the option, a
 // saved Nearest Neighbor setting chose between the last two.
 [[maybe_unused]] static i32 xbox_scaling(AppSettings &settings)
@@ -4151,10 +4160,12 @@ void imgui_emusyne_app::gui_mt_start()
         if (xbox_host_renderer && (xbox_host_renderer_core != fsys->sys || !draws)) retire_xbox_host_renderer();
         if (!xbox_host_renderer && draws) xbox_host_renderer = new NVxx_host_renderer();
         xbox_host_renderer_core = draws ? fsys->sys : nullptr;
-        // "Precise shader math", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first
-        // set up.
+        // "Rendering", "Vertex copies on the GPU", and the headset's two eyes, as the renderer is first set up.
+        // Accurate is precise math and edges sampled as at 1x; the disc's title may ask for the edges under Fast.
         if (draws) {
-            xbox_host_renderer->precise_math = mode_option_value(settings, jsm::systems::XBOX, "precise_shader_math") != 0;
+            xbox_host_renderer->precise_math = xbox_accurate_rendering(settings);
+            xbox_host_renderer->exact_edges = xbox_host_renderer->precise_math ||
+                XBOX::quirks_of(static_cast<XBOX::core *>(fsys->sys)->disc_title).exact_edges;
             xbox_host_renderer->gpu_vertex_copies = mode_option_value(settings, jsm::systems::XBOX, "gpu_vertex_copies") != 0;
             xbox_host_renderer->stereo = g_xr_mode;
         }

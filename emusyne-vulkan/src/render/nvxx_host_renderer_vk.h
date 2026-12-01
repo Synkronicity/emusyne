@@ -70,6 +70,8 @@ struct NVxx_host_renderer {
     std::atomic<bool> time_gpu{false};
     std::atomic<u64> vblanks{}, vblanks_behind{};
     bool precise_math{};
+    // Above 1x, a clip's edges sampled as at 1x (NVxx_renderer::set_exact_edges).
+    bool exact_edges{};
     // "Vertex copies on the GPU": vertex runs the CPU leaves alone stay in the renderer's ring.
     std::atomic<bool> gpu_vertex_copies{false};
     bool stereo{};
