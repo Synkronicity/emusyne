@@ -24,6 +24,8 @@ add_library(emusyne-el1-runtime STATIC
 target_compile_features(emusyne-el1-runtime PUBLIC cxx_std_23)
 target_include_directories(emusyne-el1-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/resident
     ${CMAKE_CURRENT_SOURCE_DIR}/hvf ${CMAKE_CURRENT_SOURCE_DIR}/boards)
+# helpers/test_env.h and the emusyne_build_config.h it reads, for the test-only switches.
+target_include_directories(emusyne-el1-runtime PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
 target_include_directories(emusyne-el1-runtime SYSTEM PRIVATE
     ${CMAKE_SOURCE_DIR}/emusyne-lib/vendor/mimalloc/include
     ${CMAKE_SOURCE_DIR}/emusyne-lib/src/vendor/mir)
@@ -215,7 +217,7 @@ int main() {
             whp/whp_runtime.cpp whp/whp_profile_stack.cpp whp/whp_stage1.cpp whp/whp_entry.S whp/whp_environment.cpp whp/whp_crt_thread.cpp whp/whp_stdio.cpp whp/whp_time.cpp whp/whp_sync.cpp whp/whp_crt_lifetime.cpp)
         target_compile_features(emusyne-whp-runtime PUBLIC cxx_std_23)
         target_include_directories(emusyne-whp-runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/whp")
-        target_include_directories(emusyne-whp-runtime PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+        target_include_directories(emusyne-whp-runtime PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
         if(_whp_include)
             target_compile_options(emusyne-whp-runtime PRIVATE "SHELL:-idirafter \"${_whp_include}\"")
         endif()
@@ -283,6 +285,7 @@ int main() {
         target_link_libraries(whp-runtime-smoke PRIVATE emusyne-whp-runtime)
         add_executable(whp-stage1-smoke EXCLUDE_FROM_ALL whp/whp_stage1_smoke.cpp)
         target_link_libraries(whp-stage1-smoke PRIVATE emusyne-whp-runtime)
+        target_include_directories(whp-stage1-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src ${EMUSYNE_GENERATED_DIR})
         add_executable(whp-pc-alias-smoke EXCLUDE_FROM_ALL whp/whp_pc_alias_smoke.cpp)
         target_link_libraries(whp-pc-alias-smoke PRIVATE emusyne-pc-whp)
         target_include_directories(whp-pc-alias-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)

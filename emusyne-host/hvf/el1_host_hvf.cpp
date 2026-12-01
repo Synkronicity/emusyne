@@ -28,6 +28,7 @@
 #include <atomic>
 #include <pthread.h>
 #include "el1_pc_profile.h"
+#include "helpers/test_env.h"
 
 namespace el1 {
 
@@ -344,7 +345,7 @@ void invalidate_linear_memory(uint32_t linear) {
 
 static inline void commpage_refresh() {
     static const bool freeze = [] {
-        const char *v = getenv("EL1_COMMPAGE_FREEZE");
+        const char *v = test_env("EL1_COMMPAGE_FREEZE");
         return v && strtoull(v, nullptr, 10) != 0;
     }();
     if (!freeze && commpage_copy) memcpy(commpage_copy, reinterpret_cast<const void *>(EL1_COMMPAGE), 4096);
@@ -728,7 +729,7 @@ int enter(int (*fn)(void *), void *arg) {
                 return -1;
             }
         }
-        if (const char *preflight = std::getenv("EL1_PREFLIGHT_ONLY");
+        if (const char *preflight = test_env("EL1_PREFLIGHT_ONLY");
             preflight && !std::strcmp(preflight, "1")) {
             std::fprintf(stderr, "[el1-audit] preflight complete: no hv_vm_create or hv_vcpu_run executed\n");
 #ifdef EL1_MAPPING_JOURNAL_DIAGNOSTICS
@@ -833,7 +834,7 @@ int enter(int (*fn)(void *), void *arg) {
         el1_mair = 0xFF;
         void *stack_hint = nullptr;
         int stack_flags = MAP_ANON | MAP_PRIVATE;
-        if (const char *v = getenv("EL1_STACK_ADDR")) {
+        if (const char *v = test_env("EL1_STACK_ADDR")) {
             stack_hint = reinterpret_cast<void *>(strtoull(v, nullptr, 16));
             stack_flags |= MAP_FIXED;
         }
@@ -882,7 +883,7 @@ int enter(int (*fn)(void *), void *arg) {
 
     pc_profile::frame_scope profile_frame(vcpu, payload_returns);
     static const uint64_t stress_us = [] {
-        const char *v = getenv("EL1_EXIT_STRESS");
+        const char *v = test_env("EL1_EXIT_STRESS");
         return v ? strtoull(v, nullptr, 10) : 0ull;
     }();
     if (stress_us > 1000000) {
@@ -902,7 +903,7 @@ int enter(int (*fn)(void *), void *arg) {
         });
     }
     static const bool restore_simd = [] {
-        const char *v = getenv("EL1_RESTORE_SIMD");
+        const char *v = test_env("EL1_RESTORE_SIMD");
         return v && strtoull(v, nullptr, 10) != 0;
     }();
     el1_payload = fn;

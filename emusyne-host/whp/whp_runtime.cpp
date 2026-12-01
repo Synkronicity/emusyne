@@ -8,6 +8,7 @@
 #include "whp_stage1.h"
 #include "whp_profile_stack.h"
 #include "helpers/console_diagnostics.h"
+#include "helpers/test_env.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -381,7 +382,7 @@ bool calibrate_counter() {
     const uint64_t after = __rdtsc();
     dynamic.offset = static_cast<int64_t>(value.Reg64 - (before / 2 + after / 2));
     uint64_t grace_us = 20;
-    if (const char *value = std::getenv("WHP_DYNAMIC_GRACE_US")) grace_us = std::strtoull(value, nullptr, 10);
+    if (const char *value = test_env("WHP_DYNAMIC_GRACE_US")) grace_us = std::strtoull(value, nullptr, 10);
     dynamic.grace = dynamic.hz * grace_us / 1'000'000;
     if (console_diagnostics)
         std::fprintf(stderr, "[whp-hybrid] counter=TSC %.6f MHz offset=%lld wait=%s grace=%llu us\n",
@@ -1127,7 +1128,7 @@ bool attach_current_thread() {
 bool initialize() {
     if (state.initialized) return true;
     if (vm_generation) forget_vm();
-    if (const char *value = std::getenv("WHP_LARGE_BACKING")) state.large_backing = std::strcmp(value, "0") != 0;
+    if (const char *value = test_env("WHP_LARGE_BACKING")) state.large_backing = std::strcmp(value, "0") != 0;
     if (console_diagnostics)
         std::fprintf(stderr, "[whp] large stable-backing leaves=%s; guest aliases remain 4 KiB\n",
                      state.large_backing ? "on" : "off");

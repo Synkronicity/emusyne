@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "whp_runtime.h"
 #include "whp_stage1.h"
+#include "helpers/test_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -289,7 +290,7 @@ int main() {
     void *large_allocation=VirtualAlloc(nullptr,3*large_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     if(!large_allocation) {VirtualFree(s,0,MEM_RELEASE);return 1;}
     s->large_first=reinterpret_cast<uint64_t *>((reinterpret_cast<uintptr_t>(large_allocation)+large_bytes-1)&~uintptr_t{large_bytes-1});
-    s->expect_large=!std::getenv("WHP_LARGE_BACKING") || std::strcmp(std::getenv("WHP_LARGE_BACKING"),"0")!=0;
+    s->expect_large=!test_env("WHP_LARGE_BACKING") || std::strcmp(test_env("WHP_LARGE_BACKING"),"0")!=0;
     for(size_t i=0;i<2*large_bytes/page;++i)s->large_first[i*page/8]=0x5000+i;
     const bool ready = whp::initialize() && whp::add_memory(s, sizeof(shared), true) &&
                        whp::add_memory(large_allocation,3*large_bytes,true) &&
