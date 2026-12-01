@@ -69,14 +69,14 @@ layout(push_constant) uniform Push {
     vec2 surface_size;
     uint state_index;
     float depth_scale;
-    uint vertex_base, element_base;
+    uint vertex_base;
     float depth_bias, clip_min, clip_max, depth_factor;
     uint flags;
     float point_size, line_width;
     uint target_key;
 #ifdef NVXX_W_PLANE
     float eye_shift, convergence; // the vertex stage's
-    layout(offset = 72) vec2 viewport_size; // past the vertex stage's depth_rcp
+    layout(offset = 64) vec2 viewport_size; // past the vertex stage's depth_rcp
 #endif
     layout(offset = 80) vec4 edges; // above 1x, the clip's edges (texture_stage)
     float edge_half; // and half a sample at 1x

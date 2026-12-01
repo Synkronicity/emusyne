@@ -14,7 +14,8 @@ struct memory {
 // controller is operational: the frame's interrupt (periodic) list, then the control and bulk
 // lists, retiring general TDs to the done queue that goes to the HCCA at frame boundaries. The
 // control and bulk lists also run when software rings their doorbells mid-frame, as hardware
-// takes them up within the frame. Isochronous EDs are skipped.
+// takes them up within the frame. Isochronous EDs, after the interrupt EDs in the periodic list, move one
+// packet a frame while HcControl's IE is set.
 struct core {
     static constexpr u32 scheduling_overrun = 1, writeback_done_head = 2, start_of_frame = 4,
         unrecoverable_error = 0x10, frame_number_overflow = 0x20, root_hub_status_change = 0x40,
@@ -56,6 +57,7 @@ private:
     enum class list : u8 { periodic, control, bulk };
     bool process_list(const memory &m, u32 ed, list kind, u32 &budget);
     outcome service_td(const memory &m, u32 ed_address, u32 (&ed)[4]);
+    bool service_isochronous_td(const memory &m, u32 ed_address, u32 (&ed)[4]);
     device *find(u8 address) const;
     void write_done_queue(const memory &m);
     void port_write(port &p, u32 value);

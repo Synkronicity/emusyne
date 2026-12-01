@@ -12,7 +12,6 @@
 #include "helpers/int.h"
 #include "helpers/dc_diag.h"
 #include "helpers/scheduler.h"
-#include "ta_async.h"
 #include "types.h"
 
 #include "../dreamcast.h"
@@ -72,30 +71,12 @@ struct core {
     }
 #endif
 
-    ta_async ta_q;
-    bool ta_async_on{};
 #if DC_TA_PROF || DC_RENDLOG
     u64 dbg_ta_fifo_ns{}, dbg_ta_drain_ns{}, dbg_ta_bursts{}, dbg_ta_dmas{};
     u64 dbg_ta_sq_bursts{}, dbg_ta_wr_bursts{};
     u64 dbg_ta_tsc{};
 #endif
-    u32 ta_sq_pub_ctr{};
-    u8 ta_stage[32]{};
-    u32 ta_stage_idx{};
     void ta_process_burst(const u8 *data);
-    void ta_async_submit(const u8 *burst32);
-    void set_ta_async(bool on);
-
-    struct {
-        u32 bursts_left{};
-        u32 list_type = HPL_none;
-        bool first_gp = true;
-        bool sprite{}; // a sprite (para_type 5) -> 64B vertices
-        u8 glob_lo8{};
-    } ta_prod;
-    void ta_producer_step(const u8 *burst32);
-    u32 ta_prod_cmd_len(PCW cmd);
-    void ta_prod_reset();
     interruptmasks ta_list_irq(u32 list_type);
 
     void soft_reset();

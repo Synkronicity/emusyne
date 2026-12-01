@@ -38,7 +38,6 @@ layout(push_constant) uniform Push {
     uint state_index;
     float depth_scale;
     uint vertex_base;
-    uint element_base; // TEMP experiment: the draw's first element record, or ~0
     float depth_bias, clip_min, clip_max, depth_factor;
     uint flags;
     float point_size, line_width;
@@ -46,21 +45,18 @@ layout(push_constant) uniform Push {
     uint target_key;
     float eye_shift, convergence;
 #endif
-    layout(offset = 64) float depth_rcp; // 1 / depth_scale, rounded once
+    layout(offset = 60) float depth_rcp; // 1 / depth_scale, rounded once
 } pc;
 
 layout(set=1,binding=6) readonly buffer Transformed { vec4 transformed[]; };
-layout(set=1,binding=7) readonly buffer ElementRecords { uint element_records[]; };
-layout(set=1,binding=8) readonly buffer LineSegments { uvec2 segments[]; };
+layout(set=1,binding=7) readonly buffer LineSegments { uvec2 segments[]; };
 
 void main() {
     const bool widened = (pc.flags & 64u) != 0u;
     const uint corner = uint(gl_VertexIndex) % 6u;
     const uvec2 segment = widened ? segments[uint(gl_VertexIndex) / 6u] : uvec2(0u);
     const bool far_end = corner == 2u || corner == 4u || corner == 5u;
-    const uint record = widened ? (far_end ? segment.y : segment.x)
-                      : pc.element_base == 0xffffffffu ? uint(gl_VertexIndex)
-                      : element_records[pc.element_base + uint(gl_VertexIndex)];
+    const uint record = widened ? (far_end ? segment.y : segment.x) : uint(gl_VertexIndex);
     const uint at = (pc.vertex_base + record) * 9u;
     // Kelvin positions are in surface pixels (x, y) and depth units (z), divided; w restores the
     // clip-space position so the interpolation stays perspective-correct.
@@ -126,20 +122,29 @@ void main() {
     if (units > pc.depth_scale && units <= pc.depth_scale + 1.0) z = 1.0;
     else if (units < 0.0 && units >= -1.0) z = 0.0;
     float side = w < 0.0 ? -1.0 : 1.0;
-    // A strip vertex behind the eye whose every triangle has no area in the surface (two of its corners on one
-    // place: Counter-Terrorist Special Forces joins its text and HUD strips so, w -2^127 beside +inf) shows
-    // nothing either way. Clipped with its own sign, its edge to such a corner would cross w = 0 at the
-    // clip-space origin, a point some GPUs draw out to the screen's edge: it is drawn with w's sign positive.
-    // Only such a vertex reads its neighbours.
+    // A strip vertex behind the eye on the place of a corner in front of it, whose every triangle has no area in
+    // the surface (two of its corners on one place: Counter-Terrorist Special Forces joins its text and HUD
+    // strips so, w -2^127 beside +inf) shows nothing either way. Clipped with its own sign, its edge to that
+    // corner would cross w = 0 at the clip-space origin, a point some GPUs draw out to the screen's edge: it is
+    // drawn with w's sign positive, as that corner is. A join wholly behind the eye keeps its sign, as its twin
+    // does. Only such a vertex reads its neighbours.
     if (side < 0.0 && (pc.flags & 131072u) != 0u) {
         const uint here = pc.vertex_base + record, end = uint(transformed.length()) / 9u;
         if (here >= 2u && here + 2u < end) {
             vec2 g[5];
-            for (uint k = 0u; k < 5u; ++k) g[k] = trunc(transformed[(here - 2u + k) * 9u].xy * 16.0);
+            float gw[5];
+            for (uint k = 0u; k < 5u; ++k) {
+                const vec4 q = transformed[(here - 2u + k) * 9u];
+                g[k] = trunc(q.xy * 16.0);
+                gw[k] = q.w;
+            }
             const bool first = g[0] == g[1] || g[0] == g[2] || g[1] == g[2];
             const bool middle = g[1] == g[2] || g[1] == g[3] || g[2] == g[3];
             const bool last = g[2] == g[3] || g[2] == g[4] || g[3] == g[4];
-            if (first && middle && last) side = 1.0;
+            bool ahead = false;
+            for (uint k = 0u; k < 5u; ++k)
+                ahead = ahead || (k != 2u && g[k] == g[2] && !(gw[k] < -1e-20));
+            if (first && middle && last && ahead) side = 1.0;
         }
     }
     gl_Position = vec4(ndc, z, 1.0) * side;

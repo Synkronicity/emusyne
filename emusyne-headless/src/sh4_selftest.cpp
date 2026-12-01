@@ -271,7 +271,6 @@ int mir_selftest(DREAMCAST::core *dc) {
     jit.dbg = 1;
 #endif
     SH4::wire_mir_trampolines(&jit); // the library's call-outs and FSCA table, as the core's translators have them
-    jit.mark_dirty = nullptr; // selftest compares RAM directly (its layout has no page_ver)
     jit.ram_ptr = cpu.ram_base; // for baked PC-relative literal pointers
     const SH4::sh4_mir_layout L{
         .r = reinterpret_cast<char *>(&cpu.regs.R[0]) - reinterpret_cast<char *>(&cpu),

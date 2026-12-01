@@ -72,15 +72,17 @@ struct board_port : coherence::board {
     void (*fence_work_end)(void *, u64 token){};
 };
 
-// TEMP XBOX_LONG_JOB_MS (pusher.cpp): the pull job's words this run, by class << 16 | method.
+#if defined(XBOX_DIAG)
+// XBOX_LONG_JOB_MS (puller.cpp): the pull job's words this run, by class << 16 | method.
 struct job_method_row { u32 key; u64 words, runs; };
 extern job_method_row job_methods[256];
 extern bool job_methods_on;
-// TEMP XBOX_LONG_JOB_MS: the pull job's waits on the renderer: 0 a batch drawn (complete_through), 1 pages stored
+// XBOX_LONG_JOB_MS: the pull job's waits on the renderer: 0 a batch drawn (complete_through), 1 pages stored
 // (settle_memory), 2 a look asked for (renderer_wait).
 struct job_wait_row { u64 ns, n; };
 extern job_wait_row job_waits[4];
 u64 job_wait_now();
+#endif
 
 struct core {
     core(const chip &model, u32 installed_ram) : model(model), memory_size(installed_ram) {}
@@ -107,20 +109,20 @@ struct core {
     static constexpr u32 words_at_once = 512;
     // TEMP: the pull a flip counter's advance releases waits for the CPU to go idle, or for its due time.
     bool defer_flip_pull{}, pull_deferred{};
-    // TEMP XBOX_PULL_JOB: this thread runs the deferred pull as a job, with the CPU running: it takes the
+    // The pull job (XBOX_PULL_JOB): this thread runs the pull, with the CPU running: it takes the
     // methods that only change PGRAPH's state or record draws (pull_job_takes) and stops at the first other,
     // the word unread, for the CPU's thread to go on from.
     static thread_local bool on_pull_job;
     std::atomic<bool> pull_job_running{};
     std::atomic<bool> pull_job_stop{};
-    // TEMP tripwire: GPU state another thread is using.
+    // Tripwire: GPU state another thread is using.
     void pull_job_tripwire(const char *what) const;
     std::array<u64, 16> pull_job_stops{};
     [[nodiscard]] bool pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted = true);
     u32 pull_job_mode{};
     bool pull_stop_for_job{};
     bool pull_wants_job{};
-    // TEMP: a GET read or a PUT needs the lap guard (guard_ring_lap) only with a fence within the writer's reach.
+    // A GET read or a PUT needs the lap guard (guard_ring_lap) only with a fence within the writer's reach.
     // The oldest fence when a job is posted stays the oldest as it runs (only the CPU's thread retires them), and
     // fences further on lie further away: with none yet, one the job defers lies no earlier than where it starts.
     // Reports are in no ring: nothing patches them.
@@ -271,7 +273,8 @@ struct core {
     void flush_render_commands() {
         pull_job_tripwire("flush_render_commands");
         if (host.renderer.flush && !host.render_commands.empty()) {
-            // TEMP census: who hands over, and how long it takes them
+#if defined(XBOX_DIAG)
+            // census: who hands over, and how long it takes them
             const u64 began = port.fence_work_begin ? port.fence_work_begin(port.context) : 0;
             host.renderer.flush(host.renderer.context);
             const u64 ended = began ? port.fence_work_begin(port.context) : 0;
@@ -279,9 +282,14 @@ struct core {
                 flush_ticks[on_pull_job] += ended - began;
                 ++flush_calls[on_pull_job];
             }
+#else
+            host.renderer.flush(host.renderer.context);
+#endif
         }
     }
-    u64 flush_ticks[2]{}, flush_calls[2]{}; // TEMP: CPU's thread, job
+#if defined(XBOX_DIAG)
+    u64 flush_ticks[2]{}, flush_calls[2]{}; // CPU's thread, job
+#endif
     void publish_pending() {
         if (pulling) {
             publish_due = true;
@@ -323,12 +331,16 @@ struct core {
     u64 renderer_wake_job{};
     void settle_memory(u32 begin, u32 end) const {
         if (begin < host.store_end && end > host.store_begin && host.renderer.settle && stores_pending(begin, end)) {
-            const u64 t0 = on_pull_job ? job_wait_now() : 0; // TEMP
+#if defined(XBOX_DIAG)
+            const u64 t0 = on_pull_job ? job_wait_now() : 0;
+#endif
             host.renderer.settle(host.renderer.context, begin, end);
+#if defined(XBOX_DIAG)
             if (t0) {
                 job_waits[1].ns += job_wait_now() - t0;
                 job_waits[1].n++;
             }
+#endif
         }
     }
     // fault: the CPU's page fault on a read, which its bus access follows while the page is still pending.
@@ -565,7 +577,7 @@ private:
     void push_ring_back(u32 at);
     void note_push_jump(u32 from, u32 to);
     void guard_ring_lap(u32 put, bool written);
-    void guard_ring_lap(u32 put, bool written, u32 last); // TEMP: last, a PUT a job's run has passed
+    void guard_ring_lap(u32 put, bool written, u32 last); // last: a PUT a job's run has passed
     [[nodiscard]] bool renderer_may_hold(u32 subchannel, u32 method) const {
         if (method == 0x50) return true;
         if (method < 0x100) return false;
@@ -625,7 +637,7 @@ private:
         core &card;
         u64 token{};
         explicit fence_work(core &c) : card(c) {
-            card.pull_job_fence_tripwire(); // TEMP
+            card.pull_job_fence_tripwire();
             if (!card.fence_work_depth++ && card.port.fence_work_begin) token = card.port.fence_work_begin(card.port.context);
         }
 

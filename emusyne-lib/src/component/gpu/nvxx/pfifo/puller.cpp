@@ -157,7 +157,7 @@ void core::pull_job_tripwire(const char *what) const {
     std::abort();
 }
 
-// TEMP: a report the job records as it does a draw: under honest fences (uncapped) it joins the completions, and
+// A report the job records as it does a draw: under honest fences (uncapped) it joins the completions, and
 // the look that writes it is the CPU's. Halo and Fable put a visibility test around nearly every draw. Without
 // honest fences a report's path may wait: it goes through the CPU's thread.
 bool core::pull_job_report_fits(u32 method, u32 word) const {
@@ -165,23 +165,7 @@ bool core::pull_job_report_fits(u32 method, u32 word) const {
     return method == 0x17c8 ? word == 1 : (word >> 24) == 1;
 }
 
-// TEMP: the 2D stops by class and method (why 4), for which 2D work a game hands back.
-namespace {
-struct stop2d_census_t {
-    std::array<u64, 1u << 16> n{};
-    ~stop2d_census_t() {
-        std::vector<std::pair<u64, u32>> rows;
-        for (u32 i = 0; i < n.size(); ++i) if (n[i]) rows.push_back({n[i], i});
-        if (rows.empty()) return;
-        std::sort(rows.rbegin(), rows.rend());
-        std::fprintf(stderr, "[pull-job] 2D stops by class:method:");
-        for (size_t i = 0; i < rows.size() && i < 16; ++i) std::fprintf(stderr, " %03x:%04x %llu", rows[i].second >> 11 << 0, (rows[i].second & 0x7ff) << 2, static_cast<unsigned long long>(rows[i].first));
-        std::fprintf(stderr, "\n");
-    }
-} stop2d_census;
-}
-
-// TEMP: what a job off the CPU's thread may do. Stops are counted by reason.
+// What a job off the CPU's thread may do. Stops are counted by reason.
 bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
     const auto &cache = pfifo.cache;
     const u32 shift = (subchannel & 7) * 4, cls = pgraph.context_cache[subchannel & 7][0] & 0xfff;
@@ -202,7 +186,6 @@ bool core::pull_job_takes(u32 subchannel, u32 method, u32 word, bool counted) {
         default: break;
     }
     if (!why) return true;
-    if (counted && why == 4) ++stop2d_census.n[((cls & 0x1f) << 11) | ((method >> 2) & 0x7ff)]; // TEMP (class's low 5 bits)
     if (counted) ++pull_job_stops[why];
     return false;
 }
@@ -263,13 +246,17 @@ bool core::renderer_holds(u32 subchannel, u32 method) {
         return false;
     }
     holding_for_renderer = true;
-    if (port.renderer_wait) { // TEMP timing
+    if (port.renderer_wait) {
+#if defined(XBOX_DIAG)
         const u64 t0 = on_pull_job ? job_wait_now() : 0;
+#endif
         port.renderer_wait(port.context);
+#if defined(XBOX_DIAG)
         if (t0) {
             job_waits[2].ns += job_wait_now() - t0;
             job_waits[2].n++;
         }
+#endif
     }
     return true;
 }
@@ -292,7 +279,8 @@ bool core::pull_continues(u32 instance) const {
            push_view.instance == instance && push_view.ctl == cache.dma_ctl;
 }
 
-// TEMP XBOX_LONG_JOB_MS: words the pull job moved this run, by class and method, for a long job's report.
+#if defined(XBOX_DIAG)
+// XBOX_LONG_JOB_MS: words the pull job moved this run, by class and method, for a long job's report.
 job_method_row job_methods[256];
 bool job_methods_on;
 job_wait_row job_waits[4];
@@ -310,6 +298,7 @@ static void note_job_words(u32 cls, u32 method, u32 n) {
         return;
     }
 }
+#endif
 
 void core::pfifo_pull() {
     if (!pull_kind) pfifo_pull_with<false, false>();
@@ -345,7 +334,7 @@ void core::take_commands_left() {
 
 template<bool observed, bool paced>
 void core::pfifo_pull_with() {
-    if (pulling || (pull_deferred && !on_pull_job)) return; // TEMP pull_deferred
+    if (pulling || (pull_deferred && !on_pull_job)) return;
     if constexpr (paced)
         if (!catching_up && commands_done_at > port.now(port.context)) {
             port.pull_later(port.context, commands_done_at);
@@ -368,7 +357,7 @@ void core::pfifo_pull_with() {
                  (!gpu.hand_over_by_progress || progress->load(std::memory_order_acquire) >= gpu.host.renderer.handed)) ||
                 (gpu.hand_over_by_progress && gpu.report_unhanded())))
                 gpu.flush_render_commands();
-            if (gpu.publish_due && !on_pull_job) { // TEMP on_pull_job: the CPU's thread publishes as the job ends
+            if (gpu.publish_due && !on_pull_job) { // the CPU's thread publishes as the job ends
                 gpu.publish_due = false;
                 gpu.publish_pending();
             }
@@ -378,7 +367,7 @@ void core::pfifo_pull_with() {
     auto &cache = pfifo.cache;
     // The hardware puller runs continuously.
     for (u32 n = 0; n < 0x400000; ++n) {
-        if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { // TEMP
+        if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) {
             ++pull_job_stops[15];
             return;
         }
@@ -389,11 +378,11 @@ void core::pfifo_pull_with() {
         if (cache.dma_state & 0xe0000000u) return; // latched error stops dispatch
         if (cache.status & 0x10) return; // driver commanded stall
         if (cache.pull0 & 0x100) return; // a software method awaits the driver
-        if (!pgraph.accepting()) { // PGRAPH holds for its driver (TEMP count)
+        if (!pgraph.accepting()) { // PGRAPH holds for its driver
             if (on_pull_job) ++pull_job_stops[0];
             return;
         }
-        if (on_pull_job && pfifo.requested) { // TEMP
+        if (on_pull_job && pfifo.requested) {
             ++pull_job_stops[13];
             return;
         }
@@ -402,7 +391,7 @@ void core::pfifo_pull_with() {
         if (get == put) {
             pfifo.held = false;
             if (push_ring.outside) push_ring_back(get);
-            if (on_pull_job) { // TEMP
+            if (on_pull_job) {
                 ++pull_job_stops[14];
                 return;
             }
@@ -469,20 +458,20 @@ void core::pfifo_pull_with() {
                 const u32 left = (cache.dma_state >> 18) & 0x7ff;
                 const bool increments = (cache.dma_state & 1) == 0;
                 const u32 method = cache.dma_state & 0x1ffc;
-                if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) { // TEMP
+                if (on_pull_job && pull_job_stop.load(std::memory_order_relaxed)) {
                     ++pull_job_stops[15];
                     return;
                 }
-                if (on_pull_job && !pull_job_takes(subchannel, method, word)) return; // TEMP
+                if (on_pull_job && !pull_job_takes(subchannel, method, word)) return;
                 pfifo.held = (method == 0x130 && flip_stall_holds(subchannel)) ||
                            ((method == 0x12c || method == 0x130 || method == 0x100) && present_holds(subchannel, method, word)) ||
                            (host.renderer.finished && renderer_may_hold(subchannel, method) &&
                             renderer_holds(subchannel, method));
-                if (pfifo.held) { // TEMP count
+                if (pfifo.held) {
                     if (on_pull_job) ++pull_job_stops[9];
                     return;
                 }
-                if (pull_stop_for_job && pull_job_takes(subchannel, method, word, false)) { // TEMP
+                if (pull_stop_for_job && pull_job_takes(subchannel, method, word, false)) {
                     pull_wants_job = true;
                     return;
                 }
@@ -494,7 +483,9 @@ void core::pfifo_pull_with() {
                     if constexpr (paced) burst_words = std::min(burst_words, words_at_once);
                     const u8 *burst_bytes = burst_words <= 1 ? nullptr : page_readable ? view.page_bytes + page_offset : dma_bytes(word_address, burst_words * 4);
                     if ((taken = !observed && burst_bytes ? puller_burst(subchannel, method, increments, burst_bytes, burst_words) : 0)) {
-                        if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken); // TEMP
+#if defined(XBOX_DIAG)
+                        if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, taken);
+#endif
                         get += taken * 4;
                         if (get > limit) get = 0;
                         cache.dcount += taken;
@@ -507,7 +498,9 @@ void core::pfifo_pull_with() {
                 }
                 if constexpr (paced) words_taken += taken ? taken : 1;
                 if (!taken) {
-                    if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, 1); // TEMP
+#if defined(XBOX_DIAG)
+                    if (on_pull_job && job_methods_on) note_job_words(pgraph.context_cache[subchannel][0] & 0xfff, method, 1);
+#endif
                     get = (get + 4 > limit) ? 0 : get + 4;
                     if ((method == 0x17fc || method == 0x1800 || method == 0x1808) && !observed &&
                        !pgraph.notify_pending && !g2d.pending && (cache.push1 & 0x1f) == graphics_channel &&

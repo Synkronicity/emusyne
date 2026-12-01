@@ -2,8 +2,9 @@
 # Packages a GUI build as a macOS app another Mac can run: NAME.app with the build's non-system libraries
 # (SDL3, the Vulkan loader) and its MoltenVK in Contents/Frameworks, found through
 # @executable_path/../Frameworks, and MoltenVK's manifest in Contents/Resources/vulkan/icd.d, the one
-# vk_select_moltenvk chooses before any other MoltenVK on the machine. Signed ad hoc with the hypervisor
-# entitlement EL1 needs, and zipped beside it as NAME-VERSION-COMMIT-macos-ARCH.zip.
+# vk_select_moltenvk chooses before any other MoltenVK on the machine. Signed ad hoc with the GUI's
+# entitlements (the hypervisor EL1 needs, the microphone voice devices use), and zipped beside it as
+# NAME-VERSION-COMMIT-macos-ARCH.zip.
 #   tools/package-macos-app.zsh BUILD_DIR OUT_DIR
 # BUILD_DIR is the CMake tree the GUI was built in: its cache names the product and the MoltenVK
 # (EMUSYNE_MOLTENVK_ICD). The app is named by the commit the build's --version reports, so a build of a
@@ -97,7 +98,9 @@ cat > $C/Resources/vulkan/icd.d/MoltenVK_icd.json <<EOF
 EOF
 
 # The bundle identifier is the product id's (letters, digits, '-' and '.'); the minimum macOS is the
-# build's. NSMotionUsageDescription lets the GUI's head tracking ask for Motion & Fitness access.
+# build's. NSMotionUsageDescription lets the GUI's head tracking ask for Motion & Fitness access;
+# NSMicrophoneUsageDescription lets a voice device (the Xbox Communicator) ask for the microphone, which
+# macOS refuses an app without it by ending the app.
 bundle_id=dev.emusyne.${id//_/-}
 minos=$(vtool -show-build $exe | awk '$1 == "minos" {print $2; exit}')
 cat > $C/Info.plist <<EOF
@@ -125,6 +128,8 @@ cat > $C/Info.plist <<EOF
 	<string>$minos</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>$name passes your microphone to a game's voice headset (the Xbox Communicator) while one is plugged in.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>$name follows your head with your AirPods' motion sensors, so a game's spatial sound stays at the screen as you turn.</string>
 </dict>
@@ -136,9 +141,10 @@ plutil -lint -s $C/Info.plist
 # build's hash, so macOS keeps the Motion & Fitness answer from one version to the next.
 for lib in $C/Frameworks/*.dylib; do sign --force --sign - $lib; done
 sign --force --sign - --identifier $bundle_id -r="designated => identifier \"$bundle_id\"" \
-    --entitlements $repo/emusyne-host/hvf/el1.entitlements $app
+    --entitlements $repo/emusyne-gui/res/macos/emusyne-gui.entitlements $app
 codesign -v --strict --deep $app
 codesign -d --entitlements - $app 2> /dev/null | grep -q com.apple.security.hypervisor || { echo "hypervisor entitlement missing"; exit 1 }
+codesign -d --entitlements - $app 2> /dev/null | grep -q com.apple.security.device.audio-input || { echo "microphone entitlement missing"; exit 1 }
 
 # The app must start on its own libraries alone: every library dyld loads for --version is the system's
 # or the bundle's.

@@ -6,7 +6,8 @@
 namespace USB::OHCI {
 namespace {
 // HcControl and HcCommandStatus.
-constexpr u32 periodic_list_enable = 1u << 2, control_list_enable = 1u << 4, bulk_list_enable = 1u << 5;
+constexpr u32 periodic_list_enable = 1u << 2, isochronous_enable = 1u << 3, control_list_enable = 1u << 4,
+    bulk_list_enable = 1u << 5;
 constexpr u32 host_controller_reset = 1, control_list_filled = 2, bulk_list_filled = 4;
 // HcRhPortStatus.
 constexpr u32 current_connect = 1, port_enable = 2, port_suspend = 4, port_reset = 0x10, port_power = 0x100,
@@ -15,7 +16,7 @@ constexpr u32 current_connect = 1, port_enable = 2, port_suspend = 4, port_reset
 // A port reset lasts 10 ms.
 constexpr u8 reset_duration = 10;
 // TD condition codes.
-constexpr u32 no_error = 0, stall = 4, device_not_responding = 5, data_underrun = 9;
+constexpr u32 no_error = 0, stall = 4, device_not_responding = 5, data_overrun = 8, data_underrun = 9;
 constexpr u32 frame_budget = 64;
 }
 
@@ -235,7 +236,14 @@ bool core::process_list(const memory &m, u32 address, list kind, u32 &budget) {
         if (!m.read(m.context, address, ed, 16)) { fault(); return false; }
         const bool skip = ed[0] & (1u << 14), isochronous = ed[0] & (1u << 15);
         const auto pending = [&] { return !(ed[2] & 1) && (ed[2] & ~15u) != (ed[1] & ~15u); };
-        if (!skip && !isochronous && pending()) {
+        if (isochronous) {
+            // Isochronous EDs follow the interrupt EDs in the periodic list; HcControl IE lets them run.
+            if (!skip && kind == list::periodic && (control & isochronous_enable) && pending() && budget) {
+                found = true;
+                --budget;
+                if (!service_isochronous_td(m, address, ed)) return false;
+            }
+        } else if (!skip && pending()) {
             found = true;
             do {
                 if (!budget) return found;
@@ -332,5 +340,67 @@ core::outcome core::service_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
     ed[2] = next | (toggle ? 2u : 0u) | (error ? 1u : 0u);
     if (!m.write(m.context, ed_address + 8, &ed[2], 4)) { fault(); return outcome::fault; }
     return error ? outcome::halted : outcome::retired;
+}
+// An isochronous TD (32 bytes): StartingFrame and FrameCount (packets - 1) in its first dword, the buffer's first
+// page (BP0) and its last byte (BE), and eight 16-bit offsets, one a packet, which become the packets' status words
+// (PSW: condition code and, IN, the size received) as the packets go. A packet's address is its offset's low 12
+// bits in BP0's page or, with offset bit 12, in BE's; it runs to the byte before the next packet's offset, the last
+// to BE. Each frame the TD at the ED's head moves the packet for this frame, frame - StartingFrame; a TD whose
+// frames are past retires with DataOverrun, one whose first frame has not come waits. The last packet retires it.
+bool core::service_isochronous_td(const memory &m, u32 ed_address, u32 (&ed)[4]) {
+    const u32 td_address = ed[2] & ~31u;
+    u32 td[8];
+    if (!m.read(m.context, td_address, td, 32)) { fault(); return false; }
+    const u8 function = static_cast<u8>(ed[0] & 0x7f), endpoint = static_cast<u8>((ed[0] >> 7) & 15);
+    const bool in = ((ed[0] >> 11) & 3) == 2;
+    const u32 packet_limit = std::clamp<u32>((ed[0] >> 16) & 0x7ff, 1, 1023);
+    const u32 frames = ((td[0] >> 24) & 7) + 1;
+    const i16 relative = static_cast<i16>(static_cast<u16>(frame_number - (td[0] & 0xffff)));
+    if (relative < 0) return true;
+    const auto offset = [&](u32 n) { return static_cast<u16>(td[4 + n / 2] >> (16 * (n & 1))); };
+    const auto set_status = [&](u32 n, u32 code, u32 size) {
+        const u32 shift = 16 * (n & 1);
+        td[4 + n / 2] = (td[4 + n / 2] & ~(0xffffu << shift)) | ((code << 12 | (size & 0x7ff)) << shift);
+    };
+    const auto address_of = [&](u16 o) { return ((o & 0x1000) ? (td[3] & ~0xfffu) : (td[1] & ~0xfffu)) | (o & 0xfff); };
+    u32 code = no_error;
+    const u32 packet = static_cast<u32>(relative);
+    if (packet >= frames) {
+        code = data_overrun;
+    } else {
+        const u32 start = address_of(offset(packet));
+        const u32 end = packet + 1 < frames ? address_of(offset(packet + 1)) : td[3] + 1;
+        u32 size = end > start ? std::min(end - start, packet_limit) : 0;
+        std::array<u8, 1023> data{};
+        device *target = find(function);
+        u32 count = 0, status = no_error;
+        if (!target) {
+            status = device_not_responding;
+        } else if (in) {
+            const auto answer = target->transaction(token::in, endpoint, std::span<u8>(data.data(), size), count);
+            if (answer == handshake::stall) status = stall;
+            else if (count && !m.write(m.context, start, data.data(), count)) { fault(); return false; }
+            if (status == no_error && count < size) status = data_underrun;
+        } else {
+            if (size && !m.read(m.context, start, data.data(), size)) { fault(); return false; }
+            const auto answer = target->transaction(token::out, endpoint, std::span<u8>(data.data(), size), count);
+            if (answer == handshake::stall) status = stall;
+        }
+        set_status(packet, status, in ? count : 0);
+        if (packet + 1 < frames) {
+            if (!m.write(m.context, td_address + 16, &td[4], 16)) { fault(); return false; }
+            return true;
+        }
+    }
+    // Retired: on to the done queue with its condition code, its interrupt delay folded into the queue's.
+    td[0] = (td[0] & ~(15u << 28)) | (code << 28);
+    const u32 next = td[2] & ~31u;
+    td[2] = done_head;
+    if (!m.write(m.context, td_address, td, 32)) { fault(); return false; }
+    done_head = td_address;
+    done_delay = static_cast<u8>(std::min<u32>(done_delay, (td[0] >> 21) & 7));
+    ed[2] = next | (ed[2] & 2);
+    if (!m.write(m.context, ed_address + 8, &ed[2], 4)) { fault(); return false; }
+    return true;
 }
 }

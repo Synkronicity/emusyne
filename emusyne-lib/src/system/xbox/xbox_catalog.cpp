@@ -46,6 +46,43 @@ CT_DEVICE_TYPE(xbox_controller, "xbox.controller", "Xbox Controller",
     CT_FACTORY(XBOX::USB::DEVICE::create_controller, XBOX::USB::DEVICE::release_controller),
     CT_POWER(XBOX::USB::DEVICE::power_on_controller, XBOX::USB::DEVICE::power_off_controller),
     CT_ENDPOINT_LIST(controller_endpoints), CT_PORT_LIST(controller_slots), CT_INTERFACE_LIST(controller_interfaces));
+// A light gun (a Mad Catz Blaster's identity): aimed with the pointer over the picture; its trigger, B,
+// START and d-pad. One expansion slot, A, on top of the gun.
+CT_CONTROLS(light_gun_controls,
+    {.id = {"up"}, .label = "Up", .semantic_id = {"lightgun.up"}},
+    {.id = {"down"}, .label = "Down", .semantic_id = {"lightgun.down"}},
+    {.id = {"left"}, .label = "Left", .semantic_id = {"lightgun.left"}},
+    {.id = {"right"}, .label = "Right", .semantic_id = {"lightgun.right"}},
+    {.id = {"trigger"}, .label = "Trigger", .semantic_id = {"lightgun.trigger"}},
+    {.id = {"start"}, .label = "Start", .semantic_id = {"lightgun.start"}},
+    {.id = {"b"}, .label = "B", .semantic_id = {"lightgun.b"}},
+    {.id = {"reload"}, .label = "Reload", .semantic_id = {"lightgun.reload"}});
+CT_LAYOUT_DESCRIPTION(light_gun_layout, "Xbox Light Gun", 7, 3.5f,
+    {.control_id = {"up"}, .label = "Up", .x = 1, .y = 0},
+    {.control_id = {"left"}, .label = "Left", .x = 0, .y = 1},
+    {.control_id = {"right"}, .label = "Right", .x = 2, .y = 1},
+    {.control_id = {"down"}, .label = "Down", .x = 1, .y = 2},
+    {.control_id = {"start"}, .label = "Start", .x = 3.5f, .y = 1, .width = 1.5f},
+    {.control_id = {"b"}, .label = "B", .x = 5.5f, .y = 0.5f, .width = 1.2f, .height = 1.2f},
+    {.control_id = {"trigger"}, .label = "Trigger", .x = 5.5f, .y = 1.8f, .width = 1.2f, .height = 1.2f},
+    {.control_id = {"reload"}, .label = "Reload", .x = 3.5f, .y = 2.5f, .width = 2.0f});
+CT_INTERFACES(light_gun_interfaces,
+    CT_HID_INTERFACE("aim", "Xbox light gun", HID_LIGHTGUN,
+        XBOX::USB::DEVICE::bind_controller_hid, light_gun_controls, light_gun_layout));
+CT_PORTS(light_gun_slots,
+    CT_PORT("slot.1", "Expansion slot A", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_controller_slot));
+CT_DEVICE_TYPE(xbox_light_gun, "xbox.light_gun", "Xbox Light Gun",
+    CT_FACTORY(XBOX::USB::DEVICE::create_light_gun, XBOX::USB::DEVICE::release_controller),
+    CT_POWER(XBOX::USB::DEVICE::power_on_controller, XBOX::USB::DEVICE::power_off_controller),
+    CT_ENDPOINT_LIST(controller_endpoints), CT_PORT_LIST(light_gun_slots), CT_INTERFACE_LIST(light_gun_interfaces));
+// The Xbox Communicator: a headset and microphone, in the top expansion slot (the voice driver's only slot).
+CT_ENDPOINTS(communicator_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_communicator_endpoint));
+CT_INTERFACES(communicator_interfaces,
+    CT_INTERFACE("voice", "Headset and microphone", HID_VOICE, XBOX::USB::DEVICE::bind_communicator_voice));
+CT_DEVICE_TYPE(xbox_communicator, "xbox.communicator", "Xbox Communicator",
+    CT_FACTORY(XBOX::USB::DEVICE::create_communicator, XBOX::USB::DEVICE::release_communicator),
+    CT_POWER(XBOX::USB::DEVICE::power_on_communicator, XBOX::USB::DEVICE::power_off_communicator),
+    CT_ENDPOINT_LIST(communicator_endpoints), CT_INTERFACE_LIST(communicator_interfaces));
 // A memory unit: an 8 MB card.
 CT_ENDPOINTS(memory_unit_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_memory_unit_endpoint));
 CT_EXTENSIONS(memory_unit_extensions, ".bin");
@@ -360,7 +397,8 @@ MODES(CT_CORE_MODE("xbox.lle", "Xbox", jsm::systems::XBOX, "xbox.console",
 FAMILY("xbox", "Microsoft Xbox", "Microsoft");
 }
 
-REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_memory_unit);
+REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_light_gun,
+                  xbox_memory_unit, xbox_communicator);
 bool xbox_system_config_from_request(const machine_construction_request &request,
     system_config &config, configuration_error &error) {
     error.clear();

@@ -6,6 +6,11 @@
 
 struct wkrr;
 struct audiowrap_streams; // pimpl — keeps clownresampler out of this header
+struct ClownResampler_Precomputed;
+
+// clownresampler's shared table (the program's one copy, audiowrap.cpp's), computed on the first call: make it on
+// the UI thread, before an audio callback uses it.
+const ClownResampler_Precomputed &clown_resampler_table();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // audiowrap  —  multi-stream audio output

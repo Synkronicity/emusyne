@@ -93,8 +93,6 @@ foreach(retired_pc_option IN ITEMS
         message(FATAL_ERROR "${retired_pc_option} was retired; use the standard dispatch/invalidation policy")
     endif()
 endforeach()
-option(EMUSYNE_PC_P5_P6_TIMING_EXPERIMENT
-       "Keep the Pentium/P5 architectural profile but charge its instructions with P6 timing" OFF)
 option(EMUSYNE_YMF262_ACTIVE_SKIP
        "Skip silent YMF262 operators and use an all-idle timebase-only path" OFF)
 option(EMUSYNE_PC_AUDIO_PER_SAMPLE

@@ -31,7 +31,6 @@ struct sh4_mir {
 
     u64 (*bus_read)(void *cpu, u32 addr, u32 size){};
     void (*bus_write)(void *cpu, u32 addr, u32 size, u64 val){};
-    void (*mark_dirty)(void *cpu, u32 ram_off){};
     void (*pref)(void *cpu, u32 addr){};
     f32 (*fsqrt_f)(f32){};
     f64 (*fsqrt_d)(f64){};
@@ -928,12 +927,6 @@ struct sh4_mir {
             MIR_append_insn(ctx, func_item, Lram);
             ram_host_ptr();
             emit2(MIR_MOV, MIR_new_mem_op(ctx, mem_ty(size), 0, tptr, 0, 1), reg_op(val));
-            if (mark_dirty) {
-                emit3(MIR_URSH, reg_op(tmp_const), reg_op(tpa), int_op(12));
-                emit2(MIR_MOV, reg_op(tval), MIR_new_mem_op(ctx, MIR_T_U32, layout.page_ver, cpu, tmp_const, 4));
-                emit3(MIR_ADD, reg_op(tval), reg_op(tval), int_op(1));
-                emit2(MIR_MOV, MIR_new_mem_op(ctx, MIR_T_U32, layout.page_ver, cpu, tmp_const, 4), reg_op(tval));
-            }
             if (size == 4) {
                 MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Ldone)));
                 MIR_append_insn(ctx, func_item, Lsq);
@@ -1572,10 +1565,6 @@ struct sh4_mir {
             emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.sched_ptr, cpu, 0, 1));
             emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_I64, layout.net_off, tmp1, 0, 1));
             MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BGE, MIR_new_label_op(ctx, Lexit), reg_op(tmp0), reg_op(tmp1)));
-            for (u32 i = 0; i < link->npages; i++) {
-                emit2(MIR_MOV, reg_op(tmp1), MIR_new_mem_op(ctx, MIR_T_U32, layout.page_ver + (static_cast<i64>(link->blk_off >> 12) + i) * 4, cpu, 0, 1));
-                MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_BNE, MIR_new_label_op(ctx, Lexit), reg_op(tmp1), int_op(static_cast<i64>(link->ver[i]))));
-            }
             flush_dirty_regs();
             flush_dirty_t();
             MIR_append_insn(ctx, func_item, MIR_new_insn(ctx, MIR_JMP, MIR_new_label_op(ctx, Lhead)));

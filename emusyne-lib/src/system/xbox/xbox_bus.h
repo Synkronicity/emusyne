@@ -413,7 +413,7 @@ struct core final : jsm_system {
     static constexpr u64 renderer_poll_ns = 50'000, renderer_fallback_ns = 10'000'000;
     [[nodiscard]] bool dynamic_renderer_woke(bool guest_code) {
         dynamic.woken = true;
-        const bool job_done = pull_job.on && pull_job.state.load(std::memory_order_acquire) == 3; // TEMP
+        const bool job_done = pull_job.on && pull_job.state.load(std::memory_order_acquire) == 3;
         if (!job_done && (!gpu_renderer_poll_at || pull_job_busy() || !gpu.renderer_wake_due())) return false;
         if (guest_code && dynamic.slice_active)
             dynamic.event_board = std::min(device_deadline(), dynamic.clock.target_board);
@@ -539,8 +539,9 @@ struct core final : jsm_system {
     FRAME_STATS frame_stats{this};
     // TEMP: XBOX_DEFER_FLIP_PULL=<us>: the flip's pull at the CPU's next idle, or that long after.
     u64 gpu_pull_due{}, deferred_pull_ns{}, deferred_at_due{}, deferred_at_idle{}, deferred_now{};
-    // TEMP XBOX_PULL_JOB=1, dynamic timing, a host the APU's thread runs on: a flip's pull runs off the CPU's
-    // thread. While it runs, the CPU takes only what the pull does not touch, and waits for anything else.
+    // The pull job (start_pull_job): uncapped dynamic timing on a host the APU's thread runs on, the GPU's pull
+    // runs off the CPU's thread. While it runs, the CPU takes only what the pull does not touch, and waits for
+    // anything else.
     // state: 0 none, 1 posted, 2 running, 3 done (the CPU's thread finishes it: pull_job_finish).
     struct pull_job_t {
         bool on{};
@@ -554,17 +555,17 @@ struct core final : jsm_system {
         std::array<put_t, 256> puts{};
         u32 put_count{}, get_at_post{};
         bool resume{};
-        u64 no_progress{}; // TEMP
+        u64 no_progress{};
         NVxx::core::pull_job_fence_t fence_at_post{};
         u32 put_step{};
-        u64 get_near_fence{}, put_near_fence{}; // accesses that waited for it (TEMP)
+        u64 get_near_fence{}, put_near_fence{}; // accesses that waited for it
         struct request_t { u32 offset, size; };
         request_t request_slot{};
         std::vector<u8> request_bytes;
         std::atomic<bool> request{};
         u64 runs{}, run_ticks{}, waits{}, wait_ticks{}, finish_ticks{}, stores{}, free_accesses{};
         struct finish_pull_row { u64 count{}, ticks{}, longest{}, over2ms{}, over2ms_ticks{}; };
-        std::array<finish_pull_row, 2> finish_pulls{}; // TEMP: the CPU's own pull after a job that moved nothing, or words
+        std::array<finish_pull_row, 2> finish_pulls{}; // the CPU's own pull after a job that moved nothing, or words
         // The job rests while the guest waits on it: then the CPU has nothing to run beside it, and pays for its
         // slower pull and its hand-offs (Tomb Raider Legend, -11%). Resting, what would be posted is pulled at once
         // on the CPU's thread. Judged every judge_vblanks (pull_job_judge); a rest ends in a trial.
@@ -584,8 +585,10 @@ struct core final : jsm_system {
     void pull_job_finish(bool go_on = true);
     void pull_job_judge();
     [[nodiscard]] bool pull_job_needs_quiet(u32 offset, bool write) const;
-    struct { u64 last{}, from{}, ticks[13]{}; } pull_stall; // TEMP
-    void note_pull_stall(u64 now); // TEMP
+#if defined(XBOX_DIAG)
+    struct { u64 last{}, from{}, ticks[13]{}; bool read{}; } pull_stall;
+    void note_pull_stall(u64 now);
+#endif
     void pull_job_set_stop();
     void pull_job_clear_stop();
     void pull_for_cpu_then_job(bool job_moved = true);

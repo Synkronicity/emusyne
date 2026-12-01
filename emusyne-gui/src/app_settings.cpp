@@ -1018,6 +1018,97 @@ void AppSettings::set_audio_prime_padding(int v)
     save();
 }
 
+// ---------------------------------------------------------------------------
+// Audio input (voice devices' microphones)
+// ---------------------------------------------------------------------------
+
+// A host device's name or a voice device's label as an ini key: what mINI would read as the key's end, a
+// section or a comment becomes '_'.
+static std::string audio_input_key(std::string_view name)
+{
+    std::string key(name);
+    for (char &c : key)
+        if (c == '=' || c == '[' || c == ']' || c == '\r' || c == '\n') c = '_';
+    if (!key.empty() && (key[0] == ';' || key[0] == '#')) key[0] = '_';
+    return key;
+}
+
+static std::string audio_input_value(const mINI::INIStructure &ini, const char *section, const std::string &key)
+{
+    if (!ini.has(section)) return {};
+    auto sec = ini.get(section);
+    return sec.has(key) ? sec.get(key) : std::string();
+}
+
+bool AppSettings::get_mic_enabled() const
+{
+    return audio_input_value(m_ini, "audio_input", "enabled") != "0";
+}
+
+void AppSettings::set_mic_enabled(bool on)
+{
+    m_ini["audio_input"]["enabled"] = on ? "1" : "0";
+    save();
+}
+
+bool AppSettings::get_mic_push_to_talk() const
+{
+    return audio_input_value(m_ini, "audio_input", "mode") == "ptt";
+}
+
+void AppSettings::set_mic_push_to_talk(bool push_to_talk)
+{
+    m_ini["audio_input"]["mode"] = push_to_talk ? "ptt" : "hot";
+    save();
+}
+
+bool AppSettings::get_mic_indicator() const
+{
+    return audio_input_value(m_ini, "audio_input", "indicator") != "0";
+}
+
+void AppSettings::set_mic_indicator(bool shown)
+{
+    m_ini["audio_input"]["indicator"] = shown ? "1" : "0";
+    save();
+}
+
+f32 AppSettings::get_mic_gain_db(std::string_view input) const
+{
+    if (input.empty()) return 0.0f;
+    const std::string v = audio_input_value(m_ini, "audio_input.gain", audio_input_key(input));
+    if (v.empty()) return 0.0f;
+    try { return std::stof(v); } catch (...) { return 0.0f; }
+}
+
+void AppSettings::set_mic_gain_db(std::string_view input, f32 db, bool save_now)
+{
+    if (input.empty()) return;
+    char text[16];
+    snprintf(text, sizeof(text), "%.1f", static_cast<f64>(db));
+    m_ini["audio_input.gain"][audio_input_key(input)] = text;
+    if (save_now) save();
+}
+
+std::string AppSettings::get_voice_device(std::string_view label, bool output) const
+{
+    return audio_input_value(m_ini, "audio_input.voice", audio_input_key(label) + (output ? "|output" : "|input"));
+}
+
+void AppSettings::set_voice_device(std::string_view label, bool output, const std::string &name)
+{
+    const std::string key = audio_input_key(label) + (output ? "|output" : "|input");
+    if (name.empty()) {
+        if (m_ini.has("audio_input.voice")) {
+            m_ini["audio_input.voice"].remove(key);
+            if (!m_ini["audio_input.voice"].size()) m_ini.remove("audio_input.voice");
+        }
+    } else {
+        m_ini["audio_input.voice"][key] = name;
+    }
+    save();
+}
+
 bool AppSettings::get_show_save_manager() const
 {
     if (!m_ini.has("settings")) return false;
@@ -1197,6 +1288,7 @@ Binding AppSettings::default_hotkey(const char* action)
     if (a == "pause") return Binding::make_keyboard(ImGuiKey_Space);
     if (a == "console_menu") return Binding::make_keyboard(ImGuiKey_Escape);
     if (a == "perf_overlay") return Binding::make_keyboard(ImGuiKey_F10);
+    // Every other action has none, among them mic_toggle and push_to_talk.
     return Binding{};
 }
 

@@ -133,9 +133,13 @@ function(emusyne_enable_el1 target)
             # The allocator's own debug level is chosen explicitly: its level-2 default without
             # NDEBUG (assertions, padding, statistics) cost EL1 Debug runs a third of their time.
             PROPERTIES COMPILE_DEFINITIONS "MI_OSX_ZONE=1;MI_OSX_INTERPOSE=1;MI_MALLOC_OVERRIDE=1;$<IF:$<BOOL:${EMUSYNE_MI_DEBUG_FILL}>,MI_DEBUG=3,MI_DEBUG=0>" COMPILE_OPTIONS "-w")
+        # Signed with EL1's entitlements, or a target's own that include them (EMUSYNE_ENTITLEMENTS: the GUI's,
+        # with its microphone).
+        set(_el1_entitlements ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hvf/el1.entitlements)
+        set(_own_entitlements $<TARGET_PROPERTY:${target},EMUSYNE_ENTITLEMENTS>)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND codesign --force --sign - --entitlements
-                ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/hvf/el1.entitlements $<TARGET_FILE:${target}>)
+                $<IF:$<BOOL:${_own_entitlements}>,${_own_entitlements},${_el1_entitlements}> $<TARGET_FILE:${target}>)
     endif()
     # Linux (the KVM resident runtime): the same allocator as the macOS EL1 build, overriding
     # malloc/free process-wide from the executable. glibc's arenas take a futex whenever the CPU

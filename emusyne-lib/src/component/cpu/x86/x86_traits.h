@@ -165,13 +165,8 @@ struct cpu_traits<v80586> : cpu_traits<v80486> {
     static constexpr bool isa586 = true;
     static constexpr bool isa_pse = true;
     static constexpr bool native_tier = true;
-#if defined(PC_P5_P6_TIMING_EXPERIMENT)
-    static constexpr bool timing_p5 = false;
-    static constexpr bool timing_p6 = true;
-#else
     static constexpr bool timing_p5 = true;
     static constexpr bool timing_p6 = false;
-#endif
 };
 
 // Deschutes implements the complete P6 integer/x87 delta and original MMX. Katmai/Coppermine adds

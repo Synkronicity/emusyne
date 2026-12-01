@@ -16,6 +16,13 @@ constexpr u8 configuration_descriptor[32]{
 // The XID descriptor: XID 1.00, a game controller (the Duke's subtype), 20-byte input and 6-byte
 // output reports, no alternate product IDs.
 constexpr u8 xid_descriptor[16]{0x10, 0x42, 0x00, 0x01, 0x01, 0x01, 20, 6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+// A light gun: a Mad Catz Blaster's identity (its own hub, one expansion slot), the light-gun subtype 50h.
+constexpr u8 gun_device_descriptor[18]{
+    18, 1, 0x10, 0x01,
+    0, 0, 0, 64,
+    0x38, 0x07, 0x88, 0x45, 0x00, 0x01, // Mad Catz, Blaster 4588h, 1.00
+    0, 0, 0, 1};
+constexpr u8 gun_xid_descriptor[16]{0x10, 0x42, 0x00, 0x01, 0x01, 0x50, 20, 6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 // GET_CAPABILITIES: which report bits the device drives (ones) rather than leaves at zero.
 constexpr u8 input_capabilities[20]{0, 20, 0xff, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                                      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
@@ -27,6 +34,7 @@ constexpr u8 output_capabilities[6]{0, 6, 0xff, 0xff, 0xff, 0xff};
 // the left and right triggers as 0-255, then the sticks' X and Y as signed 16-bit values, X
 // growing rightward and Y upward.
 std::array<u8, gamepad::report_size> gamepad::controls() const {
+    if (kind == variant::light_gun) return gun_controls();
     std::array<u8, report_size> r{};
     r[1] = report_size;
     const auto held = [&](size_t n) { return n < buttons.size() && buttons[n] && buttons[n]->state; };
@@ -47,6 +55,34 @@ std::array<u8, gamepad::report_size> gamepad::controls() const {
     return r;
 }
 
+// A light gun's report: the d-pad and START as the gamepad's, ONSCREEN (2000h) while it points at the
+// picture, the trigger as A and B as B (0 or 255), and the aim in the left stick's fields: the picture's
+// centre 0, its left and bottom edges -32768, its right and top edges 32767, as XInputGetState gives it
+// in every video mode. Off the picture the aim is 0, 0 with ONSCREEN clear. The frame and line doubler
+// bits (4000h, 8000h) stay clear.
+std::array<u8, gamepad::report_size> gamepad::gun_controls() const {
+    std::array<u8, report_size> r{};
+    r[1] = report_size;
+    if (!gun) return r;
+    const auto &aim = gun->aim;
+    const auto &picture = gun->params;
+    r[2] = static_cast<u8>((aim.up ? 1 : 0) | (aim.down ? 2 : 0) | (aim.left ? 4 : 0) | (aim.right ? 8 : 0) |
+                           (aim.start ? 0x10 : 0));
+    r[4] = aim.trigger ? 0xff : 0;
+    r[5] = aim.b ? 0xff : 0;
+    if (aim.onscreen && picture.width > 0 && picture.height > 0) {
+        r[3] = 0x20;
+        const auto across = [](i32 at, i32 size) {
+            const i64 scaled = ((2 * static_cast<i64>(at) + 1) * 65536) / (2 * static_cast<i64>(size)) - 32768;
+            return static_cast<i32>(std::clamp<i64>(scaled, -32768, 32767));
+        };
+        const i32 x = across(aim.x, picture.width), y = -1 - across(aim.y, picture.height);
+        r[12] = static_cast<u8>(x); r[13] = static_cast<u8>(static_cast<u32>(x) >> 8);
+        r[14] = static_cast<u8>(y); r[15] = static_cast<u8>(static_cast<u32>(y) >> 8);
+    }
+    return r;
+}
+
 void gamepad::bus_reset() {
     device::bus_reset();
     reported = false;
@@ -59,7 +95,8 @@ bool gamepad::configure(u8 value) {
 }
 
 std::span<const u8> gamepad::descriptor(u8 type, u8) const {
-    if (type == 1) return device_descriptor;
+    if (type == 1)
+        return kind == variant::light_gun ? std::span<const u8>(gun_device_descriptor) : std::span<const u8>(device_descriptor);
     if (type == 2) return configuration_descriptor;
     return {};
 }
@@ -88,7 +125,8 @@ bool gamepad::request(const setup_packet &s, std::span<const u8> data, std::vect
         return true;
     };
     // XID vendor requests to the interface: the XID descriptor and the report capabilities.
-    if (s.request_type == 0xc1 && s.request == 0x06 && s.value == 0x4200) return give(xid_descriptor);
+    if (s.request_type == 0xc1 && s.request == 0x06 && s.value == 0x4200)
+        return give(kind == variant::light_gun ? std::span<const u8>(gun_xid_descriptor) : std::span<const u8>(xid_descriptor));
     if (s.request_type == 0xc1 && s.request == 0x01 && s.value == 0x0100) return give(input_capabilities);
     if (s.request_type == 0xc1 && s.request == 0x01 && s.value == 0x0200) return give(output_capabilities);
     // HID-style GET_REPORT (the input report) and SET_REPORT (the output report).
@@ -98,6 +136,14 @@ bool gamepad::request(const setup_packet &s, std::span<const u8> data, std::vect
     }
     if (s.request_type == 0x21 && s.request == 0x09 && s.value == 0x0200) {
         set_rumble(data);
+        return true;
+    }
+    // A light gun's calibration, output report 01h: 01h, its length (0Ah), then the centre target's X and
+    // Y and the upper-left target's, little-endian. A gun that refuses it leaves a game at its
+    // calibration screen.
+    if (kind == variant::light_gun && s.request_type == 0x21 && s.request == 0x09 && s.value == 0x0201) {
+        if (data.size() >= 10 && data[0] == 0x01)
+            for (u32 n = 0; n < 4; ++n) calibration[n] = static_cast<i16>(data[2 + 2 * n] | data[3 + 2 * n] << 8);
         return true;
     }
     return false;

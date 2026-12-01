@@ -107,6 +107,8 @@ set(SOURCE_LIST
         "src/system/xbox/usb/xbox_controller.cpp"
         "src/system/xbox/usb/xbox_memory_unit.h"
         "src/system/xbox/usb/xbox_memory_unit.cpp"
+        "src/system/xbox/usb/xbox_communicator.h"
+        "src/system/xbox/usb/xbox_communicator.cpp"
         "src/component/usb/device.h"
         "src/component/usb/device.cpp"
         "src/component/usb/hub.h"
@@ -1172,11 +1174,6 @@ if(EMUSYNE_X86_CORES AND
                         "with Clang; leave pc and xbox out of EMUSYNE_CORES on this host")
 endif()
 
-if(EMUSYNE_PC_P5_P6_TIMING_EXPERIMENT)
-    # Counterfactual benchmark profile: retain P5 CPUID/ISA/semantics and substitute only the P6
-    # timing column. PUBLIC keeps every template instantiation and the benchmark label consistent.
-    target_compile_definitions(emusyne-lib PUBLIC PC_P5_P6_TIMING_EXPERIMENT=1)
-endif()
 if(EMUSYNE_YMF262_ACTIVE_SKIP)
     # The experiment changes only the YMF262 implementation, not its public ABI.
     set_property(SOURCE src/component/audio/ymf262/ymf262.cpp APPEND PROPERTY

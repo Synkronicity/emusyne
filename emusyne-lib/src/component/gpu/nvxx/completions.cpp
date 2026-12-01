@@ -24,7 +24,7 @@ bool core::defer_completion(const deferred_completion &completion) {
         completion.what == deferred_completion::kind::report ? host.renderer.drawn : nullptr;
     if (!finished) return false;
     if (on_pull_job && (completion.what == deferred_completion::kind::report ||
-                       completion.what == deferred_completion::kind::semaphore)) { // TEMP: pull_job_takes
+                       completion.what == deferred_completion::kind::semaphore)) { // pull_job_takes
         if (!host.render_commands.empty() && finished->load(std::memory_order_acquire) >= host.renderer.handed)
             flush_render_commands();
         deferred_completion queued = completion;
@@ -45,13 +45,17 @@ bool core::defer_completion(const deferred_completion &completion) {
     queued.job = host.render_commands.empty() ? host.renderer.handed : 0;
     completions_due = completions_retired + completions.size();
     push_completion(queued);
-    if (port.renderer_wait) { // TEMP timing
+    if (port.renderer_wait) {
+#if defined(XBOX_DIAG)
         const u64 t0 = on_pull_job ? job_wait_now() : 0;
+#endif
         port.renderer_wait(port.context);
+#if defined(XBOX_DIAG)
         if (t0) {
             job_waits[2].ns += job_wait_now() - t0;
             job_waits[2].n++;
         }
+#endif
     }
     return true;
 }
@@ -158,12 +162,16 @@ void core::complete_through(size_t count) {
         job = host.renderer.handed;
     }
     if (job && host.renderer.wait_drawn) {
-        const u64 t0 = on_pull_job ? job_wait_now() : 0; // TEMP
+#if defined(XBOX_DIAG)
+        const u64 t0 = on_pull_job ? job_wait_now() : 0;
+#endif
         host.renderer.wait_drawn(host.renderer.context, job);
+#if defined(XBOX_DIAG)
         if (t0) {
             job_waits[0].ns += job_wait_now() - t0;
             job_waits[0].n++;
         }
+#endif
     }
     advance_renderer();
 }

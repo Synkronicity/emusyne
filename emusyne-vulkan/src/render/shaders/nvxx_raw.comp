@@ -10,7 +10,7 @@ layout(push_constant) uniform DecodePush { uint first_chunk; } decode_push;
 #define NVXX_RAW_DECODE
 #include "nvxx_vertex.glsl"
 
-layout(set=1,binding=14) readonly buffer DecodeChunks { uvec4 decode_chunks[]; };
+layout(set=1,binding=13) readonly buffer DecodeChunks { uvec4 decode_chunks[]; };
 
 // A byte as the console decodes it, n / 255 rounded toward zero: never above n / 255, so a program's index from a
 // negative scale (Azurik's bones, -765 x v2, then ARL's floor) lands on its whole number. A multiply by 1/255

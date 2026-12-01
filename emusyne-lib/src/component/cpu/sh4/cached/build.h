@@ -222,7 +222,6 @@ inline void core::build_block(sh4_block_t *block, u32 off, u8 slice) {
         }
     }
 
-    block_store.snapshot(block);
     block->verified_gen = ici_gen;
 }
 

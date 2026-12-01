@@ -368,7 +368,7 @@ struct core {
 
     void stop_async_jit() { if (async_jit.running()) async_jit.stop(); }
     ~core();
-    u64 dbg_compiles{}, dbg_recompiles{}, dbg_selfcheck{};
+    u64 dbg_compiles{}, dbg_recompiles{};
 #if DC_FD_COUNT
     u64 dbg_fd_windows{}, dbg_fd_traps{}, dbg_fd_interp_ins{};
     u64 dbg_fdg_omit{};
@@ -599,7 +599,6 @@ struct core {
     u64 st_ran_pending{};
 
     inline u32 block_hash(u32 off, u32 byte_span) const;
-    inline bool block_smc_dirty(sh4_block_t *block, u32 off);
     u64 dbg_ici_count{};
 #if DC_SUBSYS_TIMING
     u64 dbg_drain_calls{}, dbg_drain_ns{};

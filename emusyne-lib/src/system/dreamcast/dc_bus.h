@@ -59,8 +59,6 @@ struct core : jsm_system {
         addr &= 0x1FFF'FFFF;
         auto &page = mem.pages[do_debug][sz >> 1][getbits<20, 28>(addr)];
         page.write(page.ptr, addr, val, &success);
-        if (cpu.cached_mode && static_cast<u32>(addr - 0x0C00'0000) < 0x0200'0000)
-            cpu.block_store.mark_dirty(addr & 0xFF'FFFF);
         if constexpr(do_debug) {
             dbgloglog(DCD_BUS_WRITE, DBGLS_TRACE, "WR %08x(%d): %08llx", addr, sz, val);
         }

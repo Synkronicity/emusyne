@@ -114,7 +114,6 @@ void core::configure_timing(const system_config &config) {
         dynamic.paced = config.xbox_dynamic_paced;
         cpu.dynamic_timing = true;
         cpu.dynamic_paced = dynamic.paced;
-        if (const char *v = test_env("XBOX_DYNAMIC_IN_PLACE")) dynamic.in_place = std::strcmp(v, "0") != 0;
         if (console_diagnostics)
             std::fprintf(stderr, "[xbox-clock] dynamic real-time timing, %s: nominal 733 MHz\n",
                          dynamic.paced ? "paced" : "uncapped");
@@ -405,7 +404,7 @@ void core::reset() {
     dvd_timing.reset(0);
     net_pci = {};
     net.reset();
-    pull_job_wait(~0u); // TEMP
+    pull_job_wait(~0u);
     {
         apu_lock held(*this);
         aci_pci = {};
@@ -575,7 +574,7 @@ void core::apply_power_request() {
 
 u32 core::finish_frame() {
     jsm::stall::entered_frame();
-    // TEMP: a frame's end, and whoever gets the frame after it (a screenshot, the frontend), read and write the GPU's state.
+    // A frame's end, and whoever gets the frame after it (a screenshot, the frontend), read and write the GPU's state.
     pull_job_wait(~0u);
     struct job_done_at_return { core &board; ~job_done_at_return() { board.pull_job_wait(~0u); } } job_done{*this};
     gpu.defer_flip_pull = dynamic.enabled && (deferred_pull_ns || pull_job.on); // TEMP
@@ -658,8 +657,16 @@ void core::latch_input() {
     std::unique_lock<std::mutex> lock;
     if (frame_input_mutex) lock = std::unique_lock<std::mutex>(*frame_input_mutex);
     const bool latched = !dynamic.enabled;
+    const auto &display = pios.display.display;
     for (auto &port : controller_ports) {
         if (!port.plugged) continue;
+        // A light gun aims across the picture as it is now (the frontend's pointer is in its pixels).
+        if (port.plugged->pad.kind == USB::gamepad::variant::light_gun) {
+            port.plugged->hid.lightgun.params.width = static_cast<i32>(display.cur_output_width);
+            port.plugged->hid.lightgun.params.height = static_cast<i32>(display.cur_output_height);
+        }
+        for (USB::communicator *voice : port.plugged->voices)
+            if (voice) voice->frame_boundary(latched);
         if (latched) port.plugged->pad.latch();
         else port.plugged->pad.unlatch();
     }

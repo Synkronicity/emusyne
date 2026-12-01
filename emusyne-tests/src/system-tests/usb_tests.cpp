@@ -444,11 +444,145 @@ void memory_units() {
     store.ready_to_use = false;
 }
 
+// A light gun on the controller's hub: the Blaster's identity, the light-gun XID subtype, the aim across the
+// picture in the left stick's fields with ONSCREEN, and the calibration report acknowledged.
+void light_gun() {
+    host h;
+    USB::hub internal{0x045e, 0x0287, 4, 0, false};
+    XBOX::USB::controller gun{0, true};
+    h.hc.attach(0, &internal);
+    internal.attach(3, &gun.hub);
+    h.start();
+    h.reg(0x54, 0x10);
+    h.frames(10);
+    // The internal hub, then the gun's own hub on its port 3, each addressed, configured and powered.
+    const auto open = [&](u8 address, u8 ports, u8 child) {
+        require(h.control(0, 8, setup(0, 5, address, 0, 0)).status_code == 0, "hub SET_ADDRESS");
+        require(h.control(address, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "hub SET_CONFIGURATION");
+        for (u16 port = 1; port <= ports; ++port)
+            require(h.control(address, 8, setup(0x23, 3, 8, port, 0)).status_code == 0, "SET_FEATURE(PORT_POWER)");
+        require(h.control(address, 8, setup(0x23, 3, 4, child, 0)).status_code == 0, "SET_FEATURE(PORT_RESET)");
+        h.frames(10);
+    };
+    open(1, 4, 3);
+    open(2, 3, 1);
+    require(h.control(0, 64, setup(0, 5, 3, 0, 0)).status_code == 0, "gun SET_ADDRESS");
+    auto d = h.control(3, 64, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.data.size() == 18 && d.data[8] == 0x38 && d.data[9] == 0x07 && d.data[10] == 0x88 && d.data[11] == 0x45,
+            "the gun is Mad Catz's Blaster, 0738:4588");
+    require(h.control(3, 64, setup(0, 9, 1, 0, 0)).status_code == 0, "gun SET_CONFIGURATION");
+    d = h.control(3, 64, setup(0xc1, 6, 0x4200, 0, 16), {}, 16);
+    require(d.data.size() == 16 && d.data[4] == 1 && d.data[5] == 0x50, "XID descriptor: a game controller, light-gun subtype 50h");
+    auto &aim = gun.hid.lightgun;
+    aim.params.width = 640;
+    aim.params.height = 480;
+    const auto report = [&] {
+        d = h.control(3, 64, setup(0xa1, 1, 0x0100, 0, 20), {}, 20);
+        require(d.data.size() == 20, "GET_REPORT gives the 20-byte report");
+        return d.data;
+    };
+    auto r = report();
+    require(!(r[3] & 0x20) && r[12] == 0 && r[13] == 0 && r[14] == 0 && r[15] == 0, "off the picture: 0, 0, ONSCREEN clear");
+    aim.aim.onscreen = 1;
+    aim.aim.x = 0;
+    aim.aim.y = 0;
+    aim.aim.trigger = 1;
+    r = report();
+    i16 x = i16(r[12] | r[13] << 8), y = i16(r[14] | r[15] << 8);
+    require((r[3] & 0x20) && r[4] == 0xff, "on the picture: ONSCREEN, the trigger as A");
+    require(x < -32600 && y > 32600, "the top-left pixel is the left and top edges");
+    aim.aim.x = 320;
+    aim.aim.y = 240;
+    aim.aim.trigger = 0;
+    r = report();
+    x = i16(r[12] | r[13] << 8);
+    y = i16(r[14] | r[15] << 8);
+    require(r[4] == 0 && x > 0 && x < 200 && y < 0 && y > -200, "the centre pixel is the picture's centre");
+    require(h.control(3, 64, setup(0x21, 9, 0x0201, 0, 10), {1, 10, 0x10, 0, 0xf0, 0xff, 0x58, 0x9e, 0xa8, 0x61})
+                .status_code == 0, "the calibration report is acknowledged");
+    require(gun.pad.calibration[0] == 16 && gun.pad.calibration[1] == -16 && gun.pad.calibration[2] == -25000 &&
+            gun.pad.calibration[3] == 25000, "the calibration offsets are kept");
+}
+
+// The Communicator on a root port: its descriptors, the rate and AGC features, then isochronous packets both ways.
+void communicator() {
+    host h;
+    XBOX::USB::communicator voice{0};
+    voice.voice.connected = voice.voice.enabled = true;
+    h.hc.attach(1, &voice);
+    h.start();
+    h.reg(0x04, 0x80 | 0x04 | 0x08 | 0x10); // operational, periodic, isochronous and control lists
+    h.reg(0x58, 0x10);
+    h.frames(10);
+    auto d = h.control(0, 8, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.data.size() == 18 && d.data[7] == 8 && d.data[8] == 0x5e && d.data[10] == 0x83 && d.data[11] == 0x02,
+            "the Communicator is Microsoft's 0283h with an 8-byte EP0");
+    require(h.control(0, 8, setup(0, 5, 5, 0, 0)).status_code == 0, "Communicator SET_ADDRESS");
+    d = h.control(5, 8, setup(0x80, 6, 0x0200, 0, 80), {}, 80);
+    require(d.data.size() == 45 && d.data[14] == 0x78 && d.data[20] == 0x04 && d.data[21] == 0x05 && d.data[22] == 48 &&
+            d.data[38] == 0x85, "two class-78h interfaces: isochronous OUT 04h and IN 85h, 48 bytes");
+    require(h.control(5, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "Communicator SET_CONFIGURATION");
+    require(voice.rate() == 16000, "16 kHz from power-up");
+    require(h.control(5, 8, setup(0x41, 3, 0x0104, 0, 0)).status_code == 0 && voice.rate() == 24000, "the rate feature sets 24 kHz");
+    require(h.control(5, 8, setup(0x41, 3, 0x0105, 0, 0)).setup_code == 4 || voice.rate() == 24000, "an unknown rate is refused");
+    require(h.control(5, 8, setup(0x41, 3, 0x0102, 1, 0)).status_code == 0, "AGC on");
+    require(h.control(5, 8, setup(0x41, 3, 0x0102, 0, 0)).status_code == 0 && voice.rate() == 16000, "back to 16 kHz");
+    // An isochronous TD of two 32-byte packets on the microphone's endpoint, from the next frame.
+    const auto iso = [&](u8 endpoint, bool in, u32 buffer) {
+        const u32 dummy = h.alloc(32), at = (h.alloc(64) + 31) & ~31u;
+        const u32 start = (h.hc.frame_number + 1) & 0xffff;
+        h.w32(at, (not_accessed << 28) | (1u << 24) | (0u << 21) | start);
+        h.w32(at + 4, buffer & ~0xfffu);
+        h.w32(at + 8, dummy);
+        h.w32(at + 12, buffer + 63);
+        h.w32(at + 16, ((0xe000u | ((buffer + 32) & 0xfff)) << 16) | 0xe000u | (buffer & 0xfff));
+        h.w32(at + 20, 0);
+        const u32 list = h.ed(5, endpoint, 48, at, dummy);
+        h.w32(list, h.r32(list) | (1u << 15) | ((in ? 2u : 1u) << 11));
+        for (u32 n = 0; n < 32; ++n) h.w32(hcca + n * 4, list);
+        return at;
+    };
+    h.alloc(4096);
+    const u32 in_buffer = (h.alloc(8192) + 4095) & ~4095u;
+    std::vector<f32> spoken(64, 0.5f);
+    voice.mic.push(spoken.data(), 24);
+    voice.frame_boundary(false);
+    u32 td = iso(5, true, in_buffer);
+    h.frames(2);
+    require((h.r32(td) >> 28) == 0, "the microphone's TD retires after its two packets");
+    require((h.r32(td + 16) & 0xffff) == 32 && (h.r32(td + 16) >> 16) == 32, "each packet: no error, 32 bytes");
+    const i16 first = i16(h.ram[in_buffer] | h.ram[in_buffer + 1] << 8);
+    const i16 last = i16(h.ram[in_buffer + 62] | h.ram[in_buffer + 63] << 8);
+    require(first > 16000 && first < 16500, "host samples reach the packet as 16-bit PCM");
+    require(last == 0, "past what the host delivered the packet is silence");
+    // Fixed timing: samples the host delivers mid-frame wait for the next frame's start.
+    voice.frame_boundary(true);
+    voice.mic.push(spoken.data(), 32);
+    td = iso(5, true, in_buffer);
+    h.frames(2);
+    require(h.ram[in_buffer] == 0 && h.ram[in_buffer + 1] == 0, "a frame uses what was there at its start");
+    voice.frame_boundary(true);
+    td = iso(5, true, in_buffer);
+    h.frames(2);
+    require(i16(h.ram[in_buffer] | h.ram[in_buffer + 1] << 8) > 16000, "the next frame has them");
+    // The earpiece: an OUT TD's samples reach the host at the next frame's start (fixed timing).
+    for (u32 n = 0; n < 32; ++n) { h.ram[in_buffer + 2 * n] = 0; h.ram[in_buffer + 2 * n + 1] = 0x40; }
+    td = iso(4, false, in_buffer);
+    h.frames(2);
+    require((h.r32(td) >> 28) == 0, "the earpiece's TD retires");
+    require(voice.headset.available() == 0, "the frame's earpiece samples wait for its end");
+    voice.frame_boundary(true);
+    f32 heard[64]{};
+    require(voice.headset.pop(heard, 64) == 32 && heard[0] == 0.5f, "then the host gets them");
+}
+
 int main() {
     root_hub();
     gamepad_reports();
     done_queue();
     memory_units();
+    light_gun();
+    communicator();
     std::puts("usb: all checks passed");
     return 0;
 }
