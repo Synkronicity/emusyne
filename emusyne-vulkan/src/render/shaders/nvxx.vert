@@ -125,7 +125,23 @@ void main() {
     const float units = p.z + pc.depth_bias * pc.depth_scale;
     if (units > pc.depth_scale && units <= pc.depth_scale + 1.0) z = 1.0;
     else if (units < 0.0 && units >= -1.0) z = 0.0;
-    const float side = w < 0.0 ? -1.0 : 1.0;
+    float side = w < 0.0 ? -1.0 : 1.0;
+    // A strip vertex behind the eye whose every triangle has no area in the surface (two of its corners on one
+    // place: Counter-Terrorist Special Forces joins its text and HUD strips so, w -2^127 beside +inf) shows
+    // nothing either way. Clipped with its own sign, its edge to such a corner would cross w = 0 at the
+    // clip-space origin, a point some GPUs draw out to the screen's edge: it is drawn with w's sign positive.
+    // Only such a vertex reads its neighbours.
+    if (side < 0.0 && (pc.flags & 131072u) != 0u) {
+        const uint here = pc.vertex_base + record, end = uint(transformed.length()) / 9u;
+        if (here >= 2u && here + 2u < end) {
+            vec2 g[5];
+            for (uint k = 0u; k < 5u; ++k) g[k] = trunc(transformed[(here - 2u + k) * 9u].xy * 16.0);
+            const bool first = g[0] == g[1] || g[0] == g[2] || g[1] == g[2];
+            const bool middle = g[1] == g[2] || g[1] == g[3] || g[2] == g[3];
+            const bool last = g[2] == g[3] || g[2] == g[4] || g[3] == g[4];
+            if (first && middle && last) side = 1.0;
+        }
+    }
     gl_Position = vec4(ndc, z, 1.0) * side;
 #ifdef NVXX_STEREO
     if (gl_ViewIndex == 1 && pc.eye_shift != 0.0)

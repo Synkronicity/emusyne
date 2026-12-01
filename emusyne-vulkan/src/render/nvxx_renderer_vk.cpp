@@ -1371,6 +1371,12 @@ u32 NVxx_renderer::fragment_variant(const NVxx::graphics::render_state_t &state,
     return (blend != NVxx::target_blend::none ? 2 : 0) + (writes_depth(state) ? 1 : 0) + (plane_depth(state) ? 4 : 0);
 }
 
+// A draw whose BEGINs are all triangle strips.
+static bool strips_only(const NVxx::graphics::draw_capture_t &command) {
+    if (command.parts.empty()) return command.prim == 6;
+    return std::all_of(command.parts.begin(), command.parts.end(), [](const auto &part) { return part.prim == 6; });
+}
+
 u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topology assembly,
                                NVxx::target_blend blend, bool blender) const {
     if (ctx->dynamic_raster && ctx->dynamic_blend)
@@ -3379,6 +3385,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         if (command.raster.line_smooth) push.flags |= 256u;
                     }
                     if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
+                    // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours').
+                    if (draw.assembly == topology::triangles && draw.element_base == ~0u && strips_only(command))
+                        push.flags |= 131072u;
                     if (blend != NVxx::target_blend::none) {
                         push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
                                       (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
