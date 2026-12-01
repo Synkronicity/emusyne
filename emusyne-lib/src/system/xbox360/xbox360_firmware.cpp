@@ -146,7 +146,7 @@ bool core::boot_stand_in() {
     // The flash offset of the next stage.
     cpu.regs.gpr[31] = cb_offset + padded;
     cpu.regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
-    std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x\n", header[0],
+    std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x (its RSA signature is not checked)\n", header[0],
                  header[1], be16(header + 2), cb_offset, entry);
     return true;
 }

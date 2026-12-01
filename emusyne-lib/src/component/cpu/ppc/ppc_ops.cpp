@@ -2,6 +2,7 @@
 #include <bit>
 #include <vector>
 
+#include "helpers/report_unmodelled.h"
 #include "ppc.h"
 
 // The instruction semantics and the opcode table that drives decode and disassembly.
@@ -545,7 +546,10 @@ void op_stdcx(core &c, u32 op) { store_conditional(c, op, 8); }
 
 // ---- Cache control: no caches are modelled, except that dcbz writes its zeros ----
 
-void op_cache_nop(core &, u32) {}
+// An instruction whose effect (on caches or the TLB) is not modelled: reported once by mnemonic.
+void op_unmodelled_nop(core &, u32 op) {
+    report_unmodelled("ppc instruction run as a no-op (no caches or TLB are modelled)", decode(op)->name);
+}
 // Bit 10 (the RT field's low bit) set is dcbz128.
 void op_dcbz(core &c, u32 op) {
     const u64 size = (op & (1u << 21)) ? 128 : 32;
@@ -555,6 +559,7 @@ void op_dcbz(core &c, u32 op) {
 
 // ---- System ----
 
+// One hardware thread and no caches: every access is already complete and in order.
 void op_sync(core &, u32) {}
 void op_isync(core &c, u32) { c.context_synchronize(); }
 inline u32 spr_field(u32 op) { return ((op >> 16) & 31) | (((op >> 11) & 31) << 5); }
@@ -576,16 +581,22 @@ void op_mtmsrd(core &c, u32 op) {
     const u64 v = gpr(c, rd(op));
     if ((op >> 16) & 1) c.regs.msr = (c.regs.msr & ~(MSR_EE | MSR_RI)) | (v & (MSR_EE | MSR_RI));
     else c.regs.msr = v;
+    c.msr_written();
 }
-void op_mtmsr(core &c, u32 op) { c.regs.msr = (c.regs.msr & 0xffffffff00000000ull) | zext32(gpr(c, rd(op))); }
+void op_mtmsr(core &c, u32 op) {
+    c.regs.msr = (c.regs.msr & 0xffffffff00000000ull) | zext32(gpr(c, rd(op)));
+    c.msr_written();
+}
 void op_rfid(core &c, u32) {
     c.context_synchronize();
     c.regs.msr = c.regs.srr1;
+    c.msr_written();
     c.regs.pc = c.next_address(c.regs.srr0 & ~3ull);
 }
 void op_hrfid(core &c, u32) {
     c.context_synchronize();
     c.regs.msr = c.regs.hsrr1;
+    c.msr_written();
     c.regs.pc = c.next_address(c.regs.hsrr0 & ~3ull);
 }
 void op_sc(core &c, u32 op) {
@@ -593,9 +604,8 @@ void op_sc(core &c, u32 op) {
            static_cast<unsigned long long>(c.cia));
 }
 
-// ---- Storage management: no TLB is modelled, so its invalidates have nothing to do ----
+// ---- Storage management: no TLB is modelled; its invalidates are reported no-ops ----
 
-void op_tlb_nop(core &, u32) {}
 // slbmte: rB carries the ESID, V and the entry's index (its low 12 bits); rS the VSID and flags.
 void op_slbmte(core &c, u32 op) {
     const u64 esid = gpr(c, rb(op));
@@ -789,17 +799,17 @@ constexpr op_entry table[] = {
     {M_X_RC, X(31, 150) | 1, "stwcx.", form::x_store, op_stwcx},
     {M_X_RC, X(31, 214) | 1, "stdcx.", form::x_store, op_stdcx},
     // Cache control.
-    {M_X, X(31, 86), "dcbf", form::x_cache, op_cache_nop},
-    {M_X, X(31, 54), "dcbst", form::x_cache, op_cache_nop},
-    {M_X, X(31, 278), "dcbt", form::x_cache, op_cache_nop},
-    {M_X, X(31, 246), "dcbtst", form::x_cache, op_cache_nop},
-    {M_X, X(31, 470), "dcbi", form::x_cache, op_cache_nop},
-    {M_X, X(31, 982), "icbi", form::x_cache, op_cache_nop},
+    {M_X, X(31, 86), "dcbf", form::x_cache, op_unmodelled_nop},
+    {M_X, X(31, 54), "dcbst", form::x_cache, op_unmodelled_nop},
+    {M_X, X(31, 278), "dcbt", form::x_cache, op_unmodelled_nop},
+    {M_X, X(31, 246), "dcbtst", form::x_cache, op_unmodelled_nop},
+    {M_X, X(31, 470), "dcbi", form::x_cache, op_unmodelled_nop},
+    {M_X, X(31, 982), "icbi", form::x_cache, op_unmodelled_nop},
     {M_X, X(31, 1014), "dcbz", form::x_cache, op_dcbz},
     // Storage management.
-    {M_X, X(31, 274), "tlbiel", form::tlb_inval, op_tlb_nop},
-    {M_X, X(31, 306), "tlbie", form::tlb_inval, op_tlb_nop},
-    {M_X, X(31, 566), "tlbsync", form::none, op_tlb_nop},
+    {M_X, X(31, 274), "tlbiel", form::tlb_inval, op_unmodelled_nop},
+    {M_X, X(31, 306), "tlbie", form::tlb_inval, op_unmodelled_nop},
+    {M_X, X(31, 566), "tlbsync", form::none, op_unmodelled_nop},
     {M_X, X(31, 402), "slbmte", form::slb_write, op_slbmte},
     {M_X, X(31, 915), "slbmfee", form::slb_read, op_slbmfee},
     {M_X, X(31, 851), "slbmfev", form::slb_read, op_slbmfev},

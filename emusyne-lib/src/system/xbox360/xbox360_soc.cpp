@@ -1,3 +1,4 @@
+#include "helpers/report_unmodelled.h"
 #include "xbox360_soc.h"
 
 namespace XBOX360::SOC {
@@ -55,6 +56,7 @@ bool core::read(u64 address, u32 size, u64 &value) {
         return true;
     }
     if (address == RANDOM_DATA && size == 8) {
+        report_unmodelled("xbox360 SoC", "the random number source: fixed-seed splitmix64 in its place");
         value = splitmix64(random_state);
         return true;
     }
@@ -70,11 +72,14 @@ bool core::read(u64 address, u32 size, u64 &value) {
 
 bool core::write(u64 address, u32 size, u64 value) {
     if (u64 *slot = key_bank_slot(address); slot && size == 8) {
+        report_unmodelled("xbox360 SoC", "a key bank written (by its offset): kept, RAM encryption and hashing are identity",
+                          address < KEY_BANK_BASE[1] ? KEY_BANK_BASE[0] - BASE : KEY_BANK_BASE[1] - BASE);
         *slot = value;
         return true;
     }
     const int i = latched_index(address);
     if (i < 0 || size != 8) return false;
+    report_unmodelled("xbox360 SoC register written: kept, no effect modelled", latched_registers[i].what, value);
     latched[i] = value;
     return true;
 }

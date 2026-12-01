@@ -1,6 +1,7 @@
 #include <cstdarg>
 #include <cstdio>
 
+#include "helpers/report_unmodelled.h"
 #include "ppc.h"
 
 namespace PPC {
@@ -54,11 +55,41 @@ u64 core::run(u64 budget) {
         // until there is a timing model. A decrementer reaching zero raises nothing yet.
         if ((cycles & 63) == 0) {
             ++regs.tb;
-            --regs.dec;
-            --regs.hdec;
+            if (regs.dec-- == 0) report_unmodelled("ppc", "the decrementer passed zero: no exception is raised");
+            if (regs.hdec-- == 0)
+                report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
         }
     }
     return done;
+}
+
+void core::msr_written() {
+    const u64 m = regs.msr;
+    if (m & MSR_EE) report_unmodelled("ppc MSR", "EE set: no interrupts are modelled");
+    if (m & MSR_PR) report_unmodelled("ppc MSR", "PR set: problem state's privilege checks are not modelled");
+    if (!(m & MSR_HV)) report_unmodelled("ppc MSR", "HV clear: supervisor state is not told apart from hypervisor");
+}
+
+// SPRs the core keeps but whose effect on the machine is not modelled: each value written is reported.
+static const char *unmodelled_spr(u32 spr) {
+    switch (spr) {
+        case 22: return "DEC (no decrementer exception)";
+        case 152: return "CTRL";
+        case 310: return "HDEC (no hypervisor decrementer exception)";
+        case 318: return "LPCR";
+        case 319: return "LPIDR";
+        case 946: return "SPR 946 (TLB access; no TLB is modelled)";
+        case 947: return "SPR 947 (TLB access; no TLB is modelled)";
+        case 948: return "SPR 948 (TLB access; no TLB is modelled)";
+        case 949: return "SPR 949 (TLB access; no TLB is modelled)";
+        case 950: return "SPR 950 (TLB access; no TLB is modelled)";
+        case 951: return "SPR 951 (TLB access; no TLB is modelled)";
+        case 1008: return "HID0";
+        case 1009: return "HID1";
+        case 1012: return "HID4";
+        case 1017: return "HID6";
+        default: return nullptr;
+    }
 }
 
 // Book III's SPR numbers. Those the boot chain is not seen to use stop the CPU, so each new one is
@@ -98,6 +129,7 @@ bool core::read_spr(u32 spr, u64 &v) {
 }
 
 bool core::write_spr(u32 spr, u64 v) {
+    if (const char *what = unmodelled_spr(spr)) report_unmodelled("ppc mtspr, kept but no effect modelled", what, v);
     switch (spr) {
         case 1: regs.xer = static_cast<u32>(v); return true;
         case 8: regs.lr = v; return true;

@@ -1,6 +1,7 @@
 #include <bit>
 #include <cstdio>
 
+#include "helpers/report_unmodelled.h"
 #include "xbox360_bus.h"
 
 namespace XBOX360 {
@@ -32,12 +33,15 @@ u64 swap_lanes(u64 v, u32 size) {
 // sets HRMOR to 0x17A03000000 and rfids to 0x030036C0, where it has copied itself at +0x36C0).
 // While HRMOR is zero, the stand-in boot ROM's page maps BOOT_PAGE_EA to its RAM.
 bool core::translate(u64 ea, u64 &physical) const {
+    // Callers report the failure: with IR or DR set, addresses go through the SLB and TLB.
+    if (cpu.regs.msr & (PPC::MSR_IR | PPC::MSR_DR)) return false;
     if (ea >> 63) {
         physical = ea & 0x3ffffffffffull;
         return true;
     }
     const u64 hrmor = cpu.regs.hrmor;
     if (!hrmor && ea >= BOOT_PAGE_EA && ea < BOOT_PAGE_EA + SRAM_SIZE) {
+        report_unmodelled("xbox360 memory", "the stand-in boot ROM's page: its RAM mapped without a TLB");
         physical = SRAM_BASE + (ea - BOOT_PAGE_EA);
         return true;
     }
@@ -54,6 +58,8 @@ u8 *core::bytes_at(u64 physical, u32 size, bool writing) {
     // identity here, as software cannot see them, so every view is the RAM itself.
     if ((physical >> 40) == 1) {
         const u64 address = physical & 0xffffffffull;
+        report_unmodelled("xbox360 memory", "a protected RAM view (by its mode byte) read as plain RAM",
+                          (physical >> 32) & 0xff);
         if (address + size <= RAM_SIZE) return ram ? ram.get() + address : nullptr;
     }
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
@@ -107,7 +113,7 @@ bool core::io_write(u32 io, u32 size, u64 value) {
 u64 core::read(u64 ea, u32 size) {
     u64 physical{};
     if (!translate(ea, physical)) {
-        cpu.stop("read of %u bytes at %016llx: no translation", size, static_cast<unsigned long long>(ea));
+        cpu.stop("read of %u bytes at %016llx: MSR IR/DR set, and translation is not modelled", size, static_cast<unsigned long long>(ea));
         return 0;
     }
     if (const u8 *p = bytes_at(physical, size, false)) {
@@ -133,7 +139,7 @@ u64 core::read(u64 ea, u32 size) {
 void core::write(u64 ea, u32 size, u64 value) {
     u64 physical{};
     if (!translate(ea, physical)) {
-        cpu.stop("write of %u bytes at %016llx: no translation", size, static_cast<unsigned long long>(ea));
+        cpu.stop("write of %u bytes at %016llx: MSR IR/DR set, and translation is not modelled", size, static_cast<unsigned long long>(ea));
         return;
     }
     if (u8 *p = bytes_at(physical, size, true)) {

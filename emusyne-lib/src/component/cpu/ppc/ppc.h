@@ -156,6 +156,8 @@ struct core {
     bool read_spr(u32 spr, u64 &value);
     bool write_spr(u32 spr, u64 value);
     // isync, rfid and hrfid: staged register changes take effect.
+    // After any write of the MSR: says which of its bits have effects this core does not model.
+    void msr_written();
     void context_synchronize() {
         if (regs.hrmor_staged) {
             regs.hrmor = regs.hrmor_next;
