@@ -629,7 +629,7 @@ private:
         std::unordered_map<setup_key, odd_setup, setup_key_hash> odd_setups;
         std::unordered_map<const void *, u32> fixed_at;
         std::map<std::pair<const void *, u32>, vertex_program> program_at;
-        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog.x
+        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog
         u32 fog_seen{}; // the last of their states looked at, and one
         std::unordered_map<u32, u32> back_programs;
         std::unordered_map<const void *, u32> fixed_back_at;
