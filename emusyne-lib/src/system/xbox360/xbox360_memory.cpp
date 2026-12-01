@@ -401,12 +401,24 @@ static inline u64 load_be(const u8 *p, u32 size) {
 }
 
 u64 core::load(u64 ea, u32 size, access a) {
-    if (const u8 *p = xlat_lookup(ea, size, a)) return load_be(p, size);
-    const translation t = translate(ea, a);
-    if (t.what == translation::kind::fault) {
-        fault(t, ea, size, a == access::fetch ? "fetch" : "read");
-        return 0;
-    }
+    u64 v{};
+    translation t{};
+    if (load_checked(ea, size, a, v, t)) return v;
+    fault(t, ea, size, a == access::fetch ? "fetch" : "read");
+    return 0;
+}
+
+// The load, all of it but raising the interrupt of a translation that faults: false then, with t.
+// Nothing after the translation throws, so a cached interpreter can call this from a chain.
+bool core::load_checked(u64 ea, u32 size, access a, u64 &out, translation &t) {
+    if (const u8 *p = xlat_lookup(ea, size, a)) return out = load_be(p, size), true;
+    t = translate(ea, a);
+    if (t.what == translation::kind::fault) return false;
+    out = load_translated(ea, size, a, t);
+    return true;
+}
+
+u64 core::load_translated(u64 ea, u32 size, access a, const translation &t) {
     xlat_fill(ea, a, t);
     if (const u8 *p = bytes_at(t, size, false)) {
         u64 v = 0;
@@ -445,15 +457,23 @@ u64 core::read(u64 ea, u32 size) {
 }
 
 void core::write(u64 ea, u32 size, u64 value) {
+    translation t{};
+    if (!write_checked(ea, size, value, t)) fault(t, ea, size, "write");
+}
+
+// The write, all of it but raising the interrupt of a translation that faults: false then, with t.
+bool core::write_checked(u64 ea, u32 size, u64 value, translation &t) {
     if (u8 *p = xlat_lookup(ea, size, access::write)) {
         for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
-        return;
+        return true;
     }
-    const translation t = translate(ea, access::write);
-    if (t.what == translation::kind::fault) {
-        fault(t, ea, size, "write");
-        return;
-    }
+    t = translate(ea, access::write);
+    if (t.what == translation::kind::fault) return false;
+    write_translated(ea, size, value, t);
+    return true;
+}
+
+void core::write_translated(u64 ea, u32 size, u64 value, const translation &t) {
     xlat_fill(ea, access::write, t);
     if (!t.writable)
         report_unmodelled("xbox360 memory", "a write through a read-only (PP 11) TLB entry in real mode, allowed: "

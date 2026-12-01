@@ -31,6 +31,7 @@ namespace PPC::ci {
 
 struct cell;
 struct run_state;
+struct machine;
 typedef void (*handler)(core *cpu, const cell *c, run_state *rs) PPC_CI_CC;
 
 // 16 bytes: the handler and 8 bytes of operands, a layout per form. Four to a 64-byte line.
@@ -55,6 +56,7 @@ struct run_state {
     u8 *aperture{};
     u8 *window{};
     const u8 *ram{};
+    const machine *m{};
     exit_kind exit{};
     const cell *at{};
     // Where a fault at a window access leaves the chain for (no signal mask is saved).
@@ -85,6 +87,10 @@ struct machine {
     bool (*map)(void *opaque, u32 linear, u32 physical, bool write){};
     // Every aperture slot of the blocks built from a physical page back to the miss record.
     void (*invalidate_code)(void *opaque, u32 physical_page){};
+    // A device's access, as the interpreter makes it, from a chain: false (nothing done) where the
+    // translation faults, whose interrupt the interpreter then raises. These never throw.
+    bool (*io_read)(void *opaque, core &c, u64 ea, u32 size, u64 &value){};
+    bool (*io_write)(void *opaque, core &c, u64 ea, u32 size, u64 value){};
 };
 
 struct block {
@@ -109,7 +115,7 @@ struct block {
 struct counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
         pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
-        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{};
+        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{}, io_cells{};
     // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
     std::unordered_map<u64, u64> slow_pages;
 };

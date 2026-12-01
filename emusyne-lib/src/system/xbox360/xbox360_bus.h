@@ -198,6 +198,10 @@ private:
     translation classify(translation t, u64 physical);
     u8 *bytes_at(const translation &t, u32 size, bool writing);
     u64 load(u64 ea, u32 size, access a);
+    bool load_checked(u64 ea, u32 size, access a, u64 &out, translation &t);
+    u64 load_translated(u64 ea, u32 size, access a, const translation &t);
+    bool write_checked(u64 ea, u32 size, u64 value, translation &t);
+    void write_translated(u64 ea, u32 size, u64 value, const translation &t);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
     void ctrl_written(PPC::core &who, u32 value);

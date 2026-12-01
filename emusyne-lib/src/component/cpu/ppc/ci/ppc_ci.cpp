@@ -323,6 +323,49 @@ template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
     CI_NEXT;
 }
 
+// A device's access in the chain (an instruction seen to take the slow path): the machine's own
+// path, called. Where the translation faults, or the access stopped the machine, the chain leaves
+// at the instruction (the extension cell: its address, and the instructions from it on, refunded),
+// as the interpreter leaves its loop.
+PPC_CI_CC void h_io_exit(CI_ARGS) {
+    rs->budget += c[1].p.exit.refund;
+    cpu->regs.pc = c[1].p.exit.next;
+    rs->at = c;
+    rs->exit = exit_kind::interp;
+}
+template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_io_load(CI_ARGS) {
+    const u64 ea = effective<F, SF>(cpu, c);
+    u64 raw;
+    if (!rs->m->io_read(rs->m->opaque, *cpu, ea, SIZE, raw)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (cpu->stopped) [[unlikely]] {
+        // The machine refused the access: the instruction did not complete, as the interpreter has it.
+        rs->budget += c[1].p.exit.refund;
+        cpu->regs.pc = c[1].p.exit.next;
+        rs->exit = exit_kind::interp;
+        return;
+    }
+    // The machine's value is the bytes read as one big-endian number.
+    const u64 v = REV ? swap<SIZE>(raw) : raw;
+    gpr(cpu, c->p.r.rd) = SIGN ? extend<SIZE>(v) : v;
+    if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
+    CI_NEXT2;
+}
+template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_io_store(CI_ARGS) {
+    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 v = gpr(cpu, c->p.r.rd);
+    // As the interpreter hands it over: the whole register (the machine writes its low bytes).
+    const u64 value = REV ? swap<SIZE>(v) : v;
+    if (!rs->m->io_write(rs->m->opaque, *cpu, ea, SIZE, value)) [[unlikely]] CI_TAIL h_io_exit(cpu, c, rs);
+    if (cpu->stopped) [[unlikely]] {
+        rs->budget += c[1].p.exit.refund;
+        cpu->regs.pc = c[1].p.exit.next;
+        rs->exit = exit_kind::interp;
+        return;
+    }
+    if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
+    CI_NEXT2;
+}
+
 // ---- Special registers ----
 
 template<bool UPPER> PPC_CI_CC void h_mftb(CI_ARGS) {
@@ -470,6 +513,33 @@ bool access_of(std::string_view name, access_kind &k) {
     return false;
 }
 
+template<u32 SIZE, bool SIGN, bool REV> handler pick_io_load_form(form f, bool sf) {
+#define IO_L(FF) (sf ? &h_io_load<SIZE, SIGN, REV, FF, true> : &h_io_load<SIZE, SIGN, REV, FF, false>)
+    switch (f) {
+        case F_D: return IO_L(F_D);
+        case F_D0: return IO_L(F_D0);
+        case F_X: return IO_L(F_X);
+        case F_X0: return IO_L(F_X0);
+        case F_DU: return IO_L(F_DU);
+        case F_XU: return IO_L(F_XU);
+    }
+#undef IO_L
+    return nullptr;
+}
+template<u32 SIZE, bool REV> handler pick_io_store_form(form f, bool sf) {
+#define IO_S(FF) (sf ? &h_io_store<SIZE, REV, FF, true> : &h_io_store<SIZE, REV, FF, false>)
+    switch (f) {
+        case F_D: return IO_S(F_D);
+        case F_D0: return IO_S(F_D0);
+        case F_X: return IO_S(F_X);
+        case F_X0: return IO_S(F_X0);
+        case F_DU: return IO_S(F_DU);
+        case F_XU: return IO_S(F_XU);
+    }
+#undef IO_S
+    return nullptr;
+}
+
 // Picks among the RC and SF instantiations.
 #define PICK_RC_SF(T, ...)                                                                                 \
     (rc ? (sf ? &T<__VA_ARGS__ __VA_OPT__(, ) true, true> : &T<__VA_ARGS__ __VA_OPT__(, ) true, false>)    \
@@ -499,7 +569,7 @@ template<bool SF> handler pick_bc_modes(u32 bo, u32 kind, bool lk) {
 }
 
 // The cell for op at cia, or false where this CI has none (the interpreter runs it).
-bool specialise(u32 op, u64 cia, bool sf, built &out) {
+bool specialise(u32 op, u64 cia, bool sf, built &out, bool io = false) {
     const op_entry *e = decode(op);
     if (!e) return false;
     const std::string_view name = e->name;
@@ -662,6 +732,25 @@ bool specialise(u32 op, u64 cia, bool sf, built &out) {
         r3(f_rd(op), f_ra(op), f_rb(op));
         c.p.r.imm = k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op);
         handler h = nullptr;
+        if (io) {
+            // The extension cell (its address and refund) is filled in by build.
+            out.uses_extension = true;
+            if (!k.store) {
+                if (k.size == 1) h = pick_io_load_form<1, false, false>(f, sf);
+                else if (k.size == 2) h = k.rev ? pick_io_load_form<2, false, true>(f, sf)
+                                       : k.sign ? pick_io_load_form<2, true, false>(f, sf) : pick_io_load_form<2, false, false>(f, sf);
+                else if (k.size == 4) h = k.rev ? pick_io_load_form<4, false, true>(f, sf)
+                                       : k.sign ? pick_io_load_form<4, true, false>(f, sf) : pick_io_load_form<4, false, false>(f, sf);
+                else h = k.rev ? pick_io_load_form<8, false, true>(f, sf) : pick_io_load_form<8, false, false>(f, sf);
+            } else {
+                if (k.size == 1) h = pick_io_store_form<1, false>(f, sf);
+                else if (k.size == 2) h = k.rev ? pick_io_store_form<2, true>(f, sf) : pick_io_store_form<2, false>(f, sf);
+                else if (k.size == 4) h = k.rev ? pick_io_store_form<4, true>(f, sf) : pick_io_store_form<4, false>(f, sf);
+                else h = k.rev ? pick_io_store_form<8, true>(f, sf) : pick_io_store_form<8, false>(f, sf);
+            }
+            c.fn = h;
+            return h != nullptr;
+        }
         if (!k.store) {
             if (k.size == 1) h = pick_load_form<1, false, false>(f, sf);
             else if (k.size == 2) h = k.rev ? pick_load_form<2, false, true>(f, sf)
@@ -726,6 +815,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     std::vector<cell> cells;
     std::vector<u32> words;
     std::vector<u16> cell_instruction;
+    std::vector<size_t> io_extensions;
     cells.push_back({&h_entry, {}});
     cell_instruction.push_back(0);
     if (verify) cells.push_back({}), cell_instruction.push_back(0);
@@ -744,7 +834,8 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         }
         const u32 op = load_be32(ram + physical + offset);
         built b;
-        if (io_instructions.contains(physical + offset) || !specialise(op, at, sf, b)) {
+        const bool io = io_instructions.contains(physical + offset);
+        if ((io && !(m.io_read && m.io_write)) || !specialise(op, at, sf, b, io)) {
             cell exit{&h_interp, {}};
             exit.p.exit.next = static_cast<u32>(at);
             cells.push_back(exit);
@@ -755,6 +846,12 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
         words.push_back(op);
         cells.push_back(b.first);
         cell_instruction.push_back(static_cast<u16>(n));
+        if (io) {
+            b.extension.p.exit.next = static_cast<u32>(at);
+            b.extension.p.exit.refund = n; // for now the index: build turns it into the refund
+            io_extensions.push_back(cells.size());
+            ++stats.io_cells;
+        }
         if (b.uses_extension) cells.push_back(b.extension), cell_instruction.push_back(static_cast<u16>(n));
         ++n;
         ended = b.terminator;
@@ -781,6 +878,8 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     b->cell_instruction = std::move(cell_instruction);
     std::memcpy(static_cast<void *>(b->cells.get()), cells.data(), cells.size() * sizeof(cell));
     b->cells[0].p.entry.n = n;
+    // An I/O cell's refund: the instructions from it to the block's end, counted at its entry.
+    for (size_t at_cell : io_extensions) b->cells[at_cell].p.exit.refund = n - b->cells[at_cell].p.exit.refund;
     if (verify) {
         b->cells[0].fn = &h_entry_verify;
         b->cells[1].p.raw = reinterpret_cast<u64>(b.get());
@@ -831,6 +930,7 @@ u64 engine::run(core &c, u64 budget) {
         rs.aperture = aperture;
         rs.window = window;
         rs.ram = m.ram(m.opaque);
+        rs.m = &m;
         rs.exit = exit_kind::none;
         active = &rs;
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));

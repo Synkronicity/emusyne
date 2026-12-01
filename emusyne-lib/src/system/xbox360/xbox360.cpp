@@ -236,6 +236,14 @@ void core::setup_ci() {
     };
     m.map = [](void *, u32 linear, u32 physical, bool write) { return PPC::host_mmu::map_page(linear, physical, write); };
     m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };
+    m.io_read = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 &value) {
+        translation t{};
+        return static_cast<core *>(opaque)->load_checked(ea, size, access::read, value, t);
+    };
+    m.io_write = [](void *opaque, PPC::core &, u64 ea, u32 size, u64 value) {
+        translation t{};
+        return static_cast<core *>(opaque)->write_checked(ea, size, value, t);
+    };
     ci.m = m;
 }
 
