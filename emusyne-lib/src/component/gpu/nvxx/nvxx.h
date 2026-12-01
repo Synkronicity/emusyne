@@ -464,6 +464,9 @@ struct core {
     // CRTC's depth and timing a frame before START, which is 0 until then: scanned, that frame would show the
     // kernel's code and data from address 0.
     bool dark_until_start{};
+    // Zeta memory outside compressed tiles gets the depths and stencils the draws wrote when something reads it
+    // (note_recorded, the host renderer's zeta stores): a title's quirk, for what a CPU read of one costs.
+    std::atomic<bool> zeta_stores{};
     // The flat-panel timing a mode set programs, the Xbox's encoder takes its output: each count
     // less one.
     struct { u32 vdisplay_end{}, vtotal{}, vcrtc{}, vsync_start{}, vsync_end{}, vvalid_start{}, vvalid_end{},

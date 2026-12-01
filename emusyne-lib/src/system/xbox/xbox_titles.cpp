@@ -113,6 +113,7 @@ constexpr title_entry titles[] = {
     {0x45410389, {.widescreen = true}}, // Batman Begins
     {0x454d0002, {.fixes = bmt_fixes}}, // Big Mutha Truckers
     {0x45410083, {.widescreen = true}}, // Black
+    {0x4d530065, {.exact_edges = true}}, // Blinx 2: Masters of Time & Space
     {0x5451001d, {.widescreen = true}}, // Broken Sword: The Sleeping Dragon
     {0x5553005a, {.widescreen = true}}, // Brothers in Arms: Earned in Blood
     {0x5553003c, {.widescreen = true}}, // Brothers in Arms: Road to Hill 30
@@ -284,6 +285,7 @@ constexpr title_entry titles[] = {
     {0x4e4d0003, {.widescreen = true}}, // Soul Calibur II
     {0x4143000b, {.widescreen = true}}, // Speed Kings
     {0x54510023, {.widescreen = true}}, // Sphinx and the Cursed Mummy
+    {0x4947001b, {.zeta_stores = true}}, // Splashdown
     {0x54510027, {.widescreen = true}}, // The Spongebob Squarepants Movie
     {0x5454007c, {.widescreen = true}}, // Spy Vs. Spy
     {0x54540084, {.widescreen = true}}, // Spy Vs. Spy
@@ -467,20 +469,23 @@ void core::set_disc_title(const title_info &title) {
     title_flip_interval = quirks_of(title.id).flip_interval;
     title_gpu_timing.store(quirks_of(title.id).gpu_time, std::memory_order_relaxed);
     gpu_timing_changed.store(true, std::memory_order_release);
+    gpu.zeta_stores.store(quirks_of(title.id).zeta_stores, std::memory_order_relaxed);
     drive_timing_mode = title_drive_timing >= 0 ? static_cast<drive_timing>(title_drive_timing) : drive_timing_option;
     static const char *const timing_names[3] = {"Instant", "Fast", "Realistic"};
     std::string regions;
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
-                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "");
+                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
+                     quirks_of(title.id).zeta_stores ? ", depth buffers stored when read" : "",
+                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "");
     if (before_first_frame()) apply_console_options();
 }
 
