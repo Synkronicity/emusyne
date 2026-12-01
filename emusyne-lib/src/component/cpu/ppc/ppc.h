@@ -147,8 +147,8 @@ struct regs_t {
     // lwarx/ldarx: the reserved address, while a reservation is held.
     u64 reserve_ea{};
     bool reserved{};
-    // The segment lookaside buffer as slbmte writes it: ESID word (with V) and VSID word. Kept for
-    // when translation is modelled; nothing reads it for addressing yet.
+    // The segment lookaside buffer as slbmte writes it: ESID word (with V) and VSID word (with Ks,
+    // Kp, N, L and the PPE's LP). core::segment_lookup reads it.
     struct slb_entry { u64 esid{}, vsid{}; };
     slb_entry slb[64]{};
     // SPRs 946-951, the Cell-family core's software TLB access: index hint, index, VPN, RPN, none
@@ -169,7 +169,7 @@ struct core {
 
     // Set when the CPU meets something it does not model: no instruction runs until reset.
     bool stopped{};
-    char stop_reason[160]{};
+    char stop_reason[256]{};
 
     void reset();
     // Runs until `budget` instructions have retired or the CPU stops. Returns the number retired.
@@ -204,8 +204,12 @@ struct core {
     // ppc_tlb.cpp. Slots are class * TLB_WAYS + way.
     tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
     struct tlb_hit { u64 physical{}, page_bytes{}, rpn{}; };
-    // The entry that maps (vsid, ea's offset in its segment) under the current LPID.
-    bool tlb_translate(u64 vsid, u64 ea, tlb_hit &hit);
+    // The entry that maps (vsid, ea's offset in its segment) under the current LPID, with pages of
+    // 1 << shift bytes (0: any size). `fetch` keeps instruction and data lookups' last hits apart.
+    bool tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit);
+    // The SLB entry for ea's segment: its VSID, page size and keys.
+    struct segment { u64 vsid{}; u32 shift{}; bool ks{}, kp{}, no_execute{}; };
+    bool segment_lookup(u64 ea, bool fetch, segment &out);
     void tlb_commit();      // a TLB_VPN write
     void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
     void tlb_invalidate(u64 rb, bool large, bool local);
@@ -217,7 +221,8 @@ private:
     // Slots holding valid entries, and the last one that hit.
     u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
     u32 tlb_valid_count{};
-    u32 tlb_last{~0u};
+    u32 tlb_last[2]{~0u, ~0u};
+    u32 slb_last[2]{};
     u32 large_page_shift(bool lp);
     void tlb_drop(u32 slot);
 };

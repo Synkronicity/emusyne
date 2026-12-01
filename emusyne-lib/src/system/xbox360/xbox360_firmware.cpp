@@ -156,6 +156,13 @@ bool core::boot_stand_in() {
     cpu.write_spr(947, 0x208);                   // class 0x20, way 0
     cpu.write_spr(949, SRAM_BASE | 0x192);       // R, C, M, PP 10
     cpu.write_spr(948, (BOOT_PAGE_EA >> 23 << 7) | 0x5); // EA 36:40, L, V; VSID 0
+    // SLB entry 0: ESID 0 to VSID 0, in 64 KB pages (L=1, LP=0). Cell invalidates every SLB entry at
+    // power-on (Handbook 4.2.5.3), yet CD turns on DR and stores to segment 0, which only VSID 0
+    // entries of 64 KB map, with nothing in CB or CD writing that entry: the boot ROM or the Xenon's
+    // reset state must. Which of the two is not known.
+    report_unmodelled("xbox360 stand-in boot ROM",
+                      "SLB entry 0 (segment 0 to VSID 0, 64 KB pages), as inferred from CD: no code seen writes it");
+    cpu.regs.slb[0] = {0x08000000ull, 0x100ull}; // ESID 0, V; VSID 0, L
     cpu.regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
     std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x (its RSA signature is not checked)\n", header[0],
                  header[1], be16(header + 2), cb_offset, entry);

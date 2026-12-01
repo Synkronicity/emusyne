@@ -10,7 +10,8 @@ void core::reset() {
     regs = {};
     for (auto &e : tlb) e = {};
     tlb_valid_count = 0;
-    tlb_last = ~0u;
+    tlb_last[0] = tlb_last[1] = ~0u;
+    slb_last[0] = slb_last[1] = 0;
     // Boot code runs 64-bit and in hypervisor state.
     regs.msr = MSR_SF | MSR_HV;
     cycles = 0;

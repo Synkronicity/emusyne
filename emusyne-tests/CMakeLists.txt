@@ -375,6 +375,15 @@ if(_tests_xbox360)
         add_test(NAME ppc-xenia COMMAND ppc-xenia-tests)
         set_tests_properties(ppc-xenia PROPERTIES LABELS "cpu;offline" TIMEOUT 300 SKIP_RETURN_CODE 77)
     endif()
+    # The PPE's TLB and SLB, loaded with the second boot stage's own entries.
+    add_executable(ppc-tlb-tests "src/cpu-tests/ppc_tlb_tests.cpp")
+    target_link_libraries(ppc-tlb-tests PRIVATE emusyne-lib)
+    target_include_directories(ppc-tlb-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET ppc-tlb-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME ppc-tlb COMMAND ppc-tlb-tests)
+        set_tests_properties(ppc-tlb PROPERTIES LABELS "cpu;offline" TIMEOUT 60)
+    endif()
 endif()
 
 # Instruction decoding for the debugger views; executes no guest code.

@@ -35,8 +35,12 @@ u64 core::regime() const {
            ((m & PPC::MSR_DR) ? 1ull << 27 : 0) | ((m & PPC::MSR_IR) ? 1ull << 28 : 0);
 }
 
-// Hypervisor real mode only; translation with relocation on (MSR IR for fetches, DR for data) is
-// not modelled yet. An address with its top bit set names physical bits 0-41 directly (Book III
+// With relocation on (MSR IR for fetches, DR for data), the SLB entry for the address's segment
+// gives its VSID and page size, and the TLB entry for that virtual page its real page; Book III
+// 4.10.1 decides the access from the SLB's keys, the page's PP, N and G. A miss or a refusal would
+// be an interrupt, which is not modelled: the access faults and the machine stops.
+//
+// With relocation off, an address with its top bit set names physical bits 0-41 directly (Book III
 // 4.2.6). Otherwise, in segment 0, a TLB entry under VSID 0 maps it when one does: CB 8192 loads
 // one for 0x04000000 and branches there with IR off, and CD runs from it before turning on only DR.
 // Cell's documents give real mode no such path, so this is inferred from that code. Failing that,
@@ -44,9 +48,46 @@ u64 core::regime() const {
 // itself).
 translation core::translate(u64 ea, access a) {
     translation t{};
-    if (cpu.regs.msr & (a == access::fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
-        t.what = translation::kind::fault; // callers stop and say why
-        return t;
+    const bool fetch = a == access::fetch;
+    if (cpu.regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
+        t.what = translation::kind::fault;
+        PPC::core::segment seg;
+        if (!cpu.segment_lookup(ea, fetch, seg)) {
+            t.why = fetch ? "no SLB entry for its segment (an instruction segment interrupt)"
+                          : "no SLB entry for its segment (a data segment interrupt)";
+            return t;
+        }
+        t.physical = seg.vsid;
+        PPC::core::tlb_hit hit;
+        if (!cpu.tlb_translate(seg.vsid, ea, seg.shift, fetch, hit)) {
+            t.why = fetch ? "no TLB entry for its page (an instruction storage interrupt)"
+                          : "no TLB entry for its page (a data storage interrupt)";
+            return t;
+        }
+        const u32 pp = hit.rpn & 3;
+        const bool key = (cpu.regs.msr & PPC::MSR_PR) ? seg.kp : seg.ks;
+        if (fetch && (seg.no_execute || (hit.rpn & 4))) {
+            t.why = "a fetch from a no-execute segment or page (an instruction storage interrupt)";
+            return t;
+        }
+        if (fetch && (hit.rpn & 8)) {
+            t.why = "a fetch from a guarded page (an instruction storage interrupt)";
+            return t;
+        }
+        if (key && pp == 0) {
+            t.why = fetch ? "its page allows no access (PP 00, key 1: an instruction storage interrupt)"
+                          : "its page allows no access (PP 00, key 1: a data storage interrupt)";
+            return t;
+        }
+        t.writable = key ? pp == 2 : pp != 3;
+        if (a == access::write && !t.writable) {
+            t.why = "a store to a read-only page (a data storage interrupt)";
+            return t;
+        }
+        t.page_bytes = hit.page_bytes;
+        t.windowed = (ea >> 31) == 0;
+        t.linear = static_cast<u32>(ea);
+        return classify(t, hit.physical);
     }
     u64 physical{};
     t.page_bytes = 0x1000;
@@ -56,9 +97,12 @@ translation core::translate(u64 ea, access a) {
     t.linear = static_cast<u32>(ea & 0x7fffffffull) | (ea >> 63 ? 0x80000000u : 0);
     if (ea >> 63) {
         physical = ea & 0x3ffffffffffull;
-    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu.tlb_translate(0, ea, hit)) {
-        report_unmodelled("xbox360 memory",
-                          "real mode through a TLB entry (VSID 0): inferred from CB and CD, as Cell documents none");
+    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu.tlb_translate(0, ea, 0, fetch, hit)) {
+        if (!said_real_mode_tlb) {
+            said_real_mode_tlb = true;
+            report_unmodelled("xbox360 memory",
+                              "real mode through a TLB entry (VSID 0): inferred from CB and CD, as Cell documents none");
+        }
         physical = hit.physical;
         t.page_bytes = hit.page_bytes;
         t.writable = (hit.rpn & 3) != 3;
@@ -67,6 +111,11 @@ translation core::translate(u64 ea, access a) {
             report_unmodelled("xbox360 memory", "a real-mode address past segment 0: HRMOR ORed in, no TLB lookup");
         physical = (ea & 0x3ffffffffffull) | (cpu.regs.hrmor & 0x3fffff00000ull);
     }
+    return classify(t, physical);
+}
+
+// Which backing a physical address is in.
+translation core::classify(translation t, u64 physical) {
     // RAM's protected views: bit 40 marks one, bits 32-39 choose how it is encrypted or hashed and
     // with which key, and the low word is the RAM address. CB 8192 clears and copies itself to
     // 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB of its data with another mode byte. The split
@@ -76,8 +125,10 @@ translation core::translate(u64 ea, access a) {
         t.what = translation::kind::ram;
         t.physical = physical;
     } else if ((physical >> 40) == 1 && (physical & 0xffffffffull) < RAM_SIZE) {
-        report_unmodelled("xbox360 memory", "a protected RAM view (by its mode byte) read as plain RAM",
-                          (physical >> 32) & 0xff);
+        if (const u8 mode = (physical >> 32) & 0xff; !said_view_mode[mode]) {
+            said_view_mode[mode] = true;
+            report_unmodelled("xbox360 memory", "a protected RAM view (by its mode byte) read as plain RAM", mode);
+        }
         t.what = translation::kind::ram;
         t.physical = physical & 0xffffffffull;
     } else {
@@ -191,12 +242,16 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     return false;
 }
 
+// An access translation refused: the interrupt it would raise is not modelled, so the machine stops.
+void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
+    cpu.stop("%s of %u bytes at %016llx (VSID %llx): %s, not modelled", what, size,
+             static_cast<unsigned long long>(ea), static_cast<unsigned long long>(t.physical), t.why);
+}
+
 u64 core::load(u64 ea, u32 size, access a) {
     const translation t = translate(ea, a);
     if (t.what == translation::kind::fault) {
-        cpu.stop("%s of %u bytes at %016llx: MSR %s set, and translation with relocation on is not modelled",
-                 a == access::fetch ? "fetch" : "read", size, static_cast<unsigned long long>(ea),
-                 a == access::fetch ? "IR" : "DR");
+        fault(t, ea, size, a == access::fetch ? "fetch" : "read");
         return 0;
     }
     if (const u8 *p = bytes_at(t, size, false)) {
@@ -227,8 +282,7 @@ u64 core::read(u64 ea, u32 size) {
 void core::write(u64 ea, u32 size, u64 value) {
     const translation t = translate(ea, access::write);
     if (t.what == translation::kind::fault) {
-        cpu.stop("write of %u bytes at %016llx: MSR DR set, and translation with relocation on is not modelled", size,
-                 static_cast<unsigned long long>(ea));
+        fault(t, ea, size, "write");
         return;
     }
     if (!t.writable)

@@ -110,6 +110,16 @@ void core::report_stop() {
                      static_cast<unsigned long long>(r.gpr[i]), i + 1, static_cast<unsigned long long>(r.gpr[i + 1]),
                      i + 2, static_cast<unsigned long long>(r.gpr[i + 2]), i + 3,
                      static_cast<unsigned long long>(r.gpr[i + 3]));
+    // XBOX360_RAM_DUMP=path writes RAM there as it stands, to read the code that ran.
+    if (const char *path = test_env("XBOX360_RAM_DUMP"); path && ram) {
+        if (FILE *f = std::fopen(path, "wb")) {
+            std::fwrite(ram.get(), 1, RAM_SIZE, f);
+            std::fclose(f);
+            std::fprintf(stderr, "[xbox360]   RAM written to %s\n", path);
+        } else {
+            std::fprintf(stderr, "[xbox360]   cannot write RAM to %s\n", path);
+        }
+    }
     if (const translation t = translate(r.pc, access::fetch); t.what != translation::kind::fault)
         if (const u8 *p = bytes_at(t, 4, false)) {
             const u32 op = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];

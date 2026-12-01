@@ -54,13 +54,15 @@ static constexpr u64 CYCLES_PER_FRAME = 3'200'000'000ull / 60;
 enum class access : u8 { read, write, fetch };
 struct translation {
     enum class kind : u8 { ram, other, fault } what{};
-    u64 physical{};   // ram: the offset in RAM; other: the physical address
+    u64 physical{};   // ram: the offset in RAM; other: the physical address; fault: the VSID, if found
     u64 page_bytes{}; // the aligned run around the address that maps alike
     bool writable{};
     // The layer's 32-bit window address, when the address has one. Real mode folds a top-bit address
-    // to bit 31; any address with bits 32-62 set, or bit 31 without the top bit, has none.
+    // to bit 31; any address with bits 32-62 set, or bit 31 without the top bit, has none. With
+    // relocation on an address below 2 GB is its own window address.
     bool windowed{};
     u32 linear{};
+    const char *why{}; // fault: the exception the machine would take, which is not modelled
 };
 
 struct core final : jsm_system {
@@ -115,10 +117,15 @@ struct core final : jsm_system {
     translation translate(u64 ea, access a);
     u64 mapping_changes{};
     bool mmu_trace{};
+    // Reports made on every access, said once without the report helper's lookup.
+    bool said_real_mode_tlb{};
+    std::array<bool, 256> said_view_mode{};
 
 private:
+    translation classify(translation t, u64 physical);
     u8 *bytes_at(const translation &t, u32 size, bool writing);
     u64 load(u64 ea, u32 size, access a);
+    void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);

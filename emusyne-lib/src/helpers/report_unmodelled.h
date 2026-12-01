@@ -16,13 +16,15 @@ struct said_call {
     const char *area{}, *what{};
     u64 value{};
 };
-inline constexpr u32 said_slots = 1024;
+// Room for many more reports than a run makes: a full table would send every call down the locked
+// path (one Xbox 360 boot reports ~1300 distinct register values).
+inline constexpr u32 said_bits = 14, said_slots = 1u << said_bits;
 inline std::array<said_call, said_slots> said_calls{};
 inline u32 said_slot(const char *area, const char *what, u64 value) {
     const u64 h = (static_cast<u64>(reinterpret_cast<uintptr_t>(area)) ^
                    (static_cast<u64>(reinterpret_cast<uintptr_t>(what)) << 1) ^ (value * 0x9e3779b97f4a7c15ull)) *
                   0xbf58476d1ce4e5b9ull;
-    return static_cast<u32>(h >> 54) & (said_slots - 1);
+    return static_cast<u32>(h >> (64 - said_bits));
 }
 }
 

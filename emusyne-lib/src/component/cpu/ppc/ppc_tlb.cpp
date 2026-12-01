@@ -9,7 +9,8 @@
 //   TLB_VPN (948):   AVPN 15:56 (VA 15:56), L 61 (large page), V 63; writing it commits the entry.
 //   TLB_RPN (949):   ARPN 22:50, LP 51 (large page size select; for a 4 KB page, RPN bit 51),
 //                    AC 54, R 55, C 56, W 57, I 58, M 59, G 60, N 61, PP 62:63.
-// A virtual address is VSID || the effective address's low 28 bits (Book III 4.4).
+// A virtual address is VSID || the effective address's low 28 bits (Book III 4.4); the VSID is the
+// SLB's, found by the effective address's top 36 bits (its ESID).
 namespace PPC {
 
 namespace {
@@ -18,6 +19,9 @@ constexpr u64 RPN_ADDRESS = 0x3fffffff000ull; // RPN 22:51
 constexpr u64 RPN_LP = 1ull << 12;
 constexpr u64 RPN_R = 1ull << 8, RPN_W = 1ull << 6, RPN_M = 1ull << 4;
 constexpr u64 VPN_L = 1ull << 2;
+// slbmte's words (Book III Figure 32; the PPE's LP at RS 59, Handbook 4.2.5.1).
+constexpr u64 SLB_V = 1ull << 27;
+constexpr u64 SLB_KS = 1ull << 11, SLB_KP = 1ull << 10, SLB_N = 1ull << 9, SLB_L = 1ull << 8, SLB_LP = 1ull << 4;
 
 // The congruence class the PPE's hash gives a virtual page (Handbook Figure 4-3).
 u32 tlb_class(u64 vsid, u32 offset_page, u32 shift) {
@@ -54,7 +58,8 @@ void core::tlb_drop(u32 slot) {
             tlb_valid[i] = tlb_valid[--tlb_valid_count];
             break;
         }
-    if (tlb_last == slot) tlb_last = ~0u;
+    for (u32 &last : tlb_last)
+        if (last == slot) last = ~0u;
     const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
     mapping_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
 }
@@ -124,21 +129,51 @@ void core::tlb_commit() {
     }
 }
 
-bool core::tlb_translate(u64 vsid, u64 ea, tlb_hit &hit) {
+bool core::segment_lookup(u64 ea, bool fetch, segment &out) {
+    const u64 esid = ea >> 28;
+    const auto matches = [&](u32 i) { return (regs.slb[i].esid & SLB_V) && (regs.slb[i].esid >> 28) == esid; };
+    // Software keeps at most one entry per ESID (Handbook 4.2.5.2), so the last hit, if it still
+    // matches, is the one.
+    u32 &last = slb_last[fetch];
+    if (!matches(last)) {
+        u32 i = 0;
+        while (i < 64 && !matches(i)) ++i;
+        if (i == 64) return false;
+        last = i;
+    }
+    const u64 v = regs.slb[last].vsid;
+    out.vsid = (v >> 12) & VSID_MASK;
+    out.shift = (v & SLB_L) ? large_page_shift(v & SLB_LP) : 12;
+    out.ks = v & SLB_KS;
+    out.kp = v & SLB_KP;
+    out.no_execute = v & SLB_N;
+    return true;
+}
+
+bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) {
     const u64 offset = ea & 0x0fffffffull;
     const u8 lpid = regs.lpidr & 31;
     const auto matches = [&](u32 slot) {
         const tlb_entry &e = tlb[slot];
-        return e.valid() && e.vsid == vsid && e.lpid == lpid && (offset >> e.shift) == e.offset_page;
+        return e.valid() && e.vsid == vsid && e.lpid == lpid && (!shift || e.shift == shift) &&
+               (offset >> e.shift) == e.offset_page;
     };
+    u32 &last = tlb_last[fetch];
     u32 slot = ~0u;
-    if (tlb_last != ~0u && matches(tlb_last)) slot = tlb_last;
-    else
-        for (u32 i = 0; i < tlb_valid_count; ++i)
-            if (matches(tlb_valid[i])) {
-                slot = tlb_last = tlb_valid[i];
-                break;
-            }
+    if (last != ~0u && matches(last)) slot = last;
+    else {
+        // As the hardware looks: the page's class by the hash, then its four ways. Every entry sits
+        // in its own hash's class (tlb_commit checks it). Without a size (real mode), each size the
+        // TLB holds is tried.
+        static constexpr u32 sizes[] = {12, 16, 20, 24};
+        for (const u32 s : sizes) {
+            if (shift && s != shift) continue;
+            const u32 base = tlb_class(vsid, static_cast<u32>(offset >> s), s) * TLB_WAYS;
+            for (u32 way = 0; way < TLB_WAYS && slot == ~0u; ++way)
+                if (matches(base + way)) slot = last = base + way;
+            if (slot != ~0u) break;
+        }
+    }
     if (slot == ~0u) return false;
     const tlb_entry &e = tlb[slot];
     const u64 page = 1ull << e.shift;
