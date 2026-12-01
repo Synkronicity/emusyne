@@ -196,7 +196,6 @@ i32 NVxx_host_renderer::serve(void *, void *request) noexcept {
                 { // TEMP
                     const bool job = NVxx::core::on_pull_job;
                     jsm::render_census.service_by_ns[job][what & 7].fetch_add(ns, std::memory_order_relaxed);
-                    jsm::render_census.service_by_n[job][what & 7].fetch_add(1, std::memory_order_relaxed);
                     static const bool each = [] { const char *v = std::getenv("NVXX_LONG_SERVICE"); return v && *v && *v != '0'; }();
                     if (each && ns >= 5'000'000) std::fprintf(stderr, "[long-service] kind %u on %s %.1f ms\n", what, job ? "the job" : "the CPU's thread", static_cast<f64>(ns) / 1e6);
                 }
