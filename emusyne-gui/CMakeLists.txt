@@ -78,6 +78,8 @@ target_sources(
         src/voice_audio.cpp
         src/voice_audio.h
         src/virtual_input.cpp
+        src/steel_battalion_panel.cpp
+        src/steel_battalion_panel.h
         src/xbox_render_inspector.cpp
         src/xbox_saves_page.cpp
         src/xbox_saves_page.h

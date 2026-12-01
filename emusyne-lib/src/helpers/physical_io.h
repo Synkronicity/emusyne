@@ -219,6 +219,9 @@ struct JSM_CONTROLLER {
     std::vector<HID_analog_axis> analog_axes{};
     std::vector<HID_digital_button> digital_buttons{};
     struct { f32 low{}, high{}; u32 duration_ms{}; u64 seq{}; } rumble{};
+    // What a device shows or keeps itself, by its own numbering: lamps a game lights (0 off to 15 full) and the
+    // positions of latching switches, dials and levers (the Steel Battalion controller's: steel_battalion.h).
+    std::vector<u8> indicators{};
 };
 
 struct JSM_HEX_KEYPAD {

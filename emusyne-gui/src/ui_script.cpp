@@ -144,6 +144,10 @@ void ui_script::step(ImGuiIO &io, console_ui &console, bool &quit) {
         press.button.button = verb == "click" ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
         press.button.timestamp = SDL_GetTicksNS();
         console.note_mouse(press);
+    } else if (verb == "down" || verb == "up") {
+        // The left button held down until an up step, for drags (mouse steps between them move it).
+        point(false);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, verb == "down");
     } else if (verb == "motion") {
         SDL_Event event{};
         event.type = SDL_EVENT_MOUSE_MOTION;

@@ -2,6 +2,12 @@
 
 struct full_system;
 class AppSettings;
+struct emulation_session;
+struct device_interface_instance;
+
+// The 1-based port an interface's device is attached to (its port id's number, else the port's place on its
+// parent), as the virtual controller windows number it.
+int catalog_interface_port(const emulation_session &session, const device_interface_instance &interface);
 
 // Renders virtual controller / keyboard windows for systems that support them.
 // Called from inside update_input() so that virtual presses are ORed into
