@@ -12,6 +12,13 @@ constexpr u32 CONTROL[2] = {0x2028, 0x2128};
 constexpr u32 READBACK[2] = {0x20a8, 0x21a8};
 constexpr u32 COMMAND[2] = {0x202c, 0x212c};
 constexpr u32 WRITE_DATA[2] = {0x2030, 0x2130};
+// Each channel's data capture register: what the chips drive on the data lines.
+constexpr u32 CAPTURE[2] = {0x203c, 0x213c};
+// The chips' ID byte: DQ[3:0] the vendor, DQ[7:4] the revision (GDDR3 datasheets: Infineon
+// HYB18H512321AF 4.3.6, Samsung K4J52324QC, Hynix H5RS5223CFR). Which chips a first Xenon board
+// has is not settled: these are Samsung's (vendor 1; the K4J52324QC is a 512 Mbit part of 2005),
+// revision 0, which no datasheet lists. CB 8192 knows vendors 1, 2 (Qimonda) and 6 (Hynix).
+constexpr u8 CHIP_ID = 0x01;
 // The second rank's addresses (inferred; see core::command).
 constexpr u64 RANK_BIT = 1ull << 28;
 
@@ -69,6 +76,10 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
                 std::snprintf(why, why_size, "memory channel %d: a raw write to bank %u with no row open", ch, bank);
                 return false;
             }
+            if (value & 0x6000) {
+                std::snprintf(why, why_size, "memory channel %d: a raw write to one chip group (%08x)", ch, value);
+                return false;
+            }
             if (address & 0x1d00) {
                 std::snprintf(why, why_size, "memory channel %d: a raw write to column %03x, whose bits 8, 10-12 "
                               "have no known place", ch, address);
@@ -120,7 +131,15 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
             return true;
         case 0b001: report_unmodelled("xbox360 Xenos GPU", "raw memory command: refresh (no effect modelled)"); return true;
         case 0b000:
-            report_unmodelled("xbox360 Xenos GPU", "raw memory command: mode register set (no effect modelled)", value);
+            // Bank bits 0-1 choose the register: 0 the mode register, 1 the extended one, whose bit 10
+            // (A10) turns the vendor ID onto the data lines until a write with it clear (GDDR3
+            // datasheets). Bits 13 and 14 select the chip groups, active low: CB's other commands
+            // leave both clear, and it reads the ID of each group with the other's bit set.
+            if ((bank & 3) == 1)
+                for (u32 g = 0; g < 2; ++g)
+                    if (!(value >> (13 + g) & 1)) c.id_out[g] = (address >> 10) & 1;
+            report_unmodelled("xbox360 Xenos GPU", "raw memory command: mode register set (only the vendor ID output "
+                              "modelled)", value);
             return true;
         case 0b111: return true; // no operation
         default:
@@ -142,6 +161,20 @@ bool core::command(int ch, u32 value, char *why, size_t why_size) {
 // setting CB writes ends 306h), and bits 8-9 of the control register choose what the readback
 // shows. No document gives either.
 bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
+    if (const int ch = channel_of(CAPTURE, offset); ch >= 0) {
+        // Byte lanes 0 and 2 are the first chip group's DQ[7:0], 1 and 3 the second's (as CB reads
+        // them, steps 1503-1564); lines no chip drives read high (Infineon's datasheet: after the
+        // ID output ends "the data bus is driven back to HIGH").
+        value = 0;
+        for (u32 lane = 0; lane < 4; ++lane)
+            value |= static_cast<u32>(channels[ch].id_out[lane & 1] ? CHIP_ID : 0xff) << (8 * lane);
+        if (channels[ch].id_out[0] || channels[ch].id_out[1])
+            report_unmodelled("xbox360 Xenos GPU", "memory chips' ID read: Samsung, revision 0 (a choice; see CHIP_ID)");
+        else
+            report_unmodelled("xbox360 Xenos GPU", "memory data capture read with nothing driven: all lines high");
+        if (trace) std::fprintf(stderr, "[xbox360 mc] channel %d capture: %08x\n", ch, value);
+        return true;
+    }
     const int ch = channel_of(READBACK, offset);
     if (ch < 0) return regs.read(offset, value, why, why_size);
     if (!has_loaded[ch]) {

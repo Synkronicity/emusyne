@@ -25,6 +25,8 @@ struct core {
         std::deque<u32> queued{};
         std::array<u32, 8> open_row{};
         std::array<bool, 8> row_open{};
+        // Per chip group (command bits 13 and 14, active-low selects): driving its ID on DQ.
+        std::array<bool, 2> id_out{};
     };
     std::array<channel, 2> channels{};
     // RAM, which the channels' writes reach.

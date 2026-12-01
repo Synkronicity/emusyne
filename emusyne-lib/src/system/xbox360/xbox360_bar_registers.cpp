@@ -37,6 +37,7 @@ bool block::read(u32 offset, u32 &value, char *why, size_t why_size) {
                 return false;
             case unwritten::flush: report_unmodelled(flush_area, registers[i].what); break;
             case unwritten::scratch: report_unmodelled(scratch_area, registers[i].what); break;
+            case unwritten::rmw: report_unmodelled(rmw_area, registers[i].what); break;
         }
         value = 0;
         return true;
@@ -84,9 +85,9 @@ static constexpr declared bridge_registers[] = {
     {0x1020004, "+0x1020004", unwritten::stop},
     {0x1020008, "+0x1020008", unwritten::stop},
     {0x1040000, "+0x1040000", unwritten::stop},
-    {0x1040024, "+0x1040024", unwritten::stop},
+    {0x1040024, "+0x1040024", unwritten::rmw}, // sets bit 27 (step 5750)
     {0x1060030, "+0x1060030", unwritten::stop},
-    {0x1060034, "+0x1060034", unwritten::stop},
+    {0x1060034, "+0x1060034", unwritten::rmw}, // sets bits 10-12 to 100b (step 5742)
 };
 
 // Before RAM is trained the script keeps its state in GPU registers. 0xE4000010-0x2C are written
@@ -197,14 +198,16 @@ block xenos_bridge() {
             "xbox360 Xenos bridge register written: kept, no effect modelled",
             "xbox360 Xenos bridge register read back as last written",
             "xbox360 Xenos bridge register read before written (a flush read): 0",
-            "xbox360 Xenos bridge scratch register read before written: power-on value unknown, 0"};
+            "xbox360 Xenos bridge scratch register read before written: power-on value unknown, 0",
+            "xbox360 Xenos bridge register read-modify-written before written: power-on value unknown, 0"};
 }
 
 block xenos_gpu() {
     return {"PCI Xenos GPU BAR0", gpu_registers, "xbox360 Xenos GPU register written: kept, no effect modelled",
             "xbox360 Xenos GPU register read back as last written",
             "xbox360 Xenos GPU register read before written (a flush read): 0",
-            "xbox360 Xenos GPU scratch register read before written: power-on value unknown, 0"};
+            "xbox360 Xenos GPU scratch register read before written: power-on value unknown, 0",
+            "xbox360 Xenos GPU register read-modify-written before written: power-on value unknown, 0"};
 }
 
 } // namespace XBOX360::BAR
