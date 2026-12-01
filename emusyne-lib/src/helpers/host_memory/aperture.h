@@ -8,6 +8,12 @@ static constexpr u32 HOST_DISPATCH_FALLBACK_PAGES = 1;
 static constexpr u64 HOST_DISPATCH_TOTAL_BYTES =
     HOST_DISPATCH_APERTURE_BYTES * HOST_DISPATCH_BACKING_BANKS;
 static constexpr size_t HOST_DISPATCH_GUEST_PAGE_BYTES = size_t{4096} << SLOT_SHIFT;
+// A slot per 1 << (3 - SLOT_SHIFT) bytes of guest code: every byte for x86 (SLOT_SHIFT 3), every
+// 4-byte instruction for a fixed-width set (1). Publications keep the byte offset in the page; the
+// slot is that offset scaled.
+static_assert(SLOT_SHIFT <= 3, "an 8-byte slot covers at least one byte of guest code");
+static constexpr u32 HOST_DISPATCH_SLOTS_PER_PAGE = HOST_DISPATCH_GUEST_PAGE_BYTES / sizeof(void *);
+static constexpr u32 dispatch_slot(u32 offset) { return offset >> (3 - SLOT_SHIFT); }
 
 struct window_context;
 struct dispatch_suffix_dependency;
