@@ -4,9 +4,6 @@
 #include <vector>
 #include "../interpreter/decode.h"
 
-#ifndef SH4_SMC_FLUSH_ONLY
-#define SH4_SMC_FLUSH_ONLY 1
-#endif
 #ifndef SH4_HARDLINK_AUDIT
 #define SH4_HARDLINK_AUDIT 0
 #endif
@@ -177,18 +174,8 @@ struct sh4_block_store {
         sh4_block_t *const *slots = l2[(off & 0xFF'FFFFu) >> 12];
         return slots ? slots[(off & 0xFFFu) >> 1] : nullptr;
     }
-#if SH4_SMC_FLUSH_ONLY
     void mark_dirty(u32) {}
     void mark_dirty_range(u32, u32) {}
-#else
-    void mark_dirty(u32 off) { page_ver[(off & 0xFF'FFFF) >> 12]++; }
-    void mark_dirty_range(u32 off, u32 len) {
-        off &= 0xFF'FFFF;
-        u32 first_page = off >> 12, last_page = (len > 1 ? off + len - 1 : off) >> 12;
-        if (last_page >= NPAGES) last_page = NPAGES - 1;
-        for (u32 p = first_page; p <= last_page; p++) page_ver[p]++;
-    }
-#endif
     u32 span_pages(const sh4_block_t *block) const {
         u32 first_page = block->start_off >> 12;
         u32 last_page = (block->start_off + (block->byte_span ? block->byte_span - 1 : 0)) >> 12;

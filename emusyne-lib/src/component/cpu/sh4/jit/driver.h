@@ -25,9 +25,6 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &layout, const sh4_mir_d
     auto new_reg = [&](const char *name) { return MIR_new_func_reg(ctx, func, MIR_T_I64, name); };
     MIR_reg_t prev_block = new_reg("cb"), next_block = new_reg("s"), pc = new_reg("pc"), off = new_reg("off"), start_off = new_reg("so"), fpscr = new_reg("fpscr"),
               slice = new_reg("slice"), block_flag = new_reg("bsl"), jit_va = new_reg("jva"), code = new_reg("code");
-#if !SH4_SMC_FLUSH_ONLY
-    MIR_reg_t byte_span = new_reg("bspan"), last_page = new_reg("pend"), first_page = new_reg("p0"), extra_pages = new_reg("npg"), page_ver = new_reg("pv"), block_ver = new_reg("v0");
-#endif
     MIR_label_t Lloop = MIR_new_label(ctx), Lslow = MIR_new_label(ctx), Lhit = MIR_new_label(ctx), Lret = MIR_new_label(ctx);
     auto append = [&](MIR_insn_t insn) { MIR_append_insn(ctx, func_item, insn); };
     auto reg_op = [&](MIR_reg_t reg) { return MIR_new_reg_op(ctx, reg); };
@@ -86,23 +83,6 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &layout, const sh4_mir_d
         append(Lfd_ok);
     };
     emit_leg(dispatch.b_link_next, Lleg_miss);
-#if SH4_SMC_FLUSH_ONLY
-#else
-    emit2(MIR_MOV, reg_op(byte_span), mem_op(MIR_T_U32, dispatch.b_byte_span, next_block, 0, 1));
-    emit3(MIR_ADD, reg_op(last_page), reg_op(start_off), reg_op(byte_span));
-    emit3(MIR_SUB, reg_op(last_page), reg_op(last_page), int_op(1));
-    emit3(MIR_URSH, reg_op(last_page), reg_op(last_page), int_op(12));
-    emit3(MIR_URSH, reg_op(first_page), reg_op(start_off), int_op(12));
-    emit2(MIR_MOV, reg_op(page_ver), mem_op(MIR_T_U32, dispatch.page_ver, gcpu, first_page, 4));
-    emit2(MIR_MOV, reg_op(block_ver), mem_op(MIR_T_U32, dispatch.b_ver0, next_block, 0, 1));
-    branch(MIR_BNE, Lslow, reg_op(page_ver), reg_op(block_ver));
-    branch(MIR_BEQ, Lhit, reg_op(last_page), reg_op(first_page));
-    emit3(MIR_SUB, reg_op(extra_pages), reg_op(last_page), reg_op(first_page));
-    branch(MIR_BGT, Lslow, reg_op(extra_pages), int_op(1));
-    emit2(MIR_MOV, reg_op(page_ver), mem_op(MIR_T_U32, dispatch.page_ver, gcpu, last_page, 4));
-    emit2(MIR_MOV, reg_op(block_ver), mem_op(MIR_T_U32, dispatch.b_ver0 + 4, next_block, 0, 1));
-    branch(MIR_BNE, Lslow, reg_op(page_ver), reg_op(block_ver));
-#endif
     append(Lhit);
 #ifdef DC_DIAG_JIT
     emit2(MIR_MOV, reg_op(tmp), mem_op(MIR_T_I64, dispatch.drv_fast, gcpu, 0, 1));
@@ -194,7 +174,6 @@ inline void *sh4_mir::build_driver(const sh4_mir_layout &layout, const sh4_mir_d
     return MIR_gen(ctx, func_item);
 }
 
-#if SH4_EPI_SHARE
 inline void *sh4_mir::build_epi_handler(const sh4_mir_layout &layout, const sh4_mir_dispatch &dispatch) {
     if (!ctx) init();
     MIR_module_t mod = MIR_new_module(ctx, "sh4epimod");
@@ -268,6 +247,5 @@ inline void *sh4_mir::build_epi_handler(const sh4_mir_layout &layout, const sh4_
     MIR_link(ctx, MIR_set_gen_interface, nullptr);
     return MIR_gen(ctx, func_item);
 }
-#endif
 
 }

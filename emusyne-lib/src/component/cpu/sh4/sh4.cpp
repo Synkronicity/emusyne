@@ -364,16 +364,12 @@ core::~core() {
     if (jit_hardlink) fprintf(stderr, "[hardlink] detect=%llu fills=%llu TOTAL fast-path hits=%llu\n", (unsigned long long)dbg_hl_detect, (unsigned long long)dbg_hl_fill, (unsigned long long)dbg_hardlink_hits);
     if (jit_bakelink) fprintf(stderr, "[bakelink] mode=%u baked=%llu requeues=%llu\n", jit_bakelink,
         (unsigned long long)dbg_bake_baked, (unsigned long long)dbg_bake_requeue);
-#if SH4_VAMAP
     if (vamap_on)
         fprintf(stderr, "[vamap] driver-leg hits=%llu | residual C resolves=%llu\n",
                 (unsigned long long)dbg_vamap_hit, (unsigned long long)dbg_link_calls);
 #endif
-#endif
-#if SH4_VAMAP
     free(vamap);
     vamap = nullptr;
-#endif
     async_jit.stop();
     for (void *c : async_ctxs) {
         auto *mir_ctx = static_cast<sh4_mir *>(c);

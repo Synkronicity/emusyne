@@ -36,7 +36,7 @@ def main():
     flags += ['-Werror', '-fsyntax-only', '-x', 'c++', '-']
     cases = [(h, []) for h in HEADERS]
     cases += [(h, ['-DSH4_NOIMPL']) for h in ('interpreter/opcodes.h', 'cached/build.h', 'jit/compiler.h')]
-    cases += [(h, ['-DSH4_SMC_FLUSH_ONLY=0', '-DSH4_HARDLINK_AUDIT=1', '-DSH4_FPX_AUDIT=1', '-DDC_LOCKSTEP_DIAG=1', '-DDC_JIT_PROFILE=1', '-DDC_SH4_PROF=1', '-DDC_CF_VERIFY=1', '-DDC_FD_COUNT=1', '-DDC_FLATCHK=1', '-DDC_PTCOUNT=1', '-DDC_PRPIN_STATS=1'])
+    cases += [(h, ['-DSH4_HARDLINK_AUDIT=1', '-DSH4_FPX_AUDIT=1', '-DDC_LOCKSTEP_DIAG=1', '-DDC_JIT_PROFILE=1', '-DDC_SH4_PROF=1', '-DDC_CF_VERIFY=1', '-DDC_FD_COUNT=1', '-DDC_FLATCHK=1', '-DDC_PTCOUNT=1', '-DDC_PRPIN_STATS=1'])
               for h in ('cached/block.h', 'jit/compiler.h', 'diagnostics/profiler.h')]
     def check(case):
         header, defines = case
