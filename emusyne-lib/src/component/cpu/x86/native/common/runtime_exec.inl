@@ -789,46 +789,6 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
             }
         }
 #endif
-        if (st->linkcache && code_page_version) {
-            auto *lc = static_cast<typename J::link_cache_entry *>(native_link_cache);
-            auto *set = &lc[((regs.EIP >> 2) & (st->lc_entries / st->lc_assoc - 1)) * st->lc_assoc];
-            auto &le = (st->lc_assoc == 2 && set[1].eip == regs.EIP && set[0].eip != regs.EIP)
-                           ? set[1]
-                           : set[0];
-            const bool demote = st->lc_assoc == 2 && &le == &set[0] && le.entry &&
-                                le.eip != regs.EIP;
-            const u32 lp0 = nb->key.physical_start >> 12;
-            const u32 lp1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
-            if (lp0 == lp1) {
-                if (demote) set[1] = set[0];
-#if defined(PC_CI_RUNTIME_PROFILES)
-                if (!le.entry) st->lc_fills++;
-                else if (le.eip != regs.EIP) st->lc_conflicts++;
-                else {
-                    st->lc_refreshes++;
-#if defined(PC_CI_RUNTIME_PROFILES)
-                    if (st->stats) [[unlikely]] {
-                        if (le.mode_key != native_link_mode_key) st->lc_m_cs++;
-                        else {
-                            if (le.agen != fetch_a_link_epoch) st->lc_m_walk++;
-                            else if (native_state_mask & le.req) st->lc_m_mask++;
-                            else if (code_page_version[le.tphys] != le.vv) st->lc_m_version++;
-                            else st->lc_m_ghost++;
-                        }
-                    }
-#endif
-                }
-#endif
-                le.entry = nullptr;
-                le.eip = regs.EIP;
-                le.mode_key = native_link_mode_key;
-                le.tphys = lp0;
-                le.req = nb->required_mask;
-                le.vv = code_page_version[lp0];
-                le.agen = fetch_a_link_epoch;
-                le.entry = nb->entry;
-            }
-        }
         if (st->slowlink && st->slcache && code_page_version) {
             const u32 sp0 = nb->key.physical_start >> 12;
             const u32 sp1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
@@ -870,48 +830,6 @@ u64 core<V>::native_burst_step(void *source, u32 source_eip) {
         auto *pnb = source_nb ? source_nb
                               : static_cast<typename J::native_block *>(native_burst_prev);
         const u32 pnb_eip = source_nb ? source_eip : native_burst_prev_eip;
-        if (
-            !st->host_dispatch_only &&
-            pnb && code_page_version && (pnb_eip >> 12) == (regs.EIP >> 12)) {
-            const u32 p0 = nb->key.physical_start >> 12;
-            const u32 p1 = (nb->key.physical_start + nb->key.byte_span - 1) >> 12;
-            if (p0 == p1
-                && pnb->owner_vp == &code_page_version[p0]
-                ) {
-                if (pnb->edge_agen != fetch_a_link_epoch) {
-                    pnb->edge_entry[0] = nullptr;
-                    pnb->edge_entry[1] = nullptr;
-                    pnb->edge_agen = fetch_a_link_epoch;
-                }
-                for (u32 i = 0; i < 2; i++) {
-                    if (pnb->edge_entry[i]) {
-                        if (pnb->edge_eip[i] == regs.EIP) {
-                            if (source_nb) {
-                                pnb->edge_entry[i] = nullptr;
-                                pnb->edge_req[i] = nb->required_mask;
-                                pnb->edge_vv[i] = code_page_version[p0];
-                                pnb->edge_tgt[i] = nb;
-                                pnb->edge_entry[i] = nb->entry;
-#if defined(PC_CI_RUNTIME_PROFILES)
-                                st->edge_refreshes++;
-#endif
-                            }
-                            break;
-                        }
-                        continue;
-                    }
-                    pnb->edge_eip[i] = regs.EIP;
-                    pnb->edge_req[i] = nb->required_mask;
-                    pnb->edge_vv[i] = code_page_version[p0];
-                    pnb->edge_tgt[i] = nb;
-                    pnb->edge_entry[i] = nb->entry;
-#if defined(PC_CI_RUNTIME_PROFILES)
-                    st->edge_fills++;
-#endif
-                    break;
-                }
-            }
-        }
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (st->stats && pnb) {
             const bool same_page = (pnb_eip >> 12) == (regs.EIP >> 12);

@@ -73,7 +73,7 @@
     static u64 catalog_config_id(const state *st) {
         const u64 values[] = {
             st->ccall, st->x87fast, st->x87inline, st->x87bulkspill,
-            st->retstack, st->x87notemode, st->x87precision,
+            UINT64_C(0), st->x87notemode, st->x87precision,
             st->el1_direct_read, st->write_through_mask, st->timestamp_tick_divisor, st->xbox_cpuid,
             st->timestamp_rate_numerator,
             st->fault_site_meta, X86_JIT_SHARED_BOUNDARY, X86_JIT_GPR_PIN,

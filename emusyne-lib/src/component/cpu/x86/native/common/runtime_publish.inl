@@ -701,9 +701,6 @@ void core<V>::native_promote_site(void *artifact, u32 cell, promoted_site kind) 
             return false;
         };
 
-        if (st->lcache)
-            for (u32 n = 0; n < st->lc_entries; n++)
-                if (old_code(st->lcache[n].entry)) st->lcache[n].entry = nullptr;
         J::forget_slow_links(*st, old_artifact, J::FPV_COUNT);
 
         auto &promotions = demote ? st->checked_demotions
@@ -841,9 +838,6 @@ void core<V>::native_promote_checked_memory(void *artifact) {
             return false;
         };
 
-        if (st->lcache)
-            for (u32 n = 0; n < st->lc_entries; n++)
-                if (old_code(st->lcache[n].entry)) st->lcache[n].entry = nullptr;
         J::forget_slow_links(*st, old_artifact, old_count);
 
         st->checked_memory_promotions++;
@@ -979,19 +973,6 @@ void *core<V>::native_build_copied(decoded_block &block, void *like_artifact, u3
         candidate->dbg_eip = segd[SEG_CS].base + regs.EIP;
         candidate->rs_call = candidate->rs_ret = 0;
         candidate->rs_fallthrough = 0;
-        if (st->retstack && candidate->icount) {
-            const auto &terminal = candidate->cells[candidate->icount - 1];
-            if (terminal.opcode == 0xC2 || terminal.opcode == 0xC3) {
-                candidate->rs_ret = 1;
-            } else if (terminal.opcode == 0xE8 ||
-                       (terminal.opcode == 0xFF && ((terminal.modrm >> 3) & 7) == 2)) {
-                const u32 fallthrough = regs.EIP + candidate->key.byte_span;
-                if ((fallthrough >> 12) == (regs.EIP >> 12)) {
-                    candidate->rs_call = 1;
-                    candidate->rs_fallthrough = fallthrough;
-                }
-            }
-        }
         candidate->wait_loop = J::wait_loop_shape(*candidate);
         J::note_wait_roles(this, block, *candidate);
 
@@ -1206,18 +1187,6 @@ void core<V>::native_note_entry(decoded_block &block) {
                 nb->dbg_eip = segd[SEG_CS].base + regs.EIP;
                 nb->rs_call = nb->rs_ret = 0;
                 nb->rs_fallthrough = 0;
-                if (st->retstack && nb->icount) {
-                    const auto &wt = nb->cells[nb->icount - 1];
-                    if (wt.opcode == 0xC2 || wt.opcode == 0xC3) nb->rs_ret = 1;
-                    else if (wt.opcode == 0xE8 ||
-                             (wt.opcode == 0xFF && ((wt.modrm >> 3) & 7) == 2)) {
-                        const u32 wf = regs.EIP + nb->key.byte_span;
-                        if ((wf >> 12) == (regs.EIP >> 12)) {
-                            nb->rs_call = 1;
-                            nb->rs_fallthrough = wf;
-                        }
-                    }
-                }
                 nb->wait_loop = J::wait_loop_shape(*nb);
                 J::note_wait_roles(this, block, *nb);
 #if defined(PC_CI_RUNTIME_PROFILES)
@@ -1286,19 +1255,6 @@ void core<V>::native_note_entry(decoded_block &block) {
         nb->dbg_eip = segd[SEG_CS].base + regs.EIP;
         nb->rs_call = nb->rs_ret = 0;
         nb->rs_fallthrough = 0;
-        if (st->retstack && nb->icount) {
-            const auto &rs_term = nb->cells[nb->icount - 1];
-            const u8 rs_op = rs_term.opcode;
-            if (rs_op == 0xC2 || rs_op == 0xC3) {
-                nb->rs_ret = 1;
-            } else if (rs_op == 0xE8 || (rs_op == 0xFF && ((rs_term.modrm >> 3) & 7) == 2)) {
-                const u32 ft = regs.EIP + nb->key.byte_span;
-                if ((ft >> 12) == (regs.EIP >> 12)) {
-                    nb->rs_call = 1;
-                    nb->rs_fallthrough = ft;
-                }
-            }
-        }
         nb->wait_loop = J::wait_loop_shape(*nb);
         J::note_wait_roles(this, block, *nb);
 #if defined(PC_CI_RUNTIME_PROFILES)

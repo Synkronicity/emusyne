@@ -433,7 +433,6 @@
         uintptr_t lo{}, hi{};
         native_block *block{};
     };
-    static constexpr u32 LINK_CACHE_DEFAULT = 4096;
     static constexpr u32 SLOW_LINK_DEFAULT = 65536;
 
     struct native_family {
@@ -619,21 +618,16 @@
         bool ccall{true};
         bool x87fast{true};
         bool x87bulkspill{true};
-        bool retstack{true};
         bool spec{true};
         u32 cold_floor{4};
         u32 cold_limit{};
         u32 threshold{};
-        bool linkcache{true};
         bool host_dispatch{};
-        bool host_dispatch_only{};
         u64 host_dispatch_fills{}, host_dispatch_excluded{};
         u64 host_dispatch_ci_owner_fills{};
 #if defined(PC_CI_RUNTIME_PROFILES)
         u64 host_dispatch_ci_handoffs{};
 #endif
-        u32 lc_entries{LINK_CACHE_DEFAULT};
-        u32 lc_assoc{1};
         struct link_cache_free {
             void operator()(link_cache_entry *p) const { std::free(p); }
         };
@@ -644,9 +638,7 @@
             return link_cache_table(
                 static_cast<link_cache_entry *>(std::calloc(entries, sizeof(link_cache_entry))));
         }
-        link_cache_table lcache;
         bool slowlink{true};
-        bool sl_refill{true};
         u32 sl_entries{SLOW_LINK_DEFAULT};
         u32 sl_assoc{4};
         link_cache_table slcache;

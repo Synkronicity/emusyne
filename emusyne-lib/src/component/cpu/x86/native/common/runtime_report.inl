@@ -341,9 +341,6 @@ native_policy_snapshot core<V>::native_policy_debug() const {
         const char *dispatch_shape = "hot/slow pointer aperture";
         add("block dispatch", std::string(dispatch_shape) +
             ", enabled=" + yesno(st->host_dispatch) +
-            ", aperture-only=" + yesno(st->host_dispatch_only) +
-            ", retstack=" + yesno(st->retstack) +
-            ", l1-linkcache=" + yesno(st->linkcache) +
             ", l2-linkcache=" + yesno(st->slowlink));
 #if defined(__aarch64__)
         add("source boundary", "normalized deadline, direct aperture jump, separate cold epilogue");

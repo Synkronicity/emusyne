@@ -181,11 +181,11 @@
                 "raw-read=%u raw-write=%u "
                 "el1-direct-read=%u\n",
                 static_cast<u32>(X86_JIT_SHARED_BOUNDARY),
-                static_cast<u32>(st->linkcache), static_cast<u32>(st->slowlink),
+                0u, static_cast<u32>(st->slowlink),
                 static_cast<u32>(static_cast<bool>(st->slcache)),
                 0u,
                 static_cast<u32>(st->host_dispatch),
-                static_cast<u32>(st->host_dispatch_only),
+                1u,
                 1u, 1u,
                 static_cast<u32>(st->el1_direct_read));
         fprintf(f, "# R seq generation context type host_start host_end guest_eip physical "

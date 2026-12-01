@@ -27,7 +27,7 @@ bool x86_native_jit<V>::compile_pinned_integer(MIR_context_t mc, state *st, nati
         const bool real_mode = !(nb->key.mode & 2u);
         const bool segmented = st->para_segmented && (nb->key.mode & 6u) == 2u;
         const native_region_layout *region = nb->region.get();
-        if (!st->para_enabled || !st->host_dispatch || !st->host_dispatch_only ||
+        if (!st->para_enabled || !st->host_dispatch ||
            (region && !st->para_regions) || st->tiered_compilation || !nb->icount ||
            !((nb->key.mode & 1u) || (real_mode && st->para_real_mode) || segmented)) return false;
         // SS.B, not the code size, sizes the stack pointer: SP wraps at 64K on a 16-bit stack.

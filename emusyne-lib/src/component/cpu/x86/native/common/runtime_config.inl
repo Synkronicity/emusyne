@@ -414,23 +414,8 @@ void core<V>::native_bring_up() {
         native_fault_flag_nzcv = st->fault_flag_nzcv =
             X86_JIT_FLAG_NZCV && st->fault_flag_pin;
         st->host_dispatch = true;
-        st->host_dispatch_only = true;
-        if (st->host_dispatch_only) {
-            st->retstack = false;
-            st->linkcache = false;
-            st->sl_refill = false;
-        }
-        if (st->linkcache && !st->lcache) {
-            st->lcache = J::state::allocate_link_cache(st->lc_entries);
-            native_link_cache = st->lcache.get();
-        } else if (!st->linkcache) {
-            native_link_cache = nullptr;
-        }
-        bool need_slow_directory = st->slowlink && st->linkcache;
-        need_slow_directory = need_slow_directory ||
-                              (st->slowlink && st->host_dispatch_only);
-        if (need_slow_directory)
-            st->slcache = J::state::allocate_link_cache(st->sl_entries);
+        native_link_cache = nullptr;
+        if (st->slowlink) st->slcache = J::state::allocate_link_cache(st->sl_entries);
         native_slow_link_cache = st->slcache.get();
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         st->diagnostics = execution_options.native_diagnostics;
@@ -742,9 +727,6 @@ void core<V>::native_reset() {
         st->checked_demotion_queue.clear();
         st->checked_ram_runs = {};
         st->cache.clear();
-        if (st->lcache)
-            memset(st->lcache.get(), 0,
-                   sizeof(typename J::link_cache_entry) * st->lc_entries);
         if (st->slcache)
             memset(st->slcache.get(), 0,
                    sizeof(typename J::link_cache_entry) * st->sl_entries);
