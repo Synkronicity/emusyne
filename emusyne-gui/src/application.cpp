@@ -7401,7 +7401,7 @@ static void render_microphone_settings(AppSettings &settings, voice_audio &voice
         ImGui::BulletText("%s", label.c_str());
         ImGui::Indent(16.0f);
         choose("Microphone", label, false);
-        choose("Earpiece", label, true);
+        if (voice.has_earpiece(label)) choose("Earpiece", label, true);
         ImGui::Unindent(16.0f);
         ImGui::PopID();
     }

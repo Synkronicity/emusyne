@@ -65,7 +65,8 @@ void controller::refresh_slots() {
 void controller::name_slots() {
     for (u8 n = 0; n < 2; ++n) {
         if (voices[n])
-            std::snprintf(voices[n]->voice.voice.label, sizeof voices[n]->voice.voice.label, "Xbox Communicator %u%c",
+            std::snprintf(voices[n]->voice.voice.label, sizeof voices[n]->voice.voice.label, "%s %u%c",
+                          voices[n]->kind == communicator::variant::karaoke ? "Xbox Karaoke Microphone" : "Xbox Communicator",
                           console_port ? console_port : 1u, n ? 'B' : 'A');
         if (!slots[n]) continue;
         auto &storage = slots[n]->storage.removable_storage;

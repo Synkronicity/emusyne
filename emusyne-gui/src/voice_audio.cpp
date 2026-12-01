@@ -228,7 +228,7 @@ std::string voice_label(const physical_io_device &pio) {
 }
 
 bool live(const physical_io_device *pio) {
-    return pio && pio->kind == HID_VOICE && pio->connected && pio->enabled && pio->voice.mic && pio->voice.headset &&
+    return pio && pio->kind == HID_VOICE && pio->connected && pio->enabled && pio->voice.mic &&
            pio->voice.sample_rate;
 }
 } // namespace
@@ -260,6 +260,7 @@ struct voice_audio::impl {
     bool transmitting{};
     std::vector<voice_link> links;
     std::vector<std::string> labels;
+    std::vector<std::string> earpieces; // the labels of live devices with one
 
     std::unique_ptr<capture> monitor;
     bool monitor_asked{};
@@ -467,6 +468,7 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
     });
 
     d.labels.clear();
+    d.earpieces.clear();
     for (physical_io_device *pio : voices) {
         if (!live(pio)) continue;
         auto at = std::find_if(d.links.begin(), d.links.end(), [&](const voice_link &l) { return l.pio == pio; });
@@ -484,6 +486,8 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
         const std::string input = settings.get_voice_device(label, false);
         const std::string output = settings.get_voice_device(label, true);
         if (std::find(d.labels.begin(), d.labels.end(), label) == d.labels.end()) d.labels.push_back(label);
+        if (pio->voice.headset && std::find(d.earpieces.begin(), d.earpieces.end(), label) == d.earpieces.end())
+            d.earpieces.push_back(label);
 
         // Another choice: the host device opens again for it. Another voice rate (the game chose one) only
         // retunes the resamplers, in their callbacks.
@@ -501,7 +505,7 @@ void voice_audio::update(AppSettings &settings, std::span<physical_io_device *co
         if (reads != l.reads_seen) { l.reads_seen = reads; l.read_at = now; }
         if (writes != l.writes_seen) { l.writes_seen = writes; l.written_at = now; }
         const bool mic_used = l.read_at != steady::time_point{} && now - l.read_at < in_use_for;
-        const bool ear_used = l.written_at != steady::time_point{} && now - l.written_at < in_use_for;
+        const bool ear_used = pio->voice.headset && l.written_at != steady::time_point{} && now - l.written_at < in_use_for;
         if (!mic_used) close(l.mic);
         if (!ear_used) close(l.ear);
         if (l.mic) l.mic->voice_rate.store(rate, std::memory_order_relaxed);
@@ -632,6 +636,10 @@ float voice_audio::meter(AppSettings &settings, const std::string &choice) {
 }
 
 const std::vector<std::string> &voice_audio::live_labels() const { return p->labels; }
+
+bool voice_audio::has_earpiece(const std::string &label) const {
+    return std::find(p->earpieces.begin(), p->earpieces.end(), label) != p->earpieces.end();
+}
 
 bool voice_audio::family_takes_voice(const core_family_description &family) {
     // Walked once a system: its machines' device types, and every device their ports take, for a voice interface.
