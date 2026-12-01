@@ -22,7 +22,40 @@ void core::reset() {
     outgoing = {};
     outgoing_words = reply_words = 0;
     replies.clear();
+    gpio = {};
+    gpio_written = {};
 }
+
+namespace {
+constexpr u32 gpio_offsets[core::GPIO_REGISTERS] = {0x20, 0x24, 0x28, 0x30, 0x34, 0x38, 0x40, 0x44, 0x48};
+constexpr const char *gpio_read_reports[core::GPIO_REGISTERS] = {
+    "GPIO output enables (+0x20) read before written: reads 0 (reset value not documented)",
+    "GPIO register +0x24 (role not documented) read before written: reads 0",
+    "GPIO register +0x28 (role not documented) read before written: reads 0",
+    "GPIO register +0x30 (role not documented) read before written: reads 0",
+    "GPIO output levels (+0x34) read before written: reads 0 (reset value not documented)",
+    "GPIO register +0x38 (role not documented) read before written: reads 0",
+    "GPIO register +0x40 (role not documented) read before written: reads 0",
+    "GPIO register +0x44 (role not documented) read before written: reads 0",
+    "GPIO register +0x48 (role not documented) read before written: reads 0",
+};
+constexpr const char *gpio_write_reports[core::GPIO_REGISTERS] = {
+    "GPIO output enables (+0x20) written: kept, no pin modelled",
+    "GPIO register +0x24 written: kept, its role not documented",
+    "GPIO register +0x28 written: kept, its role not documented",
+    "GPIO register +0x30 written: kept, its role not documented",
+    "GPIO output levels (+0x34) written: kept, no pin modelled",
+    "GPIO register +0x38 written: kept, its role not documented",
+    "GPIO register +0x40 written: kept, its role not documented",
+    "GPIO register +0x44 written: kept, its role not documented",
+    "GPIO register +0x48 written: kept, its role not documented",
+};
+int gpio_index(u32 offset) {
+    for (u32 i = 0; i < core::GPIO_REGISTERS; ++i)
+        if (gpio_offsets[i] == offset) return static_cast<int>(i);
+    return -1;
+}
+} // namespace
 
 // The SMC's answers. Only commands with a documented reply are here.
 bool core::handle(const message &m, char *why, size_t why_size) {
@@ -77,13 +110,25 @@ bool core::read(u32 offset, u32 &value, char *why, size_t why_size) {
             }
             return true;
         case 0x94: value = replies.empty() ? 0 : 4; return true;
-        default: break;
+        default:
+            if (const int g = gpio_index(offset); g >= 0) {
+                if (!gpio_written[g]) report_unmodelled("xbox360 SMC", gpio_read_reports[g]);
+                value = gpio[g];
+                return true;
+            }
+            break;
     }
     std::snprintf(why, why_size, "PCI SMC BAR0 +0x%x: read not modelled", offset);
     return false;
 }
 
 bool core::write(u32 offset, u32 value, char *why, size_t why_size) {
+    if (const int g = gpio_index(offset); g >= 0) {
+        report_unmodelled("xbox360 SMC", gpio_write_reports[g], value);
+        gpio[g] = value;
+        gpio_written[g] = true;
+        return true;
+    }
     switch (offset) {
         case 0x14: {
             const char c = static_cast<char>(value & 0xff);

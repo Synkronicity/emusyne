@@ -167,6 +167,8 @@ struct core final : jsm_system {
     u64 regime() const;
     translation translate(u64 ea, access a);
     u64 mapping_changes{};
+    // HID6 as last spread to every core (mapping_changed).
+    u64 hid6_seen{};
     bool mmu_trace{};
     // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
     // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and

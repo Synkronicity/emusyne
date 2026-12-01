@@ -186,7 +186,9 @@ bool core::boot_stand_in() {
     // page of 16 MB (HID6 LB = 10 00). The entry's flags (R, C, M, read-write) are a choice.
     report_unmodelled("xbox360 stand-in boot ROM",
                       "HID6's page sizes and the boot page's TLB entry, as inferred from CB and CD");
-    cpu().shared->hid[6] = (cpu().shared->hid[6] & ~(0xfull << 44)) | (0b1000ull << 44);
+    // One HID6 for the chip (see mapping_changed).
+    hid6_seen = (cpu().shared->hid[6] & ~(0xfull << 44)) | (0b1000ull << 44);
+    for (auto &c : cores) c.hid[6] = hid6_seen;
     cpu().write_spr(947, 0x208);                   // class 0x20, way 0
     cpu().write_spr(949, SRAM_BASE | 0x192);       // R, C, M, PP 10
     cpu().write_spr(948, (BOOT_PAGE_EA >> 23 << 7) | 0x5); // EA 36:40, L, V; VSID 0

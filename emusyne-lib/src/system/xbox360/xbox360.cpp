@@ -140,6 +140,7 @@ void core::reset() {
     xlat = {};
     ++xlat_epoch;
     mapping_changes = 0;
+    hid6_seen = 0;
     xenos_gpu.ram = ram;
     xenos_gpu.ram_size = RAM_SIZE;
     boot_stand_in();

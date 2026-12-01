@@ -157,6 +157,30 @@ translation core::classify(translation t, u64 physical) {
 void core::mapping_changed(const PPC::mapping_change &c) {
     ++mapping_changes;
     ++xlat_epoch;
+    // HRMOR and HID6 are taken as one register each for the chip: a core's committed write reaches
+    // every core. Only the boot loaders write them (CB and CD, on core 0: HRMOR at 0x30036A4,
+    // 0x3003884 and 0x40005A0, HID6 at 0x3003484 to 0x3009844 in RAM after the boot), and the
+    // hypervisor sets its per-core registers (HID1, LPCR) on every core itself, yet its first start
+    // of a secondary thread (the reset vector through 0x1CA0) keeps its per-thread area at
+    // real-mode 0x6_0003_0000 + 8 KB a thread, which reaches RAM's hashed view only through core
+    // 0's HRMOR, and writes TLB entries for 16 MB pages, which need core 0's HID6 page sizes.
+    // Cell's documents cannot tell (one PPE core); the Xenon emulator gives every core the same
+    // HID6 at power-on and leaves the other cores' HRMOR at 0.
+    if (c.kind == PPC::mapping_change::real_mode_offset) {
+        report_unmodelled("xbox360 memory", "HRMOR taken as one register for the chip: a write reaches every core "
+                                            "(inferred from the hypervisor's secondary-thread start)");
+        for (auto &other : cores)
+            if (&other != cpu().shared) {
+                other.hrmor = cpu().shared->hrmor;
+                other.hrmor_staged = false;
+            }
+    }
+    if (c.kind == PPC::mapping_change::context && cpu().shared->hid[6] != hid6_seen) {
+        hid6_seen = cpu().shared->hid[6];
+        report_unmodelled("xbox360 memory", "HID6 taken as one register for the chip: a write reaches every core "
+                                            "(inferred from the hypervisor's secondary-thread start)");
+        for (auto &other : cores) other.hid[6] = hid6_seen;
+    }
     if (!mmu_trace) return;
     static const char *const kinds[] = {"TLB entry", "segment", "all segments", "HRMOR", "translation context"};
     std::fprintf(stderr, "[xbox360 mmu] %s changed: vsid %llx [%llx, %llx) at %016llx\n", kinds[c.kind],
