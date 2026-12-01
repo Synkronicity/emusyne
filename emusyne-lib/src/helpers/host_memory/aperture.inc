@@ -151,6 +151,7 @@ static bool refresh_dispatch_fallback(u8 bank, void *fallback) {
 }
 
 static bool handle_host_dispatch_fault(u8 *address) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_dispatch.enabled) return false;
     const uintptr_t fault = reinterpret_cast<uintptr_t>(address);
     const uintptr_t slow_begin = reinterpret_cast<uintptr_t>(g_dispatch.slow_aperture);
@@ -348,6 +349,7 @@ static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page) 
 }
 
 void host_dispatch_invalidate(u32 physical_page) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_dispatch.enabled || physical_page >= dispatch_ram_pages())
         return;
     drop_parked_page(physical_page);
@@ -369,6 +371,7 @@ void host_dispatch_invalidate(u32 physical_page) {
 }
 
 void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
+    [[maybe_unused]] const layer_guard held_layer;
     const u32 physical_page = physical >> 12;
     if (!g_dispatch.enabled || physical_page >= dispatch_ram_pages() ||
         phase > CODE_WRITE_REARM)
@@ -524,6 +527,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
 }
 
 bool host_dispatch_invalidate_bank(u8 bank) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_dispatch.enabled || bank >= HOST_DISPATCH_BACKING_BANKS ||
         !load_dispatch_fallback(bank))
         return false;
@@ -570,11 +574,13 @@ bool host_dispatch_invalidate_bank(u8 bank) {
 }
 
 void host_dispatch_reset() {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_dispatch.enabled) return;
     reset_host_dispatch_mappings();
 }
 
 void host_dispatch_invalidate_all() {
+    [[maybe_unused]] const layer_guard held_layer;
     invalidate_all_host_dispatch_targets();
 }
 
@@ -583,6 +589,7 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
                             u32 byte_span, u32 *owner_version, u8 *owner_rearm,
                             u32 second_physical_page,
                             validation_chain *validations) {
+    [[maybe_unused]] const layer_guard held_layer;
     const u32 first_room = 0x1000u - (physical & 0xfffu);
     const bool straddles = second_physical_page != UINT32_MAX;
     if (straddles && (byte_span <= first_room || byte_span - first_room > 0x1000u))
@@ -598,6 +605,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    u32 byte_span, u32 *owner_version, u8 *owner_rearm,
                                    const dispatch_source_span *sources, u32 source_count,
                                    validation_chain *validations) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (bank >= HOST_DISPATCH_BACKING_BANKS) return nullptr;
     if (!g_dispatch.enabled || !vcpu().current || !vcpu().current->dispatch || !entry ||
         bank >= HOST_DISPATCH_BACKING_BANKS ||

@@ -39,7 +39,7 @@ static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
 static u32 ram_page_count();
 
 static void sync_current_context() {
-    if (vcpu().current)
+    if (VCPUS == 1 && vcpu().current)
         vcpu().current->mapped_linear_pages = vcpu().mapped_linear_pages;
 }
 
@@ -192,6 +192,7 @@ static void revoke_linear_view(window_context *context, u32 page) {
 }
 
 void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const std::vector<u64> *write_only) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!vcpu().window_pool || end <= begin) return;
     const u32 first = begin >> 12, last = std::min<u32>((end - 1) >> 12, ram_page_count() - 1);
     if (first > last) return;
@@ -234,9 +235,10 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
     }
 }
 
-void note_pending_settle() { g_counters.pending_settles++; }
+void note_pending_settle() { [[maybe_unused]] const layer_guard held_layer; g_counters.pending_settles++; }
 
 void invalidate(u32 linear) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!vcpu().window_pool) return;
     g_counters.invlpgs++;
     const u32 page = linear >> 12;
@@ -253,6 +255,7 @@ bool context_cache_active() {
 }
 
 void protect_code_page(u32 physical_page) {
+    [[maybe_unused]] const layer_guard held_layer;
     policy_code_page_protecting(physical_page);
     if (!vcpu().window_pool || !vcpu().mapped_linear_page || !write_alias_possible(physical_page)) return;
     for (window_context *context : g_context_set.all) {
@@ -336,7 +339,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
         }
     }
     if (!vcpu().listed_page[linear_page]) {
-        vcpu().mapped_linear_page[vcpu().mapped_linear_pages++] = linear_page;
+        vcpu().mapped_linear_page[mapped_linear_count()++] = linear_page;
         vcpu().listed_page[linear_page] = 1;
     }
     policy_page_mapped(linear_page);
@@ -378,6 +381,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
 
 
 bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!vcpu().window_pool || !g_backing.ram) return false;
     if (!count || count > LINEAR_PAGES || (linear & 0xFFFu) || (physical & 0xFFFu))
         return false;
@@ -444,6 +448,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
 }
 
 bool map_page(u32 linear, u32 physical, bool write) {
+    [[maybe_unused]] const layer_guard held_layer;
     return map_pages(linear & ~0xFFFu, physical & ~0xFFFu, 1, write);
 }
 

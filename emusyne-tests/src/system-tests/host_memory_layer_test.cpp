@@ -24,6 +24,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -246,6 +248,103 @@ static void **slot_page(u8 *base, u8 bank, u32 page) {
                                      static_cast<u64>(page) * HOST_DISPATCH_GUEST_PAGE_BYTES);
 }
 
+// Several vCPUs at once: each thread binds its own vCPU, takes a context (two threads to each), and
+// maps, revokes and protects pages that the others map too. In turns by a seeded schedule, so a
+// failure replays; or freely, for the thread sanitizer. Returns a digest of the windows.
+static u64 xorshift(u64 &x) {
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    return x;
+}
+
+static bool windows_agree(window_context *context, u32 regions) {
+    bool ok = true;
+    for (u32 t = 0; t < regions; t++)
+        for (u32 n = 0; n < 16; n++) {
+            const u32 page = (0x80'0000 + t * 0x10'0000) / 4096 + n;
+            const u8 flags = context->mapping_flags[page];
+            if ((flags & ALL_VIEWS) && !context->physical_page[page]) ok = false;
+            if (!context->physical_page[page] && (flags & ALL_VIEWS)) ok = false;
+        }
+    // The mapped-page list: distinct, listed, and every listed page in it.
+    std::vector<u8> seen(LINEAR_PAGES / 8 + 1, 0);
+    for (u32 n = 0; n < context->mapped_linear_pages; n++) {
+        const u32 page = context->mapped_linear_page[n];
+        if ((seen[page / 8] >> (page % 8)) & 1 || !context->listed_page[page]) ok = false;
+        seen[page / 8] |= static_cast<u8>(1u << (page % 8));
+    }
+    // Each alias list: linked both ways, each member listed under that physical page, no cycle.
+    for (u32 physical = 0x30; physical < 0x40; physical++) {
+        u32 at = context->alias_head[physical], prev = 0, steps = 0;
+        while (at && steps++ < 4096) {
+            if (context->alias_listed[at - 1] != physical + 1 || context->alias_prev[at - 1] != prev) ok = false;
+            prev = at;
+            at = context->alias_next[at - 1];
+        }
+        if (at) ok = false;
+    }
+    return ok;
+}
+
+static u64 storm(window_context *const *contexts, u64 seed, bool turns) {
+    constexpr u32 threads = VCPUS, ops = 400;
+    std::vector<u32> schedule(threads * ops);
+    {
+        u64 x = seed | 1;
+        std::vector<u32> left(threads, ops);
+        for (u32 &who : schedule) {
+            u32 pick;
+            do pick = static_cast<u32>(xorshift(x) % threads); while (!left[pick]);
+            left[pick]--;
+            who = pick;
+        }
+    }
+    {
+        const layer_guard held;
+        invalidate_context(contexts[0]);
+        invalidate_context(contexts[1]);
+    }
+    std::atomic<u32> step{0};
+    std::vector<std::thread> pool;
+    for (u32 t = 0; t < threads; t++)
+        pool.emplace_back([&, t] {
+            bind_vcpu(t);
+            {
+                const layer_guard held;
+                activate_context(contexts[t % 2]);
+            }
+            u64 x = ((seed + t) * 0x9E37'79B9'7F4A'7C15ull) | 1;
+            for (u32 n = 0; n < ops; n++) {
+                if (turns)
+                    while (schedule[step.load(std::memory_order_acquire)] != t) std::this_thread::yield();
+                const u64 r = xorshift(x);
+                const u32 linear = 0x80'0000 + t * 0x10'0000 + static_cast<u32>(r % 16) * 0x1000;
+                const u32 physical = 0x3'0000 + static_cast<u32>((r >> 8) % 16) * 0x1000;
+                switch ((r >> 16) % 4) {
+                case 0:
+                case 1: (void)map_page(linear, physical, (r >> 20) & 1); break;
+                case 2: invalidate(linear); break;
+                default: protect_code_page(physical >> 12); break;
+                }
+                if (turns) step.fetch_add(1, std::memory_order_release);
+            }
+        });
+    for (std::thread &each : pool) each.join();
+    bind_vcpu(0);
+    u64 digest = 0xCBF2'9CE4'8422'2325ull;
+    for (u32 c = 0; c < 2; c++) {
+        CHECK(windows_agree(contexts[c], threads));
+        for (u32 t = 0; t < threads; t++)
+            for (u32 n = 0; n < 16; n++) {
+                const u32 page = (0x80'0000 + t * 0x10'0000) / 4096 + n;
+                digest = (digest ^ contexts[c]->mapping_flags[page]) * 0x100'0000'01B3ull;
+                digest = (digest ^ contexts[c]->physical_page[page]) * 0x100'0000'01B3ull;
+                digest = (digest ^ contexts[c]->alias_listed[page]) * 0x100'0000'01B3ull;
+            }
+        digest = (digest ^ contexts[c]->mapped_linear_pages) * 0x100'0000'01B3ull;
+    }
+    return digest;
+}
+
 static int run() {
     g_host_page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     console_diagnostics = false;
@@ -423,6 +522,12 @@ static int run() {
         bind_vcpu(1);
         CHECK(vcpu().current == b);
         bind_vcpu(0);
+        window_context *const both[2] = {a, b};
+        const u64 first = storm(both, 0x5EED, true), again = storm(both, 0x5EED, true);
+        CHECK(first == again);
+        (void)storm(both, 0xF2EE, false);
+        const layer_guard held;
+        activate_context(a);
     }
 
     (void)initial;

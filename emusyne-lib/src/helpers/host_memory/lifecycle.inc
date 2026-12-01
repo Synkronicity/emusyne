@@ -1,6 +1,8 @@
 bool install_mapping_backend(const mapping_backend &backend) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.machine || g_backing.backend.map || !backend.backing || !backend.window ||
-        !backend.map || !backend.protect || !backend.unmap || vcpu().mapped_linear_pages)
+        !backend.map || !backend.protect || !backend.unmap ||
+        (VCPUS == 1 ? vcpu().mapped_linear_pages : vcpu().current ? vcpu().current->mapped_linear_pages : 0))
         return false;
     for (auto *context : g_context_set.all) {
         if (context->mapped_linear_pages) return false;
@@ -28,10 +30,11 @@ bool install_mapping_backend(const mapping_backend &backend) {
     return true;
 }
 
-void remove_mapping_backend() { g_backing.backend = {}; }
+void remove_mapping_backend() { [[maybe_unused]] const layer_guard held_layer; g_backing.backend = {}; }
 
 bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
            u8 **read_window_out, u8 **write_window_out, u32 **physical_page_out) {
+    [[maybe_unused]] const layer_guard held_layer;
     if (g_backing.machine) return false;
 #if defined(_WIN32)
     if (!g_backing.window_reserver) {
@@ -306,6 +309,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 }
 
 void teardown() {
+    [[maybe_unused]] const layer_guard held_layer;
     if (!g_backing.machine) return;
     policy_teardown_begin();
     publish_context_token(nullptr);

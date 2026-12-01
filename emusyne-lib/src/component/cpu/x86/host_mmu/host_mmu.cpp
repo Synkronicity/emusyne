@@ -36,6 +36,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -777,7 +778,7 @@ static void retire_mutated_tables(window_context *context) {
         if (table < pages) written[table] = 0;
     context->mutated_tables.clear();
     context->mapped_linear_pages = kept;
-    if (context == vcpu().current) vcpu().mapped_linear_pages = kept;
+    if (context == vcpu().current) mapped_linear_count() = kept;
     context->token = next_context_token();
     if (context == vcpu().current) publish_context_token(context);
 }
@@ -1214,8 +1215,8 @@ void memory_timing_projection(X86::memory_timing::projection_pressure &s) {
     using clock = std::chrono::steady_clock;
     const auto begin = clock::now();
     s.available = 1; s.context_key = vcpu().current ? vcpu().current->key : 0;
-    s.listed_pages = vcpu().mapped_linear_pages;
-    for (u32 n = 0; n < vcpu().mapped_linear_pages; ++n) {
+    s.listed_pages = mapped_linear_count();
+    for (u32 n = 0; n < mapped_linear_count(); ++n) {
         const auto flags = vcpu().mapping_flags[vcpu().mapped_linear_page[n]];
         s.live_pages += (flags & (ALL_VIEWS | write_probe_alias)) != 0;
         s.read_pages += (flags & ALL_VIEWS & ~WRITE_VIEWS) != 0;

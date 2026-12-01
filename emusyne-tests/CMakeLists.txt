@@ -193,6 +193,15 @@ add_executable(host-memory-layer-vcpus-test "src/system-tests/host_memory_layer_
 target_include_directories(host-memory-layer-vcpus-test PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
 target_compile_definitions(host-memory-layer-vcpus-test PRIVATE LAYER_TEST_VCPUS=4)
 set_property(TARGET host-memory-layer-vcpus-test PROPERTY COMPILE_WARNING_AS_ERROR ON)
+# The four-vCPU test under the thread sanitizer, where the toolchain has one.
+if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_executable(host-memory-layer-tsan-test "src/system-tests/host_memory_layer_test.cpp")
+    target_include_directories(host-memory-layer-tsan-test PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    target_compile_definitions(host-memory-layer-tsan-test PRIVATE LAYER_TEST_VCPUS=4)
+    target_compile_options(host-memory-layer-tsan-test PRIVATE -fsanitize=thread -O1 -g)
+    target_link_options(host-memory-layer-tsan-test PRIVATE -fsanitize=thread)
+    set_property(TARGET host-memory-layer-tsan-test PROPERTY COMPILE_WARNING_AS_ERROR ON)
+endif()
 
 add_executable(resident-mappings-test "src/system-tests/resident_mappings_test.cpp")
 target_include_directories(resident-mappings-test PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src
@@ -360,7 +369,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST}) # Requires C
 
 # Unit tests that run no guest code through the JIT: ordinary processes on every host.
 set(_process_unit_tests hardware-catalog-smoke hardware-session-smoke input-record-smoke catalog-overscan-smoke
-    audio-ring-smoke head-pose-smoke ymf262-smoke pc-dynamic-clock-smoke dynamic-switch-smoke dynamic-grid-smoke dynamic-pacer-smoke pc-fastmem-runs-test pc-ram-protection-test host-memory-layer-test host-memory-layer-word-test host-memory-layer-vcpus-test resident-mappings-test x86-cold-exit-sharing-smoke net-router-smoke c64-vic2-smoke
+    audio-ring-smoke head-pose-smoke ymf262-smoke pc-dynamic-clock-smoke dynamic-switch-smoke dynamic-grid-smoke dynamic-pacer-smoke pc-fastmem-runs-test pc-ram-protection-test host-memory-layer-test host-memory-layer-word-test host-memory-layer-vcpus-test host-memory-layer-tsan-test resident-mappings-test x86-cold-exit-sharing-smoke net-router-smoke c64-vic2-smoke
     x86-region-decode-tests x86-wait-call-tests x86-fastmem-tests x87-unit-tests)
 if(BUILD_TESTING)
     foreach(target IN LISTS _process_unit_tests)
