@@ -2090,9 +2090,7 @@ static void run_para_integer_contract() {
                     run(128);
                     if(async_test && backend)std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                     m.dispatch.invalidate(0);
-#endif
                 }
                 m.cpu.regs.EIP=0x100;
                 m.cpu.regs.EAX=seed&1?0xffffffff:0x7fffffff;

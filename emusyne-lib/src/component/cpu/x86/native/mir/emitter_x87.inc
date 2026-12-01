@@ -286,7 +286,7 @@
         }
 
         void finish_raw_access() {
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
             clear_staged_adj();
 #else
             finish_fault_helper();

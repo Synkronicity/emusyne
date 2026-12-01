@@ -53,7 +53,6 @@
 #endif
         e.e3(MIR_ADD, e.r(e.t5), e.r(e.veip), offset);
         e.e2(MIR_MOV, e.m(MIR_T_I32, e.L->eip, e.cpu), e.r(e.t5));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         e.e2(MIR_MOV, e.r(e.t0),
              e.i(reinterpret_cast<i64>(&e.nb->host_dispatch_owner_cell.owner)));
         e.e2(MIR_MOV, e.r(e.t0), e.m(MIR_T_I64, 0, e.t0));
@@ -66,8 +65,6 @@
 #endif
         e.e2(MIR_MOV, e.r(e.t0), prefix);
         e.e2(MIR_MOV, e.m(MIR_T_U32, e.L->settled_cycles, e.cpu), e.r(e.t0));
-#else
-#endif
         e.e2(MIR_MOV, e.r(e.t0), e.i(0));
         e.e2(MIR_MOV, e.m(MIR_T_I64, e.L->nbp, e.cpu), e.r(e.t0));
         e.e2(MIR_MOV, e.r(e.t0), e.i(1));
@@ -262,10 +259,8 @@
         e.e2(MIR_MOV, e.m(MIR_T_I64, e.L->nbci, e.cpu), e.r(e.t0));
         e.e2(MIR_MOV, e.r(e.t0), e.i(1));
         e.e2(MIR_MOV, e.m(MIR_T_U8, e.L->vbe, e.cpu), e.r(e.t0));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         e.e2(MIR_MOV, e.r(e.gret),
              e.m(MIR_T_I64, e.L->host_dispatch_forced_boundary, e.cpu));
-#endif
         e.jmp(e.Lexit);
     }
 
@@ -302,14 +297,11 @@
         e.e2(MIR_MOV, e.m(MIR_T_I64, e.L->nbci, e.cpu), e.r(e.t0));
         e.e2(MIR_MOV, e.r(e.t0), e.i(1));
         e.e2(MIR_MOV, e.m(MIR_T_U8, e.L->vbe, e.cpu), e.r(e.t0));
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         e.e2(MIR_MOV, e.r(e.gret),
              e.m(MIR_T_I64, e.L->host_dispatch_forced_boundary, e.cpu));
-#endif
         e.jmp(e.Lexit);
     }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static void emit_fldcw_conditional_boundary(ectx &e) {
         e.mmx_spill(true);
         e.xmm_spill(true);
@@ -328,7 +320,6 @@
         e.jmp(e.Lexit);
     }
 
-#ifdef PC_CI_NATIVE_X87_FLDCW_INLINE
     static void emit_fldcw_inline(ectx &e, MIR_reg_t raw_cw) {
         constexpr i64 cw_keep = 0x1F3F;
         constexpr i64 status_exception_mask = 0x3F;
@@ -385,5 +376,3 @@
         emit_fldcw_conditional_boundary(e);
         e.place(Lcontinue);
     }
-#endif
-#endif

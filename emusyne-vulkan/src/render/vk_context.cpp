@@ -510,6 +510,9 @@ bool vk_context::recreate_swapchain() {
     i32 w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (w <= 0 || h <= 0) return false;
+    // A size that fails is not tried again until the window's size changes.
+    window_pixels_w = w;
+    window_pixels_h = h;
 
     vkDeviceWaitIdle(device);
 
@@ -575,6 +578,12 @@ bool vk_context::recreate_swapchain() {
         vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
     }
     return true;
+}
+
+bool vk_context::follow_window_size() {
+    i32 w = 0, h = 0;
+    if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
+    return w > 0 && h > 0 && (w != window_pixels_w || h != window_pixels_h) && recreate_swapchain();
 }
 
 void vk_context::destroy_swapchain() {

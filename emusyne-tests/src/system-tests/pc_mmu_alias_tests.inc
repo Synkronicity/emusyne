@@ -126,10 +126,8 @@ template<class T> bool alias_matrix() {
 }
 
 int run_checked_alias_contract() {
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
     if (!alias_matrix<u8>() || !alias_matrix<u16>() || !alias_matrix<u32>()) return 1;
     std::puts("PC checked/raw alias lifetime: 69 paired cases PASS");
-#endif
     return 0;
 }
 } // namespace

@@ -183,6 +183,7 @@ void core::configure_cpu(const system_config &config) {
     cpu.set_x87_note_publication(X87::core::NOTE_NONE);
     cpu.set_x87_native_precision(X87::core::NATIVE_FP32);
     gpu.tv_fields = true;
+    gpu.dark_until_start = true;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     if (const char *text = std::getenv("XBOX_COMPILE_DIAG")) {
         X86::cfg_diagnostic::config diagnostics;
@@ -233,14 +234,12 @@ core::~core() {
     cpu.host_mmu_map = nullptr;
     cpu.host_mmu_table_refs = nullptr;
     cpu.host_mmu_fetch_a = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     cpu.host_dispatch_publish = nullptr;
     cpu.host_dispatch_invalidate = nullptr;
     cpu.host_dispatch_code_write = nullptr;
     cpu.host_dispatch_invalidate_bank = nullptr;
     cpu.host_dispatch_invalidate_all = nullptr;
     cpu.host_dispatch_reset = nullptr;
-#endif
 }
 
 static X86::host_mmu::memory_layout alias_layout(core &board) {
@@ -304,7 +303,6 @@ bool core::install_aperture() {
         auto &board = *static_cast<core *>(p);
         return fm::prepare_alias(board.cpu, alias_layout(board), linear, physical, write);
     };
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     cpu.host_dispatch_publish = [](void *, u8 bank, u32 linear, u32 physical,
         void *entry, void *fallback, void *validation, u32 span, u32 *version, u8 *rearm,
         const X86::host_dispatch_source_span *sources, u32 count,
@@ -319,7 +317,6 @@ bool core::install_aperture() {
     cpu.host_dispatch_invalidate_bank = [](void *, u8 bank) { return fm::host_dispatch_invalidate_bank(bank); };
     cpu.host_dispatch_invalidate_all = [](void *) { fm::host_dispatch_invalidate_all(); };
     cpu.host_dispatch_reset = [](void *) { fm::host_dispatch_reset(); };
-#endif
     ram.clear();
     ram.shrink_to_fit();
     cpu.set_fast_ram(shared_ram, ram_size);
@@ -342,9 +339,7 @@ bool core::install_aperture() {
     } else host_ram = nullptr;
     cpu.invalidate_stack_cache();
     cpu.native_mask_refresh();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     cpu.native_host_dispatch_backend_ready();
-#endif
     return true;
 }
 
@@ -452,12 +447,10 @@ void core::reset() {
 
 void core::run_cycles(u64 count) {
     if (!firmware_ready || stopped.valid) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if (!shared_ram) {
         chain_unavailable = true;
         return;
     }
-#endif
     const u64 target = master_cycles + count;
     next_deadline = static_cast<i64>(target);
     const i32 reason = X86_FAULT_SETJMP(cpu.fault_context());

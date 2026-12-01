@@ -234,6 +234,15 @@ struct core {
         u64 sched_id{};
     } CMD{};
 
+    // The second (and third) response of a command. The controller takes new commands once it has given the
+    // first response, so this has its own slot and remembers which command it finishes.
+    struct {
+        u8 cmd{};
+        bool still_sched{};
+        u64 sched_id{};
+        bool running{}; // a second-stage handler is delivering its response
+    } pending{};
+
     struct {
         bool still_sched{};
         u64 sched_id{};
@@ -301,6 +310,7 @@ private:
     void flush_deferred_IRQs();
     bool deliver_deferred(IRQSTRUCT::DEFERREDSTRUCT::DEFERREDSTRUCTITEM &item);
     void schedule_finish(u64 clock);
+    void schedule_pending(u64 clock, bool step3);
     void schedule_read(u64 clock);
     void schedule_step_3(u64 clock);
     void schedule_seek_finish(u64 clock);;

@@ -79,28 +79,9 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
                           const u64 *host_vregs, u64 *resume_pc, bool aperture_overrun,
                           const u64 *host_flags = nullptr, const void *host_fxsave = nullptr) {
 #if defined(EMUSYNE_X64_PARA)
-#if defined(EMUSYNE_X64_PARA)
     visit_client_cpu(cpu, [host_gprs, host_pc, host_vregs, host_flags, host_fxsave](auto &selected_cpu) {
         selected_cpu.host_mmu_fault_publish_native(host_gprs, host_pc, host_vregs, host_flags, host_fxsave);
     });
-#else
-#endif
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
-    // Ordinary C frames are entitled to use x21-x28 for their own locals.
-    visit_client_cpu(cpu, [host_gprs, host_pc, linear, write, host_vregs, host_flags](auto &selected_cpu) {
-        selected_cpu.host_mmu_fault_publish_pins(host_gprs, host_pc, linear, write, host_vregs, host_flags);
-    });
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
-    if (resume_pc && visit_client_cpu(cpu, [&](auto &selected_cpu) {
-            if constexpr (std::remove_reference_t<decltype(selected_cpu)>::hot_slow)
-                return selected_cpu.host_mmu_validation_fault_redirect(
-                    host_pc, linear, write, *resume_pc);
-            else
-                return false;
-        })) return true;
-#endif
-#else
-#endif
     if (aperture_overrun || visit_client_cpu(cpu, [linear](auto &selected_cpu) {
             return selected_cpu.host_mmu_fault_needs_segment_check(linear);
         })) {
@@ -108,12 +89,10 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
     }
     u32 physical{};
-#if defined(PC_CI_ONE_WINDOW)
     // A RMW's load: the instruction's fault is a write's, one fault with W=1 as the hardware's;
     // x86 has no page it may write and not read.
     const bool rmw_load = !write && X86::ci_fault::write_intent(host_pc);
     write |= rmw_load;
-#endif
     if (!visit_client_cpu(cpu, [&](auto &c) { return c.host_mmu_translate(linear, write, physical); })) {
         note_bail(bail_kind::translation);
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
@@ -140,13 +119,10 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         note_bail(bail_kind::pending_ram);
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
     }
-#if defined(PC_CI_ONE_WINDOW)
     if (rmw_load && !direct_lfb &&
         (write_alias_requires_fault(physical) ||
          visit_client_cpu(cpu, [physical](auto &c) { return c.host_mmu_physical_is_code(physical); })))
         write = false;
-#endif
-#if defined(EMUSYNE_X64_PARA)
     if (write && !direct_lfb && resume_pc &&
         visit_client_cpu(cpu, [physical](auto &c) { return c.host_mmu_physical_is_code(physical); })) {
         X86::host_fault::access access{};
@@ -287,7 +263,6 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
                             }));
         }
     }
-#endif
     if (write && !direct_lfb && !release_store_target(cpu, linear, physical)) {
         note_bail(bail_kind::translation);
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
@@ -392,26 +367,13 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         note_bail(bail_kind::host_map);
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
     }
-#if !defined(PC_CI_ONE_WINDOW)
-    // A write translation proves readable + writable and has completed both A and D.
-    if (write)
-        (void)map_pages(first_linear, first_physical, batch_pages, false);
-#endif
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
-    // ucontext restores x21-x28.
-    visit_client_cpu(cpu, [](auto &selected_cpu) { selected_cpu.host_mmu_fault_resume_pins(); });
-#endif
-#if defined(EMUSYNE_X64_PARA)
     visit_client_cpu(cpu, [](auto &selected_cpu) { selected_cpu.host_mmu_fault_resume_native(); });
-#endif
     return true;
 #else
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
     // Ordinary C frames are entitled to use x21-x28 for their own locals.
     visit_client_cpu(cpu, [host_gprs, host_pc, linear, write, host_vregs, host_flags](auto &selected_cpu) {
         selected_cpu.host_mmu_fault_publish_pins(host_gprs, host_pc, linear, write, host_vregs, host_flags);
     });
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if (resume_pc && visit_client_cpu(cpu, [&](auto &selected_cpu) {
             if constexpr (std::remove_reference_t<decltype(selected_cpu)>::hot_slow)
                 return selected_cpu.host_mmu_validation_fault_redirect(
@@ -422,9 +384,6 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         note_fault_outcome(fault_outcome::validation_redirect);
         return true;
     }
-#endif
-#else
-#endif
     if (aperture_overrun || visit_client_cpu(cpu, [linear](auto &selected_cpu) {
             return selected_cpu.host_mmu_fault_needs_segment_check(linear);
         })) {
@@ -432,15 +391,11 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
     }
     u32 physical{};
-#if defined(PC_CI_ONE_WINDOW)
     // A load may be the first touch of an instruction that writes: a denied one reports W=1, as the
     // hardware does.
     const bool write_intent = !write && visit_client_cpu(cpu, [linear](auto &c) {
         return c.host_mmu_fault_cell_writes(linear);
     });
-#else
-    constexpr bool write_intent = false;
-#endif
     if (!visit_client_cpu(cpu, [&](auto &c) {
             return c.host_mmu_translate(linear, write || write_intent, physical);
         })) {
@@ -463,83 +418,10 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         note_bail(bail_kind::pending_ram);
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
     }
-#if defined(PC_CI_ONE_WINDOW)
     if (write_intent && (direct_lfb || !visit_client_cpu(cpu, [physical](auto &c) {
             return c.host_mmu_physical_is_code(physical);
         })))
         write = true;
-#endif
-#if !defined(PC_CI_ONE_WINDOW)
-    if (write && resume_pc) {
-        X86::host_fault::access probe{};
-        u32 first_linear{};
-        const bool described = visit_client_cpu(cpu, [&](auto &c) {
-            return c.host_mmu_fault_memory_access(host_pc, host_gprs, host_vregs, probe) &&
-                   !probe.store && c.host_mmu_write_access_linear(probe, linear, first_linear);
-        });
-        std::array<X86::host_fault::span, 2> parts{};
-        u8 count{};
-        if (described) {
-            if (!X86::host_fault::split_linear(first_linear, probe.size, parts, count)) {
-                note_bail(bail_kind::physical_range);
-                visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
-            }
-            std::array<u32, 2> targets{};
-            for (u8 n = 0; n < count; ++n) {
-                const bool translated = visit_client_cpu(cpu, [&](auto &c) {
-                    return c.host_mmu_translate(parts[n].linear, true, targets[n]);
-                });
-                if (!translated || static_cast<u64>(targets[n]) + parts[n].size > layout.ram_bytes ||
-                    layout.is_lfb(targets[n]) || layout.is_hole(targets[n])) {
-                    note_bail(bail_kind::physical_range);
-                    visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
-                }
-            }
-            if (layout.settle_pending)
-                for (u8 n = 0; n < count; ++n)
-                    if (layout.settle_pending(layout.settle_context, targets[n], parts[n].size, true))
-                        note_pending_settle();
-            for (u8 n = 0; n < count; ++n)
-                if (layout.pending_after_settle(targets[n], true)) {
-                    note_bail(bail_kind::pending_ram);
-                    visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
-                }
-            if (context_cache_active()) {
-                for (u8 n = 0; n < count; ++n) {
-                    u32 table_page{};
-                    const bool found = visit_client_cpu(cpu, [&](auto &c) {
-                        return c.host_mmu_translation_table(parts[n].linear, table_page);
-                    });
-                    if (found && !track_page_table(table_page)) {
-                        note_bail(bail_kind::host_map);
-                        visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
-                    }
-                }
-            }
-            for (u8 n = 0; n < count; ++n) {
-                const u32 guest_page = parts[n].linear & ~0xfffu;
-                const u32 physical_page = targets[n] & ~0xfffu;
-                const bool protected_page = write_alias_requires_fault(targets[n]) ||
-                    visit_client_cpu(cpu, [&](auto &c) {
-                        return c.host_mmu_physical_is_code(targets[n]);
-                    });
-                const bool mapped = protected_page
-                    ? map_write_probe_page(guest_page, physical_page)
-                    : map_page(guest_page, physical_page, true);
-                if (!mapped) {
-                    note_bail(bail_kind::host_map);
-                    visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
-                }
-                (void)map_page(guest_page, physical_page, false);
-            }
-            note_fault_outcome(fault_outcome::write_probe);
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
-            visit_client_cpu(cpu, [](auto &c) { c.host_mmu_fault_resume_pins(); });
-#endif
-            return true;
-        }
-    }
-#endif
     if (write && !direct_lfb && resume_pc &&
         visit_client_cpu(cpu, [physical](auto &c) { return c.host_mmu_physical_is_code(physical); })) {
         X86::host_fault::access access{};
@@ -587,9 +469,7 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
                             note_fault_outcome(release == string_code_store::run
                                                    ? fault_outcome::code_string_release
                                                    : fault_outcome::code_string_early);
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
                 visit_client_cpu(cpu, [](auto &c) { c.host_mmu_fault_resume_pins(); });
-#endif
                 return true;
             }
             if (ordinary_ram) {
@@ -623,9 +503,7 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
                 note_fault_outcome(fault_outcome::code_offsource);
                 visit_client_cpu(cpu, [](auto &c) { c.host_mmu_note_code_store(); });
                 visit_client_cpu(cpu, [](auto &c) { c.host_mmu_promote_code_store_cell(true); });
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
                 visit_client_cpu(cpu, [](auto &c) { c.host_mmu_fault_resume_pins(); });
-#endif
                 return true;
             } else if (ordinary_ram && active_byte_overlap) {
                 if (visit_client_cpu(cpu, [](auto &c) { return c.host_mmu_fault_is_native(); })) {
@@ -649,9 +527,7 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
                     });
                     *resume_pc = committed_resume;
                     note_fault_outcome(fault_outcome::code_source);
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
                     visit_client_cpu(cpu, [](auto &c) { c.host_mmu_fault_resume_pins(); });
-#endif
                     return true;
                 }
             }
@@ -667,35 +543,7 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         note_code_page_fault(physical, hits_decoded_chunk);
 #endif
         note_bail(bail_kind::code_page);
-#if defined(__aarch64__)
         return false;
-#else
-        (void)page_table_write_fault(physical);
-        if (context_cache_active()) {
-            u32 table_page{};
-            const bool found = visit_client_cpu(cpu, [&](auto &selected_cpu) {
-                return selected_cpu.host_mmu_translation_table(linear, table_page);
-            });
-            if (found && !track_page_table(table_page)) {
-                note_bail(bail_kind::host_map);
-                visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
-            }
-        }
-        const bool transitioned = visit_client_cpu(cpu, [physical](auto &selected_cpu) {
-            return selected_cpu.host_mmu_begin_code_write(physical);
-        });
-        const bool mapped = transitioned && map_page(linear, physical, true);
-        if (!mapped) {
-            if (transitioned)
-                visit_client_cpu(cpu, [physical](auto &selected_cpu) {
-                    selected_cpu.host_mmu_cancel_code_write(physical >> 12);
-                });
-            visit_client_cpu(cpu, [](auto &selected_cpu) -> void { selected_cpu.host_mmu_bail(); });
-        }
-        visit_client_cpu(cpu, [](auto &selected_cpu) -> void {
-            selected_cpu.host_mmu_bail(false);
-        });
-#endif
     }
     if (write && !direct_lfb && !release_store_target(cpu, linear, physical)) {
         note_bail(bail_kind::translation);
@@ -766,16 +614,9 @@ template<class C> bool repair_fault(C &cpu, const memory_layout &layout, u32 lin
         note_bail(bail_kind::host_map);
         visit_client_cpu(cpu, [](auto &c) { c.host_mmu_bail(); });
     }
-#if !defined(PC_CI_ONE_WINDOW)
-    // A write translation proves readable + writable and has completed both A and D.
-    if (write)
-        (void)map_pages(first_linear, first_physical, batch_pages, false);
-#endif
     note_fault_outcome(write ? fault_outcome::map_write : fault_outcome::map_read);
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
     // ucontext restores x21-x28.
     visit_client_cpu(cpu, [](auto &selected_cpu) { selected_cpu.host_mmu_fault_resume_pins(); });
-#endif
     return true;
 #endif
 }

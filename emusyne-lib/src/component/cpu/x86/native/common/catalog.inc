@@ -257,9 +257,7 @@
 #if defined(__aarch64__)
         if (!X86_JIT_SHARED_BOUNDARY || !st->async || !c->code_page_version || !st->catalog_loaded ||
             st->catalog_started || st->catalog_compile_order.empty()) return;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         if (st->host_dispatch && !c->native_host_dispatch_backend_available()) return;
-#endif
         if (!st->layout_ready) {
             install_native_pointers(c);
             st->layout = make_layout(c);

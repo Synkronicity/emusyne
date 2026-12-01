@@ -1,4 +1,3 @@
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
 static bool invalidate_host_dispatch_bank_page(u8 bank, u32 physical_page) {
     if (!g_host_dispatch || bank >= HOST_DISPATCH_BACKING_BANKS ||
         physical_page >= dispatch_ram_pages())
@@ -419,7 +418,6 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
         byte_span, owner_version, owner_rearm, &second, straddles ? 1 : 0, validations);
 }
 
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
 static void record_dispatch_fetch_table(u32 linear_page) {
     u32 table{};
     auto &tables = g_current_context->dispatch_fetch_table;
@@ -433,16 +431,13 @@ static void record_dispatch_fetch_table(u32 linear_page) {
         g_current_context->unknown_fetch_tables = true;
     }
 }
-#endif
 
 void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    void *entry, void *fallback, void *validation,
                                    u32 byte_span, u32 *owner_version, u8 *owner_rearm,
                                    const dispatch_source_span *sources, u32 source_count,
                                    X86::host_dispatch_validation_chain *validations) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if (bank >= HOST_DISPATCH_BACKING_BANKS) return nullptr;
-#endif
     if (!g_host_dispatch || !g_current_context || !g_current_context->dispatch || !entry ||
         bank >= HOST_DISPATCH_BACKING_BANKS ||
         (physical >> 12) >= dispatch_ram_pages() ||
@@ -458,12 +453,10 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
             sources[n].linear_page >= (1u << 20) ||
             sources[n].begin >= sources[n].end || sources[n].end > 0x1000u)
             return nullptr;
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
     record_dispatch_fetch_table(linear_page);
     for (u32 n = 0; n < source_count; ++n)
         if (sources[n].linear_page != linear_page)
             record_dispatch_fetch_table(sources[n].linear_page);
-#endif
     const u32 index = dispatch_page_index(bank, physical_page);
     u32 &binding = g_dispatch_linear_binding[index];
     if (binding == DISPATCH_UNBOUND) binding = linear_page;
@@ -630,4 +623,3 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     return g_current_context->dispatch;
 }
 
-#endif

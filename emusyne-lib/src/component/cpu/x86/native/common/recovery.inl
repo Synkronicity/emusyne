@@ -75,8 +75,7 @@ void core<V>::native_note_code_write(u32 physical, u32 size) {
 
 #endif
 
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
 template<variants V>
 bool core<V>::native_fault_memory_access(u64 host_pc, const u64 *host_gprs,
                                          const u64 *host_vregs,
@@ -226,12 +225,8 @@ bool core<V>::native_fault_site_lookup(u64 host_pc,
             }
             const typename J::fault_site &site = *found;
             out.artifact = const_cast<typename J::native_block *>(nb);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             out.ci_owner = __atomic_load_n(
                 &nb->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
-#else
-            out.ci_owner = nullptr;
-#endif
             out.code_base = reinterpret_cast<uintptr_t>(nb->machine_code);
             out.code_len = nb->machine_code_len;
             out.block_eip = nb->dbg_eip;
@@ -255,12 +250,8 @@ bool core<V>::native_fault_site_lookup(u64 host_pc,
                     const uintptr_t base = reinterpret_cast<uintptr_t>(nb->machine_code);
                 if (pc < base || pc >= base + nb->machine_code_len) continue;
                 out.artifact = const_cast<typename J::native_block *>(nb);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
                 out.ci_owner = __atomic_load_n(
                     &nb->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
-#else
-                out.ci_owner = nullptr;
-#endif
                 out.code_base = base;
                     out.code_len = nb->machine_code_len;
                     out.block_eip = nb->dbg_eip;
@@ -283,23 +274,15 @@ bool core<V>::native_fault_site_lookup(u64 host_pc,
     return false;
 }
 
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(__aarch64__)
 template<variants V>
 bool core<V>::native_entry_fault_publish(void *ci_owner, bool asize32,
                                          const u64 *host_gprs, const u64 *host_vregs) {
     if (!host_gprs) return false;
-#if X86_JIT_GPR_PIN_CALLER
 #if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
     static constexpr u8 guest_host_reg[8] = {0, 1, 2, 3, 4, 5, 7, 17};
-#elif PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 7
+#else
     static constexpr u8 guest_host_reg[8] = {0, 1, 2, 3, 4, 5, 7, 21};
-#elif PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 4
-    static constexpr u8 guest_host_reg[8] = {0, 1, 2, 3, 25, 26, 27, 28};
-#else
-#error "Unhandled fixed GPR bank for compact cross-page reconstruction"
-#endif
-#else
-    static constexpr u8 guest_host_reg[8] = {21, 22, 23, 24, 25, 26, 27, 28};
 #endif
     u32 *const guest[8] = {&regs.EAX, &regs.ECX, &regs.EDX, &regs.EBX,
                            &regs.ESP, &regs.EBP, &regs.ESI, &regs.EDI};
@@ -311,46 +294,19 @@ bool core<V>::native_entry_fault_publish(void *ci_owner, bool asize32,
         cached_chain_deadline + host_gprs[native_budget_hreg];
     cycles = *cached_chain_master_cycles + native_clock_bias;
     native_settle_dynamic = 0;
-#if X86_JIT_PC_RESIDENT
     const u32 guest_eip = static_cast<u32>(host_gprs[20]);
-#else
-    const u32 guest_eip = regs.EIP;
-#endif
     start_regs.EIP = guest_eip;
     d.start_IP = guest_eip;
     d.cyc = 0;
     d.asize32 = asize32;
     restart_eip_only = true;
     native_settle_prefix = 0;
-#if X86_JIT_FLAG_NZCV
     if (native_fault_flag_nzcv) {
         regs.F.NZCV = static_cast<u32>(host_gprs[6]);
         regs.F.PA = static_cast<u16>(host_gprs[12]);
     }
-#else
-    if (native_fault_flag_pin) {
-        static constexpr u8 flag_host_reg[6] = {
-            6, 12, 13, 14, 16,
-#if X86_JIT_GPR_PIN_CALLER
-#if PC_CI_NATIVE_GPR_PIN_CALLER_COUNT == 8
-            21
-#else
-            17
-#endif
-#else
-            17
-#endif
-        };
-        u8 *const flags[6] = {&regs.F.CF, &regs.F.PF, &regs.F.AF,
-                              &regs.F.ZF, &regs.F.SF, &regs.F.OF};
-        for (u32 n = 0; n < 6; n++)
-            *flags[n] = static_cast<u8>(host_gprs[flag_host_reg[n]]);
-    }
-#endif
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     native_fault_ci_owner = ci_owner;
     native_fault_ci_cell = 0;
-#endif
     return true;
 }
 
@@ -407,11 +363,7 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 const typename J::reconstruction_location &location = recipe.location[index];
                 switch (location.kind) {
                     case J::RL_HREG: {
-#if defined(__x86_64__)
                         constexpr u32 gpr_count = 16, vector_base = 16, vector_count = 16;
-#else
-                        constexpr u32 gpr_count = 31, vector_base = 32, vector_count = 32;
-#endif
                         if (location.reg < gpr_count) {
                             value = host_gprs[location.reg];
                             return true;
@@ -424,11 +376,7 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                     }
                     case J::RL_STACK32:
                     case J::RL_STACK64: {
-#if defined(__x86_64__)
                         if (location.reg != 4 && location.reg != 5) return false;
-#else
-                        if (location.reg >= 31) return false;
-#endif
                         const uintptr_t address = static_cast<uintptr_t>(
                             host_gprs[location.reg] + static_cast<i64>(location.value));
                         if (location.kind == J::RL_STACK32) {
@@ -450,11 +398,7 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
             if (site.x64_native_flags && !host_flags) return false;
             const u32 flag_count = site.x64_native_flags ? 0u : native_fault_flag_nzcv ? 2u :
                                    native_fault_flag_pin                                                ? 6u : 0u;
-#if defined(EMUSYNE_X64_PARA)
             const u32 pc_count = 1;
-#else
-            const u32 pc_count = X86_JIT_PC_RESIDENT || nb->region ? 1u : 0u;
-#endif
             const u32 fixed_count = 1u + 8u + flag_count + pc_count;
             const u32 dirty_count = std::popcount(site.x87_dirty_mask);
             const u32 live_count = std::popcount(site.x87_live_mask);
@@ -511,18 +455,11 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
             cycles = (site.x64_native_flags ? native_fault_cycle_base : master + native_clock_bias) +
                      site.settle_prefix;
             native_settle_dynamic = 0;
-#if defined(EMUSYNE_X64_PARA)
             if (site.x64_string_opcode) {
                 // Hardware REP commits complete elements before interruption.
                 const u32 op = site.x64_string_opcode;
                 const bool load = op == 0xac || op == 0xad;
-#if defined(PC_PARA_VIEWS)
                 const u64 source = reinterpret_cast<u64>(host_mmu_para_window), destination = source;
-#else
-                const bool compare = (op & 0xfe) == 0xa6 || (op & 0xfe) == 0xae;
-                const u64 source = reinterpret_cast<u64>(host_mmu_window);
-                const u64 destination = reinterpret_cast<u64>(compare ? host_mmu_window : host_mmu_write_window);
-#endif
                 if (load || (op & 0xfe) == 0xa4 || (op & 0xfe) == 0xa6)
                     regs.ESI = static_cast<u32>(host_gprs[6] - source);
                 if (!load) regs.EDI = static_cast<u32>(host_gprs[7] - destination);
@@ -550,7 +487,6 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                     cycles += native_settle_dynamic;
                 }
             }
-#endif
             if (site.rep_cycle_recipe_slot != UINT8_MAX && site.rep_entry_count) {
                 u64 entry{};
                 if (!reconstructed_value(site.rep_cycle_recipe_slot, entry)) return false;
@@ -572,7 +508,6 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
             u64 pc_value = nb->dbg_eip - segd[SEG_CS].base;
             if (pc_count && !reconstructed_value(location + flag_count, pc_value)) return false;
             const u32 guest_eip = static_cast<u32>(pc_value) + site.guest_offset;
-#if defined(EMUSYNE_X64_PARA)
             static const u32 trace_eip = [] {
                 const char *v = getenv("PC_NATIVE_FAULT_TRACE_EIP");
                 return v ? static_cast<u32>(strtoul(v, nullptr, 16)) : 0u;
@@ -596,7 +531,6 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 for (u32 n = 0; n < count; ++n) fprintf(stderr, "%02x", bytes[n]);
                 fprintf(stderr, "\n");
             }
-#endif
             start_regs.EIP = guest_eip;
             d.start_IP = guest_eip;
             d.cyc = site.decoded_cycles;
@@ -613,25 +547,6 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 u64 flag_value[6]{};
                 for (u32 n = 0; n < flag_count; n++)
                     if (!reconstructed_value(location + n, flag_value[n])) return false;
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
-                for (u32 n = 0; n < flag_count; n++)
-                    if (site.flag_context_mask & (1u << n))
-                        flag_value[n] = host_gprs[native_fault_flag_nzcv
-                            ? native_fault_flag_pack_hreg[n] : native_fault_flag_hreg[n]];
-                if (site.nzcv_in_pstate) {
-                    if (!host_flags) return false;
-                    const u64 result = flag_value[1], other = flag_value[0];
-                    flag_value[1] = (result & 0xffu) | (((result ^ other) & 0x10u) << 4);
-                    flag_value[0] = *host_flags & 0xF0000000u;
-                    if (site.nzcv_carry_inverted) flag_value[0] ^= u64{1} << 29;
-                }
-#endif
-#if X86_JIT_FLAG_NZCV
-                if (native_fault_flag_nzcv) {
-                    regs.F.NZCV = static_cast<u32>(flag_value[0]);
-                    regs.F.PA = static_cast<u16>(flag_value[1]);
-                } else
-#endif
                 {
                     regs.F.CF = static_cast<u8>(flag_value[0]);
                     regs.F.PF = static_cast<u8>(flag_value[1]);
@@ -652,10 +567,8 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 return false;
 #endif
             const u32 entry_top = static_cast<u32>(top_value) & 7;
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
             native_fault_resume_entry_top = static_cast<u8>(entry_top);
             native_fault_resume_entry_top_valid = true;
-#endif
             u32 live_location = fixed_count + dirty_count + x87_top_count;
             X87::core::scoped_reconstruction_control restore_fp_control(
                 fpu, !site.x87_exact_bank && site.x87_live_mask != 0);
@@ -731,11 +644,9 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 J::x87_note(this, packed, block_eip + site.x87_eip_offset,
                             site.x87_data_seg >= 0, data_offset);
             }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             native_fault_ci_owner = __atomic_load_n(
                 &nb->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
             native_fault_ci_cell = site.cell;
-#endif
             native_fault_cell_end = site.x64_native_flags ? site.x64_cell_end : 0;
             native_fault_cell_next = site.guest_offset + site.x64_cell_length;
             native_fault_cell_charge = site.settle_prefix + site.x64_cell_cycles;
@@ -920,7 +831,6 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
             u64 flag_value[6]{};
             for (u32 n = 0; n < flag_count; n++)
                 if (!reconstructed_value(location + n, flag_value[n])) return false;
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
             for (u32 n = 0; n < flag_count; n++)
                 if (site.flag_context_mask & (1u << n))
                     flag_value[n] = host_gprs[native_fault_flag_nzcv
@@ -932,13 +842,10 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
                 flag_value[0] = *host_flags & 0xF0000000u;
                 if (site.nzcv_carry_inverted) flag_value[0] ^= u64{1} << 29;
             }
-#endif
-#if X86_JIT_FLAG_NZCV
             if (native_fault_flag_nzcv) {
                 regs.F.NZCV = static_cast<u32>(flag_value[0]);
                 regs.F.PA = static_cast<u16>(flag_value[1]);
             } else
-#endif
             {
                 regs.F.CF = static_cast<u8>(flag_value[0]);
                 regs.F.PF = static_cast<u8>(flag_value[1]);
@@ -959,10 +866,8 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
             return false;
 #endif
         const u32 entry_top = static_cast<u32>(top_value) & 7;
-#if defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
         native_fault_resume_entry_top = static_cast<u8>(entry_top);
         native_fault_resume_entry_top_valid = true;
-#endif
         u32 live_location = fixed_count + dirty_count + x87_top_count;
         X87::core::scoped_reconstruction_control restore_fp_control(
             fpu, !site.x87_exact_bank && site.x87_live_mask != 0);
@@ -1044,16 +949,13 @@ bool core<V>::native_fault_site_publish(u64 host_pc, const u64 *host_gprs,
             J::x87_note(this, packed, block_eip + site.x87_eip_offset,
                         site.x87_data_seg >= 0, data_offset);
         }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         native_fault_ci_owner = __atomic_load_n(
             &nb->host_dispatch_owner_cell.owner, __ATOMIC_ACQUIRE);
         native_fault_ci_cell = site.cell;
-#endif
         return true;
     }
     return false;
 #endif
 }
-#endif
 
 } // namespace X86

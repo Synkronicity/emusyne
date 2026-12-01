@@ -258,23 +258,20 @@ inline constexpr bool raw_sites_available = false;
 template<typename T, bool DynamicCycles = false, uint32_t FixedCycles = 0, typename CPU>
 [[gnu::always_inline]] T load_for_write(CPU *cpu, const void *cell, const void *address,
                                         bool write = true) {
-#if defined(PC_CI_ONE_WINDOW) && defined(__x86_64__)
+#if defined(__x86_64__)
     static_assert(!DynamicCycles);
     const T value = write ? load_intent<T, FixedCycles>(cpu, cell, address)
                           : load<T, false, FixedCycles>(cpu, cell, address);
 #else
     const T value = load<T, DynamicCycles, FixedCycles>(cpu, cell, address);
 #endif
-#if defined(PC_CI_ONE_WINDOW)
     if (write) store<T, DynamicCycles, FixedCycles>(cpu, cell, const_cast<void *>(address), value);
-#else
-#endif
     return value;
 }
 
 template<typename T, typename CPU>
 [[gnu::always_inline]] T load_rmw(CPU *cpu, const void *cell, const void *address, bool write = true) {
-#if defined(PC_CI_ONE_WINDOW) && defined(__x86_64__)
+#if defined(__x86_64__)
     return write ? load_intent<T>(cpu, cell, address) : load<T>(cpu, cell, address);
 #else
     return load_for_write<T>(cpu, cell, address, write);

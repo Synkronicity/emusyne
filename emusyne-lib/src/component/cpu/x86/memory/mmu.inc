@@ -146,9 +146,6 @@
         if (!cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
             return nullptr;
-#if !defined(PC_CI_RAW_WINDOW)
-        if (software_mmu_enabled) return nullptr;
-#endif
         return host_mmu_window + linear;
     }
 
@@ -156,9 +153,6 @@
         if (!cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
             return nullptr;
-#if !defined(PC_CI_RAW_WINDOW_WRITES)
-        if (software_mmu_enabled) return nullptr;
-#endif
         return host_mmu_write_window + linear;
     }
 
@@ -179,30 +173,22 @@
         if (!host_mmu_mapping_flags || !host_mmu_physical_page ||
             (linear & 0xFFFu) > 0x1000u - n)
             return out;
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         if (!(regs.CR0 & 0x80000000u) || access_cpl_active() || !host_mmu_cpl_admitted()) {
             out.physical = xlate(linear, write);
             out.translated = true;
             return out;
         }
-#else
-        if (!cached_chain_host_mmu) return out;
-#endif
         const u32 linear_page = linear >> 12;
         const u8 required = host_mmu_alias_bit(write);
         if (__atomic_load_n(&host_mmu_mapping_flags[linear_page], __ATOMIC_ACQUIRE) & required) {
             out.physical = host_mmu_mapped_physical(linear);
             out.translated = true;
         } else {
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
             if (!host_mmu_translate<false>(linear, write, out.physical)) {
                 out.physical = xlate(linear, write);
                 out.translated = true;
                 return out;
             }
-#else
-            out.physical = xlate(linear, write);
-#endif
             out.translated = true;
             if (!host_mmu_map || !host_mmu_map(bus_ptr, linear, out.physical, write)) return out;
         }
@@ -225,9 +211,6 @@
         if (!cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
             return nullptr;
-#if !defined(PC_CI_RAW_WINDOW)
-        if (software_mmu_enabled) return nullptr;
-#endif
         const u32 linear_page = linear & 0xFFFFF000u;
         if (stack_cache_linear_page != linear_page) {
             stack_cache_linear_page = linear_page;
@@ -242,9 +225,6 @@
         if (!stack_cache_enabled || !cached_chain_host_mmu ||
             (linear & 0xFFFu) > 0x1000u - n)
             return nullptr;
-#if !defined(PC_CI_RAW_WINDOW_WRITES)
-        if (software_mmu_enabled) return nullptr;
-#endif
         const u32 linear_page = linear & 0xFFFFF000u;
         if (stack_cache_linear_page != linear_page) {
             stack_cache_linear_page = linear_page;
@@ -307,20 +287,7 @@
         if (host_mmu_code_write_retry_page == physical_page) [[unlikely]] {
             if constexpr (instruction_write) {
             if (native_executing) {
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
                 native_note_code_write(physical, size);
-#else
-                const u64 write_end = static_cast<u64>(physical) + size;
-                for (u32 n = 0; n < 2; n++) {
-                    const u32 source_start = native_checked_write_source_start[n];
-                    const u32 source_end = native_checked_write_source_end[n];
-                    if (source_start == UINT32_MAX || source_end <= source_start) continue;
-                    if (static_cast<u64>(physical) < source_end && write_end > source_start) {
-                        native_checked_write_self_invalidated = true;
-                        break;
-                    }
-                }
-#endif
             } else if ((cached_chain_active || virtual_block_active) && active_cached_block &&
                        code_write_overlaps_owner_source(
                            *active_cached_block, physical, size)) {
@@ -329,7 +296,6 @@
                 native_code_write_ci_resume_exit_after_retry = true;
             }
             }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             if constexpr (host_dispatch) {
                 u32 &version = code_page_version[physical_page];
                 if (++version == 0) version = 1;
@@ -340,7 +306,6 @@
                     host_dispatch_invalidate(bus_ptr, physical_page);
                 host_mmu_code_write_dispatch_committed = true;
             }
-#endif
             host_mmu_finish_code_write(physical_page);
             return;
         }
@@ -386,20 +351,7 @@
         if (code_write_census) [[unlikely]] note_code_write_census(physical, size);
         if constexpr (instruction_write) {
         if (native_executing) [[unlikely]] {
-#if (defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)) || defined(EMUSYNE_X64_PARA)
             native_note_code_write(physical, size);
-#else
-            const u64 write_end = static_cast<u64>(physical) + size;
-            for (u32 n = 0; n < 2; n++) {
-                const u32 source_start = native_checked_write_source_start[n];
-                const u32 source_end = native_checked_write_source_end[n];
-                if (source_start == UINT32_MAX || source_end <= source_start) continue;
-                if (static_cast<u64>(physical) < source_end && write_end > source_start) {
-                    native_checked_write_self_invalidated = true;
-                    break;
-                }
-            }
-#endif
         } else if ((cached_chain_active || virtual_block_active) && active_cached_block) [[unlikely]] {
             if (code_write_overlaps_owner_source(*active_cached_block, physical, size))
                 native_code_write_ci_resume_exit_after_retry = true;
@@ -411,7 +363,6 @@
 #endif
         if (++version == 0) version = 1;
         clear_code_bytes(physical, size);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
         if constexpr (host_dispatch) {
             if (host_dispatch_code_write)
                 host_dispatch_code_write(bus_ptr, physical, size, version,
@@ -419,7 +370,6 @@
             else if (host_dispatch_invalidate)
                 host_dispatch_invalidate(bus_ptr, physical >> 12);
         }
-#endif
     }
 
     void mark_code_page(u32 physical_page) {
@@ -543,7 +493,6 @@
 
     void invalidate_tlb(u32 lin) {
         bool host_done = false;
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         if (traits::isa_pse && (regs.CR4 & 0x10) && host_mmu_invalidate_page) {
             const u32 directory = backing_physical(regs.CR3 & 0xFFFFF000u);
             const u32 pde = rd_phys32(backing_physical(directory + ((lin >> 22) << 2)));
@@ -556,7 +505,6 @@
             host_done = !large_cached && (pde & 0x81u) == 1u &&
                         host_mmu_invalidate_page(bus_ptr, lin, directory);
         }
-#endif
         if (traits::isa_pse && (regs.CR4 & 0x10) && !host_done) {
             flush_tlb(true);
             invalidate_stack_cache();

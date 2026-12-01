@@ -90,10 +90,17 @@ CT_FIRMWARE_FILES(firmware_files,
     CT_OPTIONAL_FIRMWARE_FILE("eeprom.bin", "", "Console EEPROM image (new machines generate one without it)"),
     CT_OPTIONAL_FIRMWARE_FILE("dolby_ep.bin", "", "Dolby EP encoder ROM"));
 CT_FIRMWARE(firmware, "xbox", firmware_files);
+// Settings shows them with the Xbox's options. They are machine configuration: read when a game starts, and part
+// of the machine's hash, which input recordings check.
 CT_CONFIG_FIELDS(configuration,
     {.id = {"memory_overhead_percent"}, .label = "MMU/cache cycle overhead (%)", .kind = CVK_integer,
-        .default_integer = 5, .has_integer_range = true, .minimum_integer = 0, .maximum_integer = 100},
-    {.id = {"debug_serial"}, .label = "Development serial port", .kind = CVK_boolean, .default_integer = 0});
+        .default_integer = 5, .has_integer_range = true, .minimum_integer = 0, .maximum_integer = 100,
+        .help = "What the CPU's MMU and caches add to each instruction's cycles: how fast the game's CPU runs "
+                "against the rest of the console in LLE timing. Applies when a game next starts."},
+    {.id = {"debug_serial"}, .label = "Development serial port", .kind = CVK_boolean, .default_integer = 0,
+        .help = "A development kit's serial port, which debug kernels and test programs write to (a retail "
+                "console has none). Only a diagnostic build records what they write. Applies when a game next "
+                "starts."});
 CT_LAUNCH_RESOURCES(launch_resources,
     CT_LAUNCH_RESOURCE("disc", "DVD image", "xbox.console", "optical_disc"),
     CT_LAUNCH_RESOURCE("hard_disk", "Hard disk", "xbox.console", "hard_disk"));

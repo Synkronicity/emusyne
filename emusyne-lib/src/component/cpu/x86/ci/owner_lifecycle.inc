@@ -126,16 +126,12 @@ bool core<V>::note_cached_block_entry(decoded_block &block) {
         };
 
         // A final straddling instruction: both pages are architectural instruction fetches.
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         u32 fetch_linear;
         if (physical_block_cache_enabled) [[likely]] {
             fetch_linear = block.start_linear;
         } else {
             fetch_linear = segd[SEG_CS].base + regs.EIP;
         }
-#else
-        const u32 fetch_linear = segd[SEG_CS].base + regs.EIP;
-#endif
         fetch_was_missing = note_fetch_page(fetch_linear);
         for (u32 source = 1; source < static_cast<u32>(block.page_count - block.wait_page_count); ++source)
             fetch_was_missing |= note_fetch_page(
@@ -380,15 +376,11 @@ void core<V>::begin_cached_block() {
     churn.begin_block++;
 #endif
     const hash_memo_scope memo_scope(this);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     supersede_refused_region();
-#endif
     if (code_write_census) [[unlikely]] note_entry_census();
     active_cached_block = nullptr;
     pending_decode_block = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     discard_pending_persistent_block();
-#endif
     executing_cell = nullptr;
     cached_cell_index = 0;
     cached_cell_offset = 0;
@@ -532,9 +524,7 @@ void core<V>::end_cached_block() {
         close_block_onehit_interval(*rep_master_cycles);
 #endif
     pending_decode_block = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     discard_pending_persistent_block();
-#endif
     executing_cell = nullptr;
     active_cached_block = nullptr;
     cached_chain_active = false;
@@ -546,9 +536,7 @@ void core<V>::end_cached_block() {
     native_code_write_ci_resume_pending = false;
     native_memory_reflect_ci_resume_pending = false;
     native_code_write_ci_resume_exit_after_retry = false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     supersede_refused_region();
-#endif
 }
 
 template<variants V>
@@ -557,9 +545,7 @@ typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatc
     churn.link_block++;
 #endif
     const hash_memo_scope memo_scope(this);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     supersede_refused_region();
-#endif
     const u8 mode = cached_block_mode();
     const u32 linear = phys(SEG_CS, regs.EIP);
     decoded_block *source = active_cached_block;
@@ -577,10 +563,8 @@ typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatc
             note_revalidate_path(1);
             const auto current = cached_block_current(*block, expected_physical, mode);
             if (current == cached_block_stale) return false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
             if (publish_dispatch && current == cached_block_hash_converged)
                 native_publish_dispatch(*block);
-#endif
             return true;
         };
         if (source->link_next_linear == linear &&
@@ -623,10 +607,8 @@ typename core<V>::decoded_block *core<V>::link_cached_block(bool publish_dispatc
         note_revalidate_path(2);
         const auto result = cached_block_current(*block, physical, mode);
         if (result == cached_block_stale) return false;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
         if (publish_dispatch && result == cached_block_hash_converged)
             native_publish_dispatch(*block);
-#endif
         return true;
     };
 
@@ -760,9 +742,7 @@ core<V>::follow_cached_direct_link() {
 template<variants V>
 void core<V>::discard_cached_block() {
     pending_decode_block = nullptr;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     discard_pending_persistent_block();
-#endif
     executing_cell = nullptr;
     active_cached_block = nullptr;
 }
@@ -915,7 +895,6 @@ core<V>::cached_block_revalidate_changed(decoded_block &block, u32 mismatched_pa
         }
         block.source_version(n) = code_page_version[block.source_page(n)];
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     if (!block.native_attach_attempted && native_state && !block.native) {
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (block_current_profile) [[unlikely]] block_current_profile->native_reattach++;
@@ -923,11 +902,9 @@ core<V>::cached_block_revalidate_changed(decoded_block &block, u32 mismatched_pa
 
         native_attach(block);
     }
-#endif
     return cached_block_hash_converged;
 }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
 template<variants V>
 bool core<V>::rearm_cached_block_sources(const decoded_block &block) requires(hot_slow) {
     if (block.page_count <= 2)
@@ -987,7 +964,6 @@ bool core<V>::host_mmu_rearm_code_pages(u32 first, u32 second) requires(hot_slow
     }
     return true;
 }
-#endif
 
 template<variants V>
 typename core<V>::cached_block_current_result core<V>::cached_block_current(
@@ -1018,7 +994,6 @@ typename core<V>::cached_block_current_result core<V>::cached_block_current(
             (second_physical >> 12) != block.source_page(source))
             return cached_block_stale;
     }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     if constexpr (hot_slow)
         if (__atomic_load_n(&block.host_dispatch_rearm, __ATOMIC_ACQUIRE)) [[unlikely]] {
             if (cached_block_hash(block) != block.code_hash || !rearm_cached_block_sources(block))
@@ -1030,7 +1005,6 @@ typename core<V>::cached_block_current_result core<V>::cached_block_current(
                 block.source_version(n) = code_page_version[block.source_page(n)];
             __atomic_store_n(&block.host_dispatch_rearm, 0, __ATOMIC_RELEASE);
         }
-#endif
     const u32 page_count = block.page_count;
     __builtin_assume(page_count >= 1 && page_count <= decoded_block::max_source_pages);
     const bool mismatch0 =
@@ -1057,7 +1031,6 @@ typename core<V>::cached_block_current_result core<V>::cached_block_current(
     if (block_current_profile) [[unlikely]] block_current_profile->unchanged++;
 #endif
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_CI_OWNER)
     if (!block.native_attach_attempted && native_state && !block.native) [[unlikely]] {
 #if defined(PC_CI_RUNTIME_PROFILES)
         if (block_current_profile) [[unlikely]] block_current_profile->native_reattach++;
@@ -1065,7 +1038,6 @@ typename core<V>::cached_block_current_result core<V>::cached_block_current(
 
         native_attach(block);
     }
-#endif
     return cached_block_unchanged;
 }
 

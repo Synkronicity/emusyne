@@ -21,7 +21,6 @@ inline constexpr bool ci_memory_changes_flags =
 
 template<variants V>
 bool core<V>::direct_ci_raw_eligible(const decoded_cell &cell, u32 seg, bool write) const {
-#if defined(PC_CI_RAW_ONLY)
     if constexpr (ci_fault::raw_sites_available) {
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (native_lockstep && bus_ptr == this) return false;
@@ -32,7 +31,6 @@ bool core<V>::direct_ci_raw_eligible(const decoded_cell &cell, u32 seg, bool wri
             (write ? segd[seg].flat_write : segd[seg].flat) &&
             !(traits::isa486 && (regs.CR0 & 0x00040000u) && regs.F.AC && cpl() == 3);
     }
-#endif
     return false;
 }
 
@@ -410,7 +408,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_memory(decoded_cell_buil
         }
         return &core::template cached_memory<Code, Osize32, Subop, Guard>;
     };
-#if defined(PC_CI_RAW_ONLY)
     if constexpr (ci_fault::raw_sites_available) {
         if (segd[SEG_CS].limit != UINT32_MAX) {
             if (add_ci_host_mmu_guard(cell)) return bind.template operator()<3>();
@@ -430,7 +427,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_memory(decoded_cell_buil
         }
         if (add_ci_host_mmu_guard(cell)) return bind.template operator()<3>();
     }
-#endif
     return bind.template operator()<0>();
 }
 

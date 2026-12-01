@@ -40,21 +40,14 @@ typedef void (*x86_host_mmu_code_page_t)(void *ptr, u32 physical_page);
 typedef bool (*x86_host_mmu_track_page_table_t)(
     void *ptr, u32 structure_physical, u32 code_physical_page);
 typedef bool (*x86_host_mmu_map_t)(void *ptr, u32 linear, u32 physical, bool write);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     static constexpr u8 NATIVE_HOST_DISPATCH_BANK_CAPACITY = 4;
-#if   defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static constexpr u8 NATIVE_HOST_DISPATCH_BANKS = 4;
     static constexpr u8 NATIVE_HOST_DISPATCH_SEGMENTED_BANK = NATIVE_HOST_DISPATCH_BANKS - 1;
     static constexpr u64 NATIVE_HOST_DISPATCH_SEGMENTED_KEY = ~1ull;
-#else
-    static constexpr u8 NATIVE_HOST_DISPATCH_BANKS = 4;
-#endif
     static_assert(NATIVE_HOST_DISPATCH_BANKS <= NATIVE_HOST_DISPATCH_BANK_CAPACITY);
     static constexpr u64 NATIVE_HOST_DISPATCH_BANK_BYTES = 1ull << 35;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
     static constexpr u8 NATIVE_HOST_DISPATCH_HOT_BANK = 0;
     static constexpr u8 NATIVE_HOST_DISPATCH_SLOW_BANK = NATIVE_HOST_DISPATCH_BANKS;
-#endif
 enum : u8 {
     HOST_DISPATCH_CODE_WRITE_COMMIT,
     HOST_DISPATCH_CODE_WRITE_BEGIN,
@@ -130,7 +123,6 @@ typedef void (*x86_host_dispatch_code_write_t)(void *ptr, u32 physical, u32 size
 typedef bool (*x86_host_dispatch_invalidate_bank_t)(void *ptr, u8 bank);
 typedef void (*x86_host_dispatch_invalidate_all_t)(void *ptr);
 typedef void (*x86_host_dispatch_reset_t)(void *ptr);
-#endif
 // FERR# output. Driven when an unmasked FPU exception is reported and the CPU is not configured to
 // take it internally as #MF: CR0.NE=0, or any pre-486 part, which has no NE bit. On a PC the
 // chipset latches this into IRQ 13; a write to port 0xF0 clears the latch.

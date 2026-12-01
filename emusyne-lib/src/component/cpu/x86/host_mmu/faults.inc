@@ -1,8 +1,6 @@
 static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0ull, bool resident = false, u64 pc = 0,
                           const u64 *gprs = nullptr) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
     if (g_machine && handle_host_dispatch_fault(address)) return true;
-#endif
     if (g_machine && address >= g_ram && address < g_ram + g_ram_bytes) {
 #if !defined(_WIN32)
         if (foreign_protected_store(static_cast<u32>(address - g_ram) >> 12)) return true;
@@ -58,12 +56,8 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
     }
 #endif
     const u32 view = static_cast<u32>((address - g_window_pool) / g_window_span);
-#if defined(PC_CI_ONE_WINDOW)
     if (error == ~0ull) return false;
     write = (error & 2) != 0;
-#else
-    write = (WRITE_VIEWS & (1u << view)) != 0;
-#endif
     u8 *window = g_window_pool + view * g_window_span;
     const u64 offset = static_cast<u64>(address - window);
     if (offset >= g_window_bytes) {
@@ -128,7 +122,6 @@ void set_checkpoint_handler(const void *page, checkpoint_handler handler, void *
 }
 
 #if !defined(_WIN32)
-#if defined(PC_CI_ONE_WINDOW)
 // A fault's direction, as a #PF error code's W bit. x86-64: the error code itself. arm64: WnR (bit 6)
 // of the syndrome, on Linux in a record of the context's reserved area (the kernel's esr_context:
 // magic, size, then ESR).
@@ -160,7 +153,6 @@ static u64 fault_direction(const void *context) {
 #endif
 }
 #endif
-#endif
 
 static bool handle(siginfo_t *info, void *context) {
     u8 *address = static_cast<u8 *>(info->si_addr);
@@ -186,11 +178,7 @@ static bool handle(siginfo_t *info, void *context) {
 #endif
     u32 linear{};
     bool write{};
-#if defined(PC_CI_ONE_WINDOW)
     const i32 kind = classify_fault(address, linear, write, fault_direction(context));
-#else
-    const i32 kind = classify_fault(address, linear, write);
-#endif
     if (kind < 2) return kind == 1;
     const u64 *host_gprs = nullptr;
     const u64 *host_vregs = nullptr;

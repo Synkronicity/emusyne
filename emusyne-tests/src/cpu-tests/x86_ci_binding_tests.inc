@@ -10,11 +10,7 @@
         cpu.begin_ci_clock(&master);
         typename core<V>::decoded_cell terminal{};
         terminal.immediate0 = 7;
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         core<V>::template cached_block_end<true, false, false>(&cpu, &terminal);
-#else
-        core<V>::template cached_block_end<false, false, false>(&cpu, &terminal);
-#endif
         // The terminal updates only the scheduler cursor. Timestamp consumers
         // still see the correct, independently based CPU epoch before exit.
         bool ok = master == start_master + 7 && cpu.cycles == start_cpu &&
@@ -58,7 +54,6 @@
 
     static bool ci_helper_projection_permissions(core<V> &cpu, u32 linear,
                                                  bool chain, bool write) {
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         cpu.cached_chain_active = chain;
         cpu.cached_chain_host_mmu = true;
         cpu.cached_chain_force_checked = false;
@@ -94,13 +89,9 @@
                    owner.permissions, cpu.host_mmu_pte_address[page], owner.pte_address);
         cpu.cached_chain_active = false;
         return ok;
-#else
-        return true;
-#endif
     }
 
     static bool ci_helper_projection_eligibility(core<V> &cpu, u32 linear, u32 mode) {
-#if defined(PC_CI_HOST_MMU_SOLE_TRANSLATION)
         const u32 cr0 = cpu.regs.CR0;
         const u8 cpl = cpu.segd[SEG_CS].pl;
         cpu.cached_chain_active = false;
@@ -127,14 +118,10 @@
         cpu.regs.CR0 = cr0;
         if (!ok) printf("FAIL helper projection eligibility mode=%u\n", mode);
         return ok;
-#else
-        return true;
-#endif
     }
 
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     static bool ci_trace_frame_flush(core<V> &cpu) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW) || (defined(__APPLE__) && defined(__aarch64__))
         FILE *files[3] = {tmpfile(), tmpfile(), tmpfile()};
         if (!files[0] || !files[1] || !files[2]) {
             for (FILE *file : files) if (file) fclose(file);
@@ -162,15 +149,11 @@
         cpu.interrupt_log_file = old_irq;
         for (FILE *file : files) fclose(file);
         return ok;
-#else
-        return true;
-#endif
     }
 
 #endif
 
     static bool ci_native_rf_entry(core<V> &cpu, u8 *mem, bool prefix) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         constexpr u32 entry = 0x1000;
         const u8 code[] = {0x40, 0xE9, 0xFA, 0x3F, 0, 0}; // INC EAX; JMP 5000
         memcpy(mem + entry, code, sizeof(code));
@@ -223,13 +206,9 @@
                         cpu.rf_pending_clear, cpu.regs.EIP, cpu.regs.EAX, reason);
         cpu.end_virtual_block();
         return ok;
-#else
-        return true;
-#endif
     }
 
     static bool ci_hot_mapping_qualification(core<V> &cpu) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         const u32 cr0 = cpu.regs.CR0;
         cpu.regs.CR0 &= ~0x80000000u;
         cpu.native_mask_refresh();
@@ -238,13 +217,9 @@
         cpu.regs.CR0 = cr0;
         cpu.native_mask_refresh();
         return rejected && cpu.native_host_dispatch_prepare_user_bank();
-#else
-        return true;
-#endif
     }
 
     static bool ci_cold_owner_hot_binding(core<V> &cpu, u8 *mem, u64 &cases) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         constexpr u32 entry = 0x1000, data = 0x40000, delta = 0x1000;
         cpu.set_native_enabled(false);
         cpu.cached_decode_cfg_enabled = false;
@@ -311,13 +286,9 @@
         cpu.end_virtual_block();
         if (!ok) printf("FAIL cold-compiled owner did not acquire HOT CI templates\n");
         return ok;
-#else
-        return true;
-#endif
     }
 
     static bool ci_prefix_selection(core<V> &cpu, u8 *mem, u64 &cases) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
         constexpr u32 entry = 0x1fff, destination = 0x5000;
         cpu.set_native_enabled(false);
         cpu.cached_decode_cfg_enabled = false;
@@ -405,9 +376,6 @@
         if (!ok) printf("FAIL CI structural prefix selection (%llu checks)\n",
                         static_cast<unsigned long long>(cases));
         return ok;
-#else
-        return true;
-#endif
     }
 
     // Same-owner policy transitions must select another template, not another
@@ -481,7 +449,6 @@
             cpu.cached_chain_fallback_deadline = cpu.cached_chain_deadline = 1;
             const int reason = X86_FAULT_SETJMP(cpu.fault_context());
             if (!reason) {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 if (prefix) {
                     // Exercise the exact P-16/P-8 prefix ABI. The real published
                     // landing's callable is also checked below when present.
@@ -492,7 +459,6 @@
                     } landing{owner, cpu.template select_ci_block_entry<true, false>(*owner), {}};
                     landing.exec(&cpu, reinterpret_cast<typename core<V>::decoded_cell *>(landing.body));
                 } else
-#endif
                 owner->ci_dispatch.exec(&cpu,
                     reinterpret_cast<typename core<V>::decoded_cell *>(&owner->ci_dispatch));
             }
@@ -518,13 +484,11 @@
                 actual.prefix_cycles &= ~core<V>::decoded_cell_checked_write;
                 ok &= memcmp(&actual, &original[n], sizeof(actual)) == 0;
             }
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             if (owner->host_dispatch_ci_landing) {
                 typename core<V>::cached_insfunc installed;
                 memcpy(&installed, static_cast<u8 *>(owner->host_dispatch_ci_landing) - 8, 8);
                 ok &= installed == cpu.template select_ci_block_entry<true, false>(*owner);
             }
-#endif
             if (!ok) {
                 printf("FAIL CI callable roundtrip cfg=%u prefix=%u phase=%u fault=%d "
                     "eax=%08x expected=%08x bound=%u mask=%llx\n", cfg, prefix, phase,

@@ -214,18 +214,12 @@
             }
             case XK_FLDCW:
             {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 const u64 before = c->native_x87_control_admission_class(c->native_state_mask);
-#endif
                 fpu.set_cw(static_cast<u16>(val));
                 c->native_mask_refresh();
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
                 const bool changed = before !=
                     c->native_x87_control_admission_class(c->native_state_mask);
                 return changed;
-#else
-                return 0;
-#endif
             }
             default: return 0;
         }

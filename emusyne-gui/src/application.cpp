@@ -8556,6 +8556,13 @@ void imgui_emusyne_app::render_settings_page_options()
             ImGui::Spacing();
         }
 
+#if EMUSYNE_HAS_CORE(xbox)
+        if (const char *xbox_key = AppSettings::sys_to_core_key(jsm::systems::XBOX); ck && xbox_key && strcmp(ck, xbox_key) == 0) {
+            render_xbox_disk_settings();
+            render_xbox_hardware_settings();
+        }
+#endif
+
         // Display options: the heading only over options there are
         {
             const char *xbox_key = AppSettings::sys_to_core_key(jsm::systems::XBOX);
@@ -9629,8 +9636,10 @@ void imgui_emusyne_app::render_main_menu_bar()
         ImGui::Separator();
 
         // Window toggles live below the separator. Configuration is not a run control -- it opens
-        // a window -- so it does not belong in among Play/Pause, Power Off and Reset.
-        if (ImGui::MenuItem("Configuration", nullptr, show_machine_configuration, has_sys))
+        // a window -- so it does not belong in among Play/Pause, Power Off and Reset. The Xbox has
+        // none: its hard disk is chosen in Settings and its disc in the Media window.
+        if (which != jsm::systems::XBOX &&
+            ImGui::MenuItem("Configuration", nullptr, show_machine_configuration, has_sys))
             show_machine_configuration = !show_machine_configuration;
 #if EMUSYNE_HAS_CORE(xbox)
         if (which == jsm::systems::XBOX && ImGui::MenuItem("Xbox Saves", nullptr, show_xbox_saves))
@@ -10390,8 +10399,8 @@ static bool config_choice_offered(const AppSettings &settings, const core_mode_d
 
 void imgui_emusyne_app::render_machine_configuration_window()
 {
-    if (!show_machine_configuration || !fsys || !fsys->sys || !fsys->machine ||
-        !fsys->machine->devices || !fsys->construction_request.mode)
+    if (!show_machine_configuration || !fsys || !fsys->sys || fsys->sys->kind == jsm::systems::XBOX ||
+        !fsys->machine || !fsys->machine->devices || !fsys->construction_request.mode)
         return;
     ImGui::SetNextWindowSize(ImVec2(940, 0), ImGuiCond_Appearing);
     if (!ImGui::Begin("Machine Configuration", &show_machine_configuration)) {
@@ -14257,6 +14266,142 @@ static std::string pick_xbox_machine_path(const char *title, const std::string &
 }
 #endif
 
+// The hard disk the Xbox's games play on from their next start: the one a game last played on, else Emusyne's own.
+std::string imgui_emusyne_app::xbox_default_disk() const
+{
+    std::error_code exists_error;
+    const std::string chosen = settings.get_xbox_hard_disk();
+    return chosen.empty() || !std::filesystem::exists(chosen, exists_error) ? own_xbox_machine_path(settings) : chosen;
+}
+
+// Another hard disk for the games, from a file dialog: Emusyne's or xemu's (.qcow2), played in place.
+bool imgui_emusyne_app::choose_xbox_disk(std::string &error)
+{
+    error.clear();
+    const std::string start = existing_dialog_dir(xbox_default_disk(), true);
+    const char *patterns[]{"*.qcow2"};
+    const char *picked = tinyfd_openFileDialog("Choose the Xbox hard disk", start.c_str(), 1, patterns, "Xbox hard disk (.qcow2)", 0);
+    if (!picked || !picked[0]) return false;
+    const std::string chosen = picked;
+    if (!machine_container::is_qcow2(chosen)) {
+        error = "That file is not a .qcow2 hard disk.";
+        return false;
+    }
+    if (!settings.xbox_disk_made_here(chosen) &&
+        !tinyfd_messageBox("Use this hard disk",
+            "Emusyne plays on this hard disk and writes to it, as xemu does. To keep the disk as it is now, choose "
+            "Cancel, make a copy of it, and use the copy.\n\nClose xemu first: a disk cannot be open in both.",
+            "okcancel", "warning", 0))
+        return false;
+    settings.set_xbox_hard_disk(chosen);
+    return true;
+}
+
+// A new hard disk for the games: Emusyne's own name when that is free, else the next of Xbox 2, Xbox 3...
+bool imgui_emusyne_app::make_new_xbox_disk(std::string &error)
+{
+    error.clear();
+#if EMUSYNE_HAS_CORE(xbox)
+    const std::string own = own_xbox_machine_path(settings);
+    std::error_code exists_error;
+    std::filesystem::path suggested(own);
+    for (u32 n = 2; std::filesystem::exists(suggested, exists_error) && n < 1000; ++n)
+        suggested = std::filesystem::path(own).parent_path() / ("Xbox " + std::to_string(n) + ".qcow2");
+    // A new disk holds only its partitions' tables and the dashboard: a few MB.
+    const std::string path = pick_xbox_machine_path("Save the new Xbox hard disk", suggested.string(), u64(64) << 20, error);
+    if (path.empty() || !make_xbox_disk(settings, path, error)) return false;
+    settings.set_xbox_hard_disk(path);
+    return true;
+#else
+    error = "This build has no Xbox.";
+    return false;
+#endif
+}
+
+// Emusyne's own hard disk for the games again (made at a game's start when there is none).
+void imgui_emusyne_app::use_own_xbox_disk()
+{
+    settings.set_xbox_hard_disk(own_xbox_machine_path(settings));
+}
+
+// Settings > Options > Xbox. A running game keeps its disk until it starts again.
+void imgui_emusyne_app::render_xbox_disk_settings()
+{
+    ImGui::SeparatorText("Hard disk");
+    const std::string own = own_xbox_machine_path(settings);
+    const std::string current = xbox_default_disk();
+    const bool own_disk = current == own;
+    std::error_code exists_error;
+    ImGui::TextWrapped("Games play on %s", current.c_str());
+    if (own_disk)
+        ImGui::TextDisabled(std::filesystem::exists(own, exists_error) ? "Emusyne's own hard disk."
+                                                                        : "Emusyne's own hard disk, made when a game first starts.");
+    else if (!settings.xbox_disk_made_here(current))
+        ImGui::TextDisabled("Another emulator's hard disk (xemu's), played in place.");
+    std::string &error = xbox_disk_settings_error;
+    if (ImGui::Button("Choose a hard disk...")) choose_xbox_disk(error);
+    ImGui::SameLine();
+    if (ImGui::Button("Make a new hard disk...")) make_new_xbox_disk(error);
+    if (!own_disk) {
+        ImGui::SameLine();
+        if (ImGui::Button("Use Emusyne's own")) {
+            error.clear();
+            use_own_xbox_disk();
+        }
+    }
+    if (!error.empty()) ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", error.c_str());
+    if (fsys && fsys->sys && which == jsm::systems::XBOX)
+        ImGui::TextDisabled("The game playing now keeps its hard disk until it starts again.");
+    ImGui::Spacing();
+}
+
+void imgui_emusyne_app::render_xbox_hardware_settings()
+{
+    machine_construction_request request;
+    configuration_error error;
+    if (!settings.get_machine_construction_request(jsm::systems::XBOX, request, error) || !request.mode ||
+        request.mode->configuration.empty())
+        return;
+    ImGui::SeparatorText("Hardware");
+    for (const config_field_description &field : request.mode->configuration) {
+        const resolved_configuration_entry *entry = request.configuration.find(field.id.value);
+        if (!entry) continue;
+        const std::string id(field.id.value), label(field.label);
+        ImGui::PushID(id.c_str());
+        std::string value;
+        if (field.kind == CVK_boolean) {
+            bool on = entry->value.integer != 0;
+            if (ImGui::Checkbox(label.c_str(), &on)) value = on ? "true" : "false";
+        } else if (field.kind == CVK_integer) {
+            int number = static_cast<int>(entry->value.integer);
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::InputInt(label.c_str(), &number, 1, 5, ImGuiInputTextFlags_EnterReturnsTrue))
+                value = std::to_string(field.has_integer_range
+                    ? std::clamp<i64>(number, field.minimum_integer, field.maximum_integer) : number);
+        } else if (field.kind == CVK_choice) {
+            const config_choice_description *current = find_config_choice(field, {configuration_value_text(entry->value)});
+            ImGui::SetNextItemWidth(230);
+            if (ImGui::BeginCombo(label.c_str(), current ? current->label.data() : "")) {
+                for (const config_choice_description &choice : field.choices)
+                    if (ImGui::Selectable(choice.label.data(), &choice == current)) value = choice.id.value;
+                ImGui::EndCombo();
+            }
+        }
+        if (!field.help.empty() && ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+            ImGui::TextUnformatted(field.help.data(), field.help.data() + field.help.size());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+        if (!value.empty() && !settings.set_machine_configuration_value(jsm::systems::XBOX, id.c_str(), value.c_str(), error))
+            std::fprintf(stderr, "[settings] Xbox %s: %s\n", id.c_str(), error.message.c_str());
+        ImGui::PopID();
+    }
+    if (fsys && fsys->sys && which == jsm::systems::XBOX)
+        ImGui::TextDisabled("The game playing now keeps these until it starts again.");
+    ImGui::Spacing();
+}
+
 static bool machine_disk_slot(full_system *fsys, std::string &slot_id, std::string &path)
 {
     slot_id.clear();
@@ -17024,6 +17169,7 @@ static int vulkan_main(imgui_emusyne_app &app) {
         g_present_ns += presented - _pr0;
         if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) { if (vk.recreate_swapchain()) make_render_done(); }
         else if (vk.apply_present()) make_render_done(); // a vsync change from this frame
+        else if (vk.follow_window_size()) make_render_done();
 
         frame = (frame + 1) % FIF;
     }

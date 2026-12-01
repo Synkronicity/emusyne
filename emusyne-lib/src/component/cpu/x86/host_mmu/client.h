@@ -54,12 +54,8 @@ template<class C> client bind_cpu(C &cpu) {
         visit_client_cpu(*static_cast<C *>(p), [&](auto &c) {
             using core_type = std::remove_reference_t<decltype(c)>;
             c.host_mmu_set_context_token(token, key);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             if constexpr (core_type::host_dispatch) c.host_mmu_set_dispatch_aperture(dispatch);
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             if constexpr (core_type::hot_slow) c.host_mmu_set_dispatch_slow_aperture(slow);
-#endif
-#endif
         });
     };
     out.windows = [](void *p, u8 *read, u8 *write, u32 *physical,
@@ -75,10 +71,8 @@ template<class C> client bind_cpu(C &cpu) {
     };
     out.fallback = [](void *p, u8 bank) -> void * {
         return visit_client_cpu(*static_cast<C *>(p), [&](auto &c) -> void * {
-#if defined(PC_CI_NATIVE_HOST_DISPATCH)
             if constexpr (std::remove_reference_t<decltype(c)>::host_dispatch)
                 return c.native_host_dispatch_fallback;
-#endif
             return nullptr;
         });
     };

@@ -52,7 +52,7 @@ T core<V>::x87_access<Direct, Guard>::read(u32 seg, u32 off) {
     if constexpr (Direct)
         return cpu->template direct_cell_read<T, Guard, false, false, 10>(*cell, seg, off, prepared);
     else {
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
         if constexpr (Guard != 0)
             return cpu->template direct_cell_read<T, Guard, false, false, 10>(
                 *const_cast<decoded_cell *>(cpu->executing_cell), seg, off, prepared);
@@ -66,7 +66,7 @@ void core<V>::x87_access<Direct, Guard>::write(u32 seg, u32 off, T value) {
     if constexpr (Direct)
         cpu->template direct_cell_write<T, Guard, false, 10>(*cell, seg, off, value, prepared);
     else {
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
         if constexpr (Guard != 0) {
             cpu->template direct_cell_write<T, Guard, false, 10>(
                 *const_cast<decoded_cell *>(cpu->executing_cell), seg, off, value, prepared);
@@ -80,7 +80,7 @@ void core<V>::x87_access<Direct, Guard>::write(u32 seg, u32 off, T value) {
 template<variants V> template<bool Direct, u8 Guard>
 u64 core<V>::x87_access<Direct, Guard>::read64(u32 seg, u32 off) {
     if constexpr (Direct) return read<u64>(seg, off);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     if constexpr (Guard != 0) return read<u64>(seg, off);
 #endif
     cpu->span_chk(seg, off, 8);
@@ -95,7 +95,7 @@ void core<V>::x87_access<Direct, Guard>::write64(u32 seg, u32 off, u64 value) {
         write<u64>(seg, off, value);
         return;
     }
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     if constexpr (Guard != 0) { write<u64>(seg, off, value); return; }
 #endif
     cpu->mem_probe(seg, off, 8, true);
@@ -107,7 +107,7 @@ template<variants V> template<bool Direct, u8 Guard>
 floatx80 core<V>::x87_access<Direct, Guard>::read80(u32 seg, u32 off) {
     if constexpr (Direct)
         cpu->template direct_cell_probe<Guard, 10>(*cell, seg, off, 10, false, prepared);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     else if constexpr (Guard != 0)
         cpu->template direct_cell_probe<Guard, 10>(
             *const_cast<decoded_cell *>(cpu->executing_cell), seg, off, 10, false, prepared);
@@ -123,7 +123,7 @@ template<variants V> template<bool Direct, u8 Guard>
 void core<V>::x87_access<Direct, Guard>::write80(u32 seg, u32 off, X87::core::value value) {
     if constexpr (Direct)
         cpu->template direct_cell_probe<Guard, 10>(*cell, seg, off, 10, true, prepared);
-#if defined(PC_CI_RAW_ONLY) && defined(PC_CI_RAW_WINDOW_WRITES) && X86_CI_RAW_SITES
+#if X86_CI_RAW_SITES
     else if constexpr (Guard != 0)
         cpu->template direct_cell_probe<Guard, 10>(
             *const_cast<decoded_cell *>(cpu->executing_cell), seg, off, 10, true, prepared);

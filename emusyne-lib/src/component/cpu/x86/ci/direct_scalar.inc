@@ -139,7 +139,7 @@ void core<V>::execute_cached_operation(core *cpu, const decoded_cell &cell, FLAG
         }
         if constexpr (Memory) {
             if (count) write_rm(value);
-#if defined(PC_CI_ONE_WINDOW) && defined(__x86_64__)
+#if defined(__x86_64__)
             else write_rm(value, true);
 #endif
         } else write_rm(value);
@@ -300,11 +300,7 @@ void core<V>::execute_cached_operation(core *cpu, const decoded_cell &cell, FLAG
         if (!count) {
 #if defined(EMUSYNE_X64_PARA)
             if constexpr (traits::isa686 && Memory) {
-#if defined(PC_CI_ONE_WINDOW)
                 write_rm(static_cast<T>(read_rm()), true);
-#else
-                (void)read_rm();
-#endif
             }
 #endif
             return;

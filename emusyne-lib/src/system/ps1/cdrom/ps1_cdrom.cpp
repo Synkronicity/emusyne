@@ -357,7 +357,7 @@ void core::cmd_start(u64 key, u64 clock) {
 }
 
 void core::cmd_step3(u64 key, u64 clock) {
-    switch (io.CMD) {
+    switch (pending.cmd) {
         case 0x12:
             result(5, { 0x06, 0x40} );
             finish_CMD(false, 0);
@@ -368,7 +368,7 @@ void core::cmd_step3(u64 key, u64 clock) {
 }
 
 void core::cmd_finish(u64 key, u64 clock) {
-    switch (io.CMD) {
+    switch (pending.cmd) {
         case 0x07:
             cmd_motor_on_finish();
             return;
@@ -1241,12 +1241,16 @@ static void scheduled_read(void *ptr, u64 key, u64 timecode, u32 jitter) {
 
 static void scheduled_cmd_end(void *ptr, u64 key, u64 timecode, u32 jitter) {
     auto *th = static_cast<core *>(ptr);
+    th->pending.running = true;
     th->cmd_finish(key, timecode - jitter);
+    th->pending.running = false;
 }
 
 static void scheduled_cmd_step3(void *ptr, u64 key, u64 timecode, u32 jitter) {
     auto *th = static_cast<core *>(ptr);
+    th->pending.running = true;
     th->cmd_step3(key, timecode - jitter);
+    th->pending.running = false;
 }
 
 void core::schedule_read(u64 clock) {
@@ -1257,15 +1261,29 @@ void core::schedule_read(u64 clock) {
         scheduler_identity(*bus, PSCB_cdrom_read));
 }
 
+// Schedules a command's next response. From the first stage, this also ends the command transfer: the
+// controller is free for the next command, and a new command's later response replaces an older one.
+void core::schedule_pending(u64 clock, bool step3) {
+    if (!pending.running) {
+        if (pending.still_sched) bus->scheduler.delete_if_exist(pending.sched_id);
+        pending.cmd = io.CMD;
+        io.HSTS.BUSYSTS = 0;
+        io.param.reset();
+    }
+    if (step3)
+        pending.sched_id = bus->scheduler.only_add_abs(clock, 0, this, &scheduled_cmd_step3, &pending.still_sched,
+            scheduler_identity(*bus, PSCB_cdrom_command_step_3));
+    else
+        pending.sched_id = bus->scheduler.only_add_abs(clock, 0, this, &scheduled_cmd_end, &pending.still_sched,
+            scheduler_identity(*bus, PSCB_cdrom_command_end));
+}
+
 void core::schedule_finish(u64 clock) {
-    //printf("\nSCHEDULING END FOR %02x", io.CMD);
-    CMD.sched_id = bus->scheduler.only_add_abs(clock, 0, this, &scheduled_cmd_end, &CMD.still_sched,
-        scheduler_identity(*bus, PSCB_cdrom_command_end));
+    schedule_pending(clock, false);
 }
 
 void core::schedule_step_3(u64 clock) {
-    CMD.sched_id = bus->scheduler.only_add_abs(clock, 0, this, &scheduled_cmd_step3, &CMD.still_sched,
-        scheduler_identity(*bus, PSCB_cdrom_command_step_3));
+    schedule_pending(clock, true);
 }
 
 i64 core::seek_cycles() {
@@ -1281,8 +1299,7 @@ i64 core::seek_cycles() {
 }
 
 void core::schedule_seek_finish(u64 clock) {
-    CMD.sched_id = bus->scheduler.only_add_abs(clock, 0, this, &scheduled_cmd_end, &CMD.still_sched,
-        scheduler_identity(*bus, PSCB_cdrom_command_end));
+    schedule_pending(clock, false);
 }
 
 void core::schedule_CMD() {
@@ -1373,8 +1390,10 @@ void core::stat_irq() {
 }
 
 void core::finish_CMD(bool do_stat_irq, u32 irq_num) {
-    io.HSTS.BUSYSTS = 0;
-    io.param.reset();
+    if (!pending.running) { // a later response leaves the command interface to whatever command is in it now
+        io.HSTS.BUSYSTS = 0;
+        io.param.reset();
+    }
     //printif(ps1.cdrom.cmd, "\n(CDROM) CMD FINISH");
     //printf("\nfinish_CMD %02x", io.CMD);
 
@@ -1569,9 +1588,10 @@ void ps1_reg_cdrom(PS1::core *bus, scheduler_t &s) {
     s.register_callback(scheduler_identity(*bus, PS1::PSCB_cdrom_command_start), &c, &PS1::CDROM::scheduled_cmd_start,
         &PS1::CDROM::scheduled_cmd_start, &c.CMD.still_sched);
     s.register_callback(scheduler_identity(*bus, PS1::PSCB_cdrom_command_end), &c, &PS1::CDROM::scheduled_cmd_end,
-        &PS1::CDROM::scheduled_cmd_end, &c.CMD.still_sched);
+        &PS1::CDROM::scheduled_cmd_end, &c.pending.still_sched);
     s.register_callback(scheduler_identity(*bus, PS1::PSCB_cdrom_command_step_3), &c, &PS1::CDROM::scheduled_cmd_step3,
-        &PS1::CDROM::scheduled_cmd_step3, &c.CMD.still_sched);
+        &PS1::CDROM::scheduled_cmd_step3, &c.pending.still_sched);
     s.register_cancellation_pointer(&c.read.sched_id, &bus->scheduler_device_id, PS1::PSCP_cdrom_read);
     s.register_cancellation_pointer(&c.CMD.sched_id, &bus->scheduler_device_id, PS1::PSCP_cdrom_command);
+    s.register_cancellation_pointer(&c.pending.sched_id, &bus->scheduler_device_id, PS1::PSCP_cdrom_pending);
 }

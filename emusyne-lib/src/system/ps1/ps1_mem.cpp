@@ -182,11 +182,8 @@ RFUNC(io_timers) {
     switch(addr & 0x1FFFFFCF) {
         case 0x1F801100: // current counter value
             return th->timers[timer_num].read() & 0xFFFF;
-        case 0x1F801104: { // timer0...2 mode
-            u32 v = th->timers[timer_num].mode.u;
-            th->timers[timer_num].mode.reached_target = 0;
-            th->timers[timer_num].mode.reached_ffff = 0;
-            return v; }
+        case 0x1F801104: // timer0...2 mode
+            return th->timers[timer_num].read_mode();
         case 0x1F801108: // timer0...2 target value
             return th->timers[timer_num].target;
     }

@@ -397,7 +397,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_control(decoded_cell_bui
         if constexpr (Code == 0x8F) stores |= 1u << seg;
         else reads |= 1u << seg;
     }
-#if defined(PC_CI_RAW_ONLY)
     if constexpr (ci_fault::raw_sites_available && (stack || Memory)) {
         if (add_ci_flat_host_mmu_guard(cell, reads, stores, stack ? NSM_SS32 : 0))
             return bind.template operator()<1>();
@@ -408,7 +407,6 @@ typename core<V>::cached_insfunc core<V>::select_direct_control(decoded_cell_bui
         if constexpr (simple_stack)
             if (add_ci_host_mmu_guard(cell)) return bind.template operator()<3>();
     }
-#endif
     return bind.template operator()<0>();
 }
 

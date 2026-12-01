@@ -344,6 +344,7 @@ bool core::pull_job_needs_quiet(u32 offset, bool write) const {
     if (offset >= r::PRAMIN && offset < r::PRAMIN + r::instance_bytes) return true;
     if (offset >= r::NV_USER) return true;
     if (write && (offset & r::block_mask) == r::PFB) return true; // protection, tiling
+    if (write && offset == r::PCRTC_START && gpu.host.flushes_at_flip()) return true; // a flip hands the batch over
     if (write && (offset & r::block_mask) == r::PMC && offset != r::PMC + 0x100 && offset != r::PMC + 0x140) return true; // an engine's enable
     return false;
 }

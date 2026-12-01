@@ -868,7 +868,7 @@ void core<V>::dump_native_stats() {
                                       : 0.0,
                         static_cast<unsigned long long>(game_mir));
             }
-#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG && defined(PC_CI_NATIVE_GPR_PIN) && defined(__aarch64__)
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG && defined(__aarch64__)
             if (execution_options.native_diagnostics.verify_fault_pins)
                 fprintf(stderr,
                         "fault-pin-diag: gpr-checks=%llu gpr-mismatches=%llu "
@@ -1010,7 +1010,6 @@ void core<V>::dump_native_stats() {
                                 static_cast<unsigned long long>(st->tc_xpage[n]));
             }
 
-#if defined(PC_CI_NATIVE_HOST_DISPATCH_HOT_SLOW)
             {
                 u64 rs_total = 0;
                 for (u64 v : st->rs_slot) rs_total += v;
@@ -1054,7 +1053,6 @@ void core<V>::dump_native_stats() {
                                 static_cast<unsigned long long>(top[n].second[2]));
                 }
             }
-#endif
             u64 total_bails = 0;
             for (u32 n = 0; n < 512; n++) total_bails += st->bail[n].load();
             if (total_bails) {

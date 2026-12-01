@@ -109,9 +109,7 @@
             forget_checked_ram(cpu, site);
         }
         cpu->host_mmu_fault_publish_pins(image, reinterpret_cast<uintptr_t>(site), linear, write);
-#if defined(PC_CI_ONE_WINDOW)
         write = write || cpu->host_mmu_fault_cell_writes(linear);
-#endif
         // Every page of the access translates before any byte moves.
         u32 part_linear[2]{linear, 0}, part_size[2]{bytes, 0}, physical[2]{};
         u32 parts = 1;
