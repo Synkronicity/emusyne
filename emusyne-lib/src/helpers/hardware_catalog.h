@@ -129,6 +129,7 @@ struct config_field_description {
     std::span<const config_choice_description> choices{};
     std::span<const config_dependency_description> dependencies{};
     catalog_id historical_choice_id{};
+    std::string_view help{}; // what a settings screen shows for it
 };
 
 struct core_option_description {

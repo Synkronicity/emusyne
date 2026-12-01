@@ -24,6 +24,7 @@
 #include "render/vk_context.h"
 #include "gamepad_input.h"
 #include "helpers/hardware_catalog.h"
+#include "helpers/hardware_configuration.h"
 #include "helpers/sys_interface.h"
 
 namespace {
@@ -1675,6 +1676,14 @@ std::vector<console_ui::settings_row> console_ui::settings_rows(imgui_emusyne_ap
             rows.push_back({settings_row::xbox_disk, "Hard disk"});
             rows.push_back({settings_row::xbox_disk_new, "Make a new hard disk…"});
             rows.push_back({settings_row::xbox_disk_own, "Use Emusyne's own"});
+            machine_construction_request request;
+            configuration_error error;
+            if (app.settings.get_machine_construction_request(jsm::systems::XBOX, request, error) && request.mode &&
+                !request.mode->configuration.empty()) {
+                rows.push_back({settings_row::heading, "Hardware"});
+                for (const config_field_description &field : request.mode->configuration)
+                    rows.push_back({settings_row::xbox_hardware, std::string(field.label), std::string(field.id.value)});
+            }
         }
         rows.push_back({settings_row::heading, ""});
         rows.push_back({settings_row::controllers, "Controllers"});
@@ -1780,6 +1789,25 @@ static bool game_inverted(imgui_emusyne_app &app, const console_ui::settings_row
                           const std::string &game_id) {
     return row.index ? app.settings.get_game_input_invert_right_y(core_key, game_id.c_str(), 1)
                      : app.settings.get_game_input_invert_y(core_key, game_id.c_str(), 1);
+}
+
+// An Xbox hardware row's field and its value, as Settings keeps the machine its games start with.
+struct xbox_hardware_field {
+    machine_construction_request request;
+    const config_field_description *field{};
+    const configuration_value *value{};
+};
+static xbox_hardware_field xbox_hardware(imgui_emusyne_app &app, const console_ui::settings_row &row) {
+    xbox_hardware_field found;
+    configuration_error error;
+    if (!app.settings.get_machine_construction_request(jsm::systems::XBOX, found.request, error) || !found.request.mode)
+        return found;
+    for (const config_field_description &field : found.request.mode->configuration)
+        if (field.id.value == row.key) found.field = &field;
+    if (const resolved_configuration_entry *entry = found.request.configuration.find(row.key))
+        found.value = &entry->value;
+    if (!found.value) found.field = nullptr;
+    return found;
 }
 
 void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row, int step,
@@ -1928,6 +1956,29 @@ void console_ui::change_setting(imgui_emusyne_app &app, const settings_row &row,
         else if (changed && app.fsys) show_toast("The game playing now keeps its hard disk until it starts again");
         break;
     }
+    case settings_row::xbox_hardware: {
+        const xbox_hardware_field hardware = xbox_hardware(app, row);
+        if (!hardware.field) return;
+        const config_field_description &field = *hardware.field;
+        std::string value;
+        if (field.kind == CVK_boolean) value = hardware.value->integer ? "false" : "true";
+        else if (field.kind == CVK_integer) {
+            i64 number = hardware.value->integer + (step ? step : 1);
+            if (field.has_integer_range) number = std::clamp(number, field.minimum_integer, field.maximum_integer);
+            value = std::to_string(number);
+        } else if (field.kind == CVK_choice && !field.choices.empty()) {
+            const config_choice_description *current = find_config_choice(field, {configuration_value_text(*hardware.value)});
+            const auto n = static_cast<std::ptrdiff_t>(field.choices.size());
+            const auto at = current ? current - field.choices.data() : 0;
+            value = field.choices[static_cast<size_t>(((at + (step ? step : 1)) % n + n) % n)].id.value;
+        }
+        configuration_error error;
+        if (value.empty() || !app.settings.set_machine_configuration_value(jsm::systems::XBOX, row.key.c_str(),
+                                                                           value.c_str(), error))
+            return;
+        if (app.fsys) show_toast("The game playing now keeps this until it starts again");
+        break;
+    }
     case settings_row::xbox_saves:
         if (step) return;
         // A running Xbox keeps its disk's files in memory: its saves wait until the game is quit.
@@ -2024,6 +2075,16 @@ static std::string setting_value(imgui_emusyne_app &app, const console_ui::setti
         return disk == imgui_emusyne_app::own_xbox_machine_path(app.settings) ? "Emusyne's own"
                                                                          : std::filesystem::path(disk).filename().string();
     }
+    case console_ui::settings_row::xbox_hardware: {
+        const xbox_hardware_field hardware = xbox_hardware(app, row);
+        if (!hardware.field) return "";
+        if (hardware.field->kind == CVK_boolean) return hardware.value->integer ? "On" : "Off";
+        if (hardware.field->kind == CVK_choice)
+            if (const config_choice_description *choice =
+                    find_config_choice(*hardware.field, {configuration_value_text(*hardware.value)}))
+                return std::string(choice->label);
+        return configuration_value_text(*hardware.value);
+    }
     case console_ui::settings_row::system: {
         const core_family_description *f = get_hardware_catalog().find_core_family({row.key});
         return f && gui_family_chosen(app.settings, *f) ? "On" : "Off";
@@ -2046,7 +2107,7 @@ static bool cycles(const console_ui::settings_row &row, std::vector<jsm_core_opt
     case row_t::model: case row_t::fast_forward: case row_t::on_boot: case row_t::stick_dpad: case row_t::pad_player:
     case row_t::keyboard_player: case row_t::deck_rumble: case row_t::invert_y: case row_t::stick_dead_zone:
     case row_t::trigger_dead_zone: case row_t::window_mode: case row_t::full_gui: case row_t::perf_log:
-    case row_t::inspector_memory: case row_t::system:
+    case row_t::inspector_memory: case row_t::system: case row_t::xbox_hardware:
         return true;
     default: return false;
     }
@@ -2228,6 +2289,9 @@ void console_ui::render_settings(imgui_emusyne_app &app, ImDrawList *dl, float s
         } else if (row.kind == settings_row::xbox_disk_new) {
             help = "A new hard disk with a small dashboard that starts your games, for the games from their next "
                    "start. The one they play on now is kept.";
+        } else if (row.kind == settings_row::xbox_hardware) {
+            if (const xbox_hardware_field hardware = xbox_hardware(app, row); hardware.field)
+                help = std::string(hardware.field->help);
         } else if (row.kind == settings_row::xbox_disk_own) {
             help = "Back to Emusyne's own hard disk, " + imgui_emusyne_app::own_xbox_machine_path(app.settings) + ".";
         } else if (row.kind == settings_row::bios_find) {
