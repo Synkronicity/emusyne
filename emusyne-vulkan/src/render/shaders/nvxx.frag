@@ -105,6 +105,9 @@ layout(constant_id=36) const uint SPEC_STAGE_PROGRAM=0u;layout(constant_id=37) c
 layout(constant_id=38) const uint SPEC_DOT_MAPPING=0u;layout(constant_id=39) const uint SPEC_SHADOW_FUNC=0u;
 layout(constant_id=40) const uint SPEC_CLIP_PLANES=0u;layout(constant_id=41) const uint SPEC_KEY_MODES=0u;
 layout(constant_id=42) const uint SPEC_ALPHA_TEST=0u;layout(constant_id=43) const uint SPEC_WINDOW_MODE=0u;
+// Every pipeline's, for the renderer's life: above 1x, a clip's edges sampled as at 1x (texture_stage), where
+// NVxx_renderer::exact_edges asks for it. Left out, the code is not there to cost anything.
+layout(constant_id=44) const bool SPEC_EXACT_EDGES=false;
 #ifdef NVXX_TRIMMED
 #define FRAG_CONST const
 #define stage_program() SPEC_STAGE_PROGRAM

@@ -238,6 +238,7 @@ bool NVxx_host_renderer::start() {
         }
         vk = new vk_context();
         vk->want_multiview = stereo;
+        worker.set_exact_edges(exact_edges);
         ready = vk->init(nullptr, false) && worker.start(vk, precise_math, stereo, shader_pack);
         if (ready && !g_work_pool.active()) g_work_pool.start_default();
         if (const u32 sixths = scales::sixths_of(test_env("NVXX_RENDER_SCALE")))

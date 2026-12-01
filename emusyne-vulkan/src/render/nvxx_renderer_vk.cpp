@@ -821,6 +821,8 @@ bool NVxx_renderer::setup(vk_context *context) {
     batch.indices.clear();
 
     if (precise_math) std::fprintf(stderr, "\nNVxx_renderer: precise shader math (IEEE, not fast math)");
+    if (const char *value = test_env("NVXX_EXACT_EDGES")) exact_edges = std::atoi(value) != 0;
+    if (exact_edges) std::fprintf(stderr, "\nNVxx_renderer: above 1x, a clip's edges sampled as at 1x");
     if (stereo && !ctx->multiview) {
         std::fprintf(stderr, "\nNVxx_renderer: no multiview on this device, so no stereo");
         stereo = false;
@@ -1827,12 +1829,14 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     // A shader pack made on another device may ask for a variant this one has no shader for.
     if (!shaders[0].module || !shaders[1].module) return {};
     shaders[1].pName = "main";
-    std::array<u32, 44> constants{};
-    std::array<VkSpecializationMapEntry, 44> entries{};
+    // Constant 44, SPEC_EXACT_EDGES, is the renderer's for every pipeline.
+    std::array<u32, 45> constants{};
+    std::array<VkSpecializationMapEntry, 45> entries{};
     VkSpecializationInfo specialization{};
     if (fragment) {
         constants[0] = fold_key_modes ? 1u : 3u;
         std::copy(fragment->words.begin(), fragment->words.end(), constants.begin() + 1);
+        constants[44] = exact_edges;
         for (u32 i = 0; i < entries.size(); ++i) entries[i] = {i, static_cast<u32>(i * sizeof(u32)), sizeof(u32)};
         specialization.mapEntryCount = static_cast<u32>(entries.size());
         specialization.pMapEntries = entries.data();
@@ -1851,7 +1855,17 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
+        constants[1] = exact_edges;
         entries[0] = {42, 0, sizeof(u32)};
+        entries[1] = {44, sizeof(u32), sizeof(u32)};
+        specialization.mapEntryCount = 2;
+        specialization.pMapEntries = entries.data();
+        specialization.dataSize = 2 * sizeof(u32);
+        specialization.pData = constants.data();
+        shaders[1].pSpecializationInfo = &specialization;
+    } else if (exact_edges) {
+        constants[0] = 1u;
+        entries[0] = {44, 0, sizeof(u32)};
         specialization.mapEntryCount = 1;
         specialization.pMapEntries = entries.data();
         specialization.dataSize = sizeof(u32);

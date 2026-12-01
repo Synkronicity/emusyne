@@ -113,6 +113,7 @@ constexpr title_entry titles[] = {
     {0x45410389, {.widescreen = true}}, // Batman Begins
     {0x454d0002, {.fixes = bmt_fixes}}, // Big Mutha Truckers
     {0x45410083, {.widescreen = true}}, // Black
+    {0x4d530065, {.exact_edges = true}}, // Blinx 2: Masters of Time & Space
     {0x5451001d, {.widescreen = true}}, // Broken Sword: The Sleeping Dragon
     {0x5553005a, {.widescreen = true}}, // Brothers in Arms: Earned in Blood
     {0x5553003c, {.widescreen = true}}, // Brothers in Arms: Road to Hill 30
@@ -473,14 +474,15 @@ void core::set_disc_title(const title_info &title) {
     for (const auto &[bit, place] : {std::pair{1u, "North America"}, {2u, "Japan"}, {4u, "Europe/rest of the world"}})
         if (title.regions & bit) regions += (regions.empty() ? ", for " : " and ") + std::string(place);
     if (title.id)
-        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
+        std::fprintf(stderr, "[xbox] disc: %s (title %08x)%s%s%s%s%s%s%s%s%s\n", title.name.c_str(), title.id, regions.c_str(),
                      title.widescreen ? ", draws widescreen" : "",
                      follows ? ", x87 at the control word's precision" : "",
                      quirks_of(title.id).fixes.empty() ? "" : ", fixes to its code",
                      title_flip_interval ? ", paces its own flips" : "",
                      title_drive_timing >= 0 ? ", drive timing " : "",
                      title_drive_timing >= 0 ? timing_names[title_drive_timing] : "",
-                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "");
+                     quirks_of(title.id).gpu_time == gpu_timing::slow ? ", simulated GPU (slow)" : "",
+                     quirks_of(title.id).exact_edges ? ", edges sampled as at 1x" : "");
     if (before_first_frame()) apply_console_options();
 }
 

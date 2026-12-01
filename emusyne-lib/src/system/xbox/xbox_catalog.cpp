@@ -263,8 +263,10 @@ CT_OPTIONS(options,
     CT_FRONTEND_OPTION_BOOL("precise_shader_math", "Precise shader math", 0, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
         CT_OPTION_HELP("Exact shader arithmetic, so effects drawn in several passes (glows, "
-                       "blurs) keep their colours. About 10% more GPU time. Applies when "
-                       "Emusyne next starts.")),
+                       "blurs) keep their colours, and above 1x the edges of what a game draws "
+                       "sampled as at 1x, so no line of stray colour along them (Blinx 2 has "
+                       "this on its own). About 10% more GPU time. Applies when Emusyne next "
+                       "starts.")),
     CT_FRONTEND_OPTION_BOOL("gpu_vertex_copies", "Vertex copies on the GPU", 0, CT_OPTION_NOT_RECORDED,
         CT_OPTION_CATEGORY("Graphics"),
         CT_OPTION_HELP("Vertices a game has not changed since an earlier frame stay on the GPU, which "

@@ -491,6 +491,8 @@ void imgui_emusyne_app::render_xbox_inspector() {
     const xbox_inspector_state::drawn_with wanted{s.shown ? s.shown->number : 0, s.step, s.muted_generation, s.hidden,
                                                   s.wireframe, s.coloring, s.fog, s.warm};
     if (s.shown && !(wanted == s.drawn)) {
+        // Its renderer samples edges as the machine's does, before it is set up.
+        if (!s.replay.ready()) s.replay.renderer.set_exact_edges(xbox_host_renderer->exact_edges);
         replay_frame(s, device);
         s.drawn = wanted;
         s.drawn_at = now;

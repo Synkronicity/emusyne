@@ -187,6 +187,9 @@ struct NVxx_renderer {
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
     // in each pipeline it compiles.
     void set_precise_math(bool on) { precise_math = on; }
+    // Above 1x, a clip's edges sampled as at 1x (nvxx_stage.glsl texture_stage), in every pipeline: "Precise shader
+    // math", or a title that needs it. Before setup().
+    void set_exact_edges(bool on) { exact_edges = on; }
     void set_stereo(bool on) { stereo = on; }
     [[nodiscard]] bool stereo_on() const { return stereo; }
     void set_stereo_view(f32 separation, f32 convergence) {
@@ -379,6 +382,7 @@ private:
                    reads_depth_plane_fragment_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
+    bool exact_edges{};
     // A w-buffer's depth from the plane of each triangle's own vertices (nvxx.frag pixel_w), not the
     // interpolated w.
     bool w_plane{};
