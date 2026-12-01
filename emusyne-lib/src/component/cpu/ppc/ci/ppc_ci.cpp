@@ -1,5 +1,15 @@
 #include "ppc_ci.h"
+#include "ppc_ci_fault.h"
 
+#if defined(__APPLE__)
+#define PPC_CI_SETJMP(buffer) _setjmp(buffer)
+#define PPC_CI_LONGJMP(buffer) _longjmp(buffer, 1)
+#else
+#define PPC_CI_SETJMP(buffer) sigsetjmp(buffer, 0)
+#define PPC_CI_LONGJMP(buffer) siglongjmp(buffer, 1)
+#endif
+
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -266,6 +276,53 @@ template<bool L, bool IMM> PPC_CI_CC void h_cmpl(CI_ARGS) {
     CI_NEXT;
 }
 
+// ---- Loads and stores, through the data window ----
+
+// The forms: D (rA|0 + d), X (rA|0 + rB), and their update forms (rA + ..., rA written after).
+enum form : u8 { F_D, F_D0, F_X, F_X0, F_DU, F_XU };
+
+template<form F, bool SF> inline u64 effective(core *cpu, const cell *c) {
+    const u64 base = (F == F_D0 || F == F_X0) ? 0 : gpr(cpu, c->p.r.ra);
+    const bool indexed = F == F_X || F == F_X0 || F == F_XU;
+    const u64 ea = base + (indexed ? gpr(cpu, c->p.r.rb) : static_cast<u64>(static_cast<i64>(c->p.r.imm)));
+    return SF ? ea : zext32(ea);
+}
+// The window offset: the address itself below 4 GB; above it, in the reserved upper half that is
+// never mapped (a compare and a select, no branch).
+template<bool SF> inline u64 window_offset(u64 ea) {
+    if constexpr (!SF) return ea;
+    else return zext32(ea) | (static_cast<u64>((ea >> 32) != 0) << 32);
+}
+template<u32 SIZE> inline u64 swap(u64 v) {
+    if constexpr (SIZE == 1) return v;
+    else if constexpr (SIZE == 2) return std::byteswap(static_cast<u16>(v));
+    else if constexpr (SIZE == 4) return std::byteswap(static_cast<u32>(v));
+    else return std::byteswap(v);
+}
+template<u32 SIZE> inline u64 extend(u64 v) {
+    if constexpr (SIZE == 1) return static_cast<u64>(static_cast<i64>(static_cast<i8>(v)));
+    else if constexpr (SIZE == 2) return static_cast<u64>(static_cast<i64>(static_cast<i16>(v)));
+    else if constexpr (SIZE == 4) return sext32(v);
+    else return v;
+}
+
+// REV: the byte-reversed forms, whose value is the bytes as they lie, read as little-endian.
+template<u32 SIZE, bool SIGN, bool REV, form F, bool SF> PPC_CI_CC void h_load(CI_ARGS) {
+    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 raw = fault_map::load<SIZE>(cpu, c, rs->window + window_offset<SF>(ea));
+    const u64 v = REV ? raw : swap<SIZE>(raw);
+    gpr(cpu, c->p.r.rd) = SIGN ? extend<SIZE>(v) : v;
+    if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
+    CI_NEXT;
+}
+template<u32 SIZE, bool REV, form F, bool SF> PPC_CI_CC void h_store(CI_ARGS) {
+    const u64 ea = effective<F, SF>(cpu, c);
+    const u64 v = gpr(cpu, c->p.r.rd);
+    fault_map::store<SIZE>(cpu, c, rs->window + window_offset<SF>(ea), REV ? v : swap<SIZE>(v));
+    if constexpr (F == F_DU || F == F_XU) gpr(cpu, c->p.r.ra) = ea;
+    CI_NEXT;
+}
+
 // ---- Special registers ----
 
 template<bool UPPER> PPC_CI_CC void h_mftb(CI_ARGS) {
@@ -339,6 +396,78 @@ inline u32 f_crf_shift(u32 op) { return (7 - ((op >> 23) & 7)) * 4; }
 inline u64 mask64(u32 mb, u32 me) {
     const u64 from_mb = ~0ull >> mb, to_me = ~0ull << (63 - me);
     return mb <= me ? (from_mb & to_me) : (from_mb | to_me);
+}
+
+template<u32 SIZE, bool SIGN, bool REV, form F> handler pick_load(bool sf) {
+    return sf ? &h_load<SIZE, SIGN, REV, F, true> : &h_load<SIZE, SIGN, REV, F, false>;
+}
+template<u32 SIZE, bool SIGN, bool REV> handler pick_load_form(form f, bool sf) {
+    switch (f) {
+        case F_D: return pick_load<SIZE, SIGN, REV, F_D>(sf);
+        case F_D0: return pick_load<SIZE, SIGN, REV, F_D0>(sf);
+        case F_X: return pick_load<SIZE, SIGN, REV, F_X>(sf);
+        case F_X0: return pick_load<SIZE, SIGN, REV, F_X0>(sf);
+        case F_DU: return pick_load<SIZE, SIGN, REV, F_DU>(sf);
+        case F_XU: return pick_load<SIZE, SIGN, REV, F_XU>(sf);
+    }
+    return nullptr;
+}
+template<u32 SIZE, bool REV, form F> handler pick_store(bool sf) {
+    return sf ? &h_store<SIZE, REV, F, true> : &h_store<SIZE, REV, F, false>;
+}
+template<u32 SIZE, bool REV> handler pick_store_form(form f, bool sf) {
+    switch (f) {
+        case F_D: return pick_store<SIZE, REV, F_D>(sf);
+        case F_D0: return pick_store<SIZE, REV, F_D0>(sf);
+        case F_X: return pick_store<SIZE, REV, F_X>(sf);
+        case F_X0: return pick_store<SIZE, REV, F_X0>(sf);
+        case F_DU: return pick_store<SIZE, REV, F_DU>(sf);
+        case F_XU: return pick_store<SIZE, REV, F_XU>(sf);
+    }
+    return nullptr;
+}
+
+// A load or store by its table name: size, sign, byte order, form. Unknown names: false.
+struct access_kind {
+    u32 size{};
+    bool sign{}, rev{}, store{}, ds{};
+    char shape{}; // 'd' displacement, 'x' indexed
+    bool update{};
+};
+bool access_of(std::string_view name, access_kind &k) {
+    struct row { const char *name; u32 size; bool sign, rev, store, ds; char shape; bool update; };
+    static constexpr row rows[] = {
+        {"lbz", 1, false, false, false, false, 'd', false}, {"lbzu", 1, false, false, false, false, 'd', true},
+        {"lbzx", 1, false, false, false, false, 'x', false}, {"lbzux", 1, false, false, false, false, 'x', true},
+        {"lhz", 2, false, false, false, false, 'd', false}, {"lhzu", 2, false, false, false, false, 'd', true},
+        {"lhzx", 2, false, false, false, false, 'x', false}, {"lhzux", 2, false, false, false, false, 'x', true},
+        {"lha", 2, true, false, false, false, 'd', false}, {"lhau", 2, true, false, false, false, 'd', true},
+        {"lhax", 2, true, false, false, false, 'x', false}, {"lhaux", 2, true, false, false, false, 'x', true},
+        {"lwz", 4, false, false, false, false, 'd', false}, {"lwzu", 4, false, false, false, false, 'd', true},
+        {"lwzx", 4, false, false, false, false, 'x', false}, {"lwzux", 4, false, false, false, false, 'x', true},
+        {"lwa", 4, true, false, false, true, 'd', false}, {"lwax", 4, true, false, false, false, 'x', false},
+        {"lwaux", 4, true, false, false, false, 'x', true},
+        {"ld", 8, false, false, false, true, 'd', false}, {"ldu", 8, false, false, false, true, 'd', true},
+        {"ldx", 8, false, false, false, false, 'x', false}, {"ldux", 8, false, false, false, false, 'x', true},
+        {"lhbrx", 2, false, true, false, false, 'x', false}, {"lwbrx", 4, false, true, false, false, 'x', false},
+        {"ldbrx", 8, false, true, false, false, 'x', false},
+        {"stb", 1, false, false, true, false, 'd', false}, {"stbu", 1, false, false, true, false, 'd', true},
+        {"stbx", 1, false, false, true, false, 'x', false}, {"stbux", 1, false, false, true, false, 'x', true},
+        {"sth", 2, false, false, true, false, 'd', false}, {"sthu", 2, false, false, true, false, 'd', true},
+        {"sthx", 2, false, false, true, false, 'x', false}, {"sthux", 2, false, false, true, false, 'x', true},
+        {"stw", 4, false, false, true, false, 'd', false}, {"stwu", 4, false, false, true, false, 'd', true},
+        {"stwx", 4, false, false, true, false, 'x', false}, {"stwux", 4, false, false, true, false, 'x', true},
+        {"std", 8, false, false, true, true, 'd', false}, {"stdu", 8, false, false, true, true, 'd', true},
+        {"stdx", 8, false, false, true, false, 'x', false}, {"stdux", 8, false, false, true, false, 'x', true},
+        {"sthbrx", 2, false, true, true, false, 'x', false}, {"stwbrx", 4, false, true, true, false, 'x', false},
+        {"stdbrx", 8, false, true, true, false, 'x', false},
+    };
+    for (const row &r : rows)
+        if (name == r.name) {
+            k = {r.size, r.sign, r.rev, r.store, r.ds, r.shape, r.update};
+            return true;
+        }
+    return false;
 }
 
 // Picks among the RC and SF instantiations.
@@ -525,6 +654,30 @@ bool specialise(u32 op, u64 cia, bool sf, built &out) {
         c.fn = &h_mfcr;
         return true;
     }
+    if (access_kind k; fault_map::available && access_of(name, k)) {
+        // The interpreter's forms exactly: the update forms add to rA itself (no rA|0), and write
+        // rA after rD.
+        const bool zero = !k.update && f_ra(op) == 0;
+        const form f = k.shape == 'd' ? (k.update ? F_DU : zero ? F_D0 : F_D) : (k.update ? F_XU : zero ? F_X0 : F_X);
+        r3(f_rd(op), f_ra(op), f_rb(op));
+        c.p.r.imm = k.ds ? static_cast<i16>(op & 0xfffc) : f_simm(op);
+        handler h = nullptr;
+        if (!k.store) {
+            if (k.size == 1) h = pick_load_form<1, false, false>(f, sf);
+            else if (k.size == 2) h = k.rev ? pick_load_form<2, false, true>(f, sf)
+                                   : k.sign ? pick_load_form<2, true, false>(f, sf) : pick_load_form<2, false, false>(f, sf);
+            else if (k.size == 4) h = k.rev ? pick_load_form<4, false, true>(f, sf)
+                                   : k.sign ? pick_load_form<4, true, false>(f, sf) : pick_load_form<4, false, false>(f, sf);
+            else h = k.rev ? pick_load_form<8, false, true>(f, sf) : pick_load_form<8, false, false>(f, sf);
+        } else {
+            if (k.size == 1) h = pick_store_form<1, false>(f, sf);
+            else if (k.size == 2) h = k.rev ? pick_store_form<2, true>(f, sf) : pick_store_form<2, false>(f, sf);
+            else if (k.size == 4) h = k.rev ? pick_store_form<4, true>(f, sf) : pick_store_form<4, false>(f, sf);
+            else h = k.rev ? pick_store_form<8, true>(f, sf) : pick_store_form<8, false>(f, sf);
+        }
+        c.fn = h;
+        return h != nullptr;
+    }
     // Branches end the block.
     if (name == "b" || name == "bc" || name == "bclr" || name == "bcctr") {
         const bool lk = op & 1, aa = op & 2;
@@ -571,8 +724,10 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     if (!ram) return nullptr;
     std::vector<cell> cells;
     std::vector<u32> words;
+    std::vector<u16> cell_instruction;
     cells.push_back({&h_entry, {}});
-    if (verify) cells.push_back({});
+    cell_instruction.push_back(0);
+    if (verify) cells.push_back({}), cell_instruction.push_back(0);
     u32 n = 0;
     u64 at = ea;
     bool ended = false;
@@ -583,20 +738,23 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             cell exit{&h_fallthrough, {}};
             exit.p.exit.next = static_cast<u32>(at);
             cells.push_back(exit);
+            cell_instruction.push_back(static_cast<u16>(n));
             break;
         }
         const u32 op = load_be32(ram + physical + offset);
         built b;
-        if (!specialise(op, at, sf, b)) {
+        if (io_instructions.contains(physical + offset) || !specialise(op, at, sf, b)) {
             cell exit{&h_interp, {}};
             exit.p.exit.next = static_cast<u32>(at);
             cells.push_back(exit);
+            cell_instruction.push_back(static_cast<u16>(n));
             ++stats.interp_cells;
             break;
         }
         words.push_back(op);
         cells.push_back(b.first);
-        if (b.uses_extension) cells.push_back(b.extension);
+        cell_instruction.push_back(static_cast<u16>(n));
+        if (b.uses_extension) cells.push_back(b.extension), cell_instruction.push_back(static_cast<u16>(n));
         ++n;
         ended = b.terminator;
         at += 4;
@@ -606,6 +764,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
             exit.p.exit.next = 0;
             // Unreachable: a block starts below 4 GB and stops at its page's end.
             cells.push_back(exit);
+            cell_instruction.push_back(static_cast<u16>(n));
             break;
         }
     }
@@ -617,6 +776,8 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     b->sf = sf;
     b->words = std::move(words);
     b->cells = std::make_unique<cell[]>(cells.size());
+    b->cell_count = cells.size();
+    b->cell_instruction = std::move(cell_instruction);
     std::memcpy(static_cast<void *>(b->cells.get()), cells.data(), cells.size() * sizeof(cell));
     b->cells[0].p.entry.n = n;
     if (verify) {
@@ -630,6 +791,7 @@ block *engine::build(core &c, u64 ea, u32 physical, bool sf) {
     block *raw = b.get();
     const u64 store_key = (static_cast<u64>(static_cast<u32>(ea)) << 32) | physical | (sf ? 1ull << 31 : 0);
     by_page[physical >> 12].push_back(raw);
+    by_cells[reinterpret_cast<uintptr_t>(raw->cells.get())] = raw;
     blocks[store_key] = std::move(b);
     return raw;
 }
@@ -646,10 +808,18 @@ u64 engine::run(core &c, u64 budget) {
     rs.budget = static_cast<i64>(budget);
     while (rs.budget > 0 && !c.stopped && !c.suspended) {
         graveyard.clear();
+        if (rebuild_page != ~0u) {
+            invalidate_page(rebuild_page);
+            if (m.invalidate_code) m.invalidate_code(m.opaque, rebuild_page);
+            rebuild_page = ~0u;
+            ++stats.io_rebuilds;
+        }
         const u64 pc = c.regs.pc;
         const u64 key = m.key(m.opaque, c);
         if (key != current_key) {
             aperture = m.select(m.opaque, key);
+            window = aperture && m.window ? m.window(m.opaque) : nullptr;
+            if (!window) aperture = nullptr;
             current_key = key;
             ++stats.contexts;
         }
@@ -658,11 +828,15 @@ u64 engine::run(core &c, u64 budget) {
             continue;
         }
         rs.aperture = aperture;
+        rs.window = window;
         rs.ram = m.ram(m.opaque);
         rs.exit = exit_kind::none;
+        active = &rs;
         void *const *p = *reinterpret_cast<void *const *const *>(aperture + (pc << 1));
         const i64 before = rs.budget;
-        reinterpret_cast<handler>(p[-1])(&c, reinterpret_cast<const cell *>(p[-2]), &rs);
+        // A window fault the CI cannot finish there comes back here, rs set for an exit.
+        if (!PPC_CI_SETJMP(rs.jump))
+            reinterpret_cast<handler>(p[-1])(&c, reinterpret_cast<const cell *>(p[-2]), &rs);
         const u64 ran = static_cast<u64>(before - rs.budget);
         c.cycles += ran;
         stats.chain_instructions += ran;
@@ -688,7 +862,7 @@ u64 engine::run(core &c, u64 budget) {
                     }
                     rs.exit = exit_kind::none;
                     const i64 b0 = rs.budget;
-                    b->rec.entry(&c, b->rec.cells, &rs);
+                    if (!PPC_CI_SETJMP(rs.jump)) b->rec.entry(&c, b->rec.cells, &rs);
                     const u64 r = static_cast<u64>(b0 - rs.budget);
                     c.cycles += r;
                     stats.chain_instructions += r;
@@ -739,6 +913,7 @@ void engine::invalidate_page(u32 physical_page) {
         const u64 store_key =
             (static_cast<u64>(static_cast<u32>(b->ea)) << 32) | b->physical | (b->sf ? 1ull << 31 : 0);
         if (auto it = blocks.find(store_key); it != blocks.end()) {
+            by_cells.erase(reinterpret_cast<uintptr_t>(b->cells.get()));
             graveyard.push_back(std::move(it->second));
             blocks.erase(it);
             ++stats.invalidated_blocks;
@@ -750,22 +925,79 @@ void engine::invalidate_page(u32 physical_page) {
 void engine::invalidate_all() {
     for (auto &[key, b] : blocks) graveyard.push_back(std::move(b));
     blocks.clear();
+    by_cells.clear();
     by_page.clear();
     current_key = ~0ull;
     aperture = nullptr;
+}
+
+bool engine::window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc) {
+    fault_map::identity who;
+    if (!active || !fault_map::lookup(static_cast<uintptr_t>(pc), gprs, who)) return false;
+    core &c = *reinterpret_cast<core *>(who.cpu);
+    // RAM the guest may touch here: map the page, and the access retries.
+    if (u32 physical{}; !outside && m.data_page(m.opaque, c, linear, write, physical) &&
+                        m.map(m.opaque, linear & ~0xfffu, physical & ~0xfffu, write)) {
+        ++stats.window_maps;
+        return true;
+    }
+    if (outside) ++stats.slow_outside;
+    else ++stats.slow_refused;
+    // Anything else: leave the chain at this instruction, which the interpreter then runs. The
+    // instructions from it on were counted at the block's entry and did not run.
+    const auto *at = reinterpret_cast<const cell *>(who.cell);
+    auto found = by_cells.upper_bound(reinterpret_cast<uintptr_t>(at));
+    if (found == by_cells.begin()) return false;
+    --found;
+    const block *b = found->second;
+    const size_t index = static_cast<size_t>(at - b->cells.get());
+    if (index >= b->cell_count) return false;
+    const u32 instruction = b->cell_instruction[index];
+    {
+        // The diagnostic page: the instruction's effective address, from its registers (not yet
+        // changed: a faulting access changes none).
+        const u32 op = b->words[instruction];
+        const u32 ra = (op >> 16) & 31, rb = (op >> 11) & 31;
+        const u64 base = ra ? c.regs.gpr[ra] : 0;
+        const u64 ea = (op >> 26) == 31 ? base + c.regs.gpr[rb] : base + static_cast<u64>(static_cast<i64>(static_cast<i16>(op & 0xffff)));
+        const u64 key = (static_cast<u64>(write) << 63) | ((ea & ~0xfffull) & ~(1ull << 63)) | ((ea >> 63) << 62);
+        if (stats.slow_pages.size() < 512 || stats.slow_pages.count(key)) ++stats.slow_pages[key];
+    }
+    c.regs.pc = b->sf ? b->ea + 4ull * instruction : zext32(b->ea + 4ull * instruction);
+    // A few slow accesses and the instruction is a device's (or the window cannot hold its
+    // address): its block is rebuilt, at the loop, with an interpreter exit there instead.
+    if (const u32 at_physical = b->physical + 4 * instruction; ++slow_counts[at_physical] == 4) {
+        io_instructions.insert(at_physical);
+        rebuild_page = at_physical >> 12;
+    }
+    active->budget += static_cast<i64>(b->n - instruction);
+    active->at = at;
+    active->exit = exit_kind::interp;
+    ++stats.slow_accesses;
+    PPC_CI_LONGJMP(active->jump);
 }
 
 void engine::print_stats() const {
     const counters &s = stats;
     std::fprintf(stderr,
                  "[ppc-ci] blocks %llu (cells %llu, interpreter cells %llu), chain instructions %llu, interpreted %llu; "
-                 "exits: miss %llu budget %llu interp %llu pc64 %llu; invalidated %llu; context switches %llu\n",
+                 "exits: miss %llu budget %llu interp %llu pc64 %llu; invalidated %llu; context switches %llu; "
+                 "window maps %llu, slow accesses %llu, rebuilt for devices %llu\n",
                  static_cast<unsigned long long>(s.blocks_built), static_cast<unsigned long long>(s.cells_built),
                  static_cast<unsigned long long>(s.interp_cells), static_cast<unsigned long long>(s.chain_instructions),
                  static_cast<unsigned long long>(s.interpreted), static_cast<unsigned long long>(s.misses),
                  static_cast<unsigned long long>(s.budget_exits), static_cast<unsigned long long>(s.interp_exits),
                  static_cast<unsigned long long>(s.pc64_exits), static_cast<unsigned long long>(s.invalidated_blocks),
-                 static_cast<unsigned long long>(s.contexts));
+                 static_cast<unsigned long long>(s.contexts), static_cast<unsigned long long>(s.window_maps),
+                 static_cast<unsigned long long>(s.slow_accesses), static_cast<unsigned long long>(s.io_rebuilds));
+    std::vector<std::pair<u64, u64>> pages(s.slow_pages.begin(), s.slow_pages.end());
+    std::sort(pages.begin(), pages.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(stderr, "[ppc-ci] slow accesses: above 4 GB %llu, refused %llu; by page:\n",
+                 static_cast<unsigned long long>(s.slow_outside), static_cast<unsigned long long>(s.slow_refused));
+    for (size_t i = 0; i < pages.size() && i < 12; ++i)
+        std::fprintf(stderr, "[ppc-ci]   %s %016llx %llu\n", (pages[i].first >> 63) ? "write" : "read ",
+                     static_cast<unsigned long long>((pages[i].first & ~(3ull << 62)) | (((pages[i].first >> 62) & 1) << 63)),
+                     static_cast<unsigned long long>(pages[i].second));
 }
 
 } // namespace PPC::ci

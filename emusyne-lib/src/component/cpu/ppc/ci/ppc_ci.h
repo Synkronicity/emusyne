@@ -10,8 +10,11 @@
 // This first version runs the reference mode: one host thread, exact slices, its runs identical to
 // the interpreter's. An instruction it has no handler for ends its block, and the interpreter runs
 // it (core::run(1)), so every instruction runs from the start.
+#include <csetjmp>
+#include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "component/cpu/ppc/ppc.h"
@@ -50,9 +53,16 @@ enum class exit_kind : u8 { none, miss, budget, interp, pc64, stale };
 struct run_state {
     i64 budget{};
     u8 *aperture{};
+    u8 *window{};
     const u8 *ram{};
     exit_kind exit{};
     const cell *at{};
+    // Where a fault at a window access leaves the chain for (no signal mask is saved).
+#if defined(__APPLE__)
+    jmp_buf jump{};
+#else
+    sigjmp_buf jump{};
+#endif
 };
 
 // What the CI asks of the machine.
@@ -66,6 +76,15 @@ struct machine {
     u8 *(*select)(void *opaque, u64 key){};
     // Publishing a block's P for ea (whose page is physical's). False where the layer refuses.
     bool (*publish)(void *opaque, u32 ea, u32 physical, void *p){};
+    // The current context's data window (window + EA is the guest's byte).
+    u8 *(*window)(void *opaque){};
+    // ea's data page in RAM, for a read or a write the guest may make there without anything else
+    // happening (a report, a device): its RAM offset.
+    bool (*data_page)(void *opaque, core &c, u64 ea, bool write, u32 &physical){};
+    // Maps a window page: linear's page to physical's.
+    bool (*map)(void *opaque, u32 linear, u32 physical, bool write){};
+    // Every aperture slot of the blocks built from a physical page back to the miss record.
+    void (*invalidate_code)(void *opaque, u32 physical_page){};
 };
 
 struct block {
@@ -81,12 +100,18 @@ struct block {
     bool sf{};
     std::vector<u32> words;
     std::unique_ptr<cell[]> cells;
+    size_t cell_count{};
+    // Each cell's instruction: its index in the block.
+    std::vector<u16> cell_instruction;
     void *P() { return &rec.p[0]; }
 };
 
 struct counters {
     u64 blocks_built{}, cells_built{}, interp_cells{}, misses{}, budget_exits{}, interp_exits{},
-        pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{};
+        pc64_exits{}, chain_instructions{}, interpreted{}, invalidated_blocks{}, contexts{}, window_maps{},
+        slow_accesses{}, slow_outside{}, slow_refused{}, io_rebuilds{};
+    // Slow accesses by guest page (the first few hundred pages seen), to find what they are.
+    std::unordered_map<u64, u64> slow_pages;
 };
 
 struct engine {
@@ -102,13 +127,27 @@ struct engine {
     void print_stats() const;
     // What an empty aperture slot holds: the miss record's P.
     static void *miss_p();
+    // A fault in the data window, from the host memory layer: linear and the direction (outside:
+    // an address above 4 GB). Maps a RAM page and returns true, so the access retries; leaves the
+    // chain at the instruction (it then runs in the interpreter) where the access is anything else;
+    // false where the host pc is not a CI access site.
+    bool window_fault(u32 linear, bool write, bool outside, const u64 *gprs, u64 pc);
 
   private:
     std::unordered_map<u64, std::unique_ptr<block>> blocks;
     std::unordered_map<u32, std::vector<block *>> by_page;
     std::vector<std::unique_ptr<block>> graveyard;
+    std::map<uintptr_t, block *> by_cells;
+    run_state *active{};
+    // Instructions (by physical address) whose window access keeps taking the slow path, a device
+    // or an address the window cannot hold: built as interpreter exits, not faults. Their slow
+    // accesses so far, and the page whose blocks are to be rebuilt.
+    std::unordered_set<u32> io_instructions;
+    std::unordered_map<u32, u32> slow_counts;
+    u32 rebuild_page{~0u};
     u64 current_key{~0ull};
     u8 *aperture{};
+    u8 *window{};
     block *build(core &c, u64 ea, u32 physical, bool sf);
     u64 step(core &c, run_state &rs);
 };

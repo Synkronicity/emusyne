@@ -164,9 +164,11 @@ bool core::take_ram_into_layer() {
         m->layer_slow_aperture = slow;
     };
     c.windows = [](void *opaque, u8 *window) { static_cast<core *>(opaque)->layer_window = window; };
-    // No window is used yet: a fault in one is not this machine's.
     c.fallback = [](void *, u8) -> void * { return PPC::ci::engine::miss_p(); };
-    c.fault = [](void *, u32, bool, bool, const u64 *, u64, u64 *) { return false; };
+    // A window fault: the cached interpreter's (a RAM page it maps, or an exit at the instruction).
+    c.fault = [](void *opaque, u32 linear, bool write, bool outside, const u64 *gprs, u64 pc, u64 *) {
+        return static_cast<core *>(opaque)->ci.window_fault(linear, write, outside, gprs, pc);
+    };
     // The layer copies the RAM it is given; fresh RAM is zero.
     std::unique_ptr<u8[], free_deleter> zero(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
     u8 *layer_ram{};
@@ -222,6 +224,18 @@ void core::setup_ci() {
     m.publish = [](void *, u32 ea, u32 physical, void *p) {
         return PPC::host_mmu::publish(PPC::host_mmu::HOT_BANK, ea, physical, p) != nullptr;
     };
+    m.window = [](void *opaque) -> u8 * { return static_cast<core *>(opaque)->layer_window; };
+    // Plain RAM only, and a write only where it would not be reported (a read-only real-mode entry
+    // is written with a report, which the interpreter's path makes).
+    m.data_page = [](void *opaque, PPC::core &, u64 ea, bool write, u32 &physical) {
+        auto *self = static_cast<core *>(opaque);
+        const translation t = self->translate(ea, write ? access::write : access::read);
+        if (t.what != translation::kind::ram || (t.physical | 0xfff) >= RAM_SIZE || (write && !t.writable)) return false;
+        physical = static_cast<u32>(t.physical);
+        return true;
+    };
+    m.map = [](void *, u32 linear, u32 physical, bool write) { return PPC::host_mmu::map_page(linear, physical, write); };
+    m.invalidate_code = [](void *, u32 page) { PPC::host_mmu::invalidate_code(page); };
     ci.m = m;
 }
 
