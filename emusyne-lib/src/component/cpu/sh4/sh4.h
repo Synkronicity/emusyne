@@ -175,7 +175,6 @@ struct core {
         tlb_bump_epoch();
         update_decode_slice();
         mmu_reset_pending = true;
-        jit_regpin = 0;
     }
 
     [[gnu::always_inline]] bool mmu_needed_at_fetch(u32 va) const {
@@ -318,14 +317,12 @@ struct core {
         clk_acc &= 0xFFFFu;
         return out;
     }
-    u8 jit_rpin_base{}; // 8 = R8.., the unbanked callee-saved set
-    u8 jit_regpin{};
     bool jit_xpage_link{true};
     bool jit_hardlink{true};
 #if defined(__aarch64__)
-    u8 jit_bakelink{2};
+    bool jit_bakelink{true};
 #else
-    u8 jit_bakelink{};
+    bool jit_bakelink{};
 #endif
     bool jit_lit_fullpage{true};
     bool hw_fastmem{};
@@ -617,7 +614,6 @@ struct core {
 #if DC_JIT_STATS
     u64 dbg_bake_baked{}, dbg_bake_requeue{};
 #endif
-    [[gnu::cold]] void bake_note_flush();
     [[gnu::cold]] void bake_requeue(sh4_block_t *block);
     [[gnu::cold]] void unlink_all_edges();
     // every guest SR write that can set FD: LDC SR / LDC.L @Rm+,SR / RTE; exception entry only ORs
@@ -630,7 +626,6 @@ struct core {
 #endif
         if (__builtin_expect(!mmu_on && !old_fd && regs.SR.FD, 0)) {
             unlink_all_edges();
-            bake_note_flush();
         }
     }
     [[gnu::always_inline]] inline void fill_edge(sh4_block_t *prev_block, sh4_block_t *next_block, u32 va);

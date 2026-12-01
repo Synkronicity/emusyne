@@ -103,10 +103,6 @@ inline void core::run_cycles_cached_as(i32) {
             block->jit_va = 0;
             unlink_in_edges(block);
             block->native_gen++;
-            if (block->has_bakes) {
-                block->has_bakes = 0;
-                bake_note_flush();
-            }
         }
 #if SH4_BAKE_AUDIT
         if (block->jit_hot < SH4_JIT_HOT && ++block->jit_hot == SH4_JIT_HOT) {

@@ -10,31 +10,13 @@ using mir_block_fn = void (*)(void *cpu);
 #  define SH4_JIT_HR_RET "r20"
 #  define SH4_JIT_HR_NEXT "r21"
 #  define SH4_JIT_HAVE_JCALL 1
-// x22-x28 callee-saved; x11-x15 caller-saved, no ABI role; x2-x5 caller-saved argument-class;
-// x8 indirect result, x16/x17 linker veneer scratch, x18 Apple.
-#  define SH4_JIT_REGPIN_MAX 16
-#  define SH4_JIT_RPIN_NCALLEE 7
-#  define SH4_JIT_HR_RPIN_LIST "r22","r23","r24","r25","r26","r27","r28","r11","r12","r13","r14","r15","r2","r3","r4","r5"
 #elif defined(__x86_64__)
 #  define SH4_JIT_HR_CPU "rbx"
 #  define SH4_JIT_HR_RET "r12"
 #  define SH4_JIT_HR_NEXT "r13"
 #  define SH4_JIT_HAVE_JCALL 1
-#  ifdef _WIN32
-     // the Win64 callee-saved pool is rbx/rbp/rsi/rdi/r12-r15; rsi/rdi are SysV argument regs.
-#    define SH4_JIT_REGPIN_MAX 2
-#    define SH4_JIT_RPIN_NCALLEE 2
-#    define SH4_JIT_HR_RPIN_LIST "r14","r15"
-#  else
-#    define SH4_JIT_REGPIN_MAX 0
-#    define SH4_JIT_RPIN_NCALLEE 0
-#    define SH4_JIT_HR_RPIN_LIST
-#  endif
 #else
 #  define SH4_JIT_HAVE_JCALL 0
-#  define SH4_JIT_REGPIN_MAX 0
-#  define SH4_JIT_RPIN_NCALLEE 0
-#  define SH4_JIT_HR_RPIN_LIST
 #endif
 
 static inline void sh4_jit_enter(mir_block_fn fn, void *cpu, void *entry) {
@@ -138,21 +120,16 @@ struct sh4_mir_link {
     u32 bake_va[2]{};
     u32 bake_gen[2]{};
     i64 native_gen_off{};
-    u8 bake_unguarded{};
     u8 fd_omit{};
     u8 out_baked_mask{};
     u8 out_edge_kind{};
     u32 out_edge_va[2]{};
 };
 
-static const char *const sh4_rpin_hr[] = {SH4_JIT_HR_RPIN_LIST};
 #if DC_CF_VERIFY
 inline u64 g_cf_mismatch = 0;
 inline u32 g_cf_mm_op = 0, g_cf_mm_blk = 0;
 #endif
-static constexpr u32 sh4_rpin_max = SH4_JIT_REGPIN_MAX;
-inline u32 sh4_rpin_base = 0; // first pinned guest reg (option sh4_jit_regpin_base). base 0 pins R0..:
-static inline bool sh4_rpinned(u32 i, u32 npin) { return i - sh4_rpin_base < npin; }
 
 struct sh4_mir_dispatch {
     i64 cur_block;

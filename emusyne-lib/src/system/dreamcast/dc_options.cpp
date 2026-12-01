@@ -82,26 +82,12 @@ bool core::sh4_jit_option_changed(const char *key, i32 value) {
     else if (strcmp(key, "sh4_jit_async_workers") == 0) {
         cpu.set_async_workers(static_cast<i32>(value));
     }
-    else if (strcmp(key, "sh4_jit_regpin") == 0) {
-        u8 want = static_cast<u8>(value);
-        if (cpu.jit_regpin != want) {
-            cpu.drop_block_cache();
-            cpu.jit_regpin = want;
-        }
-    }
-    else if (strcmp(key, "sh4_jit_regpin_base") == 0) { // 0 = R0.., banked
-        u8 want = static_cast<u8>(value > 8 ? 8 : value); // 8 = R8.., SH4-ABI callee-saved, unbanked
-        if (cpu.jit_rpin_base != want) {
-            cpu.drop_block_cache();
-            cpu.jit_rpin_base = want;
-        }
-    }
     else if (strcmp(key, "sh4_jit_hardlink") == 0) {
         cpu.jit_hardlink = (value != 0);
         cpu.drop_block_cache();
     }
     else if (strcmp(key, "sh4_jit_bakelink") == 0) {
-        cpu.jit_bakelink = static_cast<u8>(value);
+        cpu.jit_bakelink = (value != 0);
         cpu.drop_block_cache();
     }
     else if (strcmp(key, "sh4_jit_litpage") == 0) {

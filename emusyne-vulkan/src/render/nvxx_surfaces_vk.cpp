@@ -907,21 +907,33 @@ void NVxx_renderer::forget_sample_copy(gpu_surface &surface) {
     surface.copy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
-NVxx_renderer::depth_target *NVxx_renderer::zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage) {
+NVxx_renderer::depth_target *NVxx_renderer::zeta_read_as_colour(const NVxx::graphics::tex_stage_t &stage, u32 *x,
+                                                                 u32 *y) {
     const NVxx::texture_layout layout = NVxx::layout_of(stage);
     if (!layout.linear || layout.cube || NVxx::depth_texture_bits(layout.color) ||
         (NVxx::texel_bytes(layout.color) != 4 && layout.color != 0x35))
         return nullptr;
     depth_target *latest = nullptr;
-    for (auto &[key, depth] : depth_targets)
-        if (depth.image && depth.z24 && depth.written && depth.zeta_offset == stage.offset &&
-            depth.zeta_pitch == layout.pitch && (!latest || depth.written > latest->written))
-            latest = &depth;
+    u32 at_x = 0, at_y = 0;
+    for (auto &[key, depth] : depth_targets) {
+        if (!depth.image || !depth.z24 || !depth.written || depth.zeta_pitch != layout.pitch ||
+            stage.offset < depth.zeta_offset || (latest && depth.written <= latest->written))
+            continue;
+        const u32 within = stage.offset - depth.zeta_offset, column = within % layout.pitch / 4, row = within / layout.pitch;
+        if (within && (!x || !y || within % layout.pitch % 4 || layout.color == 0x35 ||
+                       column + layout.width > depth.width || row + layout.height > depth.height))
+            continue;
+        latest = &depth;
+        at_x = column;
+        at_y = row;
+    }
+    if (x) *x = at_x;
+    if (y) *y = at_y;
     return latest;
 }
 
-bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth) {
-    if (depth.colour && depth.colour_written == depth.written) return true;
+bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth, u32 x, u32 y) {
+    if (depth.colour && depth.colour_written == depth.written && depth.colour_x == x && depth.colour_y == y) return true;
     if (!depth.colour) {
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.imageType = VK_IMAGE_TYPE_2D;
@@ -946,11 +958,13 @@ bool NVxx_renderer::zeta_as_colour(VkCommandBuffer command, depth_target &depth)
                                    : make_view(depth.colour, image.format, VK_IMAGE_ASPECT_COLOR_BIT);
     }
     if (!draw_zeta_words(command, depth, depth.colour, depth.colour_layout, depth.colour_view,
-                         {scaled(depth.width, depth.sixths), scaled(depth.height, depth.sixths)}, false))
+                         {scaled(depth.width, depth.sixths), scaled(depth.height, depth.sixths)}, false, false, x, y))
         return false;
     image_barrier(command, depth.colour, VK_IMAGE_ASPECT_COLOR_BIT, depth.colour_layout,
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     depth.colour_written = depth.written;
+    depth.colour_x = x;
+    depth.colour_y = y;
     return true;
 }
 
@@ -999,7 +1013,7 @@ bool NVxx_renderer::zeta_as_y16(VkCommandBuffer command, depth_target &depth) {
 
 // The zeta buffer's words into an R8G8B8A8 image: their bytes as memory holds them, or as an A8R8G8B8 target does.
 bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth, VkImage into, VkImageLayout &layout,
-                                    VkImageView view, VkExtent2D extent, bool argb, bool y16) {
+                                    VkImageView view, VkExtent2D extent, bool argb, bool y16, u32 x, u32 y) {
     if (!make_zeta_pipelines(depth.floating)) return false;
     const VkDescriptorSet set = make_zeta_descriptor(depth.sample_view, depth.stencil_view);
     if (!set) return false;
@@ -1024,7 +1038,8 @@ bool NVxx_renderer::draw_zeta_words(VkCommandBuffer command, depth_target &depth
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
                       y16 ? zeta_y16_pipeline[depth.floating] : zeta_colour_pipeline[depth.floating]);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, zeta_layout, zeta_set, 1, &set, 0, nullptr);
-    const u32 push[2]{argb, depth.sixths != scale_one ? 1u : 0u};
+    // The words from (x, y) on, at the render scale.
+    const u32 push[4]{argb, depth.sixths != scale_one ? 1u : 0u, scaled(x, depth.sixths), scaled(y, depth.sixths)};
     vkCmdPushConstants(command, zeta_layout, zeta_stages, 0, sizeof push, push);
     vkCmdDraw(command, 3, 1, 0, 0);
     ctx->CmdEndRendering(command);

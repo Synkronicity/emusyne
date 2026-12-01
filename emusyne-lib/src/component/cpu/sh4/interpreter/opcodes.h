@@ -132,8 +132,8 @@ static inline f64 sh4_sqrt(f64 x) {
 
 #if SH4_TAILCALL
   #define SH4_LINK_DISPATCH { \
-      /* bakelink>=2 CI edge profiling: cur_block is the FINISHING block here and regs.PC its exit VA */ \
-      if (__builtin_expect(cpu->jit_bakelink >= 2, 0) && !cpu->mmu_on) \
+      /* bakelink CI edge profiling: cur_block is the FINISHING block here and regs.PC its exit VA */ \
+      if (__builtin_expect(cpu->jit_bakelink, 0) && !cpu->mmu_on) \
           if (sh4_block_t *_cb = cpu->cur_block; _cb && _cb->jit_state == 0) core::bake_prof_record(_cb, cpu->regs.PC); \
       if ((i64)*cpu->tmu.master_cycles >= cpu->scheduler->next_event_tc) return; \
       u32 _lva = cpu->regs.PC; \
