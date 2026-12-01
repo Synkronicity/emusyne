@@ -111,16 +111,19 @@ void core::report_stop() {
                      i + 2, static_cast<unsigned long long>(r.gpr[i + 2]), i + 3,
                      static_cast<unsigned long long>(r.gpr[i + 3]));
     // XBOX360_RAM_DUMP=path writes RAM there as it stands, to read the code that ran.
+    // XBOX360_RAM_DUMP_BYTES=N writes only RAM's first N bytes.
     if (const char *path = test_env("XBOX360_RAM_DUMP"); path && ram) {
+        u64 bytes = RAM_SIZE;
+        if (const char *limit = test_env("XBOX360_RAM_DUMP_BYTES")) bytes = std::min<u64>(RAM_SIZE, std::strtoull(limit, nullptr, 0));
         if (FILE *f = std::fopen(path, "wb")) {
-            const size_t written = std::fwrite(ram.get(), 1, RAM_SIZE, f);
+            const size_t written = std::fwrite(ram.get(), 1, bytes, f);
             const bool closed = std::fclose(f) == 0;
-            if (written == RAM_SIZE && closed) {
+            if (written == bytes && closed) {
                 std::fprintf(stderr, "[xbox360]   RAM written to %s\n", path);
             } else {
                 std::remove(path);
                 std::fprintf(stderr, "[xbox360]   RAM NOT written to %s: %zu of %llu bytes went out (disk full?)\n", path,
-                             written, static_cast<unsigned long long>(RAM_SIZE));
+                             written, static_cast<unsigned long long>(bytes));
             }
         } else {
             std::fprintf(stderr, "[xbox360]   cannot write RAM to %s\n", path);

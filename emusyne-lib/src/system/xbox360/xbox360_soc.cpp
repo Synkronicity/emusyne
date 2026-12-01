@@ -7,6 +7,7 @@ static constexpr u64 RANDOM_SEED = 0x5853a3c0de0360ull;
 
 void core::reset() {
     for (size_t i = 0; i < LATCHED_COUNT; ++i) latched[i] = latched_registers[i].reset;
+    written.fill(false);
     for (auto &bank : key_banks) bank.fill(0);
     random_state = RANDOM_SEED;
 }
@@ -66,6 +67,9 @@ bool core::read(u64 address, u32 size, u64 &value) {
     }
     const int i = latched_index(address);
     if (i < 0 || size != 8) return false;
+    if (!written[i])
+        report_unmodelled("xbox360 SoC register read before written: its power-on value has no source, reads 0",
+                          latched_registers[i].what);
     value = latched[i];
     return true;
 }
@@ -81,6 +85,7 @@ bool core::write(u64 address, u32 size, u64 value) {
     if (i < 0 || size != 8) return false;
     report_unmodelled("xbox360 SoC register written: kept, no effect modelled", latched_registers[i].what, value);
     latched[i] = value;
+    written[i] = true;
     return true;
 }
 

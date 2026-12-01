@@ -17,7 +17,8 @@ static constexpr u64 BASE = 0x20000000000ull;
 static constexpr u64 END = 0x20000100000ull;
 
 // Configuration registers known only as written and read back: they hold what is written, and
-// writing one has no other effect modelled.
+// writing one has no other effect modelled. No source gives their power-on values: one read
+// before anything wrote it reads 0, and says so.
 struct latched_register {
     u32 offset; // from 0x200_0000_0000
     const char *what;
@@ -48,6 +49,16 @@ static constexpr latched_register latched_registers[] = {
     {0x60830, "soc_30 +0x830", 0},
     {0x60b30, "soc_30 +0xb30", 0},
     {0x61060, "soc_30 +0x1060", 0},
+    // The 4532 hypervisor's SoC setup (HV+0x3168), the sequence XeLL's init_soc repeats. Two masks
+    // written whole, each all ones but one bit (bit 46, bit 41)...
+    {0x43110, "soc_31 +0x3110", 0},
+    {0x33110, "soc_29 +0x3110", 0},
+    // ...and five read, merged into and written back, never written before.
+    {0x60700, "soc_30 +0x700", 0},
+    {0x60840, "soc_30 +0x840", 0},
+    {0x40000, "soc_31 +0x0", 0},
+    {0x48000, "soc_03 +0x0", 0},
+    {0x30000, "soc_29 +0x0", 0},
 };
 static constexpr size_t LATCHED_COUNT = sizeof latched_registers / sizeof latched_registers[0];
 
@@ -61,6 +72,7 @@ static constexpr u32 KEY_BANK_BYTES = 0x100;
 
 struct core {
     std::array<u64, LATCHED_COUNT> latched{};
+    std::array<bool, LATCHED_COUNT> written{};
     std::array<std::array<u64, KEY_BANK_BYTES / 8>, 2> key_banks{};
     // The machine's fuse lines, which some status registers report from.
     const std::array<u64, 12> *fuses{};
