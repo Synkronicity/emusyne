@@ -104,6 +104,20 @@ struct core {
     void recompute_biu_cycles();
     [[nodiscard]] u32 uncached_fetch_cycles(u32 addr) const;
     [[nodiscard]] u32 data_access_cycles(u32 addr, u8 sz, bool is_write) const;
+    [[nodiscard]] u32 biu_read_cycles(u32 reg, u8 sz) const;
+    void store_access(u32 addr, u8 sz);
+    void wait_for_queue(u32 addr, u32 load_cycles);
+    void drain_write_queue();
+    // A load waits for the bus (ending any earlier load's overlap), then the instructions after it may hide
+    // LOAD_OVERLAP_CYCLES of its access. Scratchpad and the cache control register are on-chip: no bus, no overlap.
+    void load_access(u32 addr, u8 sz) {
+        const u32 cycles = data_access_cycles(addr, sz, false);
+        if (wq.last > current_clock()) wait_for_queue(addr, cycles);
+        *waitstates += cycles + (cycles ? issue_absorbed : 0); // a bus load cannot issue under another load's access
+        issue_absorbed = 0;
+        load_absorb = cycles > LOAD_OVERLAP_CYCLES ? LOAD_OVERLAP_CYCLES : 0;
+    }
+    static constexpr u32 LOAD_OVERLAP_CYCLES = 2;
 
     REGS regs{};
     MULTIPLIER multiplier{};
@@ -154,6 +168,17 @@ struct core {
     GTE::core gte{};
 
     ICACHE icache{};
+    // Issue cycles that independent instructions after a load still hide behind its bus access (load scheduling).
+    u32 load_absorb{};
+    // The 4-word write queue: stores to KUSEG/KSEG0 take one cycle unless it is full, and drain one at a time.
+    struct WRITE_QUEUE {
+        u64 done[4]{};  // when each of the last four queued stores finishes, oldest at head
+        u32 block[4]{}; // its 64-byte RAM block, or NO_BLOCK
+        u32 head{};
+        u64 last{};     // when the newest queued store finishes
+    } wq{};
+    static constexpr u32 NO_BLOCK = 0xFFFF'FFFF;
+    u32 issue_absorbed{}; // this instruction's issue cycle was hidden by load_absorb
     BIU biu{};
 
     enum biu_region { BIU_R_BIOS, BIU_R_SPU, BIU_R_CDROM, BIU_R_EXP1, BIU_R_EXP2, BIU_R_EXP3, BIU_R_COUNT };
@@ -256,27 +281,27 @@ private:
     u64 current_clock() { return *clock + *waitstates; }
 
     template<bool do_debug> u32 bus_read(u32 addr, u8 sz) {
-        *waitstates += data_access_cycles(addr, sz, false);
+        load_access(addr, sz);
         if constexpr (do_debug) return read_debug(read_ptr, addr, sz);
         else return read(read_ptr, addr, sz);
     }
 
     template<bool do_debug> void bus_write(u32 addr, u8 sz, u32 val) {
-        *waitstates += data_access_cycles(addr, sz, true);
+        store_access(addr, sz);
         if constexpr (do_debug) write_debug(write_ptr, addr, sz, val);
         else write(write_ptr, addr, sz, val);
     }
 
     template<bool do_debug> u32 bus_read24_unaligned(u32 addr) {
-        if (addr & 1) *waitstates += data_access_cycles(addr, 1, false) + data_access_cycles(addr + 1, 2, false);
-        else *waitstates += data_access_cycles(addr, 2, false) + data_access_cycles(addr + 2, 1, false);
+        if (addr & 1) { load_access(addr, 1); load_access(addr + 1, 2); }
+        else { load_access(addr, 2); load_access(addr + 2, 1); }
         if constexpr (do_debug) return read24_unaligned_debug(read_ptr, addr);
         else return read24_unaligned(read_ptr, addr);
     }
 
     template<bool do_debug> void bus_write24_unaligned(u32 addr, u32 val) {
-        if (addr & 1) *waitstates += data_access_cycles(addr, 1, true) + data_access_cycles(addr + 1, 2, true);
-        else *waitstates += data_access_cycles(addr, 2, true) + data_access_cycles(addr + 2, 1, true);
+        if (addr & 1) { store_access(addr, 1); store_access(addr + 1, 2); }
+        else { store_access(addr, 2); store_access(addr + 2, 1); }
         if constexpr (do_debug) write24_unaligned_debug(write_ptr, addr, val);
         else write24_unaligned(write_ptr, addr, val);
     }

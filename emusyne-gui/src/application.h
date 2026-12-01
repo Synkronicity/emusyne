@@ -186,6 +186,8 @@ struct imgui_emusyne_app {
     void use_own_xbox_disk();
     void render_xbox_disk_settings();
     std::string xbox_disk_settings_error;
+    // The Xbox's machine configuration, which its games start with (Settings > Options > Xbox).
+    void render_xbox_hardware_settings();
     void do_pause();
     // The host's keys go to the guest's keyboard (captured): the host's own keys on them stay off.
     [[nodiscard]] bool guest_has_keyboard() const;

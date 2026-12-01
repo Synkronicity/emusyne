@@ -43,6 +43,7 @@ struct NVxx_host_renderer {
     struct served_totals { u64 count{}, ns{}, max_ns{}; };
     std::array<served_totals, 8> served{};
     u64 flush_targets{}, flush_waiting{}, flush_not_newest{}, flush_overlaid_targets{}, flush_overlaid_textures{};
+    u64 zeta_stores{}, zeta_store_ns{};
 #if defined(NVXX_KEPT_VERTICES)
     struct raw_block {
         u64 id{}, stamp{}, flush{}, seen{}, rest_until{};
@@ -194,6 +195,14 @@ private:
         }
     };
     std::unordered_map<u32, zeta_buffer> zeta_buffers;
+    // Zetas outside compressed tiles that handed batches wrote, by zeta offset: their memory gets the NV2A's depths
+    // and stencils when the CPU or a GPU read reaches it (settle), as a target's gets its pixels.
+    struct pending_zeta {
+        u32 base{}, length{}, pitch{}, format{};
+        u64 job{};
+    };
+    std::unordered_map<u32, pending_zeta> pending_zetas;
+    void store_zetas(NVxx::core &gpu, u32 begin, u32 end);
     void resolve_sampled_targets(NVxx::core &gpu, NVxx::render_batch &batch);
     void settle_shared_memory(NVxx::core &gpu);
     bool settle_first_shared(NVxx::core &gpu, bool overlays);
