@@ -1230,11 +1230,6 @@
         e.xmeta_other = NR("xmeta_other");
         e.xmeta_tmp = NR("xmeta_tmp");
         e.x87_compare_ah = NR("x87_compare_ah");
-        e.x87_spill_fn = e.x87_bulk_spill
-            ? (e.x87_double ? reinterpret_cast<const void *>(&h_x87_spill_all64)
-                            : reinterpret_cast<const void *>(&h_x87_spill_all32))
-            : (e.x87_double ? reinterpret_cast<const void *>(&h_x87_spill64)
-                            : reinterpret_cast<const void *>(&h_x87_spill32));
         const u64 fp_req = nb->fp_variant == FPV_ANY ? 0 : x87_precision_req(st, nb->fp_variant);
         if (st->x87fast && st->x87inline &&
             nb->snap_x87mode == 2 && fp_req &&

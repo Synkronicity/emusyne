@@ -902,17 +902,12 @@ void core<V>::dump_native_stats() {
                     static_cast<unsigned long long>(st->bs_rf),
                     static_cast<unsigned long long>(st->bs_mask));
             fprintf(stderr,
-                    "edges: fills=%llu refreshes=%llu ret-edge-fills=%llu mirror-va=%llu lc-fills=%llu lc-conflicts=%llu lc-refresh=%llu "
+                    "edges: ret-edge-fills=%llu mirror-va=%llu "
                     "(taken-edge dispatches bypass the dispatch counters); "
                     "ccall-cells=%llu p6simd-cells=%llu x87fast-cells=%llu "
                     "x87inline-cells=%llu x87-wide-compiles=%llu\n",
-                    static_cast<unsigned long long>(st->edge_fills),
-                    static_cast<unsigned long long>(st->edge_refreshes),
                     static_cast<unsigned long long>(st->rs_fills),
                     static_cast<unsigned long long>(st->mirror_va),
-                    static_cast<unsigned long long>(st->lc_fills),
-                    static_cast<unsigned long long>(st->lc_conflicts),
-                    static_cast<unsigned long long>(st->lc_refreshes),
                     static_cast<unsigned long long>(st->ccall_cells.load()),
                     static_cast<unsigned long long>(st->p6simd_cells.load()),
                     static_cast<unsigned long long>(st->x87fast_cells.load()),
@@ -926,24 +921,13 @@ void core<V>::dump_native_stats() {
                     static_cast<unsigned long long>(st->fistp64_bail_high));
             if (st->slowlink)
                 fprintf(stderr,
-                        "slow-link: entries=%u assoc=%u hits=%llu misses=%llu refills=%llu fills=%llu "
-                        "conflicts=%llu refreshes=%llu\n",
+                        "slow-link: entries=%u assoc=%u fills=%llu conflicts=%llu refreshes=%llu\n",
                         st->sl_entries, st->sl_assoc,
-                        static_cast<unsigned long long>(st->sl_hits),
-                        static_cast<unsigned long long>(st->sl_misses),
-                        static_cast<unsigned long long>(st->sl_refills),
                         static_cast<unsigned long long>(st->sl_fills),
                         static_cast<unsigned long long>(st->sl_conflicts),
                         static_cast<unsigned long long>(st->sl_refreshes));
             fprintf(stderr,
-                    "p20-census: refresh-cs=%llu walk=%llu remap=%llu mask=%llu version=%llu "
-                    "ghost=%llu q4-recompiles=%llu\n",
-                    static_cast<unsigned long long>(st->lc_m_cs),
-                    static_cast<unsigned long long>(st->lc_m_walk),
-                    static_cast<unsigned long long>(st->lc_m_remap),
-                    static_cast<unsigned long long>(st->lc_m_mask),
-                    static_cast<unsigned long long>(st->lc_m_version),
-                    static_cast<unsigned long long>(st->lc_m_ghost),
+                    "p20-census: q4-recompiles=%llu\n",
                     static_cast<unsigned long long>(st->q4_recompiles));
             fprintf(stderr,
                         "raw-write: defensive-rmw-commit-faults=%llu checked-tier-promotions=%llu "

@@ -424,13 +424,3 @@
             call_end(saved);
         }
 
-        void call_xspill(const void *f, MIR_item_t proto, MIR_reg_t ret, MIR_op_t mask,
-                         MIR_op_t (&bits)[8]) {
-            const auto saved = call_begin();
-            e2(MIR_MOV, r(tfn), m(MIR_T_I64,
-                                  L->native_pointer + native_pointer_index(f) * sizeof(void *), cpu));
-            put(MIR_new_call_insn(mc, 13, MIR_new_ref_op(mc, proto), r(tfn), r(ret), r(cpu),
-                                  mask, bits[0], bits[1], bits[2], bits[3], bits[4], bits[5],
-                                  bits[6], bits[7]));
-            call_end(saved);
-        }

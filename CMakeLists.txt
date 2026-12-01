@@ -97,10 +97,6 @@ option(EMUSYNE_PC_P5_P6_TIMING_EXPERIMENT
        "Keep the Pentium/P5 architectural profile but charge its instructions with P6 timing" OFF)
 option(EMUSYNE_YMF262_ACTIVE_SKIP
        "Skip silent YMF262 operators and use an all-idle timebase-only path" OFF)
-set(EMUSYNE_PC_AUDIO_EVENT_BATCH "1" CACHE STRING
-    "PC output samples generated per scheduler event (Phase 10 experiment)")
-option(EMUSYNE_PC_AUDIO_BULK_RING
-       "Publish each PC audio event's samples to the SPSC ring as one group" OFF)
 option(EMUSYNE_PC_AUDIO_PER_SAMPLE
        "Opt in to experimental PC per-sample audio scheduling instead of normal frame/I/O catch-up" OFF)
 mark_as_advanced(EMUSYNE_PC_AUDIO_PER_SAMPLE)

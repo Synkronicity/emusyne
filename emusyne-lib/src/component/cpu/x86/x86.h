@@ -2877,9 +2877,6 @@ private:
     std::unordered_map<u64, decoded_block *> persistent_current{};
     decoded_block *pending_persistent_block{};
     std::unordered_set<u64> para_region_refused{};
-    // TEMP diag (uncommitted): why each decoded entry did or did not become a region (PC_CI_REGION_WHY=path).
-    std::unordered_map<u32, u32> diag_region_why{};
-    mutable u8 diag_region_unsupported{};
     decoded_block *para_region_superseded{};
     u64 para_region_fallbacks{};
     void supersede_refused_region() {

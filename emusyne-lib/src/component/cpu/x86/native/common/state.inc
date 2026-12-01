@@ -1009,14 +1009,9 @@
         u64 sc_div[6]{}; // DIV8, IDIV8, DIV16, IDIV16, DIV32, IDIV32
         u64 gameplay_sc_div_base[6]{};
         u64 sc_code_offspan{};
-        u64 edge_fills{};
-        u64 edge_refreshes{};
         u64 rs_fills{};
         u64 mirror_va{};
-        u64 lc_fills{}, lc_conflicts{}, lc_refreshes{};
         u64 sl_fills{}, sl_conflicts{}, sl_refreshes{};
-        u64 sl_hits{}, sl_misses{}, sl_refills{};
-        u64 lc_m_cs{}, lc_m_walk{}, lc_m_remap{}, lc_m_mask{}, lc_m_version{}, lc_m_ghost{};
         u64 q4_recompiles{};
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)

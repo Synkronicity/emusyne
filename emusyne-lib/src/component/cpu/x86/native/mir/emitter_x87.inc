@@ -319,7 +319,6 @@
             e2(MIR_MOV, mi(MIR_T_U64, L->fmmx, cpu, t3), r(t2));
             e2(MIR_MOV, mi(MIR_T_U64, L->fmmx, cpu, t4), r(t0));
         }
-        const void *x87_spill_fn{};
         MIR_reg_t xlea{};
         MIR_reg_t xprev_opc{}, xprev_io{}, xprev_is{}, xprev_do{}, xprev_ds{};
         MIR_reg_t fvt{}, fvu{}, f32tmp{}, f64tmp{}, f64cmp{};

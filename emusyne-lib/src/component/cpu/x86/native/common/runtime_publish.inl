@@ -22,14 +22,9 @@ bool core<V>::native_region_supported(const decoded_region &region) const {
                     pinned_kernel &= n.successors[e].pc <= pin;
             }
         }
-        if ((!user && !pinned_kernel) || segd[SEG_CS].base) {
-            diag_region_unsupported = (mode & 0x1fu) == 0x03u && native_cs_pinned_hot() && st->para_regions_pinned ? 2 : 1;
-            return false;
-        }
-        const bool cells_ok = J::para_region_cells(static_cast<u32>(region.instructions.size()),
+        if ((!user && !pinned_kernel) || segd[SEG_CS].base) return false;
+        return J::para_region_cells(static_cast<u32>(region.instructions.size()),
             [&](u32 n) -> const typename J::cell_t & { return region.instructions[n].cell; });
-        if (!cells_ok) diag_region_unsupported = 3; // TEMP diag: an unlowerable cell
-        return cells_ok;
     }
 #endif
     return J::supported_cfg_cells(static_cast<u32>(region.instructions.size()),
