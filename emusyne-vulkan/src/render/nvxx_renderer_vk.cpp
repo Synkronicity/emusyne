@@ -3068,8 +3068,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         const u8 sampled = work.sampled_targets.empty() ? 0xff : work.sampled_targets[index];
         const u32 sixths = target->sixths;
         const u32 image_w = scaled(target->width, sixths), image_h = scaled(target->height, sixths);
-        VkViewport viewport{0, 0, static_cast<f32>(target->width) * static_cast<f32>(sixths) / static_cast<f32>(scale_one),
-                            static_cast<f32>(target->height) * static_cast<f32>(sixths) / static_cast<f32>(scale_one), 0, 1};
+        // The viewport covers whole pixels: AMD's Windows driver draws nothing in the partly covered last column
+        // or row of a fractional one. The draws' surface size maps positions to the same place.
+        VkViewport viewport{0, 0, static_cast<f32>(image_w), static_cast<f32>(image_h), 0, 1};
         // A multisampled target holds each pixel's samples as its own pixels; the clip, the clear
         // rectangle and the positions draws produce are in pixels.
         const u32 across = NVxx::samples_across(surface.format) * sixths;
@@ -3362,7 +3363,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     const u32 state_offset = static_cast<u32>(draw.state_index * state_stride);
                     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                             pipeline_layout, 0, 1, &descriptor, 1, &state_offset);
-                    draw_push push{{static_cast<f32>(target->width * sixths / across), static_cast<f32>(target->height * sixths / down)}, draw.state_index,
+                    draw_push push{{static_cast<f32>(image_w * scale_one) / static_cast<f32>(across), static_cast<f32>(image_h * scale_one) / static_cast<f32>(down)}, draw.state_index,
                                    NVxx::zeta_most[(command.surface_state.format >> 4) & 0xf],
                                    draw.assembly == topology::line_quads
                                        ? draw.vertex_base + (odd ? passes[pass].vertex_base : 0) : 0};
