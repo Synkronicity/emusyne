@@ -94,7 +94,7 @@
         bool pstate_sub{}; // ARM C is no-borrow and must invert for x86 CF
         u8 pstate_mask{};
         u32 pstate_cell{};
-        MIR_reg_t fpack_tmp{}, fparity_tmp{}, pstate_branch_tmp{}, pstate_compare_tmp{};
+        MIR_reg_t fpack_tmp{}, fparity_tmp{}, pstate_branch_tmp{};
         MIR_reg_t fcarry_tmp{};
         MIR_reg_t faux_tmp{};
         MIR_reg_t pstate_save_tmp{};
@@ -220,9 +220,8 @@
             }
             xmm_bank_written |= arm.xmm_bank_written;
         }
-        MIR_reg_t xbits[8]{};
         u32 fwritten{};
-        MIR_item_t p_r{}, p_w{}, p_c1{}, p_r0{}, p_x3{}, p_xspill{};
+        MIR_item_t p_r{}, p_w{}, p_c1{}, p_r0{}, p_x3{};
         std::vector<u32> prefix;
         std::vector<u32> offs;
         u32 k{};
@@ -233,7 +232,6 @@
         bool x87_inline{};
         bool x87_double{};
         bool x87_float_bank{};
-        bool x87_bulk_spill{};
         u8 x87_note_mode{};
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         bool lockstep_block{};

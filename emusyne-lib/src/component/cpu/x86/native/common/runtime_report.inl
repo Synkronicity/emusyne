@@ -648,7 +648,6 @@ void core<V>::native_reset_measurement_segment() {
         st->ccall_write_phys_page_overflow = 0;
         st->ccall_write_phys_unresolved = 0;
         st->ccall_write_phys_nonram = 0;
-        st->x87_spill_slots = 0;
         st->ccall_profile_frames = 0;
 #endif
 #if defined(PC_CI_RUNTIME_PROFILES)

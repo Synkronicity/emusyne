@@ -1055,7 +1055,7 @@ void core<V>::dump_native_stats() {
             "boundary-resolver", "cached-read", "cached-write", "direct-read", "direct-write",
             "rmw-resolve", "rmw-commit", "write-resolve",
             "push32", "pop32", "push16", "pop16", "ret32",
-            "exact-cell", "x87-reg", "x87-mem", "x87-spill-one", "x87-spill-all",
+            "exact-cell", "x87-reg", "x87-mem",
             "x87-note",
             "div-de", "gp13",
             "mask-refresh", "irq-boundary", "segment-load", "hypercall-service"
@@ -1180,10 +1180,6 @@ void core<V>::dump_native_stats() {
         for (size_t n = 0; n < std::min<size_t>(write_pages.size(), 32); n++)
             fprintf(stderr, "    page=%05x count=%llu\n", write_pages[n].page,
                     static_cast<unsigned long long>(write_pages[n].count));
-        if (st->x87_spill_slots)
-            fprintf(stderr, "  x87 spill slots      %12llu  %10.2f/frame\n",
-                    static_cast<unsigned long long>(st->x87_spill_slots),
-                    static_cast<f64>(st->x87_spill_slots) / helper_frames);
 
         struct site_item { u64 count; uintptr_t pc; u32 kind; };
         std::vector<site_item> sites;

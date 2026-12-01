@@ -582,7 +582,7 @@
         CPH_BURST, CPH_READ_CACHED, CPH_WRITE_CACHED, CPH_READ_DIRECT, CPH_WRITE_DIRECT,
         CPH_RMW_RESOLVE, CPH_RMW_COMMIT, CPH_WRITE_RESOLVE,
         CPH_PUSH32, CPH_POP32, CPH_PUSH16, CPH_POP16, CPH_RET32,
-        CPH_EXEC_CELL, CPH_X87_REG, CPH_X87_MEM, CPH_X87_SPILL_ONE, CPH_X87_SPILL_ALL,
+        CPH_EXEC_CELL, CPH_X87_REG, CPH_X87_MEM,
         CPH_X87_NOTE,
         CPH_DIV_DE, CPH_GP13,
         CPH_MASK_REFRESH, CPH_IRQ_BOUNDARY, CPH_SEG_LOAD, CPH_HYPERCALL,
@@ -617,7 +617,6 @@
 #endif
         bool ccall{true};
         bool x87fast{true};
-        bool x87bulkspill{true};
         bool spec{true};
         u32 cold_floor{4};
         u32 cold_limit{};
@@ -947,7 +946,6 @@
         u64 ccall_write_phys_page_overflow{};
         u64 ccall_write_phys_unresolved{};
         u64 ccall_write_phys_nonram{};
-        u64 x87_spill_slots{};
         u64 ccall_profile_frames{};
 #endif
         u64 bs_side{}, bs_deadline{};

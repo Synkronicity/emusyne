@@ -932,11 +932,6 @@
         snprintf(pn, sizeof pn, "x86px3_%d", s);
         MIR_item_t p_x3 = MIR_new_proto(mc, pn, 1, &rt, 4, MIR_T_P, "c", MIR_T_I64, "a",
                                         MIR_T_I64, "b", MIR_T_I64, "v");
-        snprintf(pn, sizeof pn, "x86pxs_%d", s);
-        MIR_item_t p_xspill = MIR_new_proto(
-            mc, pn, 1, &rt, 10, MIR_T_P, "c", MIR_T_I64, "mask", MIR_T_I64, "b0",
-            MIR_T_I64, "b1", MIR_T_I64, "b2", MIR_T_I64, "b3", MIR_T_I64, "b4",
-            MIR_T_I64, "b5", MIR_T_I64, "b6", MIR_T_I64, "b7");
         MIR_item_t fi = MIR_new_func(mc, nm, 0, nullptr, 0);
         ectx::fresh_temps();
         MIR_func_t fn = fi->u.func;
@@ -1014,7 +1009,6 @@
         e.x87_double = nb->fp_variant == FPV_64;
         e.x87_wide_compile_unknown = nb->fp_variant == FPV_32_WIDE;
         e.x87_float_bank = st->x87precision == X87::core::NATIVE_FP32;
-        e.x87_bulk_spill = st->x87bulkspill;
         e.x87_note_mode = st->x87notemode;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         e.lockstep_block = st->diagnostics.replay.enabled &&
@@ -1026,7 +1020,6 @@
         e.p_c1 = p_c1;
         e.p_r0 = p_r0;
         e.p_x3 = p_x3;
-        e.p_xspill = p_xspill;
         e.cpu = MIR_new_global_func_reg(mc, fn, MIR_T_I64, "gcpu", X86_JIT_HR_CPU);
 #if X86_JIT_X64_PIN
         e.gret = MIR_new_func_reg(mc, fn, MIR_T_I64, "gret");
@@ -1141,11 +1134,6 @@
         e.raw_read_base = NR("raw_read_base");
         e.raw_write_base = NR("raw_write_base");
 #endif
-        for (u32 n = 0; n < 8; n++) {
-            char rn[8];
-            snprintf(rn, sizeof rn, "xb%u", n);
-            e.xbits[n] = NR(rn);
-        }
         static constexpr const char *ghr[8] = {
             X86_JIT_HR_G0, X86_JIT_HR_G1, X86_JIT_HR_G2, X86_JIT_HR_G3,
             X86_JIT_HR_G4, X86_JIT_HR_G5, X86_JIT_HR_G6, X86_JIT_HR_G7
@@ -1186,7 +1174,6 @@
         e.fpack_tmp = NR("fpacktmp");
         e.fparity_tmp = NR("fparitytmp");
         e.pstate_branch_tmp = NR("pstate_branch_tmp");
-        e.pstate_compare_tmp = NR("pstate_compare_tmp");
         e.pstate_save_tmp = NR("pstate_save_tmp");
         e.fcarry_tmp = NR("fcarry_tmp");
         e.faux_tmp = NR("faux_tmp");
