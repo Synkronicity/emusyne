@@ -1,5 +1,6 @@
 #pragma once
 #include "el1_host.h"
+#include "helpers/host_memory/services.h"
 #include <cstdio>
 
 namespace el1 {
@@ -44,6 +45,17 @@ inline constexpr bool dc_resident_ready =
 #else
     false;
 #endif
+
+inline bool default_resident() { return host_capabilities().resident; }
+// The Dreamcast's resident adapter is the AArch64 one.
+inline bool dreamcast_resident() {
+    const auto &host = host_capabilities();
+    return host.resident && host.isa == host_memory::instruction_set::aarch64;
+}
+inline bool x86_machines_cannot_run() {
+    const auto &host = host_capabilities();
+    return !host.resident && !host.process_mapping;
+}
 
 inline bool allow_execution_mode(bool legacy) {
     if (!legacy && !available()) {

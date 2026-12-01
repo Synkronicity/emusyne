@@ -5,7 +5,10 @@
 #include <array>
 #include <cstddef>
 
+namespace host_memory { struct capabilities; }
+
 namespace el1 {
+const host_memory::capabilities &host_capabilities();
 // shot_png: writing a file allocates and frees through the host's malloc zones, whose free walks
 // every zone's own metadata.
 enum class host_service : uint32_t { glide_lfb, nvxx_flush, shot_png, host_call, count };

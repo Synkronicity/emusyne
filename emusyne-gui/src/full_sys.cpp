@@ -1633,7 +1633,7 @@ static jsm_system *construct_frontend_system(full_system &frontend, jsm::systems
     const machine_construction_request *requested) {
     const core_mode_description *mode = get_hardware_catalog().find_core_mode(which);
     if (!mode) return nullptr;
-    if (el1::x86_machines_unavailable && (jsm::pc_system(which) || which == jsm::systems::XBOX)) {
+    if (el1::x86_machines_cannot_run() && (jsm::pc_system(which) || which == jsm::systems::XBOX)) {
         std::fprintf(stderr, "[emusyne] exiting: %s\n", el1::unavailable_reason);
         tinyfd_messageBox("Emusyne cannot run this machine", el1::unavailable_reason, "ok", "error", 1);
         std::fflush(nullptr);

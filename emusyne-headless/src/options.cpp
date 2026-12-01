@@ -441,7 +441,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
         has_interval = false, crc = false, has_crc = false, audio = false; std::vector<u64> shots;
         std::vector<input_window> press;
         std::vector<touch_window> touches;
-        bool interactive = false; bool testbench = false; u64 test_cycles = 50'000'000; u64 test_warmup_frames = 180; std::string io_dir; bool no_render = false; bool el1 = ::el1::default_execution_el1; bool parse_no_render = false; bool verify_shot = false;
+        bool interactive = false; bool testbench = false; u64 test_cycles = 50'000'000; u64 test_warmup_frames = 180; std::string io_dir; bool no_render = false; bool el1 = ::el1::default_resident(); bool parse_no_render = false; bool verify_shot = false;
         u64 bench_from = 0;
         i64 rtc_epoch = -1;
         u32 auto_scale = 0;
@@ -774,7 +774,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
     cfg.pc_execution = cli.pc_execution;
     cfg.pc_jit_threshold = cli.pc_jit_threshold;
     cfg.el1 = cfg.el1 && jsm::el1_system(cfg.kind) &&
-              (cfg.kind != jsm::systems::DREAMCAST || el1::dc_resident_ready);
+              (cfg.kind != jsm::systems::DREAMCAST || el1::dreamcast_resident());
     cfg.parse_no_render = cli.parse_no_render;
     cfg.verify_shot = cli.verify_shot || cli.bench_from != 0;
     cfg.bench_from = cli.bench_from;

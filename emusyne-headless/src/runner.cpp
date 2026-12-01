@@ -263,7 +263,7 @@ i32 run_game(const run_config &input_config)
 {
     run_config cfg = input_config;
     if (!el1::allow_execution_mode(!cfg.el1)) return 1;
-    if (el1::x86_machines_unavailable && (jsm::pc_system(cfg.kind) || cfg.kind == jsm::systems::XBOX)) {
+    if (el1::x86_machines_cannot_run() && (jsm::pc_system(cfg.kind) || cfg.kind == jsm::systems::XBOX)) {
         std::fprintf(stderr, "%s\n", el1::unavailable_reason);
         return 1;
     }
@@ -543,7 +543,7 @@ i32 run_game(const run_config &input_config)
 #endif
 #if EMUSYNE_HAS_CORE(xbox)
     if (cfg.kind == jsm::XBOX && choose) choose_execution(static_cast<XBOX::core *>(sys)->cpu);
-    if (cfg.kind == jsm::XBOX && (cfg.el1 || !::el1::default_execution_el1) &&
+    if (cfg.kind == jsm::XBOX && (cfg.el1 || !::el1::default_resident()) &&
         !static_cast<XBOX::core *>(sys)->install_aperture()) {
         fprintf(stderr, "[%s] could not install the Xbox aperture\n", cfg.el1 ? "el1" : "xbox");
         return 1;

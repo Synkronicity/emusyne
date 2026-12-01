@@ -3998,7 +3998,7 @@ void imgui_emusyne_app::gui_mt_start()
     // EL1 is the platform default only for the cores that have a resident backend.
     // Everything else runs process execution.
     if (el1_requested && (!jsm::el1_system(which) ||
-                          (which == jsm::systems::DREAMCAST && !el1::dc_resident_ready))) {
+                          (which == jsm::systems::DREAMCAST && !el1::dreamcast_resident()))) {
         el1_requested = false;
     }
     if (el1_requested) {
@@ -4147,7 +4147,7 @@ void imgui_emusyne_app::gui_mt_start()
         const bool draws = !(benchmark_mode && bench_spec.render_off);
         // Where there is no resident host (Linux, Android) the Xbox runs in this process, through its
         // aperture as in the VM.
-        if (!el1_requested && !::el1::default_execution_el1 &&
+        if (!el1_requested && !::el1::default_resident() &&
             !static_cast<XBOX::core *>(fsys->sys)->install_aperture()) {
             el1_start_failed("the Xbox's memory aperture could not be reserved");
             return;
@@ -4155,7 +4155,7 @@ void imgui_emusyne_app::gui_mt_start()
 #if defined(EMUSYNE_HAS_PROCESS_HOST)
         // In the process, dynamic timing's host pieces, whatever timing the machine starts in (xbox_timing
         // may switch to it at any frame).
-        if (!el1_requested && !::el1::default_execution_el1 &&
+        if (!el1_requested && !::el1::default_resident() &&
             !process_host::install_xbox_dynamic(static_cast<XBOX::core *>(fsys->sys))) {
             if (static_cast<XBOX::core *>(fsys->sys)->dynamic.enabled) {
                 el1_start_failed("the Xbox's dynamic timing could not be installed");
@@ -13791,11 +13791,11 @@ int imgui_emusyne_app::do_setup_before_mainloop()
         fullscreen_mode = false;
         start_benchmark(startup_benchmark_zip, /*exit_on_end=*/true);
         if (el1_requested && (!jsm::el1_system(which) ||
-                              (which == jsm::systems::DREAMCAST && !el1::dc_resident_ready)))
+                              (which == jsm::systems::DREAMCAST && !el1::dreamcast_resident())))
             el1_requested = false;
         if (el1_requested) {
             const bool supported = jsm::pc_system(which) || which == jsm::systems::XBOX ||
-                (which == jsm::systems::DREAMCAST && el1::dc_resident_ready &&
+                (which == jsm::systems::DREAMCAST && el1::dreamcast_resident() &&
                  !bench_spec.render_off);
             if (!benchmark_mode || !supported || !fsys || !fsys->sys || dbg.do_debug) {
                 std::fprintf(stderr, "[el1-gui] requires a PC or Xbox replay or a rendered DC replay, without debugger stepping\n");
@@ -17883,7 +17883,7 @@ int main(int argc, char** argv)
         return 1;
     }
     const bool request_el1 = !authoring && (explicit_el1 ||
-        (el1::default_execution_el1 && !request_legacy));
+        (el1::default_resident() && !request_legacy));
     if (!authoring && !el1::allow_execution_mode(!request_el1)) {
         // Started from Explorer, its console closes with the process: say it in a window too.
         tinyfd_messageBox("Emusyne cannot start", el1::unavailable_reason, "ok", "error", 1);

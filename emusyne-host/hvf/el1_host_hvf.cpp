@@ -3,6 +3,7 @@
 #if defined(__APPLE__) && defined(__aarch64__)
 
 #include "el1_host.h"
+#include "helpers/host_memory/services.h"
 #include "el1_stage1.h"
 #include "el1_mapping_audit.h"
 #include "el1_code_memory.h"
@@ -202,6 +203,17 @@ static stage1_tables resident_tables;
 static bool tables_ready{};
 unsigned stage1_va_bits() {
     return 48;
+}
+
+const host_memory::capabilities &host_capabilities() {
+    static const host_memory::capabilities capabilities{
+        .resident = true, .isa = host_memory::instruction_set::aarch64,
+        .remap = host_memory::remap_cost::page_table_edit,
+        .ordering = host_memory::memory_ordering::tso_selectable,
+        .host_page_bytes = static_cast<uint32_t>(getpagesize()), .granule_bytes = 4096,
+        .address_bits = static_cast<uint8_t>(stage1_va_bits()), .vcpus = 1,
+        .process_mapping = true, .in_place_service = true};
+    return capabilities;
 }
 
 static std::unordered_map<uint32_t, void *> linear_stage2_pages;
