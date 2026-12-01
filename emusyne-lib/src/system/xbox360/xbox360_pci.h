@@ -30,15 +30,24 @@ struct function {
     // The revision and class code (0x08) have no source; where the boot code is seen to throw the
     // value away, it reads 0 and reports instead of stopping.
     bool revision_discarded{};
+    // Where a source gives them after all: the dword at 0x08, and the source, reported when read.
+    u32 class_revision{};
+    const char *class_revision_source{};
 
     u16 command{};
     std::array<u32, 6> bars{};
     u32 bus_numbers{};
+    // The device-specific dwords (0x40-0xFF): kept as written, with no effect modelled; one read
+    // before anything wrote it reads 0, and says so, as no source gives their power-on values.
+    std::array<u32, 48> specific{};
+    u64 specific_written{};
 
     void reset() {
         command = 0;
         bars.fill(0);
         bus_numbers = 0;
+        specific.fill(0);
+        specific_written = 0;
     }
     // A dword of configuration space, `mask` the bytes the access touches. False where the
     // register is not known, which stops the machine.
@@ -48,9 +57,12 @@ struct function {
 
 struct core {
     // Bus 0 is Xenos (the northbridge); bus 1, behind the host bridge, the southbridge.
-    std::array<function, 10> functions{{
-        // CB writes the host bridge's bus numbers (0x18): a bridge to bus 1. pci.ids does not list it.
-        {0, 0, 0, "host bridge", {}, true},
+    std::array<function, 14> functions{{
+        // CB writes the host bridge's bus numbers (0x18): a bridge to bus 1. pci.ids does not list
+        // it; the Xenon emulator (Core/PCI/Bridge, documentation only) gives it 1414:5800, class
+        // 0x060400 (a PCI-to-PCI bridge) and revision 0x02 on a Xenon board, which the 4532 kernel
+        // reads and compares with 0x30 (kernel 0x80107150).
+        {0, 0, 0, "host bridge", {0x1414, 0x5800, true}, true, false, 0x06040002, "the Xenon emulator's table, not checked on a console"},
         // CB reads its device ID and takes (ID >> 4) & 0xF as the Xenos generation (1 for Xenon),
         // the numbering of pci.ids' Xenos IDs (5811, 5821, 5831, 5841): so Xenos's 5811 here, an
         // inference. Its BAR0 (CB: 0xE0000000) holds the registers CB writes at 0xE0020000.
@@ -66,6 +78,13 @@ struct core {
         {1, 4, 1, "USB EHCI 0", {0x1414, 0x5805, true}},
         {1, 5, 0, "USB OHCI 1", {0x1414, 0x5806, true}},
         {1, 5, 1, "USB EHCI 1", {0x1414, 0x5807, true}},
+        // The 4532 kernel's PCI table (kernel 0x80040700) lists these too; their places are the Xenon
+        // emulator's (Core/PCI/Bridge/PCIBridge.cpp), the flash controller's confirmed by its BAR1 at
+        // the flash window (0xC8000000); their IDs pci.ids'. The audio controller's ID has no source.
+        {1, 0, 0, "XMA decoder", {0x1414, 0x5801, true}},
+        {1, 7, 0, "Fast Ethernet", {0x1414, 0x580a, true}},
+        {1, 8, 0, "Secure Flash Controller", {0x1414, 0x580b, true}},
+        {1, 9, 0, "audio controller", {}},
         // CB's script puts its BAR0 at 0xEA001000, where Free60 places the SMC's FIFO (0xEA001080)
         // and XeLL the UART (0xEA00101C); pci.ids: 580D, System Management Controller.
         {1, 10, 0, "System Management Controller", {0x1414, 0x580d, true}},

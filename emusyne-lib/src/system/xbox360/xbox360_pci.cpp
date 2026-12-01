@@ -16,6 +16,11 @@ bool function::read(u16 reg, u32 &value, const char *&why) const {
             return true;
         case 0x04: value = command; return true; // status reads clear
         case 0x08:
+            if (class_revision_source) {
+                report_unmodelled("xbox360 PCI revision and class code from", class_revision_source);
+                value = class_revision;
+                return true;
+            }
             if (revision_discarded) {
                 report_unmodelled("xbox360 PCI revision and class code read with no source (discarded by the boot code): 0",
                                   name);
@@ -35,6 +40,14 @@ bool function::read(u16 reg, u32 &value, const char *&why) const {
     }
     if (reg >= 0x10 && reg < (bridge ? 0x18 : 0x28)) {
         value = bars[(reg - 0x10) / 4];
+        return true;
+    }
+    if (reg >= 0x40) {
+        const u32 i = (reg - 0x40) / 4;
+        if (!((specific_written >> i) & 1))
+            report_unmodelled("xbox360 PCI device-specific register read before written: no source, reads 0 (by offset)",
+                              name, reg);
+        value = specific[i];
         return true;
     }
     why = "the register is not modelled";
@@ -64,6 +77,13 @@ bool function::write(u16 reg, u32 value, u32 mask, const char *&why) {
         }
         u32 &bar = bars[(reg - 0x10) / 4];
         bar = merge(bar);
+        return true;
+    }
+    if (reg >= 0x40) {
+        const u32 i = (reg - 0x40) / 4;
+        specific[i] = merge(specific[i]);
+        specific_written |= 1ull << i;
+        report_unmodelled("xbox360 PCI device-specific register written: kept, no effect modelled (by offset)", name, reg);
         return true;
     }
     why = "the register is not modelled";
