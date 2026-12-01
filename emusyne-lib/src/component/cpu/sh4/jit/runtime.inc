@@ -12,7 +12,6 @@ static void jit_tramp_write(void *cpu, u32 addr, u32 size, u64 val) {
 #endif
     static_cast<core *>(cpu)->jit_bus_write(addr, static_cast<u8>(size), val); }
 
-static void jit_tramp_dirty(void *cpu, u32 ram_off) { static_cast<core *>(cpu)->block_store.mark_dirty(ram_off); }
 #ifdef DC_DIAG_JIT
 u64 g_dbg_sqrt_f, g_dbg_sqrt_d;
 #define TRAMP_CNT(c, k) (c)->dbg_tramp[core::k]++
@@ -195,7 +194,7 @@ static sh4_mir_layout make_layout(core *cpu_core) {
         core_off(cpu_core, &cpu_core->regs.PR),
         core_off(cpu_core, &cpu_core->tmu.master_cycles),
         core_off(cpu_core, &cpu_core->regs.fb[0]), core_off(cpu_core, &cpu_core->regs.fb[1]), core_off(cpu_core, &cpu_core->regs.FPUL),
-        core_off(cpu_core, &cpu_core->regs.GBR), core_off(cpu_core, &cpu_core->block_store.page_ver[0]),
+        core_off(cpu_core, &cpu_core->regs.GBR),
         core_off(cpu_core, &cpu_core->scheduler),
         core_off(cpu_core, &cpu_core->SQ[0][0]),
         core_off(cpu_core, &cpu_core->regs.VBR), core_off(cpu_core, &cpu_core->regs.SSR), core_off(cpu_core, &cpu_core->regs.SPC),
@@ -217,7 +216,6 @@ void wire_mir_trampolines(sh4_mir *jit) {
     jit->bus_read = &jit_tramp_read;
     jit->bus_write = &jit_tramp_write;
     jit->pref = &jit_tramp_pref;
-    jit->mark_dirty = nullptr;
     jit->fsqrt_f = &jit_tramp_sqrt;
     jit->fsqrt_d = &jit_tramp_sqrt_d;
     jit->fsca_table = sin_table;
@@ -321,9 +319,8 @@ void *core::ensure_jit() {
             core_off(this, &cur_block),
             core_off(this, &regs.FPSCR.u),
             core_off(this, &regs.SR.u),
-            core_off(this, &block_store.page_ver[0]),
             block_field_off(&sample_block.start_off), block_field_off(&sample_block.byte_span),
-            block_field_off(&sample_block.ver[0]), block_field_off(&sample_block.slice),
+            block_field_off(&sample_block.slice),
             block_field_off(&sample_block.sens),
             block_field_off(&sample_block.jit_state), block_field_off(&sample_block.jit_va),
             block_field_off(&sample_block.native_fi), block_field_off(&sample_block.link_next),
@@ -399,8 +396,6 @@ void core::async_compile(const sh4_compile_job &job, i32 worker_id) {
         for (u32 i = 0; i < nops; i++) ops[i] = *reinterpret_cast<u16 *>(ram_at(job.start_off + i * 2));
         sh4_mir_link link;
         link.start_pc = job.pc;
-        link.page_ver = &block_store.page_ver[job.start_off >> 12];
-        link.npages = 0;
         link.edge_slot = &block->edge_block[0];
         link.blk_off = job.start_off;
         link.lit_pg_mask = job.lit_pg_mask;
@@ -679,8 +674,6 @@ bool core::jit_ensure(sh4_block_t *block, u8 slice) {
         for (u32 i = 0; i < nops; i++) ops[i] = *reinterpret_cast<u16 *>(ram_at(block->start_off + i * 2));
         sh4_mir_link link;
         link.start_pc = regs.PC;
-        link.page_ver = &block_store.page_ver[block->start_off >> 12];
-        link.npages = 0;
         link.edge_slot = &block->edge_block[0];
         link.blk_off = block->start_off;
         link.lit_pg_mask = (mmu_on && jit_lit_fullpage) ? block->lit_page_ofm : 0;

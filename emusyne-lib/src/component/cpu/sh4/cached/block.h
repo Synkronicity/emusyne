@@ -16,7 +16,6 @@ namespace SH4 {
 struct sh4_block_t {
     u32 start_off{};
     u32 byte_span{};
-    u32 ver[3]{};
     u32 hash{};
     u16 n{};
     u16 tcyc{};
@@ -131,7 +130,6 @@ struct sh4_block_store {
     static constexpr u32 NPAGES = RAM_SIZE / PAGE;
     static constexpr u32 PAGE_SLOTS = PAGE / 2;
     sh4_block_t **l2[NPAGES]{};
-    u32 page_ver[NPAGES]{};
     sh4_block_arena pool;
     std::vector<sh4_block_t *> freelist;
 
@@ -172,32 +170,10 @@ struct sh4_block_store {
         sh4_block_t *const *slots = l2[(off & 0xFF'FFFFu) >> 12];
         return slots ? slots[(off & 0xFFFu) >> 1] : nullptr;
     }
-    void mark_dirty(u32) {}
-    void mark_dirty_range(u32, u32) {}
-    u32 span_pages(const sh4_block_t *block) const {
-        u32 first_page = block->start_off >> 12;
-        u32 last_page = (block->start_off + (block->byte_span ? block->byte_span - 1 : 0)) >> 12;
-        if (last_page >= NPAGES) last_page = NPAGES - 1;
-        u32 pages = last_page - first_page + 1;
-        return pages > 3 ? 3 : pages;
-    }
-
-    bool stale(const sh4_block_t *block) const {
-        u32 first_page = block->start_off >> 12, pages = span_pages(block);
-        for (u32 i = 0; i < pages; i++) if (page_ver[first_page + i] != block->ver[i]) return true;
-        return false;
-    }
-
-    void snapshot(sh4_block_t *block) {
-        u32 first_page = block->start_off >> 12, pages = span_pages(block);
-        for (u32 i = 0; i < pages; i++) block->ver[i] = page_ver[first_page + i];
-    }
-
     void reset() {
         for (u32 i = 0; i < NPAGES; i++) {
             delete[] l2[i];
             l2[i] = nullptr;
-            page_ver[i] = 0;
         }
         pool.clear();
         freelist.clear();

@@ -96,7 +96,7 @@ static inline void sh4_jit_enter(mir_block_fn fn, void *cpu, void *entry) {
 #endif
 }
 
-struct sh4_mir_layout { i64 r, pc, sr, macl, mach, ram_base, pr, mc_ptr, fb0, fb1, fpul, gbr, page_ver, sched_ptr, sq,
+struct sh4_mir_layout { i64 r, pc, sr, macl, mach, ram_base, pr, mc_ptr, fb0, fb1, fpul, gbr, sched_ptr, sq,
                             vbr, ssr, spc, sgr, dbr, fpscr, rbank, fastmem_base,
                             mmu_win_base, mmu_bail_target, mmu_fault_pc, ihp, ccr, oc, dslice, clk_acc,
                             retired_instr,
@@ -105,9 +105,6 @@ struct sh4_mir_layout { i64 r, pc, sr, macl, mach, ram_base, pr, mc_ptr, fb0, fb
 
 struct sh4_mir_link {
     u32 start_pc;
-    const u32 *page_ver;
-    u32 ver[3];
-    u32 npages;
     u32 blk_off{};
     u32 lit_pg_mask{};
     void **edge_slot{};
@@ -135,8 +132,7 @@ struct sh4_mir_dispatch {
     i64 cur_block;
     i64 fpscr;
     i64 sr;
-    i64 page_ver;
-    i64 b_start_off, b_byte_span, b_ver0, b_slice, b_sens, b_jit_state, b_jit_va, b_native_fi, b_link_next, b_link_alt, b_has_fpu;
+    i64 b_start_off, b_byte_span, b_slice, b_sens, b_jit_state, b_jit_va, b_native_fi, b_link_next, b_link_alt, b_has_fpu;
     i64 b_edge_block, b_edge_va;
     i64 mmu_on;
     i64 nofast;

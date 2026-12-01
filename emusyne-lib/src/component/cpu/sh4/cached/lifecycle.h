@@ -31,16 +31,6 @@ namespace SH4 {
         return false;
     }
 
-    inline bool core::block_smc_dirty(sh4_block_t *block, u32 off) {
-        if (!block_store.stale(block)) return false;
-        if (block_hash(off, block->byte_span) == block->hash) {
-            block_store.snapshot(block);
-            dbg_selfcheck++;
-            return false;
-        }
-        return true;
-    }
-
     inline void core::timed_drain() {
         if (!jit_async) return;
 #if DC_SUBSYS_TIMING
