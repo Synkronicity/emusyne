@@ -73,6 +73,7 @@ static constexpr u32 LINEAR_BITS = 32;
 static constexpr u32 LINEAR_PAGES = 1u << (LINEAR_BITS - 12);
 static constexpr u32 KEY_BANK_SHIFT = LINEAR_BITS - 12;
 static constexpr u32 SLOT_SHIFT = 3;
+static constexpr u32 VCPUS = 1;
 using publication_offset = u16;
 static constexpr u32 HOST_DISPATCH_JIT_BANKS = X86::NATIVE_HOST_DISPATCH_BANKS;
 
@@ -317,8 +318,8 @@ static void policy_context_dropped(window_context *context) {
 }
 
 static void policy_page_mapped(u32 linear_page) {
-    if (g_context_set.current && g_context_set.translation_permissions && (g_context_set.translation_permissions[linear_page] & 0x80u))
-        note_region_structure(g_context_set.current->regions[linear_page >> 10], g_context_set.pte_address[linear_page] >> 12);
+    if (vcpu().current && g_context_set.translation_permissions && (g_context_set.translation_permissions[linear_page] & 0x80u))
+        note_region_structure(vcpu().current->regions[linear_page >> 10], g_context_set.pte_address[linear_page] >> 12);
 }
 
 static void policy_code_page_protecting(u32 physical_page) {
@@ -345,7 +346,7 @@ static void policy_page_published(u32 linear_page, u32 mapped_physical_page, u8 
         linear_page << 12, mapped_physical_page << 12, 0,
         g_context_set.pte_address ? g_context_set.pte_address[linear_page] : 0,
         g_context_set.translation_permissions ? g_context_set.translation_permissions[linear_page] : 0,
-        g_context_set.mapping_flags[linear_page], g_backing.machine->ticks(g_backing.machine->cpu),
+        vcpu().mapping_flags[linear_page], g_backing.machine->ticks(g_backing.machine->cpu),
         g_backing.machine->eip(g_backing.machine->cpu), false);
 }
 #endif
@@ -394,7 +395,7 @@ static bool policy_revoke_views([[maybe_unused]] u8 *pool, [[maybe_unused]] u64 
         if (flags & para_read_bit[view]) revoke(para, length);
         else if ((flags & para_write_bit[view]) && protect_memory(para, length, PROT_READ)) std::abort();
     }
-    if (zero_active() && pool == g_context_set.window_pool && g_geometry.zero_para < PARA_VIEWS) {
+    if (zero_active() && pool == vcpu().window_pool && g_geometry.zero_para < PARA_VIEWS) {
         if (flags & para_read_bit[g_geometry.zero_para])
             zero_ranges(offset, length, [](u64 at, u64 bytes) { revoke(reinterpret_cast<void *>(at), bytes); });
         else if (flags & para_write_bit[g_geometry.zero_para])
@@ -418,11 +419,11 @@ static bool map_para_views(u32 view, u32 linear, u64 offset, u32 count) {
         if (para && view == 2 && para != supervisor) continue;
         const bool zero = zero_active();
         if (zero && para != g_geometry.zero_para) continue;
-        u8 *const base = g_context_set.window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, para);
+        u8 *const base = vcpu().window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, para);
         for (u32 n = 0; n < count;) {
-            const bool rw = g_context_set.mapping_flags[(linear >> 12) + n] & write;
+            const bool rw = vcpu().mapping_flags[(linear >> 12) + n] & write;
             u32 run = 1;
-            while (n + run < count && static_cast<bool>(g_context_set.mapping_flags[(linear >> 12) + n + run] & write) == rw)
+            while (n + run < count && static_cast<bool>(vcpu().mapping_flags[(linear >> 12) + n + run] & write) == rw)
                 ++run;
             const u64 at = static_cast<u64>(n) << 12;
             const i32 protection = PROT_READ | (rw ? PROT_WRITE : 0);
@@ -454,9 +455,9 @@ static void policy_windows_published() {
     }
 #endif
     if (g_backing.machine->board_windows)
-        g_backing.machine->board_windows(g_backing.machine->board, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page);
-    g_backing.machine->windows(g_backing.machine->cpu, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page,
-                       g_context_set.mapping_flags, g_context_set.pte_address, g_context_set.translation_permissions,
+        g_backing.machine->board_windows(g_backing.machine->board, vcpu().read_window, vcpu().write_window, vcpu().physical_page);
+    g_backing.machine->windows(g_backing.machine->cpu, vcpu().read_window, vcpu().write_window, vcpu().physical_page,
+                       vcpu().mapping_flags, g_context_set.pte_address, g_context_set.translation_permissions,
                        WINDOW_VIEWS > 2 ? g_geometry.window_span : 0);
 }
 
@@ -535,11 +536,11 @@ static i32 policy_classify_view([[maybe_unused]] u8 *address, [[maybe_unused]] u
 #if defined(PC_PARA_VIEWS)
     // In a view the error code tells a read from a write (W, bit 1).
     if (const u64 first = X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
-        static_cast<u64>(address - g_context_set.window_pool) >= first - X86::host_mmu_para_guard) {
+        static_cast<u64>(address - vcpu().window_pool) >= first - X86::host_mmu_para_guard) {
         if (error == ~0ull) return false;
         write = (error & 2) != 0;
         const u64 slot = (1ull << 32) + X86::host_mmu_para_guard;
-        const u64 at = static_cast<u64>(address - g_context_set.window_pool) - (first - X86::host_mmu_para_guard);
+        const u64 at = static_cast<u64>(address - vcpu().window_pool) - (first - X86::host_mmu_para_guard);
         if (at % slot < X86::host_mmu_para_guard) {
             linear = UINT32_MAX;
             return 3;
@@ -776,9 +777,9 @@ static void retire_mutated_tables(window_context *context) {
         if (table < pages) written[table] = 0;
     context->mutated_tables.clear();
     context->mapped_linear_pages = kept;
-    if (context == g_context_set.current) g_context_set.mapped_linear_pages = kept;
+    if (context == vcpu().current) vcpu().mapped_linear_pages = kept;
     context->token = next_context_token();
-    if (context == g_context_set.current) publish_context_token(context);
+    if (context == vcpu().current) publish_context_token(context);
 }
 
 static bool invalidate_table_dependents(u32 page) {
@@ -786,7 +787,7 @@ static bool invalidate_table_dependents(u32 page) {
         !g_tables.cached_table_refs[page]) return false;
     for (window_context *context : g_context_set.all) {
         if (!context->table_page[page]) continue;
-        if (context == g_context_set.current) {
+        if (context == vcpu().current) {
             // A guest PTE/PDE store does not evict real Pentium TLB entries.
             for (u32 region = 0; region < 1024; ++region) {
               if (!region_names(context->regions[region], page)) continue;
@@ -1002,7 +1003,7 @@ void print_counters() {
 }
 
 void flush() {
-    if (!g_context_set.window_pool) return;
+    if (!vcpu().window_pool) return;
     g_counters.flushes++;
     u64 key{};
     u32 directory[1024]{};
@@ -1017,7 +1018,7 @@ void flush() {
             g_counters.context_mutation_pages += before - context->mapped_linear_pages;
             context->page_tables_mutated = false;
         };
-        retire_written(g_context_set.current);
+        retire_written(vcpu().current);
         window_context *target = nullptr;
         for (window_context *candidate : g_context_set.all) {
             if (candidate->key == key) {
@@ -1026,9 +1027,9 @@ void flush() {
                 break;
             }
         }
-        if (!target && g_context_set.current->key == ~0ull &&
-            !g_context_set.current->mapped_linear_pages) {
-            target = g_context_set.current;
+        if (!target && vcpu().current->key == ~0ull &&
+            !vcpu().current->mapped_linear_pages) {
+            target = vcpu().current;
             target->key = key;
             g_counters.context_misses++;
         } else if (!target) {
@@ -1036,7 +1037,7 @@ void flush() {
             g_counters.context_misses++;
         }
         if (!target) {
-            target = g_context_set.current;
+            target = vcpu().current;
             invalidate_context(target);
             target->key = key;
             target->pde_valid = false;
@@ -1072,7 +1073,7 @@ void flush() {
 }
 
 void flush_all() {
-    if (!g_context_set.window_pool) return;
+    if (!vcpu().window_pool) return;
     sync_current_context();
     for (window_context *context : g_context_set.all) {
         invalidate_context(context);
@@ -1084,11 +1085,11 @@ void flush_all() {
 }
 
 bool invalidate_page(u32 linear, u32 directory) {
-    if (!g_context_set.window_pool || !g_context_set.current) return false;
+    if (!vcpu().window_pool || !vcpu().current) return false;
     const u32 region = linear >> 22, first = region << 10, directory_page = directory >> 12;
-    const u64 space = g_context_set.current->key & ~client::permission_view_mask;
+    const u64 space = vcpu().current->key & ~client::permission_view_mask;
     for (window_context *context : g_context_set.all) {
-        if (context != g_context_set.current && (context->key & ~client::permission_view_mask) != space)
+        if (context != vcpu().current && (context->key & ~client::permission_view_mask) != space)
             continue;
         if (!context->pte_address || !context->translation_permissions) return false;
         if (region_names(context->regions[region], directory_page))
@@ -1209,13 +1210,13 @@ void sample_frame() {
 
 #if defined(PC_MEMORY_TIMING)
 void memory_timing_projection(X86::memory_timing::projection_pressure &s) {
-    if (!g_context_set.mapping_flags || !g_context_set.mapped_linear_page) return;
+    if (!vcpu().mapping_flags || !vcpu().mapped_linear_page) return;
     using clock = std::chrono::steady_clock;
     const auto begin = clock::now();
-    s.available = 1; s.context_key = g_context_set.current ? g_context_set.current->key : 0;
-    s.listed_pages = g_context_set.mapped_linear_pages;
-    for (u32 n = 0; n < g_context_set.mapped_linear_pages; ++n) {
-        const auto flags = g_context_set.mapping_flags[g_context_set.mapped_linear_page[n]];
+    s.available = 1; s.context_key = vcpu().current ? vcpu().current->key : 0;
+    s.listed_pages = vcpu().mapped_linear_pages;
+    for (u32 n = 0; n < vcpu().mapped_linear_pages; ++n) {
+        const auto flags = vcpu().mapping_flags[vcpu().mapped_linear_page[n]];
         s.live_pages += (flags & (ALL_VIEWS | write_probe_alias)) != 0;
         s.read_pages += (flags & ALL_VIEWS & ~WRITE_VIEWS) != 0;
         s.write_pages += (flags & WRITE_VIEWS) != 0;
@@ -1228,33 +1229,33 @@ void memory_timing_projection(X86::memory_timing::projection_pressure &s) {
 
 static void record_dispatch_fetch_table(u32 linear_page) {
     u32 table{};
-    auto &tables = g_context_set.current->dispatch_fetch_table;
+    auto &tables = vcpu().current->dispatch_fetch_table;
     if (g_backing.machine->fetch_table && g_backing.machine->fetch_table(g_backing.machine->cpu, linear_page << 12, table) &&
         track_page_table(table)) {
         tables[linear_page] = table >> 12;
-        note_region_structure(g_context_set.current->fetch_regions[linear_page >> 10], table >> 12);
+        note_region_structure(vcpu().current->fetch_regions[linear_page >> 10], table >> 12);
     }
     else {
         tables.erase(linear_page);
-        g_context_set.current->unknown_fetch_tables = true;
+        vcpu().current->unknown_fetch_tables = true;
     }
 }
 
 static void policy_publication_noted(u32 linear_page) { record_dispatch_fetch_table(linear_page); }
 
 bool track_page_table(u32 physical_page) {
-    if (!g_context_set.current || !g_tables.cached_table_refs) return false;
+    if (!vcpu().current || !g_tables.cached_table_refs) return false;
     const u32 page = physical_page >> 12;
     if (page >= ram_page_count()) return false;
-    if (g_context_set.current->table_page[page]) return true;
+    if (vcpu().current->table_page[page]) return true;
     if (!g_tables.cached_table_refs[page] &&
         protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                  static_cast<size_t>(1) << 12, PROT_READ) != 0) {
-        invalidate_context(g_context_set.current);
+        invalidate_context(vcpu().current);
         return false;
     }
-    g_context_set.current->table_page[page] = 1;
-    g_context_set.current->table_list[g_context_set.current->table_pages++] = page;
+    vcpu().current->table_page[page] = 1;
+    vcpu().current->table_list[vcpu().current->table_pages++] = page;
     g_tables.cached_table_refs[page]++;
     g_backing.protection.hold(page, host_memory::ram_protection::table);
 

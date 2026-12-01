@@ -39,30 +39,30 @@ static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
 static u32 ram_page_count();
 
 static void sync_current_context() {
-    if (g_context_set.current)
-        g_context_set.current->mapped_linear_pages = g_context_set.mapped_linear_pages;
+    if (vcpu().current)
+        vcpu().current->mapped_linear_pages = vcpu().mapped_linear_pages;
 }
 
 static void activate_context(window_context *context) {
     if (!context) return;
-    if (context == g_context_set.current) {
+    if (context == vcpu().current) {
         publish_context_token(context);
         return;
     }
     sync_current_context();
-    g_context_set.current = context;
-    g_context_set.window_pool = context->pool;
-    g_context_set.read_window = context->read;
-    g_context_set.write_window = context->write;
-    g_context_set.physical_page = context->physical_page;
-    g_context_set.mapped_linear_page = context->mapped_linear_page;
-    g_context_set.mapping_flags = context->mapping_flags;
-    g_context_set.listed_page = context->listed_page;
-    g_context_set.alias_head = context->alias_head;
-    g_context_set.alias_next = context->alias_next;
-    g_context_set.alias_prev = context->alias_prev;
-    g_context_set.alias_listed = context->alias_listed;
-    g_context_set.mapped_linear_pages = context->mapped_linear_pages;
+    vcpu().current = context;
+    vcpu().window_pool = context->pool;
+    vcpu().read_window = context->read;
+    vcpu().write_window = context->write;
+    vcpu().physical_page = context->physical_page;
+    vcpu().mapped_linear_page = context->mapped_linear_page;
+    vcpu().mapping_flags = context->mapping_flags;
+    vcpu().listed_page = context->listed_page;
+    vcpu().alias_head = context->alias_head;
+    vcpu().alias_next = context->alias_next;
+    vcpu().alias_prev = context->alias_prev;
+    vcpu().alias_listed = context->alias_listed;
+    vcpu().mapped_linear_pages = context->mapped_linear_pages;
     policy_context_activated(context);
     context->last_use = ++g_context_set.clock;
     if (!g_backing.machine) return;
@@ -158,8 +158,8 @@ static void invalidate_context(window_context *context) {
     context->mapped_linear_pages = 0;
     policy_mappings_dropped(context);
     context->token = next_context_token();
-    if (context == g_context_set.current) {
-        g_context_set.mapped_linear_pages = 0;
+    if (context == vcpu().current) {
+        vcpu().mapped_linear_pages = 0;
         publish_context_token(context);
     }
     policy_context_dropped(context);
@@ -192,7 +192,7 @@ static void revoke_linear_view(window_context *context, u32 page) {
 }
 
 void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const std::vector<u64> *write_only) {
-    if (!g_context_set.window_pool || end <= begin) return;
+    if (!vcpu().window_pool || end <= begin) return;
     const u32 first = begin >> 12, last = std::min<u32>((end - 1) >> 12, ram_page_count() - 1);
     if (first > last) return;
     if (write_only)
@@ -237,26 +237,26 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
 void note_pending_settle() { g_counters.pending_settles++; }
 
 void invalidate(u32 linear) {
-    if (!g_context_set.window_pool) return;
+    if (!vcpu().window_pool) return;
     g_counters.invlpgs++;
     const u32 page = linear >> 12;
     const auto invalidate_view = [&](window_context *context) { revoke_linear_view(context, page); };
-    if (!g_context_set.current) return;
-    const u64 space = g_context_set.current->key & CONTEXT_SPACE_MASK;
+    if (!vcpu().current) return;
+    const u64 space = vcpu().current->key & CONTEXT_SPACE_MASK;
     for (window_context *context : g_context_set.all)
-        if (context == g_context_set.current || ((context->key & CONTEXT_SPACE_MASK) == space))
+        if (context == vcpu().current || ((context->key & CONTEXT_SPACE_MASK) == space))
             invalidate_view(context);
 }
 
 bool context_cache_active() {
-    return g_context_set.current != nullptr;
+    return vcpu().current != nullptr;
 }
 
 void protect_code_page(u32 physical_page) {
     policy_code_page_protecting(physical_page);
-    if (!g_context_set.window_pool || !g_context_set.mapped_linear_page || !write_alias_possible(physical_page)) return;
+    if (!vcpu().window_pool || !vcpu().mapped_linear_page || !write_alias_possible(physical_page)) return;
     for (window_context *context : g_context_set.all) {
-        if (context == g_context_set.current) sync_current_context();
+        if (context == vcpu().current) sync_current_context();
         const bool listed = context->alias_head != nullptr && physical_page < ram_page_count();
         u32 next = listed ? context->alias_head[physical_page] : 0;
         for (u32 n = 0; listed ? next != 0 : n < context->mapped_linear_pages; n++) {
@@ -290,7 +290,7 @@ void protect_code_page(u32 physical_page) {
 static void revoke_write_aliases(u32 page) {
     if (!write_alias_possible(page)) return;
     for (window_context *context : g_context_set.all) {
-        if (context == g_context_set.current) sync_current_context();
+        if (context == vcpu().current) sync_current_context();
         const bool listed = context->alias_head != nullptr;
         u32 next = listed ? context->alias_head[page] : 0;
         for (u32 n = 0; listed ? next != 0 : n < context->mapped_linear_pages; n++) {
@@ -320,56 +320,56 @@ static void revoke_write_aliases(u32 page) {
 
 static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 alias,
                                 u8 replaced = 0) {
-    if (g_dispatch.enabled && g_context_set.current && g_context_set.current->dispatch) {
+    if (g_dispatch.enabled && vcpu().current && vcpu().current->dispatch) {
         const u32 old_physical =
-            __atomic_load_n(&g_context_set.physical_page[linear_page], __ATOMIC_ACQUIRE);
+            __atomic_load_n(&vcpu().physical_page[linear_page], __ATOMIC_ACQUIRE);
         if (old_physical && old_physical != mapped_physical_page + 1) {
             for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++) {
-                revoke(g_context_set.current->dispatch +
+                revoke(vcpu().current->dispatch +
                            static_cast<u64>(bank) * HOST_DISPATCH_APERTURE_BYTES +
                            static_cast<u64>(linear_page) * HOST_DISPATCH_GUEST_PAGE_BYTES,
                        HOST_DISPATCH_GUEST_PAGE_BYTES);
                 const u32 key = dispatch_linear_key(bank, linear_page);
-                g_context_set.current->dispatch_pages.erase(key);
-                erase_dispatch_alias_page(g_context_set.current, key);
+                vcpu().current->dispatch_pages.erase(key);
+                erase_dispatch_alias_page(vcpu().current, key);
             }
         }
     }
-    if (!g_context_set.listed_page[linear_page]) {
-        g_context_set.mapped_linear_page[g_context_set.mapped_linear_pages++] = linear_page;
-        g_context_set.listed_page[linear_page] = 1;
+    if (!vcpu().listed_page[linear_page]) {
+        vcpu().mapped_linear_page[vcpu().mapped_linear_pages++] = linear_page;
+        vcpu().listed_page[linear_page] = 1;
     }
     policy_page_mapped(linear_page);
-    if (g_context_set.alias_head && mapped_physical_page < ram_page_count() &&
-        g_context_set.alias_listed[linear_page] != mapped_physical_page + 1) {
-        if (const u32 old = g_context_set.alias_listed[linear_page]) {
-            const u32 next = g_context_set.alias_next[linear_page], prev = g_context_set.alias_prev[linear_page];
-            if (prev) g_context_set.alias_next[prev - 1] = next;
-            else g_context_set.alias_head[old - 1] = next;
-            if (next) g_context_set.alias_prev[next - 1] = prev;
+    if (vcpu().alias_head && mapped_physical_page < ram_page_count() &&
+        vcpu().alias_listed[linear_page] != mapped_physical_page + 1) {
+        if (const u32 old = vcpu().alias_listed[linear_page]) {
+            const u32 next = vcpu().alias_next[linear_page], prev = vcpu().alias_prev[linear_page];
+            if (prev) vcpu().alias_next[prev - 1] = next;
+            else vcpu().alias_head[old - 1] = next;
+            if (next) vcpu().alias_prev[next - 1] = prev;
         }
-        const u32 head = g_context_set.alias_head[mapped_physical_page];
-        g_context_set.alias_next[linear_page] = head;
-        g_context_set.alias_prev[linear_page] = 0;
-        if (head) g_context_set.alias_prev[head - 1] = linear_page + 1;
-        g_context_set.alias_head[mapped_physical_page] = linear_page + 1;
-        g_context_set.alias_listed[linear_page] = mapped_physical_page + 1;
+        const u32 head = vcpu().alias_head[mapped_physical_page];
+        vcpu().alias_next[linear_page] = head;
+        vcpu().alias_prev[linear_page] = 0;
+        if (head) vcpu().alias_prev[head - 1] = linear_page + 1;
+        vcpu().alias_head[mapped_physical_page] = linear_page + 1;
+        vcpu().alias_listed[linear_page] = mapped_physical_page + 1;
     }
 #if defined(PC_MEMORY_TIMING)
     g_counters.pressure_new_live_maps +=
-        !(g_context_set.mapping_flags[linear_page] & (ALL_VIEWS | write_probe_alias));
+        !(vcpu().mapping_flags[linear_page] & (ALL_VIEWS | write_probe_alias));
 #endif
     if ((alias & (WRITE_VIEWS | write_probe_alias)) &&
         mapped_physical_page < g_context_set.write_alias_possible.size())
         g_context_set.write_alias_possible[mapped_physical_page] = 1;
     if (alias == write_probe_alias)
-        g_context_set.mapping_flags[linear_page] = static_cast<u8>(
-            (g_context_set.mapping_flags[linear_page] & ~replaced) | write_probe_alias);
+        vcpu().mapping_flags[linear_page] = static_cast<u8>(
+            (vcpu().mapping_flags[linear_page] & ~replaced) | write_probe_alias);
     else if (alias & WRITE_VIEWS)
-        g_context_set.mapping_flags[linear_page] = static_cast<u8>(
-            (g_context_set.mapping_flags[linear_page] & ~write_probe_alias) | alias);
-    else g_context_set.mapping_flags[linear_page] |= alias;
-    __atomic_store_n(&g_context_set.physical_page[linear_page], mapped_physical_page + 1,
+        vcpu().mapping_flags[linear_page] = static_cast<u8>(
+            (vcpu().mapping_flags[linear_page] & ~write_probe_alias) | alias);
+    else vcpu().mapping_flags[linear_page] |= alias;
+    __atomic_store_n(&vcpu().physical_page[linear_page], mapped_physical_page + 1,
                      __ATOMIC_RELEASE);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
     policy_page_published(linear_page, mapped_physical_page, alias);
@@ -378,7 +378,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
 
 
 bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
-    if (!g_context_set.window_pool || !g_backing.ram) return false;
+    if (!vcpu().window_pool || !g_backing.ram) return false;
     if (!count || count > LINEAR_PAGES || (linear & 0xFFFu) || (physical & 0xFFFu))
         return false;
     const bool lfb = physical >= g_backing.machine->lfb_base &&
@@ -408,7 +408,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     } else {
         const i32 protection = PROT_READ | (write ? PROT_WRITE : 0);
         const auto takes_stores = [&](u32 n) {
-            return !write && (g_context_set.mapping_flags[(linear >> 12) + n] & WRITE_VIEWS) != 0;
+            return !write && (vcpu().mapping_flags[(linear >> 12) + n] & WRITE_VIEWS) != 0;
         };
         for (u32 n = 0; n < count;) {
             const bool keep = takes_stores(n);
@@ -416,11 +416,11 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
             while (n + run < count && takes_stores(n + run) == keep) ++run;
             const u64 at = static_cast<u64>(n) << 12;
             if (!keep) {
-                if (map_memory(g_context_set.window_pool + linear + at, static_cast<size_t>(run) << 12, protection,
+                if (map_memory(vcpu().window_pool + linear + at, static_cast<size_t>(run) << 12, protection,
                                MAP_FIXED | MAP_SHARED, g_backing.ram_fd, offset + at) == MAP_FAILED) {
                     for (u32 back = 0; back < n; back++)
-                        if (!(g_context_set.mapping_flags[(linear >> 12) + back] & ALL_VIEWS))
-                            revoke(g_context_set.window_pool + linear + (static_cast<u64>(back) << 12), 4096);
+                        if (!(vcpu().mapping_flags[(linear >> 12) + back] & ALL_VIEWS))
+                            revoke(vcpu().window_pool + linear + (static_cast<u64>(back) << 12), 4096);
                     return false;
                 }
                 g_counters.map_calls++;
@@ -447,4 +447,4 @@ bool map_page(u32 linear, u32 physical, bool write) {
     return map_pages(linear & ~0xFFFu, physical & ~0xFFFu, 1, write);
 }
 
-u8 *mapping_flags() { return g_context_set.mapping_flags; }
+u8 *mapping_flags() { return vcpu().mapping_flags; }

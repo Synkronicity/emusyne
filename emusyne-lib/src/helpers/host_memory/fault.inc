@@ -19,19 +19,19 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
     }
     if (const i32 kind = policy_classify_resident(address, linear, write, error, resident, pc, gprs); kind >= 0)
         return kind;
-    if (g_backing.machine && g_geometry.window_leading_guard && address >= g_context_set.window_pool - g_geometry.window_leading_guard &&
-       address < g_context_set.window_pool) {
+    if (g_backing.machine && g_geometry.window_leading_guard && address >= vcpu().window_pool - g_geometry.window_leading_guard &&
+       address < vcpu().window_pool) {
         linear = UINT32_MAX; write = false;
         return 3;
     }
-    if (!g_backing.machine || address < g_context_set.window_pool ||
-        address >= g_context_set.window_pool + g_geometry.window_pool_bytes)
+    if (!g_backing.machine || address < vcpu().window_pool ||
+        address >= vcpu().window_pool + g_geometry.window_pool_bytes)
         return false;
     if (const i32 kind = policy_classify_view(address, linear, write, error); kind >= 0) return kind;
-    const u32 view = static_cast<u32>((address - g_context_set.window_pool) / g_geometry.window_span);
+    const u32 view = static_cast<u32>((address - vcpu().window_pool) / g_geometry.window_span);
     if (error == ~0ull) return false;
     write = (error & 2) != 0;
-    u8 *window = g_context_set.window_pool + view * g_geometry.window_span;
+    u8 *window = vcpu().window_pool + view * g_geometry.window_span;
     const u64 offset = static_cast<u64>(address - window);
     if (offset >= g_geometry.window_bytes) {
         linear = UINT32_MAX;

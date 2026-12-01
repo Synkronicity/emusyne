@@ -83,6 +83,11 @@ static constexpr u32 KEY_BANK_SHIFT = LINEAR_BITS - 12;
 #define LAYER_TEST_SLOT_SHIFT 3
 #endif
 static constexpr u32 SLOT_SHIFT = LAYER_TEST_SLOT_SHIFT;
+// One vCPU by default; built again with four, as a guest with several hardware threads binds it.
+#ifndef LAYER_TEST_VCPUS
+#define LAYER_TEST_VCPUS 1
+#endif
+static constexpr u32 VCPUS = LAYER_TEST_VCPUS;
 using publication_offset = u16;
 static constexpr u32 HOST_DISPATCH_JIT_BANKS = 4;
 static constexpr u8 HOST_DISPATCH_SLOW_BANK = 4;
@@ -257,20 +262,20 @@ static int run() {
         std::fprintf(stderr, "host-memory layer: setup failed\n");
         return 1;
     }
-    CHECK(ram && ram[0] == 0x5a && read == g_context_set.window_pool && write == read);
-    CHECK(physical == g_context_set.physical_page && g_policy.setups == 1);
+    CHECK(ram && ram[0] == 0x5a && read == vcpu().window_pool && write == read);
+    CHECK(physical == vcpu().physical_page && g_policy.setups == 1);
     CHECK(g_policy.tokens_published == 1 && g_policy.token == 1 && g_policy.slow == g_dispatch.slow_aperture);
     CHECK(install_mapping_backend(fake_backend()));
 
     // Contexts by key: each its own pool, arrays, aperture and token; activation publishes them.
-    window_context *const initial = g_context_set.current;
+    window_context *const initial = vcpu().current;
     window_context *const a = allocate_context(0x1000);
     window_context *const b = allocate_context(0x1000 | (1ull << 48));
     CHECK(a && b && a != b && a->pool != b->pool && a->dispatch && a->dispatch != b->dispatch);
     CHECK(a->key == 0x1000 && a->token != b->token && g_context_set.all.size() == 3);
     activate_context(a);
-    CHECK(g_context_set.current == a && g_context_set.window_pool == a->pool &&
-          g_context_set.physical_page == a->physical_page && g_policy.activations == 1);
+    CHECK(vcpu().current == a && vcpu().window_pool == a->pool &&
+          vcpu().physical_page == a->physical_page && g_policy.activations == 1);
     CHECK(g_policy.key == 0x1000 && g_policy.token == a->token && g_policy.dispatch == a->dispatch);
 
     // Map and revoke: a read view, then a write view, then INVLPG.
@@ -402,12 +407,31 @@ static int run() {
     CHECK(!b->mapping_flags[0xA00] && !b->mapped_linear_pages && b->token != token && g_policy.contexts_dropped == dropped + 1);
     CHECK(g_policy.token == b->token);
 
+    // Several vCPUs: each its own current context and mirrors; a context is shared by key.
+    if constexpr (VCPUS > 1) {
+        activate_context(a);
+        bind_vcpu(1);
+        CHECK(vcpu().current == nullptr && vcpu().physical_page == nullptr);
+        activate_context(b);
+        CHECK(vcpu().current == b && vcpu().window_pool == b->pool && vcpu().physical_page == b->physical_page &&
+              vcpu().mapping_flags == b->mapping_flags);
+        bind_vcpu(2);
+        activate_context(a);
+        CHECK(vcpu().current == a && vcpu().mapping_flags == a->mapping_flags);
+        bind_vcpu(0);
+        CHECK(vcpu().current == a && vcpu().window_pool == a->pool && vcpu().physical_page == a->physical_page);
+        bind_vcpu(1);
+        CHECK(vcpu().current == b);
+        bind_vcpu(0);
+    }
+
     (void)initial;
     teardown();
     CHECK(!g_backing.machine && g_policy.teardowns == 1 && g_policy.token == 0);
     if (g_failures) return 1;
-    std::printf("host-memory layer (slot shift %u): contexts, windows, aliases, code pages, publications, alias pages, generations, "
-                "the slow aperture, faults and the write log as expected, with a fake guest and backend\n", SLOT_SHIFT);
+    std::printf("host-memory layer (slot shift %u, %u vCPU%s): contexts, windows, aliases, code pages, publications, alias pages, "
+                "generations, the slow aperture, faults and the write log as expected, with a fake guest and backend\n",
+                SLOT_SHIFT, VCPUS, VCPUS == 1 ? "" : "s");
     return 0;
 }
 
