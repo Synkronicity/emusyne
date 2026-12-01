@@ -134,8 +134,6 @@ void core<V>::native_service_compilation() {
                 entry.req = next->required_mask;
                 entry.entry = next->entry;
             };
-            if (st->lcache)
-                for (u32 n = 0; n < st->lc_entries; ++n) replace_entry(st->lcache[n]);
             if (st->slcache)
                 for (u32 n = 0; n < st->sl_entries; ++n) {
                     auto &entry = st->slcache[n];

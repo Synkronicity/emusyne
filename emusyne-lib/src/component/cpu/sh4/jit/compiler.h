@@ -115,15 +115,10 @@ struct sh4_mir {
 
     static bool supported(u16 op, u8 slice);
 
-#ifndef SH4_EPI_SHARE
-#define SH4_EPI_SHARE 1
-#endif
 
     void *build_driver(const sh4_mir_layout &layout, const sh4_mir_dispatch &dispatch);
 
-#if SH4_EPI_SHARE
     void *build_epi_handler(const sh4_mir_layout &layout, const sh4_mir_dispatch &dispatch);
-#endif
 
     static void scan_regs(u16 op, bool *regs_read, bool *regs_written) {
         u32 n = (op >> 8) & 0xF, m = (op >> 4) & 0xF;
@@ -1252,7 +1247,7 @@ struct sh4_mir {
             SH4_STAT(&g_refine.rgn_external);
             const i32 edge_index = (n_ext_targets > 0 && ext_targets[0] == va) ? 0 : (n_ext_targets > 1 && ext_targets[1] == va) ? 1 : -1;
             if (edge_index >= 0 && hardlink && link && link->edge_slot) {
-                if (SH4_EPI_SHARE == 2 || (SH4_EPI_SHARE >= 1 && mmu)) emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(epi_native)));
+                if (mmu) emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(epi_native)));
                 else {
                     deadline();
                     if (mmu && !link->fd_omit) {
@@ -1677,7 +1672,7 @@ struct sh4_mir {
                 if (!same) kind = 0;
             }
             if (kind && taken_pc != link->start_pc && (kind == 1 || not_taken_pc != link->start_pc)) {
-                if (SH4_EPI_SHARE == 2 || (SH4_EPI_SHARE >= 1 && mmu)) {
+                if (mmu) {
                     emit2(MIR_MOV, reg_op(gnext), int_op(reinterpret_cast<i64>(epi_native)));
                 } else {
                 MIR_label_t Lno_link = MIR_new_label(ctx);

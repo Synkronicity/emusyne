@@ -92,11 +92,7 @@ inline void core::run_cycles_cached_as(i32) {
         hl_prev = block;
 #endif
         u8 slice = static_cast<u8>((regs.FPSCR.SZ << 1) | regs.FPSCR.PR);
-#if SH4_SMC_FLUSH_ONLY
         if (!block->valid || (block->sens && block->slice != slice) || !verify_gen(block, off)) {
-#else
-        if (!block->valid || (block->sens && block->slice != slice) || block_smc_dirty(block, off)) {
-#endif
             if (block->valid && block->slice == slice) dbg_recompiles++;
             dbg_compiles++;
             build_block(block, off, slice);

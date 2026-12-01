@@ -170,11 +170,7 @@ namespace SH4 {
         if (!target->valid || target->jit_state != 1 || !target->native_fi || target->jit_va != va) return nullptr;
         if (target->sens) return nullptr;
         if (target->has_fpu && regs.SR.FD) return nullptr; // Instruction-precise FPU-disable exceptions.
-#if SH4_SMC_FLUSH_ONLY
         if (!verify_gen(target, target->start_off)) return nullptr;
-#else
-        if (block_store.stale(target)) return nullptr;
-#endif
         return target;
     }
 
@@ -339,11 +335,7 @@ namespace SH4 {
     }
 
     inline void core::dma_wrote_code(u32 off, u32 len) {
-#if SH4_SMC_FLUSH_ONLY
         invalidate_code_range(off, len);
-#else
-        block_store.mark_dirty_range(off, len);
-#endif
     }
 
     inline void core::note_fastmem_fault() {
@@ -387,11 +379,7 @@ namespace SH4 {
             prev_block->link_asid = static_cast<u8>(regs.PTEH.asid);
         }
         if (!block->valid || (block->sens && block->slice != slice)
-#if SH4_SMC_FLUSH_ONLY
             || !verify_gen(block, off)
-#else
-            || block_smc_dirty(block, off)
-#endif
            ) {
             build_block(block, off, slice);
             block->native = nullptr;
@@ -414,22 +402,14 @@ namespace SH4 {
         if (sh4_block_t *prev_block = cur_block) {
             sh4_block_t *candidate = prev_block->link_next;
             if (candidate && candidate->start_off == off && candidate->valid && (!candidate->sens || candidate->slice == slice)
-#if SH4_SMC_FLUSH_ONLY
                 && candidate->verified_gen == ici_gen
-#else
-                && !block_store.stale(candidate)
-#endif
                ) {
                 cur_block = candidate;
                 return candidate;
             }
             candidate = prev_block->link_alt;
             if (candidate && candidate->start_off == off && candidate->valid && (!candidate->sens || candidate->slice == slice)
-#if SH4_SMC_FLUSH_ONLY
                 && candidate->verified_gen == ici_gen
-#else
-                && !block_store.stale(candidate)
-#endif
                ) {
                 cur_block = candidate;
                 return candidate;

@@ -329,9 +329,7 @@ void core::onchip_write(u32 addr, u8 sz, u64 val, bool *success) {
         case 0xFF000014: { regs.CCN_BASRA = val; return; }
         case 0xFF000018: { regs.CCN_BASRB = val; return; }
         case 0xFF00001C: {
-#if SH4_SMC_FLUSH_ONLY
             if (val & 0x800u) ic_invalidate_blocks();
-#endif
             regs.CCR.u = val & 0x000089AF;
             return;
         }
