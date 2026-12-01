@@ -1,32 +1,32 @@
 static bool invalidate_host_dispatch_bank_page(u8 bank, u32 physical_page) {
-    if (!g_host_dispatch || bank >= HOST_DISPATCH_BACKING_BANKS ||
+    if (!g_dispatch.enabled || bank >= HOST_DISPATCH_BACKING_BANKS ||
         physical_page >= dispatch_ram_pages())
         return false;
     const u8 bank_bit = static_cast<u8>(1u << bank);
-    if (physical_page >= g_dispatch_live_banks.size() ||
-        !(g_dispatch_live_banks[physical_page] & bank_bit))
+    if (physical_page >= g_dispatch.live_banks.size() ||
+        !(g_dispatch.live_banks[physical_page] & bank_bit))
         return false;
     void *fallback = load_dispatch_fallback(bank);
     if (!fallback) return false;
     const u32 index = dispatch_page_index(bank, physical_page);
-    if (g_dispatch_page_generation[index] != g_dispatch_generation)
+    if (g_dispatch.page_generation[index] != g_dispatch.generation)
         return false;
-    auto found = g_dispatch_published_slots.find(index);
-    if (found == g_dispatch_published_slots.end() || found->second.empty()) {
-        g_dispatch_live_banks[physical_page] &= static_cast<u8>(~bank_bit);
+    auto found = g_dispatch.published_slots.find(index);
+    if (found == g_dispatch.published_slots.end() || found->second.empty()) {
+        g_dispatch.live_banks[physical_page] &= static_cast<u8>(~bank_bit);
         return false;
     }
     auto **page = reinterpret_cast<void **>(
-        g_dispatch_physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
+        g_dispatch.physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
     for (const dispatch_publication &slot : found->second)
         __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
     found->second.clear();
-    g_dispatch_live_banks[physical_page] &= static_cast<u8>(~bank_bit);
+    g_dispatch.live_banks[physical_page] &= static_cast<u8>(~bank_bit);
     return true;
 }
 
 static bool invalidate_host_dispatch_aliases(u8 bank, u32 physical_page) {
-    if (!g_dispatch_alias_live_pages[physical_page]) return false;
+    if (!g_dispatch.alias_live_pages[physical_page]) return false;
     void *const fallback = load_dispatch_fallback(bank);
     if (!fallback) return false;
     bool any = false;
@@ -50,9 +50,9 @@ static bool invalidate_host_dispatch_aliases(u8 bank, u32 physical_page) {
 }
 
 static void drop_parked_page(u32 physical_page) {
-    if (g_dispatch_parked.empty()) return;
+    if (g_dispatch.parked.empty()) return;
     for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++)
-        g_dispatch_parked.erase(dispatch_page_index(bank, physical_page));
+        g_dispatch.parked.erase(dispatch_page_index(bank, physical_page));
 }
 
 static void add_parked_pending(dispatch_parked_page &parked, u32 structure_page) {
@@ -63,20 +63,20 @@ static void add_parked_pending(dispatch_parked_page &parked, u32 structure_page)
 
 static void park_host_dispatch_bank_page(u8 bank, u32 physical_page, u32 structure_page) {
     const u32 index = dispatch_page_index(bank, physical_page);
-    auto parked_it = g_dispatch_parked.find(index);
-    if (parked_it != g_dispatch_parked.end() &&
-        parked_it->second.generation != g_dispatch_generation) {
-        g_dispatch_parked.erase(parked_it);
-        parked_it = g_dispatch_parked.end();
+    auto parked_it = g_dispatch.parked.find(index);
+    if (parked_it != g_dispatch.parked.end() &&
+        parked_it->second.generation != g_dispatch.generation) {
+        g_dispatch.parked.erase(parked_it);
+        parked_it = g_dispatch.parked.end();
     }
     const u8 bank_bit = static_cast<u8>(1u << bank);
-    const bool live = physical_page < g_dispatch_live_banks.size() &&
-        (g_dispatch_live_banks[physical_page] & bank_bit) &&
-        g_dispatch_page_generation[index] == g_dispatch_generation;
-    auto found = live ? g_dispatch_published_slots.find(index) : g_dispatch_published_slots.end();
-    if (found == g_dispatch_published_slots.end() || found->second.empty()) {
-        if (live) g_dispatch_live_banks[physical_page] &= static_cast<u8>(~bank_bit);
-        if (parked_it != g_dispatch_parked.end()) add_parked_pending(parked_it->second, structure_page);
+    const bool live = physical_page < g_dispatch.live_banks.size() &&
+        (g_dispatch.live_banks[physical_page] & bank_bit) &&
+        g_dispatch.page_generation[index] == g_dispatch.generation;
+    auto found = live ? g_dispatch.published_slots.find(index) : g_dispatch.published_slots.end();
+    if (found == g_dispatch.published_slots.end() || found->second.empty()) {
+        if (live) g_dispatch.live_banks[physical_page] &= static_cast<u8>(~bank_bit);
+        if (parked_it != g_dispatch.parked.end()) add_parked_pending(parked_it->second, structure_page);
         return;
     }
     void *fallback = load_dispatch_fallback(bank);
@@ -84,72 +84,72 @@ static void park_host_dispatch_bank_page(u8 bank, u32 physical_page, u32 structu
         (void)invalidate_host_dispatch_bank_page(bank, physical_page);
         return;
     }
-    if (parked_it == g_dispatch_parked.end()) {
-        parked_it = g_dispatch_parked.emplace(index, dispatch_parked_page{}).first;
-        parked_it->second.generation = g_dispatch_generation;
-        parked_it->second.binding = g_dispatch_linear_binding[index];
+    if (parked_it == g_dispatch.parked.end()) {
+        parked_it = g_dispatch.parked.emplace(index, dispatch_parked_page{}).first;
+        parked_it->second.generation = g_dispatch.generation;
+        parked_it->second.binding = g_dispatch.linear_binding[index];
     }
     auto &parked = parked_it->second;
     auto **page = reinterpret_cast<void **>(
-        g_dispatch_physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
+        g_dispatch.physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
     for (dispatch_publication &slot : found->second) {
         __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
         parked.records.push_back(std::move(slot));
     }
     found->second.clear();
-    g_dispatch_live_banks[physical_page] &= static_cast<u8>(~bank_bit);
+    g_dispatch.live_banks[physical_page] &= static_cast<u8>(~bank_bit);
     add_parked_pending(parked, structure_page);
 }
 
 static void host_dispatch_park_fetch_a(u32 physical_page, u32 structure_page) {
-    if (!g_host_dispatch || physical_page >= dispatch_ram_pages())
+    if (!g_dispatch.enabled || physical_page >= dispatch_ram_pages())
         return;
     const auto slot_on_page = [physical_page](void **slot) {
         for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++) {
-            const auto *page = g_dispatch_physical +
+            const auto *page = g_dispatch.physical +
                 static_cast<u64>(dispatch_page_index(bank, physical_page)) * HOST_DISPATCH_GUEST_PAGE_BYTES;
             const auto *at = reinterpret_cast<const u8 *>(slot);
             if (at >= page && at < page + HOST_DISPATCH_GUEST_PAGE_BYTES) return true;
         }
         return false;
     };
-    if (auto found = g_suffix_physical.find(physical_page); found != g_suffix_physical.end())
+    if (auto found = g_dispatch.suffix_physical.find(physical_page); found != g_dispatch.suffix_physical.end())
         for (auto *dependency : found->second)
             if (!slot_on_page(dependency->slot)) dependency->invalidate();
     for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++) {
         (void)invalidate_host_dispatch_aliases(bank, physical_page);
         park_host_dispatch_bank_page(bank, physical_page, structure_page);
     }
-    if (physical_page < g_dispatch_code_write_quarantine.size())
-        g_dispatch_code_write_quarantine[physical_page] = 0;
+    if (physical_page < g_dispatch.code_write_quarantine.size())
+        g_dispatch.code_write_quarantine[physical_page] = 0;
     g_dispatch_invalidates++;
     g_dispatch_explicit_invalidates++;
     g_dispatch_fetch_a_parks++;
 }
 
 static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page) {
-    if (g_dispatch_parked.empty() || !g_host_dispatch || physical_page >= dispatch_ram_pages())
+    if (g_dispatch.parked.empty() || !g_dispatch.enabled || physical_page >= dispatch_ram_pages())
         return;
     for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++) {
         const u32 index = dispatch_page_index(bank, physical_page);
-        auto it = g_dispatch_parked.find(index);
-        if (it == g_dispatch_parked.end()) continue;
+        auto it = g_dispatch.parked.find(index);
+        if (it == g_dispatch.parked.end()) continue;
         dispatch_parked_page &parked = it->second;
         parked.pending.erase(std::remove(parked.pending.begin(), parked.pending.end(),
                                          structure_page),
                              parked.pending.end());
         if (!parked.pending.empty()) continue;
-        if (parked.generation != g_dispatch_generation ||
-            g_dispatch_page_generation[index] != g_dispatch_generation ||
-            g_dispatch_linear_binding[index] != parked.binding ||
-            (physical_page < g_dispatch_code_write_quarantine.size() &&
-             g_dispatch_code_write_quarantine[physical_page])) {
-            g_dispatch_parked.erase(it);
+        if (parked.generation != g_dispatch.generation ||
+            g_dispatch.page_generation[index] != g_dispatch.generation ||
+            g_dispatch.linear_binding[index] != parked.binding ||
+            (physical_page < g_dispatch.code_write_quarantine.size() &&
+             g_dispatch.code_write_quarantine[physical_page])) {
+            g_dispatch.parked.erase(it);
             continue;
         }
         auto **page = reinterpret_cast<void **>(
-            g_dispatch_physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
-        auto &published = g_dispatch_published_slots[index];
+            g_dispatch.physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
+        auto &published = g_dispatch.published_slots[index];
         std::bitset<4096> taken;
         for (const dispatch_publication &current : published) taken.set(current.offset & 0xFFFu);
         for (auto record = parked.records.rbegin(); record != parked.records.rend(); ++record) {
@@ -163,17 +163,17 @@ static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page) 
             g_dispatch_fetch_a_unparks++;
         }
         if (!published.empty())
-            g_dispatch_live_banks[physical_page] |= static_cast<u8>(1u << bank);
-        g_dispatch_parked.erase(it);
+            g_dispatch.live_banks[physical_page] |= static_cast<u8>(1u << bank);
+        g_dispatch.parked.erase(it);
     }
 }
 
 void host_dispatch_invalidate(u32 physical_page) {
-    if (!g_host_dispatch || physical_page >= dispatch_ram_pages())
+    if (!g_dispatch.enabled || physical_page >= dispatch_ram_pages())
         return;
     drop_parked_page(physical_page);
     bool any = false;
-    if (auto found = g_suffix_physical.find(physical_page); found != g_suffix_physical.end()) {
+    if (auto found = g_dispatch.suffix_physical.find(physical_page); found != g_dispatch.suffix_physical.end()) {
         for (auto *dependency : found->second) dependency->invalidate();
         any = !found->second.empty();
     }
@@ -181,8 +181,8 @@ void host_dispatch_invalidate(u32 physical_page) {
         any |= invalidate_host_dispatch_bank_page(bank, physical_page);
         any |= invalidate_host_dispatch_aliases(bank, physical_page);
     }
-    if (physical_page < g_dispatch_code_write_quarantine.size())
-        g_dispatch_code_write_quarantine[physical_page] = 0;
+    if (physical_page < g_dispatch.code_write_quarantine.size())
+        g_dispatch.code_write_quarantine[physical_page] = 0;
     if (any) {
         g_dispatch_invalidates++;
         g_dispatch_explicit_invalidates++;
@@ -191,7 +191,7 @@ void host_dispatch_invalidate(u32 physical_page) {
 
 void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
     const u32 physical_page = physical >> 12;
-    if (!g_host_dispatch || physical_page >= dispatch_ram_pages() ||
+    if (!g_dispatch.enabled || physical_page >= dispatch_ram_pages() ||
         phase > X86::HOST_DISPATCH_CODE_WRITE_REARM)
         return;
     drop_parked_page(physical_page);
@@ -200,18 +200,18 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
     const bool cancel = phase == X86::HOST_DISPATCH_CODE_WRITE_CANCEL;
     const bool rearm = phase == X86::HOST_DISPATCH_CODE_WRITE_REARM;
     const bool was_quarantined =
-        physical_page < g_dispatch_code_write_quarantine.size() &&
-        g_dispatch_code_write_quarantine[physical_page] != 0;
-    if (begin && physical_page < g_dispatch_code_write_quarantine.size())
-        g_dispatch_code_write_quarantine[physical_page] = 1;
+        physical_page < g_dispatch.code_write_quarantine.size() &&
+        g_dispatch.code_write_quarantine[physical_page] != 0;
+    if (begin && physical_page < g_dispatch.code_write_quarantine.size())
+        g_dispatch.code_write_quarantine[physical_page] = 1;
 
-    if (physical_page < g_dispatch_live_banks.size() &&
-        physical_page < g_dispatch_alias_live_pages.size() &&
-        physical_page < g_dispatch_code_write_quarantine.size() &&
-        !g_dispatch_live_banks[physical_page] &&
-        !g_dispatch_alias_live_pages[physical_page] &&
-        g_suffix_physical.find(physical_page) == g_suffix_physical.end()) {
-        if (!begin) g_dispatch_code_write_quarantine[physical_page] = 0;
+    if (physical_page < g_dispatch.live_banks.size() &&
+        physical_page < g_dispatch.alias_live_pages.size() &&
+        physical_page < g_dispatch.code_write_quarantine.size() &&
+        !g_dispatch.live_banks[physical_page] &&
+        !g_dispatch.alias_live_pages[physical_page] &&
+        g_dispatch.suffix_physical.find(physical_page) == g_dispatch.suffix_physical.end()) {
+        if (!begin) g_dispatch.code_write_quarantine[physical_page] = 0;
         return;
     }
 
@@ -221,7 +221,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
         : 0x1000u;
     bool any = false;
     if (!cancel && !rearm) {
-        if (auto found = g_suffix_physical.find(physical_page); found != g_suffix_physical.end())
+        if (auto found = g_dispatch.suffix_physical.find(physical_page); found != g_dispatch.suffix_physical.end())
             for (auto *dependency : found->second)
                 if (begin || was_quarantined || !size ||
                     (write_begin < dependency->end && dependency->begin < write_end)) {
@@ -301,24 +301,24 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
     };
     for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++) {
         const u8 bank_bit = static_cast<u8>(1u << bank);
-        if (physical_page >= g_dispatch_live_banks.size() ||
-            !(g_dispatch_live_banks[physical_page] & bank_bit))
+        if (physical_page >= g_dispatch.live_banks.size() ||
+            !(g_dispatch.live_banks[physical_page] & bank_bit))
             continue;
         void *fallback = load_dispatch_fallback(bank);
         if (!fallback) continue;
         const u32 index = dispatch_page_index(bank, physical_page);
-        if (g_dispatch_page_generation[index] != g_dispatch_generation) continue;
-        auto found = g_dispatch_published_slots.find(index);
-        if (found == g_dispatch_published_slots.end() || found->second.empty()) continue;
+        if (g_dispatch.page_generation[index] != g_dispatch.generation) continue;
+        auto found = g_dispatch.published_slots.find(index);
+        if (found == g_dispatch.published_slots.end() || found->second.empty()) continue;
         auto **page = reinterpret_cast<void **>(
-            g_dispatch_physical + static_cast<u64>(index) *
+            g_dispatch.physical + static_cast<u64>(index) *
                                       HOST_DISPATCH_GUEST_PAGE_BYTES);
         auto &slots = found->second;
         any |= transition(slots, page, fallback);
         if (slots.empty())
-            g_dispatch_live_banks[physical_page] &= static_cast<u8>(~bank_bit);
+            g_dispatch.live_banks[physical_page] &= static_cast<u8>(~bank_bit);
     }
-    if (g_dispatch_alias_live_pages[physical_page]) {
+    if (g_dispatch.alias_live_pages[physical_page]) {
         for (window_context *context : g_context_set.all) {
             if (!context || !context->dispatch) continue;
             for (auto &[key, alias] : context->dispatch_alias_pages) {
@@ -334,14 +334,14 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
                         HOST_DISPATCH_GUEST_PAGE_BYTES);
                 any |= transition(alias.published, page, fallback);
                 if (alias.published.empty()) {
-                    assert(g_dispatch_alias_live_pages[physical_page]);
-                    --g_dispatch_alias_live_pages[physical_page];
+                    assert(g_dispatch.alias_live_pages[physical_page]);
+                    --g_dispatch.alias_live_pages[physical_page];
                 }
             }
         }
     }
-    if (!begin && physical_page < g_dispatch_code_write_quarantine.size())
-        g_dispatch_code_write_quarantine[physical_page] = 0;
+    if (!begin && physical_page < g_dispatch.code_write_quarantine.size())
+        g_dispatch.code_write_quarantine[physical_page] = 0;
     if (any) {
         g_dispatch_invalidates++;
         g_dispatch_code_invalidates[phase & 3u]++;
@@ -349,24 +349,24 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
 }
 
 bool host_dispatch_invalidate_bank(u8 bank) {
-    if (!g_host_dispatch || bank >= HOST_DISPATCH_BACKING_BANKS ||
+    if (!g_dispatch.enabled || bank >= HOST_DISPATCH_BACKING_BANKS ||
         !load_dispatch_fallback(bank))
         return false;
-    for (auto it = g_dispatch_parked.begin(); it != g_dispatch_parked.end();)
-        it = it->first / dispatch_ram_pages() == bank ? g_dispatch_parked.erase(it) : std::next(it);
+    for (auto it = g_dispatch.parked.begin(); it != g_dispatch.parked.end();)
+        it = it->first / dispatch_ram_pages() == bank ? g_dispatch.parked.erase(it) : std::next(it);
     u64 pages = 0;
     u64 slots = 0;
     const u8 bank_bit = static_cast<u8>(1u << bank);
     bool complete = true;
-    for (u32 physical_page = 0; physical_page < g_dispatch_live_banks.size();
+    for (u32 physical_page = 0; physical_page < g_dispatch.live_banks.size();
          physical_page++) {
-        if (!(g_dispatch_live_banks[physical_page] & bank_bit)) continue;
+        if (!(g_dispatch.live_banks[physical_page] & bank_bit)) continue;
         const u32 index = dispatch_page_index(bank, physical_page);
-        if (auto found = g_dispatch_published_slots.find(index);
-            found != g_dispatch_published_slots.end())
+        if (auto found = g_dispatch.published_slots.find(index);
+            found != g_dispatch.published_slots.end())
             slots += found->second.size();
         if (invalidate_host_dispatch_bank_page(bank, physical_page)) pages++;
-        if (g_dispatch_live_banks[physical_page] & bank_bit) complete = false;
+        if (g_dispatch.live_banks[physical_page] & bank_bit) complete = false;
     }
     for (window_context *context : g_context_set.all) {
         if (!context || !context->dispatch) continue;
@@ -395,7 +395,7 @@ bool host_dispatch_invalidate_bank(u8 bank) {
 }
 
 void host_dispatch_reset() {
-    if (!g_host_dispatch) return;
+    if (!g_dispatch.enabled) return;
     reset_host_dispatch_mappings();
 }
 
@@ -438,7 +438,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    const dispatch_source_span *sources, u32 source_count,
                                    X86::host_dispatch_validation_chain *validations) {
     if (bank >= HOST_DISPATCH_BACKING_BANKS) return nullptr;
-    if (!g_host_dispatch || !g_context_set.current || !g_context_set.current->dispatch || !entry ||
+    if (!g_dispatch.enabled || !g_context_set.current || !g_context_set.current->dispatch || !entry ||
         bank >= HOST_DISPATCH_BACKING_BANKS ||
         (physical >> 12) >= dispatch_ram_pages() ||
         (linear & 0xFFFu) != (physical & 0xFFFu) ||
@@ -458,7 +458,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         if (sources[n].linear_page != linear_page)
             record_dispatch_fetch_table(sources[n].linear_page);
     const u32 index = dispatch_page_index(bank, physical_page);
-    u32 &binding = g_dispatch_linear_binding[index];
+    u32 &binding = g_dispatch.linear_binding[index];
     if (binding == DISPATCH_UNBOUND) binding = linear_page;
     bool cross_page = false;
     for (u32 n = 0; n < source_count; ++n)
@@ -467,18 +467,18 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     const bool alias = binding != linear_page || cross_page ||
         g_context_set.current->dispatch_alias_pages.contains(dispatch_linear_key(bank, linear_page));
     auto **physical_slots = reinterpret_cast<void **>(
-        g_dispatch_physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
+        g_dispatch.physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
     void *published_fallback = load_dispatch_fallback(bank);
     if (!published_fallback) return nullptr;
-    if (!alias && g_dispatch_page_generation[index] != g_dispatch_generation) {
+    if (!alias && g_dispatch.page_generation[index] != g_dispatch.generation) {
         if (!commit_dispatch_page(index)) return nullptr;
         for (u32 n = 0; n < 4096; n++) physical_slots[n] = published_fallback;
-        g_dispatch_page_generation[index] = g_dispatch_generation;
-        if (auto found = g_dispatch_published_slots.find(index);
-            found != g_dispatch_published_slots.end())
+        g_dispatch.page_generation[index] = g_dispatch.generation;
+        if (auto found = g_dispatch.published_slots.find(index);
+            found != g_dispatch.published_slots.end())
             found->second.clear();
-        if (physical_page < g_dispatch_live_banks.size())
-            g_dispatch_live_banks[physical_page] &=
+        if (physical_page < g_dispatch.live_banks.size())
+            g_dispatch.live_banks[physical_page] &=
                 static_cast<u8>(~(1u << bank));
     }
     const u32 map_key = dispatch_linear_key(bank, linear_page);
@@ -514,7 +514,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     } else if (mapped_page == g_context_set.current->dispatch_pages.end() ||
                mapped_page->second != physical_page ||
                alias_page != g_context_set.current->dispatch_alias_pages.end()) {
-        const u64 file_offset = g_dispatch_file_offset +
+        const u64 file_offset = g_dispatch.file_offset +
             static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES;
         void *mapped = map_memory(destination, HOST_DISPATCH_GUEST_PAGE_BYTES, PROT_READ,
                             MAP_FIXED | MAP_SHARED, g_backing.ram_fd, file_offset);
@@ -531,12 +531,12 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
 
     g_dispatch_publish_requests++;
     const u16 offset = static_cast<u16>(physical & 0xFFFu);
-    const bool quarantined = physical_page < g_dispatch_code_write_quarantine.size() &&
-                             g_dispatch_code_write_quarantine[physical_page] != 0;
+    const bool quarantined = physical_page < g_dispatch.code_write_quarantine.size() &&
+                             g_dispatch.code_write_quarantine[physical_page] != 0;
     if (!quarantined) {
         auto &published = alias
             ? alias_page->second.published
-            : g_dispatch_published_slots[index];
+            : g_dispatch.published_slots[index];
         auto slot = std::find_if(published.begin(), published.end(),
                                  [offset](const dispatch_publication &candidate) {
                                      return candidate.offset == offset;
@@ -587,25 +587,25 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                 for (auto *dependency = record.suffix.get(); dependency; dependency = dependency->next.get()) {
                     dependency->validation = validation;
                     dependency->proof = record.proof.get();
-                    proof.suffix_invalid |= g_dispatch_code_write_quarantine[dependency->physical] != 0;
+                    proof.suffix_invalid |= g_dispatch.code_write_quarantine[dependency->physical] != 0;
                 }
                 if (proof.suffix_invalid) entry = validation;
             }
             const bool first_alias_publication = alias && published.empty();
             if (slot == published.end()) published.push_back(record);
             else *slot = record;
-            if (first_alias_publication) ++g_dispatch_alias_live_pages[physical_page];
+            if (first_alias_publication) ++g_dispatch.alias_live_pages[physical_page];
             if (!alias)
-                g_dispatch_live_banks[physical_page] |= static_cast<u8>(1u << bank);
+                g_dispatch.live_banks[physical_page] |= static_cast<u8>(1u << bank);
         } else if (slot != published.end()) {
             *slot = published.back();
             published.pop_back();
             if (alias && published.empty()) {
-                assert(g_dispatch_alias_live_pages[physical_page]);
-                --g_dispatch_alias_live_pages[physical_page];
+                assert(g_dispatch.alias_live_pages[physical_page]);
+                --g_dispatch.alias_live_pages[physical_page];
             }
             if (!alias && published.empty())
-                g_dispatch_live_banks[physical_page] &=
+                g_dispatch.live_banks[physical_page] &=
                     static_cast<u8>(~(1u << bank));
         }
 

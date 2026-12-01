@@ -17,8 +17,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     }
     if ((ram_size & (host_page_size - 1)) || (machine.lfb_bytes & (host_page_size - 1)))
         return false;
-    g_host_dispatch = machine.host_dispatch;
-    g_dispatch_fallback_bytes = (4096 * HOST_DISPATCH_FALLBACK_PAGES + host_page_size - 1) &
+    g_dispatch.enabled = machine.host_dispatch;
+    g_dispatch.fallback_bytes = (4096 * HOST_DISPATCH_FALLBACK_PAGES + host_page_size - 1) &
                                 ~(static_cast<size_t>(host_page_size) - 1);
     g_backing.ram_bytes = ram_size;
     g_backing.lfb_bytes = machine.lfb_bytes;
@@ -33,14 +33,14 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 #if defined(EMUSYNE_X64_PARA)
     g_geometry.window_leading_guard = host_page_size;
 #endif
-    g_dispatch_file_offset = g_backing.ram_bytes + g_backing.lfb_bytes;
-    g_dispatch_bytes = static_cast<u64>(ram_size) * sizeof(void *);
-    g_dispatch_fallback_file_offset = g_dispatch_file_offset +
-        g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS;
+    g_dispatch.file_offset = g_backing.ram_bytes + g_backing.lfb_bytes;
+    g_dispatch.bytes = static_cast<u64>(ram_size) * sizeof(void *);
+    g_dispatch.fallback_file_offset = g_dispatch.file_offset +
+        g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS;
 
     const u64 backing_bytes = g_backing.ram_bytes + g_backing.lfb_bytes
-        + (g_host_dispatch ? g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS +
-                                 g_dispatch_fallback_bytes : 0)
+        + (g_dispatch.enabled ? g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS +
+                                 g_dispatch.fallback_bytes : 0)
         ;
 #if defined(_WIN32)
     const i32 fd = win32::create_backing(backing_bytes);
@@ -96,7 +96,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     void *dispatch_slow_aperture = nullptr;
     void *dispatch_physical = nullptr;
     void *dispatch_fallback_page = nullptr;
-    if (g_host_dispatch) {
+    if (g_dispatch.enabled) {
         dispatch_aperture = map_memory(nullptr, HOST_DISPATCH_TOTAL_BYTES, PROT_NONE,
                                  MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         dispatch_slow_aperture = map_memory(nullptr, HOST_DISPATCH_APERTURE_BYTES, PROT_NONE,
@@ -106,13 +106,13 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 #else
         constexpr i32 dispatch_physical_flags = MAP_SHARED;
 #endif
-        dispatch_physical = map_memory(nullptr, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS,
+        dispatch_physical = map_memory(nullptr, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS,
                                  PROT_READ | PROT_WRITE,
-                                 dispatch_physical_flags, fd, static_cast<u64>(g_dispatch_file_offset));
+                                 dispatch_physical_flags, fd, static_cast<u64>(g_dispatch.file_offset));
         dispatch_fallback_page = map_memory(nullptr,
-                                      g_dispatch_fallback_bytes,
+                                      g_dispatch.fallback_bytes,
                                       PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                                      static_cast<u64>(g_dispatch_fallback_file_offset));
+                                      static_cast<u64>(g_dispatch.fallback_file_offset));
         if (dispatch_aperture == MAP_FAILED ||
             dispatch_slow_aperture == MAP_FAILED ||
             dispatch_physical == MAP_FAILED ||
@@ -124,10 +124,10 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
                 unmap_memory(dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
             if (dispatch_physical && dispatch_physical != MAP_FAILED)
                 unmap_memory(dispatch_physical,
-                       g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
+                       g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS);
             if (dispatch_fallback_page && dispatch_fallback_page != MAP_FAILED)
                 unmap_memory(dispatch_fallback_page,
-                       g_dispatch_fallback_bytes);
+                       g_dispatch.fallback_bytes);
             release_window_pool(window_pool);
             if (lfb) unmap_memory(lfb, g_backing.lfb_bytes);
             unmap_memory(ram, g_backing.ram_bytes);
@@ -161,13 +161,13 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         free(pte_address);
         free(physical_page);
         release_window_pool(window_pool);
-        if (g_host_dispatch) {
+        if (g_dispatch.enabled) {
             unmap_memory(dispatch_aperture, HOST_DISPATCH_TOTAL_BYTES);
             unmap_memory(dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
             unmap_memory(dispatch_physical,
-                   g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
+                   g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS);
             unmap_memory(dispatch_fallback_page,
-                   g_dispatch_fallback_bytes);
+                   g_dispatch.fallback_bytes);
         }
         if (lfb) unmap_memory(lfb, g_backing.lfb_bytes);
         unmap_memory(ram, g_backing.ram_bytes);
@@ -225,28 +225,28 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_write_log.foreign_any.store(false);
     g_write_log.thread = 0;
 #endif
-    g_dispatch_physical = g_host_dispatch ? static_cast<u8 *>(dispatch_physical) : nullptr;
-    g_dispatch_fallback_page =
-        g_host_dispatch ? static_cast<u8 *>(dispatch_fallback_page) : nullptr;
-    g_dispatch_slow_aperture =
-        g_host_dispatch ? static_cast<u8 *>(dispatch_slow_aperture) : nullptr;
+    g_dispatch.physical = g_dispatch.enabled ? static_cast<u8 *>(dispatch_physical) : nullptr;
+    g_dispatch.fallback_page =
+        g_dispatch.enabled ? static_cast<u8 *>(dispatch_fallback_page) : nullptr;
+    g_dispatch.slow_aperture =
+        g_dispatch.enabled ? static_cast<u8 *>(dispatch_slow_aperture) : nullptr;
     for (u8 bank = 0; bank < HOST_DISPATCH_BANKS; bank++)
         store_dispatch_fallback(bank, nullptr);
-    g_dispatch_generation = 1;
-    g_dispatch_page_generation.assign((ram_size >> 12) * HOST_DISPATCH_BACKING_BANKS, 0);
+    g_dispatch.generation = 1;
+    g_dispatch.page_generation.assign((ram_size >> 12) * HOST_DISPATCH_BACKING_BANKS, 0);
 #if defined(_WIN32)
-    g_dispatch_chunk_committed.assign(
-        (g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS + DISPATCH_COMMIT_CHUNK - 1) /
+    g_dispatch.chunk_committed.assign(
+        (g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS + DISPATCH_COMMIT_CHUNK - 1) /
             DISPATCH_COMMIT_CHUNK, dispatch_chunk_reserved);
-    g_dispatch_commit_reported = false;
+    g_dispatch.commit_reported = false;
 #endif
-    g_dispatch_linear_binding.assign((ram_size >> 12) * HOST_DISPATCH_BACKING_BANKS,
+    g_dispatch.linear_binding.assign((ram_size >> 12) * HOST_DISPATCH_BACKING_BANKS,
                                      DISPATCH_UNBOUND);
-    g_dispatch_live_banks.assign(ram_size >> 12, 0u);
-    g_dispatch_alias_live_pages.assign(ram_size >> 12, 0u);
-    g_dispatch_code_write_quarantine.assign(ram_size >> 12, 0u);
-    g_dispatch_published_slots.clear();
-    g_dispatch_parked.clear();
+    g_dispatch.live_banks.assign(ram_size >> 12, 0u);
+    g_dispatch.alias_live_pages.assign(ram_size >> 12, 0u);
+    g_dispatch.code_write_quarantine.assign(ram_size >> 12, 0u);
+    g_dispatch.published_slots.clear();
+    g_dispatch.parked.clear();
     g_dispatch_fault_maps = g_dispatch_page_maps = 0;
     g_dispatch_publish_requests = 0;
     g_dispatch_publish_completions = 0;
@@ -267,7 +267,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     initial_context->read = g_context_set.read_window;
     initial_context->write = g_context_set.write_window;
     initial_context->dispatch =
-        g_host_dispatch ? static_cast<u8 *>(dispatch_aperture) : nullptr;
+        g_dispatch.enabled ? static_cast<u8 *>(dispatch_aperture) : nullptr;
     initial_context->physical_page = g_context_set.physical_page;
     initial_context->pte_address = g_context_set.pte_address;
     initial_context->mapped_linear_page = g_context_set.mapped_linear_page;
@@ -319,7 +319,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             static_cast<unsigned long long>(g_geometry.window_bytes >> 30),
             static_cast<f64>(g_backing.ram_bytes) / 1048576.0,
             static_cast<f64>(g_backing.lfb_bytes) / 1048576.0
-            , g_host_dispatch ? "on" : "off"
+            , g_dispatch.enabled ? "on" : "off"
             );
     *ram_out = g_backing.ram;
     *read_window_out = g_context_set.read_window;
@@ -369,7 +369,7 @@ void print_counters() {
             static_cast<unsigned long long>(g_context_mutation_invalidations),
             static_cast<unsigned long long>(g_context_mutation_pages),
             static_cast<unsigned long long>(g_context_suffix_invalidations));
-    if (g_host_dispatch)
+    if (g_dispatch.enabled)
         fprintf(stderr,
                 "[pc-host-dispatch] requests=%llu "
                 "completions=%llu slot-updates=%llu "
@@ -545,13 +545,13 @@ void teardown() {
     if (g_backing.lfb) unmap_memory(g_backing.lfb, g_backing.lfb_bytes);
     unmap_memory(g_backing.ram, g_backing.ram_bytes);
     if (g_backing.host_ram) unmap_memory(g_backing.host_ram, g_backing.ram_bytes);
-    if (g_dispatch_physical)
-        unmap_memory(g_dispatch_physical, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
-    if (g_dispatch_fallback_page)
-        unmap_memory(g_dispatch_fallback_page,
-               g_dispatch_fallback_bytes);
-    if (g_dispatch_slow_aperture)
-        unmap_memory(g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
+    if (g_dispatch.physical)
+        unmap_memory(g_dispatch.physical, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS);
+    if (g_dispatch.fallback_page)
+        unmap_memory(g_dispatch.fallback_page,
+               g_dispatch.fallback_bytes);
+    if (g_dispatch.slow_aperture)
+        unmap_memory(g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
     free(g_tables.cached_table_refs);
     free(g_fetch_a.page);
     g_context_set.write_alias_possible.clear();
@@ -578,29 +578,29 @@ void teardown() {
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
     g_geometry.window_bytes = g_geometry.window_span = g_geometry.window_pool_bytes = 0;
     g_geometry.window_leading_guard = 0;
-    g_dispatch_physical = g_dispatch_fallback_page = nullptr;
-    g_dispatch_slow_aperture = nullptr;
+    g_dispatch.physical = g_dispatch.fallback_page = nullptr;
+    g_dispatch.slow_aperture = nullptr;
     for (u8 bank = 0; bank < HOST_DISPATCH_BANKS; bank++)
         store_dispatch_fallback(bank, nullptr);
-    g_dispatch_file_offset = g_dispatch_bytes = g_dispatch_fallback_file_offset = 0;
-    g_dispatch_page_generation.clear();
+    g_dispatch.file_offset = g_dispatch.bytes = g_dispatch.fallback_file_offset = 0;
+    g_dispatch.page_generation.clear();
 #if defined(_WIN32)
-    if (!g_dispatch_chunk_committed.empty() && console_diagnostics)
+    if (!g_dispatch.chunk_committed.empty() && console_diagnostics)
         std::fprintf(stderr, "[pc-hostmmu] dispatch banks %llu MiB: %llu MiB committed on use\n",
-                     static_cast<unsigned long long>(g_dispatch_chunk_committed.size() *
+                     static_cast<unsigned long long>(g_dispatch.chunk_committed.size() *
                                                      (DISPATCH_COMMIT_CHUNK >> 20)),
-                     static_cast<unsigned long long>(std::count(g_dispatch_chunk_committed.begin(),
-                                                                g_dispatch_chunk_committed.end(), dispatch_chunk_committed) *
+                     static_cast<unsigned long long>(std::count(g_dispatch.chunk_committed.begin(),
+                                                                g_dispatch.chunk_committed.end(), dispatch_chunk_committed) *
                                                      (DISPATCH_COMMIT_CHUNK >> 20)));
-    g_dispatch_chunk_committed.clear();
+    g_dispatch.chunk_committed.clear();
 #endif
-    g_dispatch_linear_binding.clear();
-    g_dispatch_live_banks.clear();
-    g_dispatch_alias_live_pages.clear();
-    g_dispatch_code_write_quarantine.clear();
-    g_dispatch_published_slots.clear();
-    g_dispatch_parked.clear();
-    g_dispatch_fallback_bytes = 0;
-    g_host_dispatch = false;
+    g_dispatch.linear_binding.clear();
+    g_dispatch.live_banks.clear();
+    g_dispatch.alias_live_pages.clear();
+    g_dispatch.code_write_quarantine.clear();
+    g_dispatch.published_slots.clear();
+    g_dispatch.parked.clear();
+    g_dispatch.fallback_bytes = 0;
+    g_dispatch.enabled = false;
     g_backing.ram_fd = -1;
 }

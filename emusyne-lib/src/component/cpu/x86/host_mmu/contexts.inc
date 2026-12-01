@@ -48,7 +48,7 @@ static window_context *allocate_context(u64 key) {
     void *pool = reserve_window_pool();
     if (pool == MAP_FAILED) return nullptr;
     void *dispatch = nullptr;
-    if (g_host_dispatch) {
+    if (g_dispatch.enabled) {
         dispatch = map_memory(nullptr, HOST_DISPATCH_TOTAL_BYTES, PROT_NONE,
                         MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (dispatch == MAP_FAILED) {
@@ -66,7 +66,7 @@ static window_context *allocate_context(u64 key) {
     context->read = context->pool;
     context->write = context->pool;
 #endif
-    context->dispatch = g_host_dispatch ? static_cast<u8 *>(dispatch) : nullptr;
+    context->dispatch = g_dispatch.enabled ? static_cast<u8 *>(dispatch) : nullptr;
     context->physical_page = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->pte_address = static_cast<u32 *>(calloc(1u << 20, sizeof(u32)));
     context->mapped_linear_page = static_cast<u32 *>(malloc((1u << 20) * sizeof(u32)));
@@ -249,7 +249,7 @@ static void retire_mutated_tables(window_context *context) {
             clear_dispatch_alias_publications(it->second);
             it = context->dispatch_alias_pages.erase(it);
         }
-        for (auto &[linear, dependencies] : g_suffix_linear) {
+        for (auto &[linear, dependencies] : g_dispatch.suffix_linear) {
             i32 linear_stale = -1;
             for (auto *dependency : dependencies) {
                 if (dependency->context != context || !dependency->proof ||

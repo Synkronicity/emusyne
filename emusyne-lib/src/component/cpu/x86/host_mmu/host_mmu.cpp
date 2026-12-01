@@ -213,57 +213,83 @@ static constexpr u32 HOST_DISPATCH_FALLBACK_PAGES = 1;
 static constexpr u64 HOST_DISPATCH_TOTAL_BYTES =
     HOST_DISPATCH_APERTURE_BYTES * HOST_DISPATCH_BACKING_BANKS;
 static constexpr size_t HOST_DISPATCH_GUEST_PAGE_BYTES = 4096 * sizeof(void *);
-static bool g_host_dispatch{};
-static size_t g_dispatch_fallback_bytes{};
-static u64 g_dispatch_file_offset{}, g_dispatch_bytes{}, g_dispatch_fallback_file_offset{};
-static u8 *g_dispatch_physical{}, *g_dispatch_fallback_page{};
-static u8 *g_dispatch_slow_aperture{};
-static void *g_dispatch_fallback[HOST_DISPATCH_BANKS]{};
+struct window_context;
+struct dispatch_suffix_dependency;
+struct dispatch_publication {
+    u16 offset{};
+    u32 end{};
+    void *entry{};
+    void *validation{};
+    u32 *owner_version{};
+    u8 *owner_rearm{};
+    std::shared_ptr<X86::host_dispatch_validation_state> proof;
+    std::shared_ptr<dispatch_suffix_dependency> suffix;
+    bool requires_validation() const {
+        return proof->primary_invalid || proof->suffix_invalid;
+    }
+};
+struct dispatch_parked_page {
+    u32 generation{}, binding{};
+    std::vector<u32> pending;
+    std::vector<dispatch_publication> records;
+};
+struct dispatch_state {
+    bool enabled{};
+    size_t fallback_bytes{};
+    u64 file_offset{}, bytes{}, fallback_file_offset{};
+    u8 *physical{}, *fallback_page{};
+    u8 *slow_aperture{};
+    void *fallback[HOST_DISPATCH_BANKS]{};
+#if defined(_WIN32)
+    std::vector<u8> chunk_committed;
+    bool commit_reported{};
+#endif
+    u32 generation{1};
+    std::vector<u32> page_generation;
+    std::vector<u32> linear_binding;
+    std::vector<u8> live_banks;
+    std::vector<u32> alias_live_pages;
+    std::unordered_map<u32, std::vector<dispatch_suffix_dependency *>> suffix_physical;
+    std::unordered_map<u32, std::vector<dispatch_suffix_dependency *>> suffix_linear;
+    std::unordered_map<u32, std::vector<dispatch_publication>> published_slots;
+    std::unordered_map<u32, dispatch_parked_page> parked;
+    std::vector<u8> code_write_quarantine;
+};
+static dispatch_state g_dispatch;
 static inline void *load_dispatch_fallback(u8 bank) {
-    return __atomic_load_n(&g_dispatch_fallback[bank], __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_dispatch.fallback[bank], __ATOMIC_ACQUIRE);
 }
 
 static inline void store_dispatch_fallback(u8 bank, void *value) {
-    __atomic_store_n(&g_dispatch_fallback[bank], value, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dispatch.fallback[bank], value, __ATOMIC_RELEASE);
 }
 #if defined(_WIN32)
 static constexpr u64 DISPATCH_COMMIT_CHUNK = 2ull << 20;
 enum : u8 { dispatch_chunk_reserved, dispatch_chunk_committed, dispatch_chunk_refused };
-static std::vector<u8> g_dispatch_chunk_committed;
-static bool g_dispatch_commit_reported{};
 static bool commit_dispatch_page(u32 index) {
     const u64 begin = static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES;
     const u64 chunk = begin / DISPATCH_COMMIT_CHUNK;
-    if (chunk >= g_dispatch_chunk_committed.size()) return false;
-    if (g_dispatch_chunk_committed[chunk] != dispatch_chunk_reserved)
-        return g_dispatch_chunk_committed[chunk] == dispatch_chunk_committed;
+    if (chunk >= g_dispatch.chunk_committed.size()) return false;
+    if (g_dispatch.chunk_committed[chunk] != dispatch_chunk_reserved)
+        return g_dispatch.chunk_committed[chunk] == dispatch_chunk_committed;
     const u64 start = chunk * DISPATCH_COMMIT_CHUNK;
-    void *const at = g_dispatch_physical + start;
+    void *const at = g_dispatch.physical + start;
     const auto bytes = static_cast<size_t>(
-        std::min(DISPATCH_COMMIT_CHUNK, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS - start));
+        std::min(DISPATCH_COMMIT_CHUNK, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS - start));
     const i32 error = g_backing.backend.commit
         ? g_backing.backend.commit(g_backing.backend.opaque, at, bytes) : win32::commit(at, bytes);
     if (error) {
-        if (!g_dispatch_commit_reported) win32::report_commit_failure(at, bytes, error);
-        g_dispatch_commit_reported = true;
-        g_dispatch_chunk_committed[chunk] = dispatch_chunk_refused;
+        if (!g_dispatch.commit_reported) win32::report_commit_failure(at, bytes, error);
+        g_dispatch.commit_reported = true;
+        g_dispatch.chunk_committed[chunk] = dispatch_chunk_refused;
         return false;
     }
-    g_dispatch_chunk_committed[chunk] = dispatch_chunk_committed;
+    g_dispatch.chunk_committed[chunk] = dispatch_chunk_committed;
     return true;
 }
 #else
 static bool commit_dispatch_page(u32) { return true; }
 #endif
-static u32 g_dispatch_generation{1};
-static std::vector<u32> g_dispatch_page_generation;
-static std::vector<u32> g_dispatch_linear_binding;
-static std::vector<u8> g_dispatch_live_banks;
-static std::vector<u32> g_dispatch_alias_live_pages;
-struct window_context;
-struct dispatch_suffix_dependency;
-static std::unordered_map<u32, std::vector<dispatch_suffix_dependency *>> g_suffix_physical;
-static std::unordered_map<u32, std::vector<dispatch_suffix_dependency *>> g_suffix_linear;
 struct dispatch_suffix_dependency {
     u32 physical{}, linear{}, begin{}, end{};
     window_context *context{};
@@ -275,11 +301,11 @@ struct dispatch_suffix_dependency {
     std::unique_ptr<dispatch_suffix_dependency> next;
 
     void register_indices() {
-        auto &p = g_suffix_physical[physical];
+        auto &p = g_dispatch.suffix_physical[physical];
         physical_pos = p.size();
         p.push_back(this);
         physical_registered = true;
-        auto &l = g_suffix_linear[linear];
+        auto &l = g_dispatch.suffix_linear[linear];
         linear_pos = l.size();
         l.push_back(this);
         linear_registered = true;
@@ -297,8 +323,8 @@ struct dispatch_suffix_dependency {
             v.pop_back();
             if (v.empty()) index.erase(found);
         };
-        if (physical_registered) remove(g_suffix_physical, physical, physical_pos, true);
-        if (linear_registered) remove(g_suffix_linear, linear, linear_pos, false);
+        if (physical_registered) remove(g_dispatch.suffix_physical, physical, physical_pos, true);
+        if (linear_registered) remove(g_dispatch.suffix_linear, linear, linear_pos, false);
     }
 
     void invalidate() {
@@ -306,31 +332,9 @@ struct dispatch_suffix_dependency {
         __atomic_store_n(slot, validation, __ATOMIC_RELEASE);
     }
 };
-struct dispatch_publication {
-    u16 offset{};
-    u32 end{};
-    void *entry{};
-    void *validation{};
-    u32 *owner_version{};
-    u8 *owner_rearm{};
-    std::shared_ptr<X86::host_dispatch_validation_state> proof;
-    std::shared_ptr<dispatch_suffix_dependency> suffix;
-    bool requires_validation() const {
-        return proof->primary_invalid || proof->suffix_invalid;
-    }
-};
-static std::unordered_map<u32, std::vector<dispatch_publication>>
-    g_dispatch_published_slots;
-struct dispatch_parked_page {
-    u32 generation{}, binding{};
-    std::vector<u32> pending;
-    std::vector<dispatch_publication> records;
-};
-static std::unordered_map<u32, dispatch_parked_page> g_dispatch_parked;
 static u64 g_dispatch_fetch_a_parks{}, g_dispatch_fetch_a_unparks{};
 static void host_dispatch_park_fetch_a(u32 physical_page, u32 structure_page);
 static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page);
-static std::vector<u8> g_dispatch_code_write_quarantine;
 static u64 g_dispatch_fault_maps{}, g_dispatch_page_maps{};
 static u64 g_dispatch_publish_requests{};
 static u64 g_dispatch_publish_completions{};
@@ -343,7 +347,7 @@ static u64 g_dispatch_global_invalidates{}, g_dispatch_hard_resets{};
 static u64 g_dispatch_bank_invalidates{}, g_dispatch_bank_pages{}, g_dispatch_bank_slots{};
 static constexpr u32 DISPATCH_UNBOUND = 0xFFFF'FFFFu;
 static u32 dispatch_ram_pages() {
-    return static_cast<u32>(g_dispatch_bytes / HOST_DISPATCH_GUEST_PAGE_BYTES);
+    return static_cast<u32>(g_dispatch.bytes / HOST_DISPATCH_GUEST_PAGE_BYTES);
 }
 
 static u32 dispatch_page_index(u8 bank, u32 physical_page) {
@@ -408,7 +412,7 @@ static_assert(HOST_DISPATCH_APERTURE_BYTES == X86::NATIVE_HOST_DISPATCH_BANK_BYT
 static_assert(sizeof(void *) == 8 && HOST_DISPATCH_GUEST_PAGE_BYTES == 4096 * 8 &&
                   HOST_DISPATCH_APERTURE_BYTES == (1ull << 32) * 8,
               "emitted dispatch loads the slot at aperture + linear * 8 for every 32-bit linear address");
-static_assert(HOST_DISPATCH_BANKS <= 8 * sizeof(decltype(g_dispatch_live_banks)::value_type),
+static_assert(HOST_DISPATCH_BANKS <= 8 * sizeof(decltype(g_dispatch.live_banks)::value_type),
               "the live-bank mask holds a bit per bank");
 static_assert(X86::NATIVE_HOST_DISPATCH_SLOW_BANK < HOST_DISPATCH_BANKS,
               "the slow aperture has a fallback slot");
@@ -441,9 +445,9 @@ static bool region_names(const window_context::region_structures &region, u32 st
 static void clear_dispatch_alias_publications(window_context::dispatch_alias_page &alias) {
     if (alias.published.empty()) return;
     alias.published.clear();
-    assert(alias.physical_page < g_dispatch_alias_live_pages.size() &&
-           g_dispatch_alias_live_pages[alias.physical_page]);
-    --g_dispatch_alias_live_pages[alias.physical_page];
+    assert(alias.physical_page < g_dispatch.alias_live_pages.size() &&
+           g_dispatch.alias_live_pages[alias.physical_page]);
+    --g_dispatch.alias_live_pages[alias.physical_page];
 }
 
 static void erase_dispatch_alias_page(window_context *context, u32 key) {
@@ -537,14 +541,14 @@ bool install_mapping_backend(const mapping_backend &backend) {
     if (!backend.backing(backend.opaque, g_backing.ram_fd, 0, g_backing.ram, g_backing.ram_bytes) ||
         (g_backing.lfb_bytes && !backend.backing(backend.opaque, g_backing.ram_fd, g_backing.lfb_file_offset, g_backing.lfb, g_backing.lfb_bytes)))
         return false;
-    if (g_host_dispatch &&
-        (!backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch_file_offset,
-                          g_dispatch_physical, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS) ||
-         !backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch_fallback_file_offset,
-                          g_dispatch_fallback_page, g_dispatch_fallback_bytes)))
+    if (g_dispatch.enabled &&
+        (!backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch.file_offset,
+                          g_dispatch.physical, g_dispatch.bytes * HOST_DISPATCH_BACKING_BANKS) ||
+         !backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch.fallback_file_offset,
+                          g_dispatch.fallback_page, g_dispatch.fallback_bytes)))
         return false;
-    if (g_dispatch_slow_aperture &&
-        !backend.window(backend.opaque, g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES))
+    if (g_dispatch.slow_aperture &&
+        !backend.window(backend.opaque, g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES))
         return false;
     for (auto *context : g_context_set.all) {
         if (!backend.window(backend.opaque, context->pool - g_geometry.window_leading_guard,
@@ -576,8 +580,8 @@ static u32 next_context_token() {
 static void publish_context_token(window_context *context) {
     if (!g_backing.machine) return;
     u8 *dispatch{}, *slow{};
-    dispatch = g_host_dispatch && context ? context->dispatch : nullptr;
-    slow = g_host_dispatch ? g_dispatch_slow_aperture : nullptr;
+    dispatch = g_dispatch.enabled && context ? context->dispatch : nullptr;
+    slow = g_dispatch.enabled ? g_dispatch.slow_aperture : nullptr;
     g_backing.machine->context(g_backing.machine->cpu, context ? context->token : 0,
                        context ? context->key : 0, dispatch, slow);
 }
@@ -685,7 +689,7 @@ static bool map_para_views(u32 view, u32 linear, u64 offset, u32 count) {
 #endif
 
 static void reset_host_dispatch_mappings() {
-    if (!g_host_dispatch) return;
+    if (!g_dispatch.enabled) return;
     for (window_context *context : g_context_set.all) {
         if (!context || !context->dispatch) continue;
         for (const auto &[key, physical_page] : context->dispatch_pages) {
@@ -700,35 +704,35 @@ static void reset_host_dispatch_mappings() {
         clear_dispatch_alias_pages(context);
         revoke(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
     }
-    if (g_dispatch_slow_aperture)
-        revoke(g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
-    if (++g_dispatch_generation == 0) {
-        g_dispatch_generation = 1;
-        std::fill(g_dispatch_page_generation.begin(),
-                  g_dispatch_page_generation.end(), 0u);
+    if (g_dispatch.slow_aperture)
+        revoke(g_dispatch.slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
+    if (++g_dispatch.generation == 0) {
+        g_dispatch.generation = 1;
+        std::fill(g_dispatch.page_generation.begin(),
+                  g_dispatch.page_generation.end(), 0u);
     }
-    std::fill(g_dispatch_linear_binding.begin(), g_dispatch_linear_binding.end(),
+    std::fill(g_dispatch.linear_binding.begin(), g_dispatch.linear_binding.end(),
               DISPATCH_UNBOUND);
-    std::fill(g_dispatch_live_banks.begin(), g_dispatch_live_banks.end(), 0u);
-    std::fill(g_dispatch_code_write_quarantine.begin(),
-              g_dispatch_code_write_quarantine.end(), 0u);
-    g_dispatch_published_slots.clear();
-    g_dispatch_parked.clear();
+    std::fill(g_dispatch.live_banks.begin(), g_dispatch.live_banks.end(), 0u);
+    std::fill(g_dispatch.code_write_quarantine.begin(),
+              g_dispatch.code_write_quarantine.end(), 0u);
+    g_dispatch.published_slots.clear();
+    g_dispatch.parked.clear();
     g_dispatch_hard_resets++;
 }
 
 static void invalidate_all_host_dispatch_targets() {
-    if (!g_host_dispatch) return;
-    for (auto &[page_index, slots] : g_dispatch_published_slots) {
-        if (page_index >= g_dispatch_page_generation.size() ||
-            g_dispatch_page_generation[page_index] != g_dispatch_generation)
+    if (!g_dispatch.enabled) return;
+    for (auto &[page_index, slots] : g_dispatch.published_slots) {
+        if (page_index >= g_dispatch.page_generation.size() ||
+            g_dispatch.page_generation[page_index] != g_dispatch.generation)
             continue;
         const u8 bank = static_cast<u8>(page_index / dispatch_ram_pages());
         if (bank >= HOST_DISPATCH_BACKING_BANKS) continue;
         void *fallback = load_dispatch_fallback(bank);
         if (!fallback) continue;
         auto **page = reinterpret_cast<void **>(
-            g_dispatch_physical + static_cast<u64>(page_index) *
+            g_dispatch.physical + static_cast<u64>(page_index) *
                                       HOST_DISPATCH_GUEST_PAGE_BYTES);
         for (const dispatch_publication &slot : slots)
             __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
@@ -748,20 +752,20 @@ static void invalidate_all_host_dispatch_targets() {
             clear_dispatch_alias_publications(alias);
         }
     }
-    g_dispatch_published_slots.clear();
-    g_dispatch_parked.clear();
-    std::fill(g_dispatch_live_banks.begin(), g_dispatch_live_banks.end(), 0u);
-    std::fill(g_dispatch_code_write_quarantine.begin(),
-              g_dispatch_code_write_quarantine.end(), 0u);
+    g_dispatch.published_slots.clear();
+    g_dispatch.parked.clear();
+    std::fill(g_dispatch.live_banks.begin(), g_dispatch.live_banks.end(), 0u);
+    std::fill(g_dispatch.code_write_quarantine.begin(),
+              g_dispatch.code_write_quarantine.end(), 0u);
     g_dispatch_global_invalidates++;
 }
 
 static bool refresh_dispatch_fallback(u8 bank, void *fallback) {
-    if (!g_host_dispatch || bank >= HOST_DISPATCH_BANKS || !fallback ||
-        !g_dispatch_fallback_page)
+    if (!g_dispatch.enabled || bank >= HOST_DISPATCH_BANKS || !fallback ||
+        !g_dispatch.fallback_page)
         return false;
     if (fallback == load_dispatch_fallback(bank)) return true;
-    auto **slots = reinterpret_cast<void **>(g_dispatch_fallback_page
+    auto **slots = reinterpret_cast<void **>(g_dispatch.fallback_page
     );
     for (size_t n = 0; n < 4096 / sizeof(void *); n++) slots[n] = fallback;
     for (u8 n = 0; n < HOST_DISPATCH_BANKS; n++) store_dispatch_fallback(n, fallback);
@@ -769,12 +773,12 @@ static bool refresh_dispatch_fallback(u8 bank, void *fallback) {
 }
 
 static bool handle_host_dispatch_fault(u8 *address) {
-    if (!g_host_dispatch) return false;
+    if (!g_dispatch.enabled) return false;
     const uintptr_t fault = reinterpret_cast<uintptr_t>(address);
-    const uintptr_t slow_begin = reinterpret_cast<uintptr_t>(g_dispatch_slow_aperture);
-    const bool slow = g_dispatch_slow_aperture &&
+    const uintptr_t slow_begin = reinterpret_cast<uintptr_t>(g_dispatch.slow_aperture);
+    const bool slow = g_dispatch.slow_aperture &&
         fault >= slow_begin && fault < slow_begin + HOST_DISPATCH_APERTURE_BYTES;
-    u8 *const dispatch_base = slow ? g_dispatch_slow_aperture
+    u8 *const dispatch_base = slow ? g_dispatch.slow_aperture
                                    : g_context_set.current        ? g_context_set.current->dispatch : nullptr;
     const uintptr_t aperture = reinterpret_cast<uintptr_t>(dispatch_base);
     if (!dispatch_base || fault < aperture ||
@@ -788,7 +792,7 @@ static bool handle_host_dispatch_fault(u8 *address) {
     constexpr u64 fallback_bank_offset = 0;
     void *mapped = map_memory(destination, 4096, PROT_READ,
                         MAP_FIXED | MAP_SHARED, g_backing.ram_fd,
-                        static_cast<u64>(g_dispatch_fallback_file_offset +
+                        static_cast<u64>(g_dispatch.fallback_file_offset +
                                            fallback_bank_offset));
     if (mapped == MAP_FAILED) return false;
     g_dispatch_fault_maps++;
@@ -910,13 +914,13 @@ bool invalidate_page(u32 linear, u32 directory) {
 }
 
 static void revoke_linear_view(window_context *context, u32 page) {
-    if (auto found = g_suffix_linear.find(page); found != g_suffix_linear.end())
+    if (auto found = g_dispatch.suffix_linear.find(page); found != g_dispatch.suffix_linear.end())
         for (auto *dependency : found->second)
             if (dependency->context == context) dependency->invalidate();
     const u8 flags = context->mapping_flags[page];
     const u64 offset = static_cast<u64>(page) << 12;
     const size_t length = static_cast<size_t>(1) << 12;
-    if (g_host_dispatch && context && context->dispatch) {
+    if (g_dispatch.enabled && context && context->dispatch) {
         for (u8 bank = 0; bank < HOST_DISPATCH_BACKING_BANKS; bank++) {
             revoke(context->dispatch +
                        static_cast<u64>(bank) * HOST_DISPATCH_APERTURE_BYTES +
@@ -1331,7 +1335,7 @@ bool write_alias_requires_fault(u32 physical) {
 
 static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 alias,
                                 u8 replaced = 0) {
-    if (g_host_dispatch && g_context_set.current && g_context_set.current->dispatch) {
+    if (g_dispatch.enabled && g_context_set.current && g_context_set.current->dispatch) {
         const u32 old_physical =
             __atomic_load_n(&g_context_set.physical_page[linear_page], __ATOMIC_ACQUIRE);
         if (old_physical && old_physical != mapped_physical_page + 1) {
