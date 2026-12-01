@@ -1,6 +1,7 @@
 #pragma once
-// The services a host gives the guests' memory layer, declared once; each host implements them in
-// its own directory under emusyne-host. Host runtimes include this, so it stands alone.
+// The services a host gives the guests' memory, declared once; each host implements them in its
+// own directory under emusyne-host. Host runtimes include this, so it stands alone.
+#include <cstddef>
 #include <cstdint>
 
 namespace host_memory {
@@ -26,5 +27,25 @@ struct capabilities {
     bool wake{};
     bool dirty_log{};
     bool exception_reflection{};
+};
+
+// mmap-shaped: a backing is a file (fd, offset) whose pages a window maps.
+struct mapping_backend {
+    void *opaque{};
+    bool (*backing)(void *, int32_t fd, uint64_t offset, void *address, size_t bytes){};
+    bool (*window)(void *, void *address, size_t bytes){};
+    void *(*map)(void *, void *address, size_t bytes, int32_t protection, int32_t flags,
+                 int32_t fd, uint64_t offset){};
+    int32_t (*protect)(void *, void *address, size_t bytes, int32_t protection){};
+    int32_t (*unmap)(void *, void *address, size_t bytes){};
+    int32_t (*commit)(void *, void *address, size_t bytes){};
+};
+
+// Host memory mapped writable into a reserved window by address.
+struct window_backend {
+    bool (*resident)(){};
+    void *(*reserve)(size_t bytes, void *at){};
+    bool (*map)(uint64_t va, const void *backing, size_t bytes){};
+    bool (*unmap)(uint64_t va, size_t bytes){};
 };
 } // namespace host_memory
