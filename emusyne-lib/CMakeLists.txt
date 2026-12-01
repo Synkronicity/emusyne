@@ -107,6 +107,8 @@ set(SOURCE_LIST
         "src/system/xbox/usb/xbox_controller.cpp"
         "src/system/xbox/usb/xbox_memory_unit.h"
         "src/system/xbox/usb/xbox_memory_unit.cpp"
+        "src/system/xbox/usb/xbox_communicator.h"
+        "src/system/xbox/usb/xbox_communicator.cpp"
         "src/component/usb/device.h"
         "src/component/usb/device.cpp"
         "src/component/usb/hub.h"

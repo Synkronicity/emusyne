@@ -657,8 +657,16 @@ void core::latch_input() {
     std::unique_lock<std::mutex> lock;
     if (frame_input_mutex) lock = std::unique_lock<std::mutex>(*frame_input_mutex);
     const bool latched = !dynamic.enabled;
+    const auto &display = pios.display.display;
     for (auto &port : controller_ports) {
         if (!port.plugged) continue;
+        // A light gun aims across the picture as it is now (the frontend's pointer is in its pixels).
+        if (port.plugged->pad.kind == USB::gamepad::variant::light_gun) {
+            port.plugged->hid.lightgun.params.width = static_cast<i32>(display.cur_output_width);
+            port.plugged->hid.lightgun.params.height = static_cast<i32>(display.cur_output_height);
+        }
+        for (USB::communicator *voice : port.plugged->voices)
+            if (voice) voice->frame_boundary(latched);
         if (latched) port.plugged->pad.latch();
         else port.plugged->pad.unlatch();
     }

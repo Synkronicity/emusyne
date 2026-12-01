@@ -204,3 +204,67 @@ inline u32 audio_ring_next_pow2(u32 n)
     n |= n >> 1; n |= n >> 2; n |= n >> 4; n |= n >> 8; n |= n >> 16;
     return n + 1;
 }
+
+// One channel of samples between one writer thread and one reader thread: a microphone's, from the host's
+// capture callback to the core, or a voice headset's, from the core to the host's output callback. A full
+// ring drops what is pushed; an empty one gives what it has.
+struct audio_mono_ring {
+    f32 *data = nullptr;
+    u32 capacity = 0;
+    u32 mask = 0;
+    alignas(64) std::atomic<u32> write_pos{0};
+    alignas(64) std::atomic<u32> read_pos{0};
+
+    audio_mono_ring() = default;
+    audio_mono_ring(const audio_mono_ring &) = delete;
+    audio_mono_ring &operator=(const audio_mono_ring &) = delete;
+    ~audio_mono_ring() { destroy(); }
+
+    void init(u32 capacity_samples)
+    {
+        destroy();
+        capacity = audio_ring_next_pow2(capacity_samples);
+        mask = capacity - 1;
+        data = static_cast<f32 *>(calloc(capacity, sizeof(f32)));
+        write_pos.store(0, std::memory_order_relaxed);
+        read_pos.store(0, std::memory_order_relaxed);
+    }
+
+    void destroy()
+    {
+        free(data);
+        data = nullptr;
+        capacity = mask = 0;
+    }
+
+    [[nodiscard]] u32 available() const noexcept
+    {
+        return write_pos.load(std::memory_order_acquire) - read_pos.load(std::memory_order_relaxed);
+    }
+
+    // Writer: as many of `count` samples as fit.
+    u32 push(const f32 *samples, u32 count) noexcept
+    {
+        if (!data) return 0;
+        const u32 w = write_pos.load(std::memory_order_relaxed);
+        const u32 queued = w - read_pos.load(std::memory_order_acquire);
+        const u32 n = std::min(count, capacity - std::min(queued, capacity));
+        for (u32 k = 0; k < n; k++) data[(w + k) & mask] = samples[k];
+        write_pos.store(w + n, std::memory_order_release);
+        return n;
+    }
+
+    // Reader: up to `count` samples; the count read.
+    u32 pop(f32 *out, u32 count) noexcept
+    {
+        if (!data) return 0;
+        const u32 r = read_pos.load(std::memory_order_relaxed);
+        const u32 n = std::min(count, write_pos.load(std::memory_order_acquire) - r);
+        for (u32 k = 0; k < n; k++) out[k] = data[(r + k) & mask];
+        read_pos.store(r + n, std::memory_order_release);
+        return n;
+    }
+
+    // Reader: everything queued is dropped.
+    void clear() noexcept { read_pos.store(write_pos.load(std::memory_order_acquire), std::memory_order_release); }
+};

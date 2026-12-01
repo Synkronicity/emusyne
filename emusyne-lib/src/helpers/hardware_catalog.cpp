@@ -596,7 +596,7 @@ bool hardware_catalog::validate(catalog_error &error) const
                             "device port has no runtime binder");
         }
         for (const device_interface_description &interface : device->interfaces) {
-            if (interface.kind <= HID_NONE || interface.kind > HID_RTC)
+            if (interface.kind <= HID_NONE || interface.kind > HID_VOICE)
                 return fail(error, CEK_invalid_value, device->id, interface.id,
                             "device interface has an invalid HID classification");
             if (interface.resource_id && !find_resource(device->id, interface.resource_id))

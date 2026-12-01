@@ -1169,7 +1169,7 @@ bool emulation_session::validate(session_error &error) const
              interface_index++) {
             const device_interface_instance &interface = device.interfaces[interface_index];
             if (interface.owner_id != device.id || !catalog_id_valid({interface.id})
-                || interface.kind <= HID_NONE || interface.kind > HID_RTC
+                || interface.kind <= HID_NONE || interface.kind > HID_VOICE
                 || !interface.resolved_object()
                 || interface.path != interface_path(device.id, interface.id))
                 return fail(error, SEK_invalid_topology, device.id, 0, interface.id,
