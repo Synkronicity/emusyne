@@ -28,6 +28,17 @@ void core::reset() {
 bool core::handle(const message &m, char *why, size_t why_size) {
     print_message("<-", m);
     switch (m[0]) {
+        case 0x01: {
+            // "Query power on type" (Free60's SMC Command 0x01 page): reply 01 WW 00 XX YY ZZ, WW the
+            // event that powered the console up, 0x11 for the power button, which is how this one
+            // starts (the chassis' Power control). XX, YY and ZZ are "??" there; Free60's example
+            // reply has them 0, and so does this one.
+            report_unmodelled("xbox360 SMC", "power-on type (01h): the power button; its bytes 3-5 (meaning unknown) 0, as Free60's example");
+            message reply{0x01, 0x11};
+            print_message("->", reply);
+            replies.push_back(reply);
+            return true;
+        }
         case 0x12: {
             // "Request SMC version". Free60's SMC page gives one example reply, 12 41 02 03 00 00,
             // without saying what its bytes mean or which board it came from; this is that reply.
