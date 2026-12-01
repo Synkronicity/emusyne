@@ -800,7 +800,7 @@ bool NVxx_renderer::setup(vk_context *context) {
     pool.queueFamilyIndex = ctx->queue_family;
     if (vkCreateCommandPool(ctx->device, &pool, nullptr, &command_pool) != VK_SUCCESS)
         return false;
-    if ((gpu_timing || std::getenv("NVXX_GPU_TIMING")) && ctx->props.limits.timestampPeriod > 0) {
+    if ((gpu_timing || test_env("NVXX_GPU_TIMING")) && ctx->props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo timing{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         timing.queryType = VK_QUERY_TYPE_TIMESTAMP;
         timing.queryCount = 3;

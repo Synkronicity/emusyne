@@ -7,7 +7,7 @@ If you're just here for an emulator to play on, check out Releases (coming soon)
 
 ## History
 
-JSMooCh started as C ports of my JavaScript emulators from JSMoo. It has since then expanded into more emulators. It is not really meant for the public to use, despite having some fairly accurate and good cores.
+JSMooCh started as C ports of my JavaScript emulators from JSMoo. It has since then expanded into more emulators. It WAS not really meant for the public to use, despite having some fairly accurate and good cores, until the upcoming releases.
 
 I also eventually ported to C++, because I missed features like basic templating. This made it a lot easier to do things like combine my ARM7TDMI/ARM946ES cores into one and cache them without a BUNCH of duplicated code.
 
@@ -23,7 +23,13 @@ emusyne-frontend is some shared disk loading type stuff
 emusyne-host is some shared and similar code such as virtual machine interfaces for all the different platforms
 
 ## But does it run DOOM?
-Yes, actually, many times over: on GBA, PlayStation 1, 32x, PC, Mac Quadra, and XBox. I'm sure there's a homebrew port that would run on the NDS core.
+Yes, actually, many times over: on GBA, PlayStation 1, 32x, PC, Mac Quadra, Dreamcast, and XBox (Doom 3 is the only Doom I've tried there though). I'm sure there's a homebrew port that would run on the NDS core.
+
+## Who is this for?
+People who want to play games! And also, people who want to understand how they work and write new games.
+All cores have a focus on accuracy, though a few (NDS!) don't really reach it very well. Most cores are not *THE* most-accurate emulators out there, but most should be useful. I have some neat debug views that may be helpful.
+
+I have an upcoming focus on the debugging tools to make them MORE useful. Source views, struct inspection, stack following, and much better disassembly views and general debugging features are planned.
 
 ## emusyne-gui progress
 emusyne-gui is ugly and functional. Ish. There's two interfaces: The default "console" retroarch-style one, and the "full GUI" which has the advanced debugging and configuration. 

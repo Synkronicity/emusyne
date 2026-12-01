@@ -759,7 +759,6 @@ int main(int argc,char **argv) {
     // Configure before starting the worker. Environment storage must remain
     // stable from VM creation through owner-thread shutdown.
     if(!std::getenv("PC_CI_PARA_STATS"))setenv("PC_CI_PARA_STATS","1",1); // fixture default
-    setenv("PC_HOST_MMU","1",1);
     if (!el1::prepare_pc_memory()) return 3;
     int result=1;
     // Match GUI ownership: runtime preparation precedes creation of the sole

@@ -24,7 +24,6 @@ bool add_export(const wchar_t *module_name, const char *name) {
 }
 
 int main() {
-    _putenv_s("PC_HOST_MMU", "1");
     if (!whp::heap_memory::initialize() || !whp::prepare_pc_memory()) return 2;
     system_config config{};
     config.pc_cpu = static_cast<i32>(PC::cpu_kind::pentium2);

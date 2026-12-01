@@ -79,7 +79,6 @@ def main():
         "C:/llvm-mingw/bin", "C:/llvm-mingw/x86_64-w64-mingw32/bin",
         "C:/dev/deps/SDL3-3.4.12/x86_64-w64-mingw32/bin", env["PATH"]])
     env["TEMP"] = env["TMP"] = str(scratch)
-    env["PC_HOST_MMU"] = "1"
     env.setdefault("PC_BENCH_PROGRESS_EVERY", "1000")
     env["PC_BENCH_CPU"] = args.cpu
     env["PC_BENCH_CPU_MHZ"] = str(args.cpu_mhz)

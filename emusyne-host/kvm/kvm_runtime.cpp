@@ -154,6 +154,7 @@ struct profiler_state {
     volatile int stop{};
     pthread_t thread{};
     bool running{};
+    bool tried{}; // a start was attempted: a failed one is not retried; shutdown of a running one clears it
     volatile int pending{};
     uint64_t samples{};
 } profiler;
@@ -1034,7 +1035,10 @@ int enter(int (*fn)(void *), void *arg) {
     if (!state.initialized || state.running || !fn) return -1;
     if (!attach_current_thread()) return -1;
     dynamic.vcpu_thread = pthread_self();
-    if (!profiler.running) if (const char *path = std::getenv("KVM_PROFILE")) {
+    static const char *const profile_path = std::getenv("KVM_PROFILE"); // read once: enter runs every frame
+    if (!profiler.running && !profiler.tried && profile_path) {
+        profiler.tried = true;
+        const char *path = profile_path;
         profiler.file = std::fopen(path, "w");
         static char sample_buffer[1 << 16];
         if (profiler.file) std::setvbuf(profiler.file, sample_buffer, _IOFBF, sizeof sample_buffer);
@@ -1062,6 +1066,10 @@ int enter(int (*fn)(void *), void *arg) {
             if (in) std::fclose(in);
             if (out) std::fclose(out);
             std::fprintf(stderr, "[kvm-profile] sampling the vCPU at %llu Hz into %s\n", (unsigned long long)rate, path);
+        } else {
+            std::fprintf(stderr, "[kvm-profile] could not start the profiler into %s\n", path);
+            if (profiler.file) std::fclose(profiler.file);
+            profiler.file = nullptr;
         }
     }
     if (!state.scanned) {

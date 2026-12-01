@@ -243,7 +243,7 @@ bool core::park_wait_loop() {
             while (!woken && dynamic.host.counter() < stop) DYNAMIC::relax();
         }
         // TEMP XBOX_PARK_LEAD_AUTO: the lead measured as it goes, how late the timer has been waking this core (the owner's ask).
-        static const bool park_auto = std::getenv("XBOX_PARK_LEAD_AUTO") != nullptr;
+        static const bool park_auto = test_env("XBOX_PARK_LEAD_AUTO") != nullptr;
         if (park_end_us || park_auto) {
             const u64 hz = dynamic.host.counter_hz;
             const u64 lead = park_auto ? std::clamp<u64>(park_late_mean + 2 * park_late_dev, hz * 5 / 1000000, hz * 200 / 1000000)

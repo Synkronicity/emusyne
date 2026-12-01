@@ -375,9 +375,6 @@ i32 dc_gpu_main(i32 argc, char **argv, bool el1) {
             return 1;
         }
     }
-#ifdef __APPLE__
-    if (el1) setenv("EL1_STAGE1_VA_BITS", "48", 0);
-#endif
     if (el1 && !el1::prepare_dc_memory()) {
         printf("[el1] cannot prepare the Dreamcast address layout\n");
         return 1;

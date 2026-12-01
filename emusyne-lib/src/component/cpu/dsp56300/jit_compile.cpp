@@ -18,6 +18,15 @@
 namespace DSP56300::JIT {
 namespace {
 using op = instruction::op;
+// The dump switches (output only), read once: they are tested on every region compiled.
+struct dump_switches {
+    const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"), *gen_debug = std::getenv("EMUSYNE_DSP_JIT_GEN_DEBUG"),
+               *driver_dump = std::getenv("EMUSYNE_DSP_JIT_DRIVER_DUMP"), *diamond_log = std::getenv("EMUSYNE_DSP_JIT_DIAMOND_LOG");
+};
+const dump_switches &dumps() {
+    static const dump_switches switches;
+    return switches;
+}
 constexpr u32 sr_s0 = 1u << 10, sr_s1 = 1u << 11, sr_sc = 1u << 13, sr_dm = 1u << 14, sr_lf = 1u << 15, sr_fv = 1u << 16, sr_sa = 1u << 17,
               sr_ce = 1u << 19, sr_sm = 1u << 20, sr_rm = 1u << 21;
 constexpr u8 exc_illegal = 2, exc_trap = 8;
@@ -4013,7 +4022,7 @@ struct emitter {
                             b.nodes.insert(b.nodes.end(), runs[0].begin(), runs[0].end());
                             b.trace_split = static_cast<u32>(b.nodes.size());
                             b.nodes.insert(b.nodes.end(), runs[1].begin(), runs[1].end());
-                            if (const char *v = std::getenv("EMUSYNE_DSP_JIT_DIAMOND_LOG"); v && *v == '1') {
+                            if (const char *v = dumps().diamond_log; v && *v == '1') {
                                 std::fprintf(stderr, "[dsp-jit] diamond in region %04x (%s, sr %06x):\n", compiled.pc,
                                              dsp.model == kind::general ? "GP" : "EP", compiled.key.sr_high);
                                 for (u32 k = 0; k < b.nodes.size(); ++k) {
@@ -4458,7 +4467,7 @@ struct emitter {
         }
         MIR_finish_func(ctx);
         MIR_finish_module(ctx);
-        if (const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"); dump && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == compiled.pc)) {
+        if (const char *dump = dumps().dump; dump && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == compiled.pc)) {
             std::fprintf(stderr, "[dsp-jit] region %04x key sr %06x la %x top %x: %zu nodes, %zu blocks\n", compiled.pc, compiled.key.sr_high, compiled.key.la, flow.ext_top, flow.nodes.size(), blocks.size());
             for (u32 bi = 0; bi < blocks.size(); ++bi) {
                 const auto &b = blocks[bi];
@@ -4487,7 +4496,7 @@ struct emitter {
         MIR_load_external(ctx, "dsp56300_jit_read_program", reinterpret_cast<void *>(&dsp56300_jit_read_program));
         MIR_load_external(ctx, "dsp56300_jit_write_program", reinterpret_cast<void *>(&dsp56300_jit_write_program));
         FILE *gen_debug = nullptr;
-        if (const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"), *file = std::getenv("EMUSYNE_DSP_JIT_GEN_DEBUG");
+        if (const char *dump = dumps().dump, *file = dumps().gen_debug;
            dump && file && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == compiled.pc) && (gen_debug = std::fopen(file, "a"))) {
             MIR_gen_set_debug_file(ctx, gen_debug);
             MIR_gen_set_debug_level(ctx, 2);
@@ -4509,7 +4518,7 @@ struct emitter {
             compiled.machine = reinterpret_cast<uintptr_t>(func->machine_code);
             compiled.machine_bytes = func->machine_code_len;
         }
-        if (const char *v = std::getenv("EMUSYNE_DSP_JIT_DRIVER_DUMP"); compiled.code && v && *v == '1') {
+        if (const char *v = dumps().driver_dump; compiled.code && v && *v == '1') {
             const auto *b = static_cast<const u8 *>(func->machine_code);
             std::fprintf(stderr, "[dsp-jit] region %04x %p prologue:", compiled.pc, func->machine_code);
             for (size_t k = 0; k < 48 && k < func->machine_code_len; ++k) std::fprintf(stderr, " %02x", b[k]);
@@ -4695,7 +4704,7 @@ void build_driver(core &dsp, state &jit) {
     jit.drive = reinterpret_cast<drive_code>(MIR_gen(ctx, fi));
     MIR_gen(ctx, si);
     jit.return_stub = si->u.func->machine_code;
-    if (const char *v = std::getenv("EMUSYNE_DSP_JIT_DRIVER_DUMP"); v && *v == '1') {
+    if (const char *v = dumps().driver_dump; v && *v == '1') {
         const auto *b = static_cast<const u8 *>(fn->machine_code);
         std::fprintf(stderr, "[dsp-jit] driver %p (%zu bytes):", fn->machine_code, static_cast<size_t>(fn->machine_code_len));
         for (size_t k = 0; k < fn->machine_code_len; ++k) std::fprintf(stderr, " %02x", b[k]);
