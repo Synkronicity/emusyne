@@ -60,7 +60,7 @@ namespace jsm {
     }
 
     constexpr bool el1_system(systems s) {
-        return pc_system(s) || s == XBOX || s == DREAMCAST;
+        return pc_system(s) || s == XBOX || s == DREAMCAST || s == XBOX360;
     }
 
 	enum regions {

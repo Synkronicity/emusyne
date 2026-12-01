@@ -774,7 +774,7 @@ std::optional<i32> parse_command_line(i32 argc, char **argv, bool use_el1, run_c
     cfg.pc_execution = cli.pc_execution;
     cfg.pc_jit_threshold = cli.pc_jit_threshold;
     cfg.el1 = cfg.el1 && jsm::el1_system(cfg.kind) &&
-              (cfg.kind != jsm::systems::DREAMCAST || el1::dreamcast_resident());
+              ((cfg.kind != jsm::systems::DREAMCAST && cfg.kind != jsm::systems::XBOX360) || el1::dreamcast_resident());
     cfg.parse_no_render = cli.parse_no_render;
     cfg.verify_shot = cli.verify_shot || cli.bench_from != 0;
     cfg.bench_from = cli.bench_from;

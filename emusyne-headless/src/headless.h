@@ -43,6 +43,7 @@
 #include "pc_process.h"
 #endif
 #include "dc_el1.h"
+#include "x360_el1.h"
 #include "helpers/hardware_catalog.h"
 #include "helpers/debug.h"
 #include <unistd.h>

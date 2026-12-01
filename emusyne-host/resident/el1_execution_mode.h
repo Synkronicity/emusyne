@@ -47,7 +47,7 @@ inline constexpr bool dc_resident_ready =
 #endif
 
 inline bool default_resident() { return host_capabilities().resident; }
-// The Dreamcast's resident adapter is the AArch64 one.
+// The Dreamcast's and the Xbox 360's resident adapters are AArch64 ones.
 inline bool dreamcast_resident() {
     const auto &host = host_capabilities();
     return host.resident && host.isa == host_memory::instruction_set::aarch64;
