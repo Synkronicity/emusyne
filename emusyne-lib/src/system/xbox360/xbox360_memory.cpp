@@ -116,18 +116,24 @@ translation core::translate(u64 ea, access a) {
 
 // Which backing a physical address is in.
 translation core::classify(translation t, u64 physical) {
-    // RAM's protected views: bit 40 marks one, bits 32-39 choose how it is encrypted or hashed and
-    // with which key, and the low word is the RAM address. CB 8192 clears and copies itself to
-    // 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB of its data with another mode byte. The split
-    // is inferred from that use. Encryption and hashing are identity here, as software cannot see
+    // RAM's protected views. Physical bits 40-41 choose the view: 01 hashed, 11 encrypted (10 is
+    // the SoC's space); bits 32-39 the key; the low word the RAM address. That split is the Xenon
+    // emulator's reading (its PPC_MMU.cpp, documentation only), and the boot code's use fits it:
+    // CB 8192 clears and copies itself to 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB of its
+    // data under another key; the 4532 hypervisor copies each 64 KB page of itself from the hashed
+    // view onto the same RAM through the encrypted one (0x300_0004_0000 for RAM 0x40000),
+    // re-encrypting it in place. Encryption and hashing are identity here, as software cannot see
     // them, so every view is the RAM itself.
     if (physical < RAM_SIZE) {
         t.what = translation::kind::ram;
         t.physical = physical;
-    } else if ((physical >> 40) == 1 && (physical & 0xffffffffull) < RAM_SIZE) {
-        if (const u8 mode = (physical >> 32) & 0xff; !said_view_mode[mode]) {
-            said_view_mode[mode] = true;
-            report_unmodelled("xbox360 memory", "a protected RAM view (by its mode byte) read as plain RAM", mode);
+    } else if (const u64 view = physical >> 40; (view == 1 || view == 3) && (physical & 0xffffffffull) < RAM_SIZE) {
+        if (const u32 key = ((view & 2) << 7) | ((physical >> 32) & 0xff); !said_view_mode[key]) {
+            said_view_mode[key] = true;
+            report_unmodelled("xbox360 memory",
+                              view == 1 ? "a hashed RAM view (by its key byte) read as plain RAM"
+                                        : "an encrypted RAM view (by its key byte) read as plain RAM",
+                              key & 0xff);
         }
         t.what = translation::kind::ram;
         t.physical = physical & 0xffffffffull;

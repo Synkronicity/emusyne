@@ -130,7 +130,7 @@ struct core final : jsm_system {
     bool mmu_trace{};
     // Reports made on every access, said once without the report helper's lookup.
     bool said_real_mode_tlb{};
-    std::array<bool, 256> said_view_mode{};
+    std::array<bool, 512> said_view_mode{}; // hashed keys, then encrypted ones
 
 private:
     translation classify(translation t, u64 physical);

@@ -64,6 +64,13 @@ int main() {
     check(!c.tlb_translate(1, 0x100000fc, 24, false, hit), "tlbiel drops the 16 MB page");
     check(c.tlb_translate(0, 0x280000, 16, false, hit), "tlbiel leaves the 64 KB page");
 
+    // tlbiel with IS = 11 drops the whole class RB 44:51 (the hypervisor clears the TLB with 256 of
+    // these: RB = 0xC00 + class << 12). The 64 KB page is at class 0x28.
+    c.tlb_invalidate(0xC00 | (0x27ull << 12), false, true);
+    check(c.tlb_translate(0, 0x280000, 16, false, hit), "a class invalidate leaves other classes");
+    c.tlb_invalidate(0xC00 | (0x28ull << 12), false, true);
+    check(!c.tlb_translate(0, 0x280000, 16, false, hit), "a class invalidate drops its class");
+
     // An entry written at a class other than its hash's stops the core: the page sizes are wrong.
     fresh(c);
     load_entry(c, 0x112, (0x200ull << 32) | 0x11be, 0x1005);

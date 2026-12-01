@@ -183,14 +183,14 @@ bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) 
     return true;
 }
 
-// tlbie and tlbiel with IS = 0: drop the entries of RB's page size whose VA 38:(79-p) equals
-// RB 22:(63-p) (Handbook Table 4-7). L = 1 also clears the ERATs, which are not modelled: every
-// access is translated afresh.
+// tlbie and tlbiel (Handbook Table 4-7). IS is RB 52:53, its low bit ignored. IS = 0x:
+// drop the entries of RB's page size whose VA 38:(79-p) equals RB 22:(63-p). IS = 1x: drop every
+// entry of the congruence class RB 44:51 (the PPE has no tlbia: software clears the TLB with 256
+// of these). L = 1 also clears the ERATs, which are not modelled: every access is translated afresh.
 void core::tlb_invalidate(u64 rb, bool large, bool local) {
-    const u32 is = (rb >> 10) & 3;
-    if (is != 0) {
-        stop("%s with IS=%u (RB %016llx): invalidating by class or all at once is not modelled", local ? "tlbiel" : "tlbie",
-             is, static_cast<unsigned long long>(rb));
+    if ((rb >> 11) & 1) {
+        const u32 base = static_cast<u32>((rb >> 12) & 0xff) * TLB_WAYS;
+        for (u32 way = 0; way < TLB_WAYS; ++way) tlb_drop(base + way);
         return;
     }
     const u32 shift = large ? large_page_shift(rb & RPN_LP) : 12;
