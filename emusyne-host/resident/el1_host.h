@@ -106,8 +106,31 @@ using timer_handler = uint64_t (*)(void *opaque, uint64_t pc, uint64_t counter,
                                    const timer_registers &registers);
 void set_timer_handler(timer_handler handler, void *opaque);
 using checkpoint_handler = bool (*)(void *opaque, uint64_t address, fault_context &context);
+// vCPU 0's checkpoint page.
 bool set_checkpoint_page(void *page, checkpoint_handler handler, void *opaque);
+// A checkpoint page per vCPU, with its own handler and opaque. A store to it, once protected,
+// faults to that vCPU's handler on that vCPU.
+bool set_checkpoint_page(unsigned vcpu, void *page, checkpoint_handler handler, void *opaque);
+// Only a vCPU arms its own page: from guest code (this call), or from its timer or kick handler
+// on its own thread (timer_registers::protect_checkpoint). Another thread that wants it stopped
+// writes its request, then kicks it.
+bool protect_checkpoint();
+// The calling vCPU's own page.
 void unprotect_checkpoint();
+// Above one vCPU: kick(vcpu), from any thread, stops that vCPU out of guest code; before it runs
+// guest code again, on its own thread, the kick handler runs (one per process; current_vcpu()
+// names the vCPU). A vCPU out of the VM when kicked (in a host service, asleep in WFI) runs it
+// before it re-enters. Kicks before the handler runs are one kick. A kick does not end a WFI
+// sleep: wake does. What the kicker wrote before kick, the handler sees.
+using kick_handler = void (*)(void *opaque, uint64_t pc, const timer_registers &registers);
+void set_kick_handler(kick_handler handler, void *opaque);
+bool kick(unsigned vcpu);
+// The calling thread's vCPU: 0 for the VM's first thread, then in the order threads first
+// entered; ~0u for a thread with none. WHP and KVM: 0.
+unsigned current_vcpu();
+// Ends the vCPU's WFI sleep, from any thread. A wake that comes while it runs is kept and ends
+// its next WFI at once; wakes before it sleeps again are one wake.
+void wake(unsigned vcpu);
 // In-place service: it runs with C's floating-point control, FPCR 0.
 using in_place_service = void (*)(void *opaque, const fault_context &context);
 void set_in_place_service(in_place_service service, void *opaque);

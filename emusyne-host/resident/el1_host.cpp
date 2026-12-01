@@ -18,6 +18,12 @@ bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
+bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_checkpoint() { return false; }
+void set_kick_handler(kick_handler, void *) {}
+bool kick(unsigned) { return false; }
+unsigned current_vcpu() { return 0; }
+void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -93,6 +99,12 @@ bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
+bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_checkpoint() { return false; }
+void set_kick_handler(kick_handler, void *) {}
+bool kick(unsigned) { return false; }
+unsigned current_vcpu() { return 0; }
+void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }
@@ -161,6 +173,12 @@ bool timer_registers::enter_in_place() const { return false; }
 void set_in_place_service(in_place_service, void *) {}
 bool set_checkpoint_page(void *, checkpoint_handler, void *) { return false; }
 void unprotect_checkpoint() {}
+bool set_checkpoint_page(unsigned, void *, checkpoint_handler, void *) { return false; }
+bool protect_checkpoint() { return false; }
+void set_kick_handler(kick_handler, void *) {}
+bool kick(unsigned) { return false; }
+unsigned current_vcpu() { return 0; }
+void wake(unsigned) {}
 uint64_t guest_counter() { return 0; }
 uint64_t guest_counter_frequency() { return 0; }
 uint64_t host_thread_counter() { return 0; }

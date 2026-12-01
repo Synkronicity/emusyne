@@ -148,6 +148,13 @@ uint64_t *stage1_tables::child(uint64_t *entry, uint64_t address, unsigned shift
             table[n] = (base + (n << child_shift)) | attrs | type;
     }
     if (resident) asm volatile("dsb ishst" ::: "memory");
+    // Above one vCPU a block becomes its equivalent table in place. A break first would fault
+    // every vCPU using the block, the editing one too when its own code or stack lies inside.
+    if (broadcast && (old & 1)) {
+        *entry = reinterpret_cast<uint64_t>(table) | 3;
+        sync(address, true, resident);
+        return table;
+    }
     replace(entry, reinterpret_cast<uint64_t>(table) | 3, address, true, resident);
     return table;
 }
