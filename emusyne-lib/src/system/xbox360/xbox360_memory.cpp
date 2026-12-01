@@ -1,5 +1,6 @@
 #include <bit>
 #include <cstdio>
+#include <cstring>
 
 #include "helpers/report_unmodelled.h"
 #include "xbox360_bus.h"
@@ -179,11 +180,44 @@ u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
     return nullptr;
 }
 
+// A SATA port's registers (xbox360_sata.h). Its registers are little-endian; after each access the
+// port moves any DMA it is ready for, through RAM, and its interrupt is noted.
+bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value) {
+    const char *why = "";
+    const bool ok = writing ? port.write(bar, offset, size, swap_lanes(value, size), why) : port.read(bar, offset, size, value, why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at I/O %08x: SATA %s BAR%u +0x%x: %s", writing ? "write" : "read", size, io, port.name,
+                   bar, offset, why);
+        return false;
+    }
+    if (!writing) value = swap_lanes(value, size);
+    const ATA::bus_master::memory mem{this,
+        [](void *ctx, u64 address, u8 *out, u32 bytes) {
+            auto *m = static_cast<core *>(ctx);
+            if (!m->ram || address + bytes > RAM_SIZE) return false;
+            std::memcpy(out, m->ram.get() + address, bytes);
+            return true;
+        },
+        [](void *ctx, u64 address, const u8 *in, u32 bytes) {
+            auto *m = static_cast<core *>(ctx);
+            if (!m->ram || address + bytes > RAM_SIZE) return false;
+            std::memcpy(m->ram.get() + address, in, bytes);
+            return true;
+        }};
+    port.run_dma(mem);
+    if (port.irq_rose())
+        report_unmodelled("xbox360 SATA",
+                          "an interrupt raised, not delivered: the PCI bridge's routing to the interrupt controller is not modelled");
+    return true;
+}
+
 // An access to a modelled device behind a BAR: true when one took it, false with the machine stopped
 // where the device refused it, false and running where no modelled device is there.
 bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     u32 bar{}, offset{};
     const PCI::function *f = pci.nearest_bar(io, bar, offset);
+    if (f && f->bus == 1 && f->fn == 0 && (f->device == 1 || f->device == 2) && bar <= 1)
+        return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
     if (!f || bar != 0) return false;
     enum { bridge, gpu, smc_bar } device;
     if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;

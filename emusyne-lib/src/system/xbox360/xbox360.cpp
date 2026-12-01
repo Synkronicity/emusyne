@@ -88,6 +88,8 @@ void core::reset() {
     running = &threads[0];
     machine_cycles = 0;
     iic.reset();
+    sata_dvd.reset();
+    sata_hdd.reset();
     soc.reset();
     pci.reset();
     xenos_bridge.reset();

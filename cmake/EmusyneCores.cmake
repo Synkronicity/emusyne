@@ -72,7 +72,7 @@ set(EMUSYNE_CORE_SOURCES_tg16 system/tg16/ component/audio/huc6280_psg/ componen
     component/cpu/huc6280/ component/gpu/huc6202/ component/gpu/huc6260/ component/gpu/huc6270/)
 set(EMUSYNE_CORE_SOURCES_xbox system/xbox/ component/audio/ac97/ component/cpu/dsp56300/ component/cpu/x86/
     component/gpu/nvxx/ component/misc/ata/ component/scsi/ component/usb/)
-set(EMUSYNE_CORE_SOURCES_xbox360 system/xbox360/ component/cpu/ppc/)
+set(EMUSYNE_CORE_SOURCES_xbox360 system/xbox360/ component/cpu/ppc/ component/misc/ata/ component/scsi/)
 set(EMUSYNE_CORE_SOURCES_zxspectrum system/zxspectrum/ component/cpu/z80/)
 
 # The x86 CPUs each core runs, or each mode of a core with modes: the supported CPUs. Tests don't widen

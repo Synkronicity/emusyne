@@ -12,6 +12,7 @@
 #include "xbox360_bar_registers.h"
 #include "xbox360_gpu.h"
 #include "xbox360_iic.h"
+#include "xbox360_sata.h"
 #include "xbox360_pci.h"
 #include "xbox360_smc.h"
 #include "xbox360_soc.h"
@@ -113,6 +114,7 @@ struct core final : jsm_system {
     GPU::core xenos_gpu{};
     SMC::core smc{};
     IIC::core iic{};
+    SATA::port sata_dvd{"DVD drive", true}, sata_hdd{"hard disk", false};
 
     u8 post{};
     u64 frames{};
@@ -164,6 +166,7 @@ private:
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);
+    bool sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, bool writing, u64 &value);
     void run_cpu(u64 budget);
     void report_stop();
 };

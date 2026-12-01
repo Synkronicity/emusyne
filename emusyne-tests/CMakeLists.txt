@@ -386,6 +386,19 @@ if(_tests_xbox360)
     endif()
 endif()
 
+# The shared ATA parts (bus master, SATA link) that the PC, Xbox and Xbox 360 controllers use.
+emusyne_core_selected(_tests_ata pc xbox xbox360)
+if(_tests_ata)
+    add_executable(ata-shared-tests "src/system-tests/ata_shared_tests.cpp")
+    target_link_libraries(ata-shared-tests PRIVATE emusyne-lib)
+    target_include_directories(ata-shared-tests PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+    set_property(TARGET ata-shared-tests PROPERTY COMPILE_WARNING_AS_ERROR ON)
+    if(BUILD_TESTING)
+        add_test(NAME ata-shared COMMAND ata-shared-tests)
+        set_tests_properties(ata-shared PROPERTIES LABELS "offline" TIMEOUT 60)
+    endif()
+endif()
+
 # Instruction decoding for the debugger views; executes no guest code.
 add_executable(x86-disassembler-tests src/system-tests/x86_disassembler_tests.cpp
         ${CMAKE_SOURCE_DIR}/emusyne-lib/src/component/cpu/x86/x86_disassembler.cpp
