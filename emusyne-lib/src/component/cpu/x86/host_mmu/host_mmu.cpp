@@ -458,6 +458,65 @@ static bool region_names(const window_context::region_structures &region, u32 st
         if (region.page[n] == structure_page) return true;
     return false;
 }
+static void untrack_context_tables(window_context *context);
+
+static void policy_page_cleared(window_context *context, u32 linear_page) {
+    if (context->translation_permissions) context->translation_permissions[linear_page] = 0;
+}
+
+static void policy_dispatch_page_dropped(window_context *context, u32 linear_page) {
+    context->dispatch_fetch_table.erase(linear_page);
+}
+
+static void policy_dispatch_dropped(window_context *context) {
+    context->dispatch_fetch_table.clear();
+    context->unknown_fetch_tables = false;
+    context->fetch_regions.fill({});
+}
+
+static void policy_mappings_dropped(window_context *context) {
+    context->regions.fill({});
+}
+
+static void policy_context_dropped(window_context *context) {
+    untrack_context_tables(context);
+    context->mutated_tables.clear();
+}
+
+static void policy_page_mapped(u32 linear_page) {
+    if (g_context_set.current && g_context_set.translation_permissions && (g_context_set.translation_permissions[linear_page] & 0x80u))
+        note_region_structure(g_context_set.current->regions[linear_page >> 10], g_context_set.pte_address[linear_page] >> 12);
+}
+
+static void policy_code_page_protecting(u32 physical_page) {
+    if (auto &slot = string_run_slot(physical_page);
+        slot.page == physical_page + 1 && slot.released && ++slot.quiet >= 4)
+        slot = {};
+}
+#if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
+
+static void policy_context_dropping(window_context *context) {
+    const u32 watched_page = X86::mmu_watch::config().page;
+    if (watched_page < (1u << 20) && context->mapping_flags[watched_page])
+        X86::mmu_watch::note("context-revoke", watched_page << 12,
+            (context->physical_page[watched_page] - 1) << 12, 0,
+            context->pte_address ? context->pte_address[watched_page] : 0,
+            context->translation_permissions ? context->translation_permissions[watched_page] : 0,
+            context->mapping_flags[watched_page], g_backing.machine->ticks(g_backing.machine->cpu),
+            g_backing.machine->eip(g_backing.machine->cpu), false);
+}
+
+static void policy_page_published(u32 linear_page, u32 mapped_physical_page, u8 alias) {
+    X86::mmu_watch::note(alias == write_probe_alias ? "map-write-probe" :
+                         (alias & WRITE_VIEWS) ? "map-write" : "map-read",
+        linear_page << 12, mapped_physical_page << 12, 0,
+        g_context_set.pte_address ? g_context_set.pte_address[linear_page] : 0,
+        g_context_set.translation_permissions ? g_context_set.translation_permissions[linear_page] : 0,
+        g_context_set.mapping_flags[linear_page], g_backing.machine->ticks(g_backing.machine->cpu),
+        g_backing.machine->eip(g_backing.machine->cpu), false);
+}
+#endif
+
 static void clear_dispatch_alias_publications(window_context::dispatch_alias_page &alias) {
     if (alias.published.empty()) return;
     alias.published.clear();
@@ -941,12 +1000,12 @@ static void revoke_linear_view(window_context *context, u32 page) {
             context->dispatch_pages.erase(key);
             erase_dispatch_alias_page(context, key);
         }
-        context->dispatch_fetch_table.erase(page);
+        policy_dispatch_page_dropped(context, page);
     }
     revoke_views(context->pool, offset, length, flags);
     if (flags) g_counters.flush_ranges++;
     context->mapping_flags[page] = 0;
-    if (context->translation_permissions) context->translation_permissions[page] = 0;
+    policy_page_cleared(context, page);
     __atomic_store_n(&context->physical_page[page], 0, __ATOMIC_RELEASE);
 }
 
@@ -1008,10 +1067,7 @@ void invalidate(u32 linear) {
             invalidate_view(context);
 }
 
-bool page_table_write_fault(u32 physical) {
-    const u32 page = physical >> 12;
-    const bool logged = write_log_protected_page(page);
-    if (logged) write_log_store(page, true);
+static bool policy_ram_write_fault(u32 page) {
     if (g_fetch_a.page && page < ram_page_count() && g_fetch_a.page[page]) {
         for (const u32 code_physical_page : g_fetch_a.dependents[page])
         {
@@ -1035,6 +1091,14 @@ bool page_table_write_fault(u32 physical) {
         handled = true;
     }
     if (handled) g_counters.page_table_write_faults++;
+    return handled;
+}
+
+bool page_table_write_fault(u32 physical) {
+    const u32 page = physical >> 12;
+    const bool logged = write_log_protected_page(page);
+    if (logged) write_log_store(page, true);
+    const bool handled = policy_ram_write_fault(page);
     return handled || logged;
 }
 
@@ -1139,9 +1203,7 @@ void memory_timing_projection(X86::memory_timing::projection_pressure &s) {
 #include "dispatch.inc"
 
 void protect_code_page(u32 physical_page) {
-    if (auto &slot = string_run_slot(physical_page);
-        slot.page == physical_page + 1 && slot.released && ++slot.quiet >= 4)
-        slot = {};
+    policy_code_page_protecting(physical_page);
     if (!g_context_set.window_pool || !g_context_set.mapped_linear_page || !write_alias_possible(physical_page)) return;
     for (window_context *context : g_context_set.all) {
         if (context == g_context_set.current) sync_current_context();
@@ -1166,8 +1228,7 @@ void protect_code_page(u32 physical_page) {
             if (!context->mapping_flags[linear_page]) {
                 __atomic_store_n(&context->physical_page[linear_page], 0,
                                  __ATOMIC_RELEASE);
-                if (context->translation_permissions)
-                    context->translation_permissions[linear_page] = 0;
+                policy_page_cleared(context, linear_page);
             }
             g_counters.code_revokes++;
         }
@@ -1200,8 +1261,7 @@ static void revoke_write_aliases(u32 page) {
             if (!context->mapping_flags[linear_page]) {
                 __atomic_store_n(&context->physical_page[linear_page], 0,
                                  __ATOMIC_RELEASE);
-                if (context->translation_permissions)
-                    context->translation_permissions[linear_page] = 0;
+                policy_page_cleared(context, linear_page);
             }
         }
     }
@@ -1369,8 +1429,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
         g_context_set.mapped_linear_page[g_context_set.mapped_linear_pages++] = linear_page;
         g_context_set.listed_page[linear_page] = 1;
     }
-    if (g_context_set.current && g_context_set.translation_permissions && (g_context_set.translation_permissions[linear_page] & 0x80u))
-        note_region_structure(g_context_set.current->regions[linear_page >> 10], g_context_set.pte_address[linear_page] >> 12);
+    policy_page_mapped(linear_page);
     if (g_context_set.alias_head && mapped_physical_page < ram_page_count() &&
         g_context_set.alias_listed[linear_page] != mapped_physical_page + 1) {
         if (const u32 old = g_context_set.alias_listed[linear_page]) {
@@ -1403,13 +1462,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
     __atomic_store_n(&g_context_set.physical_page[linear_page], mapped_physical_page + 1,
                      __ATOMIC_RELEASE);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-    X86::mmu_watch::note(alias == write_probe_alias ? "map-write-probe" :
-                         (alias & WRITE_VIEWS) ? "map-write" : "map-read",
-        linear_page << 12, mapped_physical_page << 12, 0,
-        g_context_set.pte_address ? g_context_set.pte_address[linear_page] : 0,
-        g_context_set.translation_permissions ? g_context_set.translation_permissions[linear_page] : 0,
-        g_context_set.mapping_flags[linear_page], g_backing.machine->ticks(g_backing.machine->cpu),
-        g_backing.machine->eip(g_backing.machine->cpu), false);
+    policy_page_published(linear_page, mapped_physical_page, alias);
 #endif
 }
 

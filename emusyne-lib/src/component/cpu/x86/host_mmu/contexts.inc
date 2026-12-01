@@ -142,14 +142,7 @@ static void untrack_context_table(window_context *context, u32 page) {
 static void invalidate_context(window_context *context) {
     if (!context) return;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
-    const u32 watched_page = X86::mmu_watch::config().page;
-    if (watched_page < (1u << 20) && context->mapping_flags[watched_page])
-        X86::mmu_watch::note("context-revoke", watched_page << 12,
-            (context->physical_page[watched_page] - 1) << 12, 0,
-            context->pte_address ? context->pte_address[watched_page] : 0,
-            context->translation_permissions ? context->translation_permissions[watched_page] : 0,
-            context->mapping_flags[watched_page], g_backing.machine->ticks(g_backing.machine->cpu),
-            g_backing.machine->eip(g_backing.machine->cpu), false);
+    policy_context_dropping(context);
 #endif
     if (context->dispatch) {
         for (const auto &[key, physical_page] : context->dispatch_pages) {
@@ -162,9 +155,7 @@ static void invalidate_context(window_context *context) {
         }
         context->dispatch_pages.clear();
         clear_dispatch_alias_pages(context);
-        context->dispatch_fetch_table.clear();
-        context->unknown_fetch_tables = false;
-        context->fetch_regions.fill({});
+        policy_dispatch_dropped(context);
     }
     detail::protection_runs(context->mapped_linear_page, context->mapped_linear_pages,
                             context->mapping_flags,
@@ -177,18 +168,17 @@ static void invalidate_context(window_context *context) {
         const u32 page = context->mapped_linear_page[n];
         __atomic_store_n(&context->physical_page[page], 0, __ATOMIC_RELEASE);
         context->mapping_flags[page] = 0;
-        if (context->translation_permissions) context->translation_permissions[page] = 0;
+        policy_page_cleared(context, page);
         context->listed_page[page] = 0;
     }
     context->mapped_linear_pages = 0;
-    context->regions.fill({});
+    policy_mappings_dropped(context);
     context->token = next_context_token();
     if (context == g_context_set.current) {
         g_context_set.mapped_linear_pages = 0;
         publish_context_token(context);
     }
-    untrack_context_tables(context);
-    context->mutated_tables.clear();
+    policy_context_dropped(context);
 }
 
 // CR3 after page-table writes: a real TLB drops every entry, but only translations walked through a
