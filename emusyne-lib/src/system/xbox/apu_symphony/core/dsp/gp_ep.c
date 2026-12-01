@@ -21,6 +21,7 @@
  */
 
 #include "apu_int.h"
+#include "interp/dsp_cpu.h"
 #include "ep_yrom.h"
 #include "hle_freeverb.h"
 #include "hle_binaural.h"
