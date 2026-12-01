@@ -178,7 +178,7 @@ result run_test(const test_case &t) {
         u32 n{};
         if (!parse_value(value, v)) return {outcome::fail, "cannot read REGISTER_IN " + reg + " " + value};
         if (is_gpr(reg, n)) cpu.regs.gpr[n] = v;
-        else if (reg == "cr") cpu.regs.cr = static_cast<u32>(v);
+        else if (reg == "cr") cpu.regs.set_cr_value(static_cast<u32>(v));
         else return {outcome::fail, "REGISTER_IN names " + reg + ", which the runner does not set"};
     }
     cpu.regs.lr = RETURN_ADDRESS;
@@ -197,7 +197,7 @@ result run_test(const test_case &t) {
         u32 n{};
         if (!parse_value(value, want)) return {outcome::fail, "cannot read REGISTER_OUT " + reg + " " + value};
         if (is_gpr(reg, n)) got = cpu.regs.gpr[n];
-        else if (reg == "cr") { got = cpu.regs.cr; want &= 0xffffffffu; }
+        else if (reg == "cr") { got = cpu.regs.cr_value(); want &= 0xffffffffu; }
         else return {outcome::fail, "REGISTER_OUT names " + reg + ", which the runner does not check"};
         if (got != want) {
             char line[128];

@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <unordered_map>
 #include <cstddef>
 
@@ -163,7 +164,18 @@ static constexpr u32 XENON_DD3_PVR = 0x00710300u;
 struct regs_t {
     u64 gpr[32]{};
     u64 pc{}, lr{}, ctr{}, msr{};
-    u32 cr{}, xer{};
+    // CR as eight fields, a byte each (LT GT EQ SO in its low four bits), field 0 first: a compare
+    // writes one byte. cr_value and set_cr_value are the 32-bit register mfcr and mtcrf see.
+    std::array<u8, 8> crf{};
+    u32 xer{};
+    u32 cr_value() const {
+        u32 v = 0;
+        for (u32 f = 0; f < 8; ++f) v |= static_cast<u32>(crf[f] & 0xf) << ((7 - f) * 4);
+        return v;
+    }
+    void set_cr_value(u32 v) {
+        for (u32 f = 0; f < 8; ++f) crf[f] = static_cast<u8>((v >> ((7 - f) * 4)) & 0xf);
+    }
     u64 srr0{}, srr1{}, hsrr0{}, hsrr1{};
     u64 sprg[4]{}, hsprg[2]{};
     u64 dar{}, dsisr{};

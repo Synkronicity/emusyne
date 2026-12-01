@@ -59,11 +59,11 @@ inline u32 compare(i64 a, i64 b) {
 inline u32 compare_u(u64 a, u64 b) {
     return (static_cast<u32>(a < b) << 3) | (static_cast<u32>(a > b) << 2) | (static_cast<u32>(a == b) << 1);
 }
-inline void set_crf(core *cpu, u32 shift, u32 v) { cpu->regs.cr = (cpu->regs.cr & ~(0xfu << shift)) | (v << shift); }
+inline void set_crf(core *cpu, u32 field, u32 v) { cpu->regs.crf[field] = static_cast<u8>(v); }
 // Rc=1: CR0 from the result in the mode's width.
 template<bool SF> inline void record(core *cpu, u64 r) {
     const i64 v = SF ? static_cast<i64>(r) : static_cast<i64>(static_cast<i32>(r));
-    set_crf(cpu, 28, compare(v, 0) | so(cpu));
+    set_crf(cpu, 0, compare(v, 0) | so(cpu));
 }
 inline void set_ca(core *cpu, u64 ca) { cpu->regs.xer = (cpu->regs.xer & ~XER_CA) | (static_cast<u32>(ca) << 29); }
 inline u64 rotl32(u64 x, u32 n) {
@@ -260,7 +260,7 @@ template<bool L, bool IMM> PPC_CI_CC void h_cmp(CI_ARGS) {
         const u64 b = gpr(cpu, c->p.r.rb);
         y = L ? static_cast<i64>(b) : static_cast<i64>(static_cast<i32>(b));
     }
-    set_crf(cpu, c->p.r.crf_shift, compare(x, y) | so(cpu));
+    set_crf(cpu, c->p.r.crf, compare(x, y) | so(cpu));
     CI_NEXT;
 }
 template<bool L, bool IMM> PPC_CI_CC void h_cmpl(CI_ARGS) {
@@ -272,7 +272,7 @@ template<bool L, bool IMM> PPC_CI_CC void h_cmpl(CI_ARGS) {
         const u64 b = gpr(cpu, c->p.r.rb);
         y = L ? b : zext32(b);
     }
-    set_crf(cpu, c->p.r.crf_shift, compare_u(x, y) | so(cpu));
+    set_crf(cpu, c->p.r.crf, compare_u(x, y) | so(cpu));
     CI_NEXT;
 }
 
@@ -333,7 +333,7 @@ PPC_CI_CC void h_mflr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.lr; CI_NEXT; }
 PPC_CI_CC void h_mfctr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.ctr; CI_NEXT; }
 PPC_CI_CC void h_mtlr(CI_ARGS) { cpu->regs.lr = gpr(cpu, c->p.r.rd); CI_NEXT; }
 PPC_CI_CC void h_mtctr(CI_ARGS) { cpu->regs.ctr = gpr(cpu, c->p.r.rd); CI_NEXT; }
-PPC_CI_CC void h_mfcr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.cr; CI_NEXT; }
+PPC_CI_CC void h_mfcr(CI_ARGS) { gpr(cpu, c->p.r.rd) = cpu->regs.cr_value(); CI_NEXT; }
 
 // ---- Branches: the block's last instruction; the extension cell holds the target and the next ----
 
@@ -351,7 +351,7 @@ template<bool SF, ctr_mode CTR> inline u64 ctr_ok(core *cpu) {
 template<cond_mode COND> inline u64 cond_ok(const core *cpu, const cell *c) {
     if constexpr (COND == COND_ALWAYS) return 1;
     else {
-        const u64 bit = (cpu->regs.cr >> c->p.bc.bi_shift) & 1;
+        const u64 bit = (cpu->regs.crf[c->p.bc.field] >> c->p.bc.bit_shift) & 1;
         return COND == COND_SET ? bit : bit ^ 1;
     }
 }
@@ -392,7 +392,7 @@ inline bool f_rc(u32 op) { return op & 1; }
 inline bool f_oe(u32 op) { return (op >> 10) & 1; }
 inline i32 f_simm(u32 op) { return static_cast<i16>(op & 0xffff); }
 inline u32 f_uimm(u32 op) { return op & 0xffff; }
-inline u32 f_crf_shift(u32 op) { return (7 - ((op >> 23) & 7)) * 4; }
+inline u32 f_crf(u32 op) { return (op >> 23) & 7; }
 inline u64 mask64(u32 mb, u32 me) {
     const u64 from_mb = ~0ull >> mb, to_me = ~0ull << (63 - me);
     return mb <= me ? (from_mb & to_me) : (from_mb | to_me);
@@ -631,7 +631,7 @@ bool specialise(u32 op, u64 cia, bool sf, built &out) {
     if (name == "cmpi" || name == "cmpli" || name == "cmp" || name == "cmpl") {
         const bool l = (op >> 21) & 1;
         r3(0, f_ra(op), f_rb(op));
-        c.p.r.crf_shift = static_cast<u8>(f_crf_shift(op));
+        c.p.r.crf = static_cast<u8>(f_crf(op));
         if (name == "cmpi") c.p.r.imm = f_simm(op), c.fn = l ? &h_cmp<true, true> : &h_cmp<false, true>;
         else if (name == "cmp") c.fn = l ? &h_cmp<true, false> : &h_cmp<false, false>;
         else if (name == "cmpli") c.p.r.imm = static_cast<i32>(f_uimm(op)), c.fn = l ? &h_cmpl<true, true> : &h_cmpl<false, true>;
@@ -699,7 +699,8 @@ bool specialise(u32 op, u64 cia, bool sf, built &out) {
             return true;
         }
         const u32 bo = (op >> 21) & 31, bi = (op >> 16) & 31;
-        c.p.bc.bi_shift = static_cast<u8>(31 - bi);
+        c.p.bc.field = static_cast<u8>(bi >> 2);
+        c.p.bc.bit_shift = static_cast<u8>(3 - (bi & 3));
         const u32 kind = name == "bc" ? 0 : name == "bclr" ? 1 : 2;
         // bcctr that decrements CTR is an invalid form: the interpreter's.
         if (kind == 2 && !(bo & 4)) return false;

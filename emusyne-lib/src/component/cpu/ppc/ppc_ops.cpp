@@ -34,8 +34,7 @@ inline u64 zext32(u64 v) { return v & 0xffffffffull; }
 
 // CR fields are four bits, field 0 the most significant.
 void set_cr_field(core &c, u32 field, u32 value) {
-    const u32 shift = (7 - field) * 4;
-    c.regs.cr = (c.regs.cr & ~(0xfu << shift)) | ((value & 0xf) << shift);
+    c.regs.crf[field] = static_cast<u8>(value & 0xf);
 }
 u32 so_bit(const core &c) { return (c.regs.xer & XER_SO) ? 1 : 0; }
 u32 compare_signed(const core &c, i64 a, i64 b) { return (a < b ? 8 : a > b ? 4 : 2) | so_bit(c); }
@@ -346,7 +345,7 @@ inline u32 bo(u32 op) { return (op >> 21) & 31; }
 inline u32 bi(u32 op) { return (op >> 16) & 31; }
 inline bool lk(u32 op) { return op & 1; }
 inline bool aa(u32 op) { return op & 2; }
-bool cr_bit(const core &c, u32 bit) { return (c.regs.cr >> (31 - bit)) & 1; }
+bool cr_bit(const core &c, u32 bit) { return (c.regs.crf[bit >> 2] >> (3 - (bit & 3))) & 1; }
 
 // BO: 0x10 ignores the condition, 0x08 is the value it wants; 0x04 leaves CTR alone, 0x02 branches
 // when the decremented CTR is zero.
@@ -387,8 +386,9 @@ void op_bcctr(core &c, u32 op) {
 // ---- Condition register ----
 
 void set_cr_bit(core &c, u32 bit, bool v) {
-    const u32 m = 1u << (31 - bit);
-    c.regs.cr = v ? (c.regs.cr | m) : (c.regs.cr & ~m);
+    const u8 m = static_cast<u8>(1u << (3 - (bit & 3)));
+    u8 &f = c.regs.crf[bit >> 2];
+    f = v ? static_cast<u8>(f | m) : static_cast<u8>(f & ~m);
 }
 inline bool cba(const core &c, u32 op) { return cr_bit(c, ra(op)); }
 inline bool cbb(const core &c, u32 op) { return cr_bit(c, rb(op)); }
@@ -402,16 +402,16 @@ void op_crnor(core &c, u32 op) { set_cr_bit(c, rd(op), !(cba(c, op) || cbb(c, op
 void op_creqv(core &c, u32 op) { set_cr_bit(c, rd(op), cba(c, op) == cbb(c, op)); }
 void op_mcrf(core &c, u32 op) {
     const u32 from = (op >> 18) & 7;
-    set_cr_field(c, crf_d(op), c.regs.cr >> ((7 - from) * 4));
+    set_cr_field(c, crf_d(op), c.regs.crf[from]);
 }
 // mfocrf (bit 11 set) leaves the other fields undefined: they read as mfcr's.
-void op_mfcr(core &c, u32 op) { gpr(c, rd(op)) = c.regs.cr; }
+void op_mfcr(core &c, u32 op) { gpr(c, rd(op)) = c.regs.cr_value(); }
 void op_mtcrf(core &c, u32 op) {
     const u32 fxm = (op >> 12) & 0xff;
     u32 mask = 0;
     for (u32 f = 0; f < 8; ++f)
         if (fxm & (0x80u >> f)) mask |= 0xf0000000u >> (f * 4);
-    c.regs.cr = (c.regs.cr & ~mask) | (static_cast<u32>(gpr(c, rd(op))) & mask);
+    c.regs.set_cr_value((c.regs.cr_value() & ~mask) | (static_cast<u32>(gpr(c, rd(op))) & mask));
 }
 
 // ---- Load and store ----

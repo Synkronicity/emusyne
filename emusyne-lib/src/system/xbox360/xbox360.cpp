@@ -341,7 +341,7 @@ void core::report_stop() {
                  static_cast<unsigned long long>(r.pc), static_cast<unsigned long long>(r.lr),
                  static_cast<unsigned long long>(r.ctr));
     std::fprintf(stderr, "[xbox360]   msr %016llx  cr %08x  xer %08x\n", static_cast<unsigned long long>(r.msr),
-                 r.cr, r.xer);
+                 r.cr_value(), r.xer);
     for (u32 i = 0; i < 32; i += 4)
         std::fprintf(stderr, "[xbox360]   r%-2u %016llx  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx\n", i,
                      static_cast<unsigned long long>(r.gpr[i]), i + 1, static_cast<unsigned long long>(r.gpr[i + 1]),

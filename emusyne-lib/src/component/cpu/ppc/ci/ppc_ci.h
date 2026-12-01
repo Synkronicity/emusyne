@@ -38,12 +38,12 @@ struct alignas(16) cell {
     handler fn{};
     union payload {
         u64 raw;
-        struct { u8 rd, ra, rb, crf_shift; i32 imm; } r;      // register and immediate forms
+        struct { u8 rd, ra, rb, crf; i32 imm; } r;            // register and immediate forms
         struct { u8 rs, ra, sh, rb; u32 mask; } m;            // rotates: the low word of the mask
         struct { u32 n, unused; } entry;                      // a block's first cell: its length
         struct { u32 next, refund; } exit;                    // an exit: where, and the cells not run
         struct { u32 target, next; } jump;                    // a branch's extension cell
-        struct { u8 bi_shift, unused[3]; u32 unused2; } bc;   // a conditional branch's CR bit
+        struct { u8 field, bit_shift, unused[2]; u32 unused2; } bc; // a conditional branch's CR bit
     } p{};
 };
 static_assert(sizeof(cell) == 16, "a cell is 16 bytes");
