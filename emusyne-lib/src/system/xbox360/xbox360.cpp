@@ -62,6 +62,9 @@ void core::reset() {
     cpu.reset();
     soc.reset();
     pci.reset();
+    xenos_bridge.reset();
+    xenos_gpu.reset();
+    smc.reset();
     post = 0;
     stop_reported = false;
     sram.fill(0);

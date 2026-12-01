@@ -69,6 +69,41 @@ u8 *core::bytes_at(u64 physical, u32 size, bool writing) {
     return nullptr;
 }
 
+// An access to a modelled device behind a BAR: true when one took it, false with the machine stopped
+// where the device refused it, false and running where no modelled device is there.
+bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
+    u32 bar{}, offset{};
+    const PCI::function *f = pci.nearest_bar(io, bar, offset);
+    if (!f || bar != 0) return false;
+    enum { bridge, gpu, smc_bar } device;
+    if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;
+    else if (f->bus == 0 && f->device == 2 && f->fn == 0) device = gpu;
+    else if (f->bus == 1 && f->device == 10 && f->fn == 0) device = smc_bar;
+    else return false;
+    if (f->bus == 1) report_unmodelled("xbox360 PCI", "bus 1 reached without the host bridge's address windows");
+    char why[200];
+    if (size != 4) {
+        cpu.stop("a %u-byte %s at I/O %08x: PCI %s BAR0 +0x%x takes 32-bit accesses only here", size,
+                 writing ? "write" : "read", io, f->name, offset);
+        return false;
+    }
+    bool ok;
+    if (writing) {
+        const u32 reg = static_cast<u32>(swap_lanes(value, 4));
+        ok = device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
+             : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
+                              : smc.write(offset, reg, why, sizeof why);
+    } else {
+        u32 reg{};
+        ok = device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
+             : device == gpu  ? xenos_gpu.read(offset, reg, why, sizeof why)
+                              : smc.read(offset, reg, why, sizeof why);
+        if (ok) value = swap_lanes(reg, 4);
+    }
+    if (!ok) cpu.stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
+    return ok;
+}
+
 // An I/O-window access the flash window did not take: PCI configuration space, or a device behind a
 // BAR. Anything not modelled stops the machine, naming the PCI function and BAR it falls in.
 bool core::io_read(u32 io, u32 size, u64 &value) {
@@ -82,6 +117,8 @@ bool core::io_read(u32 io, u32 size, u64 &value) {
         value = swap_lanes(le, size);
         return true;
     }
+    if (bar_access(io, size, false, value)) return true;
+    if (cpu.stopped) return false;
     u32 bar{}, offset{};
     if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
         cpu.stop("read of %u bytes at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size, io, f->name, bar, offset);
@@ -90,7 +127,8 @@ bool core::io_read(u32 io, u32 size, u64 &value) {
     return false;
 }
 
-bool core::io_write(u32 io, u32 size, u64 value) {
+bool core::io_write(u32 io, u32 size, u64 value_in) {
+    u64 value = value_in;
     char why[200];
     if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
         if (size > 4 ||
@@ -100,6 +138,8 @@ bool core::io_write(u32 io, u32 size, u64 value) {
         }
         return true;
     }
+    if (bar_access(io, size, true, value)) return true;
+    if (cpu.stopped) return false;
     u32 bar{}, offset{};
     if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
         cpu.stop("write of %u bytes (%llx) at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size,

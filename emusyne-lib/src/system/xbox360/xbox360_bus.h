@@ -9,12 +9,15 @@
 #include "helpers/int.h"
 #include "helpers/physical_io.h"
 #include "helpers/sys_interface.h"
+#include "xbox360_bar_registers.h"
+#include "xbox360_gpu.h"
 #include "xbox360_pci.h"
+#include "xbox360_smc.h"
 #include "xbox360_soc.h"
 
 // The Xbox 360, first board (Xenon): low-level, so far up to the second boot stage. The CPU runs
-// one hardware thread; the GPU, southbridge, SMC and the flash controller's registers are not
-// here yet. An access to anything unmodelled stops the machine with a record of it.
+// one hardware thread; the GPU's and the bridge's registers are kept as written (with a report),
+// the SMC answers what is documented, and the flash controller's registers are not here yet. An access to anything unmodelled stops the machine with a record of it.
 //
 // Addresses are from Free60's boot ROM and NAND pages (notes_recipes: design-docs/X360_BRINGUP.md).
 namespace XBOX360 {
@@ -59,6 +62,10 @@ struct core final : jsm_system {
     bool firmware_ready{};
     SOC::core soc{};
     PCI::core pci{};
+    // The devices behind the BARs CB's script sets.
+    BAR::block xenos_bridge{BAR::xenos_bridge()};
+    GPU::core xenos_gpu{};
+    SMC::core smc{};
 
     u8 post{};
     u64 frames{};
@@ -90,6 +97,7 @@ private:
     u8 *bytes_at(u64 physical, u32 size, bool writing);
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);
+    bool bar_access(u32 io, u32 size, bool writing, u64 &value);
     void run_cpu(u64 budget);
     void report_stop();
 };

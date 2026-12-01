@@ -27,6 +27,9 @@ struct function {
     identity id{};
     // A bridge's header (type 1) has bus numbers at 0x18 and only two BARs.
     bool bridge{};
+    // The revision and class code (0x08) have no source; where the boot code is seen to throw the
+    // value away, it reads 0 and reports instead of stopping.
+    bool revision_discarded{};
 
     u16 command{};
     std::array<u32, 6> bars{};
@@ -51,7 +54,9 @@ struct core {
         // CB reads its device ID and takes (ID >> 4) & 0xF as the Xenos generation (1 for Xenon),
         // the numbering of pci.ids' Xenos IDs (5811, 5821, 5831, 5841): so Xenos's 5811 here, an
         // inference. Its BAR0 (CB: 0xE0000000) holds the registers CB writes at 0xE0020000.
-        {0, 1, 0, "Xenos bridge", {0x1414, 0x5811, true}},
+        // CB reads its revision (script step 1291) into SCRATCH_REG0 and, on a first-generation Xenos,
+        // overwrites it unused (step 1381).
+        {0, 1, 0, "Xenos bridge", {0x1414, 0x5811, true}, false, true},
         // libxenon reads the Xenos ID here (0xD0010000); pci.ids: 5811, Xenos GPU (Xenon).
         {0, 2, 0, "Xenos GPU", {0x1414, 0x5811, true}},
         // libxenon's addresses (ata.c, usbmain.c); pci.ids' IDs.

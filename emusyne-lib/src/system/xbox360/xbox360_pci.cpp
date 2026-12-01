@@ -1,5 +1,6 @@
 #include <cstdio>
 
+#include "helpers/report_unmodelled.h"
 #include "xbox360_pci.h"
 
 namespace XBOX360::PCI {
@@ -14,7 +15,15 @@ bool function::read(u16 reg, u32 &value, const char *&why) const {
             value = id.vendor | (static_cast<u32>(id.device) << 16);
             return true;
         case 0x04: value = command; return true; // status reads clear
-        case 0x08: why = "its revision and class code have no source"; return false;
+        case 0x08:
+            if (revision_discarded) {
+                report_unmodelled("xbox360 PCI revision and class code read with no source (discarded by the boot code): 0",
+                                  name);
+                value = 0;
+                return true;
+            }
+            why = "its revision and class code have no source";
+            return false;
         case 0x0c: why = "its header type and latency have no source"; return false;
         case 0x18:
             if (bridge) {
