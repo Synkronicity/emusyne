@@ -421,7 +421,7 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
 static void record_dispatch_fetch_table(u32 linear_page) {
     u32 table{};
     auto &tables = g_current_context->dispatch_fetch_table;
-    if (g_machine->fetch_table && g_machine->fetch_table(g_machine->cpu, linear_page << 12, table) &&
+    if (g_backing.machine->fetch_table && g_backing.machine->fetch_table(g_backing.machine->cpu, linear_page << 12, table) &&
         track_page_table(table)) {
         tables[linear_page] = table >> 12;
         note_region_structure(g_current_context->fetch_regions[linear_page >> 10], table >> 12);
@@ -517,7 +517,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         const u64 file_offset = g_dispatch_file_offset +
             static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES;
         void *mapped = map_memory(destination, HOST_DISPATCH_GUEST_PAGE_BYTES, PROT_READ,
-                            MAP_FIXED | MAP_SHARED, g_ram_fd, file_offset);
+                            MAP_FIXED | MAP_SHARED, g_backing.ram_fd, file_offset);
         if (mapped == MAP_FAILED) {
             revoke(destination, HOST_DISPATCH_GUEST_PAGE_BYTES);
             g_current_context->dispatch_pages.erase(map_key);

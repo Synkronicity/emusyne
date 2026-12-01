@@ -28,16 +28,16 @@ static void activate_context(window_context *context) {
     g_alias_listed = context->alias_listed;
     g_mapped_linear_pages = context->mapped_linear_pages;
     context->last_use = ++g_context_clock;
-    if (!g_machine) return;
+    if (!g_backing.machine) return;
 #if defined(PC_PARA_VIEWS)
     if (zero_active()) {
         zero_flush();
         g_zero_para = current_para_view();
     }
 #endif
-    if (g_machine->board_windows)
-        g_machine->board_windows(g_machine->board, g_read_window, g_write_window, g_physical_page);
-    g_machine->windows(g_machine->cpu, g_read_window, g_write_window, g_physical_page,
+    if (g_backing.machine->board_windows)
+        g_backing.machine->board_windows(g_backing.machine->board, g_read_window, g_write_window, g_physical_page);
+    g_backing.machine->windows(g_backing.machine->cpu, g_read_window, g_write_window, g_physical_page,
                        g_mapping_flags, g_pte_address, g_translation_permissions,
                        WINDOW_VIEWS > 2 ? g_window_span : 0);
     publish_context_token(context);
@@ -105,7 +105,7 @@ static window_context *allocate_context(u64 key) {
 }
 
 static u32 ram_page_count() {
-    return static_cast<u32>(g_ram_bytes >> 12);
+    return static_cast<u32>(g_backing.ram_bytes >> 12);
 }
 
 static void untrack_context_tables(window_context *context) {
@@ -115,7 +115,7 @@ static void untrack_context_tables(window_context *context) {
         context->table_page[page] = 0;
         if (g_cached_table_refs[page] && --g_cached_table_refs[page] == 0 &&
             (!g_fetch_a_page || !g_fetch_a_page[page]) && !write_log_protected_page(page))
-            (void)protect_memory(g_ram + (static_cast<u64>(page) << 12),
+            (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
     }
@@ -135,7 +135,7 @@ static void untrack_context_table(window_context *context, u32 page) {
     if (g_cached_table_refs[page]) --g_cached_table_refs[page];
     if (!g_cached_table_refs[page] && (!g_fetch_a_page || !g_fetch_a_page[page]) &&
         !write_log_protected_page(page))
-        (void)protect_memory(g_ram + (static_cast<u64>(page) << 12),
+        (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                        static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE);
 }
@@ -149,8 +149,8 @@ static void invalidate_context(window_context *context) {
             (context->physical_page[watched_page] - 1) << 12, 0,
             context->pte_address ? context->pte_address[watched_page] : 0,
             context->translation_permissions ? context->translation_permissions[watched_page] : 0,
-            context->mapping_flags[watched_page], g_machine->ticks(g_machine->cpu),
-            g_machine->eip(g_machine->cpu), false);
+            context->mapping_flags[watched_page], g_backing.machine->ticks(g_backing.machine->cpu),
+            g_backing.machine->eip(g_backing.machine->cpu), false);
 #endif
     if (context->dispatch) {
         for (const auto &[key, physical_page] : context->dispatch_pages) {
@@ -285,13 +285,13 @@ static bool invalidate_table_dependents(u32 page) {
                 if (!flags || !(context->translation_permissions[linear_page] & 0x80u) ||
                     (context->pte_address[linear_page] >> 12) != page)
                     continue;
-                const bool live = g_machine->translation_live(g_machine->cpu, linear_page << 12, page << 12);
+                const bool live = g_backing.machine->translation_live(g_backing.machine->cpu, linear_page << 12, page << 12);
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
                 X86::mmu_watch::note(live ? "pte-keep" : "pte-prune",
                     linear_page << 12, (context->physical_page[linear_page] - 1) << 12,
                     0, context->pte_address[linear_page],
                     context->translation_permissions[linear_page], flags,
-                    g_machine->ticks(g_machine->cpu), g_machine->eip(g_machine->cpu), false);
+                    g_backing.machine->ticks(g_backing.machine->cpu), g_backing.machine->eip(g_backing.machine->cpu), false);
 #endif
                 if (live) continue;
                 const u64 offset = static_cast<u64>(linear_page) << 12;

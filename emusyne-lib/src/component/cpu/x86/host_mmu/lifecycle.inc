@@ -1,8 +1,8 @@
 bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
            u8 **read_window_out, u8 **write_window_out, u32 **physical_page_out) {
-    if (g_machine) return false;
+    if (g_backing.machine) return false;
 #if defined(_WIN32)
-    if (!g_window_reserver) {
+    if (!g_backing.window_reserver) {
         std::fprintf(stderr, "[pc-hostmmu] Windows PC execution requires the resident WHP backend\n");
         return false;
     }
@@ -11,7 +11,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     const long host_page_size = sysconf(_SC_PAGESIZE);
 #endif
     if (host_page_size < 4096 || (host_page_size & (host_page_size - 1))) return false;
-    if (host_page_size != 4096 && !g_window_reserver) {
+    if (host_page_size != 4096 && !g_backing.window_reserver) {
         std::fprintf(stderr, "[pc-hostmmu] 4 KiB process pages required; use EL1 on Apple Silicon\n");
         return false;
     }
@@ -20,9 +20,9 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_host_dispatch = machine.host_dispatch;
     g_dispatch_fallback_bytes = (4096 * HOST_DISPATCH_FALLBACK_PAGES + host_page_size - 1) &
                                 ~(static_cast<size_t>(host_page_size) - 1);
-    g_ram_bytes = ram_size;
-    g_lfb_bytes = machine.lfb_bytes;
-    g_lfb_file_offset = g_ram_bytes;
+    g_backing.ram_bytes = ram_size;
+    g_backing.lfb_bytes = machine.lfb_bytes;
+    g_backing.lfb_file_offset = g_backing.ram_bytes;
     g_window_bytes = 0x1'0000'0000ull;
     g_window_span = g_window_bytes + host_page_size;
 #if defined(PC_PARA_VIEWS)
@@ -33,12 +33,12 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 #if defined(EMUSYNE_X64_PARA)
     g_window_leading_guard = host_page_size;
 #endif
-    g_dispatch_file_offset = g_ram_bytes + g_lfb_bytes;
+    g_dispatch_file_offset = g_backing.ram_bytes + g_backing.lfb_bytes;
     g_dispatch_bytes = static_cast<u64>(ram_size) * sizeof(void *);
     g_dispatch_fallback_file_offset = g_dispatch_file_offset +
         g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS;
 
-    const u64 backing_bytes = g_ram_bytes + g_lfb_bytes
+    const u64 backing_bytes = g_backing.ram_bytes + g_backing.lfb_bytes
         + (g_host_dispatch ? g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS +
                                  g_dispatch_fallback_bytes : 0)
         ;
@@ -70,25 +70,25 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
         return false;
     }
 #endif
-    void *ram = map_memory(nullptr, g_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *ram = map_memory(nullptr, g_backing.ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (ram == MAP_FAILED) {
         perror("[pc-hostmmu] map RAM");
         close_backing(fd);
         return false;
     }
-    void *lfb = g_lfb_bytes ? map_memory(nullptr, g_lfb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                     static_cast<u64>(g_lfb_file_offset)) : nullptr;
+    void *lfb = g_backing.lfb_bytes ? map_memory(nullptr, g_backing.lfb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                     static_cast<u64>(g_backing.lfb_file_offset)) : nullptr;
     if (lfb == MAP_FAILED) {
         perror("[pc-hostmmu] map LFB");
-        unmap_memory(ram, g_ram_bytes);
+        unmap_memory(ram, g_backing.ram_bytes);
         close_backing(fd);
         return false;
     }
     void *window_pool = reserve_window_pool();
     if (window_pool == MAP_FAILED) {
         perror("[pc-hostmmu] reserve windows");
-        if (lfb) unmap_memory(lfb, g_lfb_bytes);
-        unmap_memory(ram, g_ram_bytes);
+        if (lfb) unmap_memory(lfb, g_backing.lfb_bytes);
+        unmap_memory(ram, g_backing.ram_bytes);
         close_backing(fd);
         return false;
     }
@@ -129,8 +129,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
                 unmap_memory(dispatch_fallback_page,
                        g_dispatch_fallback_bytes);
             release_window_pool(window_pool);
-            if (lfb) unmap_memory(lfb, g_lfb_bytes);
-            unmap_memory(ram, g_ram_bytes);
+            if (lfb) unmap_memory(lfb, g_backing.lfb_bytes);
+            unmap_memory(ram, g_backing.ram_bytes);
             close_backing(fd);
             return false;
         }
@@ -169,34 +169,34 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             unmap_memory(dispatch_fallback_page,
                    g_dispatch_fallback_bytes);
         }
-        if (lfb) unmap_memory(lfb, g_lfb_bytes);
-        unmap_memory(ram, g_ram_bytes);
+        if (lfb) unmap_memory(lfb, g_backing.lfb_bytes);
+        unmap_memory(ram, g_backing.ram_bytes);
         close_backing(fd);
         return false;
     }
     memcpy(ram, old_ram, ram_size);
 
-    g_client = machine;
+    g_backing.bound_client = machine;
 #if defined(PC_PARA_VIEWS)
     g_zero_view = X86::host_zero_base;
     g_zero_para = ~0u;
 #endif
-    g_machine = &g_client;
+    g_backing.machine = &g_backing.bound_client;
 #if defined(PC_CODE_WRITE_PROFILE)
     g_code_fault_frame_current = {};
     g_code_fault_frames.clear();
     g_code_fault_frame_stamp.assign(ram_size >> 12, 0);
     g_code_fault_frame_epoch = 1;
 #endif
-    g_ram = static_cast<u8 *>(ram);
+    g_backing.ram = static_cast<u8 *>(ram);
 #if !defined(_WIN32)
-    if (!g_window_reserver) {
-        void *host = map_memory(nullptr, g_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        g_host_ram = host == MAP_FAILED ? nullptr : static_cast<u8 *>(host);
+    if (!g_backing.window_reserver) {
+        void *host = map_memory(nullptr, g_backing.ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        g_backing.host_ram = host == MAP_FAILED ? nullptr : static_cast<u8 *>(host);
     }
 #endif
-    g_lfb = static_cast<u8 *>(lfb);
-    if (machine.attach_lfb) machine.attach_lfb(machine.board, g_lfb);
+    g_backing.lfb = static_cast<u8 *>(lfb);
+    if (machine.attach_lfb) machine.attach_lfb(machine.board, g_backing.lfb);
     g_window_pool = static_cast<u8 *>(window_pool);
 #if defined(PC_PARA_VIEWS)
     g_read_window = g_write_window = g_window_pool + X86::host_mmu_para_view_offset(g_window_span, 0);
@@ -218,7 +218,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_write_log_protected.assign(ram_size >> 12, 0);
     g_write_log_written.assign(((ram_size >> 12) + 63) / 64, 0);
 #if !defined(_WIN32)
-    if (g_host_ram) {
+    if (g_backing.host_ram) {
         g_write_log_foreign = std::make_unique<std::atomic<u64>[]>(g_write_log_written.size());
         for (size_t w = 0; w < g_write_log_written.size(); ++w) g_write_log_foreign[w].store(0, std::memory_order_relaxed);
     }
@@ -280,7 +280,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_contexts.push_back(initial_context);
     g_current_context = initial_context;
     g_context_clock = 1;
-    g_ram_fd = fd;
+    g_backing.ram_fd = fd;
     g_read_maps = g_write_maps = g_flushes = g_flush_ranges = g_bails = 0;
     g_faults = g_map_calls = g_batched_pages = 0;
     g_invlpgs = 0;
@@ -317,11 +317,11 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
             "\n",
             g_read_window, g_write_window,
             static_cast<unsigned long long>(g_window_bytes >> 30),
-            static_cast<f64>(g_ram_bytes) / 1048576.0,
-            static_cast<f64>(g_lfb_bytes) / 1048576.0
+            static_cast<f64>(g_backing.ram_bytes) / 1048576.0,
+            static_cast<f64>(g_backing.lfb_bytes) / 1048576.0
             , g_host_dispatch ? "on" : "off"
             );
-    *ram_out = g_ram;
+    *ram_out = g_backing.ram;
     *read_window_out = g_read_window;
     *write_window_out = g_write_window;
     *physical_page_out = g_physical_page;
@@ -329,7 +329,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
 }
 
 void print_counters() {
-    if (!g_machine || !console_diagnostics) return;
+    if (!g_backing.machine || !console_diagnostics) return;
     fprintf(stderr,
             "[pc-hostmmu] read-maps=%llu write-maps=%llu flushes=%llu ranges=%llu "
             "code-revokes=%llu mprotect-fallbacks=%llu software-block bails=%llu\n",
@@ -475,7 +475,7 @@ void print_counters() {
 }
 
 void teardown() {
-    if (!g_machine) return;
+    if (!g_backing.machine) return;
     print_counters();
 #if defined(PC_PARA_VIEWS)
     if (zero_active()) zero_flush();
@@ -517,13 +517,13 @@ void teardown() {
     }
 #endif
     publish_context_token(nullptr);
-    if (g_machine)
-        g_machine->context(g_machine->cpu, 0, 0, nullptr, nullptr);
+    if (g_backing.machine)
+        g_backing.machine->context(g_backing.machine->cpu, 0, 0, nullptr, nullptr);
 #if !defined(_WIN32)
     sigaction(SIGSEGV, &g_old_segv, nullptr);
     sigaction(SIGBUS, &g_old_bus, nullptr);
 #endif
-    if (g_machine->attach_lfb) g_machine->attach_lfb(g_machine->board, nullptr);
+    if (g_backing.machine->attach_lfb) g_backing.machine->attach_lfb(g_backing.machine->board, nullptr);
     for (window_context *context : g_contexts) {
         release_window_pool(context->pool);
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);
@@ -542,9 +542,9 @@ void teardown() {
         delete context;
     }
     g_contexts.clear();
-    if (g_lfb) unmap_memory(g_lfb, g_lfb_bytes);
-    unmap_memory(g_ram, g_ram_bytes);
-    if (g_host_ram) unmap_memory(g_host_ram, g_ram_bytes);
+    if (g_backing.lfb) unmap_memory(g_backing.lfb, g_backing.lfb_bytes);
+    unmap_memory(g_backing.ram, g_backing.ram_bytes);
+    if (g_backing.host_ram) unmap_memory(g_backing.host_ram, g_backing.ram_bytes);
     if (g_dispatch_physical)
         unmap_memory(g_dispatch_physical, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS);
     if (g_dispatch_fallback_page)
@@ -563,9 +563,9 @@ void teardown() {
     g_write_log_thread = 0;
 #endif
     g_fetch_a_dependents.clear();
-    close_backing(g_ram_fd);
-    g_machine = nullptr;
-    g_ram = g_host_ram = g_lfb = g_read_window = g_write_window = g_window_pool = nullptr;
+    close_backing(g_backing.ram_fd);
+    g_backing.machine = nullptr;
+    g_backing.ram = g_backing.host_ram = g_backing.lfb = g_read_window = g_write_window = g_window_pool = nullptr;
     g_physical_page = nullptr;
     g_pte_address = nullptr;
     g_mapped_linear_page = nullptr;
@@ -575,7 +575,7 @@ void teardown() {
     g_fetch_a_page = nullptr;
     g_current_context = nullptr;
     g_mapped_linear_pages = 0;
-    g_ram_bytes = g_lfb_bytes = g_lfb_file_offset = 0;
+    g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
     g_window_bytes = g_window_span = g_window_pool_bytes = 0;
     g_window_leading_guard = 0;
     g_dispatch_physical = g_dispatch_fallback_page = nullptr;
@@ -602,5 +602,5 @@ void teardown() {
     g_dispatch_parked.clear();
     g_dispatch_fallback_bytes = 0;
     g_host_dispatch = false;
-    g_ram_fd = -1;
+    g_backing.ram_fd = -1;
 }

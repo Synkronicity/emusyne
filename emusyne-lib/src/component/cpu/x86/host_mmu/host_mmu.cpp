@@ -50,23 +50,33 @@
 
 namespace X86::host_mmu {
 
-static client g_client{};
-static client *g_machine{};
-static mapping_backend g_mapping_backend{};
-static void *(*g_window_reserver)(size_t){};
+struct backing_state {
+    client bound_client{};
+    client *machine{};
+    mapping_backend backend{};
+    void *(*window_reserver)(size_t){};
+    u8 *ram{};
+    u8 *host_ram{};
+    u8 *lfb{};
+    u64 ram_bytes{};
+    u64 lfb_bytes{};
+    u64 lfb_file_offset{};
+    i32 ram_fd{-1};
+};
+static backing_state g_backing;
 
 bool prepare_resident_layout(void *(*reserve)(size_t)) {
-    if (g_machine || !reserve) return false;
-    g_window_reserver = reserve;
+    if (g_backing.machine || !reserve) return false;
+    g_backing.window_reserver = reserve;
     return true;
 }
 
 static void *map_memory(void *address, size_t bytes, i32 prot, i32 flags, i32 fd, u64 offset) {
-    if (g_mapping_backend.map)
-        return g_mapping_backend.map(g_mapping_backend.opaque, address, bytes, prot, flags,
+    if (g_backing.backend.map)
+        return g_backing.backend.map(g_backing.backend.opaque, address, bytes, prot, flags,
                                       fd, static_cast<u64>(offset));
-    if (g_window_reserver && !address && prot == PROT_NONE && fd == -1 &&
-        (flags & MAP_ANON) && !(flags & MAP_FIXED)) return g_window_reserver(bytes);
+    if (g_backing.window_reserver && !address && prot == PROT_NONE && fd == -1 &&
+        (flags & MAP_ANON) && !(flags & MAP_FIXED)) return g_backing.window_reserver(bytes);
 #if defined(_WIN32)
     return win32::map(address, bytes, prot, flags, fd, offset);
 #else
@@ -75,8 +85,8 @@ static void *map_memory(void *address, size_t bytes, i32 prot, i32 flags, i32 fd
 }
 
 static i32 protect_memory(void *address, size_t bytes, i32 prot) {
-    if (g_mapping_backend.protect)
-        return g_mapping_backend.protect(g_mapping_backend.opaque, address, bytes, prot);
+    if (g_backing.backend.protect)
+        return g_backing.backend.protect(g_backing.backend.opaque, address, bytes, prot);
 #if defined(_WIN32)
     return win32::protect(address, bytes, prot);
 #else
@@ -85,8 +95,8 @@ static i32 protect_memory(void *address, size_t bytes, i32 prot) {
 }
 
 static i32 unmap_memory(void *address, size_t bytes) {
-    if (g_mapping_backend.unmap)
-        return g_mapping_backend.unmap(g_mapping_backend.opaque, address, bytes);
+    if (g_backing.backend.unmap)
+        return g_backing.backend.unmap(g_backing.backend.opaque, address, bytes);
 #if defined(_WIN32)
     return win32::unmap(address, bytes);
 #else
@@ -102,9 +112,6 @@ static void close_backing(i32 fd) {
 #endif
 }
 
-static u8 *g_ram{};
-static u8 *g_host_ram{};
-static u8 *g_lfb{};
 static u8 *g_read_window{};
 static u8 *g_write_window{};
 #if defined(PC_CI_SUPERVISOR_WINDOWS)
@@ -138,9 +145,6 @@ static u64 g_pressure_new_live_maps{};
 #endif
 static u8 *g_fetch_a_page{};
 static std::vector<std::vector<u32>> g_fetch_a_dependents;
-static u64 g_ram_bytes{};
-static u64 g_lfb_bytes{};
-static u64 g_lfb_file_offset{};
 static u64 g_window_bytes{};
 static u64 g_window_span{};
 static u64 g_window_pool_bytes{};
@@ -156,7 +160,6 @@ static void release_window_pool(void *pool) {
                  g_window_pool_bytes + g_window_leading_guard);
 }
 
-static i32 g_ram_fd{-1};
 #if !defined(_WIN32)
 static struct sigaction g_old_segv{}, g_old_bus{};
 #endif
@@ -220,8 +223,8 @@ static bool commit_dispatch_page(u32 index) {
     void *const at = g_dispatch_physical + start;
     const auto bytes = static_cast<size_t>(
         std::min(DISPATCH_COMMIT_CHUNK, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS - start));
-    const i32 error = g_mapping_backend.commit
-        ? g_mapping_backend.commit(g_mapping_backend.opaque, at, bytes) : win32::commit(at, bytes);
+    const i32 error = g_backing.backend.commit
+        ? g_backing.backend.commit(g_backing.backend.opaque, at, bytes) : win32::commit(at, bytes);
     if (error) {
         if (!g_dispatch_commit_reported) win32::report_commit_failure(at, bytes, error);
         g_dispatch_commit_reported = true;
@@ -468,11 +471,11 @@ static u64 this_thread_id() {
 static std::unique_ptr<std::atomic<u64>[]> g_write_log_foreign;
 static std::atomic<bool> g_write_log_foreign_any{};
 static bool foreign_protected_store(u32 page) {
-    if (!g_host_ram || !g_write_log_thread || !g_write_log_foreign || page >= g_write_log_protected.size() ||
+    if (!g_backing.host_ram || !g_write_log_thread || !g_write_log_foreign || page >= g_write_log_protected.size() ||
         this_thread_id() == g_write_log_thread || (g_cached_table_refs && g_cached_table_refs[page]) ||
         (g_fetch_a_page && g_fetch_a_page[page]))
         return false;
-    if (protect_memory(g_ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
+    if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE) != 0)
         return false;
     g_write_log_foreign[page >> 6].fetch_or(u64{1} << (page & 63), std::memory_order_release);
@@ -491,7 +494,7 @@ static void write_log_store(u32 page, bool open_primary) {
     g_write_log_stores++;
     if (open_primary && !(g_cached_table_refs && g_cached_table_refs[page]) &&
         !(g_fetch_a_page && g_fetch_a_page[page]))
-        (void)protect_memory(g_ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
+        (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                              PROT_READ | PROT_WRITE);
 }
 
@@ -501,20 +504,20 @@ static u64 g_context_mutation_invalidations{}, g_context_mutation_pages{};
 static u64 g_context_suffix_invalidations{};
 
 bool install_mapping_backend(const mapping_backend &backend) {
-    if (!g_machine || g_mapping_backend.map || !backend.backing || !backend.window ||
+    if (!g_backing.machine || g_backing.backend.map || !backend.backing || !backend.window ||
         !backend.map || !backend.protect || !backend.unmap || g_mapped_linear_pages)
         return false;
     for (auto *context : g_contexts) {
         if (context->mapped_linear_pages) return false;
         if (!context->dispatch_pages.empty()) return false;
     }
-    if (!backend.backing(backend.opaque, g_ram_fd, 0, g_ram, g_ram_bytes) ||
-        (g_lfb_bytes && !backend.backing(backend.opaque, g_ram_fd, g_lfb_file_offset, g_lfb, g_lfb_bytes)))
+    if (!backend.backing(backend.opaque, g_backing.ram_fd, 0, g_backing.ram, g_backing.ram_bytes) ||
+        (g_backing.lfb_bytes && !backend.backing(backend.opaque, g_backing.ram_fd, g_backing.lfb_file_offset, g_backing.lfb, g_backing.lfb_bytes)))
         return false;
     if (g_host_dispatch &&
-        (!backend.backing(backend.opaque, g_ram_fd, g_dispatch_file_offset,
+        (!backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch_file_offset,
                           g_dispatch_physical, g_dispatch_bytes * HOST_DISPATCH_BACKING_BANKS) ||
-         !backend.backing(backend.opaque, g_ram_fd, g_dispatch_fallback_file_offset,
+         !backend.backing(backend.opaque, g_backing.ram_fd, g_dispatch_fallback_file_offset,
                           g_dispatch_fallback_page, g_dispatch_fallback_bytes)))
         return false;
     if (g_dispatch_slow_aperture &&
@@ -526,11 +529,11 @@ bool install_mapping_backend(const mapping_backend &backend) {
         if (context->dispatch &&
             !backend.window(backend.opaque, context->dispatch, HOST_DISPATCH_TOTAL_BYTES)) return false;
     }
-    g_mapping_backend = backend;
+    g_backing.backend = backend;
     return true;
 }
 
-void remove_mapping_backend() { g_mapping_backend = {}; }
+void remove_mapping_backend() { g_backing.backend = {}; }
 
 #if defined(PC_CODE_WRITE_PROFILE)
 struct code_fault_frame_sample {
@@ -548,17 +551,17 @@ static u32 next_context_token() {
 }
 
 static void publish_context_token(window_context *context) {
-    if (!g_machine) return;
+    if (!g_backing.machine) return;
     u8 *dispatch{}, *slow{};
     dispatch = g_host_dispatch && context ? context->dispatch : nullptr;
     slow = g_host_dispatch ? g_dispatch_slow_aperture : nullptr;
-    g_machine->context(g_machine->cpu, context ? context->token : 0,
+    g_backing.machine->context(g_backing.machine->cpu, context ? context->token : 0,
                        context ? context->key : 0, dispatch, slow);
 }
 
 static void revoke(void *address, size_t length) {
-    if (g_mapping_backend.unmap) {
-        if (g_mapping_backend.unmap(g_mapping_backend.opaque, address, length)) std::abort();
+    if (g_backing.backend.unmap) {
+        if (g_backing.backend.unmap(g_backing.backend.opaque, address, length)) std::abort();
         return;
     }
     if (protect_memory(address, length, PROT_NONE) == 0) return;
@@ -573,7 +576,7 @@ static bool g_zero_view{};
 static u32 g_zero_para{~0u};
 static constexpr u64 zero_view_bytes = 1ull << 32;
 static bool zero_excluded(u64 page) { return page == 0x7ffe0 || page == 0x7ffe8; }
-static bool zero_active() { return g_zero_view && g_mapping_backend.map; }
+static bool zero_active() { return g_zero_view && g_backing.backend.map; }
 
 template<class F> static void zero_ranges(u64 offset, u64 length, F &&fn) {
     const u64 end = std::min(offset + length, zero_view_bytes);
@@ -588,7 +591,7 @@ template<class F> static void zero_ranges(u64 offset, u64 length, F &&fn) {
 }
 
 static u32 current_para_view() {
-    const u32 write = g_machine->projection(g_machine->cpu, true);
+    const u32 write = g_backing.machine->projection(g_backing.machine->cpu, true);
     return write == 3 ? 1 : write == 4 ? 2 : 0;
 }
 
@@ -628,7 +631,7 @@ static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
 }
 #if defined(PC_PARA_VIEWS)
 static bool map_para_views(u32 view, u32 linear, u64 offset, u32 count) {
-    const u32 supervisor = g_machine->projection(g_machine->cpu, true) == 3 ? 1 : 2;
+    const u32 supervisor = g_backing.machine->projection(g_backing.machine->cpu, true) == 3 ? 1 : 2;
     zero_reproject();
     for (u32 para = 0; para < PARA_VIEWS; ++para) {
         const u8 read = para_read_bit[para], write = para_write_bit[para];
@@ -645,12 +648,12 @@ static bool map_para_views(u32 view, u32 linear, u64 offset, u32 count) {
             const u64 at = static_cast<u64>(n) << 12;
             const i32 protection = PROT_READ | (rw ? PROT_WRITE : 0);
             if (!zero && map_memory(base + linear + at, static_cast<size_t>(run) << 12, protection,
-                                    MAP_FIXED | MAP_SHARED, g_ram_fd, offset + at) == MAP_FAILED) return false;
+                                    MAP_FIXED | MAP_SHARED, g_backing.ram_fd, offset + at) == MAP_FAILED) return false;
             bool zero_failed = false;
             if (zero)
                 zero_ranges(linear + at, static_cast<u64>(run) << 12, [&](u64 to, u64 bytes) {
                     zero_failed |= map_memory(reinterpret_cast<void *>(to), bytes, protection, MAP_FIXED | MAP_SHARED,
-                                              g_ram_fd, offset + at + (to - (linear + at))) == MAP_FAILED;
+                                              g_backing.ram_fd, offset + at + (to - (linear + at))) == MAP_FAILED;
                 });
             if (zero_failed) return false;
             n += run;
@@ -758,12 +761,12 @@ static bool handle_host_dispatch_fault(u8 *address) {
         return false;
     const u8 bank = slow ? X86::NATIVE_HOST_DISPATCH_SLOW_BANK
                          : static_cast<u8>((fault - aperture) / HOST_DISPATCH_APERTURE_BYTES);
-    void *fallback = g_machine->fallback(g_machine->cpu, bank);
+    void *fallback = g_backing.machine->fallback(g_backing.machine->cpu, bank);
     if (!refresh_dispatch_fallback(bank, fallback)) return false;
     void *destination = reinterpret_cast<void *>(fault & ~(4096 - 1));
     constexpr u64 fallback_bank_offset = 0;
     void *mapped = map_memory(destination, 4096, PROT_READ,
-                        MAP_FIXED | MAP_SHARED, g_ram_fd,
+                        MAP_FIXED | MAP_SHARED, g_backing.ram_fd,
                         static_cast<u64>(g_dispatch_fallback_file_offset +
                                            fallback_bank_offset));
     if (mapped == MAP_FAILED) return false;
@@ -786,7 +789,7 @@ void flush() {
     g_flushes++;
     u64 key{};
     u32 directory[1024]{};
-    const bool has_context = g_machine->snapshot(g_machine->cpu, key, directory);
+    const bool has_context = g_backing.machine->snapshot(g_backing.machine->cpu, key, directory);
     if (has_context) {
         g_context_switches++;
         const auto retire_written = [](window_context *context) {
@@ -984,13 +987,13 @@ bool page_table_write_fault(u32 physical) {
     bool handled = invalidate_table_dependents(page);
     if (g_fetch_a_page && page < ram_page_count() && g_fetch_a_page[page]) {
         g_fetch_a_page[page] = 0;
-        if (g_machine) {
-            g_machine->fetch_table_written(g_machine->cpu);
+        if (g_backing.machine) {
+            g_backing.machine->fetch_table_written(g_backing.machine->cpu);
         }
         const bool still_protected =
             (g_cached_table_refs && g_cached_table_refs[page]) || write_log_protected_page(page);
         if (!still_protected)
-            (void)protect_memory(g_ram + (static_cast<u64>(page) << 12),
+            (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
         g_fetch_a_write_faults++;
@@ -1011,7 +1014,7 @@ void prepare_internal_write(u32 physical, bool before) {
     if (before) g_internal_ad_releases++;
     if (before && write_log_protected_page(page)) write_log_store(page, false);
     const i32 protection = before ? (PROT_READ | PROT_WRITE) : PROT_READ;
-    if (protect_memory(g_ram + (static_cast<u64>(page) << 12),
+    if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                  static_cast<size_t>(1) << 12, protection) == 0) return;
     if (context_protected) (void)invalidate_table_dependents(page);
     if (fetch_protected) {
@@ -1023,8 +1026,8 @@ void prepare_internal_write(u32 physical, bool before) {
         }
         g_fetch_a_dependents[page].clear();
         g_fetch_a_page[page] = 0;
-        if (g_machine)
-            g_machine->fetch_table_written(g_machine->cpu);
+        if (g_backing.machine)
+            g_backing.machine->fetch_table_written(g_backing.machine->cpu);
     }
 }
 
@@ -1175,7 +1178,7 @@ bool track_page_table(u32 physical_page) {
     if (page >= ram_page_count()) return false;
     if (g_current_context->table_page[page]) return true;
     if (!g_cached_table_refs[page] &&
-        protect_memory(g_ram + (static_cast<u64>(page) << 12),
+        protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                  static_cast<size_t>(1) << 12, PROT_READ) != 0) {
         invalidate_context(g_current_context);
         return false;
@@ -1189,7 +1192,7 @@ bool track_page_table(u32 physical_page) {
 }
 
 bool write_log_reprotect(const u64 *bits, size_t pages) {
-    if (!g_ram || pages > g_write_log_protected.size()) return false;
+    if (!g_backing.ram || pages > g_write_log_protected.size()) return false;
 #if !defined(_WIN32)
     g_write_log_thread = this_thread_id();
 #endif
@@ -1198,7 +1201,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
     u32 run = 0, run_pages = 0;
     const auto protect_run = [&] {
         if (!run_pages) return true;
-        if (protect_memory(g_ram + (static_cast<u64>(run) << 12), static_cast<size_t>(run_pages) << 12,
+        if (protect_memory(g_backing.ram + (static_cast<u64>(run) << 12), static_cast<size_t>(run_pages) << 12,
                            PROT_READ) != 0)
             return false;
         for (u32 page = run; page < run + run_pages; ++page) {
@@ -1224,14 +1227,14 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
 }
 
 bool write_log_fetch(u64 *bits, size_t pages) {
-    if (!g_ram || pages > g_write_log_protected.size()) return false;
+    if (!g_backing.ram || pages > g_write_log_protected.size()) return false;
     std::copy_n(g_write_log_written.begin(), (pages + 63) / 64, bits);
     return true;
 }
 
 bool write_log_protected(u32 physical) { return write_log_protected_page(physical >> 12); }
 
-u8 *host_view() { return g_host_ram; }
+u8 *host_view() { return g_backing.host_ram; }
 
 bool write_log_take_foreign() {
 #if !defined(_WIN32)
@@ -1249,7 +1252,7 @@ bool write_log_take_foreign() {
 }
 
 bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
-    if (!g_ram || !g_fetch_a_page) return false;
+    if (!g_backing.ram || !g_fetch_a_page) return false;
     const u32 page = structure_physical >> 12;
     if (page >= ram_page_count()) return false;
     if (g_fetch_a_page[page]) {
@@ -1263,7 +1266,7 @@ bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
     const bool already_protected =
         g_cached_table_refs && g_cached_table_refs[page];
     if (!already_protected &&
-        protect_memory(g_ram + (static_cast<u64>(page) << 12),
+        protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                  static_cast<size_t>(1) << 12, PROT_READ) != 0)
         return false;
     g_fetch_a_page[page] = 1;
@@ -1298,7 +1301,7 @@ bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
 }
 
 bool write_alias_requires_fault(u32 physical) {
-    if (!g_ram) return false;
+    if (!g_backing.ram) return false;
     const u32 page = physical >> 12;
     if (page >= ram_page_count()) return false;
     return (g_cached_table_refs && g_cached_table_refs[page]) ||
@@ -1365,24 +1368,24 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
         linear_page << 12, mapped_physical_page << 12, 0,
         g_pte_address ? g_pte_address[linear_page] : 0,
         g_translation_permissions ? g_translation_permissions[linear_page] : 0,
-        g_mapping_flags[linear_page], g_machine->ticks(g_machine->cpu),
-        g_machine->eip(g_machine->cpu), false);
+        g_mapping_flags[linear_page], g_backing.machine->ticks(g_backing.machine->cpu),
+        g_backing.machine->eip(g_backing.machine->cpu), false);
 #endif
 }
 
 
 bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
-    if (!g_window_pool || !g_ram) return false;
+    if (!g_window_pool || !g_backing.ram) return false;
     if (!count || count > (1u << 20) || (linear & 0xFFFu) || (physical & 0xFFFu))
         return false;
-    const bool lfb = physical >= g_machine->lfb_base &&
-                     physical - g_machine->lfb_base < g_lfb_bytes;
+    const bool lfb = physical >= g_backing.machine->lfb_base &&
+                     physical - g_backing.machine->lfb_base < g_backing.lfb_bytes;
     if (lfb) {
-        if (static_cast<u64>(physical - g_machine->lfb_base) +
-                static_cast<u64>(count) * 4096 > g_lfb_bytes)
+        if (static_cast<u64>(physical - g_backing.machine->lfb_base) +
+                static_cast<u64>(count) * 4096 > g_backing.lfb_bytes)
             return false;
     } else if (static_cast<u64>(physical) + static_cast<u64>(count) * 4096 >
-               g_ram_bytes) {
+               g_backing.ram_bytes) {
         return false;
     }
     if (write && !lfb) {
@@ -1390,15 +1393,15 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
             if (write_alias_requires_fault(physical + n * 4096)) return false;
     }
     const u64 offset = lfb
-        ? g_lfb_file_offset +
-              static_cast<u64>(physical - g_machine->lfb_base)
+        ? g_backing.lfb_file_offset +
+              static_cast<u64>(physical - g_backing.machine->lfb_base)
         : static_cast<u64>(physical);
     if (write && !lfb)
         for (u32 n = 0; n < count; n++)
             if (write_log_protected_page((physical >> 12) + n)) write_log_store((physical >> 12) + n, true);
 #if defined(PC_PARA_VIEWS)
-    const u32 view = g_machine->projection(g_machine->cpu, write);
-    const u8 alias = static_cast<u8>((1u << view) | (write ? 1u << g_machine->projection(g_machine->cpu, false) : 0u));
+    const u32 view = g_backing.machine->projection(g_backing.machine->cpu, write);
+    const u8 alias = static_cast<u8>((1u << view) | (write ? 1u << g_backing.machine->projection(g_backing.machine->cpu, false) : 0u));
     g_map_calls++;
 #else
     const i32 protection = PROT_READ | (write ? PROT_WRITE : 0);
@@ -1412,7 +1415,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
         const u64 at = static_cast<u64>(n) << 12;
         if (!keep) {
             if (map_memory(g_window_pool + linear + at, static_cast<size_t>(run) << 12, protection,
-                           MAP_FIXED | MAP_SHARED, g_ram_fd, offset + at) == MAP_FAILED) {
+                           MAP_FIXED | MAP_SHARED, g_backing.ram_fd, offset + at) == MAP_FAILED) {
                 for (u32 back = 0; back < n; back++)
                     if (!(g_mapping_flags[(linear >> 12) + back] & ALL_VIEWS))
                         revoke(g_window_pool + linear + (static_cast<u64>(back) << 12), 4096);
@@ -1505,7 +1508,7 @@ void note_code_page_fault(u32 physical, bool hits_decoded_chunk) {
 #endif
 
 void unblock_fault_signals() {
-    if (g_mapping_backend.map) return;
+    if (g_backing.backend.map) return;
 #if !defined(_WIN32)
     sigset_t signals;
     sigemptyset(&signals);

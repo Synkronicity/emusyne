@@ -1,17 +1,17 @@
 static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0ull, bool resident = false, u64 pc = 0,
                           const u64 *gprs = nullptr) {
-    if (g_machine && handle_host_dispatch_fault(address)) return true;
-    if (g_machine && address >= g_ram && address < g_ram + g_ram_bytes) {
+    if (g_backing.machine && handle_host_dispatch_fault(address)) return true;
+    if (g_backing.machine && address >= g_backing.ram && address < g_backing.ram + g_backing.ram_bytes) {
 #if !defined(_WIN32)
-        if (foreign_protected_store(static_cast<u32>(address - g_ram) >> 12)) return true;
+        if (foreign_protected_store(static_cast<u32>(address - g_backing.ram) >> 12)) return true;
 #endif
-        return page_table_write_fault(static_cast<u32>(address - g_ram));
+        return page_table_write_fault(static_cast<u32>(address - g_backing.ram));
     }
 #if defined(PC_PARA_VIEWS)
-    if (g_machine && zero_active() && resident) {
+    if (g_backing.machine && zero_active() && resident) {
         const u64 at = reinterpret_cast<u64>(address);
-        const bool guest = at >= 4096 || (g_machine->native && g_machine->native(g_machine->cpu)) ||
-                           (g_machine->ci_site && g_machine->ci_site(g_machine->cpu, pc, gprs));
+        const bool guest = at >= 4096 || (g_backing.machine->native && g_backing.machine->native(g_backing.machine->cpu)) ||
+                           (g_backing.machine->ci_site && g_backing.machine->ci_site(g_backing.machine->cpu, pc, gprs));
         if (guest && (at < (64ull << 30) || at >= (0xffffull << 48))) {
             if (error == ~0ull) return false;
             write = (error & 2) != 0;
@@ -31,12 +31,12 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
         }
     }
 #endif
-    if (g_machine && g_window_leading_guard && address >= g_window_pool - g_window_leading_guard &&
+    if (g_backing.machine && g_window_leading_guard && address >= g_window_pool - g_window_leading_guard &&
        address < g_window_pool) {
         linear = UINT32_MAX; write = false;
         return 3;
     }
-    if (!g_machine || address < g_window_pool ||
+    if (!g_backing.machine || address < g_window_pool ||
         address >= g_window_pool + g_window_pool_bytes)
         return false;
 #if defined(PC_PARA_VIEWS)
@@ -71,31 +71,31 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
 #if defined(EMUSYNE_X64_PARA)
 bool handle_resident_alignment_error(u64 pc, const u64 *gprs, const u64 *simd_low,
                                      const u64 *flags, const void *fxsave) {
-    if (!g_machine || !g_machine->alignment_error) return false;
-    return g_machine->alignment_error(g_machine->cpu, pc, gprs, simd_low, flags, fxsave);
+    if (!g_backing.machine || !g_backing.machine->alignment_error) return false;
+    return g_backing.machine->alignment_error(g_backing.machine->cpu, pc, gprs, simd_low, flags, fxsave);
 }
 
 bool handle_resident_divide_error(u64 pc, const u64 *gprs, const u64 *simd_low,
                                   const u64 *flags, const void *fxsave) {
-    if (!g_machine || !g_machine->divide_error) return false;
-    return g_machine->divide_error(g_machine->cpu, pc, gprs, simd_low, flags, fxsave);
+    if (!g_backing.machine || !g_backing.machine->divide_error) return false;
+    return g_backing.machine->divide_error(g_backing.machine->cpu, pc, gprs, simd_low, flags, fxsave);
 }
 
 bool handle_resident_device_unavailable(u64 pc, const u64 *gprs, const u64 *simd_low,
                                         const u64 *flags, const void *fxsave) {
-    if (!g_machine || !g_machine->device_unavailable) return false;
-    return g_machine->device_unavailable(g_machine->cpu, pc, gprs, simd_low, flags, fxsave);
+    if (!g_backing.machine || !g_backing.machine->device_unavailable) return false;
+    return g_backing.machine->device_unavailable(g_backing.machine->cpu, pc, gprs, simd_low, flags, fxsave);
 }
 
 bool handle_resident_fp_error(u8 vector, u64 pc, const u64 *gprs, const u64 *simd_low,
                               const u64 *flags, const void *fxsave) {
-    if (!g_machine || !g_machine->fp_error) return false;
-    return g_machine->fp_error(g_machine->cpu, vector, pc, gprs, simd_low, flags, fxsave);
+    if (!g_backing.machine || !g_backing.machine->fp_error) return false;
+    return g_backing.machine->fp_error(g_backing.machine->cpu, vector, pc, gprs, simd_low, flags, fxsave);
 }
 
 bool handle_resident_debug_trap(u64 pc, u64 *gprs, u64 *resume_pc) {
-    if (!g_machine || !g_machine->debug_trap) return false;
-    return g_machine->debug_trap(g_machine->cpu, pc, gprs, resume_pc);
+    if (!g_backing.machine || !g_backing.machine->debug_trap) return false;
+    return g_backing.machine->debug_trap(g_backing.machine->cpu, pc, gprs, resume_pc);
 }
 #endif
 
@@ -107,7 +107,7 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc,
     const i32 kind = classify_fault(reinterpret_cast<u8 *>(address), linear, write, error, true, pc, gprs);
     if (kind < 2) return kind == 1;
     g_faults++;
-    return g_machine->fault(g_machine->board, linear, write, gprs, pc, simd_low, resume_pc, kind == 3,
+    return g_backing.machine->fault(g_backing.machine->board, linear, write, gprs, pc, simd_low, resume_pc, kind == 3,
                             host_flags, host_fxsave);
 }
 
@@ -232,7 +232,7 @@ static bool handle(siginfo_t *info, void *context) {
 #endif
     u64 resume_pc = host_pc;
     const bool handled =
-        g_machine->fault(g_machine->board, linear, write, host_gprs, host_pc, host_vregs, &resume_pc, kind == 3,
+        g_backing.machine->fault(g_backing.machine->board, linear, write, host_gprs, host_pc, host_vregs, &resume_pc, kind == 3,
 #if defined(__aarch64__)
                          &pstate,
 #else
