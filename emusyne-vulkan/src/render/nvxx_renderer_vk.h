@@ -187,6 +187,9 @@ struct NVxx_renderer {
     // IEEE arithmetic rather than Metal's fast math, which rounds the same arithmetic differently
     // in each pipeline it compiles.
     void set_precise_math(bool on) { precise_math = on; }
+    // Above 1x, a clip's edges sampled as at 1x (nvxx_stage.glsl texture_stage), in every pipeline: "Precise shader
+    // math", or a title that needs it. Before setup().
+    void set_exact_edges(bool on) { exact_edges = on; }
     void set_stereo(bool on) { stereo = on; }
     [[nodiscard]] bool stereo_on() const { return stereo; }
     void set_stereo_view(f32 separation, f32 convergence) {
@@ -379,6 +382,7 @@ private:
                    reads_depth_plane_fragment_shader{};
     [[nodiscard]] bool shader_blends() const { return reads_fragment_shader && reads_depth_fragment_shader; }
     bool precise_math{};
+    bool exact_edges{};
     // A w-buffer's depth from the plane of each triangle's own vertices (nvxx.frag pixel_w), not the
     // interpolated w.
     bool w_plane{};
@@ -479,6 +483,9 @@ private:
         f32 depth_rcp; // 1 / depth_scale, rounded once, for the vertex stage's exact depth quotient
         f32 unused; // viewport is a vec2 in nvxx.frag, 8-byte aligned
         f32 viewport[2];
+        // Above 1x, the clip's edges in the image's pixels and half a sample at 1x (nvxx_stage.glsl texture_stage).
+        f32 edges[4];
+        f32 edge_half;
     };
     void set_depth(draw_push &push, const NVxx::graphics::draw_capture_t &draw,
                    const NVxx::graphics::render_state_t &state, VkCommandBuffer command);
@@ -622,7 +629,7 @@ private:
         std::unordered_map<setup_key, odd_setup, setup_key_hash> odd_setups;
         std::unordered_map<const void *, u32> fixed_at;
         std::map<std::pair<const void *, u32>, vertex_program> program_at;
-        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog.x
+        std::vector<std::vector<std::array<u32, 4>> *> fog_groups; // of the programs that write oFog
         u32 fog_seen{}; // the last of their states looked at, and one
         std::unordered_map<u32, u32> back_programs;
         std::unordered_map<const void *, u32> fixed_back_at;

@@ -821,6 +821,8 @@ bool NVxx_renderer::setup(vk_context *context) {
     batch.indices.clear();
 
     if (precise_math) std::fprintf(stderr, "\nNVxx_renderer: precise shader math (IEEE, not fast math)");
+    if (const char *value = test_env("NVXX_EXACT_EDGES")) exact_edges = std::atoi(value) != 0;
+    if (exact_edges) std::fprintf(stderr, "\nNVxx_renderer: above 1x, a clip's edges sampled as at 1x");
     if (stereo && !ctx->multiview) {
         std::fprintf(stderr, "\nNVxx_renderer: no multiview on this device, so no stereo");
         stereo = false;
@@ -1371,6 +1373,12 @@ u32 NVxx_renderer::fragment_variant(const NVxx::graphics::render_state_t &state,
     return (blend != NVxx::target_blend::none ? 2 : 0) + (writes_depth(state) ? 1 : 0) + (plane_depth(state) ? 4 : 0);
 }
 
+// A draw whose BEGINs are all triangle strips.
+static bool strips_only(const NVxx::graphics::draw_capture_t &command) {
+    if (command.parts.empty()) return command.prim == 6;
+    return std::all_of(command.parts.begin(), command.parts.end(), [](const auto &part) { return part.prim == 6; });
+}
+
 u64 NVxx_renderer::generic_key(const NVxx::graphics::render_state_t &state, topology assembly,
                                NVxx::target_blend blend, bool blender) const {
     if (ctx->dynamic_raster && ctx->dynamic_blend)
@@ -1827,12 +1835,14 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     // A shader pack made on another device may ask for a variant this one has no shader for.
     if (!shaders[0].module || !shaders[1].module) return {};
     shaders[1].pName = "main";
-    std::array<u32, 44> constants{};
-    std::array<VkSpecializationMapEntry, 44> entries{};
+    // Constant 44, SPEC_EXACT_EDGES, is the renderer's for every pipeline.
+    std::array<u32, 45> constants{};
+    std::array<VkSpecializationMapEntry, 45> entries{};
     VkSpecializationInfo specialization{};
     if (fragment) {
         constants[0] = fold_key_modes ? 1u : 3u;
         std::copy(fragment->words.begin(), fragment->words.end(), constants.begin() + 1);
+        constants[44] = exact_edges;
         for (u32 i = 0; i < entries.size(); ++i) entries[i] = {i, static_cast<u32>(i * sizeof(u32)), sizeof(u32)};
         specialization.mapEntryCount = static_cast<u32>(entries.size());
         specialization.pMapEntries = entries.data();
@@ -1851,7 +1861,17 @@ VkPipeline NVxx_renderer::build_pipeline(const NVxx::graphics::render_state_t &s
     } else if (const u32 features = (state.blend_equation & signed_equation ? signed_bit : 0) | (biased ? biased_bit : 0)) {
         // A pipeline for any draw stands in for a draw's own until that is built.
         constants[0] = features;
+        constants[1] = exact_edges;
         entries[0] = {42, 0, sizeof(u32)};
+        entries[1] = {44, sizeof(u32), sizeof(u32)};
+        specialization.mapEntryCount = 2;
+        specialization.pMapEntries = entries.data();
+        specialization.dataSize = 2 * sizeof(u32);
+        specialization.pData = constants.data();
+        shaders[1].pSpecializationInfo = &specialization;
+    } else if (exact_edges) {
+        constants[0] = 1u;
+        entries[0] = {44, 0, sizeof(u32)};
         specialization.mapEntryCount = 1;
         specialization.pMapEntries = entries.data();
         specialization.dataSize = sizeof(u32);
@@ -3245,6 +3265,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
+        // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours'), found once a draw.
+        const bool strip_records = draw.assembly == topology::triangles && draw.element_base == ~0u && strips_only(command);
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
@@ -3351,7 +3373,18 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         push.flags |= 128u;
                         push.point_size = static_cast<f32>(std::max(across, down)) / static_cast<f32>(scale_one);
                     }
-                    if (target->sixths != scale_one) push.flags |= 32u;
+                    if (target->sixths != scale_one) {
+                        push.flags |= 32u;
+                        // From the clip itself, not the scissor rounded to whole pixels at 5/3.
+                        const f32 one = static_cast<f32>(scale_one), half = 0.5f * static_cast<f32>(sixths) / one;
+                        const bool clipped = clip.clip_w && clip.clip_h;
+                        const f32 right = viewport.width, bottom = viewport.height;
+                        push.edges[0] = clipped ? static_cast<f32>(clip.clip_x * across) / one : 0.f;
+                        push.edges[1] = clipped ? static_cast<f32>(clip.clip_y * down) / one : 0.f;
+                        push.edges[2] = std::min(clipped ? static_cast<f32>((clip.clip_x + clip.clip_w) * across) / one : right, right);
+                        push.edges[3] = std::min(clipped ? static_cast<f32>((clip.clip_y + clip.clip_h) * down) / one : bottom, bottom);
+                        push.edge_half = half;
+                    }
                     // For a w-buffer's depth from the triangle's plane (nvxx.frag pixel_w): the viewport, and
                     // whether the primitive is a filled triangle to make one.
                     if (w_plane) {
@@ -3379,6 +3412,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         if (command.raster.line_smooth) push.flags |= 256u;
                     }
                     if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
+                    if (strip_records) push.flags |= 131072u;
                     if (blend != NVxx::target_blend::none) {
                         push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
                                       (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
@@ -3396,7 +3430,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                     in_pass.known = true;
                     vkCmdPushConstants(command_buffer, pipeline_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                       0, w_plane ? sizeof(push) : static_cast<u32>(offsetof(draw_push, viewport)), &push);
+                                       0, sizeof(push), &push);
                     if (draw.assembly == topology::line_quads)
                         vkCmdDraw(command_buffer, index_count, 1, first_index, 0);
                     else if (joins)

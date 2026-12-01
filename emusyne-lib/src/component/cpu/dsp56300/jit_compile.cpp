@@ -507,14 +507,6 @@ struct former {
     }
 };
 
-bool resident_registers() {
-    static const bool on = [] {
-        const char *v = test_env("EMUSYNE_DSP_JIT_RESIDENT");
-        return v && std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-
 struct emitter {
     core &dsp;
     state &jit;
@@ -535,9 +527,6 @@ struct emitter {
     std::array<MIR_reg_t, items> held{};
     u32 dirty{};
     MIR_insn_t point{};
-    const bool resident = resident_registers();
-    MIR_insn_t entry_point{};
-    u32 written{};
     MIR_reg_t sr_word{};
     struct deferred_exit {
         MIR_label_t label{};
@@ -799,7 +788,7 @@ struct emitter {
         if (!held[item]) {
             const MIR_reg_t v = temp();
             held[item] = v;
-            MIR_insn_t &at = resident ? entry_point : point;
+            MIR_insn_t &at = point;
             const MIR_insn_t was = at;
             if (item >= item_flags && !sr_word) {
                 sr_word = temp();
@@ -819,7 +808,6 @@ struct emitter {
     MIR_reg_t put(u32 item) {
         const MIR_reg_t v = get(item);
         dirty |= 1u << item;
-        written |= 1u << item;
         if (!staging || (staged_mask & (1u << item))) return v;
         staged[item] = temp();
         staged_mask |= 1u << item;
@@ -866,42 +854,9 @@ struct emitter {
         return out;
     }
 
-    void sync_calls() {
-        std::vector<MIR_insn_t> calls;
-        for (MIR_insn_t i = DLIST_HEAD(MIR_insn_t, func->insns); i; i = DLIST_NEXT(MIR_insn_t, i)) if (i->code == MIR_CALL) calls.push_back(i);
-        for (MIR_insn_t call : calls) {
-            for (MIR_insn_t s : store_insns(written, held)) MIR_insert_insn_before(ctx, func_item, call, s);
-            MIR_insn_t after = call;
-            if (sr_word) {
-                const MIR_insn_t read = MIR_new_insn(ctx, MIR_MOV, reg_op(sr_word), mem32(o_sr));
-                MIR_insert_insn_after(ctx, func_item, after, read);
-                after = read;
-            }
-            for (u32 item = 0; item < items; ++item) {
-                if (!held[item]) continue;
-                for (MIR_insn_t l : load_insns(item, held[item])) {
-                    MIR_insert_insn_after(ctx, func_item, after, l);
-                    after = l;
-                }
-            }
-        }
-    }
-
     MIR_reg_t current_sr() {
-        if (!resident) {
-            flush_flags();
-            return mov(mem32(o_sr));
-        }
-        const MIR_reg_t s = compute(MIR_AND, reg_op(mov(mem32(o_sr))), int_op(~static_cast<i64>(0xff)));
-        emit(MIR_OR, reg_op(s), reg_op(s), reg_op(get_flag(0)));
-        for (u32 k = 1; k < 8; ++k) {
-            if (k == flag_u) continue;
-            const MIR_reg_t b = temp();
-            if (k == flag_e) for (MIR_insn_t i : eu_bits(get_flag(flag_e), b)) append(i);
-            else emit(MIR_LSH, reg_op(b), reg_op(get_flag(k)), int_op(k));
-            emit(MIR_OR, reg_op(s), reg_op(s), reg_op(b));
-        }
-        return s;
+        flush_flags();
+        return mov(mem32(o_sr));
     }
 
     void emit_stores(u32 mask, const std::array<MIR_reg_t, items> &regs) {
@@ -932,7 +887,7 @@ struct emitter {
     }
 
     void flush() {
-        if (!resident) emit_stores(dirty, view());
+        emit_stores(dirty, view());
         dirty = 0;
     }
 
@@ -948,7 +903,6 @@ struct emitter {
     }
 
     void begin(MIR_insn_t after) {
-        if (resident) return;
         held.fill(0);
         dirty = 0;
         point = after;
@@ -3075,8 +3029,7 @@ struct emitter {
             emit(MIR_OR, reg_op(sr), reg_op(sr), reg_op(top_ssl));
             emit(MIR_MOV, mem32(o_sr), reg_op(sr));
             emit(MIR_MOV, mem32(o_la), reg_op(la));
-            if (resident) emit(MIR_MOV, reg_op(put(item_lc)), reg_op(lc));
-            else emit(MIR_MOV, mem32(o_lc), reg_op(lc));
+            emit(MIR_MOV, mem32(o_lc), reg_op(lc));
             const MIR_reg_t pending = compute(MIR_NE, reg_op(mov(mem8(o_pending))), int_op(0));
             emit(MIR_MUL, reg_op(res), reg_op(pending), int_op(static_cast<i64>(helper_exit_after)));
             if (checked) return res;
@@ -3208,7 +3161,7 @@ struct emitter {
         const auto step_back = [&](MIR_reg_t count) {
             emit(MIR_SUB, reg_op(count), reg_op(count), int_op(1));
             emit(MIR_AND, reg_op(count), reg_op(count), int_op(address_mask()));
-            if (!resident) emit(MIR_MOV, mem32(o_lc), reg_op(count));
+            emit(MIR_MOV, mem32(o_lc), reg_op(count));
         };
         if (loops.empty() && loop_active && !loop_broken) {
             const MIR_reg_t lc = put(item_lc);
@@ -3244,7 +3197,7 @@ struct emitter {
             back();
             return;
         }
-        const MIR_reg_t count = resident ? put(item_lc) : mov(mem32(o_lc));
+        const MIR_reg_t count = mov(mem32(o_lc));
         if (loops.empty()) {
             const auto back_to_top = [&] {
                 step_back(count);
@@ -3356,16 +3309,13 @@ struct emitter {
         emit_operation(ins, n.body_pc);
     }
 
-    void set_lc(MIR_reg_t v) {
-        if (resident) emit(MIR_MOV, reg_op(put(item_lc)), reg_op(v));
-        else emit(MIR_MOV, mem32(o_lc), reg_op(v));
-    }
+    void set_lc(MIR_reg_t v) { emit(MIR_MOV, mem32(o_lc), reg_op(v)); }
 
     void step_lc(MIR_op_t mask) {
-        const MIR_reg_t lc = resident ? put(item_lc) : mov(mem32(o_lc));
+        const MIR_reg_t lc = mov(mem32(o_lc));
         emit(MIR_SUB, reg_op(lc), reg_op(lc), int_op(1));
         emit(MIR_AND, reg_op(lc), reg_op(lc), mask);
-        if (!resident) emit(MIR_MOV, mem32(o_lc), reg_op(lc));
+        emit(MIR_MOV, mem32(o_lc), reg_op(lc));
     }
 
     void emit_rep(const node &n, bool last) {
@@ -3389,7 +3339,7 @@ struct emitter {
             }
             flush();
             st.remaining = compute(MIR_AND, reg_op(count), int_op(address_mask()));
-            st.saved = resident ? mov(reg_op(get(item_lc))) : mov(mem32(o_lc));
+            st.saved = mov(mem32(o_lc));
             set_lc(st.remaining);
             emit(MIR_MOV, mem32(o_repeat_pc), int_op(st.pc));
             emit(MIR_MOV, mem32(o_repeat_opcode), int_op(st.word));
@@ -3454,12 +3404,9 @@ struct emitter {
         jmp(head);
         place(done);
         emit(MIR_MOV, mem32(o_repeat_left), int_op(0));
-        if (resident) set_lc(st.saved);
-        else {
-            const MIR_insn_t restored = MIR_new_insn(ctx, MIR_MOV, mem32(o_lc), reg_op(st.saved));
-            append(restored);
-            begin(restored);
-        }
+        const MIR_insn_t restored = MIR_new_insn(ctx, MIR_MOV, mem32(o_lc), reg_op(st.saved));
+        append(restored);
+        begin(restored);
         past_passes = true;
         if (n.leaves_after) leave_after_instruction(n);
         else if (last) fall_through(false);
@@ -3527,7 +3474,7 @@ struct emitter {
         const bool checked = may_interpret() && !(key().omr_bits & (1u << 20));
         if (checked) branch(MIR_UBGT, interpret_exit(), reg_op(compute(MIR_AND, reg_op(mov(mem32(o_sp))), int_op(15))), int_op(13));
         else unguarded_loops.push_back({next_pc, last_address});
-        const MIR_reg_t leave = push_call(reg_op(mov(mem32(o_la))), reg_op(resident ? get(item_lc) : mov(mem32(o_lc))), checked);
+        const MIR_reg_t leave = push_call(reg_op(mov(mem32(o_la))), reg_op(mov(mem32(o_lc))), checked);
         MIR_reg_t count{};
         if (!forever) {
             count = compute(MIR_AND, reg_op(read_operand(ins.at, ins.c)), int_op(address_mask()));
@@ -4308,7 +4255,7 @@ struct emitter {
         emit(MIR_ADD, reg_op(base), reg_op(i0), reg_op(p_budget));
         emit(MIR_MOV, mem64(o_jit_base), reg_op(base));
         emit(MIR_MOV, reg_op(left), reg_op(p_budget));
-        fast = allow_fast && !resident && window_ok;
+        fast = allow_fast && window_ok;
         if (fast) {
             const auto from_core = [&](const u8 *w, MIR_reg_t &reg, i64 &disp, const char *name) {
                 const i64 d = static_cast<i64>(reinterpret_cast<uintptr_t>(w)) - static_cast<i64>(reinterpret_cast<uintptr_t>(&dsp));
@@ -4331,7 +4278,6 @@ struct emitter {
             landing = label();
             branch(MIR_BEQ, landing, reg_op(p_entry), int_op(-1));
         }
-        entry_point = DLIST_TAIL(MIR_insn_t, func->insns);
         std::vector<MIR_label_t> targets(compiled.entries.size());
         for (const auto &b : blocks) if (b.entry >= 0) targets[static_cast<u32>(b.entry)] = b.label;
         dispatch(0, static_cast<u32>(targets.size()), targets);
@@ -4341,16 +4287,14 @@ struct emitter {
             cur_block = bi;
             cur_len = b.trace ? b.trace_at + 1 : static_cast<u32>(b.nodes.size());
             place(b.label);
-            if (!resident) {
-                held.fill(0);
-                dirty = 0;
-                sr_word = 0;
-            }
+            held.fill(0);
+            dirty = 0;
+            sr_word = 0;
             const node &head = flow.nodes[b.nodes[0]];
             cur_index = 0;
             cur = &head;
             cur_checked = jit.checked_sites[head.pc & 0x1fff].load(std::memory_order_relaxed);
-            if (!resident && self_loop(b)) {
+            if (self_loop(b)) {
                 begin(b.label);
                 loop_head = label();
                 place(loop_head);
@@ -4440,8 +4384,7 @@ struct emitter {
         }
         for (const auto &x : deferred) {
             place(x.label);
-            if (resident) emit_stores(written, held);
-            else emit_stores(x.dirty, x.held);
+            emit_stores(x.dirty, x.held);
             if (x.to_block) {
                 if (x.left_adjust) emit(MIR_ADD, reg_op(left), reg_op(left), int_op(x.left_adjust));
                 jmp(x.to_block);
@@ -4513,7 +4456,6 @@ struct emitter {
             const MIR_reg_t at = mov(int_op(static_cast<i64>(reinterpret_cast<uintptr_t>(&dsp.jit_return))));
             append(MIR_new_insn(ctx, MIR_JRET, reg_op(mov(MIR_new_mem_op(ctx, MIR_T_I64, 0, at, 0, 1)))));
         }
-        if (resident) sync_calls();
         MIR_finish_func(ctx);
         MIR_finish_module(ctx);
         if (const char *dump = std::getenv("EMUSYNE_DSP_JIT_DUMP"); dump && (!std::strcmp(dump, "all") || std::strtoul(dump, nullptr, 16) == compiled.pc)) {

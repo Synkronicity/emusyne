@@ -363,8 +363,7 @@ void core::schedule_events() {
         && (io.port61 & 2)
 #endif
     ) {
-        const u64 first_batch = (io.port61 & 2) ? 1 : PC_AUDIO_EVENT_BATCH;
-        scheduler.only_add_abs(static_cast<i64>(clock.master_cycles + first_batch * clock.timing_hz() / 44100),
+        scheduler.only_add_abs(static_cast<i64>(clock.master_cycles + clock.timing_hz() / 44100),
                                0, this, &ev_sample, &ev_sample_live);
     }
     if (!ev_frame_live)

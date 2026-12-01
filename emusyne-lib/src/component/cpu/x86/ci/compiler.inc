@@ -206,8 +206,6 @@ bool core<V>::compile_cached_block(
     const bool region_refused = !para_region_refused.empty() &&
         para_region_refused.count(persistent_block_key(block.physical_start, start_linear, block.mode,
                                                        physical_block_cache_enabled ? 0u : block.mapping_epoch));
-    if (block.cells.empty() && !resolved_tail) // TEMP diag: overwritten below when attempted
-        diag_region_why[start_linear] = region_refused ? 6u : 7u;
     if (cfg_active && cached_decode_cfg_enabled && cs32 && !region_refused &&
         !resolved_tail && block.cells.empty()) {
         const auto pages = snapshot_cached_region(validated_linear_page, validated_physical_page);
@@ -219,15 +217,8 @@ bool core<V>::compile_cached_block(
         for (const auto &bb : graph.graph.blocks)
             for (const auto &edge : bb.successors)
                 deferred_source |= edge.reason == region::stop::unavailable;
-        diag_region_unsupported = 0;
         const bool covered = !deferred_source && graph.graph.blocks.size() > 1 &&
             native_region_supported(graph);
-        { // TEMP diag: reason | nodes << 8
-            const u32 why = graph.graph.entry_failure != region::stop::none ? 20u + u32(graph.graph.entry_failure)
-                : deferred_source                                           ? 2u : graph.graph.blocks.size() <= 1                            ? 3u
-                : !covered                                                  ? 10u + diag_region_unsupported : 1u;
-            diag_region_why[start_linear] = why | u32(graph.graph.nodes.size()) << 8;
-        }
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
         if (compile_diagnostics && compile_diagnostics->matches(start_linear,
                 graph.graph.nodes.size(), [&](size_t n) {

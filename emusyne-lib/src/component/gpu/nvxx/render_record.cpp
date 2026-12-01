@@ -54,7 +54,7 @@ void core::note_recorded(const graphics::surface_t &surface, bool writes_colour,
     }
     // Zeta memory outside compressed tiles holds the depths and stencils as the CPU and the GPU's own reads see
     // them (Splashdown's water reads its distances as vertices): those reads wait for the draws that write it.
-    if (writes_zeta && (surface.format >> 4 & 3) && !pfb.tiles.compressed_zeta(surface.zeta_offset)) {
+    if (writes_zeta && zeta_stores.load(std::memory_order_relaxed) && (surface.format >> 4 & 3) && !pfb.tiles.compressed_zeta(surface.zeta_offset)) {
         const u64 zeta = backing(surface.zeta_offset);
         if (host.recorded_writes.add(zeta, zeta + static_cast<u64>(surface.zeta_pitch) * surface_height(surface), memory_size)) {
             grew = true;

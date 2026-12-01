@@ -1183,14 +1183,6 @@ if(EMUSYNE_YMF262_ACTIVE_SKIP)
             COMPILE_DEFINITIONS YMF262_ACTIVE_SKIP=1)
 endif()
 
-# Source-local so switching the experimental batch recompiles only the PC bus. The batch changes
-# neither the public core layout nor any other system's audio cadence.
-set_property(SOURCE src/system/pc/pc_bus.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-        PC_AUDIO_EVENT_BATCH=${EMUSYNE_PC_AUDIO_EVENT_BATCH})
-if(EMUSYNE_PC_AUDIO_BULK_RING)
-    set_property(SOURCE src/system/pc/pc_bus.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-            PC_AUDIO_BULK_RING=1)
-endif()
 if(EMUSYNE_PC_AUDIO_PER_SAMPLE)
     # Consistent across the PC bus, SB16 and diagnostic configuration readers.
     target_compile_definitions(emusyne-lib PUBLIC PC_AUDIO_PER_SAMPLE=1)

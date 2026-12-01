@@ -610,12 +610,6 @@ void core<V>::native_destroy() {
                 std::fclose(map);
             }
         }
-        if (const char *why_path = getenv("PC_CI_REGION_WHY")) { // TEMP diag
-            if (FILE *wf = fopen(why_path, "w")) {
-                for (const auto &[eip, why] : diag_region_why) fprintf(wf, "%08x %u %u\n", eip, why & 0xff, why >> 8);
-                fclose(wf);
-            }
-        }
         if (st->para_report) {
             u64 mir_entries = 0;
             for (u32 n = 1; n < J::state::para_reason_count; ++n) mir_entries += st->para_reject_entries[n];

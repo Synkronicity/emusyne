@@ -26,8 +26,6 @@ namespace PC {
 #include "helpers/test_env.h"
 
 static constexpr u64 PIT_HZ = 1'193'182; // 14.31818 MHz / 12, the AT's timer crystal
-static_assert(PC_AUDIO_EVENT_BATCH >= 1 && PC_AUDIO_EVENT_BATCH <= 256,
-              "PC_AUDIO_EVENT_BATCH must be between 1 and 256 samples");
 
 namespace
 {
