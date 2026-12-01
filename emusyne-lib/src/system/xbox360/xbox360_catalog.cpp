@@ -16,7 +16,10 @@ CT_FIRMWARE_FILES(firmware_files,
     CT_UNVERIFIED_FIRMWARE_FILE("fuses.bin", "CPU fuses"),
     // The boot ROM's key: the same in every retail console.
     CT_FIRMWARE_FILE("key_1bl.bin", "d59238767d1bde5b98c35c6bb48a4f5a48fc7e0d2d187a0715b897aa86af8bc1",
-        "Boot ROM (1BL) key"));
+        "Boot ROM (1BL) key"),
+    // The boot ROM itself. The stand-in runs in its place, but CD reads the ROM's RSA public key
+    // and the 1BL key from it to check CF; without the image that read stops the machine.
+    CT_OPTIONAL_FIRMWARE_FILE("1bl.bin", "", "Boot ROM (1BL) image"));
 CT_FIRMWARE(firmware, "xbox360", firmware_files);
 MODES(CT_CORE_MODE("xbox360.lle", "Xbox 360", jsm::systems::XBOX360, "xbox360.console",
     CT_MODE_IN_DEVELOPMENT, CT_MODE_FIRMWARE(firmware)));

@@ -155,6 +155,7 @@ u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
     if (t.what != translation::kind::other) return nullptr;
     const u64 physical = t.physical;
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
+    if (!writing && physical >= ROM_BASE && physical + size <= ROM_BASE + rom.size()) return rom.data() + (physical - ROM_BASE);
     // The flash window reads the logical bytes; writes go through the controller's registers.
     if (u32 io{}; !writing && io_window(physical, size, io) && io >= NAND_IO && io + size <= NAND_IO + nand.size())
         return nand.data() + (io - NAND_IO);
@@ -260,6 +261,13 @@ u64 core::load(u64 ea, u32 size, access a) {
         return v;
     }
     const u64 physical = t.physical;
+    if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
+        cpu.stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
+                 static_cast<unsigned long long>(physical - ROM_BASE),
+                 rom.empty() ? "and no boot ROM image (1bl.bin) was given: CD reads the ROM's RSA public key there"
+                             : "past the end of the boot ROM image (1bl.bin)");
+        return 0;
+    }
     // Fuse lines read as whole doublewords.
     if (physical >= FUSE_BASE && physical < FUSE_BASE + FUSE_LINES * 0x200 && size == 8 &&
         ((physical - FUSE_BASE) & 0x1ff) == 0)
@@ -293,6 +301,12 @@ void core::write(u64 ea, u32 size, u64 value) {
         return;
     }
     const u64 physical = t.physical;
+    if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
+        cpu.stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,
+                 static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
+                 static_cast<unsigned long long>(physical - ROM_BASE));
+        return;
+    }
     if (physical == POST_REG && size == 8) {
         const u8 code = static_cast<u8>(value >> 56);
         if (code != post) std::fprintf(stderr, "[xbox360] POST %02x\n", code);

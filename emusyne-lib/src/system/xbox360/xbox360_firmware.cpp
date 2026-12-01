@@ -109,6 +109,12 @@ void core::load_BIOS(multi_file_set &files) {
         if (!std::strcmp(file.name, "nand.bin")) nand_file = bytes;
         else if (!std::strcmp(file.name, "fuses.bin")) fuse_file = bytes;
         else if (!std::strcmp(file.name, "key_1bl.bin")) key = bytes;
+        else if (!std::strcmp(file.name, "1bl.bin")) {
+            if (bytes.size() > ROM_WINDOW)
+                std::fprintf(stderr, "[xbox360] 1bl.bin is %zu bytes, more than the boot ROM's %llu KB window: not used\n",
+                             bytes.size(), static_cast<unsigned long long>(ROM_WINDOW >> 10));
+            else rom.assign(bytes.begin(), bytes.end());
+        }
     }
     load_firmware(nand_file, fuse_file, key);
 }
