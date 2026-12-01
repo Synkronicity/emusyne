@@ -152,8 +152,11 @@ static u64 g_pending_revokes{}, g_pending_settles{}, g_pending_write_revokes{};
 #if defined(PC_MEMORY_TIMING)
 static u64 g_pressure_new_live_maps{};
 #endif
-static u8 *g_fetch_a_page{};
-static std::vector<std::vector<u32>> g_fetch_a_dependents;
+struct fetch_a_watch {
+    u8 *page{};
+    std::vector<std::vector<u32>> dependents;
+};
+static fetch_a_watch g_fetch_a;
 struct window_geometry {
     u64 window_bytes{};
     u64 window_span{};
@@ -488,7 +491,7 @@ static std::atomic<bool> g_write_log_foreign_any{};
 static bool foreign_protected_store(u32 page) {
     if (!g_backing.host_ram || !g_write_log_thread || !g_write_log_foreign || page >= g_write_log_protected.size() ||
         this_thread_id() == g_write_log_thread || (g_tables.cached_table_refs && g_tables.cached_table_refs[page]) ||
-        (g_fetch_a_page && g_fetch_a_page[page]))
+        (g_fetch_a.page && g_fetch_a.page[page]))
         return false;
     if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE) != 0)
@@ -508,7 +511,7 @@ static void write_log_store(u32 page, bool open_primary) {
     g_write_log_written[page >> 6] |= u64{1} << (page & 63);
     g_write_log_stores++;
     if (open_primary && !(g_tables.cached_table_refs && g_tables.cached_table_refs[page]) &&
-        !(g_fetch_a_page && g_fetch_a_page[page]))
+        !(g_fetch_a.page && g_fetch_a.page[page]))
         (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                              PROT_READ | PROT_WRITE);
 }
@@ -989,17 +992,17 @@ bool page_table_write_fault(u32 physical) {
     const u32 page = physical >> 12;
     const bool logged = write_log_protected_page(page);
     if (logged) write_log_store(page, true);
-    if (g_fetch_a_page && page < ram_page_count() && g_fetch_a_page[page]) {
-        for (const u32 code_physical_page : g_fetch_a_dependents[page])
+    if (g_fetch_a.page && page < ram_page_count() && g_fetch_a.page[page]) {
+        for (const u32 code_physical_page : g_fetch_a.dependents[page])
         {
             host_dispatch_park_fetch_a(code_physical_page, page);
             g_dispatch_fetch_a_retires++;
         }
-        g_fetch_a_dependents[page].clear();
+        g_fetch_a.dependents[page].clear();
     }
     bool handled = invalidate_table_dependents(page);
-    if (g_fetch_a_page && page < ram_page_count() && g_fetch_a_page[page]) {
-        g_fetch_a_page[page] = 0;
+    if (g_fetch_a.page && page < ram_page_count() && g_fetch_a.page[page]) {
+        g_fetch_a.page[page] = 0;
         if (g_backing.machine) {
             g_backing.machine->fetch_table_written(g_backing.machine->cpu);
         }
@@ -1021,7 +1024,7 @@ void prepare_internal_write(u32 physical, bool before) {
     if (page >= ram_page_count()) return;
     const bool context_protected =
         g_tables.cached_table_refs && g_tables.cached_table_refs[page];
-    const bool fetch_protected = g_fetch_a_page && g_fetch_a_page[page];
+    const bool fetch_protected = g_fetch_a.page && g_fetch_a.page[page];
     if (!(context_protected || fetch_protected)) return;
 
     if (before) g_internal_ad_releases++;
@@ -1032,13 +1035,13 @@ void prepare_internal_write(u32 physical, bool before) {
     if (context_protected) (void)invalidate_table_dependents(page);
     if (fetch_protected) {
 
-        for (const u32 code_physical_page : g_fetch_a_dependents[page])
+        for (const u32 code_physical_page : g_fetch_a.dependents[page])
         {
             host_dispatch_invalidate(code_physical_page);
             g_dispatch_fetch_a_retires++;
         }
-        g_fetch_a_dependents[page].clear();
-        g_fetch_a_page[page] = 0;
+        g_fetch_a.dependents[page].clear();
+        g_fetch_a.page[page] = 0;
         if (g_backing.machine)
             g_backing.machine->fetch_table_written(g_backing.machine->cpu);
     }
@@ -1265,11 +1268,11 @@ bool write_log_take_foreign() {
 }
 
 bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
-    if (!g_backing.ram || !g_fetch_a_page) return false;
+    if (!g_backing.ram || !g_fetch_a.page) return false;
     const u32 page = structure_physical >> 12;
     if (page >= ram_page_count()) return false;
-    if (g_fetch_a_page[page]) {
-        auto &dependents = g_fetch_a_dependents[page];
+    if (g_fetch_a.page[page]) {
+        auto &dependents = g_fetch_a.dependents[page];
         if (std::find(dependents.begin(), dependents.end(), code_physical_page) ==
             dependents.end())
             dependents.push_back(code_physical_page);
@@ -1282,8 +1285,8 @@ bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
         protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                  static_cast<size_t>(1) << 12, PROT_READ) != 0)
         return false;
-    g_fetch_a_page[page] = 1;
-    auto &dependents = g_fetch_a_dependents[page];
+    g_fetch_a.page[page] = 1;
+    auto &dependents = g_fetch_a.dependents[page];
     dependents.clear();
     dependents.push_back(code_physical_page);
     g_fetch_a_watches++;
@@ -1318,7 +1321,7 @@ bool write_alias_requires_fault(u32 physical) {
     const u32 page = physical >> 12;
     if (page >= ram_page_count()) return false;
     return (g_tables.cached_table_refs && g_tables.cached_table_refs[page]) ||
-           (g_fetch_a_page && g_fetch_a_page[page]);
+           (g_fetch_a.page && g_fetch_a.page[page]);
 }
 
 static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 alias,
@@ -1464,7 +1467,7 @@ u8 *mapping_flags() { return g_context_set.mapping_flags; }
 u32 *pte_addresses() { return g_context_set.pte_address; }
 u8 *translation_permissions() { return g_context_set.translation_permissions; }
 const u16 *page_table_refs() { return g_tables.cached_table_refs; }
-const u8 *fetch_a_pages() { return g_fetch_a_page; }
+const u8 *fetch_a_pages() { return g_fetch_a.page; }
 
 void note_bail(bail_kind kind) {
     g_bails++;

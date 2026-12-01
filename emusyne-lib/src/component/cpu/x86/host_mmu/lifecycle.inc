@@ -211,9 +211,9 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_context_set.translation_permissions = translation_permissions;
     g_context_set.listed_page = listed_page;
     g_tables.cached_table_refs = cached_table_refs;
-    g_fetch_a_page = fetch_a_page;
-    g_fetch_a_dependents.clear();
-    g_fetch_a_dependents.resize(ram_size >> 12);
+    g_fetch_a.page = fetch_a_page;
+    g_fetch_a.dependents.clear();
+    g_fetch_a.dependents.resize(ram_size >> 12);
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log_protected.assign(ram_size >> 12, 0);
     g_write_log_written.assign(((ram_size >> 12) + 63) / 64, 0);
@@ -553,7 +553,7 @@ void teardown() {
     if (g_dispatch_slow_aperture)
         unmap_memory(g_dispatch_slow_aperture, HOST_DISPATCH_APERTURE_BYTES);
     free(g_tables.cached_table_refs);
-    free(g_fetch_a_page);
+    free(g_fetch_a.page);
     g_context_set.write_alias_possible.clear();
     g_write_log_protected.clear();
     g_write_log_written.clear();
@@ -562,7 +562,7 @@ void teardown() {
     g_write_log_foreign_any.store(false);
     g_write_log_thread = 0;
 #endif
-    g_fetch_a_dependents.clear();
+    g_fetch_a.dependents.clear();
     close_backing(g_backing.ram_fd);
     g_backing.machine = nullptr;
     g_backing.ram = g_backing.host_ram = g_backing.lfb = g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool = nullptr;
@@ -572,7 +572,7 @@ void teardown() {
     g_context_set.mapping_flags = g_context_set.listed_page = nullptr;
     g_context_set.translation_permissions = nullptr;
     g_tables.cached_table_refs = nullptr;
-    g_fetch_a_page = nullptr;
+    g_fetch_a.page = nullptr;
     g_context_set.current = nullptr;
     g_context_set.mapped_linear_pages = 0;
     g_backing.ram_bytes = g_backing.lfb_bytes = g_backing.lfb_file_offset = 0;
