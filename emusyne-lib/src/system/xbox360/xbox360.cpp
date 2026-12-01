@@ -80,6 +80,8 @@ void core::reset() {
     }
     // XBOX360_TRACE=N prints the first N instructions as they run.
     if (const char *trace = test_env("XBOX360_TRACE")) cpu.trace = std::strtoull(trace, nullptr, 0);
+    xenos_gpu.ram = ram.get();
+    xenos_gpu.ram_size = RAM_SIZE;
     boot_stand_in();
 }
 

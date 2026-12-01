@@ -120,6 +120,16 @@ static constexpr declared gpu_registers[] = {
     {0x15e4, "+0x15e4 (SCRATCH_REG1)", unwritten::scratch},
     {0x15e8, "+0x15e8 (SCRATCH_REG2)", unwritten::scratch},
     {0x15ec, "+0x15ec (SCRATCH_REG3)", unwritten::scratch},
+    // Training results per bank (steps 3779-3781 and 4004-4006 store them at +0x1600 and +0x1610 plus
+    // four times the bank); not in Xenia's register table.
+    {0x1600, "+0x1600", unwritten::stop},
+    {0x1604, "+0x1604", unwritten::stop},
+    {0x1608, "+0x1608", unwritten::stop},
+    {0x160c, "+0x160c", unwritten::stop},
+    {0x1610, "+0x1610", unwritten::stop},
+    {0x1614, "+0x1614", unwritten::stop},
+    {0x1618, "+0x1618", unwritten::stop},
+    {0x161c, "+0x161c", unwritten::stop},
     {0x2000, "+0x2000", unwritten::stop},
     {0x2004, "+0x2004", unwritten::stop},
     {0x2008, "+0x2008", unwritten::stop},
