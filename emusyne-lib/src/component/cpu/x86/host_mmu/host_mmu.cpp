@@ -1,6 +1,7 @@
 #include "host_mmu.h"
 #include "helpers/console_diagnostics.h"
 #include "runs.h"
+#include "protection.h"
 #include "backend.h"
 
 #include "client.h"
@@ -62,6 +63,7 @@ struct backing_state {
     u64 lfb_bytes{};
     u64 lfb_file_offset{};
     i32 ram_fd{-1};
+    detail::ram_protection protection;
 };
 static backing_state g_backing;
 
@@ -512,8 +514,8 @@ static u64 this_thread_id() {
 
 static bool foreign_protected_store(u32 page) {
     if (!g_backing.host_ram || !g_write_log.thread || !g_write_log.foreign || page >= g_write_log.protected_page.size() ||
-        this_thread_id() == g_write_log.thread || (g_tables.cached_table_refs && g_tables.cached_table_refs[page]) ||
-        (g_fetch_a.page && g_fetch_a.page[page]))
+        this_thread_id() == g_write_log.thread ||
+        g_backing.protection.held(page, detail::ram_protection::table | detail::ram_protection::fetch_a))
         return false;
     if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE) != 0)
@@ -530,10 +532,10 @@ static bool foreign_protected_store(u32 page) {
 #endif
 static void write_log_store(u32 page, bool open_primary) {
     g_write_log.protected_page[page] = 0;
+    const bool last = g_backing.protection.release(page, detail::ram_protection::write_log);
     g_write_log.written[page >> 6] |= u64{1} << (page & 63);
     g_counters.write_log_stores++;
-    if (open_primary && !(g_tables.cached_table_refs && g_tables.cached_table_refs[page]) &&
-        !(g_fetch_a.page && g_fetch_a.page[page]))
+    if (open_primary && last)
         (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                              PROT_READ | PROT_WRITE);
 }
@@ -1021,12 +1023,11 @@ bool page_table_write_fault(u32 physical) {
     bool handled = invalidate_table_dependents(page);
     if (g_fetch_a.page && page < ram_page_count() && g_fetch_a.page[page]) {
         g_fetch_a.page[page] = 0;
+        g_backing.protection.drop(page, detail::ram_protection::fetch_a);
         if (g_backing.machine) {
             g_backing.machine->fetch_table_written(g_backing.machine->cpu);
         }
-        const bool still_protected =
-            (g_tables.cached_table_refs && g_tables.cached_table_refs[page]) || write_log_protected_page(page);
-        if (!still_protected)
+        if (!g_backing.protection.held(page, detail::ram_protection::table | detail::ram_protection::write_log))
             (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
@@ -1060,6 +1061,7 @@ void prepare_internal_write(u32 physical, bool before) {
         }
         g_fetch_a.dependents[page].clear();
         g_fetch_a.page[page] = 0;
+        g_backing.protection.drop(page, detail::ram_protection::fetch_a);
         if (g_backing.machine)
             g_backing.machine->fetch_table_written(g_backing.machine->cpu);
     }
@@ -1220,6 +1222,7 @@ bool track_page_table(u32 physical_page) {
     g_context_set.current->table_page[page] = 1;
     g_context_set.current->table_list[g_context_set.current->table_pages++] = page;
     g_tables.cached_table_refs[page]++;
+    g_backing.protection.hold(page, detail::ram_protection::table);
 
     revoke_write_aliases(page);
     return true;
@@ -1240,6 +1243,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
             return false;
         for (u32 page = run; page < run + run_pages; ++page) {
             g_write_log.protected_page[page] = 1;
+            g_backing.protection.hold(page, detail::ram_protection::write_log);
             revoke_write_aliases(page);
             g_counters.write_log_protections++;
         }
@@ -1277,6 +1281,7 @@ bool write_log_take_foreign() {
         for (u64 left = g_write_log.foreign[w].exchange(0, std::memory_order_acq_rel); left; left &= left - 1) {
             const u32 page = static_cast<u32>(w * 64 + static_cast<size_t>(__builtin_ctzll(left)));
             g_write_log.protected_page[page] = 0;
+            g_backing.protection.drop(page, detail::ram_protection::write_log);
             g_write_log.written[w] |= u64{1} << (page & 63);
         }
     return true;
@@ -1304,6 +1309,7 @@ bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
                  static_cast<size_t>(1) << 12, PROT_READ) != 0)
         return false;
     g_fetch_a.page[page] = 1;
+    g_backing.protection.hold(page, detail::ram_protection::fetch_a);
     auto &dependents = g_fetch_a.dependents[page];
     dependents.clear();
     dependents.push_back(code_physical_page);

@@ -216,6 +216,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     g_fetch_a.dependents.resize(ram_size >> 12);
     g_context_set.write_alias_possible.assign(ram_size >> 12, 0);
     g_write_log.protected_page.assign(ram_size >> 12, 0);
+    g_backing.protection.reasons.assign(ram_size >> 12, 0);
     g_write_log.written.assign(((ram_size >> 12) + 63) / 64, 0);
 #if !defined(_WIN32)
     if (g_backing.host_ram) {
@@ -556,6 +557,7 @@ void teardown() {
     free(g_fetch_a.page);
     g_context_set.write_alias_possible.clear();
     g_write_log.protected_page.clear();
+    g_backing.protection.reasons.clear();
     g_write_log.written.clear();
 #if !defined(_WIN32)
     g_write_log.foreign.reset();

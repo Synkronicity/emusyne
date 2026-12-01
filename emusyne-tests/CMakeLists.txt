@@ -176,6 +176,10 @@ add_executable(pc-fastmem-runs-test "src/system-tests/pc_fastmem_runs_test.cpp")
 target_include_directories(pc-fastmem-runs-test PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
 set_property(TARGET pc-fastmem-runs-test PROPERTY COMPILE_WARNING_AS_ERROR ON)
 
+add_executable(pc-ram-protection-test "src/system-tests/pc_ram_protection_test.cpp")
+target_include_directories(pc-ram-protection-test PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
+set_property(TARGET pc-ram-protection-test PROPERTY COMPILE_WARNING_AS_ERROR ON)
+
 add_executable(dynamic-switch-smoke "src/system-tests/dynamic_switch_smoke.cpp")
 target_include_directories(dynamic-switch-smoke PRIVATE ${CMAKE_SOURCE_DIR}/emusyne-lib/src)
 set_property(TARGET dynamic-switch-smoke PROPERTY COMPILE_WARNING_AS_ERROR ON)
@@ -337,7 +341,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST}) # Requires C
 
 # Unit tests that run no guest code through the JIT: ordinary processes on every host.
 set(_process_unit_tests hardware-catalog-smoke hardware-session-smoke input-record-smoke catalog-overscan-smoke
-    audio-ring-smoke head-pose-smoke ymf262-smoke pc-dynamic-clock-smoke dynamic-switch-smoke dynamic-grid-smoke dynamic-pacer-smoke pc-fastmem-runs-test x86-cold-exit-sharing-smoke net-router-smoke c64-vic2-smoke
+    audio-ring-smoke head-pose-smoke ymf262-smoke pc-dynamic-clock-smoke dynamic-switch-smoke dynamic-grid-smoke dynamic-pacer-smoke pc-fastmem-runs-test pc-ram-protection-test x86-cold-exit-sharing-smoke net-router-smoke c64-vic2-smoke
     x86-region-decode-tests x86-wait-call-tests x86-fastmem-tests x87-unit-tests)
 if(BUILD_TESTING)
     foreach(target IN LISTS _process_unit_tests)

@@ -114,7 +114,7 @@ static void untrack_context_tables(window_context *context) {
         const u32 page = context->table_list[n];
         context->table_page[page] = 0;
         if (g_tables.cached_table_refs[page] && --g_tables.cached_table_refs[page] == 0 &&
-            (!g_fetch_a.page || !g_fetch_a.page[page]) && !write_log_protected_page(page))
+            g_backing.protection.release(page, detail::ram_protection::table))
             (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
@@ -133,8 +133,7 @@ static void untrack_context_table(window_context *context, u32 page) {
         break;
     }
     if (g_tables.cached_table_refs[page]) --g_tables.cached_table_refs[page];
-    if (!g_tables.cached_table_refs[page] && (!g_fetch_a.page || !g_fetch_a.page[page]) &&
-        !write_log_protected_page(page))
+    if (!g_tables.cached_table_refs[page] && g_backing.protection.release(page, detail::ram_protection::table))
         (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                        static_cast<size_t>(1) << 12,
                        PROT_READ | PROT_WRITE);
