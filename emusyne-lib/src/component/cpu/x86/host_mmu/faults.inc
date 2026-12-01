@@ -106,7 +106,7 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc,
     bool write{};
     const i32 kind = classify_fault(reinterpret_cast<u8 *>(address), linear, write, error, true, pc, gprs);
     if (kind < 2) return kind == 1;
-    g_faults++;
+    g_counters.faults++;
     return g_backing.machine->fault(g_backing.machine->board, linear, write, gprs, pc, simd_low, resume_pc, kind == 3,
                             host_flags, host_fxsave);
 }
@@ -183,7 +183,7 @@ static bool handle(siginfo_t *info, void *context) {
     const u64 *host_gprs = nullptr;
     const u64 *host_vregs = nullptr;
     u64 host_pc{};
-    g_faults++;
+    g_counters.faults++;
 #if defined(__aarch64__)
     // Any ordinary C call is allowed to use x21-x28 for its own callee-saved locals.
     u64 gprs[32]{};

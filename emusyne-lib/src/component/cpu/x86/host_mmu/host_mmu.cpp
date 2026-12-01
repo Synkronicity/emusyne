@@ -148,10 +148,42 @@ static constexpr u32 PARA_VIEWS = 0;
 #endif
 static constexpr u8 write_probe_alias = 0x20u;
 static_assert(WINDOW_VIEWS <= 5, "write_probe_alias sits above the window-view bits");
-static u64 g_pending_revokes{}, g_pending_settles{}, g_pending_write_revokes{};
+struct host_mmu_counters {
+    u64 pending_revokes{}, pending_settles{}, pending_write_revokes{};
 #if defined(PC_MEMORY_TIMING)
-static u64 g_pressure_new_live_maps{};
+    u64 pressure_new_live_maps{};
 #endif
+    u64 read_maps{}, write_maps{}, flushes{}, flush_ranges{}, bails{};
+    u64 faults{}, map_calls{}, batched_pages{};
+    u64 invlpgs{};
+    u64 page_table_write_faults{}, internal_ad_releases{};
+    u64 fetch_a_watches{}, fetch_a_write_faults{};
+    u32 largest_batch{};
+    u64 mprotect_fallbacks{}, code_revokes{};
+    u64 bail_kinds[7]{};
+    u32 device_bails[2][0x10000]{};
+    u64 fault_outcomes[static_cast<u8>(fault_outcome::count)]{};
+    u64 code_stores[6]{};
+    u64 code_store_undescribed_op[0x200]{};
+    u64 code_store_undescribed_origin[4]{};
+    u64 dispatch_fetch_a_parks{}, dispatch_fetch_a_unparks{};
+    u64 dispatch_fault_maps{}, dispatch_page_maps{};
+    u64 dispatch_publish_requests{};
+    u64 dispatch_publish_completions{};
+    u64 dispatch_slot_updates{};
+    u64 dispatch_same_target{};
+    u64 dispatch_invalidates{}, dispatch_alias_page_maps{};
+    u64 dispatch_explicit_invalidates{}, dispatch_code_invalidates[4]{};
+    u64 dispatch_fetch_a_retires{};
+    u64 dispatch_global_invalidates{}, dispatch_hard_resets{};
+    u64 dispatch_bank_invalidates{}, dispatch_bank_pages{}, dispatch_bank_slots{};
+    u64 write_log_protections{}, write_log_stores{};
+    u64 context_switches{}, context_hits{}, context_misses{};
+    u64 context_directory_invalidations{}, context_table_invalidations{};
+    u64 context_mutation_invalidations{}, context_mutation_pages{};
+    u64 context_suffix_invalidations{};
+};
+static host_mmu_counters g_counters;
 struct fetch_a_watch {
     u8 *page{};
     std::vector<std::vector<u32>> dependents;
@@ -182,19 +214,6 @@ static void release_window_pool(void *pool) {
 #if !defined(_WIN32)
 static struct sigaction g_old_segv{}, g_old_bus{};
 #endif
-static u64 g_read_maps{}, g_write_maps{}, g_flushes{}, g_flush_ranges{}, g_bails{};
-static u64 g_faults{}, g_map_calls{}, g_batched_pages{};
-static u64 g_invlpgs{};
-static u64 g_page_table_write_faults{}, g_internal_ad_releases{};
-static u64 g_fetch_a_watches{}, g_fetch_a_write_faults{};
-static u32 g_largest_batch{};
-static u64 g_mprotect_fallbacks{}, g_code_revokes{};
-static u64 g_bail_kind[7]{};
-static u32 g_device_bails[2][0x10000]{};
-static u64 g_fault_outcome[static_cast<u8>(fault_outcome::count)]{};
-static u64 g_code_store[6]{};
-static u64 g_code_store_undescribed_op[0x200]{};
-static u64 g_code_store_undescribed_origin[4]{};
 struct string_store_run {
     u32 page, stores;
     bool released;
@@ -332,19 +351,8 @@ struct dispatch_suffix_dependency {
         __atomic_store_n(slot, validation, __ATOMIC_RELEASE);
     }
 };
-static u64 g_dispatch_fetch_a_parks{}, g_dispatch_fetch_a_unparks{};
 static void host_dispatch_park_fetch_a(u32 physical_page, u32 structure_page);
 static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page);
-static u64 g_dispatch_fault_maps{}, g_dispatch_page_maps{};
-static u64 g_dispatch_publish_requests{};
-static u64 g_dispatch_publish_completions{};
-static u64 g_dispatch_slot_updates{};
-static u64 g_dispatch_same_target{};
-static u64 g_dispatch_invalidates{}, g_dispatch_alias_page_maps{};
-static u64 g_dispatch_explicit_invalidates{}, g_dispatch_code_invalidates[4]{};
-static u64 g_dispatch_fetch_a_retires{};
-static u64 g_dispatch_global_invalidates{}, g_dispatch_hard_resets{};
-static u64 g_dispatch_bank_invalidates{}, g_dispatch_bank_pages{}, g_dispatch_bank_slots{};
 static constexpr u32 DISPATCH_UNBOUND = 0xFFFF'FFFFu;
 static u32 dispatch_ram_pages() {
     return static_cast<u32>(g_dispatch.bytes / HOST_DISPATCH_GUEST_PAGE_BYTES);
@@ -485,7 +493,6 @@ struct write_log_state {
 #endif
 };
 static write_log_state g_write_log;
-static u64 g_write_log_protections{}, g_write_log_stores{};
 static bool write_log_protected_page(u32 page) {
     return page < g_write_log.protected_page.size() && g_write_log.protected_page[page];
 }
@@ -518,17 +525,13 @@ static bool foreign_protected_store(u32 page) {
 static void write_log_store(u32 page, bool open_primary) {
     g_write_log.protected_page[page] = 0;
     g_write_log.written[page >> 6] |= u64{1} << (page & 63);
-    g_write_log_stores++;
+    g_counters.write_log_stores++;
     if (open_primary && !(g_tables.cached_table_refs && g_tables.cached_table_refs[page]) &&
         !(g_fetch_a.page && g_fetch_a.page[page]))
         (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12), static_cast<size_t>(1) << 12,
                              PROT_READ | PROT_WRITE);
 }
 
-static u64 g_context_switches{}, g_context_hits{}, g_context_misses{};
-static u64 g_context_directory_invalidations{}, g_context_table_invalidations{};
-static u64 g_context_mutation_invalidations{}, g_context_mutation_pages{};
-static u64 g_context_suffix_invalidations{};
 
 bool install_mapping_backend(const mapping_backend &backend) {
     if (!g_backing.machine || g_backing.backend.map || !backend.backing || !backend.window ||
@@ -592,7 +595,7 @@ static void revoke(void *address, size_t length) {
         return;
     }
     if (protect_memory(address, length, PROT_NONE) == 0) return;
-    g_mprotect_fallbacks++;
+    g_counters.mprotect_fallbacks++;
     map_memory(address, length, PROT_NONE,
          MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
 }
@@ -718,7 +721,7 @@ static void reset_host_dispatch_mappings() {
               g_dispatch.code_write_quarantine.end(), 0u);
     g_dispatch.published_slots.clear();
     g_dispatch.parked.clear();
-    g_dispatch_hard_resets++;
+    g_counters.dispatch_hard_resets++;
 }
 
 static void invalidate_all_host_dispatch_targets() {
@@ -757,7 +760,7 @@ static void invalidate_all_host_dispatch_targets() {
     std::fill(g_dispatch.live_banks.begin(), g_dispatch.live_banks.end(), 0u);
     std::fill(g_dispatch.code_write_quarantine.begin(),
               g_dispatch.code_write_quarantine.end(), 0u);
-    g_dispatch_global_invalidates++;
+    g_counters.dispatch_global_invalidates++;
 }
 
 static bool refresh_dispatch_fallback(u8 bank, void *fallback) {
@@ -795,7 +798,7 @@ static bool handle_host_dispatch_fault(u8 *address) {
                         static_cast<u64>(g_dispatch.fallback_file_offset +
                                            fallback_bank_offset));
     if (mapped == MAP_FAILED) return false;
-    g_dispatch_fault_maps++;
+    g_counters.dispatch_fault_maps++;
     return true;
 }
 
@@ -811,18 +814,18 @@ static bool handle_host_dispatch_fault(u8 *address) {
 
 void flush() {
     if (!g_context_set.window_pool) return;
-    g_flushes++;
+    g_counters.flushes++;
     u64 key{};
     u32 directory[1024]{};
     const bool has_context = g_backing.machine->snapshot(g_backing.machine->cpu, key, directory);
     if (has_context) {
-        g_context_switches++;
+        g_counters.context_switches++;
         const auto retire_written = [](window_context *context) {
             if (!context || !context->page_tables_mutated) return;
-            g_context_mutation_invalidations++;
+            g_counters.context_mutation_invalidations++;
             const u32 before = context->mapped_linear_pages;
             retire_mutated_tables(context);
-            g_context_mutation_pages += before - context->mapped_linear_pages;
+            g_counters.context_mutation_pages += before - context->mapped_linear_pages;
             context->page_tables_mutated = false;
         };
         retire_written(g_context_set.current);
@@ -830,7 +833,7 @@ void flush() {
         for (window_context *candidate : g_context_set.all) {
             if (candidate->key == key) {
                 target = candidate;
-                g_context_hits++;
+                g_counters.context_hits++;
                 break;
             }
         }
@@ -838,10 +841,10 @@ void flush() {
             !g_context_set.current->mapped_linear_pages) {
             target = g_context_set.current;
             target->key = key;
-            g_context_misses++;
+            g_counters.context_misses++;
         } else if (!target) {
             target = allocate_context(key);
-            g_context_misses++;
+            g_counters.context_misses++;
         }
         if (!target) {
             target = g_context_set.current;
@@ -866,7 +869,7 @@ void flush() {
         }
         if (directory_changed) {
             invalidate_context(target);
-            g_context_directory_invalidations++;
+            g_counters.context_directory_invalidations++;
         }
         if (!directory_identical)
             memcpy(target->pde, directory, sizeof directory);
@@ -933,7 +936,7 @@ static void revoke_linear_view(window_context *context, u32 page) {
         context->dispatch_fetch_table.erase(page);
     }
     revoke_views(context->pool, offset, length, flags);
-    if (flags) g_flush_ranges++;
+    if (flags) g_counters.flush_ranges++;
     context->mapping_flags[page] = 0;
     if (context->translation_permissions) context->translation_permissions[page] = 0;
     __atomic_store_n(&context->physical_page[page], 0, __ATOMIC_RELEASE);
@@ -951,7 +954,7 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
             if (w == last >> 6 && (last & 63) != 63) bits &= (static_cast<u64>(1) << ((last & 63) + 1)) - 1;
             for (; bits; bits &= bits - 1) {
                 const u32 page = w * 64 + static_cast<u32>(__builtin_ctzll(bits));
-                if (write_alias_possible(page)) g_pending_write_revokes++;
+                if (write_alias_possible(page)) g_counters.pending_write_revokes++;
                 revoke_write_aliases(page);
             }
         }
@@ -976,18 +979,18 @@ void revoke_pending_ram(u32 begin, u32 end, const std::vector<u64> &pages, const
                 if (__atomic_load_n(&context->physical_page[linear], __ATOMIC_ACQUIRE) == page + 1 &&
                     context->mapping_flags[linear]) {
                     revoke_linear_view(context, linear);
-                    g_pending_revokes++;
+                    g_counters.pending_revokes++;
                 }
             }
         });
     }
 }
 
-void note_pending_settle() { g_pending_settles++; }
+void note_pending_settle() { g_counters.pending_settles++; }
 
 void invalidate(u32 linear) {
     if (!g_context_set.window_pool) return;
-    g_invlpgs++;
+    g_counters.invlpgs++;
     const u32 page = linear >> 12;
     const auto invalidate_view = [&](window_context *context) { revoke_linear_view(context, page); };
     if (!g_context_set.current) return;
@@ -1005,7 +1008,7 @@ bool page_table_write_fault(u32 physical) {
         for (const u32 code_physical_page : g_fetch_a.dependents[page])
         {
             host_dispatch_park_fetch_a(code_physical_page, page);
-            g_dispatch_fetch_a_retires++;
+            g_counters.dispatch_fetch_a_retires++;
         }
         g_fetch_a.dependents[page].clear();
     }
@@ -1021,10 +1024,10 @@ bool page_table_write_fault(u32 physical) {
             (void)protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
                            static_cast<size_t>(1) << 12,
                            PROT_READ | PROT_WRITE);
-        g_fetch_a_write_faults++;
+        g_counters.fetch_a_write_faults++;
         handled = true;
     }
-    if (handled) g_page_table_write_faults++;
+    if (handled) g_counters.page_table_write_faults++;
     return handled || logged;
 }
 
@@ -1036,7 +1039,7 @@ void prepare_internal_write(u32 physical, bool before) {
     const bool fetch_protected = g_fetch_a.page && g_fetch_a.page[page];
     if (!(context_protected || fetch_protected)) return;
 
-    if (before) g_internal_ad_releases++;
+    if (before) g_counters.internal_ad_releases++;
     if (before && write_log_protected_page(page)) write_log_store(page, false);
     const i32 protection = before ? (PROT_READ | PROT_WRITE) : PROT_READ;
     if (protect_memory(g_backing.ram + (static_cast<u64>(page) << 12),
@@ -1047,7 +1050,7 @@ void prepare_internal_write(u32 physical, bool before) {
         for (const u32 code_physical_page : g_fetch_a.dependents[page])
         {
             host_dispatch_invalidate(code_physical_page);
-            g_dispatch_fetch_a_retires++;
+            g_counters.dispatch_fetch_a_retires++;
         }
         g_fetch_a.dependents[page].clear();
         g_fetch_a.page[page] = 0;
@@ -1058,37 +1061,37 @@ void prepare_internal_write(u32 physical, bool before) {
 
 void reset_profile() {
 #if defined(PC_MEMORY_TIMING)
-    g_pressure_new_live_maps = 0;
+    g_counters.pressure_new_live_maps = 0;
 #endif
-    g_read_maps = g_write_maps = g_flushes = g_flush_ranges = g_bails = 0;
-    g_faults = g_map_calls = g_batched_pages = 0;
-    g_invlpgs = 0;
-    g_page_table_write_faults = g_internal_ad_releases = 0;
-    g_fetch_a_watches = g_fetch_a_write_faults = 0;
-    g_context_switches = g_context_hits = g_context_misses = 0;
-    g_context_directory_invalidations = g_context_table_invalidations = 0;
-    g_context_mutation_invalidations = g_context_mutation_pages = 0;
-    g_context_suffix_invalidations = 0;
-    g_largest_batch = 0;
-    g_mprotect_fallbacks = g_code_revokes = 0;
-    memset(g_bail_kind, 0, sizeof g_bail_kind);
-    g_pending_revokes = g_pending_settles = g_pending_write_revokes = 0;
-    memset(g_device_bails, 0, sizeof g_device_bails);
-    memset(g_fault_outcome, 0, sizeof g_fault_outcome);
-    memset(g_code_store, 0, sizeof g_code_store);
-    memset(g_code_store_undescribed_op, 0, sizeof g_code_store_undescribed_op);
-    memset(g_code_store_undescribed_origin, 0, sizeof g_code_store_undescribed_origin);
-    g_dispatch_fault_maps = g_dispatch_page_maps = 0;
-    g_dispatch_publish_requests = 0;
-    g_dispatch_publish_completions = 0;
-    g_dispatch_slot_updates = 0;
-    g_dispatch_same_target = 0;
-    g_dispatch_invalidates = g_dispatch_alias_page_maps = 0;
-    g_dispatch_explicit_invalidates = 0;
-    g_dispatch_fetch_a_retires = 0;
-    std::fill(std::begin(g_dispatch_code_invalidates), std::end(g_dispatch_code_invalidates), 0);
-    g_dispatch_global_invalidates = g_dispatch_hard_resets = 0;
-    g_dispatch_bank_invalidates = g_dispatch_bank_pages = g_dispatch_bank_slots = 0;
+    g_counters.read_maps = g_counters.write_maps = g_counters.flushes = g_counters.flush_ranges = g_counters.bails = 0;
+    g_counters.faults = g_counters.map_calls = g_counters.batched_pages = 0;
+    g_counters.invlpgs = 0;
+    g_counters.page_table_write_faults = g_counters.internal_ad_releases = 0;
+    g_counters.fetch_a_watches = g_counters.fetch_a_write_faults = 0;
+    g_counters.context_switches = g_counters.context_hits = g_counters.context_misses = 0;
+    g_counters.context_directory_invalidations = g_counters.context_table_invalidations = 0;
+    g_counters.context_mutation_invalidations = g_counters.context_mutation_pages = 0;
+    g_counters.context_suffix_invalidations = 0;
+    g_counters.largest_batch = 0;
+    g_counters.mprotect_fallbacks = g_counters.code_revokes = 0;
+    memset(g_counters.bail_kinds, 0, sizeof g_counters.bail_kinds);
+    g_counters.pending_revokes = g_counters.pending_settles = g_counters.pending_write_revokes = 0;
+    memset(g_counters.device_bails, 0, sizeof g_counters.device_bails);
+    memset(g_counters.fault_outcomes, 0, sizeof g_counters.fault_outcomes);
+    memset(g_counters.code_stores, 0, sizeof g_counters.code_stores);
+    memset(g_counters.code_store_undescribed_op, 0, sizeof g_counters.code_store_undescribed_op);
+    memset(g_counters.code_store_undescribed_origin, 0, sizeof g_counters.code_store_undescribed_origin);
+    g_counters.dispatch_fault_maps = g_counters.dispatch_page_maps = 0;
+    g_counters.dispatch_publish_requests = 0;
+    g_counters.dispatch_publish_completions = 0;
+    g_counters.dispatch_slot_updates = 0;
+    g_counters.dispatch_same_target = 0;
+    g_counters.dispatch_invalidates = g_counters.dispatch_alias_page_maps = 0;
+    g_counters.dispatch_explicit_invalidates = 0;
+    g_counters.dispatch_fetch_a_retires = 0;
+    std::fill(std::begin(g_counters.dispatch_code_invalidates), std::end(g_counters.dispatch_code_invalidates), 0);
+    g_counters.dispatch_global_invalidates = g_counters.dispatch_hard_resets = 0;
+    g_counters.dispatch_bank_invalidates = g_counters.dispatch_bank_pages = g_counters.dispatch_bank_slots = 0;
 }
 
 #if defined(PC_CODE_WRITE_PROFILE)
@@ -1119,8 +1122,8 @@ void memory_timing_projection(X86::memory_timing::projection_pressure &s) {
         s.read_pages += (flags & ALL_VIEWS & ~WRITE_VIEWS) != 0;
         s.write_pages += (flags & WRITE_VIEWS) != 0;
     }
-    s.read_maps = g_read_maps; s.write_maps = g_write_maps;
-    s.new_live_map_events = g_pressure_new_live_maps;
+    s.read_maps = g_counters.read_maps; s.write_maps = g_counters.write_maps;
+    s.new_live_map_events = g_counters.pressure_new_live_maps;
     s.inspect_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - begin).count();
 }
 #endif
@@ -1158,7 +1161,7 @@ void protect_code_page(u32 physical_page) {
                 if (context->translation_permissions)
                     context->translation_permissions[linear_page] = 0;
             }
-            g_code_revokes++;
+            g_counters.code_revokes++;
         }
     }
     write_aliases_revoked(physical_page);
@@ -1232,7 +1235,7 @@ bool write_log_reprotect(const u64 *bits, size_t pages) {
         for (u32 page = run; page < run + run_pages; ++page) {
             g_write_log.protected_page[page] = 1;
             revoke_write_aliases(page);
-            g_write_log_protections++;
+            g_counters.write_log_protections++;
         }
         run_pages = 0;
         return true;
@@ -1298,7 +1301,7 @@ bool watch_fetch_a_page(u32 structure_physical, u32 code_physical_page) {
     auto &dependents = g_fetch_a.dependents[page];
     dependents.clear();
     dependents.push_back(code_physical_page);
-    g_fetch_a_watches++;
+    g_counters.fetch_a_watches++;
 
     if (write_alias_possible(page)) {
         for (window_context *context : g_context_set.all) {
@@ -1372,7 +1375,7 @@ static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 al
         g_context_set.alias_listed[linear_page] = mapped_physical_page + 1;
     }
 #if defined(PC_MEMORY_TIMING)
-    g_pressure_new_live_maps +=
+    g_counters.pressure_new_live_maps +=
         !(g_context_set.mapping_flags[linear_page] & (ALL_VIEWS | write_probe_alias));
 #endif
     if ((alias & (WRITE_VIEWS | write_probe_alias)) &&
@@ -1427,7 +1430,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
 #if defined(PC_PARA_VIEWS)
     const u32 view = g_backing.machine->projection(g_backing.machine->cpu, write);
     const u8 alias = static_cast<u8>((1u << view) | (write ? 1u << g_backing.machine->projection(g_backing.machine->cpu, false) : 0u));
-    g_map_calls++;
+    g_counters.map_calls++;
 #else
     const i32 protection = PROT_READ | (write ? PROT_WRITE : 0);
     const auto takes_stores = [&](u32 n) {
@@ -1446,7 +1449,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
                         revoke(g_context_set.window_pool + linear + (static_cast<u64>(back) << 12), 4096);
                 return false;
             }
-            g_map_calls++;
+            g_counters.map_calls++;
         }
         n += run;
     }
@@ -1461,10 +1464,10 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     if (!map_para_views(view, linear, offset, count)) std::abort();
 #endif
     sync_current_context();
-    if (write) g_write_maps += count;
-    else g_read_maps += count;
-    g_batched_pages += count - 1;
-    g_largest_batch = std::max(g_largest_batch, count);
+    if (write) g_counters.write_maps += count;
+    else g_counters.read_maps += count;
+    g_counters.batched_pages += count - 1;
+    g_counters.largest_batch = std::max(g_counters.largest_batch, count);
     return true;
 }
 
@@ -1479,21 +1482,21 @@ const u16 *page_table_refs() { return g_tables.cached_table_refs; }
 const u8 *fetch_a_pages() { return g_fetch_a.page; }
 
 void note_bail(bail_kind kind) {
-    g_bails++;
-    g_bail_kind[static_cast<u8>(kind)]++;
+    g_counters.bails++;
+    g_counters.bail_kinds[static_cast<u8>(kind)]++;
 }
 
 void note_device_bail(u32 physical, bool write) {
     note_bail(bail_kind::physical_range);
-    g_device_bails[write][physical >> 16]++;
+    g_counters.device_bails[write][physical >> 16]++;
 }
 
 void note_fault_outcome(fault_outcome outcome) {
-    g_fault_outcome[static_cast<u8>(outcome)]++;
+    g_counters.fault_outcomes[static_cast<u8>(outcome)]++;
 }
 
 u64 fault_outcome_count(fault_outcome outcome) {
-    return g_fault_outcome[static_cast<u8>(outcome)];
+    return g_counters.fault_outcomes[static_cast<u8>(outcome)];
 }
 
 string_code_store repeated_string_code_store(u32 page) {
@@ -1508,14 +1511,14 @@ string_code_store repeated_string_code_store(u32 page) {
 }
 
 void note_code_store(code_store kind, const u8 *host_pc, u32 origin) {
-    g_code_store[static_cast<u8>(kind)]++;
+    g_counters.code_stores[static_cast<u8>(kind)]++;
     if (kind != code_store::undescribed || !host_pc) return;
-    g_code_store_undescribed_origin[origin & 3]++;
+    g_counters.code_store_undescribed_origin[origin & 3]++;
     const u8 *p = host_pc;
     for (u32 n = 0; n < 4 && (*p == 0x66 || *p == 0xf2 || *p == 0xf3 || *p == 0xf0); n++) p++;
     if ((*p & 0xf0) == 0x40) p++;
     const u32 op = *p == 0x0f ? 0x100u + p[1] : *p;
-    g_code_store_undescribed_op[op]++;
+    g_counters.code_store_undescribed_op[op]++;
 }
 
 #if defined(PC_CODE_WRITE_PROFILE)

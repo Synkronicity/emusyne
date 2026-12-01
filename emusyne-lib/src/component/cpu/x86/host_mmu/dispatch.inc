@@ -122,9 +122,9 @@ static void host_dispatch_park_fetch_a(u32 physical_page, u32 structure_page) {
     }
     if (physical_page < g_dispatch.code_write_quarantine.size())
         g_dispatch.code_write_quarantine[physical_page] = 0;
-    g_dispatch_invalidates++;
-    g_dispatch_explicit_invalidates++;
-    g_dispatch_fetch_a_parks++;
+    g_counters.dispatch_invalidates++;
+    g_counters.dispatch_explicit_invalidates++;
+    g_counters.dispatch_fetch_a_parks++;
 }
 
 static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page) {
@@ -160,7 +160,7 @@ static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page) 
                 ? record->validation : record->entry;
             __atomic_store_n(&page[record->offset], target, __ATOMIC_RELEASE);
             published.push_back(std::move(*record));
-            g_dispatch_fetch_a_unparks++;
+            g_counters.dispatch_fetch_a_unparks++;
         }
         if (!published.empty())
             g_dispatch.live_banks[physical_page] |= static_cast<u8>(1u << bank);
@@ -184,8 +184,8 @@ void host_dispatch_invalidate(u32 physical_page) {
     if (physical_page < g_dispatch.code_write_quarantine.size())
         g_dispatch.code_write_quarantine[physical_page] = 0;
     if (any) {
-        g_dispatch_invalidates++;
-        g_dispatch_explicit_invalidates++;
+        g_counters.dispatch_invalidates++;
+        g_counters.dispatch_explicit_invalidates++;
     }
 }
 
@@ -343,8 +343,8 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
     if (!begin && physical_page < g_dispatch.code_write_quarantine.size())
         g_dispatch.code_write_quarantine[physical_page] = 0;
     if (any) {
-        g_dispatch_invalidates++;
-        g_dispatch_code_invalidates[phase & 3u]++;
+        g_counters.dispatch_invalidates++;
+        g_counters.dispatch_code_invalidates[phase & 3u]++;
     }
 }
 
@@ -388,9 +388,9 @@ bool host_dispatch_invalidate_bank(u8 bank) {
             pages++;
         }
     }
-    g_dispatch_bank_invalidates++;
-    g_dispatch_bank_pages += pages;
-    g_dispatch_bank_slots += slots;
+    g_counters.dispatch_bank_invalidates++;
+    g_counters.dispatch_bank_pages += pages;
+    g_counters.dispatch_bank_slots += slots;
     return complete;
 }
 
@@ -508,8 +508,8 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
             clear_dispatch_alias_publications(page);
             page.physical_page = physical_page;
             alias_page = g_context_set.current->dispatch_alias_pages.find(map_key);
-            g_dispatch_page_maps++;
-            g_dispatch_alias_page_maps++;
+            g_counters.dispatch_page_maps++;
+            g_counters.dispatch_alias_page_maps++;
         }
     } else if (mapped_page == g_context_set.current->dispatch_pages.end() ||
                mapped_page->second != physical_page ||
@@ -526,10 +526,10 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         }
         g_context_set.current->dispatch_pages[map_key] = physical_page;
         erase_dispatch_alias_page(g_context_set.current, map_key);
-        g_dispatch_page_maps++;
+        g_counters.dispatch_page_maps++;
     }
 
-    g_dispatch_publish_requests++;
+    g_counters.dispatch_publish_requests++;
     const u16 offset = static_cast<u16>(physical & 0xFFFu);
     const bool quarantined = physical_page < g_dispatch.code_write_quarantine.size() &&
                              g_dispatch.code_write_quarantine[physical_page] != 0;
@@ -613,13 +613,13 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
             ? static_cast<void **>(destination) : physical_slots;
         void *const old_entry = __atomic_load_n(&target_slots[offset], __ATOMIC_ACQUIRE);
         if (old_entry != entry) {
-            g_dispatch_slot_updates++;
+            g_counters.dispatch_slot_updates++;
             __atomic_store_n(&target_slots[offset], entry, __ATOMIC_RELEASE);
         } else {
-            g_dispatch_same_target++;
+            g_counters.dispatch_same_target++;
         }
     }
-    g_dispatch_publish_completions++;
+    g_counters.dispatch_publish_completions++;
     return g_context_set.current->dispatch;
 }
 

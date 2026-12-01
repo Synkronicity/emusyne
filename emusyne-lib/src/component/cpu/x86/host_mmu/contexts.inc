@@ -258,7 +258,7 @@ static void retire_mutated_tables(window_context *context) {
                 if (linear_stale < 0) linear_stale = stale(linear);
                 if (!linear_stale) break;
                 dependency->invalidate();
-                g_context_suffix_invalidations++;
+                g_counters.context_suffix_invalidations++;
             }
         }
     }
@@ -303,7 +303,7 @@ static bool invalidate_table_dependents(u32 page) {
               }
             }
         } else {
-            g_context_table_invalidations++;
+            g_counters.context_table_invalidations++;
         }
         untrack_context_table(context, page);
         context->page_tables_mutated = true;
