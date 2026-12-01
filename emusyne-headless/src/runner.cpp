@@ -299,9 +299,6 @@ i32 run_game(const run_config &input_config)
     }
 #endif
 #if EMUSYNE_HAS_CORE(dreamcast)
-#ifdef __APPLE__
-    if (cfg.el1 && cfg.kind == jsm::DREAMCAST) setenv("EL1_STAGE1_VA_BITS", "48", 0);
-#endif
     if (cfg.el1 && cfg.kind == jsm::DREAMCAST && !el1::prepare_dc_memory()) {
         std::fprintf(stderr, "[el1] cannot prepare the Dreamcast address layout\n");
         return 1;
