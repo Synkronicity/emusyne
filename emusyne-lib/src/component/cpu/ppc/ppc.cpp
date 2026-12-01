@@ -205,8 +205,8 @@ bool core::write_spr(u32 spr, u64 v) {
             return true;
         case 314: regs.hsrr0 = v; return true;
         case 315: regs.hsrr1 = v; return true;
-        case 318: shared->lpcr = v; return true;
-        case 319: shared->lpidr = v; return true;
+        case 318: shared->lpcr = v; mapping_changed({mapping_change::context}); return true;
+        case 319: shared->lpidr = v; mapping_changed({mapping_change::context}); return true;
         // Unimplemented bits read back as zero.
         case 921: shared->tscr = v & 0xfffff000ull; return true;
         case 922: shared->ttr = v & 0xfffffull; return true;
@@ -219,7 +219,7 @@ bool core::write_spr(u32 spr, u64 v) {
         case 1008: shared->hid[0] = v; return true;
         case 1009: shared->hid[1] = v; return true;
         case 1012: shared->hid[4] = v; return true;
-        case 1017: shared->hid[6] = v; return true;
+        case 1017: shared->hid[6] = v; mapping_changed({mapping_change::context}); return true;
         default:
             stop("mtspr to SPR %u at %016llx", spr, static_cast<unsigned long long>(cia));
             return false;

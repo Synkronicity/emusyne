@@ -156,8 +156,9 @@ translation core::classify(translation t, u64 physical) {
 // access translates afresh. XBOX360_MMU_TRACE=1 prints them.
 void core::mapping_changed(const PPC::mapping_change &c) {
     ++mapping_changes;
+    ++xlat_epoch;
     if (!mmu_trace) return;
-    static const char *const kinds[] = {"TLB entry", "segment", "all segments", "HRMOR"};
+    static const char *const kinds[] = {"TLB entry", "segment", "all segments", "HRMOR", "translation context"};
     std::fprintf(stderr, "[xbox360 mmu] %s changed: vsid %llx [%llx, %llx) at %016llx\n", kinds[c.kind],
                  static_cast<unsigned long long>(c.vsid), static_cast<unsigned long long>(c.begin),
                  static_cast<unsigned long long>(c.end), static_cast<unsigned long long>(cpu().cia));
@@ -373,12 +374,40 @@ void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
            static_cast<unsigned long long>(t.physical), t.why);
 }
 
+// A RAM page's translation goes in the cache (xbox360_bus.h).
+void core::xlat_fill(u64 ea, access a, const translation &t) {
+    if (!xlat_enabled || t.what != translation::kind::ram) return;
+    if (a == access::write && !t.writable) return; // real mode's PP 11 store is reported each time
+    const u64 page = t.physical & ~0xfffull;
+    if (!ram || page + 0x1000 > RAM_SIZE) return;
+    xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
+    e.vpage = ea >> 12;
+    e.msr = cpu().regs.msr & XLAT_MSR;
+    e.epoch = xlat_epoch;
+    e.host = ram.get() + page;
+}
+
+static inline u64 load_be(const u8 *p, u32 size) {
+    switch (size) {
+        case 1: return p[0];
+        case 2: return (u64(p[0]) << 8) | p[1];
+        case 4: return (u64(p[0]) << 24) | (u64(p[1]) << 16) | (u64(p[2]) << 8) | p[3];
+        default: {
+            u64 v = 0;
+            for (u32 i = 0; i < 8; ++i) v = (v << 8) | p[i];
+            return v;
+        }
+    }
+}
+
 u64 core::load(u64 ea, u32 size, access a) {
+    if (const u8 *p = xlat_lookup(ea, size, a)) return load_be(p, size);
     const translation t = translate(ea, a);
     if (t.what == translation::kind::fault) {
         fault(t, ea, size, a == access::fetch ? "fetch" : "read");
         return 0;
     }
+    xlat_fill(ea, a, t);
     if (const u8 *p = bytes_at(t, size, false)) {
         u64 v = 0;
         for (u32 i = 0; i < size; ++i) v = (v << 8) | p[i];
@@ -416,11 +445,16 @@ u64 core::read(u64 ea, u32 size) {
 }
 
 void core::write(u64 ea, u32 size, u64 value) {
+    if (u8 *p = xlat_lookup(ea, size, access::write)) {
+        for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
+        return;
+    }
     const translation t = translate(ea, access::write);
     if (t.what == translation::kind::fault) {
         fault(t, ea, size, "write");
         return;
     }
+    xlat_fill(ea, access::write, t);
     if (!t.writable)
         report_unmodelled("xbox360 memory", "a write through a read-only (PP 11) TLB entry in real mode, allowed: "
                                             "whether real mode checks it is not known");

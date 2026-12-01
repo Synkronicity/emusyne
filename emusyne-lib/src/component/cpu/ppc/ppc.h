@@ -75,9 +75,10 @@ void disassemble(u32 op, u64 pc, char *out, size_t out_size);
 
 // What made translations stop holding, for whoever caches them (the shared host memory layer, in
 // time): a TLB entry replaced or invalidated (its VSID and its range of segment offsets), a
-// segment dropped, every segment dropped, or HRMOR changed (every real-mode translation).
+// segment dropped, every segment dropped, HRMOR changed (every real-mode translation), or something
+// every translation depends on changed (LPIDR, LPCR, HID6's page sizes).
 struct mapping_change {
-    enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset } kind{};
+    enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset, context } kind{};
     u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
 };
 

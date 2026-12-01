@@ -112,6 +112,9 @@ void core::reset() {
     // XBOX360_TRACE=N prints the first N instructions as they run.
     if (const char *trace = test_env("XBOX360_TRACE")) threads[0].trace = std::strtoull(trace, nullptr, 0);
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
+    xlat_enabled = test_env("XBOX360_NO_XLAT_CACHE") == nullptr;
+    xlat = {};
+    ++xlat_epoch;
     mapping_changes = 0;
     xenos_gpu.ram = ram.get();
     xenos_gpu.ram_size = RAM_SIZE;

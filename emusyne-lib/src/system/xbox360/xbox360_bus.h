@@ -149,6 +149,28 @@ struct core final : jsm_system {
     translation translate(u64 ea, access a);
     u64 mapping_changes{};
     bool mmu_trace{};
+    // A cache of RAM translations in front of translate(): per thread and access kind, 256 4 KB pages
+    // direct-mapped. An entry holds while its page, the MSR's translation bits (IR, DR, PR, HV) and
+    // the machine's mapping epoch are what they were; any mapping change moves the epoch. Only RAM
+    // goes in (a device's registers always take the slow path), and a write only where the page is
+    // writable. XBOX360_NO_XLAT_CACHE=1 turns it off, to check it against the plain path.
+    struct xlat_entry {
+        u64 vpage{~0ull}, msr{}, epoch{};
+        u8 *host{};
+    };
+    static constexpr u32 XLAT_ENTRIES = 256;
+    std::array<std::array<std::array<xlat_entry, XLAT_ENTRIES>, 3>, THREADS> xlat{};
+    u64 xlat_epoch{1};
+    bool xlat_enabled{true};
+    static constexpr u64 XLAT_MSR = PPC::MSR_IR | PPC::MSR_DR | PPC::MSR_PR | PPC::MSR_HV;
+    u8 *xlat_lookup(u64 ea, u32 size, access a) {
+        const xlat_entry &e = xlat[cpu().regs.pir][static_cast<u32>(a)][(ea >> 12) & (XLAT_ENTRIES - 1)];
+        if (e.vpage == (ea >> 12) && e.epoch == xlat_epoch && e.msr == (cpu().regs.msr & XLAT_MSR) &&
+            (ea & 0xfff) + size <= 0x1000)
+            return e.host + (ea & 0xfff);
+        return nullptr;
+    }
+    void xlat_fill(u64 ea, access a, const translation &t);
     // Reports made on every access, said once without the report helper's lookup.
     bool said_real_mode_tlb{};
     std::array<bool, 512> said_view_mode{}; // hashed keys, then encrypted ones
