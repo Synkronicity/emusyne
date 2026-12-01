@@ -67,7 +67,12 @@ struct translation {
     // relocation on an address below 2 GB is its own window address.
     bool windowed{};
     u32 linear{};
-    const char *why{}; // fault: the exception the machine would take, which is not modelled
+    const char *why{}; // fault: why, in words
+    // fault: the storage exception, which becomes an interrupt (segment: no SLB entry; not_found:
+    // no TLB entry, or a store through one with C clear; protection: PP and the key refuse it;
+    // no_execute: a fetch from a no-execute or guarded page).
+    enum class cause : u8 { none, segment, not_found, protection, no_execute } fault{};
+    u32 shift{}; // fault with not_found: the segment's page size, for the index hint
 };
 
 struct core final : jsm_system {

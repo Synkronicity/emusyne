@@ -5,6 +5,8 @@
 
 #include "component/cpu/ppc/ppc.h"
 
+using namespace PPC;
+
 namespace {
 
 int failures = 0;
@@ -70,6 +72,27 @@ int main() {
     check(c.tlb_translate(0, 0x280000, 16, false, hit), "a class invalidate leaves other classes");
     c.tlb_invalidate(0xC00 | (0x28ull << 12), false, true);
     check(!c.tlb_translate(0, 0x280000, 16, false, hit), "a class invalidate drops its class");
+
+    // A miss's index hint: the class by the hash and the lowest invalid way, else the pseudo-LRU's.
+    fresh(c);
+    load_entry(c, (0x4000ull << 32) | 0x284, (0x150ull << 32) | 0x280196, 0x5); // class 0x28, way 1
+    c.tlb_miss_hint(0, 0x280000, 16);
+    check(c.regs.tlb_access[0] == ((0x28u << 4) | 8), "the hint names class 0x28 and its free way 0");
+    for (u32 way = 0; way < 4; ++way) // fill the class: ways 0, 1, 2, 3 in that order
+        load_entry(c, (0x4000ull << 32) | 0x280 | (8u >> way), (0x150ull << 32) | 0x280196, 0x5);
+    c.tlb_miss_hint(0, 0x280000, 16);
+    check((c.regs.tlb_access[0] & 0xf) == 8, "with every way used, the least recently used (way 0) is replaced");
+    check(c.tlb_translate(0, 0x280000, 16, false, hit), "the class's entry translates");
+
+    // An interrupt (Book III Figure 35): SRR0/SRR1, relocation and EE off, 64-bit, HV with LPES1 0.
+    fresh(c);
+    c.regs.msr = MSR_EE | MSR_IR | MSR_DR | MSR_PR | MSR_ME | (1ull << 25);
+    c.regs.pc = 0x80001234;
+    c.interrupt(VEC_ISI, 0x80001230, SRR1_NOT_FOUND);
+    check(c.regs.pc == VEC_ISI && c.regs.srr0 == 0x80001230, "the vector and SRR0");
+    check(c.regs.srr1 == (SRR1_NOT_FOUND | MSR_EE | MSR_IR | MSR_DR | MSR_PR | MSR_ME | (1ull << 25)),
+          "SRR1: the cause and the MSR's bits");
+    check(c.regs.msr == (MSR_SF | MSR_HV | MSR_ME | (1ull << 25)), "the MSR the interrupt sets");
 
     // An entry written at a class other than its hash's stops the core: the page sizes are wrong.
     fresh(c);

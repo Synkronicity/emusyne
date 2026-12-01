@@ -53,35 +53,42 @@ translation core::translate(u64 ea, access a) {
         t.what = translation::kind::fault;
         PPC::core::segment seg;
         if (!cpu().segment_lookup(ea, fetch, seg)) {
-            t.why = fetch ? "no SLB entry for its segment (an instruction segment interrupt)"
-                          : "no SLB entry for its segment (a data segment interrupt)";
+            t.why = "no SLB entry for its segment";
+            t.fault = translation::cause::segment;
             return t;
         }
         t.physical = seg.vsid;
         PPC::core::tlb_hit hit;
         if (!cpu().tlb_translate(seg.vsid, ea, seg.shift, fetch, hit)) {
-            t.why = fetch ? "no TLB entry for its page (an instruction storage interrupt)"
-                          : "no TLB entry for its page (a data storage interrupt)";
+            t.why = "no TLB entry for its page";
+            t.fault = translation::cause::not_found;
+            t.shift = seg.shift;
             return t;
         }
         const u32 pp = hit.rpn & 3;
         const bool key = (cpu().regs.msr & PPC::MSR_PR) ? seg.kp : seg.ks;
-        if (fetch && (seg.no_execute || (hit.rpn & 4))) {
-            t.why = "a fetch from a no-execute segment or page (an instruction storage interrupt)";
-            return t;
-        }
-        if (fetch && (hit.rpn & 8)) {
-            t.why = "a fetch from a guarded page (an instruction storage interrupt)";
+        if (fetch && (seg.no_execute || (hit.rpn & 0xc))) {
+            t.why = "a fetch from a no-execute or guarded page";
+            t.fault = translation::cause::no_execute;
             return t;
         }
         if (key && pp == 0) {
-            t.why = fetch ? "its page allows no access (PP 00, key 1: an instruction storage interrupt)"
-                          : "its page allows no access (PP 00, key 1: a data storage interrupt)";
+            t.why = "its page allows no access (PP 00, key 1)";
+            t.fault = translation::cause::protection;
             return t;
         }
         t.writable = key ? pp == 2 : pp != 3;
         if (a == access::write && !t.writable) {
-            t.why = "a store to a read-only page (a data storage interrupt)";
+            t.why = "a store to a read-only page";
+            t.fault = translation::cause::protection;
+            return t;
+        }
+        // With the TLB loaded by software, a store through an entry whose C bit is clear takes a
+        // page fault, so software can set C (CBE Handbook 4.2.7.5, rule 5).
+        if (a == access::write && !(hit.rpn & 0x80) && (cpu().shared->lpcr & PPC::LPCR_TL)) {
+            t.why = "a store through a TLB entry with C clear";
+            t.fault = translation::cause::not_found;
+            t.shift = seg.shift;
             return t;
         }
         t.page_bytes = hit.page_bytes;
@@ -281,10 +288,36 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     return false;
 }
 
-// An access translation refused: the interrupt it would raise is not modelled, so the machine stops.
+// An access translation refused: a storage interrupt (Book III 5.5.3-5.5.6), raised in the middle
+// of the instruction; any other refusal stops the machine. SRR0 is the instruction's address (for a
+// fetch, the address fetched).
 void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
-    cpu().stop("%s of %u bytes at %016llx (VSID %llx): %s, not modelled", what, size,
-             static_cast<unsigned long long>(ea), static_cast<unsigned long long>(t.physical), t.why);
+    PPC::core &c = cpu();
+    const bool fetch = what[0] == 'f', store = what[0] == 'w';
+    if (mmu_trace)
+        std::fprintf(stderr, "[xbox360 mmu] thread %u: %s of %u bytes at %016llx: %s\n", c.regs.pir, what, size,
+                     static_cast<unsigned long long>(ea), t.why);
+    switch (t.fault) {
+        case translation::cause::segment:
+            if (fetch) c.raise(PPC::VEC_ISEG, ea, 0);
+            c.regs.dar = ea;
+            c.raise(PPC::VEC_DSEG, c.cia, 0);
+        case translation::cause::not_found:
+            c.tlb_miss_hint(t.physical, ea, t.shift);
+            if (fetch) c.raise(PPC::VEC_ISI, ea, PPC::SRR1_NOT_FOUND);
+            c.regs.dar = ea;
+            c.regs.dsisr = PPC::DSISR_NOT_FOUND | (store ? PPC::DSISR_STORE : 0);
+            c.raise(PPC::VEC_DSI, c.cia, 0);
+        case translation::cause::protection:
+            if (fetch) c.raise(PPC::VEC_ISI, ea, PPC::SRR1_PROTECTION);
+            c.regs.dar = ea;
+            c.regs.dsisr = PPC::DSISR_PROTECTION | (store ? PPC::DSISR_STORE : 0);
+            c.raise(PPC::VEC_DSI, c.cia, 0);
+        case translation::cause::no_execute: c.raise(PPC::VEC_ISI, ea, PPC::SRR1_NO_EXECUTE);
+        case translation::cause::none: break;
+    }
+    c.stop("%s of %u bytes at %016llx (VSID %llx): %s, not modelled", what, size, static_cast<unsigned long long>(ea),
+           static_cast<unsigned long long>(t.physical), t.why);
 }
 
 u64 core::load(u64 ea, u32 size, access a) {

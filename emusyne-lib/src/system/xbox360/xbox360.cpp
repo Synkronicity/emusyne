@@ -69,7 +69,14 @@ void core::describe_io() {
 
 void core::reset() {
     // At power-on only core 0's thread 0 runs (CTRL[TE0] set); the others wait, suspended.
-    for (auto &c : cores) c.reset();
+    // LPCR at power-on: TL set, the TLB loaded by software. Cell's power-on LPCR is zero, but on the
+    // Xenon nothing writes TL or SDR1 (CB only sets RMI, read-modify-write, at CB+0x3490), and the
+    // 4532 hypervisor reloads the TLB itself from its storage interrupts (HV+0x1100). Inferred.
+    for (auto &c : cores) {
+        c.reset();
+        c.lpcr = PPC::LPCR_TL;
+    }
+    report_unmodelled("xbox360 threads", "LPCR[TL] set at power-on (the TLB loaded by software), as inferred from CB and the hypervisor");
     for (u32 t = 0; t < THREADS; ++t) {
         threads[t].reset();
         threads[t].regs.pir = t;
@@ -196,9 +203,12 @@ void core::report_stop() {
                  cpu().stop_reason);
     for (const auto &c : threads)
         if (&c != &cpu())
-            std::fprintf(stderr, "[xbox360]   thread %u %s  pc %016llx  %llu instructions\n", c.regs.pir,
-                         c.suspended ? (ever_ran[c.regs.pir] ? "suspended" : "not started") : "running",
-                         static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.cycles));
+            std::fprintf(stderr, "[xbox360]   thread %u %s  pc %016llx  %llu instructions, %llu interrupts\n",
+                         c.regs.pir, c.suspended ? (ever_ran[c.regs.pir] ? "suspended" : "not started") : "running",
+                         static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.cycles),
+                         static_cast<unsigned long long>(c.interrupts_taken));
+    std::fprintf(stderr, "[xbox360]   thread %u took %llu interrupts\n", r.pir,
+                 static_cast<unsigned long long>(cpu().interrupts_taken));
     if (!firmware_ready) return;
     std::fprintf(stderr, "[xbox360]   POST %02x  pc %016llx  lr %016llx  ctr %016llx\n", post,
                  static_cast<unsigned long long>(r.pc), static_cast<unsigned long long>(r.lr),

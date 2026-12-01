@@ -599,9 +599,17 @@ void op_hrfid(core &c, u32) {
     c.msr_written();
     c.regs.pc = c.next_address(c.regs.hsrr0 & ~3ull);
 }
+// sc: the System Call interrupt (Book III 5.5.13): SRR0 the next instruction, vector 0xC00; MSR[HV]
+// set when LEV is 1 or LPES1 is 0 (Figure 35, "s"). On the Xbox 360 this is how the kernel calls
+// the hypervisor.
 void op_sc(core &c, u32 op) {
-    c.stop("system call (sc, LEV %u) at %016llx: exceptions are not modelled", (op >> 5) & 0x7f,
-           static_cast<unsigned long long>(c.cia));
+    const u32 lev = (op >> 5) & 0x7f;
+    if (lev > 1) {
+        c.stop("sc with LEV %u at %016llx: only 0 and 1 are defined", lev, static_cast<unsigned long long>(c.cia));
+        return;
+    }
+    c.interrupt(0xc00, c.regs.pc, 0);
+    if (lev == 1) c.regs.msr = (c.regs.msr | MSR_HV) & ~MSR_LE;
 }
 
 // ---- Storage management ----
@@ -645,7 +653,7 @@ bool trap_condition(u32 to, i64 a, i64 b) {
 }
 void trap(core &c, u32 op, i64 a, i64 b) {
     if (trap_condition(rd(op), a, b))
-        c.stop("trap at %016llx: exceptions are not modelled", static_cast<unsigned long long>(c.cia));
+        c.interrupt(0x700, c.cia, 0x20000); // a Program interrupt, SRR1 bit 46: a trap (Book III 5.5.10)
 }
 void op_tw(core &c, u32 op) {
     trap(c, op, static_cast<i32>(gpr(c, ra(op))), static_cast<i32>(gpr(c, rb(op))));

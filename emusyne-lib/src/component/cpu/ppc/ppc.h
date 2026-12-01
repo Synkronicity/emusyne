@@ -115,9 +115,33 @@ static constexpr u64 MSR_SF = 1ull << 63; // 64-bit mode
 static constexpr u64 MSR_HV = 1ull << 60; // hypervisor state
 static constexpr u64 MSR_EE = 1ull << 15;
 static constexpr u64 MSR_PR = 1ull << 14;
+static constexpr u64 MSR_FP = 1ull << 13;
+static constexpr u64 MSR_ME = 1ull << 12;
+static constexpr u64 MSR_FE0 = 1ull << 11;
+static constexpr u64 MSR_SE = 1ull << 10;
+static constexpr u64 MSR_BE = 1ull << 9;
+static constexpr u64 MSR_FE1 = 1ull << 8;
 static constexpr u64 MSR_IR = 1ull << 5;
 static constexpr u64 MSR_DR = 1ull << 4;
+static constexpr u64 MSR_PMM = 1ull << 2;
 static constexpr u64 MSR_RI = 1ull << 1;
+static constexpr u64 MSR_LE = 1ull;
+
+// LPCR bits (CBE Registers 12.1.4): TL, the TLB loaded by software; LPES1, whether interrupts leave
+// MSR[HV] as it was (1) or set it (0).
+static constexpr u64 LPCR_TL = 1ull << 10;
+static constexpr u64 LPCR_LPES1 = 1ull << 2;
+
+// Interrupt vectors (Book III Figure 36) and their cause bits: DSISR for a data storage interrupt
+// (bit 1 translation not found, 4 protection, 6 a store), SRR1 for an instruction storage one (bit
+// 33 not found, 35 no-execute or guarded, 36 protection).
+static constexpr u32 VEC_SYSTEM_RESET = 0x100, VEC_DSI = 0x300, VEC_DSEG = 0x380, VEC_ISI = 0x400, VEC_ISEG = 0x480;
+static constexpr u32 DSISR_NOT_FOUND = 0x40000000u, DSISR_PROTECTION = 0x08000000u, DSISR_STORE = 0x02000000u;
+static constexpr u64 SRR1_NOT_FOUND = 0x40000000ull, SRR1_NO_EXECUTE = 0x10000000ull, SRR1_PROTECTION = 0x08000000ull;
+
+// Thrown from an access the machine turned into an interrupt: the instruction stops there, writes
+// nothing back, and run() goes on at the vector the interrupt set.
+struct interrupt_taken {};
 
 // XER bits as a 32-bit register.
 static constexpr u32 XER_SO = 0x80000000u;
@@ -175,6 +199,9 @@ struct core_shared {
     tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
     u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
     u32 tlb_valid_count{};
+    // Each class's 3-bit pseudo-LRU tree (CBE Handbook 4.2.7.3, Figure 4-7): bit 0 picks the pair
+    // (0 ways A/B, 1 ways C/D), bit 1 within A/B, bit 2 within C/D.
+    u8 tlb_lru[TLB_CLASSES]{};
 
     void reset() { *this = {}; }
     // One time base tick: the time base counts up and the hypervisor decrementer down.
@@ -218,6 +245,12 @@ struct core {
     void system_reset(u32 reason);
     // One time base tick for this thread: its decrementer counts down.
     void tick();
+    // Takes an interrupt (Book III 5.4): SRR0 and SRR1 (cause bits in 33:36 and 42:47, the MSR's in
+    // the rest), the MSR as Figure 35 sets it, and the vector. raise() also throws interrupt_taken,
+    // for an interrupt in the middle of an instruction.
+    void interrupt(u32 vector, u64 srr0, u64 cause);
+    [[noreturn]] void raise(u32 vector, u64 srr0, u64 cause);
+    u64 interrupts_taken{};
     // Runs until `budget` instructions have retired or the CPU stops. Returns the number retired.
     u64 run(u64 budget);
     void stop(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -259,6 +292,9 @@ struct core {
     void tlb_commit();      // a TLB_VPN write
     void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
     void tlb_invalidate(u64 rb, bool large, bool local);
+    // A TLB miss for (vsid, ea) in pages of 1 << shift bytes: the index hint (SPR 946) gets the class
+    // and the way the replacement policy would choose (CBE Registers 12.1.10.1).
+    void tlb_miss_hint(u64 vsid, u64 ea, u32 shift);
     void mapping_changed(const mapping_change &change) {
         if (mem.mapping_changed) mem.mapping_changed(mem.ctx, change);
     }

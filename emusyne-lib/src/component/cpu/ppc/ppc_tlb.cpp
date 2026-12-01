@@ -34,6 +34,15 @@ u32 tlb_class(u64 vsid, u32 offset_page, u32 shift) {
         default: return ((ea36 ^ (offset_page >> 4 & 0xf)) << 4) | (offset_page & 0xf);
     }
 }
+// The pseudo-LRU tree after `way` is used: its bits point away from it.
+u8 lru_touch(u8 lru, u32 way) {
+    switch (way) {
+        case 0: return static_cast<u8>(lru | 1 | 2);          // to C/D, and to B
+        case 1: return static_cast<u8>((lru | 1) & ~2);       // to C/D, and to A
+        case 2: return static_cast<u8>((lru & ~1) | 4);       // to A/B, and to D
+        default: return static_cast<u8>(lru & ~1 & ~4);       // to A/B, and to C
+    }
+}
 } // namespace
 
 // HID6[LB] (Handbook Table 4-3): bits 16:17 the size an L=1, LP=0 entry has, 18:19 an LP=1 one.
@@ -120,6 +129,7 @@ void core::tlb_commit() {
         const u32 slot = ti * TLB_WAYS + way;
         tlb_drop(slot);
         shared->tlb[slot] = e;
+        shared->tlb_lru[ti] = lru_touch(shared->tlb_lru[ti], way);
         if (e.valid()) {
             shared->tlb_valid[shared->tlb_valid_count++] = static_cast<u16>(slot);
             // The new entry may shadow a translation made another way (real mode's HRMOR).
@@ -175,12 +185,29 @@ bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) 
         }
     }
     if (slot == ~0u) return false;
+    shared->tlb_lru[slot / TLB_WAYS] = lru_touch(shared->tlb_lru[slot / TLB_WAYS], slot % TLB_WAYS);
     const tlb_entry &e = shared->tlb[slot];
     const u64 page = 1ull << e.shift;
     hit.page_bytes = page;
     hit.rpn = e.rpn;
     hit.physical = (e.rpn & RPN_ADDRESS & ~(page - 1)) | (ea & (page - 1));
     return true;
+}
+
+// The replacement choice (CBE Handbook 4.2.7.3): the lowest invalid way, else the pseudo-LRU's.
+// The replacement management table (SPR 951) could exclude ways; with it still zero, as nothing has
+// written it, none is excluded.
+void core::tlb_miss_hint(u64 vsid, u64 ea, u32 shift) {
+    if (regs.tlb_access[5]) report_unmodelled("ppc TLB", "the replacement management table (SPR 951) is ignored");
+    const u32 cls = tlb_class(vsid, static_cast<u32>((ea & 0x0fffffffull) >> shift), shift);
+    u32 way = TLB_WAYS;
+    for (u32 w = 0; w < TLB_WAYS && way == TLB_WAYS; ++w)
+        if (!shared->tlb[cls * TLB_WAYS + w].valid()) way = w;
+    if (way == TLB_WAYS) {
+        const u8 lru = shared->tlb_lru[cls];
+        way = (lru & 1) ? ((lru & 4) ? 3 : 2) : ((lru & 2) ? 1 : 0);
+    }
+    regs.tlb_access[0] = (static_cast<u64>(cls) << 4) | (8u >> way);
 }
 
 // tlbie and tlbiel (Handbook Table 4-7). IS is RB 52:53, its low bit ignored. IS = 0x:

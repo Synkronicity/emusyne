@@ -38,6 +38,25 @@ void core::system_reset(u32 reason) {
     tlb_last[0] = tlb_last[1] = ~0u;
 }
 
+void core::interrupt(u32 vector, u64 srr0, u64 cause) {
+    // SRR1 0:32, 37:41 and 48:63 from the MSR; 33:36 and 42:47 the cause.
+    constexpr u64 FROM_MSR = 0xffffffff80000000ull | 0x07c00000ull | 0xffffull;
+    regs.srr0 = srr0;
+    regs.srr1 = (regs.msr & FROM_MSR) | (cause & ~FROM_MSR);
+    u64 m = regs.msr & ~(MSR_IR | MSR_DR | MSR_EE | MSR_RI | MSR_PR | MSR_FP | MSR_FE0 | MSR_FE1 | MSR_BE | MSR_SE | MSR_PMM);
+    m |= MSR_SF;
+    if (!(shared->lpcr & LPCR_LPES1)) m |= MSR_HV;
+    if (m & MSR_HV) m &= ~MSR_LE;
+    regs.msr = m;
+    regs.pc = vector;
+    ++interrupts_taken;
+}
+
+void core::raise(u32 vector, u64 srr0, u64 cause) {
+    interrupt(vector, srr0, cause);
+    throw interrupt_taken{};
+}
+
 void core::stop(const char *fmt, ...) {
     if (stopped) return; // the first reason is the one that matters
     stopped = true;
@@ -51,7 +70,14 @@ u64 core::run(u64 budget) {
     u64 done = 0;
     while (done < budget && !stopped && !suspended) {
         cia = regs.pc;
-        const u32 op = mem.fetch(mem.ctx, cia);
+        u32 op;
+        try {
+            op = mem.fetch(mem.ctx, cia);
+        } catch (const interrupt_taken &) {
+            ++done;
+            ++cycles;
+            continue;
+        }
         if (stopped) break;
         const op_entry *e = decode(op);
         if (!e) {
@@ -65,7 +91,11 @@ u64 core::run(u64 budget) {
             std::fprintf(stderr, "[ppc] %016llx  %08x  %s\n", static_cast<unsigned long long>(cia), op, text);
         }
         regs.pc = next_address(cia + 4);
-        e->exec(*this, op);
+        try {
+            e->exec(*this, op);
+        } catch (const interrupt_taken &) {
+            // The access that faulted set the interrupt up; the instruction is abandoned.
+        }
         if (stopped) {
             // The machine refused an access: the instruction did not complete.
             regs.pc = cia;
