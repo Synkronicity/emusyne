@@ -92,11 +92,6 @@ void core::new_frame() {
     frame_start_cycle = bus->master_cycles;
 }
 
-// True only on the async-TA worker thread. The worker owns the ta parse but must NOT raise interrupts
-// (it can't touch the scheduler); the SH4-thread producer raises list-complete IRQs instead, so TA_cmd's
-// END_OF_LIST raise is suppressed when this is set. Thread-local -> zero cost on SH4.
-static thread_local bool t_ta_worker = false;
-
 #if DC_DIAG
 u64 g_holly_irq_cnt[3][32]{};
 u64 g_render_starts = 0, g_ta_inits = 0;
@@ -199,13 +194,6 @@ void core::soft_reset()
     // lists. The boot animation submits the translucent swirl AFTER START_RENDER then toggles
     // SOFTRESET; clearing poly_lists here would discard the swirl before any render sees it. The
     // lists are owned by the render that consumes them (cleared at the end of start_render).
-    // Async: drain first so ta.* is safe to touch, then mirror onto the producer. SOFTRESET does NOT
-    // reset first_gp (unlike TA_list_init), so leave ta_prod.first_gp alone to stay in lockstep.
-    if (ta_async_on) {
-        ta_q.drain();
-        ta_prod.bursts_left = 0;
-        ta_prod.list_type = HPL_none;
-    }
     finish_modvol_group();
     ta.cmd_buffer_index = 0;
     ta.list_type = HPL_none;
@@ -294,10 +282,8 @@ void core::TA_cmd() {
             finish_modvol_group();
             ta.vtx_list.clear();
             ta.first_gp = true;
-            // In async mode the SH4-thread producer already raised this IRQ (ta_producer_step); the
-            // worker must not (t_ta_worker). In sync mode TA_cmd runs on the SH4 thread and raises here.
             interruptmasks irqn = ta_list_irq(ta.list_type);
-            if (!t_ta_worker && irqn != hirq_render_done_video) bus->sb.raise_interrupt(irqn, 200);
+            if (irqn != hirq_render_done_video) bus->sb.raise_interrupt(irqn, 200);
             ta.list_type = HPL_none;
             return; }
         case 1: { // ctrl. user_tile_clip -- set the current User Tile Clip area
@@ -628,15 +614,6 @@ void core::ta_unbind_render_buffer()
 // after the previous input's. The inputs share one ISP/TSP parameter area, so a continuation stays in
 // the parameter buffer its TA_LIST_INIT selected.
 void core::TA_list_init(bool continuation) {
-
-    // Async: this resets worker-owned ta.* out of band, so drain first (worker idle, ta.* safe to touch),
-    // then apply the same reset to the producer mirror at the identical stream position.
-    if (ta_async_on) {
-        ta_q.drain();
-        ta_prod.bursts_left = 0; // resets to a parameter boundary (mirrors cmd_buffer_index = 0)
-        ta_prod.list_type = HPL_none;
-        ta_prod.first_gp = true;
-    }
     if (continuation) {
         ta_render_pass++;
     } else {

@@ -77,7 +77,6 @@ static jsm_system *lockstep_make(const run_config &cfg, i32 interp_mode, audio_o
     sys->option_changed("sh4_interp_mode", interp_mode == 3 ? 2 : interp_mode);
     sys->option_changed("sh4_jit_mmu_hostmem", interp_mode == 2 ? 1 : 0);
     sys->option_changed("sh4_jit_async", 0);
-    sys->option_changed("dc_ta_async", 0);
     sys->option_changed("dc_cable", 1);
     if (apply_opts) {
         for (auto &o : cfg.options) {

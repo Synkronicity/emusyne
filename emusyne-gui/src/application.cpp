@@ -11149,10 +11149,6 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
         return;
     benchmark_spec spec;
     if (!benchmark_load_zip(zip_path, spec)) { printf("\n[benchmark] could not read %s\n", zip_path); return; }
-#if defined(PC_P5_P6_TIMING_EXPERIMENT)
-    spec.name += "-p5-p6timing";
-    spec.notes += " [P5 architecture with P6 timing table]";
-#endif
     const u64 recorded_construction_hash = spec.construction_request.hash;
     bool pc_cpu_environment_override = false;
     std::string pc_cpu_type_override;
@@ -11385,14 +11381,12 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
             settings.set_core_option_transient(
                     ck, option.first.c_str(), option.second);
     // deterministic=1 only: force EVERY async/threaded core component OFF for a BIT-EXACT run -- async JIT
-    // compile + async TA parse race frame-to-frame -> nondeterministic 1-off values that diverge the guest
+    // compile races frame-to-frame -> nondeterministic 1-off values that diverge the guest
     // (SC's RNG picks a different opponent every run). Default honors the zip's pinned async (real perf,
     // workload varies run-to-run). Workers already spun up at reset() are force-stopped after setup (below).
     if (ck && spec.deterministic) {
         settings.set_core_option_transient(
                 ck, "sh4_jit_async", 0);
-        settings.set_core_option_transient(
-                ck, "dc_ta_async", 0);
     }
 
     // Isolate the benchmark's saves into the extraction dir, so a run is reproducible regardless of the
@@ -11615,7 +11609,7 @@ void imgui_emusyne_app::start_benchmark(const char *zip_path, bool exit_on_end)
 #if EMUSYNE_HAS_CORE(dreamcast)
     if (fsys->sys && spec.system == jsm::systems::DREAMCAST) {
         DREAMCAST::core *dcc = static_cast<DREAMCAST::core *>(fsys->sys);
-        if (spec.deterministic) { dcc->cpu.stop_async_jit(); dcc->holly.set_ta_async(false); } // bit-exact: join the workers
+        if (spec.deterministic) dcc->cpu.stop_async_jit(); // bit-exact: join the worker
     }
 #endif
     fsys->load_layout_settings(settings);
@@ -13819,7 +13813,6 @@ bool imgui_emusyne_app::record_begin(const char *media_path)
     // the execution mode that actually produced the recording.
     if (fsys->sys->kind == jsm::systems::DREAMCAST) {
         set_runtime_option("sh4_jit_async", 0);
-        set_runtime_option("dc_ta_async", 0);
     }
 
     input_record_header header;
@@ -14030,7 +14023,7 @@ void imgui_emusyne_app::record_finish()
         const char *core_key =
                 AppSettings::sys_to_core_key(fsys->sys->kind);
         for (const char *key
-                : {"sh4_jit_async", "dc_ta_async"}) {
+                : {"sh4_jit_async"}) {
             const int value = settings.get_core_option(
                     core_key, key,
                     core_option_default(fsys->sys->kind, key));

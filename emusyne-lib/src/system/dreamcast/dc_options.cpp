@@ -216,10 +216,7 @@ bool core::aica_option_changed(const char *key, i32 value) {
 }
 
 bool core::device_option_changed(const char *key, i32 value) {
-    if (strcmp(key, "dc_ta_async") == 0) {
-        holly.set_ta_async(value != 0);
-    }
-    else if (strcmp(key, "dc_cable") == 0) { // PDTRA cable bits[9:8]: 1=VGA, 2=RGB, 3=composite
+    if (strcmp(key, "dc_cable") == 0) { // PDTRA cable bits[9:8]: 1=VGA, 2=RGB, 3=composite
         cpu.cable_type = (value >= 1 && value <= 3) ? static_cast<u32>(value) : 1;
     }
     else if (strcmp(key, "gdrom_read_mode") == 0) {
