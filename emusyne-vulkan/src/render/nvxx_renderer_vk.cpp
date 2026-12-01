@@ -3268,7 +3268,9 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
         // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours'), found once a draw.
-        const bool strip_records = draw.assembly == topology::triangles && draw.element_base == ~0u && strips_only(command);
+        // An indexed draw's records are its distinct vertices, not the strip's: its neighbours are other triangles'.
+        const bool strip_records = draw.assembly == topology::triangles && draw.element_base == ~0u && command.elements.empty() &&
+                                   strips_only(command);
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
