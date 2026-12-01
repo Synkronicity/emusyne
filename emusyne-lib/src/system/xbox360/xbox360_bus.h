@@ -11,6 +11,7 @@
 #include "helpers/sys_interface.h"
 #include "xbox360_bar_registers.h"
 #include "xbox360_gpu.h"
+#include "xbox360_iic.h"
 #include "xbox360_pci.h"
 #include "xbox360_smc.h"
 #include "xbox360_soc.h"
@@ -72,7 +73,18 @@ struct translation {
 struct core final : jsm_system {
     core();
 
-    PPC::core cpu{};
+    // Three cores of two hardware threads; thread t is core t / 2's thread t % 2, and its PIR is t.
+    // They take turns, SLICE instructions each (see run_cpu).
+    static constexpr u32 THREADS = 6;
+    std::array<PPC::core, THREADS> threads{};
+    std::array<PPC::core_shared, THREADS / 2> cores{};
+    // The thread running now: the one whose accesses the bus translates.
+    PPC::core *running{&threads[0]};
+    PPC::core &cpu() { return *running; }
+    const PPC::core &cpu() const { return *running; }
+    // Whether each thread has run since power-on (see wake_thread).
+    std::array<bool, THREADS> ever_ran{};
+    u64 machine_cycles{};
 
     struct free_deleter { void operator()(u8 *p) const { std::free(p); } };
     // Allocated at the first power-on: a machine that is only constructed holds none.
@@ -95,6 +107,7 @@ struct core final : jsm_system {
     BAR::block xenos_bridge{BAR::xenos_bridge()};
     GPU::core xenos_gpu{};
     SMC::core smc{};
+    IIC::core iic{};
 
     u8 post{};
     u64 frames{};
@@ -138,6 +151,11 @@ private:
     u64 load(u64 ea, u32 size, access a);
     void fault(const translation &t, u64 ea, u32 size, const char *what);
     void mapping_changed(const PPC::mapping_change &change);
+    void ctrl_written(PPC::core &who, u32 value);
+    // Resumes a suspended thread at its system reset vector with SRR1's reason code.
+    void wake_thread(u32 t, u32 reason);
+    bool iic_access(u64 physical, u32 size, bool writing, u64 &value);
+    PPC::core *stopped_thread();
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);

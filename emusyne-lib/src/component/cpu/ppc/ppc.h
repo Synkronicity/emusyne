@@ -91,6 +91,9 @@ struct bus {
     u32 (*fetch)(void *ctx, u64 ea){};
     // A translation the machine may have cached stopped holding (see mapping_change).
     void (*mapping_changed)(void *ctx, const mapping_change &change){};
+    // A CTRL write (SPR 152) by thread `who`: the machine suspends and resumes threads. Without one,
+    // the write is kept and reported.
+    void (*ctrl_written)(void *ctx, struct core &who, u32 value){};
 };
 
 // The Cell-family PPE's TLB, which the Xenon shares: 256 congruence classes of 4 ways, loaded by
@@ -127,25 +130,15 @@ static constexpr u32 XER_CA = 0x20000000u;
 // slim's CPU.
 static constexpr u32 XENON_DD3_PVR = 0x00710300u;
 
+// A hardware thread's own registers. What the core's two threads share is in core_shared.
 struct regs_t {
     u64 gpr[32]{};
     u64 pc{}, lr{}, ctr{}, msr{};
     u32 cr{}, xer{};
     u64 srr0{}, srr1{}, hsrr0{}, hsrr1{};
     u64 sprg[4]{}, hsprg[2]{};
-    u64 dar{}, dsisr{}, hrmor{}, lpcr{}, lpidr{};
-    // An HRMOR write waits for the next context-synchronizing instruction: Book III asks software to
-    // follow one with such an instruction, and CB 8192 sets it right before an rfid, which is
-    // fetched from where the code was.
-    u64 hrmor_next{};
-    bool hrmor_staged{};
-    u64 hid[7]{};
-    u64 ctrl{};
-    // Thread switch control (921, a 32-bit register: bits 0:19 kept) and timeout (922, TTIM in
-    // 44:63). Both are shared by the core's two threads (CBE Registers 12.1.8, 12.1.9).
-    u64 tscr{}, ttr{};
-    u64 tb{};
-    u32 dec{}, hdec{};
+    u64 dar{}, dsisr{};
+    u32 dec{};
     u32 pir{};
     // lwarx/ldarx: the reserved address, while a reservation is held.
     u64 reserve_ea{};
@@ -159,8 +152,52 @@ struct regs_t {
     u64 tlb_access[6]{};
 };
 
+// What a core's two threads share (CBE Registers 12.1, "Register Duplicated for Multithreading?
+// No"): the TLB, the HIDs, LPCR (only some of its fields are shared there; all are here), LPIDR,
+// HRMOR, the thread switch registers, the hypervisor decrementer, the time base and CTRL's
+// thread-enable, history and run bits.
+struct core_shared {
+    u64 hid[7]{};
+    u64 lpcr{}, lpidr{}, hrmor{};
+    // An HRMOR write waits for the next context-synchronizing instruction: Book III asks software to
+    // follow one with such an instruction, and CB 8192 sets it right before an rfid, which is
+    // fetched from where the code was.
+    u64 hrmor_next{};
+    bool hrmor_staged{};
+    // Thread switch control (921, a 32-bit register: bits 0:19 kept) and timeout (922, TTIM in
+    // 44:63) (CBE Registers 12.1.8, 12.1.9).
+    u64 tscr{}, ttr{};
+    u64 tb{};
+    u32 hdec{};
+    // CTRL's TE0 (bit 23 of the value), TE1 (22), TH (15, 14) and RUN (0); CT is per reader.
+    u32 ctrl{};
+    // The TLB (ppc_tlb.cpp). Slots are class * TLB_WAYS + way; tlb_valid lists the valid ones.
+    tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
+    u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
+    u32 tlb_valid_count{};
+
+    void reset() { *this = {}; }
+    // One time base tick: the time base counts up and the hypervisor decrementer down.
+    void tick();
+};
+
+static constexpr u32 CTRL_TE0 = 1u << 23, CTRL_TE1 = 1u << 22, CTRL_RUN = 1u;
+
 struct core {
+    core() = default;
+    core(const core &) = delete;
+    core &operator=(const core &) = delete;
+
     regs_t regs{};
+    // This thread's core's shared state: its own, unless the machine pairs it with a sibling.
+    core_shared own_shared{};
+    core_shared *shared{&own_shared};
+    // Whether this thread is the core's second (CTRL's thread 1).
+    bool second_thread{};
+    // Set while the thread is suspended (CTRL's TE bit for it clear): run() does nothing.
+    bool suspended{};
+    // Whether run() keeps time itself; the machine keeps it when threads take turns.
+    bool own_time{true};
     bus mem{};
     // What mfspr of the PVR reads: the machine's CPU revision.
     u32 pvr{XENON_DD3_PVR};
@@ -174,7 +211,13 @@ struct core {
     bool stopped{};
     char stop_reason[256]{};
 
+    // Resets this thread, and its shared state if it is the core's own.
     void reset();
+    // Enters the system reset interrupt (the vector 0x100, real mode, hypervisor state), as a
+    // resumed thread does; reason goes in SRR1[42:44] (CBE Handbook Table 10-8).
+    void system_reset(u32 reason);
+    // One time base tick for this thread: its decrementer counts down.
+    void tick();
     // Runs until `budget` instructions have retired or the CPU stops. Returns the number retired.
     u64 run(u64 budget);
     void stop(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -186,10 +229,11 @@ struct core {
     // After any write of the MSR: says which of its bits have effects this core does not model.
     void msr_written();
     void context_synchronize() {
-        if (regs.hrmor_staged) {
-            const bool changed = regs.hrmor != regs.hrmor_next;
-            regs.hrmor = regs.hrmor_next;
-            regs.hrmor_staged = false;
+        core_shared &s = *shared;
+        if (s.hrmor_staged) {
+            const bool changed = s.hrmor != s.hrmor_next;
+            s.hrmor = s.hrmor_next;
+            s.hrmor_staged = false;
             if (changed) mapping_changed({mapping_change::real_mode_offset});
         }
     }
@@ -204,8 +248,7 @@ struct core {
     // The address of the instruction running; pc already points past it while it runs.
     u64 cia{};
 
-    // ppc_tlb.cpp. Slots are class * TLB_WAYS + way.
-    tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
+    // ppc_tlb.cpp, over the core's shared TLB.
     struct tlb_hit { u64 physical{}, page_bytes{}, rpn{}; };
     // The entry that maps (vsid, ea's offset in its segment) under the current LPID, with pages of
     // 1 << shift bytes (0: any size). `fetch` keeps instruction and data lookups' last hits apart.
@@ -221,9 +264,8 @@ struct core {
     }
 
 private:
-    // Slots holding valid entries, and the last one that hit.
-    u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
-    u32 tlb_valid_count{};
+    // The last TLB slots that hit, for fetches and data. Each is checked again before use, as the
+    // other thread may have replaced the entry.
     u32 tlb_last[2]{~0u, ~0u};
     u32 slb_last[2]{};
     u32 large_page_shift(bool lp);

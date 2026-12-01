@@ -570,8 +570,8 @@ void op_mfspr(core &c, u32 op) {
 void op_mtspr(core &c, u32 op) { c.write_spr(spr_field(op), gpr(c, rd(op))); }
 void op_mftb(core &c, u32 op) {
     const u32 tbr = spr_field(op);
-    if (tbr == 268) gpr(c, rd(op)) = c.regs.tb;
-    else if (tbr == 269) gpr(c, rd(op)) = c.regs.tb >> 32;
+    if (tbr == 268) gpr(c, rd(op)) = c.shared->tb;
+    else if (tbr == 269) gpr(c, rd(op)) = c.shared->tb >> 32;
     else c.stop("mftb of time base register %u at %016llx", tbr, static_cast<unsigned long long>(c.cia));
 }
 void op_mfmsr(core &c, u32 op) { gpr(c, rd(op)) = c.regs.msr; }

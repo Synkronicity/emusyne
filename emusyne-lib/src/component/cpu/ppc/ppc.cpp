@@ -8,8 +8,8 @@ namespace PPC {
 
 void core::reset() {
     regs = {};
-    for (auto &e : tlb) e = {};
-    tlb_valid_count = 0;
+    if (shared == &own_shared) own_shared.reset();
+    suspended = false;
     tlb_last[0] = tlb_last[1] = ~0u;
     slb_last[0] = slb_last[1] = 0;
     // Boot code runs 64-bit and in hypervisor state.
@@ -18,6 +18,24 @@ void core::reset() {
     cia = 0;
     stopped = false;
     stop_reason[0] = 0;
+}
+
+void core_shared::tick() {
+    ++tb;
+    if (hdec-- == 0) report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
+}
+
+void core::tick() {
+    if (regs.dec-- == 0) report_unmodelled("ppc", "the decrementer passed zero: no exception is raised");
+}
+
+void core::system_reset(u32 reason) {
+    regs.srr0 = regs.pc;
+    regs.srr1 = (regs.msr & ~(7ull << 19)) | (static_cast<u64>(reason & 7) << 19);
+    // Book III's system reset: 64-bit, hypervisor state, relocation and interrupts off.
+    regs.msr = MSR_SF | MSR_HV;
+    regs.pc = 0x100;
+    tlb_last[0] = tlb_last[1] = ~0u;
 }
 
 void core::stop(const char *fmt, ...) {
@@ -31,7 +49,7 @@ void core::stop(const char *fmt, ...) {
 
 u64 core::run(u64 budget) {
     u64 done = 0;
-    while (done < budget && !stopped) {
+    while (done < budget && !stopped && !suspended) {
         cia = regs.pc;
         const u32 op = mem.fetch(mem.ctx, cia);
         if (stopped) break;
@@ -57,11 +75,9 @@ u64 core::run(u64 budget) {
         ++cycles;
         // The time base runs at 1/64 of the 3.2 GHz core clock (50 MHz); one cycle an instruction
         // until there is a timing model. A decrementer reaching zero raises nothing yet.
-        if ((cycles & 63) == 0) {
-            ++regs.tb;
-            if (regs.dec-- == 0) report_unmodelled("ppc", "the decrementer passed zero: no exception is raised");
-            if (regs.hdec-- == 0)
-                report_unmodelled("ppc", "the hypervisor decrementer passed zero: no exception is raised");
+        if (own_time && (cycles & 63) == 0) {
+            shared->tick();
+            tick();
         }
     }
     return done;
@@ -78,7 +94,6 @@ void core::msr_written() {
 static const char *unmodelled_spr(u32 spr) {
     switch (spr) {
         case 22: return "DEC (no decrementer exception)";
-        case 152: return "CTRL";
         case 310: return "HDEC (no hypervisor decrementer exception)";
         case 318: return "LPCR";
         case 319: return "LPIDR";
@@ -107,25 +122,26 @@ bool core::read_spr(u32 spr, u64 &v) {
         case 22: v = regs.dec; return true;
         case 26: v = regs.srr0; return true;
         case 27: v = regs.srr1; return true;
-        case 136: v = regs.ctrl; return true;
-        case 268: v = regs.tb; return true;
-        case 269: v = regs.tb >> 32; return true;
+        // CTRL: CT says which of the core's threads reads it.
+        case 136: v = shared->ctrl | (second_thread ? 0x40000000u : 0x80000000u); return true;
+        case 268: v = shared->tb; return true;
+        case 269: v = shared->tb >> 32; return true;
         case 272: case 273: case 274: case 275: v = regs.sprg[spr - 272]; return true;
         case 287: v = pvr; return true;
         case 304: case 305: v = regs.hsprg[spr - 304]; return true;
-        case 310: v = regs.hdec; return true;
-        case 313: v = regs.hrmor_staged ? regs.hrmor_next : regs.hrmor; return true;
+        case 310: v = shared->hdec; return true;
+        case 313: v = shared->hrmor_staged ? shared->hrmor_next : shared->hrmor; return true;
         case 314: v = regs.hsrr0; return true;
         case 315: v = regs.hsrr1; return true;
-        case 318: v = regs.lpcr; return true;
-        case 319: v = regs.lpidr; return true;
-        case 921: v = regs.tscr; return true;
-        case 922: v = regs.ttr; return true;
+        case 318: v = shared->lpcr; return true;
+        case 319: v = shared->lpidr; return true;
+        case 921: v = shared->tscr; return true;
+        case 922: v = shared->ttr; return true;
         case 946: case 947: case 948: case 949: case 950: case 951: v = regs.tlb_access[spr - 946]; return true;
-        case 1008: v = regs.hid[0]; return true;
-        case 1009: v = regs.hid[1]; return true;
-        case 1012: v = regs.hid[4]; return true;
-        case 1017: v = regs.hid[6]; return true;
+        case 1008: v = shared->hid[0]; return true;
+        case 1009: v = shared->hid[1]; return true;
+        case 1012: v = shared->hid[4]; return true;
+        case 1017: v = shared->hid[6]; return true;
         case 1023: v = regs.pir; return true;
         default:
             stop("mfspr of SPR %u at %016llx", spr, static_cast<unsigned long long>(cia));
@@ -144,33 +160,36 @@ bool core::write_spr(u32 spr, u64 v) {
         case 22: regs.dec = static_cast<u32>(v); return true;
         case 26: regs.srr0 = v; return true;
         case 27: regs.srr1 = v; return true;
-        case 152: regs.ctrl = v; return true;
+        case 152:
+            if (mem.ctrl_written) mem.ctrl_written(mem.ctx, *this, static_cast<u32>(v));
+            else report_unmodelled("ppc mtspr, kept but no effect modelled", "CTRL (no machine runs the threads)", v);
+            return true;
         case 272: case 273: case 274: case 275: regs.sprg[spr - 272] = v; return true;
-        case 284: regs.tb = (regs.tb & 0xffffffff00000000ull) | (v & 0xffffffffull); return true;
-        case 285: regs.tb = (regs.tb & 0xffffffffull) | (v << 32); return true;
+        case 284: shared->tb = (shared->tb & 0xffffffff00000000ull) | (v & 0xffffffffull); return true;
+        case 285: shared->tb = (shared->tb & 0xffffffffull) | (v << 32); return true;
         case 304: case 305: regs.hsprg[spr - 304] = v; return true;
-        case 310: regs.hdec = static_cast<u32>(v); return true;
+        case 310: shared->hdec = static_cast<u32>(v); return true;
         case 313:
-            regs.hrmor_next = v;
-            regs.hrmor_staged = true;
+            shared->hrmor_next = v;
+            shared->hrmor_staged = true;
             return true;
         case 314: regs.hsrr0 = v; return true;
         case 315: regs.hsrr1 = v; return true;
-        case 318: regs.lpcr = v; return true;
-        case 319: regs.lpidr = v; return true;
+        case 318: shared->lpcr = v; return true;
+        case 319: shared->lpidr = v; return true;
         // Unimplemented bits read back as zero.
-        case 921: regs.tscr = v & 0xfffff000ull; return true;
-        case 922: regs.ttr = v & 0xfffffull; return true;
+        case 921: shared->tscr = v & 0xfffff000ull; return true;
+        case 922: shared->ttr = v & 0xfffffull; return true;
         // The TLB: 947 (index), 949 (RPN), then 948 (VPN), whose write commits the entry.
         case 946: case 947: case 948: case 949: case 950: case 951:
             regs.tlb_access[spr - 946] = v;
             if (spr == 947) tlb_select();
             if (spr == 948) tlb_commit();
             return true;
-        case 1008: regs.hid[0] = v; return true;
-        case 1009: regs.hid[1] = v; return true;
-        case 1012: regs.hid[4] = v; return true;
-        case 1017: regs.hid[6] = v; return true;
+        case 1008: shared->hid[0] = v; return true;
+        case 1009: shared->hid[1] = v; return true;
+        case 1012: shared->hid[4] = v; return true;
+        case 1017: shared->hid[6] = v; return true;
         default:
             stop("mtspr to SPR %u at %016llx", spr, static_cast<unsigned long long>(cia));
             return false;

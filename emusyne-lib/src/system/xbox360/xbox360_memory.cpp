@@ -30,8 +30,8 @@ u64 swap_lanes(u64 v, u32 size) {
 
 // The regime: what a translation depends on beyond explicit invalidations (see xbox360_bus.h).
 u64 core::regime() const {
-    const u64 m = cpu.regs.msr;
-    return ((cpu.regs.hrmor >> 20) & 0x3fffff) | (static_cast<u64>(cpu.regs.lpidr & 31) << 22) |
+    const u64 m = cpu().regs.msr;
+    return ((cpu().shared->hrmor >> 20) & 0x3fffff) | (static_cast<u64>(cpu().shared->lpidr & 31) << 22) |
            ((m & PPC::MSR_DR) ? 1ull << 27 : 0) | ((m & PPC::MSR_IR) ? 1ull << 28 : 0);
 }
 
@@ -49,23 +49,23 @@ u64 core::regime() const {
 translation core::translate(u64 ea, access a) {
     translation t{};
     const bool fetch = a == access::fetch;
-    if (cpu.regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
+    if (cpu().regs.msr & (fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
         t.what = translation::kind::fault;
         PPC::core::segment seg;
-        if (!cpu.segment_lookup(ea, fetch, seg)) {
+        if (!cpu().segment_lookup(ea, fetch, seg)) {
             t.why = fetch ? "no SLB entry for its segment (an instruction segment interrupt)"
                           : "no SLB entry for its segment (a data segment interrupt)";
             return t;
         }
         t.physical = seg.vsid;
         PPC::core::tlb_hit hit;
-        if (!cpu.tlb_translate(seg.vsid, ea, seg.shift, fetch, hit)) {
+        if (!cpu().tlb_translate(seg.vsid, ea, seg.shift, fetch, hit)) {
             t.why = fetch ? "no TLB entry for its page (an instruction storage interrupt)"
                           : "no TLB entry for its page (a data storage interrupt)";
             return t;
         }
         const u32 pp = hit.rpn & 3;
-        const bool key = (cpu.regs.msr & PPC::MSR_PR) ? seg.kp : seg.ks;
+        const bool key = (cpu().regs.msr & PPC::MSR_PR) ? seg.kp : seg.ks;
         if (fetch && (seg.no_execute || (hit.rpn & 4))) {
             t.why = "a fetch from a no-execute segment or page (an instruction storage interrupt)";
             return t;
@@ -97,7 +97,7 @@ translation core::translate(u64 ea, access a) {
     t.linear = static_cast<u32>(ea & 0x7fffffffull) | (ea >> 63 ? 0x80000000u : 0);
     if (ea >> 63) {
         physical = ea & 0x3ffffffffffull;
-    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu.tlb_translate(0, ea, 0, fetch, hit)) {
+    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu().tlb_translate(0, ea, 0, fetch, hit)) {
         if (!said_real_mode_tlb) {
             said_real_mode_tlb = true;
             report_unmodelled("xbox360 memory",
@@ -109,7 +109,7 @@ translation core::translate(u64 ea, access a) {
     } else {
         if (ea >= 0x10000000)
             report_unmodelled("xbox360 memory", "a real-mode address past segment 0: HRMOR ORed in, no TLB lookup");
-        physical = (ea & 0x3ffffffffffull) | (cpu.regs.hrmor & 0x3fffff00000ull);
+        physical = (ea & 0x3ffffffffffull) | (cpu().shared->hrmor & 0x3fffff00000ull);
     }
     return classify(t, physical);
 }
@@ -152,7 +152,7 @@ void core::mapping_changed(const PPC::mapping_change &c) {
     static const char *const kinds[] = {"TLB entry", "segment", "all segments", "HRMOR"};
     std::fprintf(stderr, "[xbox360 mmu] %s changed: vsid %llx [%llx, %llx) at %016llx\n", kinds[c.kind],
                  static_cast<unsigned long long>(c.vsid), static_cast<unsigned long long>(c.begin),
-                 static_cast<unsigned long long>(c.end), static_cast<unsigned long long>(cpu.cia));
+                 static_cast<unsigned long long>(c.end), static_cast<unsigned long long>(cpu().cia));
 }
 
 // The bytes of a plain-memory region, or nullptr for registers and unmapped space.
@@ -186,7 +186,7 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     if (f->bus == 1) report_unmodelled("xbox360 PCI", "bus 1 reached without the host bridge's address windows");
     char why[200];
     if (size != 4) {
-        cpu.stop("a %u-byte %s at I/O %08x: PCI %s BAR0 +0x%x takes 32-bit accesses only here", size,
+        cpu().stop("a %u-byte %s at I/O %08x: PCI %s BAR0 +0x%x takes 32-bit accesses only here", size,
                  writing ? "write" : "read", io, f->name, offset);
         return false;
     }
@@ -203,8 +203,36 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
     }
-    if (!ok) cpu.stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
+    if (!ok) cpu().stop("%s at I/O %08x: %s", writing ? "write" : "read", io, why);
     return ok;
+}
+
+// The interrupt controller: true when it took the access; false and stopped where it refused one;
+// false and running outside its range. An IPI may wake a suspended thread: by Cell's rules only if
+// its core's TSCR[WEXT] is set, which power-on clears; but the 4532 hypervisor (HV+0x1EC4) starts
+// cores 1 and 2 with an IPI alone, so a thread that has never run is woken by one too (inferred).
+bool core::iic_access(u64 physical, u32 size, bool writing, u64 &value) {
+    if (physical < IIC::BASE || physical >= IIC::BASE + IIC::END) return false;
+    const u32 offset = static_cast<u32>(physical - IIC::BASE);
+    const char *why = "";
+    u32 targets = 0;
+    const bool ok = writing ? iic.write(offset, size, value, targets, why) : iic.read(offset, size, value, why);
+    if (!ok) {
+        cpu().stop("%s of %u bytes at interrupt controller +0x%x (thread %u's block): %s", writing ? "write" : "read", size,
+                   offset, offset / IIC::BLOCK, why);
+        return false;
+    }
+    for (u32 t = 0; t < THREADS; ++t) {
+        if (!((targets >> t) & 1) || !threads[t].suspended) continue;
+        if (threads[t].shared->tscr & 0x100000u) {
+            wake_thread(t, 0b100);
+        } else if (!ever_ran[t]) {
+            report_unmodelled("xbox360 threads",
+                              "an IPI starts a thread that has never run (inferred from the hypervisor's wake code)", t);
+            wake_thread(t, 0b100);
+        }
+    }
+    return true;
 }
 
 // An I/O-window access the flash window did not take: PCI configuration space, or a device behind a
@@ -214,19 +242,19 @@ bool core::io_read(u32 io, u32 size, u64 &value) {
     if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
         u32 le{};
         if (size > 4 || !pci.config_read(io - PCI::CONFIG_BASE, size, le, why, sizeof why)) {
-            cpu.stop("%s", size > 4 ? "a configuration read wider than a dword" : why);
+            cpu().stop("%s", size > 4 ? "a configuration read wider than a dword" : why);
             return false;
         }
         value = swap_lanes(le, size);
         return true;
     }
     if (bar_access(io, size, false, value)) return true;
-    if (cpu.stopped) return false;
+    if (cpu().stopped) return false;
     u32 bar{}, offset{};
     if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
-        cpu.stop("read of %u bytes at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size, io, f->name, bar, offset);
+        cpu().stop("read of %u bytes at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size, io, f->name, bar, offset);
     else
-        cpu.stop("read of %u bytes at I/O %08x: no device there is modelled", size, io);
+        cpu().stop("read of %u bytes at I/O %08x: no device there is modelled", size, io);
     return false;
 }
 
@@ -236,26 +264,26 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     if (io >= PCI::CONFIG_BASE && io < PCI::CONFIG_END) {
         if (size > 4 ||
             !pci.config_write(io - PCI::CONFIG_BASE, size, static_cast<u32>(swap_lanes(value, size)), why, sizeof why)) {
-            cpu.stop("%s", size > 4 ? "a configuration write wider than a dword" : why);
+            cpu().stop("%s", size > 4 ? "a configuration write wider than a dword" : why);
             return false;
         }
         return true;
     }
     if (bar_access(io, size, true, value)) return true;
-    if (cpu.stopped) return false;
+    if (cpu().stopped) return false;
     u32 bar{}, offset{};
     if (const PCI::function *f = pci.nearest_bar(io, bar, offset))
-        cpu.stop("write of %u bytes (%llx) at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size,
+        cpu().stop("write of %u bytes (%llx) at I/O %08x: PCI %s BAR%u +0x%x, not modelled", size,
                  static_cast<unsigned long long>(value), io, f->name, bar, offset);
     else
-        cpu.stop("write of %u bytes (%llx) at I/O %08x: no device there is modelled", size,
+        cpu().stop("write of %u bytes (%llx) at I/O %08x: no device there is modelled", size,
                  static_cast<unsigned long long>(value), io);
     return false;
 }
 
 // An access translation refused: the interrupt it would raise is not modelled, so the machine stops.
 void core::fault(const translation &t, u64 ea, u32 size, const char *what) {
-    cpu.stop("%s of %u bytes at %016llx (VSID %llx): %s, not modelled", what, size,
+    cpu().stop("%s of %u bytes at %016llx (VSID %llx): %s, not modelled", what, size,
              static_cast<unsigned long long>(ea), static_cast<unsigned long long>(t.physical), t.why);
 }
 
@@ -272,7 +300,7 @@ u64 core::load(u64 ea, u32 size, access a) {
     }
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
-        cpu.stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
+        cpu().stop("read of %u bytes at %016llx: boot ROM +0x%llx, %s", size, static_cast<unsigned long long>(ea),
                  static_cast<unsigned long long>(physical - ROM_BASE),
                  rom.empty()          ? "with neither a boot ROM image (1bl.bin) nor its public key (pubkey_1bl.bin) "
                                         "given: CD reads the ROM's RSA public key there"
@@ -284,13 +312,15 @@ u64 core::load(u64 ea, u32 size, access a) {
     if (physical >= FUSE_BASE && physical < FUSE_BASE + FUSE_LINES * 0x200 && size == 8 &&
         ((physical - FUSE_BASE) & 0x1ff) == 0)
         return fuses[(physical - FUSE_BASE) / 0x200];
+    if (u64 v{}; iic_access(physical, size, false, v)) return v;
+    if (cpu().stopped) return 0;
     if (u64 v{}; physical >= SOC::BASE && physical < SOC::END && soc.read(physical, size, v)) return v;
     if (u32 io{}; io_window(physical, size, io)) {
         u64 v{};
         io_read(io, size, v);
         return v;
     }
-    cpu.stop("read of %u bytes at %016llx (physical %011llx): unmodelled", size, static_cast<unsigned long long>(ea),
+    cpu().stop("read of %u bytes at %016llx (physical %011llx): unmodelled", size, static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));
     return 0;
 }
@@ -314,7 +344,7 @@ void core::write(u64 ea, u32 size, u64 value) {
     }
     const u64 physical = t.physical;
     if (physical >= ROM_BASE && physical < ROM_BASE + ROM_WINDOW) {
-        cpu.stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,
+        cpu().stop("write of %u bytes (%016llx) at %016llx: boot ROM +0x%llx, which is read-only", size,
                  static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
                  static_cast<unsigned long long>(physical - ROM_BASE));
         return;
@@ -325,12 +355,14 @@ void core::write(u64 ea, u32 size, u64 value) {
         post = code;
         return;
     }
+    if (u64 v = value; iic_access(physical, size, true, v)) return;
+    if (cpu().stopped) return;
     if (physical >= SOC::BASE && physical < SOC::END && soc.write(physical, size, value)) return;
     if (u32 io{}; io_window(physical, size, io)) {
         io_write(io, size, value);
         return;
     }
-    cpu.stop("write of %u bytes (%016llx) at %016llx (physical %011llx): unmodelled", size,
+    cpu().stop("write of %u bytes (%016llx) at %016llx (physical %011llx): unmodelled", size,
              static_cast<unsigned long long>(value), static_cast<unsigned long long>(ea),
              static_cast<unsigned long long>(physical));
 }

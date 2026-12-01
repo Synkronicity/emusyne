@@ -361,6 +361,8 @@ set(SOURCE_LIST
         "src/system/xbox360/xbox360_bus.h"
         "src/system/xbox360/xbox360_memory.cpp"
         "src/system/xbox360/xbox360_firmware.cpp"
+        "src/system/xbox360/xbox360_iic.h"
+        "src/system/xbox360/xbox360_iic.cpp"
         "src/system/xbox360/xbox360_soc.h"
         "src/system/xbox360/xbox360_soc.cpp"
         "src/system/xbox360/xbox360_pci.h"

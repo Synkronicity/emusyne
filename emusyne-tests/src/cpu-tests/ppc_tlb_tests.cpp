@@ -24,7 +24,7 @@ void load_entry(PPC::core &c, u64 index, u64 rpn, u64 vpn) {
 
 void fresh(PPC::core &c) {
     c.reset();
-    c.regs.hid[6] = 0b1000ull << 44; // LB: LP=0 64 KB, LP=1 16 MB
+    c.shared->hid[6] = 0b1000ull << 44; // LB: LP=0 64 KB, LP=1 16 MB
 }
 
 } // namespace

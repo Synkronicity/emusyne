@@ -154,7 +154,7 @@ void core::build_rom() {
 // for its signature; the stand-in panics where the ROM's header tests do.
 bool core::boot_stand_in() {
     auto panic = [&](u8 code, const char *why) {
-        cpu.stop("stand-in boot ROM: panic %02x: %s", code, why);
+        cpu().stop("stand-in boot ROM: panic %02x: %s", code, why);
         return false;
     };
     const u32 cb_offset = be32(nand.data() + 8);
@@ -174,33 +174,33 @@ bool core::boot_stand_in() {
     rc4(std::span<const u8>(sram.data() + 0x10, 0x10), std::span<u8>(sram.data() + 0x20, padded - 0x20));
 
     // CB_Jump: r27-r30 from 0x20-0x3F, then 0x20-0x13F and everything after the stage cleared.
-    for (u32 i = 0; i < 4; ++i) cpu.regs.gpr[27 + i] = be64(sram.data() + 0x20 + i * 8);
+    for (u32 i = 0; i < 4; ++i) cpu().regs.gpr[27 + i] = be64(sram.data() + 0x20 + i * 8);
     std::fill(sram.begin() + 0x20, sram.begin() + 0x140, 0);
     std::fill(sram.begin() + padded, sram.end(), 0);
-    for (u32 r = 0; r <= 26; ++r) cpu.regs.gpr[r] = 0;
+    for (u32 r = 0; r <= 26; ++r) cpu().regs.gpr[r] = 0;
     // The flash offset of the next stage.
-    cpu.regs.gpr[31] = cb_offset + padded;
+    cpu().regs.gpr[31] = cb_offset + padded;
     // "Sets up tlb page" (Free60's 1BL pseudocode): one TLB entry maps BOOT_PAGE_EA to the boot ROM's
     // RAM, loaded the way CB loads its own. The page sizes are inferred from CB and CD, which write
     // their entries at the classes the PPE's hash gives an L=1, LP=0 page of 64 KB and an LP=1
     // page of 16 MB (HID6 LB = 10 00). The entry's flags (R, C, M, read-write) are a choice.
     report_unmodelled("xbox360 stand-in boot ROM",
                       "HID6's page sizes and the boot page's TLB entry, as inferred from CB and CD");
-    cpu.regs.hid[6] = (cpu.regs.hid[6] & ~(0xfull << 44)) | (0b1000ull << 44);
-    cpu.write_spr(947, 0x208);                   // class 0x20, way 0
-    cpu.write_spr(949, SRAM_BASE | 0x192);       // R, C, M, PP 10
-    cpu.write_spr(948, (BOOT_PAGE_EA >> 23 << 7) | 0x5); // EA 36:40, L, V; VSID 0
+    cpu().shared->hid[6] = (cpu().shared->hid[6] & ~(0xfull << 44)) | (0b1000ull << 44);
+    cpu().write_spr(947, 0x208);                   // class 0x20, way 0
+    cpu().write_spr(949, SRAM_BASE | 0x192);       // R, C, M, PP 10
+    cpu().write_spr(948, (BOOT_PAGE_EA >> 23 << 7) | 0x5); // EA 36:40, L, V; VSID 0
     // SLB entry 0: ESID 0 to VSID 0, in 64 KB pages (L=1, LP=0). Cell invalidates every SLB entry at
     // power-on (Handbook 4.2.5.3), yet CD turns on DR and stores to segment 0, which only VSID 0
     // entries of 64 KB map, with nothing in CB or CD writing that entry: the boot ROM or the Xenon's
     // reset state must. Which of the two is not known.
     report_unmodelled("xbox360 stand-in boot ROM",
                       "SLB entry 0 (segment 0 to VSID 0, 64 KB pages), as inferred from CD: no code seen writes it");
-    cpu.regs.slb[0] = {0x08000000ull, 0x100ull}; // ESID 0, V; VSID 0, L
+    cpu().regs.slb[0] = {0x08000000ull, 0x100ull}; // ESID 0, V; VSID 0, L
     if (rom_image.empty() && !rom.empty())
         report_unmodelled("xbox360 stand-in boot ROM",
                           "its contents: only the offset at 0xFC, the RSA public key and the 1BL key, at an offset chosen here");
-    cpu.regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
+    cpu().regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
     std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x (its RSA signature is not checked)\n", header[0],
                  header[1], be16(header + 2), cb_offset, entry);
     return true;

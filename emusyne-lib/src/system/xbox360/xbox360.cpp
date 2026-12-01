@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "helpers/report_unmodelled.h"
 #include "helpers/test_env.h"
 #include "xbox360.h"
 #include "xbox360_bus.h"
@@ -19,16 +20,23 @@ core::core() {
     std::snprintf(label, sizeof label, "Xbox 360");
     kind = jsm::systems::XBOX360;
     has.load_BIOS = true;
-    cpu.mem.ctx = this;
-    cpu.mem.read = [](void *ctx, u64 ea, u32 size) { return static_cast<core *>(ctx)->read(ea, size); };
-    cpu.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
-    cpu.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
-    cpu.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &c) { static_cast<core *>(ctx)->mapping_changed(c); };
+    for (u32 t = 0; t < THREADS; ++t) {
+        PPC::core &c = threads[t];
+        c.mem.ctx = this;
+        c.mem.read = [](void *ctx, u64 ea, u32 size) { return static_cast<core *>(ctx)->read(ea, size); };
+        c.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
+        c.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
+        c.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &m) { static_cast<core *>(ctx)->mapping_changed(m); };
+        c.mem.ctrl_written = [](void *ctx, PPC::core &who, u32 v) { static_cast<core *>(ctx)->ctrl_written(who, v); };
+        c.shared = &cores[t / 2];
+        c.second_thread = t & 1;
+        c.own_time = false;
+    }
     soc.fuses = &fuses;
     // A first-board Xenon's CPU: DD3 or older by libxenon's board table. Whether launch units read
     // 0x710200 (DD2) instead is not settled; CB 8192 only asks whether it is below 0x710700.
-    cpu.pvr = PPC::XENON_DD3_PVR;
-    cpu.stop("not powered on");
+    for (auto &c : threads) c.pvr = PPC::XENON_DD3_PVR;
+    threads[0].stop("not powered on");
 }
 
 void core::describe_io() {
@@ -60,7 +68,19 @@ void core::describe_io() {
 }
 
 void core::reset() {
-    cpu.reset();
+    // At power-on only core 0's thread 0 runs (CTRL[TE0] set); the others wait, suspended.
+    for (auto &c : cores) c.reset();
+    for (u32 t = 0; t < THREADS; ++t) {
+        threads[t].reset();
+        threads[t].regs.pir = t;
+        threads[t].suspended = t != 0;
+    }
+    cores[0].ctrl = PPC::CTRL_TE0;
+    ever_ran = {};
+    ever_ran[0] = true;
+    running = &threads[0];
+    machine_cycles = 0;
+    iic.reset();
     soc.reset();
     pci.reset();
     xenos_bridge.reset();
@@ -70,17 +90,17 @@ void core::reset() {
     stop_reported = false;
     sram.fill(0);
     if (!firmware_ready) {
-        cpu.stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
+        threads[0].stop("no firmware: nand.bin, fuses.bin and key_1bl.bin are needed");
         return;
     }
     // Fresh zero pages each power-on, which the system maps as they are touched.
     ram.reset(static_cast<u8 *>(std::calloc(RAM_SIZE, 1)));
     if (!ram) {
-        cpu.stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
+        threads[0].stop("cannot allocate %llu MB of RAM", static_cast<unsigned long long>(RAM_SIZE >> 20));
         return;
     }
     // XBOX360_TRACE=N prints the first N instructions as they run.
-    if (const char *trace = test_env("XBOX360_TRACE")) cpu.trace = std::strtoull(trace, nullptr, 0);
+    if (const char *trace = test_env("XBOX360_TRACE")) threads[0].trace = std::strtoull(trace, nullptr, 0);
     mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
     mapping_changes = 0;
     xenos_gpu.ram = ram.get();
@@ -88,17 +108,97 @@ void core::reset() {
     boot_stand_in();
 }
 
+PPC::core *core::stopped_thread() {
+    for (auto &c : threads)
+        if (c.stopped) return &c;
+    return nullptr;
+}
+
+// The threads take turns, SLICE instructions each, in a fixed order, so every run is the same. The
+// hardware runs them side by side, so a round of slices is SLICE cycles of machine time for all of
+// them: the time base and decrementers advance once per round.
+static constexpr u64 SLICE = 1024;
+
 void core::run_cpu(u64 budget) {
-    if (!cpu.stopped) cpu.run(budget);
-    if (cpu.stopped && !stop_reported) report_stop();
+    while (budget && !stopped_thread()) {
+        const u64 slice = budget < SLICE ? budget : SLICE;
+        bool any = false;
+        for (auto &c : threads) {
+            if (c.suspended) continue;
+            any = true;
+            running = &c;
+            c.run(slice);
+            if (c.stopped) break;
+            // An interrupt the thread would take: none are modelled yet.
+            if ((c.regs.msr & PPC::MSR_EE) && iic.deliverable(c.regs.pir) != IIC::VECTOR_NONE)
+                c.stop("an external interrupt (vector %02x) is pending with MSR[EE] set: interrupts are not modelled",
+                       iic.deliverable(c.regs.pir));
+            if (c.stopped) break;
+        }
+        if (stopped_thread()) break;
+        if (!any) {
+            threads[0].stop("every thread is suspended, and nothing modelled can wake one");
+            break;
+        }
+        const u64 before = machine_cycles;
+        machine_cycles += slice;
+        for (u64 tick = (before >> 6) + 1; tick <= (machine_cycles >> 6); ++tick) {
+            for (auto &c : cores) c.tick();
+            for (auto &c : threads) c.tick();
+        }
+        budget -= slice;
+    }
+    if (PPC::core *c = stopped_thread(); c && !stop_reported) {
+        running = c;
+        report_stop();
+    }
+}
+
+// A CTRL write (CBE Handbook Table 10-3): a thread can suspend itself and resume its sibling, never
+// suspend the sibling; RUN is kept with its history bit. Only in hypervisor state.
+void core::ctrl_written(PPC::core &who, u32 value) {
+    if ((who.regs.msr & (PPC::MSR_HV | PPC::MSR_PR)) != PPC::MSR_HV) {
+        report_unmodelled("xbox360 CTRL", "a write outside hypervisor state, ignored as the hardware does");
+        return;
+    }
+    PPC::core_shared &s = *who.shared;
+    const u32 t = who.regs.pir, sibling = t ^ 1;
+    const u32 own_te = who.second_thread ? PPC::CTRL_TE1 : PPC::CTRL_TE0;
+    const u32 other_te = who.second_thread ? PPC::CTRL_TE0 : PPC::CTRL_TE1;
+    if (value & PPC::CTRL_RUN) s.ctrl |= who.second_thread ? 0x4000u : 0x8000u;
+    s.ctrl = (s.ctrl & ~PPC::CTRL_RUN) | (value & PPC::CTRL_RUN);
+    if ((value & other_te) && !(s.ctrl & other_te)) {
+        s.ctrl |= other_te;
+        wake_thread(sibling, 0b101); // resumed by a CTRL write
+    }
+    if (!(value & own_te)) {
+        s.ctrl &= ~own_te;
+        who.suspended = true;
+    }
+}
+
+// A resumed thread starts at the system reset vector (CBE Handbook 10.8.2).
+void core::wake_thread(u32 t, u32 reason) {
+    PPC::core &c = threads[t];
+    if (!c.suspended) return;
+    c.suspended = false;
+    c.shared->ctrl |= (t & 1) ? PPC::CTRL_TE1 : PPC::CTRL_TE0;
+    ever_ran[t] = true;
+    c.system_reset(reason);
 }
 
 // Where the CPU stopped and why: its registers, the last POST code and the instruction it stopped at.
 void core::report_stop() {
     stop_reported = true;
-    const auto &r = cpu.regs;
-    std::fprintf(stderr, "[xbox360] stopped after %llu instructions: %s\n",
-                 static_cast<unsigned long long>(cpu.cycles), cpu.stop_reason);
+    const auto &r = cpu().regs;
+    std::fprintf(stderr, "[xbox360] thread %u stopped after %llu of its instructions (%llu cycles in all): %s\n", r.pir,
+                 static_cast<unsigned long long>(cpu().cycles), static_cast<unsigned long long>(machine_cycles),
+                 cpu().stop_reason);
+    for (const auto &c : threads)
+        if (&c != &cpu())
+            std::fprintf(stderr, "[xbox360]   thread %u %s  pc %016llx  %llu instructions\n", c.regs.pir,
+                         c.suspended ? (ever_ran[c.regs.pir] ? "suspended" : "not started") : "running",
+                         static_cast<unsigned long long>(c.regs.pc), static_cast<unsigned long long>(c.cycles));
     if (!firmware_ready) return;
     std::fprintf(stderr, "[xbox360]   POST %02x  pc %016llx  lr %016llx  ctr %016llx\n", post,
                  static_cast<unsigned long long>(r.pc), static_cast<unsigned long long>(r.lr),
@@ -152,7 +252,7 @@ u32 core::step_master(u32 cycles) {
 void core::get_framevars(framevars &out) {
     out = {};
     out.master_frame = frames;
-    out.master_cycle = cpu.cycles;
+    out.master_cycle = machine_cycles;
 }
 
 } // namespace XBOX360

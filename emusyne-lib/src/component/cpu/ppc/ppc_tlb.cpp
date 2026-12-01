@@ -38,24 +38,24 @@ u32 tlb_class(u64 vsid, u32 offset_page, u32 shift) {
 
 // HID6[LB] (Handbook Table 4-3): bits 16:17 the size an L=1, LP=0 entry has, 18:19 an LP=1 one.
 u32 core::large_page_shift(bool lp) {
-    switch ((regs.hid[6] >> (lp ? 44 : 46)) & 3) {
+    switch ((shared->hid[6] >> (lp ? 44 : 46)) & 3) {
         case 0: return 24;
         case 1: return 20;
         case 2: return 16;
         default:
             stop("a large TLB page whose HID6 size select is the reserved value (HID6 %016llx)",
-                 static_cast<unsigned long long>(regs.hid[6]));
+                 static_cast<unsigned long long>(shared->hid[6]));
             return 24;
     }
 }
 
 void core::tlb_drop(u32 slot) {
-    tlb_entry &e = tlb[slot];
+    tlb_entry &e = shared->tlb[slot];
     if (!e.valid()) return;
     e.vpn &= ~1ull;
-    for (u32 i = 0; i < tlb_valid_count; ++i)
-        if (tlb_valid[i] == slot) {
-            tlb_valid[i] = tlb_valid[--tlb_valid_count];
+    for (u32 i = 0; i < shared->tlb_valid_count; ++i)
+        if (shared->tlb_valid[i] == slot) {
+            shared->tlb_valid[i] = shared->tlb_valid[--shared->tlb_valid_count];
             break;
         }
     for (u32 &last : tlb_last)
@@ -69,7 +69,7 @@ void core::tlb_select() {
     const u32 ts = index & 0xf;
     if (!ts) return;
     const u32 way = ts & 8 ? 0 : ts & 4 ? 1 : ts & 2 ? 2 : 3;
-    const tlb_entry &e = tlb[((index >> 4) & 0xff) * TLB_WAYS + way];
+    const tlb_entry &e = shared->tlb[((index >> 4) & 0xff) * TLB_WAYS + way];
     regs.tlb_access[2] = e.vpn;
     regs.tlb_access[3] = e.rpn;
 }
@@ -84,7 +84,7 @@ void core::tlb_commit() {
     tlb_entry e{};
     e.vpn = vpn;
     e.rpn = (rpn | RPN_R | RPN_M) & ~RPN_W; // R and M read as 1, W as 0 (Registers 12.1.12)
-    e.lpid = regs.lpidr & 31;
+    e.lpid = shared->lpidr & 31;
     e.vsid = (vpn >> 12) & VSID_MASK;
     const u32 ea36_40 = (vpn >> 7) & 0x1f; // VA 52:56 = EA 36:40
     e.shift = static_cast<u8>((vpn & VPN_L) ? large_page_shift(rpn & RPN_LP) : 12);
@@ -107,7 +107,7 @@ void core::tlb_commit() {
         stop("TLB entry (VPN %016llx, RPN %016llx) written at class %02x, but a %u KB page there hashes to class "
              "%02x: the page sizes taken from HID6 (%016llx) are not the ones the code expects",
              static_cast<unsigned long long>(vpn), static_cast<unsigned long long>(rpn), ti, (1u << e.shift) >> 10,
-             hashed, static_cast<unsigned long long>(regs.hid[6]));
+             hashed, static_cast<unsigned long long>(shared->hid[6]));
         return;
     }
     if (const u64 low = rpn & RPN_ADDRESS & ((1ull << e.shift) - 1) & ~(e.shift > 12 ? RPN_LP : 0); low) {
@@ -119,9 +119,9 @@ void core::tlb_commit() {
         if (!(ts & (8u >> way))) continue;
         const u32 slot = ti * TLB_WAYS + way;
         tlb_drop(slot);
-        tlb[slot] = e;
+        shared->tlb[slot] = e;
         if (e.valid()) {
-            tlb_valid[tlb_valid_count++] = static_cast<u16>(slot);
+            shared->tlb_valid[shared->tlb_valid_count++] = static_cast<u16>(slot);
             // The new entry may shadow a translation made another way (real mode's HRMOR).
             const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
             mapping_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
@@ -152,9 +152,9 @@ bool core::segment_lookup(u64 ea, bool fetch, segment &out) {
 
 bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) {
     const u64 offset = ea & 0x0fffffffull;
-    const u8 lpid = regs.lpidr & 31;
+    const u8 lpid = shared->lpidr & 31;
     const auto matches = [&](u32 slot) {
-        const tlb_entry &e = tlb[slot];
+        const tlb_entry &e = shared->tlb[slot];
         return e.valid() && e.vsid == vsid && e.lpid == lpid && (!shift || e.shift == shift) &&
                (offset >> e.shift) == e.offset_page;
     };
@@ -175,7 +175,7 @@ bool core::tlb_translate(u64 vsid, u64 ea, u32 shift, bool fetch, tlb_hit &hit) 
         }
     }
     if (slot == ~0u) return false;
-    const tlb_entry &e = tlb[slot];
+    const tlb_entry &e = shared->tlb[slot];
     const u64 page = 1ull << e.shift;
     hit.page_bytes = page;
     hit.rpn = e.rpn;
@@ -196,10 +196,10 @@ void core::tlb_invalidate(u64 rb, bool large, bool local) {
     const u32 shift = large ? large_page_shift(rb & RPN_LP) : 12;
     const u64 mask = (1ull << (42 - shift)) - 1;
     const u64 want = (rb >> shift) & mask;
-    const u8 lpid = regs.lpidr & 31;
-    for (u32 i = tlb_valid_count; i-- > 0;) {
-        const u32 slot = tlb_valid[i];
-        const tlb_entry &e = tlb[slot];
+    const u8 lpid = shared->lpidr & 31;
+    for (u32 i = shared->tlb_valid_count; i-- > 0;) {
+        const u32 slot = shared->tlb_valid[i];
+        const tlb_entry &e = shared->tlb[slot];
         if (e.shift != shift || e.lpid != lpid) continue;
         const u64 va_page = (e.vsid << (28 - shift)) | e.offset_page;
         if ((va_page & mask) == want) tlb_drop(slot);
