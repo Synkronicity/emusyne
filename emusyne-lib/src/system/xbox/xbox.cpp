@@ -114,7 +114,6 @@ void core::configure_timing(const system_config &config) {
         dynamic.paced = config.xbox_dynamic_paced;
         cpu.dynamic_timing = true;
         cpu.dynamic_paced = dynamic.paced;
-        if (const char *v = test_env("XBOX_DYNAMIC_IN_PLACE")) dynamic.in_place = std::strcmp(v, "0") != 0;
         if (console_diagnostics)
             std::fprintf(stderr, "[xbox-clock] dynamic real-time timing, %s: nominal 733 MHz\n",
                          dynamic.paced ? "paced" : "uncapped");

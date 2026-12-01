@@ -142,7 +142,6 @@ bool core<V>::configure_fpu_guard([[maybe_unused]] u8 *page, [[maybe_unused]] vo
             offset = reinterpret_cast<i64>(page + 4096 - 8) - reinterpret_cast<i64>(this);
             if (offset < INT32_MIN || offset > INT32_MAX) return false;
         }
-        if (const char *off = test_env("PARA_FPU_GUARD"); off && !std::strcmp(off, "0")) protect = nullptr; // TEMP A/B
         native_fpu_guard_protect = page ? protect : nullptr;
         native_fpu_guard_offset = native_fpu_guard_protect ? static_cast<i32>(offset) : 0;
         native_fpu_guard_applied = -1;
@@ -310,12 +309,10 @@ void core<V>::native_bring_up() {
 #endif
         st->dynamic_timing = dynamic_timing;
         st->dynamic_charges = native_charges_cycles();
-        st->wait_loops_idle = wait_loops_idle && !(test_env("X86_WAIT_LOOPS_IDLE") && !std::strcmp(test_env("X86_WAIT_LOOPS_IDLE"), "0"));
+        st->wait_loops_idle = wait_loops_idle;
         st->region_supervisor_memory = region_supervisor_memory;
-        if (const char *value = test_env("PC_CI_SSE_V128")) st->sse_v128 = std::strcmp(value, "0") != 0;
         if (const char *value = test_env("PC_CI_SSE_RUNS")) st->sse_runs_enabled = std::strcmp(value, "0") != 0;
         if (const char *value = test_env("PC_CI_SSE_EXACT_ARMS")) st->sse_exact_arms = std::strcmp(value, "0") != 0;
-        if (const char *value = test_env("PC_CI_REP_BULK")) st->rep_bulk = std::strcmp(value, "0") != 0;
         if (const char *value = test_env("PC_CI_SSE_FAST")) {
             sse_exact_flags = std::strcmp(value, "0") == 0;
             st->sse_fast = !sse_exact_flags;
@@ -334,7 +331,6 @@ void core<V>::native_bring_up() {
         st->real_ts_check = st->real_ts && test_env("PARA_REAL_TS_CHECK");
         native_real_ts = st->real_ts;
         native_sync_ts();
-        if (const char *value = test_env("PC_CI_PARA_DEVICE")) st->para_device = std::strcmp(value, "0") != 0;
         if (st->para_recipes.empty()) {
             typename J::reconstruction_recipe recipe{};
             recipe.count = 10;
@@ -364,11 +360,9 @@ void core<V>::native_bring_up() {
         {
             const char *mir = test_env("PC_CI_PARA_MIR");
             st->para_only = st->para_enabled && !(mir && std::strcmp(mir, "1") == 0);
-            if (const char *v = test_env("PC_CI_PARA_LOOP_FAST")) st->para_loop_fast_deadline = std::strcmp(v, "0") != 0;
             if (const char *v = test_env("PC_CI_PARA_REAL")) st->para_real_mode = std::strcmp(v, "0") != 0;
             if (const char *v = test_env("PC_CI_PARA_SEG")) st->para_segmented = std::strcmp(v, "1") == 0;
             if (const char *v = test_env("PC_CI_PARA_REGIONS")) st->para_regions = std::strcmp(v, "0") != 0;
-            if (const char *v = test_env("PC_CI_PARA_REGIONS_PINNED")) st->para_regions_pinned = std::strcmp(v, "0") != 0;
 #if defined(PC_LOCKSTEP_DIAG) && PC_LOCKSTEP_DIAG
             if (execution_options.native_diagnostics.para_check) st->para_regions = false;
 #endif
@@ -377,10 +371,6 @@ void core<V>::native_bring_up() {
                 native_host_dispatch_segmented_hot &= std::strcmp(v, "0") != 0;
             native_cs_limit_pin_enabled = st->para_enabled && st->para_only;
             native_cs_limit_pin_hot = native_cs_limit_pin_enabled;
-            if (const char *v = test_env("PC_CI_PARA_CS_PIN")) {
-                native_cs_limit_pin_enabled &= std::strcmp(v, "0") != 0;
-                native_cs_limit_pin_hot = native_cs_limit_pin_enabled && std::strcmp(v, "1") != 0;
-            }
             st->para_cs_pin_hot = native_cs_limit_pin_hot;
             const char *helper = test_env("PC_CI_PARA_HELPER");
             st->para_helper = !(helper && std::strcmp(helper, "0") == 0);
@@ -653,7 +643,7 @@ void core<V>::native_board_policy_changed() {
         using J = x86_native_jit<V>;
         auto *st = static_cast<typename J::state *>(native_state);
         if (!st) return;
-        st->wait_loops_idle = wait_loops_idle && !(test_env("X86_WAIT_LOOPS_IDLE") && !std::strcmp(test_env("X86_WAIT_LOOPS_IDLE"), "0"));
+        st->wait_loops_idle = wait_loops_idle;
         st->region_supervisor_memory = region_supervisor_memory;
         native_reset();
     }

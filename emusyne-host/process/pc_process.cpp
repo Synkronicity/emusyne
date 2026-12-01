@@ -9,7 +9,6 @@
 #include "helpers/mir_code_allocator.h"
 #include "component/cpu/x86/host_mmu/host_mmu.h"
 #include "system/xbox/xbox_bus.h"
-#include "helpers/test_env.h"
 
 namespace process_host {
 namespace {
@@ -88,8 +87,7 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
     host.release = &release_xbox;
     host.watchdog_ticks = service_watchdog_ticks();
     host.hold_spin_ticks = hz * 100 / 1'000'000;
-    const char *wake = test_env("XBOX_RENDERER_WAKE");
-    host.wake = wake && !std::strcmp(wake, "0") ? nullptr : &request_wake;
+    host.wake = &request_wake;
     xbox->set_apu_thread_host(&apu_thread_wait, &use_every_core, &nap);
 #if defined(__ANDROID__)
     jsm::mir_code::prepare_compiler_thread = [] { use_every_core(); return true; };

@@ -527,8 +527,7 @@ bool install_xbox_dynamic(XBOX::core *xbox) {
     // The local APIC's one-shot floor: ~100 us.
     host.hold_spin_ticks = hz * 150 / 1'000'000;
     host.lazy_unschedule = true;
-    const char *wake = test_env("XBOX_RENDERER_WAKE");
-    host.wake = wake && !std::strcmp(wake, "0") ? nullptr : &request_resident_wake;
+    host.wake = &request_resident_wake;
     dynamic_xbox = xbox;
     xbox->set_apu_thread_host([](const volatile u64 *word, u64 seen, u32 us) { host_wait_for_change(word, seen, us); },
                               nullptr, &resident_nap);
