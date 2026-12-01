@@ -645,6 +645,55 @@ void steel_battalion() {
             c.indicators[XBOX::USB::steel_battalion::gear_indicator] == 6, "the panel can read the toggles and gear");
 }
 
+// The karaoke microphone module on a root port: its identity and strings, one class-79h interface, 48 kHz packets on
+// its isochronous IN endpoint 1, and the rate a smaller packet names.
+void karaoke_microphone() {
+    host h;
+    XBOX::USB::communicator mic{0, XBOX::USB::communicator::variant::karaoke};
+    mic.voice.connected = mic.voice.enabled = true;
+    require(!mic.voice.voice.headset && mic.rate() == 48000, "no earpiece, 48 kHz");
+    h.hc.attach(1, &mic);
+    h.start();
+    h.reg(0x04, 0x80 | 0x04 | 0x08 | 0x10);
+    h.reg(0x58, 0x10);
+    h.frames(10);
+    auto d = h.control(0, 8, setup(0x80, 6, 0x0100, 0, 18), {}, 18);
+    require(d.data.size() == 18 && d.data[8] == 0x5e && d.data[10] == 0x01 && d.data[11] == 0x05 && d.data[14] == 1 &&
+            d.data[15] == 2, "Microsoft's 0501h with maker and product strings");
+    require(h.control(0, 8, setup(0, 5, 6, 0, 0)).status_code == 0, "SET_ADDRESS");
+    d = h.control(6, 8, setup(0x80, 6, 0x0302, 0x0409, 255), {}, 255);
+    require(d.data.size() == 52 && d.data[2] == 'K' && d.data[4] == 'a', "product string: Karaoke Microphone Module");
+    d = h.control(6, 8, setup(0x80, 6, 0x0200, 0, 80), {}, 80);
+    require(d.data.size() == 27 && d.data[14] == 0x79 && d.data[15] == 1 && d.data[20] == 0x81 && d.data[22] == 96,
+            "one class-79h interface, isochronous IN 81h, 96 bytes");
+    require(h.control(6, 8, setup(0, 9, 1, 0, 0)).status_code == 0, "SET_CONFIGURATION");
+    require(h.control(6, 8, setup(0x41, 0x0b, 1, 0, 0)).status_code == 0, "an unknown zero-length vendor request is acknowledged");
+    const auto iso = [&](u32 buffer, u32 packet) {
+        const u32 dummy = h.alloc(32), at = (h.alloc(64) + 31) & ~31u;
+        h.w32(at, (not_accessed << 28) | (0u << 24) | ((h.hc.frame_number + 1) & 0xffff));
+        h.w32(at + 4, buffer & ~0xfffu);
+        h.w32(at + 8, dummy);
+        h.w32(at + 12, buffer + packet - 1);
+        h.w32(at + 16, 0xe000u | (buffer & 0xfff));
+        const u32 list = h.ed(6, 1, 96, at, dummy);
+        h.w32(list, h.r32(list) | (1u << 15) | (2u << 11));
+        for (u32 n = 0; n < 32; ++n) h.w32(hcca + n * 4, list);
+        return at;
+    };
+    h.alloc(4096);
+    const u32 buffer = (h.alloc(8192) + 4095) & ~4095u;
+    std::vector<f32> sung(96, 0.25f);
+    mic.mic.push(sung.data(), 96);
+    mic.frame_boundary(false);
+    u32 td = iso(buffer, 96);
+    h.frames(1);
+    require((h.r32(td) >> 28) == 0 && (h.r32(td + 16) & 0x7ff) == 96, "a 1 ms packet of 48 samples");
+    require(i16(h.ram[buffer] | h.ram[buffer + 1] << 8) > 8000, "the host's samples, as 16-bit PCM");
+    td = iso(buffer, 16);
+    h.frames(1);
+    require((h.r32(td + 16) & 0x7ff) == 16 && mic.rate() == 8000, "a 16-byte packet: the title opened it at 8 kHz");
+}
+
 int main() {
     root_hub();
     gamepad_reports();
@@ -653,6 +702,7 @@ int main() {
     light_gun();
     communicator();
     steel_battalion();
+    karaoke_microphone();
     std::puts("usb: all checks passed");
     return 0;
 }

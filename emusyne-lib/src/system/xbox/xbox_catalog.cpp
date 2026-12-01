@@ -148,6 +148,13 @@ CT_DEVICE_TYPE(xbox_communicator, "xbox.communicator", "Xbox Communicator",
     CT_FACTORY(XBOX::USB::DEVICE::create_communicator, XBOX::USB::DEVICE::release_communicator),
     CT_POWER(XBOX::USB::DEVICE::power_on_communicator, XBOX::USB::DEVICE::power_off_communicator),
     CT_ENDPOINT_LIST(communicator_endpoints), CT_INTERFACE_LIST(communicator_interfaces));
+// The karaoke microphone module (the Music Mixer's and the karaoke games' microphone), in an expansion slot.
+CT_INTERFACES(karaoke_microphone_interfaces,
+    CT_INTERFACE("voice", "Microphone", HID_VOICE, XBOX::USB::DEVICE::bind_communicator_voice));
+CT_DEVICE_TYPE(xbox_karaoke_microphone, "xbox.karaoke_microphone", "Xbox Karaoke Microphone",
+    CT_FACTORY(XBOX::USB::DEVICE::create_karaoke_microphone, XBOX::USB::DEVICE::release_communicator),
+    CT_POWER(XBOX::USB::DEVICE::power_on_communicator, XBOX::USB::DEVICE::power_off_communicator),
+    CT_ENDPOINT_LIST(communicator_endpoints), CT_INTERFACE_LIST(karaoke_microphone_interfaces));
 // A memory unit: an 8 MB card.
 CT_ENDPOINTS(memory_unit_endpoints, CT_ENDPOINT("usb", "xbox.expansion_slot", XBOX::USB::DEVICE::bind_memory_unit_endpoint));
 CT_EXTENSIONS(memory_unit_extensions, ".bin");
@@ -463,7 +470,7 @@ FAMILY("xbox", "Microsoft Xbox", "Microsoft");
 }
 
 REGISTER_HARDWARE(xbox, family, device, controller_contract, expansion_contract, xbox_controller, xbox_light_gun,
-                  xbox_steel_battalion, xbox_memory_unit, xbox_communicator);
+                  xbox_steel_battalion, xbox_memory_unit, xbox_communicator, xbox_karaoke_microphone);
 bool xbox_system_config_from_request(const machine_construction_request &request,
     system_config &config, configuration_error &error) {
     error.clear();
