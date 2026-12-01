@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <array>
 #include <cstddef>
+#include "fault_contexts.h"
 
 namespace host_memory { struct capabilities; }
 
@@ -27,13 +28,7 @@ unsigned stage1_va_bits();
 // ACTLR_EL1.EnTSO bit
 bool set_tso_memory_model(bool enabled);
 
-struct alignas(16) fault_context {
-    std::array<uint64_t, 31> gpr{};
-    uint64_t sp{}, pc{}, pstate{}, fpcr{}, fpsr{};
-    std::array<uint64_t, 32> simd_low{}, simd_high{};
-};
-static_assert(sizeof(fault_context) == 800);
-static_assert(offsetof(fault_context, simd_high) == offsetof(fault_context, simd_low) + 32 * 8);
+using fault_context = host_memory::aarch64_fault_context;
 
 enum class linear_fault_action : uint8_t {
     map_read,
