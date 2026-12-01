@@ -111,14 +111,11 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc,
                             host_flags, host_fxsave);
 }
 
-static std::atomic<const u8 *> g_checkpoint_page{};
-static std::atomic<checkpoint_handler> g_checkpoint_handler{};
-static std::atomic<void *> g_checkpoint_opaque{};
 void set_checkpoint_handler(const void *page, checkpoint_handler handler, void *opaque) {
-    g_checkpoint_handler.store(nullptr, std::memory_order_release);
-    g_checkpoint_page.store(static_cast<const u8 *>(page), std::memory_order_relaxed);
-    g_checkpoint_opaque.store(opaque, std::memory_order_relaxed);
-    g_checkpoint_handler.store(page ? handler : nullptr, std::memory_order_release);
+    g_fault_hooks.checkpoint_callback.store(nullptr, std::memory_order_release);
+    g_fault_hooks.checkpoint_page.store(static_cast<const u8 *>(page), std::memory_order_relaxed);
+    g_fault_hooks.checkpoint_opaque.store(opaque, std::memory_order_relaxed);
+    g_fault_hooks.checkpoint_callback.store(page ? handler : nullptr, std::memory_order_release);
 }
 
 #if !defined(_WIN32)
@@ -159,8 +156,8 @@ static bool handle(siginfo_t *info, void *context) {
 #if defined(__aarch64__) && !defined(__APPLE__)
     // Android tags heap pointers in their top byte, which the kernel leaves out of
     // a fault's address.
-    const checkpoint_handler checkpoint = g_checkpoint_handler.load(std::memory_order_acquire);
-    const u8 *const checkpoint_page = checkpoint ? g_checkpoint_page.load(std::memory_order_relaxed) : nullptr;
+    const checkpoint_handler checkpoint = g_fault_hooks.checkpoint_callback.load(std::memory_order_acquire);
+    const u8 *const checkpoint_page = checkpoint ? g_fault_hooks.checkpoint_page.load(std::memory_order_relaxed) : nullptr;
     constexpr u64 untagged = 0x00ffffffffffffffull;
     const u64 checkpoint_offset = (reinterpret_cast<u64>(address) & untagged) - (reinterpret_cast<u64>(checkpoint_page) & untagged);
     if (checkpoint && checkpoint_offset < 4096) {
@@ -169,7 +166,7 @@ static bool handle(siginfo_t *info, void *context) {
         for (u32 n = 0; n < 31; n++) gprs[n] = uc->uc_mcontext.regs[n];
         gprs[31] = uc->uc_mcontext.sp;
         u64 pc = uc->uc_mcontext.pc;
-        void *const opaque = g_checkpoint_opaque.load(std::memory_order_relaxed);
+        void *const opaque = g_fault_hooks.checkpoint_opaque.load(std::memory_order_relaxed);
         if (!checkpoint(opaque, reinterpret_cast<u64>(checkpoint_page) + checkpoint_offset, gprs, pc)) return false;
         for (u32 n = 0; n < 31; n++) uc->uc_mcontext.regs[n] = gprs[n];
         uc->uc_mcontext.pc = pc;
@@ -332,7 +329,7 @@ static void on_signal(i32 signal, siginfo_t *info, void *context) {
         say_fault_context(context);
 #endif
     }
-    chain(signal == SIGBUS ? &g_old_bus : &g_old_segv, signal, info, context);
+    chain(signal == SIGBUS ? &g_fault_hooks.old_bus : &g_fault_hooks.old_segv, signal, info, context);
 }
 #endif
 

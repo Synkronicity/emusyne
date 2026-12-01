@@ -305,8 +305,8 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     action.sa_sigaction = on_signal;
     action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
     sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, &g_old_segv);
-    sigaction(SIGBUS, &action, &g_old_bus);
+    sigaction(SIGSEGV, &action, &g_fault_hooks.old_segv);
+    sigaction(SIGBUS, &action, &g_fault_hooks.old_bus);
 #endif
     if (console_diagnostics)
         fprintf(stderr,
@@ -520,8 +520,8 @@ void teardown() {
     if (g_backing.machine)
         g_backing.machine->context(g_backing.machine->cpu, 0, 0, nullptr, nullptr);
 #if !defined(_WIN32)
-    sigaction(SIGSEGV, &g_old_segv, nullptr);
-    sigaction(SIGBUS, &g_old_bus, nullptr);
+    sigaction(SIGSEGV, &g_fault_hooks.old_segv, nullptr);
+    sigaction(SIGBUS, &g_fault_hooks.old_bus, nullptr);
 #endif
     if (g_backing.machine->attach_lfb) g_backing.machine->attach_lfb(g_backing.machine->board, nullptr);
     for (window_context *context : g_context_set.all) {

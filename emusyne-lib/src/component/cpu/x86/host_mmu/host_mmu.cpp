@@ -211,9 +211,15 @@ static void release_window_pool(void *pool) {
                  g_geometry.window_pool_bytes + g_geometry.window_leading_guard);
 }
 
+struct fault_hooks {
 #if !defined(_WIN32)
-static struct sigaction g_old_segv{}, g_old_bus{};
+    struct sigaction old_segv{}, old_bus{};
 #endif
+    std::atomic<const u8 *> checkpoint_page{};
+    std::atomic<checkpoint_handler> checkpoint_callback{};
+    std::atomic<void *> checkpoint_opaque{};
+};
+static fault_hooks g_fault_hooks;
 struct string_store_run {
     u32 page, stores;
     bool released;
