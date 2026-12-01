@@ -77,7 +77,12 @@ static constexpr u8 write_probe_alias = 0x20u;
 static constexpr u32 LINEAR_BITS = 32;
 static constexpr u32 LINEAR_PAGES = 1u << (LINEAR_BITS - 12);
 static constexpr u32 KEY_BANK_SHIFT = LINEAR_BITS - 12;
-static constexpr u32 SLOT_SHIFT = 3;
+// x86's slot per byte by default; built again with a slot per 4-byte word (SLOT_SHIFT 1), the
+// PowerPC binding's.
+#ifndef LAYER_TEST_SLOT_SHIFT
+#define LAYER_TEST_SLOT_SHIFT 3
+#endif
+static constexpr u32 SLOT_SHIFT = LAYER_TEST_SLOT_SHIFT;
 using publication_offset = u16;
 static constexpr u32 HOST_DISPATCH_JIT_BANKS = 4;
 static constexpr u8 HOST_DISPATCH_SLOW_BANK = 4;
@@ -191,6 +196,14 @@ static mapping_backend fake_backend() {
         g_calls.push_back({'m', static_cast<u8 *>(address), bytes, protection, flags, fd, offset});
         if (whole_pages(address, bytes, offset))
             return ::mmap(address, bytes, protection, flags, fd, static_cast<off_t>(offset));
+        // A private slot page smaller than the host's page (8 KiB at a slot per word, on a 16 KiB
+        // host): the layer writes its slots at once, so back it with the host pages round it.
+        if (flags & MAP_ANONYMOUS) {
+            const uintptr_t begin = reinterpret_cast<uintptr_t>(address) & ~(uintptr_t{g_host_page} - 1);
+            const uintptr_t end = (reinterpret_cast<uintptr_t>(address) + bytes + g_host_page - 1) & ~(uintptr_t{g_host_page} - 1);
+            if (::mmap(reinterpret_cast<void *>(begin), end - begin, protection, flags, -1, 0) == MAP_FAILED)
+                return MAP_FAILED;
+        }
         return address;
     };
     backend.protect = [](void *, void *address, size_t bytes, i32 protection) -> i32 {
@@ -302,38 +315,43 @@ static int run() {
     // Publish: the slot in the physical slot page, the page mapped into this context's aperture.
     void *const entry = reinterpret_cast<void *>(0xE1);
     void *const fallback = fake_fallback[0];
+    void **const physical_slots = reinterpret_cast<void **>(g_dispatch.physical) + dispatch_page_index(0, 0x10) * HOST_DISPATCH_SLOTS_PER_PAGE;
+    void **const next_slots = physical_slots + HOST_DISPATCH_SLOTS_PER_PAGE;
     g_calls.clear();
-    CHECK(host_dispatch_publish(0, 0x40'0123, 0x1'0123, entry, fallback) == a->dispatch);
-    void **const physical_slots = reinterpret_cast<void **>(g_dispatch.physical) + dispatch_page_index(0, 0x10) * 4096;
-    CHECK(physical_slots[0x123] == entry && physical_slots[0x122] == fallback);
+    next_slots[0] = next_slots[HOST_DISPATCH_SLOTS_PER_PAGE - 1] = entry;
+    CHECK(host_dispatch_publish(0, 0x40'0124, 0x1'0124, entry, fallback) == a->dispatch);
+    CHECK(next_slots[0] == entry && next_slots[HOST_DISPATCH_SLOTS_PER_PAGE - 1] == entry);
+    CHECK(physical_slots[HOST_DISPATCH_SLOTS_PER_PAGE - 1] == fallback);
+    if constexpr (SLOT_SHIFT < 3) CHECK(!host_dispatch_publish(0, 0x40'0125, 0x1'0125, entry, fallback));
+    CHECK(physical_slots[dispatch_slot(0x124)] == entry && physical_slots[dispatch_slot(0x120)] == fallback);
     CHECK(called('m', reinterpret_cast<u8 *>(slot_page(a->dispatch, 0, 0x400)), HOST_DISPATCH_GUEST_PAGE_BYTES, PROT_READ));
     if (whole_pages(slot_page(a->dispatch, 0, 0x400), HOST_DISPATCH_GUEST_PAGE_BYTES))
-        CHECK(slot_page(a->dispatch, 0, 0x400)[0x123] == entry);
+        CHECK(slot_page(a->dispatch, 0, 0x400)[dispatch_slot(0x124)] == entry);
     CHECK(g_dispatch.live_banks[0x10] == 1 && g_dispatch.linear_binding[dispatch_page_index(0, 0x10)] == 0x400);
     CHECK(g_counters.dispatch_publish_completions == 1 && g_counters.dispatch_slot_updates == 1 &&
           g_policy.publications_noted == 1);
-    host_dispatch_publish(0, 0x40'0123, 0x1'0123, entry, fallback);
+    host_dispatch_publish(0, 0x40'0124, 0x1'0124, entry, fallback);
     CHECK(g_counters.dispatch_same_target == 1);
 
     // Invalidate: the slot goes back to the fallback.
     host_dispatch_invalidate(0x10);
-    CHECK(physical_slots[0x123] == fallback && !g_dispatch.live_banks[0x10] && g_counters.dispatch_invalidates == 1);
+    CHECK(physical_slots[dispatch_slot(0x124)] == fallback && !g_dispatch.live_banks[0x10] && g_counters.dispatch_invalidates == 1);
 
     // Alias pages and linear binding: the page is bound to linear page 0x400, so a second linear
     // page gets a private slot page of its own; invalidating the physical page reaches it too.
     void *const second = reinterpret_cast<void *>(0xE2);
-    CHECK(host_dispatch_publish(0, 0x40'0123, 0x1'0123, entry, fallback) == a->dispatch);
+    CHECK(host_dispatch_publish(0, 0x40'0124, 0x1'0124, entry, fallback) == a->dispatch);
     g_calls.clear();
-    CHECK(host_dispatch_publish(0, 0x90'0456, 0x1'0456, second, fallback) == a->dispatch);
+    CHECK(host_dispatch_publish(0, 0x90'0454, 0x1'0454, second, fallback) == a->dispatch);
     const u32 alias_key = dispatch_linear_key(0, 0x900);
     CHECK(a->dispatch_alias_pages.contains(alias_key) && g_dispatch.alias_live_pages[0x10] == 1);
     for (const backend_call &c : g_calls)
         if (c.op == 'm' && c.address == reinterpret_cast<u8 *>(slot_page(a->dispatch, 0, 0x900)))
             CHECK(c.fd == -1 && (c.flags & MAP_ANONYMOUS) && c.protection == (PROT_READ | PROT_WRITE));
     if (whole_pages(slot_page(a->dispatch, 0, 0x900), HOST_DISPATCH_GUEST_PAGE_BYTES)) {
-        CHECK(slot_page(a->dispatch, 0, 0x900)[0x456] == second);
+        CHECK(slot_page(a->dispatch, 0, 0x900)[dispatch_slot(0x454)] == second);
         host_dispatch_invalidate(0x10);
-        CHECK(slot_page(a->dispatch, 0, 0x900)[0x456] == fallback && physical_slots[0x123] == fallback);
+        CHECK(slot_page(a->dispatch, 0, 0x900)[dispatch_slot(0x454)] == fallback && physical_slots[dispatch_slot(0x124)] == fallback);
         CHECK(!g_dispatch.alias_live_pages[0x10]);
     }
 
@@ -342,9 +360,9 @@ static int run() {
     host_dispatch_reset();
     CHECK(g_dispatch.generation == generation + 1 && a->dispatch_pages.empty() && g_counters.dispatch_hard_resets == 1);
     CHECK(g_dispatch.linear_binding[dispatch_page_index(0, 0x10)] == DISPATCH_UNBOUND);
-    physical_slots[0x200] = entry;
-    CHECK(host_dispatch_publish(0, 0x40'0123, 0x1'0123, entry, fallback) == a->dispatch);
-    CHECK(physical_slots[0x200] == fallback && physical_slots[0x123] == entry);
+    physical_slots[dispatch_slot(0x200)] = entry;
+    CHECK(host_dispatch_publish(0, 0x40'0124, 0x1'0124, entry, fallback) == a->dispatch);
+    CHECK(physical_slots[dispatch_slot(0x200)] == fallback && physical_slots[dispatch_slot(0x124)] == entry);
     CHECK(g_dispatch.page_generation[dispatch_page_index(0, 0x10)] == g_dispatch.generation);
 
     // The slow aperture: a fault anywhere in it maps the fallback page there, read-only.
@@ -359,7 +377,7 @@ static int run() {
 
     // Window faults: an address inside the window names its linear address and direction; one in
     // the gap after it is not guest memory; one outside every window is not the layer's.
-    CHECK(classify_fault(a->pool + 0x40'0123, linear, written, 2) == 2 && linear == 0x40'0123 && written);
+    CHECK(classify_fault(a->pool + 0x40'0124, linear, written, 2) == 2 && linear == 0x40'0124 && written);
     CHECK(classify_fault(a->pool + g_geometry.window_bytes + 16, linear, written, 0) == 3 && linear == UINT32_MAX);
     u8 elsewhere{};
     CHECK(classify_fault(&elsewhere, linear, written, 0) == 0);
@@ -388,8 +406,8 @@ static int run() {
     teardown();
     CHECK(!g_backing.machine && g_policy.teardowns == 1 && g_policy.token == 0);
     if (g_failures) return 1;
-    std::printf("host-memory layer: contexts, windows, aliases, code pages, publications, alias pages, generations, "
-                "the slow aperture, faults and the write log as expected, with a fake guest and backend\n");
+    std::printf("host-memory layer (slot shift %u): contexts, windows, aliases, code pages, publications, alias pages, generations, "
+                "the slow aperture, faults and the write log as expected, with a fake guest and backend\n", SLOT_SHIFT);
     return 0;
 }
 

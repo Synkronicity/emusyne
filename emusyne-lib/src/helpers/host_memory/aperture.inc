@@ -113,7 +113,7 @@ static void invalidate_all_host_dispatch_targets() {
             g_dispatch.physical + static_cast<u64>(page_index) *
                                       HOST_DISPATCH_GUEST_PAGE_BYTES);
         for (const dispatch_publication &slot : slots)
-            __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+            __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
     }
     for (window_context *context : g_context_set.all) {
         if (!context || !context->dispatch) continue;
@@ -126,7 +126,7 @@ static void invalidate_all_host_dispatch_targets() {
                 static_cast<u64>(dispatch_key_linear(key)) *
                     HOST_DISPATCH_GUEST_PAGE_BYTES);
             for (const dispatch_publication &slot : alias.published)
-                __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+                __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
             clear_dispatch_alias_publications(alias);
         }
     }
@@ -198,7 +198,7 @@ static bool invalidate_host_dispatch_bank_page(u8 bank, u32 physical_page) {
     auto **page = reinterpret_cast<void **>(
         g_dispatch.physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
     for (const dispatch_publication &slot : found->second)
-        __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+        __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
     found->second.clear();
     g_dispatch.live_banks[physical_page] &= static_cast<u8>(~bank_bit);
     return true;
@@ -220,7 +220,7 @@ static bool invalidate_host_dispatch_aliases(u8 bank, u32 physical_page) {
                 static_cast<u64>(dispatch_key_linear(key)) *
                     HOST_DISPATCH_GUEST_PAGE_BYTES);
             for (const dispatch_publication &slot : alias.published)
-                __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+                __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
             clear_dispatch_alias_publications(alias);
             any = true;
         }
@@ -272,7 +272,7 @@ static void park_host_dispatch_bank_page(u8 bank, u32 physical_page, u32 structu
     auto **page = reinterpret_cast<void **>(
         g_dispatch.physical + static_cast<u64>(index) * HOST_DISPATCH_GUEST_PAGE_BYTES);
     for (dispatch_publication &slot : found->second) {
-        __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+        __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
         parked.records.push_back(std::move(slot));
     }
     found->second.clear();
@@ -337,7 +337,7 @@ static void host_dispatch_unpark_fetch_a(u32 physical_page, u32 structure_page) 
             taken.set(offset);
             void *const target = record->proof && record->requires_validation()
                 ? record->validation : record->entry;
-            __atomic_store_n(&page[record->offset], target, __ATOMIC_RELEASE);
+            __atomic_store_n(&page[dispatch_slot(record->offset)], target, __ATOMIC_RELEASE);
             published.push_back(std::move(*record));
             g_counters.dispatch_fetch_a_unparks++;
         }
@@ -415,7 +415,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
         for (size_t n = 0; n < slots.size(); n++) {
             dispatch_publication &slot = slots[n];
             if (begin) {
-                __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+                __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
                 ++kept;
                 changed = true;
                 continue;
@@ -428,7 +428,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
                     __atomic_store_n(slot.owner_rearm,
                                      slot.requires_validation() ? 1 : 0, __ATOMIC_RELEASE);
                 slot.proof->rearm = 0;
-                __atomic_store_n(&page[slot.offset],
+                __atomic_store_n(&page[dispatch_slot(slot.offset)],
                                  slot.requires_validation() && slot.validation
                                      ? slot.validation :
                                        DISPATCH_PROOF_ENTRY ? slot.proof->entry : slot.entry,
@@ -448,7 +448,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
                     if (slot.owner_rearm)
                         __atomic_store_n(slot.owner_rearm, 1, __ATOMIC_RELEASE);
                 }
-                __atomic_store_n(&page[slot.offset],
+                __atomic_store_n(&page[dispatch_slot(slot.offset)],
                                  slot.validation ? slot.validation : fallback,
                                  __ATOMIC_RELEASE);
                 if (!slot.validation) {
@@ -462,7 +462,7 @@ void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
                     slot.proof->rearm = 1;
                     if (slot.owner_rearm)
                         __atomic_store_n(slot.owner_rearm, 1, __ATOMIC_RELEASE);
-                    __atomic_store_n(&page[slot.offset],
+                    __atomic_store_n(&page[dispatch_slot(slot.offset)],
                                      slot.validation ? slot.validation : fallback,
                                      __ATOMIC_RELEASE);
                 }
@@ -558,7 +558,7 @@ bool host_dispatch_invalidate_bank(u8 bank) {
                     HOST_DISPATCH_GUEST_PAGE_BYTES);
             slots += alias.published.size();
             for (const dispatch_publication &slot : alias.published)
-                __atomic_store_n(&page[slot.offset], fallback, __ATOMIC_RELEASE);
+                __atomic_store_n(&page[dispatch_slot(slot.offset)], fallback, __ATOMIC_RELEASE);
             clear_dispatch_alias_publications(alias);
             pages++;
         }
@@ -603,6 +603,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
         bank >= HOST_DISPATCH_BACKING_BANKS ||
         (physical >> 12) >= dispatch_ram_pages() ||
         (linear & 0xFFFu) != (physical & 0xFFFu) ||
+        (physical & ((1u << (3 - SLOT_SHIFT)) - 1u)) != 0 ||
         !refresh_dispatch_fallback(bank, fallback))
         return nullptr;
     const u32 physical_page = physical >> 12;
@@ -633,7 +634,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
     if (!published_fallback) return nullptr;
     if (!alias && g_dispatch.page_generation[index] != g_dispatch.generation) {
         if (!commit_dispatch_page(index)) return nullptr;
-        for (u32 n = 0; n < 4096; n++) physical_slots[n] = published_fallback;
+        for (u32 n = 0; n < HOST_DISPATCH_SLOTS_PER_PAGE; n++) physical_slots[n] = published_fallback;
         g_dispatch.page_generation[index] = g_dispatch.generation;
         if (auto found = g_dispatch.published_slots.find(index);
             found != g_dispatch.published_slots.end())
@@ -663,7 +664,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                 return nullptr;
             }
             auto **const slots = static_cast<void **>(mapped);
-            for (u32 n = 0; n < 4096; n++) slots[n] = published_fallback;
+            for (u32 n = 0; n < HOST_DISPATCH_SLOTS_PER_PAGE; n++) slots[n] = published_fallback;
             g_context_set.current->dispatch_pages[map_key] = physical_page;
             auto &page = g_context_set.current->dispatch_alias_pages[map_key];
             clear_dispatch_alias_publications(page);
@@ -711,7 +712,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                     ? slot->proof : std::make_shared<validation_state>()};
             auto &proof = *record.proof;
             proof.primary_invalid = proof.suffix_invalid = proof.rearm = 0;
-            proof.slot = &(alias ? static_cast<void **>(destination) : physical_slots)[offset];
+            proof.slot = &(alias ? static_cast<void **>(destination) : physical_slots)[dispatch_slot(offset)];
             proof.entry = entry;
             proof.context = alias ? g_context_set.current->dispatch : nullptr;
             proof.linear = linear;
@@ -772,10 +773,10 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
 
         auto **const target_slots = alias
             ? static_cast<void **>(destination) : physical_slots;
-        void *const old_entry = __atomic_load_n(&target_slots[offset], __ATOMIC_ACQUIRE);
+        void *const old_entry = __atomic_load_n(&target_slots[dispatch_slot(offset)], __ATOMIC_ACQUIRE);
         if (old_entry != entry) {
             g_counters.dispatch_slot_updates++;
-            __atomic_store_n(&target_slots[offset], entry, __ATOMIC_RELEASE);
+            __atomic_store_n(&target_slots[dispatch_slot(offset)], entry, __ATOMIC_RELEASE);
         } else {
             g_counters.dispatch_same_target++;
         }
