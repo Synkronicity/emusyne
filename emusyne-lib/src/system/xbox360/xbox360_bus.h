@@ -39,12 +39,29 @@ static constexpr u64 IO_ALIAS = 0x20000000000ull;
 static constexpr u32 NAND_IO = 0xc8000000u; // the flash's logical bytes, read-only
 static constexpr u64 NAND_WINDOW = 64ull << 20;
 
-// The stand-in boot ROM maps its RAM at this effective address before it jumps to the second stage
-// (Free60's 1BL pseudocode: "sets up tlb page", then a jump to 0x2000000 + the entry point).
+// The stand-in boot ROM maps its RAM at this effective address, through a TLB entry, before it jumps
+// to the second stage (Free60's 1BL pseudocode: "sets up tlb page", then a jump to 0x2000000 + the
+// entry point).
 static constexpr u64 BOOT_PAGE_EA = 0x2000000;
 
 // 3.2 GHz at 60 frames a second, one instruction a cycle until there is a timing model.
 static constexpr u64 CYCLES_PER_FRAME = 3'200'000'000ull / 60;
+
+// One access's translation, shaped for the shared host memory layer (emusyne-host-layer's
+// STEP2-DESIGN.md): the machine translates, the layer would only cache. RAM is reported as an offset
+// in the one 512 MB backing, whichever physical view named it; anything else is the physical address
+// for the slow path.
+enum class access : u8 { read, write, fetch };
+struct translation {
+    enum class kind : u8 { ram, other, fault } what{};
+    u64 physical{};   // ram: the offset in RAM; other: the physical address
+    u64 page_bytes{}; // the aligned run around the address that maps alike
+    bool writable{};
+    // The layer's 32-bit window address, when the address has one. Real mode folds a top-bit address
+    // to bit 31; any address with bits 32-62 set, or bit 31 without the top bit, has none.
+    bool windowed{};
+    u32 linear{};
+};
 
 struct core final : jsm_system {
     core();
@@ -92,9 +109,17 @@ struct core final : jsm_system {
     bool load_firmware(std::span<const u8> nand_file, std::span<const u8> fuse_file, std::span<const u8> key);
     bool boot_stand_in();
 
+    // Everything that changes translation without an explicit invalidate: IR, DR, HRMOR's used bits
+    // and the LPID. A change of it is a different context, not an invalidation.
+    u64 regime() const;
+    translation translate(u64 ea, access a);
+    u64 mapping_changes{};
+    bool mmu_trace{};
+
 private:
-    bool translate(u64 ea, u64 &physical) const;
-    u8 *bytes_at(u64 physical, u32 size, bool writing);
+    u8 *bytes_at(const translation &t, u32 size, bool writing);
+    u64 load(u64 ea, u32 size, access a);
+    void mapping_changed(const PPC::mapping_change &change);
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);
     bool bar_access(u32 io, u32 size, bool writing, u64 &value);

@@ -354,6 +354,7 @@ set(SOURCE_LIST
         "src/component/cpu/ppc/ppc.h"
         "src/component/cpu/ppc/ppc.cpp"
         "src/component/cpu/ppc/ppc_ops.cpp"
+        "src/component/cpu/ppc/ppc_tlb.cpp"
         "src/component/cpu/ppc/ppc_disassembler.cpp"
         "src/system/xbox360/xbox360.h"
         "src/system/xbox360/xbox360.cpp"

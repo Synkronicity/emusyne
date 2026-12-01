@@ -1,0 +1,174 @@
+#include "helpers/report_unmodelled.h"
+#include "ppc.h"
+
+// The Cell-family PPE's software-loaded TLB, as the Xenon's boot code uses it. Register layouts are
+// from CBE Registers v1.5 12.1.10-12.1.12 (IBM numbering: bit 0 is the most significant, so IBM bit
+// n is bit 63 - n of the value):
+//   TLB_Index (947): LVPN 16:18 (VPN 57:59), TI 52:59 (congruence class), TS 60:63 (ways, one-hot,
+//                    1000 = way 0); writing it loads TLB_VPN and TLB_RPN from the entry it names.
+//   TLB_VPN (948):   AVPN 15:56 (VA 15:56), L 61 (large page), V 63; writing it commits the entry.
+//   TLB_RPN (949):   ARPN 22:50, LP 51 (large page size select; for a 4 KB page, RPN bit 51),
+//                    AC 54, R 55, C 56, W 57, I 58, M 59, G 60, N 61, PP 62:63.
+// A virtual address is VSID || the effective address's low 28 bits (Book III 4.4).
+namespace PPC {
+
+namespace {
+constexpr u64 VSID_MASK = (1ull << 37) - 1; // VA 15:51
+constexpr u64 RPN_ADDRESS = 0x3fffffff000ull; // RPN 22:51
+constexpr u64 RPN_LP = 1ull << 12;
+constexpr u64 RPN_R = 1ull << 8, RPN_W = 1ull << 6, RPN_M = 1ull << 4;
+constexpr u64 VPN_L = 1ull << 2;
+
+// The congruence class the PPE's hash gives a virtual page (Handbook Figure 4-3).
+u32 tlb_class(u64 vsid, u32 offset_page, u32 shift) {
+    const u32 ea36 = (offset_page << shift) >> 24 & 0xf; // EA 36:39
+    switch (shift) {
+        case 24: return static_cast<u32>((vsid & 0xf) << 4) | ea36; // VA 48:55
+        case 20: return offset_page & 0xff;                         // VA 52:59
+        // 64 KB: (VA 52:55 ^ VA 56:59) || VA 60:63; 4 KB: (VA 52:55 ^ VA 60:63) || VA 64:67. Either
+        // way the page number's last 8 bits, the upper nibble XORed with EA 36:39.
+        default: return ((ea36 ^ (offset_page >> 4 & 0xf)) << 4) | (offset_page & 0xf);
+    }
+}
+} // namespace
+
+// HID6[LB] (Handbook Table 4-3): bits 16:17 the size an L=1, LP=0 entry has, 18:19 an LP=1 one.
+u32 core::large_page_shift(bool lp) {
+    switch ((regs.hid[6] >> (lp ? 44 : 46)) & 3) {
+        case 0: return 24;
+        case 1: return 20;
+        case 2: return 16;
+        default:
+            stop("a large TLB page whose HID6 size select is the reserved value (HID6 %016llx)",
+                 static_cast<unsigned long long>(regs.hid[6]));
+            return 24;
+    }
+}
+
+void core::tlb_drop(u32 slot) {
+    tlb_entry &e = tlb[slot];
+    if (!e.valid()) return;
+    e.vpn &= ~1ull;
+    for (u32 i = 0; i < tlb_valid_count; ++i)
+        if (tlb_valid[i] == slot) {
+            tlb_valid[i] = tlb_valid[--tlb_valid_count];
+            break;
+        }
+    if (tlb_last == slot) tlb_last = ~0u;
+    const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
+    mapping_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
+}
+
+void core::tlb_select() {
+    const u64 index = regs.tlb_access[1];
+    const u32 ts = index & 0xf;
+    if (!ts) return;
+    const u32 way = ts & 8 ? 0 : ts & 4 ? 1 : ts & 2 ? 2 : 3;
+    const tlb_entry &e = tlb[((index >> 4) & 0xff) * TLB_WAYS + way];
+    regs.tlb_access[2] = e.vpn;
+    regs.tlb_access[3] = e.rpn;
+}
+
+void core::tlb_commit() {
+    const u64 index = regs.tlb_access[1], vpn = regs.tlb_access[2], rpn = regs.tlb_access[3];
+    const u32 ti = (index >> 4) & 0xff, ts = index & 0xf, lvpn = (index >> 45) & 7;
+    if (!ts) {
+        report_unmodelled("ppc TLB", "a TLB_VPN write while TLB_Index selects no way: no entry written");
+        return;
+    }
+    tlb_entry e{};
+    e.vpn = vpn;
+    e.rpn = (rpn | RPN_R | RPN_M) & ~RPN_W; // R and M read as 1, W as 0 (Registers 12.1.12)
+    e.lpid = regs.lpidr & 31;
+    e.vsid = (vpn >> 12) & VSID_MASK;
+    const u32 ea36_40 = (vpn >> 7) & 0x1f; // VA 52:56 = EA 36:40
+    e.shift = static_cast<u8>((vpn & VPN_L) ? large_page_shift(rpn & RPN_LP) : 12);
+    // The page's offset bits that the VPN does not hold come from LVPN and from the class itself.
+    switch (e.shift) {
+        case 24:
+            if (ea36_40 & 1) {
+                stop("TLB_VPN %016llx: VPN bit 56 set for a 16 MB page", static_cast<unsigned long long>(vpn));
+                return;
+            }
+            e.offset_page = ea36_40 >> 1;
+            break;
+        case 20: e.offset_page = (ea36_40 << 3) | lvpn; break;
+        case 16: e.offset_page = (ea36_40 << 7) | (lvpn << 4) | (ti & 0xf); break;
+        default: e.offset_page = (ea36_40 << 11) | (lvpn << 8) | ((((ti >> 4) ^ (ea36_40 >> 1)) & 0xf) << 4) | (ti & 0xf);
+    }
+    // Software picks the class; one other than the hash's would never be found by the hardware, so
+    // it means the page sizes here (HID6) are not the machine's.
+    if (const u32 hashed = tlb_class(e.vsid, e.offset_page, e.shift); hashed != ti) {
+        stop("TLB entry (VPN %016llx, RPN %016llx) written at class %02x, but a %u KB page there hashes to class "
+             "%02x: the page sizes taken from HID6 (%016llx) are not the ones the code expects",
+             static_cast<unsigned long long>(vpn), static_cast<unsigned long long>(rpn), ti, (1u << e.shift) >> 10,
+             hashed, static_cast<unsigned long long>(regs.hid[6]));
+        return;
+    }
+    if (const u64 low = rpn & RPN_ADDRESS & ((1ull << e.shift) - 1) & ~(e.shift > 12 ? RPN_LP : 0); low) {
+        stop("TLB_RPN %016llx: a %u KB page's real address is not aligned to its size",
+             static_cast<unsigned long long>(rpn), (1u << e.shift) >> 10);
+        return;
+    }
+    for (u32 way = 0; way < TLB_WAYS; ++way) {
+        if (!(ts & (8u >> way))) continue;
+        const u32 slot = ti * TLB_WAYS + way;
+        tlb_drop(slot);
+        tlb[slot] = e;
+        if (e.valid()) {
+            tlb_valid[tlb_valid_count++] = static_cast<u16>(slot);
+            // The new entry may shadow a translation made another way (real mode's HRMOR).
+            const u64 begin = static_cast<u64>(e.offset_page) << e.shift;
+            mapping_changed({mapping_change::tlb_entry, e.vsid, begin, begin + (1ull << e.shift)});
+        }
+    }
+}
+
+bool core::tlb_translate(u64 vsid, u64 ea, tlb_hit &hit) {
+    const u64 offset = ea & 0x0fffffffull;
+    const u8 lpid = regs.lpidr & 31;
+    const auto matches = [&](u32 slot) {
+        const tlb_entry &e = tlb[slot];
+        return e.valid() && e.vsid == vsid && e.lpid == lpid && (offset >> e.shift) == e.offset_page;
+    };
+    u32 slot = ~0u;
+    if (tlb_last != ~0u && matches(tlb_last)) slot = tlb_last;
+    else
+        for (u32 i = 0; i < tlb_valid_count; ++i)
+            if (matches(tlb_valid[i])) {
+                slot = tlb_last = tlb_valid[i];
+                break;
+            }
+    if (slot == ~0u) return false;
+    const tlb_entry &e = tlb[slot];
+    const u64 page = 1ull << e.shift;
+    hit.page_bytes = page;
+    hit.rpn = e.rpn;
+    hit.physical = (e.rpn & RPN_ADDRESS & ~(page - 1)) | (ea & (page - 1));
+    return true;
+}
+
+// tlbie and tlbiel with IS = 0: drop the entries of RB's page size whose VA 38:(79-p) equals
+// RB 22:(63-p) (Handbook Table 4-7). L = 1 also clears the ERATs, which are not modelled: every
+// access is translated afresh.
+void core::tlb_invalidate(u64 rb, bool large, bool local) {
+    const u32 is = (rb >> 10) & 3;
+    if (is != 0) {
+        stop("%s with IS=%u (RB %016llx): invalidating by class or all at once is not modelled", local ? "tlbiel" : "tlbie",
+             is, static_cast<unsigned long long>(rb));
+        return;
+    }
+    const u32 shift = large ? large_page_shift(rb & RPN_LP) : 12;
+    const u64 mask = (1ull << (42 - shift)) - 1;
+    const u64 want = (rb >> shift) & mask;
+    const u8 lpid = regs.lpidr & 31;
+    for (u32 i = tlb_valid_count; i-- > 0;) {
+        const u32 slot = tlb_valid[i];
+        const tlb_entry &e = tlb[slot];
+        if (e.shift != shift || e.lpid != lpid) continue;
+        const u64 va_page = (e.vsid << (28 - shift)) | e.offset_page;
+        if ((va_page & mask) == want) tlb_drop(slot);
+    }
+}
+
+} // namespace PPC

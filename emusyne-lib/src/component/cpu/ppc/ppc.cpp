@@ -8,6 +8,9 @@ namespace PPC {
 
 void core::reset() {
     regs = {};
+    for (auto &e : tlb) e = {};
+    tlb_valid_count = 0;
+    tlb_last = ~0u;
     // Boot code runs 64-bit and in hypervisor state.
     regs.msr = MSR_SF | MSR_HV;
     cycles = 0;
@@ -78,16 +81,13 @@ static const char *unmodelled_spr(u32 spr) {
         case 310: return "HDEC (no hypervisor decrementer exception)";
         case 318: return "LPCR";
         case 319: return "LPIDR";
-        case 946: return "SPR 946 (TLB access; no TLB is modelled)";
-        case 947: return "SPR 947 (TLB access; no TLB is modelled)";
-        case 948: return "SPR 948 (TLB access; no TLB is modelled)";
-        case 949: return "SPR 949 (TLB access; no TLB is modelled)";
-        case 950: return "SPR 950 (TLB access; no TLB is modelled)";
-        case 951: return "SPR 951 (TLB access; no TLB is modelled)";
+        case 946: return "TLB_Index_Hint (read-only; the write is kept, no TLB miss sets it)";
+        case 950: return "SPR 950 (no PPE register is documented there)";
+        case 951: return "TLB_RMT (replacement is not modelled: software loads every entry)";
         case 1008: return "HID0";
         case 1009: return "HID1";
         case 1012: return "HID4";
-        case 1017: return "HID6";
+        case 1017: return "HID6 (only its large page sizes, LB, are modelled)";
         default: return nullptr;
     }
 }
@@ -153,8 +153,12 @@ bool core::write_spr(u32 spr, u64 v) {
         case 315: regs.hsrr1 = v; return true;
         case 318: regs.lpcr = v; return true;
         case 319: regs.lpidr = v; return true;
-        // CB 8192 loads one TLB entry through these (947, 949, then 948) before it moves itself.
-        case 946: case 947: case 948: case 949: case 950: case 951: regs.tlb_access[spr - 946] = v; return true;
+        // The TLB: 947 (index), 949 (RPN), then 948 (VPN), whose write commits the entry.
+        case 946: case 947: case 948: case 949: case 950: case 951:
+            regs.tlb_access[spr - 946] = v;
+            if (spr == 947) tlb_select();
+            if (spr == 948) tlb_commit();
+            return true;
         case 1008: regs.hid[0] = v; return true;
         case 1009: regs.hid[1] = v; return true;
         case 1012: regs.hid[4] = v; return true;

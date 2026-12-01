@@ -548,7 +548,7 @@ void op_stdcx(core &c, u32 op) { store_conditional(c, op, 8); }
 
 // An instruction whose effect (on caches or the TLB) is not modelled: reported once by mnemonic.
 void op_unmodelled_nop(core &, u32 op) {
-    report_unmodelled("ppc instruction run as a no-op (no caches or TLB are modelled)", decode(op)->name);
+    report_unmodelled("ppc instruction run as a no-op (no caches are modelled)", decode(op)->name);
 }
 // Bit 10 (the RT field's low bit) set is dcbz128.
 void op_dcbz(core &c, u32 op) {
@@ -604,11 +604,21 @@ void op_sc(core &c, u32 op) {
            static_cast<unsigned long long>(c.cia));
 }
 
-// ---- Storage management: no TLB is modelled; its invalidates are reported no-ops ----
+// ---- Storage management ----
+
+// tlbie and tlbiel: L (bit 10) says RB names a large page.
+void op_tlbiel(core &c, u32 op) { c.tlb_invalidate(gpr(c, rb(op)), (op >> 21) & 1, true); }
+void op_tlbie(core &c, u32 op) { c.tlb_invalidate(gpr(c, rb(op)), (op >> 21) & 1, false); }
+
+constexpr u64 SLB_V = 1ull << 27; // ESID word bit 36
+void drop_segment(core &c, const regs_t::slb_entry &e) {
+    if (e.esid & SLB_V) c.mapping_changed({mapping_change::segment, 0, e.esid >> 28, 0});
+}
 
 // slbmte: rB carries the ESID, V and the entry's index (its low 12 bits); rS the VSID and flags.
 void op_slbmte(core &c, u32 op) {
     const u64 esid = gpr(c, rb(op));
+    drop_segment(c, c.regs.slb[esid & 63]);
     c.regs.slb[esid & 63] = {esid & ~0xfffull, gpr(c, rd(op))};
 }
 void op_slbmfee(core &c, u32 op) { gpr(c, rd(op)) = c.regs.slb[gpr(c, rb(op)) & 63].esid; }
@@ -616,11 +626,15 @@ void op_slbmfev(core &c, u32 op) { gpr(c, rd(op)) = c.regs.slb[gpr(c, rb(op)) & 
 // slbia leaves entry 0 (Book III); slbie drops the entry whose ESID matches rB's.
 void op_slbia(core &c, u32) {
     for (u32 i = 1; i < 64; ++i) c.regs.slb[i] = {};
+    c.mapping_changed({mapping_change::all_segments});
 }
 void op_slbie(core &c, u32 op) {
     const u64 esid = gpr(c, rb(op)) >> 28;
     for (auto &e : c.regs.slb)
-        if ((e.esid >> 28) == esid) e = {};
+        if ((e.esid >> 28) == esid) {
+            drop_segment(c, e);
+            e = {};
+        }
 }
 
 // TO: 0x10 less (signed), 0x08 greater, 0x04 equal, 0x02 less (unsigned), 0x01 greater (unsigned).
@@ -807,9 +821,9 @@ constexpr op_entry table[] = {
     {M_X, X(31, 982), "icbi", form::x_cache, op_unmodelled_nop},
     {M_X, X(31, 1014), "dcbz", form::x_cache, op_dcbz},
     // Storage management.
-    {M_X, X(31, 274), "tlbiel", form::tlb_inval, op_unmodelled_nop},
-    {M_X, X(31, 306), "tlbie", form::tlb_inval, op_unmodelled_nop},
-    {M_X, X(31, 566), "tlbsync", form::none, op_unmodelled_nop},
+    {M_X, X(31, 274), "tlbiel", form::tlb_inval, op_tlbiel},
+    {M_X, X(31, 306), "tlbie", form::tlb_inval, op_tlbie},
+    {M_X, X(31, 566), "tlbsync", form::none, op_sync},
     {M_X, X(31, 402), "slbmte", form::slb_write, op_slbmte},
     {M_X, X(31, 915), "slbmfee", form::slb_read, op_slbmfee},
     {M_X, X(31, 851), "slbmfev", form::slb_read, op_slbmfev},

@@ -23,6 +23,7 @@ core::core() {
     cpu.mem.read = [](void *ctx, u64 ea, u32 size) { return static_cast<core *>(ctx)->read(ea, size); };
     cpu.mem.write = [](void *ctx, u64 ea, u32 size, u64 value) { static_cast<core *>(ctx)->write(ea, size, value); };
     cpu.mem.fetch = [](void *ctx, u64 ea) { return static_cast<core *>(ctx)->fetch(ea); };
+    cpu.mem.mapping_changed = [](void *ctx, const PPC::mapping_change &c) { static_cast<core *>(ctx)->mapping_changed(c); };
     soc.fuses = &fuses;
     // A first-board Xenon's CPU: DD3 or older by libxenon's board table. Whether launch units read
     // 0x710200 (DD2) instead is not settled; CB 8192 only asks whether it is below 0x710700.
@@ -80,6 +81,8 @@ void core::reset() {
     }
     // XBOX360_TRACE=N prints the first N instructions as they run.
     if (const char *trace = test_env("XBOX360_TRACE")) cpu.trace = std::strtoull(trace, nullptr, 0);
+    mmu_trace = test_env("XBOX360_MMU_TRACE") != nullptr;
+    mapping_changes = 0;
     xenos_gpu.ram = ram.get();
     xenos_gpu.ram_size = RAM_SIZE;
     boot_stand_in();
@@ -107,9 +110,8 @@ void core::report_stop() {
                      static_cast<unsigned long long>(r.gpr[i]), i + 1, static_cast<unsigned long long>(r.gpr[i + 1]),
                      i + 2, static_cast<unsigned long long>(r.gpr[i + 2]), i + 3,
                      static_cast<unsigned long long>(r.gpr[i + 3]));
-    u64 physical{};
-    if (translate(r.pc, physical))
-        if (const u8 *p = bytes_at(physical, 4, false)) {
+    if (const translation t = translate(r.pc, access::fetch); t.what != translation::kind::fault)
+        if (const u8 *p = bytes_at(t, 4, false)) {
             const u32 op = (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
             char text[80];
             PPC::disassemble(op, r.pc, text, sizeof text);

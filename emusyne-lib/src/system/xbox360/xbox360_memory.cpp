@@ -28,40 +28,81 @@ u64 swap_lanes(u64 v, u32 size) {
 
 } // namespace
 
-// Hypervisor real mode only; translation with MSR IR/DR set is not modelled yet. A top bit set
-// names the low 42 bits as the physical address. Otherwise the address is ORed with HRMOR (CB 8192
-// sets HRMOR to 0x17A03000000 and rfids to 0x030036C0, where it has copied itself at +0x36C0).
-// While HRMOR is zero, the stand-in boot ROM's page maps BOOT_PAGE_EA to its RAM.
-bool core::translate(u64 ea, u64 &physical) const {
-    // Callers report the failure: with IR or DR set, addresses go through the SLB and TLB.
-    if (cpu.regs.msr & (PPC::MSR_IR | PPC::MSR_DR)) return false;
+// The regime: what a translation depends on beyond explicit invalidations (see xbox360_bus.h).
+u64 core::regime() const {
+    const u64 m = cpu.regs.msr;
+    return ((cpu.regs.hrmor >> 20) & 0x3fffff) | (static_cast<u64>(cpu.regs.lpidr & 31) << 22) |
+           ((m & PPC::MSR_DR) ? 1ull << 27 : 0) | ((m & PPC::MSR_IR) ? 1ull << 28 : 0);
+}
+
+// Hypervisor real mode only; translation with relocation on (MSR IR for fetches, DR for data) is
+// not modelled yet. An address with its top bit set names physical bits 0-41 directly (Book III
+// 4.2.6). Otherwise, in segment 0, a TLB entry under VSID 0 maps it when one does: CB 8192 loads
+// one for 0x04000000 and branches there with IR off, and CD runs from it before turning on only DR.
+// Cell's documents give real mode no such path, so this is inferred from that code. Failing that,
+// HRMOR is ORed in (CB 8192 sets it to 0x17A03000000 and rfids to 0x030036C0, where it copied
+// itself).
+translation core::translate(u64 ea, access a) {
+    translation t{};
+    if (cpu.regs.msr & (a == access::fetch ? PPC::MSR_IR : PPC::MSR_DR)) {
+        t.what = translation::kind::fault; // callers stop and say why
+        return t;
+    }
+    u64 physical{};
+    t.page_bytes = 0x1000;
+    t.writable = true;
+    // The host layer's 32-bit window holds only addresses whose bits 31-62 are clear.
+    t.windowed = ((ea >> 31) & 0xffffffffull) == 0;
+    t.linear = static_cast<u32>(ea & 0x7fffffffull) | (ea >> 63 ? 0x80000000u : 0);
     if (ea >> 63) {
         physical = ea & 0x3ffffffffffull;
-        return true;
+    } else if (PPC::core::tlb_hit hit; ea < 0x10000000 && cpu.tlb_translate(0, ea, hit)) {
+        report_unmodelled("xbox360 memory",
+                          "real mode through a TLB entry (VSID 0): inferred from CB and CD, as Cell documents none");
+        physical = hit.physical;
+        t.page_bytes = hit.page_bytes;
+        t.writable = (hit.rpn & 3) != 3;
+    } else {
+        if (ea >= 0x10000000)
+            report_unmodelled("xbox360 memory", "a real-mode address past segment 0: HRMOR ORed in, no TLB lookup");
+        physical = (ea & 0x3ffffffffffull) | (cpu.regs.hrmor & 0x3fffff00000ull);
     }
-    const u64 hrmor = cpu.regs.hrmor;
-    if (!hrmor && ea >= BOOT_PAGE_EA && ea < BOOT_PAGE_EA + SRAM_SIZE) {
-        report_unmodelled("xbox360 memory", "the stand-in boot ROM's page: its RAM mapped without a TLB");
-        physical = SRAM_BASE + (ea - BOOT_PAGE_EA);
-        return true;
+    // RAM's protected views: bit 40 marks one, bits 32-39 choose how it is encrypted or hashed and
+    // with which key, and the low word is the RAM address. CB 8192 clears and copies itself to
+    // 0x17A03000000 (RAM 0x03000000); CD maps each 64 KB of its data with another mode byte. The split
+    // is inferred from that use. Encryption and hashing are identity here, as software cannot see
+    // them, so every view is the RAM itself.
+    if (physical < RAM_SIZE) {
+        t.what = translation::kind::ram;
+        t.physical = physical;
+    } else if ((physical >> 40) == 1 && (physical & 0xffffffffull) < RAM_SIZE) {
+        report_unmodelled("xbox360 memory", "a protected RAM view (by its mode byte) read as plain RAM",
+                          (physical >> 32) & 0xff);
+        t.what = translation::kind::ram;
+        t.physical = physical & 0xffffffffull;
+    } else {
+        t.what = translation::kind::other;
+        t.physical = physical;
     }
-    physical = (ea & 0x3ffffffffffull) | hrmor;
-    return true;
+    return t;
+}
+
+// What the CPU's mapping changes would invalidate in a translation cache. There is none yet: every
+// access translates afresh. XBOX360_MMU_TRACE=1 prints them.
+void core::mapping_changed(const PPC::mapping_change &c) {
+    ++mapping_changes;
+    if (!mmu_trace) return;
+    static const char *const kinds[] = {"TLB entry", "segment", "all segments", "HRMOR"};
+    std::fprintf(stderr, "[xbox360 mmu] %s changed: vsid %llx [%llx, %llx) at %016llx\n", kinds[c.kind],
+                 static_cast<unsigned long long>(c.vsid), static_cast<unsigned long long>(c.begin),
+                 static_cast<unsigned long long>(c.end), static_cast<unsigned long long>(cpu.cia));
 }
 
 // The bytes of a plain-memory region, or nullptr for registers and unmapped space.
-u8 *core::bytes_at(u64 physical, u32 size, bool writing) {
-    if (physical + size <= RAM_SIZE) return ram ? ram.get() + physical : nullptr;
-    // RAM's protected views: bit 40 marks one, bits 32-39 choose how it is encrypted or hashed and
-    // with which key, and the low word is the RAM address. CB 8192 clears and copies itself to
-    // 0x17A03000000 (RAM 0x03000000). The split is inferred from that use. Encryption and hashing are
-    // identity here, as software cannot see them, so every view is the RAM itself.
-    if ((physical >> 40) == 1) {
-        const u64 address = physical & 0xffffffffull;
-        report_unmodelled("xbox360 memory", "a protected RAM view (by its mode byte) read as plain RAM",
-                          (physical >> 32) & 0xff);
-        if (address + size <= RAM_SIZE) return ram ? ram.get() + address : nullptr;
-    }
+u8 *core::bytes_at(const translation &t, u32 size, bool writing) {
+    if (t.what == translation::kind::ram) return ram && t.physical + size <= RAM_SIZE ? ram.get() + t.physical : nullptr;
+    if (t.what != translation::kind::other) return nullptr;
+    const u64 physical = t.physical;
     if (physical >= SRAM_BASE && physical + size <= SRAM_BASE + SRAM_SIZE) return sram.data() + (physical - SRAM_BASE);
     // The flash window reads the logical bytes; writes go through the controller's registers.
     if (u32 io{}; !writing && io_window(physical, size, io) && io >= NAND_IO && io + size <= NAND_IO + nand.size())
@@ -150,17 +191,20 @@ bool core::io_write(u32 io, u32 size, u64 value_in) {
     return false;
 }
 
-u64 core::read(u64 ea, u32 size) {
-    u64 physical{};
-    if (!translate(ea, physical)) {
-        cpu.stop("read of %u bytes at %016llx: MSR IR/DR set, and translation is not modelled", size, static_cast<unsigned long long>(ea));
+u64 core::load(u64 ea, u32 size, access a) {
+    const translation t = translate(ea, a);
+    if (t.what == translation::kind::fault) {
+        cpu.stop("%s of %u bytes at %016llx: MSR %s set, and translation with relocation on is not modelled",
+                 a == access::fetch ? "fetch" : "read", size, static_cast<unsigned long long>(ea),
+                 a == access::fetch ? "IR" : "DR");
         return 0;
     }
-    if (const u8 *p = bytes_at(physical, size, false)) {
+    if (const u8 *p = bytes_at(t, size, false)) {
         u64 v = 0;
         for (u32 i = 0; i < size; ++i) v = (v << 8) | p[i];
         return v;
     }
+    const u64 physical = t.physical;
     // Fuse lines read as whole doublewords.
     if (physical >= FUSE_BASE && physical < FUSE_BASE + FUSE_LINES * 0x200 && size == 8 &&
         ((physical - FUSE_BASE) & 0x1ff) == 0)
@@ -176,16 +220,25 @@ u64 core::read(u64 ea, u32 size) {
     return 0;
 }
 
+u64 core::read(u64 ea, u32 size) {
+    return load(ea, size, access::read);
+}
+
 void core::write(u64 ea, u32 size, u64 value) {
-    u64 physical{};
-    if (!translate(ea, physical)) {
-        cpu.stop("write of %u bytes at %016llx: MSR IR/DR set, and translation is not modelled", size, static_cast<unsigned long long>(ea));
+    const translation t = translate(ea, access::write);
+    if (t.what == translation::kind::fault) {
+        cpu.stop("write of %u bytes at %016llx: MSR DR set, and translation with relocation on is not modelled", size,
+                 static_cast<unsigned long long>(ea));
         return;
     }
-    if (u8 *p = bytes_at(physical, size, true)) {
+    if (!t.writable)
+        report_unmodelled("xbox360 memory", "a write through a read-only (PP 11) TLB entry in real mode, allowed: "
+                                            "whether real mode checks it is not known");
+    if (u8 *p = bytes_at(t, size, true)) {
         for (u32 i = 0; i < size; ++i) p[i] = static_cast<u8>(value >> (8 * (size - 1 - i)));
         return;
     }
+    const u64 physical = t.physical;
     if (physical == POST_REG && size == 8) {
         const u8 code = static_cast<u8>(value >> 56);
         if (code != post) std::fprintf(stderr, "[xbox360] POST %02x\n", code);
@@ -203,7 +256,7 @@ void core::write(u64 ea, u32 size, u64 value) {
 }
 
 u32 core::fetch(u64 ea) {
-    return static_cast<u32>(read(ea, 4));
+    return static_cast<u32>(load(ea, 4, access::fetch));
 }
 
 } // namespace XBOX360

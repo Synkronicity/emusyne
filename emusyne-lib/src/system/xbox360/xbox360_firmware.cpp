@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "helpers/report_unmodelled.h"
 #include "helpers/sha1.h"
 #include "xbox360_bus.h"
 
@@ -145,6 +146,16 @@ bool core::boot_stand_in() {
     for (u32 r = 0; r <= 26; ++r) cpu.regs.gpr[r] = 0;
     // The flash offset of the next stage.
     cpu.regs.gpr[31] = cb_offset + padded;
+    // "Sets up tlb page" (Free60's 1BL pseudocode): one TLB entry maps BOOT_PAGE_EA to the boot ROM's
+    // RAM, loaded the way CB loads its own. The page sizes are inferred from CB and CD, which write
+    // their entries at the classes the PPE's hash gives an L=1, LP=0 page of 64 KB and an LP=1
+    // page of 16 MB (HID6 LB = 10 00). The entry's flags (R, C, M, read-write) are a choice.
+    report_unmodelled("xbox360 stand-in boot ROM",
+                      "HID6's page sizes and the boot page's TLB entry, as inferred from CB and CD");
+    cpu.regs.hid[6] = (cpu.regs.hid[6] & ~(0xfull << 44)) | (0b1000ull << 44);
+    cpu.write_spr(947, 0x208);                   // class 0x20, way 0
+    cpu.write_spr(949, SRAM_BASE | 0x192);       // R, C, M, PP 10
+    cpu.write_spr(948, (BOOT_PAGE_EA >> 23 << 7) | 0x5); // EA 36:40, L, V; VSID 0
     cpu.regs.pc = BOOT_PAGE_EA + (entry & 0xffff);
     std::fprintf(stderr, "[xbox360] stand-in boot ROM: %c%c build %u from flash %#x, entry %#x (its RSA signature is not checked)\n", header[0],
                  header[1], be16(header + 2), cb_offset, entry);

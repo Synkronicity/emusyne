@@ -73,14 +73,38 @@ const op_entry *decode(u32 op);
 // One instruction as text: its mnemonic and operands, or ".long 0x..." for an unknown word.
 void disassemble(u32 op, u64 pc, char *out, size_t out_size);
 
+// What made translations stop holding, for whoever caches them (the shared host memory layer, in
+// time): a TLB entry replaced or invalidated (its VSID and its range of segment offsets), a
+// segment dropped, every segment dropped, or HRMOR changed (every real-mode translation).
+struct mapping_change {
+    enum kind_t : u8 { tlb_entry, segment, all_segments, real_mode_offset } kind{};
+    u64 vsid{}, begin{}, end{}; // tlb_entry: VSID and [begin, end) within its segment; segment: ESID in begin
+};
+
 // Big-endian accesses through the machine. The CPU hands over effective addresses; the machine
-// translates (only real mode and the boot ROM's one page so far). size is 1, 2, 4 or 8; values
+// translates (real mode so far). size is 1, 2, 4 or 8; values
 // are the bytes read as one big-endian number.
 struct bus {
     void *ctx{};
     u64 (*read)(void *ctx, u64 ea, u32 size){};
     void (*write)(void *ctx, u64 ea, u32 size, u64 value){};
     u32 (*fetch)(void *ctx, u64 ea){};
+    // A translation the machine may have cached stopped holding (see mapping_change).
+    void (*mapping_changed)(void *ctx, const mapping_change &change){};
+};
+
+// The Cell-family PPE's TLB, which the Xenon shares: 256 congruence classes of 4 ways, loaded by
+// software through SPRs 947 (index), 949 (RPN) and 948 (VPN, whose write commits the entry). Each
+// entry is tagged with the LPID it was written under. CBE Registers v1.5 12.1.10-12.1.12; CBE
+// Programming Handbook v1.1 4.2.7.
+static constexpr u32 TLB_CLASSES = 256, TLB_WAYS = 4;
+struct tlb_entry {
+    u64 vpn{}, rpn{};  // the TLB_VPN and TLB_RPN words as committed; V is vpn's low bit
+    u64 vsid{};        // VA[15:51]
+    u32 offset_page{}; // the page's number within its 256 MB segment
+    u8 shift{};        // log2 of the page size
+    u8 lpid{};
+    bool valid() const { return vpn & 1; }
 };
 
 // MSR bits (Book III, 64-bit numbering from the most significant end).
@@ -127,8 +151,8 @@ struct regs_t {
     // when translation is modelled; nothing reads it for addressing yet.
     struct slb_entry { u64 esid{}, vsid{}; };
     slb_entry slb[64]{};
-    // SPRs 946-951, the Cell-family core's software TLB access (index hint, index, VPN, RPN, real
-    // mode type). Held as written: no TLB is built from them until translation is modelled.
+    // SPRs 946-951, the Cell-family core's software TLB access: index hint, index, VPN, RPN, none
+    // (950 names no PPE register) and the replacement management table.
     u64 tlb_access[6]{};
 };
 
@@ -160,8 +184,10 @@ struct core {
     void msr_written();
     void context_synchronize() {
         if (regs.hrmor_staged) {
+            const bool changed = regs.hrmor != regs.hrmor_next;
             regs.hrmor = regs.hrmor_next;
             regs.hrmor_staged = false;
+            if (changed) mapping_changed({mapping_change::real_mode_offset});
         }
     }
 
@@ -174,6 +200,26 @@ struct core {
 
     // The address of the instruction running; pc already points past it while it runs.
     u64 cia{};
+
+    // ppc_tlb.cpp. Slots are class * TLB_WAYS + way.
+    tlb_entry tlb[TLB_CLASSES * TLB_WAYS]{};
+    struct tlb_hit { u64 physical{}, page_bytes{}, rpn{}; };
+    // The entry that maps (vsid, ea's offset in its segment) under the current LPID.
+    bool tlb_translate(u64 vsid, u64 ea, tlb_hit &hit);
+    void tlb_commit();      // a TLB_VPN write
+    void tlb_select();      // a TLB_Index write: TLB_VPN and TLB_RPN read the entry it names
+    void tlb_invalidate(u64 rb, bool large, bool local);
+    void mapping_changed(const mapping_change &change) {
+        if (mem.mapping_changed) mem.mapping_changed(mem.ctx, change);
+    }
+
+private:
+    // Slots holding valid entries, and the last one that hit.
+    u16 tlb_valid[TLB_CLASSES * TLB_WAYS]{};
+    u32 tlb_valid_count{};
+    u32 tlb_last{~0u};
+    u32 large_page_shift(bool lp);
+    void tlb_drop(u32 slot);
 };
 
 } // namespace PPC
