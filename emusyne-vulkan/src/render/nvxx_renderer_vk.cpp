@@ -3265,6 +3265,8 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
         vmaFlushAllocation(allocator, static_cast<VmaAllocation>(state_allocation),
                            draw.state_index * state_stride, sizeof(draw_state_gpu));
         VkDescriptorSet descriptor = make_descriptor(views, volumes, signed_views, samplers);
+        // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours'), found once a draw.
+        const bool strip_records = draw.assembly == topology::triangles && draw.element_base == ~0u && strips_only(command);
         const auto record_draw = [&]<bool odd>() {
             passes[0].rs = command.rs;
             if constexpr (odd) passes[0].flags = passes[0].vertex_base = passes[0].first_vertex = 0;
@@ -3410,9 +3412,7 @@ void NVxx_renderer::draw(NVxx::render_batch &work, finish_step finish) {
                         if (command.raster.line_smooth) push.flags |= 256u;
                     }
                     if (command.raster.shade_mode == 0x1d00) push.flags |= 16u;
-                    // Triangle strips' records in order (nvxx.vert: a vertex's triangles are its neighbours').
-                    if (draw.assembly == topology::triangles && draw.element_base == ~0u && strips_only(command))
-                        push.flags |= 131072u;
+                    if (strip_records) push.flags |= 131072u;
                     if (blend != NVxx::target_blend::none) {
                         push.flags |= (blend == NVxx::target_blend::dst_alpha ? 1024u : 0u) |
                                       (blend == NVxx::target_blend::pixel ? 8192u : 0u) | blend_stage << 11;
