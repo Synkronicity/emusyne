@@ -93,6 +93,7 @@ void core::reset() {
     soc.reset();
     pci.reset();
     xenos_bridge.reset();
+    pci_bridge.reset();
     xenos_gpu.reset();
     smc.reset();
     post = 0;

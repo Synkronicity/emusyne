@@ -111,6 +111,7 @@ struct core final : jsm_system {
     PCI::core pci{};
     // The devices behind the BARs CB's script sets.
     BAR::block xenos_bridge{BAR::xenos_bridge()};
+    BAR::block pci_bridge{BAR::pci_bridge()};
     GPU::core xenos_gpu{};
     SMC::core smc{};
     IIC::core iic{};
@@ -162,6 +163,10 @@ private:
     // Resumes a suspended thread at its system reset vector with SRR1's reason code.
     void wake_thread(u32 t, u32 reason);
     bool iic_access(u64 physical, u32 size, bool writing, u64 &value);
+    // Interrupts made pending at `targets` (a bit per thread) may wake suspended threads.
+    void interrupt_wakes(u32 targets);
+    // A device's interrupt through the PCI bridge's routing slot `slot`.
+    void pci_interrupt(u32 slot);
     PPC::core *stopped_thread();
     bool io_read(u32 io, u32 size, u64 &value);
     bool io_write(u32 io, u32 size, u64 value);

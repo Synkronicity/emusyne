@@ -10,6 +10,16 @@ u8 core::deliverable(u32 t) const {
     return VECTOR_NONE;
 }
 
+u32 core::raise(u8 vector, u32 mask) {
+    u32 targets = 0;
+    for (u32 t = 0; t < THREADS; ++t)
+        if (blocks[t].logical_id & mask) {
+            blocks[t].pending |= 1u << (vector >> 2);
+            targets |= 1u << t;
+        }
+    return targets;
+}
+
 bool core::read(u32 offset, u32 size, u64 &value, const char *&why) {
     if (size != 8) {
         why = "the interrupt controller takes doubleword accesses only here";
@@ -74,11 +84,7 @@ bool core::write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *
                 why = "an IPI with no vector";
                 return false;
             }
-            for (u32 t = 0; t < THREADS; ++t)
-                if (blocks[t].logical_id & mask) {
-                    blocks[t].pending |= 1u << (v >> 2);
-                    ipi_targets |= 1u << t;
-                }
+            ipi_targets = raise(v, mask);
             return true;
         }
         // End of interrupt: the most recent vector in service leaves; +0x68 also sets the priority.

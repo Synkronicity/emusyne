@@ -205,10 +205,22 @@ bool core::sata_access(SATA::port &port, u32 bar, u32 offset, u32 io, u32 size, 
             return true;
         }};
     port.run_dma(mem);
-    if (port.irq_rose())
-        report_unmodelled("xbox360 SATA",
-                          "an interrupt raised, not delivered: the PCI bridge's routing to the interrupt controller is not modelled");
+    if (port.irq_rose()) pci_interrupt(&port == &sata_dvd ? 1 : 2);
     return true;
+}
+
+// A device's interrupt line rising, through the PCI bridge's routing slot (xbox360_bar_registers.cpp,
+// pci_bridge): if the slot is enabled, its vector becomes pending at its target threads. Level
+// sensitivity (a line still high after its end of interrupt asking again) and the bridge's +0xC mask
+// are not modelled: reported.
+void core::pci_interrupt(u32 slot) {
+    u32 route{};
+    if (!pci_bridge.peek(0x10 + slot * 4, route) || !(route & 0x800000u)) {
+        report_unmodelled("xbox360 PCI bridge", "an interrupt through a routing slot not enabled: dropped (by slot)", slot);
+        return;
+    }
+    report_unmodelled("xbox360 PCI bridge", "interrupts are routed edge by edge: level sensitivity and the +0xC mask are not applied");
+    interrupt_wakes(iic.raise(static_cast<u8>((route & 0x3f) << 2), (route >> 8) & 0x3f));
 }
 
 // An access to a modelled device behind a BAR: true when one took it, false with the machine stopped
@@ -219,8 +231,9 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     if (f && f->bus == 1 && f->fn == 0 && (f->device == 1 || f->device == 2) && bar <= 1)
         return sata_access(f->device == 1 ? sata_dvd : sata_hdd, bar, offset, io, size, writing, value);
     if (!f || bar != 0) return false;
-    enum { bridge, gpu, smc_bar } device;
-    if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;
+    enum { pci_bridge_bar, bridge, gpu, smc_bar } device;
+    if (f->bus == 0 && f->device == 0 && f->fn == 0) device = pci_bridge_bar;
+    else if (f->bus == 0 && f->device == 1 && f->fn == 0) device = bridge;
     else if (f->bus == 0 && f->device == 2 && f->fn == 0) device = gpu;
     else if (f->bus == 1 && f->device == 10 && f->fn == 0) device = smc_bar;
     else return false;
@@ -234,12 +247,14 @@ bool core::bar_access(u32 io, u32 size, bool writing, u64 &value) {
     bool ok;
     if (writing) {
         const u32 reg = static_cast<u32>(swap_lanes(value, 4));
-        ok = device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
+        ok = device == pci_bridge_bar ? pci_bridge.write(offset, reg, why, sizeof why)
+             : device == bridge ? xenos_bridge.write(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.write(offset, reg, why, sizeof why)
                               : smc.write(offset, reg, why, sizeof why);
     } else {
         u32 reg{};
-        ok = device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
+        ok = device == pci_bridge_bar ? pci_bridge.read(offset, reg, why, sizeof why)
+             : device == bridge ? xenos_bridge.read(offset, reg, why, sizeof why)
              : device == gpu  ? xenos_gpu.read(offset, reg, why, sizeof why)
                               : smc.read(offset, reg, why, sizeof why);
         if (ok) value = swap_lanes(reg, 4);
@@ -263,17 +278,21 @@ bool core::iic_access(u64 physical, u32 size, bool writing, u64 &value) {
                    offset, offset / IIC::BLOCK, why);
         return false;
     }
+    interrupt_wakes(targets);
+    return true;
+}
+
+void core::interrupt_wakes(u32 targets) {
     for (u32 t = 0; t < THREADS; ++t) {
         if (!((targets >> t) & 1) || !threads[t].suspended) continue;
         if (threads[t].shared->tscr & 0x100000u) {
             wake_thread(t, 0b100);
         } else if (!ever_ran[t]) {
             report_unmodelled("xbox360 threads",
-                              "an IPI starts a thread that has never run (inferred from the hypervisor's wake code)", t);
+                              "an external interrupt starts a thread that has never run (inferred from the hypervisor's IPI wake code)", t);
             wake_thread(t, 0b100);
         }
     }
-    return true;
 }
 
 // An I/O-window access the flash window did not take: PCI configuration space, or a device behind a

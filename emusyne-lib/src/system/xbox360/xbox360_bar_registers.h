@@ -54,5 +54,7 @@ private:
 block xenos_bridge();
 // PCI 0:2.0's BAR0 (CB: 0xE4000000), the Xenos GPU's registers.
 block xenos_gpu();
+// PCI 0:0.0's BAR0 (the kernel: 0xEA000000), the PCI bridge's registers and interrupt routing.
+block pci_bridge();
 
 } // namespace XBOX360::BAR

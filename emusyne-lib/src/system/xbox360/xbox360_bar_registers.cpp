@@ -86,6 +86,11 @@ static constexpr declared bridge_registers[] = {
     {0x1020008, "+0x1020008", unwritten::stop},
     {0x1040000, "+0x1040000", unwritten::stop},
     {0x1040024, "+0x1040024", unwritten::rmw}, // sets bit 27 (step 5750)
+    // The bus interface unit's pair the 4532 kernel (0x80107200) and Linux's xenon_iic_init_IRQ
+    // write as they set up the PCI bridge's interrupts: 0x40000000, and 0xEA000050, an address in
+    // the PCI bridge's registers.
+    {0x1040074, "+0x1040074", unwritten::stop},
+    {0x1040078, "+0x1040078", unwritten::stop},
     {0x1060030, "+0x1060030", unwritten::stop},
     {0x1060034, "+0x1060034", unwritten::rmw}, // sets bits 10-12 to 100b (step 5742)
 };
@@ -200,6 +205,43 @@ block xenos_bridge() {
             "xbox360 Xenos bridge register read before written (a flush read): 0",
             "xbox360 Xenos bridge scratch register read before written: power-on value unknown, 0",
             "xbox360 Xenos bridge register read-modify-written before written: power-on value unknown, 0"};
+}
+
+// The PCI bridge's own registers (0:0.0 BAR0, 0xEA000000), as the 4532 kernel (0x80107200) and
+// Linux's xenon_iic_init_IRQ set them up: +0x0 written 0 then 3, +0x4 0x40000000, +0xC (Linux: the
+// interrupt mask; the kernel writes all ones, Linux 0). Then sixteen interrupt routing slots from
+// +0x10, one per source (Linux's xenon_pci_irq_map: 0 the clock, 1 the DVD drive's SATA, 2 the hard
+// disk's, 3 the SMC, 4-7 USB, 10 Ethernet, 11 XMA, 12 audio, 13 the flash controller): bit 23
+// enables, bit 21 latched, bits 8-13 the target threads, bit 7 level-sensitive, bits 0-5 the vector
+// divided by 4. core::pci_interrupt reads them.
+static constexpr declared pci_bridge_registers[] = {
+    {0x00, "+0x0", unwritten::stop},
+    {0x04, "+0x4", unwritten::stop},
+    {0x0c, "+0xC", unwritten::stop},
+    {0x10, "slot 0 (clock)", unwritten::stop},
+    {0x14, "slot 1 (DVD SATA)", unwritten::stop},
+    {0x18, "slot 2 (hard disk SATA)", unwritten::stop},
+    {0x1c, "slot 3 (SMC)", unwritten::stop},
+    {0x20, "slot 4 (OHCI 0)", unwritten::stop},
+    {0x24, "slot 5 (EHCI 0)", unwritten::stop},
+    {0x28, "slot 6 (OHCI 1)", unwritten::stop},
+    {0x2c, "slot 7 (EHCI 1)", unwritten::stop},
+    {0x30, "slot 8", unwritten::stop},
+    {0x34, "slot 9", unwritten::stop},
+    {0x38, "slot 10 (Ethernet)", unwritten::stop},
+    {0x3c, "slot 11 (XMA)", unwritten::stop},
+    {0x40, "slot 12 (audio)", unwritten::stop},
+    {0x44, "slot 13 (flash controller)", unwritten::stop},
+    {0x48, "slot 14", unwritten::stop},
+    {0x4c, "slot 15", unwritten::stop},
+};
+
+block pci_bridge() {
+    return {"PCI bridge BAR0", pci_bridge_registers, "xbox360 PCI bridge register written: kept",
+            "xbox360 PCI bridge register read back as last written",
+            "xbox360 PCI bridge register read before written (a flush read): 0",
+            "xbox360 PCI bridge scratch register read before written: power-on value unknown, 0",
+            "xbox360 PCI bridge register read-modify-written before written: power-on value unknown, 0"};
 }
 
 block xenos_gpu() {

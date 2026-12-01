@@ -40,6 +40,9 @@ struct core {
     // An IPI sets `ipi_targets` (a bit per thread it reached).
     bool read(u32 offset, u32 size, u64 &value, const char *&why);
     bool write(u32 offset, u32 size, u64 value, u32 &ipi_targets, const char *&why);
+    // Makes `vector` pending at the threads whose LogicalIdentification meets `mask`; returns them,
+    // a bit per thread.
+    u32 raise(u8 vector, u32 mask);
     // The highest vector pending for thread t above its task priority, or VECTOR_NONE.
     u8 deliverable(u32 t) const;
 };
