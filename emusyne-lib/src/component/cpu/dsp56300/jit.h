@@ -1,4 +1,5 @@
 #pragma once
+#include "helpers/host_memory/services.h"
 #include "dsp56300.h"
 #include <array>
 #include <deque>
@@ -149,12 +150,7 @@ void enable(core &dsp, bool check, bool abort_on_mismatch);
 void reset(core &dsp);
 void report_regions(const core &dsp, const char *name, u32 top);
 void report_profile(const core &dsp, const char *name, u32 top);
-struct window_backend {
-    bool (*resident)(){};
-    void *(*reserve)(size_t bytes, void *at){};
-    bool (*map)(u64 va, const void *backing, size_t bytes){};
-    bool (*unmap)(u64 va, size_t bytes){};
-};
+using window_backend = host_memory::window_backend;
 void install_window_backend(const window_backend &backend);
 bool window_ready(core &dsp);
 void add_window_code(region &r);

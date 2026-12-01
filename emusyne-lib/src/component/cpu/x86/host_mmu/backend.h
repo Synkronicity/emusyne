@@ -1,19 +1,11 @@
 #pragma once
 #include <cstddef>
 #include "helpers/int.h"
+#include "helpers/host_memory/services.h"
 
 namespace X86::host_mmu {
 bool prepare_resident_layout(void *(*reserve)(size_t bytes));
-struct mapping_backend {
-    void *opaque{};
-    bool (*backing)(void *, i32 fd, u64 offset, void *address, size_t bytes){};
-    bool (*window)(void *, void *address, size_t bytes){};
-    void *(*map)(void *, void *address, size_t bytes, i32 protection, i32 flags,
-                 i32 fd, u64 offset){};
-    i32 (*protect)(void *, void *address, size_t bytes, i32 protection){};
-    i32 (*unmap)(void *, void *address, size_t bytes){};
-    i32 (*commit)(void *, void *address, size_t bytes){};
-};
+using mapping_backend = host_memory::mapping_backend;
 bool install_mapping_backend(const mapping_backend &backend);
 void remove_mapping_backend();
 bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc,
