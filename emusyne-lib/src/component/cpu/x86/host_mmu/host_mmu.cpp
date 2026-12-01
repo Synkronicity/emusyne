@@ -240,6 +240,16 @@ static constexpr u32 HOST_DISPATCH_FALLBACK_PAGES = 1;
 static constexpr u64 HOST_DISPATCH_TOTAL_BYTES =
     HOST_DISPATCH_APERTURE_BYTES * HOST_DISPATCH_BACKING_BANKS;
 static constexpr size_t HOST_DISPATCH_GUEST_PAGE_BYTES = 4096 * sizeof(void *);
+static constexpr u8 HOST_DISPATCH_SLOW_BANK = X86::NATIVE_HOST_DISPATCH_SLOW_BANK;
+static constexpr u8 CODE_WRITE_BEGIN = X86::HOST_DISPATCH_CODE_WRITE_BEGIN;
+static constexpr u8 CODE_WRITE_CANCEL = X86::HOST_DISPATCH_CODE_WRITE_CANCEL;
+static constexpr u8 CODE_WRITE_REARM = X86::HOST_DISPATCH_CODE_WRITE_REARM;
+static constexpr u64 CONTEXT_SPACE_MASK = ~client::permission_view_mask;
+using validation_state = X86::host_dispatch_validation_state;
+using validation_chain = X86::host_dispatch_validation_chain;
+#if !defined(_WIN32)
+static constexpr std::atomic<u64> &fault_handler_thread = X86::host_fault_handler_thread;
+#endif
 struct window_context;
 struct dispatch_suffix_dependency;
 struct dispatch_publication {
@@ -249,7 +259,7 @@ struct dispatch_publication {
     void *validation{};
     u32 *owner_version{};
     u8 *owner_rearm{};
-    std::shared_ptr<X86::host_dispatch_validation_state> proof;
+    std::shared_ptr<validation_state> proof;
     std::shared_ptr<dispatch_suffix_dependency> suffix;
     bool requires_validation() const {
         return proof->primary_invalid || proof->suffix_invalid;
@@ -324,7 +334,7 @@ struct dispatch_suffix_dependency {
     void *validation{};
     size_t physical_pos{}, linear_pos{};
     bool physical_registered{}, linear_registered{};
-    X86::host_dispatch_validation_state *proof{};
+    validation_state *proof{};
     std::unique_ptr<dispatch_suffix_dependency> next;
 
     void register_indices() {
@@ -476,6 +486,10 @@ static void policy_free_arrays(u32 *pte_address, u8 *translation_permissions, u8
     free(translation_permissions);
     free(pte_address);
 }
+
+static void policy_context_published(u32 token, u64 key, u8 *dispatch, u8 *slow);
+static bool policy_revoke_views(u8 *pool, u64 offset, size_t length, u8 flags);
+static void *policy_dispatch_fallback(u8 bank);
 
 static void policy_page_cleared(window_context *context, u32 linear_page) {
     if (context->translation_permissions) context->translation_permissions[linear_page] = 0;
@@ -669,8 +683,7 @@ static void publish_context_token(window_context *context) {
     u8 *dispatch{}, *slow{};
     dispatch = g_dispatch.enabled && context ? context->dispatch : nullptr;
     slow = g_dispatch.enabled ? g_dispatch.slow_aperture : nullptr;
-    g_backing.machine->context(g_backing.machine->cpu, context ? context->token : 0,
-                       context ? context->key : 0, dispatch, slow);
+    policy_context_published(context ? context->token : 0, context ? context->key : 0, dispatch, slow);
 }
 
 static void revoke(void *address, size_t length) {
@@ -719,12 +732,8 @@ void zero_reproject() {
     g_geometry.zero_para = current;
 }
 #endif
-static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
-#if !defined(PC_PARA_VIEWS)
-    if (flags & 1) revoke(pool + offset, length);
-    else if ((flags & WRITE_VIEWS) && protect_memory(pool + offset, length, PROT_READ)) std::abort();
-    return;
-#endif
+static bool policy_revoke_views([[maybe_unused]] u8 *pool, [[maybe_unused]] u64 offset,
+                               [[maybe_unused]] size_t length, [[maybe_unused]] u8 flags) {
 #if defined(PC_PARA_VIEWS)
     for (u32 view = 0; !zero_active() && view < PARA_VIEWS; ++view) {
         u8 *const para = pool + X86::host_mmu_para_view_offset(g_geometry.window_span, view) + offset;
@@ -739,7 +748,16 @@ static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
                 if (protect_memory(reinterpret_cast<void *>(at), bytes, PROT_READ)) std::abort();
             });
     }
+    return true;
+#else
+    return false;
 #endif
+}
+
+static void revoke_views(u8 *pool, u64 offset, size_t length, u8 flags) {
+    if (policy_revoke_views(pool, offset, length, flags)) return;
+    if (flags & 1) revoke(pool + offset, length);
+    else if ((flags & WRITE_VIEWS) && protect_memory(pool + offset, length, PROT_READ)) std::abort();
 }
 #if defined(PC_PARA_VIEWS)
 static bool map_para_views(u32 view, u32 linear, u64 offset, u32 count) {
@@ -871,9 +889,9 @@ static bool handle_host_dispatch_fault(u8 *address) {
     if (!dispatch_base || fault < aperture ||
         fault >= aperture + HOST_DISPATCH_TOTAL_BYTES)
         return false;
-    const u8 bank = slow ? X86::NATIVE_HOST_DISPATCH_SLOW_BANK
+    const u8 bank = slow ? HOST_DISPATCH_SLOW_BANK
                          : static_cast<u8>((fault - aperture) / HOST_DISPATCH_APERTURE_BYTES);
-    void *fallback = g_backing.machine->fallback(g_backing.machine->cpu, bank);
+    void *fallback = policy_dispatch_fallback(bank);
     if (!refresh_dispatch_fallback(bank, fallback)) return false;
     void *destination = reinterpret_cast<void *>(fault & ~(4096 - 1));
     constexpr u64 fallback_bank_offset = 0;
@@ -886,7 +904,114 @@ static bool handle_host_dispatch_fault(u8 *address) {
     return true;
 }
 
+static void policy_context_published(u32 token, u64 key, u8 *dispatch, u8 *slow) {
+    g_backing.machine->context(g_backing.machine->cpu, token, key, dispatch, slow);
+}
 
+static void policy_windows_published() {
+#if defined(PC_PARA_VIEWS)
+    if (zero_active()) {
+        zero_flush();
+        g_geometry.zero_para = current_para_view();
+    }
+#endif
+    if (g_backing.machine->board_windows)
+        g_backing.machine->board_windows(g_backing.machine->board, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page);
+    g_backing.machine->windows(g_backing.machine->cpu, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page,
+                       g_context_set.mapping_flags, g_context_set.pte_address, g_context_set.translation_permissions,
+                       WINDOW_VIEWS > 2 ? g_geometry.window_span : 0);
+}
+
+static void *policy_dispatch_fallback(u8 bank) {
+    return g_backing.machine->fallback(g_backing.machine->cpu, bank);
+}
+
+static void policy_lfb_attached(u8 *lfb) {
+    if (g_backing.machine->attach_lfb) g_backing.machine->attach_lfb(g_backing.machine->board, lfb);
+}
+
+static bool policy_fault(u32 linear, bool write, const u64 *gprs, u64 pc, const u64 *simd_low, u64 *resume_pc,
+                         bool outside, const u64 *host_flags, const void *host_fxsave) {
+    return g_backing.machine->fault(g_backing.machine->board, linear, write, gprs, pc, simd_low, resume_pc, outside,
+                                    host_flags, host_fxsave);
+}
+
+static i32 policy_view_for([[maybe_unused]] bool write) {
+#if defined(PC_PARA_VIEWS)
+    return static_cast<i32>(g_backing.machine->projection(g_backing.machine->cpu, write));
+#else
+    return -1;
+#endif
+}
+
+static u8 policy_view_alias([[maybe_unused]] u32 view, [[maybe_unused]] bool write) {
+#if defined(PC_PARA_VIEWS)
+    return static_cast<u8>((1u << view) | (write ? 1u << g_backing.machine->projection(g_backing.machine->cpu, false) : 0u));
+#else
+    return 0;
+#endif
+}
+
+static bool policy_map_views([[maybe_unused]] u32 view, [[maybe_unused]] u32 linear, [[maybe_unused]] u64 offset,
+                             [[maybe_unused]] u32 count) {
+#if defined(PC_PARA_VIEWS)
+    return map_para_views(view, linear, offset, count);
+#else
+    return true;
+#endif
+}
+
+static i32 policy_classify_resident([[maybe_unused]] u8 *address, [[maybe_unused]] u32 &linear,
+                                    [[maybe_unused]] bool &write, [[maybe_unused]] u64 error,
+                                    [[maybe_unused]] bool resident, [[maybe_unused]] u64 pc,
+                                    [[maybe_unused]] const u64 *gprs) {
+#if defined(PC_PARA_VIEWS)
+    if (g_backing.machine && zero_active() && resident) {
+        const u64 at = reinterpret_cast<u64>(address);
+        const bool guest = at >= 4096 || (g_backing.machine->native && g_backing.machine->native(g_backing.machine->cpu)) ||
+                           (g_backing.machine->ci_site && g_backing.machine->ci_site(g_backing.machine->cpu, pc, gprs));
+        if (guest && (at < (64ull << 30) || at >= (0xffffull << 48))) {
+            if (error == ~0ull) return false;
+            write = (error & 2) != 0;
+            if (at >= zero_view_bytes || zero_excluded(at >> 12)) {
+                if (at < zero_view_bytes) {
+                    static bool said{};
+                    if (!said)
+                        std::fprintf(stderr, "[pc-hostmmu] the guest uses page %08llx, at a host shared page's "
+                                     "address: the CI serves its accesses\n", (unsigned long long)(at & ~u64{0xfff}));
+                    said = true;
+                }
+                linear = UINT32_MAX;
+                return 3;
+            }
+            linear = static_cast<u32>(at);
+            return 2;
+        }
+    }
+#endif
+    return -1;
+}
+
+static i32 policy_classify_view([[maybe_unused]] u8 *address, [[maybe_unused]] u32 &linear,
+                                [[maybe_unused]] bool &write, [[maybe_unused]] u64 error) {
+#if defined(PC_PARA_VIEWS)
+    // In a view the error code tells a read from a write (W, bit 1).
+    if (const u64 first = X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
+        static_cast<u64>(address - g_context_set.window_pool) >= first - X86::host_mmu_para_guard) {
+        if (error == ~0ull) return false;
+        write = (error & 2) != 0;
+        const u64 slot = (1ull << 32) + X86::host_mmu_para_guard;
+        const u64 at = static_cast<u64>(address - g_context_set.window_pool) - (first - X86::host_mmu_para_guard);
+        if (at % slot < X86::host_mmu_para_guard) {
+            linear = UINT32_MAX;
+            return 3;
+        }
+        linear = static_cast<u32>(at % slot - X86::host_mmu_para_guard);
+        return 2;
+    }
+#endif
+    return -1;
+}
 
 #include "contexts.inc"
 
@@ -1078,9 +1203,9 @@ void invalidate(u32 linear) {
     const u32 page = linear >> 12;
     const auto invalidate_view = [&](window_context *context) { revoke_linear_view(context, page); };
     if (!g_context_set.current) return;
-    const u64 space = g_context_set.current->key & ~client::permission_view_mask;
+    const u64 space = g_context_set.current->key & CONTEXT_SPACE_MASK;
     for (window_context *context : g_context_set.all)
-        if (context == g_context_set.current || ((context->key & ~client::permission_view_mask) == space))
+        if (context == g_context_set.current || ((context->key & CONTEXT_SPACE_MASK) == space))
             invalidate_view(context);
 }
 
@@ -1425,6 +1550,8 @@ bool write_alias_requires_fault(u32 physical) {
            (g_fetch_a.page && g_fetch_a.page[page]);
 }
 
+static bool policy_write_alias_requires_fault(u32 physical) { return write_alias_requires_fault(physical); }
+
 static void publish_mapped_page(u32 linear_page, u32 mapped_physical_page, u8 alias,
                                 u8 replaced = 0) {
     if (g_dispatch.enabled && g_context_set.current && g_context_set.current->dispatch) {
@@ -1500,7 +1627,7 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     }
     if (write && !lfb) {
         for (u32 n = 0; n < count; n++)
-            if (write_alias_requires_fault(physical + n * 4096)) return false;
+            if (policy_write_alias_requires_fault(physical + n * 4096)) return false;
     }
     const u64 offset = lfb
         ? g_backing.lfb_file_offset +
@@ -1509,42 +1636,39 @@ bool map_pages(u32 linear, u32 physical, u32 count, bool write) {
     if (write && !lfb)
         for (u32 n = 0; n < count; n++)
             if (write_log_protected_page((physical >> 12) + n)) write_log_store((physical >> 12) + n, true);
-#if defined(PC_PARA_VIEWS)
-    const u32 view = g_backing.machine->projection(g_backing.machine->cpu, write);
-    const u8 alias = static_cast<u8>((1u << view) | (write ? 1u << g_backing.machine->projection(g_backing.machine->cpu, false) : 0u));
-    g_counters.map_calls++;
-#else
-    const i32 protection = PROT_READ | (write ? PROT_WRITE : 0);
-    const auto takes_stores = [&](u32 n) {
-        return !write && (g_context_set.mapping_flags[(linear >> 12) + n] & WRITE_VIEWS) != 0;
-    };
-    for (u32 n = 0; n < count;) {
-        const bool keep = takes_stores(n);
-        u32 run = 1;
-        while (n + run < count && takes_stores(n + run) == keep) ++run;
-        const u64 at = static_cast<u64>(n) << 12;
-        if (!keep) {
-            if (map_memory(g_context_set.window_pool + linear + at, static_cast<size_t>(run) << 12, protection,
-                           MAP_FIXED | MAP_SHARED, g_backing.ram_fd, offset + at) == MAP_FAILED) {
-                for (u32 back = 0; back < n; back++)
-                    if (!(g_context_set.mapping_flags[(linear >> 12) + back] & ALL_VIEWS))
-                        revoke(g_context_set.window_pool + linear + (static_cast<u64>(back) << 12), 4096);
-                return false;
+    const i32 view = policy_view_for(write);
+    if (view >= 0) {
+        g_counters.map_calls++;
+    } else {
+        const i32 protection = PROT_READ | (write ? PROT_WRITE : 0);
+        const auto takes_stores = [&](u32 n) {
+            return !write && (g_context_set.mapping_flags[(linear >> 12) + n] & WRITE_VIEWS) != 0;
+        };
+        for (u32 n = 0; n < count;) {
+            const bool keep = takes_stores(n);
+            u32 run = 1;
+            while (n + run < count && takes_stores(n + run) == keep) ++run;
+            const u64 at = static_cast<u64>(n) << 12;
+            if (!keep) {
+                if (map_memory(g_context_set.window_pool + linear + at, static_cast<size_t>(run) << 12, protection,
+                               MAP_FIXED | MAP_SHARED, g_backing.ram_fd, offset + at) == MAP_FAILED) {
+                    for (u32 back = 0; back < n; back++)
+                        if (!(g_context_set.mapping_flags[(linear >> 12) + back] & ALL_VIEWS))
+                            revoke(g_context_set.window_pool + linear + (static_cast<u64>(back) << 12), 4096);
+                    return false;
+                }
+                g_counters.map_calls++;
             }
-            g_counters.map_calls++;
+            n += run;
         }
-        n += run;
     }
-    const u8 alias = write ? ALL_VIEWS : 1u;
-#endif
+    const u8 alias = view >= 0 ? policy_view_alias(static_cast<u32>(view), write) : write ? ALL_VIEWS : 1u;
     for (u32 n = 0; n < count; n++) {
         const u32 linear_page = (linear >> 12) + n;
         const u32 mapped_physical_page = (physical >> 12) + n;
         publish_mapped_page(linear_page, mapped_physical_page, alias);
     }
-#if defined(PC_PARA_VIEWS)
-    if (!map_para_views(view, linear, offset, count)) std::abort();
-#endif
+    if (view >= 0 && !policy_map_views(static_cast<u32>(view), linear, offset, count)) std::abort();
     sync_current_context();
     if (write) g_counters.write_maps += count;
     else g_counters.read_maps += count;

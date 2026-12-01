@@ -192,13 +192,13 @@ void host_dispatch_invalidate(u32 physical_page) {
 void host_dispatch_code_write(u32 physical, u32 size, u32 version, u8 phase) {
     const u32 physical_page = physical >> 12;
     if (!g_dispatch.enabled || physical_page >= dispatch_ram_pages() ||
-        phase > X86::HOST_DISPATCH_CODE_WRITE_REARM)
+        phase > CODE_WRITE_REARM)
         return;
     drop_parked_page(physical_page);
 
-    const bool begin = phase == X86::HOST_DISPATCH_CODE_WRITE_BEGIN;
-    const bool cancel = phase == X86::HOST_DISPATCH_CODE_WRITE_CANCEL;
-    const bool rearm = phase == X86::HOST_DISPATCH_CODE_WRITE_REARM;
+    const bool begin = phase == CODE_WRITE_BEGIN;
+    const bool cancel = phase == CODE_WRITE_CANCEL;
+    const bool rearm = phase == CODE_WRITE_REARM;
     const bool was_quarantined =
         physical_page < g_dispatch.code_write_quarantine.size() &&
         g_dispatch.code_write_quarantine[physical_page] != 0;
@@ -407,7 +407,7 @@ void *host_dispatch_publish(u8 bank, u32 linear, u32 physical,
                             void *entry, void *fallback, void *validation,
                             u32 byte_span, u32 *owner_version, u8 *owner_rearm,
                             u32 second_physical_page,
-                            X86::host_dispatch_validation_chain *validations) {
+                            validation_chain *validations) {
     const u32 first_room = 0x1000u - (physical & 0xfffu);
     const bool straddles = second_physical_page != UINT32_MAX;
     if (straddles && (byte_span <= first_room || byte_span - first_room > 0x1000u))
@@ -432,11 +432,13 @@ static void record_dispatch_fetch_table(u32 linear_page) {
     }
 }
 
+static void policy_publication_noted(u32 linear_page) { record_dispatch_fetch_table(linear_page); }
+
 void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
                                    void *entry, void *fallback, void *validation,
                                    u32 byte_span, u32 *owner_version, u8 *owner_rearm,
                                    const dispatch_source_span *sources, u32 source_count,
-                                   X86::host_dispatch_validation_chain *validations) {
+                                   validation_chain *validations) {
     if (bank >= HOST_DISPATCH_BACKING_BANKS) return nullptr;
     if (!g_dispatch.enabled || !g_context_set.current || !g_context_set.current->dispatch || !entry ||
         bank >= HOST_DISPATCH_BACKING_BANKS ||
@@ -453,10 +455,10 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
             sources[n].linear_page >= (1u << 20) ||
             sources[n].begin >= sources[n].end || sources[n].end > 0x1000u)
             return nullptr;
-    record_dispatch_fetch_table(linear_page);
+    policy_publication_noted(linear_page);
     for (u32 n = 0; n < source_count; ++n)
         if (sources[n].linear_page != linear_page)
-            record_dispatch_fetch_table(sources[n].linear_page);
+            policy_publication_noted(sources[n].linear_page);
     const u32 index = dispatch_page_index(bank, physical_page);
     u32 &binding = g_dispatch.linear_binding[index];
     if (binding == DISPATCH_UNBOUND) binding = linear_page;
@@ -547,7 +549,7 @@ void *host_dispatch_publish_sources(u8 bank, u32 linear, u32 physical,
             dispatch_publication record{
                 offset, end, entry, validation, owner_version, owner_rearm,
                 slot != published.end() && slot->proof->chain == validations
-                    ? slot->proof : std::make_shared<X86::host_dispatch_validation_state>()};
+                    ? slot->proof : std::make_shared<validation_state>()};
             auto &proof = *record.proof;
             proof.primary_invalid = proof.suffix_invalid = proof.rearm = 0;
             proof.slot = &(alias ? static_cast<void **>(destination) : physical_slots)[offset];

@@ -191,7 +191,7 @@ bool setup(const client &machine, const u8 *old_ram, u32 ram_size, u8 **ram_out,
     }
 #endif
     g_backing.lfb = static_cast<u8 *>(lfb);
-    if (machine.attach_lfb) machine.attach_lfb(machine.board, g_backing.lfb);
+    policy_lfb_attached(g_backing.lfb);
     g_context_set.window_pool = static_cast<u8 *>(window_pool);
 #if defined(PC_PARA_VIEWS)
     g_context_set.read_window = g_context_set.write_window = g_context_set.window_pool + X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
@@ -514,12 +514,12 @@ void teardown() {
 #endif
     publish_context_token(nullptr);
     if (g_backing.machine)
-        g_backing.machine->context(g_backing.machine->cpu, 0, 0, nullptr, nullptr);
+        policy_context_published(0, 0, nullptr, nullptr);
 #if !defined(_WIN32)
     sigaction(SIGSEGV, &g_fault_hooks.old_segv, nullptr);
     sigaction(SIGBUS, &g_fault_hooks.old_bus, nullptr);
 #endif
-    if (g_backing.machine->attach_lfb) g_backing.machine->attach_lfb(g_backing.machine->board, nullptr);
+    policy_lfb_attached(nullptr);
     for (window_context *context : g_context_set.all) {
         release_window_pool(context->pool);
         if (context->dispatch) unmap_memory(context->dispatch, HOST_DISPATCH_TOTAL_BYTES);

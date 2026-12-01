@@ -7,30 +7,8 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
 #endif
         return page_table_write_fault(static_cast<u32>(address - g_backing.ram));
     }
-#if defined(PC_PARA_VIEWS)
-    if (g_backing.machine && zero_active() && resident) {
-        const u64 at = reinterpret_cast<u64>(address);
-        const bool guest = at >= 4096 || (g_backing.machine->native && g_backing.machine->native(g_backing.machine->cpu)) ||
-                           (g_backing.machine->ci_site && g_backing.machine->ci_site(g_backing.machine->cpu, pc, gprs));
-        if (guest && (at < (64ull << 30) || at >= (0xffffull << 48))) {
-            if (error == ~0ull) return false;
-            write = (error & 2) != 0;
-            if (at >= zero_view_bytes || zero_excluded(at >> 12)) {
-                if (at < zero_view_bytes) {
-                    static bool said{};
-                    if (!said)
-                        std::fprintf(stderr, "[pc-hostmmu] the guest uses page %08llx, at a host shared page's "
-                                     "address: the CI serves its accesses\n", (unsigned long long)(at & ~u64{0xfff}));
-                    said = true;
-                }
-                linear = UINT32_MAX;
-                return 3;
-            }
-            linear = static_cast<u32>(at);
-            return 2;
-        }
-    }
-#endif
+    if (const i32 kind = policy_classify_resident(address, linear, write, error, resident, pc, gprs); kind >= 0)
+        return kind;
     if (g_backing.machine && g_geometry.window_leading_guard && address >= g_context_set.window_pool - g_geometry.window_leading_guard &&
        address < g_context_set.window_pool) {
         linear = UINT32_MAX; write = false;
@@ -39,22 +17,7 @@ static i32 classify_fault(u8 *address, u32 &linear, bool &write, u64 error = ~0u
     if (!g_backing.machine || address < g_context_set.window_pool ||
         address >= g_context_set.window_pool + g_geometry.window_pool_bytes)
         return false;
-#if defined(PC_PARA_VIEWS)
-    // In a view the error code tells a read from a write (W, bit 1).
-    if (const u64 first = X86::host_mmu_para_view_offset(g_geometry.window_span, 0);
-        static_cast<u64>(address - g_context_set.window_pool) >= first - X86::host_mmu_para_guard) {
-        if (error == ~0ull) return false;
-        write = (error & 2) != 0;
-        const u64 slot = (1ull << 32) + X86::host_mmu_para_guard;
-        const u64 at = static_cast<u64>(address - g_context_set.window_pool) - (first - X86::host_mmu_para_guard);
-        if (at % slot < X86::host_mmu_para_guard) {
-            linear = UINT32_MAX;
-            return 3;
-        }
-        linear = static_cast<u32>(at % slot - X86::host_mmu_para_guard);
-        return 2;
-    }
-#endif
+    if (const i32 kind = policy_classify_view(address, linear, write, error); kind >= 0) return kind;
     const u32 view = static_cast<u32>((address - g_context_set.window_pool) / g_geometry.window_span);
     if (error == ~0ull) return false;
     write = (error & 2) != 0;
@@ -107,8 +70,7 @@ bool handle_resident_fault(u64 address, const u64 *gprs, u64 pc,
     const i32 kind = classify_fault(reinterpret_cast<u8 *>(address), linear, write, error, true, pc, gprs);
     if (kind < 2) return kind == 1;
     g_counters.faults++;
-    return g_backing.machine->fault(g_backing.machine->board, linear, write, gprs, pc, simd_low, resume_pc, kind == 3,
-                            host_flags, host_fxsave);
+    return policy_fault(linear, write, gprs, pc, simd_low, resume_pc, kind == 3, host_flags, host_fxsave);
 }
 
 void set_checkpoint_handler(const void *page, checkpoint_handler handler, void *opaque) {
@@ -229,13 +191,13 @@ static bool handle(siginfo_t *info, void *context) {
 #endif
     u64 resume_pc = host_pc;
     const bool handled =
-        g_backing.machine->fault(g_backing.machine->board, linear, write, host_gprs, host_pc, host_vregs, &resume_pc, kind == 3,
+        policy_fault(linear, write, host_gprs, host_pc, host_vregs, &resume_pc, kind == 3,
 #if defined(__aarch64__)
-                         &pstate,
+                     &pstate,
 #else
-                         nullptr,
+                     nullptr,
 #endif
-                         nullptr);
+                     nullptr);
 #if defined(__aarch64__)
     if (handled && resume_pc != host_pc) {
 #if defined(__APPLE__)
@@ -315,13 +277,13 @@ static void on_signal(i32 signal, siginfo_t *info, void *context) {
     const pthread_t self_thread = pthread_self();
     u64 self{};
     std::memcpy(&self, &self_thread, std::min(sizeof self, sizeof self_thread));
-    if (X86::host_fault_handler_thread.load(std::memory_order_relaxed) == self) {
+    if (fault_handler_thread.load(std::memory_order_relaxed) == self) {
         std::fprintf(stderr, "\n[pc-hostmmu] signal %d at %p (pc %llx) inside the fault handler\n", signal,
                      info->si_addr, fault_pc(context));
     } else {
-        X86::host_fault_handler_thread.store(self, std::memory_order_relaxed);
+        fault_handler_thread.store(self, std::memory_order_relaxed);
         const bool handled = handle(info, context);
-        X86::host_fault_handler_thread.store(0, std::memory_order_relaxed);
+        fault_handler_thread.store(0, std::memory_order_relaxed);
         if (handled) return;
         std::fprintf(stderr, "\n[pc-hostmmu] signal %d at %p (pc %llx) is not the host MMU's\n", signal,
                      info->si_addr, fault_pc(context));

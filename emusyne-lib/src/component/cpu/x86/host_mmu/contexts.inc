@@ -29,17 +29,7 @@ static void activate_context(window_context *context) {
     g_context_set.mapped_linear_pages = context->mapped_linear_pages;
     context->last_use = ++g_context_set.clock;
     if (!g_backing.machine) return;
-#if defined(PC_PARA_VIEWS)
-    if (zero_active()) {
-        zero_flush();
-        g_geometry.zero_para = current_para_view();
-    }
-#endif
-    if (g_backing.machine->board_windows)
-        g_backing.machine->board_windows(g_backing.machine->board, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page);
-    g_backing.machine->windows(g_backing.machine->cpu, g_context_set.read_window, g_context_set.write_window, g_context_set.physical_page,
-                       g_context_set.mapping_flags, g_context_set.pte_address, g_context_set.translation_permissions,
-                       WINDOW_VIEWS > 2 ? g_geometry.window_span : 0);
+    policy_windows_published();
     publish_context_token(context);
 }
 
