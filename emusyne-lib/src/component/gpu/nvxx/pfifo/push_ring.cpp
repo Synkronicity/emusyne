@@ -60,7 +60,7 @@ void core::note_push_jump(u32 from, u32 to) {
         return;
     }
     if (!ring.wrapped) {
-        // TEMP atomics: a job's pusher against the CPU's PUT (pull_job_note_put).
+        // Atomics: a job's pusher against the CPU's PUT (pull_job_note_put).
         const bool put_wrapped = __atomic_load_n(&ring.put_wrapped, __ATOMIC_ACQUIRE);
         const u32 wrap_put = __atomic_load_n(&ring.wrap_put, __ATOMIC_ACQUIRE);
         if (to < from && put_wrapped && wrap_put >= to && wrap_put < from && wrap_put - to < 0x20000u) {
@@ -103,7 +103,7 @@ void core::guard_ring_lap(u32 put, bool written, u32 last) {
            (static_cast<i64>(completion.ring_lap) + 1 - static_cast<i64>(lap)) * size + static_cast<i64>(completion.ring_at) - static_cast<i64>(put) >= reach) break;
         count = n + 1;
     }
-    // TEMP pull_job_mode: a report waits for the renderer only ahead of a fence to be released now, which may not
+    // pull_job_mode: a report waits for the renderer only ahead of a fence to be released now, which may not
     // pass it. Alone it holds nothing up: no commands of the writer's lie over it (Halo has one around nearly every draw).
     size_t reports_before = count;
     if (pull_job_mode >= 2) {

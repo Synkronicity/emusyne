@@ -404,7 +404,7 @@ void core::reset() {
     dvd_timing.reset(0);
     net_pci = {};
     net.reset();
-    pull_job_wait(~0u); // TEMP
+    pull_job_wait(~0u);
     {
         apu_lock held(*this);
         aci_pci = {};
@@ -574,7 +574,7 @@ void core::apply_power_request() {
 
 u32 core::finish_frame() {
     jsm::stall::entered_frame();
-    // TEMP: a frame's end, and whoever gets the frame after it (a screenshot, the frontend), read and write the GPU's state.
+    // A frame's end, and whoever gets the frame after it (a screenshot, the frontend), read and write the GPU's state.
     pull_job_wait(~0u);
     struct job_done_at_return { core &board; ~job_done_at_return() { board.pull_job_wait(~0u); } } job_done{*this};
     gpu.defer_flip_pull = dynamic.enabled && (deferred_pull_ns || pull_job.on); // TEMP

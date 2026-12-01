@@ -4,8 +4,10 @@
 
 namespace XBOX {
 void core::advance_gpu(u64 now) {
-    note_pull_stall(now); // TEMP
-    if (pull_job_busy()) { // TEMP
+#if defined(XBOX_DIAG)
+    note_pull_stall(now);
+#endif
+    if (pull_job_busy()) {
         pull_job_serve();
         {
             const jsm::stall::scope timed("the pull job's end, the CPU's pull after it");
@@ -65,14 +67,14 @@ void core::advance_gpu(u64 now) {
         }
         {
             const jsm::stall::scope timed("the CPU's pull after a renderer look");
-            pull_for_cpu_then_job(); // TEMP: gpu.pfifo_pull() without a job
+            pull_for_cpu_then_job(); // gpu.pfifo_pull() without a job
         }
         if (gpu.renderer_waiting()) {
             const jsm::stall::scope timed("waiting for the renderer");
             gpu.port.renderer_wait(this);
         }
     }
-    if (pull_job.resume && !pull_job_busy()) { // TEMP
+    if (pull_job.resume && !pull_job_busy()) {
         pull_job.resume = false;
         const jsm::stall::scope timed("the CPU's pull, the job resumed");
         pull_for_cpu_then_job();
@@ -85,10 +87,10 @@ u64 core::gpu_deadline() const {
     u64 due = std::min(ptimer, gpu_vblank_at ? gpu_vblank_at : timing_hz / 60);
     if (gpu_pull_due) due = std::min(due, gpu_pull_due); // TEMP
     if (gpu_present_at) due = std::min(due, gpu_present_at);
-    // TEMP: a job the CPU's access stopped goes back at once. Left to the next device event, a CPU spinning on a fence in
+    // A job the CPU's access stopped goes back at once. Left to the next device event, a CPU spinning on a fence in
     // RAM (Conker's IsBusy, about 40 traps' stops a frame's worth) touched no device, and the pull it waits on sat stopped.
     if (pull_job.resume && !pull_job_busy()) return std::min(due, master_cycles);
-    // TEMP: and a job that has ended is taken at once: its wake only stops the CPU if something is due. Half of Conker's
+    // And a job that has ended is taken at once: its wake only stops the CPU if something is due. Half of Conker's
     // heavy scene went by with the job done and untaken, the CPU spinning on a fence behind it (21 flips against 30).
     if (pull_job.on && pull_job.state.load(std::memory_order_acquire) == 3) return std::min(due, master_cycles);
     if (gpu_renderer_poll_at && !pull_job_busy() && gpu.renderer_wake_due()) return std::min(due, master_cycles);
@@ -175,7 +177,7 @@ bool core::recompute_pending_cpu() {
 bool core::settle_pending_ram_now(u32 physical, u32 bytes, bool write, NVxx::core::report_access reports,
                                   bool page_fault) {
     dsp_page_touched(physical, bytes);
-    pull_job_wait(~3u); // TEMP
+    pull_job_wait(~3u);
     cpu.clear_wait_mark();
     const jsm::stall::scope timed("GPU hand-over (settle, page)", physical >> 12);
     gpu.hand_over_for(physical, static_cast<u64>(physical) + bytes, write, page_fault);
